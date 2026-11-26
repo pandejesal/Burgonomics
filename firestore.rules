@@ -120,6 +120,53 @@ service cloud.firestore {
       );
     }
 
+    // C11 round C — rule C, enforced BEFORE commit. `setStaffStoreStatus` (Admin
+    // SDK, exempt from rules) stamps `storeStatusOverride: true` on the
+    // storefront and the branch; only its staff REOPEN clears it. A client may
+    // still edit ordinary fields while a close is in force, but it may never
+    // restore the customer gate, hand control back to Petpooja by dropping the
+    // marker, or announce "open" on the outlet document. The after-the-fact
+    // `directoryStatusGuard` trigger stays as the second safety net.
+    function branchStaffCloseInForce(branchId) {
+      return branchId is string
+        && branchId.size() > 0
+        && exists(/databases/$(database)/documents/branches/$(branchId))
+        && get(/databases/$(database)/documents/branches/$(branchId)).data.get('storeStatusOverride', false) == true;
+    }
+
+    function linkedBranchStaffClose(data) {
+      return branchStaffCloseInForce(data.get('partnerBranchId', ''))
+        || branchStaffCloseInForce(data.get('branchId', ''));
+    }
+
+    function storeStaffCloseInForce(data) {
+      return data.get('storeStatusOverride', false) == true
+        || linkedBranchStaffClose(data);
+    }
+
+    function storeReopenOnCreate() {
+      return request.resource.data.get('isOpen', false) == true
+        && storeStaffCloseInForce(request.resource.data);
+    }
+
+    function storeReopenOnUpdate() {
+      return request.resource.data.get('isOpen', false) == true
+        && (storeStaffCloseInForce(resource.data)
+            || storeStaffCloseInForce(request.resource.data));
+    }
+
+    function storeDeleteWouldRemoveClose() {
+      return storeStaffCloseInForce(resource.data);
+    }
+
+    function branchReopenOnUpdate() {
+      return resource.data.get('storeStatusOverride', false) == true
+        && (
+          request.resource.data.get('acceptingOrdersStatus', null) in ['open', 'busy']
+          || !request.resource.data.keys().hasAny(['storeStatusOverride'])
+        );
+    }
+
     // Loop 12: delivery handover needs OTP proof — POST
     // /orders/verifyDeliveryOtp flips to DELIVERED server-side (lockout +
     // timing-safe compare). A direct client status write to DELIVERED on a
@@ -227,7 +274,7 @@ service cloud.firestore {
         'totals', 'pricingSnapshot', 'pricing', 'customerId', 'userId', 'branchId',
         // Walk-in retries trust this original server receipt and request binding.
         // No client, including brand/developer, may plant, edit or remove them.
-        'walkInRequestHash', 'walkInReceipt',
+        'walkInRequestHash', 'walkInReceipt', 'walkInActorUid',
         'paymentStatus', 'payment', 'payment.razorpayPaymentId', 'refundStatus', 'refundId', 'refundAmount',
         'refundLedger', 'refundedTotalPaise', 'refundOverCapturedPaise', 'refundNeedsReview',
         'refundActiveClaim', 'refundClaimedAt', 'refundClaimedRequestId',
@@ -559,7 +606,11 @@ service cloud.firestore {
     match /branches/{branchId} {
       allow read: if isStaff();
       allow create: if isBrandOwner();
-      allow update: if isBrandOwner() || (
+      // C11 round C: an active staff close may only be resolved by the server
+      // route, never by a client "open"/"busy" save or a full replace that drops
+      // the marker.
+      allow update: if !branchReopenOnUpdate() && (
+        isBrandOwner() || (
         ownsBranch(branchId) &&
         courierCodSnapshot(request.resource.data) == courierCodSnapshot(resource.data) &&
         !request.resource.data.diff(resource.data).affectedKeys().hasAny([
@@ -570,7 +621,7 @@ service cloud.firestore {
           // monthly fee or packaging price.
           'monthlyFee', 'settlementFee', 'packaging', 'packagingFee', 'royaltyPercentage', 'brandRoyaltyPercent'
         ])
-      );
+      ));
       allow delete: if isBrandOwner();
     }
 
@@ -651,7 +702,11 @@ service cloud.firestore {
 
     match /stores/{storeId} {
       allow read: if true;
-      allow write: if isBrandOwner();
+      // C11 round C: brand clients still manage the directory, but cannot
+      // reopen a gate a kitchen staff member closed or delete that gate away.
+      allow create: if isBrandOwner() && !storeReopenOnCreate();
+      allow update: if isBrandOwner() && !storeReopenOnUpdate();
+      allow delete: if isBrandOwner() && !storeDeleteWouldRemoveClose();
     }
 
     // HOME MERCHANDISING — the customer app queries these anonymously at
@@ -846,11 +901,12 @@ service cloud.firestore {
     match /admin_stores/{storeId} {
       allow read: if true;
       allow create: if isBrandOwner()
-        && adminStorePublicDocShape();
-      allow update: if (isBrandOwner()
+        && adminStorePublicDocShape()
+        && !storeReopenOnCreate();
+      allow update: if !storeReopenOnUpdate() && ((isBrandOwner()
         && adminStorePublicDocShape()) || (ownsBranch(storeId)
-        && adminStoreBranchUpdateShape());
-      allow delete: if isBrandOwner();
+        && adminStoreBranchUpdateShape()));
+      allow delete: if isBrandOwner() && !storeDeleteWouldRemoveClose();
     }
 
     // F17: the brand-only half of a store record. Staff/compliance/personal
