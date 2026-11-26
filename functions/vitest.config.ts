@@ -39,6 +39,8 @@ export default defineConfig({
             "tests/rules.order-create.emulator.test.ts",
             "tests/capture.recovery.rules.emulator.test.ts",
             "tests/rules.branch-secrets.emulator.test.ts",
+            "tests/rules.admin-stores-close-clamp.emulator.test.ts",
+            "tests/rules.orders-walkin-server-owned.emulator.test.ts",
           ]),
     ],
   },
