@@ -150,6 +150,7 @@ import { recoverStuckCaptureFulfilments } from "./modules/payments/captureRecove
 import { sweepAwaitingCaptureOrders } from "./modules/payments/awaitingCaptureSweep";
 import { bumpStatusErrorResponse } from "./modules/orders/bumpRouteErrors";
 import { setStaffStoreStatus } from "./modules/stores/storeStatus";
+import { registerResolveStoreWriteRoute } from "./modules/stores/resolveStoreWriteRoute";
 import { getOwnerDeliveryOtp } from "./modules/orders/deliveryHandover.service";
 import { DeliveryOtpError } from "./modules/orders/deliveryOtp";
 import {
@@ -2406,6 +2407,8 @@ app.post(
     }
   }
 );
+
+registerResolveStoreWriteRoute(app);
 
 // Primary HTTP Entrypoint with Cloud Functions v2 resource bounds
 export const api = onRequest(

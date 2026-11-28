@@ -1,0 +1,462 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+/**
+ * rules-c11-hardening: mocked unit tests for the server-owned closed-outlet
+ * writer. NO emulator, NO network, NO real Firestore: the transaction object is
+ * a local double that records every read and write.
+ *
+ * The contract under test:
+ *   - one transaction reads admin_stores + branch closure, then writes the full
+ *     34-key public projection with closure re-stamped from PRE-WRITE state;
+ *   - client-supplied storeStatus* keys are never trusted;
+ *   - only a brand_owner whose branchIds contains the store's branch may write.
+ */
+
+const STORE = "store_c11_writer";
+const BRANCH = "branch_c11_writer";
+const OWNER = "owner_uid";
+const OTHER_OWNER = "other_owner_uid";
+
+const harness = vi.hoisted(() => {
+  const savedDocs: Record<string, any> = {};
+  const txReads: string[] = [];
+  const directReads: string[] = [];
+  const writes: Array<{ path: string; data: any }> = [];
+  const counters = { transactions: 0 };
+
+  const clone = (value: any) =>
+    value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+
+  const refs = new Map<string, any>();
+  const docRef = (collection: string, id: string) => {
+    const path = `${collection}/${id}`;
+    const cached = refs.get(path);
+    if (cached) return cached;
+    const ref: any = {
+      id,
+      path,
+      // Any read that bypasses runTransaction is a contract violation.
+      get: vi.fn(async () => {
+        directReads.push(path);
+        return {
+          exists: Object.prototype.hasOwnProperty.call(savedDocs, path),
+          data: () => clone(savedDocs[path]),
+        };
+      }),
+      set: vi.fn(async () => {
+        throw new Error("resolveStoreWrite must write through its transaction");
+      }),
+    };
+    refs.set(path, ref);
+    return ref;
+  };
+
+  const tx = {
+    get: vi.fn(async (ref: any) => {
+      txReads.push(ref.path);
+      return {
+        exists: Object.prototype.hasOwnProperty.call(savedDocs, ref.path),
+        data: () => clone(savedDocs[ref.path]),
+      };
+    }),
+    set: vi.fn(async (ref: any, data: any) => {
+      writes.push({ path: ref.path, data: clone(data) });
+    }),
+  };
+
+  const mockDb: any = {
+    collection: (collection: string) => ({ doc: (id: string) => docRef(collection, id) }),
+    runTransaction: vi.fn(async (fn: any) => {
+      counters.transactions += 1;
+      return fn(tx);
+    }),
+  };
+
+  return { mockDb, savedDocs, txReads, directReads, writes, counters, tx };
+});
+
+vi.mock("firebase-admin", () => {
+  const FieldValue = { serverTimestamp: () => "MOCK_TIMESTAMP" };
+  const firestoreFn: any = vi.fn(() => harness.mockDb);
+  firestoreFn.FieldValue = FieldValue;
+  return {
+    default: {
+      firestore: firestoreFn,
+      auth: vi.fn(() => ({})),
+      messaging: vi.fn(() => ({})),
+      initializeApp: vi.fn(),
+      apps: [{ name: "mock" }],
+    },
+    firestore: firestoreFn,
+    auth: vi.fn(() => ({})),
+    messaging: vi.fn(() => ({})),
+    initializeApp: vi.fn(),
+    apps: [{ name: "mock" }],
+  };
+});
+
+import {
+  ResolveStoreWriteError,
+  RESOLVE_STORE_WRITE_PUBLIC_KEYS,
+  resolveStoreWrite,
+  sanitizePublicStoreDoc,
+} from "../src/modules/stores/resolveStoreWrite";
+
+function seedClosedOutlet(): void {
+  harness.savedDocs[`admin_stores/${STORE}`] = {
+    title: "Surat Adajan",
+    branchId: BRANCH,
+    partnerBranchId: BRANCH,
+    name: "Surat Adajan",
+    phone: "+919825100001",
+    isOpen: false,
+    // Server-owned closure block, as stamped by setStaffStoreStatus/guard.
+    storeStatusOverride: true,
+    storeStatusSource: "manual",
+    storeStatusReason: "Gas leak",
+    storeStatusUpdatedAt: "PRE_CLOSE_TS",
+    // Legacy private keys must not survive a full public replacement.
+    managerPhone: "PRIVATE_MANAGER_PHONE",
+    webhookUrl: "PRIVATE_WEBHOOK",
+  };
+  harness.savedDocs[`branches/${BRANCH}`] = {
+    active: true,
+    acceptingOrdersStatus: "closed",
+    storeStatusOverride: true,
+  };
+}
+
+function seedActors(): void {
+  harness.savedDocs[`admins/${OWNER}`] = { role: "brand_owner", branchIds: [BRANCH] };
+  harness.savedDocs[`admins/${OTHER_OWNER}`] = {
+    role: "brand_owner",
+    branchIds: ["a_different_branch"],
+  };
+  harness.savedDocs["admins/branch_owner_uid"] = { role: "branch_owner", branchIds: [BRANCH] };
+  harness.savedDocs["admins/branch_staff_uid"] = { role: "branch_staff", branchIds: [BRANCH] };
+  harness.savedDocs["admins/developer_uid"] = { role: "developer", branchIds: [BRANCH] };
+}
+
+/** A valid public edit from a stale cached row: isOpen is the client's lie. */
+function publicEdit(extra: Record<string, any> = {}): Record<string, any> {
+  return {
+    title: "Surat Adajan",
+    branchId: BRANCH,
+    partnerBranchId: BRANCH,
+    name: "Surat Adajan (renamed)",
+    phone: "+919825100099",
+    isOpen: true,
+    hours: { open: "11:00", close: "23:00" },
+    supports: { delivery: true, takeaway: true, dineIn: false },
+    pricing: { gstRate: 5, minOrderAmount: 99, staffNames: ["PRIVATE_NAME"] },
+    lat: 21.2,
+    lng: 72.8,
+    managerPhone: "CLIENT_PII",
+    ...extra,
+  };
+}
+
+async function expectRefusal(
+  operation: Promise<unknown>,
+  statusCode: number,
+  code?: string
+): Promise<ResolveStoreWriteError> {
+  try {
+    await operation;
+  } catch (error: unknown) {
+    expect(error).toBeInstanceOf(ResolveStoreWriteError);
+    const refusal = error as ResolveStoreWriteError;
+    expect(refusal.statusCode).toBe(statusCode);
+    if (code) expect(refusal.code).toBe(code);
+    return refusal;
+  }
+  throw new Error(`Expected a ${statusCode} refusal, but the write succeeded`);
+}
+
+beforeEach(() => {
+  for (const key of Object.keys(harness.savedDocs)) delete harness.savedDocs[key];
+  for (const key of Object.keys(harness.txReads)) delete harness.txReads[key];
+  harness.txReads.length = 0;
+  harness.directReads.length = 0;
+  harness.writes.length = 0;
+  harness.counters.transactions = 0;
+  harness.tx.get.mockClear();
+  harness.tx.set.mockClear();
+  seedClosedOutlet();
+  seedActors();
+});
+
+describe("sanitizePublicStoreDoc — server-side 34-key scrub", () => {
+  it("keeps only the allowlist keys and rebuilds nested maps from scalars", () => {
+    const clean = sanitizePublicStoreDoc(publicEdit());
+    const allowed = new Set<string>(RESOLVE_STORE_WRITE_PUBLIC_KEYS);
+
+    expect(Object.keys(clean).every((key) => allowed.has(key))).toBe(true);
+    expect(clean).not.toHaveProperty("managerPhone");
+    expect(clean.pricing).toEqual({ gstRate: 5, minOrderAmount: 99 });
+    expect(clean.hours).toEqual({ open: "11:00", close: "23:00" });
+    // One validated number is mirrored into both spellings.
+    expect(clean.lat).toBe(21.2);
+    expect(clean.latitude).toBe(21.2);
+    expect(RESOLVE_STORE_WRITE_PUBLIC_KEYS).toHaveLength(34);
+  });
+});
+
+describe("resolveStoreWrite — server-owned closed-outlet writer", () => {
+  it("preserves a staff close while saving valid edits in ONE transaction", async () => {
+    const result = await resolveStoreWrite(STORE, publicEdit(), OWNER);
+
+    expect(result).toEqual({
+      success: true,
+      storeId: STORE,
+      branchId: BRANCH,
+      closurePreserved: true,
+    });
+    expect(harness.counters.transactions).toBe(1);
+    expect(harness.directReads).toEqual([]);
+    expect(harness.writes).toHaveLength(1);
+    expect(harness.writes[0].path).toBe(`admin_stores/${STORE}`);
+
+    const written = harness.writes[0].data;
+    expect(written.name).toBe("Surat Adajan (renamed)");
+    expect(written.phone).toBe("+919825100099");
+    expect(written.isOpen).toBe(false); // client's stale true cannot reopen
+    expect(written.storeStatusOverride).toBe(true);
+    expect(written.storeStatusSource).toBe("manual");
+    expect(written.storeStatusUpdatedAt).toBe("PRE_CLOSE_TS");
+    // Full replacement: no private or client-supplied extra key survives.
+    expect(written).not.toHaveProperty("managerPhone");
+    expect(written).not.toHaveProperty("webhookUrl");
+    expect(written).not.toHaveProperty("storeStatusReason");
+    const allowed = new Set<string>([
+      ...RESOLVE_STORE_WRITE_PUBLIC_KEYS,
+      "storeStatusOverride",
+      "storeStatusSource",
+      "storeStatusUpdatedAt",
+    ]);
+    expect(Object.keys(written).every((key) => allowed.has(key))).toBe(true);
+  });
+
+  it("ignores every forged storeStatus* field from the caller", async () => {
+    await resolveStoreWrite(
+      STORE,
+      publicEdit({
+        storeStatusOverride: false,
+        storeStatusSource: "petpooja",
+        storeStatusUpdatedAt: "FORGED_TS",
+        storeStatusReason: "forged reason",
+        storeTurnOnAt: 1234567890,
+        isOpen: true,
+      }),
+      OWNER
+    );
+
+    const written = harness.writes[0].data;
+    expect(written.storeStatusOverride).toBe(true);
+    expect(written.storeStatusSource).toBe("manual");
+    expect(written.storeStatusUpdatedAt).toBe("PRE_CLOSE_TS");
+    expect(written.isOpen).toBe(false);
+    expect(written).not.toHaveProperty("storeStatusReason");
+    expect(written).not.toHaveProperty("storeTurnOnAt");
+  });
+
+  it("adds no closure keys to an open outlet and keeps its client projection", async () => {
+    delete harness.savedDocs[`admin_stores/${STORE}`].storeStatusOverride;
+    delete harness.savedDocs[`admin_stores/${STORE}`].storeStatusSource;
+    delete harness.savedDocs[`admin_stores/${STORE}`].storeStatusUpdatedAt;
+    harness.savedDocs[`admin_stores/${STORE}`].isOpen = true;
+    // Every closure marker must be silent, not just the override: the mirrored
+    // predicate also watches acceptingOrdersStatus and active.
+    delete harness.savedDocs[`branches/${BRANCH}`].storeStatusOverride;
+    harness.savedDocs[`branches/${BRANCH}`].acceptingOrdersStatus = "open";
+    harness.savedDocs[`branches/${BRANCH}`].active = true;
+
+    const result = await resolveStoreWrite(STORE, publicEdit(), OWNER);
+
+    expect(result.closurePreserved).toBe(false);
+    const written = harness.writes[0].data;
+    expect(written.isOpen).toBe(true);
+    expect(
+      Object.keys(written).filter((key) => key.startsWith("storeStatus"))
+    ).toEqual([]);
+    expect(written).toEqual(sanitizePublicStoreDoc(publicEdit()));
+  });
+
+  it("refuses a brand owner of a different branch with 403 and writes nothing", async () => {
+    await expectRefusal(
+      resolveStoreWrite(STORE, publicEdit(), OTHER_OWNER),
+      403,
+      "FORBIDDEN"
+    );
+    expect(harness.writes).toEqual([]);
+  });
+
+  it("refuses branch_owner, branch_staff, developer and anonymous callers with 403", async () => {
+    for (const uid of ["branch_owner_uid", "branch_staff_uid", "developer_uid", ""]) {
+      await expectRefusal(resolveStoreWrite(STORE, publicEdit(), uid), 403, "FORBIDDEN");
+    }
+    expect(harness.writes).toEqual([]);
+  });
+
+  it("handles a missing store document without writing", async () => {
+    delete harness.savedDocs[`admin_stores/${STORE}`];
+
+    const refusal = await expectRefusal(
+      resolveStoreWrite(STORE, publicEdit(), OWNER),
+      404,
+      "STORE_NOT_FOUND"
+    );
+
+    expect(refusal.message).toMatch(/does not exist/);
+    expect(harness.writes).toEqual([]);
+    expect(harness.directReads).toEqual([]);
+  });
+
+  it("refuses a cross-branch relink or a removed link with zero writes", async () => {
+    await expectRefusal(
+      resolveStoreWrite(
+        STORE,
+        publicEdit({ branchId: "a_different_branch", partnerBranchId: "a_different_branch" }),
+        OWNER
+      ),
+      403,
+      "FORBIDDEN"
+    );
+    // Changing only one of the pair is still a relink.
+    await expectRefusal(
+      resolveStoreWrite(STORE, publicEdit({ partnerBranchId: "a_different_branch" }), OWNER),
+      403,
+      "FORBIDDEN"
+    );
+    const removed = publicEdit();
+    delete removed.partnerBranchId;
+    await expectRefusal(resolveStoreWrite(STORE, removed, OWNER), 403, "FORBIDDEN");
+
+    expect(harness.writes).toEqual([]);
+  });
+
+  it("resolves divergent branchId/partnerBranchId to ONE canonical branch and pins both links", async () => {
+    const secondary = "branch_secondary";
+    harness.savedDocs[`admin_stores/${STORE}`] = {
+      title: "Divergent",
+      branchId: secondary,
+      partnerBranchId: BRANCH,
+      isOpen: true,
+    };
+    harness.savedDocs[`branches/${BRANCH}`] = {
+      active: true,
+      acceptingOrdersStatus: "open",
+      storeStatusOverride: true,
+      storeStatusSource: "manual",
+      storeStatusUpdatedAt: "CANON_TS",
+    };
+    harness.savedDocs[`branches/${secondary}`] = { active: true, acceptingOrdersStatus: "open" };
+    harness.savedDocs[`admins/${OWNER}`] = { role: "brand_owner", branchIds: [BRANCH, secondary] };
+
+    const result = await resolveStoreWrite(
+      STORE,
+      publicEdit({ branchId: secondary, partnerBranchId: BRANCH }),
+      OWNER
+    );
+
+    expect(result.branchId).toBe(BRANCH); // partnerBranchId wins over branchId
+    expect(harness.txReads).toContain(`branches/${BRANCH}`);
+    expect(harness.txReads).not.toContain(`branches/${secondary}`);
+    const written = harness.writes[0].data;
+    expect(written.branchId).toBe(secondary);
+    expect(written.partnerBranchId).toBe(BRANCH);
+    expect(written.isOpen).toBe(false);
+    expect(written.storeStatusSource).toBe("manual");
+    expect(written.storeStatusUpdatedAt).toBe("CANON_TS");
+  });
+
+  it("authorizes EVERY resulting branch, not only the canonical one", async () => {
+    const secondary = "branch_secondary";
+    harness.savedDocs[`admin_stores/${STORE}`] = {
+      title: "Divergent",
+      branchId: secondary,
+      partnerBranchId: BRANCH,
+      isOpen: true,
+    };
+    harness.savedDocs[`branches/${BRANCH}`] = { active: true, acceptingOrdersStatus: "open" };
+    harness.savedDocs[`branches/${secondary}`] = { active: true, acceptingOrdersStatus: "open" };
+    // Holds the canonical branch but not the second link.
+    harness.savedDocs[`admins/${OWNER}`] = { role: "brand_owner", branchIds: [BRANCH] };
+
+    await expectRefusal(
+      resolveStoreWrite(STORE, publicEdit({ branchId: secondary, partnerBranchId: BRANCH }), OWNER),
+      403,
+      "FORBIDDEN"
+    );
+    expect(harness.writes).toEqual([]);
+  });
+
+  function seedOpenOutlet(
+    branch: Record<string, any>,
+    store: Record<string, any> = {}
+  ): void {
+    harness.savedDocs[`admin_stores/${STORE}`] = {
+      title: "Open store",
+      branchId: BRANCH,
+      partnerBranchId: BRANCH,
+      isOpen: true,
+      ...store,
+    };
+    harness.savedDocs[`branches/${BRANCH}`] = {
+      active: true,
+      acceptingOrdersStatus: "open",
+      ...branch,
+    };
+  }
+
+  async function expectClosedWithProvenance(
+    branch: Record<string, any>,
+    store: Record<string, any>,
+    source: string,
+    updatedAt: string
+  ): Promise<void> {
+    seedOpenOutlet(branch, store);
+    const result = await resolveStoreWrite(STORE, publicEdit(), OWNER);
+    expect(result.closurePreserved).toBe(true);
+    const written = harness.writes[0].data;
+    expect(written.isOpen).toBe(false);
+    expect(written.storeStatusOverride).toBe(true);
+    expect(written.storeStatusSource).toBe(source);
+    expect(written.storeStatusUpdatedAt).toBe(updatedAt);
+  }
+
+  it("closure marker isolated: existing override only keeps provenance from the store", async () => {
+    await expectClosedWithProvenance(
+      {},
+      {
+        storeStatusOverride: true,
+        storeStatusSource: "manual",
+        storeStatusUpdatedAt: "STORE_TS",
+      },
+      "manual",
+      "STORE_TS"
+    );
+  });
+
+  it("closure marker isolated: branch acceptingOrdersStatus closed only", async () => {
+    await expectClosedWithProvenance(
+      {
+        acceptingOrdersStatus: "closed",
+        storeStatusSource: "pos",
+        storeStatusUpdatedAt: "POS_TS",
+      },
+      {},
+      "pos",
+      "POS_TS"
+    );
+  });
+
+  it("closure marker isolated: branch active false only", async () => {
+    await expectClosedWithProvenance(
+      { active: false, storeStatusSource: "inactive", storeStatusUpdatedAt: "INACTIVE_TS" },
+      {},
+      "inactive",
+      "INACTIVE_TS"
+    );
+  });
+});
