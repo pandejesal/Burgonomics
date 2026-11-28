@@ -1,0 +1,9 @@
+﻿{
+  "outlets": [
+    { "id": "str_017", "name": "Burgonomics Vallabh Vidyanagar", "address": "", "city": "Vallabh Vidyanagar", "state": "Gujarat", "pincode": "388120", "phone": "", "lat": 22.5, "lng": 72.9, "open": "11:00 AM", "close": "11:30 PM" },
+    { "id": "str_018", "name": "Burgonomics Ghatlodiya", "address": "Shop 5 & 6, S one Commercial, Maharana Pratap Rd, Ghatlodiya, Chanakyapuri, Ahmedabad, Gujarat 380061", "city": "Ahmedabad", "state": "Gujarat", "pincode": "380061", "phone": "", "lat": 23.05, "lng": 72.53, "open": "11:00 AM", "close": "11:30 PM" },
+    { "id": "str_019", "name": "Burgonomics Mehsana", "address": "Opp , Ravi shopping, NR Dwarka puri Flat, Radhanpur Road, Mehsana-384002", "city": "Mehsana", "state": "Gujarat", "pincode": "384002", "phone": "", "lat": 23.6, "lng": 72.4, "open": "11:00 AM", "close": "11:30 PM" },
+    { "id": "str_020", "name": "Burgonomics Chandra Park", "address": "Chandra Park - 2 Corner, Nr - Big Bazar, Opp. Reliance Mall, 150 Feet Ring Rd, Rajkot, Gujarat 360005", "city": "Rajkot", "state": "Gujarat", "pincode": "360005", "phone": "", "lat": 22.28, "lng": 70.77, "open": "11:00 AM", "close": "11:30 PM" },
+    { "id": "str_021", "name": "Burgonomics Joggers Park", "address": "", "city": "Jamnagar", "state": "Gujarat", "pincode": "361004", "phone": "", "lat": 22.47, "lng": 70.06, "open": "11:00 AM", "close": "11:30 PM" }
+  ]
+}

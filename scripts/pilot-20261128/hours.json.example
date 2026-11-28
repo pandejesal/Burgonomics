@@ -1,0 +1,6 @@
+{
+  "_note": "UNCONFIRMED PLACEHOLDER 11:00-23:00 Asia/Kolkata. Owner must confirm real outlet hours before any --apply.",
+  "str_001": { "name": "Navrangpura", "hours": { "open": "11:00", "close": "23:00" } },
+  "str_003": { "name": "Mansi Circle", "hours": { "open": "11:00", "close": "23:00" } },
+  "str_004": { "name": "Science City", "hours": { "open": "11:00", "close": "23:00" } }
+}

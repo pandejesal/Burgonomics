@@ -1,0 +1,109 @@
+{
+  "note": "Aditya Dave, WhatsApp 26 Nov 2026 5:21 pm. Applied to the branches registry. chandra-park is deliberately absent: Nominatim has no defensible pin for 'Chandra Park 2 Corner, 150 Feet Ring Rd, Rajkot' and this tool refuses to invent one.",
+  "operations": [
+    {
+      "op": "update",
+      "id": "vallabh-vidhyanagar",
+      "set": {
+        "status": "active",
+        "sourceStatus": "open",
+        "acceptingOrdersStatus": "open",
+        "active": true,
+        "expectedLaunchDate": null,
+        "allowComingSoonSubscribers": false
+      }
+    },
+    {
+      "op": "create",
+      "id": "ghatlodiya",
+      "doc": {
+        "id": "ghatlodiya",
+        "name": "Ghatlodiya",
+        "address": "Shop 5 & 6, S one Commercial, Maharana Pratap Rd, Ghatlodiya, Chanakyapuri, Ahmedabad, Gujarat 380061",
+        "city": "Ahmedabad",
+        "state": "Gujarat",
+        "coordinates": { "lat": 23.075648, "lng": 72.531943 },
+        "status": "active",
+        "sourceStatus": "open",
+        "acceptingOrdersStatus": "open",
+        "active": true,
+        "allowComingSoonSubscribers": false,
+        "expectedLaunchDate": null,
+        "operatingHours": { "open": "11:00 AM", "close": "11:30 PM" },
+        "deliveryRadiusKm": 7,
+        "prepTimeMinutes": 20,
+        "brandRoyaltyPercent": 5,
+        "subscribersCount": 0,
+        "phone": "",
+        "petpoojaStoreId": null,
+        "petpoojaRestId": null,
+        "petpoojaItemCount": 0,
+        "razorpayAccountId": null,
+        "createdAt": "2026-11-28T10:30:00.000Z",
+        "updatedAt": "2026-11-28T10:30:00.000Z"
+      }
+    },
+    {
+      "op": "create",
+      "id": "mehsana",
+      "doc": {
+        "id": "mehsana",
+        "name": "Mehsana",
+        "address": "Opp Ravi Shopping, Nr Dwarka Puri Flat, Radhanpur Road, Mehsana 384002",
+        "city": "Mehsana",
+        "state": "Gujarat",
+        "coordinates": { "lat": 23.606629, "lng": 72.379145 },
+        "status": "active",
+        "sourceStatus": "open",
+        "acceptingOrdersStatus": "open",
+        "active": true,
+        "allowComingSoonSubscribers": false,
+        "expectedLaunchDate": null,
+        "operatingHours": { "open": "11:00 AM", "close": "11:30 PM" },
+        "deliveryRadiusKm": 7,
+        "prepTimeMinutes": 20,
+        "brandRoyaltyPercent": 5,
+        "subscribersCount": 0,
+        "phone": "",
+        "petpoojaStoreId": null,
+        "petpoojaRestId": null,
+        "petpoojaItemCount": 0,
+        "razorpayAccountId": null,
+        "createdAt": "2026-11-28T10:30:00.000Z",
+        "updatedAt": "2026-11-28T10:30:00.000Z"
+      }
+    },
+    {
+      "op": "create",
+      "id": "joggers-park",
+      "doc": {
+        "id": "joggers-park",
+        "name": "Joggers Park",
+        "address": "Joggers Park, Jamnagar, Gujarat",
+        "city": "Jamnagar",
+        "state": "Gujarat",
+        "coordinates": { "lat": 22.480059, "lng": 70.055475 },
+        "status": "coming_soon",
+        "sourceStatus": "upcoming",
+        "acceptingOrdersStatus": "closed",
+        "active": false,
+        "allowComingSoonSubscribers": true,
+        "expectedLaunchDate": "December 2026",
+        "operatingHours": { "open": "11:00 AM", "close": "11:30 PM" },
+        "deliveryRadiusKm": 7,
+        "prepTimeMinutes": 20,
+        "brandRoyaltyPercent": 5,
+        "subscribersCount": 0,
+        "phone": "",
+        "petpoojaStoreId": null,
+        "petpoojaRestId": null,
+        "petpoojaItemCount": 0,
+        "razorpayAccountId": null,
+        "createdAt": "2026-11-28T10:30:00.000Z",
+        "updatedAt": "2026-11-28T10:30:00.000Z"
+      }
+    },
+    { "op": "delete", "id": "gor-dhod-road" },
+    { "op": "delete", "id": "patan" }
+  ]
+}
