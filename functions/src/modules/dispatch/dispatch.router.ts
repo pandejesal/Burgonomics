@@ -53,10 +53,9 @@ import {
 } from "./pickupContact";
 import { fareConfirmCheck } from "./providers/shared";
 import {
-  codReadyQuotes,
+  COURIER_COD_DISABLED_MESSAGE,
+  courierCashDuePaise,
   isCourierCashDelivery,
-  loadCurrentCourierCodReadiness,
-  resolveCourierCodReadiness,
 } from "./providers/cashCollection";
 import { borzoAdapter } from "./providers/borzo.adapter";
 import { shadowfaxAdapter, cancelShadowfaxOrder } from "./providers/shadowfax.adapter";
@@ -1013,11 +1012,9 @@ function noServiceableProviderError(outcomes: ProviderQuoteOutcome[]): Error {
   return err;
 }
 
-/** COD needs a courier the branch currently approves for cash collection. */
+/** Launch policy: no courier collects cash for a payable delivery. */
 function codNoReadyCourierError(): Error {
-  const err: any = new Error(
-    "No courier is currently enabled to collect cash for this branch. Cash is available for takeaway only; ask the customer to pay online or choose takeaway."
-  );
+  const err: any = new Error(COURIER_COD_DISABLED_MESSAGE);
   err.statusCode = 409;
   err.code = "COURIER_COD_DISABLED";
   return err;
@@ -1105,28 +1102,13 @@ export async function dispatchBook(params: DispatchBookParams): Promise<any> {
   const liveBooking = authenticBookingReuse(order);
   if (liveBooking) return liveBooking;
 
-  // Validate COD readiness AFTER replay but BEFORE any claim. A malformed
-  // snapshot must not park a dispatch_pending lease for ten minutes.
-  const codDelivery = isCourierCashDelivery(order);
-  let snapshotCod: ReturnType<typeof resolveCourierCodReadiness> | undefined;
-  let liveCod: Awaited<ReturnType<typeof loadCurrentCourierCodReadiness>> | undefined;
-  if (codDelivery) {
-    try {
-      snapshotCod = resolveCourierCodReadiness(order.cashOnDelivery?.courierCod, order.branchId);
-    } catch {
-      throw codNoReadyCourierError();
-    }
-    liveCod = await loadCurrentCourierCodReadiness(order.branchId);
-    // Already revoked before booking: refuse before a claim is taken.
-    if (
-      codReadyQuotes(
-        [{ provider: "borzo" }, { provider: "shadowfax" }],
-        liveCod,
-        snapshotCod
-      ).length === 0
-    ) {
-      throw codNoReadyCourierError();
-    }
+  // Launch policy (owner 2026-11-26): a PAYABLE cash delivery is never booked,
+  // whatever the legacy courier flags say. This runs AFTER read-only replay
+  // (historical bookings survive) and BEFORE any claim or provider call. A
+  // server-verified zero due collects nothing and follows the prepaid path.
+  if (isCourierCashDelivery(order)) {
+    const cashDue = courierCashDuePaise(order); // throws on a missing amount
+    if (cashDue !== null && cashDue > 0) throw codNoReadyCourierError();
   }
 
   // P1-F: resolve the drop contact BEFORE any claim or provider call. Every
@@ -1192,20 +1174,8 @@ export async function dispatchBook(params: DispatchBookParams): Promise<any> {
   const { outcomes, ranked: quoted } = await runQuoteFanOut(ctx);
   let ranked = quoted;
 
-  // COD DELIVERY: only couriers the branch CURRENTLY approves for cash may be
-  // ranked, fare-confirmed, booked or used for a rebook. This runs after the
-  // fan-out so an unready courier's quote never lends its fare to a booking.
-  if (ranked.length > 0 && codDelivery && snapshotCod) {
-    // Re-read IMMEDIATELY before filtering: a revocation during fan-out must
-    // invalidate a stale quote before fare confirmation, not just at book().
-    const freshLiveCod = await loadCurrentCourierCodReadiness(order.branchId);
-    ranked = codReadyQuotes(ranked, freshLiveCod, snapshotCod);
-    if (ranked.length === 0) {
-      await releaseClaimIdle(orderDoc);
-      throw codNoReadyCourierError();
-    }
-  }
-
+  // No courier-cash ranking: payable cash never reaches the fan-out (guard
+  // above), and a verified zero due has no cash instruction to rank for.
   if (ranked.length === 0) {
     const eligibleCount = eligibleAdapters().length;
     if (eligibleCount === 0) {

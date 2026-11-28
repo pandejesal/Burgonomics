@@ -1228,7 +1228,7 @@ describe("dispatch webhooks (DR10)", () => {
   });
 });
 
-describe("COD dispatch readiness uses BOTH the order snapshot and current approval", () => {
+describe("payable COD dispatch is refused at launch regardless of legacy readiness", () => {
   const cod = {
     orderType: "delivery",
     paymentChannel: "cash",
@@ -1236,10 +1236,10 @@ describe("COD dispatch readiness uses BOTH the order snapshot and current approv
     cashDuePaise: 12345,
   };
 
-  it("does not let a cheaper courier enabled after checkout win over the snapshot", async () => {
+  it("refuses a payable cash delivery even when legacy flags make both couriers ready", async () => {
     config.porter.enabled = false;
-    // Checkout snapshot allowed ONLY Shadowfax. Borzo (the cheaper mock quote)
-    // was enabled on the branch afterwards; it must still be ineligible.
+    // Checkout snapshot allowed ONLY Shadowfax; the branch later enabled Borzo
+    // too. At launch neither legacy flag may authorise a cash booking.
     seedOrder("ord_cod_newcheap", {
       ...cod,
       cashOnDelivery: {
@@ -1251,11 +1251,11 @@ describe("COD dispatch readiness uses BOTH the order snapshot and current approv
       courierCod: { enabled: true, providers: { shadowfax: true, borzo: true } },
     };
 
-    // A stale quoted fare forces DR7 confirmation; the provider in that
-    // response is the quote that would be COMMITTED. It must be Shadowfax.
-    const res = await dispatchBook({ orderId: "ord_cod_newcheap", quotedFare: 1 });
-    expect(res.needsFareConfirm).toBe(true);
-    expect(res.provider).toBe("shadowfax");
+    await expect(
+      dispatchBook({ orderId: "ord_cod_newcheap", quotedFare: 1 })
+    ).rejects.toMatchObject({ code: "COURIER_COD_DISABLED", statusCode: 409 });
+    expect(fetchCalls).toHaveLength(0);
+    expect(docOf("ord_cod_newcheap").dispatchStatus).toBeUndefined();
   });
 
   it("refuses when no courier is eligible under both checks", async () => {
@@ -1299,7 +1299,7 @@ describe("COD dispatch readiness uses BOTH the order snapshot and current approv
     expect(docOf("ord_cod_badsnapshot").dispatchStatus).toBeUndefined();
   });
 
-  it("re-reads live readiness after fan-out and refuses a mid-quote revocation", async () => {
+  it("refuses a payable cash booking before fan-out, so no quote can be committed", async () => {
     config.porter.enabled = false;
     config.shadowfax.enabled = false;
     config.borzo.apiKey = "test_borzo_key";
@@ -1333,8 +1333,9 @@ describe("COD dispatch readiness uses BOTH the order snapshot and current approv
     await expect(
       dispatchBook({ orderId: "ord_cod_revoked_midquote", quotedFare: 1 })
     ).rejects.toMatchObject({ code: "COURIER_COD_DISABLED", statusCode: 409 });
-    expect(fetchCalls.some((c) => c.url.includes("/create-order"))).toBe(false);
-    // The claim was released, not left pending.
-    expect(docOf("ord_cod_revoked_midquote").dispatchStatus).toBeNull();
+    expect(fetchCalls).toHaveLength(0);
+    // No claim was ever taken: historical bookings replay read-only, new cash
+    // bookings never start a lease.
+    expect(docOf("ord_cod_revoked_midquote").dispatchStatus).toBeUndefined();
   });
 });

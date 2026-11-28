@@ -455,28 +455,33 @@ describe("F8 — full Customer-read field parity for server-created cash orders"
     expect(typeof doc.placedAt).toBe("string");
   });
 
-  it("writes every Customer-read field for a COD delivery order", async () => {
-    h.docs.set("delivery_fee_quotes/dfq_cash_1", {
-      uid: CUSTOMER,
-      branchId: "branch_a",
-      dropLat: 21.2,
-      dropLng: 72.8,
-      fee: 50,
-      expiresAt: Date.now() + 600_000,
-      usedByOrderId: null,
-    });
+  it("still writes every Customer-read field for a pre-launch COD delivery", async () => {
     const address = { lat: 21.2, lng: 72.8, city: "Surat", line1: "1 Main Road" };
-    await createCashOrder(
-      CUSTOMER,
-      baseInput({
-        store: STORE_SNAPSHOT,
-        orderType: "delivery",
-        address,
-        deliveryAddress: address,
-        deliveryQuoteId: "dfq_cash_1",
-        expectedTotalPaise: 16500,
-      }),
-    );
+    // New payable cash deliveries are refused at launch. Seed the historical
+    // shape from the server's own (takeaway) order write, then reflect it to the
+    // old delivery document so the independent Customer-field protection stays.
+    await createCashOrder(CUSTOMER, baseInput({ store: STORE_SNAPSHOT }));
+    const placed = h.docs.get(`orders/${ORDER}`);
+    const deliveryTotals = {
+      ...placed.totals,
+      deliveryFee: 50,
+      grandTotal: 165,
+      split: { ...placed.totals.split, totalAmountPaise: 16500 },
+    };
+    h.docs.set(`orders/${ORDER}`, {
+      ...placed,
+      orderType: "delivery",
+      fulfillment: "delivery",
+      fulfillmentType: "delivery",
+      address,
+      deliveryAddress: address,
+      deliveryQuoteId: "dfq_cash_1",
+      deliveryFee: 50,
+      total: 165,
+      cashDuePaise: 16500,
+      totals: deliveryTotals,
+      pricing: { ...placed.pricing, ...deliveryTotals },
+    });
     const doc = h.docs.get(`orders/${ORDER}`);
     expectFullCustomerCashShape(doc, {
       deliveryFee: 50,
@@ -582,7 +587,7 @@ describe("idempotency and ownership", () => {
   });
 });
 
-describe("delivery COD is priced from the persisted courier quote", () => {
+describe("delivery COD is refused at launch even with a legacy-ready branch", () => {
   const deliveryInput = (extra: Record<string, any> = {}) =>
     baseInput({
       orderType: "delivery",
@@ -600,7 +605,7 @@ describe("delivery COD is priced from the persisted courier quote", () => {
     expect(h.docs.has(`orders/${ORDER}`)).toBe(false);
   });
 
-  it("charges the quoted fee and claims the quote exactly once", async () => {
+  it("never creates or claims a payable cash delivery, even with courier flags ready", async () => {
     h.docs.set("delivery_fee_quotes/dfq_cash_1", {
       uid: CUSTOMER,
       branchId: "branch_a",
@@ -610,10 +615,12 @@ describe("delivery COD is priced from the persisted courier quote", () => {
       expiresAt: Date.now() + 600_000,
       usedByOrderId: null,
     });
-    const receipt = await createCashOrder(CUSTOMER, deliveryInput());
-    expect(receipt.totals.deliveryFee).toBe(50);
-    expect(receipt.cashDuePaise).toBe(16500);
-    expect(h.docs.get("delivery_fee_quotes/dfq_cash_1").usedByOrderId).toBe(ORDER);
+    await expect(createCashOrder(CUSTOMER, deliveryInput())).rejects.toMatchObject({
+      statusCode: 409,
+      code: "COURIER_COD_DISABLED",
+    });
+    expect(h.docs.has(`orders/${ORDER}`)).toBe(false);
+    expect(h.docs.get("delivery_fee_quotes/dfq_cash_1").usedByOrderId).toBeNull();
   });
 
   it("refuses another customer's quote and an expired one", async () => {

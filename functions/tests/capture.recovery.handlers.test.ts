@@ -183,17 +183,21 @@ describe('cycle 11 settlement HTTP handlers', () => {
   const payment = (statementId: string, reference: string, settledNetPaise: number, additionalPayment = false) =>
     post('markPaid', { statementId, reference, paidOn: '2026-11-14', settledNetPaise, additionalPayment });
 
-  it('charges the owner’s flat fee even when legacy fields disagree and splits branch UPI from cash', async () => {
+  it('honours settlementFee over monthlyFee and splits branch UPI from cash', async () => {
     store.docs.set('branches/br', { name: 'Kitchen', active: true, monthlyFee: 2500, settlementFee: 3500, createdAt: OLD - 5000 });
     for (const [id, paymentMethod, grandTotal] of [['cash', 'cod', 100], ['digital', 'upi', 200]] as const) {
       store.docs.set(`orders/${id}`, { branchId: 'br', settlementEffectiveAtMs: OLD, status: { code: 'COMPLETED' }, customerId: 'cust_walkin', paymentMethod, pricing: { grandTotal } });
     }
     const response = await generate();
     expect(response.status).toBe(201);
-    expect(await response.json()).toMatchObject({ platformFeePaise: 200000, onlineCollectedPaise: 0, cashCollectedPaise: 10000, branchUpiCollectedPaise: 20000, netPayablePaise: -200000 });
+    expect(await response.json()).toMatchObject({ platformFeePaise: 350000, platformFeeSource: 'settlementFee', onlineCollectedPaise: 0, cashCollectedPaise: 10000, branchUpiCollectedPaise: 20000, netPayablePaise: -350000 });
   });
 
   it('records only the signed amount evidenced and carries the first reference across regeneration', async () => {
+    // Pin the fee the deployed resolver would charge (settlementFee -> monthlyFee -> Rs 2,000
+    // default). `beforeEach` seeds settlementFee: 0, which is a VALID zero fee, so the statement
+    // would have no delta and the first payment would be refused as SETTLEMENT_ZERO_DELTA.
+    store.docs.set('branches/br', { name: 'Kitchen', active: true, settlementFee: 2000, monthlyFee: 2500, createdAt: OLD - 5000 });
     const s1 = await (await generate()).json();
     const first = await payment(s1.id, 'UTR1', -50000);
     expect(await first.json()).toMatchObject({ statement: { paidStatus: 'unpaid', outstandingPaise: -150000, payments: [{ settledNetPaise: -50000 }] } });

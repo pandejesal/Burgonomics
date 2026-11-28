@@ -3,13 +3,14 @@
  *
  * Pure helpers shared by the branch COD gate and the two courier adapters.
  * No Firestore, no network, no client input: the amount always comes from the
- * server-written `cashDuePaise`. The one imported type lets a provider-specific
- * refusal walk to the branch's other ready courier at book time.
+ * server-written `cashDuePaise`. The typed provider refusal keeps the router's
+ * failover classification; readiness helpers remain for historical reads only.
  *
- * Owner decision 2026-11-22: Burgonomics has no in-house riders yet, so every
- * COD DELIVERY is carried by Borzo or Shadowfax and that rider must collect the
- * cash. Until the owner explicitly configures a branch/provider readiness flag,
- * delivery COD stays OFF and the customer is told cash is takeaway-only.
+ * Owner decision 2026-11-26 (SUPERSEDES the 2026-11-22 courier-COD launch):
+ * there is NO cash on delivery at launch. Legacy branch/provider readiness flags
+ * are kept only to describe history; they can never authorise a PAYABLE cash
+ * delivery checkout or a new/rebooked courier booking. A server-verified zero
+ * due collects nothing and follows the ordinary prepaid path.
  */
 
 import { ProviderDispatchError } from "../types";
@@ -22,8 +23,8 @@ export interface CodCourierReadiness {
 }
 
 export const COURIER_COD_DISABLED_MESSAGE =
-  "Courier cash collection is not enabled for this branch yet. " +
-  "Cash is available for takeaway only. Please pay online or choose takeaway.";
+  "Delivery orders must be paid online. Courier cash collection is not available at launch. " +
+  "Cash is available for takeaway and dine-in only.";
 
 export const DEFAULT_COURIER_COD_READINESS: CodCourierReadiness = {
   enabled: false,
@@ -168,27 +169,22 @@ export function borzoMoneyString(paise: number): string {
 }
 
 /**
- * Per-provider booking gate. Called by each courier adapter so a branch that
- * enabled only Borzo keeps its Shadowfax quotes for ONLINE orders while never
- * booking a COD delivery with an unready provider. The typed `not_serviced`
- * refusal lets the router walk to the branch's OTHER ready courier.
+ * Per-provider booking/payload gate. At launch NO payable cash delivery may be
+ * booked by any courier, regardless of legacy readiness flags in the order
+ * snapshot or the branch. The typed `not_serviced` refusal keeps the router's
+ * normal failover classification; it simply never finds a ready provider for
+ * cash. A server-verified zero due has nothing to collect and stays allowed.
  */
 export function assertCourierCodProviderReady(
   order: Record<string, any> | undefined,
   provider: CourierProviderId,
-  current?: CodCourierReadiness
+  _current?: CodCourierReadiness
 ): void {
   if (!isCourierCashDelivery(order)) return;
-  const snapshot = resolveCourierCodReadiness(order?.cashOnDelivery?.courierCod);
-  // The order snapshot proves the checkout decision; the CURRENT branch flag
-  // proves it was not revoked afterwards. Booking/rebooking requires both.
-  if (!courierCodReady(snapshot, provider) || (current !== undefined && !courierCodReady(current, provider))) {
-    throw new ProviderDispatchError(
-      provider,
-      "not_serviced",
-      `${provider} cash collection is not enabled for this branch yet. ` +
-        "Cash is available for takeaway only. Please pay online or choose takeaway."
-    );
+  // Fail closed on a missing/blank amount before applying the launch policy.
+  const cashDue = courierCashDuePaise(order);
+  if (cashDue !== null && cashDue > 0) {
+    throw new ProviderDispatchError(provider, "not_serviced", COURIER_COD_DISABLED_MESSAGE);
   }
 }
 
@@ -215,12 +211,16 @@ export async function loadCurrentCourierCodReadiness(
   }
 }
 
-/** Booking/rebooking gate: order snapshot AND the branch's current approval. */
+/**
+ * Common NEW-booking/rebooking gate for both courier adapters. No branch read
+ * and no legacy flag can change the launch answer for a payable cash delivery;
+ * an existing live booking is replayed read-only by the router before this is
+ * ever reached, so history, status and reconciliation are untouched.
+ */
 export async function assertCourierCodBookingAllowed(
   order: Record<string, any> | undefined,
   provider: CourierProviderId
 ): Promise<void> {
   if (!isCourierCashDelivery(order)) return;
-  const current = await loadCurrentCourierCodReadiness(order?.branchId);
-  assertCourierCodProviderReady(order, provider, current);
+  assertCourierCodProviderReady(order, provider);
 }

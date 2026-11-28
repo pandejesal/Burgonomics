@@ -116,21 +116,21 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
 });
 
-describe("Borzo COD fields in the ACTUAL outgoing POST", () => {
-  it("sends taking_amount and the COD switch on the customer drop point", async () => {
-    const res = await borzoAdapter.book(ctx());
-    expect(res.kind).toBe("booked");
-    expect(posts).toHaveLength(1);
-    const body = posts[0].body;
-    expect(body.points).toHaveLength(2);
-    expect(body.points[0]).not.toHaveProperty("taking_amount");
-    expect(body.points[0]).not.toHaveProperty("is_cod_cash_voucher_required");
-    expect(body.points[1]).toMatchObject({
-      taking_amount: "123.45",
-      is_cod_cash_voucher_required: true,
+describe("no COD cash POST is emitted for a payable delivery", () => {
+  it("sends ZERO POSTs even when the branch and order snapshot are legacy-ready", async () => {
+    await expect(borzoAdapter.book(ctx())).rejects.toMatchObject({
+      provider: "borzo",
+      kind: "not_serviced",
     });
-    expect(body).not.toHaveProperty("taking_amount");
-    expect(body).not.toHaveProperty("is_order_payment_here");
+    expect(posts).toHaveLength(0);
+  });
+
+  it("sends ZERO POSTs from dispatchBook for a payable COD order", async () => {
+    await expect(dispatchBook({ orderId: "ord_wire_cod" })).rejects.toMatchObject({
+      code: "COURIER_COD_DISABLED",
+      statusCode: 409,
+    });
+    expect(posts).toHaveLength(0);
   });
 
   it("sends ZERO POSTs when readiness was revoked after checkout", async () => {

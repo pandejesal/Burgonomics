@@ -305,6 +305,11 @@ export async function markShadowfaxDispatchReady(clientOrderId: string, timestam
  * have the courier hand over goods the customer never paid for.
  */
 function paidFlag(ctx: DispatchQuoteContext): string {
+  // Launch policy: no courier collects cash. A server-owned cash order is
+  // therefore prepaid to the courier ("true"); a verified zero due has nothing
+  // to collect. Payable cash never reaches a booking (shared guard), and a
+  // gateway order keeps its own completed-status rule.
+  if (isServerCashOrder(ctx.order)) return "true";
   const status = String(ctx.order?.paymentStatus || "").toLowerCase();
   return status === "completed" || status === "paid" ? "true" : "false";
 }
@@ -324,7 +329,9 @@ function orderValueInr(ctx: DispatchQuoteContext): number {
   // displayed grand total (which may include online-only adjustments).
   if (isServerCashOrder(ctx.order)) {
     const cashDue = courierCashDuePaise(ctx.order);
-    if (cashDue !== null) return Number((cashDue / 100).toFixed(2));
+    // Only a server-verified zero due is a real prepaid value at launch; a
+    // payable cash order is refused before booking and uses the priced total.
+    if (cashDue === 0) return 0;
   }
   return (
     pickFiniteNumber(

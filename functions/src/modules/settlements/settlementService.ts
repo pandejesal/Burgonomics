@@ -339,7 +339,7 @@ export async function generateSettlementStatement(
   summary.captureUnresolved = unresolved.count;
   summary.unresolvedTruncated = unresolved.truncated;
 
-  const fee = resolveSettlementFeePaise();
+  const fee = resolveSettlementFeePaise(branchData);
   const traded = summary.onlineOrders > 0 || summary.cashOrders > 0 || summary.branchUpiOrders > 0;
   const feeApplicable = isBranchFeeApplicable(
     {

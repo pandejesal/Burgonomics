@@ -54,7 +54,7 @@ vi.mock("firebase-admin", () => {
   };
 });
 
-import { savePorterManualBooking } from "../src/modules/dispatch/dispatch.router";
+import { dispatchBook, savePorterManualBooking } from "../src/modules/dispatch/dispatch.router";
 import { porterAdapter } from "../src/modules/dispatch/providers/porter.adapter";
 import { bookPorterRider, rebookPorterRider } from "../src/modules/porter/porter.service";
 
@@ -115,6 +115,19 @@ describe("Porter cannot take a COD delivery", () => {
     await expect(
       savePorterManualBooking({ orderId: "ord_cod_porter", porterOrderId: "POR-COD-1" })
     ).rejects.toMatchObject({ code: "COURIER_COD_DISABLED", statusCode: 409 });
+  });
+
+  it("refuses a NEW booking with ZERO provider calls even with a legacy-ready branch", async () => {
+    savedDocs["branches/branch_a"] = {
+      phone: "+91 98250 12345",
+      cashOnDelivery: { courierCod: codOrder.cashOnDelivery.courierCod },
+    };
+    savedDocs["orders/ord_cod_book"] = { ...codOrder };
+    await expect(dispatchBook({ orderId: "ord_cod_book" })).rejects.toMatchObject({
+      code: "COURIER_COD_DISABLED",
+      statusCode: 409,
+    });
+    expect(postCalls()).toHaveLength(0);
   });
 
   it("makes ZERO provider calls when /porter/book is used for a COD order", async () => {

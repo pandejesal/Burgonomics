@@ -13,7 +13,7 @@ describe("checkout advertises the server's courier-COD decision", () => {
     );
     expect(cashOnDelivery.enabled).toBe(false);
     expect(cashOnDelivery.maxOrderValuePaise).toBe(500_000);
-    expect(cashOnDelivery.reason).toMatch(/takeaway only/i);
+    expect(cashOnDelivery.reason).toMatch(/paid online/i);
   });
 
   it("leaves takeaway cash enabled with no reason", () => {
@@ -23,12 +23,22 @@ describe("checkout advertises the server's courier-COD decision", () => {
     });
   });
 
-  it("enables delivery cash only when an explicit courier is ready", () => {
+  it("never advertises delivery cash even with an explicitly ready courier", () => {
     const config = {
       ...defaultCashOnDeliveryConfig(),
       courierCod: { enabled: true, providers: { borzo: true, shadowfax: false } },
     };
     expect(effectiveCashOnDeliveryForCheckout(config, "delivery")).toEqual({
+      enabled: false,
+      maxOrderValuePaise: 500_000,
+      reason: expect.stringMatching(/paid online/i),
+    });
+    // Counter cash is untouched by the legacy courier flags.
+    expect(effectiveCashOnDeliveryForCheckout(config, "takeaway")).toEqual({
+      enabled: true,
+      maxOrderValuePaise: 500_000,
+    });
+    expect(effectiveCashOnDeliveryForCheckout(config, "dinein")).toEqual({
       enabled: true,
       maxOrderValuePaise: 500_000,
     });

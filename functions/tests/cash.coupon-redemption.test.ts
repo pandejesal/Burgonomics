@@ -338,13 +338,12 @@ describe("zero-due online checkout via the cash order handler", () => {
     expect(result).toMatchObject({
       status: 409, body: { code: "PRICE_CHANGED", totals: { split: { totalAmountPaise: 14500 } } },
     });
-    // Positive cash remains valid only through the ordinary cash lane.
+    // A PAYABLE delivery is never a cash order at launch, even with a ready
+    // courier flag; the zero-only lane must not become a fake capture either.
     expect(await submit({ ...checkout, expectedTotalPaise: 14500 })).toMatchObject({
-      status: 201, body: { cashDuePaise: 14500 },
+      status: 409, body: { code: "COURIER_COD_DISABLED" },
     });
-    expect(await submit({ ...checkout, zeroDueOnly: true })).toMatchObject({
-      status: 409, body: { code: "IDEMPOTENCY_CONFLICT" },
-    });
+    expect(h.docs.has(`orders/${ORDER}`)).toBe(false);
   });
 });
 
@@ -358,7 +357,7 @@ describe("cooking notes on cash kitchen tickets", () => {
     expect(payload.orderinfo.OrderInfo.OrderItem.details[0].description).toBe(note);
   }
 
-  it.each(["cash", "zero-due", "dinein", "delivery"])("preserves the %s cash line note from request to order and KOT", async (mode) => {
+  it.each(["cash", "zero-due", "dinein"])("preserves the %s cash line note from request to order and KOT", async (mode) => {
     const zeroDueOnly = mode === "zero-due";
     h.docs.set("branches/branch_a", { ...h.docs.get("branches/branch_a"), packagingFee: 0,
       ...(zeroDueOnly ? { cashOnDelivery: { enabled: false } } : {}) });
@@ -387,6 +386,23 @@ describe("cooking notes on cash kitchen tickets", () => {
     assertNote(body.orderId, 109);
   });
 
+  it("refuses a payable delivery cash note order before any KOT is written", async () => {
+    h.docs.set("branches/branch_a", { ...h.docs.get("branches/branch_a"), packagingFee: 0 });
+    h.docs.set("products/burger_1", { ...h.docs.get("products/p1"), price: 109 });
+    h.docs.set(`users/${CUSTOMER}/addresses/saved_home`, deliveryAddress);
+    const body = {
+      orderId: ORDER, attemptId: "cash_note_delivery", storeId: "s1",
+      orderType: "delivery", items: [{ productId: "burger_1", quantity: 1, notes: note }],
+      expectedTotalPaise: 15900, addressId: "saved_home", deliveryQuoteId: "dfq_coupon_1",
+    };
+    const status = vi.fn().mockReturnThis();
+    const json = vi.fn();
+    await handleCreateCashOrder({ user: { uid: CUSTOMER }, body } as any, { status, json } as any);
+    expect(status).toHaveBeenCalledWith(409);
+    expect(json).toHaveBeenCalledWith(expect.objectContaining({ code: "COURIER_COD_DISABLED" }));
+    expect(h.docs.has(`orders/${ORDER}`)).toBe(false);
+  });
+
   it("preserves an optional walk-in item note without replacing the order note", async () => {
     const status = vi.fn().mockReturnThis();
     const json = vi.fn();
@@ -403,45 +419,18 @@ describe("cooking notes on cash kitchen tickets", () => {
 });
 
 describe("F9 — coupon redemption on cash orders", () => {
-  it("keeps all reads before writes and prices a delivery COD coupon with the right bill fields", async () => {
-    // 100 food − 20 coupon + 15 packing + 50 quoted delivery = ₹145.
-    const receipt = await createCashOrder(CUSTOMER, deliveryInput());
-    expect(receipt).toMatchObject({
-      orderId: ORDER,
-      replayed: false,
-      cashDuePaise: 14500,
-      totals: {
-        foodSubtotal: 100,
-        discount: 20,
-        packagingFee: 15,
-        deliveryFee: 50,
-        grandTotal: 145,
-        split: { totalAmountPaise: 14500 },
-      },
+  it("refuses a payable delivery COD coupon before any order, quote claim or redemption", async () => {
+    // Launch policy (26 Nov 2026): delivery is online-only even when the
+    // branch carries ready legacy courier flags. Nothing may be committed.
+    await expect(createCashOrder(CUSTOMER, deliveryInput())).rejects.toMatchObject({
+      statusCode: 409,
+      code: "COURIER_COD_DISABLED",
     });
-    const doc = h.docs.get(`orders/${ORDER}`);
-    expect(doc).toMatchObject({
-      couponCode: CODE,
-      promo: { code: CODE, discount: 20 },
-      subtotal: 100,
-      tax: 3.81,
-      total: 145,
-      cashDuePaise: 14500,
-      totals: {
-        subtotal: 100,
-        promoDiscount: 20,
-        taxes: 3.81,
-        packingFee: 15,
-        deliveryFee: 50,
-        grandTotal: 145,
-        discount: 20,
-      },
-    });
-    expect(h.docs.get("delivery_fee_quotes/dfq_coupon_1").usedByOrderId).toBe(ORDER);
-    // Committed at creation: there is no payment step to wait for.
-    expect(redemptionDoc()).toMatchObject({ code: CODE, orderId: ORDER, status: "committed", discount: 20 });
-    expect(statsDoc()).toMatchObject({ code: CODE, committed: 1 });
-    expect(usageDoc()).toMatchObject({ code: CODE, customerId: CUSTOMER, committed: 1 });
+    expect(h.docs.has(`orders/${ORDER}`)).toBe(false);
+    expect(h.docs.get("delivery_fee_quotes/dfq_coupon_1").usedByOrderId).toBeNull();
+    expect(redemptionDoc()).toBeUndefined();
+    expect(statsDoc()).toBeUndefined();
+    expect(usageDoc()).toBeUndefined();
   });
 
   it("prices a takeaway cash coupon without a courier quote", async () => {

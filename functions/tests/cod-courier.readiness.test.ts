@@ -6,6 +6,7 @@ import {
   resolveCashOnDeliveryConfig,
 } from "../src/modules/payments/branchPricing";
 import {
+  assertCourierCodBookingAllowed,
   assertCourierCodProviderReady,
   borzoMoneyString,
   codReadyQuotes,
@@ -26,7 +27,7 @@ const baseOrder = (extra: Record<string, any> = {}) => ({
 });
 
 describe("courier COD readiness (off until the owner confirms)", () => {
-  it("is OFF by default for every provider and refuses delivery COD with a takeaway-only message", () => {
+  it("refuses payable delivery cash by default and keeps takeaway/dine-in cash", () => {
     const readiness = resolveCourierCodReadiness(undefined);
     expect(readiness.enabled).toBe(false);
     expect(courierCodReady(readiness, "borzo")).toBe(false);
@@ -34,6 +35,7 @@ describe("courier COD readiness (off until the owner confirms)", () => {
 
     const config = { ...defaultCashOnDeliveryConfig(), courierCod: readiness };
     expect(() => assertCashOnDeliveryAllowed(config, 12345, "takeaway")).not.toThrow();
+    expect(() => assertCashOnDeliveryAllowed(config, 12345, "dinein")).not.toThrow();
     expect(() => assertCashOnDeliveryAllowed(config, 12345, "delivery")).toThrowError(
       expect.objectContaining({
         code: "COURIER_COD_DISABLED",
@@ -41,34 +43,40 @@ describe("courier COD readiness (off until the owner confirms)", () => {
       })
     );
     expect(() => assertCashOnDeliveryAllowed(config, 12345, "delivery")).toThrow(
-      /takeaway only/i
+      /paid online/i
     );
   });
 
-  it("is per provider: a Borzo-only branch still refuses Shadowfax COD", () => {
+  it("ignores legacy per-provider readiness for a payable cash delivery", () => {
     const readiness = resolveCourierCodReadiness({ enabled: true, providers: { borzo: true } });
     expect(courierCodReady(readiness, "borzo")).toBe(true);
     expect(courierCodReady(readiness, "shadowfax")).toBe(false);
 
     const order = baseOrder({ cashOnDelivery: { courierCod: readiness } });
-    expect(() => assertCourierCodProviderReady(order, "borzo")).not.toThrow();
-    // A typed not_serviced refusal is what lets the router walk to Borzo.
+    // Legacy flags still describe readiness, but cannot authorise a cash booking.
+    expect(() => assertCourierCodProviderReady(order, "borzo")).toThrowError(
+      expect.objectContaining({ provider: "borzo", kind: "not_serviced" })
+    );
     expect(() => assertCourierCodProviderReady(order, "shadowfax")).toThrowError(
       expect.objectContaining({ provider: "shadowfax", kind: "not_serviced" })
     );
 
     const config = { ...defaultCashOnDeliveryConfig(), courierCod: readiness };
-    expect(() => assertCashOnDeliveryAllowed(config, 12345, "delivery")).not.toThrow();
+    expect(() => assertCashOnDeliveryAllowed(config, 12345, "delivery")).toThrowError(
+      expect.objectContaining({ code: "COURIER_COD_DISABLED", statusCode: 409 })
+    );
   });
 
-  it("stops a booking when readiness was revoked after checkout", () => {
+  it("refuses a payable cash booking even when the order snapshot and branch both say ready", async () => {
     const readyReadiness = resolveCourierCodReadiness({ enabled: true, providers: { borzo: true } });
-    const order = baseOrder({ cashOnDelivery: { courierCod: readyReadiness } });
-    expect(() => assertCourierCodProviderReady(order, "borzo", readyReadiness)).not.toThrow();
-    // Snapshot still says yes, but the branch's current approval is OFF.
-    expect(() =>
-      assertCourierCodProviderReady(order, "borzo", resolveCourierCodReadiness(undefined))
-    ).toThrowError(expect.objectContaining({ provider: "borzo", kind: "not_serviced" }));
+    const order = baseOrder({
+      branchId: undefined,
+      cashOnDelivery: { courierCod: readyReadiness },
+    });
+    expect(() => assertCourierCodProviderReady(order, "borzo", readyReadiness)).toThrowError(
+      expect.objectContaining({ provider: "borzo", kind: "not_serviced" })
+    );
+    await expect(assertCourierCodBookingAllowed(order, "borzo")).rejects.toThrow(/paid online/i);
   });
 
   it("filters Porter and unready quotes before ranking, fare confirm and booking", () => {
@@ -109,6 +117,28 @@ describe("courier COD readiness (off until the owner confirms)", () => {
     );
     expect(parsed.courierCod?.enabled).toBe(true);
     expect(courierCodReady(parsed.courierCod, "shadowfax")).toBe(true);
+  });
+
+  it("keeps a server-verified zero-due cash order free of any collection instruction", async () => {
+    const order = baseOrder({ cashDuePaise: 0, branchId: undefined });
+    expect(courierCashDuePaise(order)).toBe(0);
+    expect(() => assertCourierCodProviderReady(order, "borzo")).not.toThrow();
+    await expect(assertCourierCodBookingAllowed(order, "borzo")).resolves.toBeUndefined();
+  });
+
+  it("fails closed on a missing server cash amount even with a legacy-ready flag", async () => {
+    const readyReadiness = resolveCourierCodReadiness({ enabled: true, providers: { borzo: true } });
+    const order = baseOrder({
+      cashDuePaise: undefined,
+      cashOnDelivery: { courierCod: readyReadiness },
+    });
+    expect(() => assertCourierCodProviderReady(order, "borzo")).toThrowError(
+      expect.objectContaining({ code: "COD_CASH_DUE_MISSING", statusCode: 409 })
+    );
+    await expect(assertCourierCodBookingAllowed(order, "borzo")).rejects.toMatchObject({
+      code: "COD_CASH_DUE_MISSING",
+      statusCode: 409,
+    });
   });
 });
 

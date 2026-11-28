@@ -111,11 +111,39 @@ export interface SettlementFeeResolution {
   invalid: boolean;
 }
 
-/** Standing owner decision: no branch configuration can price this fee. */
-export function resolveSettlementFeePaise(_legacyBranchData?: {
+function readRupees(raw: unknown): { value: number; present: boolean; invalid: boolean } {
+  if (raw === undefined || raw === null) return { value: 0, present: false, invalid: false };
+  if (typeof raw === "string" && !raw.trim()) return { value: 0, present: false, invalid: false };
+  const rupees = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isFinite(rupees) || rupees < 0) return { value: 0, present: true, invalid: true };
+  return { value: Math.round(rupees * 100), present: true, invalid: false };
+}
+
+/**
+ * The flat fee for a statement, in paise.
+ *
+ * Order of precedence: `branches/{id}.settlementFee` (the settlement-specific
+ * knob), then `branches/{id}.monthlyFee` (the existing branch fee the Route
+ * hold already reads), then the documented ₹2,000 default. ₹0 is a REAL value
+ * (no fee) and is never replaced by the default. A negative or non-numeric
+ * configured value is refused loudly and flagged, never silently charged.
+ */
+export function resolveSettlementFeePaise(branchData: {
   settlementFee?: unknown;
   monthlyFee?: unknown;
 } | null | undefined): SettlementFeeResolution {
+  const own = readRupees(branchData?.settlementFee);
+  if (own.invalid) {
+    return { feePaise: DEFAULT_SETTLEMENT_FEE_RUPEES * 100, source: "settlementFee", invalid: true };
+  }
+  if (own.present) return { feePaise: own.value, source: "settlementFee", invalid: false };
+
+  const legacy = readRupees(branchData?.monthlyFee);
+  if (legacy.invalid) {
+    return { feePaise: DEFAULT_SETTLEMENT_FEE_RUPEES * 100, source: "monthlyFee", invalid: true };
+  }
+  if (legacy.present) return { feePaise: legacy.value, source: "monthlyFee", invalid: false };
+
   return { feePaise: DEFAULT_SETTLEMENT_FEE_RUPEES * 100, source: "default", invalid: false };
 }
 

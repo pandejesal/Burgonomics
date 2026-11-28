@@ -116,28 +116,46 @@ beforeEach(() => {
   h.docs.set("stores/s1", { partnerBranchId: "branch_a" });
 });
 
-/** A real COD delivery order created through the server's own entry point. */
+/**
+ * A PRE-LAUNCH COD delivery, seeded as history. New payable delivery cash
+ * orders are refused now, so these hand-over/status/reconciliation tests start
+ * from an existing historical order instead of a forbidden new checkout. The
+ * server-written cash shape is still produced by createCashOrder (takeaway),
+ * then reflected to the old delivery document; no history is cancelled.
+ */
 async function createCodDelivery(orderId = ORDER, extra: Record<string, any> = {}) {
-  h.docs.set("delivery_fee_quotes/dfq_cod_1", {
-    uid: CUSTOMER,
-    branchId: "branch_a",
-    dropLat: 21.2,
-    dropLng: 72.8,
-    fee: 50,
-    expiresAt: Date.now() + 600_000,
-    usedByOrderId: null,
-  });
-  return createCashOrder(CUSTOMER, {
+  await createCashOrder(CUSTOMER, {
     orderId,
     storeId: "s1",
-    orderType: "delivery",
+    orderType: "takeaway",
     items: [{ productId: "p1", quantity: 1 }],
-    deliveryQuoteId: "dfq_cod_1",
-    address: { lat: 21.2, lng: 72.8, city: "Surat" },
-    deliveryAddress: { lat: 21.2, lng: 72.8, city: "Surat" },
-    expectedTotalPaise: 16500,
+    expectedTotalPaise: 11500,
+  });
+  const seeded = documentOf(orderId);
+  h.docs.set(`orders/${orderId}`, {
+    ...seeded,
+    orderType: "delivery",
+    fulfillment: "delivery",
+    fulfillmentType: "delivery",
+    deliveryAddress: { line1: "1 Main Road", lat: 21.2, lng: 72.8, city: "Surat" },
+    cashDuePaise: 16500,
+    pricing: {
+      ...seeded.pricing,
+      grandTotal: 165,
+      deliveryFee: 50,
+      split: { ...seeded.pricing.split, totalAmountPaise: 16500 },
+    },
+    totals: { ...seeded.totals, grandTotal: 165, deliveryFee: 50 },
+    total: 165,
+    deliveryFee: 50,
+    cashOnDelivery: {
+      maxOrderValuePaise: seeded.cashOnDelivery?.maxOrderValuePaise ?? 500000,
+      courierCod: { enabled: true, providers: { borzo: true, shadowfax: true } },
+    },
+    dispatchType: "manual_branch_terminal",
     ...extra,
   });
+  return documentOf(orderId);
 }
 
 function documentOf(orderId = ORDER) {

@@ -3,7 +3,6 @@ import type { PetpoojaPackaging } from "../petpooja/packaging";
 import {
   COURIER_COD_DISABLED_MESSAGE,
   type CodCourierReadiness,
-  anyCourierCodReady,
   defaultCourierCodReadiness,
   resolveCourierCodReadiness,
 } from "../dispatch/providers/cashCollection";
@@ -163,6 +162,17 @@ export function assertCashOnDeliveryAllowed(
   totalPaise: number,
   orderType?: string
 ): void {
+  // Launch policy (owner 2026-11-26): a PAYABLE delivery is online-only. This
+  // check precedes every legacy courier flag, so a "ready" branch snapshot can
+  // no longer authorise a cash delivery. Counter cash is unaffected, and a
+  // server-verified zero due (zeroDueOnly skips this guard entirely) still
+  // collects nothing.
+  if (orderType === "delivery" && typeof totalPaise === "number" && totalPaise > 0) {
+    const err: any = new Error(COURIER_COD_DISABLED_MESSAGE);
+    err.statusCode = 409;
+    err.code = "COURIER_COD_DISABLED";
+    throw err;
+  }
   const effective = config ?? defaultCashOnDeliveryConfig();
   if (effective.enabled !== true) {
     const err: any = new Error(
@@ -183,14 +193,8 @@ export function assertCashOnDeliveryAllowed(
     err.maxOrderValuePaise = cap;
     throw err;
   }
-  // COD DELIVERY is a different promise from counter cash: no in-house rider
-  // exists yet, so a courier must be explicitly ready to carry the money.
-  if (orderType === "delivery" && !anyCourierCodReady(effective.courierCod)) {
-    const err: any = new Error(COURIER_COD_DISABLED_MESSAGE);
-    err.statusCode = 409;
-    err.code = "COURIER_COD_DISABLED";
-    throw err;
-  }
+  // No legacy courier-readiness check remains here: at launch a payable
+  // delivery was already refused above, and a verified zero due collects nothing.
 }
 
 /**
@@ -204,7 +208,9 @@ export function effectiveCashOnDeliveryForCheckout(
 ): CashOnDeliveryConfig {
   const effective = config ?? defaultCashOnDeliveryConfig();
   const branchOff = effective.enabled !== true;
-  const courierOff = orderType === "delivery" && !anyCourierCodReady(effective.courierCod);
+  // The advertised flag follows the same launch rule as the create guard:
+  // delivery cash is OFF even when legacy courier flags say ready.
+  const courierOff = orderType === "delivery";
   if (!branchOff && !courierOff) {
     return { enabled: true, maxOrderValuePaise: effective.maxOrderValuePaise };
   }

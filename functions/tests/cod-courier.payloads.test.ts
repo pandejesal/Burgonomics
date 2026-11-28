@@ -8,7 +8,7 @@ import {
 
 const ready = { enabled: true, providers: { borzo: true, shadowfax: true } };
 
-const order = (cash: boolean) => ({
+const order = (cash: boolean, cashDuePaise = 12345) => ({
   orderType: "delivery",
   branchId: "branch_a",
   branchName: "Burgonomics Surat",
@@ -23,15 +23,15 @@ const order = (cash: boolean) => ({
   paymentMethod: cash ? "cod" : "upi",
   payment: { method: cash ? "cod" : "upi", status: cash ? "pending" : "completed" },
   paymentStatus: cash ? "pending" : "completed",
-  cashDuePaise: cash ? 12345 : 0,
+  cashDuePaise: cash ? cashDuePaise : 0,
   pricing: { grandTotal: 999 },
   cashOnDelivery: { courierCod: ready },
   items: [],
 });
 
-const ctx = (cash: boolean): any => ({
+const ctx = (cash: boolean, cashDuePaise = 12345): any => ({
   orderId: "order_cod_1",
-  order: order(cash),
+  order: order(cash, cashDuePaise),
   customerName: "Asha",
   customerPhone: "9999988888",
   pickup: { lat: 21.18, lng: 72.81 },
@@ -40,43 +40,53 @@ const ctx = (cash: boolean): any => ({
 
 // The wire body is what the vendor sees; assert the SERIALIZED POST, not just
 // an in-memory builder result.
-const posted = (cash: boolean) => JSON.parse(JSON.stringify(buildBorzoBookingPayload(ctx(cash))));
+const posted = (cash: boolean, cashDuePaise = 12345) =>
+  JSON.parse(JSON.stringify(buildBorzoBookingPayload(ctx(cash, cashDuePaise))));
 
-describe("Borzo COD fields sit on the customer drop point", () => {
-  it("posts taking_amount and is_cod_cash_voucher_required on the drop point for COD", () => {
-    const payload = posted(true);
-    expect(payload.points).toHaveLength(2);
-    expect(payload.points[0]).not.toHaveProperty("taking_amount");
-    expect(payload.points[0]).not.toHaveProperty("is_cod_cash_voucher_required");
-    expect(payload.points[1]).toMatchObject({
-      taking_amount: "123.45",
-      is_cod_cash_voucher_required: true,
-    });
-    // Not at the top level, and not the old non-COD switch.
-    expect(payload).not.toHaveProperty("taking_amount");
-    expect(payload).not.toHaveProperty("is_order_payment_here");
-    expect(payload.points[1]).not.toHaveProperty("is_order_payment_here");
+describe("no rider cash instruction is built for a payable COD order", () => {
+  it("throws before a Borzo payload can carry taking_amount on the drop point", () => {
+    expect(() => buildBorzoBookingPayload(ctx(true))).toThrow(/paid online/i);
   });
 
-  it("posts no COD keys anywhere for a prepaid order", () => {
+  it("throws before a Shadowfax place-order can carry a collection instruction", () => {
+    expect(() => buildShadowfaxOrderDetails(ctx(true))).toThrow(/paid online/i);
+    // Serviceability is a quote, not a booking: it must not advertise cash either.
+    expect(buildShadowfaxServiceabilityPayload(ctx(true))).not.toMatchObject({ paid: "false" });
+  });
+
+  it("keeps the prepaid payload shape and its no-COD-keys protection", () => {
     const payload = posted(false);
+    expect(payload.points).toHaveLength(2);
     for (const point of payload.points) {
       expect(point).not.toHaveProperty("taking_amount");
       expect(point).not.toHaveProperty("is_cod_cash_voucher_required");
       expect(point).not.toHaveProperty("is_order_payment_here");
     }
+    expect(payload).not.toHaveProperty("taking_amount");
+    expect(payload).not.toHaveProperty("is_order_payment_here");
+  });
+
+  it("emits no cash instruction for a server-verified zero-due cash order", () => {
+    const payload = posted(true, 0);
+    expect(payload.points).toHaveLength(2);
+    for (const point of payload.points) {
+      expect(point).not.toHaveProperty("taking_amount");
+      expect(point).not.toHaveProperty("is_cod_cash_voucher_required");
+      expect(point).not.toHaveProperty("is_order_payment_here");
+    }
+    expect(buildShadowfaxOrderDetails(ctx(true, 0))).toMatchObject({ paid: "true", order_value: 0 });
+    expect(buildShadowfaxServiceabilityPayload(ctx(true, 0))).toMatchObject({ paid: "true", order_value: 0 });
   });
 });
 
 describe("Shadowfax booking uses the documented paid/order_value pair", () => {
-  it("sends paid false and the server cash due as order_value for COD", () => {
-    const serviceability = buildShadowfaxServiceabilityPayload(ctx(true));
-    const details = buildShadowfaxOrderDetails(ctx(true));
-    expect(serviceability.paid).toBe("false");
-    expect(serviceability.order_value).toBe(123.45);
-    expect(details).toMatchObject({ paid: "false", order_value: 123.45, client_order_id: "order_cod_1" });
+  it("never sends paid false or a cash amount for a payable COD order", () => {
+    expect(buildShadowfaxServiceabilityPayload(ctx(true))).toMatchObject({ paid: "true" });
+    expect(() => buildShadowfaxOrderDetails(ctx(true))).toThrow(/paid online/i);
+    // The documented shape stays pinned: no invented collection key.
+    const details = buildShadowfaxOrderDetails(ctx(true, 0));
     expect(details).not.toHaveProperty("cod_amount");
-    expect(details.order_value).not.toBe(999);
+    expect(details).toMatchObject({ client_order_id: "order_cod_1" });
   });
 
   it("keeps prepaid semantics: paid true and the priced order value", () => {
