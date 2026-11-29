@@ -1,4 +1,4 @@
-# Backend (Firebase functions/) CI — R16 backend CI placement repair, 2026-10-13.
+# Backend (Firebase functions/) CI â€” R16 backend CI placement repair, 2026-10-13.
 #
 # Why this file exists at the repo root: GitHub Actions only discovers workflows
 # under the repository-root .github/workflows/ directory. The pre-existing
@@ -54,7 +54,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: pandejesal/Burgonomics-App
-          ref: e19fcf7c8fae117a3f5ee8673aa53eeef46482e7
+          ref: 1ec1015584511eb8a40ce784aa2f40bef2099e5c
           path: burgonomics-foundation-core
           persist-credentials: false
 
@@ -62,7 +62,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: pandejesal/Burgonomics-Partner
-          ref: 5600aaa665e9c3356990c794bc77c4d7bc92a783
+          ref: 3f8ce6812e6f61d0671fd3db63897ac5f9df0f8b
           path: burgonomics-partner
           persist-credentials: false
 
