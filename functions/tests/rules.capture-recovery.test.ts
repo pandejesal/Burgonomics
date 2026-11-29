@@ -20,7 +20,12 @@ describe("orders update: capture-fulfilment recovery keys are server-owned", () 
   const serverOwnedSlice = () => {
     const start = source.indexOf("function orderServerOwnedKeys()");
     expect(start).toBeGreaterThan(-1);
-    return source.slice(start, start + 4000);
+    // The function's own closing brace, not a magic byte budget: the list grows
+    // (G5 added six keys in 2026-11) and a fixed window silently stops seeing
+    // the tail of it.
+    const end = source.indexOf("\n    }", start);
+    expect(end).toBeGreaterThan(start);
+    return source.slice(start, end);
   };
 
   it.each(["captureFulfillment", "captureFulfillmentState", "captureStall"])(
