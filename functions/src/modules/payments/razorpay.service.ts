@@ -39,6 +39,7 @@ import {
 import { PAYMENT_INTENT_TTL_MS } from "./lifetimes";
 import { resolveBranchId } from "./branchResolver";
 import { assertOutletOpenForOnlineOrders } from "./outletStatus";
+import { assertDeliveryMinimum } from "./deliveryMinimum";
 import { settlementCapturePending, isProviderConfirmedCapture, isManuallyConfirmedCapture, processedRefundMap, withoutProcessedRefund } from "../settlements/settlementMath";
 import { queueRefundCorrectionInTx } from "./settlementCaptureRecovery";
 import { ensureMonthlyFeeHold, applyRefundToMonthlyFee, type MonthlyFeeHold } from "./monthlyFee";
@@ -1357,7 +1358,7 @@ export async function createPaymentOrder(params: CreateOrderParams) {
     (typeof orderData.storeId === "string" && orderData.storeId.trim()) ||
     (typeof orderData.store?.id === "string" && orderData.store.id.trim()) ||
     "";
-  await assertOutletOpenForOnlineOrders({ storeId: docStoreId, branchId });
+  const storefront = await assertOutletOpenForOnlineOrders({ storeId: docStoreId, branchId });
   const orderType = orderDocType(orderData, params.orderType) as
     | "delivery"
     | "takeaway"
@@ -1581,6 +1582,17 @@ export async function createPaymentOrder(params: CreateOrderParams) {
     // The per-customer coupon limit applies to the customer who is paying.
     customerId: params.customerId,
     loyaltyPointsToRedeem,
+  });
+
+  // C6 (session 20261129): the delivery minimum, on the SERVER-priced food
+  // subtotal and the storefront this order resolved to. It used to exist only
+  // in the customer app's /payment preflight, which the primary /checkout path
+  // never calls. Refused here - before the pricing stamp, any coupon
+  // reservation and any gateway order.
+  assertDeliveryMinimum({
+    orderType,
+    foodSubtotal: pricing.foodSubtotal,
+    minOrderAmount: storefront?.data?.pricing?.minOrderAmount,
   });
 
   // Grill-Coins redemption is refused above (D31-D33), so pricing can never

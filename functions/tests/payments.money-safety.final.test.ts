@@ -457,8 +457,10 @@ afterEach(() => {
 // ---------------------------------------------------------------------------
 describe("ITEM 1 — intent reuse re-checks availability without re-pricing", () => {
   const DROP = { lat: 23.0338, lng: 72.5262 };
+  // Two burgers: a delivery basket must clear the Rs 149 delivery minimum (C6,
+  // 2026-11-29) or createPaymentOrder refuses it before reuse is ever reached.
   const DELIVERY_ITEMS = [
-    { id: "p1", productId: "p1", name: "Burger", price: 100, unitPrice: 100, quantity: 1 },
+    { id: "p1", productId: "p1", name: "Burger", price: 100, unitPrice: 100, quantity: 2 },
   ];
 
   const seedDelivery = () => {
@@ -499,7 +501,7 @@ describe("ITEM 1 — intent reuse re-checks availability without re-pricing", ()
     seedDelivery();
     const first: any = await createDelivery();
     expect(first.razorpayOrderId).toBeTruthy();
-    expect(first.amountPaise).toBe(14255);
+    expect(first.amountPaise).toBe(24255);
 
     // The retry after a dropped connection / refresh: the client re-sends the
     // checkout without the quote id. The QUIOTE is already bound to the order,
@@ -516,7 +518,7 @@ describe("ITEM 1 — intent reuse re-checks availability without re-pricing", ()
 
     expect(retry.reused).toBe(true);
     expect(retry.razorpayOrderId).toBe(first.razorpayOrderId);
-    expect(retry.amountPaise).toBe(14255);
+    expect(retry.amountPaise).toBe(24255);
     expect(retry.pricing.deliveryFee).toBe(42.55);
   });
 
