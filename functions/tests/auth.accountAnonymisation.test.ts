@@ -156,6 +156,7 @@ import {
   ticketAnonymisationPatch,
   quoteAnonymisationPatch,
   ANONYMISED_NAME,
+  REDACTED_TEXT,
   ANONYMISATION_LEDGER,
 } from "../src/modules/auth/accountAnonymisation";
 import { onUserDeletedCleanup } from "../src/modules/auth/triggers";
@@ -319,7 +320,9 @@ describe("order anonymisation keeps money and drops the person", () => {
     const ticket = store.get("support_tickets/tkt_1");
     expect(ticket.customerName).toBe(ANONYMISED_NAME);
     expect(ticket.customerPhone).toBeUndefined();
-    expect(ticket.subject).toBe("Cold food");
+    // F8 (2026-11-29): subject/description are customer free text and are now
+    // redacted too - the old expectation here pinned the leak.
+    expect(ticket.subject).toBe(REDACTED_TEXT);
     expect(counts.tickets).toBe(1);
 
     expect(store.get("chats/chat_1/messages/m1").senderName).toBe(ANONYMISED_NAME);

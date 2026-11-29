@@ -112,6 +112,7 @@ import {
   orderAnonymisationPatch,
   ticketAnonymisationPatch,
   ANONYMISED_NAME,
+  REDACTED_TEXT,
 } from "../src/modules/auth/accountAnonymisation";
 
 const UID = "u_r2_nested";
@@ -217,9 +218,13 @@ describe("ticket timeline no longer names the deleted customer", () => {
     expect(timeline[2].actorRole).toBe("staff");
 
     // The case itself survives.
-    expect(ticket.subject).toBe("Cold food");
+    // F8 (2026-11-29): subject and the customer's own event text are free text
+    // and are redacted too; these two expectations used to pin the leak.
+    expect(ticket.subject).toBe(REDACTED_TEXT);
     expect(ticket.status).toBe("open");
-    expect(timeline[1].message).toBe("still cold");
+    expect(timeline[1].message).toBe(REDACTED_TEXT);
+    // The staff reply keeps its words.
+    expect(timeline[2].message).toBe("sorry about that");
   });
 
   it("leaves neither the name nor the uid on any timeline event", async () => {
