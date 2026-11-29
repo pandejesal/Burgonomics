@@ -68,7 +68,11 @@ export function assertDeliveryOtpOrderActive(order: OrderRecord, handover = fals
       (method !== "cod" && method !== "cash") ||
       typeof due !== "number" ||
       !Number.isSafeInteger(due) ||
-      due <= 0 ||
+      // F5 (session 20261129): the zero-due lane (`zeroDueOnly`, e.g. a coupon
+      // covers the bill) is a real server-stamped cash order with nothing to
+      // collect. The code proves HAND-OVER, not payment, so `0` is valid;
+      // missing, negative, fractional or already-collected amounts are not.
+      due < 0 ||
       paymentStatuses.some((value) =>
         ["completed", "captured", "paid"].includes(normalized(value))
       ) ||
@@ -98,9 +102,18 @@ export function assertDeliveryOtpOrderActive(order: OrderRecord, handover = fals
   const capture = record(order.captureFulfillment);
   const refundStatuses = [order.refundStatus, payment.refundStatus, order["payment.refundStatus"]].filter((value) => value != null);
   const refunded = order.refundedTotalPaise;
+  // A zero-due order has no captured money; ANY refund against it is a review
+  // case, so the "refunded must stay below the basis" rule flips to "must be 0"
+  // instead of comparing 0 >= 0 (F5).
+  const refundExceedsBasis =
+    refunded != null &&
+    (typeof refunded !== "number" ||
+      !Number.isSafeInteger(refunded) ||
+      refunded < 0 ||
+      (paymentBasisPaise > 0 ? refunded >= paymentBasisPaise : refunded > 0));
   if (refundStatuses.some((value) => !["", "none", "partially_refunded"].includes(normalized(value))) ||
       order.refundActiveClaim != null || order.refundClaimedAt != null ||
-      (refunded != null && (typeof refunded !== "number" || !Number.isSafeInteger(refunded) || refunded < 0 || refunded >= paymentBasisPaise)) ||
+      refundExceedsBasis ||
       (order.captureFulfillment != null && (capture.state !== "fulfillable" || capture.paymentId !== capturePaymentId)) ||
       (order.captureFulfillmentState != null && !["confirmed", "fulfillable"].includes(normalized(order.captureFulfillmentState))) ||
       order.reconciliation != null) {
@@ -194,7 +207,8 @@ export function mintCashDeliveryOtp(
 ): MintedDeliveryOtp | undefined {
   if (order.paymentChannel !== "cash") return undefined;
   const due = order.cashDuePaise;
-  if (typeof due !== "number" || !Number.isSafeInteger(due) || due <= 0) return undefined;
+  // F5: `>= 0` - a zero-due cash delivery still needs its hand-over code.
+  if (typeof due !== "number" || !Number.isSafeInteger(due) || due < 0) return undefined;
   // Already handed over: the code was burnt and the cash is in the branch's hand.
   if (order.cashCollectedAt != null || order.cashCollectedPaise != null) return undefined;
   const payment = record(order.payment);
