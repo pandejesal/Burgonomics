@@ -1,4 +1,8 @@
 import { beforeAll, describe, expect, it } from "vitest";
+// Static, not `await import()` inside the test: loading the module graph cold is
+// setup cost, not the behaviour under test, and inside the test it consumed the
+// whole 5 s budget (10128 ms on the 2026-11-29 lane run).
+import { requiresServerCaptureForKitchen } from "../src/modules/orders/paymentGate";
 
 /**
  * fr-checkout r2 — A2, real Firestore emulator.
@@ -85,8 +89,7 @@ describe("A2 rules + kitchen admission agree on the server cash marker", () => {
     expect(await patch("orders/ord_fr_cash", "paymentChannel", str("razorpay"))).toBe(403);
   }, 30_000);
 
-  it("kitchen admission refuses a bare label and admits the server marker", async () => {
-    const { requiresServerCaptureForKitchen } = await import("../src/modules/orders/paymentGate");
+  it("kitchen admission refuses a bare label and admits the server marker", () => {
     expect(requiresServerCaptureForKitchen({ paymentMethod: "cod", payment: { method: "cod" } })).toBe(true);
     expect(requiresServerCaptureForKitchen({ paymentMethod: "cod", paymentChannel: "cash" })).toBe(false);
   });
