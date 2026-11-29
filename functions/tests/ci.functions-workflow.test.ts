@@ -112,6 +112,9 @@ describe("Functions CI emulator job", () => {
 
   it("installs a JDK for the emulator and passes no secrets", () => {
     expect(yml).toMatch(/uses: actions\/setup-java@/);
+    // firebase-tools 15 refuses anything below 21 ("no longer supports Java
+    // version before 21"); the local JBR is 21, which is why the suites ran here.
+    expect(yml).toContain('java-version: "21"');
     const job = yml.slice(yml.indexOf("firestore-rules-emulator:"));
     expect(job).not.toContain("secrets.");
   });
