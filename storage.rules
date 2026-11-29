@@ -79,13 +79,15 @@ service firebase.storage {
       //
       // SVG is excluded from the image arm on purpose: image/svg+xml matches
       // `image/.*` but is an executable document, and evidence is rendered in
-      // the partner console. Raster formats only.
+      // the partner console. Raster formats only. G10 (session 20261129): the
+      // exclusion is CASE-INSENSITIVE - `image/Svg+xml` matches `image/.*` and
+      // was getting past the lowercase-only pattern.
       allow create: if request.auth != null
         && request.auth.uid == uid
         && privilegedAndActive()
         && resource == null
         && request.resource.contentType.matches('image/.*')
-        && !request.resource.contentType.matches('image/svg.*')
+        && !request.resource.contentType.matches('(?i)image/svg.*')
         && request.resource.size < 5 * 1024 * 1024;
 
       // Owner-only read. No update, no delete — evidence is immutable once
