@@ -101,9 +101,13 @@ const cashItemSchema = z
 
 /**
  * Display-only passthroughs. These are the SAME snapshots the customer app
- * already writes on an online order (`store`, `address`, `promo`); none of them
- * decides money — every rupee is recomputed below — so they are stored for the
+ * already writes on an online order (`store`, `address`); none of them decides
+ * money — every rupee is recomputed below — so they are stored for the
  * confirmation/partner screens and nothing else.
+ *
+ * `promo` is different: it is ACCEPTED for wire compatibility and then IGNORED.
+ * The stored snapshot is built from the server's coupon + totals (F1, session
+ * 20261129) because receipts and partner bill print read `promo.discount`.
  */
 const displayRecord = z.record(z.string(), z.unknown());
 
@@ -634,7 +638,14 @@ export async function createCashOrder(
         ...(input.customerName ? { customerName: input.customerName } : {}),
         ...(input.customerPhone ? { customerPhone: input.customerPhone } : {}),
         items: customerLines,
-        ...(input.promo !== undefined && input.promo !== null ? { promo: input.promo } : {}),
+        // F1 (session 20261129): the client's `promo` object is display-only and
+        // was stored verbatim while the online path already builds the snapshot
+        // from its own coupon + totals. A forged `discount` there reached the
+        // receipt and the partner bill print, which fall back to
+        // `order.promo.discount`. The server's numbers are the only ones stored.
+        ...(couponCode
+          ? { promo: { code: couponCode, discount: totals.discount } }
+          : {}),
         // Stamp the code the SERVER priced with, as the online path does, so
         // the KOT, receipt, cancel release and support trail agree.
         ...(couponCode ? { couponCode } : {}),

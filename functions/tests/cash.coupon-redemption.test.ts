@@ -532,3 +532,42 @@ describe("F9 — coupon redemption on cash orders", () => {
     expect([...h.docs.keys()].filter((path) => path.startsWith("orders/"))).toHaveLength(0);
   });
 });
+
+describe("the client promo snapshot is display-only (F1)", () => {
+  /**
+   * `promo` is a display passthrough; the server recomputes every rupee. The
+   * cash path stored the client object verbatim, while the online path already
+   * constructs `{ code, discount }` from its own coupon + totals. Receipts and
+   * the partner bill print fall back to `order.promo.discount` (ordersData.ts),
+   * so a client-chosen number became a printed one: a forged 999999 on a
+   * 115.00 order. The stored snapshot must be the server's, or absent.
+   */
+  it("drops a forged promo when no coupon priced the order", async () => {
+    const noCoupon = input({ couponCode: undefined, expectedTotalPaise: 11500 });
+    const receipt = await createCashOrder(CUSTOMER, {
+      ...noCoupon,
+      promo: { code: "ATTACKER", discount: 999999 },
+    });
+
+    expect(receipt.totals.discount).toBe(0);
+    const stored = h.docs.get(`orders/${ORDER}`);
+    expect(stored).not.toHaveProperty("promo");
+    expect(stored.totals.promoDiscount).toBe(0);
+  });
+
+  it("stores the SERVER's code and discount, never the client's numbers", async () => {
+    seedCoupon({ discountType: "flat", value: 20, maxDiscount: 200 });
+    const receipt = await createCashOrder(CUSTOMER, {
+      ...input(),
+      promo: { code: "ATTACKER", discount: 999999, label: "Free money" },
+    });
+
+    expect(receipt.totals.discount).toBeGreaterThan(0);
+    expect(h.docs.get(`orders/${ORDER}`)).toMatchObject({
+      promo: { code: CODE, discount: receipt.totals.discount },
+      couponCode: CODE,
+    });
+    // Nothing else from the client object survives.
+    expect(Object.keys(h.docs.get(`orders/${ORDER}`).promo).sort()).toEqual(["code", "discount"]);
+  });
+});
