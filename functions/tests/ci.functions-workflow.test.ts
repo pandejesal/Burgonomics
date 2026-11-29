@@ -115,4 +115,14 @@ describe("Functions CI emulator job", () => {
     const job = yml.slice(yml.indexOf("firestore-rules-emulator:"));
     expect(job).not.toContain("secrets.");
   });
+
+  it("installs the firebase CLI at a pinned version (it is not a dependency)", () => {
+    const job = yml.slice(yml.indexOf("firestore-rules-emulator:"));
+    const install = job.match(/run: npm install --global firebase-tools@(\d+\.\d+\.\d+)/);
+    expect(install, "pinned firebase-tools install").toBeTruthy();
+    // The CLI must be present before any emulator script runs.
+    expect(job.indexOf("firebase-tools@")).toBeLessThan(
+      job.indexOf("npm run test:firestore-rules:all"),
+    );
+  });
 });

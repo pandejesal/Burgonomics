@@ -17,10 +17,9 @@
 # suites (tests/rules.*.emulator.test.ts, tests/capture.*, tests/fr-checkout.*)
 # are the only proof that the shipped firestore.rules/storage.rules enforce what
 # the app assumes; before this job they ran on one machine and in no CI. The job
-# needs a JDK for the emulator, uses demo project ids only, and passes no
-# secrets. `firebase-tools` and `@firebase/rules-unit-testing` are already
-# devDependencies (the scripts in functions/package.json use them), so this adds
-# no dependency. Bump the two pinned app refs together with an app release.
+# needs a JDK for the emulator, installs the `firebase` CLI at a pinned version
+# (it is deliberately not a package dependency), uses demo project ids only, and
+# passes no secrets. Bump the two pinned app refs together with an app release.
 name: Functions CI
 
 on:
@@ -110,6 +109,12 @@ jobs:
       - name: Install dependencies
         run: npm ci
         working-directory: functions
+
+      # The npm scripts call the `firebase` CLI, which is not a package
+      # dependency (the functions bundle must not ship it). Pin the version the
+      # suites are known against instead of taking whatever is latest.
+      - name: Install Firebase CLI
+        run: npm install --global firebase-tools@15.34.2
 
       # Runs all nine emulator suites in one emulator boot (firebase.json lives
       # at the repo root; the script passes --config ../firebase.json). Demo
