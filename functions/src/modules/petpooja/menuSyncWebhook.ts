@@ -665,6 +665,9 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
   let currentStockReadFailed = false;
   const unknownInStockValues: Record<string, number> = {};
   let unknownInStockCount = 0;
+  // F4: keep/unknown items written WITHOUT a stock verdict because the
+  // pre-run state read failed. Counted so the sync log can say so.
+  let stockStateUnverifiedCount = 0;
 
   const loadCurrentStock = async (): Promise<void> => {
     if (currentStockLoaded) return;
@@ -815,6 +818,16 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       effectivePrice,
       currentInStock
     );
+    // F4 (session 20261129): when the current-stock read FAILED there is no
+    // state to keep, and `resolvePushStock` answers "sellable" for keep /
+    // unknown. Writing that verdict would overwrite a staff 86 with `true`,
+    // so those two flags write NO stock verdict at all: `merge: true` keeps
+    // whatever the doc already says, and a fresh doc stays sellable (a missing
+    // `inStock` is sellable by contract). The vendor's explicit 1 / 0 still
+    // write, because they do not depend on the previous state.
+    const stockVerdictIsTrusted =
+      !currentStockReadFailed || (pushStockFlag !== "keep" && pushStockFlag !== "unknown");
+    if (!stockVerdictIsTrusted) stockStateUnverifiedCount++;
     if (inStock) inStockTrueCount++;
 
     // PER-ITEM TAX METADATA (record-only; typed per the capture contract).
@@ -907,7 +920,8 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       categoryName,
       imageUrl:
         item.itemimageurl || item.item_image_url || item.image_url || item.image || null,
-      inStock,
+      // F4: no verdict when the previous state could not be read (see above).
+      ...(stockVerdictIsTrusted ? { inStock } : {}),
       // Raw Push Menu value, kept for the operator's next census. The
       // authoritative stock webhook writes `rawInStock` separately.
       pushInStock: rawInStock === undefined ? null : rawInStock,
@@ -1360,6 +1374,12 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       // raised and those items KEPT their current state.
       inStockUnknownValues: unknownInStockValues,
       inStockUnknownCount: unknownInStockCount,
+      // F4: TRUE when the pre-run stock read failed. Keep/unknown items then got
+      // NO stock verdict (`stockStateUnverifiedCount` of them), so their previous
+      // availability - including a staff 86 - is preserved instead of being
+      // overwritten with "sellable". The next healthy run resolves it.
+      existingStockReadFailed: currentStockReadFailed,
+      stockStateUnverifiedCount,
       unpricedSkuCount,
       unpricedInStockCount,
       unpricedVariationFlaggedCount,
