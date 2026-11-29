@@ -31,8 +31,12 @@ function cspDirective(csp: string, name: string): string {
   );
 }
 
-const PARTNER_CSP_UNCHANGED =
-  "default-src 'self'; script-src 'self' https://checkout.razorpay.com https://*.razorpay.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self' https://api.razorpay.com https://*.razorpay.com https://*.googleapis.com https://*.gstatic.com https://*.firebaseio.com wss://*.firebaseio.com https://*.cloudfunctions.net; frame-src https://checkout.razorpay.com https://*.razorpay.com https://api.razorpay.com; frame-ancestors 'self'; object-src 'none'; base-uri 'self'";
+// E3/I-hardening (2026-11-30): the partner console never loads the Razorpay
+// checkout, has no external <script>, and uses no browser geolocation, so its
+// CSP was tightened to least privilege (self scripts only, Firebase-only
+// connect, no payment frame). Re-reviewed with that intentional change.
+const PARTNER_CSP_LEAST_PRIVILEGE =
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self' https://*.googleapis.com https://*.gstatic.com https://*.firebaseio.com wss://*.firebaseio.com https://*.cloudfunctions.net; frame-ancestors 'self'; object-src 'none'; base-uri 'self'";
 
 describe("hosting CSP allows phone sign-in (OPS-I)", () => {
   const config = readFirebaseJson();
@@ -63,8 +67,8 @@ describe("hosting CSP allows phone sign-in (OPS-I)", () => {
     expect(script.split(/\s+/)).not.toContain("*");
   });
 
-  it("leaves the partner site CSP unchanged (email sign-in)", () => {
-    expect(cspFor(config, "burgonomics-partner")).toBe(PARTNER_CSP_UNCHANGED);
+  it("keeps the partner site CSP separate and least-privilege (email sign-in)", () => {
+    expect(cspFor(config, "burgonomics-partner")).toBe(PARTNER_CSP_LEAST_PRIVILEGE);
   });
 });
 

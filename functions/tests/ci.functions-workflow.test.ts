@@ -37,14 +37,19 @@ function readWorkflow(): string {
 function pushBranches(yml: string): string[] {
   const block = yml.match(/\n {2}push:\n {4}branches:\n((?: {6}- .+\n)+)/);
   expect(block, "on.push.branches block").toBeTruthy();
-  return [...block![1].matchAll(/ {6}- (.+)\n/g)].map((m) => m[1].trim().replace(/^["']|["']$/g, ""));
+  return [...block![1].matchAll(/ {6}- (.+)\n/g)].map((m) =>
+    m[1].trim().replace(/^["']|["']$/g, ""),
+  );
 }
 
 /** The job's steps, one string per `- ` entry. */
 function steps(yml: string): string[] {
   const start = yml.indexOf("\n    steps:\n");
   expect(start, "steps: block").toBeGreaterThan(-1);
-  return yml.slice(start).split(/\n {6}- /).slice(1);
+  return yml
+    .slice(start)
+    .split(/\n {6}- /)
+    .slice(1);
 }
 
 function field(step: string, key: string): string | undefined {
@@ -66,7 +71,9 @@ describe("Functions CI workflow contract", () => {
 
   for (const [repository, dir] of APP_SOURCES) {
     it(`checks out ${repository} at a pinned commit into ${dir}`, () => {
-      const step = steps(yml).find((s) => field(s, "repository") === repository);
+      const step = steps(yml).find(
+        (s) => field(s, "repository") === repository,
+      );
       expect(step, `${repository} checkout step`).toBeTruthy();
       expect(field(step!, "uses")).toMatch(/^actions\/checkout@/);
       expect(field(step!, "path")).toBe(dir);
@@ -84,5 +91,28 @@ describe("Functions CI workflow contract", () => {
       expect(at, `${repository} checkout step`).toBeGreaterThan(-1);
       expect(at).toBeLessThan(testStep);
     }
+  });
+});
+
+/**
+ * The nine Firestore-rules emulator suites are the only proof that the shipped
+ * `firestore.rules` / `storage.rules` enforce what the app assumes. Until this
+ * job existed they ran on one machine and in no CI at all (round-1 finding G1:
+ * five of nine had no npm script). The runner gets a JDK because the emulator
+ * requires one, and the job must stay credential-free: the emulator runs against
+ * a demo project id, never a real one.
+ */
+describe("Functions CI emulator job", () => {
+  const yml = readWorkflow();
+
+  it("runs the combined rules emulator lane in its own job", () => {
+    expect(yml).toMatch(/\n {2}firestore-rules-emulator:\n/);
+    expect(yml).toContain("run: npm run test:firestore-rules:all");
+  });
+
+  it("installs a JDK for the emulator and passes no secrets", () => {
+    expect(yml).toMatch(/uses: actions\/setup-java@/);
+    const job = yml.slice(yml.indexOf("firestore-rules-emulator:"));
+    expect(job).not.toContain("secrets.");
   });
 });
