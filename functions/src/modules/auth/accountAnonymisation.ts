@@ -19,11 +19,14 @@ import { writeAuditLog } from "../audit/auditLog";
  *     them), free-text order notes, per-line notes, and any PII an older
  *     `cashReceipt` snapshot may carry.
  *   - delivery_fee_quotes: the drop coordinates and the owning uid.
- *   - support_tickets: customerName / customerPhone, plus the customer's name
- *     and uid on every timeline event they authored (the case history keeps
- *     staff events untouched).
- *   - chats/*: participantNames[uid], the DM title and lastMessageSender, and
- *     every message's senderName.
+ *   - support_tickets: customerName / customerPhone, the customer's name and
+ *     uid on every timeline event they authored, and every customer-authored
+ *     FREE TEXT (subject, description, message) - replaced with
+ *     REDACTED_TEXT. Staff events keep their words untouched.
+ *   - chats/*: participantNames[uid], the DM title and lastMessageSender, every
+ *     message's senderName, every customer-authored message body, and the
+ *     thread's lastMessageText when that preview was the customer's own.
+ *   - support_feedback: the customer-authored `comment`.
  *
  * The customer's uid is kept on `support_tickets.customerId` (and
  * `orders.customerId`, quotes, ledger): it is an opaque account reference that
@@ -45,6 +48,14 @@ export const ANONYMISATION_LEDGER = "account_pii_anonymisation";
 
 /** Non-PII placeholder written where a human name used to be. */
 export const ANONYMISED_NAME = "Deleted User";
+
+/**
+ * F8 (session 20261129): placeholder for customer-authored FREE TEXT on a
+ * retained record. Free text is where names, phones and addresses actually
+ * live (a ticket body, a chat line, a feedback comment), so it is replaced
+ * rather than parsed. Staff-authored text is never touched.
+ */
+export const REDACTED_TEXT = "[redacted: account deleted]";
 
 /** Address map placeholder: the shape stays a map, the person is gone. */
 const ANONYMISED_ADDRESS = { anonymised: true } as const;
@@ -86,6 +97,8 @@ export interface AnonymisationCounts {
   tickets: number;
   chats: number;
   messages: number;
+  /** support_feedback rows whose customer-authored comment was redacted. */
+  feedback: number;
   skipped: number;
   failed: number;
   remaining: number;
@@ -97,6 +110,7 @@ const ZERO: AnonymisationCounts = {
   tickets: 0,
   chats: 0,
   messages: 0,
+  feedback: 0,
   skipped: 0,
   failed: 0,
   remaining: 0,
@@ -216,6 +230,12 @@ export function scrubTicketTimeline(timeline: unknown, uid: string): { changed: 
       copy.actorName = ANONYMISED_NAME;
       changed = true;
     }
+    // F8: the event's own text is customer-authored free text ("Ticket raised:
+    // <subject>", a reply body). The case keeps the EVENT; the words go.
+    if (typeof copy.message === "string" && copy.message.length > 0) {
+      copy.message = REDACTED_TEXT;
+      changed = true;
+    }
     // The raw uid is a personal identifier too: a reader must not be able to
     // re-link the case to the deleted account through the timeline.
     if ("actorId" in copy) {
@@ -235,6 +255,14 @@ export function ticketAnonymisationPatch(ticket: any, uid = ""): Record<string, 
   if ("customerName" in ticket) patch.customerName = ANONYMISED_NAME;
   for (const field of ["customerPhone", "customerEmail"] as const) {
     if (field in ticket) patch[field] = DELETED();
+  }
+  // F8: subject and description are typed by the customer and routinely carry a
+  // name, a phone number and an address. The case keeps its id, category,
+  // priority, status, attachments and staff replies.
+  for (const field of ["subject", "description"] as const) {
+    if (typeof ticket[field] === "string" && ticket[field] !== REDACTED_TEXT) {
+      patch[field] = REDACTED_TEXT;
+    }
   }
   const timeline = scrubTicketTimeline(ticket.timeline, uid);
   if (timeline.changed) patch.timeline = timeline.timeline;
@@ -293,6 +321,17 @@ export function chatThreadAnonymisationPatch(chat: any, uid: string): Record<str
   }
   if (typeof chat.lastMessageSender === "string" && previous && chat.lastMessageSender === previous) {
     patch.lastMessageSender = ANONYMISED_NAME;
+    changed = true;
+  }
+  // F8: the thread's preview repeats the last message body. Only the deleted
+  // user's own line is redacted; a staff preview is somebody else's text.
+  if (
+    typeof chat.lastMessageText === "string" &&
+    chat.lastMessageText.length > 0 &&
+    previous &&
+    chat.lastMessageSender === previous
+  ) {
+    patch.lastMessageText = REDACTED_TEXT;
     changed = true;
   }
 
@@ -432,6 +471,10 @@ export async function anonymiseDeletedUserPii(
         if (
           await commit(message.ref, {
             senderName: ANONYMISED_NAME,
+            // F8: the message BODY is customer-authored free text.
+            ...(typeof data.text === "string" && data.text.length > 0
+              ? { text: REDACTED_TEXT }
+              : {}),
             ...(hasContactValue(data.senderEmail) ? { senderEmail: DELETED() } : {}),
             piiAnonymisedAt: admin.firestore.FieldValue.serverTimestamp(),
           })
@@ -443,6 +486,26 @@ export async function anonymiseDeletedUserPii(
   } catch (err: any) {
     counts.failed += 1;
     console.warn(`[AccountDeletion] chat scrub failed for ${uid}:`, err?.message || err);
+  }
+
+  // ---- support feedback (F8): the comment is customer free text ----
+  try {
+    const snap = await db.collection("support_feedback").where("customerId", "==", uid).limit(500).get();
+    for (const doc of snap?.docs || []) {
+      const data = typeof doc.data === "function" ? doc.data() : null;
+      if (!isPlainObject(data) || data.piiAnonymisedAt != null) {
+        counts.skipped += 1;
+        continue;
+      }
+      const patch: Record<string, any> = {
+        piiAnonymisedAt: admin.firestore.FieldValue.serverTimestamp(),
+      };
+      if (typeof data.comment === "string" && data.comment.length > 0) patch.comment = REDACTED_TEXT;
+      if (await commit(doc.ref, patch)) counts.feedback += 1;
+    }
+  } catch (err: any) {
+    counts.failed += 1;
+    console.warn(`[AccountDeletion] feedback scrub failed for ${uid}:`, err?.message || err);
   }
 
   return counts;
