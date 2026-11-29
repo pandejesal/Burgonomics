@@ -74,9 +74,6 @@ export interface DeviceTokenRegisterResult {
 
 const HOLDERS_PAGE_LIMIT = 20;
 
-function stripPrefix(token: string, seen = 8): string {
-  return token.length <= seen ? token : `${token.slice(0, seen)}...`;
-}
 
 export async function registerDeviceToken(params: {
   token: string;
@@ -162,7 +159,7 @@ export async function registerDeviceToken(params: {
     // Warn lives OUTSIDE the closure: Firestore re-executes the closure under
     // contention, which would duplicate the log per retry.
     console.warn(
-      `registerToken: token doc has no owner stored (${stripPrefix(token)}) - refusing automatic claim (fail-closed)`
+      `registerToken: token doc has no owner stored - refusing automatic claim (fail-closed)`
     );
     return { success: false, outcome: "refused_ownerless", prunedStaleHolders: 0 };
   }
@@ -226,7 +223,7 @@ async function pruneStaleHolders(token: string, uid: string): Promise<number> {
   if (holders === null) return 0;
   if (holders.size >= HOLDERS_PAGE_LIMIT) {
     console.warn(
-      `registerToken: holders fan-out hit the ${HOLDERS_PAGE_LIMIT}-doc cap (${stripPrefix(token)}) - older profiles may keep the pointer`
+      `registerToken: holders fan-out hit the ${HOLDERS_PAGE_LIMIT}-doc cap - older profiles may keep the pointer`
     );
   }
 

@@ -6,7 +6,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 const { mockDb, store, control, calls } = vi.hoisted(() => {
   const store = new Map<string, any>();
   const calls: string[] = [];
-  const control = { failRecursivePath: "" };
+  const control = { failRecursivePath: "", failDeletePath: "" };
 
   const subcollectionNames = (parentPath: string): string[] => {
     const names = new Set<string>();
@@ -73,6 +73,9 @@ const { mockDb, store, control, calls } = vi.hoisted(() => {
         applySet(path, data, options);
       },
       delete: async () => {
+        if (control.failDeletePath && control.failDeletePath === path) {
+          throw new Error("simulated delete failure");
+        }
         store.delete(path);
       },
       collection: (name: string) => collectionRef(`${path}/${name}`),
@@ -213,6 +216,22 @@ describe("onUserDeletedCleanup PII erasure (SEC-02)", () => {
     expect(store.has("device_tokens/tok_1")).toBe(false);
     expect(store.has("users/u1/addresses/a1")).toBe(false);
     expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  it("never logs the device-token id when one token delete fails (I1)", async () => {
+    // `device_tokens` uses the raw FCM token as the document id, so the old
+    // `cannot delete device token ${doc.id}` warning wrote a live push
+    // credential into the logs on every transient failure.
+    control.failDeletePath = "device_tokens/tok_1";
+    const warns: string[] = [];
+    const warn = vi.spyOn(console, "warn").mockImplementation((...a: unknown[]) => {
+      warns.push(a.map(String).join(" "));
+    });
+    await expect(onUserDeletedCleanup("u1")).resolves.toBe(false);
+    expect(warns.length).toBeGreaterThan(0);
+    expect(warns.every((w) => !w.includes("tok_1"))).toBe(true);
+    expect(warns.some((w) => w.includes("device token"))).toBe(true);
     warn.mockRestore();
   });
 });
