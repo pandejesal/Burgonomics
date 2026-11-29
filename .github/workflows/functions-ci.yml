@@ -2,8 +2,8 @@
 #
 # Why this file exists at the repo root: GitHub Actions only discovers workflows
 # under the repository-root .github/workflows/ directory. The pre-existing
-# functions/.github/workflows/ci.yml is inert in this monorepo (it is never
-# picked up by GitHub, and it targets a "main" branch this repo does not have).
+# functions/.github/workflows/ci.yml is inert in this monorepo (GitHub never
+# picks up a nested workflow directory).
 # This root workflow is the discoverable replacement. The nested legacy file is
 # left in place untouched.
 #
@@ -24,9 +24,10 @@
 name: Functions CI
 
 on:
+  # `master` was renamed to `main` on 2026-11-28; `main` is the only branch.
   push:
     branches:
-      - master
+      - main
       - ui-sweep
   pull_request:
 
@@ -40,6 +41,30 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      # tests/appcheck.enrollment.test.ts (SEC-11) pins the App Check enrollment
+      # list against what the shipped clients send by reading both app repos'
+      # sources. A backend-only checkout has neither, so the suite failed at
+      # import on every push since 2bd56d0. Check them out read-only, at the app
+      # commits this backend is released with, into the sibling paths the test
+      # resolves. Both repos are public; no token is needed or persisted. Bump
+      # both refs together with an app release (tests/ci.functions-workflow.test.ts
+      # pins this shape).
+      - name: Checkout customer app sources (pinned, for the App Check contract test)
+        uses: actions/checkout@v4
+        with:
+          repository: pandejesal/Burgonomics-App
+          ref: e19fcf7c8fae117a3f5ee8673aa53eeef46482e7
+          path: burgonomics-foundation-core
+          persist-credentials: false
+
+      - name: Checkout partner app sources (pinned, for the App Check contract test)
+        uses: actions/checkout@v4
+        with:
+          repository: pandejesal/Burgonomics-Partner
+          ref: 5600aaa665e9c3356990c794bc77c4d7bc92a783
+          path: burgonomics-partner
+          persist-credentials: false
 
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
