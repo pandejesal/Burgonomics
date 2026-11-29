@@ -160,8 +160,10 @@ describe("storage.rules source is wired to firebase.json", () => {
     expect(rules).toContain("allow update, delete: if false;");
     // An upload to an existing path must not satisfy `create`.
     expect(rules).toContain("resource == null");
-    // SVG is an executable document; it must not pass the image arm.
-    expect(rules).toContain("!request.resource.contentType.matches('image/svg.*')");
+    // SVG is an executable document; it must not pass the image arm. G10
+    // (2026-11-29): matched case-insensitively, so image/Svg+xml cannot slip
+    // through the lowercase-only pattern.
+    expect(rules).toContain("!request.resource.contentType.matches('(?i)image/svg.*')");
   });
 
   // F06 — a SUSPENDED privileged operator must not keep evidence access just
