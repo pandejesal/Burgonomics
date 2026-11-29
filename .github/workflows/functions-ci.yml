@@ -62,7 +62,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: pandejesal/Burgonomics-Partner
-          ref: 2cf6326d91d0af6eaff7bca11fdfc713253b56cd
+          ref: d8f6656bc16f47c1b046ebb3be1918270a5d16c8
           path: burgonomics-partner
           persist-credentials: false
 
