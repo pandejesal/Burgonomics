@@ -172,7 +172,9 @@ describe("server online draft creation", () => {
   });
 
   it("replaces an unpayable delivery draft using the refreshed quote and refuses its predecessor", async () => {
-    const original = request({ orderType: "delivery", addressId: "addr_1", deliveryQuoteId: "quote_stale_123" });
+    // Two burgers: a delivery basket must clear the Rs 149 delivery minimum (C6).
+    const original = request({ orderType: "delivery", addressId: "addr_1", deliveryQuoteId: "quote_stale_123",
+      items: [{ productId: "p1", quantity: 2 }] });
     h.docs.set(`users/${CUSTOMER}/addresses/addr_1`, { lat: 21.2, lng: 72.8, line1: "1 Main" });
     const quote = { uid: CUSTOMER, branchId: "branch_a", dropLat: 21.2, dropLng: 72.8, fee: 50,
       expiresAt: Date.now() + 600_000, usedByOrderId: null };
@@ -193,7 +195,7 @@ describe("server online draft creation", () => {
     const refreshedId = "ord_quote_refreshed";
     const refreshed = await create({ ...original, orderId: refreshedId, attemptId: "attempt_refreshed_1", deliveryQuoteId: "quote_fresh_123" });
     expect(refreshed.status).toHaveBeenCalledWith(201);
-    await expect(pay(refreshedId)).resolves.toMatchObject({ amountPaise: 18000 });
+    await expect(pay(refreshedId)).resolves.toMatchObject({ amountPaise: 28000 });
     const fenced = await create({ operation: "retire", orderId: refreshedId, attemptId: "attempt_refreshed_1" });
     expect(fenced.json.mock.calls[0][0]).toMatchObject({ code: "DRAFT_PAYMENT_IN_PROGRESS" });
     expect(h.gatewayCreate).toHaveBeenCalledTimes(1);
