@@ -53,9 +53,6 @@ import { db } from "../../core/firebase";
  */
 const HOLDERS_PAGE_LIMIT = 20;
 
-function stripPrefix(token: string, seen = 8): string {
-  return token.length <= seen ? token : `${token.slice(0, seen)}...`;
-}
 
 export async function unregisterDeviceToken(params: {
   token: string;
@@ -75,7 +72,7 @@ export async function unregisterDeviceToken(params: {
     if (!snap.exists) return "unknown" as const;
     const owner = ((snap.data() ?? {}) as { userId?: string }).userId;
     if (typeof owner !== "string") {
-      console.warn(`unregisterToken: token doc has no owner stored (${stripPrefix(token)}) - fail-closed, no caller may detach it until it is re-registered`);
+      console.warn(`unregisterToken: token doc has no owner stored - fail-closed, no caller may detach it until it is re-registered`);
       return "ownerless" as const;
     }
     if (!uid || owner !== uid) return "foreign" as const;
@@ -109,7 +106,7 @@ export async function unregisterDeviceToken(params: {
       removedFromUsers = await db.runTransaction(async (tx: FirebaseFirestore.Transaction) => {
         const rebind = await tx.get(tokenRef);
         if (rebind.exists) {
-          console.warn(`unregisterToken: token re-registered during detach (${stripPrefix(token)}) - holders scrub skipped, stale lists prune on the next owner refresh`);
+          console.warn(`unregisterToken: token re-registered during detach - holders scrub skipped, stale lists prune on the next owner refresh`);
           return 0;
         }
         const holders = await tx
@@ -120,7 +117,7 @@ export async function unregisterDeviceToken(params: {
               .limit(HOLDERS_PAGE_LIMIT),
           );
         if (holders.size >= HOLDERS_PAGE_LIMIT) {
-          console.warn(`unregisterToken: holders fan-out hit the ${HOLDERS_PAGE_LIMIT}-doc cap (${stripPrefix(token)}) - older profiles may retain the expired token until re-registration prunes them`);
+          console.warn(`unregisterToken: holders fan-out hit the ${HOLDERS_PAGE_LIMIT}-doc cap - older profiles may retain the expired token until re-registration prunes them`);
         }
         for (const d of holders.docs) {
           tx.update(d.ref, {

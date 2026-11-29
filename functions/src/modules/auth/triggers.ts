@@ -110,8 +110,11 @@ async function deleteDeviceTokensForUser(uid: string): Promise<boolean> {
         await doc.ref.delete();
       } catch (err: any) {
         ok = false;
+        // I1 (session 20261129): `device_tokens` uses the raw FCM token as its
+        // document id, so `doc.id` here was a live push credential written into
+        // the logs. Never log the id, the token or any prefix of it.
         console.warn(
-          `[Auth Cleanup] cannot delete device token ${doc.id}:`,
+          `[Auth Cleanup] cannot delete one device token for ${uid}:`,
           err?.message || err
         );
       }
