@@ -84,8 +84,8 @@ client-handover/
 │   ├── burgonomics-customer-release.apk   (21.32 MB) -> Direct installable APK for internal device testing
 │   └── burgonomics-partner-release.apk    (26.85 MB) -> Direct installable APK for internal POS testing
 ├── store-assets/
-│   ├── customer-icon-1024x1024.png        -> Google Play App Icon (Customer)
-│   ├── partner-icon-1024x1024.png         -> Google Play App Icon (Partner)
+│   ├── customer-icon-512x512.png         -> Google Play App Icon (Customer, 512x512 32-bit PNG)
+│   ├── partner-icon-512x512.png          -> Google Play App Icon (Partner, 512x512 32-bit PNG)
 │   ├── customer-feature-graphic-1024x500.png -> Google Play Feature Graphic (Customer)
 │   └── partner-feature-graphic-1024x500.png  -> Google Play Feature Graphic (Partner)
 └── screens/
@@ -137,7 +137,7 @@ Register these URLs in your third-party developer consoles to receive live updat
 4. Under **Main Store Listing**:
    - **Short description**: `Order pure-veg burgers from your nearest Burgonomics branch.`
    - **Full description**: Paste full description from Section 3.A of `STORE_SUBMISSION_GUIDE.md`.
-   - **App Icon**: Upload `client-handover/store-assets/customer-icon-1024x1024.png`.
+   - **App Icon**: Upload `client-handover/store-assets/customer-icon-512x512.png` (Play requires 512x512 32-bit; the 1024 file stays as the source artwork).
    - **Feature Graphic**: Upload `client-handover/store-assets/customer-feature-graphic-1024x500.png`.
    - **Phone Screenshots**: Upload screenshots from `client-handover/screens/01-customer-app-new/` (Upload at least 4: `02-home.png`, `05-menu.png`, `08-cart.png`, `14-order-tracking.png`).
 5. Under **Releases**:
@@ -160,7 +160,7 @@ Register these URLs in your third-party developer consoles to receive live updat
 3. Under **Main Store Listing**:
    - **Short description**: `Order console for Burgonomics branches: kitchen tickets, dispatch, refunds.`
    - **Full description**: Paste full description from Section 3.B of `STORE_SUBMISSION_GUIDE.md`.
-   - **App Icon**: Upload `client-handover/store-assets/partner-icon-1024x1024.png`.
+   - **App Icon**: Upload `client-handover/store-assets/partner-icon-512x512.png` (Play requires 512x512 32-bit; the 1024 file stays as the source artwork).
    - **Feature Graphic**: Upload `client-handover/store-assets/partner-feature-graphic-1024x500.png`.
    - **Phone Screenshots**: Upload screenshots from `client-handover/screens/02-partner-app-new/` (e.g. `02-dashboard.png`, `03-orders.png`, `05-delivery-queue.png`, `06-kds.png`).
 4. Under **Releases**:
