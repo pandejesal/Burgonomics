@@ -30,7 +30,7 @@
 - **Release environment**: `isDev()` now requires a non-release bundle, so a production build with `VITE_APP_ENV` unset no longer exposes `window.useAuthStore`, debug logging or “Demo payments” copy.
 - **Partner dev surfaces**: the Petpooja Test Lab button/modal and admin notification fixture rows are `import.meta.env.DEV` only; `PorterDispatchCard.allowInHouse` defaults closed.
 - **Store lookup**: a Firestore read failure returns `STORES_UNAVAILABLE` instead of a false “store not found”; tip language was removed from terms/FAQ while tipping is pinned to zero.
-- **Dependency audit**: an `@grpc/grpc-js` override moves both web apps to 1.14.7; `npm audit --omit=dev` is 0 vulnerabilities in all three packages.
+- **Dependency audit**: the `@grpc/grpc-js` override was reverted because the customer dependency policy forbids overrides outside Firestore's own `~1.9.0` range. Customer (4 high) and partner (5 high) retain transitive grpc-js advisories in the Firebase SDKs, and Functions has 8 moderate `firebase-admin`/`uuid` advisories; none are in the shipped browser bundle, so they are accepted rather than forced.
 
 ---
 
