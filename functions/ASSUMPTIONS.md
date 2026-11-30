@@ -1,0 +1,30 @@
+# Settlement & pricing assumptions (2026-11-30)
+
+Owner decision 2026-11-30. These are the judgements that change money in
+`pricing.engine.ts` and `settlements/settlementMath.ts`; confirm them before a
+public launch.
+
+1. **Brand commission** — 5% of the **pre-GST net food value**
+   (`netFoodPaise / 1.05`, where `netFood = foodSubtotal - discount -
+   loyaltyDiscount`), not the GST-inclusive total and not packaging/delivery.
+2. **GST on the commission** — 18% of the 5% commission, retained by the brand.
+   `brandCommissionPaise` and `brandCommissionGstPaise` are stored per order.
+3. **Free delivery** — the customer pays Rs.0 delivery when the **gross food
+   subtotal** is at least Rs.300 (30,000 paise). The server courier quote is
+   still required; the brand absorbs it as `deliverySubsidyPaise` and the branch
+   is not charged. Below Rs.300 the customer pays the quote and the brand keeps
+   it to pay the courier.
+4. **Branch share** — `total - customer-paid courier fee - commission - GST on
+   commission`. The branch never receives the customer-paid courier fee and is
+   never charged the free-delivery subsidy.
+5. **Refunds** — the commission and the customer-paid courier fee are pro-rated
+   by the net-collected ratio and are zero on a full refund.
+6. **Cash** — counter cash is money the branch already holds. It is reported in
+   the statement but is not part of the online payable and is not commissioned;
+   the 5% applies to online money received by the brand.
+7. **Flat fee retired** — the old Rs.2,000 per branch per month fee is not
+   applied. The 5% + GST commission replaces it.
+8. **Payout rail** — the statement is the payout instruction. “Mark as paid”
+   records a reference and moves no money; there is no automatic per-order
+   Razorpay Route transfer. Route activation and linked-account KYC are a
+   separate owner decision.
