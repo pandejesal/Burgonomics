@@ -86,38 +86,26 @@ PETPOOJA_ACCESS_TOKEN=your_live_access_token
 PETPOOJA_MENU_URL=https://qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com/V1
 PETPOOJA_ORDER_URL=https://47pfzh5sf2.execute-api.ap-southeast-1.amazonaws.com/V1
 ```
-*In Firestore: Ensure each branch document (`branches/{branchId}`) carries the branch's Petpooja restaurant ID in the **top-level field `petpoojaStoreId`** — read by menu sync, 86ing and KOT push. A nested `petpooja.restId` is not read anywhere and will fail closed ("no linked Petpooja outlet").*
+*In Firestore: set the branch's Petpooja **menu-sharing code** at `branch_secrets/{branchId}.petpoojaStoreId` (read first by KOT push, menu sync and 86ing; legacy fallback `branches/{branchId}.petpoojaStoreId`). A nested `petpooja.restId` is not read anywhere and will fail closed ("no linked Petpooja outlet").*
 
 ---
 
-## 3. Porter 3PL Logistics Deep Dive (Live vs Mock)
+## 3. Delivery Providers (Borzo / Shadowfax; Porter retired)
 
-### Implementation Overview
-- **Service Files**:
-  - Client & Rates: [`functions/src/modules/porter/client.ts`](file:///c:/Users/DELL/Desktop/Burgonomics/functions/src/modules/porter/client.ts)
-  - Booking & OTP: [`functions/src/modules/porter/bookingService.ts`](file:///c:/Users/DELL/Desktop/Burgonomics/functions/src/modules/porter/bookingService.ts)
-  - Porter Core: [`functions/src/modules/porter/porter.service.ts`](file:///c:/Users/DELL/Desktop/Burgonomics/functions/src/modules/porter/porter.service.ts)
+Porter is retired in the live code. `PORTER_ENABLED` defaults false and the
+direct quote/book paths return `409 PORTER_RETIRED`; do not configure it for
+launch. Active providers are Borzo and Shadowfax.
 
-### How Each Operation Works
-
-| Operation | Trigger | Live API Endpoint & Payload | Action Taken |
-|---|---|---|---|
-| **Live Delivery Fare Quote** | Customer selects delivery address | `POST https://api.porter.in/v1/orders/quote` with `x-api-key`, `pickup_details` lat/lng, `drop_details` lat/lng, and `vehicle_type: "2_WHEELER"`. | Returns live fare and ETA; locks fare for 10 minutes (`validForSeconds: 600`). |
-| **Rider Dispatch** | Partner POS taps **"Book Porter Rider"** when food is ready | `POST https://api.porter.in/v1/orders/create` with outlet address, customer address, and phone numbers. | Porter allocates driver; returns `order_id`, driver name, driver phone, vehicle number, and tracking URL. |
-| **Driver Tracking Webhook** | Porter driver status updates | `POST /api/porter/webhook` with `x-porter-signature` HMAC SHA-256 header. | Normalizes events (`DRIVER_ALLOCATED`, `ARRIVED_AT_PICKUP`, `STARTED_DELIVERY`, `DELIVERED`, `RIDER_CANCELLED`) and updates Firestore. |
-| **5-Minute Polling Fallback** | Scheduled Cloud Function (`pollActivePorterDeliveries`) | `GET https://api.porter.in/v1/orders/{porterOrderId}` | Checks active deliveries that haven't received a webhook in >15 minutes to guarantee real-time customer tracking. |
-| **Handover OTP Verification** | Rider arrives at customer doorstep | `POST /api/orders/verifyDeliveryOtp` with order ID & 4-digit code. | Validates OTP using timing-safe comparison; marks order `delivered`. |
-
-### How to Switch to Live Porter
-In `functions/.env`:
-```ini
-PORTER_ENABLED=true
-MOCK_PORTER_DISPATCH=false
-PORTER_API_KEY=your_live_porter_api_key
-PORTER_CUSTOMER_ID=your_porter_customer_id
-PORTER_WEBHOOK_SECRET=your_porter_webhook_secret
-PORTER_BASE_URL=https://api.porter.in
-```
+- **Borzo** (`functions/src/modules/dispatch/borzo.adapter.ts`):
+  `BORZO_ENABLED`, `BORZO_API_KEY`, `BORZO_CUSTOMER_ID`, `BORZO_WEBHOOK_SECRET`,
+  `BORZO_BASE_URL`. Staging uses the test host, but a booking can still be a
+  real rider unless the provider confirms a sandbox.
+- **Shadowfax** (`functions/src/modules/dispatch/shadowfax.adapter.ts`):
+  contract-gated by `SHADOWFAX_CONTRACT_VERIFIED`; also
+  `SHADOWFAX_ENABLED`, `SHADOWFAX_API_KEY`, `SHADOWFAX_CLIENT_CODE`,
+  `SHADOWFAX_WEBHOOK_SECRET`, `SHADOWFAX_BASE_URL`.
+- **In-house riders**: `POST /orders/manualDispatch` exists for branches that
+  actually have them. The current pilot has none; use Borzo/Shadowfax.
 
 ---
 
@@ -245,16 +233,28 @@ PETPOOJA_ACCESS_TOKEN=xxxxxxxxxxxxxxxxxxxxxxxx
 PETPOOJA_MENU_URL=https://qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com/V1
 PETPOOJA_ORDER_URL=https://47pfzh5sf2.execute-api.ap-southeast-1.amazonaws.com/V1
 
-# Porter Logistics (Live / Production)
-PORTER_ENABLED=true
-PORTER_API_KEY=prt_live_xxxxxxxxxxxxxxxx
-PORTER_CUSTOMER_ID=cust_xxxxxxxxxxxxxxxx
-PORTER_WEBHOOK_SECRET=prt_whsec_xxxxxxxxxxxx
-PORTER_BASE_URL=https://api.porter.in
+# Delivery providers (Live / Production)
+BORZO_ENABLED=true
+BORZO_API_KEY=xxxxxxxxxxxxxxxx
+BORZO_CUSTOMER_ID=xxxxxxxxxxxxxxxx
+BORZO_WEBHOOK_SECRET=xxxxxxxxxxxxxxxx
+BORZO_BASE_URL=https://api.borzo.in
+
+SHADOWFAX_ENABLED=true
+SHADOWFAX_API_KEY=xxxxxxxxxxxxxxxx
+SHADOWFAX_CLIENT_CODE=xxxxxxxxxxxxxxxx
+SHADOWFAX_WEBHOOK_SECRET=xxxxxxxxxxxxxxxx
+SHADOWFAX_BASE_URL=https://api.shadowfax.in
+SHADOWFAX_CONTRACT_VERIFIED=true
+
+# Porter is retired; keep false.
+PORTER_ENABLED=false
 
 # Feature Flags (Set false for live gateways)
 MOCK_PAYMENT_GATEWAY=false
 MOCK_PORTER_DISPATCH=false
+MOCK_BORZO_DISPATCH=false
+MOCK_SHADOWFAX_DISPATCH=false
 MOCK_PETPOOJA_POS=false
 ```
 

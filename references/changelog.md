@@ -10,6 +10,21 @@
 
 ---
 
+## [Unreleased] — 2026-11-30 (5% + GST commission and free delivery at Rs.300)
+
+### Added
+- **Brand commission**: 5% of the pre-GST net food value (`netFood / 1.05`) plus 18% GST on the commission, stored per order as `brandCommissionPaise` / `brandCommissionGstPaise`; the branch share is net of the customer-paid courier fee and the commission.
+- **Free delivery at Rs.300**: when the gross food subtotal is at least Rs.300 the customer pays Rs.0 delivery and the brand absorbs the server courier quote (`deliverySubsidyPaise`). Below Rs.300 the customer pays the quote and the brand keeps it.
+- **Settlement lines**: monthly statements and CSV now carry the courier, 5% commission, commission GST and free-delivery subsidy; the branch screen labels the line as the brand commission.
+- **Checkout parity**: the customer pricing engine and the checkout fees request use the same gross Rs.300 threshold, so the cart total and the server charge agree.
+- **Staging** was redeployed from the current heads: 26 functions (including the three previously missing), current Firestore/Storage rules, 45 indexes and both hosting sites.
+
+### Changed
+- The old flat Rs.2,000 monthly platform fee is no longer applied to statements; the 5% + GST commission replaces it.
+- Razorpay notes and the store copy now describe the net branch share and free delivery at Rs.300.
+
+---
+
 ## [Unreleased] — 2026-11-20 (Petpooja inbound callback replies matched to the docs)
 
 ### Fixed

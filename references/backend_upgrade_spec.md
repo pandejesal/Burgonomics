@@ -87,7 +87,7 @@ flowchart TD
 | **Backend Runtime** | **Firebase Cloud Functions v2 (Blaze, `asia-south1`)** | Native Firestore triggers, Cloud Scheduler, zero cross-cloud latency to Indian gateways (Petpooja, Borzo/Shadowfax dispatch, Razorpay). Decommissions Netlify Functions. |
 | **Client Target** | **Mobile Native Only (iOS & Android via Capacitor)** | Pure App Store & Play Store native builds with native `@capacitor/push-notifications`, `@capacitor/geolocation`, and native Razorpay SDK. |
 | **Project Structure** | **Root `/functions` Package** | Unified TypeScript backend codebase serving both Customer and Partner apps against a single Firestore database. |
-| **Franchise Royalty** | **Razorpay Route (Marketplace Split)** | Split at payment capture: Brand Royalty % (e.g. 5–10% in `branches/{id}.royaltyPercentage`) calculated on Food Subtotal retained in Brand Master Account; net branch revenue transferred to linked Branch Razorpay Account. Route auto-reverses on refunds. |
+| **Franchise Commission** | **5% + GST brand commission (monthly statement)** | Owner decision 2026-11-30: 5% of the pre-GST net food value plus 18% GST on the commission is retained by the brand; the branch is paid the rest through the monthly statement. Razorpay Route per-order transfers are retired in the current code. |
 | **Ticketing System** | **Customer Ticket Raiser + 3-Tier Escalator** | Customer raises ticket (auto-assigned to Branch Manager). Branch Manager resolves with full/partial refunds or coupons, or manually escalates to **Brand Owner**, **Support Team**, or **Developer Team**. 60-minute inactivity re-ping alert for branches. |
 | **Dev Diagnostics** | **Error Snapshots + Dev Console** | Dev Team tickets automatically capture failed API payloads, Razorpay IDs, provider dispatch status, and Petpooja response codes with optional Slack/Discord webhook alerts for P0 bugs. |
 | **Petpooja POS** | **Event Push + Instant 86ing Webhook + Auto-Refund** | Pushes orders on payment confirmation with exponential backoff retries (1m, 5m, 30m). Item out-of-stock webhooks instantly disable items. Kitchen item rejection post-checkout triggers auto-refund of differential amount. |
@@ -101,57 +101,36 @@ flowchart TD
 
 ## 3. Deep Component Specifications
 
-### 3.1. Razorpay Route & Marketplace Royalty Split Architecture
+### 3.1. Brand commission + branch statement (Route retired)
 
-#### 1. Split Calculation Formula
-For an online order:
+Owner decision 2026-11-30: the live model is a **5% brand commission on the
+pre-GST net food value plus 18% GST on the commission**, not a per-order
+Razorpay Route transfer. The brand Razorpay account receives the payment; the
+monthly branch statement deducts the commission and the customer-paid courier
+fee and records the rest as payable. “Mark as paid” records a reference; this app
+has no automatic payout rail.
+
+#### 1. Split calculation
+
 ```ts
-// Calculate split amounts in paise (INR cents)
-const foodSubtotalPaise = Math.round(order.pricing.foodSubtotal * 100);
-const packagingPaise = Math.round(order.pricing.packagingFee * 100);
-const deliveryPaise = Math.round(order.pricing.deliveryFee * 100);
-const gstPaise = Math.round(order.pricing.gst * 100);
-const discountPaise = Math.round(order.pricing.discount * 100);
-
-// Branch specific royalty percentage (e.g. 7%)
-const royaltyPercentage = branch.royaltyPercentage || 7;
-const brandRoyaltyPaise = Math.round((foodSubtotalPaise - discountPaise) * (royaltyPercentage / 100));
-
-// Net branch transfer amount
-const branchTransferPaise = (foodSubtotalPaise - discountPaise - brandRoyaltyPaise) + packagingPaise + deliveryPaise + gstPaise;
+const netFoodPaise = Math.round((foodSubtotal - discount - loyaltyDiscount) * 100);
+const commission = brandCommissionForNetFood(netFoodPaise); // 5% of netFood/1.05 + 18% GST
+const customerCourierPaise = Math.round(customerDeliveryFee * 100); // 0 when free
+const branchTransferPaise =
+  grandTotalPaise - customerCourierPaise - commission.totalPaise;
 ```
 
-#### 2. Razorpay Route Transfer Execution
-During `verifyRazorpayPayment` or Razorpay `payment.captured` webhook:
-```ts
-if (order.payment.method === "razorpay" && branch.razorpayAccountId) {
-  await razorpay.payments.transfer(razorpayPaymentId, {
-    transfers: [
-      {
-        account: branch.razorpayAccountId,
-        amount: branchTransferPaise,
-        currency: "INR",
-        notes: {
-          orderId: order.id,
-          branchId: order.branchId,
-          brandRoyalty: brandRoyaltyPaise / 100
-        },
-        linked_account_notes: ["orderId"],
-        on_hold: 0 // Immediate settlement
-      }
-    ]
-  });
-}
-```
+Free delivery applies when the **gross food subtotal** is at least Rs.300
+(30,000 paise): the customer pays Rs.0 delivery and the courier quote is stored
+as `deliverySubsidyPaise`, a brand cost. Below the threshold the customer pays
+the server quote and the brand keeps it to pay the courier.
 
-#### 3. Reversal on Refund (Full or Partial)
-When a refund is triggered (via ticket resolution or cancellation):
-```ts
-await razorpay.payments.refund(razorpayPaymentId, {
-  amount: refundAmountPaise,
-  reverse_all: 1 // Automatically reverses the split transfer proportionally from the branch account
-});
-```
+#### 2. Refunds
+
+Refunds reduce the captured amount; the statement pro-rates the commission and
+the customer-paid courier by the net-collected ratio and zeroes both on a full
+refund. Razorpay Route transfer/reversal calls are not part of the live path
+(`attemptRouteTransfer` is a retired stub).
 
 ---
 

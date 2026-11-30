@@ -53,8 +53,9 @@ a refund fight after launch.
 
   PAYING
   Delivery orders are prepaid through Razorpay's secure checkout. Takeaway
-  and dine-in orders can be paid in cash at the counter. Prices are in
-  Indian Rupees and include GST at 5%.
+  and dine-in orders can be paid in cash at the counter. Delivery is free on
+  food orders of Rs.300 or more; below that the checkout shows the courier
+  quote. Prices are in Indian Rupees and include GST at 5%.
 
   CANCELLATIONS AND REFUNDS
   You can cancel from the app while your order is being prepared or earlier,
@@ -73,6 +74,7 @@ a refund fight after launch.
   | "coupon or offer at checkout" | Offers/coupons are in launch scope by owner decision; the offers feature and checkout promo field exist. |
   | delivery / takeaway / dine-in | `FulfillmentPanel` branches on `order.fulfillment`; `stores` service restricts pickup by distance. |
   | prepaid delivery / counter cash | Razorpay hosted checkout for prepaid delivery, and the counter cash path for takeaway/walk-in orders. No cash is promised to a delivery rider. |
+  | "free delivery over Rs.300" | `pricing.engine.ts` waives the server courier quote when the gross food subtotal is at least Rs.300 and records it as a brand subsidy; the customer pricing engine uses the same rule. |
   | "track your order's status" | The tracker renders the order's own status code from Firestore. Deliberately says **status**, not "live GPS" — rider telemetry depends on webhook coverage that is unproven. |
   | "save addresses and reorder" | Address store + `useReorderItems`. |
   | "reach the store or support from the order screen" | `RiderContactCard` "Call store" and the support ticket path (this package fixed the dead Call-store button). |

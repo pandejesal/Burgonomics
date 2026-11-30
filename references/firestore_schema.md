@@ -48,9 +48,9 @@ interface Branch {
     takeaway: boolean;
     dineIn: boolean;
   };
-  royaltyPercentage: number;            // e.g. 7.0 (Brand Royalty % on Food Subtotal)
+  royaltyPercentage?: number;           // LEGACY: not read by the live 5% + GST commission (see pricing.engine.ts)
   packagingFee?: number;                // e.g. 15 (₹15 standard packaging)
-  razorpayAccountId: string;            // "acc_branch_ahmedabad_01" (Razorpay Route linked account)
+  razorpayAccountId?: string;           // LEGACY Route linked account; live payouts are monthly statements
   features: {
     porterEnabled: boolean;             // HISTORICAL branch-level flag from the retired Porter era; no current code reads it. The only live Porter switch is the backend env opt-in PORTER_ENABLED="true"
   };
