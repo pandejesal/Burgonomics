@@ -53,7 +53,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: pandejesal/Burgonomics-App
-          ref: 1c0fe1c57f3c69834df956de2aaa3fb0646ef6ad
+          ref: 8fee20e68d41f2fed0f72d7e6b34032ba38b46d6
           path: burgonomics-foundation-core
           persist-credentials: false
 
