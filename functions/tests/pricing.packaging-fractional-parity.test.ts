@@ -29,6 +29,7 @@ vi.mock("firebase-admin", () => {
 });
 
 import { calculateOrderPricing, computeSnapshotPricing } from "../src/modules/payments/pricing.engine";
+import { brandCommissionForNetFood } from "../src/modules/payments/brandCommission";
 import { clearBranchPricingCache } from "../src/modules/payments/branchPricing";
 
 describe("checkout and snapshot packaging parity", () => {
@@ -49,7 +50,16 @@ describe("checkout and snapshot packaging parity", () => {
     expect(snapshot.grandTotal).toBe(total);
     expect(checkout.grandTotal).toBe(snapshot.grandTotal);
     expect(checkout.split).toEqual(snapshot.split);
-    expect(checkout.split).toEqual({ courierFeePaise: 0, branchTransferPaise: paise, totalAmountPaise: paise });
+    const commission = brandCommissionForNetFood(10_000);
+    expect(checkout.split).toEqual({
+      courierFeePaise: 0,
+      courierCostPaise: 0,
+      deliverySubsidyPaise: 0,
+      brandCommissionPaise: commission.commissionPaise,
+      brandCommissionGstPaise: commission.gstPaise,
+      branchTransferPaise: paise - commission.totalPaise,
+      totalAmountPaise: paise,
+    });
     for (const value of Object.values(checkout.split)) expect(Number.isInteger(value)).toBe(true);
   });
 });

@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { brandCommissionForNetFood } from "../src/modules/payments/brandCommission";
 
 /**
  * Snapshot pricing seam — R1 walk-in scope (takeaway / dine-in, simple
@@ -278,7 +279,8 @@ describe("snapshot pricing — parity with the live engine", () => {
   });
 
   it("matches the engine for a delivery with a server courier quote", async () => {
-    const items = [line("prod_bigbang", { quantity: 2 })];
+    // 1 x 249 is below the Rs.300 free-delivery threshold, so the quote applies.
+    const items = [line("prod_bigbang", { quantity: 1 })];
     const engine = await calculateOrderPricing({
       items,
       branchId: "b1",
@@ -292,8 +294,9 @@ describe("snapshot pricing — parity with the live engine", () => {
     expect(money(snapshot)).toEqual(money(engine));
     expect(snapshot.deliveryFee).toBe(35);
     expect(snapshot.split.courierFeePaise).toBe(3500);
+    const commission = brandCommissionForNetFood(24_900);
     expect(snapshot.split.branchTransferPaise).toBe(
-      Math.round(snapshot.grandTotal * 100) - 3500
+      Math.round(snapshot.grandTotal * 100) - 3500 - commission.totalPaise
     );
   });
 
@@ -378,8 +381,9 @@ describe("snapshot pricing — parity with the live engine", () => {
       Math.round(snapshot.grandTotal * 100)
     );
     expect(snapshot.split.courierFeePaise).toBe(0);
+    const commission = brandCommissionForNetFood(Math.round(3 * 249 * 100));
     expect(snapshot.split.branchTransferPaise).toBe(
-      snapshot.split.totalAmountPaise
+      snapshot.split.totalAmountPaise - commission.totalPaise
     );
     for (const value of [
       snapshot.foodSubtotal,

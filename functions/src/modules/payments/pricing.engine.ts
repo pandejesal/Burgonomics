@@ -5,6 +5,8 @@ import {
   resolvePackagingFeeSnapshot,
   type BranchPricingConfig,
 } from "./branchPricing";
+import { brandCommissionForNetFood } from "./brandCommission";
+import { FREE_DELIVERY_THRESHOLD_PAISE, GST_RATE } from "./taxRates";
 // ONE coupon formula. The discount is not computed here any more: it is the
 // coupon authority's answer, so a preview and the charge cannot disagree.
 import {
@@ -59,6 +61,13 @@ export interface CalculateOrderPricingInput {
    */
   customerId?: string | null;
   loyaltyPointsToRedeem?: number;
+  /**
+   * SERVER-ONLY. The free-delivery threshold in paise. Defaults to Rs.300.
+   * `repriceOrderForVerification` passes the stored threshold (or a value above
+   * any total for legacy orders) so an old agreed total is not repriced under a
+   * newer rule.
+   */
+  freeDeliveryThresholdPaise?: number;
 }
 
 export interface PricingBreakdown {
@@ -76,14 +85,26 @@ export interface PricingBreakdown {
   /** True when pricing used a default input (no branchId → default packaging).
    *  Catalog read failures refuse with 503; they never degrade to a client price. */
   pricingDegraded: boolean;
+  /** True when the customer paid Rs.0 delivery because net food ≥ the threshold. */
+  freeDeliveryApplied: boolean;
+  /** The threshold used, in paise (Rs.300 by default). */
+  freeDeliveryThresholdPaise: number;
   split: {
     /**
      * F3 (owner decision 2026-11-01): the courier fee the customer paid stays
      * with the brand (one Borzo account pays every courier), so it is NOT
-     * branch earnings. 0 off-delivery.
+     * branch earnings. 0 when delivery is free or off-delivery.
      */
     courierFeePaise: number;
-    /** Branch earnings on this order (grand total minus the courier fee). */
+    /** The actual courier quote, in paise. Brand cost when delivery is free. */
+    courierCostPaise: number;
+    /** The part of `courierCostPaise` the brand absorbs (free-delivery orders). */
+    deliverySubsidyPaise: number;
+    /** 5% of the pre-GST net food value. */
+    brandCommissionPaise: number;
+    /** 18% GST on `brandCommissionPaise`. */
+    brandCommissionGstPaise: number;
+    /** Branch earnings: total minus courier fee minus brand commission + GST. */
     branchTransferPaise: number;
     /** The charged total in paise (kept so the split always reconciles). */
     totalAmountPaise: number;
@@ -92,9 +113,10 @@ export interface PricingBreakdown {
 
 /**
  * Owner decision 2026-10-31: menu prices are GST-inclusive. The GST share of an
- * inclusive amount at rate r is amount·r/(1+r) — NOT amount·r.
+ * inclusive amount at rate r is amount·r/(1+r) — NOT amount·r. The rate lives in
+ * `taxRates.ts` so the brand-commission module uses the same 5%.
  */
-export const GST_RATE = 0.05;
+export { GST_RATE } from "./taxRates";
 
 /** Round to whole paise (2 decimals). */
 function round2(n: number): number {
@@ -453,6 +475,8 @@ export interface SnapshotPricingInput {
   serverDeliveryFee?: number;
   /** Clock for coupon expiry; no I/O either way. Defaults to Date.now(). */
   nowMs?: number;
+  /** Free-delivery threshold in paise; defaults to Rs.300. */
+  freeDeliveryThresholdPaise?: number;
 }
 
 export interface SnapshotPricingResult extends PricingBreakdown {
@@ -657,25 +681,7 @@ export function computeSnapshotPricing(
     packagingUsedFallback = decision.usedFallback;
   }
 
-  // 4. Delivery fee: the persisted courier quote is the ONLY source.
-  let deliveryFee = 0;
-  if (input.orderType === "delivery") {
-    const quoted = Number(input.serverDeliveryFee);
-    if (
-      input.serverDeliveryFee === undefined ||
-      !Number.isFinite(quoted) ||
-      quoted < 0
-    ) {
-      throw pricingInputError(
-        422,
-        "DELIVERY_FEE_REQUIRED",
-        "Delivery pricing requires a server courier quote — re-quote the delivery fee and retry checkout."
-      );
-    }
-    deliveryFee = round2(quoted);
-  }
-
-  // 5. Discount from the supplied coupon document (already read by the caller),
+  // 4. Discount from the supplied coupon document (already read by the caller),
   // decided by the ONE coupon authority.
   const discount = computeCouponDiscount(
     input.coupon ?? null,
@@ -702,22 +708,59 @@ export function computeSnapshotPricing(
   // never change the amount the customer pays. Packaging and delivery sit
   // outside the base (unchanged).
   const netFood = round2(Math.max(0, foodSubtotal - discount - loyaltyDiscount));
+  const netFoodPaise = Math.round(netFood * 100);
+  const foodSubtotalPaise = Math.round(foodSubtotal * 100);
+
+  // 7. Delivery fee: the persisted courier quote is the ONLY source. Above the
+  //    free-delivery threshold the customer pays 0 and the brand absorbs the
+  //    quote; the quote is still required and recorded as the brand's cost.
+  let deliveryFee = 0;
+  let courierCostPaise = 0;
+  let freeDeliveryApplied = false;
+  const freeDeliveryThresholdPaise =
+    typeof input.freeDeliveryThresholdPaise === "number" &&
+    Number.isFinite(input.freeDeliveryThresholdPaise)
+      ? input.freeDeliveryThresholdPaise
+      : FREE_DELIVERY_THRESHOLD_PAISE;
+  if (input.orderType === "delivery") {
+    const quoted = Number(input.serverDeliveryFee);
+    if (
+      input.serverDeliveryFee === undefined ||
+      !Number.isFinite(quoted) ||
+      quoted < 0
+    ) {
+      throw pricingInputError(
+        422,
+        "DELIVERY_FEE_REQUIRED",
+        "Delivery pricing requires a server courier quote - re-quote the delivery fee and retry checkout."
+      );
+    }
+    courierCostPaise = Math.round(quoted * 100);
+    freeDeliveryApplied = foodSubtotalPaise >= freeDeliveryThresholdPaise;
+    deliveryFee = freeDeliveryApplied ? 0 : round2(quoted);
+  }
   const gst = round2((netFood * GST_RATE) / (1 + GST_RATE));
   const gstPaise = Math.round(gst * 100);
   // Split in paise so CGST + SGST always equals GST exactly.
   const cgstPaise = Math.round(gstPaise / 2);
   const sgstPaise = gstPaise - cgstPaise;
 
-  // 8. Grand Total (R2): net food + packaging + delivery, rounded to paise —
+  // 9. Grand Total (R2): net food + packaging + delivery, rounded to paise -
   // no whole-rupee rounding and no tax added on top.
   const grandTotal = round2(Math.max(0, netFood + packagingFee + deliveryFee));
   const grandPaise = Math.round(grandTotal * 100);
 
-  // 9. Branch earnings (F3, owner decision 2026-11-01): NO per-order royalty.
-  // The courier fee the customer paid stays with the brand; everything else is
-  // the branch's earnings for this order, before the fixed monthly fee.
+  // 10. Brand commission (owner decision 2026-11-30): 5% of pre-GST net food
+  // plus 18% GST on the commission. The branch gets the rest after the
+  // customer-paid courier fee and the commission. Free delivery is a brand
+  // cost, not a branch cost.
+  const commission = brandCommissionForNetFood(netFoodPaise);
   const courierFeePaise = Math.round(deliveryFee * 100);
-  const branchTransferPaise = Math.max(0, grandPaise - courierFeePaise);
+  const deliverySubsidyPaise = freeDeliveryApplied ? courierCostPaise : 0;
+  const branchTransferPaise = Math.max(
+    0,
+    grandPaise - courierFeePaise - commission.totalPaise
+  );
 
   return {
     foodSubtotal,
@@ -730,8 +773,14 @@ export function computeSnapshotPricing(
     loyaltyDiscount,
     grandTotal,
     pricingDegraded: false,
+    freeDeliveryApplied,
+    freeDeliveryThresholdPaise,
     split: {
       courierFeePaise,
+      courierCostPaise,
+      deliverySubsidyPaise,
+      brandCommissionPaise: commission.commissionPaise,
+      brandCommissionGstPaise: commission.gstPaise,
       branchTransferPaise,
       totalAmountPaise: grandPaise,
     },
@@ -742,7 +791,7 @@ export function computeSnapshotPricing(
 /**
  * Authoritative Server-Side Pricing Engine (Check 15 & Check 57)
  * Validates product prices against Firestore catalog, calculates 5% GST, packaging, delivery,
- * coupon rules, loyalty caps (max 20%), and Razorpay Route royalty split.
+ * coupon rules, loyalty caps (max 20%), and the 5% + GST brand commission split.
  *
  * The reads happen here; every rupee of the bill is computed by the pure
  * `computeSnapshotPricing` seam, so the live path and the walk-in transaction
@@ -991,6 +1040,7 @@ export async function calculateOrderPricing(
     loyaltyPointsToRedeem: input.loyaltyPointsToRedeem,
     packagingFeeOverride: input.serverPackagingFee,
     serverDeliveryFee: input.serverDeliveryFee,
+    freeDeliveryThresholdPaise: input.freeDeliveryThresholdPaise,
   });
 
   // `packagingUsedFallback` is the seam's post-commit signal for callers that
@@ -1063,6 +1113,10 @@ export async function repriceOrderForVerification(
   const storedPricing = (orderData as any)?.pricing;
   const storedDeliveryFee = Number(storedPricing?.deliveryFee);
   const storedPackagingFee = Number(storedPricing?.packagingFee);
+  // Orders priced before the free-delivery rule have no threshold stamp: keep
+  // their agreed total by disabling the waiver during verification. New orders
+  // stamp the threshold, so a reprice applies the same rule they were sold on.
+  const storedThreshold = Number(storedPricing?.freeDeliveryThresholdPaise);
 
   const recomputed = await calculateOrderPricing({
     items,
@@ -1085,6 +1139,10 @@ export async function repriceOrderForVerification(
     // The per-customer limit belongs to the same customer who is paying.
     customerId: (orderData as any)?.customerId ?? (orderData as any)?.userId ?? null,
     loyaltyPointsToRedeem: (orderData as any)?.loyaltyPointsToRedeem,
+    freeDeliveryThresholdPaise:
+      Number.isFinite(storedThreshold) && storedThreshold >= 0
+        ? storedThreshold
+        : Number.MAX_SAFE_INTEGER,
   });
 
 

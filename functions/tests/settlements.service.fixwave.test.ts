@@ -188,7 +188,7 @@ describe('cutover accounting', () => {
     const v3 = (await generate())!;
     expect(v3.outstandingPaise).toBe(-5000);
     await pay(v3.id, 'collection');
-    expect(savedDocs[`settlement_payments/${BRANCH}_2026-11`].settledNetPaise).toBe(5000);
+    expect(savedDocs[`settlement_payments/${BRANCH}_2026-11`].settledNetPaise).toBe(205000);
   });
 
   it('records the signed late refund delta, not the full revised net', async () => {
@@ -199,7 +199,7 @@ describe('cutover accounting', () => {
     const result = await pay(revised.id, 'collection');
     expect(result.statement.payments.at(-1)?.settledNetPaise).toBe(-500);
     expect(savedDocs[`branch_settlements/${revised.id}`].outstandingPaise).toBe(0);
-    expect(savedDocs[`settlement_payments/${BRANCH}_2026-11`].settledNetPaise).toBe(9500);
+    expect(savedDocs[`settlement_payments/${BRANCH}_2026-11`].settledNetPaise).toBe(209500);
   });
 
   it('voids a pre-ledger statement without issuing a payment', async () => {

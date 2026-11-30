@@ -350,8 +350,8 @@ describe("createPaymentOrder — PAY-13/PAY-15: the ORDER DOCUMENT is the cart",
     });
 
     const order = savedDocs["orders/ord_fulfil_drift"];
-    // The courier fee from the bound quote is part of the delivery charge.
-    expect(order.pricing.deliveryFee).toBe(40);
+    // Gross food is above Rs.300: delivery is free for the customer.
+    expect(order.pricing.deliveryFee).toBe(0);
     const gatewayInput = ordersCreate.mock.calls[0][0] as any;
     expect(gatewayInput.notes.orderType).toBe("delivery");
   });

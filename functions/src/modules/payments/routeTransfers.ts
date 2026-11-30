@@ -142,9 +142,10 @@ function isDefiniteGatewayRejection(err: any): boolean {
 }
 
 /**
- * F3/F6 (owner decision 2026-11-01): NO per-order royalty. The branch is owed
- * everything except the courier fee; the fixed monthly fee is applied per
- * capture by `ensureMonthlyFeeHold`, never here.
+ * Legacy pure helper retained for callers/tests that only have a total and a
+ * courier fee. The live money split is `pricing.engine.ts`
+ * (`brandCommissionPaise`/`brandCommissionGstPaise`), not this retired Route
+ * path.
  *
  * Kept as a pure helper for callers that only have a total and a courier fee.
  */
