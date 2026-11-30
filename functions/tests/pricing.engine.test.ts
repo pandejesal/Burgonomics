@@ -4,13 +4,14 @@ const { mockDb } = vi.hoisted(() => {
   const couponDocs: Record<string, any> = {
     WELCOME50: { discount: 50, type: "flat", active: true },
   };
-  // Authoritative catalog. The engine now REFUSES to price a line whose product
-  // it cannot look up (it will not charge the client's request price), so each
+  // Authoritative catalog. The engine refuses to price a line whose product it
+  // cannot look up (it will not charge the client's request price), so each
   // fixture id carries its own catalog price and availability.
   const catalogPrices: Record<string, number> = {
     prod_0: 0,
     prod_105: 105,
     prod_200: 200,
+    prod_300: 300,
     prod_400: 400,
     prod_500: 500,
   };
@@ -76,6 +77,12 @@ import {
   computeItemUnitPrice,
   repriceOrderForVerification,
 } from "../src/modules/payments/pricing.engine";
+import { brandCommissionForNetFood } from "../src/modules/payments/brandCommission";
+
+/** The brand's 5% + 18% GST cut on a GST-inclusive net-food amount. */
+function expectedCommission(netFoodRupees: number) {
+  return brandCommissionForNetFood(Math.round(netFoodRupees * 100));
+}
 
 describe("Pricing Engine", () => {
   it("calculates item unit price with modifiers and customizations", () => {
@@ -93,17 +100,9 @@ describe("Pricing Engine", () => {
     expect(unitPrice).toBe(249);
   });
 
-  it("calculates inclusive GST, packaging, delivery, and grand total correctly", async () => {
+  it("prices a delivery below Rs.300 with the courier quote, GST and commission", async () => {
     const breakdown = await calculateOrderPricing({
-      items: [
-        {
-          id: "1",
-          productId: "prod_200",
-          name: "Burger",
-          price: 200,
-          quantity: 2,
-        },
-      ],
+      items: [{ id: "1", productId: "prod_200", name: "Burger", price: 200, quantity: 1 }],
       branchId: "branch_ahmedabad_1",
       orderType: "delivery",
       deliveryFee: 50,
@@ -111,25 +110,25 @@ describe("Pricing Engine", () => {
       packagingFee: 15,
     });
 
-    expect(breakdown.foodSubtotal).toBe(400);
+    expect(breakdown.foodSubtotal).toBe(200);
     expect(breakdown.packagingFee).toBe(15);
-    // Client-sent 50 is ignored: the server courier quote is ₹35.
+    // Client-sent 50 is ignored: the server courier quote is Rs.35.
     expect(breakdown.deliveryFee).toBe(35);
-    expect(breakdown.gst).toBe(19.05); // included share: 400 · 5/105
-    expect(breakdown.grandTotal).toBe(450); // 400 + 15 + 35, no tax on top
+    expect(breakdown.freeDeliveryApplied).toBe(false);
+    expect(breakdown.gst).toBe(9.52); // 200 x 5/105
+    expect(breakdown.grandTotal).toBe(250); // 200 + 15 + 35
+    expect(breakdown.split.courierFeePaise).toBe(3500);
+    expect(breakdown.split.courierCostPaise).toBe(3500);
+    expect(breakdown.split.deliverySubsidyPaise).toBe(0);
+    const c = expectedCommission(200);
+    expect(breakdown.split.brandCommissionPaise).toBe(c.commissionPaise);
+    expect(breakdown.split.brandCommissionGstPaise).toBe(c.gstPaise);
+    expect(breakdown.split.branchTransferPaise).toBe(25000 - 3500 - c.totalPaise);
   });
 
-  it("branch earnings exclude the courier fee (F3, no per-order royalty)", async () => {
+  it("makes delivery free at Rs.300 of net food and records the brand subsidy", async () => {
     const breakdown = await calculateOrderPricing({
-      items: [
-        {
-          id: "1",
-          productId: "prod_500",
-          name: "Burger",
-          price: 500,
-          quantity: 1,
-        },
-      ],
+      items: [{ id: "1", productId: "prod_400", name: "Burger", price: 400, quantity: 1 }],
       branchId: "branch_ahmedabad_1",
       orderType: "delivery",
       deliveryFee: 40,
@@ -137,31 +136,22 @@ describe("Pricing Engine", () => {
       packagingFee: 15,
     });
 
-    // Total = 500 + 15 + 35 = 550. The courier's ₹35 stays with the brand
-    // (one Borzo account pays every courier, D6), so the branch earns ₹515.
-    expect(breakdown.foodSubtotal).toBe(500);
-    expect(breakdown.gst).toBe(23.81);
-    expect(breakdown.split.courierFeePaise).toBe(3500);
-    expect(breakdown.split.branchTransferPaise).toBe(51500);
-    expect(breakdown.split.totalAmountPaise).toBe(
-      Math.round(breakdown.grandTotal * 100)
-    );
-    // No royalty surfaces anywhere on the split.
-    expect(breakdown.split).not.toHaveProperty("brandRoyaltyPaise");
-    expect(breakdown.split).not.toHaveProperty("royaltyPercentage");
+    expect(breakdown.freeDeliveryApplied).toBe(true);
+    expect(breakdown.freeDeliveryThresholdPaise).toBe(30_000);
+    expect(breakdown.deliveryFee).toBe(0);
+    expect(breakdown.grandTotal).toBe(415); // 400 + 15, delivery waived
+    expect(breakdown.split.courierFeePaise).toBe(0);
+    expect(breakdown.split.courierCostPaise).toBe(3500);
+    // The brand pays the courier; the branch is not charged for it.
+    expect(breakdown.split.deliverySubsidyPaise).toBe(3500);
+    const c = expectedCommission(400);
+    expect(breakdown.split.branchTransferPaise).toBe(41500 - c.totalPaise);
+    expect(breakdown.split.totalAmountPaise).toBe(41500);
   });
 
   it("applies coupon discounts and loyalty points accurately", async () => {
     const breakdown = await calculateOrderPricing({
-      items: [
-        {
-          id: "1",
-          productId: "prod_400",
-          name: "Burger",
-          price: 400,
-          quantity: 1,
-        },
-      ],
+      items: [{ id: "1", productId: "prod_400", name: "Burger", price: 400, quantity: 1 }],
       branchId: "branch_1",
       orderType: "takeaway",
       couponCode: "WELCOME50",
@@ -173,23 +163,18 @@ describe("Pricing Engine", () => {
     expect(breakdown.discount).toBe(50);
     expect(breakdown.loyaltyDiscount).toBe(20);
     // Net food = 400 - 50 - 20 = 330
-    // Included GST = 330 · 5/105 = 15.71
+    // Included GST = 330 x 5/105 = 15.71
     expect(breakdown.gst).toBe(15.71);
-    // Delivery for takeaway = 0
     expect(breakdown.deliveryFee).toBe(0);
+    // Commission is on the post-discount net food, not the list price.
+    const c = expectedCommission(330);
+    expect(breakdown.split.brandCommissionPaise).toBe(c.commissionPaise);
+    expect(breakdown.split.branchTransferPaise).toBe(34500 - c.totalPaise);
   });
 
   it("applies no discount when coupon document does not exist (no hardcoded fallback)", async () => {
     const breakdown = await calculateOrderPricing({
-      items: [
-        {
-          id: "1",
-          productId: "prod_400",
-          name: "Burger",
-          price: 400,
-          quantity: 1,
-        },
-      ],
+      items: [{ id: "1", productId: "prod_200", name: "Burger", price: 200, quantity: 1 }],
       branchId: "branch_1",
       orderType: "delivery",
       packagingFee: 15,
@@ -197,25 +182,15 @@ describe("Pricing Engine", () => {
       couponCode: "UNKNOWN50",
     });
 
-    expect(breakdown.foodSubtotal).toBe(400);
+    expect(breakdown.foodSubtotal).toBe(200);
     expect(breakdown.discount).toBe(0);
-    // GST included = 19.05; delivery is the server courier quote (₹35)
-    expect(breakdown.grandTotal).toBe(450); // 400 + 15 + 35
+    // GST included = 9.52; delivery is the server courier quote (Rs.35)
+    expect(breakdown.grandTotal).toBe(250); // 200 + 15 + 35
   });
 
   it("prices cash and online identically for the same cart (single truth)", async () => {
-    // The engine takes no payment-method input: the same cart priced twice
-    // (cash leg vs online leg) must produce the identical grand total.
     const cart = {
-      items: [
-        {
-          id: "1",
-          productId: "prod_200",
-          name: "Burger",
-          price: 200,
-          quantity: 2,
-        },
-      ],
+      items: [{ id: "1", productId: "prod_200", name: "Burger", price: 200, quantity: 1 }],
       branchId: "branch_ahmedabad_1",
       orderType: "delivery" as const,
       deliveryFee: 50,
@@ -225,74 +200,70 @@ describe("Pricing Engine", () => {
     const cashLeg = await calculateOrderPricing(cart);
     const onlineLeg = await calculateOrderPricing({ ...cart });
     expect(onlineLeg.grandTotal).toBe(cashLeg.grandTotal);
-    expect(onlineLeg.grandTotal).toBe(450);
+    expect(onlineLeg.grandTotal).toBe(250);
+    expect(onlineLeg.split.branchTransferPaise).toBe(cashLeg.split.branchTransferPaise);
   });
 
-  it("charges the server courier fee and ignores the client deliveryFee (PAY-01)", async () => {
+  it("charges the server courier fee below the threshold and ignores the client deliveryFee", async () => {
     const base = {
-      items: [{ id: "1", productId: "prod_400", name: "Burger", price: 400, quantity: 1 }],
+      items: [{ id: "1", productId: "prod_200", name: "Burger", price: 200, quantity: 1 }],
       branchId: "branch_ahmedabad_1",
       orderType: "delivery" as const,
       serverDeliveryFee: 35,
       packagingFee: 15,
     };
-    // A client claiming ₹0 cannot make a delivery free...
     const zero = await calculateOrderPricing({ ...base, deliveryFee: 0 });
     expect(zero.deliveryFee).toBe(35);
-    // ...and a client claiming ₹999 cannot inflate it.
     const inflated = await calculateOrderPricing({ ...base, deliveryFee: 999 });
     expect(inflated.deliveryFee).toBe(35);
-    // No free-delivery threshold exists on the checkout path.
+    // Above the threshold the customer pays 0 regardless of the client fee.
     const above = await calculateOrderPricing({
       ...base,
       items: [{ id: "1", productId: "prod_500", name: "Burger", price: 500, quantity: 1 }],
-      deliveryFee: 0,
+      deliveryFee: 999,
     });
-    expect(above.deliveryFee).toBe(35);
+    expect(above.deliveryFee).toBe(0);
+    expect(above.freeDeliveryApplied).toBe(true);
     // Takeaway never carries a delivery fee, and needs no courier quote.
     const takeaway = await calculateOrderPricing({ ...base, orderType: "takeaway", deliveryFee: 35 });
     expect(takeaway.deliveryFee).toBe(0);
   });
 
-  it("matches the honest client's checkout total exactly (PAY-01)", async () => {
-    const items = [{ id: "1", productId: "prod_400", name: "Burger", price: 400, quantity: 1 }];
+  it("matches the honest client's checkout total exactly below the threshold", async () => {
+    const items = [{ id: "1", productId: "prod_200", name: "Burger", price: 200, quantity: 1 }];
     const server = await calculateOrderPricing({
       items,
       branchId: "branch_ahmedabad_1",
       orderType: "delivery",
-      deliveryFee: 0, // the real client does not send a fee at all
+      deliveryFee: 0,
       serverDeliveryFee: 35,
       packagingFee: 15,
     });
-    // Client rule (R1/R2): inclusive GST is displayed, never added, and the
-    // total is the menu price + packaging + the same server courier quote.
     const clientDeliveryFee = 35;
-    const clientNetFood = 400;
+    const clientNetFood = 200;
     const clientGst = Math.round((clientNetFood * 0.05 / 1.05) * 100) / 100;
     const clientGrandTotal =
       Math.round((clientNetFood + 15 + clientDeliveryFee) * 100) / 100;
-    expect(clientGst).toBe(19.05);
+    expect(clientGst).toBe(9.52);
     expect(server.grandTotal).toBe(clientGrandTotal);
-    expect(server.grandTotal).toBe(450);
+    expect(server.grandTotal).toBe(250);
   });
 });
 
 /**
- * OWNER DECISION 2026-10-31 (pricing-contract.md R1–R3): menu prices are
- * GST-INCLUSIVE. The GST share is reported, never added:
+ * The new commercial contract (owner decision 2026-11-30):
  *
- *   netFood     = foodSubtotal − discount − loyaltyDiscount
- *   gst         = round2(netFood · 0.05 / 1.05)
- *   grandTotal  = round2(max(0, netFood + packagingFee + deliveryFee))
- *   exGstPaise  = netFoodPaise − gstPaise
- *   royalty     = round(exGstPaise · pct / 100)
- *   branch      = grandPaise − royalty          (the split always sums)
+ *   netFood     = foodSubtotal - discount - loyaltyDiscount (GST-inclusive)
+ *   gst         = round2(netFood x 0.05 / 1.05)          (reported, never added)
+ *   delivery    = 0 when netFood >= Rs.300, else the server courier quote
+ *   grandTotal  = netFood + packaging + delivery
+ *   commission  = 5% of netFood/1.05 + 18% GST on that commission
+ *   branch      = grandTotal - customer-paid courier - commission
  *
- * The delivery fee is a TRUE COURIER QUOTE now (R5/R6): the engine only takes
- * it through the server-only `serverDeliveryFee`; a delivery order without one
- * throws instead of pricing a default.
+ * The courier quote is still required for every delivery; above the threshold it
+ * becomes `deliverySubsidyPaise` (the brand pays it) and the customer pays 0.
  */
-describe("GST-inclusive menu prices (R1/R2/R3)", () => {
+describe("GST-inclusive pricing + 5% commission + free delivery (2026-11-30)", () => {
   interface Case {
     name: string;
     items: Array<{ id: string; productId: string; name: string; price: number; quantity: number }>;
@@ -307,12 +278,11 @@ describe("GST-inclusive menu prices (R1/R2/R3)", () => {
     cgst: number;
     sgst: number;
     grandTotal: number;
-    branchPaise: number;
   }
 
   const CASES: Case[] = [
     {
-      name: "₹105 food: the included share is exactly ₹5.00, not ₹5.25",
+      name: "Rs.105 food: the included share is exactly Rs.5.00, not Rs.5.25",
       items: [{ id: "l1", productId: "prod_105", name: "Burger", price: 105, quantity: 1 }],
       orderType: "takeaway",
       netFood: 105,
@@ -322,10 +292,9 @@ describe("GST-inclusive menu prices (R1/R2/R3)", () => {
       cgst: 2.5,
       sgst: 2.5,
       grandTotal: 120,
-      branchPaise: 12000,
     },
     {
-      name: "a ₹50 coupon + ₹20 loyalty reduces the GST base to ₹330",
+      name: "a Rs.50 coupon + Rs.20 loyalty reduces the GST base to Rs.330",
       items: [{ id: "l1", productId: "prod_400", name: "Burger", price: 400, quantity: 1 }],
       orderType: "takeaway",
       couponCode: "WELCOME50",
@@ -337,38 +306,48 @@ describe("GST-inclusive menu prices (R1/R2/R3)", () => {
       cgst: 7.86,
       sgst: 7.85,
       grandTotal: 345,
-      branchPaise: 34500,
     },
     {
-      name: "delivery adds the courier quote and no tax on top",
-      items: [{ id: "l1", productId: "prod_500", name: "Burger", price: 500, quantity: 1 }],
+      name: "delivery below the threshold adds the courier quote and no tax on top",
+      items: [{ id: "l1", productId: "prod_200", name: "Burger", price: 200, quantity: 1 }],
       orderType: "delivery",
       serverDeliveryFee: 35,
-      netFood: 500,
+      netFood: 200,
       packaging: 15,
       delivery: 35,
-      gst: 23.81,
-      cgst: 11.91,
-      sgst: 11.9,
-      grandTotal: 550,
-      branchPaise: 51500,
+      gst: 9.52,
+      cgst: 4.76,
+      sgst: 4.76,
+      grandTotal: 250,
     },
     {
-      name: "paise-bearing total (courier quote ₹42.55) stays exact in paise",
-      items: [{ id: "l1", productId: "prod_200", name: "Burger", price: 200, quantity: 2 }],
+      name: "delivery at Rs.400 is free; the brand absorbs the Rs.35 quote",
+      items: [{ id: "l1", productId: "prod_400", name: "Burger", price: 400, quantity: 1 }],
       orderType: "delivery",
-      serverDeliveryFee: 42.55,
+      serverDeliveryFee: 35,
       netFood: 400,
       packaging: 15,
-      delivery: 42.55,
+      delivery: 0,
       gst: 19.05,
       cgst: 9.53,
       sgst: 9.52,
-      grandTotal: 457.55,
-      branchPaise: 41500,
+      grandTotal: 415,
     },
     {
-      name: "dine-in ₹105: no packaging, no delivery, total is the menu price",
+      name: "paise-bearing quote below the threshold stays exact in paise",
+      items: [{ id: "l1", productId: "prod_200", name: "Burger", price: 200, quantity: 1 }],
+      orderType: "delivery",
+      serverDeliveryFee: 42.55,
+      netFood: 200,
+      packaging: 15,
+      delivery: 42.55,
+      gst: 9.52,
+      cgst: 4.76,
+      sgst: 4.76,
+      grandTotal: 257.55,
+    },
+    {
+      name: "dine-in Rs.105: no packaging, no delivery, total is the menu price",
       items: [{ id: "l1", productId: "prod_105", name: "Burger", price: 105, quantity: 1 }],
       orderType: "dinein",
       netFood: 105,
@@ -378,10 +357,9 @@ describe("GST-inclusive menu prices (R1/R2/R3)", () => {
       cgst: 2.5,
       sgst: 2.5,
       grandTotal: 105,
-      branchPaise: 10500,
     },
     {
-      name: "₹0 total: nothing to tax, nothing to split",
+      name: "Rs.0 total: nothing to tax, nothing to commission, nothing to split",
       items: [{ id: "l1", productId: "prod_0", name: "Comp", price: 0, quantity: 1 }],
       orderType: "dinein",
       netFood: 0,
@@ -391,7 +369,6 @@ describe("GST-inclusive menu prices (R1/R2/R3)", () => {
       cgst: 0,
       sgst: 0,
       grandTotal: 0,
-      branchPaise: 0,
     },
   ];
 
@@ -405,17 +382,14 @@ describe("GST-inclusive menu prices (R1/R2/R3)", () => {
       serverDeliveryFee: c.serverDeliveryFee,
     });
 
-    // R1: the reported GST is the INCLUDED share, never added on top.
     expect(b.gst).toBe(c.gst);
     expect(b.cgst).toBe(c.cgst);
     expect(b.sgst).toBe(c.sgst);
-    // CGST + SGST == GST exactly, in paise (no float dust, no lost paisa).
     expect(Math.round(b.cgst * 100) + Math.round(b.sgst * 100)).toBe(
       Math.round(b.gst * 100)
     );
     expect(b.cgst + b.sgst).toBeCloseTo(b.gst, 10);
 
-    // R2: no whole-rupee rounding, and no tax added to the total.
     expect(b.packagingFee).toBe(c.packaging);
     expect(b.deliveryFee).toBe(c.delivery);
     expect(b.grandTotal).toBe(c.grandTotal);
@@ -423,21 +397,46 @@ describe("GST-inclusive menu prices (R1/R2/R3)", () => {
       Math.round(Math.max(0, c.netFood + c.packaging + c.delivery) * 100) / 100
     );
     if (c.gst > 0) {
-      // "no tax added": the total is the net food + fees, never that PLUS gst.
       expect(b.grandTotal).toBeLessThan(
         c.netFood + c.packaging + c.delivery + b.gst
       );
     }
 
-    // F3: branch earnings are the total minus the courier fee (no royalty).
+    const commission = expectedCommission(c.netFood);
     const courierPaise = Math.round(c.delivery * 100);
-    const expectedBranchPaise = Math.round(c.grandTotal * 100) - courierPaise;
     expect(b.split.courierFeePaise).toBe(courierPaise);
-    expect(b.split.branchTransferPaise).toBe(expectedBranchPaise);
-    expect(b.split.branchTransferPaise).toBe(c.branchPaise);
-    expect(b.split.courierFeePaise + b.split.branchTransferPaise).toBe(
-      Math.round(c.grandTotal * 100)
+    expect(b.split.brandCommissionPaise).toBe(commission.commissionPaise);
+    expect(b.split.brandCommissionGstPaise).toBe(commission.gstPaise);
+    expect(b.split.branchTransferPaise).toBe(
+      Math.round(c.grandTotal * 100) - courierPaise - commission.totalPaise
     );
+    expect(
+      b.split.courierFeePaise +
+        b.split.brandCommissionPaise +
+        b.split.brandCommissionGstPaise +
+        b.split.branchTransferPaise
+    ).toBe(Math.round(c.grandTotal * 100));
+  });
+
+  it("computes the commission on the pre-GST food value, not the inclusive amount", () => {
+    // Rs.105 inclusive contains Rs.100 of food and Rs.5 of GST.
+    const c = brandCommissionForNetFood(10_500);
+    expect(c.basePaise).toBe(10_000);
+    expect(c.commissionPaise).toBe(500); // 5% of 100
+    expect(c.gstPaise).toBe(90); // 18% of 5
+    expect(c.totalPaise).toBe(590);
+  });
+
+  it("threshold is inclusive: exactly Rs.300 is free delivery", async () => {
+    const b = await calculateOrderPricing({
+      items: [{ id: "l1", productId: "prod_300", name: "Burger", price: 300, quantity: 1 }],
+      branchId: "branch_ahmedabad_1",
+      orderType: "delivery",
+      serverDeliveryFee: 35,
+    });
+    expect(b.freeDeliveryApplied, JSON.stringify(b)).toBe(true);
+    expect(b.deliveryFee).toBe(0);
+    expect(b.grandTotal).toBe(315); // 300 + 15 packaging
   });
 
   it("reports the inclusive GST share, which is never 5% of the inclusive amount", async () => {
@@ -446,13 +445,11 @@ describe("GST-inclusive menu prices (R1/R2/R3)", () => {
       branchId: "branch_ahmedabad_1",
       orderType: "takeaway",
     });
-    expect(b.gst).toBe(19.05); // 400 · 5/105
+    expect(b.gst).toBe(19.05); // 400 x 5/105
     expect(b.gst).not.toBe(20); // the old add-on-top 5%
   });
 
   it("refuses to price a delivery order without a server courier fee", async () => {
-    // R6: no default, no static ₹35 — a delivery priced without a persisted
-    // quote is unpriceable, not free and not a guess.
     await expect(
       calculateOrderPricing({
         items: [{ id: "l1", productId: "prod_400", name: "Burger", price: 400, quantity: 1 }],
@@ -462,9 +459,9 @@ describe("GST-inclusive menu prices (R1/R2/R3)", () => {
     ).rejects.toMatchObject({ statusCode: 422, code: "DELIVERY_FEE_REQUIRED" });
   });
 
-  it("ignores a client deliveryFee even when a server fee is supplied (PAY-01)", async () => {
+  it("ignores a client deliveryFee even when a server fee is supplied", async () => {
     const base = {
-      items: [{ id: "l1", productId: "prod_400", name: "Burger", price: 400, quantity: 1 }],
+      items: [{ id: "l1", productId: "prod_200", name: "Burger", price: 200, quantity: 1 }],
       branchId: "branch_ahmedabad_1",
       orderType: "delivery" as const,
       serverDeliveryFee: 61.25,
@@ -472,67 +469,78 @@ describe("GST-inclusive menu prices (R1/R2/R3)", () => {
     for (const clientFee of [0, 35, 999]) {
       const b = await calculateOrderPricing({ ...base, deliveryFee: clientFee });
       expect(b.deliveryFee).toBe(61.25);
-      expect(b.grandTotal).toBe(476.25);
+      expect(b.grandTotal).toBe(276.25);
     }
   });
 });
 
 describe("repriceOrderForVerification (B2-S1 server truth)", () => {
   const storedCart = {
-    items: [
-      {
-        id: "1",
-        productId: "prod_200",
-        name: "Burger",
-        price: 200,
-        quantity: 2,
-      },
-    ],
+    items: [{ id: "1", productId: "prod_400", name: "Burger", price: 400, quantity: 1 }],
     branchId: "branch_ahmedabad_1",
     orderType: "delivery",
     // Client-writable top-level fields: deliberately wrong. R7 says they must
-    // never be read — the server-written `pricing` snapshot is the source.
+    // never be read - the server-written `pricing` snapshot is the source.
     deliveryFee: 0,
     packagingFee: 0,
-    pricing: { grandTotal: 450, deliveryFee: 35, packagingFee: 15 },
+    pricing: {
+      grandTotal: 415,
+      deliveryFee: 0,
+      packagingFee: 15,
+      freeDeliveryThresholdPaise: 30_000,
+    },
   };
 
   it("matches when the stored total equals the server recomputation", async () => {
     const res = await repriceOrderForVerification({ ...storedCart });
     expect(res.matches).toBe(true);
+    expect(res.expectedGrandTotal).toBe(415);
+    expect(res.expectedPaise).toBe(41500);
+    expect(res.storedPaise).toBe(41500);
+  });
+
+  it("keeps a legacy order's agreed total when it has no threshold stamp", async () => {
+    const res = await repriceOrderForVerification({
+      ...storedCart,
+      pricing: { grandTotal: 450, deliveryFee: 35, packagingFee: 15 },
+    });
+    // The old order was sold with a delivery fee; the new rule must not
+    // retroactively waive it and flag every historical order as a mismatch.
+    expect(res.matches).toBe(true);
     expect(res.expectedGrandTotal).toBe(450);
     expect(res.expectedPaise).toBe(45000);
-    expect(res.storedPaise).toBe(45000);
   });
 
   it("mismatches when the stored total drifted from catalog truth", async () => {
     const res = await repriceOrderForVerification({
       ...storedCart,
-      pricing: { ...storedCart.pricing, grandTotal: 400 }, // tampered/stale total
+      pricing: { ...storedCart.pricing, grandTotal: 400 },
     });
     expect(res.matches).toBe(false);
-    expect(res.expectedPaise).toBe(45000);
+    expect(res.expectedPaise).toBe(41500);
     expect(res.storedPaise).toBe(40000);
   });
 
   it("reports no match when no stored total exists", async () => {
     const res = await repriceOrderForVerification({
       ...storedCart,
-      // Server-written fees are present; only the total is missing.
-      pricing: { deliveryFee: 35, packagingFee: 15 },
+      pricing: { deliveryFee: 0, packagingFee: 15, freeDeliveryThresholdPaise: 30_000 },
     });
     expect(res.matches).toBe(false);
     expect(res.storedPaise).toBeNull();
-    expect(res.expectedPaise).toBe(45000);
+    expect(res.expectedPaise).toBe(41500);
   });
 
   it("reuses the stored server courier fee instead of a live quote (R7)", async () => {
     const res = await repriceOrderForVerification({
       ...storedCart,
-      pricing: { grandTotal: 476.25, deliveryFee: 61.25, packagingFee: 15 },
+      pricing: {
+        grandTotal: 476.25,
+        deliveryFee: 61.25,
+        packagingFee: 15,
+      },
     });
-    // The courier price moved (₹61.25 was quoted and stored); the client's
-    // top-level ₹0 and any live re-quote are irrelevant to the agreed total.
+    // Legacy order: no threshold stamp, so the stored courier fee is preserved.
     expect(res.expectedGrandTotal).toBe(476.25);
     expect(res.expectedPaise).toBe(47625);
     expect(res.matches).toBe(true);

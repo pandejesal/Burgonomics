@@ -232,6 +232,9 @@ export const checkoutFeesSchema = z
     fulfillment: fulfillmentAlias.optional(),
     dropLat: optionalLatitude,
     dropLng: optionalLongitude,
+    // Gross cart food value for the free-delivery display. The order create
+    // route re-prices from the catalog, so this is advisory, never the charge.
+    cartSubtotalPaise: z.number().int().min(0).max(100_000_000).optional(),
   })
   .refine((d) => d.branchId || d.storeId, {
     message: "branchId or storeId is required",

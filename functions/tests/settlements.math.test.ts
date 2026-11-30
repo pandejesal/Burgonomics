@@ -290,6 +290,11 @@ describe("statement arithmetic", () => {
     onlineCollectedPaise: 1300000,
     onlineRefundedPaise: 20000,
     onlineNetPaise: 1280000,
+    courierFeeCollectedPaise: 35000,
+    brandCommissionPaise: 60000,
+    brandCommissionGstPaise: 10800,
+    brandCommissionTotalPaise: 70800,
+    deliverySubsidyPaise: 0,
     onlineOrders: 40,
     cashCollectedPaise: 500000,
     cashOrders: 12,
@@ -300,7 +305,7 @@ describe("statement arithmetic", () => {
     truncated: false,
   };
 
-  it("subtracts the fee once from online money only, keeping cash informational", () => {
+  it("subtracts the commission and courier fee once from online money only, keeping cash informational", () => {
     const statement = buildSettlementStatement({
       branchId: "b1",
       branchName: "Surat - VR Mall",
@@ -317,13 +322,19 @@ describe("statement arithmetic", () => {
       now: month.endMs + 60_000,
     });
 
-    expect(statement.netPayablePaise).toBe(1080000); // 12,800 - 2,000
+    // 12,800 - 350 courier - 708 commission+GST.
+    expect(statement.netPayablePaise).toBe(1174200);
     expect(statement.branchOwes).toBe(false);
-    expect(statement.platformFeePaise).toBe(200000);
+    expect(statement.platformFeePaise).toBe(70800);
+    expect(statement.courierFeePaise).toBe(35000);
+    expect(statement.brandCommissionPaise).toBe(60000);
+    expect(statement.brandCommissionGstPaise).toBe(10800);
+    expect(statement.platformFeeSource).toBe("commission");
     expect(statement.cashCollectedPaise).toBe(500000);
-    // Cash is NOT part of the payable: 12,800 - 2,000, never plus 5,000.
+    // Cash is NOT part of the payable: 12,800 - 350 - 708, never plus 5,000.
     expect(statement.netPayablePaise).not.toBe(1580000);
     expect(statement.feeNote).toContain("GST");
+    expect(statement.feeNote).toContain("commission");
     expect(statement.assumptionsVersion).toBe(SETTLEMENT_ASSUMPTIONS_VERSION);
     expect(statement.paidStatus).toBe("unpaid");
     expect(statement.payments).toEqual([]);
@@ -331,14 +342,24 @@ describe("statement arithmetic", () => {
     expect(statement.immutable).toBe(true);
   });
 
-  it("can be negative — the branch then owes the brand", () => {
+  it("can be negative - the branch then owes the brand", () => {
     const statement = buildSettlementStatement({
       branchId: "b2",
       branchName: "New outlet",
       monthKey: "2026-11",
       month,
       version: 1,
-      summary: { ...summary, onlineCollectedPaise: 0, onlineRefundedPaise: 0, onlineNetPaise: 0, onlineOrders: 0 },
+      summary: {
+        ...summary,
+        onlineCollectedPaise: 10000,
+        onlineRefundedPaise: 0,
+        onlineNetPaise: 10000,
+        courierFeeCollectedPaise: 0,
+        brandCommissionPaise: 15000,
+        brandCommissionGstPaise: 2700,
+        brandCommissionTotalPaise: 17700,
+        onlineOrders: 1,
+      },
       fee: { feePaise: 200000, source: "default", invalid: false },
       feeApplicable: { applicable: true, reason: "branch-active" },
       generatedAtMs: month.endMs + 60_000,
@@ -347,18 +368,28 @@ describe("statement arithmetic", () => {
       monthClosed: true,
       now: month.endMs + 60_000,
     });
-    expect(statement.netPayablePaise).toBe(-200000);
+    expect(statement.netPayablePaise).toBe(-7700);
     expect(statement.branchOwes).toBe(true);
   });
 
-  it("charges no fee for an inactive month and reports why", () => {
+  it("charges no commission when there are no online orders", () => {
     const statement = buildSettlementStatement({
       branchId: "b3",
       branchName: "Closed outlet",
       monthKey: "2026-11",
       month,
       version: 1,
-      summary: { ...summary, onlineCollectedPaise: 0, onlineRefundedPaise: 0, onlineNetPaise: 0, onlineOrders: 0 },
+      summary: {
+        ...summary,
+        onlineCollectedPaise: 0,
+        onlineRefundedPaise: 0,
+        onlineNetPaise: 0,
+        courierFeeCollectedPaise: 0,
+        brandCommissionPaise: 0,
+        brandCommissionGstPaise: 0,
+        brandCommissionTotalPaise: 0,
+        onlineOrders: 0,
+      },
       fee: { feePaise: 200000, source: "default", invalid: false },
       feeApplicable: { applicable: false, reason: "branch-inactive" },
       generatedAtMs: month.endMs + 60_000,
@@ -369,7 +400,7 @@ describe("statement arithmetic", () => {
     });
     expect(statement.platformFeePaise).toBe(0);
     expect(statement.netPayablePaise).toBe(0);
-    expect(statement.feeApplicableReason).toBe("branch-inactive");
+    expect(statement.platformFeeSource).toBe("commission");
   });
 
   it("records a truncated scan instead of pretending the totals are complete", () => {

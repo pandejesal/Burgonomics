@@ -17,6 +17,7 @@ import {
   resolveBranchPricingConfig,
 } from "./branchPricing";
 import { DELIVERY_FEE_QUOTES } from "./deliveryQuotes";
+import { FREE_DELIVERY_THRESHOLD_PAISE } from "./taxRates";
 
 /**
  * POST /checkout/fees (owner decision 2026-10-31, R5).
@@ -28,8 +29,11 @@ import { DELIVERY_FEE_QUOTES } from "./deliveryQuotes";
  *      (the client cannot name where the rider collects from), and
  *   4. persists the winning fare as a single-use quote.
  *
- * There is no static fare, no markup, and no free-delivery threshold anywhere
- * in this path. A non-delivery order returns instantly and calls no provider.
+ * There is no static fare and no markup. Free delivery is applied only when
+ * the caller supplies the gross cart value and it meets the Rs.300 threshold;
+ * the persisted quote still stores the real courier fare so order creation can
+ * absorb it as a brand cost. A non-delivery order returns instantly and calls
+ * no provider.
  */
 
 export interface CheckoutFeesInput {
@@ -40,6 +44,11 @@ export interface CheckoutFeesInput {
   dropLng?: number;
   /** Authenticated caller. The route binds this from the verified token. */
   customerId: string | null | undefined;
+  /**
+   * Gross cart food value in paise, sent only for the free-delivery display.
+   * The order create route re-prices from the catalog and remains authoritative.
+   */
+  cartSubtotalPaise?: number;
 }
 
 export interface CheckoutFeesResult {
@@ -47,6 +56,12 @@ export interface CheckoutFeesResult {
   packagingFee: number;
   /** Present only when serviceable (never a zero placeholder). */
   deliveryFee?: number;
+  /** True when the gross cart food value met the free-delivery threshold. */
+  freeDeliveryApplied?: boolean;
+  /** The threshold used, in paise. */
+  freeDeliveryThresholdPaise?: number;
+  /** Courier quote the brand absorbs on a free-delivery order, in paise. */
+  deliverySubsidyPaise?: number;
   deliveryQuoteId?: string;
   provider?: string;
   expiresAt?: number;
@@ -183,10 +198,16 @@ export async function resolveCheckoutFees(
       usedByOrderId: null,
     });
 
+  const cartSubtotalPaise = Number(input.cartSubtotalPaise) || 0;
+  const freeDeliveryApplied = cartSubtotalPaise >= FREE_DELIVERY_THRESHOLD_PAISE;
+
   return {
     serviceable: true,
     packagingFee,
-    deliveryFee: fee,
+    deliveryFee: freeDeliveryApplied ? 0 : fee,
+    freeDeliveryApplied,
+    freeDeliveryThresholdPaise: FREE_DELIVERY_THRESHOLD_PAISE,
+    deliverySubsidyPaise: freeDeliveryApplied ? Math.round(fee * 100) : 0,
     deliveryQuoteId,
     provider: String(quote?.winner || ""),
     expiresAt,

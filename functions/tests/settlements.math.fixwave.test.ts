@@ -51,6 +51,11 @@ function build(overrides: Record<string, any> = {}) {
       onlineCollectedPaise: 50000,
       onlineRefundedPaise: 0,
       onlineNetPaise: 50000,
+      courierFeeCollectedPaise: 0,
+      brandCommissionPaise: 17000,
+      brandCommissionGstPaise: 3000,
+      brandCommissionTotalPaise: 20000,
+      deliverySubsidyPaise: 0,
       onlineOrders: 1,
       cashCollectedPaise: 0,
       cashOrders: 0,
@@ -183,6 +188,11 @@ describe("M6 — per branch/month payment ledger exposes only the delta", () => 
         onlineCollectedPaise: 50000,
         onlineRefundedPaise: 5000,
         onlineNetPaise: 45000,
+        courierFeeCollectedPaise: 0,
+        brandCommissionPaise: 17000,
+        brandCommissionGstPaise: 3000,
+        brandCommissionTotalPaise: 20000,
+        deliverySubsidyPaise: 0,
         onlineOrders: 1,
         cashCollectedPaise: 0,
         cashOrders: 0,
@@ -195,7 +205,7 @@ describe("M6 — per branch/month payment ledger exposes only the delta", () => 
       },
       priorSettledNetPaise: 30000,
     });
-    // revised net 45000 - 20000 fee = 25000; minus 30000 settled = -5000.
+    // revised net 45000 - 20000 commission = 25000; minus 30000 settled = -5000.
     expect(s.netPayablePaise).toBe(25000);
     expect(s.outstandingPaise).toBe(-5000);
   });
@@ -206,6 +216,11 @@ describe("M6 — per branch/month payment ledger exposes only the delta", () => 
         onlineCollectedPaise: 50000,
         onlineRefundedPaise: 0,
         onlineNetPaise: 50000,
+        courierFeeCollectedPaise: 0,
+        brandCommissionPaise: 17000,
+        brandCommissionGstPaise: 3000,
+        brandCommissionTotalPaise: 20000,
+        deliverySubsidyPaise: 0,
         onlineOrders: 1,
         cashCollectedPaise: 0,
         cashOrders: 0,

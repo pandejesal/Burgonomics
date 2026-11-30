@@ -1,16 +1,16 @@
 /**
- * Franchise settlement: month-end statement maths (owner decision 2026-11-20).
- *
- * Owner's words: "if one branch makes X amount of money, 2k gets cut of it, no
- * matter the earning, not per order but month end".
+ * Franchise settlement: month-end statement maths (owner decision 2026-11-30).
  *
  *   net payable to the branch = online collected centrally
  *                             - online refunds
- *                             - ONE flat platform fee per branch per active month
+ *                             - customer-paid courier fees (the brand keeps them)
+ *                             - brand commission: 5% of the pre-GST net food
+ *                               + 18% GST on that commission
  *
- * Cash (COD and counter) is money the branch already holds. It is reported for
- * information and NEVER enters the net payable: adding it would pay the branch
- * twice for the same food.
+ * Free delivery: the customer pays 0 above Rs.300 and the brand absorbs the
+ * courier quote; `deliverySubsidyPaise` reports that brand cost but does not
+ * reduce the branch payable. Cash (COD and counter) is money the branch already
+ * holds. It is reported for information and never enters the net payable.
  *
  * This module is deliberately pure — no Firestore, no clock, no network — so
  * every rupee of the statement is unit-testable. The service and the scheduler
@@ -19,6 +19,8 @@
  * Every judgement that changes an amount is listed in
  * `<evidence>/ASSUMPTIONS.md` for the owner to confirm.
  */
+
+import { brandCommissionForNetFood } from "../payments/brandCommission";
 
 /** The documented default flat fee per branch per active month, in rupees. */
 export const DEFAULT_SETTLEMENT_FEE_RUPEES = 2000;
@@ -102,7 +104,7 @@ export function previousSettlementMonthKey(monthKey: string): string {
   return `${year}-${String(month - 1).padStart(2, "0")}`;
 }
 
-export type SettlementFeeSource = "settlementFee" | "monthlyFee" | "default";
+export type SettlementFeeSource = "settlementFee" | "monthlyFee" | "default" | "commission";
 
 export interface SettlementFeeResolution {
   feePaise: number;
@@ -214,6 +216,16 @@ export interface SettlementOrderSummary {
   onlineRefundedPaise: number;
   /** onlineCollectedPaise - onlineRefundedPaise, never negative. */
   onlineNetPaise: number;
+  /** Customer-paid delivery fees retained by the brand. */
+  courierFeeCollectedPaise: number;
+  /** 5% brand commission on the pre-GST net food after refunds. */
+  brandCommissionPaise: number;
+  /** 18% GST on the commission. */
+  brandCommissionGstPaise: number;
+  /** commission + GST, the statement line deducted from the branch. */
+  brandCommissionTotalPaise: number;
+  /** Courier quote the brand absorbed on free-delivery orders (informational). */
+  deliverySubsidyPaise: number;
   onlineOrders: number;
   cashCollectedPaise: number;
   cashOrders: number;
@@ -330,6 +342,48 @@ function refundedPaiseOf(order: any): number {
     return Math.max(0, Object.values(processed).reduce((sum: number, v: any) => sum + (Number(v) || 0), 0));
   }
   return 0;
+}
+
+function settlementPricingOf(order: any): any {
+  return order?.pricing ?? order?.totals ?? {};
+}
+
+/**
+ * The GST-inclusive net food value the customer actually kept, in paise.
+ * New orders carry the pricing breakdown; legacy orders are reconstructed from
+ * `foodSubtotal - discounts` (or `grandTotal - packaging - delivery`).
+ */
+function netFoodPaiseOf(order: any): number | null {
+  const p = settlementPricingOf(order);
+  const food = Number(p.foodSubtotal);
+  if (Number.isFinite(food) && food >= 0) {
+    const discount = Number(p.discount) || 0;
+    const loyalty = Number(p.loyaltyDiscount) || 0;
+    return Math.max(0, Math.round((food - discount - loyalty) * 100));
+  }
+  const grand = Number(p.grandTotal);
+  if (Number.isFinite(grand) && grand >= 0) {
+    const packaging = Number(p.packagingFee) || 0;
+    const delivery = Number(p.deliveryFee) || 0;
+    return Math.max(0, Math.round((grand - packaging - delivery) * 100));
+  }
+  return null;
+}
+
+/** The customer-paid delivery fee the brand keeps; 0 on free-delivery orders. */
+function courierFeePaiseOf(order: any): number {
+  const p = settlementPricingOf(order);
+  const split = Number(p?.split?.courierFeePaise);
+  if (Number.isFinite(split) && split >= 0) return Math.round(split);
+  const fee = Number(p.deliveryFee);
+  return Number.isFinite(fee) && fee >= 0 ? Math.round(fee * 100) : 0;
+}
+
+/** The courier quote the brand absorbed on a free-delivery order. */
+function deliverySubsidyPaiseOf(order: any): number {
+  const p = settlementPricingOf(order);
+  const split = Number(p?.split?.deliverySubsidyPaise);
+  return Number.isFinite(split) && split > 0 ? Math.round(split) : 0;
 }
 
 /**
@@ -468,6 +522,10 @@ export function summarizeSettlementOrders(
   let onlineCollectedPaise = 0;
   let onlineRefundedPaise = 0;
   let onlineOrders = 0;
+  let courierFeeCollectedPaise = 0;
+  let brandCommissionPaise = 0;
+  let brandCommissionGstPaise = 0;
+  let deliverySubsidyPaise = 0;
   let cashCollectedPaise = 0;
   let cashOrders = 0;
   let cashPendingOrders = 0;
@@ -507,9 +565,24 @@ export function summarizeSettlementOrders(
       }
       if (order?.settlementCaptureUnresolved === true) captureUnresolved += 1;
       if (isManuallyConfirmedCapture(order) && typeof order.id === "string") manuallyResolvedCaptures.push(order.id);
+      const refunded = Math.min(collected, refundedPaiseOf(order));
       onlineCollectedPaise += collected;
-      onlineRefundedPaise += Math.min(collected, refundedPaiseOf(order));
+      onlineRefundedPaise += refunded;
       onlineOrders += 1;
+      // Commission and the customer-paid courier fee are earned/kept on the
+      // money that actually stayed collected: a full refund nets both to zero,
+      // and a partial refund scales both by the same ratio.
+      const netCollected = Math.max(0, collected - refunded);
+      const keptRatio = collected > 0 ? netCollected / collected : 0;
+      courierFeeCollectedPaise += Math.round(courierFeePaiseOf(order) * keptRatio);
+      const netFoodPaise = netFoodPaiseOf(order);
+      const commission = brandCommissionForNetFood(
+        netFoodPaise === null ? 0 : Math.round(netFoodPaise * keptRatio)
+      );
+      brandCommissionPaise += commission.commissionPaise;
+      brandCommissionGstPaise += commission.gstPaise;
+      // Brand cost on free-delivery orders; informational, never a branch debit.
+      deliverySubsidyPaise += deliverySubsidyPaiseOf(order);
       continue;
     }
     const tender = tenderMethod(order);
@@ -547,6 +620,11 @@ export function summarizeSettlementOrders(
     onlineCollectedPaise,
     onlineRefundedPaise,
     onlineNetPaise,
+    courierFeeCollectedPaise,
+    brandCommissionPaise,
+    brandCommissionGstPaise,
+    brandCommissionTotalPaise: brandCommissionPaise + brandCommissionGstPaise,
+    deliverySubsidyPaise,
     onlineOrders,
     cashCollectedPaise,
     cashOrders,
@@ -609,6 +687,14 @@ export interface SettlementStatement {
   onlineCollectedPaise: number;
   onlineRefundedPaise: number;
   onlineNetPaise: number;
+  /** Customer-paid delivery fees retained by the brand. */
+  courierFeePaise: number;
+  /** 5% brand commission on the pre-GST net food after refunds. */
+  brandCommissionPaise: number;
+  /** 18% GST on the commission. */
+  brandCommissionGstPaise: number;
+  /** Courier quote the brand absorbed on free-delivery orders. */
+  deliverySubsidyPaise: number;
   onlineOrders: number;
   cashCollectedPaise: number;
   cashOrders: number;
@@ -652,10 +738,10 @@ export interface SettlementStatement {
   immutable: true;
 }
 
-/** The one-line fee line, with its GST treatment spelled out. */
+/** The one-line commission line, with its GST treatment spelled out. */
 export const SETTLEMENT_FEE_NOTE =
-  "Flat platform fee per branch per month (GST-inclusive as agreed; " +
-  "shown as a single line and not tax-invoice split — see ASSUMPTIONS.md).";
+  "Brand commission: 5% of the pre-GST net food value plus 18% GST on the " +
+  "commission; replaces the old flat monthly platform fee. See ASSUMPTIONS.md.";
 
 export function settlementStatementId(branchId: string, monthKey: string, version: number): string {
   if (!branchId) throw new Error("settlementStatementId: branchId is required");
@@ -671,10 +757,22 @@ export function settlementStatementId(branchId: string, monthKey: string, versio
  * and the fee — never re-derived by a client.
  */
 export function buildSettlementStatement(input: BuildSettlementStatementInput): SettlementStatement {
-  const feePaise = input.feeApplicable.applicable ? Math.max(0, Math.round(input.fee.feePaise)) : 0;
-  // Route is retired: the flat fee is charged exactly once here and there is
-  // no legacy transfer/hold credit path in this version.
-  const netPayablePaise = input.summary.onlineNetPaise - feePaise;
+  // Owner decision 2026-11-30: the branch pays the 5% + GST brand commission
+  // and does not receive the customer-paid courier fee. The flat monthly fee is
+  // replaced by the commission; the `fee` input is kept for legacy callers but
+  // is not applied.
+  const feePaise = Math.max(
+    0,
+    Math.round(Number(input.summary.brandCommissionTotalPaise) || 0)
+  );
+  const courierFeePaise = Math.max(
+    0,
+    Math.round(Number(input.summary.courierFeeCollectedPaise) || 0)
+  );
+  const netPayablePaise =
+    input.summary.onlineNetPaise -
+    courierFeePaise -
+    feePaise;
   const priorSettledNetPaise = Number(input.priorSettledNetPaise) || 0;
   // M6: outstanding is revised net minus the ledger's settled net. It is a
   // SIGNED delta: a late refund can leave a negative (collect-back) balance.
@@ -702,19 +800,13 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
       "Order scan was truncated at its page cap: online totals are a floor, not the full month."
     );
   }
-  if (input.fee.invalid) {
-    notes.push("Configured branch fee was unusable; the ₹2,000 default was applied.");
-  }
-  if (!input.feeApplicable.applicable) {
-    notes.push(`No platform fee: ${input.feeApplicable.reason}.`);
-  }
   if (priorSettledNetPaise !== 0) {
     notes.push(
       `${rupees(Math.abs(priorSettledNetPaise))} was already settled for this branch/month; only the delta is outstanding.`
     );
   }
   if (netPayablePaise < 0) {
-    notes.push("Online money did not cover the fee: the branch owes the brand.");
+    notes.push("Online money did not cover the commission and courier fee: the branch owes the brand.");
   }
 
   return {
@@ -730,6 +822,10 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
     onlineCollectedPaise: input.summary.onlineCollectedPaise,
     onlineRefundedPaise: input.summary.onlineRefundedPaise,
     onlineNetPaise: input.summary.onlineNetPaise,
+    courierFeePaise: input.summary.courierFeeCollectedPaise,
+    brandCommissionPaise: input.summary.brandCommissionPaise,
+    brandCommissionGstPaise: input.summary.brandCommissionGstPaise,
+    deliverySubsidyPaise: input.summary.deliverySubsidyPaise,
     onlineOrders: input.summary.onlineOrders,
     cashCollectedPaise: input.summary.cashCollectedPaise,
     cashOrders: input.summary.cashOrders,
@@ -737,11 +833,11 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
     branchUpiCollectedPaise: input.summary.branchUpiCollectedPaise,
     branchUpiOrders: input.summary.branchUpiOrders,
     platformFeePaise: feePaise,
-    platformFeeSource: input.fee.source,
-    platformFeeInvalid: input.fee.invalid,
-    platformFeeInputPaise: input.fee.feePaise,
-    feeApplicable: input.feeApplicable.applicable,
-    feeApplicableReason: input.feeApplicable.reason,
+    platformFeeSource: "commission",
+    platformFeeInvalid: false,
+    platformFeeInputPaise: feePaise,
+    feeApplicable: true,
+    feeApplicableReason: "branch-active",
     netPayablePaise,
     branchOwes: netPayablePaise < 0,
     feeNote: SETTLEMENT_FEE_NOTE,
@@ -777,10 +873,14 @@ export const SETTLEMENT_CSV_HEADERS = [
   "Online Refunded (INR)",
   "Online Net (INR)",
   "Online Orders",
+  "Courier Fee Retained (INR)",
+  "Brand Commission 5% (INR)",
+  "Commission GST 18% (INR)",
+  "Delivery Subsidy - brand cost (INR)",
   "Cash Collected - branch holds (INR)",
   "Cash Orders",
   "Walk-in UPI - branch holds (INR)",
-  "Platform Fee (INR)",
+  "Brand Commission + GST (INR)",
   "Net Payable to Branch (INR)",
   "Outstanding After Prior Payments (INR)",
   "Net Adjustment From Previous Version (INR)",
@@ -812,6 +912,10 @@ export function settlementCsvRow(statement: SettlementStatement): string {
     rupees(statement.onlineRefundedPaise),
     rupees(statement.onlineNetPaise),
     statement.onlineOrders,
+    rupees(statement.courierFeePaise),
+    rupees(statement.brandCommissionPaise),
+    rupees(statement.brandCommissionGstPaise),
+    rupees(statement.deliverySubsidyPaise),
     rupees(statement.cashCollectedPaise),
     statement.cashOrders,
     statement.branchUpiCollectedPaise === undefined ? "" : rupees(statement.branchUpiCollectedPaise),

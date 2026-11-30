@@ -1,4 +1,5 @@
 ﻿import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { brandCommissionForNetFood } from "../src/modules/payments/brandCommission";
 
 // Porter is retired (opt-in). This suite exercises Porter booking, so it
 // declares the capability explicitly; hoisted so config sees it at import time.
@@ -258,19 +259,25 @@ describe("End-to-End Platform Integration Flow", () => {
     // Inclusive GST share: round2(497 * 5/105) = 23.67 — reported, never added.
     expect(pricing.gst).toBe(23.67);
     // R5/R6: the fee is the persisted courier quote (₹35); the client 40 is
-    // ignored.
-    expect(pricing.deliveryFee).toBe(35);
+    // ignored. Gross 497 is above ₹300, so the customer pays 0 delivery.
+    expect(pricing.deliveryFee).toBe(0);
     expect(pricing.packagingFee).toBe(15);
-    // R2: 497 + 15 + 35 = 547 — no tax on top, no whole-rupee rounding.
-    expect(pricing.grandTotal).toBe(547);
+    // R2: 497 + 15 = 512 — no tax on top, delivery waived.
+    expect(pricing.grandTotal).toBe(512);
 
-    // Route split (F3): no per-order royalty. The branch earns the total minus
-    // the courier fee (D6); this order has a ₹35 courier fee.
-    expect(pricing.split.courierFeePaise).toBe(3500);
-    expect(pricing.split.branchTransferPaise).toBe(51200);
-    expect(pricing.split.courierFeePaise + pricing.split.branchTransferPaise).toBe(
-      Math.round(pricing.grandTotal * 100)
-    );
+    // 2026-11-30 split: 5% + GST commission; the free-delivery courier cost is
+    // the brand's, not a branch deduction.
+    const commission = brandCommissionForNetFood(49_700);
+    expect(pricing.split.courierFeePaise).toBe(0);
+    expect(pricing.split.brandCommissionPaise).toBe(commission.commissionPaise);
+    expect(pricing.split.brandCommissionGstPaise).toBe(commission.gstPaise);
+    expect(pricing.split.branchTransferPaise).toBe(51_200 - commission.totalPaise);
+    expect(
+      pricing.split.courierFeePaise +
+        pricing.split.brandCommissionPaise +
+        pricing.split.brandCommissionGstPaise +
+        pricing.split.branchTransferPaise
+    ).toBe(Math.round(pricing.grandTotal * 100));
 
     // Initialize mock order in Firestore
     savedDocs[`orders/${orderId}`] = serverOnlineDraft({

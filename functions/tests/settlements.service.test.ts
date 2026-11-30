@@ -217,7 +217,7 @@ beforeEach(() => {
 });
 
 describe("generateSettlementStatement", () => {
-  it("RED->GREEN: builds a closed month statement with one flat fee", async () => {
+  it("RED->GREEN: builds a closed month statement and no longer applies a flat fee", async () => {
     seedOnline("o1", BRANCH, NOV.startMs + 1000, 500000);
     seedCash("c1", BRANCH, NOV.startMs + 2000, 1200);
     const statement = await generateSettlementStatement({
@@ -232,12 +232,14 @@ describe("generateSettlementStatement", () => {
     expect(statement!.id).toBe(settlementStatementId(BRANCH, "2026-11", 1));
     expect(statement!.onlineCollectedPaise).toBe(500000);
     expect(statement!.cashCollectedPaise).toBe(120000);
-    expect(statement!.platformFeePaise).toBe(200000);
-    expect(statement!.netPayablePaise).toBe(300000);
+    // This legacy fixture has no pricing split, so there is no commission line
+    // and the old flat fee is gone: the branch is owed the online net.
+    expect(statement!.platformFeePaise).toBe(0);
+    expect(statement!.netPayablePaise).toBe(500000);
     expect(statement!.monthClosed).toBe(true);
     expect(statement!.version).toBe(1);
     expect(savedDocs[`${SETTLEMENT_STATEMENTS}/${statement!.id}`]).toMatchObject({
-      netPayablePaise: 300000,
+      netPayablePaise: 500000,
       paidStatus: "unpaid",
     });
   });
@@ -290,7 +292,7 @@ describe("generateSettlementStatement", () => {
 
     expect(second.version).toBe(2);
     expect(second.id).not.toBe(first.id);
-    expect(second.netPayablePaise).toBe(550000);
+    expect(second.netPayablePaise).toBe(750000);
     const after = savedDocs[`${SETTLEMENT_STATEMENTS}/${first.id}`];
     // Only the `current` marker moves; every amount stays immutable.
     expect({ ...after, current: v1.current }).toEqual(v1);
@@ -533,8 +535,9 @@ describe("exportSettlementsCsv", () => {
     const ownerCsv = await exportSettlementsCsv({ caller: OWNER, monthKey: "2026-11" });
     expect(ownerCsv.filename).toContain("2026-11");
     expect(ownerCsv.csv.split("\r\n")).toHaveLength(2);
-    expect(ownerCsv.csv).toContain("Platform Fee (INR)");
-    expect(ownerCsv.csv).toContain("2000.00");
+    expect(ownerCsv.csv).toContain("Brand Commission + GST (INR)");
+    // Legacy fixture without a pricing split: 0 commission, 5,000 net.
+    expect(ownerCsv.csv).toContain("5000.00");
 
     const branchCsv = await exportSettlementsCsv({ caller: BRANCH_OWNER, monthKey: "2026-11" });
     expect(branchCsv.csv).toBe(ownerCsv.csv);
@@ -604,8 +607,9 @@ describe("cycle 9c cash in statements", () => {
       branchId: BRANCH, monthKey: "2026-11", caller: OWNER, source: "on_demand", now: DEC_1ST,
     });
     expect(statement!.cashCollectedPaise).toBe(120000);
-    // No online money: the flat fee is the only amount in the net.
+    // No online money and no online orders: the commission is zero and the
+    // branch owes nothing. Cash stays informational.
     expect(statement!.onlineNetPaise).toBe(0);
-    expect(statement!.netPayablePaise).toBe(-200000);
+    expect(statement!.netPayablePaise).toBe(0);
   });
 });

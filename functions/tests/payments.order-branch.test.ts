@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { brandCommissionForNetFood } from "../src/modules/payments/brandCommission";
 
 /**
  * PAY-15: the BRANCH is order data, not request data.
@@ -160,10 +161,11 @@ describe("PAY-15 the branch comes from the order document", () => {
     // Branch A packaging (22), not the request's B (15).
     expect(res.pricing.packagingFee).toBe(22);
     expect(res.pricing.grandTotal).toBe(522);
-    // No per-order royalty survives anywhere on the split (F3).
+    // No per-order royalty; the branch share is net of the 5% + GST commission.
     expect(res.pricing.split).not.toHaveProperty("royaltyPercentage");
     expect(res.pricing.split).not.toHaveProperty("brandRoyaltyPaise");
-    expect(res.pricing.split.branchTransferPaise).toBe(52200);
+    const commission = brandCommissionForNetFood(50_000);
+    expect(res.pricing.split.branchTransferPaise).toBe(52_200 - commission.totalPaise);
     // The stamped order and the intent (the Route transfer target) carry A.
     expect(savedDocs["orders/ord_branch"].pricing.packagingFee).toBe(22);
   });
@@ -223,7 +225,8 @@ describe("PAY-15 the branch comes from the order document", () => {
         deliveryQuoteId: "dfq_branch_a",
       })
     );
-    expect(res.pricing.deliveryFee).toBe(40);
+    // Above Rs.300 gross food the courier quote is waived for the customer.
+    expect(res.pricing.deliveryFee).toBe(0);
     expect(res.pricing.packagingFee).toBe(22); // A
     expect(savedDocs["delivery_fee_quotes/dfq_branch_a"].usedByOrderId).toBe(
       "ord_delivery_branch"
