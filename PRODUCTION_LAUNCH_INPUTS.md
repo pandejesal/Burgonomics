@@ -25,31 +25,19 @@ is ready. I will deploy/read them through the tooling without printing values.
 
 ## Blocking: put these in `functions/.env.burgonomics-prod`
 
-Create the file (it is gitignored). Required for a production boot:
+The file already exists with `BURGONOMICS_ENV=production`,
+`FIREBASE_PROJECT_ID=burgonomics-prod`, a generated `OTP_HMAC_SECRET` and a
+generated `RAZORPAY_WEBHOOK_SECRET`, with Petpooja/Borzo/Shadowfax/Porter
+explicitly disabled. **Only the two Razorpay live credentials are empty:**
 
 ```ini
-BURGONOMICS_ENV=production
-FIREBASE_PROJECT_ID=burgonomics-prod
-
 RAZORPAY_KEY_ID=rzp_live_...
 RAZORPAY_KEY_SECRET=...
-RAZORPAY_WEBHOOK_SECRET=...
-
-OTP_HMAC_SECRET=<64 hex chars; generate with: openssl rand -hex 32>
-
-# Petpooja (required by the production boot even while the bridge is disabled)
-PETPOOJA_ENABLED=false
-PETPOOJA_APP_KEY=...
-PETPOOJA_APP_SECRET=...
-PETPOOJA_ACCESS_TOKEN=...
-PETPOOJA_WEBHOOK_SECRET=...
-
-# Leave false until contracts/keys are in hand:
-BORZO_ENABLED=false
-SHADOWFAX_ENABLED=false
-PORTER_ENABLED=false
-APP_CHECK_ENFORCEMENT=false
 ```
+
+(If Petpooja is to be enabled for launch, also fill its keys and set
+`PETPOOJA_ENABLED=true`; the boot guard then demands them and the vendor must
+confirm that `save_order` persists orders.)
 
 Then I run:
 
