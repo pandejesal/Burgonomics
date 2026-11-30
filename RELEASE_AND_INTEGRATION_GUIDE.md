@@ -1,6 +1,6 @@
 # BURGONOMICS — Master Release, Integration & Store Publication Guide
 
-> **Release, Integration & Store Publication Guide — Petpooja POS and Porter Delivery gateways, production deployment, and App Store / Google Play publishing.**
+> **Release, Integration & Store Publication Guide - Petpooja POS, Borzo/Shadowfax delivery, production deployment, and App Store / Google Play publishing.**
 > **Scope (current):** the Borzo and Shadowfax dispatch adapters and their callback routes ship in `functions/` but are **outside this guide** and remain contract-gated — see §9.
 > **Target Project ID**: `burgonomics-7faa8` (or Client GCP Project) | **Region**: `asia-south1` (Mumbai)  
 > **System verification (historical snapshot; the original record carries no date)**: 602 tests reported passing (230 Functions, 151 Partner POS, 221 Customer App). This is **not current evidence** — the suite inventory has grown since; run §8 at the current commit and record the SHA, date and actual counts.
@@ -11,7 +11,7 @@
 
 1. [Architecture & Live Gateway Operations](#1-architecture--live-gateway-operations)
 2. [Petpooja POS Bridge Deep Dive (Live vs Mock)](#2-petpooja-pos-bridge-deep-dive-live-vs-mock)
-3. [Porter 3PL Logistics Deep Dive (Live vs Mock)](#3-porter-3pl-logistics-deep-dive-live-vs-mock)
+3. [Delivery Providers (Borzo / Shadowfax; Porter retired)](#3-delivery-providers-borzo--shadowfax-porter-retired)
 4. [Apple App Store Publication Guide](#4-apple-app-store-publication-guide)
 5. [Google Play Store Publication Guide](#5-google-play-store-publication-guide)
 6. [Reviewer Demo Credentials & Sandbox Mode](#6-reviewer-demo-credentials--sandbox-mode)
