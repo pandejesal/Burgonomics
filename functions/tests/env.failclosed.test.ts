@@ -39,6 +39,9 @@ const SECRET_KEYS = [
   "PORTER_WEBHOOK_SECRET",
   "OTP_HMAC_SECRET",
   "BURGONOMICS_ENV",
+  "PETPOOJA_ENABLED",
+  "BORZO_ENABLED",
+  "SHADOWFAX_ENABLED",
   "MOCK_PAYMENT_GATEWAY",
   "MOCK_PORTER_DISPATCH",
   "MOCK_PETPOOJA_POS",
@@ -119,6 +122,30 @@ describe("fail-closed boot on empty env", () => {
     vi.resetModules();
     const mod2 = await import("../src/config/env");
     expect(() => mod2.assertProductionKeys()).toThrow(/mock mode active in production/);
+  });
+
+  it("production boots without unused disabled-integration keys, but never without an enabled one", async () => {
+    process.env.NODE_ENV = "production";
+    process.env.PETPOOJA_ENABLED = "false";
+    process.env.BORZO_ENABLED = "false";
+    process.env.SHADOWFAX_ENABLED = "false";
+    for (const k of [
+      "RAZORPAY_KEY_ID",
+      "RAZORPAY_KEY_SECRET",
+      "RAZORPAY_WEBHOOK_SECRET",
+      "OTP_HMAC_SECRET",
+    ]) {
+      process.env[k] = `live_value_for_${k}`;
+    }
+    vi.resetModules();
+    let mod = await import("../src/config/env");
+    expect(() => mod.assertProductionKeys()).not.toThrow();
+
+    // Flipping Petpooja on makes its credentials mandatory again.
+    process.env.PETPOOJA_ENABLED = "true";
+    vi.resetModules();
+    mod = await import("../src/config/env");
+    expect(() => mod.assertProductionKeys()).toThrow(/PETPOOJA_APP_KEY/);
   });
 
   it("deploymentEnv refuses ambiguity and honors explicit declaration (Readiness-2)", async () => {
