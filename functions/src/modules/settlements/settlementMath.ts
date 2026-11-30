@@ -17,7 +17,7 @@
  * around it do the reads and the writes.
  *
  * Every judgement that changes an amount is listed in
- * `<evidence>/ASSUMPTIONS.md` for the owner to confirm.
+ * `functions/ASSUMPTIONS.md` for the owner to confirm.
  */
 
 import { brandCommissionForNetFood } from "../payments/brandCommission";
