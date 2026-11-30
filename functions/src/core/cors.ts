@@ -18,6 +18,11 @@ export const APP_ALLOWED_ORIGINS: readonly string[] = [
   "https://burgonomics-7faa8.firebaseapp.com",
   "https://burgonomics-partner.web.app",
   "https://burgonomics-partner.firebaseapp.com",
+  // Production Firebase Hosting sites (burgonomics-prod).
+  "https://burgonomics.web.app",
+  "https://burgonomics.firebaseapp.com",
+  "https://burgonomics-partner-prod.web.app",
+  "https://burgonomics-partner-prod.firebaseapp.com",
 ];
 
 /**

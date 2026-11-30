@@ -1,0 +1,114 @@
+# Production launch inputs — live status (2026-11-30)
+
+This file is the precise hand-off for the remaining owner actions. Do **not**
+paste secret values into chat; put them in the paths below and tell me the file
+is ready. I will deploy/read them through the tooling without printing values.
+
+## Already done
+
+- Production Firebase project `burgonomics-prod` is active on Blaze.
+- Production Firestore rules, Storage rules and all composite indexes deployed.
+- Production Authentication: **Phone provider enabled**, authorized domains
+  include `burgonomics.web.app` and `burgonomics-partner-prod.web.app`, SMS
+  region policy is Allow.
+- Production Cloud Messaging V1 enabled; **Web Push key pair generated**.
+- Release SHA-1 + SHA-256 registered for both Android apps.
+- Production Android/iOS/Web SDK configs downloaded to
+  `.session-evidence/20261129/prod-configs/` (not committed).
+- Legal identity from the GST REG-06: **PANCHTATVA FOODS**, GSTIN
+  **24ABHFP6677N1ZG**, A-802 Unicus Shyamal, Shyamal Cross Road, Satellite,
+  Ahmedabad 380015; CIN is **Not applicable (partnership firm)**.
+- Customer web/mobile bundles no longer expose `window.useAuthStore`, demo
+  payment copy, synthetic zero-charge or unsigned payment signatures.
+- Deck lime `#c2d929` added to the brand tokens; customer UI still uses the
+  forest-green + mascot + MonstroSolid/Montserrat language.
+
+## Blocking: put these in `functions/.env.burgonomics-prod`
+
+Create the file (it is gitignored). Required for a production boot:
+
+```ini
+BURGONOMICS_ENV=production
+FIREBASE_PROJECT_ID=burgonomics-prod
+
+RAZORPAY_KEY_ID=rzp_live_...
+RAZORPAY_KEY_SECRET=...
+RAZORPAY_WEBHOOK_SECRET=...
+
+OTP_HMAC_SECRET=<64 hex chars; generate with: openssl rand -hex 32>
+
+# Petpooja (required by the production boot even while the bridge is disabled)
+PETPOOJA_ENABLED=false
+PETPOOJA_APP_KEY=...
+PETPOOJA_APP_SECRET=...
+PETPOOJA_ACCESS_TOKEN=...
+PETPOOJA_WEBHOOK_SECRET=...
+
+# Leave false until contracts/keys are in hand:
+BORZO_ENABLED=false
+SHADOWFAX_ENABLED=false
+PORTER_ENABLED=false
+APP_CHECK_ENFORCEMENT=false
+```
+
+Then I run:
+
+```bash
+firebase deploy --project production --only functions,hosting
+```
+
+### Live webhook URLs to register
+
+- Razorpay: `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/payments/webhook`
+- Petpooja order: `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/petpooja/webhook`
+- Petpooja stock: `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/petpooja/stockWebhook`
+- Borzo: `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/dispatch/webhooks/borzo`
+- Shadowfax: `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/dispatch/webhooks/shadowfax`
+
+## Blocking: frontend production build
+
+Put these in `burgonomics-foundation-core/.env.production.local` and the
+partner equivalent (do not commit them):
+
+- `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`,
+  `VITE_FIREBASE_PROJECT_ID=burgonomics-prod`,
+  `VITE_FIREBASE_STORAGE_BUCKET=burgonomics-prod.firebasestorage.app`,
+  `VITE_FIREBASE_MESSAGING_SENDER_ID=411634422858`,
+  the matching web `VITE_FIREBASE_APP_ID`
+- `VITE_APP_ENV=production`
+- `VITE_FUNCTIONS_API_URL=https://asia-south1-burgonomics-prod.cloudfunctions.net/api`
+- `VITE_PAYMENTS_API_BASE_URL=https://asia-south1-burgonomics-prod.cloudfunctions.net/api/payments`
+- `VITE_RAZORPAY_KEY_ID=rzp_live_...` (publishable)
+- `VITE_PUSH_ENABLED=true`
+- `VITE_PUSH_VAPID_PUBLIC_KEY=BAZJogEgFFY0L_daBRUHjn7kkHBepQbqmA2e6b_IYfo1d8F-7M6P2kAjwL7VpborZ7qeXcfDjnnQNVx38wnqGeI`
+- `VITE_MAPS_API_KEY=...` (Google Maps; address picker)
+- `VITE_PETPOOJA_ENABLED=false` until the vendor endpoint persists orders
+
+Without the live Razorpay key the production build intentionally fails closed;
+I will not bypass that guard.
+
+## Still owner-supplied
+
+1. **FSSAI licence number for every live outlet** and the outlet list (name,
+   full address, coordinates, opening hours). The customer app must show the
+   licence of the kitchen that cooks the order.
+2. **Grievance Officer**: full name, monitored phone, and confirmation that
+   `privacy@burgonomics.com`, `nodal@burgonomics.com` and
+   `support@burgonomics.com` are created and monitored. The pages still block
+   on these.
+3. **Razorpay live KYC/keys** and webhook secret.
+4. **Petpooja** live credentials + per-outlet `restID` + vendor confirmation
+   that `save_order` persists orders and that GCP egress is whitelisted.
+5. **Borzo** production token/customer id/callback secret + written contract;
+   **Shadowfax** contract, token, client code, callback secret.
+6. **Apple APNs auth key** (`.p8`, Key ID, Team ID) for iOS push; Apple
+   Developer/App Store Connect access and TestFlight secrets.
+7. **Google Play Console** app access/service account for uploads, and the
+   production signing-key backup.
+8. **Monitoring**: alert email/phone and a monthly budget threshold.
+9. **One test phone number** (your own) for a real OTP send/receive test, and
+   permission to incur the SMS charge.
+10. Confirm the official support WhatsApp number. I used the deck's
+    **+91 63576 80401** in the app.
+11. Confirm whether production should start with Petpooja/Borzo/Shadowfax
+    disabled (orders + KDS + counter cash work) or wait for those integrations.
