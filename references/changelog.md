@@ -23,6 +23,15 @@
 - The old flat Rs.2,000 monthly platform fee is no longer applied to statements; the 5% + GST commission replaces it.
 - Razorpay notes and the store copy now describe the net branch share and free delivery at Rs.300.
 
+### Fixed (2026-11-30 production-readiness review)
+- **Legacy settlement refunds**: statements now fall back to `refundedTotalPaise` when the processed-refund map is absent, clamped to the capture, instead of treating the order as unrefunded and overpaying the branch.
+- **Razorpay fail-closed**: a 200 payment-order response without a positive integer `amountPaise` is refused; zero-due orders never emit a synthetic gateway success; a success callback with no signature is a failure, not `unsigned_test`; test-runner simulation cannot run in a production bundle.
+- **Checkout identity**: the reuse fingerprint now includes line customizations/modifiers/notes, order notes, fulfillment instructions, table number and WhatsApp consent, so changed order content cannot reuse a stale gateway draft. The fabricated client `chk_...` checkout token was removed; the backend never read it.
+- **Release environment**: `isDev()` now requires a non-release bundle, so a production build with `VITE_APP_ENV` unset no longer exposes `window.useAuthStore`, debug logging or “Demo payments” copy.
+- **Partner dev surfaces**: the Petpooja Test Lab button/modal and admin notification fixture rows are `import.meta.env.DEV` only; `PorterDispatchCard.allowInHouse` defaults closed.
+- **Store lookup**: a Firestore read failure returns `STORES_UNAVAILABLE` instead of a false “store not found”; tip language was removed from terms/FAQ while tipping is pinned to zero.
+- **Dependency audit**: an `@grpc/grpc-js` override moves both web apps to 1.14.7; `npm audit --omit=dev` is 0 vulnerabilities in all three packages.
+
 ---
 
 ## [Unreleased] — 2026-11-20 (Petpooja inbound callback replies matched to the docs)

@@ -13,12 +13,16 @@ public launch.
    subtotal** is at least Rs.300 (30,000 paise). The server courier quote is
    still required; the brand absorbs it as `deliverySubsidyPaise` and the branch
    is not charged. Below Rs.300 the customer pays the quote and the brand keeps
-   it to pay the courier.
+   it to pay the courier. The gross base is deliberate: a heavily discounted
+   basket above Rs.300 still gets free delivery, and the brand absorbs that
+   courier cost.
 4. **Branch share** — `total - customer-paid courier fee - commission - GST on
    commission`. The branch never receives the customer-paid courier fee and is
    never charged the free-delivery subsidy.
 5. **Refunds** — the commission and the customer-paid courier fee are pro-rated
-   by the net-collected ratio and are zero on a full refund.
+   by the net-collected ratio and are zero on a full refund. Only refunds the
+   gateway has processed count; a legacy order without the processed-refund map
+   falls back to its cumulative `refundedTotalPaise`, clamped to the capture.
 6. **Cash** — counter cash is money the branch already holds. It is reported in
    the statement but is not part of the online payable and is not commissioned;
    the 5% applies to online money received by the brand.
