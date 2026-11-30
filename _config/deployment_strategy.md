@@ -24,7 +24,7 @@ npx cap sync
 - `@capacitor/push-notifications`: FCM native push token registration.
 - `@capacitor/geolocation`: Accurate GPS coordinates for delivery address verification.
 - `@capacitor/haptics`: Tactile feedback on button presses and cart additions.
-- `@capacitor/camera`: Camera access for profile avatar uploads and issue reporting photos.
+- `@capacitor/camera`: Camera access for customer support-ticket photo attachments (issue evidence).
 
 ---
 

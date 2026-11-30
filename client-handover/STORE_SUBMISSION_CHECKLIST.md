@@ -169,23 +169,69 @@ Register these URLs in your third-party developer consoles to receive live updat
 
 ---
 
-## 🍎 4. Apple App Store Submission Steps (Mac / Xcode)
+## 🍎 4. Apple App Store Submission Steps (GitHub Actions)
 
-1. Connect to Mac machine.
-2. In `burgonomics-foundation-core/`:
-   ```bash
-   chmod +x mac-build.sh
-   ./mac-build.sh
-   ```
-3. In `burgonomics-partner/`:
-   ```bash
-   chmod +x mac-build.sh
-   ./mac-build.sh
-   ```
-4. In Xcode:
-   - Target **Any iOS Device (arm64)** -> **Product** -> **Archive** -> **Distribute App** -> **App Store Connect**.
-5. In [App Store Connect](https://appstoreconnect.apple.com):
+Neither app requires a local Mac, Xcode installation, or Transporter. Both release workflows run on
+GitHub's hosted `macos-26` runner, so these steps work from Windows or Linux in a browser.
+
+### Step 4.1: Owner configuration (once per app repository)
+
+In both `burgonomics-foundation-core` and `burgonomics-partner`, open **Settings → Secrets and
+variables → Actions**:
+
+- [ ] Set the repository variable `IOS_DISTRIBUTION_ENABLED` to exactly `true`.
+- [ ] Add these repository secrets:
+  - `ASC_API_KEY_BASE64`, `ASC_KEY_ID`, `ASC_ISSUER_ID` — App Store Connect API key credentials.
+  - `APPLE_TEAM_ID` — Apple Developer team identifier.
+  - `IOS_CERTIFICATE_BASE64`, `IOS_CERTIFICATE_PASSWORD`, `IOS_PROFILE_BASE64` — distribution signing
+    certificate and provisioning profile.
+  - `MOBILE_PRODUCTION_ENV`, `GOOGLE_SERVICE_INFO_PLIST_BASE64` — production app configuration.
+
+The distribution job fails closed if required configuration or signing material is missing. It accepts
+only a manual dispatch from the repository's default branch.
+
+> `.github/workflows/ios-build.yml` is the simulator-only lane. It intentionally has no distribution or
+> signing credentials and cannot produce a TestFlight IPA; use `.github/workflows/ios-distribution.yml`
+> for signed IPA creation and optional TestFlight uploads.
+
+### Step 4.2: Customer App (`burgonomics-foundation-core`)
+
+1. Open the repository's **Actions** tab and select **iOS Distribution (approved releases only)**.
+2. Click **Run workflow**, choose the default branch, and tick `approve_distribution`.
+3. Leave `upload_to_testflight` unticked for an IPA artifact only. Tick it to upload that same IPA to
+   App Store Connect TestFlight after the build succeeds.
+4. Click **Run workflow** and wait for the signed IPA to be exported and attached to the run.
+
+### Step 4.3: Partner App (`burgonomics-partner`)
+
+Repeat Step 4.2 in `burgonomics-partner`. Each repository has its own approval input, enablement
+variable, secrets and workflow run.
+
+### Step 4.4: Download the IPA and handle TestFlight processing
+
+- [ ] Open the successful **iOS Distribution (approved releases only)** run and download the IPA from
+      **Artifacts**:
+
+| App repository | IPA artifact |
+|---|---|
+| `burgonomics-foundation-core` | `customer-signed-ios-ipa` |
+| `burgonomics-partner` | `partner-signed-ios-ipa` |
+
+Each artifact contains the single exported IPA from `build/ipa/*.ipa` and is retained for 14 days.
+
+- [ ] If `upload_to_testflight` was ticked, the final **Upload to App Store Connect (TestFlight)** step
+      uploads exactly that IPA with `xcrun altool --upload-app --type ios`. The API key is written under
+      `./private_keys` with `umask 077` and removed by a trap on exit, on success or failure.
+- [ ] Apple processes the uploaded build before it is available in TestFlight. Monitor processing in
+      App Store Connect, then assign the build to internal or external testers as needed. The workflow
+      uploads to TestFlight only; it does **not** submit the app for review or release it.
+
+### Step 4.5: Finish in App Store Connect
+
+1. In [App Store Connect](https://appstoreconnect.apple.com):
    - Fill in Privacy Nutrition Labels (from Section 4 of `STORE_SUBMISSION_GUIDE.md`).
    - Add Reviewer Credentials from the secure store (customer phone number + fixed code, partner email +
      password). Nothing is written in this repository.
-   - Submit for Review.
+   - Manage TestFlight testers and tester access in App Store Connect.
+   - Submit for Review manually when the legal items in §0 are closed and the processed TestFlight build
+     is ready. The GitHub Actions workflow does not perform review submission.

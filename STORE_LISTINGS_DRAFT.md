@@ -16,7 +16,7 @@ a refund fight after launch.
 | Decision (2026-11-20) | Consequence for listing copy |
 |---|---|
 | Launch on **web, Android and iPhone** | Both stores get a listing; iPhone is in scope, so the App Store section is not optional. |
-| **Online payment, cash on delivery (COD), counter (walk-in) cash** | All three may be named. Nothing about wallets, EMI, Pay-Later, or "save a card". |
+| **Delivery prepaid online; cash at the counter (walk-in/takeaway)** | Delivery is prepaid only. Cash may be named only as payment at the counter for takeaway or dine-in. Nothing about wallets, EMI, Pay-Later, or "save a card". |
 | **Offers (coupons) yes** | Coupons/offers may be named. |
 | **Loyalty no — hide coins, tiers and points everywhere** | **No** "Grill Coins", no points, no tiers, no rewards, no "earn on every order" anywhere in either listing. The draft's coin line is deleted, not softened. |
 | Franchise money: flat ₹2,000/branch/month | Internal commercial term. **Never** in a store listing, and no per-order split or Razorpay Route is promised. |
@@ -30,31 +30,31 @@ a refund fight after launch.
 
 ### 1.1 Google Play
 
-- **App name:** `Burgonomics` (10/30)
+- **App name:** `Burgonomics` (11/30)
 - **Short description (≤80):**
-  `Order pure-veg burgers from your nearest Burgonomics branch.` (56)
+  `Order pure-veg burgers from your nearest Burgonomics branch.` (60)
 
 - **Full description (≤4000).** Copy this verbatim; each bold line is followed by
   the reason it is safe to say.
 
-  ```
+  ```markdown
   Burgonomics is the official ordering app for Burgonomics — a 100% pure
-  vegetarian kitchen. Order from your nearest branch, pay how you like, and
+  vegetarian kitchen. Order from your nearest branch, pay online, and
   follow your order's status from the kitchen to your door.
 
   WHAT YOU CAN DO
   • Browse each branch's live menu and add items to your cart
   • Apply an available coupon or offer at checkout
   • Choose delivery, takeaway, or dine-in
-  • Pay online, pay cash on delivery, or pay at the counter
+  • Pay online for delivery; pay cash at the counter for takeaway and dine-in
   • Track your order's status as the kitchen and the rider update it
   • Save addresses and reorder what you had last time
   • Reach the store or our support team from the order screen
 
   PAYING
-  Online payments go through Razorpay's secure checkout. Cash on delivery is
-  paid to the rider. Takeaway and dine-in orders can be paid at the counter.
-  Prices are in Indian Rupees and include GST at 5%.
+  Delivery orders are prepaid through Razorpay's secure checkout. Takeaway
+  and dine-in orders can be paid in cash at the counter. Prices are in
+  Indian Rupees and include GST at 5%.
 
   CANCELLATIONS AND REFUNDS
   You can cancel from the app while your order is being prepared or earlier,
@@ -72,7 +72,7 @@ a refund fight after launch.
   | "live menu" of a branch | `src/features/stores/services/storesService.ts` reads the public `stores` directory; the menu reads the branch's catalogue. |
   | "coupon or offer at checkout" | Offers/coupons are in launch scope by owner decision; the offers feature and checkout promo field exist. |
   | delivery / takeaway / dine-in | `FulfillmentPanel` branches on `order.fulfillment`; `stores` service restricts pickup by distance. |
-  | online / COD / counter cash | Razorpay hosted checkout, the cash path in `payment.tsx`, and the staff walk-in creation route. |
+  | prepaid delivery / counter cash | Razorpay hosted checkout for prepaid delivery, and the counter cash path for takeaway/walk-in orders. No cash is promised to a delivery rider. |
   | "track your order's status" | The tracker renders the order's own status code from Firestore. Deliberately says **status**, not "live GPS" — rider telemetry depends on webhook coverage that is unproven. |
   | "save addresses and reorder" | Address store + `useReorderItems`. |
   | "reach the store or support from the order screen" | `RiderContactCard` "Call store" and the support ticket path (this package fixed the dead Call-store button). |
@@ -93,17 +93,18 @@ a refund fight after launch.
 
 ### 1.2 Apple App Store
 
-- **Title:** `Burgonomics` (10/30)
-- **Subtitle (≤30):** `Pure-veg burgers, ordered direct` (32 — trim to
-  `Pure-veg burgers, direct` at 25)
+- **Title:** `Burgonomics` (11/30)
+- **Subtitle (≤30):** `Pure-veg burgers, direct` (24/30 — replaces the earlier
+  32-character subtitle, which exceeded Apple's limit)
 - **Keywords (≤100):**
-  `burger,food,delivery,takeaway,pure veg,menu,order,track,coupon,offer` (66)
+  `burger,food,delivery,takeaway,pure veg,menu,order,track,coupon,offer` (68)
   (No `coins`, no `rewards`, no `points` — those features are not shipping.)
 - **Promotional text (≤170):** `Order from your nearest Burgonomics branch —
-  pure-veg burgers, coupons, delivery or pickup, and cash or online payment.`
+  pure-veg burgers, coupons, delivery or pickup, and online or counter payment.`
+  (122/170)
 - **Description:** identical to §1.1 full description.
-- **Screenshots:** 6.9" set required; capture on the Mac/simulator at submit
-  time. `[NEEDS: device capture]`
+- **Screenshots:** 6.9" set required; capture on a 6.9-inch iPhone or a simulator
+  at submit time. `[NEEDS: device capture]`
 - **App Privacy labels:** §6.
 - **Review notes:** a working reviewer account plus OTP instructions —
   `[NEEDS: demo phone number + how the reviewer receives the OTP]`. Test-mode
@@ -117,12 +118,12 @@ a refund fight after launch.
 Internal operations app. The listing may describe what the console does; it may
 **not** promise live courier coverage, live POS sync, or franchise billing.
 
-- **Play name:** `Burgonomics Partner` (20/30)
+- **Play name:** `Burgonomics Partner` (19/30)
 - **Play short description (≤80):**
-  `Order console for Burgonomics branches: kitchen tickets, dispatch, refunds.` (76)
+  `Order console for Burgonomics branches: kitchen tickets, dispatch, refunds.` (75)
 - **Full description:**
 
-  ```
+  ```markdown
   Burgonomics Partner is the operations console our branches run the day on.
   It is for Burgonomics staff, not for customers.
 
@@ -153,7 +154,8 @@ Internal operations app. The listing may describe what the console does; it may
   branch]`. A password-only demo account on a real branch is not acceptable; use
   a demo branch with fake data.
 - **Data safety / App Privacy:** staff account identifiers, order data, no
-  advertising SDKs. §5/§6.
+  advertising, analytics or crash-reporting SDKs (the partner app's
+  `firebase-analytics` dependency was removed 2026-11-30). §5/§6.
 
 ---
 
@@ -219,10 +221,15 @@ cannot drift.
 
 ## 5. Google Play — Data safety answers
 
-- **Collects personal data?** Yes. Phone number (OTP sign-in), name, delivery
-  addresses, order history, payment reference, device/push token.
+- **Collects personal data?** Yes. Phone number (OTP sign-in), name, email
+  address (if given), delivery addresses, order/purchase history, payment
+  reference, device/push token, user ID, support messages and photos (if
+  attached), plus optional date of birth and gender in Edit Profile.
 - **Purpose:** app functionality (order fulfilment), fraud prevention, and
-  customer support. **Not** advertising — no ad SDK is bundled.
+  customer support. **Not** advertising or tracking — no ad, analytics or
+  tracking SDK is bundled in either app (partner `firebase-analytics` was
+  removed 2026-11-30). No crash/error-report SDK ships either: do not declare
+  Diagnostics.
 - **Shared with third parties?** Yes, as processors: Razorpay (payments/refunds),
   Google Firebase (auth, database, notifications), Petpooja (kitchen ticket at
   the outlet), and the courier that accepts the delivery (drop address, hand-over
@@ -232,14 +239,23 @@ cannot drift.
   route on the grievance page. Order invoices are retained 8 years per GST law,
   then anonymised — say so, exactly as the privacy page does.
 - **Location:** optional, only while using the app, for nearest-outlet and
-  drop-off. Typing an address works without it. `[NEEDS: confirm the final
-  manifest declares "while in use" only]`
+  drop-off. The Android manifest declares coarse and fine location; the iOS
+  Info.plist declares When-In-Use only (no Always) and the privacy manifest
+  declares Precise Location. Typing an address works without it.
 
 ## 6. Apple — App Privacy labels
 
-Identifiers (user id, device/push token), Contact info (name, phone, email if
-given), Physical address (delivery), Purchase history, Coarse location (optional,
-app functionality), Diagnostics (crash/error reports).
+Ground truth: `burgonomics-foundation-core/ios/App/App/PrivacyInfo.xcprivacy`.
+`NSPrivacyTracking` is false and `NSPrivacyTrackingDomains` is empty. The
+manifest declares exactly eleven data types — Device ID, Customer Support,
+Email Address, Name, Phone Number, Physical Address, Precise Location, User ID,
+Purchase History, Photos or Videos, and Other Data Types (optional date of
+birth and gender entered in Edit Profile). Every one is **linked** to the user,
+**not used for tracking**, with purpose **App Functionality**. Declare those
+labels and no others: no Coarse Location, no Diagnostics/crash reports and no
+Financial Info (payments run in Razorpay's hosted checkout; no card/UPI data is
+stored). `NSCameraUsageDescription` is present for the support-ticket photo
+upload; `NSPhotoLibraryUsageDescription` is deliberately absent.
 **Not** used for advertising or tracking; no "data used to track you" category.
 `[NEEDS: whoever holds the Apple account confirms these labels before submission]`
 
@@ -252,6 +268,7 @@ app functionality), Diagnostics (crash/error reports).
 | "Collect Grill-Coins on every order and redeem them" | Loyalty is out of launch scope by owner decision. |
 | "Members-only offers, combos and coupons" | "Members-only" implied a loyalty tier. Coupons and offers are named plainly instead. |
 | "real-time availability" (live menu stock) | 86ing → customer-visible stock is coded but unproven end to end; the listing says "live menu", which is a catalogue read. |
+| Delivery-time cash payment | Product rule: delivery is prepaid. Cash is accepted only at the counter for takeaway/dine-in, so no cash-to-rider promise remains in customer copy. |
 | "Track your order from kitchen to doorstep, with live status updates" | Replaced with status tracking. Live rider GPS depends on courier webhooks (`DISPATCH_REQUIRE_LIVE` gating, test-host Borzo) that have never run against a real rider. |
 | Partner: "Porter dispatch" as a named capability | Porter is legacy-only in the order data; the live adapters are Borzo (test host) and Shadowfax (disabled). Copy says "a courier integration" without naming a brand as the working path. |
 | Partner: "POS billing & Porter dispatch" in the short description | POS billing is not a claim this app can make; it is an operations console over the customer app's orders. |

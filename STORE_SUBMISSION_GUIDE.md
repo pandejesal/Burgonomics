@@ -9,7 +9,7 @@
 | Parameter | Customer App | Partner POS & Operations App |
 |---|---|---|
 | **App Name** | `BURGONOMICS` | `Burgonomics Partner` |
-| **Subtitle (iOS)** | `100% Pure Veg Gourmet Burgers` | `Kitchen Display, POS & Ops` |
+| **Subtitle (iOS)** | `Pure-veg burgers, direct` (24/30) | `Kitchen Display, POS & Ops` (26/30) |
 | **Package / Bundle ID** | `com.burgonomics` | `com.burgonomics.partner` |
 | **Primary Category** | Food & Drink (Food Delivery) | Business (Operations / POS) |
 | **Content Rating** | 4+ (Apple) / Everyone (Google Play) | 4+ (Apple) / Everyone (Google Play) |
@@ -85,40 +85,44 @@ sandbox payment: none of those exist in the app.
 ### A. Customer App (`BURGONOMICS`)
 
 > Copy below matches `STORE_LISTINGS_DRAFT.md` §1 and the owner's 2026-11-20
-> decisions: offers yes, **no loyalty/coins/tiers/points**, online + COD + counter
-> cash, iPhone in scope. Do not reintroduce a removed claim without re-reading
-> §7 of `STORE_LISTINGS_DRAFT.md`.
+> decisions: offers yes, **no loyalty/coins/tiers/points**, prepaid online for
+> delivery with cash only at the counter for takeaway/dine-in, iPhone in scope.
+> Do not reintroduce a removed claim without re-reading §7 of
+> `STORE_LISTINGS_DRAFT.md`.
 
+- **Title (both stores - 30 chars max)**: `Burgonomics` (11/30)
+- **Subtitle (App Store - 30 chars max)**: `Pure-veg burgers, direct` (24/30)
 - **Short Description (Google Play - 80 chars max)**:
-  `Order pure-veg burgers from your nearest Burgonomics branch.` (56)
+  `Order pure-veg burgers from your nearest Burgonomics branch.` (60/80)
 - **Promotional Text (App Store - 170 chars max)**:
-  `Order from your nearest Burgonomics branch — pure-veg burgers, coupons, delivery or pickup, and cash or online payment.`
+  `Order from your nearest Burgonomics branch — pure-veg burgers, coupons, delivery or pickup, and online or counter payment.` (122/170)
 - **Keywords (App Store - 100 chars max, comma-separated)**:
-  `burger,food,delivery,takeaway,pure veg,menu,order,track,coupon,offer`
+  `burger,food,delivery,takeaway,pure veg,menu,order,track,coupon,offer` (68/100)
 - **Full Description (Google Play & App Store)**:
   ```markdown
   Burgonomics is the official ordering app for Burgonomics — a 100% pure
-  vegetarian kitchen. Order from your nearest branch, pay how you like, and
+  vegetarian kitchen. Order from your nearest branch, pay online, and
   follow your order's status from the kitchen to your door.
 
   WHAT YOU CAN DO
   • Browse each branch's live menu and add items to your cart
   • Apply an available coupon or offer at checkout
   • Choose delivery, takeaway, or dine-in
-  • Pay online, pay cash on delivery, or pay at the counter
+  • Pay online for delivery; pay cash at the counter for takeaway and dine-in
   • Track your order's status as the kitchen and the rider update it
   • Save addresses and reorder what you had last time
   • Reach the store or our support team from the order screen
 
   PAYING
-  Online payments go through Razorpay's secure checkout. Cash on delivery is
-  paid to the rider. Takeaway and dine-in orders can be paid at the counter.
-  Prices are in Indian Rupees and include GST at 5%.
+  Delivery orders are prepaid through Razorpay's secure checkout. Takeaway
+  and dine-in orders can be paid in cash at the counter. Prices are in
+  Indian Rupees and include GST at 5%.
 
   CANCELLATIONS AND REFUNDS
   You can cancel from the app while your order is being prepared or earlier,
   and before a rider is assigned. Online payments are refunded to the method
-  you paid with. The full policy is in the app's Privacy & Legal screens.
+  you paid with. The full policy is at the URL in the app's Privacy & Legal
+  screens and in the store listing's policy fields.
 
   Questions? Use Help & Support inside the app.
   ```
@@ -126,12 +130,13 @@ sandbox payment: none of those exist in the app.
 ---
 
 ### B. Partner App (`Burgonomics Partner`)
+- **Title (both stores - 30 chars max)**: `Burgonomics Partner` (19/30)
 - **Short Description (Google Play - 80 chars max)**:
-  `Order console for Burgonomics branches: kitchen tickets, dispatch, refunds.` (76)
+  `Order console for Burgonomics branches: kitchen tickets, dispatch, refunds.` (75/80)
 - **Promotional Text (App Store - 170 chars max)**:
-  `The operations console Burgonomics branches run the day on: live kitchen tickets, dispatch, refunds and customer support.`
+  `The operations console Burgonomics branches run the day on: live kitchen tickets, dispatch, refunds and customer support.` (121/170)
 - **Keywords (App Store - 100 chars max, comma-separated)**:
-  `pos,kds,kitchen display,order management,kot,burgonomics,branch operations`
+  `pos,kds,kitchen display,order management,kot,burgonomics,branch operations` (74/100)
 - **Full Description (Google Play & App Store)**:
   ```markdown
   Burgonomics Partner is the operations console our branches run the day on.
@@ -155,7 +160,7 @@ sandbox payment: none of those exist in the app.
 ## 🛡️ 4. Google Play Data Safety & Apple Privacy Questionnaire
 
 ### Google Play Data Safety Form Responses
-> **Corrected 2026-10-08** after code-ground-truth audit (Phase 3 SME): dropped phantom Crashlytics row (no such SDK installed), widened shared parties to actual processors, declared email + DOB/gender (previously undeclared), fixed non-ephemeral identifiers. Customer-app listing; partner-app listing gets its own form at submission time (staff email/name/account data).
+> **Corrected 2026-10-08** after code-ground-truth audit (Phase 3 SME): dropped phantom Crashlytics row (no such SDK installed), widened shared parties to actual processors, declared email + DOB/gender (previously undeclared), fixed non-ephemeral identifiers. **Refreshed 2026-11-30 (H5):** the partner app's `firebase-analytics` dependency was removed and its manifest strips the advertising/attribution permissions; no analytics events are logged in either app, so the "no analytics" answer is now literally true. Customer-app listing; partner-app listing gets its own form at submission time (staff email/name/account data).
 
 | Data Type | Collected? | Shared? | Purpose | Ephemeral / Optional? |
 |---|---|---|---|---|
@@ -166,28 +171,47 @@ sandbox payment: none of those exist in the app.
 | **Phone Number** | Yes | Yes (courier rider + Petpooja order payload) | Phone OTP login & order contact | Required |
 | **Address** | Yes | Yes (couriers + Petpooja order payload) | Delivery fulfillment | Required for delivery |
 | **Purchase History** | Yes | No | Order history, receipts & support | Required |
-| **Photos & Videos** | Yes | No | Customer avatar & support ticket attachments (≤3) | Optional |
+| **Photos & Videos** | Yes | No | Support ticket attachments (up to 3) | Optional |
 | **Date of Birth, Gender** | Yes | No | Account profile (user-entered) | Optional |
 | **Device / App Identifiers** | Yes | No | FCM push routing + Google App Check (Play Integrity) fraud prevention | Persistent while signed in (NOT ephemeral) |
 | **Payment identifiers** | Yes | Yes (Razorpay — processed in hosted checkout) | Order/payment reconciliation (no card/UPI data stored) | Required |
 
-- **Crash Logs / Analytics**: **NOT collected** — neither app ships Crashlytics or any analytics SDK (verified in both `package.json`s); do not declare on the form.
+- **Crash Logs / Analytics**: **NOT collected** — neither app ships Crashlytics, an analytics SDK, or any analytics event logging. Verified in both `package.json` files and both `android/app/build.gradle` files; the partner app's `firebase-analytics` dependency was removed 2026-11-30. Do not declare on either form.
+- **Partner release APK permissions (2026-11-30)**: `INTERNET`, `ACCESS_NETWORK_STATE`, `VIBRATE`, `POST_NOTIFICATIONS`, `C2DM.RECEIVE` and the app's own dynamic-receiver permission only. `AD_ID`, `ACCESS_ADSERVICES_*` and `BIND_GET_INSTALL_REFERRER_SERVICE` are absent (stripped in `burgonomics-partner/android/app/src/main/AndroidManifest.xml`). There is no advertising or install-attribution collection to declare.
 - **Data Encryption in Transit**: Yes (HTTPS / TLS 1.3 enforced).
 - **Account Deletion Mechanism**: Yes (In-app `Delete Account` button in Profile > Settings, plus web request URL).
 - **Third-party processors (privacy-page parity)**: Google/Firebase, Razorpay, Petpooja, Porter, Borzo, Shadowfax.
 
 ---
 
-### Apple App Privacy Nutrition Labels
-- **Data Used to Track You**: **None** (Burgonomics does NOT track users across third-party apps; no advertising SDKs).
-- **Data Linked to You**:
-  - `Contact Info` (Name, Phone Number, Email Address, Physical Address) — App Functionality.
-  - `Financial Info` (Payment History / Razorpay order identifiers) — App Functionality.
-  - `Location` (Coarse & Precise Location) — App Functionality / Order Delivery.
-  - `User Content` (Customer Support messages & photos) — Customer Support.
-  - `Other User Data` (Date of Birth, Gender) — App Functionality.
-  - `Identifiers` (User ID, FCM token, App Check token) — App Functionality & Push Notifications / Fraud prevention.
-  - `Product Interaction` (Cart, favorites) — App Functionality (local + Firestore sync; NO analytics SDK).
+### Apple App Privacy Nutrition Labels (Customer app)
+
+Ground truth: `burgonomics-foundation-core/ios/App/App/PrivacyInfo.xcprivacy`.
+`NSPrivacyTracking` is false and `NSPrivacyTrackingDomains` is empty. The manifest
+declares exactly eleven data types; every one is linked to the user, not used for
+tracking, and has purpose App Functionality:
+
+| Privacy label | Manifest data type |
+|---|---|
+| Identifiers — Device ID | `NSPrivacyCollectedDataTypeDeviceID` |
+| Identifiers — User ID | `NSPrivacyCollectedDataTypeUserID` |
+| Contact Info — Customer Support | `NSPrivacyCollectedDataTypeCustomerSupport` |
+| Contact Info — Email Address | `NSPrivacyCollectedDataTypeEmailAddress` |
+| Contact Info — Name | `NSPrivacyCollectedDataTypeName` |
+| Contact Info — Phone Number | `NSPrivacyCollectedDataTypePhoneNumber` |
+| Contact Info — Physical Address | `NSPrivacyCollectedDataTypePhysicalAddress` |
+| Location — Precise Location (optional) | `NSPrivacyCollectedDataTypePreciseLocation` |
+| Purchases — Purchase History | `NSPrivacyCollectedDataTypePurchaseHistory` |
+| Photos or Videos | `NSPrivacyCollectedDataTypePhotosorVideos` |
+| Other Data Types — optional date of birth and gender entered in Edit Profile | `NSPrivacyCollectedDataTypeOtherDataTypes` |
+
+- **Data Used to Track You**: **None** — no advertising, analytics or tracking SDKs ship.
+- **Not declared**: Coarse Location, Diagnostics/crash reports and Financial Info
+  (payments run in Razorpay's hosted checkout; no card/UPI data is stored). Do not
+  add these to the form.
+- `NSCameraUsageDescription` is present for the support-ticket photo upload;
+  `NSPhotoLibraryUsageDescription` is deliberately absent.
+- `[NEEDS: whoever holds the Apple account confirms these labels before submission]`
 
 ---
 
@@ -216,19 +240,23 @@ cd android
 
 ---
 
-### Step 2: iOS Distribution Archive (`.ipa`) Compilation (Mac with Xcode)
-```bash
-# 1. Customer App (Run in Terminal on Mac):
-cd burgonomics-foundation-core
-chmod +x mac-build.sh
-./mac-build.sh
+### Step 2: iOS Distribution Archive (`.ipa`) - GitHub Actions, no Mac required
 
-# 2. Partner App (Run in Terminal on Mac):
-cd burgonomics-partner
-chmod +x mac-build.sh
-./mac-build.sh
-```
-*In Xcode: Select **Any iOS Device (arm64)** -> Click **Product** -> **Archive** -> **Distribute App** -> **App Store Connect / TestFlight**.*
+Both apps archive and export the signed IPA on GitHub's `macos-26` runner. No
+local Mac, Xcode or Transporter is needed.
+
+1. In the app repository, open **Actions -> iOS Distribution (approved releases
+   only) -> Run workflow**.
+2. Tick `approve_distribution`; tick `upload_to_testflight` to send the same IPA
+   to App Store Connect (TestFlight). The upload does not submit for review.
+3. Download the `customer-signed-ios-ipa` / `partner-signed-ios-ipa` artifact
+   (14-day retention).
+4. If uploaded, Apple processes the build before it appears in TestFlight.
+
+Prerequisites: repo variable `IOS_DISTRIBUTION_ENABLED=true` and the secrets
+listed in `client-handover/STORE_SUBMISSION_CHECKLIST.md` section 4.1. The
+simulator lane (`.github/workflows/ios-build.yml`) is credential-free and cannot
+produce a signed IPA.
 
 ---
 
@@ -237,9 +265,9 @@ chmod +x mac-build.sh
 - [x] iOS Native projects generated for both Customer and Partner apps.
 - [ ] Reviewer sign-in configured for store approval — **not done.** Production has zero test phone numbers
   and no deployed backend; the number this checklist used to assume is configured in neither project. See §2.
-- [x] Store App Icons (1024x1024) and Feature Graphics (1024x500) generated.
+- [x] Store App Icons (512x512 RGBA for Play, 1024x1024 source artwork) and Feature Graphics (1024x500) generated.
 - [x] App Privacy, Data Safety, and Reviewer copy prepared.
-- [x] Mac automated build scripts created and verified.
+- [x] GitHub Actions iOS distribution workflow configured and statically validated (signed IPA + optional TestFlight); the simulator lane is credential-free.
 
 ---
 

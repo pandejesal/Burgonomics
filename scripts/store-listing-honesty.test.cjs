@@ -11,9 +11,14 @@
  * rejection risk and, for the loyalty claim, a refund-fight waiting to happen.
  *
  * The owner's decisions of 2026-11-20 fix the allowed claims:
- *   offers/coupons YES · loyalty/coins/tiers/points NO · online + COD + counter
- *   cash YES · iPhone in scope · `burgonomics.com` OUT of scope (legal pages live
- *   on the Customer app's own hosting at /legal/<slug>).
+ *   offers/coupons YES · loyalty/coins/tiers/points NO · prepaid online delivery
+ *   + counter cash YES · delivery COD NO · iPhone in scope · `burgonomics.com`
+ *   OUT of scope (legal pages live on the Customer app's own hosting at
+ *   /legal/<slug>).
+ *
+ * Session 2026-11-29 (H4): delivery is prepaid only; cash is allowed only for
+ * takeaway/counter orders. The guard below requires that split and forbids a
+ * delivery cash-on-delivery promise in the paste-ready blocks.
  *
  * Scope: read-only. `BURG_STORE_DOC_ROOT` lets the same file run against a
  * different checkout (used to prove this guard fails on the old copy).
@@ -98,13 +103,23 @@ test("the guide no longer advertises the removed claims", () => {
 test("the launch scope the owner decided is stated, not implied", () => {
   const listings = read(LISTINGS);
   for (const required of [
-    "cash on delivery",
+    "cash at the counter",
     "/legal/refund-policy",
     "iPhone",
     "no loyalty",
   ]) {
     assert.ok(listings.toLowerCase().includes(required.toLowerCase()), `missing: ${required}`);
   }
+  // H4 (2026-11-29): delivery is prepaid only. A paste-ready block must not
+  // offer cash on delivery; the allowed claim is counter cash for takeaway.
+  const pasted = [...listings.matchAll(/```(?:markdown)?\n([\s\S]*?)```/g)].map((m) => m[1]);
+  for (const block of pasted) {
+    assert.ok(
+      !/cash on delivery|cash-on-delivery|\bCOD\b/i.test(block),
+      "a paste block still promises delivery cash on delivery",
+    );
+  }
+  assert.match(listings, /prepaid/i, "the listings must state that delivery is prepaid");
 });
 
 test("every remaining claim is marked as verified or as needing a human", () => {
