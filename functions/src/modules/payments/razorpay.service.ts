@@ -1717,7 +1717,8 @@ export async function createPaymentOrder(params: CreateOrderParams) {
           branchId,
           customerId: params.customerId,
           orderType,
-          // F3: no per-order royalty. Notes carry the branch's earnings only.
+          // 2026-11-30: notes carry the branch's net earnings after the
+          // customer-paid courier fee and the 5% + GST brand commission.
           branchTransferPaise: pricing.split.branchTransferPaise,
         },
       });
