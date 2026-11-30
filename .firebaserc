@@ -1,6 +1,7 @@
 {
   "projects": {
-    "default": "burgonomics-7faa8"
+    "default": "burgonomics-7faa8",
+    "production": "burgonomics-prod"
   },
   "targets": {
     "burgonomics-7faa8": {
@@ -10,6 +11,16 @@
         ],
         "burgonomics-partner": [
           "burgonomics-partner"
+        ]
+      }
+    },
+    "burgonomics-prod": {
+      "hosting": {
+        "burgonomics-app": [
+          "burgonomics"
+        ],
+        "burgonomics-partner": [
+          "burgonomics-partner-prod"
         ]
       }
     }
