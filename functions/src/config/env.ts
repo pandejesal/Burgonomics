@@ -417,8 +417,13 @@ export function assertProductionKeys(): void {
     return;
   }
   if (declared !== "production") return;
-  // Declared production (or explicit production NODE_ENV): full enforcement.
-  assertWebhookSecrets();
+  // Declared production (or explicit production NODE_ENV): enforce credentials
+  // for every ENABLED integration. Razorpay and the delivery OTP are core and
+  // always required; a capability that is explicitly switched off (for example
+  // Petpooja while the vendor endpoint is not live) must not demand unused
+  // secrets. An enabled integration still fails closed here, and mocks,
+  // mock-like secrets and Razorpay test keys are still refused below.
+  assertWebhookSecrets({ perEnabledIntegrations: true });
   const activeMocks = (
     [
       ["MOCK_PAYMENT_GATEWAY", config.mock.paymentGateway],
