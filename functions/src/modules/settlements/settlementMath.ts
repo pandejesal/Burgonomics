@@ -335,13 +335,22 @@ function collectedPaiseOf(order: any): number {
  * fall back to the cumulative total written by those same paths.
  */
 function refundedPaiseOf(order: any): number {
-  // ONLY the processed-refund map counts. A pending or failed refund may
-  // reserve `refundedTotalPaise`, but no money has returned to the customer.
+  // ONLY processed refunds count. A pending or failed refund may reserve
+  // `refundedTotalPaise`, but no money has returned to the customer.
   const processed = order?.settlementProcessedRefunds;
   if (processed && typeof processed === "object" && !Array.isArray(processed)) {
-    return Math.max(0, Object.values(processed).reduce((sum: number, v: any) => sum + (Number(v) || 0), 0));
+    const mapped = Object.values(processed).reduce(
+      (sum: number, v: any) => sum + (Number(v) || 0),
+      0
+    );
+    return Math.max(0, Math.round(mapped));
   }
-  return 0;
+  // Legacy orders captured before the processed-refund map existed only carry
+  // the cumulative total. The same capture/refund paths write it, and pending
+  // or failed refunds never increment it, so it is the best available record
+  // of money actually returned. The caller clamps it to the capture.
+  const legacy = Number(order?.refundedTotalPaise);
+  return Number.isFinite(legacy) && legacy > 0 ? Math.round(legacy) : 0;
 }
 
 function settlementPricingOf(order: any): any {
