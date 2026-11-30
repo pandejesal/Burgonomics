@@ -27,7 +27,7 @@
 Burgonomics is a 100% Pure Vegetarian QSR (Quick Service Restaurant) mobile application inspired by the clean, high-conversion, food-first interface of **La Pino'z Pizza**, adapted into Burgonomics' signature **Forest Green & Vibrant Orange** visual identity.
 
 The application serves three distinct fulfillment modes:
-1. **🛵 Delivery**: Real-time address validation, nearest outlet auto-routing, dynamic delivery fee & free delivery threshold (>₹499), multi-provider dispatch router (Borzo / Shadowfax live; restaurant in-house riders via `POST /orders/manualDispatch` [`deliveryStatus: "dispatched"`, `dispatchType: "manual_branch_terminal"`, not customer pickup]; Porter retired, dormant behind `PORTER_ENABLED="true"`), live driver status tracking.
+1. **🛵 Delivery**: Real-time address validation, nearest outlet auto-routing, dynamic server courier quote with free delivery at a gross food subtotal of Rs.300 or more, multi-provider dispatch router (Borzo / Shadowfax live; restaurant in-house riders via `POST /orders/manualDispatch` only where a branch actually has them; Porter retired, dormant behind `PORTER_ENABLED="true"`), live driver status tracking.
 2. **🛍️ Takeaway**: Store pickup with dynamic counter ETA, outlet directions, 4-digit pickup security PIN, and ready-for-pickup notifications.
 3. **🍽️ Dine-In**: Frictionless in-store ordering with zero table selection complexity, routing orders directly to the store POS/KOT with an in-store order token.
 
@@ -260,7 +260,7 @@ Focus visibility is un-gated: `*:focus-visible` renders a 2px outline + 2px offs
   - Item Total
   - 5% GST (CGST 2.5% + SGST 2.5%)
   - Restaurant Packaging Charge (₹5)
-  - Delivery Fee (₹29 or `FREE` if order > ₹499 for Delivery; ₹0 for Takeaway/Dine-In)
+  - Delivery Fee (server courier quote; `FREE` at a gross food subtotal of Rs.300 or more; ₹0 for Takeaway/Dine-In)
   - Discounts / Promo applied
   - Loyalty Points redeemed
   - **Grand Total Payable**
