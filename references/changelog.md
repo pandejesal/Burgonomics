@@ -23,6 +23,17 @@
 - The old flat Rs.2,000 monthly platform fee is no longer applied to statements; the 5% + GST commission replaces it.
 - Razorpay notes and the store copy now describe the net branch share and free delivery at Rs.300.
 
+### Fixed (2026-12-01 production-readiness round 8)
+- **Legal identity verified**: GST REG-06 confirms PANCHTATVA FOODS (partnership), GSTIN 24ABHFP6677N1ZG and the Satellite, Ahmedabad registered address. The GSTIN/address confirmations and the CIN placeholder were closed; CIN prints as “Not applicable (partnership firm)”. Only FSSAI-per-outlet, Grievance Officer name/phone and mailbox verification remain.
+- **Counter cash is fail-closed**: requires a ready quote and the server's explicit `cashOnDelivery.enabled === true` within a valid ceiling. Missing fields, non-ready quotes and malformed caps can no longer open unlimited cash.
+- **Outlet hours are fail-closed**: no configured schedule means CLOSED with “Outlet hours are not configured yet.”; the old 11:00–23:00 fallback is gone.
+- **Petpooja KOT mapper is fail-closed**: missing order/store/customer/item/tax fields throw a typed error instead of fabricating a customer, phone, price or order id; `unitPrice` lines carry the real price; `preorder_date` uses IST.
+- **Production hosting CORS**: `burgonomics.web.app`, `burgonomics.firebaseapp.com`, `burgonomics-partner-prod.web.app` and its alias are allowed.
+- **Production boot**: credentials are required only for enabled integrations; Razorpay and the delivery OTP remain unconditional, so a launch with Petpooja/Borzo/Shadowfax explicitly disabled no longer demands unused keys.
+- **Production Firebase started**: rules, Storage rules and all 45 indexes deployed; Phone Auth enabled with Blaze and authorized domains; FCM V1 enabled; Web Push key pair generated; release SHA-1/SHA-256 registered for both Android apps. Production Functions/Hosting remain blocked on the live Razorpay credentials and the owner data listed in `PRODUCTION_LAUNCH_INPUTS.md`.
+- **Design**: added the franchise-deck lime `#c2d929` as `--brand-lime` for the awards field; forest green, mascot, MonstroSolid wordmark and Montserrat headings are unchanged.
+- **Support WhatsApp**: the deck's verified +91 63576 80401 replaces the old hardcoded number.
+
 ### Fixed (2026-11-30 production-readiness review)
 - **Legacy settlement refunds**: statements now fall back to `refundedTotalPaise` when the processed-refund map is absent, clamped to the capture, instead of treating the order as unrefunded and overpaying the branch.
 - **Razorpay fail-closed**: a 200 payment-order response without a positive integer `amountPaise` is refused; zero-due orders never emit a synthetic gateway success; a success callback with no signature is a failure, not `unsigned_test`; test-runner simulation cannot run in a production bundle.
