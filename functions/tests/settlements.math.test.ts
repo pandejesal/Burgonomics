@@ -263,6 +263,26 @@ describe("order aggregation", () => {
     expect(priced.onlineCollectedPaise).toBe(42000);
   });
 
+  it("uses the cumulative refund total for legacy orders without the processed map", () => {
+    const legacy = summarizeSettlementOrders(
+      [
+        {
+          branchId: "b1",
+          createdAt: at(100),
+          settlementEffectiveAtMs: month.startMs + 100 * 1000,
+          paymentChannel: "razorpay",
+          payment: { capturedAmountPaise: 50000 },
+          refundedTotalPaise: 12500,
+          refundStatus: "partially_refunded",
+          status: { code: "DELIVERED" },
+        },
+      ],
+      { branchId: "b1", ...month }
+    );
+    expect(legacy.onlineRefundedPaise).toBe(12500);
+    expect(legacy.onlineNetPaise).toBe(37500);
+  });
+
   it("never lets a refund exceed the capture (no negative online money)", () => {
     const overRefunded = summarizeSettlementOrders(
       [
