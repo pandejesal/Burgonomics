@@ -26,7 +26,7 @@ import { brandCommissionForNetFood } from "../payments/brandCommission";
 export const DEFAULT_SETTLEMENT_FEE_RUPEES = 2000;
 
 /** Bump when an assumption that changes amounts is added or altered. */
-export const SETTLEMENT_ASSUMPTIONS_VERSION = "2026-11-22-r1";
+export const SETTLEMENT_ASSUMPTIONS_VERSION = "2026-11-30-r1";
 
 /**
  * M7 (GPT-6.2 Sol, 2026-11-22). The owner confirmed that ONLINE money belongs to
