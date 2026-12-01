@@ -105,74 +105,137 @@ export async function adjustCustomerCoins(
   return { success: true, customerId: input.customerId, ...result };
 }
 
+export interface CoinRedemptionDebit {
+  debited: number;
+  balanceAfter: number;
+  alreadyDone: boolean;
+}
+
 /**
- * Loop 63/120: idempotent confirm-time debit for redeemed Grill Coins.
- * Loop 62 clamped redemption to verified balances at intent time, but
- * nothing ever reduced the balance — earned coins stayed reusable forever.
- * This runs once per captured payment: deterministic ledger id
- * `coin_redemption_{razorpayOrderId}` makes webhook retries and dual
- * verify+webhook confirms converge on a single debit. Concurrent spends
- * clamp at zero (brand absorbs the sliver; balances never go negative).
- * No-ops for guests, unknown customers, and zero amounts. Never throws
- * for missing docs — callers must not fail a captured payment over this.
+ * ONE deterministic ledger id per gateway payment: a retry, a webhook replay,
+ * and a recovery sweep all address the same row, which is what makes the debit
+ * converge instead of double-spending.
+ */
+export function coinRedemptionLedgerId(razorpayOrderId: string): string {
+  return `coin_redemption_${razorpayOrderId}`;
+}
+
+function noCoinDebit(): CoinRedemptionDebit {
+  return { debited: 0, balanceAfter: 0, alreadyDone: true };
+}
+
+/**
+ * True when a debit request cannot move coins. Pure, so a no-op call never
+ * opens a transaction — while the in-transaction primitive below still applies
+ * the same rule rather than trusting its caller.
+ */
+function isNoopCoinDebit(input: {
+  customerId: string;
+  coins: number;
+  razorpayOrderId: string;
+}): boolean {
+  const wanted =
+    typeof input.coins === "number" && Number.isFinite(input.coins)
+      ? Math.floor(input.coins)
+      : 0;
+  if (wanted <= 0) return true;
+  if (!input.customerId || input.customerId === "guest") return true;
+  // Without a gateway order there is no deterministic ledger id, so the debit
+  // could never be replayed or restored: it must not happen at all.
+  return !input.razorpayOrderId;
+}
+
+/**
+ * The ONE place a redemption debit is applied, on the CALLER's transaction.
+ *
+ * Taking it as a primitive (instead of running its own transaction) is what
+ * lets the capture path consume its reservation and move the balance in the
+ * SAME commit — see `coinCapture.debitRedeemedCoinsIfReserved`. A concurrent
+ * spend then conflicts on the balance read instead of landing between two
+ * steps and shrinking the debit.
+ *
+ * Reads the deterministic ledger row first, so a replay converges on a single
+ * debit. The debit is clamped at the live balance — never negative — and the
+ * row records what was ACTUALLY taken, because `restoreRedeemedCoins` restores
+ * from the row and not from the request. No-ops for guests, unknown customers,
+ * and zero amounts. Never throws for missing docs — callers must not fail a
+ * captured payment over this.
+ */
+export async function debitRedeemedCoinsInTx(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  tx: any,
+  input: {
+    customerId: string;
+    coins: number;
+    orderId: string;
+    razorpayOrderId: string;
+  }
+): Promise<CoinRedemptionDebit> {
+  if (isNoopCoinDebit(input)) return noCoinDebit();
+  const want = Math.floor(input.coins);
+  const customerRef = db.collection("customers").doc(input.customerId);
+  const ledgerRef = db
+    .collection("coin_transactions")
+    .doc(coinRedemptionLedgerId(input.razorpayOrderId));
+
+  const doneSnap = await tx.get(ledgerRef as any);
+  if (doneSnap.exists) {
+    const done = (doneSnap.data() || {}) as any;
+    return {
+      debited: Math.abs(Number(done.delta) || 0),
+      balanceAfter: Number(done.balanceAfter) || 0,
+      alreadyDone: true,
+    };
+  }
+  const custSnap = await tx.get(customerRef as any);
+  const current = custSnap.exists
+    ? Math.max(0, Math.floor(Number((custSnap.data() as any)?.loyaltyPoints) || 0))
+    : 0;
+  const debit = Math.min(current, want);
+  const next = current - debit;
+  if (custSnap.exists) {
+    tx.set(
+      customerRef as any,
+      {
+        loyaltyPoints: next,
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+  }
+  tx.set(ledgerRef as any, {
+    customerId: input.customerId,
+    delta: -debit,
+    balanceAfter: custSnap.exists ? next : 0,
+    type: "redemption",
+    reason: `Redeemed on order ${input.orderId}`,
+    orderId: input.orderId,
+    razorpayOrderId: input.razorpayOrderId,
+    createdAt: admin.firestore.FieldValue.serverTimestamp(),
+  });
+  return { debited: debit, balanceAfter: custSnap.exists ? next : 0, alreadyDone: false };
+}
+
+/**
+ * Loop 63/120: idempotent confirm-time debit for redeemed Grill Coins, in its
+ * own transaction. Loop 62 clamped redemption to verified balances at intent
+ * time, but nothing ever reduced the balance — earned coins stayed reusable
+ * forever. Concurrent spends clamp at zero (brand absorbs the sliver; balances
+ * never go negative), and the restoring path sees exactly what was taken.
+ *
+ * A capture that ALSO has to consume a reservation must not call this: it
+ * needs `debitRedeemedCoinsInTx` on the same transaction as the consume,
+ * otherwise the two steps can be split by a concurrent spend again.
  */
 export async function debitRedeemedCoins(input: {
   customerId: string;
   coins: number;
   orderId: string;
   razorpayOrderId: string;
-}): Promise<{ debited: number; balanceAfter: number; alreadyDone: boolean }> {
-  const want =
-    typeof input.coins === "number" && Number.isFinite(input.coins)
-      ? Math.floor(input.coins)
-      : 0;
-  if (want <= 0) return { debited: 0, balanceAfter: 0, alreadyDone: true };
-  if (!input.customerId || input.customerId === "guest") {
-    return { debited: 0, balanceAfter: 0, alreadyDone: true };
-  }
-  const ledgerId = `coin_redemption_${input.razorpayOrderId}`;
-  const customerRef = db.collection("customers").doc(input.customerId);
-  const ledgerRef = db.collection("coin_transactions").doc(ledgerId);
-
+}): Promise<CoinRedemptionDebit> {
+  if (isNoopCoinDebit(input)) return noCoinDebit();
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  return db.runTransaction(async (tx: any) => {
-    const doneSnap = await tx.get(ledgerRef as any);
-    if (doneSnap.exists) {
-      const done = (doneSnap.data() || {}) as any;
-      return {
-        debited: Math.abs(Number(done.delta) || 0),
-        balanceAfter: Number(done.balanceAfter) || 0,
-        alreadyDone: true,
-      };
-    }
-    const custSnap = await tx.get(customerRef as any);
-    const current = custSnap.exists
-      ? Math.max(0, Math.floor(Number((custSnap.data() as any)?.loyaltyPoints) || 0))
-      : 0;
-    const debit = Math.min(current, want);
-    const next = current - debit;
-    if (custSnap.exists) {
-      tx.set(
-        customerRef as any,
-        {
-          loyaltyPoints: next,
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-        },
-        { merge: true }
-      );
-    }
-    tx.set(ledgerRef as any, {
-      customerId: input.customerId,
-      delta: -debit,
-      balanceAfter: custSnap.exists ? next : 0,
-      type: "redemption",
-      reason: `Redeemed on order ${input.orderId}`,
-      orderId: input.orderId,
-      razorpayOrderId: input.razorpayOrderId,
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
-    });
-    return { debited: debit, balanceAfter: custSnap.exists ? next : 0, alreadyDone: false };
-  });
+  return db.runTransaction((tx: any) => debitRedeemedCoinsInTx(tx, input));
 }
 
 /**
@@ -225,7 +288,7 @@ export async function restoreRedeemedCoins(input: {
 
     const debitRef = db
       .collection("coin_transactions")
-      .doc(`coin_redemption_${razorpayOrderId}`);
+      .doc(coinRedemptionLedgerId(razorpayOrderId));
     const debitSnap = await tx.get(debitRef as any);
     if (!debitSnap.exists) {
       // Nothing was debited (guest, zero redemption, or debit never landed):
@@ -263,7 +326,7 @@ export async function restoreRedeemedCoins(input: {
       reason: `Restored on full refund/cancel of order ${orderId}`,
       orderId,
       razorpayOrderId,
-      originalLedgerId: `coin_redemption_${razorpayOrderId}`,
+      originalLedgerId: coinRedemptionLedgerId(razorpayOrderId),
       createdAt: admin.firestore.FieldValue.serverTimestamp(),
     });
     return { restored: coins, balanceAfter: next, alreadyDone: false };
