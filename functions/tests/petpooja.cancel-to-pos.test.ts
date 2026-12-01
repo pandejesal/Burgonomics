@@ -287,6 +287,15 @@ describe("POS cancel â€” exactly one vendor call, in the proven shape", () 
     expect(readPosCancelAck("nope")).toMatchObject({ ok: false });
   });
 
+  it("does not accept a bare status:'success' as a cancel acknowledgement", () => {
+    // The KOT path already refuses this shape; a cancel must not be the one
+    // place where a status/menu-shaped body can retire a live kitchen ticket.
+    expect(readPosCancelAck({ status: "success" }).ok).toBe(false);
+    expect(readPosCancelAck({ status: "success", message: "Order status updated successfully." }).ok).toBe(false);
+    expect(readPosCancelAck({ success: "1" }).ok).toBe(true);
+    expect(readPosCancelAck({ success: true }).ok).toBe(true);
+  });
+
   it("builds exactly the body the sandbox accepted (no extra keys, no PII)", () => {
     const body = buildPosCancelRequestBody({
       orderId: "ord_1",

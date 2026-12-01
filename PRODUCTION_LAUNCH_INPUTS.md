@@ -104,3 +104,34 @@ I will not bypass that guard.
     **+91 63576 80401** in the app.
 11. Confirm whether production should start with Petpooja/Borzo/Shadowfax
     disabled (orders + KDS + counter cash work) or wait for those integrations.
+
+## Production catalogue — migrated 2026-12-01
+
+`burgonomics-prod` is no longer empty. Deploying rules/indexes never copied
+data; the real catalogue lived only in `burgonomics-7faa8`. It was copied with
+the demo and test rows excluded:
+
+| Collection | Docs | Source |
+|---|---:|---|
+| `branches` | 28 | 26 migrated + `akshar-chowk`, `kota` created from their storefronts |
+| `stores` | 16 | all non-demo storefronts |
+| `admin_stores` | 16 | admin mirror |
+| `products` | 1,568 | 56 shared items per outlet, identical menu everywhere |
+| `categories` | 15 | full taxonomy |
+| `petpooja_categories` / `petpooja_products` | 13 / 63 | POS catalogue |
+| `banners` | 4 | local image paths |
+| `app_settings` | 1 | pricing config |
+
+Excluded on purpose: `demo` branch/store, 335 demo products, 112 menus keyed to
+outlets that have no branch record, and all orders, payments, users, admins,
+refunds, settlements, audits and logs.
+
+Every one of the 16 storefronts now has `partnerBranchId`, a matching branch
+document, and exactly 56 products joined by
+`products.restId == stores.petpoojaRestId`.
+
+**Open data caveat:** those `rest_*` values are seed identifiers, not live
+Petpooja outlet codes. They keep the menu join working today. When the real
+Petpooja account is connected, menu sync must rewrite each outlet's `restId`
+and the branch/store `petpoojaRestId` together, or the outlet will show an
+empty menu.

@@ -217,7 +217,14 @@ describe("support-evidence uploads", () => {
   });
 
   it("6. denies a non-image content type", async () => {
-    const cases = ["text/plain", "application/pdf", "image/svg+xml", "application/octet-stream"];
+    const cases = [
+      "text/plain",
+      "application/pdf",
+      "image/svg+xml",
+      "image/Svg+xml",
+      "image/SVG+XML",
+      "application/octet-stream",
+    ];
     for (const contentType of cases) {
       const res = await upload(evidencePath(OWNER), mockToken(OWNER), { contentType });
       expect(res.status, `contentType ${contentType} must be refused`).toBe(403);
