@@ -88,7 +88,7 @@ vi.mock("firebase-admin", () => {
   };
 });
 
-import { executeRouteSplit, retryPendingRouteTransfersWorker } from "../src/modules/payments/razorpay.service";
+import { executeRouteSplit } from "../src/modules/payments/razorpay.service";
 import { istMonthKey, branchMonthlyFeeId } from "../src/modules/payments/monthlyFee";
 import { config } from "../src/config/env";
 
@@ -200,14 +200,6 @@ describe("retired per-order Route and fee hold", () => {
     expect(outcomes.map((o) => o.state)).toEqual(["not_required", "not_required", "not_required"]);
     expect(savedDocs["orders/parallel"].monthlyFeeHold).toBeUndefined();
     expect(ledger()).toBeUndefined();
-  });
-
-  it("the retry worker claims nothing and contacts no provider", async () => {
-    seedBranch({ monthlyFee: 2500 });
-    seedOrder("pending", { grandPaise: 100000, extra: { routeTransferStatus: "pending_retry" } });
-    const result = await retryPendingRouteTransfersWorker();
-    expect(result).toEqual({ retriedCount: 0 });
-    expect(savedDocs["orders/pending"].routeTransferStatus).toBe('pending_retry');
   });
 
   it("keeps the pure month helpers available for statements", () => {

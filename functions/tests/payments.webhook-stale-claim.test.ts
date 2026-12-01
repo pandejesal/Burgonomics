@@ -309,7 +309,8 @@ describe("Razorpay webhook idempotency claim (granted regression)", () => {
     expect(order.status).toMatchObject({ code: "CONFIRMED" });
     expect(order.paymentStatus).toBe("completed");
     expect(order["payment.status"]).toBe("completed");
-    expect(order.routeTransferStatus).toBe('pending_retry');
+    // F5a retired: no per-order settlement lane is stamped on confirm.
+    expect(order.routeTransferStatus).toBeUndefined();
     expect(order).toBeDefined();
     // C11: the webhook QUEUES the POS sync inside the money transaction and
     // performs no POS call (it must answer inside Razorpay's 5 s budget). The
@@ -404,7 +405,8 @@ describe("Razorpay webhook idempotency claim (granted regression)", () => {
     expect(kotWrites()).toHaveLength(0);
     expect(order.petpoojaStatus).toBe("pending_retry");
     expect(order.petpoojaOrderId).toBeUndefined();
-    expect(order.routeTransferStatus).toBe('pending_retry');
+    // F5a retired: no per-order settlement lane is stamped on confirm.
+    expect(order.routeTransferStatus).toBeUndefined();
     expect(order).toBeDefined();
     // Still exactly ONE claim document for the event id.
     expect(claimDocKeys()).toHaveLength(1);

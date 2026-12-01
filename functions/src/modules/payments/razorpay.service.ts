@@ -46,16 +46,8 @@ import { ensureMonthlyFeeHold, applyRefundToMonthlyFee, type MonthlyFeeHold } fr
 import { bindDeliveryQuote, deliveryQuoteError } from "./deliveryQuotes";
 import { assertServerOnlineDraft } from "../orders/createOnlineDraft";
 import { getRazorpayClient, getRazorpayKeyId } from "./razorpayClient";
-import {
-  attemptRouteTransfer,
-  retryPendingRouteTransfersWorker,
-  calculateRouteSplit,
-  isOrderTerminalForRouteTransfer,
-  recordTerminalRefusalInTx,
-} from "./routeTransfers";
+import { isOrderTerminalForRouteTransfer } from "./routeTransfers";
 
-
-export { retryPendingRouteTransfersWorker, calculateRouteSplit } from "./routeTransfers";
 export { getOtpHmacSecret };
 import { isDeliveryOtpEligible, hasDeliveryOtpHash, mintDeliveryOtp } from "../orders/deliveryOtp";
 export { isDeliveryOtpEligible, hasDeliveryOtpHash, mintDeliveryOtp } from "../orders/deliveryOtp";
@@ -3343,8 +3335,7 @@ export async function autoRefund(
   //
   // runTx: real Firestore transactions in production; a direct read/write
   // fallback for datastore shims without transactions (tests only) — same
-  // checks, no cross-process atomicity (matches bookPorterRider +
-  // routeTransfers convention).
+  // checks, no cross-process atomicity (matches bookPorterRider).
   const runTx: (fn: (tx: any) => Promise<any>) => Promise<any> =
     db && typeof (db as any).runTransaction === "function"
       ? (fn) => (db as any).runTransaction(fn)

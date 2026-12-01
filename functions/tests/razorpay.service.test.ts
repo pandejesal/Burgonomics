@@ -98,7 +98,7 @@ import {
   autoRefund,
   __setPaymentsFetchForTests,
 } from "../src/modules/payments/razorpay.service";
-import { calculateRouteSplit, attemptRouteTransfer } from "../src/modules/payments/routeTransfers";
+import { calculateRouteSplit } from "../src/modules/payments/routeTransfers";
 import { getRazorpayKeyId } from "../src/modules/payments/razorpayClient";
 import { config } from "../src/config/env";
 import { istMonthKey } from "../src/modules/payments/monthlyFee";
@@ -575,10 +575,10 @@ describe("Razorpay Service & Signature Verification", () => {
   });
 });
 
-// Track 2 (live gateway + Route settlement): the ZERO-MOCK policy and the
-// rzp_test_* ban have to hold at RUNTIME, not only at boot — these two entry
-// points are reachable without ever building the SDK client (idempotent intent
-// reuse, scheduled transfer retry), so they carry their own guards.
+// Track 2 (live gateway): the ZERO-MOCK policy and the rzp_test_* ban have to
+// hold at RUNTIME, not only at boot — `verifyPayment` is reachable without ever
+// building the SDK client (idempotent intent reuse), so it carries its own
+// guard.
 describe("Track 2 — ZERO-MOCK + test-key runtime guards", () => {
   let prevEnv: string | undefined;
   let prevMock: boolean;
@@ -604,37 +604,5 @@ describe("Track 2 — ZERO-MOCK + test-key runtime guards", () => {
     // The guard is production-scoped: dev/staging keep working.
     process.env.BURGONOMICS_ENV = "dev";
     expect(getRazorpayKeyId()).toBe("rzp_test_TRACK2GUARD");
-  });
-
-  it("refuses a fake Route transfer when the mock gateway is flipped on in production", async () => {
-    process.env.BURGONOMICS_ENV = "production";
-    config.mock.paymentGateway = true;
-    // Throws BEFORE the mock short-circuit — no trf_mock_* receipt, no
-    // `transferred` stamp, no branch left thinking it was settled.
-    await expect(
-      attemptRouteTransfer(
-        "pay_track2_1",
-        "branch_track2",
-        { branchTransferPaise: 1000 },
-        "order_track2_1",
-        "acc_track2",
-        5000
-      )
-    ).resolves.toMatchObject({ ok: false });
-  });
-
-  it("still allows the mock transfer path outside production (dev/sandbox)", async () => {
-    process.env.BURGONOMICS_ENV = "dev";
-    config.mock.paymentGateway = true;
-    const attempt = await attemptRouteTransfer(
-      "pay_track2_2",
-      "branch_track2",
-      { branchTransferPaise: 1000 },
-      "order_track2_2",
-      "acc_track2",
-      5000
-    );
-    expect(attempt.ok).toBe(false);
-    expect(attempt.result).toBeUndefined();
   });
 });

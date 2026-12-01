@@ -11,17 +11,15 @@ const { mockDb, savedDocs } = vi.hoisted(() => {
   const savedDocs: Record<string, any> = {};
 
   // Fixture returned by any where() query the shared shim does not model.
-  // `routeTransferStatus: "pending_retry"` makes the doc claimable by the
-  // route-transfer worker's claim transaction (R20), while it still carries
-  // NO branch/pricing/payment linkage — so processDoc must mark it failed
-  // instead of POSTing a payout, exactly as this suite has always asserted.
-  const matchedQueryDoc = { status: "ready", routeTransferStatus: "pending_retry" };
+  // It carries NO branch/pricing/payment linkage, so a caller that acts on it
+  // must fail closed instead of inventing a payout.
+  const matchedQueryDoc = { status: "ready" };
 
   // Realistic doc-ref factory: refs expose get/set/create so direct reads
   // AND `tx.get(ref)` / `tx.set(ref, ...)` inside runTransaction work (R20 —
-  // finishVerifiedPayment, the KOT-push claim, the porter dispatch claim,
-  // and the route-transfer worker claim all re-read through the snapshot's
-  // `ref`, exactly like real Firestore DocumentReferences).
+  // finishVerifiedPayment, the KOT-push claim, and the porter dispatch claim
+  // all re-read through the snapshot's `ref`, exactly like real Firestore
+  // DocumentReferences).
   const docRef = (colName: string, docId: string, fallbackData?: any): any => {
     const path = `${colName}/${docId}`;
     const ref: any = {
@@ -215,7 +213,6 @@ import {
   createPaymentOrder,
   verifyPayment,
   autoRefund,
-  retryPendingRouteTransfersWorker,
 } from "../src/modules/payments/razorpay.service";
 import {
   pushOrderToPetpooja,
@@ -637,17 +634,6 @@ describe("End-to-End Platform Integration Flow", () => {
     expect(order.routeTransferClaimedAt).toBeUndefined();
     expect(order.routeTransferError).toBeUndefined();
     expect(order.routeTransferTerminalRefusal).toBeUndefined();
-  });
-
-  it("drains pending_retry route transfers without throwing (mock-safe worker)", async () => {
-    // The shared mock `where` returns a single order doc lacking branch/pricing/payment
-    // linkage, so the worker must mark it failed (missing data) rather than throw.
-    const result = await retryPendingRouteTransfersWorker();
-
-    expect(result).toBeDefined();
-    expect(typeof result.retriedCount).toBe("number");
-    // Missing linkage is handled gracefully and never crashes the batch.
-    expect(savedDocs["orders/matched_doc"]?.routeTransferStatus).toBeUndefined();
   });
 });
 

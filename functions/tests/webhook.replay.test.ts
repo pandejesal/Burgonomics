@@ -583,10 +583,10 @@ describe("Razorpay webhook idempotency (real handler)", () => {
     });
   });
 
-  // ── RZ2: the webhook is the authoritative settlement channel, but
-  // payment.captured AND order.paid both land for one payment — the
-  // non-idempotent Route transfer POST must fire exactly once. ────────────
-  it("executes the Route split exactly once across payment.captured + order.paid", async () => {
+  // ── RZ2: the webhook is the authoritative settlement channel, and
+  // payment.captured AND order.paid both land for one payment. The retired
+  // per-order Route lane must never be reintroduced by the replay. ────────
+  it("applies one confirmation across payment.captured + order.paid (no Route lane)", async () => {
     savedDocs["orders/order_replay_1"] = {
       ...savedDocs["orders/order_replay_1"],
       pricing: {
@@ -604,7 +604,8 @@ describe("Razorpay webhook idempotency (real handler)", () => {
     const captured = mockReqRes(capturedPayload("evt_split_once_1"));
     await handleRazorpayWebhook(captured.req, captured.res);
     expect(captured.out().statusCode).toBe(200);
-    expect(savedDocs["orders/order_replay_1"].routeTransferStatus).toBe('pending_retry');
+    // F5a retired: confirming writes no per-order settlement lane.
+    expect(savedDocs["orders/order_replay_1"].routeTransferStatus).toBeUndefined();
     const transferId = savedDocs["orders/order_replay_1"]["payment.routeTransfer"]?.id;
     expect(transferId).toBeUndefined();
     // C11: the POS sync is QUEUED by the money transaction; no ticket id exists
@@ -638,11 +639,12 @@ describe("Razorpay webhook idempotency (real handler)", () => {
     await handleRazorpayWebhook(second.req, second.res);
     expect(second.out().statusCode).toBe(200);
 
-    // Fast-path: already transferred → stored receipt reused, no second POST.
+    // Retired lane: the stored receipt is untouched — nothing re-POSTs and
+    // nothing rewrites the status.
     expect(savedDocs["orders/order_replay_1"]["payment.routeTransfer"].id).toBe(
       "trf_sentinel_no_repost"
     );
-    expect(savedDocs["orders/order_replay_1"].routeTransferStatus).toBe("pending_retry");
+    expect(savedDocs["orders/order_replay_1"].routeTransferStatus).toBeUndefined();
     // POS dedupe: the queued row stays queued; the replay must not invent a
     // ticket id nor drag a recorded acceptance back into the lane.
     expect(savedDocs["orders/order_replay_1"].petpoojaStatus).toBe("pending_retry");

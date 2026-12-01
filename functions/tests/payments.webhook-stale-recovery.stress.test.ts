@@ -257,7 +257,8 @@ describe("Razorpay webhook crash-recovery vs freshness window (stress sweep)", (
     expect(call.out().statusCode).toBe(200);
     const order = docs.get("orders/order_rec")!.data;
     expect(order.paymentStatus).toBe("completed");
-    expect(order.routeTransferStatus).toBe('pending_retry');
+    // F5a retired: a confirmation writes no per-order settlement lane.
+    expect(order.routeTransferStatus).toBeUndefined();
     // C11 finding 1: the POS push is QUEUED by the confirm transaction (the
     // retryPetpoojaOrders worker drains it) instead of being awaited inside the
     // 5-second webhook ack budget — so no ticket id exists yet.
