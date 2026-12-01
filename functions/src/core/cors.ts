@@ -9,6 +9,11 @@
 /** Native shells (Capacitor) and the deployed web origins the apps use. */
 export const APP_ALLOWED_ORIGINS: readonly string[] = [
   "https://burgonomics.com",
+  // The customer app treats www as a first-class origin: the Android manifest
+  // verifies `www.burgonomics.com` and the iOS universal-link entitlement adds
+  // `applinks:www.burgonomics.com`. Without this entry a web/universal-link
+  // session on the www host fails CORS against the API.
+  "https://www.burgonomics.com",
   "https://partner.burgonomics.com",
   "https://burgonomics.netlify.app",
   "capacitor://localhost",

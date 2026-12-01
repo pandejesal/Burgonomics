@@ -27,16 +27,19 @@ export {
 export const DEFAULT_PACKAGING_FEE = 15;
 
 /**
- * Per-branch cash-on-delivery switch (owner decision 2026-11-20: COD is in the
- * launch scope). Cash is the one payment lane with no gateway receipt, so the
- * branch — not the customer app — decides whether it is offered and up to what
- * order value. Read from `branches/{id}.cashOnDelivery`.
+ * Per-branch cash-on-delivery switch. Cash is the one payment lane with no
+ * gateway receipt, so the branch — not the customer app — decides whether it is
+ * offered and up to what order value. Read from
+ * `branches/{id}.cashOnDelivery`.
  *
- * Defaults are deliberately explicit: COD ON (it is in launch scope) with a
- * documented per-order ceiling, so a branch that never configures the field
- * cannot accept an unbounded cash order.
+ * FAIL-CLOSED default (launch hardening): a branch that has never configured
+ * `cashOnDelivery` does NOT accept cash. The customer client already defaults
+ * the cash lane OFF, and the server must not be the looser of the two: an
+ * unconfigured branch refuses cash until an operator explicitly turns it on.
+ * The ceiling stays documented so an explicitly enabled branch still has a
+ * per-order cap.
  */
-export const DEFAULT_COD_ENABLED = true;
+export const DEFAULT_COD_ENABLED = false;
 /** ₹5,000 per order — the documented default ceiling for a cash order. */
 export const DEFAULT_COD_MAX_ORDER_VALUE_PAISE = 500_000;
 
@@ -94,7 +97,7 @@ export function defaultCashOnDeliveryConfig(): CashOnDeliveryConfig {
 
 /**
  * Validates the branch's `cashOnDelivery` block. Pure and total:
- *   absent/null   → documented defaults (COD on, default ceiling)
+ *   absent/null   → documented defaults (COD OFF, default ceiling)
  *   {enabled}     → must be a boolean, else REFUSE
  *   {maxOrderValuePaise} → a positive safe integer, or `null` for no ceiling;
  *                    anything else REFUSES (a bad ceiling is never "unlimited")
@@ -162,12 +165,17 @@ export function assertCashOnDeliveryAllowed(
   totalPaise: number,
   orderType?: string
 ): void {
-  // Launch policy (owner 2026-11-26): a PAYABLE delivery is online-only. This
-  // check precedes every legacy courier flag, so a "ready" branch snapshot can
-  // no longer authorise a cash delivery. Counter cash is unaffected, and a
-  // server-verified zero due (zeroDueOnly skips this guard entirely) still
-  // collects nothing.
-  if (orderType === "delivery" && typeof totalPaise === "number" && totalPaise > 0) {
+  // Launch policy (owner 2026-11-26): a delivery is online-only. This check
+  // precedes every legacy courier flag, so a "ready" branch snapshot can no
+  // longer authorise a cash delivery. Counter cash is unaffected.
+  //
+  // Fail closed on the AMOUNT too: the old test only refused a positive number,
+  // so a delivery with an undefined/NaN total skipped the guard and could be
+  // authorised as cash. The only delivery allowed past is the server-verified
+  // zero-due lane, and its caller (`createCashOrder`) bypasses this guard
+  // entirely via `zeroDueOnly`. Therefore ANY delivery that reaches this
+  // function is refused — including a 0 or non-finite total.
+  if (orderType === "delivery") {
     const err: any = new Error(COURIER_COD_DISABLED_MESSAGE);
     err.statusCode = 409;
     err.code = "COURIER_COD_DISABLED";
@@ -274,7 +282,8 @@ export async function resolveBranchPricingConfig(
       monthlyFeePaise: DEFAULT_MONTHLY_FEE_RUPEES * 100,
     };
 
-    // COD switch + cap. Absent → the documented defaults (COD on, ₹5,000 cap).
+    // COD switch + cap. Absent → the documented defaults (COD OFF, ₹5,000 cap):
+    // an unconfigured branch must refuse cash, matching the customer client.
     // Present but malformed → REFUSE (throw, caught below as
     // BRANCH_CONFIG_UNREADABLE): a typo in a money ceiling must never be read
     // as "unlimited", and a non-boolean switch must never be guessed at.

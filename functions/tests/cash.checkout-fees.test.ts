@@ -39,11 +39,15 @@ beforeEach(() => {
 });
 
 describe("checkout fees carry the branch's cash-on-delivery config", () => {
-  it("defaults to COD on with the documented ceiling when the branch is silent", async () => {
+  it("fails closed to COD off when the branch is silent", async () => {
     await expect(ask()).resolves.toMatchObject({
       serviceable: true,
       packagingFee: 15,
-      cashOnDelivery: { enabled: true, maxOrderValuePaise: 500000 },
+      cashOnDelivery: {
+        enabled: false,
+        maxOrderValuePaise: 500000,
+        reason: expect.stringMatching(/not available at this outlet/i),
+      },
     });
   });
 

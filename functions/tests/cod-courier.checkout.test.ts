@@ -13,11 +13,23 @@ describe("checkout advertises the server's courier-COD decision", () => {
     );
     expect(cashOnDelivery.enabled).toBe(false);
     expect(cashOnDelivery.maxOrderValuePaise).toBe(500_000);
-    expect(cashOnDelivery.reason).toMatch(/paid online/i);
+    // An unconfigured branch is fail-closed, so the branch reason wins.
+    expect(cashOnDelivery.reason).toMatch(/not available at this outlet/i);
   });
 
-  it("leaves takeaway cash enabled with no reason", () => {
-    expect(effectiveCashOnDeliveryForCheckout(defaultCashOnDeliveryConfig(), "takeaway")).toEqual({
+  it("refuses takeaway cash for a branch that never configured COD", () => {
+    for (const config of [undefined, defaultCashOnDeliveryConfig()]) {
+      expect(effectiveCashOnDeliveryForCheckout(config, "takeaway")).toEqual({
+        enabled: false,
+        maxOrderValuePaise: 500_000,
+        reason: expect.stringMatching(/not available at this outlet/i),
+      });
+    }
+  });
+
+  it("leaves takeaway cash enabled with no reason when the branch opts in", () => {
+    const enabled = { ...defaultCashOnDeliveryConfig(), enabled: true };
+    expect(effectiveCashOnDeliveryForCheckout(enabled, "takeaway")).toEqual({
       enabled: true,
       maxOrderValuePaise: 500_000,
     });
@@ -26,6 +38,7 @@ describe("checkout advertises the server's courier-COD decision", () => {
   it("never advertises delivery cash even with an explicitly ready courier", () => {
     const config = {
       ...defaultCashOnDeliveryConfig(),
+      enabled: true,
       courierCod: { enabled: true, providers: { borzo: true, shadowfax: false } },
     };
     expect(effectiveCashOnDeliveryForCheckout(config, "delivery")).toEqual({

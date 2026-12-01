@@ -20,6 +20,7 @@ describe("CORS origin policy (OPS-01)", () => {
     "https://burgonomics-partner-prod.firebaseapp.com",
     "capacitor://localhost",
     "https://burgonomics.com",
+    "https://www.burgonomics.com",
     "https://partner.burgonomics.com",
     "https://burgonomics.netlify.app",
   ])("allows %s", (origin) => {
@@ -48,6 +49,9 @@ describe("CORS origin policy (OPS-01)", () => {
     expect(APP_ALLOWED_ORIGINS).toEqual(
       expect.arrayContaining([
         "https://burgonomics.com",
+        // The customer app's Android manifest verifies www, so the API must
+        // accept it as a first-class origin (exact host, never a wildcard).
+        "https://www.burgonomics.com",
         "https://partner.burgonomics.com",
         "https://burgonomics.netlify.app",
         "capacitor://localhost",
@@ -56,6 +60,8 @@ describe("CORS origin policy (OPS-01)", () => {
     expect(APP_ALLOWED_ORIGINS).not.toContain("*");
     expect(APP_ALLOWED_ORIGINS.some((o) => o.startsWith("http://"))).toBe(false);
     expect(isCorsOriginAllowed("http://localhost", prod)).toBe(false);
+    // Adding www must not become suffix matching: look-alikes stay refused.
+    expect(isCorsOriginAllowed("https://www.burgonomics.com.evil.example", prod)).toBe(false);
   });
 
   it("keeps plain-http dev origins out of production and available elsewhere", () => {

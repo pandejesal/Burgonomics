@@ -170,11 +170,30 @@ describe("POST /checkout/fees (R5)", () => {
       serviceable: true,
       packagingFee: 15,
       deliveryFee: 0,
-      // Owner decision 2026-11-20: the same response now carries the branch's
-      // cash-on-delivery switch + ceiling (default: on, ₹5,000 per order).
-      cashOnDelivery: { enabled: true, maxOrderValuePaise: 500000 },
+      // Fail-closed launch default: a branch that never configured COD does not
+      // offer cash, so the checkout screen cannot advertise a lane the create
+      // route would refuse.
+      cashOnDelivery: {
+        enabled: false,
+        maxOrderValuePaise: 500000,
+        reason: "Cash on delivery is not available at this outlet. Please pay online.",
+      },
     });
     expect(quoteDocs()).toHaveLength(0);
+  });
+
+  it("offers takeaway cash for an explicitly enabled branch", async () => {
+    savedDocs["branches/branch_demo"].cashOnDelivery = {
+      enabled: true,
+      maxOrderValuePaise: 500000,
+    };
+    clearBranchPricingCache();
+    const res = await resolveCheckoutFees({
+      storeId: "demo",
+      orderType: "takeaway",
+      customerId: "uid_1",
+    });
+    expect(res.cashOnDelivery).toEqual({ enabled: true, maxOrderValuePaise: 500000 });
   });
 
   it("charges no packaging for dine-in", async () => {

@@ -33,7 +33,7 @@ describe("courier COD readiness (off until the owner confirms)", () => {
     expect(courierCodReady(readiness, "borzo")).toBe(false);
     expect(courierCodReady(readiness, "shadowfax")).toBe(false);
 
-    const config = { ...defaultCashOnDeliveryConfig(), courierCod: readiness };
+    const config = { ...defaultCashOnDeliveryConfig(), enabled: true, courierCod: readiness };
     expect(() => assertCashOnDeliveryAllowed(config, 12345, "takeaway")).not.toThrow();
     expect(() => assertCashOnDeliveryAllowed(config, 12345, "dinein")).not.toThrow();
     expect(() => assertCashOnDeliveryAllowed(config, 12345, "delivery")).toThrowError(
@@ -61,10 +61,23 @@ describe("courier COD readiness (off until the owner confirms)", () => {
       expect.objectContaining({ provider: "shadowfax", kind: "not_serviced" })
     );
 
-    const config = { ...defaultCashOnDeliveryConfig(), courierCod: readiness };
+    const config = { ...defaultCashOnDeliveryConfig(), enabled: true, courierCod: readiness };
     expect(() => assertCashOnDeliveryAllowed(config, 12345, "delivery")).toThrowError(
       expect.objectContaining({ code: "COURIER_COD_DISABLED", statusCode: 409 })
     );
+  });
+
+  it("refuses a delivery for every total inside the guard — including undefined, NaN and 0", () => {
+    // The guard only ever sees non-zero-due calls: `createCashOrder` bypasses it
+    // for the server-verified `zeroDueOnly` lane. So a delivery that reaches it
+    // must be refused regardless of the amount, or an undefined/NaN total would
+    // skip the check and be authorised as cash.
+    const enabled = { ...defaultCashOnDeliveryConfig(), enabled: true };
+    for (const total of [undefined, Number.NaN, Number.POSITIVE_INFINITY, 0, 12345]) {
+      expect(() =>
+        assertCashOnDeliveryAllowed(enabled, total as number, "delivery")
+      ).toThrowError(expect.objectContaining({ code: "COURIER_COD_DISABLED", statusCode: 409 }));
+    }
   });
 
   it("refuses a payable cash booking even when the order snapshot and branch both say ready", async () => {
@@ -139,6 +152,41 @@ describe("courier COD readiness (off until the owner confirms)", () => {
       code: "COD_CASH_DUE_MISSING",
       statusCode: 409,
     });
+  });
+});
+
+describe("unconfigured branch COD is fail-closed", () => {
+  it("defaults an unconfigured branch to cash DISABLED", () => {
+    expect(defaultCashOnDeliveryConfig()).toMatchObject({
+      enabled: false,
+      maxOrderValuePaise: 500_000,
+    });
+    expect(resolveCashOnDeliveryConfig(undefined, "branch_a").enabled).toBe(false);
+    expect(resolveCashOnDeliveryConfig(null, "branch_a").enabled).toBe(false);
+    // An empty block is the same as absent: `enabledRaw === undefined`.
+    expect(resolveCashOnDeliveryConfig({}, "branch_a").enabled).toBe(false);
+    expect(
+      resolveCashOnDeliveryConfig({ maxOrderValuePaise: 25000 }, "branch_a")
+    ).toMatchObject({ enabled: false, maxOrderValuePaise: 25000 });
+  });
+
+  it("refuses takeaway cash with COD_UNAVAILABLE when the config is missing", () => {
+    for (const config of [undefined, defaultCashOnDeliveryConfig()]) {
+      expect(() => assertCashOnDeliveryAllowed(config, 12345, "takeaway")).toThrowError(
+        expect.objectContaining({ code: "COD_UNAVAILABLE", statusCode: 409 })
+      );
+    }
+  });
+
+  it("still allows an explicitly enabled branch", () => {
+    const enabled = resolveCashOnDeliveryConfig({ enabled: true }, "branch_a");
+    expect(enabled.enabled).toBe(true);
+    expect(() => assertCashOnDeliveryAllowed(enabled, 12345, "takeaway")).not.toThrow();
+    expect(() => assertCashOnDeliveryAllowed(enabled, 12345, "dinein")).not.toThrow();
+    // The documented ceiling still applies to the enabled branch.
+    expect(() => assertCashOnDeliveryAllowed(enabled, 600_000, "takeaway")).toThrowError(
+      expect.objectContaining({ code: "COD_LIMIT_EXCEEDED", statusCode: 409 })
+    );
   });
 });
 
