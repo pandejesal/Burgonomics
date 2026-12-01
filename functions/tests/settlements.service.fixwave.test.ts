@@ -122,10 +122,13 @@ vi.mock("firebase-admin", () => {
 });
 
 import {
+  DEFAULT_SETTLEMENT_SCAN_LIMITS,
   SETTLEMENT_PAYMENTS,
   generateSettlementStatement,
   markSettlementPaid,
+  resolveSettlementScanLimits,
   SettlementError,
+  type SettlementScanLimits,
 } from "../src/modules/settlements/settlementService";
 import { settlementMonthBounds } from "../src/modules/settlements/settlementMath";
 
@@ -416,8 +419,8 @@ describe("cycle 9c unresolved capture month scope", () => {
 });
 
 
-describe("cycle 9c-r2 unresolved scan fails closed", () => {
-  it("2000 later-month rows cannot hide an in-month unresolved capture", async () => {
+describe("cycle 9c-r2 unresolved scan pages instead of hiding rows behind a cap", () => {
+  it("2,000 later-month rows can neither hide nor fake an in-month unresolved capture", async () => {
     for (let i = 0; i < 2000; i += 1) {
       savedDocs[`orders/unres_nov_${String(i).padStart(4, "0")}`] = {
         id: `unres_nov_${i}`, branchId: BRANCH, paymentChannel: "razorpay",
@@ -434,7 +437,111 @@ describe("cycle 9c-r2 unresolved scan fails closed", () => {
       branchId: BRANCH, monthKey: "2026-10", caller: OWNER, source: "on_demand",
       now: Date.UTC(2026, 10, 2),
     });
+    // The old single 2,000-row read could only reach the 2,000 later-month rows,
+    // so October was blocked by a TRUNCATION flag rather than by the row that
+    // actually matters. The keyset scan reaches row 2,001: the count is exact.
+    expect(oct!.unresolvedCaptures).toBe(1);
+    expect(oct!.unresolvedTruncated).toBe(false);
+    expect(oct!.ordersTruncated).toBe(false);
     expect(oct!.complete).toBe(false);
-    expect(oct!.notes.join(" ")).toMatch(/truncat|incomplete/i);
+    expect(oct!.notes.join(" ")).toMatch(/capture/i);
+  });
+});
+
+describe("scan bounds are config, and a completed scan is payable", () => {
+  const generateNovember = (scanLimits?: Partial<SettlementScanLimits>) =>
+    generateSettlementStatement({
+      branchId: BRANCH, monthKey: "2026-11", caller: OWNER, source: "on_demand",
+      now: DEC_END,
+      ...(scanLimits ? { scanLimits } : {}),
+    });
+  const pay = (statementId: string) =>
+    markSettlementPaid({
+      statementId, reference: "RECOVERY-UTR", paidOn: "2026-12-03",
+      caller: OWNER, now: DEC_END,
+    });
+
+  function seedLaterMonthUnresolved(count: number) {
+    for (let i = 0; i < count; i += 1) {
+      const id = `unres_dec_${String(i).padStart(4, "0")}`;
+      savedDocs[`orders/${id}`] = {
+        id, branchId: BRANCH, paymentChannel: "razorpay",
+        payment: { capturedAmountPaise: 10000 }, settlementCaptureUnresolved: true,
+        createdAt: new Date(Date.UTC(2026, 11, 10)).toISOString(),
+      };
+    }
+  }
+
+  it("a 2,500-row unresolved backlog from LATER months no longer blocks November for ever", async () => {
+    seedOnline("nov_sale", NOV.startMs + 5000, { payment: { capturedAmountPaise: 210000 } });
+    seedLaterMonthUnresolved(2500);
+
+    const statement = (await generateNovember())!;
+    // Not one of those rows can belong to November (no numeric month key), so
+    // November must be complete — the old 2,000 cap wrote "incomplete" here and
+    // refused payment with no rescan that could ever clear it.
+    expect(statement.unresolvedCaptures).toBe(0);
+    expect(statement.unresolvedTruncated).toBe(false);
+    expect(statement.ordersTruncated).toBe(false);
+    expect(statement.complete).toBe(true);
+
+    const paid = await pay(statement.id);
+    expect(paid.reused).toBe(false);
+    expect(paid.statement.paidStatus).toBe("paid");
+  });
+
+  it("an explicitly too-small bound keeps complete=false and still refuses payment", async () => {
+    seedOnline("nov_sale", NOV.startMs + 5000, { payment: { capturedAmountPaise: 210000 } });
+    seedLaterMonthUnresolved(2500);
+
+    const capped = (await generateNovember({ pageSize: 500, maxUnresolvedPages: 1 }))!;
+    expect(capped.unresolvedTruncated).toBe(true);
+    expect(capped.complete).toBe(false);
+    expect(capped.notes.join(" ")).toMatch(/cap/i);
+    await expect(pay(capped.id)).rejects.toMatchObject({ code: "SETTLEMENT_INCOMPLETE" });
+  });
+
+  it("a month past the order cap is recoverable by raising the bound, not stuck", async () => {
+    for (let i = 0; i < 4100; i += 1) {
+      seedOnline(`cap_${String(i).padStart(4, "0")}`, NOV.startMs + 1000 + i, {
+        payment: { capturedAmountPaise: 100 },
+      });
+    }
+
+    // Default bound: 4,000 rows of payable totals is a real accounting ceiling,
+    // so the statement must stay a floor (fail closed) rather than guess.
+    const floor = (await generateNovember())!;
+    expect(floor.ordersTruncated).toBe(true);
+    expect(floor.complete).toBe(false);
+    await expect(pay(floor.id)).rejects.toMatchObject({ code: "SETTLEMENT_INCOMPLETE" });
+
+    // The documented recovery: regenerate the same month with a bound that
+    // covers it. Only then are all 4,100 orders counted and payable.
+    const full = (await generateNovember({ maxOrderPages: 16 }))!;
+    expect(full.version).toBe(2);
+    expect(full.ordersTruncated).toBe(false);
+    expect(full.unresolvedTruncated).toBe(false);
+    expect(full.onlineOrders).toBe(4100);
+    expect(full.complete).toBe(true);
+    await expect(pay(full.id)).resolves.toMatchObject({ reused: false });
+  }, 60_000);
+
+  it("resolves the bound from defaults, env and a caller override in that order", async () => {
+    expect(resolveSettlementScanLimits()).toEqual(DEFAULT_SETTLEMENT_SCAN_LIMITS);
+
+    vi.stubEnv("SETTLEMENT_SCAN_MAX_UNRESOLVED_PAGES", "64");
+    vi.stubEnv("SETTLEMENT_SCAN_PAGE_SIZE", "not-a-number");
+    try {
+      const fromEnv = resolveSettlementScanLimits();
+      expect(fromEnv.maxUnresolvedPages).toBe(64);
+      // A junk value falls back to the documented default, never to 0 pages.
+      expect(fromEnv.pageSize).toBe(DEFAULT_SETTLEMENT_SCAN_LIMITS.pageSize);
+
+      expect(resolveSettlementScanLimits({ maxUnresolvedPages: 3 }).maxUnresolvedPages).toBe(3);
+      // Invalid overrides are ignored rather than shrinking the scan to nothing.
+      expect(resolveSettlementScanLimits({ maxUnresolvedPages: 0 }).maxUnresolvedPages).toBe(64);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });

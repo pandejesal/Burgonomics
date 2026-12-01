@@ -43,9 +43,111 @@ export const SETTLEMENT_AUDIT = "admin_audit_logs";
 export const SETTLEMENT_PAYMENTS = "settlement_payments";
 export const CAPTURE_REGENERATION = "settlement_capture_regeneration";
 
-/** Orders per page, and pages per statement, before the scan is declared partial. */
-const SETTLEMENT_PAGE_SIZE = 500;
-const SETTLEMENT_MAX_PAGES = 8;
+/**
+ * Scan limits are CONFIG, never a buried query literal (2026-12-02). A branch
+ * month that legitimately exceeded a hard-coded cap used to be stuck for ever:
+ * the statement said `complete: false`, `markSettlementPaid` answered 409, and
+ * no rescan could change the outcome. Both scans now page by keyset; these
+ * bounds only decide when a scan is declared PARTIAL, and any of them can be
+ * raised by env (deployment) or by the caller (one known-large branch) without a
+ * code change.
+ */
+export interface SettlementScanLimits {
+  /** Rows requested per page, both scans. */
+  pageSize: number;
+  /** Month-order scan bound: pageSize × maxOrderPages rows of payable totals. */
+  maxOrderPages: number;
+  /**
+   * Unresolved-capture scan bound. That scan only COUNTS blockers, so a missing
+   * in-month row cannot hide and the bound can be far larger than the order
+   * scan's: it stops a runaway read, it does not limit a real branch.
+   */
+  maxUnresolvedPages: number;
+}
+
+export const DEFAULT_SETTLEMENT_SCAN_LIMITS: Readonly<SettlementScanLimits> = Object.freeze({
+  pageSize: 500,
+  maxOrderPages: 8, // 4,000 orders per branch/month
+  maxUnresolvedPages: 40, // 20,000 unresolved captures per branch
+});
+
+/** A positive safe integer from an env string, else the documented default. */
+function positiveIntFromEnv(raw: string | undefined, fallback: number): number {
+  const value = Number(raw ?? "");
+  return Number.isSafeInteger(value) && value > 0 ? value : fallback;
+}
+
+/**
+ * The limits in force: defaults, then env, then the caller's explicit override.
+ * Invalid values are ignored (never coerced to 0, which would read nothing and
+ * silently report an empty month).
+ */
+export function resolveSettlementScanLimits(
+  override?: Partial<SettlementScanLimits> | null
+): SettlementScanLimits {
+  const resolved: SettlementScanLimits = {
+    pageSize: positiveIntFromEnv(
+      process.env.SETTLEMENT_SCAN_PAGE_SIZE,
+      DEFAULT_SETTLEMENT_SCAN_LIMITS.pageSize
+    ),
+    maxOrderPages: positiveIntFromEnv(
+      process.env.SETTLEMENT_SCAN_MAX_ORDER_PAGES,
+      DEFAULT_SETTLEMENT_SCAN_LIMITS.maxOrderPages
+    ),
+    maxUnresolvedPages: positiveIntFromEnv(
+      process.env.SETTLEMENT_SCAN_MAX_UNRESOLVED_PAGES,
+      DEFAULT_SETTLEMENT_SCAN_LIMITS.maxUnresolvedPages
+    ),
+  };
+  for (const key of ["pageSize", "maxOrderPages", "maxUnresolvedPages"] as const) {
+    const value = override?.[key];
+    if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) {
+      resolved[key] = value;
+    }
+  }
+  return resolved;
+}
+
+/**
+ * `orderBy(documentId())`, or null when the datastore exposes no FieldPath (the
+ * hermetic test shims). Firestore's default order for an equality-only query is
+ * already document id, so the keyset cursor stays correct either way.
+ */
+function documentIdOrderValue(): any | null {
+  const fieldPath: any = (admin as any)?.firestore?.FieldPath;
+  return typeof fieldPath?.documentId === "function" ? fieldPath.documentId() : null;
+}
+
+/**
+ * Walks ONE equality-filtered query in keyset order and hands each document to
+ * `onPage` exactly once, resuming after the last document of the previous page.
+ *
+ * `pageSize + 1` documents are requested: an over-sized page proves more rows
+ * exist beyond it, so the scan can be declared partial without a second read.
+ * The probe row is NOT handed to `onPage` — it opens the next page — so the
+ * caller never counts the same row twice.
+ *
+ * `exhausted: false` means the page bound was reached with rows still unread:
+ * the caller must treat its result as a floor, never as the whole set.
+ */
+async function forEachSettlementPage(
+  buildQuery: (limit: number) => any,
+  pageSize: number,
+  maxPages: number,
+  onPage: (docs: any[]) => void
+): Promise<boolean> {
+  let cursor: any = null;
+  for (let page = 0; page < maxPages; page += 1) {
+    let query: any = buildQuery(pageSize + 1);
+    if (cursor && typeof query?.startAfter === "function") query = query.startAfter(cursor);
+    const snapshot: any = await query.get();
+    const docs: any[] = Array.isArray(snapshot?.docs) ? snapshot.docs : [];
+    onPage(docs.length > pageSize ? docs.slice(0, pageSize) : docs);
+    if (docs.length <= pageSize) return true;
+    cursor = docs[pageSize - 1];
+  }
+  return false;
+}
 
 /** Roles that may see every branch and change the paid state. */
 const BRAND_ROLES = new Set(["brand_owner", "developer"]);
@@ -136,50 +238,50 @@ function millisOf(value: unknown, fallback: number): number {
  * (branchId, settlementEffectiveAtMs).
  */
 const SETTLEMENT_TIME_FIELD = SETTLEMENT_EFFECTIVE_AT_FIELD;
-const SETTLEMENT_ORDER_CAP = SETTLEMENT_PAGE_SIZE * SETTLEMENT_MAX_PAGES;
 
 /**
- * Pages the single canonical field, de-duplicates by doc id, filters to the
- * month, and probes for the 4,001st UNIQUE ELIGIBLE row. Later-month orders are
- * excluded by the query itself and cannot consume the cap.
+ * Pages the single canonical field in keyset order, de-duplicates by doc id,
+ * filters to the month, and declares the scan partial when the configured page
+ * bound is reached with rows still unread. Later-month orders are excluded by
+ * the query itself and cannot consume the cap.
  */
 async function readBranchMonthOrders(
   branchId: string,
-  month: SettlementMonthBounds
+  month: SettlementMonthBounds,
+  limits: SettlementScanLimits
 ): Promise<{ orders: any[]; truncated: boolean }> {
-  const col = db.collection("orders");
-  const start = month.startMs;
-  const end = month.endMs;
   const byId = new Map<string, any>();
-  let cursor: any = null;
+  const orderCap = limits.pageSize * limits.maxOrderPages;
 
-  for (let page = 0; page < SETTLEMENT_MAX_PAGES; page += 1) {
-    // +1 is the probe for an eligible row beyond the 4,000-row cap.
-    let q: any = col
-      .where("branchId", "==", branchId)
-      .where(SETTLEMENT_TIME_FIELD, ">=", start)
-      .where(SETTLEMENT_TIME_FIELD, "<", end)
-      .orderBy(SETTLEMENT_TIME_FIELD, "asc")
-      .limit(SETTLEMENT_PAGE_SIZE + 1);
-    if (cursor) q = q.startAfter(cursor);
-    const snap = await q.get();
-    const docs = snap?.docs ?? [];
-    for (const doc of docs) {
-      if (!byId.has(doc.id)) {
-        byId.set(doc.id, { id: doc.id, ...(typeof doc.data === "function" ? doc.data() : {}) });
+  const exhausted = await forEachSettlementPage(
+    (limit) =>
+      db
+        .collection("orders")
+        .where("branchId", "==", branchId)
+        .where(SETTLEMENT_TIME_FIELD, ">=", month.startMs)
+        .where(SETTLEMENT_TIME_FIELD, "<", month.endMs)
+        .orderBy(SETTLEMENT_TIME_FIELD, "asc")
+        .limit(limit),
+    limits.pageSize,
+    limits.maxOrderPages,
+    (docs) => {
+      for (const doc of docs) {
+        if (!byId.has(doc.id)) {
+          byId.set(doc.id, { id: doc.id, ...(typeof doc.data === "function" ? doc.data() : {}) });
+        }
       }
     }
-    if (docs.length <= SETTLEMENT_PAGE_SIZE) break;
-    cursor = docs[SETTLEMENT_PAGE_SIZE - 1];
-  }
+  );
 
   const eligible = [...byId.values()].filter((order) => {
     const at = settlementEffectiveAtMsOf(order);
     return Number.isFinite(at) && at >= month.startMs && at < month.endMs;
   });
   return {
-    orders: eligible.slice(0, SETTLEMENT_ORDER_CAP),
-    truncated: eligible.length > SETTLEMENT_ORDER_CAP,
+    orders: eligible.slice(0, orderCap),
+    // Either the page bound was reached with more rows waiting, or the eligible
+    // rows themselves overflow the cap. Both mean "a floor, not the month".
+    truncated: !exhausted || eligible.length > orderCap,
   };
 }
 
@@ -188,30 +290,51 @@ async function readBranchMonthOrders(
  * cannot see them. Count them separately and inject the count into the statement:
  * the statement is never complete (and never payable) while one exists. We never
  * guess a month for these rows.
+ *
+ * The count is paged by document id, exactly like the month scan. A single
+ * non-paged read capped at 2,000 made EVERY month of a branch with 2,000
+ * unresolved rows permanently incomplete — including months those rows could not
+ * belong to — with no rescan that could ever clear it. A full keyset scan means
+ * the count is exact, and only a genuinely unbounded backlog is a floor.
  */
-async function readUnresolvedCaptureCount(branchId: string, month: SettlementMonthBounds): Promise<{ count: number; truncated: boolean }> {
-  const snap: any = await db
-    .collection("orders")
-    .where("branchId", "==", branchId)
-    .where("settlementCaptureUnresolved", "==", true)
-    .limit(2000)
-    .get();
+async function readUnresolvedCaptureCount(
+  branchId: string,
+  month: SettlementMonthBounds,
+  limits: SettlementScanLimits
+): Promise<{ count: number; truncated: boolean }> {
   let count = 0;
-  for (const doc of snap?.docs ?? []) {
-    const d: any = typeof doc.data === "function" ? doc.data() : null;
-    let created = millisOf(d?.createdAt, NaN);
-    if (!Number.isFinite(created) && typeof d?.createdAt === "string") {
-      created = Date.parse(d.createdAt);
+  const documentId = documentIdOrderValue();
+
+  const exhausted = await forEachSettlementPage(
+    (limit) => {
+      const query: any = db
+        .collection("orders")
+        .where("branchId", "==", branchId)
+        .where("settlementCaptureUnresolved", "==", true);
+      // Keyset order is document id; without an explicit sort a datastore may
+      // pick any, and a cursor into a different order skips rows silently.
+      return (documentId ? query.orderBy(documentId) : query).limit(limit);
+    },
+    limits.pageSize,
+    limits.maxUnresolvedPages,
+    (docs) => {
+      for (const doc of docs) {
+        const d: any = typeof doc.data === "function" ? doc.data() : null;
+        let created = millisOf(d?.createdAt, NaN);
+        if (!Number.isFinite(created) && typeof d?.createdAt === "string") {
+          created = Date.parse(d.createdAt);
+        }
+        if (!Number.isFinite(created) && typeof d?.placedAt === "string") {
+          created = Date.parse(d.placedAt);
+        }
+        // Creation month on or before the statement month. Unknown creation is
+        // counted conservatively; no month is ever guessed for the capture itself.
+        if (!Number.isFinite(created) || created <= 0 || created < month.endMs) count += 1;
+      }
     }
-    if (!Number.isFinite(created) && typeof d?.placedAt === "string") {
-      created = Date.parse(d.placedAt);
-    }
-    // Creation month on or before the statement month. Unknown creation is
-    // counted conservatively; no month is ever guessed for the capture itself.
-    if (!Number.isFinite(created) || created <= 0 || created < month.endMs) count += 1;
-  }
-  // Fail closed: 2,000 rows from later months must not hide an in-month row.
-  return { count, truncated: (snap?.docs ?? []).length >= 2000 };
+  );
+
+  return { count, truncated: !exhausted };
 }
 
 /** M6: the branch/month ledger, shared by every statement version. */
@@ -273,6 +396,12 @@ export interface GenerateSettlementInput {
    * owner/brand request always gets its statement, even a zero one.
    */
   omitWhenEmpty?: boolean;
+  /**
+   * Scan bounds for this run. Defaults come from `DEFAULT_SETTLEMENT_SCAN_LIMITS`
+   * (env-overridable); pass an override to raise them for one known-large branch
+   * — the recovery path for a month whose totals exceeded the default cap.
+   */
+  scanLimits?: Partial<SettlementScanLimits>;
 }
 
 // Serialize all publications for the same branch/month, including retries.
@@ -299,6 +428,7 @@ export async function generateSettlementStatement(
 ): Promise<SettlementStatement | null> {
   const { branchId, monthKey, caller, source } = input;
   const now = typeof input.now === "number" && Number.isFinite(input.now) ? input.now : Date.now();
+  const scanLimits = resolveSettlementScanLimits(input.scanLimits);
   assertBrand(source === "scheduler" ? { uid: "scheduler", role: "brand_owner" } : caller, "generate statements");
 
   if (!branchId) {
@@ -333,9 +463,9 @@ export async function generateSettlementStatement(
   }
   const branchData = (branchSnap.data() || {}) as any;
 
-  const { orders, truncated } = await readBranchMonthOrders(branchId, month);
+  const { orders, truncated } = await readBranchMonthOrders(branchId, month, scanLimits);
   const summary = summarizeSettlementOrders(orders, { branchId, ...month }, { truncated });
-  const unresolved = await readUnresolvedCaptureCount(branchId, month);
+  const unresolved = await readUnresolvedCaptureCount(branchId, month, scanLimits);
   summary.captureUnresolved = unresolved.count;
   summary.unresolvedTruncated = unresolved.truncated;
 
@@ -672,7 +802,7 @@ export async function markSettlementPaid(
       if (current.ordersTruncated === true || current.complete === false) {
         throw new SettlementError(
           "SETTLEMENT_INCOMPLETE",
-          `Settlement ${input.statementId} has an incomplete order scan; regenerate after raising the scan cap before marking it paid`,
+          `Settlement ${input.statementId} has an incomplete scan (order totals or unresolved captures); regenerate with a higher scan bound before marking it paid`,
           409
         );
       }

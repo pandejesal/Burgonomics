@@ -734,6 +734,12 @@ export interface SettlementStatement {
   feeNote: string;
   assumptionsVersion: string;
   ordersTruncated: boolean;
+  /**
+   * The unresolved-capture scan stopped at its page bound, so `unresolvedCaptures`
+   * is a floor. Also folded into `complete`; kept separate so an operator can see
+   * WHICH scan was partial. Absent on statements written before this field.
+   */
+  unresolvedTruncated: boolean;
   /** Captures with no provider-confirmed time — payment is blocked. */
   unresolvedCaptures: number;
   manuallyResolvedCaptures?: string[];
@@ -813,7 +819,9 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
     notes.push(`${manuallyResolvedCaptures.length} online capture(s) use a manually verified capture time.`);
   }
   if (input.summary.unresolvedTruncated) {
-    notes.push("Unresolved-capture scan hit its cap; the statement is incomplete until it is re-scanned in pages.");
+    notes.push(
+      "Unresolved-capture scan hit its page cap, so the unresolved count is a floor; regenerate with a higher scan bound to complete it."
+    );
   }
   if (input.summary.captureUnresolved > 0) {
     notes.push(`${input.summary.captureUnresolved} online capture(s) have no known gateway time; payment is blocked.`);
@@ -866,6 +874,7 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
     feeNote: SETTLEMENT_FEE_NOTE,
     assumptionsVersion: SETTLEMENT_ASSUMPTIONS_VERSION,
     ordersTruncated: input.summary.truncated,
+    unresolvedTruncated: input.summary.unresolvedTruncated,
     unresolvedCaptures: input.summary.captureUnresolved,
     ...(manuallyResolvedCaptures.length ? { manuallyResolvedCaptures } : {}),
     notes,
