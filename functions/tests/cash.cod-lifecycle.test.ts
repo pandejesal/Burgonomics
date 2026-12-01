@@ -530,6 +530,22 @@ describe("F8 — full Customer-read field parity for server-created cash orders"
 });
 
 describe("per-branch COD switch and ceiling", () => {
+  it("refuses an unconfigured branch — cash is fail-closed by default", async () => {
+    seed({ cashOnDelivery: undefined });
+    expect(h.docs.get("branches/branch_a").cashOnDelivery).toBeUndefined();
+    await expect(createCashOrder(CUSTOMER, baseInput())).rejects.toMatchObject({
+      statusCode: 409,
+      code: "COD_UNAVAILABLE",
+    });
+    expect(h.docs.has(`orders/${ORDER}`)).toBe(false);
+  });
+
+  it("keeps an explicitly enabled branch working", async () => {
+    seed({ cashOnDelivery: { enabled: true, maxOrderValuePaise: 500000 } });
+    const receipt = await createCashOrder(CUSTOMER, baseInput());
+    expect(receipt).toMatchObject({ orderId: ORDER, paymentChannel: "cash", cashDuePaise: 11500 });
+  });
+
   it("refuses when the branch has switched COD off", async () => {
     seed({ cashOnDelivery: { enabled: false } });
     await expect(createCashOrder(CUSTOMER, baseInput())).rejects.toMatchObject({
