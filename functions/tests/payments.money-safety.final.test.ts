@@ -194,17 +194,23 @@ const { mockDb, docs, writeLog, control, snapshots } = vi.hoisted(() => {
       : path.split(".").reduce((o, k) => (o == null ? undefined : o[k]), obj);
 
   const collectionMock = (colName: string) => {
-    const filters: Array<{ field: string; value: any }> = [];
+    const filters: Array<{ field: string; op: string; value: any }> = [];
+    const matches = (record: any, filter: { field: string; op: string; value: any }) => {
+      const actual = getByPath(record, filter.field);
+      return filter.op === "in"
+        ? Array.isArray(filter.value) && filter.value.includes(actual)
+        : actual === filter.value;
+    };
     const q: any = {
-      where: (field: string, _op: string, value: any) => {
-        filters.push({ field, value });
+      where: (field: string, op: string, value: any) => {
+        filters.push({ field, op, value });
         return q;
       },
       limit: () => q,
       get: async () => {
         const found = [...docs.entries()]
           .filter(([p]) => p.startsWith(`${colName}/`))
-          .filter(([, rec]) => filters.every((f) => getByPath(rec.data, f.field) === f.value))
+          .filter(([, rec]) => filters.every((f) => matches(rec.data, f)))
           .map(([p, rec]) => {
             const id = p.slice(colName.length + 1);
             return { id, ref: docRef(colName, id), data: () => JSON.parse(JSON.stringify(rec.data)) };

@@ -1,0 +1,219 @@
+import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
+
+/**
+ * Audit edge 5 (Low): the `awaiting_capture` sweep read ONE fixed 50-document
+ * page and had no cursor — unlike `captureRecovery.ts` and
+ * `expireUnpaidOrders.ts`. With more than 50 parked holds, every order past the
+ * first page was starved for ever (the sweep reported `scanned: 50` as if that
+ * were the whole lane).
+ *
+ * Contract pinned here:
+ *   1. a parked lane larger than one page is fully scanned (keyset cursor);
+ *   2. resolvable holds behind a full page of still-authorized ones ARE reached
+ *      in the same tick — the starvation the single page caused;
+ *   3. the page bound is reported, not silently treated as a drained lane.
+ *
+ * NO NETWORK and no secrets: the gateway is the module's own fetch seam.
+ */
+const h = vi.hoisted(() => {
+  const docs = new Map<string, any>();
+  const control = { snapshots: [] as any[], reset() { docs.clear(); this.snapshots = []; } };
+
+  const clone = (value: any) => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)));
+  const apply = (path: string, data: any, merge?: boolean) => {
+    docs.set(path, clone(merge ? { ...(docs.get(path) ?? {}), ...data } : data));
+  };
+
+  const ref = (collection: string, id: string) => {
+    const path = `${collection}/${id}`;
+    const self: any = {
+      id,
+      path,
+      get: async () => ({ exists: docs.has(path), id, ref: self, data: () => clone(docs.get(path)) }),
+      set: async (data: any, options?: { merge?: boolean }) => apply(path, data, options?.merge),
+      update: async (data: any) => apply(path, data, true),
+    };
+    return self;
+  };
+
+  const queryBuilder = (collection: string, filter: { field: string; value: any }) => {
+    const state = { after: "", max: Infinity };
+    const rows = () => {
+      let list = [...docs.entries()]
+        .filter(([path]) => path.startsWith(`${collection}/`))
+        .map(([path, data]) => ({ id: path.slice(collection.length + 1), data }))
+        .filter(({ data }) => {
+          const nested = filter.field.split(".").reduce((acc: any, key) => acc?.[key], data);
+          return Array.isArray(filter.value) ? filter.value.includes(nested) : nested === filter.value;
+        });
+      list.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+      return state.after ? list.filter(({ id }) => id > state.after) : list;
+    };
+    const builder: any = {
+      orderBy: () => builder,
+      startAfter: (cursor: any) => {
+        state.after = typeof cursor === "string" ? cursor : String(cursor?.id ?? "");
+        return builder;
+      },
+      limit: (n: number) => {
+        state.max = n;
+        return builder;
+      },
+      get: async () => {
+        const found = rows().slice(0, state.max === Infinity ? undefined : state.max);
+        return {
+          empty: found.length === 0,
+          docs: found.map((row) => ({ id: row.id, ref: ref(collection, row.id), data: () => clone(row.data) })),
+        };
+      },
+    };
+    return builder;
+  };
+
+  const db: any = {
+    collection: (name: string) => ({
+      doc: (id: string) => ref(name, id),
+      where: (field: string, _op: string, value: any) => queryBuilder(name, { field, value }),
+      orderBy: () => queryBuilder(name, { field: "", value: undefined }),
+    }),
+    runTransaction: async (callback: (tx: any) => Promise<any>) => {
+      const pending: Array<() => void> = [];
+      const result = await callback({
+        get: async (reference: any) => reference.get(),
+        set: (reference: any, data: any, options?: { merge?: boolean }) =>
+          pending.push(() => apply(reference.path, data, options?.merge)),
+        update: (reference: any, data: any) => pending.push(() => apply(reference.path, data, true)),
+      });
+      for (const write of pending) write();
+      return result;
+    },
+  };
+
+  return { docs, control, db };
+});
+
+vi.mock("../src/core/firebase", () => ({ db: h.db }));
+vi.mock("firebase-admin", () => {
+  const firestore: any = vi.fn(() => h.db);
+  firestore.FieldPath = { documentId: () => "__name__" };
+  firestore.FieldValue = {
+    serverTimestamp: () => "SERVER_TS",
+    increment: (n: number) => n,
+    arrayUnion: (item: any) => [item],
+    delete: () => "DELETE",
+  };
+  return {
+    default: { firestore, auth: vi.fn(() => ({})), messaging: vi.fn(() => ({})), initializeApp: vi.fn(), apps: [{ name: "mock" }] },
+    firestore, auth: vi.fn(() => ({})), messaging: vi.fn(() => ({})), initializeApp: vi.fn(), apps: [{ name: "mock" }],
+  };
+});
+vi.mock("../src/core/errors", async (importOriginal) => {
+  const actual: any = await importOriginal();
+  return {
+    ...actual,
+    captureErrorSnapshot: vi.fn(async (snapshot: any) => {
+      h.control.snapshots.push(snapshot);
+      return "snap";
+    }),
+  };
+});
+
+import {
+  sweepAwaitingCaptureOrders,
+  __setAwaitingCaptureFetchForTests,
+  AWAITING_CAPTURE_SCAN_LIMIT,
+} from "../src/modules/payments/awaitingCaptureSweep";
+import { config } from "../src/config/env";
+
+const oldIso = new Date(Date.now() - 35 * 60_000).toISOString();
+
+function park(orderId: string) {
+  h.docs.set(`orders/${orderId}`, {
+    id: orderId,
+    createdAt: oldIso,
+    placedAt: oldIso,
+    branchId: "branch_a",
+    customerId: "cust_qa",
+    paymentMethod: "online",
+    status: { code: "PLACED", label: "Order placed", kind: "upcoming", terminal: false },
+    paymentStatus: "awaiting_capture",
+    "payment.status": "awaiting_capture",
+    payment: {
+      method: "online",
+      status: "awaiting_capture",
+      awaitingCapturePaymentId: `pay_${orderId}`,
+      awaitingCaptureSince: Date.now() - 35 * 60_000,
+    },
+  });
+}
+
+let previousMockGateway = true;
+
+beforeEach(() => {
+  h.control.reset();
+  previousMockGateway = config.mock.paymentGateway;
+  config.mock.paymentGateway = false;
+});
+
+afterEach(() => {
+  __setAwaitingCaptureFetchForTests(null);
+  config.mock.paymentGateway = previousMockGateway;
+});
+
+describe("awaiting_capture sweep pages the parked lane", () => {
+  it("resolves all 60 parked orders across consecutive ticks", async () => {
+    for (let i = 1; i <= 60; i += 1) park(`ord_aw_${String(i).padStart(3, "0")}`);
+    __setAwaitingCaptureFetchForTests(async (paymentId: string) => ({
+      id: paymentId,
+      status: "failed",
+    }));
+
+    const first = await sweepAwaitingCaptureOrders();
+    const second = await sweepAwaitingCaptureOrders();
+
+    expect(first.resolved + second.resolved).toBe(60);
+    for (let i = 1; i <= 60; i += 1) {
+      expect(h.docs.get(`orders/ord_aw_${String(i).padStart(3, "0")}`).paymentStatus).toBe("failed");
+    }
+    // Bounded paging, but the whole lane fit: no cap was hit.
+    expect(first.pageCapped ?? false).toBe(false);
+  });
+
+  it("reaches resolvable holds that sit behind a full page of authorized ones", async () => {
+    // A full first page of holds that CANNOT be resolved must not hide the
+    // resolvable tail: with the old single fixed page the tail was never read.
+    const authorized = AWAITING_CAPTURE_SCAN_LIMIT - 5; // leaves 5 tail slots on page 1
+    for (let i = 1; i <= authorized; i += 1) park(`ord_hold_${String(i).padStart(3, "0")}`);
+    for (let i = 1; i <= 15; i += 1) park(`ord_tail_${String(i).padStart(3, "0")}`);
+    __setAwaitingCaptureFetchForTests(async (paymentId: string) => ({
+      id: paymentId,
+      status: paymentId.includes("ord_tail") ? "failed" : "authorized",
+    }));
+
+    const stats = await sweepAwaitingCaptureOrders();
+
+    expect(stats.scanned).toBe(authorized + 15);
+    expect(stats.stillAuthorized).toBe(authorized);
+    expect(stats.resolved).toBe(15);
+    for (let i = 1; i <= 15; i += 1) {
+      expect(h.docs.get(`orders/ord_tail_${String(i).padStart(3, "0")}`).paymentStatus).toBe("failed");
+    }
+  });
+
+  it("reports the page bound instead of pretending the lane was drained", async () => {
+    const total = AWAITING_CAPTURE_SCAN_LIMIT * 11; // more than the per-tick page bound
+    for (let i = 1; i <= total; i += 1) park(`ord_many_${String(i).padStart(4, "0")}`);
+    __setAwaitingCaptureFetchForTests(async (paymentId: string) => ({
+      id: paymentId,
+      status: "authorized",
+    }));
+
+    const stats = await sweepAwaitingCaptureOrders();
+
+    expect(stats.pageCapped).toBe(true);
+    expect(stats.scanned).toBeLessThanOrEqual(AWAITING_CAPTURE_SCAN_LIMIT * 10);
+    expect(
+      h.control.snapshots.some((s) => /page cap|not fully scanned/i.test(String(s.message)))
+    ).toBe(true);
+  });
+});

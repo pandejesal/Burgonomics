@@ -65,10 +65,17 @@ async function writeExpiryCursor(cursorId: string): Promise<void> {
   }
 }
 
+/** Order status codes the expiry sweep may cancel. MUST mirror
+ * `isAbandonedUnpaidOnlineOrder` (paymentGate.ts), which accepts both: a scan
+ * narrower than its predicate leaves a whole class of abandoned orders with no
+ * reader at all (the same starvation A2 #3 fixed inside the page order). */
+export const UNPAID_EXPIRY_STATUS_CODES = ["PLACED", "PENDING"] as const;
+
 /**
- * Reads ONE keyset page of PLACED orders, oldest-first by document id, resuming
- * after `cursorId`. Ordering by document id (not age) keeps the query on the
- * existing equality index on `status.code` and gives a stable, resumable
+ * Reads ONE keyset page of expirable orders, oldest-first by document id,
+ * resuming after `cursorId`. Ordering by document id (not age) keeps the query
+ * on the existing single-field index on `status.code` — an `in` filter plus
+ * `__name__` ordering needs no composite index — and gives a stable, resumable
  * boundary while rows leave the lane every tick.
  *
  * A datastore stub without orderBy/startAfter (some suites) degrades to the one
@@ -76,7 +83,9 @@ async function writeExpiryCursor(cursorId: string): Promise<void> {
  * error.
  */
 async function readPlacedPage(cursorId: string): Promise<any[]> {
-  let query: any = db.collection("orders").where("status.code", "==", "PLACED");
+  let query: any = db
+    .collection("orders")
+    .where("status.code", "in", [...UNPAID_EXPIRY_STATUS_CODES]);
   const canPage =
     typeof query?.orderBy === "function" && typeof query?.startAfter === "function";
   if (canPage) {
@@ -154,25 +163,104 @@ async function fetchOrderPayments(razorpay: any, razorpayOrderId: string): Promi
 }
 
 /**
+ * Intent paging bounds for {@link boundGatewayOrderIds}. The old read was ONE
+ * page of the 5 newest intents, so an order with a long retry history was
+ * "proved unpaid" from the fifth-newest intent while an OLDER bound attempt
+ * still held the capture. 100 docs per page × 10 pages covers any realistic
+ * history; a binding that is still full at the bound is logged AND refused
+ * (thrown as unreadable) rather than returned as if it were complete.
+ */
+export const BOUND_INTENT_PAGE_SIZE = 100;
+export const BOUND_INTENT_MAX_PAGES = 10;
+
+/** Tagged so the caller can treat an incomplete binding read as UNKNOWN. */
+function intentBindingUnreadable(detail: string): Error {
+  const err: any = new Error(detail);
+  err.code = "PAYMENT_INTENT_BINDING_UNREADABLE";
+  return err;
+}
+
+/**
  * Returns the gateway order ids bound to this internal order, newest first.
+ * Pages the whole `payment_intents` binding (keyset on document id) instead of
+ * a fixed 5-document window, so an old attempt that holds a capture is always
+ * seen before a cancel is allowed.
+ *
  * An empty list means the gateway was never asked for this order: that is an
- * UNKNOWN, never evidence that no payment exists.
+ * UNKNOWN, never evidence that no payment exists. A page that cannot be read,
+ * or a binding still full at the paging bound (so part of it was never read),
+ * throws `PAYMENT_INTENT_BINDING_UNREADABLE` (also an unknown) — the caller
+ * must skip the order, not cancel it.
  */
 async function boundGatewayOrderIds(orderId: string): Promise<string[]> {
-  const snap = await db.collection("payment_intents").where("orderId", "==", orderId).limit(5).get();
-  const docs = Array.isArray(snap?.docs) ? snap.docs : [];
-  return docs
-    .map((doc: any) => {
+  const entries: Array<{ razorpayOrderId: string; createdAtMs: number }> = [];
+  let cursorId = "";
+
+  for (let page = 0; page < BOUND_INTENT_MAX_PAGES; page += 1) {
+    let query: any = db.collection("payment_intents").where("orderId", "==", orderId);
+    const canPage =
+      typeof query?.orderBy === "function" && typeof query?.startAfter === "function";
+    if (canPage) {
+      query = query.orderBy(admin.firestore.FieldPath.documentId());
+      if (cursorId) query = query.startAfter(cursorId);
+    } else if (cursorId) {
+      // A stub without keyset paging already served the one bounded page.
+      break;
+    }
+    if (typeof query?.limit === "function") query = query.limit(BOUND_INTENT_PAGE_SIZE);
+
+    let snap: any;
+    try {
+      snap = await query.get();
+    } catch (err: any) {
+      throw intentBindingUnreadable(
+        `payment_intents read failed for order ${orderId} (page ${page + 1}): ${err?.message || String(err)}`
+      );
+    }
+
+    const docs = Array.isArray(snap?.docs) ? snap.docs : [];
+    for (const doc of docs) {
       const data = typeof doc.data === "function" ? doc.data() : doc;
-      return {
-        razorpayOrderId:
-          typeof data?.razorpayOrderId === "string" ? data.razorpayOrderId.trim() : "",
+      const razorpayOrderId =
+        typeof data?.razorpayOrderId === "string" ? data.razorpayOrderId.trim() : "";
+      if (!razorpayOrderId) continue;
+      entries.push({
+        razorpayOrderId,
         createdAtMs: typeof data?.createdAtMs === "number" ? data.createdAtMs : 0,
-      };
-    })
-    .filter((entry: any) => entry.razorpayOrderId.length > 0)
-    .sort((a: any, b: any) => b.createdAtMs - a.createdAtMs)
-    .map((entry: any) => entry.razorpayOrderId);
+      });
+    }
+
+    // A short page means the binding is fully drained: done, and quiet.
+    if (!canPage || docs.length < BOUND_INTENT_PAGE_SIZE) break;
+    const lastId = String(docs[docs.length - 1]?.id ?? "");
+    if (!lastId) break;
+    if (page === BOUND_INTENT_MAX_PAGES - 1) {
+      console.warn(
+        `[Unpaid Expiry] intent binding for order ${orderId} reached the ${BOUND_INTENT_MAX_PAGES}-page bound — checked ${entries.length} intents`
+      );
+      // The bound was hit with the page FULL, so at least one bound intent was
+      // never read and could be holding the capture. Returning this partial list
+      // as if it were the whole binding is exactly the failure this paging was
+      // added to remove: refuse instead, so the caller treats the order as an
+      // UNKNOWN (skip, retry next tick) rather than cancelling over an unread
+      // attempt. An exactly-drained lane took the short-page break above and
+      // never reaches here.
+      throw intentBindingUnreadable(
+        `payment_intents binding for order ${orderId} is not fully readable: it exceeds the ${BOUND_INTENT_MAX_PAGES}-page × ${BOUND_INTENT_PAGE_SIZE}-intent bound (${BOUND_INTENT_MAX_PAGES * BOUND_INTENT_PAGE_SIZE} intents) and the last page was full`
+      );
+    }
+    cursorId = lastId;
+  }
+
+  const seen = new Set<string>();
+  return entries
+    .sort((a, b) => b.createdAtMs - a.createdAtMs)
+    .map((entry) => entry.razorpayOrderId)
+    .filter((razorpayOrderId) => {
+      if (seen.has(razorpayOrderId)) return false;
+      seen.add(razorpayOrderId);
+      return true;
+    });
 }
 
 export async function expireAbandonedUnpaidOrders(
@@ -187,10 +275,12 @@ export async function expireAbandonedUnpaidOrders(
     failed: 0,
   };
 
-  // A2 #3: page the PLACED lane with a persistent keyset cursor. Reading one
-  // fixed 100-doc page in document-id order and filtering by age in the loop
-  // meant a busy evening of PLACED documents starved every stale unpaid order
-  // behind it, while the worker reported a healthy `scanned: 100, cancelled: 0`.
+  // A2 #3: page the expirable lane (PLACED and PENDING — the exact codes
+  // `isAbandonedUnpaidOnlineOrder` accepts) with a persistent keyset cursor.
+  // Reading one fixed 100-doc page in document-id order and filtering by age in
+  // the loop meant a busy evening of PLACED documents starved every stale
+  // unpaid order behind it, while the worker reported a healthy
+  // `scanned: 100, cancelled: 0`.
   let cursorId = await readExpiryCursor();
   let pagesRead = 0;
   let stoppedAtCap = false;
@@ -238,7 +328,26 @@ export async function expireAbandonedUnpaidOrders(
         if (created === null || nowMs - created < UNPAID_EXPIRY_AGE_MS) continue;
         stats.candidates += 1;
 
-        const gatewayOrderIds = await boundGatewayOrderIds(orderId);
+        let gatewayOrderIds: string[];
+        try {
+          gatewayOrderIds = await boundGatewayOrderIds(orderId);
+        } catch (err: any) {
+          // The binding itself could not be read: an unchecked payment_intent is
+          // an UNKNOWN, so the order is skipped (never cancelled) and the
+          // failure is visible instead of ageing the order towards a cancel.
+          stats.skippedUnknown += 1;
+          console.warn(
+            `[Unpaid Expiry] intent binding unreadable for order ${orderId} — skipped this tick:`,
+            err?.message || err
+          );
+          await captureErrorSnapshot({
+            source: "system",
+            severity: "medium",
+            message: `Abandoned unpaid order ${orderId} not cancelled: its payment_intent binding could not be read (${err?.message || String(err)}) — retried next tick`,
+            orderId,
+          }).catch(() => undefined);
+          continue;
+        }
         if (gatewayOrderIds.length === 0) {
           // No gateway order was ever minted (or the binding is unreadable).
           // Never cancel on an unknown.
@@ -361,7 +470,7 @@ export async function expireAbandonedUnpaidOrders(
     await captureErrorSnapshot({
       source: "system",
       severity: "medium",
-      message: `Unpaid-order expiry scan stopped at the ${UNPAID_EXPIRY_MAX_SCAN_PAGES}-page cap after ${stats.scanned} PLACED orders — the lane was not fully scanned this tick`,
+      message: `Unpaid-order expiry scan stopped at the ${UNPAID_EXPIRY_MAX_SCAN_PAGES}-page cap after ${stats.scanned} expirable orders — the lane was not fully scanned this tick`,
     }).catch(() => undefined);
   }
 

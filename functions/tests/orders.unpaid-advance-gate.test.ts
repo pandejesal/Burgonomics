@@ -351,6 +351,25 @@ describe("F04 — kitchen admission needs the server capture marker, not the met
     ).rejects.toMatchObject({ statusCode: 409, code: "ORDER_NOT_PAID" });
   });
 
+  it("admits the same walk-in UPI order once a server settlement marker exists", async () => {
+    // The shared predicate (paymentGate.isPendingUnsettledWalkInTender) keys on
+    // "no server marker", so a settled tender is not refused by the counter lane.
+    savedDocs["orders/ord_f04_walkin_upi_settled"] = abandonedOnlineOrder({
+      customerId: "cust_walkin",
+      userId: "staff_1",
+      paymentMethod: "upi",
+      paymentStatus: "pending",
+      payment: { method: "upi", status: "pending" },
+      paymentChannel: "razorpay",
+    });
+    const res: any = await bumpOrderStatus({
+      orderId: "ord_f04_walkin_upi_settled",
+      status: "preparing",
+      caller,
+    });
+    expect(res.status).toMatchObject({ code: "PREPARING" });
+  });
+
   it("still allows cancelling an unpaid pending-UPI customer order", async () => {
     savedDocs["orders/ord_f04_cancel"] = abandonedOnlineOrder({
       customerId: "cust_f04",

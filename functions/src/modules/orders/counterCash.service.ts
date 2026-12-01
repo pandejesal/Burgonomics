@@ -1,5 +1,5 @@
 import { receiptEvidenceStamp } from "../payments/receiptEvidence";
-import { cashDuePaiseOf } from "../settlements/cashEvidence";
+import { cashDuePaiseOrNull } from "../settlements/cashEvidence";
 
 /**
  * counter-cash-c9: the counter handover IS the payment event. Amount comes from
@@ -26,8 +26,19 @@ export function counterCashCollectedPatch(
   if (!isCounterCashOrder(order)) return null;
   if (String(order.status?.code ?? "").toUpperCase() === "CANCELLED") return null;
   if (Number.isFinite(Number(order.cashCollectedPaise)) && Number(order.cashCollectedPaise) > 0) return null;
-  const due = cashDuePaiseOf(order);
-  if (!(due > 0)) return null;
+  // A zero-due handover has already been stamped: never rewrite the evidence
+  // (the >0 guard above covers the ordinary case, this covers the 0 one).
+  if (order.receiptEvidence?.source === "counter_handover") return null;
+
+  const due = cashDuePaiseOrNull(order);
+  // Unreadable bill (no server-priced amount at all) or a negative one: there is
+  // no defensible amount to stamp, so the handover stays unpaid.
+  if (due === null || due < 0) return null;
+
+  // due === 0 is a REAL bill: a coupon-covered counter sale owes nothing and
+  // still needs the hand-over stamp. Without it the order sat `pending` for ever
+  // with no receipt evidence, and `deliveryOtp.ts` already treats a zero due as
+  // a valid, server-stamped cash order.
   const evidence = receiptEvidenceStamp("cash", due) as any;
   evidence.source = "counter_handover";
   evidence.staffUid = typeof staff?.uid === "string" ? staff.uid : "unknown";

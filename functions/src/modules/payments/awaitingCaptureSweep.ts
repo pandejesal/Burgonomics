@@ -40,6 +40,18 @@ import { getRazorpayClient } from "./razorpayClient";
 
 export const AWAITING_CAPTURE_SCAN_LIMIT = 50;
 
+/**
+ * A single fixed 50-document page (in Firestore's default id order) had no
+ * cursor, unlike `captureRecovery.ts` and `expireUnpaidOrders.ts`, so more than
+ * 50 parked holds starved every later order for ever — the sweep reported
+ * `scanned: 50` as if it were healthy. The scan now pages by keyset on document
+ * id and stops on a short page or this hard page bound.
+ */
+export const AWAITING_CAPTURE_MAX_SCAN_PAGES = 10;
+/** Scheduler-owned cursor, not a source of truth: a lost value only means
+ * "start from the head next tick" (every action here is idempotent). */
+const AWAITING_CAPTURE_CURSOR_DOC = "awaiting-capture-cursor";
+
 /** Re-alert an unresolved authorization hold at most this often. */
 export const AWAITING_CAPTURE_ALERT_INTERVAL_MS = 6 * 60 * 60_000;
 
@@ -62,6 +74,8 @@ export interface AwaitingCaptureSweepStats {
   capturedNeedsReconcile: number;
   unknown: number;
   failed: number;
+  /** True when the scan stopped at the per-tick page bound with more to read. */
+  pageCapped?: boolean;
 }
 
 type GatewayHoldState =
@@ -101,6 +115,61 @@ function awaitingCapturePaymentIdOf(order: any): string {
 }
 
 /**
+ * Reads the keyset cursor (last document id seen). Only a non-empty STRING is
+ * usable; anything else RESETS to "start from the head", never paging from a
+ * bogus boundary.
+ */
+async function readAwaitingCaptureCursor(): Promise<string> {
+  try {
+    const snap = await db.collection("scheduler_locks").doc(AWAITING_CAPTURE_CURSOR_DOC).get();
+    const value = snap.exists ? (snap.data() as any)?.cursorId : undefined;
+    return typeof value === "string" && value.length > 0 ? value : "";
+  } catch {
+    return "";
+  }
+}
+
+async function writeAwaitingCaptureCursor(cursorId: string): Promise<void> {
+  try {
+    await db
+      .collection("scheduler_locks")
+      .doc(AWAITING_CAPTURE_CURSOR_DOC)
+      .set({ cursorId: cursorId || "", updatedAt: Date.now() }, { merge: true });
+  } catch (err: any) {
+    // Never fatal: a lost cursor re-scans from the head next tick.
+    console.warn(
+      "[Awaiting Capture] cursor write failed (non-blocking):",
+      err?.message || err
+    );
+  }
+}
+
+/**
+ * Reads ONE keyset page of parked orders, resuming after `cursorId`. Ordering by
+ * document id keeps the query on the automatic single-field index on
+ * `paymentStatus`, so no composite index is needed.
+ *
+ * A datastore stub without orderBy/startAfter degrades to the single bounded
+ * page it can serve — never an error.
+ */
+async function readAwaitingCapturePage(cursorId: string): Promise<any[]> {
+  let query: any = db
+    .collection("orders")
+    .where("paymentStatus", "==", "awaiting_capture");
+  const canPage =
+    typeof query?.orderBy === "function" && typeof query?.startAfter === "function";
+  if (canPage) {
+    query = query.orderBy(admin.firestore.FieldPath.documentId());
+    if (cursorId) query = query.startAfter(cursorId);
+  } else if (cursorId) {
+    return [];
+  }
+  if (typeof query?.limit === "function") query = query.limit(AWAITING_CAPTURE_SCAN_LIMIT);
+  const snap = await query.get();
+  return Array.isArray(snap?.docs) ? snap.docs : [];
+}
+
+/**
  * Resolves every order parked in `awaiting_capture` whose gateway truth allows a
  * decision. Never throws for one bad order.
  */
@@ -116,28 +185,59 @@ export async function sweepAwaitingCaptureOrders(
     failed: 0,
   };
 
-  let snap: any;
-  try {
-    // Equality-only query: the automatic single-field index on `paymentStatus`
-    // is enough, so this ship needs no new composite index.
-    snap = await db
-      .collection("orders")
-      .where("paymentStatus", "==", "awaiting_capture")
-      .limit(AWAITING_CAPTURE_SCAN_LIMIT)
-      .get();
-  } catch (err: any) {
-    await captureErrorSnapshot({
-      source: "payments",
-      severity: "high",
-      message:
-        "awaiting_capture sweep could not scan orders — no order was resolved this tick (authorization holds stay parked)",
-      errorStack: err?.stack,
-    }).catch(() => undefined);
-    return stats;
+  // Keyset paging (see AWAITING_CAPTURE_MAX_SCAN_PAGES): a single fixed page
+  // starved every parked hold past the 50th document.
+  const docs: any[] = [];
+  let cursorId = await readAwaitingCaptureCursor();
+  let pagesRead = 0;
+  let stoppedAtCap = false;
+
+  for (;;) {
+    if (pagesRead >= AWAITING_CAPTURE_MAX_SCAN_PAGES) {
+      stoppedAtCap = true;
+      break;
+    }
+
+    let page: any[];
+    try {
+      page = await readAwaitingCapturePage(cursorId);
+    } catch (err: any) {
+      // Fail closed: a page that cannot be read writes nothing for THIS tick.
+      // The cursor is left where it was, so the next tick resumes there.
+      await captureErrorSnapshot({
+        source: "payments",
+        severity: "high",
+        message:
+          "awaiting_capture sweep could not scan orders — no order was resolved this tick (authorization holds stay parked)",
+        errorStack: err?.stack,
+      }).catch(() => undefined);
+      break;
+    }
+
+    pagesRead += 1;
+    docs.push(...page);
+
+    const isLastPage = page.length < AWAITING_CAPTURE_SCAN_LIMIT;
+    const lastId = page.length > 0 ? String(page[page.length - 1]?.id ?? "") : "";
+    // A short/empty page means the lane is drained: reset the cursor so the next
+    // tick starts from the head again (bounded wrap-around, never an unbounded
+    // walk). Otherwise resume after the last document just read.
+    cursorId = isLastPage ? "" : lastId;
+    if (isLastPage) break;
   }
 
-  const docs: any[] = Array.isArray(snap?.docs) ? snap.docs : [];
+  await writeAwaitingCaptureCursor(cursorId);
   stats.scanned = docs.length;
+
+  if (stoppedAtCap) {
+    stats.pageCapped = true;
+    // Observable, not silent: more holds are parked than this tick could read.
+    await captureErrorSnapshot({
+      source: "payments",
+      severity: "medium",
+      message: `awaiting_capture scan stopped at the ${AWAITING_CAPTURE_MAX_SCAN_PAGES}-page cap after ${stats.scanned} orders — the lane was not fully scanned this tick`,
+    }).catch(() => undefined);
+  }
 
   for (const doc of docs) {
     const orderId = typeof doc?.id === "string" ? doc.id : "";

@@ -9,6 +9,7 @@ import {
 import {
   assertKitchenAdmissionPaid,
   isAbandonedUnpaidOnlineOrder,
+  isPendingUnsettledWalkInTender,
   isUnsafeToExpire,
 } from "./paymentGate";
 import { mintCashDeliveryOtp } from "./deliveryOtp";
@@ -301,10 +302,10 @@ export async function bumpOrderStatus(params: BumpOrderStatusParams) {
     // 'online'" — an ordinary customer order whose pending method is upi/card/
     // wallet/netbanking, or missing/garbage, needs the marker too; only the
     // explicit cash/COD exemption and the walk-in counter stream are excluded.
-    // Pending walk-in UPI is still refused because it has no verified settlement.
+    // Pending walk-in UPI is still refused because it has no verified settlement
+    // (one shared predicate, so dispatch booking enforces the same shape).
     if (canonical !== "pending" && canonical !== "cancelled") {
-      if (freshOrder.customerId === "cust_walkin" &&
-          freshOrder.paymentMethod === "upi" && freshOrder.paymentStatus === "pending") {
+      if (isPendingUnsettledWalkInTender(freshOrder)) {
         throw serviceError("ORDER_NOT_PAID", "Walk-in UPI payment is pending; settlement is unavailable", 409);
       }
       assertKitchenAdmissionPaid(freshOrder);
