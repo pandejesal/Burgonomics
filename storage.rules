@@ -14,10 +14,13 @@ rules_version = '2';
 //   size        max 5 MB (CreateTicketForm.tsx line 70: 5 * 1024 * 1024)
 //
 // A customer may write into their OWN uid folder only, images only, at most
-// 5 MB, and may never overwrite, update, or delete. Reads are owner-only, so
-// evidence is never world-readable even though getDownloadURL is used: the
-// download token is created by the Storage SDK for the uploader, and the
-// object metadata read still requires this rule for the owning uid.
+// 5 MB, and may never overwrite, update, or delete. Reads are owner-only.
+//
+// NOTE: getDownloadURL() mints a download token that grants permanent public
+// read to anyone holding the URL. Security rules do NOT apply to token URLs, so
+// an evidence URL must be treated as a bearer credential: do not paste it into
+// ticket bodies, logs or email. Revoking it requires regenerating the token
+// server-side or deleting the object.
 //
 // Staff review of evidence runs through the Admin SDK in Cloud Functions, which
 // bypasses these rules by design; no client role is granted cross-customer read.

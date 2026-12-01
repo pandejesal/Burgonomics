@@ -91,11 +91,13 @@ export function readPosCancelAck(body: any): PosCancelAck {
     body.orderID != null && body.orderID !== "" ? String(body.orderID) : "";
   const negative =
     body.success === "0" || body.success === 0 || body.success === false;
+  // Official update_order_status response signals success as success:"1"/1/true.
+  // A bare status:"success" is NOT an acceptance here: the vendor uses that
+  // field on other callbacks, and accepting it let a status/menu-shaped body
+  // mark the ticket cancelled and stop the retry worker. Unknown shapes stay
+  // unacknowledged so the caller retries or parks instead of losing the ticket.
   const positive =
-    body.success === "1" ||
-    body.success === 1 ||
-    body.success === true ||
-    body.status === "success";
+    body.success === "1" || body.success === 1 || body.success === true;
   if (negative && body.status === "success") {
     return {
       ok: false,
