@@ -287,6 +287,7 @@ import { handleRazorpayWebhook } from "../src/modules/payments/webhookHandler";
 import { expireAbandonedUnpaidOrders, __setAfterGatewayLookupForTests } from "../src/modules/orders/expireUnpaidOrders";
 import { config } from "../src/config/env";
 import { serverOnlineDraft } from "./helpers/onlineDraft";
+import { openStorefront } from "./helpers/storefronts";
 
 const ITEMS = [
   { id: "p1", productId: "p1", name: "Burger", price: 100, unitPrice: 100, quantity: 1 },
@@ -311,6 +312,9 @@ function seedBranch(over: Record<string, any> = {}) {
     monthlyFee: 0,
     ...over,
   });
+  // A4: the branch's live customer storefront (production data is 16
+  // storefronts, every one linked to its branch).
+  control.seed(`stores/store_ms`, openStorefront(BRANCH));
 }
 
 function seedProduct(inStock = true) {

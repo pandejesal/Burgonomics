@@ -117,6 +117,7 @@ vi.mock("firebase-admin", () => {
 import { createPaymentOrder, cartFingerprintForOrder } from "../src/modules/payments/razorpay.service";
 import { config } from "../src/config/env";
 import { serverOnlineDraft } from "./helpers/onlineDraft";
+import { openStorefront } from "./helpers/storefronts";
 
 const basket = {
   items: [{ id: "p1", productId: "p1", name: "Burger", price: 199, quantity: 1 }],
@@ -135,6 +136,9 @@ function seedOrder(id: string, customerId = "cust_a", extra: Record<string, any>
     customerId,
     // PAY-15: the doc names the branch the money is priced against.
     branchId: "branch_c1",
+    // A4: the order carries the live storefront the customer ordered through
+    // (production orders always do), so the outlet gate resolves it directly.
+    storeId: "store_c1",
     orderType: "takeaway",
     items: DOC_ITEMS.map((item) => ({ ...item })),
     ...extra,
@@ -172,6 +176,8 @@ describe("createPaymentOrder — reused intent must stay bound to the same inter
     // Branch config is money-critical: the pricing engine refuses to price
     // without a branch doc (royalty/packaging source).
     savedDocs["branches/branch_c1"] = { razorpayAccountId: "acc_c1d2e3" };
+    // A4: the live customer storefront every seeded order was placed through.
+    savedDocs["stores/store_c1"] = openStorefront("branch_c1");
     seedOrder("ord_a");
     seedOrder("ord_b");
   });

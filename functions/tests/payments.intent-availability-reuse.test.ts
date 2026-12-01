@@ -160,6 +160,7 @@ import { createPaymentOrder } from "../src/modules/payments/razorpay.service";
 import { computeHmacSha256 } from "../src/core/security";
 import { config } from "../src/config/env";
 import { serverOnlineDraft } from "./helpers/onlineDraft";
+import { openStorefront } from "./helpers/storefronts";
 
 const ITEMS = [
   { id: "p1", productId: "p1", name: "Burger", price: 500, unitPrice: 500, quantity: 1 },
@@ -173,6 +174,8 @@ const seedWorld = (inStock = true) => {
     pricing: { packagingFee: 0, deliveryFee: 0, taxRate: 0 },
     items: [],
   });
+  // A4: the branch's live customer storefront.
+  docs.set("stores/store_a", openStorefront("branch_a"));
   docs.set("products/p1", {
     id: "p1",
     name: "Burger",

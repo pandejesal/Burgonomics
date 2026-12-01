@@ -89,6 +89,7 @@ vi.mock("../src/modules/payments/razorpayClient", () => ({
 import { createPaymentOrder } from "../src/modules/payments/razorpay.service";
 import { config } from "../src/config/env";
 import { serverOnlineDraft } from "./helpers/onlineDraft";
+import { openStorefront } from "./helpers/storefronts";
 
 describe("createPaymentOrder — pricing outage never opens a gateway order", () => {
   let prevMock: boolean;
@@ -110,6 +111,8 @@ describe("createPaymentOrder — pricing outage never opens a gateway order", ()
       customerId: "guest",
       // PAY-13/PAY-15: the doc is the cart and names its branch.
       branchId: "branch_o1",
+      // A4: the live storefront the customer ordered through.
+      storeId: "store_o1",
       orderType: "takeaway",
       items: [
         { id: "l1", productId: "prod_ok", name: "Readable", price: 100, quantity: 1 },
@@ -117,6 +120,7 @@ describe("createPaymentOrder — pricing outage never opens a gateway order", ()
       ],
     });
     savedDocs["branches/branch_o1"] = { royaltyPercentage: 5, packagingFee: 15 };
+    savedDocs["stores/store_o1"] = openStorefront("branch_o1");
   });
 
   afterEach(() => {

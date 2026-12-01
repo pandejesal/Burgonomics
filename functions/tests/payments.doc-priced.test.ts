@@ -113,6 +113,7 @@ vi.mock("firebase-admin", () => {
 import { createPaymentOrder } from "../src/modules/payments/razorpay.service";
 import { config } from "../src/config/env";
 import { serverOnlineDraft } from "./helpers/onlineDraft";
+import { openStorefront } from "./helpers/storefronts";
 
 const UID = "cust_doc";
 const BRANCH = "branch_doc";
@@ -151,6 +152,8 @@ beforeEach(() => {
   prevMock = config.mock.paymentGateway;
   config.mock.paymentGateway = true;
   savedDocs[`branches/${BRANCH}`] = { razorpayAccountId: "acc_doc" };
+  // A4: the branch's live customer storefront.
+  savedDocs["stores/store_doc"] = openStorefront(BRANCH);
 });
 
 afterEach(() => {

@@ -110,6 +110,7 @@ import { createPaymentOrder } from "../src/modules/payments/razorpay.service";
 import { clearBranchPricingCache } from "../src/modules/payments/branchPricing";
 import { config } from "../src/config/env";
 import { serverOnlineDraft } from "./helpers/onlineDraft";
+import { openStorefront } from "./helpers/storefronts";
 
 const UID = "cust_branch";
 const BRANCH_A = "branch_a"; // doc branch: packaging 22, royalty 20
@@ -144,6 +145,9 @@ beforeEach(() => {
   config.mock.paymentGateway = true;
   savedDocs[`branches/${BRANCH_A}`] = { packagingFee: 22, royaltyPercentage: 20 };
   savedDocs[`branches/${BRANCH_B}`] = { packagingFee: 15, royaltyPercentage: 5 };
+  // A4: both branches have their live customer storefront.
+  savedDocs["stores/store_a_live"] = openStorefront(BRANCH_A);
+  savedDocs["stores/store_b_live"] = openStorefront(BRANCH_B);
   clearBranchPricingCache();
 });
 

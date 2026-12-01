@@ -23,7 +23,10 @@ import { resolveStorefrontForBranch, staffCloseOverrideInForce } from "../stores
  * billing walk-in customers while it winds the shopfront down.
  *
  * Absent or unreadable state is handled honestly:
- *   - no storefront document        â†’ nothing has been closed (allowed),
+ *   - no storefront document        â†’ STORE_NOT_LINKED for a new online
+ *                                     order: a branch with no customer
+ *                                     storefront is not orderable, and the
+ *                                     gate never invents an open one,
  *   - `isOpen` not a boolean        â†’ not a close signal (allowed),
  *   - a READ FAILURE                â†’ 503, fail closed (a quote/mint that
  *                                     cannot prove the outlet is open must
@@ -205,8 +208,9 @@ export async function readOutletOpenState(
 }
 
 /**
- * Refuses a NEW ONLINE CUSTOMER order for a closed outlet. No-op when the
- * outlet is open, or when no storefront document defines the state.
+ * Refuses a NEW ONLINE CUSTOMER order for a closed outlet, and for a branch
+ * that has no customer storefront at all. Only a resolved, branch-linked
+ * storefront that is open admits an order.
  */
 export async function assertOutletOpenForOnlineOrders(
   query: OutletStatusQuery,
@@ -214,16 +218,10 @@ export async function assertOutletOpenForOnlineOrders(
 ): Promise<CanonicalStorefront & {branchId:string}> {
   try {
     const store = await resolveCanonicalStorefront(query, query.restId, reader);
-    // No storefront document: keep the caller's branch binding for legacy
-    // callers. A storefront that EXISTS but is unlinked is already refused;
-    // production stores always carry the document.
-    if (!store) {
-      if (!query.branchId) throw storefrontLinkError();
-      const branchRef = db.collection("branches").doc(query.branchId);
-      const snap = reader ? await reader.get(branchRef) : await branchRef.get();
-      if (staffCloseOverrideInForce(null, snap.data())) throw storeClosedError();
-      return { storeId: "", collection: "stores", data: {}, branchId: query.branchId ?? "" };
-    }
+    // A4: no storefront document means nothing links this branch to a live
+    // customer outlet. Fail closed — never synthesise an open storefront, or a
+    // crafted request could order against any active branch that has none.
+    if (!store) throw storefrontLinkError();
     if (!store.branchId) throw storefrontLinkError();
     const ref = db.collection("branches").doc(store.branchId);
     const branch = reader ? await reader.get(ref) : await ref.get();

@@ -149,6 +149,7 @@ vi.mock("../src/modules/payments/razorpayClient", () => ({
 import { createPaymentOrder } from "../src/modules/payments/razorpay.service";
 import { config } from "../src/config/env";
 import { serverOnlineDraft } from "./helpers/onlineDraft";
+import { openStorefront } from "./helpers/storefronts";
 
 const BRANCH = "branch_basket_1";
 
@@ -202,6 +203,8 @@ describe("createPaymentOrder — PAY-13/PAY-15: the ORDER DOCUMENT is the cart",
 
     savedDocs[`branches/${BRANCH}`] = { royaltyPercentage: 5, packagingFee: 15 };
     savedDocs["branches/branch_basket_other"] = { royaltyPercentage: 5, packagingFee: 99 };
+    // A4: the branch has its live customer storefront.
+    savedDocs["stores/store_basket"] = openStorefront(BRANCH);
     savedDocs["products/prod_wagyu"] = {
       price: 900,
       inStock: true,

@@ -138,6 +138,7 @@ import {
 } from "../src/modules/payments/deliveryMinimum";
 import { config } from "../src/config/env";
 import { serverOnlineDraft } from "./helpers/onlineDraft";
+import { openStorefront } from "./helpers/storefronts";
 
 const ORDER_ID = "ord_min_1";
 const UID = "uid_buyer_min";
@@ -203,6 +204,9 @@ beforeEach(() => {
     coordinates: { lat: 23.0225, lng: 72.5714 },
     packagingFee: 15,
   };
+  // A4: the branch's live customer storefront (its `pricing.minOrderAmount`
+  // override is read from this document in one of the cases below).
+  savedDocs["stores/store_demo"] = openStorefront(BRANCH);
   savedDocs["delivery_fee_quotes/dfq_min_1"] = {
     uid: UID,
     branchId: BRANCH,
