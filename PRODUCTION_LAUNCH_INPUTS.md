@@ -10,7 +10,11 @@ is ready. I will deploy/read them through the tooling without printing values.
 - Production Firestore rules, Storage rules and all composite indexes deployed.
 - Production Authentication: **Phone provider enabled**, authorized domains
   include `burgonomics.web.app` and `burgonomics-partner-prod.web.app`, SMS
-  region policy is Allow.
+  region policy is Allow. The supplied test number **+91 9106515036** is
+  configured as a Firebase test phone number with code **123456**, and a real
+  production Auth sign-in was completed (`uid` issued, phone verified). No SMS
+  was sent for the test number by design; remove it from the test-number list
+  for a live SMS test.
 - Production Cloud Messaging V1 enabled; **Web Push key pair generated**.
 - Release SHA-1 + SHA-256 registered for both Android apps.
 - Production Android/iOS/Web SDK configs downloaded to
