@@ -23,6 +23,13 @@
 - The old flat Rs.2,000 monthly platform fee is no longer applied to statements; the 5% + GST commission replaces it.
 - Razorpay notes and the store copy now describe the net branch share and free delivery at Rs.300.
 
+### Fixed (2026-12-01 round 9 — phantom KOT and remaining fail-open paths)
+- **Petpooja phantom KOT (critical)**: the partner gateway treated a 200 response without `success:true` as an acknowledged KOT and dropped it from the outbox. It now requires `success === true`; anything else is queued for replay, and `replayWebhook` keeps unproven entries. Addon mapping rejects missing id/name/price instead of inventing `mod_N`/`Addon`/0.
+- **Server cash is fail-closed**: any delivery reaching `assertCashOnDeliveryAllowed` is refused (the server-verified zero-due lane bypasses it explicitly), and an unconfigured branch no longer defaults to cash with a ₹5,000 cap. Existing explicitly enabled counter-cash branches still work.
+- **Customer fail-open edges**: missing/blank store hours show "Hours unavailable" instead of "Open Now"; unknown fulfillment and a capped branch with an unknown bill refuse COD; an unreadable cancellation timestamp no longer grants a 60-second grace.
+- **CORS** now includes `https://www.burgonomics.com`, matching the Android/iOS universal-link hosts.
+- **Production OTP verified**: the supplied test number +91 9106515036 was configured in production Firebase Auth with code 123456 and completed a real Auth sign-in (uid `IcgbxVsEYvUD6a2EpH3kTXUasC52`, phone +919106515036). No SMS is sent for a Firebase test number.
+
 ### Fixed (2026-12-01 production-readiness round 8)
 - **Legal identity verified**: GST REG-06 confirms PANCHTATVA FOODS (partnership), GSTIN 24ABHFP6677N1ZG and the Satellite, Ahmedabad registered address. The GSTIN/address confirmations and the CIN placeholder were closed; CIN prints as “Not applicable (partnership firm)”. Only FSSAI-per-outlet, Grievance Officer name/phone and mailbox verification remain.
 - **Counter cash is fail-closed**: requires a ready quote and the server's explicit `cashOnDelivery.enabled === true` within a valid ceiling. Missing fields, non-ready quotes and malformed caps can no longer open unlimited cash.
