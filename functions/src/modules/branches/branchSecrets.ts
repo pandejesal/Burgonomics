@@ -17,11 +17,10 @@ import { db } from "../../core/firebase";
  *   - `petpooja`            the vendor credential map (appKey/appSecret/accessToken/restId)
  *   - `petpoojaStoreId`     the outlet binding a KOT/cancel is addressed to
  *   - `restIDs`             the legacy outlet id list
- *   - `razorpayAccountId`   RETIRED: Razorpay Route per-order transfers are gone
- *                           (`routeTransfers.attemptRouteTransfer` is a stub and
- *                           `src/` has no reader), so this is dropped rather
- *                           than moved. The key is still stripped so a legacy
- *                           write cannot re-plant it.
+ *   - `razorpayAccountId`   RETIRED: the per-order Route-transfer rail was
+ *                           removed (`src/` has no transfer writer), so this
+ *                           is dropped rather than moved. The key is still
+ *                           stripped so a legacy write cannot re-plant it.
  *
  * Nothing in this module is dev-only: every branch read on the KOT, cancel,
  * menu-sync, stock and store-status paths goes through it, so a missing secret

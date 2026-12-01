@@ -712,6 +712,33 @@ service cloud.firestore {
       allow delete: if isBrandOwner();
     }
 
+    // POS-stock divergence ledger — SERVER-OWNED, cross-device.
+    //
+    // A failed Petpooja stock push leaves the app and the physical POS in
+    // disagreement (the app 86'd an item the till keeps selling, or re-listed
+    // one the POS still hides). The record of that disagreement lives here
+    // rather than on a device, so every till, KDS tablet and owner device at
+    // the outlet sees the same row and can offer the same retry.
+    //
+    // READ: staff scoped to their OWN outlet, via the same `ownsBranch` helper
+    // `orders` uses — these roles already read this class of operational state,
+    // and a divergence row (a POS item id and one boolean) is not a secret. The
+    // rule keys off `resource.data.branchId`, so a collection query must filter
+    // on `branchId ==` (the menu listener does) or it is refused. Regional and
+    // support roles are deliberately NOT granted: they do not operate a till,
+    // and the narrower surface is the point.
+    //
+    // WRITE: none, for every role. The ONLY writers are
+    // POST /pos-sync/divergences/report and /pos-sync/divergences/resolve,
+    // through the Admin SDK (modules/petpooja/posSyncDivergence.ts). A client
+    // that could forge a row could aim a staff "retry" at an arbitrary Petpooja
+    // item; one that could delete a row could erase the evidence that the POS
+    // is stale. Both stay fail-closed here.
+    match /pos_sync_divergences/{docId} {
+      allow read: if isAuthenticated() && ownsBranch(resource.data.branchId);
+      allow create, update, delete: if false;
+    }
+
     match /menu_items/{docId} {
       allow read: if true;
       allow write: if isBrandOwner();

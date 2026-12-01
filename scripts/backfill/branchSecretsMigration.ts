@@ -23,9 +23,8 @@
  *  - copy `petpooja`, `petpoojaStoreId`, `restIDs` into `branch_secrets`;
  *  - DELETE those three keys from the branch document;
  *  - DELETE `razorpayAccountId` from the branch document and do NOT copy it:
- *    Razorpay Route per-order transfers are retired (`attemptRouteTransfer` is a
- *    stub and `src/` has no reader), so the value is dead weight and a
- *    cross-tenant disclosure risk.
+ *    the per-order Route-transfer rail was removed (`src/` has no transfer
+ *    writer), so the value is dead weight and a cross-tenant disclosure risk.
  *  - never touch a branch that carries none of these keys.
  */
 import * as admin from "firebase-admin";

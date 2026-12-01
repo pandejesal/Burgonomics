@@ -5,8 +5,8 @@ import { config, isDeclaredProduction, isRazorpayTestKeyId } from "../../config/
  *
  * Fail-closed: any attempt to reach the live gateway without real keys
  * throws instead of returning a mock client. Mock-mode callers never reach
- * here — `razorpay.service.ts` and `routeTransfers.ts` short-circuit on
- * `config.mock.paymentGateway` before calling `getRazorpayClient()`.
+ * here — `razorpay.service.ts` short-circuits on `config.mock.paymentGateway`
+ * before calling `getRazorpayClient()`.
  */
 
 let cachedClient: any = null;
@@ -80,10 +80,10 @@ export function __resetRazorpayClientForTests(): void {
 }
 
 /**
- * Test seam: inject a stub SDK instance so the reconcile-before-POST and
- * transfer-POST paths in `routeTransfers.ts` can be exercised without a
- * network round-trip. Pass null to fall back to the real client builder.
- * (Same convention as `__setPaymentsFetchForTests` in razorpay.service.ts.)
+ * Test seam: inject a stub SDK instance so refund probes/claims can run
+ * without a network round-trip. Pass null to fall back to the real client
+ * builder. (Same convention as `__setPaymentsFetchForTests` in
+ * razorpay.service.ts.)
  */
 export function __setRazorpayClientForTests(client: any): void {
   cachedClient = client;

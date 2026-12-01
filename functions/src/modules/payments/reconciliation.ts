@@ -122,13 +122,13 @@ export function buildOrderReconciliationPayload(
 // ---------------------------------------------------------------------------
 // T3.3 — SHARED claim-lease TTL (Phase 3 MONEY).
 //
-// Both money side-effect lanes on one order (the refund claim and the Route
-// transfer claim) use a 10-minute lease. The cross-lane serialization guards
-// must agree on "fresh" vs "stale" with the lanes' own takeover windows, so
-// the constant lives here ONCE (a divergent copy would let one lane treat the
-// other's still-live lease as expired — the exact race the guards exist to
-// close). razorpay.service.ts and routeTransfers.ts already keep their local
-// lease constants at the same value; their new cross-guards read THIS one.
+// Both money side-effect lanes on one order (the refund claim and the legacy
+// Route-transfer lease) use a 10-minute lease. The cross-lane serialization
+// guards must agree on "fresh" vs "stale" with the lanes' own takeover
+// windows, so the constant lives here ONCE (a divergent copy would let one
+// lane treat the other's still-live lease as expired — the exact race the
+// guards exist to close). razorpay.service.ts keeps its local lease constants
+// at the same value; its cross-guard reads THIS one.
 // ---------------------------------------------------------------------------
 
 export const MONEY_CLAIM_TTL_MS = 10 * 60_000;

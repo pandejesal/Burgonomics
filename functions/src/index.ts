@@ -5,7 +5,7 @@ import { onSchedule } from "firebase-functions/v2/scheduler";
 import * as functionsV1 from "firebase-functions/v1";
 import * as admin from "firebase-admin";
 import express from "express";
-import type { Response, NextFunction } from "express";
+import type { Request, Response, NextFunction } from "express";
 import cors from "cors";
 import rateLimit, { ipKeyGenerator } from "express-rate-limit";
 
@@ -28,7 +28,6 @@ import {
   createPaymentOrder,
   verifyPayment,
   autoRefund,
-  retryPendingRouteTransfersWorker,
   type CreateOrderParams,
 } from "./modules/payments/razorpay.service";
 import { handleRazorpayWebhook } from "./modules/payments/webhookHandler";
@@ -79,6 +78,12 @@ import {
   pushItemStockToPetpooja,
   runPetpoojaTestScenario,
 } from "./modules/petpooja";
+// The POS-stock divergence ledger. Imported directly (not via the barrel) so
+// the routes, their tests and the rules suite all name the same symbols.
+import {
+  reportPosSyncDivergence,
+  resolvePosSyncDivergence,
+} from "./modules/petpooja/posSyncDivergence";
 // P1-K: the staff reconciliation entry for an ambiguous KOT. Imported directly
 // (not via the barrel) so the route and its tests share one symbol.
 import { resolvePetpoojaKotAmbiguity } from "./modules/petpooja/orderPush";
@@ -214,6 +219,8 @@ import {
   resolveKotAmbiguitySchema,
   syncMenuSchema,
   pushStockSchema,
+  reportPosSyncDivergenceSchema,
+  resolvePosSyncDivergenceSchema,
   petpoojaTestRunnerSchema,
   porterBookSchema,
   porterCancelSchema,
@@ -278,34 +285,140 @@ function enforceProductionKeysOnce(): void {
 // Rate limiting middleware
 // F4: provider webhooks arrive from shared egress IPs and monitors poll
 // /health from one IP — a single global budget 429s them during lunch rush.
-// Webhook + health/config paths skip this limiter (webhooks have their own
-// HMAC auth + event-id dedup; health is public by design).
-const WEBHOOK_RATE_LIMIT_EXEMPT_PREFIXES = [
-  "/payments/webhook",
-  "/porter/webhook",
-  "/dispatch/webhooks/borzo",
-  "/dispatch/webhooks/shadowfax",
-  "/petpooja/webhook",
-  "/petpooja/stockWebhook",
-  "/petpooja/menu-sync",
-  "/health",
-  "/config/app",
-];
+// Webhook + health/config paths skip the general limiter; webhooks instead get
+// their own, looser budget (`webhookLimiter` below), and health/config are
+// public by design.
+//
+// H4 (2026-12-02): skipping the general limiter left every inbound webhook
+// UNBOUNDED. HMAC verification and event-id dedup refuse FORGED events; they do
+// nothing about a flood of well-formed ones from one address, and each accepted
+// delivery can write an audit row and read the datastore. Webhooks therefore get
+// their own, looser budget, keyed on the same client identity, and evaluated
+// before any webhook handler runs.
+//
+// ONE predicate now decides what a webhook path IS, and BOTH limiters use it
+// (Muse review, findings 1 and 2):
+//   • Express routes are slash- and case-INSENSITIVE by default, so
+//     `/payments/webhook/` and `/PAYMENTS/WEBHOOK` reach the same handler as
+//     `/payments/webhook`. An exact-match general skip let those variants fall
+//     into the customer/staff 100-budget (a webhook-shaped URL could starve
+//     real callers), while `/dispatch/webhooks/borzo/` was counted by BOTH
+//     limiters. Normalization below makes every variant one identity.
+//   • The BARE prefix `/dispatch/webhooks/` is a 404, not a webhook: the
+//     normalizer strips the trailing slash, so it no longer spends the webhook
+//     budget, while any REAL subpath under the prefix is webhook-scoped in both
+//     limiters automatically (no frozen list to keep in sync with new routes).
+//   • The same reasoning applies to `/health/` and `/CONFIG/APP`.
+
+/** Lower-cased, trailing-slash-stripped form of a request path. `/` is kept. */
+function normalizedPath(path: string): string {
+  const lower = path.toLowerCase();
+  return lower.length > 1 ? lower.replace(/\/+$/, "") : lower;
+}
+
+/** Inbound provider callbacks that own a webhook-scoped budget. */
+const WEBHOOK_ENDPOINT_PATHS: ReadonlySet<string> = new Set(
+  [
+    "/payments/webhook",
+    "/porter/webhook",
+    "/petpooja/webhook",
+    "/petpooja/stockWebhook",
+    "/petpooja/menu-sync",
+  ].map(normalizedPath)
+);
+/**
+ * Every provider callback under this prefix counts as a webhook (nothing else
+ * lives there). Kept with its trailing slash on purpose: a normalized path never
+ * ends in `/`, so the bare prefix itself does not match — only real subpaths do.
+ */
+const DISPATCH_WEBHOOK_PATH_PREFIX = "/dispatch/webhooks/";
+/** Paths that must pass NEITHER limiter: public by design (see F4 above). */
+const PUBLIC_RATE_LIMIT_EXEMPT_PATHS: ReadonlySet<string> = new Set(
+  ["/health", "/config/app"].map(normalizedPath)
+);
+
+/** 15 minutes, shared by both budgets so their windows cannot drift apart. */
+const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
+/** General budget: customer + staff routes. */
+const GENERAL_RATE_LIMIT_MAX = 100;
+/**
+ * Webhook budget: one provider egress IP (Razorpay, Petpooja, Borzo/Shadowfax
+ * all publish from shared addresses) must survive a lunch-rush redelivery storm
+ * while still being a hard ceiling on the work one address can ask for. 600 per
+ * 15 minutes ≈ 6x the general budget, i.e. comfortably above observed provider
+ * burst rates and far below "unbounded".
+ */
+const WEBHOOK_RATE_LIMIT_MAX = 600;
+
+/**
+ * One trusted hop (Cloud Run's front end). It appends the real client as the
+ * RIGHTMOST X-Forwarded-For entry, so a client-sent leading entry cannot spoof
+ * identity; `true` would trust any chain. Shared by both limiters so a caller is
+ * always the same identity in each — extracted rather than duplicated so the two
+ * budgets can never disagree about WHO they are counting.
+ */
+function rateLimitClientKey(req: Request): string {
+  return ipKeyGenerator(
+    resolveClientAddress(req.headers["x-forwarded-for"], req.socket?.remoteAddress)
+  );
+}
+
+/** True for a path the webhook budget applies to. Shared by BOTH limiters. */
+function isWebhookRateLimitedPath(path: string): boolean {
+  const p = normalizedPath(path);
+  return WEBHOOK_ENDPOINT_PATHS.has(p) || p.startsWith(DISPATCH_WEBHOOK_PATH_PREFIX);
+}
+
+/** True for a path exempt from BOTH budgets (public by design). */
+function isPublicRateLimitExempt(path: string): boolean {
+  return PUBLIC_RATE_LIMIT_EXEMPT_PATHS.has(normalizedPath(path));
+}
+
 const limiter = rateLimit({
-  windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 100, // limit each IP to 100 requests per windowMs
+  windowMs: RATE_LIMIT_WINDOW_MS,
+  max: GENERAL_RATE_LIMIT_MAX, // limit each IP to 100 requests per windowMs
   message: { error: "Too many requests from this IP, please try again later" },
   standardHeaders: true,
   legacyHeaders: false,
-  // One trusted hop (Cloud Run's front end). It appends the real client as the
-  // RIGHTMOST X-Forwarded-For entry, so a client-sent leading entry cannot
-  // spoof identity; `true` would trust any chain.
-  keyGenerator: (req) =>
-    ipKeyGenerator(resolveClientAddress(req.headers["x-forwarded-for"], req.socket?.remoteAddress)),
+  keyGenerator: rateLimitClientKey,
   // The standardized Forwarded header is not parsed by Express; this app never
   // reads it, so silence the library's advisory for it only.
   validate: { forwardedHeader: false },
-  skip: (req) => WEBHOOK_RATE_LIMIT_EXEMPT_PREFIXES.some((p) => req.path === p),
+  // Derived from the SAME predicate the webhook budget uses, never a frozen
+  // string list: a slash/case variant routes to the webhook handler and must
+  // therefore leave the general budget alone, and a new
+  // `/dispatch/webhooks/<provider>` route is exempt here the day it exists.
+  skip: (req) => isWebhookRateLimitedPath(req.path) || isPublicRateLimitExempt(req.path),
+});
+
+/**
+ * Webhook-scoped budget. A SEPARATE limiter on purpose: its own store, its own
+ * counter. A provider's shared egress IP (or a flood against it) therefore can
+ * never exhaust the 100/15-min budget that staff and customer routes depend on,
+ * and a customer burst can never 429 a genuine delivery.
+ *
+ * Runs before body parsing and before every webhook handler, so a refused
+ * delivery costs no parser work, no HMAC verification, no datastore read and no
+ * audit row: the audit trail can only grow by (at most) one row per accepted
+ * delivery in the window, which is what bounds it.
+ *
+ * NOT a replacement for webhook AUTH: a request that passes here is still
+ * unverified — the HMAC/shape checks downstream remain the only trust decision.
+ */
+const webhookLimiter = rateLimit({
+  windowMs: RATE_LIMIT_WINDOW_MS,
+  max: WEBHOOK_RATE_LIMIT_MAX,
+  message: {
+    error: "Too many webhook deliveries from this IP, please retry later",
+    code: "WEBHOOK_RATE_LIMITED",
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: rateLimitClientKey,
+  validate: { forwardedHeader: false },
+  // Only webhook paths are counted here; every other route is the general
+  // limiter's job (and /health + /config/app are exempt from both).
+  skip: (req) => !isWebhookRateLimitedPath(req.path),
 });
 
 // Exported for behavioural route tests (they drive the real middleware chain
@@ -342,6 +455,10 @@ app.use(
 );
 
 app.use(limiter);
+// Webhook budget, applied to webhook paths only (the general limiter above
+// skips exactly those). Placed here — before body parsing and long before any
+// route — so a refused delivery never reaches a parser or a handler.
+app.use(webhookLimiter);
 
 // NOTE: body parsing is registered once, in `apiBodyParsers` below, BEFORE the
 // route definitions. Do not reintroduce a parser here.
@@ -1026,6 +1143,63 @@ app.post(
       res.status(200).json({ success: true });
     } catch (err: any) {
       res.status(staffErrorStatus(err, 500)).json({ error: err.message || "Stock push failed" });
+    }
+  }
+);
+
+// ── POS-stock divergence ledger (cross-device) ─────────────────────────────
+//
+// The 86 flow is Firestore-first, so a failed Petpooja push leaves the app and
+// the physical POS disagreeing. That disagreement is recorded here, server-side,
+// so EVERY device at the outlet sees it — the old device-local ledger only ever
+// told the tablet that happened to make the failed call.
+//
+// `pos_sync_divergences` is server-write-only (firestore.rules denies every
+// client create/update/delete) and staff read it branch-scoped, which is why
+// these two routes are the ONLY way a row is born or cleared: a forged row
+// would aim a staff "retry" at an arbitrary POS item. Brand-or-own-branch is
+// enforced inside the service (`assertBranchAccess`), the same boundary
+// /petpooja/pushStock uses.
+app.post(
+  "/pos-sync/divergences/report",
+  requireAuth,
+  requireRole(["brand_owner", "developer", "branch_owner", "branch_staff"]),
+  validateBody(reportPosSyncDivergenceSchema),
+  async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await reportPosSyncDivergence(req.body, req.user);
+      res.status(200).json(result);
+    } catch (err: any) {
+      // 409 = doc-id collision (a different outlet/item pair hashed onto this
+      // row). Never folded into the other branch's record; surfaced instead.
+      const status = err?.statusCode ?? staffErrorStatus(err, 500);
+      if (status === 409) {
+        res.status(409).json({ code: err?.code, error: err.message || "Divergence conflict" });
+        return;
+      }
+      res.status(status).json({ error: err.message || "Could not record POS divergence" });
+    }
+  }
+);
+
+app.post(
+  "/pos-sync/divergences/resolve",
+  requireAuth,
+  requireRole(["brand_owner", "developer", "branch_owner", "branch_staff"]),
+  validateBody(resolvePosSyncDivergenceSchema),
+  async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await resolvePosSyncDivergence(req.body, req.user);
+      // 200 with cleared:false for an already-cleared row: every device retries
+      // independently and the second one must not be shown an error.
+      res.status(200).json(result);
+    } catch (err: any) {
+      const status = err?.statusCode ?? staffErrorStatus(err, 500);
+      if (status === 409) {
+        res.status(409).json({ code: err?.code, error: err.message || "Divergence conflict" });
+        return;
+      }
+      res.status(status).json({ error: err.message || "Could not clear POS divergence" });
     }
   }
 );
@@ -2558,30 +2732,6 @@ export const restoreSoldOutItems = onSchedule(
     console.log(
       `[SoldOutTimer] restored=${result!.restoredCount} skipped=${result!.skippedCount} posSynced=${result!.posSynced} posFailed=${result!.posFailed}`
     );
-  }
-);
-
-export const retryRouteTransfers = onSchedule(
-  {
-    region: REGION,
-    schedule: "*/5 * * * *", // Every 5 minutes
-    timeZone: "Asia/Kolkata",
-    // Stress sweep 2026-10-24 (M2): 40 claimed docs × up-to-45s gateway
-    // budget overruns the 60s v2 default and dies mid-claim. 9 minutes
-    // bounds it comfortably (worst case ~450s).
-    timeoutSeconds: 540,
-  },
-  async () => {
-    const { ran, result } = await withSchedulerLock(
-      "retry-route-transfers",
-      4 * 60 * 1000,
-      () => retryPendingRouteTransfersWorker()
-    );
-    if (!ran) {
-      console.log("[Route Transfer Retry Worker] previous tick still running — skipped");
-      return;
-    }
-    console.log(`[Route Transfer Retry Worker] Retried ${result!.retriedCount} transfers`);
   }
 );
 

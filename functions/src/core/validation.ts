@@ -172,6 +172,34 @@ export const pushStockSchema = z.object({
   inStock: z.boolean(),
 });
 
+/**
+ * POS-sync divergence ledger (server-owned `pos_sync_divergences`).
+ *
+ * `itemId` is the PETPOOJA item id — the retry's re-push target — not the
+ * Firestore product doc id. `productId` rides along for menu-name rendering
+ * only. Ids are bounded to the doc-id charset because they are concatenated
+ * into the row id (`{branchId}_{itemId}`); `lastError` is bounded because it is
+ * rendered verbatim to staff and would otherwise be an unbounded client string
+ * in a document every device at the outlet reads.
+ */
+const posSyncIdentifier = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
+
+export const reportPosSyncDivergenceSchema = z.object({
+  branchId: posSyncIdentifier,
+  itemId: posSyncIdentifier,
+  productId: posSyncIdentifier.optional(),
+  wantInStock: z.boolean(),
+  lastError: z.string().max(300).optional(),
+  // Epoch ms of the failed attempt. Present only for a FAILED RETRY: `attempts`
+  // counts retries, and the server ignores a value it has already counted.
+  attemptedAtMs: z.number().int().finite().nonnegative().optional(),
+});
+
+export const resolvePosSyncDivergenceSchema = z.object({
+  branchId: posSyncIdentifier,
+  itemId: posSyncIdentifier,
+});
+
 // MT-01: Petpooja sandbox test relay. scenarioId is bounded (not enum'd) so
 // new sandbox scenarios can ship without a schema change — the runner itself
 // rejects unknown ids with the valid catalog in the error message.
