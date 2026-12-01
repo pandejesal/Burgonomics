@@ -1,15 +1,14 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 /**
- * F5a — a settlement must never be lost when the webhook dies after CONFIRMED.
+ * F5a — the retired per-order Route settlement lane.
  *
- * The webhook confirms and only then runs the split. If the process dies in
- * between (and the kitchen moves the order on), the old code left no transfer
- * status at all, so nothing ever retried it and the branch was never paid.
- *
- * The confirm transaction now stamps `routeTransferStatus: "pending_retry"` +
- * `routeTransferRetryCount: 0` when no lane exists, and the retry worker
- * finishes the order using F5 (hold exactly once, stamped amount, one transfer).
+ * The webhook confirm transaction used to stamp
+ * `routeTransferStatus: "pending_retry"` + `routeTransferRetryCount: 0` when no
+ * lane existed, so the retry worker could finish a crashed confirmation. The
+ * worker and the lane are gone, so a confirmation now writes no settlement
+ * field at all. These tests pin that: nothing is stamped for a fresh order, and
+ * an existing lane is never overwritten by a confirmation.
  *
  * Hermetic: in-memory Firestore, mock gateway, no network.
  */
@@ -113,11 +112,8 @@ vi.mock("firebase-admin", () => {
 });
 
 import { webhookConfirmSettlementFields } from "../src/modules/payments/webhookHandler";
-import { retryPendingRouteTransfersWorker } from "../src/modules/payments/routeTransfers";
-import { istMonthKey, branchMonthlyFeeId } from "../src/modules/payments/monthlyFee";
 import { config } from "../src/config/env";
 
-const BRANCH = "branch_settle";
 let prevMock: any;
 
 beforeEach(() => {
@@ -130,16 +126,15 @@ afterEach(() => {
   config.mock = { ...prevMock.mock };
 });
 
-describe("F5a durable settlement marker", () => {
-  it("stamps pending_retry + retryCount 0 when the order has no lane yet", () => {
-    expect(webhookConfirmSettlementFields({})).toEqual({
-      routeTransferStatus: "pending_retry",
-      routeTransferRetryCount: 0,
-    });
-    expect(webhookConfirmSettlementFields({ status: { code: "PLACED" } })).toEqual({
-      routeTransferStatus: "pending_retry",
-      routeTransferRetryCount: 0,
-    });
+describe("F5a retired per-order settlement lane", () => {
+  it("writes no settlement stamp for an order with no lane yet", () => {
+    const fields = webhookConfirmSettlementFields({});
+    expect(fields).toEqual({});
+    expect(fields).not.toHaveProperty("routeTransferStatus");
+    expect(fields).not.toHaveProperty("routeTransferRetryCount");
+    // A placed order without a lane is equally untouched: the retired lane had
+    // no drainer, so a confirmation must not park one.
+    expect(webhookConfirmSettlementFields({ status: { code: "PLACED" } })).toEqual({});
   });
 
   it("never overwrites an existing settlement lane", () => {
@@ -155,60 +150,5 @@ describe("F5a durable settlement marker", () => {
         webhookConfirmSettlementFields({ routeTransferStatus: status })
       ).toEqual({});
     }
-  });
-
-  it("22a: the worker finishes a webhook-confirmed order after the crash — hold and transfer exactly once", async () => {
-    const monthKey = istMonthKey();
-    // ₹2,000 already collected this month; ₹1,000 earnings → ₹500 held, ₹500 paid.
-    savedDocs[`branch_monthly_fees/${branchMonthlyFeeId(BRANCH, monthKey)}`] = {
-      branchId: BRANCH,
-      monthKey,
-      feePaise: 250000,
-      feeCollectedPaise: 200000,
-      razorpayOrders: 4,
-      razorpayEarnedPaise: 200000,
-      razorpayRefundedPaise: 0,
-    };
-    savedDocs[`branches/${BRANCH}`] = { razorpayAccountId: "acc_settle01" };
-    // Exactly the doc the webhook leaves behind if it died after CONFIRMED:
-    // paid + CONFIRMED-in-later-state (PREPARING), no settlement lane yet.
-    savedDocs["orders/ord_dead_webhook"] = {
-      id: "ord_dead_webhook",
-      branchId: BRANCH,
-      status: { code: "PREPARING", terminal: false },
-      paymentStatus: "completed",
-      payment: {
-        razorpayPaymentId: "pay_dead_webhook",
-        capturedAmountPaise: 100000,
-      },
-      pricing: {
-        grandTotal: 1000,
-        split: { branchTransferPaise: 100000, courierFeePaise: 0 },
-      },
-      routeTransferStatus: "pending_retry",
-      routeTransferRetryCount: 0,
-    };
-
-    const first = await retryPendingRouteTransfersWorker();
-    expect(first.retriedCount).toBe(0);
-    const order = savedDocs["orders/ord_dead_webhook"];
-    expect(order?.monthlyFeeHold).toBeUndefined();
-    expect(order?.["payment.routeTransfer"]).toBeUndefined();
-    expect(order?.routeTransferStatus).toBe("pending_retry");
-    // The retired rail cannot mutate the fee ledger: it stays at its seeded state.
-    expect(savedDocs[`branch_monthly_fees/${branchMonthlyFeeId(BRANCH, monthKey)}`]).toMatchObject({
-      feeCollectedPaise: 200000,
-      razorpayOrders: 4,
-      razorpayEarnedPaise: 200000,
-    });
-    // The customer's order keeps its later state.
-    expect(order.status.code).toBe("PREPARING");
-
-    // A second worker tick finds nothing pending_retry: no second hold, no
-    // second transfer.
-    const second = await retryPendingRouteTransfersWorker();
-    expect(second.retriedCount).toBe(0);
-    expect(savedDocs[`branch_monthly_fees/${branchMonthlyFeeId(BRANCH, monthKey)}`].feeCollectedPaise).toBe(200000);
-    expect(savedDocs["orders/ord_dead_webhook"]["payment.routeTransfer"]).toBeUndefined();
   });
 });

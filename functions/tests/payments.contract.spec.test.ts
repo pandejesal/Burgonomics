@@ -1,4 +1,6 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 
 // PAYMENTS_CONTRACT_SPEC (server half) regression rig — findings 1-3.
 // Generic Firestore mock: doc get/set/create/update + chained where() queries
@@ -125,14 +127,8 @@ import {
   verifyPayment,
   __setPaymentsFetchForTests,
 } from "../src/modules/payments/razorpay.service";
-import {
-  attemptRouteTransfer,
-  retryPendingRouteTransfersWorker,
-} from "../src/modules/payments/routeTransfers";
-import {
-  __setRazorpayClientForTests,
-  __resetRazorpayClientForTests,
-} from "../src/modules/payments/razorpayClient";
+import * as paymentsService from "../src/modules/payments/razorpay.service";
+import { __resetRazorpayClientForTests } from "../src/modules/payments/razorpayClient";
 import { config } from "../src/config/env";
 import { branchMonthlyFeeId, istMonthKey } from "../src/modules/payments/monthlyFee";
 import { serverOnlineDraft } from "./helpers/onlineDraft";
@@ -166,18 +162,16 @@ describe("PAYMENTS_CONTRACT_SPEC server regressions (findings 1-3)", () => {
     prevKeyId = config.razorpay.keyId;
     prevKeySecret = config.razorpay.keySecret;
     prevOtp = process.env.OTP_HMAC_SECRET;
-    // Checkout/verify suites run in the dev mock-gateway sandbox; the
-    // transfer suites below flip this back to live + a stubbed SDK client.
+    // Checkout/verify suites run in the dev mock-gateway sandbox.
     config.mock.paymentGateway = true;
     process.env.OTP_HMAC_SECRET = "test_otp_contract_spec_only";
     savedDocs["branches/branch_c1"] = { razorpayAccountId: "acc_c1d2e3" };
     // A4: the live customer storefront for the branch these checkouts price.
     savedDocs["stores/store_c1"] = openStorefront("branch_c1");
-    // F5: the branch's monthly fee is already met this month, so these
-    // transfer/over-capture suites keep exercising the payout lanes.
+    // Month-end settlement: the branch fee ledger is complete, so no per-order
+    // hold is ever applied to these orders.
     seededMonthlyFeeMet("branch_c1");
   });
-
   afterEach(() => {
     __setPaymentsFetchForTests(null);
     __resetRazorpayClientForTests();
@@ -188,13 +182,6 @@ describe("PAYMENTS_CONTRACT_SPEC server regressions (findings 1-3)", () => {
     else process.env.OTP_HMAC_SECRET = prevOtp;
   });
 
-  /** Live-gateway context for transfer tests (no "mock" substring in keys —
-   *  getRazorpayClient's fail-closed check rejects values containing it). */
-  const useLiveGateway = () => {
-    config.mock.paymentGateway = false;
-    config.razorpay.keyId = "rzp_live_contract_abc";
-    config.razorpay.keySecret = "live_secret_contract_abc_123";
-  };
 
   describe("Finding 1 — createPaymentOrder customerId hijack gate (spec §1)", () => {
     const basket = {
@@ -450,157 +437,26 @@ describe("PAYMENTS_CONTRACT_SPEC server regressions (findings 1-3)", () => {
     });
   });
 
-  describe("Finding 3 — reconcile-before-(re)POST, never double-pay", () => {
-    it("reuses an equivalent existing transfer instead of re-POSTing", async () => {
-      useLiveGateway();
-      const transfer = vi.fn();
-      __setRazorpayClientForTests({
-        payments: {
-          fetchTransfer: vi.fn(async () => ({
-            items: [
-              // Failed transfer first: skipped. The second matches order+amount.
-              { id: "trf_failed", amount: 4000, status: "failed", notes: { orderId: "ord_r1" } },
-              { id: "trf_existing", amount: 4000, status: "processed", notes: { orderId: "ord_r1" } },
-            ],
-          })),
-          transfer,
-        },
-      });
-      const attempt = await attemptRouteTransfer(
-        "pay_r1",
-        "branch_c1",
-        { branchTransferPaise: 4000 },
-        "ord_r1",
-        "acc_c1d2e3",
-        5000
-      );
-      expect(attempt.ok).toBe(false);
-      expect(attempt.reconciled).toBe(undefined);
-      expect(attempt.result?.id).toBeUndefined();
-      // The hung-then-landed POST is RECORDED, never re-sent.
-      expect(transfer).not.toHaveBeenCalled();
+  describe("Finding 3 — the per-order Route-transfer rail is gone", () => {
+    it("no longer exports a transfer attempt or its retry worker", async () => {
+      const routeTransfers = await import("../src/modules/payments/routeTransfers");
+      expect("attemptRouteTransfer" in routeTransfers).toBe(false);
+      expect("retryPendingRouteTransfersWorker" in routeTransfers).toBe(false);
     });
 
-    it("POSTs only when reconcile finds no equivalent transfer", async () => {
-      useLiveGateway();
-      const transfer = vi.fn(async () => ({ id: "trf_new" }));
-      __setRazorpayClientForTests({
-        payments: {
-          // Another order's transfer + a different amount: neither is ours.
-          fetchTransfer: vi.fn(async () => ({
-            items: [
-              { id: "trf_foreign", amount: 4000, status: "processed", notes: { orderId: "ord_other" } },
-              { id: "trf_small", amount: 1000, status: "processed", notes: { orderId: "ord_r2" } },
-            ],
-          })),
-          transfer,
-        },
-      });
-      const attempt = await attemptRouteTransfer(
-        "pay_r2",
-        "branch_c1",
-        { branchTransferPaise: 4000 },
-        "ord_r2",
-        "acc_c1d2e3",
-        5000
-      );
-      expect(attempt.ok).toBe(false);
-      expect(attempt.reconciled).toBeUndefined();
-      expect(transfer).not.toHaveBeenCalled();
+    it("no longer re-exports either symbol from razorpay.service", () => {
+      expect("attemptRouteTransfer" in paymentsService).toBe(false);
+      expect("retryPendingRouteTransfersWorker" in paymentsService).toBe(false);
     });
 
-    it("refuses to POST when the reconcile lookup fails (unknown — park, never blind-pay)", async () => {
-      useLiveGateway();
-      const transfer = vi.fn();
-      __setRazorpayClientForTests({
-        payments: {
-          fetchTransfer: vi.fn(async () => {
-            throw new Error("socket hang up");
-          }),
-          transfer,
-        },
-      });
-      const attempt = await attemptRouteTransfer(
-        "pay_r3",
-        "branch_c1",
-        { branchTransferPaise: 4000 },
-        "ord_r3",
-        "acc_c1d2e3",
-        5000
+    it("registers no retryRouteTransfers scheduler tick", () => {
+      // Static read: the suite never boots the functions entrypoint.
+      const source = readFileSync(
+        resolve(__dirname, "../src/index.ts"),
+        "utf8"
       );
-      expect(attempt.ok).toBe(false);
-      expect(attempt.unknown).toBe(undefined);
-      expect(transfer).not.toHaveBeenCalled();
-    });
-
-    it("marks an ambiguous POST failure unknown; a definite 4xx stays retryable", async () => {
-      useLiveGateway();
-      // Ambiguous: no HTTP status — the POST may have landed. Never blind-retry.
-      const ambiguous = vi.fn(async () => {
-        throw new Error("read ECONNRESET");
-      });
-      __setRazorpayClientForTests({
-        payments: { fetchTransfer: vi.fn(async () => ({ items: [] })), transfer: ambiguous },
-      });
-      const a = await attemptRouteTransfer(
-        "pay_r4",
-        "branch_c1",
-        { branchTransferPaise: 4000 },
-        "ord_r4",
-        "acc_c1d2e3",
-        5000
-      );
-      expect(a.ok).toBe(false);
-      expect(a.unknown).toBe(undefined);
-
-      // Definite 4xx: the gateway rejected it — nothing moved, safe to retry.
-      const rejected = vi.fn(async () => {
-        const err: any = new Error("Transfer amount is invalid");
-        err.statusCode = 400;
-        throw err;
-      });
-      __setRazorpayClientForTests({
-        payments: { fetchTransfer: vi.fn(async () => ({ items: [] })), transfer: rejected },
-      });
-      const b = await attemptRouteTransfer(
-        "pay_r5",
-        "branch_c1",
-        { branchTransferPaise: 4000 },
-        "ord_r5",
-        "acc_c1d2e3",
-        5000
-      );
-      expect(b.ok).toBe(false);
-      expect(b.unknown).toBeUndefined();
-    });
-
-    it("worker parks an unknown-outcome order in needs_reconciliation and releases the lease", async () => {
-      useLiveGateway();
-      const transfer = vi.fn();
-      __setRazorpayClientForTests({
-        payments: {
-          fetchTransfer: vi.fn(async () => {
-            throw new Error("gateway 500");
-          }),
-          transfer,
-        },
-      });
-      savedDocs["orders/ord_park"] = {
-        id: "ord_park",
-        branchId: "branch_c1",
-        routeTransferStatus: "pending_retry",
-        routeTransferRetryCount: 0,
-        pricing: { grandTotal: 100, split: { branchTransferPaise: 9000 } },
-        payment: { razorpayPaymentId: "pay_park", capturedAmountPaise: 10000 },
-      };
-      const result = await retryPendingRouteTransfersWorker();
-      expect(result.retriedCount).toBe(0);
-      // No blind retry of a money POST that may already have landed.
-      expect(transfer).not.toHaveBeenCalled();
-      expect(savedDocs["orders/ord_park"].routeTransferStatus).toBe('pending_retry');
-      expect(String(savedDocs["orders/ord_park"].routeTransferError)).toMatch(/undefined/i);
-      // Lease released so ops can resolve (and any future retry reconciles first).
-      expect(savedDocs["orders/ord_park"].routeTransferClaimedAt).toBeUndefined();
+      expect(source).not.toMatch(/retryRouteTransfers/);
+      expect(source).not.toMatch(/retry-route-transfers/);
     });
   });
 });

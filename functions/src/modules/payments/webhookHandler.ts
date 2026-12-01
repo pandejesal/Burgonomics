@@ -123,15 +123,21 @@ async function findOrdersByCapturedPaymentId(paymentId: string): Promise<any[]> 
 }
 
 /**
- * F5a: fields the webhook's confirm transaction must add so a settlement is
- * never lost when the process dies between CONFIRMED and the split. Only when
- * the order has no settlement lane yet — an existing lane (including a terminal
- * one) is never rewritten by a confirmation.
+ * F5a: RETIRED — the per-order Route settlement lane.
+ *
+ * This used to stamp the per-order settlement lane (a `routeTransferStatus` of
+ * `pending_retry`, plus `routeTransferRetryCount: 0`) inside the confirm
+ * transaction so a crash between CONFIRMED and the split left an order the
+ * retry worker could finish. That worker is gone and nothing in `src/` reads
+ * that lane any more, so the stamp only parked orders with no drainer.
+ *
+ * A confirmation now writes NO settlement field: a fresh order gets none, and an
+ * existing lane (`transferred` / `transferring` / `not_required` /
+ * `needs_reconciliation` / `failed`) is never touched — the never-overwrite
+ * invariant the caller relies on holds trivially.
  */
-export function webhookConfirmSettlementFields(freshOrder: any): Record<string, any> {
-  const existing = freshOrder?.routeTransferStatus;
-  if (typeof existing === "string" && existing) return {};
-  return { routeTransferStatus: "pending_retry", routeTransferRetryCount: 0 };
+export function webhookConfirmSettlementFields(_freshOrder: any): Record<string, any> {
+  return {};
 }
 
 /**
@@ -1070,9 +1076,9 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
             {
               ...basePayload,
               payment: settledPayment,
-              // F5a: durable settlement lane in the SAME transaction as
-              // CONFIRMED, so a crash before the split leaves an order the
-              // retry worker can finish.
+              // F5a: the retired per-order Route lane writes nothing here — a
+              // fresh order gets no settlement stamp and an existing lane is
+              // never rewritten by a confirmation.
               ...webhookConfirmSettlementFields(fresh),
               // C11: the POS sync is QUEUED here, never awaited in the request.
               ...webhookConfirmPosSyncFields(fresh),

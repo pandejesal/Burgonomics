@@ -596,7 +596,8 @@ describe("payment confirmation concurrency (webhook path)", () => {
     const order = docs.get("orders/order_race_1")!.data;
     expect(order.paymentStatus).toBe("completed");
     expect(order.status).toMatchObject({ code: "CONFIRMED" });
-    expect(order.routeTransferStatus).toBe('pending_retry');
+    // F5a retired: no per-order settlement lane is stamped on confirm.
+    expect(order.routeTransferStatus).toBeUndefined();
     expect(order).toBeDefined();
     // C11: the POS sync is QUEUED in the confirm transaction — the webhook must
     // answer inside Razorpay's 5 s budget instead of awaiting the 15 s POS POST.
@@ -698,7 +699,8 @@ describe("payment confirmation concurrency (webhook path)", () => {
     const order = docs.get("orders/order_race_1")!.data;
     expect(order.paymentStatus).toBe("completed");
     expect(order.status).toMatchObject({ code: "CONFIRMED" });
-    expect(order.routeTransferStatus).toBe('pending_retry');
+    // F5a retired: no per-order settlement lane is stamped on confirm.
+    expect(order.routeTransferStatus).toBeUndefined();
     // C11: both deliveries converge on ONE queued POS row (`pending_retry` is a
     // single lane keyed by the order), and neither rings the kitchen.
     expect(order.petpoojaStatus).toBe("pending_retry");
