@@ -1,5 +1,8 @@
 import { db } from "../../core/firebase";
-import { debitRedeemedCoins } from "../customers/customerCoins";
+import {
+  debitRedeemedCoinsInTx,
+  type CoinRedemptionDebit,
+} from "../customers/customerCoins";
 import {
   coinReservationId,
   isLiveReservation,
@@ -14,28 +17,43 @@ import {
  *
  * `debitRedeemedCoins` alone clamped the debit to the remaining balance, so a
  * discount could be honoured while the coins behind it had been spent on a
- * different order. This consumes the reservation and the balance in ONE
- * transaction, so what is debited is exactly what was reserved.
+ * different order. This consumes the reservation AND debits the balance in ONE
+ * transaction ("all reads, then all writes"), so what is debited is exactly
+ * what the reservation held. A spend that races the capture now conflicts on
+ * the balance read instead of landing between two steps and shrinking the debit.
  *
- * Three outcomes, all honest:
- *  - live reservation  → consume it, then debit those exact coins;
- *  - already consumed  → no-op (the deterministic ledger row replays);
- *  - released/absent   → debit NOTHING and report `reservation_released`: the
+ * Every outcome is honest:
+ *  - live reservation   → consume it and debit those exact coins, atomically;
+ *  - already consumed   → replay the deterministic ledger row. If a crash under
+ *    the OLD two-step path consumed the reservation without debiting, the same
+ *    transaction completes that debit — and from here on the half-state is
+ *    unreachable;
+ *  - released / expired → debit NOTHING and report `reservation_released`: the
  *    coins were handed back (expired intent / cancelled order) while the
  *    payment was in flight, and taking them now would punish the customer for
  *    a race the system caused. The caller compensates with the automatic
- *    refund path (P1-C) when a discount can no longer be funded.
+ *    refund path (P1-C) when a discount can no longer be funded;
+ *  - no reservation     → debit NOTHING and report `nothing_reserved`. There is
+ *    deliberately NO free-form fallback any more: a debit no reservation can
+ *    prove is exactly the unfunded discount this module exists to stop.
  *
- * UNREACHABLE AT LAUNCH (D31-D33): checkout refuses any redemption, no
- * reservation is created, and nothing on the payment lane calls this. Kept
- * beside the reservation module for a future, explicitly enabled launch.
+ * REACHABILITY (D31-D33). Read this before wiring it up:
+ *  - Redemption is refused at intent creation — `resolveRedeemableCoins`
+ *    throws `COIN_REDEMPTION_DISABLED` while `config.loyalty.redemptionEnabled`
+ *    is false — so `createPaymentOrder` never reserves coins, and no payment
+ *    confirmation path calls into this file today.
+ *  - `ensureRedeemedCoinsFunded` below IS the caller of
+ *    `debitRedeemedCoinsIfReserved`, but it is itself exported for a future,
+ *    explicitly enabled launch (it imports `resolveIntentRedemption` lazily and
+ *    nothing on the capture lane imports it).
+ *  - So: reachable only through the funding gate, which nothing invokes yet.
+ *    Enabling the flag WITHOUT wiring that gate into fulfilment would restore
+ *    the unfunded-discount hole; both belong in one change.
  */
 export async function debitRedeemedCoinsIfReserved(input: {
   customerId: string;
   orderId: string;
   razorpayOrderId: string;
-  /** Fallback when the customer's intent carried no reservation record. */
-  coins?: number;
 }): Promise<{
   debited: number;
   balanceAfter: number;
@@ -60,49 +78,61 @@ export async function debitRedeemedCoinsIfReserved(input: {
       ? reservationDoc(snap.data() as any)
       : null;
 
+    // Nothing backs this debit. The old free-form fallback (debit whatever the
+    // caller claimed) is gone on purpose: it took coins with no reservation.
     if (!reservation) {
-      // No reservation: the old free-form path (legacy intent) still holds a
-      // redeemable amount — debit it so a discount is never free.
-      return { decision: "legacy" as const, coins: Math.floor(Number(input.coins) || 0) };
+      return { decision: "nothing_reserved" as const };
     }
-    if (reservation.status === "consumed") {
-      return { decision: "already" as const, coins: reservation.coins };
+    // A reservation written for somebody else cannot fund this capture. Take
+    // nothing rather than debit the wrong customer, and let the funding gate
+    // report it unfunded.
+    if (reservation.customerId !== customerId) {
+      console.warn(
+        `[Coins] reservation ${coinReservationId(razorpayOrderId)} belongs to a different customer — refusing to debit.`
+      );
+      return { decision: "nothing_reserved" as const };
     }
-    if (reservation.status !== "reserved" || !isLiveReservation(reservation, Date.now())) {
+    if (
+      reservation.status === "released" ||
+      (reservation.status === "reserved" && !isLiveReservation(reservation, Date.now()))
+    ) {
       // Released, or never completed: nothing to take.
-      return { decision: "released" as const, coins: 0 };
+      return { decision: "released" as const };
     }
-    consumeReservedCoinsInTx(tx, reservation);
-    // The account entry is removed with a field delete, so no account read is
-    // needed here any more.
-    releaseAccountEntryInTx(tx, reservation);
-    return { decision: "consume" as const, coins: reservation.coins };
+
+    const live = reservation.status === "reserved";
+    // Fail closed on anything else: only a LIVE reservation (take it now) or an
+    // already CONSUMED one (finish a crash-interrupted take) may move coins. An
+    // unrecognised status is not permission to debit.
+    if (!live && reservation.status !== "consumed") {
+      return { decision: "released" as const };
+    }
+    // READ ORDER MATTERS: Firestore requires every read before the first write,
+    // so the debit (which reads the ledger row and the balance) runs before the
+    // consume writes — all inside this one transaction.
+    const debit = await debitRedeemedCoinsInTx(tx, {
+      customerId,
+      coins: reservation.coins,
+      orderId,
+      razorpayOrderId,
+    });
+    if (live) {
+      consumeReservedCoinsInTx(tx, reservation);
+      // The account entry is removed with a field delete, so no account read is
+      // needed here any more.
+      releaseAccountEntryInTx(tx, reservation);
+    }
+    return { decision: "debited" as const, debit };
   });
 
   if (outcome.decision === "released") {
     return { debited: 0, balanceAfter: 0, alreadyDone: true, reason: "reservation_released" };
   }
-  if (outcome.coins <= 0) {
+  if (outcome.decision === "nothing_reserved") {
     return { debited: 0, balanceAfter: 0, alreadyDone: true, reason: "nothing_reserved" };
   }
-  if (outcome.decision === "already") {
-    // Deterministic ledger row already exists; `debitRedeemedCoins` replays it.
-    const replay = await debitRedeemedCoins({
-      customerId,
-      coins: outcome.coins,
-      orderId,
-      razorpayOrderId,
-    });
-    return { ...replay, reason: "debited" as const };
-  }
-
-  const debit = await debitRedeemedCoins({
-    customerId,
-    coins: outcome.coins,
-    orderId,
-    razorpayOrderId,
-  });
-  return { ...debit, reason: "debited" as const };
+  const debit: CoinRedemptionDebit = outcome.debit;
+  return { ...debit, reason: "debited" };
 }
 
 export type RedeemedCoinFundingOutcome =
@@ -111,16 +141,19 @@ export type RedeemedCoinFundingOutcome =
   | { outcome: "unfunded"; coins: number };
 
 /**
- * P1-H/P1-I money gate: prove the Gril-Coins behind a captured discount are
+ * P1-H/P1-I money gate: prove the Grill-Coins behind a captured discount are
  * still fundable BEFORE the order is fulfilled.
  *
  * The intent stays payable for 24h and a reservation can be released inside
  * that window (cancelled attempt, crashed checkout, an old 40-minute
  * reservation). Fulfilling anyway would hand out a discount the customer never
- * paid for. So a released reservation is RE-ACQUIRED against the live balance
- * and debited; only when the coins are genuinely gone does this report
- * `unfunded`, and the caller compensates with a full automatic refund instead
- * of fulfilling.
+ * paid for. So a reservation that is gone — released, expired, or never
+ * created — is RE-ACQUIRED against the live balance and debited; only when the
+ * coins are genuinely gone does this report `unfunded`, and the caller
+ * compensates with a full automatic refund instead of fulfilling.
+ *
+ * A debit that moved ZERO coins is also `unfunded`: reporting it as funded is
+ * the "discount with nothing behind it" defect in a different disguise.
  */
 export async function ensureRedeemedCoinsFunded(input: {
   razorpayOrderId: string;
@@ -137,14 +170,17 @@ export async function ensureRedeemedCoinsFunded(input: {
     customerId: redemption.customerId,
     orderId,
     razorpayOrderId,
-    coins: redemption.coins,
   });
-  if (first.reason !== "reservation_released") {
-    return { outcome: "funded", coins: first.debited, reacquired: false };
+  if (first.reason === "guest") return { outcome: "no_redemption" };
+  if (first.reason === "debited") {
+    return first.debited > 0
+      ? { outcome: "funded", coins: first.debited, reacquired: false }
+      : { outcome: "unfunded", coins: redemption.coins };
   }
 
-  // The funding was handed back while the payment was in flight. Re-acquire
-  // exactly the coins the discount is worth, if the customer still has them.
+  // No live reservation funds this discount any more (released while the
+  // payment was in flight, expired, or never written). Re-acquire exactly the
+  // coins the discount is worth, if the customer still has them.
   const { reserveRedeemedCoins } = await import("./coinReservations");
   try {
     await reserveRedeemedCoins({
@@ -160,13 +196,9 @@ export async function ensureRedeemedCoinsFunded(input: {
     customerId: redemption.customerId,
     orderId,
     razorpayOrderId,
-    coins: redemption.coins,
   });
   if (second.reason === "debited" && second.debited > 0) {
     return { outcome: "funded", coins: second.debited, reacquired: true };
-  }
-  if (second.reason === "debited" && second.alreadyDone) {
-    return { outcome: "funded", coins: redemption.coins, reacquired: true };
   }
   return { outcome: "unfunded", coins: redemption.coins };
 }
