@@ -118,6 +118,32 @@ const { mockDb, savedDocs } = vi.hoisted(() => {
           };
           return realQuery;
         }
+        // `stores`/`admin_stores` are queried for REAL: the outlet gate resolves
+        // a branch's live storefront by `partnerBranchId` (A4), so a storefront
+        // seeded in this fixture is found exactly as production data is.
+        if (colName === "stores" || colName === "admin_stores") {
+          const filters: Array<[string, any]> = [[field, val]];
+          const realStoreQuery: any = {
+            where: (f2: string, o2: string, v2: any) => {
+              filters.push([f2, v2]);
+              return realStoreQuery;
+            },
+            limit: () => realStoreQuery,
+            get: async () => {
+              const found = Object.entries(savedDocs)
+                .filter(([p]) => p.startsWith(`${colName}/`))
+                .filter(([, d]) =>
+                  filters.every(([f, v]) => (d as any)?.[f] === v)
+                )
+                .map(([p, d]) => {
+                  const id = p.slice(colName.length + 1);
+                  return { id, ref: docRef(colName, id), data: () => d };
+                });
+              return { empty: found.length === 0, docs: found };
+            },
+          };
+          return realStoreQuery;
+        }
         const query = {
           where: (f2: string, o2: string, v2: any) => query,
           limit: (n: number) => ({
@@ -203,6 +229,7 @@ import {
 } from "../src/modules/porter/porter.service";
 import { config } from "../src/config/env";
 import { serverOnlineDraft } from "./helpers/onlineDraft";
+import { openStorefront } from "./helpers/storefronts";
 import { computeHmacSha256 } from "../src/core/security";
 import { branchMonthlyFeeId, istMonthKey } from "../src/modules/payments/monthlyFee";
 
@@ -226,6 +253,8 @@ describe("End-to-End Platform Integration Flow", () => {
     config.porter.webhookSecret = TEST_PORTER_WEBHOOK_SECRET;
     prevOtpSecret = process.env.OTP_HMAC_SECRET;
     process.env.OTP_HMAC_SECRET = "test_otp_hmac_e2e_only";
+    // A4: the branch this lifecycle orders from has a live customer storefront.
+    savedDocs["stores/store_cg_road"] = openStorefront("branch_ahmedabad_cg_road");
   });
   afterEach(() => {
     config.mock.paymentGateway = prevMocks.pg;

@@ -86,6 +86,7 @@ import {
 import { calculateOrderPricing } from "../src/modules/payments/pricing.engine";
 import { resolveCheckoutFees } from "../src/modules/payments/checkoutFees";
 import { config } from "../src/config/env";
+import { openStorefront } from "./helpers/storefronts";
 
 const BRANCH = "branch_demo";
 const logs = () =>
@@ -111,6 +112,9 @@ function seedBranch(packaging: any, extra: Record<string, any> = {}) {
     ...(packaging === undefined ? {} : { packaging }),
     ...extra,
   };
+  // A4: the branch's live customer storefront (production data links every
+  // storefront to its branch; a branch without one is not orderable).
+  savedDocs["stores/store_demo"] = openStorefront(BRANCH);
   clearBranchPricingCache();
 }
 
@@ -169,6 +173,7 @@ describe("P2 one documented packaging rule", () => {
     seedBranch(DOC_PACKAGING);
     const takeaway = await resolveCheckoutFees({
       branchId: BRANCH,
+      storeId: "store_demo",
       orderType: "takeaway",
       customerId: "uid_1",
     });
@@ -176,6 +181,7 @@ describe("P2 one documented packaging rule", () => {
 
     const dinein = await resolveCheckoutFees({
       branchId: BRANCH,
+      storeId: "store_demo",
       orderType: "dinein",
       customerId: "uid_1",
     });
@@ -183,6 +189,7 @@ describe("P2 one documented packaging rule", () => {
 
     const delivery = await resolveCheckoutFees({
       branchId: BRANCH,
+      storeId: "store_demo",
       orderType: "delivery",
       dropLat: 23.0338,
       dropLng: 72.5262,
@@ -199,6 +206,7 @@ describe("P2 one documented packaging rule", () => {
 
     const endpoint = await resolveCheckoutFees({
       branchId: BRANCH,
+      storeId: "store_demo",
       orderType: "takeaway",
       customerId: "uid_1",
     });

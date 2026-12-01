@@ -191,6 +191,7 @@ import {
 import { computeHmacSha256 } from "../src/core/security";
 import { config } from "../src/config/env";
 import { serverOnlineDraft } from "./helpers/onlineDraft";
+import { openStorefront } from "./helpers/storefronts";
 
 const SECRET = "p1f_secret";
 /** Real Razorpay signature shape: HMAC-SHA256("<order>|<payment>", secret). */
@@ -220,6 +221,8 @@ const seedBranch = () => {
     pricing: { packagingFee: 0, deliveryFee: 0, taxRate: 0 },
     items: [],
   });
+  // A4: the branch's live customer storefront.
+  docs.set("stores/store_a", openStorefront("branch_a"));
   // Real catalog docs: the pricing engine refuses a line it cannot verify.
   docs.set("products/p1", {
     id: "p1",

@@ -15,6 +15,22 @@ const { docs, db } = vi.hoisted(() => {
         path: `${name}/${id}`,
         get: async () => ({ exists: Object.hasOwn(docs, `${name}/${id}`), data: () => docs[`${name}/${id}`] }),
       }),
+      // The canonical storefront resolver finds a branch's storefront by
+      // querying the collection, exactly as production reads it.
+      where: (field: string, _op: string, value: any) => ({
+        limit: () => ({
+          get: async () => {
+            const found = Object.keys(docs)
+              .filter((path) => path.startsWith(`${name}/`))
+              .filter((path) => docs[path]?.[field] === value)
+              .map((path) => {
+                const id = path.slice(name.length + 1);
+                return { id, data: () => docs[path] };
+              });
+            return { empty: found.length === 0, docs: found };
+          },
+        }),
+      }),
     }),
   };
   return { docs, db };
@@ -28,6 +44,7 @@ vi.mock("firebase-admin", () => ({
 
 import { resolveCheckoutFees } from "../src/modules/payments/checkoutFees";
 import { clearBranchPricingCache } from "../src/modules/payments/branchPricing";
+import { openStorefront } from "./helpers/storefronts";
 
 const ask = (branchId = "branch_a") =>
   resolveCheckoutFees({ branchId, orderType: "takeaway", customerId: "customer_a" });
@@ -36,6 +53,9 @@ beforeEach(() => {
   for (const key of Object.keys(docs)) delete docs[key];
   clearBranchPricingCache();
   docs["branches/branch_a"] = { name: "Surat Adajan", packagingFee: 15 };
+  // The live customer storefront for this branch (A4): a branch with no
+  // storefront is not orderable, so the fixture carries the document.
+  docs["stores/store_a"] = openStorefront("branch_a");
 });
 
 describe("checkout fees carry the branch's cash-on-delivery config", () => {

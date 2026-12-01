@@ -88,6 +88,19 @@ describe("A4 — verified canonical link required", () => {
     });
   });
 
+  it("rejects a branch with NO storefront document (fail closed, no synthetic open)", async () => {
+    // The 12 production branches without a customer storefront are not
+    // orderable. A crafted cash order naming only the branch must be refused
+    // instead of being handed a synthesised open storefront.
+    const linked = [...h.docs.values()].some(
+      (doc: any) => doc?.partnerBranchId === "b_unlinked"
+    );
+    expect(linked).toBe(false);
+    await expect(
+      assertOutletOpenForOnlineOrders({ branchId: "b_unlinked" })
+    ).rejects.toMatchObject({ code: "STORE_NOT_LINKED" });
+  });
+
   it("a missing link on a resolved storefront is refused in the pure transaction gate", () => {
     expect(() => assertStorefrontOpenAndMatching({ isOpen: true }, "s_unlinked", "b1")).toThrow();
   });

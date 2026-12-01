@@ -119,6 +119,7 @@ import { repriceOrderForVerification } from "../src/modules/payments/pricing.eng
 import { clearBranchPricingCache } from "../src/modules/payments/branchPricing";
 import { config } from "../src/config/env";
 import { serverOnlineDraft } from "./helpers/onlineDraft";
+import { openStorefront } from "./helpers/storefronts";
 
 const ORDER_ID = "ord_quote_1";
 const UID = "uid_buyer_1";
@@ -183,6 +184,8 @@ beforeEach(() => {
     coordinates: { lat: 23.0225, lng: 72.5714 },
     packagingFee: 15,
   };
+  // A4: the branch's live customer storefront.
+  savedDocs["stores/store_demo"] = openStorefront(BRANCH);
   clearBranchPricingCache();
   seedOrder(ORDER_ID);
   seedQuote("dfq_good_quote_1");
