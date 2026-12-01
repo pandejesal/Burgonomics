@@ -20,13 +20,14 @@
  * `functions/ASSUMPTIONS.md` for the owner to confirm.
  */
 
-import { brandCommissionForNetFood } from "../payments/brandCommission";
+import { brandCommissionForTotalNetFood } from "../payments/brandCommission";
+import { GST_RATE } from "../payments/taxRates";
 
 /** The documented default flat fee per branch per active month, in rupees. */
 export const DEFAULT_SETTLEMENT_FEE_RUPEES = 2000;
 
 /** Bump when an assumption that changes amounts is added or altered. */
-export const SETTLEMENT_ASSUMPTIONS_VERSION = "2026-11-30-r1";
+export const SETTLEMENT_ASSUMPTIONS_VERSION = "2026-12-01-r1";
 
 /**
  * M7 (GPT-6.2 Sol, 2026-11-22). The owner confirmed that ONLINE money belongs to
@@ -531,9 +532,10 @@ export function summarizeSettlementOrders(
   let onlineCollectedPaise = 0;
   let onlineRefundedPaise = 0;
   let onlineOrders = 0;
-  let courierFeeCollectedPaise = 0;
-  let brandCommissionPaise = 0;
-  let brandCommissionGstPaise = 0;
+  // Exact (unrounded) month sums. Rounding happens once, after the loop, so a
+  // month's commission and courier fee never drift with the order count.
+  let courierFeeExactPaise = 0;
+  let commissionBaseExactPaise = 0;
   let deliverySubsidyPaise = 0;
   let cashCollectedPaise = 0;
   let cashOrders = 0;
@@ -580,16 +582,17 @@ export function summarizeSettlementOrders(
       onlineOrders += 1;
       // Commission and the customer-paid courier fee are earned/kept on the
       // money that actually stayed collected: a full refund nets both to zero,
-      // and a partial refund scales both by the same ratio.
+      // and a partial refund scales both by the same ratio. Both shares are
+      // accumulated EXACTLY here and rounded once at the statement total —
+      // rounding per order (sum-of-rounded) drifts from round-of-sum.
       const netCollected = Math.max(0, collected - refunded);
       const keptRatio = collected > 0 ? netCollected / collected : 0;
-      courierFeeCollectedPaise += Math.round(courierFeePaiseOf(order) * keptRatio);
+      courierFeeExactPaise += courierFeePaiseOf(order) * keptRatio;
       const netFoodPaise = netFoodPaiseOf(order);
-      const commission = brandCommissionForNetFood(
-        netFoodPaise === null ? 0 : Math.round(netFoodPaise * keptRatio)
-      );
-      brandCommissionPaise += commission.commissionPaise;
-      brandCommissionGstPaise += commission.gstPaise;
+      // Menu prices are GST-inclusive, so the commission base is pre-GST food.
+      if (netFoodPaise !== null) {
+        commissionBaseExactPaise += (netFoodPaise * keptRatio) / (1 + GST_RATE);
+      }
       // Brand cost on free-delivery orders; informational, never a branch debit.
       deliverySubsidyPaise += deliverySubsidyPaiseOf(order);
       continue;
@@ -624,6 +627,14 @@ export function summarizeSettlementOrders(
   }
 
   const onlineNetPaise = Math.max(0, onlineCollectedPaise - onlineRefundedPaise);
+
+  // The ONE rounding point: exact month sums become statement-level integers.
+  // Receipts keep their own per-order rounded `pricing.split`; this is a
+  // different quantity and must not be re-derived from that split.
+  const courierFeeCollectedPaise = Math.round(courierFeeExactPaise);
+  const statementCommission = brandCommissionForTotalNetFood(commissionBaseExactPaise);
+  const brandCommissionPaise = statementCommission.commissionPaise;
+  const brandCommissionGstPaise = statementCommission.gstPaise;
 
   return {
     onlineCollectedPaise,
@@ -794,6 +805,9 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
   const paidStatus: SettlementPaidStatus = complete && outstandingPaise === 0 && carried.length > 0 ? "paid" : "unpaid";
 
   const notes: string[] = [];
+  // The single-rounding rule for these totals is documented in ASSUMPTIONS.md
+  // (item 9) and carries this statement's `assumptionsVersion`. It is NOT a
+  // per-statement note: branch callers deliberately never see internal notes.
   const manuallyResolvedCaptures = input.summary.manuallyResolvedCaptures ?? [];
   if (manuallyResolvedCaptures.length) {
     notes.push(`${manuallyResolvedCaptures.length} online capture(s) use a manually verified capture time.`);

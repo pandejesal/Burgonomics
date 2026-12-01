@@ -43,3 +43,28 @@ export function brandCommissionForNetFood(netFoodPaise: number): BrandCommission
     totalPaise: commissionPaise + gstPaise,
   };
 }
+
+/**
+ * Commission on an EXACTLY SUMMED pre-GST base, for a month statement.
+ *
+ * `brandCommissionForNetFood` above rounds three times (base, commission, GST)
+ * because a single receipt needs integers at each step. A statement must not
+ * add up per-order rounded shares: sum-of-rounded drifts from round-of-sum as
+ * the order count grows. The caller therefore accumulates each order's exact
+ * base (`netFoodPaise / (1 + GST_RATE)`, refund ratio applied unrounded) and
+ * rounds exactly ONCE here, at the statement total.
+ *
+ * `exactBasePaise` is the pre-GST base, not the GST-inclusive net food.
+ */
+export function brandCommissionForTotalNetFood(exactBasePaise: number): BrandCommission {
+  const base = Number(exactBasePaise);
+  if (!Number.isFinite(base) || base <= 0) return { ...ZERO };
+  const commissionPaise = Math.round(base * BRAND_COMMISSION_RATE);
+  const gstPaise = Math.round(commissionPaise * COMMISSION_GST_RATE);
+  return {
+    basePaise: Math.round(base),
+    commissionPaise,
+    gstPaise,
+    totalPaise: commissionPaise + gstPaise,
+  };
+}

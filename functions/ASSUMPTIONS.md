@@ -32,3 +32,8 @@ public launch.
    records a reference and moves no money; there is no automatic per-order
    Razorpay Route transfer. Route activation and linked-account KYC are a
    separate owner decision.
+9. **Rounding** — each order's courier-fee share and pre-GST commission base are
+   summed exactly over the month and rounded **once** at the statement total
+   (round-of-sum, not sum-of-rounded). The per-order `pricing.split` stays
+   rounded for the customer receipt and is never added up into a statement.
+   Statement `assumptionsVersion`: `2026-12-01-r1`.
