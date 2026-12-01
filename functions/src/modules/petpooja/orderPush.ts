@@ -1853,6 +1853,12 @@ export async function resolvePetpoojaKotAmbiguity(
                 petpoojaAcceptedNoId: false,
                 petpoojaAcceptedNoIdAt: null,
                 petpoojaAcceptedNoIdAck: null,
+                // KOT-IDEMPOTENCY: the client-key record belongs to the
+                // acceptance being lifted, so it is lifted with it. Otherwise a
+                // replay of the OLD key would answer "already accepted" for a
+                // ticket the POS no longer demonstrably holds, and the one
+                // deliberate push this decision authorises would be swallowed.
+                petpoojaKotIdempotencyResult: false,
                 // Bind the decision to the acceptance it consumed. When this
                 // push produces a NEW id-less acceptance, the marker is moved
                 // forward to that generation (see the post-push write). The
@@ -2016,7 +2022,97 @@ function acceptanceGenerationFields(order: any): Record<string, any> {
   };
 }
 
-export async function pushOrderToPetpooja(orderId: string, caller?: StaffCaller): Promise<boolean> {
+// ---------------------------------------------------------------------------
+// KOT-IDEMPOTENCY (client contract, 2026-12-01)
+//
+// The Partner app stamps every client KOT push — and every outbox REPLAY of
+// that same KOT — with `X-Idempotency-Key: kot-<orderId>`. That key names ONE
+// CLIENT REQUEST, so a replay after a lost response must be answered from what
+// the server already recorded instead of ringing the kitchen a second time.
+//
+// Only an ACCEPTED outcome is persisted: `petpoojaKotIdempotencyKey`,
+// `petpoojaKotIdempotencyResult: true` and `...At` are merged into the SAME
+// write that records the POS acceptance, so the key can never claim an
+// acceptance the order document does not carry. The record lives ON the order
+// document, so it can never dedupe a different order's KOT, and it needs no TTL
+// of its own: it is lifted (result set to false) by the staff reconciliation
+// retry that lifts the acceptance marker it belongs to.
+//
+// Deliberately ASYMMETRIC — a key whose attempt was NOT accepted is not a
+// dedupe. The Partner outbox replays the same key precisely BECAUSE the previous
+// attempt never reached the POS, so short-circuiting it would strand the ticket
+// forever. Acceptance is the line:
+//   - accepted under this key  → replay answers `true`, no POST;
+//   - not accepted             → the replay is a real attempt, and every
+//                                order-scoped guard (acceptance marker, send
+//                                claim lease, reconciliation park) still applies
+//                                exactly as it did before this record existed.
+// ---------------------------------------------------------------------------
+
+const KOT_IDEMPOTENCY_KEY_MAX = 128;
+/** URL-safe token: the Partner sends `kot-<orderId>`; nothing else is required. */
+const KOT_IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9_.:-]+$/;
+
+function invalidKotIdempotencyKeyError(
+  reason: string
+): Error & { code: string; statusCode: number } {
+  const err = new Error(`Invalid X-Idempotency-Key header: ${reason}`) as Error & {
+    code: string;
+    statusCode: number;
+  };
+  err.code = "KOT_IDEMPOTENCY_KEY_INVALID";
+  err.statusCode = 400;
+  return err;
+}
+
+/**
+ * Normalizes a client idempotency key from the wire.
+ *
+ * `null` means "this caller supplied no key" — every server-side caller (the
+ * capture webhook, the retry worker, the cash-accept trigger, staff retry) does.
+ * A PRESENT but unusable key is REFUSED with a typed 400 rather than silently
+ * ignored: ignoring it would answer a replay with a second KOT, which is exactly
+ * the failure the key exists to prevent.
+ */
+function normalizeKotIdempotencyKey(raw: unknown): string | null {
+  if (raw === undefined || raw === null) return null;
+  if (Array.isArray(raw) || typeof raw !== "string") {
+    throw invalidKotIdempotencyKeyError("the header must be a single string value");
+  }
+  const key = raw.trim();
+  if (key === "") return null;
+  if (key.length > KOT_IDEMPOTENCY_KEY_MAX) {
+    throw invalidKotIdempotencyKeyError(`longer than ${KOT_IDEMPOTENCY_KEY_MAX} characters`);
+  }
+  if (!KOT_IDEMPOTENCY_KEY_PATTERN.test(key)) {
+    throw invalidKotIdempotencyKeyError("only A-Z a-z 0-9 _ . : - are allowed");
+  }
+  return key;
+}
+
+export interface KotPushOptions {
+  /**
+   * The raw `X-Idempotency-Key` header (or an already-extracted client key).
+   * Normalized by `pushOrderToPetpooja`; server callers pass nothing.
+   */
+  idempotencyKey?: unknown;
+}
+
+/** Acceptance-write fields binding the client key to the accepted outcome. */
+function kotIdempotencyAcceptanceFields(key: string | null): Record<string, any> {
+  if (!key) return {};
+  return {
+    petpoojaKotIdempotencyKey: key,
+    petpoojaKotIdempotencyResult: true,
+    petpoojaKotIdempotencyAt: admin.firestore.FieldValue.serverTimestamp(),
+  };
+}
+
+export async function pushOrderToPetpooja(
+  orderId: string,
+  caller?: StaffCaller,
+  options?: KotPushOptions
+): Promise<boolean> {
   const orderDoc = await db.collection("orders").doc(orderId).get();
   if (!orderDoc.exists) {
     throw new Error(`Order ${orderId} does not exist`);
@@ -2027,12 +2123,34 @@ export async function pushOrderToPetpooja(orderId: string, caller?: StaffCaller)
   // callers (scheduler) pass no caller and skip the check.
   if (caller) await assertOrderBranchAccess(caller, order);
   const branchId = order.branchId;
+  // KOT-IDEMPOTENCY: the client's `X-Idempotency-Key`, normalized once. `null`
+  // for every server-side caller. A malformed key throws a typed 400 here,
+  // BEFORE any lease is taken or anything is sent.
+  const idempotencyKey = normalizeKotIdempotencyKey(options?.idempotencyKey);
 
   // ZERO-MOCK runtime gate: in a declared-production process the mock branch
   // below would stamp a synthetic `pp_kot_*` id and mark the KOT printed when
   // nothing was sent — refuse instead (boot assert is the first line, this is
   // the belt-and-braces check for a config flipped after boot).
   assertLivePetpoojaContext(`KOT push for order ${orderId}`);
+
+  // KOT-IDEMPOTENCY: a replay of a request the POS already ACCEPTED is answered
+  // from the record that acceptance wrote, without contacting the vendor. This
+  // is checked BEFORE the order-scoped marker below so the answer is attributed
+  // to the client's own request, and it can only fire when the acceptance is
+  // still recorded (`...Result` is lifted by the staff retry that lifts the
+  // marker — see `resolvePetpoojaKotAmbiguity`). A DIFFERENT key on an accepted
+  // order is not a dedupe miss: the order-scoped marker below still refuses it.
+  if (
+    idempotencyKey !== null &&
+    order.petpoojaKotIdempotencyKey === idempotencyKey &&
+    order.petpoojaKotIdempotencyResult === true
+  ) {
+    console.warn(
+      `[Petpooja KOT Push] Order ${orderId} already accepted under idempotency key ${idempotencyKey} — replay answered from the recorded result, no second POST`
+    );
+    return true;
+  }
 
   // Idempotency: the relayed marker is written ONLY on a successful push, so
   // its presence IS the already-pushed marker — independent of the status
@@ -2553,6 +2671,9 @@ export async function pushOrderToPetpooja(orderId: string, caller?: StaffCaller)
           petpoojaStatus: "synced",
           petpoojaSyncStatus: "synced",
           ...acceptanceGenerationFields(order),
+          // KOT-IDEMPOTENCY: the client key and its result land in the SAME
+          // write as the acceptance, so the two can never disagree.
+          ...kotIdempotencyAcceptanceFields(idempotencyKey),
           // KOT Truth: A relay response is network acceptance by the POS server,
           // NOT physical-printer proof. Do NOT manufacture kotPrinted or kotPrintedAt.
           // kotPushedAt records the successful relay timestamp; genuine historical
@@ -2572,6 +2693,8 @@ export async function pushOrderToPetpooja(orderId: string, caller?: StaffCaller)
           petpoojaAcceptedNoId: true,
           petpoojaAcceptedNoIdAt: admin.firestore.FieldValue.serverTimestamp(),
           ...acceptanceGenerationFields(order),
+          // KOT-IDEMPOTENCY: same merge as the acceptance above.
+          ...kotIdempotencyAcceptanceFields(idempotencyKey),
           // Kept verbatim so an operator can see the vendor really did omit
           // the id rather than trusting our summary of it.
           petpoojaAcceptedNoIdAck: JSON.stringify(result).slice(0, 500),

@@ -956,10 +956,20 @@ app.post(
   async (req: AuthenticatedRequest, res) => {
     try {
       const orderId = req.body.orderId;
-      const success = await pushOrderToPetpooja(orderId, req.user);
+      // KOT-IDEMPOTENCY: the Partner app stamps the push AND every outbox replay
+      // of that same KOT with `X-Idempotency-Key: kot-<orderId>`. The raw header
+      // goes to the service, which answers a replay from the acceptance it
+      // already recorded instead of ringing the kitchen twice. A present but
+      // unusable key is a typed 400 — never a silently ignored header, which
+      // would let the very replay the key exists for print a second KOT.
+      const success = await pushOrderToPetpooja(orderId, req.user, {
+        idempotencyKey: req.headers["x-idempotency-key"],
+      });
       res.status(200).json({ success });
     } catch (err: any) {
-      res.status(staffErrorStatus(err, 500)).json({ error: err.message || "KOT push failed" });
+      const status =
+        err?.code === "KOT_IDEMPOTENCY_KEY_INVALID" ? 400 : staffErrorStatus(err, 500);
+      res.status(status).json({ error: err.message || "KOT push failed" });
     }
   }
 );

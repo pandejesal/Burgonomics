@@ -176,10 +176,20 @@ export function assertStorefrontOpenAndMatching(
 }
 
 /**
- * Resolves the customer-facing open state for an outlet.
+ * Resolves the customer-facing open state for an outlet — a READER, not a gate.
  *
- * `true` = open, `false` = closed, `null` = nothing on record (allowed). Throws
- * a typed 503 when a read fails, because "could not check" is not "open".
+ * `true` = open, `false` = closed, `null` = no storefront document on record.
+ * Throws a typed 503 when a read fails, because "could not check" is not "open".
+ *
+ * NOT AN ORDERING GATE. `null` here means "nothing links this branch to a
+ * customer outlet", which is exactly the branch-with-no-storefront shape the
+ * fail-closed rule (A4) refuses — so a caller that read `null` as permission to
+ * order would re-open the hole that rule closed. Every order path
+ * (`checkoutFees`, `createPaymentOrder`, `createCashOrder`) gates through
+ * `assertOutletOpenForOnlineOrders`, which throws STORE_NOT_LINKED for a missing
+ * storefront/link and STORE_CLOSED for a closed outlet. This helper has no
+ * caller in `src` that admits an order (only tests read it), so its `null`
+ * semantics are kept deliberately unchanged for display/diagnostic reads.
  */
 export async function readOutletOpenState(
   query: OutletStatusQuery
