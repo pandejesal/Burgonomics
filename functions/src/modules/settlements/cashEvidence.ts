@@ -4,17 +4,38 @@
  * A completed cash order's `cashCollectedPaise` is the server stamp written at
  * handover; older rows have only the server-priced bill. Statements must count
  * exactly one of them, never both.
+ *
+ * `null` means UNREADABLE (no server-priced amount on the doc at all), which is
+ * a different answer from `0` (a real, readable zero-due bill — a coupon-covered
+ * counter sale). Callers that decide "paid or not" must not conflate them.
  */
-export function cashDuePaiseOf(order: any): number {
+export function cashDuePaiseOrNull(order: any): number | null {
   const collected = Number(order?.cashCollectedPaise);
   if (Number.isFinite(collected) && collected > 0) return Math.round(collected);
-  const split = Number(order?.pricing?.split?.totalAmountPaise);
-  if (Number.isFinite(split) && split > 0) return Math.round(split);
-  const grand = Number(order?.pricing?.grandTotal);
-  if (Number.isFinite(grand) && grand > 0) return Math.round(grand * 100);
-  const total = Number(order?.total);
-  if (Number.isFinite(total) && total > 0) return Math.round(total * 100);
-  return 0;
+
+  const paise = (raw: unknown, scale: number): number | null => {
+    // `null`/`""` must not read as a legitimate zero: only a real number counts.
+    if (raw === null || raw === undefined || raw === "") return null;
+    const value = Number(raw);
+    if (!Number.isFinite(value) || value < 0) return null;
+    return Math.round(value * scale);
+  };
+
+  const candidates = [
+    paise(order?.pricing?.split?.totalAmountPaise, 1),
+    paise(order?.pricing?.grandTotal, 100),
+    paise(order?.total, 100),
+  ];
+  // A recorded amount always wins over a sibling zero, so a bill that carries
+  // both `pricing.grandTotal: 0` and a legacy `total` still reads its total.
+  const positive = candidates.find((value) => value !== null && value > 0);
+  if (positive != null) return positive;
+  return candidates.some((value) => value === 0) ? 0 : null;
+}
+
+export function cashDuePaiseOf(order: any): number {
+  const due = cashDuePaiseOrNull(order);
+  return due !== null && due > 0 ? due : 0;
 }
 
 const CASH_HANDOVER_CODES = new Set(["picked_up", "completed", "delivered"]);

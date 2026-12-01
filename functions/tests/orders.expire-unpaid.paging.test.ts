@@ -30,8 +30,8 @@ const h = vi.hoisted(() => {
     return self;
   };
 
-  /** A keyset query: where(equality) -> orderBy(documentId) -> startAfter -> limit. */
-  const query = (collection: string, field: string | null, value: any) => {
+  /** A keyset query: where(equality|in) -> orderBy(documentId) -> startAfter -> limit. */
+  const query = (collection: string, field: string | null, op: string, value: any) => {
     const state = { after: null as string | null, max: Infinity, ordered: false };
     const rows = () => {
       let list = [...docs.entries()]
@@ -40,7 +40,7 @@ const h = vi.hoisted(() => {
       if (field) {
         list = list.filter(({ data }) => {
           const nested = field.split(".").reduce((acc: any, key) => acc?.[key], data);
-          return nested === value;
+          return op === "in" ? Array.isArray(value) && value.includes(nested) : nested === value;
         });
       }
       list.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
@@ -71,9 +71,9 @@ const h = vi.hoisted(() => {
   const db: any = {
     collection: (name: string) => ({
       doc: (id: string) => ref(name, id),
-      where: (field: string, _op: string, value: any) => query(name, field, value),
-      orderBy: () => query(name, null, null),
-      limit: (n: number) => query(name, null, null).limit(n),
+      where: (field: string, op: string, value: any) => query(name, field, op, value),
+      orderBy: () => query(name, null, "==", null),
+      limit: (n: number) => query(name, null, "==", null).limit(n),
     }),
     runTransaction: async (callback: (tx: any) => Promise<any>) => {
       const pending: Array<() => void> = [];
@@ -171,6 +171,33 @@ describe("unpaid expiry scan pages instead of reading a fixed 100-doc window (A2
     }
     // Every young draft is untouched.
     expect(h.docs.get("orders/ord_a_young_001").status.code).toBe("PLACED");
+  });
+
+  it("expires a stale PENDING order too — the scan matches the predicate's codes", async () => {
+    // `isAbandonedUnpaidOnlineOrder` accepts PLACED **and** PENDING; the scan
+    // used to read PLACED only, so the PENDING arm of the predicate had no
+    // reader at all and those orders aged towards nothing.
+    h.docs.set("orders/ord_stale_placed", draft("ord_stale_placed", OLD));
+    h.docs.set("orders/ord_stale_pending", {
+      ...draft("ord_stale_pending", OLD),
+      status: { code: "PENDING", label: "Pending", kind: "upcoming", terminal: false },
+    });
+    h.docs.set("payment_intents/intent_placed", {
+      orderId: "ord_stale_placed",
+      razorpayOrderId: "rzp_placed",
+      createdAtMs: Date.now(),
+    });
+    h.docs.set("payment_intents/intent_pending", {
+      orderId: "ord_stale_pending",
+      razorpayOrderId: "rzp_pending",
+      createdAtMs: Date.now(),
+    });
+
+    const stats = await expireAbandonedUnpaidOrders();
+
+    expect(stats.cancelled).toBe(2);
+    expect(h.docs.get("orders/ord_stale_placed").status.code).toBe("CANCELLED");
+    expect(h.docs.get("orders/ord_stale_pending").status.code).toBe("CANCELLED");
   });
 
   it("records a resumable cursor and wraps when the lane is drained", async () => {

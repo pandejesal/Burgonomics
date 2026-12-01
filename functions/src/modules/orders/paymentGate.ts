@@ -195,7 +195,8 @@ export function assertOnlineOrderPaid(order: any): void {
  */
 export function requiresServerCaptureForKitchen(order: any): boolean {
   // The walk-in counter stream is tendered at the counter and has its own gate
-  // (orderStatus.ts refuses pending walk-in UPI); it is never gated here.
+  // (`isPendingUnsettledWalkInTender`, enforced by both the KDS bump and
+  // dispatch booking); it is never gated here.
   if (order?.customerId === "cust_walkin") return false;
   // A client-writable `payment.method: "cod"` is NOT proof of cash — that label
   // is exactly how a fake order could reach the kitchen without money (A2/F04).
@@ -203,6 +204,41 @@ export function requiresServerCaptureForKitchen(order: any): boolean {
   // the customer cash lane.
   if (hasServerCashChannel(order)) return false;
   return true;
+}
+
+/**
+ * The walk-in counter UPI tender that never settled.
+ *
+ * `createWalkIn` prices the counter sale on the server but leaves
+ * `paymentStatus: "pending"` for a UPI tender (`paymentMethod: "upi"`) until a
+ * settlement lands. Two forward paths must refuse that shape:
+ *   • the KDS bump (orderStatus.ts) — "settlement is unavailable", and
+ *   • dispatch booking — a courier must never be booked for food nobody paid
+ *     for: the carrier webhook would then drive it to OUT_FOR_DELIVERY and
+ *     DELIVERED off a payment that never happened.
+ *
+ * ONE predicate serves both, because the audit finding was exactly this
+ * divergence: dispatch only asked `isOnlineCustomerOrder` (method === "online"),
+ * so a walk-in UPI order slipped past a gate the kitchen already enforced.
+ *
+ * A server-owned marker (`paymentChannel`) proves the tender regardless of the
+ * (client-writable) pending label; nothing else does.
+ */
+export function isPendingUnsettledWalkInTender(order: any): boolean {
+  if (order?.customerId !== "cust_walkin") return false;
+  if (paymentMethodOf(order) !== "upi") return false;
+  if (String(order?.paymentStatus ?? "").toLowerCase() !== "pending") return false;
+  return !hasServerPaymentChannel(order) && !hasServerCashChannel(order);
+}
+
+/** Dispatch-side arm of {@link isPendingUnsettledWalkInTender}. */
+export function assertWalkInTenderSettled(order: any): void {
+  if (!isPendingUnsettledWalkInTender(order)) return;
+  throw serviceError(
+    "ORDER_NOT_PAID",
+    "This walk-in order's UPI payment has not settled, so no courier can be booked for it. Collect the payment at the counter or cancel the order.",
+    409
+  );
 }
 
 /**

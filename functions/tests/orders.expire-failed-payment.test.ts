@@ -47,14 +47,16 @@ const { mockDb, savedDocs, control, snapshots } = vi.hoisted(() => {
     return ref;
   };
 
-  const queryFor = (colName: string, field: string, value: any) => ({
+  // The expiry scan filters `status.code` with `in [PLACED, PENDING]`, so the
+  // stub must model that operator (an equality-only stub reads an empty lane).
+  const queryFor = (colName: string, field: string, op: string, value: any) => ({
     limit: () => ({
       get: async () => {
         const docs = Object.entries(savedDocs)
           .filter(([path]) => path.startsWith(`${colName}/`))
           .filter(([, data]) => {
             const nested = field.split(".").reduce((acc: any, key) => acc?.[key], data);
-            return nested === value;
+            return op === "in" ? Array.isArray(value) && value.includes(nested) : nested === value;
           })
           .map(([path, data]) => ({
             id: path.split("/")[1],
@@ -68,7 +70,7 @@ const { mockDb, savedDocs, control, snapshots } = vi.hoisted(() => {
   const mockDb: any = {
     collection: (colName: string) => ({
       doc: (docId: string) => makeRef(colName, docId),
-      where: (field: string, _op: string, value: any) => queryFor(colName, field, value),
+      where: (field: string, op: string, value: any) => queryFor(colName, field, op, value),
     }),
     runTransaction: vi.fn(async (fn: any) =>
       fn({

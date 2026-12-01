@@ -94,6 +94,36 @@ describe("counter cash handover through bumpOrderStatus", () => {
     expect(savedDocs[`orders/${id}`].cashCollectedPaise).toBeUndefined();
   });
 
+  it("a zero-due (coupon-covered) cash takeaway still stamps the handover", async () => {
+    // A coupon can cover the whole bill: the server-priced due is a REAL 0, so
+    // the handover still happened and must leave paid + receipt evidence. The
+    // old `due > 0` guard returned null, leaving paymentStatus pending for ever.
+    const id = seed("takeaway", { cashDuePaise: 0, pricing: { grandTotal: 0 } });
+    await bumpOrderStatus({ orderId: id, status: "delivered", caller: staff });
+    const o = savedDocs[`orders/${id}`];
+    expect(o.status.code).toBe("PICKED_UP");
+    expect(o.cashCollectedPaise).toBe(0);
+    expect(o.cashDuePaise).toBe(0);
+    expect(o.paymentStatus).toBe("paid");
+    expect(o.payment.status).toBe("completed");
+    expect(o.receiptEvidence).toMatchObject({
+      kind: "cash",
+      paise: 0,
+      source: "counter_handover",
+      staffUid: "staff_c9",
+    });
+  });
+
+  it("an unreadable bill still records nothing (a missing price is not a zero due)", async () => {
+    const id = seed("takeaway", { cashDuePaise: undefined, pricing: {} });
+    await bumpOrderStatus({ orderId: id, status: "delivered", caller: staff });
+    const o = savedDocs[`orders/${id}`];
+    expect(o.status.code).toBe("PICKED_UP");
+    expect(o.cashCollectedPaise).toBeUndefined();
+    expect(o.paymentStatus).toBe("pending");
+    expect(o.receiptEvidence).toBeUndefined();
+  });
+
   it("a statement counts cashCollectedPaise exactly once", () => {
     const o: any = { paymentChannel: "cash", status: { code: "PICKED_UP" }, cashCollectedPaise: 10900, pricing: { grandTotal: 109 } };
     expect(cashDuePaiseOf(o)).toBe(10900);

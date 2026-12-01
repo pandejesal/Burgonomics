@@ -5,7 +5,7 @@ import { config } from "../../config/env";
 import { isSafeDocId } from "../../core/security";
 import { captureErrorSnapshot } from "../../core/errors";
 import { assertOrderBranchAccess, type StaffCaller } from "../../core/middleware";
-import { assertOnlineOrderPaid } from "../orders/paymentGate";
+import { assertOnlineOrderPaid, assertWalkInTenderSettled } from "../orders/paymentGate";
 import {
   dropGpsMissingError,
   isRealCoordinatePair,
@@ -1094,6 +1094,12 @@ export async function dispatchBook(params: DispatchBookParams): Promise<any> {
   // CUS-16: no courier may be booked for an online order with no server
   // capture marker — the courier webhooks would then advance/deliver it.
   assertOnlineOrderPaid(order);
+  // F04 companion: `assertOnlineOrderPaid` only covers `payment.method ===
+  // "online"`, so a counter walk-in tendered UPI (createWalkIn writes
+  // `paymentMethod: "upi"`, `paymentStatus: "pending"`, no `paymentChannel`)
+  // slipped through and could be booked while the KDS already refused to start
+  // it. Same shape, same refusal, before any claim or provider call.
+  assertWalkInTenderSettled(order);
   assertDispatchNotLocked(order);
 
   // Existing live booking: replay it read-only, before any new-booking
@@ -1701,9 +1707,14 @@ export async function autoRebookDispatchWorker(): Promise<AutoRebookWorkerResult
       continue;
     }
     // Defensive terminal guard: never pay for a rider on a done/cancelled order.
+    // `isCancelledOrder` is this module's single definition of "cancelled": it
+    // UPPERCASES `status.code` and also accepts `deliveryStatus: "cancelled"` /
+    // `status.kind: "cancelled"`. Using it here closes the gap where an order
+    // cancelled WITHOUT `terminal: true` (deliveryStatus left at "dispatched")
+    // was still walked and re-booked.
     if (
       order.deliveryStatus === "delivered" ||
-      order.deliveryStatus === "cancelled" ||
+      isCancelledOrder(order) ||
       order.status?.terminal === true ||
       order.status?.code === "DELIVERED"
     ) {

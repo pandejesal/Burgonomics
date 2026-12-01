@@ -217,6 +217,29 @@ describe("autoRebookDispatchWorker (starvation/livelock fixes)", () => {
     expect(docOf("ord_done").deliveryStatus).toBe("delivered");
   });
 
+  it("clears the flag on a CANCELLED status code even without the terminal flag", async () => {
+    // A cancel path that wrote only `status.code: "CANCELLED"` (no `terminal`)
+    // leaves the delivery looking mid-flight. Re-booking it would pay a carrier
+    // to collect food nobody is making, so the code alone must stop the worker.
+    config.porter.enabled = false;
+    seedOrder("ord_cancelled_code", {
+      needsRebook: true,
+      rebookTrigger: "carrier_cancelled",
+      deliveryStatus: "dispatched",
+      status: { code: "CANCELLED", label: "Cancelled", kind: "cancelled" },
+    });
+
+    const res = await autoRebookDispatchWorker();
+
+    expect(res).toMatchObject({ scanned: 1, skipped: 1, rebooked: 0, failed: 0 });
+    const doc = docOf("ord_cancelled_code");
+    expect(doc.needsRebook).toBe(false);
+    // Never dispatched: no provider was contacted for a cancelled order.
+    expect(fetchCalls).toHaveLength(0);
+    expect(doc.deliveryStatus).toBe("dispatched");
+    expect(doc.dispatchStatus).toBeUndefined();
+  });
+
   it("clears the flag (with an exhaustion stamp) when attempts are already spent", async () => {
     seedOrder("ord_spent", {
       needsRebook: true,

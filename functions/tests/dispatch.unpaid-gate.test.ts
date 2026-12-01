@@ -139,6 +139,56 @@ describe("dispatch paths refuse an unpaid online order (CUS-16)", () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
+  it("refuses a courier for a walk-in counter order whose UPI tender never settled", async () => {
+    // `createWalkIn` writes this exact shape for a UPI tender: server-priced
+    // bill, `paymentMethod: "upi"`, `paymentStatus: "pending"`, and NO
+    // `paymentChannel`. The KDS already refuses to start it; dispatch used to
+    // book a courier anyway because its gate only knew `method === "online"`.
+    savedDocs["orders/ord_walkin_upi"] = order({
+      customerId: "cust_walkin",
+      userId: "cust_walkin",
+      branchId: "branch_demo",
+      paymentMethod: "upi",
+      paymentStatus: "pending",
+      payment: { method: "upi", status: "pending" },
+      fulfillment: "takeaway",
+    });
+
+    await expect(
+      dispatchBook({ orderId: "ord_walkin_upi", staffName: "Staff", caller: staffCaller } as any)
+    ).rejects.toMatchObject({ statusCode: 409, code: "ORDER_NOT_PAID" });
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+    // Refused BEFORE the claim: not even a dispatch lease was parked.
+    expect(control.writes).toEqual([]);
+    expect(savedDocs["orders/ord_walkin_upi"].dispatchStatus).toBeUndefined();
+  });
+
+  it("still books a zero-due counter CASH order (no regression from the UPI gate)", async () => {
+    savedDocs["orders/ord_walkin_cash_zero"] = order({
+      customerId: "cust_walkin",
+      userId: "cust_walkin",
+      branchId: "branch_demo",
+      paymentChannel: "cash",
+      paymentMethod: "cod",
+      paymentStatus: "pending",
+      payment: { method: "cod", status: "pending" },
+      cashDuePaise: 0,
+      pricing: { grandTotal: 0 },
+      fulfillment: "takeaway",
+    });
+
+    // The gate must not touch a settled/zero-due cash tender. Provider
+    // configuration may still refuse the booking in this hermetic suite — what
+    // matters is that the refusal is not ORDER_NOT_PAID.
+    const err: any = await dispatchBook({
+      orderId: "ord_walkin_cash_zero",
+      staffName: "Staff",
+      caller: staffCaller,
+    } as any).catch((e) => e);
+    expect(err?.code).not.toBe("ORDER_NOT_PAID");
+  });
+
   it("still allows a SERVER-confirmed online order to dispatch", async () => {
     savedDocs["orders/ord_paid"] = order({
       paymentChannel: "razorpay",
