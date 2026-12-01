@@ -34,6 +34,140 @@ import {
 const MAX_DISCOUNT_RUPEES = 100000;
 const MAX_VALUE = 100000;
 
+/**
+ * Roles that operate the WHOLE brand: they may mint a coupon valid at every
+ * branch and edit an existing one. Every other role that reaches this module
+ * (`regional_manager` today) is BRANCH-SCOPED and is clamped to the branches on
+ * its `admins/{uid}` registry row.
+ */
+const BRAND_COUPON_ROLES: ReadonlySet<string> = new Set(["brand_owner", "developer"]);
+
+/** The coupon-management caller, as handed over by the route. */
+export interface CouponActor {
+  uid: string;
+  role: string;
+}
+
+interface ActorScope extends CouponActor {
+  isBrand: boolean;
+  /** `admins/{uid}.branchIds`; [] when the registry row is absent/unreadable. */
+  branchIds: string[];
+}
+
+/**
+ * SEC (2026-12-02): `createCoupon` accepted an `actor` and never read its role
+ * or branch scope, so ANY caller admitted by `requireRole` — which includes
+ * `regional_manager` — could default `branchScope` to "all" and mint, hijack
+ * (merge over) a brand-wide coupon.
+ *
+ * The registry row is therefore read HERE, inside the service, so a mis-wired
+ * route can never widen the scope. The stored role wins over the token claim: a
+ * demoted account still carrying a stale `brand_owner` claim is treated as
+ * regional. A caller with no readable row keeps an empty branch list, and is
+ * refused a global coupon below (fail closed, never fail open).
+ *
+ * A registry READ ERROR is different from a missing row: it is an outage, and
+ * falling through to the token claim would let a stale `brand_owner` claim mint
+ * a brand-wide coupon exactly while the registry is unreadable. That path is a
+ * 503 (Muse review 2026-12-02, finding 2).
+ */
+async function loadActorScope(actor: CouponActor): Promise<ActorScope> {
+  const uid = String(actor?.uid ?? "").trim();
+  let storedRole = "";
+  let branchIds: string[] = [];
+  try {
+    const snap = await db.collection("admins").doc(uid).get();
+    if (snap?.exists) {
+      const data = (snap.data() ?? {}) as Record<string, unknown>;
+      storedRole = typeof data.role === "string" ? data.role.trim() : "";
+      branchIds = Array.isArray(data.branchIds)
+        ? data.branchIds
+            .filter((b): b is string => typeof b === "string")
+            .map((b) => b.trim())
+            .filter(Boolean)
+        : [];
+    }
+  } catch {
+    throw serviceError("COUPON_UNAVAILABLE", "Staff registry unavailable — try again.", 503);
+  }
+  // Missing row (exists = false) keeps the claim fallback; only the ERROR path
+  // fails closed above.
+  const role = storedRole || String(actor?.role ?? "").trim();
+  return { uid, role, isBrand: BRAND_COUPON_ROLES.has(role), branchIds };
+}
+
+type CouponWriteAction = "create" | "issue" | "change";
+
+const FORBIDDEN_SCOPE_MESSAGE: Record<CouponWriteAction, string> = {
+  create: "Regional staff may only create branch-scoped coupons.",
+  issue: "Regional staff may only issue branch-scoped coupons.",
+  change: "Regional staff may only change branch-scoped coupons.",
+};
+
+function forbiddenBranchScope(action: CouponWriteAction): never {
+  throw serviceError("COUPON_FORBIDDEN", FORBIDDEN_SCOPE_MESSAGE[action], 403);
+}
+
+/**
+ * Acting on a coupon that ALREADY EXISTS is not a narrowing operation: the
+ * scope is stored and shared, so a branch-scoped caller must hold EVERY branch
+ * the coupon covers. Anything less either mutates another branch's coupon
+ * (issue, which used to strip the foreign ids) or flips `active` across
+ * branches it does not hold (`setCouponActive`, which used to accept any
+ * non-empty intersection). "all" is brand-only in both cases.
+ */
+function requireFullBranchCoverage(
+  storedScope: "all" | string[],
+  scope: ActorScope,
+  action: CouponWriteAction
+): void {
+  if (scope.isBrand) return;
+  if (storedScope === "all") forbiddenBranchScope(action);
+  const held = new Set(scope.branchIds);
+  if (!storedScope.every((branchId) => held.has(branchId))) forbiddenBranchScope(action);
+}
+
+/**
+ * Resolves the branch scope a write is allowed to store, AND reports what it
+ * had to drop.
+ *
+ * Brand staff: "all" (or an omitted scope) means every branch; a list is kept.
+ * Branch-scoped staff: "all"/omitted is refused, and the requested ids are
+ * INTERSECTED with the caller's `admins/{uid}.branchIds`. An empty intersection
+ * is refused rather than quietly widening to "all" — the point of the clamp is
+ * that a regional account can never write a coupon it cannot see at its own
+ * till. The ids that were dropped come back with the result so the 200 response
+ * can say so instead of leaving the caller to diff its request against the
+ * stored scope (Muse review 2026-12-02, finding 3).
+ */
+export interface ResolvedBranchScope {
+  branchScope: "all" | string[];
+  /** Requested branch ids the caller does not hold. Always [] for brand staff. */
+  droppedBranches: string[];
+}
+
+function resolveBranchScope(
+  requested: "all" | string[] | undefined,
+  scope: ActorScope,
+  action: CouponWriteAction
+): ResolvedBranchScope {
+  if (scope.isBrand) {
+    return {
+      branchScope:
+        requested === "all" || requested === undefined ? "all" : requested.filter(Boolean),
+      droppedBranches: [],
+    };
+  }
+  if (requested === "all" || requested === undefined) forbiddenBranchScope(action);
+  const held = new Set(scope.branchIds);
+  const clamped = Array.from(new Set(requested.filter((branchId) => held.has(branchId))));
+  if (clamped.length === 0) forbiddenBranchScope(action);
+  const droppedBranches = Array.from(
+    new Set(requested.filter((branchId) => !held.has(branchId)))
+  );
+  return { branchScope: clamped, droppedBranches };
+}
+
 export const createCouponSchema = z.object({
   code: z.string().trim().min(2).max(64),
   title: z.string().trim().max(120).optional(),
@@ -66,12 +200,22 @@ export const issueCouponSchema = z.object({
   minOrder: z.number().min(0).max(MAX_DISCOUNT_RUPEES).optional(),
   validToMs: z.number().int().nonnegative().nullable().optional(),
   perCustomerLimit: z.number().int().min(1).max(100).optional(),
+  /**
+   * Scope for a code minted by this issue. Omitted means "all" for brand staff
+   * only — a branch-scoped caller must name its own branches explicitly.
+   */
+  branchScope: z.union([z.literal("all"), z.array(z.string().trim().min(1))]).optional(),
 });
 
 export interface CouponSummary extends Coupon {
   committed: number;
   reserved: number;
   totalUsed: number;
+  /**
+   * Branch ids the caller asked for but does not hold, dropped by the clamp.
+   * Present on a create/update response; absent on list rows.
+   */
+  droppedBranches?: string[];
 }
 
 function statsDoc(data: any, nowMs: number) {
@@ -96,10 +240,14 @@ function toSummary(coupon: Coupon, stats: { committed: number; reserved: number 
   };
 }
 
-/** Creates (or replaces) a coupon. Idempotent on the code: same code = update. */
+/**
+ * Creates a coupon. Idempotent on the code for BRAND staff (same code = update).
+ * A branch-scoped caller may only mint a NEW branch-scoped code — see the
+ * `COUPON_CODE_TAKEN` refusal below.
+ */
 export async function createCoupon(
   input: CreateCouponInput,
-  actor: { uid: string; role: string }
+  actor: CouponActor
 ): Promise<CouponSummary> {
   const code = normalizeCouponCode(input.code);
   if (!code) throw serviceError("COUPON_INVALID", "A coupon code is required.", 400);
@@ -114,12 +262,24 @@ export async function createCoupon(
     throw serviceError("COUPON_INVALID", "The end date must be after the start date.", 400);
   }
 
-  const branchScope =
-    input.branchScope === "all" || input.branchScope === undefined
-      ? "all"
-      : input.branchScope.filter(Boolean);
+  // Authorize BEFORE any write: a regional account may not default to "all",
+  // and its requested branches are intersected with the ones it actually holds.
+  const scope = await loadActorScope(actor);
+  const { branchScope, droppedBranches } = resolveBranchScope(input.branchScope, scope, "create");
 
   const existing = await readCoupon(code);
+  // A branch-scoped caller may mint a NEW code only. The merge-set below turns
+  // "same code" into an overwrite, which is how a regional account could
+  // retitle/rediscount a GLOBAL coupon and hand it back out brand-wide. Updates
+  // stay with the brand roles; regional staff re-issue under a distinct code.
+  if (!scope.isBrand && existing) {
+    throw serviceError(
+      "COUPON_CODE_TAKEN",
+      `Coupon ${code} already exists. Choose a different code.`,
+      409
+    );
+  }
+
   const nowMs = Date.now();
   const doc = {
     code,
@@ -147,17 +307,27 @@ export async function createCoupon(
   await db.collection(COUPONS).doc(code).set(doc, { merge: true });
   const statsSnap = await couponStatsRef(code).get();
   const stats = statsDoc(statsSnap.exists ? statsSnap.data() : null, nowMs);
-  return toSummary(normalizeCoupon(code, doc) as Coupon, stats);
+  // Echo the clamp: a partial success must not look like a full one.
+  return {
+    ...toSummary(normalizeCoupon(code, doc) as Coupon, stats),
+    droppedBranches,
+  };
 }
 
 /** The kill switch. Disabling never deletes history: redemptions stay. */
 export async function setCouponActive(input: {
   code: string;
   active: boolean;
-}, actor: { uid: string }): Promise<{ code: string; active: boolean }> {
+}, actor: { uid: string; role?: string }): Promise<{ code: string; active: boolean }> {
   const code = normalizeCouponCode(input.code);
   const existing = await readCoupon(code);
   if (!existing) throw serviceError("COUPON_NOT_FOUND", `Coupon ${code} was not found.`, 404);
+  // Same clamp as create/issue: a regional account must not flip a coupon that
+  // applies outside its branches, and "some of the branches" is not enough —
+  // the flag is shared, so covering only part of the stored scope would change
+  // behaviour for branches it does not hold. Full containment or 403.
+  const scope = await loadActorScope({ uid: actor?.uid ?? "", role: String(actor?.role ?? "") });
+  requireFullBranchCoverage(existing.branchScope, scope, "change");
   await db.collection(COUPONS).doc(code).set(
     {
       active: input.active,
@@ -178,7 +348,7 @@ export async function setCouponActive(input: {
  */
 export async function issueCouponToCustomer(
   input: z.infer<typeof issueCouponSchema>,
-  actor: { uid: string; role: string }
+  actor: CouponActor
 ): Promise<{ code: string; customerId: string; title: string; discountType: string; value: number }> {
   const code = normalizeCouponCode(input.code);
   const customerId = String(input.customerId).trim();
@@ -198,6 +368,21 @@ export async function issueCouponToCustomer(
     );
   }
 
+  // Issuing a code MINTS it when it does not exist, and reuses the stored scope
+  // when it does. Without a clamp, a regional account could issue a brand-wide
+  // code to one customer and every other outlet could honour it.
+  //
+  // An EXISTING coupon is never narrowed here (Muse review 2026-12-02, finding
+  // 1): intersecting `[OWN, OTHER]` with `[OWN]` and merge-writing it silently
+  // stripped `OTHER` — a cross-branch denial disguised as a 200. A non-brand
+  // caller must already hold EVERY branch the coupon covers, or it cannot issue
+  // it at all.
+  const scope = await loadActorScope(actor);
+  if (existing) requireFullBranchCoverage(existing.branchScope, scope, "issue");
+  const branchScope = existing
+    ? existing.branchScope
+    : resolveBranchScope(input.branchScope, scope, "issue").branchScope;
+
   const doc = {
     code,
     title: input.title?.trim() || existing?.title || code,
@@ -209,7 +394,7 @@ export async function issueCouponToCustomer(
     validToMs: input.validToMs ?? existing?.validToMs ?? null,
     perCustomerLimit: input.perCustomerLimit ?? existing?.perCustomerLimit ?? 1,
     totalCap: existing?.totalCap ?? 1,
-    branchScope: existing?.branchScope ?? "all",
+    branchScope,
     customerScope: customerId,
     active: true,
     createdBy: existing?.createdBy ?? actor.uid,

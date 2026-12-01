@@ -10,9 +10,12 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
  * by `evaluateCoupon`, and `calculateOrderPricing` charges exactly what it says.
  */
 
-const { store } = vi.hoisted(() => {
+const { store, failingReads } = vi.hoisted(() => {
   const store = new Map<string, any>();
-  return { store };
+  // Paths whose `get()` must REJECT, so the outage paths (a registry read that
+  // fails rather than a row that is missing) can be exercised.
+  const failingReads = new Set<string>();
+  return { store, failingReads };
 });
 
 vi.mock("../src/core/firebase", () => {
@@ -21,10 +24,13 @@ vi.mock("../src/core/firebase", () => {
     return {
       id,
       path,
-      get: async () => ({
-        exists: store.has(path),
-        data: () => (store.has(path) ? JSON.parse(JSON.stringify(store.get(path))) : undefined),
-      }),
+      get: async () => {
+        if (failingReads.has(path)) throw new Error("unavailable");
+        return {
+          exists: store.has(path),
+          data: () => (store.has(path) ? JSON.parse(JSON.stringify(store.get(path))) : undefined),
+        };
+      },
       set: async (data: any, opts?: any) => {
         const existing = store.get(path);
         store.set(
@@ -78,7 +84,16 @@ vi.mock("../src/core/firebase", () => {
       return result;
     },
   };
-  return { db, admin: { firestore: () => db } };
+  // `createCoupon`/`setCouponActive` stamp `FieldValue.serverTimestamp()`, so
+  // the fake admin namespace has to answer it — a coupon write must be able to
+  // run to completion in these tests, not die in the mock.
+  const fieldValue = {
+    serverTimestamp: () => "MOCK_SERVER_TIMESTAMP",
+    delete: () => ({ __deleted: true }),
+  };
+  const firestore: any = () => db;
+  firestore.FieldValue = fieldValue;
+  return { db, admin: { firestore } };
 });
 
 import {
@@ -89,6 +104,16 @@ import {
   quoteCoupon,
   type Coupon,
 } from "../src/modules/coupons/couponAuthority";
+import {
+  createCoupon,
+  setCouponActive,
+  type CreateCouponInput,
+} from "../src/modules/coupons/couponService";
+import {
+  handleCreateCoupon,
+  handleIssueCoupon,
+  handleSetCouponActive,
+} from "../src/modules/coupons/couponRoutes";
 import { calculateOrderPricing } from "../src/modules/payments/pricing.engine";
 
 const NOW = Date.parse("2026-11-20T12:00:00Z");
@@ -506,5 +531,508 @@ describe("isCouponRefusal — a refusal is never reported as an outage", () => {
     // reported as an outage, not blamed on the customer's coupon.
     expect(isCouponRefusal(refuse("COUPON_EXPIRED", 500))).toBe(false);
     expect(isCouponRefusal(refuse("COUPON_EXPIRED", 503))).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// SEC (2026-12-02) — coupon WRITES are clamped to the caller's branches
+// ---------------------------------------------------------------------------
+/**
+ * `createCoupon` accepted an `actor` and never read its role or branch scope.
+ * `COUPON_ADMIN_ROLES` includes `regional_manager`, so a regional account could:
+ *   - default `branchScope` to "all" and mint a brand-wide coupon,
+ *   - send an existing code and MERGE-OVERWRITE it (retitle/rediscount a global
+ *     coupon), because "same code = update".
+ * `/coupons/issue` re-used `existing?.branchScope ?? "all"` (same mint-a-global
+ * hole) and `/coupons/active` had no scope check at all.
+ *
+ * Rules pinned here: the scope comes from `admins/{uid}.branchIds`, the stored
+ * role outranks the token claim, a regional account can only write a coupon it
+ * can see at its own till, and only brand staff may write (or overwrite, or
+ * flip) a brand-wide coupon.
+ */
+describe("coupon management — a regional account cannot mint or hijack a global coupon", () => {
+  const OWN_BRANCH = "branch_ahmedabad";
+  const OTHER_BRANCH = "branch_surat";
+  const REGIONAL = { uid: "uid_regional", role: "regional_manager" };
+  const OWNER = { uid: "uid_owner", role: "brand_owner" };
+
+  function seedRegistry() {
+    store.set(`admins/${REGIONAL.uid}`, {
+      role: "regional_manager",
+      branchIds: [OWN_BRANCH],
+    });
+    store.set(`admins/${OWNER.uid}`, { role: "brand_owner", branchIds: [] });
+  }
+
+  function couponInput(over: Partial<CreateCouponInput> = {}): CreateCouponInput {
+    return {
+      code: "REGIONAL10",
+      title: "Regional 10%",
+      discountType: "percent",
+      value: 10,
+      ...over,
+    };
+  }
+
+  /** The minimum `Response` surface the three handlers touch. */
+  function fakeRes() {
+    const captured: { status?: number; body?: any } = {};
+    const res: any = {
+      status(code: number) {
+        captured.status = code;
+        return res;
+      },
+      json(body: any) {
+        captured.body = body;
+        return res;
+      },
+    };
+    return { res, captured };
+  }
+
+  function request(body: any, user: { uid: string; role: string }) {
+    return { body, user } as any;
+  }
+
+  beforeEach(() => {
+    store.clear();
+    failingReads.clear();
+    seedRegistry();
+  });
+
+  it("POST /coupons/create with branchScope 'all' is 403 and writes nothing", async () => {
+    const { res, captured } = fakeRes();
+    await handleCreateCoupon(
+      request(couponInput({ code: "GLOBAL95", branchScope: "all" }), REGIONAL),
+      res
+    );
+    expect(captured.status).toBe(403);
+    expect(captured.body.code).toBe("COUPON_FORBIDDEN");
+    expect(captured.body.error).toBe("Regional staff may only create branch-scoped coupons.");
+    expect(store.has("coupons/GLOBAL95")).toBe(false);
+  });
+
+  it("an OMITTED scope is refused too — 'all' is never the regional default", async () => {
+    const { res, captured } = fakeRes();
+    await handleCreateCoupon(request(couponInput({ code: "DEFAULTED" }), REGIONAL), res);
+    expect(captured.status).toBe(403);
+    expect(captured.body.code).toBe("COUPON_FORBIDDEN");
+    expect(store.has("coupons/DEFAULTED")).toBe(false);
+  });
+
+  it("an empty branch list is refused rather than widened to 'all'", async () => {
+    const { res, captured } = fakeRes();
+    await handleCreateCoupon(
+      request(couponInput({ code: "EMPTYSCOPE", branchScope: [] }), REGIONAL),
+      res
+    );
+    expect(captured.status).toBe(403);
+    expect(store.has("coupons/EMPTYSCOPE")).toBe(false);
+  });
+
+  it("requesting only a branch the caller does not hold is refused", async () => {
+    const { res, captured } = fakeRes();
+    await handleCreateCoupon(
+      request(couponInput({ code: "FOREIGN", branchScope: [OTHER_BRANCH] }), REGIONAL),
+      res
+    );
+    expect(captured.status).toBe(403);
+    expect(store.has("coupons/FOREIGN")).toBe(false);
+  });
+
+  it("overwriting an existing code is refused and the coupon is untouched", async () => {
+    seedCoupon("REGIONAL10", {
+      code: "REGIONAL10",
+      active: true,
+      discountType: "flat",
+      value: 25,
+      title: "Original",
+      branchScope: [OWN_BRANCH],
+    });
+    const { res, captured } = fakeRes();
+    await handleCreateCoupon(
+      request(
+        couponInput({
+          code: "REGIONAL10",
+          title: "Hijacked",
+          discountType: "flat",
+          value: 900,
+          branchScope: [OWN_BRANCH],
+        }),
+        REGIONAL
+      ),
+      res
+    );
+    expect([403, 409]).toContain(captured.status);
+    expect(captured.body.code).toBe("COUPON_CODE_TAKEN");
+    const stored = store.get("coupons/REGIONAL10");
+    expect(stored.value).toBe(25);
+    expect(stored.title).toBe("Original");
+  });
+
+  it("a stale brand_owner CLAIM cannot outrank the registry row", async () => {
+    const { res, captured } = fakeRes();
+    await handleCreateCoupon(
+      request(couponInput({ code: "STALE95", branchScope: "all" }), {
+        uid: REGIONAL.uid,
+        role: "brand_owner",
+      }),
+      res
+    );
+    expect(captured.status).toBe(403);
+    expect(store.has("coupons/STALE95")).toBe(false);
+  });
+
+  it("a registry READ ERROR is a 503, never a promotion to brand", async () => {
+    // Finding 2 (Muse review 2026-12-02): the catch fell through to the token
+    // claim, so while `admins/{uid}` was unreadable a demoted account with a
+    // stale `brand_owner` claim was treated as brand and could mint "all".
+    failingReads.add(`admins/${REGIONAL.uid}`);
+    const { res, captured } = fakeRes();
+    await handleCreateCoupon(
+      request(couponInput({ code: "OUTAGEALL", branchScope: "all" }), {
+        uid: REGIONAL.uid,
+        role: "brand_owner",
+      }),
+      res
+    );
+    expect(captured.status).toBe(503);
+    expect(captured.body.code).toBe("COUPON_UNAVAILABLE");
+    expect(captured.body.error).toBe("Staff registry unavailable — try again.");
+    expect(store.has("coupons/OUTAGEALL")).toBe(false);
+
+    // Same through the service, so a future route cannot lose the guarantee.
+    await expect(
+      createCoupon(couponInput({ code: "OUTAGEALL2", branchScope: "all" }), {
+        uid: REGIONAL.uid,
+        role: "brand_owner",
+      })
+    ).rejects.toMatchObject({ code: "COUPON_UNAVAILABLE", statusCode: 503 });
+    expect(store.has("coupons/OUTAGEALL2")).toBe(false);
+  });
+
+  it("a MISSING row still falls back to the claim (availability, unchanged)", async () => {
+    // Finding 2 explicitly keeps this path: only the read ERROR fails closed.
+    const { res, captured } = fakeRes();
+    await handleCreateCoupon(
+      request(couponInput({ code: "NOROWBRAND", branchScope: "all" }), {
+        uid: "uid_owner_without_row",
+        role: "brand_owner",
+      }),
+      res
+    );
+    expect(captured.status).toBe(200);
+    expect(store.get("coupons/NOROWBRAND").branchScope).toBe("all");
+  });
+
+  it("a caller with no registry row holds no branches", async () => {
+    const { res, captured } = fakeRes();
+    await handleCreateCoupon(
+      request(couponInput({ code: "NOROW", branchScope: [OWN_BRANCH] }), {
+        uid: "uid_unknown",
+        role: "regional_manager",
+      }),
+      res
+    );
+    expect(captured.status).toBe(403);
+    expect(store.has("coupons/NOROW")).toBe(false);
+  });
+
+  it("a regional account may create a coupon for its own branch", async () => {
+    const { res, captured } = fakeRes();
+    await handleCreateCoupon(
+      request(couponInput({ code: "REGIONAL10", branchScope: [OWN_BRANCH] }), REGIONAL),
+      res
+    );
+    expect(captured.status).toBe(200);
+    expect(captured.body.coupon.branchScope).toEqual([OWN_BRANCH]);
+    expect(store.get("coupons/REGIONAL10").branchScope).toEqual([OWN_BRANCH]);
+    expect(store.get("coupons/REGIONAL10").createdBy).toBe(REGIONAL.uid);
+  });
+
+  it("a foreign branch in the request is dropped, never widened — and is reported", async () => {
+    const { res, captured } = fakeRes();
+    await handleCreateCoupon(
+      request(
+        couponInput({ code: "MIXEDSCOPE", branchScope: [OWN_BRANCH, OTHER_BRANCH] }),
+        REGIONAL
+      ),
+      res
+    );
+    expect(captured.status).toBe(200);
+    // The clamp echoes what it dropped, so a partial success cannot be mistaken
+    // for a full one (Muse review 2026-12-02, finding 3).
+    expect(captured.body.droppedBranches).toEqual([OTHER_BRANCH]);
+    expect(captured.body.coupon.droppedBranches).toEqual([OTHER_BRANCH]);
+    expect(captured.body.coupon.branchScope).toEqual([OWN_BRANCH]);
+    expect(store.get("coupons/MIXEDSCOPE").branchScope).toEqual([OWN_BRANCH]);
+  });
+
+  it("a brand create reports no drops — nothing was clamped", async () => {
+    const { res, captured } = fakeRes();
+    await handleCreateCoupon(
+      request(couponInput({ code: "BRANDDROP", branchScope: [OWN_BRANCH, OTHER_BRANCH] }), OWNER),
+      res
+    );
+    expect(captured.status).toBe(200);
+    expect(captured.body.droppedBranches).toEqual([]);
+    expect(store.get("coupons/BRANDDROP").branchScope).toEqual([OWN_BRANCH, OTHER_BRANCH]);
+  });
+
+  it("a brand owner may still create AND update a brand-wide coupon", async () => {
+    const created = fakeRes();
+    await handleCreateCoupon(
+      request(couponInput({ code: "BRAND95", branchScope: "all" }), OWNER),
+      created.res
+    );
+    expect(created.captured.status).toBe(200);
+    expect(created.captured.body.coupon.branchScope).toBe("all");
+
+    // The brand update path is deliberately unchanged: same code, same owner.
+    const updated = fakeRes();
+    await handleCreateCoupon(
+      request(
+        couponInput({ code: "BRAND95", title: "Brand 15%", value: 15, branchScope: "all" }),
+        OWNER
+      ),
+      updated.res
+    );
+    expect(updated.captured.status).toBe(200);
+    expect(store.get("coupons/BRAND95").value).toBe(15);
+    expect(store.get("coupons/BRAND95").title).toBe("Brand 15%");
+  });
+
+  it("POST /coupons/issue cannot mint a brand-wide code for a regional account", async () => {
+    const { res, captured } = fakeRes();
+    await handleIssueCoupon(
+      request({ code: "REGIONALGIFT", customerId: "cust_1", discountType: "flat", value: 50 }, REGIONAL),
+      res
+    );
+    expect(captured.status).toBe(403);
+    expect(captured.body.code).toBe("COUPON_FORBIDDEN");
+    expect(store.has("coupons/REGIONALGIFT")).toBe(false);
+    expect(store.has("coupon_issues/REGIONALGIFT__cust_1")).toBe(false);
+  });
+
+  it("issuing against an existing GLOBAL coupon is refused for a regional account", async () => {
+    seedCoupon("GLOBAL50", {
+      code: "GLOBAL50",
+      active: true,
+      discountType: "flat",
+      value: 50,
+      title: "Brand 50",
+      branchScope: "all",
+    });
+    const { res, captured } = fakeRes();
+    await handleIssueCoupon(
+      request({ code: "GLOBAL50", customerId: "cust_1", discountType: "flat", value: 50 }, REGIONAL),
+      res
+    );
+    expect(captured.status).toBe(403);
+    // Nothing was stamped onto the global coupon, and no issue row was written.
+    expect(store.get("coupons/GLOBAL50").customerScope ?? null).toBeNull();
+    expect(store.has("coupon_issues/GLOBAL50__cust_1")).toBe(false);
+  });
+
+  it("issuing against a MIXED-scope coupon is refused and never narrows it", async () => {
+    // Finding 1 (Muse review 2026-12-02): the clamp used to intersect the
+    // stored scope with `[OWN]` and merge-write it back, silently stripping
+    // `OTHER` for every customer at that branch. 403 + untouched storage now.
+    seedCoupon("GLOBALMIX", {
+      code: "GLOBALMIX",
+      active: true,
+      discountType: "flat",
+      value: 50,
+      title: "Mixed scope",
+      branchScope: [OWN_BRANCH, OTHER_BRANCH],
+    });
+    const { res, captured } = fakeRes();
+    await handleIssueCoupon(
+      request({ code: "GLOBALMIX", customerId: "cust_1", discountType: "flat", value: 50 }, REGIONAL),
+      res
+    );
+    expect(captured.status).toBe(403);
+    expect(captured.body.code).toBe("COUPON_FORBIDDEN");
+    expect(captured.body.error).toBe("Regional staff may only issue branch-scoped coupons.");
+    expect(store.get("coupons/GLOBALMIX").branchScope).toEqual([OWN_BRANCH, OTHER_BRANCH]);
+    expect(store.get("coupons/GLOBALMIX").customerScope ?? null).toBeNull();
+    expect(store.has("coupon_issues/GLOBALMIX__cust_1")).toBe(false);
+  });
+
+  it("a regional account may issue a coupon scoped to its own branch", async () => {
+    const { res, captured } = fakeRes();
+    await handleIssueCoupon(
+      request(
+        {
+          code: "BRANCHGIFT",
+          customerId: "cust_1",
+          discountType: "flat",
+          value: 50,
+          branchScope: [OWN_BRANCH],
+        },
+        REGIONAL
+      ),
+      res
+    );
+    expect(captured.status).toBe(200);
+    expect(store.get("coupons/BRANCHGIFT").branchScope).toEqual([OWN_BRANCH]);
+    expect(store.get("coupons/BRANCHGIFT").customerScope).toBe("cust_1");
+    expect(store.get("coupon_issues/BRANCHGIFT__cust_1").issuedBy).toBe(REGIONAL.uid);
+  });
+
+  it("a brand owner may still issue a brand-wide coupon", async () => {
+    const { res, captured } = fakeRes();
+    await handleIssueCoupon(
+      request({ code: "OWNERGIFT", customerId: "cust_1", discountType: "flat", value: 50 }, OWNER),
+      res
+    );
+    expect(captured.status).toBe(200);
+    expect(store.get("coupons/OWNERGIFT").branchScope).toBe("all");
+  });
+
+  it("POST /coupons/active cannot disable a brand-wide coupon for a regional account", async () => {
+    seedCoupon("GLOBAL50", {
+      code: "GLOBAL50",
+      active: true,
+      discountType: "flat",
+      value: 50,
+      branchScope: "all",
+    });
+    const { res, captured } = fakeRes();
+    await handleSetCouponActive(
+      request({ code: "GLOBAL50", active: false }, REGIONAL),
+      res
+    );
+    expect(captured.status).toBe(403);
+    expect(captured.body.code).toBe("COUPON_FORBIDDEN");
+    expect(store.get("coupons/GLOBAL50").active).toBe(true);
+  });
+
+  it("a regional account may flip a coupon inside its own branch", async () => {
+    seedCoupon("BRANCHONLY", {
+      code: "BRANCHONLY",
+      active: true,
+      discountType: "flat",
+      value: 25,
+      branchScope: [OWN_BRANCH],
+    });
+    const { res, captured } = fakeRes();
+    await handleSetCouponActive(request({ code: "BRANCHONLY", active: false }, REGIONAL), res);
+    expect(captured.status).toBe(200);
+    expect(store.get("coupons/BRANCHONLY").active).toBe(false);
+  });
+
+  it("a regional account cannot flip a MIXED-scope coupon it only partly holds", async () => {
+    // The kill switch is a shared flag: holding one branch of `[OWN, OTHER]`
+    // must not let a regional account disable the coupon for OTHER too.
+    seedCoupon("GLOBALMIX", {
+      code: "GLOBALMIX",
+      active: true,
+      discountType: "flat",
+      value: 50,
+      title: "Mixed scope",
+      branchScope: [OWN_BRANCH, OTHER_BRANCH],
+    });
+    const { res, captured } = fakeRes();
+    await handleSetCouponActive(request({ code: "GLOBALMIX", active: false }, REGIONAL), res);
+    expect(captured.status).toBe(403);
+    expect(captured.body.code).toBe("COUPON_FORBIDDEN");
+    expect(store.get("coupons/GLOBALMIX").active).toBe(true);
+    expect(store.get("coupons/GLOBALMIX").branchScope).toEqual([OWN_BRANCH, OTHER_BRANCH]);
+  });
+
+  it("a brand owner may still flip a mixed-scope coupon", async () => {
+    seedCoupon("GLOBALMIX", {
+      code: "GLOBALMIX",
+      active: true,
+      discountType: "flat",
+      value: 50,
+      branchScope: [OWN_BRANCH, OTHER_BRANCH],
+    });
+    const { res, captured } = fakeRes();
+    await handleSetCouponActive(request({ code: "GLOBALMIX", active: false }, OWNER), res);
+    expect(captured.status).toBe(200);
+    expect(store.get("coupons/GLOBALMIX").active).toBe(false);
+  });
+
+  it("a brand owner may still flip a global coupon", async () => {
+    seedCoupon("GLOBAL50", {
+      code: "GLOBAL50",
+      active: true,
+      discountType: "flat",
+      value: 50,
+      branchScope: "all",
+    });
+    const { res, captured } = fakeRes();
+    await handleSetCouponActive(request({ code: "GLOBAL50", active: false }, OWNER), res);
+    expect(captured.status).toBe(200);
+    expect(store.get("coupons/GLOBAL50").active).toBe(false);
+  });
+
+  it("the clamp lives in the SERVICE — a route forwarding no role cannot widen", async () => {
+    // The role is re-read from `admins/{uid}`: a mis-wired (or future) route
+    // that forgets to forward the claim still cannot mint a global coupon.
+    await expect(
+      createCoupon(couponInput({ code: "SERVICEGLOBAL", branchScope: "all" }), {
+        uid: REGIONAL.uid,
+        role: "",
+      })
+    ).rejects.toMatchObject({ code: "COUPON_FORBIDDEN", statusCode: 403 });
+    expect(store.has("coupons/SERVICEGLOBAL")).toBe(false);
+  });
+
+  it("the kill switch is clamped in the service too, not only at the route", async () => {
+    seedCoupon("GLOBAL50", {
+      code: "GLOBAL50",
+      active: true,
+      discountType: "flat",
+      value: 50,
+      branchScope: "all",
+    });
+    await expect(
+      setCouponActive({ code: "GLOBAL50", active: false }, { uid: REGIONAL.uid })
+    ).rejects.toMatchObject({ code: "COUPON_FORBIDDEN", statusCode: 403 });
+    expect(store.get("coupons/GLOBAL50").active).toBe(true);
+  });
+
+  it("keeps the existing value caps and date validation for every role", async () => {
+    const percent = fakeRes();
+    await handleCreateCoupon(
+      request(
+        couponInput({ code: "OVER100", discountType: "percent", value: 150, branchScope: [OWN_BRANCH] }),
+        REGIONAL
+      ),
+      percent.res
+    );
+    expect(percent.captured.status).toBe(400);
+
+    const flatCap = fakeRes();
+    await handleCreateCoupon(
+      request(
+        couponInput({ code: "TOOBIG", discountType: "flat", value: 100001, branchScope: [OWN_BRANCH] }),
+        REGIONAL
+      ),
+      flatCap.res
+    );
+    expect(flatCap.captured.status).toBe(400);
+
+    const dates = fakeRes();
+    await handleCreateCoupon(
+      request(
+        couponInput({
+          code: "BADDATES",
+          branchScope: [OWN_BRANCH],
+          validFromMs: NOW,
+          validToMs: NOW - 1,
+        }),
+        REGIONAL
+      ),
+      dates.res
+    );
+    expect(dates.captured.status).toBe(400);
+    expect(store.has("coupons/OVER100")).toBe(false);
+    expect(store.has("coupons/TOOBIG")).toBe(false);
+    expect(store.has("coupons/BADDATES")).toBe(false);
   });
 });
