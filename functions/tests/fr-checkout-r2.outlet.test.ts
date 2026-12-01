@@ -66,6 +66,7 @@ vi.mock("firebase-admin", () => {
 import {
   assertOutletOpenForOnlineOrders,
   assertStorefrontOpenAndMatching,
+  isStorefrontOpen,
   resolveCanonicalStorefront,
 } from "../src/modules/payments/outletStatus";
 import { createCashOrder } from "../src/modules/orders/createCashOrder";
@@ -98,6 +99,26 @@ describe("A4 — verified canonical link required", () => {
     await expect(
       assertOutletOpenForOnlineOrders({ storeId: "s_fallback", branchId: "b1" })
     ).resolves.toMatchObject({ storeId: "s_fallback" });
+  });
+
+  it("evaluates configured storefront hours in IST instead of trusting isOpen alone", () => {
+    const daytime = { partnerBranchId: "b1", isOpen: true, hours: { open: "11:00", close: "23:00" } };
+    // 14:30 IST is inside; 08:00 IST is outside.
+    expect(isStorefrontOpen(daytime, new Date("2026-12-01T09:00:00.000Z"))).toBe(true);
+    expect(isStorefrontOpen(daytime, new Date("2026-12-01T02:30:00.000Z"))).toBe(false);
+
+    const overnight = { partnerBranchId: "b1", isOpen: true, hours: { open: "11:00 PM", close: "02:00 AM" } };
+    expect(isStorefrontOpen(overnight, new Date("2026-12-01T19:30:00.000Z"))).toBe(true); // 01:00 IST
+    expect(isStorefrontOpen(overnight, new Date("2026-12-01T21:30:00.000Z"))).toBe(false); // 03:00 IST
+  });
+
+  it("treats configured but unreadable hours as closed", () => {
+    expect(
+      isStorefrontOpen(
+        { partnerBranchId: "b1", isOpen: true, hours: { open: "lunch", close: "dinner" } },
+        new Date("2026-12-01T09:00:00.000Z")
+      )
+    ).toBe(false);
   });
 
   it("a concurrent close is refused by the cash CREATE transaction", async () => {

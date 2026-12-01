@@ -606,6 +606,19 @@ describe("Astra F1 — only an in-band vendor refusal is auto-retryable", () => 
     await expectAmbiguousParkAndSinglePost("ord_amb_empty_obj");
   });
 
+  it("a 2xx {status:'success'} without a success flag is ambiguous, not an acceptance", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.now());
+    seedOrder("ord_amb_status_success_only");
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({ status: "success", message: "Your order is saved." }),
+    });
+
+    await expectAmbiguousParkAndSinglePost("ord_amb_status_success_only");
+  });
+
   it("a 2xx {status:'error'} with no explicit negative success is ambiguous", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(Date.now());

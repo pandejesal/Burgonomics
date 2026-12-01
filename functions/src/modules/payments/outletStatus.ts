@@ -214,13 +214,14 @@ export async function assertOutletOpenForOnlineOrders(
 ): Promise<CanonicalStorefront & {branchId:string}> {
   try {
     const store = await resolveCanonicalStorefront(query, query.restId, reader);
-    // No storefront document is the documented "nothing closed" default. Keep
-    // the caller's branch binding without inventing a link error.
+    // No storefront document: keep the caller's branch binding for legacy
+    // callers. A storefront that EXISTS but is unlinked is already refused;
+    // production stores always carry the document.
     if (!store) {
       if (!query.branchId) throw storefrontLinkError();
-      const branchRef = db.collection('branches').doc(query.branchId);
+      const branchRef = db.collection("branches").doc(query.branchId);
       const snap = reader ? await reader.get(branchRef) : await branchRef.get();
-      if (staffCloseOverrideInForce(null,snap.data())) throw storeClosedError();
+      if (staffCloseOverrideInForce(null, snap.data())) throw storeClosedError();
       return { storeId: "", collection: "stores", data: {}, branchId: query.branchId ?? "" };
     }
     if (!store.branchId) throw storefrontLinkError();
@@ -238,12 +239,48 @@ export async function assertOutletOpenForOnlineOrders(
  * Same question, answered from documents the caller has ALREADY read inside its
  * own transaction (cash orders read `stores/{id}` for the branch link). Keeping
  * the predicate pure means the rule is identical without a second round trip.
+ *
+ * The storefront `hours` are evaluated in IST. A configured-but-unreadable
+ * schedule is CLOSED (never "open because isOpen is true"); a store with no
+ * hours keeps the explicit `isOpen` switch for legacy rows. `storeStatusOverride`
+ * always wins.
  */
-export function isStorefrontOpen(storefront: any): boolean | null {
+function parseClockMinutes(value: unknown): number | null {
+  if (typeof value !== "string") return null;
+  const match = value.trim().toUpperCase().match(/^(\d{1,2}):(\d{2})\s*(AM|PM)?$/);
+  if (!match) return null;
+  let hour = parseInt(match[1], 10);
+  const minute = parseInt(match[2], 10);
+  if (!Number.isInteger(hour) || !Number.isInteger(minute) || minute > 59) return null;
+  if (match[3] === "PM" && hour < 12) hour += 12;
+  if (match[3] === "AM" && hour === 12) hour = 0;
+  if (hour > 23) return null;
+  return hour * 60 + minute;
+}
+
+function istMinutesOfDay(now: Date): number {
+  // IST is a fixed UTC+05:30 with no DST.
+  const ist = new Date(now.getTime() + 5.5 * 60 * 60 * 1000);
+  return ist.getUTCHours() * 60 + ist.getUTCMinutes();
+}
+
+export function isStorefrontOpen(storefront: any, now: Date = new Date()): boolean | null {
   if (!storefront || typeof storefront !== "object") return null;
   // A3: the close override wins even when the gate flag reads open.
   if (storefront.storeStatusOverride === true) return false;
-  return typeof storefront.isOpen === "boolean" ? storefront.isOpen : null;
+  const flagged = typeof storefront.isOpen === "boolean" ? storefront.isOpen : null;
+  if (flagged === false) return false;
+  const hours = storefront.hours;
+  if (!hours || typeof hours !== "object") return flagged;
+  const open = parseClockMinutes(hours.open);
+  const close = parseClockMinutes(hours.close);
+  // Configured hours that cannot be read are not permission to trade.
+  if (open === null || close === null) return false;
+  const minutes = istMinutesOfDay(now);
+  const overnight = close < open;
+  return overnight
+    ? minutes >= open || minutes < close
+    : minutes >= open && minutes < close;
 }
 
 export function outletClosedError(): Error & { code: string; statusCode: number } {
