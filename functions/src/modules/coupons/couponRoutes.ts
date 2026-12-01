@@ -25,12 +25,17 @@ import {
  *                             answers with the discount and the items total.
  *   GET  /coupons/available — the offers screen's list, filtered server-side.
  *
- * Staff side (owner / brand roles only — enforced at the route):
- *   POST /coupons/create    — create or update a coupon
+ * Staff side (owner / brand roles only — enforced at the route, and CLAMPED to
+ * the caller's `admins/{uid}.branchIds` inside the service):
+ *   POST /coupons/create    — create a coupon (brand staff may also update one)
  *   POST /coupons/active    — the disable/enable switch
  *   POST /coupons/issue     — issue a coupon to one customer
  *   GET  /coupons/usage     — usage rows for one coupon
  *   GET  /coupons/list      — every coupon with live usage
+ *
+ * The route only says "staff". The service decides HOW FAR that staff reaches:
+ * a regional account can only write coupons scoped to its own branches, and
+ * never "all".
  */
 
 export const couponQuoteSchema = z.object({
@@ -158,7 +163,10 @@ export async function handleCreateCoupon(
       uid: req.user!.uid,
       role: String((req.user as any)?.role ?? ""),
     });
-    res.status(200).json({ coupon });
+    // Echo the clamp at the top level too: a caller whose requested branches
+    // were outside its scope gets a 200 that SAYS which ones were dropped,
+    // instead of having to diff its request against the stored scope.
+    res.status(200).json({ coupon, droppedBranches: coupon.droppedBranches ?? [] });
   } catch (err: any) {
     res.status(statusFor(err)).json({
       error: err?.message || "Could not save the coupon.",
@@ -178,7 +186,12 @@ export async function handleSetCouponActive(
       res.status(400).json({ error: "A coupon code and active flag are required.", code: "COUPON_INVALID" });
       return;
     }
-    const result = await setCouponActive(parsed.data, { uid: req.user!.uid });
+    const result = await setCouponActive(parsed.data, {
+      uid: req.user!.uid,
+      // The service re-reads the role from `admins/{uid}`; this is only the
+      // claim fallback for a caller whose registry row is missing.
+      role: String((req.user as any)?.role ?? ""),
+    });
     res.status(200).json(result);
   } catch (err: any) {
     res.status(statusFor(err)).json({
