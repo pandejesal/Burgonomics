@@ -2512,10 +2512,13 @@ export async function pushOrderToPetpooja(orderId: string, caller?: StaffCaller)
       throw markKotAmbiguous(new Error(contradictoryDetail), contradictoryDetail);
     }
 
-    // Official SaveOrderResponse signals success as success:"1" (variants seen:
-    // true / "success"). Accept all three — a missed ack loses the KOT.
+    // Official SaveOrderResponse signals success as success:"1". A bare
+    // status:"success" is NOT a SaveOrder acceptance: the vendor uses that field
+    // on other callbacks, and accepting it let a status/menu-shaped body register
+    // a KOT that may never have been saved. Unknown shapes are parked as
+    // ambiguous rather than accepted or retried.
     const ok =
-      result.success === "1" || result.success === 1 || result.success === true || result.status === "success";
+      result.success === "1" || result.success === 1 || result.success === true;
 
     // An ack WITHOUT an order id confirms network relay acceptance by the POS server.
     // Petpooja's sandbox answers {"success":"1","message":"Your order is
