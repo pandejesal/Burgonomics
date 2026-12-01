@@ -1,6 +1,7 @@
-import type { Request, Response } from "express";
+import type { Response } from "express";
 import { z } from "zod";
 import type { AuthenticatedRequest } from "../../core/middleware";
+import { serviceError } from "../../core/errors";
 import { calculateOrderPricing } from "../payments/pricing.engine";
 import { resolveBranchId } from "../payments/branchResolver";
 import { quoteCoupon, couponMessage } from "./couponAuthority";
@@ -14,6 +15,7 @@ import {
   listCoupons,
   setCouponActive,
   setCouponActiveSchema,
+  type CouponActor,
 } from "./couponService";
 
 /**
@@ -30,12 +32,14 @@ import {
  *   POST /coupons/create    — create a coupon (brand staff may also update one)
  *   POST /coupons/active    — the disable/enable switch
  *   POST /coupons/issue     — issue a coupon to one customer
- *   GET  /coupons/usage     — usage rows for one coupon
- *   GET  /coupons/list      — every coupon with live usage
+ *   GET  /coupons/usage     — usage rows for one coupon (scoped)
+ *   GET  /coupons/list      — every coupon the caller may act on (scoped)
  *
  * The route only says "staff". The service decides HOW FAR that staff reaches:
- * a regional account can only write coupons scoped to its own branches, and
- * never "all".
+ * a regional account can only write coupons scoped to its own branches, never
+ * "all" — and, since the read-clamp fix, it can only SEE those coupons too. A
+ * brand-wide row is hidden from a non-brand caller (absent, not a 403), so the
+ * list can never advertise a promotion the caller cannot honour or change.
  */
 
 export const couponQuoteSchema = z.object({
@@ -64,6 +68,22 @@ function statusFor(err: any): number {
   const status = Number(err?.statusCode);
   if ([400, 401, 403, 404, 409, 422, 503].includes(status)) return status;
   return 500;
+}
+
+/**
+ * The staff identity handed to the service. The service RE-READS role and
+ * branch scope from `admins/{uid}` (see `loadActorScope`), so this is only the
+ * claim fallback for a registry row that is missing — a route can never widen a
+ * caller's reach by claiming a role here.
+ */
+function couponActor(req: AuthenticatedRequest): CouponActor {
+  const uid = req.user?.uid;
+  if (!uid) {
+    // Every coupon management route runs behind `requireAuth`; this is the
+    // fail-closed guard for a mis-wired route, never a reachable happy path.
+    throw serviceError("COUPON_FORBIDDEN", "Staff authentication required.", 401);
+  }
+  return { uid, role: String((req.user as any)?.role ?? "") };
 }
 
 /**
@@ -225,16 +245,18 @@ export async function handleIssueCoupon(
   }
 }
 
-/** GET /coupons/usage?code=... — usage rows for one coupon. */
+/** GET /coupons/usage?code=... — usage rows for one coupon, scoped to the caller. */
 export async function handleCouponUsage(
-  req: Request,
+  req: AuthenticatedRequest,
   res: Response
 ): Promise<void> {
   try {
     const code = typeof req.query.code === "string" ? req.query.code : "";
     const limitRaw = Number(req.query.limit);
     const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.floor(limitRaw) : 100;
-    const usage = await listCouponUsage(code, limit);
+    // The service filters both the coupon and its rows to the caller's branch
+    // scope; the route only proves WHO is asking.
+    const usage = await listCouponUsage(code, couponActor(req), limit);
     res.status(200).json(usage);
   } catch (err: any) {
     res.status(statusFor(err)).json({
@@ -244,15 +266,24 @@ export async function handleCouponUsage(
   }
 }
 
-/** GET /coupons/list — every coupon with live usage. */
+/** GET /coupons/list — every coupon the caller may act on, with live usage. */
 export async function handleListCoupons(
-  _req: Request,
+  req: AuthenticatedRequest,
   res: Response
 ): Promise<void> {
   try {
-    const coupons = await listCoupons();
+    // Scope filtering lives in the service (same ActorScope rule as the write
+    // clamp): a regional account sees its own branches' coupons and NEVER a
+    // brand-wide row — hidden, not an error.
+    const coupons = await listCoupons(couponActor(req));
     res.status(200).json({ coupons });
   } catch (err: any) {
+    const status = Number(err?.statusCode);
+    if (status === 401) {
+      res.status(401).json({ coupons: [], error: "Staff authentication required." });
+      return;
+    }
+    // A registry outage fails CLOSED: no rows, and the caller is told to retry.
     res.status(503).json({
       coupons: [],
       error: "Coupons are temporarily unavailable — please try again.",

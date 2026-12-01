@@ -428,8 +428,46 @@ export async function issueCouponToCustomer(
   };
 }
 
-/** Every coupon with its live usage. Ordered newest-first by creation. */
-export async function listCoupons(): Promise<CouponSummary[]> {
+/**
+ * READ-side counterpart of `requireFullBranchCoverage`: may this caller see a
+ * coupon whose stored scope is `storedScope`?
+ *
+ * The SAME rule as the write clamp, deliberately: non-brand staff see a coupon
+ * only when they hold EVERY branch it covers, and never a brand-wide ("all")
+ * one. That keeps the list honest in both directions — a row is visible only if
+ * it is actionable (`setCouponActive`/`issue` would 403 on anything less), and a
+ * regional account is never shown a promotion that reaches branches it does not
+ * run. A partially-covered coupon (`[OWN, OTHER]`) is therefore hidden too,
+ * matching the 403 a write on it would get.
+ *
+ * An unscoped regional caller (`branchIds: []`) sees nothing, which is the
+ * fail-closed reading of "holds no branches".
+ */
+function scopeCoversStoredCoupon(
+  storedScope: "all" | string[],
+  scope: ActorScope
+): boolean {
+  if (scope.isBrand) return true;
+  if (storedScope === "all") return false;
+  if (storedScope.length === 0) return false;
+  const held = new Set(scope.branchIds);
+  return storedScope.every((branchId) => held.has(branchId));
+}
+
+/**
+ * Every coupon with its live usage, CLAMPED to the caller's branch scope.
+ *
+ * The route used to call this with no caller at all, so a `regional_manager`'s
+ * "Coupons" screen listed brand-wide promotions (and other regions' codes) it
+ * could neither change nor honour. Filtering here — not in the route — keeps the
+ * rule next to the write clamp it mirrors: a hidden row is simply absent from
+ * the response (no error, no "forbidden" signal that would confirm the code
+ * exists globally).
+ *
+ * Ordered newest-first by creation.
+ */
+export async function listCoupons(actor: CouponActor): Promise<CouponSummary[]> {
+  const scope = await loadActorScope(actor);
   const snap = await db.collection(COUPONS).limit(200).get();
   const docs = Array.isArray(snap?.docs) ? snap.docs : [];
   const nowMs = Date.now();
@@ -437,6 +475,8 @@ export async function listCoupons(): Promise<CouponSummary[]> {
   for (const doc of docs) {
     const coupon = normalizeCoupon(doc.id, typeof doc.data === "function" ? doc.data() : doc);
     if (!coupon) continue;
+    // Out of scope: skip BEFORE the usage read, so a hidden coupon costs nothing.
+    if (!scopeCoversStoredCoupon(coupon.branchScope, scope)) continue;
     let stats = { committed: 0, reserved: 0 };
     try {
       const statsSnap = await couponStatsRef(coupon.code).get();
@@ -461,13 +501,41 @@ export interface CouponUsageRow {
   releaseReason?: string;
 }
 
-/** Redemptions for one coupon, newest first. The "view usage" screen's data. */
+/**
+ * Redemptions for one coupon, newest first. The "view usage" screen's data,
+ * CLAMPED to the caller's branch scope.
+ *
+ * Two levels of filtering, both mirroring the write clamp:
+ *   1. the COUPON itself must be inside the caller's scope — a brand-wide code
+ *      (or one covering a branch the caller does not hold) is answered as an
+ *      EMPTY result, not a 403, so the read cannot be used to probe which codes
+ *      exist globally;
+ *   2. the ROWS are filtered by `branchId`, because a coupon scoped to the
+ *      caller's branches can still have redemptions stamped with another branch
+ *      (legacy documents, or a code whose scope was narrowed after a sale). A
+ *      row with no branch on it cannot be proven to belong to the caller, so
+ *      non-brand callers do not see it either.
+ *
+ * Brand callers get the unfiltered list and the coupon's real counters.
+ */
 export async function listCouponUsage(
   code: string,
+  actor: CouponActor,
   limit = 100
 ): Promise<{ code: string; committed: number; reserved: number; rows: CouponUsageRow[] }> {
   const normalized = normalizeCouponCode(code);
   if (!normalized) throw serviceError("COUPON_INVALID", "A coupon code is required.", 400);
+  const scope = await loadActorScope(actor);
+
+  if (!scope.isBrand) {
+    const coupon = await readCoupon(normalized);
+    // Hidden, not errored: a coupon outside the caller's branches does not exist
+    // for them. Zeros + no rows carry no information about its global usage.
+    if (!coupon || !scopeCoversStoredCoupon(coupon.branchScope, scope)) {
+      return { code: normalized, committed: 0, reserved: 0, rows: [] };
+    }
+  }
+
   const nowMs = Date.now();
   const statsSnap = await couponStatsRef(normalized).get();
   const stats = statsDoc(statsSnap.exists ? statsSnap.data() : null, nowMs);
@@ -493,6 +561,11 @@ export async function listCouponUsage(
         releaseReason: data?.releaseReason,
       } as CouponUsageRow;
     })
+    .filter(
+      (row: CouponUsageRow) =>
+        scope.isBrand ||
+        (row.branchId !== null && scope.branchIds.includes(row.branchId))
+    )
     .sort((a: CouponUsageRow, b: CouponUsageRow) => b.reservedAtMs - a.reservedAtMs);
 
   return { code: normalized, committed: stats.committed, reserved: stats.reserved, rows };

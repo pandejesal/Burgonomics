@@ -5,10 +5,9 @@ One-off migration that moves a branch's POS/payment identifiers off
 `branches` stays readable to every operator role (`isStaff()`).
 
 Moved: `petpooja`, `petpoojaStoreId`, `restIDs`.
-**Dropped, never copied:** `razorpayAccountId` — Razorpay Route per-order
-transfers are retired (`attemptRouteTransfer` is a stub and `functions/src` has
-no reader), so keeping the value would only preserve a cross-tenant disclosure
-risk.
+**Dropped, never copied:** `razorpayAccountId` — the per-order Route-transfer
+rail was removed (`functions/src` has no transfer writer), so keeping the value
+would only preserve a cross-tenant disclosure risk.
 
 Like the other backfills in this folder, the source lives here (not
 `functions/src/`) so it is excluded from the Cloud Functions deploy bundle.

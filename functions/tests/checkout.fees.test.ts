@@ -328,11 +328,18 @@ describe("POST /checkout/fees (R5)", () => {
     const route = source.slice(source.indexOf('app.post("/checkout/fees"'));
     expect(route).toContain("requireAuth");
     expect(route).toContain("validateBody(checkoutFeesSchema)");
-    // Normal rate limit: the fee route must NOT be a webhook exemption.
-    const exempt = source.slice(
-      source.indexOf("const WEBHOOK_RATE_LIMIT_EXEMPT_PREFIXES"),
-      source.indexOf("const limiter = rateLimit")
-    );
+    // Normal rate limit: the fee route must NOT be webhook-scoped. The webhook
+    // path set is derived (isWebhookRateLimitedPath) rather than a frozen array,
+    // so the anchor is that derived set's source: everything between the
+    // endpoint list and the general limiter must never name this route.
+    const exemptStart = source.indexOf("const WEBHOOK_ENDPOINT_PATHS");
+    const exemptEnd = source.indexOf("const limiter = rateLimit");
+    // Both anchors must EXIST, or the slice below silently becomes empty and
+    // this assertion would pass for the wrong reason.
+    expect(exemptStart).toBeGreaterThan(-1);
+    expect(exemptEnd).toBeGreaterThan(exemptStart);
+    const exempt = source.slice(exemptStart, exemptEnd);
+    expect(exempt).toContain("/payments/webhook");
     expect(exempt).not.toContain("/checkout/fees");
   });
 });

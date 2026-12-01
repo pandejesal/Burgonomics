@@ -1359,8 +1359,9 @@ function statusCodeOf(order: any): string {
 }
 
 /** Canonical terminal codes (orderStatus.ts:54–60, plus the legacy families). */const TERMINAL_STATUS_CODES = new Set([
-  // CANCELLED: orderStatus.ts:60. CANCELED: the alias used at
-  // payments/routeTransfers.ts:234 and razorpay.service.ts:388.
+  // CANCELLED: orderStatus.ts:60. CANCELED: the alias read by
+  // payments/routeTransfers.ts (isOrderTerminalForRouteTransfer) and
+  // razorpay.service.ts:388.
   "CANCELLED",
   "CANCELED",
   // DELIVERED: orderStatus.ts:59. COMPLETED: dine-in delivered at
