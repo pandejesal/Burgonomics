@@ -36,7 +36,13 @@ import { buildTerminalCaptureParkPayload } from "./reconciliation";
  * Deliberately NOT automatic: a staff/POS cancellation, a cancellation after
  * acceptance (food was being cooked), a dispute resolution, or a capture on an
  * order already REFUNDED. Those are conversations this automation cannot see;
- * they are parked where ops already look.
+ * the capture is stamped, parked where ops already look AND queued as a PENDING
+ * row in the staff Refunds console (through the shared obligation transaction),
+ * so a held capture is never invisible.
+ *
+ * The refund decision is made on a FRESH read taken AFTER the capture stamp: a
+ * POS acceptance/KOT relay landing between the first read and the write must
+ * never be missed and auto-refunded.
  */
 
 export const EXPIRY_CANCELLATION_REASON = "payment_not_completed";
@@ -288,13 +294,47 @@ export async function refundLateCaptureOnCancelledOrder(
     return { refunded: false, reason: "refund_refused", detail: err?.message || String(err) };
   }
 
-  const plan = planLateCaptureRefund(order);
+  // RE-READ before deciding. The stamp above is a write, and a POS acceptance /
+  // KOT relay can land between our first read and now. Deciding on the stale
+  // snapshot could auto-refund an order the kitchen had already accepted. The
+  // decision must use the freshest state the server can see.
+  const freshSnap = await orderRef.get();
+  const freshOrder = ((freshSnap.exists ? freshSnap.data() : null) ||
+    order) as Record<string, any>;
+
+  const plan = planLateCaptureRefund(freshOrder);
   if (!plan.eligible) {
     // Money the automation may not return (staff/POS cancellation, a ticket the
     // kitchen already accepted, or a cancel whose pre-acceptance state cannot be
-    // proven). Park it visibly — never stay silent about a held capture — and
-    // leave the order untouched apart from the capture stamp above.
+    // proven). Two visible surfaces, no silent hold:
+    //  - the existing capture park, and
+    //  - a PENDING row in the staff Refunds console (`refunds/refund_cancel_*`),
+    //    queued through the SAME shared obligation transaction. A late capture
+    //    on a cancelled order may not carry `paymentChannel` yet, so the capture
+    //    fact travels as an explicit server proof — never as a stored field.
     await parkLateCapture(input, parkReasonFor(plan.reason));
+    if (capturedPaise > 0) {
+      try {
+        // Lazy: the obligation module is not part of the hot capture path and
+        // loading it for every payment import would only slow that graph.
+        const { ensureCancelledPaidRefundObligation } = await import(
+          "../orders/cancelRefundObligation"
+        );
+        await ensureCancelledPaidRefundObligation({
+          orderId,
+          after: freshOrder,
+          captureProof: { paymentId: razorpayPaymentId, capturedPaise },
+          reason: "LATE_CAPTURE_AFTER_CANCELLATION_REVIEW",
+        });
+      } catch (err: any) {
+        // The helper is total; this is belt-and-braces so a queue fault can
+        // never hide the money we already parked for ops.
+        console.warn(
+          `[LateCapture] refund review queue failed for ${orderId}:`,
+          err?.message || err
+        );
+      }
+    }
     return { refunded: false, reason: plan.reason };
   }
 

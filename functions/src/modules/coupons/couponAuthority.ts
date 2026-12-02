@@ -49,6 +49,7 @@ export const COUPON_OBLIGATIONS = "coupon_obligations";
 export const COUPON_STATS = "coupon_stats";
 export const COUPON_CUSTOMER_USAGE = "coupon_customer_usage";
 export const COUPON_ISSUES = "coupon_issues";
+export const COUPON_CONFLICTS = "coupon_conflicts";
 
 export { COUPON_RESERVATION_TTL_MS };
 
@@ -446,9 +447,13 @@ function counterFrom(data: any): UsageCounter {
  * life of the intent (see `reserveCouponInTx`), so an abandoned intent stops
  * counting when the intent it paid for stops being payable.
  *
- * A capture inside that window COMMITS the redemption (committed counter), so
- * money taken for a coupon still counts for ever — this expiry only drops
- * intents nobody paid.
+ * POST-TTL IS FREE BY DESIGN. Once `expiresAtMs` passes, the slot is genuinely
+ * available to another checkout — there is no "pending obligation still holds
+ * it" second count (the dead `unpaidPendingObligations` scan was removed). That
+ * is safe ONLY because the commit rule is closed at the other end: a capture
+ * that lands after expiry is refused and flagged by `commitCouponRedemption`,
+ * so an old order can never take the slot a competitor now holds. Captures
+ * inside the window COMMIT the redemption, so paid money still counts for ever.
  */
 export function liveUsage(counter: UsageCounter, nowMs: number): number {
   let live = 0;
@@ -456,34 +461,6 @@ export function liveUsage(counter: UsageCounter, nowMs: number): number {
     if (entry.expiresAtMs > nowMs) live += 1;
   }
   return counter.committed + live;
-}
-
-/**
- * Pending obligations whose reservation is no longer live still hold a slot
- * until the worker resolves them (M3). Already-live reservations are counted by
- * `liveUsage`, so they are excluded here to avoid double counting.
- */
-async function unpaidPendingObligations(
-  code: string,
-  stats: UsageCounter,
-  nowMs: number
-): Promise<number> {
-  const col: any = db.collection(COUPON_OBLIGATIONS);
-  if (typeof col?.where !== "function") return 0;
-  try {
-    const snap = await col.where("code", "==", code).limit(100).get();
-    let count = 0;
-    for (const doc of Array.isArray(snap?.docs) ? snap.docs : []) {
-      const obligation = doc.data() as any;
-      if (!obligation || obligation.status !== "pending" || !obligation.orderId) continue;
-      const entry = stats.reservations[couponRedemptionId(obligation.orderId)];
-      if (entry && entry.expiresAtMs > nowMs) continue; // already counted as live
-      count += 1;
-    }
-    return count;
-  } catch {
-    return 0;
-  }
 }
 
 export function couponStatsRef(code: string): any {
@@ -669,7 +646,13 @@ export interface CouponObligation {
   orderId: string;
   customerId: string;
   paymentIntentId: string;
-  status: "pending" | "settled" | "released";
+  /**
+   * `flagged` is terminal for automation: the capture was real but committing
+   * its usage would exceed the coupon's rules (expired slot / cap), so a human
+   * owns the contradiction through `coupon_conflicts`. It is deliberately NOT
+   * `settled` (usage was not counted) and not `released` (money was taken).
+   */
+  status: "pending" | "settled" | "released" | "flagged";
   createdAtMs: number;
   resolvedAtMs?: number;
   reason?: string;
@@ -789,9 +772,10 @@ export async function reserveCouponInTx(
   }
 
   // M3 r3: ALL usage comes from the transactional counters on the per-coupon
-  // and per-customer docs. Online reservations carry a long TTL until the
-  // obligation worker verifies a terminal outcome, so no non-transactional
-  // scan is needed to hold a slot for an in-flight sale.
+  // and per-customer docs — one atomic read, no non-transactional scan. An
+  // online reservation is counted only while it is payable (its own
+  // `expiresAtMs`), and the matching commit refuses an expired slot, so freeing
+  // it here cannot let the old order take a slot a later checkout holds.
   const evaluation = evaluateCoupon(coupon, {
     foodSubtotal: params.foodSubtotal,
     branchId: params.branchId,
@@ -924,13 +908,73 @@ export async function reserveCoupon(params: {
 }
 
 /**
+ * Logs the contradiction that prevented a commit and moves the durable
+ * obligation out of the worker's retry lane. The redemption row is left as it
+ * is: usage must never be invented, and the conflict doc is the human's surface.
+ */
+function flagCommitConflict(
+  tx: any,
+  reason: "commit_after_expiry" | "commit_exceeds_total_cap" | "commit_exceeds_customer_limit",
+  redemption: CouponReservation,
+  extra: Record<string, any> = {}
+): void {
+  const id = couponRedemptionId(redemption.orderId);
+  const atMs = Date.now();
+  tx.set(
+    db.collection(COUPON_CONFLICTS).doc(id),
+    {
+      code: redemption.code,
+      orderId: redemption.orderId,
+      customerId: redemption.customerId,
+      paymentIntentId: redemption.paymentIntentId ?? null,
+      gatewayOrderId: redemption.gatewayOrderId ?? null,
+      reason,
+      state: "review",
+      detectedAtMs: atMs,
+      ...extra,
+    },
+    { merge: true }
+  );
+  tx.set(
+    db.collection(COUPON_OBLIGATIONS).doc(id),
+    {
+      code: redemption.code,
+      orderId: redemption.orderId,
+      customerId: redemption.customerId,
+      paymentIntentId: redemption.paymentIntentId ?? null,
+      status: "flagged",
+      reason,
+      resolvedAtMs: atMs,
+    },
+    { merge: true }
+  );
+  console.error(
+    `[Coupons] ${reason} for order ${redemption.orderId} — coupon usage NOT committed; flagged for reconciliation`
+  );
+}
+
+/**
  * Marks the redemption `committed`. Idempotent: a replay is a no-op, and a
  * released redemption is never resurrected (the slot was returned).
+ *
+ * ONE COMMIT RULE — a capture may only consume a slot that is still live. Two
+ * ways a commit is refused and flagged for a human instead of silently
+ * counted:
+ *   1. the reservation's own `expiresAtMs` has passed. `liveUsage` already
+ *      stopped counting it, so another checkout may hold that slot; committing
+ *      this one would put `committed` past `totalCap`/`perCustomerLimit`
+ *      (double-spend). Before this guard the shorter intent TTL made that
+ *      reachable.
+ *   2. the coupon's own cap/limit would be exceeded by committing (e.g. the cap
+ *      was lowered after the reservation). Live reservations were counted when
+ *      they were made, so this only fires on a real contradiction.
+ * `nowMs` is injectable for deterministic tests; production callers omit it.
  */
 export async function commitCouponRedemption(
   orderId: string,
   capturedGateway?: string,
-): Promise<"committed" | "noop" | "none"> {
+  nowMs: number = Date.now(),
+): Promise<"committed" | "noop" | "none" | "flagged"> {
   const id = couponRedemptionId(orderId);
   if (!id) return "none";
   return db.runTransaction(async (tx: any) => {
@@ -950,6 +994,20 @@ export async function commitCouponRedemption(
     const late = !!binding && redemption.status === 'released';
     if (!late && redemption.status !== "reserved") return "noop";
 
+    // 1. EXPIRY. A slot whose payable window is over may not be committed:
+    // `liveUsage` freed it, so a competitor may already own it.
+    if (
+      !late &&
+      redemption.status === "reserved" &&
+      Number.isFinite(Number(redemption.expiresAtMs)) &&
+      Number(redemption.expiresAtMs) <= nowMs
+    ) {
+      flagCommitConflict(tx, "commit_after_expiry", redemption, {
+        expiresAtMs: redemption.expiresAtMs,
+      });
+      return "flagged";
+    }
+
     const statsRef = couponStatsRef(redemption.code);
     const statsSnap = await tx.get(statsRef);
     const stats = counterFrom(statsSnap.exists ? statsSnap.data() : null);
@@ -960,8 +1018,41 @@ export async function commitCouponRedemption(
     const usageSnap = usageRef ? await tx.get(usageRef) : null;
     const usage = counterFrom(usageSnap?.exists ? usageSnap.data() : null);
 
-    const resolvedAtMs = Date.now();
-    if (late) tx.set(db.collection('coupon_conflicts').doc(capturedGateway!), {...binding, reason:'capture_after_release', state:'review', detectedAtMs:resolvedAtMs});
+    // 2. CAPS. The coupon document is only read for its ceilings; a missing or
+    // unreadable document skips the check (the reservation itself proved
+    // eligibility when it was made) rather than throwing on a paid capture.
+    let coupon: Coupon | null = null;
+    try {
+      const couponSnap = await tx.get(db.collection(COUPONS).doc(redemption.code));
+      coupon = couponSnap?.exists ? normalizeCoupon(redemption.code, couponSnap.data()) : null;
+    } catch (err: any) {
+      console.warn(
+        `[Coupons] cap check skipped for ${redemption.code} (unreadable coupon):`,
+        err?.message || err
+      );
+    }
+    if (coupon && coupon.totalCap !== null && stats.committed + 1 > coupon.totalCap) {
+      flagCommitConflict(tx, "commit_exceeds_total_cap", redemption, {
+        totalCap: coupon.totalCap,
+        committed: stats.committed,
+      });
+      return "flagged";
+    }
+    if (
+      coupon &&
+      coupon.perCustomerLimit !== null &&
+      !!redemption.customerId &&
+      usage.committed + 1 > coupon.perCustomerLimit
+    ) {
+      flagCommitConflict(tx, "commit_exceeds_customer_limit", redemption, {
+        perCustomerLimit: coupon.perCustomerLimit,
+        customerCommitted: usage.committed,
+      });
+      return "flagged";
+    }
+
+    const resolvedAtMs = nowMs;
+    if (late) tx.set(db.collection(COUPON_CONFLICTS).doc(capturedGateway!), {...binding, reason:'capture_after_release', state:'review', detectedAtMs:resolvedAtMs});
     tx.set(
       ref,
       {
@@ -1241,7 +1332,8 @@ export async function assertCouponReservationLive(
  */
 export async function reconcileCouponOnCapture(
   orderId: string,
-  paymentIntentId: string
+  paymentIntentId: string,
+  nowMs: number = Date.now()
 ): Promise<"committed" | "noop" | "flagged" | "none"> {
   const id = couponRedemptionId(orderId);
   if (!id) return "none";
@@ -1269,12 +1361,10 @@ export async function reconcileCouponOnCapture(
     return "flagged";
   }
   if (redemption.status === "committed") return "noop";
-  // Never commit a slot that is no longer live: a capture must not resurrect
-  // usage that the obligation worker already released as expired/cancelled.
-  if (typeof redemption.expiresAtMs === "number" && redemption.expiresAtMs <= Date.now()) {
-    console.error(`[Coupons] capture for ${orderId} found an expired slot — flag for reconciliation`);
-    return "flagged";
-  }
-  const outcome = await commitCouponRedemption(orderId);
+  // ONE RULE: the expiry/cap guards live in `commitCouponRedemption`, so every
+  // caller (verify, webhook, worker, this reconciler) gets the same answer and
+  // the same `coupon_conflicts` evidence. A capture must never resurrect usage
+  // that the obligation worker already released or that expired and was re-sold.
+  const outcome = await commitCouponRedemption(orderId, undefined, nowMs);
   return outcome === "committed" ? "committed" : "flagged";
 }

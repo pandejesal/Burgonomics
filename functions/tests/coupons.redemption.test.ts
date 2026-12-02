@@ -366,7 +366,7 @@ describe("an ABANDONED online intent must not burn the slot", () => {
     // Capture commits the redemption (the same write the verify/webhook path
     // makes). From here the usage is COMMITTED, not a reservation, so no TTL
     // can free it.
-    expect(await commitCouponRedemption("order_1")).toBe("committed");
+    expect(await commitCouponRedemption("order_1", undefined, NOW)).toBe("committed");
 
     const afterIntent = NOW + COUPON_RESERVATION_TTL_MS + 1;
     expect(await readCouponUsage("SAVE50", "uid_a", afterIntent)).toEqual({
@@ -386,6 +386,61 @@ describe("an ABANDONED online intent must not burn the slot", () => {
       })
     ).rejects.toMatchObject({ code: "COUPON_EXHAUSTED" });
     expect(store.get("coupon_stats/SAVE50").committed).toBe(1);
+  });
+});
+
+describe("commit is closed against a slot that expired and was re-sold", () => {
+  it("refuses the late commit, flags it, and never lets committed usage exceed the cap", async () => {
+    seedCoupon("SAVE50", { totalCap: 1 });
+    await reserve("ord_A", "uid_a", "SAVE50", { paymentIntentId: "pi_A" });
+    const afterIntent = NOW + COUPON_RESERVATION_TTL_MS + 1;
+
+    // The abandoned slot is genuinely free once the intent is no longer
+    // payable: a competitor takes the last one.
+    const competitor = await reserveCoupon({
+      code: "SAVE50",
+      orderId: "ord_B",
+      customerId: "uid_b",
+      branchId: "branch_1",
+      foodSubtotal: 500,
+      expectedDiscount: 50,
+      paymentIntentId: "pi_B",
+      nowMs: afterIntent,
+    });
+    expect(competitor.status).toBe("reserved");
+
+    // A's capture lands late. Committing it would let two sales share one slot.
+    expect(await commitCouponRedemption("ord_A", undefined, afterIntent)).toBe("flagged");
+    expect(store.get("coupon_stats/SAVE50").committed).toBe(0);
+    expect(store.get("coupon_obligations/ord_A").status).toBe("flagged");
+    expect(store.get("coupon_conflicts/ord_A")).toMatchObject({
+      reason: "commit_after_expiry",
+      state: "review",
+    });
+    // Never silently committed: the reservation is left as it was.
+    expect(store.get("coupon_redemptions/ord_A").status).toBe("reserved");
+    // A replay is refused the same way, not counted.
+    expect(await commitCouponRedemption("ord_A", undefined, afterIntent + 2)).toBe("flagged");
+
+    // B's capture is the ONE use this cap allows.
+    expect(await commitCouponRedemption("ord_B", undefined, afterIntent + 1)).toBe("committed");
+    expect(store.get("coupon_stats/SAVE50").committed).toBe(1);
+  });
+
+  it("refuses a commit that would exceed a cap lowered below existing usage", async () => {
+    seedCoupon("SAVE50", { totalCap: 2 });
+    await reserve("ord_A", "uid_a", "SAVE50", { paymentIntentId: "pi_A" });
+    await reserve("ord_B", "uid_b", "SAVE50", { paymentIntentId: "pi_B" });
+    expect(await commitCouponRedemption("ord_A", undefined, NOW)).toBe("committed");
+    // Staff lower the cap after both checkouts were priced.
+    (store.get("coupons/SAVE50") as any).totalCap = 1;
+
+    expect(await commitCouponRedemption("ord_B", undefined, NOW + 1)).toBe("flagged");
+    expect(store.get("coupon_stats/SAVE50").committed).toBe(1);
+    expect(store.get("coupon_conflicts/ord_B")).toMatchObject({
+      reason: "commit_exceeds_total_cap",
+    });
+    expect(store.get("coupon_obligations/ord_B").status).toBe("flagged");
   });
 });
 
@@ -427,8 +482,8 @@ describe("release and commit", () => {
   it("commits a paid redemption once, and keeps the cap consumed", async () => {
     seedCoupon("SAVE50", { totalCap: 1 });
     await reserve("order_1", "uid_a");
-    expect(await commitCouponRedemption("order_1")).toBe("committed");
-    expect(await commitCouponRedemption("order_1")).toBe("noop");
+    expect(await commitCouponRedemption("order_1", undefined, NOW)).toBe("committed");
+    expect(await commitCouponRedemption("order_1", undefined, NOW)).toBe("noop");
     const stored = await readCouponRedemption("order_1");
     expect(stored?.status).toBe("committed");
     const stats = store.get("coupon_stats/SAVE50");
@@ -442,7 +497,7 @@ describe("release and commit", () => {
   it("a cancellation AFTER payment returns the slot (cancel before preparation)", async () => {
     seedCoupon("SAVE50", { totalCap: 1 });
     await reserve("order_1", "uid_a");
-    await commitCouponRedemption("order_1");
+    await commitCouponRedemption("order_1", undefined, NOW);
     const released = await releaseCouponRedemption({
       orderId: "order_1",
       reason: "order_cancelled",

@@ -27,6 +27,8 @@ const { mockDb, savedDocs, control, snapshots } = vi.hoisted(() => {
   const snapshots: any[] = [];
   const control = {
     refundPosts: [] as Array<{ paymentId: string; body: any; key: string }>,
+    /** Fires after an order document write (used to interleave a POS accept). */
+    afterOrderWrite: null as null | (() => void),
   };
 
   const deepMerge = (base: any, patch: any): any => {
@@ -53,6 +55,13 @@ const { mockDb, savedDocs, control, snapshots } = vi.hoisted(() => {
       set: async (data: any, opts?: any) => {
         if (opts?.merge) mergeSet(path, data);
         else savedDocs[path] = { ...data };
+        // Deterministic interleave: a concurrent writer (POS acceptance) lands
+        // immediately after this order write.
+        if (colName === "orders" && control.afterOrderWrite) {
+          const hook = control.afterOrderWrite;
+          control.afterOrderWrite = null;
+          hook();
+        }
       },
       update: async (data: any) => {
         if (!savedDocs[path]) throw new Error(`No document to update: ${path}`);
@@ -195,6 +204,7 @@ describe("a capture after a CUSTOMER cancel is refunded, not kept", () => {
     for (const key of Object.keys(savedDocs)) delete savedDocs[key];
     snapshots.length = 0;
     control.refundPosts = [];
+    control.afterOrderWrite = null;
     config.mock.paymentGateway = false;
     __setRefundPostForTests(async (paymentId, body, key) => {
       control.refundPosts.push({ paymentId, body, key });
@@ -209,6 +219,7 @@ describe("a capture after a CUSTOMER cancel is refunded, not kept", () => {
 
   const restore = () => {
     config.mock.paymentGateway = prevMock;
+    control.afterOrderWrite = null;
     __setRefundPostForTests(null);
   };
 
@@ -306,6 +317,86 @@ describe("a capture after a CUSTOMER cancel is refunded, not kept", () => {
       expect(outcome).toMatchObject({ refunded: false, reason: "kitchen_ticket_accepted" });
       expect(control.refundPosts).toHaveLength(0);
       expect(parkedDoc("pay_pos").status).toBe("needs_review");
+    } finally {
+      restore();
+    }
+  });
+
+  it("queues a PENDING refund review row for a capture automation may not refund", async () => {
+    // The kitchen accepted the ticket: this automation must not refund. But the
+    // money is real, so it must appear where staff look — the Refunds console —
+    // not only on unmatched_payments.
+    savedDocs["orders/ord_review"] = customerCancelledBeforeAcceptance("ord_review", {
+      cancelledFromStatus: "PREPARING",
+    });
+    try {
+      const outcome = await refundLateCaptureOnCancelledOrder({
+        orderId: "ord_review",
+        razorpayPaymentId: "pay_review",
+        razorpayOrderId: "rzp_review",
+        capturedAmountPaise: 25000,
+        source: "webhook_capture_after_cancellation",
+      });
+
+      expect(outcome).toMatchObject({ refunded: false, reason: "kitchen_ticket_accepted" });
+      expect(control.refundPosts).toHaveLength(0);
+
+      const row = savedDocs["refunds/refund_cancel_ord_review"];
+      expect(row).toMatchObject({
+        orderId: "ord_review",
+        paymentId: "pay_review",
+        razorpayPaymentId: "pay_review",
+        amountPaise: 25000,
+        capturedPaise: 25000,
+        status: "PENDING",
+        source: "order_cancel",
+        ownership: "machine",
+        reason: "LATE_CAPTURE_AFTER_CANCELLATION_REVIEW",
+      });
+      // Exactly one row, and the order points at it.
+      expect(
+        Object.keys(savedDocs).filter((k) => k.startsWith("refunds/refund_cancel_"))
+      ).toHaveLength(1);
+      expect(savedDocs["orders/ord_review"].refundObligation).toMatchObject({
+        status: "QUEUED",
+        refundId: "refund_cancel_ord_review",
+        amountPaise: 25000,
+      });
+      // The capture is still parked too (two visible surfaces, no silent hold).
+      expect(parkedDoc("pay_review")).toMatchObject({
+        status: "needs_review",
+        reason: "late_capture_kitchen_ticket_accepted",
+      });
+    } finally {
+      restore();
+    }
+  });
+
+  it("re-reads the order after stamping: a POS acceptance landing in that window blocks the refund", async () => {
+    savedDocs["orders/ord_interleave"] = customerCancelledBeforeAcceptance("ord_interleave");
+    try {
+      // The first read sees no acceptance; the stamp write then races a POS
+      // acceptance that lands immediately afterwards. Deciding on the stale
+      // snapshot would refund food the kitchen already took.
+      control.afterOrderWrite = () => {
+        savedDocs["orders/ord_interleave"] = {
+          ...savedDocs["orders/ord_interleave"],
+          petpoojaOrderId: "POS-RACE-1",
+          petpoojaStatus: "synced",
+        };
+      };
+
+      const outcome = await refundLateCaptureOnCancelledOrder({
+        orderId: "ord_interleave",
+        razorpayPaymentId: "pay_interleave",
+        razorpayOrderId: "rzp_interleave",
+        capturedAmountPaise: 25000,
+        source: "webhook_capture_after_cancellation",
+      });
+
+      expect(outcome).toMatchObject({ refunded: false, reason: "kitchen_ticket_accepted" });
+      expect(control.refundPosts).toHaveLength(0);
+      expect(savedDocs["orders/ord_interleave"].payment.capturedAmountPaise).toBe(25000);
     } finally {
       restore();
     }
