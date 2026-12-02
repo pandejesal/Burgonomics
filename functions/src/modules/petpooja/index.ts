@@ -19,7 +19,7 @@ export {
   normalizePetpoojaStatus,
   resolveBranchIdForRestId,
 } from "./item86ingSync";
-export { getPetpoojaConfig, verifyPetpoojaSignature } from "./client";
+export { getPetpoojaConfig } from "./client";
 export { runPetpoojaTestScenario } from "./testRunner";
 export {
   syncAllBranchesPetpoojaMenu,

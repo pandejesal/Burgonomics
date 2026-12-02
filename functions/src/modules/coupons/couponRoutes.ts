@@ -137,10 +137,19 @@ export async function handleCouponQuote(req: AuthenticatedRequest, res: Response
     });
   } catch (err: any) {
     const status = statusFor(err);
+    // The customer app reads `payload?.reason || payload?.code` and passes a
+    // curated code through verbatim (PromoInput CURATED_PROMO_CODES,
+    // offersService.quote). COUPON_USAGE_UNAVAILABLE is the authority's own
+    // unavailable code — quoteCoupon itself answers it when the usage counters
+    // are unreadable — so a codeless throw (raw datastore error) or a legacy
+    // unknown code collapses to it instead of to a code no client understands.
+    // A typed upstream code (e.g. MENU_AVAILABILITY_UNAVAILABLE) passes through.
+    const code =
+      typeof err?.code === "string" && err.code ? err.code : "COUPON_USAGE_UNAVAILABLE";
     res.status(status).json({
       valid: false,
       error: err?.message || couponMessage("COUPON_INVALID"),
-      code: err?.code || "COUPON_QUOTE_FAILED",
+      code,
     });
   }
 }
@@ -164,6 +173,7 @@ export async function handleListAvailableCoupons(
     res.status(503).json({
       coupons: [],
       error: "Coupons are temporarily unavailable — please try again.",
+      code: "COUPON_USAGE_UNAVAILABLE",
     });
   }
 }
@@ -280,13 +290,20 @@ export async function handleListCoupons(
   } catch (err: any) {
     const status = Number(err?.statusCode);
     if (status === 401) {
-      res.status(401).json({ coupons: [], error: "Staff authentication required." });
+      res.status(401).json({
+        coupons: [],
+        error: "Staff authentication required.",
+        code: "COUPON_FORBIDDEN",
+      });
       return;
     }
     // A registry outage fails CLOSED: no rows, and the caller is told to retry.
+    // The code matches the quote/available surfaces: one canonical
+    // coupon-unavailable code across the module, still on 503.
     res.status(503).json({
       coupons: [],
       error: "Coupons are temporarily unavailable — please try again.",
+      code: "COUPON_USAGE_UNAVAILABLE",
     });
   }
 }

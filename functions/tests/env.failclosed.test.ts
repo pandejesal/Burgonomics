@@ -192,8 +192,9 @@ describe("fail-closed boot on empty env", () => {
     expect(
       security.verifyPorterWebhookSignature("raw", "forged", config.porter.webhookSecret)
     ).toBe(false);
-    const { verifyPetpoojaSignature } = await import("../src/modules/petpooja/client");
-    expect(verifyPetpoojaSignature("raw", "forged")).toBe(false);
+    // Petpooja has no HMAC path: inbound trust is the static Bearer token in
+    // verifyPetpoojaAuth (pinned below), so there is no Petpooja signature
+    // helper left to deny with here.
     // Dedicated OTP secret throws instead of reusing the webhook secret.
     expect(() => security.getOtpHmacSecret()).toThrow(/OTP_HMAC_SECRET is unset/);
   });

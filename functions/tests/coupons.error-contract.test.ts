@@ -1,0 +1,217 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+/**
+ * Coupon ERROR CONTRACT (2026-12-02) — every coupon failure carries a stable,
+ * client-understood `code` on the status the rest of the API uses.
+ *
+ * The drift: the quote catch fell back to `COUPON_QUOTE_FAILED` and the two
+ * list surfaces answered 503 with NO code at all, while the customer app only
+ * branches on curated codes — `offersService.quote` reads
+ * `payload?.reason || payload?.code || "COUPON_REJECTED"` and `PromoInput`
+ * passes `CURATED_PROMO_CODES` (which includes `COUPON_USAGE_UNAVAILABLE`)
+ * through verbatim. Neither app handles `COUPON_QUOTE_FAILED` (zero hits in
+ * both `src` trees), so an outage surfaced as generic copy instead of the
+ * authority's own retry wording.
+ *
+ * Canonical code: `COUPON_USAGE_UNAVAILABLE` — the authority's own
+ * unavailable code (`quoteCoupon` answers it when the usage counters are
+ * unreadable), with customer-facing retry copy in `COUPON_MESSAGES`.
+ * Statuses are unchanged: 503 stays 503 for genuine upstream unavailability
+ * (the staff-registry `COUPON_UNAVAILABLE` 503, pinned by existing tests, is
+ * untouched — it already carries a code).
+ */
+
+const { store, failingReads, pricingBehavior } = vi.hoisted(() => {
+  const store = new Map<string, any>();
+  // `collection:<name>` fails a collection `get()`; any other entry fails the
+  // doc `get()` at that exact path.
+  const failingReads = new Set<string>();
+  const pricingBehavior: { error: any } = { error: null };
+  return { store, failingReads, pricingBehavior };
+});
+
+vi.mock("firebase-admin", () => {
+  const FieldValue = {
+    serverTimestamp: () => "MOCK_TIMESTAMP",
+    increment: (n: number) => n,
+    arrayUnion: (value: unknown) => ({ union: value }),
+    arrayRemove: (...values: unknown[]) => ({ remove: values }),
+    delete: () => "MOCK_DELETE",
+  };
+  const firestoreFn: any = vi.fn();
+  firestoreFn.FieldValue = FieldValue;
+  return {
+    default: {
+      firestore: firestoreFn,
+      auth: vi.fn(() => ({})),
+      messaging: vi.fn(() => ({})),
+      initializeApp: vi.fn(),
+      apps: [{ name: "mock" }],
+      credential: { cert: vi.fn() },
+    },
+    firestore: firestoreFn,
+    auth: vi.fn(() => ({})),
+    messaging: vi.fn(() => ({})),
+    initializeApp: vi.fn(),
+    apps: [{ name: "mock" }],
+    credential: { cert: vi.fn() },
+  };
+});
+
+vi.mock("../src/core/firebase", () => {
+  const docRef = (collection: string, id: string) => {
+    const path = `${collection}/${id}`;
+    return {
+      id,
+      path,
+      get: async () => {
+        if (failingReads.has(path)) throw new Error("datastore unavailable");
+        return {
+          exists: store.has(path),
+          id,
+          data: () => (store.has(path) ? JSON.parse(JSON.stringify(store.get(path))) : undefined),
+        };
+      },
+      set: async () => {},
+      update: async () => {},
+      create: async () => {},
+      delete: async () => {},
+    };
+  };
+  const collectionFn = (collection: string) => {
+    const query: any = {
+      where: () => query,
+      limit: () => query,
+      orderBy: () => query,
+      get: async () => {
+        if (failingReads.has(`collection:${collection}`)) {
+          throw new Error("datastore unavailable");
+        }
+        const docs = [...store.entries()]
+          .filter(([path]) => path.startsWith(`${collection}/`))
+          .map(([path, data]) => ({
+            id: path.slice(collection.length + 1),
+            data: () => JSON.parse(JSON.stringify(data)),
+          }));
+        return { empty: docs.length === 0, size: docs.length, docs };
+      },
+      doc: (id: string) => docRef(collection, id),
+    };
+    return query;
+  };
+  const db: any = {
+    collection: collectionFn,
+    runTransaction: async (fn: any) => fn({ get: async (ref: any) => ref.get(), set: () => {} }),
+  };
+  return { db, auth: { verifyIdToken: vi.fn() }, messaging: {}, admin: {} };
+});
+
+vi.mock("../src/modules/payments/pricing.engine", () => ({
+  calculateOrderPricing: vi.fn(async () => {
+    if (pricingBehavior.error) throw pricingBehavior.error;
+    return { foodSubtotal: 500 };
+  }),
+}));
+
+import {
+  handleCouponQuote,
+  handleListAvailableCoupons,
+  handleListCoupons,
+} from "../src/modules/coupons/couponRoutes";
+
+const REGIONAL = { uid: "reg_uid", role: "regional_manager" };
+
+function fakeResponse(): { res: any; read: () => { status: number; body: any } } {
+  let status = 0;
+  let body: any = null;
+  const res: any = {
+    status: (code: number) => {
+      status = code;
+      return { json: (payload: any) => void (body = payload) };
+    },
+  };
+  return { res, read: () => ({ status, body }) };
+}
+
+function quoteRequest() {
+  return {
+    body: {
+      code: "SAVE10",
+      branchId: "branch_a",
+      items: [{ productId: "p1", quantity: 1 }],
+    },
+    user: { uid: "cust_1" },
+  } as any;
+}
+
+beforeEach(() => {
+  store.clear();
+  failingReads.clear();
+  pricingBehavior.error = null;
+  store.set(`admins/${REGIONAL.uid}`, { role: "regional_manager", branchIds: ["branch_a"] });
+});
+
+describe("coupon error contract — every failure carries a client-understood code", () => {
+  it("quote: a codeless 503 keeps 503 and carries COUPON_USAGE_UNAVAILABLE", async () => {
+    const outage: any = new Error("Menu pricing is temporarily unavailable — please retry checkout.");
+    outage.statusCode = 503;
+    pricingBehavior.error = outage;
+    const { res, read } = fakeResponse();
+    await handleCouponQuote(quoteRequest(), res);
+    const { status, body } = read();
+    expect(status).toBe(503);
+    expect(body.valid).toBe(false);
+    expect(body.code).toBe("COUPON_USAGE_UNAVAILABLE");
+  });
+
+  it("quote: a raw throw with no code or status is a 500 with the canonical code", async () => {
+    pricingBehavior.error = new Error("datastore unavailable");
+    const { res, read } = fakeResponse();
+    await handleCouponQuote(quoteRequest(), res);
+    const { status, body } = read();
+    expect(status).toBe(500);
+    expect(body.valid).toBe(false);
+    expect(body.code).toBe("COUPON_USAGE_UNAVAILABLE");
+  });
+
+  it("quote: a typed upstream code passes through, never clobbered", async () => {
+    const typed: any = new Error("Menu availability could not be verified — please retry checkout.");
+    typed.statusCode = 503;
+    typed.code = "MENU_AVAILABILITY_UNAVAILABLE";
+    pricingBehavior.error = typed;
+    const { res, read } = fakeResponse();
+    await handleCouponQuote(quoteRequest(), res);
+    const { status, body } = read();
+    expect(status).toBe(503);
+    expect(body.code).toBe("MENU_AVAILABILITY_UNAVAILABLE");
+  });
+
+  it("GET /coupons/available outage is a 503 with the canonical code", async () => {
+    failingReads.add("collection:coupons");
+    const { res, read } = fakeResponse();
+    await handleListAvailableCoupons({ query: {}, user: { uid: "cust_1" } } as any, res);
+    const { status, body } = read();
+    expect(status).toBe(503);
+    expect(body.coupons).toEqual([]);
+    expect(body.code).toBe("COUPON_USAGE_UNAVAILABLE");
+  });
+
+  it("GET /coupons/list outage is a 503 with the canonical code", async () => {
+    failingReads.add("collection:coupons");
+    const { res, read } = fakeResponse();
+    await handleListCoupons({ user: { ...REGIONAL } } as any, res);
+    const { status, body } = read();
+    expect(status).toBe(503);
+    expect(body.coupons).toEqual([]);
+    expect(body.code).toBe("COUPON_USAGE_UNAVAILABLE");
+  });
+
+  it("GET /coupons/list without auth is a 401 with COUPON_FORBIDDEN", async () => {
+    const { res, read } = fakeResponse();
+    await handleListCoupons({} as any, res);
+    const { status, body } = read();
+    expect(status).toBe(401);
+    expect(body.coupons).toEqual([]);
+    expect(body.code).toBe("COUPON_FORBIDDEN");
+  });
+});

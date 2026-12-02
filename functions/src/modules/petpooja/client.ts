@@ -1,6 +1,4 @@
 import { config } from "../../config/env";
-import * as crypto from "crypto";
-import { timingSafeEqual } from "../../core/security";
 
 export interface PetpoojaClientConfig {
   appKey: string;
@@ -68,6 +66,9 @@ export function getPetpoojaConfig(): PetpoojaClientConfig {
   // webhookSecret is INBOUND-ONLY: it is the static Bearer token Petpooja sends
   // on every callback (compared timing-safely in verifyPetpoojaAuth), and it is
   // never placed in an outbound body/header — grep webhookSecret to audit.
+  // There is deliberately NO inbound HMAC verifier: the vendor confirmed
+  // (2026-12) callbacks are unsigned bearer calls, so a general HMAC helper
+  // here would invite re-wiring a trust path the vendor never offers.
   return {
     appKey: config.petpooja.appKey || "",
     appSecret: config.petpooja.appSecret || "",
@@ -86,45 +87,4 @@ export function getPetpoojaConfig(): PetpoojaClientConfig {
       config.petpooja.cancelUrl ||
       "https://qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com/V1/update_order_status",
   };
-}
-
-/**
- * Validates HMAC SHA256 signature over a raw body.
- *
- * NOT part of the inbound callback contract. The vendor confirmed (2026-12)
- * that every callback Petpooja POSTs to us carries a static
- * `Authorization: Bearer <token>` — one token for all outlets — which
- * `verifyPetpoojaAuth` compares timing-safely against
- * PETPOOJA_WEBHOOK_SECRET. Petpooja does not sign callbacks, so no HMAC
- * contract is assumed in either direction: `webhookSecret` is the bearer token
- * string, never an HMAC key, and this helper must not be wired as an inbound
- * alternative to the bearer gate.
- *
- * Kept as a general verifier (fail-closed on an empty secret or signature);
- * the APP_SECRET fallback below predates the bearer contract and exists only
- * for callers that pass an explicit secret.
- */
-let webhookFallbackWarned = false;
-
-export function verifyPetpoojaSignature(
-  rawBody: string,
-  signature: string,
-  appSecret?: string
-): boolean {
-  const dedicated = appSecret || config.petpooja.webhookSecret;
-  const secret = dedicated || config.petpooja.appSecret;
-  if (!secret || !signature) return false;
-  if (!dedicated && !webhookFallbackWarned) {
-    webhookFallbackWarned = true;
-    console.warn(
-      "[Petpooja] PETPOOJA_WEBHOOK_SECRET unset — verifying inbound HMAC against APP_SECRET. Set the dedicated secret to split inbound/outbound trust."
-    );
-  }
-
-  const expectedSignature = crypto
-    .createHmac("sha256", secret)
-    .update(rawBody)
-    .digest("hex");
-
-  return timingSafeEqual(signature, expectedSignature);
 }
