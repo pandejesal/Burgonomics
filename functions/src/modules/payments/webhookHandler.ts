@@ -1162,38 +1162,40 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
         // one payment therefore ring the kitchen once, in any arrival order.
         // Customer confirmation is pushed by the order-created trigger, not here.
         } else {
-          // P1-C layer 2 — a capture that lands on an order the expiry sweep
-          // already CANCELLED (Razorpay cannot close an order, so the window is
-          // unavoidable). Parking it left the customer charged for food nobody
-          // will cook. The late capture is refunded in FULL through the shared
+          // P1-C layer 2 — a capture that lands on an order already CANCELLED
+          // (Razorpay cannot close an order, so the window is unavoidable).
+          // Parking it left the customer charged for food that will not be
+          // cooked. The late capture is refunded in FULL through the shared
           // automatic-refund path, idempotently; the order stays CANCELLED.
-          // Any other suppressed capture (foreign/staff-cancelled/terminal) is
-          // parked only — those are conversations this automation cannot see.
+          // Any capture this automation may not return (staff/POS cancellation,
+          // a kitchen-accepted ticket, a terminal refund) is parked only.
           //
-          // The eligibility test reads the TRANSACTION-FRESH snapshot. The
+          // The eligibility test reads the TRANSACTION-FRESH snapshot via the
+          // SAME rule the verify route uses (`planLateCaptureRefund`). The
           // pre-transaction `orderData` is stale by design here: the sweep can
           // cancel between that read and this confirmation (that is exactly the
           // race being handled), so deciding on it silently missed the
           // cancellation and acked with neither confirmation nor refund.
-          const suppressedStatus = String(freshOrder?.status?.code ?? "").toUpperCase();
-          const freshCancellation =
-            typeof freshOrder?.cancellationReason === "string"
-              ? freshOrder.cancellationReason
-              : "";
-          const expiryCapture =
-            suppressedStatus === "CANCELLED" &&
-            freshCancellation === "payment_not_completed" &&
-            !!razorpayPaymentId;
-          if (expiryCapture) {
-            const { refundLateCaptureForExpiredOrder } = await import("./lateCaptureRefund");
-            await refundLateCaptureForExpiredOrder({
+          const { planLateCaptureRefund, refundLateCaptureOnCancelledOrder } = await import(
+            "./lateCaptureRefund"
+          );
+          const lateCapturePlan = planLateCaptureRefund(freshOrder);
+          const isCancelledOrder =
+            String(freshOrder?.status?.code ?? "").toUpperCase() === "CANCELLED";
+          const lateCaptureCapture = lateCapturePlan.eligible && !!razorpayPaymentId;
+          let lateCaptureRefunded = false;
+          let lateCaptureRefundId: string | null = null;
+          if (lateCaptureCapture) {
+            const refundOutcome = await refundLateCaptureOnCancelledOrder({
               orderId,
               razorpayPaymentId: String(razorpayPaymentId),
               razorpayOrderId:
                 (event === "order.paid" ? paymentEntity?.id : paymentEntity?.order_id) || null,
               capturedAmountPaise: typeof capturedPaise === "number" ? capturedPaise : null,
-              source: "webhook_capture_after_expiry",
+              source: "webhook_capture_after_cancellation",
             });
+            lateCaptureRefunded = refundOutcome.refunded === true;
+            lateCaptureRefundId = refundOutcome.refunded ? refundOutcome.refundId : null;
           }
           await db.collection("unmatched_payments").doc(`ump_${eventId}`).set(
             {
@@ -1204,10 +1206,22 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
               currency: paymentEntity?.currency || "INR",
               claimedOrderId: orderId,
               receivedAt: admin.firestore.FieldValue.serverTimestamp(),
-              status: expiryCapture ? "auto_refunded" : "needs_review",
-              reason: expiryCapture
-                ? "capture_after_expiry_refunded"
-                : suppressedReason || "suppressed_confirmation",
+              // Only a CONFIRMED refund may claim `auto_refunded`; an eligible
+              // capture whose refund failed is still a human's problem.
+              status: lateCaptureRefunded ? "auto_refunded" : "needs_review",
+              reason: lateCaptureRefunded
+                ? "capture_after_cancellation_refunded"
+                : !isCancelledOrder ||
+                    (!lateCapturePlan.eligible &&
+                      lateCapturePlan.reason === "not_an_expiry_cancellation")
+                  ? // Not a cancellation, or a cancellation this automation was
+                    // never entitled to refund (staff/POS): keep the suppression
+                    // reason that names the real guard.
+                    suppressedReason || "suppressed_confirmation"
+                  : lateCapturePlan.eligible
+                    ? "capture_refund_failed"
+                    : `late_capture_${lateCapturePlan.reason}`,
+              ...(lateCaptureRefunded ? { autoRefundId: lateCaptureRefundId } : {}),
               recordedPaymentId: txOutcome?.recordedPaymentId ?? null,
             },
             { merge: true }

@@ -16,7 +16,10 @@ import { captureErrorSnapshot } from "../../core/errors";
  * `paymentChannel === "razorpay"` (written by verifyPayment / the
  * `payment.captured` webhook, never by a client), the captured payment id and
  * `payment.capturedAmountPaise`. `payment.method` and any client total are
- * never treated as proof of money or as the queue amount.
+ * never treated as proof of money or as the queue amount. The late-capture path
+ * may pass an explicit `ServerCaptureProof` argument instead of the channel
+ * marker: it proved the capture against the gateway, and the fact travels as a
+ * function argument (never as a field a client could plant).
  *
  * Receipt math mirrors the authoritative refund authority in
  * `payments/razorpay.service.ts`:
@@ -177,23 +180,49 @@ function isFullIntentShape(order: any): boolean {
 }
 
 /**
+ * A server-verified capture fact supplied by the late-capture path. It exists
+ * because that path records a capture on a CANCELLED order from the gateway's
+ * own answer, so the order may not carry `paymentChannel` yet. Only server code
+ * that has already proved the capture passes it; it is never read from a
+ * document a client can write.
+ */
+export interface ServerCaptureProof {
+  paymentId: string;
+  capturedPaise: number;
+}
+
+/**
  * Pure gate: decides whether a cancelled order owes a staff-reviewed refund
  * and how much. No I/O — callers re-run it against the freshest snapshot they
  * can see so a race (refund landed, human decided, money moving) always wins.
+ *
+ * `captureProof` is the late-capture path's server-proven capture. It is an
+ * ALTERNATIVE to the `paymentChannel` marker, never a widening of what a
+ * document may claim: the proof travels as an argument, not as a stored field.
  */
-export function planCancelRefundObligation(order: any): CancelRefundPlan {
+export function planCancelRefundObligation(
+  order: any,
+  captureProof?: ServerCaptureProof | null
+): CancelRefundPlan {
   if (statusCodeOf(order) !== "CANCELLED") {
     return { eligible: false, reason: "not_cancelled" };
   }
+  const proof =
+    captureProof &&
+    typeof captureProof.paymentId === "string" &&
+    captureProof.paymentId.trim() !== "" &&
+    num(captureProof.capturedPaise) > 0
+      ? captureProof
+      : null;
   // Server-only marker; a client-written payment.method never authorizes this.
-  if (order?.paymentChannel !== "razorpay") {
+  if (order?.paymentChannel !== "razorpay" && !proof) {
     return { eligible: false, reason: "no_server_channel" };
   }
-  const paymentId = paymentIdOf(order);
+  const paymentId = proof ? proof.paymentId.trim() : paymentIdOf(order);
   if (!paymentId) {
     return { eligible: false, reason: "no_payment_id" };
   }
-  const capturedPaise = capturedPaiseOf(order);
+  const capturedPaise = proof ? num(proof.capturedPaise) : capturedPaiseOf(order);
   if (capturedPaise <= 0) {
     return { eligible: false, reason: "no_captured_amount" };
   }
@@ -259,8 +288,14 @@ export async function ensureCancelledPaidRefundObligation(params: {
   after: any;
   db?: any;
   reason?: string;
+  /**
+   * Server-proven capture for a capture that arrived AFTER the cancellation
+   * (the order has no `paymentChannel` marker yet). Only the late-capture path
+   * passes it — never a route/body value.
+   */
+  captureProof?: ServerCaptureProof | null;
 }): Promise<EnsureCancelRefundResult> {
-  const { orderId, after } = params;
+  const { orderId, after, captureProof } = params;
   const db = params.db || defaultDb;
   const refundDocId = cancelRefundRequestId(orderId);
 
@@ -272,7 +307,7 @@ export async function ensureCancelledPaidRefundObligation(params: {
   // A later capture carries its own order-update event. An unverified/cash
   // event must not acquire a false refund obligation merely because a database
   // read fails before we can inspect it.
-  if (after?.paymentChannel !== "razorpay") {
+  if (after?.paymentChannel !== "razorpay" && !captureProof) {
     return { created: false, reason: "no_server_channel" };
   }
 
@@ -310,7 +345,7 @@ export async function ensureCancelledPaidRefundObligation(params: {
 
       // Re-run the gate on the FRESH doc: a refund that landed between the
       // event and this transaction wins, and live money movement stands down.
-      const plan = planCancelRefundObligation(fresh);
+      const plan = planCancelRefundObligation(fresh, captureProof);
       const machinePending = existingRow?.ownership === "machine" &&
         String(existingRow.status || "").toUpperCase() === "PENDING";
       const withdrawMachineRequest = (reason: string, supersededBy?: string) => {
@@ -493,7 +528,7 @@ export async function ensureCancelledPaidRefundObligation(params: {
     // raise a high-severity snapshot so ops can see money awaiting a decision.
     // There is deliberately NO self-scheduled retry: an order that never
     // updates again needs an operator (documented residual, not a promise).
-    const plan = planCancelRefundObligation(after);
+    const plan = planCancelRefundObligation(after, captureProof);
     try {
       await db
         .collection("orders")

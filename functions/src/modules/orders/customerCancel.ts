@@ -2,6 +2,7 @@ import * as admin from "firebase-admin";
 import { db } from "../../core/firebase";
 import { serviceError } from "../../core/errors";
 import { applyCancelSideEffects } from "./cancelSideEffects";
+import { ensureCancelledPaidRefundObligation } from "./cancelRefundObligation";
 import { posCancelIntentPatch } from "../petpooja/orderCancel";
 
 /**
@@ -236,6 +237,13 @@ export async function cancelOrderAsCustomer(
       status: CANCELLED_STATUS,
       completedAt: admin.firestore.FieldValue.serverTimestamp(),
       updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      // The status this cancel moved AWAY from, recorded server-side in the
+      // same transaction. Money needs it: a capture that lands after the
+      // cancel can only be auto-refunded when the order was at or before
+      // CONFIRMED (the kitchen never accepted a ticket) — see
+      // `planLateCaptureRefund`. Without this stamp that fact is unrecoverable
+      // once `status` reads CANCELLED.
+      cancelledFromStatus: code,
     };
     const reason = typeof input.reason === "string" ? input.reason.trim() : "";
     if (reason) payload.cancellationReason = reason.slice(0, 500);
@@ -249,6 +257,28 @@ export async function cancelOrderAsCustomer(
     tx.update(orderRef as any, payload);
     return false;
   });
+
+  // A PAID order cancelled here MUST leave a refund obligation, and that
+  // guarantee belongs to THIS flow — not only to a Firestore trigger that may be
+  // deployed later than this code or may lose its event. The queue write is
+  // idempotent (deterministic `refund_cancel_<order>` row, transactional
+  // read-before-write), so running it here and again from the status trigger
+  // converges on one row and one alert. It never throws: the cancel is already
+  // durable.
+  try {
+    const afterSnap = await orderRef.get();
+    if (afterSnap.exists) {
+      await ensureCancelledPaidRefundObligation({
+        orderId,
+        after: afterSnap.data() || {},
+      });
+    }
+  } catch (err: any) {
+    console.warn(
+      `[CustomerCancel] refund obligation failed for ${orderId}:`,
+      err?.message || err
+    );
+  }
 
   // Post-commit, non-throwing, idempotent (retries converge on one intent and
   // one coin restore ledger row). `applyCancelSideEffects` is contracted never

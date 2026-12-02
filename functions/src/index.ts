@@ -682,7 +682,6 @@ app.post("/checkout/fees", requireAuth, validateBody(checkoutFeesSchema), async 
       orderType: normalizeOrderType(body as any),
       dropLat: body.dropLat,
       dropLng: body.dropLng,
-      cartSubtotalPaise: body.cartSubtotalPaise,
       // The caller's own uid - never a body-supplied identity.
       customerId: req.user?.uid,
     });

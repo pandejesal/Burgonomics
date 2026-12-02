@@ -260,9 +260,11 @@ export const checkoutFeesSchema = z
     fulfillment: fulfillmentAlias.optional(),
     dropLat: optionalLatitude,
     dropLng: optionalLongitude,
-    // Gross cart food value for the free-delivery display. The order create
-    // route re-prices from the catalog, so this is advisory, never the charge.
-    cartSubtotalPaise: z.number().int().min(0).max(100_000_000).optional(),
+    // A caller-supplied `cartSubtotalPaise` is deliberately NOT part of this
+    // contract: the fee route makes no waiver decision, and trusting a client
+    // subtotal let a tampered value display free delivery the priced order
+    // would charge for. Unknown keys are stripped, so older clients that still
+    // send it are unaffected.
   })
   .refine((d) => d.branchId || d.storeId, {
     message: "branchId or storeId is required",

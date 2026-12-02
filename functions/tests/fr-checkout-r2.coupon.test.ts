@@ -103,11 +103,11 @@ function seedCoupon(cap = 1) {
     totalCap: cap, branchScope: "all", customerScope: null,
   });
 }
-const reserve = (orderId: string, intentId: string, commitNow = false) =>
+const reserve = (orderId: string, intentId: string, commitNow = false, nowMs?: number) =>
   h.db.runTransaction(async (tx: any) =>
     reserveCouponInTx(tx, {
       code: CODE, orderId, customerId: "cust_1", foodSubtotal: 500,
-      expectedDiscount: 100, paymentIntentId: intentId, commitNow,
+      expectedDiscount: 100, paymentIntentId: intentId, commitNow, ...(nowMs ? { nowMs } : {}),
     })
   );
 
@@ -122,14 +122,24 @@ it('r4 capture fences the gateway id; a bound slot is not released on cancel',as
   expect(rel.reason).toBe('gateway_still_bound');
 });
 
-it('does not lose an outstanding global or personal slot at a real future clock',async()=>{
+it('holds an outstanding slot for the intent lifetime and never loses a CAPTURED one',async()=>{
   seedCoupon(1);
-  await reserve('r4_hold','r4_intent');
-  const future=Date.now()+30*86400000;
-  const competing=(uid:string)=>h.db.runTransaction((tx:any)=>reserveCouponInTx(tx,{code:CODE,orderId:'new',customerId:uid,paymentIntentId:'other',foodSubtotal:500,expectedDiscount:100,nowMs:future}));
+  const held=await reserve('r4_hold','r4_intent');
+  // A clock inside the payable life of the intent cannot free the hold: the
+  // slot belongs to an intent that can still capture.
+  const withinIntent=held.expiresAtMs-1;
+  const competing=(uid:string,nowMs=withinIntent)=>h.db.runTransaction((tx:any)=>reserveCouponInTx(tx,{code:CODE,orderId:'new',customerId:uid,paymentIntentId:'other',foodSubtotal:500,expectedDiscount:100,nowMs}));
   await expect(competing('other')).rejects.toMatchObject({code:'COUPON_EXHAUSTED'});
   Object.assign(h.docs.get(`coupons/${CODE}`),{totalCap:null,perCustomerLimit:1});
   await expect(competing('cust_1')).rejects.toMatchObject({code:'COUPON_PER_CUSTOMER_LIMIT'});
+
+  // A CAPTURED intent is committed, not reserved: no clock can reopen the slot
+  // or the personal limit (the old 7-day reservation TTL was the only thing
+  // keeping an abandoned — never paid — sheet alive, and that is now bounded).
+  expect(await commitCouponRedemption('r4_hold')).toBe('committed');
+  Object.assign(h.docs.get(`coupons/${CODE}`),{totalCap:1,perCustomerLimit:null});
+  const farFuture=Date.now()+30*86400000;
+  await expect(competing('other',farFuture)).rejects.toMatchObject({code:'COUPON_EXHAUSTED'});
 });
 
 it('pages past live rows and retries an unresolved row after a datastore fault',async()=>{
@@ -187,7 +197,7 @@ describe("M2 â€” collision-free keys and one slot, one intent", () => {
   });
 });
 
-describe("M3 â€” durable online obligation is drained and holds the slot", () => {
+describe("M3 â€” durable online obligation is drained; a freed slot cannot be double-committed", () => {
   it("a decline and a long-delayed capture cannot return an outstanding slot", async () => {
     seedCoupon(1);
     await reserve("a", "intent");
@@ -219,19 +229,28 @@ describe("M3 â€” durable online obligation is drained and holds the slot", 
     expect(h.docs.get(`coupon_stats/${CODE}`)?.committed).toBe(0);
   });
 
-  it("keeps the slot held past reservation TTL while an obligation is pending", async () => {
+  it("post-TTL the slot is free, and the old order's late commit fails closed", async () => {
     seedCoupon(1);
-    await reserve("ord_hold", "intent_hold");
-    h.docs.set(`coupon_redemptions/${couponRedemptionId("ord_hold")}`, {
-      ...h.docs.get(`coupon_redemptions/${couponRedemptionId("ord_hold")}`),
-      expiresAtMs: Date.now() + 7*24*60*60*1000, // held by obligation
-    });
-    h.docs.set(`coupon_stats/${CODE}`, {
-      ...h.docs.get(`coupon_stats/${CODE}`),
-      reservations: { [couponRedemptionId("ord_hold")]: { expiresAtMs: Date.now() + 7*24*60*60*1000 } },
-    });
-    // A pending obligation means the slot is still owed, so a competing
-    // checkout must NOT be able to take it merely because the TTL elapsed.
-    await expect(reserve("ord_other", "intent_other")).rejects.toMatchObject({ code: "COUPON_EXHAUSTED" });
+    // A REAL reservation — no hand-written expiry, no edited counters.
+    const held = await reserve("ord_hold", "intent_hold");
+    const obligationId = couponRedemptionId("ord_hold");
+    expect(h.docs.get(`coupon_obligations/${obligationId}`)?.status).toBe("pending");
+
+    // The intent is no longer payable one hour past its reservation TTL.
+    const afterIntent = held.expiresAtMs + 60_000;
+    expect(afterIntent).toBeGreaterThan(Date.now());
+
+    // The slot is genuinely available: a competitor takes the last one.
+    await expect(reserve("ord_other", "intent_other", false, afterIntent)).resolves.toBeTruthy();
+
+    // The abandoned order's capture can NOT double-count: refused and flagged.
+    expect(await commitCouponRedemption("ord_hold", undefined, afterIntent)).toBe("flagged");
+    expect(h.docs.get(`coupon_stats/${CODE}`)?.committed).toBe(0);
+    expect(h.docs.get(`coupon_obligations/${obligationId}`)?.status).toBe("flagged");
+    expect(h.docs.get(`coupon_conflicts/${obligationId}`)?.reason).toBe("commit_after_expiry");
+
+    // The competitor's capture is the ONE use the cap allows.
+    expect(await commitCouponRedemption("ord_other", undefined, afterIntent + 1)).toBe("committed");
+    expect(h.docs.get(`coupon_stats/${CODE}`)?.committed).toBe(1);
   });
 });

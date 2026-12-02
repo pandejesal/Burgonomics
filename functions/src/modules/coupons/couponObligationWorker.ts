@@ -51,8 +51,13 @@ export async function verifyGatewayNonCapturable(
  * transaction. Capture used to reconcile on a best-effort call; if the process
  * died between the two, the obligation sat pending for ever and the slot was
  * eventually lost. This worker is the durable resolver: it settles captured
- * sales, releases terminal/cancelled ones, and leaves live ones pending. The
- * slot is held for COUPON_OBLIGATION_HOLD_MS until this drainage decides.
+ * sales, releases terminal/cancelled ones, and leaves live ones pending.
+ *
+ * The SLOT itself is counted only while its intent is payable (its own
+ * `expiresAtMs`, see `liveUsage`); this worker's hold window is how long the
+ * OBLIGATION is retried and before the gateway is asked whether a release is
+ * safe. If a capture lands after the slot expired, `commitCouponRedemption`
+ * refuses and flags it instead of double-counting the freed slot.
  */
 export interface DrainResult {
   committed: number;
