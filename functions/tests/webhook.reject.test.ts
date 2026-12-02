@@ -216,7 +216,6 @@ describe("Razorpay webhook rejection (fail-closed)", () => {
     const call = mockReqRes(payload, sign(payload, LIVE_SECRET));
     await handleRazorpayWebhook(call.req, call.res);
 
-    expect(call.out().statusCode).not.toBe(401);
     expect([200, 500]).toContain(call.out().statusCode);
     // The claim doc survives — it is evidence, never deleted.
     const claim = savedDocs["payment_audits/aud_evt_evt_stale_probe_1"];

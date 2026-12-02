@@ -395,9 +395,15 @@ describe("Porter Logistics Service", () => {
   });
 
   describe("Delivery OTP Verification & Manual Dispatch", () => {
-    it("generates a 4-digit numeric OTP", () => {
-      const otp = generateDeliveryOtp();
-      expect(otp).toMatch(/^\d{4}$/);
+    it("generates a 4-digit numeric OTP in the documented 1000..9999 range", () => {
+      for (let i = 0; i < 50; i++) {
+        const otp = generateDeliveryOtp();
+        expect(otp).toMatch(/^\d{4}$/);
+        const value = Number(otp);
+        expect(Number.isInteger(value)).toBe(true);
+        expect(value).toBeGreaterThanOrEqual(1000);
+        expect(value).toBeLessThanOrEqual(9999);
+      }
     });
 
     const validOrderProps = (id: string, hashOrOtp: { deliveryOtpHash?: string; deliveryOtp?: string }, branchId = "branch_ahmedabad_1") => ({

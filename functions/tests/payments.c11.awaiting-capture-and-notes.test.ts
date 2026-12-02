@@ -266,11 +266,9 @@ afterEach(() => {
 });
 
 describe("C11 awaiting_capture sweep resolves the parked hold", () => {
-  it("ships the sweep at all (the parked state has a reader)", async () => {
-    const mod = await loadSweepModule();
-    expect(typeof mod?.sweepAwaitingCaptureOrders).toBe("function");
-  });
-
+  // The vacuous "ships the sweep at all" check was removed: the next test is
+  // the same contract with real behaviour (seed -> failed gateway -> resolved
+  // count + marker cleared + predicates flipped), so keeping both was redundant.
   it("releases the marker once the gateway proves the hold is gone, and expiry works again", async () => {
     seedAwaitingCapture("ord_aw_gone", "pay_aw_gone");
     // The blocked state, proved with the real predicates the sweeps use.
