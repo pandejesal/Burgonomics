@@ -152,6 +152,9 @@ function seedCatalog() {
 
 beforeEach(() => {
   store.clear();
+  // Isolation: a test that injects a read outage must not leak it into the next
+  // test's registry, whatever order vitest runs them in.
+  failingReads.clear();
   seedCatalog();
 });
 
@@ -420,6 +423,51 @@ describe("calculateOrderPricing uses the authority", () => {
       couponCode: "OFF",
     });
     expect(pricing.discount).toBe(0);
+  });
+
+  it("refuses the checkout at 503 when the coupon registry read fails — never full price", async () => {
+    // A coupon read that THROWS is an outage, not "no such coupon". Charging the
+    // undiscounted bill would silently break the customer's acceptance of a
+    // promo, so the engine must refuse with a retryable 503 instead.
+    seedCoupon("SAVE10", {
+      code: "SAVE10",
+      active: true,
+      discountType: "percent",
+      value: 10,
+      minOrder: 0,
+      branchScope: "all",
+    });
+
+    // Control: the identical request against a HEALTHY registry prices and
+    // applies the 10% (400 → 40). This is what makes the refusal below
+    // attributable to the outage rather than to the coupon or the items.
+    const healthy = await calculateOrderPricing({
+      items,
+      branchId: BRANCH,
+      orderType: "takeaway",
+      couponCode: "SAVE10",
+    });
+    expect(healthy.discount).toBe(40);
+
+    failingReads.add("coupons/SAVE10");
+    const err: any = await calculateOrderPricing({
+      items,
+      branchId: BRANCH,
+      orderType: "takeaway",
+      couponCode: "SAVE10",
+    }).then(
+      () => null,
+      (e) => e
+    );
+
+    // Fail-closed contract (pricing.engine.ts, coupon read catch):
+    //  - it REJECTS (there is no priced result at all — no full-price fallback),
+    //  - with the retryable 503 the checkout route maps to a client retry,
+    //  - carrying the engine's own message, not the raw registry error.
+    expect(err).not.toBeNull();
+    expect(err.statusCode).toBe(503);
+    expect(err.message).toMatch(/Coupon verification unavailable/);
+    expect(err.message).not.toBe("unavailable");
   });
 });
 

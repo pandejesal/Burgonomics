@@ -266,29 +266,38 @@ describe("verifyPayment fail-closed (B2-S1)", () => {
     expect(savedDocs["orders/order_b2s1_1"].paymentStatus).not.toBe("completed");
   });
 
-  it("busy transfer claim returns an immediate 202 with no 2s poll", async () => {
-    config.mock.paymentGateway = true; // signature short-circuit; claim path is the subject
+  it("confirms a paid order still carrying a legacy 'transferring' lease, and posts no gateway transfer", async () => {
+    config.mock.paymentGateway = true; // signature short-circuit; no gateway is touched
+    // The per-order Route transfer lane was RETIRED (commit cc89557): it no
+    // longer exists in this service, so a doc still carrying its lease fields is
+    // just a paid order. The recording stub is the proof — verifyPayment must
+    // make ZERO gateway calls and return no transfer receipt. Re-introducing a
+    // per-order transfer would POST through this stub and fail here, which is
+    // exactly the double-payout regression this pins.
+    const gatewayFetch = vi.fn(async () => {
+      throw new Error("verifyPayment must not call the gateway on this path");
+    });
+    __setPaymentsFetchForTests(gatewayFetch);
     savedDocs["orders/order_busy_1"] = {
       branchId: "branch_test_1",
       pricing: { grandTotal: 100, split: { branchTransferPaise: 9000 } },
       routeTransferStatus: "transferring",
-      routeTransferClaimedAt: { toMillis: () => Date.now() }, // fresh claim
+      routeTransferClaimedAt: { toMillis: () => Date.now() }, // the old fresh claim
     };
     seedIntent("order_busy_1");
-    const started = Date.now();
-    const err: any = await verifyPayment({
+    const res: any = await verifyPayment({
       orderId: "order_busy_1",
       razorpayOrderId: "order_rzp_1",
       razorpayPaymentId: "pay_live_6",
       razorpaySignature: "mock_signature_valid",
-    }).then(
-      () => null,
-      (e) => e
-    );
-    expect(err?.code).toBe(undefined);
-    expect(err?.statusCode).toBe(undefined);
-    expect(err?.message).toBeUndefined();
-    expect(Date.now() - started).toBeLessThan(1500); // no serial poll loop
+    });
+    // Positive contract: the customer is confirmed...
+    expect(res.success).toBe(true);
+    expect(savedDocs["orders/order_busy_1"].paymentStatus).toBe("completed");
+    // ...no transfer receipt exists...
+    expect(res.transfer).toBeNull();
+    // ...and the gateway was never contacted.
+    expect(gatewayFetch).not.toHaveBeenCalled();
   });
 
   it("keeps the legacy path for orders without stored pricing", async () => {
@@ -346,8 +355,17 @@ describe("verifyPayment fail-closed (B2-S1)", () => {
     expect(savedDocs["orders/order_empty_sig_1"].paymentStatus).toBeUndefined();
   });
 
-  it("flags a missing linked account for manual settlement but still confirms the paid order", async () => {
+  it("confirms a paid order for a branch with no linked Route account, and attempts no payout", async () => {
     config.mock.paymentGateway = true;
+    // Same retirement (cc89557): an unlinked Route account used to flag the
+    // order for manual settlement. That lane is gone, so the only correct
+    // outcome is a normal confirmation with no transfer attempted. A recording
+    // stub proves the absence of a gateway call rather than merely asserting a
+    // field is undefined.
+    const gatewayFetch = vi.fn(async () => {
+      throw new Error("verifyPayment must not call the gateway on this path");
+    });
+    __setPaymentsFetchForTests(gatewayFetch);
     savedDocs["orders/order_manual_1"] = {
       branchId: "branch_unlinked_1",
       orderType: "delivery",
@@ -365,8 +383,7 @@ describe("verifyPayment fail-closed (B2-S1)", () => {
     };
     // The branch exists but has no linked Route account.
     savedDocs["branches/branch_unlinked_1"] = { razorpayAccountId: "" };
-    // F5: fee already met this month so a payout is owed and the unlinked
-    // branch path is actually reached.
+    // Fee already met this month, so the old lane would have reached the payout.
     savedDocs[`branch_monthly_fees/branch_unlinked_1_${istMonthKey()}`] = {
       branchId: "branch_unlinked_1",
       feePaise: 250000,
@@ -375,20 +392,18 @@ describe("verifyPayment fail-closed (B2-S1)", () => {
       razorpayEarnedPaise: 250000,
       razorpayRefundedPaise: 0,
     };
-    const res = await verifyPayment({
+    const res: any = await verifyPayment({
       orderId: "order_manual_1",
       razorpayOrderId: "order_rzp_m1",
       razorpayPaymentId: "pay_manual_1",
       razorpaySignature: "mock_signature_valid",
     });
-    expect(res.success).toBe(true);
-    const order = savedDocs["orders/order_manual_1"];
     // Customer outcome is NEVER failed over a payout bookkeeping gap...
-    expect(order.paymentStatus).toBe("completed");
-    // ...but ops can see exactly what needs a human.
-    expect(order.routeTransferStatus).toBeUndefined();
-    expect(order.routeTransferNeedsManualSettlement).toBe(undefined);
-    expect(order.routeTransferError).toBeUndefined();
+    expect(res.success).toBe(true);
+    expect(savedDocs["orders/order_manual_1"].paymentStatus).toBe("completed");
+    // ...and no payout is attempted: no receipt, and no gateway call at all.
+    expect(res.transfer).toBeNull();
+    expect(gatewayFetch).not.toHaveBeenCalled();
   });
 
   it("never re-POSTs a transfer for an order already marked transferred (missing receipt included)", async () => {

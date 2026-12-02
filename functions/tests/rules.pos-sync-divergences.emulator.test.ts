@@ -118,7 +118,10 @@ async function clientDelete(path: string, token: string): Promise<number> {
 }
 
 /** The realtime listener's query: where(branchId ==) + orderBy(updatedAt desc). */
-async function runOutletQuery(token: string, branchId?: string): Promise<number> {
+async function runOutletQuery(
+  token: string,
+  branchId?: string
+): Promise<{ status: number; paths: string[] }> {
   const structuredQuery: Record<string, any> = {
     from: [{ collectionId: "pos_sync_divergences" }],
     orderBy: [{ field: { fieldPath: "updatedAt" }, direction: "DESCENDING" }],
@@ -137,7 +140,19 @@ async function runOutletQuery(token: string, branchId?: string): Promise<number>
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
     body: JSON.stringify({ structuredQuery }),
   });
-  return res.status;
+  // A 200 alone proves nothing: an allowed-but-empty result set also answers
+  // 200. Decode the result frames so the caller can assert the ROWS the rules
+  // let through, which is the behaviour the listener actually depends on.
+  const frames: any[] = res.ok ? ((await res.json()) as any[]) : [];
+  const paths = (Array.isArray(frames) ? frames : [])
+    .map((frame) => frame?.document?.name)
+    .filter((name: unknown): name is string => typeof name === "string")
+    .map((name) => {
+      const marker = "/documents/";
+      const at = name.lastIndexOf(marker);
+      return at >= 0 ? name.slice(at + marker.length) : name;
+    });
+  return { status: res.status, paths };
 }
 
 beforeAll(async () => {
@@ -190,15 +205,37 @@ describe("client reads are scoped to the caller's own outlet", () => {
   });
 
   it("serves the listener's OUTLET-FILTERED query (what the rules can prove)", async () => {
-    expect(await runOutletQuery(TOKENS.ownStaff, "branch_one")).toBe(200);
-    expect(await runOutletQuery(TOKENS.brand, "branch_one")).toBe(200);
+    // A 200 is only evidence if it actually CARRIES the outlet's rows: assert
+    // the document paths, so an allowed-but-empty set cannot pass this.
+    const ownStaffQuery = await runOutletQuery(TOKENS.ownStaff, "branch_one");
+    expect(ownStaffQuery.status).toBe(200);
+    expect(ownStaffQuery.paths).toEqual(
+      expect.arrayContaining(["pos_sync_divergences/branch_one_pp_paneer"])
+    );
+    // …and the outlet filter must not leak the sibling outlet's row.
+    expect(ownStaffQuery.paths.some((p) => p.includes("branch_two"))).toBe(false);
+
+    const brandQuery = await runOutletQuery(TOKENS.brand, "branch_one");
+    expect(brandQuery.status).toBe(200);
+    expect(brandQuery.paths).toEqual(
+      expect.arrayContaining(["pos_sync_divergences/branch_one_pp_paneer"])
+    );
+
     // A query for someone else's outlet is not provable.
-    expect(await runOutletQuery(TOKENS.otherStaff, "branch_one")).toBe(403);
+    expect((await runOutletQuery(TOKENS.otherStaff, "branch_one")).status).toBe(403);
     // An UNSCOPED list from branch staff has no branchId to check: denied
     // rather than leaked. (Brand short-circuits ownsBranch() without reading the
     // document, so a brand list is allowed — it is their whole estate.)
-    expect(await runOutletQuery(TOKENS.ownStaff)).toBe(403);
-    expect(await runOutletQuery(TOKENS.brand)).toBe(200);
+    expect((await runOutletQuery(TOKENS.ownStaff)).status).toBe(403);
+    expect((await runOutletQuery(TOKENS.brand)).status).toBe(200);
+
+    // CONTROL: a 200 with ZERO rows is also possible (an outlet that has no
+    // divergences). That is precisely the old vacuity — status alone could not
+    // tell "rows served" from "nothing served". The arrayContaining assertion
+    // above is what makes the two distinguishable.
+    const emptyOutlet = await runOutletQuery(TOKENS.brand, "branch_with_no_divergences");
+    expect(emptyOutlet.status).toBe(200);
+    expect(emptyOutlet.paths).toHaveLength(0);
   });
 });
 
