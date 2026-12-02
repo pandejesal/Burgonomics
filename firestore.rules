@@ -190,6 +190,40 @@ service cloud.firestore {
       return request.resource.data.get('storeStatusOverride', false) == false;
     }
 
+    // sec/rules-branch-customer-gate: the CUSTOMER GATE on a branch document is
+    // server-owned, exactly like the close marker above.
+    //
+    // The `branches` update arm below is a DENYLIST, and `active`/`status` were
+    // absent from it, so a branch_owner/branch_staff token could PATCH
+    // `{active: true}` and reopen an outlet without going through
+    // POST /stores/setOperatingStatus. The shipped client already strips both
+    // keys before writing (partner useBranches.ts:373-379), and the backend
+    // CONSUMES them: `active` decides franchise-fee applicability
+    // (settlementMath.ts:191-194), store closure (resolveStoreWrite.ts:348-352)
+    // and POS sync membership.
+    //
+    // `active` therefore never changes on a client write. `status` stays
+    // writable for its LIFECYCLE values (coming_soon/paused - a launch state an
+    // operator legitimately edits), but a transition INTO the gate mirrors
+    // 'active'/'inactive' is refused; the server route writes those.
+    //
+    // Note that branchReopenOnUpdate() cannot cover this: it clamps
+    // `acceptingOrdersStatus` on the RESULT document and the marker's presence,
+    // neither of which changes when `active` is flipped underneath a closed
+    // outlet, so `{active: true}` on a staff-closed branch passed every existing
+    // conjunct. The guard is a top-level conjunct so it binds the brand arm too
+    // (a brand client has no client path that moves the gate either).
+    function branchGateFieldsUnchanged() {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(['active'])
+        && (
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['status'])
+          || (
+            request.resource.data.get('status', null) is string
+            && !['active', 'inactive'].hasAny([request.resource.data.get('status', '')])
+          )
+        );
+    }
+
     // Loop 12: delivery handover needs OTP proof â€” POST
     // /orders/verifyDeliveryOtp flips to DELIVERED server-side (lockout +
     // timing-safe compare). A direct client status write to DELIVERED on a
@@ -440,25 +474,34 @@ service cloud.firestore {
     // CRM: CUSTOMERS & GLOBAL LOYALTY (Brand-wide)
     // =========================================================================
 
-    match /customers/{customerId} {
-      allow read: if isUser(customerId) || isAdmin();
-      // Escalation denylist aligned with users/{userId} (below). Grep of
-      // both app sources found NO client writer to customers/* (core
-      // loyaltyStore.ts:79 only reads; partner useCustomers/useCustomer only
-      // read; grill-coin adjustments go through server functions), so
-      // blocking claim-like/PII/projection fields at birth breaks no flow â€”
-      // server writes bypass rules via the Admin SDK.
-      allow create: if isUser(customerId)
-        && !request.resource.data.keys().hasAny([
-          'loyaltyPoints', 'grillCoins', 'role', 'isStaff', 'isBrandOwner',
-          'isBrandAdmin', 'isSuperAdmin', 'isAdmin', 'isOwner',
-          'phone', 'email', 'createdAt'
-        ]);
-      allow update: if (isUser(customerId) && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+    // Escalation denylist aligned with users/{userId} (below). Grep of
+    // both app sources found NO client writer to customers/* (core
+    // loyaltyStore.ts:79 only reads; partner useCustomers/useCustomer only
+    // read; grill-coin adjustments go through POST /customers/adjustCoins),
+    // so blocking claim-like/PII/projection/money fields breaks no flow -
+    // server writes bypass rules via the Admin SDK.
+    //
+    // sec/rules-branch-customer-gate: ONE list, shared by create and BOTH
+    // update arms. The brand arm used to be an UNMASKED grant, so a brand
+    // client could rewrite `grillCoins`/`loyaltyPoints` with no
+    // `coin_transactions` ledger row and plant role/claim projections no app
+    // flow ever writes. The ledger (not the profile) is the authority the
+    // customer app renders, so an unbacked balance was a customer-visible
+    // false balance.
+    function customerServerOwnedKeys() {
+      return [
         'loyaltyPoints', 'grillCoins', 'role', 'isStaff', 'isBrandOwner',
         'isBrandAdmin', 'isSuperAdmin', 'isAdmin', 'isOwner',
         'phone', 'email', 'createdAt'
-      ])) || isBrandOwner();
+      ];
+    }
+
+    match /customers/{customerId} {
+      allow read: if isUser(customerId) || isAdmin();
+      allow create: if isUser(customerId)
+        && !request.resource.data.keys().hasAny(customerServerOwnedKeys());
+      allow update: if !request.resource.data.diff(resource.data).affectedKeys().hasAny(customerServerOwnedKeys())
+        && (isUser(customerId) || isBrandOwner());
       allow delete: if false;
 
       match /addresses/{addressId} {
@@ -639,7 +682,11 @@ service cloud.firestore {
       // C11 round C: an active staff close may only be resolved by the server
       // route, never by a client "open"/"busy" save or a full replace that drops
       // the marker. G4: nor by clearing the marker itself.
-      allow update: if storeStatusMarkerUnchanged() && !branchReopenOnUpdate() && (
+      // sec/rules-branch-customer-gate: nor by flipping the customer gate
+      // (`active` / a `status` gate mirror) which the denylist below and
+      // branchGateFieldsUnchanged() now refuse for EVERY client role.
+      allow update: if storeStatusMarkerUnchanged() && !branchReopenOnUpdate()
+        && branchGateFieldsUnchanged() && (
         isBrandOwner() || (
         ownsBranch(branchId) &&
         courierCodSnapshot(request.resource.data) == courierCodSnapshot(resource.data) &&
@@ -649,7 +696,15 @@ service cloud.firestore {
           'razorpayAccountId', 'petpooja', 'petpoojaStoreId', 'restIDs', 'servicedRadiusKm',
           // F9: money config is brand-only. A branch may not move its own
           // monthly fee or packaging price.
-          'monthlyFee', 'settlementFee', 'packaging', 'packagingFee', 'royaltyPercentage', 'brandRoyaltyPercent'
+          'monthlyFee', 'settlementFee', 'packaging', 'packagingFee', 'royaltyPercentage', 'brandRoyaltyPercent',
+          // The customer gate. `active` is the outlet's on/off switch that
+          // settlementMath/resolveStoreWrite/POS-sync membership read, and
+          // `status` carries its 'active'/'inactive' lifecycle mirror. Only
+          // POST /stores/setOperatingStatus (Admin SDK) moves either. `status`
+          // is NOT in this denylist: its lifecycle values (coming_soon/paused)
+          // stay writable, and branchGateFieldsUnchanged() refuses only the
+          // transition INTO 'active'/'inactive'.
+          'active'
         ])
       ));
       allow delete: if isBrandOwner();
@@ -751,9 +806,31 @@ service cloud.firestore {
       allow delete: if isBrandOwner();
     }
 
+    // Per-branch synced menu (partner app: sync + availability toggles).
+    // sec/rules-branch-customer-gate: this arm was `ownsBranch` with NO field
+    // mask, while the canonical `products` path beside it masks exactly these
+    // keys. A branch operator could re-price or re-identify a sold SKU on the
+    // legacy mirror that the customer app still reads (`allow read: if true`),
+    // and `petpoojaItemId` is the join key 86-ing uses both ways, so a forged
+    // one could 86 an unrelated POS item. No client writes this collection at
+    // all (the Petpooja sync writes `menu/{branchId}/items/*` with the Admin
+    // SDK - partner services/petpoojaSync.ts:837), so masking create as well as
+    // update costs no shipped flow while leaving operational fields
+    // (inStock/available/86-ing duration) writable.
+    function menuItemMaskedKeys() {
+      return ['price', 'name', 'description', 'customizations', 'petpoojaItemId'];
+    }
+
     match /menu/{branchId}/items/{itemId} {
       allow read: if true;
-      allow create, update: if isBrandOwner() || ownsBranch(branchId);
+      allow create: if isBrandOwner() || (
+        ownsBranch(branchId) &&
+        !request.resource.data.keys().hasAny(menuItemMaskedKeys())
+      );
+      allow update: if isBrandOwner() || (
+        ownsBranch(branchId) &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny(menuItemMaskedKeys())
+      );
       allow delete: if isBrandOwner();
     }
 
@@ -1002,6 +1079,24 @@ service cloud.firestore {
       allow create, update, delete: if false;
     }
 
+    // sec/rules-branch-customer-gate tripwires. Both are write-only-from-the-
+    // server inbound trails, and neither is read or written by any client in
+    // either app (grep: zero hits in core/partner src), so a client has no lane
+    // here at all - not even a brand read. Denied explicitly rather than left to
+    // the default-deny fallback so a future overlapping allow is a review event:
+    //
+    //   pos_webhook_audits      - one row per accepted/rejected POS webhook
+    //                             (modules/petpooja/webhookAudit.ts).
+    //   petpooja_store_status_events - parked store open/close events carrying
+    //                             the vendor restID claim (item86ingSync.ts).
+    match /pos_webhook_audits/{docId} {
+      allow read, write: if false;
+    }
+
+    match /petpooja_store_status_events/{docId} {
+      allow read, write: if false;
+    }
+
     // Branch launch announcements (partner useBranches broadcastLaunchAlert
     // addDoc â€” src/hooks/useBranches.ts:156-186). The companion call posts
     // /notifications/dispatch (partnerFunctionsApi.ts:809), and `upcoming_*`
@@ -1069,10 +1164,29 @@ service cloud.firestore {
     // Both roles and collections share this mask: no field erasure, tenant
     // re-stamping, terminal-status spoofing, or money-map replacement.
     // Once resolved/closed, clients cannot reopen, rewrite resolution, or
-    // reassign. Only timeline/updatedAt remain writable for the existing
-    // reply fallback. This field mask does NOT enforce append-only history.
+    // reassign. Only `updatedAt` remains writable - the reply fallback that
+    // appended to `timeline` was retired (partner useTicket.addMessage goes
+    // through POST /tickets/message and updateTicket throws), so a client has no
+    // legitimate resolved-ticket timeline write left.
+    // sec/rules-branch-customer-gate: every remaining `timeline` write is
+    // APPEND-ONLY. `timeline` is a list, and `hasOnly(['timeline','updatedAt'])`
+    // let a resolved ticket's history be REPLACED or EMPTIED - the audit trail
+    // of the incident was itself rewritable.
     // The allowlist also denies resolutionClaim as defence in depth; a
     // resolution lease is not present in that committed backend revision.
+    function ticketTimelineAppendOnly() {
+      let before = resource.data.get('timeline', []);
+      let after = request.resource.data.get('timeline', []);
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(['timeline'])
+        || (
+          before is list
+          && after is list
+          // Never shorter, and every stored entry still present.
+          && after.size() >= before.size()
+          && after.hasAll(before)
+        );
+    }
+
     function ticketWorkflowUpdateOnly() {
       return !request.resource.data.diff(resource.data).removedKeys().hasAny([
           'status', 'resolution', 'assignedTo', 'timeline', 'lastActivityAt', 'updatedAt'
@@ -1080,6 +1194,7 @@ service cloud.firestore {
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'status', 'resolution', 'assignedTo', 'timeline', 'lastActivityAt', 'updatedAt'
         ])
+        && ticketTimelineAppendOnly()
         && (
           !request.resource.data.diff(resource.data).affectedKeys().hasAny(['status'])
           || (request.resource.data.status is string
@@ -1100,7 +1215,7 @@ service cloud.firestore {
         && (
           !(resource.data.get('status', '') == 'resolved'
             || resource.data.get('status', '') == 'closed')
-          || request.resource.data.diff(resource.data).affectedKeys().hasOnly(['timeline', 'updatedAt'])
+          || request.resource.data.diff(resource.data).affectedKeys().hasOnly(['updatedAt'])
         );
     }
 
@@ -1191,10 +1306,19 @@ service cloud.firestore {
       allow create, update, delete: if false;
     }
 
-    // Petpooja 86-ing sync unmatched parking (item86ingSync.ts) â€” server-only
+    // Petpooja 86-ing sync unmatched parking (item86ingSync.ts) - server-only
     match /unmatched_petpooja_orders/{docId} {
       allow read: if isBrandOwner();
       allow create, update, delete: if false;
+    }
+
+    // sec/rules-branch-customer-gate tripwire: raw 86-ing payloads that could
+    // not be bound to a SKU (item86ingSync.ts writes them with the Admin SDK).
+    // No client reads or writes it, so it gets the same server-only shape as the
+    // money ledgers below - a client-held stock queue row could aim a staff
+    // retry at an arbitrary Petpooja item id.
+    match /unmatched_petpooja_stock/{docId} {
+      allow read, write: if false;
     }
 
     // Porter webhook unmatched parking (porter.service.ts) â€” server-only
@@ -1502,6 +1626,16 @@ service cloud.firestore {
     match /settlement_versions/{docId} {
       allow read: if isBrandOwner();
       allow write: if false;
+    }
+
+    // sec/rules-branch-customer-gate tripwire: the settlement PAYMENT ledger
+    // (settlement_payments, one doc per branch+month - settlementService.ts:43).
+    // It carries the money a branch was actually paid from, so it gets the
+    // strictest shape in this file: no client read at ANY role, brand included
+    // (the Partner settlement screens read the projected statements above
+    // through the authenticated API). Nothing in either app reads or writes it.
+    match /settlement_payments/{docId} {
+      allow read, write: if false;
     }
 
     // COUPON AUTHORITY (audit 2026-11-20 Â§1.6). The server is the ONLY writer,
