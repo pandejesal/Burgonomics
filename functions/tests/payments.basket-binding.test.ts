@@ -11,11 +11,12 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
  *
  * Fixed contract pinned here:
  *   • stored basket (items + branch + fulfillment) is what gets priced;
- *   • a request describing a different basket/branch/fulfillment is refused
- *     with a non-retryable 409 BASKET_MISMATCH BEFORE any gateway order;
+ *   • a request describing a different basket/branch/fulfillment can never
+ *     move money — the request body is ignored and the STORED doc is priced;
  *   • a legitimate retry (same basket) is priced as stored, line order and
  *     client-supplied prices notwithstanding;
- *   • legacy docs with no `items` array keep the historical request pricing.
+ *   • an order with no priceable `items` is refused, never priced from the
+ *     request body.
  *
  * All Firestore writes go through an SDK-VALIDATING mock: explicit `undefined`
  * (which real Firestore rejects) throws, so a bad payload can never hide.

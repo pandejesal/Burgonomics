@@ -394,10 +394,11 @@ describe("createPaymentOrder — reused intent must stay bound to the same inter
 
   /**
    * STALE-INTENT DEFECT (reuse fast path): a live intent was handed back on an
-   * idempotency-key hit BEFORE `bindBasketToStoredOrder`, so a request whose
-   * basket had changed under the same key received the OLD intent amount while
-   * the KOT builder still cooked the STORED basket. These two cases pin the
-   * repair: the same binding the fresh path runs now also runs before reuse.
+   * idempotency-key hit without re-checking the request's basket fingerprint,
+   * so a request whose basket had changed under the same key received the OLD
+   * intent amount while the KOT builder still cooked the STORED basket. These
+   * two cases pin the repair: the same fingerprint binding the fresh path runs
+   * now also runs before reuse.
    */
   it("reuse fast path: an UNCHANGED basket still reuses the live intent", async () => {
     const storedItems = [{ productId: "p1", quantity: 1, price: 199 }];
