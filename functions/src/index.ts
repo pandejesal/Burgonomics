@@ -178,7 +178,8 @@ import {
 } from "./modules/notifications/broadcast";
 import { withSchedulerLock } from "./core/schedulerLock";
 import { drainCouponObligationsScheduled } from "./modules/coupons/couponObligationWorker";
-import { dispatchFCM } from "./modules/notifications/fcm.service";
+import { dispatchFCM, dispatchFCMWithReport } from "./modules/notifications/fcm.service";
+import { sweepStaleAdmissionReceipts } from "./modules/notifications/triggers";
 import { unregisterDeviceToken } from "./modules/notifications/unregisterToken";
 import { filterSubscribableTopics } from "./modules/notifications/topics";
 import { resolveTopicCaller } from "./modules/notifications/topicCaller";
@@ -2205,7 +2206,7 @@ app.post(
         });
       }
 
-      const success = await dispatchFCM({
+      const report = await dispatchFCMWithReport({
         token,
         title,
         body,
@@ -2214,7 +2215,10 @@ app.post(
         recipientUid: decision.ownerUid,
         actor: { uid: req.user?.uid, role, trusted: true },
       });
-      res.status(200).json({ success });
+      // `success` is DELIVERY truth. When the transport reached nobody but the
+      // customer inbox row was written, the caller sees `inboxPersisted: true`
+      // instead of a false "success" it could not support.
+      res.status(200).json({ success: report.delivered, inboxPersisted: report.inboxPersisted });
     } catch (err: any) {
       res.status(500).json({ error: err.message || "Failed to dispatch notification" });
     }
@@ -3068,6 +3072,33 @@ export {
   onTicketCreatedUrgentTrigger,
   onTicketEscalatedNotificationTrigger,
 } from "./modules/notifications";
+
+// Crash-lane repair for admission notices: a process that dies between the
+// claim and the send leaves a receipt past its lease. The sweep re-claims the
+// lease atomically and re-sends exactly once (customer notices are skipped when
+// the inbox row already proves the attempt), then stamps the sent marker.
+export const sweepStaleAdmissionReceiptsJob = onSchedule(
+  {
+    region: REGION,
+    schedule: "*/5 * * * *",
+    timeZone: "Asia/Kolkata",
+    timeoutSeconds: 300,
+  },
+  async () => {
+    const { ran, result } = await withSchedulerLock(
+      "sweep-stale-admission-receipts",
+      4 * 60 * 1000,
+      () => sweepStaleAdmissionReceipts()
+    );
+    if (!ran) {
+      console.log("[Admission Sweep] previous tick still running — skipped");
+      return;
+    }
+    console.log(
+      `[Admission Sweep] scanned ${result!.scanned} — resent ${result!.resent}, recovered ${result!.recovered}, failed ${result!.failed}, parked ${result!.parked}`
+    );
+  }
+);
 
 // SEC-11 (A3 finding 1): the safety net that mirrors POS/payment identifiers
 // from `branches/*` into the brand-only `branch_secrets/*` and strips them off

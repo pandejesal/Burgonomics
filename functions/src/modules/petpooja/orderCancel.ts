@@ -605,8 +605,12 @@ async function recordCancelFailure(
   }
 }
 
-/** Page the branch: the POS still has this order and a human must close it. */
-async function alertCancelUndelivered(orderId: string, branchId: string, detail: string) {
+/**
+ * Page the branch: the POS still has this order and a human must close it.
+ * Exported for the notification-delivery lane: its result handling is the
+ * "do not discard the dispatch result" contract under test.
+ */
+export async function alertCancelUndelivered(orderId: string, branchId: string, detail: string) {
   try {
     const { captureErrorSnapshot } = await import("../../core/errors");
     await captureErrorSnapshot({
@@ -621,7 +625,7 @@ async function alertCancelUndelivered(orderId: string, branchId: string, detail:
   }
   if (!branchId) return;
   try {
-    await dispatchFCM({
+    const delivered = await dispatchFCM({
       topic: `branch_${branchId}_orders`,
       title: "Cancel this order in Petpooja",
       body: `Order #${orderId.substring(0, 6)} was cancelled but the POS cancel failed. Remove it at the till so the kitchen stops cooking it.`,
@@ -629,6 +633,22 @@ async function alertCancelUndelivered(orderId: string, branchId: string, detail:
       purpose: "operational",
       actor: { trusted: true },
     });
+    if (delivered === false) {
+      // The snapshot above proves the POS cancel was missed; this one records
+      // that the branch was ALSO never told. Both are operator-visible because
+      // nobody is at the till waiting for a push that never arrived.
+      logger.warn(
+        `[Petpooja Cancel] branch alert for order ${orderId} reported no delivery — staff may not know the POS still holds it`
+      );
+      const { captureErrorSnapshot } = await import("../../core/errors");
+      await captureErrorSnapshot({
+        source: "petpooja",
+        severity: "high",
+        message: `POS cancel alert for order ${orderId} reached no device — the till still holds the order and nobody was notified`,
+        orderId,
+        branchId,
+      }).catch(() => undefined);
+    }
   } catch (err: any) {
     logger.warn("[Petpooja Cancel] branch alert failed:", err?.message || err);
   }

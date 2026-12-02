@@ -1344,14 +1344,25 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           try {
             const recipientUid = orderData?.customerId || orderData?.userId;
             if (recipientUid) {
-              await dispatchCustomerAccountNotification({
+              const notice = await dispatchCustomerAccountNotification({
                 purpose: "orderUpdates",
                 recipientUid,
                 targetId: orderId,
                 type: "payment_failed",
                 title: "Payment failed",
-                body: "Payment for your order did not go through. No money was charged — please try again.",
+                body: "Payment for your order did not go through. No money was charged - please try again.",
               });
+              if (notice?.outcome === "failed") {
+                // The money outcome is recorded; the customer was not told. The
+                // inbox row (when it landed) is a fallback, not a delivery.
+                await captureErrorSnapshot({
+                  source: "payments",
+                  severity: "medium",
+                  message: `payment_failed notice for order ${orderId} reached zero devices — the decline is recorded but the customer was never told`,
+                  orderId,
+                  customerId: recipientUid,
+                }).catch(() => undefined);
+              }
             }
           } catch {
             // Non-blocking: a push failure never affects the money outcome.
@@ -1947,7 +1958,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           // Classified `orderUpdates`, targetId = order id, body carries the
           // amount but never the order id or any name.
           if (recipientUid) {
-            await dispatchCustomerAccountNotification({
+            const notice = await dispatchCustomerAccountNotification({
               purpose: "orderUpdates",
               recipientUid,
               targetId: orderDoc.id,
@@ -1955,6 +1966,17 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
               title: "Refund processed",
               body: `₹${amount} refund for your order is on its way (5–7 business days).`,
             });
+            if (notice?.outcome === "failed") {
+              // The refund record is authoritative; the customer's notice is
+              // not. Make the miss visible instead of leaving it in a console.
+              await captureErrorSnapshot({
+                source: "payments",
+                severity: "medium",
+                message: `refund_processed notice for order ${orderDoc.id} reached zero devices — the refund is recorded but the customer was never told`,
+                orderId: orderDoc.id,
+                customerId: recipientUid,
+              }).catch(() => undefined);
+            }
           }
         } catch {
           // Non-blocking: a push failure never affects the refund record.

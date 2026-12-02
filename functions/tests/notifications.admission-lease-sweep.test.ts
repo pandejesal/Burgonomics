@@ -1,0 +1,295 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+/**
+ * NOTIFICATION-TRUTH lane, finding 3.
+ *
+ * A crash between the admission claim and the send used to be permanent and
+ * invisible: the receipt stayed claimed forever, so no retry ever re-sent and no
+ * snapshot was written. The receipt is now a LEASE; a stale one is retried by the
+ * sweep exactly once, and a customer notice is never re-sent when its inbox row
+ * already proves the attempt.
+ *
+ * HONESTY LIMIT: in-process document store, mocked transport, no network.
+ */
+const h = vi.hoisted(() => {
+  const docs = new Map<string, any>();
+  const copy = (value: any) => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)));
+
+  const apply = (path: string, data: any) => {
+    const base = docs.get(path);
+    const out: any = base && typeof base === "object" ? { ...base } : {};
+    for (const [key, value] of Object.entries(data)) {
+      if (value === "DELETE") delete out[key];
+      else out[key] = copy(value);
+    }
+    docs.set(path, out);
+  };
+
+  const docRef = (path: string, id: string): any => {
+    const self: any = {
+      id,
+      path,
+      get: async () => ({ exists: docs.has(path), id, ref: self, data: () => copy(docs.get(path)) }),
+      set: async (data: any, options?: { merge?: boolean }) => {
+        if (options?.merge) apply(path, data);
+        else docs.set(path, copy(data));
+      },
+      update: async (data: any) => apply(path, data),
+      delete: async () => void docs.delete(path),
+      collection: (sub: string) => colRef(`${path}/${sub}`),
+    };
+    return self;
+  };
+
+  const matches = (value: any, op: string, expected: any) => {
+    if (op === "==") return value === expected;
+    if (op === "<") return typeof value === "number" && value < expected;
+    throw new Error(`unsupported operator ${op}`);
+  };
+
+  const query = (prefix: string, clauses: Array<{ field: string; op: string; value: any }>, max?: number) => {
+    const needle = `${prefix}/`;
+    let found = [...docs.entries()]
+      .filter(([key]) => key.startsWith(needle) && !key.slice(needle.length).includes("/"))
+      .filter(([, value]) =>
+        clauses.every((clause) => matches(value?.[clause.field], clause.op, clause.value))
+      )
+      .map(([key, value]) => ({
+        id: key.slice(needle.length),
+        ref: docRef(key, key.slice(needle.length)),
+        data: () => copy(value),
+      }));
+    if (typeof max === "number") found = found.slice(0, max);
+    return { docs: found, size: found.length, empty: found.length === 0 };
+  };
+
+  const colRef = (path: string): any => ({
+    doc: (id?: string) => {
+      const docId = id || `mock_${Math.random().toString(36).slice(2, 8)}`;
+      return docRef(`${path}/${docId}`, docId);
+    },
+    where: (field: string, op: string, value: any) => {
+      const clauses = [{ field, op, value }];
+      const chain: any = {
+        where: (f: string, o: string, v: any) => {
+          clauses.push({ field: f, op: o, value: v });
+          return chain;
+        },
+        limit: (n: number) => ({ get: async () => query(path, clauses, n) }),
+        get: async () => query(path, clauses),
+      };
+      return chain;
+    },
+  });
+
+  const db: any = {
+    collection: (name: string) => colRef(name),
+    getAll: async (...refs: any[]) =>
+      refs.map((ref: any) => ({ id: ref.id, exists: docs.has(ref.path), data: () => copy(docs.get(ref.path)) })),
+    runTransaction: async (callback: (tx: any) => Promise<any>) => {
+      const pending: Array<() => void> = [];
+      const result = await callback({
+        get: async (reference: any) => reference.get(),
+        set: (reference: any, data: any, options?: { merge?: boolean }) =>
+          pending.push(() => (options?.merge ? apply(reference.path, data) : docs.set(reference.path, copy(data)))),
+        update: (reference: any, data: any) => pending.push(() => apply(reference.path, data)),
+        delete: (reference: any) => pending.push(() => docs.delete(reference.path)),
+      });
+      for (const write of pending) write();
+      return result;
+    },
+  };
+
+  return { docs, db, reset: () => docs.clear() };
+});
+
+const sends = vi.hoisted(() => ({ staff: [] as any[], customer: [] as any[] }));
+const snapshots = vi.hoisted(() => [] as Array<{ snapshot: any; opts: any }>);
+
+vi.mock("../src/core/firebase", () => ({ db: h.db, auth: {}, messaging: {} }));
+vi.mock("firebase-admin", () => {
+  const firestore: any = () => h.db;
+  firestore.FieldValue = {
+    serverTimestamp: () => "SERVER_TS",
+    increment: (n: number) => n,
+    arrayUnion: (item: any) => [item],
+    delete: () => "DELETE",
+  };
+  return {
+    default: { firestore, auth: () => ({}), messaging: () => ({}), initializeApp: () => undefined, apps: [{ name: "mock" }] },
+    firestore,
+    auth: () => ({}),
+    messaging: () => ({}),
+    initializeApp: () => undefined,
+    apps: [{ name: "mock" }],
+  };
+});
+
+vi.mock("../src/modules/notifications/fcmClient", () => ({
+  sendFcmMessage: vi.fn(async (message: any) => {
+    sends.staff.push(message);
+    return true;
+  }),
+  sendMulticastFcm: vi.fn(async (tokens: string[], payload: any, uid?: string) => {
+    sends.customer.push({ tokens, payload, uid });
+    return {
+      successCount: 1,
+      failureCount: 0,
+      prunedTokens: [],
+      inboxRef: "inbox_retry_1",
+      inboxPersisted: true,
+    };
+  }),
+  writeCustomerInboxDoc: vi.fn(async () => true),
+  getUnreadCount: vi.fn(async () => 0),
+  pushToCustomer: vi.fn(async () => undefined),
+}));
+
+vi.mock("../src/modules/petpooja/orderPush", () => ({
+  pushKotForServerCashOrderOnCreate: vi.fn(async () => null),
+  pushKotForCashOrderOnAccept: vi.fn(async () => null),
+  pushOrderToPetpooja: vi.fn(async () => true),
+  isCashOrPayAtStoreOrder: vi.fn(() => false),
+  isCashKotAcceptTransition: vi.fn(() => false),
+  isServerAuthorisedCashOrder: vi.fn(() => false),
+}));
+
+vi.mock("../src/core/errors", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/core/errors")>()),
+  captureErrorSnapshot: vi.fn(async (snapshot: any, opts?: any) => {
+    snapshots.push({ snapshot, opts });
+    return "mock_snapshot";
+  }),
+}));
+
+import { sweepStaleAdmissionReceipts } from "../src/modules/notifications/triggers";
+
+const NOW = 1_800_000_000_000;
+
+const orderDoc = (orderId: string) => ({
+  id: orderId,
+  orderId,
+  branchId: "branch_a",
+  customerId: "cust_stale",
+  status: { code: "CONFIRMED", label: "Confirmed", kind: "upcoming", terminal: false },
+  fulfillment: "delivery",
+  shortCode: "BG-STALE",
+});
+
+function staleReceipt(kind: "customer_confirmed" | "kitchen_kot", orderId: string, over: Record<string, any> = {}) {
+  return {
+    orderId,
+    kind,
+    customerId: "cust_stale",
+    claimedAtMs: NOW - 20 * 60 * 1000,
+    leaseUntilMs: NOW - 60 * 1000,
+    attempts: 0,
+    ...over,
+  };
+}
+
+beforeEach(() => {
+  h.reset();
+  sends.staff.length = 0;
+  sends.customer.length = 0;
+  snapshots.length = 0;
+  h.docs.set("users/cust_stale", { fcmTokens: ["tok_stale"] });
+});
+
+describe("stale admission receipt sweep (claim-then-crash repair)", () => {
+  it("re-sends a claimed-but-unsent customer notice exactly once", async () => {
+    h.docs.set("orders/ord_stale_1", orderDoc("ord_stale_1"));
+    h.docs.set(
+      "order_notification_receipts/ord_stale_1__customer_confirmed",
+      staleReceipt("customer_confirmed", "ord_stale_1")
+    );
+
+    const first = await sweepStaleAdmissionReceipts({ now: NOW });
+    expect(first.resent).toBe(1);
+    expect(sends.customer).toHaveLength(1);
+    expect(sends.customer[0].uid).toBe("cust_stale");
+
+    // The sent marker removes it from the lease range: a second tick must not
+    // re-send (exactly-once for a send that actually happened).
+    const second = await sweepStaleAdmissionReceipts({ now: NOW });
+    expect(second.resent).toBe(0);
+    expect(sends.customer).toHaveLength(1);
+
+    const receipt = h.docs.get("order_notification_receipts/ord_stale_1__customer_confirmed");
+    expect(receipt.sentAtMs).toEqual(expect.any(Number));
+    expect(receipt.leaseUntilMs).toBeUndefined();
+    // Operator-visible from the first retry.
+    expect(
+      snapshots.some((entry) => entry.opts?.snapshotId === "admission_stale_ord_stale_1__customer_confirmed")
+    ).toBe(true);
+  });
+
+  it("never re-sends when the inbox row proves the attempt already happened", async () => {
+    h.docs.set("orders/ord_stale_2", orderDoc("ord_stale_2"));
+    h.docs.set("users/cust_stale/notifications/row_1", {
+      id: "row_1",
+      targetId: "ord_stale_2",
+      purpose: "orderUpdates",
+      read: false,
+    });
+    h.docs.set(
+      "order_notification_receipts/ord_stale_2__customer_confirmed",
+      staleReceipt("customer_confirmed", "ord_stale_2")
+    );
+
+    const result = await sweepStaleAdmissionReceipts({ now: NOW });
+
+    expect(result.recovered).toBe(1);
+    expect(result.resent).toBe(0);
+    expect(sends.customer).toHaveLength(0);
+    const receipt = h.docs.get("order_notification_receipts/ord_stale_2__customer_confirmed");
+    expect(receipt.recoveredFromInbox).toBe(true);
+    expect(receipt.sentAtMs).toEqual(expect.any(Number));
+  });
+
+  it("parks a receipt that exhausted its retry budget and pages an operator", async () => {
+    h.docs.set("orders/ord_stale_3", orderDoc("ord_stale_3"));
+    h.docs.set(
+      "order_notification_receipts/ord_stale_3__customer_confirmed",
+      staleReceipt("customer_confirmed", "ord_stale_3", { attempts: 3 })
+    );
+
+    const result = await sweepStaleAdmissionReceipts({ now: NOW });
+
+    expect(result.parked).toBe(1);
+    expect(sends.customer).toHaveLength(0);
+    const receipt = h.docs.get("order_notification_receipts/ord_stale_3__customer_confirmed");
+    expect(receipt.deadAtMs).toEqual(expect.any(Number));
+    const dead = snapshots.find((entry) => entry.opts?.snapshotId === "admission_dead_ord_stale_3__customer_confirmed");
+    expect(dead?.snapshot.severity).toBe("high");
+  });
+
+  it("re-sends a stale KOT chime (no inbox channel) once", async () => {
+    h.docs.set("orders/ord_stale_4", orderDoc("ord_stale_4"));
+    h.docs.set(
+      "order_notification_receipts/ord_stale_4__kitchen_kot",
+      staleReceipt("kitchen_kot", "ord_stale_4")
+    );
+
+    const first = await sweepStaleAdmissionReceipts({ now: NOW });
+    expect(first.resent).toBe(1);
+    expect(sends.staff).toHaveLength(1);
+    expect(sends.staff[0].topic).toBe("branch_branch_a_orders");
+
+    await sweepStaleAdmissionReceipts({ now: NOW });
+    expect(sends.staff).toHaveLength(1);
+  });
+
+  it("ignores a receipt whose lease is still live", async () => {
+    h.docs.set("orders/ord_stale_5", orderDoc("ord_stale_5"));
+    h.docs.set(
+      "order_notification_receipts/ord_stale_5__customer_confirmed",
+      staleReceipt("customer_confirmed", "ord_stale_5", { leaseUntilMs: NOW + 60_000 })
+    );
+
+    const result = await sweepStaleAdmissionReceipts({ now: NOW });
+
+    expect(result.scanned).toBe(0);
+    expect(sends.customer).toHaveLength(0);
+  });
+});

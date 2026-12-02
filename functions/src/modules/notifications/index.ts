@@ -5,8 +5,8 @@
  * and the Firestore trigger handlers consumed by `src/index.ts` and by the
  * sibling support/payment senders (N-07/N-08).
  */
-export { dispatchFCM, markNotificationsRead } from "./fcm.service";
-export type { FCMDispatchParams } from "./fcm.service";
+export { dispatchFCM, dispatchFCMWithReport, markNotificationsRead } from "./fcm.service";
+export type { FCMDispatchParams, FCMDispatchReport } from "./fcm.service";
 export {
   pushToCustomer,
   sendFcmMessage,
