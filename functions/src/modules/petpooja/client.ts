@@ -65,9 +65,9 @@ export function assertPetpoojaEnabled(operation: string): void {
 export function getPetpoojaConfig(): PetpoojaClientConfig {
   // Fail-closed (H-M2/C3): no mock literals. Unset secrets stay "" and every
   // verifier below denies on empty — never verify against a well-known value.
-  // webhookSecret is INBOUND-ONLY (HMAC verify): it is never placed in an
-  // outbound body/header — grep webhookSecret to audit (only this file +
-  // .env wiring may reference it).
+  // webhookSecret is INBOUND-ONLY: it is the static Bearer token Petpooja sends
+  // on every callback (compared timing-safely in verifyPetpoojaAuth), and it is
+  // never placed in an outbound body/header — grep webhookSecret to audit.
   return {
     appKey: config.petpooja.appKey || "",
     appSecret: config.petpooja.appSecret || "",
@@ -89,11 +89,20 @@ export function getPetpoojaConfig(): PetpoojaClientConfig {
 }
 
 /**
- * Validates HMAC SHA256 signature for incoming Petpooja webhooks.
- * Fail-closed: no mock bypass — empty secret or empty signature denies.
- * Secret precedence: explicit arg → dedicated PETPOOJA_WEBHOOK_SECRET →
- * legacy APP_SECRET fallback (Petpooja signs with the issued secret until
- * ops sets the dedicated one; the fallback is logged once per process).
+ * Validates HMAC SHA256 signature over a raw body.
+ *
+ * NOT part of the inbound callback contract. The vendor confirmed (2026-12)
+ * that every callback Petpooja POSTs to us carries a static
+ * `Authorization: Bearer <token>` — one token for all outlets — which
+ * `verifyPetpoojaAuth` compares timing-safely against
+ * PETPOOJA_WEBHOOK_SECRET. Petpooja does not sign callbacks, so no HMAC
+ * contract is assumed in either direction: `webhookSecret` is the bearer token
+ * string, never an HMAC key, and this helper must not be wired as an inbound
+ * alternative to the bearer gate.
+ *
+ * Kept as a general verifier (fail-closed on an empty secret or signature);
+ * the APP_SECRET fallback below predates the bearer contract and exists only
+ * for callers that pass an explicit secret.
  */
 let webhookFallbackWarned = false;
 

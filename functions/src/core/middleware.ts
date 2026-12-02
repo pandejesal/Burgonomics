@@ -2,7 +2,6 @@ import { Request, Response, NextFunction } from "express";
 import { auth, db } from "./firebase";
 import { config } from "../config/env";
 import { timingSafeEqual } from "./security";
-import { verifyPetpoojaSignature } from "../modules/petpooja/client";
 import * as admin from "firebase-admin";
 
 /**
@@ -340,50 +339,15 @@ export async function requireAppCheck(
 }
 
 /**
- * Webhook authentication for Petpooja POS bridge — FAIL-CLOSED (H-M3/C4).
+ * Shape test for the ONE documented credential-less request: Get Store Status,
+ * a bare `{"restID":"xxxx"}` with no status key and no order reference.
  *
- * Single inbound secret: PETPOOJA_APP_KEY only, presented via headers
- * (x-petpooja-token, content_key, or Bearer authorization). The body.app_key
- * fallback is REMOVED (caller-controlled bodies must not authenticate), and
- * our OUTBOUND bearers (access_token/app_secret) are never accepted inbound —
- * accepting them would let anyone who glimpsed one call webhooks.
- * No mock bypass: an unset appKey denies everything with 401 (never
- * next(), never 500).
- */
-/**
- * Shape test for the two callbacks Petpooja's own documentation POSTs WITHOUT a
- * credential header:
- *   - order status: { restID, orderID, status }   ("Accept" / "Reject" / ...)
- *   - store status: { restID, status }            (1 / 0)
- * The vendor's Postman example sends only `Content-Type`, so demanding a header
- * denied every genuine callback here and the POS order id it carries was lost.
- * This is a SHAPE test only and claims no integrity: the handler still refuses
- * anything that does not resolve to a linked branch (and, for an order event, to
- * an order we are already tracking).
- */
-function looksLikePetpoojaStatusCallback(body: any): boolean {
-  if (!body || typeof body !== "object" || Array.isArray(body)) return false;
-  const restId = body.rest_id ?? body.restId ?? body.restID ?? body.restaurantid;
-  // Status keys are kept identical to isStoreStatusPayload (item86ingSync) so
-  // the two predicates cannot disagree: a body that passes this gate must also
-  // be recognisable downstream, or it would reach the handler and 500 — which
-  // Petpooja reads as a broken webhook and retries or disables.
-  const status = body.status ?? body.store_status ?? body.storeStatus;
-  return Boolean(restId) && status !== undefined && status !== null && status !== "";
-}
-
-/**
- * Shape test for the DOCUMENTED Get Store Status request: a bare
- * `{"restID":"xxxx"}` with no status key and no order reference.
- *
- * The vendor's 200 OK section documents exactly that body, and the handler
- * answers it read-only (outlet open/closed, which is already public: `stores/*`
- * is world-readable, and the customer app renders the same flag). Demanding a
- * credential for a public read made every genuine Get Store Status call 401, so
- * Petpooja could never read our state.
+ * The handler answers it read-only (outlet open/closed, which is already public:
+ * `stores/*` is world-readable and the customer app renders the same flag) and
+ * writes nothing. It is the only callback that stays credential-less by design.
  *
  * Deliberately EXCLUDES anything carrying an order reference: an order callback
- * with no status key is still an order event, and it must keep its own path.
+ * with no status key is still an order event, and it must present the token.
  */
 function looksLikePetpoojaStoreStatusRead(body: any): boolean {
   if (!body || typeof body !== "object" || Array.isArray(body)) return false;
@@ -405,93 +369,83 @@ function looksLikePetpoojaStoreStatusRead(body: any): boolean {
   return orderRef === undefined || orderRef === null || orderRef === "";
 }
 
+/**
+ * Extracts the token from an `Authorization: Bearer <token>` header.
+ * Returns null for any other scheme, an empty token, or extra fields — a
+ * malformed header is a 401, never a "close enough" match.
+ */
+export function parseBearerToken(header: unknown): string | null {
+  const value = Array.isArray(header) ? header[0] : header;
+  if (typeof value !== "string") return null;
+  const match = /^Bearer\s+(\S+)\s*$/i.exec(value);
+  return match ? match[1] : null;
+}
+
+/**
+ * Webhook authentication for the Petpooja POS bridge — STATIC BEARER TOKEN.
+ *
+ * Vendor-confirmed contract (replaces the old "no inbound credential" allowance):
+ * Petpooja POSTs `Authorization: Bearer <token>` on every callback, ONE token for
+ * all outlets. The token is compared timing-safely against
+ * `config.petpooja.webhookSecret` (PETPOOJA_WEBHOOK_SECRET). Missing, malformed,
+ * wrong-scheme or non-matching credentials are answered 401 BEFORE the route
+ * handler runs, so no order, KOT or store write is reachable from them.
+ *
+ * Fail closed: an unset/empty secret denies EVERY callback with 401 — never an
+ * open door, never a 500, never a mock bypass. Staging keeps working through the
+ * same variable name (each environment supplies its own value).
+ *
+ * Deliberately not accepted inbound: `x-petpooja-token` / `content_key` /
+ * body `app_key` (caller-controlled), our outbound bearers
+ * (access_token/app_secret), and raw-body HMAC signatures — the vendor does not
+ * sign callbacks, so no HMAC contract is invented here.
+ */
 export function verifyPetpoojaAuth(req: Request, res: Response, next: NextFunction): void {
-  const inboundSecret = config.petpooja.appKey;
-  if (!inboundSecret) {
-    console.warn("[Petpooja Auth] denied: PETPOOJA_APP_KEY unset — fail-closed 401");
-    res.status(401).json({ error: "Unauthorized: Petpooja webhook not configured" });
-    return;
-  }
+  const expectedToken = config.petpooja.webhookSecret;
+  const routePath = String(req.path || req.originalUrl || "").split("?")[0];
+  const bearer = parseBearerToken(req.headers["authorization"]);
 
-  // Signed path (HMAC-SHA256 over the raw bytes, timing-safe, denies on an
-  // empty secret): when the caller presents a signature header it MUST
-  // verify — a bad signature is a forgery attempt, so it 401s instead of
-  // falling back to the static token. Callers without the header keep the
-  // documented app-key token flow below. Signatures are only checked against
-  // the RAW body (express `verify` capture); no raw bytes → no verdict → 401.
-  const signatureHeader = req.headers["x-petpooja-signature"];
-  if (signatureHeader) {
-    const raw = (req as any).rawBody;
-    const rawBody =
-      typeof raw === "string" ? raw : raw ? Buffer.from(raw).toString("utf8") : "";
-    if (rawBody && verifyPetpoojaSignature(rawBody, String(signatureHeader))) {
-      (req as any).petpoojaAuthenticated = true;
-      next();
-      return;
-    }
-    console.warn("[Petpooja Auth] denied: invalid or unverifiable HMAC signature");
-    res.status(401).json({ error: "Unauthorized: Invalid Petpooja webhook signature" });
-    return;
-  }
-
-  const tokenHeader =
-    (req.headers["x-petpooja-token"] as string) ||
-    (req.headers["content_key"] as string) ||
-    (req.headers["content-key"] as string) ||
-    (req.headers["authorization"] as string);
-
-  if (!tokenHeader || typeof tokenHeader !== "string") {
-    // The vendor's documented callbacks carry no credential header at all (the
-    // Postman example sends only Content-Type). Accept them by SHAPE so a real
-    // status update — the only carrier of a POS-assigned order id — is not
-    // thrown away at this gate; the handler then enforces integrity (restID must
-    // resolve to a linked branch, and an order event to a tracked order in that
-    // branch).
-    //
-    // SCOPED TO THE ORDER ROUTE, deliberately: this middleware is shared with
-    // /petpooja/stockWebhook and /petpooja/menu-sync, and those handlers do NOT
-    // implement those integrity checks. An unscoped allowance would have let an
-    // uncredentialed caller 86 arbitrary menu items at any linked outlet and
-    // trigger unbounded catalog-pull fan-out — both worse than the problem this
-    // fixes. Everything without a credential on any other route keeps the
-    // fail-closed 401.
-    const routePath = String(req.path || req.originalUrl || "").split("?")[0];
-    if (
-      routePath.endsWith("/petpooja/webhook") &&
-      (looksLikePetpoojaStatusCallback(req.body) ||
-        looksLikePetpoojaStoreStatusRead(req.body))
-    ) {
-      // Marked untrusted: the handler must not let an unauthenticated request
-      // write sync state (the POS id / "synced") that the retry worker and the
-      // push dedupe key off.
-      //
-      // The store-status READ is the documented bare `{"restID"}`: it is
-      // read-only by construction (the handler applies nothing without
-      // `authenticated: true`, and never writes canonical state on a GET), and
-      // what it reports — open/closed — is already public through `stores/*`.
-      // Every WRITE path still requires the credential.
-      (req as any).petpoojaAuthenticated = false;
-      console.warn(
-        "[Petpooja Auth] accepted an unauthenticated status callback by shape on /petpooja/webhook (vendor sends no credential header) — treated as untrusted; handler integrity checks apply"
-      );
-      next();
-      return;
-    }
-    console.warn("[Petpooja Auth] denied: no credential header presented");
-    res.status(401).json({ error: "Unauthorized: Missing or invalid Petpooja credentials" });
-    return;
-  }
-
-  const token = tokenHeader.startsWith("Bearer ")
-    ? tokenHeader.split("Bearer ")[1].trim()
-    : tokenHeader.trim();
-
-  if (token && timingSafeEqual(token, inboundSecret)) {
+  // 1. Verified caller: the vendor's static bearer token. Nothing else is
+  //    accepted — a valid token is the only path to a canonical write.
+  if (bearer && expectedToken && timingSafeEqual(bearer, expectedToken)) {
     (req as any).petpoojaAuthenticated = true;
+    // Every admitted callback is logged with its receipt time; the route audit
+    // row records the same instant.
+    console.log(
+      `[Petpooja Auth] admitted authenticated callback route=${routePath || "(unknown)"} receivedAt=${new Date().toISOString()}`
+    );
     next();
     return;
   }
 
-  console.warn("[Petpooja Auth] denied: credential header did not match PETPOOJA_APP_KEY");
-  res.status(401).json({ error: "Unauthorized: Invalid Petpooja webhook credentials" });
+  // 2. The documented Get Store Status read: bare `{"restID"}`, no credential,
+  //    read-only by construction. Marked untrusted so every write path still
+  //    refuses it, and scoped to the order route — the sibling routes have no
+  //    read-only handler and must never inherit this allowance.
+  if (routePath.endsWith("/petpooja/webhook") && looksLikePetpoojaStoreStatusRead(req.body)) {
+    (req as any).petpoojaAuthenticated = false;
+    console.log(
+      `[Petpooja Auth] admitted credential-less Get Store Status read route=${routePath} receivedAt=${new Date().toISOString()} (read-only)`
+    );
+    next();
+    return;
+  }
+
+  // 3. Everything else fails closed.
+  if (!expectedToken) {
+    console.warn(
+      "[Petpooja Auth] denied: PETPOOJA_WEBHOOK_SECRET unset — fail-closed 401 (no callback may run open)"
+    );
+    res.status(401).json({ error: "Unauthorized: Petpooja webhook not configured" });
+    return;
+  }
+  if (bearer === null) {
+    console.warn(
+      "[Petpooja Auth] denied: missing or malformed Authorization bearer header"
+    );
+    res.status(401).json({ error: "Unauthorized: Missing or malformed Petpooja bearer token" });
+    return;
+  }
+  console.warn("[Petpooja Auth] denied: bearer token did not match PETPOOJA_WEBHOOK_SECRET");
+  res.status(401).json({ error: "Unauthorized: Invalid Petpooja bearer token" });
 }

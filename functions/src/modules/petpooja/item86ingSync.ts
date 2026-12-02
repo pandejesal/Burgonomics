@@ -98,6 +98,51 @@ function parkedDocId(prefix: "upo_" | "ss_", raw: unknown): string {
 }
 
 /**
+ * Deterministic JSON (object keys sorted) so a re-delivered body always hashes
+ * to the same string regardless of property order.
+ */
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value ?? null) ?? "null";
+  if (Array.isArray(value)) return `[${value.map((item) => stableStringify(item)).join(",")}]`;
+  const record = value as Record<string, unknown>;
+  const body = Object.keys(record)
+    .sort()
+    .map((key) => `${JSON.stringify(key)}:${stableStringify(record[key])}`)
+    .join(",");
+  return `{${body}}`;
+}
+
+/**
+ * Replay-suppression window for vendor callbacks. Petpooja sends NO event ids
+ * (confirmed 2026-12), so the dedupe key is derived from the callback itself.
+ * A repeat outside the window re-applies idempotently (the status-rank and
+ * terminal guards keep it safe); a repeat inside it must not re-run side
+ * effects such as refund-request parking.
+ */
+const PETPOOJA_REPLAY_WINDOW_MS = 15 * 60 * 1000;
+
+/**
+ * Dedupe key for one admitted callback: restID + order reference + normalized
+ * intent + a hash of the whole payload. Two legitimately DIFFERENT callbacks
+ * (different intent, or any different field) therefore never collide, while an
+ * exact vendor redelivery always does.
+ */
+export function petpoojaReplayKey(params: {
+  restId: string;
+  orderId: string;
+  intent: string;
+  payload: unknown;
+}): string {
+  const material = JSON.stringify([
+    params.restId,
+    params.orderId,
+    params.intent,
+    stableStringify(params.payload),
+  ]);
+  return `pr_${createHash("sha256").update(material).digest("hex")}`;
+}
+
+/**
  * Normalizes Petpooja order status codes into canonical Burgonomics order statuses.
  */
 export function normalizePetpoojaStatus(rawStatus: any): string {
@@ -2070,11 +2115,13 @@ async function resolveOrderByPosOrderId(posOrderId: string, branchId: string | n
  */
 export interface PetpoojaWebhookAuth {
   /**
-   * True ONLY when `verifyPetpoojaAuth` proved the caller's credential (static
-   * app-key token or a valid HMAC signature over the raw body) or otherwise
-   * admitted a verified call. Every other value — omitted, `{}`, `null`, a
-   * non-boolean, or an explicit false (the middleware's credential-less
-   * SHAPE admission) — is UNTRUSTED and may not write canonical state.
+   * True ONLY when `verifyPetpoojaAuth` admitted the caller with the static
+   * bearer token. Every other value — omitted, `{}`, `null`, a non-boolean, or
+   * an explicit false — is UNTRUSTED and may not write canonical state.
+   *
+   * Defence in depth: the middleware now 401s every non-GetStoreStatus callback
+   * without the token, so an untrusted context here means a wiring bug or a
+   * direct call. The default-deny below still refuses to touch the order.
    */
   authenticated?: boolean;
 }
@@ -2319,12 +2366,13 @@ export async function handlePetpoojaWebhook(
 
   // ---- Default-deny gate ----
   // Only a VERIFIED auth context may reach canonical writes. Everything else
-  // (omitted auth, `{}`, a malformed value, or an explicit false from the
-  // middleware's credential-less SHAPE admission) is a HINT: the event is
-  // parked for human review and returns here — before status, POS acceptance,
-  // refunds, payment facts or any other canonical field can be touched. The
-  // store-status recording above is unchanged because it changes no canonical
-  // state.
+  // (omitted auth, `{}`, a malformed value, or an explicit false) is a HINT: the
+  // event is parked for human review and returns here — before status, POS
+  // acceptance, refunds, payment facts or any other canonical field can be
+  // touched. With the bearer contract the middleware already 401s such a
+  // callback, so this is the second line of defence, not the gate.
+  // The store-status recording above is unchanged because it changes no
+  // canonical state.
   if (!trusted) {
     const terminalIntent =
       normalizePetpoojaStatus(payload.status || payload.order_status) === "cancelled" ||
@@ -2389,17 +2437,31 @@ export async function handlePetpoojaWebhook(
     value !== undefined && value !== null && value !== "" ? value : null;
   const rawStatus = pickStatus(payload.status) ?? pickStatus(payload.order_status);
   const canonicalStatus = normalizePetpoojaStatus(rawStatus);
+
+  // Replay identity for THIS admitted callback. The vendor sends no event id, so
+  // the key is derived from the callback: outlet + order + normalized intent +
+  // payload hash. An exact redelivery inside the freshness window is suppressed
+  // inside the same transaction that would apply it; anything different is a
+  // distinct callback and must never be dropped.
+  const replayKey = petpoojaReplayKey({
+    restId: restIdRaw,
+    orderId: resolvedOrderId,
+    intent: canonicalStatus,
+    payload,
+  });
+
   const docTarget = db.collection("orders").doc(resolvedOrderId);
   const orderRef =
     orderDoc.ref && typeof orderDoc.ref.get === "function"
       ? orderDoc.ref
       : docTarget;
 
-  // SECURITY (POS-03): a shape-admitted (untrusted) callback must not apply a
+  // SECURITY (POS-03, belt-and-braces): an unverified callback must never apply a
   // TERMINAL status. CANCELLED would cancel a real order and park a refund;
-  // DELIVERED would close it. Park the event for review exactly like the
-  // refused-callback path above and leave the order untouched. Bounded
-  // non-terminal status changes still apply below.
+  // DELIVERED would close it. The default-deny gate above already returns for
+  // every untrusted caller, so this is reached only if that gate is ever relaxed
+  // — it parks the event for review and leaves the order untouched. Non-terminal
+  // claims are NOT applied for an unverified caller either.
   if (untrusted && (canonicalStatus === "cancelled" || canonicalStatus === "delivered")) {
     console.warn(
       `[Petpooja Webhook] untrusted callback for order ${boundedParkedString(
@@ -2456,7 +2518,7 @@ export async function handlePetpoojaWebhook(
       : typeof payload.event_id === "string" && payload.event_id
         ? payload.event_id
         : null;
-  const EVENT_FRESHNESS_MS = 15 * 60 * 1000;
+  const EVENT_FRESHNESS_MS = PETPOOJA_REPLAY_WINDOW_MS;
 
   // Canonical object form (both apps + triggers accept it; bare strings with
   // lowercase codes break Delivery tracking).
@@ -2475,6 +2537,7 @@ export async function handlePetpoojaWebhook(
     rawStatus: any;
     eventId: string | null;
     eventFreshnessMs: number;
+    replayKey: string;
     resolvedOrderId: string;
     resolvedBy: "client-callback" | "client-legacy" | "pos" | null;
     posOrderId: string;
@@ -2511,6 +2574,7 @@ export async function handlePetpoojaWebhook(
       rawStatus,
       eventId,
       eventFreshnessMs,
+      replayKey,
       resolvedOrderId,
       resolvedBy,
       posOrderId,
@@ -2535,15 +2599,13 @@ export async function handlePetpoojaWebhook(
       }
     }
 
-    // 2. F8 (terminal-flip integrity): an unauthenticated caller — admitted only
-    // by callback SHAPE (the vendor's documented callbacks carry no credential
-    // header) — could still mark an order DELIVERED or CANCELLED. A terminal flip
-    // is irreversible here (the terminal guard refuses every later callback, and
-    // a cancel additionally parks a refund), so a shape-only caller must not be
-    // able to end a live order. Non-terminal kitchen claims (accepted / ready /
-    // out_for_delivery) stay allowed: they are bounded, non-destructive, and
-    // carry no money movement. Wire the credential header to apply a terminal
-    // status.
+    // 2. F8 (terminal-flip integrity): a caller WITHOUT a verified credential
+    // could still mark an order DELIVERED or CANCELLED. A terminal flip is
+    // irreversible here (the terminal guard refuses every later callback, and a
+    // cancel additionally parks a refund), so an unverified caller must not be
+    // able to end a live order. Since the bearer contract this branch is only
+    // reachable through a wiring bug or a direct call — the middleware 401s such
+    // callbacks before the handler — but it stays as the second line of defence.
     if (untrusted && statusMeta[canonicalStatus]?.terminal === true) {
       return { action: "untrusted_terminal_refused", canonicalStatus, claimedBranch };
     }
@@ -2573,6 +2635,25 @@ export async function handlePetpoojaWebhook(
             : 0;
       if (lastId === eventId && lastMs > 0 && Date.now() - lastMs < eventFreshnessMs) {
         return { action: "replay_ignored", eventId };
+      }
+    }
+
+    // 3b. Replay defense for vendors that send NO event id (Petpooja today).
+    // The derived key covers outlet + order + intent + full payload, so only an
+    // EXACT redelivery is suppressed, and only inside the freshness window. The
+    // marker is written in the same transaction as the effect it guards, so a
+    // suppressed duplicate cannot run refund parking or status writes twice.
+    {
+      const lastKey = freshOrderData.petpoojaLastReplayKey;
+      const lastRaw = freshOrderData.petpoojaReplayAppliedAtMs;
+      const lastMs =
+        typeof lastRaw === "number" && Number.isFinite(lastRaw)
+          ? lastRaw
+          : lastRaw && typeof lastRaw.toMillis === "function"
+            ? lastRaw.toMillis()
+            : 0;
+      if (lastKey === replayKey && lastMs > 0 && Date.now() - lastMs < eventFreshnessMs) {
+        return { action: "replay_ignored", eventId: replayKey };
       }
     }
 
@@ -2680,6 +2761,12 @@ export async function handlePetpoojaWebhook(
       updateData.petpoojaWebhookEventId = eventId;
       updateData.petpoojaWebhookReceivedAtMs = Date.now();
     }
+
+    // Replay marker: recorded with the effect it guards, so the next identical
+    // delivery inside the window is suppressed and a later one (outside it) is
+    // a fresh, idempotent application.
+    updateData.petpoojaLastReplayKey = replayKey;
+    updateData.petpoojaReplayAppliedAtMs = Date.now();
 
     // Stale vendor status is not applied (F4): an authenticated but delayed
     // callback must not rewind the kitchen lifecycle. `currentCode` is read from
@@ -2841,6 +2928,7 @@ export async function handlePetpoojaWebhook(
         rawStatus,
         eventId,
         eventFreshnessMs: EVENT_FRESHNESS_MS,
+        replayKey,
         resolvedOrderId,
         resolvedBy,
         posOrderId,
@@ -2948,7 +3036,7 @@ export async function handlePetpoojaWebhook(
     }
     if (txOutcome.action === "replay_ignored") {
       console.warn(
-        `[Petpooja Webhook] Replay of event ${txOutcome.eventId} for order ${resolvedOrderId} inside freshness window — ignored`
+        `[Petpooja Webhook] Replay of callback ${txOutcome.eventId} for order ${resolvedOrderId} inside freshness window — suppressed`
       );
       return;
     }
@@ -3035,6 +3123,7 @@ export async function handlePetpoojaWebhook(
       rawStatus,
       eventId,
       eventFreshnessMs: EVENT_FRESHNESS_MS,
+      replayKey,
       resolvedOrderId,
       resolvedBy,
       posOrderId,

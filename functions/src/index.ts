@@ -918,8 +918,10 @@ app.post("/petpooja/stockWebhook", verifyPetpoojaAuth, async (req, res) => {
     // F6: a stock toggle that was NOT applied must be answered non-2XX (a
     // version conflict or local write failure used to answer 200: a silent
     // 86ing loss). 503 tells Petpooja to redeliver.
-    // Default-deny: only the flag `verifyPetpoojaAuth` sets may 86 an item —
-    // an unverified call leaves a hint row and touches no stock.
+    // Auth is the static Bearer token (verifyPetpoojaAuth): an unauthenticated
+    // call never reaches this handler at all — it is answered 401 at the gate,
+    // so it cannot 86 an item or leave a hint row. The flag is still forwarded
+    // strict-boolean so a future wiring change stays default-deny.
     const result = await handlePetpoojaStockWebhook(p, {
       authenticated: (req as any).petpoojaAuthenticated === true,
     });
@@ -962,9 +964,10 @@ app.post("/petpooja/stockWebhook", verifyPetpoojaAuth, async (req, res) => {
 });
 
 // Menu push webhook: Petpooja desktop POS notifies us of catalog changes and
-// we re-pull the authoritative menu for the linked outlet. Fail-closed auth
-// (verifyPetpoojaAuth) like every other inbound POS webhook — an
-// unauthenticated menu-sync trigger would let anyone fan out catalog pulls.
+// we re-pull the authoritative menu for the linked outlet. Auth is the static
+// Bearer token (verifyPetpoojaAuth) like every other inbound POS webhook — an
+// unauthenticated menu-sync trigger is answered 401 at the gate and can never
+// fan out catalog pulls.
 app.post("/petpooja/menu-sync", verifyPetpoojaAuth, async (req, res) => {
   const p = req.body || {};
   try {
@@ -1018,11 +1021,11 @@ app.post("/petpooja/menu-sync", verifyPetpoojaAuth, async (req, res) => {
 app.post("/petpooja/webhook", verifyPetpoojaAuth, async (req, res) => {
   const p = req.body || {};
   try {
-    // `petpoojaAuthenticated` is set by verifyPetpoojaAuth: true only after a
-    // verified credential (app-key token or raw-body HMAC signature), false for
-    // the credential-less callback admitted by SHAPE. The handler is
-    // default-deny, so pass a strict boolean — an absent flag must never read
-    // as trusted.
+    // `petpoojaAuthenticated` is set by verifyPetpoojaAuth: true only for a
+    // caller that presented the matching static Bearer token. The ONE
+    // credential-less admission is the documented bare `{restID}` Get Store
+    // Status read, which is marked false and stays read-only. The handler is
+    // default-deny, so an absent flag must never read as trusted.
     //
     // The handler answers the documented Get/Update Store Status callbacks
     // itself and hands back that reply, so this route sends the vendor's

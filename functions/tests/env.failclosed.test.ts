@@ -34,6 +34,7 @@ const SECRET_KEYS = [
   "PETPOOJA_APP_KEY",
   "PETPOOJA_APP_SECRET",
   "PETPOOJA_ACCESS_TOKEN",
+  "PETPOOJA_WEBHOOK_SECRET",
   "PORTER_API_KEY",
   "PORTER_CUSTOMER_ID",
   "PORTER_WEBHOOK_SECRET",
@@ -80,6 +81,7 @@ describe("fail-closed boot on empty env", () => {
     expect(config.petpooja.appKey).toBe("");
     expect(config.petpooja.appSecret).toBe("");
     expect(config.petpooja.accessToken).toBe("");
+    expect(config.petpooja.webhookSecret).toBe("");
     expect(config.porter.apiKey).toBe("");
     expect(config.porter.webhookSecret).toBe("");
     expect(config.mock.paymentGateway).toBe(false);
@@ -196,7 +198,7 @@ describe("fail-closed boot on empty env", () => {
     expect(() => security.getOtpHmacSecret()).toThrow(/OTP_HMAC_SECRET is unset/);
   });
 
-  it("Petpooja middleware 401s on empty env and ignores body.app_key", async () => {
+  it("Petpooja middleware 401s on empty env and accepts ONLY the static bearer token", async () => {
     const { verifyPetpoojaAuth } = await import("../src/core/middleware");
     const { config } = await import("../src/config/env");
     const res: any = {
@@ -204,33 +206,44 @@ describe("fail-closed boot on empty env", () => {
     };
     const next = vi.fn();
 
-    // Empty appKey: deny everything, never next().
+    // Empty PETPOOJA_WEBHOOK_SECRET: deny everything, never next(). An unset
+    // secret must never run a callback open.
+    config.petpooja.webhookSecret = "";
     verifyPetpoojaAuth({ headers: {}, body: {} } as any, res, next);
     expect(res.status).toHaveBeenCalledWith(401);
     expect(next).not.toHaveBeenCalled();
 
-    // Configured: header app_key passes, body.app_key fallback is gone.
-    config.petpooja.appKey = "test_pp_app_key";
+    // Configured: the exact Bearer token passes — one token for all outlets.
+    config.petpooja.webhookSecret = "test_pp_webhook_token";
     const res2: any = { status: vi.fn(() => ({ json: vi.fn() })) };
     const next2 = vi.fn();
     verifyPetpoojaAuth(
-      { headers: { "x-petpooja-token": "test_pp_app_key" }, body: {} } as any,
+      {
+        path: "/petpooja/stockWebhook",
+        headers: { authorization: "Bearer test_pp_webhook_token" },
+        body: {},
+      } as any,
       res2,
       next2
     );
     expect(next2).toHaveBeenCalledTimes(1);
+    expect(res2.status).not.toHaveBeenCalled();
 
-    // Outbound bearers are never valid inbound credentials.
+    // Legacy/caller-controlled/outbound credentials are NOT inbound credentials.
+    config.petpooja.appKey = "test_pp_app_key";
     config.petpooja.accessToken = "test_pp_access_token";
     config.petpooja.appSecret = "test_pp_app_secret";
-    for (const bad of ["test_pp_access_token", "test_pp_app_secret", "wrong"]) {
+    for (const headers of [
+      { "x-petpooja-token": "test_pp_app_key" },
+      { content_key: "test_pp_app_key" },
+      { "content-key": "test_pp_app_key" },
+      { authorization: "Bearer test_pp_access_token" },
+      { authorization: "Bearer test_pp_app_secret" },
+      { authorization: "Bearer wrong" },
+    ]) {
       const r: any = { status: vi.fn(() => ({ json: vi.fn() })) };
       const n = vi.fn();
-      verifyPetpoojaAuth(
-        { headers: { "x-petpooja-token": bad }, body: {} } as any,
-        r,
-        n
-      );
+      verifyPetpoojaAuth({ path: "/petpooja/stockWebhook", headers, body: {} } as any, r, n);
       expect(r.status).toHaveBeenCalledWith(401);
       expect(n).not.toHaveBeenCalled();
     }
@@ -247,49 +260,46 @@ describe("fail-closed boot on empty env", () => {
     expect(nBody).not.toHaveBeenCalled();
   });
 
-  it("accepts the vendor's credential-less status callback by shape — and nothing else", async () => {
+  it("admits ONLY the documented bare {restID} Get Store Status without a credential", async () => {
     const { verifyPetpoojaAuth } = await import("../src/core/middleware");
     const { config } = await import("../src/config/env");
-    config.petpooja.appKey = "test_pp_app_key";
+    config.petpooja.webhookSecret = "test_pp_webhook_token";
 
-    // The vendor's own Postman example for the order-status callback sends NO
-    // auth header, only Content-Type. Requiring one 401'd every genuine
-    // callback, so the POS order id it carries never reached us.
-    const rCb: any = { status: vi.fn(() => ({ json: vi.fn() })) };
-    const nCb = vi.fn();
-    verifyPetpoojaAuth(
-      {
-        path: "/petpooja/webhook",
-        headers: {},
-        body: { restID: "31z58ciw0h", orderID: "PP-1", status: "Accept" },
-      } as any,
-      rCb,
-      nCb
-    );
-    expect(nCb).toHaveBeenCalledTimes(1);
-    expect(rCb.status).not.toHaveBeenCalled();
+    // An order-status callback now REQUIRES the token: the old credential-less
+    // SHAPE admission is gone (vendor-confirmed bearer contract).
+    for (const body of [
+      { restID: "31z58ciw0h", orderID: "PP-1", status: "Accept" },
+      { restID: "31z58ciw0h", status: "1" },
+      { restID: "31z58ciw0h", status: "Accept" },
+      { restID: "31z58ciw0h", status: "" },
+      { restID: "31z58ciw0h", order_status: "Accept" },
+      { restID: "31z58ciw0h", orderID: "PP-1" },
+    ]) {
+      const r: any = { status: vi.fn(() => ({ json: vi.fn() })) };
+      const n = vi.fn();
+      verifyPetpoojaAuth({ path: "/petpooja/webhook", headers: {}, body } as any, r, n);
+      expect(r.status).toHaveBeenCalledWith(401);
+      expect(n).not.toHaveBeenCalled();
+    }
 
-    // Store-status pings (same vendor page, same absence of a credential) too.
-    const rSs: any = { status: vi.fn(() => ({ json: vi.fn() })) };
-    const nSs = vi.fn();
-    verifyPetpoojaAuth(
-      { path: "/petpooja/webhook", headers: {}, body: { restID: "31z58ciw0h", status: "1" } } as any,
-      rSs,
-      nSs
-    );
-    expect(nSs).toHaveBeenCalledTimes(1);
-    expect(rSs.status).not.toHaveBeenCalled();
+    // The same order callback WITH the token is admitted as authenticated.
+    const rOk: any = { status: vi.fn(() => ({ json: vi.fn() })) };
+    const nOk = vi.fn();
+    const okReq: any = {
+      path: "/petpooja/webhook",
+      headers: { authorization: "Bearer test_pp_webhook_token" },
+      body: { restID: "31z58ciw0h", orderID: "PP-1", status: "Accept" },
+    };
+    verifyPetpoojaAuth(okReq, rOk, nOk);
+    expect(nOk).toHaveBeenCalledTimes(1);
+    expect(rOk.status).not.toHaveBeenCalled();
+    expect(okReq.petpoojaAuthenticated).toBe(true);
 
     // The allowance is SCOPED to the order route: the sibling routes share this
-    // middleware and do NOT implement the handler-side integrity checks, so the
-    // same shape must still 401 there (otherwise an uncredentialed caller could
-    // 86 menu items or trigger catalog-pull fan-out). The bare `{restID}` GET
-    // is admitted on /petpooja/webhook ONLY — see the loop below.
+    // middleware and have no read-only handler, so the bare `{restID}` still
+    // 401s there.
     for (const path of ["/petpooja/stockWebhook", "/petpooja/menu-sync"]) {
-      for (const body of [
-        { restID: "31z58ciw0h", status: "1" },
-        { restID: "31z58ciw0h" },
-      ]) {
+      for (const body of [{ restID: "31z58ciw0h" }, { restID: "31z58ciw0h", status: "1" }]) {
         const r: any = { status: vi.fn(() => ({ json: vi.fn() })) };
         const n = vi.fn();
         verifyPetpoojaAuth({ path, headers: {}, body } as any, r, n);
@@ -299,9 +309,8 @@ describe("fail-closed boot on empty env", () => {
     }
 
     // The documented Get Store Status request is a bare `{"restID"}` with no
-    // credential (vendor 200 OK section). Demanding a header for it 401'd every
-    // genuine call, so Petpooja could never read our state. It is read-only and
-    // reports open/closed, which `stores/*` already exposes publicly.
+    // credential. It stays open BY DESIGN and read-only: it only reports
+    // open/closed, which `stores/*` already exposes publicly.
     const rGet: any = { status: vi.fn(() => ({ json: vi.fn() })) };
     const nGet = vi.fn();
     const getReq: any = {
@@ -312,22 +321,12 @@ describe("fail-closed boot on empty env", () => {
     verifyPetpoojaAuth(getReq, rGet, nGet);
     expect(nGet).toHaveBeenCalledTimes(1);
     expect(rGet.status).not.toHaveBeenCalled();
-    // …and the admission claims no integrity: the request is marked untrusted, so
-    // every handler write path still refuses it.
+    // …and the admission claims no integrity: the request is marked untrusted,
+    // so every handler write path still refuses it.
     expect(getReq.petpoojaAuthenticated).toBe(false);
 
-    // The allowance is a narrow shape test: everything else keeps the 401.
-    for (const body of [
-      {},
-      { status: "Accept" },
-      { app_key: "test_pp_app_key" },
-      { restID: "31z58ciw0h", status: "" },
-      // `order_status` is NOT one of the accepted status keys — it must agree
-      // with isStoreStatusPayload downstream, or the handler would 500 on it.
-      { restID: "31z58ciw0h", order_status: "Accept" },
-      // An order reference keeps the order path: it is NOT a store read.
-      { restID: "31z58ciw0h", orderID: "PP-1" },
-    ]) {
+    // Everything else keeps the 401.
+    for (const body of [{}, { status: "Accept" }, { app_key: "test_pp_app_key" }]) {
       const r: any = { status: vi.fn(() => ({ json: vi.fn() })) };
       const n = vi.fn();
       verifyPetpoojaAuth({ path: "/petpooja/webhook", headers: {}, body } as any, r, n);
