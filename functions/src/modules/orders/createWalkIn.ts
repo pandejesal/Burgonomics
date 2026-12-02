@@ -11,6 +11,11 @@ import {
 import { WalkInError } from "./walkInErrors";
 import { createWalkInSchema, type CreateWalkInRequest } from "./walkInSchema";
 import { planShortCodeReservation } from "./shortCode";
+import {
+  dedupeDocIds,
+  getAllInTx,
+  snapshotsById,
+} from "../../core/utils/firestoreBatchReads";
 
 /** Re-exported so the route wiring and its tests keep one import site. */
 export { createWalkInSchema };
@@ -168,11 +173,19 @@ export async function createWalkIn(actorUid: string, raw: unknown): Promise<Walk
       }
       const products = new Map<string, SnapshotProduct>();
       const lines: PricingLineItem[] = [];
+      // Batched, deduped read: the till's basket is priced from one round trip.
+      // Reads stay ahead of the reservation write below (transaction rule).
+      const productIds = dedupeDocIds(input.items.map((item) => item.productId));
+      const productSnapshots = await getAllInTx(
+        tx,
+        productIds.map((productId) => db.collection("products").doc(productId))
+      );
+      const productsById = snapshotsById(productIds, productSnapshots);
       for (const item of input.items) {
-        const snapshot = await tx.get(db.collection("products").doc(item.productId));
+        const snapshot = productsById.get(item.productId);
         const { snapshot: product, line } = walkInLineFor(
-          snapshot.data(),
-          snapshot.exists,
+          snapshot?.data(),
+          snapshot?.exists === true,
           input.branchId,
           item.productId,
           item.quantity

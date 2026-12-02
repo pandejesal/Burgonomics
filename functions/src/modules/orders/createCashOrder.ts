@@ -26,6 +26,11 @@ import {
   assertOutletOpenForOnlineOrders,
 } from "../payments/outletStatus";
 import { staffCloseOverrideInForce } from "../stores/storeStatus";
+import {
+  dedupeDocIds,
+  getAllInTx,
+  snapshotsById,
+} from "../../core/utils/firestoreBatchReads";
 import { DELIVERY_FEE_QUOTES, assertDeliveryQuoteBindable } from "../payments/deliveryQuotes";
 import {
   evaluateCoupon,
@@ -344,11 +349,21 @@ export async function createCashOrder(
       // and the write.
       const products = new Map<string, SnapshotProduct>();
       const lines: PricingLineItem[] = [];
+      // One batched read for the whole cart, deduped by productId: a cart with
+      // two variants of the same product reads that product once, not twice.
+      // Still inside the transaction and still ahead of every write, so the
+      // availability/price check keeps its atomicity.
+      const productIds = dedupeDocIds(input.items.map((item) => item.productId));
+      const productSnapshots = await getAllInTx(
+        tx,
+        productIds.map((productId) => db.collection("products").doc(productId))
+      );
+      const productsById = snapshotsById(productIds, productSnapshots);
       for (const item of input.items) {
-        const snapshot = await tx.get(db.collection("products").doc(item.productId));
-        const product = snapshot.data();
+        const snapshot = productsById.get(item.productId);
+        const product = snapshot?.data();
         if (
-          !snapshot.exists ||
+          !snapshot?.exists ||
           !product ||
           product.branchId !== branchId ||
           product.inStock !== true ||
