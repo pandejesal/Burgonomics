@@ -66,7 +66,7 @@ Implementation-module names are NOT routes — curl these paths (all POST except
 | `/petpooja/pushStock` | staff | single-item 86-ing push |
 | `/petpooja/stockWebhook` | Petpooja token | POS → us stock updates |
 | `/petpooja/webhook` | Petpooja token | KOT status callbacks |
-| `/porter/quote` | optional + schema | fare quote (`isEstimate:true` when GPS defaulted — re-quote before charging) |
+| `/porter/quote` | optional + schema | fare quote; **400 `PORTER_QUOTE_GPS_MISSING`** unless both pickup and drop GPS are real (no fallback pin is ever priced) |
 | `/porter/book`, `/porter/rebook` | staff + branch scope | dispatch / re-dispatch (caller must hold the order's branch) |
 | `/porter/webhook` | Porter HMAC | rider lifecycle; cancellation flips canonical `RIDER_CANCELLED` + pages the branch |
 | `/orders/verifyDeliveryOtp` | staff + branch scope | 4-digit handover OTP (3 attempts, 15-min lockout) |

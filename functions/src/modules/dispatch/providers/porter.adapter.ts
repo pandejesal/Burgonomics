@@ -1,4 +1,5 @@
 import { assertLiveDispatchContext, config } from "../../../config/env";
+import { isRealCoordinatePair } from "../../../core/utils/pickupCoords";
 import {
   ProviderDispatchError,
   type DispatchBookContext,
@@ -72,6 +73,21 @@ export const porterAdapter: ProviderAdapter = {
   },
 
   async quote(ctx: DispatchQuoteContext): Promise<ProviderQuoteOk> {
+    // Fail closed BEFORE any rate arithmetic: without both pins the haversine is
+    // 0/NaN and the rate card would hand the fan-out (checkout fee, order draft,
+    // payment amount) a "priced" quote for no route at all. Same coordinate
+    // contract dispatch booking enforces — a quote is never priced from a pair
+    // the booking path would reject.
+    if (
+      !isRealCoordinatePair(ctx.pickup?.lat, ctx.pickup?.lng) ||
+      !isRealCoordinatePair(ctx.drop?.lat, ctx.drop?.lng)
+    ) {
+      throw new ProviderDispatchError(
+        "porter",
+        "transient",
+        "porter quote requires real pickup and drop GPS — refusing to price a quote without both pins"
+      );
+    }
     const { getDeliveryQuote } = await import("../../porter/porter.service");
     const { calculateHaversineDistanceKm, calculatePorterFare, estimatePickupMinutes } =
       await import("../../../core/geo");

@@ -28,6 +28,7 @@ import {
 } from "../dispatch/dropContact";
 import {
   dropGpsMissingError,
+  isRealCoordinatePair,
   pickupGpsMissingError,
   resolvePickupCoordinates,
 } from "../../core/utils/pickupCoords";
@@ -54,8 +55,6 @@ export interface PorterQuoteResult {
   vehicleType: string;
   quoteId: string;
   source: string;
-  /** True when GPS was missing and fallback coordinates priced the quote. */
-  isEstimate?: boolean;
   /**
    * True when `estimatedPickupMinutes` is a LOCAL estimate because Porter sent
    * no ETA. Absent/false means the number is Porter's own.
@@ -81,6 +80,48 @@ function finiteProviderNumber(value: unknown): number | null {
 }
 
 /**
+ * Quotes are only priceable when BOTH ends of the trip are real GPS. Refuses
+ * (typed 400) otherwise — a quote produced from a missing or invented pin is a
+ * price for a trip nobody requested, and every caller downstream (checkout fee,
+ * order draft, payment intent) treats a returned fare as chargeable.
+ *
+ * Uses the same numeric contract as dispatch (`isRealCoordinatePair`: finite,
+ * in-range, not null island), so a quote can never be priced from a pair the
+ * booking path would reject.
+ */
+function requireQuoteCoordinates(params: PorterQuoteParams): {
+  pickupLat: number;
+  pickupLng: number;
+  dropLat: number;
+  dropLng: number;
+} {
+  const missing: string[] = [];
+  if (!isRealCoordinatePair(params.pickupLat, params.pickupLng)) {
+    missing.push("pickupLat/pickupLng");
+  }
+  if (!isRealCoordinatePair(params.dropLat, params.dropLng)) {
+    missing.push("dropLat/dropLng");
+  }
+  if (missing.length > 0) {
+    const err: any = new Error(
+      `Porter quote requires real pickup and drop GPS — missing or unusable ${missing.join(
+        " and "
+      )}. Quote again with both pins resolved; no fare is produced without them.`
+    );
+    err.statusCode = 400;
+    err.code = "PORTER_QUOTE_GPS_MISSING";
+    err.missing = missing;
+    throw err;
+  }
+  return {
+    pickupLat: Number(params.pickupLat),
+    pickupLng: Number(params.pickupLng),
+    dropLat: Number(params.dropLat),
+    dropLng: Number(params.dropLng),
+  };
+}
+
+/**
  * Calculates live Porter delivery fare quote based on pickup & drop GPS with 10-minute fee lock TTL.
  */
 export async function getDeliveryQuote(params: PorterQuoteParams): Promise<PorterQuoteResult> {
@@ -97,26 +138,12 @@ export async function getDeliveryQuote(params: PorterQuoteParams): Promise<Porte
     throw retired;
   }
 
-  // Missing/zero GPS silently produced a "live-looking" fare for a fixed
-  // Ahmedabad hop — the fee charged at checkout then mismatched the address.
-  // Flag it: callers must label estimates and re-quote with real GPS before
-  // charging. (Not a hard 400: branch consoles legitimately pre-quote before
-  // the customer pins their address.)
-  const isEstimate =
-    !params.pickupLat || !params.pickupLng || !params.dropLat || !params.dropLng;
-
-  // Fail-closed for live quotes: if GPS is missing and this is NOT an estimate,
-  // throw 400. Only pre-quote estimates (isEstimate=true) may use fallback coords.
-  if (!isEstimate && (!params.pickupLat || !params.pickupLng || !params.dropLat || !params.dropLng)) {
-    const err: any = new Error("Live Porter quote requires pickupLat, pickupLng, dropLat, dropLng");
-    err.statusCode = 400;
-    throw err;
-  }
-
-  const pickupLat = params.pickupLat || 23.0131;
-  const pickupLng = params.pickupLng || 72.5085;
-  const dropLat = params.dropLat || 23.0338;
-  const dropLng = params.dropLng || 72.5262;
+  // ZERO-FAKE fare: the previous version defaulted any missing pin to a fixed
+  // Ahmedabad coordinate and returned the resulting hop in the SAME shape as a
+  // real quote, distinguished only by a soft "estimate" flag — so a caller
+  // that ignored the flag charged a fare for a trip nobody requested. There is
+  // no fallback pin left anywhere in this path: missing GPS is a typed 400.
+  const { pickupLat, pickupLng, dropLat, dropLng } = requireQuoteCoordinates(params);
 
   const estimatedDistanceKm = calculateHaversineDistanceKm(
     pickupLat,
@@ -191,7 +218,6 @@ export async function getDeliveryQuote(params: PorterQuoteParams): Promise<Porte
           vehicleType: "2-Wheeler (Bike Express)",
           quoteId: data.quote_id || `QTE-PRTR-${Date.now()}`,
           source: "porter_api_live",
-          isEstimate,
           validForSeconds: TTL_SECONDS,
           expiresAt,
         };
@@ -219,8 +245,7 @@ export async function getDeliveryQuote(params: PorterQuoteParams): Promise<Porte
     etaEstimated: true,
     vehicleType: "2-Wheeler (Bike Express)",
     quoteId: `QTE-PRTR-${Math.floor(10000 + Math.random() * 90000)}`,
-    source: isEstimate ? "fallback_estimate" : "porter_standard_rate_card",
-    isEstimate,
+    source: "porter_standard_rate_card",
     validForSeconds: TTL_SECONDS,
     expiresAt,
   };
@@ -731,13 +756,17 @@ export async function bookPorterRider(
         pickup_details: {
           address: {
             // Real branch data (the order's store snapshot) ahead of the legacy
-            // branch* aliases; the trailing literals are unchanged last-resort
-            // placeholders, reported separately (audit 2026-10-17).
+            // branch* aliases. LOCALITY IS NEVER INVENTED: a missing
+            // city/state/pincode ships empty (parity with resolveDropAddress),
+            // because a fabricated one labelled a store in another city as
+            // Ahmedabad on a live booking (audit 2026-10-17, finding 6 class,
+            // pickup side). The real lat/lng pin still carries the position;
+            // backfill the branch record for a complete address block.
             apartment_address: order.store?.name || order.branchName || "Burgonomics Branch",
             street_address1: order.store?.address || order.branchAddress || "Store Location",
-            city: order.store?.city || order.branchCity || "Ahmedabad",
-            state: order.branchState || "Gujarat",
-            pincode: order.branchPincode || "380015",
+            city: order.store?.city || order.branchCity || "",
+            state: order.branchState || "",
+            pincode: order.branchPincode || "",
             country: "India",
             lat: pickupLat,
             lng: pickupLng,
