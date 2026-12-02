@@ -2130,31 +2130,34 @@ export async function verifyPayment(
   const statusBeforeSplit = preSplitTruth.statusCode;
   const TERMINAL_CANCEL_REFUND = statusBeforeSplit === "CANCELLED" || statusBeforeSplit === "REFUNDED";
   if (TERMINAL_CANCEL_REFUND) {
-    // P1-C layer 2 — the expiry race's tail. Razorpay cannot close an order, so
-    // a capture can still land after the expiry sweep cancelled it. Parking it
-    // alone left the customer charged for an order nobody will cook. The late
-    // capture is refunded in FULL through the shared automatic-refund path
-    // (idempotent on `latecap_<order>_<payment>`); the order stays CANCELLED and
-    // is never resurrected.
-    //
-    // Scope is the expiry cancellation only: a staff/customer cancel (or a
-    // dispute resolution) is a conversation this automation cannot see, and
-    // `refundLateCaptureForExpiredOrder` refuses those by reason.
+    // P1-C layer 2 — the cancellation race's tail. Razorpay cannot close an
+    // order, so a capture can still land after the order was cancelled. Parking
+    // it alone left the customer charged for an order that will not be cooked.
+    // The late capture is refunded in FULL through the shared automatic-refund
+    // path (idempotent on `latecap_<order>_<payment>`) when the server can prove
+    // no kitchen ticket existed (see `planLateCaptureRefund`); the order stays
+    // CANCELLED and is never resurrected. Anything else is parked for a human.
+    let lateCaptureRefunded = false;
+    let lateCaptureRefundId: string | null = null;
     if (statusBeforeSplit === "CANCELLED") {
-      const { refundLateCaptureForExpiredOrder } = await import("./lateCaptureRefund");
-      await refundLateCaptureForExpiredOrder({
+      const { refundLateCaptureOnCancelledOrder } = await import("./lateCaptureRefund");
+      const outcome = await refundLateCaptureOnCancelledOrder({
         orderId,
         razorpayPaymentId,
         razorpayOrderId,
         capturedAmountPaise:
           typeof capturedAmountPaise === "number" ? capturedAmountPaise : null,
-        source: "verify_capture_after_expiry",
+        source: "verify_capture_after_cancellation",
       });
+      lateCaptureRefunded = outcome.refunded === true;
+      lateCaptureRefundId = outcome.refunded ? outcome.refundId : null;
     }
     await captureErrorSnapshot({
       source: "payments",
-      severity: "high",
-      message: `Captured payment ${razorpayPaymentId} landed on ${statusBeforeSplit} order ${orderId} - parked in unmatched_payments, no confirmation`,
+      severity: lateCaptureRefunded ? "medium" : "high",
+      message: lateCaptureRefunded
+        ? `Captured payment ${razorpayPaymentId} landed on ${statusBeforeSplit} order ${orderId} - automatically refunded, no confirmation`
+        : `Captured payment ${razorpayPaymentId} landed on ${statusBeforeSplit} order ${orderId} - parked in unmatched_payments, no confirmation`,
       orderId,
       razorpayPaymentId,
     }).catch(() => undefined);
@@ -2169,8 +2172,15 @@ export async function verifyPayment(
         currency: "INR",
         claimedOrderId: orderId,
         receivedAt: admin.firestore.FieldValue.serverTimestamp(),
-        status: "needs_review",
-        reason: statusBeforeSplit === "REFUNDED" ? "capture_on_refunded_order" : "capture_on_cancelled_order",
+        // A capture the shared path already returned must NOT be re-labelled
+        // `needs_review`: ops would chase money that is back with the customer.
+        status: lateCaptureRefunded ? "auto_refunded" : "needs_review",
+        reason: lateCaptureRefunded
+          ? "capture_after_cancellation_refunded"
+          : statusBeforeSplit === "REFUNDED"
+            ? "capture_on_refunded_order"
+            : "capture_on_cancelled_order",
+        ...(lateCaptureRefunded ? { autoRefundId: lateCaptureRefundId } : {}),
         orderStatus: statusBeforeSplit,
       },
       { merge: true }

@@ -13,7 +13,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
  *
  * Required: every intent reuse revalidates availability BEFORE payment, and a
  * capture that can no longer be fulfilled is compensated through the EXISTING
- * automatic-refund path (P1-C's `refundLateCaptureForExpiredOrder` machinery),
+ * automatic-refund path (P1-C's `refundLateCaptureOnCancelledOrder` machinery),
  * never a second refund mechanism.
  */
 const { mockDb, docs, control } = vi.hoisted(() => {

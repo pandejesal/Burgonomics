@@ -1,10 +1,11 @@
 import { db } from "../../core/firebase";
 import { captureErrorSnapshot } from "../../core/errors";
+import { hasRecordedPosAcceptance } from "../petpooja/orderPush";
 import { autoRefund } from "./razorpay.service";
 import { buildTerminalCaptureParkPayload } from "./reconciliation";
 
 /**
- * P1-C layer 2 — the unavoidable tail of the expiry race.
+ * P1-C layer 2 — the unavoidable tail of the cancellation race.
  *
  * Razorpay cannot "close" an order, so there is no gateway-side window we can
  * shut: a customer can authorize and capture after our cancel. Layer 1 (see
@@ -23,28 +24,156 @@ import { buildTerminalCaptureParkPayload } from "./reconciliation";
  *  - WITHOUT ever resurrecting the order: nothing here writes a status, a
  *    payment channel, or a KOT. The order stays CANCELLED; the money comes back.
  *
- * Scope is deliberately narrow (`payment_not_completed` cancellations only):
- * a staff/customer cancellation or a dispute resolution must not be silently
- * reversed by an automation that cannot see the conversation.
+ * WHEN is money returned automatically (the capability rule)?
+ *  - the expiry sweep cancelled an unpaid order (`payment_not_completed`), or
+ *  - the CUSTOMER cancelled an order before the kitchen ever accepted a ticket.
+ *    "Before acceptance" is proven from the order, never assumed: the cancel
+ *    records the status it cancelled FROM (`cancelledFromStatus`, written by
+ *    `customerCancel`), and that status must be at or before CONFIRMED with no
+ *    recorded POS acceptance, KOT relay or POS send claim. A cancel the server
+ *    cannot prove was pre-acceptance stays for a human (`needs_review`).
+ *
+ * Deliberately NOT automatic: a staff/POS cancellation, a cancellation after
+ * acceptance (food was being cooked), a dispute resolution, or a capture on an
+ * order already REFUNDED. Those are conversations this automation cannot see;
+ * they are parked where ops already look.
  */
 
 export const EXPIRY_CANCELLATION_REASON = "payment_not_completed";
 
 export type LateCaptureRefundOutcome =
-  | { refunded: true; reason: "captured_after_expiry"; refundId: string; reused: boolean }
+  | { refunded: true; reason: "captured_after_expiry" | "captured_after_customer_cancel"; refundId: string; reused: boolean }
   | {
       refunded: false;
       reason:
         | "order_not_found"
         | "order_not_expired"
         | "not_an_expiry_cancellation"
+        | "kitchen_ticket_accepted"
+        | "kitchen_acceptance_unproven"
         | "already_refunded"
         | "refund_refused";
       detail?: string;
     };
 
-export interface LateCaptureRefundInput {
-  orderId: string;
+/** Where a cancelled order stood when the cancel landed. */
+const PRE_ACCEPTANCE_STATUSES = new Set(["PLACED", "ORDER_PLACED", "PENDING", "CONFIRMED"]);
+const KITCHEN_ACCEPTED_STATUSES = new Set([
+  "ACCEPTED",
+  "PREPARING",
+  "READY",
+  "READY_FOR_PICKUP",
+  "READY_TO_SERVE",
+  "PICKED_UP",
+  "OUT_FOR_DELIVERY",
+  "IN_TRANSIT",
+  "DELIVERED",
+  "COMPLETED",
+]);
+
+export type LateCaptureEligibility =
+  | { eligible: true; kind: "expiry" | "customer_cancelled_before_acceptance" }
+  | {
+      eligible: false;
+      reason:
+        | "order_not_expired"
+        | "not_an_expiry_cancellation"
+        | "kitchen_ticket_accepted"
+        | "kitchen_acceptance_unproven";
+    };
+
+/**
+ * True when the order carries PROOF that a kitchen ticket may already exist:
+ * a POS acceptance (id / id-less acceptance / sync / ambiguity), a successful
+ * KOT relay, an unresolved POS send claim, or a cancel recorded from a status
+ * the kitchen had already taken.
+ *
+ * Unknown is NOT acceptance. But for auto-refunding money, only PROVEN
+ * absence is enough — see `planLateCaptureRefund`.
+ */
+export function kitchenTicketAccepted(order: any): boolean {
+  if (!order || typeof order !== "object") return false;
+  if (hasRecordedPosAcceptance(order)) return true;
+  if (order.kotPushedAt) return true;
+  // A send claim (live or expired) means a KOT POST may have reached the POS
+  // without us recording its outcome: the ticket may exist.
+  if (order.petpoojaPushClaimedAt !== null && order.petpoojaPushClaimedAt !== undefined) {
+    return true;
+  }
+  const posStatus = String(order.petpoojaStatus ?? order.petpoojaSyncStatus ?? "").toLowerCase();
+  if (posStatus === "processing" || posStatus === "pending_retry" || posStatus === "sent") {
+    return true;
+  }
+  const cancelledFrom = String(order.cancelledFromStatus ?? "").toUpperCase();
+  return KITCHEN_ACCEPTED_STATUSES.has(cancelledFrom);
+}
+
+/**
+ * Was this cancellation initiated by the CUSTOMER? The server writes
+ * `petpoojaCancelRequestedBy` inside the cancel transaction (`customer:<uid>`
+ * vs a staff identity); `cancellationReason === "order_cancelled"` is the
+ * documented customer reason kept for documents written before that marker.
+ * A staff cancellation of a paid order is a deliberate decision and belongs to
+ * the human refund queue, never to this automation.
+ */
+function isCustomerInitiatedCancellation(order: any): boolean {
+  const requestedBy = String(order?.petpoojaCancelRequestedBy ?? "").trim();
+  if (/^customer:/i.test(requestedBy)) return true;
+  return order?.cancellationReason === "order_cancelled";
+}
+
+/**
+ * The ONE eligibility rule for an automatic late-capture refund, shared by the
+ * verify route and the webhook so the two channels cannot disagree.
+ *
+ * Pure and order-shaped: callers pass the freshest snapshot they hold.
+ */
+export function planLateCaptureRefund(order: any): LateCaptureEligibility {
+  if (statusCodeOf(order) !== "CANCELLED") {
+    // Not a cancelled order: the normal confirm path owns this capture.
+    return { eligible: false, reason: "order_not_expired" };
+  }
+  const reason = typeof order?.cancellationReason === "string" ? order.cancellationReason : "";
+  // CAPABILITY FIRST, REASON SECOND. No reason string may authorize a refund on
+  // an order whose ticket the kitchen may hold — including a forged
+  // `payment_not_completed` on an order that was already cooking.
+  if (kitchenTicketAccepted(order)) {
+    return { eligible: false, reason: "kitchen_ticket_accepted" };
+  }
+  if (reason === EXPIRY_CANCELLATION_REASON) {
+    // The expiry sweep only cancels orders it proved unpaid; no ticket exists.
+    return { eligible: true, kind: "expiry" };
+  }
+  if (!isCustomerInitiatedCancellation(order)) {
+    return { eligible: false, reason: "not_an_expiry_cancellation" };
+  }
+  // Capability basis: the server recorded the status the customer cancelled
+  // FROM, and it was at or before CONFIRMED. A document without that stamp
+  // predates the field, so acceptance cannot be ruled out — leave it to a
+  // human rather than refunding a meal that may have been cooking.
+  const cancelledFrom = String(order?.cancelledFromStatus ?? "").toUpperCase();
+  if (!PRE_ACCEPTANCE_STATUSES.has(cancelledFrom)) {
+    return { eligible: false, reason: "kitchen_acceptance_unproven" };
+  }
+  return { eligible: true, kind: "customer_cancelled_before_acceptance" };
+}
+
+/**
+ * Ops-facing park reason for a capture the automation may not return. Stable
+ * strings (dashboards/alerts key on them) rather than the internal union.
+ */
+function parkReasonFor(reason: Exclude<LateCaptureEligibility, { eligible: true }>["reason"]): string {
+  switch (reason) {
+    case "kitchen_ticket_accepted":
+      return "late_capture_kitchen_ticket_accepted";
+    case "kitchen_acceptance_unproven":
+      return "late_capture_kitchen_acceptance_unproven";
+    default:
+      return "late_capture_refund_not_authorized";
+  }
+}
+
+export interface LateCaptureRefundInput {  orderId: string;
   razorpayPaymentId: string;
   razorpayOrderId?: string | null;
   capturedAmountPaise?: number | null;
@@ -83,7 +212,7 @@ function statusCodeOf(order: any): string {
   return String(raw || "").toUpperCase();
 }
 
-export async function refundLateCaptureForExpiredOrder(
+export async function refundLateCaptureOnCancelledOrder(
   input: LateCaptureRefundInput
 ): Promise<LateCaptureRefundOutcome> {
   const orderId = typeof input.orderId === "string" ? input.orderId.trim() : "";
@@ -102,31 +231,23 @@ export async function refundLateCaptureForExpiredOrder(
   }
   const order = (snap.data() || {}) as Record<string, any>;
 
-  const code = statusCodeOf(order);
-  const reason = typeof order.cancellationReason === "string" ? order.cancellationReason : "";
-  if (code !== "CANCELLED") {
-    // Not an expired order: the normal confirm path owns this capture.
+  if (statusCodeOf(order) !== "CANCELLED") {
+    // Not a cancelled order: the normal confirm path owns this capture.
     return { refunded: false, reason: "order_not_expired" };
   }
-  if (reason !== EXPIRY_CANCELLATION_REASON) {
-    return { refunded: false, reason: "not_an_expiry_cancellation" };
-  }
 
-  // A capture we already returned must not be paid back twice. `autoRefund`
-  // owns that decision (durable refund request id → stored receipt replay,
-  // plus the cumulative cap and ALREADY_REFUNDED). This function deliberately
-  // does NOT pre-empt it with its own "looks refunded" verdict: a duplicate
-  // webhook must reach autoRefund and be answered with `reused`, so the replay
-  // names the receipt it matched instead of inventing a local refusal.
   const capturedPaise =
     Number(input.capturedAmountPaise) ||
     Number(order?.payment?.capturedAmountPaise) ||
     Number(order?.["payment.capturedAmountPaise"]) ||
     0;
 
-  // The capture is real money on an order nobody will cook. Record it on the
-  // order first (both storage shapes the refund guard accepts), so `autoRefund`
-  // can prove what it is refunding — the expiry cancel never wrote a capture.
+  // STAMP FIRST, DECIDE SECOND. The capture is real money on a cancelled order,
+  // so it is recorded on the order BEFORE any reason-based refusal: whatever the
+  // refund decision, the refund queue (`planCancelRefundObligation`) and ops can
+  // see what was captured. The old order — refuse by reason, then stamp — left
+  // `payment.capturedAmountPaise` unset on every non-expiry cancellation, so a
+  // held capture was invisible to both the queue and the ledger.
   try {
     await orderRef.set(
       {
@@ -137,7 +258,7 @@ export async function refundLateCaptureForExpiredOrder(
           razorpayPaymentId,
           status: "completed",
           ...(capturedPaise > 0 ? { capturedAmountPaise: capturedPaise } : {}),
-          lateCaptureAfterExpiryAt: Date.now(),
+          lateCaptureAt: Date.now(),
         },
         "payment.razorpayPaymentId": razorpayPaymentId,
         ...(razorpayPaymentId ? { "payment.status": "completed" } : {}),
@@ -159,7 +280,7 @@ export async function refundLateCaptureForExpiredOrder(
     await captureErrorSnapshot({
       source: "payments",
       severity: "high",
-      message: `Late capture ${razorpayPaymentId} on expired order ${orderId} could not be stamped — manual refund required`,
+      message: `Late capture ${razorpayPaymentId} on cancelled order ${orderId} could not be stamped — manual refund required`,
       orderId,
       razorpayPaymentId,
       errorStack: err?.stack,
@@ -167,27 +288,54 @@ export async function refundLateCaptureForExpiredOrder(
     return { refunded: false, reason: "refund_refused", detail: err?.message || String(err) };
   }
 
+  const plan = planLateCaptureRefund(order);
+  if (!plan.eligible) {
+    // Money the automation may not return (staff/POS cancellation, a ticket the
+    // kitchen already accepted, or a cancel whose pre-acceptance state cannot be
+    // proven). Park it visibly — never stay silent about a held capture — and
+    // leave the order untouched apart from the capture stamp above.
+    await parkLateCapture(input, parkReasonFor(plan.reason));
+    return { refunded: false, reason: plan.reason };
+  }
+
+  const cancelledLabel = plan.kind === "expiry" ? "expired" : "customer-cancelled";
   try {
     const result: any = await autoRefund({
       orderId,
       razorpayPaymentId,
       // FULL refund by intent: amountRupees stays unset so the whole capture
       // comes back (a partial would leave the customer short).
-      reason: `Automatic refund — payment captured after the order expired unpaid (order ${orderId})`,
+      reason:
+        plan.kind === "expiry"
+          ? `Automatic refund — payment captured after the order expired unpaid (order ${orderId})`
+          : `Automatic refund — payment captured after the customer cancelled before the kitchen accepted the order (order ${orderId})`,
       refundRequestId: lateCaptureRefundRequestId(orderId, razorpayPaymentId),
     });
     const refundId = typeof result?.id === "string" ? result.id : "";
     const reused = result?.reused === true;
+    await recordParkedCaptureOutcome(input, {
+      status: "auto_refunded",
+      reason: plan.kind === "expiry"
+        ? "capture_after_expiry_refunded"
+        : "capture_after_customer_cancel_refunded",
+      refundId,
+      reused,
+    });
     await captureErrorSnapshot({
       source: "payments",
       severity: "medium",
       message: reused
-        ? `Late capture ${razorpayPaymentId} on expired order ${orderId} — refund ${refundId} already issued (replayed, no second refund)`
-        : `Late capture ${razorpayPaymentId} on expired order ${orderId} — automatically refunded in full (refund ${refundId}); order stays cancelled`,
+        ? `Late capture ${razorpayPaymentId} on ${cancelledLabel} order ${orderId} — refund ${refundId} already issued (replayed, no second refund)`
+        : `Late capture ${razorpayPaymentId} on ${cancelledLabel} order ${orderId} — automatically refunded in full (refund ${refundId}); order stays cancelled`,
       orderId,
       razorpayPaymentId,
     }).catch(() => undefined);
-    return { refunded: true, reason: "captured_after_expiry", refundId, reused };
+    return {
+      refunded: true,
+      reason: plan.kind === "expiry" ? "captured_after_expiry" : "captured_after_customer_cancel",
+      refundId,
+      reused,
+    };
   } catch (err: any) {
     // The customer's money is captured and our automatic refund failed: park
     // it where ops already look for unapplied captures and page.
@@ -195,12 +343,48 @@ export async function refundLateCaptureForExpiredOrder(
     await captureErrorSnapshot({
       source: "payments",
       severity: "high",
-      message: `Automatic refund FAILED for late capture ${razorpayPaymentId} on expired order ${orderId} — manual refund required (${err?.message || err})`,
+      message: `Automatic refund FAILED for late capture ${razorpayPaymentId} on ${cancelledLabel} order ${orderId} — manual refund required (${err?.message || err})`,
       orderId,
       razorpayPaymentId,
       errorStack: err?.stack,
     }).catch(() => undefined);
     return { refunded: false, reason: "refund_refused", detail: err?.message || String(err) };
+  }
+}
+
+/**
+ * Records the OUTCOME of a terminal capture on the same `unmatched_payments`
+ * document the park path uses. Without this, the verify route's own park write
+ * (which always said `needs_review`) overwrote an automatic refund with a
+ * "review me" marker — ops would chase money that was already returned.
+ */
+async function recordParkedCaptureOutcome(
+  input: LateCaptureRefundInput,
+  outcome: { status: string; reason: string; refundId: string; reused: boolean }
+): Promise<void> {
+  try {
+    await db
+      .collection("unmatched_payments")
+      .doc(`ump_term_${input.razorpayPaymentId}`)
+      .set(
+        {
+          status: outcome.status,
+          reason: outcome.reason,
+          orderId: input.orderId,
+          claimedOrderId: input.orderId,
+          razorpayPaymentId: input.razorpayPaymentId,
+          razorpayOrderId: input.razorpayOrderId || null,
+          autoRefundId: outcome.refundId || null,
+          autoRefundReused: outcome.reused === true,
+          refundedAt: Date.now(),
+        },
+        { merge: true }
+      );
+  } catch (err: any) {
+    console.warn(
+      `[LateCapture] outcome write failed for ${input.razorpayPaymentId}:`,
+      err?.message || err
+    );
   }
 }
 

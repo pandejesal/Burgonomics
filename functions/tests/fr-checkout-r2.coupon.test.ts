@@ -122,14 +122,24 @@ it('r4 capture fences the gateway id; a bound slot is not released on cancel',as
   expect(rel.reason).toBe('gateway_still_bound');
 });
 
-it('does not lose an outstanding global or personal slot at a real future clock',async()=>{
+it('holds an outstanding slot for the intent lifetime and never loses a CAPTURED one',async()=>{
   seedCoupon(1);
-  await reserve('r4_hold','r4_intent');
-  const future=Date.now()+30*86400000;
-  const competing=(uid:string)=>h.db.runTransaction((tx:any)=>reserveCouponInTx(tx,{code:CODE,orderId:'new',customerId:uid,paymentIntentId:'other',foodSubtotal:500,expectedDiscount:100,nowMs:future}));
+  const held=await reserve('r4_hold','r4_intent');
+  // A clock inside the payable life of the intent cannot free the hold: the
+  // slot belongs to an intent that can still capture.
+  const withinIntent=held.expiresAtMs-1;
+  const competing=(uid:string,nowMs=withinIntent)=>h.db.runTransaction((tx:any)=>reserveCouponInTx(tx,{code:CODE,orderId:'new',customerId:uid,paymentIntentId:'other',foodSubtotal:500,expectedDiscount:100,nowMs}));
   await expect(competing('other')).rejects.toMatchObject({code:'COUPON_EXHAUSTED'});
   Object.assign(h.docs.get(`coupons/${CODE}`),{totalCap:null,perCustomerLimit:1});
   await expect(competing('cust_1')).rejects.toMatchObject({code:'COUPON_PER_CUSTOMER_LIMIT'});
+
+  // A CAPTURED intent is committed, not reserved: no clock can reopen the slot
+  // or the personal limit (the old 7-day reservation TTL was the only thing
+  // keeping an abandoned — never paid — sheet alive, and that is now bounded).
+  expect(await commitCouponRedemption('r4_hold')).toBe('committed');
+  Object.assign(h.docs.get(`coupons/${CODE}`),{totalCap:1,perCustomerLimit:null});
+  const farFuture=Date.now()+30*86400000;
+  await expect(competing('other',farFuture)).rejects.toMatchObject({code:'COUPON_EXHAUSTED'});
 });
 
 it('pages past live rows and retries an unresolved row after a datastore fault',async()=>{

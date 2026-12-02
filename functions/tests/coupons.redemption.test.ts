@@ -168,9 +168,12 @@ vi.mock("firebase-admin", () => {
 });
 
 import {
+  COUPON_OBLIGATION_HOLD_MS,
   COUPON_RESERVATION_TTL_MS,
   commitCouponRedemption,
+  quoteCoupon,
   readCouponRedemption,
+  readCouponUsage,
   releaseCouponRedemption,
   reserveCoupon,
   couponStatsRef,
@@ -302,6 +305,87 @@ describe("reserveCouponInTx", () => {
     ]);
     expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
     expect(results.filter((r) => r.status === "rejected")).toHaveLength(1);
+  });
+});
+
+describe("an ABANDONED online intent must not burn the slot", () => {
+  it("stops counting at the payment-intent TTL, and the coupon is usable again", async () => {
+    seedCoupon("SAVE50", { totalCap: 1, perCustomerLimit: 1 });
+    const reservation = await reserve("order_1", "uid_a", "SAVE50", {
+      paymentIntentId: "pi_1",
+      gatewayOrderId: "rzp_1",
+    });
+
+    // Held for exactly the payable life of the intent it priced — not the old
+    // 7-day obligation window.
+    expect(reservation.expiresAtMs).toBe(NOW + COUPON_RESERVATION_TTL_MS);
+    expect(reservation.expiresAtMs).toBeLessThan(NOW + COUPON_OBLIGATION_HOLD_MS);
+
+    // While the intent is payable the slot is genuinely held, for everyone.
+    expect(await readCouponUsage("SAVE50", "uid_a", NOW + 1)).toEqual({
+      totalUsed: 1,
+      customerUsed: 1,
+    });
+
+    // The customer opened Razorpay and dismissed it: past the intent TTL the
+    // unpaid hold counts for nothing.
+    const afterIntent = NOW + COUPON_RESERVATION_TTL_MS + 1;
+    expect(await readCouponUsage("SAVE50", "uid_a", afterIntent)).toEqual({
+      totalUsed: 0,
+      customerUsed: 0,
+    });
+
+    // The last slot is actually available again — including for the customer
+    // whose abandoned attempt used it ("You have already used this coupon" was
+    // the reported symptom).
+    const quote = await quoteCoupon({
+      code: "SAVE50",
+      foodSubtotal: 500,
+      customerId: "uid_a",
+      nowMs: afterIntent,
+    });
+    expect(quote.eligible).toBe(true);
+    await expect(
+      reserveCoupon({
+        code: "SAVE50",
+        orderId: "order_2",
+        customerId: "uid_a",
+        branchId: "branch_1",
+        foodSubtotal: 500,
+        expectedDiscount: 50,
+        paymentIntentId: "pi_2",
+        gatewayOrderId: "rzp_2",
+        nowMs: afterIntent,
+      })
+    ).resolves.toBeTruthy();
+  });
+
+  it("a CAPTURED intent still counts past the TTL — a clock never releases paid money", async () => {
+    seedCoupon("SAVE50", { totalCap: 1, perCustomerLimit: 1 });
+    await reserve("order_1", "uid_a", "SAVE50", { paymentIntentId: "pi_1" });
+    // Capture commits the redemption (the same write the verify/webhook path
+    // makes). From here the usage is COMMITTED, not a reservation, so no TTL
+    // can free it.
+    expect(await commitCouponRedemption("order_1")).toBe("committed");
+
+    const afterIntent = NOW + COUPON_RESERVATION_TTL_MS + 1;
+    expect(await readCouponUsage("SAVE50", "uid_a", afterIntent)).toEqual({
+      totalUsed: 1,
+      customerUsed: 1,
+    });
+    // The paid sale still owns the only slot.
+    await expect(
+      reserveCoupon({
+        code: "SAVE50",
+        orderId: "order_2",
+        customerId: "uid_b",
+        branchId: "branch_1",
+        foodSubtotal: 500,
+        expectedDiscount: 50,
+        nowMs: afterIntent,
+      })
+    ).rejects.toMatchObject({ code: "COUPON_EXHAUSTED" });
+    expect(store.get("coupon_stats/SAVE50").committed).toBe(1);
   });
 });
 

@@ -304,6 +304,44 @@ describe("POST /checkout/fees (R5)", () => {
     expect(quote.fee).toBe(Math.round(quote.fee * 100) / 100);
   });
 
+  it("never waives the courier fee from a caller-supplied subtotal", async () => {
+    // The waiver needs a SERVER subtotal, and this route has none: the only
+    // number it could use is the caller's. Two fabricated values must produce
+    // the same charge, and the response must carry no waiver decision at all.
+    const belowThreshold = await resolveCheckoutFees({
+      storeId: "demo",
+      orderType: "delivery",
+      dropLat: DROP.lat,
+      dropLng: DROP.lng,
+      customerId: "uid_1",
+      // @ts-expect-error — the field is deliberately not part of the contract.
+      cartSubtotalPaise: 1,
+    });
+    const aboveThreshold = await resolveCheckoutFees({
+      storeId: "demo",
+      orderType: "delivery",
+      dropLat: DROP.lat,
+      dropLng: DROP.lng,
+      customerId: "uid_1",
+      // @ts-expect-error — the field is deliberately not part of the contract.
+      cartSubtotalPaise: 99_999_999,
+    });
+
+    expect(belowThreshold.serviceable).toBe(true);
+    expect(belowThreshold.deliveryFee).toBeGreaterThan(0);
+    expect(aboveThreshold.deliveryFee).toBe(belowThreshold.deliveryFee);
+    // The persisted quote is the fare the customer is actually charged.
+    const [firstDoc, secondDoc] = quoteDocs();
+    expect(savedDocs[firstDoc].fee).toBe(belowThreshold.deliveryFee);
+    expect(savedDocs[secondDoc].fee).toBe(aboveThreshold.deliveryFee);
+    // No display-only waiver the priced order would contradict.
+    expect(belowThreshold).not.toHaveProperty("freeDeliveryApplied");
+    expect(aboveThreshold).not.toHaveProperty("freeDeliveryApplied");
+    expect(belowThreshold).not.toHaveProperty("deliverySubsidyPaise");
+    // The RULE is still published for display copy; only the decision is absent.
+    expect(belowThreshold.freeDeliveryThresholdPaise).toBe(30_000);
+  });
+
   it("takes the pickup pin only from server data — a client pickup is ignored", async () => {
     // (0,0) from the client would be a null-island refusal if it were used.
     const res = await resolveCheckoutFees({

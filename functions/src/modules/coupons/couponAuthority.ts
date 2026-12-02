@@ -435,11 +435,25 @@ function counterFrom(data: any): UsageCounter {
   };
 }
 
-/** Committed + live-reserved. An expired reservation no longer holds a slot. */
+/**
+ * Committed + live-reserved. A reservation no longer holds a slot once its OWN
+ * `expiresAtMs` has passed — `held` only records that the entry is bound to a
+ * payment intent, it never outranks the entry's clock.
+ *
+ * Why this matters: an ONLINE checkout used to reserve with a 7-day hold, so a
+ * customer who opened Razorpay and dismissed it kept the last slot (or their
+ * per-customer quota) for a week without paying. The hold is now the payable
+ * life of the intent (see `reserveCouponInTx`), so an abandoned intent stops
+ * counting when the intent it paid for stops being payable.
+ *
+ * A capture inside that window COMMITS the redemption (committed counter), so
+ * money taken for a coupon still counts for ever — this expiry only drops
+ * intents nobody paid.
+ */
 export function liveUsage(counter: UsageCounter, nowMs: number): number {
   let live = 0;
   for (const entry of Object.values(counter.reservations)) {
-    if (entry.held || entry.expiresAtMs > nowMs) live += 1;
+    if (entry.expiresAtMs > nowMs) live += 1;
   }
   return counter.committed + live;
 }
@@ -497,7 +511,15 @@ export function couponRedemptionId(orderId: string): string {
   return `~${Buffer.from(raw, "utf8").toString("base64url")}`;
 }
 
-/** How long an ONLINE obligation keeps its slot held until the worker resolves it (M3). */
+/**
+ * M3 — how long an unpaid ONLINE obligation may sit before the worker asks the
+ * gateway whether the slot can be returned (plus
+ * `GATEWAY_RELEASE_SAFETY_MARGIN_MS`). This is NOT the slot's TTL: an abandoned
+ * intent stops counting against the cap as soon as it stops being payable
+ * (`COUPON_RESERVATION_TTL_MS`, the intent lifetime) — see `liveUsage`. The
+ * worker's later, provider-verified release is the safety net for the counter
+ * entries themselves.
+ */
 export const COUPON_OBLIGATION_HOLD_MS = 7 * 24 * 60 * 60 * 1000;
 /**
  * r5: a gateway-bound slot is only released this long AFTER the hold window,
@@ -806,10 +828,13 @@ export async function reserveCouponInTx(
     version: (existing?.version ?? 0) + 1,
     ...(params.gatewayOrderId ? { gatewayOrderId: params.gatewayOrderId } : {}),
     reservedAtMs: nowMs,
-    // Online slots stay held until the durable obligation is resolved by the
-    // worker (M3); the short checkout TTL must not free a slot that a captured
-    // order still owes.
-    expiresAtMs: nowMs + (commitNow ? COUPON_RESERVATION_TTL_MS : COUPON_OBLIGATION_HOLD_MS),
+    // The slot lives exactly as long as the gateway order it prices can still
+    // capture: the server payment-intent lifetime (24 h) plus the documented
+    // skew slack — the SAME constant the coin reservation uses, so a capture can
+    // never land on a slot we already handed to somebody else. The old 7-day
+    // hold let an abandoned Razorpay sheet burn the last slot (and a customer's
+    // per-person limit) for a week on a basket nobody paid for.
+    expiresAtMs: nowMs + COUPON_RESERVATION_TTL_MS,
     ...(commitNow ? { committedAtMs: nowMs } : {}),
   };
 

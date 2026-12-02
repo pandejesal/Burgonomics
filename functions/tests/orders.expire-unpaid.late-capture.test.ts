@@ -14,7 +14,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
  *      uses; the order is never resurrected.
  *
  * This suite drives the real `expireAbandonedUnpaidOrders` and the real
- * `refundLateCaptureForExpiredOrder`, with the provider POST stubbed at the
+ * `refundLateCaptureOnCancelledOrder`, with the provider POST stubbed at the
  * seam (`__setRefundPostForTests`) — money movement logic, ledger and
  * idempotency all run for real.
  */
@@ -175,7 +175,7 @@ import {
   markPaymentVerificationInFlight,
   clearPaymentVerificationInFlight,
 } from "../src/modules/orders/paymentGate";
-import { refundLateCaptureForExpiredOrder } from "../src/modules/payments/lateCaptureRefund";
+import { refundLateCaptureOnCancelledOrder } from "../src/modules/payments/lateCaptureRefund";
 import { __setRefundPostForTests } from "../src/modules/payments/razorpay.service";
 import { config } from "../src/config/env";
 import { db } from "../src/core/firebase";
@@ -356,7 +356,7 @@ describe("P1-C layer 2 — a late capture on an expired order is refunded, never
 
       // The customer's bank had already authorized; Razorpay delivers the
       // capture seconds after the sweep cancelled.
-      const outcome = await refundLateCaptureForExpiredOrder({
+      const outcome = await refundLateCaptureOnCancelledOrder({
         orderId: "ord_late",
         razorpayPaymentId: "pay_late",
         razorpayOrderId: "rzp_late",
@@ -398,14 +398,14 @@ describe("P1-C layer 2 — a late capture on an expired order is refunded, never
     try {
       await expireAbandonedUnpaidOrders();
 
-      const first = await refundLateCaptureForExpiredOrder({
+      const first = await refundLateCaptureOnCancelledOrder({
         orderId: "ord_late_replay",
         razorpayPaymentId: "pay_late_replay",
         razorpayOrderId: "rzp_late_replay",
         capturedAmountPaise: 25000,
         source: "webhook_capture_after_expiry",
       });
-      const second = await refundLateCaptureForExpiredOrder({
+      const second = await refundLateCaptureOnCancelledOrder({
         orderId: "ord_late_replay",
         razorpayPaymentId: "pay_late_replay",
         razorpayOrderId: "rzp_late_replay",
@@ -425,13 +425,16 @@ describe("P1-C layer 2 — a late capture on an expired order is refunded, never
     }
   });
 
-  it("does NOT auto-refund a staff-cancelled order (narrow: expiry cancellations only)", async () => {
+  it("does NOT auto-refund a STAFF cancellation — that is a human decision", async () => {
     savedDocs["orders/ord_staff_cancel"] = abandoned("ord_staff_cancel", {
       status: { code: "CANCELLED", label: "Cancelled", kind: "cancelled", terminal: true },
+      // A staff cancellation carries the staff identity, never `customer:<uid>`.
       cancellationReason: "Customer asked to cancel",
+      petpoojaCancelRequestedBy: "staff@burgonomics.in",
+      cancelledFromStatus: "CONFIRMED",
     });
     try {
-      const outcome = await refundLateCaptureForExpiredOrder({
+      const outcome = await refundLateCaptureOnCancelledOrder({
         orderId: "ord_staff_cancel",
         razorpayPaymentId: "pay_staff_cancel",
         razorpayOrderId: "rzp_staff_cancel",
@@ -448,7 +451,7 @@ describe("P1-C layer 2 — a late capture on an expired order is refunded, never
   it("does NOT auto-refund a live (non-cancelled) order — that is the normal confirm path", async () => {
     savedDocs["orders/ord_live"] = abandoned("ord_live");
     try {
-      const outcome = await refundLateCaptureForExpiredOrder({
+      const outcome = await refundLateCaptureOnCancelledOrder({
         orderId: "ord_live",
         razorpayPaymentId: "pay_live",
         razorpayOrderId: "rzp_live",
@@ -480,7 +483,7 @@ describe("P1-C layer 2 — a late capture on an expired order is refunded, never
         JSON.stringify(savedDocs["branch_monthly_fees/branch_a_2026-11"])
       );
 
-      await refundLateCaptureForExpiredOrder({
+      await refundLateCaptureOnCancelledOrder({
         orderId: "ord_ledger",
         razorpayPaymentId: "pay_ledger",
         razorpayOrderId: "rzp_ledger",

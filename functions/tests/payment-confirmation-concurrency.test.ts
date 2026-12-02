@@ -316,6 +316,7 @@ describe("payment confirmation concurrency (verify path)", () => {
       "order_first_1",
       "order_backfill_1",
       "order_cancel_1",
+      "order_expiry_capture_1",
       "order_r29_cancelled",
       "order_r29_refunded",
       "order_sig_1",
@@ -461,6 +462,50 @@ describe("payment confirmation concurrency (verify path)", () => {
     expect(docs.get("orders/order_backfill_1")!.data.deliveryOtpHash).toBe(hash);
     // The heal performs no confirmation write → no confirmation audit.
     expect(confirmAudits()).toHaveLength(0);
+  });
+
+  it("auto-refunds an expiry-cancelled capture and marks the park auto_refunded", async () => {
+    // The exact production move this lane exists for: the unpaid sweep cancelled
+    // the order, then the customer's authorized payment captured. The capture
+    // must be stamped on the order, refunded in full, and the park must NOT say
+    // `needs_review` — ops must not chase money that is already back.
+    control.seed(
+      "orders/order_expiry_capture_1",
+      transferredOrder({
+        paymentStatus: "pending",
+        cancellationReason: "payment_not_completed",
+        status: { code: "CANCELLED", label: "Cancelled", kind: "cancelled", terminal: true },
+      })
+    );
+
+    const err: any = await verifyPayment(
+      validParams("order_expiry_capture_1", "pay_expiry_capture_1")
+    ).then(
+      (x) => x,
+      (e) => e
+    );
+    expect(err?.code).toBe("ORDER_TERMINAL");
+
+    const order = docs.get("orders/order_expiry_capture_1")!.data;
+    expect(order.payment.razorpayPaymentId).toBe("pay_expiry_capture_1");
+    // Mock-mode refunds report the gateway's placeholder amount; the exact
+    // full-capture amount is pinned in the live-seam suite
+    // (orders.expire-unpaid.late-capture / payments.late-capture.customer-cancel).
+    expect(order.refundedTotalPaise).toBeGreaterThan(0);
+    expect(order.status).toMatchObject({ code: "CANCELLED", terminal: true });
+
+    const park = docs.get("unmatched_payments/ump_term_pay_expiry_capture_1")!.data;
+    expect(park).toMatchObject({
+      status: "auto_refunded",
+      reason: "capture_after_cancellation_refunded",
+    });
+    expect(park.autoRefundId).toBeTruthy();
+    // The refund ran through the SHARED accounting (one refund audit), and no
+    // confirmation audit was written for a cancelled order.
+    expect(keysWithPrefix("payment_audits/aud_rfnd_")).toHaveLength(1);
+    expect(confirmAudits().filter((k) => !k.startsWith("payment_audits/aud_rfnd_"))).toHaveLength(
+      0
+    );
   });
 
   it("reports non-success for a cancelled order and parks the captured payment", async () => {
