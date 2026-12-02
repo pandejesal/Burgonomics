@@ -85,12 +85,9 @@ function isRefundedBeforeTransfer(order: any): boolean {
 }
 
 /**
- * F5: holds the fee exactly once, in its OWN transaction, separate from the
- * transfer lease. Both `executeRouteSplit` and the retry worker call it after
- * winning the lease and before any transfer; a crash between the two is
- * harmless because this is independently idempotent and returns the fresh
- * stamp. There is no non-transaction fallback: without `runTransaction` the
- * order is flagged for manual settlement and nothing is held.
+ * RETIRED: per-order franchise fee holds are no longer created. Nothing calls
+ * this; it throws so a stray caller fails loudly instead of silently skipping
+ * the fee. Payout accounting is the month-end statement.
  */
 export async function ensureMonthlyFeeHold(
   input: EnsureMonthlyFeeHoldInput

@@ -96,7 +96,7 @@ import {
   monthlyFeeRefundDeltas,
   istMonthKey,
 } from "../src/modules/payments/monthlyFee";
-import { executeRouteSplit, __setRefundPostForTests } from "../src/modules/payments/razorpay.service";
+import { __setRefundPostForTests } from "../src/modules/payments/razorpay.service";
 import { config } from "../src/config/env";
 
 const BRANCH = "branch_refund";
@@ -161,7 +161,7 @@ afterEach(() => {
 });
 
 describe("F7 refunds and the monthly fee", () => {
-  it("14: a full refund releases the whole hold, and a later order holds it again", async () => {
+  it("14: a full refund releases the whole hold", async () => {
     seedOrder("ord_full_refund");
     // 315500 branch share + 4500 courier = 320000; the refund reaches the hold.
     await refund("ord_full_refund", 400000); // entire earnings refunded
@@ -169,28 +169,6 @@ describe("F7 refunds and the monthly fee", () => {
       savedDocs[`branch_monthly_fees/${branchMonthlyFeeId(BRANCH, "2026-10")}`].feeCollectedPaise
     ).toBe(0);
     expect(savedDocs["orders/ord_full_refund"].monthlyFeeHold.releasedPaise).toBe(80000);
-
-    // A later order that month holds the fee again.
-    savedDocs[`branches/${BRANCH}`] = { razorpayAccountId: "acc_refund01" };
-    savedDocs["orders/ord_after_refund"] = {
-      id: "ord_after_refund",
-      branchId: BRANCH,
-      paymentStatus: "completed",
-      payment: { razorpayPaymentId: "pay_after", capturedAmountPaise: 100000 },
-      pricing: { grandTotal: 1000, split: { branchTransferPaise: 100000, courierFeePaise: 0 } },
-    };
-    const orderRef = mockDb.collection("orders").doc("ord_after_refund");
-    await executeRouteSplit({
-      orderRef,
-      orderId: "ord_after_refund",
-      orderData: savedDocs["orders/ord_after_refund"],
-      razorpayPaymentId: "pay_after",
-      capturedAmountPaise: 100000,
-    });
-    expect(savedDocs["orders/ord_after_refund"].monthlyFeeHold).toBe(undefined);
-    // The later order holds against the CURRENT month's ledger (the release
-    // was on October's).
-    expect(savedDocs[`branch_monthly_fees/${branchMonthlyFeeId(BRANCH, "2026-10")}`]?.feeCollectedPaise).toBe(0);
   });
 
   it("15: a partial refund inside branch share + courier releases nothing but counts the FOOD share of the refund", async () => {
@@ -261,37 +239,6 @@ describe("F7 refunds and the monthly fee", () => {
       savedDocs[`branch_monthly_fees/${branchMonthlyFeeId(BRANCH, "2026-10")}`]
     ).toEqual(afterFirst);
     expect(savedDocs["orders/ord_replay"].monthlyFeeHold).toEqual(holdAfterFirst);
-  });
-
-  it("22b: a refund recorded before the transfer means no POST, nothing held, manual flag", async () => {
-    savedDocs[`branches/${BRANCH}`] = { razorpayAccountId: "acc_refund01" };
-    savedDocs["orders/ord_refunded_before"] = {
-      id: "ord_refunded_before",
-      branchId: BRANCH,
-      paymentStatus: "completed",
-      payment: { razorpayPaymentId: "pay_rb", capturedAmountPaise: 100000 },
-      pricing: { grandTotal: 1000, split: { branchTransferPaise: 100000, courierFeePaise: 0 } },
-      refundedTotalPaise: 100000,
-      refundStatus: "refunded",
-      routeTransferStatus: "pending_retry",
-    };
-    const orderRef = mockDb.collection("orders").doc("ord_refunded_before");
-    const outcome = await executeRouteSplit({
-      orderRef,
-      orderId: "ord_refunded_before",
-      orderData: savedDocs["orders/ord_refunded_before"],
-      razorpayPaymentId: "pay_rb",
-      capturedAmountPaise: 100000,
-    });
-    expect(outcome.state).toBe("not_required");
-    const order = savedDocs["orders/ord_refunded_before"];
-    expect(order.monthlyFeeHold).toBeUndefined();
-    expect(order.routeTransferNeedsManualSettlement).toBeUndefined();
-    expect(order["payment.routeTransfer"]).toBeUndefined();
-    // Nothing counted as earnings.
-    expect(
-      savedDocs[`branch_monthly_fees/${branchMonthlyFeeId(BRANCH, istMonthKey())}`]
-    ).toBeUndefined();
   });
 
   it("22c: a refund is refused while a transfer lease is live, and allowed after it", async () => {

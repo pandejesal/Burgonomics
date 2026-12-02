@@ -464,12 +464,10 @@ describe("payment confirmation concurrency (verify path)", () => {
   });
 
   it("reports non-success for a cancelled order and parks the captured payment", async () => {
-    // SCOPE NOTE (R29): this fixture settles the Route split up front
-    // (`transferred`), so `executeRouteSplit` short-circuits
-    // (razorpay.service.ts:961) whatever the ordering of the terminal check
-    // and the split is — it proves the park + 409, NOT the ordering. The
-    // ordering is pinned by the R29 regression below, which keeps the split
-    // UNRESOLVED.
+    // SCOPE NOTE (R29): this fixture settles the legacy Route lane up front
+    // (`transferred`), so the fixture pins the park + 409 and says nothing
+    // about a payout — the payout lane is retired. The R29 regression below
+    // keeps the legacy split UNRESOLVED to prove it is untouched.
     control.seed(
       "orders/order_cancel_1",
       transferredOrder({
@@ -497,30 +495,20 @@ describe("payment confirmation concurrency (verify path)", () => {
   });
 
   /**
-   * R29 — ORDERING regression (R27 third pass, blocker #2).
+   * R29 — TERMINAL CAPTURE regression (R27 third pass, blocker #2).
    *
-   * Requirement: terminal captured-payment detection must complete BEFORE
-   * `executeRouteSplit` (razorpay.service.ts:788-826 runs ahead of :832).
+   * Requirement: a captured payment that lands on a CANCELLED/REFUNDED order
+   * is parked and refused with 409 ORDER_TERMINAL, never confirmed.
    *
-   * Why the previous cancelled test could not fail on ordering: it seeded
-   * `routeTransferStatus: "transferred"`, and `executeRouteSplit` returns the
-   * stored receipt without any claim/POST in that state — so moving the
-   * terminal check after the split would still pass it.
-   *
-   * This fixture instead leaves the split UNRESOLVED (`pending_retry`, the
-   * retry worker's own lane — razorpay.service.ts:1117) and links the branch
-   * to a Razorpay account, so a production path that splits first really
-   * claims + POSTs the payout (`trf_mock_*`, status `transferred`) for an
-   * order the customer's money must NOT be split on. There is no passing
-   * alternative here: every assertion below fails loudly with an explicit
-   * ordering message if `executeRouteSplit` runs first or the terminal guard
-   * is skipped.
+   * The fixture keeps the legacy Route split UNRESOLVED (`pending_retry`) and
+   * links the branch to a Razorpay account, so the assertions below also pin
+   * that nothing on the retired payout lane is touched on this path.
    */
   it.each([
     ["CANCELLED", "capture_on_cancelled_order", "Cancelled"],
     ["REFUNDED", "capture_on_refunded_order", "Refunded"],
   ] as const)(
-    "R29 ordering: %s + captured payment + UNRESOLVED split parks BEFORE executeRouteSplit (split never runs)",
+    "R29 terminal capture: %s + captured payment + UNRESOLVED legacy split is parked and refused",
     async (code, parkReason, label) => {
       const orderId = `order_r29_${code.toLowerCase()}`;
       const paymentId = `pay_r29_${code.toLowerCase()}`;
@@ -533,8 +521,7 @@ describe("payment confirmation concurrency (verify path)", () => {
         // (razorpay.service.ts:628-678; production additionally binds the live
         // captured amount in :770-779) before the terminal read.
         paymentStatus: "pending",
-        // UNRESOLVED split: not `transferred`, so executeRouteSplit has no
-        // short-circuit and would really claim + POST if it ran first.
+        // Legacy unresolved split: the retired payout lane must stay untouched.
         routeTransferStatus: "pending_retry",
         routeTransferError: "Route transfer failed",
         routeTransferRetryCount: 0,
@@ -544,9 +531,8 @@ describe("payment confirmation concurrency (verify path)", () => {
         },
         status: { code, label, kind: code === "CANCELLED" ? "cancelled" : "completed", terminal: true },
       });
-      // Linked payout account: without it a split-first ordering would only
-      // FLAG the order; with it the mock gateway accepts and the payout really
-      // lands (`transferred`) — the money-risky outcome this test forbids.
+      // Linked payout account: a live split could have acted on this order, so
+      // the fixture proves the terminal refusal leaves the lane alone.
       control.seed("branches/branch_test_1", { razorpayAccountId: "acc_test_1" });
 
       const outcome: any = await verifyPayment(validParams(orderId, paymentId)).then(
@@ -555,10 +541,8 @@ describe("payment confirmation concurrency (verify path)", () => {
       );
 
       const ORDERING_DEFECT =
-        `R29 ORDERING DEFECT: executeRouteSplit ran (or was reached) for a ${code} order whose ` +
-        `split is unresolved — terminal captured-payment detection must complete BEFORE ` +
-        `executeRouteSplit (razorpay.service.ts:788-826 precedes :832). No split execution is ` +
-        `acceptable on this path; park and refuse instead.`;
+        `R29 TERMINAL-CAPTURE DEFECT: a ${code} order with an unresolved legacy split ` +
+        `must be parked and refused, with nothing on the payout lane touched.`;
 
       // The park document and the 409 refusal prove the terminal guard RAN —
       // both exist only inside that block (:794-826); a guard dropped in
@@ -566,17 +550,14 @@ describe("payment confirmation concurrency (verify path)", () => {
       // would produce no park and no statusCode at all.
       const park = docs.get(`unmatched_payments/ump_term_${paymentId}`);
       expect(park, `R29 ORDERING DEFECT: the ${code} capture was not parked by the pre-split terminal guard`).toBeDefined();
-      // 409 ORDER_TERMINAL is thrown ONLY by that pre-split block; the split
-      // assertions below are what pin WHERE the block ran.
+      // 409 ORDER_TERMINAL is thrown ONLY by the terminal block.
       expect(outcome?.code, `R29 ORDERING DEFECT: expected a structured ORDER_TERMINAL refusal for ${orderId}`).toBe("ORDER_TERMINAL");
       expect(
         outcome?.statusCode,
-        "R29 ORDERING DEFECT: 409 comes only from the pre-split terminal throw — a non-409 result means the terminal guard was skipped in favour of a later, non-throwing path"
+        "R29 ORDERING DEFECT: 409 comes only from the terminal throw — a non-409 result means the terminal guard was skipped in favour of a later, non-throwing path"
       ).toBe(409);
 
-      // THE money assertion — this is what pins the ORDERING: nothing about
-      // the split may have moved, because executeRouteSplit has no
-      // short-circuit for an unresolved (`pending_retry`) split.
+      // THE money assertion: nothing on the retired payout lane may have moved.
       const order = docs.get(`orders/${orderId}`)!.data;
       expect(order.routeTransferStatus, ORDERING_DEFECT).toBe("pending_retry");
       expect(order.routeTransferClaimedAt, ORDERING_DEFECT).toBeUndefined();

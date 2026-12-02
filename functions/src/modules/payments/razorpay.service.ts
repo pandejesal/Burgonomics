@@ -129,8 +129,8 @@ function readRecordedPaymentField(
  * Deterministically parks a second distinct captured payment into
  * `payment_discrepancies/dis_<order>_<payment>` with reason SECOND_CAPTURE_MISMATCH,
  * captures an error snapshot, and throws structured 409 SECOND_CAPTURE_MISMATCH.
- * Shared across the pre-read guard, executeRouteSplit claim backstop, and
- * finishVerifiedPayment transactional backstop.
+ * Shared across the pre-read guard and the `finishVerifiedPayment`
+ * transactional backstop.
  */
 async function parkSecondCaptureMismatch(params: {
   orderId: string;
@@ -2074,11 +2074,10 @@ export async function verifyPayment(
   // silently absorbing payer B's money into payer A's confirmed order.
   //
   // Bind BOTH recorded gateway/payment ids from the FRESH read above and
-  // refuse BEFORE `executeRouteSplit`: a mismatch must never move money
-  // (no claim, no `payments.transfer` POST), mint an OTP, heal a hash, write
-  // a confirmation audit, debit Grill-Coins, or push a KOT. The FIRST
-  // captured payment stays authoritative — this block only ever reads the
-  // recorded ids; nothing here rewrites them. A retried refusal converges on
+  // refuse before any confirmation write: a mismatch must never mint an OTP,
+  // heal a hash, write a confirmation audit, debit Grill-Coins, or push a KOT.
+  // The FIRST captured payment stays authoritative — this block only ever reads
+  // the recorded ids; nothing here rewrites them. A retried refusal converges on
   // ONE deterministic `payment_discrepancies/dis_<order>_<payment>` doc.
   //
   // "Proven captured": live mode only reaches this point when the gateway
@@ -2274,41 +2273,6 @@ export async function verifyPayment(
   return { ok: true as const, ...finished, order: orderSummary };
 }
 
-/** Stale-lease TTL for the Route split claim (shared with the retry worker). */
-const TRANSFER_CLAIM_TTL_MS = 10 * 60 * 1000;
-
-export type RouteSplitOutcome =
-  | { state: "transferred"; transfer: any }
-  | { state: "busy" }
-  | { state: "flagged"; error: string }
-  | { state: "not_required" }
-  | { state: "no_split" }
-  | {
-      state: "conflict";
-      recordedPaymentId?: string | null;
-      recordedRazorpayOrderId?: string | null;
-      orderStatus?: string | null;
-    };
-
-/**
- * Executes the Razorpay Route payout split for ONE captured payment.
- *
- * Shared by both money-truth channels — the client `verifyPayment` shim and
- * the authoritative `payment.captured` webhook (RZ2 in
- * references/razorpay_payments.md) — so the non-idempotent
- * `payments.transfer` POST can never fire twice for one order:
- *  - an order already marked `transferred` returns the stored receipt and
- *    never re-POSTs (even when that receipt itself is missing);
- *  - a claim-then-work Firestore transaction serializes concurrent callers
- *    (winner POSTs, losers get `busy`), with a stale-lease takeover so a
- *    crash between claim and POST cannot park the payout forever — the
- *    scheduled worker also sweeps expired `transferring` leases;
- *  - a missing branch/linked account is FLAGGED for manual settlement
- *    (`routeTransferNeedsManualSettlement`) and never fails the paid order;
- *  - a transient gateway failure lands in `pending_retry` with the claim
- *    lease released, so the retry worker can claim it on the next tick
- *    instead of idling out the lease.
- */
 /**
  * RECOVERY-ONLY confirmation (scheduled capture-gate sweep).
  *
@@ -2404,18 +2368,6 @@ export async function completeRecoveredCapture(args: {
     );
     return false;
   }
-}
-
-export async function executeRouteSplit(args: {
-  orderRef: any;
-  orderId: string;
-  orderData: any;
-  razorpayPaymentId: string;
-  razorpayOrderId?: string;
-  capturedAmountPaise?: number;
-}): Promise<RouteSplitOutcome> {
-  // Retired compatibility entrypoint: no claims, holds, or provider calls.
-  return { state: "not_required" };
 }
 
 /**
@@ -3942,8 +3894,7 @@ export async function autoRefund(
       // PROVEN REJECTION: the gateway answered with a definite 4xx (or the
       // request provably never left), so no money moved. Release the claim
       // lease so a later legitimate refund is not wedged behind
-      // REFUND_IN_PROGRESS for the full TTL (same pattern as
-      // executeRouteSplit). Restore the pre-claim status so a
+      // REFUND_IN_PROGRESS for the full TTL. Restore the pre-claim status so a
       // "partially_refunded" order keeps its history. If the release write
       // fails, the original 502 still wins.
       try {
