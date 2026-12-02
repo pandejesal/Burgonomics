@@ -171,6 +171,9 @@ describe("Porter Logistics Service", () => {
       expect(quote.vehicleType).toContain("2-Wheeler");
       expect(quote.validForSeconds).toBe(600);
       expect(quote.expiresAt).toBeGreaterThan(Date.now());
+      // Full GPS → the standard rate card, never a fallback/estimate source.
+      expect(quote.source).toBe("porter_standard_rate_card");
+      expect(quote).not.toHaveProperty("isEstimate");
     });
 
     it("applies base minimum fare of ₹40 for short trips under 2km", async () => {
@@ -204,6 +207,68 @@ describe("Porter Logistics Service", () => {
         config.porter.enabled = previousEnabled;
         globalThis.fetch = previousFetch;
       }
+    });
+
+    // REGRESSION (audit: porter.service.ts, invented Ahmedabad hop): a missing
+    // pin used to be silently replaced with a fixed coordinate pair and the
+    // resulting fare returned in the SAME shape as a real quote. Any caller not
+    // reading the soft `isEstimate` flag then charged for a trip nobody asked
+    // for. A quote now needs BOTH ends of the trip or it is a typed 400.
+    it("refuses to price a quote with no GPS instead of inventing a hop", async () => {
+      await expect(getDeliveryQuote({})).rejects.toMatchObject({
+        statusCode: 400,
+        code: "PORTER_QUOTE_GPS_MISSING",
+        missing: ["pickupLat/pickupLng", "dropLat/dropLng"],
+      });
+    });
+
+    it("refuses when only the drop pin is missing and names that end", async () => {
+      await expect(
+        getDeliveryQuote({ pickupLat: 23.0131, pickupLng: 72.5085 })
+      ).rejects.toMatchObject({
+        statusCode: 400,
+        code: "PORTER_QUOTE_GPS_MISSING",
+        missing: ["dropLat/dropLng"],
+      });
+    });
+
+    it("refuses when only the pickup pin is missing and names that end", async () => {
+      await expect(
+        getDeliveryQuote({ dropLat: 23.0338, dropLng: 72.5262 })
+      ).rejects.toMatchObject({
+        statusCode: 400,
+        code: "PORTER_QUOTE_GPS_MISSING",
+        missing: ["pickupLat/pickupLng"],
+      });
+    });
+
+    it("refuses null-island (0,0) pins instead of pricing the Gulf of Guinea", async () => {
+      await expect(
+        getDeliveryQuote({
+          pickupLat: 0,
+          pickupLng: 0,
+          dropLat: 23.0338,
+          dropLng: 72.5262,
+        })
+      ).rejects.toMatchObject({
+        statusCode: 400,
+        code: "PORTER_QUOTE_GPS_MISSING",
+        missing: ["pickupLat/pickupLng"],
+      });
+    });
+
+    it("never hands the dispatch fan-out a priceable quote built from a missing pin", async () => {
+      // The fan-out feeds POST /checkout/fees and the persisted delivery fee
+      // quote: an "ok" outcome here becomes a chargeable fare. A missing drop
+      // pin must surface as a provider error, never as a priceable quote.
+      const { porterAdapter } = await import("../src/modules/dispatch/providers/porter.adapter");
+      const { ProviderDispatchError } = await import("../src/modules/dispatch/types");
+      await expect(
+        porterAdapter.quote({
+          pickup: { lat: 23.0131, lng: 72.5085 },
+          drop: {},
+        } as any)
+      ).rejects.toBeInstanceOf(ProviderDispatchError);
     });
   });
 
@@ -243,6 +308,19 @@ describe("Porter Logistics Service", () => {
       config.porter.apiKey = prevApiKey;
       config.porter.customerId = prevCustomerId;
       globalThis.fetch = originalFetch;
+    });
+
+    it("refuses a coordinate-less quote before any provider request", async () => {
+      const fetchSpy = vi.fn(async (_url: any, _init: any) =>
+        okJson({ fare: 57.5, distance: 5 })
+      );
+      globalThis.fetch = fetchSpy as any;
+      await expect(getDeliveryQuote({})).rejects.toMatchObject({
+        statusCode: 400,
+        code: "PORTER_QUOTE_GPS_MISSING",
+      });
+      // No invented coordinates ever leave the process.
+      expect(fetchSpy).not.toHaveBeenCalled();
     });
 
     it("fails closed instead of inventing a live fare when the provider omits it", async () => {
