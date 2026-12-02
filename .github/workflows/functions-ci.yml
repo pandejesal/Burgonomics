@@ -122,3 +122,40 @@ jobs:
       - name: Rules suites (all emulator lanes)
         run: npm run test:firestore-rules:all
         working-directory: functions
+
+  # Canonical root `firestore.rules` plus the two byte-identical mirrors in the
+  # app repositories drift silently: the mirrors are gitignored here, the partner
+  # repository has no rules CI of its own, and a stale customer mirror was once
+  # caught only by a hash test inside the customer repository. Nothing compared
+  # the three copies - this job does, and fails naming the stale copy.
+  #
+  # Both app repositories are public, so raw.githubusercontent.com needs no
+  # credential here. GITHUB_TOKEN is scoped to THIS repository and cannot read
+  # another one; if either app repository is ever made private, a PAT with
+  # contents:read on both must be exposed to this job as the RULES_SYNC_TOKEN
+  # environment variable (the script sends it as a bearer token). Without it the
+  # job fails loudly on the HTTP 404 - there is no silent skip in CI.
+  firestore-rules-drift:
+    name: Firestore rules drift (canonical + customer + partner)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      # Hermetic first: the comparator must be proven before the network call.
+      - name: Unit tests for the drift comparator (no network)
+        run: node --test scripts/firestore-rules-drift.test.mjs
+
+      # FIRESTORE_RULES_REF is a repository variable, so a release branch can be
+      # compared against the matching branch in both app repositories; unset (or
+      # empty) means `main`.
+      - name: Compare firestore.rules across the three repositories
+        run: node scripts/firestore-rules-drift.mjs
+        env:
+          RULES_REF: ${{ vars.FIRESTORE_RULES_REF }}
