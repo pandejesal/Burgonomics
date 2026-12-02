@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import * as admin from "firebase-admin";
 import { db } from "../../core/firebase";
+import { getAllInTx } from "../../core/utils/firestoreBatchReads";
 
 /**
  * A2 #4 (preprod audit cycle 11) — the order's human-readable code.
@@ -86,11 +87,16 @@ export async function planShortCodeReservation(
   const branchId = typeof meta.branchId === "string" && meta.branchId ? meta.branchId : null;
 
   // All reads first: this is the transaction's last read-only step by contract.
+  // ONE batched read for the whole candidate list: a per-candidate `tx.get()`
+  // loop paid a full round trip per candidate (up to SHORT_CODE_MAX_CANDIDATES)
+  // inside the order-create transaction, on the hottest write path there is.
+  // `getAllInTx` keeps the read/result order, so the collision walk below is
+  // unchanged, and it degrades to the per-ref reads when the datastore shim
+  // (unit tests) exposes only `get`.
   const refs = candidates.map((code) =>
     db.collection(SHORT_CODE_COLLECTION).doc(reservationId(code))
   );
-  const snaps: any[] = [];
-  for (const ref of refs) snaps.push(await tx.get(ref));
+  const snaps = await getAllInTx(tx, refs);
 
   for (let i = 0; i < candidates.length; i += 1) {
     const snap = snaps[i];

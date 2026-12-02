@@ -1685,8 +1685,16 @@ export async function createPaymentOrder(params: CreateOrderParams) {
   }
 
   let razorpayOrderId: string;
-  await assertOutletOpenForOnlineOrders({storeId:docStoreId,branchId});
 
+  // F2 is satisfied by the single gate above (storefront + branch), which ran
+  // before the intent lookup and before any mint. This spot used to repeat that
+  // exact call — same two documents, result discarded — for a few microseconds
+  // of extra freshness on a FRESH checkout. It does not buy that anywhere it
+  // matters: a reused intent can be hours old, and `checkReturn` re-gates the
+  // outlet immediately before handing one back (see its first statement), so
+  // the retry path keeps its freshness check. What the duplicate did cost was
+  // two extra Firestore reads (stores/{storeId} and branches/{branchId}) on
+  // every fresh checkout, i.e. on the hottest money path there is.
   if (config.mock.paymentGateway) {
     // Unique per mint: a millisecond-only id collided for two checkouts starting
     // in the same tick, which made them share one gateway order (and therefore
