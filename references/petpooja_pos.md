@@ -60,28 +60,57 @@ Each branch stores credentials under `branches/{branchId}.petpooja`:
 
 ## 5. Callback Trust Boundary and Remaining Exposure
 
-The documented order callback does not provide an inbound HMAC contract. The
-compatibility allowance in `functions/src/core/middleware.ts` applies only to
-`/petpooja/webhook`; payload shape is not authentication. Stock and menu endpoints
-must not inherit this allowance.
+**Contract (vendor-confirmed, supersedes the old "no inbound credential"
+allowance):** Petpooja sends `Authorization: Bearer <token>` on every callback
+it POSTs to us, **one token for all outlets**. Our server compares it
+timing-safely (`timingSafeEqual`) against `PETPOOJA_WEBHOOK_SECRET`
+(`functions/src/config/env.ts` → `config.petpooja.webhookSecret`) in
+`verifyPetpoojaAuth` (`functions/src/core/middleware.ts`). That gate protects
+`/petpooja/webhook`, `/petpooja/stockWebhook` and `/petpooja/menu-sync`.
 
-An uncredentialed callback must resolve its `restID` to a linked branch and match
-the order's current branch. It must not set the POS acceptance markers that stop
-outbound retries, enqueue a refund, or rewind a terminal order. Scope, replay,
-terminal and refund decisions must use the same fresh transactional snapshot.
-The regression owner is `functions/tests/petpooja.status-callback-race.stress.test.ts`.
+- Missing, malformed, wrong-scheme (anything but `Bearer`) or non-matching
+  credentials are answered **HTTP 401 before the route handler runs**: no order,
+  KOT, stock or store write, and no review-queue row, is produced.
+- An unset/empty `PETPOOJA_WEBHOOK_SECRET` fails closed — every callback is
+  401'd. There is no mock bypass and no fallback to `PETPOOJA_APP_KEY`,
+  `content_key`, `x-petpooja-token`, `body.app_key`, the outbound
+  `access_token`/`app_secret`, or an HMAC signature. Petpooja does not sign
+  callbacks, so no HMAC contract is assumed (and none is invented).
+- Staging and production use the same variable name with their own value.
 
-Remaining exposure: a caller who knows a linked restaurant ID and an internal
-order ID may still forge a permitted non-terminal kitchen status or create a
-review row. These identifiers are not secrets and do not prove origin. Keeping
-money-moving effects blocked does not eliminate status spoofing or review-queue
-noise; operators must not treat an uncredentialed review row as provider proof.
+**Exception, unchanged and by design:** Get Store Status — the documented bare
+`{"restID"}` body with no status key and no order reference — stays
+credential-less. It is read-only: the handler answers from stored state and
+writes no canonical document (only a non-canonical evidence row in
+`petpooja_store_status_events` for operator visibility), and it reports
+open/closed, which `stores/*` already exposes publicly. Any body carrying a
+status key or an order reference is an order event and must present the token.
 
-Before live rollout, the integrations and infrastructure owners must resolve
-provider authentication with Petpooja: an agreed signed callback contract or a
-verified source restriction appropriate to the provider. This limitation is
-recorded for that decision, not as approval to weaken authentication on other
-routes. The stress sweep changes no deployed credentials or infrastructure.
+**Replay protection.** Petpooja sends **no event ids**. Every admitted callback
+is logged with its receipt timestamp (auth line + `pos_webhook_audits` row), and
+exact duplicates are suppressed for **15 minutes**: the dedupe key is
+`restID + order reference + normalized intent + hash of the whole payload`, and
+the key/applied-at marker is written by the same transaction that applies the
+callback. A repeat inside the window re-runs no side effect (no second refund
+request, no second status write); a repeat outside it re-applies idempotently
+(the status-rank and terminal guards keep it safe). Callbacks that differ in any
+field are distinct and are never dropped.
+
+Remaining exposure, deliberately: the Get Store Status read itself, and any
+holder of the single shared bearer token — one token for every outlet, so a
+leaked token is a fleet-wide credential rotation event, not a per-outlet one.
+Per-outlet tokens or a signed-callback contract would need a new vendor
+commitment; neither is claimed here.
+
+The regression owner is
+`functions/tests/petpooja.webhook-bearer-auth.test.ts` (with the handler-side
+defence-in-depth matrix in `petpooja.webhook-auth-default-deny.test.ts` and the
+transactional race sweep in `petpooja.status-callback-race.stress.test.ts`).
+
+Before live rollout, the integrations owner must confirm the provisioned token
+matches `PETPOOJA_WEBHOOK_SECRET` per environment and that the vendor is
+actually sending the header; if the vendor ever stops sending it, callbacks will
+401 and be retried by them, not silently applied.
 
 ## 6. Current vendor-document interpretation — 2026-10-28
 
@@ -107,9 +136,9 @@ routes. The stress sweep changes no deployed credentials or infrastructure.
   and paise-conservation tests. Full details are in the Save Order reference §21.
 - Sandbox Guide p.2 supports optional Client Authorization and Headers
   Configuration. No standard inbound HMAC algorithm is specified by these docs.
-  §5's remaining spoofing exposure is real; confirm/enforce the provisioned trust
-  mechanism rather than treating an undocumented signature as permission for
-  unauthenticated production callbacks.
+  §5's spoofing exposure was the open question at the time; it is now closed by
+  the vendor-confirmed static bearer-token contract recorded in §5 (added
+  2026-12), which no HMAC assumption was needed for.
 - The PDF and public Apiary Save Order hosts conflict. Confirm the host provisioned
   for this sandbox instead of changing endpoints or sending exploratory orders.
   No sandbox submission, deployment or production approval is authorized here.

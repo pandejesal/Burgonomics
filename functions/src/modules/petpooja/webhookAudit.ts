@@ -68,10 +68,13 @@ export function extractPetpoojaWebhookRestId(payload: unknown): string | null {
  * Firestore `pos_webhook_audits` (server SDK — clients cannot write here).
  *
  * Scope decisions:
- * - Audits cover AUTHENTICATED invocations only. Rejected requests never
- *   reach this function (verifyPetpoojaAuth logs a structured console line
- *   instead), so an unauthenticated caller cannot amplify into Firestore
- *   writes.
+ * - Audits cover ADMITTED invocations only. A request that fails
+ *   `verifyPetpoojaAuth` is answered 401 there and never reaches this function,
+ *   so an unauthenticated caller cannot amplify into Firestore writes.
+ * - Every admitted callback is recorded with `receivedAt`, including a duplicate
+ *   the handler later suppresses inside its 15-minute replay window; the replay
+ *   decision is logged by the handler and marked on the order document
+ *   (`petpoojaLastReplayKey` / `petpoojaReplayAppliedAtMs`).
  * - PII boundary: rest/order/item ids and handler messages only — never
  *   phone numbers, addresses, or raw payload bodies.
  * - Best-effort: an audit write must never turn a valid webhook into a 5xx

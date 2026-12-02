@@ -421,9 +421,10 @@ describe("handlePetpoojaWebhook — POS-assigned order id (only when proven)", (
     expect(parked.callbackOrderId).toBe("PP-9999");
   });
 
-  // ---- Untrusted (shape-admitted, no credential) callers ----
-  // The middleware admits the vendor's credential-less callback by shape. These
-  // bound what such a call may do.
+  // ---- Untrusted (no verified credential) callers ----
+  // The middleware now 401s every order callback that arrives without the
+  // static bearer token, so these exercise the handler's own default-deny
+  // (second line of defence: a wiring bug or a direct call must not write).
 
   it("refuses an untrusted bare POS id — no restID means no outlet scoping", async () => {
     savedDocs["branches/branch_t1"] = { petpoojaStoreId: "31z58ciw0h" };

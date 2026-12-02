@@ -6,8 +6,9 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
  * r1 matched the vendor's bodies but left four real-life gaps:
  *
  *   1. Get Store Status — the documented request is a bare `{"restID"}`, which
- *      the credential-less SHAPE allowance never admitted, so a real Petpooja
- *      call 401'd before reaching the handler.
+ *      the older shape allowance never admitted, so a real Petpooja call 401'd
+ *      before reaching the handler. It is now the ONE credential-less exception
+ *      in the bearer-token gate (read-only, order route only).
  *   2. Update Store Status — it wrote `branches.acceptingOrdersStatus`, which NO
  *      ordering path reads. The live customer gate is `stores/{id}.isOpen`, so a
  *      POS "closed" left customers able to order.
@@ -189,16 +190,17 @@ afterEach(() => {
 });
 
 // ---------------------------------------------------------------------------
-// 1. Get Store Status is reachable WITHOUT a credential (documented bare body)
+// 1. Get Store Status is reachable WITHOUT a credential (documented bare body);
+//    every order callback must present the static Bearer token.
 // ---------------------------------------------------------------------------
 describe("1 — credential-less Get Store Status admission", () => {
-  async function verify(path: string, body: any) {
-    process.env.PETPOOJA_APP_KEY = "unit_pp_app_key";
+  async function verify(path: string, body: any, headers: Record<string, any> = {}) {
+    process.env.PETPOOJA_WEBHOOK_SECRET = "unit_pp_webhook_token";
     vi.resetModules();
     const mod = await import("../src/core/middleware");
     const res: any = { status: vi.fn(() => ({ json: vi.fn() })) };
     const next = vi.fn();
-    mod.verifyPetpoojaAuth({ path, headers: {}, body } as any, res, next);
+    mod.verifyPetpoojaAuth({ path, headers, body } as any, res, next);
     return { res, next };
   }
 
@@ -224,13 +226,22 @@ describe("1 — credential-less Get Store Status admission", () => {
     }
   });
 
-  it("treats an order callback as an order event, never a store read", async () => {
-    const { next } = await verify("/petpooja/webhook", {
+  it("admits an order callback ONLY with the bearer token (never by shape)", async () => {
+    const denied = await verify("/petpooja/webhook", {
       restID: REST,
       orderID: "A-1",
       status: "1",
     });
-    expect(next).toHaveBeenCalledTimes(1);
+    expect(denied.res.status).toHaveBeenCalledWith(401);
+    expect(denied.next).not.toHaveBeenCalled();
+
+    const admitted = await verify(
+      "/petpooja/webhook",
+      { restID: REST, orderID: "A-1", status: "1" },
+      { authorization: "Bearer unit_pp_webhook_token" }
+    );
+    expect(admitted.next).toHaveBeenCalledTimes(1);
+    expect(admitted.res.status).not.toHaveBeenCalled();
   });
 });
 
