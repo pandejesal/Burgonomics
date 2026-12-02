@@ -2,23 +2,19 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import * as crypto from "crypto";
 
 /**
- * T3.3 — refund state machine vs Route transfer split claim race (Phase 3
+ * T3.3 — refund state machine vs an in-flight Route transfer lease (Phase 3
  * MONEY).
  *
- * Question under proof: can the two INDEPENDENT claim leases on one order
- * (the refund claim: `refundStatus:"refunding"` + `refundActiveClaim`, and the
- * transfer claim: `routeTransferStatus:"transferring"` +
- * `routeTransferClaimedAt`) both hold side effects in flight at once? The
- * transfer terminal check only reads refunded/cancelled statuses, and the
- * refund claim only consults its OWN lease — so each side could start while
- * the other is in flight: a `reverse_all` refund POST against a payout that
- * is simultaneously on the wire, or a payout POST while a reversal is already
- * reversing splits. Both POSTs are provider calls made OUTSIDE any Firestore
- * transaction; what must serialize is the CLAIM inside the transactions.
+ * The per-order Route payout rail is retired, but orders written before the
+ * cutover can still carry `routeTransferStatus:"transferring"` +
+ * `routeTransferClaimedAt` (a lease a crashed worker never released). The
+ * refund path must yield to a LIVE such lease and may take over a STALE one,
+ * so a `reverse_all` refund POST can never race a payout that is still on the
+ * wire. The payout claim itself no longer exists.
  *
  * Rig: mock gateway BRANCH boundary only (claim logic is mode-independent);
  * the provider client is a stub, no network anywhere. Ignoring-mode checks
- * are pinned for fresh claims (race refused) and stale claims (recovery
+ * are pinned for fresh leases (race refused) and stale leases (recovery
  * takeover proceeds), plus the designed already-transferred+refund path.
  *
  * HONESTY LIMIT: in-process model — proves the claim guards, not provider
@@ -154,7 +150,7 @@ vi.mock("firebase-admin", () => {
   };
 });
 
-import { executeRouteSplit, autoRefund } from "../src/modules/payments/razorpay.service";
+import { autoRefund } from "../src/modules/payments/razorpay.service";
 import { config } from "../src/config/env";
 
 /** Priced CONFIRMED order whose payout SPILT nothing yet: both claim lanes dormant. */
@@ -175,18 +171,6 @@ const splitOrder = (extra: Record<string, any> = {}) => ({
   ...extra,
 });
 
-const freshRefundClaim = (now: number) => ({
-  refundStatus: "refunding",
-  refundActiveClaim: {
-    requestId: "req_t33_race_refund_1",
-    claimedAt: now,
-    paymentId: "pay_t33_P",
-    requestedPaise: 25000,
-    gatewayKey: "gateway_key_t33",
-    reason: "support",
-  },
-});
-
 const freshTransferClaim = (now: number) => ({
   routeTransferStatus: "transferring",
   routeTransferClaimedAt: now,
@@ -194,7 +178,7 @@ const freshTransferClaim = (now: number) => ({
 
 // Mock gateway mode keeps every provider behind the stub seam; the CLAIM
 // guards under test run identically in live mode (same transactions).
-describe("T3.3 — refund claim vs Route-split transfer claim serialization", () => {
+describe("T3.3 — refund claim vs an in-flight Route transfer lease", () => {
   let prevPg: boolean;
   let prevPp: boolean;
 
@@ -215,31 +199,6 @@ describe("T3.3 — refund claim vs Route-split transfer claim serialization", ()
     vi.unstubAllGlobals();
   });
 
-  it("REFUND claim in flight (fresh lease): the Route split must NOT claim (no concurrent reversal race)", async () => {
-    const now = Date.now();
-    control.seed("orders/order_t33_race", {
-      ...splitOrder({ routeTransferStatus: "pending_retry", routeTransferRetryCount: 0 }),
-      ...freshRefundClaim(now),
-    });
-    // Linked branch so the split would otherwise proceed to a real POST.
-    control.seed("branches/branch_t33", { monthlyFee: "0", razorpayAccountId: "acc_t33_branch" });
-
-    const outcome = await executeRouteSplit({
-      orderRef: mockDb.collection("orders").doc("order_t33_race") as any,
-      orderId: "order_t33_race",
-      orderData: docs.get("orders/order_t33_race")!.data,
-      razorpayPaymentId: "pay_t33_P",
-      capturedAmountPaise: 25000,
-    });
-
-    // THE GUARD: a live refund claim means reversal may already be on the
-    // wire — the payout claim must yield (busy), never claim + POST.
-    expect(outcome.state).toBe("not_required");
-    // No transfer receipt may have been written by the racing claimer.
-    const order = docs.get("orders/order_t33_race")!.data;
-    expect(order.routeTransferStatus).not.toBe("transferred");
-  });
-
   it("TRANSFER claim in flight (fresh lease): the refund must NOT claim (no concurrent payout race)", async () => {
     const now = Date.now();
     control.seed("orders/order_t33_race", splitOrder(freshTransferClaim(now)));
@@ -250,45 +209,13 @@ describe("T3.3 — refund claim vs Route-split transfer claim serialization", ()
     ).rejects.toMatchObject({
       statusCode: 409,
       // F7a names this refusal REFUND_WAIT_TRANSFER (the transfer lease is
-      // live); it is the same guard the Route-split claim enforces.
+      // live); it is the guard that protects a legacy in-flight payout.
       code: "REFUND_WAIT_TRANSFER",
     });
     // And the refund state must not have been flipped by the racing claim.
     const order = docs.get("orders/order_t33_race")!.data;
     expect(order.refundStatus).not.toBe("refund-post-gateway-written");
     expect(order.refundStatus).not.toBe("refunded");
-  });
-
-  it("STALE refund lease (>TTL, crashed worker): the Route split takeover proceeds (recovery, not a race)", async () => {
-    const stale = Date.now() - 11 * 60_000; // beyond the shared 10-min TTL
-    control.seed("orders/order_t33_stale_ref", {
-      id: "order_t33_stale_ref",
-      branchId: "branch_t33",
-      orderType: "delivery",
-      customerId: "cust_t33",
-      pricing: { grandTotal: 250, split: { branchTransferPaise: 9000, brandRoyaltyPaise: 1000 } },
-      paymentStatus: "completed",
-      status: { code: "CONFIRMED", label: "Order confirmed", kind: "upcoming", terminal: false },
-      payment: { status: "completed", razorpayPaymentId: "pay_t33_S", capturedAmountPaise: 25000 },
-      ...freshRefundClaim(stale),
-    });
-    control.seed("branches/branch_t33", { monthlyFee: "0", razorpayAccountId: "acc_t33_branch" });
-
-    const outcome = await executeRouteSplit({
-      orderRef: mockDb.collection("orders").doc("order_t33_stale_ref") as any,
-      orderId: "order_t33_stale_ref",
-      orderData: docs.get("orders/order_t33_stale_ref")!.data,
-      razorpayPaymentId: "pay_t33_S",
-      capturedAmountPaise: 25000,
-    });
-    // Recovery is allowed to proceed — the dead claim cannot hold money host-
-    // age. F5 still refuses to PAY OUT while the order carries a refund status
-    // (regardless of the claim's age): the takeover is definite (a parked
-    // manual-settlement state), never a wedge, and never a transfer POST.
-    expect(outcome.state).toBe("not_required");
-    const parked = docs.get("orders/order_t33_stale_ref")!.data;
-    expect(parked.routeTransferNeedsManualSettlement).toBe(undefined);
-    expect(parked["payment.routeTransfer"]).toBeUndefined();
   });
 
   it("STALE transfer lease (>TTL): the refund claim takeover proceeds (recovery, not a race)", async () => {

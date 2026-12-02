@@ -435,24 +435,21 @@ describe("payment confirmation concurrency (webhook path)", () => {
   });
 
   /**
-   * R29 — ORDERING regression (R27 third pass, blocker #2), webhook side.
+   * R29 — TERMINAL CAPTURE regression (R27 third pass, blocker #2), webhook
+   * side.
    *
-   * The webhook's split is nested under `if (confirmWritten)`
-   * (webhookHandler.ts:412-420) and suppression returns `written:false`
-   * (:387-390), so a terminal capture must never reach `executeRouteSplit`.
-   * The existing terminal test (W2 above) seeds no split state at all; this
-   * one keeps the split UNRESOLVED (`pending_retry`, the retry worker's lane)
-   * and links the branch to a Razorpay account, so any reordering that runs
-   * the split first really claims + POSTs the payout for a CANCELLED/REFUNDED
-   * order — and the assertions below fail with an explicit ordering message
-   * when it does. Capture is literal here: the event IS `payment.captured`
-   * for the full server-priced total.
+   * A terminal capture must be suppressed (no confirm write) and must leave
+   * the retired payout lane untouched. The existing terminal test (W2 above)
+   * seeds no split state at all; this one keeps the legacy split UNRESOLVED
+   * (`pending_retry`) and links the branch to a Razorpay account, so any
+   * reordering that touched the payout lane on a CANCELLED/REFUNDED order
+   * fails the assertions below with an explicit message.
    */
   it.each([
     ["CANCELLED", "Cancelled"],
     ["REFUNDED", "Refunded"],
   ] as const)(
-    "R29 ordering: %s + payment.captured + UNRESOLVED split is parked with NO split execution",
+    "R29 terminal capture: %s + payment.captured + UNRESOLVED legacy split is parked with the payout lane untouched",
     async (code, label) => {
       const orderId = `order_r29_wh_${code.toLowerCase()}`;
       control.seed(`orders/${orderId}`, {
@@ -463,15 +460,14 @@ describe("payment confirmation concurrency (webhook path)", () => {
           split: { branchTransferPaise: 9000, brandRoyaltyPaise: 1600, totalAmountPaise: 25000 },
         },
         paymentStatus: "pending",
-        // UNRESOLVED split: executeRouteSplit has no `transferred` shortcut
-        // here and would really claim + POST if it were reached first.
+        // UNRESOLVED legacy split: nothing on the retired payout lane may move.
         routeTransferStatus: "pending_retry",
         routeTransferError: "Route transfer failed",
         routeTransferRetryCount: 0,
         status: { code, label, kind: code === "CANCELLED" ? "cancelled" : "completed", terminal: true },
       });
-      // Linked payout account → a split-first ordering transfers for real
-      // (`transferred` + `trf_mock_*`) instead of merely flagging the order.
+      // Linked payout account → a live split could have acted on this order;
+      // the terminal suppression must leave that lane untouched.
       control.seed("branches/branch_surat_01", { razorpayAccountId: "acc_surat_1" });
     control.seed(`branch_monthly_fees/${branchMonthlyFeeId("branch_surat_01", istMonthKey())}`, monthlyFeeMet("branch_surat_01"));
 
@@ -485,10 +481,8 @@ describe("payment confirmation concurrency (webhook path)", () => {
       expect(call.out().statusCode).toBe(200);
 
       const ORDERING_DEFECT =
-        `R29 ORDERING DEFECT: executeRouteSplit ran (or was reached) for a ${code} order whose ` +
-        `split is unresolved — the terminal/later-state suppression must return written:false ` +
-        `BEFORE any split work (webhookHandler.ts:387-390 precedes the confirmWritten-gated ` +
-        `split at :412-420). No split execution is acceptable on this path.`;
+        `R29 TERMINAL-CAPTURE DEFECT: a ${code} order with an unresolved legacy split ` +
+        `must be suppressed; nothing on the retired payout lane may move.`;
 
       const order = docs.get(`orders/${orderId}`)!.data;
       expect(order.routeTransferStatus, ORDERING_DEFECT).toBe("pending_retry");

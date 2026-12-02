@@ -9,8 +9,8 @@ import * as crypto from "crypto";
  * to `finishVerifiedPayment`, which only checked `alreadyCompleted` and
  * answered `{success:true}` with no discrepancy park, silently absorbing
  * payer B's money into payer A's order. The binding is read FRESH inside the
- * pre-split transaction (never from the earlier order snapshot) and checked
- * BEFORE `executeRouteSplit`, so a refusal can never move money, mint an OTP,
+ * pre-capture transaction (never from the earlier order snapshot) and checked
+ * before any confirmation write, so a refusal can never move money, mint an OTP,
  * write a confirmation audit, debit coins, or push a KOT.
  *
  * B8 (webhook): a legacy order doc with no stored `pricing`/`totals` amount
@@ -272,8 +272,8 @@ const confirmedBy = (paymentId: string, extra: Record<string, any> = {}) => ({
   "payment.status": "completed",
   status: { code: "CONFIRMED", label: "Order confirmed", kind: "upcoming", terminal: false },
   payment: { status: "completed", razorpayPaymentId: paymentId, razorpayOrderId: GATEWAY_ORDER },
-  // UNRESOLVED split on purpose: if the binding guard were skipped,
-  // executeRouteSplit would really claim + POST the payout for pay_B.
+  // UNRESOLVED legacy split on purpose: the retired payout lane must stay
+  // untouched when the binding guard refuses pay_B.
   routeTransferStatus: "pending_retry",
   routeTransferError: "Route transfer failed",
   routeTransferRetryCount: 0,

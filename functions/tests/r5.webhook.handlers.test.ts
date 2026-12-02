@@ -90,8 +90,8 @@ const { mockDb, savedDocs, notifySpy } = vi.hoisted(() => {
         }),
       }),
     }),
-    // Transaction seam used by executeRouteSplit's claim and the
-    // refund.processed per-refund ledger. Thin shim over the same doc mock.
+    // Transaction seam used by the refund.processed per-refund ledger.
+    // Thin shim over the same doc mock.
     runTransaction: vi.fn(async (fn: (tx: any) => Promise<any>) =>
       fn({
         get: (ref: any) => ref.get(),

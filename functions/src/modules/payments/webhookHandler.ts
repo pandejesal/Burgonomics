@@ -1132,9 +1132,9 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
         //   conflict recording (see `couponIntentId` branch above). No second,
         //   best-effort `commitCouponRedemption(orderId)` is added here: that
         //   would re-open the decline/replay hole fr-checkout closed.
-        // - fr-settlement retired per-order Razorpay Route. No `executeRouteSplit`
-        //   call is restored; payout is the month-end statement. Provider capture
-        //   time is stamped in `basePayload` and refunds are handled below.
+        // - fr-settlement retired per-order Razorpay Route entirely; payout is
+        //   the month-end statement. Provider capture time is stamped in
+        //   `basePayload` and refunds are handled below.
         if (confirmWritten) {
           // Confirm-time side effects are owned by the coupon commit above and
           // the settlement writer inside the transaction; no Route call here.

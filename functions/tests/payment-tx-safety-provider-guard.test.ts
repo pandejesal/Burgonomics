@@ -193,7 +193,6 @@ import * as https from "https";
 import { EventEmitter } from "events";
 import {
   autoRefund,
-  executeRouteSplit,
   __setPaymentsFetchForTests,
 } from "../src/modules/payments/razorpay.service";
 import { __setRazorpayClientForTests } from "../src/modules/payments/razorpayClient";
@@ -354,29 +353,6 @@ describe("T3.4 — provider calls never inside a Firestore transaction (runtime 
     expect(monitor.violations).toEqual([]);
     // Sensitive to execution: the split + KOT legs below the tier may call
     // stubs, but the webhook confirm tx itself consumed NO provider seam.
-  });
-
-  it("executeRouteSplit: fetchTransfer/transfer stubs run OUTSIDE the claim transaction", async () => {
-    control.seed("orders/order_t34_b", {
-      ...pricedOrder("order_t34_b"),
-      paymentStatus: "completed",
-      payment: { status: "completed", razorpayPaymentId: "pay_t34_P", capturedAmountPaise: 25000 },
-    });
-    control.seed("branches/branch_t34", { monthlyFee: "0", razorpayAccountId: "acc_t34_branch" });
-    const before = monitor.providerCalls.length;
-    const outcome = await executeRouteSplit({
-      orderRef: mockDb.collection("orders").doc("order_t34_b") as any,
-      orderId: "order_t34_b",
-      orderData: docs.get("orders/order_t34_b")!.data,
-      razorpayPaymentId: "pay_t34_P",
-      capturedAmountPaise: 25000,
-    });
-    expect(outcome.state).toBe("not_required");
-    const splitCalls = monitor.providerCalls.slice(before);
-    expect(splitCalls).toHaveLength(0);
-    expect(splitCalls).toHaveLength(0);
-    // THE GUARD itself: none of those ran while a transaction was on the stack.
-    expect(monitor.violations).toEqual([]);
   });
 
   it("autoRefund LIVE: the refund POST (https.request) runs OUTSIDE both claim and record transactions", async () => {
