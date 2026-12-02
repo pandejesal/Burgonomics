@@ -1195,133 +1195,6 @@ async function resolveLostClaim(args: {
 }
 
 /**
- * P1 basket binding: the request body is NOT the order of record.
- *
- * `createPaymentOrder` used to price the request-body `items`/`branchId`/
- * `orderType` and stamp only `pricing` onto the existing orders/{orderId} doc.
- * The customer paid for THAT basket while the KOT builder
- * (`pushOrderPetpooja` → `order.items`, `order.fulfillmentType || order.orderType`)
- * fulfilled the STORED one — a different basket, at a different branch, for a
- * different fulfillment type, charged to the same customer.
- *
- * The persisted doc is therefore the single source of truth whenever it
- * carries a usable basket:
- *   • items        — priced AS STORED (the exact lines the kitchen will cook);
- *   • branchId     — priced AS STORED (royalty/packaging belong to that branch);
- *   • orderType    — canonicalized from orderType/fulfillmentType/fulfillment;
- * and any request that disagrees is refused BEFORE pricing, before the intent
- * lease, and before any gateway order is minted. `BASKET_MISMATCH` is a
- * non-retryable 409: retrying the same body can never converge.
- *
- * A legacy order doc with no `items` array has no basket to bind, so the
- * historical request-priced behaviour is preserved (nothing else could be
- * priced, and refusing would strand every pre-`items` checkout).
- */
-const STORED_ORDER_TYPE_ALIASES: Record<string, "delivery" | "takeaway" | "dinein"> = {
-  delivery: "delivery",
-  takeaway: "takeaway",
-  pickup: "takeaway",
-  dinein: "dinein",
-  "dine-in": "dinein",
-};
-
-/** Canonical fulfillment literal for a persisted order doc, or null when absent/unknown. */
-function readStoredOrderType(
-  doc: any
-): "delivery" | "takeaway" | "dinein" | null {
-  const candidates = [doc?.orderType, doc?.fulfillmentType, doc?.fulfillment];
-  for (const raw of candidates) {
-    if (typeof raw !== "string") continue;
-    const canonical = STORED_ORDER_TYPE_ALIASES[raw.trim().toLowerCase()];
-    if (canonical) return canonical;
-  }
-  return null;
-}
-
-/**
- * Price-agnostic identity of ONE basket line: product, quantity, and the
- * addon deltas the customer chose. Item *prices* are deliberately excluded —
- * the catalog (not the client) is the price authority, so a stale cart price
- * is repriced rather than treated as a different basket. Addon deltas ARE
- * included: they are client-supplied money the pricing engine trusts, so a
- * (cheap garnish → expensive garnish) swap is a different basket.
- */
-function basketLineKey(item: any): string {
-  const productId = String(item?.productId || item?.id || "").trim();
-  const quantity = Math.floor(Number(item?.quantity) || 0);
-  const addons = [
-    ...(Array.isArray(item?.customizations) ? item.customizations : []).map(
-      (c: any) => `c:${String(c?.id ?? c?.name ?? "")}:${Number(c?.price) || 0}`
-    ),
-    ...(Array.isArray(item?.modifiers) ? item.modifiers : []).map(
-      (m: any) => `m:${String(m?.id ?? m?.name ?? "")}:${Number(m?.priceDelta) || 0}`
-    ),
-  ].sort();
-  return `${productId}|${quantity}|${addons.join(",")}`;
-}
-
-/** Order-independent fingerprint of a basket's line identities. */
-function basketFingerprint(items: any): string {
-  const lines = Array.isArray(items) ? items : [];
-  return lines.map(basketLineKey).sort().join("||");
-}
-
-function basketMismatchError(): Error {
-  const err: any = new Error(
-    "Your cart no longer matches the order on file — nothing was charged. Please review your basket and start a new order."
-  );
-  err.statusCode = 409;
-  err.code = "BASKET_MISMATCH";
-  return err;
-}
-
-/**
- * Binds the payable basket to the persisted order. Throws BASKET_MISMATCH when
- * the request describes a different basket/branch/fulfillment than the one
- * stored on orders/{orderId}; returns the STORED basket to price otherwise.
- */
-function bindBasketToStoredOrder(args: {
-  storedOrder: Record<string, any> | null;
-  requestItems: any[];
-  requestBranchId: string;
-  requestOrderType: "delivery" | "takeaway" | "dinein";
-}): { items: any[]; branchId: string; orderType: "delivery" | "takeaway" | "dinein" } {
-  const { storedOrder, requestItems, requestBranchId, requestOrderType } = args;
-
-  const storedItems =
-    storedOrder && Array.isArray(storedOrder.items) && storedOrder.items.length > 0
-      ? storedOrder.items
-      : null;
-  if (!storedItems) {
-    // No persisted basket to bind (legacy doc): keep request pricing.
-    return { items: requestItems, branchId: requestBranchId, orderType: requestOrderType };
-  }
-
-  if (basketFingerprint(storedItems) !== basketFingerprint(requestItems)) {
-    throw basketMismatchError();
-  }
-
-  const storedBranchId =
-    typeof storedOrder?.branchId === "string" && storedOrder.branchId
-      ? storedOrder.branchId
-      : "";
-  if (storedBranchId && storedBranchId !== requestBranchId) {
-    throw basketMismatchError();
-  }
-
-  const storedOrderType = readStoredOrderType(storedOrder);
-  if (storedOrderType && storedOrderType !== requestOrderType) {
-    throw basketMismatchError();
-  }
-
-  return {
-    items: storedItems,
-    branchId: storedBranchId || requestBranchId,
-    orderType: storedOrderType || requestOrderType,
-  };
-}
-
-/**
  * Creates a Razorpay server order with authoritative price calculation and route notes.
  */
 export async function createPaymentOrder(params: CreateOrderParams) {
@@ -1508,8 +1381,9 @@ export async function createPaymentOrder(params: CreateOrderParams) {
       // of the doc-derived cart it was priced for; an order whose items,
       // coupon or redemption changed (or an intent predating this contract,
       // which has no fingerprint) can never be reused at a stale amount. This
-      // is the same non-retryable refusal polish's basket binding produced,
-      // now keyed on the order document (PAY-13) instead of the request.
+      // is the same non-retryable refusal the old request-body binding
+      // produced, now keyed on the order document (PAY-13) instead of the
+      // request.
       if (reusableIntent.cartFingerprint !== fingerprint) {
         throw paymentIntentCartMismatchError();
       }
