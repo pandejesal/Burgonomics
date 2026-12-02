@@ -48,16 +48,25 @@ service firebase.storage {
         ];
     }
 
-    // Exactly ONE cross-service read (default database, as documented for
-    // firestore.get in Storage rules) and NO existence probe: two exchanges
-    // against the Firestore emulator exceeded the per-case budget. Only
-    // evaluated when the token is privileged, so the total is at most one
-    // document access per evaluation and ZERO for customers. Fail closed: a
-    // missing profile makes the read fail evaluation and the caller is denied,
-    // exactly as for a profile without `active == true`.
+    // Cross-service access to the DEFAULT database, as documented for
+    // firestore.get / firestore.exists in Storage rules. Only evaluated when the
+    // token is privileged, so the total is ZERO document accesses for customers.
+    //
+    // `firestore.exists` is load-bearing, not an optimisation. On a missing
+    // users/{uid} document the runtime yields a null resource, and dereferencing
+    // `.data` on it raises a "Null value error" instead of evaluating to false.
+    // That is an EVALUATION ERROR, so the caller gets a retried/long-polling
+    // failure rather than a clean deny. Guarding with exists() makes a missing
+    // profile a plain `false` and therefore a clean 403 — which is the intent
+    // stated above and the client-visible contract the tests assert.
+    //
+    // Fail closed both ways: no document and a document without
+    // `active == true` are equally denied. The exists() short-circuit means a
+    // missing profile costs one exchange, an active profile two.
     function staffActive() {
-      return firestore.get(/databases/(default)/documents/users/$(request.auth.uid))
-        .data.get('active', false) == true;
+      return firestore.exists(/databases/(default)/documents/users/$(request.auth.uid))
+        && firestore.get(/databases/(default)/documents/users/$(request.auth.uid))
+          .data.get('active', false) == true;
     }
 
     function privilegedAndActive() {

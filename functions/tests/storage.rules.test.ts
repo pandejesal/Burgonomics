@@ -337,6 +337,26 @@ describe("F06 privileged-token activation gate (zero reads for customers)", () =
     })}.`;
   }
 
+  // Cold-start warm-up, no assertion change. The FIRST rules evaluation that
+  // reaches a cross-service `firestore.*` call initialises the Storage rules
+  // runtime's Firestore client, and on a freshly started emulator pair that
+  // initialisation costs ~8-9 s (measured 8752 ms cold vs 61 ms warm on
+  // firebase-tools 15.x + JDK 21). Vitest's default 5 s per-test budget is
+  // smaller than that, so the first privileged case (F06-b) failed as a
+  // TIMEOUT - reported as a hang rather than as the rules verdict - even when
+  // the rule denied correctly. One throwaway privileged request pays the cost
+  // here, under a 60 s hook budget, and it asserts the same fail-closed
+  // contract while it is at it. Neither case below is relaxed: both still run
+  // against a 5 s budget and still assert the clean status codes.
+  beforeAll(async () => {
+    const res = await upload(
+      evidencePath("uid_warmup_crossservice"),
+      roleToken("uid_warmup_crossservice", "developer"),
+      { contentType: "image/png" },
+    );
+    expect(res.status).toBe(403); // no users/{uid} doc -> fail closed
+  }, 60_000);
+
   it("F06-a. a CUSTOMER token uploads with NO users/{uid} document (short-circuit, zero reads)", async () => {
     const path = evidencePath(OWNER, "f06_customer.png");
     const res = await upload(path, roleToken(OWNER, "customer"), { contentType: "image/png" });
