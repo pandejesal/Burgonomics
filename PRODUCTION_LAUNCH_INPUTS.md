@@ -91,6 +91,15 @@ I will not bypass that guard.
 3. **Razorpay live KYC/keys** and webhook secret.
 4. **Petpooja** live credentials + per-outlet `restID` + vendor confirmation
    that `save_order` persists orders and that GCP egress is whitelisted.
+   Static egress ALLOCATED AND VERIFIED 2026-12-02 (send this IP, not the
+   old 137.23.58.8 tunnel): **`34.180.60.7`**
+   (`burgonomics-egress-ip`, asia-south1; connector `burgonomics-conn`
+   10.8.0.0/28 READY; NAT `burgonomics-nat` on router
+   `burgonomics-router`, manual-IP mode, all subnets). Vendor confirmed
+   it covers ALL outlets and ALL inbound API calls from us
+   (save_order, rider_information, update_order_status). Functions deploy
+   config (`firebase.json`) routes ALL_TRAFFIC via the connector, so the
+   IP takes effect on the next production Functions deploy.
 5. **Borzo** production token/customer id/callback secret + written contract;
    **Shadowfax** contract, token, client code, callback secret.
 6. **Apple APNs auth key** (`.p8`, Key ID, Team ID) for iOS push; Apple
