@@ -5,8 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
  * client-understood `code` on the status the rest of the API uses.
  *
  * The drift: the quote catch fell back to `COUPON_QUOTE_FAILED` and the two
- * list surfaces answered 503 with NO code at all, while the customer app only
- * branches on curated codes — `offersService.quote` reads
+ * list surfaces answered 503 with NO code at all, while the customer app only branches on curated codes — `offersService.quote` reads
  * `payload?.reason || payload?.code || "COUPON_REJECTED"` and `PromoInput`
  * passes `CURATED_PROMO_CODES` (which includes `COUPON_USAGE_UNAVAILABLE`)
  * through verbatim. Neither app handles `COUPON_QUOTE_FAILED` (zero hits in
@@ -19,15 +18,24 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
  * Statuses are unchanged: 503 stays 503 for genuine upstream unavailability
  * (the staff-registry `COUPON_UNAVAILABLE` 503, pinned by existing tests, is
  * untouched — it already carries a code).
+ *
+ * Refinement (review follow-up): the retryable canonical code is the fallback
+ * ONLY for retryable signals — a codeless 502/503/504 or no status at all. A
+ * codeless deterministic failure (500, 4xx) falls back to the non-curated
+ * `COUPON_QUOTE_FAILED` so the client is not promised "temporarily
+ * unavailable" for a programming/config bug (and the raw error is logged
+ * server-side). Likewise the list 401 preserves a specific service-attached
+ * code (e.g. SESSION_EXPIRED), defaulting to COUPON_FORBIDDEN.
  */
 
-const { store, failingReads, pricingBehavior } = vi.hoisted(() => {
+const { store, failingReads, pricingBehavior, listCouponsBehavior } = vi.hoisted(() => {
   const store = new Map<string, any>();
   // `collection:<name>` fails a collection `get()`; any other entry fails the
   // doc `get()` at that exact path.
   const failingReads = new Set<string>();
   const pricingBehavior: { error: any } = { error: null };
-  return { store, failingReads, pricingBehavior };
+  const listCouponsBehavior: { error: any } = { error: null };
+  return { store, failingReads, pricingBehavior, listCouponsBehavior };
 });
 
 vi.mock("firebase-admin", () => {
@@ -113,6 +121,19 @@ vi.mock("../src/modules/payments/pricing.engine", () => ({
   }),
 }));
 
+// Lets the list-401 tests throw service-shaped errors past couponActor:
+// the real service is untouched unless the behavior is armed.
+vi.mock("../src/modules/coupons/couponService", async (importOriginal) => {
+  const actual: any = await importOriginal();
+  return {
+    ...actual,
+    listCoupons: async (...args: any[]) => {
+      if (listCouponsBehavior.error) throw listCouponsBehavior.error;
+      return actual.listCoupons(...args);
+    },
+  };
+});
+
 import {
   handleCouponQuote,
   handleListAvailableCoupons,
@@ -148,6 +169,7 @@ beforeEach(() => {
   store.clear();
   failingReads.clear();
   pricingBehavior.error = null;
+  listCouponsBehavior.error = null;
   store.set(`admins/${REGIONAL.uid}`, { role: "regional_manager", branchIds: ["branch_a"] });
 });
 
@@ -171,6 +193,35 @@ describe("coupon error contract — every failure carries a client-understood co
     const { status, body } = read();
     expect(status).toBe(500);
     expect(body.valid).toBe(false);
+    expect(body.code).toBe("COUPON_USAGE_UNAVAILABLE");
+  });
+
+  it("quote: a codeless deterministic 500 is NOT retry copy — COUPON_QUOTE_FAILED", async () => {
+    // A programming/config bug must not be answered as "temporarily
+    // unavailable" (which invites infinite client retries): the non-curated
+    // fallback carries no retry promise, and the raw error is logged above.
+    const bug: any = new Error("config missing: PRICING_TABLE");
+    bug.statusCode = 500;
+    pricingBehavior.error = bug;
+    const { res, read } = fakeResponse();
+    await handleCouponQuote(quoteRequest(), res);
+    const { status, body } = read();
+    expect(status).toBe(500);
+    expect(body.valid).toBe(false);
+    expect(body.code).toBe("COUPON_QUOTE_FAILED");
+  });
+
+  it("quote: a codeless 502 stays retryable — status mapping unchanged", async () => {
+    // The retry decision keys off the RAW status: 502 is retryable in nature,
+    // so the canonical retry code applies even though statusFor (untouched)
+    // still maps the wire status to 500.
+    const gateway: any = new Error("upstream bad gateway");
+    gateway.statusCode = 502;
+    pricingBehavior.error = gateway;
+    const { res, read } = fakeResponse();
+    await handleCouponQuote(quoteRequest(), res);
+    const { status, body } = read();
+    expect(status).toBe(500);
     expect(body.code).toBe("COUPON_USAGE_UNAVAILABLE");
   });
 
@@ -213,5 +264,32 @@ describe("coupon error contract — every failure carries a client-understood co
     expect(status).toBe(401);
     expect(body.coupons).toEqual([]);
     expect(body.code).toBe("COUPON_FORBIDDEN");
+  });
+
+  it("GET /coupons/list preserves a specific service-attached 401 code", async () => {
+    const expired: any = new Error("Session expired — sign in again.");
+    expired.statusCode = 401;
+    expired.code = "SESSION_EXPIRED";
+    listCouponsBehavior.error = expired;
+    const { res, read } = fakeResponse();
+    await handleListCoupons({ user: { ...REGIONAL } } as any, res);
+    const { status, body } = read();
+    expect(status).toBe(401);
+    expect(body.coupons).toEqual([]);
+    expect(body.code).toBe("SESSION_EXPIRED");
+    expect(body.error).toBe("Session expired — sign in again.");
+  });
+
+  it("GET /coupons/list 401 without a code still falls back to COUPON_FORBIDDEN", async () => {
+    const bare: any = new Error("denied");
+    bare.statusCode = 401;
+    listCouponsBehavior.error = bare;
+    const { res, read } = fakeResponse();
+    await handleListCoupons({ user: { ...REGIONAL } } as any, res);
+    const { status, body } = read();
+    expect(status).toBe(401);
+    expect(body.coupons).toEqual([]);
+    expect(body.code).toBe("COUPON_FORBIDDEN");
+    expect(body.error).toBe("denied");
   });
 });
