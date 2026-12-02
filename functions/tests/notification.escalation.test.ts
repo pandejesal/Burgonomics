@@ -1,7 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
-const { handlers, fcmMocks, errorMocks } = vi.hoisted(() => {
+const { handlers, configs, fcmMocks, errorMocks } = vi.hoisted(() => {
   const handlers: { created: any[]; updated: any[] } = { created: [], updated: [] };
+  const configs: { created: any[]; updated: any[] } = { created: [], updated: [] };
   const fcmMocks = {
     sendFcmMessage: vi.fn(async () => true),
     sendMulticastFcm: vi.fn(async () => ({ successCount: 1 })),
@@ -10,18 +11,20 @@ const { handlers, fcmMocks, errorMocks } = vi.hoisted(() => {
   const errorMocks = {
     captureErrorSnapshot: vi.fn(async () => "err_test_123"),
   };
-  return { handlers, fcmMocks, errorMocks };
+  return { handlers, configs, fcmMocks, errorMocks };
 });
 
 // Capture the raw handlers so the trigger logic can be unit-invoked without
 // the firebase-functions runtime.
 vi.mock("firebase-functions/v2/firestore", () => ({
-  onDocumentCreated: (_cfg: any, handler: any) => {
+  onDocumentCreated: (cfg: any, handler: any) => {
     handlers.created.push(handler);
+    configs.created.push(cfg);
     return handler;
   },
-  onDocumentUpdated: (_cfg: any, handler: any) => {
+  onDocumentUpdated: (cfg: any, handler: any) => {
     handlers.updated.push(handler);
+    configs.updated.push(cfg);
     return handler;
   },
 }));
@@ -82,7 +85,11 @@ beforeEach(() => {
 describe("onTicketEscalatedNotificationTrigger (P2 finding 14)", () => {
   it("registers on the canonical support_tickets collection", () => {
     expect(typeof onTicketEscalatedNotificationTrigger).toBe("function");
-    expect(handlers.updated.length).toBeGreaterThan(0);
+    // The test double hands back the handler itself, so associate the captured
+    // config with THIS export rather than any other updated-document trigger.
+    const index = handlers.updated.indexOf(onTicketEscalatedNotificationTrigger);
+    expect(index).toBeGreaterThanOrEqual(0);
+    expect(configs.updated[index]?.document).toBe("support_tickets/{ticketId}");
   });
 
   it("a throwing alert is caught, snapshotted, and never rejects the trigger", async () => {

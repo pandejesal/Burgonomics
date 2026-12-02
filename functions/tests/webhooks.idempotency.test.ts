@@ -1,6 +1,27 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import * as crypto from "crypto";
 import { verifyRazorpaySignature, computeHmacSha256 } from "../src/core/security";
+import { generateDeliveryOtp } from "../src/modules/porter/porter.service";
+
+// porter.service imports the Firestore singleton at module scope. This suite
+// only exercises its pure OTP generator, so keep that import offline.
+vi.mock("firebase-admin", () => {
+  const firestoreFn: any = vi.fn(() => ({}));
+  return {
+    default: {
+      firestore: firestoreFn,
+      auth: vi.fn(() => ({})),
+      messaging: vi.fn(() => ({})),
+      initializeApp: vi.fn(),
+      apps: [{ name: "mock" }],
+    },
+    firestore: firestoreFn,
+    auth: vi.fn(() => ({})),
+    messaging: vi.fn(() => ({})),
+    initializeApp: vi.fn(),
+    apps: [{ name: "mock" }],
+  };
+});
 
 describe("Functions Backend — Webhooks, Signatures & Crypto OTP Hardening", () => {
   const testSecret = "sec_test_mock_webhook_secret_9988";
@@ -39,9 +60,12 @@ describe("Functions Backend — Webhooks, Signatures & Crypto OTP Hardening", ()
 
   it("safely generates a 4-digit numeric OTP in the range 1000..9999", () => {
     for (let i = 0; i < 50; i++) {
-      const otp = crypto.randomInt(1000, 10000);
-      expect(otp).toBeGreaterThanOrEqual(1000);
-      expect(otp).toBeLessThan(10000);
+      const otp = generateDeliveryOtp();
+      expect(otp).toMatch(/^\d{4}$/);
+      const value = Number(otp);
+      expect(Number.isInteger(value)).toBe(true);
+      expect(value).toBeGreaterThanOrEqual(1000);
+      expect(value).toBeLessThanOrEqual(9999);
     }
   });
 });

@@ -302,10 +302,11 @@ describe("verifyPayment fail-closed (B2-S1)", () => {
 
   it("keeps the legacy path for orders without stored pricing", async () => {
     config.mock.paymentGateway = true;
-    // A fetch stub that fails the test if the service ever calls it.
-    __setPaymentsFetchForTests(async () => {
+    // A recording stub that fails the test if the service ever calls it.
+    const gatewayFetch = vi.fn(async () => {
       throw new Error("gateway fetch must be skipped without stored pricing");
     });
+    __setPaymentsFetchForTests(gatewayFetch);
     // P1-F: an order doc with no totals is now priced from the SERVER intent
     // (the authority), not skipped — so the intent is the only required input.
     savedDocs["orders/order_legacy_1"] = { branchId: "branch_test_1" };
@@ -317,7 +318,7 @@ describe("verifyPayment fail-closed (B2-S1)", () => {
       razorpaySignature: "mock_signature_valid",
     });
     expect(res.success).toBe(true);
-    expect(true).toBe(true); // reaching here proves the fetch was skipped
+    expect(gatewayFetch).not.toHaveBeenCalled();
   });
 
   it("refuses verification fail-closed when the key secret is unset (503, never a confirm)", async () => {
