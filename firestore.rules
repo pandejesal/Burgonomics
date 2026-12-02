@@ -211,8 +211,14 @@ service cloud.firestore {
     // `acceptingOrdersStatus` on the RESULT document and the marker's presence,
     // neither of which changes when `active` is flipped underneath a closed
     // outlet, so `{active: true}` on a staff-closed branch passed every existing
-    // conjunct. The guard is a top-level conjunct so it binds the brand arm too
-    // (a brand client has no client path that moves the gate either).
+    // conjunct. The guard is a top-level conjunct so it binds the brand arm too:
+    // on UPDATE no shipped client path moves the gate, for any role.
+    // CREATE IS NOT COVERED (known, deliberate gap): `allow create` below only
+    // requires storeStatusMarkerAbsentOnCreate(), so a brand client can still
+    // birth an outlet already `active: true` / `status: 'active'`, skipping
+    // POST /stores/setOperatingStatus. Not gated here because onboarding creates
+    // a branch before its gate is decided and there is no evidence yet that
+    // refusing those keys on create would not break launch.
     function branchGateFieldsUnchanged() {
       return !request.resource.data.diff(resource.data).affectedKeys().hasAny(['active'])
         && (
@@ -812,11 +818,17 @@ service cloud.firestore {
     // keys. A branch operator could re-price or re-identify a sold SKU on the
     // legacy mirror that the customer app still reads (`allow read: if true`),
     // and `petpoojaItemId` is the join key 86-ing uses both ways, so a forged
-    // one could 86 an unrelated POS item. No client writes this collection at
-    // all (the Petpooja sync writes `menu/{branchId}/items/*` with the Admin
-    // SDK - partner services/petpoojaSync.ts:837), so masking create as well as
-    // update costs no shipped flow while leaving operational fields
-    // (inStock/available/86-ing duration) writable.
+    // one could 86 an unrelated POS item.
+    // The only CLIENT write to this collection is the DEV-only demo seed in
+    // partner services/petpoojaSync.ts: the mock branch throws unless
+    // `import.meta.env.DEV`, then commits a CLIENT-SDK writeBatch of the
+    // built-in BURGONOMICS_63_ITEMS (~903-936). It is not an admin path. LIVE
+    // sync never touches this arm - it POSTs /petpooja/syncMenu and the server
+    // writes with the Admin SDK. So masking create as well as update costs no
+    // shipped flow: the demo seed is DENIED for branch roles by
+    // menuItemMaskedKeys (its rows carry price/name/petpoojaItemId) and ACCEPTED
+    // for brand roles by the isBrandOwner() arm, while operational fields
+    // (inStock/available/86-ing duration) stay writable for branch operators.
     function menuItemMaskedKeys() {
       return ['price', 'name', 'description', 'customizations', 'petpoojaItemId'];
     }
@@ -1109,9 +1121,11 @@ service cloud.firestore {
     // rewrite or delete for branch_01 â€” or aim targetTopic at another branch's
     // subscribers), TOPIC-BOUND (targetTopic == 'upcoming_' + branchId), and
     // SHAPE-BOUNDED to the exact payload the app sends (title/body caps mirror
-    // BroadcastSchema). Global brand/support operators keep their shipped
-    // all-branch write; regional_manager was city-clamped upstream, never
-    // correct here (UI visibility change is lane 02's call â€” posted).
+    // BroadcastSchema; the one `fanoutStatus` value the client may record is the
+    // 'sent' it writes after the push was accepted). Global brand/support
+    // operators keep their shipped all-branch write; regional_manager was
+    // city-clamped upstream, never correct here (UI visibility change is lane
+    // 02's call â€” posted).
     // APPEND-ONLY: no client update/delete path exists in either app (partner
     // only addDoc'ed the record), so the record cannot be rewritten into
     // another branch (or at all) after creation; server moderation goes
@@ -1126,14 +1140,21 @@ service cloud.firestore {
         && request.resource.data.targetTopic == 'upcoming_' + request.resource.data.branchId;
     }
 
+    // `fanoutStatus` exists because the app records the audit row ONLY after the
+    // push server accepted the fan-out, and the row says so (useBranches.ts:278).
+    // It was missing from the allowlist, so the shipped payload could never be
+    // written once the flow became reachable. It is now allowed but VALUE-BOUND:
+    // the single outcome a client may claim is 'sent'; a row asserting a fan-out
+    // that did not happen is still refused.
     function branchAnnouncementShape() {
       return request.resource.data.keys().hasOnly([
-          'branchId', 'branchName', 'title', 'body', 'targetTopic', 'createdAt'
+          'branchId', 'branchName', 'title', 'body', 'targetTopic', 'fanoutStatus', 'createdAt'
         ])
         && request.resource.data.title is string
         && request.resource.data.title.size() <= 120
         && request.resource.data.body is string
-        && request.resource.data.body.size() <= 1000;
+        && request.resource.data.body.size() <= 1000
+        && (!('fanoutStatus' in request.resource.data) || request.resource.data.fanoutStatus == 'sent');
     }
 
     function globalAnnouncementWriter() {
