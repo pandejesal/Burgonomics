@@ -270,6 +270,35 @@ describe("Porter Logistics Service", () => {
         } as any)
       ).rejects.toBeInstanceOf(ProviderDispatchError);
     });
+
+    it("refuses to price an unkeyed coverage quote when a pin is missing", async () => {
+      // The unkeyed rate-card lane is still a real quote: haversine from a
+      // missing pin is NaN, so the old code returned a NaN fare wrapped as
+      // outcome "ok" — a price the fan-out would treat as chargeable.
+      const { porterAdapter } = await import("../src/modules/dispatch/providers/porter.adapter");
+      const { ProviderDispatchError } = await import("../src/modules/dispatch/types");
+      const previousMock = config.mock.porterDispatch;
+      const previousApiKey = config.porter.apiKey;
+      const previousCustomerId = config.porter.customerId;
+      const previousSecret = config.porter.webhookSecret;
+      config.mock.porterDispatch = false;
+      config.porter.apiKey = "";
+      config.porter.customerId = "";
+      config.porter.webhookSecret = "";
+      try {
+        await expect(
+          porterAdapter.quote({
+            pickup: { lat: 23.0131, lng: 72.5085 },
+            drop: {},
+          } as any)
+        ).rejects.toBeInstanceOf(ProviderDispatchError);
+      } finally {
+        config.mock.porterDispatch = previousMock;
+        config.porter.apiKey = previousApiKey;
+        config.porter.customerId = previousCustomerId;
+        config.porter.webhookSecret = previousSecret;
+      }
+    });
   });
 
   describe("getDeliveryQuote - live money truth (provider guard)", () => {
@@ -399,9 +428,86 @@ describe("Porter Logistics Service", () => {
       expect(result.riderName).toBeDefined();
       expect(result.status).toBe("dispatched");
       expect(savedDocs["orders/order_prt_101"]?.deliveryStatus).toBe("dispatched");
-      // Geo provenance is the contract: live_gps or fallback_default, never absent.
+      // Geo provenance is the contract: live_gps, never absent, and never a
+      // fallback pin (missing GPS is a typed refusal before any POST).
       expect(result.geoSource).toBeDefined();
       expect(savedDocs["orders/order_prt_101"]?.dispatchGeoSource).toBeDefined();
+    });
+
+    it("never invents the pickup locality on a live create-order payload", async () => {
+      // The order carries no store.city / branchCity (see defaultOrder): the
+      // previous payload filled "Ahmedabad"/"Gujarat"/"380015", so a store in
+      // another city was labelled Ahmedabad on a live booking (audit finding 6
+      // class, pickup side). Locality is now empty rather than fabricated.
+      const previousMock = config.mock.porterDispatch;
+      const previousFetch = globalThis.fetch;
+      const sentBodies: any[] = [];
+      config.mock.porterDispatch = false;
+      globalThis.fetch = vi.fn(async (_url: any, init: any) => {
+        sentBodies.push(JSON.parse(String(init?.body)));
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ order_id: "PRTR-LIVE-1" }),
+          text: async () => "",
+        } as any;
+      }) as any;
+      try {
+        await bookPorterRider("order_prt_locality", "Store Manager");
+      } finally {
+        config.mock.porterDispatch = previousMock;
+        globalThis.fetch = previousFetch;
+      }
+
+      expect(sentBodies).toHaveLength(1);
+      const pickupAddress = sentBodies[0].pickup_details.address;
+      expect(pickupAddress.city).toBe("");
+      expect(pickupAddress.state).toBe("");
+      expect(pickupAddress.pincode).toBe("");
+      // The real pin still carries the position.
+      expect(pickupAddress.lat).toBe(23.0131);
+      expect(pickupAddress.lng).toBe(72.5085);
+    });
+
+    it("uses the real branch locality when the order carries one", async () => {
+      savedDocs["orders/order_prt_locality_real"] = {
+        branchId: "branch_bengaluru_1",
+        store: {
+          name: "Burgonomics Indiranagar",
+          phone: "+91 98250 12345",
+          city: "Bengaluru",
+        },
+        branchState: "Karnataka",
+        branchPincode: "560038",
+        branchCoordinates: { lat: 12.9719, lng: 77.6412 },
+        deliveryAddress: { full: "100 Ft Road, Indiranagar", lat: 12.9784, lng: 77.6408 },
+        customerPhone: "+91 99999 88888",
+        customerName: "Aarav Shah",
+        status: "ready",
+      };
+      const previousMock = config.mock.porterDispatch;
+      const previousFetch = globalThis.fetch;
+      const sentBodies: any[] = [];
+      config.mock.porterDispatch = false;
+      globalThis.fetch = vi.fn(async (_url: any, init: any) => {
+        sentBodies.push(JSON.parse(String(init?.body)));
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ order_id: "PRTR-LIVE-2" }),
+          text: async () => "",
+        } as any;
+      }) as any;
+      try {
+        await bookPorterRider("order_prt_locality_real", "Store Manager");
+      } finally {
+        config.mock.porterDispatch = previousMock;
+        globalThis.fetch = previousFetch;
+      }
+      const pickupAddress = sentBodies[0].pickup_details.address;
+      expect(pickupAddress.city).toBe("Bengaluru");
+      expect(pickupAddress.state).toBe("Karnataka");
+      expect(pickupAddress.pincode).toBe("560038");
     });
 
     it("refuses a direct Porter booking over a live external booking whose delivery sidecar was not rewound", async () => {

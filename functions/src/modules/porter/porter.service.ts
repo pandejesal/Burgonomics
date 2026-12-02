@@ -756,13 +756,17 @@ export async function bookPorterRider(
         pickup_details: {
           address: {
             // Real branch data (the order's store snapshot) ahead of the legacy
-            // branch* aliases; the trailing literals are unchanged last-resort
-            // placeholders, reported separately (audit 2026-10-17).
+            // branch* aliases. LOCALITY IS NEVER INVENTED: a missing
+            // city/state/pincode ships empty (parity with resolveDropAddress),
+            // because a fabricated one labelled a store in another city as
+            // Ahmedabad on a live booking (audit 2026-10-17, finding 6 class,
+            // pickup side). The real lat/lng pin still carries the position;
+            // backfill the branch record for a complete address block.
             apartment_address: order.store?.name || order.branchName || "Burgonomics Branch",
             street_address1: order.store?.address || order.branchAddress || "Store Location",
-            city: order.store?.city || order.branchCity || "Ahmedabad",
-            state: order.branchState || "Gujarat",
-            pincode: order.branchPincode || "380015",
+            city: order.store?.city || order.branchCity || "",
+            state: order.branchState || "",
+            pincode: order.branchPincode || "",
             country: "India",
             lat: pickupLat,
             lng: pickupLng,
