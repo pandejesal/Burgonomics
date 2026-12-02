@@ -351,9 +351,9 @@ export function stockAuditPartialCount(result: PetpoojaStockWebhookResult): stri
 
 
 /**
- * True ONLY when the verified webhook context proves the caller presented a
- * credential `verifyPetpoojaAuth` accepted (static app-key token or an
- * HMAC-SHA256 signature over the raw body).
+ * True ONLY when the verified webhook context proves the caller presented the
+ * credential `verifyPetpoojaAuth` accepted — the static Bearer token. Petpooja
+ * sends no HMAC-signed callbacks, so there is no signature path.
  *
  * Default-deny: an omitted context (`{}` by default), `null`, a non-object, a
  * non-boolean `authenticated`, or an explicit `false` is UNTRUSTED. A caller

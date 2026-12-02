@@ -121,7 +121,6 @@ import {
   pushOrderToPetpooja,
   handlePetpoojaWebhook,
   formatPetpoojaOrderPayload,
-  verifyPetpoojaSignature,
   handlePetpoojaStockWebhook,
   pushItemStockToPetpooja,
   handlePetpoojaMenuWebhook,

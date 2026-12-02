@@ -137,10 +137,34 @@ export async function handleCouponQuote(req: AuthenticatedRequest, res: Response
     });
   } catch (err: any) {
     const status = statusFor(err);
+    // The customer app reads `payload?.reason || payload?.code` and passes a
+    // curated code through verbatim (PromoInput CURATED_PROMO_CODES,
+    // offersService.quote). A typed upstream code (e.g.
+    // MENU_AVAILABILITY_UNAVAILABLE) always passes through untouched.
+    //
+    // A CODELESS throw needs a fallback, but not every one is retryable: a
+    // deterministic 500 (config/programming bug) answered as "temporarily
+    // unavailable" would invite infinite client retries and hide the real
+    // failure signature. So the retryable canonical code
+    // (COUPON_USAGE_UNAVAILABLE — the authority's own unavailable code, which
+    // quoteCoupon itself answers when the usage counters are unreadable) is
+    // the default only for retryable signals (502/503/504 or no status at
+    // all); a concrete non-retryable status (500, 4xx) falls back to the
+    // non-curated COUPON_QUOTE_FAILED instead. Statuses still come from
+    // statusFor, unchanged. Every fallback is logged server-side so triage
+    // sees the raw error the client never gets.
+    const rawCode = typeof err?.code === "string" && err.code ? err.code : null;
+    if (!rawCode) {
+      console.error("[coupons] quote failed without a typed code:", err);
+    }
+    const rawStatus = Number((err as any)?.statusCode);
+    const retryableSignal =
+      !Number.isFinite(rawStatus) || rawStatus === 502 || rawStatus === 503 || rawStatus === 504;
+    const code = rawCode ?? (retryableSignal ? "COUPON_USAGE_UNAVAILABLE" : "COUPON_QUOTE_FAILED");
     res.status(status).json({
       valid: false,
       error: err?.message || couponMessage("COUPON_INVALID"),
-      code: err?.code || "COUPON_QUOTE_FAILED",
+      code,
     });
   }
 }
@@ -164,6 +188,7 @@ export async function handleListAvailableCoupons(
     res.status(503).json({
       coupons: [],
       error: "Coupons are temporarily unavailable — please try again.",
+      code: "COUPON_USAGE_UNAVAILABLE",
     });
   }
 }
@@ -280,13 +305,24 @@ export async function handleListCoupons(
   } catch (err: any) {
     const status = Number(err?.statusCode);
     if (status === 401) {
-      res.status(401).json({ coupons: [], error: "Staff authentication required." });
+      // Preserve a more specific code the service attached (e.g.
+      // SESSION_EXPIRED); the generic COUPON_FORBIDDEN is only the fallback.
+      // The message falls back the same way — couponActor's own throw already
+      // carries "Staff authentication required.", so the normal path is unchanged.
+      res.status(401).json({
+        coupons: [],
+        error: (err as any)?.message || "Staff authentication required.",
+        code: (err as any)?.code ?? "COUPON_FORBIDDEN",
+      });
       return;
     }
     // A registry outage fails CLOSED: no rows, and the caller is told to retry.
+    // The code matches the quote/available surfaces: one canonical
+    // coupon-unavailable code across the module, still on 503.
     res.status(503).json({
       coupons: [],
       error: "Coupons are temporarily unavailable — please try again.",
+      code: "COUPON_USAGE_UNAVAILABLE",
     });
   }
 }
