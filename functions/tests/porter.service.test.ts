@@ -123,7 +123,7 @@ import {
   manualBranchDispatch,
   pollActivePorterOrdersWorker,
 } from "../src/modules/porter/porter.service";
-import { checkBranchDeliveryServiceability } from "../src/core/utils/geo.utils";
+import { checkBranchDeliveryServiceability } from "../src/core/geo";
 import { computeHmacSha256 } from "../src/core/security";
 import { config } from "../src/config/env";
 
