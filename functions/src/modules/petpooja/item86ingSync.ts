@@ -5,6 +5,12 @@ import { getPetpoojaConfig, assertPetpoojaEnabled } from "./client";
 import * as admin from "firebase-admin";
 import { assertBranchAccess, type StaffCaller } from "../../core/middleware";
 import { isSafeDocId } from "../../core/security";
+import {
+  dedupeDocIds,
+  getAllDocs,
+  snapshotsById,
+  type DocumentSnapshotLike,
+} from "../../core/utils/firestoreBatchReads";
 import { createHash } from "crypto";
 import {
   resolveStorefrontForBranch,
@@ -225,6 +231,14 @@ export function stockWebhookReply(result: PetpoojaStockWebhookResult): {
  */
 export const MAX_STOCK_BATCH = 200;
 
+/**
+ * How many ids one stock webhook applies at a time. The ids are independent
+ * documents, but a 200-id batch firing 200 write transactions at once would
+ * stampede the collection; ten at a time keeps the batch bounded without
+ * serialising it back into a per-item round trip.
+ */
+const ITEM_CONCURRENCY = 10;
+
 export interface NormalizedStockIds {
   ids: string[];
   /** Every usable id the caller sent (may exceed `ids.length`). */
@@ -436,15 +450,84 @@ export async function handlePetpoojaStockWebhook(
 
   const inStockBool = in_stock === 1 || in_stock === "1" || in_stock === true;
 
+  // Rest-id resolution is a live `branch_secrets` query, and every id in one
+  // payload shares the same rest_id — so it is resolved ONCE here instead of
+  // re-querying the same key for every item in the batch.
+  const branchId = await resolveBranchIdForRestId(rest_id);
+
+  // The product docs are read in ONE batch, deduped, and only for ids that
+  // survive the doc-id guard: an id with a slash must never reach a path.
+  // These snapshots feed the per-item pre-checks only; each write is still
+  // guarded by the fresh read + version precondition inside its transaction.
+  let productSnapshots = new Map<string, DocumentSnapshotLike>();
+  if (branchId) {
+    const readableItemIds = dedupeDocIds(itemIds).filter((itemId) =>
+      isSafeDocId(String(itemId))
+    );
+    productSnapshots = snapshotsById(
+      readableItemIds,
+      await getAllDocs(
+        db,
+        readableItemIds.map((itemId) =>
+          db.collection("products").doc(`prod_${branchId}_${itemId}`)
+        )
+      )
+    );
+  }
+
   // Every listed id is applied independently: one unknown SKU must not discard
   // the rest of the batch, and one failing SKU must not turn a landed toggle
   // into a silent success. The caller sees one aggregate outcome.
-  const outcomes: PetpoojaStockWebhookResult[] = [];
-  for (const item_id of itemIds) {
-    outcomes.push(
-      await applyStockToggleForItem(rest_id, item_id, in_stock, inStockBool)
+  //
+  // Ids are DEDUPED before they are applied. A payload that lists the same item
+  // twice used to launch two write transactions on the same document from the
+  // same snapshot: the first committed, the second's version precondition then
+  // failed and the whole batch answered retry — whereas the old sequential code
+  // re-read the fresh doc and took the idempotent unchanged→applied path. One
+  // document is now written at most once per payload, and every listed id is
+  // mapped back onto that single outcome.
+  //
+  // Bounded concurrency: up to MAX_STOCK_BATCH distinct ids are walked in groups
+  // of ITEM_CONCURRENCY so a wide batch does not open 200 simultaneous write
+  // transactions. Outcomes are keyed by id rather than collected in completion
+  // order, so the aggregate below reads exactly as it did sequentially.
+  const uniqueIds = dedupeDocIds(itemIds);
+  const uniqueOutcomes = new Map<string, PetpoojaStockWebhookResult>();
+  for (let index = 0; index < uniqueIds.length; index += ITEM_CONCURRENCY) {
+    const slice = uniqueIds.slice(index, index + ITEM_CONCURRENCY);
+    const settled = await Promise.allSettled(
+      slice.map((item_id) =>
+        applyStockToggleForItem(
+          rest_id,
+          item_id,
+          in_stock,
+          inStockBool,
+          branchId,
+          productSnapshots.get(item_id)
+        )
+      )
     );
+    slice.forEach((item_id, position) => {
+      const result = settled[position];
+      if (result.status === "fulfilled") {
+        uniqueOutcomes.set(item_id, result.value);
+        return;
+      }
+      // A throw is a toggle that did NOT land. Settling it as a retry keeps the
+      // fail-closed contract: the vendor redelivers instead of the whole batch
+      // 500ing, and nothing is reported as applied that was not.
+      console.warn(
+        "[Petpooja 86ing] Stock toggle threw — asking Petpooja to redeliver:",
+        (result.reason as any)?.message || result.reason
+      );
+      uniqueOutcomes.set(item_id, stockRetry("stock toggle failed"));
+    });
   }
+  // Dedupe preserves every distinct payload id, so this lookup cannot miss; the
+  // fallback is fail-closed (retry) rather than a silent success.
+  const outcomes: PetpoojaStockWebhookResult[] = itemIds.map(
+    (item_id) => uniqueOutcomes.get(item_id) ?? stockRetry("stock toggle failed")
+  );
 
   const retry = outcomes.find((o) => o.retryable);
   if (retry) return retry;
@@ -475,7 +558,9 @@ async function applyStockToggleForItem(
   rest_id: any,
   item_id: string,
   in_stock: any,
-  inStockBool: boolean
+  inStockBool: boolean,
+  branchId: string | null,
+  prodSnap: DocumentSnapshotLike | undefined
 ): Promise<PetpoojaStockWebhookResult> {
   // Fail-closed id shape: item_id comes from the POS vendor — slashes or
   // empties would throw/path-escape the doc write below and 500-retry.
@@ -488,8 +573,8 @@ async function applyStockToggleForItem(
     return stockIgnored("unsafe item_id");
   }
 
-  // Same branch-scoped id scheme as the menu sync
-  const branchId = await resolveBranchIdForRestId(rest_id);
+  // `branchId` is resolved once per payload by the caller and passed in, so the
+  // doc-id guard above still runs BEFORE anything is built from this id.
   if (!branchId) {
     console.warn(`[Petpooja 86ing] rest_id ${rest_id || "(empty)"} unlinked — capturing review evidence, no canonical mutation`);
     const qDocId = computeStockQuarantineDocId(rest_id, item_id);
@@ -516,8 +601,10 @@ async function applyStockToggleForItem(
 
   const productId = `prod_${branchId}_${item_id}`;
   const productRef = db.collection("products").doc(productId);
-  const prodSnap = await productRef.get();
-  if (!prodSnap.exists) {
+  // Pre-check snapshot from the caller's batched read. The write below re-reads
+  // the doc fresh inside its transaction; that read and its version
+  // precondition (not this snapshot) are what guard the commit.
+  if (!prodSnap?.exists) {
     console.warn(`[Petpooja 86ing] Product ${productId} does not exist at branch ${branchId} — parked for review, no orphan created`);
     const qDocId = computeStockQuarantineDocId(branchId, item_id);
     await db.collection("unmatched_petpooja_stock").doc(qDocId).set(

@@ -470,4 +470,51 @@ describe("Petpooja Stock Consistency & Canonical Product Updates (Part B)", () =
       mockDb.runTransaction = origRunTx;
     }
   });
+
+  it("applies a duplicated itemID once and does not race itself into a retry", async () => {
+    // The documented `itemID` is an array, and a redelivered batch can legally
+    // list the same id twice. Both entries share one batch snapshot, so writing
+    // the document per entry would let the second write trip the first write's
+    // version precondition and turn the whole batch retryable.
+    const productPath = "products/prod_branch_ahmedabad_1_7532306";
+    setMockDoc(productPath, {
+      id: "prod_branch_ahmedabad_1_7532306",
+      branchId: "branch_ahmedabad_1",
+      petpoojaItemId: "7532306",
+      name: "Duplicate Listed Burger",
+      // Opposite of the payload's `in_stock: 0`, so the toggle is a real change.
+      inStock: true,
+    });
+    const versionBefore = docMetadata[productPath].updateTime.toMillis();
+    // The harness's `runTransaction` is a spy, so the transaction count is the
+    // one deterministic signal here: `tx.update` is intentionally not awaited
+    // (Firestore's returns void), which means a duplicate write surfaces as an
+    // unhandled rejection in this mock rather than in the returned outcome.
+    const transactionsBefore = mockDb.runTransaction.mock.calls.length;
+
+    const result = await handlePetpoojaStockWebhook(
+      {
+        rest_id: "res_ahm_01",
+        item_id: ["7532306", "7532306"],
+        in_stock: 0,
+      },
+      { authenticated: true }
+    );
+
+    // Both list entries resolve to the same applied outcome — no self-inflicted
+    // version conflict, no retryable batch.
+    expect(result.retryable).toBe(false);
+    expect(result.outcome).toBe("applied");
+    expect(savedDocs[productPath].inStock).toBe(false);
+
+    // ONE transaction for the duplicated id: dedupe collapses the repeat before
+    // it can race the first copy on the same snapshot.
+    expect(mockDb.runTransaction.mock.calls.length - transactionsBefore).toBe(1);
+
+    // And exactly one committed write. The harness stamps a fresh doc version
+    // (toMillis = counter * 1000) per write, so one step proves a single write.
+    const writtenVersions =
+      docMetadata[productPath].updateTime.toMillis() - versionBefore;
+    expect(writtenVersions).toBe(1000);
+  });
 });

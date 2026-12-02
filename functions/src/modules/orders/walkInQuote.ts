@@ -1,5 +1,10 @@
 import { db } from "../../core/firebase";
 import { isAccountActive } from "../../core/middleware";
+import {
+  dedupeDocIds,
+  getAllDocs,
+  snapshotsById,
+} from "../../core/utils/firestoreBatchReads";
 import type {
   PricingBreakdown,
   PricingLineItem,
@@ -78,11 +83,20 @@ export async function quoteWalkIn(
 
     const products = new Map<string, SnapshotProduct>();
     const lines: PricingLineItem[] = [];
+    // Batched, deduped preview read — one round trip for the whole basket. This
+    // is a read-only preview, so there is no transaction to keep it inside; the
+    // create path re-reads under transaction before it writes.
+    const productIds = dedupeDocIds(input.items.map((item) => item.productId));
+    const productSnapshots = await getAllDocs(
+      db,
+      productIds.map((productId) => db.collection("products").doc(productId))
+    );
+    const productsById = snapshotsById(productIds, productSnapshots);
     for (const item of input.items) {
-      const snapshot = await db.collection("products").doc(item.productId).get();
+      const snapshot = productsById.get(item.productId);
       const { snapshot: product, line } = walkInLineFor(
-        snapshot.data(),
-        snapshot.exists,
+        snapshot?.data(),
+        snapshot?.exists === true,
         input.branchId,
         item.productId,
         item.quantity

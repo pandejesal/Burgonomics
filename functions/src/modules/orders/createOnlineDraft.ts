@@ -15,6 +15,11 @@ import {
   assertStorefrontOpenAndMatching,
 } from "../payments/outletStatus";
 import { staffCloseOverrideInForce } from "../stores/storeStatus";
+import {
+  dedupeDocIds,
+  getAllInTx,
+  snapshotsById,
+} from "../../core/utils/firestoreBatchReads";
 import { checkoutEstimatedAt } from "./checkoutEta";
 import { DELIVERY_FEE_QUOTES, assertDeliveryQuoteBindable } from "../payments/deliveryQuotes";
 import {
@@ -287,10 +292,18 @@ export async function createOnlineDraft(actorUid: string, raw: unknown): Promise
 
       const products = new Map<string, SnapshotProduct>();
       const lines: PricingLineItem[] = [];
+      // Batched, deduped cart read — one round trip for the whole basket
+      // instead of one per line. Reads still precede every write.
+      const productIds = dedupeDocIds(input.items.map((item) => item.productId));
+      const productSnapshots = await getAllInTx(
+        tx,
+        productIds.map((productId) => db.collection("products").doc(productId))
+      );
+      const productsById = snapshotsById(productIds, productSnapshots);
       for (const item of input.items) {
-        const snapshot = await tx.get(db.collection("products").doc(item.productId));
-        const product = snapshot.data();
-        if (!snapshot.exists || !product || product.branchId !== branchId || product.inStock !== true ||
+        const snapshot = productsById.get(item.productId);
+        const product = snapshot?.data();
+        if (!snapshot?.exists || !product || product.branchId !== branchId || product.inStock !== true ||
             typeof product.price !== "number" || !Number.isFinite(product.price) || product.price < 0 ||
             product.price > 100000 || typeof product.name !== "string" || !product.name.trim() || product.priceAvailable === false) {
           throw new OnlineDraftError(409, "ITEM_UNAVAILABLE", "An item is unavailable or cannot be verified.");
