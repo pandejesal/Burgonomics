@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 import type { PricingBreakdown, PricingLineItem, SnapshotProduct } from "../payments/pricing.engine";
 import {
@@ -225,7 +225,7 @@ export async function createWalkIn(actorUid: string, raw: unknown): Promise<Walk
         branchId: input.branchId,
         branchName: "",
       };
-      const timestamp = admin.firestore.FieldValue.serverTimestamp();
+      const timestamp = FieldValue.serverTimestamp();
       // The REAL outlet identity, read from the branch document that was just
       // authorised. The Partner modal used to guess it from a two-value ternary
       // on the branch id, so 15 of 17 outlets recorded counter revenue under the

@@ -1,6 +1,6 @@
 import { db } from "../../core/firebase";
 import { captureErrorSnapshot } from "../../core/errors";
-import * as admin from "firebase-admin";
+import { FieldValue, Timestamp } from "firebase-admin/firestore";
 import { ANONYMISATION_LEDGER, anonymiseAndAuditDeletedUser } from "./accountAnonymisation";
 import { deleteEvidenceForUser, type EvidenceErasureResult } from "./evidenceStorage";
 
@@ -10,7 +10,7 @@ import { deleteEvidenceForUser, type EvidenceErasureResult } from "./evidenceSto
 export async function cleanupExpiredGuestSessionsWorker(): Promise<{
   cleanedCartsCount: number;
 }> {
-  const sevenDaysAgo = admin.firestore.Timestamp.fromMillis(
+  const sevenDaysAgo = Timestamp.fromMillis(
     Date.now() - 7 * 24 * 60 * 60 * 1000
   );
 
@@ -176,15 +176,15 @@ export async function onUserDeletedCleanup(uid: string): Promise<boolean> {
       {
         active: false,
         isDeleted: true,
-        phone: admin.firestore.FieldValue.delete(),
-        email: admin.firestore.FieldValue.delete(),
+        phone: FieldValue.delete(),
+        email: FieldValue.delete(),
         name: "Deleted User",
         addresses: [],
-        fcmTokens: admin.firestore.FieldValue.delete(),
+        fcmTokens: FieldValue.delete(),
         role: "customer",
         branchIds: [],
         cityIds: [],
-        deletedAt: admin.firestore.FieldValue.serverTimestamp(),
+        deletedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
@@ -332,7 +332,7 @@ async function latchEvidenceExhaustion(
     if (fresh.evidenceRetrySnapshotId) {
       return { action: "skipped", alreadyAlerted: true };
     }
-    const serverTs = admin.firestore.FieldValue.serverTimestamp();
+    const serverTs = FieldValue.serverTimestamp();
     return {
       action: "exhausted",
       attempts: nonNegativeInt(fresh.evidenceRetryAttempts),
@@ -435,7 +435,7 @@ function buildSuccessPatch(
   const prevRemaining = nonNegativeInt(fresh.remaining);
   const nextFailed = prevFailed > 0 ? prevFailed - 1 : 0;
   const nextComplete = nextFailed === 0 && prevRemaining === 0;
-  const serverTs = admin.firestore.FieldValue.serverTimestamp();
+  const serverTs = FieldValue.serverTimestamp();
   return {
     evidenceRetryPending: false,
     evidenceRetryExhausted: false,
@@ -583,7 +583,7 @@ export async function retryPendingEvidenceErasuresWorker(
               evidenceRetryExhausted: true,
               evidenceErased: false,
               complete: false,
-              lastRunAt: admin.firestore.FieldValue.serverTimestamp(),
+              lastRunAt: FieldValue.serverTimestamp(),
             },
           };
         });
@@ -616,7 +616,7 @@ export async function retryPendingEvidenceErasuresWorker(
               alreadyAlerted: true,
               patch: {
                 evidenceRetryPending: false,
-                lastRunAt: admin.firestore.FieldValue.serverTimestamp(),
+                lastRunAt: FieldValue.serverTimestamp(),
               },
             };
           }
@@ -624,7 +624,7 @@ export async function retryPendingEvidenceErasuresWorker(
             action: "exhausted",
             attempts,
             // Pending stays true: the alert has not landed yet.
-            patch: { lastRunAt: admin.firestore.FieldValue.serverTimestamp() },
+            patch: { lastRunAt: FieldValue.serverTimestamp() },
           };
         });
 
@@ -715,7 +715,7 @@ export async function retryPendingEvidenceErasuresWorker(
         }
         const nextAttempts = nonNegativeInt(fresh.evidenceRetryAttempts) + 1;
         const exhausted = !result.retryable || nextAttempts >= maxAttempts;
-        const serverTs = admin.firestore.FieldValue.serverTimestamp();
+        const serverTs = FieldValue.serverTimestamp();
         if (!exhausted) {
           return {
             action: "retried",

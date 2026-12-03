@@ -31,7 +31,7 @@
     "dotenv": "^18.0.3",
     "express": "^5.2.1",
     "express-rate-limit": "^8.7.0",
-    "firebase-admin": "^13.10.0",
+    "firebase-admin": "^14.5.1",
     "firebase-functions": "^7.4.0",
     "razorpay": "^2.9.4",
     "zod": "^4.6.5"

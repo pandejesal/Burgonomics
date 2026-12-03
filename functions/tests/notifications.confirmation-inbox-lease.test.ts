@@ -187,6 +187,20 @@ vi.mock("firebase-admin", () => {
   };
 });
 
+// The source now imports the modular subpath entrypoints, so project the
+// legacy root-namespace double above onto each of them.
+// See tests/helpers/firebaseAdminMock.ts for the pass-through rules.
+async function __adminModules() {
+  const { moduleMocks } = await import("./helpers/firebaseAdminMock");
+  return moduleMocks(await import("firebase-admin"));
+}
+vi.mock("firebase-admin/app", async () => (await __adminModules()).app);
+vi.mock("firebase-admin/firestore", async () => (await __adminModules()).firestore);
+vi.mock("firebase-admin/auth", async () => (await __adminModules()).auth);
+vi.mock("firebase-admin/messaging", async () => (await __adminModules()).messaging);
+vi.mock("firebase-admin/storage", async () => (await __adminModules()).storage);
+vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appCheck);
+
 // The kitchen chime is out of scope here: it always "succeeds" so only the
 // customer confirmation path exercises the failing transport. The multicast
 // sender under test stays REAL, with one per-test seam: `lateThrow` faults it

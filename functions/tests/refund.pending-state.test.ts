@@ -92,8 +92,8 @@ describe("a pending gateway refund is not stamped settled", () => {
 
 describe("the refund.processed webhook is what makes it final", () => {
   it("clears the in-flight markers on the final write", () => {
-    expect(WEBHOOK).toContain("refundPendingSince: admin.firestore.FieldValue.delete()");
-    expect(WEBHOOK).toContain("refundPendingGatewayId: admin.firestore.FieldValue.delete()");
+    expect(WEBHOOK).toContain("refundPendingSince: FieldValue.delete()");
+    expect(WEBHOOK).toContain("refundPendingGatewayId: FieldValue.delete()");
   });
 
   it("settles the obligation with the proven refund id", () => {

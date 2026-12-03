@@ -1,5 +1,6 @@
 import * as crypto from "crypto";
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
+import type { DocumentReference } from "firebase-admin/firestore";
 import { config } from "../../config/env";
 import { captureErrorSnapshot } from "../../core/errors";
 import { computeHmacSha256, isSafeDocId, timingSafeEqual } from "../../core/security";
@@ -537,7 +538,7 @@ function computeWebhookEventPatch(
     candidates.find((c) => typeof c === "string" && c.trim()) as string | undefined;
 
   const updateData: Record<string, any> = {
-    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
     dispatchWebhookEvent: rawEvent,
     dispatchWebhookProvider: provider,
   };
@@ -595,7 +596,7 @@ function computeWebhookEventPatch(
         riderVehicleNumber: riderVehicle,
         trackingUrl,
         ...(hasRiderIdentity
-          ? { assignedAt: admin.firestore.FieldValue.serverTimestamp() }
+          ? { assignedAt: FieldValue.serverTimestamp() }
           : {}),
       });
       break;
@@ -617,10 +618,10 @@ function computeWebhookEventPatch(
         break;
       }
       updateData.riderArrivedAtStore = true;
-      updateData.riderArrivedAt = admin.firestore.FieldValue.serverTimestamp();
+      updateData.riderArrivedAt = FieldValue.serverTimestamp();
       updateData.delivery = deliveryMirror({
         status: "at_pickup",
-        riderArrivedAt: admin.firestore.FieldValue.serverTimestamp(),
+        riderArrivedAt: FieldValue.serverTimestamp(),
       });
       break;
     }
@@ -643,10 +644,10 @@ function computeWebhookEventPatch(
         terminal: true,
       };
       updateData.deliveryStatus = "delivered";
-      updateData.deliveredAt = admin.firestore.FieldValue.serverTimestamp();
+      updateData.deliveredAt = FieldValue.serverTimestamp();
       updateData.delivery = deliveryMirror({
         status: "delivered",
-        deliveredAt: admin.firestore.FieldValue.serverTimestamp(),
+        deliveredAt: FieldValue.serverTimestamp(),
       });
       break;
     }
@@ -714,7 +715,7 @@ function computeWebhookEventPatch(
     updateData.delivery = {
       ...(updateData.delivery || deliveryMirror({})),
       riderLocation: riderGps,
-      riderLocationAt: admin.firestore.FieldValue.serverTimestamp(),
+      riderLocationAt: FieldValue.serverTimestamp(),
     };
   }
 
@@ -823,7 +824,7 @@ async function parkDispatchEvent(
         {
           provider,
           status: "needs_review",
-          receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+          receivedAt: FieldValue.serverTimestamp(),
           ...fields,
         },
         { merge: true }
@@ -1003,7 +1004,7 @@ export async function handleDispatchWebhook(
           providerOrderId: providerOrderId || null,
           orderId: orderIdHint || null,
           status: "processed",
-          receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+          receivedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
@@ -1033,7 +1034,7 @@ export async function handleDispatchWebhook(
           orderId: orderIdHint || null,
           status: "parked",
           parkReason,
-          receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+          receivedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
@@ -1123,7 +1124,7 @@ export async function handleDispatchWebhook(
   }
 
   // ---- Order resolution: server map first, hint only when confirmed. ----
-  let orderRef: admin.firestore.DocumentReference | null = null;
+  let orderRef: DocumentReference | null = null;
   let mappedOrderId: string | null = null;
 
   if (providerOrderId) {
@@ -1362,8 +1363,8 @@ export async function handleDispatchWebhook(
                 provider,
                 generation: pending.generation,
                 status: "dispatched",
-                boundAt: admin.firestore.FieldValue.serverTimestamp(),
-                updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                boundAt: FieldValue.serverTimestamp(),
+                updatedAt: FieldValue.serverTimestamp(),
               },
               { merge: true }
             );
@@ -1377,13 +1378,13 @@ export async function handleDispatchWebhook(
                 dispatchError: null,
                 dispatchPendingCorrelation: null,
                 dispatchedBy: "provider_callback",
-                dispatchedAt: admin.firestore.FieldValue.serverTimestamp(),
+                dispatchedAt: FieldValue.serverTimestamp(),
                 ...(provider === "borzo" ? { borzoOrderId: providerOrderId } : {}),
                 ...(provider === "shadowfax" ? { shadowfaxOrderId: providerOrderId } : {}),
                 ...(ignoredAfter
                   ? { delivery: eventPatch.ignoredDeliveryMirror }
                   : { deliveryStatus: "dispatched", ...eventPatch.updateData }),
-                updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                updatedAt: FieldValue.serverTimestamp(),
               },
               { merge: true }
             );

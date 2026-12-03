@@ -10,6 +10,8 @@
     "baseUrl": ".",
     "paths": {
       "firebase-admin": ["../../functions/node_modules/firebase-admin/lib/index.d.ts"],
+      "firebase-admin/app": ["../../functions/node_modules/firebase-admin/lib/app/index.d.ts"],
+      "firebase-admin/auth": ["../../functions/node_modules/firebase-admin/lib/auth/index.d.ts"],
       "firebase-admin/firestore": ["../../functions/node_modules/firebase-admin/lib/firestore/index.d.ts"]
     }
   },

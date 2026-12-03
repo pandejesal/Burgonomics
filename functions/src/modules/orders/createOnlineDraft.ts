@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import { z } from "zod";
 import { db } from "../../core/firebase";
 import {
@@ -200,7 +200,7 @@ export async function retireOnlineDraft(actorUid: string, raw: unknown) {
       if (quoteRef && (await tx.get(quoteRef)).data()?.usedByOrderId === orderId) {
         tx.set(quoteRef, { usedByOrderId: null, usedAt: null }, { merge: true });
       }
-      const stamp = admin.firestore.FieldValue.serverTimestamp();
+      const stamp = FieldValue.serverTimestamp();
       tx.update(orderRef, {
         status: { code: "CANCELLED", label: "Cancelled", kind: "cancelled", terminal: true },
         cancellationReason: "checkout_draft_replaced",
@@ -401,7 +401,7 @@ export async function createOnlineDraft(actorUid: string, raw: unknown): Promise
         currency: "INR",
       };
       const estimatedAt = checkoutEstimatedAt(storeData, input.orderType);
-      const timestamp = admin.firestore.FieldValue.serverTimestamp();
+      const timestamp = FieldValue.serverTimestamp();
       const order: Record<string, any> = {
         id: input.orderId, orderId: input.orderId, customerId: actorUid, userId: actorUid,
         branchId, storeId: input.storeId, shortCode: shortCodePlan.code,

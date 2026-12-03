@@ -37,7 +37,8 @@ import {
   calculatePorterFare,
   estimatePickupMinutes,
 } from "../../core/geo";
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
+import type { DocumentReference } from "firebase-admin/firestore";
 
 export interface PorterQuoteParams {
   pickupLat?: number;
@@ -885,7 +886,7 @@ export async function bookPorterRider(
                 ? "needs_reconciliation"
                 : "dispatch_failed",
             porterDispatchError: err?.message || "Porter booking failed",
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -909,7 +910,7 @@ export async function bookPorterRider(
       riderTrackingUrl: dispatchResult.trackingUrl,
       dispatchGeoSource,
       dispatchedBy: staffName || "unattributed",
-      dispatchedAt: admin.firestore.FieldValue.serverTimestamp(),
+      dispatchedAt: FieldValue.serverTimestamp(),
       // `order.delivery` mirror (customer tracking contract): the customer map
       // reads this path for rider identity + live GPS + tracking link. Real
       // values only, and a NEW booking clears the previous rider's stale GPS.
@@ -924,8 +925,8 @@ export async function bookPorterRider(
         trackingUrl: dispatchResult.trackingUrl || null,
         riderLocation: null,
         riderLocationAt: null,
-        assignedAt: admin.firestore.FieldValue.serverTimestamp(),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        assignedAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       }),
       // A live booking settles any pending rebook request — otherwise the
       // auto-rebook worker would re-dispatch this order with a SECOND carrier
@@ -933,7 +934,7 @@ export async function bookPorterRider(
       needsRebook: false,
       rebookTrigger: null,
       autoRebookAttempts: 0,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
     },
     { merge: true }
   );
@@ -950,7 +951,7 @@ export async function bookPorterRider(
         {
           orderId,
           branchId: order.branchId || null,
-          createdAt: admin.firestore.FieldValue.serverTimestamp(),
+          createdAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
@@ -1014,8 +1015,8 @@ export async function cancelPorterBooking(
       rebookTrigger: "staff_cancelled",
       riderCancellationReason: `Booking cancelled by ${staffName || "Branch Staff"} — confirm cancellation in the Porter dashboard`,
       cancelledBy: staffName || "Branch Staff",
-      cancelledAt: admin.firestore.FieldValue.serverTimestamp(),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      cancelledAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
     },
     { merge: true }
   );
@@ -1142,7 +1143,7 @@ export async function handlePorterWebhook(
           orderId: orderId || null,
           porterOrderId: porterOrderId || null,
           status: "processed",
-          receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+          receivedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
@@ -1168,7 +1169,7 @@ export async function handlePorterWebhook(
               rawEvent: rawEvent || null,
               status: "needs_review",
               reason: "stale_event",
-              receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+              receivedAt: FieldValue.serverTimestamp(),
             },
             { merge: true }
           );
@@ -1196,7 +1197,7 @@ export async function handlePorterWebhook(
             payloadOrderId: porterOrderId || null,
             status: "needs_review",
             reason: "no_order_reference",
-            receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+            receivedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -1234,7 +1235,7 @@ export async function handlePorterWebhook(
             rawEvent: rawEvent || null,
             status: "needs_review",
             reason: "order_id_conflict",
-            receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+            receivedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -1249,7 +1250,7 @@ export async function handlePorterWebhook(
     await markProcessed();
   };
 
-  let orderRef: admin.firestore.DocumentReference | null = null;
+  let orderRef: DocumentReference | null = null;
   if (porterOrderId) {
     try {
       const mapSnap = await db.collection("porter_order_map").doc(String(porterOrderId)).get();
@@ -1287,7 +1288,7 @@ export async function handlePorterWebhook(
                 rawEvent: rawEvent || null,
                 status: "needs_review",
                 reason: "unsafe_order_id",
-                receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+                receivedAt: FieldValue.serverTimestamp(),
               },
               { merge: true }
             );
@@ -1322,7 +1323,7 @@ export async function handlePorterWebhook(
             rawEvent: rawEvent || null,
             status: "needs_review",
             reason: "no_matching_order",
-            receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+            receivedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -1364,7 +1365,7 @@ export async function handlePorterWebhook(
             rawEvent: rawEvent || null,
             status: "needs_review",
             reason: "unknown_event",
-            receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+            receivedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -1436,7 +1437,7 @@ export async function handlePorterWebhook(
     candidates.find((c) => typeof c === "string" && c.trim());
 
   const updateData: Record<string, any> = {
-    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
     porterWebhookEvent: rawEvent,
   };
 
@@ -1478,7 +1479,7 @@ export async function handlePorterWebhook(
       if (!alreadyMoving) {
         updateData.deliveryStatus = "dispatched";
         mirrorPatch.status = "rider_assigned";
-        mirrorPatch.assignedAt = admin.firestore.FieldValue.serverTimestamp();
+        mirrorPatch.assignedAt = FieldValue.serverTimestamp();
       }
       updateData.delivery = deliveryMirror(mirrorPatch);
       break;
@@ -1486,10 +1487,10 @@ export async function handlePorterWebhook(
 
     case "ARRIVED_AT_PICKUP":
       updateData.riderArrivedAtStore = true;
-      updateData.riderArrivedAt = admin.firestore.FieldValue.serverTimestamp();
+      updateData.riderArrivedAt = FieldValue.serverTimestamp();
       updateData.delivery = deliveryMirror({
         status: "at_pickup",
-        riderArrivedAt: admin.firestore.FieldValue.serverTimestamp(),
+        riderArrivedAt: FieldValue.serverTimestamp(),
       });
       break;
 
@@ -1513,10 +1514,10 @@ export async function handlePorterWebhook(
         terminal: true,
       };
       updateData.deliveryStatus = "delivered";
-      updateData.deliveredAt = admin.firestore.FieldValue.serverTimestamp();
+      updateData.deliveredAt = FieldValue.serverTimestamp();
       updateData.delivery = deliveryMirror({
         status: "delivered",
-        deliveredAt: admin.firestore.FieldValue.serverTimestamp(),
+        deliveredAt: FieldValue.serverTimestamp(),
       });
       break;
 
@@ -1554,7 +1555,7 @@ export async function handlePorterWebhook(
     updateData.delivery = {
       ...(updateData.delivery || deliveryMirror({})),
       riderLocation: riderGps,
-      riderLocationAt: admin.firestore.FieldValue.serverTimestamp(),
+      riderLocationAt: FieldValue.serverTimestamp(),
     };
   }
 
@@ -1715,8 +1716,8 @@ export async function manualBranchDispatch(params: ManualBranchDispatchParams) {
 
   const manualWrite = {
     ...manualFields,
-    dispatchedAt: admin.firestore.FieldValue.serverTimestamp(),
-    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    dispatchedAt: FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
   };
 
   const storedManualSummary = (d: any) => ({
@@ -1918,7 +1919,7 @@ export async function pollActivePorterOrdersWorker(): Promise<{
             needsRebook: true,
             porterPollCount: failCount,
             porterLastPollError: reason,
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -1951,8 +1952,8 @@ export async function pollActivePorterOrdersWorker(): Promise<{
           {
             porterPollCount: failCount,
             porterLastPollError: reason,
-            lastPolledAt: admin.firestore.FieldValue.serverTimestamp(),
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            lastPolledAt: FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -1971,8 +1972,8 @@ export async function pollActivePorterOrdersWorker(): Promise<{
                 terminal: false,
               },
               deliveryStatus: "in_transit",
-              lastPolledAt: admin.firestore.FieldValue.serverTimestamp(),
-              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+              lastPolledAt: FieldValue.serverTimestamp(),
+              updatedAt: FieldValue.serverTimestamp(),
             },
             { merge: true }
           );
@@ -1996,8 +1997,8 @@ export async function pollActivePorterOrdersWorker(): Promise<{
           const driver = data.driver_details || data.driver || {};
 
           const updatePayload: Record<string, any> = {
-            lastPolledAt: admin.firestore.FieldValue.serverTimestamp(),
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            lastPolledAt: FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           };
 
           if (driver.name) updatePayload.riderName = driver.name;

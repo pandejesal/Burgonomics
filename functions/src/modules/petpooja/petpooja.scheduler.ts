@@ -1,5 +1,5 @@
 ﻿import { db } from "../../core/firebase";
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import * as logger from "firebase-functions/logger";
 import { syncPetpoojaMenu } from "./menuSyncWebhook";
 import {
@@ -220,7 +220,7 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
                 petpoojaPushClaimedAt: null,
                 lastPetpoojaError:
                   "Processing claim expired (potential crash during vendor POST) — parked for manual reconciliation to prevent duplicate KOT",
-                updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                updatedAt: FieldValue.serverTimestamp(),
               },
               { merge: true }
             );
@@ -596,7 +596,7 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
                       petpoojaNextRetryAtMs: petpoojaRetryScheduledAtMs(
                         Number(data.petpoojaRetryCount) || 0
                       ),
-                      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                      updatedAt: FieldValue.serverTimestamp(),
                     },
                     { merge: true }
                   );
@@ -661,7 +661,7 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
                 {
                   petpoojaStatus: "failed",
                   kotSyncFailed: true,
-                  updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                  updatedAt: FieldValue.serverTimestamp(),
                 },
                 { merge: true }
               );
@@ -717,4 +717,3 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
 
   return { retriedCount, failedCount };
 }
-

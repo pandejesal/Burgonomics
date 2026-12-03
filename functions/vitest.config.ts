@@ -68,14 +68,23 @@ export default defineConfig({
   },
   resolve: {
     alias: [
-      {
-        find: "firebase-admin/firestore",
-        replacement: path.resolve(__dirname, "node_modules/firebase-admin/lib/firestore/index.js"),
-      },
-      {
-        find: "firebase-admin",
-        replacement: path.resolve(__dirname, "node_modules/firebase-admin/lib/index.js"),
-      },
+      // B6-S1: ops tooling moved out of the deploy path (scripts/backfill/) still
+      // imports the bare `firebase-admin` specifier. From outside the package root
+      // Node/Vite resolution cannot walk up into functions/node_modules, so alias
+      // it (and each modular subpath the source imports) to the same files every
+      // other test already resolves. No behavior change for existing suites —
+      // identical module code.
+      //
+      // The patterns are ANCHORED: Vite matches a string alias as a PATH PREFIX,
+      // so a bare `"firebase-admin"` entry would also capture
+      // `firebase-admin/firestore` and resolve it to `.../lib/index.js/firestore`.
+      { find: /^firebase-admin$/, replacement: path.resolve(__dirname, "node_modules/firebase-admin/lib/index.js") },
+      { find: /^firebase-admin\/app$/, replacement: path.resolve(__dirname, "node_modules/firebase-admin/lib/app/index.js") },
+      { find: /^firebase-admin\/app-check$/, replacement: path.resolve(__dirname, "node_modules/firebase-admin/lib/app-check/index.js") },
+      { find: /^firebase-admin\/auth$/, replacement: path.resolve(__dirname, "node_modules/firebase-admin/lib/auth/index.js") },
+      { find: /^firebase-admin\/firestore$/, replacement: path.resolve(__dirname, "node_modules/firebase-admin/lib/firestore/index.js") },
+      { find: /^firebase-admin\/messaging$/, replacement: path.resolve(__dirname, "node_modules/firebase-admin/lib/messaging/index.js") },
+      { find: /^firebase-admin\/storage$/, replacement: path.resolve(__dirname, "node_modules/firebase-admin/lib/storage/index.js") },
       {
         find: "@burgonomics/shared",
         replacement: path.resolve(__dirname, "../shared/src"),

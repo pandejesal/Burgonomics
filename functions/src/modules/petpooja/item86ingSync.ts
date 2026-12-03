@@ -2,7 +2,7 @@ import { db } from "../../core/firebase";
 import { captureErrorSnapshot } from "../../core/errors";
 import { config, assertLivePetpoojaContext } from "../../config/env";
 import { getPetpoojaConfig, assertPetpoojaEnabled } from "./client";
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import { assertBranchAccess, type StaffCaller } from "../../core/middleware";
 import { isSafeDocId } from "../../core/security";
 import {
@@ -442,7 +442,7 @@ export async function handlePetpoojaStockWebhook(
               rawInStock: typeof in_stock === "object" ? null : in_stock ?? null,
               trusted: false,
               reason: "unauthenticated Petpooja 86ing webhook — stock not applied",
-              receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+              receivedAt: FieldValue.serverTimestamp(),
             },
             { merge: true }
           );
@@ -632,7 +632,7 @@ async function applyStockToggleForItem(
         rawInStock: in_stock !== undefined ? (typeof in_stock === "object" ? null : in_stock) : null,
         status: "needs_review",
         reason: `restID ${typeof rest_id === "string" ? rest_id.slice(0, 64) : "(empty)"} did not resolve to a linked branch`,
-        receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+        receivedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
@@ -661,7 +661,7 @@ async function applyStockToggleForItem(
         rawInStock: in_stock !== undefined ? (typeof in_stock === "object" ? null : in_stock) : null,
         status: "needs_review",
         reason: `product ${productId} does not exist in canonical products`,
-        receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+        receivedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
@@ -694,7 +694,7 @@ async function applyStockToggleForItem(
         rawInStock: in_stock !== undefined ? (typeof in_stock === "object" ? null : in_stock) : null,
         status: "needs_review",
         reason: `product ${productId} ownership mismatch (branch: ${prodData.branchId} vs ${branchId}, item: ${prodData.petpoojaItemId || prodData.itemId} vs ${item_id})`,
-        receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+        receivedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
@@ -748,8 +748,8 @@ async function applyStockToggleForItem(
           // The POS owns stock while the outlet is linked: an app-side
           // sold-out timer must not resurrect what the till just 86'd.
           ...POS_STOCK_SUPERSEDES_TIMER,
-          lastPetpoojaSync: admin.firestore.FieldValue.serverTimestamp(),
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          lastPetpoojaSync: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         };
 
         // Idempotence: the value ALREADY held by the canonical doc is the
@@ -769,7 +769,7 @@ async function applyStockToggleForItem(
           if (hasAppSoldOutTimer(freshData)) {
             const timerPatch = {
               ...POS_STOCK_SUPERSEDES_TIMER,
-              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+              updatedAt: FieldValue.serverTimestamp(),
             };
             if (initialUpdateTime) {
               tx.update(productRef, timerPatch, { lastUpdateTime: initialUpdateTime });
@@ -836,7 +836,7 @@ async function applyStockToggleForItem(
             if (hasAppSoldOutTimer(freshData)) {
               const timerPatch = {
                 ...POS_STOCK_SUPERSEDES_TIMER,
-                updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                updatedAt: FieldValue.serverTimestamp(),
               };
               if (initialUpdateTime) {
                 await productRef.update(timerPatch, { lastUpdateTime: initialUpdateTime });
@@ -856,8 +856,8 @@ async function applyStockToggleForItem(
               // Same rule as the transactional path above: the POS toggle
               // cancels any app-side sold-out timer.
               ...POS_STOCK_SUPERSEDES_TIMER,
-              lastPetpoojaSync: admin.firestore.FieldValue.serverTimestamp(),
-              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+              lastPetpoojaSync: FieldValue.serverTimestamp(),
+              updatedAt: FieldValue.serverTimestamp(),
             };
             if (initialUpdateTime) {
               await productRef.update(updateData, { lastUpdateTime: initialUpdateTime });
@@ -905,7 +905,7 @@ async function applyStockToggleForItem(
         rawInStock: in_stock !== undefined ? (typeof in_stock === "object" ? null : in_stock) : null,
         status: "needs_review",
         reason: "concurrent stock update",
-        receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+        receivedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
@@ -932,7 +932,7 @@ async function applyStockToggleForItem(
         rawInStock: in_stock !== undefined ? (typeof in_stock === "object" ? null : in_stock) : null,
         status: "needs_review",
         reason: `product ${productId} ownership mismatch on write`,
-        receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+        receivedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
@@ -1028,8 +1028,8 @@ export async function pushItemStockToPetpooja(
       if (prodSnap.exists) {
         await db.collection("products").doc(productId).update({
           inStock: inStock,
-          lastPetpoojaStockPush: admin.firestore.FieldValue.serverTimestamp(),
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          lastPetpoojaStockPush: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         });
       }
     } catch {
@@ -1321,9 +1321,9 @@ export async function pushItemStockToPetpooja(
 
           const updateData = {
             inStock: inStock,
-            lastPetpoojaStockPush: admin.firestore.FieldValue.serverTimestamp(),
-            lastPetpoojaSync: admin.firestore.FieldValue.serverTimestamp(),
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            lastPetpoojaStockPush: FieldValue.serverTimestamp(),
+            lastPetpoojaSync: FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           };
 
           if (pushToken) {
@@ -1376,9 +1376,9 @@ export async function pushItemStockToPetpooja(
             } else {
               const updateData = {
                 inStock: inStock,
-                lastPetpoojaStockPush: admin.firestore.FieldValue.serverTimestamp(),
-                lastPetpoojaSync: admin.firestore.FieldValue.serverTimestamp(),
-                updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                lastPetpoojaStockPush: FieldValue.serverTimestamp(),
+                lastPetpoojaSync: FieldValue.serverTimestamp(),
+                updatedAt: FieldValue.serverTimestamp(),
               };
               if (initialUpdateTime) {
                 await productRef.update(updateData, { lastUpdateTime: initialUpdateTime });
@@ -1932,7 +1932,7 @@ export async function handlePetpoojaStoreStatus(
             storeStatusSource: "petpooja",
             storeStatusReason: reason,
             storeTurnOnAt: turnOnAt,
-            storeStatusUpdatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            storeStatusUpdatedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -1952,7 +1952,7 @@ export async function handlePetpoojaStoreStatus(
             turnOnAt,
             storeStatusReason: reason,
             storeStatusSource: "petpooja",
-            storeStatusUpdatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            storeStatusUpdatedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -1965,7 +1965,7 @@ export async function handlePetpoojaStoreStatus(
             {
               isOpen: desiredOpen,
               storeStatusSource: "petpooja",
-              storeStatusUpdatedAt: admin.firestore.FieldValue.serverTimestamp(),
+              storeStatusUpdatedAt: FieldValue.serverTimestamp(),
             },
             { merge: true }
           );
@@ -2031,7 +2031,7 @@ async function recordStoreStatusEvent(
           branchId,
           storeStatus,
           trusted,
-          receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+          receivedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
@@ -2193,7 +2193,7 @@ export async function handlePetpoojaWebhook(
             // A hint row is allowed for an unverified caller (it changes no
             // canonical state), but triage must be able to tell them apart.
             trusted,
-            receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+            receivedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -2337,7 +2337,7 @@ export async function handlePetpoojaWebhook(
             status: "needs_review",
             trusted,
             reason: parkReason,
-            receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+            receivedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -2415,7 +2415,7 @@ export async function handlePetpoojaWebhook(
                   boundedParkedString(payload.status || payload.order_status, PARKED_STATUS_MAX_CHARS)
                 )}" refused — a credential is required to complete or cancel an order`
               : "unauthenticated Petpooja callback — canonical state not applied",
-            receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+            receivedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -2490,7 +2490,7 @@ export async function handlePetpoojaWebhook(
             detail: `unauthenticated terminal status "${String(
               boundedParkedString(rawStatus, PARKED_STATUS_MAX_CHARS)
             )}" refused — a credential is required to complete or cancel an order`,
-            receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+            receivedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -2694,7 +2694,7 @@ export async function handlePetpoojaWebhook(
     // says "the POS sent no status"), and a falsy-but-real `0` is preserved.
     const updateData: Record<string, any> = {
       petpoojaKitchenStatus: rawStatus ?? null,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
     };
 
     const accepting = canonicalStatus !== "cancelled" && canonicalStatus !== "unknown";
@@ -2732,7 +2732,7 @@ export async function handlePetpoojaWebhook(
         (resolvedBy === "client-legacy" && callbackOrderId))
     ) {
       updateData.petpoojaAcceptedNoId = true;
-      updateData.petpoojaAcceptedNoIdAt = admin.firestore.FieldValue.serverTimestamp();
+      updateData.petpoojaAcceptedNoIdAt = FieldValue.serverTimestamp();
       updateData.petpoojaCallbackAck = JSON.stringify(payload).slice(0, 500);
       updateData.petpoojaAcceptedNoIdSource =
         resolvedBy === "client-callback" ? "callback_client_ref" : "callback_unproven_id";
@@ -2785,7 +2785,7 @@ export async function handlePetpoojaWebhook(
 
     let refundData: Record<string, any> | null = null;
     if (canonicalStatus === "cancelled") {
-      updateData.cancelledAt = admin.firestore.FieldValue.serverTimestamp();
+      updateData.cancelledAt = FieldValue.serverTimestamp();
       updateData.cancellationReason =
         payload.cancel_reason || payload.reason || "Cancelled by kitchen operator in Petpooja POS";
 
@@ -2807,8 +2807,8 @@ export async function handlePetpoojaWebhook(
             detail:
               payload.cancel_reason || payload.reason || "Cancelled by kitchen operator in Petpooja POS",
             status: "PENDING",
-            createdAt: admin.firestore.FieldValue.serverTimestamp(),
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            createdAt: FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           };
           updateData["payment.refundStatus"] = "PENDING_APPROVAL";
         }
@@ -2861,7 +2861,7 @@ export async function handlePetpoojaWebhook(
             detail: `unauthenticated terminal status "${String(
               boundedParkedString(refusedStatus, PARKED_STATUS_MAX_CHARS)
             )}" refused — a credential is required to complete or cancel an order`,
-            receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+            receivedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -2991,7 +2991,7 @@ export async function handlePetpoojaWebhook(
               restId: restIdRaw || null,
               status: "needs_review",
               reason: `order belongs to branch ${txOutcome.orderBranch || "none"}, outside callback outlet ${txOutcome.claimedBranch || "UNLINKED"}`,
-              receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+              receivedAt: FieldValue.serverTimestamp(),
             },
             { merge: true }
           );
@@ -3022,7 +3022,7 @@ export async function handlePetpoojaWebhook(
               restId: restIdRaw || null,
               status: "needs_review",
               reason: `POS id ${txOutcome.posOrderId} binding mismatch in transaction (current: ${txOutcome.currentPosOrderId || "none"})`,
-              receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+              receivedAt: FieldValue.serverTimestamp(),
             },
             { merge: true }
           );
@@ -3181,7 +3181,7 @@ export async function handlePetpoojaWebhook(
               restId: restIdRaw || null,
               status: "needs_review",
               reason: `order belongs to branch ${plan.orderBranch || "none"}, outside callback outlet ${plan.claimedBranch || "UNLINKED"}`,
-              receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+              receivedAt: FieldValue.serverTimestamp(),
             },
             { merge: true }
           );
@@ -3211,7 +3211,7 @@ export async function handlePetpoojaWebhook(
               restId: restIdRaw || null,
               status: "needs_review",
               reason: `POS id ${plan.posOrderId} binding mismatch in fallback (current: ${plan.currentPosOrderId || "none"})`,
-              receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+              receivedAt: FieldValue.serverTimestamp(),
             },
             { merge: true }
           );

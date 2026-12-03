@@ -56,6 +56,20 @@ vi.mock("firebase-admin", () => {
   };
 });
 
+// The source now imports the modular subpath entrypoints, so project the
+// legacy root-namespace double above onto each of them.
+// See tests/helpers/firebaseAdminMock.ts for the pass-through rules.
+async function __adminModules() {
+  const { moduleMocks } = await import("./helpers/firebaseAdminMock");
+  return moduleMocks(await import("firebase-admin"));
+}
+vi.mock("firebase-admin/app", async () => (await __adminModules()).app);
+vi.mock("firebase-admin/firestore", async () => (await __adminModules()).firestore);
+vi.mock("firebase-admin/auth", async () => (await __adminModules()).auth);
+vi.mock("firebase-admin/messaging", async () => (await __adminModules()).messaging);
+vi.mock("firebase-admin/storage", async () => (await __adminModules()).storage);
+vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appCheck);
+
 import { writeAuditLog } from "../src/modules/audit/auditLog";
 
 describe("Readiness-7: server audit writer", () => {

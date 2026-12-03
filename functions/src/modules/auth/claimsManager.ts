@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { auth, db } from "../../core/firebase";
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
+import type { DecodedIdToken } from "firebase-admin/auth";
 
 export const APP_USER_ROLES = [
   "brand_owner",
@@ -74,7 +75,7 @@ export function validateAndNormalizeRole(rawRole: string): AppUserRole {
  * Asserts that the caller has sufficient superadmin / brand privileges to assign RBAC roles.
  */
 export function assertCallerCanAssignRole(
-  callerClaims?: admin.auth.DecodedIdToken | { role?: string; isBrandAdmin?: boolean } | null
+  callerClaims?: DecodedIdToken | { role?: string; isBrandAdmin?: boolean } | null
 ): void {
   if (!callerClaims) {
     throw new Error("Caller authorization required: Missing authentication token.");
@@ -149,7 +150,7 @@ export async function setUserCustomClaims(
     branchIds?: string[];
     cityIds?: string[];
   },
-  caller?: admin.auth.DecodedIdToken | { role?: string; isBrandAdmin?: boolean } | null
+  caller?: DecodedIdToken | { role?: string; isBrandAdmin?: boolean } | null
 ): Promise<SetClaimsResult> {
   // In-function authz: deny first, even if the HTTP route was miswired.
   assertCallerCanAssignRole(caller ?? null);
@@ -202,8 +203,8 @@ export async function setUserCustomClaims(
         cityIds,
         isStaff: claims.isStaff,
         isBrandAdmin: claims.isBrandAdmin,
-        claimsUpdatedAt: admin.firestore.FieldValue.serverTimestamp(),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        claimsUpdatedAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
@@ -219,8 +220,8 @@ export async function setUserCustomClaims(
         role: validatedRole,
         branchIds,
         cityIds,
-        claimsUpdatedAt: admin.firestore.FieldValue.serverTimestamp(),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        claimsUpdatedAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
@@ -254,7 +255,7 @@ export async function setUserCustomClaims(
  * Full RBAC role assignment workflow with caller privilege verification and Zod validation.
  */
 export async function assignUserRole(
-  callerClaims: admin.auth.DecodedIdToken | { role?: string; isBrandAdmin?: boolean } | null | undefined,
+  callerClaims: DecodedIdToken | { role?: string; isBrandAdmin?: boolean } | null | undefined,
   input: unknown
 ): Promise<SetClaimsResult> {
   // 1. Check caller privilege
@@ -280,7 +281,7 @@ export async function assignUserRole(
  * Revokes all elevated RBAC privileges, resetting the user to default 'customer' claims.
  */
 export async function revokeUserRole(
-  callerClaims: admin.auth.DecodedIdToken | { role?: string; isBrandAdmin?: boolean } | null | undefined,
+  callerClaims: DecodedIdToken | { role?: string; isBrandAdmin?: boolean } | null | undefined,
   targetUid: string
 ): Promise<SetClaimsResult> {
   assertCallerCanAssignRole(callerClaims);

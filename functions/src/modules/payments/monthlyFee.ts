@@ -1,4 +1,4 @@
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 import { captureErrorSnapshot } from "../../core/errors";
 import { DEFAULT_MONTHLY_FEE_RUPEES } from "./branchPricing";
@@ -176,12 +176,12 @@ export function applyRefundToMonthlyFee(
     ledgerRef,
     {
       ...(deltaRelease > 0
-        ? { feeCollectedPaise: admin.firestore.FieldValue.increment(-deltaRelease) }
+        ? { feeCollectedPaise: FieldValue.increment(-deltaRelease) }
         : {}),
       ...(deltaRefund > 0
-        ? { razorpayRefundedPaise: admin.firestore.FieldValue.increment(deltaRefund) }
+        ? { razorpayRefundedPaise: FieldValue.increment(deltaRefund) }
         : {}),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
     },
     { merge: true }
   );
@@ -195,7 +195,7 @@ export function applyRefundToMonthlyFee(
         refundLedgeredPaise:
           Math.max(0, Number(hold.refundLedgeredPaise) || 0) + deltaRefund,
       },
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
     },
     { merge: true }
   );

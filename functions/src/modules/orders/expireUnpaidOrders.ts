@@ -1,5 +1,5 @@
 import { db } from "../../core/firebase";
-import * as admin from "firebase-admin";
+import { FieldPath } from "firebase-admin/firestore";
 import { captureErrorSnapshot } from "../../core/errors";
 import { getRazorpayClient } from "../payments/razorpayClient";
 import { bumpOrderStatus } from "./orderStatus";
@@ -89,7 +89,7 @@ async function readPlacedPage(cursorId: string): Promise<any[]> {
   const canPage =
     typeof query?.orderBy === "function" && typeof query?.startAfter === "function";
   if (canPage) {
-    query = query.orderBy(admin.firestore.FieldPath.documentId());
+    query = query.orderBy(FieldPath.documentId());
     if (cursorId) query = query.startAfter(cursorId);
   } else if (cursorId) {
     return [];
@@ -201,7 +201,7 @@ async function boundGatewayOrderIds(orderId: string): Promise<string[]> {
     const canPage =
       typeof query?.orderBy === "function" && typeof query?.startAfter === "function";
     if (canPage) {
-      query = query.orderBy(admin.firestore.FieldPath.documentId());
+      query = query.orderBy(FieldPath.documentId());
       if (cursorId) query = query.startAfter(cursorId);
     } else if (cursorId) {
       // A stub without keyset paging already served the one bounded page.

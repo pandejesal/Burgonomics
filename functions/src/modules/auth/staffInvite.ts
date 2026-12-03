@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { auth, db } from "../../core/firebase";
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
+import type { DecodedIdToken } from "firebase-admin/auth";
 import {
   setUserCustomClaims,
   validateAndNormalizeRole,
@@ -36,7 +37,7 @@ export interface InviteStaffResult {
 }
 
 type Caller =
-  | admin.auth.DecodedIdToken
+  | DecodedIdToken
   | { role?: string; isBrandAdmin?: boolean }
   | null
   | undefined;
@@ -112,8 +113,8 @@ export async function inviteStaffMember(
         cityIds: input.cityIds,
         ...(profileExisted ? {} : { active: true }),
         invitedBy: (caller as any)?.uid || null,
-        invitedAt: admin.firestore.FieldValue.serverTimestamp(),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        invitedAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );

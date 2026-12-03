@@ -1,4 +1,4 @@
-import * as admin from "firebase-admin";
+import { FieldPath, FieldValue } from "firebase-admin/firestore";
 import * as crypto from "node:crypto";
 import { db } from "../../core/firebase";
 import { captureErrorSnapshot } from "../../core/errors";
@@ -79,7 +79,7 @@ function mergeWithoutKey(
   const next: Record<string, any> = { ...(current || {}) };
   if (!Object.prototype.hasOwnProperty.call(next, key)) return next;
   delete next[key];
-  next[key] = admin.firestore.FieldValue.delete();
+  next[key] = FieldValue.delete();
   return next;
 }
 
@@ -125,7 +125,7 @@ export async function findOrderForFailedRefund(
   // merge-set the literal dotted field name, which a plain dotted `where` reads
   // as a nested path. An unreadable legacy lookup is not fatal here — the
   // caller parks the event visibly in `unmatched_payments`, never silently.
-  const FieldPathCtor: any = (admin as any)?.firestore?.FieldPath;
+  const FieldPathCtor: any = FieldPath;
   if (docs.length === 0 && typeof FieldPathCtor === "function") {
     try {
       const legacy = await db
@@ -250,7 +250,7 @@ export async function releaseFailedRefund(
             failureReason: reason,
             failedAt: Date.now(),
             attemptGeneration: (Number(requestData.attemptGeneration) || 1) + 1,
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -262,8 +262,8 @@ export async function releaseFailedRefund(
             status: "FAILED",
             gatewayStatus: "failed",
             failureReason: reason,
-            failedAt: admin.firestore.FieldValue.serverTimestamp(),
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            failedAt: FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -367,8 +367,8 @@ export async function releaseFailedRefund(
         },
         ...(ownsPendingMarker
           ? {
-              refundPendingGatewayId: admin.firestore.FieldValue.delete(),
-              refundPendingSince: admin.firestore.FieldValue.delete(),
+              refundPendingGatewayId: FieldValue.delete(),
+              refundPendingSince: FieldValue.delete(),
             }
           : {}),
         refundObligation: obligationWasInFlight
@@ -377,16 +377,16 @@ export async function releaseFailedRefund(
               status: "FAILED",
               failedRefundId: refundId,
               failureReason: reason,
-              failedAt: admin.firestore.FieldValue.serverTimestamp(),
+              failedAt: FieldValue.serverTimestamp(),
             }
           : priorObligation,
         refundLastFailure: {
           gatewayRefundId: refundId,
           reason,
           eventId,
-          at: admin.firestore.FieldValue.serverTimestamp(),
+          at: FieldValue.serverTimestamp(),
         },
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
@@ -403,7 +403,7 @@ export async function releaseFailedRefund(
           // key would return the failure again. The retry derives a NEW key from
           // this generation (see autoRefund).
           attemptGeneration: (Number(requestData.attemptGeneration) || 1) + 1,
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
@@ -415,8 +415,8 @@ export async function releaseFailedRefund(
           status: "FAILED",
           gatewayStatus: "failed",
           failureReason: reason,
-          failedAt: admin.firestore.FieldValue.serverTimestamp(),
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          failedAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );

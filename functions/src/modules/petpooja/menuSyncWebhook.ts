@@ -10,7 +10,7 @@ import {
   hasPricedVariation,
   variationAddonContract,
 } from "./menuMapper";
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import { assertBranchAccess, type StaffCaller } from "../../core/middleware";
 import { loadBranchSecrets } from "../branches/branchSecrets";
 
@@ -553,7 +553,7 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
           version: "live",
           startedAt: new Date().toISOString(),
           finishedAt: new Date().toISOString(),
-          createdAt: admin.firestore.FieldValue.serverTimestamp(),
+          createdAt: FieldValue.serverTimestamp(),
           duration: "live",
           created: 0,
           updated: 0,
@@ -943,8 +943,8 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       // Delivery filters products by this restId (stores/{id}.petpoojaRestId
       // must equal the branch's restId once outlets are linked — Runbook §5).
       restId,
-      lastPetpoojaSync: admin.firestore.FieldValue.serverTimestamp(),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      lastPetpoojaSync: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
     };
 
     batch.set(productRef, productPayload, { merge: true });
@@ -1211,7 +1211,7 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
                 delistedAt: null,
                 ghostRetired: false,
                 ghostRetiredAt: null,
-                updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                updatedAt: FieldValue.serverTimestamp(),
               },
             }))
           );
@@ -1230,12 +1230,12 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
                 // stock today", it is gone from the source of truth. The marker
                 // says so, and is cleared if it ever comes back.
                 delistedFromPos: true,
-                delistedAt: admin.firestore.FieldValue.serverTimestamp(),
+                delistedAt: FieldValue.serverTimestamp(),
                 // Legacy mirror for any operator query written against the
                 // previous tombstone flag; both are cleared on re-appearance.
                 ghostRetired: true,
-                ghostRetiredAt: admin.firestore.FieldValue.serverTimestamp(),
-                updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                ghostRetiredAt: FieldValue.serverTimestamp(),
+                updatedAt: FieldValue.serverTimestamp(),
               },
             }))
           );
@@ -1294,7 +1294,7 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
 
   await db.collection("branches").doc(branchId).set(
     {
-      lastPetpoojaSync: admin.firestore.FieldValue.serverTimestamp(),
+      lastPetpoojaSync: FieldValue.serverTimestamp(),
       // A refused, skipped or failed prune must NOT lower the recorded
       // catalogue size: that field is the guard's own memory of how many SKUs
       // this branch has, and lowering it on a partial/empty feed would disarm
@@ -1308,7 +1308,7 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
         ? {
             packaging: {
               ...packagingInfo.packaging,
-              syncedAt: admin.firestore.FieldValue.serverTimestamp(),
+              syncedAt: FieldValue.serverTimestamp(),
             },
           }
         : {}),
@@ -1320,10 +1320,10 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
             petpoojaTaxes: taxCatalogue.rows,
             petpoojaTaxesSource: "menu_push",
             petpoojaTaxesUnsupportedRowCount: taxCatalogue.unsupported || 0,
-            petpoojaTaxesUpdatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            petpoojaTaxesUpdatedAt: FieldValue.serverTimestamp(),
           }
         : {}),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
     },
     { merge: true }
   );
@@ -1352,7 +1352,7 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       version: "live",
       startedAt: new Date().toISOString(),
       finishedAt: new Date().toISOString(),
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      createdAt: FieldValue.serverTimestamp(),
       duration: "live",
       created: validItemsCount,
       updated: 0,

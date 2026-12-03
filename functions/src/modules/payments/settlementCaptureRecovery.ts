@@ -1,4 +1,5 @@
-import { db, admin } from "../../core/firebase";
+import { db } from "../../core/firebase";
+import { FieldPath, FieldValue } from "firebase-admin/firestore";
 import { randomUUID } from "node:crypto";
 import { captureErrorSnapshot } from "../../core/errors";
 import { withSchedulerLock } from "../../core/schedulerLock";
@@ -45,7 +46,7 @@ function paymentIdOf(order: FirebaseFirestore.DocumentData | undefined): string 
 
 async function isBound(id: string, paymentId: string, tx?: FirebaseFirestore.Transaction): Promise<boolean> {
   const orders = db.collection("orders");
-  const queries = [PAYMENT_FIELD, new admin.firestore.FieldPath(PAYMENT_FIELD)].map(path => orders.where(path, "==", paymentId).limit(2));
+  const queries = [PAYMENT_FIELD, new FieldPath(PAYMENT_FIELD)].map(path => orders.where(path, "==", paymentId).limit(2));
   const matches = await Promise.all(queries.map(q => tx ? tx.get(q) : q.get()));
   const ids = new Set(matches.flatMap(s => s.docs.map(d => d.id)));
   return ids.size === 1 && ids.has(id);
@@ -178,7 +179,7 @@ export async function resolveCaptureNotCaptured(input: {
     const resolution = { uid: caller.uid, email: caller.email ?? null, atMs: now, reason,
       providerStatus: provider.status, providerCaptured: false, providerCreatedAtMs: created, decision: "not_captured" };
     tx.update(ref, { settlementCaptureState: "not_captured", settlementCaptureUnresolved: false,
-      settlementEffectiveAtMs: admin.firestore.FieldValue.delete(), settlementResolutionVersion: version, settlementResolution: resolution });
+      settlementEffectiveAtMs: FieldValue.delete(), settlementResolutionVersion: version, settlementResolution: resolution });
     tx.create(db.collection(CAPTURE_RESOLUTIONS).doc(`${orderId}_${version}`), { orderId, paymentId, branchId: fresh?.branchId ?? null, ...resolution });
     tx.set(issueRef, { orderId, paymentId, status: "resolved", closedAtMs: now, closedBy: caller.uid,
       providerStatus: provider.status, providerCaptured: false }, { merge: true });
@@ -237,7 +238,7 @@ async function finishPending(orderId: string): Promise<boolean> {
           delete jobs[orderId];
           if (Object.keys(jobs).length) tx.update(marker, { pending: jobs });
           else tx.delete(marker);
-          tx.update(jobRef, { pendingRegeneration: months.length ? { ...current, months } : admin.firestore.FieldValue.delete(), regenerationPending: months.length > 0 });
+          tx.update(jobRef, { pendingRegeneration: months.length ? { ...current, months } : FieldValue.delete(), regenerationPending: months.length > 0 });
         });
       });
       if (lock.ran) remaining = remaining.filter(m => m !== month);

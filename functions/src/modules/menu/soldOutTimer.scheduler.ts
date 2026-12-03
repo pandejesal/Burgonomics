@@ -1,5 +1,5 @@
 import { db } from "../../core/firebase";
-import * as admin from "firebase-admin";
+import { FieldValue, Timestamp } from "firebase-admin/firestore";
 import * as logger from "firebase-functions/logger";
 import { isPetpoojaEnabled } from "../petpooja/client";
 import { pushItemStockToPetpooja } from "../petpooja/item86ingSync";
@@ -121,7 +121,6 @@ export function availabilityForPosPush(product: any): boolean {
 
 /** Query cutoff. Tolerates a datastore shim without `Timestamp.fromMillis`. */
 function cutoffValue(nowMs: number): any {
-  const Timestamp: any = (admin.firestore as any)?.Timestamp;
   if (Timestamp && typeof Timestamp.fromMillis === "function") {
     return Timestamp.fromMillis(nowMs);
   }
@@ -137,9 +136,9 @@ function restorePatch(nowMs: number): Record<string, any> {
     disabledUntil: null,
     eightSixDuration: null,
     eightSixReason: null,
-    autoRestoredAt: admin.firestore.FieldValue.serverTimestamp(),
+    autoRestoredAt: FieldValue.serverTimestamp(),
     autoRestoreDueAtMs: nowMs,
-    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
   };
 }
 
@@ -153,10 +152,10 @@ function clearStaleTimerPatch(nowMs: number, reason: "already_available" | "deli
     disabledUntil: null,
     eightSixDuration: null,
     eightSixReason: null,
-    autoRestoreSkippedAt: admin.firestore.FieldValue.serverTimestamp(),
+    autoRestoreSkippedAt: FieldValue.serverTimestamp(),
     autoRestoreSkipDueAtMs: nowMs,
     autoRestoreSkipReason: reason,
-    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
   };
 }
 
@@ -274,7 +273,7 @@ async function recordPosSyncOutcome(docId: string, outcome: "synced" | "skipped"
     await db.collection("products").doc(docId).set(
       {
         lastAutoRestorePosSync: outcome,
-        lastAutoRestorePosSyncAt: admin.firestore.FieldValue.serverTimestamp(),
+        lastAutoRestorePosSyncAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );

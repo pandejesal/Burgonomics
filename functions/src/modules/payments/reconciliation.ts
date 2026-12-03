@@ -1,4 +1,5 @@
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
+import type { DocumentReference } from "firebase-admin/firestore";
 
 /**
  * Customer-visible states for a payment we could not apply to its order.
@@ -37,7 +38,7 @@ export interface OrderReconciliationInfo {
  *   unapplied, and staff resolution clears it explicitly.
  */
 export async function markOrderReconciliation(
-  orderRef: admin.firestore.DocumentReference,
+  orderRef: DocumentReference,
   info: OrderReconciliationInfo
 ): Promise<void> {
   try {
@@ -47,7 +48,7 @@ export async function markOrderReconciliation(
           state: info.state,
           reason: info.reason,
           razorpayPaymentId: info.razorpayPaymentId || null,
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         },
       },
       { merge: true }
@@ -98,7 +99,7 @@ export function buildTerminalCaptureParkPayload(
     amount: typeof amountPaise === "number" ? amountPaise / 100 : null,
     currency: "INR",
     claimedOrderId: orderId,
-    receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+    receivedAt: FieldValue.serverTimestamp(),
     status: "needs_review",
     reason,
     orderStatus: orderStatus || null,
@@ -114,7 +115,7 @@ export function buildOrderReconciliationPayload(
       state: info.state,
       reason: info.reason,
       razorpayPaymentId: info.razorpayPaymentId || null,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
     },
   };
 }
@@ -233,7 +234,7 @@ export async function claimCapturedPaymentInTx(
       amountPaise: typeof amountPaise === "number" ? amountPaise : null,
       eventId: eventId || null,
       claimedAt: typeof nowMs === "number" ? nowMs : Date.now(),
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      createdAt: FieldValue.serverTimestamp(),
     },
     { merge: false }
   );
@@ -254,5 +255,4 @@ export async function parkTerminalPaymentCapture(
   const payload = buildTerminalCaptureParkPayload(params);
   await db.collection("unmatched_payments").doc(docId).set(payload, { merge: true });
 }
-
 

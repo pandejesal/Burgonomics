@@ -2,7 +2,8 @@ import { Request, Response, NextFunction } from "express";
 import { auth, db } from "./firebase";
 import { config } from "../config/env";
 import { timingSafeEqual } from "./security";
-import * as admin from "firebase-admin";
+import type { Transaction } from "firebase-admin/firestore";
+import type { DecodedIdToken } from "firebase-admin/auth";
 
 /**
  * F06 — the SERVER-OWNED staff suspension flag.
@@ -32,7 +33,7 @@ export async function isAccountActive(uid: string): Promise<boolean> {
 }
 
 export interface AuthenticatedRequest extends Request {
-  user?: admin.auth.DecodedIdToken;
+  user?: DecodedIdToken;
 }
 
 /**
@@ -228,7 +229,7 @@ export function assertBranchAccess(
  */
 export async function resolveOrderBranchId(
   order: Record<string, any>,
-  transaction?: Pick<admin.firestore.Transaction, "get">
+  transaction?: Pick<Transaction, "get">
 ): Promise<string | null> {
   // CAUTION: an explicit branchId on the order doc is user-input-shaped (the
   // customer writer stamps it); it stays the priority per current policy, but
@@ -277,7 +278,7 @@ export async function resolveOrderBranchId(
 export async function assertOrderBranchAccess(
   caller: StaffCaller | undefined,
   order: Record<string, any>,
-  transaction?: Pick<admin.firestore.Transaction, "get">
+  transaction?: Pick<Transaction, "get">
 ): Promise<string> {
   if (!caller || (!caller.uid && !caller.email && !caller.role)) {
     throw new Error("Unauthorized: staff authentication required");
@@ -326,7 +327,12 @@ export async function requireAppCheck(
     return;
   }
   try {
-    await admin.appCheck().verifyToken(token);
+    // Deferred import: App Check is only needed on a request that carries a
+    // token, so its module stays out of every cold-start graph. Module
+    // resolution is cached, so the await costs a resolved promise after the
+    // first call.
+    const { getAppCheck } = await import("firebase-admin/app-check");
+    await getAppCheck().verifyToken(token);
     next();
   } catch (err: any) {
     if (config.appCheck.enforcement) {

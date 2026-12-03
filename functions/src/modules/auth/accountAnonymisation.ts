@@ -1,4 +1,4 @@
-import * as admin from "firebase-admin";
+import { FieldPath, FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 import { writeAuditLog } from "../audit/auditLog";
 import { deleteEvidenceForUser } from "./evidenceStorage";
@@ -134,7 +134,7 @@ const ZERO: AnonymisationCounts = {
   remaining: 0,
 };
 
-const DELETED = () => admin.firestore.FieldValue.delete();
+const DELETED = () => FieldValue.delete();
 
 function isPlainObject(value: unknown): value is Record<string, any> {
   return !!value && typeof value === "object" && !Array.isArray(value);
@@ -216,8 +216,8 @@ export function orderAnonymisationPatch(order: any): Record<string, any> {
     if ("whatsappOptInAt" in order) patch.whatsappOptInAt = DELETED();
   }
 
-  patch.piiAnonymisedAt = admin.firestore.FieldValue.serverTimestamp();
-  patch.updatedAt = admin.firestore.FieldValue.serverTimestamp();
+  patch.piiAnonymisedAt = FieldValue.serverTimestamp();
+  patch.updatedAt = FieldValue.serverTimestamp();
   return patch;
 }
 
@@ -303,8 +303,8 @@ export function ticketAnonymisationPatch(ticket: any, uid = ""): Record<string, 
   if (isPlainObject(ticket.diagnostics) && typeof ticket.diagnostics?.deviceInfo === "string") {
     patch.diagnostics = { ...ticket.diagnostics, deviceInfo: DELETED() };
   }
-  patch.piiAnonymisedAt = admin.firestore.FieldValue.serverTimestamp();
-  patch.updatedAt = admin.firestore.FieldValue.serverTimestamp();
+  patch.piiAnonymisedAt = FieldValue.serverTimestamp();
+  patch.updatedAt = FieldValue.serverTimestamp();
   return patch;
 }
 
@@ -317,7 +317,7 @@ export function quoteAnonymisationPatch(quote: any): Record<string, any> {
     dropLat: DELETED(),
     dropLng: DELETED(),
     dropAddress: DELETED(),
-    piiAnonymisedAt: admin.firestore.FieldValue.serverTimestamp(),
+    piiAnonymisedAt: FieldValue.serverTimestamp(),
   };
   if (mapHasContact(quote.dropContact)) patch.dropContact = DELETED();
   return patch;
@@ -370,8 +370,8 @@ export function chatThreadAnonymisationPatch(chat: any, uid: string): Record<str
   }
 
   if (!changed) return {};
-  patch.piiAnonymisedAt = admin.firestore.FieldValue.serverTimestamp();
-  patch.updatedAt = admin.firestore.FieldValue.serverTimestamp();
+  patch.piiAnonymisedAt = FieldValue.serverTimestamp();
+  patch.updatedAt = FieldValue.serverTimestamp();
   return patch;
 }
 
@@ -446,7 +446,7 @@ export async function anonymiseDeletedUserPii(
           break;
         }
         let query: any = build();
-        if (typeof query?.orderBy === "function") query = query.orderBy(admin.firestore.FieldPath.documentId());
+        if (typeof query?.orderBy === "function") query = query.orderBy(FieldPath.documentId());
         if (typeof query?.limit === "function") query = query.limit(pageSize);
         if (cursor && typeof query?.startAfter === "function") query = query.startAfter(cursor);
         const snap = await query.get();
@@ -534,7 +534,7 @@ export async function anonymiseDeletedUserPii(
               ? { text: REDACTED_TEXT }
               : {}),
             ...(hasContactValue(data.senderEmail) ? { senderEmail: DELETED() } : {}),
-            piiAnonymisedAt: admin.firestore.FieldValue.serverTimestamp(),
+            piiAnonymisedAt: FieldValue.serverTimestamp(),
           })
         ) {
           counts.messages += 1;
@@ -556,7 +556,7 @@ export async function anonymiseDeletedUserPii(
         continue;
       }
       const patch: Record<string, any> = {
-        piiAnonymisedAt: admin.firestore.FieldValue.serverTimestamp(),
+        piiAnonymisedAt: FieldValue.serverTimestamp(),
       };
       if (typeof data.comment === "string" && data.comment.length > 0) patch.comment = REDACTED_TEXT;
       if (await commit(doc.ref, patch)) counts.feedback += 1;
@@ -595,8 +595,8 @@ export async function anonymiseAndAuditDeletedUser(
       .set(
         {
           uid,
-          completedAt: complete ? admin.firestore.FieldValue.serverTimestamp() : null,
-          lastRunAt: admin.firestore.FieldValue.serverTimestamp(),
+          completedAt: complete ? FieldValue.serverTimestamp() : null,
+          lastRunAt: FieldValue.serverTimestamp(),
           complete,
           // Retryable marker: a run that could not prove the Storage erasure
           // says so explicitly, so an operator (or a worker) can query

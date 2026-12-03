@@ -1,4 +1,4 @@
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 
 /**
@@ -299,7 +299,7 @@ export async function bindDeliveryQuote(input: BindDeliveryQuoteInput): Promise<
         quoteRef,
         {
           usedByOrderId: orderId,
-          usedAt: admin.firestore.FieldValue.serverTimestamp(),
+          usedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );

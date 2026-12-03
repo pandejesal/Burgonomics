@@ -1,4 +1,4 @@
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import { randomUUID } from "crypto";
 import { db as defaultDb } from "../../core/firebase";
 import { captureErrorSnapshot } from "../../core/errors";
@@ -377,15 +377,15 @@ export async function ensureCancelledPaidRefundObligation(params: {
           status: "WITHDRAWN",
           withdrawReason: reason,
           ...(supersededBy ? { supersededBy } : {}),
-          withdrawnAt: admin.firestore.FieldValue.serverTimestamp(),
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          withdrawnAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         }, { merge: true });
         tx.set(db.collection("orders").doc(orderId), {
           refundObligation: {
             status: "WITHDRAWN",
             refundId: refundDocId,
             reason,
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           },
         }, { merge: true });
       };
@@ -461,7 +461,7 @@ export async function ensureCancelledPaidRefundObligation(params: {
               amountPaise: newAmount,
               capturedPaise: plan.capturedPaise,
               alreadyRefundedPaise: plan.refundedPaise,
-              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+              updatedAt: FieldValue.serverTimestamp(),
             },
             { merge: true }
           );
@@ -502,8 +502,8 @@ export async function ensureCancelledPaidRefundObligation(params: {
         processedBy: null,
         gatewayStatus: plan.amountUnknown ? "awaiting_amount_reconciliation" : "awaiting_approval",
         alertAttempts: 0,
-        createdAt: admin.firestore.FieldValue.serverTimestamp(),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        createdAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       });
 
       tx.set(
@@ -515,7 +515,7 @@ export async function ensureCancelledPaidRefundObligation(params: {
             refundId: refundDocId,
             amountPaise: plan.amountUnknown ? null : plan.amountPaise,
             ...(plan.amountUnknown ? { amountUnknown: true } : {}),
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           },
         },
         { merge: true }
@@ -572,7 +572,7 @@ export async function ensureCancelledPaidRefundObligation(params: {
               paymentId: plan.paymentId ?? null,
               refundId: refundDocId,
               lastError: String(err?.message || err).slice(0, 200),
-              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+              updatedAt: FieldValue.serverTimestamp(),
             },
           },
           { merge: true }
@@ -654,7 +654,7 @@ export async function claimRefundReviewAlert(params: {
           alertClaimedAt: now,
           alertClaimToken: token,
           alertAttempts: attempts + 1,
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
@@ -692,11 +692,11 @@ export async function settleRefundReviewAlert(params: {
         tx.set(
           refundRef,
           {
-            alertDeliveredAt: admin.firestore.FieldValue.serverTimestamp(),
-            alertClaimedAt: admin.firestore.FieldValue.delete(),
-            alertClaimToken: admin.firestore.FieldValue.delete(),
-            alertLastError: admin.firestore.FieldValue.delete(),
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            alertDeliveredAt: FieldValue.serverTimestamp(),
+            alertClaimedAt: FieldValue.delete(),
+            alertClaimToken: FieldValue.delete(),
+            alertLastError: FieldValue.delete(),
+            updatedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -705,10 +705,10 @@ export async function settleRefundReviewAlert(params: {
       tx.set(
         refundRef,
         {
-          alertClaimedAt: admin.firestore.FieldValue.delete(),
-          alertClaimToken: admin.firestore.FieldValue.delete(),
+          alertClaimedAt: FieldValue.delete(),
+          alertClaimToken: FieldValue.delete(),
           alertLastError: String(params.error || "unknown").slice(0, 200),
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );

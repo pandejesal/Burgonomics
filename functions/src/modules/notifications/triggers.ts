@@ -1,5 +1,5 @@
 import { onDocumentUpdated, onDocumentCreated } from "firebase-functions/v2/firestore";
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 import {
   buildKotAlertMessage,
@@ -917,7 +917,7 @@ export async function handleOrderDeliveryMirrorChange(
     await db.collection("orders").doc(orderId).set(
       {
         orderNotificationMirror: afterMirror,
-        orderNotificationMirrorAt: admin.firestore.FieldValue.serverTimestamp(),
+        orderNotificationMirrorAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );

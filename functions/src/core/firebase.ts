@@ -1,12 +1,15 @@
-import * as admin from "firebase-admin";
+import { cert, getApps, initializeApp } from "firebase-admin/app";
+import { getAuth } from "firebase-admin/auth";
+import { getFirestore } from "firebase-admin/firestore";
+import { getMessaging } from "firebase-admin/messaging";
 
-if (typeof admin.initializeApp === "function" && (!admin.apps || !admin.apps.length)) {
+if (!getApps().length) {
   const serviceAccountRaw = process.env.FIREBASE_SERVICE_ACCOUNT;
   if (serviceAccountRaw) {
     try {
       const serviceAccount = JSON.parse(serviceAccountRaw);
-      admin.initializeApp({
-        credential: admin.credential.cert(serviceAccount),
+      initializeApp({
+        credential: cert(serviceAccount),
       });
     } catch (e) {
       // Fail-fast: invalid service account must not silently fall back to default init
@@ -16,21 +19,15 @@ if (typeof admin.initializeApp === "function" && (!admin.apps || !admin.apps.len
       );
     }
   } else {
-    admin.initializeApp();
+    initializeApp();
   }
 }
 
-// Fail-fast: if any admin SDK method is unavailable, throw instead of returning empty object
-// which would mask real Firebase outages and cause silent failures downstream.
-function requireAdminSdk<T>(fn: () => T, name: string): T {
-  if (typeof fn !== "function") {
-    throw new Error(`[Firebase Admin] ${name} is not available — Firebase Admin SDK not properly initialized`);
-  }
-  return fn();
-}
-
-export const db = requireAdminSdk(() => admin.firestore(), "admin.firestore");
-export const auth = requireAdminSdk(() => admin.auth(), "admin.auth");
-export const messaging = requireAdminSdk(() => admin.messaging(), "admin.messaging");
-
-export { admin };
+// Fail-fast: the modular accessors resolve (or throw) against the initialised
+// app themselves — `getFirestore()`/`getAuth()`/`getMessaging()` raise
+// "The default Firebase app does not exist" when nothing was initialised, so a
+// missing SDK can never be reported as an empty client. No extra guard is
+// layered on top: any value the accessor returns IS the live client.
+export const db = getFirestore();
+export const auth = getAuth();
+export const messaging = getMessaging();

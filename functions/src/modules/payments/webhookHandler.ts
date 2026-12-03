@@ -1,5 +1,5 @@
 ﻿import { Request, Response } from "express";
-import * as admin from "firebase-admin";
+import { FieldPath, FieldValue } from "firebase-admin/firestore";
 import * as crypto from "crypto";
 import { db } from "../../core/firebase";
 import { config, assertLivePaymentsContext } from "../../config/env";
@@ -23,7 +23,7 @@ import { dispatchCustomerAccountNotification } from "../tickets/supportNotificat
  * FieldPath constructor (test shims): the canonical query still runs.
  */
 function legacyDottedFieldPath(field: string): any | null {
-  const FieldPathCtor: any = (admin as any)?.firestore?.FieldPath;
+  const FieldPathCtor: any = FieldPath;
   if (typeof FieldPathCtor !== "function") return null;
   try {
     return new FieldPathCtor(field);
@@ -245,7 +245,7 @@ async function holdEventClaimForRetry(
       {
         retryHeldAt: Date.now(),
         retryReason: reason,
-        retryCount: admin.firestore.FieldValue.increment(1),
+        retryCount: FieldValue.increment(1),
       },
       { merge: true }
     );
@@ -471,7 +471,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
             "unknown",
           orderId: payload.payload?.payment?.entity?.notes?.orderId ?? null,
           refundId: payload.payload?.refund?.entity?.id ?? null,
-          receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+          receivedAt: FieldValue.serverTimestamp(),
           status: "needs_review",
           reason: "late_delivery_beyond_bound",
           eventAgeDays: ageDays,
@@ -495,7 +495,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           lateDeliveryAt: Date.now(),
           lateDeliveryParkedAt: Date.now(),
           lateDeliveryParkReason: "late_delivery_beyond_bound",
-          completedAt: admin.firestore.FieldValue.serverTimestamp(),
+          completedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
@@ -571,7 +571,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
             razorpayPaymentId: razorpayPaymentId || paymentEntity?.id || "unknown",
             amount: paymentEntity?.amount ? paymentEntity.amount / 100 : null,
             currency: paymentEntity?.currency || "INR",
-            receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+            receivedAt: FieldValue.serverTimestamp(),
             status: "needs_review",
             reason: "unsafe_order_id",
           },
@@ -595,7 +595,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
             razorpayPaymentId: paymentId,
             amount: paymentEntity?.amount ? paymentEntity.amount / 100 : null,
             currency: paymentEntity?.currency || "INR",
-            receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+            receivedAt: FieldValue.serverTimestamp(),
             status: "needs_review",
           },
           { merge: true }
@@ -705,7 +705,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
               amount: capturedPaise !== null ? capturedPaise / 100 : null,
               currency: paymentEntity?.currency || "INR",
               claimedOrderId: orderId,
-              receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+              receivedAt: FieldValue.serverTimestamp(),
               status: "needs_review",
               reason: "confirm_ghost_order",
             },
@@ -734,7 +734,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
               amount: capturedPaise !== null ? capturedPaise / 100 : null,
               currency: paymentEntity?.currency || null,
               claimedOrderId: orderId,
-              receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+              receivedAt: FieldValue.serverTimestamp(),
               status: "needs_review",
               reason: "confirm_currency_mismatch",
             },
@@ -762,7 +762,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
               currency: paymentEntity?.currency || "INR",
               claimedOrderId: orderId,
               expectedAmount: storedPaise / 100,
-              receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+              receivedAt: FieldValue.serverTimestamp(),
               status: "needs_review",
               reason: "confirm_amount_mismatch",
             },
@@ -799,7 +799,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
               currency: paymentEntity?.currency || "INR",
               claimedOrderId: orderId,
               amountSource,
-              receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+              receivedAt: FieldValue.serverTimestamp(),
               status: "needs_review",
               reason: "confirm_amount_unknown",
             },
@@ -865,7 +865,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
               amount: typeof capturedPaise === "number" ? capturedPaise / 100 : null,
               currency: paymentEntity?.currency || "INR",
               claimedOrderId: orderId,
-              receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+              receivedAt: FieldValue.serverTimestamp(),
               status:
                 captureFulfillment.outcome === "refunded"
                   ? "auto_refunded"
@@ -906,7 +906,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
               amount: typeof capturedPaise === "number" ? capturedPaise / 100 : null,
               currency: paymentEntity?.currency || "INR",
               claimedOrderId: orderId,
-              receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+              receivedAt: FieldValue.serverTimestamp(),
               status: "needs_review",
               reason: "capture_item_unavailable_refund_failed",
               detail: captureFulfillment.detail,
@@ -1042,7 +1042,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           // marker (see razorpay.service.ts) so a resolved park can never leave
           // a confirmed order still telling the payer not to pay again.
           reconciliation: null,
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         };
          let confirmWritten = false;         let suppressedReason = null;
          let otpMinted = false;
@@ -1129,7 +1129,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
               ? { capturedAmountPaise: capturedPaise }
               : {}),
             ...(typeof gatewayCreatedAtMs === "number" ? { gatewayCreatedAtMs } : {}),
-            verifiedAt: admin.firestore.FieldValue.serverTimestamp(),
+            verifiedAt: FieldValue.serverTimestamp(),
           };
           tx.set(
             orderRef,
@@ -1268,7 +1268,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
               amount: typeof capturedPaise === "number" ? capturedPaise / 100 : null,
               currency: paymentEntity?.currency || "INR",
               claimedOrderId: orderId,
-              receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+              receivedAt: FieldValue.serverTimestamp(),
               // Only a CONFIRMED refund may claim `auto_refunded`; an eligible
               // capture whose refund failed is still a human's problem.
               status: lateCaptureRefunded ? "auto_refunded" : "needs_review",
@@ -1326,7 +1326,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
             amount: typeof paymentEntity?.amount === "number" ? paymentEntity.amount / 100 : null,
             currency: paymentEntity?.currency || "INR",
             claimedOrderId: typeof orderId === "string" ? orderId : null,
-            receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+            receivedAt: FieldValue.serverTimestamp(),
             status: "needs_review",
             reason,
           },
@@ -1392,9 +1392,9 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
                   ...(failedPaymentId
                     ? { lastFailedPaymentId: failedPaymentId }
                     : {}),
-                  failedAt: admin.firestore.FieldValue.serverTimestamp(),
+                  failedAt: FieldValue.serverTimestamp(),
                 },
-                updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                updatedAt: FieldValue.serverTimestamp(),
               },
               { merge: true }
             );
@@ -1476,7 +1476,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
             recipient: linkedAccount || null,
             amount: transferEntity.amount ? transferEntity.amount / 100 : null,
             status: transferEntity.status || event,
-            createdAt: admin.firestore.FieldValue.serverTimestamp(),
+            createdAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -1527,7 +1527,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
             event,
             refundId: null,
             razorpayPaymentId: paymentIdFromNote,
-            receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+            receivedAt: FieldValue.serverTimestamp(),
             status: "needs_review",
             reason: "refund_failed_missing_id",
           },
@@ -1568,7 +1568,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
             refundId: failedRefundId,
             razorpayPaymentId: paymentIdFromNote,
             claimedOrderId: safeNoteOrderId,
-            receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+            receivedAt: FieldValue.serverTimestamp(),
             status: "needs_review",
             reason:
               release.outcome === "unknown_order"
@@ -1632,7 +1632,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
             refundId: refundId || null,
             amount,
             currency: refundEntity?.currency || "INR",
-            receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+            receivedAt: FieldValue.serverTimestamp(),
             status: "needs_review",
             reason: "refund_missing_payment_id",
           },
@@ -1652,7 +1652,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
             refundId,
             amount,
             currency: refundEntity?.currency || "INR",
-            receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+            receivedAt: FieldValue.serverTimestamp(),
             status: "needs_review",
             reason: "refund_ambiguous_match",
           },
@@ -1890,8 +1890,8 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
               ...(keepOtherPendingIdentity
                 ? {}
                 : {
-                    refundPendingSince: admin.firestore.FieldValue.delete(),
-                    refundPendingGatewayId: admin.firestore.FieldValue.delete(),
+                    refundPendingSince: FieldValue.delete(),
+                    refundPendingGatewayId: FieldValue.delete(),
                   }),
               // NESTED MAPS, not dotted keys: `set()` treats a dotted key as a
               // LITERAL field name (dot paths are `update()` syntax), so the old
@@ -1931,13 +1931,13 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
                       ...priorObligationMap,
                       settledAfterDecision: {
                         gatewayRefundId: refundId,
-                        settledAt: admin.firestore.FieldValue.serverTimestamp(),
+                        settledAt: FieldValue.serverTimestamp(),
                       },
                     }
                   : {
                       ...priorObligationMap,
                       status: "SETTLED",
-                      settledAt: admin.firestore.FieldValue.serverTimestamp(),
+                      settledAt: FieldValue.serverTimestamp(),
                       settledRefundId: refundId,
                     },
               ...(overCapturedPaise > 0
@@ -1946,7 +1946,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
               ...(overCapturedPaise > 0 || refundWithoutCapture
                 ? { refundNeedsReview: true }
                 : {}),
-              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+              updatedAt: FieldValue.serverTimestamp(),
             },
             { merge: true }
           );
@@ -1973,7 +1973,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
                   refundId,
                   gatewayStatus: "processed",
                   completedAt: Date.now(),
-                  updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                  updatedAt: FieldValue.serverTimestamp(),
                 },
                 { merge: true }
               );
@@ -1992,10 +1992,10 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
                       Number.isFinite(amountPaise) && amountPaise > 0
                         ? amountPaise
                         : Number(correlatedRowData.amountPaise) || null,
-                    at: admin.firestore.FieldValue.serverTimestamp(),
+                    at: FieldValue.serverTimestamp(),
                     note: "A refund was processed after this request was already decided — review required.",
                   },
-                  updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                  updatedAt: FieldValue.serverTimestamp(),
                 },
                 { merge: true }
               );
@@ -2015,8 +2015,8 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
                       ? amountPaise
                       : Number(correlatedRowData.amountPaise) || null,
                   processedBy: "server",
-                  completedAt: admin.firestore.FieldValue.serverTimestamp(),
-                  updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                  completedAt: FieldValue.serverTimestamp(),
+                  updatedAt: FieldValue.serverTimestamp(),
                 },
                 { merge: true }
               );
@@ -2088,7 +2088,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
             refundId,
             amount,
             currency: refundEntity?.currency || "INR",
-            receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+            receivedAt: FieldValue.serverTimestamp(),
             status: "needs_review",
             reason: "refund_no_match",
           },
@@ -2117,8 +2117,8 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
             ? { orderId: auditedOrderId }
             : {}),
         },
-        completedAt: admin.firestore.FieldValue.serverTimestamp(),
-        createdAt: admin.firestore.FieldValue.serverTimestamp(),
+        completedAt: FieldValue.serverTimestamp(),
+        createdAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );

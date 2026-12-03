@@ -1,4 +1,4 @@
-import * as admin from "firebase-admin";
+import { FieldPath, FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 import { captureErrorSnapshot } from "../../core/errors";
 import { withSchedulerLock } from "../../core/schedulerLock";
@@ -114,7 +114,7 @@ export function resolveSettlementScanLimits(
  * already document id, so the keyset cursor stays correct either way.
  */
 function documentIdOrderValue(): any | null {
-  const fieldPath: any = (admin as any)?.firestore?.FieldPath;
+  const fieldPath: any = FieldPath;
   return typeof fieldPath?.documentId === "function" ? fieldPath.documentId() : null;
 }
 
@@ -368,7 +368,7 @@ async function nextVersion(branchId: string, monthKey: string): Promise<number> 
           branchId,
           monthKey,
           latestVersion: version,
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
@@ -537,7 +537,7 @@ export async function generateSettlementStatement(
       branchId,
       monthKey,
       latestVersion: version,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
     }, { merge: true });
     tx.set(db.collection(SETTLEMENT_STATEMENTS).doc(statement.id), statement);
     // Retire earlier versions deterministically by known document IDs.
@@ -579,7 +579,7 @@ async function writeSettlementAudit(
       targetType: "settlement",
       targetId: statementId,
       metadata,
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      createdAt: FieldValue.serverTimestamp(),
     });
   } catch (err: any) {
     // The statement is already stored; a logging failure must not undo it.
@@ -884,7 +884,7 @@ export async function markSettlementPaid(
           // Explicit new total (not increment): retry-safe after a fresh read.
           settledNetPaise: ledgerNet + settledNetPaise,
           payments: [...ledgerPayments, record],
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
@@ -912,7 +912,7 @@ export async function markSettlementPaid(
           // and it keeps the stored history in one canonical order.
           payments: paid.payments,
           outstandingPaise,
-          paidUpdatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          paidUpdatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );

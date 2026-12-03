@@ -1,5 +1,5 @@
 import { db } from "../../core/firebase";
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 
 export interface AuditLogInput {
   actorUid?: string | null;
@@ -32,7 +32,7 @@ export async function writeAuditLog(input: AuditLogInput): Promise<boolean> {
       targetType: input.targetType ?? null,
       targetId: input.targetId ?? null,
       metadata: input.metadata ?? null,
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      createdAt: FieldValue.serverTimestamp(),
     });
     return true;
   } catch (err: any) {

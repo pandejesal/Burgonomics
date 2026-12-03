@@ -1,4 +1,4 @@
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 import { serviceError } from "../../core/errors";
 import {
@@ -234,7 +234,7 @@ export async function bumpOrderStatus(params: BumpOrderStatusParams) {
 
   const payload: Record<string, any> = {
     status: finalMeta,
-    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
   };
   // Narrow: a reason is a CANCELLATION attribute. The previous unconditional
   // write stamped a cancel reason onto a live cooking order (the scheme let
@@ -243,7 +243,7 @@ export async function bumpOrderStatus(params: BumpOrderStatusParams) {
     payload.cancellationReason = cancellationReason;
   }
   if (timelineEvent) {
-    payload.timeline = admin.firestore.FieldValue.arrayUnion({
+    payload.timeline = FieldValue.arrayUnion({
       ...timelineEvent,
       timestamp: new Date().toISOString(),
     });

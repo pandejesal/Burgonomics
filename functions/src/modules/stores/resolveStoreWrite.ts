@@ -1,4 +1,4 @@
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 
 /**
@@ -362,7 +362,7 @@ export async function resolveStoreWrite(
           ? provenance.storeStatusSource
           : "manual";
       finalDoc.storeStatusUpdatedAt =
-        provenance.storeStatusUpdatedAt ?? admin.firestore.FieldValue.serverTimestamp();
+        provenance.storeStatusUpdatedAt ?? FieldValue.serverTimestamp();
     }
 
     // Full replacement, not a merge: no stale private field may survive.

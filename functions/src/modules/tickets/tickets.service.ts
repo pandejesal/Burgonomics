@@ -10,7 +10,7 @@ import {
   notifySupportReply,
   notifySupportResolution,
 } from "./supportNotifications";
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 
 /**
  * B5-S1 server-side transition guard. Routes carry requireRole(...), and the
@@ -381,9 +381,9 @@ export async function resolveTicketNote(input: ResolveNoteInput) {
     await commitResolvedTicket(ticketRef, claimToken, {
       status: "resolved",
       resolution,
-      resolutionClaim: admin.firestore.FieldValue.delete(),
-      timeline: admin.firestore.FieldValue.arrayUnion(event),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      resolutionClaim: FieldValue.delete(),
+      timeline: FieldValue.arrayUnion(event),
+      updatedAt: FieldValue.serverTimestamp(),
     });
     committed = true;
   } finally {
@@ -514,9 +514,9 @@ export async function createTicket(input: CreateTicketInput & { caller?: TicketC
     timeline: initialTimeline,
     diagnostics: input.diagnostics || {},
     branchReminderSent: false,
-    createdAt: admin.firestore.FieldValue.serverTimestamp(),
-    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-    lastActivityAt: admin.firestore.FieldValue.serverTimestamp(),
+    createdAt: FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
+    lastActivityAt: FieldValue.serverTimestamp(),
   };
 
   await db.collection("support_tickets").doc(ticketId).set(ticketData);
@@ -602,10 +602,10 @@ export async function addTicketMessage(params: {
   };
 
   await ticketRef.update({
-    timeline: admin.firestore.FieldValue.arrayUnion(event),
+    timeline: FieldValue.arrayUnion(event),
     status: senderRole === "customer" ? "open" : "in_progress",
-    lastActivityAt: admin.firestore.FieldValue.serverTimestamp(),
-    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    lastActivityAt: FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
   });
 
   // Notify AFTER the message is committed — never inside a transaction, and
@@ -757,7 +757,7 @@ async function releaseResolutionClaim(
       ) {
         return;
       }
-      tx.set(ticketRef, { resolutionClaim: admin.firestore.FieldValue.delete() }, { merge: true });
+      tx.set(ticketRef, { resolutionClaim: FieldValue.delete() }, { merge: true });
     });
   } catch (err: any) {
     console.warn(
@@ -938,7 +938,7 @@ export async function resolveTicket(input: ResolveTicketInput) {
     resolvedBy: actorId,
     resolvedByName,
     notes,
-    resolvedAt: admin.firestore.FieldValue.serverTimestamp(),
+    resolvedAt: FieldValue.serverTimestamp(),
   };
 
   const event: TicketTimelineEvent = {
@@ -954,10 +954,10 @@ export async function resolveTicket(input: ResolveTicketInput) {
     status: "resolved",
     resolution,
     // The lease is consumed by the resolution it guarded.
-    resolutionClaim: admin.firestore.FieldValue.delete(),
-    timeline: admin.firestore.FieldValue.arrayUnion(event),
-    lastActivityAt: admin.firestore.FieldValue.serverTimestamp(),
-    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    resolutionClaim: FieldValue.delete(),
+    timeline: FieldValue.arrayUnion(event),
+    lastActivityAt: FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
   });
   resolutionCommitted = true;
   } finally {
@@ -1091,9 +1091,9 @@ export async function escalateTicket(input: EscalateTicketInput) {
   const updateData: Record<string, any> = {
     status: "escalated",
     "assignedTo.tier": targetTier,
-    timeline: admin.firestore.FieldValue.arrayUnion(event),
-    lastActivityAt: admin.firestore.FieldValue.serverTimestamp(),
-    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    timeline: FieldValue.arrayUnion(event),
+    lastActivityAt: FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
   };
 
   if (snapshotId) {
@@ -1114,4 +1114,3 @@ export async function escalateTicket(input: EscalateTicketInput) {
 
   return { success: true, ticketId, targetTier, snapshotId };
 }
-

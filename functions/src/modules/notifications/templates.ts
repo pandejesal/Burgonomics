@@ -1,4 +1,4 @@
-import * as admin from "firebase-admin";
+import type { Message } from "firebase-admin/messaging";
 
 /**
  * B5-S1 push-copy contract (H17/H33/H34):
@@ -39,8 +39,8 @@ export function buildParityExtras(
   title: string,
   body: string,
   opts: ParityOptions = {}
-): Pick<admin.messaging.Message, "apns" | "webpush"> {
-  const extras: Pick<admin.messaging.Message, "apns" | "webpush"> = {
+): Pick<Message, "apns" | "webpush"> {
+  const extras: Pick<Message, "apns" | "webpush"> = {
     apns: {
       ...(opts.apnsPriority10 ? { headers: { "apns-priority": "10" as const } } : {}),
       payload: {
@@ -99,7 +99,7 @@ export interface CustomerOrderPayload {
 export function buildKotAlertMessage(
   branchId: string,
   order: KotOrderPayload
-): admin.messaging.Message {
+): Message {
   const fulfillmentUpper = (order.fulfillmentType || "DELIVERY").toUpperCase();
   const tableSuffix = order.tableNumber ? ` [Table ${order.tableNumber}]` : "";
   // Plain-case KOT copy (B5-S1 H33): no caps, no emoji. The acoustic alert
@@ -245,7 +245,7 @@ export function buildCustomerOrderUpdateMessage(
   order: CustomerOrderPayload,
   status: string,
   badge?: number
-): admin.messaging.Message {
+): Message {
   const meta = STATUS_MESSAGES[status.toUpperCase()] || {
     // Never interpolate raw internal status codes to the lock screen
     // (ROUTE_TRANSFER_PENDING etc. read as jargon). Generic + actionable.
@@ -295,7 +295,7 @@ export function buildTicketAlertMessage(
   branchId: string,
   ticket: { id: string; ticketNumber: string; subject?: string; priority: string },
   badge?: number
-): admin.messaging.Message {
+): Message {
   const title = `Ticket ${ticket.ticketNumber} needs attention`;
   const body = truncatePushText(
     `A ${String(ticket.priority).toLowerCase()} priority support ticket is awaiting action — open Tickets to view.`
@@ -334,7 +334,7 @@ export function buildRefundReviewAlertMessage(
   branchId: string,
   refund: { orderId: string; orderNumber: string; amountPaise: number },
   badge?: number
-): admin.messaging.Message {
+): Message {
   const title = "Refund review required";
   const rupees = Math.round((Number(refund.amountPaise) || 0) / 100);
   const body = truncatePushText(

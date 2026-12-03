@@ -1,4 +1,4 @@
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 import type { ProviderId } from "./types";
 
@@ -176,7 +176,7 @@ export function buildPendingCancelWrite(
     reason: params.reason,
     state,
     providerCanCancel: providerCanCancelRemotely(provider),
-    requestedAt: admin.firestore.FieldValue.serverTimestamp(),
+    requestedAt: FieldValue.serverTimestamp(),
     requestedBy: params.requestedBy || "Branch Staff",
     attempts: 0,
     lastAttemptAt: null,
@@ -200,7 +200,7 @@ export function buildPendingCancelConfirmation(
   return {
     ...record,
     state: "confirmed",
-    confirmedAt: admin.firestore.FieldValue.serverTimestamp(),
+    confirmedAt: FieldValue.serverTimestamp(),
     confirmedBy,
     confirmedByName: confirmedByName ?? null,
     confirmedNote: confirmedNote ?? null,
@@ -269,7 +269,7 @@ export async function confirmPendingCancelFromProvider(
           confirmedBy,
           null
         ),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );

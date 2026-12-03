@@ -1,5 +1,5 @@
 import { db } from "../../core/firebase";
-import * as admin from "firebase-admin";
+import { FieldPath, FieldValue } from "firebase-admin/firestore";
 import { captureErrorSnapshot } from "../../core/errors";
 import {
   CAPTURE_RECOVERY_AFTER_MS,
@@ -95,7 +95,7 @@ async function readScanPage(state: string, _nowMs: number): Promise<any[] | null
     let query = db
       .collection("orders")
       .where("captureFulfillmentState", "==", state)
-      .orderBy(admin.firestore.FieldPath.documentId());
+      .orderBy(FieldPath.documentId());
 
     if (lastId) query = query.startAfter(lastId);
 
@@ -150,7 +150,7 @@ async function writeScanCursor(lane: string, lastDocumentId: string): Promise<vo
       .set(
         {
           [lane]: typeof lastDocumentId === "string" ? lastDocumentId : "",
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
@@ -283,7 +283,7 @@ async function recordCaptureRecoveryFailure(args: {
               firstFailureAtMs,
               lastFailureAtMs: args.nowMs,
             },
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -312,7 +312,7 @@ async function recordCaptureRecoveryFailure(args: {
               lastFailureAtMs: args.nowMs,
               escalatedAtMs: Number(delivery.escalatedAtMs) || args.nowMs,
             },
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -333,7 +333,7 @@ async function recordCaptureRecoveryFailure(args: {
             lastFailureAtMs: args.nowMs,
             escalatedAtMs: args.nowMs,
           },
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
@@ -353,7 +353,7 @@ async function recordCaptureRecoveryFailure(args: {
           attempts: failedAttempts,
           detail: record!.detail || null,
           staffAction: "confirm_or_refund_manually",
-          receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+          receivedAt: FieldValue.serverTimestamp(),
           alertDelivery: {
             state: "sending",
             attempts: 1,
@@ -1040,7 +1040,7 @@ async function escalateExhaustedRefund(args: {
                 : {}),
             },
             captureFulfillmentState: "refund_exhausted",
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -1073,7 +1073,7 @@ async function escalateExhaustedRefund(args: {
           detail: args.detail || null,
           staffAction: "refund_manually_or_repair_gate",
           ...(caseData && caseData.receivedAt ? {} : {
-            receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+            receivedAt: FieldValue.serverTimestamp(),
           }),
           ...(upgradingReason
             ? { reasonUpgradedAtMs: nowMs, priorReason }
@@ -1225,7 +1225,7 @@ async function retireConfirmedMarker(
       .set(
         {
           captureFulfillmentState: "confirmed",
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );

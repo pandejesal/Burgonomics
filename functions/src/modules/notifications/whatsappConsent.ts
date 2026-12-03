@@ -1,4 +1,4 @@
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 
 /**
  * Owner decision 2026-11-25 #3 (preprod audit cycle 11) — WhatsApp consent.
@@ -31,7 +31,7 @@ export function whatsappConsentFields(raw: unknown): Record<string, any> {
   if (raw === true) {
     return {
       [WHATSAPP_CONSENT_FIELD]: true,
-      [WHATSAPP_CONSENT_AT_FIELD]: admin.firestore.FieldValue.serverTimestamp(),
+      [WHATSAPP_CONSENT_AT_FIELD]: FieldValue.serverTimestamp(),
     };
   }
   return { [WHATSAPP_CONSENT_FIELD]: false };

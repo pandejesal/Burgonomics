@@ -1,4 +1,4 @@
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 import {
   CustomerPurpose,
@@ -451,7 +451,7 @@ export async function updateDevicePreferences(
       {
         notificationPrefs: merged,
         version: nextVersion,
-        prefsUpdatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        prefsUpdatedAt: FieldValue.serverTimestamp(),
         provenance: "server_route",
         prefsSchema: DEVICE_PREFS_SCHEMA_VERSION,
         recentMutations: nextRecent,

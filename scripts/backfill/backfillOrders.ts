@@ -15,7 +15,8 @@
  * Safety: only fills missing customerId/createdAt/updatedAt/branchId,
  * paginated (400/page, 50 pages default; --max-pages N to raise).
  */
-import * as admin from "firebase-admin";
+import { cert, initializeApp } from "firebase-admin/app";
+import { getFirestore } from "firebase-admin/firestore";
 import { runOrderBackfill } from "./orderBackfill";
 
 function parseArgs(argv: string[]) {
@@ -32,17 +33,17 @@ async function main() {
   const { apply, maxPages } = parseArgs(process.argv.slice(2));
 
   if (process.env.GOOGLE_APPLICATION_CREDENTIALS) {
-    admin.initializeApp({
-      credential: admin.credential.cert(process.env.GOOGLE_APPLICATION_CREDENTIALS),
+    initializeApp({
+      credential: cert(process.env.GOOGLE_APPLICATION_CREDENTIALS),
       projectId: process.env.FIREBASE_PROJECT_ID || "burgonomics-7faa8",
     });
   } else {
-    admin.initializeApp({
+    initializeApp({
       projectId: process.env.FIREBASE_PROJECT_ID || "burgonomics-7faa8",
     });
   }
 
-  const db = admin.firestore();
+  const db = getFirestore();
   console.log(
     `[backfill] mode=${apply ? "APPLY (writing)" : "DRY-RUN (no writes)"} project=${process.env.FIREBASE_PROJECT_ID || "burgonomics-7faa8"}`
   );

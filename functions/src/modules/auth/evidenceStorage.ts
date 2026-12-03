@@ -1,4 +1,3 @@
-import * as admin from "firebase-admin";
 import {
   EVIDENCE_ROOT,
   evidenceUserPrefix,
@@ -138,8 +137,16 @@ export async function deleteEvidenceForUser(
     };
   }
 
-  const storage = (admin as any).storage;
-  if (typeof storage !== "function") {
+  // Deferred import: the Storage client pulls `@google-cloud/storage` with it,
+  // and erasure is the only path in the backend that needs it. A missing client
+  // is reported as an honest, retryable outcome instead of throwing.
+  let getStorage: (() => { bucket(name?: string): any }) | undefined;
+  try {
+    ({ getStorage } = await import("firebase-admin/storage"));
+  } catch {
+    getStorage = undefined;
+  }
+  if (typeof getStorage !== "function") {
     console.warn(
       `[Evidence Erasure] Admin Storage client unavailable; ${prefix}** in ${bucketNames[0]} was NOT deleted`
     );
@@ -165,7 +172,7 @@ export async function deleteEvidenceForUser(
   } | null = null;
   for (const bucketName of bucketNames) {
     try {
-      const bucket = storage().bucket(bucketName);
+      const bucket = getStorage().bucket(bucketName);
       // `force: true` also removes noncurrent object versions. Erasure must not
       // leave a previous generation of the photo behind in a versioned bucket.
       const [files] = await bucket.deleteFiles({ prefix, force: true });

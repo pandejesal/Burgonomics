@@ -51,7 +51,7 @@ describe("refund release clears every pending marker", () => {
   it("records which gateway refund settled the obligation", () => {
     const block = completionBlock();
     expect(block).toContain("settledRefundId: refundResult.id");
-    expect(block).toContain("settledAt: admin.firestore.FieldValue.serverTimestamp()");
+    expect(block).toContain("settledAt: FieldValue.serverTimestamp()");
   });
 
   it("keeps every marker write inside the claim-ownership guard", () => {

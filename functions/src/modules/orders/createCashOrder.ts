@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { checkoutEstimatedAt } from "./checkoutEta";
 import { planShortCodeReservation } from "./shortCode";
 import { whatsappConsentFields } from "../notifications/whatsappConsent";
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import { z } from "zod";
 import { db } from "../../core/firebase";
 import {
@@ -595,7 +595,7 @@ export async function createCashOrder(
           db.collection(DELIVERY_FEE_QUOTES).doc(quoteId),
           {
             usedByOrderId: input.orderId,
-            usedAt: admin.firestore.FieldValue.serverTimestamp(),
+            usedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -619,7 +619,7 @@ export async function createCashOrder(
         totals,
         status: placed,
       };
-      const timestamp = admin.firestore.FieldValue.serverTimestamp();
+      const timestamp = FieldValue.serverTimestamp();
       // The customer service keys its history map on the body `id` and
       // quarantines docs without an ISO `placedAt` string. The paid path writes
       // both at create; cash must have the same customer-readable shape or a

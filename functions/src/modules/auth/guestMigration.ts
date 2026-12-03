@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { auth, db } from "../../core/firebase";
-import * as admin from "firebase-admin";
+import { FieldPath, FieldValue } from "firebase-admin/firestore";
+import type { DocumentReference } from "firebase-admin/firestore";
 import { computeHmacSha256, timingSafeEqual } from "../../core/security";
 
 import { AddressSchema, MigrateGuestSchema, MigratableAddress } from "./guestMigration.schema";
@@ -310,9 +311,9 @@ export async function migrateGuestAccount(
   let skippedProtectedCount = 0;
 
   type Op =
-    | { kind: "update"; ref: admin.firestore.DocumentReference; data: Record<string, any> }
-    | { kind: "set"; ref: admin.firestore.DocumentReference; data: Record<string, any>; merge: boolean }
-    | { kind: "delete"; ref: admin.firestore.DocumentReference };
+    | { kind: "update"; ref: DocumentReference; data: Record<string, any> }
+    | { kind: "set"; ref: DocumentReference; data: Record<string, any>; merge: boolean }
+    | { kind: "delete"; ref: DocumentReference };
   const ops: Op[] = [];
 
   // Reads the doc payload for the guest-relink guard. where() snapshots in
@@ -333,13 +334,13 @@ export async function migrateGuestAccount(
     collection: string,
     field: string,
     value: string
-  ): Promise<admin.firestore.DocumentReference[]> {
-    const refs: admin.firestore.DocumentReference[] = [];
+  ): Promise<DocumentReference[]> {
+    const refs: DocumentReference[] = [];
     const seenPaths = new Set<string>();
 
     const docIdField =
-      typeof admin.firestore?.FieldPath?.documentId === "function"
-        ? admin.firestore.FieldPath.documentId()
+      typeof FieldPath?.documentId === "function"
+        ? FieldPath.documentId()
         : "__name__";
 
     let lastDoc: any = undefined;
@@ -438,7 +439,7 @@ export async function migrateGuestAccount(
   }
 
   // 1. ATOMIC ORDER RELINKING (guest-owned docs only, chunked)
-  const orderDocRefs: admin.firestore.DocumentReference[] = [];
+  const orderDocRefs: DocumentReference[] = [];
 
   if (guestSessionId) {
     for (const ref of await collectRelink("orders", "guestSessionId", guestSessionId)) {
@@ -460,14 +461,14 @@ export async function migrateGuestAccount(
         customerId: permanentUid,
         ...(guestSessionId ? { originalGuestSessionId: guestSessionId } : {}),
         ...(anonymousUid ? { originalCustomerId: anonymousUid } : {}),
-        migratedAt: admin.firestore.FieldValue.serverTimestamp(),
+        migratedAt: FieldValue.serverTimestamp(),
       },
     });
     migratedOrdersCount++;
   }
 
   // 2. ATOMIC TICKET RELINKING (guest-owned docs only, chunked)
-  const ticketDocRefs: admin.firestore.DocumentReference[] = [];
+  const ticketDocRefs: DocumentReference[] = [];
   if (guestSessionId) {
     for (const ref of await collectRelink("tickets", "guestSessionId", guestSessionId)) {
       if (!ticketDocRefs.some((r) => r.path === ref.path)) ticketDocRefs.push(ref);
@@ -485,7 +486,7 @@ export async function migrateGuestAccount(
       ref,
       data: {
         customerId: permanentUid,
-        migratedAt: admin.firestore.FieldValue.serverTimestamp(),
+        migratedAt: FieldValue.serverTimestamp(),
       },
     });
     migratedTicketsCount++;
@@ -537,7 +538,7 @@ export async function migrateGuestAccount(
     ...(email ? { email } : {}),
     ...(name ? { name } : {}),
     addresses: dedupedAddresses,
-    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
   };
 
   ops.push({ kind: "set", ref: permanentUserRef, data: userUpdates, merge: true });
@@ -557,7 +558,7 @@ export async function migrateGuestAccount(
           data: {
             ...guestCartData,
             customerId: permanentUid,
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           },
           merge: true,
         });
@@ -592,7 +593,7 @@ export async function migrateGuestAccount(
     await permanentUserRef.set(
       {
         hasClaimedWelcomeBonus: true,
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );

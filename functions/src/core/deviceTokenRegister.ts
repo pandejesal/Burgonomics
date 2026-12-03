@@ -1,4 +1,4 @@
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import { db } from "./firebase";
 
 /**
@@ -111,7 +111,7 @@ export async function registerDeviceToken(params: {
       userId: uid,
       platform: platform || "unknown",
       appVersion: appVersion ?? null,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
     };
     // Only stamp when the client actually supplied it. A re-register without
     // installationId never clears a previously stamped value (merge:true) and
@@ -133,8 +133,8 @@ export async function registerDeviceToken(params: {
       tx.set(
         db.collection("users").doc(uid),
         {
-          fcmTokens: admin.firestore.FieldValue.arrayUnion(token),
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          fcmTokens: FieldValue.arrayUnion(token),
+          updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
@@ -147,8 +147,8 @@ export async function registerDeviceToken(params: {
     tx.set(
       db.collection("users").doc(uid),
       {
-        fcmTokens: admin.firestore.FieldValue.arrayUnion(token),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        fcmTokens: FieldValue.arrayUnion(token),
+        updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
@@ -232,8 +232,8 @@ async function pruneStaleHolders(token: string, uid: string): Promise<number> {
     if (d.id === uid) continue; // the owner's own list is the intended holder
     try {
       await d.ref.update({
-        fcmTokens: admin.firestore.FieldValue.arrayRemove(token),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        fcmTokens: FieldValue.arrayRemove(token),
+        updatedAt: FieldValue.serverTimestamp(),
       });
       pruned += 1;
     } catch (err: unknown) {

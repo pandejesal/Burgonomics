@@ -1,5 +1,5 @@
 import { Request, Response, NextFunction } from "express";
-import * as admin from "firebase-admin";
+import { getApp } from "firebase-admin/app";
 import { config } from "../../config/env";
 
 /**
@@ -68,23 +68,24 @@ function conventionalBuckets(projectId: string): string[] {
 /**
  * The Admin SDK's default bucket name, or null when it cannot be determined.
  * Read lazily inside the resolver: this module is imported by
- * `core/validation.ts`, which every suite loads, and an eager `admin.storage()`
- * call at import time would require Storage to be initialised everywhere.
+ * `core/validation.ts`, which every suite loads, and resolving a Storage client
+ * at import time would pull `@google-cloud/storage` into every function's
+ * cold-start graph.
+ *
+ * `storage().bucket()` with no name is, by the SDK's own implementation
+ * (`lib/storage/storage.js`), `app.options.storageBucket` — it throws when that
+ * option is unset, so the client can never name a different bucket than the
+ * option already does. Reading the option is therefore equivalent without the
+ * client, and a missing option resolves to null exactly as the throw did.
  */
 function adminDefaultBucket(): string | null {
   try {
-    const options = (admin as any).app?.()?.options;
+    const options = getApp().options;
     if (options && typeof options.storageBucket === "string" && options.storageBucket.trim()) {
       return options.storageBucket.trim();
     }
   } catch {
-    // fall through to the storage() probe
-  }
-  try {
-    const name = (admin as any).storage?.()?.bucket?.()?.name;
-    if (typeof name === "string" && name.trim()) return name.trim();
-  } catch {
-    // not configured / not initialised — caller fails closed
+    // no app / not initialised — caller fails closed
   }
   return null;
 }

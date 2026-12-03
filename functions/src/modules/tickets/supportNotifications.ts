@@ -1,5 +1,5 @@
 import { db } from "../../core/firebase";
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import * as logger from "firebase-functions/logger";
 import { pushToCustomer, type CustomerPushReport } from "../notifications/fcmClient";
 
@@ -215,7 +215,7 @@ async function claimNotificationAttempt(
     recipientUid: input.recipientUid,
     targetId: input.targetId,
     outcome: "pending",
-    attemptedAt: admin.firestore.FieldValue.serverTimestamp(),
+    attemptedAt: FieldValue.serverTimestamp(),
   };
   try {
     const ref = db.collection(NOTIFICATION_DISPATCH_COLLECTION).doc(attemptId);
@@ -251,7 +251,7 @@ async function recordNotificationOutcome(
         outcome: result.outcome,
         ref: result.ref ?? null,
         detail: result.detail ?? null,
-        resolvedAt: admin.firestore.FieldValue.serverTimestamp(),
+        resolvedAt: FieldValue.serverTimestamp(),
       });
   } catch (err) {
     // Observability only: the push already happened (or did not), so a ledger
