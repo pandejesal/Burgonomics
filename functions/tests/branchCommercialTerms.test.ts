@@ -1,0 +1,320 @@
+import { describe, expect, it, vi, beforeEach } from "vitest";
+
+/**
+ * STEP 1 of the commercial-terms migration: the server dual-reads money knobs
+ * (`settlementFee`, `monthlyFee`, `royaltyPercentage`, `brandRoyaltyPercent`)
+ * from `branch_secrets/{branchId}` FIRST and falls back to `branches/{id}`.
+ *
+ * Covered here, through the real modules with a fake Firestore:
+ * - secret wins when present (even when the branch value differs);
+ * - branch value stands when the secrets doc/field is absent;
+ * - a missing secrets doc (NOT_FOUND) falls back; any OTHER read error
+ *   fails closed (rethrown — never a silent different fee);
+ * - settlement + pricing produce IDENTICAL numbers with no secrets present;
+ * - the backfill planner is idempotent: dry-run prints, apply merges once,
+ *   and a set secret value is never overwritten.
+ */
+const { store, db } = vi.hoisted(() => {
+  const store = new Map<string, any>();
+
+  const docRef = (path: string) => ({
+    path,
+    id: path.split("/").pop(),
+    get: async () => {
+      const failure = store.get(`${path}#__error`);
+      if (failure) throw failure;
+      return { exists: store.has(path), data: () => store.get(path) };
+    },
+    set: async (data: any, options?: any) => {
+      const next = options?.merge && store.get(path) ? { ...store.get(path) } : {};
+      Object.assign(next, data);
+      store.set(path, next);
+    },
+    update: async (data: any) => {
+      Object.assign(store.get(path) || {}, data);
+    },
+  });
+
+  const db: any = {
+    collection: (name: string) => ({
+      doc: (id: string) => docRef(`${name}/${id}`),
+    }),
+  };
+  return { store, db };
+});
+
+vi.mock("../src/core/firebase", () => ({ db }));
+vi.mock("firebase-admin", () => {
+  const FieldValue = {
+    serverTimestamp: () => "TS",
+    increment: (amount: number) => amount,
+    delete: () => "DELETE",
+  };
+  const firestoreFn: any = vi.fn(() => db);
+  firestoreFn.FieldValue = FieldValue;
+  return {
+    default: {
+      firestore: firestoreFn,
+      auth: vi.fn(() => ({})),
+      messaging: vi.fn(() => ({})),
+      initializeApp: vi.fn(),
+      apps: [{ name: "mock" }],
+    },
+    firestore: firestoreFn,
+    auth: vi.fn(() => ({})),
+    messaging: vi.fn(() => ({})),
+    initializeApp: vi.fn(),
+    apps: [{ name: "mock" }],
+  };
+});
+
+import {
+  resolveBranchCommercialTerms,
+  loadBranchCommercialSecrets,
+  loadBranchCommercialTerms,
+  resolveSettlementFeePaiseForBranch,
+  resolveMonthlyFeeRawForBranch,
+  BRANCH_COMMERCIAL_FEE_FIELDS,
+} from "../src/modules/settlements/branchCommercialTerms";
+import { resolveSettlementFeePaise } from "../src/modules/settlements/settlementMath";
+import {
+  resolveBranchPricingConfig,
+  clearBranchPricingCache,
+  DEFAULT_MONTHLY_FEE_RUPEES,
+} from "../src/modules/payments/branchPricing";
+import {
+  planBranchCommercialTerms,
+  summarizeCommercialPlans,
+} from "../scripts/backfill-branch-commercial-terms.mjs";
+
+beforeEach(() => {
+  store.clear();
+  clearBranchPricingCache();
+});
+
+describe("resolveBranchCommercialTerms (pure merge)", () => {
+  it("names exactly the four migrating fields", () => {
+    expect([...BRANCH_COMMERCIAL_FEE_FIELDS]).toEqual([
+      "settlementFee",
+      "monthlyFee",
+      "royaltyPercentage",
+      "brandRoyaltyPercent",
+    ]);
+  });
+
+  it("the secret value wins when both docs configure the field", () => {
+    const terms = resolveBranchCommercialTerms(
+      { settlementFee: 2000, monthlyFee: 2500, royaltyPercentage: 5, brandRoyaltyPercent: 5 },
+      { settlementFee: 1500, monthlyFee: 1000 }
+    );
+    expect(terms.values.settlementFee).toBe(1500);
+    expect(terms.values.monthlyFee).toBe(1000);
+    expect(terms.sources.settlementFee).toBe("branch_secrets");
+    expect(terms.sources.monthlyFee).toBe("branch_secrets");
+    expect(terms.values.royaltyPercentage).toBe(5);
+    expect(terms.sources.royaltyPercentage).toBe("branches");
+  });
+
+  it("the branch value stands when the secrets doc is absent", () => {
+    const terms = resolveBranchCommercialTerms({ settlementFee: 2000, monthlyFee: 2500 }, null);
+    expect(terms.values.settlementFee).toBe(2000);
+    expect(terms.values.monthlyFee).toBe(2500);
+    expect(terms.sources.settlementFee).toBe("branches");
+  });
+
+  it("0 is a real configured value in either doc (never treated as absent)", () => {
+    expect(resolveBranchCommercialTerms({}, { monthlyFee: 0 }).values.monthlyFee).toBe(0);
+    expect(resolveBranchCommercialTerms({ monthlyFee: 0 }, {}).values.monthlyFee).toBe(0);
+    // Secret 0 beats a branch 2500: "no fee" is a brand decision, not a gap.
+    expect(
+      resolveBranchCommercialTerms({ monthlyFee: 2500 }, { monthlyFee: 0 }).values.monthlyFee
+    ).toBe(0);
+  });
+
+  it("empty-string secrets fall through to the branch value", () => {
+    const terms = resolveBranchCommercialTerms({ monthlyFee: 2500 }, { monthlyFee: " " });
+    expect(terms.values.monthlyFee).toBe(2500);
+    expect(terms.sources.monthlyFee).toBe("branches");
+  });
+});
+
+describe("loadBranchCommercialSecrets (fail-closed read)", () => {
+  it("returns null when the secrets doc does not exist (NOT_FOUND falls back)", async () => {
+    store.set("branches/b1", { monthlyFee: 2500 });
+    await expect(loadBranchCommercialSecrets("b1")).resolves.toBeNull();
+  });
+
+  it("returns null when the doc exists but carries no commercial fields", async () => {
+    store.set("branch_secrets/b1", { petpoojaStoreId: "pp_1" });
+    await expect(loadBranchCommercialSecrets("b1")).resolves.toBeNull();
+  });
+
+  it("returns the doc when it carries a commercial field", async () => {
+    store.set("branch_secrets/b1", { monthlyFee: 1000 });
+    expect(await loadBranchCommercialSecrets("b1")).toMatchObject({ monthlyFee: 1000 });
+  });
+
+  it("treats a not-found STATUS as absent (transaction-shaped errors still fall back)", async () => {
+    const err: any = new Error("not found");
+    err.code = 5;
+    store.set("branch_secrets/b1#__error", err);
+    await expect(loadBranchCommercialSecrets("b1")).resolves.toBeNull();
+  });
+
+  it("RETHROWS any other read error: a fee must never be guessed from another doc", async () => {
+    const err: any = new Error("permission-denied");
+    err.code = "permission-denied";
+    store.set("branch_secrets/b1#__error", err);
+    await expect(loadBranchCommercialSecrets("b1")).rejects.toThrow("permission-denied");
+  });
+});
+
+describe("settlement fee dual-read", () => {
+  it("is identical to the branch-only read when no secrets exist (current state)", async () => {
+    const cases = [{}, { settlementFee: 1500 }, { monthlyFee: 2500 }, { settlementFee: 0 }, { settlementFee: -50 }];
+    for (const branchData of cases) {
+      const expected = resolveSettlementFeePaise(branchData);
+      const actual = await resolveSettlementFeePaiseForBranch("b1", branchData);
+      expect({ feePaise: actual.feePaise, source: actual.source, invalid: actual.invalid }).toEqual(
+        expected
+      );
+      expect(actual.fromSecrets).toBe(false);
+    }
+  });
+
+  it("a secrets settlementFee wins over the branch monthlyFee", async () => {
+    store.set("branch_secrets/b1", { settlementFee: 1500 });
+    const resolved = await resolveSettlementFeePaiseForBranch("b1", { monthlyFee: 2500 });
+    expect(resolved).toMatchObject({ feePaise: 150_000, source: "settlementFee", fromSecrets: true });
+  });
+
+  it("a secrets monthlyFee wins when neither doc sets settlementFee", async () => {
+    store.set("branch_secrets/b1", { monthlyFee: 1000 });
+    const resolved = await resolveSettlementFeePaiseForBranch("b1", { monthlyFee: 2500 });
+    expect(resolved).toMatchObject({ feePaise: 100_000, source: "monthlyFee", fromSecrets: true });
+  });
+});
+
+describe("pricing monthly-fee dual-read", () => {
+  it("is identical with no secrets: branch monthlyFee still prices the checkout", async () => {
+    store.set("branches/b1", { monthlyFee: 2500, packagingFee: 15 });
+    const config = await resolveBranchPricingConfig("b1");
+    expect(config.monthlyFeePaise).toBe(250_000);
+    expect(config.monthlyFeeInvalid).toBeUndefined();
+  });
+
+  it("a secrets monthlyFee wins over the branch value", async () => {
+    store.set("branches/b1", { monthlyFee: 2500, packagingFee: 15 });
+    store.set("branch_secrets/b1", { monthlyFee: 1000 });
+    const config = await resolveBranchPricingConfig("b1");
+    expect(config.monthlyFeePaise).toBe(100_000);
+    expect(config.monthlyFeeInvalid).toBeUndefined();
+  });
+
+  it("a secrets monthlyFee of 0 prices as no fee", async () => {
+    store.set("branches/b1", { monthlyFee: 2500, packagingFee: 15 });
+    store.set("branch_secrets/b1", { monthlyFee: 0 });
+    const config = await resolveBranchPricingConfig("b1");
+    expect(config.monthlyFeePaise).toBe(0);
+  });
+
+  it("an invalid secrets fee is flagged, never silently replaced", async () => {
+    store.set("branches/b1", { monthlyFee: 2500, packagingFee: 15 });
+    store.set("branch_secrets/b1", { monthlyFee: -5 });
+    const config = await resolveBranchPricingConfig("b1");
+    expect(config.monthlyFeeInvalid).toBe(true);
+    expect(config.monthlyFeePaise).toBe(DEFAULT_MONTHLY_FEE_RUPEES * 100);
+  });
+
+  it("a secrets read error fails the pricing call closed (503, no guessed fee)", async () => {
+    store.set("branches/b1", { monthlyFee: 2500, packagingFee: 15 });
+    const err: any = new Error("permission-denied");
+    err.code = "permission-denied";
+    store.set("branch_secrets/b1#__error", err);
+    await expect(resolveBranchPricingConfig("b1")).rejects.toMatchObject({ statusCode: 503 });
+  });
+
+  it("resolveMonthlyFeeRawForBranch reports its source per call", async () => {
+    store.set("branch_secrets/b1", { monthlyFee: 1000 });
+    expect(await resolveMonthlyFeeRawForBranch("b1", { monthlyFee: 2500 })).toEqual({
+      raw: 1000,
+      source: "branch_secrets",
+    });
+    expect(await resolveMonthlyFeeRawForBranch("b2", { monthlyFee: 2500 })).toEqual({
+      raw: 2500,
+      source: "branches",
+    });
+  });
+});
+
+describe("loadBranchCommercialTerms shares one read within the call", () => {
+  it("a caller-supplied secrets payload skips the Firestore read", async () => {
+    const err: any = new Error("must not be read");
+    store.set("branch_secrets/b1#__error", err);
+    const { terms, fromSecrets } = await loadBranchCommercialTerms("b1", { monthlyFee: 2500 }, {
+      secretsData: { monthlyFee: 1000 },
+    });
+    expect(terms.values.monthlyFee).toBe(1000);
+    expect(fromSecrets).toBe(true);
+  });
+});
+
+describe("backfill planner (dry-run default, merge-only apply)", () => {
+  it("plans copies for branch fields missing from secrets", () => {
+    const plan = planBranchCommercialTerms(
+      "b1",
+      { settlementFee: 1500, monthlyFee: 2500, name: "Surat" },
+      null
+    );
+    expect(plan.action).toBe("copy");
+    expect(plan.copies).toEqual({ settlementFee: 1500, monthlyFee: 2500 });
+  });
+
+  it("never overwrites a set secret value, even when it differs", () => {
+    const plan = planBranchCommercialTerms("b1", { monthlyFee: 2500 }, { monthlyFee: 1000 });
+    expect(plan.action).toBe("skip");
+    expect(plan.copies).toEqual({});
+    expect(plan.kept).toEqual({ monthlyFee: 1000 });
+  });
+
+  it("merges per-field: copies the gap, keeps the configured secret", () => {
+    const plan = planBranchCommercialTerms(
+      "b1",
+      { monthlyFee: 2500, royaltyPercentage: 5 },
+      { monthlyFee: 1000 }
+    );
+    expect(plan.action).toBe("copy");
+    expect(plan.copies).toEqual({ royaltyPercentage: 5 });
+    expect(plan.kept).toEqual({ monthlyFee: 1000 });
+  });
+
+  it("the plan is idempotent: apply-once leaves a second plan with nothing to do", () => {
+    const branch = { settlementFee: 1500, monthlyFee: 2500 };
+    let secrets: any = null;
+    const first = planBranchCommercialTerms("b1", branch, secrets);
+    expect(first.action).toBe("copy");
+    // Simulate --apply (merge, never overwrite):
+    secrets = { ...(secrets || {}), ...first.copies };
+    const second = planBranchCommercialTerms("b1", branch, secrets);
+    expect(second.action).toBe("skip");
+    expect(summarizeCommercialPlans([second])).toMatchObject({
+      scanned: 1,
+      toCopy: 0,
+      skipped: 1,
+    });
+  });
+
+  it("summarizes a mixed run", () => {
+    const plans = [
+      planBranchCommercialTerms("b1", { monthlyFee: 2500 }, null),
+      planBranchCommercialTerms("b2", {}, null),
+      planBranchCommercialTerms("b3", { monthlyFee: 2500 }, { monthlyFee: 1000 }),
+    ];
+    expect(summarizeCommercialPlans(plans)).toMatchObject({
+      scanned: 3,
+      toCopy: 1,
+      skipped: 2,
+      fields: { monthlyFee: 1, settlementFee: 0 },
+    });
+  });
+});

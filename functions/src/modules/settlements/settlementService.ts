@@ -7,7 +7,6 @@ import {
   buildSettlementStatement,
   isBranchFeeApplicable,
   previousSettlementMonthKey,
-  resolveSettlementFeePaise,
   settlementCsv,
   settlementMonthBounds,
   settlementStatementId,
@@ -19,6 +18,7 @@ import {
   type SettlementSource,
   type SettlementPaymentRecord,
 } from "./settlementMath";
+import { resolveSettlementFeePaiseForBranch } from "./branchCommercialTerms";
 
 /**
  * Franchise settlement service (owner decision 2026-11-20).
@@ -469,7 +469,10 @@ export async function generateSettlementStatement(
   summary.captureUnresolved = unresolved.count;
   summary.unresolvedTruncated = unresolved.truncated;
 
-  const fee = resolveSettlementFeePaise(branchData);
+  // STEP 1 dual-read: `branch_secrets/{branchId}` wins when it carries a
+  // commercial field, otherwise the branch document value stands. With no
+  // secrets present the resolved fee is identical to the branch-only read.
+  const fee = await resolveSettlementFeePaiseForBranch(branchId, branchData);
   const traded = summary.onlineOrders > 0 || summary.cashOrders > 0 || summary.branchUpiOrders > 0;
   const feeApplicable = isBranchFeeApplicable(
     {

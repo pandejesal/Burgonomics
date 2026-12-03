@@ -1,4 +1,5 @@
 import { db } from "../../core/firebase";
+import { resolveMonthlyFeeRawForBranch } from "../settlements/branchCommercialTerms";
 import type { PetpoojaPackaging } from "../petpooja/packaging";
 import {
   COURIER_COD_DISABLED_MESSAGE,
@@ -289,10 +290,14 @@ export async function resolveBranchPricingConfig(
     // as "unlimited", and a non-boolean switch must never be guessed at.
     config.cashOnDelivery = resolveCashOnDeliveryConfig(branchData?.cashOnDelivery, branchId);
 
-    // F1: the fixed monthly fee (rupees). Absent → 2500; 0 is valid and means
-    // no fee; negative/non-finite is recorded as invalid (capture flags it for
-    // manual settlement) — it never blocks the customer's checkout.
-    const monthlyFeeRaw = branchData?.monthlyFee;
+    // F1: the fixed monthly fee (rupees). STEP 1 dual-read: a value in
+    // `branch_secrets/{branchId}` wins; otherwise the branch document value
+    // stands. Absent → 2500; 0 is valid and means no fee; negative/non-finite
+    // is recorded as invalid (capture flags it for manual settlement) — it
+    // never blocks the customer's checkout. A secrets read ERROR propagates
+    // (fail closed, caught below as BRANCH_CONFIG_UNREADABLE): a fee must
+    // never be guessed from a different document.
+    const { raw: monthlyFeeRaw } = await resolveMonthlyFeeRawForBranch(branchId, branchData);
     if (monthlyFeeRaw !== undefined && monthlyFeeRaw !== null) {
       const rupees = typeof monthlyFeeRaw === "number" ? monthlyFeeRaw : Number(monthlyFeeRaw);
       if (!Number.isFinite(rupees) || rupees < 0) {
