@@ -107,3 +107,22 @@ deferred, and the owner / next step. Nothing here is a secret; no tokens.
 - **Why deferred:** Suite is green within budget; converting each import is
   mechanical follow-up work.
 - **Next step / owner:** QA / frontend — convert each to a pure-module import.
+
+## 10. firebase-admin 14 migration (deferred, clears 8 moderates)
+
+- **Severity:** Low/Medium (8 npm moderates; no production-reachable path
+  confirmed).
+- **What was evaluated (2026-12-03):** Bumping `firebase-admin` 13.10.0 to
+  14.5.1 clears all 8 moderates and yields `found 0 vulnerabilities`, with no
+  new advisories.
+- **Why deferred:** v14 removes the legacy root-namespace re-exports
+  (`admin.firestore`, `admin.auth`, `admin.messaging`, `admin.storage`,
+  `admin.credential`, `admin.apps`, `admin.appCheck`). A drop-in bump produced
+  571 TypeScript errors across 72 source files (about 498 firestore references
+  alone). It requires a full modular migration (`getFirestore`/`getAuth`/
+  `getMessaging`/`getStorage`/`getAppCheck`, root `initializeApp`/`getApps`)
+  plus test-double updates.
+- **Next step / owner:** Dedicated migration task; gate = tsc 0 + full 3805-test
+  suite (baseline) + build + re-audit. Do not bundle with feature work.
+- **Note:** This is NOT a downgrade or a `--force` fix; npm's suggested Capacitor
+  downgrade for a different advisory is unrelated and must never be applied.
