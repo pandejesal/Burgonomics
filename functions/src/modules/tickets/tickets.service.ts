@@ -3,6 +3,7 @@ import { db } from "../../core/firebase";
 import { captureErrorSnapshot, serviceError } from "../../core/errors";
 import { resolveOrderBranchId } from "../../core/middleware";
 import { autoRefund } from "../payments/razorpay.service";
+import { unboundEvidenceUrlIndices } from "./evidenceUrls";
 import { ticketTierRank } from "./ticketReminder.scheduler";
 import {
   notifySupportEscalation,
@@ -435,6 +436,21 @@ export async function createTicket(input: CreateTicketInput & { caller?: TicketC
   const description = String(input.description || "").trim();
   if (subject.length < 4 || subject.length > 120 || description.length < 1 || description.length > 2000) {
     throw serviceError("TICKET_INVALID_INPUT", "Ticket create: subject/description length invalid", 400);
+  }
+
+  // Evidence binding (defence in depth): the HTTP route rejects this first with
+  // a 400 via requireCallerBoundEvidence, but every path into this writer must
+  // refuse an attachment that points at another project or another customer's
+  // folder. An accepted foreign URL turns the partner console into an open
+  // image oracle controlled by the customer. Indices only, never the URLs: a
+  // download URL carries a token and is a bearer credential.
+  const unboundAttachments = unboundEvidenceUrlIndices(input.attachments, customerId);
+  if (unboundAttachments.length > 0) {
+    throw serviceError(
+      "TICKET_INVALID_INPUT",
+      `Ticket create: attachment(s) at index ${unboundAttachments.join(", ")} are not an https URL into support-evidence/${customerId}/ in this project's bucket`,
+      400
+    );
   }
 
   // P1-A: an attached order is a refund target. Prove ownership BEFORE the

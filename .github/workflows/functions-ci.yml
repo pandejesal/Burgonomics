@@ -15,11 +15,18 @@
 #
 # Firestore-rules emulator lane: a SEPARATE job (round-1 finding G1). The nine
 # suites (tests/rules.*.emulator.test.ts, tests/capture.*, tests/fr-checkout.*)
-# are the only proof that the shipped firestore.rules/storage.rules enforce what
-# the app assumes; before this job they ran on one machine and in no CI. The job
-# needs a JDK for the emulator, installs the `firebase` CLI at a pinned version
-# (it is deliberately not a package dependency), uses demo project ids only, and
-# passes no secrets. Bump the two pinned app refs together with an app release.
+# are the only proof that the shipped firestore.rules enforces what the app
+# assumes; before this job they ran on one machine and in no CI. The job needs a
+# JDK for the emulator, installs the `firebase` CLI at a pinned version (it is
+# deliberately not a package dependency), uses demo project ids only, and passes
+# no secrets. Bump the two pinned app refs together with an app release.
+#
+# Storage-rules emulator lane: a SEPARATE job (storage-rules-emulator). This
+# header used to claim the Firestore lane also covered storage.rules, which it
+# did not and could not: storage.rules is exercised only by
+# tests/storage.rules.test.ts, which vitest.config.ts EXCLUDES unless
+# STORAGE_EMULATOR_HOST is set (i.e. only under `npm run test:storage-rules`),
+# and no CI job ran that script. The suite ran on one machine and nowhere else.
 name: Functions CI
 
 on:
@@ -121,6 +128,54 @@ jobs:
       # project id only - no credentials, no production access.
       - name: Rules suites (all emulator lanes)
         run: npm run test:firestore-rules:all
+        working-directory: functions
+
+  # Storage.rules proof. `npm test` cannot cover it: vitest.config.ts excludes
+  # tests/storage.rules.test.ts unless STORAGE_EMULATOR_HOST is set, and that
+  # variable only exists inside `firebase emulators:exec` (the
+  # `test:storage-rules` script). The suite proves the upload contract the
+  # customer app depends on - owner-only create, images only, <= 5 MB, no
+  # overwrite, no client delete - and nothing in CI ran it before this job.
+  #
+  # Mirrors the firestore lane: JDK for the emulator, the same pinned CLI, no
+  # secrets, demo project id only. NO continue-on-error: a red storage.rules is
+  # a release blocker, exactly like a red firestore.rules.
+  storage-rules-emulator:
+    name: Storage rules (emulator)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: functions/package-lock.json
+
+      # The Storage emulator is a Java process.
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install dependencies
+        run: npm ci
+        working-directory: functions
+
+      # Same pinned CLI as the firestore lane: `firebase` is not a package
+      # dependency (the functions bundle must not ship it).
+      - name: Install Firebase CLI
+        run: npm install --global firebase-tools@15.34.2
+
+      # Boots only storage+firestore (the rules call firestore.get for staff
+      # tokens) against --project demo-burgonomics-storage-rules, then runs the
+      # 14-assertion suite with STORAGE_EMULATOR_HOST exported by the emulator.
+      - name: Storage rules suite (emulator)
+        run: npm run test:storage-rules
         working-directory: functions
 
   # Canonical root `firestore.rules` plus the two byte-identical mirrors in the

@@ -1,5 +1,6 @@
 import { Request, Response, NextFunction } from "express";
 import { z } from "zod";
+import { isAbsoluteHttpsUrl } from "../modules/tickets/evidenceUrls";
 
 /**
  * Request validation for money- and dispatch-critical routes.
@@ -420,6 +421,27 @@ const ticketCategorySchema = z.enum([
   "general_inquiry",
 ]);
 
+// Ticket photo evidence: an absolute HTTPS URL ONLY.
+//
+// `z.string().url()` was the whole check, and it accepts `javascript:` and
+// `data:` (`new URL("javascript:alert(1)")` parses), so the scheme was never
+// restricted. The host/bucket/uid binding is enforced where the caller's uid
+// and the deployed bucket are known (requireCallerBoundEvidence in
+// modules/tickets/evidenceUrls.ts, plus the same predicate in the writer,
+// createTicket in modules/tickets/tickets.service.ts).
+//
+// The cap is 3, not 5: the customer app never uploads more (CreateTicketForm
+// and supportService.uploadEvidence both slice to 3, and the ticket read path
+// slices to 3 again), so a larger array is not a shape any client produces.
+const evidenceUrlSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(500)
+  .refine(isAbsoluteHttpsUrl, {
+    message: "evidence URL must be an absolute https URL",
+  });
+
 export const createTicketSchema = z.object({
   customerId: z.string().min(1).max(128).optional(),
   customerName: z.string().trim().min(1).max(120),
@@ -430,7 +452,7 @@ export const createTicketSchema = z.object({
   priority: z.enum(["low", "medium", "high", "urgent"]).optional(),
   subject: z.string().trim().min(4).max(120),
   description: z.string().trim().min(1).max(2000),
-  attachments: z.array(z.string().url().max(500)).max(5).optional(),
+  attachments: z.array(evidenceUrlSchema).max(3).optional(),
 });
 
 export const ticketMessageSchema = z.object({

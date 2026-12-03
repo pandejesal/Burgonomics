@@ -119,11 +119,17 @@ vi.mock("firebase-admin", () => {
   const firestoreFn: any = vi.fn(() => mockDb);
   firestoreFn.FieldValue = FieldValue;
   firestoreFn.FieldPath = FieldPath;
+  // Account erasure also deletes support-evidence/{uid}/** from Cloud Storage;
+  // no evidence is seeded here, so the empty prefix is a no-op SUCCESS.
+  const storageFn: any = vi.fn(() => ({
+    bucket: () => ({ name: "mock.firebasestorage.app", deleteFiles: vi.fn(async () => [[]]) }),
+  }));
   return {
     default: {
       firestore: firestoreFn,
       auth: vi.fn(() => ({ revokeRefreshTokens: vi.fn(async () => {}) })),
       messaging: vi.fn(() => ({})),
+      storage: storageFn,
       initializeApp: vi.fn(),
       apps: [{ name: "mock" }],
     },
@@ -131,6 +137,7 @@ vi.mock("firebase-admin", () => {
     FieldValue,
     FieldPath,
     auth: vi.fn(() => ({ revokeRefreshTokens: vi.fn(async () => {}) })),
+    storage: storageFn,
     initializeApp: vi.fn(),
     apps: [{ name: "mock" }],
   };

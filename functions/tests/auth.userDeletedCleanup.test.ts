@@ -124,11 +124,19 @@ vi.mock("firebase-admin", () => {
   const firestoreFn: any = vi.fn(() => mockDb);
   firestoreFn.FieldValue = FieldValue;
   firestoreFn.FieldPath = FieldPath;
+  // Account erasure now also deletes support-evidence/{uid}/** from Cloud
+  // Storage (evidenceStorage.ts). This suite is about the Firestore deletes, so
+  // Storage is an empty prefix: a no-op SUCCESS, not a mocked "everything
+  // worked" branch — `deleteFiles` really is asked, and really returns nothing.
+  const storageFn: any = vi.fn(() => ({
+    bucket: () => ({ name: "mock.firebasestorage.app", deleteFiles: vi.fn(async () => [[]]) }),
+  }));
   return {
     default: {
       firestore: firestoreFn,
       auth: vi.fn(() => ({ revokeRefreshTokens: vi.fn(async () => {}) })),
       messaging: vi.fn(() => ({})),
+      storage: storageFn,
       initializeApp: vi.fn(),
       apps: [{ name: "mock" }],
     },
@@ -136,6 +144,8 @@ vi.mock("firebase-admin", () => {
     FieldValue,
     FieldPath,
     auth: vi.fn(() => ({ revokeRefreshTokens: vi.fn(async () => {}) })),
+    messaging: vi.fn(() => ({})),
+    storage: storageFn,
     initializeApp: vi.fn(),
     apps: [{ name: "mock" }],
   };

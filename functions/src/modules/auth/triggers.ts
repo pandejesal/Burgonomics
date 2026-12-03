@@ -216,8 +216,12 @@ export async function onUserDeletedCleanup(uid: string): Promise<boolean> {
   // 7. SEC-11: anonymise the personal data on the records we KEEP. Orders,
   // delivery quotes, support tickets and chat messages are retained for
   // tax/accounting/support history, but the person must not remain
-  // identifiable on them. Idempotent (a scrubbed doc is skipped) and audited;
-  // an incomplete run is reported, never silently swallowed, because the Auth
+  // identifiable on them. Idempotent (a scrubbed doc is skipped) and audited.
+  // The support-ticket PHOTOGRAPHS are deleted from Cloud Storage as part of
+  // the same run (accountAnonymisation.ts -> evidenceStorage.ts): a download
+  // URL is a permanent public bearer credential, so redacting the ticket while
+  // leaving the object would leave the customer's photo fetchable forever.
+  // An incomplete run is reported, never silently swallowed, because the Auth
   // account is already gone and this is the only remaining copy.
   try {
     const anonymised = await anonymiseAndAuditDeletedUser(uid);

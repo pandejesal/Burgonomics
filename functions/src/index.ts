@@ -140,6 +140,7 @@ import {
   resolveTicketNote,
   escalateTicket,
 } from "./modules/tickets/tickets.service";
+import { requireCallerBoundEvidence } from "./modules/tickets/evidenceUrls";
 import { ticketErrorResponse } from "./modules/tickets/ticketRouteErrors";
 import { checkTicketInactivityReminders } from "./modules/tickets/ticketReminder.scheduler";
 import { deleteUserAccount } from "./modules/auth/accountDeletion";
@@ -1992,17 +1993,26 @@ app.post(
 // 4. SUPPORT TICKETING & ESCALATOR ROUTES
 // ==========================================
 
-app.post("/tickets/create", requireAuth, validateBody(createTicketSchema), async (req: AuthenticatedRequest, res) => {
-  try {
-    const customerId = req.user?.uid || req.body.customerId;
-    // Bind the verified caller so customerId cannot be stamped for another
-    // user and per-customer spam guards key on the real uid.
-    const result = await createTicket({ ...req.body, customerId, caller: req.user });
-    res.status(200).json(result);
-  } catch (err: any) {
-    res.status(500).json({ error: err.message || "Failed to create support ticket" });
+app.post(
+  "/tickets/create",
+  requireAuth,
+  validateBody(createTicketSchema),
+  // Evidence URLs must point into OUR bucket under the caller's own folder —
+  // 400 before any write. See modules/tickets/evidenceUrls.ts for the rule and
+  // the reason (arbitrary URLs made the partner console an open image oracle).
+  requireCallerBoundEvidence,
+  async (req: AuthenticatedRequest, res) => {
+    try {
+      const customerId = req.user?.uid || req.body.customerId;
+      // Bind the verified caller so customerId cannot be stamped for another
+      // user and per-customer spam guards key on the real uid.
+      const result = await createTicket({ ...req.body, customerId, caller: req.user });
+      res.status(200).json(result);
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || "Failed to create support ticket" });
+    }
   }
-});
+);
 
 // POST /support/feedback — the customer Help screen's star rating + comment.
 // The app previously posted to /v1/support/feedback, which never existed, so
