@@ -24,7 +24,7 @@ import { defineConfig, devices } from '@playwright/test';
  */
 export default defineConfig({
   testDir: '.',
-  testMatch: 'playwright-webview-tests.spec.ts',
+  testMatch: ['playwright-webview-tests.spec.ts', 'playwright-a11y.spec.ts'],
   testIgnore: [
     '**/node_modules/**',
     '**/.swarm-worktrees/**',

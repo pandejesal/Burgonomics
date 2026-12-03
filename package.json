@@ -1,5 +1,9 @@
 {
+  "scripts": {
+    "test:a11y": "playwright test playwright-a11y.spec.ts"
+  },
   "devDependencies": {
+    "@axe-core/playwright": "^4.14.1",
     "@biomejs/biome": "^2.5.15",
     "@playwright/test": "^1.63.0",
     "playwright": "^1.63.0"
