@@ -26,17 +26,23 @@ describe("F06 — suspension is an authorization input, and is server-owned", ()
     expect(source).toMatch(/get\('active', false\)|data\.get\('active', false\)/);
   });
 
-  it("every hasRole branch requires activation (stale claims cannot override a suspension)", () => {
+  it("hasRole is registry-only, so a stale token claim cannot survive a demotion", () => {
     const hasRole = source.slice(
       source.indexOf("function hasRole"),
       source.indexOf("function isAdmin")
     );
-    // Both arms (admins registry + token claim) carry the gate.
-    const arms = hasRole.split("||").filter((part) => part.includes("staffActive()"));
-    expect(arms.length).toBeGreaterThanOrEqual(2);
-    // `staffActive()` is the LAST conjunct in each arm: a caller whose role test
-    // already fails performs no extra document read.
-    expect(hasRole).toMatch(/staffActive\(\)\s*\)\s*\)/);
+    // The admins/{uid} registry is the sole role authority. The token-claim
+    // fallback was removed: rules cannot see refresh-token revocation, so
+    // trusting `request.auth.token.role` kept a demoted operator's writes
+    // alive until their ID token expired.
+    expect(hasRole).toContain("getAdminDoc().data.role in roles");
+    expect(hasRole).not.toContain("request.auth.token.role");
+    expect((hasRole.match(/staffActive\(\)/g) ?? []).length).toBeGreaterThanOrEqual(1);
+    // `staffActive()` is the LAST conjunct: a caller whose role test already
+    // fails performs no extra document read.
+    expect(hasRole).toMatch(
+      /exists\([^;]*getAdminDoc\(\)\.data\.role in roles[^;]*staffActive\(\)\s*\)\s*;/s
+    );
   });
 
   it("orders: privileged writes are gated, the customer arm is not", () => {
