@@ -275,6 +275,27 @@ describe('capture recovery HTTP handlers', () => {
     expect(audit()).toHaveLength(0);
     expect(store.payment).not.toHaveBeenCalled();
   });
+  it('refuses malformed time/month inputs at the boundary before the service runs', async () => {
+    seedConflict();
+    // Every one of these PASSED the old `typeof` checks and was only stopped by
+    // the service's own refusal (invalid_time / invalid_month). The route now
+    // answers the generic invalid_request itself.
+    for (const body of [
+      { capturedAtMs: -1 },
+      { capturedAtMs: Date.now() + 60 * 60 * 1000 },
+      { istMonthKey: '2026-13' },
+      { istMonthKey: '2026-1' },
+    ]) {
+      const response = await resolve(body);
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ code: 'invalid_request' });
+    }
+    const keep = await reconcile('2026-13');
+    expect(keep.status).toBe(400);
+    expect(await keep.json()).toMatchObject({ code: 'invalid_request' });
+    expect(store.writes.filter(p => !p.startsWith('scheduler_locks/'))).toEqual([]);
+    expect(store.payment).not.toHaveBeenCalled();
+  });
   it.each(['missing', 'ambiguous', 'not_captured'])('reconciliation refuses %s payment', async kind => {
     seedConflict();
     if (kind === 'missing') seedOrder({ payment: {} });
@@ -292,6 +313,8 @@ describe('capture recovery HTTP handlers', () => {
     ['wrong channel', {}, { paymentChannel: 'cash' }, undefined],
     ['future', { capturedAtMs: Date.UTC(2099, 0, 1) }, {}, undefined],
     ['fractional', { capturedAtMs: OLD + 0.5 }, {}, undefined],
+    ['negative capture time', { capturedAtMs: -1 }, {}, undefined],
+    ['impossible IST month', { istMonthKey: '2026-13' }, {}, undefined],
     ['before order', { capturedAtMs: OLD - 700_000 }, {}, undefined],
     ['before authorization', { capturedAtMs: OLD - 80_000 }, {}, undefined],
     ['wrong IST month', { istMonthKey: N }, {}, undefined],

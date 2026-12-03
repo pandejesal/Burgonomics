@@ -1,9 +1,45 @@
 import type { Express, Response } from "express";
+import { z } from "zod";
 import { requireAuth, type AuthenticatedRequest } from "../../core/middleware";
+import { validateBody } from "../../core/validation";
 import { resolveStoreWrite, ResolveStoreWriteError } from "./resolveStoreWrite";
 
 /** Fixed route of the server-owned closed-outlet writer contract. */
 export const RESOLVE_STORE_WRITE_PATH = "/admin/stores/resolveWrite";
+
+/** A Firestore document id as Firestore itself defines it. */
+const storeDocumentId = z
+  .string()
+  .trim()
+  .min(1)
+  .max(128)
+  .refine((value) => !value.includes("/") && value !== "." && value !== "..", {
+    message: "storeId is not a valid document id",
+  });
+
+/**
+ * Wire contract of the Partner's closed-outlet save.
+ *
+ * The Partner client (`partnerFunctionsApi.resolveAdminStoreWrite`, called from
+ * `adminStoresService.updateStore`) sends EXACTLY `{storeId, publicDoc}` and
+ * nothing else, so the object is `.strict()`: a caller cannot smuggle a second
+ * authority field (`branchId`, `storeStatus`) alongside the payload and have it
+ * silently ignored. `publicDoc` stays a loose record because the projection is
+ * a flat whitelist of scalars plus `hours`/`supports`/`pricing` maps; the entry
+ * count is bounded so an oversized map cannot reach the transaction. Unknown
+ * KEYS inside `publicDoc` are still dropped by `sanitizePublicStoreDoc`, which
+ * is the defence-in-depth layer — this schema only bounds the envelope.
+ */
+export const resolveStoreWriteSchema = z
+  .object({
+    storeId: storeDocumentId,
+    publicDoc: z
+      .record(z.string(), z.unknown())
+      .refine((doc) => Object.keys(doc).length <= 40, {
+        message: "publicDoc must contain at most 40 entries",
+      }),
+  })
+  .strict();
 
 /**
  * HTTP twin of `handleCreateCashOrder`: the service owns every decision, the
@@ -45,7 +81,7 @@ export async function handleResolveStoreWrite(
  * mis-registered; the service independently re-checks role + branch.
  */
 export function registerResolveStoreWriteRoute(app: Express): void {
-  app.post(RESOLVE_STORE_WRITE_PATH, requireAuth, (req, res) => {
+  app.post(RESOLVE_STORE_WRITE_PATH, requireAuth, validateBody(resolveStoreWriteSchema), (req, res) => {
     const authed = req as AuthenticatedRequest;
     if (!authed.user?.uid) {
       res.status(403).json({ code: "FORBIDDEN", error: "Forbidden: authentication required." });

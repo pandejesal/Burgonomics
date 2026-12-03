@@ -1813,6 +1813,18 @@ app.post(
 
 const recoveryOrderId = (id: unknown): id is string => typeof id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(id);
 const recoveryReason = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0 && value.length <= 500;
+/** `YYYY-MM`, calendar months only — the same key shape every settlement doc stores. */
+const recoveryMonthKey = (value: unknown): value is string =>
+  typeof value === "string" && /^\d{4}-(0[1-9]|1[0-2])$/.test(value);
+// A provider capture is a PAST instant. A small forward buffer absorbs clock
+// skew between the caller and this process; NaN/Infinity/negative/fractional
+// values are refused at the boundary instead of being coerced by istMonthKey().
+const RECOVERY_FUTURE_BUFFER_MS = 5 * 60 * 1000;
+const recoveryCapturedAtMs = (value: unknown): value is number =>
+  typeof value === "number" &&
+  Number.isSafeInteger(value) &&
+  value >= 0 &&
+  value <= Date.now() + RECOVERY_FUTURE_BUFFER_MS;
 
 app.get(
   "/settlements/captureIssues",
@@ -1836,7 +1848,7 @@ app.post(
       assertBrand(caller, "resolve a capture manually");
       const { orderId, razorpayPaymentId, capturedAtMs, reason, istMonthKey } = req.body ?? {};
       if (!recoveryOrderId(orderId) || typeof razorpayPaymentId !== "string" || !/^pay_[A-Za-z0-9_-]{1,100}$/.test(razorpayPaymentId) ||
-          typeof capturedAtMs !== "number" || !recoveryReason(reason) || (istMonthKey !== undefined && typeof istMonthKey !== "string")) {
+          !recoveryCapturedAtMs(capturedAtMs) || !recoveryReason(reason) || (istMonthKey !== undefined && !recoveryMonthKey(istMonthKey))) {
         return void res.status(400).json({ code: "invalid_request" });
       }
       const result = await resolveCaptureManually({
@@ -1874,7 +1886,7 @@ app.post(
       const caller = await settlementCaller(req.user);
       assertBrand(caller, "reconcile a capture month");
       const { orderId, keepMonth, reason } = req.body ?? {};
-      if (!recoveryOrderId(orderId) || typeof keepMonth !== "string" || !/^\d{4}-\d{2}$/.test(keepMonth) || !recoveryReason(reason)) {
+      if (!recoveryOrderId(orderId) || typeof keepMonth !== "string" || !recoveryMonthKey(keepMonth) || !recoveryReason(reason)) {
         return void res.status(400).json({ code: "invalid_request" });
       }
       const result = await reconcileCaptureMonth({ orderId, keepMonth, reason: reason.trim(), caller: caller! });

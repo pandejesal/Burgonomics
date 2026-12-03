@@ -141,9 +141,52 @@ const body = {
   },
 };
 
+/**
+ * The exact projection `toPublicStoreDoc` emits in the Partner app
+ * (`adminStoresService.updateStore`), which is the ONLY caller of this route:
+ * 34 bounded keys, including the `hours`/`supports`/`pricing` maps and the
+ * mirrored lat/lng spellings. It must pass the `.strict()` envelope unchanged.
+ */
+const realClientPublicDoc = {
+  title: "Burgonomics Koramangala",
+  branchId: BRANCH,
+  name: "Burgonomics Koramangala",
+  address: "80 Feet Road",
+  city: "Bengaluru",
+  area: "Koramangala",
+  state: "KA",
+  pincode: "560034",
+  country: "IN",
+  phone: "+919000000000",
+  status: "active",
+  petpoojaRestId: "PP-1",
+  partnerBranchId: BRANCH,
+  imageUrl: "https://example.test/store.jpg",
+  turnOnAt: "2026-11-01T00:00:00.000Z",
+  createdAt: "2025-01-01T00:00:00.000Z",
+  updatedAt: "2026-12-01T00:00:00.000Z",
+  lat: 12.9352,
+  latitude: 12.9352,
+  lng: 77.6245,
+  longitude: 77.6245,
+  hours: { open: "09:00", close: "23:00" },
+  supports: { delivery: true, takeaway: true, dineIn: false },
+  pricing: { packagingFee: 15, deliveryFee: 39 },
+  isOpen: true,
+  isBusy: false,
+  isRecentlyOpened: false,
+  isActive: true,
+  etaMinutes: 30,
+  pickupEtaMinutes: 15,
+  minPrepMinutes: 10,
+  deliveryFee: 39,
+  deliveryRadiusKm: 5,
+  distanceKm: 2.4,
+};
+
 /** Runs the registered chain in order, stopping at the first response. */
-async function dispatch(route: RegisteredRoute) {
-  const req: any = { body, headers: {}, user: undefined };
+async function dispatch(route: RegisteredRoute, requestBody: unknown = body) {
+  const req: any = { body: requestBody, headers: {}, user: undefined };
   const res: any = {
     statusCode: 0,
     payload: undefined as any,
@@ -180,7 +223,8 @@ describe("registerResolveStoreWriteRoute — route-level auth gate", () => {
     const route = register();
     expect(route.path).toBe(RESOLVE_STORE_WRITE_PATH);
     expect(route.path).toBe("/admin/stores/resolveWrite");
-    expect(route.chain).toHaveLength(2);
+    // requireAuth + validateBody + the handler.
+    expect(route.chain).toHaveLength(3);
     expect(route.chain[0]).toBe(requireAuth);
   });
 
@@ -219,5 +263,41 @@ describe("registerResolveStoreWriteRoute — route-level auth gate", () => {
     expect(harness.writes).toHaveLength(1);
     expect(harness.writes[0].path).toBe(`admin_stores/${STORE}`);
     expect(harness.writes[0].data.isOpen).toBe(false);
+  });
+});
+
+/**
+ * The route previously mounted NO body validation: `storeId`/`publicDoc`
+ * reached the service raw, and only the service's own scrub stood between a
+ * caller and the write. These cases prove the envelope is validated BEFORE the
+ * handler while the real Partner projection still passes untouched.
+ */
+describe("registerResolveStoreWriteRoute — request-body validation", () => {
+  it("accepts the real Partner publicDoc projection", async () => {
+    const route = register();
+    harness.authState.uid = OWNER;
+    expect(Object.keys(realClientPublicDoc)).toHaveLength(34);
+    const { res } = await dispatch(route, { storeId: STORE, publicDoc: realClientPublicDoc });
+    expect(res.statusCode).toBe(200);
+    expect(harness.writes).toHaveLength(1);
+  });
+
+  const oversizedDoc = Object.fromEntries(
+    Array.from({ length: 41 }, (_, index) => [`key${index}`, "v"])
+  );
+
+  it.each([
+    ["a second top-level authority field", { storeId: STORE, publicDoc: {}, branchId: BRANCH }],
+    ["a storeId that is not a document id", { storeId: "store/other", publicDoc: {} }],
+    ["a missing storeId", { publicDoc: {} }],
+    ["a non-object publicDoc", { storeId: STORE, publicDoc: "title" }],
+    ["an oversized publicDoc", { storeId: STORE, publicDoc: oversizedDoc }],
+  ])("refuses %s with 400 and writes nothing", async (_label, requestBody) => {
+    const route = register();
+    harness.authState.uid = OWNER;
+    const { res } = await dispatch(route, requestBody);
+    expect(res.statusCode).toBe(400);
+    expect(res.payload?.error).toBe("Invalid request body");
+    expect(harness.writes).toEqual([]);
   });
 });

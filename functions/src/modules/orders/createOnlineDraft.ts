@@ -40,12 +40,15 @@ const documentId = z.string().trim().min(1).max(128).refine((value) => !value.in
 const optionSchema = z.object({
   id: z.string().trim().max(128).optional(),
   optionId: z.string().trim().max(128).optional(),
+  // The customer app's CartModifier also carries the GROUP id; it is named here
+  // so stripping unknown keys never drops a field the app actually sends.
+  groupId: z.string().trim().max(128).optional(),
   name: z.string().trim().max(200).optional(),
   groupName: z.string().trim().max(200).optional(),
   optionName: z.string().trim().max(200).optional(),
   price: z.number().finite().min(0).max(100000).optional(),
   priceDelta: z.number().finite().min(0).max(100000).optional(),
-}).passthrough();
+});
 const itemSchema = z.object({
   productId: documentId,
   quantity: z.number().int().min(1).max(99),

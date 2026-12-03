@@ -82,17 +82,18 @@ const documentId = z
   .max(128)
   .refine((value) => !value.includes("/") && value !== "." && value !== "..");
 
-const optionSchema = z
-  .object({
-    id: z.string().trim().max(128).optional(),
-    optionId: z.string().trim().max(128).optional(),
-    name: z.string().trim().max(200).optional(),
-    groupName: z.string().trim().max(200).optional(),
-    optionName: z.string().trim().max(200).optional(),
-    price: z.number().finite().min(0).max(100000).optional(),
-    priceDelta: z.number().finite().min(0).max(100000).optional(),
-  })
-  .passthrough();
+const optionSchema = z.object({
+  id: z.string().trim().max(128).optional(),
+  optionId: z.string().trim().max(128).optional(),
+  // The customer app's CartModifier also carries the GROUP id; it is named here
+  // so stripping unknown keys never drops a field the app actually sends.
+  groupId: z.string().trim().max(128).optional(),
+  name: z.string().trim().max(200).optional(),
+  groupName: z.string().trim().max(200).optional(),
+  optionName: z.string().trim().max(200).optional(),
+  price: z.number().finite().min(0).max(100000).optional(),
+  priceDelta: z.number().finite().min(0).max(100000).optional(),
+});
 
 const cashItemSchema = z
   .object({
@@ -113,8 +114,23 @@ const cashItemSchema = z
  * `promo` is different: it is ACCEPTED for wire compatibility and then IGNORED.
  * The stored snapshot is built from the server's coupon + totals (F1, session
  * 20261129) because receipts and partner bill print read `promo.discount`.
+ *
+ * The record is persisted verbatim into the order document, so it is bounded:
+ * display snapshots are flat scalars (strings, finite numbers, booleans and the
+ * explicit null `partnerBranchId` can carry), and the entry count is capped. A
+ * nested object graph or a megabyte string has no display purpose here.
  */
-const displayRecord = z.record(z.string(), z.unknown());
+const displayValue = z.union([
+  z.string().max(500),
+  z.number().finite(),
+  z.boolean(),
+  z.null(),
+]);
+const displayRecord = z
+  .record(z.string().min(1).max(64), displayValue)
+  .refine((record) => Object.keys(record).length <= 40, {
+    message: "display snapshot must contain at most 40 entries",
+  });
 
 export const createCashOrderSchema = z
   .object({
