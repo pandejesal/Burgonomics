@@ -26,6 +26,10 @@ const { store, objects, control, storageCalls, mockDb, bucket, snapshotCalls } =
   const control = {
     mode: "ok" as "ok" | "throw" | "bucket_missing" | "no_storage",
     tickTs: 1_000,
+    // Fires once, on the first transactional read of a tick. Lets a test
+    // rewrite a ledger row between the batch query and the worker's fresh
+    // transactional re-read (a concurrent writer / stale-field scenario).
+    onTransactionRead: null as null | (() => void),
   };
   const BUCKET_NAME = "demo-burgonomics-storage-rules.firebasestorage.app";
 
@@ -148,7 +152,14 @@ const { store, objects, control, storageCalls, mockDb, bucket, snapshotCalls } =
     runTransaction: async (fn: (tx: any) => Promise<any>) => {
       const writes: Array<() => void> = [];
       const tx = {
-        get: async (ref: any) => ref.get(),
+        get: async (ref: any) => {
+          if (control.onTransactionRead) {
+            const hook = control.onTransactionRead;
+            control.onTransactionRead = null;
+            hook();
+          }
+          return ref.get();
+        },
         set: (ref: any, data: any, options?: any) => {
           writes.push(() => applySet(ref.path, data, !!options?.merge));
         },
@@ -239,6 +250,7 @@ import {
   EVIDENCE_RETRY_MAX_ATTEMPTS,
   retryPendingEvidenceErasuresWorker,
 } from "../src/modules/auth/triggers";
+import { captureErrorSnapshot } from "../src/core/errors";
 import { resetEvidenceBucketCache } from "../src/modules/tickets/evidenceUrls";
 
 const BUCKET = "demo-burgonomics-storage-rules.firebasestorage.app";
@@ -274,6 +286,7 @@ beforeEach(() => {
   snapshotCalls.length = 0;
   control.mode = "ok";
   control.tickTs = 1_000;
+  control.onTransactionRead = null;
 });
 
 afterEach(() => {
@@ -503,6 +516,225 @@ describe("retryPendingEvidenceErasuresWorker", () => {
     expect(storageCalls).toEqual([]);
     expect(snapshotCalls).toHaveLength(1);
     warn.mockRestore();
+  });
+
+  it("SECURITY: derives the Storage prefix from the ledger doc id and refuses a divergent uid field", async () => {
+    // `account_pii_anonymisation/{uid}` is written via `.doc(uid)`, so the
+    // document id is canonical. The `uid` FIELD is denormalised and mutable; a
+    // stale/divergent value must never point the erasure at another customer.
+    const DOC_ID = "user-A";
+    const FOREIGN_UID = "user-B";
+    const seeded = {
+      uid: FOREIGN_UID,
+      complete: false,
+      completedAt: null,
+      lastRunAt: 500,
+      evidenceErased: false,
+      evidenceFailure: "failed",
+      evidenceFiles: 0,
+      evidenceRetryPending: true,
+      failed: 1,
+      remaining: 0,
+    };
+    store.set(`${ANONYMISATION_LEDGER}/${DOC_ID}`, { ...seeded });
+    objects.set(evidenceObject(FOREIGN_UID, "victim.jpg"), "victim-bytes");
+    objects.set(evidenceObject(DOC_ID, "own.jpg"), "own-bytes");
+
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const stats = await retryPendingEvidenceErasuresWorker();
+    warn.mockRestore();
+
+    expect(stats).toEqual({
+      scanned: 1,
+      erased: 0,
+      retried: 0,
+      exhausted: 0,
+      skipped: 1,
+      failed: 0,
+    });
+    // No prefix was touched at all — not the divergent one, not the doc id's.
+    expect(storageCalls).toEqual([]);
+    expect([...objects.keys()].sort()).toEqual(
+      [evidenceObject(FOREIGN_UID, "victim.jpg"), evidenceObject(DOC_ID, "own.jpg")].sort()
+    );
+    // Flags untouched: a human has to reconcile the row.
+    expect(store.get(`${ANONYMISATION_LEDGER}/${DOC_ID}`)).toEqual(seeded);
+    expect(snapshotCalls).toHaveLength(0);
+  });
+
+  it("re-reads the ledger under a transaction and refuses to delete when the uid field diverges mid-tick", async () => {
+    const DOC_ID = "user-C";
+    const FOREIGN_UID = "user-D";
+    seedPendingLedger(DOC_ID, { lastRunAt: 500 });
+    objects.set(evidenceObject(DOC_ID, "own.jpg"), "own-bytes");
+    objects.set(evidenceObject(FOREIGN_UID, "victim.jpg"), "victim-bytes");
+
+    // Simulate a concurrent writer: the batch query saw uid === user-C, but by
+    // the time the worker re-reads the row before deleting, it says user-D.
+    control.onTransactionRead = () => {
+      const current = store.get(`${ANONYMISATION_LEDGER}/${DOC_ID}`);
+      store.set(`${ANONYMISATION_LEDGER}/${DOC_ID}`, { ...current, uid: FOREIGN_UID });
+    };
+
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const stats = await retryPendingEvidenceErasuresWorker();
+    warn.mockRestore();
+
+    expect(stats.scanned).toBe(1);
+    expect(stats.erased).toBe(0);
+    expect(stats.skipped).toBe(1);
+    expect(stats.failed).toBe(0);
+    // The delete must not have run against EITHER uid.
+    expect(storageCalls).toEqual([]);
+    expect(objects.has(evidenceObject(DOC_ID, "own.jpg"))).toBe(true);
+    expect(objects.has(evidenceObject(FOREIGN_UID, "victim.jpg"))).toBe(true);
+    expect(store.get(`${ANONYMISATION_LEDGER}/${DOC_ID}`).evidenceRetryPending).toBe(true);
+  });
+
+  it("keeps an exhausted row retryable when the alert fails, then emits exactly one snapshot and latches", async () => {
+    seedPendingLedger(UID_PENDING, {
+      evidenceRetryAttempts: EVIDENCE_RETRY_MAX_ATTEMPTS - 1,
+    });
+    objects.set(evidenceObject(UID_PENDING), "bytes");
+    control.mode = "throw";
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    // The alert lane is down for the first exhaustion attempt.
+    vi.mocked(captureErrorSnapshot).mockRejectedValueOnce(
+      new Error("developer alert transport unavailable")
+    );
+
+    const firstRun = await retryPendingEvidenceErasuresWorker();
+    expect(firstRun).toEqual({
+      scanned: 1,
+      erased: 0,
+      retried: 0,
+      exhausted: 1,
+      skipped: 0,
+      failed: 0,
+    });
+    expect(snapshotCalls).toHaveLength(0);
+
+    // No snapshot was delivered, so NOTHING may be latched and the row must
+    // stay in the retry query — otherwise it leaves forever un-alerted.
+    const afterFailedAlert = store.get(`${ANONYMISATION_LEDGER}/${UID_PENDING}`);
+    expect(afterFailedAlert).toMatchObject({
+      evidenceRetryPending: true,
+      evidenceRetryExhausted: false,
+      evidenceErased: false,
+      complete: false,
+      evidenceRetryAttempts: EVIDENCE_RETRY_MAX_ATTEMPTS,
+    });
+    expect(afterFailedAlert.evidenceRetrySnapshotId).toBeUndefined();
+    expect(afterFailedAlert.evidenceRetryExhaustedAt).toBeUndefined();
+
+    // Alert lane restored: the same row is picked up again and alerts once.
+    const secondRun = await retryPendingEvidenceErasuresWorker();
+    expect(secondRun).toEqual({
+      scanned: 1,
+      erased: 0,
+      retried: 0,
+      exhausted: 1,
+      skipped: 0,
+      failed: 0,
+    });
+    expect(snapshotCalls).toHaveLength(1);
+    expect(snapshotCalls[0].opts).toEqual({
+      snapshotId: `evidence_erasure_exhausted_${UID_PENDING}`,
+    });
+    expect(
+      store.get(`dev_error_snapshots/evidence_erasure_exhausted_${UID_PENDING}`)
+    ).toMatchObject({ severity: "high", source: "auth" });
+
+    const latched = store.get(`${ANONYMISATION_LEDGER}/${UID_PENDING}`);
+    expect(latched).toMatchObject({
+      evidenceRetryPending: false,
+      evidenceRetryExhausted: true,
+      evidenceErased: false,
+      complete: false,
+      evidenceRetryAttempts: EVIDENCE_RETRY_MAX_ATTEMPTS,
+      evidenceRetrySnapshotId: `evidence_erasure_exhausted_${UID_PENDING}`,
+    });
+    expect(latched.evidenceRetryExhaustedAt).toBeTruthy();
+
+    // Exactly one snapshot in total: a third tick has no row to alert on.
+    const thirdRun = await retryPendingEvidenceErasuresWorker();
+    expect(thirdRun).toEqual({
+      scanned: 0,
+      erased: 0,
+      retried: 0,
+      exhausted: 0,
+      skipped: 0,
+      failed: 0,
+    });
+    expect(snapshotCalls).toHaveLength(1);
+    warn.mockRestore();
+  });
+
+  it("heals an already-erased pending row into a self-consistent terminal state without touching Storage", async () => {
+    seedPendingLedger("u_heal_erased", {
+      evidenceErased: true,
+      evidenceRetryPending: true,
+      failed: 1,
+      remaining: 0,
+      complete: false,
+      completedAt: null,
+      evidenceFiles: 1,
+    });
+    objects.set(evidenceObject("u_heal_erased"), "already-gone-bytes");
+
+    const stats = await retryPendingEvidenceErasuresWorker();
+    expect(stats).toEqual({
+      scanned: 1,
+      erased: 0,
+      retried: 0,
+      exhausted: 0,
+      skipped: 1,
+      failed: 0,
+    });
+    expect(storageCalls).toEqual([]);
+    expect(snapshotCalls).toHaveLength(0);
+    expect(objects.has(evidenceObject("u_heal_erased"))).toBe(true);
+
+    const healed = store.get(`${ANONYMISATION_LEDGER}/u_heal_erased`);
+    expect(healed).toMatchObject({
+      evidenceRetryPending: false,
+      evidenceErased: true,
+      evidenceRetryExhausted: false,
+      evidenceFailure: null,
+      failed: 0,
+      complete: true,
+    });
+    expect(healed.completedAt).toBeTruthy();
+  });
+
+  it("keeps an already-exhausted pending row fail-closed and consistent, without re-alerting", async () => {
+    seedPendingLedger("u_heal_exhausted", {
+      evidenceErased: false,
+      evidenceRetryPending: true,
+      evidenceRetryExhausted: true,
+      evidenceRetryAttempts: EVIDENCE_RETRY_MAX_ATTEMPTS,
+      failed: 1,
+      remaining: 0,
+      complete: false,
+      completedAt: null,
+    });
+    objects.set(evidenceObject("u_heal_exhausted"), "still-there-bytes");
+
+    const stats = await retryPendingEvidenceErasuresWorker();
+    expect(stats.skipped).toBe(1);
+    expect(storageCalls).toEqual([]);
+    expect(snapshotCalls).toHaveLength(0);
+
+    const healed = store.get(`${ANONYMISATION_LEDGER}/u_heal_exhausted`);
+    expect(healed).toMatchObject({
+      evidenceRetryPending: false,
+      evidenceRetryExhausted: true,
+      evidenceErased: false,
+      complete: false,
+      failed: 1,
+    });
+    expect(healed.completedAt).toBeNull();
   });
 
   it("bounds work per run (default 50) and rotates oldest-first without starving later docs", async () => {
