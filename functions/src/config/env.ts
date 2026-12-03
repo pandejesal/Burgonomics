@@ -201,6 +201,12 @@ const REQUIRED_SECRETS: Array<[envName: string, value: () => string]> = [
   ["PETPOOJA_APP_KEY", () => config.petpooja.appKey],
   ["PETPOOJA_APP_SECRET", () => config.petpooja.appSecret],
   ["PETPOOJA_ACCESS_TOKEN", () => config.petpooja.accessToken],
+  // Inbound callback bearer (verifyPetpoojaAuth 401s every callback while it
+  // is empty). A live boot that can push KOTs but can never hear back would
+  // freeze orders mid-flight — fail closed here, like the dispatch callback
+  // secrets. Trimmed: whitespace-only is not a secret. Gated on the enabled
+  // flag by integrationEnabledForSecret, exactly like the outbound keys.
+  ["PETPOOJA_WEBHOOK_SECRET", () => (config.petpooja.webhookSecret || "").trim()],
   ["OTP_HMAC_SECRET", () => process.env.OTP_HMAC_SECRET || ""],
 ];
 

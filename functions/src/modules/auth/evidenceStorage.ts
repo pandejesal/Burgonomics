@@ -3,7 +3,7 @@ import {
   EVIDENCE_ROOT,
   evidenceUserPrefix,
   isSafeEvidenceUid,
-  primaryEvidenceBucket,
+  resolveEvidenceBuckets,
 } from "../tickets/evidenceUrls";
 
 /**
@@ -54,8 +54,10 @@ export interface EvidenceErasureResult {
   /** True when a later run could still complete the erasure. */
   retryable: boolean;
   reason: EvidenceErasureReason;
-  /** Bucket the deletion targeted (null when none could be resolved). */
+  /** First bucket targeted (null when none could be resolved). */
   bucket: string | null;
+  /** Every bucket the prefix deletion was attempted in. */
+  buckets?: string[];
   /** Prefix that was targeted — not a credential, safe to log and record. */
   prefix: string;
   /** Objects deleted. 0 is a legitimate success (no evidence uploaded). */
@@ -82,10 +84,13 @@ function classifyStorageFailure(err: any): {
 }
 
 /**
- * Deletes every object under `support-evidence/<uid>/`.
+ * Deletes every object under `support-evidence/<uid>/` in EVERY admitted
+ * bucket — evidence URLs may address any bucket `resolveEvidenceBuckets()`
+ * admits, so stopping at the primary left secondary-bucket photos alive with
+ * live download tokens after a "GDPR erasure".
  *
  * @param deps.bucketName  Test seam (and an explicit override). When omitted,
- *                         the runtime bucket is resolved from config/env.
+ *                         the runtime bucket set is resolved from config/env.
  */
 export async function deleteEvidenceForUser(
   uid: string,
@@ -108,10 +113,17 @@ export async function deleteEvidenceForUser(
     };
   }
 
-  const bucketName =
-    deps && "bucketName" in deps ? (deps.bucketName ?? null) : primaryEvidenceBucket();
+  // An explicit override targets exactly one bucket (test seam). Otherwise the
+  // FULL admitted set is walked: a deployment that ever served a secondary
+  // bucket name must not leave that bucket's photos behind.
+  const bucketNames =
+    deps && "bucketName" in deps
+      ? deps.bucketName
+        ? [deps.bucketName]
+        : []
+      : resolveEvidenceBuckets();
 
-  if (!bucketName) {
+  if (bucketNames.length === 0) {
     console.warn(
       `[Evidence Erasure] no storage bucket could be resolved; ${prefix}** was NOT deleted`
     );
@@ -120,6 +132,7 @@ export async function deleteEvidenceForUser(
       retryable: true,
       reason: "no_bucket",
       bucket: null,
+      buckets: [],
       prefix,
       filesDeleted: 0,
     };
@@ -128,49 +141,70 @@ export async function deleteEvidenceForUser(
   const storage = (admin as any).storage;
   if (typeof storage !== "function") {
     console.warn(
-      `[Evidence Erasure] Admin Storage client unavailable; ${prefix}** in ${bucketName} was NOT deleted`
+      `[Evidence Erasure] Admin Storage client unavailable; ${prefix}** in ${bucketNames[0]} was NOT deleted`
     );
     return {
       ok: false,
       retryable: true,
       reason: "storage_unavailable",
-      bucket: bucketName,
+      bucket: bucketNames[0] ?? null,
+      buckets: bucketNames,
       prefix,
       filesDeleted: 0,
     };
   }
 
-  try {
-    const bucket = storage().bucket(bucketName);
-    // `force: true` also removes noncurrent object versions. Erasure must not
-    // leave a previous generation of the photo behind in a versioned bucket.
-    const [files] = await bucket.deleteFiles({ prefix, force: true });
-    const filesDeleted = Array.isArray(files) ? files.length : 0;
-    return {
-      ok: true,
-      retryable: false,
-      reason: "deleted",
-      bucket: bucketName,
-      prefix,
-      filesDeleted,
-    };
-  } catch (err: any) {
-    const failure = classifyStorageFailure(err);
-    // Prefix and a sanitized code only: the bucket is public-facing infrastructure
-    // and the objects are the customer's photographs. No response body, no URL.
-    console.warn(
-      `[Evidence Erasure] deleteFiles failed for ${prefix}** in ${bucketName}:`,
-      failure.reason,
-      failure.errorCode
-    );
+  // Best effort across every bucket: one bad bucket must not block the
+  // others, but ANY failure fails the run — `evidenceErased` is true only
+  // when every admitted bucket confirmed its prefix walk.
+  let filesDeleted = 0;
+  let firstFailure: {
+    reason: EvidenceErasureReason;
+    errorCode: string;
+    bucket: string;
+  } | null = null;
+  for (const bucketName of bucketNames) {
+    try {
+      const bucket = storage().bucket(bucketName);
+      // `force: true` also removes noncurrent object versions. Erasure must not
+      // leave a previous generation of the photo behind in a versioned bucket.
+      const [files] = await bucket.deleteFiles({ prefix, force: true });
+      if (Array.isArray(files)) filesDeleted += files.length;
+    } catch (err: any) {
+      const failure = classifyStorageFailure(err);
+      // Prefix and a sanitized code only: the bucket is public-facing
+      // infrastructure and the objects are the customer's photographs. No
+      // response body, no URL.
+      console.warn(
+        `[Evidence Erasure] deleteFiles failed for ${prefix}** in ${bucketName}:`,
+        failure.reason,
+        failure.errorCode
+      );
+      if (!firstFailure) {
+        firstFailure = { ...failure, bucket: bucketName };
+      }
+    }
+  }
+
+  if (firstFailure) {
     return {
       ok: false,
       retryable: true,
-      reason: failure.reason,
-      bucket: bucketName,
+      reason: firstFailure.reason,
+      bucket: firstFailure.bucket,
+      buckets: bucketNames,
       prefix,
-      filesDeleted: 0,
-      errorCode: failure.errorCode,
+      filesDeleted,
+      errorCode: firstFailure.errorCode,
     };
   }
+  return {
+    ok: true,
+    retryable: false,
+    reason: "deleted",
+    bucket: bucketNames[0] ?? null,
+    buckets: bucketNames,
+    prefix,
+    filesDeleted,
+  };
 }
