@@ -132,11 +132,19 @@ vi.mock("firebase-admin", () => {
   const firestoreFn: any = vi.fn(() => mockDb);
   firestoreFn.FieldValue = FieldValue;
   firestoreFn.FieldPath = FieldPath;
+  const storageFn: any = vi.fn(() => ({
+    bucket: () => ({ name: "mock.firebasestorage.app", deleteFiles: vi.fn(async () => [[]]) }),
+  }));
   return {
     default: {
       firestore: firestoreFn,
       auth: vi.fn(() => ({ revokeRefreshTokens: vi.fn(async () => {}) })),
       messaging: vi.fn(() => ({})),
+      // Evidence erasure (evidenceStorage.ts) asks Storage to delete the user's
+      // prefix; this suite seeds no objects, so the empty prefix is the expected
+      // no-op SUCCESS. Nothing here asserts Storage behaviour — that is
+      // auth.evidence-erasure.test.ts.
+      storage: storageFn,
       initializeApp: vi.fn(),
       apps: [{ name: "mock" }],
     },
@@ -144,6 +152,7 @@ vi.mock("firebase-admin", () => {
     FieldValue,
     FieldPath,
     auth: vi.fn(() => ({ revokeRefreshTokens: vi.fn(async () => {}) })),
+    storage: storageFn,
     initializeApp: vi.fn(),
     apps: [{ name: "mock" }],
   };

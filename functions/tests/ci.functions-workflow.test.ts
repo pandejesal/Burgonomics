@@ -129,3 +129,46 @@ describe("Functions CI emulator job", () => {
     );
   });
 });
+
+/**
+ * `tests/storage.rules.test.ts` is the ONLY proof that the shipped
+ * `storage.rules` grants what the customer app needs (owner-only create, images
+ * only, <= 5 MB, no overwrite, no client delete). vitest.config.ts excludes it
+ * from `npm test` unless `STORAGE_EMULATOR_HOST` is set, which only
+ * `npm run test:storage-rules` does — and until this job existed no CI lane ran
+ * that script, so the suite ran on one machine and nowhere else. The workflow
+ * header even claimed the Firestore lane covered storage.rules; it never did.
+ */
+describe("Functions CI storage-rules job", () => {
+  const yml = readWorkflow();
+  const job = () => {
+    const at = yml.indexOf("\n  storage-rules-emulator:\n");
+    expect(at, "storage-rules-emulator job").toBeGreaterThan(-1);
+    return yml.slice(at);
+  };
+
+  it("runs the storage rules suite in its own job and cannot be skipped quietly", () => {
+    expect(job()).toContain("run: npm run test:storage-rules");
+    expect(job()).not.toContain("continue-on-error");
+  });
+
+  it("gives the emulator a JDK and installs the CLI first, at the sibling lane's pin", () => {
+    const j = job();
+    expect(j).toMatch(/uses: actions\/setup-java@/);
+    expect(j).toContain('java-version: "21"');
+    // One pin for both emulator lanes: two versions drift, one config does not.
+    const pinned = yml.match(/firebase-tools@(\d+\.\d+\.\d+)/);
+    expect(pinned, "pinned firebase-tools").toBeTruthy();
+    expect(j).toContain(`firebase-tools@${pinned![1]}`);
+    expect(j.indexOf("firebase-tools@")).toBeLessThan(
+      j.indexOf("npm run test:storage-rules"),
+    );
+    expect(j.indexOf("run: npm ci")).toBeLessThan(
+      j.indexOf("npm run test:storage-rules"),
+    );
+  });
+
+  it("stays credential-free: the emulator runs a demo project only", () => {
+    expect(job()).not.toContain("secrets.");
+  });
+});

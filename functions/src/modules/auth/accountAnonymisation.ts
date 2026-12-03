@@ -1,6 +1,7 @@
 import * as admin from "firebase-admin";
 import { db } from "../../core/firebase";
 import { writeAuditLog } from "../audit/auditLog";
+import { deleteEvidenceForUser } from "./evidenceStorage";
 
 /**
  * SEC-11 (A3 finding 3, owner decision 2026-11-25 #2): deleting an account
@@ -20,9 +21,14 @@ import { writeAuditLog } from "../audit/auditLog";
  *     `cashReceipt` snapshot may carry.
  *   - delivery_fee_quotes: the drop coordinates and the owning uid.
  *   - support_tickets: customerName / customerPhone, the customer's name and
- *     uid on every timeline event they authored, and every customer-authored
+ *     uid on every timeline event they authored, every customer-authored
  *     FREE TEXT (subject, description, message) - replaced with
- *     REDACTED_TEXT. Staff events keep their words untouched.
+ *     REDACTED_TEXT - and the `attachments` list. The PHOTOGRAPHS those
+ *     attachments pointed at are deleted from Cloud Storage under
+ *     `support-evidence/{uid}/` (evidenceStorage.ts); a download-token URL is a
+ *     permanent public bearer credential, so leaving the object behind would
+ *     leave the person's photo fetchable forever. Staff events keep their words
+ *     untouched.
  *   - chats/*: participantNames[uid], the DM title and lastMessageSender, every
  *     message's senderName, every customer-authored message body, and the
  *     thread's lastMessageText when that preview was the customer's own.
@@ -99,6 +105,15 @@ export interface AnonymisationCounts {
   messages: number;
   /** support_feedback rows whose customer-authored comment was redacted. */
   feedback: number;
+  /** Storage objects deleted from `support-evidence/{uid}/` (evidence photos). */
+  evidenceFiles: number;
+  /**
+   * True when Storage CONFIRMED the evidence prefix was erased (0 files is a
+   * success: nothing was uploaded). False means erasure is NOT proven complete.
+   */
+  evidenceErased: boolean;
+  /** Retryable failure reason when the evidence deletion could not be proven. */
+  evidenceFailure: string | null;
   skipped: number;
   failed: number;
   remaining: number;
@@ -111,6 +126,9 @@ const ZERO: AnonymisationCounts = {
   chats: 0,
   messages: 0,
   feedback: 0,
+  evidenceFiles: 0,
+  evidenceErased: false,
+  evidenceFailure: null,
   skipped: 0,
   failed: 0,
   remaining: 0,
@@ -250,15 +268,31 @@ export function scrubTicketTimeline(timeline: unknown, uid: string): { changed: 
 /** Same contract for a support ticket: who is gone, the case stays. */
 export function ticketAnonymisationPatch(ticket: any, uid = ""): Record<string, any> {
   if (!isPlainObject(ticket)) return {};
-  if (ticket.piiAnonymisedAt != null) return {};
   const patch: Record<string, any> = {};
+
+  // EVIDENCE URLs ARE BEARER CREDENTIALS. A Firebase download URL grants
+  // permanent public read of the object to anyone holding it, so a ticket that
+  // still lists the deleted customer's photos keeps pointing at their data (and
+  // the photos are deleted from Storage by the time this patch is written, so
+  // every surviving URL is a dead link). Cleared BEFORE the `piiAnonymisedAt`
+  // idempotence check on purpose: tickets anonymised by an earlier version of
+  // this module are already marked while still carrying their attachments, and
+  // a re-run must finish that erasure. A second run finds no attachments and
+  // yields no patch, so the job still settles.
+  if (Array.isArray(ticket.attachments) && ticket.attachments.length > 0) {
+    patch.attachments = DELETED();
+  }
+
+  if (ticket.piiAnonymisedAt != null) return patch;
   if ("customerName" in ticket) patch.customerName = ANONYMISED_NAME;
   for (const field of ["customerPhone", "customerEmail"] as const) {
     if (field in ticket) patch[field] = DELETED();
   }
   // F8: subject and description are typed by the customer and routinely carry a
   // name, a phone number and an address. The case keeps its id, category,
-  // priority, status, attachments and staff replies.
+  // priority, status and staff replies; the evidence attachments are dropped
+  // above (their objects are deleted from Storage) because a download URL is a
+  // bearer credential for the deleted person's photograph.
   for (const field of ["subject", "description"] as const) {
     if (typeof ticket[field] === "string" && ticket[field] !== REDACTED_TEXT) {
       patch[field] = REDACTED_TEXT;
@@ -373,6 +407,30 @@ export async function anonymiseDeletedUserPii(
       return false;
     }
   };
+
+  // ---- photo evidence in Cloud Storage (the objects behind ticket attachments) ----
+  // Runs FIRST: a download-token URL makes these objects the most exposed copy
+  // of the deleted customer's data (anyone who ever saw the ticket can fetch
+  // them, forever, because Storage rules do not apply to token URLs). A failure
+  // is RECORDED and reported - never swallowed - but it must not stop the
+  // Firestore scrub below, which is the rest of the same erasure.
+  try {
+    const evidence = await deleteEvidenceForUser(uid);
+    counts.evidenceFiles = evidence.filesDeleted;
+    counts.evidenceErased = evidence.ok;
+    if (!evidence.ok) {
+      counts.evidenceFailure = evidence.reason;
+      // The erasure is NOT complete: `failed` drives `complete` on the ledger
+      // and the trigger's return value, so the run is retried instead of
+      // reported as done. The reason stays on the ledger as the marker.
+      counts.failed += 1;
+    }
+  } catch (err: any) {
+    counts.evidenceErased = false;
+    counts.evidenceFailure = "unexpected";
+    counts.failed += 1;
+    console.warn(`[AccountDeletion] evidence erasure crashed for ${uid}:`, err?.message || err);
+  }
 
   // ---- orders (also `customerLines`, the address copies and the receipt) ----
   const orderQueries = [
@@ -540,6 +598,10 @@ export async function anonymiseAndAuditDeletedUser(
           completedAt: complete ? admin.firestore.FieldValue.serverTimestamp() : null,
           lastRunAt: admin.firestore.FieldValue.serverTimestamp(),
           complete,
+          // Retryable marker: a run that could not prove the Storage erasure
+          // says so explicitly, so an operator (or a worker) can query
+          // `evidenceRetryPending == true` instead of trusting `complete`.
+          evidenceRetryPending: !counts.evidenceErased,
           ...counts,
         },
         { merge: true }

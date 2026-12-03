@@ -110,6 +110,14 @@ PORTER_WEBHOOK_SECRET=prt_whsec_xxxxxxxx
 
 Production boot **refuses** mock/missing Razorpay, Porter, and Petpooja keys (`assertProductionKeys`).
 
+**Ticket evidence bucket (optional override).** Support-ticket attachments are only accepted
+when the URL points into THIS deployment's Storage bucket under the caller's own
+`support-evidence/<uid>/` folder. The bucket is derived at runtime from the Admin SDK's
+configured default (`FIREBASE_CONFIG.storageBucket`, i.e. `<project>.firebasestorage.app`),
+so there is nothing to configure normally. Set `FIREBASE_STORAGE_BUCKET` only if a custom
+bucket serves evidence: when it is set it is the ONLY accepted bucket. Account erasure
+deletes `support-evidence/<uid>/**` from that same bucket with the Admin SDK.
+
 ---
 
 ## 5. 🛠️ Development & Deployment
