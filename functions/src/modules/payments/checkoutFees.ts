@@ -1,7 +1,10 @@
 import { randomUUID } from "node:crypto";
 import * as admin from "firebase-admin";
 import { db } from "../../core/firebase";
-import { dispatchQuote } from "../dispatch/dispatch.router";
+// DELIBERATELY LAZY (see the delivery branch below): the multi-provider router
+// is ~2,500 lines and binds every provider adapter at module scope. Only a
+// DELIVERY checkout quotes providers, so importing it here put the whole
+// dispatch stack on every cold start (and on every pickup/dine-in fee call).
 import {
   dropGpsMissingError,
   isRealCoordinatePair,
@@ -140,6 +143,9 @@ export async function resolveCheckoutFees(
   const pickup = await resolvePickupCoordinates({ branchId });
   if (!pickup) throw pickupGpsMissingError();
 
+  // Fetched here, not at module scope: a pickup/dine-in checkout never quotes a
+  // provider, and this module is on the cold-start path of every request.
+  const { dispatchQuote } = await import("../dispatch/dispatch.router");
   const quote = await dispatchQuote({
     pickupLat: pickup.lat,
     pickupLng: pickup.lng,
