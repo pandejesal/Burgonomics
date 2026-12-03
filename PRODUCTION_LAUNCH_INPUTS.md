@@ -4,6 +4,44 @@ This file is the precise hand-off for the remaining owner actions. Do **not**
 paste secret values into chat; put them in the paths below and tell me the file
 is ready. I will deploy/read them through the tooling without printing values.
 
+## Verified state — 2026-12-03 (evening)
+
+Update to the earlier 2026-12-03 section below, which is kept unchanged.
+Only the facts listed here were re-verified this evening.
+
+### VERIFIED
+
+**Code & CI (all three repos green on HEAD)**
+
+| Repo | HEAD | Signal |
+|---|---|---|
+| monorepo | `7c44503` | green |
+| customer | `f92c27e` | green, Android JUnit (`./gradlew testDebugUnitTest`) runs on every build; first run caught a real compile error, fixed; iOS simulator build green |
+| partner | `f5d2a02` | green |
+| E2E (Playwright) | — | 10/10 against freshly built bundles; discovery pinned to the root spec |
+
+**Security / deps**
+
+| Area | Before → after | Notes |
+|---|---|---|
+| functions `npm audit` | → 0 advisories | after the firebase-admin 14 modular migration (364 files); staging redeployed and live-verified: `/health` 200, unauthenticated Petpooja callback 401, Get Store Status 200 with a real Firestore read |
+| partner `npm audit` | 12 → 6 advisories, 2 → 0 critical | react-router patched; web FCM dead export removed; boot JS reduced |
+| customer `npm audit` | 30 → 27 advisories, 2 → 0 critical | remaining highs are the `@grpc/grpc-js` Firestore chain (browser bundle unaffected) plus dev-only tar/minimatch with no non-breaking fix |
+
+**Firestore / data**
+
+- **Prod composite indexes: 30 declared, 30 deployed** (27 READY, 3 CREATING at check time). Recheck until all READY:
+  `gcloud firestore indexes composite list --project burgonomics-prod`.
+- **Commercial-fee migration COMPLETE:** secrets backfilled for 28 branches (`toCopy 0`), fields removed from every branch doc (`toRemove 0`), partner UI brand-only.
+- **Firestore + Storage rules deployed from repo** (CLI reported `released rules`); a read-only dry-run proves compilation but cannot diff the live release — a deploy by an authorised operator is the closure.
+
+### GAPS (owner inputs, unchanged)
+
+- **Production Functions still NOT deployed:** `cloudfunctions.googleapis.com` / `run.googleapis.com` disabled on `burgonomics-prod`; API 404 is platform-level. Blocked on live Razorpay keys.
+- **Legal pages still serve 5 `[TO BE SUPPLIED]` markers:** privacy 2 (grievance officer name/phone), terms 1 (per-outlet FSSAI), grievance 2. Refund policy is clean.
+- **iOS Universal Links:** `burgonomics.web.app/.well-known/apple-app-site-association` is an empty 37-byte placeholder and `partner.burgonomics.com/.well-known/apple-app-site-association` is missing. Android assetlinks are present. AASA must be generated with the real TEAM_ID and published per host before store submission; otherwise links fall back to the browser.
+- **Petpooja production token delivery + numeric outlet IDs still pending;** static egress IP `34.180.60.7` verified IN_USE.
+
 ## Verified state — 2026-12-03
 
 Re-checked today against prod. Only evidence present in the repo or observed
