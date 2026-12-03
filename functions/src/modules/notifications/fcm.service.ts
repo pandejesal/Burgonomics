@@ -1,5 +1,5 @@
 import { db } from "../../core/firebase";
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import { truncatePushText, buildParityExtras } from "./templates";
 import {
   getUnreadCount,
@@ -61,8 +61,8 @@ export async function markNotificationsRead(
   for (const id of ids.slice(0, 200)) {
     batch.update(col.doc(id), {
       read: true,
-      readAt: admin.firestore.FieldValue.serverTimestamp(),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      readAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
     });
   }
   try {

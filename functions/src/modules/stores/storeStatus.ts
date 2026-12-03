@@ -1,4 +1,4 @@
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 import { assertBranchAccess, type StaffCaller } from "../../core/middleware";
 import { loadBranchSecrets } from "../branches/branchSecrets";
@@ -184,7 +184,7 @@ export async function setStaffStoreStatus(
           storeStatusSource: "manual",
           storeStatusOverride: override,
           storeStatusReason: boundedReason,
-          storeStatusUpdatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          storeStatusUpdatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
@@ -198,7 +198,7 @@ export async function setStaffStoreStatus(
           storeStatusSource: "manual",
           storeStatusOverride: override,
           storeStatusReason: boundedReason,
-          storeStatusUpdatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          storeStatusUpdatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
@@ -211,7 +211,7 @@ export async function setStaffStoreStatus(
               isOpen: desiredOpen,
               storeStatusSource: "manual",
               storeStatusOverride: override,
-              storeStatusUpdatedAt: admin.firestore.FieldValue.serverTimestamp(),
+              storeStatusUpdatedAt: FieldValue.serverTimestamp(),
             },
             { merge: true }
           );

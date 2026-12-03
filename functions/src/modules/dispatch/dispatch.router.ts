@@ -1,5 +1,5 @@
 import * as crypto from "crypto";
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 import { config } from "../../config/env";
 import { isSafeDocId } from "../../core/security";
@@ -360,7 +360,7 @@ function staleClaimParkWrite(): Record<string, any> {
     // reconciliation is the only safe exit.
     needsRebook: false,
     rebookTrigger: null,
-    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
   };
 }
 
@@ -640,7 +640,7 @@ async function releaseClaimIdle(orderDoc: any, extra: Record<string, any> = {}):
       {
         dispatchStatus: null,
         dispatchClaimedAt: null,
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
         ...extra,
       },
       { merge: true }
@@ -680,7 +680,7 @@ async function releaseClaimFailed(
           ? {}
           : { rebookTrigger: "dispatch_failed" }),
         ...buildReleasedBindingWrite(preOrder, releaseReason),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
@@ -1320,7 +1320,7 @@ export async function dispatchBook(params: DispatchBookParams): Promise<any> {
             rebookTrigger: null,
             ...(quoteSnapshot ? { dispatchQuote: quoteSnapshot } : {}),
             ...buildReleasedBindingWrite(order, "dispatch_failed"),
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -1328,7 +1328,7 @@ export async function dispatchBook(params: DispatchBookParams): Promise<any> {
           {
             provider: quote.provider,
             status: "needs_reconciliation",
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -1363,7 +1363,7 @@ export async function dispatchBook(params: DispatchBookParams): Promise<any> {
         ...buildReleasedBindingWrite(order, releasedReasonFor(order), staffName || "unattributed"),
         dispatchQuote: quoteSnapshot,
         dispatchAttempts: attempts,
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
@@ -1411,13 +1411,13 @@ export async function dispatchBook(params: DispatchBookParams): Promise<any> {
     dispatchGeoSource: booked.geoSource || geoSource,
     dispatchSource: booked.source || "api",
     dispatchedBy: staffName || "unattributed",
-    dispatchedAt: admin.firestore.FieldValue.serverTimestamp(),
+    dispatchedAt: FieldValue.serverTimestamp(),
     needsRebook: false,
     // A successful book clears the auto-rebook trigger: the order is live
     // again, so the scheduled worker must stop seeing it as pending.
     rebookTrigger: null,
     autoRebookAttempts: 0,
-    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
   };
   // Provider aliases: exactly ONE is non-null per order (the active
   // dispatch). Stale ids from a previous carrier are nulled so a late
@@ -1454,8 +1454,8 @@ export async function dispatchBook(params: DispatchBookParams): Promise<any> {
     // data for the new carrier). Cleared until a real callback lands.
     riderLocation: null,
     riderLocationAt: null,
-    assignedAt: admin.firestore.FieldValue.serverTimestamp(),
-    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    assignedAt: FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
   });
   const outcome = await commitBookingWrite(orderDoc, write);
   if (outcome.committed !== true) {
@@ -1489,7 +1489,7 @@ export async function dispatchBook(params: DispatchBookParams): Promise<any> {
             orderId,
             provider: booked.provider,
             branchId: order.branchId || null,
-            createdAt: admin.firestore.FieldValue.serverTimestamp(),
+            createdAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -1528,7 +1528,7 @@ export async function dispatchBook(params: DispatchBookParams): Promise<any> {
         {
           status: "dispatched",
           providerOrderId: booked.providerOrderId,
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
@@ -1642,7 +1642,7 @@ async function clearRebookFlag(doc: any, extra: Record<string, any> = {}): Promi
     await doc.ref.set(
       {
         needsRebook: false,
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
         ...extra,
       },
       { merge: true }
@@ -1727,7 +1727,7 @@ export async function autoRebookDispatchWorker(): Promise<AutoRebookWorkerResult
       : 0;
     if (attempts >= AUTO_REBOOK_MAX_ATTEMPTS) {
       result.exhausted++;
-      await clearRebookFlag(doc, { autoRebookExhaustedAt: admin.firestore.FieldValue.serverTimestamp() });
+      await clearRebookFlag(doc, { autoRebookExhaustedAt: FieldValue.serverTimestamp() });
       continue;
     }
 
@@ -1778,10 +1778,10 @@ export async function autoRebookDispatchWorker(): Promise<AutoRebookWorkerResult
             ...(exhaustedNow
               ? {
                   needsRebook: false,
-                  autoRebookExhaustedAt: admin.firestore.FieldValue.serverTimestamp(),
+                  autoRebookExhaustedAt: FieldValue.serverTimestamp(),
                 }
               : {}),
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -1994,7 +1994,7 @@ export async function savePorterManualBooking(params: PorterManualParams): Promi
   // claimDispatch above); a shim fallback re-applies the IDENTICAL rules on
   // the pre-read for Firestore shims without transactions.
   const buildPasteWrite = (baseDelivery: any) => {
-    const now = admin.firestore.FieldValue.serverTimestamp();
+    const now = FieldValue.serverTimestamp();
     return {
       deliveryStatus: "dispatched",
       dispatchProvider: "porter",
@@ -2121,7 +2121,7 @@ export async function savePorterManualBooking(params: PorterManualParams): Promi
   }
 
   // Both bindings: dispatch webhook resolution + porter's own webhook/poller.
-  const mapTs = admin.firestore.FieldValue.serverTimestamp();
+  const mapTs = FieldValue.serverTimestamp();
   for (const [col, id] of [
     ["dispatch_order_map", pid],
     ["porter_order_map", pid],
@@ -2276,7 +2276,7 @@ export async function dispatchCancel(params: DispatchCancelParams): Promise<any>
           }),
           state: "confirmed",
           providerCanCancel: true,
-          confirmedAt: admin.firestore.FieldValue.serverTimestamp(),
+          confirmedAt: FieldValue.serverTimestamp(),
           confirmedBy: "provider_cancel",
           staffActionRequired: null,
         }
@@ -2296,7 +2296,7 @@ export async function dispatchCancel(params: DispatchCancelParams): Promise<any>
         dispatchProviderCancel: nowConfirmed ? "confirmed" : "manual-required",
         dispatchCancelAlert: null,
         ...(nowConfirmed ? { dispatchCancelPending: null } : {}),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       };
     }
     return {
@@ -2315,13 +2315,13 @@ export async function dispatchCancel(params: DispatchCancelParams): Promise<any>
       rebookTrigger: "staff_cancelled",
       riderCancellationReason: p === "shadowfax" ? `Booking cancelled by ${staffName || "Branch Staff"}` : `Booking cancelled by ${staffName || "Branch Staff"} — confirm the cancellation in the ${p || "provider"} dashboard`,
       cancelledBy: staffName || "Branch Staff",
-      cancelledAt: admin.firestore.FieldValue.serverTimestamp(),
+      cancelledAt: FieldValue.serverTimestamp(),
       // LOCAL release only for providers without a proven cancel API: retire the
       // active binding into released history so a late provider callback parks
       // for reconciliation instead of mutating an order the branch has already
       // released. The history is what proves the booking was real.
       ...buildReleasedBindingWrite(d, "staff_cancelled", staffName || "Branch Staff"),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
       ...(p === "porter"
         ? {
             porterDispatchStatus: "cancelled_by_store",
@@ -2496,7 +2496,7 @@ export async function confirmManualDispatchCancel(
             // The order is now safe to replace: the block was the only reason
             // a rebook was refused, so keep needsRebook intact for the walk.
             dispatchProviderCancel: "confirmed-by-staff",
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -2518,7 +2518,7 @@ export async function confirmManualDispatchCancel(
         {
           dispatchPendingCancel: confirmed,
           dispatchProviderCancel: "confirmed-by-staff",
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 // DELIBERATELY LAZY (see the delivery branch below): the multi-provider router
 // is ~2,500 lines and binds every provider adapter at module scope. Only a
@@ -192,7 +192,7 @@ export async function resolveCheckoutFees(
       fee,
       provider: String(quote?.winner || ""),
       providerQuoteId: typeof quote?.quoteId === "string" ? quote.quoteId : null,
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      createdAt: FieldValue.serverTimestamp(),
       // Numeric clock for the expiry check (a serverTimestamp sentinel has no
       // toMillis on a later read).
       createdAtMs: nowMs,

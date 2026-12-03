@@ -1,5 +1,5 @@
 import { db } from "../../core/firebase";
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import { assertOrderBranchAccess, isBrandAdminClaim, type StaffCaller } from "../../core/middleware";
 import { computeHmacSha256, getOtpHmacSecret, timingSafeEqual } from "../../core/security";
 import { captureErrorSnapshot } from "../../core/errors";
@@ -73,7 +73,7 @@ export function cashCollectedPatch(order: Record<string, any>): Record<string, a
     order?.payment && typeof order.payment === "object" && !Array.isArray(order.payment)
       ? order.payment
       : {};
-  const collectedAt = admin.firestore.FieldValue.serverTimestamp();
+  const collectedAt = FieldValue.serverTimestamp();
   return {
     payment: {
       ...existing,
@@ -162,7 +162,7 @@ export async function verifyDeliveryOtp(params: VerifyDeliveryOtpParams): Promis
       transaction.set(orderRef, {
         deliveryOtpAttempts: attempts,
         deliveryOtpLockedUntil: locked ? now + OTP_LOCKOUT_MS : null,
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       }, { merge: true });
       // Returning (not throwing) commits the failed-guess counter first.
       return { kind: "invalid" as const, attempts, locked };
@@ -171,13 +171,13 @@ export async function verifyDeliveryOtp(params: VerifyDeliveryOtpParams): Promis
     transaction.set(orderRef, {
       deliveryOtpAttempts: 0, deliveryOtpLockedUntil: null,
       deliveryOtpHash: null, deliveryOtp: null,
-      deliveryOtpConsumedAt: admin.firestore.FieldValue.serverTimestamp(),
+      deliveryOtpConsumedAt: FieldValue.serverTimestamp(),
       status: { code: "DELIVERED", label: "Delivered", kind: "completed", terminal: true },
       deliveryStatus: "delivered",
-      deliveredAt: admin.firestore.FieldValue.serverTimestamp(),
+      deliveredAt: FieldValue.serverTimestamp(),
       deliveryVerifiedBy: "customer_otp",
       verifiedByStaff: caller.email || caller.uid || staffName || "Branch Staff",
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
       // Owner decision 2026-11-20: cash is collected AT HAND-OFF, and the
       // hand-over code is the proof of hand-off. So this is the one moment a
       // COD order becomes paid — and it is recorded as CASH, never as a

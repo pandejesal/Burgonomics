@@ -1,4 +1,4 @@
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 import { serviceError } from "../../core/errors";
 import { assertOrderBranchAccess, type StaffCaller } from "../../core/middleware";
@@ -53,9 +53,9 @@ export async function resolveDiscrepancy(params: ResolveDiscrepancyParams) {
       decision: resolution,
       note: note || null,
       decidedBy: decidedBy || "staff",
-      decidedAt: admin.firestore.FieldValue.serverTimestamp(),
+      decidedAt: FieldValue.serverTimestamp(),
     },
-    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
   });
   return { id: discrepancyId, status: "RESOLVED" as const };
 }

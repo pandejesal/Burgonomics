@@ -108,21 +108,33 @@ deferred, and the owner / next step. Nothing here is a secret; no tokens.
   mechanical follow-up work.
 - **Next step / owner:** QA / frontend — convert each to a pure-module import.
 
-## 10. firebase-admin 14 migration (deferred, clears 8 moderates)
+## 10. firebase-admin 14 migration — DONE on `chore/firebase-admin-14-modular`
 
-- **Severity:** Low/Medium (8 npm moderates; no production-reachable path
-  confirmed).
+- **Severity:** Low/Medium (was 8 npm moderates; no production-reachable path
+  confirmed). **Closed:** the migration clears all 8 and re-audits at zero.
 - **What was evaluated (2026-12-03):** Bumping `firebase-admin` 13.10.0 to
   14.5.1 clears all 8 moderates and yields `found 0 vulnerabilities`, with no
   new advisories.
-- **Why deferred:** v14 removes the legacy root-namespace re-exports
+- **Why it was deferred:** v14 removes the legacy root-namespace re-exports
   (`admin.firestore`, `admin.auth`, `admin.messaging`, `admin.storage`,
   `admin.credential`, `admin.apps`, `admin.appCheck`). A drop-in bump produced
   571 TypeScript errors across 72 source files (about 498 firestore references
-  alone). It requires a full modular migration (`getFirestore`/`getAuth`/
+  alone). It required a full modular migration (`getFirestore`/`getAuth`/
   `getMessaging`/`getStorage`/`getAppCheck`, root `initializeApp`/`getApps`)
   plus test-double updates.
-- **Next step / owner:** Dedicated migration task; gate = tsc 0 + full 3805-test
-  suite (baseline) + build + re-audit. Do not bundle with feature work.
+- **What was done:** 364 files — 75 in `functions/src`, 281 under
+  `functions/tests`, the 4 `scripts/backfill` ops scripts (plus their tsconfig
+  path map), and the manifest/`vitest.config.ts`. `core/firebase.ts` keeps its
+  `db`/`auth`/`messaging` surface. Each suite's root-namespace double is
+  projected onto the subpath modules by `tests/helpers/firebaseAdminMock.ts`,
+  with no assertion moved. Two async probes (`requireAppCheck`, evidence
+  erasure) defer the App Check / Storage import so `@google-cloud/storage`
+  stays out of the cold-start graph; the evidence-bucket resolver reads
+  `app.options.storageBucket`, which is what `storage().bucket()` returned.
+- **Gate (on top of `3c44983`):** tsc 0 · backfill tsconfig tsc 0 · full suite
+  3821 passed / 6 skipped · build 0 · `npm audit` 0. Naive-bump errors:
+  571 → 0.
 - **Note:** This is NOT a downgrade or a `--force` fix; npm's suggested Capacitor
   downgrade for a different advisory is unrelated and must never be applied.
+- **Reopen trigger:** none. Re-adding a legacy root-namespace call site would
+  be a type error at build time (`firebase-admin` v14 does not export it).

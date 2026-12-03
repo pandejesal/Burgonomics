@@ -1,4 +1,4 @@
-import * as admin from "firebase-admin";
+import { getAuth } from "firebase-admin/auth";
 
 /**
  * User-initiated account deletion (Loop 50/120 — DPDP right to erasure).
@@ -16,6 +16,6 @@ export async function deleteUserAccount(uid: string): Promise<{ success: boolean
     missing.statusCode = 401;
     throw missing;
   }
-  await admin.auth().deleteUser(uid);
+  await getAuth().deleteUser(uid);
   return { success: true, uid };
 }

@@ -1,4 +1,5 @@
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
+import type { Message, MulticastMessage } from "firebase-admin/messaging";
 import { randomUUID } from "crypto";
 import { db, messaging } from "../../core/firebase";
 import { truncatePushText, buildParityExtras } from "./templates";
@@ -86,7 +87,7 @@ export interface FcmSendOptions {
  * can handle retry/alerting. Non-critical callers should wrap in try/catch.
  */
 export async function sendFcmMessage(
-  message: admin.messaging.Message,
+  message: Message,
   opts: FcmSendOptions
 ): Promise<boolean> {
   const approved = await resolveSend({
@@ -218,7 +219,7 @@ export async function persistInboxDoc(params: {
         targetId,
         type,
         read: false,
-        createdAt: admin.firestore.FieldValue.serverTimestamp(),
+        createdAt: FieldValue.serverTimestamp(),
       });
     return { ref, persisted: true };
   } catch (err: any) {
@@ -241,7 +242,7 @@ export async function updateInboxDelivery(
       .doc(inbox.ref)
       .update({
         delivery,
-        deliveryUpdatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        deliveryUpdatedAt: FieldValue.serverTimestamp(),
       });
   } catch (err: any) {
     console.warn("[FCM] Inbox delivery update failed (non-blocking):", err?.message || err);
@@ -274,7 +275,7 @@ function emptyResult(): SendMulticastResult {
  */
 export async function sendMulticastFcm(
   tokens: string[],
-  payload: Omit<admin.messaging.MulticastMessage, "tokens">,
+  payload: Omit<MulticastMessage, "tokens">,
   userId?: string,
   opts: MulticastSendOptions = { purpose: "operational" }
 ): Promise<SendMulticastResult> {
@@ -453,7 +454,7 @@ export async function sendMulticastFcm(
       if (result.prunedTokens.length > 0 && approved.recipientUid) {
         try {
           await db.collection("users").doc(approved.recipientUid).update({
-            fcmTokens: admin.firestore.FieldValue.arrayRemove(...result.prunedTokens),
+            fcmTokens: FieldValue.arrayRemove(...result.prunedTokens),
           });
           console.log(`[FCM Prune] Removed ${result.prunedTokens.length} dead token(s)`);
         } catch (pruneErr) {

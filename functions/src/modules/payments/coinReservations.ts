@@ -1,5 +1,5 @@
 import { db } from "../../core/firebase";
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import { COIN_RESERVATION_TTL_MS } from "./lifetimes";
 
 /**
@@ -93,7 +93,7 @@ function liveReservedFromAccount(account: any, nowMs: number): number {
 
 /** How a merge-set drops a nested key; omitting it would preserve the stale entry. */
 function deleteField(): any {
-  const fieldValue: any = (admin as any)?.firestore?.FieldValue;
+  const fieldValue: any = FieldValue;
   if (fieldValue && typeof fieldValue.delete === "function") return fieldValue.delete();
   // Shims without FieldValue cannot express a field delete; fall back to the
   // sentinel-shaped value so a test double can recognise it.
@@ -238,7 +238,7 @@ export async function reserveRedeemedCoinsInTx(
           expiresAtMs: reservation.expiresAtMs,
         },
       },
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
     },
     { merge: true }
   );
@@ -376,4 +376,3 @@ export { accountRef, isLiveReservation, reservationDoc };
 
 /** Test seam parity with the rest of the payments lane. */
 export const __coinReservationsCollectionForTests = COIN_RESERVATIONS;
-void admin;

@@ -1,5 +1,5 @@
 import { createHash } from "crypto";
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import { auth, db } from "../../core/firebase";
 import { captureErrorSnapshot } from "../../core/errors";
 import { writeAuditLog } from "../audit/auditLog";
@@ -163,7 +163,7 @@ export async function quarantineSendFailure(input: QuarantineInput): Promise<str
             source: input.source ?? null,
             payloadType:
               typeof input.payloadType === "string" ? input.payloadType.slice(0, 64) : null,
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );

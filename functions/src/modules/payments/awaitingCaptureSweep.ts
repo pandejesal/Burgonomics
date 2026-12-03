@@ -1,4 +1,4 @@
-import * as admin from "firebase-admin";
+import { FieldPath, FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 import { captureErrorSnapshot } from "../../core/errors";
 import { config } from "../../config/env";
@@ -159,7 +159,7 @@ async function readAwaitingCapturePage(cursorId: string): Promise<any[]> {
   const canPage =
     typeof query?.orderBy === "function" && typeof query?.startAfter === "function";
   if (canPage) {
-    query = query.orderBy(admin.firestore.FieldPath.documentId());
+    query = query.orderBy(FieldPath.documentId());
     if (cursorId) query = query.startAfter(cursorId);
   } else if (cursorId) {
     return [];
@@ -255,7 +255,7 @@ export async function sweepAwaitingCaptureOrders(
             razorpayPaymentId: null,
             status: "needs_review",
             reason: "awaiting_capture_without_payment_id",
-            receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+            receivedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -326,9 +326,9 @@ export async function sweepAwaitingCaptureOrders(
           {
             awaitingCaptureCheckedAt: nowMs,
             awaitingCaptureGatewayStatus: state.gatewayStatus,
-            awaitingCaptureChecks: admin.firestore.FieldValue.increment(1),
+            awaitingCaptureChecks: FieldValue.increment(1),
             ...(shouldAlert ? { awaitingCaptureAlertedAt: nowMs } : {}),
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -339,7 +339,7 @@ export async function sweepAwaitingCaptureOrders(
             status: "needs_review",
             reason: "awaiting_capture_authorized_hold",
             gatewayStatus: state.gatewayStatus,
-            receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+            receivedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -363,7 +363,7 @@ export async function sweepAwaitingCaptureOrders(
           {
             awaitingCaptureCheckedAt: nowMs,
             awaitingCaptureGatewayStatus: state.gatewayStatus,
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -374,7 +374,7 @@ export async function sweepAwaitingCaptureOrders(
             status: "needs_review",
             reason: "awaiting_capture_but_gateway_captured",
             gatewayStatus: state.gatewayStatus,
-            receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+            receivedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -415,8 +415,8 @@ export async function sweepAwaitingCaptureOrders(
             payment: {
               ...priorPayment,
               status: "failed",
-              awaitingCapturePaymentId: admin.firestore.FieldValue.delete(),
-              awaitingCaptureSince: admin.firestore.FieldValue.delete(),
+              awaitingCapturePaymentId: FieldValue.delete(),
+              awaitingCaptureSince: FieldValue.delete(),
             },
             awaitingCaptureResolution: {
               resolution: "hold_gone",
@@ -426,7 +426,7 @@ export async function sweepAwaitingCaptureOrders(
             },
             awaitingCaptureCheckedAt: nowMs,
             awaitingCaptureGatewayStatus: state.gatewayStatus,
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -443,7 +443,7 @@ export async function sweepAwaitingCaptureOrders(
           status: "resolved",
           resolution: "hold_gone",
           gatewayStatus: state.gatewayStatus,
-          resolvedAt: admin.firestore.FieldValue.serverTimestamp(),
+          resolvedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );

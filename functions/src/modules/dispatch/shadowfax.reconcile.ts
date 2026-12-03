@@ -1,4 +1,4 @@
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import * as crypto from "crypto";
 import { config } from "../../config/env";
 import { db } from "../../core/firebase";
@@ -283,7 +283,7 @@ export async function pollActiveShadowfaxOrdersWorker(): Promise<ShadowfaxPollRe
 
   if (staleDocs.length === 0) return result;
 
-  const nowTs = () => admin.firestore.FieldValue.serverTimestamp();
+  const nowTs = () => FieldValue.serverTimestamp();
 
   const recordPollFailure = async (doc: any, order: any, reason: string) => {
     const failCount = Number(order.shadowfaxPollCount || 0) + 1;
@@ -666,9 +666,9 @@ export async function signalShadowfaxDispatchReady(
             sentAtBookingId: bookingId,
             attempts: Number(previous?.attempts || 0) + 1,
             lastError: null,
-            sentAt: admin.firestore.FieldValue.serverTimestamp(),
+            sentAt: FieldValue.serverTimestamp(),
           },
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
@@ -950,9 +950,9 @@ export async function recordAndAttemptProviderCancel(params: {
           alerted: delivery.alerted,
           alertChannel: delivery.channel,
           alertReason: delivery.reason,
-          raisedAt: admin.firestore.FieldValue.serverTimestamp(),
+          raisedAt: FieldValue.serverTimestamp(),
         },
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
@@ -984,9 +984,9 @@ export async function recordAndAttemptProviderCancel(params: {
           alerted: delivery.alerted,
           alertChannel: delivery.channel,
           alertReason: delivery.reason,
-          raisedAt: admin.firestore.FieldValue.serverTimestamp(),
+          raisedAt: FieldValue.serverTimestamp(),
         },
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
@@ -1012,7 +1012,7 @@ async function attemptPendingProviderCancel(
 ): Promise<PendingCancelAttemptResult> {
   const orderRef = db.collection("orders").doc(orderId);
   const attempts = (typeof base.attempts === "number" ? base.attempts : 0) + 1;
-  const now = admin.firestore.FieldValue.serverTimestamp();
+  const now = FieldValue.serverTimestamp();
   try {
     await cancelShadowfaxOrder(providerOrderId, "Cancelled by restaurant");
     const confirmed = buildPendingCancelConfirmation(
@@ -1155,4 +1155,3 @@ export async function retryPendingShadowfaxCancels(): Promise<ShadowfaxCancelRet
   }
   return result;
 }
-

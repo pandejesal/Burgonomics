@@ -1,5 +1,5 @@
 import * as crypto from "crypto";
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import * as https from "https";
 import { db } from "../../core/firebase";
 import { config, assertLivePaymentsContext } from "../../config/env";
@@ -173,7 +173,7 @@ async function parkSecondCaptureMismatch(params: {
         recordedPaymentId: recordedPaymentId || null,
         recordedRazorpayOrderId: recordedRazorpayOrderId || null,
         orderStatus: orderStatus || null,
-        createdAt: admin.firestore.FieldValue.serverTimestamp(),
+        createdAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
@@ -643,7 +643,7 @@ async function recordUncertainRefund(args: {
           reason: args.reason ?? null,
           detectedAt: at,
         },
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
@@ -662,7 +662,7 @@ async function recordUncertainRefund(args: {
           uncertaintyReason: "gateway_response_missing_refund_id",
           gatewayKey: args.gatewayKey,
           detectedAt: at,
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
@@ -693,7 +693,7 @@ async function recordUncertainRefund(args: {
           responseStatus: args.responseStatus,
           reason: "refund_response_missing_id",
           status: "needs_review",
-          receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+          receivedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
@@ -778,7 +778,7 @@ async function recordMintReconciliation(args: {
         reason: args.reason,
         status: args.status,
         detail: String(args.error?.message || args.error || "").slice(0, 500),
-        createdAt: admin.firestore.FieldValue.serverTimestamp(),
+        createdAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
@@ -1560,7 +1560,7 @@ export async function createPaymentOrder(params: CreateOrderParams) {
             // M2: the capture/webhook path must prove the SAME intent holds the
             // slot. Store the binding on the server-owned order doc only.
             ...(couponCode ? { couponIntentId: idempotencyKey } : {}),
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -1665,7 +1665,7 @@ export async function createPaymentOrder(params: CreateOrderParams) {
       // PAY-13: the fingerprint of the DOC-derived cart this amount was priced
       // for. A retry must match it exactly or it is refused (stale amount).
       cartFingerprint: fingerprint,
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      createdAt: FieldValue.serverTimestamp(),
       createdAtMs: nowMs,
       expiresAtMs: nowMs + INTENT_TTL_MS,
     };
@@ -1959,8 +1959,8 @@ export async function verifyPayment(
     try {
       await orderRef.create({
         ...orderData,
-        createdAt: admin.firestore.FieldValue.serverTimestamp(),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        createdAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       });
     } catch (err: any) {
       // Lost a race with the client creating its own pending doc — use the
@@ -2083,7 +2083,7 @@ export async function verifyPayment(
         amount: typeof capturedAmountPaise === "number" ? capturedAmountPaise / 100 : null,
         currency: "INR",
         claimedOrderId: orderId,
-        receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+        receivedAt: FieldValue.serverTimestamp(),
         // A capture the shared path already returned must NOT be re-labelled
         // `needs_review`: ops would chase money that is back with the customer.
         status: lateCaptureRefunded ? "auto_refunded" : "needs_review",
@@ -2506,7 +2506,7 @@ export async function completeRecoveredCapture(args: {
       await orderRef.set(
         {
           captureFulfillmentState: "confirmed",
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
@@ -2700,7 +2700,7 @@ async function assertLivePaymentMatchesOrder(args: {
         gatewayStatus: payment?.status || null,
         reason,
         status: "needs_review",
-        createdAt: admin.firestore.FieldValue.serverTimestamp(),
+        createdAt: FieldValue.serverTimestamp(),
         ...extra,
       },
       { merge: true }
@@ -2797,7 +2797,7 @@ async function assertLivePaymentMatchesOrder(args: {
         },
         awaitingCapturePaymentId: razorpayPaymentId,
         awaitingCaptureSince: Date.now(),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
@@ -2979,7 +2979,7 @@ async function finishVerifiedPayment(args: {
         // drainer keys its binding check on this field). The real id is
         // resolved by `resolveCapturedGatewayOrderId`.
         ...(razorpayOrderId ? { "payment.razorpayOrderId": razorpayOrderId } : {}),
-        "payment.verifiedAt": admin.firestore.FieldValue.serverTimestamp(),
+        "payment.verifiedAt": FieldValue.serverTimestamp(),
         // F2: the gateway payment's own creation time (ms) — the monthly-fee
         // month is decided by when the customer paid, not by our clock.
         ...(typeof gatewayCreatedAtMs === "number" && Number.isFinite(gatewayCreatedAtMs)
@@ -3020,7 +3020,7 @@ async function finishVerifiedPayment(args: {
           ...(typeof gatewayCreatedAtMs === "number" && Number.isFinite(gatewayCreatedAtMs)
             ? { gatewayCreatedAtMs }
             : {}),
-          verifiedAt: admin.firestore.FieldValue.serverTimestamp(),
+          verifiedAt: FieldValue.serverTimestamp(),
         },
         status: {
           code: "CONFIRMED",
@@ -3034,7 +3034,7 @@ async function finishVerifiedPayment(args: {
         // "payment not confirmed yet — do not pay again". `null` rather than a
         // field delete so every datastore/mock agrees the marker is gone.
         reconciliation: null,
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       };
       if (mintedOtp) {
         updatePayload.deliveryOtpHash = mintedOtp.deliveryOtpHash;
@@ -3076,7 +3076,7 @@ async function finishVerifiedPayment(args: {
             // B5: this path only runs for an ALREADY-confirmed order, so it is
             // also the natural place to retire a stale reconciliation marker.
             reconciliation: null,
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -3130,7 +3130,7 @@ async function finishVerifiedPayment(args: {
         ? Math.round(txOutcome.fresh.pricing.grandTotal * 100)
         : null,
       transferResult,
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      createdAt: FieldValue.serverTimestamp(),
     });
 
     // No Grill-Coins debit runs here any more: redemption is refused at intent
@@ -3570,11 +3570,11 @@ export async function autoRefund(
             ...(failedRefundId
               ? {
                   previousFailedRefundIds:
-                    admin.firestore.FieldValue.arrayUnion(failedRefundId),
+                    FieldValue.arrayUnion(failedRefundId),
                 }
               : {}),
             attemptGeneration: nextGeneration,
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -3940,7 +3940,7 @@ export async function autoRefund(
             },
           }
         : {}),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
     };
 
     tx.set(orderRef, orderClaimData, { merge: true });
@@ -3957,8 +3957,8 @@ export async function autoRefund(
           status: "pending",
           gatewayKey: gatewayKeyToUse,
           claimedAt: Date.now(),
-          createdAt: admin.firestore.FieldValue.serverTimestamp(),
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          createdAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
@@ -4100,7 +4100,7 @@ export async function autoRefund(
             // "no lease" on both real Firestore and the datastore shims.
             refundClaimedAt: null,
             refundActiveClaim: null,
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -4356,7 +4356,7 @@ export async function autoRefund(
           ...(fresh.refundKeyedReceipts || {}),
           ...(refundRequestId ? { [refundResult.id]: refundRequestId } : {}),
         },
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       };
       // NO REGRESSION: this gateway refund was already SETTLED (per-ID proof —
       // see `priorSettledThisRefund` above) before this response arrived: a
@@ -4386,7 +4386,7 @@ export async function autoRefund(
                     },
                   }
                 : {}),
-              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+              updatedAt: FieldValue.serverTimestamp(),
             },
             { merge: true },
           );
@@ -4411,7 +4411,7 @@ export async function autoRefund(
               gatewayStatus: "processed",
               gatewayKey,
               completedAt: Date.now(),
-              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+              updatedAt: FieldValue.serverTimestamp(),
             },
             { merge: true },
           );
@@ -4440,10 +4440,10 @@ export async function autoRefund(
                 refundAfterDecision: {
                   gatewayRefundId: refundResult.id,
                   settledPaise: Number(refundResult.amount) || requestedPaise || null,
-                  at: admin.firestore.FieldValue.serverTimestamp(),
+                  at: FieldValue.serverTimestamp(),
                   note: "A refund was processed after this request was already decided — review required.",
                 },
-                updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                updatedAt: FieldValue.serverTimestamp(),
               },
               { merge: true },
             );
@@ -4461,8 +4461,8 @@ export async function autoRefund(
                 refundId: refundResult.id,
                 settledPaise: Number(refundResult.amount) || requestedPaise || null,
                 processedBy: caller?.email || caller?.uid || "server",
-                completedAt: admin.firestore.FieldValue.serverTimestamp(),
-                updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                completedAt: FieldValue.serverTimestamp(),
+                updatedAt: FieldValue.serverTimestamp(),
               },
               { merge: true },
             );
@@ -4476,14 +4476,14 @@ export async function autoRefund(
           tx.set(
             orderRef,
             {
-              refundClaimedAt: admin.firestore.FieldValue.delete(),
-              refundClaimedRequestId: admin.firestore.FieldValue.delete(),
-              refundClaimedPaymentId: admin.firestore.FieldValue.delete(),
-              refundClaimedPaise: admin.firestore.FieldValue.delete(),
-              refundClaimedKey: admin.firestore.FieldValue.delete(),
-              refundClaimedReason: admin.firestore.FieldValue.delete(),
-              refundActiveClaim: admin.firestore.FieldValue.delete(),
-              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+              refundClaimedAt: FieldValue.delete(),
+              refundClaimedRequestId: FieldValue.delete(),
+              refundClaimedPaymentId: FieldValue.delete(),
+              refundClaimedPaise: FieldValue.delete(),
+              refundClaimedKey: FieldValue.delete(),
+              refundClaimedReason: FieldValue.delete(),
+              refundActiveClaim: FieldValue.delete(),
+              updatedAt: FieldValue.serverTimestamp(),
             },
             { merge: true },
           );
@@ -4502,7 +4502,7 @@ export async function autoRefund(
         const obligationDecided =
           priorObligationStatus === "REJECTED" || priorObligationStatus === "WITHDRAWN";
         inFlightData.refundStatus = "refund_pending";
-        inFlightData.refundPendingSince = admin.firestore.FieldValue.serverTimestamp();
+        inFlightData.refundPendingSince = FieldValue.serverTimestamp();
         inFlightData.refundPendingGatewayId = refundResult.id;
         // NESTED MAPS, never dotted keys: `set()` treats a dotted key as a
         // LITERAL field name (dot paths are `update()` syntax), so the old
@@ -4527,15 +4527,15 @@ export async function autoRefund(
           ...priorObligation,
           ...(obligationDecided ? {} : { status: "IN_FLIGHT" }),
           gatewayRefundId: refundResult.id,
-          pendingSince: admin.firestore.FieldValue.serverTimestamp(),
+          pendingSince: FieldValue.serverTimestamp(),
         };
-        inFlightData.refundClaimedAt = admin.firestore.FieldValue.delete();
-        inFlightData.refundClaimedRequestId = admin.firestore.FieldValue.delete();
-        inFlightData.refundClaimedPaymentId = admin.firestore.FieldValue.delete();
-        inFlightData.refundClaimedPaise = admin.firestore.FieldValue.delete();
-        inFlightData.refundClaimedKey = admin.firestore.FieldValue.delete();
-        inFlightData.refundClaimedReason = admin.firestore.FieldValue.delete();
-        inFlightData.refundActiveClaim = admin.firestore.FieldValue.delete();
+        inFlightData.refundClaimedAt = FieldValue.delete();
+        inFlightData.refundClaimedRequestId = FieldValue.delete();
+        inFlightData.refundClaimedPaymentId = FieldValue.delete();
+        inFlightData.refundClaimedPaise = FieldValue.delete();
+        inFlightData.refundClaimedKey = FieldValue.delete();
+        inFlightData.refundClaimedReason = FieldValue.delete();
+        inFlightData.refundActiveClaim = FieldValue.delete();
       }
       tx.set(orderRef, inFlightData, { merge: true });
       // DURABLE ACCEPTED IDENTITY (contract 1): the gateway has now confirmed
@@ -4572,7 +4572,7 @@ export async function autoRefund(
               // transaction); `gatewayKeyToUse` is scoped to that transaction.
               gatewayKey,
               acceptedAt: Date.now(),
-              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+              updatedAt: FieldValue.serverTimestamp(),
             },
             { merge: true },
           );
@@ -4603,9 +4603,9 @@ export async function autoRefund(
               gatewayStatus: "pending",
               gatewayRefundId: refundResult.id,
               refundId: refundResult.id,
-              pendingSince: admin.firestore.FieldValue.serverTimestamp(),
+              pendingSince: FieldValue.serverTimestamp(),
               processedBy: caller?.email || caller?.uid || "server",
-              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+              updatedAt: FieldValue.serverTimestamp(),
             },
             { merge: true },
           );
@@ -4634,7 +4634,7 @@ export async function autoRefund(
         ...(fresh.refundKeyedReceipts || {}),
         ...(refundRequestId ? { [refundResult.id]: refundRequestId } : {}),
       },
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
     };
 
     if (stillOwnsClaim) {
@@ -4679,22 +4679,22 @@ export async function autoRefund(
             ...priorObligation,
             settledAfterDecision: {
               gatewayRefundId: refundResult.id,
-              settledAt: admin.firestore.FieldValue.serverTimestamp(),
+              settledAt: FieldValue.serverTimestamp(),
             },
           }
         : {
             ...priorObligation,
             status: "SETTLED",
-            settledAt: admin.firestore.FieldValue.serverTimestamp(),
+            settledAt: FieldValue.serverTimestamp(),
             settledRefundId: refundResult.id,
           };
-      orderCompleteData.refundClaimedAt = admin.firestore.FieldValue.delete();
-      orderCompleteData.refundClaimedRequestId = admin.firestore.FieldValue.delete();
-      orderCompleteData.refundClaimedPaymentId = admin.firestore.FieldValue.delete();
-      orderCompleteData.refundClaimedPaise = admin.firestore.FieldValue.delete();
-      orderCompleteData.refundClaimedKey = admin.firestore.FieldValue.delete();
-      orderCompleteData.refundClaimedReason = admin.firestore.FieldValue.delete();
-      orderCompleteData.refundActiveClaim = admin.firestore.FieldValue.delete();
+      orderCompleteData.refundClaimedAt = FieldValue.delete();
+      orderCompleteData.refundClaimedRequestId = FieldValue.delete();
+      orderCompleteData.refundClaimedPaymentId = FieldValue.delete();
+      orderCompleteData.refundClaimedPaise = FieldValue.delete();
+      orderCompleteData.refundClaimedKey = FieldValue.delete();
+      orderCompleteData.refundClaimedReason = FieldValue.delete();
+      orderCompleteData.refundActiveClaim = FieldValue.delete();
     }
 
     await queueRefundCorrectionInTx(tx, orderId, fresh, refundId, orderCompleteData.settlementProcessedRefunds);
@@ -4734,7 +4734,7 @@ export async function autoRefund(
             ...(reqAlreadyCompletedThisRefund
               ? {}
               : { completedAt: Date.now() }),
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -4775,10 +4775,10 @@ export async function autoRefund(
             gatewayRefundId: refundResult.id,
             settledPaise: Number(refundResult.amount) || requestedPaise || null,
             processedBy: caller?.email || caller?.uid || "server",
-            at: admin.firestore.FieldValue.serverTimestamp(),
+            at: FieldValue.serverTimestamp(),
             note: "A refund was processed after this request was already decided — review required.",
           },
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
@@ -4797,8 +4797,8 @@ export async function autoRefund(
           refundId: refundResult.id,
           settledPaise: Number(refundResult.amount) || requestedPaise || null,
           processedBy: caller?.email || caller?.uid || "server",
-          completedAt: admin.firestore.FieldValue.serverTimestamp(),
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          completedAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
@@ -4866,7 +4866,7 @@ export async function autoRefund(
       ? crypto.createHash("sha256").update(reason).digest("hex").slice(0, 32)
       : null,
     refundRequestId: refundRequestId ?? null,
-    createdAt: admin.firestore.FieldValue.serverTimestamp(),
+    createdAt: FieldValue.serverTimestamp(),
   });
 
   // Readiness-7: security-registry row (best-effort — never fails the refund).

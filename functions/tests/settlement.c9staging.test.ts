@@ -56,6 +56,20 @@ vi.mock("firebase-admin", () => {
   return { default: { firestore: f, initializeApp: vi.fn(), apps: [{ name: "mock" }], auth: vi.fn(() => ({})), messaging: vi.fn(() => ({})) }, firestore: f, initializeApp: vi.fn(), apps: [{ name: "mock" }], auth: vi.fn(() => ({})), messaging: vi.fn(() => ({})) };
 });
 
+// The source now imports the modular subpath entrypoints, so project the
+// legacy root-namespace double above onto each of them.
+// See tests/helpers/firebaseAdminMock.ts for the pass-through rules.
+async function __adminModules() {
+  const { moduleMocks } = await import("./helpers/firebaseAdminMock");
+  return moduleMocks(await import("firebase-admin"));
+}
+vi.mock("firebase-admin/app", async () => (await __adminModules()).app);
+vi.mock("firebase-admin/firestore", async () => (await __adminModules()).firestore);
+vi.mock("firebase-admin/auth", async () => (await __adminModules()).auth);
+vi.mock("firebase-admin/messaging", async () => (await __adminModules()).messaging);
+vi.mock("firebase-admin/storage", async () => (await __adminModules()).storage);
+vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appCheck);
+
 import { generateSettlementStatement } from "../src/modules/settlements/settlementService";
 
 beforeEach(() => {

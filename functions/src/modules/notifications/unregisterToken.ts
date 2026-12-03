@@ -1,4 +1,4 @@
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 
 /**
@@ -121,8 +121,8 @@ export async function unregisterDeviceToken(params: {
         }
         for (const d of holders.docs) {
           tx.update(d.ref, {
-            fcmTokens: admin.firestore.FieldValue.arrayRemove(token),
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            fcmTokens: FieldValue.arrayRemove(token),
+            updatedAt: FieldValue.serverTimestamp(),
           });
         }
         return holders.size;
@@ -150,8 +150,8 @@ export async function unregisterDeviceToken(params: {
         .collection("users")
         .doc(uid)
         .update({
-          fcmTokens: admin.firestore.FieldValue.arrayRemove(token),
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          fcmTokens: FieldValue.arrayRemove(token),
+          updatedAt: FieldValue.serverTimestamp(),
         });
     } catch (err: unknown) {
       const code = (err as { code?: string | number; message?: string })?.code ??

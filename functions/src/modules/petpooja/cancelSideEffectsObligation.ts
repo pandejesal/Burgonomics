@@ -1,4 +1,4 @@
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 import {
   applyCancelSideEffects,
@@ -64,8 +64,8 @@ export async function enqueuePosCancelSideEffectsTx(
       branchId: branchId || null,
       type: "pos_originated_cancel",
       status: "pending",
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      createdAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
     },
     { merge: true }
   );
@@ -85,8 +85,8 @@ export async function enqueuePosCancelSideEffects(
       branchId: branchId || null,
       type: "pos_originated_cancel",
       status: "pending",
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      createdAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
     },
     { merge: true }
   );
@@ -140,7 +140,7 @@ async function recordObligationResult(
         // failed obligation (e.g. courier) does not double-count the slot.
         ...(couponSucceeded ? { completedCoupon: true } : {}),
         ...(courierSucceeded ? { completedCourier: true } : {}),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       };
       tx.set(
         ref,
@@ -148,7 +148,7 @@ async function recordObligationResult(
           ? {
               ...common,
               status: "done",
-              processedAt: admin.firestore.FieldValue.serverTimestamp(),
+              processedAt: FieldValue.serverTimestamp(),
             }
           : {
               ...common,
@@ -204,7 +204,7 @@ export async function processPosCancelSideEffectObligation(
           claimedAt: nowMs,
           claimToken: token,
           attempts: Number(data.attempts || 0) + 1,
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );

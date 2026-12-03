@@ -1,4 +1,4 @@
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 import { captureErrorSnapshot } from "../../core/errors";
 
@@ -113,7 +113,7 @@ export async function claimAdmissionNotice(
         orderId,
         kind,
         ...meta,
-        claimedAt: admin.firestore.FieldValue.serverTimestamp(),
+        claimedAt: FieldValue.serverTimestamp(),
         claimedAtMs: now,
         leaseUntilMs: now + ADMISSION_LEASE_MS,
         attempts: 0,
@@ -215,9 +215,9 @@ export async function markAdmissionNoticeSent(
       .set(
         {
           ...meta,
-          sentAt: admin.firestore.FieldValue.serverTimestamp(),
+          sentAt: FieldValue.serverTimestamp(),
           sentAtMs: Date.now(),
-          leaseUntilMs: admin.firestore.FieldValue.delete(),
+          leaseUntilMs: FieldValue.delete(),
         },
         { merge: true }
       );
@@ -266,7 +266,7 @@ export async function renewStaleAdmissionLease(
           lastError: "lease_expired_retries_exhausted",
           // Leave the lease range so a parked receipt is not re-alerted every
           // tick; the dead marker keeps it out of every future claim/retry.
-          leaseUntilMs: admin.firestore.FieldValue.delete(),
+          leaseUntilMs: FieldValue.delete(),
         });
         return "dead" as const;
       }

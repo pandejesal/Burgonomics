@@ -1,5 +1,5 @@
 import type { Firestore } from "firebase-admin/firestore";
-import * as admin from "firebase-admin";
+import { FieldPath } from "firebase-admin/firestore";
 
 /**
  * Backfill for pre-bridge `orders` docs that lack the query-compatible
@@ -83,7 +83,7 @@ export async function runOrderBackfill(
   for (let page = 0; page < maxPages; page++) {
     let q: FirebaseFirestore.Query = db
       .collection("orders")
-      .orderBy(admin.firestore.FieldPath.documentId())
+      .orderBy(FieldPath.documentId())
       .limit(pageSize);
     if (startAfter) q = q.startAfter(startAfter);
 

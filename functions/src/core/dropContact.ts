@@ -1,4 +1,4 @@
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import { auth as adminAuth } from "./firebase";
 
 /**
@@ -300,7 +300,7 @@ export async function persistResolvedCustomerPhone(
       {
         customerPhone: resolved.phone,
         customerPhoneSource: resolved.source,
-        customerPhoneResolvedAt: admin.firestore.FieldValue.serverTimestamp(),
+        customerPhoneResolvedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );

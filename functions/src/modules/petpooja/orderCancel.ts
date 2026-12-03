@@ -1,5 +1,5 @@
 import { db } from "../../core/firebase";
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import * as logger from "firebase-functions/logger";
 import { getPetpoojaConfig, isPetpoojaEnabled } from "./client";
 import {
@@ -344,10 +344,10 @@ function intentPatch(reason: string | undefined, requestedBy: string, nowMs: num
     petpoojaCancelReasonClass: cancelReasonClass(reason),
     petpoojaCancelRequestedBy: String(requestedBy || "").slice(0, 120),
     petpoojaCancelRequestedAtMs: nowMs,
-    petpoojaCancelRequestedAt: admin.firestore.FieldValue.serverTimestamp(),
+    petpoojaCancelRequestedAt: FieldValue.serverTimestamp(),
     petpoojaCancelNextRetryAtMs: null,
     petpoojaCancelClaimedAt: null,
-    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
   };
 }
 
@@ -370,20 +370,20 @@ function notPushedPatch(reason: string) {
     petpoojaCancelSkippedReason: reason.slice(0, 300),
     petpoojaCancelClaimedAt: null,
     petpoojaCancelNextRetryAtMs: null,
-    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
   };
 }
 
 function cancelledPatch(ack: PosCancelAck) {
   return {
     petpoojaCancelStatus: "cancelled",
-    petpoojaCancelCompletedAt: admin.firestore.FieldValue.serverTimestamp(),
+    petpoojaCancelCompletedAt: FieldValue.serverTimestamp(),
     petpoojaCancelAckMessage: ack.message.slice(0, 200),
     petpoojaCancelPosOrderId: ack.posOrderId || null,
     petpoojaCancelClaimedAt: null,
     petpoojaCancelNextRetryAtMs: null,
     lastPetpoojaCancelError: null,
-    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
   };
 }
 
@@ -499,13 +499,13 @@ async function claimCancelAttempt(
         petpoojaCancelStatus: "processing",
         petpoojaCancelClaimedAt: nowMs,
         petpoojaCancelReason: posCancelReasonText(reason),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       };
       // A first attempt records the intent; a retry keeps its budget.
       if (status !== "pending" && status !== "pending_retry" && status !== "processing") {
         patch.petpoojaCancelRequestedBy = String(requestedBy || "").slice(0, 120);
         patch.petpoojaCancelRequestedAtMs = nowMs;
-        patch.petpoojaCancelRequestedAt = admin.firestore.FieldValue.serverTimestamp();
+        patch.petpoojaCancelRequestedAt = FieldValue.serverTimestamp();
       }
       tx.set(ref, patch, { merge: true });
       return { state: "claimed", order, claimedAtMs: nowMs };
@@ -556,7 +556,7 @@ async function recordCancelFailure(
             lastPetpoojaCancelError: lastError,
             petpoojaCancelClaimedAt: null,
             petpoojaCancelNextRetryAtMs: null,
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -574,7 +574,7 @@ async function recordCancelFailure(
             lastPetpoojaCancelError: lastError,
             petpoojaCancelClaimedAt: null,
             petpoojaCancelNextRetryAtMs: null,
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
@@ -590,7 +590,7 @@ async function recordCancelFailure(
           petpoojaCancelNextRetryAtMs: petpoojaRetryScheduledAtMs(attempts),
           lastPetpoojaCancelError: lastError,
           petpoojaCancelClaimedAt: null,
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
@@ -798,7 +798,7 @@ async function deadLetterExhaustedCancel(doc: any): Promise<boolean> {
           kotCancelFailed: true,
           petpoojaCancelClaimedAt: null,
           petpoojaCancelNextRetryAtMs: null,
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );

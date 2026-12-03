@@ -1,6 +1,6 @@
 import { settlementCaptureUnknown, isProviderConfirmedCapture, isManuallyConfirmedCapture } from "../settlements/settlementMath";
 import { db } from "../../core/firebase";
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import { captureErrorSnapshot } from "../../core/errors";
 import { refundUnfulfillableCapture } from "./lateCaptureRefund";
 
@@ -353,7 +353,7 @@ async function claimGate(args: {
           atMs: Date.now(),
         },
         captureFulfillmentState: "checking",
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
@@ -391,7 +391,7 @@ async function recordGateState(args: {
         // equality-scannable key with NO composite index. The nested record
         // stays the authority for every decision.
         captureFulfillmentState: args.state,
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
@@ -476,7 +476,7 @@ async function claimResumeLease(args: {
           ...(record.detail ? { detail: record.detail } : {}),
         },
         captureFulfillmentState: "refund_pending",
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );

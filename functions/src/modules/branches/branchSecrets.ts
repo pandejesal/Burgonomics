@@ -1,4 +1,4 @@
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 
 /**
@@ -164,7 +164,7 @@ export function branchSecretStripPatch(data: any): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   if (!data || typeof data !== "object") return out;
   for (const key of BRANCH_SECRET_FIELDS) {
-    if (key in data) out[key] = admin.firestore.FieldValue.delete();
+    if (key in data) out[key] = FieldValue.delete();
   }
   return out;
 }
@@ -196,8 +196,8 @@ export async function mirrorAndStripBranchSecrets(
         {
           ...carried,
           branchId,
-          mirroredAt: admin.firestore.FieldValue.serverTimestamp(),
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          mirroredAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );

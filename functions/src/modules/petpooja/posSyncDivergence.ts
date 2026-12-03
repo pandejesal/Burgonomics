@@ -42,7 +42,7 @@
  *    replaying the same failed press therefore count it once.
  */
 
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 import { assertBranchAccess, type StaffCaller } from "../../core/middleware";
 import { isSafeDocId } from "../../core/security";
@@ -206,7 +206,7 @@ export async function reportPosSyncDivergence(
       );
     }
 
-    const now = admin.firestore.FieldValue.serverTimestamp();
+    const now = FieldValue.serverTimestamp();
 
     if (!data) {
       tx.set(ref, {

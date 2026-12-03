@@ -1,5 +1,5 @@
 import { db } from "../../core/firebase";
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import * as logger from "firebase-functions/logger";
 import { truncatePushText, buildParityExtras } from "../notifications/templates";
 import { sendFcmMessage } from "../notifications/fcmClient";
@@ -211,10 +211,10 @@ export async function checkTicketInactivityReminders(): Promise<{
         status: "escalated",
         "assignedTo.tier": targetTier,
         escalationTier: targetTier,
-        timeline: admin.firestore.FieldValue.arrayUnion(event),
-        lastEscalationAt: admin.firestore.FieldValue.serverTimestamp(),
-        lastActivityAt: admin.firestore.FieldValue.serverTimestamp(),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        timeline: FieldValue.arrayUnion(event),
+        lastEscalationAt: FieldValue.serverTimestamp(),
+        lastActivityAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       });
       batchedWrites++;
 
@@ -277,8 +277,8 @@ export async function checkTicketInactivityReminders(): Promise<{
       if (!pending) return;
       flagBatch.update(pending.ref, {
         branchReminderSent: true,
-        lastActivityAt: admin.firestore.FieldValue.serverTimestamp(),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        lastActivityAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       });
       flagWrites++;
     });

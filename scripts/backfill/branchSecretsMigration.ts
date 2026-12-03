@@ -27,7 +27,7 @@
  *    writer), so the value is dead weight and a cross-tenant disclosure risk.
  *  - never touch a branch that carries none of these keys.
  */
-import * as admin from "firebase-admin";
+import { FieldPath, FieldValue, getFirestore } from "firebase-admin/firestore";
 import * as fs from "fs";
 
 export const MIGRATED_FIELDS = ["petpooja", "petpoojaStoreId", "restIDs"] as const;
@@ -120,7 +120,7 @@ export async function planBranchSecretsMigration(db: any, pageSize = 300): Promi
   };
   let cursor: any = null;
   for (;;) {
-    let query: any = db.collection("branches").orderBy(admin.firestore.FieldPath.documentId()).limit(pageSize);
+    let query: any = db.collection("branches").orderBy(FieldPath.documentId()).limit(pageSize);
     if (cursor) query = query.startAfter(cursor);
     const snap = await query.get();
     const docs = snap?.docs ?? [];
@@ -156,7 +156,7 @@ export async function applyBranchSecretsMigration(
     entries: plans,
     receipt: [],
   };
-  const del = admin.firestore.FieldValue.delete();
+  const del = FieldValue.delete();
 
   for (const plan of plans) {
     const branchRef = db.collection("branches").doc(plan.branchId);
@@ -183,8 +183,8 @@ export async function applyBranchSecretsMigration(
       await db.collection("branch_secrets").doc(plan.branchId).set(
         {
           ...plan.secret,
-          migratedAt: admin.firestore.FieldValue.serverTimestamp(),
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          migratedAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
@@ -247,8 +247,8 @@ export async function rollbackBranchSecretsMigration(
       {
         ...restore,
         branchId: entry.branchId,
-        restoredAt: admin.firestore.FieldValue.serverTimestamp(),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        restoredAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
@@ -276,7 +276,7 @@ function mode(): "plan" | "apply" | "rollback" {
 async function cli(): Promise<void> {
   assertStaging();
   const selected = mode();
-  const db = admin.firestore();
+  const db = getFirestore();
 
   if (selected === "rollback") {
     const path = process.env.BACKFILL_ROLLBACK;

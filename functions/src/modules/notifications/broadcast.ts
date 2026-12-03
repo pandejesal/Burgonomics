@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { db } from "../../core/firebase";
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import { sendMulticastFcm } from "./fcmClient";
 import { truncatePushText } from "./templates";
 import { writeAuditLog } from "../audit/auditLog";
@@ -210,7 +210,7 @@ export async function broadcastToDevices(
       targeted: uniqueDevices.length,
       sentByUid: caller?.uid || null,
       sentByEmail: (caller as any)?.email || null,
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      createdAt: FieldValue.serverTimestamp(),
     });
   }
 

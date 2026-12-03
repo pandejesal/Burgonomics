@@ -1,4 +1,4 @@
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 import { serviceError } from "../../core/errors";
 import { applyCancelSideEffects } from "./cancelSideEffects";
@@ -235,8 +235,8 @@ export async function cancelOrderAsCustomer(
 
     const payload: Record<string, any> = {
       status: CANCELLED_STATUS,
-      completedAt: admin.firestore.FieldValue.serverTimestamp(),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      completedAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
       // The status this cancel moved AWAY from, recorded server-side in the
       // same transaction. Money needs it: a capture that lands after the
       // cancel can only be auto-refunded when the order was at or before

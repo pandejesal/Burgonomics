@@ -1,4 +1,5 @@
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
+import type { DecodedIdToken } from "firebase-admin/auth";
 import { auth, db } from "../../core/firebase";
 import { isBrandAdminClaim, type StaffCaller } from "../../core/middleware";
 import { staffSuspensionSchema, type StaffSuspensionInput } from "./staffSuspension.schema";
@@ -51,7 +52,7 @@ function refusal(code: string, message: string, statusCode: number) {
 
 export async function setStaffActive(
   rawInput: unknown,
-  caller?: StaffCaller | admin.auth.DecodedIdToken | null
+  caller?: StaffCaller | DecodedIdToken | null
 ): Promise<SetStaffActiveResult> {
   const input = staffSuspensionSchema.parse(rawInput) as StaffSuspensionInput;
   const actorUid = String((caller as any)?.uid ?? "").trim();
@@ -122,10 +123,10 @@ export async function setStaffActive(
       {
         active: input.active,
         suspendedAt: input.active
-          ? admin.firestore.FieldValue.delete()
-          : admin.firestore.FieldValue.serverTimestamp(),
-        suspendedBy: input.active ? admin.firestore.FieldValue.delete() : actorUid,
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          ? FieldValue.delete()
+          : FieldValue.serverTimestamp(),
+        suspendedBy: input.active ? FieldValue.delete() : actorUid,
+        updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
@@ -136,7 +137,7 @@ export async function setStaffActive(
       targetType: "user",
       targetId: input.targetUid,
       metadata: { role: targetRole, reason: input.reason ?? null },
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      createdAt: FieldValue.serverTimestamp(),
     });
     return { changed: true };
   });

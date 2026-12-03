@@ -1,5 +1,5 @@
 import { z } from "zod";
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 import { serviceError } from "../../core/errors";
 import {
@@ -301,7 +301,7 @@ export async function createCoupon(
     createdAtMs: existing?.createdAtMs ?? nowMs,
     updatedBy: actor.uid,
     updatedAtMs: nowMs,
-    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
   };
 
   await db.collection(COUPONS).doc(code).set(doc, { merge: true });
@@ -333,7 +333,7 @@ export async function setCouponActive(input: {
       active: input.active,
       updatedBy: actor.uid,
       updatedAtMs: Date.now(),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
     },
     { merge: true }
   );
@@ -401,7 +401,7 @@ export async function issueCouponToCustomer(
     createdAtMs: existing?.createdAtMs ?? nowMs,
     updatedBy: actor.uid,
     updatedAtMs: nowMs,
-    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
   };
   await db.collection(COUPONS).doc(code).set(doc, { merge: true });
   await db
@@ -414,7 +414,7 @@ export async function issueCouponToCustomer(
         issuedBy: actor.uid,
         issuedByRole: actor.role,
         issuedAtMs: nowMs,
-        issuedAt: admin.firestore.FieldValue.serverTimestamp(),
+        issuedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );

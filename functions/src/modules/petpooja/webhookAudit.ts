@@ -1,5 +1,5 @@
 import { db } from "../../core/firebase";
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 
 /** The three inbound Petpooja endpoints that must leave an audit trail. */
 export type PetpoojaWebhookEndpoint =
@@ -97,7 +97,7 @@ export async function auditPetpoojaWebhook(entry: PetpoojaWebhookAuditEntry): Pr
       ...(entry.itemCount !== undefined ? { itemCount: entry.itemCount } : {}),
       ...(entry.partial ? { partial: String(entry.partial).slice(0, 32) } : {}),
       detail: entry.detail ? String(entry.detail).slice(0, 500) : null,
-      receivedAt: admin.firestore.FieldValue.serverTimestamp(),
+      receivedAt: FieldValue.serverTimestamp(),
     });
   } catch (err: any) {
     console.warn(

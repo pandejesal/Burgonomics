@@ -9,7 +9,7 @@ import { calculateOrderPricing, applyCatalogBasePrice, validateOptionSelections 
 import { resolveKotCustomerPhone } from "../../core/dropContact";
 import { loadBranchSecrets } from "../branches/branchSecrets";
 import { petpoojaRetryScheduledAtMs } from "./retryBackoff";
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import { assertOrderBranchAccess, type StaffCaller } from "../../core/middleware";
 
 function getCallbackUrl(): string {
@@ -377,7 +377,7 @@ export function unresolvedPriorSendParkPatch(): Record<string, any> {
     lastPetpoojaError: UNRESOLVED_PRIOR_SEND_REASON,
     petpoojaPushClaimedAt: null,
     petpoojaClaimedAt: null,
-    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
   };
 }
 
@@ -796,7 +796,7 @@ async function ensureAuthoritativeOrderPricing(
     .collection("orders")
     .doc(orderId)
     .set(
-      { pricing, updatedAt: admin.firestore.FieldValue.serverTimestamp() },
+      { pricing, updatedAt: FieldValue.serverTimestamp() },
       { merge: true }
     );
 
@@ -1410,7 +1410,7 @@ export function terminalOrderRetirementPatch(): Record<string, any> {
     petpoojaClaimedAt: null,
     petpoojaPushClaimedAt: null,
     petpoojaNextRetryAtMs: null,
-    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
   };
 }
 
@@ -1710,7 +1710,7 @@ export async function resolvePetpoojaKotAmbiguity(
     };
   }
 
-  const now = admin.firestore.FieldValue.serverTimestamp();
+  const now = FieldValue.serverTimestamp();
   const resolvedBy = (caller as any)?.uid || (caller as any)?.email || "staff";
   const evidence = {
     petpoojaAmbiguousProcessing: false,
@@ -2018,7 +2018,7 @@ function acceptanceGenerationFields(order: any): Record<string, any> {
   const generation = nextAcceptanceGeneration(order);
   return {
     petpoojaAcceptanceGeneration: generation,
-    petpoojaAcceptanceAt: admin.firestore.FieldValue.serverTimestamp(),
+    petpoojaAcceptanceAt: FieldValue.serverTimestamp(),
     ...acceptanceCoverPatch(order, generation),
   };
 }
@@ -2105,7 +2105,7 @@ function kotIdempotencyAcceptanceFields(key: string | null): Record<string, any>
   return {
     petpoojaKotIdempotencyKey: key,
     petpoojaKotIdempotencyResult: true,
-    petpoojaKotIdempotencyAt: admin.firestore.FieldValue.serverTimestamp(),
+    petpoojaKotIdempotencyAt: FieldValue.serverTimestamp(),
   };
 }
 
@@ -2397,10 +2397,10 @@ export async function pushOrderToPetpooja(
         petpoojaMock: true,
         // KOT Truth: network relay acceptance or mock delivery is NOT physical printer proof.
         // kotPrinted / kotPrintedAt are never manufactured without physical printer proof.
-        kotPushedAt: admin.firestore.FieldValue.serverTimestamp(),
+        kotPushedAt: FieldValue.serverTimestamp(),
         petpoojaPushClaimedAt: null,
         petpoojaClaimedAt: null,
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
@@ -2473,7 +2473,7 @@ export async function pushOrderToPetpooja(
         deliveryFeeUnverifiedReason: deliveryBinding.unverified
           ? deliveryBinding.reason || "delivery quote could not be verified"
           : null,
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
@@ -2679,10 +2679,10 @@ export async function pushOrderToPetpooja(
           // NOT physical-printer proof. Do NOT manufacture kotPrinted or kotPrintedAt.
           // kotPushedAt records the successful relay timestamp; genuine historical
           // printer evidence (if any) is preserved via merge.
-          kotPushedAt: admin.firestore.FieldValue.serverTimestamp(),
+          kotPushedAt: FieldValue.serverTimestamp(),
           petpoojaPushClaimedAt: null,
           petpoojaClaimedAt: null,
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
@@ -2692,7 +2692,7 @@ export async function pushOrderToPetpooja(
       await orderDoc.ref.set(
         {
           petpoojaAcceptedNoId: true,
-          petpoojaAcceptedNoIdAt: admin.firestore.FieldValue.serverTimestamp(),
+          petpoojaAcceptedNoIdAt: FieldValue.serverTimestamp(),
           ...acceptanceGenerationFields(order),
           // KOT-IDEMPOTENCY: same merge as the acceptance above.
           ...kotIdempotencyAcceptanceFields(idempotencyKey),
@@ -2709,10 +2709,10 @@ export async function pushOrderToPetpooja(
           // KOT Truth: An ID-less relay acceptance confirms the POS server accepted
           // the payload, NOT that a physical kitchen ticket was printed.
           // Do NOT manufacture kotPrinted or kotPrintedAt.
-          kotPushedAt: admin.firestore.FieldValue.serverTimestamp(),
+          kotPushedAt: FieldValue.serverTimestamp(),
           petpoojaPushClaimedAt: null,
           petpoojaClaimedAt: null,
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
@@ -2803,14 +2803,14 @@ export async function pushOrderToPetpooja(
         ? { petpoojaOrderId: posAcceptedOrderId }
         : {
             petpoojaAcceptedNoId: true,
-            petpoojaAcceptedNoIdAt: admin.firestore.FieldValue.serverTimestamp(),
+            petpoojaAcceptedNoIdAt: FieldValue.serverTimestamp(),
             petpoojaAcceptedNoIdSource: "order_push_ack_unpersisted",
           }),
       ...(posAcceptedAckBody ? { petpoojaAcceptedAck: posAcceptedAckBody } : {}),
       lastPetpoojaError: `POS acknowledged the KOT but persisting the acceptance failed: ${err.message}`,
       petpoojaPushClaimedAt: null,
       petpoojaClaimedAt: null,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
     });
 
     /** K1: the POS may already hold this KOT — never re-POST it blindly. */
@@ -2822,7 +2822,7 @@ export async function pushOrderToPetpooja(
       lastPetpoojaError: err.message,
       petpoojaPushClaimedAt: null,
       petpoojaClaimedAt: null,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
     });
     if (db && typeof (db as any).runTransaction === "function") {
       try {
@@ -2875,7 +2875,7 @@ export async function pushOrderToPetpooja(
               ...(structural ? { kotSyncFailed: true } : {}),
               petpoojaPushClaimedAt: null,
               petpoojaClaimedAt: null,
-              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+              updatedAt: FieldValue.serverTimestamp(),
             },
             { merge: true }
           );
@@ -2927,7 +2927,7 @@ export async function pushOrderToPetpooja(
                 ...(structural ? { kotSyncFailed: true } : {}),
                 petpoojaPushClaimedAt: null,
                 petpoojaClaimedAt: null,
-                updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                updatedAt: FieldValue.serverTimestamp(),
               },
         { merge: true }
       );

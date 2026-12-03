@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { db } from "../../core/firebase";
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import { isBrandAdminClaim, type StaffCaller } from "../../core/middleware";
 
 export const AdjustCustomerCoinsSchema = z.object({
@@ -67,7 +67,7 @@ export async function adjustCustomerCoins(
       ref as any,
       {
         loyaltyPoints: next,
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
@@ -80,7 +80,7 @@ export async function adjustCustomerCoins(
       notes: input.notes || null,
       actorUid: caller?.uid || null,
       actorEmail: (caller as any)?.email || null,
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      createdAt: FieldValue.serverTimestamp(),
     });
 
     return { applied, balanceAfter: next };
@@ -198,7 +198,7 @@ export async function debitRedeemedCoinsInTx(
       customerRef as any,
       {
         loyaltyPoints: next,
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
@@ -211,7 +211,7 @@ export async function debitRedeemedCoinsInTx(
     reason: `Redeemed on order ${input.orderId}`,
     orderId: input.orderId,
     razorpayOrderId: input.razorpayOrderId,
-    createdAt: admin.firestore.FieldValue.serverTimestamp(),
+    createdAt: FieldValue.serverTimestamp(),
   });
   return { debited: debit, balanceAfter: custSnap.exists ? next : 0, alreadyDone: false };
 }
@@ -314,7 +314,7 @@ export async function restoreRedeemedCoins(input: {
       customerRef as any,
       {
         loyaltyPoints: next,
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
@@ -327,7 +327,7 @@ export async function restoreRedeemedCoins(input: {
       orderId,
       razorpayOrderId,
       originalLedgerId: coinRedemptionLedgerId(razorpayOrderId),
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      createdAt: FieldValue.serverTimestamp(),
     });
     return { restored: coins, balanceAfter: next, alreadyDone: false };
   });
@@ -402,7 +402,7 @@ export async function creditTicketLoyaltyCoins(input: {
       customerRef as any,
       {
         loyaltyPoints: next,
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
@@ -415,7 +415,7 @@ export async function creditTicketLoyaltyCoins(input: {
       ticketId: input.ticketId,
       actorUid: input.actorUid || null,
       actorName: input.actorName || null,
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      createdAt: FieldValue.serverTimestamp(),
     });
     return { credited: want, balanceAfter: next, alreadyDone: false };
   });

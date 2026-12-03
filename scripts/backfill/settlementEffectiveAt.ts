@@ -25,7 +25,7 @@
  *
  * Rollback: set BACKFILL_ROLLBACK=receipt.json with the same confirm/project.
  */
-import * as admin from "firebase-admin";
+import { FieldPath, FieldValue, getFirestore } from "firebase-admin/firestore";
 import * as fs from "fs";
 
 export const SETTLEMENT_FIELDS = [
@@ -120,7 +120,7 @@ export async function runBackfill(db: any, receiptPath?: string): Promise<Backfi
   const result: BackfillResult = { scanned: 0, written: 0, unresolved: 0, excluded: [], receipt: [] };
   let cursor: any = null;
   for (;;) {
-    let q: any = db.collection("orders").orderBy(admin.firestore.FieldPath.documentId()).limit(400);
+    let q: any = db.collection("orders").orderBy(FieldPath.documentId()).limit(400);
     if (cursor) q = q.startAfter(cursor);
     const snap = await q.get();
     const docs = snap?.docs ?? [];
@@ -149,7 +149,7 @@ export async function runBackfill(db: any, receiptPath?: string): Promise<Backfi
 
 /** Removes ONLY the settlement fields this backfill wrote, on those documents. */
 export async function rollbackBackfill(db: any, receipt: BackfillReceiptEntry[]): Promise<number> {
-  const del = admin.firestore.FieldValue.delete();
+  const del = FieldValue.delete();
   let reverted = 0;
   for (const entry of receipt) {
     const patch: Patch = {};
@@ -171,7 +171,7 @@ function assertStaging(): void {
 async function cli(): Promise<void> {
   assertStaging();
   const rollback = process.env.BACKFILL_ROLLBACK;
-  const db = admin.firestore();
+  const db = getFirestore();
   if (rollback) {
     const receipt = JSON.parse(fs.readFileSync(rollback, "utf8"));
     console.log(JSON.stringify({ reverted: await rollbackBackfill(db, receipt.receipt ?? receipt) }));

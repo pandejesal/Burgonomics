@@ -1,6 +1,6 @@
 import { db } from "./firebase";
 import { config } from "../config/env";
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 
 export interface DevErrorSnapshot {
   id?: string;
@@ -15,7 +15,7 @@ export interface DevErrorSnapshot {
   razorpayPaymentId?: string;
   porterOrderId?: string;
   petpoojaOrderId?: string;
-  createdAt: admin.firestore.FieldValue;
+  createdAt: FieldValue;
 }
 
 /**
@@ -121,7 +121,7 @@ export async function captureErrorSnapshot(
       : undefined,
     context: scrubbedContext,
     id: snapshotId,
-    createdAt: admin.firestore.FieldValue.serverTimestamp(),
+    createdAt: FieldValue.serverTimestamp(),
   };
 
   // Firestore rejects an explicitly-`undefined` field value, so every optional

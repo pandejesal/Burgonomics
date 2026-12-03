@@ -1,5 +1,5 @@
 import { onDocumentWritten } from "firebase-functions/v2/firestore";
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 import { captureErrorSnapshot } from "../../core/errors";
 import { staffCloseOverrideInForce } from "./storeStatus";
@@ -93,7 +93,7 @@ export function guardDirectoryStatusWrite(
       typeof prev.storeStatusReason === "string" ? prev.storeStatusReason : null,
     storeTurnOnAt: prev.storeTurnOnAt ?? null,
     directoryStatusGuard: STAFF_CLOSE_GUARD_MARKER,
-    storeStatusUpdatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    storeStatusUpdatedAt: FieldValue.serverTimestamp(),
   };
 }
 

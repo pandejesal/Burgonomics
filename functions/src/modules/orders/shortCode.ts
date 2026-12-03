@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 import { getAllInTx } from "../../core/utils/firestoreBatchReads";
 
@@ -119,7 +119,7 @@ export async function planShortCodeReservation(
           code,
           orderId,
           ...(branchId ? { branchId } : {}),
-          createdAt: admin.firestore.FieldValue.serverTimestamp(),
+          createdAt: FieldValue.serverTimestamp(),
         }),
     };
   }

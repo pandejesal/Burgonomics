@@ -1,4 +1,4 @@
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 import { serviceError } from "../../core/errors";
 import { assertOrderBranchAccess, type StaffCaller } from "../../core/middleware";
@@ -69,9 +69,9 @@ export async function disposeRefundRequest(params: DisposeRefundParams) {
         decision: "rejected",
         reason,
         decidedBy: decidedBy || "staff",
-        decidedAt: admin.firestore.FieldValue.serverTimestamp(),
+        decidedAt: FieldValue.serverTimestamp(),
       },
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
     });
     return { id: refundId, status: "REJECTED" as const };
   });

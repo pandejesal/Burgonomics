@@ -1,4 +1,4 @@
-import * as admin from "firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 import { COUPON_RESERVATION_TTL_MS } from "../payments/lifetimes";
 
@@ -522,7 +522,7 @@ export const COUPON_OBLIGATION_HOLD_MS = 7 * 24 * 60 * 60 * 1000;
 export const GATEWAY_RELEASE_SAFETY_MARGIN_MS = 60 * 60 * 1000;
 
 function deleteField(): any {
-  const fieldValue: any = (admin as any)?.firestore?.FieldValue;
+  const fieldValue: any = FieldValue;
   if (fieldValue && typeof fieldValue.delete === "function") return fieldValue.delete();
   return { __fieldDelete: true };
 }
@@ -849,7 +849,7 @@ export async function reserveCouponInTx(
         code,
         committed: stats.committed + 1,
         reservations: { [redemptionId]: deleteField() },
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
@@ -861,7 +861,7 @@ export async function reserveCouponInTx(
           customerId: reservation.customerId,
           committed: usage.committed + 1,
           reservations: { [redemptionId]: deleteField() },
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
@@ -873,7 +873,7 @@ export async function reserveCouponInTx(
         code,
         committed: stats.committed,
         reservations: { ...stats.reservations, [redemptionId]: { expiresAtMs, held: !!params.paymentIntentId } },
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
@@ -885,7 +885,7 @@ export async function reserveCouponInTx(
           customerId: reservation.customerId,
           committed: usage.committed,
           reservations: { ...usage.reservations, [redemptionId]: { expiresAtMs, held: !!params.paymentIntentId } },
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
@@ -1137,7 +1137,7 @@ export async function commitCouponRedemption(
         code: redemption.code,
         committed: stats.committed + 1,
         reservations: { [id]: deleteField() },
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
@@ -1149,7 +1149,7 @@ export async function commitCouponRedemption(
           customerId: redemption.customerId,
           committed: usage.committed + 1,
           reservations: { [id]: deleteField() },
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
@@ -1287,7 +1287,7 @@ export async function releaseCouponRedemption(params: {
           code: redemption.code,
           committed: wasCommitted ? Math.max(0, stats.committed - 1) : stats.committed,
           reservations: { [id]: deleteField() },
-          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
@@ -1299,7 +1299,7 @@ export async function releaseCouponRedemption(params: {
             customerId: redemption.customerId,
             committed: wasCommitted ? Math.max(0, usage.committed - 1) : usage.committed,
             reservations: { [id]: deleteField() },
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );

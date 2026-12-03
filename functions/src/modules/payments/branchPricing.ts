@@ -399,7 +399,7 @@ async function warnUnusablePackaging(input: ComputePackagingFeeInput): Promise<v
         packagingRaw: raw,
         packagingUnderstood: false,
         message,
-        createdAt: (await import("firebase-admin")).firestore.FieldValue.serverTimestamp(),
+        createdAt: (await import("firebase-admin/firestore")).FieldValue.serverTimestamp(),
         simulated: false,
         source: "computePackagingFee",
       });
