@@ -55,6 +55,37 @@ function refundRequestDocIdFor(
 }
 
 /**
+ * Settle the coupon slot of a capture whose money is already settled as a
+ * REFUND (or held for a human on a cancelled order). Never throws: the money
+ * decision is made by the time this runs, and a coupon bookkeeping fault must
+ * not turn a 200 into a provider retry (`flag-never-fail-payment`). The fault
+ * is raised as a high-severity snapshot instead of swallowed.
+ */
+async function settleCouponForTerminalCapture(
+  orderId: string,
+  orderData: Record<string, any> | null | undefined,
+  razorpayPaymentId: string
+): Promise<void> {
+  try {
+    const { settleCouponOnTerminalRefund } = await import("../coupons/couponAuthority");
+    const intentId =
+      typeof orderData?.couponIntentId === "string" ? orderData.couponIntentId : "";
+    // Total: an order with no coupon redemption settles as "none" without a
+    // write, so no extra guard read is needed here.
+    await settleCouponOnTerminalRefund(orderId, intentId || undefined);
+  } catch (err: any) {
+    await captureErrorSnapshot({
+      source: "payments",
+      severity: "high",
+      message: `Coupon settlement failed for terminal capture ${razorpayPaymentId} on order ${orderId} — usage may be unsettled (${err?.message || err})`,
+      orderId,
+      razorpayPaymentId,
+      errorStack: err?.stack,
+    }).catch(() => undefined);
+  }
+}
+
+/**
  * Resolves the orders bound to a captured Razorpay payment id across BOTH
  * storage shapes:
  *   • canonical nested `payment.razorpayPaymentId` — what every confirm writer
@@ -849,6 +880,14 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
             },
             { merge: true }
           );
+          // The sale will not happen and the money is (or is being) returned:
+          // the coupon slot must not stay `reserved` counting against the cap
+          // while a single-use coupon is neither consumed nor returned.
+          await settleCouponForTerminalCapture(
+            orderId,
+            orderData,
+            String(razorpayPaymentId || paymentEntity?.id || "unknown")
+          );
           res.status(200).json({ status: "captured_unfulfillable" });
           return;
         }
@@ -878,13 +917,25 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           res.status(500).json({ error: "Automatic refund failed — retry requested" });
           return;
         }
-        // COUPON COMMIT — only for a capture that will ACTUALLY be fulfilled.
+        // COUPON COMMIT — for a capture that will ACTUALLY be fulfilled, and for
+        // one this channel already treats as settled truth.
         // Committing before `guardCaptureFulfillment` burned the customer's
         // single-use coupon on a capture that was then auto-refunded (86'd item
         // / closed branch), and a 409 from the commit aborted the refund path
         // before the money could go back. A refunded or suppressed capture
-        // leaves the slot exactly as the release/expiry left it.
-        if (orderData?.couponIntentId && captureFulfillment.outcome === "fulfillable") {
+        // settles the slot through `settleCouponOnTerminalRefund` instead.
+        //
+        // `already_confirmed` MUST commit too (verify already accepts it): the
+        // first confirmation can write CONFIRMED and then die before its commit
+        // — every redelivery then answers `already_confirmed`, so gating the
+        // commit on `fulfillable` alone left the slot reserved FOREVER while the
+        // money had moved and the cap could oversell. `pending` stays deferred
+        // (503 above) and the compensation outcomes return above.
+        if (
+          orderData?.couponIntentId &&
+          (captureFulfillment.outcome === "fulfillable" ||
+            captureFulfillment.outcome === "already_confirmed")
+        ) {
           if (!captureGatewayOrderId) {
             throw new Error("Cannot resolve the gateway order of a discounted capture");
           }
@@ -1239,6 +1290,20 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
             },
             { merge: true }
           );
+          // TERMINAL REFUND: the order will never be cooked (CANCELLED) or was
+          // already refunded. Settle the coupon slot here — the capture path's
+          // commit above is skipped for every suppressed confirmation, and
+          // `releaseCouponRedemption` refuses a gateway-bound slot, so without
+          // this the slot stays `reserved` (counting against the cap) until the
+          // expiry worker, which never frees a slot the gateway may capture.
+          const freshStatus = String(freshOrder?.status?.code ?? "").toUpperCase();
+          if (freshStatus === "CANCELLED" || freshStatus === "REFUNDED") {
+            await settleCouponForTerminalCapture(
+              orderId,
+              freshOrder,
+              String(razorpayPaymentId || paymentEntity?.id || "unknown")
+            );
+          }
         }
         } // end Loop-4 bound-CONFIRM else (ghost/mismatch parked above)
       }

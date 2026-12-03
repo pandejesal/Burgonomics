@@ -1615,14 +1615,17 @@ describe("COUPON — commit only a capture that will be fulfilled", () => {
     const call = mockReqRes(payload, signWebhook(JSON.stringify(payload)));
     await handleRazorpayWebhook(call.req, call.res);
 
-    // Money returned, no KOT, and the single-use coupon is untouched: the
-    // customer can still use it on the order they actually receive.
+    // Money returned, no KOT, and the single-use coupon is RETURNED (released),
+    // not burned and not left `reserved`: the old assertion pinned the leak —
+    // the slot kept counting against the cap until the TTL even though no sale
+    // happened. The customer can still use the coupon on the order they receive.
     expect(call.out().statusCode).toBe(200);
     expect(anyRefundPost()).toBe(1);
     expect(control.refundPosts[0].paymentId).toBe(paymentId);
-    expect(docOf(`coupon_redemptions/${orderId}`).status).toBe("reserved");
+    expect(docOf(`coupon_redemptions/${orderId}`).status).toBe("released");
+    expect(docOf(`coupon_redemptions/${orderId}`).releaseReason).toBe("capture_refunded_terminal");
     expect(docOf(`coupon_stats/${CODE}`).committed).toBe(0);
-    expect(docOf(`coupon_obligations/${orderId}`).status).toBe("pending");
+    expect(docOf(`coupon_obligations/${orderId}`).status).toBe("released");
   });
 
   it("webhook: a fulfilled capture commits the coupon exactly once (redelivery included)", async () => {
@@ -1690,9 +1693,12 @@ describe("COUPON — commit only a capture that will be fulfilled", () => {
     expect(err.unexpectedSuccess).toBeUndefined();
     expect(err.code).toBe("ORDER_ITEM_UNAVAILABLE_REFUNDED");
     expect(anyRefundPost()).toBe(1);
-    expect(docOf(`coupon_redemptions/${orderId}`).status).toBe("reserved");
+    // Same settlement as the webhook channel: the refunded sale returns the
+    // coupon instead of leaving the slot `reserved` (counted against the cap).
+    expect(docOf(`coupon_redemptions/${orderId}`).status).toBe("released");
+    expect(docOf(`coupon_redemptions/${orderId}`).releaseReason).toBe("capture_refunded_terminal");
     expect(docOf(`coupon_stats/${CODE}`).committed).toBe(0);
-    expect(docOf(`coupon_obligations/${orderId}`).status).toBe("pending");
+    expect(docOf(`coupon_obligations/${orderId}`).status).toBe("released");
   });
 
   it("verify: a coupon integrity refusal cannot block the terminal-cancel refund", async () => {

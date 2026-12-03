@@ -58,6 +58,13 @@ export interface CancelRefundPlan {
   reason?: CancelRefundSkipReason;
   /** Remaining refundable amount in paise (never from a client total). */
   amountPaise?: number;
+  /**
+   * TRUE when a server-proven capture exists but its amount is unknown (the
+   * event carried none and nothing was stamped). The row must still be queued —
+   * money moved and ops has to see it — with `amountPaise: null`, so the amount
+   * is reconciled by a human instead of the capture staying invisible.
+   */
+  amountUnknown?: boolean;
   paymentId?: string;
   capturedPaise?: number;
   refundedPaise?: number;
@@ -207,23 +214,28 @@ export function planCancelRefundObligation(
   if (statusCodeOf(order) !== "CANCELLED") {
     return { eligible: false, reason: "not_cancelled" };
   }
+  // A server-proven capture is proof of MONEY, independent of whether its
+  // amount was readable. Only the payment id is mandatory; an unreadable
+  // amount becomes an explicit reconciliation case below instead of a silent
+  // `no_captured_amount` drop (finding: a late capture with no parseable amount
+  // was stamped on the order yet never queued for staff).
   const proof =
     captureProof &&
     typeof captureProof.paymentId === "string" &&
-    captureProof.paymentId.trim() !== "" &&
-    num(captureProof.capturedPaise) > 0
-      ? captureProof
+    captureProof.paymentId.trim() !== ""
+      ? { paymentId: captureProof.paymentId.trim(), capturedPaise: num(captureProof.capturedPaise) }
       : null;
   // Server-only marker; a client-written payment.method never authorizes this.
   if (order?.paymentChannel !== "razorpay" && !proof) {
     return { eligible: false, reason: "no_server_channel" };
   }
-  const paymentId = proof ? proof.paymentId.trim() : paymentIdOf(order);
+  const paymentId = proof ? proof.paymentId : paymentIdOf(order);
   if (!paymentId) {
     return { eligible: false, reason: "no_payment_id" };
   }
-  const capturedPaise = proof ? num(proof.capturedPaise) : capturedPaiseOf(order);
-  if (capturedPaise <= 0) {
+  const capturedPaise = proof ? proof.capturedPaise : capturedPaiseOf(order);
+  const amountUnknown = capturedPaise <= 0;
+  if (amountUnknown && !proof) {
     return { eligible: false, reason: "no_captured_amount" };
   }
   // Money may already be on the wire: never queue a second claim beside it.
@@ -236,6 +248,17 @@ export function planCancelRefundObligation(
   const declaredTop = String(order?.refundStatus ?? "").toUpperCase();
   if (declaredPayment === "REFUNDING" || declaredTop === "REFUNDING") {
     return { eligible: false, reason: "refund_in_progress" };
+  }
+  if (amountUnknown) {
+    // Every receipt comparison below is meaningless without an amount, so the
+    // row is queued with the amount explicitly unresolved.
+    return {
+      eligible: true,
+      amountUnknown: true,
+      paymentId,
+      capturedPaise: 0,
+      refundedPaise: refundedPaiseOf(order),
+    };
   }
   if (isFullIntentShape(order)) {
     return {
@@ -427,9 +450,11 @@ export async function ensureCancelledPaidRefundObligation(params: {
         }
 
         // Still owed, but the amount moved (partial refund landed elsewhere):
-        // re-cut OUR row to the remaining amount. One write, no new row.
-        const newAmount = plan.amountPaise as number;
-        if (num(existingRow.amountPaise) !== newAmount) {
+        // re-cut OUR row to the remaining amount. One write, no new row. An
+        // UNKNOWN amount is never "re-cut": there is nothing to compare against,
+        // and rewriting amountPaise to undefined would drop the field.
+        const newAmount = plan.amountPaise;
+        if (!plan.amountUnknown && typeof newAmount === "number" && num(existingRow.amountPaise) !== newAmount) {
           tx.set(
             refundRef,
             {
@@ -445,7 +470,9 @@ export async function ensureCancelledPaidRefundObligation(params: {
           created: false,
           reason: "already_queued" as CancelRefundSkipReason,
           pendingRefundId: refundDocId,
-          reviewAmountPaise: newAmount,
+          reviewAmountPaise: plan.amountUnknown
+            ? num(existingRow.amountPaise)
+            : (newAmount as number),
         };
       }
 
@@ -460,9 +487,12 @@ export async function ensureCancelledPaidRefundObligation(params: {
         paymentId: plan.paymentId,
         razorpayPaymentId: plan.paymentId,
         branchId: fresh.branchId ?? null,
-        amountPaise: plan.amountPaise,
-        capturedPaise: plan.capturedPaise,
+        amountPaise: plan.amountUnknown ? null : plan.amountPaise,
+        capturedPaise: plan.amountUnknown ? null : plan.capturedPaise,
         alreadyRefundedPaise: plan.refundedPaise,
+        // Explicit: the capture is proven but its amount is not, so staff must
+        // establish it before releasing money. Never inferred from a client total.
+        ...(plan.amountUnknown ? { amountUnknown: true } : {}),
         currency: "INR",
         reason: params.reason || "ORDER_CANCELLED_AFTER_PAYMENT",
         detail: "Order cancelled after a server-confirmed Razorpay capture — refund awaits staff approval.",
@@ -470,7 +500,7 @@ export async function ensureCancelledPaidRefundObligation(params: {
         source: "order_cancel",
         ownership: "machine",
         processedBy: null,
-        gatewayStatus: "awaiting_approval",
+        gatewayStatus: plan.amountUnknown ? "awaiting_amount_reconciliation" : "awaiting_approval",
         alertAttempts: 0,
         createdAt: admin.firestore.FieldValue.serverTimestamp(),
         updatedAt: admin.firestore.FieldValue.serverTimestamp(),
@@ -483,7 +513,8 @@ export async function ensureCancelledPaidRefundObligation(params: {
           refundObligation: {
             status: "QUEUED",
             refundId: refundDocId,
-            amountPaise: plan.amountPaise,
+            amountPaise: plan.amountUnknown ? null : plan.amountPaise,
+            ...(plan.amountUnknown ? { amountUnknown: true } : {}),
             updatedAt: admin.firestore.FieldValue.serverTimestamp(),
           },
         },
@@ -493,9 +524,9 @@ export async function ensureCancelledPaidRefundObligation(params: {
       return {
         created: true,
         refundId: refundDocId,
-        amountPaise: plan.amountPaise,
+        amountPaise: plan.amountUnknown ? undefined : plan.amountPaise,
         pendingRefundId: refundDocId,
-        reviewAmountPaise: plan.amountPaise,
+        reviewAmountPaise: plan.amountUnknown ? 0 : plan.amountPaise,
       };
     });
 

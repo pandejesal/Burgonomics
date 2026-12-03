@@ -1230,9 +1230,16 @@ export async function releaseExpiredGatewaySlot(params: {
   slotId: string;
   version: number;
   nowMs?: number;
+  /**
+   * Why the slot is being handed back. Defaults to the expiry worker's reason;
+   * the terminal-refund settlement passes its own so the row never claims the
+   * TTL proved the gateway non-capturable when a refund did.
+   */
+  releaseReason?: string;
 }): Promise<"released" | "noop" | "mismatch"> {
   const id = couponRedemptionId(params.orderId);
   const resolvedAtMs = params.nowMs ?? Date.now();
+  const releaseReason = params.releaseReason || "gateway_non_capturable_after_ttl";
   return db.runTransaction(async (tx: any) => {
     const [refSnap, bindingSnap, obligationSnap] = await Promise.all([
       tx.get(db.collection(COUPON_REDEMPTIONS).doc(id)),
@@ -1258,7 +1265,7 @@ export async function releaseExpiredGatewaySlot(params: {
 
     tx.set(db.collection(COUPON_REDEMPTIONS).doc(id), {
       status: "released", releasedAtMs: resolvedAtMs,
-      releaseReason: "gateway_non_capturable_after_ttl", version: params.version + 1,
+      releaseReason, version: params.version + 1,
     }, { merge: true });
     // The BINDING moves in LOCKSTEP with the redemption. `commitCouponRedemption`
     // refuses a capture whose binding generation differs from the redemption's,
@@ -1270,7 +1277,7 @@ export async function releaseExpiredGatewaySlot(params: {
       version: params.version + 1, releasedAtMs: resolvedAtMs,
     }, { merge: true });
     tx.set(db.collection(COUPON_OBLIGATIONS).doc(id), {
-      status: "released", resolvedAtMs, reason: "gateway_non_capturable_after_ttl",
+      status: "released", resolvedAtMs, reason: releaseReason,
     }, { merge: true });
     tx.set(statsRef, { code: redemption.code, committed: stats.committed, reservations: { [id]: deleteField() } }, { merge: true });
     if (usageRef && usage) tx.set(usageRef, { code: redemption.code, customerId: redemption.customerId, committed: usage.committed, reservations: { [id]: deleteField() } }, { merge: true });
@@ -1358,7 +1365,14 @@ export async function assertCouponReservationLive(
 export async function reconcileCouponOnCapture(
   orderId: string,
   paymentIntentId: string,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  /**
+   * The captured gateway order, when the slot is gateway-bound. A bound slot
+   * may ONLY be committed with the matching binding (the commit refuses a
+   * generation/binding mismatch), so a caller settling a real capture must
+   * pass it — without this the bound slot could never be settled at all.
+   */
+  capturedGateway?: string | null
 ): Promise<"committed" | "noop" | "flagged" | "none"> {
   const id = couponRedemptionId(orderId);
   if (!id) return "none";
@@ -1367,6 +1381,9 @@ export async function reconcileCouponOnCapture(
     console.error(
       `[Coupons] capture for ${orderId} names intent ${paymentIntentId} but the slot is bound to ${redemption.paymentIntentId} — refusing to commit`
     );
+    await recordCouponConflict(id, redemption, "capture_intent_mismatch", {
+      namedPaymentIntentId: paymentIntentId,
+    });
     return "flagged";
   }
   if (!redemption) {
@@ -1375,6 +1392,7 @@ export async function reconcileCouponOnCapture(
       console.error(
         `[Coupons] capture for ${orderId} has a coupon obligation but no redemption — usage cannot be proven; flag for reconciliation`
       );
+      await recordCouponConflict(id, null, "capture_without_redemption", {});
       return "flagged";
     }
     return "none";
@@ -1383,6 +1401,9 @@ export async function reconcileCouponOnCapture(
     console.error(
       `[Coupons] capture for ${orderId} used a coupon whose slot was released — possible double sale; flag for reconciliation`
     );
+    // The slot was returned, so a capture cannot consume it. The conflict row is
+    // the human's surface: without it the contradiction existed only in logs.
+    await recordCouponConflict(id, redemption, "capture_after_release", {});
     return "flagged";
   }
   if (redemption.status === "committed") return "noop";
@@ -1390,6 +1411,172 @@ export async function reconcileCouponOnCapture(
   // caller (verify, webhook, worker, this reconciler) gets the same answer and
   // the same `coupon_conflicts` evidence. A capture must never resurrect usage
   // that the obligation worker already released or that expired and was re-sold.
-  const outcome = await commitCouponRedemption(orderId, undefined, nowMs);
+  const outcome = await commitCouponRedemption(orderId, capturedGateway || undefined, nowMs);
   return outcome === "committed" ? "committed" : "flagged";
+}
+
+/**
+ * Durable, merge-only contradiction row. `flagCommitConflict` writes this
+ * inside the commit transaction (so the refusal and its evidence commit
+ * together); this is the out-of-transaction equivalent for the paths that
+ * refuse BEFORE a commit is attempted. Never throws: the caller's money
+ * decision must not fail because its audit row could not be written.
+ */
+async function recordCouponConflict(
+  id: string,
+  redemption: CouponReservation | null,
+  reason: string,
+  extra: Record<string, any>,
+  /**
+   * The obligation status this contradiction leaves behind. Defaults to
+   * `flagged` (usage was NOT counted). A committed-on-refunded capture passes
+   * `settled`: the usage IS counted, and re-labelling it `flagged` here would
+   * erase the settlement the commit just wrote.
+   */
+  obligationStatus: "flagged" | "settled" = "flagged"
+): Promise<void> {
+  try {
+    await db
+      .collection(COUPON_CONFLICTS)
+      .doc(id)
+      .set(
+        {
+          code: redemption?.code ?? null,
+          orderId: redemption?.orderId ?? id,
+          customerId: redemption?.customerId ?? null,
+          paymentIntentId: redemption?.paymentIntentId ?? null,
+          gatewayOrderId: redemption?.gatewayOrderId ?? null,
+          reason,
+          state: "review",
+          detectedAtMs: Date.now(),
+          ...extra,
+        },
+        { merge: true }
+      );
+    await db
+      .collection(COUPON_OBLIGATIONS)
+      .doc(id)
+      .set({ reason, resolvedAtMs: Date.now(), ...(obligationStatus === "flagged" ? { status: "flagged" } : {}) }, {
+        merge: true,
+      });
+  } catch (err: any) {
+    console.warn(`[Coupons] conflict row write failed for ${id}:`, err?.message || err);
+  }
+}
+
+/**
+ * Settle the coupon slot of a capture that is REAL but will not be fulfilled
+ * (a late capture on a cancelled order, or one auto-refunded because the cart
+ * became unsellable).
+ *
+ * Before this, every terminal-refund lane returned without touching the slot:
+ * `releaseCouponRedemption` refuses a gateway-bound slot (the gateway order is
+ * still payable), and the expiry worker only acts after the TTL — so the slot
+ * counted against the cap indefinitely and a single-use coupon was neither
+ * consumed nor returned. Money moved, usage was never settled.
+ *
+ * ONE RULE for the money that did move: the sale will not happen, so the slot
+ * is RETURNED (the customer keeps the coupon for the order they do receive)
+ * through the version-fenced release, which is the only path that can free a
+ * gateway-bound slot atomically:
+ *  - still `reserved` and unbound       → `releaseCouponRedemption`;
+ *  - still `reserved` and gateway-bound → `releaseExpiredGatewaySlot` with the
+ *    slot's own generation (the capture is terminal — refunded — so the gateway
+ *    order can no longer be paid);
+ *  - the release is refused on a MOVED generation → commit-or-flag through
+ *    `reconcileCouponOnCapture`, the conservative answer when the slot can no
+ *    longer be proven ours to return. A committed slot on refunded money is
+ *    recorded in `coupon_conflicts` for a human.
+ *  - already `committed` / `released`  → nothing to settle.
+ *
+ * Never leaves a bound slot `reserved` with no resolution: every branch either
+ * releases it or leaves a conflict/obligation row behind.
+ */
+export async function settleCouponOnTerminalRefund(
+  orderId: string,
+  paymentIntentId?: string | null,
+  nowMs: number = Date.now()
+): Promise<"committed" | "released" | "noop" | "flagged" | "none"> {
+  const id = couponRedemptionId(orderId);
+  if (!id) return "none";
+  let redemption: CouponReservation | null;
+  try {
+    redemption = await readCouponRedemption(orderId);
+  } catch (err: any) {
+    console.warn(`[Coupons] terminal-refund coupon read failed for ${orderId}:`, err?.message || err);
+    return "flagged";
+  }
+  if (!redemption) return "none";
+  if (redemption.status === "committed") return "noop";
+  if (redemption.status === "released") return "released";
+
+  if (!redemption.gatewayOrderId) {
+    // Nothing can capture this slot any more (no gateway order was minted), so
+    // the slot is safe to return even though the cancel's own release was
+    // refused by an older fence.
+    const released = await releaseCouponRedemption({
+      orderId,
+      reason: "capture_refunded_terminal",
+    });
+    if (released.released) return "released";
+    if (released.failed) return "flagged";
+    return "noop";
+  }
+
+  // Gateway-bound: release through the version fence, which bumps the
+  // redemption AND the binding in one transaction so a stale capture cannot
+  // settle against the generation that no longer exists.
+  const boundReleased = await releaseExpiredGatewaySlot({
+    orderId,
+    gatewayOrderId: redemption.gatewayOrderId,
+    slotId: id,
+    version: Number(redemption.version) || 0,
+    nowMs,
+    releaseReason: "capture_refunded_terminal",
+  }).catch((err: any) => {
+    console.warn(
+      `[Coupons] terminal-refund release failed for ${orderId}:`,
+      err?.message || err
+    );
+    return "mismatch" as const;
+  });
+  if (boundReleased === "released") return "released";
+
+  // The generation moved (or the binding is gone): returning the slot is no
+  // longer provably safe, so the conservative settlement is commit-or-flag.
+  const intent =
+    (typeof paymentIntentId === "string" && paymentIntentId.trim()) ||
+    redemption.paymentIntentId ||
+    orderId;
+  let outcome: "committed" | "noop" | "flagged" | "none";
+  try {
+    outcome = await reconcileCouponOnCapture(
+      orderId,
+      intent,
+      nowMs,
+      redemption.gatewayOrderId
+    );
+  } catch (err: any) {
+    // A binding/generation mismatch is a contradiction, not a transient fault:
+    // record it and never leave the slot silently reserved.
+    console.error(
+      `[Coupons] terminal-refund settlement for ${orderId} was refused:`,
+      err?.message || err
+    );
+    await recordCouponConflict(id, redemption, "coupon_settlement_binding_mismatch", {
+      detail: String(err?.message || err).slice(0, 200),
+    });
+    return "flagged";
+  }
+  if (outcome === "committed") {
+    await recordCouponConflict(
+      id,
+      redemption,
+      "coupon_committed_on_refunded_capture",
+      { settledAtMs: nowMs },
+      "settled"
+    );
+    return "committed";
+  }
+  return outcome === "none" ? "none" : outcome === "noop" ? "noop" : "flagged";
 }

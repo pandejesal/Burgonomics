@@ -30,6 +30,7 @@ import {
   commitCouponRedemption,
   isCouponRefusal,
   reserveCouponInTx,
+  settleCouponOnTerminalRefund,
 } from "../coupons/couponAuthority";
 import {
   guardCaptureFulfillment,
@@ -839,6 +840,36 @@ async function refuseAmbiguousMint(args: {
  * so the client verify channel and the `payment.captured` webhook run the SAME
  * first-capture decision. See `guardCaptureFulfillment`.
  */
+
+/**
+ * Settle the coupon slot of a capture whose sale will not happen (refund issued,
+ * refund resumed, refund already done, or money held for a cancelled order).
+ *
+ * Total by design: the money decision is already made when this runs, so a
+ * coupon bookkeeping fault must never turn a 409/200 into a provider retry or
+ * hide the refund behind an exception. A fault is raised as a high-severity
+ * snapshot instead of being swallowed (`flag-never-fail-payment`).
+ */
+async function settleTerminalCaptureCoupon(
+  orderId: string,
+  orderData: Record<string, any> | null | undefined
+): Promise<void> {
+  try {
+    const intentId =
+      typeof orderData?.couponIntentId === "string" ? orderData.couponIntentId : undefined;
+    // `settleCouponOnTerminalRefund` is a no-op ("none") when the order has no
+    // redemption, so no extra guard read is needed here.
+    await settleCouponOnTerminalRefund(orderId, intentId);
+  } catch (err: any) {
+    await captureErrorSnapshot({
+      source: "payments",
+      severity: "high",
+      message: `Coupon settlement failed for a terminal capture on order ${orderId} — coupon usage may be unsettled (${err?.message || err})`,
+      orderId,
+      errorStack: err?.stack,
+    }).catch(() => undefined);
+  }
+}
 
 /**
  * P1-I — is the cart still sellable RIGHT NOW?
@@ -2010,6 +2041,12 @@ export async function verifyPayment(
     // CANCELLED and is never resurrected. Anything else is parked for a human.
     let lateCaptureRefunded = false;
     let lateCaptureRefundId: string | null = null;
+    // The SPECIFIC reason the shared late-capture path wrote (e.g.
+    // `late_capture_kitchen_ticket_accepted`). The park write below merges onto
+    // the SAME document the helper just wrote, so re-labelling it with the
+    // generic `capture_on_cancelled_order` erased the only explanation ops had
+    // (R29 used to pin that loss).
+    let lateCaptureParkReason: string | null = null;
     if (statusBeforeSplit === "CANCELLED") {
       const { refundLateCaptureOnCancelledOrder } = await import("./lateCaptureRefund");
       const outcome = await refundLateCaptureOnCancelledOrder({
@@ -2022,6 +2059,7 @@ export async function verifyPayment(
       });
       lateCaptureRefunded = outcome.refunded === true;
       lateCaptureRefundId = outcome.refunded ? outcome.refundId : null;
+      lateCaptureParkReason = outcome.parkReason ?? null;
     }
     await captureErrorSnapshot({
       source: "payments",
@@ -2046,16 +2084,26 @@ export async function verifyPayment(
         // A capture the shared path already returned must NOT be re-labelled
         // `needs_review`: ops would chase money that is back with the customer.
         status: lateCaptureRefunded ? "auto_refunded" : "needs_review",
-        reason: lateCaptureRefunded
-          ? "capture_after_cancellation_refunded"
-          : statusBeforeSplit === "REFUNDED"
+        // PROPAGATE the helper's reason. Its park and this one share one doc,
+        // so a generic label here would overwrite the guard-specific
+        // `late_capture_*` / `capture_after_*_refunded` the helper wrote.
+        reason:
+          lateCaptureParkReason ||
+          (statusBeforeSplit === "REFUNDED"
             ? "capture_on_refunded_order"
-            : "capture_on_cancelled_order",
+            : "capture_on_cancelled_order"),
         ...(lateCaptureRefunded ? { autoRefundId: lateCaptureRefundId } : {}),
         orderStatus: statusBeforeSplit,
       },
       { merge: true }
     );
+    // TERMINAL REFUND on this channel too: a cancelled order's late capture
+    // (refunded, or held for staff) and an already-REFUNDED order's capture both
+    // end the sale, so the coupon slot is settled explicitly. Leaving it
+    // `reserved` counted it against the cap while the coupon was neither
+    // consumed nor returned — and `releaseCouponRedemption` cannot free a
+    // gateway-bound slot.
+    await settleTerminalCaptureCoupon(orderId, orderData);
     const terminalErr: any = new Error(
       `Order ${orderId} is ${statusBeforeSplit.toLowerCase()} - payment captured and parked for reconciliation`
     );
@@ -2150,6 +2198,10 @@ export async function verifyPayment(
     throw pendingErr;
   }
   if (fulfillment.outcome === "already_compensated") {
+    // The capture was compensated (or is being compensated): money is going
+    // back, so the discounted slot must be settled — never left `reserved`
+    // behind a sale that will not happen.
+    await settleTerminalCaptureCoupon(orderId, orderData);
     const compensatedErr: any = new Error(
       "This payment was already refunded because an item became unavailable — nothing more was charged. Contact support if you need help."
     );
@@ -2158,6 +2210,7 @@ export async function verifyPayment(
     throw compensatedErr;
   }
   if (fulfillment.outcome === "refunded") {
+    await settleTerminalCaptureCoupon(orderId, orderData);
     const refundedErr: any = new Error(
       "An item in your order is no longer available, so your payment has been refunded in full. Nothing was charged."
     );

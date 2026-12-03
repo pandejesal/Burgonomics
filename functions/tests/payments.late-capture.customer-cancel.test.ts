@@ -450,6 +450,87 @@ describe("a capture after a CUSTOMER cancel is refunded, not kept", () => {
     }
   });
 
+  it("queues a review row even when the capture amount is unreadable", async () => {
+    // FINDING (LOW): the obligation helper used to be called only when
+    // `capturedPaise > 0`. A capture whose event carried no amount (order.paid,
+    // unparseable payload) was STAMPED on the order but never appeared in the
+    // Refunds console — money invisibly held. The row says the amount is
+    // unresolved instead of inventing one, and a replay cannot mint a second.
+    savedDocs["orders/ord_staff_null"] = CANCELLED("ord_staff_null", {
+      cancellationReason: "Customer asked to cancel",
+      cancelledFromStatus: "CONFIRMED",
+      petpoojaCancelRequestedBy: "staff@burgonomics.in",
+    });
+    try {
+      const first = await refundLateCaptureOnCancelledOrder({
+        orderId: "ord_staff_null",
+        razorpayPaymentId: "pay_staff_null",
+        razorpayOrderId: "rzp_staff_null",
+        capturedAmountPaise: null,
+        source: "webhook_capture_after_cancellation",
+      });
+
+      expect(first).toMatchObject({
+        refunded: false,
+        reason: "not_an_expiry_cancellation",
+        parkReason: "late_capture_refund_not_authorized",
+      });
+      expect(control.refundPosts).toHaveLength(0);
+
+      // Stamped, and the absence of an amount is explicit (never a zero).
+      const order = savedDocs["orders/ord_staff_null"];
+      expect(order.payment.razorpayPaymentId).toBe("pay_staff_null");
+      expect(order.paymentLateCapture).toMatchObject({
+        razorpayPaymentId: "pay_staff_null",
+        capturedAmountPaise: null,
+      });
+
+      const rowPath = "refunds/refund_cancel_ord_staff_null";
+      expect(savedDocs[rowPath]).toMatchObject({
+        orderId: "ord_staff_null",
+        paymentId: "pay_staff_null",
+        status: "PENDING",
+        ownership: "machine",
+        amountPaise: null,
+        amountUnknown: true,
+        gatewayStatus: "awaiting_amount_reconciliation",
+      });
+      expect(
+        Object.keys(savedDocs).filter((k) => k.startsWith("refunds/refund_cancel_"))
+      ).toHaveLength(1);
+
+      // Replay the capture path...
+      const second = await refundLateCaptureOnCancelledOrder({
+        orderId: "ord_staff_null",
+        razorpayPaymentId: "pay_staff_null",
+        razorpayOrderId: "rzp_staff_null",
+        capturedAmountPaise: null,
+        source: "webhook_capture_after_cancellation",
+      });
+      expect(second).toMatchObject({ refunded: false, reason: "not_an_expiry_cancellation" });
+      // ...and fire the cancelled-order trigger (same helper, no capture proof).
+      const { ensureCancelledPaidRefundObligation } = await import(
+        "../src/modules/orders/cancelRefundObligation"
+      );
+      await ensureCancelledPaidRefundObligation({
+        orderId: "ord_staff_null",
+        after: savedDocs["orders/ord_staff_null"],
+      });
+
+      const rows = Object.keys(savedDocs).filter((k) => k.startsWith("refunds/refund_cancel_"));
+      expect(rows, "a replay or the trigger must never mint a second review row").toEqual([rowPath]);
+      // The single row is still the amount-unresolved one (not withdrawn or
+      // re-cut by a later pass that no longer carries the capture proof).
+      expect(savedDocs[rowPath]).toMatchObject({
+        status: "PENDING",
+        amountPaise: null,
+        amountUnknown: true,
+      });
+    } finally {
+      restore();
+    }
+  });
+
   it("keeps the EXPIRY path unchanged", async () => {
     savedDocs["orders/ord_expiry"] = CANCELLED("ord_expiry", {
       cancellationReason: "payment_not_completed",
