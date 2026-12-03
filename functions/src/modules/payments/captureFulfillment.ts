@@ -117,14 +117,34 @@ export const CAPTURE_RECOVERY_AFTER_MS = 10 * 60_000;
  */
 export const CAPTURE_REFUND_RETRY_BACKOFF_MS = 0;
 
-function statusCodeOf(order: any): string {
+/**
+ * The order's lifecycle code, upper-cased, read from BOTH storage shapes —
+ * a bare code string (`status: "CANCELLED"`) and the canonical object
+ * (`status: { code: "CANCELLED" }`). Both shapes exist in this datastore, and a
+ * reader that only looks at `status.code` treats a string-typed document as
+ * "no status", silently skipping the terminal branch it was written for.
+ */
+export function orderStatusCode(order: any): string {
   const raw = typeof order?.status === "string" ? order.status : order?.status?.code;
   return String(raw || "").toUpperCase();
 }
 
+/**
+ * Lifecycle codes that mean the sale will never be cooked or delivered.
+ *
+ * Deliberately code-based rather than `status.terminal`: DELIVERED / COMPLETED
+ * are terminal too, and THEIR coupon was earned — a commit there is correct.
+ */
+export const TERMINAL_ORDER_CODES: ReadonlySet<string> = new Set(["CANCELLED", "REFUNDED"]);
+
+/** True when the order's LIFECYCLE ended without a sale (cancelled/refunded). */
+export function isTerminalOrderStatus(order: any): boolean {
+  return TERMINAL_ORDER_CODES.has(orderStatusCode(order));
+}
+
 /** Has this order already been confirmed (or moved past confirming)? */
 export function isOrderConfirmedOrLater(order: any): boolean {
-  const code = statusCodeOf(order);
+  const code = orderStatusCode(order);
   return (
     order?.paymentStatus === "completed" ||
     CONFIRMED_OR_LATER.has(code) ||
@@ -143,7 +163,7 @@ export function isOrderConfirmedOrLater(order: any): boolean {
  * Every path that must still SEE a compensation state has to use this one.
  */
 export function isOrderLifecycleConfirmedOrLater(order: any): boolean {
-  const code = statusCodeOf(order);
+  const code = orderStatusCode(order);
   return (
     CONFIRMED_OR_LATER.has(code) ||
     order?.status?.terminal === true ||

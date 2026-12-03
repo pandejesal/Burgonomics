@@ -3,9 +3,12 @@ import {
   COUPON_OBLIGATION_HOLD_MS,
   COUPON_OBLIGATIONS,
   GATEWAY_RELEASE_SAFETY_MARGIN_MS,
-  commitCouponRedemption,
+  commitCouponForFulfilledCapture,
+  flagCouponConflict,
+  noteCouponConflict,
   releaseCouponRedemption,
   releaseExpiredGatewaySlot,
+  settleCouponObligation,
 } from "./couponAuthority";
 
 export type GatewayCheck =
@@ -56,8 +59,15 @@ export async function verifyGatewayNonCapturable(
  * The SLOT itself is counted only while its intent is payable (its own
  * `expiresAtMs`, see `liveUsage`); this worker's hold window is how long the
  * OBLIGATION is retried and before the gateway is asked whether a release is
- * safe. If a capture lands after the slot expired, `commitCouponRedemption`
- * refuses and flags it instead of double-counting the freed slot.
+ * safe. If a capture lands after the slot expired, the commit refuses and flags
+ * it instead of double-counting the freed slot.
+ *
+ * EVERY non-settling exit leaves durable evidence. A CONTRADICTION (two durable
+ * records disagree, or a release fence moved) is TERMINAL: the obligation is
+ * flagged and a `coupon_conflicts` row names the reason, so the same impossible
+ * row is not re-queued on every sweep. INCOMPLETE evidence (a provider outage, an
+ * unreadable answer) leaves the row retryable but still writes its conflict row,
+ * so a fault that never clears is visible instead of silent.
  */
 export interface DrainResult {
   committed: number;
@@ -98,12 +108,46 @@ export async function drainCouponObligations(limit = 50, deps: WorkerDeps = {}):
   for (const doc of docs) {
     const obligation = doc.data() as any;
     if (!obligation?.orderId) continue;
+
+    // The obligation document the human must see if this row cannot be settled.
+    // It is the scanned id, NOT a re-derivation: a flagged obligation that lands
+    // on a different document would stay `pending` in this lane for ever.
+    const obligationId: string = typeof doc.id === "string" && doc.id ? doc.id : "";
+
+    /**
+     * TERMINAL: the evidence is a CONTRADICTION that no later sweep can resolve
+     * (two durable records disagree, or a generation fence moved). The row leaves
+     * this lane and a human owns it. This is what stops the same contradiction
+     * being retried on every tick with only an in-memory counter to show for it.
+     */
+    const flag = (reason: string, extra: Record<string, any> = {}) =>
+      flagCouponConflict(
+        obligation.orderId,
+        reason,
+        { ...extra, obligationId },
+        obligationId || undefined
+      );
+
+    /**
+     * RETRYABLE: the evidence is merely INCOMPLETE (provider outage, unreadable
+     * answer) so a later sweep can still settle the row. The obligation stays
+     * `pending`; the conflict row exists purely so the fault is visible.
+     */
+    const note = (reason: string, extra: Record<string, any> = {}) =>
+      noteCouponConflict(
+        obligation.orderId,
+        reason,
+        { ...extra, obligationId },
+        obligationId || undefined
+      );
+
     let order: any = null;
     try {
       const orderSnap = await db.collection("orders").doc(obligation.orderId).get();
       order = orderSnap?.exists ? orderSnap.data() : null;
     } catch {
-      // Unreadable order: never guess — leave the obligation pending.
+      // Unreadable order: never guess — leave the obligation pending so the next
+      // sweep retries. A datastore outage is not evidence of anything.
       result.flagged += 1;
       continue;
     }
@@ -111,10 +155,36 @@ export async function drainCouponObligations(limit = 50, deps: WorkerDeps = {}):
     try {
       if (isCaptured(order)) {
         const gateway = order?.payment?.razorpayOrderId ?? order?.['payment.razorpayOrderId'];
-        if (obligation.gatewayOrderId && (order.paymentChannel !== 'razorpay' || obligation.gatewayOrderId !== gateway)) {result.flagged++;continue;}
-        const outcome = await commitCouponRedemption(obligation.orderId,gateway);
-        if (outcome === "committed") result.committed += 1;
-        else result.flagged += 1;
+        if (obligation.gatewayOrderId && (order.paymentChannel !== 'razorpay' || obligation.gatewayOrderId !== gateway)) {
+          await flag("obligation_gateway_drift", {
+            obligationGatewayOrderId: obligation.gatewayOrderId,
+            orderGatewayOrderId: typeof gateway === "string" ? gateway : null,
+            orderPaymentChannel: order?.paymentChannel ?? null,
+          });
+          result.flagged += 1;
+          continue;
+        }
+        // The TOTAL commit wrapper: a refusal it converts (binding/generation
+        // mismatch, missing slot) already wrote durable evidence and left the
+        // obligation terminal, so this lane cannot spin on it.
+        const outcome = await commitCouponForFulfilledCapture(obligation.orderId, gateway);
+        if (outcome === "committed") {
+          result.committed += 1;
+        } else if (outcome === "noop") {
+          // The slot IS committed; only the obligation record lagged. Close it
+          // rather than retrying a harmless no-op for ever.
+          await settleCouponObligation(obligation.orderId, nowMs);
+          result.committed += 1;
+        } else if (outcome === "none") {
+          // Captured money with no redemption to consume: the usage already
+          // cannot be counted, and re-queueing it changes nothing.
+          await flag("obligation_without_redemption", {});
+          result.flagged += 1;
+        } else {
+          // `flagged` — the commit itself recorded the contradiction and set the
+          // obligation terminal (commit-after-expiry / cap / terminal refund).
+          result.flagged += 1;
+        }
         continue;
       }
       const expired =
@@ -124,15 +194,42 @@ export async function drainCouponObligations(limit = 50, deps: WorkerDeps = {}):
         // r5: a gateway-bound slot is NEVER released on a local TTL guess.
         // Verify with the provider (mocked in tests) that no capture or
         // authorisation can still land, then release fenced and atomic.
-        if (!deps.gatewayVerifier) { result.flagged += 1; continue; }
-        let check: GatewayCheck;
-        try {
-          check = await deps.gatewayVerifier(obligation.gatewayOrderId);
-        } catch {
+        if (!deps.gatewayVerifier) {
+          // Without a verifier this wiring can never produce the proof the
+          // release needs, so re-queueing it is a silent infinite retry.
+          await flag("obligation_verifier_missing", {});
           result.flagged += 1;
           continue;
         }
-        if (check.state !== "non_capturable" || check.gatewayOrderId !== obligation.gatewayOrderId) {
+        let check: GatewayCheck;
+        try {
+          check = await deps.gatewayVerifier(obligation.gatewayOrderId);
+        } catch (err: any) {
+          // TRANSIENT (provider or transport): a later tick can still release, so
+          // the hold stays — but never silently.
+          await note("obligation_verifier_error", {
+            detail: String(err?.message || err).slice(0, 200),
+          });
+          result.flagged += 1;
+          continue;
+        }
+        if (check.gatewayOrderId !== obligation.gatewayOrderId) {
+          // The answer describes a DIFFERENT gateway order: it proves nothing
+          // about this slot, and no retry can fix a mis-wired verifier.
+          await flag("obligation_verifier_gateway_mismatch", {
+            checkedGatewayOrderId: check.gatewayOrderId ?? null,
+          });
+          result.flagged += 1;
+          continue;
+        }
+        if (check.state === "capturable") {
+          // A capture may still land: the HOLD is correct, not a contradiction.
+          result.flagged += 1;
+          continue;
+        }
+        if (check.state !== "non_capturable") {
+          // `uncertain`: incomplete evidence, retry next tick (visible).
+          await note("obligation_gateway_uncertain", { detail: check.reason ?? null });
           result.flagged += 1;
           continue;
         }
@@ -143,8 +240,17 @@ export async function drainCouponObligations(limit = 50, deps: WorkerDeps = {}):
           version: obligation.version,
           nowMs,
         });
-        if (outcome === "released") result.released += 1;
-        else result.flagged += 1;
+        if (outcome === "released") {
+          result.released += 1;
+        } else {
+          // The fence moved (or the binding is gone): retrying the SAME
+          // obligation generation can never release it. Contradiction, not retry.
+          await flag("obligation_release_mismatch", {
+            slotId: obligation.slotId ?? doc.id,
+            version: obligation.version ?? null,
+          });
+          result.flagged += 1;
+        }
         continue;
       }
       if (isTerminalWithoutSale(order) || expired) {

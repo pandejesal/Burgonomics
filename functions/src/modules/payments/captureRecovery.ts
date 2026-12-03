@@ -10,6 +10,7 @@ import {
   guardCaptureFulfillment,
   isCompensationState,
   isOrderLifecycleConfirmedOrLater,
+  isTerminalOrderStatus,
   type CaptureFulfillmentState,
 } from "./captureFulfillment";
 
@@ -199,6 +200,123 @@ function capturedPaiseOf(order: any): number | undefined {
   const dotted = Number(order?.["payment.capturedAmountPaise"]);
   if (Number.isFinite(dotted) && dotted > 0) return dotted;
   return undefined;
+}
+
+/**
+ * The payment-intent id the order was priced with. `couponIntentId` (written at
+ * intent time) is the ONLY trusted binding here — a client-written field is
+ * never used to settle coupon usage.
+ */
+function couponIntentOf(order: any): string | undefined {
+  return typeof order?.couponIntentId === "string" && order.couponIntentId
+    ? order.couponIntentId
+    : undefined;
+}
+
+/**
+ * Commit the coupon slot of a recovery lane's FULFILLED capture.
+ *
+ * A confirmation can write CONFIRMED and die before its coupon commit; every
+ * later capture then answers `already_confirmed` and the sweep retires the row,
+ * so this is the last automatic chance to close the obligation. Total by
+ * construction: the money decision is already made, and a coupon contradiction
+ * becomes a `coupon_conflicts` row, never a failed sweep.
+ */
+async function commitRecoveredCaptureCoupon(
+  orderId: string,
+  paymentId: string,
+  order: any
+): Promise<void> {
+  try {
+    const { commitCouponForFulfilledCapture } = await import("../coupons/couponAuthority");
+    const gateway =
+      typeof order?.payment?.razorpayOrderId === "string" && order.payment.razorpayOrderId
+        ? order.payment.razorpayOrderId
+        : typeof order?.["payment.razorpayOrderId"] === "string" && order["payment.razorpayOrderId"]
+          ? order["payment.razorpayOrderId"]
+          : undefined;
+    const outcome = await commitCouponForFulfilledCapture(orderId, gateway);
+    if (outcome === "flagged") {
+      await captureErrorSnapshot({
+        source: "payments",
+        severity: "high",
+        message: `Recovered capture for order ${orderId} could not commit its coupon — flagged in coupon_conflicts for reconciliation`,
+        orderId,
+        razorpayPaymentId: paymentId,
+      }).catch(() => undefined);
+    }
+  } catch (err: any) {
+    await captureErrorSnapshot({
+      source: "payments",
+      severity: "high",
+      message: `Coupon commit failed for recovered capture on order ${orderId} — usage may be unsettled (${err?.message || err})`,
+      orderId,
+      razorpayPaymentId: paymentId,
+      errorStack: err?.stack,
+    }).catch(() => undefined);
+  }
+}
+
+/**
+ * Settle the coupon slot of a compensation this sweep just COMPLETED.
+ *
+ * Nothing else in this lane touches the slot: `releaseCouponRedemption` refuses a
+ * gateway-bound slot, the expiry worker only acts after the TTL, and the
+ * obligation drainer skips an order that never got `paymentChannel` /
+ * `razorpayOrderId` stamped. So a refunded capture used to leave its redemption
+ * `reserved` for ever — and the TTL eventually freed the last slot for a second
+ * order while the customer's coupon was neither consumed nor returned.
+ *
+ * Total by construction: the money decision is already made, so a coupon fault
+ * can neither fail the sweep nor hide the refund.
+ */
+async function settleRecoveredCaptureCoupon(
+  orderId: string,
+  paymentId: string,
+  order: any
+): Promise<void> {
+  try {
+    const { settleCouponOnTerminalRefund } = await import("../coupons/couponAuthority");
+    await settleCouponOnTerminalRefund(orderId, couponIntentOf(order));
+  } catch (err: any) {
+    await captureErrorSnapshot({
+      source: "payments",
+      severity: "high",
+      message: `Coupon settlement failed for compensated capture on order ${orderId} — usage may be unsettled (${err?.message || err})`,
+      orderId,
+      razorpayPaymentId: paymentId,
+      errorStack: err?.stack,
+    }).catch(() => undefined);
+  }
+}
+
+/**
+ * Record the coupon contradiction of a compensation a HUMAN now owns
+ * (`refund_exhausted`). The slot must not sit silently `reserved`: releasing it
+ * would hand the coupon back while the money is still held, and committing it
+ * would count a sale that is not settled. Evidence is the honest answer.
+ */
+async function flagRecoveredCaptureCoupon(
+  orderId: string,
+  paymentId: string,
+  attempts: number
+): Promise<void> {
+  try {
+    const { flagCouponConflict } = await import("../coupons/couponAuthority");
+    await flagCouponConflict(orderId, "coupon_compensation_exhausted", {
+      attempts,
+      razorpayPaymentId: paymentId,
+    });
+  } catch (err: any) {
+    await captureErrorSnapshot({
+      source: "payments",
+      severity: "high",
+      message: `Coupon conflict row could not be written for exhausted refund on order ${orderId} (${err?.message || err})`,
+      orderId,
+      razorpayPaymentId: paymentId,
+      errorStack: err?.stack,
+    }).catch(() => undefined);
+  }
 }
 
 /**
@@ -1425,6 +1543,13 @@ export async function recoverStuckCaptureFulfilments(
             detail: gate.detail,
             nowMs,
           });
+          // The coupon slot of an exhausted compensation is a human's to settle:
+          // leave durable evidence behind so it is never silently `reserved`.
+          await flagRecoveredCaptureCoupon(
+            orderId,
+            paymentId,
+            Math.max(gate.attempts, CAPTURE_GATE_MAX_ATTEMPTS)
+          );
           if (result === "delivered") stats.escalated += 1;
           else if (result === "pending") stats.escalationPending += 1;
           else stats.skipped += 1;
@@ -1450,6 +1575,8 @@ export async function recoverStuckCaptureFulfilments(
         if (outcome.outcome === "refunded" || outcome.outcome === "already_compensated") {
           stats.refunded += 1;
           stats.completed += 1;
+          // The sale is over and the money went back: return the coupon slot.
+          await settleRecoveredCaptureCoupon(orderId, paymentId, order);
           continue;
         }
         if (outcome.outcome === "refund_exhausted") {
@@ -1460,6 +1587,7 @@ export async function recoverStuckCaptureFulfilments(
             detail: gate.detail,
             nowMs,
           });
+          await flagRecoveredCaptureCoupon(orderId, paymentId, CAPTURE_GATE_MAX_ATTEMPTS);
           if (result === "delivered") stats.escalated += 1;
           else if (result === "pending") stats.escalationPending += 1;
           else stats.skipped += 1;
@@ -1484,6 +1612,7 @@ export async function recoverStuckCaptureFulfilments(
               detail: outcome.detail,
               nowMs,
             });
+            await flagRecoveredCaptureCoupon(orderId, paymentId, used);
             if (result === "delivered") stats.escalated += 1;
             else if (result === "pending") stats.escalationPending += 1;
             else stats.skipped += 1;
@@ -1504,6 +1633,17 @@ export async function recoverStuckCaptureFulfilments(
       if (isOrderLifecycleConfirmedOrLater(order)) {
         if (gate.state === "fulfillable") {
           await retireConfirmedMarker(orderId, gate.paymentId);
+          // The sale IS real, but its coupon may still be `reserved`: a
+          // confirmation can write CONFIRMED and die before its commit, and this
+          // retire is the last automatic chance to close the obligation. A
+          // TERMINAL order (cancelled / refunded after the decision) is settled
+          // instead — the money is going back, so the coupon is returned, never
+          // burned.
+          if (isTerminalOrderStatus(order)) {
+            await settleRecoveredCaptureCoupon(orderId, paymentId, order);
+          } else {
+            await commitRecoveredCaptureCoupon(orderId, paymentId, order);
+          }
         }
         stats.skipped += 1;
         continue;
@@ -1549,6 +1689,10 @@ export async function recoverStuckCaptureFulfilments(
       if (outcome.outcome === "refunded" || outcome.outcome === "already_compensated") {
         stats.refunded += 1;
         stats.completed += 1;
+        // Same settlement as the owed lane: a compensation completed by this
+        // sweep must never leave the coupon `reserved` (nothing else in the
+        // system frees it — see `settleRecoveredCaptureCoupon`).
+        await settleRecoveredCaptureCoupon(orderId, paymentId, order);
         await clearCaptureStallOnRecovery({
           orderId,
           paymentId,
@@ -1573,6 +1717,7 @@ export async function recoverStuckCaptureFulfilments(
       }
       if (outcome.outcome === "refund_exhausted") {
         stats.escalated += 1;
+        await flagRecoveredCaptureCoupon(orderId, paymentId, CAPTURE_GATE_MAX_ATTEMPTS);
         continue;
       }
       if (outcome.outcome === "pending") {

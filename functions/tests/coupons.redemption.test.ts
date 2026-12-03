@@ -11,7 +11,11 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
  * fake that detects read/write conflicts exactly like Firestore does.
  */
 
-const { store } = vi.hoisted(() => ({ store: new Map<string, any>() }));
+const { store, control } = vi.hoisted(() => ({
+  store: new Map<string, any>(),
+  /** Paths whose READ throws — the datastore-outage seam for settlement tests. */
+  control: { failReads: new Set<string>() },
+}));
 const { NOW } = vi.hoisted(() => ({ NOW: Date.parse("2026-11-20T12:00:00Z") }));
 
 const DELETE = Symbol("field-delete");
@@ -57,10 +61,13 @@ vi.mock("../src/core/firebase", () => {
     return {
       id,
       path,
-      get: async () => ({
-        exists: store.has(path),
-        data: () => (store.has(path) ? JSON.parse(JSON.stringify(store.get(path))) : undefined),
-      }),
+      get: async () => {
+        if (control.failReads.has(path)) throw new Error("firestore read unavailable");
+        return {
+          exists: store.has(path),
+          data: () => (store.has(path) ? JSON.parse(JSON.stringify(store.get(path))) : undefined),
+        };
+      },
       set: async (data: any, opts?: any) => {
         store.set(
           path,
@@ -191,6 +198,7 @@ import {
   releaseCouponRedemption,
   releaseExpiredGatewaySlot,
   reserveCoupon,
+  settleCouponOnTerminalRefund,
   couponStatsRef,
 } from "../src/modules/coupons/couponAuthority";
 import { applyCancelSideEffects } from "../src/modules/orders/cancelSideEffects";
@@ -222,6 +230,7 @@ function reserve(orderId: string, customerId: string, code = "SAVE50", extra: an
 
 beforeEach(() => {
   store.clear();
+  control.failReads.clear();
 });
 
 describe("reserveCouponInTx", () => {
@@ -634,6 +643,89 @@ describe("release-expired gateway slot keeps the binding in lockstep", () => {
       reason: "capture_after_release",
       state: "review",
     });
+  });
+
+  it("refuses to re-commit a slot that a terminal-refund settlement returned", async () => {
+    // The exact sequence the settlement lane creates: a capture whose sale was
+    // cancelled is refunded and the coupon handed BACK to the customer
+    // (`capture_refunded_terminal`), then a late `payment.captured` /
+    // obligation drain arrives for the same money.
+    seedCoupon("SAVE50", { totalCap: 5 });
+    await reserveOpen("ord_returned", "uid_a");
+    seedBinding("ord_returned", 1);
+    expect(
+      await releaseExpiredGatewaySlot({
+        orderId: "ord_returned",
+        gatewayOrderId: GATEWAY,
+        slotId: "ord_returned",
+        version: 1,
+        nowMs: NOW + 1_000,
+        releaseReason: "capture_refunded_terminal",
+      })
+    ).toBe("released");
+
+    // The released slot may NOT be burned by the late capture: the customer
+    // holds that coupon again, and committing it would spend it on a sale whose
+    // money was already returned.
+    expect(await commitCouponRedemption("ord_returned", GATEWAY, NOW + 2_000)).toBe("flagged");
+    expect(store.get("coupon_redemptions/ord_returned").status).toBe("released");
+    expect(store.get("coupon_stats/SAVE50").committed).toBe(0);
+    // Durable evidence for a human, not a quiet no-op.
+    expect(store.get("coupon_conflicts/ord_returned")).toMatchObject({
+      reason: "commit_after_terminal_refund",
+      state: "review",
+    });
+    expect(store.get("coupon_obligations/ord_returned").status).toBe("flagged");
+
+    // And the returned coupon is genuinely usable by a later order.
+    await expect(
+      reserveCoupon({
+        code: "SAVE50",
+        orderId: "ord_next",
+        customerId: "uid_a",
+        branchId: "branch_1",
+        foodSubtotal: 500,
+        expectedDiscount: 50,
+        paymentIntentId: "pi_ord_next",
+        nowMs: NOW + 3_000,
+      })
+    ).resolves.toBeTruthy();
+  });
+
+  it("a terminal-refund settlement of an UNBOUND slot also refuses a later commit", async () => {
+    seedCoupon("SAVE50", { totalCap: 5 });
+    await reserve("ord_unbound", "uid_a");
+    // No gateway order was ever minted: the release cannot be version-fenced.
+    expect(await settleCouponOnTerminalRefund("ord_unbound", "pi_ord_unbound", NOW + 1_000)).toBe(
+      "released"
+    );
+    expect(store.get("coupon_redemptions/ord_unbound").releaseReason).toBe(
+      "capture_refunded_terminal"
+    );
+    expect(await commitCouponRedemption("ord_unbound", undefined, NOW + 2_000)).toBe("flagged");
+    expect(store.get("coupon_stats/SAVE50").committed).toBe(0);
+    expect(store.get("coupon_conflicts/ord_unbound")).toMatchObject({
+      reason: "commit_after_terminal_refund",
+    });
+  });
+
+  it("a settlement read outage leaves a durable conflict row, not just 'flagged'", async () => {
+    seedCoupon("SAVE50", { totalCap: 5 });
+    await reserve("ord_outage", "uid_a");
+    control.failReads.add("coupon_redemptions/ord_outage");
+
+    expect(await settleCouponOnTerminalRefund("ord_outage", "pi_ord_outage", NOW + 1_000)).toBe(
+      "flagged"
+    );
+
+    // The slot is still `reserved` (nothing could be proven), so the dispute must
+    // be readable by a human — the money was returned regardless.
+    expect((store.get("coupon_redemptions/ord_outage") ?? {}).status).toBe("reserved");
+    expect(store.get("coupon_conflicts/ord_outage")).toMatchObject({
+      reason: "coupon_settlement_read_failed",
+      state: "review",
+    });
+    expect(store.get("coupon_obligations/ord_outage").status).toBe("flagged");
   });
 
   it("a late capture cannot over-redeem the total cap next to a live reservation", async () => {

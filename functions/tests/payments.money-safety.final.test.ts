@@ -43,6 +43,10 @@ const { mockDb, docs, writeLog, control, snapshots } = vi.hoisted(() => {
     intentReadCount: 0,
     /** Runs when the availability gate reads a product (a real interleave point). */
     onProductRead: null as null | (() => void | Promise<void>),
+    /** Rejects the settlement-repair transaction once (outage seam). */
+    failSettlementRepairOnce: false,
+    /** Rejects the coupon commit once (coupon-authority outage seam). */
+    failCouponCommitOnce: false,
   };
 
   const versionOf = (p: string) => docs.get(p)?.version ?? -1;
@@ -302,6 +306,43 @@ vi.mock("../src/core/errors", async (io) => ({
   }),
 }));
 
+/**
+ * OUTAGE SEAMS for the post-confirmation 200 path (review finding 2).
+ *
+ * Both modules are wrapped rather than replaced: the flag is checked first and
+ * the REAL implementation runs otherwise, so every other test in this file keeps
+ * exercising production behaviour. `repairSettlementCaptureInTx` is reachable
+ * through its static import; the coupon commit through `await import()` — both
+ * live inside the same `try` in the handler, which is what the tests pin.
+ */
+vi.mock("../src/modules/payments/settlementCaptureRecovery", async (io) => {
+  const actual = await io<any>();
+  return {
+    ...actual,
+    repairSettlementCaptureInTx: async (...args: any[]) => {
+      if (control.failSettlementRepairOnce) {
+        control.failSettlementRepairOnce = false;
+        throw new Error("settlement repair transaction unavailable");
+      }
+      return actual.repairSettlementCaptureInTx(...args);
+    },
+  };
+});
+
+vi.mock("../src/modules/coupons/couponAuthority", async (io) => {
+  const actual = await io<any>();
+  return {
+    ...actual,
+    commitCouponForFulfilledCapture: async (...args: any[]) => {
+      if (control.failCouponCommitOnce) {
+        control.failCouponCommitOnce = false;
+        throw new Error("coupon authority unavailable");
+      }
+      return actual.commitCouponForFulfilledCapture(...args);
+    },
+  };
+});
+
 import { createPaymentOrder, verifyPayment, __setPaymentsFetchForTests, __setRefundPostForTests } from "../src/modules/payments/razorpay.service";
 import { handleRazorpayWebhook } from "../src/modules/payments/webhookHandler";
 import { expireAbandonedUnpaidOrders, __setAfterGatewayLookupForTests } from "../src/modules/orders/expireUnpaidOrders";
@@ -442,6 +483,8 @@ beforeEach(() => {
   control.gatewayPayments = {};
   control.failIntentWrite = null;
   control.afterGatewayLookup = null;
+  control.failSettlementRepairOnce = false;
+  control.failCouponCommitOnce = false;
   prevMock.pg = config.mock.paymentGateway;
   prevMock.pp = config.mock.petpoojaPos;
   // Live-ish money path with the provider seams stubbed: real guards, ledger,
@@ -1679,6 +1722,201 @@ describe("COUPON — commit only a capture that will be fulfilled", () => {
 
     expect(docOf(`coupon_stats/${CODE}`).committed).toBe(1);
     expect(docOf(`coupon_redemptions/${orderId}`).status).toBe("committed");
+  });
+
+  it("webhook: a late capture on a CANCELLED order refunds AND returns the coupon", async () => {
+    const orderId = "ord_cp_cancel_w";
+    const gatewayOrderId = "rzp_cp_cancel_w";
+    const paymentId = "pay_cp_cancel_w";
+    seedOrder(orderId, {
+      pricing: { grandTotal: 250, split: { branchTransferPaise: 25000 } },
+      couponIntentId: `intent_${orderId}`,
+      payment: { method: "online", label: "Pay Online", status: "pending" },
+      paymentStatus: "pending",
+      status: { code: "CANCELLED", label: "Cancelled", kind: "cancelled", terminal: true },
+      // The expiry sweep's own reason: proof no kitchen ticket exists, so the
+      // shared late-capture rule may refund automatically.
+      cancellationReason: "payment_not_completed",
+      cancelledFromStatus: "PLACED",
+    });
+    seedIntent(`intent_${orderId}`, {
+      razorpayOrderId: gatewayOrderId,
+      orderId,
+      amountPaise: 25000,
+      pricing: { grandTotal: 250, loyaltyDiscount: 0, split: { branchTransferPaise: 25000 } },
+    });
+    seedCouponState(orderId, gatewayOrderId);
+
+    const payload = capturedPayload(orderId, gatewayOrderId, paymentId, 25000);
+    const call = mockReqRes(payload, signWebhook(JSON.stringify(payload)));
+    await handleRazorpayWebhook(call.req, call.res);
+
+    // The money went back, and the coupon was NOT burned on a sale that will
+    // never happen: the slot is returned to the customer.
+    expect(call.out().statusCode).toBe(200);
+    expect(anyRefundPost()).toBe(1);
+    expect(control.refundPosts[0].paymentId).toBe(paymentId);
+    expect(orderOf(orderId).status).toMatchObject({ code: "CANCELLED" });
+    expect(docOf(`coupon_redemptions/${orderId}`).status).toBe("released");
+    expect(docOf(`coupon_redemptions/${orderId}`).releaseReason).toBe("capture_refunded_terminal");
+    expect(docOf(`coupon_stats/${CODE}`).committed).toBe(0);
+    expect(docOf(`coupon_obligations/${orderId}`).status).toBe("released");
+  });
+
+  it("webhook: a coupon binding refusal cannot block a terminal-order refund", async () => {
+    const orderId = "ord_cp_cancel_bad";
+    const gatewayOrderId = "rzp_cp_cancel_bad";
+    const paymentId = "pay_cp_cancel_bad";
+    seedOrder(orderId, {
+      pricing: { grandTotal: 250, split: { branchTransferPaise: 25000 } },
+      couponIntentId: `intent_${orderId}`,
+      payment: { method: "online", label: "Pay Online", status: "pending" },
+      paymentStatus: "pending",
+      status: { code: "CANCELLED", label: "Cancelled", kind: "cancelled", terminal: true },
+      cancellationReason: "payment_not_completed",
+      cancelledFromStatus: "PLACED",
+    });
+    seedIntent(`intent_${orderId}`, {
+      razorpayOrderId: gatewayOrderId,
+      orderId,
+      amountPaise: 25000,
+      pricing: { grandTotal: 250, loyaltyDiscount: 0, split: { branchTransferPaise: 25000 } },
+    });
+    // The gateway generation record is MISSING: a commit of this slot is refused
+    // (409 COUPON_CAPTURE_BINDING). Before this fix that 409 escaped the webhook
+    // and answered 500 BEFORE the refund, so the provider retried a delivery
+    // whose money never went back.
+    seedCouponState(orderId, gatewayOrderId, { binding: false });
+
+    const payload = capturedPayload(orderId, gatewayOrderId, paymentId, 25000);
+    const call = mockReqRes(payload, signWebhook(JSON.stringify(payload)));
+    await handleRazorpayWebhook(call.req, call.res);
+
+    expect(call.out().statusCode).toBe(200);
+    expect(anyRefundPost()).toBe(1);
+    expect(control.refundPosts[0].paymentId).toBe(paymentId);
+
+    const redemption = docOf(`coupon_redemptions/${orderId}`);
+    expect(redemption.status).not.toBe("committed");
+    expect(docOf(`coupon_stats/${CODE}`).committed).toBe(0);
+    // The contradiction is recorded for a human instead of thrown at the payer.
+    expect(redemption.status).toBe("reserved");
+    expect(docOf(`coupon_conflicts/${orderId}`)).toMatchObject({
+      reason: "coupon_settlement_binding_mismatch",
+      state: "review",
+    });
+  });
+
+  it("webhook: a string-typed CANCELLED status still refunds and settles the coupon", async () => {
+    // `status` exists in BOTH shapes in this datastore. A reader that only looks
+    // at `status.code` sees "" for a string-typed document, so the terminal
+    // branch was skipped entirely: no late-capture refund, no coupon settlement.
+    const orderId = "ord_cp_cancel_str";
+    const gatewayOrderId = "rzp_cp_cancel_str";
+    const paymentId = "pay_cp_cancel_str";
+    seedOrder(orderId, {
+      pricing: { grandTotal: 250, split: { branchTransferPaise: 25000 } },
+      couponIntentId: `intent_${orderId}`,
+      payment: { method: "online", label: "Pay Online", status: "pending" },
+      paymentStatus: "pending",
+      status: "CANCELLED",
+      cancellationReason: "payment_not_completed",
+      cancelledFromStatus: "PLACED",
+    });
+    seedIntent(`intent_${orderId}`, {
+      razorpayOrderId: gatewayOrderId,
+      orderId,
+      amountPaise: 25000,
+      pricing: { grandTotal: 250, loyaltyDiscount: 0, split: { branchTransferPaise: 25000 } },
+    });
+    seedCouponState(orderId, gatewayOrderId);
+
+    const payload = capturedPayload(orderId, gatewayOrderId, paymentId, 25000);
+    const call = mockReqRes(payload, signWebhook(JSON.stringify(payload)));
+    await handleRazorpayWebhook(call.req, call.res);
+
+    expect(call.out().statusCode).toBe(200);
+    expect(anyRefundPost()).toBe(1);
+    expect(docOf(`coupon_redemptions/${orderId}`).status).toBe("released");
+    expect(docOf(`coupon_stats/${CODE}`).committed).toBe(0);
+  });
+
+  it("webhook: a settlement-repair outage cannot abort the delivery before the refund", async () => {
+    const orderId = "ord_cp_repair_out";
+    const gatewayOrderId = "rzp_cp_repair_out";
+    const paymentId = "pay_cp_repair_out";
+    seedOrder(orderId, {
+      pricing: { grandTotal: 250, split: { branchTransferPaise: 25000 } },
+      couponIntentId: `intent_${orderId}`,
+      payment: { method: "online", label: "Pay Online", status: "pending" },
+      paymentStatus: "pending",
+      status: { code: "CANCELLED", label: "Cancelled", kind: "cancelled", terminal: true },
+      cancellationReason: "payment_not_completed",
+      cancelledFromStatus: "PLACED",
+    });
+    seedIntent(`intent_${orderId}`, {
+      razorpayOrderId: gatewayOrderId,
+      orderId,
+      amountPaise: 25000,
+      pricing: { grandTotal: 250, loyaltyDiscount: 0, split: { branchTransferPaise: 25000 } },
+    });
+    seedCouponState(orderId, gatewayOrderId);
+    // The settlement-capture repair transaction is unavailable on this delivery.
+    control.failSettlementRepairOnce = true;
+
+    const payload = capturedPayload(orderId, gatewayOrderId, paymentId, 25000);
+    const call = mockReqRes(payload, signWebhook(JSON.stringify(payload)));
+    await handleRazorpayWebhook(call.req, call.res);
+
+    // The money decision still completes: 200, the refund moves, the coupon is
+    // returned. A 500 here would have made the provider retry already-settled
+    // money AND skipped the refund on this very delivery.
+    expect(call.out().statusCode).toBe(200);
+    expect(anyRefundPost()).toBe(1);
+    expect(docOf(`coupon_redemptions/${orderId}`).status).toBe("released");
+    // The outage is recorded, never swallowed.
+    const alerts = snapshots.filter((s) =>
+      String(s?.message ?? "").startsWith("Settlement capture repair failed")
+    );
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toMatchObject({ severity: "high" });
+    expect(alerts[0].message).toContain(orderId);
+  });
+
+  it("webhook: a coupon-authority outage cannot abort a delivery whose capture is decided", async () => {
+    const orderId = "ord_cp_commit_out";
+    const gatewayOrderId = "rzp_cp_commit_out";
+    const paymentId = "pay_cp_commit_out";
+    seedOrder(orderId, {
+      pricing: { grandTotal: 250, split: { branchTransferPaise: 25000 } },
+      couponIntentId: `intent_${orderId}`,
+    });
+    seedIntent(`intent_${orderId}`, {
+      razorpayOrderId: gatewayOrderId,
+      orderId,
+      amountPaise: 25000,
+      pricing: { grandTotal: 250, loyaltyDiscount: 0, split: { branchTransferPaise: 25000 } },
+    });
+    seedCouponState(orderId, gatewayOrderId);
+    // The coupon commit (and the `await import()` around it) rejects once.
+    control.failCouponCommitOnce = true;
+
+    const payload = capturedPayload(orderId, gatewayOrderId, paymentId, 25000);
+    const call = mockReqRes(payload, signWebhook(JSON.stringify(payload)));
+    await handleRazorpayWebhook(call.req, call.res);
+
+    // The capture is CONFIRMED and acknowledged: a coupon fault is bookkeeping,
+    // not a reason to ask the provider to retry a paid order.
+    expect(call.out().statusCode).toBe(200);
+    expect(orderOf(orderId).paymentStatus).toBe("completed");
+    expect(orderOf(orderId).status).toMatchObject({ code: "CONFIRMED" });
+    // Usage was NOT invented by the failed call, and the fault is on record.
+    expect(docOf(`coupon_redemptions/${orderId}`).status).toBe("reserved");
+    expect(docOf(`coupon_stats/${CODE}`).committed).toBe(0);
+    const alerts = snapshots.filter((s) => String(s?.message ?? "").includes(orderId));
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toMatchObject({ severity: "high" });
+    expect(alerts[0].message).toContain("Coupon commit failed");
   });
 
   it("verify: an auto-refunded (86'd) capture leaves the coupon uncommitted", async () => {
