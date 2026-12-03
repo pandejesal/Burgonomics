@@ -162,7 +162,11 @@ vi.mock("../src/core/errors", async (importOriginal) => ({
   }),
 }));
 
-import { sweepStaleAdmissionReceipts } from "../src/modules/notifications/triggers";
+import {
+  onOrderCreatedNotificationTrigger,
+  sweepStaleAdmissionReceipts,
+} from "../src/modules/notifications/triggers";
+import { sendFcmMessage, sendMulticastFcm } from "../src/modules/notifications/fcmClient";
 
 const NOW = 1_800_000_000_000;
 
@@ -188,11 +192,41 @@ function staleReceipt(kind: "customer_confirmed" | "kitchen_kot", orderId: strin
   };
 }
 
+const LEASE_MS = 10 * 60 * 1000;
+
+/** A server cash order: admitted at creation, so the create trigger announces it. */
+const cashOrder = (orderId: string) => ({
+  id: orderId,
+  orderId,
+  shortCode: "BG-THROW",
+  branchId: "branch_a",
+  customerId: "cust_stale",
+  userId: "cust_stale",
+  fulfillment: "takeaway",
+  status: { code: "PLACED", label: "Order placed", kind: "upcoming", terminal: false },
+  paymentMethod: "cod",
+  paymentStatus: "pending",
+  payment: { method: "cod", label: "Pay at Store", status: "pending" },
+  paymentChannel: "cash",
+  cashDuePaise: 45000,
+  totals: { grandTotal: 450 },
+  pricing: { grandTotal: 450 },
+});
+
+async function runCreateTrigger(order: any) {
+  await (onOrderCreatedNotificationTrigger as any).run({
+    data: { data: () => ({ ...order }) },
+    params: { orderId: order.orderId },
+  });
+}
+
 beforeEach(() => {
   h.reset();
   sends.staff.length = 0;
   sends.customer.length = 0;
   snapshots.length = 0;
+  vi.mocked(sendFcmMessage).mockClear();
+  vi.mocked(sendMulticastFcm).mockClear();
   h.docs.set("users/cust_stale", { fcmTokens: ["tok_stale"] });
 });
 
@@ -291,5 +325,82 @@ describe("stale admission receipt sweep (claim-then-crash repair)", () => {
 
     expect(result.scanned).toBe(0);
     expect(sends.customer).toHaveLength(0);
+  });
+
+  it("keeps the KOT claim when the send throws, and the sweep re-sends exactly once", async () => {
+    vi.mocked(sendFcmMessage).mockImplementationOnce(async () => {
+      throw new Error("FCM transport unavailable");
+    });
+    const order = cashOrder("ord_throw_kot");
+
+    await runCreateTrigger(order);
+    // The create event's document exists in production; the harness seeds it.
+    h.docs.set("orders/ord_throw_kot", order);
+
+    // The failed chime did NOT delete its receipt: the sweep is the only retry
+    // path, and a deleted receipt would also let a redelivery double-chime.
+    const receiptPath = "order_notification_receipts/ord_throw_kot__kitchen_kot";
+    const kept = h.docs.get(receiptPath);
+    expect(kept).toBeTruthy();
+    expect(kept.sentAtMs).toBeUndefined();
+    expect(sends.staff).toHaveLength(0);
+
+    // Past the lease, the sweep owns exactly one retry.
+    const resent = await sweepStaleAdmissionReceipts({ now: Date.now() + LEASE_MS + 60_000 });
+    expect(resent.resent).toBe(1);
+    expect(sends.staff).toHaveLength(1);
+    expect(sends.staff[0].topic).toBe("branch_branch_a_orders");
+    expect(h.docs.get(receiptPath)?.sentAtMs).toEqual(expect.any(Number));
+
+    // And it is never re-sent again.
+    await sweepStaleAdmissionReceipts({ now: Date.now() + 5 * LEASE_MS });
+    expect(sends.staff).toHaveLength(1);
+  });
+
+  it("retries a never-delivered customer notice until the budget parks it", async () => {
+    h.docs.set("orders/ord_never", orderDoc("ord_never"));
+    h.docs.set(
+      "order_notification_receipts/ord_never__customer_confirmed",
+      staleReceipt("customer_confirmed", "ord_never")
+    );
+    // The transport reports ZERO delivery on every attempt (not a mock that
+    // always succeeds): the receipt must accrue attempts and then park.
+    vi.mocked(sendMulticastFcm).mockImplementation(async (tokens: string[], payload: any, uid?: string) => {
+      sends.customer.push({ tokens, payload, uid });
+      return {
+        successCount: 0,
+        failureCount: 1,
+        prunedTokens: [],
+        inboxRef: "inbox_never",
+        inboxPersisted: false,
+      };
+    });
+
+    const receiptPath = "order_notification_receipts/ord_never__customer_confirmed";
+    let now = NOW;
+    for (let tick = 0; tick < 3; tick++) {
+      await sweepStaleAdmissionReceipts({ now });
+      now += LEASE_MS + 1000;
+      expect(h.docs.get(receiptPath)?.sentAtMs).toBeUndefined();
+    }
+
+    expect(h.docs.get(receiptPath)?.attempts).toBe(3);
+    expect(sends.customer).toHaveLength(3);
+
+    // Budget spent: the next tick parks it with a high-severity row.
+    const parked = await sweepStaleAdmissionReceipts({ now });
+    expect(parked.parked).toBe(1);
+    expect(h.docs.get(receiptPath)?.deadAtMs).toEqual(expect.any(Number));
+    const dead = snapshots.find(
+      (entry) => entry.opts?.snapshotId === "admission_dead_ord_never__customer_confirmed"
+    );
+    expect(dead?.snapshot.severity).toBe("high");
+    expect(sends.customer).toHaveLength(3);
+
+    // Parked means parked: no further sends, and the receipt left the range.
+    now += 5 * LEASE_MS;
+    const afterwards = await sweepStaleAdmissionReceipts({ now });
+    expect(afterwards.scanned).toBe(0);
+    expect(sends.customer).toHaveLength(3);
   });
 });

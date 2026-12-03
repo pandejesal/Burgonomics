@@ -15,7 +15,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
  * HONESTY LIMIT: in-process document store, mocked transport, no network.
  */
 const h = vi.hoisted(() => {
-  const state = { failTransactions: false };
+  const state = { failTransactions: false, failSnapshots: false };
   const docs = new Map<string, any>();
   const copy = (value: any) => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)));
 
@@ -87,6 +87,7 @@ const h = vi.hoisted(() => {
     reset: () => {
       docs.clear();
       state.failTransactions = false;
+      state.failSnapshots = false;
     },
   };
 });
@@ -139,6 +140,10 @@ vi.mock("../src/modules/petpooja/orderPush", () => ({
 vi.mock("../src/core/errors", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../src/core/errors")>()),
   captureErrorSnapshot: vi.fn(async (snapshot: any, opts?: any) => {
+    // A snapshot store outage is not hypothetical: the real implementation
+    // swallows its own write failure, which is why the admission arm now proves
+    // delivery (`requireAlertDelivery`) and propagates when it cannot.
+    if (h.state.failSnapshots) throw new Error("dev_error_snapshots unavailable");
     snapshots.push({ snapshot, opts });
     return "mock_snapshot";
   }),
@@ -203,6 +208,21 @@ describe("admission claim policy when the receipt store is unreadable", () => {
     expect(claimSnapshots.length).toBeGreaterThan(0);
     expect(new Set(claimSnapshots.map((entry) => entry.opts.snapshotId)).size).toBe(1);
     expect(claimSnapshots[0].snapshot.message).toContain("fail closed");
+  });
+
+  it("a snapshot outage propagates instead of silently consuming the event", async () => {
+    h.state.failTransactions = true;
+    h.state.failSnapshots = true;
+
+    await expect(
+      runCreateTrigger(cashOrder("ord_policy_snapshot_down"))
+    ).rejects.toBeTruthy();
+
+    // The customer was not pushed and no receipt exists (store down), so a
+    // rejection/redelivery is the ONLY thing standing between the miss and
+    // silence.
+    expect(sends.customer).toHaveLength(0);
+    expect(sends.staff).toHaveLength(1);
   });
 
   it("a later (sequential) redelivery is still deduped for the kitchen chime", async () => {

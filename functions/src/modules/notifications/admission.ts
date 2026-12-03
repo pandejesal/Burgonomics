@@ -1,5 +1,6 @@
 import * as admin from "firebase-admin";
 import { db } from "../../core/firebase";
+import { captureErrorSnapshot } from "../../core/errors";
 
 /**
  * A2 #1 (preprod audit cycle 11) — exactly-once admission notices.
@@ -143,24 +144,39 @@ async function failOpenOrClosed(
     return claimed;
   }
 
-  // Customer confirmation: fail CLOSED. The snapshot is the operator path.
+  // Customer confirmation: fail CLOSED — but only when the miss is PROVEN.
+  //
+  // A `dev_error_snapshots` row is not proof by itself: `captureErrorSnapshot`
+  // skips the write entirely when the datastore is unusable and swallows a write
+  // failure, so a store outage would leave NO receipt (nothing for the sweep to
+  // retry), NO snapshot row and NO alert lane — while the trigger returns
+  // normally and the event is consumed. `requireAlertDelivery` converts that
+  // into a typed ALERT_NO_CHANNEL / ALERT_DELIVERY_FAILED throw, which is
+  // deliberately propagated: the Firestore trigger then REJECTS and the event is
+  // redelivered (platform retry, noisy and bounded) instead of the customer
+  // silently never being told. A noisy retry is strictly better than a silent
+  // loss; if this ever fires permanently in production the fix is to configure
+  // a developer-alert channel, NOT to remove the requirement.
   try {
-    const { captureErrorSnapshot } = await import("../../core/errors");
     await captureErrorSnapshot(
       {
         source: "notifications",
-        severity: "medium",
+        severity: "high",
         message: `customer order-confirmation admission claim failed for order ${orderId} — no push sent (fail closed); re-push from the order page`,
         orderId,
         context: { kind, detail, ...(meta as Record<string, unknown>) },
       },
-      { snapshotId: `admission_claim_${receiptId(orderId, kind)}` }
+      {
+        snapshotId: `admission_claim_${receiptId(orderId, kind)}`,
+        requireAlertDelivery: true,
+      }
     );
   } catch (snapshotErr: any) {
     console.error(
-      `[Admission] customer claim fail-closed snapshot failed for ${orderId}:`,
+      `[Admission] customer claim fail-closed, but the miss could not be proven for ${orderId} — rejecting so the event is redelivered:`,
       snapshotErr?.message || snapshotErr
     );
+    throw snapshotErr;
   }
   return false;
 }

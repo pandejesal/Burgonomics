@@ -188,8 +188,11 @@ async function deliverKitchenKot(
     });
     return false;
   } catch (err: any) {
-    // The chime did NOT go out: release the receipt so a retry is still owed.
-    await releaseAdmissionNotice(orderId, "kitchen_kot");
+    // Do NOT release the receipt: the sweep owns retry-then-park. Deleting it
+    // here removed the only retry handle (so the chime was lost forever) AND let
+    // a later redelivery take a fresh claim and double-chime. The claim is kept
+    // unsent, so the lease sweep re-sends once after expiry and parks it after
+    // the budget; a redelivered trigger finds the receipt and stays silent.
     console.error("[onOrderAdmission] Failed to dispatch KOT notification:", err?.message || err);
     await captureErrorSnapshot({
       source: "notifications",
