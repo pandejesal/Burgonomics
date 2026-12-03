@@ -1,6 +1,8 @@
 import { db } from "../../core/firebase";
+import { captureErrorSnapshot } from "../../core/errors";
 import * as admin from "firebase-admin";
-import { anonymiseAndAuditDeletedUser } from "./accountAnonymisation";
+import { ANONYMISATION_LEDGER, anonymiseAndAuditDeletedUser } from "./accountAnonymisation";
+import { deleteEvidenceForUser, type EvidenceErasureResult } from "./evidenceStorage";
 
 /**
  * Cleanup worker that purges stale guest carts older than 7 days.
@@ -235,4 +237,553 @@ export async function onUserDeletedCleanup(uid: string): Promise<boolean> {
   }
 
   return ok;
+}
+
+export const EVIDENCE_RETRY_BATCH_LIMIT = 50;
+export const EVIDENCE_RETRY_MAX_ATTEMPTS = 5;
+
+export interface EvidenceRetryStats {
+  scanned: number;
+  erased: number;
+  retried: number;
+  exhausted: number;
+  skipped: number;
+  failed: number;
+}
+
+export interface RetryPendingEvidenceErasuresOptions {
+  /** Max pending ledger rows to process in one scheduled tick (default 50). */
+  limit?: number;
+  /** Max retry attempts before surfacing a high-severity ops snapshot (default 5). */
+  maxAttempts?: number;
+  /** Optional bucket override passed to deleteEvidenceForUser (tests). */
+  bucketName?: string | null;
+}
+
+function nonNegativeInt(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.floor(value)
+    : 0;
+}
+
+function evidenceSnapshotId(uid: string): string {
+  return `evidence_erasure_exhausted_${uid}`;
+}
+
+/**
+ * Canonical erasure identity is the ledger DOCUMENT ID.
+ *
+ * The ledger is written with `.doc(uid)`, so the id is the key Firestore itself
+ * guarantees is unique. The `uid` FIELD is denormalised and mutable — a stale
+ * or tampered value would aim the Storage prefix at
+ * `support-evidence/<SOMEONE ELSE>/`, deleting another customer's photographs.
+ * The field may therefore only CONFIRM the id; any disagreement fails closed.
+ */
+function ledgerUidDiverges(
+  data: Record<string, any> | null | undefined,
+  uid: string
+): boolean {
+  const field = data?.uid;
+  if (field === undefined || field === null) return false;
+  if (typeof field !== "string") return true;
+  const trimmed = field.trim();
+  return trimmed.length > 0 && trimmed !== uid;
+}
+
+/**
+ * Fresh, transactional re-read of one ledger row (no write). The batch query is
+ * a stale snapshot by the time a Storage deletion is authorised, so the erasure
+ * decision must be taken on the state the row is in NOW.
+ */
+async function readLedgerRow(docRef: any): Promise<Record<string, any> | null> {
+  const fromSnapshot = (snap: any): Record<string, any> | null =>
+    !snap || !snap.exists
+      ? null
+      : ((typeof snap.data === "function" ? snap.data() : null) || {});
+
+  if (typeof (db as any).runTransaction === "function") {
+    return await (db as any).runTransaction(async (tx: any) =>
+      fromSnapshot(await tx.get(docRef))
+    );
+  }
+  return fromSnapshot(await docRef.get());
+}
+
+/**
+ * Terminal exhaustion state — written ONLY after `captureErrorSnapshot`
+ * resolved. Keeping the latch (and `evidenceRetryPending: false`) out of the
+ * attempt transaction means a failed alert leaves the row in the retry query,
+ * so the next tick re-alerts instead of the row going silent forever.
+ */
+async function latchEvidenceExhaustion(
+  docRef: any,
+  uid: string,
+  snapshotId: string
+): Promise<void> {
+  await commitEvidenceRetryDecision(docRef, (fresh) => {
+    if (
+      fresh.evidenceRetryPending !== true ||
+      fresh.evidenceErased === true ||
+      fresh.evidenceRetryExhausted === true ||
+      ledgerUidDiverges(fresh, uid)
+    ) {
+      return { action: "skipped" };
+    }
+    if (fresh.evidenceRetrySnapshotId) {
+      return { action: "skipped", alreadyAlerted: true };
+    }
+    const serverTs = admin.firestore.FieldValue.serverTimestamp();
+    return {
+      action: "exhausted",
+      attempts: nonNegativeInt(fresh.evidenceRetryAttempts),
+      patch: {
+        evidenceRetryPending: false,
+        evidenceRetryExhausted: true,
+        evidenceErased: false,
+        complete: false,
+        evidenceRetrySnapshotId: snapshotId,
+        evidenceRetryExhaustedAt: serverTs,
+        evidenceLastRetryAt: serverTs,
+        lastRunAt: serverTs,
+      },
+    };
+  });
+}
+
+async function emitEvidenceExhaustedSnapshot(args: {
+  uid: string;
+  attempts: number;
+  maxAttempts: number;
+  reason: string;
+  bucket: string | null;
+  errorCode?: string;
+}): Promise<string> {
+  const snapshotId = evidenceSnapshotId(args.uid);
+  // MUST propagate: `evidenceRetrySnapshotId` is only latched after this
+  // resolves. Swallowing the failure here committed an exhaustion state whose
+  // alert was never delivered, and the row left the retry query for good.
+  await captureErrorSnapshot(
+    {
+      source: "auth",
+      severity: "high",
+      customerId: args.uid,
+      message: `Support evidence Storage erasure exhausted after ${args.attempts} retry attempts (${args.reason})`,
+      context: {
+        bucket: args.bucket,
+        reason: args.reason,
+        errorCode: args.errorCode ?? null,
+        attempts: args.attempts,
+        maxAttempts: args.maxAttempts,
+      },
+    },
+    { snapshotId }
+  );
+  return snapshotId;
+}
+
+async function commitEvidenceRetryDecision(
+  docRef: any,
+  decide: (fresh: Record<string, any>) => {
+    action: "erased" | "retried" | "exhausted" | "skipped";
+    attempts?: number;
+    alreadyAlerted?: boolean;
+    patch?: Record<string, any>;
+  }
+): Promise<{
+  action: "erased" | "retried" | "exhausted" | "skipped";
+  attempts?: number;
+  alreadyAlerted?: boolean;
+}> {
+  if (typeof (db as any).runTransaction === "function") {
+    return await (db as any).runTransaction(async (tx: any) => {
+      const snap = await tx.get(docRef);
+      if (!snap || !snap.exists) return { action: "skipped" as const };
+      const fresh = (typeof snap.data === "function" ? snap.data() : null) || {};
+      const decision = decide(fresh);
+      if (decision.patch) {
+        tx.set(docRef, decision.patch, { merge: true });
+      }
+      return {
+        action: decision.action,
+        attempts: decision.attempts,
+        alreadyAlerted: decision.alreadyAlerted,
+      };
+    });
+  }
+  const snap = await docRef.get();
+  if (!snap || !snap.exists) return { action: "skipped" as const };
+  const fresh = (typeof snap.data === "function" ? snap.data() : null) || {};
+  const decision = decide(fresh);
+  if (decision.patch) {
+    await docRef.set(decision.patch, { merge: true });
+  }
+  return {
+    action: decision.action,
+    attempts: decision.attempts,
+    alreadyAlerted: decision.alreadyAlerted,
+  };
+}
+
+function buildSuccessPatch(
+  fresh: Record<string, any>,
+  filesDeleted: number,
+  options: { countAttempt?: boolean } = {}
+): Record<string, any> {
+  const prevAttempts = nonNegativeInt(fresh.evidenceRetryAttempts);
+  const prevFiles = nonNegativeInt(fresh.evidenceFiles);
+  const prevFailed = nonNegativeInt(fresh.failed);
+  const prevRemaining = nonNegativeInt(fresh.remaining);
+  const nextFailed = prevFailed > 0 ? prevFailed - 1 : 0;
+  const nextComplete = nextFailed === 0 && prevRemaining === 0;
+  const serverTs = admin.firestore.FieldValue.serverTimestamp();
+  return {
+    evidenceRetryPending: false,
+    evidenceRetryExhausted: false,
+    evidenceErased: true,
+    evidenceFailure: null,
+    evidenceRetryLastErrorCode: null,
+    evidenceFiles: prevFiles + nonNegativeInt(filesDeleted),
+    ...(options.countAttempt === false ? {} : { evidenceRetryAttempts: prevAttempts + 1 }),
+    evidenceRetrySucceededAt: serverTs,
+    evidenceLastRetryAt: serverTs,
+    lastRunAt: serverTs,
+    failed: nextFailed,
+    complete: nextComplete,
+    ...(nextComplete ? { completedAt: serverTs } : {}),
+  };
+}
+
+/**
+ * Scheduled retry worker for `account_pii_anonymisation` documents left with
+ * `evidenceRetryPending == true` after a transient Cloud Storage failure.
+ *
+ * Bounded to `limit` rows per tick, ordered oldest-first by `lastRunAt` so a
+ * large failure backlog rotates fairly. After `maxAttempts` failures (or a
+ * non-retryable refusal such as `invalid_uid`), it stops retrying, records a
+ * single high-severity error snapshot via `captureErrorSnapshot`, and keeps
+ * `evidenceErased: false` (fail closed).
+ *
+ * Two invariants this worker must never break:
+ *  - The Storage prefix is `support-evidence/<ledger doc id>/`. The `uid` field
+ *    may only confirm the id; a divergent field deletes nothing.
+ *  - The alert is emitted BEFORE the exhaustion latch is written. The latch is
+ *    what removes the row from the retry query, so latching first would turn a
+ *    failed alert into a permanently silent erasure failure.
+ */
+export async function retryPendingEvidenceErasuresWorker(
+  options: RetryPendingEvidenceErasuresOptions = {}
+): Promise<EvidenceRetryStats> {
+  const stats: EvidenceRetryStats = {
+    scanned: 0,
+    erased: 0,
+    retried: 0,
+    exhausted: 0,
+    skipped: 0,
+    failed: 0,
+  };
+
+  const limit = Math.max(
+    1,
+    Math.min(500, Math.floor(options.limit ?? EVIDENCE_RETRY_BATCH_LIMIT))
+  );
+  const maxAttempts = Math.max(
+    1,
+    Math.floor(options.maxAttempts ?? EVIDENCE_RETRY_MAX_ATTEMPTS)
+  );
+  const storageDeps =
+    "bucketName" in options ? { bucketName: options.bucketName } : {};
+
+  let docs: any[] = [];
+  try {
+    let query: any = db
+      .collection(ANONYMISATION_LEDGER)
+      .where("evidenceRetryPending", "==", true);
+    if (typeof query?.orderBy === "function") {
+      query = query.orderBy("lastRunAt", "asc");
+    }
+    if (typeof query?.limit === "function") {
+      query = query.limit(limit);
+    }
+    const snap = await query.get();
+    docs = Array.isArray(snap?.docs) ? snap.docs : [];
+  } catch (err: any) {
+    console.warn(
+      "[Evidence Erasure Retry] Query failed:",
+      err?.message || err
+    );
+    stats.failed += 1;
+    return stats;
+  }
+
+  stats.scanned = docs.length;
+
+  for (const doc of docs) {
+    const initialData = typeof doc.data === "function" ? doc.data() : null;
+    if (!initialData || initialData.evidenceRetryPending !== true) {
+      stats.skipped += 1;
+      continue;
+    }
+
+    // SECURITY (wrong-user deletion): the Storage prefix comes from the ledger
+    // DOCUMENT ID only. `.doc(uid)` makes the id canonical when the row is
+    // written; the `uid` FIELD is denormalised and mutable, so a stale or
+    // tampered value would erase `support-evidence/<SOMEONE ELSE>/`. Any
+    // disagreement is refused outright: no deletion, no patch.
+    const uid = String(doc.id);
+
+    try {
+      if (ledgerUidDiverges(initialData, uid)) {
+        stats.skipped += 1;
+        console.warn(
+          `[Evidence Erasure Retry] ledger ${uid} carries a divergent uid field; refusing to erase any Storage prefix`
+        );
+        continue;
+      }
+
+      // The batch query is a snapshot. Deleting from Storage is authorised by
+      // a fresh transactional read, and that read is re-checked for the same
+      // uid divergence — a concurrent writer must not redirect the prefix.
+      const current = await readLedgerRow(doc.ref);
+      if (!current || current.evidenceRetryPending !== true) {
+        stats.skipped += 1;
+        continue;
+      }
+      if (ledgerUidDiverges(current, uid)) {
+        stats.skipped += 1;
+        console.warn(
+          `[Evidence Erasure Retry] ledger ${uid} uid field diverged after the batch read; refusing to erase any Storage prefix`
+        );
+        continue;
+      }
+
+      // Defensive guard: an already-erased or already-exhausted row must never
+      // re-invoke Storage or emit a duplicate snapshot. It must also leave a
+      // TERMINAL state that explains itself: clearing only the retry flag used
+      // to produce rows that said "erasure incomplete" yet could never be
+      // picked up again. `failed`/`complete`/`completedAt` are recomputed with
+      // the same accounting a successful run uses.
+      if (current.evidenceErased === true || current.evidenceRetryExhausted === true) {
+        await commitEvidenceRetryDecision(doc.ref, (fresh) => {
+          if (fresh.evidenceRetryPending !== true || ledgerUidDiverges(fresh, uid)) {
+            return { action: "skipped" };
+          }
+          if (fresh.evidenceErased === true) {
+            // Nothing left to delete and the proof already exists: settle the
+            // counters instead of leaving a contradictory row behind.
+            return {
+              action: "erased",
+              patch: buildSuccessPatch(fresh, 0, { countAttempt: false }),
+            };
+          }
+          // Exhausted without proof of erasure: fail closed, stay incomplete.
+          return {
+            action: "skipped",
+            patch: {
+              evidenceRetryPending: false,
+              evidenceRetryExhausted: true,
+              evidenceErased: false,
+              complete: false,
+              lastRunAt: admin.firestore.FieldValue.serverTimestamp(),
+            },
+          };
+        });
+        stats.skipped += 1;
+        continue;
+      }
+
+      const currentAttempts = nonNegativeInt(current.evidenceRetryAttempts);
+      if (currentAttempts >= maxAttempts) {
+        // Retry budget spent. The attempt is recorded FIRST and the terminal
+        // latch only after the alert resolves, so a failed emit leaves the row
+        // in the retry query instead of consuming the one snapshot that never
+        // reached anyone.
+        const preEmit = await commitEvidenceRetryDecision(doc.ref, (fresh) => {
+          if (
+            fresh.evidenceRetryPending !== true ||
+            fresh.evidenceErased === true ||
+            fresh.evidenceRetryExhausted === true ||
+            ledgerUidDiverges(fresh, uid)
+          ) {
+            return { action: "skipped" };
+          }
+          const attempts = nonNegativeInt(fresh.evidenceRetryAttempts);
+          if (attempts < maxAttempts) return { action: "skipped" };
+          // Rows latched by an older build may still carry the query flag;
+          // take them out without minting a duplicate alert.
+          if (fresh.evidenceRetrySnapshotId) {
+            return {
+              action: "skipped",
+              alreadyAlerted: true,
+              patch: {
+                evidenceRetryPending: false,
+                lastRunAt: admin.firestore.FieldValue.serverTimestamp(),
+              },
+            };
+          }
+          return {
+            action: "exhausted",
+            attempts,
+            // Pending stays true: the alert has not landed yet.
+            patch: { lastRunAt: admin.firestore.FieldValue.serverTimestamp() },
+          };
+        });
+
+        if (preEmit.action === "exhausted") {
+          const snapshotId = evidenceSnapshotId(uid);
+          try {
+            await emitEvidenceExhaustedSnapshot({
+              uid,
+              attempts: preEmit.attempts ?? currentAttempts,
+              maxAttempts,
+              reason:
+                typeof current.evidenceFailure === "string" && current.evidenceFailure
+                  ? current.evidenceFailure
+                  : "exhausted",
+              bucket: null,
+              errorCode:
+                typeof current.evidenceRetryLastErrorCode === "string"
+                  ? current.evidenceRetryLastErrorCode
+                  : undefined,
+            });
+            await latchEvidenceExhaustion(doc.ref, uid, snapshotId);
+          } catch (err: any) {
+            // Row remains `evidenceRetryPending: true`; the next tick re-alerts.
+            console.warn(
+              `[Evidence Erasure Retry] exhaustion alert failed for ${uid}; row stays retryable:`,
+              err?.message || err
+            );
+          }
+          stats.exhausted += 1;
+        } else {
+          stats.skipped += 1;
+        }
+        continue;
+      }
+
+      let result: EvidenceErasureResult;
+      try {
+        result = await deleteEvidenceForUser(uid, storageDeps);
+      } catch (err: any) {
+        result = {
+          ok: false,
+          retryable: true,
+          reason: "failed",
+          bucket: null,
+          prefix: `support-evidence/${uid}/`,
+          filesDeleted: 0,
+          errorCode:
+            typeof err?.code === "number" || typeof err?.code === "string"
+              ? String(err.code)
+              : "unexpected",
+        };
+      }
+
+      if (result.ok) {
+        const outcome = await commitEvidenceRetryDecision(doc.ref, (fresh) => {
+          if (
+            fresh.evidenceRetryPending !== true ||
+            fresh.evidenceRetryExhausted === true ||
+            ledgerUidDiverges(fresh, uid)
+          ) {
+            return { action: "skipped" };
+          }
+          if (fresh.evidenceErased === true) {
+            return {
+              action: "skipped",
+              patch: buildSuccessPatch(fresh, 0, { countAttempt: false }),
+            };
+          }
+          return {
+            action: "erased",
+            patch: buildSuccessPatch(fresh, result.filesDeleted),
+          };
+        });
+        if (outcome.action === "erased") stats.erased += 1;
+        else stats.skipped += 1;
+        continue;
+      }
+
+      const snapshotId = evidenceSnapshotId(uid);
+      const outcome = await commitEvidenceRetryDecision(doc.ref, (fresh) => {
+        if (
+          fresh.evidenceRetryPending !== true ||
+          fresh.evidenceErased === true ||
+          fresh.evidenceRetryExhausted === true ||
+          ledgerUidDiverges(fresh, uid)
+        ) {
+          return { action: "skipped" };
+        }
+        const nextAttempts = nonNegativeInt(fresh.evidenceRetryAttempts) + 1;
+        const exhausted = !result.retryable || nextAttempts >= maxAttempts;
+        const serverTs = admin.firestore.FieldValue.serverTimestamp();
+        if (!exhausted) {
+          return {
+            action: "retried",
+            attempts: nextAttempts,
+            patch: {
+              evidenceRetryPending: true,
+              evidenceErased: false,
+              complete: false,
+              evidenceFailure: result.reason,
+              evidenceRetryAttempts: nextAttempts,
+              evidenceRetryLastErrorCode: result.errorCode ?? null,
+              evidenceLastRetryAt: serverTs,
+              lastRunAt: serverTs,
+            },
+          };
+        }
+        return {
+          action: "exhausted",
+          attempts: nextAttempts,
+          // Record the spent attempt but stay PENDING and unlatched: the
+          // terminal state is only written once the alert actually resolves.
+          patch: {
+            evidenceRetryPending: true,
+            evidenceRetryExhausted: false,
+            evidenceErased: false,
+            complete: false,
+            evidenceFailure: result.reason,
+            evidenceRetryAttempts: nextAttempts,
+            evidenceRetryLastErrorCode: result.errorCode ?? null,
+            evidenceLastRetryAt: serverTs,
+            lastRunAt: serverTs,
+          },
+        };
+      });
+
+      if (outcome.action === "retried") {
+        stats.retried += 1;
+      } else if (outcome.action === "exhausted") {
+        try {
+          await emitEvidenceExhaustedSnapshot({
+            uid,
+            attempts: outcome.attempts ?? currentAttempts + 1,
+            maxAttempts,
+            reason: result.reason,
+            bucket: result.bucket,
+            errorCode: result.errorCode,
+          });
+          await latchEvidenceExhaustion(doc.ref, uid, snapshotId);
+        } catch (err: any) {
+          // Nothing was persisted by the alert lane, so the row keeps
+          // `evidenceRetryPending: true` and the next tick retries it.
+          console.warn(
+            `[Evidence Erasure Retry] exhaustion alert failed for ${uid}; row stays retryable:`,
+            err?.message || err
+          );
+        }
+        stats.exhausted += 1;
+      } else {
+        stats.skipped += 1;
+      }
+    } catch (err: any) {
+      stats.failed += 1;
+      console.warn(
+        `[Evidence Erasure Retry] Failed processing ledger doc ${uid}:`,
+        err?.message || err
+      );
+    }
+  }
+
+  return stats;
 }

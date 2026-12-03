@@ -31,4 +31,14 @@ export {
   MIGRATION_CHUNK_LIMIT,
 } from "./guestMigration";
 export type { MigratableAddress, MigrateGuestInput, MigrationResult, MigrationCaller } from "./guestMigration";
-export { cleanupExpiredGuestSessionsWorker, onUserDeletedCleanup } from "./triggers";
+export {
+  cleanupExpiredGuestSessionsWorker,
+  onUserDeletedCleanup,
+  retryPendingEvidenceErasuresWorker,
+  EVIDENCE_RETRY_BATCH_LIMIT,
+  EVIDENCE_RETRY_MAX_ATTEMPTS,
+} from "./triggers";
+export type {
+  EvidenceRetryStats,
+  RetryPendingEvidenceErasuresOptions,
+} from "./triggers";

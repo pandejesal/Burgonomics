@@ -433,6 +433,20 @@
           "order": "DESCENDING"
         }
       ]
+    },
+    {
+      "collectionGroup": "account_pii_anonymisation",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "evidenceRetryPending",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "lastRunAt",
+          "order": "ASCENDING"
+        }
+      ]
     }
   ],
   "fieldOverrides": []

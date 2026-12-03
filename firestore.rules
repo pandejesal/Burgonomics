@@ -202,10 +202,20 @@ service cloud.firestore {
     // (settlementMath.ts:191-194), store closure (resolveStoreWrite.ts:348-352)
     // and POS sync membership.
     //
-    // `active` therefore never changes on a client write. `status` stays
-    // writable for its LIFECYCLE values (coming_soon/paused - a launch state an
-    // operator legitimately edits), but a transition INTO the gate mirrors
-    // 'active'/'inactive' is refused; the server route writes those.
+    // `active` therefore never changes on a client write. `status` is writable
+    // for its LIFECYCLE values (coming_soon/paused - a launch state an operator
+    // legitimately edits) and nothing else: the guard below is an ALLOWLIST, not
+    // a denylist of the two mirror literals.
+    //
+    // Why the allowlist: the previous check only rejected the exact strings
+    // 'active'/'inactive'. The backend consumers normalise with
+    // `.trim().toLowerCase()` - settlementMath.ts:189-194 treats 'inactive'
+    // AND 'closed' (and any case/space variant) as fee-inapplicable, and
+    // item86ingSync.ts:1554-1560 reports the POS as closed on 'paused'/
+    // 'inactive' - so a branch client writing 'INACTIVE', ' closed ', 'ACTIVE'
+    // or 'open' moved the fee and POS-gate logic while the literal comparison
+    // saw an innocent string. Enumerating dangerous variants is the same race
+    // one case-fold later, so only the two documented lifecycle values pass.
     //
     // Note that branchReopenOnUpdate() cannot cover this: it clamps
     // `acceptingOrdersStatus` on the RESULT document and the marker's presence,
@@ -225,7 +235,7 @@ service cloud.firestore {
           !request.resource.data.diff(resource.data).affectedKeys().hasAny(['status'])
           || (
             request.resource.data.get('status', null) is string
-            && !['active', 'inactive'].hasAny([request.resource.data.get('status', '')])
+            && ['coming_soon', 'paused'].hasAny([request.resource.data.get('status', '')])
           )
         );
     }
@@ -705,11 +715,12 @@ service cloud.firestore {
           'monthlyFee', 'settlementFee', 'packaging', 'packagingFee', 'royaltyPercentage', 'brandRoyaltyPercent',
           // The customer gate. `active` is the outlet's on/off switch that
           // settlementMath/resolveStoreWrite/POS-sync membership read, and
-          // `status` carries its 'active'/'inactive' lifecycle mirror. Only
+          // `status` carries its lifecycle mirror. Only
           // POST /stores/setOperatingStatus (Admin SDK) moves either. `status`
-          // is NOT in this denylist: its lifecycle values (coming_soon/paused)
-          // stay writable, and branchGateFieldsUnchanged() refuses only the
-          // transition INTO 'active'/'inactive'.
+          // is NOT in this denylist: its two lifecycle values (coming_soon/
+          // paused) stay writable, and branchGateFieldsUnchanged() is an
+          // ALLOWLIST over exactly those two - every other value, in any case
+          // or spacing, is refused for a client write.
           'active'
         ])
       ));
@@ -1188,34 +1199,28 @@ service cloud.firestore {
     // reassign. Only `updatedAt` remains writable - the reply fallback that
     // appended to `timeline` was retired (partner useTicket.addMessage goes
     // through POST /tickets/message and updateTicket throws), so a client has no
-    // legitimate resolved-ticket timeline write left.
-    // sec/rules-branch-customer-gate: every remaining `timeline` write is
-    // APPEND-ONLY. `timeline` is a list, and `hasOnly(['timeline','updatedAt'])`
-    // let a resolved ticket's history be REPLACED or EMPTIED - the audit trail
-    // of the incident was itself rewritable.
+    // legitimate timeline write left at all.
+    //
+    // TIMELINE IS SERVER-ONLY (sec/rules-status-timeline). It is absent from the
+    // mask below, so ANY client update that changes it is refused, in either
+    // direction. The earlier guard was `after.size() >= before.size() &&
+    // after.hasAll(before)` - set membership over a list of maps, not order or
+    // provenance: a client could prepend a backdated entry, reorder the trail,
+    // or replace a duplicate while every stored value survived. `hasAll` could
+    // never express "append at the end only", so the weaker path is gone rather
+    // than tightened. Both ticket routes write `timeline` with
+    // FieldValue.arrayUnion through the Admin SDK (tickets.service.ts:385/605/
+    // 958/1094, ticketReminder.scheduler.ts:214), which bypasses rules and is
+    // unaffected.
     // The allowlist also denies resolutionClaim as defence in depth; a
     // resolution lease is not present in that committed backend revision.
-    function ticketTimelineAppendOnly() {
-      let before = resource.data.get('timeline', []);
-      let after = request.resource.data.get('timeline', []);
-      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(['timeline'])
-        || (
-          before is list
-          && after is list
-          // Never shorter, and every stored entry still present.
-          && after.size() >= before.size()
-          && after.hasAll(before)
-        );
-    }
-
     function ticketWorkflowUpdateOnly() {
       return !request.resource.data.diff(resource.data).removedKeys().hasAny([
           'status', 'resolution', 'assignedTo', 'timeline', 'lastActivityAt', 'updatedAt'
         ])
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-          'status', 'resolution', 'assignedTo', 'timeline', 'lastActivityAt', 'updatedAt'
+          'status', 'resolution', 'assignedTo', 'lastActivityAt', 'updatedAt'
         ])
-        && ticketTimelineAppendOnly()
         && (
           !request.resource.data.diff(resource.data).affectedKeys().hasAny(['status'])
           || (request.resource.data.status is string
