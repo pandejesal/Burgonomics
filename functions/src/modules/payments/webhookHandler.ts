@@ -7,7 +7,7 @@ import { verifyRazorpayWebhookSignature, isSafeDocId } from "../../core/security
 import { captureErrorSnapshot } from "../../core/errors";
 import { markOrderReconciliation, claimCapturedPaymentInTx } from "./reconciliation";
 import { receiptEvidenceStamp } from "./receiptEvidence";
-import { guardCaptureFulfillment, captureGateAllowsConfirm } from "./captureFulfillment";
+import { guardCaptureFulfillment, captureGateAllowsConfirm, orderStatusCode, isTerminalOrderStatus, isOrderLifecycleConfirmedOrLater } from "./captureFulfillment";
 import { applyRefundToMonthlyFee } from "./monthlyFee";
 import { deliverCaptureRecoveryAlert, queueRefundCorrectionInTx, repairSettlementCaptureInTx } from "./settlementCaptureRecovery";
 import { settlementCaptureStamp, providerCapturedAtMs, isProviderConfirmedCapture, processedRefundMap, withoutProcessedRefund } from "../settlements/settlementMath";
@@ -917,31 +917,16 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           res.status(500).json({ error: "Automatic refund failed — retry requested" });
           return;
         }
-        // COUPON COMMIT — for a capture that will ACTUALLY be fulfilled, and for
-        // one this channel already treats as settled truth.
-        // Committing before `guardCaptureFulfillment` burned the customer's
-        // single-use coupon on a capture that was then auto-refunded (86'd item
-        // / closed branch), and a 409 from the commit aborted the refund path
-        // before the money could go back. A refunded or suppressed capture
-        // settles the slot through `settleCouponOnTerminalRefund` instead.
-        //
-        // `already_confirmed` MUST commit too (verify already accepts it): the
-        // first confirmation can write CONFIRMED and then die before its commit
-        // — every redelivery then answers `already_confirmed`, so gating the
-        // commit on `fulfillable` alone left the slot reserved FOREVER while the
-        // money had moved and the cap could oversell. `pending` stays deferred
-        // (503 above) and the compensation outcomes return above.
-        if (
-          orderData?.couponIntentId &&
-          (captureFulfillment.outcome === "fulfillable" ||
-            captureFulfillment.outcome === "already_confirmed")
-        ) {
-          if (!captureGatewayOrderId) {
-            throw new Error("Cannot resolve the gateway order of a discounted capture");
-          }
-          const { commitCouponRedemption } = await import("../coupons/couponAuthority");
-          await commitCouponRedemption(orderId, captureGatewayOrderId);
-        }
+        // COUPON COMMIT — DECIDED AFTER THE CONFIRMATION (see below). Running it
+        // here, gated on `fulfillable` OR `already_confirmed`, burned the
+        // customer's single-use coupon on a capture that was then auto-refunded:
+        // `already_confirmed` is ALSO what the gate answers for a CANCELLED /
+        // REFUNDED order, so a late capture on a terminal order committed the
+        // coupon BEFORE the late-capture refund ran. A binding mismatch then threw
+        // 409, aborting this delivery (500) before the money could go back. The
+        // commit now follows the confirm transaction, whose fresh snapshot is the
+        // only thing that can say whether the sale actually happened.
+
         // No Grill-Coins gate exists on this channel any more: redemption is
         // refused at intent creation (D31-D33), so a webhook-confirmed order can
         // never carry a coin discount to fund.
@@ -1180,6 +1165,38 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
          otpMinted = !!txOutcome?.otpMinted;
          const freshOrder = txOutcome?.fresh || orderData;
 
+        // COUPON COMMIT — only for a capture whose sale ACTUALLY happened.
+        //
+        // The decision is made on the CONFIRM transaction's fresh snapshot, so it
+        // cannot disagree with the status that was just written or preserved:
+        //   • confirmed here            → the sale happened: commit;
+        //   • suppressed, but the fresh lifecycle is CONFIRMED-or-later and NOT
+        //     terminal → the sale happened earlier (a redelivery, including the
+        //     crash-after-CONFIRMED-before-commit case): commit, idempotently;
+        //   • anything else (a terminal order, the compensation lock, a foreign
+        //     or reused capture) → NO commit. A terminal order's slot is settled
+        //     by `settleCouponOnTerminalRefund` in the suppressed branch below,
+        //     which is what gives the coupon back instead of burning it.
+        // The commit is TOTAL (flag-never-fail-payment): a coupon contradiction
+        // records a `coupon_conflicts` row and can never turn this delivery into
+        // a 500 that blocks the refund behind it.
+        const couponIntentId =
+          typeof freshOrder?.couponIntentId === "string"
+            ? freshOrder.couponIntentId
+            : typeof orderData?.couponIntentId === "string"
+              ? orderData.couponIntentId
+              : "";
+        if (
+          couponIntentId &&
+          (confirmWritten ||
+            (suppressedReason === "suppressed_later_state" &&
+              isOrderLifecycleConfirmedOrLater(freshOrder) &&
+              !isTerminalOrderStatus(freshOrder)))
+        ) {
+          const { commitCouponForFulfilledCapture } = await import("../coupons/couponAuthority");
+          await commitCouponForFulfilledCapture(orderId, captureGatewayOrderId);
+        }
+
         // No branch push here: onOrderCreatedNotificationTrigger already sent
         // the KOT alert when the order doc was created. The old code sent a
         // SECOND push per paid order (this one with a mojibake title) —
@@ -1187,11 +1204,11 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
         // intentionally unused from here on.)
 
         // BOTH approved designs hold here:
-        // - fr-checkout commits the coupon redemption BEFORE this point, in the
-        //   gateway-binding/confirm flow with the resolved gateway order id and
-        //   conflict recording (see `couponIntentId` branch above). No second,
-        //   best-effort `commitCouponRedemption(orderId)` is added here: that
-        //   would re-open the decline/replay hole fr-checkout closed.
+        // - fr-checkout commits the coupon redemption ABOVE (after the confirm
+        //   transaction, on its fresh snapshot) with the resolved gateway order
+        //   id and conflict recording. No second, best-effort
+        //   `commitCouponRedemption(orderId)` is added here: that would re-open
+        //   the decline/replay hole fr-checkout closed.
         // - fr-settlement retired per-order Razorpay Route entirely; payout is
         //   the month-end statement. Provider capture time is stamped in
         //   `basePayload` and refunds are handled below.
@@ -1244,8 +1261,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
             "./lateCaptureRefund"
           );
           const lateCapturePlan = planLateCaptureRefund(freshOrder);
-          const isCancelledOrder =
-            String(freshOrder?.status?.code ?? "").toUpperCase() === "CANCELLED";
+          const isCancelledOrder = orderStatusCode(freshOrder) === "CANCELLED";
           const lateCaptureCapture = isCancelledOrder && !!razorpayPaymentId;
           let lateCaptureRefunded = false;
           let lateCaptureRefundId: string | null = null;
@@ -1296,7 +1312,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           // `releaseCouponRedemption` refuses a gateway-bound slot, so without
           // this the slot stays `reserved` (counting against the cap) until the
           // expiry worker, which never frees a slot the gateway may capture.
-          const freshStatus = String(freshOrder?.status?.code ?? "").toUpperCase();
+          const freshStatus = orderStatusCode(freshOrder);
           if (freshStatus === "CANCELLED" || freshStatus === "REFUNDED") {
             await settleCouponForTerminalCapture(
               orderId,

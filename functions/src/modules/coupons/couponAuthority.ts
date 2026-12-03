@@ -51,6 +51,23 @@ export const COUPON_CUSTOMER_USAGE = "coupon_customer_usage";
 export const COUPON_ISSUES = "coupon_issues";
 export const COUPON_CONFLICTS = "coupon_conflicts";
 
+/**
+ * Release reasons that mean the money for this slot was RETURNED by a terminal
+ * refund (`settleCouponOnTerminalRefund`).
+ *
+ * A released slot carrying one of these must never be committed afterwards: the
+ * sale was undone and the coupon handed back to the customer, so a late
+ * `payment.captured` / `order.paid`, or an obligation drain catching up, would
+ * burn a coupon the customer still holds — and let one payment fund two sales.
+ *
+ * `gateway_non_capturable_after_ttl` is deliberately NOT a member: that release
+ * is the expiry worker proving the gateway can no longer capture, so a genuine
+ * late capture still settles the obligation.
+ */
+export const COUPON_TERMINAL_REFUND_RELEASE_REASONS: ReadonlySet<string> = new Set([
+  "capture_refunded_terminal",
+]);
+
 export { COUPON_RESERVATION_TTL_MS };
 
 export type CouponDiscountType = "percent" | "flat";
@@ -914,7 +931,11 @@ export async function reserveCoupon(params: {
  */
 function flagCommitConflict(
   tx: any,
-  reason: "commit_after_expiry" | "commit_exceeds_total_cap" | "commit_exceeds_customer_limit",
+  reason:
+    | "commit_after_expiry"
+    | "commit_exceeds_total_cap"
+    | "commit_exceeds_customer_limit"
+    | "commit_after_terminal_refund",
   redemption: CouponReservation,
   extra: Record<string, any> = {}
 ): void {
@@ -968,6 +989,11 @@ function flagCommitConflict(
  *   2. the coupon's own cap/limit would be exceeded by committing (e.g. the cap
  *      was lowered after the reservation). Live reservations were counted when
  *      they were made, so this only fires on a real contradiction.
+ *   3. the slot was RETURNED by a terminal-refund settlement
+ *      (`COUPON_TERMINAL_REFUND_RELEASE_REASONS`). The sale is over and the
+ *      coupon went back to the customer, so committing it would burn a coupon
+ *      they still hold. An expiry-worker release is NOT this: a genuine late
+ *      capture still settles it (`late` below).
  * `nowMs` is injectable for deterministic tests; production callers omit it.
  */
 export async function commitCouponRedemption(
@@ -980,6 +1006,25 @@ export async function commitCouponRedemption(
   return db.runTransaction(async (tx: any) => {
     const ref = db.collection(COUPON_REDEMPTIONS).doc(id);
     const snap = await tx.get(ref);
+    // A slot RETURNED by a terminal-refund settlement is never re-committed.
+    // Checked BEFORE the binding validation on purpose: the returned slot's
+    // binding generation may also be gone (the release of an unbound slot never
+    // wrote one), and this is a CONTRADICTION TO RECORD, not a 409 to throw —
+    // the obligation drainer and every late webhook must see durable evidence
+    // and stop, not retry for ever.
+    if (snap.exists) {
+      const returned = snap.data() as CouponReservation;
+      if (
+        returned.status === "released" &&
+        COUPON_TERMINAL_REFUND_RELEASE_REASONS.has(String(returned.releaseReason || ""))
+      ) {
+        flagCommitConflict(tx, "commit_after_terminal_refund", returned, {
+          releaseReason: returned.releaseReason ?? null,
+          capturedGateway: capturedGateway || null,
+        });
+        return "flagged";
+      }
+    }
     const binding = capturedGateway ? (await tx.get(db.collection('coupon_gateway_bindings').doc(capturedGateway))).data() : null;
     if (capturedGateway && (!binding || binding.orderId !== orderId || binding.slotId !== id || binding.gatewayOrderId !== capturedGateway)) {
       if (snap.exists) throw couponError('COUPON_CAPTURE_BINDING', 'Capture does not match the reserved gateway order.', 409);
@@ -1111,6 +1156,54 @@ export async function commitCouponRedemption(
     }
     return "committed";
   });
+}
+
+/**
+ * Commit a coupon for a capture whose sale ACTUALLY happened, and never let a
+ * coupon fault fail the payment (`flag-never-fail-payment`).
+ *
+ * `commitCouponRedemption` is a DECISION function: it THROWS on a binding
+ * generation mismatch (a real contradiction) and flags an expired / capped slot.
+ * The capture channels used to call it raw, so a 409 there aborted the caller —
+ * the webhook answered 500 and the provider retried a delivery whose money had
+ * already been decided. This wrapper turns any refusal into durable
+ * `coupon_conflicts` evidence and reports it, so the payment path continues and
+ * a human gets the contradiction instead of a log line.
+ *
+ * It never reports `committed` unless the commit really happened.
+ */
+export async function commitCouponForFulfilledCapture(
+  orderId: string,
+  capturedGateway?: string | null
+): Promise<"committed" | "noop" | "none" | "flagged"> {
+  try {
+    return await commitCouponRedemption(orderId, capturedGateway || undefined);
+  } catch (err: any) {
+    const id = couponRedemptionId(orderId);
+    const redemption = await readCouponRedemption(orderId).catch(() => null);
+    await recordCouponConflict(id, redemption, "coupon_commit_refused", {
+      code: typeof err?.code === "string" ? err.code : null,
+      detail: String(err?.message || err).slice(0, 200),
+      capturedGateway: capturedGateway || null,
+    });
+    return "flagged";
+  }
+}
+
+/**
+ * Durable, merge-only evidence that an automated lane could not settle a coupon
+ * slot (money and coupon bookkeeping disagree). Never throws: the caller's money
+ * decision is already made, so a coupon fault must not fail the lane.
+ */
+export async function flagCouponConflict(
+  orderId: string,
+  reason: string,
+  extra: Record<string, any> = {}
+): Promise<void> {
+  const id = couponRedemptionId(orderId);
+  if (!id) return;
+  const redemption = await readCouponRedemption(orderId).catch(() => null);
+  await recordCouponConflict(id, redemption, reason, extra);
 }
 
 /**
@@ -1504,6 +1597,13 @@ export async function settleCouponOnTerminalRefund(
     redemption = await readCouponRedemption(orderId);
   } catch (err: any) {
     console.warn(`[Coupons] terminal-refund coupon read failed for ${orderId}:`, err?.message || err);
+    // A transient read is NOT a settlement: leaving only a "flagged" return
+    // value meant the money was returned while the slot stayed `reserved` with
+    // no trace for a human. Record the contradiction durably (best effort — the
+    // same outage may block this write) so the lane always leaves evidence.
+    await recordCouponConflict(id, null, "coupon_settlement_read_failed", {
+      detail: String(err?.message || err).slice(0, 200),
+    });
     return "flagged";
   }
   if (!redemption) return "none";

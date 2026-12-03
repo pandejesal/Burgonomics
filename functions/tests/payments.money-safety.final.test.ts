@@ -1667,6 +1667,123 @@ describe("COUPON — commit only a capture that will be fulfilled", () => {
     expect(docOf(`coupon_redemptions/${orderId}`).status).toBe("committed");
   });
 
+  it("webhook: a late capture on a CANCELLED order refunds AND returns the coupon", async () => {
+    const orderId = "ord_cp_cancel_w";
+    const gatewayOrderId = "rzp_cp_cancel_w";
+    const paymentId = "pay_cp_cancel_w";
+    seedOrder(orderId, {
+      pricing: { grandTotal: 250, split: { branchTransferPaise: 25000 } },
+      couponIntentId: `intent_${orderId}`,
+      payment: { method: "online", label: "Pay Online", status: "pending" },
+      paymentStatus: "pending",
+      status: { code: "CANCELLED", label: "Cancelled", kind: "cancelled", terminal: true },
+      // The expiry sweep's own reason: proof no kitchen ticket exists, so the
+      // shared late-capture rule may refund automatically.
+      cancellationReason: "payment_not_completed",
+      cancelledFromStatus: "PLACED",
+    });
+    seedIntent(`intent_${orderId}`, {
+      razorpayOrderId: gatewayOrderId,
+      orderId,
+      amountPaise: 25000,
+      pricing: { grandTotal: 250, loyaltyDiscount: 0, split: { branchTransferPaise: 25000 } },
+    });
+    seedCouponState(orderId, gatewayOrderId);
+
+    const payload = capturedPayload(orderId, gatewayOrderId, paymentId, 25000);
+    const call = mockReqRes(payload, signWebhook(JSON.stringify(payload)));
+    await handleRazorpayWebhook(call.req, call.res);
+
+    // The money went back, and the coupon was NOT burned on a sale that will
+    // never happen: the slot is returned to the customer.
+    expect(call.out().statusCode).toBe(200);
+    expect(anyRefundPost()).toBe(1);
+    expect(control.refundPosts[0].paymentId).toBe(paymentId);
+    expect(orderOf(orderId).status).toMatchObject({ code: "CANCELLED" });
+    expect(docOf(`coupon_redemptions/${orderId}`).status).toBe("released");
+    expect(docOf(`coupon_redemptions/${orderId}`).releaseReason).toBe("capture_refunded_terminal");
+    expect(docOf(`coupon_stats/${CODE}`).committed).toBe(0);
+    expect(docOf(`coupon_obligations/${orderId}`).status).toBe("released");
+  });
+
+  it("webhook: a coupon binding refusal cannot block a terminal-order refund", async () => {
+    const orderId = "ord_cp_cancel_bad";
+    const gatewayOrderId = "rzp_cp_cancel_bad";
+    const paymentId = "pay_cp_cancel_bad";
+    seedOrder(orderId, {
+      pricing: { grandTotal: 250, split: { branchTransferPaise: 25000 } },
+      couponIntentId: `intent_${orderId}`,
+      payment: { method: "online", label: "Pay Online", status: "pending" },
+      paymentStatus: "pending",
+      status: { code: "CANCELLED", label: "Cancelled", kind: "cancelled", terminal: true },
+      cancellationReason: "payment_not_completed",
+      cancelledFromStatus: "PLACED",
+    });
+    seedIntent(`intent_${orderId}`, {
+      razorpayOrderId: gatewayOrderId,
+      orderId,
+      amountPaise: 25000,
+      pricing: { grandTotal: 250, loyaltyDiscount: 0, split: { branchTransferPaise: 25000 } },
+    });
+    // The gateway generation record is MISSING: a commit of this slot is refused
+    // (409 COUPON_CAPTURE_BINDING). Before this fix that 409 escaped the webhook
+    // and answered 500 BEFORE the refund, so the provider retried a delivery
+    // whose money never went back.
+    seedCouponState(orderId, gatewayOrderId, { binding: false });
+
+    const payload = capturedPayload(orderId, gatewayOrderId, paymentId, 25000);
+    const call = mockReqRes(payload, signWebhook(JSON.stringify(payload)));
+    await handleRazorpayWebhook(call.req, call.res);
+
+    expect(call.out().statusCode).toBe(200);
+    expect(anyRefundPost()).toBe(1);
+    expect(control.refundPosts[0].paymentId).toBe(paymentId);
+
+    const redemption = docOf(`coupon_redemptions/${orderId}`);
+    expect(redemption.status).not.toBe("committed");
+    expect(docOf(`coupon_stats/${CODE}`).committed).toBe(0);
+    // The contradiction is recorded for a human instead of thrown at the payer.
+    expect(redemption.status).toBe("reserved");
+    expect(docOf(`coupon_conflicts/${orderId}`)).toMatchObject({
+      reason: "coupon_settlement_binding_mismatch",
+      state: "review",
+    });
+  });
+
+  it("webhook: a string-typed CANCELLED status still refunds and settles the coupon", async () => {
+    // `status` exists in BOTH shapes in this datastore. A reader that only looks
+    // at `status.code` sees "" for a string-typed document, so the terminal
+    // branch was skipped entirely: no late-capture refund, no coupon settlement.
+    const orderId = "ord_cp_cancel_str";
+    const gatewayOrderId = "rzp_cp_cancel_str";
+    const paymentId = "pay_cp_cancel_str";
+    seedOrder(orderId, {
+      pricing: { grandTotal: 250, split: { branchTransferPaise: 25000 } },
+      couponIntentId: `intent_${orderId}`,
+      payment: { method: "online", label: "Pay Online", status: "pending" },
+      paymentStatus: "pending",
+      status: "CANCELLED",
+      cancellationReason: "payment_not_completed",
+      cancelledFromStatus: "PLACED",
+    });
+    seedIntent(`intent_${orderId}`, {
+      razorpayOrderId: gatewayOrderId,
+      orderId,
+      amountPaise: 25000,
+      pricing: { grandTotal: 250, loyaltyDiscount: 0, split: { branchTransferPaise: 25000 } },
+    });
+    seedCouponState(orderId, gatewayOrderId);
+
+    const payload = capturedPayload(orderId, gatewayOrderId, paymentId, 25000);
+    const call = mockReqRes(payload, signWebhook(JSON.stringify(payload)));
+    await handleRazorpayWebhook(call.req, call.res);
+
+    expect(call.out().statusCode).toBe(200);
+    expect(anyRefundPost()).toBe(1);
+    expect(docOf(`coupon_redemptions/${orderId}`).status).toBe("released");
+    expect(docOf(`coupon_stats/${CODE}`).committed).toBe(0);
+  });
+
   it("verify: an auto-refunded (86'd) capture leaves the coupon uncommitted", async () => {
     const orderId = "ord_cp_86_v";
     const gatewayOrderId = "rzp_cp_86_v";

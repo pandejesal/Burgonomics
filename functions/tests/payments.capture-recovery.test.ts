@@ -898,3 +898,210 @@ describe("REVIEW: owed compensation, pagination and the attempt budget", () => {
     expect(second.retried).toBe(0);
   });
 });
+
+// ===========================================================================
+// RECOVERY x COUPON. A capture this sweep finishes must leave the coupon slot
+// settled (committed, returned, or flagged for a human) and must always stamp
+// the REAL gateway order — an empty id made the obligation drainer skip the row
+// on every tick until the TTL freed the slot for a second order.
+// ===========================================================================
+describe("recovery: a compensated or recovered capture settles its coupon", () => {
+  const CODE = "REC50";
+
+  const seedCouponSlot = (orderId: string, gatewayOrderId: string, over: any = {}) => {
+    const expiresAtMs = Date.now() + 60 * 60_000;
+    docs.set(`coupons/${CODE}`, {
+      code: CODE,
+      active: true,
+      discountType: "flat",
+      value: 50,
+      minOrder: 0,
+      branchScope: "all",
+      totalCap: 1,
+      ...(over.coupon ?? {}),
+    });
+    docs.set(`coupon_stats/${CODE}`, {
+      code: CODE,
+      committed: 0,
+      reservations: { [orderId]: { expiresAtMs, held: true } },
+    });
+    docs.set(`coupon_customer_usage/${CODE}__cust_rec`, {
+      code: CODE,
+      customerId: "cust_rec",
+      committed: 0,
+      reservations: { [orderId]: { expiresAtMs, held: true } },
+    });
+    docs.set(`coupon_redemptions/${orderId}`, {
+      code: CODE,
+      orderId,
+      customerId: "cust_rec",
+      branchId: BRANCH,
+      discount: 50,
+      status: "reserved",
+      paymentIntentId: `intent_${orderId}`,
+      gatewayOrderId,
+      version: 1,
+      reservedAtMs: Date.now(),
+      expiresAtMs,
+    });
+    docs.set(`coupon_obligations/${orderId}`, {
+      code: CODE,
+      orderId,
+      customerId: "cust_rec",
+      paymentIntentId: `intent_${orderId}`,
+      gatewayOrderId,
+      slotId: orderId,
+      version: 1,
+      status: "pending",
+      createdAtMs: Date.now(),
+    });
+    if (over.binding !== false) {
+      docs.set(`coupon_gateway_bindings/${gatewayOrderId}`, {
+        orderId,
+        slotId: orderId,
+        gatewayOrderId,
+        version: 1,
+        code: CODE,
+        customerId: "cust_rec",
+      });
+    }
+  };
+
+  /**
+   * The crash this lane exists for: the gate was decided `fulfillable`, and the
+   * process died BEFORE any confirmation stamped the capture binding. So the
+   * order carries no `payment.razorpayOrderId` and still looks unpaid.
+   */
+  const seedUnconfirmedGate = (
+    orderId: string,
+    paymentId: string,
+    state: "checking" | "fulfillable",
+    ageMs: number
+  ) => {
+    const order = docs.get(`orders/${orderId}`);
+    docs.set(`orders/${orderId}`, {
+      ...order,
+      payment: { method: "online", status: "pending" },
+      paymentStatus: "pending",
+      couponIntentId: `intent_${orderId}`,
+      captureFulfillment: { state, paymentId, atMs: Date.now() - ageMs, attempts: 1 },
+      captureFulfillmentState: state,
+    });
+    delete (docs.get(`orders/${orderId}`) as any)["payment.status"];
+  };
+
+  it("confirms, commits the coupon once, and stamps the REAL gateway order", async () => {
+    seedPaidOrder("ord_rec_cp", "rzp_rec_cp", "pay_rec_cp");
+    seedCouponSlot("ord_rec_cp", "rzp_rec_cp");
+    seedUnconfirmedGate("ord_rec_cp", "pay_rec_cp", "fulfillable", CAPTURE_RECOVERY_AFTER_MS + 60_000);
+
+    const stats = await recoverStuckCaptureFulfilments();
+    expect(stats.confirmed).toBe(1);
+    expect(stats.failed).toBe(0);
+
+    const order = orderOf("ord_rec_cp")!;
+    expect(order.status.code).toBe("CONFIRMED");
+    // The captured gateway order, in BOTH storage shapes — never "".
+    expect(order.payment.razorpayOrderId).toBe("rzp_rec_cp");
+    expect(order["payment.razorpayOrderId"]).toBe("rzp_rec_cp");
+
+    // EXACTLY one commit, and the obligation is closed.
+    expect(docs.get("coupon_redemptions/ord_rec_cp")!.status).toBe("committed");
+    expect(docs.get(`coupon_stats/${CODE}`)!.committed).toBe(1);
+    expect(docs.get("coupon_obligations/ord_rec_cp")!.status).toBe("settled");
+
+    // The single-use coupon is spent: a second order cannot take the slot.
+    const { reserveCoupon } = await import("../src/modules/coupons/couponAuthority");
+    await expect(
+      reserveCoupon({
+        code: CODE,
+        orderId: "ord_rec_cp_next",
+        customerId: "cust_rec",
+        branchId: BRANCH,
+        foodSubtotal: 500,
+        expectedDiscount: 50,
+        paymentIntentId: "pi_ord_rec_cp_next",
+      })
+    ).rejects.toMatchObject({ code: "COUPON_EXHAUSTED" });
+  });
+
+  it("settles the coupon of an already-confirmed order instead of leaving it reserved", async () => {
+    // A confirmation wrote CONFIRMED and died before its coupon commit; every
+    // later attempt sees `already_confirmed`. This sweep is the last automatic
+    // chance to close the obligation.
+    seedPaidOrder("ord_rec_rep", "rzp_rec_rep", "pay_rec_rep");
+    seedCouponSlot("ord_rec_rep", "rzp_rec_rep");
+    const order = docs.get("orders/ord_rec_rep");
+    docs.set("orders/ord_rec_rep", {
+      ...order,
+      couponIntentId: "intent_ord_rec_rep",
+      status: { code: "CONFIRMED", label: "Order confirmed", kind: "upcoming", terminal: false },
+      captureFulfillment: {
+        state: "fulfillable",
+        paymentId: "pay_rec_rep",
+        atMs: Date.now() - CAPTURE_RECOVERY_AFTER_MS - 60_000,
+        attempts: 1,
+      },
+      captureFulfillmentState: "fulfillable",
+    });
+
+    const stats = await recoverStuckCaptureFulfilments();
+    expect(stats.failed).toBe(0);
+    expect(docs.get("coupon_redemptions/ord_rec_rep")!.status).toBe("committed");
+    expect(docs.get(`coupon_stats/${CODE}`)!.committed).toBe(1);
+    expect(docs.get("coupon_obligations/ord_rec_rep")!.status).toBe("settled");
+  });
+
+  it("a compensation completed by the sweep returns the coupon slot", async () => {
+    seedPaidOrder("ord_rec_refund", "rzp_rec_refund", "pay_rec_refund", {
+      couponIntentId: "intent_ord_rec_refund",
+    });
+    seedCouponSlot("ord_rec_refund", "rzp_rec_refund");
+    stallGate(
+      "ord_rec_refund",
+      "pay_rec_refund",
+      "refund_pending",
+      CAPTURE_RECOVERY_AFTER_MS + 60_000
+    );
+
+    const stats = await recoverStuckCaptureFulfilments();
+    expect(stats.refunded).toBe(1);
+    expect(refundPostCount()).toBe(1);
+
+    const redemption = docs.get("coupon_redemptions/ord_rec_refund")!;
+    expect(redemption.status).toBe("released");
+    expect(redemption.releaseReason).toBe("capture_refunded_terminal");
+    expect(docs.get(`coupon_stats/${CODE}`)!.committed).toBe(0);
+    expect(docs.get("coupon_obligations/ord_rec_refund")!.status).toBe("released");
+  });
+
+  it("an exhausted compensation leaves a coupon conflict row, never a silent reservation", async () => {
+    seedPaidOrder("ord_rec_exh", "rzp_rec_exh", "pay_rec_exh", {
+      couponIntentId: "intent_ord_rec_exh",
+    });
+    seedCouponSlot("ord_rec_exh", "rzp_rec_exh");
+    const order = docs.get("orders/ord_rec_exh");
+    docs.set("orders/ord_rec_exh", {
+      ...order,
+      captureFulfillment: {
+        state: "refund_exhausted",
+        paymentId: "pay_rec_exh",
+        atMs: Date.now() - CAPTURE_RECOVERY_AFTER_MS - 60_000,
+        attempts: CAPTURE_GATE_MAX_ATTEMPTS,
+        detail: "p1",
+      },
+      captureFulfillmentState: "refund_exhausted",
+    });
+
+    await recoverStuckCaptureFulfilments();
+
+    // Nothing is released (the money is still held) and nothing is committed
+    // (no sale settled): the contradiction is recorded for a human.
+    expect(docs.get("coupon_redemptions/ord_rec_exh")!.status).toBe("reserved");
+    expect(docs.get("coupon_conflicts/ord_rec_exh")).toMatchObject({
+      reason: "coupon_compensation_exhausted",
+      state: "review",
+    });
+    expect(docs.get("coupon_obligations/ord_rec_exh")!.status).toBe("flagged");
+  });
+});
