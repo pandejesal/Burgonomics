@@ -28,6 +28,7 @@ import { calculateOrderPricing, assertCatalogLinesSellable, CalculateOrderPricin
 import {
   couponRedemptionId,
   commitCouponRedemption,
+  commitCouponForFulfilledCapture,
   isCouponRefusal,
   reserveCouponInTx,
   settleCouponOnTerminalRefund,
@@ -36,6 +37,8 @@ import {
   guardCaptureFulfillment,
   captureGateAllowsConfirm,
   isOrderLifecycleConfirmedOrLater,
+  isTerminalOrderStatus,
+  orderStatusCode,
 } from "./captureFulfillment";
 import { PAYMENT_INTENT_TTL_MS } from "./lifetimes";
 import { resolveBranchId } from "./branchResolver";
@@ -2349,6 +2352,62 @@ export async function verifyPayment(
 }
 
 /**
+ * The REAL gateway order id a capture belongs to, for the recovery lane.
+ *
+ * Recovery only knows the internal order and the captured payment id; the
+ * channel that made the fulfilment decision died before it stamped the gateway
+ * order. Writing `""` (the old behaviour) was worse than writing nothing: the
+ * order then claimed an empty `payment.razorpayOrderId`, and the coupon
+ * obligation drainer's binding check (`obligation.gatewayOrderId !== gateway`)
+ * skipped it on EVERY tick — so the redemption stayed `reserved`, its TTL freed
+ * the slot, and a single-use coupon could fund a second order.
+ *
+ * Sources, in order of authority (all server-written):
+ *   1. the recorded capture binding on the order (`payment.razorpayOrderId`);
+ *   2. the verify channel's in-flight marker (`paymentAttempt.razorpayOrderId`);
+ *   3. the payment intent the order names (`couponIntentId` is that document id);
+ *   4. the coupon redemption / obligation generation (gateway-bound checkouts).
+ *
+ * Returns "" when none can be proven. Callers must not invent one.
+ */
+async function resolveCapturedGatewayOrderId(
+  orderData: Record<string, any>
+): Promise<string> {
+  const recorded = readRecordedPaymentField(orderData, "razorpayOrderId");
+  if (recorded) return recorded;
+
+  const attemptId = orderData?.paymentAttempt?.razorpayOrderId;
+  if (typeof attemptId === "string" && attemptId) return attemptId;
+
+  const orderId = typeof orderData?.id === "string" ? orderData.id : "";
+  const intentKey =
+    typeof orderData?.couponIntentId === "string" ? orderData.couponIntentId : "";
+  try {
+    if (intentKey && db && typeof db.collection === "function") {
+      const snap = await db.collection("payment_intents").doc(intentKey).get();
+      const id = snap?.exists ? (snap.data() as any)?.razorpayOrderId : undefined;
+      if (typeof id === "string" && id) return id;
+    }
+    if (orderId && db && typeof db.collection === "function") {
+      const slotId = couponRedemptionId(orderId);
+      for (const collection of ["coupon_redemptions", "coupon_obligations"]) {
+        const snap = await db.collection(collection).doc(slotId).get();
+        const id = snap?.exists ? (snap.data() as any)?.gatewayOrderId : undefined;
+        if (typeof id === "string" && id) return id;
+      }
+    }
+  } catch (err: any) {
+    // Unprovable is not fatal here: the coupon settlement below flags the
+    // contradiction, and the confirmation must still not be lost.
+    console.warn(
+      `[Capture Recovery] gateway-order lookup failed for order ${orderId || "(unknown)"}:`,
+      err?.message || err
+    );
+  }
+  return "";
+}
+
+/**
  * RECOVERY-ONLY confirmation (scheduled capture-gate sweep).
  *
  * Used when a paid order's fulfilment decision is `fulfillable` but no channel
@@ -2380,6 +2439,57 @@ export async function completeRecoveredCapture(args: {
     if (!snap.exists) return false;
     const orderData = ((snap.data() || {}) as Record<string, any>) || {};
 
+    // The REAL gateway order this capture belongs to. NEVER empty: the old code
+    // read one field and passed `""` when it was absent, which stamped an empty
+    // `payment.razorpayOrderId`. The obligation drainer's binding check then
+    // skipped that order on every tick (`obligation.gatewayOrderId !== ""`), the
+    // 25 h TTL freed the coupon slot, and a single-use coupon could fund a
+    // second order. See `resolveCapturedGatewayOrderId`.
+    const gatewayOrderId = await resolveCapturedGatewayOrderId(orderData);
+
+    // The coupon this order's price depended on (absent for an ordinary order).
+    // `couponIntentId` is the payment intent's document id, so it is also the
+    // way home to the gateway order above.
+    const couponIntentId =
+      typeof orderData?.couponIntentId === "string" ? orderData.couponIntentId : "";
+
+    /**
+     * Close the coupon bookkeeping of a recovered capture. Total by design: the
+     * money decision has already been made, so a coupon fault must never fail the
+     * recovery. On a TERMINAL order the slot is settled (returned) and never
+     * committed — the sale will not happen.
+     */
+    const settleRecoveredCoupon = async (terminal: boolean): Promise<void> => {
+      if (!couponIntentId && !gatewayOrderId) return;
+      try {
+        if (terminal) {
+          await settleCouponOnTerminalRefund(orderId, couponIntentId || undefined);
+          return;
+        }
+        const outcome = await commitCouponForFulfilledCapture(orderId, gatewayOrderId || undefined);
+        if (outcome === "flagged") {
+          await captureErrorSnapshot({
+            source: "payments",
+            severity: "high",
+            message: `Recovered capture for order ${orderId} could not commit its coupon — flagged in coupon_conflicts for reconciliation`,
+            orderId,
+            razorpayPaymentId,
+          }).catch(() => undefined);
+        }
+      } catch (err: any) {
+        // `commitCouponForFulfilledCapture` already converts refusals; this is a
+        // datastore fault. The order is still recovered — never throw it away.
+        await captureErrorSnapshot({
+          source: "payments",
+          severity: "high",
+          message: `Coupon settlement failed for recovered capture on order ${orderId} — usage may be unsettled (${err?.message || err})`,
+          orderId,
+          razorpayPaymentId,
+          errorStack: err?.stack,
+        }).catch(() => undefined);
+      }
+    };
+
     // The transactional lock inside finishVerifiedPayment still applies; this
     // pre-check keeps "already confirmed" idempotent and cheap.
     if (!captureGateAllowsConfirm(orderData, razorpayPaymentId)) return false;
@@ -2387,11 +2497,7 @@ export async function completeRecoveredCapture(args: {
     // ALREADY CONFIRMED (a replay): there is nothing to confirm, but leaving the
     // `fulfillable` mirror behind keeps this order in the recovery page forever.
     // Retire it and report success — the job is done, not skipped.
-    const lifecycleCode = String(
-      typeof orderData?.status === "string"
-        ? orderData.status
-        : orderData?.status?.code ?? ""
-    ).toUpperCase();
+    const lifecycleCode = orderStatusCode(orderData);
     const alreadyConfirmed =
       isOrderLifecycleConfirmedOrLater(orderData) ||
       orderData?.paymentStatus === "completed" ||
@@ -2404,10 +2510,14 @@ export async function completeRecoveredCapture(args: {
         },
         { merge: true }
       );
+      // A confirmation can write CONFIRMED and then die before its coupon
+      // commit; every later capture is `already_confirmed`, so THIS is the last
+      // automatic chance to close the obligation. A terminal order is settled
+      // instead — it must never be committed (the money is going back).
+      await settleRecoveredCoupon(isTerminalOrderStatus(orderData));
       return true;
     }
 
-    const razorpayOrderId = readRecordedPaymentField(orderData, "razorpayOrderId") || "";
     const capturedPaise =
       Number(orderData?.payment?.capturedAmountPaise) ||
       Number(orderData?.["payment.capturedAmountPaise"]) ||
@@ -2420,12 +2530,17 @@ export async function completeRecoveredCapture(args: {
       orderRef,
       orderData,
       orderId,
-      razorpayOrderId,
+      razorpayOrderId: gatewayOrderId,
       razorpayPaymentId,
       transferResult,
       capturedAmountPaise: capturedPaise,
     });
     if (!finished?.success) return false;
+
+    // THE RECOVERED FULFILMENT OWES ITS COUPON. Confirming and ringing the
+    // kitchen without committing the redemption left the slot `reserved` while
+    // the payment was real — the exact double-use hole this lane closes.
+    await settleRecoveredCoupon(false);
 
     await pushConfirmedOrderToPos(orderId);
     await captureErrorSnapshot({
@@ -2859,7 +2974,11 @@ async function finishVerifiedPayment(args: {
         // (it is the audit trail and the compensation lock).
         captureFulfillmentState: "confirmed",
         "payment.razorpayPaymentId": razorpayPaymentId,
-        "payment.razorpayOrderId": razorpayOrderId,
+        // NEVER stamp an empty gateway id: a recovered capture whose gateway
+        // order could not be proven must not claim one (the coupon obligation
+        // drainer keys its binding check on this field). The real id is
+        // resolved by `resolveCapturedGatewayOrderId`.
+        ...(razorpayOrderId ? { "payment.razorpayOrderId": razorpayOrderId } : {}),
         "payment.verifiedAt": admin.firestore.FieldValue.serverTimestamp(),
         // F2: the gateway payment's own creation time (ms) — the monthly-fee
         // month is decided by when the customer paid, not by our clock.
@@ -2893,7 +3012,7 @@ async function finishVerifiedPayment(args: {
             : {}),
           status: "completed",
           razorpayPaymentId,
-          razorpayOrderId,
+          ...(razorpayOrderId ? { razorpayOrderId } : {}),
           transactionId: razorpayPaymentId,
           ...(capturedPaiseStamp !== undefined
             ? { capturedAmountPaise: capturedPaiseStamp }
@@ -3003,7 +3122,7 @@ async function finishVerifiedPayment(args: {
     const auditId = `aud_${Date.now()}_${razorpayPaymentId.substring(0, 10)}`;
     await db.collection("payment_audits").doc(auditId).set({
       orderId,
-      razorpayOrderId,
+      razorpayOrderId: razorpayOrderId || null,
       razorpayPaymentId,
       status: "success",
       action: "payment_captured",

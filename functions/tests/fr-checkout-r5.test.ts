@@ -127,3 +127,110 @@ describe("r5 post-TTL gateway verification", () => {
     expect(result.released).toBe(0);
   });
 });
+
+/**
+ * A CONTRADICTION must leave the lane. The drainer used to count every refusal in
+ * memory only (`result.flagged += 1`) and leave the obligation `pending`, so the
+ * NEXT sweep retried exactly the same impossible row — for ever, with nothing but
+ * a log line to show for it. Each case below is run twice: the second run must
+ * find nothing left to retry.
+ */
+describe("obligation drainer: a contradiction becomes terminal evidence", () => {
+  /** The order was captured on a gateway order the slot is not bound to. */
+  const seedCapturedOnDifferentGateway = () => {
+    seed("rzp_abandoned");
+    h.docs.set("orders/ord", {
+      paymentChannel: "razorpay",
+      paymentStatus: "completed",
+      payment: { status: "completed", razorpayOrderId: "rzp_other" },
+      "payment.razorpayOrderId": "rzp_other",
+      status: { code: "CONFIRMED" },
+    });
+  };
+
+  it("flags a gateway drift instead of retrying the same mismatch every sweep", async () => {
+    seedCapturedOnDifferentGateway();
+
+    const first = await drainCouponObligations(10, { nowMs: NOW });
+    expect(first.committed).toBe(0);
+    expect(first.flagged).toBe(1);
+    // Terminal for the lane, and the contradiction is readable by a human.
+    expect(h.docs.get("coupon_obligations/ord").status).toBe("flagged");
+    expect(h.docs.get("coupon_conflicts/ord")).toMatchObject({
+      reason: "obligation_gateway_drift",
+      state: "review",
+      obligationGatewayOrderId: "rzp_abandoned",
+      orderGatewayOrderId: "rzp_other",
+    });
+    // Usage was NOT invented: the slot is untouched.
+    expect(h.docs.get("coupon_redemptions/ord").status).toBe("reserved");
+
+    const second = await drainCouponObligations(10, { nowMs: NOW });
+    expect(second.flagged).toBe(0);
+    expect(second.committed).toBe(0);
+  });
+
+  it("flags a release whose fence has moved, instead of retrying the same generation", async () => {
+    seed();
+    // The binding generation moved on (a competing release / a re-reservation), so
+    // `releaseExpiredGatewaySlot` refuses with the obligation's own version and no
+    // retry of THIS row can ever succeed.
+    h.docs.set("coupon_gateway_bindings/rzp_abandoned", {
+      orderId: "ord", slotId: "ord", gatewayOrderId: "rzp_abandoned",
+      version: 2, code: "R5", customerId: "cust",
+    });
+
+    const first = await drainCouponObligations(10, { nowMs: NOW, gatewayVerifier: verifier("non_capturable") });
+    expect(first.released).toBe(0);
+    expect(first.flagged).toBe(1);
+    expect(h.docs.get("coupon_obligations/ord").status).toBe("flagged");
+    expect(h.docs.get("coupon_conflicts/ord")).toMatchObject({
+      reason: "obligation_release_mismatch",
+      state: "review",
+      slotId: "ord",
+    });
+    expect(h.docs.get("coupon_redemptions/ord").status).toBe("reserved");
+
+    const second = await drainCouponObligations(10, { nowMs: NOW, gatewayVerifier: verifier("non_capturable") });
+    expect(second.flagged).toBe(0);
+  });
+
+  it("flags a captured obligation whose coupon commit is refused, instead of throwing every sweep", async () => {
+    seed();
+    // The generation record is gone: the commit raises 409 COUPON_CAPTURE_BINDING.
+    // Called RAW, that throw only reached the drainer's in-memory counter.
+    h.docs.delete("coupon_gateway_bindings/rzp_abandoned");
+    h.docs.set("orders/ord", {
+      paymentChannel: "razorpay",
+      paymentStatus: "completed",
+      payment: { status: "completed", razorpayOrderId: "rzp_abandoned" },
+      status: { code: "CONFIRMED" },
+    });
+
+    const first = await drainCouponObligations(10, { nowMs: NOW });
+    expect(first.committed).toBe(0);
+    expect(first.flagged).toBe(1);
+    expect(h.docs.get("coupon_obligations/ord").status).toBe("flagged");
+    expect(h.docs.get("coupon_conflicts/ord")).toMatchObject({
+      reason: "coupon_commit_refused",
+      state: "review",
+    });
+    expect(h.docs.get("coupon_stats/R5")?.committed ?? 0).toBe(0);
+
+    const second = await drainCouponObligations(10, { nowMs: NOW });
+    expect(second.flagged).toBe(0);
+  });
+
+  it("keeps a provider OUTAGE retryable but visible, so it is neither lost nor silent", async () => {
+    seed();
+    const boom = async () => { throw new Error("provider 500"); };
+    await drainCouponObligations(10, { nowMs: NOW, gatewayVerifier: boom });
+    // Incomplete evidence: a later tick can still release, so the hold stays...
+    expect(h.docs.get("coupon_obligations/ord").status).toBe("pending");
+    // ...but the fault is on record instead of living only in the return value.
+    expect(h.docs.get("coupon_conflicts/ord")).toMatchObject({
+      reason: "obligation_verifier_error",
+      state: "review",
+    });
+  });
+});
