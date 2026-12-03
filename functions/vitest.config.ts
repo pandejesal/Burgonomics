@@ -8,6 +8,27 @@ import path from "path";
 // resolves. No behavior change for existing suites — identical module code.
 export default defineConfig({
   test: {
+    // TIMEOUT POLICY — budgets import/worker cost, not slow assertions.
+    //
+    // Measured on this host (2 physical cores / 4 threads, ~12GB): because
+    // isolate stays on, every test FILE gets a fresh forked worker and pays a
+    // cold transform+import of its module graph. A single full run forks
+    // hundreds of workers against those 4 threads, so import cost is
+    // contended and spiky: a suite whose body takes 5ms can report
+    // "Test timed out in 5000ms" purely from module loading, then pass alone.
+    // That is a false red, and it burns real debugging time on every run.
+    //
+    // 20s/60s absorbs that import+setup cost. It is NOT permission to tolerate
+    // a slow assertion: a test that needs more than ~1s of its OWN work is
+    // still wrong — split it, or inject/fake the thing being awaited. Do not
+    // raise these numbers to cover a hang, and never add retries: retries turn
+    // a reproducible failure into an intermittent one.
+    //
+    // Emulator-backed suites still override hookTimeout on the CLI
+    // (`--hookTimeout=120000` in package.json) because booting emulators is
+    // genuinely minutes-long work; that override only raises the budget.
+    testTimeout: 20_000,
+    hookTimeout: 60_000,
     // Files run in separate PROCESSES, not threads.
     //
     // Several suites declare a capability as a module-load side effect because
