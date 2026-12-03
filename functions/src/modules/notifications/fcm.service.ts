@@ -89,6 +89,36 @@ export async function markNotificationsRead(
 }
 
 /**
+ * What a dispatch can PROVE. `delivered` is a provider acknowledgement count:
+ * inbox persistence is reported separately and is NOT delivery.
+ */
+export interface FCMDispatchReport {
+  /** At least one transport ACK (customer multicast / staff send). */
+  delivered: boolean;
+  /**
+   * The customer inbox row was written. The customer can read the message in
+   * the app, but no device was reached — callers must not treat this as a push.
+   */
+  inboxPersisted: boolean;
+  inboxRef: string | null;
+  successCount: number;
+  failureCount: number;
+  /** Every candidate token was suppressed by canonical device prefs. */
+  suppressedAll: boolean;
+}
+
+function emptyDispatchReport(): FCMDispatchReport {
+  return {
+    delivered: false,
+    inboxPersisted: false,
+    inboxRef: null,
+    successCount: 0,
+    failureCount: 0,
+    suppressedAll: false,
+  };
+}
+
+/**
  * Dispatches high-priority push notifications via FCM and writes to in-app
  * notification center.
  *
@@ -100,8 +130,21 @@ export async function markNotificationsRead(
  * row is written BEFORE FCM by the shared multicast primitive (data carries
  * only purpose/category/recipientUid/ref). Topic/staff sends read zero prefs
  * and write no inbox row.
+ *
+ * TRUTH: the returned flag is DELIVERY truth (a transport ACK), never inbox
+ * persistence. A persisted inbox row with a dead/absent transport reports
+ * `delivered: false`; use `dispatchFCMWithReport` when the inbox fallback
+ * matters to the caller.
  */
 export async function dispatchFCM(params: FCMDispatchParams): Promise<boolean> {
+  const report = await dispatchFCMWithReport(params);
+  return report.delivered;
+}
+
+/** Same dispatch, with the inbox-fallback signal kept SEPARATE from delivery. */
+export async function dispatchFCMWithReport(
+  params: FCMDispatchParams
+): Promise<FCMDispatchReport> {
   const { topic, token, title, body, data, sound, recipientUid, badge } = params;
   const approved = await resolveSend({
     purpose: params.purpose,
@@ -151,24 +194,42 @@ export async function dispatchFCM(params: FCMDispatchParams): Promise<boolean> {
 
   // Customer account send: the shared primitive persists the inbox row before
   // FCM, applies canonical device prefs and verifies token ownership.
+  //
+  // A recipient with no device token is still routed through the primitive so
+  // the inbox row lands and the delivery state records `no_devices` — the inbox
+  // is a real channel, but it is reported as a fallback, never as delivery.
   if (approved.kind === "customer") {
-    if (!token || !approved.recipientUid) return false;
-    const result = await sendMulticastFcm([token], basePayload, approved.recipientUid, {
-      purpose: approved.purpose,
-      actor: params.actor,
-    });
-    return result.successCount > 0 || result.inboxPersisted === true;
+    if (!approved.recipientUid) return emptyDispatchReport();
+    const result = await sendMulticastFcm(
+      token ? [token] : [],
+      basePayload,
+      approved.recipientUid,
+      { purpose: approved.purpose, actor: params.actor }
+    );
+    return {
+      delivered: result.successCount > 0,
+      inboxPersisted: result.inboxPersisted === true,
+      inboxRef: result.inboxRef ?? null,
+      successCount: result.successCount,
+      failureCount: result.failureCount,
+      suppressedAll: result.suppressedAll === true,
+    };
   }
 
   if (approved.kind === "system") {
-    if (!approved.recipientUid) return false;
+    if (!approved.recipientUid) return emptyDispatchReport();
     const result = await sendMulticastFcm(
       token ? [token] : approved.tokens,
       { ...basePayload, data: { ...(data || {}), type: "badge_clear", badge: "0" } },
       approved.recipientUid,
       { purpose: SYSTEM_PURPOSE }
     );
-    return result.successCount > 0;
+    return {
+      ...emptyDispatchReport(),
+      delivered: result.successCount > 0,
+      successCount: result.successCount,
+      failureCount: result.failureCount,
+    };
   }
 
   // Staff operational: topic or single staff token. No inbox, no prefs.
@@ -176,18 +237,20 @@ export async function dispatchFCM(params: FCMDispatchParams): Promise<boolean> {
   // never touches `messaging` directly (contract §2, enforced by
   // tests/notifications.transport-boundary.test.ts).
   if (topic) {
-    return sendFcmMessage(
+    const delivered = await sendFcmMessage(
       { ...basePayload, topic },
       { purpose: STAFF_PURPOSE, actor: params.actor }
     );
+    return { ...emptyDispatchReport(), delivered };
   }
   if (token) {
-    return sendFcmMessage(
+    const delivered = await sendFcmMessage(
       { ...basePayload, token },
       { purpose: STAFF_PURPOSE, actor: params.actor }
     );
+    return { ...emptyDispatchReport(), delivered };
   }
-  return false;
+  return emptyDispatchReport();
 }
 
 /** Re-exported for sibling senders that only need the type guard. */

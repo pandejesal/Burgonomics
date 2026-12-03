@@ -1,7 +1,7 @@
 import { db } from "../../core/firebase";
 import * as admin from "firebase-admin";
 import * as logger from "firebase-functions/logger";
-import { pushToCustomer } from "../notifications/fcmClient";
+import { pushToCustomer, type CustomerPushReport } from "../notifications/fcmClient";
 
 /**
  * Customer-facing support publishers (contract N-07 / §10 + §11).
@@ -18,9 +18,11 @@ import { pushToCustomer } from "../notifications/fcmClient";
  *   never a second push, and a failed push is never retried into a duplicate.
  * - Dispatch happens after the caller's DB commit — never inside
  *   `runTransaction` (the ticket service calls these after its write resolves).
- * - Delivery is never claimed: `pushToCustomer` writes the inbox row and the
- *   OS push but returns no provider acknowledgement, so the ledger records
- *   `unknown`. Only a result-returning core sender could upgrade that.
+ * - Delivery is recorded from the core sender's REPORT: `sent` only when a
+ *   transport acknowledged at least one device, `suppressed` when prefs withheld
+ *   every token, `failed` on a zero-delivery outcome (the inbox row may still
+ *   exist — that is the fallback, not a delivery), and `unknown` when no report
+ *   came back at all (a legacy sender or a thrown send).
  * - Push failure never throws into the caller: a persisted message stays
  *   persisted even when the push fails.
  */
@@ -53,17 +55,16 @@ export interface CustomerAccountNotification {
 }
 
 /**
- * What a sender can PROVE. `sent`/`suppressed` are deliberately absent: the
- * core sender returns no provider acknowledgement, so those labels would be
- * claims this module cannot support.
+ * What a sender can PROVE. `sent` and `suppressed` are only ever recorded when
+ * the core sender returned a report that supports them.
  */
-export type DeliveryOutcome = "failed" | "unknown";
+export type DeliveryOutcome = "sent" | "suppressed" | "failed" | "unknown";
 
 export interface AccountSendResult {
   readonly outcome: DeliveryOutcome;
-  /** Inbox ref, when the core sender reports one (it does not, today). */
+  /** Inbox ref, when the core sender reports one. */
   readonly ref?: string;
-  /** Non-PII diagnostic label (e.g. `no_provider_ack`, `sender_threw`). */
+  /** Non-PII diagnostic label (e.g. `zero_delivery`, `sender_threw`). */
   readonly detail?: string;
 }
 
@@ -127,6 +128,32 @@ function isAlreadyExistsError(err: unknown): boolean {
 }
 
 /**
+ * Maps the core sender's report onto the ledger outcome. A caller using an older
+ * mocked sender that returns nothing keeps the historical `unknown` label rather
+ * than inventing a delivery claim.
+ */
+function accountResultFromPush(
+  report: CustomerPushReport | null | undefined
+): AccountSendResult {
+  if (!report) return { outcome: "unknown", detail: "no_provider_ack" };
+  const ref = report.inboxRef ?? undefined;
+  if (!report.attempted) {
+    return { outcome: "unknown", detail: report.reason ?? "not_attempted", ref };
+  }
+  if (report.delivered) {
+    return { outcome: "sent", detail: "provider_accepted", ref };
+  }
+  if (report.suppressedAll) {
+    return { outcome: "suppressed", detail: "suppressed_by_prefs", ref };
+  }
+  return {
+    outcome: "failed",
+    detail: report.inboxPersisted ? "inbox_only_no_device" : "zero_delivery",
+    ref,
+  };
+}
+
+/**
  * Sends one customer account notification. Never throws: a transport failure
  * is a reported outcome, not an exception that could roll back a caller's
  * already-committed message.
@@ -140,7 +167,7 @@ export async function dispatchCustomerAccountNotification(
     return { outcome: "failed", detail: "missing_recipient" };
   }
   try {
-    await pushToCustomer(
+    const report = await pushToCustomer(
       request.recipientUid,
       request.title,
       request.body,
@@ -149,10 +176,7 @@ export async function dispatchCustomerAccountNotification(
       { type: request.type, targetId: request.targetId },
       { purpose: request.purpose }
     );
-    // `pushToCustomer` returns void: the push may have been delivered,
-    // suppressed, or dropped with no tokens. Without a provider ACK the only
-    // honest label is `unknown` (contract §15).
-    return { outcome: "unknown", detail: "no_provider_ack" };
+    return accountResultFromPush(report);
   } catch (err) {
     logger.warn("[Support Notifications] Account send failed; persisted message is unaffected", {
       purpose: request.purpose,

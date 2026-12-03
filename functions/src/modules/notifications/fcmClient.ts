@@ -538,11 +538,45 @@ export interface CustomerPushOptions {
 }
 
 /**
+ * What a customer push can PROVE. `delivered` is a provider ACK count — the
+ * inbox row is reported separately and never counted as a device delivery.
+ */
+export interface CustomerPushReport {
+  /** True when a transport call was actually attempted. */
+  attempted: boolean;
+  delivered: boolean;
+  inboxPersisted: boolean;
+  inboxRef: string | null;
+  successCount: number;
+  failureCount: number;
+  /** Every candidate token was suppressed by canonical device prefs. */
+  suppressedAll: boolean;
+  /** Non-PII reason when nothing was attempted. */
+  reason?: "missing_recipient" | "no_db" | "sender_threw";
+}
+
+function emptyCustomerPushReport(reason: CustomerPushReport["reason"]): CustomerPushReport {
+  return {
+    attempted: false,
+    delivered: false,
+    inboxPersisted: false,
+    inboxRef: null,
+    successCount: 0,
+    failureCount: 0,
+    suppressedAll: false,
+    reason,
+  };
+}
+
+/**
  * Customer push by users/{uid} fcmTokens.
  *
  * Gate -> inbox ref (before FCM) -> ledger ownership -> canonical prefs ->
  * chunked send. Critical sends still fail closed on a zero-delivery outcome,
  * except when the customer explicitly suppressed the category.
+ *
+ * Returns the delivery truth so callers can alert when the money record moved
+ * but the customer was never told; `inboxPersisted` stays a separate signal.
  */
 export async function pushToCustomer(
   customerId: string | undefined,
@@ -550,7 +584,7 @@ export async function pushToCustomer(
   body: string,
   data: Record<string, string>,
   opts: CustomerPushOptions = {}
-): Promise<void> {
+): Promise<CustomerPushReport> {
   try {
     // Gate even when the uid is missing: a customer purpose with no resolved
     // recipient quarantines with zero transport calls, never a silent no-op.
@@ -566,13 +600,13 @@ export async function pushToCustomer(
     }
     if (!customerId || !db || typeof db.collection !== "function") {
       if (opts.critical) throw new Error("FCM unavailable — critical notification cannot be sent");
-      return;
+      return emptyCustomerPushReport(!customerId ? "missing_recipient" : "no_db");
     }
     const safeBody = truncatePushText(body);
     const badge = typeof opts.badge === "number" ? opts.badge : await getUnreadCount(customerId);
     const userDoc = await db.collection("users").doc(customerId).get();
     const fcmTokens: string[] = userDoc.data()?.fcmTokens || [];
-    await sendMulticastFcm(
+    const result = await sendMulticastFcm(
       fcmTokens,
       {
         notification: { title, body: safeBody },
@@ -586,10 +620,20 @@ export async function pushToCustomer(
       customerId,
       { purpose: approved.purpose, actor: opts.actor, critical: opts.critical }
     );
+    return {
+      attempted: true,
+      delivered: result.successCount > 0,
+      inboxPersisted: result.inboxPersisted === true,
+      inboxRef: result.inboxRef ?? null,
+      successCount: result.successCount,
+      failureCount: result.failureCount,
+      suppressedAll: result.suppressedAll === true,
+    };
   } catch (err: any) {
     if (opts.critical) {
       throw err;
     }
     console.warn("[FCM] Customer push failed (non-blocking):", err?.message || err);
+    return emptyCustomerPushReport("sender_threw");
   }
 }

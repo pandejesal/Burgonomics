@@ -20,7 +20,15 @@ import {
   planCancelRefundObligation,
 } from "../orders/cancelRefundObligation";
 import { hasServerPaymentChannel, requiresServerCaptureForKitchen } from "../orders/paymentGate";
-import { claimAdmissionNotice, isNotifiableCustomer, releaseAdmissionNotice } from "./admission";
+import {
+  ADMISSION_RECEIPTS,
+  claimAdmissionNotice,
+  isNotifiableCustomer,
+  markAdmissionNoticeSent,
+  parseAdmissionReceiptId,
+  releaseAdmissionNotice,
+  renewStaleAdmissionLease,
+} from "./admission";
 
 const REGION = "asia-south1";
 
@@ -99,46 +107,10 @@ async function announceAdmittedOrder(
 
   // --- Kitchen acoustic KOT chime -------------------------------------------
   if (await claimAdmissionNotice(orderId, "kitchen_kot", { branchId, source })) {
-    try {
-      const kotMessage = buildKotAlertMessage(branchId, {
-        id: orderId,
-        orderNumber: orderLabelOf(order, orderId),
-        fulfillmentType: order.fulfillment || order.fulfillmentType || "DELIVERY",
-        totalAmount: order.totals?.grandTotal || order.pricing?.grandTotal || order.total || 0,
-        tableNumber: order.tableNumber,
-      });
-
-      const sent = await sendFcmMessage(kotMessage, {
-        purpose: "operational",
-        actor: TRUSTED_SERVER_ACTOR,
-        critical: true,
-      });
-      if (sent) {
-        console.log(`[onOrderAdmission] Dispatched acoustic KOT alert to branch_${branchId}_orders`);
-      } else {
-        // Loop 5: kitchen got no acoustic alert — snapshot so ops can
-        // investigate / re-push; never pretend the chime went out.
-        await captureErrorSnapshot({
-          source: "notifications",
-          severity: "high",
-          message: `KOT push for order ${orderId} returned false (no transport or mock) — kitchen may be silent`,
-          orderId,
-          branchId,
-        });
-      }
-    } catch (err: any) {
-      // The chime did NOT go out: release the receipt so a retry is still owed.
-      await releaseAdmissionNotice(orderId, "kitchen_kot");
-      console.error("[onOrderAdmission] Failed to dispatch KOT notification:", err?.message || err);
-      await captureErrorSnapshot({
-        source: "notifications",
-        severity: "high",
-        message: `KOT push notification failed for order ${orderId} — kitchen may be blind`,
-        orderId,
-        branchId,
-        errorStack: err?.stack,
-      });
-    }
+    const delivered = await deliverKitchenKot(orderId, order, branchId);
+    // A receipt that actually delivered is never retried by the stale-lease
+    // sweep; a failed one keeps its claim (the snapshot is the operator path).
+    if (delivered) await markAdmissionNoticeSent(orderId, "kitchen_kot");
   }
 
   // --- Customer admission confirmation -------------------------------------
@@ -159,43 +131,140 @@ async function announceAdmittedOrder(
 
   if (!(await claimAdmissionNotice(orderId, "customer_confirmed", { customerId }))) return;
 
-  try {
-    if (typeof db.collection === "function") {
-      const userDoc = await db.collection("users").doc(customerId).get();
-      const fcmTokens: string[] = userDoc.data()?.fcmTokens || [];
-      const confirmMessage = buildCustomerOrderUpdateMessage(
-        fcmTokens[0] || "",
-        {
-          id: orderId,
-          orderNumber: orderLabelOf(order, orderId),
-          fulfillmentType: order.fulfillment || order.fulfillmentType || "delivery",
-          storeName: order.store?.name || "Burgonomics",
-          etaMinutes: order.etaMinutes,
-          deliveryPartnerName: order.deliveryPartner?.name,
-          allVeg: order.allVeg === true ? true : undefined,
-          refundInitiated: order.refundStatus === "refunded" || order.refundStatus === "INITIATED" ? true : undefined,
-          paymentMethod: order.payment?.method,
-        },
-        statusCode || "PLACED"
-      );
-      // Zero tokens is not a reason to lose the message: the shared sender
-      // persists the inbox row first, then no transport call happens.
-      await sendMulticastFcm(
-        fcmTokens,
-        {
-          notification: confirmMessage.notification,
-          data: confirmMessage.data,
-          android: confirmMessage.android,
-          apns: confirmMessage.apns,
-        },
-        customerId,
-        { purpose: "orderUpdates", actor: TRUSTED_SERVER_ACTOR, critical: true }
-      );
-    }
-  } catch (err: any) {
-    // Give the claim back so a retry can deliver it WITHOUT re-ringing the
-    // kitchen (the kitchen receipt is a separate, already-claimed document).
+  const outcome = await deliverCustomerConfirmation(
+    orderId,
+    order,
+    customerId,
+    statusCode,
+    branchId
+  );
+  if (outcome.delivered) {
+    await markAdmissionNoticeSent(orderId, "customer_confirmed", { deliveredVia: "push" });
+  } else if (outcome.inboxPersisted) {
+    // The inbox row is written BEFORE the transport, so it is real proof the
+    // customer can read the message in-app. Mark it sent (no duplicate row on a
+    // retry) but never call it a delivered push.
+    await markAdmissionNoticeSent(orderId, "customer_confirmed", {
+      deliveredVia: "inbox_only",
+    });
+  } else {
+    // Neither channel worked: give the claim back so a later retry can deliver.
     await releaseAdmissionNotice(orderId, "customer_confirmed");
+  }
+}
+
+/** The kitchen chime. Never throws; a false result is a snapshot, not silence. */
+async function deliverKitchenKot(
+  orderId: string,
+  order: any,
+  branchId: string
+): Promise<boolean> {
+  try {
+    const kotMessage = buildKotAlertMessage(branchId, {
+      id: orderId,
+      orderNumber: orderLabelOf(order, orderId),
+      fulfillmentType: order.fulfillment || order.fulfillmentType || "DELIVERY",
+      totalAmount: order.totals?.grandTotal || order.pricing?.grandTotal || order.total || 0,
+      tableNumber: order.tableNumber,
+    });
+
+    const sent = await sendFcmMessage(kotMessage, {
+      purpose: "operational",
+      actor: TRUSTED_SERVER_ACTOR,
+      critical: true,
+    });
+    if (sent) {
+      console.log(`[onOrderAdmission] Dispatched acoustic KOT alert to branch_${branchId}_orders`);
+      return true;
+    }
+    // Loop 5: kitchen got no acoustic alert — snapshot so ops can
+    // investigate / re-push; never pretend the chime went out.
+    await captureErrorSnapshot({
+      source: "notifications",
+      severity: "high",
+      message: `KOT push for order ${orderId} returned false (no transport or mock) — kitchen may be silent`,
+      orderId,
+      branchId,
+    });
+    return false;
+  } catch (err: any) {
+    // Do NOT release the receipt: the sweep owns retry-then-park. Deleting it
+    // here removed the only retry handle (so the chime was lost forever) AND let
+    // a later redelivery take a fresh claim and double-chime. The claim is kept
+    // unsent, so the lease sweep re-sends once after expiry and parks it after
+    // the budget; a redelivered trigger finds the receipt and stays silent.
+    console.error("[onOrderAdmission] Failed to dispatch KOT notification:", err?.message || err);
+    await captureErrorSnapshot({
+      source: "notifications",
+      severity: "high",
+      message: `KOT push notification failed for order ${orderId} — kitchen may be blind`,
+      orderId,
+      branchId,
+      errorStack: err?.stack,
+    });
+    return false;
+  }
+}
+
+/**
+ * The customer "Order Confirmed!" push. Delivery truth only — inbox persistence
+ * is reported separately because it is not a device delivery. Never throws.
+ */
+async function deliverCustomerConfirmation(
+  orderId: string,
+  order: any,
+  customerId: string,
+  statusCode: string,
+  branchId?: string
+): Promise<{ delivered: boolean; inboxPersisted: boolean }> {
+  try {
+    if (typeof db.collection !== "function") {
+      return { delivered: false, inboxPersisted: false };
+    }
+    const userDoc = await db.collection("users").doc(customerId).get();
+    const fcmTokens: string[] = userDoc.data()?.fcmTokens || [];
+    const confirmMessage = buildCustomerOrderUpdateMessage(
+      fcmTokens[0] || "",
+      {
+        id: orderId,
+        orderNumber: orderLabelOf(order, orderId),
+        fulfillmentType: order.fulfillment || order.fulfillmentType || "delivery",
+        storeName: order.store?.name || "Burgonomics",
+        etaMinutes: order.etaMinutes,
+        deliveryPartnerName: order.deliveryPartner?.name,
+        allVeg: order.allVeg === true ? true : undefined,
+        refundInitiated: order.refundStatus === "refunded" || order.refundStatus === "INITIATED" ? true : undefined,
+        paymentMethod: order.payment?.method,
+      },
+      statusCode || "PLACED"
+    );
+    // Zero tokens is not a reason to lose the message: the shared sender
+    // persists the inbox row first, then no transport call happens.
+    const result = await sendMulticastFcm(
+      fcmTokens,
+      {
+        notification: confirmMessage.notification,
+        data: confirmMessage.data,
+        android: confirmMessage.android,
+        apns: confirmMessage.apns,
+      },
+      customerId,
+      { purpose: "orderUpdates", actor: TRUSTED_SERVER_ACTOR, critical: true }
+    );
+    const delivered = typeof result?.successCount === "number" && result.successCount > 0;
+    const inboxPersisted = result?.inboxPersisted === true;
+    if (!delivered && !inboxPersisted) {
+      await captureErrorSnapshot({
+        source: "notifications",
+        severity: "medium",
+        message: `customer order-confirmation push reached no device and wrote no inbox row for order ${orderId} — customer is silent`,
+        orderId,
+        branchId,
+        customerId,
+      }).catch(() => undefined);
+    }
+    return { delivered, inboxPersisted };
+  } catch (err: any) {
     console.error("[onOrderAdmission] Failed to dispatch customer confirmation:", err?.message || err);
     await captureErrorSnapshot({
       source: "notifications",
@@ -206,6 +275,7 @@ async function announceAdmittedOrder(
       customerId,
       errorStack: err?.stack,
     });
+    return { delivered: false, inboxPersisted: false };
   }
 }
 
@@ -505,6 +575,221 @@ export async function handleOrderStatusChanged(
       err?.message || err
     );
   }
+}
+
+export interface StaleAdmissionSweepResult {
+  /** Stale receipts examined this tick. */
+  scanned: number;
+  /** Receipts whose notice was actually re-delivered this tick. */
+  resent: number;
+  /** Receipts closed without a re-send (inbox already covers them). */
+  recovered: number;
+  /** Receipts that could not be delivered or closed this tick. */
+  failed: number;
+  /** Receipts parked after exhausting their retry budget. */
+  parked: number;
+}
+
+/** Result of the pre-retry inbox check for a customer confirmation. */
+async function customerInboxHasNotice(
+  customerId: string,
+  orderId: string
+): Promise<boolean> {
+  try {
+    const snap = await db
+      .collection("users")
+      .doc(customerId)
+      .collection("notifications")
+      .where("targetId", "==", orderId)
+      .where("purpose", "==", "orderUpdates")
+      .limit(1)
+      .get();
+    return (snap?.docs?.length ?? 0) > 0;
+  } catch (err: any) {
+    // Unreadable evidence is not proof of absence: withhold the re-send.
+    console.warn(
+      `[Admission Sweep] inbox evidence lookup failed for order ${orderId}:`,
+      err?.message || err
+    );
+    return true;
+  }
+}
+
+/**
+ * Crash-lane repair (audit: claim-then-die is an invisible, permanent miss).
+ *
+ * A process death between the claim and the send leaves a receipt past its
+ * lease with no send marker. This sweep:
+ *   - re-claims the lease ATOMICALLY, so exactly one worker may re-send;
+ *   - for a customer confirmation, refuses to re-send when the inbox row is
+ *     already there (the row is written BEFORE FCM, so its presence proves the
+ *     send was at least attempted — no duplicate inbox row, no second push);
+ *   - otherwise re-delivers ONCE and stamps the sent marker;
+ *   - leaves an operator-visible snapshot on the first retry, a high-severity
+ *     one when the retry fails, and parks the receipt after the retry budget.
+ *
+ * Never throws: a sweep fault must not kill the scheduler lock.
+ */
+export async function sweepStaleAdmissionReceipts(
+  options: { now?: number; limit?: number } = {}
+): Promise<StaleAdmissionSweepResult> {
+  const now = options.now ?? Date.now();
+  const limit = options.limit ?? 25;
+  const result: StaleAdmissionSweepResult = {
+    scanned: 0,
+    resent: 0,
+    recovered: 0,
+    failed: 0,
+    parked: 0,
+  };
+  if (!db || typeof db.collection !== "function") return result;
+
+  let docs: any[] = [];
+  try {
+    const snap = await db
+      .collection(ADMISSION_RECEIPTS)
+      .where("leaseUntilMs", "<", now)
+      .limit(limit)
+      .get();
+    docs = snap?.docs ?? [];
+  } catch (err: any) {
+    console.warn("[Admission Sweep] receipt query failed:", err?.message || err);
+    return result;
+  }
+
+  for (const doc of docs) {
+    result.scanned++;
+    const receiptKey = String(doc?.id ?? "");
+    const data = typeof doc?.data === "function" ? doc.data() ?? {} : {};
+    if (data.sentAtMs || data.deadAtMs) continue;
+
+    const parsed = parseAdmissionReceiptId(receiptKey);
+    if (!parsed) continue;
+    const { orderId, kind } = parsed;
+
+    try {
+      const renewal = await renewStaleAdmissionLease(orderId, kind, now);
+      if (renewal === "already_sent") {
+        result.recovered++;
+        continue;
+      }
+      if (renewal === "dead") {
+        result.parked++;
+        await captureErrorSnapshot(
+          {
+            source: "notifications",
+            severity: "high",
+            message: `${kind} admission receipt for order ${orderId} was never sent and has exhausted its lease retries — operator must re-push by hand`,
+            orderId,
+            context: { receiptId: receiptKey, kind },
+          },
+          { snapshotId: `admission_dead_${receiptKey}` }
+        ).catch(() => undefined);
+        continue;
+      }
+      // Lost the renewal race, still leased, or the receipt vanished.
+      if (renewal !== "renewed") continue;
+
+      // Visible from the first retry, one row per receipt (deterministic id).
+      await captureErrorSnapshot(
+        {
+          source: "notifications",
+          severity: "medium",
+          message: `${kind} admission receipt for order ${orderId} was claimed but never marked sent — lease expired, retrying once`,
+          orderId,
+          context: { receiptId: receiptKey, kind, attempts: data.attempts ?? 0 },
+        },
+        { snapshotId: `admission_stale_${receiptKey}` }
+      ).catch(() => undefined);
+
+      const orderSnap = await db.collection("orders").doc(orderId).get();
+      if (!orderSnap?.exists) {
+        result.failed++;
+        await captureErrorSnapshot(
+          {
+            source: "notifications",
+            severity: "high",
+            message: `${kind} admission receipt for order ${orderId} has no order document — cannot re-send, manual review required`,
+            orderId,
+            context: { receiptId: receiptKey, kind },
+          },
+          { snapshotId: `admission_no_order_${receiptKey}` }
+        ).catch(() => undefined);
+        continue;
+      }
+      const order = typeof orderSnap.data === "function" ? orderSnap.data() ?? {} : {};
+      const branchId = order.branchId || order.store?.id;
+
+      if (kind === "kitchen_kot") {
+        if (!branchId) {
+          result.failed++;
+          continue;
+        }
+        const delivered = await deliverKitchenKot(orderId, order, branchId);
+        if (delivered) {
+          await markAdmissionNoticeSent(orderId, kind, { deliveredVia: "lease_retry" });
+          result.resent++;
+        } else {
+          result.failed++;
+        }
+        continue;
+      }
+
+      const customerId =
+        data.customerId || order.customerId || order.userId || order.customer?.id;
+      if (!isNotifiableCustomer(customerId)) {
+        await markAdmissionNoticeSent(orderId, kind, {
+          deliveredVia: "unnotifiable_customer",
+        });
+        result.recovered++;
+        continue;
+      }
+      if (await customerInboxHasNotice(customerId, orderId)) {
+        await markAdmissionNoticeSent(orderId, kind, { recoveredFromInbox: true });
+        result.recovered++;
+        continue;
+      }
+
+      const statusCode = String(
+        typeof order.status === "object" ? order.status?.code : order.status
+      ).toUpperCase();
+      const outcome = await deliverCustomerConfirmation(
+        orderId,
+        order,
+        customerId,
+        statusCode,
+        branchId
+      );
+      if (outcome.delivered) {
+        await markAdmissionNoticeSent(orderId, kind, { deliveredVia: "lease_retry" });
+        result.resent++;
+      } else if (outcome.inboxPersisted) {
+        await markAdmissionNoticeSent(orderId, kind, { deliveredVia: "inbox_only" });
+        result.recovered++;
+      } else {
+        result.failed++;
+      }
+    } catch (err: any) {
+      result.failed++;
+      console.warn(
+        `[Admission Sweep] receipt ${receiptKey} retry failed:`,
+        err?.message || err
+      );
+      await captureErrorSnapshot(
+        {
+          source: "notifications",
+          severity: "high",
+          message: `stale admission receipt ${receiptKey} could not be retried — customer/kitchen may still be silent`,
+          orderId,
+          context: { receiptId: receiptKey, kind },
+          errorStack: err?.stack,
+        },
+        { snapshotId: `admission_retry_error_${receiptKey}` }
+      ).catch(() => undefined);
+    }
+  }
+
+  return result;
 }
 
 /**

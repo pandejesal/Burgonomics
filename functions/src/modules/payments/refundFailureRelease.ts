@@ -495,7 +495,7 @@ export async function announceFailedRefund(
     "";
   if (!recipientUid) return;
   try {
-    await dispatchCustomerAccountNotification({
+    const notice = await dispatchCustomerAccountNotification({
       purpose: "orderUpdates",
       recipientUid,
       targetId: String(outcome.orderId || ""),
@@ -505,6 +505,17 @@ export async function announceFailedRefund(
       // binding, and a lock screen must not leak order detail.
       body: "Your refund could not be completed by the bank. Our team has been alerted and will process it again — you do not need to do anything.",
     });
+    if (notice?.outcome === "failed") {
+      // Money truth is committed; the "we will process it again" promise is not
+      // visible to the customer unless a human notices this row.
+      await captureErrorSnapshot({
+        source: "payments",
+        severity: "medium",
+        message: `refund_failed notice for order ${orderId} reached zero devices — the refund release is recorded but the customer was never told`,
+        orderId: outcome.orderId,
+        customerId: recipientUid,
+      }).catch(() => undefined);
+    }
   } catch {
     // Non-blocking: the money state is already committed.
   }
