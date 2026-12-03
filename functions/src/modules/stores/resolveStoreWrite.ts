@@ -321,6 +321,23 @@ export async function resolveStoreWrite(
       );
     }
 
+    // F06: role/branch are not enough. `users/{uid}.active` is the authoritative
+    // suspension state and this writer used to ignore it, so a suspended brand
+    // owner could still rewrite the public storefront (pricing/availability).
+    // Read inside the SAME transaction as the write: a concurrent suspension
+    // makes Firestore retry with fresh state instead of committing a stale view.
+    const actorProfileSnap = await tx.get(db.collection("users").doc(actorUid));
+    const actorProfile = (actorProfileSnap?.exists ? actorProfileSnap.data() || {} : null) as
+      | Record<string, any>
+      | null;
+    if (actorProfile?.active !== true) {
+      throw new ResolveStoreWriteError(
+        403,
+        "ACCOUNT_INACTIVE",
+        "This account is not active."
+      );
+    }
+
     const finalDoc: Record<string, any> = { ...cleanDoc };
     // Pins BOTH links to the pre-write strings; a relink/removal throws here,
     // before any branch read and long before the single set() below.

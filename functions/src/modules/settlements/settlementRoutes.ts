@@ -1,5 +1,5 @@
 import type { Response } from "express";
-import type { AuthenticatedRequest } from "../../core/middleware";
+import { isAccountActive, type AuthenticatedRequest } from "../../core/middleware";
 import { SettlementError } from "./settlementService";
 import { db } from "../../core/firebase";
 
@@ -41,13 +41,19 @@ export async function settlementCaller(user: AuthenticatedRequest["user"]): Prom
   branchIds?: string[];
 } | null> {
   if (!user?.uid) return null;
+  // F06: `users/{uid}.active` is the ONLY authoritative activation state.
+  // This function used to read `admins/{uid}.active` / `.suspended`, fields no
+  // code path ever writes, so a suspended branch owner who signed in again
+  // could still dump their branch statements. Fail closed: an unreadable or
+  // inactive profile grants nothing, whatever the token claims say.
+  if (!(await isAccountActive(user.uid))) return null;
   const token = user as any;
   const staff = (await db.collection("admins").doc(user.uid).get()).data();
-  // §9: the registry is the AUTHORITY, the token is only an identity. A demoted
-  // owner loses generate/mark-paid/resolve immediately instead of when its token
-  // refreshes, and a stale brand claim cannot grant a role the registry removed.
-  // A suspended or missing registry row grants nothing (fail closed).
-  const role = staff?.active === false || staff?.suspended === true ? undefined : staff?.role;
+  // §9: the registry is the AUTHORITY for role/scope, the token is only an
+  // identity. A demoted owner loses generate/mark-paid/resolve immediately
+  // instead of when its token refreshes, and a stale brand claim cannot grant a
+  // role the registry removed. A missing registry row grants no role.
+  const role = staff?.role;
   const held = Array.isArray(staff?.branchIds)
     ? staff.branchIds
     : typeof staff?.branchId === "string"

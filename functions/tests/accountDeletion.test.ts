@@ -48,22 +48,70 @@ vi.mock("firebase-admin/messaging", async () => (await __adminModules()).messagi
 vi.mock("firebase-admin/storage", async () => (await __adminModules()).storage);
 vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appCheck);
 
-import { deleteUserAccount } from "../src/modules/auth/accountDeletion";
+import { deleteUserAccount, isRecentAuthentication } from "../src/modules/auth/accountDeletion";
 
 describe("deleteUserAccount", () => {
   beforeEach(() => {
     deleted.length = 0;
   });
 
-  it("deletes the caller's own Auth user", async () => {
+  it("deletes the caller's own Auth user after a RECENT sign-in", async () => {
     deleted.length = 0;
-    const res = await deleteUserAccount("user_1");
+    const res = await deleteUserAccount("user_1", Math.floor(Date.now() / 1000));
     expect(res).toMatchObject({ success: true, uid: "user_1" });
     expect(deleted).toContain("user_1");
   });
 
   it("refuses without an authenticated uid", async () => {
-    await expect(deleteUserAccount("")).rejects.toMatchObject({ statusCode: 401 });
+    await expect(deleteUserAccount("", Math.floor(Date.now() / 1000))).rejects.toMatchObject({
+      statusCode: 401,
+    });
     expect(deleted).toEqual([]);
+  });
+
+  // LOW (audit): requireAuth accepts any live token, so a stolen one could
+  // irreversibly delete the account. Deletion now needs a RECENT auth_time.
+  it("refuses a STALE auth_time with 401 REAUTH_REQUIRED and deletes nothing", async () => {
+    const sixMinutesAgo = Math.floor(Date.now() / 1000) - 6 * 60;
+
+    await expect(deleteUserAccount("user_1", sixMinutesAgo)).rejects.toMatchObject({
+      statusCode: 401,
+      code: "REAUTH_REQUIRED",
+    });
+    expect(deleted).toEqual([]);
+  });
+
+  it("refuses a missing or malformed auth_time (fail closed)", async () => {
+    for (const authTime of [undefined, null, "now", NaN, Infinity]) {
+      await expect(deleteUserAccount("user_1", authTime)).rejects.toMatchObject({
+        statusCode: 401,
+        code: "REAUTH_REQUIRED",
+      });
+    }
+    expect(deleted).toEqual([]);
+  });
+
+  it("refuses a FUTURE auth_time (clock-inconsistent claim)", async () => {
+    const twoMinutesAhead = Math.floor(Date.now() / 1000) + 120;
+    await expect(deleteUserAccount("user_1", twoMinutesAhead)).rejects.toMatchObject({
+      statusCode: 401,
+      code: "REAUTH_REQUIRED",
+    });
+    expect(deleted).toEqual([]);
+  });
+});
+
+describe("isRecentAuthentication", () => {
+  const now = 1_800_000_000_000; // fixed instant, seconds vs ms made explicit
+
+  it("accepts an auth_time inside the five-minute window", () => {
+    expect(isRecentAuthentication(now / 1000, now)).toBe(true);
+    expect(isRecentAuthentication(now / 1000 - 300, now)).toBe(true);
+  });
+
+  it("rejects anything older than five minutes or in the future", () => {
+    expect(isRecentAuthentication(now / 1000 - 301, now)).toBe(false);
+    expect(isRecentAuthentication(now / 1000 + 1, now)).toBe(false);
+    expect(isRecentAuthentication(undefined, now)).toBe(false);
   });
 });

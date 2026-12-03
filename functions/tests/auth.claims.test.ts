@@ -27,6 +27,16 @@ const { mockDb, mockAuth, savedDocs, customClaimsRecord, revokedTokens } = vi.ho
         delete: vi.fn(async () => {
           delete savedDocs[`${colName}/${docId}`];
         }),
+        create: vi.fn(async (data: any) => {
+          const docPath = `${colName}/${docId}`;
+          // Mirrors Firestore: create() fails when the document exists.
+          if (savedDocs[docPath] !== undefined) {
+            const err: any = new Error("6 ALREADY_EXISTS: Document already exists");
+            err.code = 6;
+            throw err;
+          }
+          savedDocs[docPath] = data;
+        }),
       }),
     }),
   };
@@ -91,6 +101,7 @@ import {
   revokeUserRole,
   APP_USER_ROLES,
 } from "../src/modules/auth/claimsManager";
+import { requireRole } from "../src/core/middleware";
 import {
   assignRoleSchema,
   setClaimsSchema,
@@ -190,6 +201,55 @@ describe("Auth Module — Claims Manager & Privilege Escalation Prevention", () 
 
       expect(customClaimsRecord[targetUid].isBrandAdmin).toBe(true);
       expect(customClaimsRecord[targetUid].isStaff).toBe(true);
+    });
+
+    // MEDIUM (audit): a first-time provision wrote role/branchIds but NEVER
+    // `active`, so isAccountActive() was false and every requireRole route
+    // 403'd the freshly provisioned operator (a phantom suspension).
+    it("initializes active === true for a FIRST-TIME provision", async () => {
+      const caller = { role: "brand_owner", isBrandAdmin: true } as any;
+      await setUserCustomClaims(
+        { targetUid: "usr_first_provision", role: "branch_staff", branchIds: ["b1"], cityIds: [] },
+        caller
+      );
+
+      expect(savedDocs["users/usr_first_provision"].role).toBe("branch_staff");
+      expect(savedDocs["users/usr_first_provision"].active).toBe(true);
+    });
+
+    it("never touches active on an EXISTING suspended profile", async () => {
+      savedDocs["users/usr_suspended"] = { role: "branch_staff", active: false };
+      await setUserCustomClaims(
+        {
+          targetUid: "usr_suspended",
+          role: "branch_owner",
+          branchIds: ["b1"],
+          cityIds: [],
+        },
+        { role: "brand_owner", isBrandAdmin: true } as any
+      );
+
+      expect(savedDocs["users/usr_suspended"].active).toBe(false);
+      expect(savedDocs["users/usr_suspended"].role).toBe("branch_owner");
+    });
+
+    it("admits a first-time provisioned account through the REAL requireRole gate", async () => {
+      const uid = "usr_route_ok";
+      await setUserCustomClaims(
+        { targetUid: uid, role: "branch_staff", branchIds: ["b1"], cityIds: [] },
+        { role: "brand_owner", isBrandAdmin: true } as any
+      );
+
+      const req: any = { user: { uid, role: "branch_staff", branchIds: ["b1"] } };
+      const res: any = { status: vi.fn(() => res), json: vi.fn(() => res) };
+      const next = vi.fn();
+
+      await requireRole(["branch_staff"])(req, res, next);
+
+      // Before the fix: 403 ACCOUNT_SUSPENDED because the profile had no
+      // `active` flag. The operator now passes.
+      expect(res.status).not.toHaveBeenCalled();
+      expect(next).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -372,9 +432,10 @@ describe("Auth Module — Claims Manager & Privilege Escalation Prevention", () 
 
   // F06 — `active` is the SERVER-OWNED suspension state. A role grant,
   // re-invite or revocation must never resurrect a suspended operator; only
-  // POST /auth/suspendStaff may flip it. This is a retained guard: it pins the
-  // absence of an `active` write in the claims setter, so a future edit that
-  // "helpfully" re-activates on assignment turns this red.
+  // POST /auth/suspendStaff may flip it. Retained guard: an EXISTING profile's
+  // value is never rewritten, so a future edit that "helpfully" re-activates
+  // on assignment turns this red. Only a FIRST-TIME provision initializes it
+  // (otherwise the profile has no activation state at all).
   describe("7. F06 — role assignment never reactivates an account", () => {
     const caller = { uid: "brand_1", role: "brand_owner", isBrandAdmin: true } as any;
 
@@ -401,12 +462,16 @@ describe("Auth Module — Claims Manager & Privilege Escalation Prevention", () 
       expect(savedDocs["users/usr_suspended_01"].suspendedBy).toBe("brand_1");
     });
 
-    it("the profile write never names `active` (server-owned field)", async () => {
+    it("a FIRST-TIME provision initializes active:true (no phantom suspension)", async () => {
+      // MEDIUM (audit): withholding `active` entirely made isAccountActive()
+      // false for every fresh operator, so requireRole 403'd them. First
+      // provision must initialize it; an EXISTING profile is still never
+      // rewritten (the two tests above/below pin that).
       await setUserCustomClaims(
         { targetUid: "usr_active_01", role: "support", branchIds: [], cityIds: [] },
         caller
       );
-      expect(savedDocs["users/usr_active_01"]).not.toHaveProperty("active");
+      expect(savedDocs["users/usr_active_01"].active).toBe(true);
     });
 
     it("revoking a role never writes `active` either", async () => {

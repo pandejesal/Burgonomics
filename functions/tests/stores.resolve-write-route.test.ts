@@ -57,7 +57,13 @@ const harness = vi.hoisted(() => {
     runTransaction: vi.fn(async (fn: any) => fn(tx)),
   };
 
-  return { savedDocs, writes, authState, mockDb, tx };
+  // F06: the route now mounts requireRole. The stub records the roles it was
+  // constructed with; the REAL middleware's suspension behaviour is covered by
+  // rbac.requireRole.behavior.test.ts and by the service's own in-transaction
+  // activation read (stores.resolve-write.test.ts).
+  const requireRole = vi.fn((_roles: string[]) => (_req: any, _res: any, next: any) => next());
+
+  return { savedDocs, writes, authState, mockDb, tx, requireRole };
 });
 
 vi.mock("firebase-admin", () => {
@@ -102,6 +108,7 @@ vi.mock("../src/core/middleware", () => ({
     if (harness.authState.uid) req.user = { uid: harness.authState.uid };
     next();
   },
+  requireRole: harness.requireRole,
 }));
 
 import { requireAuth } from "../src/core/middleware";
@@ -143,6 +150,10 @@ function seed(): void {
   harness.savedDocs[`admins/${OWNER}`] = { role: "brand_owner", branchIds: [BRANCH] };
   harness.savedDocs["admins/wrong_branch_uid"] = { role: "brand_owner", branchIds: ["other"] };
   harness.savedDocs["admins/branch_staff_uid"] = { role: "branch_staff", branchIds: [BRANCH] };
+  // F06: authoritative activation profiles for the service's in-transaction read.
+  for (const uid of [OWNER, "wrong_branch_uid", "branch_staff_uid"]) {
+    harness.savedDocs[`users/${uid}`] = { active: true };
+  }
 }
 
 const body = {
@@ -233,13 +244,14 @@ beforeEach(() => {
 });
 
 describe("registerResolveStoreWriteRoute — route-level auth gate", () => {
-  it("puts requireAuth on the fixed contract path", () => {
+  it("puts requireAuth + the suspension-aware brand-role guard on the fixed contract path", () => {
     const route = register();
     expect(route.path).toBe(RESOLVE_STORE_WRITE_PATH);
     expect(route.path).toBe("/admin/stores/resolveWrite");
-    // requireAuth + validateBody + the handler.
-    expect(route.chain).toHaveLength(3);
+    // requireAuth + requireRole + validateBody + the handler.
+    expect(route.chain).toHaveLength(4);
     expect(route.chain[0]).toBe(requireAuth);
+    expect(harness.requireRole).toHaveBeenCalledWith(["brand_owner"]);
   });
 
   it("refuses an unauthenticated caller with 403 and writes nothing", async () => {

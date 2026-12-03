@@ -17,6 +17,15 @@ const { mockDb, savedDocs, mockAuth } = vi.hoisted(() => {
       savedDocs[p] =
         options?.merge && savedDocs[p] ? { ...savedDocs[p], ...data } : data;
     }),
+    create: vi.fn(async (data: any) => {
+      const p = `${colName}/${docId}`;
+      if (savedDocs[p] !== undefined) {
+        const err: any = new Error("6 ALREADY_EXISTS: Document already exists");
+        err.code = 6;
+        throw err;
+      }
+      savedDocs[p] = data;
+    }),
   });
   const mockDb: any = {
     collection: (colName: string) => ({
@@ -28,6 +37,9 @@ const { mockDb, savedDocs, mockAuth } = vi.hoisted(() => {
     createUser: vi.fn(),
     setCustomUserClaims: vi.fn(async () => undefined),
     revokeRefreshTokens: vi.fn(async () => undefined),
+    // The Admin SDK cannot send mail; it mints the single-use link the brand
+    // delivers out of band. Returning a value proves the call happened.
+    generatePasswordResetLink: vi.fn(async (email: string) => `https://reset.example/${email}`),
   };
   return { mockDb, savedDocs, mockAuth };
 });
@@ -119,7 +131,11 @@ describe("Readiness-6: server staff invite", () => {
   });
 
   it("re-inviting an existing email updates claims instead of duplicating", async () => {
-    mockAuth.getUserByEmail.mockResolvedValueOnce({ uid: "uid_old_9" });
+    mockAuth.getUserByEmail.mockResolvedValueOnce({
+      uid: "uid_old_9",
+      emailVerified: true,
+      providerData: [{ providerId: "password" }],
+    });
     const res = await invite({ email: "veteran@burgonomics.in" });
     expect(res.invited).toBe(false);
     expect(res.uid).toBe("uid_old_9");
@@ -156,7 +172,11 @@ describe("Readiness-6: server staff invite", () => {
   // EVERY invite/re-invite, silently resurrecting a suspended operator. The
   // profile now initialises `active` only when the document does not exist yet.
   it("F06: re-inviting an EXISTING suspended profile keeps active === false", async () => {
-    mockAuth.getUserByEmail.mockResolvedValueOnce({ uid: "uid_old_9" });
+    mockAuth.getUserByEmail.mockResolvedValueOnce({
+      uid: "uid_old_9",
+      emailVerified: true,
+      providerData: [{ providerId: "password" }],
+    });
     savedDocs["users/uid_old_9"] = { role: "branch_staff", active: false };
 
     const res = await invite({ email: "veteran@burgonomics.in" });
@@ -174,5 +194,72 @@ describe("Readiness-6: server staff invite", () => {
 
     expect(res.invited).toBe(true);
     expect(savedDocs["users/uid_new_active"].active).toBe(true);
+  });
+
+  // MEDIUM (audit): `getUserByEmail` returns ANY account owning the address,
+  // including one the attacker self-registered before the invite. Granting
+  // staff claims to that account hands over the brand's authority.
+  describe("reusing a pre-existing account", () => {
+    it("refuses an unverified SELF-REGISTERED password account with 409 and grants nothing", async () => {
+      mockAuth.getUserByEmail.mockResolvedValueOnce({
+        uid: "uid_attacker",
+        emailVerified: false,
+        providerData: [{ providerId: "password" }],
+      });
+
+      await expect(invite({ email: "attacker@burgonomics.in" })).rejects.toMatchObject({
+        statusCode: 409,
+        code: "STAFF_INVITE_EMAIL_UNVERIFIED",
+      });
+
+      expect(mockAuth.setCustomUserClaims).not.toHaveBeenCalled();
+      expect(mockAuth.revokeRefreshTokens).not.toHaveBeenCalled();
+      expect(mockAuth.generatePasswordResetLink).not.toHaveBeenCalled();
+      expect(savedDocs["users/uid_attacker"]).toBeUndefined();
+      expect(savedDocs["admins/uid_attacker"]).toBeUndefined();
+    });
+
+    it("refuses an unverified account whose providers are unknown (fail closed)", async () => {
+      mockAuth.getUserByEmail.mockResolvedValueOnce({
+        uid: "uid_unknown",
+        emailVerified: false,
+      });
+
+      await expect(invite({ email: "unknown@burgonomics.in" })).rejects.toMatchObject({
+        statusCode: 409,
+      });
+      expect(mockAuth.setCustomUserClaims).not.toHaveBeenCalled();
+    });
+
+    it("accepts a VERIFIED existing account, revoking sessions and minting a credential link", async () => {
+      mockAuth.getUserByEmail.mockResolvedValueOnce({
+        uid: "uid_verified",
+        emailVerified: true,
+        providerData: [{ providerId: "password" }],
+      });
+
+      const res = await invite({ email: "verified@burgonomics.in" });
+
+      expect(res.invited).toBe(false);
+      expect(res.uid).toBe("uid_verified");
+      expect(mockAuth.revokeRefreshTokens).toHaveBeenCalledWith("uid_verified");
+      expect(mockAuth.generatePasswordResetLink).toHaveBeenCalledWith("verified@burgonomics.in");
+      expect(res.passwordResetLink).toBe("https://reset.example/verified@burgonomics.in");
+      expect(mockAuth.setCustomUserClaims).toHaveBeenCalled();
+    });
+
+    it("accepts an unverified BRAND-ISSUED account (created by Admin SDK, never signed in)", async () => {
+      mockAuth.getUserByEmail.mockResolvedValueOnce({
+        uid: "uid_brand_issued",
+        emailVerified: false,
+        providerData: [],
+      });
+
+      const res = await invite({ email: "pending@burgonomics.in" });
+
+      expect(res.invited).toBe(false);
+      expect(mockAuth.setCustomUserClaims).toHaveBeenCalled();
+      expect(res.passwordResetLink).toBeDefined();
+    });
   });
 });

@@ -34,6 +34,46 @@ export interface InviteStaffResult {
   role: string;
   /** True when a new Auth account was created; false when claims were applied to an existing one. */
   invited: boolean;
+  /**
+   * Present only when an EXISTING account was reused. Single-use credential
+   * link for the brand to deliver out-of-band: the Admin SDK cannot send mail,
+   * and the brand-issued credential must be the one that signs in after an
+   * invite. Never returned for a newly created account.
+   */
+  passwordResetLink?: string;
+}
+
+type ExistingAuthUser = {
+  uid: string;
+  emailVerified?: boolean;
+  providerData?: Array<{ providerId?: string }> | null;
+};
+
+/**
+ * An invite reuses whatever account already owns the address. If that account
+ * was SELF-REGISTERED (a password provider exists) and its address is not
+ * verified, the brand did not create it and must not inherit it: granting
+ * staff claims would hand the brand's authority to whoever pre-registered the
+ * address. Only an Admin-SDK-created account (`createUser`, no sign-in provider
+ * yet) is unambiguously brand-issued and may be reused while unverified.
+ * Anything we cannot prove is refused with a typed 409.
+ */
+function assertReusableExistingAccount(existing: ExistingAuthUser): void {
+  if (existing.emailVerified === true) return;
+  const providers = Array.isArray(existing.providerData) ? existing.providerData : null;
+  const brandIssued = providers !== null && providers.length === 0;
+  if (brandIssued) return;
+  const hasPasswordProvider = !!providers?.some(
+    (provider) => provider?.providerId === "password"
+  );
+  const err: any = new Error(
+    hasPasswordProvider
+      ? "That email already belongs to a self-registered account that has not verified its address. Verify or reset it before inviting."
+      : "That email already belongs to an unverified account. Verify it before inviting."
+  );
+  err.statusCode = 409;
+  err.code = "STAFF_INVITE_EMAIL_UNVERIFIED";
+  throw err;
 }
 
 type Caller =
@@ -71,10 +111,12 @@ export async function inviteStaffMember(
 
   let uid: string;
   let invited: boolean;
+  let reusedAccount: ExistingAuthUser | null = null;
   try {
     const existing = await auth.getUserByEmail(input.email);
     uid = existing.uid;
     invited = false;
+    reusedAccount = existing as ExistingAuthUser;
   } catch (err: any) {
     if (err?.code !== "auth/user-not-found") throw err;
     const created = await auth.createUser({
@@ -84,6 +126,22 @@ export async function inviteStaffMember(
     });
     uid = created.uid;
     invited = true;
+  }
+
+  // MEDIUM (audit): never grant claims to an unverified self-registered
+  // account. Runs BEFORE any claim/profile write, so a refused invite leaves
+  // the pre-existing account exactly as it was.
+  if (reusedAccount) assertReusableExistingAccount(reusedAccount);
+
+  // Reused account: kill any live session the address holder may already have
+  // and mint a single-use credential link so the BRAND-ISSUED credential is the
+  // one that signs in. `setUserCustomClaims` also revokes, but this happens
+  // first, before the claim change, and the link is generated before any claim
+  // is granted (fail closed if the credential cannot be established).
+  let passwordResetLink: string | undefined;
+  if (reusedAccount) {
+    await auth.revokeRefreshTokens(uid);
+    passwordResetLink = await auth.generatePasswordResetLink(input.email);
   }
 
   // F06: NEVER silently reactivate. The old write stamped `active: true` with
@@ -130,5 +188,12 @@ export async function inviteStaffMember(
     metadata: { email: input.email, role, invited, branchIds: input.branchIds },
   });
 
-  return { success: true, uid, email: input.email, role, invited };
+  return {
+    success: true,
+    uid,
+    email: input.email,
+    role,
+    invited,
+    ...(passwordResetLink ? { passwordResetLink } : {}),
+  };
 }
