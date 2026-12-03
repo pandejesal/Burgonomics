@@ -1154,11 +1154,29 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
          // A signed payment.captured is terminal even when verify/recovery
          // already confirmed the order (written:false). Resolve inside its own
          // transaction with a fresh read so no later writer can downgrade it.
+         //
+         // TOTAL: the capture is already decided by the transaction above and the
+         // refund/settlement branch below has NOT run yet, so a repair outage (or
+         // a lost alert transport) must never reject this delivery. A 500 here
+         // asks the provider to retry money that is already settled AND skips the
+         // late-capture refund on the same delivery. The follow-up alert lane
+         // re-reads this case on its own schedule.
          if (providerCapturedAt && razorpayPaymentId && txOutcome?.reason !== "suppressed_reused_capture") {
-           const alert = await db.runTransaction(async tx =>
-             repairSettlementCaptureInTx(tx, await tx.get(orderRef), razorpayPaymentId, providerCapturedAt)
-           );
-           if (alert) await deliverCaptureRecoveryAlert(orderId, alert);
+           try {
+             const alert = await db.runTransaction(async tx =>
+               repairSettlementCaptureInTx(tx, await tx.get(orderRef), razorpayPaymentId, providerCapturedAt)
+             );
+             if (alert) await deliverCaptureRecoveryAlert(orderId, alert);
+           } catch (err: any) {
+             await captureErrorSnapshot({
+               source: "payments",
+               severity: "high",
+               message: `Settlement capture repair failed for order ${orderId} (payment ${razorpayPaymentId}) after the confirmation — delivery continues so the refund path can run`,
+               orderId,
+               razorpayPaymentId,
+               errorStack: err?.stack,
+             }).catch(() => undefined);
+           }
          }
          confirmWritten = !!txOutcome?.written;
          suppressedReason = txOutcome?.reason ?? suppressedReason;
@@ -1193,8 +1211,24 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
               isOrderLifecycleConfirmedOrLater(freshOrder) &&
               !isTerminalOrderStatus(freshOrder)))
         ) {
-          const { commitCouponForFulfilledCapture } = await import("../coupons/couponAuthority");
-          await commitCouponForFulfilledCapture(orderId, captureGatewayOrderId);
+          // TOTAL, like every other coupon call site on this path. `await
+          // import()` can itself reject (a cold module graph / bundling fault) and
+          // the wrapper is only total for the commit it performs — either way a
+          // coupon fault must not turn this delivery into a 500 that skips the
+          // refund below. It is recorded, never swallowed.
+          try {
+            const { commitCouponForFulfilledCapture } = await import("../coupons/couponAuthority");
+            await commitCouponForFulfilledCapture(orderId, captureGatewayOrderId);
+          } catch (err: any) {
+            await captureErrorSnapshot({
+              source: "payments",
+              severity: "high",
+              message: `Coupon commit failed for order ${orderId} (payment ${razorpayPaymentId || "unknown"}) after the confirmation — delivery continues; usage may be unsettled`,
+              orderId,
+              razorpayPaymentId: razorpayPaymentId || undefined,
+              errorStack: err?.stack,
+            }).catch(() => undefined);
+          }
         }
 
         // No branch push here: onOrderCreatedNotificationTrigger already sent

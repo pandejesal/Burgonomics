@@ -1192,15 +1192,21 @@ export async function commitCouponForFulfilledCapture(
 
 /**
  * Durable, merge-only evidence that an automated lane could not settle a coupon
- * slot (money and coupon bookkeeping disagree). Never throws: the caller's money
- * decision is already made, so a coupon fault must not fail the lane.
+ * slot (money and coupon bookkeeping disagree), and the TERMINAL outcome for that
+ * obligation: a human now owns it. Never throws: the caller's money decision is
+ * already made, so a coupon fault must not fail the lane.
+ *
+ * `slotId` is for callers that scan an obligation document whose id differs from
+ * `couponRedemptionId(orderId)` (the drainer always holds it): the conflict row
+ * and the obligation the human must look at are the SAME document.
  */
 export async function flagCouponConflict(
   orderId: string,
   reason: string,
-  extra: Record<string, any> = {}
+  extra: Record<string, any> = {},
+  slotId?: string
 ): Promise<void> {
-  const id = couponRedemptionId(orderId);
+  const id = slotId || couponRedemptionId(orderId);
   if (!id) return;
   const redemption = await readCouponRedemption(orderId).catch(() => null);
   await recordCouponConflict(id, redemption, reason, extra);
@@ -1528,6 +1534,30 @@ async function recordCouponConflict(
    */
   obligationStatus: "flagged" | "settled" = "flagged"
 ): Promise<void> {
+  await writeConflictRow(id, redemption, reason, extra);
+  try {
+    await db
+      .collection(COUPON_OBLIGATIONS)
+      .doc(id)
+      .set({ reason, resolvedAtMs: Date.now(), ...(obligationStatus === "flagged" ? { status: "flagged" } : {}) }, {
+        merge: true,
+      });
+  } catch (err: any) {
+    console.warn(`[Coupons] obligation write failed for ${id}:`, err?.message || err);
+  }
+}
+
+/**
+ * The merge-only `coupon_conflicts` row on its own — the human surface for a
+ * contradiction. Never throws: the caller's money decision must not fail because
+ * its audit row could not be written.
+ */
+async function writeConflictRow(
+  id: string,
+  redemption: CouponReservation | null,
+  reason: string,
+  extra: Record<string, any>
+): Promise<void> {
   try {
     await db
       .collection(COUPON_CONFLICTS)
@@ -1546,15 +1576,54 @@ async function recordCouponConflict(
         },
         { merge: true }
       );
-    await db
-      .collection(COUPON_OBLIGATIONS)
-      .doc(id)
-      .set({ reason, resolvedAtMs: Date.now(), ...(obligationStatus === "flagged" ? { status: "flagged" } : {}) }, {
-        merge: true,
-      });
   } catch (err: any) {
     console.warn(`[Coupons] conflict row write failed for ${id}:`, err?.message || err);
   }
+}
+
+/**
+ * Durable VISIBILITY for a coupon fault that is still RETRYABLE.
+ *
+ * The obligation is deliberately left `pending`: the evidence is incomplete (a
+ * provider outage, an unreadable answer), so a later sweep can still settle it.
+ * What must NOT happen is the alternative this replaces — an in-memory counter
+ * only, so a fault that never clears was invisible AND retried for ever.
+ */
+export async function noteCouponConflict(
+  orderId: string,
+  reason: string,
+  extra: Record<string, any> = {},
+  /** The document the caller scans (defaults to the redemption id). */
+  slotId?: string
+): Promise<void> {
+  const id = slotId || couponRedemptionId(orderId);
+  if (!id) return;
+  const redemption = await readCouponRedemption(orderId).catch(() => null);
+  await writeConflictRow(id, redemption, reason, extra);
+}
+
+/**
+ * Close a durable obligation whose redemption ALREADY records the use.
+ *
+ * A commit writes the redemption and the obligation in one transaction, so this
+ * state should be unreachable — but an out-of-band write (ops repair, a migration)
+ * can leave a `pending` obligation on a `committed` slot, and the drainer would
+ * then retry the same harmless no-op on every tick for ever. Closing it keeps the
+ * lane's promise that a pending row always means real, outstanding work.
+ */
+export async function settleCouponObligation(
+  orderId: string,
+  nowMs: number = Date.now()
+): Promise<void> {
+  const id = couponRedemptionId(orderId);
+  if (!id) return;
+  await db
+    .collection(COUPON_OBLIGATIONS)
+    .doc(id)
+    .set(
+      { status: "settled", reason: "redemption_already_committed", resolvedAtMs: nowMs },
+      { merge: true }
+    );
 }
 
 /**
