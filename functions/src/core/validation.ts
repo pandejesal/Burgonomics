@@ -12,6 +12,13 @@ const nonEmptyString = z.string().min(1);
 // Infinity totals downstream. Cap matches the per-line-item ceiling.
 const optionalNonNegative = z.number().finite().min(0).max(100000).optional();
 
+// Selection identity, bounded: the same caps the cash/online option schemas
+// use. Naming the keys (instead of `.passthrough()`) means an unknown key is
+// STRIPPED rather than carried into money-adjacent logic, while the ids a real
+// cart sends (`id`/`optionId`) survive.
+const pricingSelectionId = z.string().trim().min(1).max(128);
+const pricingSelectionName = z.string().trim().max(200);
+
 const pricingLineItemSchema = z.object({
   id: z.string().min(1).optional(),
   productId: z.string().min(1).optional(),
@@ -21,10 +28,26 @@ const pricingLineItemSchema = z.object({
   price: z.number().finite().min(0).max(100000),
   quantity: z.number().int().min(1).max(99),
   customizations: z
-    .array(z.object({ price: z.number().finite().min(0).max(100000) }).passthrough())
+    .array(
+      z.object({
+        id: pricingSelectionId.optional(),
+        optionId: pricingSelectionId.optional(),
+        name: pricingSelectionName.optional(),
+        groupName: pricingSelectionName.optional(),
+        price: z.number().finite().min(0).max(100000),
+      })
+    )
     .optional(),
   modifiers: z
-    .array(z.object({ priceDelta: z.number().finite().min(0).max(100000) }).passthrough())
+    .array(
+      z.object({
+        id: pricingSelectionId.optional(),
+        optionId: pricingSelectionId.optional(),
+        name: pricingSelectionName.optional(),
+        groupName: pricingSelectionName.optional(),
+        priceDelta: z.number().finite().min(0).max(100000),
+      })
+    )
     .optional(),
 });
 
@@ -496,13 +519,24 @@ export const updateNotificationPreferencesSchema = z
 
 // Notification dispatch: exactly one of topic or token, bounded copy. The
 // purpose is an explicit, server-validated intent; `data.type` never classifies.
+//
+// `data` lands in BOTH the FCM payload (a 4 KB message cap, so an unbounded map
+// is a guaranteed transport failure) and the customer's inbox row. Keys and
+// values are capped and the entry count is bounded instead of accepting any
+// record a caller can serialize.
+export const dispatchNotificationDataSchema = z
+  .record(z.string().min(1).max(64), z.string().max(1024))
+  .refine((data) => Object.keys(data).length <= 10, {
+    message: "data must contain at most 10 entries",
+  });
+
 export const dispatchNotificationSchema = z
   .object({
     topic: z.string().min(1).max(128).optional(),
     token: z.string().min(1).max(256).optional(),
     title: z.string().min(1).max(120),
     body: z.string().min(1).max(500),
-    data: z.record(z.string(), z.string()).optional(),
+    data: dispatchNotificationDataSchema.optional(),
     purpose: z.enum(["operational", "orderUpdates", "supportReplies"]).optional(),
   })
   .strict()
@@ -603,13 +637,21 @@ export const settlementCsvSchema = z.object({
 // N1 (staging 2026-11-21): a statement that is already paid refuses a second
 // payment unless the caller sets `additionalPayment: true`. Without that flag a
 // double tap recorded a second UTR against the same statement.
+//
+// The signed amount is BOUNDED but not non-negative: `netPayablePaise` is a
+// signed balance (settlementMath.ts `branchOwes`), so a collect-back month
+// legitimately settles with a negative amount and the service itself compares
+// signs against the residual (settlementService.ts `SETTLEMENT_INVALID_AMOUNT`).
+// A `.min(0)` here would 400 the documented branch-owes-brand flow.
+const settlementPaise = z.number().int().min(-100_000_000).max(100_000_000);
+
 export const settlementMarkPaidSchema = z.object({
   statementId: nonEmptyString.max(200),
   reference: nonEmptyString.max(120),
   paidOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   note: z.string().max(500).optional(),
   additionalPayment: z.boolean().optional(),
-  settledNetPaise: z.number().int().safe().optional(),
+  settledNetPaise: settlementPaise.optional(),
 });
 
 // Franchise lead intake: customerId MUST equal the caller UID (rules bind it

@@ -42,6 +42,24 @@ import {
  * list can never advertise a promotion the caller cannot honour or change.
  */
 
+/**
+ * A priced selection exactly as the customer app sends it (cart `modifiers` /
+ * `customizations`): option id, display names, and a signed delta. Only the ids
+ * decide money — the pricing engine re-reads the catalogue price — but the
+ * shape is now CLOSED and capped. `z.array(z.any())` accepted an arbitrary
+ * object graph per selection straight into money-adjacent logic.
+ */
+const couponSelectionSchema = z.object({
+  id: z.string().trim().min(1).max(128).optional(),
+  optionId: z.string().trim().min(1).max(128).optional(),
+  name: z.string().trim().max(200).optional(),
+  groupName: z.string().trim().max(200).optional(),
+  price: z.number().finite().min(0).max(100000).optional(),
+  // Menu option data can carry a negative delta (a discounted option); the
+  // catalogue price is authoritative, so this only needs bounding, not a sign.
+  priceDelta: z.number().finite().min(-100000).max(100000).optional(),
+});
+
 export const couponQuoteSchema = z.object({
   code: z.string().trim().min(1).max(64),
   branchId: z.string().trim().min(1).max(128).optional(),
@@ -56,8 +74,8 @@ export const couponQuoteSchema = z.object({
         // M9: the priced SELECTIONS (option ids) travel with the quote, so the
         // coupon is evaluated against the same catalogue-priced basket that
         // cash create and online checkout price — not a bare base price.
-        customizations: z.array(z.any()).max(50).optional(),
-        modifiers: z.array(z.any()).max(50).optional(),
+        customizations: z.array(couponSelectionSchema).max(20).optional(),
+        modifiers: z.array(couponSelectionSchema).max(20).optional(),
       })
     )
     .min(1)
