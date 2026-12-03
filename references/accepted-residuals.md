@@ -6,16 +6,20 @@ Short, honest register of KNOWN, ACCEPTED gaps found by audits in this session
 that were deliberately NOT fixed. Each item records impact, why it was
 deferred, and the owner / next step. Nothing here is a secret; no tokens.
 
-## 1. Admin authorization — branch commercial terms readable by any branch role (Medium)
+## 1. Admin authorization — branch commercial terms readable by any branch role (FIXED 2026-12-03)
 
-- **Severity:** Medium
-- **Impact:** `branches` read is `isStaff()`, so any branch role can read every
-  outlet's `settlementFee` / `monthlyFee` / royalty fields.
-- **Why deferred:** Fix requires moving commercial terms to `branch_secrets`
-  plus a backfill plus updating server readers (`settlementMath.ts`,
-  `branchPricing.ts`) — a data migration, not a rule edit.
-- **Next step / owner:** Settlements / brand admin — design the
-  `branch_secrets` move, backfill existing outlets, then tighten the rule.
+- **Status:** FIXED 2026-12-03.
+- **What shipped:** Commercial terms (`monthlyFee`, `settlementFee`,
+  `royaltyPercentage`, `brandRoyaltyPercent`) dual-read from `branch_secrets`
+  with a fail-closed fallback; backfilled for all 28 prod branches (idempotent:
+  re-plan 0 to copy); removed from every `branches` document after proving the
+  secrets copy matched (28 cleared, re-plan 0 to remove). The partner app no
+  longer writes them to `branches`, and no branch/regional role can see them in
+  the badge, config modal or analytics statement (brand roles read
+  `branch_secrets`).
+- **Residual:** The server dual-read fallback remains in place and can be
+  removed once no legacy branch documents carry the fields (verified: none do
+  on prod).
 
 ## 2. Admin authorization — `admin_stores` key exposure (Low)
 
