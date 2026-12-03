@@ -3,7 +3,9 @@ import { onSchedule } from "firebase-functions/v2/scheduler";
 // v2/identity has no user-delete trigger — v1 auth.user().onDelete is the
 // only Auth deletion hook. (beforeUserCreated/SignedIn are create/sign-in only.)
 import * as functionsV1 from "firebase-functions/v1";
-import * as admin from "firebase-admin";
+// Only `FieldValue` is used (one call site below), so name the subpath instead
+// of pulling the whole `firebase-admin` namespace into this module's graph.
+import { FieldValue } from "firebase-admin/firestore";
 import express from "express";
 import type { Request, Response, NextFunction } from "express";
 import cors from "cors";
@@ -47,37 +49,24 @@ import {
 import { disposeRefundRequest } from "./modules/payments/refundRequests";
 import { resolveDiscrepancy } from "./modules/payments/discrepancies";
 // Franchise settlement (owner decision 2026-11-20): month-end statements.
-import {
-  exportSettlementsCsv,
-  generateSettlementStatementLocked,
-  listSettlements,
-  markSettlementPaid,
-  runMonthlySettlementScheduler,
-} from "./modules/settlements/exported";
-import {
-  sendCsvDownload,
-  settlementCaller,
-  settlementErrorResponse,
-} from "./modules/settlements/settlementRoutes";
-import { assertBrand } from "./modules/settlements/settlementService";
-import {
-  listCaptureIssues,
-  reconcileCaptureMonth,
-  resolveCaptureManually,
-  resolveCaptureNotCaptured,
-  retryCaptureRegeneration,
-  runCaptureRecoverySweep,
-} from "./modules/payments/settlementCaptureRecovery";
+// DELIBERATELY LAZY — see `loadSettlements`/`loadSettlementRoutes`/
+// `loadCaptureRecovery` below. Only the `/settlements/*` routes (brand-only) and
+// the two settlement schedulers need the stack.
+//
+// Petpooja: imported from the LEAF modules, never the barrel. The barrel also
+// re-exports the debug-only sandbox relay (`testRunner`), so a barrel import
+// made every hot KOT/stock webhook pay to parse it. The barrel export itself
+// stays for other consumers (modules/petpooja/index.ts).
 import {
   syncPetpoojaMenu,
   handlePetpoojaMenuWebhook,
   extractMenuRestId,
+} from "./modules/petpooja/menuSyncWebhook";
+import {
   handlePetpoojaStockWebhook,
   handlePetpoojaWebhook,
-  pushOrderToPetpooja,
   pushItemStockToPetpooja,
-  runPetpoojaTestScenario,
-} from "./modules/petpooja";
+} from "./modules/petpooja/item86ingSync";
 // The POS-stock divergence ledger. Imported directly (not via the barrel) so
 // the routes, their tests and the rules suite all name the same symbols.
 import {
@@ -86,7 +75,7 @@ import {
 } from "./modules/petpooja/posSyncDivergence";
 // P1-K: the staff reconciliation entry for an ambiguous KOT. Imported directly
 // (not via the barrel) so the route and its tests share one symbol.
-import { resolvePetpoojaKotAmbiguity } from "./modules/petpooja/orderPush";
+import { resolvePetpoojaKotAmbiguity, pushOrderToPetpooja } from "./modules/petpooja/orderPush";
 // Direct module import (not via the barrel): the /petpooja/menu-sync route's
 // 503-vs-400 mapping is a pure helper kept testable without booting this app.
 import { menuSyncFailureStatus, menuPushAck } from "./modules/petpooja/menuSyncWebhook";
@@ -110,31 +99,17 @@ import { retryPendingPetpoojaOrderCancelsWorker } from "./modules/petpooja/order
 // Sold-out timer: the missing reader for `products.disabledUntil` (the Partner
 // app's "86 for 2 hours / rest of day" deadline).
 import { restoreDueSoldOutItems } from "./modules/menu/soldOutTimer.scheduler";
-import {
-  getDeliveryQuote,
-  bookPorterRider,
-  handlePorterWebhook,
-  rebookPorterRider,
-  cancelPorterBooking,
-  verifyDeliveryOtp,
-  manualBranchDispatch,
-  pollActivePorterOrdersWorker,
-} from "./modules/porter/porter.service";
-import {
-  dispatchQuote,
-  dispatchBook,
-  dispatchRebook,
-  dispatchCancel,
-  confirmManualDispatchCancel,
-  savePorterManualBooking,
-  autoRebookDispatchWorker,
-  sweepStaleDispatchClaims,
-  handleDispatchWebhook,
-} from "./modules/dispatch";
-import {
-  assertDispatchReadinessIfRequired,
-  assertDispatchBookingReadinessIfRequired,
-} from "./modules/dispatch/readiness";
+// Porter is DELIBERATELY LAZY — see `loadPorter` below. The lane is retired and
+// disabled by default, yet `porter.service` is ~2,100 lines that drags the
+// dispatch webhooks, order gates, OTP and geo helpers. The routes stay (product
+// decision): only their bodies import the service.
+//
+// The multi-provider dispatch router/webhooks are lazy too (`loadDispatch`), and
+// so is `dispatch/readiness` (`loadDispatchReadiness`): importing the router's
+// barrel binds all three provider adapters at module scope, and readiness binds
+// the same three itself — the only three call sites are the Porter routes, which
+// are lazy anyway, so keeping it eager would leave the adapters on every cold
+// start for no benefit.
 import {
   pollActiveShadowfaxOrdersWorker,
   retryPendingShadowfaxCancels,
@@ -261,6 +236,37 @@ import {
   settlementCsvSchema,
   settlementMarkPaidSchema,
 } from "./core/validation";
+
+// ---------------------------------------------------------------------------
+// Lazy module loaders (cold-start budget)
+//
+// A Cloud Functions cold start parses every module reachable from this file
+// before the first request is served. Several stacks are needed by only a slice
+// of the routes, so they are imported inside the handler / scheduler BODY —
+// the same pattern `/config/app` already uses for `core/firebase` below.
+//
+//   • settlements  — `/settlements/*` (brand-only) + the monthly statement and
+//                    capture-recovery schedulers,
+//                    (`modules/settlements/exported` is the public surface and
+//                    re-exports the service, including `assertBrand`),
+//   • porter       — the retired-by-default Porter lane, the in-house manual
+//                    dispatch and the delivery-OTP routes,
+//   • dispatch     — the multi-provider router + provider webhooks
+//                    (`/dispatch/*`), whose barrel binds all three adapters,
+//   • petpooja testRunner — the debug-only sandbox relay.
+//
+// Registration is untouched: v2 `onSchedule` and `app.post` still run at module
+// load, so the exported backend specification is identical. Only the module
+// fetch is deferred to the first invocation of a function that actually needs
+// it (Node caches it, so later invocations are free).
+// ---------------------------------------------------------------------------
+const loadSettlements = () => import("./modules/settlements/exported");
+const loadSettlementRoutes = () => import("./modules/settlements/settlementRoutes");
+const loadCaptureRecovery = () => import("./modules/payments/settlementCaptureRecovery");
+const loadPorter = () => import("./modules/porter/porter.service");
+const loadDispatch = () => import("./modules/dispatch");
+const loadDispatchReadiness = () => import("./modules/dispatch/readiness");
+const loadPetpoojaTestRunner = () => import("./modules/petpooja/testRunner");
 
 // Live production-key enforcement.
 //
@@ -1223,6 +1229,7 @@ app.post(
   validateBody(petpoojaTestRunnerSchema),
   async (req: AuthenticatedRequest, res) => {
     try {
+      const { runPetpoojaTestScenario } = await loadPetpoojaTestRunner();
       const result = await runPetpoojaTestScenario(req.body, req.user);
       res.status(200).json(result);
     } catch (err: any) {
@@ -1253,6 +1260,8 @@ app.post(
 
 app.post("/porter/quote", optionalAuth, validateBody(porterQuoteSchema), async (req: AuthenticatedRequest, res) => {
   try {
+    const { assertDispatchReadinessIfRequired } = await loadDispatchReadiness();
+    const { getDeliveryQuote } = await loadPorter();
     // The direct Porter lane must obey the SAME test-window readiness gate as
     // the dispatch router. Without it this route could call a provider while a
     // dispatch mock is active or a live host is configured, and its typed
@@ -1273,6 +1282,11 @@ app.post(
   async (req: AuthenticatedRequest, res) => {
     try {
       const { orderId, staffName } = req.body;
+      const { bookPorterRider } = await loadPorter();
+      const {
+        assertDispatchReadinessIfRequired,
+        assertDispatchBookingReadinessIfRequired,
+      } = await loadDispatchReadiness();
       // Booking is gated separately from quoting: in the test window a real
       // rider may not be booked until the exclusion is explicitly confirmed.
       assertDispatchReadinessIfRequired();
@@ -1297,8 +1311,13 @@ app.post(
   async (req: AuthenticatedRequest, res) => {
     try {
       const { orderId, staffName } = req.body;
+      const {
+        assertDispatchReadinessIfRequired,
+        assertDispatchBookingReadinessIfRequired,
+      } = await loadDispatchReadiness();
       assertDispatchReadinessIfRequired();
       assertDispatchBookingReadinessIfRequired();
+      const { rebookPorterRider } = await loadPorter();
       const result = await rebookPorterRider(
         orderId,
         staffName || req.user?.email || "Branch Staff",
@@ -1319,6 +1338,7 @@ app.post(
   async (req: AuthenticatedRequest, res) => {
     try {
       const { orderId, staffName } = req.body;
+      const { cancelPorterBooking } = await loadPorter();
       const result = await cancelPorterBooking(
         orderId,
         staffName || req.user?.email || "Branch Staff",
@@ -1376,6 +1396,7 @@ function sendDispatchError(res: Response, err: any, fallback: string): void {
 
 app.post("/dispatch/quote", optionalAuth, validateBody(dispatchQuoteSchema), async (req: AuthenticatedRequest, res) => {
   try {
+    const { dispatchQuote } = await loadDispatch();
     const quote = await dispatchQuote(req.body);
     res.status(200).json(quote);
   } catch (err: any) {
@@ -1390,6 +1411,7 @@ app.post(
   validateBody(dispatchBookSchema),
   async (req: AuthenticatedRequest, res) => {
     try {
+      const { dispatchBook } = await loadDispatch();
       const result = await dispatchBook({
         ...req.body,
         staffName: req.body.staffName || req.user?.email || "Branch Staff",
@@ -1409,6 +1431,7 @@ app.post(
   validateBody(dispatchRebookSchema),
   async (req: AuthenticatedRequest, res) => {
     try {
+      const { dispatchRebook } = await loadDispatch();
       const result = await dispatchRebook({
         ...req.body,
         staffName: req.body.staffName || req.user?.email || "Branch Staff",
@@ -1428,6 +1451,7 @@ app.post(
   validateBody(dispatchPorterManualSchema),
   async (req: AuthenticatedRequest, res) => {
     try {
+      const { savePorterManualBooking } = await loadDispatch();
       const result = await savePorterManualBooking({
         ...req.body,
         staffName: req.body.staffName || req.user?.email || "Branch Staff",
@@ -1447,6 +1471,7 @@ app.post(
   validateBody(dispatchCancelSchema),
   async (req: AuthenticatedRequest, res) => {
     try {
+      const { dispatchCancel } = await loadDispatch();
       const result = await dispatchCancel({
         orderId: req.body.orderId,
         staffName: req.body.staffName || req.user?.email || "Branch Staff",
@@ -1469,6 +1494,7 @@ app.post(
   validateBody(dispatchCancelConfirmSchema),
   async (req: AuthenticatedRequest, res) => {
     try {
+      const { confirmManualDispatchCancel } = await loadDispatch();
       const result = await confirmManualDispatchCancel({
         orderId: req.body.orderId,
         staffName: req.body.staffName || req.user?.email || "Branch Staff",
@@ -1484,6 +1510,7 @@ app.post(
 
 app.post("/dispatch/webhooks/borzo", async (req, res) => {
   try {
+    const { handleDispatchWebhook } = await loadDispatch();
     // Official header is X-DV-Signature (HMAC-SHA256 with the Callback Secret
     // Key); x-borzo-signature kept as a fallback for pre-doc wiring/tests.
     const signature =
@@ -1504,6 +1531,7 @@ app.post("/dispatch/webhooks/borzo", async (req, res) => {
 
 app.post("/dispatch/webhooks/shadowfax", async (req, res) => {
   try {
+    const { handleDispatchWebhook } = await loadDispatch();
     const signature = (req.headers["x-shadowfax-signature"] as string) || "";
     const rawBody = (req as any).rawBody
       ? (req as any).rawBody.toString("utf8")
@@ -1660,6 +1688,7 @@ app.post(
 
 app.post("/porter/webhook", async (req, res) => {
   try {
+    const { handlePorterWebhook } = await loadPorter();
     const signature = req.headers["x-porter-signature"] as string;
     const rawBody = (req as any).rawBody
       ? (req as any).rawBody.toString("utf8")
@@ -1705,6 +1734,7 @@ app.post("/orders/verifyDeliveryOtp",
   async (req: AuthenticatedRequest, res) => {
     try {
       const staffName = req.user?.email || req.body.staffName || "Branch Staff";
+      const { verifyDeliveryOtp } = await loadPorter();
       const result = await verifyDeliveryOtp({ ...req.body, staffName, caller: req.user });
       res.status(200).json(result);
     } catch (err: any) {
@@ -1725,6 +1755,7 @@ app.post(
   async (req: AuthenticatedRequest, res) => {
     try {
       const staffName = req.user?.email || req.body.staffName || "Branch Staff";
+      const { manualBranchDispatch } = await loadPorter();
       const result = await manualBranchDispatch({ ...req.body, staffName, caller: req.user });
       res.status(200).json(result);
     } catch (err: any) {
@@ -1756,6 +1787,8 @@ app.post(
   requireRole(["brand_owner", "developer"]),
   validateBody(settlementGenerateSchema),
   async (req: AuthenticatedRequest, res) => {
+    const { generateSettlementStatementLocked } = await loadSettlements();
+    const { settlementCaller, settlementErrorResponse } = await loadSettlementRoutes();
     try {
       const statement = await generateSettlementStatementLocked({
         branchId: req.body.branchId,
@@ -1776,6 +1809,8 @@ app.post(
   requireAuth,
   validateBody(settlementListSchema),
   async (req: AuthenticatedRequest, res) => {
+    const { listSettlements } = await loadSettlements();
+    const { settlementCaller, settlementErrorResponse } = await loadSettlementRoutes();
     try {
       const statements = await listSettlements({
         caller: await settlementCaller(req.user),
@@ -1796,6 +1831,9 @@ app.post(
   requireAuth,
   validateBody(settlementCsvSchema),
   async (req: AuthenticatedRequest, res) => {
+    const { exportSettlementsCsv } = await loadSettlements();
+    const { sendCsvDownload, settlementCaller, settlementErrorResponse } =
+      await loadSettlementRoutes();
     try {
       const { filename, csv } = await exportSettlementsCsv({
         caller: await settlementCaller(req.user),
@@ -1818,6 +1856,9 @@ app.get(
   requireAuth,
   requireRole(["brand_owner", "developer"]),
   async (req: AuthenticatedRequest, res) => {
+    const { assertBrand } = await loadSettlements();
+    const { settlementCaller, settlementErrorResponse } = await loadSettlementRoutes();
+    const { listCaptureIssues } = await loadCaptureRecovery();
     try {
       assertBrand(await settlementCaller(req.user), "list capture issues");
       res.status(200).json({ issues: await listCaptureIssues() });
@@ -1830,6 +1871,9 @@ app.post(
   requireAuth,
   requireRole(["brand_owner", "developer"]),
   async (req: AuthenticatedRequest, res) => {
+    const { settlementCaller, settlementErrorResponse } = await loadSettlementRoutes();
+    const { assertBrand } = await loadSettlements();
+    const { resolveCaptureManually } = await loadCaptureRecovery();
     try {
       const caller = await settlementCaller(req.user);
       assertBrand(caller, "resolve a capture manually");
@@ -1851,6 +1895,9 @@ app.post(
   requireAuth,
   requireRole(["brand_owner", "developer"]),
   async (req: AuthenticatedRequest, res) => {
+    const { settlementCaller, settlementErrorResponse } = await loadSettlementRoutes();
+    const { assertBrand } = await loadSettlements();
+    const { resolveCaptureNotCaptured } = await loadCaptureRecovery();
     try {
       const caller = await settlementCaller(req.user);
       assertBrand(caller, "close a payment the provider did not capture");
@@ -1869,6 +1916,9 @@ app.post(
   requireAuth,
   requireRole(["brand_owner", "developer"]),
   async (req: AuthenticatedRequest, res) => {
+    const { settlementCaller, settlementErrorResponse } = await loadSettlementRoutes();
+    const { assertBrand } = await loadSettlements();
+    const { reconcileCaptureMonth } = await loadCaptureRecovery();
     try {
       const caller = await settlementCaller(req.user);
       assertBrand(caller, "reconcile a capture month");
@@ -1887,6 +1937,9 @@ app.post(
   requireAuth,
   requireRole(["brand_owner", "developer"]),
   async (req: AuthenticatedRequest, res) => {
+    const { assertBrand } = await loadSettlements();
+    const { settlementCaller, settlementErrorResponse } = await loadSettlementRoutes();
+    const { retryCaptureRegeneration } = await loadCaptureRecovery();
     try {
       assertBrand(await settlementCaller(req.user), "retry capture regeneration");
       if (!recoveryOrderId(req.body?.orderId)) return void res.status(400).json({ code: "invalid_request" });
@@ -1902,6 +1955,8 @@ app.post(
   requireRole(["brand_owner", "developer"]),
   validateBody(settlementMarkPaidSchema),
   async (req: AuthenticatedRequest, res) => {
+    const { markSettlementPaid } = await loadSettlements();
+    const { settlementCaller, settlementErrorResponse } = await loadSettlementRoutes();
     try {
       const result = await markSettlementPaid({
         statementId: req.body.statementId,
@@ -1994,7 +2049,7 @@ app.post(
         rating: req.body.rating,
         comment: req.body.comment ?? "",
         orderId: requestedOrderId,
-        createdAt: admin.firestore.FieldValue.serverTimestamp(),
+        createdAt: FieldValue.serverTimestamp(),
       });
       res.status(201).json({ id });
     } catch (err: any) {
@@ -2769,6 +2824,7 @@ export const pollActivePorterDeliveries = onSchedule(
     timeoutSeconds: 540,
   },
   async () => {
+    const { pollActivePorterOrdersWorker } = await loadPorter();
     const { ran, result } = await withSchedulerLock(
       "poll-active-porter",
       4 * 60 * 1000,
@@ -2851,6 +2907,7 @@ export const autoRebookCancelledDispatches = onSchedule(
     timeoutSeconds: 540,
   },
   async () => {
+    const { autoRebookDispatchWorker } = await loadDispatch();
     const { ran, result } = await withSchedulerLock(
       "auto-rebook-dispatch",
       4 * 60 * 1000,
@@ -2881,6 +2938,7 @@ export const sweepStaleDispatchClaimsJob = onSchedule(
     timeoutSeconds: 540,
   },
   async () => {
+    const { sweepStaleDispatchClaims } = await loadDispatch();
     const { ran, result } = await withSchedulerLock(
       "sweep-stale-dispatch-claims",
       4 * 60 * 1000,
@@ -2911,6 +2969,7 @@ export const monthlyBranchSettlements = onSchedule(
     timeoutSeconds: 540,
   },
   async () => {
+    const { runMonthlySettlementScheduler } = await loadSettlements();
     const { ran, result } = await withSchedulerLock(
       "monthly-branch-settlements",
       // 60 minutes: a month-end run over many branches must not be taken over by
@@ -3083,6 +3142,7 @@ export { onAdminStoreDirectoryStatusGuard } from "./modules/stores/directoryStat
 export const sweepStuckSettlementCapturesJob = onSchedule(
   { region: REGION, schedule: "*/30 * * * *", timeZone: "Asia/Kolkata", timeoutSeconds: 300 },
   async () => {
+    const { runCaptureRecoverySweep } = await loadCaptureRecovery();
     const { ran } = await withSchedulerLock("sweep-stuck-settlement-captures", 20 * 60 * 1000,
       () => runCaptureRecoverySweep());
     if (!ran) console.log("[Capture Recovery] previous tick still running — skipped");
