@@ -1109,4 +1109,93 @@ describe("cycle 9c: provider-confirmed capture is terminal", () => {
     expect(after.settlementCaptureState).toBe("confirmed");
     expect(after.settlementCaptureUnresolved).toBe(false);
   });
+
+  /**
+   * FINDING (HIGH) — `already_confirmed` must commit the coupon.
+   *
+   * The first confirmation writes CONFIRMED and can die before the coupon
+   * commit. Every redelivery then answers `already_confirmed` from the capture
+   * gate, so a commit gated on `fulfillable` alone NEVER ran: the money had
+   * moved, usage was never counted, and `totalCap` could oversell the last slot.
+   * Delivery is deliberately done TWICE to prove the fix commits once and only
+   * once (the commit is idempotent; the redelivery must not inflate `committed`).
+   */
+  it("commits the coupon on an already_confirmed redelivery, exactly once", async () => {
+    const orderId = "order_f1_coupon";
+    const gatewayOrderId = "rzp_order_f1_coupon";
+    const code = "SAVE10";
+    const slotId = orderId; // couponRedemptionId(): safe ids keep their own key
+    const expiresAtMs = Date.now() + 600_000;
+
+    control.seed(`orders/${orderId}`, {
+      id: orderId,
+      branchId: "branch_surat_01",
+      customerId: "cust_f1",
+      // The intent that reserved the slot, and the coupon marker the commit
+      // branch keys on.
+      couponIntentId: "intent_f1",
+      couponCode: code,
+      pricing: { grandTotal: 225, split: {} },
+      paymentStatus: "completed",
+      status: { code: "CONFIRMED", label: "Order confirmed", kind: "upcoming", terminal: false },
+      deliveryOtpHash: "F1_HASH",
+    });
+    control.seed(`coupon_redemptions/${slotId}`, {
+      code,
+      orderId,
+      customerId: "cust_f1",
+      branchId: "branch_surat_01",
+      discount: 25,
+      status: "reserved",
+      paymentIntentId: "intent_f1",
+      gatewayOrderId,
+      version: 1,
+      reservedAtMs: Date.now(),
+      expiresAtMs,
+    });
+    control.seed(`coupon_gateway_bindings/${gatewayOrderId}`, {
+      orderId,
+      slotId,
+      gatewayOrderId,
+      version: 1,
+      code,
+      customerId: "cust_f1",
+    });
+    control.seed(`coupon_stats/${code}`, {
+      code,
+      committed: 0,
+      reservations: { [slotId]: { expiresAtMs, held: true } },
+    });
+
+    const payload = (eventId: string) => ({
+      id: eventId,
+      event: "payment.captured",
+      payload: {
+        payment: {
+          entity: {
+            id: "pay_f1_coupon",
+            amount: 22500,
+            currency: "INR",
+            order_id: gatewayOrderId,
+            notes: { orderId, branchId: "branch_surat_01" },
+          },
+        },
+      },
+    });
+
+    for (const eventId of ["evt_f1_first", "evt_f1_redelivery"]) {
+      const call = mockReqRes(payload(eventId));
+      await handleRazorpayWebhook(call.req, call.res);
+      expect(call.out().statusCode).toBe(200);
+    }
+
+    expect(docs.get(`coupon_redemptions/${slotId}`)!.data.status).toBe("committed");
+    expect(
+      docs.get(`coupon_stats/${code}`)!.data.committed,
+      "an already_confirmed redelivery must commit the slot exactly once"
+    ).toBe(1);
+    expect(docs.get(`coupon_obligations/${slotId}`)!.data.status).toBe("settled");
+    // The confirmation itself was never re-written by the redelivery.
+    expect(docs.get(`orders/${orderId}`)!.data.deliveryOtpHash).toBe("F1_HASH");
+  });
 });

@@ -464,6 +464,98 @@ describe("payment confirmation concurrency (verify path)", () => {
     expect(confirmAudits()).toHaveLength(0);
   });
 
+  /**
+   * FINDING (HIGH) — a terminal refund must settle the coupon slot.
+   *
+   * `releaseCouponRedemption` refuses a gateway-bound slot (the gateway order
+   * was still payable) and the expiry worker only acts after the TTL, so a
+   * cancelled order whose late capture was refunded left the slot `reserved`
+   * FOREVER: it kept counting against `totalCap` and the single-use coupon was
+   * neither consumed nor returned. The settlement is commit-or-flag (never a
+   * silent release of a slot the gateway may capture), and a committed slot on
+   * refunded money is written to `coupon_conflicts` for a human.
+   */
+  it("settles the coupon slot of a refunded late capture on a cancelled order", async () => {
+    const orderId = "order_coupon_term";
+    const gatewayOrderId = `rzp_${orderId}`;
+    const code = "SAVE10";
+    const slotId = orderId;
+    const expiresAtMs = Date.now() + 600_000;
+
+    control.seed(`payment_intents/intent_${orderId}`, {
+      razorpayOrderId: gatewayOrderId,
+      orderId,
+      amountPaise: 25000,
+      createdAtMs: Date.now(),
+      expiresAtMs,
+    });
+    control.seed(
+      `orders/${orderId}`,
+      transferredOrder({
+        customerId: "cust_coupon_term",
+        paymentStatus: "pending",
+        couponIntentId: `intent_${orderId}`,
+        couponCode: code,
+        cancellationReason: "payment_not_completed",
+        status: { code: "CANCELLED", label: "Cancelled", kind: "cancelled", terminal: true },
+      })
+    );
+    control.seed(`coupon_redemptions/${slotId}`, {
+      code,
+      orderId,
+      customerId: "cust_coupon_term",
+      branchId: "branch_test_1",
+      discount: 25,
+      status: "reserved",
+      paymentIntentId: `intent_${orderId}`,
+      gatewayOrderId,
+      version: 1,
+      reservedAtMs: Date.now(),
+      expiresAtMs,
+    });
+    control.seed(`coupon_gateway_bindings/${gatewayOrderId}`, {
+      orderId,
+      slotId,
+      gatewayOrderId,
+      version: 1,
+      code,
+      customerId: "cust_coupon_term",
+    });
+    control.seed(`coupon_stats/${code}`, {
+      code,
+      committed: 0,
+      reservations: { [slotId]: { expiresAtMs, held: true } },
+    });
+
+    const err: any = await verifyPayment(validParams(orderId, "pay_coupon_term")).then(
+      (x) => x,
+      (e) => e
+    );
+    expect(err?.code).toBe("ORDER_TERMINAL");
+
+    // The money went back...
+    const order = docs.get(`orders/${orderId}`)!.data;
+    expect(order.refundedTotalPaise).toBeGreaterThan(0);
+    expect(order.status).toMatchObject({ code: "CANCELLED", terminal: true });
+
+    // ...and the slot is SETTLED, never still reserved.
+    const redemption = docs.get(`coupon_redemptions/${slotId}`)!.data;
+    expect(
+      redemption.status,
+      "a refunded capture must not leave the coupon slot reserved (cap would over-count)"
+    ).not.toBe("reserved");
+    // Released, not burned: the customer paid nothing and gets the coupon back.
+    expect(redemption.status).toBe("released");
+    expect(redemption.releaseReason).toBe("capture_refunded_terminal");
+    expect(redemption.version).toBe(2);
+    expect(docs.get(`coupon_gateway_bindings/${gatewayOrderId}`)!.data.version).toBe(2);
+    expect(docs.get(`coupon_stats/${code}`)!.data.committed).toBe(0);
+    expect(docs.get(`coupon_obligations/${slotId}`)!.data).toMatchObject({
+      status: "released",
+      reason: "capture_refunded_terminal",
+    });
+  });
+
   it("auto-refunds an expiry-cancelled capture and marks the park auto_refunded", async () => {
     // The exact production move this lane exists for: the unpaid sweep cancelled
     // the order, then the customer's authorized payment captured. The capture
@@ -497,7 +589,9 @@ describe("payment confirmation concurrency (verify path)", () => {
     const park = docs.get("unmatched_payments/ump_term_pay_expiry_capture_1")!.data;
     expect(park).toMatchObject({
       status: "auto_refunded",
-      reason: "capture_after_cancellation_refunded",
+      // The SHARED helper's own reason, not a generic re-label: it names the
+      // capability that authorised the refund (expiry cancellation).
+      reason: "capture_after_expiry_refunded",
     });
     expect(park.autoRefundId).toBeTruthy();
     // The refund ran through the SHARED accounting (one refund audit), and no
@@ -550,7 +644,11 @@ describe("payment confirmation concurrency (verify path)", () => {
    * that nothing on the retired payout lane is touched on this path.
    */
   it.each([
-    ["CANCELLED", "capture_on_cancelled_order", "Cancelled"],
+    [
+      "CANCELLED",
+      "late_capture_refund_not_authorized",
+      "Cancelled",
+    ],
     ["REFUNDED", "capture_on_refunded_order", "Refunded"],
   ] as const)(
     "R29 terminal capture: %s + captured payment + UNRESOLVED legacy split is parked and refused",
@@ -619,6 +717,36 @@ describe("payment confirmation concurrency (verify path)", () => {
         razorpayPaymentId: paymentId,
         orderStatus: code,
       });
+
+      // The specific reason must be the one the SHARED helper wrote. The verify
+      // route's own park write merges onto the same document, so a generic
+      // `capture_on_cancelled_order` here would mean it clobbered the guard
+      // that refused the automatic refund (finding: park reason loss).
+      if (code === "CANCELLED") {
+        expect(park!.data.reason.startsWith("late_capture_")).toBe(true);
+        // ... and the money must be VISIBLE in the staff Refunds console, one
+        // deterministic row, queued through the shared obligation transaction.
+        const refundRow = docs.get(`refunds/refund_cancel_${orderId}`);
+        expect(refundRow, "R29: a cancelled capture must be queued for staff approval").toBeDefined();
+        expect(refundRow!.data).toMatchObject({
+          orderId,
+          paymentId,
+          status: "PENDING",
+          ownership: "machine",
+          // The capture carried no parseable amount: the row says so explicitly
+          // instead of inventing one, and ops reconciles it.
+          amountPaise: null,
+          amountUnknown: true,
+          gatewayStatus: "awaiting_amount_reconciliation",
+        });
+        expect(keysWithPrefix("refunds/").filter((k) => k !== `refunds/refund_cancel_${orderId}`)).toHaveLength(0);
+      } else {
+        // A REFUNDED order is not a cancellation: the shared late-capture path
+        // never runs, so nothing is queued and the confirmation-suppression
+        // reason stays exact.
+        expect(park!.data.reason).toBe("capture_on_refunded_order");
+        expect(keysWithPrefix(`refunds/refund_cancel_${orderId}`)).toHaveLength(0);
+      }
       expect(confirmAuditWrites(), ORDERING_DEFECT).toHaveLength(0);
       expect(confirmAudits(), ORDERING_DEFECT).toHaveLength(0);
       expect(keysWithPrefix("coin_transactions/"), ORDERING_DEFECT).toHaveLength(0);

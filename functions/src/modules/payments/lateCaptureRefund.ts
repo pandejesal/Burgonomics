@@ -48,7 +48,20 @@ import { buildTerminalCaptureParkPayload } from "./reconciliation";
 export const EXPIRY_CANCELLATION_REASON = "payment_not_completed";
 
 export type LateCaptureRefundOutcome =
-  | { refunded: true; reason: "captured_after_expiry" | "captured_after_customer_cancel"; refundId: string; reused: boolean }
+  | {
+      refunded: true;
+      reason: "captured_after_expiry" | "captured_after_customer_cancel";
+      refundId: string;
+      reused: boolean;
+      /**
+       * The exact reason this path already wrote to
+       * `unmatched_payments/ump_term_<payment>`. A caller that parks the SAME
+       * capture afterwards must PROPAGATE it: re-parking with a generic label
+       * (e.g. `capture_on_cancelled_order`) overwrote the specific guard that
+       * refused the automatic refund, so ops lost the only explanation.
+       */
+      parkReason: string;
+    }
   | {
       refunded: false;
       reason:
@@ -60,6 +73,8 @@ export type LateCaptureRefundOutcome =
         | "already_refunded"
         | "refund_refused";
       detail?: string;
+      /** The park reason written for this outcome, when this path parked it. */
+      parkReason?: string;
     };
 
 /** Where a cancelled order stood when the cancel landed. */
@@ -233,7 +248,11 @@ export async function refundLateCaptureOnCancelledOrder(
   if (!snap.exists) {
     // Money captured against an order we cannot see: never drop it silently.
     await parkLateCapture(input, "late_capture_order_not_found");
-    return { refunded: false, reason: "order_not_found" };
+    return {
+      refunded: false,
+      reason: "order_not_found",
+      parkReason: "late_capture_order_not_found",
+    };
   }
   const order = (snap.data() || {}) as Record<string, any>;
 
@@ -291,7 +310,12 @@ export async function refundLateCaptureOnCancelledOrder(
       razorpayPaymentId,
       errorStack: err?.stack,
     }).catch(() => undefined);
-    return { refunded: false, reason: "refund_refused", detail: err?.message || String(err) };
+    return {
+      refunded: false,
+      reason: "refund_refused",
+      detail: err?.message || String(err),
+      parkReason: "late_capture_stamp_failed",
+    };
   }
 
   // RE-READ before deciding. The stamp above is a write, and a POS acceptance /
@@ -312,30 +336,40 @@ export async function refundLateCaptureOnCancelledOrder(
     //    queued through the SAME shared obligation transaction. A late capture
     //    on a cancelled order may not carry `paymentChannel` yet, so the capture
     //    fact travels as an explicit server proof — never as a stored field.
-    await parkLateCapture(input, parkReasonFor(plan.reason));
-    if (capturedPaise > 0) {
-      try {
-        // Lazy: the obligation module is not part of the hot capture path and
-        // loading it for every payment import would only slow that graph.
-        const { ensureCancelledPaidRefundObligation } = await import(
-          "../orders/cancelRefundObligation"
-        );
-        await ensureCancelledPaidRefundObligation({
-          orderId,
-          after: freshOrder,
-          captureProof: { paymentId: razorpayPaymentId, capturedPaise },
-          reason: "LATE_CAPTURE_AFTER_CANCELLATION_REVIEW",
-        });
-      } catch (err: any) {
-        // The helper is total; this is belt-and-braces so a queue fault can
-        // never hide the money we already parked for ops.
+    const planReason = parkReasonFor(plan.reason);
+    await parkLateCapture(input, planReason);
+    // ALWAYS queue the staff review row. The obligation helper is total and
+    // idempotent on `refund_cancel_<orderId>`, and it derives the amount from
+    // the STAMPED order (the stamp above is the authority). Gating the call on
+    // `capturedPaise > 0` hid a capture whose event carried no readable amount
+    // (order.paid / unparseable payload): it was stamped on the order yet never
+    // appeared in the Refunds console. Only the LOG is amount-dependent.
+    try {
+      // Lazy: the obligation module is not part of the hot capture path and
+      // loading it for every payment import would only slow that graph.
+      const { ensureCancelledPaidRefundObligation } = await import(
+        "../orders/cancelRefundObligation"
+      );
+      await ensureCancelledPaidRefundObligation({
+        orderId,
+        after: freshOrder,
+        captureProof: { paymentId: razorpayPaymentId, capturedPaise },
+        reason: "LATE_CAPTURE_AFTER_CANCELLATION_REVIEW",
+      });
+      if (capturedPaise <= 0) {
         console.warn(
-          `[LateCapture] refund review queue failed for ${orderId}:`,
-          err?.message || err
+          `[LateCapture] capture ${razorpayPaymentId} on ${orderId} carries no parseable amount — refund row queued for amount reconciliation`
         );
       }
+    } catch (err: any) {
+      // The helper is total; this is belt-and-braces so a queue fault can
+      // never hide the money we already parked for ops.
+      console.warn(
+        `[LateCapture] refund review queue failed for ${orderId}:`,
+        err?.message || err
+      );
     }
-    return { refunded: false, reason: plan.reason };
+    return { refunded: false, reason: plan.reason, parkReason: planReason };
   }
 
   const cancelledLabel = plan.kind === "expiry" ? "expired" : "customer-cancelled";
@@ -375,6 +409,9 @@ export async function refundLateCaptureOnCancelledOrder(
       reason: plan.kind === "expiry" ? "captured_after_expiry" : "captured_after_customer_cancel",
       refundId,
       reused,
+      parkReason: plan.kind === "expiry"
+        ? "capture_after_expiry_refunded"
+        : "capture_after_customer_cancel_refunded",
     };
   } catch (err: any) {
     // The customer's money is captured and our automatic refund failed: park
@@ -388,7 +425,12 @@ export async function refundLateCaptureOnCancelledOrder(
       razorpayPaymentId,
       errorStack: err?.stack,
     }).catch(() => undefined);
-    return { refunded: false, reason: "refund_refused", detail: err?.message || String(err) };
+    return {
+      refunded: false,
+      reason: "refund_refused",
+      detail: err?.message || String(err),
+      parkReason: "late_capture_refund_failed",
+    };
   }
 }
 
