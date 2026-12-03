@@ -15,10 +15,24 @@ import { defineConfig, devices } from '@playwright/test';
  * scripts/e2e-serve.mjs refuses to start unless that directory and its
  * index.html are present, so a wrong path fails in milliseconds with a named
  * cause instead of timing out on 404s.
+ *
+ * testDir is the repo root, so without testIgnore every copy of the spec in the
+ * tree is collected: the swarm worktrees carry their own checkout of this file
+ * (one per worktree, at various revisions), which inflated a 10-test suite into
+ * 229 tests running stale code against the current builds. testIgnore pins
+ * discovery to the copy in this checkout.
  */
 export default defineConfig({
   testDir: '.',
   testMatch: 'playwright-webview-tests.spec.ts',
+  testIgnore: [
+    '**/node_modules/**',
+    '**/.swarm-worktrees/**',
+    '**/_archive/**',
+    '**/.session-evidence/**',
+    '**/dist/**',
+    '**/stages/**',
+  ],
   fullyParallel: false,
   forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 2 : 0,
