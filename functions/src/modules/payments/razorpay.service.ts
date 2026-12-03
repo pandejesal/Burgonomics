@@ -1974,9 +1974,6 @@ export async function verifyPayment(
     gatewayCreatedAtMs = gatewayTruth.createdAtMs;
   }
 
-  if (intent?.couponSlot || orderData?.couponIntentId) {
-    await commitCouponRedemption(orderId, razorpayOrderId);
-  }
   // R06 corrective: terminal orders (cancelled/refunded) must be detected
   // before any external Route split/payment settlement. This read is performed
   // transactionally so a race that cancels the order after the amount check
@@ -2175,6 +2172,21 @@ export async function verifyPayment(
     failedErr.statusCode = 409;
     failedErr.code = "ORDER_ITEM_UNAVAILABLE";
     throw failedErr;
+  }
+
+  // COUPON COMMIT — AFTER the capture is proven FULFILABLE. This used to run
+  // before the terminal-cancel branch and before `guardCaptureFulfillment`, so
+  // a capture that was auto-refunded (86'd item / closed branch / cancelled
+  // order) still burned the customer's single-use coupon, and a 409 from the
+  // commit aborted the refund path before the money could move. `pending`,
+  // `refunded`, `already_compensated` and `refund_failed` all return above;
+  // `refund_exhausted` falls through but must NOT commit either, so the gate is
+  // the positive list of fulfilment outcomes rather than "not returned yet".
+  if (
+    (intent?.couponSlot || orderData?.couponIntentId) &&
+    (fulfillment.outcome === "fulfillable" || fulfillment.outcome === "already_confirmed")
+  ) {
+    await commitCouponRedemption(orderId, razorpayOrderId);
   }
 
   // No Grill-Coins step exists here any more: redemption is refused at intent

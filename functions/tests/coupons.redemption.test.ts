@@ -175,6 +175,7 @@ import {
   readCouponRedemption,
   readCouponUsage,
   releaseCouponRedemption,
+  releaseExpiredGatewaySlot,
   reserveCoupon,
   couponStatsRef,
 } from "../src/modules/coupons/couponAuthority";
@@ -536,6 +537,169 @@ describe("release and commit", () => {
         nowMs: NOW,
       })
     ).resolves.toBeTruthy();
+  });
+});
+
+describe("release-expired gateway slot keeps the binding in lockstep", () => {
+  const GATEWAY = "rzp_binding_gen";
+
+  const reserveOpen = (orderId: string, customerId: string, gateway = GATEWAY) =>
+    reserveCoupon({
+      code: "SAVE50",
+      orderId,
+      customerId,
+      branchId: "branch_1",
+      foodSubtotal: 500,
+      expectedDiscount: 50,
+      paymentIntentId: `pi_${orderId}`,
+      gatewayOrderId: gateway,
+      nowMs: NOW,
+    });
+
+  /** The binding `createPaymentOrder` writes when it mints the gateway order. */
+  const seedBinding = (orderId: string, version: number, gateway = GATEWAY) => {
+    store.set(`coupon_gateway_bindings/${gateway}`, {
+      slotId: orderId,
+      orderId,
+      gatewayOrderId: gateway,
+      version,
+      code: "SAVE50",
+      customerId: "uid_a",
+    });
+  };
+
+  it("moves the binding generation with the redemption so a late capture still settles", async () => {
+    seedCoupon("SAVE50", { totalCap: 5 });
+    await reserveOpen("ord_late", "uid_a");
+    seedBinding("ord_late", 1);
+    expect(store.get("coupon_redemptions/ord_late").version).toBe(1);
+
+    const released = await releaseExpiredGatewaySlot({
+      orderId: "ord_late",
+      gatewayOrderId: GATEWAY,
+      slotId: "ord_late",
+      version: 1,
+      nowMs: NOW + 1_000,
+    });
+    expect(released).toBe("released");
+
+    // BOTH sides of the generation fence move together — the redemption bumps
+    // exactly as before, and the binding is bumped in the SAME transaction.
+    expect(store.get("coupon_redemptions/ord_late")).toMatchObject({
+      status: "released",
+      version: 2,
+    });
+    expect(store.get(`coupon_gateway_bindings/${GATEWAY}`)).toMatchObject({
+      version: 2,
+      releasedAtMs: NOW + 1_000,
+    });
+
+    // The release fence still holds: a second worker still holding the OLD
+    // generation cannot release (or re-free) the slot.
+    expect(
+      await releaseExpiredGatewaySlot({
+        orderId: "ord_late",
+        gatewayOrderId: GATEWAY,
+        slotId: "ord_late",
+        version: 1,
+        nowMs: NOW + 1_500,
+      })
+    ).toBe("mismatch");
+
+    // A capture then lands after the release. With the generations in lockstep
+    // it reaches the `late` branch and settles; before the fix it threw
+    // 409 COUPON_CAPTURE_BINDING and the obligation stayed pending for ever.
+    await expect(commitCouponRedemption("ord_late", GATEWAY, NOW + 2_000)).resolves.toBe(
+      "committed"
+    );
+    expect(store.get("coupon_redemptions/ord_late").status).toBe("committed");
+    expect(store.get("coupon_obligations/ord_late").status).toBe("settled");
+    expect(store.get("coupon_stats/SAVE50").committed).toBe(1);
+    // The late settle is recorded for reconciliation, as before.
+    expect(store.get(`coupon_conflicts/${GATEWAY}`)).toMatchObject({
+      reason: "capture_after_release",
+      state: "review",
+    });
+  });
+
+  it("a late capture cannot over-redeem the total cap next to a live reservation", async () => {
+    seedCoupon("SAVE50", { totalCap: 1 });
+    await reserveOpen("ord_A", "uid_a");
+    seedBinding("ord_A", 1);
+    expect(
+      await releaseExpiredGatewaySlot({
+        orderId: "ord_A",
+        gatewayOrderId: GATEWAY,
+        slotId: "ord_A",
+        version: 1,
+        nowMs: NOW + 1,
+      })
+    ).toBe("released");
+
+    // The freed slot is genuinely live for somebody else.
+    await reserveCoupon({
+      code: "SAVE50",
+      orderId: "ord_B",
+      customerId: "uid_b",
+      branchId: "branch_1",
+      foodSubtotal: 500,
+      expectedDiscount: 50,
+      paymentIntentId: "pi_B",
+      nowMs: NOW + 2,
+    });
+    expect(store.get("coupon_stats/SAVE50").committed ?? 0).toBe(0);
+
+    // Committing A now would give two sales one slot: flag, never count.
+    expect(await commitCouponRedemption("ord_A", GATEWAY, NOW + 3)).toBe("flagged");
+    expect(store.get("coupon_stats/SAVE50").committed).toBe(0);
+    expect(store.get("coupon_redemptions/ord_A").status).toBe("released");
+    expect(store.get("coupon_obligations/ord_A").status).toBe("flagged");
+    expect(store.get("coupon_conflicts/ord_A")).toMatchObject({
+      reason: "commit_exceeds_total_cap",
+      late: true,
+    });
+
+    // B is the ONE use this cap allows, and the cap is never exceeded.
+    expect(await commitCouponRedemption("ord_B", undefined, NOW + 4)).toBe("committed");
+    expect(store.get("coupon_stats/SAVE50").committed).toBe(1);
+  });
+
+  it("a late capture cannot over-redeem the per-customer limit next to a live reservation", async () => {
+    seedCoupon("SAVE50", { perCustomerLimit: 1 });
+    await reserveOpen("ord_A", "uid_a");
+    seedBinding("ord_A", 1);
+    expect(
+      await releaseExpiredGatewaySlot({
+        orderId: "ord_A",
+        gatewayOrderId: GATEWAY,
+        slotId: "ord_A",
+        version: 1,
+        nowMs: NOW + 1,
+      })
+    ).toBe("released");
+
+    // The same customer's freed quota is taken by a second, live checkout.
+    await reserveCoupon({
+      code: "SAVE50",
+      orderId: "ord_B",
+      customerId: "uid_a",
+      branchId: "branch_1",
+      foodSubtotal: 500,
+      expectedDiscount: 50,
+      paymentIntentId: "pi_B",
+      nowMs: NOW + 2,
+    });
+    expect(store.get("coupon_customer_usage/SAVE50__uid_a").committed ?? 0).toBe(0);
+
+    expect(await commitCouponRedemption("ord_A", GATEWAY, NOW + 3)).toBe("flagged");
+    expect(store.get("coupon_customer_usage/SAVE50__uid_a").committed).toBe(0);
+    expect(store.get("coupon_conflicts/ord_A")).toMatchObject({
+      reason: "commit_exceeds_customer_limit",
+      late: true,
+    });
+
+    expect(await commitCouponRedemption("ord_B", undefined, NOW + 4)).toBe("committed");
+    expect(store.get("coupon_customer_usage/SAVE50__uid_a").committed).toBe(1);
   });
 });
 

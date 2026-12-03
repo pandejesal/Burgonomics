@@ -503,7 +503,15 @@ describe("payment confirmation concurrency (webhook path)", () => {
         `R29: the ${code} capture must be parked in unmatched_payments by the suppression branch`
       ).toBeDefined();
       expect(park!.data).toMatchObject({
-        reason: "suppressed_later_state",
+        // A CANCELLED order is handed to the shared late-capture path, which
+        // names the guard that refused the automatic refund (this legacy doc
+        // carries no cancel evidence) instead of the generic confirmation
+        // suppression. REFUNDED is not a cancellation at all, so it keeps the
+        // confirmation reason.
+        reason:
+          code === "CANCELLED"
+            ? "late_capture_not_an_expiry_cancellation"
+            : "suppressed_later_state",
         status: "needs_review",
         razorpayPaymentId: "pay_r29_wh",
         claimedOrderId: orderId,

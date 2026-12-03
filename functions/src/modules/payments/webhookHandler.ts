@@ -787,18 +787,20 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
         // the KOT with no availability check at all. It runs BEFORE the confirm
         // transaction so a compensated (refunded) capture is never written
         // CONFIRMED and never rings the kitchen.
-        if (orderData?.couponIntentId) {
-          const gateway = event === 'order.paid' ? paymentEntity?.id : paymentEntity?.order_id;
-          if (!gateway) throw new Error('Cannot resolve the gateway order of a discounted capture');
-          const {commitCouponRedemption} = await import('../coupons/couponAuthority');
-          await commitCouponRedemption(orderId,gateway);
-        }
+        //
+        // The gateway order this capture belongs to: `order.paid` identifies the
+        // order in `paymentEntity.id`, a captured payment carries it in
+        // `order_id`. Resolved ONCE and shared with the coupon commit below, so
+        // the two can never disagree about the generation they are settling.
+        const gatewayOrderIdRaw =
+          event === "order.paid" ? paymentEntity?.id : paymentEntity?.order_id;
+        const captureGatewayOrderId =
+          typeof gatewayOrderIdRaw === "string" && gatewayOrderIdRaw ? gatewayOrderIdRaw : null;
         const captureFulfillment = await guardCaptureFulfillment({
           orderRef,
           orderId,
           razorpayPaymentId: String(razorpayPaymentId || paymentEntity?.id || ""),
-          razorpayOrderId:
-            (event === "order.paid" ? paymentEntity?.id : paymentEntity?.order_id) || null,
+          razorpayOrderId: captureGatewayOrderId,
           orderData,
           capturedAmountPaise: typeof capturedPaise === "number" ? capturedPaise : undefined,
         });
@@ -875,6 +877,19 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           await holdEventClaimForRetry(eventId, auditDocRef, "refund_failed");
           res.status(500).json({ error: "Automatic refund failed — retry requested" });
           return;
+        }
+        // COUPON COMMIT — only for a capture that will ACTUALLY be fulfilled.
+        // Committing before `guardCaptureFulfillment` burned the customer's
+        // single-use coupon on a capture that was then auto-refunded (86'd item
+        // / closed branch), and a 409 from the commit aborted the refund path
+        // before the money could go back. A refunded or suppressed capture
+        // leaves the slot exactly as the release/expiry left it.
+        if (orderData?.couponIntentId && captureFulfillment.outcome === "fulfillable") {
+          if (!captureGatewayOrderId) {
+            throw new Error("Cannot resolve the gateway order of a discounted capture");
+          }
+          const { commitCouponRedemption } = await import("../coupons/couponAuthority");
+          await commitCouponRedemption(orderId, captureGatewayOrderId);
         }
         // No Grill-Coins gate exists on this channel any more: redemption is
         // refused at intent creation (D31-D33), so a webhook-confirmed order can
@@ -978,12 +993,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           reconciliation: null,
           updatedAt: admin.firestore.FieldValue.serverTimestamp(),
         };
-         const gatewayOrderIdRaw =
-           event === "order.paid" ? paymentEntity?.id : paymentEntity?.order_id;
-         const gatewayOrderId =
-           typeof gatewayOrderIdRaw === "string" && gatewayOrderIdRaw ? gatewayOrderIdRaw : null;
-         let confirmWritten = false;
-         let suppressedReason = null;
+         let confirmWritten = false;         let suppressedReason = null;
          let otpMinted = false;
          const txOutcome = await (db as any).runTransaction(async (tx: any) => {
           const snap = await tx.get(orderRef);
@@ -1031,8 +1041,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
             const captureClaim = await claimCapturedPaymentInTx(tx, db, {
               razorpayPaymentId,
               orderId,
-              razorpayOrderId:
-                (event === "order.paid" ? paymentEntity?.id : paymentEntity?.order_id) || null,
+              razorpayOrderId: captureGatewayOrderId,
               amountPaise: typeof capturedPaise === "number" ? capturedPaise : null,
               eventId,
             });
@@ -1064,7 +1073,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
             ...(razorpayPaymentId
               ? { razorpayPaymentId, transactionId: razorpayPaymentId }
               : {}),
-            ...(gatewayOrderId ? { razorpayOrderId: gatewayOrderId } : {}),
+            ...(captureGatewayOrderId ? { razorpayOrderId: captureGatewayOrderId } : {}),
             ...(typeof capturedPaise === "number"
               ? { capturedAmountPaise: capturedPaise }
               : {}),
@@ -1165,10 +1174,14 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           // P1-C layer 2 — a capture that lands on an order already CANCELLED
           // (Razorpay cannot close an order, so the window is unavoidable).
           // Parking it left the customer charged for food that will not be
-          // cooked. The late capture is refunded in FULL through the shared
-          // automatic-refund path, idempotently; the order stays CANCELLED.
-          // Any capture this automation may not return (staff/POS cancellation,
-          // a kitchen-accepted ticket, a terminal refund) is parked only.
+          // cooked. Every such capture is handed to the ONE shared late-capture
+          // path, which STAMPS the captured payment on the order first and then
+          // decides: full automatic refund where the capability rule allows it,
+          // otherwise a PENDING row in the staff Refunds console. The old gate
+          // (`eligible &&`) skipped the helper entirely for a staff/POS
+          // cancellation, so the capture was never stamped and no review row was
+          // queued — while the verify route already called it for ANY CANCELLED
+          // order.
           //
           // The eligibility test reads the TRANSACTION-FRESH snapshot via the
           // SAME rule the verify route uses (`planLateCaptureRefund`). The
@@ -1182,15 +1195,14 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           const lateCapturePlan = planLateCaptureRefund(freshOrder);
           const isCancelledOrder =
             String(freshOrder?.status?.code ?? "").toUpperCase() === "CANCELLED";
-          const lateCaptureCapture = lateCapturePlan.eligible && !!razorpayPaymentId;
+          const lateCaptureCapture = isCancelledOrder && !!razorpayPaymentId;
           let lateCaptureRefunded = false;
           let lateCaptureRefundId: string | null = null;
           if (lateCaptureCapture) {
             const refundOutcome = await refundLateCaptureOnCancelledOrder({
               orderId,
               razorpayPaymentId: String(razorpayPaymentId),
-              razorpayOrderId:
-                (event === "order.paid" ? paymentEntity?.id : paymentEntity?.order_id) || null,
+              razorpayOrderId: captureGatewayOrderId,
               capturedAmountPaise: typeof capturedPaise === "number" ? capturedPaise : null,
               source: "webhook_capture_after_cancellation",
             });
@@ -1211,16 +1223,17 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
               status: lateCaptureRefunded ? "auto_refunded" : "needs_review",
               reason: lateCaptureRefunded
                 ? "capture_after_cancellation_refunded"
-                : !isCancelledOrder ||
-                    (!lateCapturePlan.eligible &&
-                      lateCapturePlan.reason === "not_an_expiry_cancellation")
-                  ? // Not a cancellation, or a cancellation this automation was
-                    // never entitled to refund (staff/POS): keep the suppression
-                    // reason that names the real guard.
+                : !isCancelledOrder
+                  ? // Not a cancellation: name the guard that suppressed the
+                    // confirmation (foreign capture, later state, ...).
                     suppressedReason || "suppressed_confirmation"
                   : lateCapturePlan.eligible
                     ? "capture_refund_failed"
-                    : `late_capture_${lateCapturePlan.reason}`,
+                    : // A cancellation this automation may not refund (staff/
+                      // POS, kitchen-accepted ticket, unproven acceptance): the
+                      // capture is stamped and queued for staff; the reason
+                      // names the real guard.
+                      `late_capture_${lateCapturePlan.reason}`,
               ...(lateCaptureRefunded ? { autoRefundId: lateCaptureRefundId } : {}),
               recordedPaymentId: txOutcome?.recordedPaymentId ?? null,
             },
