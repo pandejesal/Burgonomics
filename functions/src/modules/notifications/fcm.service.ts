@@ -1,7 +1,13 @@
 import { db } from "../../core/firebase";
 import * as admin from "firebase-admin";
 import { truncatePushText, buildParityExtras } from "./templates";
-import { getUnreadCount, sendFcmMessage, sendMulticastFcm } from "./fcmClient";
+import {
+  getUnreadCount,
+  persistInboxDoc,
+  sendFcmMessage,
+  sendMulticastFcm,
+  updateInboxDelivery,
+} from "./fcmClient";
 import {
   NotificationPurpose,
   STAFF_PURPOSE,
@@ -96,8 +102,9 @@ export interface FCMDispatchReport {
   /** At least one transport ACK (customer multicast / staff send). */
   delivered: boolean;
   /**
-   * The customer inbox row was written. The customer can read the message in
-   * the app, but no device was reached — callers must not treat this as a push.
+   * The recipient's inbox row was written: the customer account row, or the
+   * row for a DIRECT staff send. The recipient can read the message in the
+   * app, but no device was reached — callers must not treat this as a push.
    */
   inboxPersisted: boolean;
   inboxRef: string | null;
@@ -128,8 +135,10 @@ function emptyDispatchReport(): FCMDispatchReport {
  *
  * N-05: every account send resolves through the gate and the customer inbox
  * row is written BEFORE FCM by the shared multicast primitive (data carries
- * only purpose/category/recipientUid/ref). Topic/staff sends read zero prefs
- * and write no inbox row.
+ * only purpose/category/recipientUid/ref). A DIRECT staff send (concrete
+ * recipient uid, no topic) also gets an inbox row, written here before the
+ * transport call; a topic broadcast writes no row by construction. Topic/staff
+ * sends read zero prefs.
  *
  * TRUTH: the returned flag is DELIVERY truth (a transport ACK), never inbox
  * persistence. A persisted inbox row with a dead/absent transport reports
@@ -232,11 +241,15 @@ export async function dispatchFCMWithReport(
     };
   }
 
-  // Staff operational: topic or single staff token. No inbox, no prefs.
+  // Staff operational: topic broadcast or direct staff token. No prefs either
+  // way; only a direct send can own an inbox row.
   // Transport/timeout policy lives in fcmClient (sendFcmMessage): this module
   // never touches `messaging` directly (contract §2, enforced by
   // tests/notifications.transport-boundary.test.ts).
   if (topic) {
+    // A topic has an unknown recipient set, so it never persists a row —
+    // `approved.writesInbox` is false by construction in the send gate, and
+    // this branch returns without touching Firestore regardless.
     const delivered = await sendFcmMessage(
       { ...basePayload, topic },
       { purpose: STAFF_PURPOSE, actor: params.actor }
@@ -244,11 +257,46 @@ export async function dispatchFCMWithReport(
     return { ...emptyDispatchReport(), delivered };
   }
   if (token) {
+    // DIRECT staff send: the gate marks `writesInbox` only when a concrete,
+    // server-resolved recipient uid is present and no topic is targeted. The
+    // row is written under the RECIPIENT's uid — never the caller's; the route
+    // resolves it from the device_tokens ledger (resolveDispatchTarget), not
+    // from the request body. firestore.rules:570-577 denies every client
+    // create under users/{uid}/notifications, so this Admin SDK write is the
+    // only path that can fill the partner tray.
+    const inbox =
+      approved.writesInbox && approved.recipientUid
+        ? await persistInboxDoc({
+            recipientUid: approved.recipientUid,
+            title,
+            body: safeBody,
+            purpose: STAFF_PURPOSE,
+            data: data ?? {},
+          })
+        : null;
+
     const delivered = await sendFcmMessage(
       { ...basePayload, token },
       { purpose: STAFF_PURPOSE, actor: params.actor }
     );
-    return { ...emptyDispatchReport(), delivered };
+
+    // A tray-row failure must NOT withhold an operational push: the device is
+    // what a human reacts to now, the row is the durable copy. The failure is
+    // reported honestly (`inboxPersisted: false`, no ref to a missing row)
+    // instead of being smoothed into success, and delivery stays transport
+    // truth. No ref means nothing to label.
+    if (inbox?.persisted) {
+      await updateInboxDelivery(
+        { ref: inbox.ref, uid: approved.recipientUid },
+        delivered ? "sent" : "failed"
+      );
+    }
+    return {
+      ...emptyDispatchReport(),
+      delivered,
+      inboxPersisted: inbox?.persisted === true,
+      inboxRef: inbox?.persisted ? inbox.ref : null,
+    };
   }
   return emptyDispatchReport();
 }

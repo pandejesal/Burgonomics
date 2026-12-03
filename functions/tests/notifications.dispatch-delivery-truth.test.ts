@@ -36,6 +36,8 @@ vi.mock("../src/modules/notifications/fcmClient", () => ({
   getUnreadCount: h.getUnreadCount,
   pushToCustomer: vi.fn(),
   writeCustomerInboxDoc: vi.fn(),
+  persistInboxDoc: vi.fn(async () => ({ ref: "unit_ref", persisted: true })),
+  updateInboxDelivery: vi.fn(async () => undefined),
   FCM_SEND_TIMEOUT_MS: 10_000,
 }));
 
