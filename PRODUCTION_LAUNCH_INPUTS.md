@@ -30,7 +30,7 @@ Only the facts listed here were re-verified this evening.
 
 **Firestore / data**
 
-- **Prod composite indexes: 30 declared, 30 deployed** (27 READY, 3 CREATING at check time). Recheck until all READY:
+- **Prod composite indexes: 30 declared, 30 deployed, all 30 READY** (rechecked after the three builds finished; earlier snapshot showed 27 READY + 3 CREATING). Verify with:
   `gcloud firestore indexes composite list --project burgonomics-prod`.
 - **Commercial-fee migration COMPLETE:** secrets backfilled for 28 branches (`toCopy 0`), fields removed from every branch doc (`toRemove 0`), partner UI brand-only.
 - **Firestore + Storage rules deployed from repo** (CLI reported `released rules`); a read-only dry-run proves compilation but cannot diff the live release — a deploy by an authorised operator is the closure.
