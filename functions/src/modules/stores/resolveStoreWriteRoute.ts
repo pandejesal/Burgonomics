@@ -1,6 +1,6 @@
 import type { Express, Response } from "express";
 import { z } from "zod";
-import { requireAuth, type AuthenticatedRequest } from "../../core/middleware";
+import { requireAuth, requireRole, type AuthenticatedRequest } from "../../core/middleware";
 import { validateBody } from "../../core/validation";
 import { resolveStoreWrite, ResolveStoreWriteError } from "./resolveStoreWrite";
 
@@ -81,12 +81,21 @@ export async function handleResolveStoreWrite(
  * mis-registered; the service independently re-checks role + branch.
  */
 export function registerResolveStoreWriteRoute(app: Express): void {
-  app.post(RESOLVE_STORE_WRITE_PATH, requireAuth, validateBody(resolveStoreWriteSchema), (req, res) => {
-    const authed = req as AuthenticatedRequest;
-    if (!authed.user?.uid) {
-      res.status(403).json({ code: "FORBIDDEN", error: "Forbidden: authentication required." });
-      return;
+  app.post(
+    RESOLVE_STORE_WRITE_PATH,
+    requireAuth,
+    // F06: the suspension gate must run before the handler. The service also
+    // re-reads `users/{actorUid}.active` inside its transaction (defence in
+    // depth), but a suspended brand owner must never reach it.
+    requireRole(["brand_owner"]),
+    validateBody(resolveStoreWriteSchema),
+    (req, res) => {
+      const authed = req as AuthenticatedRequest;
+      if (!authed.user?.uid) {
+        res.status(403).json({ code: "FORBIDDEN", error: "Forbidden: authentication required." });
+        return;
+      }
+      void handleResolveStoreWrite(authed, res);
     }
-    void handleResolveStoreWrite(authed, res);
-  });
+  );
 }

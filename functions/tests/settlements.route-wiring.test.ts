@@ -31,11 +31,14 @@ describe("settlement routes", () => {
     }
   });
 
-  it("list + csv need auth and validation but no brand role (branch owners read their own)", () => {
+  it("list + csv are staff-gated by the suspension-aware role guard", () => {
     for (const path of ["/settlements/list", "/settlements/csv"]) {
       const block = routeBlock(path);
       expect(block).toContain("requireAuth");
-      expect(block).not.toContain('requireRole(["brand_owner", "developer"])');
+      // F06: a suspended branch_owner used to pass (requireAuth alone, and the
+      // caller read consulted admin fields nobody writes). The route now mounts
+      // requireRole, which is the ONLY path that reads users/{uid}.active.
+      expect(block).toContain('requireRole(["branch_owner"])');
       expect(block).toMatch(/validateBody\(settlement/);
     }
   });

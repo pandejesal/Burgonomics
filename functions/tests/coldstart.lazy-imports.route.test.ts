@@ -236,6 +236,12 @@ describe("cold start does not parse route-specific stacks", () => {
 
 describe("each stack is fetched on demand by its own route", () => {
   it("/settlements/list loads the settlement stack (and answers its typed refusal)", async () => {
+    // F06: the route now mounts the suspension-aware requireRole gate, so the
+    // caller needs an ACTIVE users/{uid} profile to reach the deferred handler.
+    // The admins/{uid} registry row stays absent, which is what makes the
+    // service refuse with its own code below.
+    await h.db.collection("users").doc("u_brand").set({ active: true });
+
     const response = await post("/settlements/list", { monthKey: "2026-11" }, "brand-token");
     // The caller holds no registry row (admins/{uid} is absent in the double),
     // so the real service refuses with its own code — proof the lazy import

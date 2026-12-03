@@ -1810,6 +1810,11 @@ app.post(
 app.post(
   "/settlements/list",
   requireAuth,
+  // F06: settlement reads are staff-only AND suspension-gated. `requireRole`
+  // is the only path that consults `users/{uid}.active`, so without it a
+  // suspended branch_owner who signed in again could still dump statements.
+  // Brand admins pass the guard; branch_owner is the scoped reader.
+  requireRole(["branch_owner"]),
   validateBody(settlementListSchema),
   async (req: AuthenticatedRequest, res) => {
     const { listSettlements } = await loadSettlements();
@@ -1832,6 +1837,8 @@ app.post(
 app.post(
   "/settlements/csv",
   requireAuth,
+  // Same suspension gate as /settlements/list: the CSV is the same data.
+  requireRole(["branch_owner"]),
   validateBody(settlementCsvSchema),
   async (req: AuthenticatedRequest, res) => {
     const { exportSettlementsCsv } = await loadSettlements();
@@ -2641,10 +2648,15 @@ app.post(
   validateBody(verifyBonusSchema),
   async (req: AuthenticatedRequest, res) => {
     try {
-      const phone = req.body.phone || (req.user as any)?.phone_number;
-      const uid = req.user?.uid || req.body.uid;
+      // LOW (audit): the body phone used to be honoured, so any authenticated
+      // caller could probe whether an ARBITRARY registered number had claimed
+      // the bonus (the `reason` string was the oracle). Only the caller's own
+      // verified token identity may be checked, and the answer is a bare
+      // boolean — no per-reason explanation of whose number matched what.
+      const phone = (req.user as any)?.phone_number;
+      const uid = req.user?.uid;
       const result = await verifyBonusEligibility(phone, uid);
-      res.status(200).json(result);
+      res.status(200).json({ eligible: result.eligible === true });
     } catch (err: any) {
       res.status(500).json({ error: err.message || "Failed to verify bonus eligibility" });
     }
@@ -2669,10 +2681,16 @@ app.post(
         res.status(401).json({ error: "Unauthorized" });
         return;
       }
-      const result = await deleteUserAccount(uid);
+      // LOW (audit): a stolen live token must not be able to erase the account.
+      // `auth_time` proves a RECENT sign-in; the 401 is re-authentication.
+      const result = await deleteUserAccount(uid, (req.user as any)?.auth_time);
       res.status(200).json(result);
     } catch (err: any) {
-      res.status(500).json({ error: err.message || "Failed to delete account" });
+      const status = err?.statusCode === 401 ? 401 : 500;
+      res.status(status).json({
+        ...(status === 401 && err?.code ? { code: err.code } : {}),
+        error: err.message || "Failed to delete account",
+      });
     }
   }
 );

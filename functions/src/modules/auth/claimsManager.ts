@@ -142,6 +142,19 @@ async function loadExistingScope(uid: string): Promise<{ branchIds: string[]; ci
   }
 }
 
+/**
+ * Firestore `create()` on an existing document. gRPC surfaces code 6 with an
+ * `ALREADY_EXISTS` message; the admin SDK also reports `already-exists`. The
+ * message check keeps a proxy/wrapped error from turning a normal "profile
+ * exists" into a failed role assignment.
+ */
+function isAlreadyExistsError(err: any): boolean {
+  if (!err) return false;
+  if (err.code === 6 || err.code === "already-exists") return true;
+  const message = String(err.message || err.details || "");
+  return /ALREADY_EXISTS|already exists/i.test(message);
+}
+
 export async function setUserCustomClaims(
   input: {
     uid?: string;
@@ -188,26 +201,35 @@ export async function setUserCustomClaims(
     console.warn("[Auth] Could not revoke refresh tokens:", (err as any)?.message || err);
   }
 
-  // 3. Synchronize with Firestore `users/{uid}` collection
-  // F06: `active` is a SERVER-OWNED suspension state and is deliberately
-  // absent from this write. A role assignment or re-invite must never
-  // reactivate a suspended operator — only POST /auth/suspendStaff may. The
-  // Firestore rules also deny client writes of `active`.
-  await db
-    .collection("users")
-    .doc(targetUid)
-    .set(
-      {
-        role: validatedRole,
-        branchIds,
-        cityIds,
-        isStaff: claims.isStaff,
-        isBrandAdmin: claims.isBrandAdmin,
-        claimsUpdatedAt: FieldValue.serverTimestamp(),
-        updatedAt: FieldValue.serverTimestamp(),
-      },
-      { merge: true }
-    );
+  // 3. Synchronize with Firestore `users/{uid}` collection.
+  //
+  // F06: `active` is SERVER-OWNED and only POST /auth/suspendStaff may change
+  // it. A role assignment must never reactivate a suspended operator, so an
+  // EXISTING profile is merged WITHOUT the field.
+  //
+  // MEDIUM (audit): a FIRST-TIME provision must initialize `active: true`.
+  // `isAccountActive` denies a profile without `active === true`, so a bare
+  // role grant to a uid with no users doc created a phantom suspension and
+  // every requireRole route 403'd the operator. `create()` is the atomic
+  // "write only if absent" primitive: if the document already exists the
+  // attempt fails and we merge without touching `active`, so a concurrent
+  // suspension can never be overwritten by provisioning.
+  const profileFields = {
+    role: validatedRole,
+    branchIds,
+    cityIds,
+    isStaff: claims.isStaff,
+    isBrandAdmin: claims.isBrandAdmin,
+    claimsUpdatedAt: FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
+  };
+  const userProfileRef = db.collection("users").doc(targetUid);
+  try {
+    await userProfileRef.create({ ...profileFields, active: true });
+  } catch (err: any) {
+    if (!isAlreadyExistsError(err)) throw err;
+    await userProfileRef.set(profileFields, { merge: true });
+  }
 
   // 4. Keep the `admins/{uid}` registry in lockstep with claims. requireRole()
   // falls back to this doc when claims are stale, so a demotion that leaves

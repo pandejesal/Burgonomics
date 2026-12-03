@@ -149,6 +149,17 @@ function seedActors(): void {
   harness.savedDocs["admins/branch_owner_uid"] = { role: "branch_owner", branchIds: [BRANCH] };
   harness.savedDocs["admins/branch_staff_uid"] = { role: "branch_staff", branchIds: [BRANCH] };
   harness.savedDocs["admins/developer_uid"] = { role: "developer", branchIds: [BRANCH] };
+  // F06: the authoritative activation profile. Every actor that is expected to
+  // reach a role decision is ACTIVE; the suspension test flips one explicitly.
+  for (const uid of [
+    OWNER,
+    OTHER_OWNER,
+    "branch_owner_uid",
+    "branch_staff_uid",
+    "developer_uid",
+  ]) {
+    harness.savedDocs[`users/${uid}`] = { active: true };
+  }
 }
 
 /** A valid public edit from a stale cached row: isOpen is the client's lie. */
@@ -310,6 +321,40 @@ describe("resolveStoreWrite — server-owned closed-outlet writer", () => {
       await expectRefusal(resolveStoreWrite(STORE, publicEdit(), uid), 403, "FORBIDDEN");
     }
     expect(harness.writes).toEqual([]);
+  });
+
+  // F06 / MEDIUM (audit): the writer authorized from admins/{uid} only, so a
+  // suspended brand owner could still rewrite the public storefront (pricing
+  // and availability). `users/{uid}.active` is now read INSIDE the transaction
+  // and must be exactly true.
+  it("refuses a SUSPENDED brand owner with 403 ACCOUNT_INACTIVE and writes nothing", async () => {
+    harness.savedDocs[`users/${OWNER}`] = { active: false, role: "brand_owner" };
+
+    const refusal = await expectRefusal(
+      resolveStoreWrite(STORE, publicEdit(), OWNER),
+      403,
+      "ACCOUNT_INACTIVE"
+    );
+
+    expect(refusal.message).toMatch(/not active/i);
+    expect(harness.writes).toEqual([]);
+    // The activation read happens in the SAME transaction as the write, so a
+    // concurrent suspension cannot be overwritten by a stale view.
+    expect(harness.txReads).toContain(`users/${OWNER}`);
+    expect(harness.directReads).toEqual([]);
+  });
+
+  it("refuses a brand owner with no activation profile (fail closed)", async () => {
+    delete harness.savedDocs[`users/${OWNER}`];
+
+    await expectRefusal(resolveStoreWrite(STORE, publicEdit(), OWNER), 403, "ACCOUNT_INACTIVE");
+    expect(harness.writes).toEqual([]);
+  });
+
+  it("still lets an ACTIVE brand owner of this branch save", async () => {
+    const result = await resolveStoreWrite(STORE, publicEdit(), OWNER);
+    expect(result.success).toBe(true);
+    expect(harness.writes).toHaveLength(1);
   });
 
   it("handles a missing store document without writing", async () => {
