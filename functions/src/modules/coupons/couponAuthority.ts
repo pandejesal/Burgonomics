@@ -1031,10 +1031,24 @@ export async function commitCouponRedemption(
         err?.message || err
       );
     }
-    if (coupon && coupon.totalCap !== null && stats.committed + 1 > coupon.totalCap) {
+    // LIVE usage - committed plus unexpired reservations - minus this
+    // redemption's own entry while it is still counted. Comparing
+    // `committed + 1` alone let a LATE commit (whose released slot is no longer
+    // in the map) land next to another live reservation and push `committed`
+    // past `totalCap` / `perCustomerLimit`.
+    const ownLive = (counter: UsageCounter): boolean => {
+      const own = counter.reservations[id];
+      return !!own && own.expiresAtMs > nowMs;
+    };
+    const liveExcludingOwn = (counter: UsageCounter): number =>
+      Math.max(0, liveUsage(counter, nowMs) - (ownLive(counter) ? 1 : 0));
+
+    if (coupon && coupon.totalCap !== null && liveExcludingOwn(stats) + 1 > coupon.totalCap) {
       flagCommitConflict(tx, "commit_exceeds_total_cap", redemption, {
         totalCap: coupon.totalCap,
         committed: stats.committed,
+        liveUsage: liveUsage(stats, nowMs),
+        late,
       });
       return "flagged";
     }
@@ -1042,11 +1056,13 @@ export async function commitCouponRedemption(
       coupon &&
       coupon.perCustomerLimit !== null &&
       !!redemption.customerId &&
-      usage.committed + 1 > coupon.perCustomerLimit
+      liveExcludingOwn(usage) + 1 > coupon.perCustomerLimit
     ) {
       flagCommitConflict(tx, "commit_exceeds_customer_limit", redemption, {
         perCustomerLimit: coupon.perCustomerLimit,
         customerCommitted: usage.committed,
+        customerLiveUsage: liveUsage(usage, nowMs),
+        late,
       });
       return "flagged";
     }
@@ -1243,6 +1259,15 @@ export async function releaseExpiredGatewaySlot(params: {
     tx.set(db.collection(COUPON_REDEMPTIONS).doc(id), {
       status: "released", releasedAtMs: resolvedAtMs,
       releaseReason: "gateway_non_capturable_after_ttl", version: params.version + 1,
+    }, { merge: true });
+    // The BINDING moves in LOCKSTEP with the redemption. `commitCouponRedemption`
+    // refuses a capture whose binding generation differs from the redemption's,
+    // so bumping only one of them made every capture after a release die with a
+    // 409 COUPON_CAPTURE_BINDING - before its `late` branch could settle the
+    // obligation. The release fence still works: both sides move together, so a
+    // capture carrying the OLD generation is still refused.
+    tx.set(db.collection("coupon_gateway_bindings").doc(params.gatewayOrderId), {
+      version: params.version + 1, releasedAtMs: resolvedAtMs,
     }, { merge: true });
     tx.set(db.collection(COUPON_OBLIGATIONS).doc(id), {
       status: "released", resolvedAtMs, reason: "gateway_non_capturable_after_ttl",
