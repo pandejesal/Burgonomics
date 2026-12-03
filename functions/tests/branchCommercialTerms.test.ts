@@ -85,6 +85,8 @@ import {
 import {
   planBranchCommercialTerms,
   summarizeCommercialPlans,
+  resolveRuntimeConfig,
+  initDb,
 } from "../scripts/backfill-branch-commercial-terms.mjs";
 
 beforeEach(() => {
@@ -256,6 +258,90 @@ describe("loadBranchCommercialTerms shares one read within the call", () => {
     });
     expect(terms.values.monthlyFee).toBe(1000);
     expect(fromSecrets).toBe(true);
+  });
+});
+
+describe("backfill runtime config (wrong-project guard)", () => {
+  it("binds the --project value (trimmed), never an ambient default", () => {
+    expect(
+      resolveRuntimeConfig({
+        project: "  burgonomics-7faa8 ",
+        apply: false,
+        prodAck: false,
+        emulatorHost: "",
+      })
+    ).toEqual({ resolvedProject: "burgonomics-7faa8", usingEmulator: false });
+  });
+
+  it("refuses live mode with no project instead of using the ADC default", () => {
+    expect(() =>
+      resolveRuntimeConfig({ project: "", apply: false, prodAck: false, emulatorHost: "" })
+    ).toThrow(/no project resolved/i);
+    expect(() =>
+      resolveRuntimeConfig({ project: "   ", apply: true, prodAck: true, emulatorHost: "" })
+    ).toThrow(/no project resolved/i);
+  });
+
+  it("emulator mode keeps the demo-test default", () => {
+    expect(
+      resolveRuntimeConfig({
+        project: "",
+        apply: false,
+        prodAck: false,
+        emulatorHost: "127.0.0.1:8080",
+      })
+    ).toEqual({ resolvedProject: "demo-test", usingEmulator: true });
+  });
+
+  it("evaluates the prod guard on the RESOLVED project for --apply", () => {
+    const plan = { project: "burgonomics-prod", apply: false, prodAck: false, emulatorHost: "" };
+    expect(resolveRuntimeConfig(plan).resolvedProject).toBe("burgonomics-prod");
+    expect(() =>
+      resolveRuntimeConfig({ ...plan, apply: true })
+    ).toThrow(/i-know-this-is-prod/);
+    expect(
+      resolveRuntimeConfig({ ...plan, apply: true, prodAck: true }).resolvedProject
+    ).toBe("burgonomics-prod");
+  });
+
+  it("initializeApp is called with the resolved projectId", () => {
+    const calls: any[] = [];
+    const fakeDb = { kind: "firestore" };
+    const fakeAdmin = {
+      apps: [] as any[],
+      initializeApp: (opts: any) => {
+        calls.push(opts);
+        fakeAdmin.apps.push({ options: opts });
+      },
+      firestore: () => fakeDb,
+    };
+    expect(initDb(fakeAdmin, "burgonomics-7faa8")).toBe(fakeDb);
+    expect(calls).toEqual([{ projectId: "burgonomics-7faa8" }]);
+  });
+
+  it("refuses when the SDK is already bound to a different project", () => {
+    const fakeAdmin = {
+      apps: [{ options: { projectId: "someone-else" } }],
+      initializeApp: () => {
+        throw new Error("must not re-init");
+      },
+      firestore: () => ({}),
+    };
+    expect(() => initDb(fakeAdmin, "burgonomics-prod")).toThrow(/already bound.*someone-else/);
+  });
+
+  it("reuses an SDK already bound to the same project", () => {
+    const fakeDb = { kind: "firestore" };
+    let inits = 0;
+    const fakeAdmin = {
+      apps: [{ options: { projectId: "burgonomics-prod" } }],
+      initializeApp: () => {
+        inits += 1;
+      },
+      firestore: () => fakeDb,
+    };
+    expect(initDb(fakeAdmin, "burgonomics-prod")).toBe(fakeDb);
+    expect(inits).toBe(0);
   });
 });
 

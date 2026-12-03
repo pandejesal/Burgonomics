@@ -99,6 +99,10 @@ Copies ${COMMERCIAL_FIELDS.join(", ")} from branches/* into branch_secrets/{bran
   --apply                 WRITE the copies; without it, only the plan prints
   --i-know-this-is-prod   required together with --apply on burgonomics-prod
 
+The resolved project (--project, else GOOGLE_CLOUD_PROJECT) is ALWAYS bound
+to the Admin SDK and printed as the first output line; live mode refuses to
+run with no project rather than using an ambient default.
+
 Emulator dry-run (no credentials, no writes unless --apply):
   FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 node scripts/backfill-branch-commercial-terms.mjs --project demo-test`);
 }
@@ -120,6 +124,51 @@ function parseArgs(argv) {
   return args;
 }
 
+/**
+ * Pure: resolves which project this run talks to, and refuses unsafe combos.
+ * Exported so tests pin it: the `--project` value must ALWAYS bind the Admin
+ * SDK (a prior version ignored it in live mode and read the ADC default
+ * project instead — a wrong-project migration hiding behind a right-project
+ * guard). Live mode never uses an implicit default.
+ */
+export function resolveRuntimeConfig({ project, apply, prodAck, emulatorHost }) {
+  const usingEmulator = Boolean(emulatorHost);
+  const resolvedProject =
+    String(project || "").trim() || (usingEmulator ? "demo-test" : "");
+  if (!resolvedProject) {
+    throw new Error(
+      "Refusing: no project resolved — pass --project <id> or set GOOGLE_CLOUD_PROJECT (live mode never uses an implicit default)."
+    );
+  }
+  if (apply && !usingEmulator && resolvedProject === "burgonomics-prod" && !prodAck) {
+    throw new Error("Refusing: --apply on burgonomics-prod needs --i-know-this-is-prod.");
+  }
+  return { resolvedProject, usingEmulator };
+}
+
+/**
+ * Binds the Admin SDK to the RESOLVED project (never `undefined`, never the
+ * ADC ambient default), or refuses when the SDK is already bound to a
+ * different project. Takes the admin module as a parameter so tests can pass
+ * a fake instead of credentialed SDK state.
+ */
+export function initDb(admin, resolvedProject) {
+  if (!admin || typeof admin.initializeApp !== "function" || !Array.isArray(admin.apps)) {
+    throw new Error("Refusing: firebase-admin module is unavailable.");
+  }
+  if (admin.apps.length === 0) {
+    admin.initializeApp({ projectId: resolvedProject });
+  } else {
+    const bound = admin.apps[0] && admin.apps[0].options && admin.apps[0].options.projectId;
+    if (bound && bound !== resolvedProject) {
+      throw new Error(
+        `Refusing: Admin SDK already bound to project ${bound}, but this run targets ${resolvedProject}.`
+      );
+    }
+  }
+  return admin.firestore();
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
@@ -127,19 +176,21 @@ async function main() {
     return;
   }
 
-  if (args.apply) {
-    if (!args.project) throw new Error("Refusing: --apply needs an explicit --project <id>.");
-    if (args.project === "burgonomics-prod" && !args.prodAck) {
-      throw new Error("Refusing: --apply on burgonomics-prod needs --i-know-this-is-prod.");
-    }
-  }
+  const { resolvedProject, usingEmulator } = resolveRuntimeConfig({
+    project: args.project,
+    apply: args.apply,
+    prodAck: args.prodAck,
+    emulatorHost: process.env.FIRESTORE_EMULATOR_HOST,
+  });
 
   const { default: admin } = await import("firebase-admin");
-  if (admin.apps.length === 0) {
-    const usingEmulator = Boolean(process.env.FIRESTORE_EMULATOR_HOST);
-    admin.initializeApp(usingEmulator ? { projectId: args.project || "demo-test" } : undefined);
-  }
-  const db = admin.firestore();
+  const db = initDb(admin, resolvedProject);
+
+  console.log(
+    `Target: project=${resolvedProject} ` +
+      `branches/* -> branch_secrets/* ` +
+      `(mode=${args.apply ? "apply" : "plan"}${usingEmulator ? `, emulator=${process.env.FIRESTORE_EMULATOR_HOST}` : ", live"}))`
+  );
 
   // Paginated branch scan (outlet counts are small; one secrets get each).
   const plans = [];
@@ -193,7 +244,9 @@ async function main() {
       );
     }
   }
-  console.log(JSON.stringify({ mode: args.apply ? "apply" : "plan", ...summary }));
+  console.log(
+    JSON.stringify({ mode: args.apply ? "apply" : "plan", project: resolvedProject, ...summary })
+  );
 
   if (!args.apply) return;
 
@@ -214,7 +267,7 @@ async function main() {
       );
     written += 1;
   }
-  console.log(JSON.stringify({ mode: "apply", written, ...summary }));
+  console.log(JSON.stringify({ mode: "apply", project: resolvedProject, written, ...summary }));
 }
 
 const invokedDirectly =
