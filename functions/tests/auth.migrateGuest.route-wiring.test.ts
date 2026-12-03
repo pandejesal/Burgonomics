@@ -69,6 +69,7 @@ vi.mock("../src/modules/auth", () => ({
   verifyBonusEligibility: vi.fn(),
   cleanupExpiredGuestSessionsWorker: vi.fn(),
   onUserDeletedCleanup: vi.fn(),
+  retryPendingEvidenceErasuresWorker: vi.fn(),
 }));
 
 import { app } from "../src/index";

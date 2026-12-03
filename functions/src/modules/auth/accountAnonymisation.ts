@@ -602,6 +602,7 @@ export async function anonymiseAndAuditDeletedUser(
           // says so explicitly, so an operator (or a worker) can query
           // `evidenceRetryPending == true` instead of trusting `complete`.
           evidenceRetryPending: !counts.evidenceErased,
+          ...(counts.evidenceErased ? { evidenceRetryExhausted: false } : {}),
           ...counts,
         },
         { merge: true }

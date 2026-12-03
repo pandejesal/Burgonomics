@@ -180,6 +180,7 @@ import {
   verifyBonusEligibility,
   cleanupExpiredGuestSessionsWorker,
   onUserDeletedCleanup,
+  retryPendingEvidenceErasuresWorker,
 } from "./modules/auth";
 import { adjustCustomerCoins } from "./modules/customers/customerCoins";
 import { assertProductionKeys } from "./config/env";
@@ -3235,6 +3236,33 @@ export const sweepAwaitingCaptureOrdersJob = onSchedule(
         `stillAuthorized ${result!.stillAuthorized}, ` +
         `capturedNeedsReconcile ${result!.capturedNeedsReconcile}, ` +
         `unknown ${result!.unknown}, failed ${result!.failed}`
+    );
+  }
+);
+
+export const retryPendingEvidenceErasures = onSchedule(
+  {
+    region: REGION,
+    schedule: "*/30 * * * *", // Every 30 minutes
+    timeZone: "Asia/Kolkata",
+    // Up to 50 pending docs × Storage deleteFiles + Firestore update: keep
+    // well above the 60s v2 default so a backlog never dies mid-batch.
+    timeoutSeconds: 300,
+  },
+  async () => {
+    const { ran, result } = await withSchedulerLock(
+      "retry-pending-evidence-erasures",
+      20 * 60 * 1000,
+      () => retryPendingEvidenceErasuresWorker()
+    );
+    if (!ran) {
+      console.log("[Evidence Erasure Retry] previous tick still running — skipped");
+      return;
+    }
+    console.log(
+      `[Evidence Erasure Retry] scanned ${result!.scanned}, erased ${result!.erased}, ` +
+        `retried ${result!.retried}, exhausted ${result!.exhausted}, ` +
+        `skipped ${result!.skipped}, failed ${result!.failed}`
     );
   }
 );
