@@ -16,7 +16,14 @@ const optionalNonNegative = z.number().finite().min(0).max(100000).optional();
 // Selection identity, bounded: the same caps the cash/online option schemas
 // use. Naming the keys (instead of `.passthrough()`) means an unknown key is
 // STRIPPED rather than carried into money-adjacent logic, while the ids a real
-// cart sends (`id`/`optionId`) survive.
+// cart sends (`id`/`optionId`) survive. Client money is OPTIONAL everywhere
+// here and never charged: resumed-payment payloads send only `{ id }` per
+// option and the pricing engine re-prices every line from the catalogue, so
+// demanding a client price 400'd abandoned customized orders at checkout.
+// Caps still apply when a price IS present (a present value is bounded, an
+// absent one is simply unpriced client-side). priceDelta shares the
+// [-100000, 100000] coupon bound: menu data carries legitimate negative
+// deltas and the quote schema already admits them.
 const pricingSelectionId = z.string().trim().min(1).max(128);
 const pricingSelectionName = z.string().trim().max(200);
 
@@ -35,7 +42,7 @@ const pricingLineItemSchema = z.object({
         optionId: pricingSelectionId.optional(),
         name: pricingSelectionName.optional(),
         groupName: pricingSelectionName.optional(),
-        price: z.number().finite().min(0).max(100000),
+        price: z.number().finite().min(0).max(100000).optional(),
       })
     )
     .optional(),
@@ -46,7 +53,7 @@ const pricingLineItemSchema = z.object({
         optionId: pricingSelectionId.optional(),
         name: pricingSelectionName.optional(),
         groupName: pricingSelectionName.optional(),
-        priceDelta: z.number().finite().min(0).max(100000),
+        priceDelta: z.number().finite().min(-100000).max(100000).optional(),
       })
     )
     .optional(),

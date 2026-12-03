@@ -112,6 +112,9 @@ const CORE: Record<string, string> = {
   PETPOOJA_APP_KEY: "unit-only",
   PETPOOJA_APP_SECRET: "unit-only",
   PETPOOJA_ACCESS_TOKEN: "unit-only",
+  // Inbound Petpooja bearer: this suite pins the DISPATCH pair, so the
+  // Petpooja side is held complete (enabled by default) and out of the way.
+  PETPOOJA_WEBHOOK_SECRET: "unit-only",
   // Retired provider: must not demand its own secrets in this suite.
   PORTER_ENABLED: "false",
 };
@@ -119,6 +122,7 @@ const CORE: Record<string, string> = {
 /** Every env key this suite touches; reset between cases so nothing leaks. */
 const TOUCHED = [
   ...Object.keys(CORE),
+  "PETPOOJA_WEBHOOK_SECRET",
   "BORZO_ENABLED",
   "BORZO_API_KEY",
   "BORZO_WEBHOOK_SECRET",

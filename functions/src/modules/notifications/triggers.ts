@@ -147,6 +147,15 @@ async function announceAdmittedOrder(
     await markAdmissionNoticeSent(orderId, "customer_confirmed", {
       deliveredVia: "inbox_only",
     });
+  } else if (await customerInboxHasNotice(customerId, orderId)) {
+    // The sender faulted AFTER persisting the row (so the report above says
+    // nothing was kept) but the row is real: releasing the lease would let a
+    // redelivery claim again and write a DUPLICATE. Keep the single row and
+    // mark the lease instead. The extra read runs only on the total-failure
+    // path, never on a healthy send.
+    await markAdmissionNoticeSent(orderId, "customer_confirmed", {
+      deliveredVia: "inbox_only",
+    });
   } else {
     // Neither channel worked: give the claim back so a later retry can deliver.
     await releaseAdmissionNotice(orderId, "customer_confirmed");
@@ -240,6 +249,14 @@ async function deliverCustomerConfirmation(
     );
     // Zero tokens is not a reason to lose the message: the shared sender
     // persists the inbox row first, then no transport call happens.
+    //
+    // Non-critical ON PURPOSE. The sender persists the inbox row BEFORE the
+    // transport call; with `critical: true` a zero-delivery outcome THREW,
+    // discarding the honest report (the row existed but the catch returned
+    // inboxPersisted:false). The caller then released the lease and a
+    // redelivery claimed again — a DUPLICATE inbox row for one confirmation.
+    // Non-critical lets the `{ delivered, inboxPersisted }` report survive so
+    // the caller marks the lease `inbox_only` instead of burning it.
     const result = await sendMulticastFcm(
       fcmTokens,
       {
@@ -249,7 +266,7 @@ async function deliverCustomerConfirmation(
         apns: confirmMessage.apns,
       },
       customerId,
-      { purpose: "orderUpdates", actor: TRUSTED_SERVER_ACTOR, critical: true }
+      { purpose: "orderUpdates", actor: TRUSTED_SERVER_ACTOR, critical: false }
     );
     const delivered = typeof result?.successCount === "number" && result.successCount > 0;
     const inboxPersisted = result?.inboxPersisted === true;

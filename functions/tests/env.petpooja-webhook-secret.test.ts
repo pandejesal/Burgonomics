@@ -1,0 +1,142 @@
+import { describe, it, expect, vi, afterEach } from "vitest";
+
+/**
+ * Petpooja inbound blackout guard (contract fix, same class as F2):
+ *
+ * `verifyPetpoojaAuth` denies EVERY inbound Petpooja callback with 401 while
+ * `config.petpooja.webhookSecret` (PETPOOJA_WEBHOOK_SECRET) is empty — so a
+ * declared production/staging boot with Petpooja enabled but the inbound
+ * token absent buys a silent inbound POS blackout (status callbacks, stock
+ * pushes and menu syncs all 401, orders freeze mid-flight). The boot guard
+ * must refuse that deployment loudly instead, exactly like the Borzo /
+ * Shadowfax callback secrets already do.
+ *
+ * Semantics pinned here (mirroring DISPATCH_WEBHOOK_SECRETS through the
+ * existing `integrationEnabledForSecret` gate):
+ *   - required only when Petpooja is ENABLED (PETPOOJA_ENABLED=true/default);
+ *   - enforced on the declared-production AND staging boot paths;
+ *   - never required for a declared dev boot;
+ *   - a whitespace-only value is not a secret.
+ */
+
+/** Core-path secrets with no off switch (payments + delivery OTP). */
+const CORE: Record<string, string> = {
+  RAZORPAY_KEY_ID: "rzp_live_unit_only",
+  RAZORPAY_KEY_SECRET: "unit-only",
+  RAZORPAY_WEBHOOK_SECRET: "unit-only",
+  OTP_HMAC_SECRET: "unit-only",
+  PETPOOJA_ENABLED: "true",
+  PETPOOJA_APP_KEY: "unit-only",
+  PETPOOJA_APP_SECRET: "unit-only",
+  PETPOOJA_ACCESS_TOKEN: "unit-only",
+  // Dispatch providers stay out of the fan-out so they cannot widen the
+  // missing-secret surface of these cases.
+  PORTER_ENABLED: "false",
+  BORZO_ENABLED: "false",
+  SHADOWFAX_ENABLED: "false",
+};
+
+/** Every env key this suite touches; reset between cases so nothing leaks. */
+const TOUCHED = [
+  ...Object.keys(CORE),
+  "PETPOOJA_WEBHOOK_SECRET",
+  "BURGONOMICS_ENV",
+  "NODE_ENV",
+];
+
+async function inFreshEnv<T>(
+  overrides: Record<string, string | undefined>,
+  fn: (env: typeof import("../src/config/env")) => T
+): Promise<T> {
+  const previous: Record<string, string | undefined> = {};
+  for (const key of TOUCHED) {
+    previous[key] = process.env[key];
+    delete process.env[key];
+  }
+  for (const [key, value] of Object.entries(CORE)) process.env[key] = value;
+  for (const [key, value] of Object.entries(overrides)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+
+  vi.resetModules();
+  try {
+    const env = await import("../src/config/env");
+    return await fn(env);
+  } finally {
+    for (const key of TOUCHED) {
+      if (previous[key] === undefined) delete process.env[key];
+      else process.env[key] = previous[key];
+    }
+  }
+}
+
+afterEach(() => {
+  vi.resetModules();
+});
+
+describe("petpooja inbound secret: enabled production boot needs PETPOOJA_WEBHOOK_SECRET", () => {
+  it("declared production + Petpooja enabled + outbound keys but no inbound secret -> refuses, naming it", async () => {
+    await inFreshEnv(
+      { BURGONOMICS_ENV: "production", PETPOOJA_WEBHOOK_SECRET: undefined },
+      (env) => {
+        expect(() => env.assertProductionKeys()).toThrow(/PETPOOJA_WEBHOOK_SECRET/);
+      }
+    );
+  });
+
+  it("declared production passes once the inbound secret is present", async () => {
+    await inFreshEnv(
+      {
+        BURGONOMICS_ENV: "production",
+        PETPOOJA_WEBHOOK_SECRET: "unit_pp_inbound_token",
+      },
+      (env) => {
+        expect(() => env.assertProductionKeys()).not.toThrow();
+      }
+    );
+  });
+
+  it("staging (per-enabled) also refuses the enabled-but-tokenless Petpooja", async () => {
+    await inFreshEnv(
+      { BURGONOMICS_ENV: "staging", PETPOOJA_WEBHOOK_SECRET: undefined },
+      (env) => {
+        expect(() => env.assertProductionKeys()).toThrow(/PETPOOJA_WEBHOOK_SECRET/);
+      }
+    );
+  });
+
+  it("a whitespace-only inbound secret is not a secret", async () => {
+    await inFreshEnv(
+      { BURGONOMICS_ENV: "production", PETPOOJA_WEBHOOK_SECRET: "   " },
+      (env) => {
+        expect(() => env.assertProductionKeys()).toThrow(/PETPOOJA_WEBHOOK_SECRET/);
+      }
+    );
+  });
+
+  it("a deliberately disabled Petpooja does not demand a token it can never use", async () => {
+    await inFreshEnv(
+      {
+        BURGONOMICS_ENV: "production",
+        PETPOOJA_ENABLED: "false",
+        PETPOOJA_APP_KEY: undefined,
+        PETPOOJA_APP_SECRET: undefined,
+        PETPOOJA_ACCESS_TOKEN: undefined,
+        PETPOOJA_WEBHOOK_SECRET: undefined,
+      },
+      (env) => {
+        expect(() => env.assertProductionKeys()).not.toThrow();
+      }
+    );
+  });
+
+  it("a declared dev boot never demands the inbound secret", async () => {
+    await inFreshEnv(
+      { BURGONOMICS_ENV: "dev", PETPOOJA_WEBHOOK_SECRET: undefined },
+      (env) => {
+        expect(() => env.assertProductionKeys()).not.toThrow();
+      }
+    );
+  });
+});

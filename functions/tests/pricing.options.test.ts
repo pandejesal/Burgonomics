@@ -201,4 +201,30 @@ describe("PAY-16 options are priced from the catalog", () => {
     // R2: the displayed total is base + packaging, GST included.
     expect(server.grandTotal).toBe(clientUnit + 15);
   });
+
+  it("charges the catalog when the cart inflates an option price (tamper-proof)", async () => {
+    // The route schemas admit a present option price only bounded, never
+    // trusted: the charge must equal the catalog (199 + 30 brioche) no matter
+    // what the cart claims the add-on costs.
+    const r = await calculateOrderPricing(
+      basket("with_options", {
+        customizations: [{ id: "opt_brioche", name: "Brioche", price: 9999 }],
+        modifiers: [{ id: "opt_extra_sauce", name: "Extra sauce", priceDelta: 9999 }],
+      })
+    );
+    expect(r.foodSubtotal).toBe(229 + 15);
+  });
+
+  it("ignores a negative client delta and charges the catalog option price", async () => {
+    // Menu data carries legitimate negative display deltas; the client may
+    // send one inside the shared [-100000, 100000] schema cap. The engine
+    // still charges the catalog price (199 + 30 brioche + 15 sauce).
+    const r = await calculateOrderPricing(
+      basket("with_options", {
+        customizations: [{ id: "opt_brioche", name: "Brioche" }],
+        modifiers: [{ id: "opt_extra_sauce", name: "Extra sauce", priceDelta: -50 }],
+      })
+    );
+    expect(r.foodSubtotal).toBe(229 + 15);
+  });
 });

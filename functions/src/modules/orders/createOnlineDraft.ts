@@ -47,7 +47,9 @@ const optionSchema = z.object({
   groupName: z.string().trim().max(200).optional(),
   optionName: z.string().trim().max(200).optional(),
   price: z.number().finite().min(0).max(100000).optional(),
-  priceDelta: z.number().finite().min(0).max(100000).optional(),
+  // Negative floor matches the coupon quote bound: menu data carries
+  // legitimate negative deltas and the engine re-prices from the catalogue.
+  priceDelta: z.number().finite().min(-100000).max(100000).optional(),
 });
 const itemSchema = z.object({
   productId: documentId,
