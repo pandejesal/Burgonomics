@@ -50,24 +50,6 @@ const AXE_TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'];
 /** Impacts that block a person, as opposed to ones that annoy them. */
 const BLOCKING_IMPACTS = new Set(['critical', 'serious']);
 
-/**
- * Temporary, node-scoped exclusions. Each one hides a single element from the
- * scan — never a whole rule — and each must name the owner, the reason, and the
- * condition that retires it.
- *
- * TODO(customer-app / foundation-core, owner of src/routes/stores.tsx): the
- * store picker's "Nearby" button shipped as aria-label="Use my current location"
- * while its visible text is "Nearby", which is a WCAG 2.5.3 label-in-name
- * failure (a voice-control user who says "Nearby" cannot activate it). The
- * source is fixed — the aria-label now starts with the visible label — but the
- * served dist predates the fix and cannot be rebuilt in this environment
- * (the production build refuses to run without live VITE_RAZORPAY_* keys).
- * Rebuild burgonomics-foundation-core/dist and this selector stops matching, so
- * the exclusion retires itself. Do not extend this list: a new entry means a
- * real regression is being hidden.
- */
-const TEMPORARY_NODE_EXCLUSIONS = ['button[aria-label="Use my current location"]'];
-
 interface RouteCase {
   /** Report-safe slug; also the JSON report filename. */
   slug: string;
@@ -188,9 +170,12 @@ function describeViolations(title: string, violations: Result[]): string {
 }
 
 function buildScanner(page: Page): AxeBuilder {
-  const builder = new AxeBuilder({ page }).withTags(AXE_TAGS);
-  for (const selector of TEMPORARY_NODE_EXCLUSIONS) builder.exclude(selector);
-  return builder;
+  // No exclusions, by design. A node-scoped exclusion hides one element from
+  // every rule, which is how a real defect — the store picker's label-in-name
+  // failure — survived a green a11y run. Fix the markup and rebuild the dist
+  // instead; if a route cannot pass without hiding an element, that is the
+  // finding.
+  return new AxeBuilder({ page }).withTags(AXE_TAGS);
 }
 
 /**
@@ -234,7 +219,6 @@ test.describe('Accessibility (axe, WCAG 2.2 AA)', () => {
         requestedUrl,
         landedUrl: page.url(),
         tags: AXE_TAGS,
-        excludedSelectors: TEMPORARY_NODE_EXCLUSIONS,
         scannedAt: new Date().toISOString(),
         counts: {
           critical: countByImpact(results.violations, 'critical'),

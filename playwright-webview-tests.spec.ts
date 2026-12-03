@@ -139,7 +139,12 @@ test.describe('Burgonomics customer app (production build)', () => {
 
     await expect(page.getByLabel('Search stores')).toBeVisible({ timeout: 15_000 });
     await expect(page.getByLabel('Refresh stores')).toBeVisible();
-    await expect(page.getByRole('button', { name: /use my current location/i })).toBeVisible();
+    // WCAG 2.5.3: the accessible name must start with the visible label, so a
+    // voice-control user who says "Nearby" hits this button. Matching only the
+    // aria-label tail would pass for the old name that broke exactly that.
+    await expect(
+      page.getByRole('button', { name: /^Nearby, use my current location$/i }),
+    ).toBeVisible();
 
     expectNoRuntimeErrors(runtime);
   });
@@ -166,7 +171,9 @@ test.describe('Burgonomics customer app (production build)', () => {
       timeout: 20_000,
     });
     await expect(page.getByLabel('Search stores')).toBeVisible({ timeout: 15_000 });
-    await expect(page.getByRole('button', { name: /use my current location/i })).toBeVisible();
+    await expect(
+      page.getByRole('button', { name: /^Nearby, use my current location$/i }),
+    ).toBeVisible();
   });
 
   test('cart renders a real empty state with a way out, or a basket with items', async ({
