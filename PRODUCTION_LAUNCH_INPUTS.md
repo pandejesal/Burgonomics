@@ -1,13 +1,65 @@
-# Production launch inputs — live status (2026-11-30)
+# Production launch inputs — live status (2026-12-03)
 
 This file is the precise hand-off for the remaining owner actions. Do **not**
 paste secret values into chat; put them in the paths below and tell me the file
 is ready. I will deploy/read them through the tooling without printing values.
 
+## Verified state — 2026-12-03
+
+Re-checked today against prod. Only evidence present in the repo or observed
+today was used; anything not re-checked is marked NOT VERIFIABLE rather than
+assumed.
+
+### VERIFIED
+
+- **Firestore + Storage rules on prod equal the repo.** The CLI reported
+  `latest version already up to date` and then `released rules
+  firestore.rules` (hash `4230F4BE…`); Storage rules behaved the same
+  (`already up to date` → released). Deployed content equals repo content.
+- **Composite indexes: 29 in the manifest, 29 READY on prod and staging.**
+  Down from 47/45 after 18 dead entries were dropped. (The changelog line
+  saying `all 45 indexes` describes the older deploy — 29 is the current
+  count.)
+- **Static egress:** connector `burgonomics-conn` READY, NAT
+  `burgonomics-nat` MANUAL_ONLY on router `burgonomics-router`, reserved IP
+  `34.180.60.7` IN_USE.
+- **Hosting:** root, `/legal/privacy`, `/legal/terms`,
+  `/legal/refund-policy`, `/legal/grievance` and
+  `/.well-known/assetlinks.json` all return 200; the assetlinks fingerprint
+  is present.
+- **Partner notification tray** reads `users/{uid}/notifications`. Direct
+  staff sends persist a row; topic broadcasts do not (by design).
+
+### BLOCKED
+
+- **Production Cloud Functions are NOT deployed.** `gcloud functions list
+  --project burgonomics-prod` reports the Cloud Functions API has never been
+  used on the project; prod `/api` returns the platform 404 page (272 bytes,
+  HTML) while staging `/api/health` returns 200. Blocker: live Razorpay keys
+  still absent (owner item 3 below).
+- **Legal pages still show `[TO BE SUPPLIED]`** for the Grievance Officer
+  name/phone (privacy, grievance pages) and per-outlet FSSAI (terms). Owner
+  items 1–2 below still block.
+- **Notification dependency (new):** if no developer-alert channel
+  (`SLACK_DEV_WEBHOOK_URL` / `DISCORD_DEV_WEBHOOK_URL`) is configured, a
+  notification-store outage causes visible trigger redeliveries for customer
+  confirmations. This is the intended `noisy beats silent` tradeoff. Setting
+  one of the two vars is recommended (owner item 12).
+
+### NOT VERIFIABLE (from the repo alone)
+
+- Whether the Petpooja vendor whitelisted `34.180.60.7` (needs vendor
+  confirmation — owner item 4).
+- Live Razorpay KYC/keys, APNs key, Play Console access, real-OTP SMS
+  behaviour (owner items 3, 6, 7, 9).
+
 ## Already done
 
 - Production Firebase project `burgonomics-prod` is active on Blaze.
-- Production Firestore rules, Storage rules and all composite indexes deployed.
+- Production Firestore rules, Storage rules and all 29 composite indexes
+  deployed (content equals repo — see verified state 2026-12-03).
+  Production Cloud Functions are NOT yet deployed — blocked on the live
+  Razorpay keys below.
 - Production Authentication: **Phone provider enabled**, authorized domains
   include `burgonomics.web.app` and `burgonomics-partner-prod.web.app`, SMS
   region policy is Allow. The supplied test number **+91 9106515036** is
@@ -46,10 +98,22 @@ confirm that `save_order` persists orders.)
 Then I run:
 
 ```bash
-firebase deploy --project production --only functions,hosting
+firebase deploy --project production --only functions,hosting,firestore,storage
 ```
 
-### Live webhook URLs to register
+Rules/storage/indexes are already up to date on prod, so including them is
+a no-op freshness check, not a change. A storage-only redeploy must always
+use the explicit project form so it cannot hit the staging default in
+`.firebaserc`:
+
+```bash
+firebase deploy --only storage -P production
+```
+
+### Live webhook URLs to register (go live only after the Functions deploy)
+
+Prod `/api` today returns the platform 404 (Functions not deployed yet);
+staging `/api/health` returns 200. Register these after the deploy above:
 
 - Razorpay: `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/payments/webhook`
 - Petpooja order: `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/petpooja/webhook`
@@ -95,11 +159,13 @@ I will not bypass that guard.
    old 137.23.58.8 tunnel): **`34.180.60.7`**
    (`burgonomics-egress-ip`, asia-south1; connector `burgonomics-conn`
    10.8.0.0/28 READY; NAT `burgonomics-nat` on router
-   `burgonomics-router`, manual-IP mode, all subnets). Vendor confirmed
+   `burgonomics-router`, manual-IP mode, all subnets, re-confirmed
+   IN_USE 2026-12-03). Vendor confirmed
    it covers ALL outlets and ALL inbound API calls from us
    (save_order, rider_information, update_order_status). Functions deploy
    config (`firebase.json`) routes ALL_TRAFFIC via the connector, so the
-   IP takes effect on the next production Functions deploy.
+   IP takes effect on the next production Functions deploy (still pending —
+   see verified state 2026-12-03).
 5. **Borzo** production token/customer id/callback secret + written contract;
    **Shadowfax** contract, token, client code, callback secret.
 6. **Apple APNs auth key** (`.p8`, Key ID, Team ID) for iOS push; Apple
@@ -113,6 +179,10 @@ I will not bypass that guard.
     **+91 63576 80401** in the app.
 11. Confirm whether production should start with Petpooja/Borzo/Shadowfax
     disabled (orders + KDS + counter cash work) or wait for those integrations.
+12. **Recommended (not blocking launch):** set `SLACK_DEV_WEBHOOK_URL` or
+    `DISCORD_DEV_WEBHOOK_URL` in the Functions env so a notification-store
+    outage pages a developer channel instead of surfacing as visible
+    trigger redeliveries on customer confirmations.
 
 ## Production catalogue — migrated 2026-12-01
 
@@ -144,3 +214,30 @@ Petpooja outlet codes. They keep the menu join working today. When the real
 Petpooja account is connected, menu sync must rewrite each outlet's `restId`
 and the branch/store `petpoojaRestId` together, or the outlet will show an
 empty menu.
+
+## How to verify after deploy
+
+Read-only checks (nothing here prints secret values):
+
+```bash
+gcloud functions list --project burgonomics-prod
+gcloud firestore indexes composite list --project=burgonomics-prod
+```
+
+Rules/storage freshness check — re-running must report `already up to date`
+when prod already matches the repo:
+
+```bash
+firebase deploy --only firestore:rules -P production
+firebase deploy --only storage -P production
+```
+
+Hosting + legal pages (all must return 200; then confirm no `[TO BE
+SUPPLIED]` remains on the rendered pages):
+
+```bash
+for p in "" "legal/privacy" "legal/terms" "legal/refund-policy" "legal/grievance" ".well-known/assetlinks.json"; do
+  curl -s -o /dev/null -w "%{http_code} $p\n" "https://burgonomics.web.app/$p"
+done
+curl -s -o /dev/null -w "%{http_code} staging /api/health\n" "https://asia-south1-burgonomics-7faa8.cloudfunctions.net/api/health"
+```
