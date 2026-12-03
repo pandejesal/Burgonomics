@@ -85,7 +85,10 @@ export interface ApprovedSend {
   tokens: string[];
   /** True only for the `all_devices` broadcast exception. */
   broadcast: boolean;
-  /** Customer account sends persist an inbox row before FCM. */
+  /**
+   * Customer account sends and DIRECT staff sends persist an inbox row before
+   * FCM. A topic broadcast has an unknown recipient set, so it never does.
+   */
   writesInbox: boolean;
   /** Staff topics/system reads zero preference documents. */
   preferenceGated: boolean;
@@ -306,6 +309,18 @@ export async function resolveSend(request: SendRequest): Promise<ApprovedSend> {
     };
   }
   if (kind === "staff") {
+    // Direct send vs topic broadcast.
+    //
+    // firestore.rules:570-577 admits NO client create under
+    // users/{userId}/notifications ("server-only via Admin SDK"), so an inbox
+    // row is purely a server decision — the partner tray can only ever be
+    // filled here. A DIRECT send carries a concrete, server-resolved recipient
+    // uid (the device_tokens owner resolved by `resolveDispatchTarget`, never a
+    // value taken from an HTTP body), so the row belongs under THAT uid. A
+    // topic broadcast has an unknown recipient set: persisting it would need a
+    // fan-out and would let one send touch arbitrary users' inboxes, so it
+    // never qualifies.
+    const direct = Boolean(recipientUid) && !topic;
     return {
       kind: "staff",
       purpose: STAFF_PURPOSE,
@@ -313,7 +328,7 @@ export async function resolveSend(request: SendRequest): Promise<ApprovedSend> {
       topic,
       tokens,
       broadcast: false,
-      writesInbox: false,
+      writesInbox: direct,
       preferenceGated: false,
     };
   }

@@ -172,8 +172,13 @@ function asRecord(value: unknown): Record<string, any> {
  * The inbox document id doubles as the push `ref`. It is generated ONCE per
  * account send and written BEFORE any FCM call; failure/suppression later
  * updates the same document (never a second dangling row).
+ *
+ * Shared by customer and direct-staff sends: `recipientUid` must be the
+ * server-resolved recipient (`users/{uid}` owner), never a caller-supplied id.
+ * Only `title`/`message`/`purpose`/`targetId`/`type` are persisted — the
+ * sender's full `data` payload is deliberately not copied into the row.
  */
-async function persistInboxDoc(params: {
+export async function persistInboxDoc(params: {
   recipientUid: string | undefined;
   title: string;
   body: string;
@@ -222,7 +227,8 @@ async function persistInboxDoc(params: {
   }
 }
 
-async function updateInboxDelivery(
+/** Best-effort delivery label on an already-persisted inbox row. */
+export async function updateInboxDelivery(
   inbox: { ref: string; uid?: string } | null | undefined,
   delivery: string
 ): Promise<void> {
