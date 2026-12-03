@@ -9,6 +9,26 @@
  * surfaces. Signed-in screens are deliberately out of scope: this suite does not
  * fake an authenticated session.
  *
+ * Route coverage is taken from the routers themselves, not from a hand-kept list:
+ *   customer -> src/routeTree.gen.ts (TanStack, every `createFileRoute` path)
+ *   partner  -> src/App.tsx (`<Route>` entries outside <ProtectedRoute>)
+ *
+ * Deliberately not scanned, with the reason:
+ *   customer /splash, /home -> no stored outlet, both hand off to /stores, which
+ *                              this table already scans directly. Scanning the
+ *                              bounce measures the same screen twice.
+ *   customer /checkout, /payment, /cart-with-items, /orders*,
+ *            /profile/*, /addresses/create, /order-confirmation/$orderId,
+ *            /auth/otp -> need an authenticated session, a populated basket or a
+ *                          real order id. Faking that state is out of scope here.
+ *   customer /menu/product/$productId -> needs a product id from a live outlet
+ *                                       catalog, so there is no addressable URL
+ *                                       without data.
+ *   partner  /admin/*, /dashboard, /kds, ... -> behind <ProtectedRoute>.
+ *
+ * Every scanned route must also paint visible text before axe runs: a route
+ * that renders an empty document would otherwise pass with zero violations.
+ *
  * Gate policy, in the order it matters:
  *   critical + serious -> FAIL. These are the barriers: content hidden by
  *                         contrast, a control with no accessible name, an image
@@ -90,7 +110,88 @@ const ROUTES: RouteCase[] = [
     settlesAt: '/stores',
     readySelector: STORE_PICKER_READY,
   },
+  {
+    // The landing screen `/` hands off to; scanned directly so the picker is
+    // measured on its own, not only as a redirect target.
+    slug: 'customer-stores',
+    label: 'customer /stores (store picker)',
+    origin: CUSTOMER_ORIGIN,
+    route: '/stores',
+    rootId: 'app',
+    readySelector: STORE_PICKER_READY,
+  },
+  {
+    slug: 'customer-search',
+    label: 'customer /search',
+    origin: CUSTOMER_ORIGIN,
+    route: '/search',
+    rootId: 'app',
+  },
   { slug: 'customer-cart', label: 'customer /cart', origin: CUSTOMER_ORIGIN, route: '/cart', rootId: 'app' },
+  {
+    slug: 'customer-offers',
+    label: 'customer /offers',
+    origin: CUSTOMER_ORIGIN,
+    route: '/offers',
+    rootId: 'app',
+  },
+  {
+    slug: 'customer-support',
+    label: 'customer /support',
+    origin: CUSTOMER_ORIGIN,
+    route: '/support',
+    rootId: 'app',
+  },
+  {
+    slug: 'customer-about',
+    label: 'customer /about',
+    origin: CUSTOMER_ORIGIN,
+    route: '/about',
+    rootId: 'app',
+  },
+  {
+    slug: 'customer-terms',
+    label: 'customer /terms',
+    origin: CUSTOMER_ORIGIN,
+    route: '/terms',
+    rootId: 'app',
+  },
+  {
+    slug: 'customer-privacy',
+    label: 'customer /privacy',
+    origin: CUSTOMER_ORIGIN,
+    route: '/privacy',
+    rootId: 'app',
+  },
+  {
+    slug: 'customer-refund-policy',
+    label: 'customer /refund-policy',
+    origin: CUSTOMER_ORIGIN,
+    route: '/refund-policy',
+    rootId: 'app',
+  },
+  {
+    slug: 'customer-grievance',
+    label: 'customer /grievance',
+    origin: CUSTOMER_ORIGIN,
+    route: '/grievance',
+    rootId: 'app',
+  },
+  {
+    // URL-reachable state screens: static markup, no session, no data.
+    slug: 'customer-maintenance',
+    label: 'customer /maintenance',
+    origin: CUSTOMER_ORIGIN,
+    route: '/maintenance',
+    rootId: 'app',
+  },
+  {
+    slug: 'customer-force-update',
+    label: 'customer /force-update',
+    origin: CUSTOMER_ORIGIN,
+    route: '/force-update',
+    rootId: 'app',
+  },
   {
     slug: 'customer-auth-login',
     label: 'customer /auth/login',
@@ -103,6 +204,22 @@ const ROUTES: RouteCase[] = [
     label: 'partner /login',
     origin: PARTNER_ORIGIN,
     route: '/login',
+    rootId: 'root',
+  },
+  {
+    // The other two partner routes outside <ProtectedRoute>: plain legal/help
+    // pages, safe to open with no session.
+    slug: 'partner-privacy',
+    label: 'partner /privacy',
+    origin: PARTNER_ORIGIN,
+    route: '/privacy',
+    rootId: 'root',
+  },
+  {
+    slug: 'partner-support',
+    label: 'partner /support',
+    origin: PARTNER_ORIGIN,
+    route: '/support',
     rootId: 'root',
   },
 ];
@@ -205,6 +322,14 @@ test.describe('Accessibility (axe, WCAG 2.2 AA)', () => {
       await waitForMountedApp(page, route.rootId);
       if (route.settlesAt) await waitForHandoff(page, route.settlesAt);
       await waitForPaint(page, route.readySelector);
+
+      // A route that painted nothing scans clean, and "no violations" would then
+      // mean "no page". Every scanned route must have visible text on it.
+      const visibleText = await page.evaluate(() => (document.body.innerText ?? '').trim());
+      expect(
+        visibleText.length,
+        `[a11y] ${route.label} at ${page.url()} rendered no visible text — nothing was scanned`,
+      ).toBeGreaterThan(0);
 
       const results = await buildScanner(page).analyze();
 
