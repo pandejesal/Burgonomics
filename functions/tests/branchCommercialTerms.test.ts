@@ -83,8 +83,12 @@ import {
   DEFAULT_MONTHLY_FEE_RUPEES,
 } from "../src/modules/payments/branchPricing";
 import {
+  COMMERCIAL_FIELDS,
   planBranchCommercialTerms,
   summarizeCommercialPlans,
+  planBranchCommercialRemoval,
+  summarizeCommercialRemovals,
+  commercialRemovalValuesEqual,
   resolveRuntimeConfig,
   initDb,
 } from "../scripts/backfill-branch-commercial-terms.mjs";
@@ -401,6 +405,124 @@ describe("backfill planner (dry-run default, merge-only apply)", () => {
       toCopy: 1,
       skipped: 2,
       fields: { monthlyFee: 1, settlementFee: 0 },
+    });
+  });
+});
+
+describe("removal planner (STEP 3 exposure close)", () => {
+  it("removes a field only when the secret copy is present and strictly equal", () => {
+    expect(commercialRemovalValuesEqual(2500, 2500)).toBe(true);
+    expect(commercialRemovalValuesEqual(0, 0)).toBe(true);
+    expect(commercialRemovalValuesEqual(2500, "2500")).toBe(false);
+    expect(commercialRemovalValuesEqual(2500, 2500.5)).toBe(false);
+    expect(commercialRemovalValuesEqual(Number.NaN, Number.NaN)).toBe(false);
+  });
+
+  it("proposes every equal field across all four knobs", () => {
+    const branch = {
+      settlementFee: 1500,
+      monthlyFee: 2500,
+      royaltyPercentage: 5,
+      brandRoyaltyPercent: 5,
+    };
+    const plan = planBranchCommercialRemoval("b1", branch, { ...branch });
+    expect(plan.action).toBe("remove");
+    expect(plan.removes).toEqual({ ...branch });
+    expect(plan.blocked).toEqual({});
+    expect(plan.absent).toEqual([]);
+  });
+
+  it("keeps a branch-only field when the secret copy is missing", () => {
+    const plan = planBranchCommercialRemoval("b1", { monthlyFee: 2500 }, null);
+    expect(plan.action).toBe("skip");
+    expect(plan.removes).toEqual({});
+    expect(plan.blocked.monthlyFee.reason).toBe("secret-missing");
+    expect(plan.blocked.monthlyFee.branch).toBe(2500);
+  });
+
+  it("keeps a field when the secret copy differs, but still removes the equal ones", () => {
+    const plan = planBranchCommercialRemoval(
+      "b1",
+      { monthlyFee: 2500, settlementFee: 1500 },
+      { monthlyFee: 1000, settlementFee: 1500 }
+    );
+    expect(plan.action).toBe("remove");
+    expect(plan.removes).toEqual({ settlementFee: 1500 });
+    expect(plan.blocked.monthlyFee.reason).toBe("secret-differs");
+    expect(plan.blocked.monthlyFee).toMatchObject({
+      branch: 2500,
+      secrets: 1000,
+    });
+  });
+
+  it("skips when the branch carries no commercial fields at all", () => {
+    const plan = planBranchCommercialRemoval("b1", { name: "Surat" }, { monthlyFee: 1000 });
+    expect(plan.action).toBe("skip");
+    expect(plan.removes).toEqual({});
+    expect(plan.blocked).toEqual({});
+    expect(plan.absent).toEqual([
+      "settlementFee",
+      "monthlyFee",
+      "royaltyPercentage",
+      "brandRoyaltyPercent",
+    ]);
+  });
+
+  it("treats 0 as a real value on both sides (0 == 0 removes; branch 0 with no secret is kept)", () => {
+    expect(planBranchCommercialRemoval("b1", { monthlyFee: 0 }, { monthlyFee: 0 }).removes).toEqual({
+      monthlyFee: 0,
+    });
+    const kept = planBranchCommercialRemoval("b1", { monthlyFee: 0 }, {});
+    expect(kept.action).toBe("skip");
+    expect(kept.blocked.monthlyFee.reason).toBe("secret-missing");
+  });
+
+  it("never proposes anything but the four named fields (never a document delete)", () => {
+    const plan = planBranchCommercialRemoval(
+      "b1",
+      { monthlyFee: 2500, name: "Surat" },
+      { monthlyFee: 2500 }
+    );
+    expect(Object.keys(plan.removes).every((f) => COMMERCIAL_FIELDS.includes(f as any))).toBe(true);
+    expect(plan).not.toHaveProperty("deleteDoc");
+    expect(plan).not.toHaveProperty("delete");
+  });
+
+  it("is idempotent: a second run after the removal has nothing to do", () => {
+    const branch = { settlementFee: 1500, monthlyFee: 2500 };
+    const secrets = { settlementFee: 1500, monthlyFee: 2500 };
+    const first = planBranchCommercialRemoval("b1", branch, secrets);
+    expect(first.action).toBe("remove");
+    // Simulate --apply: the removed fields leave the branch document.
+    const after: any = { ...branch };
+    for (const field of Object.keys(first.removes)) delete after[field];
+    const second = planBranchCommercialRemoval("b1", after, secrets);
+    expect(second.action).toBe("skip");
+    expect(second.removes).toEqual({});
+    expect(summarizeCommercialRemovals([second])).toMatchObject({
+      scanned: 1,
+      toRemove: 0,
+      skipped: 1,
+    });
+  });
+
+  it("summarizes a mixed removal run, counting blocked fields separately", () => {
+    const plans = [
+      planBranchCommercialRemoval("b1", { monthlyFee: 2500 }, { monthlyFee: 2500 }),
+      planBranchCommercialRemoval("b2", { monthlyFee: 2500 }, null),
+      planBranchCommercialRemoval(
+        "b3",
+        { monthlyFee: 2500, settlementFee: 1500 },
+        { monthlyFee: 1000, settlementFee: 1500 }
+      ),
+      planBranchCommercialRemoval("b4", { name: "Empty" }, null),
+    ];
+    expect(summarizeCommercialRemovals(plans)).toMatchObject({
+      scanned: 4,
+      toRemove: 2,
+      skipped: 2,
+      fields: { monthlyFee: 1, settlementFee: 1, royaltyPercentage: 0, brandRoyaltyPercent: 0 },
+      blockedFields: { monthlyFee: 2, settlementFee: 0 },
     });
   });
 });
