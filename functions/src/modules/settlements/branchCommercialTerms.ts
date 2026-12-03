@@ -8,7 +8,10 @@ import type { SettlementFeeResolution } from "./settlementMath";
  * `branches/*` is readable by every operator role (`isStaff()` in
  * `firestore.rules`), but the branch document still carries the money knobs
  * (`settlementFee`, `monthlyFee`, `royaltyPercentage`,
- * `brandRoyaltyPercent`). Until step 3 removes them, the canonical home for
+ * `brandRoyaltyPercent`). Step 3
+ * (`scripts/backfill-branch-commercial-terms.mjs --remove-from-branches`)
+ * deletes them from the branch document once the `branch_secrets` copy is
+ * verified present and equal; until a branch is cleared, the canonical home for
  * those fields is `branch_secrets/{branchId}` (brand-only rules) and every
  * server read goes through this module:
  *
