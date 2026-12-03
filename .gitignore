@@ -27,6 +27,8 @@ serviceAccountKey.json
 *.exe
 node_modules/
 .vite/
+# Playwright run output (a11y JSON reports, traces, screenshots)
+test-results/
 
 # Large binary media (not needed for source attribution)
 ULTRA FINAL MENU PICS/
