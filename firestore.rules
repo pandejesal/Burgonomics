@@ -57,21 +57,17 @@ service cloud.firestore {
 
     function hasRole(roles) {
       return isAuthenticated() && (
-        // F06: a role is no longer sufficient â€” the account must be active.
-        // Both branches are gated, so neither a stale token claim nor a
-        // registry doc can override a suspension. `staffActive()` is the LAST
-        // conjunct in each branch: a caller whose role test already fails
-        // performs no extra document read (customers included).
-        (
-          exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        // F06: a role alone is not sufficient - the account must be active
+        // (`staffActive()` fails closed on a missing/suspended profile).
+        // `staffActive()` is the LAST conjunct: a caller whose role test
+        // already fails performs no extra document read (customers included).
+        // sec/rules-demotion-authority: the `admins/{uid}` registry is the
+        // SOLE role authority. The removed second branch accepted the stale
+        // ID-token claim, so a demoted operator kept every direct client
+        // write for up to ~1h until token refresh.
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
           && getAdminDoc().data.role in roles
           && staffActive()
-        ) ||
-        (
-          request.auth.token != null
-          && (request.auth.token.role in roles)
-          && staffActive()
-        )
       );
     }
 
@@ -101,6 +97,11 @@ service cloud.firestore {
       return hasRole(['branch_owner', 'branch_staff']);
     }
 
+    // Scope check only: both arms below are reachable SOLELY through
+    // registry-backed hasRole() (sec/rules-demotion-authority), so a demoted
+    // caller (no/ineligible admins doc) is already denied before scope is
+    // read. The token branchIds read is a stale-scope convenience for still-
+    // active staff, not a role grant.
     function ownsBranch(branchId) {
       return isBrandOwner() || (
         isBranchOwner() && (
@@ -1451,24 +1452,23 @@ service cloud.firestore {
       ];
     }
 
-    // The claimed role must be one the caller actually holds: their token role,
-    // their admin-doc role, or plain 'customer' for a non-staff account.
-    // Anything else is an impersonation attempt and is refused.
+    // The claimed role must be one the caller actually holds: their
+    // `admins/{uid}` registry role, or plain 'customer' for an account with
+    // no registry doc. Anything else is an impersonation attempt and is
+    // refused. sec/rules-demotion-authority: the stale ID-token claim is NO
+    // LONGER consulted here - a demoted operator (registry doc deleted or
+    // re-roled) posting with their old token role is denied immediately.
     // Note: reading a missing map key raises in rules, so the key is tested
     // with `in` before it is read.
     function chatSenderRoleIsOwn() {
       return (
-        'role' in request.auth.token
-          ? request.resource.data.senderRole == request.auth.token.role
-          : (
-            exists(/databases/$(database)/documents/admins/$(request.auth.uid))
-              ? (
-                'role' in getAdminDoc().data
-                  ? request.resource.data.senderRole == getAdminDoc().data.role
-                  : false
-              )
-              : request.resource.data.senderRole == 'customer'
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+          ? (
+            'role' in getAdminDoc().data
+              ? request.resource.data.senderRole == getAdminDoc().data.role
+              : false
           )
+          : request.resource.data.senderRole == 'customer'
       );
     }
 
