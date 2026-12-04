@@ -202,6 +202,8 @@ export async function applyCancelSideEffects(input: {
       const released = await releaseCouponRedemption({ orderId, reason });
       // r3: an explicit datastore failure must surface as a failure. Treating
       // it as "noop" made the obligation mark a lost slot as done.
+      // `releaseCouponRedemption` itself logs at error and raises the high
+      // error snapshot before resolving `{ released: false, failed: true }`.
       result.couponReleased = released.failed === true ? "failed" : released.released ? "released" : "noop";
     }
   } catch (err: any) {

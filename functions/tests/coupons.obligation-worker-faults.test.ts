@@ -6,6 +6,7 @@ const h = vi.hoisted(() => {
   const docs = new Map<string, any>();
   const failReads = new Map<string, any>();
   const failWrites = new Map<string, any>();
+  const readCounts = new Map<string, number>();
   const DEL = "__DEL__";
   const copy = (v: any) => (v === undefined ? undefined : structuredClone(v));
   const apply = (path: string, data: any, merge?: boolean) => {
@@ -26,6 +27,7 @@ const h = vi.hoisted(() => {
       id,
       path,
       get: async () => {
+        readCounts.set(path, (readCounts.get(path) ?? 0) + 1);
         if (failReads.has(path)) throw failReads.get(path);
         return { exists: docs.has(path), id, data: () => copy(docs.get(path)) };
       },
@@ -90,7 +92,7 @@ const h = vi.hoisted(() => {
       return out;
     },
   };
-  return { docs, failReads, failWrites, db, DEL };
+  return { docs, failReads, failWrites, readCounts, db, DEL };
 });
 
 vi.mock("../src/core/errors", () => ({
@@ -144,6 +146,7 @@ describe("couponObligationWorker COUPON_REDEMPTION_READ_FAILED terminal flagging
     h.docs.clear();
     h.failReads.clear();
     h.failWrites.clear();
+    h.readCounts.clear();
     vi.mocked(captureErrorSnapshot).mockClear();
     errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
     warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
@@ -263,5 +266,195 @@ describe("couponObligationWorker COUPON_REDEMPTION_READ_FAILED terminal flagging
     expect(second.flagged).toBe(0);
     expect(h.docs.get("coupon_obligations/ord_trans_14").status).toBe("settled");
     expect(h.docs.get("coupon_conflicts/ord_trans_14")).toBeUndefined();
+  });
+
+  it("FIX 1: transient read fault (code 14) on a captured order leaves obligation pending with coupon_commit_unreadable note, then tick 2 commits and settles", async () => {
+    const gateway = "rzp_trans_read_14";
+    const liveExpiry = Math.max(NOW, Date.now()) + 3_600_000;
+    h.docs.set("coupons/SAVE20", {
+      code: "SAVE20",
+      active: true,
+      discountType: "flat",
+      value: 20,
+      minOrder: 0,
+      totalCap: 10,
+      perCustomerLimit: 5,
+      branchScope: "all",
+      customerScope: null,
+    });
+    h.docs.set("coupon_stats/SAVE20", {
+      code: "SAVE20",
+      committed: 0,
+      reservations: { ord_trans_read_14: { expiresAtMs: liveExpiry } },
+    });
+    h.docs.set("coupon_customer_usage/SAVE20__cust_1", {
+      code: "SAVE20",
+      customerId: "cust_1",
+      committed: 0,
+      reservations: { ord_trans_read_14: { expiresAtMs: liveExpiry } },
+    });
+    h.docs.set("coupon_obligations/ord_trans_read_14", {
+      orderId: "ord_trans_read_14",
+      gatewayOrderId: gateway,
+      slotId: "ord_trans_read_14",
+      version: 1,
+      code: "SAVE20",
+      customerId: "cust_1",
+      status: "pending",
+      createdAtMs: NOW - 60_000,
+    });
+    h.docs.set("coupon_redemptions/ord_trans_read_14", {
+      code: "SAVE20",
+      orderId: "ord_trans_read_14",
+      customerId: "cust_1",
+      status: "reserved",
+      gatewayOrderId: gateway,
+      version: 1,
+      reservedAtMs: NOW - 120_000,
+      expiresAtMs: liveExpiry,
+    });
+    h.docs.set(`coupon_gateway_bindings/${gateway}`, {
+      orderId: "ord_trans_read_14",
+      slotId: "ord_trans_read_14",
+      gatewayOrderId: gateway,
+      version: 1,
+      code: "SAVE20",
+      customerId: "cust_1",
+    });
+    h.docs.set("orders/ord_trans_read_14", {
+      paymentChannel: "razorpay",
+      paymentStatus: "completed",
+      payment: { status: "completed", razorpayOrderId: gateway },
+      status: { code: "CONFIRMED" },
+    });
+
+    // Transient Firestore read fault (code 14 UNAVAILABLE) on the redemption doc.
+    h.failReads.set(
+      "coupon_redemptions/ord_trans_read_14",
+      Object.assign(new Error("UNAVAILABLE"), { code: 14 })
+    );
+
+    const tick1 = await drainCouponObligations(10, { nowMs: NOW });
+    expect(tick1.committed).toBe(0);
+    expect(tick1.flagged).toBe(0);
+    expect(tick1.left).toBe(1);
+    expect(h.docs.get("coupon_obligations/ord_trans_read_14").status).toBe("pending");
+    expect(h.docs.get("coupon_conflicts/ord_trans_read_14")).toMatchObject({
+      reason: "coupon_commit_unreadable",
+      readErrorCode: 14,
+      state: "review",
+    });
+    expect(captureErrorSnapshot).not.toHaveBeenCalled();
+
+    // Clear the transient read fault -> tick 2 retries, commits, and settles.
+    h.failReads.delete("coupon_redemptions/ord_trans_read_14");
+    const tick2 = await drainCouponObligations(10, { nowMs: NOW });
+    expect(tick2.committed).toBe(1);
+    expect(tick2.flagged).toBe(0);
+    expect(h.docs.get("coupon_obligations/ord_trans_read_14").status).toBe("settled");
+    expect(h.docs.get("coupon_redemptions/ord_trans_read_14").status).toBe("committed");
+  });
+
+  it("FIX 2 (worker): release.failed (code 9) writes obligation_release_failed note, increments left (not flagged), keeps pending, and emits one high snapshot", async () => {
+    h.docs.set("coupon_obligations/ord_rel_fail_9", {
+      orderId: "ord_rel_fail_9",
+      code: "SAVE20",
+      customerId: "cust_1",
+      status: "pending",
+      createdAtMs: NOW - 60_000,
+    });
+    h.docs.set("coupon_redemptions/ord_rel_fail_9", {
+      code: "SAVE20",
+      orderId: "ord_rel_fail_9",
+      customerId: "cust_1",
+      status: "reserved",
+      reservedAtMs: NOW - 120_000,
+      expiresAtMs: NOW + 60_000,
+    });
+    h.docs.set("orders/ord_rel_fail_9", {
+      paymentStatus: "cancelled",
+      status: { code: "CANCELLED" },
+    });
+    h.failReads.set(
+      "coupon_redemptions/ord_rel_fail_9",
+      Object.assign(new Error("FAILED_PRECONDITION"), { code: 9 })
+    );
+
+    const tick1 = await drainCouponObligations(10, { nowMs: NOW });
+    expect(tick1.left).toBe(1);
+    expect(tick1.flagged).toBe(0);
+    expect(tick1.released).toBe(0);
+    expect(h.docs.get("coupon_obligations/ord_rel_fail_9").status).toBe("pending");
+    expect(h.docs.get("coupon_conflicts/ord_rel_fail_9")).toMatchObject({
+      reason: "obligation_release_failed",
+      firestoreCode: 9,
+      state: "review",
+    });
+    expect(captureErrorSnapshot).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(captureErrorSnapshot).mock.calls[0][0]).toMatchObject({
+      severity: "high",
+      orderId: "ord_rel_fail_9",
+    });
+    expect(JSON.stringify(vi.mocked(captureErrorSnapshot).mock.calls[0][0])).toContain("9");
+
+    // Clear fault -> tick 2 releases cleanly without emitting a new snapshot.
+    h.failReads.delete("coupon_redemptions/ord_rel_fail_9");
+    vi.mocked(captureErrorSnapshot).mockClear();
+    const tick2 = await drainCouponObligations(10, { nowMs: NOW });
+    expect(tick2.released).toBe(1);
+    expect(tick2.flagged).toBe(0);
+    expect(h.docs.get("coupon_obligations/ord_rel_fail_9").status).toBe("released");
+    expect(captureErrorSnapshot).not.toHaveBeenCalled();
+  });
+
+  it("FIX 5: correlated read (code 7) + obligation-write fault reports stranded without re-reading failed doc and skips re-alerting on tick 2", async () => {
+    const gateway = "rzp_corr_7";
+    h.docs.set("coupon_obligations/ord_corr_7", {
+      orderId: "ord_corr_7",
+      gatewayOrderId: gateway,
+      slotId: "ord_corr_7",
+      version: 1,
+      code: "SAVE20",
+      customerId: "cust_1",
+      status: "pending",
+      createdAtMs: NOW - 60_000,
+    });
+    h.docs.set("orders/ord_corr_7", {
+      paymentChannel: "razorpay",
+      paymentStatus: "completed",
+      payment: { status: "completed", razorpayOrderId: gateway },
+      status: { code: "CONFIRMED" },
+    });
+    h.failReads.set(
+      "coupon_redemptions/ord_corr_7",
+      Object.assign(new Error("PERMISSION_DENIED"), { code: 7 })
+    );
+    h.failWrites.set(
+      "coupon_obligations/ord_corr_7",
+      Object.assign(new Error("PERMISSION_DENIED"), { code: 7 })
+    );
+
+    const tick1 = await drainCouponObligations(10, { nowMs: NOW });
+    expect(tick1.stranded).toBe(1);
+    expect(tick1.flagged).toBe(0);
+    expect(tick1.committed).toBe(0);
+    // Permanent-fault path did NOT do a 3rd read of the failed coupon_redemptions doc
+    // (1 in commitCouponRedemption + 1 in readCouponRedemptionSafely = 2).
+    expect(h.readCounts.get("coupon_redemptions/ord_corr_7")).toBe(2);
+    expect(captureErrorSnapshot).toHaveBeenCalledTimes(1);
+    expect(h.docs.get("coupon_conflicts/ord_corr_7")).toMatchObject({
+      reason: "obligation_coupon_unreadable",
+      firestoreCode: 7,
+      stranded: true,
+    });
+
+    // Tick 2: obligation doc is still pending due to write fault, but conflict doc
+    // marks it stranded -> worker skips re-alerting (no 2nd captureErrorSnapshot call!).
+    const tick2 = await drainCouponObligations(10, { nowMs: NOW });
+    expect(tick2.committed).toBe(0);
+    expect(tick2.flagged).toBe(0);
+    expect(tick2.stranded).toBe(1);
+    expect(captureErrorSnapshot).toHaveBeenCalledTimes(1);
+    expect(h.readCounts.get("coupon_redemptions/ord_corr_7")).toBe(2);
   });
 });

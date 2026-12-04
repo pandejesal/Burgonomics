@@ -54,6 +54,7 @@ import {
   commitCouponForFulfilledCapture,
   flagCouponConflict,
   noteCouponConflict,
+  releaseCouponRedemption,
   settleCouponOnTerminalRefund,
 } from "../src/modules/coupons/couponAuthority";
 
@@ -63,16 +64,19 @@ function fsError(code: number, message: string) {
 
 describe("couponAuthority readCouponRedemption fault visibility", () => {
   let errorSpy: ReturnType<typeof vi.spyOn>;
+  let warnSpy: ReturnType<typeof vi.spyOn>;
 
   beforeEach(() => {
     store.clear();
     control.failReads.clear();
     vi.mocked(captureErrorSnapshot).mockClear();
     errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
   });
 
   afterEach(() => {
     errorSpy.mockRestore();
+    warnSpy.mockRestore();
   });
 
   it("commitCouponForFulfilledCapture logs code 9, writes high snapshot, avoids null conflict row, and surfaces typed failure", async () => {
@@ -159,5 +163,40 @@ describe("couponAuthority readCouponRedemption fault visibility", () => {
       reason: "coupon_settlement_read_failed",
       readErrorCode: 9,
     });
+  });
+
+  it("FIX 2: releaseCouponRedemption logs code 9 at error level, raises one high snapshot naming code and order, and keeps resolved failed shape; success path emits no snapshot", async () => {
+    control.failReads.set("coupon_redemptions/ord_rel9", fsError(9, "FAILED_PRECONDITION: index missing"));
+
+    const res = await releaseCouponRedemption({ orderId: "ord_rel9", reason: "order_cancelled" });
+    expect(res).toMatchObject({ released: false, failed: true, code: null });
+
+    const errorLogs = errorSpy.mock.calls.map((args) => args.map(String).join(" ")).join("\n");
+    expect(errorLogs).toMatch(/9/);
+    expect(errorLogs).toContain("ord_rel9");
+
+    expect(captureErrorSnapshot).toHaveBeenCalledTimes(1);
+    const snap = vi.mocked(captureErrorSnapshot).mock.calls[0][0];
+    expect(snap).toMatchObject({
+      severity: "high",
+      orderId: "ord_rel9",
+    });
+    expect(JSON.stringify(snap)).toContain("9");
+
+    // Success path unchanged: { released: true } emits NO snapshot.
+    vi.mocked(captureErrorSnapshot).mockClear();
+    errorSpy.mockClear();
+    store.set("coupon_redemptions/ord_rel_ok", {
+      code: "SAVE20",
+      orderId: "ord_rel_ok",
+      customerId: "cust_1",
+      status: "reserved",
+    });
+    store.set("coupon_stats/SAVE20", { code: "SAVE20", committed: 0, reservations: {} });
+    store.set("coupon_customer_usage/SAVE20__cust_1", { code: "SAVE20", customerId: "cust_1", committed: 0, reservations: {} });
+
+    const ok = await releaseCouponRedemption({ orderId: "ord_rel_ok", reason: "order_cancelled" });
+    expect(ok).toEqual({ released: true, code: "SAVE20" });
+    expect(captureErrorSnapshot).not.toHaveBeenCalled();
   });
 });

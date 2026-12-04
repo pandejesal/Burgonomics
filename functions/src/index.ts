@@ -596,10 +596,16 @@ const quoteRateLimiter = rateLimit({
  */
 type StrictRateLimitLane = "otp" | "quote";
 const GLOBAL_RATE_LIMIT_SNAPSHOT_PREFIX = "global-rate-limit-unavailable";
-// Deduplicates the failure snapshot while the store stays down: one page per
-// lane per window, not one per request. Keyed per lane; reset when a
+const OPS_ALERT_STATE_COLLECTION = "ops_alert_state";
+const GLOBAL_RATE_LIMIT_ALERT_DOC_PREFIX = "rate-limit-";
+// Per-instance fallback dedup windows used ONLY when the durable claim in
+// `ops_alert_state/{rate-limit-<lane>}` itself fails. Reset when a global gate
 // transaction succeeds again.
 const globalRateLimitLastAlertAt: Record<StrictRateLimitLane, number> = {
+  otp: 0,
+  quote: 0,
+};
+const globalRateLimitLastClaimFailLogAt: Record<StrictRateLimitLane, number> = {
   otp: 0,
   quote: 0,
 };
@@ -607,6 +613,53 @@ const globalRateLimitLastAlertAt: Record<StrictRateLimitLane, number> = {
 function strictRateLimitKey(req: Request, lane: StrictRateLimitLane): string {
   if (lane === "otp") return `otp:${rateLimitIpKey(req)}`;
   return `quote:${normalizedPath(req.path)}:${rateLimitClientKey(req)}`;
+}
+
+async function claimGlobalRateLimitAlertWindow(
+  lane: StrictRateLimitLane,
+  now: number
+): Promise<{ won: boolean; durable: boolean; claimErrorCode?: string }> {
+  try {
+    const { db } = await import("./core/firebase");
+    if (typeof db?.runTransaction !== "function") {
+      const won = now - globalRateLimitLastAlertAt[lane] >= GLOBAL_RATE_LIMIT_WINDOW_MS;
+      if (won) globalRateLimitLastAlertAt[lane] = now;
+      return { won, durable: false, claimErrorCode: "transaction_unavailable" };
+    }
+    const alertRef = db
+      .collection(OPS_ALERT_STATE_COLLECTION)
+      .doc(`${GLOBAL_RATE_LIMIT_ALERT_DOC_PREFIX}${lane}`);
+    const won = await db.runTransaction(async (tx: any) => {
+      const snap = await tx.get(alertRef);
+      const prev = snap?.exists
+        ? (snap.data() as { lastAlertWindowStartMs?: unknown } | undefined)?.lastAlertWindowStartMs
+        : undefined;
+      if (
+        typeof prev === "number" &&
+        Number.isFinite(prev) &&
+        now - prev < GLOBAL_RATE_LIMIT_WINDOW_MS
+      ) {
+        return false;
+      }
+      await tx.set(alertRef, {
+        lastAlertWindowStartMs: now,
+        lane,
+        updatedAtMs: now,
+      });
+      return true;
+    });
+    if (won) {
+      globalRateLimitLastAlertAt[lane] = now;
+    }
+    return { won, durable: true };
+  } catch (claimErr: unknown) {
+    const claimErrorCode = String((claimErr as { code?: unknown })?.code ?? "unknown");
+    const won = now - globalRateLimitLastAlertAt[lane] >= GLOBAL_RATE_LIMIT_WINDOW_MS;
+    if (won) {
+      globalRateLimitLastAlertAt[lane] = now;
+    }
+    return { won, durable: false, claimErrorCode };
+  }
 }
 
 function globalStrictRateLimit(lane: StrictRateLimitLane) {
@@ -624,18 +677,29 @@ function globalStrictRateLimit(lane: StrictRateLimitLane) {
         windowMs: GLOBAL_RATE_LIMIT_WINDOW_MS,
       });
       globalRateLimitLastAlertAt[lane] = 0;
+      globalRateLimitLastClaimFailLogAt[lane] = 0;
     } catch (err: unknown) {
       // Fail OPEN on a datastore blip: the in-memory limiter already admitted
       // this request, and refusing it on a Firestore error would turn a
-      // counter outage into a customer outage. Log the Firestore code, page
-      // once per window per lane, admit.
+      // counter outage into a customer outage. Claim once per window durably in
+      // `ops_alert_state/{rate-limit-<lane>}` so 20 instances page once per
+      // window instead of 20x; log error for the winner, warn after.
       const firestoreCode = String((err as { code?: unknown })?.code ?? "unknown");
-      console.error(
-        `[RateLimit] global ${lane} gate unavailable, falling back to the in-memory decision (firestore code: ${firestoreCode})`
-      );
       const now = Date.now();
-      if (now - globalRateLimitLastAlertAt[lane] >= GLOBAL_RATE_LIMIT_WINDOW_MS) {
-        globalRateLimitLastAlertAt[lane] = now;
+      const logMessage =
+        `[RateLimit] global ${lane} gate unavailable, falling back to the in-memory decision (firestore code: ${firestoreCode})`;
+      const claim = await claimGlobalRateLimitAlertWindow(lane, now);
+      if (
+        !claim.durable &&
+        now - globalRateLimitLastClaimFailLogAt[lane] >= GLOBAL_RATE_LIMIT_WINDOW_MS
+      ) {
+        globalRateLimitLastClaimFailLogAt[lane] = now;
+        console.warn(
+          `[RateLimit] durable alert-claim failed for ${lane} (code: ${claim.claimErrorCode ?? "unknown"}), falling back to per-instance dedup`
+        );
+      }
+      if (claim.won) {
+        console.error(logMessage);
         try {
           const { captureErrorSnapshot } = await import("./core/errors");
           await captureErrorSnapshot(
@@ -652,6 +716,8 @@ function globalStrictRateLimit(lane: StrictRateLimitLane) {
         } catch {
           // The snapshot must never break the admitted request.
         }
+      } else {
+        console.warn(logMessage);
       }
       next();
       return;
@@ -2183,15 +2249,24 @@ app.post("/orders/verifyDeliveryOtp",
   // Staff-only: the OTP is a customer-possession secret read off the customer
   // screen. Anonymous verification would let anyone burn attempts or flip an
   // order to DELIVERED with a guessed 4-digit code.
+  //
+  // Middleware ordering (403 vs 429): `otpAttemptLimiter` and `globalOtpGate`
+  // sit AFTER `requireAuth` (which populates `req.user` and rejects anonymous
+  // callers with 401 before touching `rate_limits`) and BEFORE `requireRole`
+  // (which reads `admins/{uid}` / `users/{uid}`). A valid non-staff or
+  // suspended token therefore receives 403 for its first 20 attempts and 429
+  // (`OTP_RATE_LIMITED`) once the budget is exhausted, rather than spending
+  // unlimited Firestore role/activation reads returning 403. Which roles may
+  // succeed is unchanged because `requireRole` still gates the handler.
+  //
+  // S2: 20 attempts / 15 min / source address, ahead of `requireRole` and body
+  // validation so a flood is refused without spending Firestore reads or
+  // reaching the OTP service. The service's own per-order lockout is untouched
+  // and remains the authoritative guard.
   requireAuth,
-  requireRole(["brand_owner", "developer", "branch_owner", "branch_staff"]),
-  // S2: 20 attempts / 15 min / (address, order), ahead of body validation so a
-  // malformed flood is refused instead of replayed. The service's own per-order
-  // lockout is untouched and remains the authoritative guard. The global second
-  // gate (globalOtpGate) enforces the same 20 across instances; the in-memory
-  // limiter above still absorbs the burst first.
   otpAttemptLimiter,
   globalOtpGate,
+  requireRole(["brand_owner", "developer", "branch_owner", "branch_staff"]),
   validateBody(verifyDeliveryOtpSchema),
   async (req: AuthenticatedRequest, res) => {
     try {
@@ -3708,7 +3783,7 @@ export const drainCouponObligationsJob = onSchedule(
     const result = await drainCouponObligationsScheduled();
     console.log(
       `[Coupon Obligations] committed ${result.committed}, released ${result.released}, ` +
-        `left ${result.left}, flagged ${result.flagged}`
+        `left ${result.left}, flagged ${result.flagged}, stranded ${result.stranded}`
     );
   }
 );

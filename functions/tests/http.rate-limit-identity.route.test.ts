@@ -44,12 +44,15 @@ const h = vi.hoisted(() => {
 
   // Only what these routes touch: an ACTIVE staff profile (requireRole reads
   // it) and empty reads everywhere else.
+  const reads: string[] = [];
   const docRef = (path: string): any => ({
     id: path.split("/").pop(),
-    get: async () =>
-      path.startsWith("users/") && !path.includes("/device_prefs/")
+    get: async () => {
+      reads.push(path);
+      return path.startsWith("users/") && !path.includes("/device_prefs/")
         ? { exists: true, data: () => ({ active: true }) }
-        : { exists: false, data: () => undefined },
+        : { exists: false, data: () => undefined };
+    },
     set: async () => undefined,
     collection: (name: string) => collection(`${path}/${name}`),
   });
@@ -65,7 +68,7 @@ const h = vi.hoisted(() => {
     return query;
   };
 
-  return { verifyIdToken, db: { collection } };
+  return { verifyIdToken, reads, db: { collection } };
 });
 
 vi.mock("../src/core/firebase", () => ({
@@ -289,5 +292,47 @@ describe("route-scoped budgets (finding 2)", () => {
     });
     expect(dispatchProbe.status).toBe(400);
     await dispatchProbe.text();
+  });
+
+  it("FIX 6: throttles a valid non-staff token on /orders/verifyDeliveryOtp at 429 after 20 requests instead of unlimited 403s, while staff still succeeds", async () => {
+    const attackerIp = "203.0.113.150";
+    h.reads.length = 0;
+
+    const statuses: number[] = [];
+    for (let i = 0; i < 25; i += 1) {
+      const res = await fetch(`${baseUrl}/orders/verifyDeliveryOtp`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-forwarded-for": attackerIp,
+          authorization: "Bearer rl-user-a",
+        },
+        body: JSON.stringify({ orderId: `ord_nonstaff_${i}`, otp: "12" }),
+      });
+      statuses.push(res.status);
+      await res.text();
+    }
+
+    // First 20 reach requireRole (403); requests 21..25 are stopped at 429 BEFORE requireRole.
+    expect(statuses.slice(0, ROUTE_BUDGET)).toEqual(Array(ROUTE_BUDGET).fill(403));
+    expect(statuses.slice(ROUTE_BUDGET)).toEqual(Array(5).fill(429));
+    // requireRole only spent 20 Firestore reads, not 25.
+    const roleReads = h.reads.filter(
+      (p) => p === "admins/uid_rl_a" || p === "users/uid_rl_a"
+    );
+    expect(roleReads).toHaveLength(ROUTE_BUDGET);
+
+    // Staff token on a non-exhausted IP still passes requireRole and reaches validation (400).
+    const staffRes = await fetch(`${baseUrl}/orders/verifyDeliveryOtp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-forwarded-for": "203.0.113.151",
+        authorization: "Bearer rl-staff",
+      },
+      body: JSON.stringify({ orderId: "ord_staff_ok", otp: "12" }),
+    });
+    expect(staffRes.status).toBe(400);
+    await staffRes.text();
   });
 });

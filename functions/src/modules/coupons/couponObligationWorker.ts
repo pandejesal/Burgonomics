@@ -1,10 +1,11 @@
 import { db } from "../../core/firebase";
 import {
+  COUPON_CONFLICTS,
   COUPON_OBLIGATION_HOLD_MS,
   COUPON_OBLIGATIONS,
   GATEWAY_RELEASE_SAFETY_MARGIN_MS,
   commitCouponForFulfilledCapture,
-  flagCouponConflict,
+  flagCouponConflictWithOutcome,
   noteCouponConflict,
   releaseCouponRedemption,
   releaseExpiredGatewaySlot,
@@ -74,6 +75,7 @@ export interface DrainResult {
   released: number;
   left: number;
   flagged: number;
+  stranded: number;
 }
 
 function isCaptured(order: any): boolean {
@@ -94,7 +96,7 @@ function isTerminalWithoutSale(order: any): boolean {
 }
 
 export async function drainCouponObligations(limit = 50, deps: WorkerDeps = {}): Promise<DrainResult> {
-  const result: DrainResult = { committed: 0, released: 0, left: 0, flagged: 0 };
+  const result: DrainResult = { committed: 0, released: 0, left: 0, flagged: 0, stranded: 0 };
   const nowMs = deps.nowMs ?? Date.now();
   const ref: any = db.collection(COUPON_OBLIGATIONS);
   if (typeof ref?.where !== "function") return result;
@@ -114,19 +116,57 @@ export async function drainCouponObligations(limit = 50, deps: WorkerDeps = {}):
     // on a different document would stay `pending` in this lane for ever.
     const obligationId: string = typeof doc.id === "string" && doc.id ? doc.id : "";
 
+    // Skip obligations already marked terminal/stranded (either on the row
+    // itself or on its companion `coupon_conflicts` doc when a correlated
+    // obligation-write fault left `coupon_obligations.status === "pending"`).
+    if (obligation.status === "flagged" || obligation.status === "stranded") {
+      result.stranded += 1;
+      continue;
+    }
+    if (obligationId) {
+      try {
+        const conflictSnap = await db.collection(COUPON_CONFLICTS).doc(obligationId).get();
+        const conflict = conflictSnap?.exists ? (conflictSnap.data() as any) : null;
+        if (
+          conflict &&
+          (conflict.stranded === true ||
+            conflict.obligationStatus === "stranded" ||
+            conflict.obligationStatus === "flagged" ||
+            conflict.reason === "obligation_coupon_unreadable")
+        ) {
+          result.stranded += 1;
+          continue;
+        }
+      } catch {
+        // Best-effort dedup check: if coupon_conflicts is unreadable, fall
+        // through to normal processing instead of silently dropping pending work.
+      }
+    }
+
     /**
      * TERMINAL: the evidence is a CONTRADICTION that no later sweep can resolve
      * (two durable records disagree, or a generation fence moved). The row leaves
      * this lane and a human owns it. This is what stops the same contradiction
      * being retried on every tick with only an in-memory counter to show for it.
      */
-    const flag = (reason: string, extra: Record<string, any> = {}) =>
-      flagCouponConflict(
+    const flag = (reason: string, extra: Record<string, any> = {}, skipRedemptionRead = false) =>
+      flagCouponConflictWithOutcome(
         obligation.orderId,
         reason,
         { ...extra, obligationId },
-        obligationId || undefined
+        obligationId || undefined,
+        skipRedemptionRead ? { skipRedemptionRead: true } : undefined
       );
+
+    const recordFlagOutcome = async (
+      reason: string,
+      extra: Record<string, any> = {},
+      skipRedemptionRead = false
+    ): Promise<void> => {
+      const ok = await flag(reason, extra, skipRedemptionRead);
+      if (ok) result.flagged += 1;
+      else result.stranded += 1;
+    };
 
     /**
      * RETRYABLE: the evidence is merely INCOMPLETE (provider outage, unreadable
@@ -156,28 +196,32 @@ export async function drainCouponObligations(limit = 50, deps: WorkerDeps = {}):
       if (isCaptured(order)) {
         const gateway = order?.payment?.razorpayOrderId ?? order?.['payment.razorpayOrderId'];
         if (obligation.gatewayOrderId && (order.paymentChannel !== 'razorpay' || obligation.gatewayOrderId !== gateway)) {
-          await flag("obligation_gateway_drift", {
+          await recordFlagOutcome("obligation_gateway_drift", {
             obligationGatewayOrderId: obligation.gatewayOrderId,
             orderGatewayOrderId: typeof gateway === "string" ? gateway : null,
             orderPaymentChannel: order?.paymentChannel ?? null,
           });
-          result.flagged += 1;
           continue;
         }
         // The TOTAL commit wrapper: a refusal it converts (binding/generation
         // mismatch, missing slot) already wrote durable evidence and left the
         // obligation terminal, so this lane cannot spin on it. A permanent
-        // COUPON_REDEMPTION_READ_FAILED is also terminal for automation: flag it
-        // once with its firestoreCode so subsequent ticks do not re-alert.
-        let outcome: "committed" | "noop" | "none" | "flagged";
+        // COUPON_REDEMPTION_READ_FAILED is also terminal for automation: write
+        // the conflict from the ALREADY-KNOWN error (no second read of the
+        // failed doc) and surface stranded if the obligation write also fails.
+        let outcome: "committed" | "noop" | "none" | "flagged" | "pending";
         try {
           outcome = await commitCouponForFulfilledCapture(obligation.orderId, gateway);
         } catch (err: any) {
           if (err?.code === "COUPON_REDEMPTION_READ_FAILED") {
-            await flag("obligation_coupon_unreadable", {
-              firestoreCode: err?.firestoreCode ?? null,
-            });
-            result.flagged += 1;
+            await recordFlagOutcome(
+              "obligation_coupon_unreadable",
+              {
+                firestoreCode: err?.firestoreCode ?? null,
+                readErrorCode: err?.firestoreCode ?? null,
+              },
+              true
+            );
             continue;
           }
           throw err;
@@ -192,8 +236,11 @@ export async function drainCouponObligations(limit = 50, deps: WorkerDeps = {}):
         } else if (outcome === "none") {
           // Captured money with no redemption to consume: the usage already
           // cannot be counted, and re-queueing it changes nothing.
-          await flag("obligation_without_redemption", {});
-          result.flagged += 1;
+          await recordFlagOutcome("obligation_without_redemption", {});
+        } else if (outcome === "pending") {
+          // Transient fault: obligation stayed `pending` with a non-terminal
+          // `coupon_commit_unreadable` note; retry next tick.
+          result.left += 1;
         } else {
           // `flagged` — the commit itself recorded the contradiction and set the
           // obligation terminal (commit-after-expiry / cap / terminal refund).
@@ -211,8 +258,7 @@ export async function drainCouponObligations(limit = 50, deps: WorkerDeps = {}):
         if (!deps.gatewayVerifier) {
           // Without a verifier this wiring can never produce the proof the
           // release needs, so re-queueing it is a silent infinite retry.
-          await flag("obligation_verifier_missing", {});
-          result.flagged += 1;
+          await recordFlagOutcome("obligation_verifier_missing", {});
           continue;
         }
         let check: GatewayCheck;
@@ -230,10 +276,9 @@ export async function drainCouponObligations(limit = 50, deps: WorkerDeps = {}):
         if (check.gatewayOrderId !== obligation.gatewayOrderId) {
           // The answer describes a DIFFERENT gateway order: it proves nothing
           // about this slot, and no retry can fix a mis-wired verifier.
-          await flag("obligation_verifier_gateway_mismatch", {
+          await recordFlagOutcome("obligation_verifier_gateway_mismatch", {
             checkedGatewayOrderId: check.gatewayOrderId ?? null,
           });
-          result.flagged += 1;
           continue;
         }
         if (check.state === "capturable") {
@@ -259,11 +304,10 @@ export async function drainCouponObligations(limit = 50, deps: WorkerDeps = {}):
         } else {
           // The fence moved (or the binding is gone): retrying the SAME
           // obligation generation can never release it. Contradiction, not retry.
-          await flag("obligation_release_mismatch", {
+          await recordFlagOutcome("obligation_release_mismatch", {
             slotId: obligation.slotId ?? doc.id,
             version: obligation.version ?? null,
           });
-          result.flagged += 1;
         }
         continue;
       }
@@ -273,7 +317,12 @@ export async function drainCouponObligations(limit = 50, deps: WorkerDeps = {}):
           reason: expired ? "intent_expired" : "order_terminal",
         });
         if (release.released) result.released++;
-        else if (release.reason === 'gateway_still_bound') result.left++;
+        else if (release.failed) {
+          await note("obligation_release_failed", {
+            firestoreCode: release.firestoreCode ?? release.code ?? null,
+          });
+          result.left++;
+        } else if (release.reason === "gateway_still_bound") result.left++;
         else result.flagged++;
         continue;
       }
