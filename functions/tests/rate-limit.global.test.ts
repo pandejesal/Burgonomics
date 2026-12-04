@@ -378,6 +378,163 @@ describe("global gate failure policy (fail open, page once)", () => {
   });
 });
 
+describe("global rate-limit ABORTED contention retries", () => {
+  it("(a) fake store throws code 10 twice then succeeds -> allowed result, 3 tx attempts, no error snapshot", async () => {
+    // Store-level: 2x code 10 followed by success -> allowed, 3 tx attempts.
+    const isolated = makeIsolatedDb();
+    let storeAttempts = 0;
+    const origRunTx = isolated.db.runTransaction;
+    isolated.db.runTransaction = vi.fn(async (fn: any) => {
+      storeAttempts += 1;
+      if (storeAttempts <= 2) {
+        throw Object.assign(new Error("ABORTED"), { code: 10 });
+      }
+      return origRunTx(fn);
+    });
+    const storeVerdict = await consumeGlobalRateLimit(
+      { key: "otp:203.0.113.90", limit: ROUTE_BUDGET, windowMs: WINDOW_MS, now: 1_700_000_000_000 },
+      { db: isolated.db }
+    );
+    expect(storeVerdict).toEqual({ allowed: true, remaining: ROUTE_BUDGET - 1, retryAfterMs: 0 });
+    expect(isolated.db.runTransaction).toHaveBeenCalledTimes(3);
+
+    // Gate-level: 2x code 10 followed by success -> admitted, counter persisted, NO snapshot/error log.
+    h.store.delete("dev_error_snapshots/global-rate-limit-unavailable-otp");
+    const ip = "203.0.113.91";
+    const expectedDocId = rateLimitDocId(`otp:${ip}`);
+    h.store.delete(`rate_limits/${expectedDocId}`);
+    let gateAttempts = 0;
+    const txSpy = vi.fn(async (fn: any) => {
+      gateAttempts += 1;
+      if (gateAttempts <= 2) {
+        throw Object.assign(new Error("ABORTED"), { code: 10 });
+      }
+      const tx = {
+        get: (ref: any) => ref.get(),
+        set: (ref: any, value: any) => ref.set(value),
+        update: (ref: any, value: any) => ref.update(value),
+      };
+      return fn(tx);
+    });
+    h.db.__setRunTransaction(txSpy);
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const res = await fetch(`${baseUrl}/orders/verifyDeliveryOtp`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-forwarded-for": ip,
+          authorization: "Bearer rl-staff",
+        },
+        body: JSON.stringify({ orderId: "ord_aborted_recover", otp: "12" }),
+      });
+      expect(res.status).toBe(400);
+      await res.text();
+      expect(txSpy).toHaveBeenCalledTimes(3);
+      expect(h.store.get(`rate_limits/${expectedDocId}`)).toMatchObject({ count: 1 });
+      expect(h.store.get("dev_error_snapshots/global-rate-limit-unavailable-otp")).toBeUndefined();
+      expect(consoleError).not.toHaveBeenCalled();
+    } finally {
+      consoleError.mockRestore();
+      h.db.__resetRunTransaction();
+    }
+  });
+
+  it("(b) always throws code 10 -> exhausts 3 retries, then fails open with one snapshot and code 10 logged", async () => {
+    // Reset in-memory alert dedup window by running one healthy otp-lane check first.
+    h.db.__resetRunTransaction();
+    const warmupRes = await fetch(`${baseUrl}/orders/verifyDeliveryOtp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-forwarded-for": "203.0.113.92",
+        authorization: "Bearer rl-staff",
+      },
+      body: JSON.stringify({ orderId: "ord_aborted_warmup", otp: "12" }),
+    });
+    await warmupRes.text();
+    h.store.delete("dev_error_snapshots/global-rate-limit-unavailable-otp");
+
+    const txSpy = vi.fn(async () => {
+      throw Object.assign(new Error("ABORTED"), { code: 10 });
+    });
+    h.db.__setRunTransaction(txSpy);
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const res = await fetch(`${baseUrl}/orders/verifyDeliveryOtp`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-forwarded-for": "203.0.113.93",
+          authorization: "Bearer rl-staff",
+        },
+        body: JSON.stringify({ orderId: "ord_aborted_exhaust", otp: "12" }),
+      });
+      expect(res.status).toBe(400);
+      await res.text();
+      expect(txSpy).toHaveBeenCalledTimes(3);
+      expect(consoleError).toHaveBeenCalledWith(
+        expect.stringContaining("firestore code: 10")
+      );
+      expect(h.store.get("dev_error_snapshots/global-rate-limit-unavailable-otp")).toMatchObject({
+        severity: "high",
+        source: "system",
+        context: { lane: "otp", firestoreCode: "10" },
+      });
+    } finally {
+      consoleError.mockRestore();
+      h.db.__resetRunTransaction();
+    }
+  });
+
+  it("(c) permanent code 7 throws immediately with NO retry (tx called once)", async () => {
+    const isolated = makeIsolatedDb();
+    const txSpy = vi.fn(async () => {
+      throw Object.assign(new Error("PERMISSION_DENIED"), { code: 7 });
+    });
+    isolated.db.runTransaction = txSpy;
+
+    await expect(
+      consumeGlobalRateLimit(
+        { key: "otp:203.0.113.94", limit: ROUTE_BUDGET, windowMs: WINDOW_MS, now: 1_700_000_000_000 },
+        { db: isolated.db }
+      )
+    ).rejects.toMatchObject({ code: 7 });
+    expect(txSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries on string 'aborted' and does not retry on non-aborted transient code 14", async () => {
+    const isolated = makeIsolatedDb();
+    const origRunTx = isolated.db.runTransaction;
+    let attempts = 0;
+    isolated.db.runTransaction = vi.fn(async (fn: any) => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw Object.assign(new Error("transaction aborted"), { code: "aborted" });
+      }
+      return origRunTx(fn);
+    });
+    const ok = await consumeGlobalRateLimit(
+      { key: "otp:203.0.113.95", limit: ROUTE_BUDGET, windowMs: WINDOW_MS, now: 1_700_000_000_000 },
+      { db: isolated.db }
+    );
+    expect(ok.allowed).toBe(true);
+    expect(isolated.db.runTransaction).toHaveBeenCalledTimes(2);
+
+    const tx14 = vi.fn(async () => {
+      throw Object.assign(new Error("UNAVAILABLE"), { code: 14 });
+    });
+    isolated.db.runTransaction = tx14;
+    await expect(
+      consumeGlobalRateLimit(
+        { key: "otp:203.0.113.96", limit: ROUTE_BUDGET, windowMs: WINDOW_MS, now: 1_700_000_000_000 },
+        { db: isolated.db }
+      )
+    ).rejects.toMatchObject({ code: 14 });
+    expect(tx14).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("only the four strict routes touch rate_limits", () => {
   it("an unrelated route through the general limiter writes no counter", async () => {
     const before = new Set(rateLimitDocIds());
