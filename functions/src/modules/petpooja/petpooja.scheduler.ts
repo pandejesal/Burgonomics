@@ -1,6 +1,7 @@
 ﻿import { db } from "../../core/firebase";
 import { FieldValue } from "firebase-admin/firestore";
 import * as logger from "firebase-functions/logger";
+import { getAllInTx } from "../../core/utils/firestoreBatchReads";
 import { syncPetpoojaMenu } from "./menuSyncWebhook";
 import {
   pushOrderToPetpooja,
@@ -393,11 +394,17 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
       const claimed: any[] = await (db as any).runTransaction(async (tx: any) => {
         // Phase 1 (Finding 4): Read ALL candidate snapshots before ANY writes.
         // Real Firestore strictly rejects tx.get() calls after tx.set() / tx.update().
-        const readEntries: Array<{ doc: any; freshSnap: any }> = [];
-        for (const doc of pendingDocs) {
-          const freshSnap = await tx.get(doc.ref);
-          readEntries.push({ doc, freshSnap });
-        }
+        // ONE batched getAll instead of up to 100 sequential round trips: the
+        // result is index-aligned with the refs, so the zip below is positional.
+        // `getAllInTx` degrades to per-document reads when the transaction has no
+        // getAll (the unit-test shims), keeping this callable everywhere.
+        const freshSnaps = await getAllInTx(
+          tx,
+          pendingDocs.map((doc: any) => doc.ref)
+        );
+        const readEntries: Array<{ doc: any; freshSnap: any }> = pendingDocs.map(
+          (doc: any, index: number) => ({ doc, freshSnap: freshSnaps[index] })
+        );
 
         // Phase 2: Evaluate snapshots and execute claim writes.
         const won: any[] = [];

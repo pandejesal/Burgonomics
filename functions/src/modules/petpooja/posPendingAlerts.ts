@@ -140,6 +140,25 @@ function needsStage(order: any, stage: "2m" | "5m", now: number): boolean {
   return !order.posPendingEscalated5mAt;
 }
 
+/** True when this doc could still owe this worker an alert (alert eligibility). */
+function isAlertCandidate(order: any): boolean {
+  if (!order || order.petpoojaOrderId) return false;
+  if (!isPaid(order)) return false;
+  const branchId = typeof order.branchId === "string" ? order.branchId.trim() : "";
+  if (!branchId) return false;
+  return paidAtMs(order) > 0;
+}
+
+/**
+ * True when this doc still OWES a stage. The scan's page continuation keys on
+ * exactly this, so a backlog of paid, id-less orders that have ALREADY alerted
+ * (the accepted_unconfirmed sandbox shape) stops the scan at page one instead of
+ * being re-read five times per status every tick.
+ */
+function owesAnyStage(order: any, now: number): boolean {
+  return needsStage(order, "2m", now) || needsStage(order, "5m", now);
+}
+
 export async function posPendingAlertsWorker(): Promise<{
   alerts2m: number;
   escalations5m: number;
@@ -148,10 +167,27 @@ export async function posPendingAlertsWorker(): Promise<{
   let escalations5m = 0;
 
   // P2-L: per status, read NEWEST-FIRST pages and stop as soon as a page has
-  // nothing left to alert. Persistent old orders (accepted_unconfirmed never
-  // gets an id from the sandbox; a parked reconciliation stays forever) used to
-  // fill the single 100-row window and hide every newer paid order. The bound
-  // and the age horizon keep the tick finite.
+  // nothing left to do. Persistent old orders (accepted_unconfirmed never gets
+  // an id from the sandbox; a parked reconciliation stays forever) used to fill
+  // the single 100-row window and hide every newer paid order. The bound and
+  // the age horizon keep the tick finite.
+  //
+  // READ COST (the page-continuation rule): a page keeps the scan alive only
+  // while something on it can still become work. A doc that OWES a stage does;
+  // so does a doc that is simply too YOUNG to owe one yet (payment may complete
+  // later, and the newest rows are the ones whose payment is still in flight) —
+  // a young page is therefore walked through even though it alerts nobody this
+  // tick. A page whose docs either owe nothing (fully alerted, POS-confirmed) or
+  // can never owe anything (paid outside the live window) ends that status. The
+  // old rule counted every paid, id-less doc inside the horizon as work, so an
+  // already-alerted backlog re-read 5 pages x 5 statuses every 5 minutes.
+  //
+  // TRADE-OFF, stated plainly: the reachable window is the newest contiguous run
+  // of live work (bounded, as before, to 5 pages). An order that never alerted
+  // but sits BEHIND a full page of already-alerted orders is outside it — the
+  // same bound the P2-L scan already accepts for any backlog deeper than 500
+  // rows. Every tick restarts at the newest row, so an alert whose dispatch
+  // failed is retried while it is still inside that run.
   const now = Date.now();
   const candidates = new Map<string, any>();
   for (const status of ALERT_STATUSES) {
@@ -160,18 +196,21 @@ export async function posPendingAlertsWorker(): Promise<{
       for (let page = 0; page < MAX_SCAN_PAGES; page++) {
         const docs = await scanStatus(status, cursor);
         if (docs.length === 0) break;
-        let useful = 0;
+        let owesWork = 0;
+        let mayOweWorkLater = 0;
         for (const doc of docs) {
           candidates.set(doc.id, doc);
           const data = doc.data ? doc.data() : undefined;
-          if (data && isPaid(data) && !data.petpoojaOrderId && paidAtMs(data)) {
-            const age = now - paidAtMs(data);
-            if (age <= POS_PENDING_ALERT_MAX_AGE_MS) useful++;
+          if (!data || !isAlertCandidate(data)) continue;
+          if (owesAnyStage(data, now)) {
+            owesWork++;
+            continue;
           }
+          if (now - paidAtMs(data) < POS_PENDING_ALERT_MS) mayOweWorkLater++;
         }
-        // Newest-first: once a whole page is outside the live window, deeper
-        // pages are older still — stop instead of walking history.
-        if (useful === 0) break;
+        // Nothing on this page owes an alert and nothing on it is still young:
+        // deeper pages are older (and equally done) — stop instead of walking.
+        if (owesWork === 0 && mayOweWorkLater === 0) break;
         if (docs.length < SCAN_LIMIT) break;
         cursor = docs[docs.length - 1];
         if (!cursor || typeof cursor !== "object") break;
@@ -201,7 +240,7 @@ export async function posPendingAlertsWorker(): Promise<{
     const paidAt = paidAtMs(order);
     if (!paidAt) continue;
     const age = now - paidAt;
-    if (!needsStage(order, "2m", now) && !needsStage(order, "5m", now)) continue;
+    if (!owesAnyStage(order, now)) continue;
 
     const label = orderLabel(order, doc.id);
     const minutes = Math.floor(age / 60_000);
