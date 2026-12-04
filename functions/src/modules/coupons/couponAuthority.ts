@@ -1203,8 +1203,9 @@ async function readCouponRedemptionSafely(
 
 export async function commitCouponForFulfilledCapture(
   orderId: string,
-  capturedGateway?: string | null
-): Promise<"committed" | "noop" | "none" | "flagged"> {
+  capturedGateway?: string | null,
+  opts?: { suppressAlert?: boolean }
+): Promise<"committed" | "noop" | "none" | "flagged" | "pending"> {
   try {
     return await commitCouponRedemption(orderId, capturedGateway || undefined);
   } catch (err: any) {
@@ -1237,7 +1238,10 @@ export async function commitCouponForFulfilledCapture(
           },
           errorStack: faultErr?.stack,
         },
-        { snapshotId: id ? `err_coupon_commit_perm_${id}` : undefined }
+        {
+          snapshotId: id ? `err_coupon_commit_perm_${id}` : undefined,
+          ...(opts?.suppressAlert ? { suppressAlert: true } : {}),
+        }
       ).catch(() => undefined);
       const failure = couponError(
         "COUPON_REDEMPTION_READ_FAILED",
@@ -1248,9 +1252,29 @@ export async function commitCouponForFulfilledCapture(
       throw failure;
     }
 
+    // Only a genuine contradiction in COMPLETE evidence (a 409 binding/slot
+    // refusal paired with a clean follow-up read) may terminally flag the
+    // obligation. A transient fault on either the follow-up read or the commit
+    // itself leaves incomplete evidence: write a non-terminal note and leave
+    // the obligation `pending` so the next drainer sweep retries.
+    const isGenuineContradiction =
+      !readResult.readError &&
+      Number(err?.statusCode) === 409 &&
+      (err?.code === "COUPON_CAPTURE_BINDING" || err?.code === "COUPON_SLOT_MISSING");
+
+    if (!isGenuineContradiction) {
+      const readCode = readResult.readError ? readResult.code : commitErrInfo.code;
+      await writeConflictRow(id, readResult.redemption, "coupon_commit_unreadable", {
+        code: typeof err?.code === "string" ? err.code : null,
+        readErrorCode: readCode ?? null,
+        detail: String(err?.message || err).slice(0, 200),
+        capturedGateway: capturedGateway || null,
+      });
+      return "pending";
+    }
+
     await recordCouponConflict(id, readResult.redemption, "coupon_commit_refused", {
       code: typeof err?.code === "string" ? err.code : null,
-      ...(readResult.readError ? { readErrorCode: readResult.code } : {}),
       detail: String(err?.message || err).slice(0, 200),
       capturedGateway: capturedGateway || null,
     });
@@ -1274,14 +1298,34 @@ export async function flagCouponConflict(
   extra: Record<string, any> = {},
   slotId?: string
 ): Promise<void> {
+  await flagCouponConflictWithOutcome(orderId, reason, extra, slotId);
+}
+
+/**
+ * Worker-facing flag helper that returns `true` when the obligation row was
+ * moved to `flagged` and `false` when that write failed (leaving the row
+ * stranded). Callers that already hold a permanent read error pass
+ * `skipRedemptionRead: true` so the failed `coupon_redemptions` doc is not read
+ * a second time.
+ */
+export async function flagCouponConflictWithOutcome(
+  orderId: string,
+  reason: string,
+  extra: Record<string, any> = {},
+  slotId?: string,
+  opts?: { skipRedemptionRead?: boolean }
+): Promise<boolean> {
   const id = slotId || couponRedemptionId(orderId);
-  if (!id) return;
+  if (!id) return false;
+  if (opts?.skipRedemptionRead) {
+    return recordCouponConflict(id, null, reason, extra);
+  }
   const { redemption, readError, code } = await readCouponRedemptionSafely(
     orderId,
     "flagCouponConflict"
   );
   const enrichedExtra = readError ? { ...extra, readErrorCode: code ?? null } : extra;
-  await recordCouponConflict(id, redemption, reason, enrichedExtra);
+  return recordCouponConflict(id, redemption, reason, enrichedExtra);
 }
 
 /**
@@ -1293,16 +1337,25 @@ export async function flagCouponConflict(
  * Never throws: callers are post-commit side effects that must not fail a
  * cancellation. A datastore fault is reported through the return value.
  */
-export async function releaseCouponRedemption(params: {
-  orderId: string;
-  reason: string;
-  /**
-   * Only the intent that OWNS the slot may return it. A late callback from a
-   * superseded/decline attempt must not free a slot that a live intent still
-   * needs (M2). Legacy rows have no binding and remain releasable.
-   */
-  paymentIntentId?: string;
-}): Promise<{ released: boolean; code: string | null; reason?: string; failed?: boolean }> {
+export async function releaseCouponRedemption(
+  params: {
+    orderId: string;
+    reason: string;
+    /**
+     * Only the intent that OWNS the slot may return it. A late callback from a
+     * superseded/decline attempt must not free a slot that a live intent still
+     * needs (M2). Legacy rows have no binding and remain releasable.
+     */
+    paymentIntentId?: string;
+  },
+  opts?: { suppressAlert?: boolean }
+): Promise<{
+  released: boolean;
+  code: string | null;
+  reason?: string;
+  failed?: boolean;
+  firestoreCode?: number | string | null;
+}> {
   const id = couponRedemptionId(params.orderId);
   if (!id) return { released: false, code: null };
   try {
@@ -1379,13 +1432,31 @@ export async function releaseCouponRedemption(params: {
       return { released: true, code: redemption.code };
     });
   } catch (err: any) {
-    console.warn(
-      `[Coupons] release failed for order ${params.orderId}:`,
+    const { code: firestoreCode } = classifyFirestoreError(err);
+    const codeDisplay = firestoreCode ?? "unknown";
+    console.error(
+      `[Coupons] release failed for order ${params.orderId} (code ${codeDisplay}):`,
       err?.message || err
     );
+    if (!opts?.suppressAlert) {
+      await captureErrorSnapshot(
+        {
+          source: "payments",
+          severity: "high",
+          message: `Coupon redemption release failed for order ${params.orderId} (Firestore code ${codeDisplay}) — release it manually`,
+          orderId: params.orderId,
+          context: {
+            firestoreCode: codeDisplay,
+            reason: params.reason || "unknown",
+          },
+          errorStack: err?.stack,
+        },
+        { snapshotId: `err_coupon_release_${id}` }
+      ).catch(() => undefined);
+    }
     // r3: a datastore fault is a FAILED release, not a harmless noop. The
     // caller must keep the obligation retryable instead of marking it done.
-    return { released: false, code: null, failed: true };
+    return { released: false, code: null, failed: true, firestoreCode };
   }
 }
 
@@ -1593,6 +1664,17 @@ export async function reconcileCouponOnCapture(
  * refuse BEFORE a commit is attempted. Never throws: the caller's money
  * decision must not fail because its audit row could not be written.
  */
+/**
+ * Durable, merge-only contradiction row. `flagCommitConflict` writes this
+ * inside the commit transaction (so the refusal and its evidence commit
+ * together); this is the out-of-transaction equivalent for the paths that
+ * refuse BEFORE a commit is attempted. Never throws: the caller's money
+ * decision must not fail because its audit row could not be written.
+ *
+ * Returns `true` when the `coupon_obligations` write succeeded, or `false` when
+ * it failed (surfacing stranded rows to the drainer without inventing a new
+ * collection).
+ */
 async function recordCouponConflict(
   id: string,
   redemption: CouponReservation | null,
@@ -1605,7 +1687,7 @@ async function recordCouponConflict(
    * erase the settlement the commit just wrote.
    */
   obligationStatus: "flagged" | "settled" = "flagged"
-): Promise<void> {
+): Promise<boolean> {
   await writeConflictRow(id, redemption, reason, extra);
   try {
     await db
@@ -1614,8 +1696,19 @@ async function recordCouponConflict(
       .set({ reason, resolvedAtMs: Date.now(), ...(obligationStatus === "flagged" ? { status: "flagged" } : {}) }, {
         merge: true,
       });
+    return true;
   } catch (err: any) {
     console.warn(`[Coupons] obligation write failed for ${id}:`, err?.message || err);
+    if (obligationStatus === "flagged") {
+      // Mark the companion `coupon_conflicts` row so future drainer sweeps do
+      // not re-alert on an obligation that failed to move out of `pending`.
+      await writeConflictRow(id, redemption, reason, {
+        ...extra,
+        stranded: true,
+        obligationStatus: "stranded",
+      });
+    }
+    return false;
   }
 }
 
@@ -1629,7 +1722,7 @@ async function writeConflictRow(
   redemption: CouponReservation | null,
   reason: string,
   extra: Record<string, any>
-): Promise<void> {
+): Promise<boolean> {
   try {
     await db
       .collection(COUPON_CONFLICTS)
@@ -1648,8 +1741,10 @@ async function writeConflictRow(
         },
         { merge: true }
       );
+    return true;
   } catch (err: any) {
     console.warn(`[Coupons] conflict row write failed for ${id}:`, err?.message || err);
+    return false;
   }
 }
 
@@ -1666,10 +1761,15 @@ export async function noteCouponConflict(
   reason: string,
   extra: Record<string, any> = {},
   /** The document the caller scans (defaults to the redemption id). */
-  slotId?: string
+  slotId?: string,
+  opts?: { skipRedemptionRead?: boolean }
 ): Promise<void> {
   const id = slotId || couponRedemptionId(orderId);
   if (!id) return;
+  if (opts?.skipRedemptionRead) {
+    await writeConflictRow(id, null, reason, extra);
+    return;
+  }
   const { redemption, readError, code } = await readCouponRedemptionSafely(
     orderId,
     "noteCouponConflict"

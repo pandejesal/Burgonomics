@@ -36,7 +36,15 @@ const h = vi.hoisted(() => {
       "rl-user-c": { uid: "uid_rl_c", role: "customer" },
       "rl-user-d": { uid: "uid_rl_d", role: "customer" },
       "rl-staff": { uid: "uid_rl_staff", role: "brand_owner", email: "staff@burgonomics.test" },
+      "rl-staff-otp": { uid: "uid_rl_staff_otp", role: "brand_owner", email: "staff_otp@burgonomics.test" },
+      "rl-staff-otp-other": { uid: "uid_rl_staff_otp_other", role: "brand_owner", email: "staff_otp2@burgonomics.test" },
+      "rl-staff-sameip": { uid: "uid_rl_staff_sameip", role: "brand_owner", email: "staff_sameip@burgonomics.test" },
+      "rl-staff-other-ip": { uid: "uid_rl_staff_other_ip", role: "brand_owner", email: "staff_other_ip@burgonomics.test" },
+      "rl-staff-single": { uid: "uid_rl_staff_single", role: "brand_owner", email: "staff_single@burgonomics.test" },
     };
+    if (token.startsWith("rl-rot-")) {
+      return { uid: `uid_${token}`, role: "customer" };
+    }
     const decoded = known[token];
     if (!decoded) throw new Error("invalid token");
     return decoded;
@@ -44,12 +52,15 @@ const h = vi.hoisted(() => {
 
   // Only what these routes touch: an ACTIVE staff profile (requireRole reads
   // it) and empty reads everywhere else.
+  const reads: string[] = [];
   const docRef = (path: string): any => ({
     id: path.split("/").pop(),
-    get: async () =>
-      path.startsWith("users/") && !path.includes("/device_prefs/")
+    get: async () => {
+      reads.push(path);
+      return path.startsWith("users/") && !path.includes("/device_prefs/")
         ? { exists: true, data: () => ({ active: true }) }
-        : { exists: false, data: () => undefined },
+        : { exists: false, data: () => undefined };
+    },
     set: async () => undefined,
     collection: (name: string) => collection(`${path}/${name}`),
   });
@@ -65,7 +76,7 @@ const h = vi.hoisted(() => {
     return query;
   };
 
-  return { verifyIdToken, db: { collection } };
+  return { verifyIdToken, reads, db: { collection } };
 });
 
 vi.mock("../src/core/firebase", () => ({
@@ -202,13 +213,13 @@ describe("general limiter identity (finding 1)", () => {
 });
 
 describe("route-scoped budgets (finding 2)", () => {
-  const otpAttempt = (originIp: string, orderId: string) =>
+  const otpAttempt = (originIp: string, orderId: string, token = "rl-staff-otp") =>
     fetch(`${baseUrl}/orders/verifyDeliveryOtp`, {
       method: "POST",
       headers: {
         "content-type": "application/json",
         "x-forwarded-for": originIp,
-        authorization: "Bearer rl-staff",
+        authorization: `Bearer ${token}`,
       },
       // Deliberately invalid (`otp` must be 4 digits): the budget is charged
       // BEFORE validation, so a flood of malformed attempts cannot dodge it and
@@ -216,16 +227,13 @@ describe("route-scoped budgets (finding 2)", () => {
       body: JSON.stringify({ orderId, otp: "12" }),
     });
 
-  it("429s the 21st delivery-OTP attempt from one address even when every attempt names a different order", async () => {
+  it("429s the 21st delivery-OTP attempt for one uid even when every attempt names a different order or changes IP", async () => {
     const originIp = "203.0.113.41";
 
-    // The budget belongs to the ADDRESS. Folding the body's orderId into the key
-    // (the previous behaviour) let one caller reset it with every fresh random
-    // id and allocate a new store entry per id; 30 distinct ids must therefore
-    // still stop at 20. Per-ORDER protection is the service's own lockout — see
-    // "commits both concurrent wrong guesses before rejecting and locks at the
-    // third" in tests/orders.delivery-handover.test.ts, which drives a fixed
-    // order to DELIVERY_OTP_LOCKED and then refuses the CORRECT code.
+    // The budget belongs to the authenticated UID (`otp:uid:<uid>`). Folding
+    // the body's orderId into the key let one caller reset it with every fresh
+    // random id; 30 distinct ids must therefore still stop at 20. Per-ORDER
+    // protection is the service's own lockout.
     const statuses: number[] = [];
     for (let index = 0; index < 30; index += 1) {
       const res = await otpAttempt(originIp, `ord_otp_probe_${index}`);
@@ -240,11 +248,15 @@ describe("route-scoped budgets (finding 2)", () => {
     expect(refused.status).toBe(429);
     expect(await refused.json()).toMatchObject({ code: "OTP_RATE_LIMITED" });
 
-    // A DIFFERENT source address is a different bucket (the edge damper is not a
-    // global OTP block), and it is still served its own attempts.
-    const otherAddress = await otpAttempt("203.0.113.99", "ord_otp_probe_other");
-    expect(otherAddress.status).toBe(400);
-    await otherAddress.text();
+    // Moving to a DIFFERENT source address with the SAME uid keeps the same bucket (429)...
+    const sameUidOtherIp = await otpAttempt("203.0.113.99", "ord_otp_probe_other");
+    expect(sameUidOtherIp.status).toBe(429);
+    await sameUidOtherIp.text();
+
+    // ...while a DIFFERENT authenticated caller has its own budget even from the same IP.
+    const otherUser = await otpAttempt(originIp, "ord_otp_probe_other_uid", "rl-staff-otp-other");
+    expect(otherUser.status).toBe(400);
+    await otherUser.text();
   });
 
   it("throttles each quote surface on its own budget", async () => {
@@ -289,5 +301,148 @@ describe("route-scoped budgets (finding 2)", () => {
     });
     expect(dispatchProbe.status).toBe(400);
     await dispatchProbe.text();
+  });
+
+  it("FIX 6: throttles a valid non-staff token on /orders/verifyDeliveryOtp at 429 after 20 requests instead of unlimited 403s, while staff still succeeds", async () => {
+    const attackerIp = "203.0.113.150";
+    h.reads.length = 0;
+
+    const statuses: number[] = [];
+    for (let i = 0; i < 25; i += 1) {
+      const res = await fetch(`${baseUrl}/orders/verifyDeliveryOtp`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-forwarded-for": attackerIp,
+          authorization: "Bearer rl-user-a",
+        },
+        body: JSON.stringify({ orderId: `ord_nonstaff_${i}`, otp: "12" }),
+      });
+      statuses.push(res.status);
+      await res.text();
+    }
+
+    // First 20 reach requireRole (403); requests 21..25 are stopped at 429 BEFORE requireRole.
+    expect(statuses.slice(0, ROUTE_BUDGET)).toEqual(Array(ROUTE_BUDGET).fill(403));
+    expect(statuses.slice(ROUTE_BUDGET)).toEqual(Array(5).fill(429));
+    // requireRole only spent 20 Firestore reads, not 25.
+    const roleReads = h.reads.filter(
+      (p) => p === "admins/uid_rl_a" || p === "users/uid_rl_a"
+    );
+    expect(roleReads).toHaveLength(ROUTE_BUDGET);
+
+    // Staff token on a non-exhausted IP still passes requireRole and reaches validation (400).
+    const staffRes = await fetch(`${baseUrl}/orders/verifyDeliveryOtp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-forwarded-for": "203.0.113.151",
+        authorization: "Bearer rl-staff",
+      },
+      body: JSON.stringify({ orderId: "ord_staff_ok", otp: "12" }),
+    });
+    expect(staffRes.status).toBe(400);
+    await staffRes.text();
+  });
+
+  it("MEDIUM 2: from the SAME IP, a non-staff token exhausting 20 OTP attempts does not block a staff token (or another caller) behind that NAT", async () => {
+    const sharedNatIp = "203.0.113.152";
+
+    for (let i = 0; i < ROUTE_BUDGET; i += 1) {
+      const res = await fetch(`${baseUrl}/orders/verifyDeliveryOtp`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-forwarded-for": sharedNatIp,
+          authorization: "Bearer rl-user-c",
+        },
+        body: JSON.stringify({ orderId: `ord_nat_nonstaff_${i}`, otp: "12" }),
+      });
+      expect(res.status).toBe(403);
+      await res.text();
+    }
+
+    const throttledNonStaff = await fetch(`${baseUrl}/orders/verifyDeliveryOtp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-forwarded-for": sharedNatIp,
+        authorization: "Bearer rl-user-c",
+      },
+      body: JSON.stringify({ orderId: "ord_nat_nonstaff_over", otp: "12" }),
+    });
+    expect(throttledNonStaff.status).toBe(429);
+    await throttledNonStaff.text();
+
+    // Staff token from the SAME IP still reaches the handler/validation (400, not 429).
+    const staffSameIp = await fetch(`${baseUrl}/orders/verifyDeliveryOtp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-forwarded-for": sharedNatIp,
+        authorization: "Bearer rl-staff-sameip",
+      },
+      body: JSON.stringify({ orderId: "ord_nat_staff_ok", otp: "12" }),
+    });
+    expect(staffSameIp.status).toBe(400);
+    await staffSameIp.text();
+
+    // Another non-staff token from the SAME IP reaches requireRole (403, not 429).
+    const otherUserSameIp = await fetch(`${baseUrl}/orders/verifyDeliveryOtp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-forwarded-for": sharedNatIp,
+        authorization: "Bearer rl-user-d",
+      },
+      body: JSON.stringify({ orderId: "ord_nat_other_nonstaff", otp: "12" }),
+    });
+    expect(otherUserSameIp.status).toBe(403);
+    await otherUserSameIp.text();
+  });
+
+  it("caps cross-account OTP flood per IP at 100/15min BEFORE uid-keyed limiters & users/{uid} reads, while other IP and single-uid 20-cap hold", async () => {
+    const rotatingIp = "203.0.113.170";
+    h.reads.length = 0;
+
+    // 100 requests cycling through 21 distinct uids (<=5 attempts each, well below 20/uid):
+    // all 100 pass the per-IP ceiling and reach requireRole (403).
+    for (let i = 0; i < GENERAL_BUDGET; i += 1) {
+      const uidIndex = i % 21;
+      const res = await otpAttempt(rotatingIp, `ord_rot_${i}`, `rl-rot-${uidIndex}`);
+      expect(res.status).toBe(403);
+      await res.text();
+    }
+
+    const readsBefore101 = h.reads.filter(
+      (p) => p.startsWith("admins/uid_rl-rot-") || p.startsWith("users/uid_rl-rot-")
+    ).length;
+    expect(readsBefore101).toBeGreaterThan(0);
+
+    // 101st request from the SAME IP (21st uid, only its 5th attempt) is stopped at 429 BEFORE requireRole.
+    const blocked101 = await otpAttempt(rotatingIp, "ord_rot_100", "rl-rot-20");
+    expect(blocked101.status).toBe(429);
+    expect(await blocked101.json()).toMatchObject({ code: "OTP_RATE_LIMITED" });
+
+    const readsAfter101 = h.reads.filter(
+      (p) => p.startsWith("admins/uid_rl-rot-") || p.startsWith("users/uid_rl-rot-")
+    ).length;
+    expect(readsAfter101).toBe(readsBefore101);
+
+    // A DIFFERENT IP still reaches the handler/validation (400 for staff, or 403 for uid from rotating set).
+    const otherIpStaff = await otpAttempt("203.0.113.171", "ord_rot_other_ip", "rl-staff-other-ip");
+    expect(otherIpStaff.status).toBe(400);
+    await otherIpStaff.text();
+
+    // A single account from a fresh IP still caps at 20 (strict uid budget).
+    const singleAccountIp = "203.0.113.172";
+    const singleStatuses: number[] = [];
+    for (let i = 0; i < ROUTE_BUDGET + 1; i += 1) {
+      const res = await otpAttempt(singleAccountIp, `ord_single_${i}`, "rl-staff-single");
+      singleStatuses.push(res.status);
+      await res.text();
+    }
+    expect(singleStatuses.slice(0, ROUTE_BUDGET)).toEqual(Array(ROUTE_BUDGET).fill(400));
+    expect(singleStatuses[ROUTE_BUDGET]).toBe(429);
   });
 });

@@ -194,29 +194,56 @@ export async function applyCancelSideEffects(input: {
   // cancelled order must hand it back or the cap leaks. Idempotent: releasing
   // twice, or releasing an order that never had a coupon, is a no-op. Never
   // throws — a failed release is alerted, not surfaced as a cancel error.
-  try {
-    if (input.skipCoupon === true) {
-      result.couponReleased = "noop";
-    } else {
-      const { releaseCouponRedemption } = await import("../coupons/couponAuthority");
-      const released = await releaseCouponRedemption({ orderId, reason });
+  if (input.skipCoupon === true) {
+    result.couponReleased = "noop";
+  } else {
+    let couponAuthority: typeof import("../coupons/couponAuthority") | null = null;
+    let importErr: unknown = null;
+    try {
+      couponAuthority = await import("../coupons/couponAuthority");
+    } catch (err) {
+      importErr = err;
+    }
+    try {
+      if (!couponAuthority) {
+        throw importErr ?? new Error("Coupon authority module unavailable");
+      }
+      const released = await couponAuthority.releaseCouponRedemption({ orderId, reason });
       // r3: an explicit datastore failure must surface as a failure. Treating
       // it as "noop" made the obligation mark a lost slot as done.
-      result.couponReleased = released.failed === true ? "failed" : released.released ? "released" : "noop";
+      // `releaseCouponRedemption` itself logs at error and raises the high
+      // error snapshot before resolving `{ released: false, failed: true }`.
+      result.couponReleased =
+        released.failed === true ? "failed" : released.released ? "released" : "noop";
+    } catch (err: any) {
+      result.couponReleased = "failed";
+      console.warn(
+        `[CancelSideEffects] coupon release failed for cancelled order ${orderId}:`,
+        err?.message || err
+      );
+      let releaseSnapshotKey = "";
+      try {
+        // Guard against strict module-namespace proxies (e.g. partial test doubles)
+        // that throw on accessing un-stubbed exports.
+        if (typeof couponAuthority?.couponRedemptionId === "function") {
+          releaseSnapshotKey = couponAuthority.couponRedemptionId(orderId);
+        }
+      } catch {
+        releaseSnapshotKey = "";
+      }
+      await captureErrorSnapshot(
+        {
+          source: "payments",
+          severity: "high",
+          message: `Coupon redemption release failed for cancelled order ${orderId} — release it manually`,
+          orderId,
+          errorStack: err?.stack,
+        },
+        releaseSnapshotKey
+          ? { snapshotId: `err_coupon_release_${releaseSnapshotKey}` }
+          : undefined
+      ).catch(() => undefined);
     }
-  } catch (err: any) {
-    result.couponReleased = "failed";
-    console.warn(
-      `[CancelSideEffects] coupon release failed for cancelled order ${orderId}:`,
-      err?.message || err
-    );
-    await captureErrorSnapshot({
-      source: "payments",
-      severity: "high",
-      message: `Coupon redemption release failed for cancelled order ${orderId} — release it manually`,
-      orderId,
-      errorStack: err?.stack,
-    }).catch(() => undefined);
   }
 
   return result;

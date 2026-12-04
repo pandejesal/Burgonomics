@@ -152,6 +152,11 @@ export interface CaptureErrorSnapshotOptions {
   requireAlertDelivery?: boolean;
   /** Deterministic snapshot id, so a retry overwrites one row instead of spamming. */
   snapshotId?: string;
+  /**
+   * When true, still writes `dev_error_snapshots/{snapshotId}` (including a
+   * deterministic `snapshotId`) while skipping `dispatchDeveloperAlert`.
+   */
+  suppressAlert?: boolean;
 }
 
 /** Typed rejection from `captureErrorSnapshot(..., { requireAlertDelivery: true })`. */
@@ -239,7 +244,10 @@ export async function captureErrorSnapshot(
     channelsAcknowledged: 0,
     failures: [],
   };
-  if (snapshot.severity === "high" || snapshot.severity === "p0_critical") {
+  if (
+    !opts?.suppressAlert &&
+    (snapshot.severity === "high" || snapshot.severity === "p0_critical")
+  ) {
     report = await dispatchDeveloperAlert(snapshotId, fullSnapshot);
   }
 

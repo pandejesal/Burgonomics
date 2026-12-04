@@ -119,17 +119,19 @@ describe("r5 post-TTL gateway verification", () => {
     seed();
     const result = await drainCouponObligations(10, { nowMs: NOW, gatewayVerifier: verifier("capturable") });
     expect(result.released).toBe(0);
-    expect(result.flagged).toBe(1);
+    expect(result.left).toBe(1);
+    expect(result.flagged).toBe(0);
     expect(h.docs.get("coupon_redemptions/ord").status).toBe("reserved");
     expect(h.docs.get("coupon_obligations/ord").status).toBe("pending");
   });
 
-  it("keeps the hold and flags when the provider errors", async () => {
+  it("keeps the hold retryable in left with conflict note when the provider errors", async () => {
     seed();
     const boom = async () => { throw new Error("provider 500"); };
     const result = await drainCouponObligations(10, { nowMs: NOW, gatewayVerifier: boom });
     expect(result.released).toBe(0);
-    expect(result.flagged).toBe(1);
+    expect(result.left).toBe(1);
+    expect(result.flagged).toBe(0);
     expect(h.docs.get("coupon_redemptions/ord").status).toBe("reserved");
   });
 
