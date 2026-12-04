@@ -4,6 +4,43 @@ This file is the precise hand-off for the remaining owner actions. Do **not**
 paste secret values into chat; put them in the paths below and tell me the file
 is ready. I will deploy/read them through the tooling without printing values.
 
+## Verified state — 2026-12-04
+
+Update to the earlier 2026-12-03 sections below, which are kept unchanged.
+Only the facts listed here were verified on 2026-12-04.
+
+### VERIFIED
+
+**Heads & CI (all pipelines green at the time of writing)**
+
+- Monorepo `ef39b14` (code `a4add4a`), customer `0d25401`, partner `68cdb9c`.
+- Android JUnit + iOS simulator + both boot-budget gates run in CI.
+
+**Security**
+
+- Firestore rules now make `admins/{uid}` the sole role authority (token-claim fallback removed) — demotion takes effect immediately for direct client access; deployed to prod (hash `778f28bd`).
+- Suspension now blocks settlement downloads and store-directory writes; invites refuse unverified pre-registered emails; account deletion requires `auth_time` < 5 min; the bonus phone oracle is closed.
+- HTTP surface: uid-keyed limiter (per-instance ceiling documented), stricter OTP/quote budgets, opaque 500 bodies, JSON 404/500, no-store on authenticated responses, no `x-powered-by` + nosniff/HSTS/referrer headers — verified live on staging.
+- PII: production error screen no longer exposes stack/paths/UA; spaced-format phone numbers are masked before snapshots/alerts; GPS, ticket, draft and notification-pref caches purge on account deletion; partner offline cache trimmed to id/name/role/branchIds.
+
+**Feature**
+
+- Order ratings now persist server-side (`POST /orders/rate`, `order_ratings/{orderId}` server-only) with honest success/error copy; one rating per order, owner + terminal status enforced.
+
+**Perf**
+
+- Boot budgets enforced (customer 412,918 B gzip / budget 455k; partner 449,081 B gzip / budget 494k, measured on the real pre-paint closure).
+- Petpooja scan/menu-sync read amplification cut (25→5 queries, 6→3 catalogue walks, 100 tx.get→1 getAll, 500-doc badge scan→count aggregation).
+- E2E 28/28 (18 axe routes + 10 webview).
+
+### GAPS (owner)
+
+- Production Functions still undeployed (Cloud Functions/Run APIs disabled; Razorpay live keys absent).
+- Legal pages still show 5 `[TO BE SUPPLIED]`.
+- iOS AASA missing for `partner.burgonomics.com` and a 37-byte placeholder on `burgonomics.web.app`.
+- Petpooja token + numeric outlet IDs pending.
+- Tenant mapping resolved: `burgonomics-prod` = production, `burgonomics-7faa8` = staging; staging has 4 legacy admins-doc holders that the new rules would deny — `scripts/audit-staff-rule-access.mjs` is the mandatory preflight before deploying rules there.
+
 ## Verified state — 2026-12-03 (evening)
 
 Update to the earlier 2026-12-03 section below, which is kept unchanged.
