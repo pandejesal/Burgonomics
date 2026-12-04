@@ -2,6 +2,7 @@ import { FieldPath, FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 import { captureErrorSnapshot } from "../../core/errors";
 import { withSchedulerLock } from "../../core/schedulerLock";
+import { getAllInTx } from "../../core/utils/firestoreBatchReads";
 import type { StaffCaller } from "../../core/middleware";
 import {
   buildSettlementStatement,
@@ -291,17 +292,40 @@ async function readBranchMonthOrders(
  * the statement is never complete (and never payable) while one exists. We never
  * guess a month for these rows.
  *
- * The count is paged by document id, exactly like the month scan. A single
- * non-paged read capped at 2,000 made EVERY month of a branch with 2,000
- * unresolved rows permanently incomplete — including months those rows could not
- * belong to — with no rescan that could ever clear it. A full keyset scan means
- * the count is exact, and only a genuinely unbounded backlog is a floor.
+ * SEMANTICS (honest): this is a BRANCH-WIDE backlog count — every unresolved
+ * capture for the branch, whatever its creation month — not a month-bounded
+ * one. A month bound would need a numeric creation-month field on the row, and
+ * no such field exists; inventing one (a new write path on the hot capture
+ * lane) to save reads would trade money truth for cost. The conservative
+ * direction is deliberate: a later-month row keeps THIS statement incomplete
+ * rather than risking a payable statement on partial money.
+ *
+ * The count is an aggregation (one read per 1,000 matching index entries),
+ * not a materialisation. Datastores without `.count()` keep the previous full
+ * keyset scan, which filters to rows created on or before the statement month
+ * end in code; the aggregation is a superset of that scan (it also counts
+ * later-created rows), which can only make a statement MORE incomplete, never
+ * wrongly payable.
  */
-async function readUnresolvedCaptureCount(
+export async function readUnresolvedCaptureCount(
   branchId: string,
   month: SettlementMonthBounds,
   limits: SettlementScanLimits
 ): Promise<{ count: number; truncated: boolean }> {
+  const base: any = db
+    .collection("orders")
+    .where("branchId", "==", branchId)
+    .where("settlementCaptureUnresolved", "==", true);
+  if (base && typeof base.count === "function") {
+    try {
+      const aggregate: any = await base.count().get();
+      const total = Number(aggregate?.data?.()?.count);
+      if (Number.isFinite(total)) return { count: Math.max(0, Math.floor(total)), truncated: false };
+    } catch {
+      // A failing aggregation falls through to the paged scan below.
+    }
+  }
+
   let count = 0;
   const documentId = documentIdOrderValue();
 
@@ -521,16 +545,22 @@ export async function generateSettlementStatement(
     });
     // ALL reads first: Firestore rejects any tx.get() after a tx.set().
     // The cycle-9 500 was exactly this error when a month had prior versions.
-    const priorToRetire: any[] = [];
+    // Prior versions are retired by known document id in ONE batched read,
+    // not one tx.get() per version inside the money transaction.
+    const priorRefs: any[] = [];
     for (let prior = 1; prior < version; prior += 1) {
-      const priorRef = db.collection(SETTLEMENT_STATEMENTS).doc(settlementStatementId(branchId, monthKey, prior));
-      const priorSnap: any = await tx.get(priorRef);
-      const priorNet = priorSnap?.data()?.netPayablePaise;
-      if (prior === version - 1 && Number.isSafeInteger(priorNet)) {
-        statement.netAdjustmentPaise = statement.netPayablePaise - priorNet;
+      priorRefs.push(db.collection(SETTLEMENT_STATEMENTS).doc(settlementStatementId(branchId, monthKey, prior)));
+    }
+    const priorSnaps = await getAllInTx(tx, priorRefs);
+    const priorToRetire: any[] = [];
+    for (let index = 0; index < priorSnaps.length; index += 1) {
+      const priorSnap: any = priorSnaps[index];
+      const priorNet = priorSnap?.data?.()?.netPayablePaise;
+      if (index === priorRefs.length - 1 && Number.isSafeInteger(priorNet)) {
+        statement.netAdjustmentPaise = statement.netPayablePaise - (priorNet as number);
       }
       if (priorSnap && priorSnap.exists && (priorSnap.data() as any)?.current !== false) {
-        priorToRetire.push(priorRef);
+        priorToRetire.push(priorRefs[index]);
       }
     }
     tx.set(versionsRef, {
