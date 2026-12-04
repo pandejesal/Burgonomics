@@ -41,6 +41,63 @@ Only the facts listed here were verified on 2026-12-04.
 - Petpooja token + numeric outlet IDs pending.
 - Tenant mapping resolved: `burgonomics-prod` = production, `burgonomics-7faa8` = staging; staging has 4 legacy admins-doc holders that the new rules would deny — `scripts/audit-staff-rule-access.mjs` is the mandatory preflight before deploying rules there.
 
+## Late findings — 2026-12-04 (evening)
+
+Addendum to the verified state above. Only the facts listed here were verified
+on the evening of 2026-12-04.
+
+### 1. POS alert worker regression, found and fixed
+
+- Today's read-cost change switched `posPendingAlerts` to
+  `orderBy(createdAt desc)`, but `firestore.indexes.json` only declared the
+  ASCENDING composite, so all five status scans failed with code 9
+  FAILED_PRECONDITION.
+- The worker caught each failure as a warning, so 2-minute and 5-minute staff
+  alerts were silently dead from the 09:49Z staging deploy until the fix.
+- Evidence: 400+ warning lines 11:27Z–12:46Z ('The query requires an index');
+  probe of both projects failed all five statuses pre-fix.
+- Fix: DESC composite added and deployed to prod + staging (READY); both
+  projects now return OK for all five; the worker logs
+  `[POS Pending Alerts] 2m=0 5m=0` with no warnings.
+- Code follow-up: a code-9 fault now raises a high-severity snapshot instead
+  of a warning, plus `scripts/verify-firestore-indexes.mjs` as a pre-deploy
+  gate.
+
+### 2. Production catalogue has no POS identity
+
+- `burgonomics-prod` products: 1568 total, 0 with `petpoojaItemId`, 0 with a
+  legacy `prod_<branchId>_<itemId>` doc id; `restId` present on all 1568,
+  `branchId` on all 1568.
+- Staging: 1735 products, 223 with `petpoojaItemId`, 167 legacy `prod_` ids.
+- Consequence: `catalogPosItemId()` resolves `""` for every prod product, so
+  order push cannot emit a KOT line until vendor item ids are mapped.
+- Needs the numeric Petpooja item ids (owner input) plus a mapping/backfill;
+  this is a launch blocker independent of the missing live keys.
+- Also 112 prod products point at a `branchId` with no `branches` doc, and
+  1 `admin_stores` doc has no branch link.
+
+### 3. Disaster recovery
+
+- Both projects: PITR enabled (7-day retention), daily backup schedule (7-day
+  retention, 7 READY snapshots each), delete protection enabled, single
+  region `asia-south1`.
+- No export jobs to Cloud Storage, no TTL policies anywhere.
+- Unbounded-growth evidence in staging: `dev_error_snapshots` 3106 (oldest
+  2026-10-15), `admin_audit_logs` 1964, `petpooja_sync_logs` 1515,
+  `delivery_fee_quotes` 441, notifications subcollections 274.
+- Spend budget could not be verified (billing budgets API disabled/403).
+- Recommended: 90-day weekly backup schedule, TTL on the
+  audit/snapshot/quotes collections, off-site export bucket, and a
+  console-verified budget.
+
+### 4. Schedulers
+
+- Staging has exactly 19 Cloud Scheduler jobs for the 19 `onSchedule`
+  exports, all in `asia-south1`, 18 ENABLED; `monthlyBranchSettlements` is
+  PAUSED (never attempted) because it writes money statements.
+- Prod has none (Cloud Scheduler/Functions/Run APIs not enabled). First prod
+  functions deploy creates all 19 automatically.
+
 ## Verified state — 2026-12-03 (evening)
 
 Update to the earlier 2026-12-03 section below, which is kept unchanged.
