@@ -1,5 +1,5 @@
 import { db } from "./firebase";
-import { config } from "../config/env";
+import { config, isDeclaredProduction } from "../config/env";
 import { FieldValue } from "firebase-admin/firestore";
 
 export interface DevErrorSnapshot {
@@ -33,6 +33,102 @@ function maskIdentifier(val?: string): string {
  * contact data, credentials, or raw bodies is dropped at the boundary.
  */
 const FORBIDDEN_CONTEXT_KEYS = /phone|address|token|secret|otp|password|card|cvv|rawbody/i;
+
+/**
+ * Indian mobile in every shape the customer app and its fixtures write:
+ * `+919876543210`, `+91 98240 55678`, `+91-98765-43210`, `98240 55678`,
+ * `98765-43210`, `09876543210`.
+ *
+ * The previous pattern required TEN CONTIGUOUS DIGITS after an optional `+91`,
+ * so every separated shape — and the plain `+91…` E.164 form itself, whose
+ * trailing `\b` cannot fire after the 12th digit — reached Firestore and the
+ * Slack/Discord alert body verbatim. Separators are therefore allowed BETWEEN
+ * digits, and lookarounds replace `\b` so a 10-digit window is never carved out
+ * of a longer numeric id (`ord_1793599121207` stays readable for ops).
+ */
+const INDIAN_MOBILE = /(?<!\d)(?:\+?91[\s-]?)?0?[6-9](?:[\s-]?\d){9}(?!\d)/g;
+
+/** Readable mask: first two + last two digits of the national (10-digit) part. */
+function maskPhoneDigits(matched: string): string {
+  const national = matched.replace(/\D/g, "").slice(-10);
+  if (national.length <= 4) return "****";
+  return `${national.slice(0, 2)}****${national.slice(-2)}`;
+}
+
+/**
+ * Postal-address signal. Only used for CONTEXT VALUES (never for the
+ * operator-authored message): a value that names a street/plot type AND carries
+ * a number is a delivery address, so the whole value is redacted rather than
+ * stored. Requiring the digit keeps ordinary short values (`provider`,
+ * `reason`, ids) untouched.
+ */
+const ADDRESS_SIGNAL =
+  /\b(?:road|rd|street|lane|nagar|colony|sector|apartment|flat|floor|block|cross|layout|chowk|marg|society|tower|villa|bungalow|plot|enclave|residency|heights|pincode|pin code)\b/i;
+const ADDRESS_REDACTED = "[redacted: address]";
+
+/** Free-text PII scrubber shared by snapshot messages and context values. */
+function scrubFreeText(text: string): string {
+  return (
+    text
+      // A payment id may be embedded in a longer token (`ump_gate_pay_abc`), where
+      // `\b` does NOT fire after the underscore — that was leaking raw ids into
+      // alert text. Anchor on the id shape itself instead.
+      .replace(/(pay_[A-Za-z0-9]+)/g, (_m, id) => maskIdentifier(id))
+      .replace(INDIAN_MOBILE, (matched) => maskPhoneDigits(matched))
+      .replace(
+        /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g,
+        (m) => {
+          const [local, domain] = m.split("@");
+          return `${(local || "").slice(0, 2)}****@${domain}`;
+        }
+      )
+  );
+}
+
+function looksLikePostalAddress(value: string): boolean {
+  return ADDRESS_SIGNAL.test(value) && /\d/.test(value);
+}
+
+/**
+ * Keys are dropped, values are scrubbed: a caller passing
+ * `{detail: "deliver to 12 MG Road"}` used to store the address because only
+ * the KEY was checked. Applied at every nesting level.
+ */
+function isForbiddenContextKey(key: string): boolean {
+  if (FORBIDDEN_CONTEXT_KEYS.test(key)) return true;
+  // Stack frames are the widest free-text field a caller can smuggle into a
+  // context object; production snapshots must not keep them (see below).
+  return isDeclaredProduction() && /^error_?stack$/i.test(key);
+}
+
+const PII_SCRUB_MAX_DEPTH = 6;
+
+function scrubContextValue(value: unknown, depth = 0): unknown {
+  if (typeof value === "string") {
+    return looksLikePostalAddress(value) ? ADDRESS_REDACTED : scrubFreeText(value);
+  }
+  if (depth >= PII_SCRUB_MAX_DEPTH) return value;
+  if (Array.isArray(value)) {
+    return value.map((entry) => scrubContextValue(entry, depth + 1));
+  }
+  if (value === null || typeof value !== "object") return value;
+  // Only plain objects are walked: Firestore sentinels, Dates and class
+  // instances are written as-is by the SDK.
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return value;
+  return Object.fromEntries(
+    Object.entries(value as Record<string, unknown>)
+      .filter(([key]) => !isForbiddenContextKey(key))
+      .map(([key, entry]) => [key, scrubContextValue(entry, depth + 1)])
+  );
+}
+
+function scrubContext(
+  context: Record<string, any> | undefined
+): Record<string, any> | undefined {
+  if (!context) return undefined;
+  return scrubContextValue(context) as Record<string, any>;
+}
 
 export interface AlertDeliveryReport {
   /** Channels configured for this process (0 means nothing could ever send). */
@@ -70,7 +166,10 @@ export interface AlertDeliveryError extends Error {
  *
  * PII boundary: customerId and payment/porter/POS ids are masked before
  * persistence (DPDP Act 2023) — orderId/branchId stay raw so ops can still
- * find the order. Forbidden context keys are dropped, not stored.
+ * find the order. Forbidden context keys are dropped, not stored, and the
+ * string values of the keys that survive are scrubbed (phone / email / payment
+ * id / postal address). `errorStack` is kept in dev and dropped in a declared
+ * production process.
  *
  * DELIVERY PROOF: by default this resolves with the snapshot id whatever the
  * transport did (the historical contract — a resolved id is NOT proof of
@@ -84,33 +183,22 @@ export async function captureErrorSnapshot(
     typeof opts?.snapshotId === "string" && opts.snapshotId.trim()
       ? opts.snapshotId.trim()
       : `err_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-  const scrubbedContext: Record<string, any> | undefined = snapshot.context
-    ? Object.fromEntries(
-        Object.entries(snapshot.context).filter(([k]) => !FORBIDDEN_CONTEXT_KEYS.test(k))
-      )
-    : undefined;
+  const scrubbedContext: Record<string, any> | undefined = scrubContext(snapshot.context);
   // Caller-built messages often interpolate raw payment ids
   // (e.g. "Unmatched captured payment pay_...") — mask those too, along
   // with any pasted Indian mobile numbers and email addresses (DPDP:
-  // free-text fields routinely carry contact PII into snapshots).
-  const scrubbedMessage = snapshot.message
-    // A payment id may be embedded in a longer token (`ump_gate_pay_abc`), where
-    // `\b` does NOT fire after the underscore — that was leaking raw ids into
-    // alert text. Anchor on the id shape itself instead.
-    .replace(/(pay_[A-Za-z0-9]+)/g, (_m, id) => maskIdentifier(id))
-    .replace(/\b(\+91[\s-]?)?[6-9]\d{9}\b/g, (m) =>
-      m.length <= 4 ? "****" : `${m.slice(0, 2)}****${m.slice(-2)}`
-    )
-    .replace(
-      /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g,
-      (m) => {
-        const [local, domain] = m.split("@");
-        return `${(local || "").slice(0, 2)}****@${domain}`;
-      }
-    );
+  // free-text fields routinely carry contact PII into snapshots). The message
+  // stays operator-authored prose, so only phone/email/payment-id masking is
+  // applied here — the address heuristic is for context VALUES only.
+  const scrubbedMessage = scrubFreeText(snapshot.message);
   const maskedSnapshot: DevErrorSnapshot = {
     ...snapshot,
     message: scrubbedMessage,
+    // Stack frames are dev-only evidence: a production snapshot is durable
+    // storage, and a stack carries file paths plus whatever a thrown error
+    // interpolated. Omitting the key (rather than writing undefined) is what
+    // keeps Firestore from rejecting the insert below.
+    errorStack: isDeclaredProduction() ? undefined : snapshot.errorStack,
     customerId: snapshot.customerId ? maskIdentifier(snapshot.customerId) : undefined,
     razorpayPaymentId: snapshot.razorpayPaymentId
       ? maskIdentifier(snapshot.razorpayPaymentId)

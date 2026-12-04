@@ -453,6 +453,32 @@ describe("registerDeviceToken ownership seam", () => {
     expect(h.store.users.get("holder_a")!.fcmTokens).toContain(TOKEN);
   });
 
+  it("9b. per-holder scrub failure never logs the other account's uid or a users/ path", async () => {
+    // PRIVACY lane: the warn used to interpolate `d.ref.path`, i.e.
+    // `users/<another customer's uid>`, into the process log. Only a position
+    // inside the bounded page may be reported — never the identity.
+    h.store.tokens.set(TOKEN, { token: TOKEN, userId: OWNER });
+    h.store.users.set(OWNER, { fcmTokens: [TOKEN] });
+    h.store.users.set("holder_sensitive_uid_9001", { fcmTokens: [TOKEN] });
+    h.store.scrubFailIds = ["holder_sensitive_uid_9001"];
+    const warns: string[] = [];
+    vi.spyOn(console, "warn").mockImplementation((...a: unknown[]) =>
+      warns.push(a.map(String).join(" "))
+    );
+
+    const res = await registerDeviceToken({ token: TOKEN, uid: OWNER, platform: "ios" });
+
+    expect(res).toEqual({ success: true, outcome: "refreshed", prunedStaleHolders: 0 });
+    const scrubWarns = warns.filter((w) => w.includes("holder scrub failed"));
+    expect(scrubWarns).toHaveLength(1);
+    const joined = warns.join("\n");
+    expect(joined).not.toContain("holder_sensitive_uid_9001");
+    expect(joined).not.toContain("users/");
+    // The failure context that IS safe to log survives (diagnosability).
+    expect(scrubWarns[0]).toContain("SCRUB_FAIL");
+    expect(scrubWarns[0]).not.toContain(TOKEN);
+  });
+
   it("10. foreign doc observed at read time (post-race) refuses with ZERO mutation — full read/commit interleaving is emulator-only coverage", async () => {
     h.store.tokens.set(TOKEN, { token: TOKEN, userId: OWNER, platform: "android" });
     h.store.users.set(OWNER, { fcmTokens: [TOKEN] });
