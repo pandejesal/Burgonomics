@@ -1,7 +1,8 @@
 import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 import { serviceError } from "../../core/errors";
-import { resolveOrderBranchId } from "../../core/middleware";
+import { MAX_STORE_REFERENCE_LENGTH, resolveOrderBranchId } from "../../core/middleware";
+import { MAX_RATING_COMMENT_LENGTH, ORDER_ID_PATTERN } from "../../core/validation";
 
 /**
  * Customer order ratings — POST /orders/rate.
@@ -12,14 +13,24 @@ import { resolveOrderBranchId } from "../../core/middleware";
  * tripwire denies every client read and write).
  *
  * Contract enforced here:
+ *   - a guest (Firebase anonymous auth) is refused 403 BEFORE any read — the
+ *     route gates it too, the service repeats it for direct callers;
+ *   - `orderId` must be one Firestore document id (`^[A-Za-z0-9_-]+$`), so a
+ *     slash or `..` is a 400, never a raw SDK throw;
  *   - the caller's verified uid must own the order (customerId or userId — the
- *     same ownership pair the customer-cancel path and the rules use);
+ *     same ownership pair the customer-cancel path and the rules use). An
+ *     order that does not exist and an order that belongs to someone else
+ *     answer the SAME 403, so the endpoint is not an existence oracle;
  *   - only a FULFILLED, terminal order can be rated (DELIVERED / COMPLETED /
  *     PICKED_UP). CANCELLED and every in-progress status are a 409;
  *   - one rating per order: the first write creates, a repeat by the SAME uid is
  *     idempotent (200 returning the STORED rating), a repeat by a DIFFERENT uid
  *     is a 409. Both decisions are made inside one transaction on the rating
- *     document, so two devices cannot race a "second" rating into existence.
+ *     document, so two devices cannot race a "second" rating into existence;
+ *   - a transaction that exhausts its retries on ABORTED / FAILED_PRECONDITION
+ *     is re-checked: a rating already stored for THIS uid is replayed as the
+ *     same 200 instead of a false 500 (the commit may have landed), anything
+ *     else rethrows.
  *
  * The rating is an immutable artifact: no update path exists by design, so a
  * customer cannot re-score after the fact and skew the store's numbers.
@@ -40,8 +51,25 @@ const RATEABLE_STATUS_CODES: ReadonlySet<string> = new Set([
 const MAX_TAG_LENGTH = 40;
 /** Max stored tags, mirrored from the Zod boundary. */
 const MAX_TAGS = 5;
-/** Store ids longer than this are a client-copied payload, not a lookup key. */
-const MAX_ID_LENGTH = 128;
+
+/**
+ * Attempts the SDK makes before it gives up on a contended transaction. The
+ * default (5) is too thin for `orders/{id}`: POS webhooks merge into that same
+ * document while the customer rates it, so a routine burst can exhaust the
+ * budget and surface ABORTED as a 500 for a rating that may already be stored.
+ */
+const TRANSACTION_MAX_ATTEMPTS = 10;
+
+/**
+ * gRPC statuses that mean "the transaction lost a race, try again": ABORTED
+ * (10) and FAILED_PRECONDITION (9). Numeric on the SDK error; the string
+ * aliases are accepted for wrapped/rethrown transports.
+ */
+const RETRYABLE_TRANSACTION_CODES: ReadonlySet<string> = new Set([
+  "aborted",
+  "failed-precondition",
+  "failed_precondition",
+]);
 
 export interface OrderRatingInput {
   orderId: string;
@@ -50,6 +78,12 @@ export interface OrderRatingInput {
   stars: number;
   tags?: string[];
   comment?: string;
+  /**
+   * True for a Firebase anonymous-auth caller. The route answers 403 before
+   * the service, but the gate is repeated here so a direct caller cannot skip
+   * it: a guest has no durable identity to attach a rating to.
+   */
+  isAnonymous?: boolean;
 }
 
 export interface OrderRatingRecord {
@@ -87,24 +121,52 @@ function readStatusCode(order: Record<string, any>): string {
     .toUpperCase();
 }
 
-/** The store the order was placed at: explicit `storeId`, else the nested snapshot. */
+/**
+ * The store the order was placed at: explicit `storeId`, else the nested
+ * snapshot. Both references are client-copyable, so an order whose two
+ * references DISAGREE describes two different stores — fail closed (null)
+ * rather than pick whichever suits the caller. Mirrors `resolveOrderBranchId`
+ * in core/middleware.ts, including the shared length cap on a lookup key.
+ */
 function readStoreId(order: Record<string, any>): string | null {
+  const candidates: string[] = [];
   const explicit = typeof order?.storeId === "string" ? order.storeId.trim() : "";
-  if (explicit && explicit.length <= MAX_ID_LENGTH) {
-    return explicit;
+  if (explicit && explicit.length <= MAX_STORE_REFERENCE_LENGTH) {
+    candidates.push(explicit);
   }
   const nested = order?.store;
-  const nestedId = typeof nested?.id === "string" ? nested.id.trim() : "";
-  if (
-    nested &&
-    typeof nested === "object" &&
-    !Array.isArray(nested) &&
-    nestedId &&
-    nestedId.length <= MAX_ID_LENGTH
-  ) {
-    return nestedId;
+  if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+    const nestedId = typeof nested.id === "string" ? nested.id.trim() : "";
+    if (nestedId && nestedId.length <= MAX_STORE_REFERENCE_LENGTH) {
+      candidates.push(nestedId);
+    }
   }
-  return null;
+  // Contradictory references: the order contradicts itself, store nothing.
+  if (new Set(candidates).size > 1) return null;
+  return candidates[0] ?? null;
+}
+
+/**
+ * Trim and cap the comment exactly as the Zod boundary does. The route already
+ * rejects an over-long comment with a 400; the service repeats the cap so a
+ * direct caller cannot store an unbounded free-text blob.
+ */
+function readComment(raw: string | undefined): string {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  return trimmed.length > MAX_RATING_COMMENT_LENGTH
+    ? trimmed.slice(0, MAX_RATING_COMMENT_LENGTH).trimEnd()
+    : trimmed;
+}
+
+/** True when the transaction error is a lost race, not a business refusal. */
+function isTransactionContentionError(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  if (typeof code === "number") return code === 9 || code === 10;
+  if (typeof code === "string") {
+    const normalised = code.trim().toLowerCase();
+    return normalised === "9" || normalised === "10" || RETRYABLE_TRANSACTION_CODES.has(normalised);
+  }
+  return false;
 }
 
 /**
@@ -164,10 +226,28 @@ function toRating(data: Record<string, any>): OrderRatingRecord {
 export async function createOrderRating(
   input: OrderRatingInput
 ): Promise<CreateOrderRatingResult> {
+  // 0. Guests are refused FIRST, before any read: there is no durable identity
+  // to attach a rating to, and a direct caller must not be able to skip the
+  // route-level gate.
+  if (input.isAnonymous === true) {
+    throw serviceError("GUEST_NOT_ALLOWED", "Sign in to rate an order.", 403);
+  }
+
   const orderId = String(input.orderId || "").trim();
   const uid = String(input.uid || "").trim();
   if (!orderId) {
     throw serviceError("ORDER_ID_REQUIRED", "orderId is required", 400);
+  }
+  // `orders/{id}` must be a single document id. A slash or `..` would make
+  // `db.doc()` throw a raw FirebaseError (500) instead of a refusal; the route
+  // schema rejects it at the boundary, the service repeats it for direct
+  // callers.
+  if (!ORDER_ID_PATTERN.test(orderId)) {
+    throw serviceError(
+      "INVALID_ORDER_ID",
+      "orderId may contain only letters, digits, hyphens and underscores",
+      400
+    );
   }
   if (!uid) {
     throw serviceError("UNAUTHORIZED", "Authentication required", 401);
@@ -178,87 +258,105 @@ export async function createOrderRating(
     throw serviceError("INVALID_RATING", "stars must be an integer between 1 and 5", 400);
   }
   const tags = normaliseRatingTags(input.tags);
-  const comment = typeof input.comment === "string" ? input.comment.trim() : "";
+  const comment = readComment(input.comment);
 
   const orderRef = db.collection("orders").doc(orderId);
   const ratingRef = db.collection("order_ratings").doc(orderId);
 
-  const result = await db.runTransaction<
-    { rating: OrderRatingRecord; created: false } | { created: true }
-  >(async (tx) => {
-    // 1. One rating per order. Reading the rating FIRST means a replayed
-    // request is answered from the stored document without paying for the
-    // order read, and no path below can overwrite an existing rating.
-    const existing = await tx.get(ratingRef);
-    if (existing.exists) {
-      const stored = (existing.data() || {}) as Record<string, any>;
-      if (stored.uid === uid) {
-        return { rating: toRating(stored), created: false };
+  let result: { rating: OrderRatingRecord; created: false } | { created: true };
+  try {
+    result = await db.runTransaction<
+      { rating: OrderRatingRecord; created: false } | { created: true }
+    >(async (tx) => {
+      // 1. One rating per order. Reading the rating FIRST means a replayed
+      // request is answered from the stored document without paying for the
+      // order read, and no path below can overwrite an existing rating.
+      const existing = await tx.get(ratingRef);
+      if (existing.exists) {
+        const stored = (existing.data() || {}) as Record<string, any>;
+        if (stored.uid === uid) {
+          return { rating: toRating(stored), created: false };
+        }
+        throw serviceError(
+          "ORDER_ALREADY_RATED",
+          "This order has already been rated by another account.",
+          409
+        );
       }
-      throw serviceError(
-        "ORDER_ALREADY_RATED",
-        "This order has already been rated by another account.",
-        409
-      );
+
+      // 2. The order must exist and belong to the caller. Absent and foreign
+      // answer the SAME 403 so the endpoint is not an order-existence oracle.
+      const orderSnap = await tx.get(orderRef);
+      const order = (orderSnap.exists ? orderSnap.data() || {} : {}) as Record<string, any>;
+      if (!orderSnap.exists || (order.customerId !== uid && order.userId !== uid)) {
+        throw serviceError(
+          "ORDER_NOT_OWNED",
+          "This order does not belong to the signed-in account.",
+          403
+        );
+      }
+
+      const statusCode = readStatusCode(order);
+      if (!RATEABLE_STATUS_CODES.has(statusCode)) {
+        throw serviceError(
+          "ORDER_NOT_RATEABLE",
+          "Only delivered or completed orders can be rated.",
+          409
+        );
+      }
+
+      // 3. Branch/store are stamped from the ORDER, never from the body: a
+      // client-supplied branch could park the rating against the wrong outlet.
+      // The explicit branchId is the same client-claim the staff paths read;
+      // otherwise the authoritative stores/{id}.partnerBranchId mapping resolves.
+      const explicitBranchId =
+        typeof order.branchId === "string" && order.branchId.trim()
+          ? order.branchId.trim()
+          : null;
+      const branchId = explicitBranchId ?? (await resolveOrderBranchId(order, tx));
+
+      const payload: Record<string, any> = {
+        orderId,
+        uid,
+        stars,
+        tags,
+        // The doc id already pins the rating to the order; the field is kept so a
+        // collection query/export is self-describing.
+        branchId,
+        storeId: readStoreId(order),
+        createdAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      };
+      // Firestore rejects an explicit `undefined`; omit the field entirely when
+      // there is no comment rather than store an empty string.
+      if (comment) payload.comment = comment;
+
+      tx.set(ratingRef, payload);
+      return { created: true };
+    }, { maxAttempts: TRANSACTION_MAX_ATTEMPTS });
+  } catch (err) {
+    if (!isTransactionContentionError(err)) throw err;
+
+    // The last attempt may have COMMITTED before the SDK reported exhaustion
+    // (a write can land and the acknowledgement still be lost to contention).
+    // A rating now stored for THIS uid means the write happened: answer it as
+    // the same idempotent 200 a replay gets instead of a false 500. Anything
+    // else — nothing stored, or someone else's rating — surfaces unchanged.
+    let stored: Record<string, any> | null = null;
+    try {
+      const snap = await ratingRef.get();
+      if (snap.exists) {
+        const data = (snap.data() || {}) as Record<string, any>;
+        if (data.uid === uid) stored = data;
+      }
+    } catch {
+      // The recovery read failed too; the original contention error is the
+      // truthful answer.
+      stored = null;
     }
-
-    // 2. The order must exist, belong to the caller, and be a fulfilled,
-    // terminal order. All of it is decided on the transactional snapshot.
-    const orderSnap = await tx.get(orderRef);
-    if (!orderSnap.exists) {
-      throw serviceError("ORDER_NOT_FOUND", `Order ${orderId} not found`, 404);
-    }
-    const order = (orderSnap.data() || {}) as Record<string, any>;
-
-    // Ownership is checked BEFORE the status, so a probe cannot learn another
-    // account's order state (403 covers both "not yours" and "no such order
-    // in your account").
-    if (order.customerId !== uid && order.userId !== uid) {
-      throw serviceError(
-        "ORDER_NOT_OWNED",
-        "This order does not belong to the signed-in account.",
-        403
-      );
-    }
-
-    const statusCode = readStatusCode(order);
-    if (!RATEABLE_STATUS_CODES.has(statusCode)) {
-      throw serviceError(
-        "ORDER_NOT_RATEABLE",
-        "Only delivered or completed orders can be rated.",
-        409
-      );
-    }
-
-    // 3. Branch/store are stamped from the ORDER, never from the body: a
-    // client-supplied branch could park the rating against the wrong outlet.
-    // The explicit branchId is the same client-claim the staff paths read;
-    // otherwise the authoritative stores/{id}.partnerBranchId mapping resolves.
-    const explicitBranchId =
-      typeof order.branchId === "string" && order.branchId.trim()
-        ? order.branchId.trim()
-        : null;
-    const branchId = explicitBranchId ?? (await resolveOrderBranchId(order, tx));
-
-    const payload: Record<string, any> = {
-      orderId,
-      uid,
-      stars,
-      tags,
-      // The doc id already pins the rating to the order; the field is kept so a
-      // collection query/export is self-describing.
-      branchId,
-      storeId: readStoreId(order),
-      createdAt: FieldValue.serverTimestamp(),
-      updatedAt: FieldValue.serverTimestamp(),
-    };
-    // Firestore rejects an explicit `undefined`; omit the field entirely when
-    // there is no comment rather than store an empty string.
-    if (comment) payload.comment = comment;
-
-    tx.set(ratingRef, payload);
-    return { created: true };
-  });
+    if (!stored) throw err;
+    return { rating: toRating(stored), created: false };
+  }
 
   if (!result.created) return result;
 
