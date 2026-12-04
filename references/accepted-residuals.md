@@ -231,15 +231,23 @@ deferred, and the owner / next step. Nothing here is a secret; no tokens.
   TTL on the audit/snapshot/quotes collections, an off-site export bucket,
   and a console-verified budget.
 
-## 19. Ratings hardening — vocabulary duplication and no reader (Open 2026-12-04)
+## 19. Ratings hardening — vocabulary duplication and store visibility (Partly addressed 2026-12-05)
 
-- **Status:** Open 2026-12-04.
-- **Impact:** Status-vocabulary duplication across three modules and the
-  absence of any reader for `order_ratings` remain open.
-- **Verified:** The transaction boundary, ownership, guest, and idempotency
-  contracts are verified.
-- **Next step / owner:** Backend / product — deduplicate the status
-  vocabulary and add a ratings reader.
+- **Status:** The read path is shipped; the status-vocabulary refactor remains
+  open.
+- **What shipped:** `GET /admin/ratings` returns a branch-scoped, PII-free
+  summary (count, average, 1–5 distribution, top tags, recent comments) from the
+  server-only `order_ratings` collection, with the same branch ownership rule as
+  settlements. The partner admin has a matching report page (branch selector,
+  distribution bars, tags, recent list, accessible states). New composite index:
+  `order_ratings (branchId ASC, createdAt DESC)`.
+- **Residual:** The terminal-status vocabulary is still duplicated across
+  `orderRating.ts`, `customerCancel.ts` and `captureFulfillment.ts`; a new
+  fulfilled code must be added in three places or ratings/cancels start refusing
+  valid orders. The summary covers the newest `limit` ratings (default 50, max
+  200), not a lifetime total, and the UI says so.
+- **Next step / owner:** Backend — hoist one canonical completed-status set and
+  pin it with a cross-module test.
 
 ## 20. Admin dashboard store scoping relies on `store.id` (Addressed 2026-12-05)
 
