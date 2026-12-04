@@ -1077,6 +1077,8 @@ app.post("/payments/createPaymentOrder", optionalAuth, validateBody(createPaymen
       extra: { ...(err?.code ? { code: err.code } : {}) },
       // Gateway order creation is an upstream provider call: a provider-origin
       // failure keeps the route's documented retryable 503, with OUR text.
+      // The customer must retry with the SAME idempotencyKey — a fresh key would
+      // mint a second gateway order. The client is deliberately unchanged.
       providerFailure: {
         status: 503,
         message:
