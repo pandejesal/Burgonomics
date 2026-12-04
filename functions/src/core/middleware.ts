@@ -174,6 +174,24 @@ export interface StaffCaller {
   email?: string | null | undefined;
 }
 
+/**
+ * The six operator roles the Firestore rules' `staffRoles()` covers
+ * (brand_owner, developer, support, regional_manager, branch_owner,
+ * branch_staff). Every one of them is STAFF — `requireRole` admits brand roles
+ * regardless of the list, so this is the scoped-staff allowlist.
+ *
+ * `branchIds` scope is NOT implied by membership here: `assertBranchAccess`
+ * enforces it, with brand admins as the only global pass.
+ */
+export const STAFF_ROLES: readonly string[] = Object.freeze([
+  "brand_owner",
+  "developer",
+  "support",
+  "regional_manager",
+  "branch_owner",
+  "branch_staff",
+]);
+
 export function isBrandAdminClaim(caller: StaffCaller | undefined): boolean {
   return (
     !!caller &&
