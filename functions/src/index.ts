@@ -2024,7 +2024,7 @@ app.post(
       res.status(200).json({ ok: true, rating: result.rating });
     } catch (err: any) {
       // Documented refusals keep their status and machine-readable code; an
-      // unknown failure is a 500 with no internal detail in the body.
+      // unknown failure is an opaque 500 with no internal detail in the body.
       const status =
         err.statusCode === 400 ||
         err.statusCode === 401 ||
@@ -2033,9 +2033,11 @@ app.post(
         err.statusCode === 409
           ? err.statusCode
           : 500;
-      res.status(status).json({
-        error: err.message || "Failed to record the rating",
-        ...(err.code ? { code: err.code } : {}),
+      respondRouteError(res, err, status, {
+        scope: "orders/rate",
+        message: "Failed to record the rating",
+        code: "RATING_FAILED",
+        extra: { ...(err?.code ? { code: err.code } : {}) },
       });
     }
   }
