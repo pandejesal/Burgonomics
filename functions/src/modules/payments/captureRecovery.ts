@@ -626,7 +626,23 @@ async function retryStuckDecisionAlert(args: {
   nowMs: number;
 }): Promise<"delivered" | "pending" | "skipped"> {
   const caseRef = gateCaseRef(args.paymentId);
-  const snap = await caseRef.get().catch(() => null);
+  // An UNREADABLE case is not "no undelivered case". Returning "skipped" on a
+  // datastore fault reported a healthy tick while the stuck-decision page was
+  // never retried; the alert stays PENDING until a real read says otherwise.
+  let snap: any = null;
+  try {
+    snap = await caseRef.get();
+  } catch (err: any) {
+    await reportGuardReadFault({
+      orderId: args.orderId,
+      paymentId: args.paymentId,
+      subject: "the stuck-decision alert case",
+      snapshotId: `err_capture_stuck_alert_unreadable_${args.paymentId}`,
+      fault: guardReadFaultOf(err),
+      err,
+    });
+    return "pending";
+  }
   if (!snap || !snap.exists) return "skipped";
   const caseData = (snap.data() || {}) as any;
   if (caseData.status !== "needs_review") return "skipped";
@@ -775,7 +791,23 @@ async function deliverRecoveredConfirmedAlert(args: {
   nowMs: number;
 }): Promise<"delivered" | "pending" | "skipped"> {
   const caseRef = gateCaseRef(args.paymentId);
-  const snap = await caseRef.get().catch(() => null);
+  // Same rule as the stuck-decision retry: a fault is PENDING delivery, never
+  // "nothing to send" — this is the message that stops staff refunding a
+  // fulfilled order.
+  let snap: any = null;
+  try {
+    snap = await caseRef.get();
+  } catch (err: any) {
+    await reportGuardReadFault({
+      orderId: args.orderId,
+      paymentId: args.paymentId,
+      subject: "the recovered-follow-up alert case",
+      snapshotId: `err_capture_followup_alert_unreadable_${args.paymentId}`,
+      fault: guardReadFaultOf(err),
+      err,
+    });
+    return "pending";
+  }
   if (!snap || !snap.exists) return "skipped";
   const caseData = (snap.data() || {}) as any;
   if (caseData.status !== "needs_review") return "skipped";
@@ -960,6 +992,105 @@ function gateCaseDocId(paymentId: string): string {
 
 function gateCaseRef(paymentId: string): any {
   return db.collection("unmatched_payments").doc(gateCaseDocId(paymentId));
+}
+
+/**
+ * Firestore statuses a GUARD read can fail with. A failed read is NEVER evidence
+ * that the document is absent — on this path the difference between "no case
+ * exists" and "the case could not be read" is the difference between confirming
+ * an order that staff already refunded and standing it down.
+ *
+ * PERMANENT — INVALID_ARGUMENT (3), PERMISSION_DENIED (7), FAILED_PRECONDITION
+ * (9), UNAUTHENTICATED (16): no number of retries fixes a rules/index/credential
+ * fault, so the case is raised at HIGH and a human must change the deployment.
+ * TRANSIENT — DEADLINE_EXCEEDED (4), ABORTED (10), INTERNAL (13), UNAVAILABLE
+ * (14) — and anything unrecognised: retry next tick and keep it visible at
+ * MEDIUM rather than paging on one blip.
+ */
+const PERMANENT_GUARD_READ_CODES: ReadonlySet<number> = new Set([3, 7, 9, 16]);
+const TRANSIENT_GUARD_READ_CODES: ReadonlySet<number> = new Set([4, 10, 13, 14]);
+
+/** String aliases for the same statuses when a wrapped transport drops the number. */
+const GUARD_READ_CODE_ALIASES: ReadonlyMap<string, number> = new Map([
+  ["invalid-argument", 3],
+  ["deadline-exceeded", 4],
+  ["permission-denied", 7],
+  ["failed-precondition", 9],
+  ["aborted", 10],
+  ["internal", 13],
+  ["unavailable", 14],
+  ["unauthenticated", 16],
+]);
+
+type GuardReadFaultKind = "permanent" | "transient" | "unknown";
+
+interface GuardReadFault {
+  /** The numeric gRPC status when one is known, else the raw value. */
+  code: number | string | null;
+  kind: GuardReadFaultKind;
+}
+
+function guardReadFaultOf(err: any): GuardReadFault {
+  const raw = err?.code;
+  const numeric = Number(raw);
+  if (raw !== null && raw !== undefined && raw !== "" && Number.isFinite(numeric)) {
+    if (PERMANENT_GUARD_READ_CODES.has(numeric)) return { code: numeric, kind: "permanent" };
+    if (TRANSIENT_GUARD_READ_CODES.has(numeric)) return { code: numeric, kind: "transient" };
+    return { code: numeric, kind: "unknown" };
+  }
+  const alias =
+    typeof raw === "string"
+      ? GUARD_READ_CODE_ALIASES.get(raw.trim().toLowerCase().replace(/_/g, "-"))
+      : undefined;
+  if (alias !== undefined) {
+    return {
+      code: alias,
+      kind: PERMANENT_GUARD_READ_CODES.has(alias) ? "permanent" : "transient",
+    };
+  }
+  return { code: typeof raw === "string" ? raw : null, kind: "unknown" };
+}
+
+/**
+ * A guard read FAILED. Logs the real code and raises ONE deterministic snapshot
+ * per artefact so the fault cannot hide behind a healthy-looking tick.
+ *
+ * It never writes money state: every caller still fails CLOSED on its own (no
+ * confirmation, no budget decision) — this only makes the fault visible.
+ */
+async function reportGuardReadFault(args: {
+  orderId: string;
+  paymentId?: string;
+  subject: string;
+  snapshotId: string;
+  fault: GuardReadFault;
+  err?: any;
+}): Promise<void> {
+  console.error(
+    `[Capture Recovery] could not read ${args.subject} for order ${args.orderId} ` +
+      `(code ${args.fault.code ?? "unknown"}, ${args.fault.kind}) — failing CLOSED:`,
+    args.err?.message || args.err
+  );
+  await captureErrorSnapshot(
+    {
+      source: "payments",
+      severity: args.fault.kind === "permanent" ? "high" : "medium",
+      message:
+        `Capture recovery could not READ ${args.subject} for order ${args.orderId} ` +
+        `(Firestore code ${args.fault.code ?? "unknown"}, ${args.fault.kind}) — no ` +
+        `confirmation and no refund decision was taken from an unreadable guard this ` +
+        `tick (fail closed)`,
+      orderId: args.orderId,
+      razorpayPaymentId: args.paymentId,
+      errorStack: args.err?.stack,
+      context: {
+        errorCode: args.fault.code,
+        errorClass: args.fault.kind,
+        unreadable: args.subject,
+      },
+    },
+    { snapshotId: args.snapshotId }
+  ).catch(() => undefined);
 }
 
 /** Alert body for an exhausted refund. Names the ORDER, never the case doc. */
@@ -1601,7 +1732,25 @@ export async function recoverStuckCaptureFulfilments(
             stats.skipped += 1;
             continue;
           }
-          const after = await orderRef.get().catch(() => null);
+          // The budget decides whether a human is paged, so it must never be
+          // computed from a FAILED read: a null here fell back to the SCANNED
+          // attempt count, undercounted an exhausted row as `retried`, and no
+          // case or alert was ever raised. Leave the row owed and skip it.
+          let after: any = null;
+          try {
+            after = await orderRef.get();
+          } catch (err: any) {
+            await reportGuardReadFault({
+              orderId,
+              paymentId,
+              subject: "the order after a failed refund attempt",
+              snapshotId: `err_capture_refund_reread_${orderId}`,
+              fault: guardReadFaultOf(err),
+              err,
+            });
+            stats.failed += 1;
+            continue;
+          }
           const recorded = after?.exists ? gateOf(after.data() as any) : null;
           const used = Math.max(recorded?.attempts ?? 0, gate.attempts);
           if (used >= CAPTURE_GATE_MAX_ATTEMPTS) {
@@ -1745,7 +1894,26 @@ export async function recoverStuckCaptureFulfilments(
         // case exists): staff can refund in the Razorpay dashboard at any
         // moment, and confirming afterwards would cook food that has already
         // been returned. A healthy row never pays for this extra read.
-        const escalatedCase = await gateCaseRef(paymentId).get().catch(() => null);
+        // A case that cannot be READ is not an absent case. Coercing this fault
+        // to null skipped BOTH the settled-case stand-down and the gateway probe
+        // below, then fell through to `completeRecoveredCapture` — i.e. food
+        // cooked after staff had already refunded it. Fail CLOSED: no confirm, no
+        // probe, one deterministic high-severity snapshot carrying the code.
+        let escalatedCase: any = null;
+        try {
+          escalatedCase = await gateCaseRef(paymentId).get();
+        } catch (err: any) {
+          await reportGuardReadFault({
+            orderId,
+            paymentId,
+            subject: "the capture ops case",
+            snapshotId: `err_capture_guard_unreadable_${orderId}`,
+            fault: guardReadFaultOf(err),
+            err,
+          });
+          stats.failed += 1;
+          continue;
+        }
         const caseData = escalatedCase?.exists
           ? ((escalatedCase.data() || {}) as any)
           : null;

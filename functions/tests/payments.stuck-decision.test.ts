@@ -19,12 +19,13 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
  *  - NO refund POST and NO gate-state change ever happens from this lane;
  *  - a healthy order that confirms immediately never gets a case.
  */
-const { mockDb, docs, writeLog, control, snapshots } = vi.hoisted(() => {
+const { mockDb, docs, writeLog, control, snapshots, readCalls } = vi.hoisted(() => {
   process.env.OTP_HMAC_SECRET = "test_otp_stall";
 
   const docs = new Map<string, any>();
   const writeLog: Array<{ path: string; data: any; merge?: boolean }> = [];
   const snapshots: any[] = [];
+  const readCalls = new Map<string, number>();
   const control: any = {
     refundPosts: [] as any[],
     /** Force `completeRecoveredCapture` to fail for these order ids. */
@@ -35,6 +36,14 @@ const { mockDb, docs, writeLog, control, snapshots } = vi.hoisted(() => {
     confirmThrowsFor: new Set<string>(),
     /** One failed transactional read for this order (the guard throws). */
     failNextTxReadFor: null as string | null,
+    /**
+     * Direct (non-transactional) reads that must REJECT — the datastore fault a
+     * `.catch(() => null)` used to swallow into "the document is absent".
+     * `fromCall` is the 1-based read number on that path from which the fault
+     * applies, so a test can fault the guard read while an earlier read of the
+     * same path (e.g. the alert retry) still succeeds.
+     */
+    readFaultFor: new Map<string, { code: number; fromCall?: number }>(),
   };
 
   const clone = (v: any) => JSON.parse(JSON.stringify(v));
@@ -58,11 +67,21 @@ const { mockDb, docs, writeLog, control, snapshots } = vi.hoisted(() => {
     return {
       id,
       path,
-      get: async () => ({
-        exists: docs.has(path),
-        data: () => (docs.has(path) ? clone(docs.get(path)) : undefined),
-        ref: docRef(col, id),
-      }),
+      get: async () => {
+        const reads = (readCalls.get(path) || 0) + 1;
+        readCalls.set(path, reads);
+        const fault = control.readFaultFor.get(path);
+        if (fault && reads >= (fault.fromCall ?? 1)) {
+          const err: any = new Error(`READ_FAILED code ${fault.code}: ${path}`);
+          err.code = fault.code;
+          throw err;
+        }
+        return {
+          exists: docs.has(path),
+          data: () => (docs.has(path) ? clone(docs.get(path)) : undefined),
+          ref: docRef(col, id),
+        };
+      },
       set: async (data: any, opts?: any) => applyWrite(path, data, !!opts?.merge),
       create: async (data: any) => {
         if (docs.has(path)) {
@@ -156,7 +175,7 @@ const { mockDb, docs, writeLog, control, snapshots } = vi.hoisted(() => {
 
   const mockDb: any = { collection: collectionMock, runTransaction };
 
-  return { mockDb, docs, writeLog, control, snapshots };
+  return { mockDb, docs, writeLog, control, snapshots, readCalls };
 });
 
 vi.mock("../src/core/firebase", () => ({ db: mockDb }));
@@ -243,8 +262,10 @@ vi.mock("../src/core/errors", async (io) => {
   const actual = await io<any>();
   return {
     ...actual,
-    captureErrorSnapshot: vi.fn(async (snapshot: any) => {
-      snapshots.push(snapshot);
+    captureErrorSnapshot: vi.fn(async (snapshot: any, opts?: any) => {
+      // Keep the deterministic id: it is the only way a test can tell WHICH
+      // fail-closed snapshot a guard read produced.
+      snapshots.push({ ...snapshot, __snapshotId: opts?.snapshotId ?? null });
       return "snap_1";
     }),
   };
@@ -254,6 +275,7 @@ import { captureErrorSnapshot } from "../src/core/errors";
 import {
   __setPaymentsFetchForTests,
   __setRefundPostForTests,
+  completeRecoveredCapture,
 } from "../src/modules/payments/razorpay.service";
 import {
   recoverStuckCaptureFulfilments,
@@ -353,6 +375,9 @@ beforeEach(() => {
   control.confirmSucceedsOnce = new Set<string>();
   control.confirmThrowsFor = new Set<string>();
   control.failNextTxReadFor = null;
+  control.readFaultFor = new Map<string, { code: number; fromCall?: number }>();
+  readCalls.clear();
+  vi.mocked(completeRecoveredCapture).mockClear();
   vi.useFakeTimers();
   vi.setSystemTime(new Date("2026-11-03T09:00:00Z"));
   config.mock.paymentGateway = false;
@@ -962,5 +987,241 @@ describe("a row that THROWS on every sweep escalates through the same outbox", (
     } finally {
       alerts.restore();
     }
+  });
+});
+
+// ===========================================================================
+// A FAILED GUARD READ IS NOT AN ABSENT DOCUMENT.
+//
+// Three money-path reads used `.catch(() => null)`, which turned ANY datastore
+// fault — including a permanent PERMISSION_DENIED / FAILED_PRECONDITION — into
+// "the document does not exist":
+//  - the fed-and-refunded guard read the missing case as permission to CONFIRM,
+//    so food was cooked after staff had refunded the order;
+//  - the undelivered-alert retry read the missing case as "nothing to retry",
+//    so a stuck paid customer was never paged again and the tick looked healthy;
+//  - the refund-attempt re-read lost the attempt count, so an exhausted row was
+//    counted as a healthy `retried`.
+//
+// Contract pinned here: a read fault fails CLOSED (no confirmation, no budget
+// decision), is logged with its Firestore code, raises one deterministic
+// snapshot carrying that code, and is NOT reported as a healthy skip/retry. A
+// genuinely ABSENT document keeps every existing behaviour.
+// ===========================================================================
+describe("a FAILED guard read never becomes an absent document", () => {
+  const guardCasePath = (paymentId: string) => `unmatched_payments/ump_gate_${paymentId}`;
+
+  /** Direct reads of `path` reject from read number `fromCall` (1-based) on. */
+  function failReadsAt(path: string, code: number, fromCall = 1) {
+    control.readFaultFor.set(path, { code, fromCall });
+  }
+
+  function snapshotById(id: string) {
+    return snapshots.find((s) => s.__snapshotId === id);
+  }
+
+  it.each([9, 7])(
+    "an unreadable refunded_externally case (code %i) BLOCKS confirmation instead of cooking refunded food",
+    async (code) => {
+      seedOrder("ord_guardread", "fulfillable");
+      // Staff already refunded this payment in the dashboard: the case must stand
+      // the row down. Coercing the read fault to null skipped BOTH this stand-down
+      // and the gateway probe, then fell through to confirm.
+      docs.set(guardCasePath("pay_ord_guardread"), {
+        orderId: "ord_guardread",
+        razorpayPaymentId: "pay_ord_guardread",
+        status: "refunded_externally",
+        staffAction: "refund_already_issued_do_not_confirm",
+        alertDelivery: { state: "delivered", attempts: 1, deliveredAtMs: 1 },
+      });
+      // Read 1 is the alert retry (nothing to retry); read 2 is the guard read.
+      failReadsAt(guardCasePath("pay_ord_guardread"), code, 2);
+
+      const stats = await recoverStuckCaptureFulfilments();
+
+      expect(completeRecoveredCapture).not.toHaveBeenCalled();
+      expect(stats.confirmed).toBe(0);
+      expect(stats.retried).toBe(0);
+      // Not a healthy skip either: the tick could not evaluate the guard.
+      expect(stats.failed).toBe(1);
+      expect(orderOf("ord_guardread").status.code).not.toBe("CONFIRMED");
+      expect(orderOf("ord_guardread").captureFulfillmentState).toBe("fulfillable");
+      // An unreadable case is never rewritten from a guess.
+      expect(caseOf("pay_ord_guardread").status).toBe("refunded_externally");
+
+      const snap = snapshotById("err_capture_guard_unreadable_ord_guardread");
+      expect(snap).toBeTruthy();
+      expect(snap.context?.errorCode).toBe(code);
+      expect(String(snap.message)).toContain(String(code));
+      // 9 (FAILED_PRECONDITION) and 7 (PERMISSION_DENIED) are permanent faults.
+      expect(snap.severity).toBe("high");
+    }
+  );
+
+  it("a TRANSIENT unreadable case (code 14) also fails closed, at medium severity", async () => {
+    seedOrder("ord_guardtransient", "fulfillable");
+    docs.set(guardCasePath("pay_ord_guardtransient"), {
+      orderId: "ord_guardtransient",
+      razorpayPaymentId: "pay_ord_guardtransient",
+      status: "refunded_externally",
+      alertDelivery: { state: "delivered", attempts: 1, deliveredAtMs: 1 },
+    });
+    failReadsAt(guardCasePath("pay_ord_guardtransient"), 14, 2);
+
+    const stats = await recoverStuckCaptureFulfilments();
+
+    expect(completeRecoveredCapture).not.toHaveBeenCalled();
+    expect(stats.confirmed).toBe(0);
+    const snap = snapshotById("err_capture_guard_unreadable_ord_guardtransient");
+    expect(snap).toBeTruthy();
+    expect(snap.context?.errorCode).toBe(14);
+    expect(snap.severity).toBe("medium");
+  });
+
+  it.each([9, 7])(
+    "an unreadable undelivered alert case (code %i) is PENDING, not skipped",
+    async (code) => {
+      seedOrder("ord_alertread", "fulfillable");
+      docs.set(guardCasePath("pay_ord_alertread"), {
+        orderId: "ord_alertread",
+        razorpayPaymentId: "pay_ord_alertread",
+        status: "needs_review",
+        reason: "capture_decision_stuck",
+        staffAction: "confirm_or_refund_manually",
+        alertDelivery: {
+          state: "pending",
+          attempts: 1,
+          nextAttemptAtMs: 0,
+          leaseUntilMs: 0,
+          lastError: "slack_transport",
+        },
+      });
+      // Read 1 IS the alert-retry read this test is about.
+      failReadsAt(guardCasePath("pay_ord_alertread"), code, 1);
+
+      const stats = await recoverStuckCaptureFulfilments();
+
+      // The failed retry stays visibly undelivered instead of reporting health.
+      expect(stats.escalationPending).toBe(1);
+      expect(stats.retried).toBe(0);
+      // And the unreadable case is not permission to confirm.
+      expect(completeRecoveredCapture).not.toHaveBeenCalled();
+      expect(stats.confirmed).toBe(0);
+
+      const snap = snapshotById("err_capture_stuck_alert_unreadable_pay_ord_alertread");
+      expect(snap).toBeTruthy();
+      expect(snap.context?.errorCode).toBe(code);
+      expect(String(snap.message)).toContain(String(code));
+      // The alert is still owed: the case is untouched and still undelivered.
+      expect(caseOf("pay_ord_alertread").alertDelivery.state).toBe("pending");
+    }
+  );
+
+  it.each([9, 7])(
+    "an unreadable pending follow-up case (code %i) stays escalationPending",
+    async (code) => {
+      // A confirmed order leaves every lane, so this case is reached ONLY by the
+      // pending-follow-up scan. A fault here used to look like "no pending case".
+      docs.set("unmatched_payments/ump_gate_pay_followupread", {
+        orderId: "ord_followupread",
+        razorpayPaymentId: "pay_followupread",
+        status: "needs_review",
+        reason: "capture_decision_stuck",
+        alertDelivery: {
+          state: "pending",
+          alertKind: "recovered_confirmed",
+          attempts: 1,
+          nextAttemptAtMs: 0,
+        },
+      });
+      failReadsAt("unmatched_payments/ump_gate_pay_followupread", code, 1);
+
+      const stats = await recoverStuckCaptureFulfilments();
+
+      expect(stats.escalationPending).toBe(1);
+      expect(completeRecoveredCapture).not.toHaveBeenCalled();
+      expect(caseOf("pay_followupread").alertDelivery.state).toBe("pending");
+
+      const snap = snapshotById("err_capture_followup_alert_unreadable_pay_followupread");
+      expect(snap).toBeTruthy();
+      expect(snap.context?.errorCode).toBe(code);
+      expect(String(snap.message)).toContain(String(code));
+    }
+  );
+
+  it.each([9, 7])(
+    "an unreadable re-read after a failed refund (code %i) is never counted as a healthy retry",
+    async (code) => {
+      // Scanned snapshot says 4 attempts; the guard claims attempt 5 before its
+      // POST fails. Losing the re-read used to fall back to 4 and report
+      // `retried`, so an exhausted refund was never escalated.
+      seedOrder("ord_reread", "refund_failed", {
+        captureFulfillment: {
+          state: "refund_failed",
+          paymentId: "pay_ord_reread",
+          atMs: Date.now() - CAPTURE_RECOVERY_AFTER_MS - 60_000,
+          attempts: 4,
+          detail: "p1",
+        },
+        captureFulfillmentState: "refund_failed",
+      });
+      __setRefundPostForTests(async () => {
+        throw new Error("REFUND_POST_FAILED");
+      });
+      // Read 1 is the refund routine's own order read; read 2 is recovery's
+      // post-failure re-read — the one that used to lose the attempt count.
+      failReadsAt("orders/ord_reread", code, 2);
+
+      const stats = await recoverStuckCaptureFulfilments();
+
+      expect(stats.retried).toBe(0);
+      expect(stats.failed).toBe(1);
+      // No budget decision (and no escalation) was taken from an unreadable doc.
+      expect(caseOf("pay_ord_reread")).toBeUndefined();
+      // The owed row is left owed for the next tick, with the guard's own count.
+      expect(orderOf("ord_reread").captureFulfillment.state).toBe("refund_failed");
+      expect(orderOf("ord_reread").captureFulfillment.attempts).toBe(5);
+
+      const snap = snapshotById("err_capture_refund_reread_ord_reread");
+      expect(snap).toBeTruthy();
+      expect(snap.context?.errorCode).toBe(code);
+      expect(String(snap.message)).toContain(String(code));
+    }
+  );
+
+  // ── POSITIVE CONTROLS: an ABSENT doc and a READABLE doc keep old behaviour ──
+  it("an ABSENT alert case is still an ordinary skip: the order confirms", async () => {
+    seedOrder("ord_nocase", "fulfillable");
+    control.confirmSucceedsOnce.add("ord_nocase");
+
+    const stats = await recoverStuckCaptureFulfilments();
+
+    expect(completeRecoveredCapture).toHaveBeenCalledTimes(1);
+    expect(stats.confirmed).toBe(1);
+    expect(stats.failed).toBe(0);
+    expect(stats.escalationPending).toBe(0);
+    expect(orderOf("ord_nocase").paymentStatus).toBe("completed");
+    expect(snapshotById("err_capture_guard_unreadable_ord_nocase")).toBeUndefined();
+    expect(snapshotById("err_capture_stuck_alert_unreadable_pay_ord_nocase")).toBeUndefined();
+  });
+
+  it("a READABLE refunded_externally case still stands the row down, with no fault snapshot", async () => {
+    seedOrder("ord_readcase", "fulfillable");
+    docs.set(guardCasePath("pay_ord_readcase"), {
+      orderId: "ord_readcase",
+      razorpayPaymentId: "pay_ord_readcase",
+      status: "refunded_externally",
+      staffAction: "refund_already_issued_do_not_confirm",
+      alertDelivery: { state: "delivered", attempts: 1, deliveredAtMs: 1 },
+    });
+
+    const stats = await recoverStuckCaptureFulfilments();
+
+    expect(completeRecoveredCapture).not.toHaveBeenCalled();
+    expect(stats.confirmed).toBe(0);
+    expect(stats.failed).toBe(0);
+    expect(stats.skipped).toBe(1);
+    expect(orderOf("ord_readcase").status.code).not.toBe("CONFIRMED");
+    expect(snapshotById("err_capture_guard_unreadable_ord_readcase")).toBeUndefined();
   });
 });
