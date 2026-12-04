@@ -390,9 +390,12 @@ describe("couponObligationWorker COUPON_REDEMPTION_READ_FAILED terminal flagging
     expect(h.docs.get("coupon_obligations/ord_rel_fail_9").status).toBe("pending");
     expect(h.docs.get("coupon_conflicts/ord_rel_fail_9")).toMatchObject({
       reason: "obligation_release_failed",
+      code: "SAVE20",
+      customerId: "cust_1",
       firestoreCode: 9,
       readErrorCode: 9,
       state: "review",
+      releaseAlertedAtMs: NOW,
     });
     expect(captureErrorSnapshot).toHaveBeenCalledTimes(1);
     expect(vi.mocked(captureErrorSnapshot).mock.calls[0][0]).toMatchObject({
@@ -494,8 +497,11 @@ describe("couponObligationWorker COUPON_REDEMPTION_READ_FAILED terminal flagging
     expect(h.docs.get("coupon_obligations/ord_rel_persist_9").status).toBe("pending");
     expect(h.docs.get("coupon_conflicts/ord_rel_persist_9")).toMatchObject({
       reason: "obligation_release_failed",
+      code: "SAVE20",
+      customerId: "cust_1",
       firestoreCode: 9,
       state: "review",
+      releaseAlertedAtMs: NOW,
     });
 
     // Fault STILL set across tick 2: no second captureErrorSnapshot call, note refreshed, row stays pending.
@@ -505,8 +511,11 @@ describe("couponObligationWorker COUPON_REDEMPTION_READ_FAILED terminal flagging
     expect(h.docs.get("coupon_obligations/ord_rel_persist_9").status).toBe("pending");
     expect(h.docs.get("coupon_conflicts/ord_rel_persist_9")).toMatchObject({
       reason: "obligation_release_failed",
+      code: "SAVE20",
+      customerId: "cust_1",
       firestoreCode: 9,
       detectedAtMs: expect.any(Number),
+      releaseAlertedAtMs: NOW,
     });
     expect(captureErrorSnapshot).toHaveBeenCalledTimes(1);
   });

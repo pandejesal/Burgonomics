@@ -43,12 +43,17 @@ vi.mock("../src/modules/customers/customerCoins", () => ({
   restoreRedeemedCoins: vi.fn(async () => ({ restored: 0, alreadyDone: true })),
 }));
 
-vi.mock("../src/modules/coupons/couponAuthority", () => ({
-  releaseCouponRedemption: vi.fn(async () => ({ released: false, code: null })),
-}));
+vi.mock("../src/modules/coupons/couponAuthority", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/modules/coupons/couponAuthority")>();
+  return {
+    ...actual,
+    couponRedemptionId: vi.fn(actual.couponRedemptionId),
+    releaseCouponRedemption: vi.fn(async () => ({ released: false, code: null })),
+  };
+});
 
 import { captureErrorSnapshot } from "../src/core/errors";
-import { releaseCouponRedemption } from "../src/modules/coupons/couponAuthority";
+import { couponRedemptionId, releaseCouponRedemption } from "../src/modules/coupons/couponAuthority";
 import { applyCancelSideEffects } from "../src/modules/orders/cancelSideEffects";
 
 describe("applyCancelSideEffects provider-cancel helper fault visibility", () => {
@@ -56,6 +61,7 @@ describe("applyCancelSideEffects provider-cancel helper fault visibility", () =>
     savedDocs.clear();
     snapshotDocs.clear();
     vi.mocked(captureErrorSnapshot).mockClear();
+    vi.mocked(couponRedemptionId).mockClear();
   });
 
   it("writes high-severity snapshot with err.code, keeps helper_fault flag, and does not throw", async () => {
@@ -125,5 +131,26 @@ describe("applyCancelSideEffects provider-cancel helper fault visibility", () =>
     for (const [, opts] of vi.mocked(captureErrorSnapshot).mock.calls) {
       expect(opts?.snapshotId).toBe(`err_coupon_release_${orderId}`);
     }
+  });
+
+  it("uses canonical couponRedemptionId(orderId) for err_coupon_release_* snapshotId when orderId contains '/'", async () => {
+    const orderId = "ord/with/slash_1";
+    const expectedId = couponRedemptionId(orderId);
+    vi.mocked(couponRedemptionId).mockClear();
+    vi.mocked(releaseCouponRedemption).mockRejectedValueOnce(new Error("coupon helper fault"));
+
+    const result = await applyCancelSideEffects({
+      orderId,
+      requestedBy: "staff_1",
+      reason: "staff_cancelled",
+    });
+
+    expect(result.couponReleased).toBe("failed");
+    expect(couponRedemptionId).toHaveBeenCalledWith(orderId);
+    expect(expectedId).toMatch(/^~/);
+    expect(expectedId).not.toContain("/");
+    const snapshotId = `err_coupon_release_${expectedId}`;
+    expect(snapshotDocs.has(`dev_error_snapshots/${snapshotId}`)).toBe(true);
+    expect(vi.mocked(captureErrorSnapshot).mock.calls[0]?.[1]).toEqual({ snapshotId });
   });
 });

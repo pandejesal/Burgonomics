@@ -370,7 +370,24 @@ export async function drainCouponObligations(limit = 50, deps: WorkerDeps = {}):
         continue;
       }
       if (isTerminalWithoutSale(order) || expired) {
-        const suppressReleaseAlert = existingConflict?.reason === "obligation_release_failed";
+        const releaseAlertKey = `release:${conflictDocId || obligation.orderId}`;
+        const suppressedByMap = isPermanentFaultAlertSuppressed(releaseAlertKey, nowMs);
+        const persistedReleaseAlertAtMs =
+          typeof existingConflict?.releaseAlertedAtMs === "number" &&
+          Number.isFinite(existingConflict.releaseAlertedAtMs)
+            ? existingConflict.releaseAlertedAtMs
+            : null;
+        const suppressedByPersisted =
+          persistedReleaseAlertAtMs !== null &&
+          nowMs >= persistedReleaseAlertAtMs &&
+          nowMs - persistedReleaseAlertAtMs < PERMANENT_FAULT_ALERT_SUPPRESSION_TTL_MS;
+        if (!suppressedByMap && suppressedByPersisted && persistedReleaseAlertAtMs !== null) {
+          // Seed the bounded in-process map from durable state so a subsequent
+          // coupon_conflicts read failure in the same outage still suppresses
+          // until the original TTL window elapses.
+          recordPermanentFaultAlert(releaseAlertKey, persistedReleaseAlertAtMs);
+        }
+        const suppressReleaseAlert = suppressedByMap || suppressedByPersisted;
         const release = await releaseCouponRedemption(
           {
             orderId: obligation.orderId,
@@ -378,19 +395,38 @@ export async function drainCouponObligations(limit = 50, deps: WorkerDeps = {}):
           },
           suppressReleaseAlert ? { suppressAlert: true } : undefined
         );
-        if (release.released) result.released++;
-        else if (release.failed) {
+        if (release.released) {
+          permanentFaultAlertAtMs.delete(releaseAlertKey);
+          result.released++;
+        } else if (release.failed) {
+          if (!suppressReleaseAlert) {
+            recordPermanentFaultAlert(releaseAlertKey, nowMs);
+          }
+          const alertTimestampToPersist = !suppressReleaseAlert
+            ? nowMs
+            : persistedReleaseAlertAtMs === null
+              ? permanentFaultAlertAtMs.get(releaseAlertKey)
+              : undefined;
           await note(
             "obligation_release_failed",
             {
+              code: obligation.code ?? existingConflict?.code ?? null,
+              customerId: obligation.customerId ?? existingConflict?.customerId ?? null,
               firestoreCode: release.firestoreCode ?? release.code ?? null,
               readErrorCode: release.firestoreCode ?? release.code ?? null,
+              ...(alertTimestampToPersist !== undefined
+                ? { releaseAlertedAtMs: alertTimestampToPersist }
+                : {}),
             },
             true
           );
           result.left++;
-        } else if (release.reason === "gateway_still_bound") result.left++;
-        else result.flagged++;
+        } else if (release.reason === "gateway_still_bound") {
+          result.left++;
+        } else {
+          permanentFaultAlertAtMs.delete(releaseAlertKey);
+          result.flagged++;
+        }
         continue;
       }
       result.left += 1;

@@ -537,6 +537,36 @@ const webhookLimiter = rateLimit({
 const ROUTE_RATE_LIMIT_MAX = 20;
 
 /**
+ * Coarse per-IP ceiling in front of the uid-keyed OTP limiters (100/15 min).
+ *
+ * Two-tier rationale on `/orders/verifyDeliveryOtp`:
+ * - Tier 1 (`otpIpLimiter`, in-memory, 100/15 min keyed `otp:ip:<ip>`): caps
+ *   cross-account request volume from one source IP BEFORE the uid-keyed OTP
+ *   limiters, `globalOtpGate` (`rate_limits` Firestore writes), and
+ *   `requireRole` (`admins/{uid}` / `users/{uid}` reads). Without this tier,
+ *   an attacker rotating accounts gets 20 fresh attempts per account and
+ *   causes unbounded `users/{uid}` read amplification. 100/15 min leaves ample
+ *   headroom for legitimate multi-staff branch NATs.
+ * - Tier 2 (`otpAttemptLimiter` + `globalOtpGate`, 20/15 min keyed
+ *   `otp:uid:<uid>`): enforces the strict per-account OTP attempt cap across
+ *   instances so one non-staff account behind a shared NAT cannot starve staff
+ *   at the same IP, and one account cannot bypass its 20-attempt cap across IPs.
+ */
+const OTP_IP_RATE_LIMIT_MAX = 100;
+const otpIpLimiter = rateLimit({
+  windowMs: RATE_LIMIT_WINDOW_MS,
+  max: OTP_IP_RATE_LIMIT_MAX,
+  message: {
+    error: "Too many delivery-code attempts from this address, please try again later",
+    code: "OTP_RATE_LIMITED",
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req: Request) => `otp:ip:${rateLimitIpKey(req)}`,
+  validate: { forwardedHeader: false },
+});
+
+/**
  * Delivery-OTP attempts: 20 per 15 minutes per caller identity (`otp:uid:<uid>`
  * when authenticated — `requireAuth` runs first — else `otp:<ip>`).
  *
@@ -2255,21 +2285,24 @@ app.post("/orders/verifyDeliveryOtp",
   // screen. Anonymous verification would let anyone burn attempts or flip an
   // order to DELIVERED with a guessed 4-digit code.
   //
-  // Middleware ordering (403 vs 429): `otpAttemptLimiter` and `globalOtpGate`
-  // sit AFTER `requireAuth` (which populates `req.user` and rejects anonymous
-  // callers with 401 before touching `rate_limits`) and BEFORE `requireRole`
-  // (which reads `admins/{uid}` / `users/{uid}`). A valid non-staff or
-  // suspended token therefore receives 403 for its first 20 attempts and 429
-  // (`OTP_RATE_LIMITED`) once the budget is exhausted, rather than spending
-  // unlimited Firestore role/activation reads returning 403. Which roles may
-  // succeed is unchanged because `requireRole` still gates the handler.
+  // Middleware ordering (403 vs 429): `otpIpLimiter` (coarse 100/15 min per-IP
+  // ceiling), `otpAttemptLimiter`, and `globalOtpGate` (strict 20/15 min
+  // per-uid cap) sit AFTER `requireAuth` (which populates `req.user` and rejects
+  // anonymous callers with 401 before touching `rate_limits`) and BEFORE
+  // `requireRole` (which reads `admins/{uid}` / `users/{uid}`). Rotating
+  // accounts from one IP is bounded at 100 requests before spending per-uid
+  // Firestore reads, while a valid non-staff or suspended token receives 403
+  // for its first 20 attempts and 429 (`OTP_RATE_LIMITED`) once exhausted.
+  // Which roles may succeed is unchanged because `requireRole` still gates the
+  // handler.
   //
-  // S2: 20 attempts / 15 min / authenticated uid (else source address), ahead
-  // of `requireRole` and body validation so a flood is refused without spending
-  // Firestore reads or reaching the OTP service, while one non-staff caller
-  // behind a shared NAT cannot burn the staff budget. The service's own
+  // S2: 100/15 min per-IP coarse guard + 20 attempts/15 min/authenticated uid
+  // ahead of `requireRole` and body validation so a flood is refused without
+  // spending Firestore reads or reaching the OTP service, while one non-staff
+  // caller behind a shared NAT cannot burn the staff budget. The service's own
   // per-order lockout is untouched and remains the authoritative guard.
   requireAuth,
+  otpIpLimiter,
   otpAttemptLimiter,
   globalOtpGate,
   requireRole(["brand_owner", "developer", "branch_owner", "branch_staff"]),

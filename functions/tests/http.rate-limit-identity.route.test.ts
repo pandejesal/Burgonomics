@@ -39,7 +39,12 @@ const h = vi.hoisted(() => {
       "rl-staff-otp": { uid: "uid_rl_staff_otp", role: "brand_owner", email: "staff_otp@burgonomics.test" },
       "rl-staff-otp-other": { uid: "uid_rl_staff_otp_other", role: "brand_owner", email: "staff_otp2@burgonomics.test" },
       "rl-staff-sameip": { uid: "uid_rl_staff_sameip", role: "brand_owner", email: "staff_sameip@burgonomics.test" },
+      "rl-staff-other-ip": { uid: "uid_rl_staff_other_ip", role: "brand_owner", email: "staff_other_ip@burgonomics.test" },
+      "rl-staff-single": { uid: "uid_rl_staff_single", role: "brand_owner", email: "staff_single@burgonomics.test" },
     };
+    if (token.startsWith("rl-rot-")) {
+      return { uid: `uid_${token}`, role: "customer" };
+    }
     const decoded = known[token];
     if (!decoded) throw new Error("invalid token");
     return decoded;
@@ -394,5 +399,50 @@ describe("route-scoped budgets (finding 2)", () => {
     });
     expect(otherUserSameIp.status).toBe(403);
     await otherUserSameIp.text();
+  });
+
+  it("caps cross-account OTP flood per IP at 100/15min BEFORE uid-keyed limiters & users/{uid} reads, while other IP and single-uid 20-cap hold", async () => {
+    const rotatingIp = "203.0.113.170";
+    h.reads.length = 0;
+
+    // 100 requests cycling through 21 distinct uids (<=5 attempts each, well below 20/uid):
+    // all 100 pass the per-IP ceiling and reach requireRole (403).
+    for (let i = 0; i < GENERAL_BUDGET; i += 1) {
+      const uidIndex = i % 21;
+      const res = await otpAttempt(rotatingIp, `ord_rot_${i}`, `rl-rot-${uidIndex}`);
+      expect(res.status).toBe(403);
+      await res.text();
+    }
+
+    const readsBefore101 = h.reads.filter(
+      (p) => p.startsWith("admins/uid_rl-rot-") || p.startsWith("users/uid_rl-rot-")
+    ).length;
+    expect(readsBefore101).toBeGreaterThan(0);
+
+    // 101st request from the SAME IP (21st uid, only its 5th attempt) is stopped at 429 BEFORE requireRole.
+    const blocked101 = await otpAttempt(rotatingIp, "ord_rot_100", "rl-rot-20");
+    expect(blocked101.status).toBe(429);
+    expect(await blocked101.json()).toMatchObject({ code: "OTP_RATE_LIMITED" });
+
+    const readsAfter101 = h.reads.filter(
+      (p) => p.startsWith("admins/uid_rl-rot-") || p.startsWith("users/uid_rl-rot-")
+    ).length;
+    expect(readsAfter101).toBe(readsBefore101);
+
+    // A DIFFERENT IP still reaches the handler/validation (400 for staff, or 403 for uid from rotating set).
+    const otherIpStaff = await otpAttempt("203.0.113.171", "ord_rot_other_ip", "rl-staff-other-ip");
+    expect(otherIpStaff.status).toBe(400);
+    await otherIpStaff.text();
+
+    // A single account from a fresh IP still caps at 20 (strict uid budget).
+    const singleAccountIp = "203.0.113.172";
+    const singleStatuses: number[] = [];
+    for (let i = 0; i < ROUTE_BUDGET + 1; i += 1) {
+      const res = await otpAttempt(singleAccountIp, `ord_single_${i}`, "rl-staff-single");
+      singleStatuses.push(res.status);
+      await res.text();
+    }
+    expect(singleStatuses.slice(0, ROUTE_BUDGET)).toEqual(Array(ROUTE_BUDGET).fill(400));
+    expect(singleStatuses[ROUTE_BUDGET]).toBe(429);
   });
 });

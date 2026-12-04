@@ -200,3 +200,130 @@ describe("MEDIUM 3: permanent coupon commit alert dispatch suppression via real 
     expect(fetchCalls).toBe(1);
   });
 });
+
+describe("HIGH+MEDIUM: release-failure alert suppression via real captureErrorSnapshot", () => {
+  const originalFetch = globalThis.fetch;
+  let fetchCalls: number;
+  let savedAlerts: any;
+  let errorSpy: ReturnType<typeof vi.spyOn>;
+  let warnSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeAll(() => {
+    globalThis.fetch = vi.fn(async () => new Response("ok", { status: 200 })) as any;
+  });
+
+  afterAll(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  beforeEach(() => {
+    h.docs.clear();
+    h.failReads.clear();
+    h.failWrites.clear();
+    fetchCalls = 0;
+    vi.mocked(globalThis.fetch).mockImplementation(async () => {
+      fetchCalls += 1;
+      return new Response("ok", { status: 200 });
+    });
+    savedAlerts = { ...config.alerts };
+    config.alerts.slackWebhookUrl = "https://hooks.slack.test/services/T00/B00/COUPON_REL";
+    config.alerts.discordWebhookUrl = "";
+    errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    config.alerts.slackWebhookUrl = savedAlerts.slackWebhookUrl;
+    config.alerts.discordWebhookUrl = savedAlerts.discordWebhookUrl;
+    errorSpy.mockRestore();
+    warnSpy.mockRestore();
+  });
+
+  it("(a,b,c) first release failure alerts once, suppresses within TTL even when coupon_conflicts read fails, and re-alerts once after TTL", async () => {
+    h.docs.set("coupon_obligations/ord_real_rel_perm_1", {
+      orderId: "ord_real_rel_perm_1",
+      code: "SAVE20",
+      customerId: "cust_1",
+      status: "pending",
+      createdAtMs: NOW - 60_000,
+    });
+    h.docs.set("orders/ord_real_rel_perm_1", {
+      paymentStatus: "cancelled",
+      status: { code: "CANCELLED" },
+    });
+    h.failReads.set(
+      "coupon_redemptions/ord_real_rel_perm_1",
+      Object.assign(new Error("FAILED_PRECONDITION"), { code: 9 })
+    );
+    h.failReads.set(
+      "coupon_conflicts/ord_real_rel_perm_1",
+      Object.assign(new Error("UNAVAILABLE"), { code: 14 })
+    );
+
+    // (c) First tick with no prior state -> dispatches ONE alert.
+    const tick1 = await drainCouponObligations(10, { nowMs: NOW });
+    expect(tick1.left).toBe(1);
+    expect(tick1.flagged).toBe(0);
+    expect(h.docs.get("coupon_obligations/ord_real_rel_perm_1").status).toBe("pending");
+    expect(fetchCalls).toBe(1);
+
+    // (a) Second tick inside 10m TTL while BOTH release and coupon_conflicts read fail -> STILL ONE alert total.
+    const tick2 = await drainCouponObligations(10, { nowMs: NOW + 60_000 });
+    expect(tick2.left).toBe(1);
+    expect(tick2.flagged).toBe(0);
+    expect(h.docs.get("coupon_obligations/ord_real_rel_perm_1").status).toBe("pending");
+    expect(fetchCalls).toBe(1);
+
+    // (b) Advance clock past 10m TTL -> dispatches ONE new alert on next tick, then suppresses again within new window.
+    const tick3 = await drainCouponObligations(10, { nowMs: NOW + 10 * 60 * 1000 + 1 });
+    expect(tick3.left).toBe(1);
+    expect(h.docs.get("coupon_obligations/ord_real_rel_perm_1").status).toBe("pending");
+    expect(fetchCalls).toBe(2);
+
+    const tick4 = await drainCouponObligations(10, { nowMs: NOW + 10 * 60 * 1000 + 30_000 });
+    expect(tick4.left).toBe(1);
+    expect(fetchCalls).toBe(2);
+  });
+
+  it("suppresses via persisted releaseAlertedAtMs within TTL even on cold in-memory map, then re-alerts and advances timestamp past TTL", async () => {
+    h.docs.set("coupon_obligations/ord_real_rel_persisted_1", {
+      orderId: "ord_real_rel_persisted_1",
+      code: "SAVE20",
+      customerId: "cust_1",
+      status: "pending",
+      createdAtMs: NOW - 120_000,
+    });
+    h.docs.set("coupon_conflicts/ord_real_rel_persisted_1", {
+      orderId: "ord_real_rel_persisted_1",
+      reason: "obligation_release_failed",
+      code: "SAVE20",
+      customerId: "cust_1",
+      releaseAlertedAtMs: NOW - 60_000,
+    });
+    h.docs.set("orders/ord_real_rel_persisted_1", {
+      paymentStatus: "cancelled",
+      status: { code: "CANCELLED" },
+    });
+    h.failReads.set(
+      "coupon_redemptions/ord_real_rel_persisted_1",
+      Object.assign(new Error("FAILED_PRECONDITION"), { code: 9 })
+    );
+
+    // Inside TTL relative to persisted releaseAlertedAtMs -> suppressed (0 dispatches), timestamp not slid forward.
+    const tickInside = await drainCouponObligations(10, { nowMs: NOW });
+    expect(tickInside.left).toBe(1);
+    expect(fetchCalls).toBe(0);
+    expect(h.docs.get("coupon_conflicts/ord_real_rel_persisted_1")?.releaseAlertedAtMs).toBe(
+      NOW - 60_000
+    );
+
+    // Past TTL relative to persisted releaseAlertedAtMs -> dispatches 1 alert and advances releaseAlertedAtMs.
+    const pastTtlMs = NOW - 60_000 + 10 * 60 * 1000 + 1;
+    const tickPast = await drainCouponObligations(10, { nowMs: pastTtlMs });
+    expect(tickPast.left).toBe(1);
+    expect(fetchCalls).toBe(1);
+    expect(h.docs.get("coupon_conflicts/ord_real_rel_persisted_1")?.releaseAlertedAtMs).toBe(
+      pastTtlMs
+    );
+  });
+});
