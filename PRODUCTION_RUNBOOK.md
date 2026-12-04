@@ -13,12 +13,56 @@
 | DB + rules | `firestore.rules`, `firestore.indexes.json` | `firebase deploy --only firestore` | — |
 | Legacy (do not deploy) | `_archive/`, `*/netlify/functions` | — | reference only |
 
-Firebase project: **`burgonomics-7faa8`** (region `asia-south1`).
-API base (both clients): `https://asia-south1-burgonomics-7faa8.cloudfunctions.net/api`
-(override: `VITE_FUNCTIONS_API_URL`. Health: `GET /health`.)
+Firebase projects (region `asia-south1`):
+
+| Role | Project id | Hosting site | API base |
+|---|---|---|---|
+| **Production** | **`burgonomics-prod`** | `burgonomics` (`burgonomics.web.app`), partner `burgonomics-partner-prod` | `https://asia-south1-burgonomics-prod.cloudfunctions.net/api` |
+| Staging / sandbox | `burgonomics-7faa8` | `burgonomics-7faa8`, partner `burgonomics-partner` | `https://asia-south1-burgonomics-7faa8.cloudfunctions.net/api` |
+
+API override: `VITE_FUNCTIONS_API_URL`. Health: `GET /health`. `burgonomics-7faa8`
+is the `.firebaserc` `default` alias, so every deploy must name `-P production`
+(or `--project burgonomics-prod`) explicitly.
+
+> Historical confusion: this runbook was first written against
+> `burgonomics-7faa8` (still the CLI default), while the launch inputs, the live
+> `burgonomics.web.app` hosting target and the VPC connector all identify
+> `burgonomics-prod` as production.
+
+## 1a. Mandatory staff-access preflight (read-only)
+
+Before ANY change to `firestore.rules` or any staff-role / `admins` / claims
+migration, audit the exact project you are about to change:
+
+```bash
+node scripts/audit-staff-rule-access.mjs --project burgonomics-prod
+```
+
+Requires ADC, uses GET requests only, and refuses to guess a project from
+`.firebaserc`. Output contains only aggregate counts, `sha256(uid)` truncated
+to 8 hex chars and a classification: `OK`, `MISSING_ADMINS`, `ROLE_MISMATCH`,
+`INACTIVE_OR_MISSING_USERS`, `ADMIN_DOC_NO_STAFF_CLAIM`, `ORPHAN` or
+`CASE_VARIANT_ROLE`. No name, email, phone, token or raw uid is printed.
+Exit `0` = no account would be denied by the deployed `hasRole` /
+`staffActive` rules; `1` = denials, remediate before deploying; `2` = usage,
+ADC or read failure, never treat as a pass. The role list mirrors
+`firestore.rules`; re-check it whenever those roles change.
+
+## 1b. Staging staff-registry caveat (`burgonomics-7faa8`, 2026-12-04)
+
+A read-only preflight on staging found 14 auth users and 9 `admins` docs. Four
+admins-doc holders would be denied by the registry-only rules: one role
+`Developer` (case variant — the rules' exact `in roles` check fails), two
+missing `users/{uid}` profiles, and one `users/{uid}` without `active: true`.
+A fifth holder has no staff claim (drift warning, not a rule denial). This is
+staging data: recorded here, not modified. **Do NOT deploy the new
+registry-only rules to `burgonomics-7faa8` until those four accounts have been
+confirmed and either backfilled or their `admins` docs deleted.** Production
+(`burgonomics-prod`) had 1 user / 0 `admins` docs and passed with exit `0`.
 
 ### Planned: Blaze (not started)
-Third app (rider/delivery-ops). When created: same Firebase project, reuse
+Third app (rider/delivery-ops). When created: same production project
+(`burgonomics-prod`), reuse
 `orders` contract (`utils/orderContract.ts` pattern), add its hosting target
 to `firebase.json`, add a row to this table.
 
@@ -71,6 +115,9 @@ No code change needed to flip — just set real keys and redeploy.
 
 ## 3. Go-live checklist (in this order)
 
+0. **Staff preflight (mandatory, §1a)**: run the read-only audit against the
+   exact project before any `firestore.rules` change or staff migration. An
+   exit of `1` (denials) or `2` (read/ADC failure) blocks the change.
 1. **Keys**: Petpooja key set → Functions env. Porter key set → Functions env.
    Razorpay live keys → Functions env + client publishable key.
 2. **Link outlets** (§5): set `stores/{id}.partnerBranchId` + confirm restIDs.
