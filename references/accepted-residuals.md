@@ -146,17 +146,23 @@ deferred, and the owner / next step. Nothing here is a secret; no tokens.
 - **Next step / owner:** Backend — move the general limiter to an external store
   only if a global cap on all traffic is required.
 
-## 12. Typed gateway errors still forward the provider message (Accepted 2026-12-04)
+## 12. Typed gateway errors forwarded the provider message (Resolved 2026-12-05)
 
-- **Severity:** Information disclosure (accepted pending a provider marker)
-- **Impact:** Typed gateway errors still forward the provider's message: the
-  Razorpay wrapper attaches the gateway HTTP status to deliberate failures and
-  provider failures alike. Separating "our status" from "provider status" needs
-  a marker the services do not emit. Untyped 500s are now opaque.
-- **Why deferred:** The marker has to be emitted at each provider call site
-  before the wrapper can distinguish the two cases.
-- **Next step / owner:** Backend — emit an explicit provider-origin marker in
-  the services, then stop forwarding provider messages on deliberate failures.
+- **Status:** Resolved. Provider-origin errors now carry a `providerOrigin`
+  marker while keeping the gateway `statusCode`/`gatewayStatus` for the refund
+  claim classifier, so money decisions are unchanged.
+- **What changed:** `respondRouteError` checks the marker first and answers the
+  route's fixed provider surface (502 `REFUND_GATEWAY_FAILED`,
+  503 `PAYMENT_ORDER_FAILED`, or 502 `PAYMENT_PROVIDER_ERROR`), logging the
+  provider name, status and a bounded description server-side. Unmarked service
+  refusals keep their own messages. The marker is set at the refund POST, the
+  order-create SDK catch (including `status`/`response.status` shapes) and the
+  auto-refund wrap.
+- **Verified:** Marked 4xx still releases a refund claim and marked 409 still
+  keeps it; provider text appears in no response body; both provider routes are
+  covered by route tests.
+- **Residual:** Porter/Shadowfax error text sanitisation was already separate
+  and is unchanged.
 
 ## 13. Staging staff rules — legacy admins-doc holders would be DENIED (Blocked 2026-12-04)
 
