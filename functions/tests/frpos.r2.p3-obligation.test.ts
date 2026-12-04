@@ -106,13 +106,17 @@ vi.mock("../src/modules/customers/customerCoins", () => ({ restoreRedeemedCoins:
 vi.mock("../src/modules/dispatch/shadowfax.reconcile", () => ({
   recordAndAttemptProviderCancel: vi.fn(async () => { h.calls.courier++; return {state: h.state.courierFails ? 'pending' : 'confirmed', attempts:1, lastError:h.state.courierFails ? 'courier unavailable' : null}; }),
 }));
-vi.mock("../src/modules/coupons/couponAuthority", () => ({
-  releaseCouponRedemption: vi.fn(async () => {
-    h.calls.coupon++;
-    if (h.state.couponFails) throw new Error("coupon service unavailable");
-    return { released: true };
-  }),
-}));
+vi.mock("../src/modules/coupons/couponAuthority", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/modules/coupons/couponAuthority")>();
+  return {
+    ...actual,
+    releaseCouponRedemption: vi.fn(async () => {
+      h.calls.coupon++;
+      if (h.state.couponFails) throw new Error("coupon service unavailable");
+      return { released: true };
+    }),
+  };
+});
 
 import { applyCancelSideEffects } from "../src/modules/orders/cancelSideEffects";
 import {

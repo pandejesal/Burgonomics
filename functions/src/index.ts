@@ -551,6 +551,11 @@ const ROUTE_RATE_LIMIT_MAX = 20;
  *   `otp:uid:<uid>`): enforces the strict per-account OTP attempt cap across
  *   instances so one non-staff account behind a shared NAT cannot starve staff
  *   at the same IP, and one account cannot bypass its 20-attempt cap across IPs.
+ * - Trade-off: Tier 1 runs before `requireAuth`/`requireRole`, so the role is
+ *   unknown and the budget cannot be role-aware. A same-IP flood CAN therefore
+ *   429 legitimate staff behind the same NAT once 100 requests land in the
+ *   15-minute window; Tier 2 limits a single account's share, but the shared
+ *   IP budget still recovers only when the window resets.
  */
 const OTP_IP_RATE_LIMIT_MAX = 100;
 const otpIpLimiter = rateLimit({

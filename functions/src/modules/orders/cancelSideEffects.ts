@@ -1,5 +1,9 @@
 import { captureErrorSnapshot } from "../../core/errors";
 import { db } from "../../core/firebase";
+// Static: the snapshot key must be derivable even when the coupon authority
+// module cannot be dynamically imported — the very outage the snapshot reports.
+// `couponRedemptionId` is pure and needs none of the release path's state.
+import { couponRedemptionId } from "../coupons/couponAuthority";
 
 /**
  * F24 — the ONE place an order cancellation's post-commit obligations live.
@@ -197,6 +201,10 @@ export async function applyCancelSideEffects(input: {
   if (input.skipCoupon === true) {
     result.couponReleased = "noop";
   } else {
+    // The release call keeps its dynamic import so an authority-module fault is
+    // handled here as an obligation failure, not as a failure to load this
+    // module. Only the pure key helper above is static, so that fault cannot
+    // also make the alert id random.
     let couponAuthority: typeof import("../coupons/couponAuthority") | null = null;
     let importErr: unknown = null;
     try {
@@ -221,16 +229,10 @@ export async function applyCancelSideEffects(input: {
         `[CancelSideEffects] coupon release failed for cancelled order ${orderId}:`,
         err?.message || err
       );
-      let releaseSnapshotKey = "";
-      try {
-        // Guard against strict module-namespace proxies (e.g. partial test doubles)
-        // that throw on accessing un-stubbed exports.
-        if (typeof couponAuthority?.couponRedemptionId === "function") {
-          releaseSnapshotKey = couponAuthority.couponRedemptionId(orderId);
-        }
-      } catch {
-        releaseSnapshotKey = "";
-      }
+      // Never derive the id from the dynamically imported namespace: in the
+      // outage case it is null, and a missing id gives each retry a fresh
+      // random snapshot instead of the one deterministic alert row.
+      const releaseSnapshotKey = couponRedemptionId(orderId);
       await captureErrorSnapshot(
         {
           source: "payments",
@@ -239,9 +241,7 @@ export async function applyCancelSideEffects(input: {
           orderId,
           errorStack: err?.stack,
         },
-        releaseSnapshotKey
-          ? { snapshotId: `err_coupon_release_${releaseSnapshotKey}` }
-          : undefined
+        { snapshotId: `err_coupon_release_${releaseSnapshotKey}` }
       ).catch(() => undefined);
     }
   }
