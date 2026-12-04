@@ -34,10 +34,13 @@ deferred, and the owner / next step. Nothing here is a secret; no tokens.
 
 ## 3. Notifications — receipt-store outage causes repeated customer-confirmation redeliveries
 
+- **Status:** OPEN 2026-12-04.
 - **Severity:** Operational (accepted trade-off)
-- **Impact:** With no `SLACK_DEV_WEBHOOK_URL` / `DISCORD_DEV_WEBHOOK_URL`
-  configured, a receipt-store outage causes repeated trigger redeliveries for
-  customer confirmations (intended "noisy beats silent").
+- **Impact:** The snapshot path now fails closed: with no
+  `SLACK_DEV_WEBHOOK_URL` / `DISCORD_DEV_WEBHOOK_URL` configured, a receipt-store
+  outage causes repeated trigger redeliveries for customer confirmations
+  (intended "noisy beats silent"). Configuring either dev webhook yields one
+  alert per order instead of redelivery noise.
 - **Why deferred:** Deliberate fail-loud choice: duplicate customer emails are
   preferred over silently dropping order confirmations.
 - **Next step / owner:** Ops — configure one dev webhook to get a single
@@ -77,6 +80,7 @@ deferred, and the owner / next step. Nothing here is a secret; no tokens.
 
 ## 7. Customer app has no self-serve refund request
 
+- **Status:** UNCHANGED 2026-12-04.
 - **Severity:** Product gap
 - **Impact:** The customer app has no self-serve refund request; support-ticket
   resolution can refund, but the refund-policy page describes a flow the
@@ -100,12 +104,13 @@ deferred, and the owner / next step. Nothing here is a secret; no tokens.
 
 ## 9. Test infra — partner dynamic `import('...tsx')` in tests
 
+- **Status:** PARTIALLY ADDRESSED 2026-12-04.
 - **Severity:** Test hygiene
-- **Impact:** Partner has ~15 dynamic `import('...tsx')` in tests; the 20s
-  budget covers them, but each dynamic component import keeps transform cost
-  in the suite.
-- **Why deferred:** Suite is green within budget; converting each import is
-  mechanical follow-up work.
+- **Impact:** Partner has ~14 remaining dynamic `import('...tsx')` in tests;
+  the 20s timeout budget covers them, but each dynamic component import keeps
+  transform cost in the suite. The KOT test now imports the pure module.
+- **Why deferred:** Suite is green within budget; converting each remaining
+  import is mechanical follow-up work.
 - **Next step / owner:** QA / frontend — convert each to a pure-module import.
 
 ## 10. firebase-admin 14 migration — DONE 2026-12-03 (shipped on main `dea4942`)
@@ -121,3 +126,63 @@ deferred, and the owner / next step. Nothing here is a secret; no tokens.
   Firestore read).
 - **Reopen trigger:** A build/type error or an SDK major that changes module
   entry points. Routine bumps are no longer a migration.
+
+## 11. Rate limiting — per-instance budget multiplier (Accepted 2026-12-04)
+
+- **Severity:** Operational (accepted)
+- **Impact:** Rate limiting is per-instance (in-memory), so the effective
+  budget is up to `maxInstances`× the stated budget. Authenticated callers are
+  now keyed by `uid` (NAT fairness), and the OTP/quote routes have stricter
+  budgets.
+- **Why deferred:** A global quota needs an external store; the per-instance
+  budget with uid keying is the shipped trade-off.
+- **Next step / owner:** Backend — move the counters to an external store when
+  a global quota is required.
+
+## 12. Typed gateway errors still forward the provider message (Accepted 2026-12-04)
+
+- **Severity:** Information disclosure (accepted pending a provider marker)
+- **Impact:** Typed gateway errors still forward the provider's message: the
+  Razorpay wrapper attaches the gateway HTTP status to deliberate failures and
+  provider failures alike. Separating "our status" from "provider status" needs
+  a marker the services do not emit. Untyped 500s are now opaque.
+- **Why deferred:** The marker has to be emitted at each provider call site
+  before the wrapper can distinguish the two cases.
+- **Next step / owner:** Backend — emit an explicit provider-origin marker in
+  the services, then stop forwarding provider messages on deliberate failures.
+
+## 13. Staging staff rules — legacy admins-doc holders would be DENIED (Blocked 2026-12-04)
+
+- **Severity:** Deployment blocker (staging data, not rule logic)
+- **Impact:** Staging (`burgonomics-7faa8`) has 4 legacy admins-doc holders who
+  would be DENIED by the registry-only rules: 1 case-variant `Developer`,
+  2 missing `users/{uid}`, and 1 without `users.active`. Do not deploy the new
+  rules there until they are confirmed, backfilled, or deleted;
+  `scripts/audit-staff-rule-access.mjs` is the mandatory preflight. Production
+  (`burgonomics-prod`) has no staff yet, so nothing is locked out there.
+- **Why deferred:** The rules are correct, but staging data is not yet
+  conformant; deploying there would lock those holders out.
+- **Next step / owner:** Ops / backend — run the audit preflight, reconcile the
+  4 holders, then deploy the registry-only rules to staging.
+
+## 14. iOS Universal Links — association files missing (Open 2026-12-04)
+
+- **Severity:** Release blocker (iOS)
+- **Impact:** `partner.burgonomics.com/.well-known/apple-app-site-association`
+  is missing and `burgonomics.web.app` serves a 37-byte placeholder. Android
+  assetlinks are present.
+- **Why deferred:** Each host needs the real `TEAM_ID` before the association
+  file can be published.
+- **Next step / owner:** Mobile / ops — publish the association files with the
+  real TEAM_ID per host before store submission.
+
+## 15. Notification preferences cache outside the DPDP purge list (Flagged 2026-12-04)
+
+- **Severity:** Privacy follow-up
+- **Impact:** The notification preferences cache
+  (`burg.notifPrefs.v1.<uid>`, dot separator) is not in the DPDP purge list;
+  the ticket/GPS/draft keys are.
+- **Why deferred:** It uses a different storage convention from the purge
+  keys, so it was not picked up by the same sweep.
+- **Next step / owner:** Backend / privacy — add the cache key to the DPDP
+  purge path, or document why it is excluded.
