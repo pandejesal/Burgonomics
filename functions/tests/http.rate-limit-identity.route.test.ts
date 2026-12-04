@@ -216,27 +216,35 @@ describe("route-scoped budgets (finding 2)", () => {
       body: JSON.stringify({ orderId, otp: "12" }),
     });
 
-  it("429s the 21st delivery-OTP attempt for one IP/order and leaves another order alone", async () => {
+  it("429s the 21st delivery-OTP attempt from one address even when every attempt names a different order", async () => {
     const originIp = "203.0.113.41";
-    const orderId = "ord_otp_target";
 
+    // The budget belongs to the ADDRESS. Folding the body's orderId into the key
+    // (the previous behaviour) let one caller reset it with every fresh random
+    // id and allocate a new store entry per id; 30 distinct ids must therefore
+    // still stop at 20. Per-ORDER protection is the service's own lockout — see
+    // "commits both concurrent wrong guesses before rejecting and locks at the
+    // third" in tests/orders.delivery-handover.test.ts, which drives a fixed
+    // order to DELIVERY_OTP_LOCKED and then refuses the CORRECT code.
     const statuses: number[] = [];
-    for (let i = 0; i < ROUTE_BUDGET; i += 1) {
-      const res = await otpAttempt(originIp, orderId);
+    for (let index = 0; index < 30; index += 1) {
+      const res = await otpAttempt(originIp, `ord_otp_probe_${index}`);
       statuses.push(res.status);
       await res.text();
     }
-    expect(statuses.every((status) => status === 400)).toBe(true);
 
-    const refused = await otpAttempt(originIp, orderId);
+    expect(statuses.slice(0, ROUTE_BUDGET)).toEqual(Array(ROUTE_BUDGET).fill(400));
+    expect(statuses.slice(ROUTE_BUDGET)).toEqual(Array(30 - ROUTE_BUDGET).fill(429));
+
+    const refused = await otpAttempt(originIp, "ord_otp_probe_final");
     expect(refused.status).toBe(429);
     expect(await refused.json()).toMatchObject({ code: "OTP_RATE_LIMITED" });
 
-    // A DIFFERENT order is a different bucket: its attempts are still served
-    // (400 from validation), never the neighbouring order's 429.
-    const otherOrder = await otpAttempt(originIp, "ord_otp_other");
-    expect(otherOrder.status).toBe(400);
-    await otherOrder.text();
+    // A DIFFERENT source address is a different bucket (the edge damper is not a
+    // global OTP block), and it is still served its own attempts.
+    const otherAddress = await otpAttempt("203.0.113.99", "ord_otp_probe_other");
+    expect(otherAddress.status).toBe(400);
+    await otherAddress.text();
   });
 
   it("throttles each quote surface on its own budget", async () => {

@@ -79,6 +79,56 @@ vi.mock("../src/modules/notifications/unregisterToken", () => ({
   },
 }));
 
+/**
+ * FIX-H1: a service failure with NO statusCode (the shape of a Firestore
+ * PERMISSION_DENIED, a provider 401 or a TypeError) must not reach the client.
+ * Both modules below keep every real export and replace only the one call the
+ * route makes, so the route, its middleware and its status mapping stay real.
+ * The switch lets one test exercise a TYPED refusal on the same route.
+ */
+const BACKEND_DETAIL = "7 PERMISSION_DENIED: Missing or insufficient permissions";
+
+const serviceStub = vi.hoisted(() => ({ typedPaymentRefusal: false }));
+
+vi.mock("../src/modules/payments/razorpay.service", async () => {
+  const actual = await vi.importActual<any>("../src/modules/payments/razorpay.service");
+  return {
+    ...actual,
+    createPaymentOrder: async () => {
+      if (serviceStub.typedPaymentRefusal) {
+        throw Object.assign(new Error("Payment intent already completed"), {
+          statusCode: 409,
+          code: "PAYMENT_INTENT_COMPLETED",
+        });
+      }
+      throw new Error("7 PERMISSION_DENIED: Missing or insufficient permissions");
+    },
+  };
+});
+
+vi.mock("../src/modules/petpooja/item86ingSync", async () => {
+  const actual = await vi.importActual<any>("../src/modules/petpooja/item86ingSync");
+  return {
+    ...actual,
+    handlePetpoojaWebhook: async () => {
+      throw new Error("7 PERMISSION_DENIED: Missing or insufficient permissions");
+    },
+  };
+});
+
+// A provider-webhook route whose fallback is CONDITIONAL on the error's shape
+// (statusCode || staffErrorStatus(err, 500)): an untyped throw used to answer 500
+// with the raw text.
+vi.mock("../src/modules/dispatch", async () => {
+  const actual = await vi.importActual<any>("../src/modules/dispatch");
+  return {
+    ...actual,
+    handleDispatchWebhook: async () => {
+      throw new Error("7 PERMISSION_DENIED: Missing or insufficient permissions");
+    },
+  };
+});
+
 vi.mock("firebase-admin", () => {
   const FieldValue = {
     serverTimestamp: () => "UNIT_TIMESTAMP",
@@ -258,6 +308,105 @@ describe("JSON 500 without internals (findings 3 and 5)", () => {
     expect(
       logged.map((args) => args.map((a) => String(a)).join(" ")).join("\n")
     ).toContain("INTERNAL_DETAIL_should_not_leak");
+  });
+});
+
+describe("conditional 5xx fallbacks never echo the backend (finding FIX-H1)", () => {
+  const leaks = ["PERMISSION_DENIED", "Firestore", "Missing or insufficient permissions"];
+
+  it("answers an untyped payment failure with the fixed body and logs the detail", async () => {
+    const logged: unknown[][] = [];
+    vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      logged.push(args);
+    });
+
+    const res = await fetch(`${baseUrl}/payments/createPaymentOrder`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        orderId: "ord_h1_payment_probe",
+        storeId: "store_h1_probe",
+        orderType: "takeaway",
+        items: [{ productId: "prod_h1", price: 199, quantity: 1 }],
+      }),
+    });
+
+    const body = await res.json();
+    expect(res.status).toBe(500);
+    expect(body).toEqual({ error: "Failed to create payment order", code: "PAYMENT_ORDER_FAILED" });
+    for (const leak of leaks) expect(JSON.stringify(body)).not.toContain(leak);
+    const loggedText = logged.map((args) => args.map((a) => String(a)).join(" ")).join("\n");
+    expect(loggedText).toContain("PERMISSION_DENIED");
+  });
+
+  it("answers an untyped failure on the CREDENTIAL-LESS Petpooja store-status path the same way", async () => {
+    const logged: unknown[][] = [];
+    vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      logged.push(args);
+    });
+
+    // Bare {"restID"} is the documented no-credential Get Store Status read, so
+    // this is reachable by anyone who knows the URL — the highest-value place
+    // for the body to stay opaque. (This one site was already opaque; it stays
+    // pinned here because the path is credential-less.)
+    const res = await fetch(`${baseUrl}/petpooja/webhook`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ restID: "res_h1_leak_probe" }),
+    });
+
+    const body = await res.json();
+    expect(res.status).toBe(500);
+    expect(body).toEqual({ error: "Petpooja webhook failed", code: "PETPOOJA_WEBHOOK_FAILED" });
+    for (const leak of leaks) expect(JSON.stringify(body)).not.toContain(leak);
+    const loggedText = logged.map((args) => args.map((a) => String(a)).join(" ")).join("\n");
+    expect(loggedText).toContain("PERMISSION_DENIED");
+  });
+
+  it("answers an untyped failure on a provider webhook (conditional fallback) the same way", async () => {
+    const logged: unknown[][] = [];
+    vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      logged.push(args);
+    });
+
+    const res = await fetch(`${baseUrl}/dispatch/webhooks/borzo`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-dv-signature": "sig" },
+      body: JSON.stringify({ event: "order.status", order_id: "ord_h1_webhook" }),
+    });
+
+    const body = await res.json();
+    expect(res.status).toBe(500);
+    expect(body).toEqual({ error: "Borzo webhook failed", code: "BORZO_WEBHOOK_FAILED" });
+    for (const leak of leaks) expect(JSON.stringify(body)).not.toContain(leak);
+    const loggedText = logged.map((args) => args.map((a) => String(a)).join(" ")).join("\n");
+    expect(loggedText).toContain("PERMISSION_DENIED");
+  });
+
+  it("keeps a TYPED service refusal's message (the 4xx contract is untouched)", async () => {
+    // Same route, same module: a typed refusal is answered verbatim, which proves
+    // the fixed body is a branch on the resolved status, not a blanket scrub.
+    serviceStub.typedPaymentRefusal = true;
+    try {
+      const res = await fetch(`${baseUrl}/payments/createPaymentOrder`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          orderId: "ord_h1_payment_typed",
+          storeId: "store_h1_probe",
+          orderType: "takeaway",
+          items: [{ productId: "prod_h1", price: 199, quantity: 1 }],
+        }),
+      });
+
+      expect(res.status).toBe(409);
+      expect(await res.json()).toMatchObject({
+        error: "Payment intent already completed",
+        code: "PAYMENT_INTENT_COMPLETED",
+      });
+    } finally {
+      serviceStub.typedPaymentRefusal = false;
+    }
   });
 });
 
