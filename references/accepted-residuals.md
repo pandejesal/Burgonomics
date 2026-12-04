@@ -186,3 +186,50 @@ deferred, and the owner / next step. Nothing here is a secret; no tokens.
   keys, so it was not picked up by the same sweep.
 - **Next step / owner:** Backend / privacy — add the cache key to the DPDP
   purge path, or document why it is excluded.
+
+## 16. POS alert index regression class (Fixed 2026-12-04)
+
+- **Status:** Fixed 2026-12-04.
+- **Impact:** The read-cost change switched the POS pending-alerts scans to a
+  DESCENDING composite that was not declared, so all five status scans failed
+  with code 9 and staff alerts were silently dead until the DESC composite
+  was added and deployed.
+- **Residual:** Fixed for the current query;
+  `scripts/verify-firestore-indexes.mjs` is the pre-deploy gate.
+- **Why noted:** Unit tests cannot detect missing composite indexes; only the
+  script or an emulator-integration test can.
+- **Next step / owner:** Backend — run the verify script before every deploy
+  that changes a Firestore query.
+
+## 17. Production catalogue POS mapping gap (Open 2026-12-04)
+
+- **Status:** Open 2026-12-04.
+- **Impact:** Production catalogue has 0/1568 products with a POS identity
+  (no `petpoojaItemId`, no legacy `prod_` doc id), so order push cannot emit
+  a KOT line until vendor item ids are mapped.
+- **Why deferred:** Needs the numeric Petpooja item ids, which only the owner
+  can supply.
+- **Next step / owner:** Owner — supply the numeric Petpooja item ids;
+  backend — mapping/backfill.
+
+## 18. DR posture — 7-day PITR/backups only (Open 2026-12-04)
+
+- **Status:** Open 2026-12-04.
+- **Impact:** Both projects keep 7-day PITR/daily backups only, with no
+  exports to Cloud Storage and no TTL policies; spend budgets are unverified
+  (billing budgets API disabled/403).
+- **Why deferred:** Needs owner console action (budget, export bucket) plus a
+  retention decision.
+- **Next step / owner:** Ops / owner — add a 90-day weekly backup schedule,
+  TTL on the audit/snapshot/quotes collections, an off-site export bucket,
+  and a console-verified budget.
+
+## 19. Ratings hardening — vocabulary duplication and no reader (Open 2026-12-04)
+
+- **Status:** Open 2026-12-04.
+- **Impact:** Status-vocabulary duplication across three modules and the
+  absence of any reader for `order_ratings` remain open.
+- **Verified:** The transaction boundary, ownership, guest, and idempotency
+  contracts are verified.
+- **Next step / owner:** Backend / product — deduplicate the status
+  vocabulary and add a ratings reader.
