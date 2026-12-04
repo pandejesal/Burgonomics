@@ -189,16 +189,16 @@ deferred, and the owner / next step. Nothing here is a secret; no tokens.
 - **Next step / owner:** Mobile / ops — publish the association files with the
   real TEAM_ID per host before store submission.
 
-## 15. Notification preferences cache outside the DPDP purge list (Flagged 2026-12-04)
+## 15. Notification preferences cache outside the DPDP purge list (Resolved 2026-12-04)
 
-- **Severity:** Privacy follow-up
-- **Impact:** The notification preferences cache
-  (`burg.notifPrefs.v1.<uid>`, dot separator) is not in the DPDP purge list;
-  the ticket/GPS/draft keys are.
-- **Why deferred:** It uses a different storage convention from the purge
-  keys, so it was not picked up by the same sweep.
-- **Next step / owner:** Backend / privacy — add the cache key to the DPDP
-  purge path, or document why it is excluded.
+- **Status:** Resolved. `burg.notifPrefs.v1` is in `USER_SCOPED_CACHE_KEYS`,
+  and the purge sweeps the dot-scoped (`base.uid`), colon (`base::uid` /
+  `base:uid`) and legacy unscoped variants.
+- **Verified by:** `tests/local-cache-purge.test.ts` (dot-scoped key removed for
+  the deleted uid, other uid untouched) and the static coverage test that
+  discovers dot-scoped key templates so a future key cannot be forgotten.
+- **Note:** The shared (guest) base key still survives an ordinary purge by
+  design; only erasure/logout-with-purge removes per-account rows.
 
 ## 16. POS alert index regression class (Fixed 2026-12-04)
 
