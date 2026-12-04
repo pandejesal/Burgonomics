@@ -2,6 +2,7 @@ import { FieldValue } from "firebase-admin/firestore";
 import * as crypto from "crypto";
 import { config } from "../../config/env";
 import { db } from "../../core/firebase";
+import { classifyFirestoreError } from "../../core/utils/firestoreErrors";
 import {
   getShadowfaxOrderStatus,
   markShadowfaxDispatchReady,
@@ -72,6 +73,8 @@ export interface ShadowfaxPollResult {
   updatedCount: number;
   /** Orders parked for review (dead letter). */
   parkedCount: number;
+  /** Orders whose poll task rejected instead of completing. */
+  failedCount: number;
 }
 
 /**
@@ -245,7 +248,7 @@ export function buildShadowfaxPollPatch(
  * to OUR order document, and only under a re-checked binding.
  */
 export async function pollActiveShadowfaxOrdersWorker(): Promise<ShadowfaxPollResult> {
-  const result: ShadowfaxPollResult = { polledCount: 0, updatedCount: 0, parkedCount: 0 };
+  const result: ShadowfaxPollResult = { polledCount: 0, updatedCount: 0, parkedCount: 0, failedCount: 0 };
 
   // Fail closed: an unconfigured provider makes no call and writes nothing.
   // (`isEligible()` also needs the contract flag, which is a GO-LIVE gate, not
@@ -562,12 +565,55 @@ export async function pollActiveShadowfaxOrdersWorker(): Promise<ShadowfaxPollRe
   // Bounded chunks: one slow provider response must not stall the tick, and one
   // bad order must never abort the rest.
   const CHUNK_SIZE = 5;
+  const permanentRejectionCodes: Array<number | string> = [];
   for (let i = 0; i < staleDocs.length; i += CHUNK_SIZE) {
     const chunk = staleDocs.slice(i, i + CHUNK_SIZE);
     const settled = await Promise.allSettled(chunk.map((doc: any) => pollOne(doc)));
-    for (const res of settled) {
-      result.polledCount++;
-      if (res.status === "fulfilled" && res.value === "updated") result.updatedCount++;
+    for (let j = 0; j < settled.length; j++) {
+      const res = settled[j];
+      const doc = chunk[j];
+      if (res.status === "fulfilled") {
+        result.polledCount++;
+        if (res.value === "updated") result.updatedCount++;
+      } else {
+        result.failedCount++;
+        const reason: any = res.reason;
+        const classified = classifyFirestoreError(reason);
+        console.error(
+          `[Shadowfax Poll] order ${doc?.id ?? "unknown"} poll task rejected (code ${classified.code ?? "unknown"}):`,
+          reason?.message || reason
+        );
+        if (classified.permanent && classified.code !== null) {
+          permanentRejectionCodes.push(classified.code);
+        }
+      }
+    }
+  }
+
+  if (
+    staleDocs.length > 0 &&
+    result.failedCount === staleDocs.length &&
+    permanentRejectionCodes.length === staleDocs.length &&
+    new Set(permanentRejectionCodes).size === 1
+  ) {
+    const sharedCode = permanentRejectionCodes[0];
+    try {
+      const { captureErrorSnapshot } = await import("../../core/errors");
+      await captureErrorSnapshot(
+        {
+          source: "dispatch",
+          severity: "high",
+          message: `Shadowfax poll tick failed for all ${staleDocs.length} order(s) with permanent code ${sharedCode} — check rules/index/credentials`,
+          context: {
+            provider: "shadowfax",
+            failedCount: result.failedCount,
+            firestoreCode: sharedCode,
+          },
+        },
+        { snapshotId: `err_shadowfax_poll_tick_code_${sharedCode}` }
+      );
+    } catch {
+      // Snapshot best-effort; return honest counts instead of crashing the scheduler.
     }
   }
 

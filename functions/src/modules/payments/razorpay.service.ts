@@ -763,13 +763,14 @@ async function readMintBinding(args: {
   }
 }
 
-async function recordMintReconciliation(args: {
+export async function recordMintReconciliation(args: {
   razorpayOrderId: string;
   orderId?: string;
   reason: string;
   status: "needs_review" | "persistence_unknown";
   error: any;
 }): Promise<void> {
+  let writeErr: any = null;
   try {
     await db.collection("payment_intent_reconciliation").doc(slug(args.razorpayOrderId)).set(
       {
@@ -782,19 +783,46 @@ async function recordMintReconciliation(args: {
       },
       { merge: true }
     );
-  } catch (writeErr: any) {
+  } catch (err: any) {
+    writeErr = err;
     console.warn(
-      "[Payments] unbacked-mint reconciliation write failed:",
-      writeErr?.message || writeErr
+      `[Payments] unbacked-mint reconciliation write failed (code ${err?.code ?? "unknown"}):`,
+      err?.message || err
     );
   }
-  await captureErrorSnapshot({
-    source: "payments",
-    severity: "high",
-    message: `Payable gateway order ${args.razorpayOrderId} could not be bound to a durable payment intent (${args.reason}, ${args.status}) — order NOT exposed`,
-    orderId: args.orderId,
-    errorStack: args.error?.stack,
-  }).catch(() => undefined);
+  let snapErr: any = null;
+  try {
+    await captureErrorSnapshot({
+      source: "payments",
+      severity: "high",
+      message: `Payable gateway order ${args.razorpayOrderId} could not be bound to a durable payment intent (${args.reason}, ${args.status}) — order NOT exposed`,
+      orderId: args.orderId,
+      errorStack: args.error?.stack,
+    });
+  } catch (err: any) {
+    snapErr = err;
+    console.warn(
+      `[Payments] unbacked-mint error snapshot failed (code ${err?.code ?? "unknown"}):`,
+      err?.message || err
+    );
+  }
+  if (writeErr && snapErr) {
+    const writeCode = writeErr?.code ?? "unknown";
+    const snapCode = snapErr?.code ?? "unknown";
+    console.error(
+      `[Payments] unbacked-mint reconciliation AND error snapshot both failed for ${args.razorpayOrderId} (reconciliationCode=${writeCode}, snapshotCode=${snapCode}) — zero durable trace left`,
+      { writeMessage: writeErr?.message || writeErr, snapMessage: snapErr?.message || snapErr }
+    );
+    const failure: any = new Error(
+      `Payment reconciliation and alert persistence both failed (reconciliationCode=${writeCode}, snapshotCode=${snapCode}).`
+    );
+    failure.statusCode = 503;
+    failure.code = "PAYMENT_RECONCILIATION_UNAVAILABLE";
+    failure.retryAfterMs = 2000;
+    failure.writeErrorCode = writeCode;
+    failure.snapshotErrorCode = snapCode;
+    throw failure;
+  }
 }
 
 /**

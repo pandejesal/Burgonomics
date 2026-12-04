@@ -1,4 +1,5 @@
 import { db } from "../../core/firebase";
+import { classifyFirestoreError } from "../../core/utils/firestoreErrors";
 import {
   debitRedeemedCoinsInTx,
   type CoinRedemptionDebit,
@@ -138,7 +139,7 @@ export async function debitRedeemedCoinsIfReserved(input: {
 export type RedeemedCoinFundingOutcome =
   | { outcome: "no_redemption" }
   | { outcome: "funded"; coins: number; reacquired: boolean }
-  | { outcome: "unfunded"; coins: number };
+  | { outcome: "unfunded"; coins: number; code?: number | string };
 
 /**
  * P1-H/P1-I money gate: prove the Grill-Coins behind a captured discount are
@@ -190,7 +191,42 @@ export async function ensureRedeemedCoinsFunded(input: {
       razorpayOrderId,
     });
   } catch (err: any) {
-    return { outcome: "unfunded", coins: redemption.coins };
+    const classified = classifyFirestoreError(err);
+    const rawCode =
+      typeof err?.code === "number" || typeof err?.code === "string"
+        ? err.code
+        : undefined;
+    console.error(
+      `[Coins] reserveRedeemedCoins failed for order ${orderId} (code ${rawCode ?? "unknown"}):`,
+      err?.message || err
+    );
+    if (classified.permanent) {
+      try {
+        const { captureErrorSnapshot } = await import("../../core/errors");
+        await captureErrorSnapshot(
+          {
+            source: "payments",
+            severity: "high",
+            message: `Coin reservation re-acquire failed permanently for order ${orderId} (Firestore code ${classified.code ?? rawCode ?? "unknown"}) — order treated as unfunded; check rules/indexes/credentials`,
+            orderId,
+            customerId: redemption.customerId,
+            context: {
+              firestoreCode: classified.code ?? rawCode ?? "unknown",
+              coins: redemption.coins,
+            },
+            errorStack: err?.stack,
+          },
+          { snapshotId: `err_coin_reserve_perm_${orderId}` }
+        );
+      } catch {
+        // Snapshot best-effort; caller still receives unfunded outcome for refund safety.
+      }
+    }
+    return {
+      outcome: "unfunded",
+      coins: redemption.coins,
+      ...(rawCode !== undefined ? { code: rawCode } : {}),
+    };
   }
   const second = await debitRedeemedCoinsIfReserved({
     customerId: redemption.customerId,

@@ -1,5 +1,7 @@
 import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
+import { captureErrorSnapshot } from "../../core/errors";
+import { classifyFirestoreError } from "../../core/utils/firestoreErrors";
 import { COUPON_RESERVATION_TTL_MS } from "../payments/lifetimes";
 
 /**
@@ -1172,6 +1174,33 @@ export async function commitCouponRedemption(
  *
  * It never reports `committed` unless the commit really happened.
  */
+async function readCouponRedemptionSafely(
+  orderId: string,
+  caller: string
+): Promise<{
+  redemption: CouponReservation | null;
+  readError: unknown | null;
+  code: number | string | null;
+  permanent: boolean;
+}> {
+  try {
+    const redemption = await readCouponRedemption(orderId);
+    return { redemption, readError: null, code: null, permanent: false };
+  } catch (err: any) {
+    const classified = classifyFirestoreError(err);
+    console.error(
+      `[Coupons] readCouponRedemption failed in ${caller} for ${orderId} (code ${classified.code ?? "unknown"}):`,
+      err?.message || err
+    );
+    return {
+      redemption: null,
+      readError: err,
+      code: classified.code,
+      permanent: classified.permanent,
+    };
+  }
+}
+
 export async function commitCouponForFulfilledCapture(
   orderId: string,
   capturedGateway?: string | null
@@ -1180,9 +1209,48 @@ export async function commitCouponForFulfilledCapture(
     return await commitCouponRedemption(orderId, capturedGateway || undefined);
   } catch (err: any) {
     const id = couponRedemptionId(orderId);
-    const redemption = await readCouponRedemption(orderId).catch(() => null);
-    await recordCouponConflict(id, redemption, "coupon_commit_refused", {
+    const commitErrInfo = classifyFirestoreError(err);
+    const readResult = await readCouponRedemptionSafely(
+      orderId,
+      "commitCouponForFulfilledCapture"
+    );
+    // A permanent Firestore fault (3/7/9/16) must never be coerced into `null`
+    // redemption evidence and logged as if no redemption existed.
+    if (readResult.permanent || commitErrInfo.permanent) {
+      const permanentCode = readResult.permanent ? readResult.code : commitErrInfo.code;
+      const faultErr: any = readResult.permanent ? readResult.readError : err;
+      if (!readResult.readError && commitErrInfo.permanent) {
+        console.error(
+          `[Coupons] commitCouponRedemption failed with permanent code ${permanentCode ?? "unknown"} for ${orderId}:`,
+          err?.message || err
+        );
+      }
+      await captureErrorSnapshot(
+        {
+          source: "payments",
+          severity: "high",
+          message: `Coupon redemption read/commit failed permanently for order ${orderId} (Firestore code ${permanentCode ?? "unknown"}) — aborted instead of writing null-evidence conflict`,
+          orderId,
+          context: {
+            firestoreCode: permanentCode ?? "unknown",
+            capturedGateway: capturedGateway || null,
+          },
+          errorStack: faultErr?.stack,
+        },
+        { snapshotId: id ? `err_coupon_commit_perm_${id}` : undefined }
+      ).catch(() => undefined);
+      const failure = couponError(
+        "COUPON_REDEMPTION_READ_FAILED",
+        `Coupon redemption could not be read/committed (Firestore code ${permanentCode ?? "unknown"}).`,
+        500
+      ) as Error & { code: string; statusCode: number; firestoreCode?: number | string | null };
+      failure.firestoreCode = permanentCode;
+      throw failure;
+    }
+
+    await recordCouponConflict(id, readResult.redemption, "coupon_commit_refused", {
       code: typeof err?.code === "string" ? err.code : null,
+      ...(readResult.readError ? { readErrorCode: readResult.code } : {}),
       detail: String(err?.message || err).slice(0, 200),
       capturedGateway: capturedGateway || null,
     });
@@ -1208,8 +1276,12 @@ export async function flagCouponConflict(
 ): Promise<void> {
   const id = slotId || couponRedemptionId(orderId);
   if (!id) return;
-  const redemption = await readCouponRedemption(orderId).catch(() => null);
-  await recordCouponConflict(id, redemption, reason, extra);
+  const { redemption, readError, code } = await readCouponRedemptionSafely(
+    orderId,
+    "flagCouponConflict"
+  );
+  const enrichedExtra = readError ? { ...extra, readErrorCode: code ?? null } : extra;
+  await recordCouponConflict(id, redemption, reason, enrichedExtra);
 }
 
 /**
@@ -1598,8 +1670,12 @@ export async function noteCouponConflict(
 ): Promise<void> {
   const id = slotId || couponRedemptionId(orderId);
   if (!id) return;
-  const redemption = await readCouponRedemption(orderId).catch(() => null);
-  await writeConflictRow(id, redemption, reason, extra);
+  const { redemption, readError, code } = await readCouponRedemptionSafely(
+    orderId,
+    "noteCouponConflict"
+  );
+  const enrichedExtra = readError ? { ...extra, readErrorCode: code ?? null } : extra;
+  await writeConflictRow(id, redemption, reason, enrichedExtra);
 }
 
 /**
@@ -1665,12 +1741,17 @@ export async function settleCouponOnTerminalRefund(
   try {
     redemption = await readCouponRedemption(orderId);
   } catch (err: any) {
-    console.warn(`[Coupons] terminal-refund coupon read failed for ${orderId}:`, err?.message || err);
+    const { code } = classifyFirestoreError(err);
+    console.error(
+      `[Coupons] terminal-refund coupon read failed for ${orderId} (code ${code ?? "unknown"}):`,
+      err?.message || err
+    );
     // A transient read is NOT a settlement: leaving only a "flagged" return
     // value meant the money was returned while the slot stayed `reserved` with
     // no trace for a human. Record the contradiction durably (best effort — the
     // same outage may block this write) so the lane always leaves evidence.
     await recordCouponConflict(id, null, "coupon_settlement_read_failed", {
+      readErrorCode: code ?? null,
       detail: String(err?.message || err).slice(0, 200),
     });
     return "flagged";

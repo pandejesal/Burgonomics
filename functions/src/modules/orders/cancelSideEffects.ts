@@ -121,10 +121,22 @@ export async function applyCancelSideEffects(input: {
     // recordAndAttemptProviderCancel does not throw; a failed import/read is
     // still never allowed to surface as a cancel error.
     result.providerCancelSkipped = "helper_fault";
+    const code = err?.code ?? null;
     console.warn(
-      `[CancelSideEffects] provider cancellation skipped for cancelled order ${orderId}:`,
+      `[CancelSideEffects] provider cancellation skipped for cancelled order ${orderId} (code ${code ?? "unknown"}):`,
       err?.message || err
     );
+    await captureErrorSnapshot({
+      source: "dispatch",
+      severity: "high",
+      message: `Provider cancellation helper fault for cancelled order ${orderId}${code !== null ? ` (code ${code})` : ""} — verify rider cancellation manually`,
+      orderId,
+      context: {
+        reason: "helper_fault",
+        ...(code !== null ? { errorCode: code } : {}),
+      },
+      errorStack: err?.stack,
+    }).catch(() => undefined);
   }
 
   // --- 2. POS: cancel the order at Petpooja, exactly once --------------------

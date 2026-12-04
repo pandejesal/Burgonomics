@@ -119,9 +119,11 @@ export async function syncAllBranchesPetpoojaMenu(): Promise<{
 export async function retryPendingPetpoojaOrdersWorker(): Promise<{
   retriedCount: number;
   failedCount: number;
+  rereadFailedCount?: number;
 }> {
   let retriedCount = 0;
   let failedCount = 0;
+  let rereadFailedCount = 0;
   const CLAIM_TTL_MS = 10 * 60 * 1000;
 
   // DISABLED BRIDGE: PETPOOJA_ENABLED=false must not touch the queue at all.
@@ -540,6 +542,7 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
         retriedCount++;
       } else {
         let isBusyDeferred = false;
+        let rereadFailed = false;
         if (res.status === "fulfilled" && !res.value) {
           if (wasPushDeferredBusy(doc.id)) {
             isBusyDeferred = true;
@@ -557,13 +560,21 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
               if (freshData.petpoojaPushClaimedAt && Date.now() - pushClaimedAt < CLAIM_TTL_MS) {
                 isBusyDeferred = true;
               }
-            } catch {}
+            } catch (rereadErr: any) {
+              rereadFailed = true;
+              logger.error(
+                `[Petpooja Retry Worker] Order ${doc.id} busy-deferral re-read failed (code ${rereadErr?.code ?? "unknown"}):`,
+                rereadErr?.message || rereadErr
+              );
+            }
           }
         }
         if (isBusyDeferred) {
           logger.info(
             `[Petpooja Retry Worker] Order ${doc.id} push deferred due to in-flight push, skipping failedCount increment`
           );
+        } else if (rereadFailed) {
+          rereadFailedCount++;
         } else {
           failedCount++;
           if (res.status === "rejected") {
@@ -722,5 +733,7 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
     }
   }
 
-  return { retriedCount, failedCount };
+  return rereadFailedCount > 0
+    ? { retriedCount, failedCount, rereadFailedCount }
+    : { retriedCount, failedCount };
 }
