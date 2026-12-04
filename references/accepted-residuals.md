@@ -127,17 +127,24 @@ deferred, and the owner / next step. Nothing here is a secret; no tokens.
 - **Reopen trigger:** A build/type error or an SDK major that changes module
   entry points. Routine bumps are no longer a migration.
 
-## 11. Rate limiting — per-instance budget multiplier (Accepted 2026-12-04)
+## 11. Rate limiting — per-instance budget multiplier (Partly addressed 2026-12-05)
 
-- **Severity:** Operational (accepted)
-- **Impact:** Rate limiting is per-instance (in-memory), so the effective
-  budget is up to `maxInstances`× the stated budget. Authenticated callers are
-  now keyed by `uid` (NAT fairness), and the OTP/quote routes have stricter
-  budgets.
-- **Why deferred:** A global quota needs an external store; the per-instance
-  budget with uid keying is the shipped trade-off.
-- **Next step / owner:** Backend — move the counters to an external store when
-  a global quota is required.
+- **Status:** The strict lanes are now global; the general limiter remains
+  per-instance by design.
+- **Impact:** The general 100/15-min limiter is still in-memory, so its effective
+  budget is up to `maxInstances`× (documented). The four expensive/guessable
+  lanes — `/orders/verifyDeliveryOtp` and the three quote routes — now also
+  consume a Firestore counter (`rate_limits/{sha256(key)[:32]}`) inside one
+  transaction, so their 20/15-min cap holds across instances. Raw IPs, uids and
+  order ids are never persisted; the document id is a hash. A datastore failure
+  falls back to the in-memory decision, logs the code, and pages once per lane
+  per window, so availability does not depend on the counter store.
+- **Cost:** 1 read + 1 write per admitted strict request; a denied request costs
+  1 read.
+- **TTL:** Enabled (`expiresAt`, ACTIVE) on prod and staging; runbook §10 records
+  the command.
+- **Next step / owner:** Backend — move the general limiter to an external store
+  only if a global cap on all traffic is required.
 
 ## 12. Typed gateway errors still forward the provider message (Accepted 2026-12-04)
 
@@ -234,16 +241,20 @@ deferred, and the owner / next step. Nothing here is a secret; no tokens.
 - **Next step / owner:** Backend / product — deduplicate the status
   vocabulary and add a ratings reader.
 
-## 20. Admin dashboard store scoping relies on `store.id` (Open 2026-12-04)
+## 20. Admin dashboard store scoping relies on `store.id` (Addressed 2026-12-05)
 
-- **Status:** Open 2026-12-04. The dead collection-group path was removed; the
-  dashboard now queries the root `orders` collection by `store.id`.
-- **Impact:** On staging, 145 of 173 orders carry `store.id`, 43 carry only
-  `storeId`, and 119 carry `branchId`. Store-scoped dashboard counts therefore
-  omit orders written before the `store` object existed. Scoping by `branchId`
-  (or backfilling `store.id`) would make the counts exact.
-- **Verified:** The previous fallback also filtered on `store.id` client-side,
-  so this is preserved behaviour, not a regression; the change removes a query
-  that always failed with `FAILED_PRECONDITION`.
-- **Next step / owner:** Partner admin / data — scope the dashboard by branch,
-  or backfill `store.id` on historical orders.
+- **Status:** Store-scoped dashboard reads now take the union of the linked
+  branch and the store id, deduped by document id.
+- **What changed:** A store resolves to `partnerBranchId` (legacy `branchId`
+  fallback) through one shared rule; the dashboard then issues two single-field
+  equality queries — `branchId == linkedBranch` and `store.id == storeId` — and
+  merges them. Branch-only orders (26+ on staging) are now counted, and nothing
+  previously counted disappears. Offsets are a single Firestore read, cached per
+  dashboard service instance; a relink takes effect on reload. Unlinked stores
+  keep the `store.id`-only path.
+- **Residual:** Orders carrying only `storeId` (43 of 173 on staging, legacy
+  shape; current writers stamp `store` and `branchId`) are still outside the
+  union. Adding a third query was rejected as a 50% read increase for legacy
+  staging rows; production starts empty and current writers are covered.
+- **Verified:** The dead collection-group path stays removed; the union issue
+  adds no composite index requirement.
