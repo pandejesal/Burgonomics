@@ -2258,9 +2258,21 @@ export async function handlePetpoojaWebhook(
     doc: any;
     kind: "client-callback" | "client-legacy";
   }> = [];
-  for (const candidate of clientCandidates) {
-    const snap = await db.collection("orders").doc(candidate.ref).get();
-    if (!snap.exists) continue;
+  // ONE batched read for every client reference the callback carries: they used
+  // to be fetched one at a time, on a path that runs for every POS callback.
+  // `getAllDocs` preserves request order (and degrades to per-ref reads where
+  // getAll is unavailable), so the pairing below is positional.
+  const clientRefs = clientCandidates.map((candidate) =>
+    db.collection("orders").doc(candidate.ref)
+  );
+  const clientSnaps: Array<DocumentSnapshotLike | undefined> = await getAllDocs(
+    db,
+    clientRefs
+  );
+  for (let index = 0; index < clientCandidates.length; index++) {
+    const candidate = clientCandidates[index];
+    const snap = clientSnaps[index];
+    if (!snap || !snap.exists) continue;
     const docBranch = String(((snap.data() || {}) as any).branchId ?? "");
     if (scopedBranchId && docBranch !== scopedBranchId) {
       // Contradictory client ref/outlet: PARK. Falling through to the POS-id

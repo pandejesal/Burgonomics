@@ -315,6 +315,19 @@ function resolvePushStock(
 }
 
 /**
+ * One product document as observed by the pre-run catalogue snapshot: the stock
+ * state the §22 keep/unknown flags inherit, and the fields the delist/restore
+ * pass decides on. `owned` mirrors `isSyncOwnedProduct` at snapshot time.
+ */
+interface CatalogueRow {
+  ref: any;
+  itemId: string;
+  inStock: unknown;
+  delisted: boolean;
+  owned: boolean;
+}
+
+/**
  * Synchronizes menu from Petpooja endpoint into the canonical `products`
  * collection — the single menu source both apps read (Partner filters by
  * `branchId`, Delivery by `restId`). `petpoojaItemId` is the join key for
@@ -614,6 +627,10 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
   // order push reads outlet-proven ids instead of assuming unrelated defaults;
   // unsupported rows are counted honestly and NEVER silently dropped.
   const taxCatalogue = captureTaxCatalogue(menuData.taxes);
+  // ONE lookup for the whole push: the per-item loop asks twice per item whether
+  // a tax id names a captured row, and re-scanning `rows` for each of those
+  // asks made that quadratic in the catalogue.
+  const taxCatalogueRowIds = new Set(taxCatalogue.rows.map((row) => row.id));
   let itemsTaxInclusiveTrueCount = 0;
   let itemsTaxInclusiveUnknownCount = 0;
   let itemTaxIdsUnresolvableCount = 0;
@@ -640,6 +657,27 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
     }
   };
 
+  /**
+   * Docs written by the staging DEMO menu loader deliberately borrow unused
+   * sandbox item ids, so they carry a `petpoojaItemId` and would otherwise be
+   * delisted on every sandbox push. This tag is their definitive protection.
+   */
+  const DELIST_EXCLUDED_TAG = "qa_20261102_demo_menu";
+
+  /**
+   * True when this document is one this sync owns for this branch. Declared
+   * here because the pre-run catalogue snapshot decides ownership for the
+   * delist pass from the same rows it hands the stock resolver.
+   */
+  const isSyncOwnedProduct = (dd: any): boolean => {
+    if (!dd || typeof dd !== "object") return false;
+    if (dd.isCombo === true) return false;
+    if (dd.branchId !== branchId) return false;
+    if (dd.demoMenuLoad === DELIST_EXCLUDED_TAG) return false;
+    const pid = dd.petpoojaItemId ? String(dd.petpoojaItemId) : "";
+    return pid !== "";
+  };
+
   // OBSERVABILITY ONLY — nothing below influences a single product document.
   // A real push carried `"in_stock": "2"` on all 166 items; the old whitelist
   // mapped that to `inStock: false`, so the whole catalogue rendered Sold Out
@@ -661,7 +699,6 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
   // the sync needs the state already on this branch's product docs. Read once
   // per run (only when a flag actually asks for it) instead of one get per SKU.
   const currentStockByItemId: Map<string, unknown> = new Map();
-  let currentStockLoaded = false;
   let currentStockReadFailed = false;
   const unknownInStockValues: Record<string, number> = {};
   let unknownInStockCount = 0;
@@ -669,9 +706,27 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
   // pre-run state read failed. Counted so the sync log can say so.
   let stockStateUnverifiedCount = 0;
 
-  const loadCurrentStock = async (): Promise<void> => {
-    if (currentStockLoaded) return;
-    currentStockLoaded = true;
+  /**
+   * Pre-run catalogue snapshot — ONE paginated read of this branch's products,
+   * answering BOTH questions the sync has about existing docs:
+   *   - `currentStockByItemId`: each POS item's `inStock` (§22 keep/unknown), and
+   *   - `catalogueRows`: which owned docs are absent from the feed (delist),
+   *     back in it (restore), or already delisted and dark (leave alone).
+   *
+   * They used to be two separate walks of the same collection on the normal
+   * path, so every push read the whole catalogue twice.
+   */
+  const catalogueRows: CatalogueRow[] = [];
+  let catalogueLoaded = false;
+  let catalogueReadFailed = false;
+  let catalogueReadError: any = null;
+
+  // Runs BEFORE any write, so the "current state" is always the state before
+  // this push, never this run's own half-committed batches on a >500-SKU
+  // catalogue.
+  const loadCatalogueSnapshot = async (): Promise<void> => {
+    if (catalogueLoaded) return;
+    catalogueLoaded = true;
     try {
       const PAGE = 500;
       let lastDoc: any = null;
@@ -689,7 +744,15 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
         for (const d of docs) {
           const dd = (d.data() as any) || {};
           const pid = dd.petpoojaItemId ? String(dd.petpoojaItemId) : "";
-          if (pid) currentStockByItemId.set(pid, dd.inStock);
+          if (!pid) continue;
+          currentStockByItemId.set(pid, dd.inStock);
+          catalogueRows.push({
+            ref: d.ref,
+            itemId: pid,
+            inStock: dd.inStock,
+            delisted: dd.delistedFromPos === true || dd.ghostRetired === true,
+            owned: isSyncOwnedProduct(dd),
+          });
         }
         if (docs.length < PAGE) break;
         lastDoc = docs[docs.length - 1];
@@ -699,8 +762,12 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       // The state never loaded, so every keep/unknown item is treated as a
       // FRESH doc — i.e. it stays sellable. That is the correct failure
       // direction here: "the vendor did not assert a stock state" must never
-      // become "the catalogue is Sold Out". Reported, never swallowed.
+      // become "the catalogue is Sold Out". Reported, never swallowed. The
+      // delist pass fails closed on the same flag, exactly as it did when its
+      // own read failed.
+      catalogueReadFailed = true;
       currentStockReadFailed = true;
+      catalogueReadError = err;
       console.warn(
         `[Petpooja Menu Sync] could not read existing stock state for branch ${branchId}:`,
         err?.message || err
@@ -708,18 +775,20 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
     }
   };
 
-  // Read the pre-run stock state ONCE, before anything is written, when any line
+  // Read the pre-run catalogue ONCE, before anything is written, when any line
   // in this feed does not assert a stock state (§22 "Do Not Track" or an unknown
-  // value). Doing it up front — rather than lazily inside the write loop — means
-  // the "current state" is always the state BEFORE this push, never this run's
-  // own half-committed batches on a >500-SKU catalogue.
+  // value) OR when the live delist/restore pass will need the owned rows. An
+  // empty feed is excluded: it prunes nothing and needs no stock state, so it
+  // must cost no catalogue read at all.
   const feedNeedsCurrentStock = Array.isArray(items)
     ? items.some((item: any) => {
         const flag = resolvePushStockFlag(item?.in_stock);
         return flag === "keep" || flag === "unknown";
       })
     : false;
-  if (feedNeedsCurrentStock) await loadCurrentStock();
+  const needsCatalogueSnapshot =
+    feedNeedsCurrentStock || (!config.mock.petpoojaPos && items.length > 0);
+  if (needsCatalogueSnapshot) await loadCatalogueSnapshot();
 
   for (const item of items) {
     // Census bucket. Normalised ONLY for grouping (`String(value)`), so "2"
@@ -837,7 +906,7 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
     if (taxInclusive === null) itemsTaxInclusiveUnknownCount++;
     for (const taxId of itemTaxIds) {
       seenTaxGroupIds.add(taxId);
-      if (!taxCatalogue.rows.some((row) => row.id === taxId)) {
+      if (!taxCatalogueRowIds.has(taxId)) {
         itemTaxIdsUnresolvableCount++;
       }
     }
@@ -850,7 +919,7 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       taxInclusive === true ||
       (taxCatalogue.rows.length > 0 &&
         itemTaxIds.length > 0 &&
-        itemTaxIds.some((taxId) => !taxCatalogue.rows.some((row) => row.id === taxId)));
+        itemTaxIds.some((taxId) => !taxCatalogueRowIds.has(taxId)));
 
     // Record-only: keep the raw-price hazard visible even though
     // `resolvePushStock` now blocks every unpriced item from sale.
@@ -1065,22 +1134,11 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
   const DELIST_MAX_PRUNE_SHARE = 0.2;
   /** Firestore caps a batch at 500 writes; prune writes are chunked to match. */
   const DELIST_BATCH_LIMIT = 500;
-  const DELIST_EXCLUDED_TAG = "qa_20261102_demo_menu";
 
   let prunedCount = 0;
   let restoredCount = 0;
   let skippedPruneReason: string | null = null;
   let pruneRefused = false;
-
-  /** True when this document is one this sync owns for this branch. */
-  const isSyncOwnedProduct = (dd: any): boolean => {
-    if (!dd || typeof dd !== "object") return false;
-    if (dd.isCombo === true) return false;
-    if (dd.branchId !== branchId) return false;
-    if (dd.demoMenuLoad === DELIST_EXCLUDED_TAG) return false;
-    const pid = dd.petpoojaItemId ? String(dd.petpoojaItemId) : "";
-    return pid !== "";
-  };
 
   /** Merge-write a set of delist/restore patches in ≤500-write batches. */
   const commitPatches = async (
@@ -1114,60 +1172,64 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
     });
   } else {
     try {
+      // The snapshot is the pre-run state and MUST have been read before the
+      // merge: reading it afterwards would report this run's own writes as
+      // "current". Unreachable by construction (a non-mock run with a non-empty
+      // feed always takes the snapshot), and it fails closed into the
+      // prune-failure path below rather than trusting a half-known catalogue.
+      if (!catalogueLoaded) {
+        throw new Error("catalogue snapshot was not read before the merge");
+      }
+      if (catalogueReadFailed) {
+        throw catalogueReadError || new Error("catalogue snapshot read failed");
+      }
+
       const feedIds = new Set(validItemIds);
-      // Paginated by doc id: a single page would leave SKUs past the window
-      // orderable forever on catalogs bigger than the page.
-      const DELIST_PAGE = 500;
-      let lastDoc: any = null;
-      // Two-phase on purpose: collect first, so a refused pass writes nothing.
+      // Two-phase on purpose: classify first, so a refused pass writes nothing.
       const delistCandidates: any[] = [];
       const restoreCandidates: any[] = [];
-      let knownActiveItems = 0;
+      /** Feed ids whose existing doc this sync does NOT own (combo / demo). */
+      const feedIdsNotOwned = new Set<string>();
+      const ownedFeedIds = new Set<string>();
 
-      for (;;) {
-        let pageQuery: any = db
-          .collection("products")
-          .where("branchId", "==", branchId)
-          .orderBy("__name__")
-          .limit(DELIST_PAGE);
-        if (lastDoc && typeof pageQuery.startAfter === "function") {
-          pageQuery = pageQuery.startAfter(lastDoc);
-        }
-        const existingSnap = await pageQuery.get();
-        const docs = existingSnap.docs || [];
-        for (const d of docs) {
-          const dd = (d.data() as any) || {};
-          if (!isSyncOwnedProduct(dd)) continue;
-          const pid = String(dd.petpoojaItemId);
-          // The legacy tombstone flag counts as already-delisted, so an old
-          // marker is neither re-written nor allowed to inflate the denominator.
-          const alreadyDelisted = dd.delistedFromPos === true || dd.ghostRetired === true;
-
-          if (feedIds.has(pid)) {
-            // Back in the feed → clear the delist marker. The ingest loop has
-            // already taken this SKU's stock from the push.
-            if (alreadyDelisted) restoreCandidates.push(d.ref);
-            // A feed-present SKU is live catalogue and must count toward the
-            // denominator, or the share guard would compare a feed only against
-            // the SKUs it omits.
-            knownActiveItems++;
+      for (const row of catalogueRows) {
+        if (feedIds.has(row.itemId)) {
+          if (!row.owned) {
+            // A doc this sync does not own (a combo, a demo-tagged doc). It is
+            // never delisted, restored or counted — same exclusion as before.
+            feedIdsNotOwned.add(row.itemId);
             continue;
           }
-
-          // Already delisted, still absent, AND still out of stock: nothing to
-          // write, and counting it would inflate the denominator until the
-          // guard refused every pass. The `inStock === false` half matters: if
-          // staff re-listed this SKU while the POS still omits it, skipping
-          // unconditionally would leave it orderable forever.
-          if (alreadyDelisted && dd.inStock === false) continue;
-
-          knownActiveItems++;
-          delistCandidates.push(d.ref);
+          // Back in the feed → clear the delist marker. The ingest loop has
+          // already taken this SKU's stock from the push.
+          if (row.delisted) restoreCandidates.push(row.ref);
+          ownedFeedIds.add(row.itemId);
+          continue;
         }
-        if (docs.length < DELIST_PAGE) break;
-        lastDoc = docs[docs.length - 1];
-        if (!lastDoc || typeof pageQuery.startAfter !== "function") break;
+
+        if (!row.owned) continue;
+
+        // Already delisted, still absent, AND still out of stock: nothing to
+        // write, and counting it would inflate the denominator until the guard
+        // refused every pass. The `inStock === false` half matters: if staff
+        // re-listed this SKU while the POS still omits it, skipping
+        // unconditionally would leave it orderable forever.
+        if (row.delisted && row.inStock === false) continue;
+
+        delistCandidates.push(row.ref);
       }
+
+      // A feed-present SKU is live catalogue and must count toward the
+      // denominator, or the share guard would compare a feed only against the
+      // SKUs it omits. Feed SKUs with no pre-existing doc are created by this
+      // run's own merge, so they belong to the catalogue too — only ids an
+      // unowned doc already claims are excluded.
+      let newFeedSkus = 0;
+      for (const itemId of feedIds) {
+        if (!ownedFeedIds.has(itemId) && !feedIdsNotOwned.has(itemId)) newFeedSkus++;
+      }
+      const knownActiveItems =
+        ownedFeedIds.size + newFeedSkus + delistCandidates.length;
 
       // The guard's memory of the catalogue size, observed by this run.
       observedItemCount = knownActiveItems;
