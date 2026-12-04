@@ -63,12 +63,50 @@ export function isServiceRefusal(error: unknown): boolean {
   return REFUSAL_MESSAGE_PREFIXES.some((prefix) => message.startsWith(prefix));
 }
 
+/**
+ * Errors built from a PAYMENT PROVIDER's HTTP response (the Razorpay refund
+ * wrapper, the SDK's order-create failure) are tagged by the client that
+ * received them: `gatewayStatus`/`statusCode` keep the provider's HTTP status
+ * (the claim-release classifier reads them) and `message` keeps the provider's
+ * description FOR THE LOG. The marker is what tells the route helper that the
+ * text and the status describe the provider, not this service, so the client
+ * gets a fixed surface instead.
+ *
+ * Never set this on a refusal we authored: those must keep speaking.
+ */
+export interface ProviderFailureSurface {
+  /** 502/503 — the provider is upstream of us and failed. */
+  status?: number;
+  /** The ONLY text the caller sees. Must be a literal. */
+  message: string;
+  /** Stable machine-readable code for the same failure. */
+  code: string;
+}
+
+const DEFAULT_PROVIDER_FAILURE: Required<ProviderFailureSurface> = {
+  status: 502,
+  message: "Payment provider request failed — please retry shortly.",
+  code: "PAYMENT_PROVIDER_ERROR",
+};
+
+/** True when the thrown value came from a provider HTTP response. */
+export function isProviderOriginError(error: unknown): boolean {
+  const origin = (error as { providerOrigin?: unknown } | null)?.providerOrigin;
+  return typeof origin === "string" && origin.length > 0;
+}
+
 export interface RouteErrorSurface extends InternalErrorSurface {
   /**
    * Fields the TYPED body carries. Never applied to the opaque 500: a failure we
    * did not author must not shape the response beyond status + fixed message.
    */
   extra?: Record<string, unknown>;
+  /**
+   * The fixed surface a PROVIDER-ORIGIN error answers with. Omit for the shared
+   * 502 `PAYMENT_PROVIDER_ERROR` default; set it where the route documents its
+   * own provider code (refund's 502 `REFUND_GATEWAY_FAILED`).
+   */
+  providerFailure?: ProviderFailureSurface;
   /**
    * Set ONLY where the route's own status mapping falls back to a 4xx for an
    * error it does not recognise (verifyPayment's `: 400`, assignRole/revokeRole's
@@ -92,7 +130,10 @@ export interface RouteErrorSurface extends InternalErrorSurface {
  *     message (that text IS the client contract);
  *   • only where the site says so (`opaqueWhenUntyped`), an error the service did
  *     not author — mapped to a 4xx by a fallback — is answered as the crash it
- *     is instead of being dressed up as a refusal.
+ *     is instead of being dressed up as a refusal;
+ *   • a PROVIDER-origin error (marked by the client that received the provider's
+ *     response) never speaks: its status and description are logged and the
+ *     route's fixed provider surface answers instead.
  */
 export function respondRouteError(
   res: Response,
@@ -100,6 +141,15 @@ export function respondRouteError(
   status: number,
   surface: RouteErrorSurface
 ): void {
+  // A PROVIDER's refusal/fault is never echoed: `message` is the provider's
+  // description and `statusCode` its HTTP status. Log both (an operator needs
+  // them) and answer the route's fixed provider surface. Checked BEFORE the
+  // status branches so a provider error mapped to 500 by a route's allowlist is
+  // still answered as the upstream failure it is.
+  if (isProviderOriginError(error)) {
+    respondProviderError(res, error, surface);
+    return;
+  }
   if (status === 500) {
     respondInternalError(res, error, surface);
     return;
@@ -111,5 +161,40 @@ export function respondRouteError(
   const raw = (error as { message?: unknown } | null)?.message;
   const message = typeof raw === "string" && raw.length > 0 ? raw : surface.message;
   res.status(status).json({ error: message, ...(surface.extra ?? {}) });
+}
+
+/**
+ * Answers a provider-origin failure with a fixed body.
+ *
+ * The log line carries the provider name, the provider status and the
+ * description the client must never see — and nothing else: the wrapper bounds
+ * the description, and no request/response payload body is ever attached here.
+ */
+function respondProviderError(
+  res: Response,
+  error: unknown,
+  surface: RouteErrorSurface
+): void {
+  const provider = String((error as { providerOrigin?: unknown }).providerOrigin);
+  const rawStatus = (error as { gatewayStatus?: unknown; statusCode?: unknown } | null);
+  const providerStatus = Number(rawStatus?.gatewayStatus ?? rawStatus?.statusCode);
+  const description = (error as { message?: unknown } | null)?.message;
+  // Bounded like the wrapper: the description is the provider's own text, and
+  // nothing request- or payload-derived is ever appended here.
+  const loggedDescription =
+    typeof description === "string" && description.length > 0
+      ? description.slice(0, 500)
+      : "no description";
+  console.error(
+    `[${surface.scope}] provider ${provider} failed` +
+      `${Number.isFinite(providerStatus) ? ` (status ${providerStatus})` : ""}: ` +
+      loggedDescription
+  );
+
+  const failure = surface.providerFailure ?? DEFAULT_PROVIDER_FAILURE;
+  res.status(failure.status ?? DEFAULT_PROVIDER_FAILURE.status).json({
+    error: failure.message,
+    code: failure.code,
+  });
 }
 

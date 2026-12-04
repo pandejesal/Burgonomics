@@ -1075,6 +1075,14 @@ app.post("/payments/createPaymentOrder", optionalAuth, validateBody(createPaymen
       message: "Failed to create payment order",
       code: "PAYMENT_ORDER_FAILED",
       extra: { ...(err?.code ? { code: err.code } : {}) },
+      // Gateway order creation is an upstream provider call: a provider-origin
+      // failure keeps the route's documented retryable 503, with OUR text.
+      providerFailure: {
+        status: 503,
+        message:
+          "Payment gateway is temporarily unavailable — please retry checkout (you will not be charged twice).",
+        code: "PAYMENT_ORDER_FAILED",
+      },
     });
   }
 });
@@ -1223,6 +1231,17 @@ app.post(
         message: "Refund failed",
         code: "REFUND_FAILED",
         extra: { code: err?.code },
+        // A proven gateway rejection (provider-origin) keeps the route's
+        // documented 502 `REFUND_GATEWAY_FAILED` contract, with fixed text —
+        // never the gateway's description. A provider error that is UNCERTAIN
+        // is answered locally (409 REFUND_RECONCILIATION_REQUIRED) and carries
+        // no marker, so it keeps its own message.
+        providerFailure: {
+          status: 502,
+          message:
+            "Refund was refused by the payment provider and no money was moved. Retry or reconcile before issuing another refund.",
+          code: "REFUND_GATEWAY_FAILED",
+        },
       });
     }
   }
