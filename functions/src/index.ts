@@ -24,6 +24,7 @@ import {
 import { corsOriginError } from "./core/cors";
 import { resolveClientAddress } from "./core/clientAddress";
 import { isJsonBodyMediaType, normalizeJsonMediaType } from "./core/jsonMediaType";
+import { respondInternalError } from "./core/httpErrors";
 
 // Modules
 import {
@@ -307,8 +308,9 @@ function enforceProductionKeysOnce(): void {
 // UNBOUNDED. HMAC verification and event-id dedup refuse FORGED events; they do
 // nothing about a flood of well-formed ones from one address, and each accepted
 // delivery can write an audit row and read the datastore. Webhooks therefore get
-// their own, looser budget, keyed on the same client identity, and evaluated
-// before any webhook handler runs.
+// their own, looser budget, keyed on the provider's egress ADDRESS (a provider
+// never presents a Firebase ID token), and evaluated before any webhook handler
+// runs.
 //
 // ONE predicate now decides what a webhook path IS, and BOTH limiters use it
 // (Muse review, findings 1 and 2):
@@ -365,16 +367,95 @@ const GENERAL_RATE_LIMIT_MAX = 100;
 const WEBHOOK_RATE_LIMIT_MAX = 600;
 
 /**
- * One trusted hop (Cloud Run's front end). It appends the real client as the
- * RIGHTMOST X-Forwarded-For entry, so a client-sent leading entry cannot spoof
- * identity; `true` would trust any chain. Shared by both limiters so a caller is
- * always the same identity in each — extracted rather than duplicated so the two
- * budgets can never disagree about WHO they are counting.
+ * The IP half of a caller's identity: one trusted hop (Cloud Run's front end).
+ * It appends the real client as the RIGHTMOST X-Forwarded-For entry, so a
+ * client-sent leading entry cannot spoof identity; `true` would trust any chain.
+ *
+ * This is the WHOLE identity for the webhook budget (providers publish from
+ * shared egress addresses and never present a Firebase ID token) and the
+ * fallback for anonymous callers on every other budget — one helper, so the
+ * address part can never be computed two different ways.
  */
-function rateLimitClientKey(req: Request): string {
+function rateLimitIpKey(req: Request): string {
   return ipKeyGenerator(
     resolveClientAddress(req.headers["x-forwarded-for"], req.socket?.remoteAddress)
   );
+}
+
+/**
+ * The identity a general/route budget counts against.
+ *
+ * An IP is a poor bucket: a carrier NAT, a campus or an office puts an unbounded
+ * number of real people behind one address, so one of them can spend everyone
+ * else's budget. A VERIFIED uid is per-person, so authenticated callers are
+ * keyed on `uid:<uid>` and anonymous callers keep the rightmost-XFF address.
+ *
+ * The uid is never taken from the token text: `resolveRateLimitIdentity` below
+ * verifies the token with the Admin SDK before stamping it, so a caller cannot
+ * mint a fresh bucket without a token Firebase signs, and cannot claim someone
+ * else's.
+ *
+ * HONEST LIMIT — this is a burst damper, not a global quota. The counters live
+ * in this instance's memory and the API runs with `maxInstances: 20`, so the
+ * effective ceiling per window is up to 20x the numbers in this file (20 x 100
+ * for one anonymous address, 20 x 100 for one uid whose traffic spreads across
+ * instances). Nothing here pretends otherwise, and no external counter store is
+ * added for it: a real global budget needs Redis/Firestore-backed counters and
+ * would put a network hop on every request.
+ */
+function rateLimitClientKey(req: Request): string {
+  const uid = (req as AuthenticatedRequest & { rateLimitUid?: string }).rateLimitUid;
+  if (typeof uid === "string" && uid) return `uid:${uid}`;
+  return rateLimitIpKey(req);
+}
+
+/**
+ * Resolves the caller's uid ONCE, ahead of the limiter, so the key generator can
+ * see it (the limiter runs before any route's auth middleware, so `req.user`
+ * does not exist yet).
+ *
+ * Ordering matters: this is mounted AFTER the App Check guard, so a request App
+ * Check already refused never triggers token verification. The cost that
+ * remains is one extra LOCAL signature check per authenticated request
+ * (`checkRevoked = false`, no network round trip); `requireAuth` still performs
+ * the authoritative, revocation-checking verification downstream and remains
+ * the only thing that decides access.
+ *
+ * Verification matches `optionalAuth`: signature check with
+ * `checkRevoked = false`. A missing or unverifiable token simply leaves the
+ * caller on the IP key — this middleware can never reject a request or influence
+ * an auth decision; it only names the bucket. Skipped for exactly the paths the
+ * general limiter skips, so provider webhooks keep their egress-IP identity and
+ * /health + /config/app pay nothing.
+ */
+async function resolveRateLimitIdentity(
+  req: Request,
+  _res: Response,
+  next: NextFunction
+): Promise<void> {
+  if (isWebhookRateLimitedPath(req.path) || isPublicRateLimitExempt(req.path)) {
+    next();
+    return;
+  }
+  const header = req.headers.authorization;
+  if (header && header.startsWith("Bearer ")) {
+    const token = header.slice("Bearer ".length).trim();
+    if (token) {
+      try {
+        // Deferred import: `core/firebase` is already in the graph through
+        // core/middleware, so this costs a resolved promise after the first call.
+        const { auth } = await import("./core/firebase");
+        const decoded = await auth.verifyIdToken(token, false);
+        if (decoded?.uid) {
+          (req as AuthenticatedRequest & { rateLimitUid?: string }).rateLimitUid = decoded.uid;
+        }
+      } catch {
+        // Unverifiable token: anonymous for budgeting purposes. Auth still
+        // decides, and still answers 401 exactly as before.
+      }
+    }
+  }
+  next();
 }
 
 /** True for a path the webhook budget applies to. Shared by BOTH limiters. */
@@ -390,8 +471,11 @@ function isPublicRateLimitExempt(path: string): boolean {
 
 const limiter = rateLimit({
   windowMs: RATE_LIMIT_WINDOW_MS,
-  max: GENERAL_RATE_LIMIT_MAX, // limit each IP to 100 requests per windowMs
-  message: { error: "Too many requests from this IP, please try again later" },
+  // 100 per window per caller identity: `uid:<uid>` when the request carries a
+  // verifiable token (resolveRateLimitIdentity stamps it), else the rightmost
+  // XFF address. See rateLimitClientKey for the per-instance multiplier.
+  max: GENERAL_RATE_LIMIT_MAX,
+  message: { error: "Too many requests, please try again later", code: "RATE_LIMITED" },
   standardHeaders: true,
   legacyHeaders: false,
   keyGenerator: rateLimitClientKey,
@@ -428,17 +512,112 @@ const webhookLimiter = rateLimit({
   },
   standardHeaders: true,
   legacyHeaders: false,
-  keyGenerator: rateLimitClientKey,
+  // Providers never present a Firebase ID token, so the webhook budget stays
+  // keyed on the provider's egress ADDRESS — the identity that actually matters
+  // for a shared callback origin, and deliberately not the uid-aware key.
+  keyGenerator: rateLimitIpKey,
   validate: { forwardedHeader: false },
   // Only webhook paths are counted here; every other route is the general
   // limiter's job (and /health + /config/app are exempt from both).
   skip: (req) => !isWebhookRateLimitedPath(req.path),
 });
 
+/**
+ * S2 — a much smaller budget for the routes that are either EXPENSIVE or
+ * GUESSABLE. The general 100/15-min budget is far too generous for a 4-digit
+ * delivery code (10,000 candidates) or for a route that reads a catalogue and
+ * may call a courier provider.
+ */
+const ROUTE_RATE_LIMIT_MAX = 20;
+
+/**
+ * Delivery-OTP attempts: 20 per 15 minutes per (source address, order).
+ *
+ * Keyed on the order ON PURPOSE (the admin's finding): one staff terminal is
+ * shared by a whole shift, so a uid key would let one operator spend the
+ * terminal's attempts, while an order-only key would let one address hammer
+ * every order in the system. The per-order lockout in the service remains the
+ * real guard — this only bounds the work one address can ask for on one order.
+ *
+ * `orderId` comes from the parsed body (body parsing is app-level, so it is
+ * available here) and is bounded before it becomes a map key: an unbounded
+ * caller-controlled string would let a flood allocate one counter per request.
+ */
+const otpAttemptLimiter = rateLimit({
+  windowMs: RATE_LIMIT_WINDOW_MS,
+  max: ROUTE_RATE_LIMIT_MAX,
+  message: {
+    error: "Too many delivery-code attempts for this order, please try again later",
+    code: "OTP_RATE_LIMITED",
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req: Request) => {
+    const raw = (req.body as Record<string, unknown> | undefined)?.orderId;
+    const orderId = typeof raw === "string" ? raw.slice(0, 128) : "";
+    return `otp:${rateLimitIpKey(req)}:${orderId}`;
+  },
+  validate: { forwardedHeader: false },
+});
+
+/**
+ * Quote surfaces: 20 per 15 minutes per (identity, route).
+ *
+ * The normalized path is part of the key, so the three quote routes never share
+ * a counter: a customer refreshing a coupon preview cannot 429 the dispatch
+ * quote that is trying to book their rider. Evaluated BEFORE validation, so a
+ * flood of malformed bodies is throttled instead of being re-priced for free.
+ */
+const quoteRateLimiter = rateLimit({
+  windowMs: RATE_LIMIT_WINDOW_MS,
+  max: ROUTE_RATE_LIMIT_MAX,
+  message: { error: "Too many quote requests, please try again later", code: "QUOTE_RATE_LIMITED" },
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req: Request) =>
+    `quote:${normalizedPath(req.path)}:${rateLimitClientKey(req)}`,
+  validate: { forwardedHeader: false },
+});
+
 // Exported for behavioural route tests (they drive the real middleware chain
 // with stubbed services instead of pinning handler source text).
 export const app = express();
 app.set("trust proxy", 1);
+
+// S7 — baseline transport hardening, first in the chain so EVERY outcome
+// (including a 503 fail-closed, a 404 and an error) carries it:
+//   • `x-powered-by` advertises the runtime and version for no benefit;
+//   • `nosniff` stops a browser from re-interpreting a JSON body as HTML/script;
+//   • `no-referrer` keeps order ids and tokens out of a third party's Referer;
+//   • HSTS is ignored over plain HTTP (so dev/localhost are unaffected) and
+//     pins HTTPS once a browser has seen it from Cloud Run's TLS front end.
+app.disable("x-powered-by");
+app.use((_req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("Strict-Transport-Security", "max-age=15552000; includeSubDomains");
+  next();
+});
+
+/**
+ * S6 — nothing on this API is publicly cacheable except the two bootstrap
+ * endpoints. A user-specific body (preferences, coupons, statements, order
+ * state) sitting in a browser cache or an intermediary's is a cross-account
+ * disclosure on a shared device, and this API has no cacheable public content.
+ *
+ * Same two paths the limiters exempt (public and identical for every caller),
+ * but for a different reason — kept as its own predicate so the two policies
+ * never get merged by mistake.
+ */
+function isPublicCacheablePath(path: string): boolean {
+  return PUBLIC_RATE_LIMIT_EXEMPT_PATHS.has(normalizedPath(path));
+}
+app.use((req, res, next) => {
+  if (!isPublicCacheablePath(req.path)) {
+    res.setHeader("Cache-Control", "no-store, private");
+  }
+  next();
+});
 
 // Fail-closed production-key guard (see enforceProductionKeysOnce above): the
 // first request through this process boots the assert, so a misconfigured
@@ -467,65 +646,6 @@ app.use(
     credentials: true,
   })
 );
-
-app.use(limiter);
-// Webhook budget, applied to webhook paths only (the general limiter above
-// skips exactly those). Placed here — before body parsing and long before any
-// route — so a refused delivery never reaches a parser or a handler.
-app.use(webhookLimiter);
-
-// NOTE: body parsing is registered once, in `apiBodyParsers` below, BEFORE the
-// route definitions. Do not reintroduce a parser here.
-
-/**
- * JSON body errors must fail CLOSED in the API's own contract, not as Express's
- * default HTML page. Two distinct cases:
- *  - malformed JSON: 400 with a machine code, so a client can react;
- *  - oversized body: 413 (the parser's real verdict), never a 5xx.
- *
- * NOTE (deliberate): the parser still runs before auth, because the webhook
- * routes need the raw bytes and their signature covers the body. A caller can
- * therefore force parsing up to the 2 MB cap before authentication. That is
- * bounded and rate-limited above, and is recorded as a hardening note rather
- * than pretending auth precedes parsing.
- */
-const jsonBodyErrorHandler = (err: any, _req: any, res: any, next: any) => {
-  if (!err) return next();
-  const type = String(err?.type || "");
-  if (type === "entity.parse.failed") {
-    res.status(400).json({ error: "Malformed JSON body", code: "INVALID_JSON" });
-    return;
-  }
-  if (type === "entity.too.large") {
-    res.status(413).json({ error: "Request body too large", code: "PAYLOAD_TOO_LARGE" });
-    return;
-  }
-  next(err);
-};
-
-// Body parsing for the API routes is installed as ONE router BEFORE the route
-// definitions. An earlier revision registered `express.json()` after the routes,
-// so malformed JSON was rejected by the per-route parser and Express answered
-// with its default HTML page instead of this module's JSON contract.
-//
-// Cycle 10 (2026-11-24): a comma-joined media type (`application/json,
-// application/json`) makes `type-is` skip parsing, and every route then sees a
-// `{}` body - a field-level 400 on checkout for a pure transport fault. The
-// matcher below accepts a list made entirely of JSON media types, because
-// already-shipped APKs and cached bundles carry the defect and must keep working;
-// a list mixing JSON with another type is refused with a typed 415.
-const rawBodyCapture = (req: any, _res: any, buf: Buffer) => {
-  req.rawBody = buf;
-};
-const apiBodyParsers = express.Router();
-apiBodyParsers.use(normalizeJsonMediaType() as any);
-apiBodyParsers.use(
-  express.json({ limit: "2mb", verify: rawBodyCapture, type: isJsonBodyMediaType as any })
-);
-apiBodyParsers.use(jsonBodyErrorHandler as any);
-app.use(apiBodyParsers);
-
-const REGION = "asia-south1";
 
 // App Check attestation on app-originated routes only (monitor by default,
 // enforced with APP_CHECK_ENFORCEMENT=true). Webhooks and /health are
@@ -628,6 +748,73 @@ app.use(
   requireAppCheck
 );
 
+// App Check runs BEFORE the limiter and before body parsing: an un-attested
+// request to an enrolled route is refused for the cost of a header check, and
+// — the reason it sits above `resolveRateLimitIdentity` — no ID token is ever
+// verified for traffic App Check already rejected (pinned by
+// tests/orders.createWalkIn-appcheck.test.ts).
+//
+// Identity next (stamps the verified uid the limiters key on), then the budgets.
+app.use(resolveRateLimitIdentity);
+app.use(limiter);
+// Webhook budget, applied to webhook paths only (the general limiter above
+// skips exactly those). Placed here — before body parsing and long before any
+// route — so a refused delivery never reaches a parser or a handler.
+app.use(webhookLimiter);
+
+// NOTE: body parsing is registered once, in `apiBodyParsers` below, BEFORE the
+// route definitions. Do not reintroduce a parser here.
+
+/**
+ * JSON body errors must fail CLOSED in the API's own contract, not as Express's
+ * default HTML page. Two distinct cases:
+ *  - malformed JSON: 400 with a machine code, so a client can react;
+ *  - oversized body: 413 (the parser's real verdict), never a 5xx.
+ *
+ * NOTE (deliberate): the parser still runs before auth, because the webhook
+ * routes need the raw bytes and their signature covers the body. A caller can
+ * therefore force parsing up to the 2 MB cap before authentication. That is
+ * bounded and rate-limited above, and is recorded as a hardening note rather
+ * than pretending auth precedes parsing.
+ */
+const jsonBodyErrorHandler = (err: any, _req: any, res: any, next: any) => {
+  if (!err) return next();
+  const type = String(err?.type || "");
+  if (type === "entity.parse.failed") {
+    res.status(400).json({ error: "Malformed JSON body", code: "INVALID_JSON" });
+    return;
+  }
+  if (type === "entity.too.large") {
+    res.status(413).json({ error: "Request body too large", code: "PAYLOAD_TOO_LARGE" });
+    return;
+  }
+  next(err);
+};
+
+// Body parsing for the API routes is installed as ONE router BEFORE the route
+// definitions. An earlier revision registered `express.json()` after the routes,
+// so malformed JSON was rejected by the per-route parser and Express answered
+// with its default HTML page instead of this module's JSON contract.
+//
+// Cycle 10 (2026-11-24): a comma-joined media type (`application/json,
+// application/json`) makes `type-is` skip parsing, and every route then sees a
+// `{}` body - a field-level 400 on checkout for a pure transport fault. The
+// matcher below accepts a list made entirely of JSON media types, because
+// already-shipped APKs and cached bundles carry the defect and must keep working;
+// a list mixing JSON with another type is refused with a typed 415.
+const rawBodyCapture = (req: any, _res: any, buf: Buffer) => {
+  req.rawBody = buf;
+};
+const apiBodyParsers = express.Router();
+apiBodyParsers.use(normalizeJsonMediaType() as any);
+apiBodyParsers.use(
+  express.json({ limit: "2mb", verify: rawBodyCapture, type: isJsonBodyMediaType as any })
+);
+apiBodyParsers.use(jsonBodyErrorHandler as any);
+app.use(apiBodyParsers);
+
+const REGION = "asia-south1";
+
 app.get("/health", (_req, res) => {
   res.status(200).json({ status: "healthy", timestamp: new Date().toISOString(), service: "burgonomics-api" });
 });
@@ -728,6 +915,7 @@ app.post("/checkout/fees", requireAuth, validateBody(checkoutFeesSchema), async 
 app.post(
   "/coupons/quote",
   optionalAuth,
+  quoteRateLimiter,
   validateBody(couponQuoteSchema),
   handleCouponQuote
 );
@@ -976,7 +1164,11 @@ app.post("/petpooja/stockWebhook", verifyPetpoojaAuth, async (req, res) => {
       itemId: summariseStockItemRef(p.item_id ?? p.itemID ?? p.itemId ?? null),
       detail: err?.message,
     });
-    res.status(500).json({ error: err.message || "Stock webhook failed" });
+    respondInternalError(res, err, {
+      scope: "petpooja/stockWebhook",
+      message: "Stock webhook failed",
+      code: "STOCK_WEBHOOK_FAILED",
+    });
   }
 });
 
@@ -1081,7 +1273,13 @@ app.post("/petpooja/webhook", verifyPetpoojaAuth, async (req, res) => {
       orderId: p.order_id ?? p.clientOrderID ?? p.client_order_id ?? null,
       detail: err?.message,
     });
-    res.status(500).json({ error: err.message || "Petpooja webhook failed" });
+    respondInternalError(res, err, {
+      // Reachable WITHOUT a credential (the documented bare Get Store Status
+      // read), which is exactly why the failure text must not be the error's.
+      scope: "petpooja/webhook",
+      message: "Petpooja webhook failed",
+      code: "PETPOOJA_WEBHOOK_FAILED",
+    });
   }
 });
 
@@ -1270,7 +1468,7 @@ app.post(
 // 3. PORTER DELIVERY ROUTES
 // ==========================================
 
-app.post("/porter/quote", optionalAuth, validateBody(porterQuoteSchema), async (req: AuthenticatedRequest, res) => {
+app.post("/porter/quote", optionalAuth, quoteRateLimiter, validateBody(porterQuoteSchema), async (req: AuthenticatedRequest, res) => {
   try {
     const { assertDispatchReadinessIfRequired } = await loadDispatchReadiness();
     const { getDeliveryQuote } = await loadPorter();
@@ -1406,7 +1604,7 @@ function sendDispatchError(res: Response, err: any, fallback: string): void {
   res.status(status).json({ error: err?.message || fallback, ...extra });
 }
 
-app.post("/dispatch/quote", optionalAuth, validateBody(dispatchQuoteSchema), async (req: AuthenticatedRequest, res) => {
+app.post("/dispatch/quote", optionalAuth, quoteRateLimiter, validateBody(dispatchQuoteSchema), async (req: AuthenticatedRequest, res) => {
   try {
     const { dispatchQuote } = await loadDispatch();
     const quote = await dispatchQuote(req.body);
@@ -1794,6 +1992,10 @@ app.post("/orders/verifyDeliveryOtp",
   // order to DELIVERED with a guessed 4-digit code.
   requireAuth,
   requireRole(["brand_owner", "developer", "branch_owner", "branch_staff"]),
+  // S2: 20 attempts / 15 min / (address, order), ahead of body validation so a
+  // malformed flood is refused instead of replayed. The service's own per-order
+  // lockout is untouched and remains the authoritative guard.
+  otpAttemptLimiter,
   validateBody(verifyDeliveryOtpSchema),
   async (req: AuthenticatedRequest, res) => {
     try {
@@ -2078,7 +2280,11 @@ app.post(
       const result = await createTicket({ ...req.body, customerId, caller: req.user });
       res.status(200).json(result);
     } catch (err: any) {
-      res.status(500).json({ error: err.message || "Failed to create support ticket" });
+      respondInternalError(res, err, {
+        scope: "tickets/create",
+        message: "Failed to create support ticket",
+        code: "TICKET_CREATE_FAILED",
+      });
     }
   }
 );
@@ -2145,7 +2351,11 @@ app.post(
       });
       res.status(201).json({ id });
     } catch (err: any) {
-      res.status(500).json({ error: err.message || "Failed to record feedback" });
+      respondInternalError(res, err, {
+        scope: "support/feedback",
+        message: "Failed to record feedback",
+        code: "FEEDBACK_WRITE_FAILED",
+      });
     }
   }
 );
@@ -2167,7 +2377,11 @@ app.post("/tickets/message", requireAuth, validateBody(ticketMessageSchema), asy
     const result = await addTicketMessage({ ...req.body, senderId, senderRole, caller });
     res.status(200).json(result);
   } catch (err: any) {
-    res.status(500).json({ error: err.message || "Failed to add message" });
+    respondInternalError(res, err, {
+      scope: "tickets/message",
+      message: "Failed to add message",
+      code: "TICKET_MESSAGE_FAILED",
+    });
   }
 });
 
@@ -2222,7 +2436,11 @@ app.post(
       const result = await escalateTicket({ ...req.body, escalatedBy, caller });
       res.status(200).json(result);
     } catch (err: any) {
-      res.status(500).json({ error: err.message || "Failed to escalate ticket" });
+      respondInternalError(res, err, {
+        scope: "tickets/escalate",
+        message: "Failed to escalate ticket",
+        code: "TICKET_ESCALATE_FAILED",
+      });
     }
   }
 );
@@ -2365,7 +2583,11 @@ app.post(
       // instead of a false "success" it could not support.
       res.status(200).json({ success: report.delivered, inboxPersisted: report.inboxPersisted });
     } catch (err: any) {
-      res.status(500).json({ error: err.message || "Failed to dispatch notification" });
+      respondInternalError(res, err, {
+        scope: "notifications/dispatch",
+        message: "Failed to dispatch notification",
+        code: "NOTIFICATION_DISPATCH_FAILED",
+      });
     }
   }
 );
@@ -2427,7 +2649,13 @@ app.post("/notifications/unregisterToken", requireAuth, validateBody(unregisterT
     const result = await unregisterDeviceToken({ token, uid: req.user?.uid });
     res.status(200).json(result);
   } catch (err: any) {
-    res.status(500).json({ error: err.message || "Failed to unregister token" });
+    // Fixed body: the transaction's own text (token ids, path, Firestore
+    // verdict) must not leak to the client; the detail is logged instead.
+    respondInternalError(res, err, {
+      scope: "notifications/unregisterToken",
+      message: "Failed to unregister token",
+      code: "TOKEN_UNREGISTER_FAILED",
+    });
   }
 });
 
@@ -2539,7 +2767,11 @@ app.post("/notifications/subscribe", requireAuth, validateBody(topicSubscription
     const failures = results.filter((r) => r.failureCount > 0).length;
     res.status(200).json({ success: failures === 0, subscribed: clean, failures });
   } catch (err: any) {
-    res.status(500).json({ error: err.message || "Failed to subscribe topics" });
+    respondInternalError(res, err, {
+      scope: "notifications/subscribe",
+      message: "Failed to subscribe topics",
+      code: "TOPIC_SUBSCRIBE_FAILED",
+    });
   }
 });
 
@@ -2576,7 +2808,11 @@ app.post("/notifications/unsubscribe", requireAuth, validateBody(topicSubscripti
     const failures = results.filter((r) => r.failureCount > 0).length;
     res.status(200).json({ success: failures === 0, unsubscribed: clean, failures });
   } catch (err: any) {
-    res.status(500).json({ error: err.message || "Failed to unsubscribe topics" });
+    respondInternalError(res, err, {
+      scope: "notifications/unsubscribe",
+      message: "Failed to unsubscribe topics",
+      code: "TOPIC_UNSUBSCRIBE_FAILED",
+    });
   }
 });
 
@@ -2592,7 +2828,11 @@ app.post(
       const result = await setUserCustomClaims(req.body, req.user as any);
       res.status(200).json(result);
     } catch (err: any) {
-      res.status(500).json({ error: err.message || "Failed to set custom claims" });
+      respondInternalError(res, err, {
+        scope: "auth/setClaims",
+        message: "Failed to set custom claims",
+        code: "SET_CLAIMS_FAILED",
+      });
     }
   }
 );
@@ -2719,7 +2959,11 @@ app.post(
       const result = await verifyBonusEligibility(phone, uid);
       res.status(200).json({ eligible: result.eligible === true });
     } catch (err: any) {
-      res.status(500).json({ error: err.message || "Failed to verify bonus eligibility" });
+      respondInternalError(res, err, {
+        scope: "auth/verifyBonusEligibility",
+        message: "Failed to verify bonus eligibility",
+        code: "BONUS_ELIGIBILITY_FAILED",
+      });
     }
   }
 );
@@ -2757,6 +3001,47 @@ app.post(
 );
 
 registerResolveStoreWriteRoute(app);
+
+/**
+ * S5 — the API answers JSON for EVERY outcome, including "no such route" and an
+ * unhandled throw.
+ *
+ * Express's defaults are an HTML page for an unknown path (an app client gets
+ * markup where it expects a body it can parse) and, under
+ * NODE_ENV=development, a full stack trace for a thrown error. Neither belongs
+ * on a public surface, and the second is a disclosure of file paths, library
+ * versions and internal call structure.
+ */
+export const apiNotFoundHandler = (_req: Request, res: Response): void => {
+  res.status(404).json({ error: "Not found", code: "NOT_FOUND" });
+};
+app.use(apiNotFoundHandler);
+
+/**
+ * Terminal error middleware. It MUST keep four parameters: that arity is how
+ * Express recognises an error handler (three would make it another normal
+ * middleware and the error would fall through to Express's HTML page).
+ *
+ * The body is constant in every environment — development included, because a
+ * stack is not part of a wire contract and "it only leaks in dev" stops being
+ * true the first time a staging deploy is reachable. The real error is logged.
+ */
+export const apiErrorHandler = (
+  err: unknown,
+  _req: Request,
+  res: Response,
+  next: NextFunction
+): void => {
+  if (res.headersSent) {
+    // The response already started; the only correct move is to let Express
+    // destroy the connection rather than append half a second body to it.
+    next(err);
+    return;
+  }
+  console.error("[api] unhandled request error:", err);
+  res.status(500).json({ error: "Internal server error" });
+};
+app.use(apiErrorHandler);
 
 // Primary HTTP Entrypoint with Cloud Functions v2 resource bounds
 export const api = onRequest(
