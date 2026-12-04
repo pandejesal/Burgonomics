@@ -174,10 +174,23 @@ describe("/auth/migrateGuest route wiring (M4)", () => {
     expect(await res.json()).toMatchObject({ code: "CALLER_TARGET_MISMATCH" });
   });
 
-  it("maps an unexpected failure to a fail-closed 500", async () => {
+  it("maps an unexpected failure to a fail-closed 500 with no internals in the body", async () => {
+    // FIX-H1: this used to assert the body carried "firestore unavailable" —
+    // i.e. the raw backend text. The contract is now an opaque body; the detail
+    // is still recorded server-side.
+    const logged: unknown[][] = [];
+    vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      logged.push(args);
+    });
+
     migrateGuestAccount.mockRejectedValueOnce(new Error("firestore unavailable"));
     const res = await postMigrateGuest({ permanentUid: "body_uid" });
     expect(res.status).toBe(500);
-    expect(await res.json()).toMatchObject({ error: "firestore unavailable" });
+    const body = await res.json();
+    expect(body).toEqual({ error: "Failed to migrate guest session", code: "MIGRATE_GUEST_FAILED" });
+    expect(JSON.stringify(body)).not.toContain("firestore unavailable");
+    expect(
+      logged.map((args) => args.map((value) => String(value)).join(" ")).join("\n")
+    ).toContain("firestore unavailable");
   });
 });

@@ -1,7 +1,8 @@
 import type { Response } from "express";
 
 /**
- * SEC-H1: the ONLY shape a handler may answer an unhandled failure with.
+ * FIX-H1 (and the twelve unconditional sites before it): the ONLY shape a
+ * handler may answer an unhandled failure with.
  *
  * Before this helper, twelve catch blocks answered `{ error: err.message }`.
  * That message is Firestore's ("7 PERMISSION_DENIED: Missing or insufficient
@@ -36,3 +37,79 @@ export function respondInternalError(
   console.error(`[${surface.scope}] request failed:`, error);
   res.status(500).json({ error: surface.message, code: surface.code });
 }
+
+/**
+ * The denial wording this codebase attaches to a DELIBERATE refusal rather than
+ * to a crash: `staffErrorStatus` maps "Unauthorized"/"Forbidden" to 401/403, and
+ * the claims service throws "Permission denied: ..." for a role refusal. These
+ * are the only message prefixes that are ever allowed on the wire — the check is
+ * deliberately prefix-anchored and case-sensitive so a backend string such as
+ * Firestore's "7 PERMISSION_DENIED: ..." cannot match it.
+ */
+const REFUSAL_MESSAGE_PREFIXES = ["Unauthorized", "Forbidden", "Permission denied"] as const;
+
+/**
+ * True when the thrown value is a refusal the SERVICE authored, i.e. it carries
+ * an HTTP status the service deliberately attached, or it uses one of the
+ * denial prefixes above. Everything else — a Firestore PERMISSION_DENIED, a
+ * provider SDK error, a TypeError from a bad assumption — is an internal
+ * failure whose text must never reach the client.
+ */
+export function isServiceRefusal(error: unknown): boolean {
+  const status = (error as { statusCode?: unknown } | null)?.statusCode;
+  if (typeof status === "number" && status >= 400 && status < 600) return true;
+  const message = (error as { message?: unknown } | null)?.message;
+  if (typeof message !== "string") return false;
+  return REFUSAL_MESSAGE_PREFIXES.some((prefix) => message.startsWith(prefix));
+}
+
+export interface RouteErrorSurface extends InternalErrorSurface {
+  /**
+   * Fields the TYPED body carries. Never applied to the opaque 500: a failure we
+   * did not author must not shape the response beyond status + fixed message.
+   */
+  extra?: Record<string, unknown>;
+  /**
+   * Set ONLY where the route's own status mapping falls back to a 4xx for an
+   * error it does not recognise (verifyPayment's `: 400`, assignRole/revokeRole's
+   * `: 400`). There, an unrecognised error is a crash wearing a 4xx, so it is
+   * answered as one. Sites whose 4xx fallback IS the contract (resolveKot's 409,
+   * the divergence 409) leave this off: their service refusals are plain Errors
+   * and must keep their status and wording.
+   */
+  opaqueWhenUntyped?: boolean;
+}
+
+/**
+ * The one way a route catch block answers a thrown service error.
+ *
+ * `status` stays the caller's own mapping — this helper never invents a status,
+ * so no route's documented contract changes. What it decides is whether the
+ * error is ALLOWED to speak:
+ *   • a 500 means "this route crashed": the body is the fixed message + code and
+ *     `error` is logged, whatever the throw said;
+ *   • a 4xx/5xx the service deliberately chose keeps its status and its literal
+ *     message (that text IS the client contract);
+ *   • only where the site says so (`opaqueWhenUntyped`), an error the service did
+ *     not author — mapped to a 4xx by a fallback — is answered as the crash it
+ *     is instead of being dressed up as a refusal.
+ */
+export function respondRouteError(
+  res: Response,
+  error: unknown,
+  status: number,
+  surface: RouteErrorSurface
+): void {
+  if (status === 500) {
+    respondInternalError(res, error, surface);
+    return;
+  }
+  if (surface.opaqueWhenUntyped === true && !isServiceRefusal(error)) {
+    respondInternalError(res, error, surface);
+    return;
+  }
+  const raw = (error as { message?: unknown } | null)?.message;
+  const message = typeof raw === "string" && raw.length > 0 ? raw : surface.message;
+  res.status(status).json({ error: message, ...(surface.extra ?? {}) });
+}
+

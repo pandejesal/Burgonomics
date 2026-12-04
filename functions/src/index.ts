@@ -24,7 +24,7 @@ import {
 import { corsOriginError } from "./core/cors";
 import { resolveClientAddress } from "./core/clientAddress";
 import { isJsonBodyMediaType, normalizeJsonMediaType } from "./core/jsonMediaType";
-import { respondInternalError } from "./core/httpErrors";
+import { respondInternalError, respondRouteError } from "./core/httpErrors";
 
 // Modules
 import {
@@ -531,32 +531,30 @@ const webhookLimiter = rateLimit({
 const ROUTE_RATE_LIMIT_MAX = 20;
 
 /**
- * Delivery-OTP attempts: 20 per 15 minutes per (source address, order).
+ * Delivery-OTP attempts: 20 per 15 minutes per SOURCE ADDRESS.
  *
- * Keyed on the order ON PURPOSE (the admin's finding): one staff terminal is
- * shared by a whole shift, so a uid key would let one operator spend the
- * terminal's attempts, while an order-only key would let one address hammer
- * every order in the system. The per-order lockout in the service remains the
- * real guard — this only bounds the work one address can ask for on one order.
+ * Keyed on the address only — deliberately NOT on the body's `orderId`. An
+ * earlier revision folded the id into the key, which handed the budget to the
+ * attacker: one address reset it with every fresh random id, and each distinct
+ * id also allocated a new MemoryStore entry that survived the whole window
+ * (unbounded key cardinality from a single client).
  *
- * `orderId` comes from the parsed body (body parsing is app-level, so it is
- * available here) and is bounded before it becomes a map key: an unbounded
- * caller-controlled string would let a flood allocate one counter per request.
+ * Per-ORDER protection is the service's own lockout
+ * (`orders/{id}.deliveryOtpAttempts` / `deliveryOtpLockedUntil`, proven by
+ * tests/orders.delivery-handover.test.ts). That is authoritative: it lives with
+ * the order, survives an IP change and cannot be reset from the wire. This
+ * limiter is only the coarse damper in front of that work.
  */
 const otpAttemptLimiter = rateLimit({
   windowMs: RATE_LIMIT_WINDOW_MS,
   max: ROUTE_RATE_LIMIT_MAX,
   message: {
-    error: "Too many delivery-code attempts for this order, please try again later",
+    error: "Too many delivery-code attempts from this address, please try again later",
     code: "OTP_RATE_LIMITED",
   },
   standardHeaders: true,
   legacyHeaders: false,
-  keyGenerator: (req: Request) => {
-    const raw = (req.body as Record<string, unknown> | undefined)?.orderId;
-    const orderId = typeof raw === "string" ? raw.slice(0, 128) : "";
-    return `otp:${rateLimitIpKey(req)}:${orderId}`;
-  },
+  keyGenerator: (req: Request) => `otp:${rateLimitIpKey(req)}`,
   validate: { forwardedHeader: false },
 });
 
@@ -870,8 +868,14 @@ app.post("/payments/createPaymentOrder", optionalAuth, validateBody(createPaymen
   } catch (err: any) {
     // Pass through service status codes (400 validation, 503 retryable
     // outage — the client retries the SAME idempotencyKey, never a fresh one).
+    // A 500 is not a contract: it gets the fixed body (FIX-H1).
     const status = err.statusCode === 400 || err.statusCode === 404 || err.statusCode === 409 || err.statusCode === 503 ? err.statusCode : 500;
-    res.status(status).json({ error: err.message || "Failed to create payment order", ...(err.code ? { code: err.code } : {}) });
+    respondRouteError(res, err, status, {
+      scope: "payments/createPaymentOrder",
+      message: "Failed to create payment order",
+      code: "PAYMENT_ORDER_FAILED",
+      extra: { ...(err?.code ? { code: err.code } : {}) },
+    });
   }
 });
 
@@ -900,9 +904,11 @@ app.post("/checkout/fees", requireAuth, validateBody(checkoutFeesSchema), async 
       err.statusCode === 503
         ? err.statusCode
         : 500;
-    res.status(status).json({
-      error: err.message || "Failed to resolve checkout fees",
-      ...(err.code ? { code: err.code } : {}),
+    respondRouteError(res, err, status, {
+      scope: "checkout/fees",
+      message: "Failed to resolve checkout fees",
+      code: "CHECKOUT_FEES_FAILED",
+      extra: { ...(err?.code ? { code: err.code } : {}) },
     });
   }
 });
@@ -985,7 +991,15 @@ app.post("/payments/verifyPayment", optionalAuth, validateBody(verifyPaymentSche
     if (err.statusCode === 202 && Number.isFinite(err.retryAfterMs)) {
       res.setHeader("Retry-After", String(Math.ceil(err.retryAfterMs / 1000)));
     }
-    res.status(status).json({ error: err.message || "Payment verification failed", code: err.code });
+    // The `: 400` fallback exists for a service refusal without a status, not
+    // for a crash: an untyped throw is answered as the 500 it is (FIX-H1).
+    respondRouteError(res, err, status, {
+      scope: "payments/verifyPayment",
+      message: "Payment verification failed",
+      code: "PAYMENT_VERIFY_FAILED",
+      extra: { code: err?.code },
+      opaqueWhenUntyped: true,
+    });
   }
 });
 
@@ -1003,7 +1017,12 @@ app.post(
       // 409 already-refunded, 502 gateway failure) so the UI can distinguish
       // "already refunded — do not retry" from retryable outages.
       const status = err.statusCode === 400 || err.statusCode === 404 || err.statusCode === 409 || err.statusCode === 502 ? err.statusCode : 500;
-      res.status(status).json({ error: err.message || "Refund failed", code: err.code });
+      respondRouteError(res, err, status, {
+        scope: "payments/refund",
+        message: "Refund failed",
+        code: "REFUND_FAILED",
+        extra: { code: err?.code },
+      });
     }
   }
 );
@@ -1025,7 +1044,11 @@ app.post(
       res.status(200).json(result);
     } catch (err: any) {
       const status = err.statusCode === 404 || err.statusCode === 409 ? err.statusCode : staffErrorStatus(err, 500);
-      res.status(status).json({ error: err.message || "Failed to dispose refund request" });
+      respondRouteError(res, err, status, {
+        scope: "refunds/dispose",
+        message: "Failed to dispose refund request",
+        code: "REFUND_DISPOSE_FAILED",
+      });
     }
   }
 );
@@ -1045,7 +1068,11 @@ app.post(
       res.status(200).json(result);
     } catch (err: any) {
       const status = err.statusCode === 404 || err.statusCode === 409 ? err.statusCode : staffErrorStatus(err, 500);
-      res.status(status).json({ error: err.message || "Failed to resolve discrepancy" });
+      respondRouteError(res, err, status, {
+        scope: "discrepancies/resolve",
+        message: "Failed to resolve discrepancy",
+        code: "DISCREPANCY_RESOLVE_FAILED",
+      });
     }
   }
 );
@@ -1068,7 +1095,11 @@ app.post(
         err.statusCode === 400 || err.statusCode === 403 || err.statusCode === 409
           ? err.statusCode
           : 500;
-      res.status(status).json({ error: err.message || "Failed to invite staff member" });
+      respondRouteError(res, err, status, {
+        scope: "staff/invite",
+        message: "Failed to invite staff member",
+        code: "STAFF_INVITE_FAILED",
+      });
     }
   }
 );
@@ -1088,7 +1119,11 @@ app.post(
       res.status(200).json(result);
     } catch (err: any) {
       const status = err.statusCode === 400 ? err.statusCode : 500;
-      res.status(status).json({ error: err.message || "Failed to send broadcast" });
+      respondRouteError(res, err, status, {
+        scope: "notifications/broadcast",
+        message: "Failed to send broadcast",
+        code: "BROADCAST_FAILED",
+      });
     }
   }
 );
@@ -1112,7 +1147,11 @@ app.post(
       const result = await syncPetpoojaMenu(branchId, req.user);
       res.status(200).json(result);
     } catch (err: any) {
-      res.status(staffErrorStatus(err, 500)).json({ error: err.message || "Menu sync failed" });
+      respondRouteError(res, err, staffErrorStatus(err, 500), {
+        scope: "petpooja/syncMenu",
+        message: "Menu sync failed",
+        code: "MENU_SYNC_FAILED",
+      });
     }
   }
 );
@@ -1222,8 +1261,14 @@ app.post("/petpooja/menu-sync", verifyPetpoojaAuth, async (req, res) => {
     // malformed — do not retry". Answer 503 so it retries. Genuine caller errors
     // (missing rest_id) and malformed bodies keep their 400. The mapping lives in
     // menuSyncFailureStatus (menu-sync module) so it can be unit-tested without
-    // booting the app; the marker property, never the message text, decides it.
-    res.status(menuSyncFailureStatus(err)).json({ error: err.message || "Menu webhook failed" });
+    // booting the app; the marker property, never the message text, decides it —
+    // which is also why the marked refusals may keep their own wording (FIX-H1).
+    const status = menuSyncFailureStatus(err);
+    respondRouteError(res, err, status, {
+      scope: "petpooja/menu-sync",
+      message: "Menu webhook failed",
+      code: "MENU_WEBHOOK_FAILED",
+    });
   }
 });
 
@@ -1304,7 +1349,11 @@ app.post(
     } catch (err: any) {
       const status =
         err?.code === "KOT_IDEMPOTENCY_KEY_INVALID" ? 400 : staffErrorStatus(err, 500);
-      res.status(status).json({ error: err.message || "KOT push failed" });
+      respondRouteError(res, err, status, {
+        scope: "petpooja/pushOrder",
+        message: "KOT push failed",
+        code: "KOT_PUSH_FAILED",
+      });
     }
   }
 );
@@ -1332,7 +1381,11 @@ app.post(
       );
       res.status(200).json(result);
     } catch (err: any) {
-      res.status(staffErrorStatus(err, 409)).json({ error: err.message || "KOT reconciliation failed" });
+      respondRouteError(res, err, staffErrorStatus(err, 409), {
+        scope: "petpooja/resolveKot",
+        message: "KOT reconciliation failed",
+        code: "KOT_RECONCILE_FAILED",
+      });
     }
   }
 );
@@ -1360,7 +1413,11 @@ app.post(
       }
       res.status(200).json({ success: true });
     } catch (err: any) {
-      res.status(staffErrorStatus(err, 500)).json({ error: err.message || "Stock push failed" });
+      respondRouteError(res, err, staffErrorStatus(err, 500), {
+        scope: "petpooja/pushStock",
+        message: "Stock push failed",
+        code: "STOCK_PUSH_FAILED",
+      });
     }
   }
 );
@@ -1395,7 +1452,11 @@ app.post(
         res.status(409).json({ code: err?.code, error: err.message || "Divergence conflict" });
         return;
       }
-      res.status(status).json({ error: err.message || "Could not record POS divergence" });
+      respondRouteError(res, err, status, {
+        scope: "pos-sync/divergences/report",
+        message: "Could not record POS divergence",
+        code: "POS_DIVERGENCE_WRITE_FAILED",
+      });
     }
   }
 );
@@ -1417,7 +1478,11 @@ app.post(
         res.status(409).json({ code: err?.code, error: err.message || "Divergence conflict" });
         return;
       }
-      res.status(status).json({ error: err.message || "Could not clear POS divergence" });
+      respondRouteError(res, err, status, {
+        scope: "pos-sync/divergences/resolve",
+        message: "Could not clear POS divergence",
+        code: "POS_DIVERGENCE_CLEAR_FAILED",
+      });
     }
   }
 );
@@ -1459,7 +1524,11 @@ app.post(
         });
         return;
       }
-      res.status(status).json({ error: err.message || "Petpooja test runner failed" });
+      respondRouteError(res, err, status, {
+        scope: "petpooja/testRunner",
+        message: "Petpooja test runner failed",
+        code: "PETPOOJA_TEST_RUNNER_FAILED",
+      });
     }
   }
 );
@@ -1560,7 +1629,11 @@ app.post(
         err.statusCode === 404 || err.statusCode === 409
           ? err.statusCode
           : staffErrorStatus(err, 500);
-      res.status(status).json({ error: err.message || "Failed to cancel Porter booking" });
+      respondRouteError(res, err, status, {
+        scope: "porter/cancel",
+        message: "Failed to cancel Porter booking",
+        code: "PORTER_CANCEL_FAILED",
+      });
     }
   }
 );
@@ -1580,6 +1653,16 @@ function dispatchErrorStatus(err: any): number {
 
 function sendDispatchError(res: Response, err: any, fallback: string): void {
   const status = dispatchErrorStatus(err);
+  // FIX-H1: a 500 here means the dispatch lane crashed (no typed status, no
+  // recognizable refusal). The body must not carry what the throw said.
+  if (status === 500) {
+    respondInternalError(res, err, {
+      scope: "dispatch",
+      message: fallback,
+      code: "DISPATCH_FAILED",
+    });
+    return;
+  }
   if (status === 202) {
     res.setHeader("Retry-After", String(Math.ceil((err?.retryAfterMs || 2000) / 1000)));
   }
@@ -1735,7 +1818,11 @@ app.post("/dispatch/webhooks/borzo", async (req, res) => {
     await handleDispatchWebhook("borzo", rawBody, signature, req.body);
     res.status(200).json({ status: "success" });
   } catch (err: any) {
-    res.status(err?.statusCode || staffErrorStatus(err, 500)).json({ error: err.message || "Borzo webhook failed" });
+    respondRouteError(res, err, err?.statusCode || staffErrorStatus(err, 500), {
+      scope: "dispatch/webhooks/borzo",
+      message: "Borzo webhook failed",
+      code: "BORZO_WEBHOOK_FAILED",
+    });
   }
 });
 
@@ -1751,7 +1838,11 @@ app.post("/dispatch/webhooks/shadowfax", async (req, res) => {
     await handleDispatchWebhook("shadowfax", rawBody, signature, req.body);
     res.status(200).json({ status: "success" });
   } catch (err: any) {
-    res.status(err?.statusCode || staffErrorStatus(err, 500)).json({ error: err.message || "Shadowfax webhook failed" });
+    respondRouteError(res, err, err?.statusCode || staffErrorStatus(err, 500), {
+      scope: "dispatch/webhooks/shadowfax",
+      message: "Shadowfax webhook failed",
+      code: "SHADOWFAX_WEBHOOK_FAILED",
+    });
   }
 });
 
@@ -1964,7 +2055,11 @@ app.post("/porter/webhook", async (req, res) => {
     // retry a permanently-invalid request forever and ops sees a fake outage.
     // statusCode passthrough first (the handler sets 401 explicitly);
     // staffErrorStatus covers message-prefixed errors as fallback.
-    res.status((err as any)?.statusCode || staffErrorStatus(err, 500)).json({ error: err.message || "Porter webhook failed" });
+    respondRouteError(res, err, (err as any)?.statusCode || staffErrorStatus(err, 500), {
+      scope: "porter/webhook",
+      message: "Porter webhook failed",
+      code: "PORTER_WEBHOOK_FAILED",
+    });
   }
 });
 
@@ -2477,7 +2572,11 @@ app.post(
       const result = await adjustCustomerCoins(req.body, req.user);
       res.status(200).json(result);
     } catch (err: any) {
-      res.status(staffErrorStatus(err, 500)).json({ error: err.message || "Failed to adjust Grill Coins" });
+      respondRouteError(res, err, staffErrorStatus(err, 500), {
+        scope: "customers/adjustCoins",
+        message: "Failed to adjust Grill Coins",
+        code: "ADJUST_COINS_FAILED",
+      });
     }
   }
 );
@@ -2851,7 +2950,12 @@ app.post(
       res.status(200).json(result);
     } catch (err: any) {
       const status = err.message?.includes("Permission denied") ? 403 : 400;
-      res.status(status).json({ error: err.message || "Failed to assign user role" });
+      respondRouteError(res, err, status, {
+        scope: "auth/assignRole",
+        message: "Failed to assign user role",
+        code: "ASSIGN_ROLE_FAILED",
+        opaqueWhenUntyped: true,
+      });
     }
   }
 );
@@ -2869,7 +2973,12 @@ app.post(
       res.status(200).json(result);
     } catch (err: any) {
       const status = err.message?.includes("Permission denied") ? 403 : 400;
-      res.status(status).json({ error: err.message || "Failed to revoke user role" });
+      respondRouteError(res, err, status, {
+        scope: "auth/revokeRole",
+        message: "Failed to revoke user role",
+        code: "REVOKE_ROLE_FAILED",
+        opaqueWhenUntyped: true,
+      });
     }
   }
 );
@@ -2891,9 +3000,11 @@ app.post(
       // fail-closed 500 without leaking internals.
       const typed =
         typeof err?.statusCode === "number" && err.statusCode >= 400 && err.statusCode < 500;
-      res.status(typed ? err.statusCode : 500).json({
-        error: err?.message || "Failed to change staff access",
-        ...(typeof err?.code === "string" ? { code: err.code } : {}),
+      respondRouteError(res, err, typed ? err.statusCode : 500, {
+        scope: "auth/suspendStaff",
+        message: "Failed to change staff access",
+        code: "STAFF_SUSPEND_FAILED",
+        extra: { ...(typeof err?.code === "string" ? { code: err.code } : {}) },
       });
     }
   }
@@ -2935,9 +3046,11 @@ app.post(
         err.statusCode < 500
           ? err.statusCode
           : 500;
-      res.status(typed).json({
-        error: err.message || "Failed to migrate guest session",
-        ...(typeof err?.code === "string" && err.code ? { code: err.code } : {}),
+      respondRouteError(res, err, typed, {
+        scope: "auth/migrateGuest",
+        message: "Failed to migrate guest session",
+        code: "MIGRATE_GUEST_FAILED",
+        extra: { ...(typeof err?.code === "string" && err.code ? { code: err.code } : {}) },
       });
     }
   }
@@ -2992,9 +3105,11 @@ app.post(
       res.status(200).json(result);
     } catch (err: any) {
       const status = err?.statusCode === 401 ? 401 : 500;
-      res.status(status).json({
-        ...(status === 401 && err?.code ? { code: err.code } : {}),
-        error: err.message || "Failed to delete account",
+      respondRouteError(res, err, status, {
+        scope: "auth/deleteAccount",
+        message: "Failed to delete account",
+        code: "DELETE_ACCOUNT_FAILED",
+        extra: { ...(status === 401 && err?.code ? { code: err.code } : {}) },
       });
     }
   }
