@@ -53,6 +53,8 @@ on:
   # UTC. Scheduled runs need no permissions beyond the `contents: read` below.
   schedule:
     - cron: '0 3 * * 1'
+  # Manual trigger for the rules-drift sweep and an on-demand full run.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -209,6 +211,14 @@ jobs:
   # job fails loudly on the HTTP 404 - there is no silent skip in CI.
   firestore-rules-drift:
     name: Firestore rules drift (canonical + customer + partner)
+    # Scheduled/manual ONLY. The two mirrors live in separate repositories and
+    # can only be updated AFTER the canonical file is pushed here, so running
+    # this on push guarantees a red window on every rules change that no code
+    # can avoid (observed on 1a4bc01). The app repositories already compare
+    # their own mirror against this repository's main on every push, so drift is
+    # still enforced promptly; this job is the backstop for weeks with no app
+    # releases.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
