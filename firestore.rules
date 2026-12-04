@@ -1121,6 +1121,18 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // Global strict rate-limit counters (functions/src/core/rateLimitStore.ts).
+    // Server-only via the Admin SDK: the API's second gate consumes one unit
+    // per admitted strict-lane request in a single transaction. Document ids
+    // are SHA-256 hashes (first 32 hex chars) of the caller key — never a raw
+    // IP, uid, order id or path — and no client has any lane here. Denied
+    // explicitly rather than left to the default-deny fallback so a future
+    // overlapping allow is a review event. `expiresAt` carries a TTL policy
+    // (Runbook §10) so spent windows delete themselves instead of accumulating.
+    match /rate_limits/{docId} {
+      allow read, write: if false;
+    }
+
     // Branch launch announcements (partner useBranches broadcastLaunchAlert
     // addDoc â€” src/hooks/useBranches.ts:156-186). The companion call posts
     // /notifications/dispatch (partnerFunctionsApi.ts:809), and `upcoming_*`

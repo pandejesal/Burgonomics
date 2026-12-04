@@ -347,3 +347,46 @@ All remotes use clean `https://github.com/…` URLs (no tokens on disk —
 3. Remove `*/netlify/functions` once Firebase Functions serve all traffic.
 4. App Check enforcement, web-push client, branch-topic subscriptions (FCM gaps).
 5. Blaze app: not started (§1).
+
+## 10. Global strict rate limiting (OTP + quotes)
+
+The in-memory Express limiter shards its counters per instance and the API
+runs with `maxInstances: 20`, so a per-instance 20/15-min budget was really up
+to 20x that for traffic spread across instances. The four strict lanes — the
+guessable delivery-OTP attempt (`POST /orders/verifyDeliveryOtp`, 4-digit code)
+and the three expensive quote surfaces (`POST /coupons/quote`,
+`/porter/quote`, `/dispatch/quote`) — are therefore enforced GLOBALLY as well:
+after the in-memory limiter admits a request, a second gate
+(`functions/src/core/rateLimitStore.ts`) consumes one unit from a single
+shared document in `rate_limits/{docId}` in ONE Firestore transaction
+(`{count, windowStartMs, expiresAt}`, fixed 15-min window, reset to 1 on a new
+window). The general 100/15-min limiter stays per-instance BY DESIGN — it is a
+burst damper on every request, and a datastore round trip there would tax all
+traffic. Only admitted strict-lane requests pay the extra transaction.
+
+Privacy: `{docId}` is the SHA-256 hex of the caller key (first 32 chars).
+Raw IPs, uids, order ids and paths are hashed, never persisted — in the id or
+in any field. Client SDKs have no lane at all (`firestore.rules`:
+`allow read, write: if false` tripwire on `rate_limits/{docId}`).
+
+Failure policy: if the transaction rejects (unavailable, permission, timeout),
+the request is ADMITTED on the in-memory decision — a counter outage must not
+become a customer outage. The Firestore code is logged at error level and one
+`high`-severity snapshot (`dev_error_snapshots`, stable id
+`global-rate-limit-unavailable-<otp|quote>`, at most one per lane per window)
+pages so a persistent misconfiguration still surfaces. The per-order OTP
+lockout (`deliveryOtpAttempts` / `deliveryOtpLockedUntil`) is untouched and
+remains authoritative.
+
+Ops:
+
+```bash
+# Spent windows self-delete; enable once per project (and re-enable after any
+# collection-group TTL reset):
+gcloud firestore fields ttls update expiresAt --collection-group=rate_limits --enable-ttl
+```
+
+Cost: one strict-lane request = 1 transaction = 1 read + 1 write while under
+the cap; a request refused at the cap costs 1 read only (no write). At the
+20/15-min cap the ceiling per bucket per window is 20 writes + denied-reads —
+the gate cannot move the Firestore bill on its own.
