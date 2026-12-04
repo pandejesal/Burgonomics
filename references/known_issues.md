@@ -60,7 +60,7 @@
 | Porter Fare Quote Fail-Closed Architecture (R6) | Refactored `getDeliveryQuote` to strictly evaluate live quote responses with structured TTL metadata (`validForSeconds: 600`) | Logistics / Porter |
 | Razorpay Authoritative Webhook & Route Dedup (R16) | Guarded `attemptRouteTransfer` with idempotent state verification preventing duplicate transfers on re-opened browser sessions | Payments / Razorpay |
 | Auto-Refund Captured Pre-Check & Idempotency (R17/R18) | Verified captured payment pre-condition and structured caller-distinct refund idempotency keys (`refund_{orderId}_{context}`) | Payments / Razorpay |
-| Hybrid RBAC Security Gate (R21) | Enforced fresh Firestore `admins/{uid}` confirmation alongside token custom claims on sensitive money & credential writes | Security / RBAC |
+| Hybrid RBAC Security Gate (R21) | Enforced fresh Firestore `admins/{uid}` confirmation alongside token custom claims on sensitive money & credential writes. RESOLVED 2026-12-04: rules are now registry-only — `hasRole()` is `exists(admins/uid) && getAdminDoc().data.role in roles && staffActive()`, and the token-claim fallback was removed because rules cannot see refresh-token revocation (deployed hash `778f28bd`). Express `requireRole` remains claim-first but gated by `checkRevoked: true` + `isAccountActive`. | Security / RBAC |
 | Sensitive Catalog Rules Hardening (R22) | Locked `coupons` collection to server-only writes (`allow read, write: if false`) and auth-gated `petpooja_offers` | Security / Firestore Rules |
 
 ---
