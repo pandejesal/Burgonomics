@@ -27,6 +27,13 @@ export const MAX_RESPONSE_COMMENT_LENGTH = 280;
 export const MAX_TOP_TAGS = 10;
 
 const MAX_BRANCH_ID_LENGTH = 128;
+/** Read-side ceiling mirroring the writer's 40-char tag limit (orderRating.ts). */
+const MAX_RESPONSE_TAG_LENGTH = 40;
+/**
+ * Defensive ceiling above the writer's 5-tag cap: legacy or planted docs may
+ * hold more, but one doc can never inflate a 200-doc response unbounded.
+ */
+const MAX_RESPONSE_TAGS_PER_RATING = 20;
 
 export class RatingsReadError extends Error {
   readonly code: string;
@@ -178,7 +185,11 @@ export function normaliseRatingsLimit(raw: unknown): number {
   return Math.min(MAX_RATINGS_LIMIT, Math.max(1, parsed));
 }
 
-/** Remove duplicates, blank entries and non-strings within ONE document. */
+/**
+ * Remove duplicates, blank entries, non-strings and oversized values within
+ * ONE document, then cap the count. Stored data is untrusted on read: a planted
+ * doc must not echo a 5 KB tag into the partner response.
+ */
 function readTags(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
   const seen = new Set<string>();
@@ -186,9 +197,10 @@ function readTags(raw: unknown): string[] {
   for (const value of raw) {
     if (typeof value !== "string") continue;
     const tag = value.trim();
-    if (!tag || seen.has(tag)) continue;
+    if (!tag || tag.length > MAX_RESPONSE_TAG_LENGTH || seen.has(tag)) continue;
     seen.add(tag);
     tags.push(tag);
+    if (tags.length === MAX_RESPONSE_TAGS_PER_RATING) break;
   }
   return tags;
 }
@@ -225,9 +237,11 @@ function projectRating(
   doc: { id?: string; data: () => unknown }
 ): RecentRating | null {
   const data = (doc.data() || {}) as Record<string, unknown>;
-  const stars = Number(data.stars);
-  // A document without a valid score cannot be aggregated or displayed.
-  if (!Number.isInteger(stars) || stars < 1 || stars > 5) return null;
+  const stars = data.stars;
+  // A document without a NUMERIC 1..5 score cannot be aggregated or displayed.
+  // The writer enforces a number, so a stored "5" is malformed data: coercion
+  // must not let it move a partner-visible average.
+  if (typeof stars !== "number" || !Number.isInteger(stars) || stars < 1 || stars > 5) return null;
 
   const rawOrderId = typeof data.orderId === "string" ? data.orderId.trim() : "";
   const orderId = rawOrderId || String(doc.id ?? "");

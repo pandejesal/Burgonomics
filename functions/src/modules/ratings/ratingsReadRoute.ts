@@ -16,9 +16,13 @@ export const RATINGS_READ_PATH = "/admin/ratings";
  * limit, projection); the route only maps errors to statuses.
  *
  * 4xx refusals keep their typed `{ code, error }` body so the partner client
- * can react (pick a branch vs. ask for access). A 5xx is opaque: the real
- * error — including a Firestore missing-index URL — goes to the server log
- * only, never to the caller.
+ * can react (pick a branch vs. ask for access). The full code set is:
+ * 400 `BRANCH_REQUIRED` (brand admin / multi-branch caller omitted branchId),
+ * 400 `INVALID_BRANCH` (repeated `?branchId=` params, or one over 128 chars),
+ * 400 `INVALID_LIMIT` (non-integer `?limit=`), 401 `UNAUTHORIZED`, and
+ * 403 `BRANCH_FORBIDDEN` (branch outside the caller's assignments). A 5xx is
+ * opaque — the real error, including a Firestore missing-index URL, goes to
+ * the server log only, never to the caller — and carries `RATINGS_UNAVAILABLE`.
  */
 export async function handleReadBranchRatings(
   req: AuthenticatedRequest,

@@ -365,6 +365,43 @@ describe("GET /admin/ratings — aggregates", () => {
     expect((await res.json()).summary.averageStars).toBe(4.33);
   });
 
+  it("excludes malformed stars from the summary and the recent window", async () => {
+    const malformedStars: Array<[string, unknown]> = [
+      ["ord_zero", 0],
+      ["ord_nine", 9],
+      ["ord_string", "5"],
+      ["ord_hot", "hot"],
+    ];
+    for (const [orderId, stars] of malformedStars) {
+      seedRating(orderId, {
+        stars,
+        tags: [],
+        branchId: "branch_a",
+        createdAt: "2026-11-05T10:00:00.000Z",
+      });
+    }
+    seedRating("ord_valid", {
+      stars: 4,
+      tags: [],
+      branchId: "branch_a",
+      createdAt: "2026-11-04T10:00:00.000Z",
+    });
+
+    const res = await getRatings("branchId=branch_a", "staff-token");
+    expect(res.status).toBe(200);
+    const body = await res.json();
+
+    expect(body.summary.count).toBe(1);
+    expect(body.summary.averageStars).toBe(4);
+    expect(body.summary.distribution).toEqual({ "1": 0, "2": 0, "3": 0, "4": 1, "5": 0 });
+
+    const recentIds = body.recent.map((entry: any) => entry.orderId);
+    expect(recentIds).toEqual(["ord_valid"]);
+    for (const [orderId] of malformedStars) {
+      expect(recentIds).not.toContain(orderId);
+    }
+  });
+
   it("orders topTags by count then tag, and caps the list at 10", async () => {
     seedRating("ord_1", {
       stars: 4,
@@ -482,6 +519,70 @@ describe("GET /admin/ratings — recent window", () => {
   });
 });
 
+describe("GET /admin/ratings — defensive tag bounds", () => {
+  it("bounds echoed tags from a planted doc: strings only, <=40 chars, <=20 tags", async () => {
+    const hugeTag = "H".repeat(5000);
+    const plantedTags: unknown[] = [
+      ...Array.from({ length: 50 }, (_, index) => `tag-${String(index).padStart(2, "0")}`),
+      hugeTag,
+      42,
+      null,
+      { nested: "not a tag" },
+    ];
+    seedRating("ord_planted", {
+      stars: 5,
+      tags: plantedTags,
+      branchId: "branch_a",
+      createdAt: "2026-11-10T10:00:00.000Z",
+    });
+
+    const res = await getRatings("branchId=branch_a", "staff-token");
+    expect(res.status).toBe(200);
+
+    const raw = await res.text();
+    expect(raw.length).toBeLessThan(200 * 1024);
+    expect(raw).not.toContain(hugeTag);
+
+    const { recent, summary } = JSON.parse(raw);
+    const entry = recent.find((rating: any) => rating.orderId === "ord_planted");
+    expect(entry).toBeDefined();
+    expect(Array.isArray(entry.tags)).toBe(true);
+    expect(entry.tags).toHaveLength(20);
+    expect(entry.tags.every((tag: unknown) => typeof tag === "string")).toBe(true);
+    expect(entry.tags.every((tag: string) => tag.length > 0 && tag.length <= 40)).toBe(true);
+    expect(entry.tags).toEqual(
+      Array.from({ length: 20 }, (_, index) => `tag-${String(index).padStart(2, "0")}`)
+    );
+    expect(summary.count).toBe(1);
+  });
+
+  it("keeps a full 200-doc window with planted 5 KB tags under the response budget", async () => {
+    const hugeTag = "H".repeat(5000);
+    for (let index = 0; index < 200; index += 1) {
+      seedRating(`ord_flood_${index}`, {
+        stars: 4,
+        tags: [...Array.from({ length: 50 }, (_, tag) => `t${tag}`), hugeTag, 7, null],
+        branchId: "branch_a",
+        createdAt: `2026-11-${String((index % 28) + 1).padStart(2, "0")}T10:00:00.000Z`,
+      });
+    }
+
+    const res = await getRatings("branchId=branch_a&limit=200", "staff-token");
+    expect(res.status).toBe(200);
+
+    const raw = await res.text();
+    expect(raw.length).toBeLessThan(200 * 1024);
+    expect(raw).not.toContain(hugeTag);
+
+    const { recent } = JSON.parse(raw);
+    expect(recent).toHaveLength(200);
+    expect(recent.every((rating: any) => rating.tags.length <= 20)).toBe(true);
+    expect(
+      recent.every((rating: any) => rating.tags.every((tag: unknown) => typeof tag === "string" && tag.length <= 40))
+    ).toBe(true);
+  });
+});
+
 describe("GET /admin/ratings — limit clamping", () => {
   it("clamps 0 up to 1 and 9999 down to 200", async () => {
     seedBranchA();
@@ -589,6 +690,23 @@ describe("GET /admin/ratings — branchId resolution", () => {
   it("refuses a customer claim with 403 (staff roles only)", async () => {
     const res = await getRatings("branchId=branch_a", "customer-token");
     expect(res.status).toBe(403);
+    expect(h.queries).toHaveLength(0);
+  });
+
+  it("answers 400 INVALID_BRANCH for a repeated branchId without querying", async () => {
+    const res = await getRatings("branchId=a&branchId=b", "staff-token");
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({
+      code: "INVALID_BRANCH",
+      error: "branchId must be a single value",
+    });
+    expect(h.queries).toHaveLength(0);
+  });
+
+  it("answers 400 INVALID_BRANCH for a branchId over 128 chars without querying", async () => {
+    const res = await getRatings(`branchId=${"b".repeat(129)}`, "staff-token");
+    expect(res.status).toBe(400);
+    expect((await res.json()).code).toBe("INVALID_BRANCH");
     expect(h.queries).toHaveLength(0);
   });
 });
