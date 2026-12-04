@@ -23,6 +23,10 @@ import {
 } from "./core/middleware";
 import { corsOriginError } from "./core/cors";
 import { resolveClientAddress } from "./core/clientAddress";
+import {
+  GLOBAL_RATE_LIMIT_WINDOW_MS,
+  consumeGlobalRateLimit,
+} from "./core/rateLimitStore";
 import { isJsonBodyMediaType, normalizeJsonMediaType } from "./core/jsonMediaType";
 import { respondInternalError, respondRouteError } from "./core/httpErrors";
 
@@ -577,6 +581,95 @@ const quoteRateLimiter = rateLimit({
   validate: { forwardedHeader: false },
 });
 
+/**
+ * Global second gate for the strict lanes. Runs AFTER the in-memory limiter
+ * admitted the request (it is mounted after `otpAttemptLimiter` /
+ * `quoteRateLimiter` in the route chain), so the per-instance damper still
+ * absorbs the burst first and only admitted traffic pays the Firestore
+ * transaction. The keys here MUST stay byte-identical to the in-memory keys
+ * above: both gates count the same bucket, one per instance, one global.
+ *
+ * The window constant is imported from the store module (same 15 minutes)
+ * while the budget stays ROUTE_RATE_LIMIT_MAX, so the two gates can never
+ * drift apart silently — a budget change in one file without the other breaks
+ * the route tests that pin both.
+ */
+type StrictRateLimitLane = "otp" | "quote";
+const GLOBAL_RATE_LIMIT_SNAPSHOT_PREFIX = "global-rate-limit-unavailable";
+// Deduplicates the failure snapshot while the store stays down: one page per
+// lane per window, not one per request. Keyed per lane; reset when a
+// transaction succeeds again.
+const globalRateLimitLastAlertAt: Record<StrictRateLimitLane, number> = {
+  otp: 0,
+  quote: 0,
+};
+
+function strictRateLimitKey(req: Request, lane: StrictRateLimitLane): string {
+  if (lane === "otp") return `otp:${rateLimitIpKey(req)}`;
+  return `quote:${normalizedPath(req.path)}:${rateLimitClientKey(req)}`;
+}
+
+function globalStrictRateLimit(lane: StrictRateLimitLane) {
+  const code = lane === "otp" ? "OTP_RATE_LIMITED" : "QUOTE_RATE_LIMITED";
+  const message =
+    lane === "otp"
+      ? "Too many delivery-code attempts from this address, please try again later"
+      : "Too many quote requests, please try again later";
+  return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    let verdict: { allowed: boolean; remaining: number; retryAfterMs: number };
+    try {
+      verdict = await consumeGlobalRateLimit({
+        key: strictRateLimitKey(req, lane),
+        limit: ROUTE_RATE_LIMIT_MAX,
+        windowMs: GLOBAL_RATE_LIMIT_WINDOW_MS,
+      });
+      globalRateLimitLastAlertAt[lane] = 0;
+    } catch (err: unknown) {
+      // Fail OPEN on a datastore blip: the in-memory limiter already admitted
+      // this request, and refusing it on a Firestore error would turn a
+      // counter outage into a customer outage. Log the Firestore code, page
+      // once per window per lane, admit.
+      const firestoreCode = String((err as { code?: unknown })?.code ?? "unknown");
+      console.error(
+        `[RateLimit] global ${lane} gate unavailable, falling back to the in-memory decision (firestore code: ${firestoreCode})`
+      );
+      const now = Date.now();
+      if (now - globalRateLimitLastAlertAt[lane] >= GLOBAL_RATE_LIMIT_WINDOW_MS) {
+        globalRateLimitLastAlertAt[lane] = now;
+        try {
+          const { captureErrorSnapshot } = await import("./core/errors");
+          await captureErrorSnapshot(
+            {
+              source: "system",
+              severity: "high",
+              message:
+                `Global ${lane} rate-limit store unavailable ` +
+                `(firestore code: ${firestoreCode}); fell back to the per-instance limiter`,
+              context: { lane, firestoreCode },
+            },
+            { snapshotId: `${GLOBAL_RATE_LIMIT_SNAPSHOT_PREFIX}-${lane}` }
+          );
+        } catch {
+          // The snapshot must never break the admitted request.
+        }
+      }
+      next();
+      return;
+    }
+    if (!verdict.allowed) {
+      res.setHeader("Retry-After", String(Math.max(1, Math.ceil(verdict.retryAfterMs / 1000))));
+      res.status(429).json({ error: message, code });
+      return;
+    }
+    next();
+  };
+}
+
+// Second gates: mounted after the in-memory limiter on exactly the four
+// strict routes below, nowhere else.
+const globalOtpGate = globalStrictRateLimit("otp");
+const globalQuoteGate = globalStrictRateLimit("quote");
+
 // Exported for behavioural route tests (they drive the real middleware chain
 // with stubbed services instead of pinning handler source text).
 export const app = express();
@@ -922,6 +1015,7 @@ app.post(
   "/coupons/quote",
   optionalAuth,
   quoteRateLimiter,
+  globalQuoteGate,
   validateBody(couponQuoteSchema),
   handleCouponQuote
 );
@@ -1537,7 +1631,7 @@ app.post(
 // 3. PORTER DELIVERY ROUTES
 // ==========================================
 
-app.post("/porter/quote", optionalAuth, quoteRateLimiter, validateBody(porterQuoteSchema), async (req: AuthenticatedRequest, res) => {
+app.post("/porter/quote", optionalAuth, quoteRateLimiter, globalQuoteGate, validateBody(porterQuoteSchema), async (req: AuthenticatedRequest, res) => {
   try {
     const { assertDispatchReadinessIfRequired } = await loadDispatchReadiness();
     const { getDeliveryQuote } = await loadPorter();
@@ -1687,7 +1781,7 @@ function sendDispatchError(res: Response, err: any, fallback: string): void {
   res.status(status).json({ error: err?.message || fallback, ...extra });
 }
 
-app.post("/dispatch/quote", optionalAuth, quoteRateLimiter, validateBody(dispatchQuoteSchema), async (req: AuthenticatedRequest, res) => {
+app.post("/dispatch/quote", optionalAuth, quoteRateLimiter, globalQuoteGate, validateBody(dispatchQuoteSchema), async (req: AuthenticatedRequest, res) => {
   try {
     const { dispatchQuote } = await loadDispatch();
     const quote = await dispatchQuote(req.body);
@@ -2093,8 +2187,11 @@ app.post("/orders/verifyDeliveryOtp",
   requireRole(["brand_owner", "developer", "branch_owner", "branch_staff"]),
   // S2: 20 attempts / 15 min / (address, order), ahead of body validation so a
   // malformed flood is refused instead of replayed. The service's own per-order
-  // lockout is untouched and remains the authoritative guard.
+  // lockout is untouched and remains the authoritative guard. The global second
+  // gate (globalOtpGate) enforces the same 20 across instances; the in-memory
+  // limiter above still absorbs the burst first.
   otpAttemptLimiter,
+  globalOtpGate,
   validateBody(verifyDeliveryOtpSchema),
   async (req: AuthenticatedRequest, res) => {
     try {
