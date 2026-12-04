@@ -1,0 +1,285 @@
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import type { Server } from "node:http";
+import type { AddressInfo } from "node:net";
+
+/**
+ * HTTP surface hardening, findings 1 and 2.
+ *
+ * (1) The general limiter was IP-only. Because the service runs up to
+ *     `maxInstances: 20` and the counter lives in each instance's memory, ONE
+ *     egress IP (a carrier NAT, a school, a shared office) could spend the
+ *     100/15-min budget twenty times over. An authenticated caller now gets a
+ *     per-uid budget, so two accounts behind the same NAT never share one.
+ *     Anonymous callers keep the rightmost-XFF IP key, and a client-supplied
+ *     leading XFF entry still cannot move them into another bucket.
+ *
+ * (2) Expensive/guessable routes get their own, much smaller budget ahead of
+ *     the handler: the delivery-OTP attempt (keyed IP + orderId) and the three
+ *     quote surfaces (keyed identity + path, so the routes never share a
+ *     counter). The global budget stays in place behind them.
+ *
+ * Everything here drives the REAL Express app from src/index.ts; only the
+ * datastore and the token verifier are doubles. The counters are read from the
+ * limiter's own `RateLimit-Remaining` header instead of spending 100 requests.
+ */
+
+vi.hoisted(() => {
+  process.env.BURGONOMICS_ENV = "dev";
+  process.env.APP_CHECK_ENFORCEMENT = "";
+});
+
+const h = vi.hoisted(() => {
+  const verifyIdToken = vi.fn(async (token: string) => {
+    const known: Record<string, Record<string, unknown>> = {
+      "rl-user-a": { uid: "uid_rl_a", role: "customer" },
+      "rl-user-b": { uid: "uid_rl_b", role: "customer" },
+      "rl-user-c": { uid: "uid_rl_c", role: "customer" },
+      "rl-user-d": { uid: "uid_rl_d", role: "customer" },
+      "rl-staff": { uid: "uid_rl_staff", role: "brand_owner", email: "staff@burgonomics.test" },
+    };
+    const decoded = known[token];
+    if (!decoded) throw new Error("invalid token");
+    return decoded;
+  });
+
+  // Only what these routes touch: an ACTIVE staff profile (requireRole reads
+  // it) and empty reads everywhere else.
+  const docRef = (path: string): any => ({
+    id: path.split("/").pop(),
+    get: async () =>
+      path.startsWith("users/") && !path.includes("/device_prefs/")
+        ? { exists: true, data: () => ({ active: true }) }
+        : { exists: false, data: () => undefined },
+    set: async () => undefined,
+    collection: (name: string) => collection(`${path}/${name}`),
+  });
+
+  const collection = (path: string): any => {
+    const query: any = {
+      doc: (id?: string) => docRef(`${path}/${id ?? "auto"}`),
+      where: () => query,
+      limit: () => query,
+      orderBy: () => query,
+      get: async () => ({ empty: true, size: 0, docs: [] }),
+    };
+    return query;
+  };
+
+  return { verifyIdToken, db: { collection } };
+});
+
+vi.mock("../src/core/firebase", () => ({
+  db: h.db,
+  auth: { verifyIdToken: h.verifyIdToken },
+  messaging: {},
+}));
+
+vi.mock("firebase-admin", () => {
+  const FieldValue = {
+    serverTimestamp: () => "UNIT_TIMESTAMP",
+    arrayUnion: (value: unknown) => ({ union: value }),
+    arrayRemove: (...values: unknown[]) => ({ remove: values }),
+    delete: () => "DELETE",
+  };
+  const firestoreFn: any = vi.fn(() => h.db);
+  firestoreFn.FieldValue = FieldValue;
+  return {
+    default: {
+      firestore: firestoreFn,
+      auth: vi.fn(() => ({ verifyIdToken: h.verifyIdToken })),
+      messaging: vi.fn(() => ({})),
+      appCheck: vi.fn(() => ({ verifyToken: vi.fn(async () => ({})) })),
+      initializeApp: vi.fn(),
+      apps: [{ name: "mock" }],
+    },
+    firestore: firestoreFn,
+    auth: vi.fn(() => ({ verifyIdToken: h.verifyIdToken })),
+    messaging: vi.fn(() => ({})),
+    appCheck: vi.fn(() => ({ verifyToken: vi.fn(async () => ({})) })),
+    initializeApp: vi.fn(),
+    apps: [{ name: "mock" }],
+  };
+});
+
+async function __adminModules() {
+  const { moduleMocks } = await import("./helpers/firebaseAdminMock");
+  return moduleMocks(await import("firebase-admin"));
+}
+vi.mock("firebase-admin/app", async () => (await __adminModules()).app);
+vi.mock("firebase-admin/firestore", async () => (await __adminModules()).firestore);
+vi.mock("firebase-admin/auth", async () => (await __adminModules()).auth);
+vi.mock("firebase-admin/messaging", async () => (await __adminModules()).messaging);
+vi.mock("firebase-admin/storage", async () => (await __adminModules()).storage);
+vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appCheck);
+
+import { app } from "../src/index";
+
+/** Must match GENERAL_RATE_LIMIT_MAX in src/index.ts. */
+const GENERAL_BUDGET = 100;
+/** Must match ROUTE_RATE_LIMIT_MAX in src/index.ts (OTP + quote budgets). */
+const ROUTE_BUDGET = 20;
+
+let server: Server;
+let baseUrl: string;
+
+beforeAll(async () => {
+  server = app.listen(0, "127.0.0.1");
+  await new Promise<void>((resolve, reject) => {
+    server.once("listening", () => resolve());
+    server.once("error", reject);
+  });
+  baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+});
+
+afterAll(async () => {
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+});
+
+/**
+ * One request through the GENERAL limiter only. The probe path has no route
+ * (a 404), which keeps the counter measurement independent of any handler,
+ * datastore read or provider call.
+ */
+async function generalRemaining(headers: Record<string, string>): Promise<number> {
+  const res = await fetch(`${baseUrl}/__rate-limit-probe`, { headers });
+  await res.text();
+  expect(res.status).toBe(404);
+  const header = res.headers.get("ratelimit-remaining");
+  expect(header).not.toBeNull();
+  return Number(header);
+}
+
+describe("general limiter identity (finding 1)", () => {
+  it("gives each authenticated caller on the SAME IP its own budget", async () => {
+    const sharedIp = "203.0.113.31";
+    const asUserA = { "x-forwarded-for": sharedIp, authorization: "Bearer rl-user-a" };
+    const asUserB = { "x-forwarded-for": sharedIp, authorization: "Bearer rl-user-b" };
+
+    const aFirst = await generalRemaining(asUserA);
+    const aSecond = await generalRemaining(asUserA);
+    // A second ACCOUNT behind the same NAT starts from a full budget: pre-fix
+    // this read 97 (it inherited user A's IP bucket).
+    const bFirst = await generalRemaining(asUserB);
+
+    expect(aFirst).toBe(GENERAL_BUDGET - 1);
+    expect(aSecond).toBe(GENERAL_BUDGET - 2);
+    expect(bFirst).toBe(GENERAL_BUDGET - 1);
+  });
+
+  it("keeps anonymous callers on the IP key and ignores a spoofed leading XFF entry", async () => {
+    const realIp = "203.0.113.32";
+    const spoofedLeftmost = { "x-forwarded-for": `9.9.9.9, ${realIp}` };
+    const differentSpoof = { "x-forwarded-for": `198.18.0.1, ${realIp}` };
+
+    expect(await generalRemaining(spoofedLeftmost)).toBe(GENERAL_BUDGET - 1);
+    // A different client-controlled leftmost entry must NOT buy a fresh budget:
+    // the rightmost (Cloud Run appended) address is the identity.
+    expect(await generalRemaining(differentSpoof)).toBe(GENERAL_BUDGET - 2);
+  });
+
+  it("keys an authenticated caller on the uid alone, so a new IP does not reset the budget", async () => {
+    // Same account, two different source addresses: one budget, because the
+    // identity is the verified uid — a NAT rebind or a mobile handover must not
+    // hand the caller a fresh 100.
+    const fromOffice = await generalRemaining({
+      "x-forwarded-for": "203.0.113.34",
+      authorization: "Bearer rl-user-c",
+    });
+    const fromMobile = await generalRemaining({
+      "x-forwarded-for": "203.0.113.35",
+      authorization: "Bearer rl-user-c",
+    });
+    // ...while a different account on that second address still starts full.
+    const otherAccount = await generalRemaining({
+      "x-forwarded-for": "203.0.113.35",
+      authorization: "Bearer rl-user-d",
+    });
+
+    expect(fromOffice).toBe(GENERAL_BUDGET - 1);
+    expect(fromMobile).toBe(GENERAL_BUDGET - 2);
+    expect(otherAccount).toBe(GENERAL_BUDGET - 1);
+  });
+});
+
+describe("route-scoped budgets (finding 2)", () => {
+  const otpAttempt = (originIp: string, orderId: string) =>
+    fetch(`${baseUrl}/orders/verifyDeliveryOtp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-forwarded-for": originIp,
+        authorization: "Bearer rl-staff",
+      },
+      // Deliberately invalid (`otp` must be 4 digits): the budget is charged
+      // BEFORE validation, so a flood of malformed attempts cannot dodge it and
+      // this test never reaches the OTP service or Firestore.
+      body: JSON.stringify({ orderId, otp: "12" }),
+    });
+
+  it("429s the 21st delivery-OTP attempt for one IP/order and leaves another order alone", async () => {
+    const originIp = "203.0.113.41";
+    const orderId = "ord_otp_target";
+
+    const statuses: number[] = [];
+    for (let i = 0; i < ROUTE_BUDGET; i += 1) {
+      const res = await otpAttempt(originIp, orderId);
+      statuses.push(res.status);
+      await res.text();
+    }
+    expect(statuses.every((status) => status === 400)).toBe(true);
+
+    const refused = await otpAttempt(originIp, orderId);
+    expect(refused.status).toBe(429);
+    expect(await refused.json()).toMatchObject({ code: "OTP_RATE_LIMITED" });
+
+    // A DIFFERENT order is a different bucket: its attempts are still served
+    // (400 from validation), never the neighbouring order's 429.
+    const otherOrder = await otpAttempt(originIp, "ord_otp_other");
+    expect(otherOrder.status).toBe(400);
+    await otherOrder.text();
+  });
+
+  it("throttles each quote surface on its own budget", async () => {
+    const cases: Array<{ path: string; body: unknown; ip: string }> = [
+      { path: "/coupons/quote", body: {}, ip: "203.0.113.42" },
+      { path: "/porter/quote", body: { dropLat: 999, dropLng: 999 }, ip: "203.0.113.43" },
+      { path: "/dispatch/quote", body: {}, ip: "203.0.113.44" },
+    ];
+
+    for (const c of cases) {
+      const post = () =>
+        fetch(`${baseUrl}${c.path}`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-forwarded-for": c.ip },
+          body: JSON.stringify(c.body),
+        });
+
+      const statuses: number[] = [];
+      for (let i = 0; i < ROUTE_BUDGET; i += 1) {
+        const res = await post();
+        statuses.push(res.status);
+        await res.text();
+      }
+      // Every attempt failed validation (400) and none of them reached a
+      // provider, branch lookup or pricing engine.
+      expect({ path: c.path, statuses }).toEqual({
+        path: c.path,
+        statuses: Array(ROUTE_BUDGET).fill(400),
+      });
+
+      const refused = await post();
+      expect({ path: c.path, status: refused.status }).toEqual({ path: c.path, status: 429 });
+      await refused.text();
+    }
+
+    // Route-scoped counters are per ROUTE: exhausting /coupons/quote above did
+    // not touch the dispatch budget of this probe.
+    const dispatchProbe = await fetch(`${baseUrl}/dispatch/quote`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-forwarded-for": "203.0.113.45" },
+      body: JSON.stringify({}),
+    });
+    expect(dispatchProbe.status).toBe(400);
+    await dispatchProbe.text();
+  });
+});

@@ -176,7 +176,12 @@ describe("POST /orders/createWalkIn AppCheck enforcement & middleware compositio
 
   it("verified AppCheck token with missing/invalid auth returns 401 without entering service", async () => {
     verifyToken.mockResolvedValueOnce({ appId: "valid-app" });
-    verifyIdToken.mockRejectedValueOnce(new Error("token revoked"));
+    // NOT `mockRejectedValueOnce`: the token is verified twice by design — once
+    // early to key the rate-limit bucket on the uid (src/index.ts
+    // `resolveRateLimitIdentity`), once authoritatively by `requireAuth`. A
+    // one-shot rejection would be consumed by the early call. Assertions below
+    // are unchanged, including the revocation-checking call.
+    verifyIdToken.mockRejectedValue(new Error("token revoked"));
 
     const res = await postCreateWalkIn({
       "x-firebase-appcheck": "valid-appcheck-token",
@@ -202,7 +207,10 @@ describe("POST /orders/createWalkIn AppCheck enforcement & middleware compositio
 
   it("verified AppCheck and auth still reject injected pricing through the real body schema", async () => {
     verifyToken.mockResolvedValueOnce({ appId: "valid-app" });
-    verifyIdToken.mockResolvedValueOnce({ uid: "staff-uid-123" });
+    // `mockResolvedValue`, not `...Once`: the token is verified twice (early
+    // rate-limit identity + authoritative requireAuth). See the note in the
+    // invalid-auth case below.
+    verifyIdToken.mockResolvedValue({ uid: "staff-uid-123" });
     const res = await postCreateWalkIn({
       "x-firebase-appcheck": "valid-appcheck-token",
       Authorization: "Bearer valid-auth-token",
@@ -215,7 +223,7 @@ describe("POST /orders/createWalkIn AppCheck enforcement & middleware compositio
 
   it("verified AppCheck token + valid auth reaches service and returns 201 receipt", async () => {
     verifyToken.mockResolvedValueOnce({ appId: "valid-app" });
-    verifyIdToken.mockResolvedValueOnce({ uid: "staff-uid-123" });
+    verifyIdToken.mockResolvedValue({ uid: "staff-uid-123" });
     createWalkIn.mockResolvedValueOnce({
       orderId: "order-123",
       replayed: false,

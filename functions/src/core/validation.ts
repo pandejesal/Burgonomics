@@ -35,6 +35,12 @@ const pricingLineItemSchema = z.object({
   // used to coerce into free items or phantom +1 units downstream.
   price: z.number().finite().min(0).max(100000),
   quantity: z.number().int().min(1).max(99),
+  // BOUNDED, like every sibling array in this file (`items` .max(100), the
+  // coupon selection arrays .max(20)). Without a cap a single line could carry
+  // a body-sized array into the pricing engine, the money math and the order
+  // document. 50 is far above any real configuration (a burger plus a
+  // build-your-own box is a handful of selections) and far below "the 2 MB body
+  // limit is the only bound".
   customizations: z
     .array(
       z.object({
@@ -45,6 +51,7 @@ const pricingLineItemSchema = z.object({
         price: z.number().finite().min(0).max(100000).optional(),
       })
     )
+    .max(50)
     .optional(),
   modifiers: z
     .array(
@@ -56,6 +63,7 @@ const pricingLineItemSchema = z.object({
         priceDelta: z.number().finite().min(-100000).max(100000).optional(),
       })
     )
+    .max(50)
     .optional(),
 });
 

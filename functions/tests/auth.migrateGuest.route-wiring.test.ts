@@ -150,7 +150,13 @@ describe("/auth/migrateGuest route wiring (M4)", () => {
   });
 
   it("fails closed at 401 when the ID token cannot be verified", async () => {
-    verifyIdToken.mockRejectedValueOnce(new Error("token revoked"));
+    // NOT `mockRejectedValueOnce`: the token is verified twice by design — once
+    // early, to key the rate-limit bucket on the uid (see
+    // `resolveRateLimitIdentity` in src/index.ts), and once authoritatively by
+    // `requireAuth`. A one-shot rejection would be consumed by the early check
+    // and let the second call succeed, which would test the stub rather than
+    // the route. The assertions below are unchanged.
+    verifyIdToken.mockRejectedValue(new Error("token revoked"));
     const res = await postMigrateGuest({ permanentUid: "body_uid" });
     expect(res.status).toBe(401);
     expect(migrateGuestAccount).not.toHaveBeenCalled();
