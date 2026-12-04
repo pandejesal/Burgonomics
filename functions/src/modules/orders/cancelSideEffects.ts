@@ -212,13 +212,19 @@ export async function applyCancelSideEffects(input: {
       `[CancelSideEffects] coupon release failed for cancelled order ${orderId}:`,
       err?.message || err
     );
-    await captureErrorSnapshot({
-      source: "payments",
-      severity: "high",
-      message: `Coupon redemption release failed for cancelled order ${orderId} — release it manually`,
-      orderId,
-      errorStack: err?.stack,
-    }).catch(() => undefined);
+    const releaseSnapshotKey = /^[A-Za-z0-9_-]+$/.test(orderId)
+      ? orderId
+      : `~${Buffer.from(orderId, "utf8").toString("base64url")}`;
+    await captureErrorSnapshot(
+      {
+        source: "payments",
+        severity: "high",
+        message: `Coupon redemption release failed for cancelled order ${orderId} — release it manually`,
+        orderId,
+        errorStack: err?.stack,
+      },
+      { snapshotId: `err_coupon_release_${releaseSnapshotKey}` }
+    ).catch(() => undefined);
   }
 
   return result;

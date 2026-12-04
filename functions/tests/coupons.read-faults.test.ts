@@ -199,4 +199,19 @@ describe("couponAuthority readCouponRedemption fault visibility", () => {
     expect(ok).toEqual({ released: true, code: "SAVE20" });
     expect(captureErrorSnapshot).not.toHaveBeenCalled();
   });
+
+  it("HIGH 1: releaseCouponRedemption with { suppressAlert: true } still logs at error and returns failed shape, skipping captureErrorSnapshot", async () => {
+    control.failReads.set("coupon_redemptions/ord_rel_sup9", fsError(9, "FAILED_PRECONDITION: index missing"));
+
+    const res = await releaseCouponRedemption(
+      { orderId: "ord_rel_sup9", reason: "intent_expired" },
+      { suppressAlert: true }
+    );
+    expect(res).toMatchObject({ released: false, failed: true, code: null, firestoreCode: 9 });
+
+    const errorLogs = errorSpy.mock.calls.map((args) => args.map(String).join(" ")).join("\n");
+    expect(errorLogs).toMatch(/9/);
+    expect(errorLogs).toContain("ord_rel_sup9");
+    expect(captureErrorSnapshot).not.toHaveBeenCalled();
+  });
 });

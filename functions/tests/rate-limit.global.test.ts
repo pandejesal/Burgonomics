@@ -38,7 +38,11 @@ const h = vi.hoisted(() => {
   const verifyIdToken = vi.fn(async (token: string) => {
     const known: Record<string, Record<string, unknown>> = {
       "rl-staff": { uid: "uid_rl_staff", role: "brand_owner", email: "staff@burgonomics.test" },
+      "rl-staff-cap": { uid: "uid_rl_staff_cap", role: "brand_owner", email: "staffcap@burgonomics.test" },
+      "rl-staff-hash": { uid: "uid_rl_staff_hash", role: "brand_owner", email: "staffhash@burgonomics.test" },
+      "rl-staff-nat": { uid: "uid_rl_staff_nat", role: "brand_owner", email: "staffnat@burgonomics.test" },
       "rl-customer": { uid: "uid_rl_cust", role: "customer", email: "cust@burgonomics.test" },
+      "rl-customer-nat": { uid: "uid_rl_cust_nat", role: "customer", email: "custnat@burgonomics.test" },
     };
     const decoded = known[token];
     if (!decoded) throw new Error("invalid token");
@@ -308,7 +312,7 @@ describe("strict lanes denied globally (real app, shared Firestore double)", () 
 
   it("refuses the OTP attempt at the global cap with 429 + code + Retry-After", async () => {
     const ip = "203.0.113.81";
-    const expectedDocId = seedAtCap(`otp:${ip}`);
+    const expectedDocId = seedAtCap("otp:uid:uid_rl_staff_cap");
     const before = rateLimitDocIds();
 
     const res = await fetch(`${baseUrl}/orders/verifyDeliveryOtp`, {
@@ -316,7 +320,7 @@ describe("strict lanes denied globally (real app, shared Firestore double)", () 
       headers: {
         "content-type": "application/json",
         "x-forwarded-for": ip,
-        authorization: "Bearer rl-staff",
+        authorization: "Bearer rl-staff-cap",
       },
       // Invalid body on purpose: the global gate runs BEFORE validation, so a
       // 429 here proves the gate fired, not the handler.
@@ -328,7 +332,7 @@ describe("strict lanes denied globally (real app, shared Firestore double)", () 
     expect(retryAfter).not.toBeNull();
     expect(Number(retryAfter)).toBeGreaterThan(0);
 
-    // The in-memory bucket for this fresh address still had room: the refusal
+    // The in-memory bucket for this fresh caller still had room: the refusal
     // came from the shared document, which is exactly the pre-seeded one.
     expect(before).toContain(`rate_limits/${expectedDocId}`);
     expect(expectedDocId).toHaveLength(32);
@@ -352,14 +356,17 @@ describe("strict lanes denied globally (real app, shared Firestore double)", () 
   it("hashes the document id: exact id asserted, no raw identity in any id", async () => {
     const ip = "203.0.113.83";
     const orderId = "ord_must_never_appear_in_id";
-    const expected = createHash("sha256").update(`otp:${ip}`, "utf8").digest("hex").slice(0, 32);
+    const expected = createHash("sha256")
+      .update("otp:uid:uid_rl_staff_hash", "utf8")
+      .digest("hex")
+      .slice(0, 32);
 
     const res = await fetch(`${baseUrl}/orders/verifyDeliveryOtp`, {
       method: "POST",
       headers: {
         "content-type": "application/json",
         "x-forwarded-for": ip,
-        authorization: "Bearer rl-staff",
+        authorization: "Bearer rl-staff-hash",
       },
       body: JSON.stringify({ orderId, otp: "12" }),
     });
@@ -368,7 +375,8 @@ describe("strict lanes denied globally (real app, shared Firestore double)", () 
     await res.text();
 
     const docId = `rate_limits/${expected}`;
-    expect(h.store.has(docId)).toBe(true);    for (const id of rateLimitDocIds()) {
+    expect(h.store.has(docId)).toBe(true);
+    for (const id of rateLimitDocIds()) {
       expect(id).not.toContain(ip);
       expect(id).not.toContain(orderId);
       expect(id).not.toContain("uid_rl_staff");
@@ -410,7 +418,7 @@ describe("global gate failure policy (fail open, page once)", () => {
       expect(snapshot).toBeDefined();
       expect(snapshot).toMatchObject({ severity: "high", source: "system" });
       // The failed lane wrote NO counter document for this caller.
-      const fallbackDocId = rateLimitDocId(`otp:${ip}`);
+      const fallbackDocId = rateLimitDocId("otp:uid:uid_rl_staff");
       expect(h.store.has(`rate_limits/${fallbackDocId}`)).toBe(false);
     } finally {
       consoleError.mockRestore();
@@ -442,7 +450,7 @@ describe("global rate-limit ABORTED contention retries", () => {
     // Gate-level: 2x code 10 followed by success -> admitted, counter persisted, NO snapshot/error log.
     h.store.delete("dev_error_snapshots/global-rate-limit-unavailable-otp");
     const ip = "203.0.113.91";
-    const expectedDocId = rateLimitDocId(`otp:${ip}`);
+    const expectedDocId = rateLimitDocId("otp:uid:uid_rl_staff");
     h.store.delete(`rate_limits/${expectedDocId}`);
     let gateAttempts = 0;
     const txSpy = vi.fn(async (fn: any) => {
@@ -770,7 +778,7 @@ describe("FIX 4: durable once-per-window alert claim in ops_alert_state", () => 
 
   it("FIX 6 (global gate): refuses a non-staff token at globalOtpGate (429) BEFORE requireRole reads Firestore", async () => {
     const ip = "203.0.113.130";
-    const docId = rateLimitDocId(`otp:${ip}`);
+    const docId = rateLimitDocId("otp:uid:uid_rl_cust");
     const now = Date.now();
     h.store.set(`rate_limits/${docId}`, {
       count: ROUTE_BUDGET,
@@ -812,6 +820,133 @@ describe("FIX 4: durable once-per-window alert claim in ops_alert_state", () => 
       expect(getSpy).not.toHaveBeenCalled();
     } finally {
       h.db.collection = origCollection;
+    }
+  });
+
+  it("MEDIUM 2 (global gate): non-staff exhausting 20 OTP requests from an IP leaves staff from the SAME IP unblocked", async () => {
+    const sharedIp = "203.0.113.160";
+    for (let i = 0; i < ROUTE_BUDGET; i += 1) {
+      const res = await fetch(`${baseUrl}/orders/verifyDeliveryOtp`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-forwarded-for": sharedIp,
+          authorization: "Bearer rl-customer-nat",
+        },
+        body: JSON.stringify({ orderId: `ord_nat_glob_${i}`, otp: "12" }),
+      });
+      expect(res.status).toBe(403);
+      await res.text();
+    }
+    const nonStaffOver = await fetch(`${baseUrl}/orders/verifyDeliveryOtp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-forwarded-for": sharedIp,
+        authorization: "Bearer rl-customer-nat",
+      },
+      body: JSON.stringify({ orderId: "ord_nat_glob_over", otp: "12" }),
+    });
+    expect(nonStaffOver.status).toBe(429);
+    await nonStaffOver.text();
+
+    const staffSameIp = await fetch(`${baseUrl}/orders/verifyDeliveryOtp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-forwarded-for": sharedIp,
+        authorization: "Bearer rl-staff-nat",
+      },
+      body: JSON.stringify({ orderId: "ord_nat_glob_staff", otp: "12" }),
+    });
+    expect(staffSameIp.status).toBe(400);
+    await staffSameIp.text();
+  });
+
+  it("LOW 6: ops_alert_state claim passes { maxAttempts: 2 } and falls back to per-instance dedup on ABORTED", async () => {
+    h.store.clear();
+    h.db.__resetRunTransaction();
+
+    let claimInvocations = 0;
+    const seenClaimOptions: Array<unknown> = [];
+    const maxAttemptsTx = async (fn: (tx: any) => Promise<unknown>, options?: { maxAttempts?: number }) => {
+      // Probe what target this transaction attempts by capturing reads.
+      const cap = options?.maxAttempts ?? 5;
+      let lastErr: unknown;
+      let isClaimTx = false;
+      for (let attempt = 1; attempt <= cap; attempt += 1) {
+        const tx = {
+          get: async (ref: any) => {
+            if (ref.id === "rate-limit-quote" || ref.id === "rate-limit-otp") {
+              isClaimTx = true;
+              if (attempt === 1) seenClaimOptions.push(options);
+              claimInvocations += 1;
+              throw Object.assign(new Error("ABORTED"), { code: 10 });
+            }
+            throw Object.assign(new Error("RATE_LIMIT_UNAVAILABLE"), { code: 14 });
+          },
+          set: (ref: any, value: any) => ref.set(value),
+          update: (ref: any, value: any) => ref.update(value),
+        };
+        try {
+          return await fn(tx);
+        } catch (err) {
+          lastErr = err;
+          if (!isClaimTx || Number((err as any)?.code) !== 10) throw err;
+        }
+      }
+      throw lastErr;
+    };
+
+    const snapSpy = vi.spyOn(errorsModule, "captureErrorSnapshot");
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const baseNow = 1_900_000_000_000;
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(baseNow);
+
+    try {
+      // Ensure healthy reset of per-instance dedup window first.
+      const warmup = await fetch(`${baseUrl}/coupons/quote`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-forwarded-for": "203.0.113.165" },
+        body: JSON.stringify({}),
+      });
+      await warmup.text();
+      snapSpy.mockClear();
+      errorSpy.mockClear();
+      warnSpy.mockClear();
+
+      h.db.__setRunTransaction(maxAttemptsTx);
+      const res1 = await fetch(`${baseUrl}/coupons/quote`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-forwarded-for": "203.0.113.166" },
+        body: JSON.stringify({}),
+      });
+      expect(res1.status).toBe(400);
+      await res1.text();
+
+      expect(seenClaimOptions[0]).toEqual({ maxAttempts: 2 });
+      expect(claimInvocations).toBe(2);
+      expect(snapSpy).toHaveBeenCalledTimes(1);
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+
+      // Second failure in the same window stays suppressed by per-instance fallback.
+      nowSpy.mockReturnValue(baseNow + 5_000);
+      const res2 = await fetch(`${baseUrl}/coupons/quote`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-forwarded-for": "203.0.113.167" },
+        body: JSON.stringify({}),
+      });
+      expect(res2.status).toBe(400);
+      await res2.text();
+      expect(snapSpy).toHaveBeenCalledTimes(1);
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      nowSpy.mockRestore();
+      snapSpy.mockRestore();
+      errorSpy.mockRestore();
+      warnSpy.mockRestore();
+      h.db.__resetRunTransaction();
     }
   });
 });

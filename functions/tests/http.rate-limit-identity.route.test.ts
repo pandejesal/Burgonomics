@@ -36,6 +36,9 @@ const h = vi.hoisted(() => {
       "rl-user-c": { uid: "uid_rl_c", role: "customer" },
       "rl-user-d": { uid: "uid_rl_d", role: "customer" },
       "rl-staff": { uid: "uid_rl_staff", role: "brand_owner", email: "staff@burgonomics.test" },
+      "rl-staff-otp": { uid: "uid_rl_staff_otp", role: "brand_owner", email: "staff_otp@burgonomics.test" },
+      "rl-staff-otp-other": { uid: "uid_rl_staff_otp_other", role: "brand_owner", email: "staff_otp2@burgonomics.test" },
+      "rl-staff-sameip": { uid: "uid_rl_staff_sameip", role: "brand_owner", email: "staff_sameip@burgonomics.test" },
     };
     const decoded = known[token];
     if (!decoded) throw new Error("invalid token");
@@ -205,13 +208,13 @@ describe("general limiter identity (finding 1)", () => {
 });
 
 describe("route-scoped budgets (finding 2)", () => {
-  const otpAttempt = (originIp: string, orderId: string) =>
+  const otpAttempt = (originIp: string, orderId: string, token = "rl-staff-otp") =>
     fetch(`${baseUrl}/orders/verifyDeliveryOtp`, {
       method: "POST",
       headers: {
         "content-type": "application/json",
         "x-forwarded-for": originIp,
-        authorization: "Bearer rl-staff",
+        authorization: `Bearer ${token}`,
       },
       // Deliberately invalid (`otp` must be 4 digits): the budget is charged
       // BEFORE validation, so a flood of malformed attempts cannot dodge it and
@@ -219,16 +222,13 @@ describe("route-scoped budgets (finding 2)", () => {
       body: JSON.stringify({ orderId, otp: "12" }),
     });
 
-  it("429s the 21st delivery-OTP attempt from one address even when every attempt names a different order", async () => {
+  it("429s the 21st delivery-OTP attempt for one uid even when every attempt names a different order or changes IP", async () => {
     const originIp = "203.0.113.41";
 
-    // The budget belongs to the ADDRESS. Folding the body's orderId into the key
-    // (the previous behaviour) let one caller reset it with every fresh random
-    // id and allocate a new store entry per id; 30 distinct ids must therefore
-    // still stop at 20. Per-ORDER protection is the service's own lockout — see
-    // "commits both concurrent wrong guesses before rejecting and locks at the
-    // third" in tests/orders.delivery-handover.test.ts, which drives a fixed
-    // order to DELIVERY_OTP_LOCKED and then refuses the CORRECT code.
+    // The budget belongs to the authenticated UID (`otp:uid:<uid>`). Folding
+    // the body's orderId into the key let one caller reset it with every fresh
+    // random id; 30 distinct ids must therefore still stop at 20. Per-ORDER
+    // protection is the service's own lockout.
     const statuses: number[] = [];
     for (let index = 0; index < 30; index += 1) {
       const res = await otpAttempt(originIp, `ord_otp_probe_${index}`);
@@ -243,11 +243,15 @@ describe("route-scoped budgets (finding 2)", () => {
     expect(refused.status).toBe(429);
     expect(await refused.json()).toMatchObject({ code: "OTP_RATE_LIMITED" });
 
-    // A DIFFERENT source address is a different bucket (the edge damper is not a
-    // global OTP block), and it is still served its own attempts.
-    const otherAddress = await otpAttempt("203.0.113.99", "ord_otp_probe_other");
-    expect(otherAddress.status).toBe(400);
-    await otherAddress.text();
+    // Moving to a DIFFERENT source address with the SAME uid keeps the same bucket (429)...
+    const sameUidOtherIp = await otpAttempt("203.0.113.99", "ord_otp_probe_other");
+    expect(sameUidOtherIp.status).toBe(429);
+    await sameUidOtherIp.text();
+
+    // ...while a DIFFERENT authenticated caller has its own budget even from the same IP.
+    const otherUser = await otpAttempt(originIp, "ord_otp_probe_other_uid", "rl-staff-otp-other");
+    expect(otherUser.status).toBe(400);
+    await otherUser.text();
   });
 
   it("throttles each quote surface on its own budget", async () => {
@@ -334,5 +338,61 @@ describe("route-scoped budgets (finding 2)", () => {
     });
     expect(staffRes.status).toBe(400);
     await staffRes.text();
+  });
+
+  it("MEDIUM 2: from the SAME IP, a non-staff token exhausting 20 OTP attempts does not block a staff token (or another caller) behind that NAT", async () => {
+    const sharedNatIp = "203.0.113.152";
+
+    for (let i = 0; i < ROUTE_BUDGET; i += 1) {
+      const res = await fetch(`${baseUrl}/orders/verifyDeliveryOtp`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-forwarded-for": sharedNatIp,
+          authorization: "Bearer rl-user-c",
+        },
+        body: JSON.stringify({ orderId: `ord_nat_nonstaff_${i}`, otp: "12" }),
+      });
+      expect(res.status).toBe(403);
+      await res.text();
+    }
+
+    const throttledNonStaff = await fetch(`${baseUrl}/orders/verifyDeliveryOtp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-forwarded-for": sharedNatIp,
+        authorization: "Bearer rl-user-c",
+      },
+      body: JSON.stringify({ orderId: "ord_nat_nonstaff_over", otp: "12" }),
+    });
+    expect(throttledNonStaff.status).toBe(429);
+    await throttledNonStaff.text();
+
+    // Staff token from the SAME IP still reaches the handler/validation (400, not 429).
+    const staffSameIp = await fetch(`${baseUrl}/orders/verifyDeliveryOtp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-forwarded-for": sharedNatIp,
+        authorization: "Bearer rl-staff-sameip",
+      },
+      body: JSON.stringify({ orderId: "ord_nat_staff_ok", otp: "12" }),
+    });
+    expect(staffSameIp.status).toBe(400);
+    await staffSameIp.text();
+
+    // Another non-staff token from the SAME IP reaches requireRole (403, not 429).
+    const otherUserSameIp = await fetch(`${baseUrl}/orders/verifyDeliveryOtp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-forwarded-for": sharedNatIp,
+        authorization: "Bearer rl-user-d",
+      },
+      body: JSON.stringify({ orderId: "ord_nat_other_nonstaff", otp: "12" }),
+    });
+    expect(otherUserSameIp.status).toBe(403);
+    await otherUserSameIp.text();
   });
 });

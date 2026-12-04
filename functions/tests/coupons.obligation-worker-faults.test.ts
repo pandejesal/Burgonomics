@@ -253,7 +253,8 @@ describe("couponObligationWorker COUPON_REDEMPTION_READ_FAILED terminal flagging
     );
 
     const first = await drainCouponObligations(10, { nowMs: NOW });
-    expect(first.flagged).toBe(1);
+    expect(first.left).toBe(1);
+    expect(first.flagged).toBe(0);
     expect(first.committed).toBe(0);
     expect(h.docs.get("coupon_obligations/ord_trans_14").status).toBe("pending");
     expect(h.docs.get("coupon_conflicts/ord_trans_14")).toBeUndefined();
@@ -384,10 +385,13 @@ describe("couponObligationWorker COUPON_REDEMPTION_READ_FAILED terminal flagging
     expect(tick1.left).toBe(1);
     expect(tick1.flagged).toBe(0);
     expect(tick1.released).toBe(0);
+    // LOW 5: release-failed note uses the already-known error without re-reading coupon_redemptions.
+    expect(h.readCounts.get("coupon_redemptions/ord_rel_fail_9")).toBe(1);
     expect(h.docs.get("coupon_obligations/ord_rel_fail_9").status).toBe("pending");
     expect(h.docs.get("coupon_conflicts/ord_rel_fail_9")).toMatchObject({
       reason: "obligation_release_failed",
       firestoreCode: 9,
+      readErrorCode: 9,
       state: "review",
     });
     expect(captureErrorSnapshot).toHaveBeenCalledTimes(1);
@@ -456,5 +460,204 @@ describe("couponObligationWorker COUPON_REDEMPTION_READ_FAILED terminal flagging
     expect(tick2.stranded).toBe(1);
     expect(captureErrorSnapshot).toHaveBeenCalledTimes(1);
     expect(h.readCounts.get("coupon_redemptions/ord_corr_7")).toBe(2);
+  });
+
+  it("HIGH 1: persistent release fault across TWO ticks emits ONE captureErrorSnapshot, refreshes note, keeps pending with left >= 1", async () => {
+    h.docs.set("coupon_obligations/ord_rel_persist_9", {
+      orderId: "ord_rel_persist_9",
+      code: "SAVE20",
+      customerId: "cust_1",
+      status: "pending",
+      createdAtMs: NOW - 60_000,
+    });
+    h.docs.set("coupon_redemptions/ord_rel_persist_9", {
+      code: "SAVE20",
+      orderId: "ord_rel_persist_9",
+      customerId: "cust_1",
+      status: "reserved",
+      reservedAtMs: NOW - 120_000,
+      expiresAtMs: NOW + 60_000,
+    });
+    h.docs.set("orders/ord_rel_persist_9", {
+      paymentStatus: "cancelled",
+      status: { code: "CANCELLED" },
+    });
+    h.failReads.set(
+      "coupon_redemptions/ord_rel_persist_9",
+      Object.assign(new Error("FAILED_PRECONDITION"), { code: 9 })
+    );
+
+    const tick1 = await drainCouponObligations(10, { nowMs: NOW });
+    expect(tick1.left).toBe(1);
+    expect(tick1.flagged).toBe(0);
+    expect(captureErrorSnapshot).toHaveBeenCalledTimes(1);
+    expect(h.docs.get("coupon_obligations/ord_rel_persist_9").status).toBe("pending");
+    expect(h.docs.get("coupon_conflicts/ord_rel_persist_9")).toMatchObject({
+      reason: "obligation_release_failed",
+      firestoreCode: 9,
+      state: "review",
+    });
+
+    // Fault STILL set across tick 2: no second captureErrorSnapshot call, note refreshed, row stays pending.
+    const tick2 = await drainCouponObligations(10, { nowMs: NOW + 300_000 });
+    expect(tick2.left).toBeGreaterThanOrEqual(1);
+    expect(tick2.flagged).toBe(0);
+    expect(h.docs.get("coupon_obligations/ord_rel_persist_9").status).toBe("pending");
+    expect(h.docs.get("coupon_conflicts/ord_rel_persist_9")).toMatchObject({
+      reason: "obligation_release_failed",
+      firestoreCode: 9,
+      detectedAtMs: expect.any(Number),
+    });
+    expect(captureErrorSnapshot).toHaveBeenCalledTimes(1);
+  });
+
+  it("MEDIUM 3: permanent commit fault with both coupon_redemptions and coupon_conflicts reads failing dispatches ONE alert within TTL, keeps deterministic snapshotId, and re-alerts after 10m TTL", async () => {
+    const gateway = "rzp_dual_read_fail";
+    h.docs.set("coupon_obligations/ord_dual_fail", {
+      orderId: "ord_dual_fail",
+      gatewayOrderId: gateway,
+      slotId: "ord_dual_fail",
+      version: 1,
+      code: "SAVE20",
+      customerId: "cust_1",
+      status: "pending",
+      createdAtMs: NOW - 60_000,
+    });
+    h.docs.set("orders/ord_dual_fail", {
+      paymentChannel: "razorpay",
+      paymentStatus: "completed",
+      payment: { status: "completed", razorpayOrderId: gateway },
+      status: { code: "CONFIRMED" },
+    });
+    h.failReads.set(
+      "coupon_redemptions/ord_dual_fail",
+      Object.assign(new Error("PERMISSION_DENIED"), { code: 7 })
+    );
+    h.failReads.set(
+      "coupon_conflicts/ord_dual_fail",
+      Object.assign(new Error("UNAVAILABLE"), { code: 14 })
+    );
+    h.failWrites.set(
+      "coupon_obligations/ord_dual_fail",
+      Object.assign(new Error("PERMISSION_DENIED"), { code: 7 })
+    );
+
+    await drainCouponObligations(10, { nowMs: NOW });
+    await drainCouponObligations(10, { nowMs: NOW + 60_000 });
+
+    const calls = vi.mocked(captureErrorSnapshot).mock.calls;
+    const dispatchedAlerts = calls.filter(([, opts]) => !opts?.suppressAlert);
+    expect(dispatchedAlerts).toHaveLength(1);
+    for (const [, opts] of calls) {
+      expect(opts?.snapshotId).toBe("err_coupon_commit_perm_ord_dual_fail");
+    }
+
+    // After 10-minute suppression TTL elapses, a fresh alert is allowed.
+    await drainCouponObligations(10, { nowMs: NOW + 10 * 60 * 1000 + 1 });
+    const afterTtlDispatched = vi
+      .mocked(captureErrorSnapshot)
+      .mock.calls.filter(([, opts]) => !opts?.suppressAlert);
+    expect(afterTtlDispatched).toHaveLength(2);
+  });
+
+  it("LOW 4: retryable holds (unreadable order, verifier error, capturable hold, uncertain, outer catch) increment left with flagged === 0", async () => {
+    // 1. Unreadable order
+    h.docs.set("coupon_obligations/ord_l4_order_err", {
+      orderId: "ord_l4_order_err",
+      code: "SAVE20",
+      status: "pending",
+      createdAtMs: NOW - 60_000,
+    });
+    h.failReads.set("orders/ord_l4_order_err", Object.assign(new Error("UNAVAILABLE"), { code: 14 }));
+    const rOrder = await drainCouponObligations(10, { nowMs: NOW });
+    expect(rOrder.left).toBe(1);
+    expect(rOrder.flagged).toBe(0);
+    expect(h.docs.get("coupon_conflicts/ord_l4_order_err")?.reason).toBe("obligation_order_unreadable");
+    h.docs.clear();
+    h.failReads.clear();
+
+    // 2. Verifier error
+    const oldCreated = NOW - COUPON_OBLIGATION_HOLD_MS - 7_200_000;
+    const seedBound = (id: string, gw: string) => {
+      h.docs.set(`coupon_obligations/${id}`, {
+        orderId: id,
+        gatewayOrderId: gw,
+        slotId: id,
+        version: 1,
+        code: "SAVE20",
+        status: "pending",
+        createdAtMs: oldCreated,
+      });
+      h.docs.set(`orders/${id}`, { paymentStatus: "pending", status: { code: "PLACED" } });
+    };
+    seedBound("ord_l4_verr", "gw_verr");
+    const rVerr = await drainCouponObligations(10, {
+      nowMs: NOW,
+      gatewayVerifier: async () => {
+        throw new Error("gateway timeout");
+      },
+    });
+    expect(rVerr.left).toBe(1);
+    expect(rVerr.flagged).toBe(0);
+    expect(h.docs.get("coupon_conflicts/ord_l4_verr")?.reason).toBe("obligation_verifier_error");
+    h.docs.clear();
+
+    // 3. Capturable hold
+    seedBound("ord_l4_cap", "gw_cap");
+    const rCap = await drainCouponObligations(10, {
+      nowMs: NOW,
+      gatewayVerifier: async (g) => ({ state: "capturable", gatewayOrderId: g, checkedAtMs: NOW }),
+    });
+    expect(rCap.left).toBe(1);
+    expect(rCap.flagged).toBe(0);
+    h.docs.clear();
+
+    // 4. Uncertain hold
+    seedBound("ord_l4_unc", "gw_unc");
+    const rUnc = await drainCouponObligations(10, {
+      nowMs: NOW,
+      gatewayVerifier: async (g) => ({ state: "uncertain", gatewayOrderId: g, checkedAtMs: NOW, reason: "empty" }),
+    });
+    expect(rUnc.left).toBe(1);
+    expect(rUnc.flagged).toBe(0);
+    expect(h.docs.get("coupon_conflicts/ord_l4_unc")?.reason).toBe("obligation_gateway_uncertain");
+    h.docs.clear();
+
+    // 5. Outer catch (e.g. settleCouponObligation rejects on already-committed slot)
+    h.docs.set("coupon_obligations/ord_l4_outer", {
+      orderId: "ord_l4_outer",
+      gatewayOrderId: "gw_outer",
+      slotId: "ord_l4_outer",
+      version: 1,
+      code: "SAVE20",
+      status: "pending",
+      createdAtMs: NOW - 60_000,
+    });
+    h.docs.set("coupon_redemptions/ord_l4_outer", {
+      code: "SAVE20",
+      orderId: "ord_l4_outer",
+      customerId: "cust_1",
+      status: "committed",
+      gatewayOrderId: "gw_outer",
+      version: 1,
+    });
+    h.docs.set("coupon_gateway_bindings/gw_outer", {
+      orderId: "ord_l4_outer",
+      slotId: "ord_l4_outer",
+      gatewayOrderId: "gw_outer",
+      version: 1,
+      code: "SAVE20",
+      customerId: "cust_1",
+    });
+    h.docs.set("orders/ord_l4_outer", {
+      paymentChannel: "razorpay",
+      paymentStatus: "completed",
+      payment: { status: "completed", razorpayOrderId: "gw_outer" },
+      status: { code: "CONFIRMED" },
+    });
+    h.failWrites.set("coupon_obligations/ord_l4_outer", Object.assign(new Error("UNAVAILABLE"), { code: 14 }));
+    const rOuter = await drainCouponObligations(10, { nowMs: NOW });
+    expect(rOuter.left).toBe(1);
+    expect(rOuter.flagged).toBe(0);
   });
 });

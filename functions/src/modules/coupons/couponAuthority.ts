@@ -1203,7 +1203,8 @@ async function readCouponRedemptionSafely(
 
 export async function commitCouponForFulfilledCapture(
   orderId: string,
-  capturedGateway?: string | null
+  capturedGateway?: string | null,
+  opts?: { suppressAlert?: boolean }
 ): Promise<"committed" | "noop" | "none" | "flagged" | "pending"> {
   try {
     return await commitCouponRedemption(orderId, capturedGateway || undefined);
@@ -1237,7 +1238,10 @@ export async function commitCouponForFulfilledCapture(
           },
           errorStack: faultErr?.stack,
         },
-        { snapshotId: id ? `err_coupon_commit_perm_${id}` : undefined }
+        {
+          snapshotId: id ? `err_coupon_commit_perm_${id}` : undefined,
+          ...(opts?.suppressAlert ? { suppressAlert: true } : {}),
+        }
       ).catch(() => undefined);
       const failure = couponError(
         "COUPON_REDEMPTION_READ_FAILED",
@@ -1333,16 +1337,19 @@ export async function flagCouponConflictWithOutcome(
  * Never throws: callers are post-commit side effects that must not fail a
  * cancellation. A datastore fault is reported through the return value.
  */
-export async function releaseCouponRedemption(params: {
-  orderId: string;
-  reason: string;
-  /**
-   * Only the intent that OWNS the slot may return it. A late callback from a
-   * superseded/decline attempt must not free a slot that a live intent still
-   * needs (M2). Legacy rows have no binding and remain releasable.
-   */
-  paymentIntentId?: string;
-}): Promise<{
+export async function releaseCouponRedemption(
+  params: {
+    orderId: string;
+    reason: string;
+    /**
+     * Only the intent that OWNS the slot may return it. A late callback from a
+     * superseded/decline attempt must not free a slot that a live intent still
+     * needs (M2). Legacy rows have no binding and remain releasable.
+     */
+    paymentIntentId?: string;
+  },
+  opts?: { suppressAlert?: boolean }
+): Promise<{
   released: boolean;
   code: string | null;
   reason?: string;
@@ -1431,20 +1438,22 @@ export async function releaseCouponRedemption(params: {
       `[Coupons] release failed for order ${params.orderId} (code ${codeDisplay}):`,
       err?.message || err
     );
-    await captureErrorSnapshot(
-      {
-        source: "payments",
-        severity: "high",
-        message: `Coupon redemption release failed for order ${params.orderId} (Firestore code ${codeDisplay}) — release it manually`,
-        orderId: params.orderId,
-        context: {
-          firestoreCode: codeDisplay,
-          reason: params.reason || "unknown",
+    if (!opts?.suppressAlert) {
+      await captureErrorSnapshot(
+        {
+          source: "payments",
+          severity: "high",
+          message: `Coupon redemption release failed for order ${params.orderId} (Firestore code ${codeDisplay}) — release it manually`,
+          orderId: params.orderId,
+          context: {
+            firestoreCode: codeDisplay,
+            reason: params.reason || "unknown",
+          },
+          errorStack: err?.stack,
         },
-        errorStack: err?.stack,
-      },
-      { snapshotId: `err_coupon_release_${id}` }
-    ).catch(() => undefined);
+        { snapshotId: `err_coupon_release_${id}` }
+      ).catch(() => undefined);
+    }
     // r3: a datastore fault is a FAILED release, not a harmless noop. The
     // caller must keep the obligation retryable instead of marking it done.
     return { released: false, code: null, failed: true, firestoreCode };
@@ -1752,10 +1761,15 @@ export async function noteCouponConflict(
   reason: string,
   extra: Record<string, any> = {},
   /** The document the caller scans (defaults to the redemption id). */
-  slotId?: string
+  slotId?: string,
+  opts?: { skipRedemptionRead?: boolean }
 ): Promise<void> {
   const id = slotId || couponRedemptionId(orderId);
   if (!id) return;
+  if (opts?.skipRedemptionRead) {
+    await writeConflictRow(id, null, reason, extra);
+    return;
+  }
   const { redemption, readError, code } = await readCouponRedemptionSafely(
     orderId,
     "noteCouponConflict"

@@ -1,16 +1,49 @@
 import { db } from "../../core/firebase";
+import { classifyFirestoreError } from "../../core/utils/firestoreErrors";
 import {
   COUPON_CONFLICTS,
   COUPON_OBLIGATION_HOLD_MS,
   COUPON_OBLIGATIONS,
   GATEWAY_RELEASE_SAFETY_MARGIN_MS,
   commitCouponForFulfilledCapture,
+  couponRedemptionId,
   flagCouponConflictWithOutcome,
   noteCouponConflict,
   releaseCouponRedemption,
   releaseExpiredGatewaySlot,
   settleCouponObligation,
 } from "./couponAuthority";
+
+const PERMANENT_FAULT_ALERT_SUPPRESSION_TTL_MS = 10 * 60 * 1000;
+const PERMANENT_FAULT_ALERT_SUPPRESSION_MAX_ENTRIES = 1000;
+const permanentFaultAlertAtMs = new Map<string, number>();
+
+function isPermanentFaultAlertSuppressed(key: string, nowMs: number): boolean {
+  const lastMs = permanentFaultAlertAtMs.get(key);
+  if (lastMs === undefined) return false;
+  if (nowMs < lastMs || nowMs - lastMs >= PERMANENT_FAULT_ALERT_SUPPRESSION_TTL_MS) {
+    permanentFaultAlertAtMs.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function recordPermanentFaultAlert(key: string, nowMs: number): void {
+  for (const [k, ts] of permanentFaultAlertAtMs) {
+    if (nowMs < ts || nowMs - ts >= PERMANENT_FAULT_ALERT_SUPPRESSION_TTL_MS) {
+      permanentFaultAlertAtMs.delete(k);
+    }
+  }
+  if (permanentFaultAlertAtMs.has(key)) {
+    permanentFaultAlertAtMs.delete(key);
+  }
+  while (permanentFaultAlertAtMs.size >= PERMANENT_FAULT_ALERT_SUPPRESSION_MAX_ENTRIES) {
+    const oldestKey = permanentFaultAlertAtMs.keys().next().value;
+    if (oldestKey === undefined) break;
+    permanentFaultAlertAtMs.delete(oldestKey);
+  }
+  permanentFaultAlertAtMs.set(key, nowMs);
+}
 
 export type GatewayCheck =
   | { state: "non_capturable"; gatewayOrderId: string; checkedAtMs: number }
@@ -123,21 +156,24 @@ export async function drainCouponObligations(limit = 50, deps: WorkerDeps = {}):
       result.stranded += 1;
       continue;
     }
-    if (obligationId) {
+    const conflictDocId = obligationId || couponRedemptionId(obligation.orderId);
+    let existingConflict: any = null;
+    if (conflictDocId) {
       try {
-        const conflictSnap = await db.collection(COUPON_CONFLICTS).doc(obligationId).get();
-        const conflict = conflictSnap?.exists ? (conflictSnap.data() as any) : null;
+        const conflictSnap = await db.collection(COUPON_CONFLICTS).doc(conflictDocId).get();
+        existingConflict = conflictSnap?.exists ? (conflictSnap.data() as any) : null;
         if (
-          conflict &&
-          (conflict.stranded === true ||
-            conflict.obligationStatus === "stranded" ||
-            conflict.obligationStatus === "flagged" ||
-            conflict.reason === "obligation_coupon_unreadable")
+          existingConflict &&
+          (existingConflict.stranded === true ||
+            existingConflict.obligationStatus === "stranded" ||
+            existingConflict.obligationStatus === "flagged" ||
+            existingConflict.reason === "obligation_coupon_unreadable")
         ) {
           result.stranded += 1;
           continue;
         }
       } catch {
+        existingConflict = null;
         // Best-effort dedup check: if coupon_conflicts is unreadable, fall
         // through to normal processing instead of silently dropping pending work.
       }
@@ -173,22 +209,32 @@ export async function drainCouponObligations(limit = 50, deps: WorkerDeps = {}):
      * answer) so a later sweep can still settle the row. The obligation stays
      * `pending`; the conflict row exists purely so the fault is visible.
      */
-    const note = (reason: string, extra: Record<string, any> = {}) =>
+    const note = (
+      reason: string,
+      extra: Record<string, any> = {},
+      skipRedemptionRead = false
+    ) =>
       noteCouponConflict(
         obligation.orderId,
         reason,
         { ...extra, obligationId },
-        obligationId || undefined
+        obligationId || undefined,
+        skipRedemptionRead ? { skipRedemptionRead: true } : undefined
       );
 
     let order: any = null;
     try {
       const orderSnap = await db.collection("orders").doc(obligation.orderId).get();
       order = orderSnap?.exists ? orderSnap.data() : null;
-    } catch {
+    } catch (err: any) {
       // Unreadable order: never guess — leave the obligation pending so the next
       // sweep retries. A datastore outage is not evidence of anything.
-      result.flagged += 1;
+      const { code: firestoreCode } = classifyFirestoreError(err);
+      await note("obligation_order_unreadable", {
+        firestoreCode: firestoreCode ?? null,
+        detail: String(err?.message || err).slice(0, 200),
+      });
+      result.left += 1;
       continue;
     }
 
@@ -209,11 +255,20 @@ export async function drainCouponObligations(limit = 50, deps: WorkerDeps = {}):
         // COUPON_REDEMPTION_READ_FAILED is also terminal for automation: write
         // the conflict from the ALREADY-KNOWN error (no second read of the
         // failed doc) and surface stranded if the obligation write also fails.
+        const alertKey = conflictDocId || obligation.orderId;
+        const suppressPermAlert = isPermanentFaultAlertSuppressed(alertKey, nowMs);
         let outcome: "committed" | "noop" | "none" | "flagged" | "pending";
         try {
-          outcome = await commitCouponForFulfilledCapture(obligation.orderId, gateway);
+          outcome = await commitCouponForFulfilledCapture(
+            obligation.orderId,
+            gateway,
+            suppressPermAlert ? { suppressAlert: true } : undefined
+          );
         } catch (err: any) {
           if (err?.code === "COUPON_REDEMPTION_READ_FAILED") {
+            if (!suppressPermAlert) {
+              recordPermanentFaultAlert(alertKey, nowMs);
+            }
             await recordFlagOutcome(
               "obligation_coupon_unreadable",
               {
@@ -227,13 +282,16 @@ export async function drainCouponObligations(limit = 50, deps: WorkerDeps = {}):
           throw err;
         }
         if (outcome === "committed") {
+          permanentFaultAlertAtMs.delete(alertKey);
           result.committed += 1;
         } else if (outcome === "noop") {
+          permanentFaultAlertAtMs.delete(alertKey);
           // The slot IS committed; only the obligation record lagged. Close it
           // rather than retrying a harmless no-op for ever.
           await settleCouponObligation(obligation.orderId, nowMs);
           result.committed += 1;
         } else if (outcome === "none") {
+          permanentFaultAlertAtMs.delete(alertKey);
           // Captured money with no redemption to consume: the usage already
           // cannot be counted, and re-queueing it changes nothing.
           await recordFlagOutcome("obligation_without_redemption", {});
@@ -270,7 +328,7 @@ export async function drainCouponObligations(limit = 50, deps: WorkerDeps = {}):
           await note("obligation_verifier_error", {
             detail: String(err?.message || err).slice(0, 200),
           });
-          result.flagged += 1;
+          result.left += 1;
           continue;
         }
         if (check.gatewayOrderId !== obligation.gatewayOrderId) {
@@ -283,13 +341,13 @@ export async function drainCouponObligations(limit = 50, deps: WorkerDeps = {}):
         }
         if (check.state === "capturable") {
           // A capture may still land: the HOLD is correct, not a contradiction.
-          result.flagged += 1;
+          result.left += 1;
           continue;
         }
         if (check.state !== "non_capturable") {
           // `uncertain`: incomplete evidence, retry next tick (visible).
           await note("obligation_gateway_uncertain", { detail: check.reason ?? null });
-          result.flagged += 1;
+          result.left += 1;
           continue;
         }
         const outcome = await releaseExpiredGatewaySlot({
@@ -312,15 +370,24 @@ export async function drainCouponObligations(limit = 50, deps: WorkerDeps = {}):
         continue;
       }
       if (isTerminalWithoutSale(order) || expired) {
-        const release = await releaseCouponRedemption({
-          orderId: obligation.orderId,
-          reason: expired ? "intent_expired" : "order_terminal",
-        });
+        const suppressReleaseAlert = existingConflict?.reason === "obligation_release_failed";
+        const release = await releaseCouponRedemption(
+          {
+            orderId: obligation.orderId,
+            reason: expired ? "intent_expired" : "order_terminal",
+          },
+          suppressReleaseAlert ? { suppressAlert: true } : undefined
+        );
         if (release.released) result.released++;
         else if (release.failed) {
-          await note("obligation_release_failed", {
-            firestoreCode: release.firestoreCode ?? release.code ?? null,
-          });
+          await note(
+            "obligation_release_failed",
+            {
+              firestoreCode: release.firestoreCode ?? release.code ?? null,
+              readErrorCode: release.firestoreCode ?? release.code ?? null,
+            },
+            true
+          );
           result.left++;
         } else if (release.reason === "gateway_still_bound") result.left++;
         else result.flagged++;
@@ -329,7 +396,7 @@ export async function drainCouponObligations(limit = 50, deps: WorkerDeps = {}):
       result.left += 1;
     } catch (err: any) {
       console.warn(`[Coupons] obligation drain failed for ${obligation.orderId}:`, err?.message || err);
-      result.flagged += 1;
+      result.left += 1;
     }
   }
   await cursorRef.set({after: docs.length === limit ? docs[docs.length-1].id : null});

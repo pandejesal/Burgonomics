@@ -1,11 +1,16 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
-const { savedDocs } = vi.hoisted(() => ({
+const { savedDocs, snapshotDocs } = vi.hoisted(() => ({
   savedDocs: new Map<string, any>(),
+  snapshotDocs: new Map<string, any>(),
 }));
 
 vi.mock("../src/core/errors", () => ({
-  captureErrorSnapshot: vi.fn(async () => "snap_cancel_helper"),
+  captureErrorSnapshot: vi.fn(async (snap: any, opts?: { snapshotId?: string }) => {
+    const id = opts?.snapshotId || `err_random_${snapshotDocs.size + 1}`;
+    snapshotDocs.set(`dev_error_snapshots/${id}`, snap);
+    return id;
+  }),
 }));
 
 vi.mock("../src/core/firebase", () => ({
@@ -49,6 +54,7 @@ import { applyCancelSideEffects } from "../src/modules/orders/cancelSideEffects"
 describe("applyCancelSideEffects provider-cancel helper fault visibility", () => {
   beforeEach(() => {
     savedDocs.clear();
+    snapshotDocs.clear();
     vi.mocked(captureErrorSnapshot).mockClear();
   });
 
@@ -94,5 +100,30 @@ describe("applyCancelSideEffects provider-cancel helper fault visibility", () =>
     // inside the catch block when releaseCouponRedemption throws, not when it
     // resolves { released: false, failed: true }.
     expect(captureErrorSnapshot).not.toHaveBeenCalled();
+  });
+
+  it("LOW 7: throw from releaseCouponRedemption uses deterministic snapshotId err_coupon_release_<orderId> (no duplicate random snapshot)", async () => {
+    const orderId = "ord_rel_throw";
+    vi.mocked(releaseCouponRedemption).mockImplementationOnce(async () => {
+      // Simulate the helper writing its deterministic snapshot before an unexpected throw.
+      await captureErrorSnapshot(
+        { source: "payments", severity: "high", message: "helper snapshot", orderId },
+        { snapshotId: `err_coupon_release_${orderId}` }
+      );
+      throw new Error("unexpected coupon failure");
+    });
+
+    const result = await applyCancelSideEffects({
+      orderId,
+      requestedBy: "staff_1",
+      reason: "staff_cancelled",
+    });
+
+    expect(result.couponReleased).toBe("failed");
+    const keys = [...snapshotDocs.keys()].filter((k) => k.startsWith("dev_error_snapshots/"));
+    expect(keys).toEqual([`dev_error_snapshots/err_coupon_release_${orderId}`]);
+    for (const [, opts] of vi.mocked(captureErrorSnapshot).mock.calls) {
+      expect(opts?.snapshotId).toBe(`err_coupon_release_${orderId}`);
+    }
   });
 });

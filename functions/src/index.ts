@@ -24,6 +24,7 @@ import {
 import { corsOriginError } from "./core/cors";
 import { resolveClientAddress } from "./core/clientAddress";
 import {
+  GLOBAL_RATE_LIMIT_TX_MAX_ATTEMPTS,
   GLOBAL_RATE_LIMIT_WINDOW_MS,
   consumeGlobalRateLimit,
 } from "./core/rateLimitStore";
@@ -408,7 +409,8 @@ function rateLimitIpKey(req: Request): string {
  * would put a network hop on every request.
  */
 function rateLimitClientKey(req: Request): string {
-  const uid = (req as AuthenticatedRequest & { rateLimitUid?: string }).rateLimitUid;
+  const authedReq = req as AuthenticatedRequest & { rateLimitUid?: string };
+  const uid = authedReq.user?.uid || authedReq.rateLimitUid;
   if (typeof uid === "string" && uid) return `uid:${uid}`;
   return rateLimitIpKey(req);
 }
@@ -535,13 +537,13 @@ const webhookLimiter = rateLimit({
 const ROUTE_RATE_LIMIT_MAX = 20;
 
 /**
- * Delivery-OTP attempts: 20 per 15 minutes per SOURCE ADDRESS.
+ * Delivery-OTP attempts: 20 per 15 minutes per caller identity (`otp:uid:<uid>`
+ * when authenticated — `requireAuth` runs first — else `otp:<ip>`).
  *
- * Keyed on the address only — deliberately NOT on the body's `orderId`. An
- * earlier revision folded the id into the key, which handed the budget to the
- * attacker: one address reset it with every fresh random id, and each distinct
- * id also allocated a new MemoryStore entry that survived the whole window
- * (unbounded key cardinality from a single client).
+ * Keyed on the caller uid (not shared NAT IP and deliberately NOT on the body's
+ * `orderId`) so a non-staff account behind a shared NAT cannot burn the OTP
+ * budget that staff at the same address need, and one caller cannot reset the
+ * budget with fresh random order ids.
  *
  * Per-ORDER protection is the service's own lockout
  * (`orders/{id}.deliveryOtpAttempts` / `deliveryOtpLockedUntil`, proven by
@@ -558,7 +560,7 @@ const otpAttemptLimiter = rateLimit({
   },
   standardHeaders: true,
   legacyHeaders: false,
-  keyGenerator: (req: Request) => `otp:${rateLimitIpKey(req)}`,
+  keyGenerator: (req: Request) => `otp:${rateLimitClientKey(req)}`,
   validate: { forwardedHeader: false },
 });
 
@@ -611,7 +613,7 @@ const globalRateLimitLastClaimFailLogAt: Record<StrictRateLimitLane, number> = {
 };
 
 function strictRateLimitKey(req: Request, lane: StrictRateLimitLane): string {
-  if (lane === "otp") return `otp:${rateLimitIpKey(req)}`;
+  if (lane === "otp") return `otp:${rateLimitClientKey(req)}`;
   return `quote:${normalizedPath(req.path)}:${rateLimitClientKey(req)}`;
 }
 
@@ -629,25 +631,28 @@ async function claimGlobalRateLimitAlertWindow(
     const alertRef = db
       .collection(OPS_ALERT_STATE_COLLECTION)
       .doc(`${GLOBAL_RATE_LIMIT_ALERT_DOC_PREFIX}${lane}`);
-    const won = await db.runTransaction(async (tx: any) => {
-      const snap = await tx.get(alertRef);
-      const prev = snap?.exists
-        ? (snap.data() as { lastAlertWindowStartMs?: unknown } | undefined)?.lastAlertWindowStartMs
-        : undefined;
-      if (
-        typeof prev === "number" &&
-        Number.isFinite(prev) &&
-        now - prev < GLOBAL_RATE_LIMIT_WINDOW_MS
-      ) {
-        return false;
-      }
-      await tx.set(alertRef, {
-        lastAlertWindowStartMs: now,
-        lane,
-        updatedAtMs: now,
-      });
-      return true;
-    });
+    const won = await db.runTransaction(
+      async (tx: any) => {
+        const snap = await tx.get(alertRef);
+        const prev = snap?.exists
+          ? (snap.data() as { lastAlertWindowStartMs?: unknown } | undefined)?.lastAlertWindowStartMs
+          : undefined;
+        if (
+          typeof prev === "number" &&
+          Number.isFinite(prev) &&
+          now - prev < GLOBAL_RATE_LIMIT_WINDOW_MS
+        ) {
+          return false;
+        }
+        await tx.set(alertRef, {
+          lastAlertWindowStartMs: now,
+          lane,
+          updatedAtMs: now,
+        });
+        return true;
+      },
+      { maxAttempts: GLOBAL_RATE_LIMIT_TX_MAX_ATTEMPTS }
+    );
     if (won) {
       globalRateLimitLastAlertAt[lane] = now;
     }
@@ -2259,10 +2264,11 @@ app.post("/orders/verifyDeliveryOtp",
   // unlimited Firestore role/activation reads returning 403. Which roles may
   // succeed is unchanged because `requireRole` still gates the handler.
   //
-  // S2: 20 attempts / 15 min / source address, ahead of `requireRole` and body
-  // validation so a flood is refused without spending Firestore reads or
-  // reaching the OTP service. The service's own per-order lockout is untouched
-  // and remains the authoritative guard.
+  // S2: 20 attempts / 15 min / authenticated uid (else source address), ahead
+  // of `requireRole` and body validation so a flood is refused without spending
+  // Firestore reads or reaching the OTP service, while one non-staff caller
+  // behind a shared NAT cannot burn the staff budget. The service's own
+  // per-order lockout is untouched and remains the authoritative guard.
   requireAuth,
   otpAttemptLimiter,
   globalOtpGate,
