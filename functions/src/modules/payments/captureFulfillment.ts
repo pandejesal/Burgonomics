@@ -2,6 +2,12 @@ import { settlementCaptureUnknown, isProviderConfirmedCapture, isManuallyConfirm
 import { db } from "../../core/firebase";
 import { FieldValue } from "firebase-admin/firestore";
 import { captureErrorSnapshot } from "../../core/errors";
+import {
+  dedupeDocIds,
+  getAllDocs,
+  snapshotsById,
+  type DocumentSnapshotLike,
+} from "../../core/utils/firestoreBatchReads";
 import { refundUnfulfillableCapture } from "./lateCaptureRefund";
 
 /**
@@ -407,24 +413,49 @@ async function recordGateState(args: {
   }
 }
 
-/** Every product id in the order that the catalogue explicitly records as 86'd. */
-async function unavailableProductIds(items: any[]): Promise<{
+/**
+ * Every product id in the order that the catalogue explicitly records as 86'd.
+ *
+ * One batched read for the deduped id set: a cart may carry the same product
+ * on several lines (two customisations of one burger), and the old per-line
+ * loop paid a round trip for every duplicate on the post-payment path. The
+ * UNAVAILABLE list stays per-line (a duplicated 86'd product is still
+ * reported once per line, in line order), and only an explicit
+ * `inStock === false` counts — a missing or unreadable row is an outage,
+ * never unavailability.
+ */
+export async function unavailableProductIds(items: any[]): Promise<{
   unavailable: string[];
   readFailed: boolean;
 }> {
-  const unavailable: string[] = [];
-  let readFailed = false;
+  const lineIds: string[] = [];
   for (const item of items) {
     const productId = String((item as any)?.productId ?? (item as any)?.id ?? "").trim();
     if (!productId) continue;
+    lineIds.push(productId);
+  }
+  const unique = dedupeDocIds(lineIds);
+  if (unique.length === 0) return { unavailable: [], readFailed: false };
+  let byId: Map<string, DocumentSnapshotLike>;
+  try {
+    const refs = unique.map((id) => db.collection("products").doc(id));
+    byId = snapshotsById(unique, await getAllDocs(db, refs));
+  } catch {
+    // The whole batch is unreadable: report the outage, never a verdict.
+    // (`getAllDocs` already degraded to per-ref reads where the datastore
+    // allows them, so reaching here means even those failed.)
+    return { unavailable: [], readFailed: true };
+  }
+  const outOfStock = new Set<string>();
+  let readFailed = false;
+  for (const [id, snap] of byId) {
     try {
-      const snap = await db.collection("products").doc(productId).get();
-      if (snap.exists && (snap.data() as any)?.inStock === false) unavailable.push(productId);
+      if (snap.exists && (snap.data() as any)?.inStock === false) outOfStock.add(id);
     } catch {
       readFailed = true;
     }
   }
-  return { unavailable, readFailed };
+  return { unavailable: lineIds.filter((id) => outOfStock.has(id)), readFailed };
 }
 
 /**

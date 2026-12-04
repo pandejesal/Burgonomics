@@ -804,11 +804,17 @@ async function deliverManualCancelAlert(params: {
 }): Promise<{ alerted: boolean; channel: "branch" | null; reason: string }> {
   const { orderId, provider, providerOrderId, reason } = params;
   try {
+    // ONE read serves both the branch id and the dedupe marker below: the
+    // document cannot change between them, and a second read doubled the cost
+    // of every manual-cancel alert. An unreadable order leaves both empty, so
+    // the alert still records `alerted: false` instead of claiming delivery.
     let branchId = "";
+    let previousAlert: any = null;
     try {
       const snap = await db.collection("orders").doc(orderId).get();
       const order = (snap?.exists ? snap.data() : undefined) as any;
       branchId = typeof order?.branchId === "string" ? order.branchId : "";
+      previousAlert = (order as any)?.dispatchCancelAlert ?? null;
     } catch (err: any) {
       console.warn(
         `[Dispatch Cancel] could not read branch for order ${orderId}:`,
@@ -838,12 +844,9 @@ async function deliverManualCancelAlert(params: {
     }
 
     // Dedupe marker on the order itself: one alert per (provider, booking).
-    // A retry for the same booking finds the marker and stays silent.
-    const markerRef = db.collection("orders").doc(orderId);
-    const previous = await markerRef.get().catch(() => undefined);
-    const previousAlert = previous?.exists
-      ? ((previous.data() as any)?.dispatchCancelAlert ?? null)
-      : null;
+    // A retry for the same booking finds the marker and stays silent. The
+    // marker is the `dispatchCancelAlert` field of the snapshot read above —
+    // no second read: nothing was written between the two.
     if (
       previousAlert &&
       previousAlert.code === "DISPATCH_CANCEL_MANUAL_REQUIRED" &&

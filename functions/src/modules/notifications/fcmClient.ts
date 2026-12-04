@@ -54,17 +54,32 @@ function withTimeout<T>(promise: Promise<T>, ms = FCM_SEND_TIMEOUT_MS): Promise<
  * B5-S1 (H18): unread inbox count at send time. Reads the server-owned
  * users/{uid}/notifications collection (client writes are read-receipts
  * only per firestore.rules) and caps at 99 for the APNs badge.
+ *
+ * The badge is an aggregation, not a materialisation: `.count()` costs one
+ * read per 1,000 matching index entries instead of one read per inbox row
+ * (up to 500 on this push path). Datastores whose query shim exposes no
+ * `count()` fall back to the previous bounded read; a failing aggregation
+ * falls back the same way rather than zeroing the badge.
  */
 export async function getUnreadCount(customerId: string | undefined): Promise<number> {
   try {
     if (!customerId || !db || typeof db.collection !== "function") return 0;
-    const snap = await db
+    const query: any = db
       .collection("users")
       .doc(customerId)
       .collection("notifications")
-      .where("read", "==", false)
-      .limit(500)
-      .get();
+      .where("read", "==", false);
+    if (query && typeof query.count === "function") {
+      try {
+        const aggregate: any = await query.count().get();
+        const total = Number(aggregate?.data?.()?.count);
+        if (Number.isFinite(total)) return Math.min(Math.max(total, 0), 99);
+      } catch {
+        // A failing aggregation must not zero the badge: fall through to the
+        // bounded read below, which is the pre-aggregation behaviour.
+      }
+    }
+    const snap = await query.limit(500).get();
     const size = typeof snap?.size === "number" ? snap.size : snap?.docs?.length || 0;
     return Math.min(Math.max(size, 0), 99);
   } catch {
