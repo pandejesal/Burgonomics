@@ -88,7 +88,7 @@ describe("couponAuthority readCouponRedemption fault visibility", () => {
     expect(err.firestoreCode).toBe(9);
 
     const errorLogs = errorSpy.mock.calls.map((args) => args.map(String).join(" ")).join("\n");
-    expect(errorLogs).toMatch(/\b9\b/);
+    expect(errorLogs).toMatch(/\(code 9\)/);
 
     expect(captureErrorSnapshot).toHaveBeenCalledTimes(1);
     expect(vi.mocked(captureErrorSnapshot).mock.calls[0][0]).toMatchObject({
@@ -111,7 +111,7 @@ describe("couponAuthority readCouponRedemption fault visibility", () => {
     expect(err.firestoreCode).toBe(7);
 
     const errorLogs = errorSpy.mock.calls.map((args) => args.map(String).join(" ")).join("\n");
-    expect(errorLogs).toMatch(/\b7\b/);
+    expect(errorLogs).toMatch(/\(code 7\)/);
 
     expect(captureErrorSnapshot).toHaveBeenCalledTimes(1);
     expect(vi.mocked(captureErrorSnapshot).mock.calls[0][0]).toMatchObject({
@@ -127,7 +127,7 @@ describe("couponAuthority readCouponRedemption fault visibility", () => {
     await expect(flagCouponConflict("ord_flag9", "test_flag_reason")).resolves.toBeUndefined();
 
     const errorLogs = errorSpy.mock.calls.map((args) => args.map(String).join(" ")).join("\n");
-    expect(errorLogs).toMatch(/\b9\b/);
+    expect(errorLogs).toMatch(/\(code 9\)/);
     expect(store.get("coupon_conflicts/ord_flag9")).toMatchObject({
       reason: "test_flag_reason",
       readErrorCode: 9,
@@ -140,7 +140,7 @@ describe("couponAuthority readCouponRedemption fault visibility", () => {
     await expect(noteCouponConflict("ord_note7", "test_note_reason")).resolves.toBeUndefined();
 
     const errorLogs = errorSpy.mock.calls.map((args) => args.map(String).join(" ")).join("\n");
-    expect(errorLogs).toMatch(/\b7\b/);
+    expect(errorLogs).toMatch(/\(code 7\)/);
     expect(store.get("coupon_conflicts/ord_note7")).toMatchObject({
       reason: "test_note_reason",
       readErrorCode: 7,
@@ -154,7 +154,7 @@ describe("couponAuthority readCouponRedemption fault visibility", () => {
     expect(outcome).toBe("flagged");
 
     const errorLogs = errorSpy.mock.calls.map((args) => args.map(String).join(" ")).join("\n");
-    expect(errorLogs).toMatch(/\b9\b/);
+    expect(errorLogs).toMatch(/\(code 9\)/);
     expect(store.get("coupon_conflicts/ord_term9")).toMatchObject({
       reason: "coupon_settlement_read_failed",
       readErrorCode: 9,

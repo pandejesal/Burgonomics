@@ -163,7 +163,7 @@ describe("Shadowfax poll rejected-promise accounting and alerting", () => {
 
     const errorLogs = errorSpy.mock.calls.map((args) => args.map(String).join(" ")).join("\n");
     expect(errorLogs).toMatch(/ord_fail/);
-    expect(errorLogs).toMatch(/\b14\b/);
+    expect(errorLogs).toMatch(/\(code 14\)/);
     expect(captureErrorSnapshot).not.toHaveBeenCalled();
   });
 

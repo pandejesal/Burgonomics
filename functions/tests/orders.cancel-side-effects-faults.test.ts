@@ -43,6 +43,7 @@ vi.mock("../src/modules/coupons/couponAuthority", () => ({
 }));
 
 import { captureErrorSnapshot } from "../src/core/errors";
+import { releaseCouponRedemption } from "../src/modules/coupons/couponAuthority";
 import { applyCancelSideEffects } from "../src/modules/orders/cancelSideEffects";
 
 describe("applyCancelSideEffects provider-cancel helper fault visibility", () => {
@@ -73,5 +74,25 @@ describe("applyCancelSideEffects provider-cancel helper fault visibility", () =>
       orderId: "ord_helper_fault",
     });
     expect(JSON.stringify(snap)).toContain("E_HELPER_9");
+  });
+
+  it("surfaces couponReleased='failed' when releaseCouponRedemption resolves {released:false, failed:true, code:9} (no snapshot emitted on resolved failed branch)", async () => {
+    vi.mocked(releaseCouponRedemption).mockResolvedValueOnce({
+      released: false,
+      failed: true,
+      code: 9 as unknown as string,
+    });
+
+    const result = await applyCancelSideEffects({
+      orderId: "ord_coupon_release_failed",
+      requestedBy: "staff_1",
+      reason: "staff_cancelled",
+    });
+
+    expect(result.couponReleased).toBe("failed");
+    // Gap observed in cancelSideEffects.ts: captureErrorSnapshot is only called
+    // inside the catch block when releaseCouponRedemption throws, not when it
+    // resolves { released: false, failed: true }.
+    expect(captureErrorSnapshot).not.toHaveBeenCalled();
   });
 });

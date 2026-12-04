@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { db } from "./firebase";
+import { classifyFirestoreError } from "./utils/firestoreErrors";
 
 /**
  * Global (cross-instance) fixed-window budget for the strict rate-limit lanes.
@@ -20,8 +21,28 @@ import { db } from "./firebase";
  * the availability bottleneck), and it is documented as a burst damper, not a
  * quota. Only the four strict lanes pay the extra read+write here.
  *
+ * FIXED-WINDOW EDGE: this store uses a simple fixed window starting at the
+ * first request after expiry, so two bursts straddling a window boundary can
+ * momentarily allow up to 2x the nominal cap across the boundary. That is
+ * acceptable here because the per-order OTP lockout
+ * (`deliveryOtpAttempts`/`deliveryOtpLockedUntil`) is the authoritative guard
+ * on OTP verification, and the quote routes are read-only pricing lookups.
+ *
+ * CONTENTION HANDLING: Firestore's `runTransaction` keeps its SDK default
+ * `maxAttempts` (5). Concurrent requests on a single hot key can exhaust those
+ * 5 inner retries and reject with `ABORTED` (gRPC code 10 / `"aborted"`), which
+ * would otherwise fall through to the Express gate's fail-open catch and
+ * bypass the cap during the very burst it exists to stop. To self-heal under
+ * contention, `consumeGlobalRateLimit` wraps `runTransaction` in a bounded
+ * outer retry (`GLOBAL_RATE_LIMIT_MAX_ATTEMPTS = 3`, up to 3 × 5 = 15 total
+ * transaction attempts) with a small jittered backoff (10–40 ms) between
+ * attempts. It retries ONLY on ABORTED (code 10 / `"aborted"`); permanent
+ * Firestore errors (3/7/9/16) and all other errors throw immediately without
+ * retrying.
+ *
  * FAILURE POLICY (fail-open, deliberately): if the Firestore transaction
- * rejects (unavailable, permission, timeout), the caller MUST NOT refuse the
+ * rejects after exhausting retries (or with a non-ABORTED error such as
+ * unavailable, permission, timeout), the caller MUST NOT refuse the
  * customer on a datastore blip. The gate falls back to the in-memory decision
  * (admit, because the in-memory limiter already admitted to reach the global
  * gate), logs the Firestore code at error level, and writes ONE error snapshot
@@ -48,6 +69,11 @@ export const GLOBAL_RATE_LIMIT_COLLECTION = "rate_limits";
 
 /** Fixed window shared with the in-memory lane budgets (15 minutes). */
 export const GLOBAL_RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
+
+/** Bounded outer attempts around Firestore's SDK-default 5-attempt transaction. */
+export const GLOBAL_RATE_LIMIT_MAX_ATTEMPTS = 3;
+const GLOBAL_RATE_LIMIT_RETRY_MIN_MS = 10;
+const GLOBAL_RATE_LIMIT_RETRY_MAX_MS = 40;
 
 export interface GlobalRateLimitInput {
   /** Opaque caller key, e.g. `otp:<address>` or `quote:<path>:<identity>`. Never stored raw. */
@@ -136,11 +162,32 @@ function storedState(value: unknown): GlobalRateLimitState | null {
   };
 }
 
+function isAbortedError(err: unknown): boolean {
+  const classified = classifyFirestoreError(err);
+  if (classified.permanent) return false;
+  if (classified.code === 10) return true;
+  return typeof classified.code === "string" && classified.code.trim().toLowerCase() === "aborted";
+}
+
+function jitteredRetryDelayMs(): number {
+  const span = GLOBAL_RATE_LIMIT_RETRY_MAX_MS - GLOBAL_RATE_LIMIT_RETRY_MIN_MS + 1;
+  return GLOBAL_RATE_LIMIT_RETRY_MIN_MS + Math.floor(Math.random() * span);
+}
+
+function waitMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 /**
- * Consumes one unit of the shared budget for `key`. Exactly one transaction
- * per call: one read, plus one write on every ALLOWED consumption; a denied
- * call reads only (no write, so a flood at the cap costs reads, not writes).
- * A new or expired window resets `count` to 1 starting now.
+ * Consumes one unit of the shared budget for `key`. Each attempt runs one
+ * Firestore transaction (SDK default maxAttempts = 5): one read, plus one
+ * write on every ALLOWED consumption; a denied call reads only (no write, so a
+ * flood at the cap costs reads, not writes). A new or expired window resets
+ * `count` to 1 starting now.
+ *
+ * Outer retry: up to `GLOBAL_RATE_LIMIT_MAX_ATTEMPTS` (3) attempts total on
+ * ABORTED contention only (code 10 / `"aborted"`), with 10–40 ms jittered
+ * delay between attempts.
  */
 export async function consumeGlobalRateLimit(
   input: GlobalRateLimitInput,
@@ -164,36 +211,51 @@ export async function consumeGlobalRateLimit(
   }
   const docId = rateLimitDocId(key);
 
-  return store.runTransaction(async (tx) => {
-    const ref = store.collection(GLOBAL_RATE_LIMIT_COLLECTION).doc(docId);
-    const snap = await tx.get(ref);
-    const current = snap.exists ? storedState(snap.data()) : null;
-    const windowLive =
-      current !== null && now < current.windowStartMs + windowMs && current.count > 0;
+  const runOnce = () =>
+    store.runTransaction(async (tx) => {
+      const ref = store.collection(GLOBAL_RATE_LIMIT_COLLECTION).doc(docId);
+      const snap = await tx.get(ref);
+      const current = snap.exists ? storedState(snap.data()) : null;
+      const windowLive =
+        current !== null && now < current.windowStartMs + windowMs && current.count > 0;
 
-    if (!windowLive) {
-      await tx.set(ref, {
-        count: 1,
-        windowStartMs: now,
-        expiresAt: new Date(now + windowMs),
-      });
-      return { allowed: true, remaining: limit - 1, retryAfterMs: 0 };
+      if (!windowLive) {
+        await tx.set(ref, {
+          count: 1,
+          windowStartMs: now,
+          expiresAt: new Date(now + windowMs),
+        });
+        return { allowed: true, remaining: limit - 1, retryAfterMs: 0 };
+      }
+
+      if (current.count < limit) {
+        const next = current.count + 1;
+        await tx.set(ref, {
+          count: next,
+          windowStartMs: current.windowStartMs,
+          expiresAt: new Date(current.windowStartMs + windowMs),
+        });
+        return { allowed: true, remaining: limit - next, retryAfterMs: 0 };
+      }
+
+      return {
+        allowed: false,
+        remaining: 0,
+        retryAfterMs: current.windowStartMs + windowMs - now,
+      };
+    });
+
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= GLOBAL_RATE_LIMIT_MAX_ATTEMPTS; attempt += 1) {
+    try {
+      return await runOnce();
+    } catch (err) {
+      lastErr = err;
+      if (!isAbortedError(err) || attempt >= GLOBAL_RATE_LIMIT_MAX_ATTEMPTS) {
+        throw err;
+      }
+      await waitMs(jitteredRetryDelayMs());
     }
-
-    if (current.count < limit) {
-      const next = current.count + 1;
-      await tx.set(ref, {
-        count: next,
-        windowStartMs: current.windowStartMs,
-        expiresAt: new Date(current.windowStartMs + windowMs),
-      });
-      return { allowed: true, remaining: limit - next, retryAfterMs: 0 };
-    }
-
-    return {
-      allowed: false,
-      remaining: 0,
-      retryAfterMs: current.windowStartMs + windowMs - now,
-    };
-  });
+  }
+  throw lastErr;
 }

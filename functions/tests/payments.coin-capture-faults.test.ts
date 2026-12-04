@@ -82,7 +82,7 @@ describe("coinCapture reserveRedeemedCoins fault visibility", () => {
     });
 
     const errorLogs = errorSpy.mock.calls.map((args) => args.map(String).join(" ")).join("\n");
-    expect(errorLogs).toMatch(/\b7\b/);
+    expect(errorLogs).toMatch(/\(code 7\)/);
 
     expect(captureErrorSnapshot).toHaveBeenCalledTimes(1);
     expect(vi.mocked(captureErrorSnapshot).mock.calls[0][0]).toMatchObject({
@@ -106,7 +106,7 @@ describe("coinCapture reserveRedeemedCoins fault visibility", () => {
     });
 
     const errorLogs = errorSpy.mock.calls.map((args) => args.map(String).join(" ")).join("\n");
-    expect(errorLogs).toMatch(/\b14\b/);
+    expect(errorLogs).toMatch(/\(code 14\)/);
     expect(captureErrorSnapshot).not.toHaveBeenCalled();
   });
 });

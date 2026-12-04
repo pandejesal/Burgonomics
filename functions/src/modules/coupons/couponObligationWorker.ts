@@ -166,8 +166,22 @@ export async function drainCouponObligations(limit = 50, deps: WorkerDeps = {}):
         }
         // The TOTAL commit wrapper: a refusal it converts (binding/generation
         // mismatch, missing slot) already wrote durable evidence and left the
-        // obligation terminal, so this lane cannot spin on it.
-        const outcome = await commitCouponForFulfilledCapture(obligation.orderId, gateway);
+        // obligation terminal, so this lane cannot spin on it. A permanent
+        // COUPON_REDEMPTION_READ_FAILED is also terminal for automation: flag it
+        // once with its firestoreCode so subsequent ticks do not re-alert.
+        let outcome: "committed" | "noop" | "none" | "flagged";
+        try {
+          outcome = await commitCouponForFulfilledCapture(obligation.orderId, gateway);
+        } catch (err: any) {
+          if (err?.code === "COUPON_REDEMPTION_READ_FAILED") {
+            await flag("obligation_coupon_unreadable", {
+              firestoreCode: err?.firestoreCode ?? null,
+            });
+            result.flagged += 1;
+            continue;
+          }
+          throw err;
+        }
         if (outcome === "committed") {
           result.committed += 1;
         } else if (outcome === "noop") {
