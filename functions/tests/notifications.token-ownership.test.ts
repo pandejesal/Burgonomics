@@ -3,6 +3,12 @@
  * files: src/modules/notifications/unregisterToken.ts ONLY — lane4 owns the
  * registerToken rebind seam, hence its absence from these cases).
  *
+ * LOG PRIVACY (PRIVACY lane, supersedes the earlier ratified logging posture):
+ * the "ratified" label above scoped OWNERSHIP semantics, not log content — no
+ * warning may carry a uid, a `users/<uid>` doc path or a token prefix. The
+ * older header note that treated holder-path logging as settled was a lane
+ * decision, never a security one; tests 9b/12b pin the PII rule instead.
+ *
  * Contract (main-ratified + DeepSeek-review resolved):
  *   1. own token     -> token doc deleted (atomically with the ownership
  *                       compare) + bounded fan-out scrub of profiles listing
@@ -386,6 +392,26 @@ describe("unregisterDeviceToken token ownership", () => {
 
     expect(res).toEqual({ success: true, removedFromUsers: 0 });
     expect(warns.some(w => w.includes("self-service scrub skipped"))).toBe(true);
+  });
+
+  it("12b. self-service scrub failure warn never echoes the caller's uid or a users/ path", async () => {
+    // PRIVACY lane: the warn used to interpolate the caller's uid, i.e. a raw
+    // account identifier in a durable process log. No warn in this module may
+    // carry a uid or a doc path; the failure code alone is the diagnosable
+    // part. (Supersedes the earlier "ratified" logging posture — that was a
+    // lane decision, not a security one.)
+    h.store.tokens.clear(); // no token doc, no profile docs -> update throws NOT_FOUND (code 5)
+    const res = await unregisterDeviceToken({ token: TOKEN, uid: ATTACKER });
+
+    expect(res).toEqual({ success: true, removedFromUsers: 0 });
+    const scrubWarns = warns.filter(w => w.includes("self-service scrub skipped"));
+    expect(scrubWarns).toHaveLength(1);
+    const joined = warns.join("\n");
+    expect(joined).not.toContain(ATTACKER);
+    expect(joined).not.toContain("users/");
+    // The failure code survives (diagnosability without identity).
+    expect(scrubWarns[0]).toContain("5");
+    expect(scrubWarns[0]).not.toContain(TOKEN);
   });
 
   it("13. rebind race: a scrub outside the delete transaction would erase the NEW owner's fresh membership", async () => {

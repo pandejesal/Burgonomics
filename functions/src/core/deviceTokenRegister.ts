@@ -55,8 +55,9 @@ import { db } from "./firebase";
  * harmonising later.
  *
  * Every warning strips the token (fixed log-only prefix, never the full
- * credential). Holder doc paths may appear in logs — identical to the
- * ratified unregisterToken.ts behavior.
+ * credential) and NONE of them may name a holder: a `users/<uid>` doc path is
+ * another customer's account identifier. Scrub warnings report the holder's
+ * position inside the bounded page instead (PRIVACY lane).
  */
 
 export type DeviceTokenRegisterOutcome =
@@ -228,7 +229,7 @@ async function pruneStaleHolders(token: string, uid: string): Promise<number> {
   }
 
   let pruned = 0;
-  for (const d of holders.docs) {
+  for (const [index, d] of holders.docs.entries()) {
     if (d.id === uid) continue; // the owner's own list is the intended holder
     try {
       await d.ref.update({
@@ -241,7 +242,13 @@ async function pruneStaleHolders(token: string, uid: string): Promise<number> {
         (err as { code?: string | number })?.code ??
         (err as { message?: string })?.message ??
         "unknown";
-      console.warn(`registerToken: holder scrub failed for ${d.ref.path} (${String(code)})`);
+      // PRIVACY: never log `d.ref.path` — that is `users/<another customer's
+      // uid>`, a foreign account identifier sitting in a process log. Only the
+      // position inside the bounded page is reported; the stale list self-heals
+      // on its owner's next register anyway.
+      console.warn(
+        `registerToken: holder scrub failed for holder #${index + 1} of ${holders.docs.length} (${String(code)}) - its stale list self-heals on next register`
+      );
     }
   }
   return pruned;

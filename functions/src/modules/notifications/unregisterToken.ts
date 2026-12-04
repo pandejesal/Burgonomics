@@ -39,6 +39,13 @@ import { db } from "../../core/firebase";
  *   - Legacy ownerless docs (no userId) are fail-closed: no caller can
  *     destroy them; a distinct warning makes the backlog visible without
  *     echoing the token (store-only prefix, no full-token logging).
+ *   - LOG PRIVACY (PRIVACY lane): no warning in this module may carry a uid,
+ *     a `users/<uid>` doc path or a token prefix — a foreign (or the caller's
+ *     own) account identifier belongs in that account's record, not in a
+ *     durable process log. Warnings report the failure CODE and, where it
+ *     exists, a holder count. This supersedes the earlier lane-level note that
+ *     treated holder logging as "ratified": a lane boundary is not a security
+ *     decision.
  *   - REBIND RACE (close-out): the delete and the holders scrub are two
  *     transactions. The scrub transaction re-reads device_tokens/{token}
  *     first: a token that was re-registered between the delete and the scrub
@@ -102,6 +109,9 @@ export async function unregisterDeviceToken(params: {
     // Scrub failures stay best-effort: a transient holders-scan failure must
     // not 500 a logout AFTER the token identity was already destroyed.
     let removedFromUsers = 0;
+    // Scale only (never a holder identity): a failed scrub transaction leaves
+    // this many lists unattempted, and "how much" is what ops needs to triage.
+    let holdersScanned = 0;
     try {
       removedFromUsers = await db.runTransaction(async (tx: FirebaseFirestore.Transaction) => {
         const rebind = await tx.get(tokenRef);
@@ -116,6 +126,7 @@ export async function unregisterDeviceToken(params: {
               .where("fcmTokens", "array-contains", token)
               .limit(HOLDERS_PAGE_LIMIT),
           );
+        holdersScanned = holders.size;
         if (holders.size >= HOLDERS_PAGE_LIMIT) {
           console.warn(`unregisterToken: holders fan-out hit the ${HOLDERS_PAGE_LIMIT}-doc cap - older profiles may retain the expired token until re-registration prunes them`);
         }
@@ -130,7 +141,8 @@ export async function unregisterDeviceToken(params: {
     } catch (err: unknown) {
       const code = (err as { code?: string | number; message?: string })?.code ??
         (err as { message?: string })?.message ?? "unknown";
-      console.warn(`unregisterToken: holders scrub failed after token delete (${String(code)}) - logout continues`);
+      const scope = holdersScanned > 0 ? ` over up to ${holdersScanned} holder list(s)` : "";
+      console.warn(`unregisterToken: holders scrub failed after token delete (${String(code)})${scope} - logout continues`);
       return { success: true, removedFromUsers: 0 };
     }
     return { success: true, removedFromUsers };
@@ -156,7 +168,10 @@ export async function unregisterDeviceToken(params: {
     } catch (err: unknown) {
       const code = (err as { code?: string | number; message?: string })?.code ??
         (err as { message?: string })?.message ?? "unknown";
-      console.warn(`unregisterToken: self-service scrub skipped for ${uid} (${String(code)})`);
+      // PRIVACY: never echo the uid (a raw account identifier belongs in the
+      // account's own record, not in a durable process log) and never a doc
+      // path. The failure code is the diagnosable part; logout continues.
+      console.warn(`unregisterToken: self-service scrub skipped for the caller (${String(code)}) - logout continues`);
     }
   }
 
