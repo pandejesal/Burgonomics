@@ -104,12 +104,16 @@ vi.mock("../src/modules/customers/customerCoins", () => ({
     return { alreadyDone: false };
   }),
 }));
-vi.mock("../src/modules/coupons/couponAuthority", () => ({
-  releaseCouponRedemption: vi.fn(async () => {
-    calls.couponRelease++;
-    return { released: true };
-  }),
-}));
+vi.mock("../src/modules/coupons/couponAuthority", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/modules/coupons/couponAuthority")>();
+  return {
+    ...actual,
+    releaseCouponRedemption: vi.fn(async () => {
+      calls.couponRelease++;
+      return { released: true };
+    }),
+  };
+});
 
 import { applyCancelSideEffects } from "../src/modules/orders/cancelSideEffects";
 import {
