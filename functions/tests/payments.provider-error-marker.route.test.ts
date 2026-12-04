@@ -16,8 +16,9 @@ import type { AddressInfo } from "node:net";
  * description go to the server log, never to the body. Deliberate service
  * refusals (our own 4xx text) keep the existing pass-through.
  *
- * Drives the real app from src/index.ts. The datastore, the token verifier and
- * `autoRefund` are doubles; the route, its middleware and its mapping are real.
+ * Drives the real app from src/index.ts. The datastore, the token verifier,
+ * `autoRefund` and `createPaymentOrder` are doubles; the routes, their
+ * middleware and their mappings are real.
  */
 
 vi.hoisted(() => {
@@ -65,6 +66,8 @@ vi.mock("../src/core/firebase", () => ({
 
 /** The throw `autoRefund` is made to produce for each case. */
 const refundStub = vi.hoisted(() => ({ error: null as any }));
+/** The throw `createPaymentOrder` is made to produce for each case. */
+const orderStub = vi.hoisted(() => ({ error: null as any }));
 
 vi.mock("../src/modules/payments/razorpay.service", async () => {
   const actual = await vi.importActual<any>("../src/modules/payments/razorpay.service");
@@ -72,6 +75,9 @@ vi.mock("../src/modules/payments/razorpay.service", async () => {
     ...actual,
     autoRefund: async () => {
       throw refundStub.error;
+    },
+    createPaymentOrder: async () => {
+      throw orderStub.error;
     },
   };
 });
@@ -117,12 +123,46 @@ vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appChec
 import { app } from "../src/index";
 
 const PROVIDER_DETAIL = "Authentication failed";
+const ORDER_DETAIL = "Bad request";
+
+/**
+ * The shape `autoRefund` ACTUALLY throws: it re-wraps the gateway error as
+ * `Refund failed: <description>` with statusCode 502 and propagates the marker
+ * and the gateway status from the provider error. A hand-built 401 with raw
+ * gateway text was never a production shape and could pass for the wrong
+ * reason.
+ */
+function markedRefundFailure(): Error {
+  return Object.assign(new Error(`Refund failed: ${PROVIDER_DETAIL}`), {
+    statusCode: 502,
+    gatewayStatus: 401,
+    providerOrigin: "razorpay",
+    code: "REFUND_GATEWAY_FAILED",
+  });
+}
+
+/**
+ * The marked error `createPaymentOrder` throws when the SDK order call fails:
+ * `gatewayStatus`/`providerOrigin` are copied, `statusCode` deliberately is not.
+ */
+function markedOrderFailure(): Error {
+  return Object.assign(new Error(`Payment gateway order creation failed: ${ORDER_DETAIL}`), {
+    gatewayStatus: 401,
+    providerOrigin: "razorpay",
+  });
+}
 
 /** The fixed body a provider-origin refund failure answers with. */
 const PROVIDER_SURFACE = {
   error:
     "Refund was refused by the payment provider and no money was moved. Retry or reconcile before issuing another refund.",
   code: "REFUND_GATEWAY_FAILED",
+};
+
+/** The fixed body a provider-origin order-create failure answers with (503). */
+const ORDER_PROVIDER_SURFACE = {
+  error: "Payment gateway is temporarily unavailable — please retry checkout (you will not be charged twice).",
+  code: "PAYMENT_ORDER_FAILED",
 };
 
 let server: Server;
@@ -140,6 +180,7 @@ beforeAll(async () => {
 afterEach(() => {
   vi.restoreAllMocks();
   refundStub.error = null;
+  orderStub.error = null;
 });
 
 afterAll(async () => {
@@ -161,13 +202,28 @@ async function postRefund(): Promise<Response> {
   });
 }
 
+async function postCreateOrder(): Promise<Response> {
+  return fetch(`${baseUrl}/payments/createPaymentOrder`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: "Bearer provider-staff",
+    },
+    body: JSON.stringify({
+      orderId: "ord_provider_marker_2",
+      storeId: "store_provider_marker",
+      orderType: "takeaway",
+      // The customer retries a 503 with the SAME idempotencyKey: a fresh key
+      // would mint a second gateway order for an order that may already exist.
+      idempotencyKey: "marker_order_route_key_1",
+      items: [{ productId: "prod_provider_marker", price: 199, quantity: 1 }],
+    }),
+  });
+}
+
 describe("a marked provider refusal is answered with a fixed surface", () => {
   it("answers 502 with the fixed body, not the provider message or status text", async () => {
-    refundStub.error = Object.assign(new Error(PROVIDER_DETAIL), {
-      statusCode: 401,
-      gatewayStatus: 401,
-      providerOrigin: "razorpay",
-    });
+    refundStub.error = markedRefundFailure();
 
     const res = await postRefund();
     const body = await res.json();
@@ -185,16 +241,38 @@ describe("a marked provider refusal is answered with a fixed surface", () => {
     vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
       logged.push(args);
     });
-    refundStub.error = Object.assign(new Error(PROVIDER_DETAIL), {
-      statusCode: 401,
-      gatewayStatus: 401,
-      providerOrigin: "razorpay",
-    });
+    refundStub.error = markedRefundFailure();
 
     await postRefund().then((res) => res.text());
 
     const loggedText = logged.map((args) => args.map((a) => String(a)).join(" ")).join("\n");
     expect(loggedText).toContain(PROVIDER_DETAIL);
+    expect(loggedText).toContain("401");
+    expect(loggedText).toContain("razorpay");
+  });
+});
+
+describe("a marked provider refusal at order create is answered with the documented 503", () => {
+  it("returns the exact fixed body/code, never the provider text, and logs the detail", async () => {
+    const logged: unknown[][] = [];
+    vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      logged.push(args);
+    });
+    orderStub.error = markedOrderFailure();
+
+    const res = await postCreateOrder();
+    const body = await res.json();
+
+    expect(res.status).toBe(503);
+    expect(body).toEqual(ORDER_PROVIDER_SURFACE);
+    const serialized = JSON.stringify(body);
+    expect(serialized).not.toContain(ORDER_DETAIL);
+    expect(serialized).not.toContain("401");
+    expect(serialized).not.toContain("gateway order creation failed");
+    // Mirrors the refund route: the operator still sees the provider status,
+    // origin and description in the server log only.
+    const loggedText = logged.map((args) => args.map((a) => String(a)).join(" ")).join("\n");
+    expect(loggedText).toContain(ORDER_DETAIL);
     expect(loggedText).toContain("401");
     expect(loggedText).toContain("razorpay");
   });

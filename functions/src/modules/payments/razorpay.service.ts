@@ -1682,14 +1682,13 @@ export async function createPaymentOrder(params: CreateOrderParams) {
       // and its description in `message`) is provider-origin: the route answers
       // a fixed 503 provider surface instead of the SDK text. A local
       // fail-closed error from getRazorpayClient (no status) stays unmarked.
+      // Same precedence as classifyRefundFailure: the SDK also surfaces the
+      // status as `status` or `response.status`, not only `statusCode`.
       // statusCode is deliberately NOT copied — the route mapping is unchanged.
-      if (
-        typeof err?.statusCode === "number" &&
-        err.statusCode >= 400 &&
-        err.statusCode < 600
-      ) {
+      const providerStatus = Number(err?.statusCode ?? err?.status ?? err?.response?.status);
+      if (Number.isFinite(providerStatus) && providerStatus >= 400 && providerStatus < 600) {
         wrapped.providerOrigin = "razorpay";
-        wrapped.gatewayStatus = err.statusCode;
+        wrapped.gatewayStatus = providerStatus;
       }
       throw wrapped;
     }
