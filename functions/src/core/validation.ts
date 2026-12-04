@@ -391,12 +391,33 @@ export const customerCancelSchema = z
 // misspelt field must be a 400, never a rating that quietly lost its tags.
 export const orderRatingTagSchema = z.string().trim().min(1).max(40);
 
+/**
+ * A Firestore document id, which is what `orderId` is used for
+ * (`orders/{id}`, `order_ratings/{id}`). A slash or `..` makes the Admin SDK
+ * throw a raw FirebaseError, so it is refused at the boundary with a message
+ * that carries no Firestore internals. The service repeats this test for
+ * direct callers.
+ */
+export const ORDER_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
+/** Max order id length, mirrored by the service. */
+export const MAX_ORDER_ID_LENGTH = 128;
+/** Max stored comment length, mirrored by the service. */
+export const MAX_RATING_COMMENT_LENGTH = 1000;
+
 export const orderRatingSchema = z
   .object({
-    orderId: z.string().trim().min(1).max(128),
+    orderId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(MAX_ORDER_ID_LENGTH)
+      .regex(
+        ORDER_ID_PATTERN,
+        "orderId may contain only letters, digits, hyphens and underscores"
+      ),
     stars: z.number().int().min(1).max(5),
     tags: z.array(orderRatingTagSchema).max(5).optional(),
-    comment: z.string().trim().max(1000).optional(),
+    comment: z.string().trim().max(MAX_RATING_COMMENT_LENGTH).optional(),
   })
   .strict();
 

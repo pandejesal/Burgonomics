@@ -206,6 +206,13 @@ export function assertBranchAccess(
   }
 }
 
+/**
+ * Longest store reference trusted as a LOOKUP KEY. A giant client-copied id is
+ * garbage, not a key. Shared with the rating writer so both agree on what
+ * counts as a usable reference.
+ */
+export const MAX_STORE_REFERENCE_LENGTH = 100;
+
 /** Effective branch of an order doc. Priority: an explicit authoritative
  * `branchId` (staff/pos backend writes), else the linked delivery store
  * resolved through the AUTHORITATIVE stores/{id}.partnerBranchId mapping.
@@ -237,7 +244,11 @@ export async function resolveOrderBranchId(
   if (typeof order.branchId === "string" && order.branchId) return order.branchId;
 
   const candidates: string[] = [];
-  if (typeof order.storeId === "string" && order.storeId && order.storeId.length <= 100) {
+  if (
+    typeof order.storeId === "string" &&
+    order.storeId &&
+    order.storeId.length <= MAX_STORE_REFERENCE_LENGTH
+  ) {
     candidates.push(order.storeId);
   }
   if (
@@ -246,7 +257,8 @@ export async function resolveOrderBranchId(
     !Array.isArray(order.store) &&
     typeof order.store.id === "string" &&
     order.store.id &&
-    order.store.id.length <= 100 // cap: a giant client-copied id is garbage, not a lookup key
+    // cap: a giant client-copied id is garbage, not a lookup key
+    order.store.id.length <= MAX_STORE_REFERENCE_LENGTH
   ) {
     candidates.push(order.store.id);
   }

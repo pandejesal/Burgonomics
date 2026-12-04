@@ -20,7 +20,30 @@ vi.hoisted(() => {
 
 const h = vi.hoisted(() => {
   const docs = new Map<string, any>();
+  /**
+   * Per-document commit counter. A transaction records the version of every
+   * document it reads; if any of them moved before commit, the attempt is
+   * ABORTED and re-run — the same optimistic concurrency the real SDK applies,
+   * so a `Promise.all` race is a real race here and not two blind writes.
+   */
+  const versions = new Map<string, number>();
   const writes: Array<{ path: string; data: any }> = [];
+  /** Every document read, transaction or not (proves "nothing was read"). */
+  const reads: string[] = [];
+
+  const versionOf = (path: string) => versions.get(path) ?? 0;
+
+  const snapshotOf = (path: string) => ({
+    exists: docs.has(path),
+    data: () => docs.get(path),
+  });
+
+  const applyWrite = (path: string, data: any) => {
+    writes.push({ path, data });
+    docs.set(path, { ...data });
+    versions.set(path, versionOf(path) + 1);
+  };
+
   const verifyIdToken = vi.fn(async (token: string) => {
     if (token === "owner-token") {
       return { uid: "u_owner", role: "customer", firebase: { sign_in_provider: "password" } };
@@ -37,27 +60,87 @@ const h = vi.hoisted(() => {
   const docRef = (path: string) => ({
     path,
     id: path.split("/").pop(),
-    get: async () => ({ exists: docs.has(path), data: () => docs.get(path) }),
+    get: async () => {
+      reads.push(path);
+      return snapshotOf(path);
+    },
     set: async (data: any) => {
-      writes.push({ path, data });
-      docs.set(path, { ...data });
+      applyWrite(path, data);
     },
   });
+
+  let abortCount = 0;
+  const abort = () =>
+    Object.assign(new Error("10 ABORTED: Too much contention on these documents."), { code: 10 });
+
+  /**
+   * Optional commit barrier. When set, an attempt that has buffered writes
+   * waits here BEFORE the version check, which lets a second transaction
+   * finish its reads first — the same interleaving two devices produce, made
+   * deterministic instead of relying on request scheduling.
+   */
+  let commitBarrier: (() => Promise<void>) | null = null;
 
   const db: any = {
     collection(name: string) {
       return {
-        doc: (id: string) => docRef(`${name}/${id}`),
+        doc: (id: string) => {
+          // The real SDK rejects these before any network call; the service
+          // must refuse them itself rather than let a raw FirebaseError become
+          // a 500.
+          const raw = String(id);
+          if (!raw || raw === "." || raw === ".." || raw.includes("/")) {
+            throw Object.assign(
+              new Error(
+                `Value for argument "documentPath" is not a valid resource path: ${name}/${raw}`
+              ),
+              { code: "invalid-argument" }
+            );
+          }
+          return docRef(`${name}/${raw}`);
+        },
       };
     },
-    // The service decides "create vs replay" inside one transaction. The
-    // double serialises the body against the same map, exactly like the real
-    // atomic read-then-write.
-    runTransaction: async (fn: any) =>
-      fn({
-        get: (ref: any) => ref.get(),
-        set: (ref: any, data: any) => ref.set(data),
-      }),
+    /**
+     * Versioned transaction double. Reads are recorded per attempt, writes are
+     * buffered and only applied if no read version moved; a conflict re-runs
+     * the callback (up to `maxAttempts`, default 5 like the SDK). Non-ABORTED
+     * errors — the service's own 4xx serviceError refusals — rethrow at once.
+     */
+    runTransaction: async (fn: any, options?: { maxAttempts?: number }) => {
+      const maxAttempts = options?.maxAttempts ?? 5;
+      let lastError: unknown;
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        const readVersions = new Map<string, number>();
+        const pending: Array<{ path: string; data: any }> = [];
+        const tx = {
+          get: (ref: any) => {
+            reads.push(ref.path);
+            readVersions.set(ref.path, versionOf(ref.path));
+            return snapshotOf(ref.path);
+          },
+          set: (ref: any, data: any) => {
+            pending.push({ path: ref.path, data });
+          },
+        };
+        try {
+          const result = await fn(tx);
+          if (commitBarrier && pending.length > 0) await commitBarrier();
+          for (const [path, seen] of readVersions) {
+            if (versionOf(path) !== seen) {
+              abortCount += 1;
+              throw abort();
+            }
+          }
+          for (const write of pending) applyWrite(write.path, write.data);
+          return result;
+        } catch (error: any) {
+          lastError = error;
+          if (error?.code !== 10 || attempt === maxAttempts - 1) throw error;
+        }
+      }
+      throw lastError;
+    },
   };
 
   const messaging = {
@@ -67,7 +150,23 @@ const h = vi.hoisted(() => {
     unsubscribeFromTopic: vi.fn(async () => ({ failureCount: 0 })),
   };
 
-  return { docs, writes, verifyIdToken, db, messaging };
+  return {
+    docs,
+    versions,
+    writes,
+    reads,
+    verifyIdToken,
+    db,
+    messaging,
+    abort,
+    abortCount: () => abortCount,
+    resetAbortCount: () => {
+      abortCount = 0;
+    },
+    setCommitBarrier: (barrier: (() => Promise<void>) | null) => {
+      commitBarrier = barrier;
+    },
+  };
 });
 
 vi.mock("../src/core/firebase", () => ({
@@ -118,7 +217,7 @@ vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appChec
 
 import { app } from "../src/index";
 import { orderRatingSchema } from "../src/core/validation";
-import { normaliseRatingTags } from "../src/modules/orders/orderRating";
+import { createOrderRating, normaliseRatingTags } from "../src/modules/orders/orderRating";
 
 let server: Server;
 let baseUrl: string;
@@ -138,7 +237,11 @@ afterAll(async () => {
 
 beforeEach(() => {
   h.docs.clear();
+  h.versions.clear();
   h.writes.length = 0;
+  h.reads.length = 0;
+  h.resetAbortCount();
+  h.setCommitBarrier(null);
 
   h.docs.set("orders/ord_mine", {
     customerId: "u_owner",
@@ -158,6 +261,12 @@ beforeEach(() => {
     branchId: "branch_1",
     status: { code: "COMPLETED", label: "Completed", kind: "completed", terminal: true },
   });
+  // The real id shape the customer app mints.
+  h.docs.set("orders/ord_1732_AB12CD", {
+    customerId: "u_owner",
+    branchId: "branch_1",
+    status: { code: "DELIVERED", label: "Delivered", kind: "completed", terminal: true },
+  });
   // No explicit branchId: the authoritative store mapping must resolve it.
   h.docs.set("orders/ord_store_mapped", {
     customerId: "u_owner",
@@ -165,6 +274,22 @@ beforeEach(() => {
     status: { code: "DELIVERED", label: "Delivered", kind: "completed", terminal: true },
   });
   h.docs.set("stores/store_9", { partnerBranchId: "branch_9" });
+  // The order contradicts itself: the two store references name different
+  // stores, so neither may be stamped on the rating.
+  h.docs.set("orders/ord_store_conflict", {
+    customerId: "u_owner",
+    storeId: "store_1",
+    store: { id: "store_2" },
+    branchId: "branch_1",
+    status: { code: "DELIVERED", label: "Delivered", kind: "completed", terminal: true },
+  });
+  h.docs.set("orders/ord_store_agree", {
+    customerId: "u_owner",
+    storeId: "store_1",
+    store: { id: "store_1" },
+    branchId: "branch_1",
+    status: { code: "DELIVERED", label: "Delivered", kind: "completed", terminal: true },
+  });
 
   h.docs.set("orders/ord_someone_else", {
     customerId: "u_other",
@@ -195,6 +320,28 @@ function post(body: Record<string, unknown>, token: string | null = "owner-token
 
 function ratingWrites() {
   return h.writes.filter((w) => w.path.startsWith("order_ratings/"));
+}
+
+/**
+ * Two-party commit barrier: both transactions must finish their reads before
+ * either may commit. The 2s cap keeps a missing partner from hanging the suite
+ * (the interleaving is otherwise guaranteed because both fetches are in flight
+ * before either handler awaits).
+ */
+function twoPartyCommitBarrier(): () => Promise<void> {
+  let arrivals = 0;
+  let release: () => void = () => {};
+  const reached = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return async () => {
+    arrivals += 1;
+    if (arrivals >= 2) {
+      release();
+      return;
+    }
+    await Promise.race([reached, new Promise<void>((resolve) => setTimeout(resolve, 2000))]);
+  };
 }
 
 describe("POST /orders/rate — success", () => {
@@ -402,17 +549,264 @@ describe("POST /orders/rate — one rating per order", () => {
     expect(ratingWrites()[0].data.uid).toBe("u_owner");
   });
 
-  it("answers a non-existent order with 404 and writes nothing", async () => {
-    const res = await post({ orderId: "ord_does_not_exist", stars: 5 });
-    expect(res.status).toBe(404);
-    expect((await res.json()).code).toBe("ORDER_NOT_FOUND");
+  it("answers a non-existent order id exactly like a foreign order (no existence oracle)", async () => {
+    // Both cases must be indistinguishable: a 404 here and a 403 there would
+    // tell a prober which order ids exist. One status, one body, byte for
+    // byte: 403 ORDER_NOT_OWNED.
+    const missing = await post({ orderId: "ord_never_existed", stars: 5 });
+    const foreign = await post({ orderId: "ord_someone_else", stars: 5 });
+
+    expect(missing.status).toBe(403);
+    expect(foreign.status).toBe(403);
+    const missingBody = await missing.text();
+    const foreignBody = await foreign.text();
+    expect(missingBody).toBe(foreignBody);
+    expect(JSON.parse(missingBody)).toMatchObject({ code: "ORDER_NOT_OWNED" });
+    expect(ratingWrites()).toHaveLength(0);
+  });
+});
+
+describe("POST /orders/rate — orderId is a Firestore document id", () => {
+  it("rejects path separators and dot segments with 400 before any read or write", async () => {
+    for (const orderId of ["a/b", "..", "a%2Fb"]) {
+      const res = await post({ orderId, stars: 5 });
+      expect(res.status, `orderId=${orderId}`).toBe(400);
+      // A raw FirebaseError would say "Invalid document reference"; the
+      // refusal must carry none of that.
+      const body = await res.text();
+      expect(body).not.toMatch(/firestore|invalid document reference|invalid resource/i);
+    }
+    expect(h.reads).toHaveLength(0);
     expect(ratingWrites()).toHaveLength(0);
   });
 
-  it("answers a foreign order's id with 403 rather than leaking its existence", async () => {
-    const res = await post({ orderId: "ord_someone_else", stars: 5 });
+  it("accepts the id shape the customer app really mints", async () => {
+    const res = await post({ orderId: "ord_1732_AB12CD", stars: 4 });
+    expect(res.status).toBe(200);
+    expect(ratingWrites()).toHaveLength(1);
+    expect(ratingWrites()[0].path).toBe("order_ratings/ord_1732_AB12CD");
+  });
+
+  it("pins the charset in the Zod boundary itself", () => {
+    expect(orderRatingSchema.safeParse({ orderId: "a/b", stars: 5 }).success).toBe(false);
+    expect(orderRatingSchema.safeParse({ orderId: "..", stars: 5 }).success).toBe(false);
+    expect(orderRatingSchema.safeParse({ orderId: "a%2Fb", stars: 5 }).success).toBe(false);
+    expect(orderRatingSchema.safeParse({ orderId: "ord_1732_AB12CD", stars: 5 }).success).toBe(true);
+  });
+
+  it("refuses the same ids in the service for a direct caller (no raw SDK throw)", async () => {
+    await expect(
+      createOrderRating({ orderId: "a/b", uid: "u_owner", stars: 5 })
+    ).rejects.toMatchObject({ code: "INVALID_ORDER_ID", statusCode: 400 });
+    expect(h.reads).toHaveLength(0);
+    expect(ratingWrites()).toHaveLength(0);
+  });
+});
+
+describe("POST /orders/rate — guest gate inside the service", () => {
+  it("refuses a guest with 403 before any read, for a direct caller", async () => {
+    await expect(
+      createOrderRating({ orderId: "ord_mine", uid: "u_guest", stars: 5, isAnonymous: true })
+    ).rejects.toMatchObject({ code: "GUEST_NOT_ALLOWED", statusCode: 403 });
+    expect(h.reads).toHaveLength(0);
+    expect(ratingWrites()).toHaveLength(0);
+  });
+});
+
+describe("POST /orders/rate — store attribution fails closed", () => {
+  it("stores null when the explicit storeId and the nested store.id disagree", async () => {
+    const res = await post({ orderId: "ord_store_conflict", stars: 5 });
+    expect(res.status).toBe(200);
     const body = await res.json();
-    expect(res.status).toBe(403);
-    expect(body.code).toBe("ORDER_NOT_OWNED");
+    expect(body.rating.storeId).toBeNull();
+    expect(ratingWrites()[0].data.storeId).toBeNull();
+  });
+
+  it("stores the reference when both references agree", async () => {
+    const res = await post({ orderId: "ord_store_agree", stars: 5 });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.rating.storeId).toBe("store_1");
+    expect(ratingWrites()[0].data.storeId).toBe("store_1");
+  });
+});
+
+describe("POST /orders/rate — bounded comment in the service", () => {
+  it("caps a 5000-character comment at 1000 stored characters", async () => {
+    const result = await createOrderRating({
+      orderId: "ord_mine",
+      uid: "u_owner",
+      stars: 4,
+      comment: "x".repeat(5000),
+    });
+    expect(result.created).toBe(true);
+    expect(ratingWrites()).toHaveLength(1);
+    expect((ratingWrites()[0].data.comment as string)).toHaveLength(1000);
+    expect(ratingWrites()[0].data.comment).toBe("x".repeat(1000));
+  });
+});
+
+/** Run `run` against a transaction that always fails with `error`. */
+async function runWithFailingTransaction<T>(
+  error: Error & { code?: unknown },
+  run: () => Promise<T>
+): Promise<{ outcome: T; options: any[] }> {
+  const original = h.db.runTransaction;
+  const options: any[] = [];
+  h.db.runTransaction = async (_fn: any, supplied: any) => {
+    options.push(supplied);
+    throw error;
+  };
+  try {
+    return { outcome: await run(), options };
+  } finally {
+    h.db.runTransaction = original;
+  }
+}
+
+function storedRating(overrides: Record<string, unknown> = {}) {
+  return {
+    orderId: "ord_mine",
+    uid: "u_owner",
+    stars: 3,
+    tags: ["Warm"],
+    comment: "the stored comment",
+    branchId: "branch_1",
+    storeId: "store_1",
+    createdAt: "STORED_CREATED_AT",
+    updatedAt: "STORED_UPDATED_AT",
+    ...overrides,
+  };
+}
+
+describe("POST /orders/rate — transaction retry exhaustion", () => {
+  it("replays the stored same-uid rating as 200 instead of a 500", async () => {
+    h.docs.set("order_ratings/ord_mine", storedRating());
+
+    const { outcome, options } = await runWithFailingTransaction(
+      h.abort(),
+      () => post({ orderId: "ord_mine", stars: 1, tags: ["Fast Delivery"] })
+    );
+
+    expect(outcome.status).toBe(200);
+    const body = await outcome.json();
+    expect(body.ok).toBe(true);
+    expect(body.rating).toEqual({
+      orderId: "ord_mine",
+      uid: "u_owner",
+      stars: 3,
+      tags: ["Warm"],
+      comment: "the stored comment",
+      branchId: "branch_1",
+      storeId: "store_1",
+      createdAt: "STORED_CREATED_AT",
+      updatedAt: "STORED_UPDATED_AT",
+    });
+    // Exactly ONE attempt budget was requested, and the recovery path never
+    // wrote anything.
+    expect(options).toEqual([{ maxAttempts: 10 }]);
+    expect(ratingWrites()).toHaveLength(0);
+  });
+
+  it("returns created:false when the exhausted transaction had already committed", async () => {
+    h.docs.set("order_ratings/ord_mine", storedRating());
+
+    const { outcome } = await runWithFailingTransaction(h.abort(), () =>
+      createOrderRating({ orderId: "ord_mine", uid: "u_owner", stars: 1 })
+    );
+
+    expect(outcome.created).toBe(false);
+    expect(outcome.rating.stars).toBe(3);
+    expect(outcome.rating.comment).toBe("the stored comment");
+  });
+
+  it("treats FAILED_PRECONDITION (9) the same as ABORTED (10)", async () => {
+    h.docs.set("order_ratings/ord_mine", storedRating());
+    const failedPrecondition = Object.assign(new Error("9 FAILED_PRECONDITION"), { code: 9 });
+
+    const { outcome } = await runWithFailingTransaction(failedPrecondition, () =>
+      createOrderRating({ orderId: "ord_mine", uid: "u_owner", stars: 1 })
+    );
+
+    expect(outcome.created).toBe(false);
+    expect(outcome.rating.stars).toBe(3);
+  });
+
+  it("still surfaces the contention as 500 when no rating was stored", async () => {
+    const { outcome } = await runWithFailingTransaction(h.abort(), () =>
+      post({ orderId: "ord_mine", stars: 5 })
+    );
+
+    expect(outcome.status).toBe(500);
+    expect(ratingWrites()).toHaveLength(0);
+  });
+
+  it("does not replay when the stored rating belongs to a DIFFERENT uid", async () => {
+    h.docs.set("order_ratings/ord_mine", storedRating({ uid: "u_other" }));
+
+    const original = h.db.runTransaction;
+    h.db.runTransaction = async () => {
+      throw h.abort();
+    };
+    try {
+      // The original ABORTED error is what the caller sees — never the other
+      // account's rating.
+      await expect(
+        createOrderRating({ orderId: "ord_mine", uid: "u_owner", stars: 1 })
+      ).rejects.toMatchObject({ code: 10 });
+    } finally {
+      h.db.runTransaction = original;
+    }
+    expect(ratingWrites()).toHaveLength(0);
+  });
+});
+
+describe("POST /orders/rate — concurrent posts", () => {
+  it("answers two simultaneous posts by the SAME uid with 200 and stores exactly one rating", async () => {
+    h.setCommitBarrier(twoPartyCommitBarrier());
+    const [first, second] = await Promise.all([
+      post({ orderId: "ord_mine", stars: 5 }),
+      post({ orderId: "ord_mine", stars: 2 }),
+    ]);
+
+    expect(first.status).toBe(200);
+    expect(second.status).toBe(200);
+    expect(ratingWrites()).toHaveLength(1);
+
+    // Both bodies echo the ONE stored rating, whichever request won, and the
+    // versioned double really did re-run one attempt (a commit precondition
+    // failed) rather than serialising the two calls.
+    const stars = (await Promise.all([first.json(), second.json()])).map(
+      (body) => body.rating.stars
+    );
+    expect(new Set(stars).size).toBe(1);
+    expect(stars[0]).toBe(ratingWrites()[0].data.stars);
+    expect(h.abortCount()).toBeGreaterThanOrEqual(1);
+  });
+
+  it("answers two simultaneous posts by DIFFERENT uids with one 200 and one 409, storing exactly one", async () => {
+    h.setCommitBarrier(twoPartyCommitBarrier());
+    // Both accounts legitimately own this order (customerId / userId pair).
+    h.docs.set("orders/ord_shared", {
+      customerId: "u_owner",
+      userId: "u_other",
+      branchId: "branch_1",
+      status: { code: "DELIVERED", label: "Delivered", kind: "completed", terminal: true },
+    });
+
+    const [mine, theirs] = await Promise.all([
+      post({ orderId: "ord_shared", stars: 5 }),
+      post({ orderId: "ord_shared", stars: 1 }, "other-token"),
+    ]);
+
+    const statuses = [mine.status, theirs.status].sort((a, b) => a - b);
+    expect(statuses).toEqual([200, 409]);
+    expect(ratingWrites()).toHaveLength(1);
+    expect(h.abortCount()).toBeGreaterThanOrEqual(1);
+
+    const refused = mine.status === 409 ? mine : theirs;
+    expect((await refused.json()).code).toBe("ORDER_ALREADY_RATED");
+    // The one document belongs to whichever account won the race.
+    expect(["u_owner", "u_other"]).toContain(ratingWrites()[0].data.uid);
   });
 });

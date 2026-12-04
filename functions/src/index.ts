@@ -2018,6 +2018,8 @@ app.post(
         stars: req.body.stars,
         tags: req.body.tags,
         comment: req.body.comment,
+        // The service repeats the guest gate so a direct caller cannot skip it.
+        isAnonymous: isAnonymousAuthUser(req.user),
       });
       res.status(200).json({ ok: true, rating: result.rating });
     } catch (err: any) {
