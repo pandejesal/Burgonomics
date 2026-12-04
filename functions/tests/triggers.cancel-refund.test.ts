@@ -262,4 +262,16 @@ describe("cancelled paid order trigger", () => {
     expect(h.ensure).not.toHaveBeenCalled();
     expect(h.sendCustomer).not.toHaveBeenCalled();
   });
+
+  // A read fault is NOT "nothing to page": the row may exist, so the trigger
+  // must leave the claim retryable and make the missed page operator-visible.
+  it("does not count a retryable claim fault as a terminal missing row", async () => {
+    h.claim.mockResolvedValue({ claimed: false, reason: "transient" });
+    await handleOrderStatusChanged("ord_1", paidCancelled(), paidCancelled());
+    expect(h.sendStaff).not.toHaveBeenCalled();
+    expect(h.settle).not.toHaveBeenCalled();
+    expect(h.snapshots.some((s) => s.severity === "high" && s.message.includes("not paged"))).toBe(
+      true
+    );
+  });
 });

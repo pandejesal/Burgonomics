@@ -442,6 +442,23 @@ export async function handleOrderStatusChanged(
     const branchId = after.branchId || after.store?.id;
     if (refundReview.pendingRefundId && branchId) {
       const claim = await claimRefundReviewAlert({ refundId: refundReview.pendingRefundId });
+      if (!claim.claimed && claim.reason === "transient") {
+        // A datastore fault is not 'nothing to page': the review row may exist
+        // and staff were NOT alerted. Never settle/mark delivered, and make the
+        // missed page operator-visible; the next genuine order update retries.
+        const firestoreCode = claim.firestoreCode ?? "unknown";
+        console.error(
+          `[onOrderStatusChangedTrigger] Refund review alert claim fault for ${orderId} (code ${firestoreCode}) — staff not paged`
+        );
+        await captureErrorSnapshot({
+          source: "notifications",
+          severity: "high",
+          message: `Refund review alert for order ${orderId} was not paged: claim faulted (code ${firestoreCode}) — refund row may exist; retry on the next genuine order update`,
+          orderId,
+          branchId,
+          context: { firestoreCode },
+        }).catch(() => undefined);
+      }
       if (claim.claimed && claim.token) {
         let delivered = false;
         let failure = "";
