@@ -233,3 +233,17 @@ deferred, and the owner / next step. Nothing here is a secret; no tokens.
   contracts are verified.
 - **Next step / owner:** Backend / product — deduplicate the status
   vocabulary and add a ratings reader.
+
+## 20. Admin dashboard store scoping relies on `store.id` (Open 2026-12-04)
+
+- **Status:** Open 2026-12-04. The dead collection-group path was removed; the
+  dashboard now queries the root `orders` collection by `store.id`.
+- **Impact:** On staging, 145 of 173 orders carry `store.id`, 43 carry only
+  `storeId`, and 119 carry `branchId`. Store-scoped dashboard counts therefore
+  omit orders written before the `store` object existed. Scoping by `branchId`
+  (or backfilling `store.id`) would make the counts exact.
+- **Verified:** The previous fallback also filtered on `store.id` client-side,
+  so this is preserved behaviour, not a regression; the change removes a query
+  that always failed with `FAILED_PRECONDITION`.
+- **Next step / owner:** Partner admin / data — scope the dashboard by branch,
+  or backfill `store.id` on historical orders.
