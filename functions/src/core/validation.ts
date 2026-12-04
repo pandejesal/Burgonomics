@@ -372,6 +372,26 @@ export const customerCancelSchema = z
   })
   .strict();
 
+// POST /orders/rate — the customer order rating.
+//
+// Identity is NOT in the body: the route writes uid from the verified ID token,
+// exactly like /orders/customerCancel, so a caller cannot rate as somebody else.
+// `stars` is required (an empty rating is not a rating); `tags` is a bounded
+// vocabulary of short labels the customer app renders as chips, and the
+// service ALSO trims/dedupes so a direct service call cannot store duplicates.
+// `.strict()` rejects unknown keys instead of silently dropping them — a
+// misspelt field must be a 400, never a rating that quietly lost its tags.
+export const orderRatingTagSchema = z.string().trim().min(1).max(40);
+
+export const orderRatingSchema = z
+  .object({
+    orderId: z.string().trim().min(1).max(128),
+    stars: z.number().int().min(1).max(5),
+    tags: z.array(orderRatingTagSchema).max(5).optional(),
+    comment: z.string().trim().max(1000).optional(),
+  })
+  .strict();
+
 export const orderBumpSchema = z.object({
   orderId: nonEmptyString,
   status: z.enum([

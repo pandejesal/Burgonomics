@@ -1376,6 +1376,18 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // Customer order ratings (functions/src/modules/orders/orderRating.ts) -
+    // SERVER-ONLY. Written by POST /orders/rate through the Admin SDK, which
+    // bypasses rules. No client lane exists: the customer app submits the
+    // rating over HTTPS and does not read it back, and a client write would let
+    // anyone rate an order they do not own. `if false` is an explicit,
+    // reviewable tripwire built on the default-deny fallback, not the deploy
+    // gate - allows are additive, so this must stay the ONLY match for
+    // order_ratings.
+    match /order_ratings/{orderId} {
+      allow read, write: if false;
+    }
+
     match /dev_error_snapshots/{snapshotId} {
       allow read: if isBrandOwner();
       allow create, update, delete: if false;
