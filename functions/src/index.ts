@@ -141,6 +141,7 @@ import { sweepAwaitingCaptureOrders } from "./modules/payments/awaitingCaptureSw
 import { bumpStatusErrorResponse } from "./modules/orders/bumpRouteErrors";
 import { setStaffStoreStatus } from "./modules/stores/storeStatus";
 import { registerResolveStoreWriteRoute } from "./modules/stores/resolveStoreWriteRoute";
+import { registerRatingsReadRoute } from "./modules/ratings/ratingsReadRoute";
 import { getOwnerDeliveryOtp } from "./modules/orders/deliveryHandover.service";
 import { DeliveryOtpError } from "./modules/orders/deliveryOtp";
 import {
@@ -3334,6 +3335,12 @@ app.post(
     }
   }
 );
+
+// Partner-facing read of the server-only `order_ratings` collection. GET only;
+// the module carries the whole handler, so the shared route list changes by one
+// line. Scope is enforced inside the service by the same `assertBranchAccess`
+// rule the store-status and settlement routes use.
+registerRatingsReadRoute(app);
 
 registerResolveStoreWriteRoute(app);
 
