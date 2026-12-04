@@ -600,7 +600,9 @@ export type AlertClaimReason =
   | "in_flight"
   | "exhausted"
   | "missing"
-  | "not_pending";
+  | "not_pending"
+  /** Datastore fault: the row may exist, so the claim must be retried. */
+  | "transient";
 
 export interface AlertClaimResult {
   claimed: boolean;
@@ -608,6 +610,8 @@ export interface AlertClaimResult {
   reason: AlertClaimReason;
   /** The row's current amount, authoritative at claim time. */
   amountPaise?: number;
+  /** Firestore code of a faulted read/transaction, when one was reported. */
+  firestoreCode?: number;
 }
 
 /**
@@ -661,11 +665,32 @@ export async function claimRefundReviewAlert(params: {
       return { claimed: true, token, reason: "claimed" as AlertClaimReason, amountPaise };
     });
   } catch (err: any) {
-    console.warn(
-      `[CancelRefund] alert claim failed for refund ${params.refundId}:`,
-      err?.message || err
+    // A failed read/transaction is NOT a proven-absent row. Returning `missing`
+    // here told callers "nothing to page" exactly when the datastore was
+    // broken, so the refund alert died on the fault. Keep it retryable and
+    // page ops with the Firestore code instead.
+    const code = typeof err?.code === "number" ? err.code : undefined;
+    const codeLabel = code === undefined ? "no code" : `code ${code}`;
+    console.error(
+      `[CancelRefund] alert claim fault for refund ${params.refundId} (${codeLabel}): ${
+        err?.message || err
+      }`
     );
-    return { claimed: false, reason: "missing" };
+    await captureErrorSnapshot(
+      {
+        source: "payments",
+        severity: "high",
+        message: `Refund review alert for refund ${params.refundId} could not be claimed (${codeLabel}) — alert not paged; retry on the next genuine order update`,
+        context: { refundId: params.refundId, firestoreCode: code ?? "unknown" },
+        errorStack: err?.stack,
+      },
+      { snapshotId: `err_refund_alert_claim_${params.refundId}` }
+    ).catch(() => undefined);
+    return {
+      claimed: false,
+      reason: "transient",
+      ...(code === undefined ? {} : { firestoreCode: code }),
+    };
   }
 }
 

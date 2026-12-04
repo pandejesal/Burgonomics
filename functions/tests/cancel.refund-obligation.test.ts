@@ -53,7 +53,9 @@ const cancelled = (overrides: Record<string, any> = {}) => ({
 });
 
 /** Minimal in-memory Firestore with the read-before-write transaction shape. */
-function makeDb(opts: { order?: any; refunds?: Record<string, any>; failTx?: boolean } = {}) {
+function makeDb(
+  opts: { order?: any; refunds?: Record<string, any>; failTx?: boolean; failTxCode?: number } = {}
+) {
   const orders = new Map<string, any>([["ord_1", opts.order ?? cancelled()]]);
   const refunds = new Map<string, any>(Object.entries(opts.refunds || {}));
   const writes: Array<{ kind: string; id: string; data: any; opts?: any }> = [];
@@ -137,7 +139,11 @@ function makeDb(opts: { order?: any; refunds?: Record<string, any>; failTx?: boo
       return { doc: (id: string) => ({ kind: name, id }) };
     },
     async runTransaction(fn: any) {
-      if (opts.failTx) throw new Error("firestore unavailable");
+      if (opts.failTx) {
+        const fault: any = new Error("firestore unavailable");
+        if (opts.failTxCode !== undefined) fault.code = opts.failTxCode;
+        throw fault;
+      }
       return fn(tx);
     },
   };
@@ -672,6 +678,65 @@ describe("refund review alert claim (durable, bounded, observable)", () => {
     });
     expect(s.refunds.get("refund_cancel_ord_1").alertDeliveredAt).toBeUndefined();
     expect(s.refunds.get("refund_cancel_ord_1").alertClaimToken).toBe("newer_token");
+  });
+
+  // MONEY-SAFETY lane 2: a broken datastore must never look like "no refund
+  // row to page". Codes 7 (PERMISSION_DENIED) and 9 (FAILED_PRECONDITION) are
+  // permanent Firestore faults — retryable at the worker tick, terminal for
+  // this attempt, and always observable with the exact code.
+  it.each([9, 7])(
+    "reports a datastore claim fault (code %i) as retryable, never as missing",
+    async (code) => {
+      const s = seeded();
+      const faultedDb = { ...s.db, runTransaction: async () => {
+        const fault: any = new Error("datastore unavailable");
+        fault.code = code;
+        throw fault;
+      } };
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+      try {
+        const res = await claimRefundReviewAlert({
+          refundId: "refund_cancel_ord_1",
+          db: faultedDb,
+        });
+        expect(res.claimed).toBe(false);
+        expect(res.reason).not.toBe("missing");
+        expect(res.reason).toBe("transient");
+        expect(h.snapshots).toHaveLength(1);
+        expect(h.snapshots[0]).toMatchObject({
+          source: "payments",
+          severity: "high",
+          context: { firestoreCode: code },
+        });
+        expect(h.snapshots[0].message).toContain("not paged");
+        expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining(`code ${code}`));
+      } finally {
+        errorSpy.mockRestore();
+      }
+    }
+  );
+
+  it("leaves a faulted claim retryable on the next tick", async () => {
+    const s = seeded();
+    const fault: any = new Error("datastore unavailable");
+    fault.code = 9;
+    const faultedDb = { ...s.db, runTransaction: async () => { throw fault; } };
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const first = await claimRefundReviewAlert({ refundId: "refund_cancel_ord_1", db: faultedDb });
+      expect(first.reason).toBe("transient");
+    } finally {
+      errorSpy.mockRestore();
+    }
+    const retry = await claimRefundReviewAlert({ refundId: "refund_cancel_ord_1", db: s.db });
+    expect(retry.claimed).toBe(true);
+  });
+
+  it("still reports a proven-absent refund row as missing, with no fault snapshot", async () => {
+    const s = makeDb();
+    const res = await claimRefundReviewAlert({ refundId: "refund_never_existed", db: s.db });
+    expect(res).toMatchObject({ claimed: false, reason: "missing" });
+    expect(h.snapshots).toHaveLength(0);
   });
 });
 

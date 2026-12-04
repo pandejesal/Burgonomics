@@ -29,6 +29,8 @@ const { mockDb, savedDocs, control, snapshots } = vi.hoisted(() => {
     refundPosts: [] as Array<{ paymentId: string; body: any; key: string }>,
     /** Fires after an order document write (used to interleave a POS accept). */
     afterOrderWrite: null as null | (() => void),
+    /** Inject a Firestore fault into the shared refund-review queue helper. */
+    queueFaultCode: null as number | null,
   };
 
   const deepMerge = (base: any, patch: any): any => {
@@ -178,6 +180,24 @@ vi.mock("../src/core/errors", async (importOriginal) => {
   };
 });
 
+// The queue helper is dynamically imported by the capture path. Keep the real
+// implementation for every normal case and only inject the datastore fault the
+// MONEY-SAFETY finding is about.
+vi.mock("../src/modules/orders/cancelRefundObligation", async (importOriginal) => {
+  const actual = await importOriginal<any>();
+  return {
+    ...actual,
+    ensureCancelledPaidRefundObligation: vi.fn(async (...args: any[]) => {
+      if (control.queueFaultCode !== null) {
+        const fault: any = new Error("refund review queue datastore fault");
+        fault.code = control.queueFaultCode;
+        throw fault;
+      }
+      return actual.ensureCancelledPaidRefundObligation(...args);
+    }),
+  };
+});
+
 import {
   planLateCaptureRefund,
   refundLateCaptureOnCancelledOrder,
@@ -219,6 +239,7 @@ describe("a capture after a CUSTOMER cancel is refunded, not kept", () => {
     snapshots.length = 0;
     control.refundPosts = [];
     control.afterOrderWrite = null;
+    control.queueFaultCode = null;
     config.mock.paymentGateway = false;
     __setRefundPostForTests(async (paymentId, body, key) => {
       control.refundPosts.push({ paymentId, body, key });
@@ -353,6 +374,7 @@ describe("a capture after a CUSTOMER cancel is refunded, not kept", () => {
       });
 
       expect(outcome).toMatchObject({ refunded: false, reason: "kitchen_ticket_accepted" });
+      expect(outcome).not.toHaveProperty("queueFailed");
       expect(control.refundPosts).toHaveLength(0);
 
       const row = savedDocs["refunds/refund_cancel_ord_review"];
@@ -385,6 +407,55 @@ describe("a capture after a CUSTOMER cancel is refunded, not kept", () => {
       restore();
     }
   });
+
+  // MONEY-SAFETY lane 2: the capture is successfully parked, but the shared
+  // obligation helper threw (code 7/9). The old console.warn-only catch still
+  // returned a clean outcome, so ops had a parked capture and NO refunds row.
+  it.each([9, 7])(
+    "marks a queue fault (code %i) on the park outcome instead of hiding the missing review row",
+    async (code) => {
+      savedDocs["orders/ord_queue_fault"] = customerCancelledBeforeAcceptance("ord_queue_fault", {
+        cancelledFromStatus: "PREPARING",
+      });
+      control.queueFaultCode = code;
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+      try {
+        const outcome = await refundLateCaptureOnCancelledOrder({
+          orderId: "ord_queue_fault",
+          razorpayPaymentId: "pay_queue_fault",
+          razorpayOrderId: "rzp_queue_fault",
+          capturedAmountPaise: 25000,
+          source: "webhook_capture_after_cancellation",
+        });
+
+        // The successful park is preserved — do not re-throw and lose it.
+        expect(outcome).toMatchObject({
+          refunded: false,
+          reason: "kitchen_ticket_accepted",
+          parkReason: "late_capture_kitchen_ticket_accepted",
+          queueFailed: true,
+        });
+        expect(parkedDoc("pay_queue_fault")).toMatchObject({
+          status: "needs_review",
+          reason: "late_capture_kitchen_ticket_accepted",
+          reviewQueueFailed: true,
+          reviewQueueCode: code,
+        });
+        expect(savedDocs["refunds/refund_cancel_ord_queue_fault"]).toBeUndefined();
+        expect(control.refundPosts).toHaveLength(0);
+
+        const faultSnap = snapshots.find(
+          (s) => s.severity === "high" && s.message.includes("not queued")
+        );
+        expect(faultSnap).toBeDefined();
+        expect(faultSnap.context).toMatchObject({ firestoreCode: code });
+        expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining(`code ${code}`));
+      } finally {
+        restore();
+        errorSpy.mockRestore();
+      }
+    }
+  );
 
   it("re-reads the order after stamping: a POS acceptance landing in that window blocks the refund", async () => {
     savedDocs["orders/ord_interleave"] = customerCancelledBeforeAcceptance("ord_interleave");

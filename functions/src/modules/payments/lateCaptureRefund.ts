@@ -75,6 +75,10 @@ export type LateCaptureRefundOutcome =
       detail?: string;
       /** The park reason written for this outcome, when this path parked it. */
       parkReason?: string;
+      /** The capture was parked, but the staff refund-review row was not queued. */
+      queueFailed?: true;
+      /** Firestore code of the queue fault, when one was reported. */
+      queueCode?: number;
     };
 
 /** Where a cancelled order stood when the cancel landed. */
@@ -362,12 +366,51 @@ export async function refundLateCaptureOnCancelledOrder(
         );
       }
     } catch (err: any) {
-      // The helper is total; this is belt-and-braces so a queue fault can
-      // never hide the money we already parked for ops.
-      console.warn(
-        `[LateCapture] refund review queue failed for ${orderId}:`,
-        err?.message || err
+      // The park above already succeeded: do NOT re-throw and lose it. But a
+      // parked capture with no refunds-console row is only half-handled — mark
+      // that gap on the same ops surface and in the outcome, and page with the
+      // Firestore code so a human queues the missing row.
+      const code = typeof err?.code === "number" ? err.code : undefined;
+      const codeLabel = code === undefined ? "no code" : `code ${code}`;
+      console.error(
+        `[LateCapture] refund review queue failed for ${orderId} (${codeLabel}): ${
+          err?.message || err
+        } — parked capture has no refunds-console row`
       );
+      await captureErrorSnapshot({
+        source: "payments",
+        severity: "high",
+        message: `Refund review row not queued for late capture ${razorpayPaymentId} on cancelled order ${orderId} (${codeLabel}) — capture is parked but the refunds console has no row; manual review required`,
+        orderId,
+        razorpayPaymentId,
+        context: { firestoreCode: code ?? "unknown" },
+        errorStack: err?.stack,
+      }).catch(() => undefined);
+      try {
+        await db
+          .collection("unmatched_payments")
+          .doc(`ump_term_${razorpayPaymentId}`)
+          .set(
+            {
+              reviewQueueFailed: true,
+              reviewQueueCode: code ?? null,
+              reviewQueueDetail: `refund review row not queued (${codeLabel})`,
+            },
+            { merge: true }
+          );
+      } catch (markerErr: any) {
+        console.error(
+          `[LateCapture] review-queue failure marker write failed for ${razorpayPaymentId}:`,
+          markerErr?.message || markerErr
+        );
+      }
+      return {
+        refunded: false,
+        reason: plan.reason,
+        parkReason: planReason,
+        queueFailed: true,
+        ...(code === undefined ? {} : { queueCode: code }),
+      };
     }
     return { refunded: false, reason: plan.reason, parkReason: planReason };
   }
