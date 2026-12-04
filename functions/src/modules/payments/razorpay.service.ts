@@ -198,8 +198,11 @@ async function parkSecondCaptureMismatch(params: {
  * refunds only (everything else keeps the SDK). Basic-auth with the live
  * key pair; non-2xx responses throw with the gateway's description so the
  * existing REFUND_GATEWAY_FAILED mapping applies unchanged.
+ *
+ * (Exported only for the provider-origin contract test, which drives this real
+ * HTTPS error path; production's single caller is `autoRefund`.)
  */
-function postRefundWithIdempotency(
+export function postRefundWithIdempotency(
   razorpayPaymentId: string,
   refundPayload: Record<string, any>,
   idempotencyKey: string
@@ -243,9 +246,15 @@ function postRefundWithIdempotency(
         // Carry the HTTP STATUS so the caller can distinguish a DEFINITE
         // rejection (4xx: no money moved, the claim may be released) from an
         // UNCERTAIN one (5xx or a mangled body: the refund may exist).
+        // `providerOrigin` marks the error as the GATEWAY's (message and status
+        // are its own): routes answer a fixed provider surface instead of
+        // echoing this text. statusCode/gatewayStatus are unchanged, so
+        // classifyRefundFailure and every claim decision read exactly what they
+        // read before.
         const httpErr: any = new Error(String(desc).slice(0, 500));
         httpErr.statusCode = status;
         httpErr.gatewayStatus = status;
+        httpErr.providerOrigin = "razorpay";
         reject(httpErr);
       });
     });
@@ -1668,7 +1677,21 @@ export async function createPaymentOrder(params: CreateOrderParams) {
         branchId,
         customerId: params.customerId,
       });
-      throw new Error(`Payment gateway order creation failed: ${err.message}`);
+      const wrapped: any = new Error(`Payment gateway order creation failed: ${err.message}`);
+      // A gateway response refusal (the SDK reports the provider's HTTP status,
+      // and its description in `message`) is provider-origin: the route answers
+      // a fixed 503 provider surface instead of the SDK text. A local
+      // fail-closed error from getRazorpayClient (no status) stays unmarked.
+      // statusCode is deliberately NOT copied — the route mapping is unchanged.
+      if (
+        typeof err?.statusCode === "number" &&
+        err.statusCode >= 400 &&
+        err.statusCode < 600
+      ) {
+        wrapped.providerOrigin = "razorpay";
+        wrapped.gatewayStatus = err.statusCode;
+      }
+      throw wrapped;
     }
   }
 
@@ -4141,6 +4164,14 @@ export async function autoRefund(
       const failed: any = new Error(`Refund failed: ${err.message}`);
       failed.statusCode = 502;
       failed.code = "REFUND_GATEWAY_FAILED";
+      // Proven gateway rejection: keep its provider origin (and status for the
+      // server log) on the error the ROUTE sees, so the helper answers the
+      // fixed refund surface instead of `Refund failed: <provider text>`.
+      // Money decisions above already ran on the untouched classifier.
+      if (err?.providerOrigin) {
+        failed.providerOrigin = err.providerOrigin;
+        if (err.gatewayStatus !== undefined) failed.gatewayStatus = err.gatewayStatus;
+      }
       throw failed;
     }
   }

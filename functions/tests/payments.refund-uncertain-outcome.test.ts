@@ -559,6 +559,27 @@ describe("F23 — a gateway 409 in-flight is uncertainty, not a rejection", () =
     expect(seen).toHaveLength(2);
   });
 
+  it("a MISSING provider-origin marker (test seam error) keeps today's shape", async () => {
+    __setRefundPostForTests(async () => {
+      const err: any = new Error("The amount must be at least 1");
+      err.statusCode = 400;
+      throw err;
+    });
+
+    const err: any = await autoRefund({
+      orderId: ORDER,
+      razorpayPaymentId: PAY,
+      amountRupees: 100,
+      reason: "unmarked 400",
+      refundRequestId: A,
+    }).then((r) => ({ unexpected: r }), (e) => e);
+
+    expect(err.unexpected).toBeUndefined();
+    expect(err.code).toBe("REFUND_GATEWAY_FAILED");
+    expect(err.statusCode).toBe(502);
+    expect(err.providerOrigin).toBeUndefined();
+  });
+
   it("a KNOWN accepted refund id still replays locally with zero POSTs (unchanged)", async () => {
     const seen: number[] = [];
     __setRefundPostForTests(async () => {
@@ -588,6 +609,89 @@ describe("F23 — a gateway 409 in-flight is uncertainty, not a rejection", () =
     });
     expect(res).toMatchObject({ id: "rfnd_f23_known", status: "pending", reused: true });
     expect(seen).toHaveLength(0);
+  });
+});
+
+/**
+ * RESIDUAL 12 — the provider-origin marker must not touch money semantics.
+ *
+ * The HTTPS wrapper tags a gateway response error with `providerOrigin:
+ * "razorpay"` so the route helper can stop echoing the provider's text. The
+ * claim decision is still `classifyRefundFailure`'s, which reads only the HTTP
+ * status: a marked 4xx still releases, a marked 409 still keeps.
+ */
+describe("provider-origin marker keeps the claim-release semantics", () => {
+  const prevMock = config.mock.paymentGateway;
+  const REQ = "marker_req_alpha";
+
+  beforeEach(() => {
+    docs.clear();
+    control.refundPosts = [];
+    config.mock.paymentGateway = false;
+    seed();
+  });
+  afterEach(() => {
+    config.mock.paymentGateway = prevMock;
+    __setRefundPostForTests(null);
+  });
+
+  it("a marked 4xx still releases the claim and surfaces REFUND_GATEWAY_FAILED with the marker", async () => {
+    __setRefundPostForTests(async () => {
+      const err: any = new Error("Authentication failed");
+      err.statusCode = 401;
+      err.gatewayStatus = 401;
+      err.providerOrigin = "razorpay";
+      throw err;
+    });
+
+    const err: any = await autoRefund({
+      orderId: ORDER,
+      razorpayPaymentId: PAY,
+      amountRupees: 100,
+      reason: "marked 401",
+      refundRequestId: REQ,
+    }).then((r) => ({ unexpected: r }), (e) => e);
+
+    expect(err.unexpected).toBeUndefined();
+    expect(err.code).toBe("REFUND_GATEWAY_FAILED");
+    expect(err.statusCode).toBe(502);
+    // The route helper needs the marker (and the provider status for the log).
+    expect(err.providerOrigin).toBe("razorpay");
+    expect(err.gatewayStatus).toBe(401);
+
+    // Definite rejection: the lease is released, exactly as before the marker.
+    const order = docs.get(`orders/${ORDER}`);
+    expect(order.refundActiveClaim).not.toMatchObject({ requestId: REQ });
+    expect(order.refundClaimedAt == null || typeof order.refundClaimedAt !== "number").toBe(true);
+  });
+
+  it("a marked 409 still KEEPS the claim (classify's 409 rule untouched)", async () => {
+    __setRefundPostForTests(async () => {
+      const err: any = new Error("A refund with the same idempotency key is already in progress");
+      err.statusCode = 409;
+      err.gatewayStatus = 409;
+      err.providerOrigin = "razorpay";
+      throw err;
+    });
+
+    const err: any = await autoRefund({
+      orderId: ORDER,
+      razorpayPaymentId: PAY,
+      amountRupees: 100,
+      reason: "marked 409",
+      refundRequestId: REQ,
+    }).then((r) => ({ unexpected: r }), (e) => e);
+
+    expect(err.unexpected).toBeUndefined();
+    expect(err.code).toBe("REFUND_RECONCILIATION_REQUIRED");
+    expect(err.statusCode).toBe(409);
+    // The local reconciliation error is OUR text, not the provider's.
+    expect(err.providerOrigin).toBeUndefined();
+
+    const order = docs.get(`orders/${ORDER}`);
+    expect(order.refundActiveClaim).toMatchObject({ requestId: REQ });
+    expect(order.refundClaimedAt).toBeGreaterThan(0);
+    expect(order.refundedTotalPaise).toBeUndefined();
   });
 });
 
