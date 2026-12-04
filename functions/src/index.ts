@@ -117,6 +117,10 @@ import {
 } from "./modules/dispatch/shadowfax.reconcile";
 import { bumpOrderStatus } from "./modules/orders/orderStatus";
 import { cancelOrderAsCustomer } from "./modules/orders/customerCancel";
+import {
+  createOrderRating,
+  isAnonymousAuthUser,
+} from "./modules/orders/orderRating";
 import { createWalkInSchema } from "./modules/orders/createWalkIn";
 import { handleCreateWalkIn } from "./modules/orders/createWalkInRoute";
 import { walkInQuoteSchema } from "./modules/orders/walkInSchema";
@@ -214,6 +218,7 @@ import {
   manualDispatchSchema,
   orderBumpSchema,
   customerCancelSchema,
+  orderRatingSchema,
   adjustCoinsSchema,
   createTicketSchema,
   ticketMessageSchema,
@@ -552,6 +557,10 @@ const REGION = "asia-south1";
 // (import `buildCheckoutFeesHeaders` from the checkout delivery-quote service),
 // and add the matching header assertion to
 // customer-privacy/tests/order-cancel-server-first.test.ts.
+//
+// `/orders/rate` (customer order ratings) is DE-ENROLLED for the same reason:
+// its only client posts through `httpClient` with the bearer token and no
+// attestation header. Enrol it in the commit that adds the header client-side.
 app.use(
   [
     "/payments/createPaymentOrder",
@@ -1685,6 +1694,58 @@ app.post(
       // refusals keep their status and machine-readable code.
       const { status, body } = bumpStatusErrorResponse(err);
       res.status(status).json(body);
+    }
+  }
+);
+
+// Customer order ratings.
+//
+// `requireAuth` ONLY, for the same reason as /orders/customerCancel: a role gate
+// here would be a staff gate, and ownership is proved inside the service
+// transaction. Guest identities (Firebase anonymous auth) are refused 403 — an
+// unauthenticated request is already answered 401 by requireAuth.
+//
+// DELIBERATELY NOT ENROLLED in the App Check allowlist: the customer app posts
+// through the same bearer-only `httpClient` as the cancel path, so enrolling it
+// would 403 every rating the day APP_CHECK_ENFORCEMENT flips to true. Enrol it
+// in the commit that starts sending X-Firebase-AppCheck from the rating client.
+app.post(
+  "/orders/rate",
+  requireAuth,
+  validateBody(orderRatingSchema),
+  async (req: AuthenticatedRequest, res) => {
+    try {
+      if (isAnonymousAuthUser(req.user)) {
+        res.status(403).json({
+          code: "GUEST_NOT_ALLOWED",
+          error: "Sign in to rate an order.",
+        });
+        return;
+      }
+      const result = await createOrderRating({
+        orderId: req.body.orderId,
+        // The verified token identity — never the body.
+        uid: req.user!.uid,
+        stars: req.body.stars,
+        tags: req.body.tags,
+        comment: req.body.comment,
+      });
+      res.status(200).json({ ok: true, rating: result.rating });
+    } catch (err: any) {
+      // Documented refusals keep their status and machine-readable code; an
+      // unknown failure is a 500 with no internal detail in the body.
+      const status =
+        err.statusCode === 400 ||
+        err.statusCode === 401 ||
+        err.statusCode === 403 ||
+        err.statusCode === 404 ||
+        err.statusCode === 409
+          ? err.statusCode
+          : 500;
+      res.status(status).json({
+        error: err.message || "Failed to record the rating",
+        ...(err.code ? { code: err.code } : {}),
+      });
     }
   }
 );

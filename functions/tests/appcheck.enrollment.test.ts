@@ -63,6 +63,9 @@ const DE_ENROLLED = [
   "/notifications/unregisterToken",
   "/notifications/preferences",
   "/orders/customerCancel",
+  // Customer order ratings: same bearer-only `httpClient` client, so the
+  // attestation header arrives with the client change, not before it.
+  "/orders/rate",
 ];
 
 describe("App Check enrollment matches what the clients actually send", () => {
