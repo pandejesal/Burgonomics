@@ -1,5 +1,6 @@
 import { db } from "../../core/firebase";
 import * as logger from "firebase-functions/logger";
+import { captureErrorSnapshot } from "../../core/errors";
 import { dispatchFCM } from "../notifications/fcm.service";
 import { TRUSTED_SERVER_ACTOR } from "../notifications/sendGate";
 
@@ -35,6 +36,21 @@ export const POS_PENDING_ALERT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const SCAN_LIMIT = 100;
 /** P2-L: bounded pagination — 5 pages of 100 newest-first per stage. */
 const MAX_SCAN_PAGES = 5;
+
+/**
+ * Firestore gRPC status 9: FAILED_PRECONDITION. For a query read this is the
+ * signal that a REQUIRED composite index is missing (or its build is not READY
+ * yet) — a deployment fault, not a transient read failure. The Admin SDK
+ * surfaces it as a NUMERIC `code`; a retry cannot fix it, so the per-status
+ * catch escalates it instead of swallowing it. Everything else a read can throw
+ * (unavailable, deadline exceeded, permission denied) is either transient or
+ * configuration and must not page anyone as an index fault.
+ */
+const FIRESTORE_FAILED_PRECONDITION = 9;
+
+function isMissingIndexError(err: any): boolean {
+  return Number(err?.code) === FIRESTORE_FAILED_PRECONDITION;
+}
 
 /**
  * Every state a paid order can sit in without a confirmed, traceable KOT.
@@ -104,9 +120,16 @@ function orderLabel(order: any, orderId: string): string {
  * orders are always in the first page; the caller pages deeper (bounded) only
  * while it is still finding un-alerted work, and stops at the age horizon.
  *
- * `where(petpoojaStatus == X) + orderBy(createdAt desc)` is served by the
- * existing `(petpoojaStatus ASC, createdAt ASC)` composite in
- * `firestore.indexes.json` (equality prefix + reversed scan).
+ * `where(petpoojaStatus == X) + orderBy(createdAt desc)` is a COMPOSITE query:
+ * equality on one field plus a sort on a DIFFERENT field. A sort direction is
+ * part of the index key, so this needs its own `(petpoojaStatus ASC, createdAt
+ * DESC)` composite — the `(petpoojaStatus ASC, createdAt ASC)` entry does NOT
+ * serve it, and neither does "equality prefix + reversed scan" (that was the
+ * false assumption that left this worker silently dead with code 9). ASC and
+ * DESC variants are distinct indexes and both must be declared. Index merging
+ * only ever combines single-field indexes for EQUALITY filters; it never
+ * supplies a sort order. A missing composite is a code-9 FAILED_PRECONDITION at
+ * read time, not a degraded result — see `isMissingIndexError` below.
  */
 async function scanStatus(
   status: AlertStatus,
@@ -216,10 +239,49 @@ export async function posPendingAlertsWorker(): Promise<{
         if (!cursor || typeof cursor !== "object") break;
       }
     } catch (err: any) {
-      logger.warn(
-        `[POS Pending Alerts] ${status} scan failed:`,
-        err?.message || err
-      );
+      // A code-9 FAILED_PRECONDITION is a permanent deployment fault (missing
+      // composite index): every tick of this worker for this status will fail
+      // the same way, so it must reach a human instead of living in a warn line
+      // nobody reads. The loop keeps going — the other statuses are independent
+      // and must still alert while this one is broken.
+      if (isMissingIndexError(err)) {
+        logger.error(
+          `[POS Pending Alerts] ${status} scan failed: missing Firestore index`,
+          {
+            code: err?.code,
+            status,
+            collection: "orders",
+            orderBy: "createdAt desc",
+            reason: "missing Firestore index",
+          }
+        );
+        // Deterministic id: the fault re-raises every tick until the index is
+        // fixed, and each tick must overwrite the same snapshot row instead of
+        // filling dev_error_snapshots with near-identical rows.
+        await captureErrorSnapshot(
+          {
+            source: "petpooja",
+            severity: "high",
+            message:
+              `POS pending alerts cannot scan petpoojaStatus "${status}": missing Firestore index ` +
+              `(code 9 FAILED_PRECONDITION) — no paid-but-POS-pending ${status} order can alert ` +
+              `staff until the (petpoojaStatus ASC, createdAt DESC) composite is deployed and READY`,
+            context: {
+              status,
+              reason: "missing Firestore index",
+              errorCode: err?.code ?? FIRESTORE_FAILED_PRECONDITION,
+              collection: "orders",
+              queryShape: "where(petpoojaStatus == X).orderBy(createdAt, desc)",
+            },
+          },
+          { snapshotId: `pos_pending_alerts_missing_index_${status}` }
+        ).catch(() => undefined);
+      } else {
+        logger.error(
+          `[POS Pending Alerts] ${status} scan failed:`,
+          err?.message || err
+        );
+      }
     }
   }
 

@@ -151,7 +151,8 @@ No code change needed to flip — just set real keys and redeploy.
 1. **Keys**: Petpooja key set → Functions env. Porter key set → Functions env.
    Razorpay live keys → Functions env + client publishable key.
 2. **Link outlets** (§5): set `stores/{id}.partnerBranchId` + confirm restIDs.
-3. **Deploy backend**: `firebase deploy --only functions,firestore` from repo root.
+3. **Deploy backend**: run the composite-index preflight below, then
+   `firebase deploy --only functions,firestore` from repo root.
 4. **Verify backend**: `GET …/api/health` → assert the FIELD, not the exact body:
    `curl -s …/api/health | jq -e '.status == "healthy"'`
    (the handler returns `{status, timestamp, service}` — exact-match checks false-fail).
@@ -163,6 +164,29 @@ No code change needed to flip — just set real keys and redeploy.
    Partner Admin → Petpooja dashboard (outbox depth must be 0).
 
 Rollback: set flag back to `false`, redeploy clients (mocks resume instantly).
+
+### Pre-deploy: verify composite indexes
+
+`firebase deploy` reports indexes as deployed while their builds are still
+running, and a missing/not-READY composite is not a degraded read: Firestore
+answers with gRPC code `9` FAILED_PRECONDITION and the query returns nothing.
+That is how the POS pending-alert worker stayed silently dead — it scanned
+`petpoojaStatus + createdAt DESC` while only the ASCENDING composite existed.
+
+Run this from the repository root against the **same project id you are about to
+deploy**, with Application Default Credentials (`gcloud auth application-default
+login`):
+
+```bash
+node scripts/verify-firestore-indexes.mjs --project <id>
+```
+
+It executes every composite-dependent query shape the backend depends on,
+read-only and `limit(1)`, and prints `OK`/`FAIL` per shape. **A `FAIL` with code
+`9` blocks the deploy** — add or wait for the index (`firebase firestore:indexes
+--project <id>` shows build state) and re-run until the check exits `0`. Exit
+`2` means the check itself could not run (no `--project`, ADC/setup, or a
+non-index read error), so it is not a pass either.
 
 ## 4. Petpooja contract reference (verified vs official V2.1.0 docs)
 
