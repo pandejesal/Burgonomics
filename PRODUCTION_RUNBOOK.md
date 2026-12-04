@@ -66,6 +66,36 @@ Third app (rider/delivery-ops). When created: same production project
 `orders` contract (`utils/orderContract.ts` pattern), add its hosting target
 to `firebase.json`, add a row to this table.
 
+## 1c. Scheduler jobs on staging (`burgonomics-7faa8`, 2026-12-04)
+
+The 19 `onSchedule` exports in `functions/src/index.ts` map 1:1 to 19 Cloud
+Scheduler jobs in `asia-south1` on staging. **18 are ENABLED. One is PAUSED:**
+
+| Job | Schedule (Asia/Kolkata) | State | Why |
+|---|---|---|---|
+| `monthlyBranchSettlements` | `20 0 1 * *` (1st, 00:20) | **PAUSED**, never attempted | Generates per-branch money statements. Intentionally not run on staging: staging orders and payments are test data, so a statement there is noise that reads like a real one. |
+
+Nothing else is paused. A paused job never fires, so a missing statement is
+scheduler state before it is a code bug — confirm it before blaming the function:
+
+```bash
+gcloud scheduler jobs list --project burgonomics-7faa8 --location asia-south1 \
+  --format="table(name.basename(), schedule, state)"
+```
+
+A first `firebase deploy --only functions` to production creates all 19 jobs
+automatically (Cloud Functions v2 registers each schedule), so production starts
+with 19 ENABLED. The staging pause is project state and does not travel with a
+deploy. Resume that one job — using the function name from the table above (v2
+scheduler jobs are named `firebase-schedule-<function>-asia-south1`) — only if
+staging should actually generate branch statements; do not resume it just to
+make the counts match:
+
+```bash
+gcloud scheduler jobs resume firebase-schedule-monthlyBranchSettlements-asia-south1 \
+  --location asia-south1 --project burgonomics-7faa8
+```
+
 ## 2. Key inventory — where every credential comes from
 
 ### 2a. Server (`functions/.env` dotenv file — never `firebase functions:config`, never in client bundles)

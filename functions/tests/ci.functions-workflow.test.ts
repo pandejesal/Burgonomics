@@ -13,8 +13,12 @@ import * as path from "path";
  *    sources. A backend-only checkout has neither, so the whole suite failed at
  *    import on every push since 2bd56d0 ("could not locate
  *    burgonomics-foundation-core"). The workflow must check both app repos out,
- *    at pinned commits, into the sibling paths that test resolves, before the
- *    test step.
+ *    at `main` — not at a 40-hex release SHA — into the sibling paths that test
+ *    resolves, before the test step. Hardcoded pins went months stale once and
+ *    the contract silently described old clients; nothing here may pin a SHA
+ *    again.
+ * 3. Client drift arrives with no backend push, so a weekly `schedule` trigger
+ *    must re-run the contract against the apps' current `main`.
  */
 function readWorkflow(): string {
   const candidates = [
@@ -70,17 +74,42 @@ describe("Functions CI workflow contract", () => {
   });
 
   for (const [repository, dir] of APP_SOURCES) {
-    it(`checks out ${repository} at a pinned commit into ${dir}`, () => {
+    it(`checks out ${repository} at main into ${dir}`, () => {
       const step = steps(yml).find(
         (s) => field(s, "repository") === repository,
       );
       expect(step, `${repository} checkout step`).toBeTruthy();
       expect(field(step!, "uses")).toMatch(/^actions\/checkout@/);
       expect(field(step!, "path")).toBe(dir);
-      expect(field(step!, "ref")).toMatch(/^[0-9a-f]{40}$/);
+      // `main`, not a release SHA: the shipped client is the contract.
+      expect(field(step!, "ref")).toBe("main");
       expect(field(step!, "persist-credentials")).toBe("false");
     });
   }
+
+  it("pins no hardcoded commit id in either app checkout step", () => {
+    const appSteps = steps(yml).filter((s) =>
+      APP_SOURCES.some(([repository]) => field(s, "repository") === repository),
+    );
+    // Exactly one checkout per app repo: a second, pinned one would shadow this.
+    expect(appSteps.length).toBe(APP_SOURCES.length);
+    for (const step of appSteps) {
+      // The 40-hex pin went stale once and the contract kept passing against
+      // clients nobody shipped. Never let one come back.
+      expect(step).not.toMatch(/\b[0-9a-f]{40}\b/);
+    }
+  });
+
+  it("sweeps the app contract weekly, so client drift needs no backend push", () => {
+    const schedule = yml.match(/\n {2}schedule:\n((?: {4}- cron: .+\n)+)/);
+    expect(schedule, "on.schedule block").toBeTruthy();
+    // Mondays 03:00 UTC.
+    expect(schedule![1]).toContain("0 3 * * 1");
+    // The schedule joins the existing triggers rather than replacing them.
+    expect(yml).toMatch(/\n {2}pull_request:/);
+    // Scheduled runs need the read-only token only; no extra permission block.
+    expect(yml).toMatch(/\npermissions:\n {2}contents: read\n/);
+  });
 
   it("checks both app sources out before the unit tests run", () => {
     const all = steps(yml);

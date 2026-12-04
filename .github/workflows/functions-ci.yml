@@ -19,7 +19,19 @@
 # assumes; before this job they ran on one machine and in no CI. The job needs a
 # JDK for the emulator, installs the `firebase` CLI at a pinned version (it is
 # deliberately not a package dependency), uses demo project ids only, and passes
-# no secrets. Bump the two pinned app refs together with an app release.
+# no secrets.
+#
+# App-checkout refs (2026-12-04): the build-and-test job checks both app
+# repositories out at `main`, never at a hardcoded commit. Until this change it
+# pinned two SHAs (`1177c09...` customer, `3320004...` partner) that had gone
+# months stale: the SEC-11 contract test then validated client sources nobody
+# ships any more and could not see drift in anything newer, so it proved a
+# historical fact instead of the current contract. Tracking `main` makes the
+# test describe the clients that actually ship - a client change that adds or
+# removes App Check header usage turns this workflow red on its next run. That
+# drift arrives without any backend push, so `on` also carries a weekly cron
+# (Mondays 03:00 UTC). Going red on a client-only change is the intended
+# signal, not a flake.
 #
 # Storage-rules emulator lane: a SEPARATE job (storage-rules-emulator). This
 # header used to claim the Firestore lane also covered storage.rules, which it
@@ -36,6 +48,11 @@ on:
       - main
       - ui-sweep
   pull_request:
+  # Weekly sweep: the app checkouts below track the apps' `main`, so client
+  # drift must be detected even when this backend has no pushes. Mondays 03:00
+  # UTC. Scheduled runs need no permissions beyond the `contents: read` below.
+  schedule:
+    - cron: '0 3 * * 1'
 
 permissions:
   contents: read
@@ -51,24 +68,24 @@ jobs:
       # tests/appcheck.enrollment.test.ts (SEC-11) pins the App Check enrollment
       # list against what the shipped clients send by reading both app repos'
       # sources. A backend-only checkout has neither, so the suite failed at
-      # import on every push since 2bd56d0. Check them out read-only, at the app
-      # commits this backend is released with, into the sibling paths the test
-      # resolves. Both repos are public; no token is needed or persisted. Bump
-      # both refs together with an app release (tests/ci.functions-workflow.test.ts
-      # pins this shape).
-      - name: Checkout customer app sources (pinned, for the App Check contract test)
+      # import on every push since 2bd56d0. Check them out read-only at `main`,
+      # into the sibling paths the test resolves: the client that ships is the
+      # only thing the contract may describe. Both repos are public; no token is
+      # needed or persisted. tests/ci.functions-workflow.test.ts pins this shape
+      # and fails on a 40-hex SHA here, so the pins cannot rot back in.
+      - name: Checkout customer app sources (main, for the App Check contract test)
         uses: actions/checkout@v4
         with:
           repository: pandejesal/Burgonomics-App
-          ref: 1177c093a0586576378297575672c7e7d41151d2
+          ref: main
           path: burgonomics-foundation-core
           persist-credentials: false
 
-      - name: Checkout partner app sources (pinned, for the App Check contract test)
+      - name: Checkout partner app sources (main, for the App Check contract test)
         uses: actions/checkout@v4
         with:
           repository: pandejesal/Burgonomics-Partner
-          ref: 3320004ebe80b7a095b0ec92b4e7f5db07f6183c
+          ref: main
           path: burgonomics-partner
           persist-credentials: false
 
