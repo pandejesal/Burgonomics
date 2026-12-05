@@ -1459,6 +1459,14 @@ service cloud.firestore {
         // not in participantIds, but the channel belongs to their outlet.
         // DMs carry no branchId, so they stay member-only (fail closed).
         isBranchOwner() && resource.data.branchId != null && ownsBranch(resource.data.branchId)
+      ) || (
+        // Regional oversight (read-only): a regional manager may READ the
+        // branch channels of its assigned branches. regionalOrderRead pins
+        // the caller to an active regional_manager registry row whose
+        // branchIds include the channel's branch. DMs carry no branchId,
+        // so they stay member-only (fail closed). No write arm below admits
+        // regional — oversight never posts, edits, or deletes.
+        regionalOrderRead(resource.data.branchId) && resource.data.branchId != null
       );
       allow create: if isAuthenticated()
         && request.auth.uid in request.resource.data.participantIds;
@@ -1560,6 +1568,14 @@ service cloud.firestore {
         // may read even when they did not create the room. DMs carry no
         // branchId on the parent doc, so they stay member-only.
         isBranchOwner() && chatBranchId(pairId) != null && ownsBranch(chatBranchId(pairId))
+      ) || (
+        // Regional oversight (read-only): a regional manager may READ the
+        // message history of its assigned branches' channels.
+        // regionalOrderRead pins the caller to an active regional_manager
+        // registry row whose branchIds include the room's branch. A DM has
+        // no parent branchId, so it stays member-only (fail closed). No
+        // message create/update/delete arm below admits regional.
+        regionalOrderRead(chatBranchId(pairId)) && chatBranchId(pairId) != null
       );
       allow create: if (
         isBrandOwner() && chatMessageShapeIsOwn()
