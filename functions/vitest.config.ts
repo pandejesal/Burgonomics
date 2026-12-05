@@ -63,6 +63,7 @@ export default defineConfig({
             "tests/rules.admin-stores-close-clamp.emulator.test.ts",
             "tests/rules.orders-walkin-server-owned.emulator.test.ts",
             "tests/rules.pos-sync-divergences.emulator.test.ts",
+            "tests/rules.ticket-staff-reads.emulator.test.ts",
           ]),
     ],
   },

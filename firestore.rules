@@ -1258,12 +1258,29 @@ service cloud.firestore {
         );
     }
 
+    // READ arms (both collections): brand, own-branch, customer-own, PLUS the
+    // two operator roles the Partner Tickets pages admit — `/tickets` and
+    // `/tickets/:id` are reachable by `support` and `regional_manager`
+    // (partner useTickets.ts:46 GLOBAL_ROLES includes support; the regional
+    // arm scopes the list to its assigned cities). Without these arms both
+    // roles were denied: support got an empty queue (the list query itself is
+    // refused, not just the rows) and regional got 403 on every ticket.
+    //   - support: brand-wide queue, no branch constraint (it triages).
+    //   - regional_manager: `regionalOrderRead` is the ONLY regional scope
+    //     helper (registry-derived branchIds + staffActive); it already
+    //     implies an active staff profile, so it is not wrapped in isStaff()
+    //     — that would only duplicate the admins/users reads. Same arm as the
+    //     `orders` read above, so a regional operator sees the ticket for a
+    //     branch it may see the order for.
+    // WRITES are unchanged: support and regional get no client write arm, so
+    // the Tickets UI keeps routing every mutation through POST /tickets/*.
     match /support_tickets/{ticketId} {
       allow read: if isBrandOwner() || (
         isBranchOwner() && ownsBranch(resource.data.branchId)
       ) || (
         isAuthenticated() && resource.data.customerId == request.auth.uid
-      );
+      ) || hasRole(['support'])
+      || regionalOrderRead(resource.data.branchId);
       // Loop 7: create allowlist â€” a client must not self-set status/
       // resolution/priority/assignedTo or money-action fields (resolutionAction,
       // refundAmount, refundResult, couponCode, amount) at birth; those are
@@ -1297,11 +1314,13 @@ service cloud.firestore {
     }
 
     match /tickets/{ticketId} {
+      // Same read arms as support_tickets above (legacy mirror).
       allow read: if isBrandOwner() || (
         isBranchOwner() && ownsBranch(resource.data.branchId)
       ) || (
         isAuthenticated() && resource.data.customerId == request.auth.uid
-      );
+      ) || hasRole(['support'])
+      || regionalOrderRead(resource.data.branchId);
       // Loop 7: same create allowlist + staff update mask as support_tickets
       // (legacy collection, same threat model). 'priority'/'assignedTo' are
       // server-stamped only (POST /tickets/create) â€” see support_tickets note.
