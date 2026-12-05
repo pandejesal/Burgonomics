@@ -25,7 +25,7 @@ Burgonomics is architected as two dedicated applications backed by a single auth
       │ • 3-Way Fulfillment:        │                                   │ • Live KDS Kitchen Orders   │
       │   Delivery, Takeaway, DineIn│                                   │ • Loud Audio Alarm          │
       │ • 1-Tap Quick Add & MiniCart│                                   │ • 1-Tap Petpooja KOT Push   │
-      │ • Razorpay / UPI / Cards    │                                   │ • Porter Courier Dispatch   │
+      │ • Razorpay / UPI / Cards    │                                   │ • Borzo/Shadowfax Dispatch  │
       │ • Grill Coins Loyalty       │                                   │ • 3-Tier Support Tickets    │
       │ • Live Order Tracking       │                                   │ • Franchise Settlement     │
       └──────────────┬──────────────┘                                   └──────────────┬──────────────┘
@@ -40,7 +40,7 @@ Burgonomics is architected as two dedicated applications backed by a single auth
                                        │ • Server Pricing & 5% GST   │
                                        │ • Central Razorpay & 5%+GST │
                                        │ • Petpooja POS Menu/86ing   │
-                                       │ • Porter 3PL GPS Dispatch   │
+                                       │ • Borzo/Shadowfax Dispatch  │
                                        │ • 3-Tier Auto-Escalator     │
                                        │ • FCM Topic Push Alerts     │
                                        └──────────────┬──────────────┘
