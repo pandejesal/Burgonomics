@@ -65,6 +65,7 @@ export default defineConfig({
             "tests/rules.pos-sync-divergences.emulator.test.ts",
             "tests/rules.ticket-staff-reads.emulator.test.ts",
             "tests/rules.chat-support-team.emulator.test.ts",
+            "tests/rules.chat-branch-staff.emulator.test.ts",
           ]),
     ],
   },

@@ -1454,6 +1454,11 @@ service cloud.firestore {
         isAuthenticated() && request.auth.uid in resource.data.participantIds
       ) || (
         hasRole(['support']) && 'support_team' in resource.data.participantIds
+      ) || (
+        // Branch channel read: branch staff who did not create the room are
+        // not in participantIds, but the channel belongs to their outlet.
+        // DMs carry no branchId, so they stay member-only (fail closed).
+        isBranchOwner() && resource.data.branchId != null && ownsBranch(resource.data.branchId)
       );
       allow create: if isAuthenticated()
         && request.auth.uid in request.resource.data.participantIds;
@@ -1479,6 +1484,13 @@ service cloud.firestore {
         request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'lastMessageText', 'lastMessageSender', 'lastMessageAt', 'updatedAt'
         ])
+      ) || (
+        // Branch channel reply-metadata refresh: same lastMessage-only mask
+        // as the participant/support arms, scoped to the outlet's channel.
+        isBranchOwner() && resource.data.branchId != null && ownsBranch(resource.data.branchId) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'lastMessageText', 'lastMessageSender', 'lastMessageAt', 'updatedAt'
+        ])
       );
       allow delete: if false;
     }
@@ -1488,6 +1500,16 @@ service cloud.firestore {
     // Writers must stamp participantIds on the parent thread doc.
     function chatParticipantIds(pairId) {
       return get(/databases/$(database)/documents/chats/$(pairId)).data.get('participantIds', []);
+    }
+
+    // Branch channel scope for message reads/creates. The parent thread doc
+    // carries `branchId` on branch channels (chats/channel_<branchId>) and
+    // omits it on direct DMs. One `get` on the already-cached parent doc —
+    // the same single-document read chatParticipantIds() performs, so the
+    // per-evaluation budget stays at three unique documents
+    // (admins/{uid}, users/{uid}, chats/{pairId}).
+    function chatBranchId(pairId) {
+      return get(/databases/$(database)/documents/chats/$(pairId)).data.get('branchId', null);
     }
 
     // Hardening (audit F3): a participant could forge the message author, so a
@@ -1533,6 +1555,11 @@ service cloud.firestore {
         isAuthenticated() && request.auth.uid in chatParticipantIds(pairId)
       ) || (
         hasRole(['support']) && 'support_team' in chatParticipantIds(pairId)
+      ) || (
+        // Branch channel history: staff of the outlet the room belongs to
+        // may read even when they did not create the room. DMs carry no
+        // branchId on the parent doc, so they stay member-only.
+        isBranchOwner() && chatBranchId(pairId) != null && ownsBranch(chatBranchId(pairId))
       );
       allow create: if (
         isBrandOwner() && chatMessageShapeIsOwn()
@@ -1552,6 +1579,19 @@ service cloud.firestore {
         // ('support') — a forged senderRole is still an impersonation deny.
         hasRole(['support']) &&
         'support_team' in chatParticipantIds(pairId) &&
+        chatMessageShapeIsOwn() &&
+        request.resource.data.chatId == pairId &&
+        request.resource.data.readBy == [request.auth.uid]
+      ) || (
+        // Branch channel reply: staff of the outlet the room belongs to may
+        // post even when they did not create the room (not in
+        // participantIds). chatBranchId pins the room to a branch channel —
+        // DMs without a parent branchId stay member-only — and the shape /
+        // chatId / readBy pins mirror the participant arm, so a branch
+        // staffer still cannot forge another author's identity.
+        isBranchOwner() &&
+        chatBranchId(pairId) != null &&
+        ownsBranch(chatBranchId(pairId)) &&
         chatMessageShapeIsOwn() &&
         request.resource.data.chatId == pairId &&
         request.resource.data.readBy == [request.auth.uid]
