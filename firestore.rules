@@ -1531,6 +1531,8 @@ service cloud.firestore {
     match /chats/{pairId}/messages/{messageId} {
       allow read: if isBrandOwner() || (
         isAuthenticated() && request.auth.uid in chatParticipantIds(pairId)
+      ) || (
+        hasRole(['support']) && 'support_team' in chatParticipantIds(pairId)
       );
       allow create: if (
         isBrandOwner() && chatMessageShapeIsOwn()

@@ -26,12 +26,10 @@ import { beforeAll, describe, expect, it } from "vitest";
  *    senderId, with a mismatched readBy, and with a wrong chatId.
  *  - support updates a support room for the lastMessage-only field mask and
  *    is denied changing participantIds/createdAt or touching a DM.
- *  - brand/branch-owner/customer behaviour is unchanged (positive controls).
- *  - a suspended support account still fails closed on all three operations.
- *  - message READ for support is intentionally UNCHANGED in this lane (still
- *    uid-membership scoped, so still denied): the last test documents the
- *    current scope rather than the desired end state — if the triage UI must
- *    render message history, a 'support_team' read arm is a follow-up.
+ *  - support reads AND lists message history in a support room (the triage UI
+ *    renders history) and is denied message reads/lists in a DM; brand,
+ *    participant, and stranger message reads are unchanged.
+ *  - a suspended support account still fails closed on every operation.
  */
 function emulator(): { host: string; port: number } {
   const raw = (process.env.FIRESTORE_EMULATOR_HOST ?? "127.0.0.1:8085")
@@ -171,6 +169,34 @@ async function clientCreateMessage(
     body: JSON.stringify({ fields }),
   });
   return res.status;
+}
+
+/**
+ * The triage history list: a LIST on the room's own messages subcollection —
+ * exactly what the Partner UI subscribes to. A 200 alone is not evidence:
+ * assert the ROWS the rules let through. (A cross-room collection-group
+ * query with a chatId filter is NOT used here: rules are not filters, and a
+ * group query the rules cannot prove readable for every candidate room is
+ * correctly rejected. The UI scopes the listener to one room path.)
+ */
+async function listMessages(
+  roomId: string,
+  token: string
+): Promise<{ status: number; paths: string[] }> {
+  const res = await fetch(`${ROOT}/chats/${roomId}/messages`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const body: any = res.ok ? await res.json() : null;
+  const docs = Array.isArray(body?.documents) ? body.documents : [];
+  const paths = docs
+    .map((doc: any) => doc?.name)
+    .filter((name: unknown): name is string => typeof name === "string")
+    .map((name: string) => {
+      const marker = "/documents/";
+      const at = name.lastIndexOf(marker);
+      return at >= 0 ? name.slice(at + marker.length) : name;
+    });
+  return { status: res.status, paths };
 }
 
 beforeAll(async () => {
@@ -407,18 +433,31 @@ describe("chats messages support_team arms", () => {
     ).toBe(403);
   });
 
-  it("documents the unchanged message-read scope for support (follow-up, not this lane)", async () => {
-    // Message READ is untouched by this lane: it still requires uid
-    // membership, so a support agent (present only via the 'support_team'
-    // marker) still cannot list messages even though thread read + reply now
-    // pass. Asserted here so the scope gap is visible, not silent — if the
-    // triage UI must render history, a 'support_team' read arm is the
-    // follow-up; that change must come with its own suite update.
-    expect(await clientGet(`chats/${SUPPORT_ROOM}/messages/msg_support_1`, TOKENS.support)).toBe(403);
+  it("lets support read and list message history in a support room, never in a DM", async () => {
+    // Document GET inside the marked room …
+    expect(await clientGet(`chats/${SUPPORT_ROOM}/messages/msg_support_1`, TOKENS.support)).toBe(200);
+    // … and the history list the triage UI renders: ROWS, not just a 200.
+    const history = await listMessages(SUPPORT_ROOM, TOKENS.support);
+    expect(history.status).toBe(200);
+    expect(history.paths).toEqual(
+      expect.arrayContaining([`chats/${SUPPORT_ROOM}/messages/msg_support_1`])
+    );
+    // A DM without the marker stays closed to support — GET and list.
+    expect(await clientGet(`chats/${DM_ROOM}/messages/msg_customer_1`, TOKENS.support)).toBe(403);
+    expect((await listMessages(DM_ROOM, TOKENS.support)).status).toBe(403);
+    // Suspended support reads nothing.
+    expect(
+      await clientGet(`chats/${SUPPORT_ROOM}/messages/msg_support_1`, TOKENS.suspendedSupport)
+    ).toBe(403);
+    expect((await listMessages(SUPPORT_ROOM, TOKENS.suspendedSupport)).status).toBe(403);
     // Participants and brand read history exactly as before.
     expect(await clientGet(`chats/${SUPPORT_ROOM}/messages/msg_support_1`, TOKENS.branchOwner)).toBe(
       200
     );
     expect(await clientGet(`chats/${SUPPORT_ROOM}/messages/msg_support_1`, TOKENS.brand)).toBe(200);
+    expect(await clientGet(`chats/${DM_ROOM}/messages/msg_customer_1`, TOKENS.customer)).toBe(200);
+    expect(
+      await clientGet(`chats/${SUPPORT_ROOM}/messages/msg_support_1`, TOKENS.otherCustomer)
+    ).toBe(403);
   });
 });
