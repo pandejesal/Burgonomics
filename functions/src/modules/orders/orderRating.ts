@@ -3,6 +3,7 @@ import { db } from "../../core/firebase";
 import { serviceError } from "../../core/errors";
 import { MAX_STORE_REFERENCE_LENGTH, resolveOrderBranchId } from "../../core/middleware";
 import { MAX_RATING_COMMENT_LENGTH, ORDER_ID_PATTERN } from "../../core/validation";
+import { COMPLETED_STATUS_CODES } from "./orderStatus";
 
 /**
  * Customer order ratings — POST /orders/rate.
@@ -39,13 +40,11 @@ import { MAX_RATING_COMMENT_LENGTH, ORDER_ID_PATTERN } from "../../core/validati
 /**
  * Statuses that mean "the customer received the food". An allowlist, not a
  * `terminal` flag: REFUNDED/FAILED are terminal too but there is nothing to
- * rate. Mirrors the Delivery codes written by orderStatus.ts.
+ * rate. This is the ONE canonical completed family (orderStatus.ts), aliased
+ * rather than copied so a new fulfilled code is rateable the moment it is
+ * declared — never re-list the codes here.
  */
-const RATEABLE_STATUS_CODES: ReadonlySet<string> = new Set([
-  "DELIVERED",
-  "COMPLETED",
-  "PICKED_UP",
-]);
+export const RATEABLE_STATUS_CODES: ReadonlySet<string> = COMPLETED_STATUS_CODES;
 
 /** Max stored tag length, mirrored from the Zod boundary (orderRatingSchema). */
 const MAX_TAG_LENGTH = 40;

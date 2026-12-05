@@ -23,6 +23,7 @@ import {
   processPosCancelSideEffectObligation,
 } from "./cancelSideEffectsObligation";
 import { loadBranchSecrets, findBranchIdByPetpoojaStoreId } from "../branches/branchSecrets";
+import { COMPLETED_STATUS_CODES } from "../orders/orderStatus";
 
 /** P2/r2: how long a stock-push claim blocks an overlapping vendor send. */
 const STOCK_PUSH_CLAIM_TTL_MS = 10 * 60 * 1000;
@@ -2679,17 +2680,16 @@ export async function handlePetpoojaWebhook(
       (typeof currentStatus === "object" && currentStatus?.terminal === true) ||
       currentKind === "completed" ||
       currentKind === "cancelled" ||
-      // COMPLETED (dine-in delivered, orderStatus.ts:201) and PICKED_UP
-      // (takeaway delivered, orderStatus.ts:205) are the other two terminal
-      // codes in this repository; keep this list in step with
-      // `isCancelledOrTerminal` (orderPush.ts) so a row carrying only the code —
-      // no `kind`, no `terminal` flag — still cannot be rewound by a late
-      // vendor callback. Known writers do set `kind:"completed"`, so this
-      // closes a vocabulary gap rather than a reachable live path.
+      // COMPLETED (dine-in delivered) and PICKED_UP (takeaway delivered) are
+      // the other terminal codes in this repository; they come from the ONE
+      // canonical completed family (orderStatus.ts) — never re-list them here.
+      // Keep this in step with `isCancelledOrTerminal` (orderPush.ts) so a row
+      // carrying only the code — no `kind`, no `terminal` flag — still cannot
+      // be rewound by a late vendor callback. Known writers do set
+      // `kind:"completed"`, so this closes a vocabulary gap rather than a
+      // reachable live path.
       (typeof currentCode === "string" &&
-        ["DELIVERED", "CANCELLED", "COMPLETED", "PICKED_UP"].includes(
-          currentCode.toUpperCase()
-        )) ||
+        [...COMPLETED_STATUS_CODES, "CANCELLED"].includes(currentCode.toUpperCase())) ||
       freshOrderData.deliveryStatus === "delivered";
 
     if (terminalNow) {

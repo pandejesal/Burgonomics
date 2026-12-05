@@ -3,6 +3,7 @@ import { db } from "../../core/firebase";
 import { serviceError } from "../../core/errors";
 import { applyCancelSideEffects } from "./cancelSideEffects";
 import { ensureCancelledPaidRefundObligation } from "./cancelRefundObligation";
+import { COMPLETED_STATUS_CODES } from "./orderStatus";
 import { posCancelIntentPatch } from "../petpooja/orderCancel";
 
 /**
@@ -53,7 +54,19 @@ const STATUS_RANK: Record<string, number> = {
 /** The highest rank a customer may still cancel: PREPARING. */
 const CUSTOMER_CANCEL_MAX_RANK = 2;
 
-const TERMINAL_CODES = ["CANCELLED", "DELIVERED", "COMPLETED", "PICKED_UP", "REFUNDED", "FAILED"];
+/**
+ * Order-level codes that are CLOSED: the ONE canonical fulfilled family plus the
+ * cancellation-end states only this path must also refuse. Derived, never
+ * re-listed, so a new fulfilled code cannot leave a delivered/taken order
+ * looking cancellable here.
+ */
+export function deriveTerminalCodes(
+  completedCodes: ReadonlySet<string> = COMPLETED_STATUS_CODES
+): readonly string[] {
+  return [...completedCodes, "CANCELLED", "REFUNDED", "FAILED"];
+}
+
+export const TERMINAL_CODES: readonly string[] = Object.freeze(deriveTerminalCodes());
 
 /**
  * Delivery legs that mean a rider is already committed to the order, and are
