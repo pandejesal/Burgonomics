@@ -247,13 +247,12 @@ deferred, and the owner / next step. Nothing here is a secret; no tokens.
   settlements. The partner admin has a matching report page (branch selector,
   distribution bars, tags, recent list, accessible states). New composite index:
   `order_ratings (branchId ASC, createdAt DESC)`.
-- **Residual:** The terminal-status vocabulary is still duplicated across
-  `orderRating.ts`, `customerCancel.ts` and `captureFulfillment.ts`; a new
-  fulfilled code must be added in three places or ratings/cancels start refusing
-  valid orders. The summary covers the newest `limit` ratings (default 50, max
+- **Vocabulary:** Resolved 2026-12-05. One canonical
+  `COMPLETED_STATUS_CODES` lives in `orderStatus.ts`; ratings, cancels, capture,
+  webhooks, Razorpay, order push, late-capture and 86ing all derive from it, and
+  a contract test pins each pre-refactor membership plus novel-code propagation.
+- **Residual:** The summary covers the newest `limit` ratings (default 50, max
   200), not a lifetime total, and the UI says so.
-- **Next step / owner:** Backend — hoist one canonical completed-status set and
-  pin it with a cross-module test.
 
 ## 20. Admin dashboard store scoping relies on `store.id` (Addressed 2026-12-05)
 
@@ -272,3 +271,26 @@ deferred, and the owner / next step. Nothing here is a secret; no tokens.
   staging rows; production starts empty and current writers are covered.
 - **Verified:** The dead collection-group path stays removed; the union issue
   adds no composite index requirement.
+
+## 21. Role-scope mismatches between the admin UI and Firestore rules (Open 2026-12-05)
+
+- **Status:** Open; fixes in flight. A cross-app audit
+  (`references/audits/2026-12-05-client-vs-rules.md`) compared 77 rule blocks
+  with 167 client Firestore call sites and reported 15 mismatches; five were
+  independently re-verified as real.
+- **Impact:** `support` and `regional_manager` are admitted to the Tickets pages
+  but no rule arm admits either role, so the queue is denied and the detail
+  throws. `regional_manager` is admitted to every `/admin/*` route, yet
+  dashboard/payment `orders` queries omit the `branchId` filter the rules
+  require, so those listeners are denied. Brand-only ledgers (refunds,
+  discrepancies, unmatched) are reachable by URL and fail silently.
+  `branch_monthly_fees` analytics omits the branch filter, so branch owners see
+  a misleading `not_available_for_role`. Support chat cannot read or write
+  because threads carry the literal `support_team`, not the user uid.
+- **Fix plan:** tickets rules gain support-global and regional branch-scoped
+  read arms; dashboard/payments/analytics add branch-scoped
+  `where('branchId','in',…)` for non-global roles; brand-only routes and widgets
+  are gated behind the brand permission; chat rules and client gain a
+  `support_team` arm and stop rewriting `createdAt` on update.
+- **Next step / owner:** Backend + partner admin — land the lanes, re-run the
+  audit, and keep the audit file as the regression checklist.
