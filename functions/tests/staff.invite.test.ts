@@ -30,6 +30,27 @@ const { mockDb, savedDocs, mockAuth } = vi.hoisted(() => {
   const mockDb: any = {
     collection: (colName: string) => ({
       doc: (docId: string) => docRef(colName, docId),
+      // Only the shape the regional scope resolver uses: where(field, "in", v).
+      where: (field: string, op: string, value: any) => {
+        const values = Array.isArray(value) ? value : [value];
+        return {
+          get: vi.fn(async () => {
+            const prefix = `${colName}/`;
+            const docs = Object.keys(savedDocs)
+              .filter((path) => path.startsWith(prefix))
+              .filter((path) => !path.slice(prefix.length).includes("/"))
+              .filter((path) => {
+                const data = savedDocs[path] || {};
+                return op === "in" ? values.includes(data[field]) : data[field] === values[0];
+              })
+              .map((path) => {
+                const id = path.slice(prefix.length);
+                return { id, data: () => savedDocs[path] };
+              });
+            return { docs, empty: docs.length === 0, size: docs.length };
+          }),
+        };
+      },
     }),
   };
   const mockAuth: any = {
@@ -194,6 +215,65 @@ describe("Readiness-6: server staff invite", () => {
 
     expect(res.invited).toBe(true);
     expect(savedDocs["users/uid_new_active"].active).toBe(true);
+  });
+
+  // A regional manager's branches are DERIVED from their cities; the invite used
+  // to pass the client list through, which is how a partner UI default of
+  // `['branch_surat_01']` ended up in the registry scope the rules read.
+  describe("regional_manager invites derive their branch scope", () => {
+    it("derives branchIds from cityIds and mirrors them into claims, profile and registry", async () => {
+      mockAuth.getUserByEmail.mockRejectedValueOnce({ code: "auth/user-not-found" });
+      mockAuth.createUser.mockResolvedValueOnce({ uid: "uid_regional_1" });
+      savedDocs["branches/branch_surat_01"] = { city: "Surat" };
+      savedDocs["branches/branch_surat_02"] = { city: "Surat" };
+      savedDocs["branches/branch_rajkot_01"] = { city: "Rajkot" };
+
+      const res = await invite({
+        email: "regional@burgonomics.in",
+        role: "regional_manager",
+        branchIds: ["branch_rajkot_01"], // forged / stale UI default
+        cityIds: ["Surat"],
+      });
+
+      expect(res.role).toBe("regional_manager");
+      expect(mockAuth.setCustomUserClaims).toHaveBeenCalledWith(
+        "uid_regional_1",
+        expect.objectContaining({
+          role: "regional_manager",
+          branchIds: ["branch_surat_01", "branch_surat_02"],
+          cityIds: ["Surat"],
+        })
+      );
+      expect(savedDocs["users/uid_regional_1"].branchIds).toEqual([
+        "branch_surat_01",
+        "branch_surat_02",
+      ]);
+      expect(savedDocs["admins/uid_regional_1"].branchIds).toEqual([
+        "branch_surat_01",
+        "branch_surat_02",
+      ]);
+    });
+
+    it("refuses a regional invite whose branches no city justifies, before creating the account", async () => {
+      await expect(
+        invite({
+          email: "contradictory@burgonomics.in",
+          role: "regional_manager",
+          branchIds: ["branch_surat_01"],
+          cityIds: [],
+        })
+      ).rejects.toMatchObject({
+        statusCode: 400,
+        code: "REGIONAL_BRANCH_SCOPE_CONTRADICTION",
+      });
+
+      // The pre-flight runs before the Auth lookup and before any write, so a
+      // refused request leaves no orphan identity and no claims behind.
+      expect(mockAuth.getUserByEmail).not.toHaveBeenCalled();
+      expect(mockAuth.createUser).not.toHaveBeenCalled();
+      expect(mockAuth.setCustomUserClaims).not.toHaveBeenCalled();
+      expect(savedDocs["users/uid_should_not_change"]).toBeUndefined();
+    });
   });
 
   // MEDIUM (audit): `getUserByEmail` returns ANY account owning the address,

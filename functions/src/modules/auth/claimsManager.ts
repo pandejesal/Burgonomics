@@ -2,6 +2,7 @@ import { z } from "zod";
 import { auth, db } from "../../core/firebase";
 import { FieldValue } from "firebase-admin/firestore";
 import type { DecodedIdToken } from "firebase-admin/auth";
+import { resolveRegionalManagerBranchIds } from "./regionalScope";
 
 export const APP_USER_ROLES = [
   "brand_owner",
@@ -110,6 +111,11 @@ export interface SetClaimsResult {
  * caller — or no caller at all — throws before any claim is minted.
  * Internal callers (assignUserRole/revokeUserRole) pass through the same
  * already-checked caller; there is no trusted bypass path.
+ *
+ * Regional scope: a `regional_manager`'s `branchIds` are DERIVED from the
+ * assigned `cityIds` (see ./regionalScope). A client-supplied branch list is
+ * not trusted for that role, because the rules gate regional reads on the
+ * `admins/{uid}` mirror of this list.
  */
 /**
  * Existing branch/city scope for a user, used when a role edit OMITS the
@@ -180,8 +186,23 @@ export async function setUserCustomClaims(
     input.branchIds !== undefined && input.cityIds !== undefined
       ? { branchIds: input.branchIds, cityIds: input.cityIds }
       : await loadExistingScope(targetUid);
-  const branchIds = input.branchIds !== undefined ? input.branchIds : scope.branchIds;
+  const scopeBranchIds = input.branchIds !== undefined ? input.branchIds : scope.branchIds;
   const cityIds = input.cityIds !== undefined ? input.cityIds : scope.cityIds;
+
+  // Regional scope is DERIVED, never asserted by the client. The rules gate
+  // regional reads on admins/{uid}.branchIds, and the partner UI used to send a
+  // hardcoded single-branch list that disagreed with the assigned cities — so
+  // those operators were denied (or under-scoped) on orders/analytics/tickets.
+  // For this role the city list is the only input taken as truth; a request
+  // that names branches for cities mapping to no branch is refused (fail closed
+  // with a clear 400) instead of provisioning an inert scope.
+  const branchIds =
+    validatedRole === "regional_manager"
+      ? await resolveRegionalManagerBranchIds({
+          cityIds,
+          requestedBranchIds: input.branchIds,
+        })
+      : scopeBranchIds;
 
   const claims: CustomClaimsPayload = {
     role: validatedRole,
