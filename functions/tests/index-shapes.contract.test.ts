@@ -18,7 +18,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
  *   (a) every shape corresponds to a real `.where(...).orderBy(...)` chain in
  *       the file the shape names;
  *   (b) the five alert statuses are all covered, and the script's status list
- *       still matches `ALERT_STATUSES` in the worker.
+ *       still matches `ALERT_STATUSES` in the worker;
+ *   (c) the partner ratings read path stays in the gate. It is the newest
+ *       shape added to the backend and has no client-side fallback when its
+ *       (branchId, createdAt DESC) composite goes missing.
  */
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -235,6 +238,26 @@ describe("index-shape contract (scripts/verify-firestore-indexes.mjs)", () => {
     }
 
     expect(orphaned).toEqual([]);
+  });
+
+  it("covers the order_ratings branch read with a limit(1) probe", () => {
+    const ratings = INDEX_SHAPES.filter(
+      (shape) => shape.id === "order_ratings_branch_id_created_at_desc"
+    );
+    expect(ratings).toHaveLength(1);
+
+    const shape = ratings[0];
+    expect(shape.collection).toBe("order_ratings");
+    expect(
+      shape.filters.some((filter) => filter.field === "branchId" && filter.op === "==")
+    ).toBe(true);
+    expect(shape.orderBy).toEqual({ field: "createdAt", direction: "desc" });
+    expect(shape.source).toBe("src/modules/ratings/ratingsReadService.ts");
+    expect(existsSync(path.join(FUNCTIONS_ROOT, shape.source))).toBe(true);
+
+    // buildQuery applies limit(1) to every shape; pin it so a future refactor
+    // cannot turn this read-only index check into an unbounded scan.
+    expect(readFileSync(SCRIPT_PATH, "utf8")).toMatch(/\.limit\(1\)/);
   });
 
   it("covers every alert status with a descending createdAt scan", () => {
