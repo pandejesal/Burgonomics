@@ -7,6 +7,7 @@ import {
   validateAndNormalizeRole,
   assertCallerCanAssignRole,
 } from "./claimsManager";
+import { resolveRegionalManagerBranchIds } from "./regionalScope";
 
 export const InviteStaffSchema = z
   .object({
@@ -109,6 +110,18 @@ export async function inviteStaffMember(
     throw err;
   }
 
+  // A regional manager's branches are DERIVED from their cities. Validate that
+  // scope BEFORE minting an Auth account: a contradictory request (branches
+  // named for cities that have none) must fail as a request error, not leave an
+  // orphan identity behind with no claims. The setter below re-derives and stays
+  // the single authority on the claim value; this call only fails early.
+  if (role === "regional_manager") {
+    await resolveRegionalManagerBranchIds({
+      cityIds: input.cityIds,
+      requestedBranchIds: input.branchIds,
+    });
+  }
+
   let uid: string;
   let invited: boolean;
   let reusedAccount: ExistingAuthUser | null = null;
@@ -153,10 +166,17 @@ export async function inviteStaffMember(
   const userProfileSnap = await userProfileRef.get();
   const profileExisted = userProfileSnap.exists;
 
-  await setUserCustomClaims(
+  const claimsResult = await setUserCustomClaims(
     { targetUid: uid, role, branchIds: input.branchIds, cityIds: input.cityIds },
     caller ?? null
   );
+
+  // The ceiling scope is whatever the setter RESOLVED (a regional manager's
+  // branches are derived from their cities server-side). Mirroring the raw
+  // request here instead would recreate the very disagreement between the
+  // profile and the `admins/{uid}` registry this invite path is meant to close.
+  const effectiveBranchIds = claimsResult.claims.branchIds;
+  const effectiveCityIds = claimsResult.claims.cityIds;
 
   // `active` is initialised ONLY on first provision; an existing (possibly
   // suspended) profile keeps its stored value.
@@ -167,8 +187,8 @@ export async function inviteStaffMember(
         email: input.email,
         phone: input.phone ?? null,
         role,
-        branchIds: input.branchIds,
-        cityIds: input.cityIds,
+        branchIds: effectiveBranchIds,
+        cityIds: effectiveCityIds,
         ...(profileExisted ? {} : { active: true }),
         invitedBy: (caller as any)?.uid || null,
         invitedAt: FieldValue.serverTimestamp(),
@@ -185,7 +205,7 @@ export async function inviteStaffMember(
     action: "staff_invited",
     targetType: "user",
     targetId: uid,
-    metadata: { email: input.email, role, invited, branchIds: input.branchIds },
+    metadata: { email: input.email, role, invited, branchIds: effectiveBranchIds },
   });
 
   return {

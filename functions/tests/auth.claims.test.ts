@@ -38,6 +38,26 @@ const { mockDb, mockAuth, savedDocs, customClaimsRecord, revokedTokens } = vi.ho
           savedDocs[docPath] = data;
         }),
       }),
+      // The regional scope resolver asks `branches.where("city", "in", …)`.
+      // Filtering the in-memory docs keeps those suites honest: a seeded
+      // branch in the assigned city is what the claim list must contain.
+      where: (field: string, op: string, value: any) => {
+        const values = Array.isArray(value) ? value : [value];
+        return {
+          get: vi.fn(async () => {
+            const prefix = `${colName}/`;
+            const docs = Object.keys(savedDocs)
+              .filter((path) => path.startsWith(prefix))
+              .filter((path) => !path.slice(prefix.length).includes("/"))
+              .filter((path) => {
+                const data = savedDocs[path] || {};
+                return op === "in" ? values.includes(data[field]) : data[field] === values[0];
+              })
+              .map((path) => ({ id: path.slice(prefix.length), data: () => savedDocs[path] }));
+            return { docs, empty: docs.length === 0, size: docs.length };
+          }),
+        };
+      },
     }),
   };
 
@@ -358,6 +378,7 @@ describe("Auth Module — Claims Manager & Privilege Escalation Prevention", () 
     const caller = { role: "brand_owner", isBrandAdmin: true } as const;
 
     it("keeps cityIds through route validation and the assign flow", async () => {
+      savedDocs["branches/branch_surat_01"] = { city: "Surat" };
       const parsed = assignRoleSchema.parse({
         targetUid: "usr_rm_01",
         role: "regional_manager",
@@ -383,6 +404,7 @@ describe("Auth Module — Claims Manager & Privilege Escalation Prevention", () 
     });
 
     it("preserves stored cityIds and branchIds when the edit omits them", async () => {
+      savedDocs["branches/branch_surat_01"] = { city: "Surat" };
       savedDocs["users/usr_rm_02"] = {
         role: "regional_manager",
         branchIds: ["branch_surat_01"],

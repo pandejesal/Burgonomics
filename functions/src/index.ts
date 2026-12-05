@@ -3169,10 +3169,19 @@ app.post(
       const result = await setUserCustomClaims(req.body, req.user as any);
       res.status(200).json(result);
     } catch (err: any) {
-      respondInternalError(res, err, {
+      // A refused regional scope (branches named for cities with no branches)
+      // or an unverifiable branch lookup is a service-authored status, not a
+      // crash: answer the caller's status and keep the literal message so the
+      // brand can fix the request. Everything untyped stays the 500 surface.
+      const status =
+        err.statusCode === 400 || err.statusCode === 403 || err.statusCode === 503
+          ? err.statusCode
+          : 500;
+      respondRouteError(res, err, status, {
         scope: "auth/setClaims",
         message: "Failed to set custom claims",
         code: "SET_CLAIMS_FAILED",
+        opaqueWhenUntyped: true,
       });
     }
   }
