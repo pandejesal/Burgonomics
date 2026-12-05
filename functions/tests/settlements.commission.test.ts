@@ -110,7 +110,7 @@ describe("settlement commission + courier deduction (2026-11-30)", () => {
     });
 
     expect(statement.netPayablePaise).toBe(
-      25_000 - 3_500 - commission.totalPaise
+      25_000 - 3_500 - 590 - commission.totalPaise
     );
     expect(statement.platformFeePaise).toBe(commission.totalPaise);
     expect(statement.platformFeeSource).toBe("commission");
@@ -163,9 +163,10 @@ describe("settlement commission + courier deduction (2026-11-30)", () => {
       monthClosed: true,
       now: NOV.endMs + 1,
     });
-    // The branch keeps the full 415 food+packaging minus commission; the 35
-    // courier subsidy is the brand's cost, not a branch deduction.
-    expect(statement.netPayablePaise).toBe(41_500 - commission.totalPaise);
+    // The branch keeps the full 415 food+packaging minus commission and the
+    // 2.36% gateway fee on the 41,500 processed (979 paise); the 35 courier
+    // subsidy is the brand's cost, not a branch deduction.
+    expect(statement.netPayablePaise).toBe(41_500 - 979 - commission.totalPaise);
     expect(statement.deliverySubsidyPaise).toBe(3_500);
   });
 
@@ -288,8 +289,10 @@ describe("cash courier recovery (2026-12-06)", () => {
     const before = statementOf(onlineOnly);
     const after = statementOf(withCash);
     expect(after.cashCourierFeePaise).toBe(4_500);
-    // Exactly 4,500 lower: the whole of the fronted courier fee, nothing more.
-    expect(before.netPayablePaise - after.netPayablePaise).toBe(4_500);
+    // 4,500 of fronted courier fee plus the cash order's own 1,123 cash
+    // commission: two separate lines, each counted once.
+    expect(after.cashCommissionTotalPaise).toBe(1_123);
+    expect(before.netPayablePaise - after.netPayablePaise).toBe(4_500 + 1_123);
   });
 
   it("adds nothing for a free-delivery cash order", () => {

@@ -6,21 +6,31 @@
  *                             - customer-paid courier fees (the brand keeps them)
  *                             - customer-paid courier fees on completed cash
  *                               deliveries (the brand paid the courier)
- *                             - brand commission: 5% of the pre-GST net food
- *                               + 18% GST on that commission
+ *                             - Razorpay gateway fee on processed online money
+ *                             - brand commission (ONLINE): 5% of the pre-GST net
+ *                               food + 18% GST on that commission
+ *                             - cash commission: the same 5% + 18% GST, on the
+ *                               completed cash sales, as a SEPARATE line
  *
  * Free delivery: the customer pays 0 above Rs.300 and the brand absorbs the
  * courier quote; `deliverySubsidyPaise` reports that brand cost but does not
  * reduce the branch payable.
  *
- * Cash (COD and counter) is money the branch already holds: it is reported and
- * never enters the online payable, and it is not commissioned. The one
- * exception is the courier fee on a COMPLETED cash delivery (owner decision
- * 2026-12-06). The brand holds the Borzo/Shadowfax courier account and pays the
- * courier, while a cash customer pays the delivery fee to the outlet in cash.
- * That fee is recovered from the branch as `cashCourierFeePaise` and deducted
- * from the net payable; without it the brand is silently out of pocket on every
- * cash delivery.
+ * Cash (COD and counter) is money the branch already holds: the food money is
+ * reported and never enters the online payable. Two cash amounts do cross the
+ * statement (owner decision 2026-12-06, provisional pending Aditya Dave):
+ *  - the customer-paid courier fee on a COMPLETED cash delivery, because the
+ *    brand holds the Borzo/Shadowfax courier account and paid the courier while
+ *    the customer paid that fee to the outlet in cash;
+ *  - the 5% + GST commission on completed cash sales, computed on the month's
+ *    exact pre-GST cash food base and settled as its own line. If it exceeds
+ *    what the online side owes, the branch owes the balance — `branchOwes`.
+ * Pending and cancelled cash orders, and branch-UPI walk-ins, are commissioned
+ * nowhere.
+ *
+ * The 2.36% Razorpay gateway fee (2% + 18% GST) is charged to the branch on the
+ * amount the gateway PROCESSED, not on the net after refunds: a refund returns
+ * goods money and the gateway does not return its fee.
  *
  * This module is deliberately pure — no Firestore, no clock, no network — so
  * every rupee of the statement is unit-testable. The service and the scheduler
@@ -31,13 +41,13 @@
  */
 
 import { brandCommissionForTotalNetFood } from "../payments/brandCommission";
-import { GST_RATE } from "../payments/taxRates";
+import { GST_RATE, RAZORPAY_GATEWAY_FEE_RATE } from "../payments/taxRates";
 
 /** The documented default flat fee per branch per active month, in rupees. */
 export const DEFAULT_SETTLEMENT_FEE_RUPEES = 2000;
 
 /** Bump when an assumption that changes amounts is added or altered. */
-export const SETTLEMENT_ASSUMPTIONS_VERSION = "2026-12-06-r1";
+export const SETTLEMENT_ASSUMPTIONS_VERSION = "2026-12-06-r2";
 
 /**
  * M7 (GPT-6.2 Sol, 2026-11-22). The owner confirmed that ONLINE money belongs to
@@ -243,6 +253,24 @@ export interface SettlementOrderSummary {
   brandCommissionGstPaise: number;
   /** commission + GST, the statement line deducted from the branch. */
   brandCommissionTotalPaise: number;
+  /**
+   * Exact pre-GST food base of the COMPLETED cash sales, rounded once at the
+   * month total. Cash commission has its own line; it is never added to
+   * `brandCommission*`, which stays online-only.
+   */
+  cashCommissionBasePaise: number;
+  /** 5% cash commission on that base. */
+  cashCommissionPaise: number;
+  /** 18% GST on the cash commission. */
+  cashCommissionGstPaise: number;
+  /** cashCommissionPaise + cashCommissionGstPaise, deducted as its own line. */
+  cashCommissionTotalPaise: number;
+  /**
+   * Razorpay fee on the processed online money: `onlineCollectedPaise x
+   * RAZORPAY_GATEWAY_FEE_RATE`, charged to the branch. Computed on the GROSS
+   * capture, so a refund does not reverse it.
+   */
+  gatewayFeePaise: number;
   /** Courier quote the brand absorbed on free-delivery orders (informational). */
   deliverySubsidyPaise: number;
   onlineOrders: number;
@@ -562,6 +590,9 @@ export function summarizeSettlementOrders(
   let cashPendingOrders = 0;
   // Exact, like the online courier total: rounded once with the month totals.
   let cashCourierFeeExactPaise = 0;
+  // Exact pre-GST cash food base: rounded once, after the loop, with the
+  // commission on the month total.
+  let cashCommissionBaseExactPaise = 0;
   let branchUpiCollectedPaise = 0;
   let branchUpiOrders = 0;
   let excludedOrders = 0;
@@ -641,6 +672,13 @@ export function summarizeSettlementOrders(
         // The brand paid the courier out of the central courier account; the
         // customer handed the delivery fee to the branch. Recover it here.
         cashCourierFeeExactPaise += courierFeePaiseOf(order);
+        // Owner decision 2026-12-06: completed cash sales carry the same 5% +
+        // 18% GST commission as online orders, on the pre-GST food base. It is
+        // a separate statement line, accumulated exactly and rounded once below.
+        const netFoodPaise = netFoodPaiseOf(order);
+        if (netFoodPaise !== null) {
+          cashCommissionBaseExactPaise += netFoodPaise / (1 + GST_RATE);
+        }
         cashOrders += 1;
       } else {
         cashPendingOrders += 1;
@@ -661,6 +699,14 @@ export function summarizeSettlementOrders(
   const statementCommission = brandCommissionForTotalNetFood(commissionBaseExactPaise);
   const brandCommissionPaise = statementCommission.commissionPaise;
   const brandCommissionGstPaise = statementCommission.gstPaise;
+  // The SAME helper on the cash base: one rounding point, same rate, separate
+  // line. Cash is not pro-rated by refunds — only completed sales are summed,
+  // and a cancelled or fully refunded cash order never reaches this point.
+  const cashStatementCommission = brandCommissionForTotalNetFood(cashCommissionBaseExactPaise);
+  const cashCommissionPaise = cashStatementCommission.commissionPaise;
+  const cashCommissionGstPaise = cashStatementCommission.gstPaise;
+  // Charged on the money the gateway PROCESSED, before refunds. Rounded once.
+  const gatewayFeePaise = Math.round(onlineCollectedPaise * RAZORPAY_GATEWAY_FEE_RATE);
 
   return {
     onlineCollectedPaise,
@@ -671,6 +717,11 @@ export function summarizeSettlementOrders(
     brandCommissionPaise,
     brandCommissionGstPaise,
     brandCommissionTotalPaise: brandCommissionPaise + brandCommissionGstPaise,
+    cashCommissionBasePaise: cashStatementCommission.basePaise,
+    cashCommissionPaise,
+    cashCommissionGstPaise,
+    cashCommissionTotalPaise: cashCommissionPaise + cashCommissionGstPaise,
+    gatewayFeePaise,
     deliverySubsidyPaise,
     onlineOrders,
     cashCollectedPaise,
@@ -742,10 +793,26 @@ export interface SettlementStatement {
    * payable. Absent (0) on statements written before this column existed.
    */
   cashCourierFeePaise: number;
-  /** 5% brand commission on the pre-GST net food after refunds. */
+  /** 5% brand commission on the ONLINE pre-GST net food after refunds. */
   brandCommissionPaise: number;
-  /** 18% GST on the commission. */
+  /** 18% GST on the online commission. */
   brandCommissionGstPaise: number;
+  /**
+   * Exact pre-GST food base of the completed cash sales. Absent (0) on
+   * statements written before the cash-commission columns existed.
+   */
+  cashCommissionBasePaise: number;
+  /** 5% commission on the completed cash sales — a SEPARATE line. */
+  cashCommissionPaise: number;
+  /** 18% GST on the cash commission. */
+  cashCommissionGstPaise: number;
+  /** cashCommissionPaise + cashCommissionGstPaise, deducted from the payable. */
+  cashCommissionTotalPaise: number;
+  /**
+   * Razorpay fee (2.36%) on the processed online money, charged to the branch.
+   * Absent (0) on statements written before this column existed.
+   */
+  gatewayFeePaise: number;
   /** Courier quote the brand absorbed on free-delivery orders. */
   deliverySubsidyPaise: number;
   onlineOrders: number;
@@ -756,6 +823,12 @@ export interface SettlementStatement {
   branchUpiOrders?: number;
   /** Signed change to the month total compared with the previous version. */
   netAdjustmentPaise?: number;
+  /**
+   * LEGACY NAME. The ONLINE commission + its GST only
+   * (`brandCommissionPaise + brandCommissionGstPaise`); it is what the retired
+   * flat "platform fee" line became. The cash commission has its own field
+   * (`cashCommissionTotalPaise`) and is never folded in here.
+   */
   platformFeePaise: number;
   platformFeeSource: SettlementFeeSource;
   platformFeeInvalid: boolean;
@@ -797,10 +870,12 @@ export interface SettlementStatement {
   immutable: true;
 }
 
-/** The one-line commission line, with its GST treatment spelled out. */
+/** The one-line commission line, with every fee and its GST spelled out. */
 export const SETTLEMENT_FEE_NOTE =
-  "Brand commission: 5% of the pre-GST net food value plus 18% GST on the " +
-  "commission; replaces the old flat monthly platform fee. See ASSUMPTIONS.md.";
+  "Commissions: online 5% of the pre-GST net food value plus 18% GST on the " +
+  "commission; completed cash sales carry the same 5% plus 18% GST as a " +
+  "separate line. The 2.36% Razorpay gateway fee (2% + 18% GST) is provisional " +
+  "and charged to the branch. See ASSUMPTIONS.md.";
 
 export function settlementStatementId(branchId: string, monthKey: string, version: number): string {
   if (!branchId) throw new Error("settlementStatementId: branchId is required");
@@ -820,6 +895,12 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
   // and does not receive the customer-paid courier fee. The flat monthly fee is
   // replaced by the commission; the `fee` input is kept for legacy callers but
   // is not applied.
+  //
+  // Owner decision 2026-12-06 (provisional): the ONLINE commission keeps this
+  // legacy `platformFeePaise` name, and two NEW independent deductions exist —
+  // the cash commission on completed cash sales and the Razorpay gateway fee on
+  // processed online money. Each amount is read from the summary, normalised
+  // here, and deducted exactly once.
   const feePaise = Math.max(
     0,
     Math.round(Number(input.summary.brandCommissionTotalPaise) || 0)
@@ -832,11 +913,35 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
     0,
     Math.round(Number(input.summary.cashCourierFeePaise) || 0)
   );
+  const gatewayFeePaise = Math.max(
+    0,
+    Math.round(Number(input.summary.gatewayFeePaise) || 0)
+  );
+  const cashCommissionBasePaise = Math.max(
+    0,
+    Math.round(Number(input.summary.cashCommissionBasePaise) || 0)
+  );
+  const cashCommissionPaise = Math.max(
+    0,
+    Math.round(Number(input.summary.cashCommissionPaise) || 0)
+  );
+  const cashCommissionGstPaise = Math.max(
+    0,
+    Math.round(Number(input.summary.cashCommissionGstPaise) || 0)
+  );
+  // Derived from the two lines, not read from the summary total: a fixture can
+  // then never deduct a total that disagrees with the lines beside it.
+  // `summarizeSettlementOrders` always sets the summary total to this sum.
+  const cashCommissionTotalPaise = cashCommissionPaise + cashCommissionGstPaise;
+  // The cash commission is its own line but crosses the same statement: when it
+  // exceeds the online payable the branch owes the balance (`branchOwes`).
   const netPayablePaise =
     input.summary.onlineNetPaise -
     courierFeePaise -
     cashCourierFeePaise -
-    feePaise;
+    gatewayFeePaise -
+    feePaise -
+    cashCommissionTotalPaise;
   const priorSettledNetPaise = Number(input.priorSettledNetPaise) || 0;
   // M6: outstanding is revised net minus the ledger's settled net. It is a
   // SIGNED delta: a late refund can leave a negative (collect-back) balance.
@@ -871,7 +976,7 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
   }
   if (input.summary.cashPendingOrders > 0) {
     notes.push(
-      `${input.summary.cashPendingOrders} cash order(s) are not yet completed: their courier fees are not recovered in this statement and are picked up when the month is regenerated after completion.`
+      `${input.summary.cashPendingOrders} cash order(s) are not yet completed: their courier fees and commission are not charged in this statement and are picked up when the month is regenerated after completion.`
     );
   }
   if (priorSettledNetPaise !== 0) {
@@ -900,6 +1005,11 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
     cashCourierFeePaise,
     brandCommissionPaise: input.summary.brandCommissionPaise,
     brandCommissionGstPaise: input.summary.brandCommissionGstPaise,
+    cashCommissionBasePaise,
+    cashCommissionPaise,
+    cashCommissionGstPaise,
+    cashCommissionTotalPaise,
+    gatewayFeePaise,
     deliverySubsidyPaise: input.summary.deliverySubsidyPaise,
     onlineOrders: input.summary.onlineOrders,
     cashCollectedPaise: input.summary.cashCollectedPaise,
@@ -951,13 +1061,18 @@ export const SETTLEMENT_CSV_HEADERS = [
   "Online Orders",
   "Courier Fee Retained (INR)",
   "Cash Courier Recovered (INR)",
-  "Brand Commission 5% (INR)",
-  "Commission GST 18% (INR)",
+  "Gateway Fee 2.36% (INR)",
+  "Online Commission 5% (INR)",
+  "Online Commission GST 18% (INR)",
+  "Cash Commission Base (INR)",
+  "Cash Commission 5% (INR)",
+  "Cash Commission GST 18% (INR)",
+  "Cash Commission Total (INR)",
+  "Online Commission + GST (INR)",
   "Delivery Subsidy - brand cost (INR)",
   "Cash Collected - branch holds (INR)",
   "Cash Orders",
   "Walk-in UPI - branch holds (INR)",
-  "Brand Commission + GST (INR)",
   "Net Payable to Branch (INR)",
   "Outstanding After Prior Payments (INR)",
   "Net Adjustment From Previous Version (INR)",
@@ -975,7 +1090,8 @@ function rupees(paise: number): string {
  * A statement amount that a document written before the column existed does not
  * carry. `asStatement` is a cast, so a legacy row reaches its readers with the
  * field missing; it is read as 0, which is what those statements actually
- * deducted.
+ * deducted. Applies to the cash-courier, gateway-fee and cash-commission
+ * columns added after those statements were written.
  */
 export function statementPaiseOf(value: unknown): number {
   return Math.max(0, Math.round(Number(value) || 0));
@@ -1001,13 +1117,18 @@ export function settlementCsvRow(statement: SettlementStatement): string {
     statement.onlineOrders,
     rupees(statement.courierFeePaise),
     rupees(statementPaiseOf(statement.cashCourierFeePaise)),
+    rupees(statementPaiseOf(statement.gatewayFeePaise)),
     rupees(statement.brandCommissionPaise),
     rupees(statement.brandCommissionGstPaise),
+    rupees(statementPaiseOf(statement.cashCommissionBasePaise)),
+    rupees(statementPaiseOf(statement.cashCommissionPaise)),
+    rupees(statementPaiseOf(statement.cashCommissionGstPaise)),
+    rupees(statementPaiseOf(statement.cashCommissionTotalPaise)),
+    rupees(statement.platformFeePaise),
     rupees(statement.deliverySubsidyPaise),
     rupees(statement.cashCollectedPaise),
     statement.cashOrders,
     statement.branchUpiCollectedPaise === undefined ? "" : rupees(statement.branchUpiCollectedPaise),
-    rupees(statement.platformFeePaise),
     rupees(statement.netPayablePaise),
     rupees(statement.outstandingPaise),
     statement.netAdjustmentPaise === undefined ? "" : rupees(statement.netAdjustmentPaise),

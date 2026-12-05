@@ -5,6 +5,9 @@ and all online money is collected centrally by Panchtatva Foods. These are the
 judgements that change money in `pricing.engine.ts` and
 `settlements/settlementMath.ts`; confirm them before a public launch.
 
+Items 10 and 11 were added on 2026-12-06 and are **provisional**, pending
+Aditya Dave's confirmation.
+
 1. **Brand commission** — 5% of the **pre-GST net food value**
    (`netFoodPaise / 1.05`, where `netFood = foodSubtotal - discount -
    loyaltyDiscount`), not the GST-inclusive total and not packaging/delivery.
@@ -18,22 +21,24 @@ judgements that change money in `pricing.engine.ts` and
    basket above Rs.300 still gets free delivery, and the brand absorbs that
    courier cost.
 4. **Branch share** — `total - customer-paid courier fee - commission - GST on
-   commission`. The branch never receives the online customer-paid courier fee
-   and is never charged the free-delivery subsidy. On a completed cash delivery
-   the branch already collected that fee in cash, so it is recovered — item 6.
+   commission - Razorpay gateway fee - cash commission`. The branch never
+   receives the online customer-paid courier fee and is never charged the
+   free-delivery subsidy. On a completed cash delivery the branch already
+   collected that fee in cash, so it is recovered — item 6. The cash commission
+   and the gateway fee are separate lines added 2026-12-06 (items 10 and 11).
 5. **Refunds** — the commission and the customer-paid courier fee are pro-rated
    by the net-collected ratio and are zero on a full refund. Only refunds the
    gateway has processed count; a legacy order without the processed-refund map
    falls back to its cumulative `refundedTotalPaise`, clamped to the capture.
-6. **Cash** — counter cash is money the branch already holds. It is reported in
-   the statement but is not part of the online payable and is not commissioned;
-   the 5% applies to online money received by the brand. One cash amount does
-   enter the statement: the customer-paid courier fee on a COMPLETED cash
-   delivery (`cashCourierFeePaise`). The brand holds the Borzo/Shadowfax courier
-   account and pays the courier, while the customer paid that fee to the outlet
-   in cash, so it is deducted from the net payable. Pending cash orders are
-   noted and recovered when the month is regenerated after completion; cancelled
-   cash orders and branch-UPI walk-ins contribute nothing.
+6. **Cash** — counter cash is money the branch already holds. The food money is
+   reported in the statement but is not part of the online payable. Two cash
+   amounts DO cross the statement: the customer-paid courier fee on a COMPLETED
+   cash delivery (`cashCourierFeePaise`), and — since 2026-12-06 — the 5% + GST
+   commission on completed cash sales (item 11). The brand holds the
+   Borzo/Shadowfax courier account and pays the courier, while the customer paid
+   that fee to the outlet in cash, so it is deducted from the net payable.
+   Pending cash orders are noted and charged when the month is regenerated after
+   completion; cancelled cash orders and branch-UPI walk-ins contribute nothing.
 7. **Flat fee retired** — the flat monthly fee model is retired as of
    2026-11-30; no monthly fee is applied. The 5% + GST commission replaces it.
 8. **Payout rail** — the brand retains the commission, its GST and the
@@ -47,4 +52,20 @@ judgements that change money in `pricing.engine.ts` and
    summed exactly over the month and rounded **once** at the statement total
    (round-of-sum, not sum-of-rounded). The per-order `pricing.split` stays
    rounded for the customer receipt and is never added up into a statement.
-   Statement `assumptionsVersion`: `2026-12-06-r1`.
+   The cash commission follows the same rule on its own exact cash base, and the
+   gateway fee is rounded once on the month's processed online total.
+   Statement `assumptionsVersion`: `2026-12-06-r2`.
+10. **Razorpay gateway fee** — 2% + 18% GST on that 2% = **2.36%** of the amount
+    the gateway PROCESSED, charged to the **branch** (provisional owner decision
+    2026-12-06, pending Aditya Dave's confirmation; it used to be absorbed by
+    the brand). It is computed on the gross online capture, so a refund does not
+    reverse it: the gateway keeps its fee on money it processed. `gatewayFeePaise`
+    on the statement, `RAZORPAY_GATEWAY_FEE_RATE` in `payments/taxRates.ts`.
+11. **Cash commission (provisional, 2026-12-06)** — completed cash sales carry
+    the SAME 5% of the pre-GST food base + 18% GST on that commission as online
+    orders, summed over the month and settled as a SEPARATE statement line
+    (`cashCommissionBasePaise`, `cashCommissionPaise`, `cashCommissionGstPaise`,
+    `cashCommissionTotalPaise`). It is never folded into `platformFeePaise`,
+    which stays the legacy ONLINE commission + GST. If it exceeds the online
+    payable the branch owes the balance (`branchOwes`). Pending and cancelled
+    cash orders, and branch-UPI walk-ins, are not commissioned.

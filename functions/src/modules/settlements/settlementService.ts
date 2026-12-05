@@ -630,12 +630,21 @@ async function writeSettlementAudit(
 function asStatement(data: any): SettlementStatement | null {
   if (!data || typeof data !== "object") return null;
   if (!data.id || !data.branchId || !data.monthKey) return null;
-  // A stored document, not a built statement: rows written before the cash
-  // courier column existed carry no such field, and every reader must see 0
-  // rather than undefined. Those statements deducted nothing, so 0 is true.
+  // A stored document, not a built statement: rows written before a column
+  // existed carry no such field, and every reader must see 0 rather than
+  // undefined (or NaN, once a CSV or a sum touches it). Those statements
+  // deducted nothing for the missing line, so 0 is the true figure — including
+  // for the 2026-12-06 cash-commission and gateway-fee columns. The stored
+  // `netPayablePaise` is NOT recomputed: an immutable statement keeps the net
+  // it was issued with.
   return {
     ...data,
     cashCourierFeePaise: statementPaiseOf(data.cashCourierFeePaise),
+    gatewayFeePaise: statementPaiseOf(data.gatewayFeePaise),
+    cashCommissionBasePaise: statementPaiseOf(data.cashCommissionBasePaise),
+    cashCommissionPaise: statementPaiseOf(data.cashCommissionPaise),
+    cashCommissionGstPaise: statementPaiseOf(data.cashCommissionGstPaise),
+    cashCommissionTotalPaise: statementPaiseOf(data.cashCommissionTotalPaise),
   } as SettlementStatement;
 }
 

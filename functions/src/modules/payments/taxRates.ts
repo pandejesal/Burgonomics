@@ -18,5 +18,16 @@ export const BRAND_COMMISSION_RATE = 0.05;
 /** GST charged on the brand commission. */
 export const COMMISSION_GST_RATE = 0.18;
 
+/**
+ * Razorpay processing fee on ONLINE money, charged to the BRANCH.
+ *
+ * 2% + 18% GST on that 2% = 2.36% of the processed amount. Provisional owner
+ * decision 2026-12-06, pending Aditya Dave's confirmation: the fee used to be
+ * absorbed by the brand, and it now appears as its own statement line. It is
+ * charged on the amount the gateway PROCESSED, so a later refund does not
+ * reverse it.
+ */
+export const RAZORPAY_GATEWAY_FEE_RATE = 0.0236;
+
 /** Free delivery threshold, in paise: Rs.300 gross food (before discounts). */
 export const FREE_DELIVERY_THRESHOLD_PAISE = 30_000;

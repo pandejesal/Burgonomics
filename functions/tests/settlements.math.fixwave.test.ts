@@ -56,6 +56,11 @@ function build(overrides: Record<string, any> = {}) {
       brandCommissionPaise: 17000,
       brandCommissionGstPaise: 3000,
       brandCommissionTotalPaise: 20000,
+      cashCommissionBasePaise: 0,
+      cashCommissionPaise: 0,
+      cashCommissionGstPaise: 0,
+      cashCommissionTotalPaise: 0,
+      gatewayFeePaise: 1180,
       deliverySubsidyPaise: 0,
       onlineOrders: 1,
       cashCollectedPaise: 0,
@@ -175,10 +180,12 @@ describe("M7 — only processed refunds and a known capture are payable", () => 
 describe("M6 — per branch/month payment ledger exposes only the delta", () => {
   it("an unchanged regeneration is fully covered by prior payments", () => {
     const s = build({
-      priorSettledNetPaise: 30000,
+      priorSettledNetPaise: 28820,
     });
-    // 50000 collected - 20000 fee = 30000 net; minus 30000 already paid = 0.
-    expect(s.netPayablePaise).toBe(30000);
+    // 50000 collected - 1180 gateway fee - 20000 commission = 28820 net;
+    // minus 28820 already paid = 0.
+    expect(s.netPayablePaise).toBe(28820);
+    expect(s.gatewayFeePaise).toBe(1180);
     expect(s.outstandingPaise).toBe(0);
     expect(s.paidStatus).toBe("unpaid"); // no carried records in this pure case
   });
@@ -194,6 +201,13 @@ describe("M6 — per branch/month payment ledger exposes only the delta", () => 
         brandCommissionPaise: 17000,
         brandCommissionGstPaise: 3000,
         brandCommissionTotalPaise: 20000,
+        cashCommissionBasePaise: 0,
+        cashCommissionPaise: 0,
+        cashCommissionGstPaise: 0,
+        cashCommissionTotalPaise: 0,
+        // The gateway fee was charged on the 50,000 processed; the refund does
+        // not reverse it.
+        gatewayFeePaise: 1180,
         deliverySubsidyPaise: 0,
         onlineOrders: 1,
         cashCollectedPaise: 0,
@@ -205,10 +219,11 @@ describe("M6 — per branch/month payment ledger exposes only the delta", () => 
         truncated: false,
       captureUnresolved: 0,
       },
-      priorSettledNetPaise: 30000,
+      priorSettledNetPaise: 28820,
     });
-    // revised net 45000 - 20000 commission = 25000; minus 30000 settled = -5000.
-    expect(s.netPayablePaise).toBe(25000);
+    // revised net 45000 - 20000 commission - 1180 gateway = 23820; minus 28820
+    // settled = -5000.
+    expect(s.netPayablePaise).toBe(23820);
     expect(s.outstandingPaise).toBe(-5000);
   });
 
@@ -223,6 +238,11 @@ describe("M6 — per branch/month payment ledger exposes only the delta", () => 
         brandCommissionPaise: 17000,
         brandCommissionGstPaise: 3000,
         brandCommissionTotalPaise: 20000,
+        cashCommissionBasePaise: 0,
+        cashCommissionPaise: 0,
+        cashCommissionGstPaise: 0,
+        cashCommissionTotalPaise: 0,
+        gatewayFeePaise: 1180,
         deliverySubsidyPaise: 0,
         onlineOrders: 1,
         cashCollectedPaise: 0,

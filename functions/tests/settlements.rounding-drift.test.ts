@@ -115,7 +115,9 @@ describe("settlement rounding — one rounding point at the statement total", ()
     expect(statement.brandCommissionPaise).toBe(1_192);
     expect(statement.brandCommissionGstPaise).toBe(215);
     expect(statement.platformFeePaise).toBe(1_407);
-    expect(statement.netPayablePaise).toBe(50_050 - 2_525 - 1_407);
+    // Gateway fee on the 100,100 PROCESSED, rounded once: 2,362.36 → 2,362.
+    expect(statement.gatewayFeePaise).toBe(2_362);
+    expect(statement.netPayablePaise).toBe(50_050 - 2_525 - 1_407 - 2_362);
     // The rule is stamped with the assumption version that documents it
     // (ASSUMPTIONS.md item 9), not as a per-statement note — branch callers
     // never see internal notes, so a note would fork the owner/branch CSV.

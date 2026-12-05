@@ -197,29 +197,33 @@ describe('cycle 11 settlement HTTP handlers', () => {
   const payment = (statementId: string, reference: string, settledNetPaise: number, additionalPayment = false) =>
     post('markPaid', { statementId, reference, paidOn: '2026-11-14', settledNetPaise, additionalPayment });
 
-  it('keeps cash and branch UPI informational with no flat fee', async () => {
+  it('keeps cash food money and branch UPI informational but charges the cash commission', async () => {
     store.docs.set('branches/br', { name: 'Kitchen', active: true, monthlyFee: 2500, settlementFee: 3500, createdAt: OLD - 5000 });
     for (const [id, paymentMethod, grandTotal] of [['cash', 'cod', 100], ['digital', 'upi', 200]] as const) {
       store.docs.set(`orders/${id}`, { branchId: 'br', settlementEffectiveAtMs: OLD, status: { code: 'COMPLETED' }, customerId: 'cust_walkin', paymentMethod, pricing: { grandTotal } });
     }
     const response = await generate();
     expect(response.status).toBe(201);
-    expect(await response.json()).toMatchObject({ platformFeePaise: 0, platformFeeSource: 'commission', onlineCollectedPaise: 0, cashCollectedPaise: 10000, branchUpiCollectedPaise: 20000, netPayablePaise: 0 });
+    // 100.00 of completed cash: 95.24 pre-GST base, 4.76 commission + 0.86 GST
+    // = 5.62. The walk-in UPI order stays informational and the flat fee is gone.
+    expect(await response.json()).toMatchObject({ platformFeePaise: 0, platformFeeSource: 'commission', onlineCollectedPaise: 0, cashCollectedPaise: 10000, branchUpiCollectedPaise: 20000, gatewayFeePaise: 0, cashCommissionTotalPaise: 562, netPayablePaise: -562 });
   });
 
   it('records only the signed amount evidenced and carries the first reference across regeneration', async () => {
-    // A confirmed online capture gives the statement a real payable balance.
+    // A confirmed online capture gives the statement a real payable balance:
+    // 210.00 of food → 11.80 commission + GST, and 4.96 gateway fee on the
+    // 21,000 processed.
     seedOrder({ settlementEffectiveAtMs: OLD, settlementCaptureState: 'confirmed_manual', settlementCaptureUnresolved: false });
     const s1 = await (await generate()).json();
-    expect(s1.netPayablePaise).toBe(19820);
+    expect(s1.netPayablePaise).toBe(19324);
     const first = await payment(s1.id, 'UTR1', 10000, true);
-    expect(await first.json()).toMatchObject({ statement: { paidStatus: 'unpaid', outstandingPaise: 9820, payments: [{ settledNetPaise: 10000 }] } });
+    expect(await first.json()).toMatchObject({ statement: { paidStatus: 'unpaid', outstandingPaise: 9324, payments: [{ settledNetPaise: 10000 }] } });
     expect((await payment(s1.id, 'wrong-sign', -10000, true)).status).toBe(400);
-    expect((await payment(s1.id, 'over', 9821, true)).status).toBe(400);
+    expect((await payment(s1.id, 'over', 9325, true)).status).toBe(400);
     expect((await payment(s1.id, 'UTR2', 5000, true)).status).toBe(200);
     const s2 = await (await generate()).json();
-    expect(s2).toMatchObject({ paidStatus: 'unpaid', outstandingPaise: 4820, paymentReference: 'UTR1' });
-    expect((await payment(s2.id, 'UTR3', 4820, true)).status).toBe(200);
+    expect(s2).toMatchObject({ paidStatus: 'unpaid', outstandingPaise: 4324, paymentReference: 'UTR1' });
+    expect((await payment(s2.id, 'UTR3', 4324, true)).status).toBe(200);
     expect(store.docs.get(statement(M, 2))).toMatchObject({ paidStatus: 'paid', outstandingPaise: 0, paymentReference: 'UTR1' });
     expect(await (await payment(s2.id, 'UTR4', -1)).json()).toMatchObject({ code: 'SETTLEMENT_ALREADY_PAID' });
   });

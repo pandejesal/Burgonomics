@@ -246,14 +246,18 @@ describe("generateSettlementStatement", () => {
     expect(statement!.id).toBe(settlementStatementId(BRANCH, "2026-11", 1));
     expect(statement!.onlineCollectedPaise).toBe(500000);
     expect(statement!.cashCollectedPaise).toBe(120000);
-    // This legacy fixture has no pricing split, so there is no commission line
-    // and the old flat fee is gone: the branch is owed the online net.
+    // This legacy fixture has no pricing split, so there is no ONLINE commission
+    // and the old flat fee is gone. The 5,000.00 online collection loses the
+    // 2.36% gateway fee (11,800), and the completed 1,200.00 cash sale carries
+    // its own 5% + GST (6,743).
     expect(statement!.platformFeePaise).toBe(0);
-    expect(statement!.netPayablePaise).toBe(500000);
+    expect(statement!.gatewayFeePaise).toBe(11800);
+    expect(statement!.cashCommissionTotalPaise).toBe(6743);
+    expect(statement!.netPayablePaise).toBe(481457);
     expect(statement!.monthClosed).toBe(true);
     expect(statement!.version).toBe(1);
     expect(savedDocs[`${SETTLEMENT_STATEMENTS}/${statement!.id}`]).toMatchObject({
-      netPayablePaise: 500000,
+      netPayablePaise: 481457,
       paidStatus: "unpaid",
     });
   });
@@ -306,7 +310,9 @@ describe("generateSettlementStatement", () => {
 
     expect(second.version).toBe(2);
     expect(second.id).not.toBe(first.id);
-    expect(second.netPayablePaise).toBe(750000);
+    // 7,500.00 collected with no pricing break: 2.36% gateway fee only.
+    expect(second.gatewayFeePaise).toBe(17700);
+    expect(second.netPayablePaise).toBe(732300);
     const after = savedDocs[`${SETTLEMENT_STATEMENTS}/${first.id}`];
     // Only the `current` marker moves; every amount stays immutable.
     expect({ ...after, current: v1.current }).toEqual(v1);
@@ -388,19 +394,51 @@ describe("listSettlements", () => {
     });
   });
 
-  it("reads a statement stored before the cash courier column as 0", async () => {
+  it("reads a statement stored before the cash courier, gateway and cash-commission columns as 0", async () => {
     await generateSettlementStatement({
       branchId: BRANCH, monthKey: "2026-11", caller: OWNER, source: "on_demand", now: DEC_1ST,
     });
     const [generated] = await listSettlements({ caller: OWNER, monthKey: "2026-11" });
     expect(generated.cashCourierFeePaise).toBe(0);
 
-    // A row written before the column existed: the stored document has no field,
-    // and `asStatement` is a cast, so the reader must supply 0, never undefined.
-    delete savedDocs[`${SETTLEMENT_STATEMENTS}/${generated.id}`].cashCourierFeePaise;
+    // A row written before the columns existed: the stored document has no
+    // fields, and `asStatement` is a cast, so the reader must supply 0, never
+    // undefined and never NaN. The stored net payable is NOT recomputed — an
+    // immutable statement keeps the net it was issued with.
+    const stored = savedDocs[`${SETTLEMENT_STATEMENTS}/${generated.id}`];
+    const issuedNetPayablePaise = stored.netPayablePaise;
+    for (const field of [
+      "cashCourierFeePaise",
+      "gatewayFeePaise",
+      "cashCommissionBasePaise",
+      "cashCommissionPaise",
+      "cashCommissionGstPaise",
+      "cashCommissionTotalPaise",
+    ]) {
+      delete stored[field];
+    }
     const [legacy] = await listSettlements({ caller: OWNER, monthKey: "2026-11" });
     expect(legacy.cashCourierFeePaise).toBe(0);
-    expect(Number.isFinite(legacy.cashCourierFeePaise)).toBe(true);
+    expect(legacy.gatewayFeePaise).toBe(0);
+    expect(legacy.cashCommissionBasePaise).toBe(0);
+    expect(legacy.cashCommissionPaise).toBe(0);
+    expect(legacy.cashCommissionGstPaise).toBe(0);
+    expect(legacy.cashCommissionTotalPaise).toBe(0);
+    for (const value of [
+      legacy.cashCourierFeePaise,
+      legacy.gatewayFeePaise,
+      legacy.cashCommissionTotalPaise,
+      legacy.netPayablePaise,
+    ]) {
+      expect(Number.isFinite(value)).toBe(true);
+    }
+    expect(legacy.netPayablePaise).toBe(issuedNetPayablePaise);
+    // The CSV path reads through the same cast: the new columns must render
+    // 0.00 rather than NaN or an empty cell.
+    const exported = await exportSettlementsCsv({ caller: OWNER, monthKey: "2026-11" });
+    expect(exported.csv).toContain('"Gateway Fee 2.36% (INR)"');
+    expect(exported.csv).not.toContain("NaN");
+    expect(exported.csv).not.toContain("undefined");
   });
 });
 
@@ -564,9 +602,12 @@ describe("exportSettlementsCsv", () => {
     const ownerCsv = await exportSettlementsCsv({ caller: OWNER, monthKey: "2026-11" });
     expect(ownerCsv.filename).toContain("2026-11");
     expect(ownerCsv.csv.split("\r\n")).toHaveLength(2);
-    expect(ownerCsv.csv).toContain("Brand Commission + GST (INR)");
-    // Legacy fixture without a pricing split: 0 commission, 5,000 net.
+    expect(ownerCsv.csv).toContain("Online Commission + GST (INR)");
+    expect(ownerCsv.csv).toContain("Gateway Fee 2.36% (INR)");
+    // Legacy fixture without a pricing split: 0 online commission, 5,000 net
+    // collected, 118.00 gateway fee.
     expect(ownerCsv.csv).toContain("5000.00");
+    expect(ownerCsv.csv).toContain("118.00");
 
     const branchCsv = await exportSettlementsCsv({ caller: BRANCH_OWNER, monthKey: "2026-11" });
     expect(branchCsv.csv).toBe(ownerCsv.csv);
@@ -630,15 +671,22 @@ describe("SettlementError", () => {
 
 
 describe("cycle 9c cash in statements", () => {
-  it("a collected cash order is counted as cash information without changing net payable", async () => {
+  it("counts a collected cash order as cash information and charges only its commission", async () => {
     seedCash("c9_collected_cash", BRANCH, NOV.startMs + 5000, 1200, "DELIVERED");
     const statement = await generateSettlementStatement({
       branchId: BRANCH, monthKey: "2026-11", caller: OWNER, source: "on_demand", now: DEC_1ST,
     });
     expect(statement!.cashCollectedPaise).toBe(120000);
-    // No online money and no online orders: the commission is zero and the
-    // branch owes nothing. Cash stays informational.
+    // No online money and no online orders, so the online commission is zero.
     expect(statement!.onlineNetPaise).toBe(0);
-    expect(statement!.netPayablePaise).toBe(0);
+    expect(statement!.platformFeePaise).toBe(0);
+    // The cash FOOD money stays with the branch, but the 2026-12-06 decision
+    // puts the same 5% + GST on completed cash sales: 1,200.00 gross is
+    // 1,142.86 pre-GST, so 57.14 commission + 10.29 GST = 67.43, and the branch
+    // owes that balance.
+    expect(statement!.cashCommissionBasePaise).toBe(114286);
+    expect(statement!.cashCommissionTotalPaise).toBe(6743);
+    expect(statement!.netPayablePaise).toBe(-6743);
+    expect(statement!.branchOwes).toBe(true);
   });
 });
