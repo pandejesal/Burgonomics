@@ -140,6 +140,18 @@ export const INDEX_SHAPES = [
     purpose: "DPDP evidence erasure retry queue (oldest attempt first)",
     source: "src/modules/auth/triggers.ts",
   },
+  {
+    id: "order_ratings_branch_id_created_at_desc",
+    collection: "order_ratings",
+    filters: [
+      // Sentinel: no real branch has this id. Planning the query still requires
+      // the (branchId ASC, createdAt DESC) composite used by the partner read.
+      { field: "branchId", op: "==", value: "__verify_indexes_no_such_branch__" },
+    ],
+    orderBy: { field: "createdAt", direction: "desc" },
+    purpose: "partner branch ratings read: newest ratings for one branch, bounded by limit",
+    source: "src/modules/ratings/ratingsReadService.ts",
+  },
 ];
 
 const USAGE = `Firestore composite-index preflight for the Burgonomics Functions backend.
@@ -315,7 +327,7 @@ export async function main(argv = process.argv.slice(2)) {
   const results = [];
   for (const shape of INDEX_SHAPES) {
     // Sequential on purpose: one shape's failure never hides another's result,
-    // and 11 limit(1) reads are not worth a concurrency pool.
+    // and one limit(1) read per shape is not worth a concurrency pool.
     const result = await checkShape(db, shape);
     results.push(result);
     process.stdout.write(`${formatResult(result)}\n`);
