@@ -1468,8 +1468,36 @@ service cloud.firestore {
         // regional — oversight never posts, edits, or deletes.
         regionalOrderRead(resource.data.branchId) && resource.data.branchId != null
       );
+      // Branch-channel create clamp (regional read-only invariant): a branch
+      // channel is a room whose doc id starts with `channel_` OR whose
+      // payload carries a non-null branchId (belt-and-braces: either signal
+      // alone marks the room as a branch channel). Only the brand or a
+      // branch owner/staff who owns that branch may birth one — a
+      // regional_manager (read-only oversight) or any other caller cannot
+      // mint a channel and bootstrap their own uid into participantIds to
+      // gain later participant rights, even if the UI is bypassed. DM
+      // creation (no channel_ prefix, no branchId) is unchanged: any
+      // authenticated caller in participantIds may create it. Support is
+      // deliberately NOT admitted here: no shipped flow has support create
+      // a channel (channels are stamped by getOrCreateBranchChannel with
+      // the support_team marker; support only replies), so a support
+      // channel-create is fail-closed like any other non-owner caller.
+      // Suspended callers fail closed via isBrandOwner()/isBranchOwner()
+      // (both funnel through hasRole -> staffActive()).
       allow create: if isAuthenticated()
-        && request.auth.uid in request.resource.data.participantIds;
+        && request.auth.uid in request.resource.data.participantIds
+        && (
+          (
+            !chatId.matches('channel_.*')
+            && request.resource.data.get('branchId', null) == null
+          )
+          || isBrandOwner()
+          || (
+            isBranchOwner()
+            && request.resource.data.get('branchId', null) != null
+            && ownsBranch(request.resource.data.get('branchId', null))
+          )
+        );
       // Field mask (audit): thread metadata is NOT freely updatable â€”
       // participantIds/participantNames (membership) and identity fields
       // may not be REWRITTEN by a participant. The only legit client update
