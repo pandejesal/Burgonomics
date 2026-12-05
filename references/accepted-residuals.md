@@ -272,25 +272,32 @@ deferred, and the owner / next step. Nothing here is a secret; no tokens.
 - **Verified:** The dead collection-group path stays removed; the union issue
   adds no composite index requirement.
 
-## 21. Role-scope mismatches between the admin UI and Firestore rules (Open 2026-12-05)
+## 21. Role-scope mismatches between the admin UI and Firestore rules (Resolved 2026-12-05)
 
-- **Status:** Open; fixes in flight. A cross-app audit
+- **Status:** Resolved. A cross-app audit
   (`references/audits/2026-12-05-client-vs-rules.md`) compared 77 rule blocks
-  with 167 client Firestore call sites and reported 15 mismatches; five were
-  independently re-verified as real.
-- **Impact:** `support` and `regional_manager` are admitted to the Tickets pages
-  but no rule arm admits either role, so the queue is denied and the detail
-  throws. `regional_manager` is admitted to every `/admin/*` route, yet
-  dashboard/payment `orders` queries omit the `branchId` filter the rules
-  require, so those listeners are denied. Brand-only ledgers (refunds,
-  discrepancies, unmatched) are reachable by URL and fail silently.
-  `branch_monthly_fees` analytics omits the branch filter, so branch owners see
-  a misleading `not_available_for_role`. Support chat cannot read or write
-  because threads carry the literal `support_team`, not the user uid.
-- **Fix plan:** tickets rules gain support-global and regional branch-scoped
-  read arms; dashboard/payments/analytics add branch-scoped
-  `where('branchId','in',…)` for non-global roles; brand-only routes and widgets
-  are gated behind the brand permission; chat rules and client gain a
-  `support_team` arm and stop rewriting `createdAt` on update.
+  with 167 client Firestore call sites and reported 15 mismatches.
+- **Rules:** tickets gained `support` (global) and `regional_manager`
+  (branch-scoped, via the registry `branchIds`) read arms; chats gained
+  `support_team` read/update/message arms, and branch staff gained access to
+  their own branch channel (parent and messages); messages read is scoped to the
+  room. All shipped with emulator suites (13 files / 96 tests) and deployed.
+- **Client:** dashboard, payments and analytics reads are branch-scoped for
+  non-global roles through the registry `branchIds` (not city guesses); empty
+  scope fails closed with an honest state. Brand-only ledgers, settings save,
+  branch create, Petpooja logs/webhooks, and the developer page are gated or
+  read-free for non-brand roles. `/users` is brand-only; customer KPIs render
+  "not available for your role" instead of fabricated zeros; the DEV roster
+  fallback on a denied read is gone. Chat room creation no longer reads a
+  missing (and therefore denied) doc, replies never merge membership fields,
+  and support threads are queried by `participantIds`.
+- **Provisioning:** `setUserCustomClaims` and staff invites now derive a
+  regional manager's `branchIds` from `cityIds` server-side (claims, `users`,
+  and the `admins` registry in lockstep), ignoring forged client branch lists;
+  cities with no branches fail closed. A read-only/`--apply` backfill script
+  reports drift (staging has no regional managers, so no backfill is needed).
+- **Remaining, by design:** `ALLOWED-BUT-UNUSED` grants are left for a later
+  tightening pass; Petpooja sync-log visibility for regional managers and
+  regional chat oversight are product decisions (would need a scoped arm).
 - **Next step / owner:** Backend + partner admin — land the lanes, re-run the
   audit, and keep the audit file as the regression checklist.
