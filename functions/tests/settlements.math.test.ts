@@ -522,4 +522,20 @@ describe("statement CSV", () => {
     expect(row[feeColumn + 1]).toBe('"0.00"');
     expect(settlementCsvRow(legacy)).not.toContain("NaN");
   });
+
+  it("uses the signed branchOwes for 'Branch Owes Brand', not a negative collect-back", () => {
+    // A regenerated statement can have a negative outstanding (the brand was
+    // already paid more than the revised net). That is a collect-back, NOT the
+    // branch owing the brand: `branchOwes` is derived from the net payable.
+    const collectBack = {
+      ...statement,
+      priorSettledNetPaise: 2_000_000,
+      outstandingPaise: statement.netPayablePaise - 2_000_000,
+    };
+    expect(collectBack.outstandingPaise).toBeLessThan(0);
+    expect(collectBack.branchOwes).toBe(false);
+    const column = SETTLEMENT_CSV_HEADERS.indexOf("Branch Owes Brand");
+    expect(column).toBeGreaterThanOrEqual(0);
+    expect(settlementCsvRow(collectBack).split(",")[column]).toBe('"no"');
+  });
 });

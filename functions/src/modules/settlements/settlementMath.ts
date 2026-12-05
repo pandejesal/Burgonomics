@@ -866,7 +866,7 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
   }
   if (input.summary.truncated) {
     notes.push(
-      "Order scan was truncated at its page cap: online totals are a floor, not the full month."
+      "Order scan was truncated at its page cap: order totals are a floor (online and cash), not the full month."
     );
   }
   if (input.summary.cashPendingOrders > 0) {
@@ -1011,7 +1011,7 @@ export function settlementCsvRow(statement: SettlementStatement): string {
     rupees(statement.netPayablePaise),
     rupees(statement.outstandingPaise),
     statement.netAdjustmentPaise === undefined ? "" : rupees(statement.netAdjustmentPaise),
-    statement.outstandingPaise < 0 ? "yes" : "no",
+    statement.branchOwes ? "yes" : "no",
     statement.outstandingPaise !== 0 ? "unpaid" : statement.paidStatus,
     new Date(statement.generatedAtMs).toISOString(),
     statement.notes.join(" "),
