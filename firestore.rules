@@ -1452,6 +1452,8 @@ service cloud.firestore {
     match /chats/{chatId} {
       allow read: if isBrandOwner() || (
         isAuthenticated() && request.auth.uid in resource.data.participantIds
+      ) || (
+        hasRole(['support']) && 'support_team' in resource.data.participantIds
       );
       allow create: if isAuthenticated()
         && request.auth.uid in request.resource.data.participantIds;
@@ -1469,6 +1471,11 @@ service cloud.firestore {
       // still opens).
       allow update: if isBrandOwner() || (
         isAuthenticated() && request.auth.uid in resource.data.participantIds &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'lastMessageText', 'lastMessageSender', 'lastMessageAt', 'updatedAt'
+        ])
+      ) || (
+        hasRole(['support']) && 'support_team' in resource.data.participantIds &&
         request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'lastMessageText', 'lastMessageSender', 'lastMessageAt', 'updatedAt'
         ])
@@ -1524,12 +1531,27 @@ service cloud.firestore {
     match /chats/{pairId}/messages/{messageId} {
       allow read: if isBrandOwner() || (
         isAuthenticated() && request.auth.uid in chatParticipantIds(pairId)
+      ) || (
+        hasRole(['support']) && 'support_team' in chatParticipantIds(pairId)
       );
       allow create: if (
         isBrandOwner() && chatMessageShapeIsOwn()
       ) || (
         isAuthenticated() &&
         request.auth.uid in chatParticipantIds(pairId) &&
+        chatMessageShapeIsOwn() &&
+        request.resource.data.chatId == pairId &&
+        request.resource.data.readBy == [request.auth.uid]
+      ) || (
+        // Support triage reply: the agent's uid is NOT in participantIds
+        // (threads carry the literal 'support_team'), so the participant arm
+        // above cannot admit them. hasRole(['support']) pins the caller to an
+        // active support registry entry, the marker pins the room to a support
+        // channel (DMs without it stay denied), and chatMessageShapeIsOwn()
+        // pins senderId to the caller and senderRole to their registry role
+        // ('support') — a forged senderRole is still an impersonation deny.
+        hasRole(['support']) &&
+        'support_team' in chatParticipantIds(pairId) &&
         chatMessageShapeIsOwn() &&
         request.resource.data.chatId == pairId &&
         request.resource.data.readBy == [request.auth.uid]
