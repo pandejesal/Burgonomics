@@ -102,9 +102,12 @@ All outlets are franchise-owned. All online money is collected centrally by
 Panchtatva Foods. The brand retains 5% of the pre-GST net food value, 18% GST on
 that commission, and the customer-paid courier fee (Borzo / Shadowfax); on a
 completed cash delivery the outlet collected that fee in cash, so the same fee
-is recovered in the statement. The remainder is the net payable to the
-franchise. Counter cash food money stays at the outlet and is not commissioned.
-The flat monthly fee was retired 2026-11-30, and
+is recovered in the statement. Provisionally, pending Aditya Dave's confirmation
+(2026-12-06): completed cash sales also carry a separate 5% + 18% GST commission,
+and the 2.36% Razorpay gateway fee on processed online money is charged to the
+branch. The cash commission is settled through the same statement; if it exceeds
+the online payable the branch owes the balance. Cash food money otherwise stays
+at the outlet. The flat monthly fee was retired 2026-11-30, and
 per-order Razorpay Route transfers are retired: **no money moves automatically**.
 
 Month-end flow:

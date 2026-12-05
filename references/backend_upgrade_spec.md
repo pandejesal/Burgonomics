@@ -114,11 +114,19 @@ those collections the brand retains:
   outlet collected that fee in cash, so it is recovered in the statement
   (`cashCourierFeePaise`); pending cash orders are noted and recovered when the
   month is regenerated after completion.
+- **a separate 5% + 18% GST commission on completed cash sales** (provisional
+  2026-12-06, pending Aditya Dave), summed over the month and settled in the
+  same statement as its own line (`cashCommission*`); if it exceeds the online
+  payable the branch owes the balance;
+- **the 2.36% Razorpay gateway fee** (2% + 18% GST) on processed online money,
+  charged to the branch (provisional, same pending confirmation); a refund does
+  not reverse the gateway's fee (`gatewayFeePaise`).
 
 The remainder is the **net payable to the franchise**. It is paid after
-month-end against the franchise statement, not per order. **Counter cash stays
-at the outlet**; it is informational in the statement, is not part of the online
-payable and is not commissioned. The flat monthly fee was **retired
+month-end against the franchise statement, not per order. **Counter cash food
+money stays at the outlet**; it is not part of the online payable. Completed
+cash sales carry the separate commission above; branch-UPI walk-ins are not
+commissioned. The flat monthly fee was **retired
 2026-11-30**. **Razorpay Route per-order transfers are retired**: there is no
 automatic payout rail. `POST /settlements/markPaid` only records a payment
 reference and date in the `settlement_payments` ledger — no money moves through

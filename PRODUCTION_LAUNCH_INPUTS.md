@@ -318,11 +318,17 @@ I will not bypass that guard.
 13. **Franchise bank details for every outlet** (account holder, account number,
     IFSC) for the manual month-end payout. All online money is collected
     centrally by Panchtatva Foods; the statement shows the net payable after the
-    5% pre-GST food commission, 18% GST on that commission and the customer-paid
-    courier fee. The flat monthly fee and per-order Razorpay Route transfers
+    5% pre-GST food commission, 18% GST on that commission, the customer-paid
+    courier fee, the provisional 2.36% gateway fee, and the separate 5% + GST
+    cash commission. The flat monthly fee and per-order Razorpay Route transfers
     were retired 2026-11-30; `settlement_payments` only records a payout
     reference, it does not move money. Store the details through a secure
     owner-controlled channel, not in chat or app code.
+14. **Confirm the provisional commercial model with Aditya Dave**: whether the
+    ~2.36% Razorpay gateway fee is charged to the franchise or absorbed by
+    Panchtatva Foods, and whether completed cash sales carry the separate
+    5% + 18% GST commission. Both are implemented as branch charges pending his
+    answer; a WhatsApp query was sent on 2026-12-06.
 
 ## Production catalogue — migrated 2026-12-01
 
