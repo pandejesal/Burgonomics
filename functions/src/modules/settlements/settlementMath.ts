@@ -1011,7 +1011,7 @@ export function settlementCsvRow(statement: SettlementStatement): string {
     rupees(statement.netPayablePaise),
     rupees(statement.outstandingPaise),
     statement.netAdjustmentPaise === undefined ? "" : rupees(statement.netAdjustmentPaise),
-    statement.branchOwes ? "yes" : "no",
+    statement.outstandingPaise < 0 ? "yes" : "no",
     statement.outstandingPaise !== 0 ? "unpaid" : statement.paidStatus,
     new Date(statement.generatedAtMs).toISOString(),
     statement.notes.join(" "),

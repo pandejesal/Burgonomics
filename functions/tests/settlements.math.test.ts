@@ -523,19 +523,30 @@ describe("statement CSV", () => {
     expect(settlementCsvRow(legacy)).not.toContain("NaN");
   });
 
-  it("uses the signed branchOwes for 'Branch Owes Brand', not a negative collect-back", () => {
-    // A regenerated statement can have a negative outstanding (the brand was
-    // already paid more than the revised net). That is a collect-back, NOT the
-    // branch owing the brand: `branchOwes` is derived from the net payable.
+  it("marks 'Branch Owes Brand' from the signed outstanding, including an overpayment collect-back", () => {
+    // A regenerated statement can have a negative outstanding even when the
+    // month's net payable is positive: prior payments exceeded the revised net.
+    // That overpayment is still money the branch owes back (markSettlementPaid
+    // requires the collect-back to match this sign). `branchOwes` is only the
+    // narrower "the month's net itself is negative" flag.
     const collectBack = {
       ...statement,
       priorSettledNetPaise: 2_000_000,
       outstandingPaise: statement.netPayablePaise - 2_000_000,
     };
+    expect(collectBack.netPayablePaise).toBeGreaterThanOrEqual(0);
     expect(collectBack.outstandingPaise).toBeLessThan(0);
     expect(collectBack.branchOwes).toBe(false);
     const column = SETTLEMENT_CSV_HEADERS.indexOf("Branch Owes Brand");
     expect(column).toBeGreaterThanOrEqual(0);
-    expect(settlementCsvRow(collectBack).split(",")[column]).toBe('"no"');
+    expect(settlementCsvRow(collectBack).split(",")[column]).toBe('"yes"');
+
+    const negativeMonth = {
+      ...statement,
+      netPayablePaise: -1_000,
+      outstandingPaise: -1_000,
+      branchOwes: true,
+    };
+    expect(settlementCsvRow(negativeMonth).split(",")[column]).toBe('"yes"');
   });
 });
