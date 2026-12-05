@@ -66,6 +66,7 @@ export default defineConfig({
             "tests/rules.ticket-staff-reads.emulator.test.ts",
             "tests/rules.chat-support-team.emulator.test.ts",
             "tests/rules.chat-branch-staff.emulator.test.ts",
+            "tests/rules.chat-regional.emulator.test.ts",
           ]),
     ],
   },
