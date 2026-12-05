@@ -160,6 +160,10 @@ describe("cash commission (owner decision 2026-12-06)", () => {
     // The cash food money itself never enters the payable.
     expect(statement.cashCollectedPaise).toBe(20_000);
     expect(statement.platformFeePaise).toBe(0);
+    // The branch-visible note must name the real cause, not blame online money
+    // on a month that had no online sales at all.
+    expect(statement.notes.join(" ")).toContain("Deductions");
+    expect(statement.notes.join(" ")).not.toContain("Online money did not cover");
   });
 
   it("charges nothing for pending, cancelled and branch-UPI walk-in orders", () => {

@@ -985,7 +985,7 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
     );
   }
   if (netPayablePaise < 0) {
-    notes.push("Online money did not cover the commission and courier fee: the branch owes the brand.");
+    notes.push("Deductions (online/cash commission, courier recovery, gateway fee) exceed the online money collected: the branch owes the brand.");
   }
 
   return {
