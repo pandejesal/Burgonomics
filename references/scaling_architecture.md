@@ -8,7 +8,7 @@
 - New franchise branches are created directly via Firestore writes (`branches/{branchId}`) from the Partner App without rebuilding or redeploying client apps.
 - On creation:
   - Branch Manager assigned role claims (`branchId`).
-  - Branch POS linked to Razorpay Route account ID.
+  - Franchise bank details recorded for the manual month-end payout (Razorpay Route linked accounts were retired 2026-11-30; see `backend_upgrade_spec.md` §3.1).
   - Petpooja credentials configured for automated menu ingestion.
 
 ---

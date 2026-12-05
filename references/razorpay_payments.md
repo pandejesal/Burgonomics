@@ -1,6 +1,14 @@
-# BURGONOMICS — Razorpay Payments & Route Splits (Layer 3 Constraint)
+# BURGONOMICS — Razorpay Payments (Layer 3 Constraint)
 
-> **Reference Specification**: Razorpay server-order creation with authoritative server-side pricing, HMAC payment/webhook signature verification, Razorpay Route transfer splits to franchise branches, refund & transfer reversal handling, and India-compliant payment audit trails.
+> **Reference Specification**: Razorpay server-order creation with authoritative server-side pricing, HMAC payment/webhook signature verification, refund handling, and India-compliant payment audit trails.
+>
+> **Current settlement model (2026-11-30, confirmed 2026-12-06):** all online
+> money is collected centrally by Panchtatva Foods; the brand retains 5% of
+> pre-GST net food plus 18% GST on the commission and the customer-paid courier
+> fee, and pays the remainder to the franchise via month-end statement. Per-order
+> Razorpay Route transfers and the flat monthly fee are retired. The Route-split
+> design constraints below (RZ2/RZ3, §3) are kept as dated historical records and
+> are **superseded** by `backend_upgrade_spec.md` §3.1; refunds remain live.
 
 ---
 
@@ -25,7 +33,7 @@
 - **Client `verifyPayment` is a guarded shim (RZ2)**: it verifies the client-side HMAC (`orderId`, `paymentId`, `signature`) and then acts **only if** the order is not already confirmed/transferred (guard with a shared, event-sourced "already processed" marker on the order + a "already transferred" check inside `attemptRouteTransfer`). This makes the client re-open/re-tap safe after the webhook already ran.
 - **Shared dedup (RZ2)**: introduce a single processed-marker/idempotency guard on the order (e.g. `payment.capturedEventId` and `routeTransferStatus != "transferred"` as a precondition) consumed by BOTH paths, so the Route transfer and KOT push can never run twice for the same captured payment.
 
-## 3. Route Splits & Retry
+## 3. Route Splits & Retry (historical — retired 2026-11-30; no live transfers)
 - `attemptRouteTransfer` transfers `branchTransferPaise` to the branch's linked `razorpayAccountId` with `on_hold: 0` and brand-royalty in notes.
 - Failures are marked `routeTransferStatus: "pending_retry"`; `retryPendingRouteTransfersWorker` retries up to 3x. A successful transfer sets `routeTransferStatus: "transferred"`.
 - **Guard required (RZ2)**: check `routeTransferStatus`/`payment.routeTransfer` before executing so a concurrent webhook + verifyPayment, or a retry worker + capture, cannot transfer twice.

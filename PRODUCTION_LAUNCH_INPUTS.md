@@ -315,6 +315,14 @@ I will not bypass that guard.
     `DISCORD_DEV_WEBHOOK_URL` in the Functions env so a notification-store
     outage pages a developer channel instead of surfacing as visible
     trigger redeliveries on customer confirmations.
+13. **Franchise bank details for every outlet** (account holder, account number,
+    IFSC) for the manual month-end payout. All online money is collected
+    centrally by Panchtatva Foods; the statement shows the net payable after the
+    5% pre-GST food commission, 18% GST on that commission and the customer-paid
+    courier fee. The flat monthly fee and per-order Razorpay Route transfers
+    were retired 2026-11-30; `settlement_payments` only records a payout
+    reference, it does not move money. Store the details through a secure
+    owner-controlled channel, not in chat or app code.
 
 ## Production catalogue — migrated 2026-12-01
 

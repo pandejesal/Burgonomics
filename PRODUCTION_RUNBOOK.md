@@ -96,6 +96,32 @@ gcloud scheduler jobs resume firebase-schedule-monthlyBranchSettlements-asia-sou
   --location asia-south1 --project burgonomics-7faa8
 ```
 
+## 1d. Franchise money flow (owner-confirmed 2026-12-06)
+
+All outlets are franchise-owned. All online money is collected centrally by
+Panchtatva Foods. The brand retains 5% of the pre-GST net food value, 18% GST on
+that commission, and the customer-paid courier fee (Borzo / Shadowfax). The
+remainder is the net payable to the franchise. Counter cash stays at the outlet
+and is informational only. The flat monthly fee was retired 2026-11-30, and
+per-order Razorpay Route transfers are retired: **no money moves automatically**.
+
+Month-end flow:
+
+1. **Generate statements** — `POST /settlements/generate` (or the
+   `monthlyBranchSettlements` scheduler on the 1st, 00:20 Asia/Kolkata), using
+   `POST /settlements/list` and `/settlements/csv` to review them.
+2. **Review unpaid** — work only statements that are complete and not yet paid;
+   incomplete scans and unmatched captures must be resolved first.
+3. **Record payout reference** — call `POST /settlements/markPaid` with the
+   bank transfer reference and date. The `settlement_payments` ledger records
+   the payout; it does not initiate one.
+4. **Franchise paid** — the manual bank transfer to the franchise's bank
+   details is the actual payment; the ledger entry and the statement move no
+   money and there is no payout rail in the app.
+
+The full calculation and supersession notes are in
+`references/backend_upgrade_spec.md` §3.1 and `functions/ASSUMPTIONS.md`.
+
 ## 2. Key inventory — where every credential comes from
 
 ### 2a. Server (`functions/.env` dotenv file — never `firebase functions:config`, never in client bundles)
@@ -272,6 +298,10 @@ All remotes use clean `https://github.com/…` URLs (no tokens on disk —
 - `petpooja_sync_logs` / `petpooja_webhook_logs` are the first place to look.
 
 ## 9. Research findings & remaining gaps (4 parallel lanes, 2026-09-04)
+
+> Historical 2026-09-04 record, kept verbatim. The Route-related bullets below
+> are superseded by the 2026-11-30 settlement decision (§1d above): per-order
+> Route transfers, Route reversals and linked-account payouts are retired.
 
 **Applied from lanes:**
 - Razorpay: `partial_payment:false` on orders (Route requirement), boolean

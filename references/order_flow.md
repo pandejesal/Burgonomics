@@ -1,6 +1,6 @@
 # BURGONOMICS — Order Flow Lifecycle & State Machine (Layer 3 Constraint)
 
-> **Reference Specification**: State machines, 3-way fulfillment lifecycles, Razorpay Route payments, and cancellation flows.
+> **Reference Specification**: State machines, 3-way fulfillment lifecycles, Razorpay prepaid payments with central collection and monthly franchise statements (Route retired 2026-11-30), and cancellation flows.
 
 ---
 
@@ -54,7 +54,7 @@ not customer-facing state codes.
 
 ## 3. 💳 Payment & Settlement Flow
 - **Razorpay Pre-paid**:
-  - `POST /payments/createPaymentOrder` creates the Razorpay order with Route transfers (brand royalty retained; net branch total transferred to the branch Razorpay account); the amount is recomputed server-side.
+  - `POST /payments/createPaymentOrder` creates the Razorpay order; the amount is recomputed server-side and the full payment is collected centrally by Panchtatva Foods. There is no per-order Route transfer: the brand retains 5% of pre-GST net food plus 18% GST on the commission and the customer-paid courier fee, and the remainder is paid to the franchise from the month-end statement (see `backend_upgrade_spec.md` §3.1).
   - The **`payment.captured` webhook is the authoritative confirmation**: it writes the `CONFIRMED` literal (never `accepted`) and pushes KOT once. Client `verifyPayment` is a guarded, idempotent shim for the same path.
 - **Cash / Pay at Counter**:
   - Order confirmed directly with `payment.status: 'pending'`, settled at counter or doorstep.

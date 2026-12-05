@@ -1608,6 +1608,10 @@ mixed/exclusive one keeps exactly the tax rows it emitted — never a double-add
 
 ### 23.5 Internal money records are unaffected
 
+> Historical 2026-11-02 wording retained. The "monthly fee" reference is
+> superseded: the flat monthly fee was retired 2026-11-30 and settlement now
+> uses the 5% + GST commission model (`backend_upgrade_spec.md` §3.1).
+
 Only the POS payload changed. Customer pricing, `grandTotal`, the monthly fee,
 statements and our own money records are untouched; nothing internal consumes
 the POS `total`.

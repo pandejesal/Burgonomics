@@ -4,6 +4,13 @@
 **Canonical Rules:** `firestore.rules` (1,759 lines; mirrors in `../../burgonomics-foundation-core/firestore.rules` and `../../burgonomics-partner/firestore.rules` verified byte-identical)  
 **Client Sources Audited:** `../../burgonomics-foundation-core/src` (`core`) and `../../burgonomics-partner/src` (`partner`), non-test `.ts`/`.tsx` files
 
+> **Settlement note (added 2026-12-06).** Findings below about `branch_monthly_fees`
+> describe the rules/client code as audited (legacy fee ledger), not the current
+> commercial model. The flat monthly fee was retired 2026-11-30; the live model
+> is 5% of pre-GST net food plus 18% GST on the commission with month-end
+> franchise statements (`../backend_upgrade_spec.md` §3.1). Findings are kept
+> verbatim as audit evidence.
+
 ---
 
 ## Coverage Counts

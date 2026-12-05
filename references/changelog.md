@@ -7,6 +7,15 @@
 > `POST /orders/manualDispatch` (`deliveryStatus: "dispatched"`, `dispatchType: "manual_branch_terminal"` — restaurant-driven delivery, never customer pickup), and Porter stays cold unless `PORTER_ENABLED="true"` (which
 > re-arms FULL dispatch — no history-only mode). The historical entries below are annotated where
 > relevant; original wording is preserved as evidence.
+>
+> **Settlement supersession (2026-11-30, confirmed 2026-12-06).** Entries below
+> that describe flat monthly platform fees, Route transfers or split payouts are
+> historical records, not the current model. The retired fee figure quoted in
+> those entries is preserved as evidence; no monthly fee applies now. Current
+> model: all online collections to Panchtatva Foods, 5% of pre-GST net food plus
+> 18% GST on the commission and the customer-paid courier fee retained, the
+> remainder paid to the franchise from the month-end statement. See
+> `backend_upgrade_spec.md` §3.1.
 
 ---
 

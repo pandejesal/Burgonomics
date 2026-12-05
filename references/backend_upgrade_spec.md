@@ -1,6 +1,6 @@
 # BURGONOMICS BACKEND UPGRADE — MASTER SPECIFICATION (Layer 3 Reference)
 
-> **Architecture Target:** Firebase Cloud Functions v2 (Blaze in `asia-south1`), Cloud Firestore, Petpooja POS, Multi-Provider Dispatch (Borzo / Shadowfax live; Porter **retired**, opt-in via `PORTER_ENABLED="true"`; restaurant in-house riders via `/orders/manualDispatch`), Razorpay Route (Marketplace Royalty Split), Support Ticket Escalator, FCM, and Capacitor Native iOS/Android Apps.
+> **Architecture Target:** Firebase Cloud Functions v2 (Blaze in `asia-south1`), Cloud Firestore, Petpooja POS, Multi-Provider Dispatch (Borzo / Shadowfax live; Porter **retired**, opt-in via `PORTER_ENABLED="true"`; restaurant in-house riders via `/orders/manualDispatch`), central Razorpay collections with 5% + GST brand commission in monthly franchise statements (Razorpay Route retired 2026-11-30; see §3.1), Support Ticket Escalator, FCM, and Capacitor Native iOS/Android Apps.
 > **Source of Truth:** Interpretable Context Methodology (ICM) — Authoritative Execution Plan.
 
 ---
@@ -16,7 +16,7 @@ flowchart TD
 
     subgraph FirebaseCloud["Firebase Platform (Blaze Plan - asia-south1 Mumbai)"]
         subgraph Functions["Firebase Cloud Functions v2 (TypeScript in /functions)"]
-            F_RP["payments: createOrder / verifyPayment / autoRefund / razorpayRouteSplit"]
+            F_RP["payments: createOrder / verifyPayment / autoRefund (Route split retired)"]
             F_PP["petpooja: syncMenu / pushOrder / petpoojaWebhook / stockWebhook"]
             F_DISP["dispatch (multi-provider): quote / book / rebook / cancel / borzo & shadowfax webhooks / manualDispatch"]
             F_PR["porter (RETIRED, opt-in): getQuote / bookRider / porterWebhook / rebookRider — cold unless PORTER_ENABLED='true'"]
@@ -44,7 +44,7 @@ flowchart TD
     end
 
     subgraph External["External Service Gateways"]
-        GW_RP["Razorpay PG & Route API (Marketplace Transfers)"]
+        GW_RP["Razorpay PG (central collection to Panchtatva Foods; no Route transfers)"]
         GW_PP["Petpooja POS API (Menu V1 & Push Order V1)"]
         GW_DISP["Borzo & Shadowfax Logistics APIs (Cheapest-Wins Dispatch)"]
         GW_PR["Porter Logistics API (Quote & Dispatch) — RETIRED partner; reachable only when explicitly re-armed"]
@@ -62,7 +62,7 @@ flowchart TD
     PA -->|Dev Diagnostics & Logs Review| DB
 
     %% Backend Flows
-    F_RP <-->|Create Split Order / Verify HMAC / Route Reversal| GW_RP
+    F_RP <-->|Create Order / Verify HMAC / Refunds| GW_RP
     F_PP <-->|Hourly Ingestion / KOT Push / 86ing Webhooks| GW_PP
     F_DISP <-->|Parallel Quotes & Driver Dispatch| GW_DISP
     F_PR <-->|Fare Quotes & Driver Dispatch (opt-in only)| GW_PR
@@ -70,7 +70,7 @@ flowchart TD
     F_FCM -->|Push Triggers & Loud Audio Alerts| GW_FCM
 
     %% Database Writes
-    F_RP -->|Update Payment Status & Split Ledger| COL_ORDERS
+    F_RP -->|Update Payment Status & Commission Records| COL_ORDERS
     F_PP -->|Update KOT / Kitchen Status| COL_ORDERS
     F_DISP -->|Update Dispatch Status & Rider Tracking| COL_ORDERS
     F_PR -->|Update Porter Rider Tracking (retired provider; historical/opt-in orders)| COL_ORDERS
@@ -87,7 +87,7 @@ flowchart TD
 | **Backend Runtime** | **Firebase Cloud Functions v2 (Blaze, `asia-south1`)** | Native Firestore triggers, Cloud Scheduler, zero cross-cloud latency to Indian gateways (Petpooja, Borzo/Shadowfax dispatch, Razorpay). Decommissions Netlify Functions. |
 | **Client Target** | **Mobile Native Only (iOS & Android via Capacitor)** | Pure App Store & Play Store native builds with native `@capacitor/push-notifications`, `@capacitor/geolocation`, and native Razorpay SDK. |
 | **Project Structure** | **Root `/functions` Package** | Unified TypeScript backend codebase serving both Customer and Partner apps against a single Firestore database. |
-| **Franchise Commission** | **5% + GST brand commission (monthly statement)** | Owner decision 2026-11-30: 5% of the pre-GST net food value plus 18% GST on the commission is retained by the brand; the branch is paid the rest through the monthly statement. Razorpay Route per-order transfers are retired in the current code. |
+| **Franchise Commission** | **5% + GST brand commission (monthly statement)** | Owner decision 2026-11-30, confirmed 2026-12-06: all outlets are franchise-owned and all online money is collected centrally by Panchtatva Foods. The brand retains 5% of the pre-GST net food value plus 18% GST on that commission, and keeps the customer-paid courier fee; the remainder is the net payable to the franchise in the month-end statement. Counter cash stays at the outlet and is informational only. The flat monthly fee was retired 2026-11-30; Razorpay Route per-order transfers are retired — payouts are manual, recorded in `settlement_payments`, and require the franchise's bank details. See §3.1. |
 | **Ticketing System** | **Customer Ticket Raiser + 3-Tier Escalator** | Customer raises ticket (auto-assigned to Branch Manager). Branch Manager resolves with full/partial refunds or coupons, or manually escalates to **Brand Owner**, **Support Team**, or **Developer Team**. 60-minute inactivity re-ping alert for branches. |
 | **Dev Diagnostics** | **Error Snapshots + Dev Console** | Dev Team tickets automatically capture failed API payloads, Razorpay IDs, provider dispatch status, and Petpooja response codes with optional Slack/Discord webhook alerts for P0 bugs. |
 | **Petpooja POS** | **Event Push + Instant 86ing Webhook + Auto-Refund** | Pushes orders on payment confirmation with exponential backoff retries (1m, 5m, 30m). Item out-of-stock webhooks instantly disable items. Kitchen item rejection post-checkout triggers auto-refund of differential amount. |
@@ -101,14 +101,26 @@ flowchart TD
 
 ## 3. Deep Component Specifications
 
-### 3.1. Brand commission + branch statement (Route retired)
+### 3.1. Franchise settlement — central collections, commission, monthly statement (Route retired)
 
-Owner decision 2026-11-30: the live model is a **5% brand commission on the
-pre-GST net food value plus 18% GST on the commission**, not a per-order
-Razorpay Route transfer. The brand Razorpay account receives the payment; the
-monthly branch statement deducts the commission and the customer-paid courier
-fee and records the rest as payable. “Mark as paid” records a reference; this app
-has no automatic payout rail.
+All outlets are franchise-owned, and **all online money is collected centrally
+by Panchtatva Foods** (owner decision 2026-11-30, confirmed 2026-12-06). From
+those collections the brand retains:
+
+- **5% of the pre-GST net food value** as brand commission;
+- **18% GST on that commission**;
+- **the customer-paid courier fee** (Borzo / Shadowfax), which is retained by
+  the brand and never paid to the franchise.
+
+The remainder is the **net payable to the franchise**. It is paid after
+month-end against the franchise statement, not per order. **Counter cash stays
+at the outlet**; it is informational in the statement, is not part of the online
+payable and is not commissioned. The flat monthly fee was **retired
+2026-11-30**. **Razorpay Route per-order transfers are retired**: there is no
+automatic payout rail. `POST /settlements/markPaid` only records a payment
+reference and date in the `settlement_payments` ledger — no money moves through
+the app. The franchise's bank details are required for the manual payout; see
+`PRODUCTION_RUNBOOK.md` §1d for the month-end flow.
 
 #### 1. Split calculation
 
@@ -116,7 +128,7 @@ has no automatic payout rail.
 const netFoodPaise = Math.round((foodSubtotal - discount - loyaltyDiscount) * 100);
 const commission = brandCommissionForNetFood(netFoodPaise); // 5% of netFood/1.05 + 18% GST
 const customerCourierPaise = Math.round(customerDeliveryFee * 100); // 0 when free
-const branchTransferPaise =
+const netPayableToFranchisePaise =
   grandTotalPaise - customerCourierPaise - commission.totalPaise;
 ```
 
@@ -352,6 +364,12 @@ MOCK_PETPOOJA_POS=false
 - [x] Implement sandbox mock engine for all external APIs so smoke tests pass without live keys.
 
 ### Stage 2: Authoritative Server Pricing, Razorpay Route & Split Settlement
+
+> Historical stage record: the Route-split checklist item below was real work at
+> the time, but per-order Route transfers were retired 2026-11-30. The live
+> settlement model is §3.1 (central collections, 5% + GST commission, monthly
+> statement payouts). Keep the row as evidence, not as a current requirement.
+
 - [x] Build `pricing.engine.ts` supporting Petpooja MRP, 5% GST, loyalty points, coupons, and the delivery fee (from the multi-provider dispatch quote; historical: Porter's rate card).
 - [x] Implement `createRazorpayOrder` and `verifyRazorpayPayment` with timing-safe HMAC validation.
 - [x] Implement **Razorpay Route** marketplace transfers splitting Brand Royalty % vs Branch net earnings.
@@ -388,4 +406,4 @@ MOCK_PETPOOJA_POS=false
 ### Stage 7: Security Verification & Final Smoke Gate
 - [x] Run `npx tsc --noEmit` across `/functions`, `burgonomics-foundation-core`, and `burgonomics-partner`.
 - [x] Verify Firestore Security Rules against custom claims (`brand_owner`, `branch_manager`, `cashier`).
-- [x] Execute end-to-end sandbox purchase flow: Cart → Realtime provider Quote → Razorpay Route Split Payment → Petpooja KOT Push → Partner Book Rider → Ticket Creation → Escalation to Dev Team (historical run while Porter was the API provider; the dispatch leg today runs through Borzo / Shadowfax / in-house).
+- [x] Execute end-to-end sandbox purchase flow: Cart → Realtime provider Quote → Razorpay Route Split Payment → Petpooja KOT Push → Partner Book Rider → Ticket Creation → Escalation to Dev Team (historical run while Porter was the API provider and per-order Route splits were live; today the dispatch leg runs through Borzo / Shadowfax / in-house and settlement uses the §3.1 monthly statement).

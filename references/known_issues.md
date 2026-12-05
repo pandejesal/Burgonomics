@@ -15,6 +15,13 @@
 > that was real at the time, not an active provider commitment to configure. Porter's code paths
 > (quote, `bookPorterRider`, webhook HMAC, paste lane, reconciliation) remain real but cold:
 > `PORTER_ENABLED="true"` must be explicitly set to re-arm full dispatch (no history-only mode).
+>
+> **Settlement note (2026-11-30, confirmed 2026-12-06).** Rows describing Route
+> transfers / dedup below are historical resolution records, not a current
+> payout model: per-order Route transfers and the flat monthly fee are retired.
+> Current model: central collection by Panchtatva Foods, 5% of pre-GST net food
+> plus 18% GST on the commission and the customer-paid courier fee retained,
+> remainder paid to the franchise through the month-end statement.
 
 | Issue | Resolution | Area |
 |---|---|---|
@@ -71,7 +78,7 @@
 |---|---|---|---|
 | **R1** | Logistics | ~~Live Porter API production credentials flip~~ **Porter is RETIRED (code retirement in root `086b60d`; business sign-off date not recorded here).** Re-arming is a deliberate operator decision: add `PORTER_ENABLED="true"` (this fully re-arms dispatch - new quotes, paid booking, rebooking; there is no history-only mode), then `PORTER_API_KEY` / `PORTER_CUSTOMER_ID` / `PORTER_WEBHOOK_SECRET`, and toggle `MOCK_PORTER_DISPATCH=false`. Do not arm without the business decision. |
 | **R2** | POS Sync | Petpooja live branch credentials configuration (`PETPOOJA_APP_KEY`, `PETPOOJA_APP_SECRET`, `PETPOOJA_ACCESS_TOKEN`) | Set in `functions/.env` and toggle `MOCK_PETPOOJA_POS=false` |
-| **R3** | Payment | Razorpay Route linked account onboarding for new franchise branches | Self-serve via Partner App / Branch settings (`branches/{id}.razorpayAccountId`) |
+| **R3** | Payment | **Superseded 2026-11-30:** Razorpay Route linked-account onboarding for new franchise branches is retired; settlement is a month-end statement paid manually to the franchise. | Owner-supplied franchise bank details are required for the manual payout; `settlement_payments` records the payout reference and moves no money (see `backend_upgrade_spec.md` §3.1). |
 | **R4** | Mobile | Native App Store Connect & Google Play Console app submission | Build `.aab` (Android) and Xcode Archive `.ipa` (iOS) via [RELEASE_AND_INTEGRATION_GUIDE.md](file:///c:/Users/DELL/Desktop/Burgonomics/RELEASE_AND_INTEGRATION_GUIDE.md) |
 | **R5** | Backup | Daily GCP automated Firestore backup exports in `asia-south1` | Cloud Console automated export schedule |
 | **R12** | POS Sync | Ingest extended Petpooja item modifiers (`AddonItem.details[]`, `variation_id`) | Pending Petpooja Account Manager confirmation of custom add-on schema |

@@ -1,8 +1,9 @@
 # Settlement & pricing assumptions (2026-11-30)
 
-Owner decision 2026-11-30. These are the judgements that change money in
-`pricing.engine.ts` and `settlements/settlementMath.ts`; confirm them before a
-public launch.
+Owner decision 2026-11-30, confirmed 2026-12-06. All outlets are franchise-owned
+and all online money is collected centrally by Panchtatva Foods. These are the
+judgements that change money in `pricing.engine.ts` and
+`settlements/settlementMath.ts`; confirm them before a public launch.
 
 1. **Brand commission** — 5% of the **pre-GST net food value**
    (`netFoodPaise / 1.05`, where `netFood = foodSubtotal - discount -
@@ -26,12 +27,15 @@ public launch.
 6. **Cash** — counter cash is money the branch already holds. It is reported in
    the statement but is not part of the online payable and is not commissioned;
    the 5% applies to online money received by the brand.
-7. **Flat fee retired** — the old Rs.2,000 per branch per month fee is not
-   applied. The 5% + GST commission replaces it.
-8. **Payout rail** — the statement is the payout instruction. “Mark as paid”
-   records a reference and moves no money; there is no automatic per-order
-   Razorpay Route transfer. Route activation and linked-account KYC are a
-   separate owner decision.
+7. **Flat fee retired** — the flat monthly fee model is retired as of
+   2026-11-30; no monthly fee is applied. The 5% + GST commission replaces it.
+8. **Payout rail** — the brand retains the commission, its GST and the
+   customer-paid courier fee; the remainder is the net payable to the franchise.
+   The month-end statement is the payout instruction. `settlement_payments`
+   records a payment reference and date when “mark as paid” is used, but moves
+   no money; there is no automatic per-order Razorpay Route transfer and no
+   automatic payout. Route activation and linked-account KYC are retired. The
+   franchise's bank details are needed for the manual payout.
 9. **Rounding** — each order's courier-fee share and pre-GST commission base are
    summed exactly over the month and rounded **once** at the statement total
    (round-of-sum, not sum-of-rounded). The per-order `pricing.split` stays

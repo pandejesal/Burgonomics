@@ -1,6 +1,13 @@
 # BURGONOMICS — Firebase Firestore Security & Trust Boundary (Layer 3 Constraint)
 
 > **Reference Specification**: Firestore security-rules trust boundary for the Burgonomics customer + partner apps — server-only writes for payment/credential/split keys, an authoritative RBAC role source for sensitive writes, server-side coupon validation, and a defined home for FCM device tokens. Focuses on rules-layer integrity gaps (firestore.rules) and how they interact with the server-authoritative payment/refund flows (razorpay_payments.md RZ1–RZ4) and Petpooja per-branch credentials (petpooja_pos.md P1–P5).
+>
+> **Superseded framing (2026-11-30, confirmed 2026-12-06):** `razorpayAccountId`
+> and the Route payout language in F-PAY below are historical. Per-order Route
+> transfers are retired; all online money is collected centrally by Panchtatva
+> Foods and franchises are paid manually from month-end statements. The
+> credential-tamper risk and the renamed rules guards still apply; see
+> `backend_upgrade_spec.md` §3.1.
 
 ---
 
