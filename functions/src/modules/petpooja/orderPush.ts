@@ -11,6 +11,7 @@ import { loadBranchSecrets } from "../branches/branchSecrets";
 import { petpoojaRetryScheduledAtMs } from "./retryBackoff";
 import { FieldValue } from "firebase-admin/firestore";
 import { assertOrderBranchAccess, type StaffCaller } from "../../core/middleware";
+import { COMPLETED_STATUS_CODES } from "../orders/orderStatus";
 
 function getCallbackUrl(): string {
   return (
@@ -1358,18 +1359,28 @@ function statusCodeOf(order: any): string {
     .toUpperCase();
 }
 
-/** Canonical terminal codes (orderStatus.ts:54–60, plus the legacy families). */const TERMINAL_STATUS_CODES = new Set([
-  // CANCELLED: orderStatus.ts:60. CANCELED: the alias read by
-  // payments/routeTransfers.ts (isOrderTerminalForRouteTransfer) and
-  // razorpay.service.ts:388.
-  "CANCELLED",
-  "CANCELED",
-  // DELIVERED: orderStatus.ts:59. COMPLETED: dine-in delivered at
-  // orderStatus.ts:201. PICKED_UP: takeaway delivered at orderStatus.ts:205.
-  "DELIVERED",
-  "COMPLETED",
-  "PICKED_UP",
-]);
+/**
+ * Canonical terminal codes: the ONE completed family (orderStatus.ts), plus the
+ * cancellation spellings this repository also stores.
+ */
+export function deriveTerminalStatusCodes(
+  completedCodes: ReadonlySet<string> = COMPLETED_STATUS_CODES
+): ReadonlySet<string> {
+  return new Set<string>([
+    // CANCELLED: orderStatus.ts cancelled meta. CANCELED: the alias read by
+    // payments/routeTransfers.ts (isOrderTerminalForRouteTransfer) and
+    // razorpay.service.ts:388.
+    "CANCELLED",
+    "CANCELED",
+    // DELIVERED / COMPLETED (dine-in delivered) / PICKED_UP (takeaway
+    // delivered) come from the shared set — never re-list them here.
+    ...completedCodes,
+  ]);
+}
+
+export const TERMINAL_STATUS_CODES: ReadonlySet<string> = Object.freeze(
+  deriveTerminalStatusCodes()
+);
 
 /** Kinds that mean the order is closed (never "in_progress"/"upcoming"). */
 const TERMINAL_STATUS_KINDS = new Set(["cancelled", "completed"]);

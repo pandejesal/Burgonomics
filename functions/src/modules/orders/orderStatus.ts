@@ -66,6 +66,43 @@ const PARTNER_TO_DELIVERY: Record<string, DeliveryStatusMeta> = {
 };
 
 /**
+ * THE canonical "order is fulfilled" family — the only order-level status codes
+ * that mean the customer actually received the food.
+ *
+ * WHY THIS EXISTS: this family used to be hand-copied into every consumer (the
+ * rating allowlist, the customer-cancel terminal set, the capture-confirmation
+ * lanes, the KOT terminal guard, …). Adding a fulfilled code meant editing every
+ * copy, and nothing failed loudly when one was missed — ratings and cancels
+ * simply started refusing valid orders. Consumers now DERIVE from this ONE set
+ * plus their own explicit extras (`new Set([...COMPLETED_STATUS_CODES, …])`).
+ *
+ * These are exactly the terminal-completed codes `bumpStatus` can persist:
+ *   - DELIVERED  — a delivery order completed (the default `delivered` meta);
+ *   - COMPLETED  — a DINE-IN order marked delivered (the `dinein` fork below);
+ *   - PICKED_UP  — a TAKEAWAY order marked delivered (the `takeaway` fork).
+ * Any NEW fulfilled code must be added HERE (and to the fork that produces it)
+ * so ratings, cancels and every capture/KOT lane follow at once.
+ *
+ * Deliberately NOT in this family: CANCELLED / REFUNDED / FAILED are terminal
+ * but nothing was fulfilled, so they must never be rateable and a consumer that
+ * asks "was this completed?" must not read them as such.
+ */
+export const COMPLETED_STATUS_CODE_LIST: readonly string[] = Object.freeze([
+  "DELIVERED",
+  "COMPLETED",
+  "PICKED_UP",
+]);
+
+/**
+ * Set form for membership tests. `ReadonlySet` is the real guard — the type
+ * removes `add`/`delete`. `Object.freeze` only freezes the property descriptors
+ * (a Set's internal slots stay writable), so never widen this to `Set<string>`.
+ */
+export const COMPLETED_STATUS_CODES: ReadonlySet<string> = Object.freeze(
+  new Set<string>(COMPLETED_STATUS_CODE_LIST)
+);
+
+/**
  * Normalizes an `expectedStatus` into the set of Delivery codes that count as
  * THE SAME visible state (G1): the raw value when the caller already speaks
  * canonical Delivery vocabulary (case-insensitively), plus the fulfillment-

@@ -1,4 +1,5 @@
 import { settlementCaptureUnknown, isProviderConfirmedCapture, isManuallyConfirmedCapture } from "../settlements/settlementMath";
+import { COMPLETED_STATUS_CODES } from "../orders/orderStatus";
 import { db } from "../../core/firebase";
 import { FieldValue } from "firebase-admin/firestore";
 import { captureErrorSnapshot } from "../../core/errors";
@@ -82,20 +83,32 @@ export type CaptureFulfillmentOutcome =
   /** Budget spent: automation stopped, money still owed, a human owns it. */
   | { outcome: "refund_exhausted" };
 
-const CONFIRMED_OR_LATER = new Set([
-  "CONFIRMED",
-  "PREPARING",
-  "READY",
-  "READY_FOR_PICKUP",
-  "READY_TO_SERVE",
-  "OUT_FOR_DELIVERY",
-  "IN_TRANSIT",
-  "DELIVERED",
-  "COMPLETED",
-  "PICKED_UP",
-  "CANCELLED",
-  "REFUNDED",
-]);
+/**
+ * Codes at or past CONFIRMED: the order is already committed, so a capture must
+ * not re-decide fulfilment. Derived from the ONE canonical completed family
+ * (orderStatus.ts) plus the explicit in-flight/cancellation extras, so a new
+ * fulfilled code is "confirmed or later" the moment it is declared.
+ */
+export function deriveConfirmedOrLater(
+  completedCodes: ReadonlySet<string> = COMPLETED_STATUS_CODES
+): ReadonlySet<string> {
+  return new Set<string>([
+    "CONFIRMED",
+    "PREPARING",
+    "READY",
+    "READY_FOR_PICKUP",
+    "READY_TO_SERVE",
+    "OUT_FOR_DELIVERY",
+    "IN_TRANSIT",
+    ...completedCodes,
+    "CANCELLED",
+    "REFUNDED",
+  ]);
+}
+
+export const CONFIRMED_OR_LATER: ReadonlySet<string> = Object.freeze(
+  deriveConfirmedOrLater()
+);
 
 /** How long one channel may hold the decision before a takeover is allowed. */
 export const CAPTURE_GATE_LEASE_MS = 5 * 60_000;
@@ -140,6 +153,8 @@ export function orderStatusCode(order: any): string {
  *
  * Deliberately code-based rather than `status.terminal`: DELIVERED / COMPLETED
  * are terminal too, and THEIR coupon was earned — a commit there is correct.
+ * This is the "no sale" family, NOT the completed family: never merge it with
+ * `COMPLETED_STATUS_CODES` (orderStatus.ts).
  */
 export const TERMINAL_ORDER_CODES: ReadonlySet<string> = new Set(["CANCELLED", "REFUNDED"]);
 

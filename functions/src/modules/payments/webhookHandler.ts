@@ -8,11 +8,44 @@ import { captureErrorSnapshot } from "../../core/errors";
 import { markOrderReconciliation, claimCapturedPaymentInTx } from "./reconciliation";
 import { receiptEvidenceStamp } from "./receiptEvidence";
 import { guardCaptureFulfillment, captureGateAllowsConfirm, orderStatusCode, isTerminalOrderStatus, isOrderLifecycleConfirmedOrLater } from "./captureFulfillment";
+import { COMPLETED_STATUS_CODES } from "../orders/orderStatus";
 import { applyRefundToMonthlyFee } from "./monthlyFee";
 import { deliverCaptureRecoveryAlert, queueRefundCorrectionInTx, repairSettlementCaptureInTx } from "./settlementCaptureRecovery";
 import { settlementCaptureStamp, providerCapturedAtMs, isProviderConfirmedCapture, processedRefundMap, withoutProcessedRefund } from "../settlements/settlementMath";
 import { releaseFailedRefund, announceFailedRefund } from "./refundFailureRelease";
 import { dispatchCustomerAccountNotification } from "../tickets/supportNotifications";
+
+/**
+ * Statuses a payment-webhook confirmation must never REGRESS (R06): the order is
+ * already at or past CONFIRMED. Derived from the ONE canonical completed family
+ * (orderStatus.ts) plus this channel's explicit in-flight/ready-fork/cancel
+ * extras, so a new fulfilled code cannot be rolled back to CONFIRMED by a
+ * duplicate `payment.captured`.
+ */
+export function deriveWebhookConfirmedLater(
+  completedCodes: ReadonlySet<string> = COMPLETED_STATUS_CODES
+): ReadonlySet<string> {
+  return new Set<string>([
+    "PREPARING",
+    // Real KDS/bump vocabulary (orderStatus.ts delivered/dinein forks). The
+    // guard used to list "READY", which no bump writes, so a duplicate
+    // payment.captured arriving after a staff bump fell through and regressed
+    // the order to CONFIRMED — losing the ready-for-pickup / ready-to-serve
+    // truth.
+    "READY",
+    "READY_FOR_PICKUP",
+    "READY_TO_SERVE",
+    "OUT_FOR_DELIVERY",
+    "IN_TRANSIT",
+    ...completedCodes,
+    "CANCELLED",
+    "REFUNDED",
+  ]);
+}
+
+const WH_CONFIRMED_LATER: ReadonlySet<string> = Object.freeze(
+  deriveWebhookConfirmedLater()
+);
 
 /**
  * Reads a legacy DOT-LITERAL field path — `"payment.razorpayPaymentId"` as a
@@ -936,23 +969,6 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
         // (payment.captured vs order.paid, or a retried verify) must not
         // regress a later/terminal status nor overwrite payment truth already
         // recorded for a different captured payment.
-        const WH_CONFIRMED_LATER = new Set([
-          "PREPARING",
-          // Real KDS/bump vocabulary (orderStatus.ts:48,84). The guard used to
-          // list "READY", which no bump writes, so a duplicate payment.captured
-          // arriving after a staff bump fell through and regressed the order to
-          // CONFIRMED - losing the ready-for-pickup / ready-to-serve truth.
-          "READY",
-          "READY_FOR_PICKUP",
-          "READY_TO_SERVE",
-          "OUT_FOR_DELIVERY",
-          "IN_TRANSIT",
-          "DELIVERED",
-          "COMPLETED",
-          "PICKED_UP",
-          "CANCELLED",
-          "REFUNDED",
-        ]);
         if (!db || typeof (db as any).runTransaction !== "function") {
           throw new Error("handleRazorpayWebhook requires a transactional datastore");
          }

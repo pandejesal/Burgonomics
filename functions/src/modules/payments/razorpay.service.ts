@@ -21,6 +21,7 @@ import {
   markPaymentVerificationInFlight,
   clearPaymentVerificationInFlight,
 } from "../orders/paymentGate";
+import { COMPLETED_STATUS_CODES } from "../orders/orderStatus";
 import { calculateOrderPricing, assertCatalogLinesSellable, CalculateOrderPricingInput } from "./pricing.engine";
 // Coupon redemption is atomic with the order: reserved in the pricing-stamp
 // transaction below, committed when the payment is confirmed, released on
@@ -418,15 +419,43 @@ async function resolveOrderBranchForPayment(orderData: any): Promise<string> {
  * refund terminal. A closed order is not payable, so `assertPayableOrderDoc`
  * refuses it; an ACTIVE order (PLACED/CONFIRMED/PREPARING/READY/…) keeps the
  * pre-existing checkout behaviour.
+ *
+ * The fulfilled half is the ONE canonical completed family (orderStatus.ts);
+ * only the cancellation/refund spellings are local extras.
  */
-const CLOSED_ORDER_STATUSES = new Set([
-  "CANCELLED",
-  "CANCELED",
-  "REFUNDED",
-  "DELIVERED",
-  "COMPLETED",
-  "PICKED_UP",
-]);
+export function deriveClosedOrderStatuses(
+  completedCodes: ReadonlySet<string> = COMPLETED_STATUS_CODES
+): ReadonlySet<string> {
+  return new Set<string>(["CANCELLED", "CANCELED", "REFUNDED", ...completedCodes]);
+}
+
+const CLOSED_ORDER_STATUSES: ReadonlySet<string> = Object.freeze(
+  deriveClosedOrderStatuses()
+);
+
+/**
+ * Statuses a payment confirmation must treat as "already past CONFIRMED", so a
+ * late capture cannot re-open or re-announce the order. Derived from the ONE
+ * canonical completed family (orderStatus.ts) plus the explicit in-flight and
+ * cancellation extras.
+ */
+export function deriveConfirmedLaterStatuses(
+  completedCodes: ReadonlySet<string> = COMPLETED_STATUS_CODES
+): ReadonlySet<string> {
+  return new Set<string>([
+    "PREPARING",
+    "READY",
+    "OUT_FOR_DELIVERY",
+    "IN_TRANSIT",
+    ...completedCodes,
+    "CANCELLED",
+    "REFUNDED",
+  ]);
+}
+
+const CONFIRMED_LATER_STATUSES: ReadonlySet<string> = Object.freeze(
+  deriveConfirmedLaterStatuses()
+);
 
 /**
  * True when the stored order document is already CLOSED. Accepts the canonical
@@ -2895,17 +2924,6 @@ async function finishVerifiedPayment(args: {
     throw new Error("finishVerifiedPayment requires a transactional datastore");
   }
 
-  const CONFIRMED_LATER_STATUSES = new Set([
-    "PREPARING",
-    "READY",
-    "OUT_FOR_DELIVERY",
-    "IN_TRANSIT",
-    "DELIVERED",
-    "COMPLETED",
-    "PICKED_UP",
-    "CANCELLED",
-    "REFUNDED",
-  ]);
   const txOutcome: any = await (db as any).runTransaction(async (tx: any) => {
     const snap = await tx.get(orderRef);
     if (!snap || !snap.exists) {

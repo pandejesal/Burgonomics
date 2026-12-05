@@ -1,6 +1,7 @@
 import { db } from "../../core/firebase";
 import { captureErrorSnapshot } from "../../core/errors";
 import { hasRecordedPosAcceptance } from "../petpooja/orderPush";
+import { COMPLETED_STATUS_CODES } from "../orders/orderStatus";
 import { autoRefund } from "./razorpay.service";
 import { buildTerminalCaptureParkPayload } from "./reconciliation";
 
@@ -83,18 +84,29 @@ export type LateCaptureRefundOutcome =
 
 /** Where a cancelled order stood when the cancel landed. */
 const PRE_ACCEPTANCE_STATUSES = new Set(["PLACED", "ORDER_PLACED", "PENDING", "CONFIRMED"]);
-const KITCHEN_ACCEPTED_STATUSES = new Set([
-  "ACCEPTED",
-  "PREPARING",
-  "READY",
-  "READY_FOR_PICKUP",
-  "READY_TO_SERVE",
-  "PICKED_UP",
-  "OUT_FOR_DELIVERY",
-  "IN_TRANSIT",
-  "DELIVERED",
-  "COMPLETED",
-]);
+/**
+ * Statuses that prove the kitchen already had the ticket. Derived from the ONE
+ * canonical completed family plus the explicit accepted/in-flight extras, so a
+ * new fulfilled code cannot be auto-refunded as "never accepted".
+ */
+export function deriveKitchenAcceptedStatuses(
+  completedCodes: ReadonlySet<string> = COMPLETED_STATUS_CODES
+): ReadonlySet<string> {
+  return new Set<string>([
+    "ACCEPTED",
+    "PREPARING",
+    "READY",
+    "READY_FOR_PICKUP",
+    "READY_TO_SERVE",
+    "OUT_FOR_DELIVERY",
+    "IN_TRANSIT",
+    ...completedCodes,
+  ]);
+}
+
+export const KITCHEN_ACCEPTED_STATUSES: ReadonlySet<string> = Object.freeze(
+  deriveKitchenAcceptedStatuses()
+);
 
 export type LateCaptureEligibility =
   | { eligible: true; kind: "expiry" | "customer_cancelled_before_acceptance" }
