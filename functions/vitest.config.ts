@@ -64,6 +64,7 @@ export default defineConfig({
             "tests/rules.orders-walkin-server-owned.emulator.test.ts",
             "tests/rules.pos-sync-divergences.emulator.test.ts",
             "tests/rules.ticket-staff-reads.emulator.test.ts",
+            "tests/rules.chat-support-team.emulator.test.ts",
           ]),
     ],
   },

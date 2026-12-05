@@ -1,0 +1,424 @@
+import { beforeAll, describe, expect, it } from "vitest";
+
+/**
+ * Support triage arms for partner branch chat rooms — REAL Firestore emulator,
+ * no mocks.
+ *
+ *   npx firebase emulators:exec --config ../firebase.json --only firestore \
+ *     --project demo-burgonomics-chat-support \
+ *     "npx vitest run tests/rules.chat-support-team.emulator.test.ts"
+ *   (npm run test:firestore-rules:chat)
+ *
+ * The defect this pins: partner threads created by
+ * chatService.getOrCreateBranchChannel store the literal `'support_team'`
+ * (not the agent's uid) in `participantIds`, while `chats/{chatId}` admitted
+ * reads only via `isBrandOwner()` or uid membership and message create/update
+ * required uid membership too. A support user therefore could not read the
+ * room and could not reply — the Partner chat UI intends support to triage
+ * these rooms.
+ *
+ * Contract asserted here:
+ *  - support reads a branch channel carrying 'support_team' and is DENIED a
+ *    direct DM without the marker (no cross-DM grant).
+ *  - support creates a message in a support room with their OWN author shape
+ *    (senderId == uid, senderRole == 'support' per the admins registry) and
+ *    is denied in a DM, with a forged senderRole, with another uid as
+ *    senderId, with a mismatched readBy, and with a wrong chatId.
+ *  - support updates a support room for the lastMessage-only field mask and
+ *    is denied changing participantIds/createdAt or touching a DM.
+ *  - brand/branch-owner/customer behaviour is unchanged (positive controls).
+ *  - a suspended support account still fails closed on all three operations.
+ *  - message READ for support is intentionally UNCHANGED in this lane (still
+ *    uid-membership scoped, so still denied): the last test documents the
+ *    current scope rather than the desired end state — if the triage UI must
+ *    render message history, a 'support_team' read arm is a follow-up.
+ */
+function emulator(): { host: string; port: number } {
+  const raw = (process.env.FIRESTORE_EMULATOR_HOST ?? "127.0.0.1:8085")
+    .trim()
+    .replace(/^https?:\/\//, "")
+    .replace(/\/+$/, "");
+  const idx = raw.lastIndexOf(":");
+  if (idx > 0) return { host: raw.slice(0, idx), port: Number(raw.slice(idx + 1)) };
+  return { host: raw, port: 8085 };
+}
+
+const { host, port } = emulator();
+const PROJECT = process.env.FIRESTORE_RULES_PROJECT ?? "demo-burgonomics-chat-support";
+const ROOT = `http://${host}:${port}/v1/projects/${PROJECT}/databases/(default)/documents`;
+
+const SUPPORT = "uid_chat_support";
+const SUSPENDED_SUPPORT = "uid_chat_support_suspended";
+const BRANCH_OWNER = "uid_chat_branch_owner";
+const BRANCH_STAFF = "uid_chat_branch_staff";
+const BRAND = "uid_chat_brand";
+const CUSTOMER = "uid_chat_customer";
+const OTHER_CUSTOMER = "uid_chat_other_customer";
+
+const SUPPORT_ROOM = "support_room_alpha";
+const DM_ROOM = "dm_owner_customer";
+
+const b64 = (o: unknown) => Buffer.from(JSON.stringify(o)).toString("base64url");
+const tokenFor = (uid: string) =>
+  `${b64({ alg: "none", typ: "JWT" })}.${b64({
+    sub: uid,
+    user_id: uid,
+    auth_time: 0,
+    iat: 0,
+    exp: 9_999_999_999,
+  })}.`;
+
+const TOKENS = {
+  support: tokenFor(SUPPORT),
+  suspendedSupport: tokenFor(SUSPENDED_SUPPORT),
+  branchOwner: tokenFor(BRANCH_OWNER),
+  branchStaff: tokenFor(BRANCH_STAFF),
+  brand: tokenFor(BRAND),
+  customer: tokenFor(CUSTOMER),
+  otherCustomer: tokenFor(OTHER_CUSTOMER),
+};
+
+const str = (v: string) => ({ stringValue: v });
+const bool = (v: boolean) => ({ booleanValue: v });
+const arr = (values: any[]) => ({ arrayValue: { values } });
+const ts = (ms: number) => ({ timestampValue: new Date(ms).toISOString() });
+const NOW = 1_700_000_000_000;
+
+/** A branch channel exactly as getOrCreateBranchChannel stamps it. */
+const supportRoom = () => ({
+  participantIds: arr([str(BRANCH_OWNER), str("support_team")]),
+  participantNames: {
+    mapValue: { fields: { [BRANCH_OWNER]: str("Outlet Owner"), support_team: str("Support") } },
+  },
+  createdAt: ts(NOW),
+  updatedAt: ts(NOW),
+  lastMessageText: str("Hello, my refund is missing"),
+  lastMessageSender: str(CUSTOMER),
+  lastMessageAt: ts(NOW),
+});
+
+/** A direct DM with no 'support_team' marker. */
+const dmRoom = () => ({
+  participantIds: arr([str(BRANCH_OWNER), str(CUSTOMER)]),
+  participantNames: {
+    mapValue: { fields: { [BRANCH_OWNER]: str("Outlet Owner"), [CUSTOMER]: str("Asha") } },
+  },
+  createdAt: ts(NOW),
+  updatedAt: ts(NOW),
+  lastMessageText: str("Is my order ready?"),
+  lastMessageSender: str(CUSTOMER),
+  lastMessageAt: ts(NOW),
+});
+
+const supportMessage = (overrides: Record<string, any> = {}) => ({
+  chatId: str(SUPPORT_ROOM),
+  senderId: str(SUPPORT),
+  senderName: str("Support Agent"),
+  senderRole: str("support"),
+  text: str("Looking into your refund now."),
+  createdAt: ts(NOW + 60_000),
+  readBy: arr([str(SUPPORT)]),
+  ...overrides,
+});
+
+async function seed(path: string, fields: Record<string, any>): Promise<void> {
+  const res = await fetch(`${ROOT}/${path}`, {
+    method: "PATCH",
+    headers: { Authorization: "Bearer owner", "Content-Type": "application/json" },
+    body: JSON.stringify({ fields }),
+  });
+  if (!res.ok) throw new Error(`seed ${path} failed: ${res.status} ${await res.text()}`);
+}
+
+async function supportProfile(uid: string, active: boolean): Promise<void> {
+  await Promise.all([
+    seed(`admins/${uid}`, { role: str("support"), active: bool(true) }),
+    seed(`users/${uid}`, { active: bool(active) }),
+  ]);
+}
+
+async function clientGet(path: string, token: string): Promise<number> {
+  const res = await fetch(`${ROOT}/${path}`, { headers: { Authorization: `Bearer ${token}` } });
+  return res.status;
+}
+
+async function unauthGet(path: string): Promise<number> {
+  const res = await fetch(`${ROOT}/${path}`);
+  return res.status;
+}
+
+async function clientPatch(path: string, fields: Record<string, any>, token: string): Promise<number> {
+  const masks = Object.keys(fields)
+    .map((field) => `updateMask.fieldPaths=${encodeURIComponent(field)}`)
+    .join("&");
+  const res = await fetch(`${ROOT}/${path}?${masks}`, {
+    method: "PATCH",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ fields }),
+  });
+  return res.status;
+}
+
+async function clientCreateMessage(
+  pairId: string,
+  documentId: string,
+  fields: Record<string, any>,
+  token: string
+): Promise<number> {
+  const res = await fetch(`${ROOT}/chats/${pairId}/messages?documentId=${documentId}`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ fields }),
+  });
+  return res.status;
+}
+
+beforeAll(async () => {
+  await Promise.all([
+    seed(`chats/${SUPPORT_ROOM}`, supportRoom()),
+    seed(`chats/${DM_ROOM}`, dmRoom()),
+    supportProfile(SUPPORT, true),
+    // Suspended support: the role is right, the account is not.
+    supportProfile(SUSPENDED_SUPPORT, false),
+    seed(`admins/${BRANCH_OWNER}`, {
+      role: str("branch_owner"),
+      branchId: str("branch_one"),
+      active: bool(true),
+    }),
+    seed(`users/${BRANCH_OWNER}`, { active: bool(true) }),
+    seed(`admins/${BRANCH_STAFF}`, {
+      role: str("branch_staff"),
+      branchId: str("branch_one"),
+      active: bool(true),
+    }),
+    seed(`users/${BRANCH_STAFF}`, { active: bool(true) }),
+    seed(`admins/${BRAND}`, {
+      role: str("brand_owner"),
+      branchId: str("branch_one"),
+      active: bool(true),
+    }),
+    seed(`users/${BRAND}`, { active: bool(true) }),
+    seed(`users/${CUSTOMER}`, { active: bool(true) }),
+    seed(`users/${OTHER_CUSTOMER}`, { active: bool(true) }),
+  ]);
+}, 30_000);
+
+describe("chats thread support_team arms", () => {
+  it("lets support read a support room and denies a direct DM without the marker", async () => {
+    expect(await clientGet(`chats/${SUPPORT_ROOM}`, TOKENS.support)).toBe(200);
+    expect(await clientGet(`chats/${DM_ROOM}`, TOKENS.support)).toBe(403);
+    expect(await unauthGet(`chats/${SUPPORT_ROOM}`)).toBe(403);
+  });
+
+  it("fails closed for a suspended support account on thread read", async () => {
+    expect(await clientGet(`chats/${SUPPORT_ROOM}`, TOKENS.suspendedSupport)).toBe(403);
+  });
+
+  it("keeps brand/branch/customer thread reads unchanged", async () => {
+    // Brand still reads everything.
+    expect(await clientGet(`chats/${SUPPORT_ROOM}`, TOKENS.brand)).toBe(200);
+    expect(await clientGet(`chats/${DM_ROOM}`, TOKENS.brand)).toBe(200);
+    // The branch owner is a uid-member of both rooms.
+    expect(await clientGet(`chats/${SUPPORT_ROOM}`, TOKENS.branchOwner)).toBe(200);
+    expect(await clientGet(`chats/${DM_ROOM}`, TOKENS.branchOwner)).toBe(200);
+    // The customer is a uid-member of the DM only.
+    expect(await clientGet(`chats/${DM_ROOM}`, TOKENS.customer)).toBe(200);
+    expect(await clientGet(`chats/${SUPPORT_ROOM}`, TOKENS.customer)).toBe(403);
+    // A stranger reads neither room.
+    expect(await clientGet(`chats/${DM_ROOM}`, TOKENS.otherCustomer)).toBe(403);
+    expect(await clientGet(`chats/${SUPPORT_ROOM}`, TOKENS.otherCustomer)).toBe(403);
+  });
+
+  it("lets support refresh reply metadata only, never membership or createdAt", async () => {
+    const replyMeta = {
+      lastMessageText: str("On it — checking with the outlet."),
+      lastMessageSender: str(SUPPORT),
+      lastMessageAt: ts(NOW + 120_000),
+      updatedAt: ts(NOW + 120_000),
+    };
+    expect(await clientPatch(`chats/${SUPPORT_ROOM}`, replyMeta, TOKENS.support)).toBe(200);
+    // Membership rewrite trips the mask.
+    expect(
+      await clientPatch(
+        `chats/${SUPPORT_ROOM}`,
+        { participantIds: arr([str(BRANCH_OWNER), str("support_team"), str("uid_intruder")]) },
+        TOKENS.support
+      )
+    ).toBe(403);
+    // Identity rewrite trips the mask.
+    expect(
+      await clientPatch(`chats/${SUPPORT_ROOM}`, { createdAt: ts(NOW + 999) }, TOKENS.support)
+    ).toBe(403);
+    // A DM without the marker stays untouched by support.
+    expect(await clientPatch(`chats/${DM_ROOM}`, replyMeta, TOKENS.support)).toBe(403);
+  });
+
+  it("fails closed for a suspended support account on thread update", async () => {
+    expect(
+      await clientPatch(
+        `chats/${SUPPORT_ROOM}`,
+        { lastMessageText: str("suspended write") },
+        TOKENS.suspendedSupport
+      )
+    ).toBe(403);
+  });
+
+  it("keeps the participant thread-update arm unchanged", async () => {
+    // The branch owner (a uid-member) still refreshes reply metadata …
+    expect(
+      await clientPatch(
+        `chats/${SUPPORT_ROOM}`,
+        { lastMessageText: str("Owner follow-up"), updatedAt: ts(NOW + 180_000) },
+        TOKENS.branchOwner
+      )
+    ).toBe(200);
+    // … but still cannot rewrite membership either.
+    expect(
+      await clientPatch(
+        `chats/${SUPPORT_ROOM}`,
+        { participantIds: arr([str(BRANCH_OWNER)]) },
+        TOKENS.branchOwner
+      )
+    ).toBe(403);
+  });
+});
+
+describe("chats messages support_team arms", () => {
+  it("lets support reply in a support room with their own author shape", async () => {
+    expect(await clientCreateMessage(SUPPORT_ROOM, "msg_support_1", supportMessage(), TOKENS.support)).toBe(
+      200
+    );
+    // Positive control: the row is really there for a permitted reader.
+    expect(await clientGet(`chats/${SUPPORT_ROOM}/messages/msg_support_1`, TOKENS.brand)).toBe(200);
+  });
+
+  it("denies support a message in a DM without the marker", async () => {
+    expect(
+      await clientCreateMessage(
+        DM_ROOM,
+        "msg_support_dm",
+        supportMessage({ chatId: str(DM_ROOM) }),
+        TOKENS.support
+      )
+    ).toBe(403);
+  });
+
+  it("denies forged author shapes even inside a support room", async () => {
+    // Claiming a brand role is impersonation: the registry says 'support'.
+    expect(
+      await clientCreateMessage(
+        SUPPORT_ROOM,
+        "msg_forged_role",
+        supportMessage({ senderRole: str("brand_owner") }),
+        TOKENS.support
+      )
+    ).toBe(403);
+    // Posting as somebody else's uid is denied by the shape pin.
+    expect(
+      await clientCreateMessage(
+        SUPPORT_ROOM,
+        "msg_forged_sender",
+        supportMessage({ senderId: str(BRANCH_OWNER), readBy: arr([str(BRANCH_OWNER)]) }),
+        TOKENS.support
+      )
+    ).toBe(403);
+    // readBy may only contain the caller.
+    expect(
+      await clientCreateMessage(
+        SUPPORT_ROOM,
+        "msg_forged_readby",
+        supportMessage({ readBy: arr([str(SUPPORT), str(BRANCH_OWNER)]) }),
+        TOKENS.support
+      )
+    ).toBe(403);
+    // chatId must match the room being written.
+    expect(
+      await clientCreateMessage(
+        SUPPORT_ROOM,
+        "msg_wrong_chatid",
+        supportMessage({ chatId: str(DM_ROOM) }),
+        TOKENS.support
+      )
+    ).toBe(403);
+  });
+
+  it("fails closed for a suspended support account on message create", async () => {
+    expect(
+      await clientCreateMessage(
+        SUPPORT_ROOM,
+        "msg_suspended",
+        supportMessage({ senderId: str(SUSPENDED_SUPPORT), readBy: arr([str(SUSPENDED_SUPPORT)]) }),
+        TOKENS.suspendedSupport
+      )
+    ).toBe(403);
+  });
+
+  it("keeps the participant message-create arm unchanged", async () => {
+    // The customer still replies inside their own DM …
+    expect(
+      await clientCreateMessage(
+        DM_ROOM,
+        "msg_customer_1",
+        {
+          chatId: str(DM_ROOM),
+          senderId: str(CUSTOMER),
+          senderName: str("Asha"),
+          senderRole: str("customer"),
+          text: str("Thanks!"),
+          createdAt: ts(NOW + 60_000),
+          readBy: arr([str(CUSTOMER)]),
+        },
+        TOKENS.customer
+      )
+    ).toBe(200);
+    // … but cannot post into a room they are not a member of …
+    expect(
+      await clientCreateMessage(
+        SUPPORT_ROOM,
+        "msg_customer_intrusion",
+        {
+          chatId: str(SUPPORT_ROOM),
+          senderId: str(CUSTOMER),
+          senderName: str("Asha"),
+          senderRole: str("customer"),
+          text: str("Let me in"),
+          createdAt: ts(NOW + 60_000),
+          readBy: arr([str(CUSTOMER)]),
+        },
+        TOKENS.customer
+      )
+    ).toBe(403);
+    // … and still cannot forge the support author shape.
+    expect(
+      await clientCreateMessage(
+        DM_ROOM,
+        "msg_customer_forge",
+        {
+          chatId: str(DM_ROOM),
+          senderId: str(CUSTOMER),
+          senderName: str("Asha"),
+          senderRole: str("support"),
+          text: str("We are Support"),
+          createdAt: ts(NOW + 60_000),
+          readBy: arr([str(CUSTOMER)]),
+        },
+        TOKENS.customer
+      )
+    ).toBe(403);
+  });
+
+  it("documents the unchanged message-read scope for support (follow-up, not this lane)", async () => {
+    // Message READ is untouched by this lane: it still requires uid
+    // membership, so a support agent (present only via the 'support_team'
+    // marker) still cannot list messages even though thread read + reply now
+    // pass. Asserted here so the scope gap is visible, not silent — if the
+    // triage UI must render history, a 'support_team' read arm is the
+    // follow-up; that change must come with its own suite update.
+    expect(await clientGet(`chats/${SUPPORT_ROOM}/messages/msg_support_1`, TOKENS.support)).toBe(403);
+    // Participants and brand read history exactly as before.
+    expect(await clientGet(`chats/${SUPPORT_ROOM}/messages/msg_support_1`, TOKENS.branchOwner)).toBe(
+      200
+    );
+    expect(await clientGet(`chats/${SUPPORT_ROOM}/messages/msg_support_1`, TOKENS.brand)).toBe(200);
+  });
+});
