@@ -110,7 +110,10 @@ those collections the brand retains:
 - **5% of the pre-GST net food value** as brand commission;
 - **18% GST on that commission**;
 - **the customer-paid courier fee** (Borzo / Shadowfax), which is retained by
-  the brand and never paid to the franchise.
+  the brand and never paid to the franchise. On a completed cash delivery the
+  outlet collected that fee in cash, so it is recovered in the statement
+  (`cashCourierFeePaise`); pending cash orders are noted and recovered when the
+  month is regenerated after completion.
 
 The remainder is the **net payable to the franchise**. It is paid after
 month-end against the franchise statement, not per order. **Counter cash stays

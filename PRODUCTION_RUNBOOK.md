@@ -100,9 +100,11 @@ gcloud scheduler jobs resume firebase-schedule-monthlyBranchSettlements-asia-sou
 
 All outlets are franchise-owned. All online money is collected centrally by
 Panchtatva Foods. The brand retains 5% of the pre-GST net food value, 18% GST on
-that commission, and the customer-paid courier fee (Borzo / Shadowfax). The
-remainder is the net payable to the franchise. Counter cash stays at the outlet
-and is informational only. The flat monthly fee was retired 2026-11-30, and
+that commission, and the customer-paid courier fee (Borzo / Shadowfax); on a
+completed cash delivery the outlet collected that fee in cash, so the same fee
+is recovered in the statement. The remainder is the net payable to the
+franchise. Counter cash food money stays at the outlet and is not commissioned.
+The flat monthly fee was retired 2026-11-30, and
 per-order Razorpay Route transfers are retired: **no money moves automatically**.
 
 Month-end flow:
