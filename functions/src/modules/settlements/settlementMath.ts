@@ -4,13 +4,23 @@
  *   net payable to the branch = online collected centrally
  *                             - online refunds
  *                             - customer-paid courier fees (the brand keeps them)
+ *                             - customer-paid courier fees on completed cash
+ *                               deliveries (the brand paid the courier)
  *                             - brand commission: 5% of the pre-GST net food
  *                               + 18% GST on that commission
  *
  * Free delivery: the customer pays 0 above Rs.300 and the brand absorbs the
  * courier quote; `deliverySubsidyPaise` reports that brand cost but does not
- * reduce the branch payable. Cash (COD and counter) is money the branch already
- * holds. It is reported for information and never enters the net payable.
+ * reduce the branch payable.
+ *
+ * Cash (COD and counter) is money the branch already holds: it is reported and
+ * never enters the online payable, and it is not commissioned. The one
+ * exception is the courier fee on a COMPLETED cash delivery (owner decision
+ * 2026-12-06). The brand holds the Borzo/Shadowfax courier account and pays the
+ * courier, while a cash customer pays the delivery fee to the outlet in cash.
+ * That fee is recovered from the branch as `cashCourierFeePaise` and deducted
+ * from the net payable; without it the brand is silently out of pocket on every
+ * cash delivery.
  *
  * This module is deliberately pure — no Firestore, no clock, no network — so
  * every rupee of the statement is unit-testable. The service and the scheduler
@@ -27,7 +37,7 @@ import { GST_RATE } from "../payments/taxRates";
 export const DEFAULT_SETTLEMENT_FEE_RUPEES = 2000;
 
 /** Bump when an assumption that changes amounts is added or altered. */
-export const SETTLEMENT_ASSUMPTIONS_VERSION = "2026-12-01-r1";
+export const SETTLEMENT_ASSUMPTIONS_VERSION = "2026-12-06-r1";
 
 /**
  * M7 (GPT-6.2 Sol, 2026-11-22). The owner confirmed that ONLINE money belongs to
@@ -219,6 +229,14 @@ export interface SettlementOrderSummary {
   onlineNetPaise: number;
   /** Customer-paid delivery fees retained by the brand. */
   courierFeeCollectedPaise: number;
+  /**
+   * Customer-paid courier fees on COMPLETED cash orders, in paise. The brand
+   * pays the courier for every delivery (it holds the courier account) but a
+   * cash customer pays the fee to the branch, so this is recovered from the
+   * branch in the statement. Pending and cancelled cash orders contribute
+   * nothing here.
+   */
+  cashCourierFeePaise: number;
   /** 5% brand commission on the pre-GST net food after refunds. */
   brandCommissionPaise: number;
   /** 18% GST on the commission. */
@@ -522,7 +540,9 @@ function cashTotalPaiseOf(order: any): number {
  * come off it. Unpaid online orders are not sales.
  *
  * Cash: only COMPLETED orders count as cash in hand (a counter order still
- * being cooked is a receivable). Cancelled orders count nowhere.
+ * being cooked is a receivable). Cancelled orders count nowhere. On a completed
+ * cash delivery the customer-paid courier fee is also accumulated, because the
+ * brand paid the courier out of its own account while the branch kept the fee.
  */
 export function summarizeSettlementOrders(
   orders: readonly any[],
@@ -540,6 +560,8 @@ export function summarizeSettlementOrders(
   let cashCollectedPaise = 0;
   let cashOrders = 0;
   let cashPendingOrders = 0;
+  // Exact, like the online courier total: rounded once with the month totals.
+  let cashCourierFeeExactPaise = 0;
   let branchUpiCollectedPaise = 0;
   let branchUpiOrders = 0;
   let excludedOrders = 0;
@@ -616,6 +638,9 @@ export function summarizeSettlementOrders(
       }
       if (isCashCompleted(order)) {
         cashCollectedPaise += cashTotalPaiseOf(order);
+        // The brand paid the courier out of the central courier account; the
+        // customer handed the delivery fee to the branch. Recover it here.
+        cashCourierFeeExactPaise += courierFeePaiseOf(order);
         cashOrders += 1;
       } else {
         cashPendingOrders += 1;
@@ -632,6 +657,7 @@ export function summarizeSettlementOrders(
   // Receipts keep their own per-order rounded `pricing.split`; this is a
   // different quantity and must not be re-derived from that split.
   const courierFeeCollectedPaise = Math.round(courierFeeExactPaise);
+  const cashCourierFeePaise = Math.round(cashCourierFeeExactPaise);
   const statementCommission = brandCommissionForTotalNetFood(commissionBaseExactPaise);
   const brandCommissionPaise = statementCommission.commissionPaise;
   const brandCommissionGstPaise = statementCommission.gstPaise;
@@ -641,6 +667,7 @@ export function summarizeSettlementOrders(
     onlineRefundedPaise,
     onlineNetPaise,
     courierFeeCollectedPaise,
+    cashCourierFeePaise,
     brandCommissionPaise,
     brandCommissionGstPaise,
     brandCommissionTotalPaise: brandCommissionPaise + brandCommissionGstPaise,
@@ -709,6 +736,12 @@ export interface SettlementStatement {
   onlineNetPaise: number;
   /** Customer-paid delivery fees retained by the brand. */
   courierFeePaise: number;
+  /**
+   * Customer-paid courier fees on completed cash deliveries. The brand paid the
+   * courier; the branch collected the fee, so it is deducted from the net
+   * payable. Absent (0) on statements written before this column existed.
+   */
+  cashCourierFeePaise: number;
   /** 5% brand commission on the pre-GST net food after refunds. */
   brandCommissionPaise: number;
   /** 18% GST on the commission. */
@@ -795,9 +828,14 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
     0,
     Math.round(Number(input.summary.courierFeeCollectedPaise) || 0)
   );
+  const cashCourierFeePaise = Math.max(
+    0,
+    Math.round(Number(input.summary.cashCourierFeePaise) || 0)
+  );
   const netPayablePaise =
     input.summary.onlineNetPaise -
     courierFeePaise -
+    cashCourierFeePaise -
     feePaise;
   const priorSettledNetPaise = Number(input.priorSettledNetPaise) || 0;
   // M6: outstanding is revised net minus the ledger's settled net. It is a
@@ -831,6 +869,11 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
       "Order scan was truncated at its page cap: online totals are a floor, not the full month."
     );
   }
+  if (input.summary.cashPendingOrders > 0) {
+    notes.push(
+      `${input.summary.cashPendingOrders} cash order(s) are not yet completed: their courier fees are not recovered in this statement and are picked up when the month is regenerated after completion.`
+    );
+  }
   if (priorSettledNetPaise !== 0) {
     notes.push(
       `${rupees(Math.abs(priorSettledNetPaise))} was already settled for this branch/month; only the delta is outstanding.`
@@ -854,6 +897,7 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
     onlineRefundedPaise: input.summary.onlineRefundedPaise,
     onlineNetPaise: input.summary.onlineNetPaise,
     courierFeePaise: input.summary.courierFeeCollectedPaise,
+    cashCourierFeePaise,
     brandCommissionPaise: input.summary.brandCommissionPaise,
     brandCommissionGstPaise: input.summary.brandCommissionGstPaise,
     deliverySubsidyPaise: input.summary.deliverySubsidyPaise,
@@ -906,6 +950,7 @@ export const SETTLEMENT_CSV_HEADERS = [
   "Online Net (INR)",
   "Online Orders",
   "Courier Fee Retained (INR)",
+  "Cash Courier Recovered (INR)",
   "Brand Commission 5% (INR)",
   "Commission GST 18% (INR)",
   "Delivery Subsidy - brand cost (INR)",
@@ -924,6 +969,16 @@ export const SETTLEMENT_CSV_HEADERS = [
 
 function rupees(paise: number): string {
   return (Math.round(Number(paise) || 0) / 100).toFixed(2);
+}
+
+/**
+ * A statement amount that a document written before the column existed does not
+ * carry. `asStatement` is a cast, so a legacy row reaches its readers with the
+ * field missing; it is read as 0, which is what those statements actually
+ * deducted.
+ */
+export function statementPaiseOf(value: unknown): number {
+  return Math.max(0, Math.round(Number(value) || 0));
 }
 
 function csvCell(value: unknown): string {
@@ -945,6 +1000,7 @@ export function settlementCsvRow(statement: SettlementStatement): string {
     rupees(statement.onlineNetPaise),
     statement.onlineOrders,
     rupees(statement.courierFeePaise),
+    rupees(statementPaiseOf(statement.cashCourierFeePaise)),
     rupees(statement.brandCommissionPaise),
     rupees(statement.brandCommissionGstPaise),
     rupees(statement.deliverySubsidyPaise),

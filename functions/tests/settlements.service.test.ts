@@ -387,6 +387,21 @@ describe("listSettlements", () => {
       code: "SETTLEMENT_FORBIDDEN",
     });
   });
+
+  it("reads a statement stored before the cash courier column as 0", async () => {
+    await generateSettlementStatement({
+      branchId: BRANCH, monthKey: "2026-11", caller: OWNER, source: "on_demand", now: DEC_1ST,
+    });
+    const [generated] = await listSettlements({ caller: OWNER, monthKey: "2026-11" });
+    expect(generated.cashCourierFeePaise).toBe(0);
+
+    // A row written before the column existed: the stored document has no field,
+    // and `asStatement` is a cast, so the reader must supply 0, never undefined.
+    delete savedDocs[`${SETTLEMENT_STATEMENTS}/${generated.id}`].cashCourierFeePaise;
+    const [legacy] = await listSettlements({ caller: OWNER, monthKey: "2026-11" });
+    expect(legacy.cashCourierFeePaise).toBe(0);
+    expect(Number.isFinite(legacy.cashCourierFeePaise)).toBe(true);
+  });
 });
 
 describe("markSettlementPaid", () => {

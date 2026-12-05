@@ -9,6 +9,7 @@ import {
   buildSettlementStatement,
   settlementMonthBounds,
   summarizeSettlementOrders,
+  type SettlementOrderSummary,
 } from "../src/modules/settlements/settlementMath";
 
 /**
@@ -61,6 +62,25 @@ function order(overrides: Record<string, any> = {}) {
     },
     ...overrides,
   };
+}
+
+/** The statement a summary produces, so two months can be compared on net payable. */
+function statementOf(summary: SettlementOrderSummary) {
+  return buildSettlementStatement({
+    branchId: "br_a",
+    branchName: "A",
+    monthKey: "2026-11",
+    month: NOV,
+    version: 1,
+    summary,
+    fee: { feePaise: 0, source: "commission", invalid: false },
+    feeApplicable: { applicable: true, reason: "branch-active" },
+    generatedAtMs: NOV.endMs + 1,
+    generatedBy: "test",
+    source: "on_demand",
+    monthClosed: true,
+    now: NOV.endMs + 1,
+  });
 }
 
 describe("settlement commission + courier deduction (2026-11-30)", () => {
@@ -220,5 +240,130 @@ describe("settlement commission + courier deduction (2026-11-30)", () => {
     expect(summary.brandCommissionPaise).toBe(perOrder.commissionPaise);
     expect(summary.brandCommissionGstPaise).toBe(perOrder.gstPaise);
     expect(summary.brandCommissionTotalPaise).toBe(perOrder.totalPaise);
+  });
+});
+
+/**
+ * Owner decision 2026-12-06: every outlet is franchise-owned and the brand holds
+ * the Borzo/Shadowfax courier account, so the brand pays the courier on a cash
+ * delivery while the customer pays the delivery fee to the outlet in cash. That
+ * fee must be recovered in the statement. Cash staying at the outlet is true of
+ * the FOOD money; it is not true of the courier fee the brand fronted.
+ */
+describe("cash courier recovery (2026-12-06)", () => {
+  function cashOrder(overrides: Record<string, any> = {}) {
+    return {
+      id: "ord_cash_1",
+      branchId: "br_a",
+      status: { code: "DELIVERED" },
+      paymentMethod: "cod",
+      settlementEffectiveAtMs: NOV.startMs + 120_000,
+      pricing: {
+        foodSubtotal: 200,
+        discount: 0,
+        loyaltyDiscount: 0,
+        deliveryFee: 45,
+        grandTotal: 245,
+        split: {
+          courierFeePaise: 4_500,
+          courierCostPaise: 4_500,
+          deliverySubsidyPaise: 0,
+        },
+      },
+      ...overrides,
+    };
+  }
+
+  it("recovers the 4,500-paise courier fee on a completed cash delivery", () => {
+    const onlineOnly = summarizeSettlementOrders([order()], scope);
+    const withCash = summarizeSettlementOrders([order(), cashOrder()], scope);
+
+    expect(onlineOnly.cashCourierFeePaise).toBe(0);
+    expect(withCash.cashCourierFeePaise).toBe(4_500);
+    // The cash order must not disturb the online side.
+    expect(withCash.onlineNetPaise).toBe(onlineOnly.onlineNetPaise);
+    expect(withCash.courierFeeCollectedPaise).toBe(onlineOnly.courierFeeCollectedPaise);
+    expect(withCash.cashCollectedPaise).toBe(24_500);
+
+    const before = statementOf(onlineOnly);
+    const after = statementOf(withCash);
+    expect(after.cashCourierFeePaise).toBe(4_500);
+    // Exactly 4,500 lower: the whole of the fronted courier fee, nothing more.
+    expect(before.netPayablePaise - after.netPayablePaise).toBe(4_500);
+  });
+
+  it("adds nothing for a free-delivery cash order", () => {
+    const summary = summarizeSettlementOrders(
+      [
+        cashOrder({
+          pricing: {
+            foodSubtotal: 400,
+            discount: 0,
+            loyaltyDiscount: 0,
+            deliveryFee: 0,
+            grandTotal: 400,
+            split: {
+              courierFeePaise: 0,
+              courierCostPaise: 3_500,
+              deliverySubsidyPaise: 3_500,
+            },
+          },
+        }),
+      ],
+      scope
+    );
+    expect(summary.cashOrders).toBe(1);
+    expect(summary.cashCollectedPaise).toBe(40_000);
+    expect(summary.cashCourierFeePaise).toBe(0);
+    expect(statementOf(summary).cashCourierFeePaise).toBe(0);
+  });
+
+  it("adds nothing for a pending cash order and says the fee is still to come", () => {
+    const summary = summarizeSettlementOrders([cashOrder({ status: { code: "PREPARING" } })], scope);
+    expect(summary.cashPendingOrders).toBe(1);
+    expect(summary.cashOrders).toBe(0);
+    expect(summary.cashCollectedPaise).toBe(0);
+    expect(summary.cashCourierFeePaise).toBe(0);
+
+    const statement = statementOf(summary);
+    expect(statement.netPayablePaise).toBe(0);
+    expect(statement.notes.join(" ")).toMatch(/not yet completed/i);
+    expect(statement.notes.join(" ")).toMatch(/courier/i);
+  });
+
+  it("says nothing about pending cash when there are none", () => {
+    const statement = statementOf(summarizeSettlementOrders([order()], scope));
+    expect(statement.notes.join(" ")).not.toMatch(/not yet completed/i);
+  });
+
+  it("adds nothing for a cancelled cash order", () => {
+    const summary = summarizeSettlementOrders(
+      [cashOrder({ status: { code: "CANCELLED" } })],
+      scope
+    );
+    expect(summary.excludedOrders).toBe(1);
+    expect(summary.cashOrders).toBe(0);
+    expect(summary.cashCollectedPaise).toBe(0);
+    expect(summary.cashCourierFeePaise).toBe(0);
+  });
+
+  it("adds nothing on a branch-UPI walk-in: there is no delivery to pay for", () => {
+    const summary = summarizeSettlementOrders(
+      [cashOrder({ paymentMethod: "upi", customerId: "cust_walkin" })],
+      scope
+    );
+    expect(summary.branchUpiOrders).toBe(1);
+    expect(summary.branchUpiCollectedPaise).toBe(24_500);
+    expect(summary.cashOrders).toBe(0);
+    expect(summary.cashCourierFeePaise).toBe(0);
+  });
+
+  it("sums the courier fee across cash orders and rounds the month total once", () => {
+    const summary = summarizeSettlementOrders(
+      [1, 2, 3].map((n) => cashOrder({ id: `ord_cash_${n}` })),
+      scope
+    );
+    expect(summary.cashOrders).toBe(3);
+    expect(summary.cashCourierFeePaise).toBe(13_500); // 3 x 4,500, rounded once
   });
 });

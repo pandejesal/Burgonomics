@@ -16,10 +16,13 @@ import { describe, it, expect } from "vitest";
 import {
   DEFAULT_SETTLEMENT_FEE_RUPEES,
   SETTLEMENT_ASSUMPTIONS_VERSION,
+  SETTLEMENT_CSV_HEADERS,
   buildSettlementStatement,
   isBranchFeeApplicable,
   previousSettlementMonthKey,
   resolveSettlementFeePaise,
+  settlementCsv,
+  settlementCsvRow,
   settlementMonthBounds,
   summarizeSettlementOrders,
 } from "../src/modules/settlements/settlementMath";
@@ -311,6 +314,7 @@ describe("statement arithmetic", () => {
     onlineRefundedPaise: 20000,
     onlineNetPaise: 1280000,
     courierFeeCollectedPaise: 35000,
+    cashCourierFeePaise: 0,
     brandCommissionPaise: 60000,
     brandCommissionGstPaise: 10800,
     brandCommissionTotalPaise: 70800,
@@ -375,6 +379,7 @@ describe("statement arithmetic", () => {
         onlineRefundedPaise: 0,
         onlineNetPaise: 10000,
         courierFeeCollectedPaise: 0,
+        cashCourierFeePaise: 0,
         brandCommissionPaise: 15000,
         brandCommissionGstPaise: 2700,
         brandCommissionTotalPaise: 17700,
@@ -405,6 +410,7 @@ describe("statement arithmetic", () => {
         onlineRefundedPaise: 0,
         onlineNetPaise: 0,
         courierFeeCollectedPaise: 0,
+        cashCourierFeePaise: 0,
         brandCommissionPaise: 0,
         brandCommissionGstPaise: 0,
         brandCommissionTotalPaise: 0,
@@ -442,5 +448,78 @@ describe("statement arithmetic", () => {
     expect(statement.ordersTruncated).toBe(true);
     expect(statement.version).toBe(3);
     expect(statement.notes.join(" ")).toMatch(/truncat/i);
+  });
+});
+
+describe("statement CSV", () => {
+  const month = settlementMonthBounds("2026-11");
+
+  const statement = buildSettlementStatement({
+    branchId: "b1",
+    branchName: "Surat - VR Mall",
+    monthKey: "2026-11",
+    month,
+    version: 1,
+    summary: {
+      onlineCollectedPaise: 1300000,
+      onlineRefundedPaise: 20000,
+      onlineNetPaise: 1280000,
+      courierFeeCollectedPaise: 35000,
+      cashCourierFeePaise: 4500,
+      brandCommissionPaise: 60000,
+      brandCommissionGstPaise: 10800,
+      brandCommissionTotalPaise: 70800,
+      deliverySubsidyPaise: 0,
+      onlineOrders: 40,
+      cashCollectedPaise: 500000,
+      cashOrders: 12,
+      cashPendingOrders: 0,
+      branchUpiCollectedPaise: 0,
+      branchUpiOrders: 0,
+      excludedOrders: 3,
+      outOfScopeOrders: 0,
+      ordersScanned: 56,
+      truncated: false,
+      captureUnresolved: 0,
+      unresolvedTruncated: false,
+    },
+    fee: { feePaise: 0, source: "commission", invalid: false },
+    feeApplicable: { applicable: true, reason: "branch-active" },
+    generatedAtMs: month.endMs + 60_000,
+    generatedBy: "scheduler",
+    source: "scheduler",
+    monthClosed: true,
+    now: month.endMs + 60_000,
+  });
+
+  it("puts the cash courier column next to the online courier fee and deducts it", () => {
+    const feeColumn = SETTLEMENT_CSV_HEADERS.indexOf("Courier Fee Retained (INR)");
+    expect(feeColumn).toBeGreaterThanOrEqual(0);
+    expect(SETTLEMENT_CSV_HEADERS[feeColumn + 1]).toBe("Cash Courier Recovered (INR)");
+
+    // 12,800 - 350 - 45 - 708.
+    expect(statement.netPayablePaise).toBe(1169700);
+    expect(statement.cashCourierFeePaise).toBe(4500);
+
+    // Same whole-rupee/paise format as the online courier column.
+    const row = settlementCsvRow(statement).split(",");
+    expect(row[feeColumn]).toBe('"350.00"');
+    expect(row[feeColumn + 1]).toBe('"45.00"');
+
+    const lines = settlementCsv([statement]).split("\r\n");
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toContain('"Cash Courier Recovered (INR)"');
+    expect(lines[1]).toBe(settlementCsvRow(statement));
+  });
+
+  it("reads a statement stored before the column existed as 0.00, never NaN", () => {
+    // `asStatement` is a cast, so a legacy Firestore document reaches the CSV
+    // with the field missing. Such a statement recovered nothing, so 0.00 is
+    // the true figure — what must never appear is NaN.
+    const legacy = { ...statement, cashCourierFeePaise: undefined } as typeof statement;
+    const feeColumn = SETTLEMENT_CSV_HEADERS.indexOf("Courier Fee Retained (INR)");
+    const row = settlementCsvRow(legacy).split(",");
+    expect(row[feeColumn + 1]).toBe('"0.00"');
+    expect(settlementCsvRow(legacy)).not.toContain("NaN");
   });
 });

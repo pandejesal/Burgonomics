@@ -12,6 +12,7 @@ import {
   settlementMonthBounds,
   settlementStatementId,
   settlementEffectiveAtMsOf,
+  statementPaiseOf,
   summarizeSettlementOrders,
   SETTLEMENT_EFFECTIVE_AT_FIELD,
   type SettlementMonthBounds,
@@ -22,15 +23,24 @@ import {
 import { resolveSettlementFeePaiseForBranch } from "./branchCommercialTerms";
 
 /**
- * Franchise settlement service (owner decision 2026-11-20).
+ * Franchise settlement service (owner decision 2026-11-30, cash courier
+ * recovery 2026-12-06).
  *
  * One statement per branch per Asia/Kolkata calendar month:
  *
- *   net payable = online collected - online refunds - flat monthly fee
+ *   net payable = online collected
+ *               - online refunds
+ *               - online customer-paid courier fee (the brand keeps it)
+ *               - cash courier recovered: customer-paid courier fees on
+ *                 completed cash deliveries (the brand paid the courier, the
+ *                 outlet collected the fee)
+ *               - brand commission: 5% of the pre-GST net food value
+ *               - 18% GST on that commission
  *
- * Cash is reported for information; the branch already holds it. A regeneration
- * never rewrites history: it creates the next version. "Mark as paid" records a
- * reference + date and moves no money — this app has no payout rail.
+ * Cash food money is reported for information: the branch already holds it and
+ * it is not commissioned. A regeneration never rewrites history: it creates the
+ * next version. "Mark as paid" records a reference + date and moves no money —
+ * this app has no payout rail.
  *
  * Reads are scoped here, in the service, because Firestore rules can only see a
  * document's own fields: a brand role reads every branch, a branch owner only
@@ -620,7 +630,13 @@ async function writeSettlementAudit(
 function asStatement(data: any): SettlementStatement | null {
   if (!data || typeof data !== "object") return null;
   if (!data.id || !data.branchId || !data.monthKey) return null;
-  return data as SettlementStatement;
+  // A stored document, not a built statement: rows written before the cash
+  // courier column existed carry no such field, and every reader must see 0
+  // rather than undefined. Those statements deducted nothing, so 0 is true.
+  return {
+    ...data,
+    cashCourierFeePaise: statementPaiseOf(data.cashCourierFeePaise),
+  } as SettlementStatement;
 }
 
 async function* pages(query: FirebaseFirestore.Query, size = 500) {
