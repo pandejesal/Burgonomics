@@ -234,7 +234,10 @@ describe("consumer memberships are unchanged by the derivation", () => {
 
 describe("the rateable set is the canonical set itself", () => {
   it("is the same object, so it cannot drift by being re-listed", () => {
+    // Identity is the whole contract: a copy would satisfy membership checks
+    // today but silently omit the next fulfilled code added upstream.
     expect(RATEABLE_STATUS_CODES).toBe(COMPLETED_STATUS_CODES);
+    expect(RATEABLE_STATUS_CODES.has("CANCELLED")).toBe(false);
   });
 
   it("refuses a CANCELLED order through the real rating service", async () => {
@@ -263,13 +266,6 @@ describe("a new fulfilled code reaches every consumer", () => {
     expect(deriveClosedOrderStatuses(completedCodes).has(NOVEL_COMPLETED_CODE)).toBe(true);
     expect(deriveConfirmedLaterStatuses(completedCodes).has(NOVEL_COMPLETED_CODE)).toBe(true);
     expect(deriveWebhookConfirmedLater(completedCodes).has(NOVEL_COMPLETED_CODE)).toBe(true);
-  });
-
-  it("the rateable set follows because it IS the canonical set", () => {
-    // No second list to update: whatever the canonical set holds is rateable.
-    expect(RATEABLE_STATUS_CODES.has(NOVEL_COMPLETED_CODE)).toBe(
-      COMPLETED_STATUS_CODES.has(NOVEL_COMPLETED_CODE)
-    );
   });
 });
 
