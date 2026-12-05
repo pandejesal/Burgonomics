@@ -27,7 +27,7 @@ Burgonomics is architected as two dedicated applications backed by a single auth
       │ • 1-Tap Quick Add & MiniCart│                                   │ • 1-Tap Petpooja KOT Push   │
       │ • Razorpay / UPI / Cards    │                                   │ • Porter Courier Dispatch   │
       │ • Grill Coins Loyalty       │                                   │ • 3-Tier Support Tickets    │
-      │ • Live Order Tracking       │                                   │ • Route Royalty Analytics   │
+      │ • Live Order Tracking       │                                   │ • Franchise Settlement     │
       └──────────────┬──────────────┘                                   └──────────────┬──────────────┘
                      │                                                                 │
                      └────────────────────────────────┬────────────────────────────────┘
@@ -38,7 +38,7 @@ Burgonomics is architected as two dedicated applications backed by a single auth
                                        │   v2 ENGINE (`functions/`)  │
                                        │ ─────────────────────────── │
                                        │ • Server Pricing & 5% GST   │
-                                       │ • Razorpay Route Splits     │
+                                       │ • Central Razorpay & 5%+GST │
                                        │ • Petpooja POS Menu/86ing   │
                                        │ • Porter 3PL GPS Dispatch   │
                                        │ • 3-Tier Auto-Escalator     │

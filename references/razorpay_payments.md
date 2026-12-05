@@ -6,9 +6,11 @@
 > money is collected centrally by Panchtatva Foods; the brand retains 5% of
 > pre-GST net food plus 18% GST on the commission and the customer-paid courier
 > fee, and pays the remainder to the franchise via month-end statement. Per-order
-> Razorpay Route transfers and the flat monthly fee are retired. The Route-split
-> design constraints below (RZ2/RZ3, §3) are kept as dated historical records and
-> are **superseded** by `backend_upgrade_spec.md` §3.1; refunds remain live.
+> Razorpay Route transfers and the flat monthly fee are retired. Sections §0
+> (RZ1–RZ4), §1 (order creation / split fields) and §2–§3 (confirmation and
+> Route splits) below are dated records of the retired split design and are
+> **superseded** by `backend_upgrade_spec.md` §3.1; refund handling (§4) remains
+> live. Where an old clause is kept as evidence, it is labelled historical.
 
 ---
 
@@ -23,13 +25,13 @@
 
 ---
 
-## 1. Order Creation & Amount Authority
-- **Server-side pricing**: `createPaymentOrder` calls `calculateOrderPricing` to derive authoritative `grandTotal` (GST, catalog validation, coupons, loyalty cap) and the `split` (`branchTransferPaise` / `brandRoyaltyPaise`). `amountPaise = round(grandTotal * 100)`.
-- **Notes contract (RZ1)**: the Razorpay order `notes` MUST include `orderId` (our Firestore order id) in addition to the existing `branchId`, `customerId`, `orderType`, `brandRoyaltyPaise`, `branchTransferPaise`. This is what lets the downstream webhook resolve the order.
+## 1. Order Creation & Amount Authority (historical split fields — superseded by §3.1)
+- **Server-side pricing**: `createPaymentOrder` calls `calculateOrderPricing` to derive authoritative `grandTotal` (GST, catalog validation, coupons, loyalty cap). The historical split was recorded as `branchTransferPaise` / `brandRoyaltyPaise`; the live split carries `brandCommissionPaise` / `brandCommissionGstPaise` (0 code hits for `brandRoyaltyPaise`), with the remainder payable to the franchise through the month-end statement. `amountPaise = round(grandTotal * 100)`.
+- **Notes contract (RZ1, historical)**: the Razorpay order `notes` had to include `orderId` (our Firestore order id) in addition to `branchId`, `customerId`, `orderType`, `brandRoyaltyPaise`, `branchTransferPaise`, so the webhook could resolve the order. The `orderId`/`branchId` correlation remains live; the split key names are superseded.
 - Receipt id is a random `rcpt_...`; for audit reversibility we rely on the recorded `razorpayOrderId`/`razorpayPaymentId`, not the receipt.
 
-## 2. Payment Confirmation — Single Authoritative Path
-- **Webhook (`payment.captured` / `order.paid`) is authoritative (RZ2)**: verifies the `x-razorpay-signature` webhook HMAC, uses `notes.orderId` to load the order, and is idempotent by event id. On a genuine captured event it: flips `paymentStatus`/`status` to completed/`CONFIRMED` — the code writes the `CONFIRMED` literal, NOT "accepted" (RZ-vocabulary drift; the written literal is pinned by the B4 guard test in `payment-confirmation-webhook-concurrency.test.ts`), generates the crypto-secure delivery OTP, executes the Route transfer (reading `pricing.split` from the order), and pushes KOT to Petpooja — **once**.
+## 2. Payment Confirmation — Single Authoritative Path (RZ2 Route clauses historical/superseded)
+- **Webhook (`payment.captured` / `order.paid`) is authoritative (RZ2)**: verifies the `x-razorpay-signature` webhook HMAC, uses `notes.orderId` to load the order, and is idempotent by event id. On a genuine captured event it: flips `paymentStatus`/`status` to completed/`CONFIRMED` — the code writes the `CONFIRMED` literal, NOT "accepted" (RZ-vocabulary drift; the written literal is pinned by the B4 guard test in `payment-confirmation-webhook-concurrency.test.ts`), generates the crypto-secure delivery OTP, records the commission data (`brandCommissionPaise` / `brandCommissionGstPaise`) and pushes KOT to Petpooja — **once**. **No Route transfer is executed.** Historical RZ2 wording kept as evidence: “executes the Route transfer (reading `pricing.split` from the order)” — superseded by the Route retirement, §3.1; the transfer-guard bullets below belong to the same retired design.
 - **Client `verifyPayment` is a guarded shim (RZ2)**: it verifies the client-side HMAC (`orderId`, `paymentId`, `signature`) and then acts **only if** the order is not already confirmed/transferred (guard with a shared, event-sourced "already processed" marker on the order + a "already transferred" check inside `attemptRouteTransfer`). This makes the client re-open/re-tap safe after the webhook already ran.
 - **Shared dedup (RZ2)**: introduce a single processed-marker/idempotency guard on the order (e.g. `payment.capturedEventId` and `routeTransferStatus != "transferred"` as a precondition) consumed by BOTH paths, so the Route transfer and KOT push can never run twice for the same captured payment.
 

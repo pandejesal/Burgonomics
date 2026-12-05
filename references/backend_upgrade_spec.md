@@ -128,8 +128,8 @@ the app. The franchise's bank details are required for the manual payout; see
 const netFoodPaise = Math.round((foodSubtotal - discount - loyaltyDiscount) * 100);
 const commission = brandCommissionForNetFood(netFoodPaise); // 5% of netFood/1.05 + 18% GST
 const customerCourierPaise = Math.round(customerDeliveryFee * 100); // 0 when free
-const netPayableToFranchisePaise =
-  grandTotalPaise - customerCourierPaise - commission.totalPaise;
+const branchTransferPaise =
+  grandTotalPaise - customerCourierPaise - commission.totalPaise; // net payable to the franchise
 ```
 
 Free delivery applies when the **gross food subtotal** is at least Rs.300
@@ -208,7 +208,7 @@ refund. Razorpay Route transfer/reversal calls are not part of the live path
 #### 2. Branch Manager Resolution (Partner App)
 - Real-time alert in Partner POS when a customer raises an order issue.
 - **Resolution Options**:
-  1. **Instant Full Refund**: Issues 100% refund via Razorpay with Route transfer reversal.
+  1. **Instant Full Refund**: Issues 100% refund via Razorpay with Route transfer reversal (transfer reversal is historical; no transfers exist since the Route retirement, §3.1).
   2. **Instant Partial Refund**: Selects specific missing/damaged items, computes amount, executes partial Razorpay refund.
   3. **Goodwill Coupon / Loyalty Credit**: Issues a custom promo coupon (e.g. ₹100 OFF next order) or adds loyalty points to customer account.
   4. **Chat & Explanation**: Sends message to customer in-app ticket conversation.
