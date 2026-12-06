@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { defineConfig, devices } from '@playwright/test';
 
 /**
@@ -20,14 +21,33 @@ import { defineConfig, devices } from '@playwright/test';
  * tree is collected: the swarm worktrees carry their own checkout of this file
  * (one per worktree, at various revisions), which inflated a 10-test suite into
  * 229 tests running stale code against the current builds. testIgnore pins
- * discovery to the copy in this checkout.
+ * discovery to the copy in this checkout. That ignore pattern is scoped to
+ * worktrees nested under this checkout, so running from a worktree does not
+ * ignore the worktree's own spec files.
+ *
+ * Both spec files currently contain customer and partner tests side by side.
+ * The two projects below own one origin each and filter by the app name in the
+ * test title, so no partner test is ever run against the customer baseURL.
+ *
+ * `globalSetup` refuses to start against a dist/ older than its src/. Reuse of
+ * a server bound to 5173/5174 is opt-in via PW_REUSE=1; by default this run
+ * always starts the two static servers itself.
  */
+const nestedWorktrees = path.resolve(__dirname, '.swarm-worktrees');
+const nestedWorktreePattern = new RegExp(
+  `${nestedWorktrees.replace(/\\/g, '/').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/`,
+);
+
+const customerTests = /Burgonomics customer app|customer \//;
+const partnerTests = /Burgonomics partner app|partner \//;
+const sharedTests = /Spec hygiene/;
+
 export default defineConfig({
   testDir: '.',
   testMatch: ['playwright-webview-tests.spec.ts', 'playwright-a11y.spec.ts'],
   testIgnore: [
     '**/node_modules/**',
-    '**/.swarm-worktrees/**',
+    nestedWorktreePattern,
     '**/_archive/**',
     '**/.session-evidence/**',
     '**/dist/**',
@@ -39,28 +59,36 @@ export default defineConfig({
   workers: 1,
   reporter: [['list'], ['html', { open: 'never' }]],
   timeout: 60_000,
+  globalSetup: './playwright.global-setup.ts',
   use: {
-    baseURL: 'http://localhost:5173',
     trace: 'on-first-retry',
     screenshot: 'only-on-failure',
   },
   projects: [
     {
-      name: 'chromium',
-      use: { ...devices['Desktop Chrome'] },
+      name: 'customer',
+      use: { ...devices['Desktop Chrome'], baseURL: 'http://localhost:5173' },
+      grep: [customerTests, sharedTests],
+      grepInvert: partnerTests,
+    },
+    {
+      name: 'partner',
+      use: { ...devices['Desktop Chrome'], baseURL: 'http://localhost:5174' },
+      grep: partnerTests,
+      grepInvert: [customerTests, sharedTests],
     },
   ],
   webServer: [
     {
       command: 'node scripts/e2e-serve.mjs burgonomics-foundation-core/dist 5173',
       url: 'http://localhost:5173',
-      reuseExistingServer: !process.env.CI,
+      reuseExistingServer: process.env.PW_REUSE === '1',
       timeout: 15_000,
     },
     {
       command: 'node scripts/e2e-serve.mjs burgonomics-partner/dist 5174',
       url: 'http://localhost:5174',
-      reuseExistingServer: !process.env.CI,
+      reuseExistingServer: process.env.PW_REUSE === '1',
       timeout: 15_000,
     },
   ],
