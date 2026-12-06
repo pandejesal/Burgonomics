@@ -1929,12 +1929,16 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
               // refund — stamping the terminal "refunded" here both lied to
               // the board and let the refund-claim guard block the designed
               // remainder refund (ALREADY_REFUNDED) after the first partial.
-              // Unknown-capture docs keep the legacy "refunded" stamp (the
-              // replay tests pin it; nothing downstream can compare totals).
-              refundStatus:
-                hasCapture && nextTotal < capturedPaise
-                  ? "partially_refunded"
-                  : "refunded",
+              // UNKNOWN CAPTURE is not proof of a full refund either: the money
+              // may be the whole capture or only part of it, so this records
+              // `partially_refunded` (the honest understatement) and sets the
+              // existing review flag + a dedicated marker. Never infer FULL
+              // when the capture amount is unknown.
+              refundStatus: hasCapture && nextTotal < capturedPaise
+                ? "partially_refunded"
+                : hasCapture
+                  ? "refunded"
+                  : "partially_refunded",
               refundId,
               refundAmount: nextTotal / 100,
               refundedTotalPaise: nextTotal,
@@ -1972,7 +1976,9 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
                   : {}),
                 refundStatus: hasCapture && nextTotal < capturedPaise
                   ? "partially_refunded"
-                  : "refunded",
+                  : hasCapture
+                    ? "refunded"
+                    : "partially_refunded",
               },
               // A DIFFERENT, still-reserved pending refund keeps the order in
               // flight: the settle words above describe THIS refund, and must
@@ -2009,9 +2015,12 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
               ...(overCapturedPaise > 0
                 ? { refundOverCapturedPaise: overCapturedPaise }
                 : {}),
-              ...(overCapturedPaise > 0 || refundWithoutCapture
+              ...(overCapturedPaise > 0 || refundWithoutCapture || !hasCapture
                 ? { refundNeedsReview: true }
                 : {}),
+              // Unknown capture cannot prove full vs partial: keep an explicit
+              // machine-readable marker beside the review flag.
+              ...(!hasCapture ? { refundCaptureAmountUnknown: true } : {}),
               updatedAt: FieldValue.serverTimestamp(),
             },
             { merge: true }

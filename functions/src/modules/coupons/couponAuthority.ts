@@ -1329,6 +1329,104 @@ export async function flagCouponConflictWithOutcome(
 }
 
 /**
+ * The transactional body of a release. Every read happens before the first
+ * write (Firestore requirement), so it can be run inside a caller's transaction
+ * as well as the standalone wrapper below. Shared by the failed-mint
+ * compensation, which must commit the slot release, the order payment fence and
+ * its audit row atomically.
+ */
+type CouponReleaseOutcome = {
+  released: boolean;
+  code: string | null;
+  reason?: string;
+};
+
+async function releaseCouponRedemptionInTransaction(
+  tx: any,
+  params: {
+    orderId: string;
+    reason: string;
+    paymentIntentId?: string;
+  }
+): Promise<CouponReleaseOutcome> {
+  const id = couponRedemptionId(params.orderId);
+  if (!id) return { released: false, code: null };
+
+  const ref = db.collection(COUPON_REDEMPTIONS).doc(id);
+  const snap = await tx.get(ref);
+  if (!snap.exists) return { released: false, code: null };
+  const redemption = snap.data() as CouponReservation;
+  // A failed payment, a local TTL and a cancelled kitchen ticket are not
+  // proof that Razorpay has stopped accepting payment on this gateway order.
+  if (redemption?.gatewayOrderId) {
+    return { released: false, code: redemption.code, reason: "gateway_still_bound" };
+  }
+  if (!redemption || redemption.status === "released") {
+    return { released: false, code: redemption?.code ?? null };
+  }
+  // Intent-fenced release: a release naming a DIFFERENT intent is a stale
+  // callback, not a terminal resolution of the slot's real intent.
+  if (
+    params.paymentIntentId &&
+    redemption.paymentIntentId &&
+    params.paymentIntentId !== redemption.paymentIntentId
+  ) {
+    return { released: false, code: redemption.code, reason: "intent_mismatch" };
+  }
+
+  const statsRef = couponStatsRef(redemption.code);
+  const statsSnap = await tx.get(statsRef);
+  const stats = counterFrom(statsSnap.exists ? statsSnap.data() : null);
+
+  const usageRef = redemption.customerId
+    ? couponUsageRef(redemption.code, redemption.customerId)
+    : null;
+  const usageSnap = usageRef ? await tx.get(usageRef) : null;
+  const usage = counterFrom(usageSnap?.exists ? usageSnap.data() : null);
+
+  const wasCommitted = redemption.status === "committed";
+  const resolvedAtMs = Date.now();
+  tx.set(
+    ref,
+    {
+      status: "released",
+      releasedAtMs: resolvedAtMs,
+      releaseReason: params.reason || "unknown",
+    },
+    { merge: true }
+  );
+  tx.set(
+    db.collection(COUPON_OBLIGATIONS).doc(id),
+    { status: "released", resolvedAtMs, reason: params.reason || "unknown" },
+    { merge: true }
+  );
+  tx.set(
+    statsRef,
+    {
+      code: redemption.code,
+      committed: wasCommitted ? Math.max(0, stats.committed - 1) : stats.committed,
+      reservations: { [id]: deleteField() },
+      updatedAt: FieldValue.serverTimestamp(),
+    },
+    { merge: true }
+  );
+  if (usageRef) {
+    tx.set(
+      usageRef,
+      {
+        code: redemption.code,
+        customerId: redemption.customerId,
+        committed: wasCommitted ? Math.max(0, usage.committed - 1) : usage.committed,
+        reservations: { [id]: deleteField() },
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+  }
+  return { released: true, code: redemption.code };
+}
+
+/**
  * Returns a held slot. Called when the payment fails, the order is cancelled
  * before preparation, or the intent expires. Idempotent: releasing twice, or
  * releasing a redemption that never existed, is a no-op — a replay can never
@@ -1336,6 +1434,9 @@ export async function flagCouponConflictWithOutcome(
  *
  * Never throws: callers are post-commit side effects that must not fail a
  * cancellation. A datastore fault is reported through the return value.
+ *
+ * `opts.tx` lets a caller (the failed-mint compensation) run the release inside
+ * its own transaction so the slot release and the order fence commit together.
  */
 export async function releaseCouponRedemption(
   params: {
@@ -1348,7 +1449,7 @@ export async function releaseCouponRedemption(
      */
     paymentIntentId?: string;
   },
-  opts?: { suppressAlert?: boolean }
+  opts?: { suppressAlert?: boolean; tx?: any }
 ): Promise<{
   released: boolean;
   code: string | null;
@@ -1359,78 +1460,12 @@ export async function releaseCouponRedemption(
   const id = couponRedemptionId(params.orderId);
   if (!id) return { released: false, code: null };
   try {
-    return await db.runTransaction(async (tx: any) => {
-      const ref = db.collection(COUPON_REDEMPTIONS).doc(id);
-      const snap = await tx.get(ref);
-      if (!snap.exists) return { released: false, code: null };
-      const redemption = snap.data() as CouponReservation;
-      // A failed payment, a local TTL and a cancelled kitchen ticket are not
-      // proof that Razorpay has stopped accepting payment on this gateway order.
-      if (redemption?.gatewayOrderId) return { released: false, code: redemption.code, reason: 'gateway_still_bound' };
-      if (!redemption || redemption.status === "released") {
-        return { released: false, code: redemption?.code ?? null };
-      }
-      // Intent-fenced release: a release naming a DIFFERENT intent is a stale
-      // callback, not a terminal resolution of the slot's real intent.
-      if (
-        params.paymentIntentId &&
-        redemption.paymentIntentId &&
-        params.paymentIntentId !== redemption.paymentIntentId
-      ) {
-        return { released: false, code: redemption.code, reason: "intent_mismatch" };
-      }
-
-      const statsRef = couponStatsRef(redemption.code);
-      const statsSnap = await tx.get(statsRef);
-      const stats = counterFrom(statsSnap.exists ? statsSnap.data() : null);
-
-      const usageRef = redemption.customerId
-        ? couponUsageRef(redemption.code, redemption.customerId)
-        : null;
-      const usageSnap = usageRef ? await tx.get(usageRef) : null;
-      const usage = counterFrom(usageSnap?.exists ? usageSnap.data() : null);
-
-      const wasCommitted = redemption.status === "committed";
-      const resolvedAtMs = Date.now();
-      tx.set(
-        ref,
-        {
-          status: "released",
-          releasedAtMs: resolvedAtMs,
-          releaseReason: params.reason || "unknown",
-        },
-        { merge: true }
-      );
-      tx.set(
-        db.collection(COUPON_OBLIGATIONS).doc(id),
-        { status: "released", resolvedAtMs, reason: params.reason || "unknown" },
-        { merge: true }
-      );
-      tx.set(
-        statsRef,
-        {
-          code: redemption.code,
-          committed: wasCommitted ? Math.max(0, stats.committed - 1) : stats.committed,
-          reservations: { [id]: deleteField() },
-          updatedAt: FieldValue.serverTimestamp(),
-        },
-        { merge: true }
-      );
-      if (usageRef) {
-        tx.set(
-          usageRef,
-          {
-            code: redemption.code,
-            customerId: redemption.customerId,
-            committed: wasCommitted ? Math.max(0, usage.committed - 1) : usage.committed,
-            reservations: { [id]: deleteField() },
-            updatedAt: FieldValue.serverTimestamp(),
-          },
-          { merge: true }
-        );
-      }
-      return { released: true, code: redemption.code };
-    });
+    if (opts?.tx) {
+      return await releaseCouponRedemptionInTransaction(opts.tx, params);
+    }
+    return await db.runTransaction((tx: any) =>
+      releaseCouponRedemptionInTransaction(tx, params)
+    );
   } catch (err: any) {
     const { code: firestoreCode } = classifyFirestoreError(err);
     const codeDisplay = firestoreCode ?? "unknown";

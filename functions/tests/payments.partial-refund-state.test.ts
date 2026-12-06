@@ -203,7 +203,8 @@ describe("partial refund state (webhook + claim guard)", () => {
     expect(savedDocs["orders/order_pr_1d"].refundedTotalPaise).toBe(5000);
   });
 
-  it("keeps the legacy refunded stamp when the capture amount is unknown", async () => {    savedDocs["orders/order_pr_1"] = {
+  it("never infers a FULL refund when the capture amount is unknown", async () => {
+    savedDocs["orders/order_pr_1"] = {
       id: "order_pr_1",
       paymentStatus: "completed",
       payment: { razorpayPaymentId: "pay_pr_1", status: "completed" },
@@ -211,9 +212,34 @@ describe("partial refund state (webhook + claim guard)", () => {
     const call = mockReqRes(refundPayload("evt_pr_u1", "rfnd_pr_u1", "pay_pr_1", 5000));
     await handleRazorpayWebhook(call.req, call.res);
     expect(call.out().statusCode).toBe(200);
-    // No capture on record means we cannot prove the refund is partial
-    // relative to anything — the legacy "refunded" stamp stands.
-    expect(savedDocs["orders/order_pr_1"].refundStatus).toBe("refunded");
+    // No capture on record means we cannot prove the refund is FULL. The
+    // honest state is the partial (understated) one plus the review flag —
+    // never the terminal "refunded" that would assert more than we know.
+    expect(savedDocs["orders/order_pr_1"].refundStatus).toBe("partially_refunded");
+    expect(savedDocs["orders/order_pr_1"].payment.refundStatus).toBe("partially_refunded");
+    expect(savedDocs["orders/order_pr_1"].refundNeedsReview).toBe(true);
+    expect(savedDocs["orders/order_pr_1"].refundCaptureAmountUnknown).toBe(true);
+    expect(savedDocs["orders/order_pr_1"].refundedTotalPaise).toBe(5000);
+  });
+
+  it("does not set the unknown-capture marker when the capture is known", async () => {
+    savedDocs["orders/order_pr_known"] = {
+      id: "order_pr_known",
+      paymentStatus: "completed",
+      payment: {
+        razorpayPaymentId: "pay_pr_known",
+        status: "completed",
+        capturedAmountPaise: 30000,
+      },
+    };
+    const call = mockReqRes(
+      refundPayload("evt_pr_known", "rfnd_pr_known", "pay_pr_known", 5000)
+    );
+    await handleRazorpayWebhook(call.req, call.res);
+    expect(call.out().statusCode).toBe(200);
+    expect(savedDocs["orders/order_pr_known"].refundStatus).toBe("partially_refunded");
+    expect(savedDocs["orders/order_pr_known"].refundNeedsReview).toBeUndefined();
+    expect(savedDocs["orders/order_pr_known"].refundCaptureAmountUnknown).toBeUndefined();
   });
 
   it("autoRefund records a partial below the capture as partially_refunded", async () => {
@@ -473,6 +499,25 @@ describe("partial refund state (webhook + claim guard)", () => {
     };
     await expect(
       autoRefund({ orderId: "ord_pr_11", razorpayPaymentId: "pay_pr_11", amountRupees: 30 })
+    ).rejects.toMatchObject({ statusCode: 409, code: "REFUND_CAPTURE_UNKNOWN" });
+  });
+
+  // Review 5 finding 5: the webhook now stamps an unknown-capture refund as
+  // partially_refunded (never the terminal "refunded"). A later FULL request is
+  // still unbounded, so it must stay refused — the honest status must not
+  // re-open a double-refund path.
+  it("refuses a full refund after an unknown-capture partial", async () => {
+    savedDocs["orders/ord_pr_unknown_full"] = {
+      payment: { razorpayPaymentId: "pay_pr_unknown_full" },
+      refundStatus: "partially_refunded",
+      refundId: "rfnd_unknown_partial",
+      refundAmount: 50,
+      refundLedger: { rfnd_unknown_partial: 5000 },
+      refundedTotalPaise: 5000,
+      refundCaptureAmountUnknown: true,
+    };
+    await expect(
+      autoRefund({ orderId: "ord_pr_unknown_full", razorpayPaymentId: "pay_pr_unknown_full" })
     ).rejects.toMatchObject({ statusCode: 409, code: "REFUND_CAPTURE_UNKNOWN" });
   });
 });

@@ -47,6 +47,7 @@
 
 import { brandCommissionForTotalNetFood } from "../payments/brandCommission";
 import { GST_RATE, RAZORPAY_GATEWAY_FEE_RATE } from "../payments/taxRates";
+import { resolveCashAmount } from "./cashEvidence";
 
 /** The documented default flat fee per branch per active month, in rupees. */
 export const DEFAULT_SETTLEMENT_FEE_RUPEES = 2000;
@@ -82,9 +83,6 @@ const CASH_COMPLETED_STATUSES = new Set([
   "closed",
   "ready_to_serve",
 ]);
-
-/** Cancelled / fully refunded: counts as no sale at all. */
-const VOID_STATUSES = new Set(["cancelled", "canceled", "refunded"]);
 
 const FULL_REFUND_STATUSES = new Set([
   "refunded",
@@ -291,6 +289,19 @@ export interface SettlementOrderSummary {
   truncated: boolean;
   /** Online captures whose gateway time is unknown; payment stays blocked. */
   captureUnresolved: number;
+  /**
+   * Online orders whose `refundStatus` says FULL refund but whose processed
+   * evidence (`settlementProcessedRefunds` / `refundedTotalPaise`) is missing or
+   * zero. Counted as fully refunded (net 0) from the status and surfaced on the
+   * statement — never left payable from the capture alone.
+   */
+  refundEvidenceMissingOrders?: number;
+  /**
+   * Completed cash / branch-UPI rows whose total unit (rupees vs paise) could
+   * not be proven against the row's own line/pricing evidence. Their cash is
+   * excluded from the totals and flagged on the statement.
+   */
+  cashAmountAmbiguousOrders?: number;
   manuallyResolvedCaptures?: string[];
   /** The unresolved scan hit its cap; count is a floor, statement incomplete. */
   unresolvedTruncated: boolean;
@@ -341,18 +352,8 @@ function statusCodeOf(order: any): string {
 }
 
 /**
- * Cancelled or explicitly fully refunded: no sale at all. A refund that merely
- * equals the capture is NOT tested here — a statement must show the collection
- * and the refund it offset (net 0), not hide both.
+ * The server-stamped marker is the ONLY proof of an online capture.
  */
-function isVoidOrder(order: any): boolean {
-  const code = statusCodeOf(order).toLowerCase();
-  if (VOID_STATUSES.has(code)) return true;
-  const refundStatus = String(order?.refundStatus ?? "").trim().toLowerCase();
-  return FULL_REFUND_STATUSES.has(refundStatus);
-}
-
-/** The server-stamped marker is the ONLY proof of an online capture. */
 function isOnlineOrder(order: any): boolean {
   return order?.paymentChannel === "razorpay";
 }
@@ -552,19 +553,6 @@ export function clearProcessedRefundInTx(tx: any, orderRef: any, refundId: strin
   );
 }
 
-/** Cash rupee total the branch collected, from the priced bill. */
-function cashTotalPaiseOf(order: any): number {
-  // counter-cash-c9: prefer the server's handover stamp, fall back to the
-  // priced bill for legacy rows. Never both — one order contributes once.
-  const stamped = Number(order?.cashCollectedPaise);
-  if (Number.isFinite(stamped) && stamped > 0) return Math.round(stamped);
-  const grand = Number(order?.pricing?.grandTotal);
-  if (Number.isFinite(grand) && grand > 0) return Math.round(grand * 100);
-  const total = Number(order?.total);
-  if (Number.isFinite(total) && total > 0) return Math.round(total * 100);
-  return 0;
-}
-
 /**
  * Month totals for one branch from raw order documents.
  *
@@ -606,6 +594,8 @@ export function summarizeSettlementOrders(
   let excludedOrders = 0;
   let outOfScopeOrders = 0;
   let captureUnresolved = 0;
+  let refundEvidenceMissingOrders = 0;
+  let cashAmountAmbiguousOrders = 0;
   const manuallyResolvedCaptures: string[] = [];
 
   for (const order of orders || []) {
@@ -629,6 +619,14 @@ export function summarizeSettlementOrders(
       // a cancellation with no refund still counts and a partial refund only
       // removes what went back. A full refund nets to zero and is shown as a
       // collection plus its offset, never silently hidden.
+      //
+      // Review 5 finding 3: an order whose OWN status says FULL refund but
+      // whose processed-refund evidence is absent/zero must not stay payable
+      // from the capture alone (the legacy shape that would overpay a branch
+      // for money already returned). The status is the only proof left, so the
+      // capture is netted to zero and the row is flagged on the statement.
+      // Evidence that IS present always wins; a partial refund keeps its exact
+      // partial maths.
       const collected = collectedPaiseOf(order);
       if (collected <= 0) {
         // A marker with no readable amount is a data problem, not a sale.
@@ -637,7 +635,13 @@ export function summarizeSettlementOrders(
       }
       if (order?.settlementCaptureUnresolved === true) captureUnresolved += 1;
       if (isManuallyConfirmedCapture(order) && typeof order.id === "string") manuallyResolvedCaptures.push(order.id);
-      const refunded = Math.min(collected, refundedPaiseOf(order));
+      const evidenceRefunded = Math.min(collected, refundedPaiseOf(order));
+      const declaresFullRefund = FULL_REFUND_STATUSES.has(
+        String(order?.refundStatus ?? "").trim().toLowerCase()
+      );
+      const refundEvidenceMissing = declaresFullRefund && evidenceRefunded <= 0;
+      if (refundEvidenceMissing) refundEvidenceMissingOrders += 1;
+      const refunded = refundEvidenceMissing ? collected : evidenceRefunded;
       onlineCollectedPaise += collected;
       onlineRefundedPaise += refunded;
       onlineOrders += 1;
@@ -661,8 +665,14 @@ export function summarizeSettlementOrders(
     const tender = tenderMethod(order);
     if (tender === "upi" && order?.customerId === WALK_IN_CUSTOMER_ID) {
       if (isCashCompleted(order)) {
-        const priced = Number(order?.pricing?.grandTotal ?? order?.total);
-        if (Number.isFinite(priced) && priced > 0) branchUpiCollectedPaise += Math.round(priced * 100);
+        // Unit-safe: an explicit paise field wins; a bare legacy total is
+        // resolved against the row's own line/pricing evidence or excluded.
+        const amount = resolveCashAmount(order);
+        if (amount.ambiguous) {
+          cashAmountAmbiguousOrders += 1;
+        } else {
+          branchUpiCollectedPaise += amount.paise ?? 0;
+        }
         branchUpiOrders += 1;
         // Owner decision 2026-12-06 (r3): a completed branch-UPI counter sale is
         // cash in the outlet's hands for settlement purposes. It shares the cash
@@ -670,10 +680,12 @@ export function summarizeSettlementOrders(
         // the same exact pre-GST counter base. A walk-in normally has no
         // delivery fee, but if one ever carried a fee the brand fronted, it is
         // recovered exactly like cash.
-        cashCourierFeeExactPaise += courierFeePaiseOf(order);
-        const netFoodPaise = netFoodPaiseOf(order);
-        if (netFoodPaise !== null) {
-          cashCommissionBaseExactPaise += netFoodPaise / (1 + GST_RATE);
+        if (!amount.ambiguous) {
+          cashCourierFeeExactPaise += courierFeePaiseOf(order);
+          const netFoodPaise = netFoodPaiseOf(order);
+          if (netFoodPaise !== null) {
+            cashCommissionBaseExactPaise += netFoodPaise / (1 + GST_RATE);
+          }
         }
       } else {
         excludedOrders += 1;
@@ -687,7 +699,15 @@ export function summarizeSettlementOrders(
         continue;
       }
       if (isCashCompleted(order)) {
-        cashCollectedPaise += cashTotalPaiseOf(order);
+        // Review 5 finding 4: never multiply an ambiguous legacy total by 100.
+        // A paise-stored `25900` must stay 25,900 paise, not become ₹25,900.
+        const amount = resolveCashAmount(order);
+        if (amount.ambiguous) {
+          cashAmountAmbiguousOrders += 1;
+          cashOrders += 1;
+          continue;
+        }
+        cashCollectedPaise += amount.paise ?? 0;
         // The brand paid the courier out of the central courier account; the
         // customer handed the delivery fee to the branch. Recover it here.
         cashCourierFeeExactPaise += courierFeePaiseOf(order);
@@ -752,6 +772,8 @@ export function summarizeSettlementOrders(
     excludedOrders,
     outOfScopeOrders,
     captureUnresolved,
+    refundEvidenceMissingOrders,
+    cashAmountAmbiguousOrders,
     ...(manuallyResolvedCaptures.length ? { manuallyResolvedCaptures: manuallyResolvedCaptures.sort() } : {}),
     unresolvedTruncated: false,
     ordersScanned: (orders || []).length,
@@ -869,6 +891,17 @@ export interface SettlementStatement {
   unresolvedTruncated: boolean;
   /** Captures with no provider-confirmed time — payment is blocked. */
   unresolvedCaptures: number;
+  /**
+   * Online orders marked fully refunded whose processed-refund evidence was
+   * missing/zero; they were netted to zero from the status. Absent (0) on older
+   * statements.
+   */
+  refundEvidenceMissingOrders?: number;
+  /**
+   * Completed cash / branch-UPI rows excluded because their total unit could
+   * not be proven. Absent (0) on older statements.
+   */
+  cashAmountAmbiguousOrders?: number;
   manuallyResolvedCaptures?: string[];
   notes: string[];
   paidStatus: SettlementPaidStatus;
@@ -971,7 +1004,10 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
   const complete =
     !input.summary.truncated &&
     !input.summary.unresolvedTruncated &&
-    input.summary.captureUnresolved === 0;
+    input.summary.captureUnresolved === 0 &&
+    // An excluded ambiguous cash row also understates the counter commission,
+    // so the statement is not safe to mark paid until a human resolves its unit.
+    Math.max(0, Math.round(Number(input.summary.cashAmountAmbiguousOrders) || 0)) === 0;
   const carried = Array.isArray(input.priorPaymentRecords) ? [...input.priorPaymentRecords] : [];
   const paidStatus: SettlementPaidStatus = complete && outstandingPaise === 0 && carried.length > 0 ? "paid" : "unpaid";
 
@@ -979,9 +1015,27 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
   // The single-rounding rule for these totals is documented in ASSUMPTIONS.md
   // (item 9) and carries this statement's `assumptionsVersion`. It is NOT a
   // per-statement note: branch callers deliberately never see internal notes.
+  const refundEvidenceMissingOrders = Math.max(
+    0,
+    Math.round(Number(input.summary.refundEvidenceMissingOrders) || 0)
+  );
+  const cashAmountAmbiguousOrders = Math.max(
+    0,
+    Math.round(Number(input.summary.cashAmountAmbiguousOrders) || 0)
+  );
   const manuallyResolvedCaptures = input.summary.manuallyResolvedCaptures ?? [];
   if (manuallyResolvedCaptures.length) {
     notes.push(`${manuallyResolvedCaptures.length} online capture(s) use a manually verified capture time.`);
+  }
+  if (refundEvidenceMissingOrders > 0) {
+    notes.push(
+      `${refundEvidenceMissingOrders} online order(s) are marked fully refunded but carry no processed-refund evidence; their captured amount was netted to zero from the refund status — verify against the gateway.`
+    );
+  }
+  if (cashAmountAmbiguousOrders > 0) {
+    notes.push(
+      `${cashAmountAmbiguousOrders} completed cash/counter order(s) have an ambiguous total unit (rupees vs paise); their cash is excluded from this statement until reviewed.`
+    );
   }
   if (input.summary.unresolvedTruncated) {
     notes.push(
@@ -1052,6 +1106,8 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
     ordersTruncated: input.summary.truncated,
     unresolvedTruncated: input.summary.unresolvedTruncated,
     unresolvedCaptures: input.summary.captureUnresolved,
+    refundEvidenceMissingOrders,
+    cashAmountAmbiguousOrders,
     ...(manuallyResolvedCaptures.length ? { manuallyResolvedCaptures } : {}),
     notes,
     paidStatus,

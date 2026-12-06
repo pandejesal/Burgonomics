@@ -31,6 +31,7 @@ import {
   commitCouponRedemption,
   commitCouponForFulfilledCapture,
   isCouponRefusal,
+  releaseCouponRedemption,
   reserveCouponInTx,
   settleCouponOnTerminalRefund,
 } from "../coupons/couponAuthority";
@@ -1295,6 +1296,107 @@ async function resolveLostClaim(args: {
 }
 
 /**
+ * Review 5 finding 2 — compensate a DEFINITIVE gateway refusal of a coupon
+ * checkout.
+ *
+ * The coupon slot is reserved and `paymentStarted` is fenced BEFORE the mint.
+ * A 4xx/validation refusal proves Razorpay created no order, so the slot and
+ * the fence can be returned. A timeout/5xx/network outcome does NOT prove that:
+ * the gateway may have created a payable order, so the caller must leave the
+ * reservation for retry/TTL (never release on an ambiguous mint).
+ *
+ * Slot release, the order fence and the audit row commit in ONE transaction so
+ * a crash cannot leave a released coupon with a still-fenced order (or vice
+ * versa). Best-effort relative to the original error: a compensation fault is
+ * alerted, but the caller still surfaces the gateway refusal.
+ */
+async function compensateDefinitiveCouponMintFailure(args: {
+  orderId: string;
+  idempotencyKey: string;
+  gatewayStatus: number;
+  errorMessage: string;
+  clearPaymentStarted: boolean;
+}): Promise<void> {
+  try {
+    await db.runTransaction(async (tx: any) => {
+      // Read the fence BEFORE the release writes (Firestore read-before-write).
+      const orderRef = db.collection("orders").doc(args.orderId);
+      const orderSnap = args.clearPaymentStarted ? await tx.get(orderRef) : null;
+
+      const released = await releaseCouponRedemption(
+        {
+          orderId: args.orderId,
+          paymentIntentId: args.idempotencyKey,
+          reason: "gateway_mint_refused",
+        },
+        { tx, suppressAlert: true }
+      );
+      if (released.failed) {
+        throw new Error("coupon release failed during failed-mint compensation");
+      }
+      if (!released.released) return;
+
+      let fenceCleared = false;
+      if (args.clearPaymentStarted && orderSnap?.exists) {
+        const live = (orderSnap.data() || {}) as any;
+        // Only clear the fence this attempt set: the order must still name the
+        // SAME intent and be fenced. A concurrent retire/re-mint wins.
+        if (
+          live?.onlineDraft?.paymentStarted === true &&
+          live?.couponIntentId === args.idempotencyKey
+        ) {
+          tx.set(
+            orderRef,
+            { onlineDraft: { ...live.onlineDraft, paymentStarted: false } },
+            { merge: true }
+          );
+          fenceCleared = true;
+        }
+      }
+
+      const digest = crypto
+        .createHash("sha256")
+        .update(args.idempotencyKey)
+        .digest("hex")
+        .slice(0, 24);
+      tx.set(
+        db.collection("payment_audits").doc(`aud_mint_${args.orderId}_${digest}`),
+        {
+          orderId: args.orderId,
+          action: "coupon_released_after_gateway_refusal",
+          gatewayStatus: args.gatewayStatus,
+          paymentIntentHash: digest,
+          // The provider's message is not copied into the brand-readable audit
+          // row; a hash + length keeps it correlatable without leaking text.
+          errorMessageHash: crypto
+            .createHash("sha256")
+            .update(args.errorMessage)
+            .digest("hex")
+            .slice(0, 32),
+          errorMessageLength: args.errorMessage.length,
+          fenceCleared,
+          reason: "gateway_mint_refused",
+          createdAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    });
+  } catch (err: any) {
+    console.warn(
+      "[Payments] failed-mint coupon compensation failed:",
+      err?.message || err
+    );
+    await captureErrorSnapshot({
+      source: "payments",
+      severity: "high",
+      message: `Coupon slot/fence compensation failed after a ${args.gatewayStatus} gateway refusal for order ${args.orderId} — release it manually`,
+      errorStack: err?.stack,
+      orderId: args.orderId,
+    }).catch(() => undefined);
+  }
+}
+
+/**
  * Creates a Razorpay server order with authoritative price calculation and route notes.
  */
 export async function createPaymentOrder(params: CreateOrderParams) {
@@ -1718,6 +1820,27 @@ export async function createPaymentOrder(params: CreateOrderParams) {
       if (Number.isFinite(providerStatus) && providerStatus >= 400 && providerStatus < 600) {
         wrapped.providerOrigin = "razorpay";
         wrapped.gatewayStatus = providerStatus;
+      }
+      // FINDING 2: a 4xx/validation refusal is PROOF no gateway order exists, so
+      // the coupon hold and the payment-started fence must not leak until TTL.
+      // A timeout/5xx/network failure is AMBIGUOUS — the gateway may have
+      // created a payable order — so those keep the reservation for retry/TTL.
+      const definitiveRefusal =
+        Number.isFinite(providerStatus) && providerStatus >= 400 && providerStatus < 500;
+      if (
+        definitiveRefusal &&
+        couponCode &&
+        params.orderId &&
+        db &&
+        typeof db.collection === "function"
+      ) {
+        await compensateDefinitiveCouponMintFailure({
+          orderId: params.orderId,
+          idempotencyKey,
+          gatewayStatus: providerStatus,
+          errorMessage: String(err?.message || err),
+          clearPaymentStarted: orderData.onlineDraft?.paymentStarted === false,
+        });
       }
       throw wrapped;
     }
@@ -3907,7 +4030,20 @@ export async function autoRefund(
         unsure.code = "REFUND_CAPTURE_UNKNOWN";
         throw unsure;
       }
-      if (requestedPaise === null && recordedRefundedPaise > 0 && authorityCapturePaise !== null) {
+      // Review 5 finding 5 companion: an unknown-capture partial is now stamped
+      // `partially_refunded` (honest) instead of the terminal `refunded`. A
+      // subsequent FULL request also cannot be bounded, so it must be refused
+      // for the same reason — otherwise the status change would re-open a
+      // double-refund path the old (over-stated) terminal stamp closed.
+      if (requestedPaise === null && recordedRefundedPaise > 0) {
+        if (authorityCapturePaise === null) {
+          const unsure: any = new Error(
+            "Refund amount cannot be bounded against an unknown captured total — record the capture first."
+          );
+          unsure.statusCode = 409;
+          unsure.code = "REFUND_CAPTURE_UNKNOWN";
+          throw unsure;
+        }
         const partials: any = new Error(
           `Order already has partial refunds (${recordedRefundedPaise}pa) — refund the remaining ${authorityCapturePaise - recordedRefundedPaise}pa explicitly.`
         );

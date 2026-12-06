@@ -688,10 +688,15 @@ describe("Razorpay webhook idempotency (real handler)", () => {
     const first = mockReqRes(refundPayload("evt_ref_once_1", "rfnd_1", 10000));
     await handleRazorpayWebhook(first.req, first.res);
     expect(first.out().statusCode).toBe(200);
+    // No capture amount is recorded on this legacy fixture, so a refund cannot
+    // be proven FULL. The honest state is the partial (understated) one plus
+    // the review flag — review 5 finding 5.
     expect(savedDocs["orders/order_ref_1"]).toMatchObject({
-      refundStatus: "refunded",
+      refundStatus: "partially_refunded",
       refundedTotalPaise: 10000,
       refundLedger: { rfnd_1: 10000 },
+      refundNeedsReview: true,
+      refundCaptureAmountUnknown: true,
     });
 
     // Same refund re-delivered under a DIFFERENT event id (stale-claim
