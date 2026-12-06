@@ -324,11 +324,13 @@ I will not bypass that guard.
     were retired 2026-11-30; `settlement_payments` only records a payout
     reference, it does not move money. Store the details through a secure
     owner-controlled channel, not in chat or app code.
-14. **Confirm the provisional commercial model with Aditya Dave**: whether the
-    ~2.36% Razorpay gateway fee is charged to the franchise or absorbed by
-    Panchtatva Foods, and whether completed cash sales carry the separate
-    5% + 18% GST commission. Both are implemented as branch charges pending his
-    answer; a WhatsApp query was sent on 2026-12-06.
+14. **Confirm the commercial model with Aditya Dave**: the owner decided on
+    2026-12-06 that the ~2.36% gateway fee is charged to the branch on online
+    net after refunds (a refund reverses the fee), and that completed cash AND
+    counter-UPI sales carry the separate 5% + 18% GST commission. The remaining
+    confirmation is the blended 2.36% rate across payment methods and whether
+    the fee stays charged to the branch. A WhatsApp query was sent on
+    2026-12-06.
 
 ## Production catalogue — migrated 2026-12-01
 

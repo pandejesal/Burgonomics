@@ -54,7 +54,7 @@ not customer-facing state codes.
 
 ## 3. 💳 Payment & Settlement Flow
 - **Razorpay Pre-paid**:
-  - `POST /payments/createPaymentOrder` creates the Razorpay order; the amount is recomputed server-side and the full payment is collected centrally by Panchtatva Foods. There is no per-order Route transfer: the brand retains 5% of pre-GST net food plus 18% GST on the commission and the customer-paid courier fee; provisionally (2026-12-06, pending Aditya Dave) a 2.36% gateway fee is charged to the branch and completed cash sales carry a separate 5% + GST commission. The remainder is paid to the franchise from the month-end statement (see `backend_upgrade_spec.md` §3.1).
+  - `POST /payments/createPaymentOrder` creates the Razorpay order; the amount is recomputed server-side and the full payment is collected centrally by Panchtatva Foods. There is no per-order Route transfer: the brand retains 5% of pre-GST net food plus 18% GST on the commission and the customer-paid courier fee; a 2.36% gateway fee is charged to the branch on online net after refunds, and completed cash and counter-UPI sales carry a separate 5% + GST commission. The remainder is paid to the franchise from the month-end statement (see `backend_upgrade_spec.md` §3.1).
   - The **`payment.captured` webhook is the authoritative confirmation**: it writes the `CONFIRMED` literal (never `accepted`) and pushes KOT once. Client `verifyPayment` is a guarded, idempotent shim for the same path.
 - **Cash / Pay at Counter**:
   - Order confirmed directly with `payment.status: 'pending'`, settled at counter or doorstep.
