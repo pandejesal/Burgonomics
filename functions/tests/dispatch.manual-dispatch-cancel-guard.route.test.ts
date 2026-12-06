@@ -155,9 +155,11 @@ let baseUrl: string;
 let fetchSpy: any;
 
 function seedLiveBorzoOrder(over: Record<string, any> = {}) {
-  // F06: requireRole now fail-closes on `users/{uid}.active`, so the staff
-  // identity this suite drives must have an ACTIVE profile.
+  // F06 + review-5 finding 1: requireRole requires an ACTIVE `users/{uid}`
+  // profile AND a matching `admins/{uid}` registry role (the registry is the
+  // role authority; claims only confirm it).
   h.savedDocs["users/staff_guard_1"] = { role: "branch_staff", active: true };
+  h.savedDocs["admins/staff_guard_1"] = { role: "branch_staff", branchIds: ["branch_guard_1"] };
   h.savedDocs[`orders/${ORDER_ID}`] = {
     id: ORDER_ID,
     branchId: "branch_guard_1",

@@ -166,6 +166,24 @@ export const config = {
   appCheck: {
     enforcement: process.env.APP_CHECK_ENFORCEMENT === "true",
   },
+  auth: {
+    /**
+     * MIGRATION-ONLY escape hatch (review-5 finding 1).
+     *
+     * `requireRole` treats `admins/{uid}` as the sole role authority so a
+     * registry-only demotion takes effect on the next request instead of
+     * surviving until the ID token expires. Production currently has ZERO
+     * `admins/*` rows, which would leave nobody able to call
+     * `/auth/assignRole` to seed the registry.
+     *
+     * Default FALSE everywhere. An operator may set ALLOW_LEGACY_CLAIM_ADMIN=true
+     * for a one-time bootstrap (dev/test, or a supervised production seed) and
+     * must unset it immediately afterwards. Every use is logged by name; see
+     * `requireRole` in core/middleware.ts. Never leave this on: while it is on,
+     * a still-valid brand/role CLAIM is admitted without a registry row.
+     */
+    allowLegacyClaimAdmin: process.env.ALLOW_LEGACY_CLAIM_ADMIN === "true",
+  },
   mock: {
     paymentGateway: explicitMock(process.env.MOCK_PAYMENT_GATEWAY),
     porterDispatch: explicitMock(process.env.MOCK_PORTER_DISPATCH),

@@ -88,16 +88,55 @@ export async function optionalAuth(
   next();
 }
 
+/** A parsed `admins/{uid}` registry row, or `null` when the read itself failed. */
+interface AdminRegistryRow {
+  exists: boolean;
+  role?: string;
+  active?: unknown;
+}
+
+/**
+ * Reads the authoritative role registry. `null` means "the read failed", which
+ * callers must treat as fail-closed — never as "no row".
+ */
+async function readAdminRegistry(uid: string): Promise<AdminRegistryRow | null> {
+  try {
+    const snap = await db.collection("admins").doc(uid).get();
+    if (!snap.exists) return { exists: false };
+    const data = (snap.data() || {}) as Record<string, unknown>;
+    return {
+      exists: true,
+      role: typeof data.role === "string" ? data.role : undefined,
+      active: data.active,
+    };
+  } catch (err: any) {
+    console.warn("[Auth] admins registry lookup failed:", err?.message || err);
+    return null;
+  }
+}
+
 /**
  * Role-Based Access Control (RBAC) middleware.
- * Checks if authenticated caller has one of the allowed roles in custom claims or admins collection.
  *
- * F06: "which role" is not sufficient — the account must also be ACTIVE. Every
- * admission path (claim, brand bypass, admins fallback) passes through the same
- * activation gate, so a stale claim and a registry doc are equally unable to
- * override a suspension. The gate runs LAZILY: it is only reached on a path that
- * would otherwise have admitted, so a caller whose role test already fails pays
- * no extra document read (and customer routes never call this middleware).
+ * ROLE AUTHORITY (review-5 finding 1): `admins/{uid}` — not the ID token — is
+ * the sole source of a staff role. The token claim is an identity assertion, not
+ * a privilege grant: a caller is never admitted on claim alone. That is what
+ * makes a registry-only demotion effective on the next request instead of
+ * surviving until the token expires, and it mirrors Firestore's registry-only
+ * `hasRole()`.
+ *
+ * F06: "which role" is not sufficient — the account must also be ACTIVE. The
+ * registry row must not carry `active === false` (an explicit suspension mirror)
+ * and `users/{uid}.active` must be true (the server-owned suspension state).
+ * The users read runs LAZILY: only on a path that would otherwise have been
+ * admitted, so a caller whose role test already fails pays no extra read (and
+ * customer routes never call this middleware).
+ *
+ * MIGRATION FALLBACK: production has zero `admins/*` rows today, so a
+ * registry-only rule would leave nobody able to call `/auth/assignRole` to seed
+ * the first one. With `ALLOW_LEGACY_CLAIM_ADMIN=true` (default false) a MISSING
+ * registry row falls back to the token claim, and every such admission is logged
+ * by name. It is a one-time bootstrap switch, never a steady state.
  */
 export function requireRole(allowedRoles: string[]) {
   return async (req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> => {
@@ -106,16 +145,25 @@ export function requireRole(allowedRoles: string[]) {
       return;
     }
 
-    const userRole = req.user.role as string | undefined;
-    const isBrandAdmin =
+    const uid = req.user.uid;
+    const claimRole =
+      typeof req.user.role === "string" ? (req.user.role as string) : undefined;
+    const isBrandClaim =
       req.user.isBrandAdmin === true ||
-      userRole === "brand_owner" ||
-      userRole === "developer";
+      claimRole === "brand_owner" ||
+      claimRole === "developer";
 
-    // One profile read per staff request; a suspension is denied far more often
-    // than it is wasted, and this is the only way to stop an ALREADY-ISSUED token.
+    // The registry read is the FIRST decision input: claims alone admit nobody.
+    const registry = await readAdminRegistry(uid);
+    if (!registry) {
+      res.status(403).json({ error: "Forbidden: Insufficient privileges for this operation" });
+      return;
+    }
+
+    // One profile read per admitted staff request; this is the only way to stop
+    // an ALREADY-ISSUED token after the profile was suspended.
     const admitIfActive = async (): Promise<void> => {
-      if (!(await isAccountActive(req.user!.uid))) {
+      if (!(await isAccountActive(uid))) {
         res.status(403).json({
           code: "ACCOUNT_SUSPENDED",
           error:
@@ -126,37 +174,52 @@ export function requireRole(allowedRoles: string[]) {
       next();
     };
 
-    if (isBrandAdmin) {
-      await admitIfActive();
-      return;
-    }
-
-    if (userRole && allowedRoles.includes(userRole)) {
-      await admitIfActive();
-      return;
-    }
-
-    // Fallback: check admins collection if claims not yet refreshed
-    try {
-      const adminDoc = await db.collection("admins").doc(req.user.uid).get();
-      if (adminDoc.exists) {
-        const adminData = adminDoc.data();
-        const role = adminData?.role as string | undefined;
-        if (
-          role &&
-          (allowedRoles.includes(role) ||
-            role === "brand_owner" ||
-            role === "developer")
-        ) {
-          await admitIfActive();
-          return;
-        }
+    if (!registry.exists) {
+      // No registry row. Default deny; the documented bootstrap flag is the only
+      // way through, and it is loud.
+      const legacyEnabled = config.auth.allowLegacyClaimAdmin;
+      const claimAdmits =
+        isBrandClaim || (claimRole !== undefined && allowedRoles.includes(claimRole));
+      if (legacyEnabled && claimAdmits) {
+        console.warn(
+          `[Auth] LEGACY CLAIM ADMIN admission uid=${uid} role=${claimRole ?? "(none)"} ` +
+            `brandClaim=${isBrandClaim} env=${process.env.BURGONOMICS_ENV || process.env.NODE_ENV || "unknown"} ` +
+            `— admins/${uid} registry row is missing. Unset ALLOW_LEGACY_CLAIM_ADMIN once the registry is seeded.`
+        );
+        await admitIfActive();
+        return;
       }
-    } catch {
-      // Fallback check failed
+      res.status(403).json({ error: "Forbidden: Insufficient privileges for this operation" });
+      return;
     }
 
-    res.status(403).json({ error: "Forbidden: Insufficient privileges for this operation" });
+    // An explicit suspension on the registry row denies before anything else.
+    if (registry.active === false) {
+      res.status(403).json({
+        code: "ACCOUNT_SUSPENDED",
+        error:
+          "Forbidden: this account is suspended. Contact a brand owner to restore access.",
+      });
+      return;
+    }
+
+    const registryRole = registry.role;
+    const registryIsBrandAdmin =
+      registryRole === "brand_owner" || registryRole === "developer";
+    // The registry role decides. The token claim is NOT consulted for privilege
+    // (it may only confirm identity), so a stale brand claim opposite a demoted
+    // registry row grants nothing beyond the registry's role — mirroring
+    // Firestore's registry-only hasRole().
+    const registryAdmits =
+      registryRole !== undefined &&
+      (allowedRoles.includes(registryRole) || registryIsBrandAdmin);
+
+    if (!registryAdmits) {
+      res.status(403).json({ error: "Forbidden: Insufficient privileges for this operation" });
+      return;
+    }
+
+    await admitIfActive();
   };
 }
 

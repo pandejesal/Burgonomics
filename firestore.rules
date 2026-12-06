@@ -224,16 +224,35 @@ service cloud.firestore {
     // outlet, so `{active: true}` on a staff-closed branch passed every existing
     // conjunct. The guard is a top-level conjunct so it binds the brand arm too:
     // on UPDATE no shipped client path moves the gate, for any role.
-    // CREATE IS NOT COVERED (known, deliberate gap): `allow create` below only
-    // requires storeStatusMarkerAbsentOnCreate(), so a brand client can still
-    // birth an outlet already `active: true` / `status: 'active'`, skipping
-    // POST /stores/setOperatingStatus. Not gated here because onboarding creates
-    // a branch before its gate is decided and there is no evidence yet that
-    // refusing those keys on create would not break launch.
+    //
+    // CREATE (review-5 finding 5): the same gate is now clamped at birth by
+    // branchGateFieldsAbsentOnCreate() below. The previous rule allowed a brand
+    // client to create an outlet already `active: true` / `status: 'active'`,
+    // skipping POST /stores/setOperatingStatus. Outlets are created in a launch
+    // lifecycle (coming_soon/paused, or no status at all) and LAUNCHED through
+    // that route; see the `branches` create arm.
     function branchGateFieldsUnchanged() {
       return !request.resource.data.diff(resource.data).affectedKeys().hasAny(['active'])
         && (
           !request.resource.data.diff(resource.data).affectedKeys().hasAny(['status'])
+          || (
+            request.resource.data.get('status', null) is string
+            && ['coming_soon', 'paused'].hasAny([request.resource.data.get('status', '')])
+          )
+        );
+    }
+
+    // Review-5 finding 5: a branch is BORN in a launch state, never already
+    // active. `active` may be absent or explicitly false; `status` may be
+    // absent or one of the two lifecycle values. 'active'/'inactive' are gate
+    // MIRRORS written by POST /stores/setOperatingStatus, not initial state.
+    function branchGateFieldsAbsentOnCreate() {
+      return (
+        !request.resource.data.keys().hasAny(['active'])
+        || request.resource.data.active == false
+      )
+        && (
+          !request.resource.data.keys().hasAny(['status'])
           || (
             request.resource.data.get('status', null) is string
             && ['coming_soon', 'paused'].hasAny([request.resource.data.get('status', '')])
@@ -695,36 +714,46 @@ service cloud.firestore {
     // the `branches` onWrite mirror trigger if a legacy caller still sends one.
     match /branches/{branchId} {
       allow read: if isStaff();
-      allow create: if isBrandOwner() && storeStatusMarkerAbsentOnCreate();
+      // Review-5 finding 5: creation cannot pre-open the gate. A branch is born
+      // in a launch lifecycle and activated through POST
+      // /stores/setOperatingStatus (see branchGateFieldsAbsentOnCreate).
+      allow create: if isBrandOwner()
+        && storeStatusMarkerAbsentOnCreate()
+        && branchGateFieldsAbsentOnCreate();
       // C11 round C: an active staff close may only be resolved by the server
       // route, never by a client "open"/"busy" save or a full replace that drops
       // the marker. G4: nor by clearing the marker itself.
       // sec/rules-branch-customer-gate: nor by flipping the customer gate
       // (`active` / a `status` gate mirror) which the denylist below and
       // branchGateFieldsUnchanged() now refuse for EVERY client role.
+      //
+      // Review-5 finding 6: the SECRET denylist now binds BOTH arms. The brand
+      // arm used to bypass it, so a brand client could still re-plant the
+      // Petpooja identifiers on the operator-readable directory document even
+      // though the Partner app routes them to branch_secrets.
+      //
+      // The COMMERCIAL (money) keys stay brand-writable on purpose: F9 makes
+      // money config a brand-only decision, and the brand team's settlement
+      // console legitimately edits `monthlyFee`/`settlementFee`. A branch role
+      // may not move them (see the scoped arm below).
       allow update: if storeStatusMarkerUnchanged() && !branchReopenOnUpdate()
-        && branchGateFieldsUnchanged() && (
-        isBrandOwner() || (
-        ownsBranch(branchId) &&
-        courierCodSnapshot(request.resource.data) == courierCodSnapshot(resource.data) &&
-        !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+        && branchGateFieldsUnchanged()
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
           // SEC-11: these never belong on a branch document any more. The
           // retired Route account id is refused too, so it cannot be re-planted.
-          'razorpayAccountId', 'petpooja', 'petpoojaStoreId', 'restIDs', 'servicedRadiusKm',
-          // F9: money config is brand-only. A branch may not move its own
-          // monthly fee or packaging price.
-          'monthlyFee', 'settlementFee', 'packaging', 'packagingFee', 'royaltyPercentage', 'brandRoyaltyPercent',
-          // The customer gate. `active` is the outlet's on/off switch that
-          // settlementMath/resolveStoreWrite/POS-sync membership read, and
-          // `status` carries its lifecycle mirror. Only
-          // POST /stores/setOperatingStatus (Admin SDK) moves either. `status`
-          // is NOT in this denylist: its two lifecycle values (coming_soon/
-          // paused) stay writable, and branchGateFieldsUnchanged() is an
-          // ALLOWLIST over exactly those two - every other value, in any case
-          // or spacing, is refused for a client write.
-          'active'
+          'razorpayAccountId', 'petpooja', 'petpoojaStoreId', 'restIDs'
         ])
-      ));
+        && (
+          isBrandOwner() || (
+            ownsBranch(branchId) &&
+            courierCodSnapshot(request.resource.data) == courierCodSnapshot(resource.data) &&
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+              // The delivery radius and all commercial terms are brand-only.
+              'servicedRadiusKm',
+              'monthlyFee', 'settlementFee', 'packaging', 'packagingFee', 'royaltyPercentage', 'brandRoyaltyPercent'
+            ])
+          )
+        );
       allow delete: if isBrandOwner();
     }
 
@@ -1281,26 +1310,13 @@ service cloud.firestore {
         isAuthenticated() && resource.data.customerId == request.auth.uid
       ) || hasRole(['support'])
       || regionalOrderRead(resource.data.branchId);
-      // Loop 7: create allowlist â€” a client must not self-set status/
-      // resolution/priority/assignedTo or money-action fields (resolutionAction,
-      // refundAmount, refundResult, couponCode, amount) at birth; those are
-      // server-owned via POST /tickets/* (functions), never through a client
-      // write that could escalate/resolve its own ticket.
-      // Hardening: 'priority' and 'assignedTo' removed from the allowlist â€”
-      // grep found NO client create path (partner useTickets.createTicket
-      // goes through POST /tickets/create via partnerFunctionsApi; the core
-      // app never writes tickets), so the fields are server-stamped only.
-      allow create: if isAuthenticated()
-        && request.resource.data.customerId == request.auth.uid
-        && request.resource.data.branchId is string
-        && request.resource.data.branchId.size() > 0
-        && request.resource.data.keys().hasOnly([
-          'ticketNumber', 'subject', 'description', 'message', 'title',
-          'category', 'type', 'branchId', 'orderId', 'customerId', 'customerName',
-          'customerPhone', 'status', 'targetTier',
-          'branchReminderSent', 'createdAt', 'updatedAt'
-        ])
-        && request.resource.data.status == 'open';
+      // Review-5 finding 3: creation is SERVER-ONLY. A client create bypassed
+      // order binding (`assertCreateOrderBinding`), the caller-bound evidence
+      // URL check, and the per-customer spam guards that POST /tickets/create
+      // enforces. Both shipped clients already create through that route
+      // (core supportService.ts:328; partner useTickets -> partnerFunctionsApi),
+      // and the server writes with the Admin SDK, which bypasses these rules.
+      allow create: if false;
       // Loop 7: staff update field mask â€” direct client writes may advance
       // workflow (status/resolution/assignedTo/timeline) but money-action and
       // identity fields resolve server-side only (POST /tickets/resolve).
@@ -1321,20 +1337,9 @@ service cloud.firestore {
         isAuthenticated() && resource.data.customerId == request.auth.uid
       ) || hasRole(['support'])
       || regionalOrderRead(resource.data.branchId);
-      // Loop 7: same create allowlist + staff update mask as support_tickets
-      // (legacy collection, same threat model). 'priority'/'assignedTo' are
-      // server-stamped only (POST /tickets/create) â€” see support_tickets note.
-      allow create: if isAuthenticated()
-        && request.resource.data.customerId == request.auth.uid
-        && request.resource.data.branchId is string
-        && request.resource.data.branchId.size() > 0
-        && request.resource.data.keys().hasOnly([
-          'ticketNumber', 'subject', 'description', 'message', 'title',
-          'category', 'type', 'branchId', 'orderId', 'customerId', 'customerName',
-          'customerPhone', 'status', 'targetTier',
-          'branchReminderSent', 'createdAt', 'updatedAt'
-        ])
-        && request.resource.data.status == 'open';
+      // Review-5 finding 3: same server-only creation contract as
+      // support_tickets above (legacy collection, same threat model).
+      allow create: if false;
       // Same helper, legacy mirror â€” the masks are mechanically identical.
       allow update: if (isBrandOwner() && ticketWorkflowUpdateOnly()) || (
         isBranchOwner() && ownsBranch(resource.data.branchId) &&
@@ -1647,9 +1652,17 @@ service cloud.firestore {
     // ADMINS & APP SETTINGS
     // =========================================================================
 
+    // ROLE REGISTRY — READ is self/brand; WRITE is server-only (review-5
+    // finding 2). A brand client could previously `setDoc(admins/{uid})`
+    // directly, which skipped every guard `setUserCustomClaims` owns: role
+    // validation, the audit row, the claims mirror, and refresh-token
+    // revocation. Role and suspension changes now travel ONLY through
+    // POST /auth/assignRole, /auth/revokeRole and /auth/suspendStaff (Admin SDK,
+    // which bypasses these rules). No client lane exists: the partner app only
+    // READS its own registry row (authStore.ts / adminAuthService.ts).
     match /admins/{uid} {
       allow read: if isUser(uid) || isBrandOwner();
-      allow write: if isBrandOwner();
+      allow write: if false;
     }
 
     // Admin session tracking + session listing.

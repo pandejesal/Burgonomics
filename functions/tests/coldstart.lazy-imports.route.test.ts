@@ -235,19 +235,19 @@ describe("cold start does not parse route-specific stacks", () => {
 });
 
 describe("each stack is fetched on demand by its own route", () => {
-  it("/settlements/list loads the settlement stack (and answers its typed refusal)", async () => {
-    // F06: the route now mounts the suspension-aware requireRole gate, so the
-    // caller needs an ACTIVE users/{uid} profile to reach the deferred handler.
-    // The admins/{uid} registry row stays absent, which is what makes the
-    // service refuse with its own code below.
+  it("/settlements/list loads the settlement stack", async () => {
+    // Review-5 finding 1: `requireRole` now requires an ACTIVE profile AND a
+    // matching `admins/{uid}` registry row (the registry is the role authority).
+    // Seed both so the request reaches the deferred handler; the empty
+    // settlements collection then produces an honest empty list.
     await h.db.collection("users").doc("u_brand").set({ active: true });
+    await h.db.collection("admins").doc("u_brand").set({ role: "brand_owner" });
 
     const response = await post("/settlements/list", { monthKey: "2026-11" }, "brand-token");
-    // The caller holds no registry row (admins/{uid} is absent in the double),
-    // so the real service refuses with its own code — proof the lazy import
-    // resolved and the handler ran, not a module-resolution failure.
-    expect(response.status).toBe(403);
-    expect(await response.json()).toMatchObject({ code: "SETTLEMENT_FORBIDDEN" });
+    // The handler ran and returned the (empty) statement list — proof the lazy
+    // import resolved, not a module-resolution failure.
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ monthKey: "2026-11", statements: [] });
     expect(h.loaded).toContain("settlements.exported");
     expect(h.loaded).toContain("settlements.routes");
   });

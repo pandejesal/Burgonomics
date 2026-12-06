@@ -525,16 +525,63 @@ export async function createTicket(input: CreateTicketInput & { caller?: TicketC
 }
 
 /**
+ * Display-name resolution for a ticket message (review-5 finding 4).
+ *
+ * `senderName` used to be whatever the caller put in the request body, so a
+ * customer could post as "Burgonomics Support" inside their own thread. The
+ * display name is now derived from the SERVER-READ profile: `admins/{uid}`
+ * first for staff (the registry carries the operator's real name), then
+ * `users/{uid}`. The body value is ignored entirely.
+ *
+ * Reads are best-effort: a missing document or a read failure falls back to the
+ * role label, never to caller input and never to a thrown write.
+ */
+const MAX_SENDER_NAME_LENGTH = 120;
+
+function firstStoredName(data: Record<string, unknown> | undefined): string | null {
+  for (const key of ["fullName", "name", "displayName"] as const) {
+    const value = data?.[key];
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      if (trimmed) return trimmed.slice(0, MAX_SENDER_NAME_LENGTH);
+    }
+  }
+  return null;
+}
+
+async function resolveTicketSenderName(uid: string, role: string): Promise<string> {
+  const isStaff = STAFF_ROLES.has(role);
+  const collections = isStaff ? ["admins", "users"] : ["users"];
+  for (const collectionName of collections) {
+    try {
+      const snap = await db.collection(collectionName).doc(uid).get();
+      if (!snap.exists) continue;
+      const name = firstStoredName(snap.data() as Record<string, unknown>);
+      if (name) return name;
+    } catch (err: any) {
+      console.warn(
+        `[Tickets] sender name lookup failed for ${collectionName}/${uid}:`,
+        err?.message || err
+      );
+    }
+  }
+  return isStaff ? "Staff" : "Customer";
+}
+
+/**
  * Adds a message or reply to a support ticket thread.
  *
  * B5-S1 reply honesty: sender identity/role are server-derived from the
  * verified caller when present — a body-supplied senderRole can no longer
- * flip a customer reply into a staff reply (or vice versa). Empty/overlong
- * text is rejected, never silently stored.
+ * flip a customer reply into a staff reply (or vice versa). The DISPLAY NAME is
+ * likewise server-derived from the stored profile (review-5 finding 4); a
+ * caller-chosen `senderName` is ignored. Empty/overlong text is rejected, never
+ * silently stored.
  */
 export async function addTicketMessage(params: {
   ticketId: string;
   senderId: string;
+  /** Accepted for wire compatibility only — IGNORED; the name is server-derived. */
   senderName?: string;
   senderRole: string;
   text: string;
@@ -543,7 +590,6 @@ export async function addTicketMessage(params: {
   const { ticketId, text, caller } = params;
   const senderId = caller?.uid || params.senderId;
   const senderRole = caller?.role || params.senderRole;
-  const senderName = params.senderName || (senderRole === "customer" ? "Customer" : "Staff");
   if (!ticketId || !senderId) {
     throw serviceError("TICKET_INVALID_INPUT", "Ticket message: missing ticketId/senderId", 400);
   }
@@ -590,6 +636,10 @@ export async function addTicketMessage(params: {
   // stored event, so a retried request (or a replayed caller) cannot page the
   // customer twice for the same message.
   const messageId = `msg_${crypto.randomUUID()}`;
+
+  // Derived AFTER the visibility check so an unauthorised caller cannot probe
+  // profile existence through this path.
+  const senderName = await resolveTicketSenderName(senderId, senderRole);
 
   const event: TicketTimelineEvent = {
     id: messageId,

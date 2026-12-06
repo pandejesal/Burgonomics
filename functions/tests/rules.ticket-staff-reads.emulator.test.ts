@@ -325,4 +325,28 @@ describe.each(COLLECTIONS)("%s read arms", (collectionId) => {
     // Positive control: the seeded rows are still there.
     expect(await clientGet(`${collectionId}/ticket_branch_one`, TOKENS.brand)).toBe(200);
   });
+
+  it("denies a direct CUSTOMER create — creation is server-only", async () => {
+    // Review-5 finding 3: the rules used to admit a customer-authored create,
+    // which skipped POST /tickets/create's order binding, evidence-URL check
+    // and per-customer spam guards. The server writes with the Admin SDK.
+    expect(
+      await clientCreate(
+        collectionId,
+        "ticket_client_created",
+        ticket("client_created", BRANCH_IN, CUSTOMER, 1_700_000_040_000),
+        TOKENS.customer
+      )
+    ).toBe(403);
+    // Brand cannot client-create either: the same server-only contract holds
+    // for every client role.
+    expect(
+      await clientCreate(
+        collectionId,
+        "ticket_brand_created",
+        ticket("brand_created", BRANCH_IN, CUSTOMER, 1_700_000_050_000),
+        TOKENS.brand
+      )
+    ).toBe(403);
+  });
 });

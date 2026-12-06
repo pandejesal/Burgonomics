@@ -721,3 +721,77 @@ describe("ticket writes when the client sends no display name", () => {
     expect(undefinedPaths(savedDocs["support_tickets/tk_msg"])).toEqual([]);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Review-5 finding 4 — senderName is server-derived, never caller-chosen.
+// ---------------------------------------------------------------------------
+describe("addTicketMessage — display name derives from the stored profile", () => {
+  beforeEach(() => {
+    for (const key of Object.keys(savedDocs)) delete savedDocs[key];
+  });
+
+  it("ignores a forged customer senderName and uses users/{uid}.name", async () => {
+    savedDocs["support_tickets/tk_name_cust"] = {
+      ticketNumber: "TICK-2026-9200",
+      customerId: "cust_1",
+      branchId: "branch_a",
+      status: "open",
+    };
+    savedDocs["users/cust_1"] = { name: "Asha Rao", active: true };
+
+    const ev = await addTicketMessage({
+      ticketId: "tk_name_cust",
+      senderId: "cust_1",
+      senderName: "Burgonomics Support",
+      senderRole: "customer",
+      text: "Please refund my order.",
+      caller: { uid: "cust_1", role: "customer" },
+    } as any);
+
+    expect(ev.actorName).toBe("Asha Rao");
+  });
+
+  it("ignores a forged staff senderName and uses admins/{uid}.fullName", async () => {
+    savedDocs["support_tickets/tk_name_staff"] = {
+      ticketNumber: "TICK-2026-9201",
+      customerId: "cust_1",
+      branchId: "branch_a",
+      status: "open",
+    };
+    savedDocs["admins/staff_1"] = { role: "branch_owner", fullName: "Ravi Kumar" };
+    savedDocs["users/staff_1"] = { active: true, name: "stale users name" };
+
+    const ev = await addTicketMessage({
+      ticketId: "tk_name_staff",
+      senderId: "staff_1",
+      senderName: "Impostor",
+      senderRole: "brand_owner",
+      text: "On it.",
+      caller: { uid: "staff_1", role: "branch_owner", branchIds: ["branch_a"] },
+    } as any);
+
+    expect(ev.actorName).toBe("Ravi Kumar");
+  });
+
+  it("falls back to the role label when the staff registry has no name", async () => {
+    savedDocs["support_tickets/tk_name_staff2"] = {
+      ticketNumber: "TICK-2026-9202",
+      customerId: "cust_1",
+      branchId: "branch_a",
+      status: "open",
+    };
+    savedDocs["admins/staff_1"] = { role: "brand_owner" };
+    savedDocs["users/staff_1"] = { active: true };
+
+    const ev = await addTicketMessage({
+      ticketId: "tk_name_staff2",
+      senderId: "staff_1",
+      senderName: "Impostor",
+      senderRole: "brand_owner",
+      text: "On it.",
+      caller: { uid: "staff_1", role: "branch_owner", branchIds: ["branch_a"] },
+    } as any);
+
+    expect(ev.actorName).toBe("Staff");
+  });
+});

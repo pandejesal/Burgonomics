@@ -39,7 +39,11 @@ const h = vi.hoisted(() => {
     get: async () =>
       path.startsWith("users/")
         ? { exists: true, data: () => ({ active: true }) }
-        : { exists: false, data: () => undefined },
+        : // Review-5 finding 1: the admins registry decides the role; seed the
+          // matching `support` row the token claims.
+          path.startsWith("admins/")
+          ? { exists: true, data: () => ({ role: "support" }) }
+          : { exists: false, data: () => undefined },
     set: async () => undefined,
     collection: (name: string) => collection(`${path}/${name}`),
   });

@@ -81,6 +81,20 @@ async function clientPatch(path: string, field: string, value: any, token: strin
   return res.status;
 }
 
+async function clientCreate(
+  collectionId: string,
+  documentId: string,
+  fields: Record<string, any>,
+  token: string
+): Promise<number> {
+  const res = await fetch(`${BASE}/${collectionId}?documentId=${documentId}`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ fields }),
+  });
+  return res.status;
+}
+
 async function staffProfile(uid: string, role: string, branchId: string): Promise<void> {
   await Promise.all([
     seed(`admins/${uid}`, { role: str(role), branchId: str(branchId), active: bool(true) }),
@@ -186,5 +200,133 @@ describe("no client may write the identifiers onto a branch", () => {
     expect(
       await clientPatch("branches/branch_one", "acceptingOrdersStatus", str("closed"), TOKENS.ownOwner)
     ).toBe(200);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Review-5 finding 6 — the secret denylist binds the BRAND arm too.
+// ---------------------------------------------------------------------------
+describe("the brand arm cannot re-plant the identifiers either", () => {
+  it("denies a BRAND owner planting petpoojaStoreId on the operator-readable branch", async () => {
+    expect(
+      await clientPatch("branches/branch_one", "petpoojaStoreId", str("PP_HIJACK"), TOKENS.brand)
+    ).toBe(403);
+  });
+
+  it("denies the BRAND owner the credential map, the restID list and the retired Route id", async () => {
+    expect(
+      await clientPatch("branches/branch_one", "petpooja", map({ appKey: str("stolen") }), TOKENS.brand)
+    ).toBe(403);
+    expect(
+      await clientPatch("branches/branch_one", "restIDs", arr([str("PP_OTHER")]), TOKENS.brand)
+    ).toBe(403);
+    expect(
+      await clientPatch("branches/branch_one", "razorpayAccountId", str("acc_retired_1"), TOKENS.brand)
+    ).toBe(403);
+  });
+
+  it("still allows the BRAND owner the brand-only commercial terms (F9)", async () => {
+    expect(
+      await clientPatch("branches/branch_one", "settlementFee", { integerValue: "9999" }, TOKENS.brand)
+    ).toBe(200);
+  });
+
+  it("still denies a BRANCH owner the commercial terms", async () => {
+    expect(
+      await clientPatch(
+        "branches/branch_one",
+        "settlementFee",
+        { integerValue: "1" },
+        TOKENS.ownOwner
+      )
+    ).toBe(403);
+  });
+
+  it("still allows the BRAND owner an ordinary branch edit (positive control)", async () => {
+    expect(
+      await clientPatch("branches/branch_one", "name", str("Surat Adajan (renamed)"), TOKENS.brand)
+    ).toBe(200);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Review-5 finding 5 — a branch cannot be CREATED already active.
+// ---------------------------------------------------------------------------
+describe("branch create cannot pre-open the customer gate", () => {
+  const baseBranch = (overrides: Record<string, any> = {}) => ({
+    name: str("New Outlet"),
+    city: str("Surat"),
+    address: str("Somewhere"),
+    phone: str("+912610000000"),
+    ...overrides,
+  });
+
+  it("denies a brand create that sets active: true", async () => {
+    expect(
+      await clientCreate(
+        "branches",
+        "branch_born_open",
+        baseBranch({ active: bool(true), status: str("coming_soon") }),
+        TOKENS.brand
+      )
+    ).toBe(403);
+  });
+
+  it("denies a brand create with the active lifecycle mirror as status", async () => {
+    expect(
+      await clientCreate(
+        "branches",
+        "branch_born_active_status",
+        baseBranch({ active: bool(false), status: str("active") }),
+        TOKENS.brand
+      )
+    ).toBe(403);
+  });
+
+  it("denies an unrecognised initial lifecycle status (fail closed)", async () => {
+    expect(
+      await clientCreate(
+        "branches",
+        "branch_born_weird_status",
+        baseBranch({ active: bool(false), status: str("OPEN") }),
+        TOKENS.brand
+      )
+    ).toBe(403);
+  });
+
+  it("allows a launch-state create (coming_soon / paused)", async () => {
+    expect(
+      await clientCreate(
+        "branches",
+        "branch_born_coming_soon",
+        baseBranch({ active: bool(false), status: str("coming_soon") }),
+        TOKENS.brand
+      )
+    ).toBe(200);
+    expect(
+      await clientCreate(
+        "branches",
+        "branch_born_paused",
+        baseBranch({ active: bool(false), status: str("paused") }),
+        TOKENS.brand
+      )
+    ).toBe(200);
+  });
+
+  it("allows a branch created with no gate fields at all (legacy onboarding shape)", async () => {
+    expect(
+      await clientCreate("branches", "branch_born_bare", baseBranch(), TOKENS.brand)
+    ).toBe(200);
+  });
+
+  it("denies a non-brand caller creating a branch", async () => {
+    expect(
+      await clientCreate(
+        "branches",
+        "branch_born_by_staff",
+        baseBranch({ active: bool(false), status: str("coming_soon") }),
+        TOKENS.ownOwner
+      )
+    ).toBe(403);
   });
 });

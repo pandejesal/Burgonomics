@@ -265,9 +265,10 @@ beforeEach(() => {
   h.verifyIdToken.mockClear();
   posFetch.mockClear();
   posMode = "accepted_no_id";
-  // F06: requireRole fail-closes on `users/{uid}.active`, so the staff identity
-  // driving these routes needs an ACTIVE profile document.
+  // F06 + review-5 finding 1: requireRole requires an ACTIVE `users/{uid}`
+  // profile AND a matching `admins/{uid}` registry role.
   h.savedDocs["users/staff_kot_1"] = { role: "branch_staff", active: true };
+  h.savedDocs["admins/staff_kot_1"] = { role: "branch_staff" };
   seedBranch();
 });
 

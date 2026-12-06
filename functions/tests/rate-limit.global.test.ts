@@ -61,6 +61,14 @@ const h = vi.hoisted(() => {
       if (path.startsWith("users/") && !path.includes("/device_prefs/")) {
         return { exists: true, data: () => ({ active: true }) };
       }
+      // Review-5 finding 1: the admins registry decides the role. Staff
+      // fixtures are the `uid_rl_staff*` uids; customers have no registry row.
+      if (path.startsWith("admins/")) {
+        const uid = path.slice("admins/".length);
+        return uid.startsWith("uid_rl_staff")
+          ? { exists: true, data: () => ({ role: "brand_owner" }) }
+          : { exists: false, data: () => undefined };
+      }
       return { exists: false, data: () => undefined };
     },
     set: async (value: unknown) => {

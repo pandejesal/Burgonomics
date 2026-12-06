@@ -222,8 +222,18 @@ beforeEach(() => {
   h.queries.length = 0;
   h.failQueriesWith(null);
 
-  // `requireRole` admits only an ACTIVE staff profile (`users/{uid}.active`).
-  for (const uid of ["u_brand", "u_regional", "u_staff", "u_owner", "u_branchless"]) {
+  // `requireRole` admits only when the `admins/{uid}` registry role MATCHES the
+  // token claim and the profile is ACTIVE (`users/{uid}.active`). The registry is
+  // the role authority; a claim alone no longer admits (review-5 finding 1).
+  const staff: Array<[string, string]> = [
+    ["u_brand", "brand_owner"],
+    ["u_regional", "regional_manager"],
+    ["u_staff", "branch_staff"],
+    ["u_owner", "branch_owner"],
+    ["u_branchless", "branch_staff"],
+  ];
+  for (const [uid, role] of staff) {
+    h.docs.set(`admins/${uid}`, { role });
     h.docs.set(`users/${uid}`, { active: true });
   }
 });
