@@ -15,15 +15,15 @@ import {
 } from "../src/modules/settlements/settlementMath";
 
 /**
- * Owner decision 2026-12-06 (provisional, pending Aditya Dave's confirmation):
+ * Owner decision 2026-12-06 (r3):
  *
- *  - a completed cash sale carries the SAME 5% + 18% GST commission as an online
- *    order, on the pre-GST food base, counted across the month's cash total and
- *    settled as its OWN line in the same statement;
+ *  - a completed cash sale AND a completed branch-UPI counter sale carry the
+ *    SAME 5% + 18% GST commission as an online order, on the pre-GST food base,
+ *    counted across the month's counter total and settled as its OWN line;
  *  - the ~2.36% Razorpay gateway fee (2% + 18% GST) is charged to the BRANCH, on
- *    the processed online amount.
+ *    the online net after refunds (a refund reverses the fee too).
  *
- * Cash food money itself still stays with the branch: only the commission and
+ * Counter food money itself still stays with the branch: only the commission and
  * the recovered courier fee cross the statement.
  */
 const NOV = settlementMonthBounds("2026-11");
@@ -166,7 +166,7 @@ describe("cash commission (owner decision 2026-12-06)", () => {
     expect(statement.notes.join(" ")).not.toContain("Online money did not cover");
   });
 
-  it("charges nothing for pending, cancelled and branch-UPI walk-in orders", () => {
+  it("charges nothing for pending and cancelled orders", () => {
     const pending = summarizeSettlementOrders([cashOrder({ status: { code: "PREPARING" } })], scope);
     expect(pending.cashPendingOrders).toBe(1);
     expect(pending.cashOrders).toBe(0);
@@ -177,14 +177,47 @@ describe("cash commission (owner decision 2026-12-06)", () => {
     expect(cancelled.excludedOrders).toBe(1);
     expect(cancelled.cashCommissionTotalPaise).toBe(0);
 
+    const pendingWalkInUpi = summarizeSettlementOrders(
+      [cashOrder({ paymentMethod: "upi", customerId: "cust_walkin", status: { code: "PREPARING" } })],
+      scope
+    );
+    expect(pendingWalkInUpi.excludedOrders).toBe(1);
+    expect(pendingWalkInUpi.cashCommissionTotalPaise).toBe(0);
+  });
+
+  it("commissions a completed branch-UPI counter sale exactly like cash", () => {
     const walkInUpi = summarizeSettlementOrders(
       [cashOrder({ paymentMethod: "upi", customerId: "cust_walkin" })],
       scope
     );
+    // The walk-in UPI totals stay informational, but the sale is completed
+    // counter money for commission and courier-recovery purposes.
     expect(walkInUpi.branchUpiOrders).toBe(1);
     expect(walkInUpi.branchUpiCollectedPaise).toBe(20_000);
-    expect(walkInUpi.cashCommissionBasePaise).toBe(0);
-    expect(walkInUpi.cashCommissionTotalPaise).toBe(0);
+    expect(walkInUpi.cashOrders).toBe(0);
+    expect(walkInUpi.cashCommissionBasePaise).toBe(19_048);
+    expect(walkInUpi.cashCommissionPaise).toBe(952);
+    expect(walkInUpi.cashCommissionGstPaise).toBe(171);
+    expect(walkInUpi.cashCommissionTotalPaise).toBe(1_123);
+  });
+
+  it("commissions cash and branch-UPI as ONE monthly counter base, rounded once", () => {
+    const summary = summarizeSettlementOrders(
+      [
+        cashOrder(),
+        cashOrder({ id: "ord_upi_1", paymentMethod: "upi", customerId: "cust_walkin" }),
+      ],
+      scope
+    );
+    expect(summary.cashOrders).toBe(1);
+    expect(summary.branchUpiOrders).toBe(1);
+    // 2 x 19047.619… = 38095.238… pre-GST base paise: one month total, one
+    // rounding point, so 1,905 + 343 = 2,248 — not 2 x 1,123 = 2,246.
+    expect(summary.cashCommissionBasePaise).toBe(38_095);
+    expect(summary.cashCommissionPaise).toBe(1_905);
+    expect(summary.cashCommissionGstPaise).toBe(343);
+    expect(summary.cashCommissionTotalPaise).toBe(2_248);
+    expect(summary.cashCommissionTotalPaise).not.toBe(2 * 1_123);
   });
 
   it("counts the cash commission once, alongside the online commission", () => {
@@ -222,15 +255,15 @@ describe("cash commission (owner decision 2026-12-06)", () => {
   });
 });
 
-describe("Razorpay gateway fee charged to the branch (2026-12-06, provisional)", () => {
-  it("takes 2.36% of the processed online amount", () => {
+describe("Razorpay gateway fee charged to the branch (2026-12-06, r3)", () => {
+  it("takes 2.36% of the processed online amount when nothing is refunded", () => {
     const summary = summarizeSettlementOrders(
       [onlineOrder({ payment: { capturedAmountPaise: 1_300_000 }, pricing: undefined })],
       scope
     );
     expect(RAZORPAY_GATEWAY_FEE_RATE).toBe(0.0236);
     expect(summary.onlineCollectedPaise).toBe(1_300_000);
-    // 2% + 18% GST on the 2% = 2.36%.
+    // 2% + 18% GST on the 2% = 2.36%. With no refunds, net = gross.
     expect(summary.gatewayFeePaise).toBe(30_680);
     expect(statementOf(summary).netPayablePaise).toBe(1_300_000 - 30_680);
   });
@@ -242,10 +275,10 @@ describe("Razorpay gateway fee charged to the branch (2026-12-06, provisional)",
     expect(statementOf(summary).gatewayFeePaise).toBe(0);
   });
 
-  it("stays charged when a refund later reduces the online net", () => {
-    // The gateway charged its fee on the money it PROCESSED. A refund returns
-    // goods money; Razorpay does not refund the processing fee, so the branch
-    // still bears the full 2.36% of the capture.
+  it("is reversed by a refund: 2.36% of the online NET after refunds", () => {
+    // A refund returns goods money AND reverses the branch's fee on it, so the
+    // fee is computed on the 60,000 that stayed collected, not the 100,000
+    // capture.
     const summary = summarizeSettlementOrders(
       [
         onlineOrder({
@@ -258,8 +291,25 @@ describe("Razorpay gateway fee charged to the branch (2026-12-06, provisional)",
     );
     expect(summary.onlineCollectedPaise).toBe(100_000);
     expect(summary.onlineNetPaise).toBe(60_000);
-    expect(summary.gatewayFeePaise).toBe(2_360); // not 2.36% of the 60,000 net
-    expect(statementOf(summary).netPayablePaise).toBe(60_000 - 2_360);
+    expect(summary.gatewayFeePaise).toBe(1_416); // round(60,000 x 2.36%)
+    expect(statementOf(summary).netPayablePaise).toBe(60_000 - 1_416);
+  });
+
+  it("is zero on a full refund", () => {
+    const summary = summarizeSettlementOrders(
+      [
+        onlineOrder({
+          payment: { capturedAmountPaise: 25_000 },
+          pricing: undefined,
+          settlementProcessedRefunds: { rf_full: 25_000 },
+          refundStatus: "refunded",
+        }),
+      ],
+      scope
+    );
+    expect(summary.onlineNetPaise).toBe(0);
+    expect(summary.gatewayFeePaise).toBe(0);
+    expect(statementOf(summary).netPayablePaise).toBe(0);
   });
 
   it("equals the formula for a mixed month, with nothing double counted", () => {
@@ -286,23 +336,24 @@ describe("Razorpay gateway fee charged to the branch (2026-12-06, provisional)",
         statement.platformFeePaise -
         statement.cashCommissionTotalPaise
     );
-    // 140,000 net - 3,500 courier - 3,540 gateway - 1,123 online commission
-    // - 1,123 cash commission.
-    expect(statement.gatewayFeePaise).toBe(3_540); // round(150,000 x 2.36%)
-    expect(statement.netPayablePaise).toBe(130_714);
+    // 140,000 net - 3,500 courier - 3,304 gateway (2.36% of 140,000)
+    // - 1,123 online commission - 1,123 counter commission.
+    expect(statement.gatewayFeePaise).toBe(3_304);
+    expect(statement.netPayablePaise).toBe(130_950);
   });
 });
 
 describe("statement contract for the 2026-12-06 decision", () => {
   it("stamps the new assumptions version and spells out every fee", () => {
     const statement = statementOf(summaryOf());
-    expect(SETTLEMENT_ASSUMPTIONS_VERSION).toBe("2026-12-06-r2");
-    expect(statement.assumptionsVersion).toBe("2026-12-06-r2");
+    expect(SETTLEMENT_ASSUMPTIONS_VERSION).toBe("2026-12-06-r3");
+    expect(statement.assumptionsVersion).toBe("2026-12-06-r3");
     expect(SETTLEMENT_FEE_NOTE).toMatch(/online/i);
     expect(SETTLEMENT_FEE_NOTE).toMatch(/cash/i);
     expect(SETTLEMENT_FEE_NOTE).toContain("5%");
     expect(SETTLEMENT_FEE_NOTE).toContain("18%");
     expect(SETTLEMENT_FEE_NOTE).toContain("2.36%");
+    expect(SETTLEMENT_FEE_NOTE).toMatch(/after\s+refunds/i);
     expect(statement.feeNote).toBe(SETTLEMENT_FEE_NOTE);
   });
 

@@ -203,11 +203,13 @@ describe('cutover accounting', () => {
     savedDocs['orders/interleave'].settlementProcessedRefunds = {rf:5000};
     savedDocs['orders/interleave'].refundedTotalPaise = 5000;
     const v3 = (await generate())!;
-    expect(v3.outstandingPaise).toBe(-5000);
+    // 205,000 net - 4,838 gateway (2.36% of the net) = 200,162, against 205,044
+    // settled: the 5,000 refund less the 118 fee it reversed.
+    expect(v3.outstandingPaise).toBe(-4882);
     await pay(v3.id, 'collection');
-    // 210,000 processed - 4,956 gateway fee = 205,044; the 5,000 refund is the
-    // only delta (the gateway fee is not reversed by a refund).
-    expect(savedDocs[`settlement_payments/${BRANCH}_2026-11`].settledNetPaise).toBe(200044);
+    // The refund reverses the branch's gateway fee on the refunded amount, so
+    // it is 205,000 x 2.36% = 4,838, not 210,000 x 2.36%.
+    expect(savedDocs[`settlement_payments/${BRANCH}_2026-11`].settledNetPaise).toBe(200162);
   });
 
   it('records the signed late refund delta, not the full revised net', async () => {
@@ -216,9 +218,11 @@ describe('cutover accounting', () => {
     Object.assign(savedDocs['orders/original'], { refundedTotalPaise:500, refundLedger:{rf:500}, settlementProcessedRefunds:{rf:500} });
     const revised = (await generate())!;
     const result = await pay(revised.id, 'collection');
-    expect(result.statement.payments.at(-1)?.settledNetPaise).toBe(-500);
+    // The 500 refund also reverses 12 paise of gateway fee (2.36% of 500), so
+    // the branch is collected back 488 rather than the full 500.
+    expect(result.statement.payments.at(-1)?.settledNetPaise).toBe(-488);
     expect(savedDocs[`branch_settlements/${revised.id}`].outstandingPaise).toBe(0);
-    expect(savedDocs[`settlement_payments/${BRANCH}_2026-11`].settledNetPaise).toBe(204544);
+    expect(savedDocs[`settlement_payments/${BRANCH}_2026-11`].settledNetPaise).toBe(204556);
   });
 
   it('voids a pre-ledger statement without issuing a payment', async () => {
@@ -337,7 +341,7 @@ describe("M6 — payment ledger per branch/month, only the delta payable", () =>
       source: "on_demand",
       now: DEC_END,
     });
-    expect(v2!.outstandingPaise).toBe(-5000);
+    expect(v2!.outstandingPaise).toBe(-4_882);
   });
 });
 

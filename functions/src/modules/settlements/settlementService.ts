@@ -32,18 +32,19 @@ import { resolveSettlementFeePaiseForBranch } from "./branchCommercialTerms";
  *               - online refunds
  *               - online customer-paid courier fee (the brand keeps it)
  *               - cash courier recovered: customer-paid courier fees on
- *                 completed cash deliveries (the brand paid the courier, the
- *                 outlet collected the fee)
- *               - Razorpay gateway fee (2.36% of processed online money,
- *                 charged to the branch; provisional pending Aditya Dave)
+ *                 completed cash deliveries and branch-UPI counter sales (the
+ *                 brand paid the courier, the outlet collected the fee)
+ *               - Razorpay gateway fee (2.36% of the online NET after refunds,
+ *                 charged to the branch; a refund reverses the fee)
  *               - online brand commission: 5% of the pre-GST net food value
  *               - 18% GST on that online commission
- *               - cash commission: the same 5% + 18% GST on completed cash
- *                 sales, as its own line (provisional pending Aditya Dave)
+ *               - counter commission: the same 5% + 18% GST on completed cash
+ *                 AND completed branch-UPI counter sales, as its own line
  *
  * Cash food money is reported for information: the branch already holds it. Its
- * completed sales carry the separate commission above; branch-UPI walk-ins are
- * not commissioned. A regeneration never rewrites history: it creates the
+ * completed sales carry the separate commission above, which now also covers
+ * completed branch-UPI counter sales (the `cashCommission*` names are kept).
+ * A regeneration never rewrites history: it creates the
  * next version. "Mark as paid" records a reference + date and moves no money —
  * this app has no payout rail.
  *

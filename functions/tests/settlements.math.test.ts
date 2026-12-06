@@ -323,7 +323,7 @@ describe("statement arithmetic", () => {
     cashCommissionPaise: 23810,
     cashCommissionGstPaise: 4286,
     cashCommissionTotalPaise: 28096,
-    gatewayFeePaise: 30680,
+    gatewayFeePaise: 30208,
     deliverySubsidyPaise: 0,
     onlineOrders: 40,
     cashCollectedPaise: 500000,
@@ -352,19 +352,19 @@ describe("statement arithmetic", () => {
       now: month.endMs + 60_000,
     });
 
-    // 12,800 - 350 courier - 306.80 gateway - 708 online commission+GST
+    // 12,800 - 350 courier - 302.08 gateway - 708 online commission+GST
     // - 280.96 cash commission.
-    expect(statement.netPayablePaise).toBe(1115424);
+    expect(statement.netPayablePaise).toBe(1115896);
     expect(statement.branchOwes).toBe(false);
     expect(statement.platformFeePaise).toBe(70800);
-    expect(statement.gatewayFeePaise).toBe(30680);
+    expect(statement.gatewayFeePaise).toBe(30208);
     expect(statement.cashCommissionTotalPaise).toBe(28096);
     expect(statement.courierFeePaise).toBe(35000);
     expect(statement.brandCommissionPaise).toBe(60000);
     expect(statement.brandCommissionGstPaise).toBe(10800);
     expect(statement.platformFeeSource).toBe("commission");
     expect(statement.cashCollectedPaise).toBe(500000);
-    // Cash FOOD money is NOT part of the payable: 12,800 - 350 - 306.80 - 708
+    // Cash FOOD money is NOT part of the payable: 12,800 - 350 - 302.08 - 708
     // - 280.96, never plus the 5,000 the branch already holds. The cash
     // COMMISSION is its own line and nothing is counted twice.
     expect(statement.netPayablePaise).not.toBe(1580000);
@@ -506,7 +506,7 @@ describe("statement CSV", () => {
       cashCommissionPaise: 23810,
       cashCommissionGstPaise: 4286,
       cashCommissionTotalPaise: 28096,
-      gatewayFeePaise: 30680,
+      gatewayFeePaise: 30208,
       deliverySubsidyPaise: 0,
       onlineOrders: 40,
       cashCollectedPaise: 500000,
@@ -535,8 +535,8 @@ describe("statement CSV", () => {
     expect(feeColumn).toBeGreaterThanOrEqual(0);
     expect(SETTLEMENT_CSV_HEADERS[feeColumn + 1]).toBe("Cash Courier Recovered (INR)");
 
-    // 12,800 - 350 - 45 - 306.80 gateway - 708 online commission - 280.96 cash.
-    expect(statement.netPayablePaise).toBe(1110924);
+    // 12,800 - 350 - 45 - 302.08 gateway - 708 online commission - 280.96 cash.
+    expect(statement.netPayablePaise).toBe(1111396);
     expect(statement.cashCourierFeePaise).toBe(4500);
 
     // Same whole-rupee/paise format as the online courier column.
@@ -575,7 +575,7 @@ describe("statement CSV", () => {
     expect(row).toHaveLength(SETTLEMENT_CSV_HEADERS.length);
 
     const at = (header: string) => row[SETTLEMENT_CSV_HEADERS.indexOf(header as any)];
-    expect(at("Gateway Fee 2.36% (INR)")).toBe('"306.80"');
+    expect(at("Gateway Fee 2.36% (INR)")).toBe('"302.08"');
     expect(at("Online Commission 5% (INR)")).toBe('"600.00"');
     expect(at("Online Commission GST 18% (INR)")).toBe('"108.00"');
     expect(at("Cash Commission Base (INR)")).toBe('"4761.90"');

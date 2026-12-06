@@ -350,7 +350,10 @@ describe("cash courier recovery (2026-12-06)", () => {
     expect(summary.cashCourierFeePaise).toBe(0);
   });
 
-  it("adds nothing on a branch-UPI walk-in: there is no delivery to pay for", () => {
+  it("recovers a delivery fee on a completed branch-UPI counter sale too", () => {
+    // A counter walk-in normally has no delivery fee, so this is a no-op for
+    // pure walk-ins. This fixture carries 4,500 to prove the fee is recovered
+    // exactly like cash when such an order ever does carry one.
     const summary = summarizeSettlementOrders(
       [cashOrder({ paymentMethod: "upi", customerId: "cust_walkin" })],
       scope
@@ -358,7 +361,31 @@ describe("cash courier recovery (2026-12-06)", () => {
     expect(summary.branchUpiOrders).toBe(1);
     expect(summary.branchUpiCollectedPaise).toBe(24_500);
     expect(summary.cashOrders).toBe(0);
+    expect(summary.cashCourierFeePaise).toBe(4_500);
+    expect(summary.cashCommissionTotalPaise).toBe(1_123);
+  });
+
+  it("adds no courier fee on a branch-UPI counter sale without one", () => {
+    const summary = summarizeSettlementOrders(
+      [
+        cashOrder({
+          paymentMethod: "upi",
+          customerId: "cust_walkin",
+          pricing: {
+            foodSubtotal: 200,
+            discount: 0,
+            loyaltyDiscount: 0,
+            deliveryFee: 0,
+            grandTotal: 200,
+            split: { courierFeePaise: 0, deliverySubsidyPaise: 0 },
+          },
+        }),
+      ],
+      scope
+    );
+    expect(summary.branchUpiOrders).toBe(1);
     expect(summary.cashCourierFeePaise).toBe(0);
+    expect(summary.cashCommissionTotalPaise).toBe(1_123);
   });
 
   it("sums the courier fee across cash orders and rounds the month total once", () => {

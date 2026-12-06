@@ -205,9 +205,9 @@ describe("M6 — per branch/month payment ledger exposes only the delta", () => 
         cashCommissionPaise: 0,
         cashCommissionGstPaise: 0,
         cashCommissionTotalPaise: 0,
-        // The gateway fee was charged on the 50,000 processed; the refund does
-        // not reverse it.
-        gatewayFeePaise: 1180,
+        // The gateway fee is charged on the 45,000 NET after refunds:
+        // 45,000 x 2.36% = 1,062, so a refund reverses part of the fee.
+        gatewayFeePaise: 1062,
         deliverySubsidyPaise: 0,
         onlineOrders: 1,
         cashCollectedPaise: 0,
@@ -221,10 +221,10 @@ describe("M6 — per branch/month payment ledger exposes only the delta", () => 
       },
       priorSettledNetPaise: 28820,
     });
-    // revised net 45000 - 20000 commission - 1180 gateway = 23820; minus 28820
-    // settled = -5000.
-    expect(s.netPayablePaise).toBe(23820);
-    expect(s.outstandingPaise).toBe(-5000);
+    // revised net 45000 - 20000 commission - 1062 gateway = 23938; minus 28820
+    // settled = -4882.
+    expect(s.netPayablePaise).toBe(23938);
+    expect(s.outstandingPaise).toBe(-4882);
   });
 
   it("a truncated scan is never complete", () => {

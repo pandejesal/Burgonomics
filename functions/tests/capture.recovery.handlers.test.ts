@@ -197,16 +197,17 @@ describe('cycle 11 settlement HTTP handlers', () => {
   const payment = (statementId: string, reference: string, settledNetPaise: number, additionalPayment = false) =>
     post('markPaid', { statementId, reference, paidOn: '2026-11-14', settledNetPaise, additionalPayment });
 
-  it('keeps cash food money and branch UPI informational but charges the cash commission', async () => {
+  it('keeps counter food money informational but commissions completed cash AND branch-UPI sales', async () => {
     store.docs.set('branches/br', { name: 'Kitchen', active: true, monthlyFee: 2500, settlementFee: 3500, createdAt: OLD - 5000 });
     for (const [id, paymentMethod, grandTotal] of [['cash', 'cod', 100], ['digital', 'upi', 200]] as const) {
       store.docs.set(`orders/${id}`, { branchId: 'br', settlementEffectiveAtMs: OLD, status: { code: 'COMPLETED' }, customerId: 'cust_walkin', paymentMethod, pricing: { grandTotal } });
     }
     const response = await generate();
     expect(response.status).toBe(201);
-    // 100.00 of completed cash: 95.24 pre-GST base, 4.76 commission + 0.86 GST
-    // = 5.62. The walk-in UPI order stays informational and the flat fee is gone.
-    expect(await response.json()).toMatchObject({ platformFeePaise: 0, platformFeeSource: 'commission', onlineCollectedPaise: 0, cashCollectedPaise: 10000, branchUpiCollectedPaise: 20000, gatewayFeePaise: 0, cashCommissionTotalPaise: 562, netPayablePaise: -562 });
+    // 300.00 of completed counter sales (100 cash + 200 branch-UPI): 285.71
+    // pre-GST base, 14.29 commission + 2.57 GST = 16.86. One month base, one
+    // rounding point; the flat fee is gone.
+    expect(await response.json()).toMatchObject({ platformFeePaise: 0, platformFeeSource: 'commission', onlineCollectedPaise: 0, cashCollectedPaise: 10000, branchUpiCollectedPaise: 20000, gatewayFeePaise: 0, cashCommissionTotalPaise: 1686, netPayablePaise: -1686 });
   });
 
   it('records only the signed amount evidenced and carries the first reference across regeneration', async () => {
@@ -486,7 +487,10 @@ describe('signed late-webhook and scheduler handlers', () => {
       await tick.run({});
       await tick.run({});
       expect(store.docs.get(statement(M, 1))).toStrictEqual({ ...before, current: false });
-      expect(store.docs.get(statement(M, 2))).toMatchObject({ onlineRefundedPaise: 5000, outstandingPaise: -4980, netAdjustmentPaise: -4980 });
+      // The 5,000 refund also reverses 118 paise of gateway fee (2.36% of the
+      // refunded amount) and 20 paise of pro-rated commission, so the signed
+      // correction is 4,862.
+      expect(store.docs.get(statement(M, 2))).toMatchObject({ onlineRefundedPaise: 5000, outstandingPaise: -4862, netAdjustmentPaise: -4862 });
       expect(store.docs.get(versions(M)).latestVersion).toBe(2);
     });
   });

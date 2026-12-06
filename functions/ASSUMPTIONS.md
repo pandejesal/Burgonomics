@@ -5,8 +5,9 @@ and all online money is collected centrally by Panchtatva Foods. These are the
 judgements that change money in `pricing.engine.ts` and
 `settlements/settlementMath.ts`; confirm them before a public launch.
 
-Items 10 and 11 were added on 2026-12-06 and are **provisional**, pending
-Aditya Dave's confirmation.
+Items 10 and 11 were added on 2026-12-06 and revised the same day (r3): the
+gateway fee is now charged on the net after refunds, and the counter commission
+covers completed branch-UPI sales as well as cash.
 
 1. **Brand commission** — 5% of the **pre-GST net food value**
    (`netFoodPaise / 1.05`, where `netFood = foodSubtotal - discount -
@@ -38,7 +39,7 @@ Aditya Dave's confirmation.
    Borzo/Shadowfax courier account and pays the courier, while the customer paid
    that fee to the outlet in cash, so it is deducted from the net payable.
    Pending cash orders are noted and charged when the month is regenerated after
-   completion; cancelled cash orders and branch-UPI walk-ins contribute nothing.
+   completion; cancelled cash orders contribute nothing.
 7. **Flat fee retired** — the flat monthly fee model is retired as of
    2026-11-30; no monthly fee is applied. The 5% + GST commission replaces it.
 8. **Payout rail** — the brand retains the commission, its GST and the
@@ -53,19 +54,20 @@ Aditya Dave's confirmation.
    (round-of-sum, not sum-of-rounded). The per-order `pricing.split` stays
    rounded for the customer receipt and is never added up into a statement.
    The cash commission follows the same rule on its own exact cash base, and the
-   gateway fee is rounded once on the month's processed online total.
-   Statement `assumptionsVersion`: `2026-12-06-r2`.
-10. **Razorpay gateway fee** — 2% + 18% GST on that 2% = **2.36%** of the amount
-    the gateway PROCESSED, charged to the **branch** (provisional owner decision
-    2026-12-06, pending Aditya Dave's confirmation; it used to be absorbed by
-    the brand). It is computed on the gross online capture, so a refund does not
-    reverse it: the gateway keeps its fee on money it processed. `gatewayFeePaise`
-    on the statement, `RAZORPAY_GATEWAY_FEE_RATE` in `payments/taxRates.ts`.
-11. **Cash commission (provisional, 2026-12-06)** — completed cash sales carry
-    the SAME 5% of the pre-GST food base + 18% GST on that commission as online
-    orders, summed over the month and settled as a SEPARATE statement line
-    (`cashCommissionBasePaise`, `cashCommissionPaise`, `cashCommissionGstPaise`,
-    `cashCommissionTotalPaise`). It is never folded into `platformFeePaise`,
-    which stays the legacy ONLINE commission + GST. If it exceeds the online
-    payable the branch owes the balance (`branchOwes`). Pending and cancelled
-    cash orders, and branch-UPI walk-ins, are not commissioned.
+   gateway fee is rounded once on the month's online net after refunds.
+   Statement `assumptionsVersion`: `2026-12-06-r3`.
+10. **Razorpay gateway fee** — 2% + 18% GST on that 2% = **2.36%** of the online
+    **net after refunds** (`onlineNetPaise`), charged to the **branch** (owner
+    decision 2026-12-06, revised same day; it used to be absorbed by the brand).
+    A refund returns goods money and reverses the fee on the refunded amount, so
+    a full refund leaves a zero fee. `gatewayFeePaise` on the statement,
+    `RAZORPAY_GATEWAY_FEE_RATE` in `payments/taxRates.ts`.
+11. **Counter commission (2026-12-06)** — completed cash sales AND completed
+    branch-UPI counter sales carry the SAME 5% of the pre-GST food base + 18% GST
+    on that commission as online orders, summed over the month and settled as a
+    SEPARATE statement line (`cashCommissionBasePaise`, `cashCommissionPaise`,
+    `cashCommissionGstPaise`, `cashCommissionTotalPaise`). The `cashCommission*`
+    field names are retained for compatibility; they cover both counter tenders.
+    It is never folded into `platformFeePaise`, which stays the legacy ONLINE
+    commission + GST. If it exceeds the online payable the branch owes the
+    balance (`branchOwes`). Pending and cancelled orders are not commissioned.
