@@ -31,15 +31,16 @@ covers completed branch-UPI sales as well as cash.
    by the net-collected ratio and are zero on a full refund. Only refunds the
    gateway has processed count; a legacy order without the processed-refund map
    falls back to its cumulative `refundedTotalPaise`, clamped to the capture.
-6. **Cash** — counter cash is money the branch already holds. The food money is
-   reported in the statement but is not part of the online payable. Two cash
-   amounts DO cross the statement: the customer-paid courier fee on a COMPLETED
-   cash delivery (`cashCourierFeePaise`), and — since 2026-12-06 — the 5% + GST
-   commission on completed cash sales (item 11). The brand holds the
+6. **Cash and counter UPI** — counter money is what the branch already holds. The
+   food money is reported in the statement but is not part of the online payable.
+   Two counter amounts DO cross the statement: the customer-paid courier fee on a
+   COMPLETED cash delivery or completed branch-UPI counter sale
+   (`cashCourierFeePaise`), and — since 2026-12-06 — the 5% + GST commission on
+   completed cash and branch-UPI counter sales (item 11). The brand holds the
    Borzo/Shadowfax courier account and pays the courier, while the customer paid
-   that fee to the outlet in cash, so it is deducted from the net payable.
-   Pending cash orders are noted and charged when the month is regenerated after
-   completion; cancelled cash orders contribute nothing.
+   that fee to the outlet in cash or counter UPI, so it is deducted from the net
+   payable. Pending cash orders are noted and charged when the month is
+   regenerated after completion; cancelled orders contribute nothing.
 7. **Flat fee retired** — the flat monthly fee model is retired as of
    2026-11-30; no monthly fee is applied. The 5% + GST commission replaces it.
 8. **Payout rail** — the brand retains the commission, its GST and the

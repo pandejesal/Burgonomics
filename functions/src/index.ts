@@ -2377,12 +2377,13 @@ app.post(
 // ==========================================
 //
 // Month-end statements per branch: online money collected centrally, the 5% +
-// GST brand commission on online and completed cash sales (the cash one is a
-// separate line, provisional 2026-12-06), the provisional 2.36% Razorpay
-// gateway fee charged to the branch, cash the branch already holds, and
-// recovery of the customer-paid courier fees the brand fronted (online and,
-// since 2026-12-06, on completed cash deliveries). The app moves NO money:
-// "mark as paid" records a reference + date only.
+// GST brand commission on online, completed cash and completed branch-UPI
+// counter sales (the counter one is a separate line, 2026-12-06 r3), the
+// provisional 2.36% Razorpay gateway fee charged to the branch on the online
+// net after refunds, cash the branch already holds, and recovery of the
+// customer-paid courier fees the brand fronted (online and, since 2026-12-06,
+// on completed cash deliveries and branch-UPI counter sales). The app moves NO
+// money: "mark as paid" records a reference + date only.
 //
 // Read scope is enforced in the service (rules can only see one document's own
 // fields): a brand role sees every branch, a branch owner only its own branch.
