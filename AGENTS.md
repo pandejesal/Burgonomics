@@ -45,8 +45,8 @@ OpenCode and Nexus run with a specialized multi-provider agent fleet:
   Top-level task planning, architectural contracts, final security review.
 * **Complex Backend & Mobile Coder** (`opencode/deepseek-v4.1-flash`):
   Modifying Cloud Functions, Firestore transactions, React Native state hooks.
-* **Reviewer & Quality Critic** (`opencode/glm-5.3-flash`):
-  Auditing Razorpay webhook signatures, Petpooja POS sync, idempotency, and regression checks.
+* **Reviewer & Quality Critic** (`nvidia/moonshotai/kimi-k3.1-pro`, NVIDIA NIM — slow but preferred):
+  Auditing Razorpay webhook signatures, Petpooja POS sync, idempotency, regression checks, and copy/authenticity diffs.
 * **Fast Subagent & Explorer** (`google/antigravity-gemini-3.8-flash`):
   Rapid repository indexing, dependency tracing, subagent test execution, and symbol resolution.
 * **Large Context Workhorse** (`minimax/minimax-m3.1-flash`):
@@ -98,4 +98,4 @@ Nexus operates autonomously with the following constraints:
      ```bash
      npx tsc --noEmit ; npx vitest run ; npm run build
      ```
-   - Must be approved by Reviewer (`glm-5.3-flash`) before merge.
+   - Must be approved by Reviewer (`nvidia/moonshotai/kimi-k3.1-pro`) before merge.
