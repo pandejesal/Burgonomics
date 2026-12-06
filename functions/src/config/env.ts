@@ -32,6 +32,46 @@ function positiveNumber(raw: string | undefined, fallback: number): number {
   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
+/**
+ * Optional migration-safe per-outlet inbound bearer map:
+ * `PETPOOJA_WEBHOOK_TOKENS={"restID":"per_outlet_token", ...}`. A malformed map
+ * is NOT ignored: `error` makes the auth gate deny every callback rather than
+ * silently falling back to the global token (which would defeat the binding).
+ * The raw value (which contains secrets) is never logged or stored.
+ */
+function parsePetpoojaWebhookTokens(raw: string | undefined): {
+  tokens: Record<string, string>;
+  error: string | null;
+} {
+  if (!raw || !raw.trim()) return { tokens: {}, error: null };
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("expected a JSON object of restID -> token");
+    }
+    const tokens: Record<string, string> = {};
+    for (const [restId, token] of Object.entries(parsed)) {
+      const outlet = restId.trim();
+      if (!outlet || typeof token !== "string" || !token.trim()) {
+        throw new Error("empty outlet id or token");
+      }
+      if (Object.prototype.hasOwnProperty.call(tokens, outlet)) {
+        throw new Error("duplicate outlet id");
+      }
+      tokens[outlet] = token.trim();
+    }
+    return { tokens, error: null };
+  } catch (err: any) {
+    console.error(
+      "[Petpooja] PETPOOJA_WEBHOOK_TOKENS is invalid — refusing per-outlet auth fallback:",
+      err?.message || err
+    );
+    return { tokens: {}, error: "PETPOOJA_WEBHOOK_TOKENS is not a valid restID -> token map" };
+  }
+}
+
+const petpoojaWebhookTokens = parsePetpoojaWebhookTokens(process.env.PETPOOJA_WEBHOOK_TOKENS);
+
 export const config = {
   firebase: {
     projectId:
@@ -66,6 +106,10 @@ export const config = {
     // APP_SECRET (Petpooja signs with the issued secret today) — set it
     // independently to rotate inbound trust without touching outbound auth.
     webhookSecret: process.env.PETPOOJA_WEBHOOK_SECRET || "",
+    // Per-outlet tokens take precedence when the payload's restID maps here;
+    // `webhookSecret` remains the fallback for unmapped outlets (migration-safe).
+    webhookTokens: petpoojaWebhookTokens.tokens,
+    webhookTokensError: petpoojaWebhookTokens.error,
     menuUrl:
       process.env.PETPOOJA_MENU_URL ||
       "https://qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com/V1/mapped_restaurant_menus",
@@ -362,6 +406,46 @@ export function isDeclaredProduction(): boolean {
   return process.env.NODE_ENV === "production";
 }
 
+/**
+ * Every mock switch in one list. Used by the production ban AND by the staging
+ * ban (staging mirrors live secrets, so a mock there can still mint fake KOTs /
+ * riders against live-looking outlets). Adding a new mock flag must change this
+ * list, not a second copy in each environment's gate.
+ */
+function activeMockFlags(): string[] {
+  return (
+    [
+      ["MOCK_PAYMENT_GATEWAY", config.mock.paymentGateway],
+      ["MOCK_PORTER_DISPATCH", config.mock.porterDispatch],
+      ["MOCK_PETPOOJA_POS", config.mock.petpoojaPos],
+      ["MOCK_BORZO_DISPATCH", config.mock.borzoDispatch],
+      ["MOCK_SHADOWFAX_DISPATCH", config.mock.shadowfaxDispatch],
+    ] as Array<[string, boolean]>
+  )
+    .filter(([, on]) => on)
+    .map(([name]) => name);
+}
+
+/**
+ * Staging mocks are OPT-IN: ALLOW_STAGING_MOCKS=true (exact string) AND a
+ * non-production Google Cloud project. Staging usually points at
+ * `burgonomics-7faa8`; `burgonomics-prod` is the live tenant (see
+ * PRODUCTION_RUNBOOK.md), so declaring BURGONOMICS_ENV=staging there must NOT
+ * unlock fake riders/KOTs. Documented in functions/README.md.
+ */
+function stagingMocksAllowed(): boolean {
+  if (process.env.ALLOW_STAGING_MOCKS !== "true") return false;
+  const projectId = String(
+    process.env.GCLOUD_PROJECT ||
+      process.env.FIREBASE_PROJECT_ID ||
+      config.firebase.projectId ||
+      ""
+  )
+    .trim()
+    .toLowerCase();
+  return projectId !== "burgonomics-prod";
+}
+
 /** Razorpay test-mode key ids are always `rzp_test_*` (live: `rzp_live_*`). */
 export function isRazorpayTestKeyId(keyId: string | undefined): boolean {
   return /^rzp_test_/i.test(String(keyId || "").trim());
@@ -433,11 +517,20 @@ export function assertProductionKeys(): void {
   // Using deploymentEnv() directly ensures Cloud Run containers (which always set
   // NODE_ENV=production) honor BURGONOMICS_ENV="dev" or "staging".
   const declared = deploymentEnv();
-  // Staging mirrors prod secrets for ENABLED integrations without the mock ban
-  // (staging legitimately exercises fallback paths); a capability that is
-  // switched off does not demand credentials it will never use (C11).
+  // Staging mirrors prod secrets for ENABLED integrations; a capability that is
+  // switched off does not demand credentials it will never use (C11). Mocks are
+  // banned here too by default — a staging project with live-shaped secrets is
+  // still a place where fake KOTs/riders would be acted on. The explicit
+  // ALLOW_STAGING_MOCKS=true escape is refused outright on burgonomics-prod.
   if (declared === "staging") {
     assertWebhookSecrets({ perEnabledIntegrations: true });
+    const activeMocks = activeMockFlags();
+    if (activeMocks.length > 0 && !stagingMocksAllowed()) {
+      throw new Error(
+        `FATAL: mock mode active in staging (${activeMocks.join(", ")}) — ` +
+          `set ALLOW_STAGING_MOCKS=true on a non-production project only.`
+      );
+    }
     return;
   }
   if (declared !== "production") return;
@@ -448,17 +541,7 @@ export function assertProductionKeys(): void {
   // secrets. An enabled integration still fails closed here, and mocks,
   // mock-like secrets and Razorpay test keys are still refused below.
   assertWebhookSecrets({ perEnabledIntegrations: true });
-  const activeMocks = (
-    [
-      ["MOCK_PAYMENT_GATEWAY", config.mock.paymentGateway],
-      ["MOCK_PORTER_DISPATCH", config.mock.porterDispatch],
-      ["MOCK_PETPOOJA_POS", config.mock.petpoojaPos],
-      ["MOCK_BORZO_DISPATCH", config.mock.borzoDispatch],
-      ["MOCK_SHADOWFAX_DISPATCH", config.mock.shadowfaxDispatch],
-    ] as Array<[string, boolean]>
-  )
-    .filter(([, on]) => on)
-    .map(([name]) => name);
+  const activeMocks = activeMockFlags();
   if (activeMocks.length > 0) {
     throw new Error(
       `FATAL: mock mode active in production (${activeMocks.join(", ")}) — ` +

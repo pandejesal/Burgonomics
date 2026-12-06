@@ -2,6 +2,7 @@ import { FieldValue } from "firebase-admin/firestore";
 import type { Message, MulticastMessage } from "firebase-admin/messaging";
 import { randomUUID } from "crypto";
 import { db, messaging } from "../../core/firebase";
+import { isDeclaredProduction } from "../../config/env";
 import { truncatePushText, buildParityExtras } from "./templates";
 import {
   ApprovedSend,
@@ -48,6 +49,16 @@ function withTimeout<T>(promise: Promise<T>, ms = FCM_SEND_TIMEOUT_MS): Promise<
   return Promise.race([promise, timeout]).finally(() => {
     if (timer) clearTimeout(timer);
   });
+}
+
+/**
+ * Fabricated transport success is permitted ONLY in a Vitest worker that is not
+ * declared production. `NODE_ENV=test` is set by unrelated tooling (and CI can
+ * inherit it in a deployed container), and a bare `VITEST` value of "1"/"yes"
+ * is not the literal Vitest marker — neither may suppress a real send.
+ */
+function isVitestTransportStub(): boolean {
+  return process.env.VITEST === "true" && !isDeclaredProduction();
 }
 
 /**
@@ -117,7 +128,7 @@ export async function sendFcmMessage(
     throw new Error("sendFcmMessage only carries staff operational messages");
   }
 
-  if (process.env.NODE_ENV === "test" || process.env.VITEST) {
+  if (isVitestTransportStub()) {
     return true;
   }
 
@@ -311,7 +322,7 @@ export async function sendMulticastFcm(
 
   const candidateTokens = [...new Set(tokens.filter((t) => typeof t === "string" && t))];
 
-  if (process.env.NODE_ENV === "test" || process.env.VITEST) {
+  if (isVitestTransportStub()) {
     return {
       successCount: candidateTokens.length,
       failureCount: 0,

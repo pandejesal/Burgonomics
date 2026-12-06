@@ -1066,6 +1066,29 @@ export async function handleDispatchWebhook(
     }
   }
 
+  // Shadowfax authenticates with a static shared-secret HEADER (not a
+  // body-bound HMAC), so a captured callback can be replayed verbatim. When the
+  // payload carries no vendor timestamp there is no freshness proof at all:
+  // park state-changing callbacks for review instead of applying them. Borzo's
+  // HMAC path and Porter are deliberately untouched (their contracts pass).
+  if (provider === "shadowfax" && eventTs === null && event !== null) {
+    log(`Timestamp-less ${rawEvent} parked (no freshness proof)`);
+    await parkDispatchEvent(
+      provider,
+      parkId,
+      {
+        orderId: orderIdHint,
+        providerOrderId,
+        rawEvent: rawEvent || null,
+        reason: "missing_timestamp",
+      },
+      `Timestamp-less ${provider} event ${rawEvent || "unknown"} parked — no state change without freshness proof`,
+      "medium"
+    );
+    await markParked("missing_timestamp");
+    return;
+  }
+
   if (!event && isIgnoredDispatchEvent(rawEvent)) {
     // Known-but-inert lifecycle noise (Borzo order `new`/`available`, envelope
     // types): acknowledge so provider retries stop, without a park or alert.

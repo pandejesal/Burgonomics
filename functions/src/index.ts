@@ -21,6 +21,7 @@ import {
   staffErrorStatus,
   AuthenticatedRequest,
 } from "./core/middleware";
+import { guardPetpoojaReplay } from "./core/petpoojaReplayGuard";
 import { corsOriginError } from "./core/cors";
 import { resolveClientAddress } from "./core/clientAddress";
 import {
@@ -194,7 +195,10 @@ import {
   retryPendingEvidenceErasuresWorker,
 } from "./modules/auth";
 import { adjustCustomerCoins } from "./modules/customers/customerCoins";
-import { assertProductionKeys } from "./config/env";
+import {
+  assertScheduledRuntime,
+  enforceProductionKeysOnce,
+} from "./config/runtimeGuard";
 import {
   validateBody,
   normalizeOrderType,
@@ -294,14 +298,9 @@ const loadPetpoojaTestRunner = () => import("./modules/petpooja/testRunner");
 // unchanged: a booted process refuses to serve while production keys are
 // missing — and because the flag flips only after a PASSING check, it keeps
 // refusing on every later request too (in dev the check is a no-op by design).
-let productionKeysAsserted = false;
-function enforceProductionKeysOnce(): void {
-  if (productionKeysAsserted) return;
-  // Assert BEFORE flipping the flag: if assertProductionKeys() throws, the
-  // guard must keep failing closed on every subsequent request, not fall open.
-  assertProductionKeys();
-  productionKeysAsserted = true;
-}
+// The once-only boot assertion lives in config/runtimeGuard.ts so HTTP AND
+// every onSchedule handler share the same gate (an ambiguous env must never
+// reach a mock branch through a scheduler).
 
 // Rate limiting middleware
 // F4: provider webhooks arrive from shared egress IPs and monitors poll
@@ -1378,7 +1377,7 @@ app.post(
   }
 );
 
-app.post("/petpooja/stockWebhook", verifyPetpoojaAuth, async (req, res) => {
+app.post("/petpooja/stockWebhook", verifyPetpoojaAuth, guardPetpoojaReplay, async (req, res) => {
   const p = req.body || {};
   try {
     // F6: a stock toggle that was NOT applied must be answered non-2XX (a
@@ -1438,7 +1437,7 @@ app.post("/petpooja/stockWebhook", verifyPetpoojaAuth, async (req, res) => {
 // Bearer token (verifyPetpoojaAuth) like every other inbound POS webhook — an
 // unauthenticated menu-sync trigger is answered 401 at the gate and can never
 // fan out catalog pulls.
-app.post("/petpooja/menu-sync", verifyPetpoojaAuth, async (req, res) => {
+app.post("/petpooja/menu-sync", verifyPetpoojaAuth, guardPetpoojaReplay, async (req, res) => {
   const p = req.body || {};
   try {
     const result = await handlePetpoojaMenuWebhook(p);
@@ -1494,7 +1493,7 @@ app.post("/petpooja/menu-sync", verifyPetpoojaAuth, async (req, res) => {
   }
 });
 
-app.post("/petpooja/webhook", verifyPetpoojaAuth, async (req, res) => {
+app.post("/petpooja/webhook", verifyPetpoojaAuth, guardPetpoojaReplay, async (req, res) => {
   const p = req.body || {};
   try {
     // `petpoojaAuthenticated` is set by verifyPetpoojaAuth: true only for a
@@ -3450,6 +3449,7 @@ export const hourlyPetpoojaMenuSync = onSchedule(
     timeoutSeconds: 540,
   },
   async () => {
+    assertScheduledRuntime();
     // Whole-run overlap guard (TTL < cadence, >> 60s function timeout):
     // a still-running tick makes the next one skip instead of double-scan.
     const { ran, result } = await withSchedulerLock(
@@ -3476,6 +3476,7 @@ export const retryPetpoojaOrders = onSchedule(
     timeoutSeconds: 540,
   },
   async () => {
+    assertScheduledRuntime();
     const { ran, result } = await withSchedulerLock(
       "retry-petpooja-orders",
       4 * 60 * 1000,
@@ -3496,6 +3497,7 @@ export const alertPendingPetpoojaOrders = onSchedule(
     timeZone: "Asia/Kolkata",
   },
   async () => {
+    assertScheduledRuntime();
     const { ran, result } = await withSchedulerLock(
       "alert-pending-petpooja-orders",
       50 * 1000,
@@ -3521,6 +3523,7 @@ export const retryPetpoojaOrderCancels = onSchedule(
     timeoutSeconds: 540,
   },
   async () => {
+    assertScheduledRuntime();
     const { ran, result } = await withSchedulerLock(
       "retry-petpooja-order-cancels",
       4 * 60 * 1000,
@@ -3545,6 +3548,7 @@ export const restoreSoldOutItems = onSchedule(
     timeoutSeconds: 540,
   },
   async () => {
+    assertScheduledRuntime();
     const { ran, result } = await withSchedulerLock(
       "restore-sold-out-items",
       4 * 60 * 1000,
@@ -3567,6 +3571,7 @@ export const ticketInactivityReminder = onSchedule(
     timeZone: "Asia/Kolkata",
   },
   async () => {
+    assertScheduledRuntime();
     const { ran, result } = await withSchedulerLock(
       "ticket-inactivity-reminder",
       10 * 60 * 1000,
@@ -3592,6 +3597,7 @@ export const pollActivePorterDeliveries = onSchedule(
     timeoutSeconds: 540,
   },
   async () => {
+    assertScheduledRuntime();
     const { pollActivePorterOrdersWorker } = await loadPorter();
     const { ran, result } = await withSchedulerLock(
       "poll-active-porter",
@@ -3626,6 +3632,7 @@ export const pollActiveShadowfaxDeliveries = onSchedule(
     timeoutSeconds: 540,
   },
   async () => {
+    assertScheduledRuntime();
     const { ran, result } = await withSchedulerLock(
       "poll-active-shadowfax",
       4 * 60 * 1000,
@@ -3675,6 +3682,7 @@ export const autoRebookCancelledDispatches = onSchedule(
     timeoutSeconds: 540,
   },
   async () => {
+    assertScheduledRuntime();
     const { autoRebookDispatchWorker } = await loadDispatch();
     const { ran, result } = await withSchedulerLock(
       "auto-rebook-dispatch",
@@ -3706,6 +3714,7 @@ export const sweepStaleDispatchClaimsJob = onSchedule(
     timeoutSeconds: 540,
   },
   async () => {
+    assertScheduledRuntime();
     const { sweepStaleDispatchClaims } = await loadDispatch();
     const { ran, result } = await withSchedulerLock(
       "sweep-stale-dispatch-claims",
@@ -3737,6 +3746,7 @@ export const monthlyBranchSettlements = onSchedule(
     timeoutSeconds: 540,
   },
   async () => {
+    assertScheduledRuntime();
     const { runMonthlySettlementScheduler } = await loadSettlements();
     const { ran, result } = await withSchedulerLock(
       "monthly-branch-settlements",
@@ -3773,6 +3783,7 @@ export const cleanupExpiredGuestSessions = onSchedule(
     timeZone: "Asia/Kolkata",
   },
   async () => {
+    assertScheduledRuntime();
     const { ran, result } = await withSchedulerLock(
       "cleanup-guest-sessions",
       12 * 60 * 60 * 1000,
@@ -3802,6 +3813,7 @@ export const expireAbandonedUnpaidOrdersJob = onSchedule(  {
     timeoutSeconds: 300,
   },
   async () => {
+    assertScheduledRuntime();
     const { ran, result } = await withSchedulerLock(
       "expire-abandoned-unpaid-orders",
       9 * 60 * 1000,
@@ -3838,6 +3850,7 @@ export const recoverStuckCaptureFulfilmentsJob = onSchedule(
     timeoutSeconds: 540,
   },
   async () => {
+    assertScheduledRuntime();
     const { ran, result } = await withSchedulerLock(
       "recover-stuck-capture-fulfilments",
       4 * 60 * 1000,
@@ -3866,6 +3879,7 @@ export const drainCouponObligationsJob = onSchedule(
     timeoutSeconds: 300,
   },
   async () => {
+    assertScheduledRuntime();
     const result = await drainCouponObligationsScheduled();
     console.log(
       `[Coupon Obligations] committed ${result.committed}, released ${result.released}, ` +
@@ -3907,6 +3921,7 @@ export const sweepStaleAdmissionReceiptsJob = onSchedule(
     timeoutSeconds: 300,
   },
   async () => {
+    assertScheduledRuntime();
     const { ran, result } = await withSchedulerLock(
       "sweep-stale-admission-receipts",
       4 * 60 * 1000,
@@ -3937,6 +3952,7 @@ export { onAdminStoreDirectoryStatusGuard } from "./modules/stores/directoryStat
 export const sweepStuckSettlementCapturesJob = onSchedule(
   { region: REGION, schedule: "*/30 * * * *", timeZone: "Asia/Kolkata", timeoutSeconds: 300 },
   async () => {
+    assertScheduledRuntime();
     const { runCaptureRecoverySweep } = await loadCaptureRecovery();
     const { ran } = await withSchedulerLock("sweep-stuck-settlement-captures", 20 * 60 * 1000,
       () => runCaptureRecoverySweep());
@@ -3963,6 +3979,7 @@ export const sweepAwaitingCaptureOrdersJob = onSchedule(
     timeoutSeconds: 300,
   },
   async () => {
+    assertScheduledRuntime();
     const { ran, result } = await withSchedulerLock(
       "sweep-awaiting-capture-orders",
       10 * 60 * 1000,
@@ -3991,6 +4008,7 @@ export const retryPendingEvidenceErasures = onSchedule(
     timeoutSeconds: 300,
   },
   async () => {
+    assertScheduledRuntime();
     const { ran, result } = await withSchedulerLock(
       "retry-pending-evidence-erasures",
       20 * 60 * 1000,

@@ -172,4 +172,15 @@ describe("functions deploy ignore list (OPS-F)", () => {
       expect(ignore).not.toContain(forbidden);
     }
   });
+
+  it("excludes every .env* file from the Functions deploy bundle", () => {
+    // Firebase CLI ignore is gitignore-style globbing relative to `source`:
+    // `**/.env*` covers nested dotenv files, `.env*` the functions root. A bare
+    // `.env` entry would miss .env.burgonomics-prod, which exists in live
+    // checkouts and holds production credentials.
+    const ignore: string[] = readFirebaseJson().functions[0].ignore;
+    expect(ignore).toContain("**/.env*");
+    expect(ignore).toContain(".env*");
+    expect(ignore.some((pattern) => pattern.startsWith("!"))).toBe(false);
+  });
 });

@@ -110,6 +110,24 @@ PORTER_WEBHOOK_SECRET=prt_whsec_xxxxxxxx
 
 Production boot **refuses** mock/missing Razorpay, Porter, and Petpooja keys (`assertProductionKeys`).
 
+`BURGONOMICS_ENV` must be `production`, `staging`, or `dev` (ambiguous values are fatal on
+the first request/scheduler tick). **Staging also bans every `MOCK_*` flag by default** —
+it mirrors live-shaped secrets and a fake KOT/rider there is still acted on. For an
+explicit staging exercise only, set `ALLOW_STAGING_MOCKS=true` together with a
+non-production `GCLOUD_PROJECT`/`FIREBASE_PROJECT_ID` (`burgonomics-7faa8` today). That
+flag is ignored outright on `burgonomics-prod`, and it never weakens a declared
+production boot. Schedulers call the same boot guard as HTTP requests, so a scheduler
+cannot bypass a misconfigured environment.
+
+Inbound Petpooja callbacks accept `PETPOOJA_WEBHOOK_SECRET` as the global bearer, or a
+JSON map `PETPOOJA_WEBHOOK_TOKENS='{"restID":"per-outlet-token"}'` whose entry wins for
+that outlet. Add a Firestore TTL policy on `petpooja_webhook_replays.expiresAt`: exact
+duplicate deliveries (raw body + event/timestamp headers) are refused for the dedup
+window. A `x-petpooja-timestamp` header (epoch seconds/ms or ISO) outside ±5 minutes
+is rejected; header-less live callbacks are deduped by body hash and marked
+`replayGuard: "timestamp_absent"`. Set `PETPOOJA_REQUIRE_REPLAY_HEADERS=true` only after
+the vendor actually sends those headers.
+
 **Ticket evidence bucket (optional override).** Support-ticket attachments are only accepted
 when the URL points into THIS deployment's Storage bucket under the caller's own
 `support-evidence/<uid>/` folder. The bucket is derived at runtime from the Admin SDK's

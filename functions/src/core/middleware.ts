@@ -2,6 +2,7 @@ import { Request, Response, NextFunction } from "express";
 import { auth, db } from "./firebase";
 import { config } from "../config/env";
 import { timingSafeEqual } from "./security";
+import { extractPetpoojaWebhookRestId } from "../modules/petpooja/webhookAudit";
 import type { Transaction } from "firebase-admin/firestore";
 import type { DecodedIdToken } from "firebase-admin/auth";
 
@@ -481,18 +482,23 @@ export function parseBearerToken(header: unknown): string | null {
 }
 
 /**
- * Webhook authentication for the Petpooja POS bridge — STATIC BEARER TOKEN.
+ * Webhook authentication for the Petpooja POS bridge — BEARER TOKEN, bound to
+ * the outlet in the payload when a per-outlet map is configured.
  *
- * Vendor-confirmed contract (replaces the old "no inbound credential" allowance):
- * Petpooja POSTs `Authorization: Bearer <token>` on every callback, ONE token for
- * all outlets. The token is compared timing-safely against
- * `config.petpooja.webhookSecret` (PETPOOJA_WEBHOOK_SECRET). Missing, malformed,
- * wrong-scheme or non-matching credentials are answered 401 BEFORE the route
- * handler runs, so no order, KOT or store write is reachable from them.
+ * Vendor-confirmed contract: Petpooja POSTs `Authorization: Bearer <token>` on
+ * every callback. `PETPOOJA_WEBHOOK_TOKENS` (a restID -> token JSON map) lets
+ * outlets rotate independently; the global `PETPOOJA_WEBHOOK_SECRET` remains the
+ * fallback for unmapped outlets so adding one outlet never breaks the others.
+ * A token issued to outlet A cannot authenticate a payload naming outlet B:
+ * the expected token is resolved from THAT payload's restID and compared
+ * timing-safely. Missing, malformed, wrong-scheme or non-matching credentials
+ * are answered 401 BEFORE the route handler runs.
  *
  * Fail closed: an unset/empty secret denies EVERY callback with 401 — never an
- * open door, never a 500, never a mock bypass. Staging keeps working through the
- * same variable name (each environment supplies its own value).
+ * open door, never a 500, never a mock bypass. A malformed token map denies as
+ * well (no silent fallback to the global token). Replay/freshness defence is a
+ * separate middleware (`guardPetpoojaReplay`) so this gate stays usable by the
+ * existing synchronous route tests.
  *
  * Deliberately not accepted inbound: `x-petpooja-token` / `content_key` /
  * body `app_key` (caller-controlled), our outbound bearers
@@ -500,18 +506,29 @@ export function parseBearerToken(header: unknown): string | null {
  * sign callbacks, so no HMAC contract is invented here.
  */
 export function verifyPetpoojaAuth(req: Request, res: Response, next: NextFunction): void {
-  const expectedToken = config.petpooja.webhookSecret;
   const routePath = String(req.path || req.originalUrl || "").split("?")[0];
   const bearer = parseBearerToken(req.headers["authorization"]);
 
-  // 1. Verified caller: the vendor's static bearer token. Nothing else is
-  //    accepted — a valid token is the only path to a canonical write.
+  // 0. A misconfigured per-outlet map must never silently widen trust.
+  if (config.petpooja.webhookTokensError) {
+    console.warn("[Petpooja Auth] denied: PETPOOJA_WEBHOOK_TOKENS is invalid — fail-closed 401");
+    res.status(401).json({ error: "Unauthorized: Petpooja webhook token config invalid" });
+    return;
+  }
+
+  const restId = extractPetpoojaWebhookRestId(req.body);
+  const outletToken = restId ? config.petpooja.webhookTokens[restId] : undefined;
+  const expectedToken = outletToken || config.petpooja.webhookSecret;
+
+  // 1. Verified caller: the outlet's token (or the global fallback), compared
+  //    timing-safely. Nothing else is accepted on a canonical write path.
   if (bearer && expectedToken && timingSafeEqual(bearer, expectedToken)) {
     (req as any).petpoojaAuthenticated = true;
+    (req as any).petpoojaTokenScope = outletToken ? "outlet" : "global";
     // Every admitted callback is logged with its receipt time; the route audit
-    // row records the same instant.
+    // row records the same instant. Never log the token itself.
     console.log(
-      `[Petpooja Auth] admitted authenticated callback route=${routePath || "(unknown)"} receivedAt=${new Date().toISOString()}`
+      `[Petpooja Auth] admitted authenticated callback route=${routePath || "(unknown)"} scope=${outletToken ? "outlet" : "global"} receivedAt=${new Date().toISOString()}`
     );
     next();
     return;

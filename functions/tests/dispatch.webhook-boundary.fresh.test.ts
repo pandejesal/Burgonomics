@@ -239,13 +239,19 @@ beforeEach(() => {
   snapshotSpy.mockClear();
 });
 
-const sfxWebhook = (payload: any) =>
-  handleDispatchWebhook(
+// These cases exercise F2/F6/F7 binding and cancellation logic, not freshness.
+// Real Shadowfax status callbacks carry a per-status time field; supply a fresh
+// one here so the timestamp-less replay guard parks ONLY the cases meant to
+// test it (see dispatch.shadowfax-missing-timestamp.test.ts).
+const sfxWebhook = (payload: any) => {
+  const withTimestamp = { timestamp: Date.now(), ...payload };
+  return handleDispatchWebhook(
     "shadowfax",
-    JSON.stringify(payload),
+    JSON.stringify(withTimestamp),
     sfxSig(),
-    payload
+    withTimestamp
   );
+};
 
 const borzoWebhook = (payload: any) =>
   handleDispatchWebhook(
