@@ -18,7 +18,15 @@ import { db } from "./firebase";
  *
  * Ops: create a Firestore TTL policy on `petpooja_webhook_replays.expiresAt`
  * so accepted keys age out after the dedup window. Until the policy exists the
- * collection grows by one small doc per distinct callback.
+ * collection grows by one small doc per distinct callback; an expired claim is
+ * also reclaimed on the duplicate path, so a missing policy does not turn a
+ * legitimate repeat into a permanent 409.
+ *
+ * A handler that answers a retryable status (>=500 — e.g. the stock webhook's
+ * deliberate 503) releases its claim on `finish`, so the vendor's redelivery
+ * can actually re-run the handler. A claim is NOT released for a response that
+ * ends early (client abort): the handler's outcome is unknown and deleting
+ * blindly could apply a partially applied callback twice.
  */
 export const PETPOOJA_REPLAY_COLLECTION = "petpooja_webhook_replays";
 const REPLAY_TTL_MS = 30 * 60 * 1000;
@@ -26,6 +34,7 @@ const MAX_SKEW_MS = 5 * 60 * 1000;
 
 const EVENT_HEADERS = ["x-petpooja-event-id", "x-petpooja-event", "x-event-id"];
 const TIMESTAMP_HEADERS = ["x-petpooja-timestamp", "x-timestamp", "x-request-timestamp"];
+const RETRYABLE_STATUS_MIN = 500;
 
 type ReplayGuard = "timestamp_present" | "timestamp_absent";
 
@@ -79,6 +88,111 @@ export function petpoojaReplayKey(req: Request): PetpoojaReplayKey {
   };
 }
 
+function isAlreadyExistsError(err: unknown): boolean {
+  const error = err as { code?: unknown; message?: unknown } | null;
+  const code = String(error?.code ?? "");
+  return (
+    code === "ALREADY_EXISTS" ||
+    code === "6" ||
+    /already exists/i.test(String(error?.message ?? ""))
+  );
+}
+
+/** Firestore returns a Timestamp; mocks/older docs may carry a Date, number or ISO string. */
+function expiryTimeMs(value: unknown): number | null {
+  if (value instanceof Date) return value.getTime();
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value === "string") {
+    const parsed = Date.parse(value);
+    return Number.isNaN(parsed) ? null : parsed;
+  }
+  const timestamp = value as { toDate?: () => Date } | null;
+  if (timestamp && typeof timestamp.toDate === "function") {
+    const date = timestamp.toDate();
+    return date instanceof Date && !Number.isNaN(date.getTime()) ? date.getTime() : null;
+  }
+  return null;
+}
+
+/**
+ * Reclaim an expired (or concurrently removed) claim so the caller can retry
+ * the atomic create exactly once. Missing/unreadable expiry is NOT proof of
+ * expiry — keep the duplicate verdict in that case (fail closed).
+ */
+async function releaseExpiredClaim(key: string): Promise<boolean> {
+  const ref = db.collection(PETPOOJA_REPLAY_COLLECTION).doc(key);
+  try {
+    const snapshot = await ref.get();
+    if (!snapshot.exists) return true;
+    const expiresAt = expiryTimeMs(snapshot.data()?.expiresAt);
+    if (expiresAt === null || expiresAt > Date.now()) return false;
+    await ref.delete();
+    return true;
+  } catch (err: any) {
+    console.warn(
+      "[Petpooja Replay Guard] could not evaluate expired claim (keeping duplicate verdict):",
+      err?.message || err
+    );
+    return false;
+  }
+}
+
+/**
+ * A retryable answer is a request for the vendor to resend the SAME body. The
+ * claim was taken before the handler ran, so it must be released once the
+ * response really finishes; otherwise the redelivery 409s and the handler never
+ * gets a second chance. An early `close` (aborted response) keeps the claim.
+ */
+function watchForRetryableFinish(res: Response, key: string): void {
+  // Lightweight response stubs in unit tests need not be full EventEmitters.
+  if (typeof (res as any).once !== "function") return;
+  let finished = false;
+  (res as any).once("finish", () => {
+    finished = true;
+    const status = Number(res.statusCode);
+    if (!Number.isFinite(status) || status < RETRYABLE_STATUS_MIN) return;
+    void db
+      .collection(PETPOOJA_REPLAY_COLLECTION)
+      .doc(key)
+      .delete()
+      .then(
+        () => console.log(`[Petpooja Replay Guard] released claim after ${status} response`),
+        (err: any) =>
+          console.error(
+            "[Petpooja Replay Guard] failed to release retryable claim:",
+            err?.message || err
+          )
+      );
+  });
+  (res as any).once("close", () => {
+    if (!finished) {
+      console.warn(
+        `[Petpooja Replay Guard] response closed before finish — claim kept (key=${key})`
+      );
+    }
+  });
+}
+
+function refuseDuplicate(res: Response): void {
+  res.status(409).json({
+    error: "Duplicate Petpooja webhook — replay refused",
+    code: "REPLAY_DETECTED",
+  });
+}
+
+async function claimReplay(
+  req: Request,
+  res: Response,
+  data: Record<string, unknown>,
+  replayGuard: ReplayGuard
+): Promise<void> {
+  const key = String(data.replayKey);
+  await db.collection(PETPOOJA_REPLAY_COLLECTION).doc(key).create(data);
+  (req as any).petpoojaReplayKey = key;
+  (req as any).petpoojaReplayGuard = replayGuard;
+  watchForRetryableFinish(res, key);
+}
+
 /**
  * Express middleware — mounted AFTER `verifyPetpoojaAuth` on every write route.
  * 401 on a stale/missing-when-required timestamp; 409 on an exact duplicate;
@@ -118,7 +232,7 @@ export async function guardPetpoojaReplay(
       }
     }
 
-    await db.collection(PETPOOJA_REPLAY_COLLECTION).doc(key).create({
+    const claim: Record<string, unknown> = {
       replayKey: key,
       endpoint: String(req.path || req.originalUrl || "").split("?")[0] || null,
       eventHeader,
@@ -126,19 +240,29 @@ export async function guardPetpoojaReplay(
       replayGuard,
       receivedAt: FieldValue.serverTimestamp(),
       expiresAt: new Date(Date.now() + REPLAY_TTL_MS),
-    });
-    (req as any).petpoojaReplayKey = key;
-    (req as any).petpoojaReplayGuard = replayGuard;
+    };
+
+    try {
+      await claimReplay(req, res, claim, replayGuard);
+    } catch (err: unknown) {
+      if (!isAlreadyExistsError(err)) throw err;
+      // Maybe the TTL policy never ran: reclaim a genuinely expired key and
+      // retry the atomic create once. An active key stays a hard 409.
+      if (!(await releaseExpiredClaim(key))) {
+        refuseDuplicate(res);
+        return;
+      }
+      try {
+        await claimReplay(req, res, claim, replayGuard);
+      } catch (retryErr: unknown) {
+        // Another invocation won the re-claimed key — it owns the delivery.
+        if (!isAlreadyExistsError(retryErr)) throw retryErr;
+        refuseDuplicate(res);
+        return;
+      }
+    }
     next();
   } catch (err: any) {
-    const code = String(err?.code ?? "");
-    if (code === "ALREADY_EXISTS" || code === "6" || /already exists/i.test(String(err?.message || ""))) {
-      res.status(409).json({
-        error: "Duplicate Petpooja webhook — replay refused",
-        code: "REPLAY_DETECTED",
-      });
-      return;
-    }
     console.error("[Petpooja Replay Guard] dedup store unavailable:", err?.message || err);
     res.status(503).json({
       error: "Petpooja replay guard unavailable — callback not applied",
