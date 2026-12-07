@@ -112,11 +112,17 @@ service cloud.firestore {
     }
 
     // A1: owner-only money documents are not readable by branch_staff.
+    // Unlike `ownsBranch`, the scope arm is REGISTRY-ONLY: an already-issued
+    // token can carry a stale `branchIds` claim after a demotion/reassignment,
+    // while `admins/{uid}` is the authoritative source. Both the plural list
+    // and the legacy singular branchId on that row are accepted.
     function ownsBranchAsOwner(branchId) {
       return isBrandOwner() || (
-        hasRole(['branch_owner']) && (
-          (exists(/databases/$(database)/documents/admins/$(request.auth.uid)) && getAdminDoc().data.branchId == branchId) ||
-          (request.auth.token != null && branchId in request.auth.token.branchIds)
+        hasRole(['branch_owner']) &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) && (
+          (getAdminDoc().data.get('branchIds', []) is list
+            && branchId in getAdminDoc().data.get('branchIds', [])) ||
+          getAdminDoc().data.get('branchId', '') == branchId
         )
       );
     }

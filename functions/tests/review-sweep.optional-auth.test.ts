@@ -19,7 +19,9 @@ import {
 } from "../src/core/middleware";
 
 function harness(authorization?: string) {
-  const req: any = { headers: authorization ? { authorization } : {} };
+  const req: any = {
+    headers: authorization === undefined ? {} : { authorization },
+  };
   const json = vi.fn();
   const status = vi.fn(() => ({ json }));
   const next = vi.fn();
@@ -58,6 +60,26 @@ describe("review sweep: revocation-checked optional auth on money routes", () =>
     expect(h.next).not.toHaveBeenCalled();
     expect(h.req.user).toBeUndefined();
   });
+
+  it("lowercase `bearer` is accepted and still revocation-checked", async () => {
+    verifyIdToken.mockRejectedValueOnce(new Error("Token has been revoked"));
+    const h = harness("bearer revoked-token");
+    await optionalAuthWithRevocationCheck(h.req, h.res, h.next);
+    expect(verifyIdToken).toHaveBeenCalledWith("revoked-token", true);
+    expect(h.status).toHaveBeenCalledWith(401);
+    expect(h.next).not.toHaveBeenCalled();
+  });
+
+  it.each(["Bearer ", "bearer", "Basic abc", ""])(
+    "a present malformed/empty/foreign scheme %j is 401, never a guest",
+    async (header) => {
+      const h = harness(header);
+      await optionalAuthWithRevocationCheck(h.req, h.res, h.next);
+      expect(h.status).toHaveBeenCalledWith(401);
+      expect(h.next).not.toHaveBeenCalled();
+      expect(verifyIdToken).not.toHaveBeenCalled();
+    }
+  );
 
   it("the ordinary optionalAuth keeps its legacy guest fallback for non-money routes", async () => {
     verifyIdToken.mockRejectedValueOnce(new Error("Token has been revoked"));

@@ -698,6 +698,9 @@ describe("review sweep: cash status boundary and CSV formula escaping", () => {
     ["+1+cmd", '"\'+1+cmd"'],
     ["\t=cmd", '"\'\t=cmd"'],
     ["\r=cmd", '"\'\r=cmd"'],
+    ["\n=SUM(A1:A9)", '"\'\n=SUM(A1:A9)"'],
+    ["\f=cmd", '"\'\f=cmd"'],
+    ["\v=cmd", '"\'\v=cmd"'],
   ])("prefixes the injection payload %j", (value, expected) => {
     expect(csvCellFor(value)).toBe(expected);
   });

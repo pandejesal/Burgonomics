@@ -26,26 +26,31 @@ const PROJECT = process.env.FIRESTORE_RULES_PROJECT ?? "demo-burgonomics-settlem
 const BASE = `http://${host}:${port}/v1/projects/${PROJECT}/databases/(default)/documents`;
 
 const b64 = (o: unknown) => Buffer.from(JSON.stringify(o)).toString("base64url");
-const tokenFor = (uid: string) =>
+const tokenFor = (uid: string, claims: Record<string, unknown> = {}) =>
   `${b64({ alg: "none", typ: "JWT" })}.${b64({
     sub: uid,
     user_id: uid,
     auth_time: 0,
     iat: 0,
     exp: 9_999_999_999,
+    ...claims,
   })}.`;
 
 const STAFF = "uid_settle_staff";
 const OWNER = "uid_settle_owner";
 const OTHER_OWNER = "uid_settle_other";
+const STALE_OWNER = "uid_settle_owner_stale_token";
 const BRAND = "uid_settle_brand";
 const BRANCH = "branch_settle_a";
 const OTHER = "branch_settle_b";
 const STATEMENT = "branch_settle_a_2026-11_v001";
+const FEE_B1 = "branch_settle_a_2026_11_fee";
+const FEE_B2 = "branch_settle_b_2026_11_fee";
 
 const str = (v: string) => ({ stringValue: v });
 const int = (v: number) => ({ integerValue: String(v) });
 const bool = (v: boolean) => ({ booleanValue: v });
+const arr = (values: any[]) => ({ arrayValue: { values } });
 
 async function seed(path: string, fields: Record<string, any>): Promise<void> {
   const res = await fetch(`${BASE}/${path}`, {
@@ -59,6 +64,17 @@ async function seed(path: string, fields: Record<string, any>): Promise<void> {
 async function readAs(path: string, uid: string): Promise<number> {
   const res = await fetch(`${BASE}/${path}`, {
     headers: { Authorization: `Bearer ${tokenFor(uid)}` },
+  });
+  return res.status;
+}
+
+async function readAsWithClaims(
+  path: string,
+  uid: string,
+  claims: Record<string, unknown>
+): Promise<number> {
+  const res = await fetch(`${BASE}/${path}`, {
+    headers: { Authorization: `Bearer ${tokenFor(uid, claims)}` },
   });
   return res.status;
 }
@@ -82,6 +98,12 @@ async function setup(): Promise<void> {
     seed(`users/${OWNER}`, { active: bool(true) }),
     seed(`admins/${OTHER_OWNER}`, { role: str("branch_owner"), branchId: str(OTHER), active: bool(true) }),
     seed(`users/${OTHER_OWNER}`, { active: bool(true) }),
+    // Registry scope is B1 via the plural list only; the TOKEN deliberately
+    // claims B2 to prove the stale claim cannot grant owner access.
+    seed(`admins/${STALE_OWNER}`, { role: str("branch_owner"), branchIds: arr([str(BRANCH)]), active: bool(true) }),
+    seed(`users/${STALE_OWNER}`, { active: bool(true) }),
+    seed(`branch_monthly_fees/${FEE_B1}`, { branchId: str(BRANCH), monthKey: str("2026-11") }),
+    seed(`branch_monthly_fees/${FEE_B2}`, { branchId: str(OTHER), monthKey: str("2026-11") }),
     seed(`admins/${BRAND}`, { role: str("brand_owner"), active: bool(true) }),
     seed(`users/${BRAND}`, { active: bool(true) }),
     seed(`branches/${BRANCH}`, { name: str("Surat"), monthlyFee: int(2500), settlementFee: int(2000) }),
@@ -127,5 +149,19 @@ describe("A1 settlement rules — real emulator", () => {
     expect(staffFee).toBe(403); // same-branch staff denied the fee write too
     expect(brandFee).toBe(200);
     expect(ownerName).toBe(200); // ordinary branch edits still work
+  });
+
+  it("monthly-fee reads use registry branch scope, never the stale token branchIds", async () => {
+    const staleClaims = { branchIds: [OTHER] };
+    const [registryB1, staleB2, brand, staff] = await Promise.all([
+      readAsWithClaims(`branch_monthly_fees/${FEE_B1}`, STALE_OWNER, staleClaims),
+      readAsWithClaims(`branch_monthly_fees/${FEE_B2}`, STALE_OWNER, staleClaims),
+      readAsWithClaims(`branch_monthly_fees/${FEE_B1}`, BRAND, staleClaims),
+      readAsWithClaims(`branch_monthly_fees/${FEE_B1}`, STAFF, staleClaims),
+    ]);
+    expect(registryB1).toBe(200); // admins/{uid}.branchIds = [B1]
+    expect(staleB2).toBe(403); // token claim [B2] is stale, registry has no B2
+    expect(brand).toBe(200); // brand owner reads every branch
+    expect(staff).toBe(403); // branch_staff never reads owner money
   });
 });

@@ -91,10 +91,12 @@ export async function optionalAuth(
 }
 
 /**
- * Money/identity variant of `optionalAuth`: guests still pass through, but a
- * PRESENT token is verified with `checkRevoked = true`. A revoked, forged or
- * otherwise invalid token is a 401 — never silently downgraded to a guest,
- * which would let it bind another customer's identity on checkout/quote routes.
+ * Money/identity variant of `optionalAuth`: ONLY a truly absent Authorization
+ * header is a guest. This strict rule is deliberate — a client that sends a
+ * revoked, forged, malformed or empty bearer must not be silently downgraded
+ * to a guest, or it could bind another customer's identity on checkout/quote
+ * routes. The bearer scheme is matched case-insensitively; any OTHER present
+ * scheme is also a 401 (fail closed), never a guest fallback.
  */
 export async function optionalAuthWithRevocationCheck(
   req: AuthenticatedRequest,
@@ -102,17 +104,17 @@ export async function optionalAuthWithRevocationCheck(
   next: NextFunction
 ): Promise<void> {
   const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+  if (authHeader === undefined) {
     next();
     return;
   }
-  const token = authHeader.split("Bearer ")[1].trim();
-  if (!token) {
-    next();
+  const bearer = /^bearer\s+(\S+)\s*$/i.exec(authHeader.trim());
+  if (!bearer) {
+    res.status(401).json({ error: "Unauthorized: Token verification failed or revoked" });
     return;
   }
   try {
-    req.user = await auth.verifyIdToken(token, true);
+    req.user = await auth.verifyIdToken(bearer[1], true);
     next();
   } catch {
     res.status(401).json({ error: "Unauthorized: Token verification failed or revoked" });

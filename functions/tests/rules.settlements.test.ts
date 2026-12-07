@@ -50,6 +50,11 @@ describe("settlement rules pins", () => {
     const strict = fnBody("ownsBranchAsOwner");
     expect(strict).toContain("hasRole(['branch_owner'])");
     expect(strict).not.toContain("branch_staff");
+    // Owner-only fee scope may NOT come from an already-issued token's stale
+    // branchIds claim; both list and singular forms come from admins/{uid}.
+    expect(strict).not.toContain("request.auth.token");
+    expect(strict).toContain("getAdminDoc().data.get('branchIds', [])");
+    expect(strict).toContain("getAdminDoc().data.get('branchId', '')");
     const loose = fnBody("ownsBranch");
     expect(loose).toContain("isBranchOwner()");
   });
