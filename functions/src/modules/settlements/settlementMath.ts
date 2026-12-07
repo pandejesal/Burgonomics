@@ -21,7 +21,8 @@
  *
  * Cash (COD and counter) is money the branch already holds: the food money is
  * reported and never enters the online payable. Two cash amounts do cross the
- * statement (owner decision 2026-12-06, r3 revision of the provisional rules):
+ * statement (owner decision 2026-12-06, r3 revision confirmed by Aditya Dave
+ * 2026-12-07):
  *  - the customer-paid courier fee on a COMPLETED cash delivery (and on a
  *    completed branch-UPI counter sale that ever carries one), because the brand
  *    holds the Borzo/Shadowfax courier account and paid the courier while the
@@ -929,8 +930,8 @@ export const SETTLEMENT_FEE_NOTE =
   "Commissions: online 5% of the pre-GST net food value plus 18% GST on the " +
   "commission; completed cash and branch-UPI counter sales carry the same 5% " +
   "plus 18% GST as a separate line. The 2.36% Razorpay gateway fee (2% + 18% " +
-  "GST) is provisional and charged to the branch on the online net after " +
-  "refunds, so a refund reverses it. See ASSUMPTIONS.md.";
+  "GST) was confirmed by Aditya Dave 2026-12-07 and is charged to the branch " +
+  "on the online net after refunds, so a refund reverses it. See ASSUMPTIONS.md.";
 
 export function settlementStatementId(branchId: string, monthKey: string, version: number): string {
   if (!branchId) throw new Error("settlementStatementId: branchId is required");

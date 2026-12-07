@@ -385,18 +385,18 @@ I will not bypass that guard.
     IFSC) for the manual month-end payout. All online money is collected
     centrally by Panchtatva Foods; the statement shows the net payable after the
     5% pre-GST food commission, 18% GST on that commission, the customer-paid
-    courier fee, the provisional 2.36% gateway fee, and the separate 5% + GST
-    cash commission. The flat monthly fee and per-order Razorpay Route transfers
-    were retired 2026-11-30; `settlement_payments` only records a payout
+    courier fee, the 2.36% gateway fee confirmed by Aditya Dave 2026-12-07, and
+    the separate 5% + GST cash commission. The flat monthly fee and per-order
+    Razorpay Route transfers were retired 2026-11-30;
+    `settlement_payments` only records a payout
     reference, it does not move money. Store the details through a secure
     owner-controlled channel, not in chat or app code.
-14. **Confirm the commercial model with Aditya Dave**: the owner decided on
-    2026-12-06 that the ~2.36% gateway fee is charged to the branch on online
+14. **Commercial model confirmed by Aditya Dave 2026-12-07**: the owner decided
+    on 2026-12-06 that the ~2.36% gateway fee is charged to the branch on online
     net after refunds (a refund reverses the fee), and that completed cash AND
-    counter-UPI sales carry the separate 5% + 18% GST commission. The remaining
-    confirmation is the blended 2.36% rate across payment methods and whether
-    the fee stays charged to the branch. A WhatsApp query was sent on
-    2026-12-06.
+    counter-UPI sales carry the separate 5% + 18% GST commission. Aditya
+    confirmed the blended 2.36% rate across payment methods and that the fee
+    stays charged to the branch.
 
 ## Production catalogue — migrated 2026-12-01
 

@@ -59,7 +59,8 @@ covers completed branch-UPI sales as well as cash.
    Statement `assumptionsVersion`: `2026-12-06-r3`.
 10. **Razorpay gateway fee** — 2% + 18% GST on that 2% = **2.36%** of the online
     **net after refunds** (`onlineNetPaise`), charged to the **branch** (owner
-    decision 2026-12-06, revised same day; it used to be absorbed by the brand).
+    decision 2026-12-06, revised same day, confirmed by Aditya Dave 2026-12-07;
+    it used to be absorbed by the brand).
     A refund returns goods money and reverses the fee on the refunded amount, so
     a full refund leaves a zero fee. `gatewayFeePaise` on the statement,
     `RAZORPAY_GATEWAY_FEE_RATE` in `payments/taxRates.ts`.
@@ -72,3 +73,8 @@ covers completed branch-UPI sales as well as cash.
     It is never folded into `platformFeePaise`, which stays the legacy ONLINE
     commission + GST. If it exceeds the online payable the branch owes the
     balance (`branchOwes`). Pending and cancelled orders are not commissioned.
+    Confirmed by Aditya Dave 2026-12-07: the cash and counter-UPI commission is
+    charged at month end.
+
+Both confirmations were received 2026-12-07; the math is unchanged and the
+assumptions version stays `2026-12-06-r3`.
