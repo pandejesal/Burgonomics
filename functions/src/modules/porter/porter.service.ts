@@ -1394,14 +1394,57 @@ export async function handlePorterWebhook(
     throw new Error(`Pre-write order read failed: ${err?.message || err}`);
   }
 
-  // Terminal-state guard: after `delivered`, every event except DELIVERED
-  // itself is ignored. Provider retries replay courier updates out of order
-  // inside the freshness window — a late CANCELLED/IN_TRANSIT would otherwise
-  // resurrect a DELIVERED order (and pay for a second rider).
-  if (event !== "DELIVERED" && currentOrder.deliveryStatus === "delivered") {
-    console.log(`[Porter Webhook] Late ${rawEvent} after delivery ignored (no rewind)`);
+  // Terminal / wind-down guard. `delivered` AND `cancelled` are final, and a
+  // rider-cancelled or customer-contained booking is not a live dispatch: a
+  // late STARTED_DELIVERY/DRIVER_ALLOCATED must not resurrect it as in_transit
+  // (the same class the Borzo/Shadowfax webhook now fences). A fresh book
+  // rewrites these fields, so only a NEW booking can accept transitions again.
+  // DELIVERED stays exempt: a genuine late completion wins over a cancel.
+  const currentDeliveryStatus = typeof currentOrder.deliveryStatus === "string" ? currentOrder.deliveryStatus : "";
+  const terminalStatuses = new Set(["delivered", "cancelled"]);
+  const windDownStatuses = new Set(["rider_cancelled", "needs_review"]);
+  const customerCancelled =
+    currentOrder.customerCancelled === true ||
+    currentOrder.status?.code === "CANCELLED" ||
+    currentOrder.status?.kind === "cancelled";
+  const cancelEvent = event === "RIDER_CANCELLED" || event === "NO_RIDERS_FOUND";
+  if (
+    event !== "DELIVERED" &&
+    (terminalStatuses.has(currentDeliveryStatus) ||
+      windDownStatuses.has(currentDeliveryStatus) ||
+      (customerCancelled && !cancelEvent))
+  ) {
+    console.log(`[Porter Webhook] Late ${rawEvent} after ${customerCancelled ? "customer cancel" : currentDeliveryStatus} ignored (no rewind)`);
     await markProcessed();
     return;
+  }
+
+  // Monotonic per-booking event clock: a delayed retry whose event time is not
+  // NEWER than the last applied event must not rewind a newer state. Porter
+  // events without a timestamp keep arrival-order behaviour.
+  // `eventTs` was computed by the freshness gate above.
+  if (eventTs !== null) {
+    const storedTs = Number(currentOrder.lastProviderEventAtMs);
+    if (Number.isFinite(storedTs) && eventTs <= storedTs) {
+      console.warn(`[Porter Webhook] Out-of-order ${rawEvent} ignored (event ${eventTs} <= ${storedTs})`);
+      try {
+        await db.collection("unmatched_porter_events").doc(parkId).set(
+          {
+            orderId: orderId || null,
+            porterOrderId: porterOrderId || null,
+            rawEvent: rawEvent || null,
+            status: "needs_review",
+            reason: "stale_provider_event",
+            receivedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+      } catch {
+        // Parking is best-effort; the warn above is the trail.
+      }
+      await markProcessed();
+      return;
+    }
   }
 
   // `order.delivery` sub-object mirror — the customer tracking map reads
@@ -1439,7 +1482,9 @@ export async function handlePorterWebhook(
   const updateData: Record<string, any> = {
     updatedAt: FieldValue.serverTimestamp(),
     porterWebhookEvent: rawEvent,
+    ...(eventTs !== null ? { lastProviderEventAtMs: eventTs } : {}),
   };
+  let cancelAlert: "carrier" | "customer" | "returned" | "unverified" | null = null;
 
   switch (event) {
     case "DRIVER_ALLOCATED": {
@@ -1523,12 +1568,59 @@ export async function handlePorterWebhook(
 
     case "RIDER_CANCELLED":
     case "NO_RIDERS_FOUND": {
-      // Canonical status flip (not just sidecar deliveryStatus): the old code
-      // left status.code frozen, so both apps kept showing OUT_FOR_DELIVERY
-      // and the status-change trigger (customer push) never fired. Core
-      // renders the server label verbatim; partner maps RIDER_CANCELLED into
-      // the actionable dispatch bucket (see orderContract).
-      const reason = firstNonEmpty(payload.reason, payload.reason_text) || "Driver cancelled dispatch";
+      // The vendor's umbrella cancel status does not say WHO cancelled. A
+      // customer cancel (local flag/status OR reason text) and a returned
+      // parcel are manual review; an unclassifiable reason is also parked for
+      // review. ONLY an explicit carrier-side cause may auto-rebook.
+      const rawReason = firstNonEmpty(payload.reason, payload.reason_text) || "";
+      const reasonText = rawReason.replace(/[\s_-]+/g, " ");
+      const customerReason =
+        /\b(customer|client|buyer|consumer)\b/i.test(reasonText) &&
+        /cancel|no.?show|not available/i.test(reasonText);
+      const returnedReason = /\b(return(ed|ing)?|rts)\b/i.test(reasonText);
+      const carrierReason =
+        /\b(no riders?|no couriers?|no drivers?)\b/i.test(reasonText) ||
+        /\b(rider|courier|driver|captain)\b.{0,40}\b(cancel|unavailable|busy|rejected|refused|no.?show|did not)\b/i.test(
+          reasonText
+        );
+      cancelAlert =
+        customerCancelled || customerReason
+          ? "customer"
+          : returnedReason
+            ? "returned"
+            : carrierReason
+              ? "carrier"
+              : "unverified";
+      const reason =
+        rawReason ||
+        (cancelAlert === "customer"
+          ? "Delivery cancelled by customer"
+          : cancelAlert === "returned"
+            ? "Parcel returned to seller"
+            : cancelAlert === "unverified"
+              ? "Cancellation reason not provided by the provider — manual review required"
+              : "Driver cancelled dispatch");
+
+      if (cancelAlert !== "carrier") {
+        // Manual review: no RIDER_CANCELLED status flip, no auto-rebook flag.
+        updateData.deliveryStatus = "needs_review";
+        updateData.needsRebook = false;
+        updateData.rebookTrigger =
+          cancelAlert === "customer"
+            ? "customer_cancelled"
+            : cancelAlert === "returned"
+              ? "returned_to_seller"
+              : "cancellation_unverified";
+        updateData.riderCancellationReason = reason;
+        updateData.delivery = deliveryMirror({
+          status: "needs_review",
+          riderCancellationReason: reason,
+        });
+        break;
+      }
+
+      // Genuine carrier fault: the scheduled worker re-dispatches with the
+      // NEXT provider, never the one that cancelled.
       updateData.status = {
         code: "RIDER_CANCELLED",
         label: "Rider cancelled — rebook required",
@@ -1537,9 +1629,6 @@ export async function handlePorterWebhook(
       };
       updateData.deliveryStatus = "rider_cancelled";
       updateData.needsRebook = true;
-      // Auto-rebook trigger (mission §3): the scheduled worker re-dispatches
-      // this order with the NEXT provider, never the one that cancelled —
-      // without this stamp a Porter cancel was never auto-rebooked at all.
       updateData.rebookTrigger = "carrier_cancelled";
       updateData.riderCancellationReason = reason;
       updateData.delivery = deliveryMirror({
@@ -1562,18 +1651,27 @@ export async function handlePorterWebhook(
   await orderRef.set(updateData, { merge: true });
   await markProcessed();
 
-  // Branch alert: without it nobody knows to hit /porter/rebook and the
-  // order rots. Customer push rides the existing status-change trigger.
+  // Branch alert follows the classified cause: only a carrier fault asks for
+  // a rebook; customer/returned/unverified cancellations ask for manual review.
   if (event === "RIDER_CANCELLED" || event === "NO_RIDERS_FOUND") {
+    const carrierCancel = cancelAlert === "carrier";
     try {
       const branchId = currentOrder.branchId;
       if (typeof branchId === "string" && branchId) {
         const { dispatchFCM } = await import("../notifications/fcm.service");
         await dispatchFCM({
           topic: `branch_${branchId}_orders`,
-          title: "Rider cancelled — rebook needed",
-          body: `Order #${orderRef.id.substring(0, 6)} lost its rider. Open the delivery queue to rebook.`,
-          data: { type: "rider_cancelled", orderId: orderRef.id, needsRebook: "true" },
+          title: carrierCancel
+            ? "Rider cancelled — rebook needed"
+            : "Delivery cancelled — manual review",
+          body: carrierCancel
+            ? `Order #${orderRef.id.substring(0, 6)} lost its rider. Open the delivery queue to rebook.`
+            : `Order #${orderRef.id.substring(0, 6)}: cancellation needs staff review — no automatic rebook.`,
+          data: {
+            type: carrierCancel ? "rider_cancelled" : "dispatch_manual_review",
+            orderId: orderRef.id,
+            needsRebook: carrierCancel ? "true" : "false",
+          },
           purpose: "operational",
           actor: { trusted: true },
         });

@@ -70,16 +70,23 @@ describe("/tickets/resolve(+Note) error mapping", () => {
     ).toMatchObject({ status: 404, body: { code: "TICKET_NOT_FOUND" } });
   });
 
-  it("an UNDOCUMENTED status degrades to 500 and never leaks the code", () => {
-    const err = serviceError("SOME_INTERNAL", "internal detail", 418);
+  it("an UNDOCUMENTED status degrades to 500 with a fixed body and stable code", () => {
+    const err = serviceError("SOME_INTERNAL", "SENTINEL_PII@x.com", 418);
     const res = ticketErrorResponse(err, "Failed to resolve ticket");
     expect(res.status).toBe(500);
-    expect(res.body.code).toBeUndefined();
+    expect(res.body).toEqual({
+      error: "Failed to resolve ticket",
+      code: "TICKET_RESOLUTION_FAILED",
+    });
+    expect(JSON.stringify(res.body)).not.toContain("SENTINEL");
   });
 
-  it("a codeless error keeps the fallback message and no code", () => {
+  it("a codeless error keeps the fallback message and the stable code", () => {
     const res = ticketErrorResponse(new Error(""), "Failed to resolve ticket");
     expect(res.status).toBe(500);
-    expect(res.body).toEqual({ error: "Failed to resolve ticket" });
+    expect(res.body).toEqual({
+      error: "Failed to resolve ticket",
+      code: "TICKET_RESOLUTION_FAILED",
+    });
   });
 });

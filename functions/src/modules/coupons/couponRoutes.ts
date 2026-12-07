@@ -2,6 +2,7 @@ import type { Response } from "express";
 import { z } from "zod";
 import type { AuthenticatedRequest } from "../../core/middleware";
 import { serviceError } from "../../core/errors";
+import { opaqueErrorBody } from "../../core/httpErrors";
 import { calculateOrderPricing } from "../payments/pricing.engine";
 import { resolveBranchId } from "../payments/branchResolver";
 import { quoteCoupon, couponMessage } from "./couponAuthority";
@@ -172,18 +173,25 @@ export async function handleCouponQuote(req: AuthenticatedRequest, res: Response
     // statusFor, unchanged. Every fallback is logged server-side so triage
     // sees the raw error the client never gets.
     const rawCode = typeof err?.code === "string" && err.code ? err.code : null;
-    if (!rawCode) {
-      console.error("[coupons] quote failed without a typed code:", err);
-    }
+    const rawMessage = typeof err?.message === "string" ? err.message : "";
     const rawStatus = Number((err as any)?.statusCode);
     const retryableSignal =
       !Number.isFinite(rawStatus) || rawStatus === 502 || rawStatus === 503 || rawStatus === 504;
     const code = rawCode ?? (retryableSignal ? "COUPON_USAGE_UNAVAILABLE" : "COUPON_QUOTE_FAILED");
-    res.status(status).json({
-      valid: false,
-      error: err?.message || couponMessage("COUPON_INVALID"),
-      code,
-    });
+    // A typed service refusal authored this message, so it is the client
+    // contract. Anything else (a raw SDK/datastore throw, even with a status)
+    // is logged in full server-side and answered with fixed wording only.
+    const authored =
+      rawCode !== null || rawMessage.startsWith("Unauthorized") || rawMessage.startsWith("Forbidden");
+    const error = authored
+      ? rawMessage || couponMessage("COUPON_INVALID")
+      : opaqueErrorBody(
+          "coupons/quote",
+          err,
+          couponMessage("COUPON_USAGE_UNAVAILABLE"),
+          code
+        ).error;
+    res.status(status).json({ valid: false, error, code });
   }
 }
 

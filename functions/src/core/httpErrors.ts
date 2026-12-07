@@ -198,3 +198,85 @@ function respondProviderError(
   });
 }
 
+/**
+ * The fixed body for a failure a route did NOT author. Use in helpers that
+ * return a body instead of writing the response themselves: the full error
+ * goes to the server log (the same boundary `respondInternalError` uses), and
+ * only literals go on the wire.
+ */
+export function opaqueErrorBody(
+  scope: string,
+  error: unknown,
+  fallbackMessage: string,
+  fallbackCode: string
+): { error: string; code: string } {
+  console.error(`[${scope}] request failed (opaque response):`, error);
+  return { error: fallbackMessage, code: fallbackCode };
+}
+
+/**
+ * The anonymous `/dispatch/quote` surface: a provider's own error text or raw
+ * response body is for OUR logs only. Only the provider name and its stable
+ * outcome class cross the wire; malformed entries are dropped, never echoed.
+ */
+export function publicProviderOutcomes(
+  providers: unknown
+): Array<{ provider: string; outcome: string }> {
+  if (!Array.isArray(providers)) return [];
+  const safe: Array<{ provider: string; outcome: string }> = [];
+  for (const entry of providers) {
+    if (!entry || typeof entry !== "object") continue;
+    const provider = (entry as { provider?: unknown }).provider;
+    const outcome = (entry as { outcome?: unknown }).outcome;
+    if (typeof provider !== "string" || !provider) continue;
+    if (typeof outcome !== "string" || !outcome) continue;
+    safe.push({ provider, outcome });
+  }
+  return safe;
+}
+
+/**
+ * SUCCESS shape for the anonymous `/dispatch/quote` response. Keeping only
+ * `{provider, outcome}` here would strip the fare/quote id the client needs to
+ * book, so successful entries get an EXPLICIT allowlist of pricing fields.
+ * Provider diagnostics (`error`, raw bodies, stack, unknown keys) are never
+ * copied; failed entries stay generic.
+ */
+const PUBLIC_QUOTE_NUMBER_FIELDS = [
+  "fare",
+  "distanceKm",
+  "pickupEtaMinutes",
+  "etaMinutes",
+  "expiresAt",
+] as const;
+const PUBLIC_QUOTE_STRING_FIELDS = ["quoteId", "source", "currency"] as const;
+
+export function publicQuoteOutcomes(providers: unknown): Array<Record<string, unknown>> {
+  if (!Array.isArray(providers)) return [];
+  const safe: Array<Record<string, unknown>> = [];
+  for (const entry of providers) {
+    if (!entry || typeof entry !== "object") continue;
+    const source = entry as Record<string, unknown>;
+    const provider = source.provider;
+    const outcome = source.outcome;
+    if (typeof provider !== "string" || !provider) continue;
+    if (typeof outcome !== "string" || !outcome) continue;
+    if (outcome !== "ok") {
+      safe.push({ provider, outcome });
+      continue;
+    }
+    const ok: Record<string, unknown> = { provider, outcome };
+    for (const field of PUBLIC_QUOTE_NUMBER_FIELDS) {
+      const value = source[field];
+      if (typeof value === "number" && Number.isFinite(value)) ok[field] = value;
+    }
+    for (const field of PUBLIC_QUOTE_STRING_FIELDS) {
+      const value = source[field];
+      if (typeof value === "string" && value) ok[field] = value;
+    }
+    if (typeof source.etaEstimated === "boolean") ok.etaEstimated = source.etaEstimated;
+    safe.push(ok);
+  }
+  return safe;
+}
+

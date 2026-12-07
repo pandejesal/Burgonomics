@@ -3,6 +3,7 @@ import * as crypto from "crypto";
 import { config } from "../../config/env";
 import { db } from "../../core/firebase";
 import { classifyFirestoreError } from "../../core/utils/firestoreErrors";
+import { isProviderDispatchError } from "./types";
 import {
   getShadowfaxOrderStatus,
   markShadowfaxDispatchReady,
@@ -65,6 +66,23 @@ export const SHADOWFAX_POLL_QUERY_LIMIT = 25;
 export const SHADOWFAX_MAX_FAILED_POLLS = 12;
 /** Total silence (from the last order update) that also parks the order. */
 export const SHADOWFAX_STALE_MS = 2 * 60 * 60 * 1000;
+
+/**
+ * Only the PROVIDER going dark counts toward the dead-letter. A 5xx or a
+ * transport timeout/abort means we could not observe the booking; a 401/403,
+ * a missing local credential, a malformed id or a Firestore/permission blip is
+ * a LOCAL fault, and incrementing the provider-dark counter on those would
+ * park healthy deliveries for reasons a human cannot fix by rebooking.
+ */
+function isProviderDarkFailure(error: unknown): boolean {
+  if (!isProviderDispatchError(error) || error.kind !== "transient") return false;
+  const message = String(error?.message || "");
+  if (/HTTP\s+5\d\d\b/.test(message)) return true;
+  // classifyThrown's transport/timeout failures keep the provider prefix and
+  // carry no HTTP status. Auth/rate-limit (401/403/429) are explicitly local
+  // configuration/upstream-policy faults, not an unobservable booking.
+  return /request failed/i.test(message) && !/HTTP\s+[34]\d\d\b/.test(message);
+}
 
 export interface ShadowfaxPollResult {
   /** Orders actually polled (provider called). */
@@ -288,43 +306,76 @@ export async function pollActiveShadowfaxOrdersWorker(): Promise<ShadowfaxPollRe
 
   const nowTs = () => FieldValue.serverTimestamp();
 
-  const recordPollFailure = async (doc: any, order: any, reason: string) => {
-    const failCount = Number(order.shadowfaxPollCount || 0) + 1;
-    const silentFor = now - toMillis(order.updatedAt);
-    if (failCount >= SHADOWFAX_MAX_FAILED_POLLS || silentFor >= SHADOWFAX_STALE_MS) {
-      await doc.ref.set(
+  const recordPollFailure = async (
+    doc: any,
+    order: any,
+    reason: string,
+    error: unknown
+  ): Promise<boolean> => {
+    // A local failure (credentials, Firestore, bad id) is not evidence that
+    // the provider stopped reporting: do not increment the dead-letter clock.
+    // FALSE lets the caller rethrow so the tick still counts a failed task.
+    if (!isProviderDarkFailure(error)) {
+      console.warn(`[Shadowfax Poll] order ${doc.id} local poll failure (not provider-dark):`, reason);
+      return false;
+    }
+    const providerOrderId = String(order.dispatchOrderId ?? order.shadowfaxOrderId ?? "");
+    let parked = false;
+    const apply = async (tx: any) => {
+      const freshSnap = await tx.get(doc.ref);
+      const fresh = freshSnap.exists ? freshSnap.data() : undefined;
+      if (!fresh) return;
+      // Same fresh-binding fence as containProviderCancelled: a rebook or a
+      // terminal outcome that landed during the HTTP call wins.
+      if (fresh.dispatchProvider !== "shadowfax") return;
+      if (String(fresh.dispatchOrderId ?? fresh.shadowfaxOrderId ?? "") !== providerOrderId) return;
+      if (["needs_review", "cancelled", "delivered"].includes(fresh.deliveryStatus)) return;
+
+      const failCount = Number(fresh.shadowfaxPollCount || 0) + 1;
+      const silentFor = now - toMillis(fresh.updatedAt);
+      const shouldPark = failCount >= SHADOWFAX_MAX_FAILED_POLLS || silentFor >= SHADOWFAX_STALE_MS;
+      await tx.set(
+        doc.ref,
         {
-          deliveryStatus: "needs_review",
-          // Never an automatic rebook: a booking we cannot observe may still
-          // have a rider on it. A human decides.
-          needsRebook: false,
+          ...(shouldPark
+            ? {
+                deliveryStatus: "needs_review",
+                // Never an automatic rebook: a booking we cannot observe may
+                // still have a rider on it. A human decides.
+                needsRebook: false,
+              }
+            : {}),
           shadowfaxPollCount: failCount,
           shadowfaxLastPollError: reason,
+          ...(shouldPark ? {} : { shadowfaxPolledAt: nowTs() }),
           updatedAt: nowTs(),
         },
         { merge: true }
       );
+      parked = shouldPark;
+    };
+
+    if (db && typeof (db as any).runTransaction === "function") {
+      await (db as any).runTransaction(apply);
+    } else {
+      await apply({
+        get: (ref: any) => ref.get(),
+        set: (ref: any, payload: any, opts?: any) => ref.set(payload, opts),
+      });
+    }
+    if (parked) {
       result.parkedCount++;
       const { captureErrorSnapshot } = await import("../../core/errors");
       await captureErrorSnapshot({
         source: "dispatch",
         severity: "high",
-        message: `Shadowfax tracking dark for order ${doc.id} (${failCount} failed polls) — parked for manual review, no rebook attempted`,
+        message: `Shadowfax tracking dark for order ${doc.id} (provider poll failure) — parked for manual review, no rebook attempted`,
         orderId: doc.id,
         branchId: order.branchId,
         context: { provider: "shadowfax" },
       });
-      return;
     }
-    await doc.ref.set(
-      {
-        shadowfaxPollCount: failCount,
-        shadowfaxLastPollError: reason,
-        shadowfaxPolledAt: nowTs(),
-        updatedAt: nowTs(),
-      },
-      { merge: true }
-    );
+    return true;
   };
 
   const parkProviderCancelled = async (doc: any, order: any, data: any) => {
@@ -398,7 +449,7 @@ export async function pollActiveShadowfaxOrdersWorker(): Promise<ShadowfaxPollRe
           ? data.cancel_reason_text.trim().slice(0, 300)
           : "The provider cancelled the booking (observed by status polling)";
       const deliveryStatusBefore = String(fresh.deliveryStatus || "dispatched");
-      tx.set(
+      await tx.set(
         doc.ref,
         {
           // Same containment shape as dispatch.webhooks.ts RIDER_CANCELLED's
@@ -526,7 +577,7 @@ export async function pollActiveShadowfaxOrdersWorker(): Promise<ShadowfaxPollRe
           // Nothing to change, but the poll did happen and the provider is
           // healthy: reset the dead-letter counter so a long ARRIVED-only
           // stretch does not park a perfectly live order.
-          tx.set(
+          await tx.set(
             doc.ref,
             {
               shadowfaxPollCount: 0,
@@ -538,7 +589,7 @@ export async function pollActiveShadowfaxOrdersWorker(): Promise<ShadowfaxPollRe
           );
           return;
         }
-        tx.set(doc.ref, patch, { merge: true });
+        await tx.set(doc.ref, patch, { merge: true });
         applied = true;
       };
 
@@ -557,7 +608,15 @@ export async function pollActiveShadowfaxOrdersWorker(): Promise<ShadowfaxPollRe
         `[Shadowfax Poll] order ${doc.id} poll failed:`,
         err?.message || err
       );
-      await recordPollFailure(doc, order, String(err?.message || "poll exception").slice(0, 300));
+      const countedAsProviderFailure = await recordPollFailure(
+        doc,
+        order,
+        String(err?.message || "poll exception").slice(0, 300),
+        err
+      );
+      // Local faults must still surface as failed ticks (honest counts + the
+      // permanent-code snapshot) without parking a healthy booking.
+      if (!countedAsProviderFailure) throw err;
       return "polled";
     }
   };

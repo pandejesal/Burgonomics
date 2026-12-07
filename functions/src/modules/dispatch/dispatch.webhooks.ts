@@ -150,6 +150,90 @@ function isContainedManualReview(order: Record<string, any>): boolean {
   );
 }
 
+export type BindingConflictReason =
+  | "order_id_conflict"
+  | "order_binding_unproven"
+  | "order_binding_released";
+
+export interface BindingConflict {
+  reason: BindingConflictReason;
+  boundProvider: string;
+  boundOrderId: string | null;
+  releasedReason?: string | null;
+}
+
+/**
+ * The ownership proof as a PURE predicate so the pre-write read and the
+ * transaction's fresh re-read apply EXACTLY the same rule. The map row and the
+ * hint prove only what the callback claims; the order's CURRENT binding proves
+ * whether this booking still belongs to the caller. Absent metadata is never
+ * license to guess.
+ */
+function providerBindingConflict(
+  order: Record<string, any>,
+  provider: DispatchWebhookProvider,
+  callbackBoundId: string | null
+): BindingConflict | null {
+  const boundProvider =
+    typeof order?.dispatchProvider === "string" && order.dispatchProvider
+      ? order.dispatchProvider
+      : "";
+  const boundOrderId = normalizeProviderOrderId(
+    order?.dispatchOrderId ?? order?.porterOrderId ?? null
+  );
+  const releasedBindings = Array.isArray(order?.dispatchReleasedBindings)
+    ? order.dispatchReleasedBindings
+    : [];
+  const matchedReleased = callbackBoundId
+    ? releasedBindings.find(
+        (entry: any) =>
+          entry &&
+          entry.provider === provider &&
+          normalizeProviderOrderId(entry.providerOrderId) === callbackBoundId
+      )
+    : undefined;
+  const conflictReason: BindingConflictReason = matchedReleased
+    ? "order_binding_released"
+    : "order_id_conflict";
+  const unprovenReason: BindingConflictReason = matchedReleased
+    ? "order_binding_released"
+    : "order_binding_unproven";
+
+  if (boundProvider && boundProvider !== provider) {
+    return {
+      reason: conflictReason,
+      boundProvider,
+      boundOrderId,
+      releasedReason: matchedReleased?.reason ?? null,
+    };
+  }
+  if (boundOrderId && callbackBoundId && boundOrderId !== callbackBoundId) {
+    return {
+      reason: conflictReason,
+      boundProvider,
+      boundOrderId,
+      releasedReason: matchedReleased?.reason ?? null,
+    };
+  }
+  if (boundProvider && !boundOrderId && callbackBoundId) {
+    return {
+      reason: unprovenReason,
+      boundProvider,
+      boundOrderId,
+      releasedReason: matchedReleased?.reason ?? null,
+    };
+  }
+  if (!boundProvider && !boundOrderId) {
+    return {
+      reason: unprovenReason,
+      boundProvider,
+      boundOrderId,
+      releasedReason: matchedReleased?.reason ?? null,
+    };
+  }
+  return null;
+}
+
 function webhookSecretFor(provider: DispatchWebhookProvider): string {
   return provider === "borzo" ? config.borzo.webhookSecret : config.shadowfax.webhookSecret;
 }
@@ -1692,64 +1776,24 @@ export async function handleDispatchWebhook(
     }
   }
 
-  // ---- Pre-mutation ownership proof (stale-map HIGH fix). The map row and
-  // the hint prove only WHAT THE CALLBACK CLAIMS; the order's CURRENT binding
-  // proves what the order still belongs to. `dispatchBook` rewrites
-  // dispatchProvider/dispatchOrderId on every (re)book and re-binds
-  // dispatch_order_map/{newId}, but it never deletes the superseded row — so
-  // a Borzo->Shadowfax rebook leaves the old Borzo row behind and its late
-  // DELIVERED/CANCELLED callback can still resolve through the map (its
-  // provider matches the MAP row). Validating the callback against the
-  // order's own binding is the actual proof that the event belongs to the
-  // CURRENT booking: a provider mismatch, a bound-bookId mismatch, or an
-  // order with no binding metadata at all all park HIGH here, BEFORE any
-  // order/rider/status/rebook field is written and before any FCM — a stale
-  // callback must not deliver (or cancel) the live booking. Numeric/string
-  // id forms compare through normalizeProviderOrderId. Absent legacy
-  // metadata is not license to guess. NOTE (DS final-review): the read →
-  // write window is not transactional — a rebook landing between the order
-  // read and the merged write could still let a stale callback through the
-  // same read/write hazard class the containment note documents; callers
-  // rate-limit via provider retry ladders, not concurrency locks.
-  // This runs after resolution but before
-  // the terminal guard so mismatches stay visible as parked HIGH rows
-  // instead of being silently processed away.
+  // ---- Ownership proof (stale-map HIGH fix). The map row and the hint prove
+  // only WHAT THE CALLBACK CLAIMS; the order's CURRENT binding proves what the
+  // order still belongs to. `dispatchBook` rewrites dispatchProvider/
+  // dispatchOrderId on every (re)book and re-binds dispatch_order_map/{newId},
+  // but never deletes the superseded row — so a Borzo->Shadowfax rebook leaves
+  // the old map entry behind and its late DELIVERED/CANCELLED callback can
+  // still resolve here. The predicate is shared with the transaction's fresh
+  // re-read, so a rebook landing between the pre-read and the write cannot let
+  // the old booking's callback flip the new one.
   const callbackBoundId = normalizeProviderOrderId(providerOrderId);
-  const orderBoundProvider =
-    typeof currentOrder.dispatchProvider === "string" && currentOrder.dispatchProvider
-      ? currentOrder.dispatchProvider
-      : "";
-  const orderBoundId = normalizeProviderOrderId(
-    currentOrder.dispatchOrderId ?? currentOrder.porterOrderId ?? null
-  );
-  // A teardown (staff cancel / failed rebook) retires the ACTIVE fields into
-  // `dispatchReleasedBindings` (dispatch.router.ts). A callback naming a
-  // released booking must NOT be treated as the order's owner: the branch
-  // already released it. Staff cancel is a LOCAL release only (no documented
-  // provider cancel API), so a late DELIVERED may still be a real fulfilment —
-  // park HIGH for human reconciliation instead of applying it (a terminal flip
-  // on a released order) or discarding it (a silent `markProcessed`).
-  const releasedBindings = Array.isArray(currentOrder.dispatchReleasedBindings)
-    ? currentOrder.dispatchReleasedBindings
-    : [];
-  const matchedReleasedBinding = callbackBoundId
-    ? releasedBindings.find(
-        (entry: any) =>
-          entry &&
-          entry.provider === provider &&
-          normalizeProviderOrderId(entry.providerOrderId) === callbackBoundId
-      )
-    : undefined;
-  const parkOrderBindingConflict = async (
-    reason: "order_id_conflict" | "order_binding_unproven" | "order_binding_released",
-    severity: "high"
-  ) => {
+  const parkOrderBindingConflict = async (conflict: BindingConflict) => {
+    const { reason, boundProvider, boundOrderId } = conflict;
     log(
       reason === "order_binding_released"
         ? `order ${orderRef!.id} released booking ${provider}/${callbackBoundId || "?"} — parking ${rawEvent} high (reconciliation, no mutation)`
         : reason === "order_binding_unproven"
         ? `order ${orderRef!.id} carries no current provider binding — parking ${rawEvent} high (no mutation)`
-        : `order ${orderRef!.id} binding (${orderBoundProvider || "?"} / ${orderBoundId || "?"}) disagrees with callback ${provider} / ${callbackBoundId || "?"} — parking ${rawEvent} high (no mutation)`
+        : `order ${orderRef!.id} binding (${boundProvider || "?"} / ${boundOrderId || "?"}) disagrees with callback ${provider} / ${callbackBoundId || "?"} — parking ${rawEvent} high (no mutation)`
     );
     await parkDispatchEvent(
       provider,
@@ -1758,12 +1802,12 @@ export async function handleDispatchWebhook(
         orderId: orderRef!.id,
         providerOrderId,
         mappedOrderId: orderRef!.id,
-        boundProvider: orderBoundProvider || null,
-        boundOrderId: orderBoundId || null,
+        boundProvider: boundProvider || null,
+        boundOrderId: boundOrderId || null,
         callbackProvider: provider,
         callbackProviderOrderId: callbackBoundId,
         ...(reason === "order_binding_released"
-          ? { releasedReason: matchedReleasedBinding?.reason ?? null }
+          ? { releasedReason: conflict.releasedReason ?? null }
           : {}),
         rawEvent: rawEvent || null,
         reason,
@@ -1771,106 +1815,140 @@ export async function handleDispatchWebhook(
       reason === "order_binding_released"
         ? `${provider} webhook for ${rawEvent || "unknown"} names a RELEASED booking on order ${orderRef!.id} — parked for reconciliation, no state flipped`
         : `${provider} webhook for ${rawEvent || "unknown"} parked: order ${orderRef!.id}'s current binding does not match the callback — no state flipped`,
-      severity
+      "high"
     );
     await markParked(reason);
   };
-  // A callback for a booking this order already released is reported under the
-  // released reason even when a NEW live booking now owns the order — the
-  // reconciliation story ("the old booking reported again") is the actionable
-  // one. Still park-only: nothing is mutated either way.
-  const mismatchReason = matchedReleasedBinding ? "order_binding_released" : "order_id_conflict";
-  if (orderBoundProvider && orderBoundProvider !== provider) {
-    await parkOrderBindingConflict(mismatchReason, "high");
-    return;
-  }
-  if (orderBoundId && callbackBoundId && orderBoundId !== callbackBoundId) {
-    await parkOrderBindingConflict(mismatchReason, "high");
-    return;
-  }
-  // DS final-review finding (low, applied): a provider bound but NO bound
-  // order id is a PARTIAL-metadata state — the stale-map class again (the id
-  // side of the callback is never validated). Not license to guess either.
-  if (orderBoundProvider && !orderBoundId && callbackBoundId) {
-    await parkOrderBindingConflict(
-      matchedReleasedBinding ? "order_binding_released" : "order_binding_unproven",
-      "high"
-    );
-    return;
-  }
-  if (!orderBoundProvider && !orderBoundId) {
-    // No active owner. If the callback names a booking this order RELEASED,
-    // the fence reason is explicit (reconciliation); otherwise it is still
-    // unproven (legacy/map-row-only), never guessed.
-    await parkOrderBindingConflict(
-      matchedReleasedBinding ? "order_binding_released" : "order_binding_unproven",
-      "high"
-    );
-    return;
-  }
 
-  // Terminal-state guard (mission §4): once the order is terminal
-  // (`delivered` OR `cancelled` — the same locked set dispatchBook enforces),
-  // EVERY event except the terminal DELIVERED flip itself is ignored. Provider
-  // retries replay stale courier updates out of order within the freshness
-  // window — a late RIDER_CANCELLED would otherwise resurrect a DELIVERED order
-  // as rider_cancelled + needsRebook and pay for a second rider, and a late
-  // courier_assigned/active would resurrect a CANCELLED order as `dispatched`
-  // (finding 10). See the exempt case below.
-  // The exempt case is ONLY a DELIVERED re-confirm of an already-delivered
-  // order: a late DELIVERED must not turn a CANCELLED order into a paid delivery
-  // (review finding on 39efc40), and every other event is still ignored.
-  const currentTerminal = TERMINAL_DELIVERY_STATUSES.includes(currentOrder.deliveryStatus);
-  const terminalSelfConfirm =
-    event === "DELIVERED" && currentOrder.deliveryStatus === "delivered";
-  if (currentTerminal && !terminalSelfConfirm) {
+  // The final mutation runs against a FRESH order snapshot inside one
+  // transaction. The previous flow checked binding/terminal/containment on a
+  // plain pre-read and then merged a write; a rebook landing in that window
+  // could apply the superseded provider's DELIVERED/RIDER_CANCELLED to the NEW
+  // booking. Every predicate below is re-evaluated on the transaction read and
+  // the event clock is monotonic per active booking.
+  type WebhookTxOutcome =
+    | { kind: "ok"; riderCancelOutcome: ReturnType<typeof computeWebhookEventPatch>["riderCancelOutcome"] }
+    | { kind: "binding_conflict"; conflict: BindingConflict }
+    | { kind: "terminal" | "contained" | "stale_event" | "missing" | "ignored_after"; ignoredAfter?: string | null };
+
+  const applyEvent = async (tx: any): Promise<WebhookTxOutcome> => {
+    const freshSnap = await tx.get(orderRef);
+    const freshOrder: Record<string, any> = freshSnap.exists
+      ? ((freshSnap.data() || {}) as Record<string, any>)
+      : {};
+    if (!freshSnap.exists) return { kind: "missing" };
+
+    // Re-verify the CURRENT booking owner on the fresh snapshot. A stale map
+    // entry is not ownership; a rebook during the read/write window is now
+    // caught here instead of flipping the new booking.
+    const conflict = providerBindingConflict(freshOrder, provider, callbackBoundId);
+    if (conflict) return { kind: "binding_conflict", conflict };
+
+    // Terminal guard (mission §4): delivered/cancelled are final. The ONLY
+    // exemption is a DELIVERED re-confirm of an already-delivered order — a
+    // late DELIVERED must never turn a CANCELLED order into a paid delivery.
+    const currentTerminal = TERMINAL_DELIVERY_STATUSES.includes(freshOrder.deliveryStatus);
+    const terminalSelfConfirm =
+      event === "DELIVERED" && freshOrder.deliveryStatus === "delivered";
+    if (currentTerminal && !terminalSelfConfirm) return { kind: "terminal" };
+
+    // F6-sticky: once the ACTIVE booking is contained for manual review, every
+    // non-DELIVERED event is consumed. DELIVERED stays exempt: a real delivery
+    // after a customer called it off wins. A rebook releases containment via
+    // dispatchBook's rewrite, detected on this fresh snapshot.
+    if (event !== "DELIVERED" && isContainedManualReview(freshOrder)) {
+      return { kind: "contained" };
+    }
+
+    // Monotonic provider clock: a delayed callback whose event time is not
+    // NEWER than the last applied event for this booking must not rewind state.
+    // Timestamp-less Borzo events keep the arrival-order behaviour they had.
+    if (eventTs !== null) {
+      const stored = Number(freshOrder.lastProviderEventAtMs);
+      if (Number.isFinite(stored) && eventTs <= stored) return { kind: "stale_event" };
+    }
+
+    const eventPatch = computeWebhookEventPatch(
+      freshOrder,
+      event,
+      rawEvent,
+      provider,
+      providerOrderId,
+      payload,
+      driver,
+      composedDriverName,
+      riderGps
+    );
+    if (eventPatch.ignoredAfter) {
+      return { kind: "ignored_after", ignoredAfter: eventPatch.ignoredAfter };
+    }
+
+    tx.set(
+      orderRef,
+      {
+        ...eventPatch.updateData,
+        ...(eventTs !== null ? { lastProviderEventAtMs: eventTs } : {}),
+      },
+      { merge: true }
+    );
+    return { kind: "ok", riderCancelOutcome: eventPatch.riderCancelOutcome };
+  };
+
+  const outcome: WebhookTxOutcome =
+    db && typeof (db as any).runTransaction === "function"
+      ? await (db as any).runTransaction(applyEvent)
+      : // Test shims without transactions still get the same fresh re-check.
+        await applyEvent({
+          get: (ref: any) => ref.get(),
+          set: (ref: any, data: any, opts?: any) => ref.set(data, opts),
+        });
+
+  if (outcome.kind === "binding_conflict") {
+    await parkOrderBindingConflict(outcome.conflict);
+    return;
+  }
+  if (outcome.kind === "terminal") {
     log(`Late ${rawEvent} after terminal delivery status ignored (no rewind)`);
     await markProcessed();
     return;
   }
-
-  // F6-sticky, centralized (DS final-review finding): once the ACTIVE booking
-  // is contained for manual review, EVERY non-DELIVERED canonical event on it
-  // is consumed — a late DISPATCHED/ALLOTTED/courier_assigned/cancel must not
-  // overwrite the needs_review marker onto rider_cancelled/in_transit/
-  // dispatched vocabulary (the auto-rebook worker stays disarmed via the
-  // surviving rebookTrigger, but the manual-review state and the customer
-  // view would lie). DELIVERED stays exempt: if the vendor actually delivered
-  // after a customer called the delivery off, that fact wins and the flow
-  // above records it. Containment RELEASES when staff re-dispatch: dispatchBook
-  // rewrites deliveryStatus/needsRebook/rebookTrigger to the fresh post-rebook
-  // state, so a carrier cancel on the new booking still auto-rebooks. This is
-  // a pre-write state predicate on a plain read/write, NOT a transaction:
-  // different-body events racing on the wire remain last-write-wins
-  // (redeliveries of the same body dedup on the deterministic park id).
-  if (event !== "DELIVERED" && isContainedManualReview(currentOrder)) {
-    log(
-      `${rawEvent} on order ${orderRef.id} ignored: booking already contained for manual review (${currentOrder.rebookTrigger || currentOrder.deliveryStatus}) — no rebook flag, no alert, no state overwrite`
+  if (outcome.kind === "contained") {
+    log(`${rawEvent} on order ${orderRef.id} ignored: booking already contained for manual review — no rebook flag, no alert, no state overwrite`);
+    await markProcessed();
+    return;
+  }
+  if (outcome.kind === "stale_event") {
+    log(`Out-of-order ${rawEvent} ignored: a newer provider event is already applied`);
+    await parkDispatchEvent(
+      provider,
+      parkId,
+      { orderId: orderRef.id, providerOrderId, rawEvent: rawEvent || null, reason: "stale_provider_event" },
+      `${provider} ${rawEvent || "unknown"} arrived after a newer event — no state rewind`,
+      "low",
+      { snapshot: false }
     );
+    await markParked("stale_provider_event");
+    return;
+  }
+  if (outcome.kind === "missing") {
+    log(`Order vanished before ${rawEvent} could be applied — parking (no write)`);
+    await parkDispatchEvent(
+      provider,
+      parkId,
+      { orderId: orderRef.id, providerOrderId, rawEvent: rawEvent || null, reason: "no_matching_order" },
+      `${provider} ${rawEvent || "unknown"} resolved to an order that no longer exists — parked`,
+      "medium"
+    );
+    await markParked("no_matching_order");
+    return;
+  }
+  if (outcome.kind === "ignored_after") {
+    log(`Late ${rawEvent} after ${outcome.ignoredAfter} ignored (no rewind)`);
     await markProcessed();
     return;
   }
-
-  const eventPatch = computeWebhookEventPatch(
-    currentOrder,
-    event,
-    rawEvent,
-    provider,
-    providerOrderId,
-    payload,
-    driver,
-    composedDriverName,
-    riderGps
-  );
-  if (eventPatch.ignoredAfter) {
-    log(`Late ${rawEvent} after ${eventPatch.ignoredAfter} ignored (no rewind)`);
-    await markProcessed();
-    return;
-  }
-  const updateData = eventPatch.updateData;
-  const riderCancelOutcome = eventPatch.riderCancelOutcome;
-
-  await orderRef.set(updateData, { merge: true });
+  if (outcome.kind !== "ok") return; // defensive: every rejection is handled above
+  const riderCancelOutcome = outcome.riderCancelOutcome;
   await markProcessed();
 
   // Branch alert so nobody has to notice a silent rebook need. F6: the alert

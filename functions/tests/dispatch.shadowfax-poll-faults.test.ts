@@ -187,4 +187,63 @@ describe("Shadowfax poll rejected-promise accounting and alerting", () => {
       source: "dispatch",
     });
   });
+
+  it("a provider 500 that lands after the order was delivered must not park or overwrite it", async () => {
+    seedOrder("ord_delivered_race", "3001");
+    fetchHandler = (url) => {
+      if (url.includes("/3001/")) {
+        savedDocs["orders/ord_delivered_race"].deliveryStatus = "delivered";
+        return okJson({ detail: "boom" }, 500);
+      }
+      return okJson({ message: "not found" }, 404);
+    };
+
+    const res: any = await pollActiveShadowfaxOrdersWorker();
+
+    expect(res.parkedCount).toBe(0);
+    const doc = savedDocs["orders/ord_delivered_race"];
+    expect(doc.deliveryStatus).toBe("delivered");
+    expect(doc.shadowfaxPollCount).toBeUndefined();
+    expect(doc.shadowfaxLastPollError).toBeUndefined();
+  });
+
+  it("a provider 500 after a rebook must not increment the dead-letter on the new booking", async () => {
+    seedOrder("ord_rebook_race", "3002");
+    fetchHandler = (url) => {
+      if (url.includes("/3002/")) {
+        savedDocs["orders/ord_rebook_race"] = {
+          ...savedDocs["orders/ord_rebook_race"],
+          dispatchProvider: "borzo",
+          dispatchOrderId: "BZ-NEW-9",
+          shadowfaxOrderId: "BZ-NEW-9",
+        };
+        return okJson({ detail: "boom" }, 500);
+      }
+      return okJson({ message: "not found" }, 404);
+    };
+
+    const res: any = await pollActiveShadowfaxOrdersWorker();
+
+    expect(res.parkedCount).toBe(0);
+    const doc = savedDocs["orders/ord_rebook_race"];
+    expect(doc.dispatchProvider).toBe("borzo");
+    expect(doc.shadowfaxPollCount).toBeUndefined();
+    expect(doc.shadowfaxLastPollError).toBeUndefined();
+  });
+
+  it("a local Firestore fault is a failed tick but not a provider-dark poll", async () => {
+    seedOrder("ord_local_fault", "3003");
+    // The provider call succeeds; OUR write fails with a local code. That must
+    // not increment the provider-dark counter or park the healthy booking.
+    failSetOrderIds.set("ord_local_fault", Object.assign(new Error("LOCAL_DENIED"), { code: 9 }));
+    fetchHandler = () => okJson({ message: "ok", data: { status: "ALLOTTED" } });
+
+    const res: any = await pollActiveShadowfaxOrdersWorker();
+
+    expect(res.failedCount).toBe(1);
+    const doc = savedDocs["orders/ord_local_fault"];
+    expect(doc.deliveryStatus).toBe("dispatched");
+    expect(doc.shadowfaxPollCount).toBeUndefined();
+    expect(doc.shadowfaxLastPollError).toBeUndefined();
+  });
 });

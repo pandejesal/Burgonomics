@@ -53,20 +53,24 @@ describe("/orders/bumpStatus error mapping", () => {
     expect(Object.keys(fallback.body)).toEqual(["error"]);
   });
 
-  it("keeps an UNKNOWN failure at 500 and does not widen the body", () => {
-    const res = bumpStatusErrorResponse(new Error("Firestore transaction aborted: internal detail"));
+  it("keeps an UNKNOWN failure at 500 with a fixed body and stable code", () => {
+    const res = bumpStatusErrorResponse(new Error("Firestore transaction aborted: SENTINEL_PII@x.com"));
     expect(res.status).toBe(500);
-    // No code is invented and no stack/details are added.
-    expect(Object.keys(res.body).sort()).toEqual(["error"]);
-    expect(res.body).not.toHaveProperty("code");
-    expect(JSON.stringify(res.body)).not.toContain("stack");
+    // No raw message/stack leaks; only the stable literal + code go on the wire.
+    expect(res.body).toEqual({
+      error: "Failed to update order status",
+      code: "ORDER_STATUS_UPDATE_FAILED",
+    });
+    expect(JSON.stringify(res.body)).not.toContain("SENTINEL");
   });
 
   it("never emits an undefined message", () => {
     const res = bumpStatusErrorResponse({});
     expect(res.status).toBe(500);
-    expect(res.body.error).toBe("Failed to update order status");
-    expect(Object.keys(res.body)).toEqual(["error"]);
+    expect(res.body).toEqual({
+      error: "Failed to update order status",
+      code: "ORDER_STATUS_UPDATE_FAILED",
+    });
   });
 
   it("treats a non-object throwable as an unknown 500", () => {

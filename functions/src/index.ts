@@ -31,7 +31,12 @@ import {
   consumeGlobalRateLimit,
 } from "./core/rateLimitStore";
 import { isJsonBodyMediaType, normalizeJsonMediaType } from "./core/jsonMediaType";
-import { respondInternalError, respondRouteError } from "./core/httpErrors";
+import {
+  publicProviderOutcomes,
+  publicQuoteOutcomes,
+  respondInternalError,
+  respondRouteError,
+} from "./core/httpErrors";
 
 // Modules
 import {
@@ -142,6 +147,7 @@ import { recoverStuckCaptureFulfilments } from "./modules/payments/captureRecove
 import { sweepAwaitingCaptureOrders } from "./modules/payments/awaitingCaptureSweep";
 import { bumpStatusErrorResponse } from "./modules/orders/bumpRouteErrors";
 import { setStaffStoreStatus } from "./modules/stores/storeStatus";
+import { operatingStatusErrorResponse } from "./modules/stores/storeStatusRouteErrors";
 import { registerResolveStoreWriteRoute } from "./modules/stores/resolveStoreWriteRoute";
 import { registerRatingsReadRoute } from "./modules/ratings/ratingsReadRoute";
 import { getOwnerDeliveryOtp } from "./modules/orders/deliveryHandover.service";
@@ -1873,7 +1879,12 @@ function dispatchErrorStatus(err: any): number {
   return known.includes(err?.statusCode) ? err.statusCode : staffErrorStatus(err, 500);
 }
 
-function sendDispatchError(res: Response, err: any, fallback: string): void {
+function sendDispatchError(
+  res: Response,
+  err: any,
+  fallback: string,
+  options: { publicProviderOutcomes?: boolean } = {}
+): void {
   const status = dispatchErrorStatus(err);
   // FIX-H1: a 500 here means the dispatch lane crashed (no typed status, no
   // recognizable refusal). The body must not carry what the throw said.
@@ -1890,7 +1901,13 @@ function sendDispatchError(res: Response, err: any, fallback: string): void {
   }
   const extra: Record<string, any> = {};
   if (err?.attempts) extra.attempts = err.attempts;
-  if (err?.providers) extra.providers = err.providers;
+  if (err?.providers) {
+    // The quote route is anonymous: provider error text/raw bodies are for our
+    // logs, never for the response. Staff routes keep the diagnostic fields.
+    extra.providers = options.publicProviderOutcomes
+      ? publicProviderOutcomes(err.providers)
+      : err.providers;
+  }
   if (err?.retryAfterMs) extra.retryAfterMs = err.retryAfterMs;
   // Carry the machine-readable code through. Without it the app sees only the
   // human message, so a typed refusal (e.g. DISPATCH_READINESS_FAILED,
@@ -1913,9 +1930,14 @@ app.post("/dispatch/quote", optionalAuthWithRevocationCheck, quoteRateLimiter, g
   try {
     const { dispatchQuote } = await loadDispatch();
     const quote = await dispatchQuote(req.body);
-    res.status(200).json(quote);
+    const publicQuote = Array.isArray(quote?.providers)
+      ? { ...quote, providers: publicQuoteOutcomes(quote.providers) }
+      : quote;
+    res.status(200).json(publicQuote);
   } catch (err: any) {
-    sendDispatchError(res, err, "Failed to calculate dispatch quote");
+    sendDispatchError(res, err, "Failed to calculate dispatch quote", {
+      publicProviderOutcomes: true,
+    });
   }
 });
 
@@ -2166,23 +2188,10 @@ app.post(
       });
       res.status(200).json(result);
     } catch (err: any) {
-      const message = String(err?.message || "Store status could not be changed");
-      const status = message.startsWith("Unauthorized")
-        ? 401
-        : message.startsWith("Forbidden")
-          ? 403
-          : 409;
-      res.status(status).json({
-        code:
-          status === 403
-            ? "BRANCH_FORBIDDEN"
-            : status === 401
-              ? "UNAUTHORIZED"
-              : /more than one storefront/.test(message)
-                ? "STOREFRONT_AMBIGUOUS"
-                : "STOREFRONT_NOT_LINKED",
-        error: message,
-      });
+      // Only the service's authored storefront/denial messages speak. Every
+      // other throw is a 500 with a fixed body; the raw error is logged.
+      const { status, body } = operatingStatusErrorResponse(err);
+      res.status(status).json(body);
     }
   }
 );

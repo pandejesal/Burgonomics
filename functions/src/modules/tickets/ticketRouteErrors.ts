@@ -15,10 +15,11 @@
  * 500 with no code on the money path — a typed "being resolved by another
  * staff member" refusal was indistinguishable from a crash. This helper keeps
  * the mapping explicit and unit-testable without booting the functions
- * entrypoint. It deliberately does NOT widen the response: the body stays
- * `{ error }` (+ `code` when the service supplied one) and never carries stack
- * traces or internal details.
+ * entrypoint. Documented refusals keep `{ error, code }`; an unexpected
+ * failure gets a FIXED 500 body (`TICKET_RESOLUTION_FAILED`) and a full
+ * server-side log — never its own text or code.
  */
+import { opaqueErrorBody } from "../../core/httpErrors";
 import { staffErrorStatus } from "../../core/middleware";
 
 export interface TicketRouteErrorResponse {
@@ -28,15 +29,30 @@ export interface TicketRouteErrorResponse {
 
 /** Statuses the ticket services are allowed to decide for these routes. */
 const DOCUMENTED_STATUSES = new Set<number>([400, 403, 404, 409, 503]);
+/** Denial wording the service authors even without an explicit statusCode. */
+const REFUSAL_MESSAGE = /^(Unauthorized|Forbidden)/;
 
 export function ticketErrorResponse(err: any, fallbackMessage: string): TicketRouteErrorResponse {
-  const documented = DOCUMENTED_STATUSES.has(err?.statusCode);
-  const status = documented ? err.statusCode : staffErrorStatus(err, 500);
+  const message = typeof err?.message === "string" ? err.message : "";
+  const documented =
+    DOCUMENTED_STATUSES.has(err?.statusCode) || REFUSAL_MESSAGE.test(message);
+  const status = documented
+    ? DOCUMENTED_STATUSES.has(err?.statusCode)
+      ? err.statusCode
+      : staffErrorStatus(err, 500)
+    : 500;
 
-  const error =
-    typeof err?.message === "string" && err.message ? err.message : fallbackMessage;
-  // Codes ride ONLY documented refusals: an unexpected failure's internal
-  // code name (e.g. a raw SDK/transaction error) must not reach the client.
+  if (!documented) {
+    // A crash (or a provider/SDK error wearing a status) never speaks: log it
+    // server-side and answer a fixed body instead of echoing its message/code.
+    return {
+      status: 500,
+      body: opaqueErrorBody("tickets/resolve", err, fallbackMessage, "TICKET_RESOLUTION_FAILED"),
+    };
+  }
+
+  const error = message || fallbackMessage;
+  // Codes ride ONLY documented refusals.
   const code =
     documented && typeof err?.code === "string" && err.code ? err.code : undefined;
 

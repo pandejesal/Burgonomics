@@ -239,6 +239,26 @@ describe("coupon error contract — every failure carries a client-understood co
     expect(body.code).toBe("COUPON_USAGE_UNAVAILABLE");
   });
 
+  it("quote: an untyped error with PII in its message is logged, never echoed", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const leaky = new Error("query for 9876543210@example.com FAILED_SENTINEL");
+    leaky.statusCode = 503;
+    pricingBehavior.error = leaky;
+    try {
+      const { res, read } = fakeResponse();
+      await handleCouponQuote(quoteRequest(), res);
+      const { status, body } = read();
+      expect(status).toBe(503);
+      expect(body.code).toBe("COUPON_USAGE_UNAVAILABLE");
+      expect(JSON.stringify(body)).not.toContain("SENTINEL");
+      expect(JSON.stringify(body)).not.toContain("9876543210");
+      // The full error still reaches the server log.
+      expect(log.mock.calls.some((call) => call.some((arg) => String(arg).includes("SENTINEL")))).toBe(true);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   it("quote: a typed upstream code passes through, never clobbered", async () => {
     const typed: any = new Error("Menu availability could not be verified — please retry checkout.");
     typed.statusCode = 503;
