@@ -998,6 +998,20 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
     feePaise -
     cashCommissionTotalPaise;
   const priorSettledNetPaise = Number(input.priorSettledNetPaise) || 0;
+  // A full-refund status with no processed-refund evidence was netted to zero
+  // from the status alone, so the payable rests on a claim the gateway has not
+  // been shown to have honoured. It blocks "paid" exactly like an unresolved
+  // capture: a human verifies the refund against the gateway first.
+  const refundEvidenceMissingOrders = Math.max(
+    0,
+    Math.round(Number(input.summary.refundEvidenceMissingOrders) || 0)
+  );
+  // An excluded ambiguous cash row also understates the counter commission, so
+  // the statement is not safe to mark paid until a human resolves its unit.
+  const cashAmountAmbiguousOrders = Math.max(
+    0,
+    Math.round(Number(input.summary.cashAmountAmbiguousOrders) || 0)
+  );
   // M6: outstanding is revised net minus the ledger's settled net. It is a
   // SIGNED delta: a late refund can leave a negative (collect-back) balance.
   const outstandingPaise = netPayablePaise - priorSettledNetPaise;
@@ -1005,24 +1019,15 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
     !input.summary.truncated &&
     !input.summary.unresolvedTruncated &&
     input.summary.captureUnresolved === 0 &&
-    // An excluded ambiguous cash row also understates the counter commission,
-    // so the statement is not safe to mark paid until a human resolves its unit.
-    Math.max(0, Math.round(Number(input.summary.cashAmountAmbiguousOrders) || 0)) === 0;
+    refundEvidenceMissingOrders === 0 &&
+    cashAmountAmbiguousOrders === 0;
   const carried = Array.isArray(input.priorPaymentRecords) ? [...input.priorPaymentRecords] : [];
   const paidStatus: SettlementPaidStatus = complete && outstandingPaise === 0 && carried.length > 0 ? "paid" : "unpaid";
 
-  const notes: string[] = [];
   // The single-rounding rule for these totals is documented in ASSUMPTIONS.md
   // (item 9) and carries this statement's `assumptionsVersion`. It is NOT a
   // per-statement note: branch callers deliberately never see internal notes.
-  const refundEvidenceMissingOrders = Math.max(
-    0,
-    Math.round(Number(input.summary.refundEvidenceMissingOrders) || 0)
-  );
-  const cashAmountAmbiguousOrders = Math.max(
-    0,
-    Math.round(Number(input.summary.cashAmountAmbiguousOrders) || 0)
-  );
+  const notes: string[] = [];
   const manuallyResolvedCaptures = input.summary.manuallyResolvedCaptures ?? [];
   if (manuallyResolvedCaptures.length) {
     notes.push(`${manuallyResolvedCaptures.length} online capture(s) use a manually verified capture time.`);

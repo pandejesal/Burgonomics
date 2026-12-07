@@ -165,3 +165,62 @@ describe("legacy cash total units (review 5 finding 4)", () => {
     });
   });
 });
+
+describe("explicit zero-due bills (review 5 round 2)", () => {
+  it("a coupon-covered branch-UPI row contributes 0, not the stale pre-discount legacy total", () => {
+    const order = cashOrder({
+      id: "ord_upi_zero_due",
+      paymentMethod: "upi",
+      customerId: "cust_walkin",
+      total: 25_900,
+      pricing: { grandTotal: 0 },
+    });
+
+    expect(resolveCashAmount(order)).toMatchObject({ paise: 0, source: "zero" });
+
+    const summary = summarizeSettlementOrders([order], scope);
+    expect(summary.branchUpiCollectedPaise).toBe(0);
+    expect(summary.branchUpiOrders).toBe(1);
+    expect(summary.cashCollectedPaise).toBe(0);
+    expect(summary.cashAmountAmbiguousOrders).toBe(0);
+  });
+
+  it("an explicit zero grandTotal also resolves a completed cash row to 0", () => {
+    const summary = summarizeSettlementOrders(
+      [cashOrder({ total: 25_900, pricing: { grandTotal: 0 } })],
+      scope
+    );
+    expect(summary.cashCollectedPaise).toBe(0);
+    expect(summary.cashOrders).toBe(1);
+  });
+
+  it("a missing grandTotal still evidence-scales the legacy total", () => {
+    const paiseLegacy = cashOrder({
+      id: "ord_upi_legacy_paise",
+      paymentMethod: "upi",
+      customerId: "cust_walkin",
+      total: 25_900,
+      pricing: { foodSubtotal: 259, packagingFee: 0, deliveryFee: 0 },
+    });
+    const rupeeLegacy = cashOrder({
+      id: "ord_upi_legacy_rupee",
+      paymentMethod: "upi",
+      customerId: "cust_walkin",
+      total: 259,
+      pricing: { foodSubtotal: 259, packagingFee: 0, deliveryFee: 0 },
+    });
+
+    expect(resolveCashAmount(paiseLegacy)).toMatchObject({
+      paise: 25_900,
+      source: "legacy_total_paise",
+    });
+    expect(resolveCashAmount(rupeeLegacy)).toMatchObject({
+      paise: 25_900,
+      source: "legacy_total_rupees",
+    });
+
+    const summary = summarizeSettlementOrders([paiseLegacy, rupeeLegacy], scope);
+    expect(summary.branchUpiCollectedPaise).toBe(51_800);
+    expect(summary.cashAmountAmbiguousOrders).toBe(0);
+  });
+});

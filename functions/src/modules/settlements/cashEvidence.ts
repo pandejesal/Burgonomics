@@ -148,6 +148,13 @@ export function resolveCashAmount(order: any): CashAmountResolution {
   const evidenceRupees = rupeeEvidenceOf(order);
 
   const pricingGrand = finiteNonNegative(order?.pricing?.grandTotal);
+  if (pricingGrand === 0) {
+    // An explicit zero grandTotal is a real zero-due bill (a coupon-covered
+    // counter sale), never "unknown". It must win over a legacy `total` that
+    // still carries the pre-discount amount: falling through would charge the
+    // branch for money nobody paid.
+    return { paise: 0, ambiguous: false, source: "zero" };
+  }
   if (pricingGrand !== null && pricingGrand > 0) {
     return scaleCandidate(pricingGrand, evidenceRupees, false, true);
   }
@@ -158,12 +165,7 @@ export function resolveCashAmount(order: any): CashAmountResolution {
   }
 
   // A recorded zero is a real, readable zero-due bill (never "unknown").
-  if (
-    collected === 0 ||
-    splitPaise === 0 ||
-    pricingGrand === 0 ||
-    legacyTotal === 0
-  ) {
+  if (collected === 0 || splitPaise === 0 || legacyTotal === 0) {
     return { paise: 0, ambiguous: false, source: "zero" };
   }
   return { paise: null, ambiguous: false, source: "unreadable" };

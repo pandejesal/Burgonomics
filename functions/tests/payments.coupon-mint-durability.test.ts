@@ -342,6 +342,18 @@ describe("finding 1 — coupon checkout persists its gateway binding", () => {
 });
 
 describe("finding 2 — failed-mint compensation", () => {
+  function failGatewayMint(status: number, message: string) {
+    config.mock.paymentGateway = false;
+    h.control.gatewayCreate = async () => {
+      const err: any = new Error(message);
+      err.statusCode = status;
+      throw err;
+    };
+    __setRazorpayClientForTests({
+      orders: { create: () => h.control.gatewayCreate!() },
+    });
+  }
+
   it("a definitive 4xx gateway refusal releases the slot and clears the fence", async () => {
     config.mock.paymentGateway = false;
     h.control.gatewayCreate = async () => {
@@ -383,6 +395,47 @@ describe("finding 2 — failed-mint compensation", () => {
       reason: "gateway_mint_refused",
     });
     expect(h.docs.has(`payment_intents/${KEY}`)).toBe(false);
+  });
+
+  it.each([408, 429])(
+    "a %i gateway failure is ambiguous: the slot and fence are retained for retry/TTL",
+    async (status) => {
+      failGatewayMint(status, `Gateway ${status}`);
+
+      const error: any = await createPaymentOrder(request()).then(
+        () => null,
+        (err) => err
+      );
+
+      // The route still sees a provider-origin refusal (fixed 503 surface), but
+      // neither code proves the order was not created server-side.
+      expect(error).toMatchObject({ providerOrigin: "razorpay", gatewayStatus: status });
+
+      expect(h.docs.get(`coupon_redemptions/${SLOT}`)?.status).toBe("reserved");
+      expect(h.docs.get(`coupon_obligations/${SLOT}`)?.status).not.toBe("released");
+      expect(h.docs.get(`orders/${ORDER}`).onlineDraft.paymentStarted).toBe(true);
+      expect(
+        [...h.docs.keys()].filter((path) => path.startsWith("payment_audits/aud_mint_"))
+      ).toHaveLength(0);
+      expect(h.docs.has(`payment_intents/${KEY}`)).toBe(false);
+    }
+  );
+
+  it("a 403 refusal is definitive (authorization failed before any write) and releases", async () => {
+    failGatewayMint(403, "Forbidden");
+
+    const error: any = await createPaymentOrder(request()).then(
+      () => null,
+      (err) => err
+    );
+
+    expect(error).toMatchObject({ providerOrigin: "razorpay", gatewayStatus: 403 });
+    expect(h.docs.get(`coupon_redemptions/${SLOT}`)?.status).toBe("released");
+    expect(h.docs.get(`coupon_redemptions/${SLOT}`)?.releaseReason).toBe("gateway_mint_refused");
+    expect(h.docs.get(`orders/${ORDER}`).onlineDraft.paymentStarted).toBe(false);
+    expect(
+      [...h.docs.keys()].filter((path) => path.startsWith("payment_audits/aud_mint_"))
+    ).toHaveLength(1);
   });
 
   it("an ambiguous timeout does NOT release the slot or clear the fence", async () => {

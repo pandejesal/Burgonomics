@@ -1825,8 +1825,16 @@ export async function createPaymentOrder(params: CreateOrderParams) {
       // the coupon hold and the payment-started fence must not leak until TTL.
       // A timeout/5xx/network failure is AMBIGUOUS — the gateway may have
       // created a payable order — so those keep the reservation for retry/TTL.
+      // 408 (request timeout) and 429 (rate limited) sit in the 4xx range but
+      // answer nothing about whether an order exists: the request may have been
+      // processed after the client gave up, and a rate-limited call was never
+      // read at all. Both stay ambiguous like a 5xx.
       const definitiveRefusal =
-        Number.isFinite(providerStatus) && providerStatus >= 400 && providerStatus < 500;
+        Number.isFinite(providerStatus) &&
+        providerStatus >= 400 &&
+        providerStatus < 500 &&
+        providerStatus !== 408 &&
+        providerStatus !== 429;
       if (
         definitiveRefusal &&
         couponCode &&

@@ -40,7 +40,10 @@ function online(id: string, extra: Record<string, any> = {}) {
   };
 }
 
-function statementOf(summary: ReturnType<typeof summarizeSettlementOrders>) {
+function statementOf(
+  summary: ReturnType<typeof summarizeSettlementOrders>,
+  extra: Partial<Parameters<typeof buildSettlementStatement>[0]> = {}
+) {
   return buildSettlementStatement({
     branchId: "br_a",
     branchName: "A",
@@ -55,6 +58,7 @@ function statementOf(summary: ReturnType<typeof summarizeSettlementOrders>) {
     source: "on_demand",
     monthClosed: true,
     now: NOV.endMs + 1,
+    ...extra,
   });
 }
 
@@ -98,6 +102,75 @@ describe("settlement refund evidence (review 5 finding 3)", () => {
     const statement = statementOf(summary);
     expect(statement.refundEvidenceMissingOrders).toBe(1);
     expect(statement.notes.join(" ")).toContain("no processed-refund evidence");
+  });
+
+  it("blocks `paid` on a zero-evidence full-refund row even when the payable nets to zero", () => {
+    const summary = summarizeSettlementOrders(
+      [online("ord_full_no_evidence", { refundStatus: "refunded" })],
+      scope
+    );
+
+    // A carried record with nothing outstanding would otherwise be the exact
+    // shape of a settled month: the completeness gate is the only thing that
+    // stops a statement whose payable rests on an unverified refund claim.
+    const statement = statementOf(summary, {
+      priorPaymentRecords: [
+        {
+          paidAtMs: NOV.endMs + 1,
+          reference: "UTR-ZERO",
+          recordedBy: "owner",
+          recordedByEmail: null,
+          note: null,
+          settledNetPaise: 0,
+        },
+      ],
+    });
+
+    expect(statement.onlineCollectedPaise).toBe(50_000);
+    expect(statement.onlineRefundedPaise).toBe(50_000);
+    expect(statement.netPayablePaise).toBe(0);
+    expect(statement.outstandingPaise).toBe(0);
+    expect(statement.refundEvidenceMissingOrders).toBe(1);
+    expect(statement.complete).toBe(false);
+    expect(statement.paidStatus).toBe("unpaid");
+  });
+
+  it("is complete and payable once the refund evidence is recorded", () => {
+    const summary = summarizeSettlementOrders(
+      [
+        online("ord_full_evidence", {
+          refundStatus: "refunded",
+          settlementProcessedRefunds: { rfnd_1: 50_000 },
+          refundedTotalPaise: 50_000,
+        }),
+      ],
+      scope
+    );
+    const statement = statementOf(summary, {
+      priorPaymentRecords: [
+        {
+          paidAtMs: NOV.endMs + 1,
+          reference: "UTR-ZERO",
+          recordedBy: "owner",
+          recordedByEmail: null,
+          note: null,
+          settledNetPaise: 0,
+        },
+      ],
+    });
+
+    // The payable maths is untouched by the gate: still net zero, no fee, no
+    // commission — only completeness (and therefore "paid") changes.
+    expect(statement.onlineCollectedPaise).toBe(50_000);
+    expect(statement.onlineRefundedPaise).toBe(50_000);
+    expect(statement.netPayablePaise).toBe(0);
+    expect(statement.gatewayFeePaise).toBe(0);
+    expect(statement.brandCommissionPaise).toBe(0);
+    expect(statement.brandCommissionGstPaise).toBe(0);
+    expect(statement.platformFeePaise).toBe(0);
+    expect(statement.refundEvidenceMissingOrders).toBe(0);
+    expect(statement.complete).toBe(true);
+    expect(statement.paidStatus).toBe("paid");
   });
 
   it("treats an explicit empty processed map as missing evidence too", () => {
