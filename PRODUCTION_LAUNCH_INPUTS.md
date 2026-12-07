@@ -4,6 +4,48 @@ This file is the precise hand-off for the remaining owner actions. Do **not**
 paste secret values into chat; put them in the paths below and tell me the file
 is ready. I will deploy/read them through the tooling without printing values.
 
+## Review-5 launch-critical behavior (2026-12-07)
+
+Addendum; the earlier sections below are unchanged. These are launch gates, not
+credentials — no secret values belong here.
+
+- **First production admin (blocker):** `requireRole` now reads `admins/{uid}`
+  as the sole role authority; a token claim alone admits nobody. Production has
+  **0 admins rows**, so seed the first brand owner before anyone can call
+  `/auth/assignRole`: create `admins/{uid}` + `users/{uid}` (`active: true`)
+  and set claims via the Admin SDK. The existing
+  `scripts/pilot-20261128/provision-kitchen-login.mjs` documents that document
+  shape but refuses `burgonomics-prod` (staging-only). `ALLOW_LEGACY_CLAIM_ADMIN`
+  is a one-time bootstrap fallback, default `false` — unset it after seeding.
+- **Petpooja replay auth:** inbound auth accepts the optional
+  `PETPOOJA_WEBHOOK_TOKENS` `restID`→token map (a per-outlet entry wins over
+  `PETPOOJA_WEBHOOK_SECRET`). Replay keys hash the raw body plus event/timestamp
+  headers into `petpooja_webhook_replays`; create a Firestore TTL policy on
+  `petpooja_webhook_replays.expiresAt`. Vendor callbacks are header-less today:
+  they still get body-hash dedup and are marked `replayGuard: "timestamp_absent"`.
+  Set `PETPOOJA_REQUIRE_REPLAY_HEADERS=true` only after the vendor actually
+  sends those headers.
+- **Staging mocks:** staging bans mocks by default. `ALLOW_STAGING_MOCKS=true`
+  is an explicit opt-in on a non-`burgonomics-prod` project only; it is refused
+  on production and never weakens a production boot.
+- **Partner release build:** a production-mode `npm run build` requires a real
+  `VITE_FIREBASE_PROJECT_ID` or a real HTTPS `VITE_FUNCTIONS_API_URL` (and a
+  real `VITE_API_BASE` if set); placeholders fail closed in
+  `burgonomics-partner/scripts/release-config.ts`. CI uses `--mode staging`.
+  Do not weaken the guard to make a build pass.
+- **Customer release build:** a release bundle fails at boot on a blank,
+  non-HTTPS or `.example` API base. The customer base is `VITE_API_BASE_URL`
+  (`VITE_API_URL` is the native alias); `VITE_API_BASE` is the partner-side
+  variable. Both must be real for release. See
+  `burgonomics-foundation-core/src/core/config/env.ts`.
+- **Branch creation:** outlets are born `active: false` with `status` of
+  `coming_soon` or `paused`; launch goes through `POST /stores/setOperatingStatus`.
+  A direct client create of `active: true` / `status: active` is denied.
+- **Deferred config/data:** App Check stays monitor-only until
+  `APP_CHECK_ENFORCEMENT=true`; remove `products.costPrice` from public docs
+  and legacy private fields from `admin_stores` (data migration); pin chat
+  `senderName` from the caller profile (deferred).
+
 ## Verified state — 2026-12-04
 
 Update to the earlier 2026-12-03 sections below, which are kept unchanged.
