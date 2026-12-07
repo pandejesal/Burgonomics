@@ -13,7 +13,7 @@
 # WIRE_BORZO/WIRE_BORZO_BOOK env flags which are deliberately NOT set here, so
 # `vitest run` skips them in CI.
 #
-# Firestore-rules emulator lane: a SEPARATE job (round-1 finding G1). The nine
+# Firestore-rules emulator lane: a SEPARATE job (round-1 finding G1). The sixteen
 # suites (tests/rules.*.emulator.test.ts, tests/capture.*, tests/fr-checkout.*)
 # are the only proof that the shipped firestore.rules enforces what the app
 # assumes; before this job they ran on one machine and in no CI. The job needs a
@@ -109,6 +109,11 @@ jobs:
       - name: Test (vitest, hermetic)
         run: npm run test
         working-directory: functions
+        env:
+          # The real-customer checkout composition suite loads the checked-out
+          # customer HttpClient. Absolute because this step runs from functions/;
+          # the suite fails (never skips) in CI if this is missing.
+          CHECKOUT_CUSTOMER_SRC: ${{ github.workspace }}/burgonomics-foundation-core/src
 
   firestore-rules-emulator:
     name: Firestore rules (emulator)
@@ -142,7 +147,7 @@ jobs:
       - name: Install Firebase CLI
         run: npm install --global firebase-tools@15.34.2
 
-      # Runs all nine emulator suites in one emulator boot (firebase.json lives
+      # Runs all sixteen emulator suites in one emulator boot (firebase.json lives
       # at the repo root; the script passes --config ../firebase.json). Demo
       # project id only - no credentials, no production access.
       - name: Rules suites (all emulator lanes)

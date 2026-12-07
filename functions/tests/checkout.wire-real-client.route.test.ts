@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { existsSync, readFileSync } from "node:fs";
@@ -16,16 +16,68 @@ import ts from "typescript";
  * neither could see that a case-different merge produces
  * `application/json, application/json` and that the parser then skips the body.
  *
- * Enabled by `CHECKOUT_CUSTOMER_SRC` (path to the Customer `src` directory), so CI
- * that only checks out this repo skips it instead of failing. The capture-based
- * suite in `checkout.wire-content-type.route.test.ts` runs unconditionally.
+ * Enabled by `CHECKOUT_CUSTOMER_SRC` (path to the Customer `src` directory).
+ * CI sets it to the checked-out customer app and FAILS when it is missing — a
+ * skipped composition test proves nothing. The capture-based suite in
+ * `checkout.wire-content-type.route.test.ts` runs unconditionally.
  */
-vi.hoisted(() => {
+// A small in-memory Firestore: the route must actually CREATE an order here,
+// otherwise a 503 from an empty stub would satisfy a loose "any `code`" check.
+// Transaction writes are deferred until the callback returns, as Firestore does.
+const h = vi.hoisted(() => {
   process.env.BURGONOMICS_ENV = "dev";
   process.env.APP_CHECK_ENFORCEMENT = "";
+  const verifyIdToken = vi.fn();
+  const docs = new Map<string, any>();
+  const copy = (value: any) => (value === undefined ? undefined : structuredClone(value));
+  const apply = (path: string, data: any, merge?: boolean) => {
+    docs.set(path, merge ? { ...(docs.get(path) ?? {}), ...copy(data) } : copy(data));
+  };
+  const ref = (collection: string, id: string) => ({
+    id,
+    path: `${collection}/${id}`,
+    get: async () => ({
+      exists: docs.has(`${collection}/${id}`),
+      id,
+      data: () => copy(docs.get(`${collection}/${id}`)),
+    }),
+    set: async (data: any, options?: { merge?: boolean }) =>
+      apply(`${collection}/${id}`, data, options?.merge),
+  });
+  const db: any = {
+    collection: (name: string) => ({
+      doc: (id: string) => ref(name, id),
+      where: () => ({
+        limit: () => ({ get: async () => ({ empty: true, docs: [] }) }),
+        get: async () => ({ empty: true, docs: [] }),
+      }),
+      get: async () => ({ empty: true, docs: [] }),
+      add: async (data: any) => {
+        const id = `added_${docs.size}`;
+        apply(`${name}/${id}`, data);
+        return ref(name, id);
+      },
+    }),
+    runTransaction: async (callback: (tx: any) => Promise<any>) => {
+      const pending: Array<() => void> = [];
+      const result = await callback({
+        get: async (r: any) => r.get(),
+        set: (r: any, data: any, options?: { merge?: boolean }) =>
+          pending.push(() => apply(r.path, data, options?.merge)),
+        create: (r: any, data: any) => {
+          if (docs.has(r.path)) throw new Error("already exists");
+          pending.push(() => apply(r.path, data, false));
+        },
+        update: (r: any, data: any) => pending.push(() => apply(r.path, data, true)),
+      });
+      for (const write of pending) write();
+      return result;
+    },
+  };
+  return { verifyIdToken, docs, db, reset: () => docs.clear() };
 });
 
-const { verifyIdToken } = vi.hoisted(() => ({ verifyIdToken: vi.fn() }));
+const { verifyIdToken } = h;
 
 vi.mock("firebase-admin", () => {
   const FieldValue = {
@@ -35,19 +87,9 @@ vi.mock("firebase-admin", () => {
     arrayRemove: (...values: unknown[]) => ({ remove: values }),
     delete: () => "MOCK_DELETE",
   };
-  const firestoreFn: any = vi.fn(() => ({
-    collection: vi.fn(() => ({
-      doc: vi.fn(() => ({
-        get: async () => ({ exists: false, data: () => undefined }),
-        set: async () => undefined,
-      })),
-      where: vi.fn(() => ({ limit: vi.fn(() => ({ get: async () => ({ empty: true, docs: [] }) })) })),
-      get: async () => ({ empty: true, docs: [] }),
-    })),
-    runTransaction: async (fn: any) => fn({ get: async () => ({ exists: false }), set: () => undefined }),
-  }));
+  const firestoreFn: any = vi.fn(() => h.db);
   firestoreFn.FieldValue = FieldValue;
-  const authFn: any = vi.fn(() => ({ verifyIdToken, getUser: vi.fn() }));
+  const authFn: any = vi.fn(() => ({ verifyIdToken: h.verifyIdToken, getUser: vi.fn() }));
   return {
     default: {
       firestore: firestoreFn,
@@ -91,6 +133,21 @@ interface HttpResult {
   data: unknown;
 }
 
+/** The fields a real 201 receipt must carry; a bare `code` is not a proof. */
+interface OrderReceiptPayload {
+  code?: string;
+  details?: string[];
+  orderId?: string;
+  attemptId?: string;
+  replayed?: boolean;
+  paymentMethod?: string;
+  paymentChannel?: string;
+  cashDuePaise?: number;
+  amountPaise?: number;
+  totals?: Record<string, unknown>;
+  status?: { code?: string; terminal?: boolean };
+}
+
 interface RealClient {
   post(url: string, body: unknown, init?: { headers?: Record<string, string> }): Promise<HttpResult>;
 }
@@ -116,6 +173,7 @@ function loadRealCustomerClient(): RealClient {
   const cache = new Map<string, Record<string, unknown>>();
 
   const appConfigFixture = {
+    env: "development",
     api: {
       baseUrl: CLIENT_SENTINEL_BASE,
       timeoutMs: 5000,
@@ -148,7 +206,15 @@ function loadRealCustomerClient(): RealClient {
 
   function resolve(specifier: string, fromRelative: string): unknown {
     if (specifier === "@/core/config" || specifier === "@/core/config/env") {
-      return { appConfig: appConfigFixture };
+      // The shipped config module gained a fail-closed API-base verdict and
+      // build-mode helpers. They stay fakes here (the config reads VITE_* at
+      // import time); the real HttpClient still calls all four.
+      return {
+        appConfig: appConfigFixture,
+        apiBaseUrlVerdict: () => ({ level: "ok" }),
+        isReleaseBuild: () => false,
+        isStagingBuild: () => true,
+      };
     }
     if (specifier === "@/core/errors") {
       return {
@@ -209,8 +275,45 @@ afterAll(async () => {
   await new Promise<void>((resolve) => server.close(() => resolve()));
 });
 
+beforeEach(() => {
+  h.reset();
+  // The minimal catalogue the real pricing engine needs to create an order:
+  // a branch, a sellable product and the store that maps to that branch.
+  h.docs.set("branches/branch_a", {
+    name: "Surat Adajan",
+    city: "Surat",
+    packagingFee: 15,
+    cashOnDelivery: { enabled: true, maxOrderValuePaise: 500000 },
+  });
+  h.docs.set("products/burger_1", {
+    name: "Veg Burger",
+    branchId: "branch_a",
+    price: 100,
+    inStock: true,
+  });
+  h.docs.set("stores/str_fulfill", {
+    name: "Burgonomics Fulfilment",
+    city: "Surat",
+    partnerBranchId: "branch_a",
+  });
+});
+
 afterEach(() => {
   verifyIdToken.mockReset();
+});
+
+// The composition is the POINT of this suite. Locally it may be skipped when
+// the sibling app checkout is absent; in CI it must never silently disappear.
+describe("checkout composition source wiring", () => {
+  it("fails closed when CI has no customer source to compose against", () => {
+    if (process.env.CI === "true" || process.env.GITHUB_ACTIONS === "true") {
+      expect(customerSrc, "CHECKOUT_CUSTOMER_SRC must be set in CI; a skipped suite is not proof").toBeTruthy();
+      expect(
+        existsSync(join(customerSrc ?? "", "core/network/httpClient.ts")),
+        `real customer HttpClient must exist under ${customerSrc ?? "<unset>"}`,
+      ).toBe(true);
+    }
+  });
 });
 
 const describeWithCustomer = customerSrc ? describe : describe.skip;
@@ -228,11 +331,11 @@ describeWithCustomer("Cycle 10: real Customer HttpClient -> real Express app", (
         storeId: "str_fulfill",
         orderType: "takeaway",
         items: [{ productId: "burger_1", quantity: 1 }],
-        ...(lane === "cash" ? { expectedTotalPaise: 10900 } : {}),
+        ...(lane === "cash" ? { expectedTotalPaise: 11500 } : {}),
       };
 
       let status = 0;
-      let payload: { code?: string; details?: string[] } = {};
+      let payload: OrderReceiptPayload = {};
       try {
         const response = await client.post(`${baseUrl}${path}`, body, {
           // Exactly what the checkout services add on top of the default.
@@ -247,15 +350,30 @@ describeWithCustomer("Cycle 10: real Customer HttpClient -> real Express app", (
       }
 
       // The defect signature was a 400 with `details` naming missing fields,
-      // because express.json() had skipped the body entirely.
+      // because express.json() had skipped the body entirely. An opaque 503 is
+      // no proof either — the seeded catalogue must yield a real 201 receipt.
       expect(payload.details, `status=${status} payload=${JSON.stringify(payload)}`).toBeUndefined();
-      expect(status, `payload=${JSON.stringify(payload)}`).not.toBe(400);
-      // A typed domain refusal (stubbed Firestore has no catalogue for the
-      // store) or a created order both prove the JSON was parsed.
-      expect(
-        typeof payload.code === "string" || status === 201,
-        `status=${status} payload=${JSON.stringify(payload)}`,
-      ).toBe(true);
+      expect(status, `payload=${JSON.stringify(payload)}`).toBe(201);
+      const common = {
+        orderId: body.orderId,
+        replayed: false,
+        status: { code: "PLACED", terminal: false },
+        totals: { foodSubtotal: 100, packagingFee: 15, grandTotal: 115 },
+      };
+      if (lane === "cash") {
+        expect(payload).toMatchObject({
+          ...common,
+          paymentMethod: "cod",
+          paymentChannel: "cash",
+          cashDuePaise: 11500,
+        });
+      } else {
+        expect(payload).toMatchObject({
+          ...common,
+          attemptId: body.attemptId,
+          amountPaise: 11500,
+        });
+      }
     },
   );
 
@@ -270,7 +388,7 @@ describeWithCustomer("Cycle 10: real Customer HttpClient -> real Express app", (
           storeId: "str_fulfill",
           orderType: "takeaway",
           items: [{ productId: "burger_1", quantity: 1 }],
-          expectedTotalPaise: 10900,
+          expectedTotalPaise: 11500,
         },
         { headers: { "Content-Type": "application/json", authorization: "Bearer wire-token" } },
       )

@@ -211,7 +211,7 @@ test("lane: node tests/emulator/run-lane.mjs inside the harness, full two-phase,
 test("toolchain: Node 22 + JDK21 + exact pinned tools; no legacy-peer-deps", () => {
   assert.match(CODE, /node-version: "22"/);
   assert.match(CODE, /java-version: "21"\n/);
-  assert.match(CODE, /firebase-tools@15\.32\.1/);
+  assert.match(CODE, /firebase-tools@15\.34\.2/);
   assert.match(CODE, /@playwright\/test@1\.63\.0/);
   assert.doesNotMatch(CODE, /--legacy-peer-deps/);
 });
@@ -365,7 +365,7 @@ test("runtime resolver: harness-local links resolve the pinned modules without N
     mkdirSync(path.join(harnessRoot, "tests", "emulator"), { recursive: true });
     const synthetic = { firebaseTools: "firebase-tools", playwright: path.join("@playwright", "test") };
     const manifests = {
-      firebaseTools: '{"name":"firebase-tools","version":"15.32.1"}',
+      firebaseTools: '{"name":"firebase-tools","version":"15.34.2"}',
       playwright: '{"name":"@playwright/test","version":"1.63.0"}',
     };
     for (const key of Object.keys(synthetic)) {

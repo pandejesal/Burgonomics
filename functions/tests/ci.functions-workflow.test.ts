@@ -121,13 +121,33 @@ describe("Functions CI workflow contract", () => {
       expect(at).toBeLessThan(testStep);
     }
   });
+
+  it("points that test step at the real customer src for the composition suite", () => {
+    const step = steps(yml).find((s) => /\brun: npm run test\b/.test(s));
+    expect(step, "npm run test step").toBeTruthy();
+    // Absolute: the step runs from functions/, so a bare relative path would
+    // resolve inside the functions package and the real HttpClient would be
+    // "not found" — exactly the failure this contract exists to prevent.
+    expect(step!).toMatch(
+      /CHECKOUT_CUSTOMER_SRC:\s*\$\{\{\s*github\.workspace\s*\}\}\/burgonomics-foundation-core\/src/,
+    );
+  });
+
+  it("makes a missing customer source a CI failure, not a silent skip", () => {
+    const source = fs.readFileSync(
+      path.resolve(__dirname, "checkout.wire-real-client.route.test.ts"),
+      "utf8",
+    );
+    expect(source).toMatch(/process\.env\.CI\s*===\s*"true"|GITHUB_ACTIONS/);
+    expect(source).toMatch(/skipped suite is not proof/);
+  });
 });
 
 /**
- * The nine Firestore-rules emulator suites are the only proof that the shipped
- * `firestore.rules` / `storage.rules` enforce what the app assumes. Until this
- * job existed they ran on one machine and in no CI at all (round-1 finding G1:
- * five of nine had no npm script). The runner gets a JDK because the emulator
+ * The sixteen Firestore-rules emulator suites are the only proof that the
+ * shipped `firestore.rules` / `storage.rules` enforce what the app assumes.
+ * Until this job existed they ran on one machine and in no CI at all (round-1
+ * finding G1: five had no npm script). The runner gets a JDK because the emulator
  * requires one, and the job must stay credential-free: the emulator runs against
  * a demo project id, never a real one.
  */
@@ -199,5 +219,90 @@ describe("Functions CI storage-rules job", () => {
 
   it("stays credential-free: the emulator runs a demo project only", () => {
     expect(job()).not.toContain("secrets.");
+  });
+});
+
+/**
+ * A proving suite that exists on disk but is in no npm script is dead weight:
+ * `npm test` excludes emulator suites (no emulator on a bare machine), so the
+ * only way it ever runs is an explicit `:all` entry or a dedicated script.
+ * Enumerate from disk, not from a hand-maintained list — a NEW suite cannot be
+ * orphaned, and a deleted suite cannot leave a stale script entry behind.
+ */
+describe("Emulator suite coverage", () => {
+  const scripts = JSON.parse(
+    fs.readFileSync(path.resolve(process.cwd(), "package.json"), "utf8"),
+  ).scripts as Record<string, string>;
+  const allScript = scripts["test:firestore-rules:all"] ?? "";
+  const dedicated = Object.entries(scripts)
+    .filter(([name]) => name.startsWith("test:firestore-rules:") && name !== "test:firestore-rules:all")
+    .map(([, command]) => command);
+  const onDisk = fs
+    .readdirSync(__dirname)
+    .filter((file) => file.endsWith(".emulator.test.ts"))
+    .sort();
+
+  it("includes every emulator suite from disk in :all or a dedicated script", () => {
+    expect(onDisk.length, "emulator suites on disk").toBeGreaterThan(0);
+    for (const suite of onDisk) {
+      const needle = `tests/${suite}`;
+      expect(
+        allScript.includes(needle) || dedicated.some((command) => command.includes(needle)),
+        `${suite} is orphaned: add it to test:firestore-rules:all or a dedicated script`,
+      ).toBe(true);
+    }
+  });
+
+  it("names no missing suite in :all", () => {
+    const named = [...allScript.matchAll(/tests\/([\w.-]+\.emulator\.test\.ts)/g)].map((m) => m[1]);
+    // A suite may live in a dedicated script only; :all must simply name none
+    // that no longer exist.
+    expect(named.length, "suites named in :all").toBeLessThanOrEqual(onDisk.length);
+    for (const suite of named) {
+      expect(onDisk, `${suite} named in :all but missing on disk`).toContain(suite);
+    }
+  });
+
+  it("keeps a dedicated chat-create-channel lane alongside the combined lane", () => {
+    const dedicatedChatCreate = Object.entries(scripts).find(
+      ([name]) => name === "test:firestore-rules:chat-create",
+    );
+    expect(dedicatedChatCreate, "test:firestore-rules:chat-create script").toBeTruthy();
+    expect(dedicatedChatCreate![1]).toContain("tests/rules.chat-create-channel.emulator.test.ts");
+    expect(allScript).toContain("tests/rules.chat-create-channel.emulator.test.ts");
+  });
+});
+
+/** Two root workflows installing two different CLIs is how "works on my lane" starts. */
+describe("Firebase CLI pin parity", () => {
+  const pinnedIn = (workflow: string): string[] => {
+    const yml = fs.readFileSync(
+      path.resolve(process.cwd(), "..", ".github", "workflows", workflow),
+      "utf8",
+    );
+    return [...yml.matchAll(/firebase-tools@(\d+\.\d+\.\d+)/g)].map((m) => m[1]);
+  };
+
+  it("uses the same pinned version in both root workflows", () => {
+    const all = [...pinnedIn("functions-ci.yml"), ...pinnedIn("customer-emulator-harness-gate.yml")];
+    expect(all.length).toBeGreaterThan(0);
+    expect(new Set(all).size, `pins found: ${all.join(", ")}`).toBe(1);
+    expect(all[0]).toBe("15.34.2");
+  });
+});
+
+/** Deploy-bundle hygiene: transient probes must not ride along with the bundle. */
+describe("Functions deploy bundle config", () => {
+  const config = JSON.parse(
+    fs.readFileSync(path.resolve(process.cwd(), "..", "firebase.json"), "utf8"),
+  ) as { functions: Array<{ ignore: string[] }> };
+  const ignore = config.functions[0].ignore;
+
+  it("ignores tmp/debug artifacts without dotfile blankets or negations", () => {
+    for (const pattern of ["tmp-*", "tmp/**", "**/*.tmp", "Temp/", "firestore-debug.log"]) {
+      expect(ignore, `${pattern} missing from functions.ignore`).toContain(pattern);
+    }
+    expect(ignore).not.toContain("**/.*");
+    expect(ignore.some((pattern) => pattern.startsWith("!"))).toBe(false);
   });
 });

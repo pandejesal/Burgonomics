@@ -85,7 +85,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/ci-tool"
           printf '%s\n' '{"name":"burgonomics-root-gate-tool","private":true,"version":"0.0.0"}' > "$RUNNER_TEMP/ci-tool/package.json"
           npm install --prefix "$RUNNER_TEMP/ci-tool" --no-fund --no-audit \
-            firebase-tools@15.32.1 @playwright/test@1.63.0
+            firebase-tools@15.34.2 @playwright/test@1.63.0
           "$RUNNER_TEMP/ci-tool/node_modules/.bin/playwright" install --with-deps chromium
 
       - name: Route lane resolution through the pinned ephemeral toolchain
@@ -129,7 +129,7 @@ jobs:
 
       - name: Assert exact pinned tool versions (fail closed on drift)
         run: |
-          node -e "const pathOf=(m)=>require.resolve(m+'/package.json');const versionOf=(m)=>require(pathOf(m)).version;const bad=[];if(versionOf('firebase-tools')!=='15.32.1')bad.push('firebase-tools '+versionOf('firebase-tools'));if(versionOf('@playwright/test')!=='1.63.0')bad.push('@playwright/test '+versionOf('@playwright/test'));require.resolve('firebase-tools/lib/bin/firebase.js');require.resolve('firebase-tools/lib/emulator/downloadableEmulatorInfo.json');require.resolve('@playwright/test/cli');if(bad.length){console.error('UNPINNED TOOLCHAIN: '+bad.join('; '));process.exit(1)}console.log('toolchain pinned: firebase-tools@15.32.1, @playwright/test@1.63.0')"
+          node -e "const pathOf=(m)=>require.resolve(m+'/package.json');const versionOf=(m)=>require(pathOf(m)).version;const bad=[];if(versionOf('firebase-tools')!=='15.34.2')bad.push('firebase-tools '+versionOf('firebase-tools'));if(versionOf('@playwright/test')!=='1.63.0')bad.push('@playwright/test '+versionOf('@playwright/test'));require.resolve('firebase-tools/lib/bin/firebase.js');require.resolve('firebase-tools/lib/emulator/downloadableEmulatorInfo.json');require.resolve('@playwright/test/cli');if(bad.length){console.error('UNPINNED TOOLCHAIN: '+bad.join('; '));process.exit(1)}console.log('toolchain pinned: firebase-tools@15.34.2, @playwright/test@1.63.0')"
 
       # Runs AFTER the harness npm ci so the deep YAML syntax check inside the
       # static test resolves the harness lockfile's `yaml` parser — it can
