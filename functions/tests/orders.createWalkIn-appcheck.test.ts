@@ -2,10 +2,18 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 
-const { verifyToken, verifyIdToken, createWalkIn } = vi.hoisted(() => ({
+const { verifyToken, verifyIdToken, createWalkIn, staffState } = vi.hoisted(() => ({
   verifyToken: vi.fn(),
   verifyIdToken: vi.fn(),
   createWalkIn: vi.fn(),
+  // Registry/user rows behind the real `requireRole`. A stale token's claims
+  // never decide admission; these authoritative docs do.
+  staffState: {
+    role: "branch_staff" as string,
+    branchIds: ["branch-test-1"] as string[],
+    registryActive: true,
+    userActive: true,
+  },
 }));
 
 vi.mock("firebase-admin", () => {
@@ -16,9 +24,24 @@ vi.mock("firebase-admin", () => {
     delete: () => "MOCK_DELETE",
   };
   const firestoreFn: any = vi.fn(() => ({
-    collection: vi.fn(() => ({
-      doc: vi.fn(() => ({
-        get: async () => ({ exists: false, data: () => undefined }),
+    collection: vi.fn((name: string) => ({
+      doc: vi.fn((id: string) => ({
+        get: async () => {
+          if (name === "admins" && id === "staff-uid-123") {
+            return {
+              exists: true,
+              data: () => ({
+                role: staffState.role,
+                branchIds: staffState.branchIds,
+                active: staffState.registryActive,
+              }),
+            };
+          }
+          if (name === "users" && id === "staff-uid-123") {
+            return { exists: true, data: () => ({ active: staffState.userActive }) };
+          }
+          return { exists: false, data: () => undefined };
+        },
         set: async () => undefined,
       })),
       where: vi.fn(() => ({ limit: vi.fn(() => ({ get: async () => ({ empty: true, docs: [] }) })) })),
@@ -110,6 +133,10 @@ beforeEach(() => {
   verifyToken.mockReset();
   verifyIdToken.mockReset();
   createWalkIn.mockReset();
+  staffState.role = "branch_staff";
+  staffState.branchIds = ["branch-test-1"];
+  staffState.registryActive = true;
+  staffState.userActive = true;
 });
 
 const samplePayload = {
@@ -243,5 +270,38 @@ describe("POST /orders/createWalkIn AppCheck enforcement & middleware compositio
     expect(verifyToken).toHaveBeenCalledWith("valid-appcheck-token");
     expect(verifyIdToken).toHaveBeenCalledWith("valid-auth-token", true);
     expect(createWalkIn).toHaveBeenCalledWith("staff-uid-123", expect.objectContaining(samplePayload));
+  });
+
+  it("a stale STAFF token whose registry row is a customer gets 403 before the service", async () => {
+    verifyToken.mockResolvedValueOnce({ appId: "valid-app" });
+    verifyIdToken.mockResolvedValue({
+      uid: "staff-uid-123",
+      role: "branch_staff",
+      isStaff: true,
+    });
+    staffState.role = "customer";
+
+    const res = await postCreateWalkIn({
+      "x-firebase-appcheck": "valid-appcheck-token",
+      Authorization: "Bearer stale-staff-token",
+    });
+
+    expect(res.status).toBe(403);
+    expect(createWalkIn).not.toHaveBeenCalled();
+  });
+
+  it("a suspended staff account gets 403 even with a live token", async () => {
+    verifyToken.mockResolvedValueOnce({ appId: "valid-app" });
+    verifyIdToken.mockResolvedValue({ uid: "staff-uid-123", role: "branch_staff" });
+    staffState.userActive = false;
+
+    const res = await postCreateWalkIn({
+      "x-firebase-appcheck": "valid-appcheck-token",
+      Authorization: "Bearer suspended-staff-token",
+    });
+
+    expect(res.status).toBe(403);
+    expect((await res.json()).code).toBe("ACCOUNT_SUSPENDED");
+    expect(createWalkIn).not.toHaveBeenCalled();
   });
 });

@@ -1793,7 +1793,9 @@ service cloud.firestore {
     // any branch's statement, a branch owner only its own. No catch-all exists
     // in this file, so every other identity is denied by default.
     match /branch_monthly_fees/{docId} {
-      allow read: if isBrandOwner() || ownsBranch(resource.data.branchId);
+      // A1: monthly fees are the owner's money document. `ownsBranch` would
+      // also admit assigned branch_staff; only owners read these rows clientside.
+      allow read: if isBrandOwner() || ownsBranchAsOwner(resource.data.branchId);
       allow write: if false;
     }
 

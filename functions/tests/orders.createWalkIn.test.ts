@@ -80,6 +80,19 @@ describe("walk-in creation", () => {
     state.docs["admins/staff"].branchIds = ["other"];
     await expect(create()).rejects.toMatchObject({ statusCode: 403 });
   });
+
+  it("review sweep: a suspended operator cannot book a counter order", async () => {
+    state.docs["users/staff"].active = false;
+    await expect(create()).rejects.toMatchObject({ statusCode: 403, code: "ACCOUNT_INACTIVE" });
+    expect(orders()).toHaveLength(0);
+  });
+
+  it("review sweep: a stale staff token cannot override the registry's customer role", async () => {
+    // The service reads admins/{uid}, never the asserted token claims.
+    state.docs["admins/staff"].role = "customer";
+    await expect(create()).rejects.toMatchObject({ statusCode: 403 });
+    expect(orders()).toHaveLength(0);
+  });
   it.each(["brand_owner", "developer"])("allows %s on a real branch", async (role) => {
     state.docs["admins/staff"] = { role };
     expect((await create()).replayed).toBe(false);

@@ -82,7 +82,9 @@ const CASH_COMPLETED_STATUSES = new Set([
   "pickedup",
   "handed_over",
   "closed",
-  "ready_to_serve",
+  // `ready_to_serve` is deliberately NOT here: it is a non-terminal kitchen
+  // state, not a cash handover. Counting it booked the full bill as cash in
+  // hand (and commissioned it) before the branch was actually paid.
 ]);
 
 const FULL_REFUND_STATUSES = new Set([
@@ -1183,8 +1185,13 @@ export function statementPaiseOf(value: unknown): number {
 
 function csvCell(value: unknown): string {
   const text = value === null || value === undefined ? "" : String(value);
-  // A leading =, +, - or @ in a spreadsheet cell is a formula injection vector.
-  const safe = /^[=+\-@]/.test(text) && !/^-\d/.test(text) ? `'${text}` : text;
+  // A leading =, +, -, @, tab or CR is a spreadsheet formula vector. ONLY a
+  // complete signed number is exempt — `-1+cmd` used to slip through the old
+  // `^-\d` exception. Prefix everything else with an apostrophe.
+  const pureSignedNumber = /^-?\d+(\.\d+)?$/;
+  const needsPrefix =
+    /^[=+\-@\t\r]/.test(text) && !pureSignedNumber.test(text);
+  const safe = needsPrefix ? `'${text}` : text;
   return `"${safe.replace(/"/g, '""')}"`;
 }
 

@@ -15,6 +15,7 @@ import rateLimit, { ipKeyGenerator } from "express-rate-limit";
 import {
   requireAuth,
   optionalAuth,
+  optionalAuthWithRevocationCheck,
   requireRole,
   requireAppCheck,
   verifyPetpoojaAuth,
@@ -1049,7 +1050,7 @@ app.get("/config/app", async (_req, res) => {
 // 1. PAYMENT ROUTES
 // ==========================================
 
-app.post("/payments/createPaymentOrder", optionalAuth, validateBody(createPaymentOrderSchema), async (req: AuthenticatedRequest, res) => {
+app.post("/payments/createPaymentOrder", optionalAuthWithRevocationCheck, validateBody(createPaymentOrderSchema), async (req: AuthenticatedRequest, res) => {
   try {
     // P0 (auth-bound customer identity): an authenticated caller ALWAYS pays
     // as themselves — the body customerId is never honoured (it used to let
@@ -1129,7 +1130,7 @@ app.post("/checkout/fees", requireAuth, validateBody(checkoutFeesSchema), async 
 // catalogue server-side; the client never sends a subtotal or a discount.
 app.post(
   "/coupons/quote",
-  optionalAuth,
+  optionalAuthWithRevocationCheck,
   quoteRateLimiter,
   globalQuoteGate,
   validateBody(couponQuoteSchema),
@@ -1161,7 +1162,7 @@ app.post(
   handleIssueCoupon
 );
 
-app.post("/payments/verifyPayment", optionalAuth, validateBody(verifyPaymentSchema), async (req: AuthenticatedRequest, res) => {
+app.post("/payments/verifyPayment", optionalAuthWithRevocationCheck, validateBody(verifyPaymentSchema), async (req: AuthenticatedRequest, res) => {
   try {
     const body = req.body as Record<string, any>;
     // Legacy shape { paymentId, orderId, signature }: the lone orderId is the
@@ -1758,7 +1759,7 @@ app.post(
 // 3. PORTER DELIVERY ROUTES
 // ==========================================
 
-app.post("/porter/quote", optionalAuth, quoteRateLimiter, globalQuoteGate, validateBody(porterQuoteSchema), async (req: AuthenticatedRequest, res) => {
+app.post("/porter/quote", optionalAuthWithRevocationCheck, quoteRateLimiter, globalQuoteGate, validateBody(porterQuoteSchema), async (req: AuthenticatedRequest, res) => {
   try {
     const { assertDispatchReadinessIfRequired } = await loadDispatchReadiness();
     const { getDeliveryQuote } = await loadPorter();
@@ -1908,7 +1909,7 @@ function sendDispatchError(res: Response, err: any, fallback: string): void {
   res.status(status).json({ error: err?.message || fallback, ...extra });
 }
 
-app.post("/dispatch/quote", optionalAuth, quoteRateLimiter, globalQuoteGate, validateBody(dispatchQuoteSchema), async (req: AuthenticatedRequest, res) => {
+app.post("/dispatch/quote", optionalAuthWithRevocationCheck, quoteRateLimiter, globalQuoteGate, validateBody(dispatchQuoteSchema), async (req: AuthenticatedRequest, res) => {
   try {
     const { dispatchQuote } = await loadDispatch();
     const quote = await dispatchQuote(req.body);
@@ -2067,9 +2068,15 @@ app.post("/dispatch/webhooks/shadowfax", async (req, res) => {
   }
 });
 
+// Defense in depth: the service already re-reads users/{uid}.active and the
+// admins/{uid} registry on every counter request. The route gate additionally
+// refuses a stale token whose claims no longer match any staff role.
+const WALK_IN_ROLES = ["brand_owner", "developer", "branch_owner", "branch_staff"] as const;
+
 app.post(
   "/orders/createWalkIn",
   requireAuth,
+  requireRole([...WALK_IN_ROLES]),
   validateBody(createWalkInSchema),
   handleCreateWalkIn
 );
@@ -2080,6 +2087,7 @@ app.post(
 app.post(
   "/orders/walkInQuote",
   requireAuth,
+  requireRole([...WALK_IN_ROLES]),
   validateBody(walkInQuoteSchema),
   handleWalkInQuote
 );

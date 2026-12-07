@@ -1992,4 +1992,44 @@ describe("COUPON — commit only a capture that will be fulfilled", () => {
     expect(docOf(`coupon_redemptions/${orderId}`).status).toBe("reserved");
     expect(docOf(`coupon_stats/${CODE}`).committed).toBe(0);
   });
+
+  it("verify: a coupon commit fault cannot strand a captured, confirmed payment", async () => {
+    const orderId = "ord_cp_verify_out";
+    const gatewayOrderId = "rzp_cp_verify_out";
+    const paymentId = "pay_cp_verify_out";
+    seedOrder(orderId, {
+      pricing: { grandTotal: 250, split: { branchTransferPaise: 25000 } },
+      couponIntentId: `intent_${orderId}`,
+    });
+    seedIntent(`intent_${orderId}`, {
+      razorpayOrderId: gatewayOrderId,
+      orderId,
+      amountPaise: 25000,
+      pricing: { grandTotal: 250, loyaltyDiscount: 0, split: { branchTransferPaise: 25000 } },
+    });
+    seedCouponState(orderId, gatewayOrderId);
+    stubCapturedPayment(orderId, gatewayOrderId, paymentId);
+    control.failCouponCommitOnce = true;
+
+    const result: any = await verifyCall(orderId, gatewayOrderId, paymentId);
+
+    // Money first: the order is CONFIRMED even though the coupon authority threw.
+    expect(result.ok).toBe(true);
+    expect(orderOf(orderId).paymentStatus).toBe("completed");
+    expect(orderOf(orderId).status).toMatchObject({ code: "CONFIRMED" });
+    expect(docOf(`coupon_redemptions/${orderId}`).status).toBe("reserved");
+    expect(docOf(`coupon_stats/${CODE}`).committed).toBe(0);
+    expect(
+      snapshots.some(
+        (s) =>
+          String(s?.message ?? "").includes(orderId) &&
+          String(s?.message ?? "").includes("Coupon commit failed")
+      )
+    ).toBe(true);
+
+    // A retry after the fault converges on ONE commit, not two.
+    const replay: any = await verifyCall(orderId, gatewayOrderId, paymentId);
+    expect(replay.ok).toBe(true);
+    expect(docOf(`coupon_stats/${CODE}`).committed).toBe(1);
+  });
 });

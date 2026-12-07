@@ -117,6 +117,19 @@ beforeEach(() => {
 });
 
 describe("counter bill preview vs booking (F4)", () => {
+  it("review sweep: a suspended operator gets no quote at all", async () => {
+    state.docs["users/staff"].active = false;
+    await expect(quoteWalkIn("staff", cart)).rejects.toMatchObject({
+      statusCode: 403,
+      code: "ACCOUNT_INACTIVE",
+    });
+  });
+
+  it("review sweep: a registry-demoted customer gets no counter quote", async () => {
+    state.docs["admins/staff"].role = "customer";
+    await expect(quoteWalkIn("staff", cart)).rejects.toMatchObject({ statusCode: 403 });
+  });
+
   it("quotes the packaging-charging branch total the booking actually charges", async () => {
     const quote = await quoteWalkIn("staff", cart);
     expect(quote.totals.foodSubtotal).toBe(100);

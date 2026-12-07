@@ -102,10 +102,10 @@ describe("Staff Grill-Coins adjustment (server-side, audited)", () => {
     };
   });
 
-  it("credits the balance and writes one actor-attributed ledger row", async () => {
+  it("brand admin credits the balance and writes one actor-attributed ledger row", async () => {
     const res = await adjustCustomerCoins(
       { customerId: "cust_1", delta: 50, reason: "Order compensation" },
-      STAFF_A
+      ADMIN
     );
     expect(res.success).toBe(true);
     expect(res.balanceAfter).toBe(150);
@@ -117,8 +117,51 @@ describe("Staff Grill-Coins adjustment (server-side, audited)", () => {
       delta: 50,
       balanceAfter: 150,
       type: "staff_adjustment",
-      actorUid: "staff_a",
+      actorUid: "admin_1",
     });
+  });
+
+  it("denies a branch staff +5000 mint before any transaction write", async () => {
+    await expect(
+      adjustCustomerCoins(
+        { customerId: "cust_1", delta: 5000, reason: "Order compensation" },
+        STAFF_A
+      )
+    ).rejects.toMatchObject({ statusCode: 403, code: "COINS_POSITIVE_DELTA_BRAND_ONLY" });
+    expect(savedDocs["customers/cust_1"].loyaltyPoints).toBe(100);
+    expect(addedDocs).toHaveLength(0);
+  });
+
+  it("allows a negative branch-staff correction in scope", async () => {
+    const res = await adjustCustomerCoins(
+      { customerId: "cust_1", delta: -20, reason: "Mistaken credit correction" },
+      STAFF_A
+    );
+    expect(res.balanceAfter).toBe(80);
+    const ledger = addedDocs.filter((d) => d.col === "coin_transactions");
+    expect(ledger).toHaveLength(1);
+    expect(ledger[0].data).toMatchObject({ delta: -20, actorUid: "staff_a" });
+  });
+
+  it("denies self-adjustment even for a brand admin", async () => {
+    savedDocs["customers/admin_1"] = { loyaltyPoints: 100, favoriteBranchId: "branch_surat_01" };
+    await expect(
+      adjustCustomerCoins(
+        { customerId: "admin_1", delta: 5000, reason: "Self service bonus" },
+        ADMIN
+      )
+    ).rejects.toMatchObject({ statusCode: 403, code: "COINS_SELF_ADJUSTMENT_DENIED" });
+    expect(savedDocs["customers/admin_1"].loyaltyPoints).toBe(100);
+    expect(addedDocs).toHaveLength(0);
+  });
+
+  it("brand owner may apply a signed negative delta as well as a positive one", async () => {
+    const res = await adjustCustomerCoins(
+      { customerId: "cust_1", delta: -30, reason: "Manual correction" },
+      ADMIN
+    );
+    expect(res.balanceAfter).toBe(70);
+    expect(addedDocs[0].data).toMatchObject({ delta: -30, actorUid: "admin_1" });
   });
 
   it("clamps debits at zero instead of going negative", async () => {
@@ -133,7 +176,7 @@ describe("Staff Grill-Coins adjustment (server-side, audited)", () => {
   it("denies staff outside the customer's home branch", async () => {
     await expect(
       adjustCustomerCoins(
-        { customerId: "cust_1", delta: 50, reason: "Order compensation" },
+        { customerId: "cust_1", delta: -50, reason: "Order compensation correction" },
         STAFF_B
       )
     ).rejects.toThrow(/outside your assigned branches/);

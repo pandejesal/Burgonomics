@@ -76,8 +76,9 @@ describe("F9 rules pins", () => {
   it("21: branch_monthly_fees is server-write-only and tenant-scoped for reads", () => {
     const block = matchBlock("branch_monthly_fees/{docId}");
     expect(block).toContain(
-      "allow read: if isBrandOwner() || ownsBranch(resource.data.branchId);"
+      "allow read: if isBrandOwner() || ownsBranchAsOwner(resource.data.branchId);"
     );
+    expect(block).not.toContain("ownsBranch(resource.data.branchId)");
     expect(block).toContain("allow write: if false;");
   });
 

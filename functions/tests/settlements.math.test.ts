@@ -641,3 +641,71 @@ describe("statement CSV", () => {
     expect(settlementCsvRow(negativeMonth).split(",")[column]).toBe('"yes"');
   });
 });
+
+describe("review sweep: cash status boundary and CSV formula escaping", () => {
+  const month = settlementMonthBounds("2026-11");
+  const cashOrder = (code: string) => ({
+    branchId: "b1",
+    createdAt: new Date(month.startMs + 60_000).toISOString(),
+    settlementEffectiveAtMs: month.startMs + 60_000,
+    paymentMethod: "cod",
+    status: { code, label: code, kind: "in_progress", terminal: false },
+    pricing: { grandTotal: 250 },
+  });
+  const summaryFor = (code: string) =>
+    summarizeSettlementOrders([cashOrder(code)], { branchId: "b1", ...month });
+
+  it("READY_TO_SERVE is non-terminal: zero cash and zero commission", () => {
+    const summary = summaryFor("READY_TO_SERVE");
+    expect(summary.cashCollectedPaise).toBe(0);
+    expect(summary.cashOrders).toBe(0);
+    expect(summary.cashCommissionBasePaise).toBe(0);
+    expect(summary.cashCommissionPaise).toBe(0);
+    expect(summary.cashCommissionTotalPaise).toBe(0);
+    expect(summary.cashPendingOrders).toBe(1);
+  });
+
+  it("a completed handover still counts as cash in hand", () => {
+    const summary = summaryFor("HANDED_OVER");
+    expect(summary.cashCollectedPaise).toBe(25000);
+    expect(summary.cashOrders).toBe(1);
+    expect(summary.cashCommissionPaise).toBeGreaterThan(0);
+    expect(summary.cashCommissionTotalPaise).toBeGreaterThan(0);
+  });
+
+  const csvCellFor = (branchName: string) => {
+    const statement = {
+      id: "stmt_1",
+      branchName,
+      branchId: "b1",
+      monthKey: "2026-11",
+      version: 1,
+      generatedAtMs: month.endMs + 60_000,
+      notes: [],
+      paidStatus: "unpaid",
+      outstandingPaise: 0,
+      netPayablePaise: 0,
+      netAdjustmentPaise: 0,
+    } as any;
+    return settlementCsvRow(statement).split(",")[1];
+  };
+
+  it.each([
+    ["-1+cmd|calc", '"\'-1+cmd|calc"'],
+    ["-1.2.3", '"\'-1.2.3"'],
+    ["=", '"\'="'],
+    ["@SUM(A1)", '"\'@SUM(A1)"'],
+    ["+1+cmd", '"\'+1+cmd"'],
+    ["\t=cmd", '"\'\t=cmd"'],
+    ["\r=cmd", '"\'\r=cmd"'],
+  ])("prefixes the injection payload %j", (value, expected) => {
+    expect(csvCellFor(value)).toBe(expected);
+  });
+
+  it.each(["-1", "-1.00", "12", "-5000", "-0.5"])(
+    "leaves the pure signed number %s unprefixed",
+    (value) => {
+      expect(csvCellFor(value)).toBe(`"${value}"`);
+    }
+  );
+});

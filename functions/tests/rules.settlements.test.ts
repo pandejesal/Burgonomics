@@ -39,6 +39,13 @@ describe("settlement rules pins", () => {
     expect(block).not.toMatch(/allow (create|update|delete)/);
   });
 
+  it("A1: branch_monthly_fees reads are owner-only, not branch_staff", () => {
+    const block = matchBlock("branch_monthly_fees/{docId}");
+    expect(block).toContain("allow read: if isBrandOwner() || ownsBranchAsOwner(resource.data.branchId);");
+    expect(block).not.toContain("ownsBranch(resource.data.branchId)");
+    expect(block).toContain("allow write: if false;");
+  });
+
   it("A1: ownsBranchAsOwner requires branch_owner, and the staff arm never sees owner statements", () => {
     const strict = fnBody("ownsBranchAsOwner");
     expect(strict).toContain("hasRole(['branch_owner'])");

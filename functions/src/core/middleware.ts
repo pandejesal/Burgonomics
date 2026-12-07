@@ -90,6 +90,35 @@ export async function optionalAuth(
   next();
 }
 
+/**
+ * Money/identity variant of `optionalAuth`: guests still pass through, but a
+ * PRESENT token is verified with `checkRevoked = true`. A revoked, forged or
+ * otherwise invalid token is a 401 — never silently downgraded to a guest,
+ * which would let it bind another customer's identity on checkout/quote routes.
+ */
+export async function optionalAuthWithRevocationCheck(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+    next();
+    return;
+  }
+  const token = authHeader.split("Bearer ")[1].trim();
+  if (!token) {
+    next();
+    return;
+  }
+  try {
+    req.user = await auth.verifyIdToken(token, true);
+    next();
+  } catch {
+    res.status(401).json({ error: "Unauthorized: Token verification failed or revoked" });
+  }
+}
+
 /** A parsed `admins/{uid}` registry row, or `null` when the read itself failed. */
 interface AdminRegistryRow {
   exists: boolean;

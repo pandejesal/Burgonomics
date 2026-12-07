@@ -139,6 +139,8 @@ describe("Readiness-6: server staff invite", () => {
       role: "branch_staff",
       invited: true,
     });
+    expect(res.passwordResetLink).toBeUndefined();
+    expect(mockAuth.generatePasswordResetLink).not.toHaveBeenCalled();
     expect(mockAuth.createUser).toHaveBeenCalledWith(
       expect.objectContaining({ email: "staffer@burgonomics.in" })
     );
@@ -151,17 +153,20 @@ describe("Readiness-6: server staff invite", () => {
     expect(savedDocs["admins/uid_new_1"].role).toBe("branch_staff");
   });
 
-  it("re-inviting an existing email updates claims instead of duplicating", async () => {
+  it("refuses to take over a verified existing account instead of duplicating it", async () => {
     mockAuth.getUserByEmail.mockResolvedValueOnce({
       uid: "uid_old_9",
       emailVerified: true,
       providerData: [{ providerId: "password" }],
     });
-    const res = await invite({ email: "veteran@burgonomics.in" });
-    expect(res.invited).toBe(false);
-    expect(res.uid).toBe("uid_old_9");
+    await expect(invite({ email: "veteran@burgonomics.in" })).rejects.toMatchObject({
+      statusCode: 409,
+      code: "STAFF_INVITE_ACCOUNT_NOT_TRANSFERABLE",
+    });
     expect(mockAuth.createUser).not.toHaveBeenCalled();
-    expect(mockAuth.setCustomUserClaims).toHaveBeenCalled();
+    expect(mockAuth.revokeRefreshTokens).not.toHaveBeenCalled();
+    expect(mockAuth.generatePasswordResetLink).not.toHaveBeenCalled();
+    expect(mockAuth.setCustomUserClaims).not.toHaveBeenCalled();
   });
 
   it("denies non-brand callers before touching Auth", async () => {
@@ -195,8 +200,8 @@ describe("Readiness-6: server staff invite", () => {
   it("F06: re-inviting an EXISTING suspended profile keeps active === false", async () => {
     mockAuth.getUserByEmail.mockResolvedValueOnce({
       uid: "uid_old_9",
-      emailVerified: true,
-      providerData: [{ providerId: "password" }],
+      emailVerified: false,
+      providerData: [],
     });
     savedDocs["users/uid_old_9"] = { role: "branch_staff", active: false };
 
@@ -311,22 +316,36 @@ describe("Readiness-6: server staff invite", () => {
       expect(mockAuth.setCustomUserClaims).not.toHaveBeenCalled();
     });
 
-    it("accepts a VERIFIED existing account, revoking sessions and minting a credential link", async () => {
-      mockAuth.getUserByEmail.mockResolvedValueOnce({
-        uid: "uid_verified",
-        emailVerified: true,
-        providerData: [{ providerId: "password" }],
-      });
+    it.each([
+      ["customer", "uid_verified_customer", "verified-customer@burgonomics.in", "customer"],
+      ["staff", "uid_verified_staff", "verified-staff@burgonomics.in", "branch_staff"],
+    ])(
+      "refuses a VERIFIED self-registered %s with no takeover side effects",
+      async (_kind, uid, email, role) => {
+        mockAuth.getUserByEmail.mockResolvedValueOnce({
+          uid,
+          emailVerified: true,
+          providerData: [{ providerId: "password" }],
+        });
+        // A verified staff account may already have a profile and registry row:
+        // the 409 must leave BOTH exactly as they were.
+        savedDocs[`users/${uid}`] = { role, active: true, name: "Untouched" };
+        savedDocs[`admins/${uid}`] = { role, active: true };
+        const beforeProfile = JSON.stringify(savedDocs[`users/${uid}`]);
+        const beforeRegistry = JSON.stringify(savedDocs[`admins/${uid}`]);
 
-      const res = await invite({ email: "verified@burgonomics.in" });
+        await expect(invite({ email })).rejects.toMatchObject({
+          statusCode: 409,
+          code: "STAFF_INVITE_ACCOUNT_NOT_TRANSFERABLE",
+        });
 
-      expect(res.invited).toBe(false);
-      expect(res.uid).toBe("uid_verified");
-      expect(mockAuth.revokeRefreshTokens).toHaveBeenCalledWith("uid_verified");
-      expect(mockAuth.generatePasswordResetLink).toHaveBeenCalledWith("verified@burgonomics.in");
-      expect(res.passwordResetLink).toBe("https://reset.example/verified@burgonomics.in");
-      expect(mockAuth.setCustomUserClaims).toHaveBeenCalled();
-    });
+        expect(mockAuth.revokeRefreshTokens).not.toHaveBeenCalled();
+        expect(mockAuth.generatePasswordResetLink).not.toHaveBeenCalled();
+        expect(mockAuth.setCustomUserClaims).not.toHaveBeenCalled();
+        expect(JSON.stringify(savedDocs[`users/${uid}`])).toBe(beforeProfile);
+        expect(JSON.stringify(savedDocs[`admins/${uid}`])).toBe(beforeRegistry);
+      }
+    );
 
     it("accepts an unverified BRAND-ISSUED account (created by Admin SDK, never signed in)", async () => {
       mockAuth.getUserByEmail.mockResolvedValueOnce({

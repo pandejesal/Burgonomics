@@ -2444,16 +2444,16 @@ export async function verifyPayment(
   // before the terminal-cancel branch and before `guardCaptureFulfillment`, so
   // a capture that was auto-refunded (86'd item / closed branch / cancelled
   // order) still burned the customer's single-use coupon, and a 409 from the
-  // commit aborted the refund path before the money could move. `pending`,
-  // `refunded`, `already_compensated` and `refund_failed` all return above;
-  // `refund_exhausted` falls through but must NOT commit either, so the gate is
-  // the positive list of fulfilment outcomes rather than "not returned yet".
-  if (
-    (intent?.couponSlot || orderData?.couponIntentId) &&
-    (fulfillment.outcome === "fulfillable" || fulfillment.outcome === "already_confirmed")
-  ) {
-    await commitCouponRedemption(orderId, razorpayOrderId);
-  }
+  // Coupon faults can no longer abort a captured payment: the commit now runs
+  // AFTER confirmation. `pending`, `refunded`, `already_compensated` and
+  // `refund_failed` all return above; `refund_exhausted` falls through but must
+  // NOT commit either, hence the positive-outcome gate rather than "not
+  // returned yet".
+  // Commit is deliberately deferred until AFTER `finishVerifiedPayment` below.
+  // A coupon conflict here used to abort a capture whose money was already
+  // held, leaving the order unconfirmed. `pending`, `refunded`,
+  // `already_compensated` and `refund_failed` returned above; a refund-exhausted
+  // capture must not commit either, hence the positive-outcome gate.
 
   // No Grill-Coins step exists here any more: redemption is refused at intent
   // creation (D31-D33), so a payable intent can never carry a coin discount and
@@ -2469,6 +2469,40 @@ export async function verifyPayment(
     capturedAmountPaise,
     gatewayCreatedAtMs,
   });
+
+  // COUPON COMMIT — only AFTER the money is confirmed. The webhook channel
+  // confirms first and records coupon faults non-fatally; verify now matches it.
+  // A binding contradiction writes `coupon_conflicts` inside the authority and
+  // any other fault gets a high-severity snapshot. Neither can un-confirm this
+  // captured payment or turn the customer's successful verify into an error.
+  if (
+    finished.success &&
+    !finished.conflict &&
+    (intent?.couponSlot || orderData?.couponIntentId) &&
+    (fulfillment.outcome === "fulfillable" || fulfillment.outcome === "already_confirmed")
+  ) {
+    try {
+      const outcome = await commitCouponForFulfilledCapture(orderId, razorpayOrderId);
+      if (outcome === "flagged") {
+        await captureErrorSnapshot({
+          source: "payments",
+          severity: "high",
+          message: `Coupon commit was flagged for confirmed order ${orderId} (payment ${razorpayPaymentId || "unknown"}) — recorded in coupon_conflicts`,
+          orderId,
+          razorpayPaymentId: razorpayPaymentId || undefined,
+        }).catch(() => undefined);
+      }
+    } catch (err: any) {
+      await captureErrorSnapshot({
+        source: "payments",
+        severity: "high",
+        message: `Coupon commit failed for confirmed order ${orderId} (payment ${razorpayPaymentId || "unknown"}) after the confirmation — delivery continues; usage may be unsettled`,
+        orderId,
+        razorpayPaymentId: razorpayPaymentId || undefined,
+        errorStack: err?.stack,
+      }).catch(() => undefined);
+    }
+  }
 
   if (finished.conflict) {
     await parkSecondCaptureMismatch({

@@ -34,7 +34,9 @@ export function calculateHaversineDistanceKm(
       Math.sin(dLon / 2);
   const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
   const rawDist = R * c;
-  return Math.max(1.0, Math.round(rawDist * 10) / 10);
+  // Clamp at ZERO: identical coordinates are 0 km. Any minimum BILLABLE
+  // distance belongs to the fare function, not to measured geography.
+  return Math.max(0, Math.round(rawDist * 10) / 10);
 }
 
 /**

@@ -32,6 +32,24 @@ export async function adjustCustomerCoins(
   if (!caller) {
     throw new Error("Unauthorized: staff authentication required");
   }
+  // Self-adjustment is never a legitimate compensation: the target owns the
+  // very balance being changed. Brand admins are included — authority to
+  // adjust others is not authority to mint points for oneself.
+  if (caller.uid && caller.uid === input.customerId) {
+    throw Object.assign(new Error("Forbidden: cannot adjust your own coin balance"), {
+      statusCode: 403,
+      code: "COINS_SELF_ADJUSTMENT_DENIED",
+    });
+  }
+  // Only brand owners/developers may ADD value. A branch operator's job is to
+  // correct a mistaken credit (negative), not to mint loyalty from a customer
+  // doc whose home branch the customer can still edit.
+  if (input.delta > 0 && !isBrandAdminClaim(caller)) {
+    throw Object.assign(new Error("Forbidden: only brand admins can add coins"), {
+      statusCode: 403,
+      code: "COINS_POSITIVE_DELTA_BRAND_ONLY",
+    });
+  }
 
   // Atomic balance+ledger transaction: the old split-write (get → set →
   // add as three separate awaits) lost credits under concurrency (two
@@ -51,6 +69,10 @@ export async function adjustCustomerCoins(
     // Branch scope via the customer's home outlet (transaction-safe: no
     // extra reads — the outlet id is on the doc we already hold).
     // Unknown-outlet customers are brand-admin-only (fail closed).
+    // RESIDUAL: `favoriteBranchId` is still customer-writable in
+    // firestore.rules, so this is a scope check for NEGATIVE corrections only;
+    // value-minting positive deltas are brand-only (guard above). Server-owning
+    // the field needs a rules change plus a client-writer audit.
     if (!isBrandAdminClaim(caller)) {
       const branchIds = Array.isArray(caller?.branchIds) ? caller.branchIds : [];
       const home = customer.favoriteBranchId;
