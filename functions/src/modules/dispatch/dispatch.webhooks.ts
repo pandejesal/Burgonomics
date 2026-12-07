@@ -1865,7 +1865,12 @@ export async function handleDispatchWebhook(
     // Timestamp-less Borzo events keep the arrival-order behaviour they had.
     if (eventTs !== null) {
       const stored = Number(freshOrder.lastProviderEventAtMs);
-      if (Number.isFinite(stored) && eventTs <= stored) return { kind: "stale_event" };
+      // Providers commonly stamp events in the same second: equality is NOT
+      // out-of-order. Exact redeliveries are already deduped by event id/body
+      // hash, so a distinct event at the same instant may legitimately advance
+      // the booking (ALLOTTED -> DELIVERED). Only a strictly older event is
+      // stale; terminal/containment are re-checked BEFORE this clock guard.
+      if (Number.isFinite(stored) && eventTs < stored) return { kind: "stale_event" };
     }
 
     const eventPatch = computeWebhookEventPatch(

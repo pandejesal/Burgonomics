@@ -1425,8 +1425,11 @@ export async function handlePorterWebhook(
   // `eventTs` was computed by the freshness gate above.
   if (eventTs !== null) {
     const storedTs = Number(currentOrder.lastProviderEventAtMs);
-    if (Number.isFinite(storedTs) && eventTs <= storedTs) {
-      console.warn(`[Porter Webhook] Out-of-order ${rawEvent} ignored (event ${eventTs} <= ${storedTs})`);
+    // Equal timestamps are legitimate (providers stamp whole seconds); exact
+    // redeliveries are deduped by event id/body hash, and terminal/wind-down
+    // states are already fenced above. Only a strictly older event is stale.
+    if (Number.isFinite(storedTs) && eventTs < storedTs) {
+      console.warn(`[Porter Webhook] Out-of-order ${rawEvent} ignored (event ${eventTs} < stored ${storedTs})`);
       try {
         await db.collection("unmatched_porter_events").doc(parkId).set(
           {

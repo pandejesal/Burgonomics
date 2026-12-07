@@ -165,6 +165,30 @@ describe("Porter cancel ordering and cause classification", () => {
     expect(doc.status).toMatchObject({ code: "RIDER_CANCELLED" });
   });
 
+  it("allows an advancing DELIVERED at the same timestamp as IN_TRANSIT", async () => {
+    seed("ord_porter_equal");
+    const ts = Date.now() - 2000;
+    const transit = JSON.stringify({
+      event: "IN_TRANSIT",
+      request_id: "REQ-ord_porter_equal",
+      order_id: "PRT-ORD-1",
+      timestamp: ts,
+    });
+    await handlePorterWebhook(transit, sig(transit), JSON.parse(transit));
+
+    const deliver = JSON.stringify({
+      event: "DELIVERED",
+      request_id: "REQ-ord_porter_equal",
+      order_id: "PRT-ORD-1",
+      timestamp: ts,
+    });
+    await handlePorterWebhook(deliver, sig(deliver), JSON.parse(deliver));
+
+    const doc = h.savedDocs["orders/ord_porter_equal"];
+    expect(doc.deliveryStatus).toBe("delivered");
+    expect(doc.status).toMatchObject({ code: "DELIVERED", terminal: true });
+  });
+
   it("an older Porter timestamp cannot overwrite a newer applied event", async () => {
     seed("ord_clock");
     const newer = Date.now() - 1000;

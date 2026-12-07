@@ -10,6 +10,7 @@ const h = vi.hoisted(() => {
   const savedDocs: Record<string, any> = {};
   let onFirstOrderRead: ((path: string) => void) | null = null;
   let orderReads = 0;
+  let orderSets = 0;
 
   const snapOf = (path: string, data: any, id: string): any => {
     const get = vi.fn(async () => {
@@ -25,6 +26,7 @@ const h = vi.hoisted(() => {
       return snapOf(path, savedDocs[path], id);
     });
     const set = vi.fn(async (next: any, opts?: any) => {
+      if (path.startsWith("orders/")) orderSets++;
       savedDocs[path] = opts?.merge ? { ...(savedDocs[path] || {}), ...next } : next;
     });
     return {
@@ -49,7 +51,16 @@ const h = vi.hoisted(() => {
       })
     ),
   };
-  return { savedDocs, db, setFirstReadHook: (fn: any) => (onFirstOrderRead = fn), resetReads: () => (orderReads = 0) };
+  return {
+    savedDocs,
+    db,
+    setFirstReadHook: (fn: any) => (onFirstOrderRead = fn),
+    resetReads: () => {
+      orderReads = 0;
+      orderSets = 0;
+    },
+    orderSets: () => orderSets,
+  };
 });
 
 vi.mock("firebase-admin", () => {
@@ -161,5 +172,42 @@ describe("dispatch provider callback serialization", () => {
       .filter((key) => key.startsWith("unmatched_dispatch_events/"))
       .map((key) => h.savedDocs[key]);
     expect(parked.some((row) => row.reason === "stale_provider_event")).toBe(true);
+  });
+
+  it("allows a legitimately advancing DELIVERED at the SAME timestamp as ALLOTTED", async () => {
+    seed("ord_equal", "BZ-EQUAL-1");
+    const ts = Date.now() - 2000;
+    const allot = { event: "COURIER_ASSIGNED", order_id: "BZ-EQUAL-1", timestamp: ts };
+    const allotRaw = JSON.stringify(allot);
+    await handleDispatchWebhook("borzo", allotRaw, sig(allotRaw), allot);
+    expect(h.savedDocs["orders/ord_equal"].deliveryStatus).toBe("dispatched");
+
+    const deliver = { event: "DELIVERED", order_id: "BZ-EQUAL-1", timestamp: ts };
+    const deliverRaw = JSON.stringify(deliver);
+    await handleDispatchWebhook("borzo", deliverRaw, sig(deliverRaw), deliver);
+
+    const doc = h.savedDocs["orders/ord_equal"];
+    expect(doc.deliveryStatus).toBe("delivered");
+    expect(doc.status).toMatchObject({ code: "DELIVERED", terminal: true });
+    expect(doc.lastProviderEventAtMs).toBe(ts);
+    const parked = Object.keys(h.savedDocs)
+      .filter((key) => key.startsWith("unmatched_dispatch_events/"))
+      .map((key) => h.savedDocs[key]);
+    expect(parked.some((row) => row.reason === "stale_provider_event")).toBe(false);
+  });
+
+  it("an exact duplicate event is deduped by id/body hash, not by the clock", async () => {
+    seed("ord_dup", "BZ-DUP-1");
+    const payload = { event: "DELIVERED", order_id: "BZ-DUP-1", timestamp: Date.now() - 1000 };
+    const raw = JSON.stringify(payload);
+    await handleDispatchWebhook("borzo", raw, sig(raw), payload);
+    const writesAfterFirst = h.orderSets();
+
+    await handleDispatchWebhook("borzo", raw, sig(raw), payload);
+
+    expect(h.orderSets()).toBe(writesAfterFirst);
+    expect(h.savedDocs["orders/ord_dup"].deliveryStatus).toBe("delivered");
+    const dedupKey = Object.keys(h.savedDocs).find((key) => key.startsWith("dispatch_webhook_events/"));
+    expect(h.savedDocs[dedupKey!]).toMatchObject({ status: "processed" });
   });
 });
