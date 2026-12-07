@@ -46,6 +46,30 @@ credentials — no secret values belong here.
   and legacy private fields from `admin_stores` (data migration); pin chat
   `senderName` from the caller profile (deferred).
 
+### Post-fix operational gates (2026-12-07, appended)
+
+1. **Deploy gate — first admin.** Do not deploy functions or rules until a real
+   `admins/{uid}` row exists with a `role`, `users/{uid}.active: true`, and
+   matching claims. Two acceptable sequences: (a) seed via Admin SDK/console
+   before deploy; (b) deploy with `ALLOW_LEGACY_CLAIM_ADMIN=true`, call
+   `POST /auth/assignRole` for the first brand owner, then redeploy with that
+   flag unset. Verify a brand owner and a branch owner can each call a real
+   staff route after seeding. Production has 0 `admins` rows — hard blocker.
+2. **Shadowfax before enabling.** `SHADOWFAX_CONTRACT_VERIFIED` remains `false`
+   until one live payload per status is captured and the timestamp field used by
+   `eventTimestampMs` is confirmed. A mapped state change with no recognized
+   timestamp is parked for review, not applied. Do not set the flag without
+   that evidence (credentials alone never enable it).
+3. **Emulator schedules.** A fresh clone has no `functions/.env`, so the new
+   scheduler guard fails closed. Set `BURGONOMICS_ENV=dev` for local emulator
+   runs; from the repo root, PowerShell one-liner:
+   `$env:BURGONOMICS_ENV="dev"; firebase emulators:start --only functions,firestore`
+   (bash: `BURGONOMICS_ENV=dev firebase emulators:start --only functions,firestore`).
+4. **Known residual (KDS).** Low residual: on an outlet/operator scope switch,
+   an order arriving before the first hydrated snapshot may be primed as
+   already seen and miss the arrival cue (the alarm count still arms). Logged
+   as a residual only; no code change claimed.
+
 ## Verified state — 2026-12-04
 
 Update to the earlier 2026-12-03 sections below, which are kept unchanged.
