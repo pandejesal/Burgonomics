@@ -628,6 +628,27 @@ describe("chats messages support_team arms", () => {
       expect(await clientCreateMessage(PROFILE_DM, okId, valid, TOKENS.reservedCustomer)).toBe(200);
     });
 
+    it("rejects tab and newline separators in reserved labels", async () => {
+      expect(
+        await clientPatch(`users/${RESERVED_CUSTOMER}`, { name: str("Burgonomics\tSupport") }, TOKENS.reservedCustomer)
+      ).toBe(403);
+      expect(
+        await clientPatch(`users/${RESERVED_CUSTOMER}`, { name: str("Burgonomics\nSupport") }, TOKENS.reservedCustomer)
+      ).toBe(403);
+      expect(
+        await clientPatch(`users/${RESERVED_CUSTOMER}`, { fullName: str("Staff\tMember") }, TOKENS.reservedCustomer)
+      ).toBe(403);
+      // The profile still holds the normal name from the preceding case.
+      const { documentId, ...forged } = messageIn(
+        PROFILE_DM, RESERVED_CUSTOMER, "customer", "Burgonomics\tSupport", "msg_tab_variant_reserved"
+      );
+      expect(await clientCreateMessage(PROFILE_DM, documentId, forged, TOKENS.reservedCustomer)).toBe(403);
+      const { documentId: okId, ...valid } = messageIn(
+        PROFILE_DM, RESERVED_CUSTOMER, "customer", "Asha Rao", "msg_normal_after_tab_variant"
+      );
+      expect(await clientCreateMessage(PROFILE_DM, okId, valid, TOKENS.reservedCustomer)).toBe(200);
+    });
+
     it.each([
       ["Burgonomics Support", "BURGONOMICS   SUPPORT"],
       ["Support", "  support  "],
