@@ -579,14 +579,20 @@ service cloud.firestore {
 
     // Chat fallback labels are RESERVED. users/{uid} is self-writable for
     // display fields, so a customer could otherwise store "Burgonomics Support"
-    // as their own profile name and satisfy chatSenderNameIsOwn(). Comparison
-    // is trimmed + case-insensitive so whitespace/case variants cannot slip
-    // through. Brand/server Admin SDK writes bypass rules and are unaffected.
+    // as their own profile name and satisfy chatSenderNameIsOwn(). RE2 matches
+    // are whole-string, so '+' absorbs double/multiple inner spaces and '*'
+    // absorbs leading/trailing ones; lower() removes case variants. RESIDUAL:
+    // rules cannot normalise NBSP/zero-width characters, so a profile using
+    // those invisible separators is not caught here. Brand/server Admin SDK
+    // writes bypass rules and are unaffected.
     function profileNameIsReserved(claimed) {
-      return claimed is string
-        && claimed.trim().lower() in [
-          'burgonomics support', 'support', 'administrator', 'staff member', 'customer'
-        ];
+      return claimed is string && (
+        claimed.trim().lower().matches('^ *burgonomics +support *$') ||
+        claimed.trim().lower().matches('^ *support *$') ||
+        claimed.trim().lower().matches('^ *administrator *$') ||
+        claimed.trim().lower().matches('^ *staff +member *$') ||
+        claimed.trim().lower().matches('^ *customer *$')
+      );
     }
 
     function profileNamesAreNotReserved(data) {

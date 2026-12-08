@@ -608,12 +608,34 @@ describe("chats messages support_team arms", () => {
       expect(await clientCreateMessage(PROFILE_DM, goodId, goodRow, TOKENS.reservedCustomer)).toBe(200);
     });
 
+    it("rejects inner-whitespace variants; a normal name still allows chat", async () => {
+      expect(
+        await clientPatch(
+          `users/${RESERVED_CUSTOMER}`, { name: str("Burgonomics  Support") }, TOKENS.reservedCustomer
+        )
+      ).toBe(403);
+      expect(
+        await clientPatch(`users/${RESERVED_CUSTOMER}`, { name: str("  Support  ") }, TOKENS.reservedCustomer)
+      ).toBe(403);
+      expect(await clientPatch(`users/${RESERVED_CUSTOMER}`, { name: str("Asha Rao") }, TOKENS.reservedCustomer)).toBe(200);
+      const { documentId, ...forged } = messageIn(
+        PROFILE_DM, RESERVED_CUSTOMER, "customer", "Burgonomics  Support", "msg_double_space_reserved"
+      );
+      expect(await clientCreateMessage(PROFILE_DM, documentId, forged, TOKENS.reservedCustomer)).toBe(403);
+      const { documentId: okId, ...valid } = messageIn(
+        PROFILE_DM, RESERVED_CUSTOMER, "customer", "Asha Rao", "msg_normal_after_rename"
+      );
+      expect(await clientCreateMessage(PROFILE_DM, okId, valid, TOKENS.reservedCustomer)).toBe(200);
+    });
+
     it.each([
+      ["Burgonomics Support", "BURGONOMICS   SUPPORT"],
       ["Support", "  support  "],
       ["Administrator", "administrator"],
       ["Staff Member", "STAFF MEMBER"],
+      ["Staff Member (multi-space)", "STAFF   MEMBER"],
       ["Customer", " Customer "],
-    ])("reserves the %s fallback label (trimmed, case-insensitive)", (_label, claimed) => {
+    ])("reserves the %s fallback label (whitespace/case variants)", (_label, claimed) => {
       return clientPatch(`users/${RESERVED_CUSTOMER}`, { fullName: str(claimed) }, TOKENS.reservedCustomer)
         .then((status) => expect(status).toBe(403));
     });
