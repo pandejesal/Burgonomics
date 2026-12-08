@@ -1,4 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
 
 /**
  * SEC-11 migration (A3 finding 1): the one-off, staging-only move of the
@@ -305,5 +307,18 @@ describe("ROLLBACK mode", () => {
     await fireBranchWriteTrigger("b_linked");
     expect(savedDocs["branch_secrets/b_linked"].petpoojaStoreId).toBe("PP_SURAT_01");
     expect(savedDocs["branches/b_linked"].petpoojaStoreId).toBeUndefined();
+  });
+});
+
+describe("npm entry point", () => {
+  it("wires backfill:branch-secrets to the existing migration source", () => {
+    const pkg = JSON.parse(readFileSync(resolve(__dirname, "../package.json"), "utf8"));
+    const script = String(pkg.scripts?.["backfill:branch-secrets"] || "");
+    expect(script).toContain("tsc -p ../scripts/backfill/tsconfig.json");
+    expect(script).toContain("set \"NODE_PATH=node_modules\"");
+    expect(script).toContain("node ../scripts/backfill/dist/branchSecretsMigration.js");
+    expect(
+      existsSync(resolve(__dirname, "../../scripts/backfill/branchSecretsMigration.ts"))
+    ).toBe(true);
   });
 });

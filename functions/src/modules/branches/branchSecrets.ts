@@ -60,6 +60,52 @@ const EMPTY: BranchSecrets = {
   source: "none",
 };
 
+/**
+ * A legacy hit is a live disclosure: `branches` stays readable to every
+ * `isStaff()` role, so every KOT/menu/stock read would otherwise stay silent
+ * about the keys an untouched document still carries. Markers are throttled in
+ * process (one per marker and branch per 10 minutes) because those paths run on
+ * every order. No marker ever includes a credential value or a raw error
+ * message — error text can quote the document that caused it.
+ */
+const ALERT_WINDOW_MS = 10 * 60 * 1000;
+const LAST_ALERT_AT = new Map<string, number>();
+
+function shouldAlert(key: string): boolean {
+  const now = Date.now();
+  const last = LAST_ALERT_AT.get(key);
+  if (last !== undefined && now - last < ALERT_WINDOW_MS) return false;
+  LAST_ALERT_AT.set(key, now);
+  return true;
+}
+
+/** `BRANCH_SECRETS_STRICT=true|1` suppresses the legacy read entirely. */
+export function isBranchSecretsStrict(): boolean {
+  const raw = String(process.env.BRANCH_SECRETS_STRICT || "").trim().toLowerCase();
+  return raw === "true" || raw === "1";
+}
+
+/** Only the Firestore error CODE is safe to log; messages can echo the doc. */
+function errorCode(err: unknown): string {
+  const code = (err as { code?: unknown } | null)?.code;
+  return typeof code === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(code) ? code : "UNKNOWN";
+}
+
+function alertLegacy(branchId: string, blocked: boolean): void {
+  if (!shouldAlert(`${blocked ? "blocked" : "source"}:${branchId}`)) return;
+  const tag = blocked ? "LEGACY_SOURCE_BLOCKED" : "LEGACY_SOURCE";
+  const remediation = blocked
+    ? "legacy read suppressed by BRANCH_SECRETS_STRICT; backfill branch_secrets and remove the keys from branches"
+    : "credentials on a staff-readable branches document; run npm run backfill:branch-secrets on staging, confirm zero planned, then set BRANCH_SECRETS_STRICT=true in production";
+  // JSON.stringify keeps a doctored branchId from injecting extra log lines.
+  console.error(`[BranchSecrets] ${tag} branchId=${JSON.stringify(branchId)} — ${remediation}`);
+}
+
+function alertReadFailed(marker: string, key: string, payload: Record<string, unknown>): void {
+  if (!shouldAlert(`${marker}:${key}`)) return;
+  console.error(`[BranchSecrets] ${marker} ${JSON.stringify(payload)}`);
+}
+
 function normalise(data: any): BranchSecrets {
   if (!data || typeof data !== "object") return { ...EMPTY };
   const storeId =
@@ -83,12 +129,14 @@ function hasAnySecret(data: any): boolean {
  *
  * Order: `branch_secrets/{branchId}` first (the canonical home), then the
  * legacy copy still on `branches/{branchId}` for documents the migration has
- * not reached yet. A read failure on the canonical doc falls through to the
- * legacy copy; a failure on both returns `source: "none"` and callers refuse
- * (they already do for an unlinked outlet).
+ * not reached yet. A legacy hit is ALWAYS reported (throttled, never with
+ * values) — that read is the only signal an untouched document is still
+ * exposed. `BRANCH_SECRETS_STRICT=true|1` suppresses the legacy read entirely:
+ * a missing, empty or failed canonical read stays `source: "none"`.
  */
 export async function loadBranchSecrets(branchId: string): Promise<BranchSecrets> {
   if (!branchId || typeof branchId !== "string") return { ...EMPTY };
+  const strict = isBranchSecretsStrict();
 
   try {
     const snap = await db.collection(BRANCH_SECRETS).doc(branchId).get();
@@ -96,23 +144,27 @@ export async function loadBranchSecrets(branchId: string): Promise<BranchSecrets
       const parsed = normalise(snap.data());
       if (parsed.petpoojaStoreId) return { ...parsed, source: "branch_secrets" };
       // Present but empty: still the canonical doc; fall through to legacy so a
-      // half-written mirror cannot unlink a live outlet.
+      // half-written mirror cannot unlink a live outlet (strict mode excepted).
     }
-  } catch (err: any) {
-    console.warn(
-      `[BranchSecrets] canonical read failed for ${branchId}:`,
-      err?.message || err
-    );
+  } catch (err: unknown) {
+    alertReadFailed("canonical-read-failed", branchId, { branchId, code: errorCode(err) });
+  }
+
+  if (strict) {
+    // Canonical only: no legacy read, and an empty canonical doc is NOT a hit.
+    alertLegacy(branchId, true);
+    return { ...EMPTY };
   }
 
   try {
     const snap = await db.collection("branches").doc(branchId).get();
     const data = snap?.exists ? snap.data() : null;
     if (!hasAnySecret(data)) return { ...EMPTY };
+    alertLegacy(branchId, false);
     const parsed = normalise(data);
     return parsed.petpoojaStoreId ? { ...parsed, source: "branches_legacy" } : { ...EMPTY };
-  } catch (err: any) {
-    console.warn(`[BranchSecrets] legacy read failed for ${branchId}:`, err?.message || err);
+  } catch (err: unknown) {
+    alertReadFailed("legacy-read-failed", branchId, { branchId, code: errorCode(err) });
     return { ...EMPTY };
   }
 }
@@ -125,25 +177,34 @@ export async function loadPetpoojaStoreId(branchId: string): Promise<string> {
 /**
  * Reverse lookup: Petpooja identifies outlets by restID, we key everything by
  * branchId. Canonical source is `branch_secrets.petpoojaStoreId`; the legacy
- * `branches.petpoojaStoreId` field is still searched while the migration is
- * unapplied. Both are indexed single-field equality queries (limit 1).
+ * `branches.petpoojaStoreId` field is still searched (and alerted on) while the
+ * migration is unapplied. Strict mode queries `branch_secrets` only — the
+ * restID itself is a credential and is never written to a log.
  */
 export async function findBranchIdByPetpoojaStoreId(restId: string): Promise<string | null> {
   const wanted = typeof restId === "string" ? restId.trim() : "";
   if (!wanted) return null;
 
-  for (const collection of [BRANCH_SECRETS, "branches"] as const) {
+  const collections: readonly string[] = isBranchSecretsStrict()
+    ? [BRANCH_SECRETS]
+    : [BRANCH_SECRETS, "branches"];
+  for (const collection of collections) {
     try {
       const col = db.collection(collection) as any;
       if (typeof col?.where !== "function") continue;
       const snap = await col.where("petpoojaStoreId", "==", wanted).limit(1).get();
       const docs = snap?.docs || [];
-      if (docs.length > 0 && docs[0]?.id) return String(docs[0].id);
-    } catch (err: any) {
-      console.warn(
-        `[BranchSecrets] reverse lookup failed in ${collection} for rest ${wanted}:`,
-        err?.message || err
-      );
+      if (docs.length > 0 && docs[0]?.id) {
+        const matchedBranchId = String(docs[0].id);
+        if (collection === BRANCH_SECRETS) return matchedBranchId;
+        // A match on a staff-readable document: report the branchId (never the
+        // restID or any credential value) and throttle per branch.
+        alertLegacy(matchedBranchId, false);
+        return matchedBranchId;
+      }
+    } catch (err: unknown) {
+      // No restID here: it is the outlet credential this module protects.
+      alertReadFailed("reverse-lookup-failed", collection, { collection, code: errorCode(err) });
     }
   }
   return null;
