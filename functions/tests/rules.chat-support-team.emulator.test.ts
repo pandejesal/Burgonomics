@@ -54,6 +54,9 @@ const CUSTOMER = "uid_chat_customer";
 const OTHER_CUSTOMER = "uid_chat_other_customer";
 const NO_NAME_CUSTOMER = "uid_chat_customer_no_name";
 const NO_NAME_SUPPORT = "uid_chat_support_no_name";
+const RESERVED_CUSTOMER = "uid_chat_customer_reserved";
+const NEW_PROFILE_CUSTOMER = "uid_chat_customer_new_profile";
+const RESERVED_CREATE_CUSTOMER = "uid_chat_customer_reserved_create";
 
 /** Stored profile names the rules bind senderName/lastMessageSender to. */
 const nameFor: Record<string, string> = {
@@ -70,6 +73,7 @@ const SUPPORT_ROOM = "support_room_alpha";
 const DM_ROOM = "dm_owner_customer";
 const NO_NAME_DM = "dm_owner_customer_no_name";
 const NO_NAME_SUPPORT_ROOM = "support_room_no_name";
+const PROFILE_DM = "dm_profile_reservation";
 
 const b64 = (o: unknown) => Buffer.from(JSON.stringify(o)).toString("base64url");
 const tokenFor = (uid: string) =>
@@ -91,6 +95,9 @@ const TOKENS = {
   otherCustomer: tokenFor(OTHER_CUSTOMER),
   noNameCustomer: tokenFor(NO_NAME_CUSTOMER),
   noNameSupport: tokenFor(NO_NAME_SUPPORT),
+  reservedCustomer: tokenFor(RESERVED_CUSTOMER),
+  newProfileCustomer: tokenFor(NEW_PROFILE_CUSTOMER),
+  reservedCreateCustomer: tokenFor(RESERVED_CREATE_CUSTOMER),
 };
 
 const str = (v: string) => ({ stringValue: v });
@@ -136,6 +143,17 @@ const noNameDmRoom = () => ({
   lastMessageAt: ts(NOW),
 });
 
+/** A DM used by the self-service profile-reservation cases. */
+const profileDmRoom = () => ({
+  participantIds: arr([str(BRANCH_OWNER), str(RESERVED_CUSTOMER), str(NEW_PROFILE_CUSTOMER)]),
+  participantNames: { mapValue: { fields: { [BRANCH_OWNER]: str("Outlet Owner") } } },
+  createdAt: ts(NOW),
+  updatedAt: ts(NOW),
+  lastMessageText: str("Profile reservation check"),
+  lastMessageSender: str("Customer"),
+  lastMessageAt: ts(NOW),
+});
+
 const supportMessage = (overrides: Record<string, any> = {}) => ({
   chatId: str(SUPPORT_ROOM),
   senderId: str(SUPPORT),
@@ -145,6 +163,18 @@ const supportMessage = (overrides: Record<string, any> = {}) => ({
   createdAt: ts(NOW + 60_000),
   readBy: arr([str(SUPPORT)]),
   ...overrides,
+});
+
+/** A full own-author message shape for the identity-pin assertions. */
+const messageIn = (roomId: string, uid: string, role: string, senderName: string, docId: string) => ({
+  chatId: str(roomId),
+  senderId: str(uid),
+  senderName: str(senderName),
+  senderRole: str(role),
+  text: str("Identity check"),
+  createdAt: ts(NOW + 200_000),
+  readBy: arr([str(uid)]),
+  documentId: docId,
 });
 
 async function seed(path: string, fields: Record<string, any>): Promise<void> {
@@ -199,6 +229,15 @@ async function clientCreateMessage(
   return res.status;
 }
 
+async function clientCreateDoc(collection: string, documentId: string, fields: Record<string, any>, token: string): Promise<number> {
+  const res = await fetch(`${ROOT}/${collection}?documentId=${documentId}`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ fields }),
+  });
+  return res.status;
+}
+
 /**
  * The triage history list: a LIST on the room's own messages subcollection —
  * exactly what the Partner UI subscribes to. A 200 alone is not evidence:
@@ -233,6 +272,7 @@ beforeAll(async () => {
     seed(`chats/${DM_ROOM}`, dmRoom()),
     seed(`chats/${NO_NAME_DM}`, noNameDmRoom()),
     seed(`chats/${NO_NAME_SUPPORT_ROOM}`, supportRoom()),
+    seed(`chats/${PROFILE_DM}`, profileDmRoom()),
     supportProfile(SUPPORT, true),
     // Suspended support: the role is right, the account is not.
     supportProfile(SUSPENDED_SUPPORT, false),
@@ -261,6 +301,8 @@ beforeAll(async () => {
     seed(`users/${CUSTOMER}`, { active: bool(true), name: str(nameFor[CUSTOMER]) }),
     seed(`users/${OTHER_CUSTOMER}`, { active: bool(true), name: str(nameFor[OTHER_CUSTOMER]) }),
     seed(`users/${NO_NAME_CUSTOMER}`, { active: bool(true) }),
+    seed(`users/${RESERVED_CUSTOMER}`, { active: bool(true) }),
+    // NEW_PROFILE_CUSTOMER is deliberately absent: the create arm is tested too.
   ]);
 }, 30_000);
 
@@ -469,17 +511,6 @@ describe("chats messages support_team arms", () => {
   });
 
   describe("caller name identity pin", () => {
-    const messageIn = (roomId: string, uid: string, role: string, senderName: string, docId: string) => ({
-      chatId: str(roomId),
-      senderId: str(uid),
-      senderName: str(senderName),
-      senderRole: str(role),
-      text: str("Identity check"),
-      createdAt: ts(NOW + 200_000),
-      readBy: arr([str(uid)]),
-      documentId: docId,
-    });
-
     it("denies a customer who claims 'Burgonomics Support' in their own DM", async () => {
       expect(
         await clientCreateMessage(
@@ -556,6 +587,44 @@ describe("chats messages support_team arms", () => {
       expect(
         await clientCreateMessage(NO_NAME_SUPPORT_ROOM, wrongId, wrongRow, TOKENS.noNameSupport)
       ).toBe(403);
+    });
+  });
+
+  describe("reserved display names on users/{uid}", () => {
+    it("denies a customer self-assigning 'Burgonomics Support', allows a normal name", async () => {
+      expect(
+        await clientPatch(`users/${RESERVED_CUSTOMER}`, { name: str("Burgonomics Support") }, TOKENS.reservedCustomer)
+      ).toBe(403);
+      expect(await clientPatch(`users/${RESERVED_CUSTOMER}`, { name: str("Asha Rao") }, TOKENS.reservedCustomer)).toBe(200);
+      expect(await clientGet(`users/${RESERVED_CUSTOMER}`, TOKENS.reservedCustomer)).toBe(200);
+      // The old label cannot masquerade as a stored name once the profile is set.
+      const { documentId, ...row } = messageIn(
+        PROFILE_DM, RESERVED_CUSTOMER, "customer", "Burgonomics Support", "msg_reserved_after_profile"
+      );
+      expect(await clientCreateMessage(PROFILE_DM, documentId, row, TOKENS.reservedCustomer)).toBe(403);
+      const { documentId: goodId, ...goodRow } = messageIn(
+        PROFILE_DM, RESERVED_CUSTOMER, "customer", "Asha Rao", "msg_stored_profile_name"
+      );
+      expect(await clientCreateMessage(PROFILE_DM, goodId, goodRow, TOKENS.reservedCustomer)).toBe(200);
+    });
+
+    it.each([
+      ["Support", "  support  "],
+      ["Administrator", "administrator"],
+      ["Staff Member", "STAFF MEMBER"],
+      ["Customer", " Customer "],
+    ])("reserves the %s fallback label (trimmed, case-insensitive)", (_label, claimed) => {
+      return clientPatch(`users/${RESERVED_CUSTOMER}`, { fullName: str(claimed) }, TOKENS.reservedCustomer)
+        .then((status) => expect(status).toBe(403));
+    });
+
+    it("applies the reservation to the create arm too", async () => {
+      expect(
+        await clientCreateDoc("users", RESERVED_CREATE_CUSTOMER, { name: str("Burgonomics Support") }, TOKENS.reservedCreateCustomer)
+      ).toBe(403);
+      expect(
+        await clientCreateDoc("users", "uid_chat_customer_new_profile", { name: str("Asha Rao") }, TOKENS.newProfileCustomer)
+      ).toBe(200);
     });
   });
 
