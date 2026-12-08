@@ -14,6 +14,7 @@ import {
 } from "./paymentGate";
 import { mintCashDeliveryOtp } from "./deliveryOtp";
 import { applyCancelSideEffects } from "./cancelSideEffects";
+import { ensureCancelledPaidRefundObligation } from "./cancelRefundObligation";
 import { posCancelIntentPatch } from "../petpooja/orderCancel";
 import {
   cashCompletionAfterStatementInTx,
@@ -462,6 +463,27 @@ export async function bumpOrderStatus(params: BumpOrderStatusParams) {
   // customerCancel.ts) cannot diverge. Still strictly post-commit and never
   // rethrown: the kitchen cancel must succeed even when the provider is down.
   if (canonical === "cancelled") {
+    // A paid cancellation owes a human refund review. This must not depend on
+    // the notifications trigger being deployed/live: the customer path already
+    // queues inline (customerCancel.ts), and the staff path does the same here.
+    // The deterministic row id + transactional read-before-write make a later
+    // trigger event converge on ONE row and never overwrite a human decision.
+    // Run BEFORE the side-effect funnel: even a provider/POS fault there must
+    // not drop an obligation for money already held.
+    try {
+      const afterSnap = await orderRef.get();
+      if (afterSnap.exists) {
+        await ensureCancelledPaidRefundObligation({
+          orderId,
+          after: afterSnap.data() || {},
+        });
+      }
+    } catch (err: any) {
+      console.warn(
+        `[OrderStatus] refund obligation failed for ${orderId}:`,
+        err?.message || err
+      );
+    }
     await applyCancelSideEffects({
       orderId,
       requestedBy: staffNameForCancel(),

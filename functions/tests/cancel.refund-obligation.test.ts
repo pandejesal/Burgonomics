@@ -33,9 +33,12 @@ vi.mock("../src/core/errors", () => ({
 import {
   planCancelRefundObligation,
   ensureCancelledPaidRefundObligation,
+  cancelRefundRequestId,
+  counterUpiSkipReason,
   claimRefundReviewAlert,
   settleRefundReviewAlert,
 } from "../src/modules/orders/cancelRefundObligation";
+import { receiptEvidenceStamp } from "../src/modules/payments/receiptEvidence";
 
 const cancelled = (overrides: Record<string, any> = {}) => ({
   shortCode: "BG-77",
@@ -49,6 +52,24 @@ const cancelled = (overrides: Record<string, any> = {}) => ({
     razorpayPaymentId: "pay_live_1",
     capturedAmountPaise: 45000,
   },
+  ...overrides,
+});
+
+/**
+ * Server-stamped counter-UPI walk-in: createWalkIn writes the paid facts, the
+ * till amount and the receipt stamp in its single create write. There is no
+ * `paymentChannel` and no gateway id — money is held at the till.
+ */
+const cancelledCounterUpi = (overrides: Record<string, any> = {}) => ({
+  shortCode: "BG-UPI",
+  branchId: "branch_a",
+  customerId: "cust_walkin",
+  status: { code: "CANCELLED", terminal: true },
+  paymentMethod: "upi",
+  paymentStatus: "completed",
+  payment: { method: "upi", status: "completed" },
+  counterUpiCollectedPaise: 10_900,
+  receiptEvidence: receiptEvidenceStamp("counter_upi", 10_900),
   ...overrides,
 });
 
@@ -301,6 +322,78 @@ describe("planCancelRefundObligation (pure gate)", () => {
     );
     expect(plan.eligible).toBe(false);
     expect(plan.reason).toBe("refund_in_progress");
+  });
+
+  it("queues a server-stamped counter-UPI cancellation using ONLY the till stamp", () => {
+    const plan = planCancelRefundObligation(cancelledCounterUpi());
+    expect(plan).toMatchObject({
+      eligible: true,
+      amountPaise: 10_900,
+      capturedPaise: 10_900,
+      channel: "counter_upi",
+      counterUpiEvidence: { kind: "counter_upi", paise: 10_900, by: "server" },
+    });
+    // No gateway identity: this is a human counter return, never a payout.
+    expect(plan.paymentId).toBeUndefined();
+    expect(plan.amountUnknown).toBeUndefined();
+  });
+
+  it.each([undefined, 1_700_000_100_000])(
+    "queues before and after the counter hand-over stamp (completedAt=%s)",
+    (completedAtMs) => {
+      const plan = planCancelRefundObligation(cancelledCounterUpi(
+        completedAtMs === undefined ? {} : { counterUpiCompletedAtMs: completedAtMs }
+      ));
+      expect(plan).toMatchObject({ eligible: true, amountPaise: 10_900, channel: "counter_upi" });
+    }
+  );
+
+  it("skips zero-total counter-UPI: no money moved at the till", () => {
+    const zero = cancelledCounterUpi({
+      counterUpiCollectedPaise: 0,
+      receiptEvidence: receiptEvidenceStamp("counter_upi", 0),
+    });
+    expect(planCancelRefundObligation(zero)).toEqual({
+      eligible: false,
+      reason: "no_captured_amount",
+    });
+    expect(counterUpiSkipReason(zero)).toBe("no_captured_amount");
+  });
+
+  it("skips an unpaid or client-claimed counter-UPI order", () => {
+    const unpaid = cancelledCounterUpi({
+      paymentStatus: "pending",
+      payment: { method: "upi", status: "pending" },
+      counterUpiCollectedPaise: undefined,
+      receiptEvidence: undefined,
+    });
+    expect(planCancelRefundObligation(unpaid).reason).toBe("no_server_channel");
+
+    const planted = cancelledCounterUpi({
+      receiptEvidence: { kind: "counter_upi", paise: 10_900, stampedAtMs: 1, by: "client" },
+    });
+    expect(planCancelRefundObligation(planted).reason).toBe("no_server_channel");
+
+    const nonWalkIn = cancelledCounterUpi({ customerId: "cust_1" });
+    expect(planCancelRefundObligation(nonWalkIn).reason).toBe("no_server_channel");
+  });
+
+  it("stands down on a live claim or REFUNDING stamp for counter UPI too", () => {
+    for (const extra of [
+      { refundActiveClaim: { requestId: "rq_cupi", claimedAt: Date.now() } },
+      { payment: { method: "upi", status: "completed", refundStatus: "REFUNDING" } },
+    ]) {
+      const plan = planCancelRefundObligation(cancelledCounterUpi(extra));
+      expect(plan.eligible).toBe(false);
+      expect(plan.reason).toBe("refund_in_progress");
+    }
+  });
+
+  it("keeps the amountUnknown reconciliation lane Razorpay-only", () => {
+    const counter = cancelledCounterUpi({ payment: { method: "upi", status: "completed" } });
+    const plan = planCancelRefundObligation(counter);
+    expect(plan.amountUnknown).toBeUndefined();
+    expect(plan.amountPaise).toBe(10_900);
   });
 });
 
@@ -596,6 +689,179 @@ describe("ensureCancelledPaidRefundObligation (durable queue)", () => {
     // …and the order carries a durable, retryable obligation marker.
     expect(orders.get("ord_1").refundObligation.status).toBe("PENDING");
     expect(orders.get("ord_1").refundObligation.amountPaise).toBe(45000);
+    // Razorpay keeps the gateway id and NO counter channel.
+    expect(orders.get("ord_1").refundObligation.paymentId).toBe("pay_live_1");
+    expect(orders.get("ord_1").refundObligation.channel).toBeUndefined();
+  });
+
+  it("parks a queue failure for counter UPI with a channel and no gateway id", async () => {
+    const after = cancelledCounterUpi();
+    const { db, orders } = makeDb({ order: after, failTx: true });
+    const res = await ensureCancelledPaidRefundObligation({ orderId: "ord_1", after, db });
+
+    expect(res).toEqual({ created: false, reason: "queue_failed" });
+    expect(orders.get("ord_1").refundObligation).toMatchObject({
+      status: "PENDING",
+      amountPaise: 10_900,
+      channel: "counter_upi",
+      refundId: "refund_cancel_ord_1",
+    });
+    expect(orders.get("ord_1").refundObligation).not.toHaveProperty("paymentId");
+    expect(h.snapshots.some(snapshot => snapshot.severity === "high")).toBe(true);
+  });
+
+  it.each([undefined, 1_700_000_100_000])(
+    "queues one counter-UPI human-review row with no gateway identity (completedAt=%s)",
+    async (completedAtMs) => {
+    const after = cancelledCounterUpi(
+      completedAtMs === undefined ? {} : { counterUpiCompletedAtMs: completedAtMs }
+    );
+    const { db, refunds, orders } = makeDb({ order: after });
+    const res = await ensureCancelledPaidRefundObligation({ orderId: "ord_1", after, db });
+
+    expect(res.created).toBe(true);
+    expect(res.refundId).toBe(cancelRefundRequestId("ord_1"));
+    expect([...refunds.keys()]).toEqual(["refund_cancel_ord_1"]);
+    expect(refunds.get("refund_cancel_ord_1")).toMatchObject({
+      id: "refund_cancel_ord_1",
+      orderId: "ord_1",
+      amountPaise: 10_900,
+      capturedPaise: 10_900,
+      status: "PENDING",
+      ownership: "machine",
+      channel: "counter_upi",
+      settlementMethod: "counter_upi",
+      gatewayStatus: "awaiting_counter_return",
+      counterUpiEvidence: { kind: "counter_upi", paise: 10_900, by: "server" },
+      detail: expect.stringContaining("return at the counter (UPI)"),
+    });
+    const row = refunds.get("refund_cancel_ord_1");
+    expect(row.paymentId).toBeUndefined();
+    expect(row.razorpayPaymentId).toBeUndefined();
+    expect(row.gatewayPaymentId).toBeUndefined();
+    expect(orders.get("ord_1").payment.refundStatus).toBe("PENDING_APPROVAL");
+    expect(orders.get("ord_1").refundObligation).toMatchObject({
+      status: "QUEUED",
+      refundId: "refund_cancel_ord_1",
+      amountPaise: 10_900,
+      channel: "counter_upi",
+    });
+    }
+  );
+
+  it("a second cancel event never mints a second counter-UPI row", async () => {
+    const after = cancelledCounterUpi();
+    const { db, refunds } = makeDb({ order: after });
+    const first = await ensureCancelledPaidRefundObligation({ orderId: "ord_1", after, db });
+    expect(first.created).toBe(true);
+
+    const second = await ensureCancelledPaidRefundObligation({ orderId: "ord_1", after, db });
+    expect(second.created).toBe(false);
+    expect(second.reason).toBe("already_queued");
+    expect([...refunds.keys()]).toEqual(["refund_cancel_ord_1"]);
+    expect(refunds.get("refund_cancel_ord_1")).toMatchObject({
+      status: "PENDING",
+      amountPaise: 10_900,
+      channel: "counter_upi",
+    });
+  });
+
+  it("never overwrites a human decision on the counter-UPI row", async () => {
+    const after = cancelledCounterUpi();
+    const { db, refunds } = makeDb({ order: after });
+    await ensureCancelledPaidRefundObligation({ orderId: "ord_1", after, db });
+    Object.assign(refunds.get("refund_cancel_ord_1"), {
+      status: "REJECTED",
+      amountPaise: 1,
+      disposition: { decision: "rejected", decidedBy: "staff" },
+    });
+
+    const replay = await ensureCancelledPaidRefundObligation({ orderId: "ord_1", after, db });
+    expect(replay.created).toBe(false);
+    expect(replay.reason).toBe("already_queued");
+    expect(replay.pendingRefundId).toBeUndefined();
+    expect(refunds.get("refund_cancel_ord_1")).toMatchObject({
+      status: "REJECTED",
+      amountPaise: 1,
+      disposition: { decision: "rejected", decidedBy: "staff" },
+    });
+    expect([...refunds.keys()]).toEqual(["refund_cancel_ord_1"]);
+  });
+
+  it("re-cuts only the remainder after an accounted human COMPLETED counter row", async () => {
+    const prior = { orderId: "ord_1", status: "COMPLETED", amountPaise: 2_500 };
+    const after = cancelledCounterUpi({
+      refundedTotalPaise: 2_500,
+      refundLedger: { rfnd_prior: 2_500 },
+    });
+    const { db, refunds } = makeDb({ order: after, refunds: { refund_prior: prior } });
+    const res = await ensureCancelledPaidRefundObligation({ orderId: "ord_1", after, db });
+
+    expect(res.created).toBe(true);
+    expect(refunds.get("refund_prior")).toEqual(prior);
+    expect(refunds.get("refund_cancel_ord_1")).toMatchObject({
+      status: "PENDING",
+      amountPaise: 8_400,
+      channel: "counter_upi",
+      ownership: "machine",
+    });
+  });
+
+  it("queues nothing for zero-total or never-paid counter-UPI cancellations", async () => {
+    const zero = cancelledCounterUpi({
+      counterUpiCollectedPaise: 0,
+      receiptEvidence: receiptEvidenceStamp("counter_upi", 0),
+    });
+    const zeroDb = makeDb({ order: zero });
+    const zeroRes = await ensureCancelledPaidRefundObligation({ orderId: "ord_1", after: zero, db: zeroDb.db });
+    expect(zeroRes).toEqual({ created: false, reason: "no_captured_amount" });
+    expect(zeroDb.refunds.size).toBe(0);
+
+    const unpaid = cancelledCounterUpi({
+      paymentStatus: "pending",
+      payment: { method: "upi", status: "pending" },
+      counterUpiCollectedPaise: undefined,
+      receiptEvidence: undefined,
+    });
+    const unpaidDb = makeDb({ order: unpaid });
+    const unpaidRes = await ensureCancelledPaidRefundObligation({ orderId: "ord_1", after: unpaid, db: unpaidDb.db });
+    expect(unpaidRes).toEqual({ created: false, reason: "no_server_channel" });
+    expect(unpaidDb.refunds.size).toBe(0);
+  });
+
+  it("leaves the Razorpay gateway path byte-for-byte in shape", async () => {
+    const { db, refunds } = makeDb();
+    await ensureCancelledPaidRefundObligation({ orderId: "ord_1", after: cancelled(), db });
+    const row = refunds.get("refund_cancel_ord_1");
+    expect(row).toMatchObject({
+      id: "refund_cancel_ord_1",
+      orderId: "ord_1",
+      paymentId: "pay_live_1",
+      razorpayPaymentId: "pay_live_1",
+      branchId: "branch_a",
+      amountPaise: 45000,
+      capturedPaise: 45000,
+      alreadyRefundedPaise: 0,
+      currency: "INR",
+      reason: "ORDER_CANCELLED_AFTER_PAYMENT",
+      detail: "Order cancelled after a server-confirmed Razorpay capture — refund awaits staff approval.",
+      status: "PENDING",
+      source: "order_cancel",
+      ownership: "machine",
+      processedBy: null,
+      gatewayStatus: "awaiting_approval",
+      alertAttempts: 0,
+    });
+    // The gateway row must gain NO counter-UPI fields.
+    expect(Object.keys(row).sort()).toEqual([
+      "alertAttempts", "alreadyRefundedPaise", "amountPaise", "branchId", "capturedPaise",
+      "createdAt", "currency", "detail", "gatewayStatus", "id", "orderId", "ownership",
+      "paymentId", "processedBy", "razorpayPaymentId", "reason", "source", "status",
+      "updatedAt",
+    ]);
+    expect(row.channel).toBeUndefined();
+    expect(row.settlementMethod).toBeUndefined();
+    expect(row.counterUpiEvidence).toBeUndefined();
   });
 });
 

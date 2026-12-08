@@ -61,6 +61,10 @@ import {
   couponQuoteSchema,
 } from "./modules/coupons";
 import { disposeRefundRequest } from "./modules/payments/refundRequests";
+import {
+  markCounterUpiReturn,
+  counterReturnStateFromHeader,
+} from "./modules/payments/counterReturn";
 import { resolveDiscrepancy } from "./modules/payments/discrepancies";
 // Franchise settlement (owner decision 2026-11-20): month-end statements.
 // DELIBERATELY LAZY — see `loadSettlements`/`loadSettlementRoutes`/
@@ -215,6 +219,7 @@ import {
   checkoutFeesSchema,
   refundSchema,
   disposeRefundSchema,
+  markCounterReturnSchema,
   resolveDiscrepancySchema,
   pushOrderSchema,
   resolveKotAmbiguitySchema,
@@ -1278,6 +1283,47 @@ app.post(
         scope: "refunds/dispose",
         message: "Failed to dispose refund request",
         code: "REFUND_DISPOSE_FAILED",
+      });
+    }
+  }
+);
+
+// Counter-UPI till return: staff closes a PENDING counter return row by
+// recording money handed back at the outlet. NEVER a gateway payout — the row
+// carries no payment id by design. Role stack matches /refunds/dispose; the
+// service additionally enforces branch scope on the linked order and refuses
+// over-returns/non-counter/non-PENDING rows with 404/409/422. The response
+// carries `outstandingBeforePaise` so the client can key retries on state,
+// not on the amount (two equal partial returns are NOT a replay).
+app.post(
+  "/refunds/markCounterReturn",
+  requireAuth,
+  requireRole(["brand_owner", "developer", "support", "branch_owner", "branch_staff"]),
+  validateBody(markCounterReturnSchema),
+  async (req: AuthenticatedRequest, res) => {
+    try {
+      const expectedOutstandingPaise =
+        req.body.expectedOutstandingPaise ??
+        req.body.outstandingBeforePaise ??
+        counterReturnStateFromHeader(
+          req.body.refundId,
+          req.get("X-Idempotency-Key") || undefined
+        );
+      const result = await markCounterUpiReturn({
+        ...req.body,
+        expectedOutstandingPaise,
+        processedBy: req.user?.uid,
+        caller: req.user,
+      });
+      res.status(200).json(result);
+    } catch (err: any) {
+      const status = [404, 409, 422].includes(err.statusCode)
+        ? err.statusCode
+        : staffErrorStatus(err, 500);
+      respondRouteError(res, err, status, {
+        scope: "refunds/markCounterReturn",
+        message: "Failed to record counter return",
+        code: "COUNTER_RETURN_FAILED",
       });
     }
   }

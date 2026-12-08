@@ -2,6 +2,8 @@ import { FieldValue } from "firebase-admin/firestore";
 import { randomUUID } from "crypto";
 import { db as defaultDb } from "../../core/firebase";
 import { captureErrorSnapshot } from "../../core/errors";
+import { isPaidCounterUpiOrder } from "../settlements/counterUpiCompletion";
+import type { ReceiptEvidence } from "../payments/receiptEvidence";
 
 /**
  * Cancel → refund obligation (durable, human-approved).
@@ -21,6 +23,12 @@ import { captureErrorSnapshot } from "../../core/errors";
  * marker: it proved the capture against the gateway, and the fact travels as a
  * function argument (never as a field a client could plant).
  *
+ * Counter UPI is the other server-proven tender: `createWalkIn` writes the
+ * `receiptEvidence.kind === "counter_upi"` stamp and `counterUpiCollectedPaise`
+ * in its single create write (money held at the till, not at the gateway). Its
+ * queue row is a HUMAN "return at the counter (UPI)" task with NO gateway id —
+ * inventing one could unlock an actual payout through the partner console.
+ *
  * Receipt math mirrors the authoritative refund authority in
  * `payments/razorpay.service.ts`:
  *   recordedRefunded = max(refundedTotalPaise,
@@ -32,7 +40,10 @@ import { captureErrorSnapshot } from "../../core/errors";
  * Ownership: rows carry `ownership: "machine"` when this module created them.
  * Only machine-owned PENDING rows are ever revalidated/withdrawn/re-cut;
  * human decisions (APPROVED/REJECTED/…) and rows without the marker are left
- * exactly as they are. Money-movement claims (`refundActiveClaim`, legacy
+ * exactly as they are. The ONE carve-out is this module's own counter-UPI row
+ * completed as a PARTIAL till return by `markCounterUpiReturn`: that is a
+ * receipt, not a terminal decision, so the same deterministic row reopens for
+ * the remainder. Money-movement claims (`refundActiveClaim`, legacy
  * `refundClaimedAt`, `refunding`) stand the queue down entirely.
  *
  * Replay safety: the row id is derived from the order id and is read inside the
@@ -68,6 +79,10 @@ export interface CancelRefundPlan {
   paymentId?: string;
   capturedPaise?: number;
   refundedPaise?: number;
+  /** Till-collected UPI: the row is a counter return, never a gateway refund. */
+  channel?: "counter_upi";
+  /** The server receipt stamp that proves the till collection. */
+  counterUpiEvidence?: ReceiptEvidence;
 }
 
 /**
@@ -113,6 +128,47 @@ function paymentIdOf(order: any): string {
   return typeof raw === "string" ? raw.trim() : "";
 }
 
+interface CounterUpiReviewProof {
+  amountPaise: number;
+  evidence: ReceiptEvidence;
+}
+
+/** The server-written receipt stamp, never a client-supplied payment method. */
+function counterUpiEvidenceOf(order: any): ReceiptEvidence | null {
+  const evidence = order?.receiptEvidence;
+  if (!evidence || typeof evidence !== "object" || Array.isArray(evidence)) return null;
+  if (evidence.kind !== "counter_upi" || evidence.by !== "server") return null;
+  const stampedAtMs = Number(evidence.stampedAtMs);
+  return {
+    kind: "counter_upi",
+    paise: Number(order?.counterUpiCollectedPaise),
+    stampedAtMs: Number.isFinite(stampedAtMs) ? stampedAtMs : 0,
+    by: "server",
+  };
+}
+
+/**
+ * Counter-UPI money is proved by the paid walk-in shape AND the receipt stamp
+ * written in the same server create transaction. The amount is the
+ * `counterUpiCollectedPaise` stamp ONLY — never `cashCollectedPaise`, a
+ * pricing split, or a client total. A zero/non-integer stamp is not money
+ * held at the till, so it stands down with `no_captured_amount`.
+ */
+function counterUpiReviewProof(order: any): CounterUpiReviewProof | null {
+  if (!isPaidCounterUpiOrder(order)) return null;
+  const evidence = counterUpiEvidenceOf(order);
+  if (!evidence) return null;
+  const amountPaise = Number(order?.counterUpiCollectedPaise);
+  if (!Number.isSafeInteger(amountPaise) || amountPaise <= 0) return null;
+  return { amountPaise, evidence };
+}
+
+/** Distinguishes "not a paid counter-UPI sale" from "paid, but no amount". */
+export function counterUpiSkipReason(order: any): CancelRefundSkipReason | null {
+  if (!isPaidCounterUpiOrder(order) || !counterUpiEvidenceOf(order)) return "no_server_channel";
+  return counterUpiReviewProof(order) ? null : "no_captured_amount";
+}
+
 /**
  * Any existing refund identity holds this queue — with NO time bound.
  *
@@ -148,7 +204,7 @@ export function hasLiveRefundClaim(order: any): boolean {
  * also the *requested* amount of an in-flight/abandoned attempt. Counting it
  * without an id would silently under-queue the customer's money.
  */
-function refundedPaiseOf(order: any): number {
+export function refundedPaiseOf(order: any): number {
   const scalar = num(order?.refundedTotalPaise);
   const ledger =
     order?.refundLedger && typeof order.refundLedger === "object" && !Array.isArray(order.refundLedger)
@@ -225,15 +281,26 @@ export function planCancelRefundObligation(
     captureProof.paymentId.trim() !== ""
       ? { paymentId: captureProof.paymentId.trim(), capturedPaise: num(captureProof.capturedPaise) }
       : null;
-  // Server-only marker; a client-written payment.method never authorizes this.
-  if (order?.paymentChannel !== "razorpay" && !proof) {
-    return { eligible: false, reason: "no_server_channel" };
+  // Server-only markers; a client-written payment.method never authorizes
+  // either tender. Counter UPI has NO gateway identity by design — the queue
+  // row is disposed at the till, so its proof is the server receipt stamp.
+  const useGateway = order?.paymentChannel === "razorpay" || !!proof;
+  const counterUpi = useGateway ? null : counterUpiReviewProof(order);
+  if (!useGateway && !counterUpi) {
+    return {
+      eligible: false,
+      reason: counterUpiSkipReason(order) ?? "no_server_channel",
+    };
   }
-  const paymentId = proof ? proof.paymentId : paymentIdOf(order);
-  if (!paymentId) {
+  const paymentId = counterUpi ? undefined : proof ? proof.paymentId : paymentIdOf(order);
+  if (!counterUpi && !paymentId) {
     return { eligible: false, reason: "no_payment_id" };
   }
-  const capturedPaise = proof ? proof.capturedPaise : capturedPaiseOf(order);
+  const capturedPaise = counterUpi
+    ? counterUpi.amountPaise
+    : proof
+      ? proof.capturedPaise
+      : capturedPaiseOf(order);
   const amountUnknown = capturedPaise <= 0;
   if (amountUnknown && !proof) {
     return { eligible: false, reason: "no_captured_amount" };
@@ -276,7 +343,13 @@ export function planCancelRefundObligation(
   if (amountPaise <= 0) {
     return { eligible: false, reason: "fully_refunded", capturedPaise, refundedPaise };
   }
-  return { eligible: true, amountPaise, paymentId, capturedPaise, refundedPaise };
+  // Counter UPI travels as a channel + evidence reference, never as a payment
+  // id: the partner console must dispose this at the till, not through a
+  // gateway payout.
+  const channelFields = counterUpi
+    ? { channel: "counter_upi" as const, counterUpiEvidence: counterUpi.evidence }
+    : {};
+  return { eligible: true, amountPaise, paymentId, capturedPaise, refundedPaise, ...channelFields };
 }
 
 /** Deterministic queue id: one cancel-review row per order, forever. */
@@ -329,9 +402,15 @@ export async function ensureCancelledPaidRefundObligation(params: {
   }
   // A later capture carries its own order-update event. An unverified/cash
   // event must not acquire a false refund obligation merely because a database
-  // read fails before we can inspect it.
-  if (after?.paymentChannel !== "razorpay" && !captureProof) {
-    return { created: false, reason: "no_server_channel" };
+  // read fails before we can inspect it. Server-stamped counter UPI is the
+  // other trusted tender; an unpaid UPI walk-in has neither proof and stands
+  // down here before any transaction.
+  const counterSkip =
+    after?.paymentChannel !== "razorpay" && !captureProof
+      ? counterUpiSkipReason(after)
+      : null;
+  if (counterSkip) {
+    return { created: false, reason: counterSkip };
   }
 
   try {
@@ -371,6 +450,17 @@ export async function ensureCancelledPaidRefundObligation(params: {
       const plan = planCancelRefundObligation(fresh, captureProof);
       const machinePending = existingRow?.ownership === "machine" &&
         String(existingRow.status || "").toUpperCase() === "PENDING";
+      // A till return recorded by markCounterUpiReturn is a PARTIAL RECEIPT,
+      // not a terminal human decision. Only OUR machine-owned, marker-bearing
+      // row with a partial counterReturn reopens for the remainder; any other
+      // COMPLETED/APPROVED/REJECTED row (or unknown-provenance row) still holds.
+      const partialCounterReturn =
+        existingRow?.ownership === "machine" &&
+        String(existingRow.status || "").toUpperCase() === "COMPLETED" &&
+        existingRow?.channel === "counter_upi" &&
+        !!existingRow?.counterReturn &&
+        existingRow.counterReturn.fullyReturned === false &&
+        num(existingRow.counterReturn.returnedPaise) > 0;
       const withdrawMachineRequest = (reason: string, supersededBy?: string) => {
         if (!machinePending) return;
         tx.set(refundRef, {
@@ -396,7 +486,7 @@ export async function ensureCancelledPaidRefundObligation(params: {
           requiresManualReview: true };
       }
       // Never rewrite a human decision or an unknown-provenance deterministic row.
-      if (existingRow && !machinePending) {
+      if (existingRow && !machinePending && !partialCounterReturn) {
         return { created: false, reason: "already_queued" as CancelRefundSkipReason };
       }
 
@@ -449,6 +539,37 @@ export async function ensureCancelledPaidRefundObligation(params: {
           return { created: false, reason: plan.reason };
         }
 
+        // A partial till return closed this same row. Reopen it for the
+        // remainder instead of minting a second identity: the recorded return
+        // is already in the order receipts, so the plan sees only what is owed.
+        if (partialCounterReturn && typeof plan.amountPaise === "number") {
+          tx.set(
+            refundRef,
+            {
+              status: "PENDING",
+              amountPaise: plan.amountPaise,
+              capturedPaise: plan.capturedPaise,
+              alreadyRefundedPaise: plan.refundedPaise,
+              gatewayStatus: "awaiting_counter_return",
+              returnedPaise: FieldValue.delete(),
+              completedAt: FieldValue.delete(),
+              counterReturn: FieldValue.delete(),
+              // Clear the prior return's attribution so the NEXT staff return
+              // cannot inherit a stale note/processor on the reopened row.
+              note: FieldValue.delete(),
+              processedBy: FieldValue.delete(),
+              updatedAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true }
+          );
+          return {
+            created: false,
+            reason: "already_queued" as CancelRefundSkipReason,
+            pendingRefundId: refundDocId,
+            reviewAmountPaise: plan.amountPaise,
+          };
+        }
+
         // Still owed, but the amount moved (partial refund landed elsewhere):
         // re-cut OUR row to the remaining amount. One write, no new row. An
         // UNKNOWN amount is never "re-cut": there is nothing to compare against,
@@ -481,11 +602,20 @@ export async function ensureCancelledPaidRefundObligation(params: {
       }
 
       // 2. WRITES.
+      const counterUpiRow = plan.channel === "counter_upi";
       tx.set(refundRef, {
         id: refundDocId,
         orderId,
-        paymentId: plan.paymentId,
-        razorpayPaymentId: plan.paymentId,
+        // A counter-UPI row must NEVER carry a gateway identity: the partner
+        // console keys its payout release off paymentId/razorpayPaymentId, and
+        // this money is held at the till, to be returned by a human there.
+        ...(counterUpiRow
+          ? {
+              channel: "counter_upi",
+              settlementMethod: "counter_upi",
+              counterUpiEvidence: plan.counterUpiEvidence,
+            }
+          : { paymentId: plan.paymentId, razorpayPaymentId: plan.paymentId }),
         branchId: fresh.branchId ?? null,
         amountPaise: plan.amountUnknown ? null : plan.amountPaise,
         capturedPaise: plan.amountUnknown ? null : plan.capturedPaise,
@@ -495,12 +625,18 @@ export async function ensureCancelledPaidRefundObligation(params: {
         ...(plan.amountUnknown ? { amountUnknown: true } : {}),
         currency: "INR",
         reason: params.reason || "ORDER_CANCELLED_AFTER_PAYMENT",
-        detail: "Order cancelled after a server-confirmed Razorpay capture — refund awaits staff approval.",
+        detail: counterUpiRow
+          ? "Order cancelled after counter-UPI collection at the till — return at the counter (UPI); no gateway refund will be attempted."
+          : "Order cancelled after a server-confirmed Razorpay capture — refund awaits staff approval.",
         status: "PENDING",
         source: "order_cancel",
         ownership: "machine",
         processedBy: null,
-        gatewayStatus: plan.amountUnknown ? "awaiting_amount_reconciliation" : "awaiting_approval",
+        gatewayStatus: counterUpiRow
+          ? "awaiting_counter_return"
+          : plan.amountUnknown
+            ? "awaiting_amount_reconciliation"
+            : "awaiting_approval",
         alertAttempts: 0,
         createdAt: FieldValue.serverTimestamp(),
         updatedAt: FieldValue.serverTimestamp(),
@@ -514,6 +650,7 @@ export async function ensureCancelledPaidRefundObligation(params: {
             status: "QUEUED",
             refundId: refundDocId,
             amountPaise: plan.amountUnknown ? null : plan.amountPaise,
+            ...(counterUpiRow ? { channel: "counter_upi" } : {}),
             ...(plan.amountUnknown ? { amountUnknown: true } : {}),
             updatedAt: FieldValue.serverTimestamp(),
           },
@@ -569,7 +706,11 @@ export async function ensureCancelledPaidRefundObligation(params: {
             refundObligation: {
               status: "PENDING",
               amountPaise: plan.amountPaise ?? null,
-              paymentId: plan.paymentId ?? null,
+              // Mirror the success marker: a till return has NO gateway id and
+              // keeps its channel so ops can route the parked obligation.
+              ...(plan.channel === "counter_upi"
+                ? { channel: "counter_upi" }
+                : { paymentId: plan.paymentId ?? null }),
               refundId: refundDocId,
               lastError: String(err?.message || err).slice(0, 200),
               updatedAt: FieldValue.serverTimestamp(),

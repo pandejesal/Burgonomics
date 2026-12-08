@@ -171,6 +171,39 @@ export const disposeRefundSchema = z.object({
   reason: nonEmptyString,
 });
 
+/**
+ * Counter-UPI till return. No gateway id is accepted: this endpoint only
+ * closes a human-review row by recording cash returned at the outlet.
+ */
+const optionalOutstandingState = z.number().int().nonnegative().optional();
+
+/**
+ * Counter-UPI till return. `outstandingBeforePaise` is an ALIAS for the
+ * canonical `expectedOutstandingPaise`: the shipped partner client already
+ * sends the alias, so both names are accepted for the same optional integer.
+ * A conflicting pair is rejected (HTTP 400) instead of silently choosing one.
+ */
+export const markCounterReturnSchema = z
+  .object({
+    refundId: nonEmptyString,
+    returnedPaise: z.number().int().positive(),
+    note: z.string().max(200).optional(),
+    /** State part of the idempotency key, echoed from the previous response. */
+    expectedOutstandingPaise: optionalOutstandingState,
+    /** Shipped-client alias for expectedOutstandingPaise. */
+    outstandingBeforePaise: optionalOutstandingState,
+  })
+  .refine(
+    (body) =>
+      body.expectedOutstandingPaise === undefined ||
+      body.outstandingBeforePaise === undefined ||
+      body.expectedOutstandingPaise === body.outstandingBeforePaise,
+    {
+      message: "expectedOutstandingPaise and outstandingBeforePaise must agree when both are present",
+      path: ["outstandingBeforePaise"],
+    }
+  );
+
 // Loop 25/120: discrepancy resolution. Resolution label + optional note are
 // recorded server-side; unresolved rows are the ops review queue.
 export const resolveDiscrepancySchema = z.object({
