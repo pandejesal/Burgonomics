@@ -416,7 +416,7 @@ export async function bumpOrderStatus(params: BumpOrderStatusParams) {
         try {
           // Read before the write: a statement already generated for the
           // completion month is flagged, never rewritten (even if paid).
-          statementFlag = await cashCompletionAfterStatementInTx(tx, freshOrder, completedAtMs);
+          statementFlag = await cashCompletionAfterStatementInTx(tx, freshOrder, completedAtMs, orderRef.id);
         } catch (err: any) {
           console.error(`[Settlements] Statement check failed for counter hand-over ${orderId}:`, err?.message || err);
         }

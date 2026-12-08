@@ -315,4 +315,37 @@ describe("cash completion month settlement", () => {
     expect(h.docs.get("branch_settlements/b1_2026-09_v001").netPayablePaise).toBe(4200);
     expect(warn).toHaveBeenCalledWith(expect.stringContaining(id), expect.anything());
   });
+
+  it("keys late-completion audits by Firestore doc id when the order body has no id", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    vi.spyOn(Date, "now").mockReturnValue(SEP_1_0010_IST);
+    const first = "ord_audit_doc_id_a";
+    const second = "ord_audit_doc_id_b";
+    for (const id of [first, second]) {
+      seedCounter(id);
+      const data = { ...orderOf(id) };
+      delete data.id;
+      delete data.orderId;
+      h.docs.set(`orders/${id}`, data);
+    }
+    h.docs.set("branch_settlements/b1_2026-09_v001", {
+      id: "b1_2026-09_v001",
+      branchId: "b1",
+      monthKey: "2026-09",
+      version: 1,
+      current: true,
+      netPayablePaise: 4200,
+    });
+    await bumpOrderStatus({ orderId: first, status: "delivered", caller: STAFF });
+    await bumpOrderStatus({ orderId: second, status: "delivered", caller: STAFF });
+    const prefix = "settlement_cash_completion_audit/b1_2026-09_";
+    const auditPaths = [...h.docs.keys()].filter((path) => path.startsWith(prefix));
+    expect(auditPaths).toEqual([`${prefix}${first}`, `${prefix}${second}`]);
+    expect(h.docs.get(`${prefix}${first}`)).toMatchObject({ orderId: first, completionMonthKey: "2026-09" });
+    expect(h.docs.get(`${prefix}${second}`)).toMatchObject({ orderId: second, completionMonthKey: "2026-09" });
+    expect(orderOf(first).cashCompletionAfterStatement.orderId).toBe(first);
+    expect(orderOf(second).cashCompletionAfterStatement.orderId).toBe(second);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining(first), expect.anything());
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining(second), expect.anything());
+  });
 });

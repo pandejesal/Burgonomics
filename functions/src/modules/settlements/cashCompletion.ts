@@ -73,11 +73,16 @@ export interface CashCompletionAfterStatement {
   readonly statementPaidAtMs: number | null;
 }
 
-/** Read inside the hand-over transaction: v001 exists for every generated statement. */
+/**
+ * Read inside the hand-over transaction: v001 exists for every generated statement.
+ * `orderId` is the Firestore DOC id, which `data()` never contains — without it a
+ * row missing body-level id/orderId would reuse one audit doc per branch/month.
+ */
 export async function cashCompletionAfterStatementInTx(
   tx: any,
   order: any,
-  completedAtMs: number
+  completedAtMs: number,
+  orderId: string | undefined
 ): Promise<CashCompletionAfterStatement | null> {
   const branchId = typeof order?.branchId === "string" ? order.branchId.trim() : "";
   const completionMonthKey = settlementMonthKeyOf(completedAtMs);
@@ -89,7 +94,7 @@ export async function cashCompletionAfterStatementInTx(
   const data = typeof snapshot.data === "function" ? snapshot.data() : null;
   const paidAtMs = Number(data?.paidAtMs);
   return {
-    orderId: String(order?.id ?? order?.orderId ?? ""),
+    orderId: String(orderId ?? order?.id ?? order?.orderId ?? ""),
     branchId,
     previousMonthKey: settlementMonthKeyOf(previousEffectiveAtMs),
     completionMonthKey,

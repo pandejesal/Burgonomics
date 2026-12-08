@@ -203,7 +203,7 @@ export async function verifyDeliveryOtp(params: VerifyDeliveryOtpParams): Promis
       try {
         // All transaction reads precede the write. An unavailable statement
         // lookup is logged, never allowed to block the physical hand-over.
-        statementFlag = await cashCompletionAfterStatementInTx(transaction, order, now);
+        statementFlag = await cashCompletionAfterStatementInTx(transaction, order, now, orderRef.id);
       } catch (err: any) {
         console.error(`[Settlements] Statement check failed for cash hand-over ${orderRef.id}:`, err?.message || err);
       }
