@@ -1,6 +1,7 @@
 {
   "scripts": {
-    "test:a11y": "playwright test playwright-a11y.spec.ts"
+    "test:a11y": "playwright test playwright-a11y.spec.ts",
+    "test:web-ci-env": "node --test scripts/prepare-web-ci-env.test.mjs"
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.14.1",

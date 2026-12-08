@@ -79,6 +79,17 @@ jobs:
         run: npm ci
         working-directory: burgonomics-partner
 
+      # No developer .env exists on the runner, and both apps fail closed at
+      # module load when VITE_FIREBASE_* / VITE_API_BASE* are absent. The
+      # committed generator writes only obviously non-live, non-secret values
+      # so public routes boot; it never reads a developer .env. It must run
+      # before BOTH builds below.
+      - name: Prepare customer CI env fixture
+        run: node scripts/prepare-web-ci-env.mjs burgonomics-foundation-core
+
+      - name: Prepare partner CI env fixture
+        run: node scripts/prepare-web-ci-env.mjs burgonomics-partner
+
       # Both vite configs emit to dist/ (customer explicitly, partner by Vite's
       # default). playwright.global-setup.ts rejects a missing or stale dist.
       - name: Build customer app (staging)
