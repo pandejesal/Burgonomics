@@ -121,6 +121,13 @@ export function settlementMonthBounds(monthKey: string): SettlementMonthBounds {
   return { startMs, endMs };
 }
 
+/** The Asia/Kolkata `YYYY-MM` key for an instant, or "" when it is unreadable. */
+export function settlementMonthKeyOf(atMs: unknown): string {
+  const ms = toMillis(atMs);
+  if (!Number.isFinite(ms) || ms <= 0) return "";
+  return new Date(ms + IST_OFFSET_MS).toISOString().slice(0, 7);
+}
+
 /** The month before `monthKey`, or "" when the key is unreadable. */
 export function previousSettlementMonthKey(monthKey: string): string {
   const key = String(monthKey || "").trim();

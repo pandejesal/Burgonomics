@@ -1,5 +1,6 @@
 import { receiptEvidenceStamp } from "../payments/receiptEvidence";
 import { cashDuePaiseOrNull } from "../settlements/cashEvidence";
+import { cashCompletionSettlementPatch, isFirstCashCompletion } from "../settlements/cashCompletion";
 
 /**
  * counter-cash-c9: the counter handover IS the payment event. Amount comes from
@@ -21,9 +22,11 @@ export function isCounterCashOrder(order: any): boolean {
 export function counterCashCollectedPatch(
   order: any,
   staff: { uid?: string } | undefined,
-  handoverCode: "PICKED_UP" | "COMPLETED"
+  handoverCode: "PICKED_UP" | "COMPLETED",
+  completedAtMs: number = Date.now()
 ): Record<string, any> | null {
   if (!isCounterCashOrder(order)) return null;
+  if (!isFirstCashCompletion(order)) return null;
   if (String(order.status?.code ?? "").toUpperCase() === "CANCELLED") return null;
   if (Number.isFinite(Number(order.cashCollectedPaise)) && Number(order.cashCollectedPaise) > 0) return null;
   // A zero-due handover has already been stamped: never rewrite the evidence
@@ -43,11 +46,15 @@ export function counterCashCollectedPatch(
   evidence.source = "counter_handover";
   evidence.staffUid = typeof staff?.uid === "string" ? staff.uid : "unknown";
   evidence.handover = handoverCode;
+  const settlementPatch = cashCompletionSettlementPatch(order, completedAtMs);
+  if (!settlementPatch) return null;
   return {
     cashCollectedPaise: due,
     cashDuePaise: due,
+    cashCollectedAtMs: completedAtMs,
     paymentStatus: "paid",
     payment: { ...(order.payment && typeof order.payment === "object" ? order.payment : {}), status: "completed", method: "cod", cashCollectedPaise: due },
     receiptEvidence: evidence,
+    ...settlementPatch,
   };
 }

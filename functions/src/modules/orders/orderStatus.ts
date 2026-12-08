@@ -15,6 +15,14 @@ import {
 import { mintCashDeliveryOtp } from "./deliveryOtp";
 import { applyCancelSideEffects } from "./cancelSideEffects";
 import { posCancelIntentPatch } from "../petpooja/orderCancel";
+import {
+  cashCompletionAfterStatementInTx,
+  cashCompletionAuditRecord,
+  cashCompletionAuditRef,
+  cashCompletionFlagPatch,
+  logCashCompletionAfterStatement,
+  type CashCompletionAfterStatement,
+} from "../settlements/cashCompletion";
 import { counterCashCollectedPatch } from "./counterCash.service";
 
 /**
@@ -296,6 +304,7 @@ export async function bumpOrderStatus(params: BumpOrderStatusParams) {
     // dropping the stale-screen guard is not.
     throw serviceError("STALE_ORDER_STATUS", "Order: expectedStatus was empty", 400);
   }
+  let statementFlag: CashCompletionAfterStatement | null = null;
   await db.runTransaction(async (tx) => {
     const live = await tx.get(orderRef);
     if (!live.exists) {
@@ -395,10 +404,27 @@ export async function bumpOrderStatus(params: BumpOrderStatusParams) {
       );
     }
     // counter-cash-c9: the counter handover IS the payment event. Written in
-    // this SAME transaction as the terminal status, from the server bill.
+    // this SAME transaction as the terminal status, from the server bill. The
+    // patch also moves the settlement month key to this completion instant.
     if (finalMeta.terminal === true && canonical === "delivered" && (finalMeta.code === "PICKED_UP" || finalMeta.code === "COMPLETED")) {
-      const cashPatch = counterCashCollectedPatch(freshOrder, caller, finalMeta.code as "PICKED_UP" | "COMPLETED");
-      if (cashPatch) Object.assign(writePayload, cashPatch);
+      const completedAtMs = Date.now();
+      const cashPatch = counterCashCollectedPatch(
+        freshOrder, caller, finalMeta.code as "PICKED_UP" | "COMPLETED", completedAtMs
+      );
+      if (cashPatch) {
+        Object.assign(writePayload, cashPatch);
+        try {
+          // Read before the write: a statement already generated for the
+          // completion month is flagged, never rewritten (even if paid).
+          statementFlag = await cashCompletionAfterStatementInTx(tx, freshOrder, completedAtMs);
+        } catch (err: any) {
+          console.error(`[Settlements] Statement check failed for counter hand-over ${orderId}:`, err?.message || err);
+        }
+        if (statementFlag) {
+          Object.assign(writePayload, cashCompletionFlagPatch(statementFlag));
+          tx.set(cashCompletionAuditRef(statementFlag), cashCompletionAuditRecord(statementFlag));
+        }
+      }
     }
     tx.update(orderRef, writePayload);
   });
@@ -436,6 +462,8 @@ export async function bumpOrderStatus(params: BumpOrderStatusParams) {
       reason: "order_cancelled",
     });
   }
+
+  if (statementFlag) logCashCompletionAfterStatement(statementFlag);
 
   // Return the meta we actually WROTE (fulfillment-specific), not the generic
   // delivery meta - the KDS response is a state artifact and dinein/takeaway

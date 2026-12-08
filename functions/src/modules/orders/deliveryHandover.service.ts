@@ -5,6 +5,16 @@ import { computeHmacSha256, getOtpHmacSecret, timingSafeEqual } from "../../core
 import { captureErrorSnapshot } from "../../core/errors";
 import { receiptEvidenceStamp } from "../payments/receiptEvidence";
 import {
+  cashCompletionAfterStatementInTx,
+  cashCompletionAuditRecord,
+  cashCompletionAuditRef,
+  cashCompletionFlagPatch,
+  codCompletionSettlementPatch,
+  isFirstCashCompletion,
+  logCashCompletionAfterStatement,
+  type CashCompletionAfterStatement,
+} from "../settlements/cashCompletion";
+import {
   assertDeliveryOrderId, assertDeliveryOtpOrderActive, computeDeliveryOtpHash, DeliveryOtpError,
   hasDeliveryOtpHash, readVersionedDeliveryOtp,
 } from "./deliveryOtp";
@@ -68,13 +78,23 @@ export const OTP_LOCKOUT_MS = 15 * 60 * 1000;
  * stays `"cash"` so no refund/Route/reconciliation lane can mistake a collected
  * banknote for a captured card payment.
  */
-export function cashCollectedPatch(order: Record<string, any>): Record<string, any> {
+export function cashCollectedPatch(
+  order: Record<string, any>,
+  completedAtMs: number = Date.now()
+): Record<string, any> {
+  // Whole-patch first-completion gate: a repeated hand-over must not restate
+  // the amount, move the month, or mint a second collection receipt.
+  if (!isFirstCashCompletion(order)) return {};
   const due = Number(order?.cashDuePaise);
   const existing =
     order?.payment && typeof order.payment === "object" && !Array.isArray(order.payment)
       ? order.payment
       : {};
   const collectedAt = FieldValue.serverTimestamp();
+  // The hand-over IS the settlement event: move the month key to the instant
+  // the cash changed hands, in the same write as the collection evidence.
+  const settlementPatch = codCompletionSettlementPatch(order, completedAtMs);
+  if (!settlementPatch) return {};
   return {
     payment: {
       ...existing,
@@ -86,9 +106,11 @@ export function cashCollectedPatch(order: Record<string, any>): Record<string, a
     paymentStatus: "paid",
     cashCollectedPaise: due,
     cashCollectedAt: collectedAt,
+    cashCollectedAtMs: completedAtMs,
     // M8 r4: receipt may claim "Collected" only with the server stamp written
     // in the same patch as the collected amount.
     receiptEvidence: receiptEvidenceStamp("cash", due),
+    ...settlementPatch,
   };
 }
 
@@ -110,6 +132,7 @@ export async function verifyDeliveryOtp(params: VerifyDeliveryOtpParams): Promis
     throw new DeliveryOtpError("TRANSACTION_UNAVAILABLE", "Delivery handover requires transactional storage", 503);
   }
   const orderRef = db.collection("orders").doc(orderId);
+  let statementFlag: CashCompletionAfterStatement | null = null;
   const outcome = await db.runTransaction(async (transaction) => {
     const snapshot = await transaction.get(orderRef);
     if (!snapshot.exists) throw new DeliveryOtpError("ORDER_NOT_FOUND", "Order not found", 404);
@@ -175,6 +198,16 @@ export async function verifyDeliveryOtp(params: VerifyDeliveryOtpParams): Promis
       return { kind: "invalid" as const, attempts, locked };
     }
     const isCashOrder = order.paymentChannel === "cash";
+    const cashPatch = isCashOrder ? cashCollectedPatch(order, now) : {};
+    if (Object.keys(cashPatch).length > 0) {
+      try {
+        // All transaction reads precede the write. An unavailable statement
+        // lookup is logged, never allowed to block the physical hand-over.
+        statementFlag = await cashCompletionAfterStatementInTx(transaction, order, now);
+      } catch (err: any) {
+        console.error(`[Settlements] Statement check failed for cash hand-over ${orderRef.id}:`, err?.message || err);
+      }
+    }
     transaction.set(orderRef, {
       deliveryOtpAttempts: 0, deliveryOtpLockedUntil: null,
       deliveryOtpHash: null, deliveryOtp: null,
@@ -190,8 +223,15 @@ export async function verifyDeliveryOtp(params: VerifyDeliveryOtpParams): Promis
       // COD order becomes paid — and it is recorded as CASH, never as a
       // gateway capture: no `capturedAmountPaise`, no `paymentChannel`
       // rewrite, and the server's own `cashDuePaise` is the amount recorded.
-      ...(isCashOrder ? cashCollectedPatch(order) : {}),
+      ...cashPatch,
+      ...(statementFlag ? cashCompletionFlagPatch(statementFlag) : {}),
     }, { merge: true });
+    if (statementFlag) {
+      transaction.set(
+        cashCompletionAuditRef(statementFlag),
+        cashCompletionAuditRecord(statementFlag)
+      );
+    }
     return { kind: "delivered" as const };
   });
   if (outcome.kind === "invalid") {
@@ -206,5 +246,6 @@ export async function verifyDeliveryOtp(params: VerifyDeliveryOtpParams): Promis
   if (outcome.kind === "invalid") {
     throw new DeliveryOtpError("DELIVERY_OTP_INVALID", "Invalid Delivery OTP. Please verify the code on the customer screen.", 400);
   }
+  if (statementFlag) logCashCompletionAfterStatement(statementFlag);
   return { success: true, orderId: orderRef.id, deliveredAt: new Date().toISOString() };
 }
