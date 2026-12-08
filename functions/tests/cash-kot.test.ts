@@ -213,6 +213,56 @@ describe("CASH-KOT push on staff acceptance", () => {
     expect(savedDocs["orders/ord_cash_1"].petpoojaOrderId).toBe("pp_ack_1");
   });
 
+  it("pushes a KOT for a PAID counter-UPI walk-in with the existing CARD mapping", async () => {
+    // Counter UPI is collected at till entry, so this order is paid at birth
+    // (never a gateway capture). resolveKotType already maps this shape to
+    // payment_type CARD / collect_cash 0.00 — the gate only has to admit it.
+    const paidUpi = {
+      ...savedDocs["orders/ord_cash_1"],
+      customerId: "cust_walkin",
+      userId: "cust_walkin",
+      walkInActorUid: "staff_uid_1",
+      paymentMethod: "upi",
+      paymentStatus: "completed",
+      payment: { method: "upi", status: "completed" },
+      counterUpiCollectedPaise: 19_900,
+    };
+    savedDocs["orders/ord_cash_1"] = paidUpi;
+    fetchMock.mockResolvedValueOnce(posAck());
+
+    const pushed = await pushKotForCashOrderOnAccept(
+      "ord_cash_1",
+      paidUpi,
+      { ...paidUpi, status: status("PREPARING") }
+    );
+
+    expect(pushed).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const wire = JSON.parse(String(fetchMock.mock.calls[0][1].body));
+    expect(wire.orderinfo.OrderInfo.Order.details.payment_type).toBe("CARD");
+    expect(wire.orderinfo.OrderInfo.Order.details.collect_cash).toBe("0.00");
+    expect(savedDocs["orders/ord_cash_1"].petpoojaOrderId).toBe("pp_ack_1");
+  });
+
+  it("pushes nothing for a walk-in UPI that is not marked paid", async () => {
+    const pendingUpi = {
+      ...savedDocs["orders/ord_cash_1"],
+      customerId: "cust_walkin",
+      userId: "cust_walkin",
+      walkInActorUid: "staff_uid_1",
+      paymentMethod: "upi",
+      paymentStatus: "pending",
+      payment: { method: "upi", status: "pending" },
+    };
+    const pushed = await pushKotForCashOrderOnAccept(
+      "ord_cash_1",
+      pendingUpi,
+      { ...pendingUpi, status: status("PREPARING") }
+    );
+    expect(pushed).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it("pushes exactly once on a direct PLACED -> READY bump", async () => {
     fetchMock.mockResolvedValueOnce(posAck());
 

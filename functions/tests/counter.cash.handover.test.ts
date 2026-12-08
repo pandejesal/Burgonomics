@@ -41,6 +41,7 @@ vi.mock("firebase-admin/messaging", async () => (await __adminModules()).messagi
 vi.mock("firebase-admin/storage", async () => (await __adminModules()).storage);
 vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appCheck);
 import { bumpOrderStatus } from "../src/modules/orders/orderStatus";
+import { counterCashCollectedPatch } from "../src/modules/orders/counterCash.service";
 import { cashDuePaiseOf, statementCashFromOrders } from "../src/modules/settlements/cashEvidence";
 
 const staff = { uid: "staff_c9", role: "branch_staff", branchIds: ["b1"], email: "staff@c9.test" };
@@ -91,6 +92,46 @@ describe("counter cash handover through bumpOrderStatus", () => {
     const after = JSON.stringify(savedDocs[`orders/${id}`]);
     await expect(bumpOrderStatus({ orderId: id, status: "delivered", caller: staff })).rejects.toBeTruthy();
     expect(JSON.stringify(savedDocs[`orders/${id}`])).toBe(after);
+  });
+
+  it("a paid counter-UPI walk-in gets the UPI completion stamp, never a cash stamp", async () => {
+    const id = seed("walkin", {
+      paymentMethod: "upi", paymentStatus: "completed",
+      payment: { method: "upi", status: "completed" },
+      counterUpiCollectedPaise: 10_900,
+      receiptEvidence: { kind: "counter_upi", paise: 10_900, stampedAtMs: 1, by: "server" },
+      settlementEffectiveAtMs: 1_700_000_000_000,
+    });
+    await bumpOrderStatus({ orderId: id, status: "delivered", caller: staff });
+    const o = savedDocs[`orders/${id}`];
+    expect(o.status.code).toBe("PICKED_UP");
+    expect(o.receiptEvidence.kind).toBe("counter_upi");
+    expect(typeof o.counterUpiCompletedAtMs).toBe("number");
+    expect(o.settlementEffectiveAtMs).toBe(1_700_000_000_000);
+    expect(o).not.toHaveProperty("cashCollectedPaise");
+    expect(o).not.toHaveProperty("cashCompletedAtMs");
+  });
+
+  it("the cash hand-over patch output is byte-identical to the pre-UPI shape", () => {
+    const order = {
+      customerId: "cust_1", paymentChannel: "cash", paymentMethod: "cod",
+      status: { code: "READY_FOR_PICKUP" }, pricing: { grandTotal: 109 },
+    };
+    const patch: any = counterCashCollectedPatch(order, { uid: "staff_c9" }, "PICKED_UP", 1_700_000_000_000);
+    // Only the server clock is variable; compare the rest of the payload exactly.
+    expect({ ...patch, receiptEvidence: { ...patch.receiptEvidence, stampedAtMs: 0 } }).toEqual({
+      cashCollectedPaise: 10_900,
+      cashDuePaise: 10_900,
+      cashCollectedAtMs: 1_700_000_000_000,
+      paymentStatus: "paid",
+      payment: { method: "cod", status: "completed", cashCollectedPaise: 10_900 },
+      receiptEvidence: {
+        kind: "cash", paise: 10_900, stampedAtMs: 0, by: "server",
+        source: "counter_handover", staffUid: "staff_c9", handover: "PICKED_UP",
+      },
+      settlementEffectiveAtMs: 1_700_000_000_000,
+      cashCompletedAtMs: 1_700_000_000_000,
+    });
   });
 
   it("a cancelled order and an online order never record cash", async () => {

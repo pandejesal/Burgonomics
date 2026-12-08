@@ -52,9 +52,58 @@ describe("walk-in payment progression", () => {
     expect(JSON.stringify(documents["orders/walkin"])).toBe(before);
   });
 
-  it("allows pending COD to enter the kitchen", async () => {
+  it("allows pending COD to enter the kitchen (cash hand-over semantics unchanged)", async () => {
     documents["orders/walkin"].paymentMethod = "cod";
     documents["orders/walkin"].payment = { method: "cod", status: "pending" };
     await expect(bumpOrderStatus({ orderId: "walkin", status: "accepted" })).resolves.toMatchObject({ status: { code: "CONFIRMED" } });
+  });
+
+  it("lets a PAID counter-UPI walk-in move through accepted / preparing / ready", async () => {
+    Object.assign(documents["orders/walkin"], {
+      paymentStatus: "completed",
+      payment: { method: "upi", status: "completed" },
+      counterUpiCollectedPaise: 10_900,
+      walkInActorUid: "staff_uid",
+    });
+    await expect(bumpOrderStatus({ orderId: "walkin", status: "accepted" })).resolves.toMatchObject({ status: { code: "CONFIRMED" } });
+    await expect(bumpOrderStatus({ orderId: "walkin", status: "preparing" })).resolves.toMatchObject({ status: { code: "PREPARING" } });
+    await expect(bumpOrderStatus({ orderId: "walkin", status: "ready" })).resolves.toMatchObject({ status: { code: "READY_FOR_PICKUP" } });
+  });
+
+  it("stamps counterUpiCompletedAtMs at terminal hand-over without moving the entry month", async () => {
+    Object.assign(documents["orders/walkin"], {
+      fulfillment: "takeaway",
+      orderType: "takeaway",
+      paymentStatus: "completed",
+      payment: { method: "upi", status: "completed" },
+      counterUpiCollectedPaise: 10_900,
+      walkInActorUid: "staff_uid",
+      settlementEffectiveAtMs: 1_700_000_000_000,
+    });
+    const before = Date.now();
+    await expect(bumpOrderStatus({ orderId: "walkin", status: "delivered" })).resolves.toMatchObject({ status: { code: "PICKED_UP" } });
+    const stamped = Number(documents["orders/walkin"].counterUpiCompletedAtMs);
+    expect(Number.isSafeInteger(stamped)).toBe(true);
+    expect(stamped).toBeGreaterThanOrEqual(before);
+    expect(documents["orders/walkin"].settlementEffectiveAtMs).toBe(1_700_000_000_000);
+    expect(documents["orders/walkin"]).not.toHaveProperty("cashCollectedPaise");
+    expect(documents["orders/walkin"]).not.toHaveProperty("paymentChannel");
+  });
+
+  it("a paid counter-UPI cancel keeps counter semantics — no gateway refund is invented", async () => {
+    Object.assign(documents["orders/walkin"], {
+      paymentStatus: "completed",
+      payment: { method: "upi", status: "completed" },
+      counterUpiCollectedPaise: 10_900,
+      walkInActorUid: "staff_uid",
+    });
+    await expect(bumpOrderStatus({ orderId: "walkin", status: "cancelled" })).resolves.toMatchObject({ status: { code: "CANCELLED" } });
+    const after: any = documents["orders/walkin"];
+    expect(after.petpoojaCancelStatus).toBe("pending");
+    expect(after.petpoojaCancelReasonClass).toBe("order_cancelled");
+    expect(after.paymentStatus).toBe("completed");
+    expect(after).not.toHaveProperty("paymentChannel");
+    expect(after).not.toHaveProperty("refundStatus");
+    expect(after).not.toHaveProperty("refundId");
   });
 });

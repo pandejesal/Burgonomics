@@ -378,6 +378,21 @@ function isCashCompleted(order: any): boolean {
   return CASH_COMPLETED_STATUSES.has(statusCodeOf(order).toLowerCase());
 }
 
+/**
+ * Counter-UPI is paid at till entry, so its amount lives in its OWN server
+ * stamp (`counterUpiCollectedPaise`) — never in `cashCollectedPaise`. Prefer it
+ * for branch-UPI rows; legacy rows without it keep the old cash resolver, so
+ * commission, rounding and the cash path are unchanged. A stamped zero is a
+ * real zero-due bill, not an ambiguous amount.
+ */
+function resolveBranchUpiAmount(order: any) {
+  const stamped = Number(order?.counterUpiCollectedPaise);
+  if (Number.isFinite(stamped) && stamped >= 0) {
+    return { paise: Math.round(stamped), ambiguous: false, source: "counter_upi_stamp" };
+  }
+  return resolveCashAmount(order);
+}
+
 /** The gateway capture amount; falls back to the priced total it billed. */
 function collectedPaiseOf(order: any): number {
   const captured = Number(order?.payment?.capturedAmountPaise);
@@ -675,9 +690,9 @@ export function summarizeSettlementOrders(
     const tender = tenderMethod(order);
     if (tender === "upi" && order?.customerId === WALK_IN_CUSTOMER_ID) {
       if (isCashCompleted(order)) {
-        // Unit-safe: an explicit paise field wins; a bare legacy total is
-        // resolved against the row's own line/pricing evidence or excluded.
-        const amount = resolveCashAmount(order);
+        // Unit-safe: the server's counter-UPI entry stamp wins; a legacy row
+        // without it falls back to the existing cash amount resolver.
+        const amount = resolveBranchUpiAmount(order);
         if (amount.ambiguous) {
           cashAmountAmbiguousOrders += 1;
         } else {

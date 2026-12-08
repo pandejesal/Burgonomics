@@ -441,6 +441,7 @@ service cloud.firestore {
         // diff().affectedKeys() reports leaf paths, so naming only `payment`
         // does NOT cover `payment.capturedAmountPaise` (nested or literal).
         'cashCollectedPaise', 'payment.capturedAmountPaise', 'receiptEvidence',
+        'counterUpiCollectedPaise', 'counterUpiCompletedAtMs',
         // r2 P1: the POS-cancel queue (lease, attempts, outcome and reason) is
         // server-only. A client must not plant a 'cancelled' outcome to silence
         // a live kitchen ticket, nor clear a lease to double-send a cancel.

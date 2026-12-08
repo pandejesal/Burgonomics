@@ -45,6 +45,7 @@ const TOKENS = { brand: tokenFor(BRAND), owner: tokenFor(OWNER) };
 
 const str = (v: string) => ({ stringValue: v });
 const bool = (v: boolean) => ({ booleanValue: v });
+const num = (v: number) => ({ integerValue: String(v) });
 
 async function seed(path: string, fields: Record<string, any>): Promise<void> {
   const res = await fetch(`${BASE}/${path}`, {
@@ -58,6 +59,15 @@ async function seed(path: string, fields: Record<string, any>): Promise<void> {
 async function patchAs(path: string, token: string, field: string, value: any): Promise<number> {
   const res = await fetch(`${BASE}/${path}?updateMask.fieldPaths=${encodeURIComponent(field)}`, {
     method: "PATCH",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ fields: { [field]: value } }),
+  });
+  return res.status;
+}
+
+async function createAs(token: string, documentId: string, field: string, value: any): Promise<number> {
+  const res = await fetch(`${BASE}/orders?documentId=${encodeURIComponent(documentId)}`, {
+    method: "POST",
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
     body: JSON.stringify({ fields: { [field]: value } }),
   });
@@ -114,4 +124,22 @@ describe("walkInActorUid is server-owned on order updates", () => {
   it("still allows the ordinary notes edit staff really perform", async () => {
     expect(await patchAs(`orders/${ORDER}`, TOKENS.owner, "notes", str("updated"))).toBe(200);
   });
+});
+
+describe("counter-UPI money facts are server-owned", () => {
+  const moneyFields = ["counterUpiCollectedPaise", "counterUpiCompletedAtMs", "settlementEffectiveAtMs"];
+  const roles = [
+    ["brand owner", TOKENS.brand],
+    ["branch owner", TOKENS.owner],
+  ] as const;
+
+  for (const [label, token] of roles) {
+    it.each(moneyFields)("denies a %s creating %s on an order", async (field) => {
+      expect(await createAs(token, `order_c11_${field}_${label.replace(/\s/g, "_")}`, field, num(12_345))).toBe(403);
+    });
+
+    it.each(moneyFields)("denies a %s updating %s on an order", async (field) => {
+      expect(await patchAs(`orders/${ORDER}`, token, field, num(99_999))).toBe(403);
+    });
+  }
 });

@@ -24,6 +24,7 @@ import {
   type CashCompletionAfterStatement,
 } from "../settlements/cashCompletion";
 import { counterCashCollectedPatch } from "./counterCash.service";
+import { counterUpiCompletionPatch } from "../settlements/counterUpiCompletion";
 
 /**
  * Server-side KDS order-status bump. Mirrors the partner
@@ -425,6 +426,11 @@ export async function bumpOrderStatus(params: BumpOrderStatusParams) {
           tx.set(cashCompletionAuditRef(statementFlag), cashCompletionAuditRecord(statementFlag));
         }
       }
+      // Counter-UPI money was already collected at till entry. Its terminal
+      // hand-over only records WHEN the sale became countable; never move the
+      // entry-month `settlementEffectiveAtMs` and never write a cash stamp.
+      const counterUpiPatch = counterUpiCompletionPatch(freshOrder, completedAtMs);
+      if (counterUpiPatch) Object.assign(writePayload, counterUpiPatch);
     }
     tx.update(orderRef, writePayload);
   });

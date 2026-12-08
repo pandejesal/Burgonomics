@@ -1350,6 +1350,32 @@ export function isCashOrPayAtStoreOrder(order: any): boolean {
   return method === "cod" || method === "cash";
 }
 
+/**
+ * Counter UPI is collected AT TILL ENTRY, so a paid walk-in UPI order needs
+ * the same staff-acceptance KOT lane as cash: it never reaches the Razorpay
+ * capture webhook. The wire mapping is ALREADY handled by `resolveKotType` —
+ * this exact shape (cust_walkin + a real walk-in actor + `paymentStatus:
+ * "completed"` + upi/card/razorpay tender) resolves to `payment_type: CARD`
+ * with `collect_cash` 0.00. No new payment type or financial change belongs
+ * here. A bare `payment.method: "upi"` label is not enough: a pending walk-in
+ * still waits for money and prints no ticket.
+ */
+function isPaidCounterUpiWalkIn(order: any): boolean {
+  if (order?.customerId !== "cust_walkin") return false;
+  if (String(order?.paymentStatus ?? "").trim().toLowerCase() !== "completed") return false;
+  const tender = String(order?.paymentMethod ?? order?.payment?.method ?? "").trim().toLowerCase();
+  if (!["upi", "card", "razorpay"].includes(tender)) return false;
+  const actor =
+    typeof order?.walkInActorUid === "string" && order.walkInActorUid.trim()
+      ? order.walkInActorUid.trim()
+      : typeof order?.userId === "string" &&
+          order.userId.trim() &&
+          order.userId !== "cust_walkin"
+        ? order.userId.trim()
+        : "";
+  return actor !== "";
+}
+
 /** Statuses that never warrant a KOT even as a first departure from PLACED. */
 function statusCodeOf(order: any): string {
   return String(
@@ -1441,9 +1467,10 @@ export function hasRecordedPosAcceptance(order: any): boolean {
 }
 
 /**
- * The one transition that may push a cash KOT: the FIRST departure from PLACED
- * into any non-terminal, non-cancelled status (the KDS accept bump normally
- * lands on PREPARING; a direct PLACED → READY or CONFIRMED must not silently
+ * The one transition that may push a cash/PAID-counter-UPI KOT: the FIRST
+ * departure from PLACED into any non-terminal, non-cancelled status (the KDS
+ * accept bump normally lands on PREPARING; a direct PLACED → READY or CONFIRMED
+ * must not silently
  * skip the ticket). Both snapshots are required, so an unrelated update
  * (totals, rider, notes) or a later bump (PREPARING → READY, DELIVERED,
  * CANCELLED) does nothing.
@@ -1455,7 +1482,7 @@ export function isCashKotAcceptTransition(before: any, after: any): boolean {
   // acceptance.
   if (!afterCode || afterCode === "PLACED") return false;
   if (isCancelledOrTerminal(after)) return false;
-  return isCashOrPayAtStoreOrder(after);
+  return isCashOrPayAtStoreOrder(after) || isPaidCounterUpiWalkIn(after);
 }
 
 /**

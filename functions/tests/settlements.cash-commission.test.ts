@@ -185,6 +185,50 @@ describe("cash commission (owner decision 2026-12-06)", () => {
     expect(pendingWalkInUpi.cashCommissionTotalPaise).toBe(0);
   });
 
+  it("keeps the cash summary byte-identical (no counter-UPI leakage)", () => {
+    expect(summarizeSettlementOrders([cashOrder()], scope)).toEqual(
+      summaryOf({
+        cashCollectedPaise: 20_000,
+        cashOrders: 1,
+        cashCommissionBasePaise: 19_048,
+        cashCommissionPaise: 952,
+        cashCommissionGstPaise: 171,
+        cashCommissionTotalPaise: 1_123,
+        cashAmountAmbiguousOrders: 0,
+        refundEvidenceMissingOrders: 0,
+        ordersScanned: 1,
+      })
+    );
+  });
+
+  it("counts a paid counter-UPI sale in its ENTRY month from its own stamp", () => {
+    const entryMs = NOV.startMs + 5 * 60_000;
+    const paidAtEntry = cashOrder({
+      id: "ord_upi_entry",
+      paymentMethod: "upi",
+      customerId: "cust_walkin",
+      paymentStatus: "completed",
+      payment: { method: "upi", status: "completed" },
+      counterUpiCollectedPaise: 20_000,
+      receiptEvidence: { kind: "counter_upi", paise: 20_000, stampedAtMs: entryMs, by: "server" },
+      settlementEffectiveAtMs: entryMs,
+      // A stale cash field must never be reused for a UPI order.
+      cashCollectedPaise: 999_999,
+    });
+    const summary = summarizeSettlementOrders([paidAtEntry], scope);
+    expect(summary.branchUpiOrders).toBe(1);
+    expect(summary.branchUpiCollectedPaise).toBe(20_000);
+    expect(summary.cashOrders).toBe(0);
+    expect(summary.cashCollectedPaise).toBe(0);
+    // Owner decision: the month is the till-entry month, never the hand-over.
+    const dec = settlementMonthBounds("2026-12");
+    expect(
+      summarizeSettlementOrders([paidAtEntry], {
+        branchId: "br_a", startMs: dec.startMs, endMs: dec.endMs,
+      }).branchUpiOrders
+    ).toBe(0);
+  });
+
   it("commissions a completed branch-UPI counter sale exactly like cash", () => {
     const walkInUpi = summarizeSettlementOrders(
       [cashOrder({ paymentMethod: "upi", customerId: "cust_walkin" })],

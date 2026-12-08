@@ -7,7 +7,7 @@
  * or `cashCollectedPaise`, so a client can never plant it on its own. Legacy
  * orders without the stamp render a neutral order total.
  */
-export type ReceiptEvidenceKind = "capture" | "cash";
+export type ReceiptEvidenceKind = "capture" | "cash" | "counter_upi";
 
 export interface ReceiptEvidence {
   kind: ReceiptEvidenceKind;

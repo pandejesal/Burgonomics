@@ -148,17 +148,67 @@ describe("walk-in creation", () => {
     await expect(create()).rejects.toBeDefined();
     expect(orders()).toHaveLength(0);
   });
-  it.each(["cash", "upi"] as const)("keeps %s pending without capture markers", async (tender) => {
-    const result = await createWalkIn("staff", { ...input(), tender });
+  it("keeps cash pending without capture markers (byte-unchanged cash path)", async () => {
+    const result = await createWalkIn("staff", input());
     const order = state.docs[`orders/${result.orderId}`];
     expect(order.paymentStatus).toBe("pending");
-    expect(order.payment.status).toBe("pending");
-    expect(order.paymentMethod).toBe(tender === "cash" ? "cod" : "upi");
+    expect(order.payment).toEqual({ method: "cod", status: "pending" });
+    expect(order.paymentMethod).toBe("cod");
     expect(order.items[0]).toMatchObject({ productId: "p1", petpoojaItemId: "pos1", name: "Burger", price: 100 });
     expect(order).not.toHaveProperty("paymentChannel");
     expect(order).not.toHaveProperty("paidAt");
     expect(order.payment).not.toHaveProperty("capturedAmountPaise");
+    expect(order).not.toHaveProperty("counterUpiCollectedPaise");
+    expect(order).not.toHaveProperty("receiptEvidence");
+    expect(order).not.toHaveProperty("counterUpiCompletedAtMs");
     expect(result.settlementAvailable).toBe(false);
+  });
+
+  it("records UPI as paid at till entry with counter_upi evidence and no cash stamp", async () => {
+    const before = Date.now();
+    const result = await createWalkIn("staff", { ...input(), tender: "upi" });
+    const order = state.docs[`orders/${result.orderId}`];
+    expect(result.paymentStatus).toBe("completed");
+    expect(order.paymentStatus).toBe("completed");
+    expect(order.payment).toEqual({ method: "upi", status: "completed" });
+    expect(order.paymentMethod).toBe("upi");
+    expect(order.customerId).toBe("cust_walkin");
+    expect(order.walkInActorUid).toBe("staff");
+    expect(order.counterUpiCollectedPaise).toBe(10_000);
+    expect(order.receiptEvidence).toMatchObject({
+      kind: "counter_upi", paise: 10_000, by: "server",
+    });
+    expect(order.receiptEvidence.stampedAtMs).toBeGreaterThanOrEqual(before);
+    expect(order.settlementEffectiveAtMs).toBeGreaterThanOrEqual(before);
+    // The completion stamp belongs to the TERMINAL hand-over, not to entry.
+    expect(order).not.toHaveProperty("counterUpiCompletedAtMs");
+    expect(order).not.toHaveProperty("cashCollectedPaise");
+    expect(order).not.toHaveProperty("cashCompletedAtMs");
+    expect(order).not.toHaveProperty("paymentChannel");
+    expect(order.payment).not.toHaveProperty("capturedAmountPaise");
+    expect(result.settlementAvailable).toBe(false);
+  });
+
+  it("stamps a zero-due counter UPI as completed with zero-paise evidence", async () => {
+    state.docs["products/p1"].price = 0;
+    const result = await createWalkIn("staff", { ...input(), tender: "upi", expectedTotalPaise: 0 });
+    const order = state.docs[`orders/${result.orderId}`];
+    expect(result.paymentStatus).toBe("completed");
+    expect(order.counterUpiCollectedPaise).toBe(0);
+    expect(order.receiptEvidence).toMatchObject({ kind: "counter_upi", paise: 0, by: "server" });
+  });
+
+  it("replays a paid UPI receipt without rebuilding a pending one; a different tender conflicts", async () => {
+    const first = await createWalkIn("staff", { ...input(), tender: "upi" });
+    expect(first.paymentStatus).toBe("completed");
+    const replay = await createWalkIn("staff", { ...input(), tender: "upi" });
+    expect(replay).toEqual({ ...first, replayed: true });
+    expect(replay.paymentStatus).toBe("completed");
+    expect(orders()).toHaveLength(1);
+    await expect(createWalkIn("staff", input())).rejects.toMatchObject({
+      statusCode: 409, code: "IDEMPOTENCY_CONFLICT",
+    });
+    expect(orders()).toHaveLength(1);
   });
   it("refuses delivery explicitly", async () => {
     await expect(createWalkIn("staff", { ...input(), orderType: "delivery" })).rejects.toMatchObject({ statusCode: 422 });

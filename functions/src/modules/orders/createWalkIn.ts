@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 import type { PricingBreakdown, PricingLineItem, SnapshotProduct } from "../payments/pricing.engine";
+import { receiptEvidenceStamp } from "../payments/receiptEvidence";
 import {
   assertWalkInScope,
   priceWalkInLines,
@@ -25,7 +26,7 @@ export interface WalkInReceipt {
   orderId: string;
   replayed: boolean;
   status: { code: "PLACED"; label: "Order placed"; kind: "upcoming"; terminal: false };
-  paymentStatus: "pending";
+  paymentStatus: "pending" | "completed";
   totals: PricingBreakdown;
   settlementAvailable: false;
   /** The REAL outlet this order belongs to (never a client guess). */
@@ -215,11 +216,17 @@ export async function createWalkIn(actorUid: string, raw: unknown): Promise<Walk
           totals
         );
       }
+      // Owner decision 2026-12-08: counter UPI is collected AT TILL ENTRY —
+      // staff confirms the customer's UPI before ringing the order. This create
+      // write is therefore the payment event: the order is born paid and its
+      // settlement month is the entry month. Cash keeps its existing
+      // hand-over-at-delivery semantics unchanged.
+      const counterUpi = input.tender === "upi";
       const receipt: WalkInReceipt = {
         orderId,
         replayed: false,
         status: placed,
-        paymentStatus: "pending",
+        paymentStatus: counterUpi ? "completed" : "pending",
         totals,
         settlementAvailable: false,
         branchId: input.branchId,
@@ -236,7 +243,7 @@ export async function createWalkIn(actorUid: string, raw: unknown): Promise<Walk
         typeof branch.name === "string" && branch.name.trim() ? branch.name.trim() : "";
       const city =
         typeof branch.city === "string" && branch.city.trim() ? branch.city.trim() : "";
-      const tenderMethod = input.tender === "cash" ? "cod" : "upi";
+      const tenderMethod = counterUpi ? "upi" : "cod";
       // cycle 9c: same approved cash semantics as createCashOrder.ts —
       // the server's placed instant, confirmed, never unresolved.
       const placedAtMs = Date.now();
@@ -263,8 +270,21 @@ export async function createWalkIn(actorUid: string, raw: unknown): Promise<Walk
         items: lines,
         status: placed,
         paymentMethod: tenderMethod,
-        paymentStatus: "pending",
-        payment: { method: tenderMethod, status: "pending" },
+        // "completed" (NOT "paid"/"captured"): orderPush.paidWalkIn and the
+        // unsettled-walk-in gate both key on this exact spelling. No
+        // `paymentChannel` — only "razorpay" would claim a gateway capture.
+        paymentStatus: counterUpi ? "completed" : "pending",
+        payment: { method: tenderMethod, status: counterUpi ? "completed" : "pending" },
+        ...(counterUpi
+          ? {
+              // Server-priced amount, deliberately NOT `cashCollectedPaise`:
+              // that field belongs to the cash hand-over ledger. The month is
+              // already the entry month via `settlementEffectiveAtMs`; the
+              // terminal hand-over stamp is added on completion in orderStatus.
+              counterUpiCollectedPaise: totals.split.totalAmountPaise,
+              receiptEvidence: receiptEvidenceStamp("counter_upi", totals.split.totalAmountPaise),
+            }
+          : {}),
         settlementEffectiveAtMs: placedAtMs,
         settlementCaptureState: "confirmed",
         settlementCaptureUnresolved: false,
