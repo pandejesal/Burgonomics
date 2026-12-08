@@ -148,14 +148,21 @@ async function readAdminRegistry(uid: string): Promise<AdminRegistryRow | null> 
     // The registry row is the ONLY scope source. `users/{uid}` is
     // client-writable in provisioning flows and must never supply branches.
     const hasArrayScope = Array.isArray(data.branchIds);
-    const legacyScope = typeof data.branchId === "string" && data.branchId ? [data.branchId] : [];
+    // Legacy rows carry the outlet in `branchId` or (older partner writes) in
+    // `assignedStoreId`. Both are registry fields, never `users/{uid}` fields.
+    const singularScope = (field: unknown): string[] =>
+      typeof field === "string" && field ? [field] : [];
+    const legacyScope = [
+      ...singularScope(data.branchId),
+      ...singularScope(data.assignedStoreId),
+    ];
     return {
       exists: true,
       role: typeof data.role === "string" ? data.role : undefined,
       active: data.active,
       // A PRESENT array is authoritative even when all of its entries are
-      // garbage (then the scope is empty); the singular field is only a fallback
-      // for rows that never had an array.
+      // garbage (then the scope is empty); singular fields are only fallbacks
+      // for rows that never had an array, in branchId -> assignedStoreId order.
       branchIds: hasArrayScope ? nonEmptyStringArray(data.branchIds) : legacyScope,
     };
   } catch (err: any) {
@@ -370,8 +377,10 @@ function callerBranchIds(caller: StaffCaller | undefined): string[] {
  *   `ALLOW_LEGACY_CLAIM_ADMIN` only exists to seed the first operator through
  *   `requireRole`. On shared customer/staff routes an unverified claim is
  *   reduced to the CUSTOMER lane (no staff role, no branches) and logged, so it
- *   cannot open branch topics; a failed registry read always denies because
- *   without the row we cannot prove the caller is not staff.
+ *   cannot open branch topics; a failed registry read denies ONLY a staff
+ *   claim — a plain customer still reaches its own ticket paths (a Firestore
+ *   blip must not lock the customer lane), since no claim grants it staff
+ *   privilege on that path.
  *
  * Scope only: branch enforcement stays in the ticket/topic services, which
  * already own the branch matrices and run on the attached registry caller.
@@ -395,9 +404,14 @@ export async function requireAuthWithStaffRegistryScope(
 
   const registry = await readAdminRegistry(uid);
   if (!registry) {
-    // The read failed: we cannot prove "no admins row", so this is never a
-    // customer pass-through.
-    res.status(403).json({ error: "Forbidden: Insufficient privileges for this operation" });
+    // Read failure: only a caller CLAIMING staff loses access. A plain customer
+    // has no staff privilege to lose, so it keeps its own ticket/topic lane
+    // rather than being locked out by a datastore blip.
+    if (hasStaffClaim) {
+      res.status(403).json({ error: "Forbidden: Insufficient privileges for this operation" });
+      return;
+    }
+    next();
     return;
   }
 
@@ -437,7 +451,9 @@ export async function requireAuthWithStaffRegistryScope(
 
   const registryRole = registry.role;
   const isRegistryStaff = registryRole !== undefined && STAFF_ROLES.includes(registryRole);
-  if (registry.active === false && (isRegistryStaff || hasStaffClaim)) {
+  // An EXPLICIT suspension on the registry row denies everyone, including a
+  // non-staff role: there is no lane in which a suspended account acts.
+  if (registry.active === false) {
     suspended();
     return;
   }

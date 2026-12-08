@@ -19,6 +19,7 @@ interface RegistryRow {
   active?: boolean;
   branchIds?: unknown;
   branchId?: string;
+  assignedStoreId?: string;
 }
 
 const h = vi.hoisted(() => {
@@ -64,6 +65,9 @@ const h = vi.hoisted(() => {
                         active: row.active,
                         ...(row.branchIds !== undefined ? { branchIds: row.branchIds } : {}),
                         ...(row.branchId !== undefined ? { branchId: row.branchId } : {}),
+                        ...(row.assignedStoreId !== undefined
+                          ? { assignedStoreId: row.assignedStoreId }
+                          : {}),
                       }
                     : undefined,
               };
@@ -278,10 +282,39 @@ describe("requireAuthWithStaffRegistryScope — shared customer/staff routes", (
     expect(h.state.reads).toEqual(["admins/staff_1"]);
   });
 
-  it("registry read failure fails closed for a possible staff caller without a claim", async () => {
+  it("registry read failure does NOT lock a plain customer out of its ticket lane", async () => {
     h.state.throwOnAdminRead = true;
-    const { res, next } = await invoke("noRole");
+    for (const tokenName of ["customer", "noRole"]) {
+      h.state.reads = [];
+      const token = h.state.tokens[tokenName];
+      const { req, res, next } = await invoke(tokenName);
+
+      expect(next).toHaveBeenCalledTimes(1);
+      expect(res.status).not.toHaveBeenCalled();
+      expect(req.user).toBe(token); // no rewrite, no staff scope invented
+      expect(h.state.reads).toEqual([`admins/${token.uid}`]); // no users read either
+    }
+  });
+
+  it("explicit registry active=false denies a non-staff row too", async () => {
+    h.state.adminDoc = { exists: true, role: "customer", active: false };
+    const { req, res, next } = await invoke("customer");
+
     expectDenied(res, next, 403);
+    expect(res.body.code).toBe("ACCOUNT_SUSPENDED");
+    expect(req.user).toBe(h.state.tokens.customer);
+  });
+
+  it("legacy assignedStoreId supplies the registry branch scope", async () => {
+    h.state.adminDoc = {
+      exists: true,
+      role: "branch_staff",
+      assignedStoreId: "B1",
+    };
+    const { req, next } = await invoke("staff");
+
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(req.user).toMatchObject({ role: "branch_staff", branchIds: ["B1"] });
   });
 
   // --- unverified claims are NEVER a staff bootstrap on shared routes --------------

@@ -32,6 +32,7 @@ const h = vi.hoisted(() => {
     inactive: { uid: "staff_inactive", role: "branch_staff", branchIds: ["branch_b"] },
     demoted: { uid: "staff_demoted", role: "branch_staff", branchIds: ["branch_a"] },
     ghostStaff: { uid: "ghost_staff", role: "branch_staff", branchIds: ["branch_a"] },
+    legacyStoreStaff: { uid: "legacy_store_staff", role: "branch_staff", branchIds: ["branch_a"] },
   };
 
   const verifyIdToken = vi.fn(async (token: string) => {
@@ -214,6 +215,7 @@ function seed() {
     "staff_inactive",
     "staff_demoted",
     "ghost_staff",
+    "legacy_store_staff",
     "cust_9",
   ]) {
     h.docs.set(`users/${uid}`, { uid, active: true, fullName: uid });
@@ -227,6 +229,12 @@ function seed() {
   h.docs.set("admins/staff_suspended", { role: "branch_staff", active: false, branchIds: ["branch_b"] });
   h.docs.set("admins/staff_inactive", { role: "branch_staff", active: true, branchIds: ["branch_b"] });
   h.docs.set("admins/staff_demoted", { role: "customer", branchIds: [] });
+  // Legacy registry row: only the singular store field carries the scope.
+  h.docs.set("admins/legacy_store_staff", {
+    role: "branch_staff",
+    active: true,
+    assignedStoreId: "branch_b",
+  });
   h.docs.set("users/staff_inactive", { uid: "staff_inactive", active: false });
 
   h.docs.set("orders/ord_mine", { customerId: "cust_1", branchId: "branch_b" });
@@ -480,6 +488,17 @@ describe("topic routes — subscriptions follow the registry branch scope", () =
       "/notifications/subscribe",
       { token: "device_brand", topics },
       "brandStaleA"
+    );
+    expect(res.status).toBe(200);
+    expect(res.body.subscribed).toEqual(["branch_branch_b_orders", "tickets_escalated"]);
+    expect(res.body.subscribed).not.toContain("branch_branch_a_orders");
+  });
+
+  it("legacy assignedStoreId registry scope still grants the assigned outlet's topics", async () => {
+    const res = await post(
+      "/notifications/subscribe",
+      { token: "device_legacy", topics },
+      "legacyStoreStaff"
     );
     expect(res.status).toBe(200);
     expect(res.body.subscribed).toEqual(["branch_branch_b_orders", "tickets_escalated"]);
