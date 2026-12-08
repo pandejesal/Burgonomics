@@ -78,7 +78,13 @@ vi.mock("firebase-admin/messaging", async () => (await __adminModules()).messagi
 vi.mock("firebase-admin/storage", async () => (await __adminModules()).storage);
 vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appCheck);
 
-import { resolveTicket, resolveTicketNote, addTicketMessage, escalateTicket } from "../src/modules/tickets/tickets.service";
+import {
+  createTicket,
+  resolveTicket,
+  resolveTicketNote,
+  addTicketMessage,
+  escalateTicket,
+} from "../src/modules/tickets/tickets.service";
 import { config } from "../src/config/env";
 
 const BRANCH_A_TICKET = (id: string) => ({
@@ -279,5 +285,91 @@ describe("assertTicketBranchAccess fail-closed contract (Loop 7 hardening)", () 
       })
     ).rejects.toMatchObject({ code: "TICKET_FORBIDDEN", statusCode: 403 });
     expect(savedDocs["support_tickets/tk_scope_l2"].timeline).toBeUndefined();
+  });
+});
+
+describe("createTicket — the registry-scoped caller owns the new ticket's branch", () => {
+  const prevMock = config.mock.paymentGateway;
+  const baseInput = (over: Record<string, any> = {}) => ({
+    customerName: "Store Staff",
+    branchId: "branch_a",
+    category: "general_inquiry" as const,
+    subject: "Counter question about today's order",
+    description: "Please check the counter receipt.",
+    ...over,
+  });
+  const ticketDocs = () => Object.keys(savedDocs).filter((p) => p.startsWith("support_tickets/tkt_"));
+
+  beforeEach(() => {
+    for (const key of Object.keys(savedDocs)) delete savedDocs[key];
+    config.mock.paymentGateway = true;
+  });
+  afterEach(() => {
+    config.mock.paymentGateway = prevMock;
+  });
+
+  it("denies a scoped staff caller on a branch outside its registry scope, before any write", async () => {
+    await expect(
+      createTicket({
+        ...baseInput({ branchId: "branch_b" }),
+        customerId: "staff_1",
+        caller: { uid: "staff_1", role: "branch_staff", branchIds: ["branch_a"] },
+      })
+    ).rejects.toMatchObject({ code: "TICKET_FORBIDDEN", statusCode: 403 });
+    expect(ticketDocs()).toEqual([]);
+  });
+
+  it("allows a scoped staff caller on its own branch", async () => {
+    const created: any = await createTicket({
+      ...baseInput(),
+      customerId: "staff_1",
+      caller: { uid: "staff_1", role: "branch_staff", branchIds: ["branch_a"] },
+    });
+    expect(created.branchId).toBe("branch_a");
+    expect(ticketDocs()).toHaveLength(1);
+  });
+
+  it("denies an attached order outside the staff scope, with no ticket written", async () => {
+    savedDocs["orders/ord_far"] = {
+      customerId: "cust_9",
+      branchId: "branch_b",
+      payment: { razorpayPaymentId: "pay_far" },
+    };
+    // The ticket's own branch is in scope; the ORDER is outside it and cannot
+    // be laundered through an in-scope ticket branch.
+    await expect(
+      createTicket({
+        ...baseInput({ orderId: "ord_far", branchId: "branch_a" }),
+        customerId: "staff_1",
+        caller: { uid: "staff_1", role: "branch_staff", branchIds: ["branch_a"] },
+      })
+    ).rejects.toMatchObject({ statusCode: 403 });
+    expect(ticketDocs()).toEqual([]);
+  });
+
+  it("keeps a customer's own-order ticket on its own branch working", async () => {
+    savedDocs["orders/ord_mine"] = {
+      customerId: "cust_9",
+      branchId: "branch_a",
+      payment: { razorpayPaymentId: "pay_mine" },
+    };
+    const created: any = await createTicket({
+      ...baseInput({ orderId: "ord_mine" }),
+      customerId: "cust_9",
+      caller: { uid: "cust_9", role: "customer" },
+    });
+    expect(created.customerId).toBe("cust_9");
+    expect(created.orderId).toBe("ord_mine");
+    expect(ticketDocs()).toHaveLength(1);
+  });
+
+  it("global ticket roles remain exempt from branch proof", async () => {
+    const created: any = await createTicket({
+      ...baseInput({ branchId: "branch_b" }),
+      customerId: "support_1",
+      caller: { uid: "support_1", role: "support", branchIds: [] },
+    });
+    expect(created.branchId).toBe("branch_b");
+    expect(ticketDocs()).toHaveLength(1);
   });
 });

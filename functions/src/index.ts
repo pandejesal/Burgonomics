@@ -14,6 +14,7 @@ import rateLimit, { ipKeyGenerator } from "express-rate-limit";
 // Security Middleware
 import {
   requireAuth,
+  requireAuthWithStaffRegistryScope,
   optionalAuth,
   optionalAuthWithRevocationCheck,
   requireRole,
@@ -176,7 +177,7 @@ import { drainCouponObligationsScheduled } from "./modules/coupons/couponObligat
 import { dispatchFCM, dispatchFCMWithReport } from "./modules/notifications/fcm.service";
 import { sweepStaleAdmissionReceipts } from "./modules/notifications/triggers";
 import { unregisterDeviceToken } from "./modules/notifications/unregisterToken";
-import { filterSubscribableTopics } from "./modules/notifications/topics";
+import { filterSubscribableTopics, topicCallerFromClaims } from "./modules/notifications/topics";
 import { resolveTopicCaller } from "./modules/notifications/topicCaller";
 import { registerDeviceToken, httpResponseFor } from "./core/deviceTokenRegister";
 import { authorizeDispatch } from "./modules/notifications/registry";
@@ -2624,7 +2625,7 @@ app.post(
 
 app.post(
   "/tickets/create",
-  requireAuth,
+  requireAuthWithStaffRegistryScope,
   validateBody(createTicketSchema),
   // Evidence URLs must point into OUR bucket under the caller's own folder —
   // 400 before any write. See modules/tickets/evidenceUrls.ts for the rule and
@@ -2718,7 +2719,7 @@ app.post(
   }
 );
 
-app.post("/tickets/message", requireAuth, validateBody(ticketMessageSchema), async (req: AuthenticatedRequest, res) => {
+app.post("/tickets/message", requireAuthWithStaffRegistryScope, validateBody(ticketMessageSchema), async (req: AuthenticatedRequest, res) => {
   try {
     // Role is derived from auth claims ONLY. The old req.body.senderRole
     // fallback let any authed caller post as any role to any ticket
@@ -3099,14 +3100,17 @@ app.post("/notifications/preferences", requireAuth, validateBody(updateNotificat
 // Escalation fan-out topics (regional_managers, superadmins, tickets_escalated)
 // were published but UNSUBSCRIBABLE — every push went nowhere. They are now
 // subscribable with role checks; branch topics stay ownership-checked via token.
-app.post("/notifications/subscribe", requireAuth, validateBody(topicSubscriptionSchema), async (req: AuthenticatedRequest, res) => {
+app.post("/notifications/subscribe", requireAuthWithStaffRegistryScope, validateBody(topicSubscriptionSchema), async (req: AuthenticatedRequest, res) => {
   try {
     const { token, topics } = req.body as { token?: string; topics?: string[] };
     if (!token || !Array.isArray(topics) || topics.length === 0) {
       res.status(400).json({ error: "token and non-empty topics[] are required" });
       return;
     }
-    const caller = await resolveTopicCaller(req.user as any);
+    // The registry gate above already replaced req.user's role/branchIds/
+    // isBrandAdmin for staff, so this is a PURE shape normalization of the
+    // post-gate caller — no second, claim-authoritative registry lookup here.
+    const caller = topicCallerFromClaims(req.user);
     // Loop 4/120: branch operational topics are staff-only (customers could
     // attach any branch's KOT/ticket pushes to their own token). SEC-01: staff
     // are also limited to their assigned branchIds (legacy claim shapes and
@@ -3140,14 +3144,16 @@ app.post("/notifications/subscribe", requireAuth, validateBody(topicSubscription
 // Release stale branch topics on account/branch switch or sign-out —
 // otherwise the previous outlet keeps paging this terminal. Same shape,
 // same guards as subscribe.
-app.post("/notifications/unsubscribe", requireAuth, validateBody(topicSubscriptionSchema), async (req: AuthenticatedRequest, res) => {
+app.post("/notifications/unsubscribe", requireAuthWithStaffRegistryScope, validateBody(topicSubscriptionSchema), async (req: AuthenticatedRequest, res) => {
   try {
     const { token, topics } = req.body as { token?: string; topics?: string[] };
     if (!token || !Array.isArray(topics) || topics.length === 0) {
       res.status(400).json({ error: "token and non-empty topics[] are required" });
       return;
     }
-    const caller = await resolveTopicCaller(req.user as any);
+    // Same post-gate caller as subscribe: registry scope only, never the
+    // stale token's branchIds.
+    const caller = topicCallerFromClaims(req.user);
     // Loop 4/120: same staff-only branch-topic filter as subscribe, plus the
     // token-ownership check subscribe already had (unsubscribing someone
     // else's token must 403, not silently detach their kitchen alerts).

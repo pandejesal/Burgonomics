@@ -157,7 +157,12 @@ async function assertCreateOrderBinding(params: {
   if (!orderBranch || orderBranch !== branchId) throw ticketOrderRefusal();
 
   const role = caller?.role;
-  if (role && STAFF_ROLES.has(role)) return; // staff: branch proof above is the boundary
+  if (role && STAFF_ROLES.has(role)) {
+    // The order sits on the ticket's branch (proven above); scoped staff must
+    // hold that branch too. Global ticket roles stay branch-proof-exempt.
+    assertTicketBranchAccess(caller, orderBranch, "attach orders to tickets");
+    return;
+  }
   // Customer caller: the order must be THEIRS. `customerId` is already bound
   // to caller.uid by the caller (see createTicket), so this is the identity
   // the ticket is raised under.
@@ -432,6 +437,7 @@ export async function createTicket(input: CreateTicketInput & { caller?: TicketC
   if (!customerId) {
     throw serviceError("TICKET_INVALID_INPUT", "Ticket create: missing customerId", 400);
   }
+
   const subject = String(input.subject || "").trim();
   const description = String(input.description || "").trim();
   if (subject.length < 4 || subject.length > 120 || description.length < 1 || description.length > 2000) {
@@ -451,6 +457,17 @@ export async function createTicket(input: CreateTicketInput & { caller?: TicketC
       `Ticket create: attachment(s) at index ${unboundAttachments.join(", ")} are not an https URL into support-evidence/${customerId}/ in this project's bucket`,
       400
     );
+  }
+
+  // STAFF-RAISED TICKETS: the body branch is a write target, not a label. The
+  // registry-scoped route caller must hold it; customers keep their existing
+  // identity/own-order binding below. The guard is inert for global ticket
+  // roles (brand_owner/developer/support) and for callers with no staff role.
+  // Kept AFTER input/evidence validation so malformed requests keep their 400,
+  // and BEFORE the write/order binding so a refusal leaves no ticket behind.
+  const creatorRole = typeof input.caller?.role === "string" ? input.caller.role : undefined;
+  if (creatorRole && STAFF_ROLES.has(creatorRole)) {
+    assertTicketBranchAccess(input.caller, input.branchId, "create tickets");
   }
 
   // P1-A: an attached order is a refund target. Prove ownership BEFORE the

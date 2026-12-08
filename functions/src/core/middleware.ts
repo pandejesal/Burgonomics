@@ -350,6 +350,120 @@ function callerBranchIds(caller: StaffCaller | undefined): string[] {
 }
 
 /**
+ * Gate for routes that SERVE BOTH lanes: customers file their own support
+ * tickets/messages and subscribe to their own topics, while staff on the same
+ * paths must act only inside the `admins/{uid}` registry scope.
+ *
+ * `requireRole` cannot be used here — it would lock customers out of the very
+ * routes they legitimately own. Plain `requireAuth` cannot be used either: it
+ * left the token's role/branchIds/isBrandAdmin in charge, so a demoted or
+ * reassigned operator kept the OLD scope until the token expired. This gate
+ * applies `requireRole`'s registry authority to the STAFF lane only:
+ *
+ * - authentication is delegated to `requireAuth` verbatim (same 401 codes);
+ * - a caller with a staff claim OR an `admins/{uid}` row is re-scoped from that
+ *   row (role/branchIds/isBrandAdmin) on a REQUEST-LOCAL snapshot — never on
+ *   the decoded token — and must be active (`users/{uid}.active === true`);
+ * - a plain customer (no staff claim, no registry row) keeps its token object
+ *   untouched and passes straight through;
+ * - a staff claim with NO registry row is NOT a bootstrap exception here:
+ *   `ALLOW_LEGACY_CLAIM_ADMIN` only exists to seed the first operator through
+ *   `requireRole`. On shared customer/staff routes an unverified claim is
+ *   reduced to the CUSTOMER lane (no staff role, no branches) and logged, so it
+ *   cannot open branch topics; a failed registry read always denies because
+ *   without the row we cannot prove the caller is not staff.
+ *
+ * Scope only: branch enforcement stays in the ticket/topic services, which
+ * already own the branch matrices and run on the attached registry caller.
+ */
+export async function requireAuthWithStaffRegistryScope(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  let authenticated = false;
+  await requireAuth(req, res, () => {
+    authenticated = true;
+  });
+  if (!authenticated || !req.user) return; // requireAuth already answered 401
+
+  const decoded = req.user;
+  const uid = decoded.uid;
+  const claimRole = typeof decoded.role === "string" ? decoded.role : undefined;
+  const hasStaffClaim =
+    (claimRole !== undefined && STAFF_ROLES.includes(claimRole)) || decoded.isBrandAdmin === true;
+
+  const registry = await readAdminRegistry(uid);
+  if (!registry) {
+    // The read failed: we cannot prove "no admins row", so this is never a
+    // customer pass-through.
+    res.status(403).json({ error: "Forbidden: Insufficient privileges for this operation" });
+    return;
+  }
+
+  const suspended = (): void => {
+    res.status(403).json({
+      code: "ACCOUNT_SUSPENDED",
+      error: "Forbidden: this account is suspended. Contact a brand owner to restore access.",
+    });
+  };
+
+  if (!registry.exists) {
+    if (hasStaffClaim) {
+      console.warn(
+        `[Auth] UNVERIFIED_CLAIM staff role on a shared route uid=${uid} role=${claimRole ?? "(none)"} ` +
+          `brandClaim=${decoded.isBrandAdmin === true} scope=UNVERIFIED_CLAIM ` +
+          `legacyFlag=${config.auth.allowLegacyClaimAdmin} ` +
+          `env=${process.env.BURGONOMICS_ENV || process.env.NODE_ENV || "unknown"} ` +
+          `— admins/${uid} is missing; the token grants NO staff privilege here. ` +
+          `Reduced to the customer lane: own tickets/messages only, branch topics denied.`
+      );
+      // A suspended account gets no fallback lane either.
+      if (!(await isAccountActive(uid))) {
+        suspended();
+        return;
+      }
+      req.user = {
+        ...decoded,
+        role: "customer",
+        branchIds: [],
+        isBrandAdmin: false,
+      };
+    }
+    // Plain customer (or an unverified claim reduced to the customer lane).
+    next();
+    return;
+  }
+
+  const registryRole = registry.role;
+  const isRegistryStaff = registryRole !== undefined && STAFF_ROLES.includes(registryRole);
+  if (registry.active === false && (isRegistryStaff || hasStaffClaim)) {
+    suspended();
+    return;
+  }
+
+  if (isRegistryStaff || hasStaffClaim) {
+    if (!(await isAccountActive(uid))) {
+      suspended();
+      return;
+    }
+  }
+
+  if (isRegistryStaff || hasStaffClaim) {
+    // A demoted token (registry role customer/none) is stripped as well: the
+    // customer lane must never see the OLD staff role or branch scope.
+    req.user = {
+      ...decoded,
+      role: registryRole ?? "customer",
+      branchIds: registry.branchIds,
+      isBrandAdmin: isBrandRole(registryRole),
+    };
+  }
+
+  next();
+}
+
+/**
  * Branch-level access for branch-keyed (non-order) actions: menu sync,
  * stock pushes, branch reads. Brand admins pass any branch; scoped staff
  * must hold the branch. Anonymous callers are rejected.
