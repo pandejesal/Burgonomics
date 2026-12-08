@@ -266,9 +266,13 @@ beforeEach(() => {
   posFetch.mockClear();
   posMode = "accepted_no_id";
   // F06 + review-5 finding 1: requireRole requires an ACTIVE `users/{uid}`
-  // profile AND a matching `admins/{uid}` registry role.
+  // profile AND a matching `admins/{uid}` registry role; the registry also owns
+  // the branch scope mirrored by the token.
   h.savedDocs["users/staff_kot_1"] = { role: "branch_staff", active: true };
-  h.savedDocs["admins/staff_kot_1"] = { role: "branch_staff" };
+  h.savedDocs["admins/staff_kot_1"] = {
+    role: "branch_staff",
+    branchIds: ["branch_kot_1"],
+  };
   seedBranch();
 });
 

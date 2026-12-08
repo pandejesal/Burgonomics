@@ -286,9 +286,12 @@ beforeEach(() => {
   posFetch.mockClear();
   nextPos = "accepted_id";
   // F06 + review-5 finding 1: ACTIVE users profile AND matching admins registry
-  // role (the registry is the role authority).
+  // role. The registry now also carries the branch scope the token mirrors.
   h.savedDocs["users/staff_kot_idem"] = { role: "branch_staff", active: true };
-  h.savedDocs["admins/staff_kot_idem"] = { role: "branch_staff" };
+  h.savedDocs["admins/staff_kot_idem"] = {
+    role: "branch_staff",
+    branchIds: ["branch_idem_1"],
+  };
 });
 
 describe("POST /petpooja/pushOrder honours the client idempotency key", () => {

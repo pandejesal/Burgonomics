@@ -121,11 +121,19 @@ export async function optionalAuthWithRevocationCheck(
   }
 }
 
+function nonEmptyStringArray(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((id): id is string => typeof id === "string" && id.length > 0)
+    : [];
+}
+
 /** A parsed `admins/{uid}` registry row, or `null` when the read itself failed. */
 interface AdminRegistryRow {
   exists: boolean;
   role?: string;
   active?: unknown;
+  /** Normalized registry scope; an empty array is a real, CLOSED scope. */
+  branchIds: string[];
 }
 
 /**
@@ -135,17 +143,29 @@ interface AdminRegistryRow {
 async function readAdminRegistry(uid: string): Promise<AdminRegistryRow | null> {
   try {
     const snap = await db.collection("admins").doc(uid).get();
-    if (!snap.exists) return { exists: false };
+    if (!snap.exists) return { exists: false, branchIds: [] };
     const data = (snap.data() || {}) as Record<string, unknown>;
+    // The registry row is the ONLY scope source. `users/{uid}` is
+    // client-writable in provisioning flows and must never supply branches.
+    const hasArrayScope = Array.isArray(data.branchIds);
+    const legacyScope = typeof data.branchId === "string" && data.branchId ? [data.branchId] : [];
     return {
       exists: true,
       role: typeof data.role === "string" ? data.role : undefined,
       active: data.active,
+      // A PRESENT array is authoritative even when all of its entries are
+      // garbage (then the scope is empty); the singular field is only a fallback
+      // for rows that never had an array.
+      branchIds: hasArrayScope ? nonEmptyStringArray(data.branchIds) : legacyScope,
     };
   } catch (err: any) {
     console.warn("[Auth] admins registry lookup failed:", err?.message || err);
     return null;
   }
+}
+
+function isBrandRole(role: string | undefined): boolean {
+  return role === "brand_owner" || role === "developer";
 }
 
 /**
@@ -157,6 +177,15 @@ async function readAdminRegistry(uid: string): Promise<AdminRegistryRow | null> 
  * makes a registry-only demotion effective on the next request instead of
  * surviving until the token expires, and it mirrors Firestore's registry-only
  * `hasRole()`.
+ *
+ * SCOPE AUTHORITY (review sweep, "Stale token branch scope"): the same registry
+ * row supplies `role`, `branchIds` (or legacy singular `branchId`) and brand
+ * status. On EVERY registry-present admission those three fields replace the
+ * request caller context before `next()`, so `assertBranchAccess`/
+ * `isBrandAdminClaim` and services never act on a stale token scope. The token
+ * object itself is left intact; only a new request-scoped snapshot is rewritten.
+ * The claim-only bootstrap path is the sole exception: it keeps its UNVERIFIED
+ * token scope and says so in the log.
  *
  * F06: "which role" is not sufficient — the account must also be ACTIVE. The
  * registry row must not carry `active === false` (an explicit suspension mirror)
@@ -178,13 +207,13 @@ export function requireRole(allowedRoles: string[]) {
       return;
     }
 
-    const uid = req.user.uid;
-    const claimRole =
-      typeof req.user.role === "string" ? (req.user.role as string) : undefined;
+    // Keep the decoded token as an identity-only reference. Only the request's
+    // caller context is replaced on admission, never this object.
+    const decoded = req.user;
+    const uid = decoded.uid;
+    const claimRole = typeof decoded.role === "string" ? decoded.role : undefined;
     const isBrandClaim =
-      req.user.isBrandAdmin === true ||
-      claimRole === "brand_owner" ||
-      claimRole === "developer";
+      decoded.isBrandAdmin === true || isBrandRole(claimRole);
 
     // The registry read is the FIRST decision input: claims alone admit nobody.
     const registry = await readAdminRegistry(uid);
@@ -194,7 +223,8 @@ export function requireRole(allowedRoles: string[]) {
     }
 
     // One profile read per admitted staff request; this is the only way to stop
-    // an ALREADY-ISSUED token after the profile was suspended.
+    // an ALREADY-ISSUED token after the profile was suspended. Unchanged by the
+    // scope work: the suspension dual-check lives here and in the registry row.
     const admitIfActive = async (): Promise<void> => {
       if (!(await isAccountActive(uid))) {
         res.status(403).json({
@@ -216,9 +246,14 @@ export function requireRole(allowedRoles: string[]) {
       if (legacyEnabled && claimAdmits) {
         console.warn(
           `[Auth] LEGACY CLAIM ADMIN admission uid=${uid} role=${claimRole ?? "(none)"} ` +
-            `brandClaim=${isBrandClaim} env=${process.env.BURGONOMICS_ENV || process.env.NODE_ENV || "unknown"} ` +
-            `— admins/${uid} registry row is missing. Unset ALLOW_LEGACY_CLAIM_ADMIN once the registry is seeded.`
+            `brandClaim=${isBrandClaim} scope=UNVERIFIED_CLAIM ` +
+            `env=${process.env.BURGONOMICS_ENV || process.env.NODE_ENV || "unknown"} ` +
+            `— admins/${uid} registry row is missing; role/branchIds/isBrandAdmin are UNVERIFIED token claims, ` +
+            `not registry authority. Unset ALLOW_LEGACY_CLAIM_ADMIN once the registry is seeded.`
         );
+        // Bootstrap claim-only caller: leave the token-derived scope EXACTLY as
+        // it is. The warning above marks it unverified; no registry scope exists
+        // to fabricate here.
         await admitIfActive();
         return;
       }
@@ -237,8 +272,7 @@ export function requireRole(allowedRoles: string[]) {
     }
 
     const registryRole = registry.role;
-    const registryIsBrandAdmin =
-      registryRole === "brand_owner" || registryRole === "developer";
+    const registryIsBrandAdmin = isBrandRole(registryRole);
     // The registry role decides. The token claim is NOT consulted for privilege
     // (it may only confirm identity), so a stale brand claim opposite a demoted
     // registry row grants nothing beyond the registry's role — mirroring
@@ -252,6 +286,17 @@ export function requireRole(allowedRoles: string[]) {
       return;
     }
 
+    // Registry-present path ALWAYS overwrites the three privilege/scope fields
+    // on the REQUEST caller. Build a fresh request-scoped object so the decoded
+    // token used for identity (uid/email/auth_time) is never mutated, and a
+    // downstream holder of the original token cannot observe the new scope.
+    req.user = {
+      ...decoded,
+      role: registryRole,
+      branchIds: registry.branchIds,
+      isBrandAdmin: registryIsBrandAdmin,
+    };
+
     await admitIfActive();
   };
 }
@@ -259,8 +304,10 @@ export function requireRole(allowedRoles: string[]) {
 /**
  * Least-privilege caller presented to staff-only services. Services enforce
  * order.branchId ∈ caller.branchIds unless the caller is a brand admin.
- * The HTTP routes ALWAYS pass req.user — an omitted caller means "trusted
- * internal path" (schedulers/tests), never an anonymous request.
+ * The HTTP routes ALWAYS pass req.user — after `requireRole` that object is a
+ * registry-scoped request snapshot, so these fields are authoritative there.
+ * An omitted caller means "trusted internal path" (schedulers/tests), never an
+ * anonymous request.
  */
 export interface StaffCaller {
   uid?: string;

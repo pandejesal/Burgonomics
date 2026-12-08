@@ -225,15 +225,18 @@ beforeEach(() => {
   // `requireRole` admits only when the `admins/{uid}` registry role MATCHES the
   // token claim and the profile is ACTIVE (`users/{uid}.active`). The registry is
   // the role authority; a claim alone no longer admits (review-5 finding 1).
-  const staff: Array<[string, string]> = [
-    ["u_brand", "brand_owner"],
-    ["u_regional", "regional_manager"],
-    ["u_staff", "branch_staff"],
-    ["u_owner", "branch_owner"],
-    ["u_branchless", "branch_staff"],
+  // The registry is now the AUTHORITY for scope as well as role: provisioning
+  // writes role + branchIds in lockstep with the token, so the fixtures must
+  // mirror that or a legitimately scoped caller fails closed to [].
+  const staff: Array<[string, string, string[]]> = [
+    ["u_brand", "brand_owner", ["branch_a", "branch_b"]],
+    ["u_regional", "regional_manager", ["branch_a", "branch_b"]],
+    ["u_staff", "branch_staff", ["branch_a"]],
+    ["u_owner", "branch_owner", ["branch_a"]],
+    ["u_branchless", "branch_staff", []],
   ];
-  for (const [uid, role] of staff) {
-    h.docs.set(`admins/${uid}`, { role });
+  for (const [uid, role, branchIds] of staff) {
+    h.docs.set(`admins/${uid}`, { role, branchIds });
     h.docs.set(`users/${uid}`, { active: true });
   }
 });

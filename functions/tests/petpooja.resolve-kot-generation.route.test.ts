@@ -302,10 +302,13 @@ beforeEach(() => {
   h.hooks.failNextAcceptanceWrite = false;
   nextPos = "accepted_no_id";
   // F06 + review-5 finding 1: requireRole requires an ACTIVE `users/{uid}`
-  // profile AND a matching `admins/{uid}` registry role (the registry is the
-  // role authority; the claim only confirms it).
+  // profile AND a matching `admins/{uid}` registry role. The registry is also
+  // the branch-scope authority; the token mirrors these ids.
   h.savedDocs["users/staff_kot_gen"] = { role: "branch_staff", active: true };
-  h.savedDocs["admins/staff_kot_gen"] = { role: "branch_staff" };
+  h.savedDocs["admins/staff_kot_gen"] = {
+    role: "branch_staff",
+    branchIds: ["branch_gen_1"],
+  };
 });
 
 describe("resolveKot retry is bound to the acceptance generation", () => {
