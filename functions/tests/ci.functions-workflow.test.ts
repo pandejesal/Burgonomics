@@ -95,8 +95,11 @@ describe("Functions CI workflow contract", () => {
     expect(appSteps.length).toBe(APP_SOURCES.length);
     for (const step of appSteps) {
       // The 40-hex pin went stale once and the contract kept passing against
-      // clients nobody shipped. Never let one come back.
-      expect(step).not.toMatch(/\b[0-9a-f]{40}\b/);
+      // clients nobody shipped. Never let one come back in the checkout REF.
+      // The `uses:` line is excluded: ACTION refs are pinned to reviewed SHAs
+      // (see the "Root workflow action pins" contract below), which is a
+      // different thing from pinning the client sources under test.
+      expect(step.replace(/^\s*uses:.*\n/gm, "")).not.toMatch(/\b[0-9a-f]{40}\b/);
     }
   });
 
@@ -288,6 +291,140 @@ describe("Firebase CLI pin parity", () => {
     expect(all.length).toBeGreaterThan(0);
     expect(new Set(all).size, `pins found: ${all.join(", ")}`).toBe(1);
     expect(all[0]).toBe("15.34.2");
+  });
+});
+
+/**
+ * Supply chain: a mutable `@v4` ref floats to whatever that tag points at when
+ * the job runs. Both root workflows must pin each official action to the SAME
+ * reviewed 40-hex commit, with a leading `# vN` comment so a reader still knows
+ * the version. The harness gate pins were verified against the live v4 tags
+ * (git ls-remote + GitHub commits API, 2026-12-08); functions-ci must match.
+ */
+describe("Root workflow action pins", () => {
+  const workflows = [
+    "functions-ci.yml",
+    "customer-emulator-harness-gate.yml",
+  ] as const;
+  type WorkflowName = (typeof workflows)[number];
+
+  const vettedPins: Record<string, { sha: string; version: string }> = {
+    "actions/checkout": {
+      sha: "11d5960a326750d5838078e36cf38b85af677262",
+      version: "v4",
+    },
+    "actions/setup-node": {
+      sha: "49933ea5288caeca8642d1e84afbd3f7d6820020",
+      version: "v4",
+    },
+    "actions/setup-java": {
+      sha: "cf277c60eb25467037889841efdb72551f06f6c3",
+      version: "v4",
+    },
+    "actions/upload-artifact": {
+      sha: "ea165f8d65b6e75b540449e92b4886f43607fa02",
+      version: "v4",
+    },
+  };
+
+  interface ActionUse {
+    workflow: WorkflowName;
+    action: string;
+    sha: string;
+    comment: string;
+  }
+
+  const readRawWorkflow = (workflow: WorkflowName): string => {
+    for (const file of [
+      path.resolve(process.cwd(), "..", ".github", "workflows", workflow),
+      path.resolve(__dirname, "..", "..", ".github", "workflows", workflow),
+    ]) {
+      if (fs.existsSync(file)) {
+        return fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n");
+      }
+    }
+    throw new Error(`${workflow} not found from the functions test cwd`);
+  };
+
+  const actionUses = (workflow: WorkflowName): ActionUse[] =>
+    [
+      ...readRawWorkflow(workflow).matchAll(
+        /^[ \t]*(?:-[ \t]+)?uses:[ \t]*(\S+)[ \t]*(?:#[ \t]*(.*?))?[ \t]*$/gm,
+      ),
+    ].map((match) => {
+      const at = match[1].lastIndexOf("@");
+      return {
+        workflow,
+        action: match[1].slice(0, at),
+        sha: match[1].slice(at + 1),
+        comment: (match[2] ?? "").trim(),
+      };
+    });
+
+  const allUses = workflows.flatMap(actionUses);
+  const officialUses = allUses.filter((use) => use.action.startsWith("actions/"));
+
+  it("pins every actions/* ref to a 40-hex commit, never a mutable tag", () => {
+    expect(officialUses.length, "official action uses").toBeGreaterThan(0);
+    for (const use of officialUses) {
+      expect(use.sha, `${use.workflow}: ${use.action} ref`).toMatch(
+        /^[0-9a-f]{40}$/,
+      );
+      expect(use.sha, `${use.workflow}: ${use.action} mutable tag`).not.toMatch(
+        /^v\d+$/,
+      );
+    }
+    for (const workflow of workflows) {
+      expect(
+        readRawWorkflow(workflow),
+        `${workflow} still has a mutable action tag`,
+      ).not.toMatch(/uses:\s*actions\/[^\s#]+@v\d+/);
+    }
+  });
+
+  it("uses one reviewed SHA per action across both root workflows", () => {
+    for (const [action, expected] of Object.entries(vettedPins)) {
+      const found = allUses.filter((use) => use.action === action);
+      // upload-artifact is only required where present; the other three are
+      // required in both root workflows.
+      expect(found.length, `${action} uses in root workflows`).toBeGreaterThan(0);
+      for (const use of found) {
+        expect(use.sha, `${use.workflow}: ${action}`).toBe(expected.sha);
+      }
+    }
+    for (const action of new Set(officialUses.map((use) => use.action))) {
+      const shas = new Set(
+        officialUses.filter((use) => use.action === action).map((use) => use.sha),
+      );
+      expect(shas.size, `${action} pinned differently across root workflows`).toBe(1);
+    }
+    for (const action of [
+      "actions/checkout",
+      "actions/setup-node",
+      "actions/setup-java",
+    ]) {
+      for (const workflow of workflows) {
+        expect(
+          actionUses(workflow).some((use) => use.action === action),
+          `${workflow} is missing ${action}`,
+        ).toBe(true);
+      }
+    }
+  });
+
+  it("labels each SHA with a readable # vN comment matching the reviewed version", () => {
+    for (const use of officialUses) {
+      const version = use.comment.match(/^v(\d+)\b/);
+      expect(
+        version,
+        `${use.workflow}: ${use.action} needs a leading "# vN" comment`,
+      ).toBeTruthy();
+      const expected = vettedPins[use.action];
+      expect(expected, `${use.action} is not a reviewed action`).toBeTruthy();
+      expect(`v${version![1]}`, `${use.workflow}: ${use.action}`).toBe(
+        expected!.version,
+      );
+    }
   });
 });
 
