@@ -33,6 +33,7 @@ const h = vi.hoisted(() => {
     demoted: { uid: "staff_demoted", role: "branch_staff", branchIds: ["branch_a"] },
     ghostStaff: { uid: "ghost_staff", role: "branch_staff", branchIds: ["branch_a"] },
     legacyStoreStaff: { uid: "legacy_store_staff", role: "branch_staff", branchIds: ["branch_a"] },
+    dualLegacyStaff: { uid: "dual_legacy_staff", role: "branch_staff", branchIds: ["branch_b"] },
   };
 
   const verifyIdToken = vi.fn(async (token: string) => {
@@ -216,6 +217,7 @@ function seed() {
     "staff_demoted",
     "ghost_staff",
     "legacy_store_staff",
+    "dual_legacy_staff",
     "cust_9",
   ]) {
     h.docs.set(`users/${uid}`, { uid, active: true, fullName: uid });
@@ -233,6 +235,13 @@ function seed() {
   h.docs.set("admins/legacy_store_staff", {
     role: "branch_staff",
     active: true,
+    assignedStoreId: "branch_b",
+  });
+  // Both singular fields present: branchId must win, never a two-branch union.
+  h.docs.set("admins/dual_legacy_staff", {
+    role: "branch_staff",
+    active: true,
+    branchId: "branch_a",
     assignedStoreId: "branch_b",
   });
   h.docs.set("users/staff_inactive", { uid: "staff_inactive", active: false });
@@ -503,6 +512,17 @@ describe("topic routes — subscriptions follow the registry branch scope", () =
     expect(res.status).toBe(200);
     expect(res.body.subscribed).toEqual(["branch_branch_b_orders", "tickets_escalated"]);
     expect(res.body.subscribed).not.toContain("branch_branch_a_orders");
+  });
+
+  it("branchId wins over assignedStoreId: no extra branch topic", async () => {
+    const res = await post(
+      "/notifications/subscribe",
+      { token: "device_dual", topics },
+      "dualLegacyStaff"
+    );
+    expect(res.status).toBe(200);
+    expect(res.body.subscribed).toEqual(["branch_branch_a_orders", "tickets_escalated"]);
+    expect(res.body.subscribed).not.toContain("branch_branch_b_orders");
   });
 
   it("customers get no branch topics", async () => {

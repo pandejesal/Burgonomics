@@ -317,6 +317,45 @@ describe("requireAuthWithStaffRegistryScope — shared customer/staff routes", (
     expect(req.user).toMatchObject({ role: "branch_staff", branchIds: ["B1"] });
   });
 
+  it("branchId wins over assignedStoreId — the two are never unioned", async () => {
+    h.state.adminDoc = {
+      exists: true,
+      role: "branch_staff",
+      branchId: "A",
+      assignedStoreId: "B",
+    };
+    const { req, next } = await invoke("staff");
+
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(req.user?.branchIds).toEqual(["A"]);
+    expect(req.user?.branchIds).not.toContain("B");
+  });
+
+  it("a present branchIds array wins over assignedStoreId", async () => {
+    h.state.adminDoc = {
+      exists: true,
+      role: "branch_staff",
+      branchIds: ["A"],
+      assignedStoreId: "B",
+    };
+    const { req, next } = await invoke("staff");
+
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(req.user?.branchIds).toEqual(["A"]);
+  });
+
+  it("assignedStoreId alone is used exactly once", async () => {
+    h.state.adminDoc = {
+      exists: true,
+      role: "branch_staff",
+      assignedStoreId: "B",
+    };
+    const { req, next } = await invoke("staff");
+
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(req.user?.branchIds).toEqual(["B"]);
+  });
+
   // --- unverified claims are NEVER a staff bootstrap on shared routes --------------
   it("staff claim with no registry row -> customer lane and an UNVERIFIED_CLAIM log", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});

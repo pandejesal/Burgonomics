@@ -147,23 +147,25 @@ async function readAdminRegistry(uid: string): Promise<AdminRegistryRow | null> 
     const data = (snap.data() || {}) as Record<string, unknown>;
     // The registry row is the ONLY scope source. `users/{uid}` is
     // client-writable in provisioning flows and must never supply branches.
-    const hasArrayScope = Array.isArray(data.branchIds);
-    // Legacy rows carry the outlet in `branchId` or (older partner writes) in
-    // `assignedStoreId`. Both are registry fields, never `users/{uid}` fields.
-    const singularScope = (field: unknown): string[] =>
-      typeof field === "string" && field ? [field] : [];
-    const legacyScope = [
-      ...singularScope(data.branchId),
-      ...singularScope(data.assignedStoreId),
-    ];
+    // STRICT PRIORITY, never a union: a present array is authoritative (even
+    // when its entries are garbage, which means a CLOSED scope); otherwise the
+    // singular fields are fallbacks in branchId -> assignedStoreId order.
+    // Unioning them would widen a one-outlet row into a two-outlet scope.
+    let branchIds: string[];
+    if (Array.isArray(data.branchIds)) {
+      branchIds = nonEmptyStringArray(data.branchIds);
+    } else if (typeof data.branchId === "string" && data.branchId) {
+      branchIds = [data.branchId];
+    } else if (typeof data.assignedStoreId === "string" && data.assignedStoreId) {
+      branchIds = [data.assignedStoreId];
+    } else {
+      branchIds = [];
+    }
     return {
       exists: true,
       role: typeof data.role === "string" ? data.role : undefined,
       active: data.active,
-      // A PRESENT array is authoritative even when all of its entries are
-      // garbage (then the scope is empty); singular fields are only fallbacks
-      // for rows that never had an array, in branchId -> assignedStoreId order.
-      branchIds: hasArrayScope ? nonEmptyStringArray(data.branchIds) : legacyScope,
+      branchIds,
     };
   } catch (err: any) {
     console.warn("[Auth] admins registry lookup failed:", err?.message || err);
