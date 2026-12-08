@@ -1,37 +1,43 @@
 # Fix status — 2026-12-08
 
-This is the handoff for the 20-review sweep (`CODE_REVIEW_SWEEP_2026-12-07.md`).
-Every fix below was implemented by `opencode-go/hy4-flash`, reviewed read-only by
-`opencode-go/muse-spark-1.3-contributor`, and merged only after the gate passed.
-No production data was touched and no money was moved.
+Handoff for the 20-review sweep (`CODE_REVIEW_SWEEP_2026-12-07.md`) plus the
+follow-on work. Every fix was implemented by `opencode-go/hy4-flash`, reviewed
+read-only by `opencode-go/muse-spark-1.3-contributor`, and merged only after the
+gate passed. No production data was touched and no money was moved.
 
 ## Repo heads (all pushed, CI green)
 
-| Repo | Head | Last CI |
+| Repo | Head | CI |
 |---|---|---|
-| Root (`pandejesal/Burgonomics`) | `81f0d08` | Functions CI: success |
-| Customer (`pandejesal/Burgonomics-App`) | `b6928ec` | CI: success; unsigned IPA: success |
-| Partner (`pandejesal/Burgonomics-Partner`) | `59fb509` | CI: success; unsigned IPA: success |
+| Root (`pandejesal/Burgonomics`) | `14060a9` | Functions CI green; Web E2E green (28/28) |
+| Customer (`pandejesal/Burgonomics-App`) | `3f3b702` | CI green; unsigned IPA green |
+| Partner (`pandejesal/Burgonomics-Partner`) | `308b781` | CI green (all jobs); unsigned IPA green |
 
-Canonical rules hash in all three repos:
-`D00CEA371A7737AEDB32CB0CD87A0091BF87A0A561C4CB5BE5A7D2D4D67C2EBD`
+Canonical `firestore.rules` SHA-256, identical in all three repos:
+`752BC5C52F78400528CBE1D039CE8F789B16B7D4C8615EE600C7C191A6400CCD`
 
 ## Merged fix loops
 
-| Area | Root / app commit |
+| Area | Commit |
 |---|---|
-| Staff-invite reset-link takeover, walk-in RBAC, loyalty self-mint, coupon verify ordering, `ready_to_serve`, revoked-token auth, CSV injection, monthly-fee read, Haversine | `776251c` |
-| Transactional dispatch callbacks, Porter cancel semantics, Shadowfax poll park, opaque route errors, quote success fields | `5db3e20` |
+| Staff-invite reset-link takeover, walk-in RBAC, loyalty self-mint, coupon verify ordering, `ready_to_serve`, revoked-token auth, CSV injection, monthly-fee read, Haversine | root `776251c` |
+| Transactional dispatch callbacks, Porter cancel semantics, Shadowfax poll park, opaque route errors, quote success fields | root `5db3e20` |
 | Customer tracking/ETA/dietary/veg/price/map/invoice truthfulness | customer `1a712b5`, `84fd3d4` |
 | Partner KDS freshness/ack, invoice reconciliation, loyalty copy | partner `a29d945`, `9a8d2c2` |
-| Chat-create rules suite in CI, real checkout composition, unified firebase-tools, orphan design-system removal, geo parity | `7998c33` |
+| Chat-create rules suite in CI, real checkout composition, unified firebase-tools, orphan design-system removal, geo parity | root `7998c33` |
 | Chat sender-name pinning, reserved profile names, legacy plaintext OTP fail-closed + dry-run backfill | root `8dc25da`; partner `f9c860a` |
-| Registry-authoritative role/branch scope propagated to staff callers | `9af7fcb`, `7d63eaa` |
-| Cash settlements bucketed by completion month; idempotent first completion; late-completion audit | `292bfe8` |
-| Legacy branch secrets: loud throttled alert, `BRANCH_SECRETS_STRICT` fail-closed mode, npm backfill wiring | `02bcfcb` |
-| Scheduled retention pruning for operational collections (money/audit excluded) | `9baabd7` |
-| Complete account-erasure PII coverage (ratings comments, coin/audit PII, order cancellation text) with paginated completeness | `68c3892` |
-| CI actions pinned to reviewed 40-hex SHAs + contract test | `81f0d08` |
+| Registry-authoritative role/branch scope for staff callers and staff ticket/topic routes | root `9af7fcb`, `7d63eaa` |
+| Cash settlements bucketed by completion month; idempotent first completion; late-completion audit | root `292bfe8` |
+| Legacy branch secrets: throttled alert, `BRANCH_SECRETS_STRICT` fail-closed mode, npm backfill wiring | root `02bcfcb` |
+| Scheduled retention pruning for operational collections (money/audit excluded) | root `9baabd7` |
+| Complete account-erasure PII coverage with paginated completeness and retry-safe identifiers | root `68c3892` |
+| CI actions pinned to reviewed 40-hex SHAs in all three repos; firebase-tools unified on 15.34.2 | root `81f0d08`; customer `76068dc`; partner `6043721` |
+| Webview + a11y Playwright suites now run in CI, with a non-live boot fixture so the apps mount without secrets | root `e166388`, `199b85f` |
+| Anonymous reads removed from `app_settings` (staff + id allowlist) and the dead `petpooja_*` collections | root `d79d6af`; customer `f3499e4`; partner `b777f97`, `aadea9f` |
+| Counter-UPI recorded as paid at till entry (server facts, `counter_upi` evidence, terminal completion stamp, KOT, settlement bucket) | root `14060a9` |
+| Counter-UPI tender selector, runtime guard, analytics separation, KDS visibility preserved | partner `308b781` |
+| Customer receipt/track corroborates counter-UPI ("Paid at counter (UPI)"), including a ₹0 sale | customer `3f3b702` |
+| Loading skeletons announce via `role="status"` without the prohibited `aria-label` | customer `b60ffef`; partner `07765da` |
 | Settlement confirmation (franchise payout bears gateway fee; cash/counter-UPI at month end) | root `e93edea`; partner `a860299` |
 
 ## iPhone test build (current)
@@ -40,15 +46,14 @@ Folder: `C:\Users\DELL\Desktop\Burgonomics-iPhone-Test`
 
 | App | Bundle ID | SHA-256 |
 |---|---|---|
-| Customer | `com.burgonomics` | `6B55B6FB432ED0649DD18D780FE6A6CC014C70366F84E8BE98D1EC6F6F00919D` |
-| Partner | `com.burgonomics.partner` | `4943467A239EBB9D29ED9EAC9BD50814D5B596754AF46C7D289E2001C3414834` |
+| Customer | `com.burgonomics` | `E62780BDB1F95DF4199BF4091FC408C18D117249D4AA19712D5C278828E663A5` |
+| Partner | `com.burgonomics.partner` | `F76183CF279C6E5A0689BF65DBAD4D89ECEFE349E51229DD24BC6C1AECF3726D` |
 
-Both are unsigned arm64 device builds from the latest `main`, minimum iOS 16.0,
+Both are unsigned arm64 device builds from the latest `main` of each app
+(includes counter-UPI, the a11y fixes and the narrowed rules), minimum iOS 16,
 pointing at `https://asia-south1-burgonomics-7faa8.cloudfunctions.net/api`
-(staging health returned 200 on 2026-12-08).
-
-Install with AltStore or Sideloadly using a free Apple ID. Free signing expires
-after 7 days; re-sign to extend. See `README-iPhone.md` in the same folder.
+(staging health returned 200). Install with AltStore or Sideloadly using a free
+Apple ID; free signing expires after 7 days.
 
 ## Remaining blockers (need credentials or an owner decision)
 
@@ -56,35 +61,33 @@ after 7 days; re-sign to extend. See `README-iPhone.md` in the same folder.
    Petpooja production token/IDs, FSSAI and grievance-officer details, Apple
    Developer Team/credentials and own-domain email, Borzo/Shadowfax contracts,
    franchise bank details, first production admin seeding.
-2. **Counter-UPI tender in the partner till**: settlement math already handles
-   counter-UPI, but the till has no tender-selection UI/schema field. Needs a
-   product decision before implementation.
-3. **Data migrations to execute on staging/production**:
+2. **Data migrations to execute with credentials**:
    - `npm --prefix functions run backfill:branch-secrets` (plan, then apply with a
-     receipt) and then set `BRANCH_SECRETS_STRICT=true`.
+     receipt), then set `BRANCH_SECRETS_STRICT=true`.
    - `npm --prefix functions run backfill:delivery-otp` (dry-run, then apply).
-   - Review the `admin_stores` public `petpoojaRestId`/`partnerBranchId` exposure;
-     moving them requires a data migration and a partner-client replacement.
-   - Optional: enable native Firestore TTL for `rate_limits.expiresAt`; the
-     scheduled worker is the backstop.
-4. **App Check enforcement**: the client/server contract test is in place; the
+   - Optional: native Firestore TTL for `rate_limits.expiresAt`; the scheduled
+     worker is the backstop.
+3. **App Check enforcement**: the client/server contract test is in place; the
    Firebase console enrollment and enforcement flip still need project access.
-5. **Physical iPhone install**: the IPAs are ready, but the laptop still needs an
+4. **Physical iPhone install**: IPAs are ready, but the laptop still needs an
    Apple ID sign-in, 2FA, a trusted USB device, and an admin UAC prompt for
    Apple Mobile Device Support.
-6. **Counsel/owner decisions**: whether to retain `coin_transactions.reason` or
-   audit actor email for legal reasons; staff-account erasure for staff/rider
+5. **Counsel/owner decisions**: retaining `coin_transactions.reason` or audit
+   actor email for legal reasons; staff-account erasure scope for staff/rider
    fields on customer orders.
-7. **Browser suites in CI**: the root Playwright webview/a11y suites remain a
-   local gate; adding them needs a workflow that builds both apps and installs
-   Chromium.
+6. **Accepted residual**: `admin_stores` / `stores` still publish
+   `petpoojaRestId` / `partnerBranchId` anonymously
+   (`references/accepted-residuals.md` §2); fixing it needs a data migration plus
+   a replacement for anonymous/branch readers.
+7. **Counter-UPI follow-ups**: refund/cancel of a paid counter-UPI walk-in is not
+   automated, Petpooja `payment_type` stays `CARD`, and the partner analytics UI
+   has no channel column for the new `counterUpi` bucket (the data is there).
 
 ## Verification notes
 
-- Root `functions` suite on the final combined main: **4,445 passed, 6 skipped**
-  (4,451 total), before the docs-only commit.
-- Partner suite: **2,973 passed** at `f9c860a`; customer suite: **3,254 passed**
-  at `84fd3d4`.
-- Rules suites: **156 emulator tests** in the root; customer gate reports
-  `RULES GATE GREEN: 146+ passed, 0 failed`; partner mirror parity 9/9.
+- Root `functions`: 413 files / 4460 tests passed (6 skipped) on the counter-UPI
+  head; rules emulator `test:firestore-rules:all` 17 files / 195 tests.
+- Customer: 410 files / 3269 tests passed; rules gate `146+ passed, 0 failed`.
+- Partner: 367 files / 2982 tests passed; rules-mirror parity 10/10.
+- Web E2E in CI: 28 Playwright tests passed against the non-live fixture.
 - No `.env*`, keystore, or `google-services.json` was opened.
