@@ -681,48 +681,47 @@ describe("Porter Logistics Service", () => {
       expect(savedDocs["orders/order_otp_109"]?.deliveryOtpAttempts).toBe(0);
     });
 
-    it("falls back to legacy plaintext OTP when no hash is stored", async () => {
+    it("refuses a legacy plaintext-only order: no verifier means OTP_REQUIRED (403)", async () => {
       savedDocs["orders/order_otp_103"] = validOrderProps("order_otp_103", {
         deliveryOtp: "4589",
       });
 
-      const res = await verifyDeliveryOtp({
-        orderId: "order_otp_103",
-        otp: "4589",
-        staffName: "Karan Cashier",
-        caller: staffCaller,
-      });
-
-      expect(res.success).toBe(true);
-      expect(savedDocs["orders/order_otp_103"]?.status).toMatchObject({
-        code: "DELIVERED",
-        kind: "completed",
-        terminal: true,
-      });
-      expect(savedDocs["orders/order_otp_103"]?.deliveryVerifiedBy).toBe("customer_otp");
+      await expect(
+        verifyDeliveryOtp({
+          orderId: "order_otp_103",
+          otp: "4589",
+          staffName: "Karan Cashier",
+          caller: staffCaller,
+        })
+      ).rejects.toMatchObject({ code: "OTP_REQUIRED", statusCode: 403 });
+      expect(savedDocs["orders/order_otp_103"]?.status).toBe("out_for_delivery");
+      expect(savedDocs["orders/order_otp_103"]?.deliveryOtp).toBe("4589");
+      expect(savedDocs["orders/order_otp_103"]?.deliveryOtpAttempts ?? 0).toBe(0);
     });
 
-    it("burns the OTP (hash + legacy plaintext) on success — no replay after handover", async () => {
+    it("burns the OTP (hash and any plaintext copy) on success — no replay after handover", async () => {
       savedDocs["orders/order_otp_burn_hash"] = validOrderProps("order_otp_burn_hash", {
         deliveryOtpHash: computeHmacSha256("2468", TEST_OTP_SECRET),
+        deliveryOtp: "2468", // legacy copy must never be the verifier
       });
-      savedDocs["orders/order_otp_burn_legacy"] = validOrderProps("order_otp_burn_legacy", {
-        deliveryOtp: "1357",
+      savedDocs["orders/order_otp_burn_verified"] = validOrderProps("order_otp_burn_verified", {
+        deliveryOtpHash: computeHmacSha256("1357", TEST_OTP_SECRET),
       });
 
       await verifyDeliveryOtp({ orderId: "order_otp_burn_hash", otp: "2468", caller: staffCaller });
-      await verifyDeliveryOtp({ orderId: "order_otp_burn_legacy", otp: "1357", caller: staffCaller });
+      await verifyDeliveryOtp({ orderId: "order_otp_burn_verified", otp: "1357", caller: staffCaller });
 
       // The secret no longer outlives the handover on either order shape.
       expect(savedDocs["orders/order_otp_burn_hash"]?.deliveryOtpHash).toBeNull();
-      expect(savedDocs["orders/order_otp_burn_legacy"]?.deliveryOtp).toBeNull();
+      expect(savedDocs["orders/order_otp_burn_hash"]?.deliveryOtp).toBeNull();
+      expect(savedDocs["orders/order_otp_burn_verified"]?.deliveryOtpHash).toBeNull();
 
       // Replaying the same OTP on the delivered order now fails closed.
       await expect(
         verifyDeliveryOtp({ orderId: "order_otp_burn_hash", otp: "2468", caller: staffCaller })
       ).rejects.toThrow();
       await expect(
-        verifyDeliveryOtp({ orderId: "order_otp_burn_legacy", otp: "1357", caller: staffCaller })
+        verifyDeliveryOtp({ orderId: "order_otp_burn_verified", otp: "1357", caller: staffCaller })
       ).rejects.toThrow();
     });
 

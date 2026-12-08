@@ -55,6 +55,21 @@ const BRAND = "uid_chat_ba_brand";
 const SUPPORT = "uid_chat_ba_support";
 const CUSTOMER = "uid_chat_ba_customer";
 const STRANGER = "uid_chat_ba_stranger";
+const NO_NAME_STAFF = "uid_chat_ba_staff_no_name";
+const NO_NAME_BRAND = "uid_chat_ba_brand_no_name";
+
+/** Stored profile names the rules bind senderName/lastMessageSender to. */
+const nameFor: Record<string, string> = {
+  [OWNER_B]: "Outlet Owner",
+  [STAFF_A]: "Staff Member",
+  [OWNER_TWO]: "Second Outlet Owner",
+  [STAFF_OTHER]: "Other Branch Staff",
+  [SUSPENDED_STAFF]: "Suspended Staff",
+  [BRAND]: "Brand Owner",
+  [SUPPORT]: "Support Agent",
+  [CUSTOMER]: "Asha",
+  [STRANGER]: "Stranger",
+};
 
 const BRANCH_ONE = "branch_one";
 const BRANCH_TWO = "branch_two";
@@ -82,6 +97,8 @@ const TOKENS = {
   support: tokenFor(SUPPORT),
   customer: tokenFor(CUSTOMER),
   stranger: tokenFor(STRANGER),
+  noNameStaff: tokenFor(NO_NAME_STAFF),
+  noNameBrand: tokenFor(NO_NAME_BRAND),
 };
 
 const str = (v: string) => ({ stringValue: v });
@@ -108,7 +125,7 @@ const branchChannel = (branchId: string, creatorUid: string) => ({
   createdAt: ts(NOW),
   updatedAt: ts(NOW),
   lastMessageText: str("86 the fries"),
-  lastMessageSender: str(creatorUid),
+  lastMessageSender: str(nameFor[creatorUid]),
   lastMessageAt: ts(NOW),
 });
 
@@ -121,14 +138,14 @@ const dmRoom = () => ({
   createdAt: ts(NOW),
   updatedAt: ts(NOW),
   lastMessageText: str("Is my order ready?"),
-  lastMessageSender: str(CUSTOMER),
+  lastMessageSender: str(nameFor[CUSTOMER]),
   lastMessageAt: ts(NOW),
 });
 
 const staffMessage = (roomId: string, uid: string, role: string, overrides: Record<string, any> = {}) => ({
   chatId: str(roomId),
   senderId: str(uid),
-  senderName: str("Staff Member"),
+  senderName: str(nameFor[uid] ?? "Staff Member"),
   senderRole: str(role),
   text: str("On it — firing the remake now."),
   createdAt: ts(NOW + 60_000),
@@ -148,7 +165,10 @@ async function seed(path: string, fields: Record<string, any>): Promise<void> {
 async function staffProfile(uid: string, role: string, branchId: string | null, active: boolean): Promise<void> {
   const adminFields: Record<string, any> = { role: str(role), active: bool(true) };
   if (branchId !== null) adminFields.branchId = str(branchId);
-  await Promise.all([seed(`admins/${uid}`, adminFields), seed(`users/${uid}`, { active: bool(active) })]);
+  await Promise.all([
+    seed(`admins/${uid}`, adminFields),
+    seed(`users/${uid}`, { active: bool(active), name: str(nameFor[uid]) }),
+  ]);
 }
 
 async function clientGet(path: string, token: string): Promise<number> {
@@ -223,8 +243,13 @@ beforeAll(async () => {
     staffProfile(SUSPENDED_STAFF, "branch_staff", BRANCH_ONE, false),
     staffProfile(BRAND, "brand_owner", BRANCH_ONE, true),
     staffProfile(SUPPORT, "support", null, true),
-    seed(`users/${CUSTOMER}`, { active: bool(true) }),
-    seed(`users/${STRANGER}`, { active: bool(true) }),
+    // No stored name: only exact role fallback labels are admitted.
+    seed(`admins/${NO_NAME_STAFF}`, { role: str("branch_staff"), branchId: str(BRANCH_ONE), active: bool(true) }),
+    seed(`users/${NO_NAME_STAFF}`, { active: bool(true) }),
+    seed(`admins/${NO_NAME_BRAND}`, { role: str("brand_owner"), active: bool(true) }),
+    seed(`users/${NO_NAME_BRAND}`, { active: bool(true) }),
+    seed(`users/${CUSTOMER}`, { active: bool(true), name: str(nameFor[CUSTOMER]) }),
+    seed(`users/${STRANGER}`, { active: bool(true), name: str(nameFor[STRANGER]) }),
   ]);
 }, 30_000);
 
@@ -267,7 +292,7 @@ describe("branch channel thread update", () => {
   it("lets same-branch staff refresh reply metadata only, never membership or createdAt", async () => {
     const replyMeta = {
       lastMessageText: str("Remake fired — 4 minutes."),
-      lastMessageSender: str(STAFF_A),
+      lastMessageSender: str(nameFor[STAFF_A]),
       lastMessageAt: ts(NOW + 120_000),
       updatedAt: ts(NOW + 120_000),
     };
@@ -402,6 +427,78 @@ describe("branch channel messages", () => {
         TOKENS.customer
       )
     ).toBe(403);
+  });
+
+  describe("caller name identity pin", () => {
+    it("denies a forged brand name on a message and on reply metadata", async () => {
+      expect(
+        await clientCreateMessage(
+          CHANNEL_ONE,
+          "msg_forged_brand_name",
+          staffMessage(CHANNEL_ONE, STAFF_A, "branch_staff", { senderName: str("Burgonomics Support") }),
+          TOKENS.staffA
+        )
+      ).toBe(403);
+      expect(
+        await clientPatch(
+          `chats/${CHANNEL_ONE}`,
+          { lastMessageSender: str("Burgonomics Support"), updatedAt: ts(NOW + 240_000) },
+          TOKENS.staffA
+        )
+      ).toBe(403);
+      // The stored name still works for both writes.
+      expect(
+        await clientCreateMessage(
+          CHANNEL_ONE,
+          "msg_stored_name",
+          staffMessage(CHANNEL_ONE, STAFF_A, "branch_staff"),
+          TOKENS.staffA
+        )
+      ).toBe(200);
+      expect(
+        await clientPatch(
+          `chats/${CHANNEL_ONE}`,
+          { lastMessageSender: str(nameFor[STAFF_A]), updatedAt: ts(NOW + 240_000) },
+          TOKENS.staffA
+        )
+      ).toBe(200);
+    });
+
+    it("allows only exact role fallback labels when no stored name exists", async () => {
+      expect(
+        await clientCreateMessage(
+          CHANNEL_ONE,
+          "msg_no_name_staff",
+          staffMessage(CHANNEL_ONE, NO_NAME_STAFF, "branch_staff"),
+          TOKENS.noNameStaff
+        )
+      ).toBe(200);
+      expect(
+        await clientCreateMessage(
+          CHANNEL_ONE,
+          "msg_no_name_staff_forged",
+          staffMessage(CHANNEL_ONE, NO_NAME_STAFF, "branch_staff", { senderName: str("Support") }),
+          TOKENS.noNameStaff
+        )
+      ).toBe(403);
+      // Brand owners with no stored name are 'Administrator', not free text.
+      expect(
+        await clientCreateMessage(
+          CHANNEL_ONE,
+          "msg_no_name_brand",
+          staffMessage(CHANNEL_ONE, NO_NAME_BRAND, "brand_owner", { senderName: str("Administrator") }),
+          TOKENS.noNameBrand
+        )
+      ).toBe(200);
+      expect(
+        await clientCreateMessage(
+          CHANNEL_ONE,
+          "msg_no_name_brand_forged",
+          staffMessage(CHANNEL_ONE, NO_NAME_BRAND, "brand_owner", { senderName: str("Brand Owner") }),
+          TOKENS.noNameBrand
+        )
+      ).toBe(403);
+    });
   });
 
   it("lets same-branch staff read and list history in its channel, never cross-branch or DM", async () => {

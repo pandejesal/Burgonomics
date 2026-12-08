@@ -158,7 +158,9 @@ export function hasDeliveryOtpHash(order: OrderRecord): boolean {
  * Verifier payload calculation.
  * For v2, binds the canonical order ID into the HMAC payload ("v2:<orderId>:<otp>")
  * to eliminate pre-computation / inversion across orders.
- * Legacy unversioned codes continue to use the unsalted payload ("<otp>") byte-for-byte.
+ * Legacy unversioned codes continue to use the unsalted payload ("<otp>") byte-for-byte;
+ * the backfill writes that verifier from an old plaintext value, which is then deleted.
+ * Plaintext is NEVER compared by the verifier — only its stored HMAC is.
  */
 export function computeDeliveryOtpHash(
   otp: string,

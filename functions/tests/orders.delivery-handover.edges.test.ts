@@ -13,6 +13,7 @@
  *   • `deliveryOtpVersion: "2"` (string, not number) — must fail closed
  *   • a verifier hash padded with surrounding whitespace at handover
  *   • a legacy plaintext code coexisting with a v2 hash — the hash wins
+ *   • a plaintext-ONLY order — refused with 403/OTP_REQUIRED, no plaintext compare
  *   • a bare-string `status` versus an object `status` on the same flow
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -227,6 +228,31 @@ describe("a legacy plaintext copy beside a v2 hash", () => {
       deliveryOtp: null,
       deliveryOtpHash: null,
       deliveryOtpAttempts: 0,
+    });
+  });
+});
+
+describe("handover never falls back to plaintext", () => {
+  it("refuses a plaintext-only order with 403/OTP_REQUIRED and spends no attempts", async () => {
+    seed({ deliveryOtpHash: undefined, deliveryOtpVersion: undefined, deliveryOtp: "1357" });
+    await expect(verifyDeliveryOtp({ orderId: ORDER_ID, otp: "1357", caller: staff }))
+      .rejects.toMatchObject({ code: "OTP_REQUIRED", statusCode: 403 });
+    expect(h.writes).toEqual([]);
+    expect(h.docs.get(`orders/${ORDER_ID}`)?.data.deliveryOtp).toBe("1357");
+  });
+
+  it("fails closed when the order has neither a hash nor a plaintext code", async () => {
+    seed({ deliveryOtpHash: undefined, deliveryOtpVersion: undefined });
+    await expect(verifyDeliveryOtp({ orderId: ORDER_ID, otp: "1357", caller: staff }))
+      .rejects.toMatchObject({ code: "OTP_REQUIRED", statusCode: 403 });
+    expect(h.writes).toEqual([]);
+  });
+
+  it("still verifies a hashed order once and burns the verifier", async () => {
+    const code = seed();
+    expect((await verifyDeliveryOtp({ orderId: ORDER_ID, otp: code, caller: staff })).success).toBe(true);
+    expect(h.docs.get(`orders/${ORDER_ID}`)?.data).toMatchObject({
+      status: { code: "DELIVERED" }, deliveryOtpHash: null, deliveryOtpConsumedAt: "HERMETIC_TIMESTAMP",
     });
   });
 });

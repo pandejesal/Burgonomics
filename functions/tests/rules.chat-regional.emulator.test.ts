@@ -51,6 +51,19 @@ const SUPPORT = "uid_chat_reg_support";
 const CUSTOMER = "uid_chat_reg_customer";
 const STRANGER = "uid_chat_reg_stranger";
 
+/** Stored profile names the rules bind senderName/lastMessageSender to. */
+const nameFor: Record<string, string> = {
+  [REGIONAL]: "Regional Manager",
+  [SUSPENDED_REGIONAL]: "Suspended Regional",
+  [OWNER_ONE]: "Outlet Owner",
+  [STAFF_ONE]: "Staff Member",
+  [OWNER_TWO]: "Second Outlet Owner",
+  [BRAND]: "Brand Owner",
+  [SUPPORT]: "Support Agent",
+  [CUSTOMER]: "Asha",
+  [STRANGER]: "Stranger",
+};
+
 const BRANCH_ONE = "branch_one";
 const BRANCH_TWO = "branch_two";
 const CHANNEL_ONE = "channel_branch_one";
@@ -103,7 +116,7 @@ const branchChannel = (branchId: string, creatorUid: string) => ({
   createdAt: ts(NOW),
   updatedAt: ts(NOW),
   lastMessageText: str("86 the fries"),
-  lastMessageSender: str(creatorUid),
+  lastMessageSender: str(nameFor[creatorUid]),
   lastMessageAt: ts(NOW),
 });
 
@@ -116,14 +129,14 @@ const dmRoom = () => ({
   createdAt: ts(NOW),
   updatedAt: ts(NOW),
   lastMessageText: str("Is my order ready?"),
-  lastMessageSender: str(CUSTOMER),
+  lastMessageSender: str(nameFor[CUSTOMER]),
   lastMessageAt: ts(NOW),
 });
 
 const staffMessage = (roomId: string, uid: string, role: string, overrides: Record<string, any> = {}) => ({
   chatId: str(roomId),
   senderId: str(uid),
-  senderName: str("Staff Member"),
+  senderName: str(nameFor[uid] ?? "Staff Member"),
   senderRole: str(role),
   text: str("Oversight note — firing the remake now."),
   createdAt: ts(NOW + 60_000),
@@ -143,7 +156,10 @@ async function seed(path: string, fields: Record<string, any>): Promise<void> {
 async function staffProfile(uid: string, role: string, branchId: string | null, active: boolean): Promise<void> {
   const adminFields: Record<string, any> = { role: str(role), active: bool(true) };
   if (branchId !== null) adminFields.branchId = str(branchId);
-  await Promise.all([seed(`admins/${uid}`, adminFields), seed(`users/${uid}`, { active: bool(active) })]);
+  await Promise.all([
+    seed(`admins/${uid}`, adminFields),
+    seed(`users/${uid}`, { active: bool(active), name: str(nameFor[uid]) }),
+  ]);
 }
 
 async function regionalProfile(uid: string, branchIds: string[], active: boolean): Promise<void> {
@@ -153,7 +169,7 @@ async function regionalProfile(uid: string, branchIds: string[], active: boolean
       branchIds: arr(branchIds.map((branchId) => str(branchId))),
       active: bool(true),
     }),
-    seed(`users/${uid}`, { active: bool(active) }),
+    seed(`users/${uid}`, { active: bool(active), name: str(nameFor[uid]) }),
   ]);
 }
 
@@ -238,8 +254,8 @@ beforeAll(async () => {
     staffProfile(OWNER_TWO, "branch_owner", BRANCH_TWO, true),
     staffProfile(BRAND, "brand_owner", BRANCH_ONE, true),
     staffProfile(SUPPORT, "support", null, true),
-    seed(`users/${CUSTOMER}`, { active: bool(true) }),
-    seed(`users/${STRANGER}`, { active: bool(true) }),
+    seed(`users/${CUSTOMER}`, { active: bool(true), name: str(nameFor[CUSTOMER]) }),
+    seed(`users/${STRANGER}`, { active: bool(true), name: str(nameFor[STRANGER]) }),
   ]);
 }, 30_000);
 

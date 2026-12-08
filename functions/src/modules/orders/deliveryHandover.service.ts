@@ -5,7 +5,8 @@ import { computeHmacSha256, getOtpHmacSecret, timingSafeEqual } from "../../core
 import { captureErrorSnapshot } from "../../core/errors";
 import { receiptEvidenceStamp } from "../payments/receiptEvidence";
 import {
-  assertDeliveryOrderId, assertDeliveryOtpOrderActive, computeDeliveryOtpHash, DeliveryOtpError, readVersionedDeliveryOtp,
+  assertDeliveryOrderId, assertDeliveryOtpOrderActive, computeDeliveryOtpHash, DeliveryOtpError,
+  hasDeliveryOtpHash, readVersionedDeliveryOtp,
 } from "./deliveryOtp";
 
 export interface DeliveryOtpOwnerCaller {
@@ -135,12 +136,22 @@ export async function verifyDeliveryOtp(params: VerifyDeliveryOtpParams): Promis
     }
     await assertOrderBranchAccess(staffCaller, order, transaction);
     assertDeliveryOtpOrderActive(order, true);
-    const storedHash = typeof order.deliveryOtpHash === "string" ? order.deliveryOtpHash.trim() : "";
-    const legacyOtp = typeof order.deliveryOtp === "string" ? order.deliveryOtp.trim() : "";
-    if (order.deliveryOtpVersion != null) readVersionedDeliveryOtp(order, orderRef.id);
-    if (!storedHash && !/^[0-9]{4}$/.test(legacyOtp)) {
-      throw new DeliveryOtpError("DELIVERY_OTP_UNAVAILABLE", "No delivery OTP found on order record");
+    // The plaintext `deliveryOtp` field is a RETIRED credential: it is readable
+    // by every order reader and was never a proof of possession. An order with
+    // no verifier cannot be handed over — it needs a reissue, not a plaintext
+    // comparison. Fail closed with 403/OTP_REQUIRED before touching attempts.
+    if (!hasDeliveryOtpHash(order)) {
+      throw new DeliveryOtpError(
+        "OTP_REQUIRED", "No delivery OTP verifier on this order — reissue the code before handover", 403
+      );
     }
+    const storedHash = typeof order.deliveryOtpHash === "string" ? order.deliveryOtpHash.trim() : "";
+    if (!storedHash) {
+      throw new DeliveryOtpError(
+        "OTP_REQUIRED", "No delivery OTP verifier on this order — reissue the code before handover", 403
+      );
+    }
+    if (order.deliveryOtpVersion != null) readVersionedDeliveryOtp(order, orderRef.id);
     const now = Date.now();
     const lockedUntil = Number(order.deliveryOtpLockedUntil || 0);
     const hasLock = Number.isFinite(lockedUntil) && lockedUntil > 0;
@@ -148,12 +159,8 @@ export async function verifyDeliveryOtp(params: VerifyDeliveryOtpParams): Promis
     const lockoutExpired = hasLock && lockedUntil <= now;
 
     const version = typeof order.deliveryOtpVersion === "number" ? order.deliveryOtpVersion : undefined;
-    const expectedHash = storedHash
-      ? computeDeliveryOtpHash(otp, orderRef.id, version)
-      : "";
-    const valid = storedHash
-      ? timingSafeEqual(expectedHash, storedHash)
-      : timingSafeEqual(otp, legacyOtp);
+    const expectedHash = computeDeliveryOtpHash(otp, orderRef.id, version);
+    const valid = timingSafeEqual(expectedHash, storedHash);
     if (!valid) {
       const prior = lockoutExpired ? 0 : Number(order.deliveryOtpAttempts || 0);
       const safePrior = Number.isSafeInteger(prior) && prior >= 0 ? prior : 0;

@@ -52,9 +52,24 @@ const BRANCH_STAFF = "uid_chat_branch_staff";
 const BRAND = "uid_chat_brand";
 const CUSTOMER = "uid_chat_customer";
 const OTHER_CUSTOMER = "uid_chat_other_customer";
+const NO_NAME_CUSTOMER = "uid_chat_customer_no_name";
+const NO_NAME_SUPPORT = "uid_chat_support_no_name";
+
+/** Stored profile names the rules bind senderName/lastMessageSender to. */
+const nameFor: Record<string, string> = {
+  [SUPPORT]: "Support Agent",
+  [SUSPENDED_SUPPORT]: "Suspended Agent",
+  [BRANCH_OWNER]: "Outlet Owner",
+  [BRANCH_STAFF]: "Branch Staffer",
+  [BRAND]: "Brand Owner",
+  [CUSTOMER]: "Asha",
+  [OTHER_CUSTOMER]: "Other Customer",
+};
 
 const SUPPORT_ROOM = "support_room_alpha";
 const DM_ROOM = "dm_owner_customer";
+const NO_NAME_DM = "dm_owner_customer_no_name";
+const NO_NAME_SUPPORT_ROOM = "support_room_no_name";
 
 const b64 = (o: unknown) => Buffer.from(JSON.stringify(o)).toString("base64url");
 const tokenFor = (uid: string) =>
@@ -74,6 +89,8 @@ const TOKENS = {
   brand: tokenFor(BRAND),
   customer: tokenFor(CUSTOMER),
   otherCustomer: tokenFor(OTHER_CUSTOMER),
+  noNameCustomer: tokenFor(NO_NAME_CUSTOMER),
+  noNameSupport: tokenFor(NO_NAME_SUPPORT),
 };
 
 const str = (v: string) => ({ stringValue: v });
@@ -91,7 +108,7 @@ const supportRoom = () => ({
   createdAt: ts(NOW),
   updatedAt: ts(NOW),
   lastMessageText: str("Hello, my refund is missing"),
-  lastMessageSender: str(CUSTOMER),
+  lastMessageSender: str(nameFor[CUSTOMER]),
   lastMessageAt: ts(NOW),
 });
 
@@ -104,7 +121,18 @@ const dmRoom = () => ({
   createdAt: ts(NOW),
   updatedAt: ts(NOW),
   lastMessageText: str("Is my order ready?"),
-  lastMessageSender: str(CUSTOMER),
+  lastMessageSender: str(nameFor[CUSTOMER]),
+  lastMessageAt: ts(NOW),
+});
+
+/** A DM whose customer has no stored name — only the 'Customer' fallback applies. */
+const noNameDmRoom = () => ({
+  participantIds: arr([str(BRANCH_OWNER), str(NO_NAME_CUSTOMER)]),
+  participantNames: { mapValue: { fields: { [BRANCH_OWNER]: str("Outlet Owner") } } },
+  createdAt: ts(NOW),
+  updatedAt: ts(NOW),
+  lastMessageText: str("Is my order ready?"),
+  lastMessageSender: str("Customer"),
   lastMessageAt: ts(NOW),
 });
 
@@ -130,8 +158,8 @@ async function seed(path: string, fields: Record<string, any>): Promise<void> {
 
 async function supportProfile(uid: string, active: boolean): Promise<void> {
   await Promise.all([
-    seed(`admins/${uid}`, { role: str("support"), active: bool(true) }),
-    seed(`users/${uid}`, { active: bool(active) }),
+    seed(`admins/${uid}`, { role: str("support"), active: bool(true), fullName: str(nameFor[uid]) }),
+    seed(`users/${uid}`, { active: bool(active), name: str(nameFor[uid]) }),
   ]);
 }
 
@@ -203,29 +231,36 @@ beforeAll(async () => {
   await Promise.all([
     seed(`chats/${SUPPORT_ROOM}`, supportRoom()),
     seed(`chats/${DM_ROOM}`, dmRoom()),
+    seed(`chats/${NO_NAME_DM}`, noNameDmRoom()),
+    seed(`chats/${NO_NAME_SUPPORT_ROOM}`, supportRoom()),
     supportProfile(SUPPORT, true),
     // Suspended support: the role is right, the account is not.
     supportProfile(SUSPENDED_SUPPORT, false),
+    // No stored name: only the exact role fallback label is admissible.
+    seed(`admins/${NO_NAME_SUPPORT}`, { role: str("support"), active: bool(true) }),
+    seed(`users/${NO_NAME_SUPPORT}`, { active: bool(true) }),
     seed(`admins/${BRANCH_OWNER}`, {
       role: str("branch_owner"),
       branchId: str("branch_one"),
       active: bool(true),
+      name: str(nameFor[BRANCH_OWNER]),
     }),
-    seed(`users/${BRANCH_OWNER}`, { active: bool(true) }),
+    seed(`users/${BRANCH_OWNER}`, { active: bool(true), name: str(nameFor[BRANCH_OWNER]) }),
     seed(`admins/${BRANCH_STAFF}`, {
       role: str("branch_staff"),
       branchId: str("branch_one"),
       active: bool(true),
     }),
-    seed(`users/${BRANCH_STAFF}`, { active: bool(true) }),
+    seed(`users/${BRANCH_STAFF}`, { active: bool(true), name: str(nameFor[BRANCH_STAFF]) }),
     seed(`admins/${BRAND}`, {
       role: str("brand_owner"),
       branchId: str("branch_one"),
       active: bool(true),
     }),
-    seed(`users/${BRAND}`, { active: bool(true) }),
-    seed(`users/${CUSTOMER}`, { active: bool(true) }),
-    seed(`users/${OTHER_CUSTOMER}`, { active: bool(true) }),
+    seed(`users/${BRAND}`, { active: bool(true), displayName: str(nameFor[BRAND]) }),
+    seed(`users/${CUSTOMER}`, { active: bool(true), name: str(nameFor[CUSTOMER]) }),
+    seed(`users/${OTHER_CUSTOMER}`, { active: bool(true), name: str(nameFor[OTHER_CUSTOMER]) }),
+    seed(`users/${NO_NAME_CUSTOMER}`, { active: bool(true) }),
   ]);
 }, 30_000);
 
@@ -258,7 +293,7 @@ describe("chats thread support_team arms", () => {
   it("lets support refresh reply metadata only, never membership or createdAt", async () => {
     const replyMeta = {
       lastMessageText: str("On it — checking with the outlet."),
-      lastMessageSender: str(SUPPORT),
+      lastMessageSender: str(nameFor[SUPPORT]),
       lastMessageAt: ts(NOW + 120_000),
       updatedAt: ts(NOW + 120_000),
     };
@@ -431,6 +466,97 @@ describe("chats messages support_team arms", () => {
         TOKENS.customer
       )
     ).toBe(403);
+  });
+
+  describe("caller name identity pin", () => {
+    const messageIn = (roomId: string, uid: string, role: string, senderName: string, docId: string) => ({
+      chatId: str(roomId),
+      senderId: str(uid),
+      senderName: str(senderName),
+      senderRole: str(role),
+      text: str("Identity check"),
+      createdAt: ts(NOW + 200_000),
+      readBy: arr([str(uid)]),
+      documentId: docId,
+    });
+
+    it("denies a customer who claims 'Burgonomics Support' in their own DM", async () => {
+      expect(
+        await clientCreateMessage(
+          DM_ROOM,
+          "msg_forged_support_name",
+          {
+            chatId: str(DM_ROOM), senderId: str(CUSTOMER), senderName: str("Burgonomics Support"),
+            senderRole: str("customer"), text: str("Refund processed"),
+            createdAt: ts(NOW + 210_000), readBy: arr([str(CUSTOMER)]),
+          },
+          TOKENS.customer
+        )
+      ).toBe(403);
+    });
+
+    it("accepts the stored name and rejects a spoofed lastMessageSender on thread replies", async () => {
+      const valid = {
+        lastMessageText: str("Looking into it"),
+        lastMessageSender: str(nameFor[SUPPORT]),
+        lastMessageAt: ts(NOW + 220_000),
+        updatedAt: ts(NOW + 220_000),
+      };
+      expect(await clientPatch(`chats/${SUPPORT_ROOM}`, valid, TOKENS.support)).toBe(200);
+      expect(
+        await clientPatch(
+          `chats/${SUPPORT_ROOM}`,
+          { ...valid, lastMessageSender: str("Burgonomics Support") },
+          TOKENS.support
+        )
+      ).toBe(403);
+      // The brand arm is pinned too: a brand caller cannot rewrite the name.
+      expect(
+        await clientPatch(
+          `chats/${SUPPORT_ROOM}`,
+          { ...valid, lastMessageSender: str("Burgonomics Support") },
+          TOKENS.brand
+        )
+      ).toBe(403);
+      // A customer replying in their own DM is bound to their stored name.
+      expect(
+        await clientPatch(
+          `chats/${DM_ROOM}`,
+          { lastMessageSender: str(nameFor[CUSTOMER]), updatedAt: ts(NOW + 230_000) },
+          TOKENS.customer
+        )
+      ).toBe(200);
+      expect(
+        await clientPatch(
+          `chats/${DM_ROOM}`,
+          { lastMessageSender: str(nameFor[BRAND]), updatedAt: ts(NOW + 230_000) },
+          TOKENS.customer
+        )
+      ).toBe(403);
+    });
+
+    it("allows only exact role fallback labels when no stored name exists", async () => {
+      const { documentId, ...customerRow } = messageIn(
+        NO_NAME_DM, NO_NAME_CUSTOMER, "customer", "Customer", "msg_no_name_customer"
+      );
+      expect(await clientCreateMessage(NO_NAME_DM, documentId, customerRow, TOKENS.noNameCustomer)).toBe(200);
+      const { documentId: forgedId, ...forgedRow } = messageIn(
+        NO_NAME_DM, NO_NAME_CUSTOMER, "customer", "Burgonomics Support", "msg_no_name_forged"
+      );
+      expect(await clientCreateMessage(NO_NAME_DM, forgedId, forgedRow, TOKENS.noNameCustomer)).toBe(403);
+      const { documentId: supportId, ...supportRow } = messageIn(
+        NO_NAME_SUPPORT_ROOM, NO_NAME_SUPPORT, "support", "Support", "msg_no_name_support"
+      );
+      expect(
+        await clientCreateMessage(NO_NAME_SUPPORT_ROOM, supportId, supportRow, TOKENS.noNameSupport)
+      ).toBe(200);
+      const { documentId: wrongId, ...wrongRow } = messageIn(
+        NO_NAME_SUPPORT_ROOM, NO_NAME_SUPPORT, "support", "Support Agent", "msg_no_name_wrong"
+      );
+      expect(
+        await clientCreateMessage(NO_NAME_SUPPORT_ROOM, wrongId, wrongRow, TOKENS.noNameSupport)
+      ).toBe(403);
+    });
   });
 
   it("lets support read and list message history in a support room, never in a DM", async () => {

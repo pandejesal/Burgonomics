@@ -36,3 +36,28 @@ Then delete `scripts/backfill/dist/`.
 Auth: `GOOGLE_APPLICATION_CREDENTIALS=/path/to/serviceAccount.json` or
 `gcloud auth application-default login`. Optional: `FIREBASE_PROJECT_ID`
 (default `burgonomics-7faa8`).
+
+## Legacy delivery OTP scrub (`deliveryOtpBackfill.ts`)
+
+One-off migration for `deliveryOtp` plaintext on `orders/*`. Verification now
+fails closed (403/`OTP_REQUIRED`) when an order has no `deliveryOtpHash`, so
+this script hashes the legacy plaintext with the OTP HMAC secret and deletes
+the plaintext field. It never invents a code. Consumed orders and orders that
+already have a verifier are only scrubbed of the redundant plaintext.
+
+Dry-run is the default and BOTH modes require `OTP_HMAC_SECRET`:
+
+```bash
+# Dry run: prints per-order decisions (no hashes, no writes).
+OTP_HMAC_SECRET=... npm --prefix functions run backfill:delivery-otp
+
+# Reviewed write pass (npm forwards --apply after --):
+OTP_HMAC_SECRET=... npm --prefix functions run backfill:delivery-otp -- --apply
+```
+
+After a hash-only backfill the code cannot be reopened on the customer screen
+(a hash is one-way), but staff verification with the code the customer already
+has still works: the legacy unsalted payload is the one the verifier expects
+when `deliveryOtpVersion` is absent. Do NOT run this script against production
+without a reviewed maintenance window and a tested reissue path for those
+outstanding handovers.

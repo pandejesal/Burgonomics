@@ -1459,6 +1459,66 @@ service cloud.firestore {
     // CHATS & DIRECT MESSAGING
     // =========================================================================
 
+    // Chat identity pin: a claimed display name is accepted only when it is the
+    // caller's OWN stored profile name (users/{uid} or admins/{uid}, in
+    // name/fullName/displayName). A caller with NO stored name may use only its
+    // exact role fallback label — never free text, an email prefix, or another
+    // actor's name such as "Burgonomics Support". getAdminDoc() and
+    // staffProfile() are the helpers the role/activation arms already read, so
+    // no new unique document paths are added to the evaluation budget.
+    function chatStoredNameMatches(data, claimed) {
+      return data.get('name', null) == claimed ||
+        data.get('fullName', null) == claimed ||
+        data.get('displayName', null) == claimed;
+    }
+
+    function chatHasStoredName(data) {
+      return data.get('name', null) is string ||
+        data.get('fullName', null) is string ||
+        data.get('displayName', null) is string;
+    }
+
+    function chatStoredNameExists() {
+      return (exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+          chatHasStoredName(getAdminDoc().data)) ||
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+          chatHasStoredName(staffProfile()));
+    }
+
+    function chatRoleFallbackNameIsOwn(claimed) {
+      return !chatStoredNameExists() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+          ? (
+            'role' in getAdminDoc().data
+              ? (
+                (getAdminDoc().data.role == 'support' && claimed == 'Support') ||
+                (getAdminDoc().data.role in ['brand_owner', 'developer'] && claimed == 'Administrator') ||
+                (getAdminDoc().data.role in ['branch_owner', 'branch_staff', 'regional_manager'] && claimed == 'Staff Member')
+              )
+              : false
+          )
+          : claimed == 'Customer'
+      );
+    }
+
+    function chatSenderNameIsOwn(claimed) {
+      return claimed is string && claimed.size() > 0 && (
+        (exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+          chatStoredNameMatches(getAdminDoc().data, claimed)) ||
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+          chatStoredNameMatches(staffProfile(), claimed)) ||
+        chatRoleFallbackNameIsOwn(claimed)
+      );
+    }
+
+    // Reply metadata: pin lastMessageSender whenever a client WRITES it. An
+    // unchanged legacy value (e.g. the 'System' stamp on a newly created room)
+    // is not a fresh identity claim, so partial replies stay legal.
+    function chatReplySenderIsOwn() {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(['lastMessageSender'])
+        || chatSenderNameIsOwn(request.resource.data.get('lastMessageSender', null));
+    }
+
     // Chat thread metadata â€” participants may read/update their own threads
     match /chats/{chatId} {
       allow read: if isBrandOwner() || (
@@ -1521,23 +1581,26 @@ service cloud.firestore {
       // membership refresh on an EXISTING channel is denied and degrades
       // gracefully (useChats.ts:104-109 catches and warns; the channel
       // still opens).
-      allow update: if isBrandOwner() || (
+      // Every arm (brand, participant, support, branch) pins a freshly written
+      // lastMessageSender to the caller's own stored name. Reply metadata that
+      // leaves that field untouched is unaffected.
+      allow update: if (isBrandOwner() && chatReplySenderIsOwn()) || (
         isAuthenticated() && request.auth.uid in resource.data.participantIds &&
         request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'lastMessageText', 'lastMessageSender', 'lastMessageAt', 'updatedAt'
-        ])
+        ]) && chatReplySenderIsOwn()
       ) || (
         hasRole(['support']) && 'support_team' in resource.data.participantIds &&
         request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'lastMessageText', 'lastMessageSender', 'lastMessageAt', 'updatedAt'
-        ])
+        ]) && chatReplySenderIsOwn()
       ) || (
         // Branch channel reply-metadata refresh: same lastMessage-only mask
         // as the participant/support arms, scoped to the outlet's channel.
         isBranchOwner() && resource.data.branchId != null && ownsBranch(resource.data.branchId) &&
         request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'lastMessageText', 'lastMessageSender', 'lastMessageAt', 'updatedAt'
-        ])
+        ]) && chatReplySenderIsOwn()
       );
       allow delete: if false;
     }
@@ -1594,7 +1657,8 @@ service cloud.firestore {
     function chatMessageShapeIsOwn() {
       return request.resource.data.senderId == request.auth.uid
         && request.resource.data.keys().hasOnly(chatMessageClientKeys())
-        && chatSenderRoleIsOwn();
+        && chatSenderRoleIsOwn()
+        && chatSenderNameIsOwn(request.resource.data.get('senderName', null));
     }
 
     match /chats/{pairId}/messages/{messageId} {
