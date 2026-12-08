@@ -1147,19 +1147,25 @@ service cloud.firestore {
       allow read, write: if isBrandOwner();
     }
 
-    // Petpooja catalog â€” public read, server-side writes via Admin SDK
+    // SEC (anonymous public-reads audit): these legacy Petpooja mirrors have
+    // NO production client or server reader left. The core-app references
+    // (menuService.ts, offersService.ts, couponAuthority.ts, menuSyncWebhook.ts)
+    // are comments only, and neither app issues a query against them. Reads are
+    // staff-only; writes stay client-denied because the Admin SDK (which bypasses
+    // rules) is the only writer. Do not reopen this for tooling: scripts must use
+    // staff credentials or the Admin SDK instead.
     match /petpooja_categories/{docId} {
-      allow read: if true;
+      allow read: if isStaff();
       allow write: if false;
     }
 
     match /petpooja_products/{docId} {
-      allow read: if true;
+      allow read: if isStaff();
       allow write: if false;
     }
 
     match /petpooja_offers/{docId} {
-      allow read: if true;
+      allow read: if isStaff();
       allow write: if false;
     }
 
@@ -1793,8 +1799,19 @@ service cloud.firestore {
       allow delete: if isBrandOwner();
     }
 
+    // SEC (anonymous public-reads audit): the ONLY readers are the Partner
+    // admin pages (AdminSettingsPage.tsx -> partner_settings,
+    // AdminLoyaltyConfigPage.tsx -> loyalty_config). The customer app and
+    // functions have zero readers; the old "customer app reads it" comment was
+    // stale. `pricing` is allowlisted too: the customer rules suite seeds
+    // app_settings/pricing and PRODUCTION_LAUNCH_INPUTS.md lists it as launch
+    // config, but it also has no anonymous reader. The explicit id allowlist
+    // denies unknown ids AND collection-list reads (per-document rule), so a
+    // future settings doc cannot silently become public. Writes remain
+    // brand-only; the Admin SDK bypasses rules.
     match /app_settings/{docId} {
-      allow read: if true;
+      allow read: if isStaff() && (docId == 'partner_settings'
+        || docId == 'loyalty_config' || docId == 'pricing');
       allow write: if isBrandOwner();
     }
 

@@ -69,6 +69,7 @@ export default defineConfig({
             "tests/rules.chat-branch-staff.emulator.test.ts",
             "tests/rules.chat-regional.emulator.test.ts",
             "tests/rules.chat-create-channel.emulator.test.ts",
+            "tests/rules.public-surfaces.emulator.test.ts",
           ]),
     ],
   },
