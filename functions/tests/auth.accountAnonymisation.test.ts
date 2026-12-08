@@ -392,7 +392,9 @@ describe("chained from the account-deletion trigger, with audit", () => {
   });
 
   it("writes one audit row and a per-uid ledger with the counts", async () => {
-    await anonymiseAndAuditDeletedUser(UID);
+    await anonymiseAndAuditDeletedUser(UID, {
+      identifiers: { email: "a@example.com", phone: "+919800000001" },
+    });
     const audit = audits.find((row) => row.action === "account_deletion_pii_anonymised");
     expect(audit).toBeTruthy();
     expect(audit.targetType).toBe("user");
@@ -406,7 +408,9 @@ describe("chained from the account-deletion trigger, with audit", () => {
   it("finishes the erasure even when the audit writer is down", async () => {
     control.auditThrow = true;
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const counts = await anonymiseAndAuditDeletedUser(UID);
+    const counts = await anonymiseAndAuditDeletedUser(UID, {
+      identifiers: { email: "a@example.com", phone: "+919800000001" },
+    });
     expect(counts.orders).toBe(2);
     expect(store.get("orders/ord_cash").customerPhone).toBeUndefined();
     warn.mockRestore();

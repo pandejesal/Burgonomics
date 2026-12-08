@@ -1,4 +1,4 @@
-import { FieldPath, FieldValue } from "firebase-admin/firestore";
+import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 import { writeAuditLog } from "../audit/auditLog";
 import { deleteEvidenceForUser } from "./evidenceStorage";
@@ -18,7 +18,23 @@ import { deleteEvidenceForUser } from "./evidenceStorage";
  *   - orders: customerName / customerPhone / customerEmail, the address and
  *     deliveryAddress maps (and the contact fields dispatch copies out of
  *     them), free-text order notes, per-line notes, and any PII an older
- *     `cashReceipt` snapshot may carry.
+ *     `cashReceipt` snapshot may carry. Customer-authored free text in
+ *     `cancellationReason` is redacted (system strings kept) and a
+ *     `requestedBy: customer:<uid>` marker loses the uid. Rider and staff
+ *     identifiers are third-party data and are NOT touched by a customer
+ *     erasure; the MONEY fields stay untouched.
+ *   - order_ratings: the customer's free-text `comment` becomes REDACTED_TEXT.
+ *     uid, stars, tags, orderId, branchId, storeId and timestamps stay so the
+ *     partner aggregate and its one-rating-per-order rule keep working.
+ *   - coin_transactions: actorEmail and the legacy phone key are deleted;
+ *     non-empty `notes` are redacted.
+ *     `reason` is NOT rewritten (staff-authored by the writer; ownership needs
+ *     an owner decision). customerId, delta, balanceAfter, type and all order
+ *     links are preserved because restore/idempotency depend on them.
+ *   - admin_audit_logs: actorEmail and known-PII metadata keys are redacted on
+ *     rows ABOUT or BY the deleted account; action, targetType, targetId and
+ *     createdAt stay. This job's own receipt row is excluded, so an audit can
+ *     never erase its own audit.
  *   - delivery_fee_quotes: the drop coordinates and the owning uid.
  *   - support_tickets: customerName / customerPhone, the customer's name and
  *     uid on every timeline event they authored, every customer-authored
@@ -63,6 +79,47 @@ export const ANONYMISED_NAME = "Deleted User";
  */
 export const REDACTED_TEXT = "[redacted: account deleted]";
 
+/**
+ * The collections whose PII this job owns. A run is not `complete` until every
+ * one of them has been scanned to exhaustion (or proven empty), and Storage has
+ * confirmed the evidence prefix was erased. An error, a deadline or a page cap
+ * marks the scope incomplete — never silently finished.
+ */
+export const ERASURE_SCOPES = [
+  "evidence",
+  "orders",
+  "quotes",
+  "tickets",
+  "chats",
+  "chat_messages",
+  "feedback",
+  "ratings",
+  "coin_transactions",
+  "admin_audit_logs",
+] as const;
+
+export type ErasureScope = (typeof ERASURE_SCOPES)[number];
+
+/** Identity copies captured BEFORE the profile is sanitised by the delete trigger. */
+export interface AnonymisationIdentifiers {
+  email?: string | null;
+  phone?: string | null;
+}
+
+export interface AnonymisationOptions {
+  now?: () => number;
+  budgetMs?: number;
+  pageSize?: number;
+  /** Safety bound on pages per collection; exceeding it is a failure, not a cut-off. */
+  maxPages?: number;
+  identifiers?: AnonymisationIdentifiers;
+  /**
+   * Set only by the delete trigger when a PRIOR run already completed and the
+   * profile is sanitised — there are no identifiers left to re-capture.
+   */
+  resumeCompletedErasure?: boolean;
+}
+
 /** Address map placeholder: the shape stays a map, the person is gone. */
 const ANONYMISED_ADDRESS = { anonymised: true } as const;
 
@@ -97,6 +154,53 @@ export const CONTACT_MAP_KEYS = [
   "mobile",
 ] as const;
 
+/** Loyalty ledger rows: actor email and caller notes only; see the patch below. */
+export const COIN_EMAIL_FIELD = "actorEmail";
+export const COIN_NOTES_FIELD = "notes";
+
+/**
+ * Owner-reviewed metadata keys whose NAME alone makes the value PII. These
+ * are always redacted on a matched audit row. Generic business keys (notes,
+ * comment, description, message, role, amount, reason) are kept unless their
+ * VALUE actually looks like an email, a phone number or the deleted uid.
+ */
+export const AUDIT_METADATA_IDENTIFIER_KEYS = [
+  "email",
+  "phone",
+  "customerEmail",
+  "customerPhone",
+  "actorEmail",
+] as const;
+
+/** Values in free-text keys are redacted only when they carry an identifier. */
+const EMAIL_VALUE = /@[a-z0-9.-]+\.[a-z]{2,}/i;
+const PHONE_VALUE = /(?:\+?\d[\d\s().-]{6,}\d)/;
+
+function valueCarriesIdentifier(value: unknown, uid: string): boolean {
+  if (typeof value !== "string") return false;
+  const text = value.trim();
+  if (!text) return false;
+  if (uid && text === uid) return true;
+  return EMAIL_VALUE.test(text) || PHONE_VALUE.test(text);
+}
+
+/** Rows written by this scrub are the erasure receipt and must never be edited. */
+export const ERASURE_RECEIPT_ACTION = "account_deletion_pii_anonymised";
+
+/**
+ * `cancellationReason` is free text on customer-initiated cancellations, but
+ * several system writers use fixed machine strings that downstream refund
+ * logic keys on. Only those exact strings are kept; anything else is redacted.
+ */
+export const ORDER_SYSTEM_CANCELLATION_REASONS = [
+  "order_cancelled",
+  "payment_not_completed",
+  "checkout_draft_replaced",
+] as const;
+
+/** The opaque requester marker is kept, with the deleted uid removed from it. */
+export const ANONYMISED_REQUESTER = "customer:anonymised";
+
 export interface AnonymisationCounts {
   orders: number;
   quotes: number;
@@ -105,6 +209,12 @@ export interface AnonymisationCounts {
   messages: number;
   /** support_feedback rows whose customer-authored comment was redacted. */
   feedback: number;
+  /** order_ratings rows whose comment/name/phone was redacted. */
+  ratings: number;
+  /** coin_transactions rows whose actor/contact/free-text PII was redacted. */
+  coinTransactions: number;
+  /** admin_audit_logs rows whose actor/target/metadata PII was redacted. */
+  auditLogs: number;
   /** Storage objects deleted from `support-evidence/{uid}/` (evidence photos). */
   evidenceFiles: number;
   /**
@@ -114,18 +224,25 @@ export interface AnonymisationCounts {
   evidenceErased: boolean;
   /** Retryable failure reason when the evidence deletion could not be proven. */
   evidenceFailure: string | null;
+  /** Scans that finished to exhaustion; `complete` requires every ERASURE_SCOPE. */
+  completedScopes: ErasureScope[];
+  /** Scans that failed, hit a deadline or hit a page cap — never silent. */
+  incompleteScopes: ErasureScope[];
   skipped: number;
   failed: number;
   remaining: number;
 }
 
-const ZERO: AnonymisationCounts = {
+const ZERO: Omit<AnonymisationCounts, "completedScopes" | "incompleteScopes"> = {
   orders: 0,
   quotes: 0,
   tickets: 0,
   chats: 0,
   messages: 0,
   feedback: 0,
+  ratings: 0,
+  coinTransactions: 0,
+  auditLogs: 0,
   evidenceFiles: 0,
   evidenceErased: false,
   evidenceFailure: null,
@@ -133,6 +250,10 @@ const ZERO: AnonymisationCounts = {
   failed: 0,
   remaining: 0,
 };
+
+function freshCounts(): AnonymisationCounts {
+  return { ...ZERO, completedScopes: [], incompleteScopes: [] };
+}
 
 const DELETED = () => FieldValue.delete();
 
@@ -165,16 +286,39 @@ function scrubLineNotes(items: unknown): { changed: boolean; items: unknown } {
   return { changed, items: next };
 }
 /**
+ * Customer-erasure additions. Staff/rider identifiers (`verifiedByStaff`,
+ * `walkInActorUid`, `staffName`, staff-shaped `requestedBy`, riderName/Phone)
+ * are THIRD-PARTY data and are deliberately left byte-identical here; erasing
+ * a staff account is a separate decision with its own retention rules.
+ */
+function customerOrderPatch(order: Record<string, any>, uid: string): Record<string, any> {
+  const patch: Record<string, any> = {};
+  if (
+    typeof order.cancellationReason === "string" &&
+    order.cancellationReason.length > 0 &&
+    !ORDER_SYSTEM_CANCELLATION_REASONS.includes(order.cancellationReason as any)
+  ) {
+    patch.cancellationReason = REDACTED_TEXT;
+  }
+  if (uid && order.requestedBy === `customer:${uid}`) {
+    patch.requestedBy = ANONYMISED_REQUESTER;
+  }
+  return patch;
+}
+
+/**
  * The merge patch that anonymises ONE order.
  *
- * Returns `{}` when the document is already anonymised, so callers can treat
- * an empty patch as "nothing to do" and the whole job is re-runnable.
+ * Returns `{}` when there is nothing left to do, so callers can treat an empty
+ * patch as "nothing to do" and the whole job is re-runnable. Documents scrubbed
+ * by an OLDER version are already marked but can still carry the actor copies
+ * this version owns; those are repaired without rewriting the marker.
  */
-export function orderAnonymisationPatch(order: any): Record<string, any> {
+export function orderAnonymisationPatch(order: any, uid = ""): Record<string, any> {
   if (!isPlainObject(order)) return {};
-  if (order.piiAnonymisedAt != null) return {};
+  if (order.piiAnonymisedAt != null) return customerOrderPatch(order, uid);
 
-  const patch: Record<string, any> = {};
+  const patch: Record<string, any> = customerOrderPatch(order, uid);
 
   for (const field of ORDER_PII_FIELDS) {
     if (field in order) patch[field] = DELETED();
@@ -375,8 +519,305 @@ export function chatThreadAnonymisationPatch(chat: any, uid: string): Record<str
   return patch;
 }
 
+/**
+ * `order_ratings/{orderId}` is server-written and stores the customer's comment
+ * verbatim. ONLY that free text is redacted: the row itself, its uid, its star
+ * count, tags, order/branch links and timestamps are the partner's aggregate
+ * and the one-rating-per-order idempotency key, so none of them may change.
+ */
+export function ratingAnonymisationPatch(rating: any, uid: string): Record<string, any> {
+  if (!uid || !isPlainObject(rating) || rating.piiAnonymisedAt != null) return {};
+  if (rating.uid !== uid && rating.customerId !== uid) return {};
+
+  // No comment means no PII: do not write a marker or count a scrub on a row
+  // that was already clean. A re-run simply skips it as `skipped`.
+  if (typeof rating.comment !== "string" || rating.comment === REDACTED_TEXT) return {};
+  return {
+    comment: REDACTED_TEXT,
+    piiAnonymisedAt: FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
+  };
+}
+
+/**
+ * Loyalty rows are accounting: the actor's email and legacy phone key are
+ * deleted and the caller's free-text notes are redacted. `reason` is written by STAFF (customerCoins.ts)
+ * and is left alone until an owner decides it is customer-authored; every id,
+ * amount, type and order link is preserved because restore/idempotency depend
+ * on them. A marked row is skipped, so a second run is a no-op.
+ */
+export function coinTransactionAnonymisationPatch(transaction: any, _uid = ""): Record<string, any> {
+  if (!isPlainObject(transaction) || transaction.piiAnonymisedAt != null) return {};
+
+  const patch: Record<string, any> = {};
+  if (transaction[COIN_EMAIL_FIELD] != null) patch[COIN_EMAIL_FIELD] = DELETED();
+  // Legacy welcome-bonus rows keyed the ledger by a raw phone number.
+  if (transaction.phone != null) patch.phone = DELETED();
+  if (typeof transaction[COIN_NOTES_FIELD] === "string" && transaction[COIN_NOTES_FIELD].length > 0) {
+    patch[COIN_NOTES_FIELD] = REDACTED_TEXT;
+  }
+  if (Object.keys(patch).length === 0) return {};
+  patch.piiAnonymisedAt = FieldValue.serverTimestamp();
+  patch.updatedAt = FieldValue.serverTimestamp();
+  return patch;
+}
+
+/**
+ * Audit rows keep the EVENT: action, targetType, targetId, role, createdAt and
+ * amounts are never rewritten. Only the actor's email and the known-PII
+ * metadata keys are removed from rows BY or ABOUT the deleted account.
+ * This job's OWN receipt row is excluded — an erasure must not erase its audit.
+ */
+export function auditLogAnonymisationPatch(
+  log: any,
+  uid = "",
+  identifiers: AnonymisationIdentifiers = {}
+): Record<string, any> {
+  if (!uid || !isPlainObject(log) || log.piiAnonymisedAt != null) return {};
+  if (log.action === ERASURE_RECEIPT_ACTION) return {};
+  // A non-null actorEmail alone is NOT proof this row belongs to the deleted
+  // account: another staff member's email must never be erased.
+  const knownEmail = typeof identifiers.email === "string" ? identifiers.email.trim() : "";
+  const belongsToDeleted =
+    log.actorUid === uid ||
+    log.targetId === uid ||
+    (!!knownEmail && log.actorEmail === knownEmail);
+  if (!belongsToDeleted) return {};
+
+  const patch: Record<string, any> = {
+    piiAnonymisedAt: FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
+  };
+  if (log.actorEmail != null) patch.actorEmail = DELETED();
+
+  if (isPlainObject(log.metadata)) {
+    const metadata: Record<string, any> = { ...log.metadata };
+    let changed = false;
+    for (const key of AUDIT_METADATA_IDENTIFIER_KEYS) {
+      if (key in metadata && metadata[key] != null) {
+        metadata[key] = REDACTED_TEXT;
+        changed = true;
+      }
+    }
+    // Generic keys keep their business context unless the VALUE carries an
+    // email/phone or the deleted uid (e.g. "call 98000 00001", "owner=uid").
+    for (const key of Object.keys(metadata)) {
+      if ((AUDIT_METADATA_IDENTIFIER_KEYS as readonly string[]).includes(key)) continue;
+      if (valueCarriesIdentifier(metadata[key], uid)) {
+        metadata[key] = REDACTED_TEXT;
+        changed = true;
+      }
+    }
+    if (changed) patch.metadata = metadata;
+  }
+  return patch;
+}
+
+export interface DeletedAccountContext {
+  identifiers: AnonymisationIdentifiers;
+  /** Copies persisted by an earlier run, before the profile was sanitised. */
+  ledgerIdentifiers: AnonymisationIdentifiers;
+  /** The profile has already been sanitised by an earlier deletion run. */
+  isDeleted: boolean;
+  /** That earlier run proved full coverage; a re-run has nothing new to find. */
+  previouslyComplete: boolean;
+}
+
+function hasIdentifier(value: AnonymisationIdentifiers): boolean {
+  return !!(
+    (typeof value.email === "string" && value.email.trim()) ||
+    (typeof value.phone === "string" && value.phone.trim())
+  );
+}
+
+function readIdentity(data: unknown): AnonymisationIdentifiers {
+  if (!isPlainObject(data)) return {};
+  return {
+    email: typeof data.email === "string" ? data.email.trim() : null,
+    phone: typeof data.phone === "string" ? data.phone.trim() : null,
+  };
+}
+
+/**
+ * Reads the identity copies BEFORE the delete trigger sanitises `users/{uid}`.
+ * Each read is guarded separately: a transient failure on ONE document must not
+ * hide the others (the customer profile is the fallback when the user read
+ * fails), because losing these copies wedges every later retry.
+ */
+export async function readDeletedAccountContext(uid: string): Promise<DeletedAccountContext> {
+  const result: DeletedAccountContext = {
+    identifiers: {},
+    ledgerIdentifiers: {},
+    isDeleted: false,
+    previouslyComplete: false,
+  };
+  if (!uid) return result;
+
+  try {
+    const snap: any = await db.collection("users").doc(uid).get();
+    const data = typeof snap?.data === "function" ? snap.data() : null;
+    result.identifiers = readIdentity(data);
+    result.isDeleted = isPlainObject(data) && data.isDeleted === true;
+  } catch (err: any) {
+    console.warn(`[AccountDeletion] could not read user identifiers for ${uid}:`, err?.message || err);
+  }
+
+  if (!hasIdentifier(result.identifiers)) {
+    try {
+      const customer: any = await db.collection("customers").doc(uid).get();
+      const data = typeof customer?.data === "function" ? customer.data() : null;
+      const fallback = readIdentity(data);
+      result.identifiers = {
+        email: result.identifiers.email || fallback.email,
+        phone: result.identifiers.phone || fallback.phone,
+      };
+    } catch (err: any) {
+      console.warn(`[AccountDeletion] could not read customer identifiers for ${uid}:`, err?.message || err);
+    }
+  }
+
+  try {
+    const ledger: any = await db.collection(ANONYMISATION_LEDGER).doc(uid).get();
+    const data = typeof ledger?.data === "function" ? ledger.data() : null;
+    result.previouslyComplete = data?.complete === true;
+    result.ledgerIdentifiers = readIdentity(data?.identifiers);
+  } catch (err: any) {
+    console.warn(`[AccountDeletion] could not read erasure ledger for ${uid}:`, err?.message || err);
+  }
+  return result;
+}
+
+/**
+ * Persist the captured copies on the ledger BEFORE the profile is sanitised.
+ * A later run whose user/customer reads are gone can still find phone/email-only
+ * coin and audit rows. The copies are removed once the erasure is complete.
+ */
+export async function persistErasureIdentifiers(
+  uid: string,
+  identifiers: AnonymisationIdentifiers
+): Promise<boolean> {
+  if (!uid || !hasIdentifier(identifiers)) return true;
+  try {
+    await db
+      .collection(ANONYMISATION_LEDGER)
+      .doc(uid)
+      .set(
+        {
+          uid,
+          identifiers: {
+            email: identifiers.email ?? null,
+            phone: identifiers.phone ?? null,
+          },
+          identifiersCapturedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    return true;
+  } catch (err: any) {
+    console.warn(`[AccountDeletion] could not persist identifiers for ${uid}:`, err?.message || err);
+    return false;
+  }
+}
+
 function hasContactValue(value: unknown): boolean {
   return typeof value === "string" ? value.trim().length > 0 : value != null;
+}
+
+interface PageBudget {
+  /** Pages read across ALL queries in one scope, not one query each. */
+  used: number;
+}
+
+interface CollectionScan {
+  /** Stable label used for dedupe keys and the completeness gate. */
+  scope: ErasureScope;
+  build: () => any;
+  onDoc: (doc: any) => Promise<void> | void;
+  seen: Set<string>;
+  pageSize: number;
+  maxPages: number;
+  now: () => number;
+  deadline: number;
+  counts: AnonymisationCounts;
+  pageBudget: PageBudget;
+}
+
+/** One place that flips a scope to incomplete, so no caller can forget `remaining`. */
+function markScopeIncomplete(
+  counts: AnonymisationCounts,
+  scope: ErasureScope,
+  reason: string
+): void {
+  if (!counts.incompleteScopes.includes(scope)) counts.incompleteScopes.push(scope);
+  counts.remaining += 1;
+  console.warn(`[AccountDeletion] PII scope ${scope} incomplete (${reason})`);
+}
+
+/**
+ * Keyset walk of ONE equality-filtered query. `pageSize + 1` rows are read so an
+ * over-sized page PROVES there is more: hitting the deadline, the page cap or a
+ * cursor that makes no progress marks the scope incomplete instead of quietly
+ * treating the first N rows as the whole collection.
+ */
+async function scanCollection(scan: CollectionScan): Promise<void> {
+  const { scope, build, onDoc, seen, pageSize, maxPages, now, deadline, counts, pageBudget } = scan;
+  const complete = () => {
+    if (!counts.incompleteScopes.includes(scope) && !counts.completedScopes.includes(scope)) {
+      counts.completedScopes.push(scope);
+    }
+  };
+  const incomplete = (reason: string) => markScopeIncomplete(counts, scope, reason);
+
+  let cursor: any = null;
+  try {
+    for (;;) {
+      if (pageBudget.used >= maxPages) {
+        incomplete("page-cap");
+        return;
+      }
+      if (now() > deadline) {
+        incomplete("deadline");
+        return;
+      }
+      let query: any = build();
+      // An equality-filtered Firestore query is ALREADY in document-id order.
+      // Adding orderBy(__name__) would require a new composite index on every
+      // collection; startAfter(DocumentSnapshot) keysets off that default order.
+      if (typeof query?.limit === "function") query = query.limit(pageSize + 1);
+      if (cursor && typeof query?.startAfter === "function") query = query.startAfter(cursor);
+      pageBudget.used += 1;
+
+      const snap: any = await query.get();
+      const docs: any[] = Array.isArray(snap?.docs) ? snap.docs : [];
+      if (docs.length === 0) {
+        complete();
+        return;
+      }
+      const pageDocs = docs.length > pageSize ? docs.slice(0, pageSize) : docs;
+      let fresh = 0;
+      for (const doc of pageDocs) {
+        const path = String(doc?.ref?.path ?? doc?.path ?? doc?.id ?? "");
+        const key = `${scope}:${path}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        fresh += 1;
+        await onDoc(doc);
+      }
+      if (docs.length <= pageSize) {
+        complete();
+        return;
+      }
+      if (fresh === 0) {
+        incomplete("cursor-made-no-progress");
+        return;
+      }
+      cursor = pageDocs[pageDocs.length - 1];
+    }
+  } catch (err: any) {
+    counts.failed += 1;
+    incomplete("query-error");
+    console.warn(`[AccountDeletion] PII scan ${scope} failed:`, err?.message || err);
+  }
 }
 
 /**
@@ -387,16 +828,24 @@ function hasContactValue(value: unknown): boolean {
  */
 export async function anonymiseDeletedUserPii(
   uid: string,
-  options: { now?: () => number; budgetMs?: number; pageSize?: number } = {}
+  options: AnonymisationOptions = {}
 ): Promise<AnonymisationCounts> {
-  if (!uid || typeof uid !== "string") return { ...ZERO };
-  const counts: AnonymisationCounts = { ...ZERO };
+  if (!uid || typeof uid !== "string") return freshCounts();
+  const counts = freshCounts();
   const now = options.now ?? (() => Date.now());
   const budgetMs = options.budgetMs ?? 45_000;
   const pageSize = Math.max(1, Math.min(500, options.pageSize ?? 200));
+  const maxPages = Math.max(1, Math.floor(options.maxPages ?? 50));
   const deadline = now() + budgetMs;
-
+  // Fail closed by DEFAULT: an absent identifier set is the same as an empty
+  // one unless this is a re-run of an already-proven erasure. Direct backfill
+  // callers cannot silently skip the phone/email-only sweeps.
+  const resumeCompletedErasure = options.resumeCompletedErasure === true;
+  const identifiersProvided = options.identifiers !== undefined || !resumeCompletedErasure;
+  const identifiers = options.identifiers ?? {};
   const seen = new Set<string>();
+  const pageBudgets = new Map<ErasureScope, PageBudget>();
+
   const commit = async (ref: any, patch: Record<string, any>) => {
     try {
       await ref.set(patch, { merge: true });
@@ -405,6 +854,43 @@ export async function anonymiseDeletedUserPii(
       counts.failed += 1;
       console.warn(`[AccountDeletion] PII scrub failed for ${ref?.path || "(unknown)"}:`, err?.message || err);
       return false;
+    }
+  };
+
+  const scan = (
+    scope: ErasureScope,
+    build: () => any,
+    onDoc: (doc: any) => Promise<void> | void,
+    sharedBudget = false
+  ) => {
+    let budget: PageBudget = { used: 0 };
+    if (sharedBudget) {
+      let shared = pageBudgets.get(scope);
+      if (!shared) {
+        shared = budget;
+        pageBudgets.set(scope, shared);
+      }
+      budget = shared;
+    }
+    return scanCollection({ scope, build, onDoc, seen, pageSize, maxPages, now, deadline, counts, pageBudget: budget });
+  };
+
+  /**
+   * Apply a patch helper, counting a write OR an intentional no-op. An empty
+   * patch means another run already did the work; that is `skipped`, never a
+   * silent pass over a collection we still need to mark as scanned.
+   */
+  const apply = async (
+    doc: any,
+    patch: Record<string, any>,
+    counter: keyof AnonymisationCounts
+  ): Promise<void> => {
+    if (Object.keys(patch).length === 0) {
+      counts.skipped += 1;
+      return;
+    }
+    if (await commit(doc.ref, patch)) {
+      (counts as any)[counter] += 1;
     }
   };
 
@@ -420,15 +906,18 @@ export async function anonymiseDeletedUserPii(
     counts.evidenceErased = evidence.ok;
     if (!evidence.ok) {
       counts.evidenceFailure = evidence.reason;
-      // The erasure is NOT complete: `failed` drives `complete` on the ledger
-      // and the trigger's return value, so the run is retried instead of
-      // reported as done. The reason stays on the ledger as the marker.
       counts.failed += 1;
+      // `failed` is the retry worker's counter; adding `remaining` here would
+      // keep the ledger permanently incomplete after a successful retry.
+      if (!counts.incompleteScopes.includes("evidence")) counts.incompleteScopes.push("evidence");
+    } else {
+      counts.completedScopes.push("evidence");
     }
   } catch (err: any) {
     counts.evidenceErased = false;
     counts.evidenceFailure = "unexpected";
     counts.failed += 1;
+    if (!counts.incompleteScopes.includes("evidence")) counts.incompleteScopes.push("evidence");
     console.warn(`[AccountDeletion] evidence erasure crashed for ${uid}:`, err?.message || err);
   }
 
@@ -438,132 +927,129 @@ export async function anonymiseDeletedUserPii(
     () => db.collection("orders").where("userId", "==", uid),
   ];
   for (const build of orderQueries) {
-    try {
-      let cursor: any = null;
-      for (;;) {
-        if (now() > deadline) {
-          counts.remaining += 1;
-          break;
-        }
-        let query: any = build();
-        if (typeof query?.orderBy === "function") query = query.orderBy(FieldPath.documentId());
-        if (typeof query?.limit === "function") query = query.limit(pageSize);
-        if (cursor && typeof query?.startAfter === "function") query = query.startAfter(cursor);
-        const snap = await query.get();
-        const docs = snap?.docs || [];
-        if (docs.length === 0) break;
-        for (const doc of docs) {
-          const id = String(doc.id);
-          if (seen.has(id)) continue;
-          seen.add(id);
-          const data = typeof doc.data === "function" ? doc.data() : null;
-          const patch = orderAnonymisationPatch(data);
-          if (Object.keys(patch).length === 0) {
-            counts.skipped += 1;
-            continue;
-          }
-          if (await commit(doc.ref, patch)) counts.orders += 1;
-        }
-        if (docs.length < pageSize) break;
-        cursor = docs[docs.length - 1];
-      }
-    } catch (err: any) {
-      counts.failed += 1;
-      console.warn(`[AccountDeletion] order scrub query failed for ${uid}:`, err?.message || err);
-    }
+    await scan("orders", build, async (doc) => {
+      const data = typeof doc.data === "function" ? doc.data() : null;
+      await apply(doc, orderAnonymisationPatch(data, uid), "orders");
+    });
   }
 
   // ---- delivery fee quotes (the customer's own home pin) ----
-  try {
-    const snap = await db.collection("delivery_fee_quotes").where("uid", "==", uid).limit(500).get();
-    for (const doc of snap?.docs || []) {
-      const patch = quoteAnonymisationPatch(typeof doc.data === "function" ? doc.data() : null);
-      if (Object.keys(patch).length === 0) {
-        counts.skipped += 1;
-        continue;
-      }
-      if (await commit(doc.ref, patch)) counts.quotes += 1;
-    }
-  } catch (err: any) {
-    counts.failed += 1;
-    console.warn(`[AccountDeletion] quote scrub failed for ${uid}:`, err?.message || err);
-  }
+  await scan("quotes", () => db.collection("delivery_fee_quotes").where("uid", "==", uid), async (doc) => {
+    const data = typeof doc.data === "function" ? doc.data() : null;
+    await apply(doc, quoteAnonymisationPatch(data), "quotes");
+  });
 
   // ---- support tickets (name/phone on the retained case, plus the timeline) ----
-  try {
-    const snap = await db.collection("support_tickets").where("customerId", "==", uid).limit(500).get();
-    for (const doc of snap?.docs || []) {
-      const patch = ticketAnonymisationPatch(
-        typeof doc.data === "function" ? doc.data() : null,
-        uid
-      );
-      if (Object.keys(patch).length === 0) {
-        counts.skipped += 1;
-        continue;
-      }
-      if (await commit(doc.ref, patch)) counts.tickets += 1;
-    }
-  } catch (err: any) {
-    counts.failed += 1;
-    console.warn(`[AccountDeletion] ticket scrub failed for ${uid}:`, err?.message || err);
-  }
+  await scan("tickets", () => db.collection("support_tickets").where("customerId", "==", uid), async (doc) => {
+    const data = typeof doc.data === "function" ? doc.data() : null;
+    await apply(doc, ticketAnonymisationPatch(data, uid), "tickets");
+  });
 
   // ---- chat threads (participant display names + DM title) and messages ----
-  try {
-    const threads = await db.collection("chats").where("participantIds", "array-contains", uid).limit(100).get();
-    for (const thread of threads?.docs || []) {
-      const threadData = typeof thread.data === "function" ? thread.data() : null;
-      const threadPatch = chatThreadAnonymisationPatch(threadData, uid);
-      if (Object.keys(threadPatch).length > 0) {
-        if (await commit(thread.ref, threadPatch)) counts.chats += 1;
-      }
-
-      const messages = await thread.ref.collection("messages").limit(500).get();
-      for (const message of messages?.docs || []) {
-        const data = typeof message.data === "function" ? message.data() : null;
-        if (!data || data.senderId !== uid) continue;
-        if (data.piiAnonymisedAt != null) {
-          counts.skipped += 1;
-          continue;
-        }
-        if (
-          await commit(message.ref, {
-            senderName: ANONYMISED_NAME,
-            // F8: the message BODY is customer-authored free text.
-            ...(typeof data.text === "string" && data.text.length > 0
-              ? { text: REDACTED_TEXT }
-              : {}),
-            ...(hasContactValue(data.senderEmail) ? { senderEmail: DELETED() } : {}),
-            piiAnonymisedAt: FieldValue.serverTimestamp(),
-          })
-        ) {
-          counts.messages += 1;
-        }
-      }
+  await scan("chats", () => db.collection("chats").where("participantIds", "array-contains", uid), async (thread) => {
+    const threadData = typeof thread.data === "function" ? thread.data() : null;
+    const threadPatch = chatThreadAnonymisationPatch(threadData, uid);
+    if (Object.keys(threadPatch).length > 0) {
+      if (await commit(thread.ref, threadPatch)) counts.chats += 1;
     }
-  } catch (err: any) {
-    counts.failed += 1;
-    console.warn(`[AccountDeletion] chat scrub failed for ${uid}:`, err?.message || err);
+
+    await scan("chat_messages", () => thread.ref.collection("messages"), async (message) => {
+      // Shared: N threads must not each get their own `maxPages`.
+      const data = typeof message.data === "function" ? message.data() : null;
+      if (!data || data.senderId !== uid) return;
+      if (data.piiAnonymisedAt != null) {
+        counts.skipped += 1;
+        return;
+      }
+      if (
+        await commit(message.ref, {
+          senderName: ANONYMISED_NAME,
+          // F8: the message BODY is customer-authored free text.
+          ...(typeof data.text === "string" && data.text.length > 0
+            ? { text: REDACTED_TEXT }
+            : {}),
+          ...(hasContactValue(data.senderEmail) ? { senderEmail: DELETED() } : {}),
+          piiAnonymisedAt: FieldValue.serverTimestamp(),
+        })
+      ) {
+        counts.messages += 1;
+      }
+    }, true);
+  });
+  // No threads means no messages to scan; but a truncated THREAD scan leaves
+  // unvisited threads whose messages were never covered — never claim success.
+  if (!counts.completedScopes.includes("chat_messages") && !counts.incompleteScopes.includes("chat_messages")) {
+    if (counts.incompleteScopes.includes("chats")) {
+      markScopeIncomplete(counts, "chat_messages", "thread scan incomplete");
+    } else {
+      counts.completedScopes.push("chat_messages");
+    }
   }
 
   // ---- support feedback (F8): the comment is customer free text ----
-  try {
-    const snap = await db.collection("support_feedback").where("customerId", "==", uid).limit(500).get();
-    for (const doc of snap?.docs || []) {
-      const data = typeof doc.data === "function" ? doc.data() : null;
-      if (!isPlainObject(data) || data.piiAnonymisedAt != null) {
-        counts.skipped += 1;
-        continue;
-      }
-      const patch: Record<string, any> = {
-        piiAnonymisedAt: FieldValue.serverTimestamp(),
-      };
-      if (typeof data.comment === "string" && data.comment.length > 0) patch.comment = REDACTED_TEXT;
-      if (await commit(doc.ref, patch)) counts.feedback += 1;
+  await scan("feedback", () => db.collection("support_feedback").where("customerId", "==", uid), async (doc) => {
+    const data = typeof doc.data === "function" ? doc.data() : null;
+    if (!isPlainObject(data) || data.piiAnonymisedAt != null) {
+      counts.skipped += 1;
+      return;
     }
-  } catch (err: any) {
-    counts.failed += 1;
-    console.warn(`[AccountDeletion] feedback scrub failed for ${uid}:`, err?.message || err);
+    const patch: Record<string, any> = {
+      piiAnonymisedAt: FieldValue.serverTimestamp(),
+    };
+    if (typeof data.comment === "string" && data.comment.length > 0) patch.comment = REDACTED_TEXT;
+    if (await commit(doc.ref, patch)) counts.feedback += 1;
+  });
+
+  // ---- order ratings: the FREE TEXT comment is partner-visible ----
+  const ratingQueries = [
+    () => db.collection("order_ratings").where("uid", "==", uid),
+    () => db.collection("order_ratings").where("customerId", "==", uid),
+  ];
+  for (const build of ratingQueries) {
+    await scan("ratings", build, async (doc) => {
+      const data = typeof doc.data === "function" ? doc.data() : null;
+      await apply(doc, ratingAnonymisationPatch(data, uid), "ratings");
+    });
+  }
+
+  // ---- coin ledger: actor/contact PII out, accounting figures in ----
+  const knownPhone = typeof identifiers.phone === "string" ? identifiers.phone.trim() : "";
+  if (identifiersProvided && !knownPhone && !resumeCompletedErasure) {
+    // A phone-only legacy row (welcome bonus) cannot be found without the
+    // phone. Report the gap instead of certifying a partial erasure.
+    markScopeIncomplete(counts, "coin_transactions", "no phone identifier");
+  }
+  const coinQueries = [
+    () => db.collection("coin_transactions").where("customerId", "==", uid),
+    () => db.collection("coin_transactions").where("actorUid", "==", uid),
+  ];
+  if (knownPhone) {
+    coinQueries.push(() => db.collection("coin_transactions").where("phone", "==", knownPhone));
+  }
+  for (const build of coinQueries) {
+    await scan("coin_transactions", build, async (doc) => {
+      const data = typeof doc.data === "function" ? doc.data() : null;
+      await apply(doc, coinTransactionAnonymisationPatch(data, uid), "coinTransactions");
+    });
+  }
+
+  // ---- admin audit log: actor/target PII out, the EVENT stays ----
+  const knownEmail = typeof identifiers.email === "string" ? identifiers.email.trim() : "";
+  if (identifiersProvided && !knownEmail && !resumeCompletedErasure) {
+    markScopeIncomplete(counts, "admin_audit_logs", "no actor email identifier");
+  }
+  const auditQueries = [
+    () => db.collection("admin_audit_logs").where("actorUid", "==", uid),
+    () => db.collection("admin_audit_logs").where("targetId", "==", uid),
+  ];
+  if (knownEmail) {
+    auditQueries.push(() => db.collection("admin_audit_logs").where("actorEmail", "==", knownEmail));
+  }
+  for (const build of auditQueries) {
+    await scan("admin_audit_logs", build, async (doc) => {
+      const data = typeof doc.data === "function" ? doc.data() : null;
+      await apply(doc, auditLogAnonymisationPatch(data, uid, identifiers), "auditLogs");
+    });
   }
 
   return counts;
@@ -576,17 +1062,24 @@ export async function anonymiseDeletedUserPii(
  */
 export async function anonymiseAndAuditDeletedUser(
   uid: string,
-  options: { now?: () => number; budgetMs?: number; pageSize?: number } = {}
+  options: AnonymisationOptions = {}
 ): Promise<AnonymisationCounts> {
-  let counts: AnonymisationCounts = { ...ZERO };
+  let counts = freshCounts();
   try {
     counts = await anonymiseDeletedUserPii(uid, options);
   } catch (err: any) {
     counts.failed += 1;
+    markScopeIncomplete(counts, "orders", "anonymisation crashed");
     console.warn(`[AccountDeletion] anonymisation crashed for ${uid}:`, err?.message || err);
   }
 
-  const complete = counts.failed === 0 && counts.remaining === 0;
+  // A crashed scrub cannot claim success: every collection must have been
+  // scanned to exhaustion AND the Storage proof must exist.
+  const complete =
+    counts.failed === 0 &&
+    counts.remaining === 0 &&
+    counts.incompleteScopes.length === 0 &&
+    ERASURE_SCOPES.every((scope) => counts.completedScopes.includes(scope));
 
   try {
     await db
@@ -603,6 +1096,8 @@ export async function anonymiseAndAuditDeletedUser(
           // `evidenceRetryPending == true` instead of trusting `complete`.
           evidenceRetryPending: !counts.evidenceErased,
           ...(counts.evidenceErased ? { evidenceRetryExhausted: false } : {}),
+          // The captured copies are only needed while coverage is unproven.
+          ...(complete ? { identifiers: FieldValue.delete() } : {}),
           ...counts,
         },
         { merge: true }
@@ -611,6 +1106,8 @@ export async function anonymiseAndAuditDeletedUser(
     console.warn(`[AccountDeletion] ledger write failed for ${uid}:`, err?.message || err);
   }
 
+  // The receipt keeps targetId for the audit trail; the scrub EXCLUDES this
+  // action on later runs, so an erasure can never erase its own audit row.
   await writeAuditLog({
     action: "account_deletion_pii_anonymised",
     targetType: "user",

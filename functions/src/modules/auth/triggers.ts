@@ -1,7 +1,12 @@
 import { db } from "../../core/firebase";
 import { captureErrorSnapshot } from "../../core/errors";
 import { FieldValue, Timestamp } from "firebase-admin/firestore";
-import { ANONYMISATION_LEDGER, anonymiseAndAuditDeletedUser } from "./accountAnonymisation";
+import {
+  ANONYMISATION_LEDGER,
+  anonymiseAndAuditDeletedUser,
+  persistErasureIdentifiers,
+  readDeletedAccountContext,
+} from "./accountAnonymisation";
 import { deleteEvidenceForUser, type EvidenceErasureResult } from "./evidenceStorage";
 
 /**
@@ -145,7 +150,27 @@ async function deleteDeviceTokensForUser(uid: string): Promise<boolean> {
 export async function onUserDeletedCleanup(uid: string): Promise<boolean> {
   if (!uid) return false;
 
+  // Capture the identity copies BEFORE the batch below sanitises users/{uid}.
+  // They let the ledger/audit sweeps find phone/email-only historical rows.
+  const account = await readDeletedAccountContext(uid);
+  // A retried run often has no PII left on the profile: prefer what an earlier
+  // run persisted on the ledger before it sanitised the profile.
+  const identifiers = account.identifiers.email || account.identifiers.phone
+    ? account.identifiers
+    : account.ledgerIdentifiers;
+  const resumeCompletedErasure = account.isDeleted && account.previouslyComplete;
+  const hasIdentifierCopies = !!(
+    (typeof identifiers.email === "string" && identifiers.email.trim()) ||
+    (typeof identifiers.phone === "string" && identifiers.phone.trim())
+  );
+
+  // Persist FIRST: if this write fails, the profile must keep its PII so a
+  // retry can recapture the copies needed to find phone/email-only rows.
+  const persisted = hasIdentifierCopies
+    ? await persistErasureIdentifiers(uid, identifiers)
+    : true;
   let ok = true;
+  if (!persisted) ok = false;
 
   // Belt-and-braces: deletion destroys Auth tokens, but revoke anyway in
   // case this ever runs pre-deletion.
@@ -168,26 +193,33 @@ export async function onUserDeletedCleanup(uid: string): Promise<boolean> {
     batch.delete(db.collection("admins").doc(uid));
 
     // 3. Mark user document deleted AND strip PII (phone/email/name/
-    // addresses/fcmTokens). Order history keeps customerId for accounting; the
-    // person must not remain identifiable in the profile doc.
-    const userRef = db.collection("users").doc(uid);
-    batch.set(
-      userRef,
-      {
-        active: false,
-        isDeleted: true,
-        phone: FieldValue.delete(),
-        email: FieldValue.delete(),
-        name: "Deleted User",
-        addresses: [],
-        fcmTokens: FieldValue.delete(),
-        role: "customer",
-        branchIds: [],
-        cityIds: [],
-        deletedAt: FieldValue.serverTimestamp(),
-      },
-      { merge: true }
-    );
+    // addresses/fcmTokens). If the identity copies could NOT be read, keep
+    // this document for the retry (same when the ledger persist failed):
+    // stripping it would permanently destroy the only way to find phone/email-
+    // only coin and audit rows. The run reports incomplete instead.
+    if ((hasIdentifierCopies && persisted) || resumeCompletedErasure) {
+      const userRef = db.collection("users").doc(uid);
+      batch.set(
+        userRef,
+        {
+          active: false,
+          isDeleted: true,
+          phone: FieldValue.delete(),
+          email: FieldValue.delete(),
+          name: "Deleted User",
+          addresses: [],
+          fcmTokens: FieldValue.delete(),
+          role: "customer",
+          branchIds: [],
+          cityIds: [],
+          deletedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    } else {
+      ok = false;
+      console.warn(`[Auth Cleanup] erasure deferred for ${uid}: identity copies unavailable; profile kept for retry`);
+    }
 
     await batch.commit();
   } catch (err: any) {
@@ -216,9 +248,9 @@ export async function onUserDeletedCleanup(uid: string): Promise<boolean> {
   }
 
   // 7. SEC-11: anonymise the personal data on the records we KEEP. Orders,
-  // delivery quotes, support tickets and chat messages are retained for
-  // tax/accounting/support history, but the person must not remain
-  // identifiable on them. Idempotent (a scrubbed doc is skipped) and audited.
+  // delivery quotes, support tickets, chat messages, ratings, the coin ledger
+  // and audit logs are retained for tax/accounting/support history, but the
+  // person must not remain identifiable on them. Idempotent and audited.
   // The support-ticket PHOTOGRAPHS are deleted from Cloud Storage as part of
   // the same run (accountAnonymisation.ts -> evidenceStorage.ts): a download
   // URL is a permanent public bearer credential, so redacting the ticket while
@@ -226,8 +258,17 @@ export async function onUserDeletedCleanup(uid: string): Promise<boolean> {
   // An incomplete run is reported, never silently swallowed, because the Auth
   // account is already gone and this is the only remaining copy.
   try {
-    const anonymised = await anonymiseAndAuditDeletedUser(uid);
-    if (anonymised.failed > 0 || anonymised.remaining > 0) ok = false;
+    const anonymised = await anonymiseAndAuditDeletedUser(uid, {
+      identifiers,
+      resumeCompletedErasure,
+    });
+    if (
+      anonymised.failed > 0 ||
+      anonymised.remaining > 0 ||
+      anonymised.incompleteScopes.length > 0
+    ) {
+      ok = false;
+    }
   } catch (err: any) {
     ok = false;
     console.warn(

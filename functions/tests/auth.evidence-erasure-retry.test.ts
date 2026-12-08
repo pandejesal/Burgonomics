@@ -270,6 +270,9 @@ import { resetEvidenceBucketCache } from "../src/modules/tickets/evidenceUrls";
 const BUCKET = "demo-burgonomics-storage-rules.firebasestorage.app";
 const UID_PENDING = "u_retry_pending_1";
 const UID_OTHER = "u_unrelated_2";
+const WITH_IDENTIFIERS = {
+  identifiers: { email: "retry@example.com", phone: "+919800000002" },
+};
 
 function evidenceObject(uid: string, name = "photo.jpg"): string {
   return `support-evidence/${uid}/tkt_1/1700000000000_${name}`;
@@ -329,7 +332,7 @@ describe("retryPendingEvidenceErasuresWorker", () => {
     });
 
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    await anonymiseAndAuditDeletedUser(UID_PENDING);
+    await anonymiseAndAuditDeletedUser(UID_PENDING, WITH_IDENTIFIERS);
     warn.mockRestore();
 
     const beforeRetry = store.get(`${ANONYMISATION_LEDGER}/${UID_PENDING}`);

@@ -204,6 +204,11 @@ import { resetEvidenceBucketCache } from "../src/modules/tickets/evidenceUrls";
 import { onUserDeletedCleanup } from "../src/modules/auth/triggers";
 
 const UID = "u_evidence_1";
+// Direct calls must carry the identity copies captured before profile erasure;
+// fail-closed coverage is intentional, so these suites pass them explicitly.
+const WITH_IDENTIFIERS = {
+  identifiers: { email: "evidence@example.com", phone: "+919800000001" },
+};
 const OTHER_UID = "u_evidence_2";
 const BUCKET = "demo-burgonomics-storage-rules.firebasestorage.app";
 
@@ -260,7 +265,7 @@ afterEach(() => {
 
 describe("anonymisation erases the evidence objects, not just the URLs", () => {
   it("deletes exactly the user's prefix and leaves another customer's photo alone", async () => {
-    const counts = await anonymiseDeletedUserPii(UID);
+    const counts = await anonymiseDeletedUserPii(UID, WITH_IDENTIFIERS);
 
     expect(counts.evidenceErased).toBe(true);
     expect(counts.evidenceFiles).toBe(2);
@@ -272,7 +277,7 @@ describe("anonymisation erases the evidence objects, not just the URLs", () => {
   });
 
   it("strips the attachment URLs from the ticket, including one already anonymised", async () => {
-    await anonymiseDeletedUserPii(UID);
+    await anonymiseDeletedUserPii(UID, WITH_IDENTIFIERS);
 
     const ticket = store.get("support_tickets/tkt_ev_1");
     expect(ticket.attachments).toBeUndefined();
@@ -287,10 +292,10 @@ describe("anonymisation erases the evidence objects, not just the URLs", () => {
   });
 
   it("is idempotent: a second run deletes nothing more and reports no failure", async () => {
-    await anonymiseDeletedUserPii(UID);
+    await anonymiseDeletedUserPii(UID, WITH_IDENTIFIERS);
     storageCalls.length = 0;
 
-    const second = await anonymiseDeletedUserPii(UID);
+    const second = await anonymiseDeletedUserPii(UID, WITH_IDENTIFIERS);
     expect(second.evidenceErased).toBe(true);
     expect(second.evidenceFiles).toBe(0);
     expect(second.failed).toBe(0);
@@ -304,7 +309,7 @@ describe("anonymisation erases the evidence objects, not just the URLs", () => {
     objects.delete(evidenceObject(UID));
     objects.delete(evidenceObject(UID, "legacy.jpg"));
 
-    const counts = await anonymiseDeletedUserPii(UID);
+    const counts = await anonymiseDeletedUserPii(UID, WITH_IDENTIFIERS);
     expect(counts.evidenceErased).toBe(true);
     expect(counts.evidenceFiles).toBe(0);
     expect(counts.failed).toBe(0);
@@ -317,7 +322,7 @@ describe("a storage failure is surfaced, never swallowed", () => {
     control.mode = "throw";
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
 
-    const counts = await anonymiseDeletedUserPii(UID);
+    const counts = await anonymiseDeletedUserPii(UID, WITH_IDENTIFIERS);
 
     expect(counts.evidenceErased).toBe(false);
     expect(counts.evidenceFailure).toBe("failed");
@@ -334,7 +339,7 @@ describe("a storage failure is surfaced, never swallowed", () => {
     control.mode = "bucket_missing";
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
 
-    const counts = await anonymiseDeletedUserPii(UID);
+    const counts = await anonymiseDeletedUserPii(UID, WITH_IDENTIFIERS);
     expect(counts.evidenceErased).toBe(false);
     expect(counts.evidenceFailure).toBe("bucket_missing");
     expect(counts.failed).toBeGreaterThan(0);
@@ -346,7 +351,7 @@ describe("a storage failure is surfaced, never swallowed", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const audit = vi.spyOn(console, "warn").mockImplementation(() => {});
 
-    await anonymiseAndAuditDeletedUser(UID);
+    await anonymiseAndAuditDeletedUser(UID, WITH_IDENTIFIERS);
 
     const ledger = store.get(`${ANONYMISATION_LEDGER}/${UID}`);
     expect(ledger).toMatchObject({
@@ -358,7 +363,7 @@ describe("a storage failure is surfaced, never swallowed", () => {
     });
     // A successful run clears the marker again.
     control.mode = "ok";
-    await anonymiseAndAuditDeletedUser(UID);
+    await anonymiseAndAuditDeletedUser(UID, WITH_IDENTIFIERS);
     const after = store.get(`${ANONYMISATION_LEDGER}/${UID}`);
     expect(after).toMatchObject({ complete: true, evidenceErased: true, evidenceRetryPending: false });
     warn.mockRestore();

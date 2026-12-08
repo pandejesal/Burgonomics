@@ -163,7 +163,12 @@ const UID = "u_redgreen";
 
 function seed(): void {
   store.clear();
-  store.set(`users/${UID}`, { phone: "+919800000404", name: "Ada", role: "customer" });
+  store.set(`users/${UID}`, {
+    phone: "+919800000404",
+    email: "ada@example.com",
+    name: "Ada",
+    role: "customer",
+  });
   store.set(`customers/${UID}`, { phone: "+919800000404", name: "Ada" });
   store.set("orders/ord_keep", {
     id: "ord_keep",
