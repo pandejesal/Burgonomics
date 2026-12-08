@@ -1,0 +1,96 @@
+# Web E2E - Playwright webview + axe a11y suites against the SHIPPED staging
+# builds of both apps. The suites need the two app repositories checked out at
+# their `main` (the code actually released), built locally with `--mode staging`,
+# and served by scripts/e2e-serve.mjs. No credentials, no secrets, no deploy.
+#
+# A push path filter keeps root-only changes (specs, config, serve scripts, this
+# workflow) cheap, but a client-only change cannot trigger this repository, so
+# the same job also runs on a weekly schedule and on demand.
+name: Web E2E
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'playwright-*.spec.ts'
+      - 'playwright.config.ts'
+      - 'playwright.global-setup.ts'
+      - 'scripts/**'
+      - '.github/workflows/web-e2e.yml'
+  # Both app checkouts track `main`; client drift must surface without a push
+  # here. Mondays 03:00 UTC.
+  schedule:
+    - cron: '0 3 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  web-e2e:
+    name: Webview and a11y suites (staging builds)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # Same shape as functions-ci.yml: the clients that ship are the ones
+      # under test, so track `main` rather than a release SHA that goes stale.
+      # These are the exact relative dirs playwright.config.ts serves and
+      # scripts/e2e-route-contract.cjs reads route manifests from.
+      - name: Checkout customer app sources (main)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: pandejesal/Burgonomics-App
+          ref: main
+          path: burgonomics-foundation-core
+          persist-credentials: false
+
+      - name: Checkout partner app sources (main)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: pandejesal/Burgonomics-Partner
+          ref: main
+          path: burgonomics-partner
+          persist-credentials: false
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: npm
+          # One key per lockfile: a root-only key would hide app dependency
+          # changes, and omitting the root would hide Playwright bumps.
+          cache-dependency-path: |
+            package-lock.json
+            burgonomics-foundation-core/package-lock.json
+            burgonomics-partner/package-lock.json
+
+      - name: Install Playwright dependencies (root)
+        run: npm ci
+
+      - name: Install customer app dependencies
+        run: npm ci
+        working-directory: burgonomics-foundation-core
+
+      - name: Install partner app dependencies
+        run: npm ci
+        working-directory: burgonomics-partner
+
+      # Both vite configs emit to dist/ (customer explicitly, partner by Vite's
+      # default). playwright.global-setup.ts rejects a missing or stale dist.
+      - name: Build customer app (staging)
+        run: npm run build -- --mode staging
+        working-directory: burgonomics-foundation-core
+
+      - name: Build partner app (staging)
+        run: npm run build -- --mode staging
+        working-directory: burgonomics-partner
+
+      - name: Install Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Webview and a11y suites
+        run: npx playwright test --reporter=line

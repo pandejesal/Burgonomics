@@ -197,7 +197,10 @@ test.describe('Burgonomics customer app (production build)', () => {
     await expect(emptyState.or(firstItem)).toBeVisible({ timeout: 20_000 });
 
     if (await emptyState.isVisible()) {
-      await expect(page.getByRole('link', { name: /explore menu/i })).toHaveAttribute(
+      // The shipped CTA reads "See the menu". Assert by role AND a name that
+      // matches the real copy, then keep the route invariant: an attractive
+      // button pointing anywhere but /menu is still a broken escape hatch.
+      await expect(page.getByRole('link', { name: /see the menu/i })).toHaveAttribute(
         'href',
         SPEC_ROUTES.customer.menu,
       );
@@ -229,7 +232,10 @@ test.describe('Burgonomics partner app (production build)', () => {
     await expect
       .poll(() => new URL(page.url()).pathname, { timeout: 20_000 })
       .toBe(SPEC_ROUTES.partner.login);
-    await expect(page.getByLabel('Operator Email', { exact: true })).toBeVisible({
+    // The shipped login labels the field "Email": match that label exactly
+    // rather than an older "Operator Email" name, but keep it a real label
+    // assertion so an unlabelled input cannot satisfy the gate.
+    await expect(page.getByLabel('Email', { exact: true })).toBeVisible({
       timeout: 15_000,
     });
 
@@ -244,12 +250,15 @@ test.describe('Burgonomics partner app (production build)', () => {
 
     await expect(page.getByRole('heading', { level: 1 })).toHaveText(/Burgonomics Partner/);
 
-    const email = page.getByLabel('Operator Email', { exact: true });
+    const email = page.getByLabel('Email', { exact: true });
     const password = page.getByLabel('Password', { exact: true });
+    const submit = page.getByRole('button', { name: 'Sign in', exact: true });
     await expect(email).toBeVisible();
     await expect(email).toHaveAttribute('type', 'email');
     await expect(password).toBeVisible();
     await expect(password).toHaveAttribute('type', 'password');
+    // A credentials form without a submit control is not a usable sign-in.
+    await expect(submit).toBeVisible();
 
     // The brand mark is an <img>; "visible" alone also passes on a broken src,
     // so require the bitmap to have decoded.
@@ -271,8 +280,9 @@ test.describe('Burgonomics partner app (production build)', () => {
       .toBe(SPEC_ROUTES.partner.login);
 
     await expect(page.getByRole('heading', { level: 1 })).toHaveText(/Burgonomics Partner/);
-    await expect(page.getByLabel('Operator Email', { exact: true })).toBeVisible();
+    await expect(page.getByLabel('Email', { exact: true })).toBeVisible();
     await expect(page.getByLabel('Password', { exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeVisible();
   });
 
   test('an unauthenticated /admin visit redirects to a usable sign-in form', async ({ page }) => {
@@ -286,7 +296,8 @@ test.describe('Burgonomics partner app (production build)', () => {
     // A redirect alone is not enough: the destination must actually render the
     // credentials form, not an empty frame.
     await expect(page.getByRole('heading', { level: 1 })).toHaveText(/Burgonomics Partner/);
-    await expect(page.getByLabel('Operator Email', { exact: true })).toBeVisible();
+    await expect(page.getByLabel('Email', { exact: true })).toBeVisible();
     await expect(page.getByLabel('Password', { exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeVisible();
   });
 });

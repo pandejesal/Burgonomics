@@ -296,17 +296,26 @@ describe("Firebase CLI pin parity", () => {
 
 /**
  * Supply chain: a mutable `@v4` ref floats to whatever that tag points at when
- * the job runs. Both root workflows must pin each official action to the SAME
- * reviewed 40-hex commit, with a leading `# vN` comment so a reader still knows
- * the version. The harness gate pins were verified against the live v4 tags
- * (git ls-remote + GitHub commits API, 2026-12-08); functions-ci must match.
+ * the job runs. Every root workflow must pin each official action it uses to
+ * the SAME reviewed 40-hex commit, with a leading `# vN` comment so a reader
+ * still knows the version. The pins were verified against the live v4 tags
+ * (git ls-remote + GitHub commits API, 2026-12-08); all workflows must match.
+ * Only the emulator lanes need actions/setup-java - web-e2e must not inherit a
+ * requirement for it just because the tuple now covers a third workflow.
  */
 describe("Root workflow action pins", () => {
   const workflows = [
     "functions-ci.yml",
     "customer-emulator-harness-gate.yml",
+    "web-e2e.yml",
   ] as const;
   type WorkflowName = (typeof workflows)[number];
+
+  /** The emulator is the only reason a root workflow needs a JDK. */
+  const emulatorWorkflows = new Set<WorkflowName>([
+    "functions-ci.yml",
+    "customer-emulator-harness-gate.yml",
+  ]);
 
   const vettedPins: Record<string, { sha: string; version: string }> = {
     "actions/checkout": {
@@ -382,11 +391,11 @@ describe("Root workflow action pins", () => {
     }
   });
 
-  it("uses one reviewed SHA per action across both root workflows", () => {
+  it("uses one reviewed SHA per action across all root workflows", () => {
     for (const [action, expected] of Object.entries(vettedPins)) {
       const found = allUses.filter((use) => use.action === action);
-      // upload-artifact is only required where present; the other three are
-      // required in both root workflows.
+      // setup-java and upload-artifact are only required where they belong;
+      // checkout and setup-node are required in every root workflow.
       expect(found.length, `${action} uses in root workflows`).toBeGreaterThan(0);
       for (const use of found) {
         expect(use.sha, `${use.workflow}: ${action}`).toBe(expected.sha);
@@ -398,16 +407,22 @@ describe("Root workflow action pins", () => {
       );
       expect(shas.size, `${action} pinned differently across root workflows`).toBe(1);
     }
-    for (const action of [
-      "actions/checkout",
-      "actions/setup-node",
-      "actions/setup-java",
-    ]) {
-      for (const workflow of workflows) {
+    for (const workflow of workflows) {
+      const required = ["actions/checkout", "actions/setup-node"];
+      if (emulatorWorkflows.has(workflow)) required.push("actions/setup-java");
+      for (const action of required) {
         expect(
           actionUses(workflow).some((use) => use.action === action),
           `${workflow} is missing ${action}`,
         ).toBe(true);
+      }
+      // No JDK in the browser lane: a needless setup-java would be an unused
+      // action pin rather than a reviewed requirement.
+      if (!emulatorWorkflows.has(workflow)) {
+        expect(
+          actionUses(workflow).some((use) => use.action === "actions/setup-java"),
+          `${workflow} unexpectedly requires a JDK`,
+        ).toBe(false);
       }
     }
   });
