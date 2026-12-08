@@ -9,9 +9,9 @@ gate passed. No production data was touched and no money was moved.
 
 | Repo | Head | CI |
 |---|---|---|
-| Root (`pandejesal/Burgonomics`) | `14060a9` | Functions CI green; Web E2E green (28/28) |
-| Customer (`pandejesal/Burgonomics-App`) | `3f3b702` | CI green; unsigned IPA green |
-| Partner (`pandejesal/Burgonomics-Partner`) | `308b781` | CI green (all jobs); unsigned IPA green |
+| Root (`pandejesal/Burgonomics`) | `2205702` | Functions CI green; Web E2E green (28/28) |
+| Customer (`pandejesal/Burgonomics-App`) | `7fadc99` | CI green; iOS simulator green |
+| Partner (`pandejesal/Burgonomics-Partner`) | `f9fceb0` | CI green (all jobs); unsigned IPA green |
 
 Canonical `firestore.rules` SHA-256, identical in all three repos:
 `752BC5C52F78400528CBE1D039CE8F789B16B7D4C8615EE600C7C191A6400CCD`
@@ -37,6 +37,9 @@ Canonical `firestore.rules` SHA-256, identical in all three repos:
 | Counter-UPI recorded as paid at till entry (server facts, `counter_upi` evidence, terminal completion stamp, KOT, settlement bucket) | root `14060a9` |
 | Counter-UPI tender selector, runtime guard, analytics separation, KDS visibility preserved | partner `308b781` |
 | Customer receipt/track corroborates counter-UPI ("Paid at counter (UPI)"), including a ₹0 sale | customer `3f3b702` |
+| Cancelled counter-UPI queues a human review row; staff-only `POST /refunds/markCounterReturn` closes it (state-based idempotency, no gateway id) | root `2205702` |
+| Partner refunds console: manual counter-return action, no gateway payout, per-branch Counter-UPI analytics channel | partner `f9fceb0` |
+| Customer cancel/refund copy for counter-UPI ("returned at the counter once the store confirms") | customer `7fadc99` |
 | Loading skeletons announce via `role="status"` without the prohibited `aria-label` | customer `b60ffef`; partner `07765da` |
 | Settlement confirmation (franchise payout bears gateway fee; cash/counter-UPI at month end) | root `e93edea`; partner `a860299` |
 
@@ -46,12 +49,13 @@ Folder: `C:\Users\DELL\Desktop\Burgonomics-iPhone-Test`
 
 | App | Bundle ID | SHA-256 |
 |---|---|---|
-| Customer | `com.burgonomics` | `E62780BDB1F95DF4199BF4091FC408C18D117249D4AA19712D5C278828E663A5` |
-| Partner | `com.burgonomics.partner` | `F76183CF279C6E5A0689BF65DBAD4D89ECEFE349E51229DD24BC6C1AECF3726D` |
+| Customer | `com.burgonomics` | `0BEF985D194FC12F42F48F6A38E6B5C123524A33F4448E089DC76DF1BE02D008` |
+| Partner | `com.burgonomics.partner` | `9B8F75F1E275A82A3CB8D871415C21044EDF8B646427F256980B83B15B91504D` |
 
 Both are unsigned arm64 device builds from the latest `main` of each app
-(includes counter-UPI, the a11y fixes and the narrowed rules), minimum iOS 16,
-pointing at `https://asia-south1-burgonomics-7faa8.cloudfunctions.net/api`
+(includes counter-UPI, its refund/return flow and the a11y fixes), minimum
+iOS 16, pointing at
+`https://asia-south1-burgonomics-7faa8.cloudfunctions.net/api`
 (staging health returned 200). Install with AltStore or Sideloadly using a free
 Apple ID; free signing expires after 7 days.
 
@@ -79,9 +83,11 @@ Apple ID; free signing expires after 7 days.
    `petpoojaRestId` / `partnerBranchId` anonymously
    (`references/accepted-residuals.md` §2); fixing it needs a data migration plus
    a replacement for anonymous/branch readers.
-7. **Counter-UPI follow-ups**: refund/cancel of a paid counter-UPI walk-in is not
-   automated, Petpooja `payment_type` stays `CARD`, and the partner analytics UI
-   has no channel column for the new `counterUpi` bucket (the data is there).
+7. **Counter-UPI follow-ups**: refund/cancel of a paid counter-UPI walk-in now queues a
+   human review row and staff can close it with `POST /refunds/markCounterReturn`
+   (returns the money at the counter). Petpooja `payment_type` stays `CARD` because
+   Petpooja documents only `COD` / `CARD` / `ONLINE`
+   (`references/petpooja_save_order_api.md`); the real tender is recorded on the order.
 
 ## Verification notes
 
