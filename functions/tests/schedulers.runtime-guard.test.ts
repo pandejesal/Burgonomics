@@ -97,16 +97,16 @@ describe("every scheduled export is wired to the guard", () => {
   const source = readFileSync(resolve(process.cwd(), "src/index.ts"), "utf8");
   const schedulerSection = source.slice(source.indexOf("6. CLOUD SCHEDULERS"));
 
-  it("has one guard for each of the 19 onSchedule exports", () => {
+  it("has one guard for each of the 20 onSchedule exports", () => {
     const exports = [...schedulerSection.matchAll(/export const \w+ = onSchedule\(/g)];
-    expect(exports.length).toBe(19);
+    expect(exports.length).toBe(20);
     const guards = [...schedulerSection.matchAll(/assertScheduledRuntime\(\);/g)];
     expect(guards.length).toBe(exports.length);
   });
 
   it("calls the guard as the FIRST statement of every handler", () => {
     const handlers = [...schedulerSection.matchAll(/  async \(\) => \{\r?\n\s*([^\r\n]+)/g)];
-    expect(handlers.length).toBe(19);
+    expect(handlers.length).toBe(20);
     for (const handler of handlers) {
       expect(handler[1].trim()).toBe("assertScheduledRuntime();");
     }

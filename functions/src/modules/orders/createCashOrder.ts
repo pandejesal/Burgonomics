@@ -735,6 +735,9 @@ export async function createCashOrder(
         placedAt: placedAtIso,
       });
 
+      // The idempotency marker carries `createdAt` (a Firestore Timestamp, not
+      // a number) so the 30-day retention sweep can reap it; the replay window
+      // itself is unchanged and still 30 days from this stamp.
       if (attemptRef) tx.create(attemptRef, {actorUid, requestHash, receipt, createdAt:timestamp});
       return receipt;
     });

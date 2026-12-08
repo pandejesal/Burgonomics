@@ -181,6 +181,7 @@ export async function retireOnlineDraft(actorUid: string, raw: unknown) {
   const orderRef = db.collection("orders").doc(orderId);
   const attemptRef = draftAttemptRef(actorUid, attemptId);
   return db.runTransaction(async (tx) => {
+    const stamp = FieldValue.serverTimestamp();
     const attempt = (await tx.get(attemptRef)).data();
     if (attempt?.actorUid === actorUid && attempt?.retiredOrderId === orderId) return { retired: true, orderId, attemptId };
     if (attempt && (attempt.actorUid !== actorUid || attempt.receipt?.orderId !== orderId)) {
@@ -200,7 +201,6 @@ export async function retireOnlineDraft(actorUid: string, raw: unknown) {
       if (quoteRef && (await tx.get(quoteRef)).data()?.usedByOrderId === orderId) {
         tx.set(quoteRef, { usedByOrderId: null, usedAt: null }, { merge: true });
       }
-      const stamp = FieldValue.serverTimestamp();
       tx.update(orderRef, {
         status: { code: "CANCELLED", label: "Cancelled", kind: "cancelled", terminal: true },
         cancellationReason: "checkout_draft_replaced",
@@ -211,7 +211,20 @@ export async function retireOnlineDraft(actorUid: string, raw: unknown) {
       // A missing read does not disprove the previously recorded order.
       throw new OnlineDraftError(503, "DRAFT_UNAVAILABLE", "The original checkout draft is unavailable.");
     }
-    tx.set(attemptRef, { actorUid, retiredOrderId: orderId }, { merge: true });
+    // A retire marker can be created for an attempt that never had a receipt
+    // row. Stamp `createdAt` then, but KEEP the original stamp when one exists
+    // so retiring never restarts (or shortens) the 30-day replay window.
+    // Retention only reaps markers whose createdAt is a real Firestore
+    // Timestamp, so a marker without it would otherwise live forever.
+    tx.set(
+      attemptRef,
+      {
+        actorUid,
+        retiredOrderId: orderId,
+        ...(attempt?.createdAt ? {} : { createdAt: stamp }),
+      },
+      { merge: true }
+    );
     return { retired: true, orderId, attemptId };
   });
 }

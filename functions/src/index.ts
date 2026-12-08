@@ -294,6 +294,7 @@ const loadPorter = () => import("./modules/porter/porter.service");
 const loadDispatch = () => import("./modules/dispatch");
 const loadDispatchReadiness = () => import("./modules/dispatch/readiness");
 const loadPetpoojaTestRunner = () => import("./modules/petpooja/testRunner");
+const loadRetention = () => import("./modules/ops/retention");
 
 // Live production-key enforcement.
 //
@@ -3817,6 +3818,42 @@ export const cleanupExpiredGuestSessions = onSchedule(
       return;
     }
     console.log(`[Guest Cleanup Worker] Purged ${result!.cleanedCartsCount} expired guest carts`);
+  }
+);
+
+// Physical retention for the server-written replay/snapshot/quote/audit
+// collections. `expiresAt` on a quote or rate window only marks it stale; it is
+// not a Firestore TTL. This daily worker is the DELETE path. The collection list
+// is hardcoded and reviewed in modules/ops/retention.ts — no admin input, no
+// generic collection names, and the protected money/identity/audit collections
+// are explicitly excluded there. 04:15 IST is off the 03:00 guest-cart and
+// month-end settlement windows so their batches cannot overlap.
+export const pruneOperationalRetention = onSchedule(
+  {
+    region: REGION,
+    schedule: "15 4 * * *", // Daily at 04:15 AM IST
+    timeZone: "Asia/Kolkata",
+    // Across 11 policies: up to 2000 deletes in 400-row batches — minutes,
+    // not the 60s v2 default.
+    timeoutSeconds: 540,
+  },
+  async () => {
+    assertScheduledRuntime();
+    const { pruneOperationalRetentionWorker } = await loadRetention();
+    const { ran, result } = await withSchedulerLock(
+      "prune-operational-retention",
+      12 * 60 * 60 * 1000,
+      () => pruneOperationalRetentionWorker()
+    );
+    if (!ran) {
+      console.log("[Retention Prune] previous run still active — skipped");
+      return;
+    }
+    const summary = result as Awaited<ReturnType<typeof pruneOperationalRetentionWorker>>;
+    console.log(
+      `[Retention Prune] scanned ${summary.scanned}, deleted ${summary.deleted}, ` +
+        `failed ${summary.failed}`
+    );
   }
 );
 
