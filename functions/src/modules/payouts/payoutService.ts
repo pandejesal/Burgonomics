@@ -1,0 +1,1774 @@
+import * as crypto from "node:crypto";
+import { FieldValue } from "firebase-admin/firestore";
+import { assertPayoutsConfigured, config } from "../../config/env";
+import { captureErrorSnapshot } from "../../core/errors";
+import { db as defaultDb } from "../../core/firebase";
+import type { StaffCaller } from "../../core/middleware";
+import {
+  previousSettlementMonthKey,
+  settlementEffectiveAtMsOf,
+  settlementMonthBounds,
+  statementPaiseOf,
+  type SettlementPaymentRecord,
+  type SettlementStatement,
+} from "../settlements/settlementMath";
+import {
+  assertBrand,
+  CAPTURE_REGENERATION,
+  SETTLEMENT_AUDIT,
+  SETTLEMENT_PAYMENTS,
+  SETTLEMENT_STATEMENTS,
+  SETTLEMENT_VERSIONS,
+  SettlementError,
+} from "../settlements/settlementService";
+import {
+  ensureBranchFundAccount,
+  FundAccountError,
+  maskAccountNumber,
+  type BeneficiarySnapshot,
+} from "./fundAccounts";
+import {
+  classifyPayoutFailure,
+  createRazorpayXPayoutClient,
+  type RazorpayXPayoutEntity,
+  type RazorpayXPayoutMode,
+  type RazorpayXTransport,
+} from "./payoutClient";
+
+export const SETTLEMENT_CORRECTIONS = "settlement_corrections";
+const REFUNDS_COLLECTION = "refunds";
+
+/**
+ * Payout record statuses stored in `settlement_payments/payout_*`.
+ *
+ * Non-terminal: `claimed` | `processing` | `uncertain`
+ * Terminal:     `processed` | `failed` | `reversed`
+ */
+export type PayoutRecordStatus =
+  | "claimed"
+  | "processing"
+  | "uncertain"
+  | "processed"
+  | "failed"
+  | "reversed";
+
+export const NON_TERMINAL_PAYOUT_STATUSES = new Set<PayoutRecordStatus>([
+  "claimed",
+  "processing",
+  "uncertain",
+]);
+
+const TERMINAL_REFUND_STATUSES = new Set([
+  "COMPLETED",
+  "FAILED",
+  "REJECTED",
+  "WITHDRAWN",
+  "CANCELLED",
+]);
+
+/** RazorpayX IMPS ceiling is Rs. 5,00,000 (50,000,000 paise); larger payouts use NEFT. */
+const IMPS_MAX_PAISE = 50_000_000;
+
+export interface PayoutRecord {
+  recordType: "payout";
+  id: string;
+  branchId: string;
+  branchName: string;
+  monthKey: string;
+  statementId: string;
+  statementVersion: number;
+  amountPaise: number;
+  currency: "INR";
+  mode: RazorpayXPayoutMode;
+  purpose: "payout";
+  idempotencyKey: string;
+  attemptNumber: number;
+  status: PayoutRecordStatus;
+  gatewayStatus: string | null;
+  razorpayPayoutId: string | null;
+  utr: string | null;
+  failureReason: string | null;
+  beneficiary: BeneficiarySnapshot;
+  sourceAccountNumberLast4: string;
+  initiatedBy: string;
+  initiatedByEmail: string | null;
+  claimedAtMs: number;
+  updatedAtMs: number;
+  settledAtMs?: number | null;
+  failedAtMs?: number | null;
+  reversedAtMs?: number | null;
+  uncertainAtMs?: number | null;
+  lastProbedAtMs?: number | null;
+  probeCount?: number;
+}
+
+export interface ManualRecoveryMarker {
+  statementId: string;
+  branchId: string;
+  monthKey: string;
+  outstandingPaise: number;
+  amountOwedByBranchPaise: number;
+  surfacedAtMs: number;
+  reason: "negative_outstanding";
+}
+
+export class PayoutError extends Error {
+  readonly code: string;
+  readonly statusCode: number;
+  readonly details?: Record<string, unknown>;
+  constructor(
+    code: string,
+    message: string,
+    statusCode: number,
+    details?: Record<string, unknown>
+  ) {
+    super(message);
+    this.name = "PayoutError";
+    this.code = code;
+    this.statusCode = statusCode;
+    this.details = details;
+  }
+}
+
+export function payoutErrorResponse(err: any): {
+  status: number;
+  body: Record<string, any>;
+} {
+  if (err instanceof PayoutError) {
+    return {
+      status: err.statusCode,
+      body: {
+        code: err.code,
+        error: err.message,
+        ...(err.details ? { details: err.details } : {}),
+      },
+    };
+  }
+  if (err instanceof FundAccountError || err instanceof SettlementError) {
+    return {
+      status: err.statusCode,
+      body: { code: err.code, error: err.message },
+    };
+  }
+  const msg = String(err?.message || "");
+  if (msg.startsWith("PAYOUTS_DISABLED:") || msg.startsWith("FATAL: missing RazorpayX")) {
+    return {
+      status: 503,
+      body: {
+        code: msg.startsWith("PAYOUTS_DISABLED:")
+          ? "PAYOUTS_DISABLED"
+          : "PAYOUTS_NOT_CONFIGURED",
+        error: msg,
+      },
+    };
+  }
+  return {
+    status: 500,
+    body: { error: "Payout request failed" },
+  };
+}
+
+function toMillis(value: unknown): number {
+  if (value === null || value === undefined) return NaN;
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  const candidate = value as { toMillis?: () => number; toDate?: () => Date; seconds?: number };
+  if (typeof candidate?.toMillis === "function") {
+    const ms = Number(candidate.toMillis());
+    return Number.isFinite(ms) ? ms : NaN;
+  }
+  if (typeof candidate?.toDate === "function") {
+    const ms = candidate.toDate().getTime();
+    return Number.isFinite(ms) ? ms : NaN;
+  }
+  if (typeof candidate?.seconds === "number" && Number.isFinite(candidate.seconds)) {
+    return Math.round(candidate.seconds * 1000);
+  }
+  const parsed = Date.parse(String(value));
+  return Number.isFinite(parsed) ? parsed : NaN;
+}
+
+function asStatement(data: any): SettlementStatement | null {
+  if (!data || typeof data !== "object") return null;
+  if (!data.id || !data.branchId || !data.monthKey) return null;
+  return {
+    ...data,
+    cashCourierFeePaise: statementPaiseOf(data.cashCourierFeePaise),
+    gatewayFeePaise: statementPaiseOf(data.gatewayFeePaise),
+    cashCommissionBasePaise: statementPaiseOf(data.cashCommissionBasePaise),
+    cashCommissionPaise: statementPaiseOf(data.cashCommissionPaise),
+    cashCommissionGstPaise: statementPaiseOf(data.cashCommissionGstPaise),
+    cashCommissionTotalPaise: statementPaiseOf(data.cashCommissionTotalPaise),
+  } as SettlementStatement;
+}
+
+function payoutModeForAmount(amountPaise: number): RazorpayXPayoutMode {
+  return amountPaise <= IMPS_MAX_PAISE ? "IMPS" : "NEFT";
+}
+
+function buildPayoutIdempotencyKey(payoutRecordId: string): string {
+  return `pyx_${crypto.createHash("sha256").update(payoutRecordId).digest("hex").slice(0, 32)}`;
+}
+
+function buildNarration(monthKey: string): string {
+  return `Burgonomics ${monthKey}`.replace(/[^A-Za-z0-9 ]/g, " ").trim().slice(0, 30);
+}
+
+function mapGatewayPayoutFailureReason(entity: RazorpayXPayoutEntity | null | undefined, fallback: string): string {
+  const fromDetails =
+    entity?.status_details?.description ||
+    entity?.status_details?.reason ||
+    entity?.failure_reason;
+  const text = typeof fromDetails === "string" && fromDetails.trim() ? fromDetails.trim() : fallback;
+  return text.slice(0, 400);
+}
+
+async function writePayoutAudit(
+  firestore: any,
+  caller: StaffCaller | { uid: string; email?: string | null } | null | undefined,
+  action: string,
+  targetId: string,
+  metadata: Record<string, unknown>
+): Promise<void> {
+  try {
+    await firestore.collection(SETTLEMENT_AUDIT).add({
+      actorUid: caller?.uid ?? null,
+      actorEmail: caller?.email ?? null,
+      action,
+      targetType: "settlement_payout",
+      targetId,
+      metadata,
+      createdAt: FieldValue.serverTimestamp(),
+    });
+  } catch (err: any) {
+    console.warn("[Payouts] audit write failed:", err?.message || err);
+  }
+}
+
+async function recordManualRecoveryRequired(params: {
+  firestore: any;
+  branchId: string;
+  monthKey: string;
+  statementId: string;
+  outstandingPaise: number;
+  now: number;
+}): Promise<ManualRecoveryMarker> {
+  const { firestore, branchId, monthKey, statementId, outstandingPaise, now } = params;
+  const marker: ManualRecoveryMarker = {
+    statementId,
+    branchId,
+    monthKey,
+    outstandingPaise,
+    amountOwedByBranchPaise: Math.abs(outstandingPaise),
+    surfacedAtMs: now,
+    reason: "negative_outstanding",
+  };
+  await firestore
+    .collection(SETTLEMENT_PAYMENTS)
+    .doc(`${branchId}_${monthKey}`)
+    .set(
+      {
+        branchId,
+        monthKey,
+        manualRecoveryRequired: marker,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+  return marker;
+}
+
+/**
+ * Checks that NO non-terminal refund request exists for `(branchId, monthKey)`
+ * and no pending settlement correction exists. Fails closed if a non-terminal
+ * refund's month cannot be proven to belong to a different month.
+ */
+export async function assertNoNonTerminalRefundsForBranchMonth(params: {
+  branchId: string;
+  monthKey: string;
+  db?: any;
+}): Promise<void> {
+  const { branchId, monthKey } = params;
+  const firestore = params.db ?? defaultDb;
+  const month = settlementMonthBounds(monthKey);
+
+  // 1. Check `refunds` rows for this branch.
+  const refundsSnap = await firestore
+    .collection(REFUNDS_COLLECTION)
+    .where("branchId", "==", branchId)
+    .get();
+  const refundDocs: any[] = Array.isArray(refundsSnap?.docs) ? refundsSnap.docs : [];
+  for (const doc of refundDocs) {
+    const data = (typeof doc.data === "function" ? doc.data() : {}) || {};
+    const status = String(data.status || "").trim().toUpperCase();
+    if (TERMINAL_REFUND_STATUSES.has(status)) {
+      continue;
+    }
+    // Non-terminal refund row — verify whether it belongs to this month.
+    const explicitMonth = typeof data.monthKey === "string" ? data.monthKey.trim() : "";
+    if (explicitMonth) {
+      if (explicitMonth === monthKey) {
+        throw new PayoutError(
+          "PAYOUT_REFUND_NON_TERMINAL",
+          `Cannot pay out ${branchId} for ${monthKey}: refund request ${doc.id} is non-terminal (${status || "unknown"})`,
+          409,
+          { refundId: doc.id, refundStatus: status || "UNKNOWN" }
+        );
+      }
+      continue;
+    }
+
+    let resolvedMs = NaN;
+    const orderId = typeof data.orderId === "string" ? data.orderId.trim() : "";
+    if (orderId) {
+      const orderSnap = await firestore.collection("orders").doc(orderId).get();
+      if (orderSnap?.exists) {
+        const orderData = typeof orderSnap.data === "function" ? orderSnap.data() : {};
+        resolvedMs = settlementEffectiveAtMsOf(orderData);
+        if (!Number.isFinite(resolvedMs)) {
+          resolvedMs = toMillis(orderData?.createdAt ?? orderData?.placedAt);
+        }
+      }
+    }
+    if (!Number.isFinite(resolvedMs)) {
+      resolvedMs = toMillis(data.createdAt);
+    }
+
+    const inThisMonth =
+      !Number.isFinite(resolvedMs) ||
+      (resolvedMs >= month.startMs && resolvedMs < month.endMs);
+    if (inThisMonth) {
+      throw new PayoutError(
+        "PAYOUT_REFUND_NON_TERMINAL",
+        `Cannot pay out ${branchId} for ${monthKey}: refund request ${doc.id} is non-terminal (${status || "unknown"})`,
+        409,
+        { refundId: doc.id, refundStatus: status || "UNKNOWN" }
+      );
+    }
+  }
+
+  // 2. Check in-month orders for an in-flight refund claim/pending state
+  // (covers direct POST /payments/refund calls that did not originate from a `refunds` doc).
+  const ordersSnap = await firestore
+    .collection("orders")
+    .where("branchId", "==", branchId)
+    .where("settlementEffectiveAtMs", ">=", month.startMs)
+    .where("settlementEffectiveAtMs", "<", month.endMs)
+    .get();
+  const orderDocs: any[] = Array.isArray(ordersSnap?.docs) ? ordersSnap.docs : [];
+  for (const doc of orderDocs) {
+    const order = (typeof doc.data === "function" ? doc.data() : {}) || {};
+    const topRefundStatus = String(order.refundStatus || "").toLowerCase();
+    const nestedRefundStatus = String(order.payment?.refundStatus || "").toUpperCase();
+    const obligationStatus = String(order.refundObligation?.status || "").toUpperCase();
+    const hasActiveRefundClaim =
+      (order.refundActiveClaim &&
+        typeof order.refundActiveClaim === "object" &&
+        !Array.isArray(order.refundActiveClaim)) ||
+      (typeof order.refundClaimedAt === "number" &&
+        Number.isFinite(order.refundClaimedAt) &&
+        order.refundClaimedAt > 0);
+    if (
+      hasActiveRefundClaim ||
+      topRefundStatus === "refunding" ||
+      topRefundStatus === "refund_pending" ||
+      nestedRefundStatus === "PENDING_APPROVAL" ||
+      nestedRefundStatus === "PENDING" ||
+      nestedRefundStatus === "REFUNDING" ||
+      obligationStatus === "QUEUED" ||
+      obligationStatus === "PENDING" ||
+      obligationStatus === "IN_FLIGHT"
+    ) {
+      throw new PayoutError(
+        "PAYOUT_REFUND_NON_TERMINAL",
+        `Cannot pay out ${branchId} for ${monthKey}: order ${doc.id} has a non-terminal refund in flight`,
+        409,
+        { orderId: doc.id }
+      );
+    }
+  }
+
+  // 3. Check pending settlement corrections for this branch/month (both
+  // deterministic `${branchId}_${monthKey}` docs and job-keyed docs created
+  // by `settlementCaptureRecovery.ts`).
+  const corrSnap = await firestore
+    .collection(SETTLEMENT_CORRECTIONS)
+    .doc(`${branchId}_${monthKey}`)
+    .get();
+  if (corrSnap?.exists) {
+    const corrData = (typeof corrSnap.data === "function" ? corrSnap.data() : {}) || {};
+    const corrStatus = String(corrData.status || "").toLowerCase();
+    if (
+      corrData.regenerationPending === true ||
+      (corrStatus !== "applied" && corrStatus !== "completed" && corrStatus !== "resolved")
+    ) {
+      throw new PayoutError(
+        "PAYOUT_CORRECTION_PENDING",
+        `Cannot pay out ${branchId} for ${monthKey}: a settlement correction is pending`,
+        409
+      );
+    }
+  }
+  const corrQuerySnap = await firestore
+    .collection(SETTLEMENT_CORRECTIONS)
+    .where("branchId", "==", branchId)
+    .get();
+  const corrDocs: any[] = Array.isArray(corrQuerySnap?.docs) ? corrQuerySnap.docs : [];
+  for (const doc of corrDocs) {
+    const corrData = (typeof doc.data === "function" ? doc.data() : {}) || {};
+    if (corrData.monthKey !== monthKey) continue;
+    const corrStatus = String(corrData.status || "").toLowerCase();
+    const isPendingFlag = corrData.regenerationPending === true;
+    const isNonTerminalStatus =
+      corrData.status !== undefined &&
+      corrStatus !== "applied" &&
+      corrStatus !== "completed" &&
+      corrStatus !== "resolved";
+    if (isPendingFlag || isNonTerminalStatus) {
+      throw new PayoutError(
+        "PAYOUT_CORRECTION_PENDING",
+        `Cannot pay out ${branchId} for ${monthKey}: settlement correction ${doc.id} is pending`,
+        409,
+        { correctionId: doc.id }
+      );
+    }
+  }
+}
+
+export interface InitiatePayoutInput {
+  statementId: string;
+  caller: StaffCaller | { uid: string; role?: string; email?: string | null } | null | undefined;
+  transport?: RazorpayXTransport;
+  db?: any;
+  now?: number;
+  /** Internal test hook invoked immediately after claim tx commits and before HTTP POST. */
+  onAfterClaim?: (record: PayoutRecord) => Promise<void> | void;
+}
+
+export interface InitiatePayoutResult {
+  payout: PayoutRecord;
+  reused: boolean;
+}
+
+/**
+ * Initiates an automated RazorpayX payout for a settlement statement.
+ *
+ * Strict ordering (claim-then-pay):
+ *  1. Fail closed unless RazorpayX is enabled & configured (`assertPayoutsConfigured`).
+ *  2. Verify brand-only caller, statement completeness, version freshness, no pending
+ *     regeneration, and no non-terminal refunds for `(branchId, monthKey)`.
+ *  3. Check `outstandingPaise` (NEVER `netPayablePaise`). If negative, surface for
+ *     manual recovery and refuse without auto-debiting.
+ *  4. Ensure Contact + Fund Account in `branch_secrets/{branchId}`.
+ *  5. Atomically create the `claimed` payout record + lock `activePayoutId` in ONE
+ *     Firestore transaction BEFORE any HTTP call to RazorpayX.
+ *  6. Execute `POST /v1/payouts` with `X-Payout-Idempotency`.
+ *  7. Settle immediately if `processed`, release if definitely not created (4xx /
+ *     pre-request), or lock as `uncertain` on 5xx/409/timeout so a probe resolves it.
+ */
+export async function initiateSettlementPayout(
+  input: InitiatePayoutInput
+): Promise<InitiatePayoutResult> {
+  assertBrand(input.caller as any, "initiate a franchise payout");
+  assertPayoutsConfigured();
+
+  const firestore = input.db ?? defaultDb;
+  const now = typeof input.now === "number" && Number.isFinite(input.now) ? input.now : Date.now();
+  const statementId = String(input.statementId || "").trim();
+  if (!statementId) {
+    throw new PayoutError("PAYOUT_STATEMENT_REQUIRED", "statementId is required", 400);
+  }
+
+  // Pre-flight read of statement + version + regen + ledger.
+  const stmtRef = firestore.collection(SETTLEMENT_STATEMENTS).doc(statementId);
+  const stmtSnap = await stmtRef.get();
+  if (!stmtSnap?.exists) {
+    throw new PayoutError(
+      "PAYOUT_STATEMENT_NOT_FOUND",
+      `No settlement statement ${statementId}`,
+      404
+    );
+  }
+  const preStatement = asStatement(stmtSnap.data?.());
+  if (!preStatement) {
+    throw new PayoutError(
+      "PAYOUT_STATEMENT_CORRUPT",
+      `Settlement ${statementId} is unreadable`,
+      409
+    );
+  }
+  if (preStatement.ledgerSchema !== 1 || typeof preStatement.outstandingPaise !== "number") {
+    throw new PayoutError(
+      "PAYOUT_STATEMENT_VOID",
+      `Settlement ${statementId} predates the payment ledger and cannot be paid`,
+      409
+    );
+  }
+  if (preStatement.ordersTruncated === true || preStatement.unresolvedTruncated === true || preStatement.complete === false) {
+    throw new PayoutError(
+      "PAYOUT_STATEMENT_INCOMPLETE",
+      `Settlement ${statementId} is incomplete; regenerate with a higher scan bound before paying out`,
+      409
+    );
+  }
+
+  const branchMonthKey = `${preStatement.branchId}_${preStatement.monthKey}`;
+  const [versionsSnap, regenSnap, ledgerSnap] = await Promise.all([
+    firestore.collection(SETTLEMENT_VERSIONS).doc(branchMonthKey).get(),
+    firestore.collection(CAPTURE_REGENERATION).doc(branchMonthKey).get(),
+    firestore.collection(SETTLEMENT_PAYMENTS).doc(branchMonthKey).get(),
+  ]);
+
+  if (regenSnap?.exists) {
+    throw new PayoutError(
+      "PAYOUT_REGENERATION_PENDING",
+      `Settlement money changed for ${branchMonthKey}; wait for regeneration before paying out`,
+      409
+    );
+  }
+  const preLatestVersion =
+    Number(versionsSnap?.exists ? (versionsSnap.data?.() as any)?.latestVersion : 0) || 0;
+  if (preStatement.current === false || preLatestVersion > Number(preStatement.version || 0)) {
+    throw new PayoutError(
+      "PAYOUT_STATEMENT_STALE",
+      `Settlement ${statementId} is stale (latest v${preLatestVersion}); pay the current statement instead`,
+      409
+    );
+  }
+
+  const preLedger = (ledgerSnap?.exists ? ledgerSnap.data?.() : null) as any;
+  if (preLedger?.activePayoutId) {
+    const activeSnap = await firestore
+      .collection(SETTLEMENT_PAYMENTS)
+      .doc(String(preLedger.activePayoutId))
+      .get();
+    const activeData = (activeSnap?.exists ? activeSnap.data?.() : null) as PayoutRecord | null;
+    if (activeData && NON_TERMINAL_PAYOUT_STATUSES.has(activeData.status)) {
+      throw new PayoutError(
+        activeData.status === "uncertain"
+          ? "PAYOUT_RECONCILIATION_REQUIRED"
+          : "PAYOUT_IN_PROGRESS",
+        activeData.status === "uncertain"
+          ? `Payout ${activeData.id} has an uncertain outcome and must be probed before any new payout`
+          : `Payout ${activeData.id} is already ${activeData.status} for ${branchMonthKey}`,
+        409,
+        { payoutId: activeData.id, payoutStatus: activeData.status }
+      );
+    }
+  }
+
+  const preLedgerNet = Number(preLedger?.settledNetPaise) || 0;
+  const preResidual = preStatement.netPayablePaise - preLedgerNet;
+  if (preResidual < 0 || preStatement.outstandingPaise < 0) {
+    const negativePaise = preResidual < 0 ? preResidual : preStatement.outstandingPaise;
+    const marker = await recordManualRecoveryRequired({
+      firestore,
+      branchId: preStatement.branchId,
+      monthKey: preStatement.monthKey,
+      statementId: preStatement.id,
+      outstandingPaise: negativePaise,
+      now,
+    });
+    throw new PayoutError(
+      "PAYOUT_NEGATIVE_OUTSTANDING",
+      `Statement ${statementId} has a negative outstanding balance (${negativePaise} paise) — manual recovery required; automated debit refused`,
+      409,
+      { manualRecoveryRequired: marker }
+    );
+  }
+  if (preResidual === 0 || preStatement.outstandingPaise === 0) {
+    throw new PayoutError(
+      "PAYOUT_NOTHING_OUTSTANDING",
+      `Statement ${statementId} has zero outstanding balance`,
+      409
+    );
+  }
+
+  // Non-terminal refund guard for this branch and month.
+  await assertNoNonTerminalRefundsForBranchMonth({
+    branchId: preStatement.branchId,
+    monthKey: preStatement.monthKey,
+    db: firestore,
+  });
+
+  // Ensure Contact & Fund Account exist for current bank details in branch_secrets.
+  const client = createRazorpayXPayoutClient({ transport: input.transport });
+  const ensured = await ensureBranchFundAccount({
+    branchId: preStatement.branchId,
+    client,
+    db: firestore,
+    now,
+  });
+
+  const ledgerRef = firestore.collection(SETTLEMENT_PAYMENTS).doc(branchMonthKey);
+  const versionsRef = firestore.collection(SETTLEMENT_VERSIONS).doc(branchMonthKey);
+  const regenRef = firestore.collection(CAPTURE_REGENERATION).doc(branchMonthKey);
+
+  // CLAIM TRANSACTION (BEFORE HTTP POST /v1/payouts).
+  const claimOutcome = await (firestore as any).runTransaction(async (tx: any) => {
+    // 1. ALL READS FIRST.
+    const [txStmtSnap, txVersionsSnap, txRegenSnap, txLedgerSnap] = await Promise.all([
+      tx.get(stmtRef),
+      tx.get(versionsRef),
+      tx.get(regenRef),
+      tx.get(ledgerRef),
+    ]);
+    const txLedgerData = (txLedgerSnap?.exists ? txLedgerSnap.data?.() : null) as any;
+    const txActiveSnap = txLedgerData?.activePayoutId
+      ? await tx.get(
+          firestore.collection(SETTLEMENT_PAYMENTS).doc(String(txLedgerData.activePayoutId))
+        )
+      : null;
+
+    if (!txStmtSnap?.exists) {
+      throw new PayoutError("PAYOUT_STATEMENT_NOT_FOUND", `No settlement statement ${statementId}`, 404);
+    }
+    const current = asStatement(txStmtSnap.data?.());
+    if (!current || current.ledgerSchema !== 1 || typeof current.outstandingPaise !== "number") {
+      throw new PayoutError("PAYOUT_STATEMENT_VOID", `Settlement ${statementId} is void`, 409);
+    }
+    if (txRegenSnap?.exists) {
+      throw new PayoutError(
+        "PAYOUT_REGENERATION_PENDING",
+        `Settlement money changed for ${branchMonthKey}; wait for regeneration`,
+        409
+      );
+    }
+    if (current.ordersTruncated === true || current.unresolvedTruncated === true || current.complete === false) {
+      throw new PayoutError(
+        "PAYOUT_STATEMENT_INCOMPLETE",
+        `Settlement ${statementId} is incomplete; refusing payout`,
+        409
+      );
+    }
+    const latestVersion =
+      Number(txVersionsSnap?.exists ? (txVersionsSnap.data?.() as any)?.latestVersion : 0) || 0;
+    if (current.current === false || latestVersion > Number(current.version || 0)) {
+      throw new PayoutError(
+        "PAYOUT_STATEMENT_STALE",
+        `Settlement ${statementId} is no longer current (latest v${latestVersion})`,
+        409
+      );
+    }
+
+    const activeData = (txActiveSnap?.exists ? txActiveSnap.data?.() : null) as PayoutRecord | null;
+    if (activeData && NON_TERMINAL_PAYOUT_STATUSES.has(activeData.status)) {
+      throw new PayoutError(
+        activeData.status === "uncertain"
+          ? "PAYOUT_RECONCILIATION_REQUIRED"
+          : "PAYOUT_IN_PROGRESS",
+        `Payout ${activeData.id} is already ${activeData.status} for ${branchMonthKey}`,
+        409,
+        { payoutId: activeData.id, payoutStatus: activeData.status }
+      );
+    }
+
+    const ledgerNet = Number(txLedgerData?.settledNetPaise) || 0;
+    // Pay outstandingPaise (netPayablePaise - settledNetPaise), NEVER netPayablePaise.
+    const residual = current.netPayablePaise - ledgerNet;
+    if (residual < 0 || current.outstandingPaise < 0) {
+      const negativePaise = residual < 0 ? residual : current.outstandingPaise;
+      const marker: ManualRecoveryMarker = {
+        statementId: current.id,
+        branchId: current.branchId,
+        monthKey: current.monthKey,
+        outstandingPaise: negativePaise,
+        amountOwedByBranchPaise: Math.abs(negativePaise),
+        surfacedAtMs: now,
+        reason: "negative_outstanding",
+      };
+      tx.set(
+        ledgerRef,
+        {
+          branchId: current.branchId,
+          monthKey: current.monthKey,
+          manualRecoveryRequired: marker,
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+      return { action: "negative_outstanding" as const, marker };
+    }
+    if (residual === 0 || current.outstandingPaise === 0) {
+      throw new PayoutError(
+        "PAYOUT_NOTHING_OUTSTANDING",
+        `Statement ${statementId} has no outstanding balance`,
+        409
+      );
+    }
+
+    const attemptNumber = Math.max(0, Number(txLedgerData?.payoutAttemptCount) || 0) + 1;
+    const payoutRecordId = `payout_${current.id}_a${attemptNumber}`;
+    const idempotencyKey = buildPayoutIdempotencyKey(payoutRecordId);
+    const mode = payoutModeForAmount(residual);
+    const sourceLast4 = maskAccountNumber(config.razorpayX.accountNumber).last4;
+
+    const record: PayoutRecord = {
+      recordType: "payout",
+      id: payoutRecordId,
+      branchId: current.branchId,
+      branchName: current.branchName,
+      monthKey: current.monthKey,
+      statementId: current.id,
+      statementVersion: current.version,
+      amountPaise: residual,
+      currency: "INR",
+      mode,
+      purpose: "payout",
+      idempotencyKey,
+      attemptNumber,
+      status: "claimed",
+      gatewayStatus: null,
+      razorpayPayoutId: null,
+      utr: null,
+      failureReason: null,
+      beneficiary: ensured.beneficiary,
+      sourceAccountNumberLast4: sourceLast4,
+      initiatedBy: String(input.caller?.uid || "unknown"),
+      initiatedByEmail: input.caller?.email ? String(input.caller.email) : null,
+      claimedAtMs: now,
+      updatedAtMs: now,
+    };
+
+    const existingPayoutIds = Array.isArray(txLedgerData?.payoutIds)
+      ? txLedgerData.payoutIds.filter((id: unknown): id is string => typeof id === "string")
+      : [];
+
+    // 2. ALL WRITES AFTER ALL READS.
+    tx.set(firestore.collection(SETTLEMENT_PAYMENTS).doc(payoutRecordId), {
+      ...record,
+      createdAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    tx.set(
+      ledgerRef,
+      {
+        branchId: current.branchId,
+        monthKey: current.monthKey,
+        activePayoutId: payoutRecordId,
+        activePayoutStatus: "claimed",
+        payoutAttemptCount: attemptNumber,
+        payoutIds: [...existingPayoutIds, payoutRecordId],
+        manualRecoveryRequired: FieldValue.delete(),
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+
+    return { action: "claimed" as const, record };
+  });
+
+  if (claimOutcome.action === "negative_outstanding") {
+    throw new PayoutError(
+      "PAYOUT_NEGATIVE_OUTSTANDING",
+      `Statement ${statementId} has a negative outstanding balance (${claimOutcome.marker.outstandingPaise} paise) — manual recovery required; automated debit refused`,
+      409,
+      { manualRecoveryRequired: claimOutcome.marker }
+    );
+  }
+
+  const claimedRecord = claimOutcome.record;
+  if (input.onAfterClaim) {
+    await input.onAfterClaim(claimedRecord);
+  }
+
+  // Execute RazorpayX POST /v1/payouts with idempotency header AFTER claim commits.
+  let gwPayout: RazorpayXPayoutEntity;
+  try {
+    gwPayout = await client.createPayout(
+      {
+        account_number: config.razorpayX.accountNumber,
+        fund_account_id: claimedRecord.beneficiary.fundAccountId,
+        amount: claimedRecord.amountPaise,
+        currency: "INR",
+        mode: claimedRecord.mode,
+        purpose: "payout",
+        queue_if_low_balance: false,
+        reference_id: claimedRecord.id,
+        narration: buildNarration(claimedRecord.monthKey),
+        notes: {
+          branchId: claimedRecord.branchId,
+          monthKey: claimedRecord.monthKey,
+          statementId: claimedRecord.statementId,
+          payoutRecordId: claimedRecord.id,
+        },
+      },
+      claimedRecord.idempotencyKey
+    );
+  } catch (err: any) {
+    const classified = classifyPayoutFailure(err);
+    if (classified.definiteNotCreated) {
+      await failPayoutRecord({
+        payoutRecordId: claimedRecord.id,
+        razorpayPayoutId: null,
+        gatewayStatus: "rejected",
+        failureReason: `${classified.reason}: ${String(err?.message || err)}`.slice(0, 400),
+        db: firestore,
+        now: Date.now(),
+      });
+      await writePayoutAudit(firestore, input.caller, "payout_rejected", claimedRecord.id, {
+        branchId: claimedRecord.branchId,
+        monthKey: claimedRecord.monthKey,
+        statementId: claimedRecord.statementId,
+        amountPaise: claimedRecord.amountPaise,
+        reason: classified.reason,
+      });
+      throw new PayoutError(
+        "PAYOUT_GATEWAY_REJECTED",
+        "RazorpayX refused the payout and no money moved",
+        502,
+        { payoutId: claimedRecord.id, reason: classified.reason }
+      );
+    }
+
+    // UNCERTAIN OUTCOME: keep activePayoutId locked, mark uncertain, alert ops.
+    await markPayoutUncertain({
+      payoutRecordId: claimedRecord.id,
+      reason: `${classified.reason}: ${String(err?.message || err)}`.slice(0, 400),
+      db: firestore,
+      now: Date.now(),
+    });
+    await captureErrorSnapshot({
+      source: "payments",
+      severity: "high",
+      message: `Uncertain RazorpayX payout outcome for ${claimedRecord.id} (${claimedRecord.branchId} ${claimedRecord.monthKey}): ${classified.reason} — probe required, never retry with a new key`,
+      branchId: claimedRecord.branchId,
+    }).catch(() => undefined);
+    await writePayoutAudit(firestore, input.caller, "payout_uncertain", claimedRecord.id, {
+      branchId: claimedRecord.branchId,
+      monthKey: claimedRecord.monthKey,
+      statementId: claimedRecord.statementId,
+      amountPaise: claimedRecord.amountPaise,
+      reason: classified.reason,
+    });
+    throw new PayoutError(
+      "PAYOUT_OUTCOME_UNCERTAIN",
+      `Payout ${claimedRecord.id} outcome is uncertain (${classified.reason}) — run reconciliation probe before any retry`,
+      503,
+      { payoutId: claimedRecord.id, reason: classified.reason }
+    );
+  }
+
+  // Gateway answered 2xx with an id — apply its returned state.
+  const gwStatus = String(gwPayout.status || "").trim().toLowerCase();
+  const resolved = await applyGatewayPayoutEntity({
+    payoutRecordId: claimedRecord.id,
+    entity: gwPayout,
+    source: "api_sync",
+    db: firestore,
+    now: Date.now(),
+  });
+
+  await writePayoutAudit(
+    firestore,
+    input.caller,
+    gwStatus === "processed" ? "payout_settled" : "payout_initiated",
+    claimedRecord.id,
+    {
+      branchId: claimedRecord.branchId,
+      monthKey: claimedRecord.monthKey,
+      statementId: claimedRecord.statementId,
+      amountPaise: claimedRecord.amountPaise,
+      razorpayPayoutId: gwPayout.id,
+      status: resolved.status,
+    }
+  );
+
+  return { payout: resolved, reused: false };
+}
+
+async function markPayoutUncertain(params: {
+  payoutRecordId: string;
+  reason: string;
+  db?: any;
+  now?: number;
+}): Promise<PayoutRecord> {
+  const firestore = params.db ?? defaultDb;
+  const now = params.now ?? Date.now();
+  const payoutRef = firestore.collection(SETTLEMENT_PAYMENTS).doc(params.payoutRecordId);
+
+  return await (firestore as any).runTransaction(async (tx: any) => {
+    const snap = await tx.get(payoutRef);
+    if (!snap?.exists) {
+      throw new PayoutError("PAYOUT_NOT_FOUND", `Payout ${params.payoutRecordId} not found`, 404);
+    }
+    const existing = snap.data() as PayoutRecord;
+    if (existing.status === "processed" || existing.status === "failed" || existing.status === "reversed") {
+      return existing;
+    }
+    const ledgerRef = firestore
+      .collection(SETTLEMENT_PAYMENTS)
+      .doc(`${existing.branchId}_${existing.monthKey}`);
+    const ledgerSnap = await tx.get(ledgerRef);
+    const ledgerData = (ledgerSnap?.exists ? ledgerSnap.data() : null) as any;
+
+    const updated: PayoutRecord = {
+      ...existing,
+      status: "uncertain",
+      failureReason: params.reason,
+      uncertainAtMs: existing.uncertainAtMs ?? now,
+      updatedAtMs: now,
+    };
+    tx.set(
+      payoutRef,
+      {
+        status: "uncertain",
+        failureReason: params.reason,
+        uncertainAtMs: updated.uncertainAtMs,
+        updatedAtMs: now,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+    if (!ledgerData || ledgerData.activePayoutId === existing.id) {
+      tx.set(
+        ledgerRef,
+        {
+          activePayoutId: existing.id,
+          activePayoutStatus: "uncertain",
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    }
+    return updated;
+  });
+}
+
+async function markPayoutProcessing(params: {
+  payoutRecordId: string;
+  razorpayPayoutId: string;
+  gatewayStatus: string;
+  db?: any;
+  now?: number;
+}): Promise<PayoutRecord> {
+  const firestore = params.db ?? defaultDb;
+  const now = params.now ?? Date.now();
+  const payoutRef = firestore.collection(SETTLEMENT_PAYMENTS).doc(params.payoutRecordId);
+
+  return await (firestore as any).runTransaction(async (tx: any) => {
+    const snap = await tx.get(payoutRef);
+    if (!snap?.exists) {
+      throw new PayoutError("PAYOUT_NOT_FOUND", `Payout ${params.payoutRecordId} not found`, 404);
+    }
+    const existing = snap.data() as PayoutRecord;
+    if (existing.status === "processed" || existing.status === "failed" || existing.status === "reversed") {
+      return existing;
+    }
+    const ledgerRef = firestore
+      .collection(SETTLEMENT_PAYMENTS)
+      .doc(`${existing.branchId}_${existing.monthKey}`);
+    const ledgerSnap = await tx.get(ledgerRef);
+    const ledgerData = (ledgerSnap?.exists ? ledgerSnap.data() : null) as any;
+
+    const updated: PayoutRecord = {
+      ...existing,
+      status: "processing",
+      razorpayPayoutId: params.razorpayPayoutId,
+      gatewayStatus: params.gatewayStatus,
+      failureReason: null,
+      updatedAtMs: now,
+    };
+    tx.set(
+      payoutRef,
+      {
+        status: "processing",
+        razorpayPayoutId: params.razorpayPayoutId,
+        gatewayStatus: params.gatewayStatus,
+        failureReason: null,
+        updatedAtMs: now,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+    if (!ledgerData || ledgerData.activePayoutId === existing.id) {
+      tx.set(
+        ledgerRef,
+        {
+          activePayoutId: existing.id,
+          activePayoutStatus: "processing",
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    }
+    return updated;
+  });
+}
+
+/**
+ * Settles a payout record (`status -> "processed"`), credits `settlement_payments`
+ * ledger (`settledNetPaise` + `payments[]`), updates the statement's
+ * `outstandingPaise` / `paidStatus`, and releases `activePayoutId`.
+ * Idempotent: re-settling an already-processed payout is a safe no-op.
+ */
+export async function settlePayoutRecord(params: {
+  payoutRecordId: string;
+  razorpayPayoutId: string | null;
+  utr?: string | null;
+  gatewayStatus?: string;
+  source?: string;
+  db?: any;
+  now?: number;
+}): Promise<PayoutRecord> {
+  const firestore = params.db ?? defaultDb;
+  const now = params.now ?? Date.now();
+  const payoutRef = firestore.collection(SETTLEMENT_PAYMENTS).doc(params.payoutRecordId);
+
+  return await (firestore as any).runTransaction(async (tx: any) => {
+    const payoutSnap = await tx.get(payoutRef);
+    if (!payoutSnap?.exists) {
+      throw new PayoutError("PAYOUT_NOT_FOUND", `Payout ${params.payoutRecordId} not found`, 404);
+    }
+    const existing = payoutSnap.data() as PayoutRecord;
+    if (existing.status === "processed" || existing.status === "reversed") {
+      return existing;
+    }
+
+    const branchMonthKey = `${existing.branchId}_${existing.monthKey}`;
+    const ledgerRef = firestore.collection(SETTLEMENT_PAYMENTS).doc(branchMonthKey);
+    const stmtRef = firestore.collection(SETTLEMENT_STATEMENTS).doc(existing.statementId);
+    const [ledgerSnap, stmtSnap] = await Promise.all([tx.get(ledgerRef), tx.get(stmtRef)]);
+
+    const ledgerData = (ledgerSnap?.exists ? ledgerSnap.data() : null) as any;
+    const ledgerNet = Number(ledgerData?.settledNetPaise) || 0;
+    const ledgerPayments: SettlementPaymentRecord[] = Array.isArray(ledgerData?.payments)
+      ? ledgerData.payments
+      : [];
+
+    const resolvedGatewayId = params.razorpayPayoutId ?? existing.razorpayPayoutId ?? existing.id;
+    const utr = typeof params.utr === "string" && params.utr.trim() ? params.utr.trim() : null;
+    const reference = utr || resolvedGatewayId;
+
+    const paymentEntry: SettlementPaymentRecord = {
+      paidAtMs: now,
+      reference,
+      recordedBy: "razorpayx-payout",
+      recordedByEmail: null,
+      note: `RazorpayX payout ${resolvedGatewayId}${utr ? ` (UTR ${utr})` : ""}`,
+      settledNetPaise: existing.amountPaise,
+    };
+
+    const nextLedgerNet = ledgerNet + existing.amountPaise;
+    const nextLedgerPayments = [...ledgerPayments, paymentEntry];
+
+    const updatedPayout: PayoutRecord = {
+      ...existing,
+      status: "processed",
+      razorpayPayoutId: resolvedGatewayId,
+      utr,
+      gatewayStatus: params.gatewayStatus || "processed",
+      failureReason: null,
+      settledAtMs: now,
+      updatedAtMs: now,
+    };
+
+    tx.set(
+      payoutRef,
+      {
+        status: "processed",
+        razorpayPayoutId: resolvedGatewayId,
+        utr,
+        gatewayStatus: updatedPayout.gatewayStatus,
+        failureReason: null,
+        settledAtMs: now,
+        updatedAtMs: now,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+
+    tx.set(
+      ledgerRef,
+      {
+        branchId: existing.branchId,
+        monthKey: existing.monthKey,
+        settledNetPaise: nextLedgerNet,
+        payments: nextLedgerPayments,
+        ...(ledgerData?.activePayoutId === existing.id
+          ? { activePayoutId: null, activePayoutStatus: "processed" }
+          : {}),
+        lastSettledPayoutId: existing.id,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+
+    if (stmtSnap?.exists) {
+      const stmt = stmtSnap.data() as SettlementStatement;
+      const stmtPayments = Array.isArray(stmt.payments) ? [...stmt.payments] : [];
+      const nextOutstanding = stmt.netPayablePaise - nextLedgerNet;
+      const nextPaidStatus = nextOutstanding === 0 ? "paid" : "unpaid";
+      const firstPaidAtMs = stmt.paidAtMs ?? nextLedgerPayments[0]?.paidAtMs ?? now;
+      const firstReference = stmt.paymentReference ?? nextLedgerPayments[0]?.reference ?? reference;
+      tx.set(
+        stmtRef,
+        {
+          paidStatus: nextPaidStatus,
+          paidAtMs: firstPaidAtMs,
+          paymentReference: firstReference,
+          payments: [...stmtPayments, paymentEntry],
+          outstandingPaise: nextOutstanding,
+          paidUpdatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    }
+
+    return updatedPayout;
+  });
+}
+
+/**
+ * Marks a payout record as `failed` and releases `activePayoutId` so a new
+ * payout attempt can be initiated. Never downgrades `processed` or `reversed`.
+ */
+export async function failPayoutRecord(params: {
+  payoutRecordId: string;
+  razorpayPayoutId?: string | null;
+  gatewayStatus?: string;
+  failureReason: string;
+  db?: any;
+  now?: number;
+}): Promise<PayoutRecord> {
+  const firestore = params.db ?? defaultDb;
+  const now = params.now ?? Date.now();
+  const payoutRef = firestore.collection(SETTLEMENT_PAYMENTS).doc(params.payoutRecordId);
+
+  return await (firestore as any).runTransaction(async (tx: any) => {
+    const payoutSnap = await tx.get(payoutRef);
+    if (!payoutSnap?.exists) {
+      throw new PayoutError("PAYOUT_NOT_FOUND", `Payout ${params.payoutRecordId} not found`, 404);
+    }
+    const existing = payoutSnap.data() as PayoutRecord;
+    if (existing.status === "processed" || existing.status === "reversed" || existing.status === "failed") {
+      return existing;
+    }
+
+    const ledgerRef = firestore
+      .collection(SETTLEMENT_PAYMENTS)
+      .doc(`${existing.branchId}_${existing.monthKey}`);
+    const ledgerSnap = await tx.get(ledgerRef);
+    const ledgerData = (ledgerSnap?.exists ? ledgerSnap.data() : null) as any;
+
+    const resolvedGatewayId = params.razorpayPayoutId ?? existing.razorpayPayoutId ?? null;
+    const updated: PayoutRecord = {
+      ...existing,
+      status: "failed",
+      razorpayPayoutId: resolvedGatewayId,
+      gatewayStatus: params.gatewayStatus || "failed",
+      failureReason: params.failureReason.slice(0, 400),
+      failedAtMs: now,
+      updatedAtMs: now,
+    };
+
+    tx.set(
+      payoutRef,
+      {
+        status: "failed",
+        razorpayPayoutId: resolvedGatewayId,
+        gatewayStatus: updated.gatewayStatus,
+        failureReason: updated.failureReason,
+        failedAtMs: now,
+        updatedAtMs: now,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+
+    if (!ledgerData || ledgerData.activePayoutId === existing.id) {
+      tx.set(
+        ledgerRef,
+        {
+          activePayoutId: null,
+          activePayoutStatus: "failed",
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    }
+    return updated;
+  });
+}
+
+/**
+ * Handles `payout.reversed`: marks the payout record `reversed`, reverses any
+ * ledger credit if the payout had previously settled as `processed`, and
+ * restores the statement's `outstandingPaise` so the branch can be paid again.
+ */
+export async function reversePayoutRecord(params: {
+  payoutRecordId: string;
+  razorpayPayoutId?: string | null;
+  failureReason?: string;
+  db?: any;
+  now?: number;
+}): Promise<PayoutRecord> {
+  const firestore = params.db ?? defaultDb;
+  const now = params.now ?? Date.now();
+  const payoutRef = firestore.collection(SETTLEMENT_PAYMENTS).doc(params.payoutRecordId);
+
+  const reversed = await (firestore as any).runTransaction(async (tx: any) => {
+    const payoutSnap = await tx.get(payoutRef);
+    if (!payoutSnap?.exists) {
+      throw new PayoutError("PAYOUT_NOT_FOUND", `Payout ${params.payoutRecordId} not found`, 404);
+    }
+    const existing = payoutSnap.data() as PayoutRecord;
+    if (existing.status === "reversed") {
+      return { record: existing, wasSettled: false };
+    }
+
+    const branchMonthKey = `${existing.branchId}_${existing.monthKey}`;
+    const ledgerRef = firestore.collection(SETTLEMENT_PAYMENTS).doc(branchMonthKey);
+    const stmtRef = firestore.collection(SETTLEMENT_STATEMENTS).doc(existing.statementId);
+    const [ledgerSnap, stmtSnap] = await Promise.all([tx.get(ledgerRef), tx.get(stmtRef)]);
+    const ledgerData = (ledgerSnap?.exists ? ledgerSnap.data() : null) as any;
+
+    const resolvedGatewayId = params.razorpayPayoutId ?? existing.razorpayPayoutId ?? existing.id;
+    const reason = (params.failureReason || "RazorpayX payout reversed").slice(0, 400);
+    const wasSettled = existing.status === "processed";
+
+    const updated: PayoutRecord = {
+      ...existing,
+      status: "reversed",
+      razorpayPayoutId: resolvedGatewayId,
+      gatewayStatus: "reversed",
+      failureReason: reason,
+      reversedAtMs: now,
+      updatedAtMs: now,
+    };
+
+    tx.set(
+      payoutRef,
+      {
+        status: "reversed",
+        razorpayPayoutId: resolvedGatewayId,
+        gatewayStatus: "reversed",
+        failureReason: reason,
+        reversedAtMs: now,
+        updatedAtMs: now,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+
+    if (wasSettled) {
+      const ledgerNet = Number(ledgerData?.settledNetPaise) || 0;
+      const ledgerPayments: SettlementPaymentRecord[] = Array.isArray(ledgerData?.payments)
+        ? ledgerData.payments
+        : [];
+      const reversalEntry: SettlementPaymentRecord = {
+        paidAtMs: now,
+        reference: `REV:${resolvedGatewayId}`,
+        recordedBy: "razorpayx-payout-reversal",
+        recordedByEmail: null,
+        note: `Reversal of RazorpayX payout ${resolvedGatewayId}: ${reason}`,
+        settledNetPaise: -existing.amountPaise,
+      };
+      const nextLedgerNet = ledgerNet - existing.amountPaise;
+      const nextLedgerPayments = [...ledgerPayments, reversalEntry];
+
+      tx.set(
+        ledgerRef,
+        {
+          settledNetPaise: nextLedgerNet,
+          payments: nextLedgerPayments,
+          ...(ledgerData?.activePayoutId === existing.id
+            ? { activePayoutId: null, activePayoutStatus: "reversed" }
+            : { activePayoutStatus: "reversed" }),
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+
+      if (stmtSnap?.exists) {
+        const stmt = stmtSnap.data() as SettlementStatement;
+        const stmtPayments = Array.isArray(stmt.payments) ? [...stmt.payments] : [];
+        const nextOutstanding = stmt.netPayablePaise - nextLedgerNet;
+        tx.set(
+          stmtRef,
+          {
+            paidStatus: nextOutstanding === 0 ? "paid" : "unpaid",
+            payments: [...stmtPayments, reversalEntry],
+            outstandingPaise: nextOutstanding,
+            paidUpdatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+      }
+    } else if (!ledgerData || ledgerData.activePayoutId === existing.id) {
+      tx.set(
+        ledgerRef,
+        {
+          activePayoutId: null,
+          activePayoutStatus: "reversed",
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    }
+
+    return { record: updated, wasSettled };
+  });
+
+  if (reversed.wasSettled) {
+    await captureErrorSnapshot({
+      source: "payments",
+      severity: "high",
+      message: `RazorpayX payout ${reversed.record.id} (${reversed.record.razorpayPayoutId || "unknown"}) was REVERSED after settlement for ${reversed.record.branchId} ${reversed.record.monthKey} — ledger restored to unpaid`,
+      branchId: reversed.record.branchId,
+    }).catch(() => undefined);
+  }
+
+  return reversed.record;
+}
+
+export async function applyGatewayPayoutEntity(params: {
+  payoutRecordId: string;
+  entity: RazorpayXPayoutEntity;
+  source: string;
+  db?: any;
+  now?: number;
+}): Promise<PayoutRecord> {
+  const { payoutRecordId, entity, source } = params;
+  const firestore = params.db ?? defaultDb;
+  const now = params.now ?? Date.now();
+  const status = String(entity?.status || "").trim().toLowerCase();
+
+  if (status === "processed") {
+    return await settlePayoutRecord({
+      payoutRecordId,
+      razorpayPayoutId: entity.id,
+      utr: entity.utr ?? null,
+      gatewayStatus: status,
+      source,
+      db: firestore,
+      now,
+    });
+  }
+  if (status === "reversed") {
+    return await reversePayoutRecord({
+      payoutRecordId,
+      razorpayPayoutId: entity.id,
+      failureReason: mapGatewayPayoutFailureReason(entity, "RazorpayX payout reversed"),
+      db: firestore,
+      now,
+    });
+  }
+  if (status === "failed" || status === "rejected" || status === "cancelled") {
+    return await failPayoutRecord({
+      payoutRecordId,
+      razorpayPayoutId: entity.id,
+      gatewayStatus: status,
+      failureReason: mapGatewayPayoutFailureReason(entity, `RazorpayX payout ${status}`),
+      db: firestore,
+      now,
+    });
+  }
+  return await markPayoutProcessing({
+    payoutRecordId,
+    razorpayPayoutId: entity.id,
+    gatewayStatus: status || "processing",
+    db: firestore,
+    now,
+  });
+}
+
+/**
+ * Reconciliation probe: resolves an uncertain or in-flight payout by fetching
+ * it from RazorpayX by id (or by `reference_id` when the original `POST`
+ * timed out before returning a gateway payout id). Never creates a new payout
+ * record and never retries with a new idempotency key.
+ */
+export async function probeSettlementPayout(params: {
+  payoutRecordId: string;
+  transport?: RazorpayXTransport;
+  db?: any;
+  now?: number;
+}): Promise<{ payout: PayoutRecord; resolved: boolean; probeSource: "by_id" | "by_reference" | "already_terminal" }> {
+  assertPayoutsConfigured();
+  const firestore = params.db ?? defaultDb;
+  const now = params.now ?? Date.now();
+  const payoutRef = firestore.collection(SETTLEMENT_PAYMENTS).doc(params.payoutRecordId);
+  const snap = await payoutRef.get();
+  if (!snap?.exists) {
+    throw new PayoutError(
+      "PAYOUT_NOT_FOUND",
+      `Payout record ${params.payoutRecordId} not found`,
+      404
+    );
+  }
+  const record = snap.data() as PayoutRecord;
+  if (!NON_TERMINAL_PAYOUT_STATUSES.has(record.status)) {
+    return { payout: record, resolved: true, probeSource: "already_terminal" };
+  }
+
+  const client = createRazorpayXPayoutClient({ transport: params.transport });
+
+  let entity: RazorpayXPayoutEntity | null = null;
+  let probeSource: "by_id" | "by_reference" = "by_id";
+
+  if (record.razorpayPayoutId) {
+    entity = await client.fetchPayoutById(record.razorpayPayoutId);
+  } else {
+    probeSource = "by_reference";
+    const matches = await client.fetchPayoutsByReferenceId(
+      config.razorpayX.accountNumber,
+      record.id
+    );
+    entity = matches.find((item) => item && typeof item.id === "string") ?? null;
+  }
+
+  if (!entity) {
+    const nextProbeCount = (Number(record.probeCount) || 0) + 1;
+    await payoutRef.set(
+      {
+        lastProbedAtMs: now,
+        probeCount: nextProbeCount,
+        updatedAtMs: now,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+    return {
+      payout: { ...record, lastProbedAtMs: now, probeCount: nextProbeCount },
+      resolved: false,
+      probeSource,
+    };
+  }
+
+  const updated = await applyGatewayPayoutEntity({
+    payoutRecordId: record.id,
+    entity,
+    source: `probe:${probeSource}`,
+    db: firestore,
+    now,
+  });
+  await payoutRef.set(
+    {
+      lastProbedAtMs: now,
+      probeCount: (Number(record.probeCount) || 0) + 1,
+    },
+    { merge: true }
+  );
+
+  return {
+    payout: {
+      ...updated,
+      lastProbedAtMs: now,
+      probeCount: (Number(record.probeCount) || 0) + 1,
+    },
+    resolved: !NON_TERMINAL_PAYOUT_STATUSES.has(updated.status),
+    probeSource,
+  };
+}
+
+/**
+ * Probes all non-terminal (`claimed`, `processing`, `uncertain`) payouts in
+ * `settlement_payments` without ever issuing a new POST or new idempotency key.
+ */
+export async function reconcileUncertainPayouts(params: {
+  transport?: RazorpayXTransport;
+  db?: any;
+  now?: number;
+} = {}): Promise<{
+  scanned: number;
+  resolved: number;
+  stillPending: number;
+  failed: Array<{ payoutId: string; error: string }>;
+}> {
+  assertPayoutsConfigured();
+  const firestore = params.db ?? defaultDb;
+  const now = params.now ?? Date.now();
+
+  const snap = await firestore
+    .collection(SETTLEMENT_PAYMENTS)
+    .where("recordType", "==", "payout")
+    .get();
+  const docs: any[] = Array.isArray(snap?.docs) ? snap.docs : [];
+  const candidates = docs
+    .map((d) => (typeof d.data === "function" ? d.data() : null) as PayoutRecord | null)
+    .filter((r): r is PayoutRecord => !!r && NON_TERMINAL_PAYOUT_STATUSES.has(r.status));
+
+  let resolved = 0;
+  let stillPending = 0;
+  const failed: Array<{ payoutId: string; error: string }> = [];
+
+  for (const candidate of candidates) {
+    try {
+      const outcome = await probeSettlementPayout({
+        payoutRecordId: candidate.id,
+        transport: params.transport,
+        db: firestore,
+        now,
+      });
+      if (outcome.resolved) resolved += 1;
+      else stillPending += 1;
+    } catch (err: any) {
+      failed.push({ payoutId: candidate.id, error: String(err?.message || err) });
+    }
+  }
+
+  return { scanned: candidates.length, resolved, stillPending, failed };
+}
+
+export interface GetPayoutStatusInput {
+  caller: StaffCaller | { uid: string; role?: string; email?: string | null } | null | undefined;
+  statementId?: string;
+  branchId?: string;
+  monthKey?: string;
+  payoutId?: string;
+  db?: any;
+}
+
+export async function getPayoutStatus(input: GetPayoutStatusInput): Promise<{
+  enabled: boolean;
+  schedulerEnabled: boolean;
+  configured: boolean;
+  scheduleCron: string;
+  statementId: string | null;
+  branchId: string | null;
+  monthKey: string | null;
+  settledNetPaise: number;
+  outstandingPaise: number | null;
+  activePayoutId: string | null;
+  activePayoutStatus: PayoutRecordStatus | null;
+  manualRecoveryRequired: ManualRecoveryMarker | null;
+  payouts: PayoutRecord[];
+}> {
+  assertBrand(input.caller as any, "read payout status");
+  const firestore = input.db ?? defaultDb;
+  const configured =
+    Boolean(config.razorpayX.keyId.trim()) &&
+    Boolean(config.razorpayX.keySecret.trim()) &&
+    Boolean(config.razorpayX.webhookSecret.trim()) &&
+    Boolean(config.razorpayX.accountNumber.trim());
+
+  let statement: SettlementStatement | null = null;
+  let branchId = input.branchId ? String(input.branchId).trim() : null;
+  let monthKey = input.monthKey ? String(input.monthKey).trim() : null;
+
+  if (input.statementId) {
+    const snap = await firestore
+      .collection(SETTLEMENT_STATEMENTS)
+      .doc(String(input.statementId).trim())
+      .get();
+    if (!snap?.exists) {
+      throw new PayoutError(
+        "PAYOUT_STATEMENT_NOT_FOUND",
+        `No settlement statement ${input.statementId}`,
+        404
+      );
+    }
+    statement = asStatement(snap.data?.());
+    if (statement) {
+      branchId = statement.branchId;
+      monthKey = statement.monthKey;
+    }
+  }
+
+  if (input.payoutId) {
+    const pSnap = await firestore
+      .collection(SETTLEMENT_PAYMENTS)
+      .doc(String(input.payoutId).trim())
+      .get();
+    if (!pSnap?.exists) {
+      throw new PayoutError("PAYOUT_NOT_FOUND", `No payout ${input.payoutId}`, 404);
+    }
+    const payout = pSnap.data() as PayoutRecord;
+    branchId = branchId || payout.branchId;
+    monthKey = monthKey || payout.monthKey;
+    const ledgerSnap = await firestore
+      .collection(SETTLEMENT_PAYMENTS)
+      .doc(`${payout.branchId}_${payout.monthKey}`)
+      .get();
+    const ledger = (ledgerSnap?.exists ? ledgerSnap.data() : null) as any;
+    return {
+      enabled: config.razorpayX.enabled,
+      schedulerEnabled: config.razorpayX.schedulerEnabled,
+      configured,
+      scheduleCron: config.razorpayX.scheduleCron,
+      statementId: statement?.id ?? payout.statementId,
+      branchId,
+      monthKey,
+      settledNetPaise: Number(ledger?.settledNetPaise) || 0,
+      outstandingPaise: statement ? statement.netPayablePaise - (Number(ledger?.settledNetPaise) || 0) : null,
+      activePayoutId: ledger?.activePayoutId ?? null,
+      activePayoutStatus: ledger?.activePayoutStatus ?? null,
+      manualRecoveryRequired: ledger?.manualRecoveryRequired ?? null,
+      payouts: [payout],
+    };
+  }
+
+  if (!branchId || !monthKey) {
+    throw new PayoutError(
+      "PAYOUT_QUERY_INVALID",
+      "Provide statementId, payoutId, or both branchId and monthKey",
+      400
+    );
+  }
+  settlementMonthBounds(monthKey);
+
+  const ledgerSnap = await firestore
+    .collection(SETTLEMENT_PAYMENTS)
+    .doc(`${branchId}_${monthKey}`)
+    .get();
+  const ledger = (ledgerSnap?.exists ? ledgerSnap.data() : null) as any;
+  const payoutIds: string[] = Array.isArray(ledger?.payoutIds) ? ledger.payoutIds : [];
+  const payouts: PayoutRecord[] = [];
+  for (const id of payoutIds) {
+    const pSnap = await firestore.collection(SETTLEMENT_PAYMENTS).doc(id).get();
+    if (pSnap?.exists) {
+      payouts.push(pSnap.data() as PayoutRecord);
+    }
+  }
+  const settledNetPaise = Number(ledger?.settledNetPaise) || 0;
+
+  return {
+    enabled: config.razorpayX.enabled,
+    schedulerEnabled: config.razorpayX.schedulerEnabled,
+    configured,
+    scheduleCron: config.razorpayX.scheduleCron,
+    statementId: statement?.id ?? null,
+    branchId,
+    monthKey,
+    settledNetPaise,
+    outstandingPaise: statement ? statement.netPayablePaise - settledNetPaise : null,
+    activePayoutId: ledger?.activePayoutId ?? null,
+    activePayoutStatus: ledger?.activePayoutStatus ?? null,
+    manualRecoveryRequired: ledger?.manualRecoveryRequired ?? null,
+    payouts,
+  };
+}
+
+function istMonthKeyLocal(ms: number): string {
+  const shifted = new Date(ms + 5.5 * 60 * 60 * 1000);
+  return `${shifted.getUTCFullYear()}-${String(shifted.getUTCMonth() + 1).padStart(2, "0")}`;
+}
+
+export interface ScheduledPayoutsWorkerInput {
+  now?: number;
+  monthKey?: string;
+  branchIds?: string[];
+  transport?: RazorpayXTransport;
+  db?: any;
+}
+
+export interface ScheduledPayoutsWorkerResult {
+  enabled: boolean;
+  skipped: boolean;
+  reason?: string;
+  monthKey?: string;
+  paid: string[];
+  inFlight: string[];
+  manualRecovery: ManualRecoveryMarker[];
+  skippedStatements: Array<{ statementId: string; reason: string }>;
+  failed: Array<{ statementId: string; error: string }>;
+}
+
+/**
+ * Scheduled franchise payout worker. DISABLED by default: returns immediately
+ * with zero Firestore or HTTP activity unless `RAZORPAYX_PAYOUT_SCHEDULER_ENABLED`
+ * is explicitly `"true"` AND `assertPayoutsConfigured()` passes.
+ */
+export async function runScheduledPayoutsWorker(
+  input: ScheduledPayoutsWorkerInput = {}
+): Promise<ScheduledPayoutsWorkerResult> {
+  if (!config.razorpayX.schedulerEnabled) {
+    return {
+      enabled: false,
+      skipped: true,
+      reason: "scheduler_disabled",
+      paid: [],
+      inFlight: [],
+      manualRecovery: [],
+      skippedStatements: [],
+      failed: [],
+    };
+  }
+
+  assertPayoutsConfigured();
+
+  const firestore = input.db ?? defaultDb;
+  const now = typeof input.now === "number" && Number.isFinite(input.now) ? input.now : Date.now();
+  const monthKey = input.monthKey || previousSettlementMonthKey(istMonthKeyLocal(now));
+  if (!monthKey) {
+    throw new PayoutError("PAYOUT_BAD_MONTH", "Cannot resolve target payout month", 500);
+  }
+
+  // Reconcile any uncertain/in-flight payouts before starting new payouts.
+  await reconcileUncertainPayouts({
+    transport: input.transport,
+    db: firestore,
+    now,
+  });
+
+  const wantedBranches =
+    input.branchIds && input.branchIds.length > 0 ? new Set(input.branchIds) : null;
+
+  const snap = await firestore
+    .collection(SETTLEMENT_STATEMENTS)
+    .where("monthKey", "==", monthKey)
+    .get();
+  const docs: any[] = Array.isArray(snap?.docs) ? snap.docs : [];
+  const latestByBranch = new Map<string, SettlementStatement>();
+  for (const doc of docs) {
+    const stmt = asStatement(typeof doc.data === "function" ? doc.data() : null);
+    if (!stmt) continue;
+    if (wantedBranches && !wantedBranches.has(stmt.branchId)) continue;
+    const prev = latestByBranch.get(stmt.branchId);
+    if (!prev || Number(stmt.version) > Number(prev.version)) {
+      latestByBranch.set(stmt.branchId, stmt);
+    }
+  }
+
+  const paid: string[] = [];
+  const inFlight: string[] = [];
+  const manualRecovery: ManualRecoveryMarker[] = [];
+  const skippedStatements: Array<{ statementId: string; reason: string }> = [];
+  const failed: Array<{ statementId: string; error: string }> = [];
+
+  for (const statement of latestByBranch.values()) {
+    try {
+      const outcome = await initiateSettlementPayout({
+        statementId: statement.id,
+        caller: { uid: "payout-scheduler", role: "brand_owner" },
+        transport: input.transport,
+        db: firestore,
+        now,
+      });
+      if (outcome.payout.status === "processed") paid.push(statement.id);
+      else inFlight.push(statement.id);
+    } catch (err: any) {
+      if (err instanceof PayoutError) {
+        if (err.code === "PAYOUT_NEGATIVE_OUTSTANDING" && err.details?.manualRecoveryRequired) {
+          manualRecovery.push(err.details.manualRecoveryRequired as ManualRecoveryMarker);
+          continue;
+        }
+        if (
+          err.code === "PAYOUT_NOTHING_OUTSTANDING" ||
+          err.code === "PAYOUT_IN_PROGRESS" ||
+          err.code === "PAYOUT_RECONCILIATION_REQUIRED" ||
+          err.code === "PAYOUT_STATEMENT_INCOMPLETE" ||
+          err.code === "PAYOUT_STATEMENT_STALE" ||
+          err.code === "PAYOUT_REGENERATION_PENDING" ||
+          err.code === "PAYOUT_REFUND_NON_TERMINAL" ||
+          err.code === "PAYOUT_CORRECTION_PENDING"
+        ) {
+          skippedStatements.push({ statementId: statement.id, reason: err.code });
+          continue;
+        }
+      }
+      failed.push({ statementId: statement.id, error: String(err?.message || err) });
+    }
+  }
+
+  return {
+    enabled: true,
+    skipped: false,
+    monthKey,
+    paid,
+    inFlight,
+    manualRecovery,
+    skippedStatements,
+    failed,
+  };
+}

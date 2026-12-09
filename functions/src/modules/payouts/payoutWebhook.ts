@@ -1,0 +1,304 @@
+import type { Request, Response } from "express";
+import { FieldValue } from "firebase-admin/firestore";
+import { assertLivePaymentsContext, config } from "../../config/env";
+import { captureErrorSnapshot } from "../../core/errors";
+import { db as defaultDb } from "../../core/firebase";
+import { isSafeDocId, verifyRazorpayWebhookSignature } from "../../core/security";
+import { SETTLEMENT_PAYMENTS } from "../settlements/settlementService";
+import {
+  applyGatewayPayoutEntity,
+  type PayoutRecord,
+} from "./payoutService";
+import type { RazorpayXPayoutEntity } from "./payoutClient";
+
+/**
+ * RazorpayX Payouts webhook handler.
+ *
+ * Uses its OWN webhook secret (`config.razorpayX.webhookSecret`), strictly
+ * separate from the payments webhook secret (`config.razorpay.webhookSecret`),
+ * verified via timing-safe HMAC-SHA256. Handles `payout.processed`,
+ * `payout.failed`, `payout.rejected`, and `payout.reversed`.
+ */
+
+const HANDLED_PAYOUT_EVENTS = new Set([
+  "payout.processed",
+  "payout.failed",
+  "payout.rejected",
+  "payout.reversed",
+]);
+
+const CLAIM_TTL_MS = 10 * 60 * 1000;
+
+async function locatePayoutRecord(
+  firestore: any,
+  entity: RazorpayXPayoutEntity
+): Promise<PayoutRecord | null> {
+  const referenceId =
+    typeof entity?.reference_id === "string" ? entity.reference_id.trim() : "";
+  if (referenceId && isSafeDocId(referenceId)) {
+    const snap = await firestore.collection(SETTLEMENT_PAYMENTS).doc(referenceId).get();
+    if (snap?.exists) {
+      const data = snap.data() as any;
+      if (data?.recordType === "payout") {
+        return data as PayoutRecord;
+      }
+    }
+  }
+  const payoutId = typeof entity?.id === "string" ? entity.id.trim() : "";
+  if (payoutId) {
+    const snap = await firestore
+      .collection(SETTLEMENT_PAYMENTS)
+      .where("razorpayPayoutId", "==", payoutId)
+      .limit(2)
+      .get();
+    const docs: any[] = Array.isArray(snap?.docs) ? snap.docs : [];
+    if (docs.length === 1) {
+      const data = typeof docs[0].data === "function" ? docs[0].data() : null;
+      if (data?.recordType === "payout") {
+        return data as PayoutRecord;
+      }
+    }
+  }
+  return null;
+}
+
+export async function handleRazorpayXPayoutWebhook(
+  req: Request,
+  res: Response,
+  options: { db?: any } = {}
+): Promise<void> {
+  const firestore = options.db ?? defaultDb;
+
+  try {
+    assertLivePaymentsContext("handleRazorpayXPayoutWebhook");
+  } catch (err: any) {
+    console.error("[RazorpayX Payout Webhook]", err?.message || err);
+    res.status(500).json({ error: "Payout webhook processing unavailable" });
+    return;
+  }
+
+  const secret = (config.razorpayX.webhookSecret || "").trim();
+  if (!secret) {
+    console.warn("[RazorpayX Payout Webhook] RAZORPAYX_WEBHOOK_SECRET missing — denying (fail-closed)");
+    res.status(401).json({ error: "Payout webhook verification unavailable" });
+    return;
+  }
+
+  const rawSignature = req.headers["x-razorpay-signature"];
+  const signature = typeof rawSignature === "string" ? rawSignature.trim() : "";
+  const rawBody = (req as any).rawBody
+    ? (req as any).rawBody.toString("utf8")
+    : Buffer.isBuffer(req.body)
+      ? req.body.toString("utf8")
+      : typeof req.body === "string"
+        ? req.body
+        : JSON.stringify(req.body);
+
+  if (!verifyRazorpayWebhookSignature(rawBody, signature, secret)) {
+    console.warn("[RazorpayX Payout Webhook] Invalid signature received");
+    res.status(401).json({ error: "Invalid payout webhook signature" });
+    return;
+  }
+
+  let payload: any;
+  try {
+    payload = Buffer.isBuffer(req.body)
+      ? JSON.parse(req.body.toString("utf8"))
+      : typeof req.body === "string"
+        ? JSON.parse(req.body)
+        : req.body;
+  } catch {
+    res.status(400).json({ error: "Malformed webhook payload" });
+    return;
+  }
+  if (!payload || typeof payload !== "object") {
+    res.status(400).json({ error: "Invalid webhook payload" });
+    return;
+  }
+
+  const event = typeof payload.event === "string" ? payload.event.trim() : "";
+  const headerEvtId = req.headers["x-razorpay-event-id"];
+  const eventId =
+    typeof headerEvtId === "string" && headerEvtId.trim().length > 0
+      ? headerEvtId.trim()
+      : typeof payload.id === "string" && payload.id.trim().length > 0
+        ? payload.id.trim()
+        : null;
+
+  if (!eventId || !isSafeDocId(eventId)) {
+    res.status(401).json({ error: "Missing or invalid webhook event id" });
+    return;
+  }
+
+  const auditDocRef = firestore
+    .collection("payment_audits")
+    .doc(`aud_payout_evt_${eventId}`);
+
+  let claim: "new" | "takeover" | "done" | "inflight";
+  try {
+    try {
+      await auditDocRef.create({
+        eventId,
+        event,
+        claimedAt: Date.now(),
+        completedAt: null,
+      });
+      claim = "new";
+    } catch {
+      const snap = await auditDocRef.get();
+      const data = (snap?.exists ? snap.data() : undefined) as any;
+      if (data?.completedAt) {
+        claim = "done";
+      } else {
+        const claimedMs = typeof data?.claimedAt === "number" ? data.claimedAt : 0;
+        if (Date.now() - claimedMs >= CLAIM_TTL_MS) {
+          await auditDocRef.set({ claimedAt: Date.now() }, { merge: true });
+          claim = "takeover";
+        } else {
+          claim = "inflight";
+        }
+      }
+    }
+  } catch (leaseErr: any) {
+    console.warn("[RazorpayX Payout Webhook] claim unavailable:", leaseErr?.message || leaseErr);
+    res.status(500).json({ error: "Idempotency check unavailable" });
+    return;
+  }
+
+  if (claim === "done") {
+    res.status(200).json({ status: "already_processed" });
+    return;
+  }
+  if (claim === "inflight") {
+    res.status(500).json({ error: "Event is being processed — retry shortly" });
+    return;
+  }
+
+  try {
+    if (!HANDLED_PAYOUT_EVENTS.has(event)) {
+      await auditDocRef.set(
+        { eventId, event, completedAt: FieldValue.serverTimestamp(), ignored: true },
+        { merge: true }
+      );
+      res.status(200).json({ status: "ignored" });
+      return;
+    }
+
+    const entity = payload?.payload?.payout?.entity as RazorpayXPayoutEntity | undefined;
+    if (!entity || typeof entity !== "object" || typeof entity.id !== "string" || !entity.id.trim()) {
+      await firestore.collection("unmatched_payments").doc(`ump_payout_${eventId}`).set(
+        {
+          eventId,
+          event,
+          receivedAt: FieldValue.serverTimestamp(),
+          status: "needs_review",
+          reason: "payout_webhook_missing_entity_id",
+        },
+        { merge: true }
+      );
+      await auditDocRef.set(
+        { eventId, event, completedAt: FieldValue.serverTimestamp() },
+        { merge: true }
+      );
+      res.status(200).json({ status: "parked_missing_entity" });
+      return;
+    }
+
+    const record = await locatePayoutRecord(firestore, entity);
+    if (!record) {
+      await captureErrorSnapshot({
+        source: "payments",
+        severity: "high",
+        message: `Unmatched RazorpayX ${event} (${entity.id}, ref=${entity.reference_id || "none"}) — parked for review`,
+      }).catch(() => undefined);
+      await firestore.collection("unmatched_payments").doc(`ump_payout_${eventId}`).set(
+        {
+          eventId,
+          event,
+          razorpayPayoutId: entity.id,
+          referenceId: entity.reference_id ?? null,
+          amount: typeof entity.amount === "number" ? entity.amount / 100 : null,
+          receivedAt: FieldValue.serverTimestamp(),
+          status: "needs_review",
+          reason: "payout_record_not_found",
+        },
+        { merge: true }
+      );
+      await auditDocRef.set(
+        { eventId, event, completedAt: FieldValue.serverTimestamp() },
+        { merge: true }
+      );
+      res.status(200).json({ status: "parked_unmatched" });
+      return;
+    }
+
+    // Amount verification (fail closed: never settle a mismatched amount).
+    if (typeof entity.amount === "number" && entity.amount !== record.amountPaise) {
+      await captureErrorSnapshot({
+        source: "payments",
+        severity: "high",
+        message: `RazorpayX ${event} amount mismatch for ${record.id}: gateway=${entity.amount}pa vs record=${record.amountPaise}pa — parked`,
+        branchId: record.branchId,
+      }).catch(() => undefined);
+      await firestore.collection("unmatched_payments").doc(`ump_payout_${eventId}`).set(
+        {
+          eventId,
+          event,
+          payoutRecordId: record.id,
+          razorpayPayoutId: entity.id,
+          gatewayAmountPaise: entity.amount,
+          expectedAmountPaise: record.amountPaise,
+          receivedAt: FieldValue.serverTimestamp(),
+          status: "needs_review",
+          reason: "payout_amount_mismatch",
+        },
+        { merge: true }
+      );
+      await auditDocRef.set(
+        { eventId, event, completedAt: FieldValue.serverTimestamp() },
+        { merge: true }
+      );
+      res.status(200).json({ status: "parked_amount_mismatch" });
+      return;
+    }
+
+    const statusFromEvent =
+      event === "payout.processed"
+        ? "processed"
+        : event === "payout.reversed"
+          ? "reversed"
+          : "failed";
+
+    const updated = await applyGatewayPayoutEntity({
+      payoutRecordId: record.id,
+      entity: {
+        ...entity,
+        status: entity.status || statusFromEvent,
+      },
+      source: `webhook:${event}`,
+      db: firestore,
+      now: Date.now(),
+    });
+
+    await auditDocRef.set(
+      {
+        eventId,
+        event,
+        payoutRecordId: record.id,
+        razorpayPayoutId: entity.id,
+        payoutStatus: updated.status,
+        completedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+
+    res.status(200).json({
+      status: "ok",
+      payoutRecordId: updated.id,
+      payoutStatus: updated.status,
+    });
+  } catch (err: any) {
+    console.error("[RazorpayX Payout Webhook] processing failed:", err?.message || err);
+    res.status(500).json({ error: "Payout webhook processing failed" });
+  }
+}

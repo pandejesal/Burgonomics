@@ -219,6 +219,7 @@ import {
   retryPendingEvidenceErasuresWorker,
 } from "./modules/auth";
 import { adjustCustomerCoins } from "./modules/customers/customerCoins";
+import { PAYOUT_SCHEDULER_CRON } from "./config/env";
 import {
   assertScheduledRuntime,
   enforceProductionKeysOnce,
@@ -280,6 +281,7 @@ import {
   settlementListSchema,
   settlementCsvSchema,
   settlementMarkPaidSchema,
+  settlementPayoutSchema,
 } from "./core/validation";
 
 // ---------------------------------------------------------------------------
@@ -307,6 +309,7 @@ import {
 // ---------------------------------------------------------------------------
 const loadSettlements = () => import("./modules/settlements/exported");
 const loadSettlementRoutes = () => import("./modules/settlements/settlementRoutes");
+const loadPayouts = () => import("./modules/payouts/exported");
 const loadCaptureRecovery = () => import("./modules/payments/settlementCaptureRecovery");
 const loadPorter = () => import("./modules/porter/porter.service");
 const loadDispatch = () => import("./modules/dispatch");
@@ -368,6 +371,7 @@ function normalizedPath(path: string): string {
 const WEBHOOK_ENDPOINT_PATHS: ReadonlySet<string> = new Set(
   [
     "/payments/webhook",
+    "/payouts/webhook",
     "/porter/webhook",
     "/petpooja/webhook",
     "/petpooja/stockWebhook",
@@ -985,6 +989,9 @@ app.use(
     "/settlements/resolveNotCaptured",
     "/settlements/reconcileCaptureMonth",
     "/settlements/retryCaptureRegeneration",
+    // RazorpayX franchise payouts: same brand-only partner client, same money surface.
+    "/settlements/payout",
+    "/settlements/payoutStatus",
   ],
   requireAppCheck
 );
@@ -1293,6 +1300,11 @@ app.post(
 );
 
 app.post("/payments/webhook", handleRazorpayWebhook);
+
+app.post("/payouts/webhook", async (req, res) => {
+  const { handleRazorpayXPayoutWebhook } = await loadPayouts();
+  await handleRazorpayXPayoutWebhook(req, res);
+});
 
 // Loop 7/120: refund-request disposition (reject path). Staff-only, validated
 // (reason required), fail-closed 404/409 from the service. Approval never
@@ -2777,6 +2789,58 @@ app.post(
   }
 );
 
+app.post(
+  "/settlements/payout",
+  requireAuth,
+  requireRole(["brand_owner", "developer"]),
+  validateBody(settlementPayoutSchema),
+  async (req: AuthenticatedRequest, res) => {
+    const { initiateSettlementPayout, payoutErrorResponse } = await loadPayouts();
+    const { settlementCaller } = await loadSettlementRoutes();
+    try {
+      const result = await initiateSettlementPayout({
+        statementId: req.body.statementId,
+        caller: await settlementCaller(req.user),
+      });
+      res.status(200).json(result);
+    } catch (err: any) {
+      const { status, body } = payoutErrorResponse(err);
+      res.status(status).json(body);
+    }
+  }
+);
+
+app.get(
+  "/settlements/payoutStatus",
+  requireAuth,
+  requireRole(["brand_owner", "developer"]),
+  async (req: AuthenticatedRequest, res) => {
+    const { getPayoutStatus, payoutErrorResponse } = await loadPayouts();
+    const { settlementCaller } = await loadSettlementRoutes();
+    try {
+      const statementId =
+        typeof req.query?.statementId === "string" ? req.query.statementId.trim() : undefined;
+      const branchId =
+        typeof req.query?.branchId === "string" ? req.query.branchId.trim() : undefined;
+      const monthKey =
+        typeof req.query?.monthKey === "string" ? req.query.monthKey.trim() : undefined;
+      const payoutId =
+        typeof req.query?.payoutId === "string" ? req.query.payoutId.trim() : undefined;
+      const result = await getPayoutStatus({
+        caller: await settlementCaller(req.user),
+        statementId,
+        branchId,
+        monthKey,
+        payoutId,
+      });
+      res.status(200).json(result);
+    } catch (err: any) {
+      const { status, body } = payoutErrorResponse(err);
+      res.status(status).json(body);
+    }
+  }
+);
+
 // ==========================================
 // 4. SUPPORT TICKETING & ESCALATOR ROUTES
 // ==========================================
@@ -3958,6 +4022,47 @@ export const monthlyBranchSettlements = onSchedule(
       throw new Error(
         `Settlement run ${summary.monthKey} failed for ${summary.failed
           .map((f) => f.branchId)
+          .join(",")}`
+      );
+    }
+  }
+);
+
+// Automated RazorpayX franchise payouts worker. DISABLED by default: returns
+// immediately unless RAZORPAYX_PAYOUT_SCHEDULER_ENABLED="true" AND all
+// RazorpayX credentials/source account are configured (fail-closed).
+export const monthlyBranchPayouts = onSchedule(
+  {
+    region: REGION,
+    schedule: PAYOUT_SCHEDULER_CRON,
+    timeZone: "Asia/Kolkata",
+    timeoutSeconds: 540,
+  },
+  async () => {
+    assertScheduledRuntime();
+    const { runScheduledPayoutsWorker } = await loadPayouts();
+    const { ran, result } = await withSchedulerLock(
+      "monthly-branch-payouts",
+      60 * 60 * 1000,
+      () => runScheduledPayoutsWorker()
+    );
+    if (!ran) {
+      console.log("[Payouts] previous run still active — skipped");
+      return;
+    }
+    if (result?.skipped) {
+      console.log(`[Payouts] disabled (${result.reason}) — skipped`);
+      return;
+    }
+    console.log(
+      `[Payouts] ${result!.monthKey}: paid ${result!.paid.length}, inFlight ${result!.inFlight.length}, ` +
+        `manualRecovery ${result!.manualRecovery.length}, skipped ${result!.skippedStatements.length}, ` +
+        `failed ${result!.failed.length}`
+    );
+    if (result!.failed.length > 0) {
+      throw new Error(
+        `Payout run ${result!.monthKey} failed for ${result!.failed
+          .map((f) => f.statementId)
           .join(",")}`
       );
     }

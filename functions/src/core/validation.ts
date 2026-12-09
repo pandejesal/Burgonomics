@@ -782,6 +782,10 @@ export const settlementMarkPaidSchema = z.object({
   settledNetPaise: settlementPaise.optional(),
 });
 
+export const settlementPayoutSchema = z.object({
+  statementId: nonEmptyString.max(200),
+});
+
 // Franchise lead intake: customerId MUST equal the caller UID (rules bind it
 // too) — kills victim-id stamping at both layers (M14 follow-up).
 export const franchiseLeadSchema = z.object({

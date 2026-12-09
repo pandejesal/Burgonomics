@@ -97,6 +97,21 @@ export const config = {
     keySecret: process.env.RAZORPAY_KEY_SECRET || "",
     webhookSecret: process.env.RAZORPAY_WEBHOOK_SECRET || "",
   },
+  razorpayX: {
+    // Automated franchise payouts via RazorpayX. DISABLED by default: cannot
+    // move money until the owner explicitly enables it and sets all four
+    // RazorpayX credentials/source account entries.
+    enabled: process.env.RAZORPAYX_PAYOUTS_ENABLED === "true",
+    // Scheduled payout worker is SEPARATELY disabled by default because the
+    // owner has not yet decided the payout schedule.
+    schedulerEnabled: process.env.RAZORPAYX_PAYOUT_SCHEDULER_ENABLED === "true",
+    keyId: process.env.RAZORPAYX_KEY_ID || "",
+    keySecret: process.env.RAZORPAYX_KEY_SECRET || "",
+    webhookSecret: process.env.RAZORPAYX_WEBHOOK_SECRET || "",
+    accountNumber: process.env.RAZORPAYX_ACCOUNT_NUMBER || "",
+    // Single configurable schedule constant/env; inert while schedulerEnabled is false.
+    scheduleCron: (process.env.RAZORPAYX_PAYOUT_CRON || "").trim() || "0 9 2 * *",
+  },
   petpooja: {
     enabled: process.env.PETPOOJA_ENABLED !== "false",
     appKey: process.env.PETPOOJA_APP_KEY || "",
@@ -237,6 +252,8 @@ export const config = {
   },
 };
 
+export const PAYOUT_SCHEDULER_CRON = config.razorpayX.scheduleCron;
+
 /**
  * Fail-closed secret accessor for webhook/HMAC paths. Throws — never returns
  * a mock literal — when the secret is unset, so a misconfigured boot denies
@@ -316,6 +333,55 @@ const RETIRED_PORTER_SECRETS: Array<[envName: string, value: () => string]> = [
 ];
 
 /**
+ * RazorpayX Payouts credentials + source account number. Required whenever
+ * payouts are explicitly enabled (`RAZORPAYX_PAYOUTS_ENABLED=true`) or the
+ * payout scheduler is enabled (`RAZORPAYX_PAYOUT_SCHEDULER_ENABLED=true`).
+ */
+const RAZORPAYX_SECRETS: Array<[envName: string, value: () => string]> = [
+  ["RAZORPAYX_KEY_ID", () => config.razorpayX.keyId],
+  ["RAZORPAYX_KEY_SECRET", () => config.razorpayX.keySecret],
+  ["RAZORPAYX_WEBHOOK_SECRET", () => config.razorpayX.webhookSecret],
+  ["RAZORPAYX_ACCOUNT_NUMBER", () => config.razorpayX.accountNumber],
+];
+
+/**
+ * Fail-closed runtime guard for RazorpayX payout execution. Refuses to create
+ * contacts, fund accounts, or payouts unless payouts are explicitly enabled
+ * AND all required RazorpayX settings are configured.
+ */
+export function assertPayoutsConfigured(): void {
+  if (!config.razorpayX.enabled) {
+    throw new Error(
+      "PAYOUTS_DISABLED: RazorpayX payouts are disabled by default — set RAZORPAYX_PAYOUTS_ENABLED=true and configure RazorpayX credentials to enable."
+    );
+  }
+  const missing = RAZORPAYX_SECRETS.filter(([, read]) => !(read() || "").trim()).map(
+    ([name]) => name
+  );
+  if (missing.length > 0) {
+    throw new Error(
+      `FATAL: missing RazorpayX payout config (${missing.join(", ")}) — set them in functions/.env. Refusing to execute payouts half-configured.`
+    );
+  }
+  if (isDeclaredProduction()) {
+    assertLivePaymentsContext("razorpayX payouts");
+    const mockLike = RAZORPAYX_SECRETS.filter(([, read]) =>
+      read().toLowerCase().includes("mock")
+    ).map(([name]) => name);
+    if (mockLike.length > 0) {
+      throw new Error(
+        `FATAL: mock-like RazorpayX secrets in production (${mockLike.join(", ")}) — refusing payouts.`
+      );
+    }
+    if (isRazorpayTestKeyId(config.razorpayX.keyId)) {
+      throw new Error(
+        "FATAL: rzp_test_* RazorpayX key in production — set the rzp_live_* key in functions/.env."
+      );
+    }
+  }
+}
+
+/**
  * Throws listing every unset secret. Call at boot when the process must not
  * run half-configured (production); webhook handlers additionally deny
  * per-request via empty-secret checks, so an empty env can never accept a
@@ -347,6 +413,13 @@ export function assertWebhookSecrets(
   // (F2). Whitespace-only counts as missing — it is not a secret.
   for (const [name, enabled, read] of DISPATCH_WEBHOOK_SECRETS) {
     if (enabled() && !(read() || "").trim()) missing.push(name);
+  }
+
+  // Enabled RazorpayX payouts: fail closed when enabled without full config.
+  if (config.razorpayX.enabled || config.razorpayX.schedulerEnabled) {
+    for (const [name, read] of RAZORPAYX_SECRETS) {
+      if (!(read() || "").trim()) missing.push(name);
+    }
   }
 
   if (missing.length > 0) {
@@ -548,11 +621,18 @@ export function assertProductionKeys(): void {
         `fake riders and phantom KOTs are worse than refusing to boot.`
     );
   }
+  const payoutsActive = config.razorpayX.enabled || config.razorpayX.schedulerEnabled;
+  if (config.razorpayX.schedulerEnabled && !config.razorpayX.enabled) {
+    throw new Error(
+      "FATAL: RAZORPAYX_PAYOUT_SCHEDULER_ENABLED is true while RAZORPAYX_PAYOUTS_ENABLED is false — refusing to boot."
+    );
+  }
   const mockLike = [
     ...REQUIRED_SECRETS,
     // Retired Porter is excluded from REQUIRED_SECRETS, but a deliberately
     // re-enabled Porter must still be subject to the mock-key ban.
     ...(config.porter.enabled ? RETIRED_PORTER_SECRETS : []),
+    ...(payoutsActive ? RAZORPAYX_SECRETS : []),
     // A live dispatch provider's callback secret is a secret like any other:
     // a placeholder containing "mock" must not pass the production boot.
     ...DISPATCH_WEBHOOK_SECRETS.filter(([, enabled]) => enabled()).map(
@@ -573,6 +653,12 @@ export function assertProductionKeys(): void {
   if (isRazorpayTestKeyId(config.razorpay.keyId)) {
     throw new Error(
       "FATAL: rzp_test_* Razorpay key in production — set the rzp_live_* key " +
+        "in functions/.env (dotenv file, not functions:config)."
+    );
+  }
+  if (payoutsActive && isRazorpayTestKeyId(config.razorpayX.keyId)) {
+    throw new Error(
+      "FATAL: rzp_test_* RazorpayX key in production — set the rzp_live_* key " +
         "in functions/.env (dotenv file, not functions:config)."
     );
   }
