@@ -124,7 +124,9 @@ reader in `functions/src`).
 Then delete `scripts/backfill/dist/` and the receipt (it holds removed values).
 
 Auth: `GOOGLE_APPLICATION_CREDENTIALS=/path/to/serviceAccount.json` or
-`gcloud auth application-default login`.
+`gcloud auth application-default login`. After the target guard passes, the CLI
+initialises a named Admin app `branch-secrets-backfill-<projectId>` and reads
+Firestore through it — it never uses an ambient default app.
 
 Guards (in code, not just here), applied to every mode including `plan`:
 - staging: `BACKFIRE_PROJECT=burgonomics-7faa8` **and** `STAGING_BACKFILL_CONFIRM=yes`;

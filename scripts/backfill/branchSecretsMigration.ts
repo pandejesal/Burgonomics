@@ -32,7 +32,11 @@
  *    the per-order Route-transfer rail was removed (`src/` has no transfer
  *    writer), so the value is dead weight and a cross-tenant disclosure risk.
  *  - never touch a branch that carries none of these keys.
+ *
+ * After the target guard passes, the CLI initialises a named Admin app
+ * `branch-secrets-backfill-<projectId>`; the default app is never used.
  */
+import { getApps, initializeApp, type App } from "firebase-admin/app";
 import { FieldPath, FieldValue, getFirestore } from "firebase-admin/firestore";
 import * as fs from "fs";
 
@@ -42,6 +46,25 @@ export const DROPPED_FIELDS = ["razorpayAccountId"] as const;
 export const STAGING_PROJECT = "burgonomics-7faa8";
 export const PRODUCTION_PROJECT = "burgonomics-prod";
 export type BackfillTarget = "staging" | "production";
+
+/** Named app, never the default: an ambient default app must not silently
+ * redirect this backfill to another project. */
+export function backfillAppName(projectId: string): string {
+  return `branch-secrets-backfill-${projectId}`;
+}
+
+export function initialiseBackfillApp(target: BackfillTarget): App {
+  const projectId = target === "staging" ? STAGING_PROJECT : PRODUCTION_PROJECT;
+  const name = backfillAppName(projectId);
+  const existing = getApps().find((app) => app.name === name);
+  if (existing) {
+    if (existing.options?.projectId && existing.options.projectId !== projectId) {
+      throw new Error(`Refusing: named app ${name} targets a different project`);
+    }
+    return existing;
+  }
+  return initializeApp({ projectId }, name);
+}
 
 export interface BranchMigrationPlan {
   branchId: string;
@@ -295,19 +318,22 @@ export function assertMigrationTarget(env: NodeJS.ProcessEnv = process.env): Bac
   );
 }
 
-function mode(): "plan" | "apply" | "rollback" {
-  const raw = String(process.env.BACKFILL_MODE || "plan").toLowerCase();
+function mode(env: NodeJS.ProcessEnv): "plan" | "apply" | "rollback" {
+  const raw = String(env.BACKFILL_MODE || "plan").toLowerCase();
   if (raw === "plan" || raw === "apply" || raw === "rollback") return raw;
   throw new Error(`Refusing: unknown BACKFILL_MODE ${raw} (plan | apply | rollback)`);
 }
 
-async function cli(): Promise<void> {
-  assertMigrationTarget();
-  const selected = mode();
-  const db = getFirestore();
+export async function cli(env: NodeJS.ProcessEnv = process.env): Promise<void> {
+  // Validate the target BEFORE touching Firebase: a refused project must not
+  // create an app or a Firestore client, let alone read a collection.
+  const target = assertMigrationTarget(env);
+  const app = initialiseBackfillApp(target);
+  const db = getFirestore(app);
+  const selected = mode(env);
 
   if (selected === "rollback") {
-    const path = process.env.BACKFILL_ROLLBACK;
+    const path = env.BACKFILL_ROLLBACK;
     if (!path) throw new Error("Refusing: rollback needs BACKFILL_ROLLBACK=<receipt.json>");
     const receipt = JSON.parse(fs.readFileSync(path, "utf8"));
     console.log(JSON.stringify({ reverted: await rollbackBranchSecretsMigration(db, receipt) }));
@@ -329,7 +355,7 @@ async function cli(): Promise<void> {
     return;
   }
 
-  const receiptPath = process.env.BACKFILL_RECEIPT_PATH;
+  const receiptPath = env.BACKFILL_RECEIPT_PATH;
   if (!receiptPath) throw new Error("Refusing: apply needs BACKFILL_RECEIPT_PATH=<receipt.json>");
   const applied = await applyBranchSecretsMigration(db, planned.entries, receiptPath);
   console.log(

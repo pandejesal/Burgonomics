@@ -12,9 +12,10 @@ import { resolve } from "node:path";
  *  - APPLY moves the four POS identifiers (including `petpoojaRestId`) and
  *    DROPS the retired Route account id, writing a receipt with removed VALUES;
  *  - ROLLBACK restores exactly what the receipt recorded into branch_secrets;
- *  - the target guard keeps production behind its separate explicit opt-in.
+ *  - the target guard keeps production behind its separate explicit opt-in,
+ *    and the CLI initialises a named app only after that guard passes.
  */
-const { savedDocs, deleteSentinel, writes, mockDb } = vi.hoisted(() => {
+const { savedDocs, deleteSentinel, writes, mockDb, apps, initializeApp, firestoreFn } = vi.hoisted(() => {
   const savedDocs: Record<string, any> = {};
   const writes: Array<{ path: string; data: any }> = [];
   const deleteSentinel = "FIELD_DELETED";
@@ -67,20 +68,28 @@ const { savedDocs, deleteSentinel, writes, mockDb } = vi.hoisted(() => {
   };
 
   const mockDb: any = { collection };
-  return { savedDocs, deleteSentinel, writes, mockDb };
+  const firestoreFn: any = vi.fn(() => mockDb);
+  const apps: Array<{ name: string; options?: { projectId?: string } }> = [];
+  const initializeApp: any = vi.fn((options: { projectId: string }, name: string) => {
+    const app = { options, name };
+    apps.push(app);
+    return app;
+  });
+  return { savedDocs, deleteSentinel, writes, mockDb, apps, initializeApp, firestoreFn };
 });
 
 vi.mock("firebase-admin", () => {
   const FieldValue = { serverTimestamp: () => "TS", delete: () => deleteSentinel };
   const FieldPath = { documentId: () => "__name__" };
-  const firestoreFn: any = vi.fn(() => mockDb);
   firestoreFn.FieldValue = FieldValue;
   firestoreFn.FieldPath = FieldPath;
   return {
-    default: { firestore: firestoreFn, FieldValue, FieldPath },
+    default: { firestore: firestoreFn, FieldValue, FieldPath, apps, initializeApp },
     firestore: firestoreFn,
     FieldValue,
     FieldPath,
+    apps,
+    initializeApp,
   };
 });
 
@@ -109,6 +118,8 @@ vi.mock("../src/core/firebase", () => ({
 import {
   MIGRATED_FIELDS,
   assertMigrationTarget,
+  backfillAppName,
+  cli,
   planBranchMigration,
   planBranchSecretsMigration,
   applyBranchSecretsMigration,
@@ -380,6 +391,45 @@ describe("target guard", () => {
       })
     ).toThrow(/must be burgonomics-7faa8 or burgonomics-prod/);
     expect(() => assertMigrationTarget({})).toThrow(/must be burgonomics-7faa8 or burgonomics-prod/);
+  });
+});
+
+describe("CLI app initialization", () => {
+  it("initialises a named app for the validated project before using Firestore", async () => {
+    apps.length = 0;
+    initializeApp.mockClear();
+    firestoreFn.mockClear();
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      await cli({
+        BACKFIRE_PROJECT: "burgonomics-prod",
+        BACKFILL_PROD_CONFIRM: "yes",
+        BACKFILL_MODE: "plan",
+      });
+    } finally {
+      log.mockRestore();
+    }
+
+    expect(initializeApp).toHaveBeenCalledTimes(1);
+    expect(initializeApp).toHaveBeenCalledWith(
+      { projectId: "burgonomics-prod" },
+      backfillAppName("burgonomics-prod")
+    );
+    expect(firestoreFn).toHaveBeenCalledWith(
+      expect.objectContaining({ name: backfillAppName("burgonomics-prod") })
+    );
+  });
+
+  it("refuses an unvalidated project before initialising an app or Firestore", async () => {
+    apps.length = 0;
+    initializeApp.mockClear();
+    firestoreFn.mockClear();
+
+    await expect(
+      cli({ BACKFIRE_PROJECT: "burgonomics-prod", BACKFILL_MODE: "plan" })
+    ).rejects.toThrow(/BACKFILL_PROD_CONFIRM=yes/);
+    expect(initializeApp).not.toHaveBeenCalled();
+    expect(firestoreFn).not.toHaveBeenCalled();
   });
 });
 
