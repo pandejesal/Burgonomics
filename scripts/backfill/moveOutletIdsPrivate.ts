@@ -3,8 +3,7 @@
  * store documents into the private copies.
  *
  *   PLAN (default, READ ONLY — nothing is written):
- *     npx tsc -p scripts/backfill/tsconfig.json && \
- *       STAGING_BACKFILL_CONFIRM=yes BACKFIRE_PROJECT=<staging project> \
+ *     BACKFIRE_PROJECT=burgonomics-7faa8 STAGING_BACKFILL_CONFIRM=yes \
  *       node scripts/backfill/dist/moveOutletIdsPrivate.js
  *
  *   APPLY (private copies FIRST, then delete the public fields):
@@ -15,15 +14,25 @@
  *     ... node scripts/backfill/dist/moveOutletIdsPrivate.js \
  *       --rollback ./outlet-ids-rollback.json
  *
+ *   PRODUCTION (a separate opt-in, required in EVERY mode):
+ *     BACKFIRE_PROJECT=burgonomics-prod BACKFILL_PROD_CONFIRM=yes \
+ *       node scripts/backfill/dist/moveOutletIdsPrivate.js
+ *
  * The plan/apply output contains document ids and field NAMES only — never a
  * restId or a branchId value. The receipt file DOES contain the full before
  * document (it is the rollback source) and must be stored as a secret.
  *
- * Apply refuses to write without the same explicit staging confirmation the
- * other backfills use. It writes the receipt file with every full document
- * BEFORE the first private write, refreshes it after each document, and only
- * deletes a public field after both private copies have been committed.
+ * The target guard runs BEFORE any Firebase app or Firestore client exists;
+ * an unknown project is refused in plan, apply and rollback alike. Once it
+ * passes, the CLI uses the NAMED Admin app `outlet-ids-backfill-<project>` —
+ * never an ambient default app — and reads through `getFirestore(app)`.
+ *
+ * Apply refuses to write without a receipt path. It writes the receipt file
+ * with every full document BEFORE the first private write, refreshes it after
+ * each document, and only deletes a public field after both private copies
+ * have been committed.
  */
+import { getApps, initializeApp, type App } from "firebase-admin/app";
 import { FieldValue, FieldPath, getFirestore } from "firebase-admin/firestore";
 import * as fs from "fs";
 import * as path from "path";
@@ -32,6 +41,16 @@ export const MOVED_FIELDS = ["petpoojaRestId", "partnerBranchId"] as const;
 export const SOURCE_COLLECTIONS = ["stores", "admin_stores"] as const;
 export const PRIVATE_COLLECTION = "admin_stores_private";
 export const BRANCH_SECRETS_COLLECTION = "branch_secrets";
+
+export const STAGING_PROJECT = "burgonomics-7faa8";
+export const PRODUCTION_PROJECT = "burgonomics-prod";
+export type OutletIdsTarget = "staging" | "production";
+
+/** Named app, never the default: an ambient default app must not silently
+ * redirect this backfill to another project. */
+export function outletIdsAppName(projectId: string): string {
+  return `outlet-ids-backfill-${projectId}`;
+}
 
 export type SourceCollection = (typeof SOURCE_COLLECTIONS)[number];
 export type BackfillMode = "plan" | "apply" | "rollback";
@@ -240,7 +259,7 @@ interface CliArgs {
   rollbackPath?: string;
 }
 
-export function parseCliArgs(argv: string[]): CliArgs {
+export function parseCliArgs(argv: readonly string[]): CliArgs {
   const args = argv.slice(2);
   let mode: BackfillMode = "plan";
   let receiptPath: string | undefined;
@@ -267,12 +286,47 @@ export function parseCliArgs(argv: string[]): CliArgs {
   return { mode, receiptPath, rollbackPath };
 }
 
-function assertStaging(): void {
-  const confirm = process.env.STAGING_BACKFILL_CONFIRM === "yes";
-  const project = String(process.env.BACKFIRE_PROJECT || "");
-  if (!confirm || !project) {
-    throw new Error("Refusing: set STAGING_BACKFILL_CONFIRM=yes and BACKFIRE_PROJECT=<staging project>");
+/**
+ * Two independent opt-ins: staging keeps its original confirmation, production
+ * needs the extra `BACKFILL_PROD_CONFIRM=yes`. Any other project id is refused
+ * before a Firebase app or Firestore client is created, in EVERY mode.
+ */
+export function assertOutletIdsTarget(env: NodeJS.ProcessEnv = process.env): OutletIdsTarget {
+  const project = String(env.BACKFIRE_PROJECT || "");
+  if (project === STAGING_PROJECT) {
+    if (env.STAGING_BACKFILL_CONFIRM !== "yes") {
+      throw new Error(
+        `Refusing: set STAGING_BACKFILL_CONFIRM=yes and BACKFIRE_PROJECT=${STAGING_PROJECT}`
+      );
+    }
+    return "staging";
   }
+  if (project === PRODUCTION_PROJECT) {
+    if (env.BACKFILL_PROD_CONFIRM !== "yes") {
+      throw new Error(
+        `Refusing: production needs BACKFIRE_PROJECT=${PRODUCTION_PROJECT} and BACKFILL_PROD_CONFIRM=yes`
+      );
+    }
+    return "production";
+  }
+  throw new Error(
+    `Refusing: BACKFIRE_PROJECT must be ${STAGING_PROJECT} or ${PRODUCTION_PROJECT}`
+  );
+}
+
+/** Reuse only an explicitly matching named app; never fall back to the default
+ * app or to ambient credentials whose target cannot be proven. */
+export function initialiseOutletIdsApp(target: OutletIdsTarget): App {
+  const projectId = target === "staging" ? STAGING_PROJECT : PRODUCTION_PROJECT;
+  const name = outletIdsAppName(projectId);
+  const existing = getApps().find((app) => app.name === name);
+  if (existing) {
+    if (!existing.options?.projectId || existing.options.projectId !== projectId) {
+      throw new Error(`Refusing: named app ${name} does not match ${projectId}`);
+    }
+    return existing;
+  }
+  return initializeApp({ projectId }, name);
 }
 
 /** Printed output is counts + field NAMES only — no moved value, ever. */
@@ -280,12 +334,17 @@ function publicPlan(plan: OutletIdPlan): Record<string, unknown> {
   return { collection: plan.collection, storeId: plan.storeId, fields: plan.fields };
 }
 
-async function cli(): Promise<void> {
-  const { mode, receiptPath, rollbackPath } = parseCliArgs(process.argv);
-  const db = getFirestore();
+export async function cli(
+  argv: readonly string[] = process.argv,
+  env: NodeJS.ProcessEnv = process.env
+): Promise<void> {
+  const { mode, receiptPath, rollbackPath } = parseCliArgs(argv);
+  // Validate the target BEFORE touching Firebase: a refused project must not
+  // create an app or a Firestore client, let alone read a collection.
+  const target = assertOutletIdsTarget(env);
+  const db = getFirestore(initialiseOutletIdsApp(target));
 
   if (mode === "rollback") {
-    assertStaging();
     if (!rollbackPath) throw new Error("Refusing: --rollback needs <file>");
     const receipt = JSON.parse(fs.readFileSync(rollbackPath, "utf8"));
     console.log(JSON.stringify({ mode: "rollback", reverted: await rollbackMoveOutletIdsPrivate(db, receipt) }));
@@ -307,7 +366,6 @@ async function cli(): Promise<void> {
     return;
   }
 
-  assertStaging();
   const applied = await applyMoveOutletIdsPrivate(db, planned.entries, receiptPath || "");
   console.log(
     JSON.stringify({

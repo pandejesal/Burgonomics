@@ -77,19 +77,25 @@ values and must be stored as a secret file**.
 
 ```bash
 # Dry run (default; zero writes)
-npm --prefix functions run backfill:outlet-ids
+STAGING_BACKFILL_CONFIRM=yes BACKFIRE_PROJECT=burgonomics-7faa8 \
+  npm --prefix functions run backfill:outlet-ids
 
-# Reviewed apply (staging only; writes the receipt BEFORE the first delete)
-STAGING_BACKFILL_CONFIRM=yes BACKFIRE_PROJECT=<staging project> \
+# Reviewed apply (writes the receipt BEFORE the first delete)
+STAGING_BACKFILL_CONFIRM=yes BACKFIRE_PROJECT=burgonomics-7faa8 \
   npm --prefix functions run backfill:outlet-ids -- --apply --receipt ./outlet-ids-rollback.json
 
 # Rollback: restore the two fields from the full saved documents
-STAGING_BACKFILL_CONFIRM=yes BACKFIRE_PROJECT=<staging project> \
+STAGING_BACKFILL_CONFIRM=yes BACKFIRE_PROJECT=burgonomics-7faa8 \
   npm --prefix functions run backfill:outlet-ids -- --rollback ./outlet-ids-rollback.json
 ```
 
-`--apply` and `--rollback` refuse to run without the staging confirmation
-(consistent with the other backfills). Rollback restores only the two moved
-fields — other keys in the saved document are audit evidence, and replaying them
-would overwrite later legitimate status/pricing edits. Private copies are left
-in place; readers work in either state.
+Every mode (plan included) requires a reviewed target: staging needs
+`STAGING_BACKFILL_CONFIRM=yes`; production needs `BACKFIRE_PROJECT=burgonomics-prod`
+AND `BACKFILL_PROD_CONFIRM=yes`; any other project id is refused before a
+Firebase app or client is created. The CLI uses the named app
+`outlet-ids-backfill-<project>`, never the default app.
+
+Rollback restores only the two moved fields — other keys in the saved document
+are audit evidence, and replaying them would overwrite later legitimate
+status/pricing edits. Private copies are left in place; readers work in either
+state.

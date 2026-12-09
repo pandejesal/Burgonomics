@@ -58,22 +58,31 @@ const harness = vi.hoisted(() => {
         })),
     };
   }
-  return { docs, writes, db, setReceiptPath: (value: string) => { receiptPath = value; } };
+  const firestoreFn: any = vi.fn(() => db);
+  const apps: Array<{ name: string; options?: { projectId?: string } }> = [];
+  const initializeApp: any = vi.fn((options: { projectId: string }, name: string) => {
+    const app = { options, name };
+    apps.push(app);
+    return app;
+  });
+  return {
+    docs, writes, db, firestoreFn, apps, initializeApp,
+    setReceiptPath: (value: string) => { receiptPath = value; },
+  };
 });
 
 vi.mock("firebase-admin", () => {
   const FieldValue = { delete: () => DELETE, serverTimestamp: () => "MOCK_TS" };
-  const firestoreFn: any = vi.fn(() => harness.db);
+  const firestoreFn = harness.firestoreFn;
   firestoreFn.FieldValue = FieldValue;
   firestoreFn.FieldPath = { documentId: () => "DOC_ID" };
-  firestoreFn.getFirestore = () => harness.db;
   return {
     default: {
       firestore: firestoreFn, auth: vi.fn(() => ({})), messaging: vi.fn(() => ({})),
-      initializeApp: vi.fn(), apps: [{ name: "mock" }],
+      initializeApp: harness.initializeApp, apps: harness.apps,
     },
     firestore: firestoreFn, auth: vi.fn(() => ({})), messaging: vi.fn(() => ({})),
-    initializeApp: vi.fn(), apps: [{ name: "mock" }],
+    initializeApp: harness.initializeApp, apps: harness.apps,
   };
 });
 
@@ -89,7 +98,13 @@ vi.mock("firebase-admin/storage", async () => (await __adminModules()).storage);
 vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appCheck);
 
 import {
+  PRODUCTION_PROJECT,
+  STAGING_PROJECT,
   applyMoveOutletIdsPrivate,
+  assertOutletIdsTarget,
+  cli,
+  initialiseOutletIdsApp,
+  outletIdsAppName,
   parseCliArgs,
   planMoveOutletIdsPrivate,
   planOutletIdMove,
@@ -219,5 +234,151 @@ describe("cli", () => {
       mode: "rollback", receiptPath: undefined, rollbackPath: "r.json",
     });
     expect(() => parseCliArgs(["node", "script", "--rollback"])).toThrow(/--rollback needs/);
+  });
+});
+
+describe("target guard", () => {
+  it("keeps staging behaviour unchanged", () => {
+    expect(
+      assertOutletIdsTarget({
+        BACKFIRE_PROJECT: STAGING_PROJECT,
+        STAGING_BACKFILL_CONFIRM: "yes",
+      })
+    ).toBe("staging");
+  });
+
+  it("refuses staging without its original confirmation", () => {
+    expect(() => assertOutletIdsTarget({ BACKFIRE_PROJECT: STAGING_PROJECT })).toThrow(
+      /STAGING_BACKFILL_CONFIRM=yes/
+    );
+  });
+
+  it("refuses production without the extra confirm and accepts it with it", () => {
+    expect(() =>
+      assertOutletIdsTarget({
+        BACKFIRE_PROJECT: PRODUCTION_PROJECT,
+        STAGING_BACKFILL_CONFIRM: "yes",
+      })
+    ).toThrow(/BACKFILL_PROD_CONFIRM=yes/);
+    expect(
+      assertOutletIdsTarget({
+        BACKFIRE_PROJECT: PRODUCTION_PROJECT,
+        BACKFILL_PROD_CONFIRM: "yes",
+      })
+    ).toBe("production");
+  });
+
+  it("refuses any project other than the two reviewed targets", () => {
+    expect(() =>
+      assertOutletIdsTarget({
+        BACKFIRE_PROJECT: "another-project",
+        STAGING_BACKFILL_CONFIRM: "yes",
+        BACKFILL_PROD_CONFIRM: "yes",
+      })
+    ).toThrow(/must be burgonomics-7faa8 or burgonomics-prod/);
+    expect(() => assertOutletIdsTarget({})).toThrow(/must be burgonomics-7faa8 or burgonomics-prod/);
+  });
+});
+
+describe("CLI app initialization", () => {
+  function resetAppMocks(): void {
+    harness.apps.length = 0;
+    harness.initializeApp.mockClear();
+    harness.firestoreFn.mockClear();
+  }
+
+  async function silentPlan(env: NodeJS.ProcessEnv): Promise<any> {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      await cli(["node", "script"], env);
+      return log.mock.calls.length > 0 ? JSON.parse(String(log.mock.calls[0][0])) : undefined;
+    } finally {
+      log.mockRestore();
+    }
+  }
+
+  it("initialises exactly one named app for the validated project and reads through it", async () => {
+    resetAppMocks();
+    await silentPlan({ BACKFIRE_PROJECT: PRODUCTION_PROJECT, BACKFILL_PROD_CONFIRM: "yes" });
+
+    expect(harness.initializeApp).toHaveBeenCalledTimes(1);
+    expect(harness.initializeApp).toHaveBeenCalledWith(
+      { projectId: PRODUCTION_PROJECT },
+      outletIdsAppName(PRODUCTION_PROJECT)
+    );
+    expect(harness.firestoreFn).toHaveBeenCalledTimes(1);
+    expect(harness.firestoreFn).toHaveBeenCalledWith(
+      expect.objectContaining({ name: outletIdsAppName(PRODUCTION_PROJECT) })
+    );
+  });
+
+  it("reuses a matching named app instead of creating a second one", async () => {
+    resetAppMocks();
+    harness.apps.push({
+      name: outletIdsAppName(STAGING_PROJECT),
+      options: { projectId: STAGING_PROJECT },
+    });
+    await silentPlan({ BACKFIRE_PROJECT: STAGING_PROJECT, STAGING_BACKFILL_CONFIRM: "yes" });
+
+    expect(harness.initializeApp).not.toHaveBeenCalled();
+    expect(harness.firestoreFn).toHaveBeenCalledWith(
+      expect.objectContaining({ name: outletIdsAppName(STAGING_PROJECT) })
+    );
+  });
+
+  it("refuses a same-named app without a proven project id before using Firestore", async () => {
+    resetAppMocks();
+    harness.apps.push({ name: outletIdsAppName(STAGING_PROJECT), options: {} });
+
+    expect(() => initialiseOutletIdsApp("staging")).toThrow(
+      `Refusing: named app ${outletIdsAppName(STAGING_PROJECT)} does not match ${STAGING_PROJECT}`
+    );
+    await expect(
+      cli(["node", "script"], {
+        BACKFIRE_PROJECT: STAGING_PROJECT,
+        STAGING_BACKFILL_CONFIRM: "yes",
+      })
+    ).rejects.toThrow(/does not match/);
+    expect(harness.firestoreFn).not.toHaveBeenCalled();
+    expect(harness.initializeApp).not.toHaveBeenCalled();
+  });
+
+  it("refuses an unknown project before creating an app or Firestore client", async () => {
+    resetAppMocks();
+    await expect(
+      cli(["node", "script"], {
+        BACKFIRE_PROJECT: "another-project",
+        STAGING_BACKFILL_CONFIRM: "yes",
+        BACKFILL_PROD_CONFIRM: "yes",
+      })
+    ).rejects.toThrow(/must be burgonomics-7faa8 or burgonomics-prod/);
+    expect(harness.initializeApp).not.toHaveBeenCalled();
+    expect(harness.firestoreFn).not.toHaveBeenCalled();
+  });
+
+  it("refuses production without its extra confirm before touching Firebase", async () => {
+    resetAppMocks();
+    await expect(
+      cli(["node", "script"], {
+        BACKFIRE_PROJECT: PRODUCTION_PROJECT,
+        STAGING_BACKFILL_CONFIRM: "yes",
+      })
+    ).rejects.toThrow(/BACKFILL_PROD_CONFIRM=yes/);
+    expect(harness.initializeApp).not.toHaveBeenCalled();
+    expect(harness.firestoreFn).not.toHaveBeenCalled();
+  });
+
+  it("stays read-only in plan mode and prints no moved values", async () => {
+    resetAppMocks();
+    seed("s1", "stores", { petpoojaRestId: "SECRET_REST", partnerBranchId: "SECRET_BRANCH" });
+    const output = await silentPlan({
+      BACKFIRE_PROJECT: STAGING_PROJECT,
+      STAGING_BACKFILL_CONFIRM: "yes",
+    });
+
+    expect(output).toMatchObject({ mode: "plan", scanned: 1, planned: 1, writes: 0 });
+    expect(JSON.stringify(output)).not.toContain("SECRET_REST");
+    expect(JSON.stringify(output)).not.toContain("SECRET_BRANCH");
+    expect(harness.writes).toEqual([]);
   });
 });
