@@ -31,6 +31,11 @@ covers completed branch-UPI sales as well as cash.
    by the net-collected ratio and are zero on a full refund. Only refunds the
    gateway has processed count; a legacy order without the processed-refund map
    falls back to its cumulative `refundedTotalPaise`, clamped to the capture.
+   Delivered-COD cash hand-backs recorded at the outlet follow the same rule:
+   the cash commission base (and the recovered cash courier fee) is pro-rated
+   by the recorded `refundedTotalPaise`, so commission is never charged on
+   cash the branch handed back. Completed branch-UPI counter sales are
+   unchanged — their returns ride cancelled orders, which contribute nothing.
 6. **Cash and counter UPI** — counter money is what the branch already holds. The
    food money is reported in the statement but is not part of the online payable.
    Two counter amounts DO cross the statement: the customer-paid courier fee on a

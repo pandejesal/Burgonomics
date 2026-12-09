@@ -221,6 +221,47 @@ export const markCounterReturnSchema = z
     }
   );
 
+/**
+ * Delivered-COD cash hand-back. No gateway id is accepted: there is no gateway
+ * payment on a COD order to refund through. The branch records cash it handed
+ * back; the service re-proves the CASH tender + delivered state + outstanding
+ * amount against the order itself. `refundId` is OPTIONAL: when omitted the
+ * server derives a deterministic id from (orderId, outstanding-before state,
+ * amount); when supplied it names the one accumulating return row, exactly
+ * like the counter-UPI row id. `expectedOutstandingPaise` (and its shipped
+ * alias `outstandingBeforePaise`) is the state part of the replay identity —
+ * amount alone never dedupes a second legitimate partial return.
+ */
+export const recordCashReturnSchema = z
+  .object({
+    refundId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .regex(/^[A-Za-z0-9_-]+$/, "refundId may contain only letters, digits, hyphens and underscores")
+      .optional(),
+    orderId: z.string().trim().min(1).max(128),
+    returnedPaise: z.number().int().positive(),
+    /** Short bounded staff reason recorded on the refund row and audit metadata. */
+    reason: z.string().trim().min(1).max(64),
+    note: z.string().max(200).optional(),
+    /** State part of the idempotency key, echoed from the previous response. */
+    expectedOutstandingPaise: optionalOutstandingState,
+    /** Alias for expectedOutstandingPaise. */
+    outstandingBeforePaise: optionalOutstandingState,
+  })
+  .refine(
+    (body) =>
+      body.expectedOutstandingPaise === undefined ||
+      body.outstandingBeforePaise === undefined ||
+      body.expectedOutstandingPaise === body.outstandingBeforePaise,
+    {
+      message: "expectedOutstandingPaise and outstandingBeforePaise must agree when both are present",
+      path: ["outstandingBeforePaise"],
+    }
+  );
+
 // Loop 25/120: discrepancy resolution. Resolution label + optional note are
 // recorded server-side; unresolved rows are the ops review queue.
 export const resolveDiscrepancySchema = z.object({

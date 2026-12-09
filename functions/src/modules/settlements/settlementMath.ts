@@ -732,16 +732,31 @@ export function summarizeSettlementOrders(
           cashOrders += 1;
           continue;
         }
-        cashCollectedPaise += amount.paise ?? 0;
+        const collectedCashPaise = amount.paise ?? 0;
+        cashCollectedPaise += collectedCashPaise;
+        // Delivered-COD cash hand-backs (recordCodCashReturn) write the same
+        // cumulative `refundedTotalPaise` the online path reads through
+        // `refundedPaiseOf` above — a cash order carries no processed-refund
+        // map, so that reader's legacy fallback IS the cash-return total. The
+        // commission base and the recovered courier fee therefore scale by
+        // the SAME kept ratio as a partial online refund, instead of
+        // commissioning cash the branch already handed back. Gross collected
+        // stays gross (it reports the sale); only the base/fee shares shrink.
+        // Orders with no recorded return keep ratio 1 — byte-identical maths.
+        const cashRefundedPaise = Math.min(collectedCashPaise, refundedPaiseOf(order));
+        const cashKeptRatio =
+          collectedCashPaise > 0
+            ? Math.max(0, collectedCashPaise - cashRefundedPaise) / collectedCashPaise
+            : 1;
         // The brand paid the courier out of the central courier account; the
         // customer handed the delivery fee to the branch. Recover it here.
-        cashCourierFeeExactPaise += courierFeePaiseOf(order);
+        cashCourierFeeExactPaise += courierFeePaiseOf(order) * cashKeptRatio;
         // Owner decision 2026-12-06: completed cash sales carry the same 5% +
         // 18% GST commission as online orders, on the pre-GST food base. It is
         // a separate statement line, accumulated exactly and rounded once below.
         const netFoodPaise = netFoodPaiseOf(order);
         if (netFoodPaise !== null) {
-          cashCommissionBaseExactPaise += netFoodPaise / (1 + GST_RATE);
+          cashCommissionBaseExactPaise += (netFoodPaise * cashKeptRatio) / (1 + GST_RATE);
         }
         cashOrders += 1;
       } else {
@@ -764,8 +779,10 @@ export function summarizeSettlementOrders(
   const brandCommissionPaise = statementCommission.commissionPaise;
   const brandCommissionGstPaise = statementCommission.gstPaise;
   // The SAME helper on the counter base (cash + branch-UPI): one rounding point,
-  // same rate, separate line. Counter sales are not pro-rated by refunds — only
-  // completed sales are summed, and a cancelled order never reaches this point.
+  // same rate, separate line. Completed COD cash IS pro-rated by recorded cash
+  // hand-backs above (same kept-ratio maths as online refunds); branch-UPI
+  // counter sales are not — their returns ride cancelled orders, which never
+  // reach this point, so that tender's base is unchanged.
   const cashStatementCommission = brandCommissionForTotalNetFood(cashCommissionBaseExactPaise);
   const cashCommissionPaise = cashStatementCommission.commissionPaise;
   const cashCommissionGstPaise = cashStatementCommission.gstPaise;

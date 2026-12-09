@@ -68,6 +68,10 @@ import {
   markCounterUpiReturn,
   counterReturnStateFromHeader,
 } from "./modules/payments/counterReturn";
+import {
+  recordCodCashReturn,
+  cashReturnStateFromHeader,
+} from "./modules/payments/codCashReturn";
 import { resolveDiscrepancy } from "./modules/payments/discrepancies";
 // Franchise settlement (owner decision 2026-11-20): month-end statements.
 // DELIBERATELY LAZY — see `loadSettlements`/`loadSettlementRoutes`/
@@ -235,6 +239,7 @@ import {
   disposeRefundSchema,
   listRefundsSchema,
   markCounterReturnSchema,
+  recordCashReturnSchema,
   resolveDiscrepancySchema,
   pushOrderSchema,
   resolveKotAmbiguitySchema,
@@ -915,6 +920,9 @@ app.use(
 // partner console calls it through `partnerFunctionsApi`: today no shipped
 // client sends a header to that path, so enrolling it would 403 the first
 // integration that calls it. Enrol it in the same commit that adds that client.
+// `/refunds/recordCashReturn` (delivered-COD cash hand-back) stays OUT for the
+// identical reason: no shipped client calls it yet. Enrol it in the same
+// commit that adds that client through `partnerFunctionsApi`.
 app.use(
   [
     "/payments/createPaymentOrder",
@@ -1394,6 +1402,51 @@ app.post(
         scope: "refunds/markCounterReturn",
         message: "Failed to record counter return",
         code: "COUNTER_RETURN_FAILED",
+      });
+    }
+  }
+);
+
+// Delivered-COD cash hand-back: staff record cash already handed back at the
+// outlet on a delivered COD order. NEVER a gateway payout — a COD order has
+// no Razorpay payment, and the row carries no payment id by design. Role
+// stack matches /refunds/dispose + /refunds/markCounterReturn; the service
+// additionally enforces branch scope on the order, the delivered/cash gates
+// and the outstanding cap (404/409/422), and writes the shared receipt fields
+// settlement deducts. Optional `refundId` names the one accumulating row;
+// omitted, the id is derived from (orderId, outstanding state, amount) so a
+// state-keyed retry replays as a no-op. Deliberately NOT App Check-enrolled
+// (see the enrollment note above) until a client ships through
+// partnerFunctionsApi, which attaches the header on every call.
+app.post(
+  "/refunds/recordCashReturn",
+  requireAuth,
+  requireRole(["brand_owner", "developer", "support", "branch_owner", "branch_staff"]),
+  validateBody(recordCashReturnSchema),
+  async (req: AuthenticatedRequest, res) => {
+    try {
+      const expectedOutstandingPaise =
+        req.body.expectedOutstandingPaise ??
+        req.body.outstandingBeforePaise ??
+        cashReturnStateFromHeader(
+          req.body.orderId,
+          req.get("X-Idempotency-Key") || undefined
+        );
+      const result = await recordCodCashReturn({
+        ...req.body,
+        expectedOutstandingPaise,
+        processedBy: req.user?.uid,
+        caller: req.user,
+      });
+      res.status(200).json(result);
+    } catch (err: any) {
+      const status = [404, 409, 422].includes(err.statusCode)
+        ? err.statusCode
+        : staffErrorStatus(err, 500);
+      respondRouteError(res, err, status, {
+        scope: "refunds/recordCashReturn",
+        message: "Failed to record COD cash return",
+        code: "COD_CASH_RETURN_FAILED",
       });
     }
   }
