@@ -141,6 +141,7 @@ describe("loadBranchSecrets", () => {
     store.set("branches/b1", { name: "Surat" });
     expect(await loadBranchSecrets("b1")).toEqual({
       petpoojaStoreId: "",
+      petpoojaRestId: null,
       petpooja: null,
       restIDs: null,
       source: "none",
@@ -178,6 +179,7 @@ describe("mirror and strip", () => {
     expect([...BRANCH_SECRET_FIELDS]).toEqual([
       "petpooja",
       "petpoojaStoreId",
+      "petpoojaRestId",
       "restIDs",
       "razorpayAccountId",
     ]);
@@ -187,18 +189,47 @@ describe("mirror and strip", () => {
     const after = {
       name: "Surat",
       petpoojaStoreId: "pp_1",
+      petpoojaRestId: "rest_1",
       petpooja: { appKey: "k" },
       restIDs: ["pp_1"],
       razorpayAccountId: "acc_retired_1",
     };
     const result = await mirrorAndStripBranchSecrets("b1", null, after);
-    expect(result.mirrored.sort()).toEqual(["petpooja", "petpoojaStoreId", "restIDs"]);
+    expect(result.mirrored.sort()).toEqual([
+      "petpooja",
+      "petpoojaRestId",
+      "petpoojaStoreId",
+      "restIDs",
+    ]);
     const secret = store.get(`${BRANCH_SECRETS}/b1`);
     expect(secret.petpoojaStoreId).toBe("pp_1");
+    expect(secret.petpoojaRestId).toBe("rest_1");
     expect(secret.petpooja).toEqual({ appKey: "k" });
     // Retired with Route: it must not be carried over, and never re-planted.
     expect(secret.razorpayAccountId).toBeUndefined();
     expect(store.get("branches/b1").razorpayAccountId).toBeUndefined();
+  });
+
+  it("mirrors and strips a legacy branch petpoojaRestId, then reads it canonically", async () => {
+    store.set("branches/b_rest", {
+      name: "Surat",
+      petpoojaStoreId: "pp_1",
+      petpoojaRestId: "rest_legacy_1",
+    });
+    const result = await mirrorAndStripBranchSecrets(
+      "b_rest",
+      null,
+      store.get("branches/b_rest")
+    );
+
+    expect(result.mirrored).toContain("petpoojaRestId");
+    expect(result.stripped).toContain("petpoojaRestId");
+    expect(store.get(`${BRANCH_SECRETS}/b_rest`).petpoojaRestId).toBe("rest_legacy_1");
+    expect(store.get("branches/b_rest").petpoojaRestId).toBeUndefined();
+
+    const secrets = await loadBranchSecrets("b_rest");
+    expect(secrets.petpoojaRestId).toBe("rest_legacy_1");
+    expect(secrets.source).toBe("branch_secrets");
   });
 
   it("strips the secrets from the branch document and keeps the discovery fields", async () => {
@@ -227,8 +258,15 @@ describe("mirror and strip", () => {
 describe("extract / strip helpers", () => {
   it("extract takes only the moved keys", () => {
     expect(
-      extractBranchSecrets({ name: "x", petpoojaStoreId: "pp", restIDs: ["a"], petpooja: {}, razorpayAccountId: "acc_1" })
-    ).toEqual({ petpoojaStoreId: "pp", restIDs: ["a"], petpooja: {} });
+      extractBranchSecrets({
+        name: "x",
+        petpoojaStoreId: "pp",
+        petpoojaRestId: "rest_pp",
+        restIDs: ["a"],
+        petpooja: {},
+        razorpayAccountId: "acc_1",
+      })
+    ).toEqual({ petpoojaStoreId: "pp", petpoojaRestId: "rest_pp", restIDs: ["a"], petpooja: {} });
   });
 
   it("strip covers every secret key that is present, including the retired one", () => {
@@ -236,11 +274,13 @@ describe("extract / strip helpers", () => {
       name: "x",
       petpooja: {},
       petpoojaStoreId: "pp",
+      petpoojaRestId: "rest_pp",
       restIDs: [],
       razorpayAccountId: "acc_1",
     });
     expect(Object.keys(patch).sort()).toEqual([
       "petpooja",
+      "petpoojaRestId",
       "petpoojaStoreId",
       "razorpayAccountId",
       "restIDs",

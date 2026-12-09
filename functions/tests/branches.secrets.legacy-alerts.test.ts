@@ -109,7 +109,13 @@ import {
   findBranchIdByPetpoojaStoreId,
 } from "../src/modules/branches/branchSecrets";
 
-const EMPTY = { petpoojaStoreId: "", petpooja: null, restIDs: null, source: "none" };
+const EMPTY = {
+  petpoojaStoreId: "",
+  petpoojaRestId: null,
+  petpooja: null,
+  restIDs: null,
+  source: "none",
+};
 const SECRETS = ["APPKEY_NEVER_LOG", "APPSECRET_NEVER_LOG", "TOKEN_NEVER_LOG", "PP_LEGACY_01"];
 
 function legacyBranch(storeId: string): Record<string, unknown> {

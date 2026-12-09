@@ -16,6 +16,8 @@ import { db } from "../../core/firebase";
  * What counts as a secret (and is therefore NEVER valid on `branches`):
  *   - `petpooja`            the vendor credential map (appKey/appSecret/accessToken/restId)
  *   - `petpoojaStoreId`     the outlet binding a KOT/cancel is addressed to
+ *   - `petpoojaRestId`      the legacy Petpooja restaurant code on a branch
+ *                           (distinct from the load-bearing `stores/*` field)
  *   - `restIDs`             the legacy outlet id list
  *   - `razorpayAccountId`   RETIRED: the per-order Route-transfer rail was
  *                           removed (`src/` has no transfer writer), so this
@@ -34,6 +36,7 @@ export const BRANCH_SECRETS = "branch_secrets";
 export const BRANCH_SECRET_FIELDS = [
   "petpooja",
   "petpoojaStoreId",
+  "petpoojaRestId",
   "restIDs",
   "razorpayAccountId",
 ] as const;
@@ -42,10 +45,17 @@ export const BRANCH_SECRET_FIELDS = [
  * Keys MOVED into `branch_secrets` (the union with the dropped
  * `razorpayAccountId` above is what the mirror trigger strips).
  */
-export const BRANCH_SECRET_FIELDS_MOVED = ["petpooja", "petpoojaStoreId", "restIDs"] as const;
+export const BRANCH_SECRET_FIELDS_MOVED = [
+  "petpooja",
+  "petpoojaStoreId",
+  "petpoojaRestId",
+  "restIDs",
+] as const;
 
 export interface BranchSecrets {
   petpoojaStoreId: string;
+  /** The branch's rest code, when present; stores/products use their own. */
+  petpoojaRestId: string | null;
   /** The vendor credential map, exactly as stored (never logged). */
   petpooja: Record<string, unknown> | null;
   restIDs: unknown[] | null;
@@ -55,6 +65,7 @@ export interface BranchSecrets {
 
 const EMPTY: BranchSecrets = {
   petpoojaStoreId: "",
+  petpoojaRestId: null,
   petpooja: null,
   restIDs: null,
   source: "none",
@@ -112,6 +123,10 @@ function normalise(data: any): BranchSecrets {
     typeof data.petpoojaStoreId === "string" ? data.petpoojaStoreId.trim() : "";
   return {
     petpoojaStoreId: storeId,
+    petpoojaRestId:
+      typeof data.petpoojaRestId === "string" && data.petpoojaRestId
+        ? data.petpoojaRestId
+        : null,
     petpooja:
       data.petpooja && typeof data.petpooja === "object" ? (data.petpooja as any) : null,
     restIDs: Array.isArray(data.restIDs) ? (data.restIDs as unknown[]) : null,
@@ -234,8 +249,8 @@ export function branchSecretStripPatch(data: any): Record<string, unknown> {
  * MIRROR + STRIP, run on every `branches/{branchId}` write.
  *
  * A legacy client (an older Partner build, an ops script, a console paste)
- * can still write `petpoojaStoreId`/`petpooja` straight onto the branch. The
- * rules already refuse those keys, so this trigger is the SAFETY NET for
+ * can still write `petpoojaStoreId`/`petpoojaRestId`/`petpooja` straight onto
+ * the branch. The rules already refuse those keys, so this trigger is the SAFETY NET for
  * documents and callers that predate the rule: it copies the moved fields onto
  * `branch_secrets` and deletes them from the branch doc. It terminates after
  * one pass because the second write has no secret keys left.

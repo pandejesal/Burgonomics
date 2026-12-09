@@ -1,5 +1,6 @@
 /**
- * ONE-OFF, REVIEWED, STAGING-ONLY migration for SEC-11 (A3 finding 1).
+ * ONE-OFF, REVIEWED migration for SEC-11 (A3 finding 1), targeting staging or
+ * an explicitly confirmed production project.
  *
  * `branches/*` is readable by every operator role, so the POS/payment
  * identifiers it used to carry are being moved to `branch_secrets/{branchId}`
@@ -16,12 +17,17 @@
  *       BACKFILL_MODE=apply BACKFILL_RECEIPT_PATH=./branch-secrets-receipt.json \
  *       npx ts-node scripts/backfill/branchSecretsMigration.ts
  *
+ *   PRODUCTION (a separate opt-in, required for every mode):
+ *     BACKFIRE_PROJECT=burgonomics-prod BACKFILL_PROD_CONFIRM=yes \
+ *       BACKFILL_MODE=plan npx ts-node scripts/backfill/branchSecretsMigration.ts
+ *
  *   ROLLBACK (restores the moved values into their canonical home):
  *     ... BACKFILL_MODE=rollback BACKFILL_ROLLBACK=./branch-secrets-receipt.json
  *
  * The rules on every write:
- *  - copy `petpooja`, `petpoojaStoreId`, `restIDs` into `branch_secrets`;
- *  - DELETE those three keys from the branch document;
+ *  - copy `petpooja`, `petpoojaStoreId`, `petpoojaRestId`, `restIDs` into
+ *    `branch_secrets`;
+ *  - DELETE those four keys from the branch document;
  *  - DELETE `razorpayAccountId` from the branch document and do NOT copy it:
  *    the per-order Route-transfer rail was removed (`src/` has no transfer
  *    writer), so the value is dead weight and a cross-tenant disclosure risk.
@@ -30,8 +36,12 @@
 import { FieldPath, FieldValue, getFirestore } from "firebase-admin/firestore";
 import * as fs from "fs";
 
-export const MIGRATED_FIELDS = ["petpooja", "petpoojaStoreId", "restIDs"] as const;
+export const MIGRATED_FIELDS = ["petpooja", "petpoojaStoreId", "petpoojaRestId", "restIDs"] as const;
 export const DROPPED_FIELDS = ["razorpayAccountId"] as const;
+
+export const STAGING_PROJECT = "burgonomics-7faa8";
+export const PRODUCTION_PROJECT = "burgonomics-prod";
+export type BackfillTarget = "staging" | "production";
 
 export interface BranchMigrationPlan {
   branchId: string;
@@ -220,8 +230,8 @@ export async function applyBranchSecretsMigration(
  *
  * Why not the branch document: `onBranchWrittenSecretsMirror` (SEC-11 safety
  * net) fires on every `branches/{id}` write, copies `petpooja` /
- * `petpoojaStoreId` / `restIDs` back into `branch_secrets` and strips them from
- * the branch again. A rollback written to `branches` is therefore undone one
+ * `petpoojaStoreId` / `petpoojaRestId` / `restIDs` back into `branch_secrets` and
+ * strips them from the branch again. A rollback written to `branches` is therefore undone one
  * trigger hop later — the stale mirrored copy wins, which is worse than a no-op
  * because it looks successful. Restoring into the canonical doc is the same
  * state the APPLY produced, is safe against the trigger (a `branch_secrets`
@@ -257,14 +267,32 @@ export async function rollbackBranchSecretsMigration(
   return reverted;
 }
 
-function assertStaging(): void {
-  const confirm = process.env.STAGING_BACKFILL_CONFIRM === "yes";
-  const project = String(process.env.BACKFIRE_PROJECT || "");
-  if (!confirm || project !== "burgonomics-7faa8") {
-    throw new Error(
-      "Refusing: set STAGING_BACKFILL_CONFIRM=yes and BACKFIRE_PROJECT=burgonomics-7faa8 (staging only)"
-    );
+/**
+ * Two independent opt-ins: staging keeps its original confirmation; production
+ * needs the extra `BACKFILL_PROD_CONFIRM=yes`. Any other project id is refused
+ * before a Firestore client is created, in every mode (plan included).
+ */
+export function assertMigrationTarget(env: NodeJS.ProcessEnv = process.env): BackfillTarget {
+  const project = String(env.BACKFIRE_PROJECT || "");
+  if (project === STAGING_PROJECT) {
+    if (env.STAGING_BACKFILL_CONFIRM !== "yes") {
+      throw new Error(
+        `Refusing: set STAGING_BACKFILL_CONFIRM=yes and BACKFIRE_PROJECT=${STAGING_PROJECT}`
+      );
+    }
+    return "staging";
   }
+  if (project === PRODUCTION_PROJECT) {
+    if (env.BACKFILL_PROD_CONFIRM !== "yes") {
+      throw new Error(
+        `Refusing: production needs BACKFIRE_PROJECT=${PRODUCTION_PROJECT} and BACKFILL_PROD_CONFIRM=yes`
+      );
+    }
+    return "production";
+  }
+  throw new Error(
+    `Refusing: BACKFIRE_PROJECT must be ${STAGING_PROJECT} or ${PRODUCTION_PROJECT}`
+  );
 }
 
 function mode(): "plan" | "apply" | "rollback" {
@@ -274,7 +302,7 @@ function mode(): "plan" | "apply" | "rollback" {
 }
 
 async function cli(): Promise<void> {
-  assertStaging();
+  assertMigrationTarget();
   const selected = mode();
   const db = getFirestore();
 

@@ -3,14 +3,16 @@ import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 /**
- * SEC-11 migration (A3 finding 1): the one-off, staging-only move of the
- * branch POS/payment identifiers into the brand-only `branch_secrets`.
+ * SEC-11 migration (A3 finding 1): the one-off move of the branch POS/payment
+ * identifiers into the brand-only `branch_secrets` (staging, or explicitly
+ * confirmed production).
  *
- * These tests pin the three things a reviewer must be able to trust:
- *  - PLAN never writes (it must be safe to run against staging first);
- *  - APPLY moves the three POS fields and DROPS the retired Route account id,
- *    writing a receipt that carries the removed VALUES;
- *  - ROLLBACK restores exactly what the receipt recorded.
+ * These tests pin the four things a reviewer must be able to trust:
+ *  - PLAN never writes (it must be safe to run against staging or prod first);
+ *  - APPLY moves the four POS identifiers (including `petpoojaRestId`) and
+ *    DROPS the retired Route account id, writing a receipt with removed VALUES;
+ *  - ROLLBACK restores exactly what the receipt recorded into branch_secrets;
+ *  - the target guard keeps production behind its separate explicit opt-in.
  */
 const { savedDocs, deleteSentinel, writes, mockDb } = vi.hoisted(() => {
   const savedDocs: Record<string, any> = {};
@@ -105,6 +107,8 @@ vi.mock("../src/core/firebase", () => ({
 }));
 
 import {
+  MIGRATED_FIELDS,
+  assertMigrationTarget,
   planBranchMigration,
   planBranchSecretsMigration,
   applyBranchSecretsMigration,
@@ -122,6 +126,7 @@ function seedBranching(): void {
     name: "Surat Adajan",
     city: "Surat",
     petpoojaStoreId: "PP_SURAT_01",
+    petpoojaRestId: "rest_surat_01",
     petpooja: { appKey: "k", appSecret: "s", accessToken: "t" },
     restIDs: ["PP_SURAT_01"],
     razorpayAccountId: "acc_retired_1",
@@ -133,23 +138,37 @@ function seedBranching(): void {
 describe("planBranchMigration (pure)", () => {
   beforeEach(seedBranching);
 
-  it("moves the three POS fields and drops the retired Route account id", () => {
+  it("moves the four POS fields and drops the retired Route account id", () => {
+    expect(MIGRATED_FIELDS).toContain("petpoojaRestId");
     const plan = planBranchMigration("b_linked", savedDocs["branches/b_linked"]);
     expect(plan.action).toBe("move");
     expect(plan.secret).toEqual({
       branchId: "b_linked",
       petpoojaStoreId: "PP_SURAT_01",
+      petpoojaRestId: "rest_surat_01",
       petpooja: { appKey: "k", appSecret: "s", accessToken: "t" },
       restIDs: ["PP_SURAT_01"],
     });
     expect(plan.secret.razorpayAccountId).toBeUndefined();
     expect(plan.removedFields.sort()).toEqual([
       "petpooja",
+      "petpoojaRestId",
       "petpoojaStoreId",
       "razorpayAccountId",
       "restIDs",
     ]);
     expect(plan.droppedFields).toEqual(["razorpayAccountId"]);
+  });
+
+  it("plans a branch that carries only petpoojaRestId as a move", () => {
+    const plan = planBranchMigration("b_rest_only", {
+      name: "Rest-id only",
+      petpoojaRestId: "rest_only_01",
+    });
+    expect(plan.action).toBe("move");
+    expect(plan.secret).toEqual({ branchId: "b_rest_only", petpoojaRestId: "rest_only_01" });
+    expect(plan.removedFields).toEqual(["petpoojaRestId"]);
+    expect(plan.droppedFields).toEqual([]);
   });
 
   it("skips a branch that carries none of the keys", () => {
@@ -188,10 +207,12 @@ describe("APPLY mode", () => {
 
     const secret = savedDocs["branch_secrets/b_linked"];
     expect(secret.petpoojaStoreId).toBe("PP_SURAT_01");
+    expect(secret.petpoojaRestId).toBe("rest_surat_01");
     expect(secret.razorpayAccountId).toBeUndefined();
 
     const branch = savedDocs["branches/b_linked"];
     expect(branch.petpoojaStoreId).toBeUndefined();
+    expect(branch.petpoojaRestId).toBeUndefined();
     expect(branch.petpooja).toBeUndefined();
     expect(branch.restIDs).toBeUndefined();
     expect(branch.razorpayAccountId).toBeUndefined();
@@ -200,6 +221,7 @@ describe("APPLY mode", () => {
 
     const receipt = applied.receipt.find((r) => r.branchId === "b_linked")!;
     expect(receipt.removed.petpoojaStoreId).toBe("PP_SURAT_01");
+    expect(receipt.removed.petpoojaRestId).toBe("rest_surat_01");
     expect(receipt.removed.razorpayAccountId).toBe("acc_retired_1");
   });
 
@@ -244,13 +266,21 @@ describe("ROLLBACK mode", () => {
     // receipt recorded them.
     const secret = savedDocs["branch_secrets/b_linked"];
     expect(secret.petpoojaStoreId).toBe("PP_SURAT_01");
+    expect(secret.petpoojaRestId).toBe("rest_surat_01");
     expect(secret.restIDs).toEqual(["PP_SURAT_01"]);
     expect(secret.petpooja).toEqual({ appKey: "k", appSecret: "s", accessToken: "t" });
+    expect(secret.razorpayAccountId).toBeUndefined();
 
     // ...and the world-readable branch document stays stripped. This is the
     // whole point of SEC-11: no identifier may reappear under `isStaff()`.
     const branch = savedDocs["branches/b_linked"];
-    for (const key of ["petpooja", "petpoojaStoreId", "restIDs", "razorpayAccountId"]) {
+    for (const key of [
+      "petpooja",
+      "petpoojaStoreId",
+      "petpoojaRestId",
+      "restIDs",
+      "razorpayAccountId",
+    ]) {
       expect(branch[key]).toBeUndefined();
     }
     expect(branch.name).toBe("Surat Adajan");
@@ -307,6 +337,49 @@ describe("ROLLBACK mode", () => {
     await fireBranchWriteTrigger("b_linked");
     expect(savedDocs["branch_secrets/b_linked"].petpoojaStoreId).toBe("PP_SURAT_01");
     expect(savedDocs["branches/b_linked"].petpoojaStoreId).toBeUndefined();
+  });
+});
+
+describe("target guard", () => {
+  it("keeps staging behaviour unchanged", () => {
+    expect(
+      assertMigrationTarget({
+        BACKFIRE_PROJECT: "burgonomics-7faa8",
+        STAGING_BACKFILL_CONFIRM: "yes",
+      })
+    ).toBe("staging");
+  });
+
+  it("still refuses staging without its original confirmation", () => {
+    expect(() => assertMigrationTarget({ BACKFIRE_PROJECT: "burgonomics-7faa8" })).toThrow(
+      /STAGING_BACKFILL_CONFIRM=yes/
+    );
+  });
+
+  it("refuses production without the extra confirm and accepts it with it", () => {
+    expect(() =>
+      assertMigrationTarget({
+        BACKFIRE_PROJECT: "burgonomics-prod",
+        STAGING_BACKFILL_CONFIRM: "yes",
+      })
+    ).toThrow(/BACKFILL_PROD_CONFIRM=yes/);
+    expect(
+      assertMigrationTarget({
+        BACKFIRE_PROJECT: "burgonomics-prod",
+        BACKFILL_PROD_CONFIRM: "yes",
+      })
+    ).toBe("production");
+  });
+
+  it("refuses any project other than the two reviewed targets", () => {
+    expect(() =>
+      assertMigrationTarget({
+        BACKFIRE_PROJECT: "another-project",
+        STAGING_BACKFILL_CONFIRM: "yes",
+        BACKFILL_PROD_CONFIRM: "yes",
+      })
+    ).toThrow(/must be burgonomics-7faa8 or burgonomics-prod/);
+    expect(() => assertMigrationTarget({})).toThrow(/must be burgonomics-7faa8 or burgonomics-prod/);
   });
 });
 
