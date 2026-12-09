@@ -325,6 +325,27 @@ function makeMockRes() {
   return res;
 }
 
+/** Injects a racing write at the start of each Firestore transaction in `fn`. */
+async function withTxHook<T>(hook: () => void, fn: () => Promise<T>): Promise<T> {
+  const original = mockDb.runTransaction;
+  mockDb.runTransaction = async (callback: any) =>
+    original(async (tx: any) => {
+      hook();
+      return await callback(tx);
+    });
+  try {
+    return await fn();
+  } finally {
+    mockDb.runTransaction = original;
+  }
+}
+
+function payoutDocIds(): string[] {
+  return Object.keys(savedDocs).filter((path) =>
+    path.startsWith(`${SETTLEMENT_PAYMENTS}/payout_`)
+  );
+}
+
 describe("RazorpayX franchise payouts", () => {
   const savedConfig = { ...config.razorpayX };
 
@@ -980,5 +1001,249 @@ describe("RazorpayX franchise payouts", () => {
     expect(indexSrc).toContain('"/settlements/payoutStatus"');
     expect(indexSrc).toContain('"/payouts/webhook"');
     expect(indexSrc).toContain("export const monthlyBranchPayouts = onSchedule(");
+  });
+
+  it("re-checks refunds and corrections inside the claim transaction before writing any payout", async () => {
+    enablePayoutsConfig();
+    const stmtId = seedStatement();
+    seedBankSecrets({ fundAccountId: "fa_1", razorpayxContactId: "cont_1" });
+    const { transport, calls } = createFakeTransport();
+
+    let refundInjected = false;
+    await withTxHook(
+      () => {
+        if (refundInjected) return;
+        refundInjected = true;
+        savedDocs["refunds/refund_race"] = {
+          id: "refund_race",
+          branchId: BRANCH,
+          monthKey: MONTH,
+          status: "PENDING",
+          createdAt: NOV.startMs + 1000,
+        };
+      },
+      async () => {
+        await expect(
+          initiateSettlementPayout({ statementId: stmtId, caller: OWNER, transport })
+        ).rejects.toMatchObject({ code: "PAYOUT_REFUND_NON_TERMINAL", statusCode: 409 });
+      }
+    );
+    expect(refundInjected).toBe(true);
+    expect(payoutDocIds()).toEqual([]);
+    expect(calls.filter((c) => c.path === "/v1/payouts").length).toBe(0);
+
+    delete savedDocs["refunds/refund_race"];
+    let correctionInjected = false;
+    await withTxHook(
+      () => {
+        if (correctionInjected) return;
+        correctionInjected = true;
+        savedDocs["settlement_corrections/correction_race"] = {
+          branchId: BRANCH,
+          monthKey: MONTH,
+          status: "pending",
+          regenerationPending: true,
+        };
+      },
+      async () => {
+        await expect(
+          initiateSettlementPayout({ statementId: stmtId, caller: OWNER, transport })
+        ).rejects.toMatchObject({ code: "PAYOUT_CORRECTION_PENDING", statusCode: 409 });
+      }
+    );
+    expect(correctionInjected).toBe(true);
+    expect(payoutDocIds()).toEqual([]);
+    expect(calls.filter((c) => c.path === "/v1/payouts").length).toBe(0);
+  });
+
+  it("parks a diverged gateway amount in the probe instead of settling it", async () => {
+    enablePayoutsConfig();
+    const stmtId = seedStatement({ netPayablePaise: 60000, outstandingPaise: 60000 });
+    seedBankSecrets({ fundAccountId: "fa_1", razorpayxContactId: "cont_1" });
+    const recordId = "payout_probe_mismatch";
+    savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_${MONTH}`] = {
+      branchId: BRANCH,
+      monthKey: MONTH,
+      settledNetPaise: 0,
+      activePayoutId: recordId,
+      activePayoutStatus: "processing",
+      payoutIds: [recordId],
+    };
+    savedDocs[`${SETTLEMENT_PAYMENTS}/${recordId}`] = {
+      recordType: "payout",
+      id: recordId,
+      branchId: BRANCH,
+      branchName: "Burgonomics - Surat",
+      monthKey: MONTH,
+      statementId: stmtId,
+      statementVersion: 1,
+      amountPaise: 60000,
+      currency: "INR",
+      mode: "IMPS",
+      idempotencyKey: "pyx_probe_mismatch",
+      attemptNumber: 1,
+      status: "processing",
+      razorpayPayoutId: "pout_mismatch",
+      beneficiary: { fundAccountId: "fa_1" },
+      claimedAtMs: 1733100000000,
+      updatedAtMs: 1733100000000,
+    };
+
+    const { transport, calls } = createFakeTransport(async (req) => {
+      if (req.method === "GET" && req.path === "/v1/payouts/pout_mismatch") {
+        return {
+          statusCode: 200,
+          bodyText: JSON.stringify({
+            id: "pout_mismatch",
+            entity: "payout",
+            status: "processed",
+            amount: 60100,
+            utr: "UTR_MISMATCH",
+          }),
+        };
+      }
+      return { statusCode: 404, bodyText: "{}" };
+    });
+
+    const outcome = await probeSettlementPayout({
+      payoutRecordId: recordId,
+      transport,
+      now: 1733100005000,
+    });
+
+    expect(outcome.resolved).toBe(false);
+    expect(outcome.probeSource).toBe("by_id");
+    expect(outcome.payout.status).toBe("processing");
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${recordId}`].status).toBe("processing");
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_${MONTH}`].settledNetPaise).toBe(0);
+    expect(savedDocs[`${SETTLEMENT_STATEMENTS}/${stmtId}`].paidStatus).toBe("unpaid");
+    expect(outcome.payout.probeCount).toBe(1);
+
+    const parked = Object.entries(savedDocs)
+      .filter(([path]) => path.startsWith("unmatched_payments/"))
+      .map(([, data]) => data);
+    expect(parked).toHaveLength(1);
+    expect(parked[0]).toMatchObject({
+      eventId: null,
+      event: "probe:by_id",
+      payoutRecordId: recordId,
+      razorpayPayoutId: "pout_mismatch",
+      gatewayAmountPaise: 60100,
+      expectedAmountPaise: 60000,
+      status: "needs_review",
+      reason: "payout_amount_mismatch",
+    });
+    expect(calls.every((c) => c.method === "GET")).toBe(true);
+  });
+
+  it("aborts the claim when bank details change after the fund account is ensured", async () => {
+    enablePayoutsConfig();
+    const stmtId = seedStatement();
+    seedBankSecrets({ fundAccountId: "fa_1", razorpayxContactId: "cont_1" });
+    const { transport, calls } = createFakeTransport();
+
+    let bankChanged = false;
+    await withTxHook(
+      () => {
+        if (bankChanged) return;
+        bankChanged = true;
+        savedDocs[`branch_secrets/${BRANCH}`].accountNumber = "999888777666";
+      },
+      async () => {
+        await expect(
+          initiateSettlementPayout({ statementId: stmtId, caller: OWNER, transport })
+        ).rejects.toMatchObject({ code: "PAYOUT_BANK_CHANGED_RETRY", statusCode: 409 });
+      }
+    );
+
+    expect(bankChanged).toBe(true);
+    expect(payoutDocIds()).toEqual([]);
+    expect(calls.filter((c) => c.path === "/v1/payouts").length).toBe(0);
+    expect(savedDocs[`branch_secrets/${BRANCH}`].fundAccountId).toBe("fa_1");
+  });
+
+  it("refuses to POST when bank details change after the claim commits", async () => {
+    enablePayoutsConfig();
+    const stmtId = seedStatement();
+    seedBankSecrets({ fundAccountId: "fa_1", razorpayxContactId: "cont_1" });
+    const { transport, calls } = createFakeTransport();
+
+    let error: any = null;
+    let mutationSucceeded = false;
+    try {
+      await initiateSettlementPayout({
+        statementId: stmtId,
+        caller: OWNER,
+        transport,
+        onAfterClaim: (record) => {
+          // Claim is committed with fa_1; the bank changes before any POST.
+          savedDocs[`branch_secrets/${BRANCH}`].accountNumber = "999888777666";
+          mutationSucceeded = true;
+          expect(record.beneficiary.fundAccountId).toBe("fa_1");
+        },
+      });
+    } catch (err) {
+      error = err;
+    }
+
+    expect(mutationSucceeded).toBe(true);
+    expect(error).toMatchObject({ code: "PAYOUT_BANK_CHANGED_RETRY", statusCode: 409 });
+    expect(calls.filter((c) => c.path === "/v1/payouts").length).toBe(0);
+
+    const payoutIds = payoutDocIds();
+    expect(payoutIds).toHaveLength(1);
+    expect(savedDocs[payoutIds[0]]).toMatchObject({
+      status: "failed",
+      razorpayPayoutId: null,
+      gatewayStatus: "rejected",
+      beneficiary: { fundAccountId: "fa_1" },
+    });
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_${MONTH}`].activePayoutId).toBeNull();
+  });
+
+  it("honours a signed terminal event even when the entity status is non-terminal", async () => {
+    enablePayoutsConfig();
+    const stmtId = seedStatement({ netPayablePaise: 70000, outstandingPaise: 70000 });
+    seedBankSecrets({ fundAccountId: "fa_1", razorpayxContactId: "cont_1" });
+    const { transport } = createFakeTransport();
+    const initiated = await initiateSettlementPayout({
+      statementId: stmtId,
+      caller: OWNER,
+      transport,
+    });
+
+    const body = JSON.stringify({
+      id: "evt_failed_stale_entity",
+      event: "payout.failed",
+      payload: {
+        payout: {
+          entity: {
+            id: initiated.payout.razorpayPayoutId,
+            amount: 70000,
+            status: "queued",
+            reference_id: initiated.payout.id,
+          },
+        },
+      },
+    });
+    const signature = createHmac("sha256", config.razorpayX.webhookSecret)
+      .update(body)
+      .digest("hex");
+    const res = makeMockRes();
+    await handleRazorpayXPayoutWebhook(
+      {
+        headers: {
+          "x-razorpay-signature": signature,
+          "x-razorpay-event-id": "evt_failed_stale_entity",
+        },
+        rawBody: Buffer.from(body),
+        body: JSON.parse(body),
+      } as any,
+      res
+    );
+
+    expect(res.statusCode).toBe(200);
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${initiated.payout.id}`].status).toBe("failed");
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_${MONTH}`].activePayoutId).toBeNull();
   });
 });

@@ -4,6 +4,7 @@ import { assertPayoutsConfigured, config } from "../../config/env";
 import { captureErrorSnapshot } from "../../core/errors";
 import { db as defaultDb } from "../../core/firebase";
 import type { StaffCaller } from "../../core/middleware";
+import { BRANCH_SECRETS } from "../branches/branchSecrets";
 import {
   previousSettlementMonthKey,
   settlementEffectiveAtMsOf,
@@ -22,6 +23,7 @@ import {
   SettlementError,
 } from "../settlements/settlementService";
 import {
+  computeBankFingerprint,
   ensureBranchFundAccount,
   FundAccountError,
   maskAccountNumber,
@@ -64,6 +66,15 @@ const TERMINAL_REFUND_STATUSES = new Set([
   "REJECTED",
   "WITHDRAWN",
   "CANCELLED",
+]);
+
+/** Gateway statuses that `applyGatewayPayoutEntity` treats as settled/failed. */
+const TERMINAL_GATEWAY_STATUSES = new Set([
+  "processed",
+  "reversed",
+  "failed",
+  "rejected",
+  "cancelled",
 ]);
 
 /** RazorpayX IMPS ceiling is Rs. 5,00,000 (50,000,000 paise); larger payouts use NEFT. */
@@ -278,6 +289,29 @@ async function recordManualRecoveryRequired(params: {
 }
 
 /**
+ * Reads the current bank fingerprint from `branch_secrets`, using the exact
+ * normalisation applied by `ensureBranchFundAccount` (IFSC uppercased, account
+ * whitespace stripped). Returns null when the secrets are missing/unreadable.
+ */
+async function readBankFingerprint(
+  firestore: any,
+  branchId: string,
+  tx?: any
+): Promise<string | null> {
+  const ref = firestore.collection(BRANCH_SECRETS).doc(branchId);
+  const snap = tx ? await tx.get(ref) : await ref.get();
+  if (!snap?.exists) return null;
+  const secrets = (snap.data?.() || null) as Record<string, any> | null;
+  if (!secrets) return null;
+  return computeBankFingerprint(
+    typeof secrets.ifsc === "string" ? secrets.ifsc : "",
+    typeof secrets.accountNumber === "string"
+      ? secrets.accountNumber.replace(/\s+/g, "").trim()
+      : ""
+  );
+}
+
+/**
  * Checks that NO non-terminal refund request exists for `(branchId, monthKey)`
  * and no pending settlement correction exists. Fails closed if a non-terminal
  * refund's month cannot be proven to belong to a different month.
@@ -286,16 +320,19 @@ export async function assertNoNonTerminalRefundsForBranchMonth(params: {
   branchId: string;
   monthKey: string;
   db?: any;
+  /** When supplied, every read is made through the open Firestore transaction. */
+  tx?: any;
 }): Promise<void> {
   const { branchId, monthKey } = params;
   const firestore = params.db ?? defaultDb;
   const month = settlementMonthBounds(monthKey);
+  const read = (ref: any): Promise<any> =>
+    params.tx ? params.tx.get(ref) : ref.get();
 
   // 1. Check `refunds` rows for this branch.
-  const refundsSnap = await firestore
-    .collection(REFUNDS_COLLECTION)
-    .where("branchId", "==", branchId)
-    .get();
+  const refundsSnap = await read(
+    firestore.collection(REFUNDS_COLLECTION).where("branchId", "==", branchId)
+  );
   const refundDocs: any[] = Array.isArray(refundsSnap?.docs) ? refundsSnap.docs : [];
   for (const doc of refundDocs) {
     const data = (typeof doc.data === "function" ? doc.data() : {}) || {};
@@ -320,7 +357,7 @@ export async function assertNoNonTerminalRefundsForBranchMonth(params: {
     let resolvedMs = NaN;
     const orderId = typeof data.orderId === "string" ? data.orderId.trim() : "";
     if (orderId) {
-      const orderSnap = await firestore.collection("orders").doc(orderId).get();
+      const orderSnap = await read(firestore.collection("orders").doc(orderId));
       if (orderSnap?.exists) {
         const orderData = typeof orderSnap.data === "function" ? orderSnap.data() : {};
         resolvedMs = settlementEffectiveAtMsOf(orderData);
@@ -348,12 +385,13 @@ export async function assertNoNonTerminalRefundsForBranchMonth(params: {
 
   // 2. Check in-month orders for an in-flight refund claim/pending state
   // (covers direct POST /payments/refund calls that did not originate from a `refunds` doc).
-  const ordersSnap = await firestore
-    .collection("orders")
-    .where("branchId", "==", branchId)
-    .where("settlementEffectiveAtMs", ">=", month.startMs)
-    .where("settlementEffectiveAtMs", "<", month.endMs)
-    .get();
+  const ordersSnap = await read(
+    firestore
+      .collection("orders")
+      .where("branchId", "==", branchId)
+      .where("settlementEffectiveAtMs", ">=", month.startMs)
+      .where("settlementEffectiveAtMs", "<", month.endMs)
+  );
   const orderDocs: any[] = Array.isArray(ordersSnap?.docs) ? ordersSnap.docs : [];
   for (const doc of orderDocs) {
     const order = (typeof doc.data === "function" ? doc.data() : {}) || {};
@@ -390,10 +428,9 @@ export async function assertNoNonTerminalRefundsForBranchMonth(params: {
   // 3. Check pending settlement corrections for this branch/month (both
   // deterministic `${branchId}_${monthKey}` docs and job-keyed docs created
   // by `settlementCaptureRecovery.ts`).
-  const corrSnap = await firestore
-    .collection(SETTLEMENT_CORRECTIONS)
-    .doc(`${branchId}_${monthKey}`)
-    .get();
+  const corrSnap = await read(
+    firestore.collection(SETTLEMENT_CORRECTIONS).doc(`${branchId}_${monthKey}`)
+  );
   if (corrSnap?.exists) {
     const corrData = (typeof corrSnap.data === "function" ? corrSnap.data() : {}) || {};
     const corrStatus = String(corrData.status || "").toLowerCase();
@@ -408,10 +445,9 @@ export async function assertNoNonTerminalRefundsForBranchMonth(params: {
       );
     }
   }
-  const corrQuerySnap = await firestore
-    .collection(SETTLEMENT_CORRECTIONS)
-    .where("branchId", "==", branchId)
-    .get();
+  const corrQuerySnap = await read(
+    firestore.collection(SETTLEMENT_CORRECTIONS).where("branchId", "==", branchId)
+  );
   const corrDocs: any[] = Array.isArray(corrQuerySnap?.docs) ? corrQuerySnap.docs : [];
   for (const doc of corrDocs) {
     const corrData = (typeof doc.data === "function" ? doc.data() : {}) || {};
@@ -662,6 +698,28 @@ export async function initiateSettlementPayout(
       );
     }
 
+    // Re-check the pre-flight guards against the transaction snapshot. The
+    // refund/correction and bank rows can change after the fast-path reads and
+    // after ensureBranchFundAccount() POSTed the fund account; paying a stale
+    // snapshot would settle a refunded month or an obsolete beneficiary.
+    // Every read below MUST precede every tx.set/tx.update in this transaction.
+    await assertNoNonTerminalRefundsForBranchMonth({
+      branchId: current.branchId,
+      monthKey: current.monthKey,
+      db: firestore,
+      tx,
+    });
+
+    const txBankFingerprint = await readBankFingerprint(firestore, current.branchId, tx);
+    if (txBankFingerprint !== ensured.bankFingerprint) {
+      throw new PayoutError(
+        "PAYOUT_BANK_CHANGED_RETRY",
+        `Bank details for ${current.branchId} changed while the payout was being claimed; retry to use the current fund account`,
+        409,
+        { branchId: current.branchId }
+      );
+    }
+
     const ledgerNet = Number(txLedgerData?.settledNetPaise) || 0;
     // Pay outstandingPaise (netPayablePaise - settledNetPaise), NEVER netPayablePaise.
     const residual = current.netPayablePaise - ledgerNet;
@@ -769,6 +827,31 @@ export async function initiateSettlementPayout(
   const claimedRecord = claimOutcome.record;
   if (input.onAfterClaim) {
     await input.onAfterClaim(claimedRecord);
+  }
+
+  // The claim snapshots the beneficiary, but a bank edit between the claim
+  // commit and the POST would still pay the stale fundAccountId. Re-read the
+  // same fingerprint here and fail as definitely-not-created on divergence.
+  const currentBankFingerprint = await readBankFingerprint(
+    firestore,
+    claimedRecord.branchId
+  );
+  if (currentBankFingerprint !== ensured.bankFingerprint) {
+    await failPayoutRecord({
+      payoutRecordId: claimedRecord.id,
+      razorpayPayoutId: null,
+      gatewayStatus: "rejected",
+      failureReason:
+        "PAYOUT_BANK_CHANGED_RETRY: bank details changed after claim; no payout was created",
+      db: firestore,
+      now: Date.now(),
+    });
+    throw new PayoutError(
+      "PAYOUT_BANK_CHANGED_RETRY",
+      `Bank details for ${claimedRecord.branchId} changed after the payout was claimed; retry to use the current fund account`,
+      409,
+      { payoutId: claimedRecord.id, branchId: claimedRecord.branchId }
+    );
   }
 
   // Execute RazorpayX POST /v1/payouts with idempotency header AFTER claim commits.
@@ -1321,17 +1404,61 @@ export async function reversePayoutRecord(params: {
   return reversed.record;
 }
 
+/**
+ * Parks a gateway/record amount divergence for human review. Shared by the
+ * webhook and the reconciliation probe so both write the identical park row.
+ * Never settles or mutates the payout record.
+ */
+export async function parkPayoutAmountMismatch(params: {
+  firestore: any;
+  parkDocId: string;
+  context: string;
+  eventId: string | null;
+  payoutRecord: Pick<PayoutRecord, "id" | "branchId" | "amountPaise">;
+  razorpayPayoutId: string;
+  gatewayAmountPaise: number;
+}): Promise<void> {
+  const { firestore, parkDocId, context, eventId, payoutRecord } = params;
+  await captureErrorSnapshot({
+    source: "payments",
+    severity: "high",
+    message: `RazorpayX ${context} amount mismatch for ${payoutRecord.id}: gateway=${params.gatewayAmountPaise}pa vs record=${payoutRecord.amountPaise}pa — parked`,
+    branchId: payoutRecord.branchId,
+  }).catch(() => undefined);
+  await firestore.collection("unmatched_payments").doc(parkDocId).set(
+    {
+      eventId,
+      event: context,
+      payoutRecordId: payoutRecord.id,
+      razorpayPayoutId: params.razorpayPayoutId,
+      gatewayAmountPaise: params.gatewayAmountPaise,
+      expectedAmountPaise: payoutRecord.amountPaise,
+      receivedAt: FieldValue.serverTimestamp(),
+      status: "needs_review",
+      reason: "payout_amount_mismatch",
+    },
+    { merge: true }
+  );
+}
+
 export async function applyGatewayPayoutEntity(params: {
   payoutRecordId: string;
   entity: RazorpayXPayoutEntity;
   source: string;
   db?: any;
   now?: number;
+  /** Signed terminal webhook event status; outranks a non-terminal entity snapshot. */
+  eventStatus?: string;
 }): Promise<PayoutRecord> {
   const { payoutRecordId, entity, source } = params;
   const firestore = params.db ?? defaultDb;
   const now = params.now ?? Date.now();
-  const status = String(entity?.status || "").trim().toLowerCase();
+  const entityStatus = String(entity?.status || "").trim().toLowerCase();
+  const eventStatus = String(params.eventStatus || "").trim().toLowerCase();
+  const status =
+    !TERMINAL_GATEWAY_STATUSES.has(entityStatus) && TERMINAL_GATEWAY_STATUSES.has(eventStatus)
+      ? eventStatus
+      : entityStatus;
 
   if (status === "processed") {
     return await settlePayoutRecord({
@@ -1400,6 +1527,7 @@ export async function probeSettlementPayout(params: {
   if (!NON_TERMINAL_PAYOUT_STATUSES.has(record.status)) {
     return { payout: record, resolved: true, probeSource: "already_terminal" };
   }
+  const nextProbeCount = (Number(record.probeCount) || 0) + 1;
 
   const client = createRazorpayXPayoutClient({ transport: params.transport });
 
@@ -1418,7 +1546,39 @@ export async function probeSettlementPayout(params: {
   }
 
   if (!entity) {
-    const nextProbeCount = (Number(record.probeCount) || 0) + 1;
+    await payoutRef.set(
+      {
+        lastProbedAtMs: now,
+        probeCount: nextProbeCount,
+        updatedAtMs: now,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+    return {
+      payout: { ...record, lastProbedAtMs: now, probeCount: nextProbeCount },
+      resolved: false,
+      probeSource,
+    };
+  }
+
+  // Same fail-closed amount check as the webhook: a diverged gateway amount
+  // must never be booked under the record's amount.
+  if (typeof entity.amount === "number" && entity.amount !== record.amountPaise) {
+    const parkDocId = `ump_payout_mismatch_${crypto
+      .createHash("sha256")
+      .update(`${record.id}:${entity.id}`)
+      .digest("hex")
+      .slice(0, 24)}`;
+    await parkPayoutAmountMismatch({
+      firestore,
+      parkDocId,
+      context: `probe:${probeSource}`,
+      eventId: null,
+      payoutRecord: record,
+      razorpayPayoutId: entity.id,
+      gatewayAmountPaise: entity.amount,
+    });
     await payoutRef.set(
       {
         lastProbedAtMs: now,
@@ -1445,7 +1605,7 @@ export async function probeSettlementPayout(params: {
   await payoutRef.set(
     {
       lastProbedAtMs: now,
-      probeCount: (Number(record.probeCount) || 0) + 1,
+      probeCount: nextProbeCount,
     },
     { merge: true }
   );
@@ -1454,7 +1614,7 @@ export async function probeSettlementPayout(params: {
     payout: {
       ...updated,
       lastProbedAtMs: now,
-      probeCount: (Number(record.probeCount) || 0) + 1,
+      probeCount: nextProbeCount,
     },
     resolved: !NON_TERMINAL_PAYOUT_STATUSES.has(updated.status),
     probeSource,

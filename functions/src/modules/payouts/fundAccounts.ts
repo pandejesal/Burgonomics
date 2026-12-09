@@ -33,6 +33,8 @@ export interface EnsureFundAccountResult {
   created: boolean;
   recreatedReason?: "missing" | "bank_changed" | "bank_updated_after_sync";
   beneficiary: BeneficiarySnapshot;
+  /** Bank details snapshotted for this ensure call; re-checked inside the payout claim. */
+  bankFingerprint: string;
 }
 
 export class FundAccountError extends Error {
@@ -184,6 +186,7 @@ export async function ensureBranchFundAccount(params: {
       contactId: existingContactId || null,
       fundAccountId: existingFundAccountId,
       created: false,
+      bankFingerprint: currentFingerprint,
       beneficiary: {
         beneficiaryName,
         ifsc,
@@ -271,6 +274,7 @@ export async function ensureBranchFundAccount(params: {
     fundAccountId: fundAccount.id,
     created: true,
     recreatedReason,
+    bankFingerprint: currentFingerprint,
     beneficiary: {
       beneficiaryName,
       ifsc,

@@ -7,6 +7,7 @@ import { isSafeDocId, verifyRazorpayWebhookSignature } from "../../core/security
 import { SETTLEMENT_PAYMENTS } from "../settlements/settlementService";
 import {
   applyGatewayPayoutEntity,
+  parkPayoutAmountMismatch,
   type PayoutRecord,
 } from "./payoutService";
 import type { RazorpayXPayoutEntity } from "./payoutClient";
@@ -234,26 +235,15 @@ export async function handleRazorpayXPayoutWebhook(
 
     // Amount verification (fail closed: never settle a mismatched amount).
     if (typeof entity.amount === "number" && entity.amount !== record.amountPaise) {
-      await captureErrorSnapshot({
-        source: "payments",
-        severity: "high",
-        message: `RazorpayX ${event} amount mismatch for ${record.id}: gateway=${entity.amount}pa vs record=${record.amountPaise}pa — parked`,
-        branchId: record.branchId,
-      }).catch(() => undefined);
-      await firestore.collection("unmatched_payments").doc(`ump_payout_${eventId}`).set(
-        {
-          eventId,
-          event,
-          payoutRecordId: record.id,
-          razorpayPayoutId: entity.id,
-          gatewayAmountPaise: entity.amount,
-          expectedAmountPaise: record.amountPaise,
-          receivedAt: FieldValue.serverTimestamp(),
-          status: "needs_review",
-          reason: "payout_amount_mismatch",
-        },
-        { merge: true }
-      );
+      await parkPayoutAmountMismatch({
+        firestore,
+        parkDocId: `ump_payout_${eventId}`,
+        context: event,
+        eventId,
+        payoutRecord: record,
+        razorpayPayoutId: entity.id,
+        gatewayAmountPaise: entity.amount,
+      });
       await auditDocRef.set(
         { eventId, event, completedAt: FieldValue.serverTimestamp() },
         { merge: true }
@@ -269,15 +259,16 @@ export async function handleRazorpayXPayoutWebhook(
           ? "reversed"
           : "failed";
 
+    // A signed terminal event outranks a stale non-terminal entity snapshot;
+    // otherwise `payout.failed` with entity.status=queued would re-lock the
+    // record as `processing` until a probe happened to free it.
     const updated = await applyGatewayPayoutEntity({
       payoutRecordId: record.id,
-      entity: {
-        ...entity,
-        status: entity.status || statusFromEvent,
-      },
+      entity,
       source: `webhook:${event}`,
       db: firestore,
       now: Date.now(),
+      eventStatus: statusFromEvent,
     });
 
     await auditDocRef.set(
