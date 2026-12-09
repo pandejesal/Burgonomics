@@ -26,6 +26,7 @@ import {
   assertOutletOpenForOnlineOrders,
 } from "../payments/outletStatus";
 import { staffCloseOverrideInForce } from "../stores/storeStatus";
+import { resolveStoreOutletIds } from "../stores/privateOutletIds";
 import {
   dedupeDocIds,
   getAllInTx,
@@ -328,8 +329,8 @@ export async function createCashOrder(
         if (!storeData) {
           throw new CashOrderError(409, "STORE_NOT_LINKED", "This outlet isn't taking orders yet.");
         }
-        const linked = storeData.partnerBranchId;
-        if (typeof linked !== "string" || !linked) {
+        const { branchId: linked } = await resolveStoreOutletIds(input.storeId, storeData, tx);
+        if (!linked) {
           throw new CashOrderError(409, "STORE_NOT_LINKED", "This outlet isn't taking orders yet.");
         }
         if (branchId && branchId !== linked) {
@@ -340,7 +341,8 @@ export async function createCashOrder(
         assertStorefrontOpenAndMatching(
           { ...storeData, id: input.storeId },
           input.storeId,
-          input.branchId ?? null
+          input.branchId ?? null,
+          linked
         );
       } else if (input.branchId) {
         // Branch-only API fallback: resolve the same canonical storefront and

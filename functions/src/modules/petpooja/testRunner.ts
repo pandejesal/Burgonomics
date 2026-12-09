@@ -5,6 +5,10 @@ import { assertBranchAccess } from "../../core/middleware";
 import { allocatePetpoojaTax, sumPetpoojaItemTax } from "./taxAmounts";
 import { petpoojaFinancials, petpoojaGstLiability, restaurantLiableItemTax } from "./financials";
 import { loadBranchSecrets, findBranchIdByPetpoojaStoreId } from "../branches/branchSecrets";
+import {
+  findStoreIdsByPrivateOutletId,
+  resolveStoreOutletIds,
+} from "../stores/privateOutletIds";
 
 /**
  * Branch-scope the QA relay. The request's `branchId` is the outlet's
@@ -912,17 +916,39 @@ export async function resolveRelayOutletMapping(
 
   try {
     if (db && typeof db.collection === "function") {
-      // 1. stores mapping (petpoojaRestId -> partnerBranchId); the matched
-      //    doc's own petpoojaRestId is the canonical outlet code.
+      // 1. stores mapping (petpoojaRestId -> partnerBranchId). The private
+      //    copy is searched first; the public query stays as the migration
+      //    fallback and is only reached when no private hit resolves.
+      for (const storeId of await findStoreIdsByPrivateOutletId("restId", trimmed)) {
+        let storeData: unknown;
+        for (const collection of ["stores", "admin_stores"] as const) {
+          const snap = await db.collection(collection).doc(storeId).get();
+          if (snap?.exists) {
+            storeData = snap.data();
+            break;
+          }
+        }
+        const ids = await resolveStoreOutletIds(storeId, storeData);
+        if (ids.branchId) {
+          return {
+            partnerBranchId: ids.branchId,
+            petpoojaStoreId: ids.restId ?? trimmed,
+          };
+        }
+      }
+
       const storeCol = db.collection("stores") as any;
       if (typeof storeCol.where === "function") {
         const storeSnap = await storeCol.where("petpoojaRestId", "==", trimmed).limit(1).get();
         const storeDoc = storeSnap.docs?.[0];
-        const partnerBranchId = storeDoc?.data()?.partnerBranchId;
-        if (partnerBranchId) {
+        const ids = await resolveStoreOutletIds(
+          storeDoc?.id ? String(storeDoc.id) : "",
+          storeDoc?.data?.()
+        );
+        if (ids.branchId) {
           return {
-            partnerBranchId: String(partnerBranchId),
-            petpoojaStoreId: String(storeDoc?.data()?.petpoojaRestId ?? trimmed),
+            partnerBranchId: ids.branchId,
+            petpoojaStoreId: ids.restId ?? trimmed,
           };
         }
       }

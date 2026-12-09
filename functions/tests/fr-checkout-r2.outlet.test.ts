@@ -116,7 +116,7 @@ describe("A4 — verified canonical link required", () => {
   });
 
   it("a missing link on a resolved storefront is refused in the pure transaction gate", () => {
-    expect(() => assertStorefrontOpenAndMatching({ isOpen: true }, "s_unlinked", "b1")).toThrow();
+    expect(() => assertStorefrontOpenAndMatching({ isOpen: true }, "s_unlinked", "b1", null)).toThrow();
   });
 
   it("accepts the admin_stores fallback when it is open and linked", async () => {

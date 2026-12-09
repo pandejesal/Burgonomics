@@ -6,6 +6,7 @@ import { extractPetpoojaWebhookRestId } from "../modules/petpooja/webhookAudit";
 import { extractMenuRestId } from "../modules/petpooja/menuSyncWebhook";
 import type { Transaction } from "firebase-admin/firestore";
 import type { DecodedIdToken } from "firebase-admin/auth";
+import { resolveStoreOutletIds } from "../modules/stores/privateOutletIds";
 
 /**
  * F06 — the SERVER-OWNED staff suspension flag.
@@ -565,8 +566,15 @@ export async function resolveOrderBranchId(
     try {
       const storeRef = db.collection("stores").doc(storeId);
       const snap = transaction ? await transaction.get(storeRef) : await storeRef.get();
-      const linked = snap.exists ? (snap.data() as any)?.partnerBranchId : undefined;
-      if (typeof linked === "string" && linked) return linked;
+      // The authoritative mapping is read private-first inside the caller's
+      // transaction; the public field is a migration-only fallback. Nothing in
+      // the client-copyable order snapshot is ever trusted as the link.
+      const { branchId: linked } = await resolveStoreOutletIds(
+        storeId,
+        snap?.exists ? snap.data() : undefined,
+        transaction
+      );
+      if (linked) return linked;
     } catch {
       // Unresolvable means deny (null falls through below).
     }

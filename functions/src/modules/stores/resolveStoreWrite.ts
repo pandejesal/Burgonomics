@@ -1,5 +1,6 @@
 import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
+import { mirrorStoreOutletIds, resolveStoreOutletIds } from "./privateOutletIds";
 
 /**
  * Server-owned writer for a closed outlet (rules-c11-hardening follow-up).
@@ -299,7 +300,8 @@ export async function resolveStoreWrite(
     // Ownership and closure come from the PRE-WRITE snapshot, never from the
     // submitted edit. Canonical order is partnerBranchId first, then branchId
     // — the same resolution the Partner preflight uses.
-    const branchId = canonicalBranchId(existing);
+    const { branchId: resolvedBranchId } = await resolveStoreOutletIds(storeId, existing, tx);
+    const branchId = resolvedBranchId ?? canonicalBranchId(existing);
     if (!branchId) {
       throw new ResolveStoreWriteError(
         403,
@@ -383,6 +385,9 @@ export async function resolveStoreWrite(
     }
 
     // Full replacement, not a merge: no stale private field may survive.
+    // The private copies are staged in the SAME transaction, so a committed
+    // public edit can never leave them pointing at an older outlet binding.
+    await mirrorStoreOutletIds(storeId, finalDoc, { branchId, reader: tx, writer: tx });
     tx.set(storeRef, finalDoc);
     result = { success: true, storeId, branchId, closurePreserved: closureInForce };
   });

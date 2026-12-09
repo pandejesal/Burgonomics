@@ -1,0 +1,251 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+/**
+ * Private-first outlet ids: the single server read path and the mirror writer.
+ * NO emulator: a local Firestore double records every read/write.
+ */
+
+const harness = vi.hoisted(() => {
+  const docs: Record<string, any> = {};
+  const reads: string[] = [];
+  const writes: Array<{ path: string; data: any; options: any }> = [];
+  const queryReads: string[] = [];
+  const failPrivate = { value: false };
+  const failMirrorOnce = { value: false };
+
+  const docRef = (path: string) => ({
+    path,
+    id: path.slice(path.indexOf("/") + 1),
+    get: async () => {
+      reads.push(path);
+      if (failPrivate.value && path.startsWith("admin_stores_private/")) {
+        throw new Error("private unavailable");
+      }
+      return {
+        exists: Object.prototype.hasOwnProperty.call(docs, path),
+        data: () => (docs[path] ? { ...docs[path] } : undefined),
+      };
+    },
+    set: async (data: any, options: any) => {
+      reads.push(`SET:${path}`);
+      if (path.startsWith("admin_stores_private/") && failMirrorOnce.value) {
+        failMirrorOnce.value = false;
+        throw new Error("mirror unavailable");
+      }
+      writes.push({ path, data, options });
+      docs[path] = { ...(docs[path] || {}), ...data };
+    },
+  });
+
+  const mockDb: any = {
+    collection: (collection: string) => ({
+      doc: (id: string) => docRef(`${collection}/${id}`),
+      where: (field: string, _op: string, value: string) => ({
+        limit: (_n: number) => ({
+          get: async () => {
+            queryReads.push(`${collection}.${field}=${value}`);
+            const matches = Object.keys(docs)
+              .filter((key) => key.startsWith(`${collection}/`))
+              .filter((key) => docs[key]?.[field] === value)
+              .map((key) => ({ id: key.slice(collection.length + 1) }));
+            return { docs: matches };
+          },
+        }),
+      }),
+    }),
+  };
+
+  const writer = {
+    set: vi.fn(async (ref: any, data: any, options: any) => {
+      writes.push({ path: ref.path, data, options });
+    }),
+  };
+
+  return { docs, reads, writes, queryReads, failPrivate, failMirrorOnce, mockDb, writer };
+});
+
+vi.mock("firebase-admin", () => {
+  const FieldValue = { serverTimestamp: () => "MOCK_TIMESTAMP" };
+  const firestoreFn: any = vi.fn(() => harness.mockDb);
+  firestoreFn.FieldValue = FieldValue;
+  return {
+    default: {
+      firestore: firestoreFn, auth: vi.fn(() => ({})), messaging: vi.fn(() => ({})),
+      initializeApp: vi.fn(), apps: [{ name: "mock" }],
+    },
+    firestore: firestoreFn, auth: vi.fn(() => ({})), messaging: vi.fn(() => ({})),
+    initializeApp: vi.fn(), apps: [{ name: "mock" }],
+  };
+});
+
+async function __adminModules() {
+  const { moduleMocks } = await import("./helpers/firebaseAdminMock");
+  return moduleMocks(await import("firebase-admin"));
+}
+vi.mock("firebase-admin/app", async () => (await __adminModules()).app);
+vi.mock("firebase-admin/firestore", async () => (await __adminModules()).firestore);
+vi.mock("firebase-admin/auth", async () => (await __adminModules()).auth);
+vi.mock("firebase-admin/messaging", async () => (await __adminModules()).messaging);
+vi.mock("firebase-admin/storage", async () => (await __adminModules()).storage);
+vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appCheck);
+
+import {
+  findStoreIdsByPrivateOutletId,
+  mirrorStoreOutletIds,
+  readOutletIdFields,
+  resolveStoreOutletIds,
+} from "../src/modules/stores/privateOutletIds";
+import { mirrorFromEvent } from "../src/modules/stores/outletIdMirror";
+
+beforeEach(() => {
+  for (const key of Object.keys(harness.docs)) delete harness.docs[key];
+  harness.reads.length = 0;
+  harness.writes.length = 0;
+  harness.queryReads.length = 0;
+  harness.failPrivate.value = false;
+  harness.failMirrorOnce.value = false;
+  harness.writer.set.mockClear();
+});
+
+describe("resolveStoreOutletIds", () => {
+  it("prefers BOTH private values when the copies agree", async () => {
+    harness.docs["admin_stores_private/store_1"] = {
+      partnerBranchId: "private_branch", petpoojaRestId: "PRIVATE_REST",
+    };
+    const result = await resolveStoreOutletIds("store_1", {
+      partnerBranchId: "private_branch", petpoojaRestId: "PRIVATE_REST",
+    });
+    expect(result).toMatchObject({
+      branchId: "private_branch", restId: "PRIVATE_REST",
+      branchSource: "private", restSource: "private", privateFound: true,
+    });
+    expect(harness.reads).toEqual(["admin_stores_private/store_1"]);
+  });
+
+  it("falls back field-by-field to the still-public document", async () => {
+    harness.docs["admin_stores_private/store_2"] = { partnerBranchId: "private_branch" };
+    const result = await resolveStoreOutletIds("store_2", { petpoojaRestId: "PUBLIC_REST" });
+    expect(result).toMatchObject({
+      branchId: "private_branch", restId: "PUBLIC_REST",
+      branchSource: "private", restSource: "public",
+    });
+  });
+
+  it("reports none for an unlinked store and ignores non-string values", async () => {
+    const result = await resolveStoreOutletIds("store_3", {
+      partnerBranchId: 42, petpoojaRestId: { nested: "x" },
+    });
+    expect(result.branchId).toBeUndefined();
+    expect(result.restId).toBeUndefined();
+    expect(result.branchSource).toBe("none");
+    expect(readOutletIdFields({ partnerBranchId: "  ", petpoojaRestId: " ok " })).toEqual({
+      branchId: undefined, restId: "ok",
+    });
+  });
+
+  it("degrades to the public field when the private read fails", async () => {
+    harness.failPrivate.value = true;
+    const result = await resolveStoreOutletIds("store_4", { partnerBranchId: "public_branch" });
+    expect(result.branchId).toBe("public_branch");
+    expect(result.branchSource).toBe("public");
+  });
+});
+
+describe("private reverse lookup", () => {
+  it("queries the private collection by field name and returns ids only", async () => {
+    harness.docs["admin_stores_private/store_5"] = { petpoojaRestId: "rest_5" };
+    expect(await findStoreIdsByPrivateOutletId("restId", "rest_5")).toEqual(["store_5"]);
+    expect(harness.queryReads).toEqual(["admin_stores_private.petpoojaRestId=rest_5"]);
+  });
+});
+
+describe("mirrorStoreOutletIds", () => {
+  it("merges both private copies and records the written paths", async () => {
+    const paths = await mirrorStoreOutletIds(
+      "store_6",
+      { partnerBranchId: "branch_6", petpoojaRestId: "rest_6" },
+      { writer: harness.writer }
+    );
+    expect(paths).toEqual(["admin_stores_private/store_6", "branch_secrets/branch_6"]);
+    expect(harness.writer.set).toHaveBeenCalledTimes(2);
+    expect(harness.writer.set.mock.calls[0][2]).toEqual({ merge: true });
+    expect(harness.writer.set.mock.calls[0][1]).toEqual({
+      partnerBranchId: "branch_6", petpoojaRestId: "rest_6",
+    });
+    expect(harness.writer.set.mock.calls[1][1]).toEqual({ petpoojaRestId: "rest_6" });
+  });
+
+  it("uses the caller's branchId when the public field is already gone", async () => {
+    await mirrorStoreOutletIds(
+      "store_7",
+      { petpoojaRestId: "rest_7" },
+      { branchId: "branch_7", writer: harness.writer }
+    );
+    expect(harness.writer.set.mock.calls[1][0].path).toBe("branch_secrets/branch_7");
+  });
+
+  it("writes nothing when there is no private value to copy", async () => {
+    expect(await mirrorStoreOutletIds("store_8", { name: "no links" }, { writer: harness.writer })).toEqual([]);
+    expect(harness.writer.set).not.toHaveBeenCalled();
+  });
+});
+
+describe("stale private copy", () => {
+  const publicDoc = { partnerBranchId: "branch_new", petpoojaRestId: "rest_new" };
+
+  it("serves the fresh public value and repairs the private copy on read", async () => {
+    harness.docs["admin_stores_private/store_9"] = {
+      partnerBranchId: "branch_old", petpoojaRestId: "rest_old",
+    };
+    const result = await resolveStoreOutletIds("store_9", publicDoc);
+    expect(result).toMatchObject({
+      branchId: "branch_new", restId: "rest_new", refreshedPrivateCopy: true,
+      branchSource: "public", restSource: "public",
+    });
+    expect(harness.docs["admin_stores_private/store_9"]).toMatchObject({
+      partnerBranchId: "branch_new", petpoojaRestId: "rest_new",
+    });
+  });
+
+  it("serves the fresh value even when the inline repair fails", async () => {
+    harness.docs["admin_stores_private/store_10"] = { partnerBranchId: "branch_old" };
+    harness.failMirrorOnce.value = true;
+    const result = await resolveStoreOutletIds("store_10", publicDoc);
+    expect(result.branchId).toBe("branch_new");
+    expect(result.refreshedPrivateCopy).toBe(false);
+  });
+
+  it("does not write outside a caller's transaction but still returns fresh ids", async () => {
+    harness.docs["admin_stores_private/store_11"] = { partnerBranchId: "branch_old" };
+    const reader = { get: (ref: any) => harness.mockDb.collection("admin_stores_private").doc(ref.id).get() };
+    const result = await resolveStoreOutletIds("store_11", publicDoc, reader);
+    expect(result.branchId).toBe("branch_new");
+    expect(harness.writes).toEqual([]);
+  });
+});
+
+describe("mirror trigger retry contract", () => {
+  function event(): any {
+    return {
+      params: { storeId: "store_12" },
+      data: {
+        after: {
+          exists: true,
+          data: () => ({ partnerBranchId: "branch_new", petpoojaRestId: "rest_new" }),
+        },
+      },
+    };
+  }
+
+  it("throws on a transient failure so Cloud Functions retries, then succeeds", async () => {
+    harness.failMirrorOnce.value = true;
+    await expect(mirrorFromEvent(event())).rejects.toThrow(/mirror unavailable/);
+    expect(harness.docs).not.toHaveProperty("admin_stores_private/store_12");
+
+    await mirrorFromEvent(event()); // the retry
+    expect(harness.docs["admin_stores_private/store_12"]).toEqual({
+      partnerBranchId: "branch_new", petpoojaRestId: "rest_new",
+    });
+    expect(harness.docs["branch_secrets/branch_new"]).toEqual({ petpoojaRestId: "rest_new" });
+  });
+});

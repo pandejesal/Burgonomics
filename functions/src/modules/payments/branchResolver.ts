@@ -1,4 +1,5 @@
 import { db } from "../../core/firebase";
+import { resolveStoreOutletIds } from "../stores/privateOutletIds";
 
 export interface BranchResolutionInput {
   branchId?: string;
@@ -29,8 +30,12 @@ export async function resolveBranchId(params: BranchResolutionInput): Promise<st
       unavailable.code = "STORE_LOOKUP_UNAVAILABLE";
       throw unavailable;
     }
-    const linked = snap && snap.exists ? (snap.data() as any)?.partnerBranchId : undefined;
-    if (typeof linked === "string" && linked) return linked;
+    // Private-first: the public field is only a fallback until it is removed.
+    const { branchId } = await resolveStoreOutletIds(
+      params.storeId,
+      snap && snap.exists ? snap.data() : undefined
+    );
+    if (branchId) return branchId;
   }
   const notLinked: any = new Error("This outlet isn't taking online orders yet.");
   notLinked.statusCode = 409;

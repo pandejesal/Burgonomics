@@ -15,6 +15,7 @@ import {
   assertStorefrontOpenAndMatching,
 } from "../payments/outletStatus";
 import { staffCloseOverrideInForce } from "../stores/storeStatus";
+import { resolveStoreOutletIds } from "../stores/privateOutletIds";
 import {
   dedupeDocIds,
   getAllInTx,
@@ -293,14 +294,19 @@ export async function createOnlineDraft(actorUid: string, raw: unknown): Promise
         }
       }
       if (!storeData) throw new OnlineDraftError(409, "STORE_NOT_LINKED", "This outlet isn't taking orders yet.");
-      const linkedBranch = storeData.partnerBranchId;
-      if (typeof linkedBranch !== "string" || !linkedBranch) {
+      const { branchId: linkedBranch } = await resolveStoreOutletIds(input.storeId, storeData, tx);
+      if (!linkedBranch) {
         throw new OnlineDraftError(409, "STORE_NOT_LINKED", "This outlet isn't linked to a branch.");
       }
       if (input.branchId && input.branchId !== linkedBranch) {
         throw new OnlineDraftError(409, "STORE_NOT_LINKED", "This outlet isn't linked to that branch.");
       }
-      assertStorefrontOpenAndMatching({ ...storeData, id: input.storeId }, input.storeId, input.branchId ?? null);
+      assertStorefrontOpenAndMatching(
+        { ...storeData, id: input.storeId },
+        input.storeId,
+        input.branchId ?? null,
+        linkedBranch
+      );
       const branchId = linkedBranch;
       const branchSnap = await tx.get(db.collection("branches").doc(branchId));
       if (!branchSnap.exists) throw new OnlineDraftError(503, "BRANCH_UNAVAILABLE", "Branch configuration is unavailable.");

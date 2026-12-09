@@ -166,6 +166,7 @@ import { bumpStatusErrorResponse } from "./modules/orders/bumpRouteErrors";
 import { setStaffStoreStatus } from "./modules/stores/storeStatus";
 import { operatingStatusErrorResponse } from "./modules/stores/storeStatusRouteErrors";
 import { registerResolveStoreWriteRoute } from "./modules/stores/resolveStoreWriteRoute";
+import { registerOutletLinkRoutes } from "./modules/stores/outletLinkRoutes";
 import { registerRatingsReadRoute } from "./modules/ratings/ratingsReadRoute";
 import { getOwnerDeliveryOtp } from "./modules/orders/deliveryHandover.service";
 import { DeliveryOtpError } from "./modules/orders/deliveryOtp";
@@ -3630,6 +3631,10 @@ registerRatingsReadRoute(app);
 
 registerResolveStoreWriteRoute(app);
 
+// Phase 1 (private outlet ids): additive replacement read channels. The apps
+// are untouched in this phase; these endpoints are ready for phase 2.
+registerOutletLinkRoutes(app);
+
 /**
  * S5 — the API answers JSON for EVERY outcome, including "no such route" and an
  * unhandled throw.
@@ -4277,6 +4282,14 @@ export { onBranchWrittenSecretsMirror } from "./modules/branches";
 // restores the close from the before snapshot; only the staff route can clear
 // it. (Additive export: one new trigger, nothing else on this shared file.)
 export { onAdminStoreDirectoryStatusGuard } from "./modules/stores/directoryStatusGuard";
+
+// Phase 1 (private outlet ids): safety net that copies the two outlet ids from
+// any store/admin-store write into `admin_stores_private` and `branch_secrets`.
+// The server writers do the same atomically; this catches legacy direct writes.
+export {
+  onStoreOutletIdMirror,
+  onAdminStoreOutletIdMirror,
+} from "./modules/stores/outletIdMirror";
 
 export const sweepStuckSettlementCapturesJob = onSchedule(
   { region: REGION, schedule: "*/30 * * * *", timeZone: "Asia/Kolkata", timeoutSeconds: 300 },

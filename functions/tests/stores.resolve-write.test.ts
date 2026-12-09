@@ -198,6 +198,13 @@ async function expectRefusal(
   throw new Error(`Expected a ${statusCode} refusal, but the write succeeded`);
 }
 
+/** The writer now stages the private copy first; find the public doc by path. */
+function publicWrite(): { path: string; data: any } {
+  const write = harness.writes.find((entry) => entry.path === `admin_stores/${STORE}`);
+  if (!write) throw new Error("no public store write was captured");
+  return write;
+}
+
 beforeEach(() => {
   for (const key of Object.keys(harness.savedDocs)) delete harness.savedDocs[key];
   for (const key of Object.keys(harness.txReads)) delete harness.txReads[key];
@@ -239,10 +246,12 @@ describe("resolveStoreWrite — server-owned closed-outlet writer", () => {
     });
     expect(harness.counters.transactions).toBe(1);
     expect(harness.directReads).toEqual([]);
-    expect(harness.writes).toHaveLength(1);
-    expect(harness.writes[0].path).toBe(`admin_stores/${STORE}`);
+    // ONE public replacement plus its private outlet copy in the same tx.
+    expect(harness.writes).toHaveLength(2);
+    expect(publicWrite().path).toBe(`admin_stores/${STORE}`);
+    expect(harness.writes.map((w) => w.path)).toContain(`admin_stores_private/${STORE}`);
 
-    const written = harness.writes[0].data;
+    const written = publicWrite().data;
     expect(written.name).toBe("Surat Adajan (renamed)");
     expect(written.phone).toBe("+919825100099");
     expect(written.isOpen).toBe(false); // client's stale true cannot reopen
@@ -276,7 +285,7 @@ describe("resolveStoreWrite — server-owned closed-outlet writer", () => {
       OWNER
     );
 
-    const written = harness.writes[0].data;
+    const written = publicWrite().data;
     expect(written.storeStatusOverride).toBe(true);
     expect(written.storeStatusSource).toBe("manual");
     expect(written.storeStatusUpdatedAt).toBe("PRE_CLOSE_TS");
@@ -299,7 +308,7 @@ describe("resolveStoreWrite — server-owned closed-outlet writer", () => {
     const result = await resolveStoreWrite(STORE, publicEdit(), OWNER);
 
     expect(result.closurePreserved).toBe(false);
-    const written = harness.writes[0].data;
+    const written = publicWrite().data;
     expect(written.isOpen).toBe(true);
     expect(
       Object.keys(written).filter((key) => key.startsWith("storeStatus"))
@@ -354,7 +363,7 @@ describe("resolveStoreWrite — server-owned closed-outlet writer", () => {
   it("still lets an ACTIVE brand owner of this branch save", async () => {
     const result = await resolveStoreWrite(STORE, publicEdit(), OWNER);
     expect(result.success).toBe(true);
-    expect(harness.writes).toHaveLength(1);
+    expect(harness.writes.filter((entry) => entry.path === `admin_stores/${STORE}`)).toHaveLength(1);
   });
 
   it("handles a missing store document without writing", async () => {
@@ -421,7 +430,7 @@ describe("resolveStoreWrite — server-owned closed-outlet writer", () => {
     expect(result.branchId).toBe(BRANCH); // partnerBranchId wins over branchId
     expect(harness.txReads).toContain(`branches/${BRANCH}`);
     expect(harness.txReads).not.toContain(`branches/${secondary}`);
-    const written = harness.writes[0].data;
+    const written = publicWrite().data;
     expect(written.branchId).toBe(secondary);
     expect(written.partnerBranchId).toBe(BRANCH);
     expect(written.isOpen).toBe(false);
@@ -477,7 +486,7 @@ describe("resolveStoreWrite — server-owned closed-outlet writer", () => {
     seedOpenOutlet(branch, store);
     const result = await resolveStoreWrite(STORE, publicEdit(), OWNER);
     expect(result.closurePreserved).toBe(true);
-    const written = harness.writes[0].data;
+    const written = publicWrite().data;
     expect(written.isOpen).toBe(false);
     expect(written.storeStatusOverride).toBe(true);
     expect(written.storeStatusSource).toBe(source);

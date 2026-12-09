@@ -109,7 +109,8 @@ describe("resolveOrderBranchId (G3: nested delivery-store snapshot resolution)",
     const order = { store: { id: "str_001", name: "CD Road" } }; // NO top-level storeId
     const branch = await resolveOrderBranchId(order);
     expect(branch).toBe("branch_surat_01");
-    expect(getTargets).toEqual(["stores/str_001"]);
+    // The private outlet copy is read FIRST; the public doc is the fallback.
+    expect(getTargets).toEqual(["stores/str_001", "admin_stores_private/str_001"]);
   });
 
   it("never trusts a client-copyable partnerBranchId inside the snapshot", async () => {

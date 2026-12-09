@@ -2,6 +2,10 @@ import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 import { assertBranchAccess, type StaffCaller } from "../../core/middleware";
 import { loadBranchSecrets } from "../branches/branchSecrets";
+import {
+  findStoreIdsByPrivateOutletId,
+  mirrorStoreOutletIds,
+} from "./privateOutletIds";
 
 /**
  * Staff open/close for an outlet — owner rule C (fix wave 2026-11-20).
@@ -49,33 +53,54 @@ export async function resolveStorefrontForBranch(
   restId: string,
   reader?: {get: (reference: any) => Promise<any>}
 ): Promise<{ match: StorefrontMatch | null; ambiguous: boolean }> {
+  // Private-first reverse lookup: the private docs key the SAME store ids, so a
+  // hit there is resolved to the live storefront before the public query is
+  // considered. A failed/absent private query degrades to today's public query.
+  const privateIds = [
+    ...new Set([
+      ...(await findStoreIdsByPrivateOutletId("branchId", branchId, reader)),
+      ...(await findStoreIdsByPrivateOutletId("restId", restId, reader)),
+    ]),
+  ];
+
   for (const collection of ["stores", "admin_stores"] as const) {
     const col = db.collection(collection) as any;
     if (!col || typeof col.where !== "function") continue;
 
     const seen = new Map<string, StorefrontMatch>();
-    for (const [field, value] of [
-      ["partnerBranchId", branchId],
-      ["petpoojaRestId", restId],
-    ] as Array<[string, string]>) {
-      if (!value) continue;
-      try {
-        const query = col.where(field, "==", value).limit(5);
-        const snap = reader ? await reader.get(query) : await query.get();
-        for (const doc of snap?.docs || []) {
-          if (!doc?.id) continue;
-          seen.set(String(doc.id), {
-            storeId: String(doc.id),
-            collection,
-            data: doc.data() || {},
-          });
+    if (typeof col.doc === "function") {
+      for (const storeId of privateIds) {
+        const ref = col.doc(storeId);
+        const snap = reader ? await reader.get(ref) : await ref.get();
+        if (snap?.exists) {
+          seen.set(storeId, { storeId, collection, data: snap.data() || {} });
         }
-      } catch (err: any) {
-        console.warn(
-          `[Store Status] storefront lookup in ${collection} by ${field} failed:`,
-          err?.message || err
-        );
-        throw err;
+      }
+    }
+    if (seen.size === 0) {
+      for (const [field, value] of [
+        ["partnerBranchId", branchId],
+        ["petpoojaRestId", restId],
+      ] as Array<[string, string]>) {
+        if (!value) continue;
+        try {
+          const query = col.where(field, "==", value).limit(5);
+          const snap = reader ? await reader.get(query) : await query.get();
+          for (const doc of snap?.docs || []) {
+            if (!doc?.id) continue;
+            seen.set(String(doc.id), {
+              storeId: String(doc.id),
+              collection,
+              data: doc.data() || {},
+            });
+          }
+        } catch (err: any) {
+          console.warn(
+            `[Store Status] storefront lookup in ${collection} by ${field} failed:`,
+            err?.message || err
+          );
+          throw err;
+        }
       }
     }
     if (seen.size > 1) return { match: null, ambiguous: true };
@@ -177,6 +202,13 @@ export async function setStaffStoreStatus(
       // fresh snapshot decides whether a mirror write is still warranted.
       const adminRef = db.collection("admin_stores").doc(storefront.storeId);
       const adminSnap = storefront.collection === "admin_stores" ? null : await tx.get(adminRef);
+      // Private copies land in the SAME transaction as the public status write.
+      // The storefront link is read from the private-first resolver above.
+      await mirrorStoreOutletIds(storefront.storeId, storefront.data, {
+        branchId,
+        reader: tx,
+        writer: tx,
+      });
       tx.set(
         storeRef,
         {

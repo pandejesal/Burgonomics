@@ -286,7 +286,11 @@ describe("the admin_stores status guard trigger", () => {
     expect(savedDocs[`admin_stores/${STORE}`].isOpen).toBe(false);
     expect(savedDocs[`admin_stores/${STORE}`].storeStatusOverride).toBe(true);
     expect(savedDocs[`admin_stores/${STORE}`].storeStatusReason).toBe("Gas leak");
-    expect(writeLog).toEqual([`set admin_stores/${STORE}`]);
+    // The restore plus the additive private outlet copy (same trigger).
+    expect(writeLog).toEqual([
+      `set admin_stores/${STORE}`,
+      `set admin_stores_private/${STORE}`,
+    ]);
   });
 
   it("is idempotent: its own restore re-fires the trigger and writes nothing more", async () => {

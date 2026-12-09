@@ -61,3 +61,35 @@ has still works: the legacy unsalted payload is the one the verifier expects
 when `deliveryOtpVersion` is absent. Do NOT run this script against production
 without a reviewed maintenance window and a tested reissue path for those
 outstanding handovers.
+
+## Private outlet ids (`moveOutletIdsPrivate.ts`)
+
+Moves `petpoojaRestId` / `partnerBranchId` off the anonymously-readable
+`stores/*` and `admin_stores/*` docs into `admin_stores_private/{storeId}` and
+`branch_secrets/{branchId}`. Phase 1 of the fix only ADDS the private copies and
+switches every server reader to private-first reads with a public fallback, so
+this migration is NOT run as part of that change.
+
+Every write is ordered: full before-document saved to the receipt → private
+copies merged → `FieldValue.delete()` of the two public fields. Plan output
+contains document ids and field NAMES only; **the receipt contains the moved
+values and must be stored as a secret file**.
+
+```bash
+# Dry run (default; zero writes)
+npm --prefix functions run backfill:outlet-ids
+
+# Reviewed apply (staging only; writes the receipt BEFORE the first delete)
+STAGING_BACKFILL_CONFIRM=yes BACKFIRE_PROJECT=<staging project> \
+  npm --prefix functions run backfill:outlet-ids -- --apply --receipt ./outlet-ids-rollback.json
+
+# Rollback: restore the two fields from the full saved documents
+STAGING_BACKFILL_CONFIRM=yes BACKFIRE_PROJECT=<staging project> \
+  npm --prefix functions run backfill:outlet-ids -- --rollback ./outlet-ids-rollback.json
+```
+
+`--apply` and `--rollback` refuse to run without the staging confirmation
+(consistent with the other backfills). Rollback restores only the two moved
+fields — other keys in the saved document are audit evidence, and replaying them
+would overwrite later legitimate status/pricing edits. Private copies are left
+in place; readers work in either state.

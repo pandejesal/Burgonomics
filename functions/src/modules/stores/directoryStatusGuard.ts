@@ -3,6 +3,7 @@ import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 import { captureErrorSnapshot } from "../../core/errors";
 import { staffCloseOverrideInForce } from "./storeStatus";
+import { mirrorStoreOutletIds } from "./privateOutletIds";
 
 /**
  * Directory-write guard for the staff close (audit A5 finding 1).
@@ -131,6 +132,8 @@ export const onAdminStoreDirectoryStatusGuard = onDocumentWritten(
         .collection("admin_stores")
         .doc(storeId)
         .set(patch, { merge: true });
+      // The repair also touches the public doc: keep the private copy aligned.
+      await mirrorStoreOutletIds(storeId, after);
       console.warn(
         `[Store Status] directory save for ${storeId} dropped the staff close — restored (isOpen: ${patch.isOpen})`
       );

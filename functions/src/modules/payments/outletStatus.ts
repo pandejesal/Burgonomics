@@ -1,5 +1,6 @@
 import { db } from "../../core/firebase";
 import { resolveStorefrontForBranch, staffCloseOverrideInForce } from "../stores/storeStatus";
+import { resolveStoreOutletIds } from "../stores/privateOutletIds";
 
 /**
  * F2 (staging 2026-11-21, Test 9): the staff "close" was only a shop window.
@@ -130,9 +131,10 @@ export async function resolveCanonicalStorefront(
       const snap = reader ? await reader.get(ref) : await ref.get();
       if (!snap?.exists) continue;
       const data = (snap.data() || {}) as Record<string, any>;
-      const linked = typeof data.partnerBranchId === "string" && data.partnerBranchId
-        ? data.partnerBranchId
-        : null;
+      // Private-first: an unlinked outlet has NO usable link even when the
+      // public fallback still carries one from before the migration.
+      const { branchId: privateLinked } = await resolveStoreOutletIds(storeId, data, reader);
+      const linked = privateLinked ?? null;
       // A storefront that exists but carries NO verified branch link must not
       // admit an order: a missing link is not permission to order (A4).
       if (!linked) throw storefrontLinkError();
@@ -159,13 +161,18 @@ export async function resolveCanonicalStorefront(
 export function assertStorefrontOpenAndMatching(
   storefront: any,
   expectedStoreId: string | null,
-  expectedBranchId: string | null
+  expectedBranchId: string | null,
+  resolvedBranchId: string | null | undefined
 ): void {
+  if (resolvedBranchId === undefined) {
+    throw new Error(
+      "assertStorefrontOpenAndMatching requires the private-first resolved branch link"
+    );
+  }
   if (!storefront || typeof storefront !== "object") return;
-  const linked =
-    typeof storefront.partnerBranchId === "string" && storefront.partnerBranchId
-      ? storefront.partnerBranchId
-      : null;
+  // The link is NEVER taken from the public document here: a caller that skips
+  // the private-first resolver gets a loud error, not a silent migration bug.
+  const linked = typeof resolvedBranchId === "string" && resolvedBranchId ? resolvedBranchId : null;
   if (expectedStoreId && typeof storefront.id === "string" && storefront.id &&
       storefront.id !== expectedStoreId) {
     throw storefrontMismatchError();

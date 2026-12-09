@@ -17,6 +17,7 @@ import {
   staffCloseOverrideInForce,
   type StorefrontMatch,
 } from "../stores/storeStatus";
+import { mirrorStoreOutletIds } from "../stores/privateOutletIds";
 import {
   enqueuePosCancelSideEffectsTx,
   enqueuePosCancelSideEffects,
@@ -1917,6 +1918,14 @@ export async function handlePetpoojaStoreStatus(
         // fabricate a new gate document with a POS callback.
         throw new Error(`storefront ${storefront.storeId} no longer linked`);
       }
+
+      // Keep the private copies in step with this write (same transaction), so
+      // a POS status change can never leave an older outlet binding behind.
+      await mirrorStoreOutletIds(storefront.storeId, freshStore, {
+        branchId,
+        reader: tx,
+        writer: tx,
+      });
 
       // (1) The customer gate. `isOpen` is the single field the customer app
       //     reads, written to the SAME collection the storefront resolved from.

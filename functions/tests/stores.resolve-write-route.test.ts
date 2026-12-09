@@ -286,9 +286,12 @@ describe("registerResolveStoreWriteRoute — route-level auth gate", () => {
       branchId: BRANCH,
       closurePreserved: true,
     });
-    expect(harness.writes).toHaveLength(1);
-    expect(harness.writes[0].path).toBe(`admin_stores/${STORE}`);
-    expect(harness.writes[0].data.isOpen).toBe(false);
+    // The public replacement is still the single WRITE to the public doc; the
+    // private outlet copy is staged in the same transaction (additive).
+    const publicWrites = harness.writes.filter((w) => w.path === `admin_stores/${STORE}`);
+    expect(publicWrites).toHaveLength(1);
+    expect(publicWrites[0].data.isOpen).toBe(false);
+    expect(harness.writes.map((w) => w.path)).toContain(`admin_stores_private/${STORE}`);
   });
 });
 
@@ -305,7 +308,11 @@ describe("registerResolveStoreWriteRoute — request-body validation", () => {
     expect(Object.keys(realClientPublicDoc)).toHaveLength(34);
     const { res } = await dispatch(route, { storeId: STORE, publicDoc: realClientPublicDoc });
     expect(res.statusCode).toBe(200);
-    expect(harness.writes).toHaveLength(1);
+    expect(harness.writes.filter((w) => w.path === `admin_stores/${STORE}`)).toHaveLength(1);
+    // Both private copies (store + branch) accompany the accepted write.
+    expect(harness.writes.map((w) => w.path)).toEqual(
+      expect.arrayContaining([`admin_stores_private/${STORE}`, `branch_secrets/${BRANCH}`])
+    );
   });
 
   const oversizedDoc = Object.fromEntries(

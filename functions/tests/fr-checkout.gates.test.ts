@@ -74,14 +74,24 @@ describe("A2 kitchen admission uses the server cash marker", () => {
 describe("A4 canonical storefront gate", () => {
   it("rejects a closed storefront and a store/branch mismatch", () => {
     expect(() =>
-      assertStorefrontOpenAndMatching({ isOpen: false, partnerBranchId: "b1" }, "s1", "b1")
+      assertStorefrontOpenAndMatching({ isOpen: false, partnerBranchId: "b1" }, "s1", "b1", "b1")
     ).toThrow();
     expect(() =>
-      assertStorefrontOpenAndMatching({ isOpen: true, partnerBranchId: "b2" }, "s1", "b1")
+      assertStorefrontOpenAndMatching({ isOpen: true, partnerBranchId: "b2" }, "s1", "b1", "b2")
     ).toThrow();
     expect(() =>
-      assertStorefrontOpenAndMatching({ isOpen: true, partnerBranchId: "b1" }, "s1", "b1")
+      assertStorefrontOpenAndMatching({ isOpen: true, partnerBranchId: "b1" }, "s1", "b1", "b1")
     ).not.toThrow();
+  });
+
+  it("refuses a call that omits the private-first resolved branch link", () => {
+    expect(() =>
+      (assertStorefrontOpenAndMatching as any)(
+        { isOpen: true, partnerBranchId: "b1" },
+        "s1",
+        "b1"
+      )
+    ).toThrow(/private-first resolved branch link/);
   });
 
   it("resolves the explicit storefront and rejects a branch mismatch", async () => {
