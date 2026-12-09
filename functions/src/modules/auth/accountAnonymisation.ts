@@ -31,10 +31,12 @@ import { deleteEvidenceForUser } from "./evidenceStorage";
  *     `reason` is NOT rewritten (staff-authored by the writer; ownership needs
  *     an owner decision). customerId, delta, balanceAfter, type and all order
  *     links are preserved because restore/idempotency depend on them.
- *   - admin_audit_logs: actorEmail and known-PII metadata keys are redacted on
- *     rows ABOUT or BY the deleted account; action, targetType, targetId and
- *     createdAt stay. This job's own receipt row is excluded, so an audit can
- *     never erase its own audit.
+ *   - admin_audit_logs: the ROW-LEVEL actorEmail is KEPT on rows ABOUT or BY the
+ *     deleted account. Owner decision 2026-12-09: retaining the actor's identity
+ *     is required for accountability. Known-PII metadata keys (including an
+ *     `actorEmail` nested inside `metadata`) are still redacted; action,
+ *     targetType, targetId, role, createdAt and amounts stay. This job's own
+ *     receipt row is excluded, so an audit can never erase its own audit.
  *   - delivery_fee_quotes: the drop coordinates and the owning uid.
  *   - support_tickets: customerName / customerPhone, the customer's name and
  *     uid on every timeline event they authored, every customer-authored
@@ -563,9 +565,10 @@ export function coinTransactionAnonymisationPatch(transaction: any, _uid = ""): 
 }
 
 /**
- * Audit rows keep the EVENT: action, targetType, targetId, role, createdAt and
- * amounts are never rewritten. Only the actor's email and the known-PII
- * metadata keys are removed from rows BY or ABOUT the deleted account.
+ * Audit rows keep the EVENT: action, targetType, targetId, role, createdAt,
+ * amounts AND the row-level actorEmail. Owner decision 2026-12-09 retains the
+ * actor's identity for accountability. Only known-PII metadata keys (including
+ * a nested `actorEmail`) are redacted on rows BY or ABOUT the deleted account.
  * This job's OWN receipt row is excluded — an erasure must not erase its audit.
  */
 export function auditLogAnonymisationPatch(
@@ -588,7 +591,9 @@ export function auditLogAnonymisationPatch(
     piiAnonymisedAt: FieldValue.serverTimestamp(),
     updatedAt: FieldValue.serverTimestamp(),
   };
-  if (log.actorEmail != null) patch.actorEmail = DELETED();
+  // The row-level actorEmail is deliberately NOT deleted: owner decision
+  // 2026-12-09 keeps the actor identifiable for audit accountability. Only an
+  // `actorEmail` nested in metadata is PII to redact (see the loop below).
 
   if (isPlainObject(log.metadata)) {
     const metadata: Record<string, any> = { ...log.metadata };

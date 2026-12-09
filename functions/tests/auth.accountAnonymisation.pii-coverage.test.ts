@@ -347,10 +347,12 @@ describe("account erasure covers ratings, coins, audit logs and order cancellati
     expect(after.piiAnonymisedAt).toBeTruthy();
   });
 
-  it("redacts audit actor/metadata PII, keeps the event and never touches its own receipt", async () => {
+  it("keeps the audit actor email and event, redacts metadata PII, never touches its own receipt", async () => {
     await onUserDeletedCleanup(UID);
     const audit = store.get("admin_audit_logs/audit_1");
-    expect(audit.actorEmail).toBeUndefined();
+    // Owner decision 2026-12-09: the row-level actor identity is retained for
+    // accountability; it is NOT personal data this erasure removes.
+    expect(audit.actorEmail).toBe("ada@example.com");
     expect(audit.metadata.email).toBe(REDACTED);
     expect(audit.metadata.phone).toBe(REDACTED);
     expect(audit.metadata.notes).toBe(REDACTED);
@@ -494,7 +496,8 @@ describe("account erasure covers ratings, coins, audit logs and order cancellati
     control.failCustomerGet = false;
     await expect(onUserDeletedCleanup(UID)).resolves.toBe(true);
     expect(store.get("coin_transactions/tx_phone_only").phone).toBeUndefined();
-    expect(store.get("admin_audit_logs/audit_email_only").actorEmail).toBeUndefined();
+    // The audit row is matched and scrubbed, but its actor email is retained.
+    expect(store.get("admin_audit_logs/audit_email_only").actorEmail).toBe("ada@example.com");
     expect(store.get(`${ANONYMISATION_LEDGER}/${UID}`).complete).toBe(true);
     // Persisted PII is cleared once the erasure is proven complete.
     expect(store.get(`${ANONYMISATION_LEDGER}/${UID}`).identifiers).toBeUndefined();
@@ -549,7 +552,51 @@ describe("account erasure covers ratings, coins, audit logs and order cancellati
       amount: 5000,
       role: "customer",
     });
-    expect(audit.actorEmail).toBeUndefined();
+    expect(audit.actorEmail).toBe("ada@example.com");
+    expect(audit.piiAnonymisedAt).toBeTruthy();
+  });
+
+  it("preserves row-level audit actorEmail but redacts actorEmail nested in metadata", () => {
+    const log = {
+      actorUid: UID,
+      actorEmail: "ada@example.com",
+      action: "role_changed",
+      targetType: "user",
+      targetId: UID,
+      role: "customer",
+      metadata: {
+        actorEmail: "ada@example.com",
+        customerPhone: "+919800000001",
+        reason: "manual adjustment",
+      },
+      createdAt: "MOCK_SERVER_TS",
+    };
+    const patch = auditLogAnonymisationPatch(log, UID, IDENTIFIERS);
+    // The row-level actor identity survives (owner decision 2026-12-09).
+    expect(patch.actorEmail).toBeUndefined();
+    // An email COPY inside the metadata map is still known PII and is redacted.
+    expect(patch.metadata.actorEmail).toBe(REDACTED);
+    expect(patch.metadata.customerPhone).toBe(REDACTED);
+    expect(patch.metadata.reason).toBe("manual adjustment");
+    expect(patch.piiAnonymisedAt).toBeTruthy();
+  });
+
+  it("persists a nested metadata actorEmail redaction while the row-level actorEmail survives", async () => {
+    store.set("admin_audit_logs/audit_meta_actor", {
+      actorUid: UID,
+      actorEmail: "ada@example.com",
+      action: "role_changed",
+      targetType: "user",
+      targetId: UID,
+      role: "customer",
+      metadata: { actorEmail: "ada@example.com", customerPhone: "+919800000001" },
+      createdAt: "MOCK_SERVER_TS",
+    });
+    await onUserDeletedCleanup(UID);
+    const audit = store.get("admin_audit_logs/audit_meta_actor");
+    expect(audit.actorEmail).toBe("ada@example.com");
+    expect(audit.metadata.actorEmail).toBe(REDACTED);
+    expect(audit.metadata.customerPhone).toBe(REDACTED);
     expect(audit.piiAnonymisedAt).toBeTruthy();
   });
 
