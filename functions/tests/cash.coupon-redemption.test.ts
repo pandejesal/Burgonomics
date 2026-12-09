@@ -230,6 +230,7 @@ function input(extra: Record<string, any> = {}) {
 function deliveryInput(extra: Record<string, any> = {}) {
   return input({
     orderType: "delivery",
+    addressId: "saved_home",
     address: deliveryAddress,
     deliveryAddress,
     deliveryQuoteId: "dfq_coupon_1",
@@ -263,6 +264,7 @@ beforeEach(() => {
     petpoojaItemId: "PP-1",
   });
   h.docs.set("stores/s1", { partnerBranchId: "branch_a" });
+  h.docs.set(`users/${CUSTOMER}/addresses/saved_home`, deliveryAddress);
   h.docs.set("admins/staff_1", { role: "brand_owner", branchIds: ["branch_a"] });
   h.docs.set("users/staff_1", { active: true });
   seedCoupon();

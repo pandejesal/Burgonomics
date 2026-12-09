@@ -2991,10 +2991,17 @@ app.post(
   validateBody(adjustCoinsSchema),
   async (req: AuthenticatedRequest, res) => {
     try {
-      const result = await adjustCustomerCoins(req.body, req.user);
+      const result = await adjustCustomerCoins(
+        req.body,
+        req.user,
+        req.get("idempotency-key") ?? req.get("x-idempotency-key") ?? undefined
+      );
       res.status(200).json(result);
     } catch (err: any) {
-      respondRouteError(res, err, staffErrorStatus(err, 500), {
+      // Typed service refusals (missing key, unresolved/out-of-scope branch,
+      // foreign order) carry their own 4xx status; `staffErrorStatus` only
+      // recognises message prefixes and would turn them into a 500.
+      respondRouteError(res, err, err?.statusCode || staffErrorStatus(err, 500), {
         scope: "customers/adjustCoins",
         message: "Failed to adjust Grill Coins",
         code: "ADJUST_COINS_FAILED",

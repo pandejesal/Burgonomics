@@ -418,15 +418,26 @@ export async function createCashOrder(
       // in this same transaction (same rule as the online path: no static fee,
       // no default, and one quote can never back two orders).
       let serverDeliveryFee: number | undefined;
+      // Display-only snapshots for the counter lanes; a DELIVERY never takes its
+      // coordinates from here (see below).
       let address = input.deliveryAddress ?? input.address;
       const quoteId = input.deliveryQuoteId;
       if (input.orderType === "delivery") {
-        if (input.attemptId) {
-          if (!input.addressId) throw new CashOrderError(422,'ADDRESS_REQUIRED','Select a saved delivery address.');
-          const saved = await tx.get(db.collection('users').doc(actorUid).collection('addresses').doc(input.addressId));
-          address = saved.data();
-          if (!address || !Number.isFinite(address.lat) || !Number.isFinite(address.lng)) throw new CashOrderError(422,'ADDRESS_REQUIRED','Select a saved delivery address.');
+        // The saved address is the ONLY drop-pin authority for every delivery,
+        // with or without an attemptId. The client's display record may carry a
+        // cheap near-store pin next to a far text address; binding the quote to
+        // it would let the customer pay for one drop and deliver to another.
+        // Mirror `createOnlineDraft`: resolve the address in THIS transaction
+        // and refuse when it is missing or has no usable coordinates.
+        if (!input.addressId) throw new CashOrderError(422, "ADDRESS_REQUIRED", "Select a saved delivery address.");
+        const saved = await tx.get(
+          db.collection("users").doc(actorUid).collection("addresses").doc(input.addressId)
+        );
+        const savedAddress = saved.data();
+        if (!savedAddress || !Number.isFinite(savedAddress.lat) || !Number.isFinite(savedAddress.lng)) {
+          throw new CashOrderError(422, "ADDRESS_REQUIRED", "Select a saved delivery address.");
         }
+        address = savedAddress;
         if (!quoteId) {
           throw new CashOrderError(
             409,

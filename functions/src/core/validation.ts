@@ -506,6 +506,10 @@ export const adjustCoinsSchema = z.object({
   }),
   reason: z.string().trim().min(3).max(200),
   notes: z.string().max(500).optional(),
+  // One of these is required by adjustCustomerCoins; the header is the
+  // transport form, requestId the explicit body form.
+  requestId: z.string().trim().min(1).max(128).optional(),
+  orderId: z.string().trim().min(1).max(128).optional(),
 });
 
 // ---------------------------------------------------------------------------

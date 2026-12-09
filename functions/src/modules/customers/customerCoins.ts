@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import { db } from "../../core/firebase";
 import { FieldValue } from "firebase-admin/firestore";
@@ -13,9 +14,82 @@ export const AdjustCustomerCoinsSchema = z.object({
     .refine((n) => n !== 0, { message: "delta cannot be zero" }),
   reason: z.string().trim().min(3).max(200),
   notes: z.string().max(500).optional(),
+  /** Deterministic request identity for the ledger row (or an Idempotency-Key header). */
+  requestId: z.string().trim().min(1).max(128).optional(),
+  /**
+   * Optional server-owned order anchoring a scoped correction. Its branchId is
+   * read from `orders/{orderId}` inside the transaction — never from the
+   * customer-writable `favoriteBranchId`.
+   */
+  orderId: z.string().trim().min(1).max(128).optional(),
 });
 
 export type AdjustCustomerCoinsInput = z.infer<typeof AdjustCustomerCoinsSchema>;
+
+function coinAdjustmentError(statusCode: number, code: string, message: string): Error & {
+  statusCode: number;
+  code: string;
+} {
+  return Object.assign(new Error(message), { statusCode, code });
+}
+
+/**
+ * ONE deterministic ledger id per (customer, adjustment request). Hashing the
+ * key alone let two customers collide on one row: the second replay silently
+ * inherited the first customer's balance. The customer is part of the identity.
+ */
+export function coinAdjustmentLedgerId(customerId: string, requestId: string): string {
+  return `coin_adjustment_${createHash("sha256").update(`${customerId}:${requestId}`).digest("hex")}`;
+}
+
+/**
+ * Non-brand corrections need a SERVER-OWNED link between the customer and one
+ * of the caller's registry branches. The customer-editable `favoriteBranchId`
+ * is never consulted, and a caller's single branch is not by itself a link to
+ * the customer: the order is the proof. Runs BEFORE any replay return so a
+ * retry cannot reuse a key with a different order or a different authority.
+ */
+async function assertAdjustmentScope(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  tx: any,
+  input: AdjustCustomerCoinsInput,
+  caller: StaffCaller
+): Promise<void> {
+  if (isBrandAdminClaim(caller)) return;
+  const branchIds = Array.isArray(caller.branchIds)
+    ? caller.branchIds.filter((value): value is string => typeof value === "string" && !!value)
+    : [];
+  if (!input.orderId) {
+    throw coinAdjustmentError(
+      403,
+      "COINS_BRANCH_SCOPE_UNRESOLVED",
+      "A branch adjustment needs an order linking the customer to your branch."
+    );
+  }
+  const orderSnap = await tx.get(db.collection("orders").doc(input.orderId) as any);
+  const order = (orderSnap.exists ? orderSnap.data() : null) as any;
+  if (!order) {
+    throw coinAdjustmentError(404, "COINS_ORDER_MISSING", "The adjustment order was not found.");
+  }
+  if (order.customerId !== input.customerId && order.userId !== input.customerId) {
+    throw coinAdjustmentError(403, "COINS_ORDER_NOT_OWNED", "That order belongs to another customer.");
+  }
+  const branchId = typeof order.branchId === "string" && order.branchId ? order.branchId : null;
+  if (!branchId) {
+    throw coinAdjustmentError(
+      403,
+      "COINS_BRANCH_SCOPE_UNRESOLVED",
+      "The adjustment order has no server-owned branch."
+    );
+  }
+  if (!branchIds.includes(branchId)) {
+    throw coinAdjustmentError(
+      403,
+      "COINS_BRANCH_SCOPE_DENIED",
+      "Forbidden: customer is outside your assigned branches"
+    );
+  }
+}
 
 /**
  * Staff Grill-Coins compensation with an audit trail. The partner app used to
@@ -26,11 +100,22 @@ export type AdjustCustomerCoinsInput = z.infer<typeof AdjustCustomerCoinsSchema>
  */
 export async function adjustCustomerCoins(
   rawInput: unknown,
-  caller: StaffCaller | undefined
+  caller: StaffCaller | undefined,
+  idempotencyKey?: string | null
 ): Promise<{ success: boolean; customerId: string; applied: number; balanceAfter: number }> {
   const input = AdjustCustomerCoinsSchema.parse(rawInput);
   if (!caller) {
     throw new Error("Unauthorized: staff authentication required");
+  }
+  // The header wins when both are supplied: it is the transport's own retry
+  // identity, whereas `requestId` is the explicit body form of the same key.
+  const requestId = String(idempotencyKey ?? input.requestId ?? "").trim();
+  if (!requestId || requestId.length > 128) {
+    throw coinAdjustmentError(
+      400,
+      "COINS_IDEMPOTENCY_KEY_REQUIRED",
+      "An Idempotency-Key (or requestId) is required to adjust coins."
+    );
   }
   // Self-adjustment is never a legitimate compensation: the target owns the
   // very balance being changed. Brand admins are included — authority to
@@ -56,30 +141,44 @@ export async function adjustCustomerCoins(
   // adjusters read 100, both wrote 150) and orphaned balances when the
   // ledger add threw after the set. Everything happens in one transaction.
   const ref = db.collection("customers").doc(input.customerId);
-  const ledgerRef = db.collection("coin_transactions").doc();
+  const ledgerRef = db.collection("coin_transactions").doc(
+    coinAdjustmentLedgerId(input.customerId, requestId)
+  );
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const result = await db.runTransaction(async (tx: any) => {
+    // Scope FIRST: a replayed key is not a blanket authority. A retry with a
+    // different order or caller must be refused before any stored result is
+    // returned, not waved through by the deterministic ledger id.
+    await assertAdjustmentScope(tx, input, caller);
+
+    const doneSnap = await tx.get(ledgerRef as any);
+    if (doneSnap.exists) {
+      const done = (doneSnap.data() || {}) as any;
+      const sameRequest =
+        done.customerId === input.customerId &&
+        Number(done.requestedDelta ?? done.delta) === input.delta &&
+        done.type === "staff_adjustment" &&
+        (done.orderId ?? null) === (input.orderId ?? null) &&
+        (done.actorUid ?? null) === (caller.uid ?? null);
+      if (!sameRequest) {
+        throw coinAdjustmentError(
+          409,
+          "COINS_IDEMPOTENCY_CONFLICT",
+          "This idempotency key was already used for a different coin adjustment."
+        );
+      }
+      return {
+        applied: Number(done.applied ?? done.delta) || 0,
+        balanceAfter: Number(done.balanceAfter) || 0,
+      };
+    }
+
     const snap = await tx.get(ref as any);
     if (!snap.exists) {
       throw new Error(`Customer ${input.customerId} not found`);
     }
     const customer = snap.data()!;
-
-    // Branch scope via the customer's home outlet (transaction-safe: no
-    // extra reads — the outlet id is on the doc we already hold).
-    // Unknown-outlet customers are brand-admin-only (fail closed).
-    // RESIDUAL: `favoriteBranchId` is still customer-writable in
-    // firestore.rules, so this is a scope check for NEGATIVE corrections only;
-    // value-minting positive deltas are brand-only (guard above). Server-owning
-    // the field needs a rules change plus a client-writer audit.
-    if (!isBrandAdminClaim(caller)) {
-      const branchIds = Array.isArray(caller?.branchIds) ? caller.branchIds : [];
-      const home = customer.favoriteBranchId;
-      if (typeof home !== "string" || !home || !branchIds.includes(home)) {
-        throw new Error("Forbidden: customer is outside your assigned branches");
-      }
-    }
 
     const current = Number(customer.loyaltyPoints || 0);
     const next = Math.max(0, current + input.delta);
@@ -95,13 +194,19 @@ export async function adjustCustomerCoins(
     );
     tx.set(ledgerRef as any, {
       customerId: input.customerId,
+      // `delta` is what actually moved (clamped); `requestedDelta` is the
+      // request identity a replay must match before it can reuse this result.
       delta: applied,
+      requestedDelta: input.delta,
+      applied,
       balanceAfter: next,
       type: "staff_adjustment",
       reason: input.reason,
       notes: input.notes || null,
       actorUid: caller?.uid || null,
       actorEmail: (caller as any)?.email || null,
+      idempotencyKey: requestId,
+      ...(input.orderId ? { orderId: input.orderId } : {}),
       createdAt: FieldValue.serverTimestamp(),
     });
 

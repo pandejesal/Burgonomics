@@ -23,6 +23,7 @@ const h = vi.hoisted(() => {
   const ref = (collection: string, id: string) => ({
     id,
     path: `${collection}/${id}`,
+    collection: (name: string) => ({ doc: (childId: string) => ref(`${collection}/${id}/${name}`, childId) }),
     get: async () => ({
       exists: docs.has(`${collection}/${id}`),
       id,
@@ -137,6 +138,12 @@ const baseInput = (extra: Record<string, any> = {}) => ({
 beforeEach(() => {
   h.reset();
   seed();
+  h.docs.set(`users/${CUSTOMER}/addresses/saved_home`, {
+    lat: 21.2,
+    lng: 72.8,
+    city: "Surat",
+    line1: "1 Main Road",
+  });
 });
 
 /**
@@ -621,6 +628,7 @@ describe("delivery COD is refused at launch even with a legacy-ready branch", ()
   const deliveryInput = (extra: Record<string, any> = {}) =>
     baseInput({
       orderType: "delivery",
+      addressId: "saved_home",
       address: { lat: 21.2, lng: 72.8, city: "Surat" },
       deliveryAddress: { lat: 21.2, lng: 72.8, city: "Surat" },
       deliveryQuoteId: "dfq_cash_1",
@@ -676,6 +684,122 @@ describe("delivery COD is refused at launch even with a legacy-ready branch", ()
     });
     await expect(createCashOrder(CUSTOMER, deliveryInput())).rejects.toBeInstanceOf(CashOrderError);
     expect(h.docs.has(`orders/${ORDER}`)).toBe(false);
+  });
+});
+
+describe("delivery cash address authority", () => {
+  function seedQuote(id: string, lat: number, lng: number, fee = 50) {
+    h.docs.set(`delivery_fee_quotes/${id}`, {
+      uid: CUSTOMER,
+      branchId: "branch_a",
+      dropLat: lat,
+      dropLng: lng,
+      fee,
+      expiresAt: Date.now() + 600_000,
+      usedByOrderId: null,
+    });
+  }
+
+  it("refuses a delivery cash order without a saved addressId", async () => {
+    seedQuote("dfq_no_address", 21.2, 72.8);
+    await expect(
+      createCashOrder(
+        CUSTOMER,
+        baseInput({
+          orderType: "delivery",
+          deliveryQuoteId: "dfq_no_address",
+          expectedTotalPaise: 16500,
+          address: { lat: 21.2, lng: 72.8 },
+        })
+      )
+    ).rejects.toMatchObject({ statusCode: 422, code: "ADDRESS_REQUIRED" });
+    expect(h.docs.has(`orders/${ORDER}`)).toBe(false);
+  });
+
+  it("refuses a quote whose coordinates do not match the saved address", async () => {
+    // The attack: quote the cheap near-store pin, then type a far address.
+    // The client display record repeats the cheap pin; the saved address does
+    // not, so the bind must fail 409 instead of pricing the far drop cheaply.
+    seedQuote("dfq_mismatch", 23.0338, 72.5262);
+    await expect(
+      createCashOrder(
+        CUSTOMER,
+        baseInput({
+          orderType: "delivery",
+          addressId: "saved_home",
+          address: { lat: 23.0338, lng: 72.5262, city: "Ahmedabad" },
+          deliveryAddress: { lat: 23.0338, lng: 72.5262, city: "Ahmedabad" },
+          deliveryQuoteId: "dfq_mismatch",
+          expectedTotalPaise: 16500,
+        })
+      )
+    ).rejects.toMatchObject({
+      statusCode: 409,
+      code: "DELIVERY_QUOTE_EXPIRED",
+      message: /delivery address changed/i,
+    });
+    expect(h.docs.has(`orders/${ORDER}`)).toBe(false);
+    expect(h.docs.get("delivery_fee_quotes/dfq_mismatch").usedByOrderId).toBeNull();
+    expect(h.docs.get(`users/${CUSTOMER}/addresses/saved_home`).lat).toBe(21.2);
+  });
+
+  it("prices from the saved address and stores it, ignoring the client display pin", async () => {
+    // Zero-due lane: the launch COD gate refuses payable deliveries, so this
+    // is the path that creates a real delivery cash order end to end.
+    h.docs.set("branches/branch_a", {
+      ...h.docs.get("branches/branch_a"),
+      packagingFee: 0,
+      cashOnDelivery: { enabled: false },
+    });
+    h.docs.set("coupons/DELIVERY_ZERO", {
+      code: "DELIVERY_ZERO",
+      active: true,
+      discountType: "percent",
+      value: 100,
+      maxDiscount: null,
+      minOrder: 0,
+      validFromMs: null,
+      validToMs: null,
+      perCustomerLimit: null,
+      totalCap: null,
+      branchScope: "all",
+      customerScope: null,
+    });
+    // Positive fee is required by the quote authority; rounding makes it a
+    // zero-rupee fee, so the 100% coupon can take the whole bill to zero.
+    seedQuote("dfq_saved_ok", 21.2, 72.8, 0.001);
+    const fakePin = { lat: 23.0338, lng: 72.5262, city: "Ahmedabad" };
+    const receipt = await createCashOrder(
+      CUSTOMER,
+      baseInput({
+        orderType: "delivery",
+        addressId: "saved_home",
+        address: fakePin,
+        deliveryAddress: fakePin,
+        deliveryQuoteId: "dfq_saved_ok",
+        couponCode: "DELIVERY_ZERO",
+        zeroDueOnly: true,
+        expectedTotalPaise: 0,
+      })
+    );
+    const doc = h.docs.get(`orders/${ORDER}`);
+    expect(receipt).toMatchObject({ orderId: ORDER, cashDuePaise: 0, replayed: false });
+    expect(doc.address).toMatchObject({ lat: 21.2, lng: 72.8, city: "Surat" });
+    expect(doc.deliveryAddress).toMatchObject({ lat: 21.2, lng: 72.8, city: "Surat" });
+    expect(doc.address).not.toMatchObject(fakePin);
+    expect(doc.deliveryQuoteId).toBe("dfq_saved_ok");
+    expect(h.docs.get("delivery_fee_quotes/dfq_saved_ok").usedByOrderId).toBe(ORDER);
+  });
+
+  it("leaves counter orders untouched: no addressId, no quote, display snapshot kept", async () => {
+    const display = { lat: 21.2, lng: 72.8, city: "Surat" };
+    await createCashOrder(CUSTOMER, baseInput({ address: display, deliveryAddress: display }));
+    const doc = h.docs.get(`orders/${ORDER}`);
+    expect(doc.orderType).toBe("takeaway");
+    expect(doc.address).toMatchObject(display);
+    expect(doc.deliveryAddress).toMatchObject(display);
+    expect(doc).not.toHaveProperty("addressId");
+    expect(doc).not.toHaveProperty("deliveryQuoteId");
   });
 });
 
