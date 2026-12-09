@@ -251,4 +251,71 @@ describe("disposeRefundRequest", () => {
     expect(savedDocs["refunds/rf_scope"].status).toBe("PENDING");
     expect(savedDocs["refunds/rf_scope"].disposition).toBeUndefined();
   });
+
+  // A machine-cut cancel refund is the capture the branch is paid for. A
+  // branch rejection leaves the capture undeducted from settlement (and for
+  // counter-UPI the till keeps the money), so only brand/support may dispose.
+  it.each([
+    ["ownership", { ownership: "machine" }],
+    ["order-cancel source", { source: "order_cancel" }],
+  ])("403s branch staff disposing a %s row on their own order", async (_label, marker) => {
+    savedDocs["refunds/rf_machine"] = {
+      orderId: "ord_machine",
+      status: "PENDING",
+      amountPaise: 10_900,
+      ...marker,
+    };
+    savedDocs["orders/ord_machine"] = { branchId: "br_machine" };
+
+    await expect(
+      disposeRefundRequest({
+        refundId: "rf_machine",
+        reason: "not needed",
+        caller: { uid: "till_1", role: "branch_staff", branchIds: ["br_machine"] },
+      })
+    ).rejects.toMatchObject({ statusCode: 403, code: "REFUND_DISPOSE_BRAND_ONLY" });
+
+    expect(savedDocs["refunds/rf_machine"].status).toBe("PENDING");
+    expect(savedDocs["refunds/rf_machine"].disposition).toBeUndefined();
+  });
+
+  it.each([
+    ["brand_owner", { uid: "brand_1", role: "brand_owner", branchIds: [] }],
+    ["support", { uid: "support_1", role: "support", branchIds: [] }],
+  ])("lets %s dispose a machine row on any branch", async (_label, caller) => {
+    savedDocs["refunds/rf_machine_global"] = {
+      orderId: "ord_machine_global",
+      status: "PENDING",
+      ownership: "machine",
+      source: "order_cancel",
+      channel: "counter_upi",
+    };
+    savedDocs["orders/ord_machine_global"] = { branchId: "br_global" };
+
+    const res = await disposeRefundRequest({
+      refundId: "rf_machine_global",
+      reason: "already returned at the counter",
+      caller: caller as any,
+    });
+
+    expect(res).toMatchObject({ id: "rf_machine_global", status: "REJECTED" });
+    expect(savedDocs["refunds/rf_machine_global"].status).toBe("REJECTED");
+  });
+
+  it("keeps human-created rows disposable by branch staff on their own branch", async () => {
+    savedDocs["refunds/rf_human"] = {
+      orderId: "ord_human",
+      status: "PENDING",
+      ownership: "human",
+    };
+    savedDocs["orders/ord_human"] = { branchId: "br_human" };
+
+    const res = await disposeRefundRequest({
+      refundId: "rf_human",
+      reason: "duplicate request",
+      caller: { uid: "till_1", role: "branch_staff", branchIds: ["br_human"] },
+    });
+
+    expect(res).toMatchObject({ id: "rf_human", status: "REJECTED" });
+  });
 });

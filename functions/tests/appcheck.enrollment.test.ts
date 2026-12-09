@@ -122,4 +122,38 @@ describe("App Check enrollment matches what the clients actually send", () => {
     );
     expect(src).toContain("X-Firebase-AppCheck");
   });
+
+  it("enrolls the counter-return and settlement capture-resolution money routes", () => {
+    const list = enrolledPaths();
+    for (const path of [
+      "/refunds/markCounterReturn",
+      "/settlements/captureIssues",
+      "/settlements/resolveCapture",
+      "/settlements/resolveNotCaptured",
+      "/settlements/reconcileCaptureMonth",
+      "/settlements/retryCaptureRegeneration",
+    ]) {
+      expect(list).toContain(path);
+    }
+    // The new server-only read has no shipped client yet, so it must stay OUT
+    // until the partner console calls it through partnerFunctionsApi.
+    expect(list).not.toContain("/refunds/list");
+  });
+
+  it("the Partner api helper calls every newly enrolled path", () => {
+    const src = readFileSync(
+      resolve(partnerRoot, "src/services/partnerFunctionsApi.ts"),
+      "utf8"
+    );
+    for (const path of [
+      "/refunds/markCounterReturn",
+      "/settlements/captureIssues",
+      "/settlements/resolveCapture",
+      "/settlements/resolveNotCaptured",
+      "/settlements/reconcileCaptureMonth",
+      "/settlements/retryCaptureRegeneration",
+    ]) {
+      expect(src).toContain(path);
+    }
+  });
 });

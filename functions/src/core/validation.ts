@@ -172,6 +172,19 @@ export const disposeRefundSchema = z.object({
 });
 
 /**
+ * Branch-scoped refund ledger read for the staff console. All filters are
+ * OPTIONAL and only ever NARROW the result: branch scope is re-proved against
+ * each row's linked order inside the service, never taken from this body.
+ * `status` mirrors the canonical writer statuses; `limit` is bounded so one
+ * request cannot pull an unbounded ledger into memory.
+ */
+export const listRefundsSchema = z.object({
+  branchId: nonEmptyString.max(128).optional(),
+  status: z.enum(["PENDING", "COMPLETED", "FAILED", "REJECTED", "WITHDRAWN"]).optional(),
+  limit: z.number().int().positive().max(200).optional(),
+});
+
+/**
  * Counter-UPI till return. No gateway id is accepted: this endpoint only
  * closes a human-review row by recording cash returned at the outlet.
  */

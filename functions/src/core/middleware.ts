@@ -575,10 +575,11 @@ export async function resolveOrderBranchId(
 }
 
 /**
- * Throws when the caller may not act on this order. Brand admins pass any
- * resolvable order; scoped staff must hold the order's branch. Anonymous
- * (undefined caller) is rejected — services are never reachable without a
- * route, and every staff route passes req.user.
+ * Throws when the caller may not act on this order. Brand admins and `support`
+ * pass any resolvable order (support is "Global Tickets"/order-read, with an
+ * intentionally EMPTY branchIds list); every other staff role must hold the
+ * order's branch. Anonymous (undefined caller) is rejected — services are
+ * never reachable without a route, and every staff route passes req.user.
  */
 export async function assertOrderBranchAccess(
   caller: StaffCaller | undefined,
@@ -592,7 +593,10 @@ export async function assertOrderBranchAccess(
   if (!branchId) {
     throw new Error("Forbidden: order has no resolvable branch — link the outlet first");
   }
-  if (isBrandAdminClaim(caller)) return branchId;
+  // Support is brand-global across tickets/topics/order reads and carries no
+  // branchIds by design. Treating it as scoped here made every ticket-resolved
+  // refund fail AFTER the lease claim (empty scope vs any order branch).
+  if (isBrandAdminClaim(caller) || caller.role === "support") return branchId;
   if (!callerBranchIds(caller).includes(branchId)) {
     throw new Error("Forbidden: order is outside your assigned branches");
   }

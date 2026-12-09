@@ -60,7 +60,10 @@ import {
   handleSetCouponActive,
   couponQuoteSchema,
 } from "./modules/coupons";
-import { disposeRefundRequest } from "./modules/payments/refundRequests";
+import {
+  disposeRefundRequest,
+  listRefundsForStaff,
+} from "./modules/payments/refundRequests";
 import {
   markCounterUpiReturn,
   counterReturnStateFromHeader,
@@ -219,6 +222,7 @@ import {
   checkoutFeesSchema,
   refundSchema,
   disposeRefundSchema,
+  listRefundsSchema,
   markCounterReturnSchema,
   resolveDiscrepancySchema,
   pushOrderSchema,
@@ -892,6 +896,11 @@ app.use(
 // `/orders/rate` (customer order ratings) is DE-ENROLLED for the same reason:
 // its only client posts through `httpClient` with the bearer token and no
 // attestation header. Enrol it in the commit that adds the header client-side.
+//
+// The new server-only `/refunds/list` read stays OUT of the list until the
+// partner console calls it through `partnerFunctionsApi`: today no shipped
+// client sends a header to that path, so enrolling it would 403 the first
+// integration that calls it. Enrol it in the same commit that adds that client.
 app.use(
   [
     "/payments/createPaymentOrder",
@@ -899,6 +908,10 @@ app.use(
     "/checkout/fees",
     "/payments/refund",
     "/refunds/dispose",
+    // Counter-UPI till return is a money route (partnerFunctionsApi attaches
+    // the header on every call), so it must not be left behind when enforcement
+    // is switched on.
+    "/refunds/markCounterReturn",
     "/discrepancies/resolve",
     "/staff/invite",
     "/notifications/broadcast",
@@ -955,6 +968,14 @@ app.use(
     "/settlements/list",
     "/settlements/csv",
     "/settlements/markPaid",
+    // Capture-resolution siblings: same brand-only partner client, same money
+    // surface. Enrolling them together prevents a future enforcement flip from
+    // leaving a settlement correction unprotected.
+    "/settlements/captureIssues",
+    "/settlements/resolveCapture",
+    "/settlements/resolveNotCaptured",
+    "/settlements/reconcileCaptureMonth",
+    "/settlements/retryCaptureRegeneration",
   ],
   requireAppCheck
 );
@@ -1283,6 +1304,31 @@ app.post(
         scope: "refunds/dispose",
         message: "Failed to dispose refund request",
         code: "REFUND_DISPOSE_FAILED",
+      });
+    }
+  }
+);
+
+// Branch-scoped refund ledger read. `refunds/*` stays brand-only in Firestore
+// rules, so a till operator cannot read the counter-return row they must close
+// directly: this Admin-SDK route re-proves each row against its linked order
+// with the same branch guard money writes use. The body only narrows results;
+// no gateway ids are ever returned. Same staff roles as /refunds/dispose.
+app.post(
+  "/refunds/list",
+  requireAuth,
+  requireRole(["brand_owner", "developer", "support", "branch_owner", "branch_staff"]),
+  validateBody(listRefundsSchema),
+  async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await listRefundsForStaff({ ...req.body, caller: req.user });
+      res.status(200).json(result);
+    } catch (err: any) {
+      const status = staffErrorStatus(err, 500);
+      respondRouteError(res, err, status, {
+        scope: "refunds/list",
+        message: "Failed to list refund requests",
+        code: "REFUND_LIST_FAILED",
       });
     }
   }
