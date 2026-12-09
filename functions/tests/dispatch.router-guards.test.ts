@@ -170,7 +170,14 @@ beforeEach(() => {
   config.mock.shadowfaxDispatch = true;
   config.mock.porterDispatch = false;
   config.dispatch.fareConfirmDeltaInr = 20;
-  config.dispatch.quoteTimeoutMs = 6000;
+  // A cold, contended full-suite worker can spend seconds transforming the
+  // Porter adapter's lazy `porter.service` import. Under the 6s production
+  // budget that timed out and dropped the cheapest (Porter coverage) tier,
+  // leaving Borzo ₹64 vs Shadowfax ₹71 — a ₹7 delta below the ₹20 confirm
+  // floor, so the scenario precondition failed before the guard was reached.
+  // This harness issues no provider network calls; a generous budget only
+  // absorbs module-load contention and never changes the fare guard.
+  config.dispatch.quoteTimeoutMs = 30_000;
 
   for (const k of Object.keys(savedDocs)) delete savedDocs[k];
   // Canonical branch record: the pickup contact is resolved ONLY from
@@ -288,10 +295,14 @@ describe("DR7 fare-confirm gate measures the committed provider's fare (audit fi
   // that is never called.
   it("requires confirmation when the preferred provider is not the cheapest", async () => {
     const tiers = await rankedFares();
-    expect(tiers.length).toBeGreaterThanOrEqual(2);
+    expect(tiers.length).toBeGreaterThanOrEqual(3);
     const cheapest = tiers[0];
     const dearest = tiers[tiers.length - 1];
     expect(dearest.provider).not.toBe(cheapest.provider);
+    // The genuinely cheaper alternative is Porter's unkeyed coverage quote
+    // (₹49 here vs Borzo ₹64 / Shadowfax ₹71). Pin its presence so a dropped
+    // tier reads as a harness failure, not a misleading fare-delta failure.
+    expect(cheapest.provider).toBe("porter");
     // The mock harness books borzo/shadowfax via API; an unkeyed Porter only
     // reaches the DR8 manual lane, which is not the path under test.
     expect(["borzo", "shadowfax"]).toContain(dearest.provider);
@@ -390,5 +401,62 @@ describe("DR7 fare-confirm gate measures the committed provider's fare (audit fi
     const bookedDoc = docOf("ord_excluded_confirm");
     expect(bookedDoc.dispatchProvider).toBe(dearest.provider);
     expect(bookedDoc.deliveryStatus).toBe("dispatched");
+  });
+
+  it("books without confirmation when the preferred provider is cheaper within the threshold", async () => {
+    const tiers = await rankedFares();
+    const cheaper = tiers.find((t) => t.provider === "borzo");
+    if (!cheaper) throw new Error("Borzo quote missing from the fan-out");
+    const dearest = tiers[tiers.length - 1];
+    // Quoting the dearer fare but preferring a cheaper provider is a saving,
+    // not a fare drift: a sub-threshold delta must not ask for a sign-off.
+    const quotedFare = dearest.fare;
+    expect(dearest.fare - cheaper.fare).toBeLessThan(confirmThreshold(quotedFare));
+
+    seedOrder("ord_pref_cheaper");
+    const booked = await dispatchBook({
+      orderId: "ord_pref_cheaper",
+      quotedFare,
+      preferredProvider: cheaper.provider,
+    });
+    expect(booked.needsFareConfirm).toBeUndefined();
+    expect(booked).toMatchObject({ provider: cheaper.provider, status: "dispatched" });
+    expect(docOf("ord_pref_cheaper").dispatchProvider).toBe(cheaper.provider);
+  });
+
+  it("pins the boundary: at the fare threshold confirms, one rupee below does not", async () => {
+    const tiers = await rankedFares();
+    const dearest = tiers[tiers.length - 1];
+    const floor = config.dispatch.fareConfirmDeltaInr;
+    // At these fares the INR floor (not the 10% branch) is the threshold, so
+    // "exactly at" and "one rupee below" are exact, deterministic probes.
+    const atBoundaryFare = dearest.fare - floor;
+    expect(confirmThreshold(atBoundaryFare)).toBe(floor);
+    expect(dearest.fare - atBoundaryFare).toBe(floor);
+
+    seedOrder("ord_fare_at_boundary");
+    const atBoundary = await dispatchBook({
+      orderId: "ord_fare_at_boundary",
+      quotedFare: atBoundaryFare,
+      preferredProvider: dearest.provider,
+    });
+    expect(atBoundary).toMatchObject({
+      needsFareConfirm: true,
+      provider: dearest.provider,
+      quotedFare: atBoundaryFare,
+      newFare: dearest.fare,
+    });
+    expect(atBoundary.delta).toBeCloseTo(floor, 5);
+    expect(atBoundary.threshold).toBeCloseTo(floor, 5);
+    expect(docOf("ord_fare_at_boundary").deliveryStatus).toBeUndefined();
+
+    seedOrder("ord_fare_below_boundary");
+    const belowBoundary = await dispatchBook({
+      orderId: "ord_fare_below_boundary",
+      quotedFare: atBoundaryFare + 1,
+      preferredProvider: dearest.provider,
+    });
+    expect(belowBoundary.needsFareConfirm).toBeUndefined();
+    expect(belowBoundary).toMatchObject({ provider: dearest.provider, status: "dispatched" });
   });
 });
