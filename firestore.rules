@@ -452,7 +452,38 @@ service cloud.firestore {
         'petpoojaCancelSkippedReason', 'lastPetpoojaCancelError', 'kotCancelFailed',
         // The POS binding is the identity the cancel queue fences against.
         'petpoojaOrderId',
+        // 2026-12-09 allowlist audit: money/authority leaves that were missing
+        // from the old DENYLIST. `payment.*` needs LITERAL dotted names because
+        // diff().affectedKeys() reports leaf paths; naming the `payment` map
+        // alone does not cover them. A planted `payment.refundStatus:
+        // REFUNDING` suppresses the cancel-refund queue (cancelRefundObligation
+        // reads it), a planted `payment.status: completed` blocks COD OTP
+        // minting (deliveryOtp reads it), and the cash stamps below are the
+        // first-completion / settlement entry-month source of truth.
+        'payment.refundStatus', 'payment.status', 'payment.method',
+        'payment.razorpayOrderId', 'payment.cashCollectedPaise',
+        'cashCompletedAtMs', 'cashCollectedAt',
+        'refundObligation', 'cancelledFromStatus',
+        // Counter-UPI return total is not stored today; named so a future
+        // server write cannot silently become client-writable.
+        'counterUpiReturnedTotalPaise',
       ];
+    }
+
+    // 2026-12-09: the client `orders` update arms are now an ALLOWLIST.
+    // Enumeration source - both app repos were grepped for direct
+    // `updateDoc`/`setDoc`/merge writes to `orders`:
+    //   * Customer app `ordersService.setWhatsappOptIn` merge-writes exactly
+    //     `{whatsappOptIn, updatedAt}` - it keeps its own dedicated arm below.
+    //   * Partner app writes NO order fields directly; status, dispatch,
+    //     refunds, cash hand-over and OTP all go through callable server
+    //     endpoints (Admin SDK, which bypasses these rules by design).
+    //   * `notes` is the sole remaining operational edit that staff/brand
+    //     clients perform on an order directly (pinned by the rules suites).
+    // Any field not listed here - including fields added in future schema
+    // changes - is DENIED instead of defaulting to client-writable.
+    function orderClientWritableKeys() {
+      return ['notes'];
     }
 
     // M8 r4 â€” receipt evidence must stay UNCHANGED on client writes. Staff may
@@ -699,6 +730,8 @@ service cloud.firestore {
         // POST /orders/bumpStatus (scope check + audit record).
         !request.resource.data.diff(resource.data).affectedKeys().hasAny(['status']) &&
         !request.resource.data.diff(resource.data).affectedKeys().hasAny(orderServerOwnedKeys()) &&
+        // ALLOWLIST: only explicitly enumerated operational keys are writable.
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(orderClientWritableKeys()) &&
         orderReceiptEvidenceServerOwned()
       ) || (
         isBranchOwner() &&
@@ -710,6 +743,8 @@ service cloud.firestore {
         // status directly; letting the rule allow it bypassed that audit.
         !request.resource.data.diff(resource.data).affectedKeys().hasAny(['status']) &&
         !request.resource.data.diff(resource.data).affectedKeys().hasAny(orderServerOwnedKeys()) &&
+        // ALLOWLIST: only explicitly enumerated operational keys are writable.
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(orderClientWritableKeys()) &&
         orderReceiptEvidenceServerOwned()
       ) || (
         // F24: customers may NOT write order status at all. A direct
@@ -783,7 +818,10 @@ service cloud.firestore {
         && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
           // SEC-11: these never belong on a branch document any more. The
           // retired Route account id is refused too, so it cannot be re-planted.
-          'razorpayAccountId', 'petpooja', 'petpoojaStoreId', 'restIDs'
+          // `petpoojaRestId` is the legacy POS outlet id migrated into
+          // branch_secrets; without it here a client could re-plant the secret
+          // on a document every operator role can read.
+          'razorpayAccountId', 'petpooja', 'petpoojaStoreId', 'restIDs', 'petpoojaRestId'
         ])
         && (
           isBrandOwner() || (

@@ -190,6 +190,15 @@ describe("no client may write the identifiers onto a branch", () => {
     ).toBe(403);
   });
 
+  it("denies branch_staff and branch_owner re-planting the legacy petpoojaRestId", async () => {
+    expect(
+      await clientPatch("branches/branch_one", "petpoojaRestId", str("PP_LEGACY_STAFF"), TOKENS.ownStaff)
+    ).toBe(403);
+    expect(
+      await clientPatch("branches/branch_one", "petpoojaRestId", str("PP_LEGACY_OWNER"), TOKENS.ownOwner)
+    ).toBe(403);
+  });
+
   it("denies a branch staff member writing the secrets document", async () => {
     expect(
       await clientPatch("branch_secrets/branch_one", "petpoojaStoreId", str("PP_HIJACK"), TOKENS.ownStaff)
@@ -222,6 +231,12 @@ describe("the brand arm cannot re-plant the identifiers either", () => {
     ).toBe(403);
     expect(
       await clientPatch("branches/branch_one", "razorpayAccountId", str("acc_retired_1"), TOKENS.brand)
+    ).toBe(403);
+  });
+
+  it("denies the BRAND owner re-planting the legacy petpoojaRestId", async () => {
+    expect(
+      await clientPatch("branches/branch_one", "petpoojaRestId", str("PP_LEGACY_BRAND"), TOKENS.brand)
     ).toBe(403);
   });
 
