@@ -23,6 +23,11 @@ import { db } from "../../core/firebase";
  *                           removed (`src/` has no transfer writer), so this
  *                           is dropped rather than moved. The key is still
  *                           stripped so a legacy write cannot re-plant it.
+ *   - bank detail keys      franchise payout identity (beneficiaryName,
+ *                           accountNumber, ifsc, fundAccountId and their
+ *                           server stamps). Stored ONLY here, written by the
+ *                           brand-only /branches/bankDetails endpoint. Payouts
+ *                           are NOT implemented in this lane.
  *
  * Nothing in this module is dev-only: every branch read on the KOT, cancel,
  * menu-sync, stock and store-status paths goes through it, so a missing secret
@@ -39,6 +44,14 @@ export const BRANCH_SECRET_FIELDS = [
   "petpoojaRestId",
   "restIDs",
   "razorpayAccountId",
+  // Franchise bank details: brand-only, server-written. A client patch must
+  // never put an account number on the staff-readable branch directory.
+  "beneficiaryName",
+  "accountNumber",
+  "ifsc",
+  "fundAccountId",
+  "bankUpdatedAt",
+  "bankUpdatedByUid",
 ] as const;
 
 /**
@@ -255,7 +268,10 @@ export function branchSecretStripPatch(data: any): Record<string, unknown> {
  * `branch_secrets` and deletes them from the branch doc. It terminates after
  * one pass because the second write has no secret keys left.
  *
- * `razorpayAccountId` is stripped and NOT copied (retired, no reader).
+ * `razorpayAccountId` is stripped and NOT copied (retired, no reader). Bank
+ * detail keys are stripped and NOT copied either: a legitimate write goes
+ * through the brand-only validated/audited endpoint, never through a branch
+ * document, so a legacy client cannot smuggle in an unvalidated account.
  */
 export async function mirrorAndStripBranchSecrets(
   branchId: string,
@@ -299,4 +315,78 @@ export async function mirrorAndStripBranchSecrets(
   }
 
   return { mirrored, stripped };
+}
+
+// ---------------------------------------------------------------------------
+// Franchise bank details (storage only — NO payouts in this lane)
+// ---------------------------------------------------------------------------
+
+/** The three values a brand caller may set through /branches/bankDetails. */
+export interface BranchBankDetailsInput {
+  beneficiaryName: string;
+  accountNumber: string;
+  ifsc: string;
+}
+
+/** What is stored in `branch_secrets/{branchId}` (the full number stays server-side). */
+export interface StoredBranchBankDetails extends BranchBankDetailsInput {
+  fundAccountId?: string | null;
+  bankUpdatedAt?: unknown;
+  bankUpdatedByUid?: string | null;
+}
+
+/** Server-only, brand-only write. Never called from a client SDK. */
+export async function writeBranchBankDetails(
+  branchId: string,
+  details: BranchBankDetailsInput,
+  actorUid: string
+): Promise<void> {
+  if (!branchId || typeof branchId !== "string") throw new Error("branchId is required");
+  if (!actorUid || typeof actorUid !== "string") throw new Error("actorUid is required");
+  await db.collection(BRANCH_SECRETS).doc(branchId).set(
+    {
+      beneficiaryName: details.beneficiaryName,
+      accountNumber: details.accountNumber,
+      ifsc: details.ifsc,
+      // A changed account invalidates any previous RazorpayX fund account.
+      // Payout/fund-account creation is a DIFFERENT lane; this only clears a
+      // stale binding so a future payout cannot reuse credentials now replaced.
+      fundAccountId: FieldValue.delete(),
+      bankUpdatedAt: FieldValue.serverTimestamp(),
+      bankUpdatedByUid: actorUid,
+    },
+    { merge: true }
+  );
+}
+
+/** Only the last four digits ever leave the server. */
+export function maskAccountNumber(accountNumber: string): string {
+  const value = typeof accountNumber === "string" ? accountNumber.trim() : "";
+  if (value.length < 4) return "*".repeat(value.length);
+  return `****${value.slice(-4)}`;
+}
+
+/**
+ * Canonical bank read. A partial/unknown document is a MISS (fail closed):
+ * no caller ever receives a half-built identity or the raw account number.
+ */
+export async function loadBranchBankDetails(branchId: string): Promise<StoredBranchBankDetails | null> {
+  if (!branchId || typeof branchId !== "string") return null;
+  const snap = await db.collection(BRANCH_SECRETS).doc(branchId).get();
+  if (!snap?.exists) return null;
+  const data = (snap.data() || {}) as Record<string, unknown>;
+  if (
+    typeof data.beneficiaryName !== "string" ||
+    typeof data.accountNumber !== "string" ||
+    typeof data.ifsc !== "string"
+  ) return null;
+  return {
+    beneficiaryName: data.beneficiaryName,
+    accountNumber: data.accountNumber,
+    ifsc: data.ifsc,
+    fundAccountId: typeof data.fundAccountId === "string" ? data.fundAccountId : null,
+    bankUpdatedAt: data.bankUpdatedAt,
+    bankUpdatedByUid:
+      typeof data.bankUpdatedByUid === "string" ? data.bankUpdatedByUid : null,
+  };
 }

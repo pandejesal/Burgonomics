@@ -109,6 +109,15 @@ import {
   summariseStockItemRef,
 } from "./modules/petpooja/item86ingSync";
 import { auditPetpoojaWebhook } from "./modules/petpooja/webhookAudit";
+// Franchise bank identity: brand-only storage endpoints. This module does NOT
+// pay out or create RazorpayX fund accounts (separate lane).
+import {
+  branchBankDetailsSchema,
+  branchBankDetailsQuerySchema,
+  BranchBankDetailsError,
+  setBranchBankDetails,
+  getBranchBankDetails,
+} from "./modules/branches/bankDetails";
 import {
   syncAllBranchesPetpoojaMenu,
   retryPendingPetpoojaOrdersWorker,
@@ -1445,6 +1454,62 @@ app.post(
         scope: "notifications/broadcast",
         message: "Failed to send broadcast",
         code: "BROADCAST_FAILED",
+      });
+    }
+  }
+);
+
+// ==========================================
+// Franchise bank details — BRAND ONLY (storage, no payouts)
+// ==========================================
+//
+// `branches/*` is readable by every staff role, so bank identity lives only in
+// `branch_secrets/{branchId}` and only these two routes may touch it. Both use
+// the same brand gate as the other privileged ops routes; the service also
+// checks the branch exists, stamps the actor/timestamp, writes an audit row
+// without the account number, and returns ONLY a masked account on reads.
+
+app.post(
+  "/branches/bankDetails",
+  requireAuth,
+  requireRole(["brand_owner", "developer"]),
+  validateBody(branchBankDetailsSchema),
+  async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await setBranchBankDetails(req.body, String(req.user?.uid ?? ""));
+      res.status(200).json(result);
+    } catch (err: unknown) {
+      const status = err instanceof BranchBankDetailsError ? err.statusCode : 500;
+      respondRouteError(res, err, status, {
+        scope: "branches/bankDetails",
+        message: "Failed to store branch bank details",
+        code: "BRANCH_BANK_DETAILS_FAILED",
+      });
+    }
+  }
+);
+
+app.get(
+  "/branches/bankDetails",
+  requireAuth,
+  requireRole(["brand_owner", "developer"]),
+  async (req: AuthenticatedRequest, res) => {
+    const parsed = branchBankDetailsQuerySchema.safeParse(req.query);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: "Invalid query",
+        details: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`),
+      });
+      return;
+    }
+    try {
+      res.status(200).json(await getBranchBankDetails(parsed.data.branchId));
+    } catch (err: unknown) {
+      const status = err instanceof BranchBankDetailsError ? err.statusCode : 500;
+      respondRouteError(res, err, status, {
+        scope: "branches/bankDetails",
+        message: "Failed to read branch bank details",
+        code: "BRANCH_BANK_DETAILS_READ_FAILED",
       });
     }
   }

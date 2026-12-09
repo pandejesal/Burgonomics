@@ -345,3 +345,57 @@ describe("branch create cannot pre-open the customer gate", () => {
     ).toBe(403);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Franchise bank details — an account number on a `branches` document would be
+// readable by EVERY isStaff() role. Rules must refuse it for every caller,
+// including brand; the canonical copy lives in brand-only `branch_secrets`.
+// ---------------------------------------------------------------------------
+describe("bank details can never be planted on a branch", () => {
+  const BANK_FIELDS: Array<[string, any]> = [
+    ["beneficiaryName", str("Franchisee One")],
+    ["accountNumber", str("1234567890123456")],
+    ["ifsc", str("HDFC0001234")],
+    ["fundAccountId", str("fa_1")],
+    ["bankUpdatedAt", str("2026-01-01T00:00:00Z")],
+    ["bankUpdatedByUid", str(BRAND)],
+  ];
+
+  it("denies branch staff, branch owner and brand patches of every bank field", async () => {
+    for (const [field, value] of BANK_FIELDS) {
+      expect(await clientPatch("branches/branch_one", field, value, TOKENS.ownStaff)).toBe(403);
+      expect(await clientPatch("branches/branch_one", field, value, TOKENS.ownOwner)).toBe(403);
+      expect(await clientPatch("branches/branch_one", field, value, TOKENS.brand)).toBe(403);
+    }
+  });
+
+  it("denies planting bank fields at branch creation", async () => {
+    expect(
+      await clientCreate(
+        "branches",
+        "branch_born_with_account",
+        {
+          name: str("New Outlet"),
+          active: bool(false),
+          accountNumber: str("1234567890123456"),
+        },
+        TOKENS.brand
+      )
+    ).toBe(403);
+  });
+
+  it("allows the brand to write bank fields to the canonical secrets document", async () => {
+    expect(
+      await clientPatch("branch_secrets/branch_one", "accountNumber", str("1234567890123456"), TOKENS.brand)
+    ).toBe(200);
+    expect(
+      await clientPatch("branch_secrets/branch_one", "ifsc", str("HDFC0001234"), TOKENS.brand)
+    ).toBe(200);
+  });
+
+  it("still denies non-brand callers the canonical secrets document", async () => {
+    expect(await read("branch_secrets/branch_one", TOKENS.ownStaff)).toBe(403);
+    expect(await read("branch_secrets/branch_one", TOKENS.ownOwner)).toBe(403);
+    expect(await read("branch_secrets/branch_one", TOKENS.otherStaff)).toBe(403);
+  });
+});

@@ -182,6 +182,13 @@ describe("mirror and strip", () => {
       "petpoojaRestId",
       "restIDs",
       "razorpayAccountId",
+      // Franchise bank identity: branch_secrets only, brand/server written.
+      "beneficiaryName",
+      "accountNumber",
+      "ifsc",
+      "fundAccountId",
+      "bankUpdatedAt",
+      "bankUpdatedByUid",
     ]);
   });
 
@@ -286,5 +293,57 @@ describe("extract / strip helpers", () => {
       "restIDs",
     ]);
     expect(patch.name).toBeUndefined();
+  });
+
+  it("strips bank fields planted on a branch and does NOT mirror them", async () => {
+    const planted = {
+      name: "Surat",
+      beneficiaryName: "Franchisee",
+      accountNumber: "1234567890123456",
+      ifsc: "HDFC0001234",
+      fundAccountId: "fa_stale",
+      bankUpdatedAt: "2026-01-01T00:00:00Z",
+      bankUpdatedByUid: "uid_brand",
+    };
+    store.set("branches/b1", planted);
+    const result = await mirrorAndStripBranchSecrets("b1", null, store.get("branches/b1"));
+    expect(result.stripped.sort()).toEqual([
+      "accountNumber",
+      "bankUpdatedAt",
+      "bankUpdatedByUid",
+      "beneficiaryName",
+      "fundAccountId",
+      "ifsc",
+    ]);
+    expect(result.mirrored).toEqual([]); // only the validated endpoint writes them
+    expect(store.get("branch_secrets/b1")).toBeUndefined();
+    for (const key of BRANCH_SECRET_FIELDS) {
+      expect(store.get("branches/b1")?.[key]).toBeUndefined();
+    }
+    expect(store.get("branches/b1").name).toBe("Surat");
+  });
+
+  it("mirrors petpoojaRestId but NEVER bank fields from the same legacy branch", async () => {
+    const planted = {
+      name: "Surat",
+      petpoojaRestId: "rest_legacy_2",
+      beneficiaryName: "Franchisee",
+      accountNumber: "1234567890123456",
+      ifsc: "HDFC0001234",
+    };
+    store.set("branches/b1", planted);
+    const result = await mirrorAndStripBranchSecrets("b1", null, store.get("branches/b1"));
+
+    expect(result.mirrored).toContain("petpoojaRestId");
+    expect(result.mirrored).not.toContain("accountNumber");
+    expect(result.mirrored).not.toContain("ifsc");
+    expect(result.stripped).toEqual(
+      expect.arrayContaining(["petpoojaRestId", "beneficiaryName", "accountNumber", "ifsc"])
+    );
+    expect(store.get("branch_secrets/b1")).toMatchObject({ petpoojaRestId: "rest_legacy_2" });
+    expect(store.get("branch_secrets/b1").accountNumber).toBeUndefined();
+    for (const key of BRANCH_SECRET_FIELDS) {
+      expect(store.get("branches/b1")?.[key]).toBeUndefined();
+    }
   });
 });

@@ -33,6 +33,16 @@ describe("SEC-11 the identifiers are not on the branch document", () => {
     }
   });
 
+  it("refuses every franchise bank field on a branch write", () => {
+    const block = branchBlock();
+    for (const key of [
+      "'beneficiaryName'", "'accountNumber'", "'ifsc'", "'fundAccountId'",
+      "'bankUpdatedAt'", "'bankUpdatedByUid'",
+    ]) {
+      expect(block).toContain(key);
+    }
+  });
+
   it("has a brand-only branch_secrets collection", () => {
     const start = source.indexOf("match /branch_secrets/{branchId}");
     expect(start).toBeGreaterThan(-1);

@@ -775,9 +775,10 @@ service cloud.firestore {
     // SEC-11 (A3 finding 1, owner-approved split): a branch document is now
     // DISCOVERY DATA ONLY â€” name, city, address, phone, coordinates, hours and
     // the customer gate. The POS/payment identifiers that used to sit here
-    // (`petpooja`, `petpoojaStoreId`, `restIDs`, and the retired
-    // `razorpayAccountId`) moved to `branch_secrets/{branchId}`, which is
-    // brand-only. Firestore rules cannot mask a field, so the only way a
+    // (`petpooja`, `petpoojaStoreId`, `restIDs`, the retired
+    // `razorpayAccountId` and the franchise bank fields) moved to
+    // `branch_secrets/{branchId}`, which is brand-only. Firestore rules cannot
+    // mask a field, so the only way a
     // `branch_staff` could learn another outlet's payment routing or POS
     // binding was to keep those keys on a document every operator role can
     // read â€” that is what this split removes.
@@ -790,13 +791,29 @@ service cloud.firestore {
     // The keys themselves are refused on client writes below and stripped by
     // the `branches` onWrite mirror trigger if a legacy caller still sends one.
     match /branches/{branchId} {
+      // Brand-only secret keys, refused on BOTH arms of this collection. The
+      // bank fields join the POS identifiers: an account number on a branch
+      // would be readable by every `isStaff()` role. `petpoojaRestId` is the
+      // legacy POS outlet id migrated into branch_secrets; leaving it out
+      // would let a client re-plant that secret on a staff-readable branch.
+      // Creation is checked too, so a client cannot plant any of them at birth.
+      // The canonical home is `branch_secrets/{branchId}`, server-written only.
+      function branchSecretKeys() {
+        return [
+          'razorpayAccountId', 'petpooja', 'petpoojaStoreId', 'petpoojaRestId', 'restIDs',
+          'beneficiaryName', 'accountNumber', 'ifsc', 'fundAccountId',
+          'bankUpdatedAt', 'bankUpdatedByUid'
+        ];
+      }
+
       allow read: if isStaff();
       // Review-5 finding 5: creation cannot pre-open the gate. A branch is born
       // in a launch lifecycle and activated through POST
       // /stores/setOperatingStatus (see branchGateFieldsAbsentOnCreate).
       allow create: if isBrandOwner()
         && storeStatusMarkerAbsentOnCreate()
-        && branchGateFieldsAbsentOnCreate();
+        && branchGateFieldsAbsentOnCreate()
+        && !request.resource.data.keys().hasAny(branchSecretKeys());
       // C11 round C: an active staff close may only be resolved by the server
       // route, never by a client "open"/"busy" save or a full replace that drops
       // the marker. G4: nor by clearing the marker itself.
@@ -815,14 +832,7 @@ service cloud.firestore {
       // may not move them (see the scoped arm below).
       allow update: if storeStatusMarkerUnchanged() && !branchReopenOnUpdate()
         && branchGateFieldsUnchanged()
-        && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
-          // SEC-11: these never belong on a branch document any more. The
-          // retired Route account id is refused too, so it cannot be re-planted.
-          // `petpoojaRestId` is the legacy POS outlet id migrated into
-          // branch_secrets; without it here a client could re-plant the secret
-          // on a document every operator role can read.
-          'razorpayAccountId', 'petpooja', 'petpoojaStoreId', 'restIDs', 'petpoojaRestId'
-        ])
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(branchSecretKeys())
         && (
           isBrandOwner() || (
             ownsBranch(branchId) &&
@@ -838,9 +848,10 @@ service cloud.firestore {
     }
 
     // SEC-11: the brand-only half of an outlet â€” the Petpooja outlet binding,
-    // the vendor credential map and the legacy restID list. Nothing outside the
-    // brand roles may read OR write it; the customer app has no path to it and
-    // branch operators only ever needed the display fields above. Server code
+    // the vendor credential map, the legacy restID list and the franchise bank
+    // details. Nothing outside the brand roles may read OR write it; the
+    // customer app has no path to it and branch operators only ever needed the
+    // display fields above. Server code
     // reads it through the Admin SDK (`modules/branches/branchSecrets.ts`,
     // which keeps a legacy read of `branches/*` until the migration lands).
     match /branch_secrets/{branchId} {
