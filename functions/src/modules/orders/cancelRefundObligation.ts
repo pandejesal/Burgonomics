@@ -552,6 +552,9 @@ export async function ensureCancelledPaidRefundObligation(params: {
               alreadyRefundedPaise: plan.refundedPaise,
               gatewayStatus: "awaiting_counter_return",
               returnedPaise: FieldValue.delete(),
+              // The completed segment's method goes with it; the per-segment
+              // history in `counterReturns` (incl. each returnMethod) survives.
+              returnMethod: FieldValue.delete(),
               completedAt: FieldValue.delete(),
               counterReturn: FieldValue.delete(),
               // Clear the prior return's attribution so the NEXT staff return

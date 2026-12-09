@@ -467,6 +467,7 @@ service cloud.firestore {
         // Counter-UPI return total is not stored today; named so a future
         // server write cannot silently become client-writable.
         'counterUpiReturnedTotalPaise',
+        'counterUpiReturnMethod',
       ];
     }
 

@@ -151,11 +151,12 @@ beforeEach(() => {
 });
 
 describe("POST /refunds/markCounterReturn — service contract", () => {
-  it("completes a partial till return and records the shared receipt fields", async () => {
+  it("completes a partial UPI till return and records the method on the row and the order marker", async () => {
     seed();
     const result = await markCounterUpiReturn({
       refundId: REFUND_ID,
       returnedPaise: 2_500,
+      method: "upi",
       note: "returned at till",
       caller: staff,
     });
@@ -165,6 +166,7 @@ describe("POST /refunds/markCounterReturn — service contract", () => {
       refundId: REFUND_ID,
       orderId: ORDER_ID,
       returnedPaise: 2_500,
+      returnMethod: "upi",
       outstandingBeforePaise: 10_900,
       outstandingPaise: 8_400,
       fullyReturned: false,
@@ -173,13 +175,17 @@ describe("POST /refunds/markCounterReturn — service contract", () => {
       status: "COMPLETED",
       amountPaise: 2_500,
       returnedPaise: 2_500,
+      returnMethod: "upi",
       processedBy: "staff_1",
       note: "returned at till",
       gatewayStatus: "counter_returned",
+      counterReturn: { returnMethod: "upi" },
+      counterReturns: { "10900:2500:upi": { returnedPaise: 2_500, returnMethod: "upi" } },
     });
     expect(h.orders.get(ORDER_ID)).toMatchObject({
       refundedTotalPaise: 2_500,
       refundLedger: { [REFUND_ID]: 2_500 },
+      counterUpiReturnMethod: "upi",
     });
     expect(h.orders.get(ORDER_ID).payment.refundStatus).toBe("PENDING_APPROVAL");
     expect(h.audits).toHaveLength(1);
@@ -188,8 +194,33 @@ describe("POST /refunds/markCounterReturn — service contract", () => {
       targetType: "refund",
       targetId: REFUND_ID,
       actorUid: "staff_1",
-      metadata: { orderId: ORDER_ID, returnedPaise: 2_500, outstandingPaise: 8_400 },
+      metadata: { orderId: ORDER_ID, returnMethod: "upi", returnedPaise: 2_500, outstandingPaise: 8_400 },
     });
+    expect(h.audits[0].metadata).not.toHaveProperty("note");
+  });
+
+  it("completes a cash till return and records the method the same way", async () => {
+    seed();
+    const result = await markCounterUpiReturn({
+      refundId: REFUND_ID,
+      returnedPaise: 2_500,
+      method: "cash",
+      caller: staff,
+    });
+
+    expect(result).toMatchObject({ returnMethod: "cash", outstandingPaise: 8_400 });
+    expect(h.refunds.get(REFUND_ID)).toMatchObject({
+      status: "COMPLETED",
+      returnMethod: "cash",
+      counterReturn: { returnMethod: "cash" },
+      counterReturns: { "10900:2500:cash": { returnedPaise: 2_500, returnMethod: "cash" } },
+    });
+    expect(h.orders.get(ORDER_ID)).toMatchObject({
+      refundedTotalPaise: 2_500,
+      counterUpiReturnMethod: "cash",
+    });
+    expect(h.audits).toHaveLength(1);
+    expect(h.audits[0].metadata).toMatchObject({ returnMethod: "cash" });
     expect(h.audits[0].metadata).not.toHaveProperty("note");
   });
 
@@ -198,9 +229,11 @@ describe("POST /refunds/markCounterReturn — service contract", () => {
     const result = await markCounterUpiReturn({
       refundId: REFUND_ID,
       returnedPaise: 10_900,
+      method: "upi",
       caller: staff,
     });
-    expect(result).toMatchObject({ outstandingPaise: 0, fullyReturned: true });
+    expect(result).toMatchObject({ outstandingPaise: 0, fullyReturned: true, returnMethod: "upi" });
+    expect(h.orders.get(ORDER_ID).counterUpiReturnMethod).toBe("upi");
     expect(h.orders.get(ORDER_ID).payment.refundStatus).toBe("REFUNDED");
     expect(h.orders.get(ORDER_ID).refundObligation).toMatchObject({
       status: "COMPLETED",
@@ -212,7 +245,7 @@ describe("POST /refunds/markCounterReturn — service contract", () => {
   it("refuses a return larger than the outstanding amount", async () => {
     seed();
     await expect(
-      markCounterUpiReturn({ refundId: REFUND_ID, returnedPaise: 10_901, caller: staff })
+      markCounterUpiReturn({ refundId: REFUND_ID, returnedPaise: 10_901, method: "upi", caller: staff })
     ).rejects.toMatchObject({
       code: "COUNTER_RETURN_EXCEEDS_OUTSTANDING",
       statusCode: 422,
@@ -225,19 +258,19 @@ describe("POST /refunds/markCounterReturn — service contract", () => {
   it("refuses a gateway row or a non-PENDING row", async () => {
     seed({ paymentId: "pay_live_1" });
     await expect(
-      markCounterUpiReturn({ refundId: REFUND_ID, returnedPaise: 100, caller: staff })
+      markCounterUpiReturn({ refundId: REFUND_ID, returnedPaise: 100, method: "cash", caller: staff })
     ).rejects.toMatchObject({ code: "COUNTER_RETURN_NOT_COUNTER_UPI", statusCode: 409 });
 
     seed({ status: "APPROVED" });
     await expect(
-      markCounterUpiReturn({ refundId: REFUND_ID, returnedPaise: 100, caller: staff })
+      markCounterUpiReturn({ refundId: REFUND_ID, returnedPaise: 100, method: "cash", caller: staff })
     ).rejects.toMatchObject({ code: "COUNTER_RETURN_NOT_PENDING", statusCode: 409 });
     expect(h.orders.get(ORDER_ID).refundedTotalPaise).toBeUndefined();
   });
 
   it("dedupes an exact state+amount replay; a different amount is a new return", async () => {
     seed();
-    const input = { refundId: REFUND_ID, returnedPaise: 2_500, caller: staff };
+    const input = { refundId: REFUND_ID, returnedPaise: 2_500, method: "upi" as const, caller: staff };
     const first = await markCounterUpiReturn(input);
     const replay = await markCounterUpiReturn({
       ...input,
@@ -249,7 +282,7 @@ describe("POST /refunds/markCounterReturn — service contract", () => {
     expect(h.audits).toHaveLength(1);
 
     // Distinct amount from the SAME state is a distinct action, not a replay.
-    const extra = await markCounterUpiReturn({ refundId: REFUND_ID, returnedPaise: 100, caller: staff });
+    const extra = await markCounterUpiReturn({ refundId: REFUND_ID, returnedPaise: 100, method: "upi", caller: staff });
     expect(extra).toMatchObject({
       outstandingBeforePaise: 8_400,
       outstandingPaise: 8_300,
@@ -260,6 +293,79 @@ describe("POST /refunds/markCounterReturn — service contract", () => {
     expect(h.audits).toHaveLength(2);
   });
 
+  it("replaying the same state and method writes nothing at all", async () => {
+    seed();
+    const first = await markCounterUpiReturn({
+      refundId: REFUND_ID,
+      returnedPaise: 2_500,
+      method: "cash",
+      caller: staff,
+    });
+    const refundBefore = structuredClone(h.refunds.get(REFUND_ID));
+    const orderBefore = structuredClone(h.orders.get(ORDER_ID));
+
+    const replay = await markCounterUpiReturn({
+      refundId: REFUND_ID,
+      returnedPaise: 2_500,
+      method: "cash",
+      expectedOutstandingPaise: first.outstandingBeforePaise,
+      caller: staff,
+    });
+    expect(replay).toEqual(first);
+    expect(h.refunds.get(REFUND_ID)).toEqual(refundBefore);
+    expect(h.orders.get(ORDER_ID)).toEqual(orderBefore);
+    expect(h.audits).toHaveLength(1);
+  });
+
+  it("replaying the same state under a DIFFERENT method is a 409 conflict, not an overwrite", async () => {
+    seed();
+    const first = await markCounterUpiReturn({
+      refundId: REFUND_ID,
+      returnedPaise: 2_500,
+      method: "upi",
+      caller: staff,
+    });
+    const refundBefore = structuredClone(h.refunds.get(REFUND_ID));
+    const orderBefore = structuredClone(h.orders.get(ORDER_ID));
+
+    await expect(
+      markCounterUpiReturn({
+        refundId: REFUND_ID,
+        returnedPaise: 2_500,
+        method: "cash",
+        expectedOutstandingPaise: first.outstandingBeforePaise,
+        caller: staff,
+      })
+    ).rejects.toMatchObject({ code: "COUNTER_RETURN_METHOD_CONFLICT", statusCode: 409 });
+    expect(h.refunds.get(REFUND_ID)).toEqual(refundBefore);
+    expect(h.orders.get(ORDER_ID)).toEqual(orderBefore);
+    expect(h.refunds.get(REFUND_ID).returnMethod).toBe("upi");
+    expect(h.orders.get(ORDER_ID).counterUpiReturnMethod).toBe("upi");
+    expect(h.audits).toHaveLength(1);
+  });
+
+  it("refuses a method-less or unknown-method direct service call", async () => {
+    seed();
+    await expect(
+      markCounterUpiReturn({
+        refundId: REFUND_ID,
+        returnedPaise: 100,
+        method: undefined as unknown as "upi",
+        caller: staff,
+      })
+    ).rejects.toMatchObject({ code: "COUNTER_RETURN_METHOD_INVALID", statusCode: 400 });
+    await expect(
+      markCounterUpiReturn({
+        refundId: REFUND_ID,
+        returnedPaise: 100,
+        method: "card" as unknown as "upi",
+        caller: staff,
+      })
+    ).rejects.toMatchObject({ code: "COUNTER_RETURN_METHOD_INVALID", statusCode: 400 });
+    expect(h.refunds.get(REFUND_ID).status).toBe("PENDING");
+    expect(h.audits).toHaveLength(0);
+  });
+
   it("applies two equal-paise partial returns from different outstanding states", async () => {
     seed({ amountPaise: 35_000, capturedPaise: 35_000 });
     h.orders.get(ORDER_ID).counterUpiCollectedPaise = 35_000;
@@ -268,6 +374,7 @@ describe("POST /refunds/markCounterReturn — service contract", () => {
     const first = await markCounterUpiReturn({
       refundId: REFUND_ID,
       returnedPaise: 12_500,
+      method: "upi",
       note: "first counter hand-back",
       caller: staff,
     });
@@ -276,6 +383,7 @@ describe("POST /refunds/markCounterReturn — service contract", () => {
       refundId: REFUND_ID,
       orderId: ORDER_ID,
       returnedPaise: 12_500,
+      returnMethod: "upi",
       outstandingBeforePaise: 35_000,
       outstandingPaise: 22_500,
       fullyReturned: false,
@@ -285,17 +393,25 @@ describe("POST /refunds/markCounterReturn — service contract", () => {
       await markCounterUpiReturn({
         refundId: REFUND_ID,
         returnedPaise: 12_500,
+        method: "upi",
         expectedOutstandingPaise: first.outstandingBeforePaise,
         caller: staff,
       })
     ).toEqual(first);
     expect(h.audits).toHaveLength(1);
 
-    // Same amount, DIFFERENT outstanding: a second legitimate return.
+    // Same amount, DIFFERENT outstanding: a second legitimate return — its
+    // method is recorded on ITS segment, the first segment keeps "upi".
     const second = await markCounterUpiReturn({
       refundId: REFUND_ID,
       returnedPaise: 12_500,
+      method: "cash",
       caller: { ...staff, uid: "staff_2" },
+    });
+    expect(second).toMatchObject({ returnMethod: "cash" });
+    expect(h.refunds.get(REFUND_ID).counterReturns).toMatchObject({
+      "35000:12500:upi": { returnMethod: "upi" },
+      "22500:12500:cash": { returnMethod: "cash" },
     });
     expect(second).toMatchObject({
       outstandingBeforePaise: 22_500,
@@ -320,6 +436,7 @@ describe("POST /refunds/markCounterReturn — service contract", () => {
     const first = await markCounterUpiReturn({
       refundId: REFUND_ID,
       returnedPaise: 12_500,
+      method: "upi",
       outstandingBeforePaise: 35_000,
       caller: staff,
     });
@@ -328,6 +445,7 @@ describe("POST /refunds/markCounterReturn — service contract", () => {
     const retry = await markCounterUpiReturn({
       refundId: REFUND_ID,
       returnedPaise: 12_500,
+      method: "upi",
       outstandingBeforePaise: 35_000,
       caller: staff,
     });
@@ -338,6 +456,7 @@ describe("POST /refunds/markCounterReturn — service contract", () => {
     const second = await markCounterUpiReturn({
       refundId: REFUND_ID,
       returnedPaise: 12_500,
+      method: "upi",
       outstandingBeforePaise: 22_500,
       caller: { ...staff, uid: "staff_2" },
     });
@@ -355,6 +474,7 @@ describe("POST /refunds/markCounterReturn — service contract", () => {
       markCounterUpiReturn({
         refundId: REFUND_ID,
         returnedPaise: 100,
+        method: "upi",
         expectedOutstandingPaise: 9_999,
         caller: staff,
       })
@@ -369,6 +489,7 @@ describe("POST /refunds/markCounterReturn — service contract", () => {
       markCounterUpiReturn({
         refundId: REFUND_ID,
         returnedPaise: 100,
+        method: "upi",
         caller: { ...staff, branchIds: ["b2"] },
       })
     ).rejects.toThrow(/Forbidden/);
@@ -381,6 +502,7 @@ describe("POST /refunds/markCounterReturn — service contract", () => {
     await markCounterUpiReturn({
       refundId: REFUND_ID,
       returnedPaise: 2_500,
+      method: "upi",
       note: "first till return",
       caller: staff,
     });
@@ -406,15 +528,22 @@ describe("POST /refunds/markCounterReturn — service contract", () => {
       ownership: "machine",
       channel: "counter_upi",
     });
-    for (const stale of ["counterReturn", "returnedPaise", "completedAt", "note", "processedBy"]) {
+    for (const stale of ["counterReturn", "returnedPaise", "returnMethod", "completedAt", "note", "processedBy"]) {
       expect(h.refunds.get(REFUND_ID)).not.toHaveProperty(stale);
     }
+    // …but each recorded segment keeps ITS method in the replay history.
+    expect(h.refunds.get(REFUND_ID).counterReturns).toMatchObject({
+      "10900:2500:upi": { returnedPaise: 2_500, returnMethod: "upi" },
+    });
 
     // The remainder is disposed through the SAME endpoint by a different staff
-    // member; the ledger entry accumulates instead of overwriting 2 500.
+    // member; the ledger entry accumulates instead of overwriting 2 500. The
+    // customer chose cash for the remainder — a different state, so no
+    // conflict, and both segments keep their own method.
     const second = await markCounterUpiReturn({
       refundId: REFUND_ID,
       returnedPaise: 8_400,
+      method: "cash",
       caller: { ...staff, uid: "staff_2" },
     });
     expect(second).toEqual({
@@ -422,6 +551,7 @@ describe("POST /refunds/markCounterReturn — service contract", () => {
       refundId: REFUND_ID,
       orderId: ORDER_ID,
       returnedPaise: 8_400,
+      returnMethod: "cash",
       outstandingBeforePaise: 8_400,
       outstandingPaise: 0,
       fullyReturned: true,
@@ -429,12 +559,19 @@ describe("POST /refunds/markCounterReturn — service contract", () => {
     expect(h.orders.get(ORDER_ID)).toMatchObject({
       refundedTotalPaise: 10_900,
       refundLedger: { [REFUND_ID]: 10_900 },
+      counterUpiReturnMethod: "cash",
     });
     expect(h.orders.get(ORDER_ID).payment.refundStatus).toBe("REFUNDED");
     expect(h.refunds.get(REFUND_ID)).toMatchObject({
       status: "COMPLETED",
       amountPaise: 8_400,
+      returnMethod: "cash",
+      counterReturn: { returnMethod: "cash" },
       processedBy: "staff_2",
+      counterReturns: {
+        "10900:2500:upi": { returnedPaise: 2_500, returnMethod: "upi" },
+        "8400:8400:cash": { returnedPaise: 8_400, returnMethod: "cash" },
+      },
     });
     expect(h.refunds.get(REFUND_ID)).not.toHaveProperty("note");
     expect([...h.refunds.keys()]).toEqual([REFUND_ID]);
@@ -483,32 +620,56 @@ describe("POST /refunds/markCounterReturn — route + schema wiring", () => {
   });
 
   it("validates integer positive paise and a bounded optional note", () => {
-    expect(markCounterReturnSchema.safeParse({ refundId: REFUND_ID, returnedPaise: 1 }).success).toBe(true);
+    expect(
+      markCounterReturnSchema.safeParse({ refundId: REFUND_ID, returnedPaise: 1, method: "upi" }).success
+    ).toBe(true);
     expect(
       markCounterReturnSchema.safeParse({
         refundId: REFUND_ID,
         returnedPaise: 1.5,
+        method: "upi",
       }).success
     ).toBe(false);
-    expect(markCounterReturnSchema.safeParse({ refundId: REFUND_ID, returnedPaise: 0 }).success).toBe(false);
+    expect(
+      markCounterReturnSchema.safeParse({ refundId: REFUND_ID, returnedPaise: 0, method: "upi" }).success
+    ).toBe(false);
     expect(
       markCounterReturnSchema.safeParse({
         refundId: REFUND_ID,
         returnedPaise: 1,
+        method: "upi",
         note: "x".repeat(201),
       }).success
     ).toBe(false);
+  });
+
+  it("requires method to be exactly \"upi\" or \"cash\"", () => {
+    // Missing method is a 400 at validateBody — HOW the money went back is not optional.
+    expect(markCounterReturnSchema.safeParse({ refundId: REFUND_ID, returnedPaise: 1 }).success).toBe(false);
+    for (const method of ["card", "UPI", "Cash", "", "upi ", 123, null]) {
+      expect(
+        markCounterReturnSchema.safeParse({ refundId: REFUND_ID, returnedPaise: 1, method }).success,
+        `method=${String(method)}`
+      ).toBe(false);
+    }
+    for (const method of ["upi", "cash"] as const) {
+      const parsed = markCounterReturnSchema.safeParse({ refundId: REFUND_ID, returnedPaise: 1, method });
+      expect(parsed.success).toBe(true);
+      if (parsed.success) expect(parsed.data.method).toBe(method);
+    }
   });
 
   it("accepts canonical state and the shipped-client alias, rejecting conflicts", () => {
     const canonical = markCounterReturnSchema.safeParse({
       refundId: REFUND_ID,
       returnedPaise: 100,
+      method: "cash",
       expectedOutstandingPaise: 10_900,
     });
     const alias = markCounterReturnSchema.safeParse({
       refundId: REFUND_ID,
       returnedPaise: 100,
+      method: "cash",
       outstandingBeforePaise: 10_900,
     });
     expect(canonical.success).toBe(true);
@@ -518,6 +679,7 @@ describe("POST /refunds/markCounterReturn — route + schema wiring", () => {
       markCounterReturnSchema.safeParse({
         refundId: REFUND_ID,
         returnedPaise: 100,
+        method: "cash",
         expectedOutstandingPaise: 10_900,
         outstandingBeforePaise: 10_900,
       }).success
@@ -527,6 +689,7 @@ describe("POST /refunds/markCounterReturn — route + schema wiring", () => {
       markCounterReturnSchema.safeParse({
         refundId: REFUND_ID,
         returnedPaise: 100,
+        method: "cash",
         expectedOutstandingPaise: 10_900,
         outstandingBeforePaise: 8_400,
       }).success

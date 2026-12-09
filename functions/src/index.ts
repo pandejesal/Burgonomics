@@ -1357,8 +1357,10 @@ app.post(
 );
 
 // Counter-UPI till return: staff closes a PENDING counter return row by
-// recording money handed back at the outlet. NEVER a gateway payout — the row
-// carries no payment id by design. Role stack matches /refunds/dispose; the
+// recording money handed back at the outlet, plus HOW (the customer's choice:
+// "upi" back through UPI or "cash" at the counter — required by the schema and
+// part of the replay identity). NEVER a gateway payout — the row carries no
+// payment id by design. Role stack matches /refunds/dispose; the
 // service additionally enforces branch scope on the linked order and refuses
 // over-returns/non-counter/non-PENDING rows with 404/409/422. The response
 // carries `outstandingBeforePaise` so the client can key retries on state,

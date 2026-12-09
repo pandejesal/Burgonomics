@@ -186,7 +186,9 @@ export const listRefundsSchema = z.object({
 
 /**
  * Counter-UPI till return. No gateway id is accepted: this endpoint only
- * closes a human-review row by recording cash returned at the outlet.
+ * closes a human-review row by recording money returned at the outlet. The
+ * customer chose HOW it came back — `method` ("upi" back through UPI, or
+ * "cash" handed over at the counter) is REQUIRED so the receipt can say which.
  */
 const optionalOutstandingState = z.number().int().nonnegative().optional();
 
@@ -200,6 +202,8 @@ export const markCounterReturnSchema = z
   .object({
     refundId: nonEmptyString,
     returnedPaise: z.number().int().positive(),
+    /** HOW the money went back, at the customer's choice. Part of the replay identity. */
+    method: z.enum(["upi", "cash"]),
     note: z.string().max(200).optional(),
     /** State part of the idempotency key, echoed from the previous response. */
     expectedOutstandingPaise: optionalOutstandingState,

@@ -138,6 +138,7 @@ const DENIED_FIELDS: Array<[string, unknown]> = [
   ["counterUpiCollectedPaise", num(99_999)],
   ["counterUpiCompletedAtMs", num(1_700_000_000_000)],
   ["counterUpiReturnedTotalPaise", num(99_999)],
+  ["counterUpiReturnMethod", str("cash")],
   ["settlementEffectiveAtMs", num(1_700_000_000_000)],
   ["refundedTotalPaise", num(99_999)],
   ["refundLedger", map({ forged: num(99_999) })],
@@ -167,6 +168,14 @@ describe("orders client updates are an ALLOWLIST (emulator)", () => {
     for (const [fieldPath, value] of DENIED_FIELDS) {
       expect(await patchField(`orders/${ORDER}`, token, fieldPath, value), fieldPath).toBe(403);
     }
+  });
+
+  it("branch_owner and branch_staff cannot forge the counterUpiReturnMethod receipt marker", async () => {
+    // Server-written by the counter-return endpoint (customer's choice of UPI
+    // vs cash); reserved in orderServerOwnedKeys() next to its sibling
+    // counterUpiReturnedTotalPaise so the deny survives any allowlist change.
+    expect(await patchField(`orders/${ORDER}`, TOKENS.owner, "counterUpiReturnMethod", str("cash"))).toBe(403);
+    expect(await patchField(`orders/${ORDER}`, TOKENS.staff, "counterUpiReturnMethod", str("upi"))).toBe(403);
   });
 
   it.each(STAFF_ROLES)("%s cannot write an unenumerated operational field", async (_role, token) => {

@@ -7,8 +7,9 @@ import { refundedPaiseOf } from "../orders/cancelRefundObligation";
 
 /**
  * Counter-UPI till return: closes a PENDING human-review row by recording that
- * staff returned money at the outlet. NO gateway call and NO gateway id — the
- * row was deliberately created without one so a payout cannot be unlocked.
+ * staff returned money at the outlet, and HOW (customer's choice: back through
+ * UPI, or cash at the counter). NO gateway call and NO gateway id — the row was
+ * deliberately created without one so a payout cannot be unlocked.
  *
  * The order receipt fields written here are the SAME ones `refundedPaiseOf`
  * reads in cancelRefundObligation.ts (and therefore `completedAccounted` in
@@ -19,9 +20,14 @@ import { refundedPaiseOf } from "../orders/cancelRefundObligation";
  * as a human decision that owns ALL the money.
  */
 
+/** HOW a counter-UPI return was made, at the customer's choice. */
+export type CounterReturnMethod = "upi" | "cash";
+
 export interface MarkCounterReturnParams {
   refundId: string;
   returnedPaise: number;
+  /** Required: back through UPI, or cash handed over at the counter. */
+  method: CounterReturnMethod;
   note?: string;
   /** Canonical state part of the client idempotency key. */
   expectedOutstandingPaise?: number;
@@ -37,6 +43,8 @@ export interface CounterReturnResult {
   refundId: string;
   orderId: string;
   returnedPaise: number;
+  /** The method this return was recorded under (also part of the replay identity). */
+  returnMethod: CounterReturnMethod;
   /** Outstanding BEFORE this return — the state part of the idempotency key. */
   outstandingBeforePaise: number;
   /** Still owed AFTER this return; 0 when `fullyReturned` is true. */
@@ -53,6 +61,10 @@ interface TransactionOutcome {
 
 function fail(code: string, message: string, status: number): never {
   throw serviceError(code, message, status);
+}
+
+function isCounterReturnMethod(value: unknown): value is CounterReturnMethod {
+  return value === "upi" || value === "cash";
 }
 
 /** Same receipt math as `num()` in refundedPaiseOf — positive integer paise. */
@@ -89,14 +101,26 @@ function isCounterUpiRow(row: any): boolean {
 
 /**
  * Idempotent by CUMULATIVE STATE, not by amount: the key is
- * (refundId, outstandingBeforePaise, returnedPaise). Two distinct returns of
- * the SAME paise against different outstanding balances both apply; an exact
- * replay of a recorded state returns the original result and writes nothing
- * (nor an audit row). Branch access is still checked on the replay.
+ * (refundId, outstandingBeforePaise, returnedPaise, method). Two distinct
+ * returns of the SAME paise against different outstanding balances both
+ * apply; an exact replay of a recorded state returns the original result and
+ * writes nothing (nor an audit row). The same state+amount replayed under a
+ * DIFFERENT method is a 409 conflict, never a silent overwrite. Branch access
+ * is still checked on the replay.
  */
 export async function markCounterUpiReturn(
   params: MarkCounterReturnParams
 ): Promise<CounterReturnResult> {
+  // The zod schema enforces this at the route boundary; repeat it here so a
+  // direct service caller cannot record a method-less return (the receipt
+  // marker and the replay identity both depend on it).
+  if (!isCounterReturnMethod(params.method)) {
+    fail(
+      "COUNTER_RETURN_METHOD_INVALID",
+      'Counter return method is required and must be "upi" or "cash".',
+      400
+    );
+  }
   const db = params.db || defaultDb;
   const refundRef = db.collection("refunds").doc(params.refundId);
 
@@ -168,9 +192,11 @@ export async function markCounterUpiReturn(
     // The explicit state (client key) identifies an OLD request even after the
     // order has moved on; without one, the current state is the only truth.
     const replayState = hasExpectedState ? (expectedState as number) : outstandingBefore;
-    const replayKey = `${replayState}:${params.returnedPaise}`;
+    // Method is part of the replay identity: the same state+amount returned
+    // "upi" and replayed as "cash" is a DIFFERENT claim about the same money.
+    const replayKey = `${replayState}:${params.returnedPaise}:${params.method}`;
 
-    // A state+amount repeat is a replay regardless of the row's current
+    // A state+amount+method repeat is a replay regardless of the row's current
     // status: it writes nothing and pages nobody. A DIFFERENT state with the
     // SAME amount is a new return — never dedupe on amount alone.
     const replayed = history[replayKey];
@@ -181,9 +207,51 @@ export async function markCounterUpiReturn(
           refundId: params.refundId,
           orderId,
           returnedPaise: params.returnedPaise,
+          returnMethod: isCounterReturnMethod(replayed.returnMethod)
+            ? replayed.returnMethod
+            : params.method,
           outstandingBeforePaise: replayState,
           outstandingPaise: Number(replayed.outstandingPaise),
           fullyReturned: replayed.fullyReturned === true,
+        },
+        audit: false,
+        orderId,
+        branchId,
+      };
+    }
+    // Same state+amount already recorded under a DIFFERENT method: conflict,
+    // not a silent overwrite — staff must look, not re-submit. Entries written
+    // before the method existed carry no recorded method and cannot prove a
+    // mismatch, so they fall through to the legacy replay below.
+    for (const [key, entry] of Object.entries(history)) {
+      const parts = key.split(":");
+      if (parts.length < 2 || Number(parts[0]) !== replayState || Number(parts[1]) !== params.returnedPaise) {
+        continue;
+      }
+      const recordedMethod = (entry as Record<string, any>)?.returnMethod;
+      if (isCounterReturnMethod(recordedMethod) && recordedMethod !== params.method) {
+        fail(
+          "COUNTER_RETURN_METHOD_CONFLICT",
+          `Counter return of ${params.returnedPaise} paise against ${replayState} paise outstanding was already recorded as "${recordedMethod}"; refusing to overwrite it with "${params.method}".`,
+          409
+        );
+      }
+    }
+    // Legacy history entries were keyed without the method (`state:amount`).
+    const legacyReplayed = history[`${replayState}:${params.returnedPaise}`];
+    if (legacyReplayed) {
+      return {
+        result: {
+          success: true as const,
+          refundId: params.refundId,
+          orderId,
+          returnedPaise: params.returnedPaise,
+          returnMethod: isCounterReturnMethod(legacyReplayed.returnMethod)
+            ? legacyReplayed.returnMethod
+            : params.method,
+          outstandingBeforePaise: replayState,
+          outstandingPaise: Number(legacyReplayed.outstandingPaise),
+          fullyReturned: legacyReplayed.fullyReturned === true,
         },
         audit: false,
         orderId,
@@ -201,12 +269,22 @@ export async function markCounterUpiReturn(
         : true) &&
       Number(recorded.returnedPaise) === params.returnedPaise
     ) {
+      if (isCounterReturnMethod(recorded.returnMethod) && recorded.returnMethod !== params.method) {
+        fail(
+          "COUNTER_RETURN_METHOD_CONFLICT",
+          `This counter return was already recorded as "${recorded.returnMethod}"; refusing to overwrite it with "${params.method}".`,
+          409
+        );
+      }
       return {
         result: {
           success: true as const,
           refundId: params.refundId,
           orderId,
           returnedPaise: params.returnedPaise,
+          returnMethod: isCounterReturnMethod(recorded.returnMethod)
+            ? recorded.returnMethod
+            : params.method,
           outstandingBeforePaise: replayState,
           outstandingPaise: Number(recorded.outstandingPaise),
           fullyReturned: recorded.fullyReturned === true,
@@ -263,6 +341,9 @@ export async function markCounterUpiReturn(
         // before allowing the cancel queue to re-cut a remainder.
         amountPaise: params.returnedPaise,
         returnedPaise: params.returnedPaise,
+        // HOW this segment went back (customer's choice). Additive only —
+        // settlement maths reads amounts, never this field.
+        returnMethod: params.method,
         alreadyRefundedPaise: priorRefunded,
         completedAt: FieldValue.serverTimestamp(),
         processedBy,
@@ -271,17 +352,20 @@ export async function markCounterUpiReturn(
         counterReturn: {
           outstandingBeforePaise: outstandingBefore,
           returnedPaise: params.returnedPaise,
+          returnMethod: params.method,
           outstandingPaise,
           fullyReturned,
           processedBy,
           ...(params.note ? { note: params.note } : {}),
         },
         // Per-state replay ledger. Equal amounts from different states get
-        // DIFFERENT keys, so both apply; an exact state+amount repeat is a no-op.
+        // DIFFERENT keys, so both apply; an exact state+amount+method repeat
+        // is a no-op. Each entry keeps ITS segment's method across reopens.
         counterReturns: {
           ...history,
           [replayKey]: {
             returnedPaise: params.returnedPaise,
+            returnMethod: params.method,
             outstandingPaise,
             fullyReturned,
           },
@@ -295,9 +379,12 @@ export async function markCounterUpiReturn(
       orderRef,
       {
         // Shared receipt fields read by refundedPaiseOf()/completedAccounted().
-        // Do NOT invent an order field: refund rows are server-written and
+        // Do NOT invent an amount field: refund rows are server-written and
         // clients have no new writable path (firestore.rules untouched).
         refundedTotalPaise: newRefunded,
+        // Server-written marker the customer receipt can trust: HOW the latest
+        // return segment went back. Additive; settlement maths ignores it.
+        counterUpiReturnMethod: params.method,
         // The same deterministic row can be reopened for a remainder, so the
         // ledger entry must ACCUMULATE for that id — overwriting would diverge
         // from the scalar total forever (2 500 + 8 400 must read 10 900).
@@ -327,6 +414,7 @@ export async function markCounterUpiReturn(
         refundId: params.refundId,
         orderId,
         returnedPaise: params.returnedPaise,
+        returnMethod: params.method,
         outstandingBeforePaise: outstandingBefore,
         outstandingPaise,
         fullyReturned,
@@ -349,6 +437,7 @@ export async function markCounterUpiReturn(
       metadata: {
         orderId: outcome.orderId,
         branchId: outcome.branchId,
+        returnMethod: outcome.result.returnMethod,
         returnedPaise: outcome.result.returnedPaise,
         outstandingBeforePaise: outcome.result.outstandingBeforePaise,
         outstandingPaise: outcome.result.outstandingPaise,
