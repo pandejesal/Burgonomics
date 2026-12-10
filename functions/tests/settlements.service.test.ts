@@ -636,8 +636,10 @@ describe("runMonthlySettlementScheduler", () => {
     expect(first.skipped).toHaveLength(0);
 
     const second = await runMonthlySettlementScheduler({ now: DEC_1ST + 60_000, caller: { uid: "scheduler" } });
+    // The progress document says the month completed, so a retry is a no-op
+    // rather than a second branch scan.
     expect(second.generated).toHaveLength(0);
-    expect(second.skipped.sort()).toEqual([BRANCH, OTHER].sort());
+    expect(second.skipped).toHaveLength(0);
     expect(queries.length).toBeGreaterThan(0);
   });
 

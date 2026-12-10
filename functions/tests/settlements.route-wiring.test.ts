@@ -65,12 +65,12 @@ describe("settlement routes", () => {
 });
 
 describe("settlement scheduler", () => {
-  it("runs on the 1st at 00:20 Asia/Kolkata and settles the previous month", () => {
+  it("runs daily at 00:20 Asia/Kolkata and settles the previous month until complete", () => {
     const block = source.slice(
       source.indexOf("export const monthlyBranchSettlements"),
       source.indexOf("export const monthlyBranchSettlements") + 2200
     );
-    expect(block).toContain('schedule: "20 0 1 * *"');
+    expect(block).toContain('schedule: "20 0 * * *"');
     expect(block).toContain('timeZone: "Asia/Kolkata"');
     expect(block).toContain("runMonthlySettlementScheduler()");
     // Overlap guard, like every other scheduled worker.

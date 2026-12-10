@@ -1056,6 +1056,38 @@ export async function runMonthlySettlementScheduler(
 
   const wanted = input.branchIds && input.branchIds.length > 0 ? new Set(input.branchIds) : null;
 
+  // Durable progress for the scheduler lane. A 540s function can be killed
+  // mid-pass; without this the branches after the cutoff were never settled for
+  // that month, and the next monthly tick targeted a different month. The daily
+  // schedule now retries until this document says completed.
+  const progressRef = db.collection("settlement_runs").doc(monthKey);
+  let resumeAfter: string | null = null;
+  if (!wanted) {
+    const progressSnap = await progressRef.get().catch(() => null);
+    const progress = (progressSnap?.data?.() || null) as any;
+    if (progress?.completed === true) {
+      return { monthKey, generated: [], skipped: [], failed: [] };
+    }
+    resumeAfter =
+      typeof progress?.lastBranchId === "string" && progress.lastBranchId
+        ? progress.lastBranchId
+        : null;
+    if (!progressSnap?.exists) {
+      await progressRef
+        .set(
+          {
+            monthKey,
+            lastBranchId: null,
+            completed: false,
+            startedAt: FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        )
+        .catch(() => undefined);
+    }
+  }
+
   const already = new Set<string>();
   for await (const doc of pages(db.collection(SETTLEMENT_STATEMENTS).where("monthKey", "==", monthKey))) {
     const data = (typeof doc.data === "function" ? doc.data() : null) as any;
@@ -1066,8 +1098,33 @@ export async function runMonthlySettlementScheduler(
   const skipped: string[] = [];
   const failed: Array<{ branchId: string; error: string }> = [];
 
-  for await (const doc of pages(db.collection("branches"))) {
+  let branchQuery: FirebaseFirestore.Query = db.collection("branches");
+  if (resumeAfter) {
+    const cursor = await db.collection("branches").doc(resumeAfter).get();
+    if (cursor.exists) branchQuery = branchQuery.startAfter(cursor);
+  }
+
+  let processed = 0;
+  let lastProcessedId: string | null = null;
+  for await (const doc of pages(branchQuery)) {
     const branchId = doc.id;
+    processed++;
+    if (!wanted && processed > 1 && (processed - 1) % 10 === 0 && lastProcessedId) {
+      // Checkpoint the branch we finished, not the one we are about to touch:
+      // a kill after this point re-processes at most nine idempotent branches.
+      await progressRef
+        .set(
+          {
+            monthKey,
+            lastBranchId: lastProcessedId,
+            completed: false,
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        )
+        .catch(() => undefined);
+    }
+    lastProcessedId = branchId;
     if (wanted && !wanted.has(branchId)) continue;
     if (already.has(branchId)) {
       skipped.push(branchId);
@@ -1102,6 +1159,23 @@ export async function runMonthlySettlementScheduler(
         branchId,
       }).catch(() => undefined);
     }
+  }
+
+  if (!wanted) {
+    // Only a pass that reached the end writes `completed`; a killed pass
+    // leaves the last checkpoint and the daily retry resumes after it.
+    await progressRef
+      .set(
+        {
+          monthKey,
+          lastBranchId: null,
+          completed: true,
+          completedAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      )
+      .catch(() => undefined);
   }
 
   return { monthKey, generated, skipped, failed };

@@ -4122,7 +4122,11 @@ export const sweepStaleDispatchClaimsJob = onSchedule(
 export const monthlyBranchSettlements = onSchedule(
   {
     region: REGION,
-    schedule: "20 0 1 * *", // 1st of the month, 00:20 Asia/Kolkata
+    // Daily retry for the previous month. The first successful pass writes
+    // settlement_runs/{monthKey}.completed, so later days are no-ops; a pass
+    // killed past 540s resumes from its last branch checkpoint instead of
+    // leaving part of the estate unsettled forever.
+    schedule: "20 0 * * *",
     timeZone: "Asia/Kolkata",
     // Every branch × (orders scan + version transaction): minutes, not seconds.
     timeoutSeconds: 540,
