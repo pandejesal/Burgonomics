@@ -45,7 +45,8 @@ const { mockDb, docs, writeLog, commitStats, control } = vi.hoisted(() => {
   };
   const applyWrite = (path: string, data: any, merge?: boolean) => {
     const existing = docs.get(path);
-    const next = merge && existing ? { ...existing.data, ...data } : { ...data };
+    const next =
+      merge && existing ? { ...existing.data, ...data } : { ...data };
     docs.set(path, { data: next, version: (existing?.version ?? 0) + 1 });
     writeLog.push({ path, data: next, merge: !!merge });
   };
@@ -53,7 +54,10 @@ const { mockDb, docs, writeLog, commitStats, control } = vi.hoisted(() => {
   let commitTail: Promise<unknown> = Promise.resolve();
   const enqueueCommit = <T>(task: () => T): Promise<T> => {
     const run = commitTail.then(task, task);
-    commitTail = run.then(() => undefined, () => undefined);
+    commitTail = run.then(
+      () => undefined,
+      () => undefined,
+    );
     return run;
   };
 
@@ -70,12 +74,15 @@ const { mockDb, docs, writeLog, commitStats, control } = vi.hoisted(() => {
           },
           set: (ref: any, data: any, opts?: any) =>
             void writes.push({ path: ref.path, data, merge: !!opts?.merge }),
-          update: (ref: any, data: any) => void writes.push({ path: ref.path, data, merge: true }),
+          update: (ref: any, data: any) =>
+            void writes.push({ path: ref.path, data, merge: true }),
         };
 
         const result = await fn(tx);
         const conflicted = (): boolean =>
-          [...readVersions.entries()].some(([path, v]) => versionOf(path) !== v);
+          [...readVersions.entries()].some(
+            ([path, v]) => versionOf(path) !== v,
+          );
 
         if (writes.length === 0) {
           if (conflicted()) {
@@ -102,7 +109,9 @@ const { mockDb, docs, writeLog, commitStats, control } = vi.hoisted(() => {
         if (!outcome.conflicted) return outcome.result;
         commitStats.retries += 1;
       }
-      const err: any = new Error("SIMULATED_TRANSACTION_CONTENTION: retries exhausted");
+      const err: any = new Error(
+        "SIMULATED_TRANSACTION_CONTENTION: retries exhausted",
+      );
       err.code = "ABORTED";
       throw err;
     };
@@ -116,9 +125,14 @@ const { mockDb, docs, writeLog, commitStats, control } = vi.hoisted(() => {
       path,
       get: async () => {
         const data = dataOf(path);
-        return { exists: data !== undefined, data: () => data, ref: docRef(colName, docId) };
+        return {
+          exists: data !== undefined,
+          data: () => data,
+          ref: docRef(colName, docId),
+        };
       },
-      set: async (data: any, opts?: any) => applyWrite(path, data, !!opts?.merge),
+      set: async (data: any, opts?: any) =>
+        applyWrite(path, data, !!opts?.merge),
       create: async (data: any) => {
         if (docs.has(path)) {
           const err: any = new Error("ALREADY_EXISTS: Document already exists");
@@ -145,7 +159,9 @@ const { mockDb, docs, writeLog, commitStats, control } = vi.hoisted(() => {
       get: async () => {
         const found = [...docs.entries()]
           .filter(([path]) => path.startsWith(`${colName}/`))
-          .filter(([, rec]) => filters.every((f) => getByPath(rec.data, f.field) === f.value))
+          .filter(([, rec]) =>
+            filters.every((f) => getByPath(rec.data, f.field) === f.value),
+          )
           .map(([path, rec]) => {
             const [col, id] = path.split("/");
             return { id, ref: docRef(col, id), data: () => rec.data };
@@ -153,7 +169,10 @@ const { mockDb, docs, writeLog, commitStats, control } = vi.hoisted(() => {
         return { empty: found.length === 0, size: found.length, docs: found };
       },
       doc: (docId?: string) =>
-        docRef(colName, docId || `auto_${Math.random().toString(36).slice(2, 8)}`),
+        docRef(
+          colName,
+          docId || `auto_${Math.random().toString(36).slice(2, 8)}`,
+        ),
     };
     return q;
   };
@@ -166,7 +185,8 @@ const { mockDb, docs, writeLog, commitStats, control } = vi.hoisted(() => {
     writeLog,
     commitStats,
     control: {
-      seed: (path: string, data: any, merge = false) => applyWrite(path, data, merge),
+      seed: (path: string, data: any, merge = false) =>
+        applyWrite(path, data, merge),
       injectCompetingCommit: (fn: () => void) => {
         pendingCompetingWrite = fn;
       },
@@ -215,16 +235,28 @@ async function __adminModules() {
   return moduleMocks(await import("firebase-admin"));
 }
 vi.mock("firebase-admin/app", async () => (await __adminModules()).app);
-vi.mock("firebase-admin/firestore", async () => (await __adminModules()).firestore);
+vi.mock(
+  "firebase-admin/firestore",
+  async () => (await __adminModules()).firestore,
+);
 vi.mock("firebase-admin/auth", async () => (await __adminModules()).auth);
-vi.mock("firebase-admin/messaging", async () => (await __adminModules()).messaging);
+vi.mock(
+  "firebase-admin/messaging",
+  async () => (await __adminModules()).messaging,
+);
 vi.mock("firebase-admin/storage", async () => (await __adminModules()).storage);
-vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appCheck);
+vi.mock(
+  "firebase-admin/app-check",
+  async () => (await __adminModules()).appCheck,
+);
 
 import { handleRazorpayWebhook } from "../src/modules/payments/webhookHandler";
 import { verifyPayment } from "../src/modules/payments/razorpay.service";
 import { config } from "../src/config/env";
-import { branchMonthlyFeeId, istMonthKey } from "../src/modules/payments/monthlyFee";
+import {
+  branchMonthlyFeeId,
+  istMonthKey,
+} from "../src/modules/payments/monthlyFee";
 
 /** This month's fixed branch fee already met — keeps payout lanes under test. */
 function monthlyFeeMet(branchId: string): Record<string, any> {
@@ -242,7 +274,9 @@ function monthlyFeeMet(branchId: string): Record<string, any> {
 
 const confirmAudits = () =>
   [...docs.keys()].filter(
-    (k) => k.startsWith("payment_audits/aud_") && !k.startsWith("payment_audits/aud_evt_")
+    (k) =>
+      k.startsWith("payment_audits/aud_") &&
+      !k.startsWith("payment_audits/aud_evt_"),
   );
 /**
  * R29 — count of confirmation-audit WRITES (events), not distinct doc ids.
@@ -255,9 +289,12 @@ const confirmAudits = () =>
  */
 const confirmAuditWrites = () =>
   writeLog.filter(
-    (e) => e.path.startsWith("payment_audits/aud_") && !e.path.startsWith("payment_audits/aud_evt_")
+    (e) =>
+      e.path.startsWith("payment_audits/aud_") &&
+      !e.path.startsWith("payment_audits/aud_evt_"),
   );
-const keysWithPrefix = (prefix: string) => [...docs.keys()].filter((k) => k.startsWith(prefix));
+const keysWithPrefix = (prefix: string) =>
+  [...docs.keys()].filter((k) => k.startsWith(prefix));
 
 /**
  * R29 — deterministic audit-id clock (see the sibling verify suite).
@@ -288,7 +325,10 @@ const uninstallClock = () => {
 };
 
 function mockReqRes(payload: any, signature?: string) {
-  const req: any = { headers: signature ? { "x-razorpay-signature": signature } : {}, body: payload };
+  const req: any = {
+    headers: signature ? { "x-razorpay-signature": signature } : {},
+    body: payload,
+  };
   let statusCode = 0;
   let body: any = null;
   const res: any = {
@@ -304,7 +344,7 @@ const capturedPayload = (
   eventId: string,
   orderId = "order_race_1",
   paymentId = "pay_race_123",
-  amount = 25000
+  amount = 25000,
 ) => ({
   id: eventId,
   event: "payment.captured",
@@ -344,7 +384,12 @@ describe("payment confirmation concurrency (webhook path)", () => {
       pricing: { grandTotal: 250, split: { branchTransferPaise: 9000 } },
       // paymentStatus NOT completed → the later-state branch is the deciding factor.
       paymentStatus: "pending",
-      status: { code: "PREPARING", label: "Preparing", kind: "in_progress", terminal: false },
+      status: {
+        code: "PREPARING",
+        label: "Preparing",
+        kind: "in_progress",
+        terminal: false,
+      },
     });
 
     const call = mockReqRes(capturedPayload("evt_race_prep_1"));
@@ -358,7 +403,9 @@ describe("payment confirmation concurrency (webhook path)", () => {
     expect(order.routeTransferStatus).toBeUndefined();
     expect(order.petpoojaOrderId).toBeUndefined();
     expect(keysWithPrefix("coin_transactions/")).toHaveLength(0);
-    expect(docs.get("unmatched_payments/ump_evt_race_prep_1")!.data).toMatchObject({
+    expect(
+      docs.get("unmatched_payments/ump_evt_race_prep_1")!.data,
+    ).toMatchObject({
       reason: "suppressed_later_state",
       status: "needs_review",
     });
@@ -391,7 +438,9 @@ describe("payment confirmation concurrency (webhook path)", () => {
     expect(order.paymentStatus).toBe("pending");
     expect(order.routeTransferStatus).toBeUndefined();
     expect(order.petpoojaOrderId).toBeUndefined();
-    expect(docs.get("unmatched_payments/ump_evt_race_pick_1")!.data).toMatchObject({
+    expect(
+      docs.get("unmatched_payments/ump_evt_race_pick_1")!.data,
+    ).toMatchObject({
       reason: "suppressed_later_state",
       status: "needs_review",
     });
@@ -420,7 +469,9 @@ describe("payment confirmation concurrency (webhook path)", () => {
     expect(order.paymentStatus).toBe("pending");
     expect(order.routeTransferStatus).toBeUndefined();
     expect(order.petpoojaOrderId).toBeUndefined();
-    expect(docs.get("unmatched_payments/ump_evt_race_serve_1")!.data).toMatchObject({
+    expect(
+      docs.get("unmatched_payments/ump_evt_race_serve_1")!.data,
+    ).toMatchObject({
       reason: "suppressed_later_state",
     });
   });
@@ -431,7 +482,12 @@ describe("payment confirmation concurrency (webhook path)", () => {
       branchId: "branch_surat_01",
       pricing: { grandTotal: 250, split: { branchTransferPaise: 9000 } },
       paymentStatus: "pending",
-      status: { code: "DELIVERED", label: "Delivered", kind: "completed", terminal: true },
+      status: {
+        code: "DELIVERED",
+        label: "Delivered",
+        kind: "completed",
+        terminal: true,
+      },
     });
 
     const call = mockReqRes(capturedPayload("evt_race_del_1"));
@@ -443,7 +499,9 @@ describe("payment confirmation concurrency (webhook path)", () => {
     expect(order.paymentStatus).toBe("pending");
     expect(order.routeTransferStatus).toBeUndefined();
     expect(order.petpoojaOrderId).toBeUndefined();
-    expect(docs.get("unmatched_payments/ump_evt_race_del_1")!.data).toMatchObject({
+    expect(
+      docs.get("unmatched_payments/ump_evt_race_del_1")!.data,
+    ).toMatchObject({
       reason: "suppressed_later_state",
     });
   });
@@ -471,25 +529,41 @@ describe("payment confirmation concurrency (webhook path)", () => {
         branchId: "branch_surat_01",
         pricing: {
           grandTotal: 250,
-          split: { branchTransferPaise: 9000, brandRoyaltyPaise: 1600, totalAmountPaise: 25000 },
+          split: {
+            branchTransferPaise: 9000,
+            brandRoyaltyPaise: 1600,
+            totalAmountPaise: 25000,
+          },
         },
         paymentStatus: "pending",
         // UNRESOLVED legacy split: nothing on the retired payout lane may move.
         routeTransferStatus: "pending_retry",
         routeTransferError: "Route transfer failed",
         routeTransferRetryCount: 0,
-        status: { code, label, kind: code === "CANCELLED" ? "cancelled" : "completed", terminal: true },
+        status: {
+          code,
+          label,
+          kind: code === "CANCELLED" ? "cancelled" : "completed",
+          terminal: true,
+        },
       });
       // Linked payout account → a live split could have acted on this order;
       // the terminal suppression must leave that lane untouched.
-      control.seed("branches/branch_surat_01", { razorpayAccountId: "acc_surat_1" });
-    control.seed(`branch_monthly_fees/${branchMonthlyFeeId("branch_surat_01", istMonthKey())}`, monthlyFeeMet("branch_surat_01"));
+      control.seed("branches/branch_surat_01", {
+        razorpayAccountId: "acc_surat_1",
+      });
+      control.seed(
+        `branch_monthly_fees/${branchMonthlyFeeId("branch_surat_01", istMonthKey())}`,
+        monthlyFeeMet("branch_surat_01"),
+      );
 
       const eventId = `evt_r29_${code.toLowerCase()}`;
       // Amount matches the priced total on purpose: an amount mismatch would
       // park earlier (confirm_amount_mismatch) and never exercise the
       // terminal/suppression ordering this test exists to pin.
-      const call = mockReqRes(capturedPayload(eventId, orderId, "pay_r29_wh", 25000));
+      const call = mockReqRes(
+        capturedPayload(eventId, orderId, "pay_r29_wh", 25000),
+      );
       await handleRazorpayWebhook(call.req, call.res);
 
       expect(call.out().statusCode).toBe(200);
@@ -502,10 +576,15 @@ describe("payment confirmation concurrency (webhook path)", () => {
       expect(order.routeTransferStatus, ORDERING_DEFECT).toBe("pending_retry");
       expect(order.routeTransferClaimedAt, ORDERING_DEFECT).toBeUndefined();
       expect(order["payment.routeTransfer"], ORDERING_DEFECT).toBeUndefined();
-      expect(order.routeTransferError, ORDERING_DEFECT).toBe("Route transfer failed");
+      expect(order.routeTransferError, ORDERING_DEFECT).toBe(
+        "Route transfer failed",
+      );
 
       // Terminal state preserved, nothing confirmed, nothing pushed to the POS.
-      expect(order.status, ORDERING_DEFECT).toMatchObject({ code, terminal: true });
+      expect(order.status, ORDERING_DEFECT).toMatchObject({
+        code,
+        terminal: true,
+      });
       expect(order.paymentStatus, ORDERING_DEFECT).toBe("pending");
       expect(order.petpoojaOrderId, ORDERING_DEFECT).toBeUndefined();
 
@@ -514,7 +593,7 @@ describe("payment confirmation concurrency (webhook path)", () => {
       const park = docs.get(`unmatched_payments/ump_${eventId}`);
       expect(
         park,
-        `R29: the ${code} capture must be parked in unmatched_payments by the suppression branch`
+        `R29: the ${code} capture must be parked in unmatched_payments by the suppression branch`,
       ).toBeDefined();
       expect(park!.data).toMatchObject({
         // A CANCELLED order is handed to the shared late-capture path, which
@@ -533,8 +612,11 @@ describe("payment confirmation concurrency (webhook path)", () => {
 
       expect(confirmAuditWrites(), ORDERING_DEFECT).toHaveLength(0);
       expect(confirmAudits(), ORDERING_DEFECT).toHaveLength(0);
-      expect(keysWithPrefix("coin_transactions/"), ORDERING_DEFECT).toHaveLength(0);
-    }
+      expect(
+        keysWithPrefix("coin_transactions/"),
+        ORDERING_DEFECT,
+      ).toHaveLength(0);
+    },
   );
 
   it("foreign capture preserves recorded payment truth and runs no downstream work", async () => {
@@ -543,7 +625,12 @@ describe("payment confirmation concurrency (webhook path)", () => {
       branchId: "branch_surat_01",
       pricing: { grandTotal: 250, split: { branchTransferPaise: 9000 } },
       paymentStatus: "completed",
-      status: { code: "CONFIRMED", label: "Order confirmed", kind: "upcoming", terminal: false },
+      status: {
+        code: "CONFIRMED",
+        label: "Order confirmed",
+        kind: "upcoming",
+        terminal: false,
+      },
       payment: { status: "completed", razorpayPaymentId: "pay_other_original" },
     });
 
@@ -553,13 +640,15 @@ describe("payment confirmation concurrency (webhook path)", () => {
     expect(call.out().statusCode).toBe(200);
     const order = docs.get("orders/order_race_1")!.data;
     expect(order.payment.razorpayPaymentId).toBe("pay_other_original");
-    expect(order["payment.razorpayPaymentId"] ?? order.payment.razorpayPaymentId).not.toBe(
-      "pay_race_123"
-    );
+    expect(
+      order["payment.razorpayPaymentId"] ?? order.payment.razorpayPaymentId,
+    ).not.toBe("pay_race_123");
     expect(order.routeTransferStatus).toBeUndefined();
     expect(order.petpoojaOrderId).toBeUndefined();
     expect(keysWithPrefix("coin_transactions/")).toHaveLength(0);
-    expect(docs.get("unmatched_payments/ump_evt_race_foreign_1")!.data).toMatchObject({
+    expect(
+      docs.get("unmatched_payments/ump_evt_race_foreign_1")!.data,
+    ).toMatchObject({
       reason: "suppressed_foreign_capture",
       recordedPaymentId: "pay_other_original",
     });
@@ -573,7 +662,9 @@ describe("payment confirmation concurrency (webhook path)", () => {
       paymentStatus: "pending",
     });
 
-    const call = mockReqRes(capturedPayload("evt_race_amt_1", "order_race_1", "pay_race_123", 25000));
+    const call = mockReqRes(
+      capturedPayload("evt_race_amt_1", "order_race_1", "pay_race_123", 25000),
+    );
     await handleRazorpayWebhook(call.req, call.res);
 
     expect(call.out().statusCode).toBe(200);
@@ -582,7 +673,9 @@ describe("payment confirmation concurrency (webhook path)", () => {
     expect(order.status).toBeUndefined();
     expect(order.routeTransferStatus).toBeUndefined();
     expect(order.petpoojaOrderId).toBeUndefined();
-    expect(docs.get("unmatched_payments/ump_evt_race_amt_1")!.data).toMatchObject({
+    expect(
+      docs.get("unmatched_payments/ump_evt_race_amt_1")!.data,
+    ).toMatchObject({
       reason: "confirm_amount_mismatch",
       expectedAmount: 100,
     });
@@ -595,15 +688,62 @@ describe("payment confirmation concurrency (webhook path)", () => {
     });
   });
 
+  it("parks a capture event that carries no numeric amount instead of confirming blind", async () => {
+    control.seed("orders/order_race_1", {
+      id: "order_race_1",
+      branchId: "branch_surat_01",
+      pricing: { grandTotal: 100, split: { branchTransferPaise: 9000 } },
+      paymentStatus: "pending",
+    });
+
+    const payload = capturedPayload(
+      "evt_race_noamt_1",
+      "order_race_1",
+      "pay_race_123",
+    );
+    delete (payload.payload.payment.entity as any).amount;
+
+    const call = mockReqRes(payload);
+    await handleRazorpayWebhook(call.req, call.res);
+
+    expect(call.out().statusCode).toBe(200);
+    const order = docs.get("orders/order_race_1")!.data;
+    expect(order.paymentStatus).toBe("pending");
+    expect(order.status).toBeUndefined();
+    expect(
+      docs.get("unmatched_payments/ump_evt_race_noamt_1")!.data,
+    ).toMatchObject({
+      reason: "confirm_amount_unstated",
+      amount: null,
+      expectedAmount: 100,
+    });
+    expect(order.reconciliation).toMatchObject({
+      state: "payment_review",
+      reason: "confirm_amount_unstated",
+    });
+  });
+
   it("normal captured delivery still confirms and runs the downstream split + KOT", async () => {
     control.seed("orders/order_race_1", {
       id: "order_race_1",
       branchId: "branch_surat_01",
-      pricing: { grandTotal: 250, split: { branchTransferPaise: 9000, brandRoyaltyPaise: 1600, totalAmountPaise: 25000 } },
+      pricing: {
+        grandTotal: 250,
+        split: {
+          branchTransferPaise: 9000,
+          brandRoyaltyPaise: 1600,
+          totalAmountPaise: 25000,
+        },
+      },
       paymentStatus: "pending",
     });
-    control.seed("branches/branch_surat_01", { razorpayAccountId: "acc_surat_1" });
-    control.seed(`branch_monthly_fees/${branchMonthlyFeeId("branch_surat_01", istMonthKey())}`, monthlyFeeMet("branch_surat_01"));
+    control.seed("branches/branch_surat_01", {
+      razorpayAccountId: "acc_surat_1",
+    });
+    control.seed(
+      `branch_monthly_fees/${branchMonthlyFeeId("branch_surat_01", istMonthKey())}`,
+      monthlyFeeMet("branch_surat_01"),
+    );
 
     const call = mockReqRes(capturedPayload("evt_race_ok_1"));
     await handleRazorpayWebhook(call.req, call.res);
@@ -633,10 +773,17 @@ describe("payment confirmation concurrency (webhook path)", () => {
       pricing: { grandTotal: 250, split: { branchTransferPaise: 9000 } },
       paymentStatus: "pending",
     });
-    control.seed("branches/branch_surat_01", { razorpayAccountId: "acc_surat_1" });
-    control.seed(`branch_monthly_fees/${branchMonthlyFeeId("branch_surat_01", istMonthKey())}`, monthlyFeeMet("branch_surat_01"));
+    control.seed("branches/branch_surat_01", {
+      razorpayAccountId: "acc_surat_1",
+    });
+    control.seed(
+      `branch_monthly_fees/${branchMonthlyFeeId("branch_surat_01", istMonthKey())}`,
+      monthlyFeeMet("branch_surat_01"),
+    );
 
-    const call = mockReqRes(capturedPayload("evt_b4_1", "order_b4_1", "pay_b4_123", 25000));
+    const call = mockReqRes(
+      capturedPayload("evt_b4_1", "order_b4_1", "pay_b4_123", 25000),
+    );
     await handleRazorpayWebhook(call.req, call.res);
     expect(call.out().statusCode).toBe(200);
 
@@ -674,15 +821,24 @@ describe("payment confirmation concurrency (webhook path)", () => {
         razorpayPaymentId: "pay_earlier_1",
       },
     });
-    control.seed("branches/branch_surat_01", { razorpayAccountId: "acc_surat_1" });
-    control.seed(`branch_monthly_fees/${branchMonthlyFeeId("branch_surat_01", istMonthKey())}`, monthlyFeeMet("branch_surat_01"));
+    control.seed("branches/branch_surat_01", {
+      razorpayAccountId: "acc_surat_1",
+    });
+    control.seed(
+      `branch_monthly_fees/${branchMonthlyFeeId("branch_surat_01", istMonthKey())}`,
+      monthlyFeeMet("branch_surat_01"),
+    );
     // Prove the fixture really carries the marker, so the assertion below is
     // about clearing it and not about it never having been there.
-    expect(docs.get("orders/order_b5_clear")!.data.reconciliation).toMatchObject({
+    expect(
+      docs.get("orders/order_b5_clear")!.data.reconciliation,
+    ).toMatchObject({
       state: "payment_review",
     });
 
-    const call = mockReqRes(capturedPayload("evt_b5_clear", "order_b5_clear", "pay_now_1", 25000));
+    const call = mockReqRes(
+      capturedPayload("evt_b5_clear", "order_b5_clear", "pay_now_1", 25000),
+    );
     await handleRazorpayWebhook(call.req, call.res);
     expect(call.out().statusCode).toBe(200);
 
@@ -695,11 +851,23 @@ describe("payment confirmation concurrency (webhook path)", () => {
     control.seed("orders/order_race_1", {
       id: "order_race_1",
       branchId: "branch_surat_01",
-      pricing: { grandTotal: 250, split: { branchTransferPaise: 9000, brandRoyaltyPaise: 1600, totalAmountPaise: 25000 } },
+      pricing: {
+        grandTotal: 250,
+        split: {
+          branchTransferPaise: 9000,
+          brandRoyaltyPaise: 1600,
+          totalAmountPaise: 25000,
+        },
+      },
       paymentStatus: "pending",
     });
-    control.seed("branches/branch_surat_01", { razorpayAccountId: "acc_surat_1" });
-    control.seed(`branch_monthly_fees/${branchMonthlyFeeId("branch_surat_01", istMonthKey())}`, monthlyFeeMet("branch_surat_01"));
+    control.seed("branches/branch_surat_01", {
+      razorpayAccountId: "acc_surat_1",
+    });
+    control.seed(
+      `branch_monthly_fees/${branchMonthlyFeeId("branch_surat_01", istMonthKey())}`,
+      monthlyFeeMet("branch_surat_01"),
+    );
 
     const first = mockReqRes(capturedPayload("evt_race_cc_1"));
     const second = mockReqRes(capturedPayload("evt_race_cc_2"));
@@ -725,8 +893,16 @@ describe("payment confirmation concurrency (webhook path)", () => {
     // Swap the stored receipt for a sentinel: a further delivery that re-POSTed
     // the non-idempotent transfer would overwrite it. The recorded POS
     // acceptance (written by the worker) must survive a redelivery untouched.
-    control.seed("orders/order_race_1", { "payment.routeTransfer": { id: "trf_sentinel_no_repost" } }, true);
-    control.seed("orders/order_race_1", { petpoojaOrderId: "pp_queued_once" }, true);
+    control.seed(
+      "orders/order_race_1",
+      { "payment.routeTransfer": { id: "trf_sentinel_no_repost" } },
+      true,
+    );
+    control.seed(
+      "orders/order_race_1",
+      { petpoojaOrderId: "pp_queued_once" },
+      true,
+    );
     const third = mockReqRes(capturedPayload("evt_race_cc_3"));
     await handleRazorpayWebhook(third.req, third.res);
     expect(third.out().statusCode).toBe(200);
@@ -794,21 +970,26 @@ describe("payment confirmation concurrency (webhook path)", () => {
       confirmAuditWrites(),
       verifyConfirmed
         ? "R29: verify confirmed this order, so exactly ONE confirmation audit write must exist — a second would mean both channels ran the confirm"
-        : "R29: the webhook won the race, so verify must have written NO confirmation audit — one would mean the idempotent guard let a second confirmation through"
+        : "R29: the webhook won the race, so verify must have written NO confirmation audit — one would mean the idempotent guard let a second confirmation through",
     ).toHaveLength(expectedAudits);
     expect(
       confirmAudits(),
-      "R29: audit document count must equal the audit write count (no same-millisecond id-collision window)"
+      "R29: audit document count must equal the audit write count (no same-millisecond id-collision window)",
     ).toHaveLength(expectedAudits);
     if (verifyConfirmed) {
       // Exact expected id: `aud_<deterministic clock value>_<paymentId…>`
       // (`pay_race_123` -> `pay_race_1`), stamped by this test's clock.
       const auditKey = confirmAudits()[0];
-      const auditParts = /^payment_audits\/aud_(\d+)_pay_race_1$/.exec(auditKey);
-      expect(auditParts, `unexpected confirmation audit id: ${auditKey}`).not.toBeNull();
+      const auditParts = /^payment_audits\/aud_(\d+)_pay_race_1$/.exec(
+        auditKey,
+      );
+      expect(
+        auditParts,
+        `unexpected confirmation audit id: ${auditKey}`,
+      ).not.toBeNull();
       expect(
         nowIssued.has(Number(auditParts![1])),
-        "audit id must be stamped by the deterministic clock — a wall-clock id reopens the same-millisecond collision window"
+        "audit id must be stamped by the deterministic clock — a wall-clock id reopens the same-millisecond collision window",
       ).toBe(true);
     }
     const auditsAfterRace = confirmAudits().length;
@@ -837,7 +1018,10 @@ describe("payment confirmation concurrency (webhook path)", () => {
   // is never overwritten (idempotent replays); non-delivery orders get none;
   // and this channel never persists the plaintext, which it cannot deliver.
 
-  const seedDeliveryOrder = (orderId: string, extra: Record<string, any> = {}) =>
+  const seedDeliveryOrder = (
+    orderId: string,
+    extra: Record<string, any> = {},
+  ) =>
     control.seed(`orders/${orderId}`, {
       id: orderId,
       branchId: "branch_surat_01",
@@ -852,7 +1036,9 @@ describe("payment confirmation concurrency (webhook path)", () => {
 
   it("B6: a webhook-only confirm mints the delivery OTP hash in the same confirm, never the plaintext", async () => {
     seedDeliveryOrder("order_otp_1");
-    const call = mockReqRes(capturedPayload("evt_otp_1", "order_otp_1", "pay_otp_1"));
+    const call = mockReqRes(
+      capturedPayload("evt_otp_1", "order_otp_1", "pay_otp_1"),
+    );
     await handleRazorpayWebhook(call.req, call.res);
 
     expect(call.out().statusCode).toBe(200);
@@ -868,7 +1054,9 @@ describe("payment confirmation concurrency (webhook path)", () => {
 
   it("B6: a redelivery of the same capture never overwrites the minted hash", async () => {
     seedDeliveryOrder("order_otp_2");
-    const first = mockReqRes(capturedPayload("evt_otp_2a", "order_otp_2", "pay_otp_2"));
+    const first = mockReqRes(
+      capturedPayload("evt_otp_2a", "order_otp_2", "pay_otp_2"),
+    );
     await handleRazorpayWebhook(first.req, first.res);
     const minted = docs.get("orders/order_otp_2")!.data.deliveryOtpHash;
     expect(typeof minted).toBe("string");
@@ -876,14 +1064,18 @@ describe("payment confirmation concurrency (webhook path)", () => {
     // Same logical capture under a DIFFERENT transport event id
     // (payment.captured and order.paid are distinct ids for one payment):
     // the hash must be identical afterwards — no re-mint, no rotation.
-    const second = mockReqRes(capturedPayload("evt_otp_2b", "order_otp_2", "pay_otp_2"));
+    const second = mockReqRes(
+      capturedPayload("evt_otp_2b", "order_otp_2", "pay_otp_2"),
+    );
     await handleRazorpayWebhook(second.req, second.res);
     expect(docs.get("orders/order_otp_2")!.data.deliveryOtpHash).toBe(minted);
   });
 
   it("B6: non-delivery order types receive no OTP hash", async () => {
     seedDeliveryOrder("order_otp_3", { orderType: "takeaway" });
-    const call = mockReqRes(capturedPayload("evt_otp_3", "order_otp_3", "pay_otp_3"));
+    const call = mockReqRes(
+      capturedPayload("evt_otp_3", "order_otp_3", "pay_otp_3"),
+    );
     await handleRazorpayWebhook(call.req, call.res);
 
     const order = docs.get("orders/order_otp_3")!.data;
@@ -892,11 +1084,17 @@ describe("payment confirmation concurrency (webhook path)", () => {
   });
 
   it("B6: a pre-existing hash (client-verify confirmed first) is preserved byte-identical", async () => {
-    seedDeliveryOrder("order_otp_4", { deliveryOtpHash: "pre_existing_hash_value" });
-    const call = mockReqRes(capturedPayload("evt_otp_4", "order_otp_4", "pay_otp_4"));
+    seedDeliveryOrder("order_otp_4", {
+      deliveryOtpHash: "pre_existing_hash_value",
+    });
+    const call = mockReqRes(
+      capturedPayload("evt_otp_4", "order_otp_4", "pay_otp_4"),
+    );
     await handleRazorpayWebhook(call.req, call.res);
 
-    expect(docs.get("orders/order_otp_4")!.data.deliveryOtpHash).toBe("pre_existing_hash_value");
+    expect(docs.get("orders/order_otp_4")!.data.deliveryOtpHash).toBe(
+      "pre_existing_hash_value",
+    );
   });
 
   it("B6: an order.paid-only confirm (captured event missed or delayed) still mints the delivery OTP hash", async () => {
@@ -950,10 +1148,15 @@ describe("payment confirmation concurrency (webhook path)", () => {
           paymentStatus: "completed",
           "payment.status": "completed",
           "payment.razorpayPaymentId": "pay_race_123",
-          status: { code: "CONFIRMED", label: "Order confirmed", kind: "upcoming", terminal: false },
+          status: {
+            code: "CONFIRMED",
+            label: "Order confirmed",
+            kind: "upcoming",
+            terminal: false,
+          },
         },
-        true
-      )
+        true,
+      ),
     );
 
     const call = mockReqRes(capturedPayload("evt_race_det_1"));
@@ -1002,37 +1205,55 @@ describe("payment confirmation concurrency (webhook path)", () => {
   });
 });
 
-
 describe("cycle 9c: provider-confirmed capture is terminal", () => {
   let prevPg: boolean;
   beforeEach(() => {
     prevPg = config.mock.paymentGateway;
     config.mock.paymentGateway = true;
   });
-  afterEach(() => { config.mock.paymentGateway = prevPg; });
+  afterEach(() => {
+    config.mock.paymentGateway = prevPg;
+  });
   const capturedPayloadNow = (eventId: string) => ({
     id: eventId,
     event: "payment.captured",
     created_at: Math.floor(Date.now() / 1000),
-    payload: { payment: { entity: {
-      id: "pay_c9c", amount: 21900, currency: "INR", captured: true,
-      created_at: Math.floor(Date.now() / 1000) - 30,
-      notes: { orderId: "order_c9c", branchId: "branch_surat_01" },
-    } } },
+    payload: {
+      payment: {
+        entity: {
+          id: "pay_c9c",
+          amount: 21900,
+          currency: "INR",
+          captured: true,
+          created_at: Math.floor(Date.now() / 1000) - 30,
+          notes: { orderId: "order_c9c", branchId: "branch_surat_01" },
+        },
+      },
+    },
   });
-  const verify = () => verifyPayment({
-    orderId: "order_c9c", razorpayOrderId: "order_c9c",
-    razorpayPaymentId: "pay_c9c", razorpaySignature: "mock_signature_valid",
-  });
+  const verify = () =>
+    verifyPayment({
+      orderId: "order_c9c",
+      razorpayOrderId: "order_c9c",
+      razorpayPaymentId: "pay_c9c",
+      razorpaySignature: "mock_signature_valid",
+    });
   const seed = () => {
     control.seed("orders/order_c9c", {
-      id: "order_c9c", branchId: "branch_surat_01",
-      status: { code: "PLACED" }, paymentStatus: "pending", payment: { status: "pending" },
+      id: "order_c9c",
+      branchId: "branch_surat_01",
+      status: { code: "PLACED" },
+      paymentStatus: "pending",
+      payment: { status: "pending" },
       pricing: { grandTotal: 219, split: { branchTransferPaise: 21900 } },
     });
     control.seed("payment_intents/intent_order_c9c", {
-      orderId: "order_c9c", razorpayOrderId: "order_c9c", amountPaise: 21900,
-      branchId: "branch_surat_01", createdAtMs: Date.now(), expiresAtMs: Date.now() + 60000,
+      orderId: "order_c9c",
+      razorpayOrderId: "order_c9c",
+      amountPaise: 21900,
+      branchId: "branch_surat_01",
+      createdAtMs: Date.now(),
+      expiresAtMs: Date.now() + 60000,
     });
   };
 
@@ -1067,11 +1288,15 @@ describe("cycle 9c: provider-confirmed capture is terminal", () => {
   it("a confirmed stamp survives a later verify that still performs confirmation", async () => {
     seed();
     const stamp = Math.floor(Date.now() / 1000) * 1000;
-    control.seed("orders/order_c9c", {
-      settlementEffectiveAtMs: stamp,
-      settlementCaptureState: "confirmed",
-      settlementCaptureUnresolved: false,
-    }, true);
+    control.seed(
+      "orders/order_c9c",
+      {
+        settlementEffectiveAtMs: stamp,
+        settlementCaptureState: "confirmed",
+        settlementCaptureUnresolved: false,
+      },
+      true,
+    );
     await verify();
     const after = docs.get("orders/order_c9c")!.data;
     expect(after.settlementEffectiveAtMs).toBe(stamp);
@@ -1083,11 +1308,17 @@ describe("cycle 9c: provider-confirmed capture is terminal", () => {
     id: eventId,
     event: "order.paid",
     created_at: Math.floor(Date.now() / 1000),
-    payload: { order: { entity: {
-      id: "order_c9c", amount: 21900, currency: "INR",
-      payments: ["pay_c9c"],
-      notes: { orderId: "order_c9c", branchId: "branch_surat_01" },
-    } } },
+    payload: {
+      order: {
+        entity: {
+          id: "order_c9c",
+          amount: 21900,
+          currency: "INR",
+          payments: ["pay_c9c"],
+          notes: { orderId: "order_c9c", branchId: "branch_surat_01" },
+        },
+      },
+    },
   });
 
   it("payment.captured then order.paid stays confirmed and resolved", async () => {
@@ -1151,7 +1382,12 @@ describe("cycle 9c: provider-confirmed capture is terminal", () => {
       couponCode: code,
       pricing: { grandTotal: 225, split: {} },
       paymentStatus: "completed",
-      status: { code: "CONFIRMED", label: "Order confirmed", kind: "upcoming", terminal: false },
+      status: {
+        code: "CONFIRMED",
+        label: "Order confirmed",
+        kind: "upcoming",
+        terminal: false,
+      },
       deliveryOtpHash: "F1_HASH",
     });
     control.seed(`coupon_redemptions/${slotId}`, {
@@ -1203,12 +1439,16 @@ describe("cycle 9c: provider-confirmed capture is terminal", () => {
       expect(call.out().statusCode).toBe(200);
     }
 
-    expect(docs.get(`coupon_redemptions/${slotId}`)!.data.status).toBe("committed");
+    expect(docs.get(`coupon_redemptions/${slotId}`)!.data.status).toBe(
+      "committed",
+    );
     expect(
       docs.get(`coupon_stats/${code}`)!.data.committed,
-      "an already_confirmed redelivery must commit the slot exactly once"
+      "an already_confirmed redelivery must commit the slot exactly once",
     ).toBe(1);
-    expect(docs.get(`coupon_obligations/${slotId}`)!.data.status).toBe("settled");
+    expect(docs.get(`coupon_obligations/${slotId}`)!.data.status).toBe(
+      "settled",
+    );
     // The confirmation itself was never re-written by the redelivery.
     expect(docs.get(`orders/${orderId}`)!.data.deliveryOtpHash).toBe("F1_HASH");
   });

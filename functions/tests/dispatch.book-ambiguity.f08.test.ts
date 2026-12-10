@@ -1,4 +1,13 @@
-import { describe, it, expect, vi, beforeEach, afterEach, beforeAll, afterAll } from "vitest";
+import {
+  describe,
+  it,
+  expect,
+  vi,
+  beforeEach,
+  afterEach,
+  beforeAll,
+  afterAll,
+} from "vitest";
 
 /**
  * F08 — an UNCERTAIN create-order must never book a second paid courier.
@@ -23,7 +32,11 @@ const { mockDb, savedDocs, defaultOrder } = vi.hoisted(() => {
   const defaultOrder = () => ({
     branchId: "branch_ahmedabad_1",
     branchName: "Burgonomics CG Road",
-    store: { name: "Burgonomics CG Road", phone: "+91 98250 12345", city: "Ahmedabad" },
+    store: {
+      name: "Burgonomics CG Road",
+      phone: "+91 98250 12345",
+      city: "Ahmedabad",
+    },
     branchCoordinates: { lat: 23.0131, lng: 72.5085 },
     deliveryAddress: {
       full: "102, Shivalik Highstreet, Vastrapur",
@@ -74,7 +87,7 @@ const { mockDb, savedDocs, defaultOrder } = vi.hoisted(() => {
       fn({
         get: (ref: any) => ref.get(),
         set: (ref: any, data: any, opts?: any) => ref.set(data, opts),
-      })
+      }),
     ),
   };
   return { mockDb, savedDocs, defaultOrder };
@@ -112,22 +125,37 @@ async function __adminModules() {
   return moduleMocks(await import("firebase-admin"));
 }
 vi.mock("firebase-admin/app", async () => (await __adminModules()).app);
-vi.mock("firebase-admin/firestore", async () => (await __adminModules()).firestore);
+vi.mock(
+  "firebase-admin/firestore",
+  async () => (await __adminModules()).firestore,
+);
 vi.mock("firebase-admin/auth", async () => (await __adminModules()).auth);
-vi.mock("firebase-admin/messaging", async () => (await __adminModules()).messaging);
+vi.mock(
+  "firebase-admin/messaging",
+  async () => (await __adminModules()).messaging,
+);
 vi.mock("firebase-admin/storage", async () => (await __adminModules()).storage);
-vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appCheck);
+vi.mock(
+  "firebase-admin/app-check",
+  async () => (await __adminModules()).appCheck,
+);
 
 vi.mock("../src/core/errors", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/core/errors")>();
-  return { ...actual, captureErrorSnapshot: vi.fn(async () => "err_f08_snapshot") };
+  return {
+    ...actual,
+    captureErrorSnapshot: vi.fn(async () => "err_f08_snapshot"),
+  };
 });
 
 vi.mock("../src/modules/notifications/fcm.service", () => ({
   dispatchFCM: vi.fn(async () => undefined),
 }));
 
-import { dispatchBook, dispatchQuote } from "../src/modules/dispatch/dispatch.router";
+import {
+  dispatchBook,
+  dispatchQuote,
+} from "../src/modules/dispatch/dispatch.router";
 import {
   isProviderDispatchError,
   ProviderDispatchError,
@@ -174,14 +202,17 @@ const createOrderCalls = () =>
   fetchCalls.filter(
     (c) =>
       c.url.includes("/create-order") ||
-      (/\/api\/v2\/orders\/?$/.test(c.url) && (c.init?.method || "").toUpperCase() === "POST")
+      (/\/api\/v2\/orders\/?$/.test(c.url) &&
+        (c.init?.method || "").toUpperCase() === "POST"),
   );
 
-const borzoCreateCalls = () => fetchCalls.filter((c) => c.url.includes("/create-order"));
+const borzoCreateCalls = () =>
+  fetchCalls.filter((c) => c.url.includes("/create-order"));
 const shadowfaxCreateCalls = () =>
   fetchCalls.filter(
     (c) =>
-      /\/api\/v2\/orders\/?$/.test(c.url) && (c.init?.method || "").toUpperCase() === "POST"
+      /\/api\/v2\/orders\/?$/.test(c.url) &&
+      (c.init?.method || "").toUpperCase() === "POST",
   );
 
 /**
@@ -191,7 +222,8 @@ const shadowfaxCreateCalls = () =>
  */
 function transportLoss(code: string, hops = 1): any {
   let inner: any = Object.assign(new Error(`read ${code}`), { code });
-  for (let i = 1; i < hops; i++) inner = Object.assign(new Error("socket wrapper"), { cause: inner });
+  for (let i = 1; i < hops; i++)
+    inner = Object.assign(new Error("socket wrapper"), { cause: inner });
   return new TypeError("fetch failed", { cause: inner });
 }
 
@@ -223,12 +255,19 @@ function borzoQuoteWire(fare = "50.00", dropCity = true) {
 function shadowfaxWire(providerOrderId = "SFX-F08-1", deliveryCost = 61) {
   return (url: string) => {
     if (url.includes("/api/v1/order-serviceability/")) {
-      return okJson({ serviceable: true, delivery_cost: deliveryCost, pickup_eta: 7 });
+      return okJson({
+        serviceable: true,
+        delivery_cost: deliveryCost,
+        pickup_eta: 7,
+      });
     }
     if (/\/api\/v2\/orders\/?$/.test(url)) {
       return okJson({
         message: "order placed",
-        data: { sfx_order_id: providerOrderId, track_url: `https://track.shadowfax.in/${providerOrderId}` },
+        data: {
+          sfx_order_id: providerOrderId,
+          track_url: `https://track.shadowfax.in/${providerOrderId}`,
+        },
       });
     }
     return okJson({ message: "not found" }, 404);
@@ -309,7 +348,9 @@ async function expectParkedAmbiguous(opts: {
   try {
     await dispatchBook({
       orderId: opts.orderId,
-      ...(opts.preferredProvider ? { preferredProvider: opts.preferredProvider } : {}),
+      ...(opts.preferredProvider
+        ? { preferredProvider: opts.preferredProvider }
+        : {}),
       staffName: "Ops",
     });
   } catch (err) {
@@ -336,7 +377,9 @@ async function expectParkedAmbiguous(opts: {
     provider: opts.preferredProvider || "borzo",
     orderId: opts.orderId,
   });
-  expect(String(doc.dispatchPendingCorrelation.token || "").length).toBeGreaterThan(0);
+  expect(
+    String(doc.dispatchPendingCorrelation.token || "").length,
+  ).toBeGreaterThan(0);
   return { thrown, doc };
 }
 
@@ -347,12 +390,16 @@ describe("F08 T1 — Borzo create-order HTTP 5xx never walks to a second courier
     const sfx = shadowfaxWire("SFX-MUST-NOT-BOOK");
     fetchHandler = (url) => {
       if (url.includes("/calculate-order")) return borzoQuoteWire("50.00")(url);
-      if (url.includes("/create-order")) return new Response("upstream exploded", { status: 500 });
+      if (url.includes("/create-order"))
+        return new Response("upstream exploded", { status: 500 });
       return sfx(url);
     };
     seedOrder("ord_f08_t1");
 
-    const { doc } = await expectParkedAmbiguous({ orderId: "ord_f08_t1", preferredProvider: "borzo" });
+    const { doc } = await expectParkedAmbiguous({
+      orderId: "ord_f08_t1",
+      preferredProvider: "borzo",
+    });
 
     expect(borzoCreateCalls()).toHaveLength(1);
     expect(shadowfaxCreateCalls()).toHaveLength(0);
@@ -399,7 +446,10 @@ describe("F08 T3 — a generic 'fetch failed' with no cause is still uncertain",
     };
     seedOrder("ord_f08_t3");
 
-    await expectParkedAmbiguous({ orderId: "ord_f08_t3", preferredProvider: "borzo" });
+    await expectParkedAmbiguous({
+      orderId: "ord_f08_t3",
+      preferredProvider: "borzo",
+    });
 
     expect(borzoCreateCalls()).toHaveLength(1);
     expect(shadowfaxCreateCalls()).toHaveLength(0);
@@ -417,7 +467,10 @@ describe("F08 T4 — an unreadable create-order body cannot pretend rejection", 
     };
     seedOrder("ord_f08_t4");
 
-    const { doc } = await expectParkedAmbiguous({ orderId: "ord_f08_t4", preferredProvider: "borzo" });
+    const { doc } = await expectParkedAmbiguous({
+      orderId: "ord_f08_t4",
+      preferredProvider: "borzo",
+    });
 
     expect(doc.dispatchError).toMatch(/borzo/i);
     expect(borzoCreateCalls()).toHaveLength(1);
@@ -436,7 +489,10 @@ describe("F08 T5 — proven pre-send ENOTFOUND may still fail over (positive con
     };
     seedOrder("ord_f08_t5");
 
-    const res = await dispatchBook({ orderId: "ord_f08_t5", preferredProvider: "borzo" });
+    const res = await dispatchBook({
+      orderId: "ord_f08_t5",
+      preferredProvider: "borzo",
+    });
 
     expect(res.provider).toBe("shadowfax");
     expect(res.providerOrderId).toBe("SFX-F08-FAILOVER");
@@ -460,10 +516,18 @@ describe("F08 — symmetric Shadowfax create-order uncertainty (no Borzo second 
       if (url.includes("/api/v1/order-serviceability/")) {
         return okJson({ serviceable: true, delivery_cost: 45, pickup_eta: 6 });
       }
-      if (/\/api\/v2\/orders\/?$/.test(url)) return new Response("upstream exploded", { status: 502 });
-      if (url.includes("/calculate-order")) return okJson({ is_successful: true, order: { payment_amount: "50.00" } });
+      if (/\/api\/v2\/orders\/?$/.test(url))
+        return new Response("upstream exploded", { status: 502 });
+      if (url.includes("/calculate-order"))
+        return okJson({
+          is_successful: true,
+          order: { payment_amount: "50.00" },
+        });
       if (url.includes("/create-order")) {
-        return okJson({ is_successful: true, order: { order_id: "BZ-MUST-NOT-BOOK", points: [] } });
+        return okJson({
+          is_successful: true,
+          order: { order_id: "BZ-MUST-NOT-BOOK", points: [] },
+        });
       }
       return okJson({ message: "not found" }, 404);
     };
@@ -487,7 +551,10 @@ describe("F08 — symmetric Shadowfax create-order uncertainty (no Borzo second 
         return okJson({ serviceable: true, delivery_cost: 45, pickup_eta: 6 });
       }
       if (/\/api\/v2\/orders\/?$/.test(url)) return unreadableBody(503) as any;
-      return okJson({ is_successful: true, order: { payment_amount: "50.00" } });
+      return okJson({
+        is_successful: true,
+        order: { payment_amount: "50.00" },
+      });
     };
     useLiveShadowfax();
     seedOrder("ord_f08_sfx_body");
@@ -506,8 +573,12 @@ describe("F08 — symmetric Shadowfax create-order uncertainty (no Borzo second 
       if (url.includes("/api/v1/order-serviceability/")) {
         return okJson({ serviceable: true, delivery_cost: 45, pickup_eta: 6 });
       }
-      if (/\/api\/v2\/orders\/?$/.test(url)) throw transportLoss("ECONNRESET", 2);
-      return okJson({ is_successful: true, order: { payment_amount: "50.00" } });
+      if (/\/api\/v2\/orders\/?$/.test(url))
+        throw transportLoss("ECONNRESET", 2);
+      return okJson({
+        is_successful: true,
+        order: { payment_amount: "50.00" },
+      });
     };
     useLiveShadowfax();
     seedOrder("ord_f08_sfx_reset");
@@ -523,30 +594,39 @@ describe("F08 — symmetric Shadowfax create-order uncertainty (no Borzo second 
 });
 
 describe("F08 — quote-time classification is unchanged (pins)", () => {
-  it.each([401, 429, 500, 503])("Borzo quote HTTP %i stays transient_failure", async (status: number) => {
-    // Only Borzo is eligible, so a failed sole provider surfaces the
-    // NO_SERVICEABLE_PROVIDER envelope — whose `providers[]` is the recorded
-    // per-provider outcome. That class must stay transient_failure (quote-time
-    // behaviour is deliberately NOT tightened by this booking fix).
-    fetchHandler = () => okJson({ message: "provider having a bad day" }, status);
-    config.shadowfax.enabled = false;
-    config.porter.enabled = false;
-    let envelope: any;
-    try {
-      await dispatchQuote({
-        pickupLat: 23.0131,
-        pickupLng: 72.5085,
-        dropLat: 23.0338,
-        dropLng: 72.5262,
-        orderId: "ord_f08_quote",
+  it.each([401, 429, 500, 503])(
+    "Borzo quote HTTP %i stays transient_failure",
+    async (status: number) => {
+      // Only Borzo is eligible, so a failed sole provider surfaces the
+      // NO_SERVICEABLE_PROVIDER envelope — whose `providers[]` is the recorded
+      // per-provider outcome. That class must stay transient_failure (quote-time
+      // behaviour is deliberately NOT tightened by this booking fix).
+      fetchHandler = () =>
+        okJson({ message: "provider having a bad day" }, status);
+      config.shadowfax.enabled = false;
+      config.porter.enabled = false;
+      let envelope: any;
+      try {
+        await dispatchQuote({
+          pickupLat: 23.0131,
+          pickupLng: 72.5085,
+          dropLat: 23.0338,
+          dropLng: 72.5262,
+          orderId: "ord_f08_quote",
+        });
+      } catch (err) {
+        envelope = err;
+      }
+      expect(envelope?.code).toBe("NO_SERVICEABLE_PROVIDER");
+      const out = (envelope.providers || []).find(
+        (p: any) => p.provider === "borzo",
+      );
+      expect(out).toMatchObject({
+        provider: "borzo",
+        outcome: "transient_failure",
       });
-    } catch (err) {
-      envelope = err;
-    }
-    expect(envelope?.code).toBe("NO_SERVICEABLE_PROVIDER");
-    const out = (envelope.providers || []).find((p: any) => p.provider === "borzo");
-    expect(out).toMatchObject({ provider: "borzo", outcome: "transient_failure" });
-  });
+    },
+  );
 
   it("a DEFINITE Borzo book-time rejection still walks (DR6 preserved)", async () => {
     useLiveShadowfax();
@@ -556,16 +636,22 @@ describe("F08 — quote-time classification is unchanged (pins)", () => {
       if (url.includes("/create-order")) {
         return okJson(
           { is_successful: false, errors: ["invalid_region"] },
-          400
+          400,
         );
       }
       return sfx(url);
     };
     seedOrder("ord_f08_reject");
 
-    const res = await dispatchBook({ orderId: "ord_f08_reject", preferredProvider: "borzo" });
+    const res = await dispatchBook({
+      orderId: "ord_f08_reject",
+      preferredProvider: "borzo",
+    });
     expect(res.provider).toBe("shadowfax");
-    expect(res.attempts?.[0]).toMatchObject({ provider: "borzo", outcome: "not_serviced" });
+    expect(res.attempts?.[0]).toMatchObject({
+      provider: "borzo",
+      outcome: "not_serviced",
+    });
     expect(borzoCreateCalls()).toHaveLength(1);
     expect(shadowfaxCreateCalls()).toHaveLength(1);
   });
@@ -576,14 +662,18 @@ describe("F08 — error-class contract", () => {
   it("a parked ambiguity is NOT a ProviderDispatchError and carries the provider", async () => {
     fetchHandler = (url) => {
       if (url.includes("/calculate-order")) return borzoQuoteWire("50.00")(url);
-      if (url.includes("/create-order")) return new Response("upstream exploded", { status: 500 });
+      if (url.includes("/create-order"))
+        return new Response("upstream exploded", { status: 500 });
       return okJson({ message: "not found" }, 404);
     };
     seedOrder("ord_f08_class");
 
     let thrown: any;
     try {
-      await dispatchBook({ orderId: "ord_f08_class", preferredProvider: "borzo" });
+      await dispatchBook({
+        orderId: "ord_f08_class",
+        preferredProvider: "borzo",
+      });
     } catch (err) {
       thrown = err;
     }
@@ -612,8 +702,12 @@ describe("F08-R2 #1 — a 5xx that still NAMES an order keeps that evidence", ()
       if (url.includes("/calculate-order")) return borzoQuoteWire("50.00")(url);
       if (url.includes("/create-order")) {
         return okJson(
-          { is_successful: false, order: { order_id: "BZ-5XX-KNOWN-1" }, errors: ["internal_error"] },
-          503
+          {
+            is_successful: false,
+            order: { order_id: "BZ-5XX-KNOWN-1" },
+            errors: ["internal_error"],
+          },
+          503,
         );
       }
       return sfx(url);
@@ -636,6 +730,36 @@ describe("F08-R2 #1 — a 5xx that still NAMES an order keeps that evidence", ()
     expect(shadowfaxCreateCalls()).toHaveLength(0);
   });
 
+  it("Borzo 2xx with only a loose data.id parks instead of binding an echo id", async () => {
+    useLiveShadowfax();
+    const sfx = shadowfaxWire("SFX-MUST-NOT-BOOK");
+    fetchHandler = (url) => {
+      if (url.includes("/calculate-order")) return borzoQuoteWire("50.00")(url);
+      if (url.includes("/create-order")) {
+        // Accepted shape, but the only identifier is the undocumented loose
+        // `id` — it can be a request echo, so it must never become a binding.
+        return okJson({
+          is_successful: true,
+          id: "ECHO-REQ-1",
+          order: { points: [] },
+        });
+      }
+      return sfx(url);
+    };
+    seedOrder("ord_f08_bz_echo_id");
+
+    const { thrown, doc } = await expectParkedAmbiguous({
+      orderId: "ord_f08_bz_echo_id",
+      preferredProvider: "borzo",
+    });
+
+    expect(String(thrown?.message)).toMatch(/no order id/i);
+    expect(doc.dispatchOrderId).toBeUndefined();
+    expect(doc.deliveryStatus).toBeUndefined();
+    expect(borzoCreateCalls()).toHaveLength(1);
+    expect(shadowfaxCreateCalls()).toHaveLength(0);
+  });
+
   it("Shadowfax 503 with a nested sfx_order_id parks and names the known order", async () => {
     fetchHandler = (url) => {
       if (url.includes("/api/v1/order-serviceability/")) {
@@ -644,14 +768,20 @@ describe("F08-R2 #1 — a 5xx that still NAMES an order keeps that evidence", ()
       if (/\/api\/v2\/orders\/?$/.test(url)) {
         return okJson(
           { message: "boom", data: { sfx_order_id: "SFX-5XX-KNOWN-1" } },
-          503
+          503,
         );
       }
       if (url.includes("/calculate-order")) {
-        return okJson({ is_successful: true, order: { payment_amount: "50.00" } });
+        return okJson({
+          is_successful: true,
+          order: { payment_amount: "50.00" },
+        });
       }
       if (url.includes("/create-order")) {
-        return okJson({ is_successful: true, order: { order_id: "BZ-MUST-NOT-BOOK" } });
+        return okJson({
+          is_successful: true,
+          order: { order_id: "BZ-MUST-NOT-BOOK" },
+        });
       }
       return okJson({ message: "not found" }, 404);
     };
@@ -682,7 +812,10 @@ describe("F08-R2 #2 — body-read coverage (2xx and 4xx unreadable)", () => {
       return sfx(url);
     };
     seedOrder("ord_f08_r2_bz_2xx_body");
-    await expectParkedAmbiguous({ orderId: "ord_f08_r2_bz_2xx_body", preferredProvider: "borzo" });
+    await expectParkedAmbiguous({
+      orderId: "ord_f08_r2_bz_2xx_body",
+      preferredProvider: "borzo",
+    });
     expect(borzoCreateCalls()).toHaveLength(1);
     expect(shadowfaxCreateCalls()).toHaveLength(0);
   });
@@ -693,11 +826,17 @@ describe("F08-R2 #2 — body-read coverage (2xx and 4xx unreadable)", () => {
         return okJson({ serviceable: true, delivery_cost: 45, pickup_eta: 6 });
       }
       if (/\/api\/v2\/orders\/?$/.test(url)) return unreadableBody(200) as any;
-      return okJson({ is_successful: true, order: { payment_amount: "50.00" } });
+      return okJson({
+        is_successful: true,
+        order: { payment_amount: "50.00" },
+      });
     };
     useLiveShadowfax();
     seedOrder("ord_f08_r2_sfx_2xx_body");
-    await expectParkedAmbiguous({ orderId: "ord_f08_r2_sfx_2xx_body", preferredProvider: "shadowfax" });
+    await expectParkedAmbiguous({
+      orderId: "ord_f08_r2_sfx_2xx_body",
+      preferredProvider: "shadowfax",
+    });
     expect(shadowfaxCreateCalls()).toHaveLength(1);
     expect(borzoCreateCalls()).toHaveLength(0);
   });
@@ -726,14 +865,23 @@ describe("F08-R2 #2 — body-read coverage (2xx and 4xx unreadable)", () => {
     fetchHandler = (url) => {
       if (url.includes("/calculate-order")) return borzoQuoteWire("50.00")(url);
       if (url.includes("/create-order")) {
-        return okJson({ is_successful: false, errors: ["invalid_region"] }, 400);
+        return okJson(
+          { is_successful: false, errors: ["invalid_region"] },
+          400,
+        );
       }
       return sfx(url);
     };
     seedOrder("ord_f08_r2_bz_4xx_parsed");
-    const res = await dispatchBook({ orderId: "ord_f08_r2_bz_4xx_parsed", preferredProvider: "borzo" });
+    const res = await dispatchBook({
+      orderId: "ord_f08_r2_bz_4xx_parsed",
+      preferredProvider: "borzo",
+    });
     expect(res.provider).toBe("shadowfax");
-    expect(res.attempts?.[0]).toMatchObject({ provider: "borzo", outcome: "not_serviced" });
+    expect(res.attempts?.[0]).toMatchObject({
+      provider: "borzo",
+      outcome: "not_serviced",
+    });
     expect(borzoCreateCalls()).toHaveLength(1);
     expect(shadowfaxCreateCalls()).toHaveLength(1);
   });
@@ -747,14 +895,22 @@ describe("F08-R2 #3 — conflicting transport evidence is NOT pre-send proof", (
       if (url.includes("/calculate-order")) return borzoQuoteWire("50.00")(url);
       if (url.includes("/create-order")) {
         // Both codes are present; ANY single DNS match must not "prove" pre-send.
-        const dns: any = Object.assign(new Error("getaddrinfo ENOTFOUND"), { code: "ENOTFOUND" });
-        const reset: any = Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET", cause: dns });
+        const dns: any = Object.assign(new Error("getaddrinfo ENOTFOUND"), {
+          code: "ENOTFOUND",
+        });
+        const reset: any = Object.assign(new Error("read ECONNRESET"), {
+          code: "ECONNRESET",
+          cause: dns,
+        });
         throw Object.assign(new Error("fetch failed"), { cause: reset });
       }
       return sfx(url);
     };
     seedOrder("ord_f08_r2_mixed");
-    await expectParkedAmbiguous({ orderId: "ord_f08_r2_mixed", preferredProvider: "borzo" });
+    await expectParkedAmbiguous({
+      orderId: "ord_f08_r2_mixed",
+      preferredProvider: "borzo",
+    });
     expect(borzoCreateCalls()).toHaveLength(1);
     expect(shadowfaxCreateCalls()).toHaveLength(0);
   });
@@ -768,7 +924,10 @@ describe("F08-R2 #3 — conflicting transport evidence is NOT pre-send proof", (
       return sfx(url);
     };
     seedOrder("ord_f08_r2_refused");
-    const res = await dispatchBook({ orderId: "ord_f08_r2_refused", preferredProvider: "borzo" });
+    const res = await dispatchBook({
+      orderId: "ord_f08_r2_refused",
+      preferredProvider: "borzo",
+    });
     expect(res.provider).toBe("shadowfax");
     expect(borzoCreateCalls()).toHaveLength(1);
     expect(shadowfaxCreateCalls()).toHaveLength(1);
@@ -782,7 +941,11 @@ describe("F08-R2 #4 — a wire-thrown typed error is not local pre-wire evidence
     fetchHandler = (url) => {
       if (url.includes("/calculate-order")) return borzoQuoteWire("50.00")(url);
       if (url.includes("/create-order")) {
-        throw new ProviderDispatchError("borzo", "transient", "borzo socket layer failed");
+        throw new ProviderDispatchError(
+          "borzo",
+          "transient",
+          "borzo socket layer failed",
+        );
       }
       return sfx(url);
     };
@@ -800,7 +963,10 @@ describe("F08-R2 #4 — a wire-thrown typed error is not local pre-wire evidence
     fetchHandler = () => {
       throw new Error("must not reach the wire");
     };
-    seedOrder("ord_f08_r2_localgate", { customerPhone: undefined, store: { name: "Burgonomics CG Road" } });
+    seedOrder("ord_f08_r2_localgate", {
+      customerPhone: undefined,
+      store: { name: "Burgonomics CG Road" },
+    });
     const err: any = await dispatchBook({
       orderId: "ord_f08_r2_localgate",
       preferredProvider: "borzo",
@@ -820,34 +986,50 @@ describe("F08-R2 #6 — CREATE never auto-follows a redirect (pre-send proof hol
     fetchHandler = (url) => {
       if (url.includes("/calculate-order")) return borzoQuoteWire("50.00")(url);
       if (url.includes("/create-order")) {
-        return okJson({ is_successful: true, order: { order_id: "BZ-REDIR-OK" } });
+        return okJson({
+          is_successful: true,
+          order: { order_id: "BZ-REDIR-OK" },
+        });
       }
       if (url.includes("/api/v1/order-serviceability/")) {
         return okJson({ serviceable: true, delivery_cost: 45, pickup_eta: 6 });
       }
       if (/\/api\/v2\/orders\/?$/.test(url)) {
-        return okJson({ message: "order placed", data: { sfx_order_id: "SFX-REDIR-OK" } });
+        return okJson({
+          message: "order placed",
+          data: { sfx_order_id: "SFX-REDIR-OK" },
+        });
       }
       return okJson({ message: "not found" }, 404);
     };
     useLiveShadowfax();
     seedOrder("ord_f08_r2_redirect_policy");
 
-    await dispatchBook({ orderId: "ord_f08_r2_redirect_policy", preferredProvider: "borzo" });
+    await dispatchBook({
+      orderId: "ord_f08_r2_redirect_policy",
+      preferredProvider: "borzo",
+    });
     // Shadowfax quote (serviceability) may run during the quote walk; the
     // CREATE call is the one asserted here.
     const borzoCreate = borzoCreateCalls()[0];
     expect(borzoCreate.init.redirect).toBe("error");
-    const quoteInits = fetchCalls.filter((c) => c.url.includes("/calculate-order"));
+    const quoteInits = fetchCalls.filter((c) =>
+      c.url.includes("/calculate-order"),
+    );
     expect(quoteInits.every((c) => c.init.redirect === undefined)).toBe(true);
 
     // Shadowfax create, driven directly with a preferred Shadowfax booking.
     fetchCalls = [];
     seedOrder("ord_f08_r2_redirect_policy_sfx");
-    await dispatchBook({ orderId: "ord_f08_r2_redirect_policy_sfx", preferredProvider: "shadowfax" });
+    await dispatchBook({
+      orderId: "ord_f08_r2_redirect_policy_sfx",
+      preferredProvider: "shadowfax",
+    });
     const sfxCreate = shadowfaxCreateCalls()[0];
     expect(sfxCreate.init.redirect).toBe("error");
-    const sfxQuote = fetchCalls.filter((c) => c.url.includes("/api/v1/order-serviceability/"));
+    const sfxQuote = fetchCalls.filter((c) =>
+      c.url.includes("/api/v1/order-serviceability/"),
+    );
     expect(sfxQuote.every((c) => c.init.redirect === undefined)).toBe(true);
   });
 
@@ -908,8 +1090,10 @@ describe("F08-R2 #5 — public parked error never carries nested provider text",
       if (url.includes("/calculate-order")) return borzoQuoteWire("50.00")(url);
       if (url.includes("/create-order")) {
         const inner: any = Object.assign(
-          new Error(`socket reset while sending Authorization: Bearer ${CREDENTIAL_SENTINEL} for ${PII_SENTINEL}`),
-          { code: "ECONNRESET" }
+          new Error(
+            `socket reset while sending Authorization: Bearer ${CREDENTIAL_SENTINEL} for ${PII_SENTINEL}`,
+          ),
+          { code: "ECONNRESET" },
         );
         throw Object.assign(new Error("fetch failed"), { cause: inner });
       }
@@ -922,9 +1106,13 @@ describe("F08-R2 #5 — public parked error never carries nested provider text",
       preferredProvider: "borzo",
     });
 
-    expect(String(thrown?.message)).not.toMatch(new RegExp(CREDENTIAL_SENTINEL));
+    expect(String(thrown?.message)).not.toMatch(
+      new RegExp(CREDENTIAL_SENTINEL),
+    );
     expect(String(thrown?.message)).not.toMatch(/9876543210/);
-    expect(String(doc.dispatchError)).not.toMatch(new RegExp(CREDENTIAL_SENTINEL));
+    expect(String(doc.dispatchError)).not.toMatch(
+      new RegExp(CREDENTIAL_SENTINEL),
+    );
     expect(String(doc.dispatchError)).not.toMatch(/9876543210/);
     // Only the allowlisted transport code is public.
     expect(String(thrown?.message)).toMatch(/ECONNRESET/);
@@ -938,4 +1126,3 @@ describe("F08-R2 #5 — public parked error never carries nested provider text",
     expect(enumerable).toHaveLength(0);
   });
 });
-
