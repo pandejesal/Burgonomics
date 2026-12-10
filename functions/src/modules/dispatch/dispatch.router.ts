@@ -1598,6 +1598,95 @@ export async function dispatchRebook(params: DispatchBookParams): Promise<any> {
 export const AUTO_REBOOK_MAX_ATTEMPTS = 2;
 export const AUTO_REBOOK_QUERY_LIMIT = 25;
 
+/**
+ * A carrier booking that has not produced an accepted rider after this long is
+ * surfaced to staff as an option: cancel it and rebook (Porter or best
+ * available). This is deliberately a MARKER, not an automatic rebook — the
+ * first rider may still accept, and silently booking a second courier is the
+ * one failure this flow must never cause.
+ */
+export const ACCEPT_TIMEOUT_MS = 8 * 60 * 1000;
+export const ACCEPT_TIMEOUT_SCAN_LIMIT = 100;
+
+export interface AcceptOverdueResult {
+  scanned: number;
+  marked: number;
+}
+
+function acceptTimeoutMs(value: any): number {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (value && typeof value.toMillis === "function") {
+    const ms = Number(value.toMillis());
+    return Number.isFinite(ms) ? ms : 0;
+  }
+  if (value && typeof value === "object" && typeof value.seconds === "number") {
+    return value.seconds * 1000;
+  }
+  if (typeof value === "string") {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  return 0;
+}
+
+/**
+ * Marks live carrier bookings whose rider has not been accepted within
+ * ACCEPT_TIMEOUT_MS. Stores only `dispatchAcceptOverdue` + provenance so the
+ * partner app can offer "Rebook via Porter / best available"; nothing is
+ * cancelled or booked here.
+ */
+export async function markAcceptOverdueDispatches(
+  nowMs: number = Date.now()
+): Promise<AcceptOverdueResult> {
+  const result: AcceptOverdueResult = { scanned: 0, marked: 0 };
+  let snap: any;
+  try {
+    snap = await db
+      .collection("orders")
+      .where("dispatchStatus", "==", "dispatched")
+      .limit(ACCEPT_TIMEOUT_SCAN_LIMIT)
+      .get();
+  } catch (err: any) {
+    console.error("[Dispatch Accept Timeout] query failed:", err?.message || err);
+    return result;
+  }
+
+  for (const doc of snap?.docs || []) {
+    const order = (typeof doc.data === "function" ? doc.data() : undefined) as any;
+    if (!order) continue;
+    result.scanned++;
+
+    if (order.dispatchAcceptOverdue === true) continue;
+    if (isCancelledOrder(order) || order.status?.terminal === true) continue;
+    if (String(order.deliveryStatus || "") !== "dispatched") continue;
+    if (!order.dispatchOrderId) continue;
+    const provider = String(order.dispatchProvider || "");
+    if (!["borzo", "shadowfax", "porter"].includes(provider)) continue;
+
+    const bookedAt =
+      acceptTimeoutMs(order.dispatchedAt) || acceptTimeoutMs(order.updatedAt);
+    if (!bookedAt || nowMs - bookedAt < ACCEPT_TIMEOUT_MS) continue;
+
+    try {
+      await doc.ref.set(
+        {
+          dispatchAcceptOverdue: true,
+          dispatchAcceptOverdueAtMs: nowMs,
+          dispatchAcceptOverdueProvider: provider,
+        },
+        { merge: true }
+      );
+      result.marked++;
+    } catch (err: any) {
+      console.error(
+        `[Dispatch Accept Timeout] failed to mark ${doc.id}:`,
+        err?.message || err
+      );
+    }
+  }
+  return result;
+}
+
 export interface AutoRebookWorkerResult {
   scanned: number;
   rebooked: number;

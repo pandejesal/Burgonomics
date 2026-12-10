@@ -4017,6 +4017,34 @@ export const autoRebookCancelledDispatches = onSchedule(
   }
 );
 
+// A carrier booking with no accepted rider after 8 minutes must surface a
+// staff option to cancel and rebook (Porter or best available). This sweep only
+// marks the order; it never cancels or books, so a rider who accepts late is
+// not double-booked.
+export const markDispatchAcceptOverdueJob = onSchedule(
+  {
+    region: REGION,
+    schedule: "* * * * *",
+    timeZone: "Asia/Kolkata",
+    timeoutSeconds: 60,
+  },
+  async () => {
+    assertScheduledRuntime();
+    const { markAcceptOverdueDispatches } = await loadDispatch();
+    const { ran, result } = await withSchedulerLock(
+      "dispatch-accept-overdue",
+      5 * 60 * 1000,
+      () => markAcceptOverdueDispatches()
+    );
+    if (!ran) return;
+    if (result && result.marked > 0) {
+      console.log(
+        `[Dispatch Accept Timeout] scanned ${result.scanned} — marked ${result.marked} overdue`
+      );
+    }
+  }
+);
+
 // Stale-claim sweep (F10 crash lane): an order whose dispatch process died
 // between the provider's create-order POST and our success write keeps only a
 // `dispatch_pending` lease. Once that lease expires, a retry would book a

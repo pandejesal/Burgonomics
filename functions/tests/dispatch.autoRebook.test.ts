@@ -120,6 +120,8 @@ vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appChec
 import {
   autoRebookDispatchWorker,
   dispatchRebook,
+  markAcceptOverdueDispatches,
+  ACCEPT_TIMEOUT_MS,
   AUTO_REBOOK_MAX_ATTEMPTS,
 } from "../src/modules/dispatch/dispatch.router";
 import { rebookPorterRider } from "../src/modules/porter/porter.service";
@@ -443,5 +445,61 @@ describe("dispatchBook manual lane (DR8) clears auto-rebook ownership", () => {
     expect(doc.dispatchStatus).toBe("manual_pending");
     expect(doc.needsRebook).toBe(false);
     expect(doc.rebookTrigger).toBeNull();
+  });
+});
+
+describe("8-minute rider-acceptance timeout marker", () => {
+  it("marks a booked delivery whose rider has not accepted in time", async () => {
+    const now = Date.now();
+    seedOrder("ord_overdue", {
+      dispatchProvider: "borzo",
+      dispatchOrderId: "BZ-OVERDUE-1",
+      dispatchStatus: "dispatched",
+      deliveryStatus: "dispatched",
+      dispatchedAt: now - (ACCEPT_TIMEOUT_MS + 60_000),
+    });
+
+    const result = await markAcceptOverdueDispatches(now);
+
+    expect(result.marked).toBe(1);
+    const doc = docOf("ord_overdue");
+    expect(doc.dispatchAcceptOverdue).toBe(true);
+    expect(doc.dispatchAcceptOverdueProvider).toBe("borzo");
+    // Nothing is cancelled or rebooked by the sweep.
+    expect(doc.needsRebook).toBeUndefined();
+    expect(doc.dispatchStatus).toBe("dispatched");
+  });
+
+  it("does not mark a fresh booking, an accepted rider, or an already-marked order", async () => {
+    const now = Date.now();
+    seedOrder("ord_fresh", {
+      dispatchProvider: "shadowfax",
+      dispatchOrderId: "SFX-FRESH",
+      dispatchStatus: "dispatched",
+      deliveryStatus: "dispatched",
+      dispatchedAt: now - 60_000,
+    });
+    seedOrder("ord_accepted", {
+      dispatchProvider: "borzo",
+      dispatchOrderId: "BZ-ACCEPTED",
+      dispatchStatus: "dispatched",
+      deliveryStatus: "driver_allocated",
+      dispatchedAt: now - (ACCEPT_TIMEOUT_MS + 60_000),
+    });
+    seedOrder("ord_marked", {
+      dispatchProvider: "borzo",
+      dispatchOrderId: "BZ-MARKED",
+      dispatchStatus: "dispatched",
+      deliveryStatus: "dispatched",
+      dispatchAcceptOverdue: true,
+      dispatchedAt: now - (ACCEPT_TIMEOUT_MS + 60_000),
+    });
+
+    const result = await markAcceptOverdueDispatches(now);
+
+    expect(result.marked).toBe(0);
+    expect(docOf("ord_fresh").dispatchAcceptOverdue).toBeUndefined();
+    expect(docOf("ord_accepted").dispatchAcceptOverdue).toBeUndefined();
+    expect(docOf("ord_marked").dispatchAcceptOverdue).toBe(true);
   });
 });

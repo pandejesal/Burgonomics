@@ -115,7 +115,7 @@ describe("every scheduled export is wired to the guard", () => {
   const source = readFileSync(resolve(process.cwd(), "src/index.ts"), "utf8");
   const schedulerSection = source.slice(source.indexOf("6. CLOUD SCHEDULERS"));
 
-  it("has one guard for each of the 21 onSchedule exports", () => {
+  it("has one guard for each of the 22 onSchedule exports", () => {
     const exports = [
       ...schedulerSection.matchAll(/export const \w+ = onSchedule\(/g),
     ];
