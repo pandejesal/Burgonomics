@@ -4137,7 +4137,8 @@ export const monthlyBranchSettlements = onSchedule(
     const { ran, result } = await withSchedulerLock(
       "monthly-branch-settlements",
       // 60 minutes: a month-end run over many branches must not be taken over by
-      // the next tick, and the next tick is a month away anyway.
+      // the next tick. The job now runs daily, but a completed month short-circuits
+      // before the branch scan, so the long lease only covers an in-flight pass.
       60 * 60 * 1000,
       () => runMonthlySettlementScheduler()
     );
