@@ -273,6 +273,35 @@ describe("R6b cash delivery KOT — quote binding", () => {
     expect(savedDocs["orders/ord_cash_1"].deliveryFeeUnverified).toBe(false);
   });
 
+  it("free delivery: the absorbed courier fare never rides into a COD ticket", async () => {
+    // Server pricing absorbed the ₹60 fare (free-delivery threshold): the
+    // customer owes food + packing only. Relaying the quote fare here made the
+    // rider collect the subsidy in cash and inflated Petpooja's daily sales.
+    seedQuote("dfq_free_delivery");
+    seedOrder("ord_free_delivery", {
+      deliveryQuoteId: "dfq_free_delivery",
+      pricing: {
+        foodSubtotal: 235,
+        gst: 11.19,
+        packagingFee: 15,
+        deliveryFee: 0,
+        discount: 0,
+        loyaltyDiscount: 0,
+        grandTotal: 250,
+        split: { deliverySubsidyPaise: 6000, courierFeePaise: 0, totalAmountPaise: 25000 },
+      },
+    });
+
+    const pushed = await pushOrderToPetpooja("ord_free_delivery");
+    expect(pushed).toBe(true);
+
+    const details = deliveredPayload().orderinfo.OrderInfo.Order.details;
+    expect(details.delivery_charges).toBe("0.00");
+    expect(details.total).toBe("250.00");
+    expect(details.collect_cash).toBe("250.00");
+    expect(savedDocs["orders/ord_free_delivery"].deliveryFeeUnverified).toBe(false);
+  });
+
   it("cannot reuse one quote for a second order, but still relays the KOT", async () => {
     savedDocs["delivery_fee_quotes/dfq_shared"] = {
       ...savedDocs["delivery_fee_quotes/dfq_shared"],

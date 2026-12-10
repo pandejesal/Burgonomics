@@ -102,6 +102,21 @@ function isPaid(order: any): boolean {
   );
 }
 
+/**
+ * A POS ticket is owed for a paid order AND for a cash order created at the
+ * counter/till: cash is collected on delivery, so its KOT must reach the POS
+ * even though `paymentStatus` is still pending. The alert lane used to gate on
+ * `isPaid` alone, so an ambiguous COD push parked with nobody paged — the till
+ * never saw the ticket and the kitchen had no signal.
+ */
+function hasPosObligation(order: any): boolean {
+  if (isPaid(order)) return true;
+  const method = String(
+    order?.paymentMethod ?? order?.paymentChannel ?? order?.payment?.method ?? ""
+  ).toLowerCase();
+  return method === "cod" || method === "cash";
+}
+
 function orderLabel(order: any, orderId: string): string {
   const shortCode =
     typeof order?.shortCode === "string" && order.shortCode.trim()
@@ -166,7 +181,7 @@ function needsStage(order: any, stage: "2m" | "5m", now: number): boolean {
 /** True when this doc could still owe this worker an alert (alert eligibility). */
 function isAlertCandidate(order: any): boolean {
   if (!order || order.petpoojaOrderId) return false;
-  if (!isPaid(order)) return false;
+  if (!hasPosObligation(order)) return false;
   const branchId = typeof order.branchId === "string" ? order.branchId.trim() : "";
   if (!branchId) return false;
   return paidAtMs(order) > 0;
@@ -291,7 +306,7 @@ export async function posPendingAlertsWorker(): Promise<{
     // accepted_unconfirmed order also carries petpoojaAcceptedNoId, but it has
     // NO id to trace at the outlet — staff must verify the print.
     if (order.petpoojaOrderId) continue;
-    if (!isPaid(order)) continue;
+    if (!hasPosObligation(order)) continue;
 
     const branchId =
       typeof order.branchId === "string" && order.branchId.trim()

@@ -697,11 +697,46 @@ async function resolveKotDeliveryFee(
   branchId: string,
   orderType: "delivery" | "takeaway" | "dinein"
 ): Promise<KotDeliveryFeeBinding> {
+  const resolved = await resolveKotDeliveryFeeFromQuote(order, orderId, branchId, orderType);
+  if (orderType !== "delivery") return resolved;
+
+  // R6c — the KOT relays what the CUSTOMER pays, not what the courier charges.
+  // Pricing is server-owned and, for online orders, already contains the
+  // customer-payable fee. Two shapes are authoritative:
+  //   - deliveryFee > 0  → that is the charged fee (the quote's fare may differ
+  //     after a promo, and COD must collect exactly this).
+  //   - deliveryFee === 0 with a positive split.deliverySubsidyPaise → the brand
+  //     absorbed the fare (free-delivery threshold), so the ticket must charge 0
+  //     or the rider collects the subsidy in cash.
+  // A 0 with NO subsidy means "not bound yet" (legacy/COD), so the quote flow
+  // below stays in charge and keeps its verification flags.
+  const pricedFee = Number(order?.pricing?.deliveryFee);
+  const subsidyPaise = Number(order?.pricing?.split?.deliverySubsidyPaise ?? NaN);
+  // `split` is the server pricing engine's own breakdown — legacy or
+  // client-shaped pricing documents never carry it. Requiring it keeps the
+  // quote-verification path (and its flags) in charge for those rows.
+  const hasServerSplit = Boolean(order?.pricing?.split) && typeof order.pricing.split === "object";
+  if (hasServerSplit && Number.isFinite(pricedFee) && pricedFee >= 0) {
+    const absorbed = Number.isFinite(subsidyPaise) && subsidyPaise > 0;
+    if (pricedFee > 0 || (pricedFee === 0 && absorbed)) {
+      return { ...resolved, fee: Math.round(pricedFee * 100) / 100, unverified: false };
+    }
+  }
+  return resolved;
+}
+
+async function resolveKotDeliveryFeeFromQuote(
+  order: any,
+  orderId: string,
+  branchId: string,
+  orderType: "delivery" | "takeaway" | "dinein"
+): Promise<KotDeliveryFeeBinding> {
   if (orderType !== "delivery") return { unverified: false };
 
   // Already bound (online payment, or a previous accept): reuse it.
   const bound = await findDeliveryFeeQuoteForOrder(orderId);
   const boundFee = Number(bound?.fee);
+
   if (Number.isFinite(boundFee) && boundFee > 0) {
     return { fee: Math.round(boundFee * 100) / 100, unverified: false };
   }
@@ -1112,6 +1147,24 @@ export function formatPetpoojaOrderPayload(
     taxIncluded: false,
     chargeTax,
   });
+
+  // The ticket must collect exactly what the customer was charged (or owes on
+  // COD). A mismatch is an alarm, not a block: legacy/fixture rows legitimately
+  // carry a total the component sum cannot reconstruct, and refusing to print
+  // would strand a real order. The free-delivery fare bug is fixed at its
+  // source (resolveKotDeliveryFee now relays pricing.deliveryFee), so this
+  // catches any future drift without taking the kitchen offline.
+  if (Number.isFinite(grandTotal) && grandTotal >= 0) {
+    const kotTotalPaise = Math.round(Number(financials.total) * 100);
+    const customerTotalPaise = Math.round(grandTotal * 100);
+    if (kotTotalPaise !== customerTotalPaise) {
+      console.error("[Petpooja] KOT total does not reconcile to the customer total", {
+        orderId: order?.id,
+        kotTotalPaise,
+        customerTotalPaise,
+      });
+    }
+  }
 
   // Normalized (never invented) contact + the clock fields Save Order marks
   // required. Table number rides along whenever the order carries one —
@@ -1799,7 +1852,10 @@ export async function resolvePetpoojaKotAmbiguity(
   if (!clearsAcceptanceDedupe) {
     // Ambiguous POST with no acceptance marker: the retry worker owns the one
     // deliberate attempt (its pending_retry lease is the single-push lock).
-    // The count is NOT reset: the dead-letter bound still applies.
+    // A staff decision is a fresh, human-authorised attempt: reset the
+    // automatic retry counter, or the scheduler's "exhausted" check (which runs
+    // before the due check) dead-letters the very row the operator just asked
+    // to push. A failure of THIS attempt starts counting again from 1.
     //
     // Nothing was accepted, so there is no acceptance generation to cover: the
     // decision is recorded against the CURRENT generation but `hasPosAcceptance`
@@ -1810,6 +1866,7 @@ export async function resolvePetpoojaKotAmbiguity(
         ...evidence,
         petpoojaStatus: "pending_retry",
         petpoojaSyncStatus: "pending_retry",
+        petpoojaRetryCount: 0,
         kotSyncFailed: false,
         // STAFF DECISION, not an automatic retry: a human is asking for the one
         // attempt the worker will now make, so it must NOT wait out the

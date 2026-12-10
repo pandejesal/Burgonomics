@@ -2,17 +2,18 @@ import * as crypto from "crypto";
 
 /**
  * Timing-safe string equality comparison to prevent timing attacks.
+ *
+ * Length mismatch must not short-circuit: returning early leaks the expected
+ * secret's length to a timing observer. Hash both sides to a fixed 32-byte
+ * digest first, then compare — equal length by construction, constant time.
  */
 export function timingSafeEqual(a: string, b: string): boolean {
   if (typeof a !== "string" || typeof b !== "string") {
     return false;
   }
-  const bufA = Buffer.from(a, "utf8");
-  const bufB = Buffer.from(b, "utf8");
-  if (bufA.length !== bufB.length) {
-    return false;
-  }
-  return crypto.timingSafeEqual(bufA, bufB);
+  const digestA = crypto.createHash("sha256").update(a, "utf8").digest();
+  const digestB = crypto.createHash("sha256").update(b, "utf8").digest();
+  return crypto.timingSafeEqual(digestA, digestB);
 }
 
 /**

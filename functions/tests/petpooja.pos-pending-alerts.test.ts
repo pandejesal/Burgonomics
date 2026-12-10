@@ -89,6 +89,21 @@ describe("paid-but-POS-pending alerts", () => {
     expect(savedDocs["orders/young"].posPendingAlert2mAt).toBeUndefined();
   });
 
+  it("alerts a cash order whose KOT never reached the POS", async () => {
+    // COD is born paymentStatus pending (cash is collected on delivery), but
+    // the till still owes the ticket. The lane used to skip it entirely, so an
+    // ambiguous COD push parked with nobody paged.
+    addOrder("cash_pending", {
+      paymentStatus: "pending",
+      paymentMethod: "COD",
+      payment: { status: "pending" },
+      createdAt: Date.now() - (POS_PENDING_ALERT_MS + 10_000),
+    });
+    await expect(posPendingAlertsWorker()).resolves.toEqual({ alerts2m: 1, escalations5m: 0 });
+    expect(dispatchFCM).toHaveBeenCalledTimes(1);
+    expect(savedDocs["orders/cash_pending"].posPendingAlert2mAt).toBeTypeOf("number");
+  });
+
   it("alerts the branch once at 2 minutes and never repeats", async () => {
     addOrder("two_min", {
       payment: { status: "completed", verifiedAt: Date.now() - (POS_PENDING_ALERT_MS + 10_000) },
