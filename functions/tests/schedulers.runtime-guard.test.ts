@@ -31,6 +31,7 @@ const ENV_KEYS = [
   "SHADOWFAX_ENABLED",
   "PORTER_ENABLED",
   "ALLOW_STAGING_MOCKS",
+  "BRANCH_SECRETS_STRICT",
 ];
 
 let saved: Record<string, string | undefined> = {};
@@ -82,12 +83,29 @@ describe("shared scheduler runtime guard", () => {
     process.env.BORZO_ENABLED = "false";
     process.env.SHADOWFAX_ENABLED = "false";
     process.env.PORTER_ENABLED = "false";
+    // SEC-11: production must have retired the legacy branches credential read.
+    process.env.BRANCH_SECRETS_STRICT = "true";
     const { assertScheduledRuntime } = await loadGuard();
     expect(() => assertScheduledRuntime()).not.toThrow();
   });
 
+  it("refuses declared production that never retired the legacy branch secrets", async () => {
+    process.env.BURGONOMICS_ENV = "production";
+    process.env.RAZORPAY_KEY_ID = "rzp_live_unit_only";
+    process.env.RAZORPAY_KEY_SECRET = "live_unit_secret";
+    process.env.RAZORPAY_WEBHOOK_SECRET = "live_unit_webhook";
+    process.env.OTP_HMAC_SECRET = "live_unit_otp";
+    process.env.PETPOOJA_ENABLED = "false";
+    process.env.BORZO_ENABLED = "false";
+    process.env.SHADOWFAX_ENABLED = "false";
+    process.env.PORTER_ENABLED = "false";
+    const { assertScheduledRuntime } = await loadGuard();
+    expect(() => assertScheduledRuntime()).toThrow(/BRANCH_SECRETS_STRICT/);
+  });
+
   it("keeps refusing after a failed assert (latch never falls open)", async () => {
-    const { assertScheduledRuntime, enforceProductionKeysOnce } = await loadGuard();
+    const { assertScheduledRuntime, enforceProductionKeysOnce } =
+      await loadGuard();
     expect(() => enforceProductionKeysOnce()).toThrow(/BURGONOMICS_ENV/);
     expect(() => assertScheduledRuntime()).toThrow(/BURGONOMICS_ENV/);
   });
@@ -98,14 +116,20 @@ describe("every scheduled export is wired to the guard", () => {
   const schedulerSection = source.slice(source.indexOf("6. CLOUD SCHEDULERS"));
 
   it("has one guard for each of the 21 onSchedule exports", () => {
-    const exports = [...schedulerSection.matchAll(/export const \w+ = onSchedule\(/g)];
+    const exports = [
+      ...schedulerSection.matchAll(/export const \w+ = onSchedule\(/g),
+    ];
     expect(exports.length).toBe(21);
-    const guards = [...schedulerSection.matchAll(/assertScheduledRuntime\(\);/g)];
+    const guards = [
+      ...schedulerSection.matchAll(/assertScheduledRuntime\(\);/g),
+    ];
     expect(guards.length).toBe(exports.length);
   });
 
   it("calls the guard as the FIRST statement of every handler", () => {
-    const handlers = [...schedulerSection.matchAll(/  async \(\) => \{\r?\n\s*([^\r\n]+)/g)];
+    const handlers = [
+      ...schedulerSection.matchAll(/  async \(\) => \{\r?\n\s*([^\r\n]+)/g),
+    ];
     expect(handlers.length).toBe(21);
     for (const handler of handlers) {
       expect(handler[1].trim()).toBe("assertScheduledRuntime();");

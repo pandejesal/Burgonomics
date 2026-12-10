@@ -16,6 +16,22 @@ let productionKeysAsserted = false;
 export function enforceProductionKeysOnce(): void {
   if (productionKeysAsserted) return;
   assertProductionKeys();
+  // SEC-11 completeness: production must never bind a KOT through the legacy,
+  // formerly staff-writable `branches.petpoojaStoreId`. The strict flag is what
+  // suppresses that read, so a process that forgot the backfill must not boot.
+  // Read the env var directly: importing the branches module here would pull
+  // firebase-admin into the boot guard's import graph.
+  const strictFlag = String(process.env.BRANCH_SECRETS_STRICT || "")
+    .trim()
+    .toLowerCase();
+  const branchSecretsStrict = strictFlag === "true" || strictFlag === "1";
+  if (deploymentEnv() === "production" && !branchSecretsStrict) {
+    throw new Error(
+      "FATAL: BRANCH_SECRETS_STRICT must be true in production — run the " +
+        "branch-secrets backfill, confirm zero planned, then set it. Refusing " +
+        "to bind Petpooja outlets from a legacy branches document.",
+    );
+  }
   productionKeysAsserted = true;
 }
 
