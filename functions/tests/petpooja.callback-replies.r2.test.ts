@@ -19,97 +19,113 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
  *
  * Written RED-first: each case below fails against the r1 code.
  */
-const { mockDb, savedDocs, docMetadata, writeLog, setMockDoc } = vi.hoisted(() => {
-  const savedDocs: Record<string, any> = {};
-  const docMetadata: Record<string, { updateTime: any }> = {};
-  const writeLog: string[] = [];
-  let versionCounter = 100;
+const { mockDb, savedDocs, docMetadata, writeLog, setMockDoc } = vi.hoisted(
+  () => {
+    const savedDocs: Record<string, any> = {};
+    const docMetadata: Record<string, { updateTime: any }> = {};
+    const writeLog: string[] = [];
+    let versionCounter = 100;
 
-  const makeTimestamp = (v: number) => ({
-    seconds: Math.floor(v),
-    nanoseconds: 0,
-    toMillis: () => v * 1000,
-    isEqual: (other: any) =>
-      other && typeof other.toMillis === "function" && other.toMillis() === v * 1000,
-  });
+    const makeTimestamp = (v: number) => ({
+      seconds: Math.floor(v),
+      nanoseconds: 0,
+      toMillis: () => v * 1000,
+      isEqual: (other: any) =>
+        other &&
+        typeof other.toMillis === "function" &&
+        other.toMillis() === v * 1000,
+    });
 
-  const setMockDoc = (path: string, data: any) => {
-    savedDocs[path] = { ...data };
-    docMetadata[path] = { updateTime: makeTimestamp(versionCounter++) };
-  };
-
-  const docRef = (col: string, id: string) => {
-    const path = `${col}/${id}`;
-    return {
-      id,
-      path,
-      get: vi.fn(async () => {
-        const exists = Object.prototype.hasOwnProperty.call(savedDocs, path);
-        const dataSnapshot =
-          exists && savedDocs[path] ? JSON.parse(JSON.stringify(savedDocs[path])) : undefined;
-        return {
-          exists,
-          data: () => (dataSnapshot ? JSON.parse(JSON.stringify(dataSnapshot)) : undefined),
-          updateTime: docMetadata[path]?.updateTime,
-          ref: docRef(col, id),
-        };
-      }),
-      set: vi.fn(async (data: any, opts?: any) => {
-        writeLog.push(`set ${path}`);
-        savedDocs[path] =
-          opts?.merge && savedDocs[path] ? { ...savedDocs[path], ...data } : { ...data };
-        docMetadata[path] = { updateTime: makeTimestamp(versionCounter++) };
-      }),
-      update: vi.fn(async (data: any, precondition?: any) => {
-        if (!savedDocs[path]) throw new Error(`Document ${path} does not exist`);
-        if (precondition?.lastUpdateTime && docMetadata[path]?.updateTime) {
-          if (!docMetadata[path].updateTime.isEqual(precondition.lastUpdateTime)) {
-            throw new Error("FAILED_PRECONDITION: The precondition on the document was not met.");
-          }
-        }
-        writeLog.push(`update ${path}`);
-        savedDocs[path] = { ...savedDocs[path], ...data };
-        docMetadata[path] = { updateTime: makeTimestamp(versionCounter++) };
-      }),
+    const setMockDoc = (path: string, data: any) => {
+      savedDocs[path] = { ...data };
+      docMetadata[path] = { updateTime: makeTimestamp(versionCounter++) };
     };
-  };
 
-  const mockDb: any = {
-    collection: (col: string) => ({
-      doc: (id: string) => docRef(col, id),
-      where: (field: string, _op: string, val: any) => ({
-        limit: (n: number) => ({
-          get: async () => {
-            const matched = Object.entries(savedDocs)
-              .filter(([p]) => p.startsWith(`${col}/`))
-              .map(([p, data]) => {
-                const id = p.slice(col.length + 1);
-                return {
-                  id,
-                  ref: docRef(col, id),
-                  exists: true,
-                  data: () => JSON.parse(JSON.stringify(data)),
-                  updateTime: docMetadata[p]?.updateTime,
-                };
-              })
-              .filter((d) => d.data()[field] === val)
-              .slice(0, n);
-            return { docs: matched, empty: matched.length === 0 };
-          },
+    const docRef = (col: string, id: string) => {
+      const path = `${col}/${id}`;
+      return {
+        id,
+        path,
+        get: vi.fn(async () => {
+          const exists = Object.prototype.hasOwnProperty.call(savedDocs, path);
+          const dataSnapshot =
+            exists && savedDocs[path]
+              ? JSON.parse(JSON.stringify(savedDocs[path]))
+              : undefined;
+          return {
+            exists,
+            data: () =>
+              dataSnapshot
+                ? JSON.parse(JSON.stringify(dataSnapshot))
+                : undefined,
+            updateTime: docMetadata[path]?.updateTime,
+            ref: docRef(col, id),
+          };
+        }),
+        set: vi.fn(async (data: any, opts?: any) => {
+          writeLog.push(`set ${path}`);
+          savedDocs[path] =
+            opts?.merge && savedDocs[path]
+              ? { ...savedDocs[path], ...data }
+              : { ...data };
+          docMetadata[path] = { updateTime: makeTimestamp(versionCounter++) };
+        }),
+        update: vi.fn(async (data: any, precondition?: any) => {
+          if (!savedDocs[path])
+            throw new Error(`Document ${path} does not exist`);
+          if (precondition?.lastUpdateTime && docMetadata[path]?.updateTime) {
+            if (
+              !docMetadata[path].updateTime.isEqual(precondition.lastUpdateTime)
+            ) {
+              throw new Error(
+                "FAILED_PRECONDITION: The precondition on the document was not met.",
+              );
+            }
+          }
+          writeLog.push(`update ${path}`);
+          savedDocs[path] = { ...savedDocs[path], ...data };
+          docMetadata[path] = { updateTime: makeTimestamp(versionCounter++) };
+        }),
+      };
+    };
+
+    const mockDb: any = {
+      collection: (col: string) => ({
+        doc: (id: string) => docRef(col, id),
+        where: (field: string, _op: string, val: any) => ({
+          limit: (n: number) => ({
+            get: async () => {
+              const matched = Object.entries(savedDocs)
+                .filter(([p]) => p.startsWith(`${col}/`))
+                .map(([p, data]) => {
+                  const id = p.slice(col.length + 1);
+                  return {
+                    id,
+                    ref: docRef(col, id),
+                    exists: true,
+                    data: () => JSON.parse(JSON.stringify(data)),
+                    updateTime: docMetadata[p]?.updateTime,
+                  };
+                })
+                .filter((d) => d.data()[field] === val)
+                .slice(0, n);
+              return { docs: matched, empty: matched.length === 0 };
+            },
+          }),
         }),
       }),
-    }),
-    runTransaction: vi.fn(async (fn: any) =>
-      fn({
-        get: async (ref: any) => ref.get(),
-        set: async (ref: any, data: any, opts?: any) => ref.set(data, opts),
-        update: async (ref: any, data: any, precondition?: any) =>
-          ref.update(data, precondition),
-      })
-    ),
-  };
-  return { mockDb, savedDocs, docMetadata, writeLog, setMockDoc };
-});
+      runTransaction: vi.fn(async (fn: any) =>
+        fn({
+          get: async (ref: any) => ref.get(),
+          set: async (ref: any, data: any, opts?: any) => ref.set(data, opts),
+          update: async (ref: any, data: any, precondition?: any) =>
+            ref.update(data, precondition),
+        }),
+      ),
+    };
+    return { mockDb, savedDocs, docMetadata, writeLog, setMockDoc };
+  },
+);
 
 vi.mock("firebase-admin", () => {
   const FieldValue = {
@@ -144,11 +160,20 @@ async function __adminModules() {
   return moduleMocks(await import("firebase-admin"));
 }
 vi.mock("firebase-admin/app", async () => (await __adminModules()).app);
-vi.mock("firebase-admin/firestore", async () => (await __adminModules()).firestore);
+vi.mock(
+  "firebase-admin/firestore",
+  async () => (await __adminModules()).firestore,
+);
 vi.mock("firebase-admin/auth", async () => (await __adminModules()).auth);
-vi.mock("firebase-admin/messaging", async () => (await __adminModules()).messaging);
+vi.mock(
+  "firebase-admin/messaging",
+  async () => (await __adminModules()).messaging,
+);
 vi.mock("firebase-admin/storage", async () => (await __adminModules()).storage);
-vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appCheck);
+vi.mock(
+  "firebase-admin/app-check",
+  async () => (await __adminModules()).appCheck,
+);
 
 import {
   handlePetpoojaStockWebhook,
@@ -208,7 +233,11 @@ afterEach(() => {
 //    every order callback must present the static Bearer token.
 // ---------------------------------------------------------------------------
 describe("1 — credential-less Get Store Status admission", () => {
-  async function verify(path: string, body: any, headers: Record<string, any> = {}) {
+  async function verify(
+    path: string,
+    body: any,
+    headers: Record<string, any> = {},
+  ) {
     process.env.PETPOOJA_WEBHOOK_SECRET = "unit_pp_webhook_token";
     vi.resetModules();
     const mod = await import("../src/core/middleware");
@@ -233,7 +262,12 @@ describe("1 — credential-less Get Store Status admission", () => {
   });
 
   it("keeps refusing unknown shapes", async () => {
-    for (const body of [{}, { status: "1" }, { restID: "" }, { rest_id: 42, orderID: "A-1" }]) {
+    for (const body of [
+      {},
+      { status: "1" },
+      { restID: "" },
+      { rest_id: 42, orderID: "A-1" },
+    ]) {
       const { res, next } = await verify("/petpooja/webhook", body);
       expect(res.status).toHaveBeenCalledWith(401);
       expect(next).not.toHaveBeenCalled();
@@ -252,7 +286,7 @@ describe("1 — credential-less Get Store Status admission", () => {
     const admitted = await verify(
       "/petpooja/webhook",
       { restID: REST, orderID: "A-1", status: "1" },
-      { authorization: "Bearer unit_pp_webhook_token" }
+      { authorization: "Bearer unit_pp_webhook_token" },
     );
     expect(admitted.next).toHaveBeenCalledTimes(1);
     expect(admitted.res.status).not.toHaveBeenCalled();
@@ -277,18 +311,28 @@ describe("1 — the read-only GET answer itself", () => {
     await handlePetpoojaStoreStatus({ restID: REST }, {});
     // No product/branch/store doc changed: only the bounded evidence row may.
     expect(savedDocs[`branches/${BRANCH}`]).toEqual(
-      JSON.parse(before)[`branches/${BRANCH}`]
+      JSON.parse(before)[`branches/${BRANCH}`],
     );
-    expect(savedDocs[`stores/${STORE}`]).toEqual(JSON.parse(before)[`stores/${STORE}`]);
-    expect(writeLog.filter((w) => !w.includes("petpooja_store_status_events"))).toEqual([]);
+    expect(savedDocs[`stores/${STORE}`]).toEqual(
+      JSON.parse(before)[`stores/${STORE}`],
+    );
+    expect(
+      writeLog.filter((w) => !w.includes("petpooja_store_status_events")),
+    ).toEqual([]);
   });
 
   it("records the real trusted flag, not a hardcoded true", async () => {
     await handlePetpoojaStoreStatus({ restID: REST }, {});
-    expect(savedDocs[`petpooja_store_status_events/ss_${REST}`].trusted).toBe(false);
+    // Untrusted callers share one bounded audit row: the claim's restID is
+    // caller-controlled, so a per-claim id would allow unbounded documents.
+    expect(savedDocs["petpooja_store_status_events/ss_untrusted"].trusted).toBe(
+      false,
+    );
 
     await handlePetpoojaStoreStatus({ restID: REST }, { authenticated: true });
-    expect(savedDocs[`petpooja_store_status_events/ss_${REST}`].trusted).toBe(true);
+    expect(savedDocs[`petpooja_store_status_events/ss_${REST}`].trusted).toBe(
+      true,
+    );
   });
 
   it("reports the live storefront state, not a stale branch flag", async () => {
@@ -311,9 +355,16 @@ describe("1 — the read-only GET answer itself", () => {
   });
 
   it("answers the documented failure, with kind 'get', for an unknown outlet", async () => {
-    const reply = await handlePetpoojaStoreStatus({ restID: "no_such_outlet" }, {});
+    const reply = await handlePetpoojaStoreStatus(
+      { restID: "no_such_outlet" },
+      {},
+    );
     expect(reply!.kind).toBe("get");
-    expect(reply!.body).toMatchObject({ http_code: 400, status: "failed", store_status: "" });
+    expect(reply!.body).toMatchObject({
+      http_code: 400,
+      status: "failed",
+      store_status: "",
+    });
   });
 });
 
@@ -329,7 +380,7 @@ describe("2 — Update Store Status gates the live storefront", () => {
     });
     const reply = await handlePetpoojaStoreStatus(
       { restID: REST, store_status: 0, turn_on_time: "2026-11-20 09:00:00" },
-      { authenticated: true }
+      { authenticated: true },
     );
 
     expect(reply!.body.status).toBe("success");
@@ -343,7 +394,7 @@ describe("2 — Update Store Status gates the live storefront", () => {
   it("never creates an admin_stores directory entry the operator did not make", async () => {
     const reply = await handlePetpoojaStoreStatus(
       { restID: REST, store_status: 0 },
-      { authenticated: true }
+      { authenticated: true },
     );
     expect(reply!.body.status).toBe("success");
     expect(savedDocs[`admin_stores/${STORE}`]).toBeUndefined();
@@ -362,11 +413,13 @@ describe("2 — Update Store Status gates the live storefront", () => {
     });
     const reply = await handlePetpoojaStoreStatus(
       { restID: REST, store_status: 0 },
-      { authenticated: true }
+      { authenticated: true },
     );
     expect(reply!.body.status).toBe("success");
     expect(savedDocs[`admin_stores/${STORE}`].isOpen).toBe(false);
-    expect(savedDocs[`admin_stores/${STORE}`].storeStatusSource).toBe("petpooja");
+    expect(savedDocs[`admin_stores/${STORE}`].storeStatusSource).toBe(
+      "petpooja",
+    );
   });
 
   it("reopens the storefront so customers can order again", async () => {
@@ -378,17 +431,21 @@ describe("2 — Update Store Status gates the live storefront", () => {
     });
     const reply = await handlePetpoojaStoreStatus(
       { restID: REST, store_status: 1 },
-      { authenticated: true }
+      { authenticated: true },
     );
     expect(reply!.body.status).toBe("success");
     expect(savedDocs[`stores/${STORE}`].isOpen).toBe(true);
   });
 
   it("closes a storefront linked only by petpoojaRestId", async () => {
-    setMockDoc(`stores/${STORE}`, { id: STORE, petpoojaRestId: REST, isOpen: true });
+    setMockDoc(`stores/${STORE}`, {
+      id: STORE,
+      petpoojaRestId: REST,
+      isOpen: true,
+    });
     await handlePetpoojaStoreStatus(
       { restID: REST, store_status: 0 },
-      { authenticated: true }
+      { authenticated: true },
     );
     expect(savedDocs[`stores/${STORE}`].isOpen).toBe(false);
   });
@@ -396,16 +453,18 @@ describe("2 — Update Store Status gates the live storefront", () => {
   it("is idempotent: a repeated close does not rewrite the storefront", async () => {
     await handlePetpoojaStoreStatus(
       { restID: REST, store_status: 0 },
-      { authenticated: true }
+      { authenticated: true },
     );
     const writes = writeLog.filter((w) => w.includes(`stores/${STORE}`)).length;
     const version = docMetadata[`stores/${STORE}`].updateTime.toMillis();
 
     await handlePetpoojaStoreStatus(
       { restID: REST, store_status: 0 },
-      { authenticated: true }
+      { authenticated: true },
     );
-    expect(writeLog.filter((w) => w.includes(`stores/${STORE}`)).length).toBe(writes);
+    expect(writeLog.filter((w) => w.includes(`stores/${STORE}`)).length).toBe(
+      writes,
+    );
     expect(docMetadata[`stores/${STORE}`].updateTime.toMillis()).toBe(version);
   });
 
@@ -413,7 +472,7 @@ describe("2 — Update Store Status gates the live storefront", () => {
     delete savedDocs[`stores/${STORE}`];
     const reply = await handlePetpoojaStoreStatus(
       { restID: REST, store_status: 0 },
-      { authenticated: true }
+      { authenticated: true },
     );
     expect(reply!.body.status).toBe("failed");
     expect(reply!.body.http_code).toBe(400);
@@ -422,7 +481,10 @@ describe("2 — Update Store Status gates the live storefront", () => {
   });
 
   it("still refuses an unauthenticated update and touches no storefront", async () => {
-    const reply = await handlePetpoojaStoreStatus({ restID: REST, store_status: 0 }, {});
+    const reply = await handlePetpoojaStoreStatus(
+      { restID: REST, store_status: 0 },
+      {},
+    );
     expect(reply!.body.status).toBe("failed");
     expect(savedDocs[`stores/${STORE}`].isOpen).toBe(true);
   });
@@ -431,7 +493,7 @@ describe("2 — Update Store Status gates the live storefront", () => {
     const long = "2026-11-20T09:00:00Z ".repeat(40);
     await handlePetpoojaStoreStatus(
       { restID: REST, store_status: 0, turn_on_time: long },
-      { authenticated: true }
+      { authenticated: true },
     );
     const stored = savedDocs[`branches/${BRANCH}`].turnOnAt;
     expect(stored.length).toBe(MAX_TURN_ON_TIME_CHARS);
@@ -443,7 +505,10 @@ describe("2 — Update Store Status gates the live storefront", () => {
 // ---------------------------------------------------------------------------
 describe("3 — Item On/Off batch accounting", () => {
   it("never truncates silently: reports the real ids and the total", () => {
-    const ids = Array.from({ length: MAX_STOCK_BATCH + 25 }, (_, i) => `sku_${i}`);
+    const ids = Array.from(
+      { length: MAX_STOCK_BATCH + 25 },
+      (_, i) => `sku_${i}`,
+    );
     const normalized = normalizeStockItemIds(ids);
     expect(normalized.ids.length).toBe(MAX_STOCK_BATCH);
     expect(normalized.total).toBe(MAX_STOCK_BATCH + 25);
@@ -451,10 +516,13 @@ describe("3 — Item On/Off batch accounting", () => {
   });
 
   it("rejects an over-cap batch instead of claiming success", async () => {
-    const ids = Array.from({ length: MAX_STOCK_BATCH + 1 }, (_, i) => `sku_${i}`);
+    const ids = Array.from(
+      { length: MAX_STOCK_BATCH + 1 },
+      (_, i) => `sku_${i}`,
+    );
     const result = await handlePetpoojaStockWebhook(
       { restID: REST, type: "item", inStock: false, itemID: ids },
-      { authenticated: true }
+      { authenticated: true },
     );
     expect(result.outcome).not.toBe("applied");
     expect(result.reason).toContain(String(MAX_STOCK_BATCH + 1));
@@ -469,8 +537,13 @@ describe("3 — Item On/Off batch accounting", () => {
       inStock: true,
     });
     const result = await handlePetpoojaStockWebhook(
-      { restID: REST, type: "item", inStock: false, itemID: ["30791", "999999999"] },
-      { authenticated: true }
+      {
+        restID: REST,
+        type: "item",
+        inStock: false,
+        itemID: ["30791", "999999999"],
+      },
+      { authenticated: true },
     );
     expect(result.outcome).toBe("partial");
     expect(result.retryable).toBe(false);
@@ -480,7 +553,10 @@ describe("3 — Item On/Off batch accounting", () => {
   });
 
   it("summarises a huge itemID array instead of persisting it whole", () => {
-    const ids = Array.from({ length: 5000 }, (_, i) => `very_long_sku_identifier_${i}`);
+    const ids = Array.from(
+      { length: 5000 },
+      (_, i) => `very_long_sku_identifier_${i}`,
+    );
     const summary = summariseStockItemRef(ids)!;
     expect(summary.length).toBeLessThanOrEqual(96);
     expect(summary).toContain("+4999 more");
