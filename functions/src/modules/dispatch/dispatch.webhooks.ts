@@ -372,6 +372,10 @@ export function verifyDispatchWebhookSignature(
 ): boolean {
   const secret = webhookSecretFor(provider);
   if (!rawBody || !signature || !secret) return false;
+  // Shadowfax has no native HMAC and the agreed arrangement is a STATIC shared
+  // value in the custom header. Do not accept a body-HMAC form here: no vendor
+  // confirmation exists for it, and inventing a second trust path is exactly
+  // what `dispatch.router.test.ts` pins against.
   if (provider === "shadowfax") return timingSafeEqual(secret, signature.trim());
   // The vendor doc specifies "a HMAC hash using SHA256 and Callback Secret Key"
   // but NOT the encoding of the header value. Our verifier historically used

@@ -64,18 +64,13 @@ function parsePetpoojaWebhookTokens(raw: string | undefined): {
   } catch (err: any) {
     console.error(
       "[Petpooja] PETPOOJA_WEBHOOK_TOKENS is invalid — refusing per-outlet auth fallback:",
-      err?.message || err,
+      err?.message || err
     );
-    return {
-      tokens: {},
-      error: "PETPOOJA_WEBHOOK_TOKENS is not a valid restID -> token map",
-    };
+    return { tokens: {}, error: "PETPOOJA_WEBHOOK_TOKENS is not a valid restID -> token map" };
   }
 }
 
-const petpoojaWebhookTokens = parsePetpoojaWebhookTokens(
-  process.env.PETPOOJA_WEBHOOK_TOKENS,
-);
+const petpoojaWebhookTokens = parsePetpoojaWebhookTokens(process.env.PETPOOJA_WEBHOOK_TOKENS);
 
 /**
  * The declared environment, read without throwing. Used ONLY to pick a safe
@@ -98,9 +93,7 @@ export const config = {
       process.env.FIREBASE_PROJECT_ID ||
       "burgonomics-7faa8",
     region:
-      process.env.FUNCTION_REGION ||
-      process.env.FIREBASE_REGION ||
-      "asia-south1",
+      process.env.FUNCTION_REGION || process.env.FIREBASE_REGION || "asia-south1",
   },
   /**
    * Grill-Coins redemption is a NON-LAUNCH feature (D31-D33 / OPEN-EARN-1): the
@@ -131,8 +124,7 @@ export const config = {
     webhookSecret: process.env.RAZORPAYX_WEBHOOK_SECRET || "",
     accountNumber: process.env.RAZORPAYX_ACCOUNT_NUMBER || "",
     // Single configurable schedule constant/env; inert while schedulerEnabled is false.
-    scheduleCron:
-      (process.env.RAZORPAYX_PAYOUT_CRON || "").trim() || "0 9 2 * *",
+    scheduleCron: (process.env.RAZORPAYX_PAYOUT_CRON || "").trim() || "0 9 2 * *",
   },
   petpooja: {
     enabled: process.env.PETPOOJA_ENABLED !== "false",
@@ -238,10 +230,7 @@ export const config = {
     // DR7 fare-confirmation threshold. A non-numeric value used to become NaN,
     // and every `|delta| > NaN` comparison is false, so a single env typo
     // silently disabled the confirmation gate (review finding on 39efc40).
-    fareConfirmDeltaInr: positiveNumber(
-      process.env.DISPATCH_FARE_CONFIRM_DELTA_INR,
-      20,
-    ),
+    fareConfirmDeltaInr: positiveNumber(process.env.DISPATCH_FARE_CONFIRM_DELTA_INR, 20),
     // Opt-in test-window preflight (round-3 N1(b), default OFF so dev and
     // production behaviour is unchanged): when true, dispatchQuote/dispatchBook
     // first refuse if a dispatch mock is active, if the agreed test courier is
@@ -296,12 +285,12 @@ export const PAYOUT_SCHEDULER_CRON = config.razorpayX.scheduleCron;
  */
 export function requireEnvSecret(
   value: string | undefined,
-  envName: string,
+  envName: string
 ): string {
   if (!value) {
     throw new Error(
       `FATAL: ${envName} is unset — refusing to verify webhooks against an empty secret. ` +
-        `Set ${envName} in functions/.env (dotenv file, not functions:config).`,
+        `Set ${envName} in functions/.env (dotenv file, not functions:config).`
     );
   }
   return value;
@@ -320,10 +309,7 @@ const REQUIRED_SECRETS: Array<[envName: string, value: () => string]> = [
   // freeze orders mid-flight — fail closed here, like the dispatch callback
   // secrets. Trimmed: whitespace-only is not a secret. Gated on the enabled
   // flag by integrationEnabledForSecret, exactly like the outbound keys.
-  [
-    "PETPOOJA_WEBHOOK_SECRET",
-    () => (config.petpooja.webhookSecret || "").trim(),
-  ],
+  ["PETPOOJA_WEBHOOK_SECRET", () => (config.petpooja.webhookSecret || "").trim()],
   ["OTP_HMAC_SECRET", () => process.env.OTP_HMAC_SECRET || ""],
 ];
 
@@ -390,30 +376,30 @@ const RAZORPAYX_SECRETS: Array<[envName: string, value: () => string]> = [
 export function assertPayoutsConfigured(): void {
   if (!config.razorpayX.enabled) {
     throw new Error(
-      "PAYOUTS_DISABLED: RazorpayX payouts are disabled by default — set RAZORPAYX_PAYOUTS_ENABLED=true and configure RazorpayX credentials to enable.",
+      "PAYOUTS_DISABLED: RazorpayX payouts are disabled by default — set RAZORPAYX_PAYOUTS_ENABLED=true and configure RazorpayX credentials to enable."
     );
   }
-  const missing = RAZORPAYX_SECRETS.filter(
-    ([, read]) => !(read() || "").trim(),
-  ).map(([name]) => name);
+  const missing = RAZORPAYX_SECRETS.filter(([, read]) => !(read() || "").trim()).map(
+    ([name]) => name
+  );
   if (missing.length > 0) {
     throw new Error(
-      `FATAL: missing RazorpayX payout config (${missing.join(", ")}) — set them in functions/.env. Refusing to execute payouts half-configured.`,
+      `FATAL: missing RazorpayX payout config (${missing.join(", ")}) — set them in functions/.env. Refusing to execute payouts half-configured.`
     );
   }
   if (isDeclaredProduction()) {
     assertLivePaymentsContext("razorpayX payouts");
     const mockLike = RAZORPAYX_SECRETS.filter(([, read]) =>
-      read().toLowerCase().includes("mock"),
+      read().toLowerCase().includes("mock")
     ).map(([name]) => name);
     if (mockLike.length > 0) {
       throw new Error(
-        `FATAL: mock-like RazorpayX secrets in production (${mockLike.join(", ")}) — refusing payouts.`,
+        `FATAL: mock-like RazorpayX secrets in production (${mockLike.join(", ")}) — refusing payouts.`
       );
     }
     if (isRazorpayTestKeyId(config.razorpayX.keyId)) {
       throw new Error(
-        "FATAL: rzp_test_* RazorpayX key in production — set the rzp_live_* key in functions/.env.",
+        "FATAL: rzp_test_* RazorpayX key in production — set the rzp_live_* key in functions/.env."
       );
     }
   }
@@ -432,12 +418,12 @@ export function assertPayoutsConfigured(): void {
  * production path (which stays unconditional) or any signature check.
  */
 export function assertWebhookSecrets(
-  options: { perEnabledIntegrations?: boolean } = {},
+  options: { perEnabledIntegrations?: boolean } = {}
 ): void {
   const missing = REQUIRED_SECRETS.filter(([name, read]) =>
     options.perEnabledIntegrations
       ? integrationEnabledForSecret(name) && !read()
-      : !read(),
+      : !read()
   ).map(([name]) => name);
 
   // Retired Porter: only a deliberate re-enable makes its secrets mandatory.
@@ -463,7 +449,7 @@ export function assertWebhookSecrets(
   if (missing.length > 0) {
     throw new Error(
       `FATAL: missing secrets (${missing.join(", ")}) — set them in functions/.env ` +
-        `(dotenv file, not functions:config). Refusing to boot half-configured.`,
+        `(dotenv file, not functions:config). Refusing to boot half-configured.`
     );
   }
 }
@@ -498,7 +484,7 @@ export function deploymentEnv(): DeploymentEnv {
   if (process.env.NODE_ENV === "production") return "production";
   throw new Error(
     "FATAL: BURGONOMICS_ENV is unset or invalid — set it to dev, staging, or " +
-      "production in functions/.env. Refusing to boot with an ambiguous environment.",
+      "production in functions/.env. Refusing to boot with an ambiguous environment."
   );
 }
 
@@ -550,7 +536,7 @@ function stagingMocksAllowed(): boolean {
     process.env.GCLOUD_PROJECT ||
       process.env.FIREBASE_PROJECT_ID ||
       config.firebase.projectId ||
-      "",
+      ""
   )
     .trim()
     .toLowerCase();
@@ -573,7 +559,7 @@ export function isRazorpayTestKeyId(keyId: string | undefined): boolean {
 export function assertLivePaymentsContext(operation: string): void {
   if (config.mock.paymentGateway && isDeclaredProduction()) {
     throw new Error(
-      `FATAL: MOCK_PAYMENT_GATEWAY is active in production — refusing ${operation} (fail-closed).`,
+      `FATAL: MOCK_PAYMENT_GATEWAY is active in production — refusing ${operation} (fail-closed).`
     );
   }
 }
@@ -589,7 +575,7 @@ export function assertLivePaymentsContext(operation: string): void {
 export function assertLivePetpoojaContext(operation: string): void {
   if (config.mock.petpoojaPos && isDeclaredProduction()) {
     throw new Error(
-      `FATAL: MOCK_PETPOOJA_POS is active in production — refusing ${operation} (fail-closed).`,
+      `FATAL: MOCK_PETPOOJA_POS is active in production — refusing ${operation} (fail-closed).`
     );
   }
 }
@@ -617,7 +603,7 @@ export function assertLiveDispatchContext(operation: string): void {
     .map(([name]) => name);
   if (activeMocks.length > 0) {
     throw new Error(
-      `FATAL: ${activeMocks.join(", ")} active in production — refusing ${operation} (fail-closed).`,
+      `FATAL: ${activeMocks.join(", ")} active in production — refusing ${operation} (fail-closed).`
     );
   }
 }
@@ -639,7 +625,7 @@ export function assertProductionKeys(): void {
     if (activeMocks.length > 0 && !stagingMocksAllowed()) {
       throw new Error(
         `FATAL: mock mode active in staging (${activeMocks.join(", ")}) — ` +
-          `set ALLOW_STAGING_MOCKS=true on a non-production project only.`,
+          `set ALLOW_STAGING_MOCKS=true on a non-production project only.`
       );
     }
     return;
@@ -656,14 +642,13 @@ export function assertProductionKeys(): void {
   if (activeMocks.length > 0) {
     throw new Error(
       `FATAL: mock mode active in production (${activeMocks.join(", ")}) — ` +
-        `fake riders and phantom KOTs are worse than refusing to boot.`,
+        `fake riders and phantom KOTs are worse than refusing to boot.`
     );
   }
-  const payoutsActive =
-    config.razorpayX.enabled || config.razorpayX.schedulerEnabled;
+  const payoutsActive = config.razorpayX.enabled || config.razorpayX.schedulerEnabled;
   if (config.razorpayX.schedulerEnabled && !config.razorpayX.enabled) {
     throw new Error(
-      "FATAL: RAZORPAYX_PAYOUT_SCHEDULER_ENABLED is true while RAZORPAYX_PAYOUTS_ENABLED is false — refusing to boot.",
+      "FATAL: RAZORPAYX_PAYOUT_SCHEDULER_ENABLED is true while RAZORPAYX_PAYOUTS_ENABLED is false — refusing to boot."
     );
   }
   const mockLike = [
@@ -675,15 +660,15 @@ export function assertProductionKeys(): void {
     // A live dispatch provider's callback secret is a secret like any other:
     // a placeholder containing "mock" must not pass the production boot.
     ...DISPATCH_WEBHOOK_SECRETS.filter(([, enabled]) => enabled()).map(
-      ([name, , read]) => [name, read] as [string, () => string],
+      ([name, , read]) => [name, read] as [string, () => string]
     ),
-  ]
-    .filter(([, read]) => read().toLowerCase().includes("mock"))
-    .map(([name]) => name);
+  ].filter(([, read]) =>
+    read().toLowerCase().includes("mock")
+  ).map(([name]) => name);
   if (mockLike.length > 0) {
     throw new Error(
       `FATAL: mock-like secrets in production (${mockLike.join(", ")}) — ` +
-        `set live keys in functions/.env (dotenv file, not functions:config).`,
+        `set live keys in functions/.env (dotenv file, not functions:config).`
     );
   }
   // Live mode must refuse test-mode keys: an rzp_test_* key against the live
@@ -692,13 +677,13 @@ export function assertProductionKeys(): void {
   if (isRazorpayTestKeyId(config.razorpay.keyId)) {
     throw new Error(
       "FATAL: rzp_test_* Razorpay key in production — set the rzp_live_* key " +
-        "in functions/.env (dotenv file, not functions:config).",
+        "in functions/.env (dotenv file, not functions:config)."
     );
   }
   if (payoutsActive && isRazorpayTestKeyId(config.razorpayX.keyId)) {
     throw new Error(
       "FATAL: rzp_test_* RazorpayX key in production — set the rzp_live_* key " +
-        "in functions/.env (dotenv file, not functions:config).",
+        "in functions/.env (dotenv file, not functions:config)."
     );
   }
 }

@@ -3,41 +3,16 @@ import { FieldPath, FieldValue } from "firebase-admin/firestore";
 import * as crypto from "crypto";
 import { db } from "../../core/firebase";
 import { config, assertLivePaymentsContext } from "../../config/env";
-import {
-  verifyRazorpayWebhookSignature,
-  isSafeDocId,
-} from "../../core/security";
+import { verifyRazorpayWebhookSignature, isSafeDocId } from "../../core/security";
 import { captureErrorSnapshot } from "../../core/errors";
-import {
-  markOrderReconciliation,
-  claimCapturedPaymentInTx,
-} from "./reconciliation";
+import { markOrderReconciliation, claimCapturedPaymentInTx } from "./reconciliation";
 import { receiptEvidenceStamp } from "./receiptEvidence";
-import {
-  guardCaptureFulfillment,
-  captureGateAllowsConfirm,
-  orderStatusCode,
-  isTerminalOrderStatus,
-  isOrderLifecycleConfirmedOrLater,
-} from "./captureFulfillment";
+import { guardCaptureFulfillment, captureGateAllowsConfirm, orderStatusCode, isTerminalOrderStatus, isOrderLifecycleConfirmedOrLater } from "./captureFulfillment";
 import { COMPLETED_STATUS_CODES } from "../orders/orderStatus";
 import { applyRefundToMonthlyFee } from "./monthlyFee";
-import {
-  deliverCaptureRecoveryAlert,
-  queueRefundCorrectionInTx,
-  repairSettlementCaptureInTx,
-} from "./settlementCaptureRecovery";
-import {
-  settlementCaptureStamp,
-  providerCapturedAtMs,
-  isProviderConfirmedCapture,
-  processedRefundMap,
-  withoutProcessedRefund,
-} from "../settlements/settlementMath";
-import {
-  releaseFailedRefund,
-  announceFailedRefund,
-} from "./refundFailureRelease";
+import { deliverCaptureRecoveryAlert, queueRefundCorrectionInTx, repairSettlementCaptureInTx } from "./settlementCaptureRecovery";
+import { settlementCaptureStamp, providerCapturedAtMs, isProviderConfirmedCapture, processedRefundMap, withoutProcessedRefund } from "../settlements/settlementMath";
+import { releaseFailedRefund, announceFailedRefund } from "./refundFailureRelease";
 import { dispatchCustomerAccountNotification } from "../tickets/supportNotifications";
 
 /**
@@ -48,7 +23,7 @@ import { dispatchCustomerAccountNotification } from "../tickets/supportNotificat
  * duplicate `payment.captured`.
  */
 export function deriveWebhookConfirmedLater(
-  completedCodes: ReadonlySet<string> = COMPLETED_STATUS_CODES,
+  completedCodes: ReadonlySet<string> = COMPLETED_STATUS_CODES
 ): ReadonlySet<string> {
   return new Set<string>([
     "PREPARING",
@@ -69,7 +44,7 @@ export function deriveWebhookConfirmedLater(
 }
 
 const WH_CONFIRMED_LATER: ReadonlySet<string> = Object.freeze(
-  deriveWebhookConfirmedLater(),
+  deriveWebhookConfirmedLater()
 );
 
 /**
@@ -103,7 +78,7 @@ function legacyDottedFieldPath(field: string): any | null {
 function refundRequestDocIdFor(
   orderId: string,
   paymentId: string,
-  requestId: string,
+  requestId: string
 ): string {
   const digest = crypto
     .createHash("sha256")
@@ -122,15 +97,12 @@ function refundRequestDocIdFor(
 async function settleCouponForTerminalCapture(
   orderId: string,
   orderData: Record<string, any> | null | undefined,
-  razorpayPaymentId: string,
+  razorpayPaymentId: string
 ): Promise<void> {
   try {
-    const { settleCouponOnTerminalRefund } =
-      await import("../coupons/couponAuthority");
+    const { settleCouponOnTerminalRefund } = await import("../coupons/couponAuthority");
     const intentId =
-      typeof orderData?.couponIntentId === "string"
-        ? orderData.couponIntentId
-        : "";
+      typeof orderData?.couponIntentId === "string" ? orderData.couponIntentId : "";
     // Total: an order with no coupon redemption settles as "none" without a
     // write, so no extra guard read is needed here.
     await settleCouponOnTerminalRefund(orderId, intentId || undefined);
@@ -160,9 +132,7 @@ async function settleCouponForTerminalCapture(
  * unreadable legacy lookup with no canonical match, throws (→ 500 → gateway
  * retry) instead of parking a real refund as unmatched.
  */
-async function findOrdersByCapturedPaymentId(
-  paymentId: string,
-): Promise<any[]> {
+async function findOrdersByCapturedPaymentId(paymentId: string): Promise<any[]> {
   const found = new Map<string, any>();
   const collect = (snap: any) => {
     const docs: any[] = Array.isArray(snap?.docs) ? snap.docs : [];
@@ -180,7 +150,7 @@ async function findOrdersByCapturedPaymentId(
       .collection("orders")
       .where("payment.razorpayPaymentId", "==", paymentId)
       .limit(2)
-      .get(),
+      .get()
   );
 
   const legacyPath = legacyDottedFieldPath("payment.razorpayPaymentId");
@@ -191,7 +161,7 @@ async function findOrdersByCapturedPaymentId(
           .collection("orders")
           .where(legacyPath, "==", paymentId)
           .limit(2)
-          .get(),
+          .get()
       );
     } catch (err: any) {
       // The migration fallback must not become a refund outage. With a
@@ -230,9 +200,7 @@ async function findOrdersByCapturedPaymentId(
  * `needs_reconciliation` / `failed`) is never touched — the never-overwrite
  * invariant the caller relies on holds trivially.
  */
-export function webhookConfirmSettlementFields(
-  _freshOrder: any,
-): Record<string, any> {
+export function webhookConfirmSettlementFields(_freshOrder: any): Record<string, any> {
   return {};
 }
 
@@ -257,16 +225,11 @@ export function webhookConfirmSettlementFields(
  * lane by a duplicate `order.paid`, and a dead-lettered (`failed`) or
  * reconciliation-parked row must not be requeued behind the operator's back.
  */
-export function webhookConfirmPosSyncFields(
-  freshOrder: any,
-): Record<string, any> {
+export function webhookConfirmPosSyncFields(freshOrder: any): Record<string, any> {
   if (!freshOrder || typeof freshOrder !== "object") return {};
   if (freshOrder.petpoojaOrderId || freshOrder.petpoojaAcceptedNoId) return {};
   if (freshOrder.petpoojaAmbiguousProcessing === true) return {};
-  const status =
-    typeof freshOrder.petpoojaStatus === "string"
-      ? freshOrder.petpoojaStatus
-      : "";
+  const status = typeof freshOrder.petpoojaStatus === "string" ? freshOrder.petpoojaStatus : "";
   if (
     status === "processing" ||
     status === "synced" ||
@@ -287,10 +250,7 @@ export function webhookConfirmPosSyncFields(
   ) {
     return {};
   }
-  return {
-    petpoojaStatus: "pending_retry",
-    petpoojaSyncStatus: "pending_retry",
-  };
+  return { petpoojaStatus: "pending_retry", petpoojaSyncStatus: "pending_retry" };
 }
 
 /**
@@ -311,7 +271,7 @@ export function webhookConfirmPosSyncFields(
 async function holdEventClaimForRetry(
   eventId: string,
   auditDocRef: any,
-  reason: string,
+  reason: string
 ): Promise<void> {
   try {
     await auditDocRef.set(
@@ -320,12 +280,12 @@ async function holdEventClaimForRetry(
         retryReason: reason,
         retryCount: FieldValue.increment(1),
       },
-      { merge: true },
+      { merge: true }
     );
   } catch (err: any) {
     console.warn(
       `[Razorpay Webhook] claim hold-for-retry failed for ${eventId} (${reason}):`,
-      err?.message || err,
+      err?.message || err
     );
   }
 }
@@ -333,10 +293,7 @@ async function holdEventClaimForRetry(
 /**
  * Handles incoming webhooks from Razorpay with signature verification & idempotent execution.
  */
-export async function handleRazorpayWebhook(
-  req: Request,
-  res: Response,
-): Promise<void> {
+export async function handleRazorpayWebhook(req: Request, res: Response): Promise<void> {
   // ZERO-MOCK production guard (defense in depth — the boot assert is the
   // primary gate): a production process must never act on unverified
   // webhook payloads because a mock flag got flipped after boot.
@@ -352,16 +309,14 @@ export async function handleRazorpayWebhook(
   const rawBody = (req as any).rawBody
     ? (req as any).rawBody.toString("utf8")
     : typeof req.body === "string"
-      ? req.body
-      : JSON.stringify(req.body);
+    ? req.body
+    : JSON.stringify(req.body);
 
   // Fail-closed: without a configured webhook secret there is nothing to
   // verify against — deny instead of checking against a mock/empty secret.
   // (Mock-gateway bypass below is owned by Batch 1 S2 env lockdown.)
   if (!config.mock.paymentGateway && !config.razorpay.webhookSecret) {
-    console.warn(
-      "[Razorpay Webhook] webhook secret missing — denying webhook (fail-closed)",
-    );
+    console.warn("[Razorpay Webhook] webhook secret missing — denying webhook (fail-closed)");
     res.status(401).json({ error: "Webhook verification unavailable" });
     return;
   }
@@ -370,7 +325,7 @@ export async function handleRazorpayWebhook(
     const isValid = verifyRazorpayWebhookSignature(
       rawBody,
       signature,
-      config.razorpay.webhookSecret,
+      config.razorpay.webhookSecret
     );
     if (!isValid) {
       // 401 (never 500): a forged signature is an auth failure, not a
@@ -382,8 +337,7 @@ export async function handleRazorpayWebhook(
     }
   }
 
-  const payload =
-    typeof req.body === "string" ? JSON.parse(req.body) : req.body;
+  const payload = typeof req.body === "string" ? JSON.parse(req.body) : req.body;
   const event = payload.event;
   // Fail-closed idempotency key: read official `x-razorpay-event-id` header
   // first, falling back to payload.id. A delivery without a valid event id is
@@ -396,9 +350,7 @@ export async function handleRazorpayWebhook(
         ? payload.id
         : null;
   if (!eventId) {
-    console.warn(
-      "[Razorpay Webhook] missing x-razorpay-event-id header and payload.id — rejecting (fail-closed, no order write)",
-    );
+    console.warn("[Razorpay Webhook] missing x-razorpay-event-id header and payload.id — rejecting (fail-closed, no order write)");
     res.status(401).json({ error: "Missing webhook event id" });
     return;
   }
@@ -450,19 +402,15 @@ export async function handleRazorpayWebhook(
         // refund failed) is not a crash and not a forgery. Its redelivery is
         // processed as a retry, with only the freshness rule relaxed.
         const heldForRetry =
-          typeof data?.retryHeldAt === "number" &&
-          Number.isFinite(data.retryHeldAt);
+          typeof data?.retryHeldAt === "number" && Number.isFinite(data.retryHeldAt);
         // Stale claim (previous attempt died >10 min ago): take over by
         // re-stamping a fresh numeric lease, then process. A takeover is a
         // RECOVERY attempt — it is exempt from the payload freshness reject
         // (the caller distinguishes "takeover" from "new").
         if (Date.now() - claimedMs >= CLAIM_TTL_MS) {
           await auditDocRef.set(
-            {
-              claimedAt: Date.now(),
-              ...(heldForRetry ? { retryClaimedAt: Date.now() } : {}),
-            },
-            { merge: true },
+            { claimedAt: Date.now(), ...(heldForRetry ? { retryClaimedAt: Date.now() } : {}) },
+            { merge: true }
           );
           return heldForRetry ? "retry_held" : "takeover";
         }
@@ -480,14 +428,13 @@ export async function handleRazorpayWebhook(
       }
     }
   };
-  let claim:
-    "new" | "takeover" | "done" | "inflight" | "retry_held" | "retry_inflight";
+  let claim: "new" | "takeover" | "done" | "inflight" | "retry_held" | "retry_inflight";
   try {
     claim = await acquireClaim();
   } catch (leaseErr: any) {
     console.warn(
       "[Razorpay Webhook] idempotency lease unavailable — 500 so Razorpay retries:",
-      leaseErr?.message || leaseErr,
+      leaseErr?.message || leaseErr
     );
     res.status(500).json({ error: "Idempotency check unavailable" });
     return;
@@ -534,51 +481,40 @@ export async function handleRazorpayWebhook(
   const FRESHNESS_WINDOW_MS = 15 * 60 * 1000;
   /** Absolute bound for a late first delivery we will still act on: 30 days. */
   const LATE_DELIVERY_BOUND_MS = 30 * 24 * 60 * 60 * 1000;
-  const createdAtSec =
-    typeof payload.created_at === "number" ? payload.created_at : null;
+  const createdAtSec = typeof payload.created_at === "number" ? payload.created_at : null;
   const eventAgeMs =
     createdAtSec !== null ? Date.now() - createdAtSec * 1000 : null;
   const lateFirstDelivery =
     claim === "new" && eventAgeMs !== null && eventAgeMs > FRESHNESS_WINDOW_MS;
-  if (
-    lateFirstDelivery &&
-    eventAgeMs !== null &&
-    eventAgeMs > LATE_DELIVERY_BOUND_MS
-  ) {
+  if (lateFirstDelivery && eventAgeMs !== null && eventAgeMs > LATE_DELIVERY_BOUND_MS) {
     const ageDays = Math.floor(eventAgeMs / (24 * 60 * 60 * 1000));
-    console.warn(
-      "[Razorpay Webhook] late delivery beyond the absolute bound — parked",
-      {
-        eventId,
-        event,
-        ageDays,
-      },
-    );
+    console.warn("[Razorpay Webhook] late delivery beyond the absolute bound — parked", {
+      eventId,
+      event,
+      ageDays,
+    });
     try {
-      await db
-        .collection("unmatched_payments")
-        .doc(`ump_${eventId}`)
-        .set(
-          {
-            eventId,
-            event,
-            razorpayPaymentId:
-              payload.payload?.payment?.entity?.id ??
-              payload.payload?.refund?.entity?.payment_id ??
-              "unknown",
-            orderId: payload.payload?.payment?.entity?.notes?.orderId ?? null,
-            refundId: payload.payload?.refund?.entity?.id ?? null,
-            receivedAt: FieldValue.serverTimestamp(),
-            status: "needs_review",
-            reason: "late_delivery_beyond_bound",
-            eventAgeDays: ageDays,
-          },
-          { merge: true },
-        );
+      await db.collection("unmatched_payments").doc(`ump_${eventId}`).set(
+        {
+          eventId,
+          event,
+          razorpayPaymentId:
+            payload.payload?.payment?.entity?.id ??
+            payload.payload?.refund?.entity?.payment_id ??
+            "unknown",
+          orderId: payload.payload?.payment?.entity?.notes?.orderId ?? null,
+          refundId: payload.payload?.refund?.entity?.id ?? null,
+          receivedAt: FieldValue.serverTimestamp(),
+          status: "needs_review",
+          reason: "late_delivery_beyond_bound",
+          eventAgeDays: ageDays,
+        },
+        { merge: true }
+      );
     } catch (parkErr: any) {
       console.warn(
         "[Razorpay Webhook] late-delivery park write failed (still answering 2xx):",
-        parkErr?.message || parkErr,
+        parkErr?.message || parkErr
       );
     }
     try {
@@ -594,13 +530,10 @@ export async function handleRazorpayWebhook(
           lateDeliveryParkReason: "late_delivery_beyond_bound",
           completedAt: FieldValue.serverTimestamp(),
         },
-        { merge: true },
+        { merge: true }
       );
     } catch (claimErr: any) {
-      console.warn(
-        "[Razorpay Webhook] late-delivery claim completion failed:",
-        claimErr?.message || claimErr,
-      );
+      console.warn("[Razorpay Webhook] late-delivery claim completion failed:", claimErr?.message || claimErr);
     }
     // 2xx: Razorpay must stop retrying an event we have parked, and a stream of
     // these must never disable the endpoint.
@@ -608,14 +541,11 @@ export async function handleRazorpayWebhook(
     return;
   }
   if (lateFirstDelivery) {
-    console.warn(
-      "[Razorpay Webhook] late (but bounded) first delivery — processing",
-      {
-        eventId,
-        event,
-        ageMinutes: Math.floor((eventAgeMs as number) / 60_000),
-      },
-    );
+    console.warn("[Razorpay Webhook] late (but bounded) first delivery — processing", {
+      eventId,
+      event,
+      ageMinutes: Math.floor((eventAgeMs as number) / 60_000),
+    });
     try {
       await auditDocRef.set({ lateDeliveryAt: Date.now() }, { merge: true });
     } catch {
@@ -647,8 +577,8 @@ export async function handleRazorpayWebhook(
         typeof firstListedPayment === "string"
           ? firstListedPayment
           : typeof firstListedPayment?.id === "string"
-            ? firstListedPayment.id
-            : undefined;
+          ? firstListedPayment.id
+          : undefined;
       const razorpayPaymentId =
         event === "order.paid"
           ? listedPaymentId ||
@@ -667,23 +597,19 @@ export async function handleRazorpayWebhook(
           severity: "high",
           message: `Webhook ${event} carries an unsafe order id — refusing ghost CONFIRM, parked for review`,
         });
-        await db
-          .collection("unmatched_payments")
-          .doc(`ump_${eventId}`)
-          .set(
-            {
-              eventId,
-              event,
-              razorpayPaymentId:
-                razorpayPaymentId || paymentEntity?.id || "unknown",
-              amount: paymentEntity?.amount ? paymentEntity.amount / 100 : null,
-              currency: paymentEntity?.currency || "INR",
-              receivedAt: FieldValue.serverTimestamp(),
-              status: "needs_review",
-              reason: "unsafe_order_id",
-            },
-            { merge: true },
-          );
+        await db.collection("unmatched_payments").doc(`ump_${eventId}`).set(
+          {
+            eventId,
+            event,
+            razorpayPaymentId: razorpayPaymentId || paymentEntity?.id || "unknown",
+            amount: paymentEntity?.amount ? paymentEntity.amount / 100 : null,
+            currency: paymentEntity?.currency || "INR",
+            receivedAt: FieldValue.serverTimestamp(),
+            status: "needs_review",
+            reason: "unsafe_order_id",
+          },
+          { merge: true }
+        );
       } else if (!orderId) {
         // Money captured, no order to attach it to (stripped notes, dashboard
         // payment, misconfigured create). The old code acked ok and dropped
@@ -695,21 +621,18 @@ export async function handleRazorpayWebhook(
           severity: "high",
           message: `Unmatched captured payment ${paymentId} (${event}): no notes.orderId — manual review required`,
         });
-        await db
-          .collection("unmatched_payments")
-          .doc(`ump_${eventId}`)
-          .set(
-            {
-              eventId,
-              event,
-              razorpayPaymentId: paymentId,
-              amount: paymentEntity?.amount ? paymentEntity.amount / 100 : null,
-              currency: paymentEntity?.currency || "INR",
-              receivedAt: FieldValue.serverTimestamp(),
-              status: "needs_review",
-            },
-            { merge: true },
-          );
+        await db.collection("unmatched_payments").doc(`ump_${eventId}`).set(
+          {
+            eventId,
+            event,
+            razorpayPaymentId: paymentId,
+            amount: paymentEntity?.amount ? paymentEntity.amount / 100 : null,
+            currency: paymentEntity?.currency || "INR",
+            receivedAt: FieldValue.serverTimestamp(),
+            status: "needs_review",
+          },
+          { merge: true }
+        );
       }
 
       if (orderId && isSafeDocId(orderId)) {
@@ -720,23 +643,17 @@ export async function handleRazorpayWebhook(
         // is real — Razorpay must not retry it, ops reconciles).
         const orderRef = db.collection("orders").doc(orderId);
         const orderSnap = await orderRef.get();
-        const orderData = (
-          orderSnap.exists ? orderSnap.data() : undefined
-        ) as any;
+        const orderData = (orderSnap.exists ? orderSnap.data() : undefined) as any;
         // Server-stamped `pricing` (createPaymentOrder stamps it at intent
         // time, spec §1) is the primary binding; legacy orders that only
         // carry `totals` still bind instead of silently skipping.
         const storedTotal = Number(
-          orderData?.pricing?.grandTotal ?? orderData?.totals?.grandTotal,
+          orderData?.pricing?.grandTotal ?? orderData?.totals?.grandTotal
         );
         let storedPaise =
-          Number.isFinite(storedTotal) && storedTotal > 0
-            ? Math.round(storedTotal * 100)
-            : null;
+          Number.isFinite(storedTotal) && storedTotal > 0 ? Math.round(storedTotal * 100) : null;
         const capturedPaise =
-          typeof paymentEntity?.amount === "number"
-            ? paymentEntity.amount
-            : null;
+          typeof paymentEntity?.amount === "number" ? paymentEntity.amount : null;
 
         // C03/B8 — an order doc with NO stored total must never be confirmed
         // blind (the old chain simply skipped the amount check and fell
@@ -753,17 +670,12 @@ export async function handleRazorpayWebhook(
         // amount) leaves the amount UNKNOWN: the chain below then parks
         // `confirm_amount_unknown` instead of guessing — never a client
         // amount, never a self-comparison against the captured value.
-        let amountSource: "stored" | "intent" | "unknown" =
-          storedPaise !== null ? "stored" : "unknown";
+        let amountSource: "stored" | "intent" | "unknown" = storedPaise !== null ? "stored" : "unknown";
         if (storedPaise === null) {
           const gatewayOrderIdRaw =
-            event === "order.paid"
-              ? paymentEntity?.id
-              : paymentEntity?.order_id;
+            event === "order.paid" ? paymentEntity?.id : paymentEntity?.order_id;
           const gatewayOrderId =
-            typeof gatewayOrderIdRaw === "string" && gatewayOrderIdRaw
-              ? gatewayOrderIdRaw
-              : "";
+            typeof gatewayOrderIdRaw === "string" && gatewayOrderIdRaw ? gatewayOrderIdRaw : "";
           let intentSound = false;
           if (gatewayOrderId && db && typeof db.collection === "function") {
             try {
@@ -771,14 +683,11 @@ export async function handleRazorpayWebhook(
               const intent = await loadPaymentIntent(gatewayOrderId);
               const rawPaise = Number(intent?.amountPaise);
               const orderBound =
-                !!intent &&
-                typeof intent.orderId === "string" &&
-                intent.orderId === orderId;
+                !!intent && typeof intent.orderId === "string" && intent.orderId === orderId;
               const intentOwner =
                 typeof intent?.customerId === "string" ? intent.customerId : "";
               const orderOwner =
-                typeof orderData?.customerId === "string" &&
-                orderData.customerId
+                typeof orderData?.customerId === "string" && orderData.customerId
                   ? orderData.customerId
                   : typeof orderData?.userId === "string" && orderData.userId
                     ? orderData.userId
@@ -800,7 +709,7 @@ export async function handleRazorpayWebhook(
               }
               if (!intentSound) {
                 console.warn(
-                  `[Razorpay Webhook] ${event}: order ${orderId} has no stored total and no sound server intent (gateway order ${gatewayOrderId}) — amount stays unknown`,
+                  `[Razorpay Webhook] ${event}: order ${orderId} has no stored total and no sound server intent (gateway order ${gatewayOrderId}) — amount stays unknown`
                 );
               }
             } catch (err: any) {
@@ -808,7 +717,7 @@ export async function handleRazorpayWebhook(
               // which parks below — never a blind confirm on an outage.
               console.warn(
                 `[Razorpay Webhook] ${event}: payment-intent lookup failed for order ${orderId} — amount stays unknown:`,
-                err?.message || err,
+                err?.message || err
               );
             }
           }
@@ -821,28 +730,21 @@ export async function handleRazorpayWebhook(
             orderId,
             razorpayPaymentId: razorpayPaymentId || undefined,
           });
-          await db
-            .collection("unmatched_payments")
-            .doc(`ump_${eventId}`)
-            .set(
-              {
-                eventId,
-                event,
-                razorpayPaymentId:
-                  razorpayPaymentId || paymentEntity?.id || "unknown",
-                amount: capturedPaise !== null ? capturedPaise / 100 : null,
-                currency: paymentEntity?.currency || "INR",
-                claimedOrderId: orderId,
-                receivedAt: FieldValue.serverTimestamp(),
-                status: "needs_review",
-                reason: "confirm_ghost_order",
-              },
-              { merge: true },
-            );
-        } else if (
-          paymentEntity?.currency &&
-          paymentEntity.currency !== "INR"
-        ) {
+          await db.collection("unmatched_payments").doc(`ump_${eventId}`).set(
+            {
+              eventId,
+              event,
+              razorpayPaymentId: razorpayPaymentId || paymentEntity?.id || "unknown",
+              amount: capturedPaise !== null ? capturedPaise / 100 : null,
+              currency: paymentEntity?.currency || "INR",
+              claimedOrderId: orderId,
+              receivedAt: FieldValue.serverTimestamp(),
+              status: "needs_review",
+              reason: "confirm_ghost_order",
+            },
+            { merge: true }
+          );
+        } else if (paymentEntity?.currency && paymentEntity.currency !== "INR") {
           // INR-only settlement: Route splits, refunds (`reverse_all`), and
           // every ledger on this order are paise-denominated. A non-INR
           // capture (or a tampered currency field) must never flip the order
@@ -857,34 +759,26 @@ export async function handleRazorpayWebhook(
             orderId,
             razorpayPaymentId: razorpayPaymentId || undefined,
           });
-          await db
-            .collection("unmatched_payments")
-            .doc(`ump_${eventId}`)
-            .set(
-              {
-                eventId,
-                event,
-                razorpayPaymentId:
-                  razorpayPaymentId || paymentEntity?.id || "unknown",
-                amount: capturedPaise !== null ? capturedPaise / 100 : null,
-                currency: paymentEntity?.currency || null,
-                claimedOrderId: orderId,
-                receivedAt: FieldValue.serverTimestamp(),
-                status: "needs_review",
-                reason: "confirm_currency_mismatch",
-              },
-              { merge: true },
-            );
+          await db.collection("unmatched_payments").doc(`ump_${eventId}`).set(
+            {
+              eventId,
+              event,
+              razorpayPaymentId: razorpayPaymentId || paymentEntity?.id || "unknown",
+              amount: capturedPaise !== null ? capturedPaise / 100 : null,
+              currency: paymentEntity?.currency || null,
+              claimedOrderId: orderId,
+              receivedAt: FieldValue.serverTimestamp(),
+              status: "needs_review",
+              reason: "confirm_currency_mismatch",
+            },
+            { merge: true }
+          );
           await markOrderReconciliation(orderRef, {
             state: "payment_review",
             reason: "confirm_currency_mismatch",
             razorpayPaymentId: razorpayPaymentId || paymentEntity?.id || null,
           });
-        } else if (
-          storedPaise !== null &&
-          capturedPaise !== null &&
-          capturedPaise !== storedPaise
-        ) {
+        } else if (storedPaise !== null && capturedPaise !== null && capturedPaise !== storedPaise) {
           await captureErrorSnapshot({
             source: "payments",
             severity: "high",
@@ -892,25 +786,21 @@ export async function handleRazorpayWebhook(
             orderId,
             razorpayPaymentId: razorpayPaymentId || undefined,
           });
-          await db
-            .collection("unmatched_payments")
-            .doc(`ump_${eventId}`)
-            .set(
-              {
-                eventId,
-                event,
-                razorpayPaymentId:
-                  razorpayPaymentId || paymentEntity?.id || "unknown",
-                amount: capturedPaise / 100,
-                currency: paymentEntity?.currency || "INR",
-                claimedOrderId: orderId,
-                expectedAmount: storedPaise / 100,
-                receivedAt: FieldValue.serverTimestamp(),
-                status: "needs_review",
-                reason: "confirm_amount_mismatch",
-              },
-              { merge: true },
-            );
+          await db.collection("unmatched_payments").doc(`ump_${eventId}`).set(
+            {
+              eventId,
+              event,
+              razorpayPaymentId: razorpayPaymentId || paymentEntity?.id || "unknown",
+              amount: capturedPaise / 100,
+              currency: paymentEntity?.currency || "INR",
+              claimedOrderId: orderId,
+              expectedAmount: storedPaise / 100,
+              receivedAt: FieldValue.serverTimestamp(),
+              status: "needs_review",
+              reason: "confirm_amount_mismatch",
+            },
+            { merge: true }
+          );
           await markOrderReconciliation(orderRef, {
             state: "payment_review",
             reason: "confirm_amount_mismatch",
@@ -928,32 +818,26 @@ export async function handleRazorpayWebhook(
             source: "payments",
             severity: "high",
             message: `Webhook ${event} amount unknown for order ${orderId}: captured ${
-              capturedPaise !== null
-                ? `${capturedPaise} paise`
-                : "an unstated amount"
+              capturedPaise !== null ? `${capturedPaise} paise` : "an unstated amount"
             } but the order has no stored total and no sound server intent — refusing CONFIRM, parked for review`,
             orderId,
             razorpayPaymentId: razorpayPaymentId || undefined,
           });
-          await db
-            .collection("unmatched_payments")
-            .doc(`ump_${eventId}`)
-            .set(
-              {
-                eventId,
-                event,
-                razorpayPaymentId:
-                  razorpayPaymentId || paymentEntity?.id || "unknown",
-                amount: capturedPaise !== null ? capturedPaise / 100 : null,
-                currency: paymentEntity?.currency || "INR",
-                claimedOrderId: orderId,
-                amountSource,
-                receivedAt: FieldValue.serverTimestamp(),
-                status: "needs_review",
-                reason: "confirm_amount_unknown",
-              },
-              { merge: true },
-            );
+          await db.collection("unmatched_payments").doc(`ump_${eventId}`).set(
+            {
+              eventId,
+              event,
+              razorpayPaymentId: razorpayPaymentId || paymentEntity?.id || "unknown",
+              amount: capturedPaise !== null ? capturedPaise / 100 : null,
+              currency: paymentEntity?.currency || "INR",
+              claimedOrderId: orderId,
+              amountSource,
+              receivedAt: FieldValue.serverTimestamp(),
+              status: "needs_review",
+              reason: "confirm_amount_unknown",
+            },
+            { merge: true }
+          );
           await markOrderReconciliation(orderRef, {
             state: "payment_review",
             reason: "confirm_amount_unknown",
@@ -972,670 +856,560 @@ export async function handleRazorpayWebhook(
             orderId,
             razorpayPaymentId: razorpayPaymentId || undefined,
           });
-          await db
-            .collection("unmatched_payments")
-            .doc(`ump_${eventId}`)
-            .set(
-              {
-                eventId,
-                event,
-                razorpayPaymentId:
-                  razorpayPaymentId || paymentEntity?.id || "unknown",
-                amount: null,
-                currency: paymentEntity?.currency || "INR",
-                claimedOrderId: orderId,
-                expectedAmount: storedPaise / 100,
-                receivedAt: FieldValue.serverTimestamp(),
-                status: "needs_review",
-                reason: "confirm_amount_unstated",
-              },
-              { merge: true },
-            );
+          await db.collection("unmatched_payments").doc(`ump_${eventId}`).set(
+            {
+              eventId,
+              event,
+              razorpayPaymentId: razorpayPaymentId || paymentEntity?.id || "unknown",
+              amount: null,
+              currency: paymentEntity?.currency || "INR",
+              claimedOrderId: orderId,
+              expectedAmount: storedPaise / 100,
+              receivedAt: FieldValue.serverTimestamp(),
+              status: "needs_review",
+              reason: "confirm_amount_unstated",
+            },
+            { merge: true }
+          );
           await markOrderReconciliation(orderRef, {
             state: "payment_review",
             reason: "confirm_amount_unstated",
             razorpayPaymentId: razorpayPaymentId || paymentEntity?.id || null,
           });
         } else {
-          // P1-I stale-stock gate — the SAME first-capture gate the client verify
-          // channel runs, and for the same reason: the webhook is the
-          // authoritative confirm for payers who close the app, so a line the
-          // kitchen 86'd between intent and capture was confirmed and pushed to
-          // the KOT with no availability check at all. It runs BEFORE the confirm
-          // transaction so a compensated (refunded) capture is never written
-          // CONFIRMED and never rings the kitchen.
-          //
-          // The gateway order this capture belongs to: `order.paid` identifies the
-          // order in `paymentEntity.id`, a captured payment carries it in
-          // `order_id`. Resolved ONCE and shared with the coupon commit below, so
-          // the two can never disagree about the generation they are settling.
-          const gatewayOrderIdRaw =
-            event === "order.paid"
-              ? paymentEntity?.id
-              : paymentEntity?.order_id;
-          const captureGatewayOrderId =
-            typeof gatewayOrderIdRaw === "string" && gatewayOrderIdRaw
-              ? gatewayOrderIdRaw
-              : null;
-          const captureFulfillment = await guardCaptureFulfillment({
-            orderRef,
-            orderId,
-            razorpayPaymentId: String(
-              razorpayPaymentId || paymentEntity?.id || "",
-            ),
-            razorpayOrderId: captureGatewayOrderId,
-            orderData,
-            capturedAmountPaise: capturedPaise,
-          });
-          if (captureFulfillment.outcome === "pending") {
-            // A sibling channel owns the decision and its lease is live. Do NOT
-            // confirm (that is the food-plus-refund race). Return a RETRYABLE
-            // non-2xx so Razorpay redelivers; the claim is HELD (history kept) so
-            // that a redelivery after the 15-minute freshness window is still a
-            // recognised retry rather than a "stale forgery".
-            await holdEventClaimForRetry(
+        // P1-I stale-stock gate — the SAME first-capture gate the client verify
+        // channel runs, and for the same reason: the webhook is the
+        // authoritative confirm for payers who close the app, so a line the
+        // kitchen 86'd between intent and capture was confirmed and pushed to
+        // the KOT with no availability check at all. It runs BEFORE the confirm
+        // transaction so a compensated (refunded) capture is never written
+        // CONFIRMED and never rings the kitchen.
+        //
+        // The gateway order this capture belongs to: `order.paid` identifies the
+        // order in `paymentEntity.id`, a captured payment carries it in
+        // `order_id`. Resolved ONCE and shared with the coupon commit below, so
+        // the two can never disagree about the generation they are settling.
+        const gatewayOrderIdRaw =
+          event === "order.paid" ? paymentEntity?.id : paymentEntity?.order_id;
+        const captureGatewayOrderId =
+          typeof gatewayOrderIdRaw === "string" && gatewayOrderIdRaw ? gatewayOrderIdRaw : null;
+        const captureFulfillment = await guardCaptureFulfillment({
+          orderRef,
+          orderId,
+          razorpayPaymentId: String(razorpayPaymentId || paymentEntity?.id || ""),
+          razorpayOrderId: captureGatewayOrderId,
+          orderData,
+          capturedAmountPaise: capturedPaise,
+        });
+        if (captureFulfillment.outcome === "pending") {
+          // A sibling channel owns the decision and its lease is live. Do NOT
+          // confirm (that is the food-plus-refund race). Return a RETRYABLE
+          // non-2xx so Razorpay redelivers; the claim is HELD (history kept) so
+          // that a redelivery after the 15-minute freshness window is still a
+          // recognised retry rather than a "stale forgery".
+          await holdEventClaimForRetry(
+            eventId,
+            auditDocRef,
+            provenRetry ? "capture_fulfillment_pending_again" : "capture_fulfillment_pending"
+          );
+          res.status(503).json({ error: "Fulfilment decision in progress — retry shortly" });
+          return;
+        }
+        if (
+          captureFulfillment.outcome === "refunded" ||
+          captureFulfillment.outcome === "already_compensated"
+        ) {
+          // Money is back with the customer; the capture must not be confirmed
+          // and must not be rung at the kitchen. 200: Razorpay must not retry
+          // money that has already been returned. BOTH arms park the decision,
+          // so a suppressed delivery is never a silent 200 with no record.
+          await db.collection("unmatched_payments").doc(`ump_${eventId}`).set(
+            {
               eventId,
-              auditDocRef,
-              provenRetry
-                ? "capture_fulfillment_pending_again"
-                : "capture_fulfillment_pending",
-            );
-            res
-              .status(503)
-              .json({
-                error: "Fulfilment decision in progress — retry shortly",
-              });
-            return;
-          }
-          if (
-            captureFulfillment.outcome === "refunded" ||
-            captureFulfillment.outcome === "already_compensated"
-          ) {
-            // Money is back with the customer; the capture must not be confirmed
-            // and must not be rung at the kitchen. 200: Razorpay must not retry
-            // money that has already been returned. BOTH arms park the decision,
-            // so a suppressed delivery is never a silent 200 with no record.
-            await db
-              .collection("unmatched_payments")
-              .doc(`ump_${eventId}`)
-              .set(
-                {
-                  eventId,
-                  event,
-                  razorpayPaymentId: String(
-                    razorpayPaymentId || paymentEntity?.id || "unknown",
-                  ),
-                  amount:
-                    typeof capturedPaise === "number"
-                      ? capturedPaise / 100
-                      : null,
-                  currency: paymentEntity?.currency || "INR",
-                  claimedOrderId: orderId,
-                  receivedAt: FieldValue.serverTimestamp(),
-                  status:
-                    captureFulfillment.outcome === "refunded"
-                      ? "auto_refunded"
-                      : "suppressed_capture_gate",
-                  reason:
-                    captureFulfillment.outcome === "refunded"
-                      ? "capture_item_unavailable_refunded"
-                      : "suppressed_capture_gate",
-                  ...(captureFulfillment.outcome === "refunded"
-                    ? { refundId: captureFulfillment.refundId }
-                    : {}),
-                },
-                { merge: true },
-              );
-            // The sale will not happen and the money is (or is being) returned:
-            // the coupon slot must not stay `reserved` counting against the cap
-            // while a single-use coupon is neither consumed nor returned.
-            await settleCouponForTerminalCapture(
-              orderId,
-              orderData,
-              String(razorpayPaymentId || paymentEntity?.id || "unknown"),
-            );
-            res.status(200).json({ status: "captured_unfulfillable" });
-            return;
-          }
-          if (captureFulfillment.outcome === "refund_failed") {
-            // Captured money nobody can fulfil and the automatic refund failed.
-            // This is NOT a settled outcome and NOT terminal: hold the claim for
-            // an immediate retry (the same `unful_` identity replays the stored
-            // receipt if the POST actually landed) and ask the provider to
-            // redeliver. The scheduled recovery sweep is the path that does not
-            // depend on that redelivery ever arriving.
-            await db
-              .collection("unmatched_payments")
-              .doc(`ump_${eventId}`)
-              .set(
-                {
-                  eventId,
-                  event,
-                  razorpayPaymentId: String(
-                    razorpayPaymentId || paymentEntity?.id || "unknown",
-                  ),
-                  amount:
-                    typeof capturedPaise === "number"
-                      ? capturedPaise / 100
-                      : null,
-                  currency: paymentEntity?.currency || "INR",
-                  claimedOrderId: orderId,
-                  receivedAt: FieldValue.serverTimestamp(),
-                  status: "needs_review",
-                  reason: "capture_item_unavailable_refund_failed",
-                  detail: captureFulfillment.detail,
-                },
-                { merge: true },
-              );
-            await holdEventClaimForRetry(eventId, auditDocRef, "refund_failed");
-            res
-              .status(500)
-              .json({ error: "Automatic refund failed — retry requested" });
-            return;
-          }
-          // COUPON COMMIT — DECIDED AFTER THE CONFIRMATION (see below). Running it
-          // here, gated on `fulfillable` OR `already_confirmed`, burned the
-          // customer's single-use coupon on a capture that was then auto-refunded:
-          // `already_confirmed` is ALSO what the gate answers for a CANCELLED /
-          // REFUNDED order, so a late capture on a terminal order committed the
-          // coupon BEFORE the late-capture refund ran. A binding mismatch then threw
-          // 409, aborting this delivery (500) before the money could go back. The
-          // commit now follows the confirm transaction, whose fresh snapshot is the
-          // only thing that can say whether the sale actually happened.
-
-          // No Grill-Coins gate exists on this channel any more: redemption is
-          // refused at intent creation (D31-D33), so a webhook-confirmed order can
-          // never carry a coin discount to fund.
-
-          // Atomic confirmation guard (R06): read the current order inside a
-          // transaction before (re)writing CONFIRMED. A late/repeated delivery
-          // (payment.captured vs order.paid, or a retried verify) must not
-          // regress a later/terminal status nor overwrite payment truth already
-          // recorded for a different captured payment.
-          if (!db || typeof (db as any).runTransaction !== "function") {
-            throw new Error(
-              "handleRazorpayWebhook requires a transactional datastore",
-            );
-          }
-          // B6/C12: the webhook is the AUTHORITATIVE confirm channel for payers who
-          // close the app right after paying, so it must satisfy the SAME delivery
-          // OTP invariant the client-verify path does. Before this, a
-          // webhook-confirmed delivery order carried no `deliveryOtpHash` at all,
-          // and verifyDeliveryOtp threw "No delivery OTP found" for exactly those
-          // orders — handover was impossible. Shared implementation: eligible only
-          // (delivery / legacy no-orderType), never overwrite an existing hash.
-          const { mintDeliveryOtp } = await import("./razorpay.service");
-          // F2: the gateway payment's own creation time decides the fee month.
-          const gatewayCreatedRaw = Number(paymentEntity?.created_at);
-          const gatewayCreatedAtMs =
-            Number.isFinite(gatewayCreatedRaw) && gatewayCreatedRaw > 0
-              ? Math.round(gatewayCreatedRaw * 1000)
-              : undefined;
-          // ONLY the provider-confirmed capture instant is authoritative: the
-          // signed event's top-level created_at (Razorpay docs
-          // /my/webhooks/payments.mdx, "Payment Captured").
-          const providerCapturedAt = providerCapturedAtMs(payload);
-          const basePayload = {
-            // No event type (including order.paid, which has no capture time)
-            // may downgrade a capture already confirmed by payment.captured.
-            ...(isProviderConfirmedCapture(orderData) ||
-            orderData?.settlementCaptureState === "confirmed_manual"
-              ? {}
-              : settlementCaptureStamp(providerCapturedAt)),
-            paymentStatus: "completed",
-            // CANONICAL nested payment map — the shape the refund.processed
-            // branch can QUERY (`payment.razorpayPaymentId`). The dotted literals
-            // below are top-level fields whose names merely contain dots; a
-            // `where("payment.razorpayPaymentId", …)` never sees them, which is
-            // why webhook-confirmed orders also parked their refunds unmatched.
-            payment: {
-              status: "completed",
-              ...(razorpayPaymentId ? { razorpayPaymentId } : {}),
-              ...(typeof capturedPaise === "number"
-                ? { capturedAmountPaise: capturedPaise }
+              event,
+              razorpayPaymentId: String(razorpayPaymentId || paymentEntity?.id || "unknown"),
+              amount: typeof capturedPaise === "number" ? capturedPaise / 100 : null,
+              currency: paymentEntity?.currency || "INR",
+              claimedOrderId: orderId,
+              receivedAt: FieldValue.serverTimestamp(),
+              status:
+                captureFulfillment.outcome === "refunded"
+                  ? "auto_refunded"
+                  : "suppressed_capture_gate",
+              reason:
+                captureFulfillment.outcome === "refunded"
+                  ? "capture_item_unavailable_refunded"
+                  : "suppressed_capture_gate",
+              ...(captureFulfillment.outcome === "refunded"
+                ? { refundId: captureFulfillment.refundId }
                 : {}),
             },
-            "payment.status": "completed",
-            // F8: the stream marker survives a suppressed confirm.
-            paymentChannel: "razorpay",
-            // RECOVERY SCAN STATE: a terminal confirmation means this order is
-            // done and must LEAVE the recovery sweep's `fulfillable` lane, so a
-            // healthy backlog can never fill the bounded page and starve a later
-            // crashed paid order. The nested record stays as the audit trail and
-            // the compensation lock.
-            captureFulfillmentState: "confirmed",
-            ...(typeof gatewayCreatedAtMs === "number"
-              ? { "payment.gatewayCreatedAtMs": gatewayCreatedAtMs }
-              : {}),
-            // order.paid carries no payment id — never write undefined.
-            ...(razorpayPaymentId
-              ? { "payment.razorpayPaymentId": razorpayPaymentId }
-              : {}),
-            // Live gateway truth in paise for the Route split over-transfer
-            // guard and the retry worker's transfer-cap check.
-            ...(typeof capturedPaise === "number"
-              ? {
-                  "payment.capturedAmountPaise": capturedPaise,
-                  // M8 r4: the receipt may claim a capture only with this stamp,
-                  // written in the same confirm transaction as the amount.
-                  receiptEvidence: receiptEvidenceStamp(
-                    "capture",
-                    capturedPaise,
-                  ),
-                }
-              : {}),
-            // Canonical object form (see verifyPayment): both apps + triggers
-            // accept it; bare-string writes break Delivery tracking.
-            status: {
-              code: "CONFIRMED",
-              label: "Order confirmed",
-              kind: "upcoming",
-              terminal: false,
-            },
-            // B5: a successful confirmation RETIRES any earlier reconciliation
-            // marker (see razorpay.service.ts) so a resolved park can never leave
-            // a confirmed order still telling the payer not to pay again.
-            reconciliation: null,
-            updatedAt: FieldValue.serverTimestamp(),
-          };
-          let confirmWritten = false;
-          let suppressedReason = null;
-          let otpMinted = false;
-          const txOutcome = await (db as any).runTransaction(
-            async (tx: any) => {
-              const snap = await tx.get(orderRef);
-              const fresh = (snap && snap.exists ? snap.data() : {}) || {};
-              const statusCode =
-                typeof fresh?.status === "string"
-                  ? fresh.status
-                  : fresh?.status?.code;
-              const normalized = String(statusCode || "").toUpperCase();
-              const recordedPaymentId =
-                fresh?.payment?.razorpayPaymentId ??
-                fresh?.["payment.razorpayPaymentId"] ??
-                null;
-              const foreignAttempt =
-                !!recordedPaymentId &&
-                !!razorpayPaymentId &&
-                recordedPaymentId !== razorpayPaymentId;
-              const laterState =
-                WH_CONFIRMED_LATER.has(normalized) ||
-                fresh?.status?.terminal === true ||
-                fresh?.terminal === true;
-
-              // COMPENSATION LOCK, enforced in the transaction that writes
-              // CONFIRMED (mirror of the verify path). Checked BEFORE the
-              // later-state guard because a compensated capture stamps payment
-              // truth (so the order reads "paid") while its status is still PLACED.
-              if (
-                !captureGateAllowsConfirm(
-                  fresh,
-                  String(razorpayPaymentId || ""),
-                )
-              ) {
-                suppressedReason = "suppressed_capture_gate";
-                return {
-                  written: false,
-                  reason: suppressedReason,
-                  recordedPaymentId,
-                  fresh,
-                  gateState: fresh?.captureFulfillment?.state ?? null,
-                };
-              }
-
-              // Preserve a later/terminal status and an already-captured foreign
-              // payment instead of regressing the order under a racing confirmation.
-              if (laterState || foreignAttempt) {
-                suppressedReason = foreignAttempt
-                  ? "suppressed_foreign_capture"
-                  : "suppressed_later_state";
-                return {
-                  written: false,
-                  reason: suppressedReason,
-                  recordedPaymentId,
-                  fresh,
-                };
-              }
-              // T3.2 — ATOMIC CAPTURED-PAYMENT CLAIM (gateway-order binding):
-              // one captured payment may confirm at most ONE internal order. The
-              // per-order foreign-recording guard above cannot see another
-              // order's doc; this shared ownership record can. A capture already
-              // owned by a DIFFERENT order is suppressed here — before the
-              // CONFIRMED write, the OTP mint, the split, the coins and the KOT.
-              if (razorpayPaymentId) {
-                const captureClaim = await claimCapturedPaymentInTx(tx, db, {
-                  razorpayPaymentId,
-                  orderId,
-                  razorpayOrderId: captureGatewayOrderId,
-                  amountPaise:
-                    typeof capturedPaise === "number" ? capturedPaise : null,
-                  eventId,
-                });
-                if (captureClaim.kind === "reused_by_other_order") {
-                  suppressedReason = "suppressed_reused_capture";
-                  return {
-                    written: false,
-                    reason: suppressedReason,
-                    recordedPaymentId,
-                    recordedCaptureOrderId: captureClaim.recordedOrderId,
-                    fresh,
-                  };
-                }
-              }
-              // Same transaction as CONFIRMED: mint the delivery OTP hash when the
-              // order is eligible and has none. An existing hash is left untouched,
-              // so a redelivery (payment.captured vs order.paid) or a verify that
-              // already confirmed is idempotent rather than re-minting.
-              const mintedOtp = mintDeliveryOtp(fresh, orderRef.id);
-              // Keep BOTH storage shapes in lockstep. The app's finalizePaidOrder
-              // reads the nested payment object (status + payment id + captured
-              // amount); writing only the literal dotted keys leaves it seeing
-              // `payment.status: pending` and refuses to finalize a paid order.
-              const settledPayment = {
-                ...(fresh?.payment &&
-                typeof fresh.payment === "object" &&
-                !Array.isArray(fresh.payment)
-                  ? fresh.payment
-                  : {}),
-                status: "completed",
-                ...(razorpayPaymentId
-                  ? { razorpayPaymentId, transactionId: razorpayPaymentId }
-                  : {}),
-                ...(captureGatewayOrderId
-                  ? { razorpayOrderId: captureGatewayOrderId }
-                  : {}),
-                ...(typeof capturedPaise === "number"
-                  ? { capturedAmountPaise: capturedPaise }
-                  : {}),
-                ...(typeof gatewayCreatedAtMs === "number"
-                  ? { gatewayCreatedAtMs }
-                  : {}),
-                verifiedAt: FieldValue.serverTimestamp(),
-              };
-              tx.set(
-                orderRef,
-                {
-                  ...basePayload,
-                  payment: settledPayment,
-                  // F5a: the retired per-order Route lane writes nothing here — a
-                  // fresh order gets no settlement stamp and an existing lane is
-                  // never rewritten by a confirmation.
-                  ...webhookConfirmSettlementFields(fresh),
-                  // C11: the POS sync is QUEUED here, never awaited in the request.
-                  ...webhookConfirmPosSyncFields(fresh),
-                  ...(mintedOtp
-                    ? {
-                        deliveryOtpHash: mintedOtp.deliveryOtpHash,
-                        deliveryOtpVersion: mintedOtp.deliveryOtpVersion,
-                      }
-                    : {}),
-                  // No event type (including order.paid) may downgrade a
-                  // provider-confirmed capture seen in this transaction.
-                  ...(isProviderConfirmedCapture(fresh)
-                    ? {
-                        settlementEffectiveAtMs: fresh.settlementEffectiveAtMs,
-                        settlementCaptureState: "confirmed",
-                        settlementCaptureUnresolved: false,
-                      }
-                    : fresh?.settlementCaptureState === "confirmed_manual"
-                      ? {
-                          settlementEffectiveAtMs:
-                            fresh.settlementEffectiveAtMs,
-                          settlementCaptureState: "confirmed_manual",
-                          settlementCaptureUnresolved: false,
-                        }
-                      : {}),
-                },
-                { merge: true },
-              );
-              return {
-                written: true,
-                reason: null,
-                recordedPaymentId,
-                fresh,
-                otpMinted: !!mintedOtp,
-              };
-            },
+            { merge: true }
           );
-          // A signed payment.captured is terminal even when verify/recovery
-          // already confirmed the order (written:false). Resolve inside its own
-          // transaction with a fresh read so no later writer can downgrade it.
+          // The sale will not happen and the money is (or is being) returned:
+          // the coupon slot must not stay `reserved` counting against the cap
+          // while a single-use coupon is neither consumed nor returned.
+          await settleCouponForTerminalCapture(
+            orderId,
+            orderData,
+            String(razorpayPaymentId || paymentEntity?.id || "unknown")
+          );
+          res.status(200).json({ status: "captured_unfulfillable" });
+          return;
+        }
+        if (captureFulfillment.outcome === "refund_failed") {
+          // Captured money nobody can fulfil and the automatic refund failed.
+          // This is NOT a settled outcome and NOT terminal: hold the claim for
+          // an immediate retry (the same `unful_` identity replays the stored
+          // receipt if the POST actually landed) and ask the provider to
+          // redeliver. The scheduled recovery sweep is the path that does not
+          // depend on that redelivery ever arriving.
+          await db.collection("unmatched_payments").doc(`ump_${eventId}`).set(
+            {
+              eventId,
+              event,
+              razorpayPaymentId: String(razorpayPaymentId || paymentEntity?.id || "unknown"),
+              amount: typeof capturedPaise === "number" ? capturedPaise / 100 : null,
+              currency: paymentEntity?.currency || "INR",
+              claimedOrderId: orderId,
+              receivedAt: FieldValue.serverTimestamp(),
+              status: "needs_review",
+              reason: "capture_item_unavailable_refund_failed",
+              detail: captureFulfillment.detail,
+            },
+            { merge: true }
+          );
+          await holdEventClaimForRetry(eventId, auditDocRef, "refund_failed");
+          res.status(500).json({ error: "Automatic refund failed — retry requested" });
+          return;
+        }
+        // COUPON COMMIT — DECIDED AFTER THE CONFIRMATION (see below). Running it
+        // here, gated on `fulfillable` OR `already_confirmed`, burned the
+        // customer's single-use coupon on a capture that was then auto-refunded:
+        // `already_confirmed` is ALSO what the gate answers for a CANCELLED /
+        // REFUNDED order, so a late capture on a terminal order committed the
+        // coupon BEFORE the late-capture refund ran. A binding mismatch then threw
+        // 409, aborting this delivery (500) before the money could go back. The
+        // commit now follows the confirm transaction, whose fresh snapshot is the
+        // only thing that can say whether the sale actually happened.
+
+        // No Grill-Coins gate exists on this channel any more: redemption is
+        // refused at intent creation (D31-D33), so a webhook-confirmed order can
+        // never carry a coin discount to fund.
+
+        // Atomic confirmation guard (R06): read the current order inside a
+        // transaction before (re)writing CONFIRMED. A late/repeated delivery
+        // (payment.captured vs order.paid, or a retried verify) must not
+        // regress a later/terminal status nor overwrite payment truth already
+        // recorded for a different captured payment.
+        if (!db || typeof (db as any).runTransaction !== "function") {
+          throw new Error("handleRazorpayWebhook requires a transactional datastore");
+         }
+        // B6/C12: the webhook is the AUTHORITATIVE confirm channel for payers who
+        // close the app right after paying, so it must satisfy the SAME delivery
+        // OTP invariant the client-verify path does. Before this, a
+        // webhook-confirmed delivery order carried no `deliveryOtpHash` at all,
+        // and verifyDeliveryOtp threw "No delivery OTP found" for exactly those
+        // orders — handover was impossible. Shared implementation: eligible only
+        // (delivery / legacy no-orderType), never overwrite an existing hash.
+        const { mintDeliveryOtp } = await import("./razorpay.service");
+         // F2: the gateway payment's own creation time decides the fee month.
+        const gatewayCreatedRaw = Number(paymentEntity?.created_at);
+        const gatewayCreatedAtMs =
+          Number.isFinite(gatewayCreatedRaw) && gatewayCreatedRaw > 0
+            ? Math.round(gatewayCreatedRaw * 1000)
+            : undefined;
+         // ONLY the provider-confirmed capture instant is authoritative: the
+         // signed event's top-level created_at (Razorpay docs
+         // /my/webhooks/payments.mdx, "Payment Captured").
+         const providerCapturedAt = providerCapturedAtMs(payload);
+         const basePayload = {
+          // No event type (including order.paid, which has no capture time)
+          // may downgrade a capture already confirmed by payment.captured.
+          ...(isProviderConfirmedCapture(orderData) || orderData?.settlementCaptureState === "confirmed_manual" ? {} : settlementCaptureStamp(providerCapturedAt)),
+          paymentStatus: "completed",
+          // CANONICAL nested payment map — the shape the refund.processed
+          // branch can QUERY (`payment.razorpayPaymentId`). The dotted literals
+          // below are top-level fields whose names merely contain dots; a
+          // `where("payment.razorpayPaymentId", …)` never sees them, which is
+          // why webhook-confirmed orders also parked their refunds unmatched.
+          payment: {
+            status: "completed",
+            ...(razorpayPaymentId ? { razorpayPaymentId } : {}),
+            ...(typeof capturedPaise === "number"
+              ? { capturedAmountPaise: capturedPaise }
+              : {}),
+          },
+          "payment.status": "completed",
+          // F8: the stream marker survives a suppressed confirm.
+          paymentChannel: "razorpay",
+          // RECOVERY SCAN STATE: a terminal confirmation means this order is
+          // done and must LEAVE the recovery sweep's `fulfillable` lane, so a
+          // healthy backlog can never fill the bounded page and starve a later
+          // crashed paid order. The nested record stays as the audit trail and
+          // the compensation lock.
+          captureFulfillmentState: "confirmed",
+          ...(typeof gatewayCreatedAtMs === "number"
+            ? { "payment.gatewayCreatedAtMs": gatewayCreatedAtMs }
+            : {}),
+          // order.paid carries no payment id — never write undefined.
+          ...(razorpayPaymentId ? { "payment.razorpayPaymentId": razorpayPaymentId } : {}),
+          // Live gateway truth in paise for the Route split over-transfer
+          // guard and the retry worker's transfer-cap check.
+          ...(typeof capturedPaise === "number"
+            ? {
+                "payment.capturedAmountPaise": capturedPaise,
+                // M8 r4: the receipt may claim a capture only with this stamp,
+                // written in the same confirm transaction as the amount.
+                receiptEvidence: receiptEvidenceStamp("capture", capturedPaise),
+              }
+            : {}),
+          // Canonical object form (see verifyPayment): both apps + triggers
+          // accept it; bare-string writes break Delivery tracking.
+          status: {
+            code: "CONFIRMED",
+            label: "Order confirmed",
+            kind: "upcoming",
+            terminal: false,
+          },
+          // B5: a successful confirmation RETIRES any earlier reconciliation
+          // marker (see razorpay.service.ts) so a resolved park can never leave
+          // a confirmed order still telling the payer not to pay again.
+          reconciliation: null,
+          updatedAt: FieldValue.serverTimestamp(),
+        };
+         let confirmWritten = false;         let suppressedReason = null;
+         let otpMinted = false;
+         const txOutcome = await (db as any).runTransaction(async (tx: any) => {
+          const snap = await tx.get(orderRef);
+          const fresh = (snap && snap.exists ? snap.data() : {}) || {};
+          const statusCode =
+            typeof fresh?.status === "string" ? fresh.status : fresh?.status?.code;
+          const normalized = String(statusCode || "").toUpperCase();
+          const recordedPaymentId =
+            fresh?.payment?.razorpayPaymentId ?? fresh?.["payment.razorpayPaymentId"] ?? null;
+          const foreignAttempt =
+            !!recordedPaymentId && !!razorpayPaymentId && recordedPaymentId !== razorpayPaymentId;
+          const laterState =
+            WH_CONFIRMED_LATER.has(normalized) ||
+            fresh?.status?.terminal === true ||
+            fresh?.terminal === true;
+
+          // COMPENSATION LOCK, enforced in the transaction that writes
+          // CONFIRMED (mirror of the verify path). Checked BEFORE the
+          // later-state guard because a compensated capture stamps payment
+          // truth (so the order reads "paid") while its status is still PLACED.
+          if (!captureGateAllowsConfirm(fresh, String(razorpayPaymentId || ""))) {
+            suppressedReason = "suppressed_capture_gate";
+            return {
+              written: false,
+              reason: suppressedReason,
+              recordedPaymentId,
+              fresh,
+              gateState: fresh?.captureFulfillment?.state ?? null,
+            };
+          }
+
+          // Preserve a later/terminal status and an already-captured foreign
+          // payment instead of regressing the order under a racing confirmation.
+          if (laterState || foreignAttempt) {
+            suppressedReason = foreignAttempt ? "suppressed_foreign_capture" : "suppressed_later_state";
+            return { written: false, reason: suppressedReason, recordedPaymentId, fresh };
+          }
+          // T3.2 — ATOMIC CAPTURED-PAYMENT CLAIM (gateway-order binding):
+          // one captured payment may confirm at most ONE internal order. The
+          // per-order foreign-recording guard above cannot see another
+          // order's doc; this shared ownership record can. A capture already
+          // owned by a DIFFERENT order is suppressed here — before the
+          // CONFIRMED write, the OTP mint, the split, the coins and the KOT.
+          if (razorpayPaymentId) {
+            const captureClaim = await claimCapturedPaymentInTx(tx, db, {
+              razorpayPaymentId,
+              orderId,
+              razorpayOrderId: captureGatewayOrderId,
+              amountPaise: typeof capturedPaise === "number" ? capturedPaise : null,
+              eventId,
+            });
+            if (captureClaim.kind === "reused_by_other_order") {
+              suppressedReason = "suppressed_reused_capture";
+              return {
+                written: false,
+                reason: suppressedReason,
+                recordedPaymentId,
+                recordedCaptureOrderId: captureClaim.recordedOrderId,
+                fresh,
+              };
+            }
+          }
+          // Same transaction as CONFIRMED: mint the delivery OTP hash when the
+          // order is eligible and has none. An existing hash is left untouched,
+          // so a redelivery (payment.captured vs order.paid) or a verify that
+          // already confirmed is idempotent rather than re-minting.
+          const mintedOtp = mintDeliveryOtp(fresh, orderRef.id);
+          // Keep BOTH storage shapes in lockstep. The app's finalizePaidOrder
+          // reads the nested payment object (status + payment id + captured
+          // amount); writing only the literal dotted keys leaves it seeing
+          // `payment.status: pending` and refuses to finalize a paid order.
+          const settledPayment = {
+            ...(fresh?.payment && typeof fresh.payment === "object" && !Array.isArray(fresh.payment)
+              ? fresh.payment
+              : {}),
+            status: "completed",
+            ...(razorpayPaymentId
+              ? { razorpayPaymentId, transactionId: razorpayPaymentId }
+              : {}),
+            ...(captureGatewayOrderId ? { razorpayOrderId: captureGatewayOrderId } : {}),
+            ...(typeof capturedPaise === "number"
+              ? { capturedAmountPaise: capturedPaise }
+              : {}),
+            ...(typeof gatewayCreatedAtMs === "number" ? { gatewayCreatedAtMs } : {}),
+            verifiedAt: FieldValue.serverTimestamp(),
+          };
+          tx.set(
+            orderRef,
+            {
+              ...basePayload,
+              payment: settledPayment,
+              // F5a: the retired per-order Route lane writes nothing here — a
+              // fresh order gets no settlement stamp and an existing lane is
+              // never rewritten by a confirmation.
+              ...webhookConfirmSettlementFields(fresh),
+              // C11: the POS sync is QUEUED here, never awaited in the request.
+              ...webhookConfirmPosSyncFields(fresh),
+              ...(mintedOtp ? {
+                deliveryOtpHash: mintedOtp.deliveryOtpHash,
+                deliveryOtpVersion: mintedOtp.deliveryOtpVersion,
+              } : {}),
+              // No event type (including order.paid) may downgrade a
+              // provider-confirmed capture seen in this transaction.
+              ...(isProviderConfirmedCapture(fresh)
+                ? {
+                    settlementEffectiveAtMs: fresh.settlementEffectiveAtMs,
+                    settlementCaptureState: "confirmed",
+                    settlementCaptureUnresolved: false,
+                  }
+                : fresh?.settlementCaptureState === "confirmed_manual"
+                ? {
+                    settlementEffectiveAtMs: fresh.settlementEffectiveAtMs,
+                    settlementCaptureState: "confirmed_manual",
+                    settlementCaptureUnresolved: false,
+                  }
+                : {}),
+            },
+            { merge: true }
+          );
+          return { written: true, reason: null, recordedPaymentId, fresh, otpMinted: !!mintedOtp };
+         });
+         // A signed payment.captured is terminal even when verify/recovery
+         // already confirmed the order (written:false). Resolve inside its own
+         // transaction with a fresh read so no later writer can downgrade it.
+         //
+         // TOTAL: the capture is already decided by the transaction above and the
+         // refund/settlement branch below has NOT run yet, so a repair outage (or
+         // a lost alert transport) must never reject this delivery. A 500 here
+         // asks the provider to retry money that is already settled AND skips the
+         // late-capture refund on the same delivery. The follow-up alert lane
+         // re-reads this case on its own schedule.
+         if (providerCapturedAt && razorpayPaymentId && txOutcome?.reason !== "suppressed_reused_capture") {
+           try {
+             const alert = await db.runTransaction(async tx =>
+               repairSettlementCaptureInTx(tx, await tx.get(orderRef), razorpayPaymentId, providerCapturedAt)
+             );
+             if (alert) await deliverCaptureRecoveryAlert(orderId, alert);
+           } catch (err: any) {
+             await captureErrorSnapshot({
+               source: "payments",
+               severity: "high",
+               message: `Settlement capture repair failed for order ${orderId} (payment ${razorpayPaymentId}) after the confirmation — delivery continues so the refund path can run`,
+               orderId,
+               razorpayPaymentId,
+               errorStack: err?.stack,
+             }).catch(() => undefined);
+           }
+         }
+         confirmWritten = !!txOutcome?.written;
+         suppressedReason = txOutcome?.reason ?? suppressedReason;
+         otpMinted = !!txOutcome?.otpMinted;
+         const freshOrder = txOutcome?.fresh || orderData;
+
+        // COUPON COMMIT — only for a capture whose sale ACTUALLY happened.
+        //
+        // The decision is made on the CONFIRM transaction's fresh snapshot, so it
+        // cannot disagree with the status that was just written or preserved:
+        //   • confirmed here            → the sale happened: commit;
+        //   • suppressed, but the fresh lifecycle is CONFIRMED-or-later and NOT
+        //     terminal → the sale happened earlier (a redelivery, including the
+        //     crash-after-CONFIRMED-before-commit case): commit, idempotently;
+        //   • anything else (a terminal order, the compensation lock, a foreign
+        //     or reused capture) → NO commit. A terminal order's slot is settled
+        //     by `settleCouponOnTerminalRefund` in the suppressed branch below,
+        //     which is what gives the coupon back instead of burning it.
+        // The commit is TOTAL (flag-never-fail-payment): a coupon contradiction
+        // records a `coupon_conflicts` row and can never turn this delivery into
+        // a 500 that blocks the refund behind it.
+        const couponIntentId =
+          typeof freshOrder?.couponIntentId === "string"
+            ? freshOrder.couponIntentId
+            : typeof orderData?.couponIntentId === "string"
+              ? orderData.couponIntentId
+              : "";
+        if (
+          couponIntentId &&
+          (confirmWritten ||
+            (suppressedReason === "suppressed_later_state" &&
+              isOrderLifecycleConfirmedOrLater(freshOrder) &&
+              !isTerminalOrderStatus(freshOrder)))
+        ) {
+          // TOTAL, like every other coupon call site on this path. `await
+          // import()` can itself reject (a cold module graph / bundling fault) and
+          // the wrapper is only total for the commit it performs — either way a
+          // coupon fault must not turn this delivery into a 500 that skips the
+          // refund below. It is recorded, never swallowed.
+          try {
+            const { commitCouponForFulfilledCapture } = await import("../coupons/couponAuthority");
+            await commitCouponForFulfilledCapture(orderId, captureGatewayOrderId);
+          } catch (err: any) {
+            await captureErrorSnapshot({
+              source: "payments",
+              severity: "high",
+              message: `Coupon commit failed for order ${orderId} (payment ${razorpayPaymentId || "unknown"}) after the confirmation — delivery continues; usage may be unsettled`,
+              orderId,
+              razorpayPaymentId: razorpayPaymentId || undefined,
+              errorStack: err?.stack,
+            }).catch(() => undefined);
+          }
+        }
+
+        // No branch push here: onOrderCreatedNotificationTrigger already sent
+        // the KOT alert when the order doc was created. The old code sent a
+        // SECOND push per paid order (this one with a mojibake title) —
+        // double chimes for every online payment. (branchId from notes is
+        // intentionally unused from here on.)
+
+        // BOTH approved designs hold here:
+        // - fr-checkout commits the coupon redemption ABOVE (after the confirm
+        //   transaction, on its fresh snapshot) with the resolved gateway order
+        //   id and conflict recording. No second, best-effort
+        //   `commitCouponRedemption(orderId)` is added here: that would re-open
+        //   the decline/replay hole fr-checkout closed.
+        // - fr-settlement retired per-order Razorpay Route entirely; payout is
+        //   the month-end statement. Provider capture time is stamped in
+        //   `basePayload` and refunds are handled below.
+        if (confirmWritten) {
+          // Confirm-time side effects are owned by the coupon commit above and
+          // the settlement writer inside the transaction; no Route call here.
+
+        // Grill-Coins capture for this channel already ran BEFORE the confirm
+        // (see the P1-H funding gate above), so nothing is left to debit here —
+        // the deterministic ledger id makes a verify-channel debit converge.
+
+        // NO POS CALL IN THIS REQUEST (C11 finding 1, Critical). The confirm
+        // transaction above queued the sync (`petpoojaStatus` /
+        // `petpoojaSyncStatus: "pending_retry"`, see webhookConfirmPosSyncFields)
+        // and the existing `retryPetpoojaOrders` worker performs the push with
+        // its own lease, backoff and dead-letter lane.
+        //
+        // The old code awaited `pushOrderToPetpooja` here. Its POST carries a
+        // 15 s abort, so any slow outlet held this response far past Razorpay's
+        // 5 s budget; the delivery counted as a failure, the retry hit
+        // `500 Event is being processed`, and 24 h of that DISABLES the webhook —
+        // which silently stops confirming every payer who closed the app.
+        //
+        // Duplicate KOTs are still impossible: `pushOrderToPetpooja` dedupes on
+        // `petpoojaOrderId` / `petpoojaAcceptedNoId` (the acceptance marker is
+        // written only by a real push), and the worker's pending_retry lease
+        // serialises overlapping ticks. `payment.captured` + `order.paid` for
+        // one payment therefore ring the kitchen once, in any arrival order.
+        // Customer confirmation is pushed by the order-created trigger, not here.
+        } else {
+          // P1-C layer 2 — a capture that lands on an order already CANCELLED
+          // (Razorpay cannot close an order, so the window is unavoidable).
+          // Parking it left the customer charged for food that will not be
+          // cooked. Every such capture is handed to the ONE shared late-capture
+          // path, which STAMPS the captured payment on the order first and then
+          // decides: full automatic refund where the capability rule allows it,
+          // otherwise a PENDING row in the staff Refunds console. The old gate
+          // (`eligible &&`) skipped the helper entirely for a staff/POS
+          // cancellation, so the capture was never stamped and no review row was
+          // queued — while the verify route already called it for ANY CANCELLED
+          // order.
           //
-          // TOTAL: the capture is already decided by the transaction above and the
-          // refund/settlement branch below has NOT run yet, so a repair outage (or
-          // a lost alert transport) must never reject this delivery. A 500 here
-          // asks the provider to retry money that is already settled AND skips the
-          // late-capture refund on the same delivery. The follow-up alert lane
-          // re-reads this case on its own schedule.
-          if (
-            providerCapturedAt &&
-            razorpayPaymentId &&
-            txOutcome?.reason !== "suppressed_reused_capture"
-          ) {
-            try {
-              const alert = await db.runTransaction(async (tx) =>
-                repairSettlementCaptureInTx(
-                  tx,
-                  await tx.get(orderRef),
-                  razorpayPaymentId,
-                  providerCapturedAt,
-                ),
-              );
-              if (alert) await deliverCaptureRecoveryAlert(orderId, alert);
-            } catch (err: any) {
-              await captureErrorSnapshot({
-                source: "payments",
-                severity: "high",
-                message: `Settlement capture repair failed for order ${orderId} (payment ${razorpayPaymentId}) after the confirmation — delivery continues so the refund path can run`,
-                orderId,
-                razorpayPaymentId,
-                errorStack: err?.stack,
-              }).catch(() => undefined);
-            }
+          // The eligibility test reads the TRANSACTION-FRESH snapshot via the
+          // SAME rule the verify route uses (`planLateCaptureRefund`). The
+          // pre-transaction `orderData` is stale by design here: the sweep can
+          // cancel between that read and this confirmation (that is exactly the
+          // race being handled), so deciding on it silently missed the
+          // cancellation and acked with neither confirmation nor refund.
+          const { planLateCaptureRefund, refundLateCaptureOnCancelledOrder } = await import(
+            "./lateCaptureRefund"
+          );
+          const lateCapturePlan = planLateCaptureRefund(freshOrder);
+          const isCancelledOrder = orderStatusCode(freshOrder) === "CANCELLED";
+          const lateCaptureCapture = isCancelledOrder && !!razorpayPaymentId;
+          let lateCaptureRefunded = false;
+          let lateCaptureRefundId: string | null = null;
+          if (lateCaptureCapture) {
+            const refundOutcome = await refundLateCaptureOnCancelledOrder({
+              orderId,
+              razorpayPaymentId: String(razorpayPaymentId),
+              razorpayOrderId: captureGatewayOrderId,
+              capturedAmountPaise: typeof capturedPaise === "number" ? capturedPaise : null,
+              source: "webhook_capture_after_cancellation",
+            });
+            lateCaptureRefunded = refundOutcome.refunded === true;
+            lateCaptureRefundId = refundOutcome.refunded ? refundOutcome.refundId : null;
           }
-          confirmWritten = !!txOutcome?.written;
-          suppressedReason = txOutcome?.reason ?? suppressedReason;
-          otpMinted = !!txOutcome?.otpMinted;
-          const freshOrder = txOutcome?.fresh || orderData;
-
-          // COUPON COMMIT — only for a capture whose sale ACTUALLY happened.
-          //
-          // The decision is made on the CONFIRM transaction's fresh snapshot, so it
-          // cannot disagree with the status that was just written or preserved:
-          //   • confirmed here            → the sale happened: commit;
-          //   • suppressed, but the fresh lifecycle is CONFIRMED-or-later and NOT
-          //     terminal → the sale happened earlier (a redelivery, including the
-          //     crash-after-CONFIRMED-before-commit case): commit, idempotently;
-          //   • anything else (a terminal order, the compensation lock, a foreign
-          //     or reused capture) → NO commit. A terminal order's slot is settled
-          //     by `settleCouponOnTerminalRefund` in the suppressed branch below,
-          //     which is what gives the coupon back instead of burning it.
-          // The commit is TOTAL (flag-never-fail-payment): a coupon contradiction
-          // records a `coupon_conflicts` row and can never turn this delivery into
-          // a 500 that blocks the refund behind it.
-          const couponIntentId =
-            typeof freshOrder?.couponIntentId === "string"
-              ? freshOrder.couponIntentId
-              : typeof orderData?.couponIntentId === "string"
-                ? orderData.couponIntentId
-                : "";
-          if (
-            couponIntentId &&
-            (confirmWritten ||
-              (suppressedReason === "suppressed_later_state" &&
-                isOrderLifecycleConfirmedOrLater(freshOrder) &&
-                !isTerminalOrderStatus(freshOrder)))
-          ) {
-            // TOTAL, like every other coupon call site on this path. `await
-            // import()` can itself reject (a cold module graph / bundling fault) and
-            // the wrapper is only total for the commit it performs — either way a
-            // coupon fault must not turn this delivery into a 500 that skips the
-            // refund below. It is recorded, never swallowed.
-            try {
-              const { commitCouponForFulfilledCapture } =
-                await import("../coupons/couponAuthority");
-              await commitCouponForFulfilledCapture(
-                orderId,
-                captureGatewayOrderId,
-              );
-            } catch (err: any) {
-              await captureErrorSnapshot({
-                source: "payments",
-                severity: "high",
-                message: `Coupon commit failed for order ${orderId} (payment ${razorpayPaymentId || "unknown"}) after the confirmation — delivery continues; usage may be unsettled`,
-                orderId,
-                razorpayPaymentId: razorpayPaymentId || undefined,
-                errorStack: err?.stack,
-              }).catch(() => undefined);
-            }
+          await db.collection("unmatched_payments").doc(`ump_${eventId}`).set(
+            {
+              eventId,
+              event,
+              razorpayPaymentId: String(razorpayPaymentId || paymentEntity?.id || "unknown"),
+              amount: typeof capturedPaise === "number" ? capturedPaise / 100 : null,
+              currency: paymentEntity?.currency || "INR",
+              claimedOrderId: orderId,
+              receivedAt: FieldValue.serverTimestamp(),
+              // Only a CONFIRMED refund may claim `auto_refunded`; an eligible
+              // capture whose refund failed is still a human's problem.
+              status: lateCaptureRefunded ? "auto_refunded" : "needs_review",
+              reason: lateCaptureRefunded
+                ? "capture_after_cancellation_refunded"
+                : !isCancelledOrder
+                  ? // Not a cancellation: name the guard that suppressed the
+                    // confirmation (foreign capture, later state, ...).
+                    suppressedReason || "suppressed_confirmation"
+                  : lateCapturePlan.eligible
+                    ? "capture_refund_failed"
+                    : // A cancellation this automation may not refund (staff/
+                      // POS, kitchen-accepted ticket, unproven acceptance): the
+                      // capture is stamped and queued for staff; the reason
+                      // names the real guard.
+                      `late_capture_${lateCapturePlan.reason}`,
+              ...(lateCaptureRefunded ? { autoRefundId: lateCaptureRefundId } : {}),
+              recordedPaymentId: txOutcome?.recordedPaymentId ?? null,
+            },
+            { merge: true }
+          );
+          // TERMINAL REFUND: the order will never be cooked (CANCELLED) or was
+          // already refunded. Settle the coupon slot here — the capture path's
+          // commit above is skipped for every suppressed confirmation, and
+          // `releaseCouponRedemption` refuses a gateway-bound slot, so without
+          // this the slot stays `reserved` (counting against the cap) until the
+          // expiry worker, which never frees a slot the gateway may capture.
+          const freshStatus = orderStatusCode(freshOrder);
+          if (freshStatus === "CANCELLED" || freshStatus === "REFUNDED") {
+            await settleCouponForTerminalCapture(
+              orderId,
+              freshOrder,
+              String(razorpayPaymentId || paymentEntity?.id || "unknown")
+            );
           }
-
-          // No branch push here: onOrderCreatedNotificationTrigger already sent
-          // the KOT alert when the order doc was created. The old code sent a
-          // SECOND push per paid order (this one with a mojibake title) —
-          // double chimes for every online payment. (branchId from notes is
-          // intentionally unused from here on.)
-
-          // BOTH approved designs hold here:
-          // - fr-checkout commits the coupon redemption ABOVE (after the confirm
-          //   transaction, on its fresh snapshot) with the resolved gateway order
-          //   id and conflict recording. No second, best-effort
-          //   `commitCouponRedemption(orderId)` is added here: that would re-open
-          //   the decline/replay hole fr-checkout closed.
-          // - fr-settlement retired per-order Razorpay Route entirely; payout is
-          //   the month-end statement. Provider capture time is stamped in
-          //   `basePayload` and refunds are handled below.
-          if (confirmWritten) {
-            // Confirm-time side effects are owned by the coupon commit above and
-            // the settlement writer inside the transaction; no Route call here.
-
-            // Grill-Coins capture for this channel already ran BEFORE the confirm
-            // (see the P1-H funding gate above), so nothing is left to debit here —
-            // the deterministic ledger id makes a verify-channel debit converge.
-
-            // NO POS CALL IN THIS REQUEST (C11 finding 1, Critical). The confirm
-            // transaction above queued the sync (`petpoojaStatus` /
-            // `petpoojaSyncStatus: "pending_retry"`, see webhookConfirmPosSyncFields)
-            // and the existing `retryPetpoojaOrders` worker performs the push with
-            // its own lease, backoff and dead-letter lane.
-            //
-            // The old code awaited `pushOrderToPetpooja` here. Its POST carries a
-            // 15 s abort, so any slow outlet held this response far past Razorpay's
-            // 5 s budget; the delivery counted as a failure, the retry hit
-            // `500 Event is being processed`, and 24 h of that DISABLES the webhook —
-            // which silently stops confirming every payer who closed the app.
-            //
-            // Duplicate KOTs are still impossible: `pushOrderToPetpooja` dedupes on
-            // `petpoojaOrderId` / `petpoojaAcceptedNoId` (the acceptance marker is
-            // written only by a real push), and the worker's pending_retry lease
-            // serialises overlapping ticks. `payment.captured` + `order.paid` for
-            // one payment therefore ring the kitchen once, in any arrival order.
-            // Customer confirmation is pushed by the order-created trigger, not here.
-          } else {
-            // P1-C layer 2 — a capture that lands on an order already CANCELLED
-            // (Razorpay cannot close an order, so the window is unavoidable).
-            // Parking it left the customer charged for food that will not be
-            // cooked. Every such capture is handed to the ONE shared late-capture
-            // path, which STAMPS the captured payment on the order first and then
-            // decides: full automatic refund where the capability rule allows it,
-            // otherwise a PENDING row in the staff Refunds console. The old gate
-            // (`eligible &&`) skipped the helper entirely for a staff/POS
-            // cancellation, so the capture was never stamped and no review row was
-            // queued — while the verify route already called it for ANY CANCELLED
-            // order.
-            //
-            // The eligibility test reads the TRANSACTION-FRESH snapshot via the
-            // SAME rule the verify route uses (`planLateCaptureRefund`). The
-            // pre-transaction `orderData` is stale by design here: the sweep can
-            // cancel between that read and this confirmation (that is exactly the
-            // race being handled), so deciding on it silently missed the
-            // cancellation and acked with neither confirmation nor refund.
-            const { planLateCaptureRefund, refundLateCaptureOnCancelledOrder } =
-              await import("./lateCaptureRefund");
-            const lateCapturePlan = planLateCaptureRefund(freshOrder);
-            const isCancelledOrder =
-              orderStatusCode(freshOrder) === "CANCELLED";
-            const lateCaptureCapture = isCancelledOrder && !!razorpayPaymentId;
-            let lateCaptureRefunded = false;
-            let lateCaptureRefundId: string | null = null;
-            if (lateCaptureCapture) {
-              const refundOutcome = await refundLateCaptureOnCancelledOrder({
-                orderId,
-                razorpayPaymentId: String(razorpayPaymentId),
-                razorpayOrderId: captureGatewayOrderId,
-                capturedAmountPaise:
-                  typeof capturedPaise === "number" ? capturedPaise : null,
-                source: "webhook_capture_after_cancellation",
-              });
-              lateCaptureRefunded = refundOutcome.refunded === true;
-              lateCaptureRefundId = refundOutcome.refunded
-                ? refundOutcome.refundId
-                : null;
-            }
-            await db
-              .collection("unmatched_payments")
-              .doc(`ump_${eventId}`)
-              .set(
-                {
-                  eventId,
-                  event,
-                  razorpayPaymentId: String(
-                    razorpayPaymentId || paymentEntity?.id || "unknown",
-                  ),
-                  amount:
-                    typeof capturedPaise === "number"
-                      ? capturedPaise / 100
-                      : null,
-                  currency: paymentEntity?.currency || "INR",
-                  claimedOrderId: orderId,
-                  receivedAt: FieldValue.serverTimestamp(),
-                  // Only a CONFIRMED refund may claim `auto_refunded`; an eligible
-                  // capture whose refund failed is still a human's problem.
-                  status: lateCaptureRefunded
-                    ? "auto_refunded"
-                    : "needs_review",
-                  reason: lateCaptureRefunded
-                    ? "capture_after_cancellation_refunded"
-                    : !isCancelledOrder
-                      ? // Not a cancellation: name the guard that suppressed the
-                        // confirmation (foreign capture, later state, ...).
-                        suppressedReason || "suppressed_confirmation"
-                      : lateCapturePlan.eligible
-                        ? "capture_refund_failed"
-                        : // A cancellation this automation may not refund (staff/
-                          // POS, kitchen-accepted ticket, unproven acceptance): the
-                          // capture is stamped and queued for staff; the reason
-                          // names the real guard.
-                          `late_capture_${lateCapturePlan.reason}`,
-                  ...(lateCaptureRefunded
-                    ? { autoRefundId: lateCaptureRefundId }
-                    : {}),
-                  recordedPaymentId: txOutcome?.recordedPaymentId ?? null,
-                },
-                { merge: true },
-              );
-            // TERMINAL REFUND: the order will never be cooked (CANCELLED) or was
-            // already refunded. Settle the coupon slot here — the capture path's
-            // commit above is skipped for every suppressed confirmation, and
-            // `releaseCouponRedemption` refuses a gateway-bound slot, so without
-            // this the slot stays `reserved` (counting against the cap) until the
-            // expiry worker, which never frees a slot the gateway may capture.
-            const freshStatus = orderStatusCode(freshOrder);
-            if (freshStatus === "CANCELLED" || freshStatus === "REFUNDED") {
-              await settleCouponForTerminalCapture(
-                orderId,
-                freshOrder,
-                String(razorpayPaymentId || paymentEntity?.id || "unknown"),
-              );
-            }
-          }
+        }
         } // end Loop-4 bound-CONFIRM else (ghost/mismatch parked above)
       }
     } else if (event === "payment.failed") {
       const paymentEntity = payload.payload?.payment?.entity;
       const orderId = paymentEntity?.notes?.orderId;
-      const failedPaymentId =
-        typeof paymentEntity?.id === "string" ? paymentEntity.id : null;
+      const failedPaymentId = typeof paymentEntity?.id === "string" ? paymentEntity.id : null;
       const parkFailed = async (reason: string) => {
         await captureErrorSnapshot({
           source: "payments",
@@ -1643,26 +1417,20 @@ export async function handleRazorpayWebhook(
           message: `Webhook payment.failed for order ${String(orderId)} — ${reason}, parked for review`,
           razorpayPaymentId: failedPaymentId || undefined,
         }).catch(() => undefined);
-        await db
-          .collection("unmatched_payments")
-          .doc(`ump_${eventId}`)
-          .set(
-            {
-              eventId,
-              event,
-              razorpayPaymentId: failedPaymentId || "unknown",
-              amount:
-                typeof paymentEntity?.amount === "number"
-                  ? paymentEntity.amount / 100
-                  : null,
-              currency: paymentEntity?.currency || "INR",
-              claimedOrderId: typeof orderId === "string" ? orderId : null,
-              receivedAt: FieldValue.serverTimestamp(),
-              status: "needs_review",
-              reason,
-            },
-            { merge: true },
-          );
+        await db.collection("unmatched_payments").doc(`ump_${eventId}`).set(
+          {
+            eventId,
+            event,
+            razorpayPaymentId: failedPaymentId || "unknown",
+            amount: typeof paymentEntity?.amount === "number" ? paymentEntity.amount / 100 : null,
+            currency: paymentEntity?.currency || "INR",
+            claimedOrderId: typeof orderId === "string" ? orderId : null,
+            receivedAt: FieldValue.serverTimestamp(),
+            status: "needs_review",
+            reason,
+          },
+          { merge: true }
+        );
       };
 
       if (orderId && !isSafeDocId(orderId)) {
@@ -1683,10 +1451,7 @@ export async function handleRazorpayWebhook(
             const fresh = await tx.get(orderRef);
             const orderData = (fresh.exists ? fresh.data() : undefined) as any;
             if (!fresh.exists || !orderData) {
-              return {
-                outcome: "unknown" as const,
-                orderData: undefined as any,
-              };
+              return { outcome: "unknown" as const, orderData: undefined as any };
             }
             const alreadyPaid =
               orderData.paymentStatus === "completed" ||
@@ -1700,13 +1465,11 @@ export async function handleRazorpayWebhook(
             // never fails an order that already carries captured payment B
             // (the pay-fail-retry-pay flow lands in exactly that ordering).
             const foreignAttempt =
-              !!recordedPaymentId &&
-              !!failedPaymentId &&
-              recordedPaymentId !== failedPaymentId;
+              !!recordedPaymentId && !!failedPaymentId && recordedPaymentId !== failedPaymentId;
             if (alreadyPaid || foreignAttempt) {
               console.warn(
                 `[Razorpay Webhook] ignored payment.failed for order ${orderId} — ` +
-                  `${alreadyPaid ? "order is already paid" : "failure belongs to a different payment attempt"}`,
+                  `${alreadyPaid ? "order is already paid" : "failure belongs to a different payment attempt"}`
               );
               return { outcome: "ignored" as const, orderData };
             }
@@ -1732,7 +1495,7 @@ export async function handleRazorpayWebhook(
                 },
                 updatedAt: FieldValue.serverTimestamp(),
               },
-              { merge: true },
+              { merge: true }
             );
             return { outcome: "failed" as const, orderData };
           });
@@ -1797,34 +1560,25 @@ export async function handleRazorpayWebhook(
           }
         }
       }
-    } else if (
-      event === "transfer.processed" ||
-      event === "transfer.failed" ||
-      event === "transfer.reversed"
-    ) {
+    } else if (event === "transfer.processed" || event === "transfer.failed" || event === "transfer.reversed") {
       const transferEntity = payload.payload?.transfer?.entity;
       const linkedAccount = transferEntity?.recipient;
       if (transferEntity?.id) {
         // Convergent doc id per transfer+event (NOT per Razorpay eventId):
         // the same transfer retried under a new eventId updates one doc
         // instead of forking divergent duplicates.
-        await db
-          .collection("route_transfer_events")
-          .doc(`rtevt_${transferEntity.id}_${event}`)
-          .set(
-            {
-              eventId,
-              event,
-              transferId: transferEntity.id,
-              recipient: linkedAccount || null,
-              amount: transferEntity.amount
-                ? transferEntity.amount / 100
-                : null,
-              status: transferEntity.status || event,
-              createdAt: FieldValue.serverTimestamp(),
-            },
-            { merge: true },
-          );
+        await db.collection("route_transfer_events").doc(`rtevt_${transferEntity.id}_${event}`).set(
+          {
+            eventId,
+            event,
+            transferId: transferEntity.id,
+            recipient: linkedAccount || null,
+            amount: transferEntity.amount ? transferEntity.amount / 100 : null,
+            status: transferEntity.status || event,
+            createdAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
         if (event === "transfer.failed") {
           await captureErrorSnapshot({
             source: "payments",
@@ -1851,43 +1605,33 @@ export async function handleRazorpayWebhook(
       // generation) so the operator's retry re-POSTs on a NEW idempotency key —
       // reusing the failed key would replay the gateway's recorded failure.
       const failedEntity = payload.payload?.refund?.entity;
-      const failedRefundId =
-        typeof failedEntity?.id === "string" ? failedEntity.id : "";
+      const failedRefundId = typeof failedEntity?.id === "string" ? failedEntity.id : "";
       const orderIdFromNote = failedEntity?.notes?.orderId;
       const paymentIdFromNote =
-        typeof failedEntity?.payment_id === "string"
-          ? failedEntity.payment_id
-          : null;
+        typeof failedEntity?.payment_id === "string" ? failedEntity.payment_id : null;
       const safeNoteOrderId =
         typeof orderIdFromNote === "string" && isSafeDocId(orderIdFromNote)
           ? orderIdFromNote
           : null;
       const gatewayReason =
-        (typeof failedEntity?.error_description === "string" &&
-          failedEntity.error_description) ||
-        (typeof failedEntity?.error_reason === "string" &&
-          failedEntity.error_reason) ||
-        (typeof failedEntity?.status === "string"
-          ? `gateway status ${failedEntity.status}`
-          : null);
+        (typeof failedEntity?.error_description === "string" && failedEntity.error_description) ||
+        (typeof failedEntity?.error_reason === "string" && failedEntity.error_reason) ||
+        (typeof failedEntity?.status === "string" ? `gateway status ${failedEntity.status}` : null);
 
       if (!failedRefundId) {
         // Nothing to address: park it rather than ack a money event silently.
-        await db
-          .collection("unmatched_payments")
-          .doc(`ump_refund_failed_${eventId}`)
-          .set(
-            {
-              eventId,
-              event,
-              refundId: null,
-              razorpayPaymentId: paymentIdFromNote,
-              receivedAt: FieldValue.serverTimestamp(),
-              status: "needs_review",
-              reason: "refund_failed_missing_id",
-            },
-            { merge: true },
-          );
+        await db.collection("unmatched_payments").doc(`ump_refund_failed_${eventId}`).set(
+          {
+            eventId,
+            event,
+            refundId: null,
+            razorpayPaymentId: paymentIdFromNote,
+            receivedAt: FieldValue.serverTimestamp(),
+            status: "needs_review",
+            reason: "refund_failed_missing_id",
+          },
+          { merge: true }
+        );
         res.status(200).json({ status: "refund_failed_parked" });
         return;
       }
@@ -1900,10 +1644,7 @@ export async function handleRazorpayWebhook(
         gatewayReason,
       });
 
-      if (
-        release.outcome === "order_not_found" ||
-        release.outcome === "unknown_order"
-      ) {
+      if (release.outcome === "order_not_found" || release.outcome === "unknown_order") {
         // No order to release: park it visibly (the old code silently 200'd
         // with no park doc and no snapshot, so a real failed refund on an
         // unknown/duplicated payment disappeared).
@@ -1919,26 +1660,23 @@ export async function handleRazorpayWebhook(
           orderId: safeNoteOrderId || undefined,
           razorpayPaymentId: paymentIdFromNote || undefined,
         }).catch(() => undefined);
-        await db
-          .collection("unmatched_payments")
-          .doc(`ump_refund_failed_${eventId}`)
-          .set(
-            {
-              eventId,
-              event,
-              refundId: failedRefundId,
-              razorpayPaymentId: paymentIdFromNote,
-              claimedOrderId: safeNoteOrderId,
-              receivedAt: FieldValue.serverTimestamp(),
-              status: "needs_review",
-              reason:
-                release.outcome === "unknown_order"
-                  ? "refund_failed_ambiguous_match"
-                  : "refund_failed_no_match",
-              gatewayReason: gatewayReason || null,
-            },
-            { merge: true },
-          );
+        await db.collection("unmatched_payments").doc(`ump_refund_failed_${eventId}`).set(
+          {
+            eventId,
+            event,
+            refundId: failedRefundId,
+            razorpayPaymentId: paymentIdFromNote,
+            claimedOrderId: safeNoteOrderId,
+            receivedAt: FieldValue.serverTimestamp(),
+            status: "needs_review",
+            reason:
+              release.outcome === "unknown_order"
+                ? "refund_failed_ambiguous_match"
+                : "refund_failed_no_match",
+            gatewayReason: gatewayReason || null,
+          },
+          { merge: true }
+        );
         res.status(200).json({ status: "refund_failed_parked" });
         return;
       }
@@ -1946,11 +1684,7 @@ export async function handleRazorpayWebhook(
       // Alert + customer message run OUTSIDE the money transaction (the state is
       // already committed; a transport hiccup must not 500 a settled decision).
       const releasedOrder = release.orderId
-        ? await db
-            .collection("orders")
-            .doc(release.orderId)
-            .get()
-            .catch(() => null)
+        ? await db.collection("orders").doc(release.orderId).get().catch(() => null)
         : null;
       await announceFailedRefund(
         release,
@@ -1961,12 +1695,10 @@ export async function handleRazorpayWebhook(
           eventId,
           gatewayReason,
         },
-        releasedOrder && releasedOrder.exists ? releasedOrder.data() : null,
+        releasedOrder && releasedOrder.exists ? releasedOrder.data() : null
       );
 
-      res
-        .status(200)
-        .json({ status: "refund_failed_released", outcome: release.outcome });
+      res.status(200).json({ status: "refund_failed_released", outcome: release.outcome });
       return;
     } else if (event === "refund.processed") {
       const refundEntity = payload.payload?.refund?.entity;
@@ -1992,45 +1724,39 @@ export async function handleRazorpayWebhook(
           severity: "high",
           message: `Processed refund ${refundId} carries no payment_id — cannot bind it to an order; manual review required`,
         });
-        await db
-          .collection("unmatched_payments")
-          .doc(`ump_refund_${eventId}`)
-          .set(
-            {
-              eventId,
-              event,
-              refundId: refundId || null,
-              amount,
-              currency: refundEntity?.currency || "INR",
-              receivedAt: FieldValue.serverTimestamp(),
-              status: "needs_review",
-              reason: "refund_missing_payment_id",
-            },
-            { merge: true },
-          );
+        await db.collection("unmatched_payments").doc(`ump_refund_${eventId}`).set(
+          {
+            eventId,
+            event,
+            refundId: refundId || null,
+            amount,
+            currency: refundEntity?.currency || "INR",
+            receivedAt: FieldValue.serverTimestamp(),
+            status: "needs_review",
+            reason: "refund_missing_payment_id",
+          },
+          { merge: true }
+        );
       } else if (matchedOrders.length > 1) {
         await captureErrorSnapshot({
           source: "payments",
           severity: "high",
           message: `Ambiguous processed refund ${refundId} (payment ${paymentId}, amount ${amount}) — ${matchedOrders.length} orders share this payment id; manual review required`,
         });
-        await db
-          .collection("unmatched_payments")
-          .doc(`ump_refund_${eventId}`)
-          .set(
-            {
-              eventId,
-              event,
-              razorpayPaymentId: paymentId,
-              refundId,
-              amount,
-              currency: refundEntity?.currency || "INR",
-              receivedAt: FieldValue.serverTimestamp(),
-              status: "needs_review",
-              reason: "refund_ambiguous_match",
-            },
-            { merge: true },
-          );
+        await db.collection("unmatched_payments").doc(`ump_refund_${eventId}`).set(
+          {
+            eventId,
+            event,
+            razorpayPaymentId: paymentId,
+            refundId,
+            amount,
+            currency: refundEntity?.currency || "INR",
+            receivedAt: FieldValue.serverTimestamp(),
+            status: "needs_review",
+            reason: "refund_ambiguous_match",
+          },
+          { merge: true }
+        );
       } else if (matchedOrders.length === 1) {
         const orderDoc = matchedOrders[0];
         // Per-refund ledger + monotonic total, computed inside one
@@ -2055,14 +1781,8 @@ export async function handleRazorpayWebhook(
           const data = (snap.exists ? snap.data() : {}) as any;
           const existingTotal = Number(data.refundedTotalPaise) || 0;
           let processedMap: Record<string, number> =
-            data?.settlementProcessedRefunds &&
-            typeof data.settlementProcessedRefunds === "object"
-              ? {
-                  ...(data.settlementProcessedRefunds as Record<
-                    string,
-                    number
-                  >),
-                }
+            data?.settlementProcessedRefunds && typeof data.settlementProcessedRefunds === "object"
+              ? { ...(data.settlementProcessedRefunds as Record<string, number>) }
               : {};
           const ledger: Record<string, number> =
             data.refundLedger &&
@@ -2071,33 +1791,21 @@ export async function handleRazorpayWebhook(
               ? { ...(data.refundLedger as Record<string, number>) }
               : {};
           const isNewRefund =
-            typeof refundId === "string" &&
-            !!refundId &&
-            amountPaise > 0 &&
-            !(refundId in ledger);
+            typeof refundId === "string" && !!refundId && amountPaise > 0 && !(refundId in ledger);
           if (isNewRefund) {
             ledger[refundId] = amountPaise;
           }
           // Promote the processed amount EVEN on a replay (isNewRefund false).
-          const gatewayRefundStatus = String(
-            refundEntity?.status || "",
-          ).toLowerCase();
+          const gatewayRefundStatus = String(refundEntity?.status || "").toLowerCase();
           if (gatewayRefundStatus === "failed") {
             processedMap = withoutProcessedRefund(processedMap, refundId);
           } else {
-            processedMap = processedRefundMap(
-              processedMap,
-              refundId,
-              amountPaise,
-            );
+            processedMap = processedRefundMap(processedMap, refundId, amountPaise);
           }
           const scalarRefundId =
-            typeof data.refundId === "string" && data.refundId.trim()
-              ? data.refundId.trim()
-              : null;
+            typeof data.refundId === "string" && data.refundId.trim() ? data.refundId.trim() : null;
           const scalarRefundPaise =
-            typeof data.refundAmount === "number" &&
-            Number.isFinite(data.refundAmount)
+            typeof data.refundAmount === "number" && Number.isFinite(data.refundAmount)
               ? Math.round(data.refundAmount * 100)
               : 0;
           if (
@@ -2110,7 +1818,7 @@ export async function handleRazorpayWebhook(
           }
           const ledgerTotal = Object.values(ledger).reduce(
             (sum, v) => sum + (Number(v) || 0),
-            0,
+            0
           );
           // Monotonic: never move the recorded total downwards (a smaller
           // replayed amount must never mask a larger recorded refund).
@@ -2130,28 +1838,23 @@ export async function handleRazorpayWebhook(
             Number(data?.payment?.capturedAmountPaise) ||
             Number(data?.["payment.capturedAmountPaise"]) ||
             0;
-          const hasCapture =
-            Number.isFinite(capturedPaise) && capturedPaise > 0;
+          const hasCapture = Number.isFinite(capturedPaise) && capturedPaise > 0;
           const captureRecorded =
             hasCapture ||
             String(data?.paymentStatus || "").toLowerCase() === "completed" ||
-            String(data?.["payment.status"] || "").toLowerCase() ===
-              "completed";
+            String(data?.["payment.status"] || "").toLowerCase() === "completed";
           const overCapturedPaise =
-            hasCapture && nextTotal > capturedPaise
-              ? nextTotal - capturedPaise
-              : 0;
+            hasCapture && nextTotal > capturedPaise ? nextTotal - capturedPaise : 0;
           const refundWithoutCapture = !captureRecorded;
           // A human decision on the obligation (operator reject, superseded
           // withdrawal by the cancel-review queue) is never relabelled by a
           // settlement. Computed from this transaction's fresh read, before any
           // write, so a decision that landed first always wins.
           const priorObligationStatus = String(
-            (data?.refundObligation || {}).status || "",
+            (data?.refundObligation || {}).status || ""
           ).toUpperCase();
           const obligationDecided =
-            priorObligationStatus === "REJECTED" ||
-            priorObligationStatus === "WITHDRAWN";
+            priorObligationStatus === "REJECTED" || priorObligationStatus === "WITHDRAWN";
 
           // CORRELATION (contract 4): `data.refundKeyedReceipts[refundId]` is
           // the ONLY trusted binding from a gateway refund id to the refund
@@ -2174,17 +1877,9 @@ export async function handleRazorpayWebhook(
             correlatedRequestId && isSafeDocId(correlatedRequestId)
               ? db
                   .collection("payment_refund_requests")
-                  .doc(
-                    refundRequestDocIdFor(
-                      orderDoc.id,
-                      paymentId,
-                      correlatedRequestId,
-                    ),
-                  )
+                  .doc(refundRequestDocIdFor(orderDoc.id, paymentId, correlatedRequestId))
               : null;
-          const correlatedReqSnap = correlatedReqRef
-            ? await (tx as any).get(correlatedReqRef)
-            : null;
+          const correlatedReqSnap = correlatedReqRef ? await (tx as any).get(correlatedReqRef) : null;
           const correlatedReqData =
             correlatedReqSnap && correlatedReqSnap.exists
               ? (correlatedReqSnap.data() as any)
@@ -2205,14 +1900,10 @@ export async function handleRazorpayWebhook(
 
           const rowDocId = correlatedRequestId.replace(/^refundreq_/, "");
           const correlatedRowRef =
-            rowDocId &&
-            rowDocId !== correlatedRequestId &&
-            isSafeDocId(rowDocId)
+            rowDocId && rowDocId !== correlatedRequestId && isSafeDocId(rowDocId)
               ? db.collection("refunds").doc(rowDocId)
               : null;
-          const correlatedRowSnap = correlatedRowRef
-            ? await (tx as any).get(correlatedRowRef)
-            : null;
+          const correlatedRowSnap = correlatedRowRef ? await (tx as any).get(correlatedRowRef) : null;
           const correlatedRowData =
             correlatedRowSnap && correlatedRowSnap.exists
               ? (correlatedRowSnap.data() as any)
@@ -2226,9 +1917,7 @@ export async function handleRazorpayWebhook(
             (correlatedRowData.gatewayRefundId === undefined ||
               correlatedRowData.gatewayRefundId === null ||
               correlatedRowData.gatewayRefundId === refundId);
-          const priorRowStatus = String(
-            correlatedRowData?.status || "",
-          ).toUpperCase();
+          const priorRowStatus = String(correlatedRowData?.status || "").toUpperCase();
           const rowHumanDecided =
             priorRowStatus === "REJECTED" || priorRowStatus === "WITHDRAWN";
           // Contract 4 promotes the operator row for this request once its
@@ -2249,8 +1938,7 @@ export async function handleRazorpayWebhook(
           // marker pointing at THIS refund (or at an id the ledger never
           // reserved — stale junk from an older writer) is cleared as before.
           const currentPendingId =
-            typeof data?.refundPendingGatewayId === "string" &&
-            data.refundPendingGatewayId.trim()
+            typeof data?.refundPendingGatewayId === "string" && data.refundPendingGatewayId.trim()
               ? data.refundPendingGatewayId.trim()
               : "";
           const otherPendingReservedPaise =
@@ -2266,13 +1954,7 @@ export async function handleRazorpayWebhook(
               ? data.refundObligation
               : {};
 
-          await queueRefundCorrectionInTx(
-            tx,
-            orderDoc.id,
-            data,
-            refundId,
-            processedMap,
-          );
+          await queueRefundCorrectionInTx(tx, orderDoc.id, data, refundId, processedMap);
           tx.set(
             orderDoc.ref,
             {
@@ -2285,12 +1967,11 @@ export async function handleRazorpayWebhook(
               // `partially_refunded` (the honest understatement) and sets the
               // existing review flag + a dedicated marker. Never infer FULL
               // when the capture amount is unknown.
-              refundStatus:
-                hasCapture && nextTotal < capturedPaise
-                  ? "partially_refunded"
-                  : hasCapture
-                    ? "refunded"
-                    : "partially_refunded",
+              refundStatus: hasCapture && nextTotal < capturedPaise
+                ? "partially_refunded"
+                : hasCapture
+                  ? "refunded"
+                  : "partially_refunded",
               refundId,
               refundAmount: nextTotal / 100,
               refundedTotalPaise: nextTotal,
@@ -2323,17 +2004,14 @@ export async function handleRazorpayWebhook(
               // identically under real Firestore's recursive merge and under a
               // shallow-spread harness.
               payment: {
-                ...(data?.payment &&
-                typeof data.payment === "object" &&
-                !Array.isArray(data.payment)
+                ...(data?.payment && typeof data.payment === "object" && !Array.isArray(data.payment)
                   ? data.payment
                   : {}),
-                refundStatus:
-                  hasCapture && nextTotal < capturedPaise
-                    ? "partially_refunded"
-                    : hasCapture
-                      ? "refunded"
-                      : "partially_refunded",
+                refundStatus: hasCapture && nextTotal < capturedPaise
+                  ? "partially_refunded"
+                  : hasCapture
+                    ? "refunded"
+                    : "partially_refunded",
               },
               // A DIFFERENT, still-reserved pending refund keeps the order in
               // flight: the settle words above describe THIS refund, and must
@@ -2343,9 +2021,7 @@ export async function handleRazorpayWebhook(
                 ? {
                     refundStatus: "refund_pending",
                     payment: {
-                      ...(data?.payment &&
-                      typeof data.payment === "object" &&
-                      !Array.isArray(data.payment)
+                      ...(data?.payment && typeof data.payment === "object" && !Array.isArray(data.payment)
                         ? data.payment
                         : {}),
                       refundStatus: "pending",
@@ -2380,7 +2056,7 @@ export async function handleRazorpayWebhook(
               ...(!hasCapture ? { refundCaptureAmountUnknown: true } : {}),
               updatedAt: FieldValue.serverTimestamp(),
             },
-            { merge: true },
+            { merge: true }
           );
           // F7: the monthly-fee release commits with the refund record.
           applyRefundToMonthlyFee(tx, orderDoc.ref, data, nextTotal);
@@ -2390,20 +2066,14 @@ export async function handleRazorpayWebhook(
           // disagree. Only a record this order provably owns is touched:
           // foreign/absent/mismatched records are left exactly as they were.
           if (correlatedReqRef && correlatedReqData && correlatedReqTrusted) {
-            const reqStatus = String(
-              correlatedReqData.status || "",
-            ).toLowerCase();
+            const reqStatus = String(correlatedReqData.status || "").toLowerCase();
             // A record parked for reconciliation is a different, unresolved
             // attempt: settling this refund must not claim it as complete.
             // A record already COMPLETED for this same refund id keeps its own
             // completedAt — a replay is not a second completion.
             const reqAlreadyCompletedThisRefund =
-              reqStatus === "completed" &&
-              correlatedReqData.refundId === refundId;
-            if (
-              reqStatus !== "reconciliation_required" &&
-              !reqAlreadyCompletedThisRefund
-            ) {
+              reqStatus === "completed" && correlatedReqData.refundId === refundId;
+            if (reqStatus !== "reconciliation_required" && !reqAlreadyCompletedThisRefund) {
               tx.set(
                 correlatedReqRef,
                 {
@@ -2413,7 +2083,7 @@ export async function handleRazorpayWebhook(
                   completedAt: Date.now(),
                   updatedAt: FieldValue.serverTimestamp(),
                 },
-                { merge: true },
+                { merge: true }
               );
             }
           }
@@ -2435,7 +2105,7 @@ export async function handleRazorpayWebhook(
                   },
                   updatedAt: FieldValue.serverTimestamp(),
                 },
-                { merge: true },
+                { merge: true }
               );
             } else if (rowAwaitingSettlement) {
               // Contract 4 promotes an IN_FLIGHT row. Anything else (already
@@ -2456,7 +2126,7 @@ export async function handleRazorpayWebhook(
                   completedAt: FieldValue.serverTimestamp(),
                   updatedAt: FieldValue.serverTimestamp(),
                 },
-                { merge: true },
+                { merge: true }
               );
             }
           }
@@ -2482,35 +2152,35 @@ export async function handleRazorpayWebhook(
         // Customer notice only for a refund we had not recorded yet — a
         // duplicate delivery must not re-announce the same money.
         if (refundOutcome.isNewRefund) {
-          try {
-            const orderData = orderDoc.data() as any;
-            const recipientUid = orderData?.customerId || orderData?.userId;
-            // Classified `orderUpdates`, targetId = order id, body carries the
-            // amount but never the order id or any name.
-            if (recipientUid) {
-              const notice = await dispatchCustomerAccountNotification({
-                purpose: "orderUpdates",
-                recipientUid,
-                targetId: orderDoc.id,
-                type: "refund_processed",
-                title: "Refund processed",
-                body: `₹${amount} refund for your order is on its way (5–7 business days).`,
-              });
-              if (notice?.outcome === "failed") {
-                // The refund record is authoritative; the customer's notice is
-                // not. Make the miss visible instead of leaving it in a console.
-                await captureErrorSnapshot({
-                  source: "payments",
-                  severity: "medium",
-                  message: `refund_processed notice for order ${orderDoc.id} reached zero devices — the refund is recorded but the customer was never told`,
-                  orderId: orderDoc.id,
-                  customerId: recipientUid,
-                }).catch(() => undefined);
-              }
+        try {
+          const orderData = orderDoc.data() as any;
+          const recipientUid = orderData?.customerId || orderData?.userId;
+          // Classified `orderUpdates`, targetId = order id, body carries the
+          // amount but never the order id or any name.
+          if (recipientUid) {
+            const notice = await dispatchCustomerAccountNotification({
+              purpose: "orderUpdates",
+              recipientUid,
+              targetId: orderDoc.id,
+              type: "refund_processed",
+              title: "Refund processed",
+              body: `₹${amount} refund for your order is on its way (5–7 business days).`,
+            });
+            if (notice?.outcome === "failed") {
+              // The refund record is authoritative; the customer's notice is
+              // not. Make the miss visible instead of leaving it in a console.
+              await captureErrorSnapshot({
+                source: "payments",
+                severity: "medium",
+                message: `refund_processed notice for order ${orderDoc.id} reached zero devices — the refund is recorded but the customer was never told`,
+                orderId: orderDoc.id,
+                customerId: recipientUid,
+              }).catch(() => undefined);
             }
-          } catch {
-            // Non-blocking: a push failure never affects the refund record.
           }
+        } catch {
+          // Non-blocking: a push failure never affects the refund record.
+        }
         }
       } else {
         await captureErrorSnapshot({
@@ -2518,23 +2188,20 @@ export async function handleRazorpayWebhook(
           severity: "high",
           message: `Unmatched processed refund ${refundId} (payment ${paymentId}, amount ${amount}) — no order carries this payment id; manual review required`,
         });
-        await db
-          .collection("unmatched_payments")
-          .doc(`ump_refund_${eventId}`)
-          .set(
-            {
-              eventId,
-              event,
-              razorpayPaymentId: paymentId,
-              refundId,
-              amount,
-              currency: refundEntity?.currency || "INR",
-              receivedAt: FieldValue.serverTimestamp(),
-              status: "needs_review",
-              reason: "refund_no_match",
-            },
-            { merge: true },
-          );
+        await db.collection("unmatched_payments").doc(`ump_refund_${eventId}`).set(
+          {
+            eventId,
+            event,
+            razorpayPaymentId: paymentId,
+            refundId,
+            amount,
+            currency: refundEntity?.currency || "INR",
+            receivedAt: FieldValue.serverTimestamp(),
+            status: "needs_review",
+            reason: "refund_no_match",
+          },
+          { merge: true }
+        );
       }
     }
 
@@ -2561,7 +2228,7 @@ export async function handleRazorpayWebhook(
         completedAt: FieldValue.serverTimestamp(),
         createdAt: FieldValue.serverTimestamp(),
       },
-      { merge: true },
+      { merge: true }
     );
 
     res.status(200).json({ status: "ok" });

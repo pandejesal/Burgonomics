@@ -1,8 +1,4 @@
-import {
-  assertLiveDispatchContext,
-  config,
-  isDeclaredProduction,
-} from "../../../config/env";
+import { assertLiveDispatchContext, config, isDeclaredProduction } from "../../../config/env";
 import type {
   DispatchBookContext,
   DispatchFailureKind,
@@ -128,11 +124,7 @@ function collectBorzoCodes(codes: unknown, parameterCodes: unknown): string[] {
     }
   };
   push(codes);
-  if (
-    parameterCodes &&
-    typeof parameterCodes === "object" &&
-    !Array.isArray(parameterCodes)
-  ) {
+  if (parameterCodes && typeof parameterCodes === "object" && !Array.isArray(parameterCodes)) {
     for (const value of Object.values(parameterCodes)) push(value);
   }
   return out;
@@ -158,11 +150,7 @@ interface WarningIssue {
 }
 
 /** Flattens parameter_warnings into `path -> code` leaves (arrays indexed). */
-function flattenWarningIssues(
-  value: any,
-  path: string,
-  out: WarningIssue[],
-): void {
+function flattenWarningIssues(value: any, path: string, out: WarningIssue[]): void {
   if (value === null || value === undefined) return;
   if (typeof value === "string") {
     if (value.trim()) out.push({ path, code: value.trim() });
@@ -202,14 +190,15 @@ function flattenWarningIssues(
  * withholds — book-time validation remains strict and unchanged.
  */
 export function borzoQuoteWithheldCodes(data: any): string[] {
-  const warnings: string[] = Array.isArray(data?.warnings)
-    ? data.warnings
-        .filter((w: unknown): w is string => typeof w === "string")
-        .map((w: string) => w.trim())
-        .filter((w: string) => w !== "")
-    : typeof data?.warnings === "string" && data.warnings.trim()
-      ? [data.warnings.trim()]
-      : [];
+  const warnings: string[] =
+    Array.isArray(data?.warnings)
+      ? data.warnings
+          .filter((w: unknown): w is string => typeof w === "string")
+          .map((w: string) => w.trim())
+          .filter((w: string) => w !== "")
+      : typeof data?.warnings === "string" && data.warnings.trim()
+        ? [data.warnings.trim()]
+        : [];
 
   const issues: WarningIssue[] = [];
   flattenWarningIssues(data?.parameter_warnings, "", issues);
@@ -221,7 +210,7 @@ export function borzoQuoteWithheldCodes(data: any): string[] {
     issues.every(
       (issue) =>
         /^points\[\d+\]\.contact_person\.phone$/.test(issue.path) &&
-        issue.code === "required",
+        issue.code === "required"
     ) &&
     warnings.length === 1 &&
     warnings[0] === "invalid_parameters";
@@ -241,13 +230,8 @@ export function borzoQuoteWithheldCodes(data: any): string[] {
 /** Human-readable text carried by the parsed body (never the raw JSON blob). */
 function borzoBodyMessage(data: any): string | undefined {
   const raw =
-    data?.error_description ??
-    data?.status_description ??
-    data?.message ??
-    data?.error;
-  return typeof raw === "string" && raw.trim()
-    ? raw.trim().slice(0, 200)
-    : undefined;
+    data?.error_description ?? data?.status_description ?? data?.message ?? data?.error;
+  return typeof raw === "string" && raw.trim() ? raw.trim().slice(0, 200) : undefined;
 }
 
 /** Raw response text — the last resort, so a body is never silently dropped. */
@@ -278,32 +262,20 @@ export function classifyBorzoError(
   provider: ProviderId,
   httpStatus: number,
   data: any,
-  context: BorzoErrorContext = {},
+  context: BorzoErrorContext = {}
 ): ProviderDispatchError {
   const bodyMessage = borzoBodyMessage(data);
   // Provider/account-side HTTP faults are unchanged (DR3): retry the next
   // provider, keep this one eligible.
-  if (
-    httpStatus === 401 ||
-    httpStatus === 403 ||
-    httpStatus === 429 ||
-    httpStatus >= 500
-  ) {
-    return classifyHttpStatus(
-      provider,
-      httpStatus,
-      bodyMessage ?? borzoRawText(context.rawBody),
-    );
+  if (httpStatus === 401 || httpStatus === 403 || httpStatus === 429 || httpStatus >= 500) {
+    return classifyHttpStatus(provider, httpStatus, bodyMessage ?? borzoRawText(context.rawBody));
   }
   const codes = context.codes ?? borzoErrorCodes(data);
   // The raw body is echoed only when the code list cannot explain the failure;
   // with codes present the message stays `borzo HTTP 400 <code> (kind)`.
   const detail =
-    bodyMessage ??
-    (codes.length === 0 ? borzoRawText(context.rawBody) : undefined);
-  const kind: DispatchFailureKind = codes.some((code) =>
-    BORZO_NOT_SERVICED_CODES.has(code),
-  )
+    bodyMessage ?? (codes.length === 0 ? borzoRawText(context.rawBody) : undefined);
+  const kind: DispatchFailureKind = codes.some((code) => BORZO_NOT_SERVICED_CODES.has(code))
     ? "not_serviced"
     : // No usable code is NOT an address verdict: a body we cannot read is a
       // provider-side fault, so it stays retryable. `not_serviced` must never
@@ -313,16 +285,14 @@ export function classifyBorzoError(
   return new ProviderDispatchError(
     provider,
     kind,
-    `${provider} HTTP ${httpStatus}${codeLabel} (${kind})${detail ? `: ${detail}` : ""}`,
+    `${provider} HTTP ${httpStatus}${codeLabel} (${kind})${detail ? `: ${detail}` : ""}`
   );
 }
 
 /** Borzo failure gate: HTTP error status OR a 200 body with `is_successful:false`. */
 function assertBorzoResponse(res: ProviderHttpResponse): void {
   if (res.ok && res.data?.is_successful !== false) return;
-  throw classifyBorzoError("borzo", res.status, res.data, {
-    rawBody: res.text,
-  });
+  throw classifyBorzoError("borzo", res.status, res.data, { rawBody: res.text });
 }
 
 /**
@@ -333,18 +303,14 @@ function assertBorzoResponse(res: ProviderHttpResponse): void {
  * `client_order_id`. Delegates to the shared helper so every provider parks in
  * exactly the same shape (audit F08).
  */
-function borzoBookAmbiguous(
-  message: string,
-  cause?: unknown,
-  providerOrderId?: string,
-): Error {
+function borzoBookAmbiguous(message: string, cause?: unknown, providerOrderId?: string): Error {
   return bookAmbiguous("borzo", message, cause, providerOrderId);
 }
 
 function buildPoints(
   ctx: DispatchQuoteContext,
   forBooking: boolean,
-  cashDue: number | null,
+  cashDue: number | null
 ): any[] {
   const pickup = pickupContact(ctx.order);
   const drop = dropContact(ctx);
@@ -362,10 +328,7 @@ function buildPoints(
   if (!dropPhone && forBooking) throw unparseable("borzo", "contact phone");
   return [
     {
-      address: (pickupAddressBlock(ctx.order) || "Burgonomics Branch").slice(
-        0,
-        350,
-      ),
+      address: (pickupAddressBlock(ctx.order) || "Burgonomics Branch").slice(0, 350),
       // `phone` is present only when a real number exists — an omitted key is
       // honest; a substituted or invented number is not.
       contact_person: {
@@ -377,9 +340,7 @@ function buildPoints(
       longitude: String(ctx.pickup.lng),
     },
     {
-      address: (
-        dropAddressBlock(ctx.order).line || "Customer Delivery Address"
-      ).slice(0, 350),
+      address: (dropAddressBlock(ctx.order).line || "Customer Delivery Address").slice(0, 350),
       contact_person: {
         name: (drop.name || undefined)?.slice(0, 350),
         ...(dropPhone ? { phone: dropPhone } : {}),
@@ -400,17 +361,11 @@ function buildPoints(
   ];
 }
 
-function buildOrderPayload(
-  ctx: DispatchQuoteContext,
-  forBooking: boolean,
-): Record<string, any> {
+function buildOrderPayload(ctx: DispatchQuoteContext, forBooking: boolean): Record<string, any> {
   // For a server-owned COD booking the rider MUST be told to collect the exact
   // `cashDuePaise`. Borzo puts COD on the customer drop point, not at the top
   // level; a quote carries no order and stays non-COD.
-  const cashDue =
-    forBooking && isServerCashOrder(ctx.order)
-      ? courierCashDuePaise(ctx.order)
-      : null;
+  const cashDue = forBooking && isServerCashOrder(ctx.order) ? courierCashDuePaise(ctx.order) : null;
   return {
     // standard = bike-class work (D5: bike-for-all until catering volume).
     type: "standard",
@@ -422,9 +377,7 @@ function buildOrderPayload(
 }
 
 /** Exposed for contract tests; the book path must use exactly this builder. */
-export function buildBorzoBookingPayload(
-  ctx: DispatchQuoteContext,
-): Record<string, any> {
+export function buildBorzoBookingPayload(ctx: DispatchQuoteContext): Record<string, any> {
   assertCourierCodProviderReady(ctx.order, "borzo");
   return buildOrderPayload(ctx, true);
 }
@@ -444,19 +397,19 @@ export const borzoAdapter: ProviderAdapter = {
     // covers a runtime flag/key mutation after a clean boot. Scoped to
     // production so dev/test fan-outs that intentionally key a fake token
     // without a callback secret keep working.
-    if (isDeclaredProduction() && !(config.borzo.webhookSecret || "").trim())
-      return false;
+    if (isDeclaredProduction() && !(config.borzo.webhookSecret || "").trim()) return false;
     return true;
   },
 
   async quote(ctx: DispatchQuoteContext): Promise<ProviderQuoteOk> {
-    const { calculateHaversineDistanceKm, estimatePickupMinutes } =
-      await import("../../../core/geo");
+    const { calculateHaversineDistanceKm, estimatePickupMinutes } = await import(
+      "../../../core/geo"
+    );
     const fallbackKm = calculateHaversineDistanceKm(
       ctx.pickup.lat,
       ctx.pickup.lng,
       ctx.drop.lat,
-      ctx.drop.lng,
+      ctx.drop.lng
     );
 
     if (config.mock.borzoDispatch) {
@@ -474,15 +427,11 @@ export const borzoAdapter: ProviderAdapter = {
       };
     }
 
-    const res = await fetchProviderJson(
-      "borzo",
-      `${borzoApiBase()}/calculate-order`,
-      {
-        method: "POST",
-        headers: borzoHeaders(),
-        body: JSON.stringify(buildOrderPayload(ctx, false)),
-      },
-    );
+    const res = await fetchProviderJson("borzo", `${borzoApiBase()}/calculate-order`, {
+      method: "POST",
+      headers: borzoHeaders(),
+      body: JSON.stringify(buildOrderPayload(ctx, false)),
+    });
     assertBorzoResponse(res);
 
     // Quote-time warnings (D2): Borzo returns these same codes as errors if the
@@ -505,11 +454,9 @@ export const borzoAdapter: ProviderAdapter = {
           codes: withheldCodes,
           warnings: res.data?.warnings ?? null,
           parameterWarnings: res.data?.parameter_warnings ?? null,
-        }),
+        })
       );
-      throw classifyBorzoError("borzo", res.status, res.data, {
-        codes: withheldCodes,
-      });
+      throw classifyBorzoError("borzo", res.status, res.data, { codes: withheldCodes });
     }
 
     const fare = pickFiniteNumber(
@@ -517,24 +464,18 @@ export const borzoAdapter: ProviderAdapter = {
       res.data?.order_price,
       res.data?.calculation?.order_price,
       res.data?.price,
-      res.data?.total_price,
+      res.data?.total_price
     );
     if (fare === null) throw unparseable("borzo", "calculate-order fare");
 
     // calculate-order returns no distance/ETA — haversine fallback for distance.
     const distanceKm =
-      pickFiniteNumber(
-        res.data?.distance_km,
-        res.data?.calculation?.distance_km,
-      ) ?? fallbackKm;
+      pickFiniteNumber(res.data?.distance_km, res.data?.calculation?.distance_km) ?? fallbackKm;
 
     // The ETA is provider data only when Borzo actually sent one. The previous
     // bare `?? 8` was a fixed number presented as the provider's own ETA on a
     // customer-visible quote; same class as the Shadowfax `?? 9` (GAP 4).
-    const providerEta = pickFiniteNumber(
-      res.data?.pickup_eta_minutes,
-      res.data?.eta,
-    );
+    const providerEta = pickFiniteNumber(res.data?.pickup_eta_minutes, res.data?.eta);
 
     return {
       provider: "borzo",
@@ -544,11 +485,7 @@ export const borzoAdapter: ProviderAdapter = {
       pickupEtaMinutes: providerEta ?? estimatePickupMinutes(),
       // TRUE => that number is ours, not Borzo's; the router surfaces it.
       etaEstimated: providerEta === null,
-      quoteId: String(
-        res.data?.quote_id ||
-          res.data?.calculation_id ||
-          `QTE-BORZO-${Date.now()}`,
-      ),
+      quoteId: String(res.data?.quote_id || res.data?.calculation_id || `QTE-BORZO-${Date.now()}`),
       expiresAt: Date.now() + QUOTE_TTL_MS,
       source: "borzo_api_live",
     };
@@ -607,7 +544,7 @@ export const borzoAdapter: ProviderAdapter = {
       if (!isProvenPreSendFailure(err)) {
         throw borzoBookAmbiguous(
           "Borzo create-order failed without a usable response: the request may already have created an order - do not book another courier; reconcile by client_order_id before any rebook",
-          err,
+          err
         );
       }
       throw err;
@@ -627,8 +564,7 @@ export const borzoAdapter: ProviderAdapter = {
     const providerOrderId =
       typeof rawProviderOrderId === "string" && rawProviderOrderId.trim() !== ""
         ? rawProviderOrderId
-        : typeof rawProviderOrderId === "number" &&
-            Number.isFinite(rawProviderOrderId)
+        : typeof rawProviderOrderId === "number" && Number.isFinite(rawProviderOrderId)
           ? String(rawProviderOrderId)
           : null;
     // Order-scoped id evidence ONLY (never the loose `res.data.id`, which can be
@@ -638,8 +574,7 @@ export const borzoAdapter: ProviderAdapter = {
     const namedOrderId =
       typeof rawNamedOrderId === "string" && rawNamedOrderId.trim() !== ""
         ? rawNamedOrderId
-        : typeof rawNamedOrderId === "number" &&
-            Number.isFinite(rawNamedOrderId)
+        : typeof rawNamedOrderId === "number" && Number.isFinite(rawNamedOrderId)
           ? String(rawNamedOrderId)
           : null;
 
@@ -650,9 +585,9 @@ export const borzoAdapter: ProviderAdapter = {
       throw borzoBookAmbiguous(
         `Borzo create-order returned HTTP ${res.status}${
           res.textReadError ? " with an unreadable body" : ""
-        }: the order may already exist - do not book another courier; reconcile by client_order_id before any rebook`,
+          }: the order may already exist - do not book another courier; reconcile by client_order_id before any rebook`,
         res.textReadError ? res.textReadErrorMessage : undefined,
-        namedOrderId ?? undefined,
+        namedOrderId ?? undefined
       );
     }
 
@@ -675,7 +610,7 @@ export const borzoAdapter: ProviderAdapter = {
       borzoWarningCodes(res.data).includes("order_is_duplicate");
     if (duplicateCode && !accepted) {
       throw borzoBookAmbiguous(
-        "Borzo create-order was refused as order_is_duplicate: Borzo may already hold an order for this client_order_id - do not book another courier; reconcile by client_order_id before any rebook",
+        "Borzo create-order was refused as order_is_duplicate: Borzo may already hold an order for this client_order_id - do not book another courier; reconcile by client_order_id before any rebook"
       );
     }
     // A NON-SUCCESS create-order that still names an order is the same
@@ -684,7 +619,7 @@ export const borzoAdapter: ProviderAdapter = {
     // here would book a second courier for an order that may already exist.
     if (!accepted && namedOrderId !== null) {
       throw borzoBookAmbiguous(
-        `Borzo create-order did not succeed but named order ${namedOrderId}: the order may already exist - do not book another courier; reconcile by client_order_id before any rebook`,
+        `Borzo create-order did not succeed but named order ${namedOrderId}: the order may already exist - do not book another courier; reconcile by client_order_id before any rebook`
       );
     }
     // A duplicate-ECHO response that IS a success and names the EXISTING order
@@ -698,7 +633,7 @@ export const borzoAdapter: ProviderAdapter = {
       // must NOT be treated as a retryable provider fault: failing over would
       // book a SECOND real rider. Surface it loudly for reconciliation instead.
       throw borzoBookAmbiguous(
-        "Borzo create-order returned no order id (response shape differs from spec) - do not retry blindly; reconcile by client_order_id",
+        "Borzo create-order returned no order id (response shape differs from spec) - do not retry blindly; reconcile by client_order_id"
       );
     }
 
@@ -712,12 +647,7 @@ export const borzoAdapter: ProviderAdapter = {
       res.data?.tracking_url ||
       "";
 
-    const courier =
-      order.courier ||
-      res.data?.courier ||
-      order.performer ||
-      res.data?.performer ||
-      {};
+    const courier = order.courier || res.data?.courier || order.performer || res.data?.performer || {};
     // Real identity only. Borzo's create-order response commonly carries no
     // courier (the contract exposes it via `order.courier` or GET /courier), and
     // a fabricated placeholder name here is promoted to a customer-visible
@@ -734,8 +664,7 @@ export const borzoAdapter: ProviderAdapter = {
       providerOrderId: String(providerOrderId),
       riderName,
       riderPhone: courier.phone || res.data?.courier_phone || "",
-      riderVehicleNumber:
-        courier.vehicle_number || res.data?.courier_vehicle || "",
+      riderVehicleNumber: courier.vehicle_number || res.data?.courier_vehicle || "",
       trackingUrl,
       source: "borzo_api_live",
       geoSource: "live_gps",
