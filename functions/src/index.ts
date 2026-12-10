@@ -104,6 +104,7 @@ import { resolvePetpoojaKotAmbiguity, pushOrderToPetpooja } from "./modules/petp
 // Direct module import (not via the barrel): the /petpooja/menu-sync route's
 // 503-vs-400 mapping is a pure helper kept testable without booting this app.
 import { menuSyncFailureStatus, menuPushAck } from "./modules/petpooja/menuSyncWebhook";
+import { getPetpoojaBranchStatus } from "./modules/petpooja/status";
 // Direct module import: the documented Item On/Off reply body is a pure helper,
 // unit-testable without booting this app.
 import {
@@ -1586,6 +1587,41 @@ app.get(
 // ==========================================
 // 2. PETPOOJA POS ROUTES
 // ==========================================
+
+app.post(
+  "/petpooja/status",
+  requireAuth,
+  requireRole([
+    "brand_owner",
+    "developer",
+    "regional_manager",
+    "branch_owner",
+    "branch_staff",
+  ]),
+  async (req: AuthenticatedRequest, res) => {
+    const branchId = String((req.body as any)?.branchId || "").trim();
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(branchId)) {
+      res.status(400).json({ error: "branchId is required" });
+      return;
+    }
+    const user: any = req.user;
+    const isBrand =
+      user?.isBrandAdmin === true || user?.role === "brand_owner" || user?.role === "developer";
+    if (!isBrand) {
+      const scope: string[] = Array.isArray(user?.branchIds) ? user.branchIds : [];
+      if (!scope.includes(branchId)) {
+        res.status(403).json({ error: "Forbidden: this outlet is outside your scope" });
+        return;
+      }
+    }
+    try {
+      const status = await getPetpoojaBranchStatus(branchId);
+      res.status(200).json(status);
+    } catch (err: any) {
+      res.status(500).json({ error: "Could not read the Petpooja link status" });
+    }
+  }
+);
 
 app.post(
   "/petpooja/syncMenu",
