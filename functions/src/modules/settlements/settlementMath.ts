@@ -1064,7 +1064,15 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
     refundEvidenceMissingOrders === 0 &&
     cashAmountAmbiguousOrders === 0;
   const carried = Array.isArray(input.priorPaymentRecords) ? [...input.priorPaymentRecords] : [];
-  const paidStatus: SettlementPaidStatus = complete && outstandingPaise === 0 && carried.length > 0 ? "paid" : "unpaid";
+  // A complete statement with nothing outstanding is settled when either a
+  // payment record proves it (`carried`) or the statement never owed anything
+  // at all (`netPayablePaise === 0`). A statement whose whole net was offset by
+  // prior settled amounts but carries no record stays unpaid: evidence, not
+  // arithmetic alone, closes it.
+  const paidStatus: SettlementPaidStatus =
+    complete && outstandingPaise === 0 && (carried.length > 0 || netPayablePaise === 0)
+      ? "paid"
+      : "unpaid";
 
   // The single-rounding rule for these totals is documented in ASSUMPTIONS.md
   // (item 9) and carries this statement's `assumptionsVersion`. It is NOT a

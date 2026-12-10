@@ -190,6 +190,39 @@ describe("M6 — per branch/month payment ledger exposes only the delta", () => 
     expect(s.paidStatus).toBe("unpaid"); // no carried records in this pure case
   });
 
+  it("a zero-net first statement is paid without a payment record", () => {
+    const s = build({
+      summary: {
+        onlineCollectedPaise: 21180,
+        onlineRefundedPaise: 0,
+        onlineNetPaise: 21180,
+        courierFeeCollectedPaise: 0,
+        cashCourierFeePaise: 0,
+        brandCommissionPaise: 17000,
+        brandCommissionGstPaise: 3000,
+        brandCommissionTotalPaise: 20000,
+        cashCommissionBasePaise: 0,
+        cashCommissionPaise: 0,
+        cashCommissionGstPaise: 0,
+        cashCommissionTotalPaise: 0,
+        gatewayFeePaise: 1180,
+        deliverySubsidyPaise: 0,
+        onlineOrders: 1,
+        cashCollectedPaise: 0,
+        cashOrders: 0,
+        cashPendingOrders: 0,
+        excludedOrders: 0,
+        outOfScopeOrders: 0,
+        ordersScanned: 1,
+        truncated: false,
+        captureUnresolved: 0,
+      },
+    });
+    expect(s.netPayablePaise).toBe(0);
+    expect(s.outstandingPaise).toBe(0);
+    expect(s.paidStatus).toBe("paid");
+  });
+
   it("a late refund shows only the negative delta", () => {
     const s = build({
       summary: {

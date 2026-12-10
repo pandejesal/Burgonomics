@@ -3791,7 +3791,9 @@ export const retryPetpoojaOrders = onSchedule(
     assertScheduledRuntime();
     const { ran, result } = await withSchedulerLock(
       "retry-petpooja-orders",
-      4 * 60 * 1000,
+      // Must outlive the 540s function timeout; a shorter TTL lets the next
+      // tick take over while this run is still legal.
+      12 * 60 * 1000,
       () => retryPendingPetpoojaOrdersWorker()
     );
     if (!ran) {
@@ -3838,7 +3840,8 @@ export const retryPetpoojaOrderCancels = onSchedule(
     assertScheduledRuntime();
     const { ran, result } = await withSchedulerLock(
       "retry-petpooja-order-cancels",
-      4 * 60 * 1000,
+      // Must outlive the 540s function timeout.
+      12 * 60 * 1000,
       () => retryPendingPetpoojaOrderCancelsWorker()
     );
     if (!ran) {
@@ -3863,7 +3866,8 @@ export const restoreSoldOutItems = onSchedule(
     assertScheduledRuntime();
     const { ran, result } = await withSchedulerLock(
       "restore-sold-out-items",
-      4 * 60 * 1000,
+      // Must outlive the 540s function timeout.
+      12 * 60 * 1000,
       () => restoreDueSoldOutItems()
     );
     if (!ran) {
@@ -3913,7 +3917,8 @@ export const pollActivePorterDeliveries = onSchedule(
     const { pollActivePorterOrdersWorker } = await loadPorter();
     const { ran, result } = await withSchedulerLock(
       "poll-active-porter",
-      4 * 60 * 1000,
+      // Must outlive the 540s function timeout.
+      12 * 60 * 1000,
       () => pollActivePorterOrdersWorker()
     );
     if (!ran) {
@@ -3947,7 +3952,8 @@ export const pollActiveShadowfaxDeliveries = onSchedule(
     assertScheduledRuntime();
     const { ran, result } = await withSchedulerLock(
       "poll-active-shadowfax",
-      4 * 60 * 1000,
+      // Must outlive the 540s function timeout.
+      12 * 60 * 1000,
       () => pollActiveShadowfaxOrdersWorker()
     );
     if (!ran) {
@@ -4269,7 +4275,18 @@ export const drainCouponObligationsJob = onSchedule(
   },
   async () => {
     assertScheduledRuntime();
-    const result = await drainCouponObligationsScheduled();
+    // Timeout (300s) equals the cadence (300s): without the lease a full-budget
+    // tick overlaps the next one and both verify the same obligations. TTL is
+    // deliberately longer than the function timeout.
+    const { ran, result } = await withSchedulerLock(
+      "drain-coupon-obligations",
+      12 * 60 * 1000,
+      () => drainCouponObligationsScheduled()
+    );
+    if (!ran || !result) {
+      console.log("[Coupon Obligations] previous tick still running - skipped");
+      return;
+    }
     console.log(
       `[Coupon Obligations] committed ${result.committed}, released ${result.released}, ` +
         `left ${result.left}, flagged ${result.flagged}, stranded ${result.stranded}`
@@ -4313,7 +4330,8 @@ export const sweepStaleAdmissionReceiptsJob = onSchedule(
     assertScheduledRuntime();
     const { ran, result } = await withSchedulerLock(
       "sweep-stale-admission-receipts",
-      4 * 60 * 1000,
+      // Must outlive the 300s function timeout.
+      12 * 60 * 1000,
       () => sweepStaleAdmissionReceipts()
     );
     if (!ran) {

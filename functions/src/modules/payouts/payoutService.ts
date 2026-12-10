@@ -1833,6 +1833,21 @@ export async function runScheduledPayoutsWorker(
   input: ScheduledPayoutsWorkerInput = {}
 ): Promise<ScheduledPayoutsWorkerResult> {
   if (!config.razorpayX.schedulerEnabled) {
+    // New payouts stay disabled, but an interrupted claim is a permanent
+    // deadlock: the record sits `claimed`, its branch-month answers
+    // PAYOUT_IN_PROGRESS forever, and this worker is the only automatic probe.
+    // Probe recovery, then return the disabled result.
+    try {
+      assertPayoutsConfigured();
+      await reconcileUncertainPayouts({
+        transport: input.transport,
+        db: input.db ?? defaultDb,
+        now:
+          typeof input.now === "number" && Number.isFinite(input.now) ? input.now : Date.now(),
+      });
+    } catch (err: any) {
+      console.warn("[Payouts] recovery probe skipped:", err?.message || err);
+    }
     return {
       enabled: false,
       skipped: true,
