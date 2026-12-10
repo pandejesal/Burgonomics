@@ -119,7 +119,7 @@ describe("every scheduled export is wired to the guard", () => {
     const exports = [
       ...schedulerSection.matchAll(/export const \w+ = onSchedule\(/g),
     ];
-    expect(exports.length).toBe(21);
+    expect(exports.length).toBe(22);
     const guards = [
       ...schedulerSection.matchAll(/assertScheduledRuntime\(\);/g),
     ];
@@ -130,7 +130,7 @@ describe("every scheduled export is wired to the guard", () => {
     const handlers = [
       ...schedulerSection.matchAll(/  async \(\) => \{\r?\n\s*([^\r\n]+)/g),
     ];
-    expect(handlers.length).toBe(21);
+    expect(handlers.length).toBe(22);
     for (const handler of handlers) {
       expect(handler[1].trim()).toBe("assertScheduledRuntime();");
     }
