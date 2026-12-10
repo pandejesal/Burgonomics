@@ -1,100 +1,88 @@
-# Fix status — updated 2026-12-10
+# Fix status — updated 2026-12-10 (evening)
 
-Handoff for the 20-review sweep (`CODE_REVIEW_SWEEP_2026-12-07.md`) plus the
-follow-on work: counter-UPI, retention, erasure, public-read hardening, CI and
-the production bootstrap.
+Handoff for the 20-review sweep plus the follow-on work: counter-UPI, refunds,
+retention, erasure, public-read hardening, outlet-ID removal, payouts, CI and
+the staging release.
 
 Implementation: `opencode-go/hy4-flash`, `opencode-go/muse-ember-1.1-free`,
-Gemini 4 Hydrogen (via the official `agy` CLI), `opencode-go/deepseek-v4.1-flash`.
-Reviews: `opencode-go/muse-spark-1.3-contributor` and `hy4-flash`, read-only.
-No fix merged without its review gate.
+Gemini 4 Hydrogen (official `agy` CLI), `opencode-go/deepseek-v4.1-flash`.
+Reviews: `opencode-go/muse-spark-1.3-contributor`, read-only. No fix merged
+without its review gate.
 
 ## Repo heads
 
-| Repo | Head | Notes |
+| Repo | Head | CI |
 |---|---|---|
-| Root (`pandejesal/Burgonomics`) | `57a515f` | Functions CI green |
-| Customer (`pandejesal/Burgonomics-App`) | `7fadc99` | CI + iOS simulator green |
-| Partner (`pandejesal/Burgonomics-Partner`) | `f9fceb0` | CI green (all jobs) |
+| Root (`pandejesal/Burgonomics`) | `56c4a3c` | Functions CI green; Web E2E green |
+| Customer (`pandejesal/Burgonomics-App`) | `5ea2362` | CI green; iOS build green |
+| Partner (`pandejesal/Burgonomics-Partner`) | `66a2e10` | CI green |
 
-Canonical `firestore.rules` SHA-256: `19EDA58233A4973D566C35936AE6A94B8DF9EBC0CF07FFA2C9EBF0FE3E5ADE84`
-The customer/partner mirrors are behind and need a re-sync before their CI
-rules job will pass.
+Canonical `firestore.rules` SHA-256 (identical in all three):
+`77E7D2351A7CA8D493187B3D16C79FFFB6488782C5FE61AC4AA3A720A9A72496`
 
-## Production state (`burgonomics-prod`) — verified read-only via the CLI
+## Live state
 
-- **0 Cloud Functions deployed.** The first deploy will use current code.
-- 28 branches, 28 `branch_secrets`, **0 admins before bootstrap, 1 now**,
-  1 user, **0 orders**.
-- **Brand owner seeded:** uid `IcgbxVsEYvUD6a2EpH3kTXUasC52`, role
-  `brand_owner`, all 28 outlets, active. That Auth user already existed as a
-  phone login (`+91 9106515036`); `pandejesal@gmail.com` was attached to it.
-- **Branch-secrets cleanup APPLIED:** 28/28 outlets cleaned. No branch document
-  carries `petpooja`, `petpoojaStoreId`, `petpoojaRestId`, `restIDs` or
-  `razorpayAccountId` any more; all 28 private `branch_secrets` docs exist.
-- Delivery-OTP cleanup: nothing to do (0 orders with a plaintext OTP).
+### Staging (`burgonomics-7faa8`) — released and smoke-tested
 
-## Staging state (`burgonomics-7faa8`)
+- **31 functions deployed** (was 27), from root `56c4a3c`: outlet-ID mirror
+  triggers, refunds list/markCounterReturn/cashReturn, bank details, payouts
+  (disabled by default), retention pruning, ticket reminders.
+- **Rules deployed** (`77E7D235…`): order client-update allowlist, branch secret
+  and bank-field denials, staff-only app_settings / legacy Petpooja reads.
+- **Hosting redeployed** with the new apps: customer (mobile build) and partner.
+- **Outlet-ID cleanup APPLIED**: 33 store/admin_store docs cleaned;
+  `petpoojaRestId`/`partnerBranchId` removed from the public docs.
+- Smoke: `/health` 200; `/stores/str_001/menu-scope` still returns
+  `rest_navrangpura` from the private copy; staff routes correctly 401 anonymously.
+- Rollback receipt: `C:\Users\DELL\Desktop\burgonomics-ops-receipts\outlet-ids-staging.json`
 
-- 27 Cloud Functions, all built 2026-12-05, API health 200.
-- 27 branches, 9 admins, 176 orders.
-- **Branch-secrets cleanup APPLIED:** 27/27 cleaned, 24 private docs (the other
-  three branches only held the retired `razorpayAccountId`, which was dropped by
-  design and is restorable from the receipt).
-- **Important:** the deployed functions and deployed rules predate today's
-  changes. Until staging is redeployed, the new mirror/strip safety net and the
-  new rules are not in force there.
+### Production (`burgonomics-prod`)
 
-Rollback receipts (contain the removed values — treat as sensitive):
-`C:\Users\DELL\Desktop\burgonomics-ops-receipts\branch-secrets-prod.json` and
-`branch-secrets-staging.json`.
+- **0 functions deployed** — the first deploy will use current code.
+- 28 branches, 28 `branch_secrets`, 1 admin (the owner), 1 user, 0 orders.
+- Owner seeded: uid `IcgbxVsEYvUD6a2EpH3kTXUasC52`, `brand_owner`, 28 outlets,
+  active. Auth user was phone-only `+91 9106515036`; email
+  `pandejesal@gmail.com` attached.
+- Branch-secrets cleanup APPLIED earlier (28/28); public store IDs still present
+  and intentionally NOT removed until the launch deploy.
+- Receipts: `branch-secrets-prod.json`, `branch-secrets-staging.json`.
 
-## Merged work
+## Landed today (new since the last update)
 
 | Area | Commit |
 |---|---|
-| Review sweep loops 1-7 (invite takeover, walk-in RBAC, coupon ordering, dispatch races, truthfulness copy, CI proving suites, chat identity, registry scope, staff routes, cash completion) | root `776251c` … `292bfe8` |
-| Customer / partner UI truthfulness, KDS, invoices, loyalty | customer `84fd3d4`; partner `9a8d2c2` |
-| CI actions pinned, firebase-tools unified | root `81f0d08`; customer `76068dc`; partner `6043721` |
-| Webview + a11y suites in CI with a non-live boot fixture | root `e166388`, `199b85f` |
-| Anonymous reads narrowed (`app_settings`, legacy `petpooja_*`) | root `d79d6af`; customer `f3499e4`; partner `b777f97` |
-| Counter-UPI paid at till entry, refund review row, `markCounterReturn` | root `14060a9`, `2205702` |
-| Partner counter-UPI tender, refunds console, analytics channel | partner `308b781`, `f9fceb0` |
-| Customer receipt + copy for counter-UPI | customer `3f3b702`, `7fadc99` |
-| Loading skeleton ARIA fixes | customer `b60ffef`; partner `07765da` |
-| Erasure PII completeness; owner decision to retain coin reason + audit actor email | root `68c3892`, `115cf40` |
-| Retention pruning worker (money/audit excluded) | root `9baabd7` |
-| Branch-secrets legacy alert/strict mode + migration fixes | root `02bcfcb`, `8660294` |
-| Order client updates are now an allowlist | root `07797ec` |
-| Refund authority: till can list its rows, support can release, machine rows brand/support-only | root `382f2c6` |
-| Franchise bank details (brand-only, masked reads) | root `57a515f` |
-| First-admin seed script | root `22c053d` |
-| Dispatch guard test determinism (was the only red test) | root `50a0e76` |
+| Saved-address authority for cash delivery + idempotent coin adjustments (per-customer key, scope before replay, order-proven branch) | root `ec62431` |
+| RazorpayX payouts: claim-before-POST, refund/correction re-check inside the claim, probe amount park, bank fingerprint re-check after claim, disabled by default | root `896dda8` |
+| Public outlet IDs phase 1: private copies, private-first reads, four endpoints, backfill, mirror triggers | root `733bd9f` |
+| Outlet backfill CLI: named app init, production guard, fail-closed reuse | root `24fc03e` |
+| COD cash refunds: `POST /refunds/recordCashReturn`, cumulative receipt fields, settlement commission base pro-rated, stateless-retry fail-closed | root `99cf082` |
+| Staging deploy config separated from the production VPC connector | root `56c4a3c` |
+| Customer: outlet links via server endpoints, quote-bound branch, honest unavailable states | customer `5ea2362` |
+| Partner: store links via server, no raw ID reads/writes, paged `/admin/stores` | partner `66a2e10` |
+| Partner refunds console via `POST /refunds/list`; return method (UPI/cash) required | partner `65a01ff` |
+| Counter-UPI return method recorded (`POST /refunds/markCounterReturn` now requires `method`) | root `81f8bf4` |
+| Branch rules/bank-field hardening + mirrors | root `57a515f`, `07797ec`; customer `256c078`, `71a06fd`; partner `9bb6b24` |
 
-## Open branches (implemented, not merged)
+## Open / next
 
-| Branch | State |
-|---|---|
-| `feat/private-outlet-ids` | Phase 1 of removing public outlet IDs: private copies, four replacement endpoints, backfill. Four review fixes applied; final gate running. |
-| `fix/payouts-review` | RazorpayX payouts behind a disabled-by-default switch; all review fixes except a final claim→POST bank re-check. |
-| `fix/cash-address-and-coin-idempotency` | Saved-address requirement (good) + coin idempotency (two Highs being fixed: per-customer key, scope before replay). |
-| `fix/coin-adjust-idempotency` (partner) | Sends the required key; no live callers today (the coin UI was retired). |
-| `fix/partner-refund-list` (partner) | Refunds console via `POST /refunds/list`; in progress. |
-| `feat/counter-upi-return-method` | Records how the money went back (UPI vs cash), per the owner's "customer's choice" decision. |
+1. **App Check**: a reCAPTCHA v3 key now exists (site key in
+   `C:\Users\DELL\Desktop\burgonomics-ops-receipts\appcheck-recaptcha-key.txt`;
+   secret kept out of git). The two web apps still need the provider registered
+   in the Firebase console; native apps need Play Integrity / App Attest. The
+   App Check REST API returns 404 from this CLI, so finish in the console, then
+   monitor ~1 week before enabling `APP_CHECK_ENFORCEMENT=true`.
+2. **Production launch** (owner action): deploy functions + rules + hosting with
+   `firebase.json`, then apply the outlet-ID cleanup
+   (`BACKFIRE_PROJECT=burgonomics-prod BACKFILL_PROD_CONFIRM=yes` with a receipt).
+3. **Payout decisions**: funding (exact monthly transfer vs standing buffer),
+   timing (fixed day), negative-balance carry-forward, two-person approval.
+4. **Credentials**: Razorpay live + KYC, Petpooja production, FSSAI/grievance,
+   Apple Developer (currently free signing), Borzo/Shadowfax contracts.
+5. **Legal**: audit-retention decision (currently actor email + coin reason are
+   retained per owner decision), staff-erasure scope.
 
-## Still blocked or awaiting a decision
+## Verification notes
 
-1. **Redeploy staging** so the new rules and safety nets are actually live there.
-2. **App Check**: not registered on production. The apps already initialise it
-   from `VITE_RECAPTCHA_SITE_KEY`; the console registration needs a reCAPTCHA v3
-   key, which the CLI cannot create. Owner: "I try via browser" — the browser
-   relay kept hanging, so this is still open. Enforce after ~1 week of monitoring.
-3. **Payout decisions**: funding (exact monthly transfer vs standing buffer)
-   explained; timing (monthly fixed day recommended vs per-order); negative
-   balance carry-forward; two-person approval.
-4. **Outlet list**: copied from the live 28; owner will send the real list later.
-5. **Razorpay live keys/KYC** and **Petpooja production credentials**: test /
-   sandbox only.
-6. **Apple**: staying on free signing (7-day expiry); no TestFlight.
-7. **Legal**: FSSAI, grievance officer, and the audit-retention question.
-8. **Deploy**: nothing has been deployed to production yet.
+- Root functions suite: 4,681+ passed on recent merges; rules emulator 213 tests.
+- Customer: 3,317 tests; Partner: 3,025 tests (latest full runs per lane).
+- Web E2E: 28/28 green against the current app mains.
