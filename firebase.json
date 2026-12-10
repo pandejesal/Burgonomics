@@ -26,7 +26,7 @@
       "predeploy": [
         "npm --prefix functions run build"
       ],
-      "//vpc-egress": "Static egress for Petpooja IP whitelisting (all outlets): outbound traffic routes via burgonomics-conn -> Cloud NAT burgonomics-nat -> reserved external IP 34.180.60.7. Verified live: connector READY, NAT active.",
+      "//vpc-egress": "PRODUCTION ONLY — firebase.json is the production deploy config (-P production). Static egress for Petpooja IP whitelisting (all outlets): outbound traffic routes via burgonomics-conn -> Cloud NAT burgonomics-nat -> reserved external IP 34.180.60.7. Verified live: connector READY, NAT active. Staging has no connector and MUST use firebase.staging.json instead.",
       "vpcConnector": "projects/burgonomics-prod/locations/asia-south1/connectors/burgonomics-conn",
       "vpcConnectorEgressSettings": "ALL_TRAFFIC"
     }

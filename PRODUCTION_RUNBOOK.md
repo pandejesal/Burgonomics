@@ -29,6 +29,15 @@ is the `.firebaserc` `default` alias, so every deploy must name `-P production`
 > `burgonomics.web.app` hosting target and the VPC connector all identify
 > `burgonomics-prod` as production.
 
+**Deploy config split (do not mix):** production deploys use
+`npx firebase-tools deploy --config firebase.json -P production ...` (that file
+carries the production-only VPC connector + `ALL_TRAFFIC` egress for Petpooja IP
+whitelisting). Staging deploys use
+`npx firebase-tools deploy --config firebase.staging.json --project burgonomics-7faa8 ...`
+(no connector). A staging deploy must never reference a production resource;
+the full commands and the rule are in `README.md` §4, enforced by
+`npm run test:deploy-config`.
+
 ## 1a. Mandatory staff-access preflight (read-only)
 
 Before ANY change to `firestore.rules` or any staff-role / `admins` / claims

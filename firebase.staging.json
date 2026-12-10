@@ -1,0 +1,181 @@
+{
+  "functions": [
+    {
+      "source": "functions",
+      "codebase": "default",
+      "ignore": [
+        "node_modules",
+        ".git",
+        "firebase-debug.log",
+        "firebase-debug.*.log",
+        "firestore-debug.log",
+        "tmp-*",
+        "tmp/**",
+        "**/*.tmp",
+        "Temp/",
+        "*.local",
+        "**/.env*",
+        ".env*",
+        ".opencode",
+        ".swarm",
+        ".github",
+        "tests",
+        "*.out",
+        "AGENTS.md"
+      ],
+      "predeploy": [
+        "npm --prefix functions run build"
+      ],
+      "//vpc-egress": "STAGING ONLY — no VPC connector. The connector in firebase.json is a production resource and must never be copied into this config. Stage with --project burgonomics-7faa8."
+    }
+  ],
+  "firestore": {
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json"
+  },
+  "storage": {
+    "rules": "storage.rules"
+  },
+  "hosting": [
+    {
+      "target": "burgonomics-app",
+      "public": "burgonomics-foundation-core/dist/mobile",
+      "//ignore": "Explicit ignorelist, never a dotfile blanket. The previous \"**/.*\" excluded every dot path and .well-known is a dot DIRECTORY, so apple-app-site-association + assetlinks.json were one deploy path away from being dropped (App/Universal links then verify against nothing). No \"!\" negation either: firebase-tools forwards hosting.ignore straight to glob's ignore option, where \"!\" does not re-include. Verify with: node scripts/validate-mobile-hosting.cjs",
+      "ignore": [
+        "firebase.json",
+        "**/node_modules/**",
+        "**/.firebase/**",
+        "**/.DS_Store",
+        "**/Thumbs.db",
+        "**/desktop.ini",
+        "**/*.log",
+        "**/*.local"
+      ],
+      "rewrites": [
+        {
+          "source": "**",
+          "destination": "/index.html"
+        }
+      ],
+      "headers": [
+        {
+          "//": "The app shell is ALWAYS revalidated. The old rule matched only /index.html, so `/` and every extensionless SPA route fell through to the Hosting default max-age=3600 and customers could keep a stale shell for an hour after a deploy. `**` now carries no-cache (see below) and content-hashed assets re-assert immutable AFTER it, because Firebase applies matching header rules in order and the LAST one wins for a given key.",
+          "source": "/index.html",
+          "headers": [
+            { "key": "Cache-Control", "value": "no-cache" }
+          ]
+        },
+        {
+          "source": "**",
+          "headers": [
+            { "key": "X-Content-Type-Options", "value": "nosniff" },
+            { "key": "X-Frame-Options", "value": "SAMEORIGIN" },
+            { "key": "Strict-Transport-Security", "value": "max-age=31536000; includeSubDomains" },
+            { "key": "Referrer-Policy", "value": "strict-origin-when-cross-origin" },
+            { "key": "Permissions-Policy", "value": "camera=(), microphone=(), geolocation=(self)" },
+            { "key": "Content-Security-Policy", "value": "default-src 'self'; script-src 'self' https://checkout.razorpay.com https://*.razorpay.com https://www.google.com https://www.gstatic.com https://apis.google.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: https:; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self' https://api.razorpay.com https://*.razorpay.com https://*.googleapis.com https://*.gstatic.com https://*.firebaseio.com wss://*.firebaseio.com https://*.cloudfunctions.net https://www.google.com https://nominatim.openstreetmap.org; frame-src https://checkout.razorpay.com https://*.razorpay.com https://api.razorpay.com https://www.google.com https://*.firebaseapp.com; frame-ancestors 'self'; object-src 'none'; base-uri 'self'" },
+            { "key": "Cache-Control", "value": "no-cache" }
+          ]
+        },
+        {
+          "//": "Placed AFTER the `**` no-cache rule so content-hashed assets keep the long immutable cache (last matching rule wins).",
+          "source": "/assets/**",
+          "headers": [
+            { "key": "Cache-Control", "value": "public, max-age=31536000, immutable" }
+          ]
+        },
+        {
+          "//": "JSON MIME for the association files. apple-app-site-association has no extension, so without this the catch-all X-Content-Type-Options: nosniff above applies to a non-JSON response type and iOS rejects it. Placed after the \"**\" rule so it deterministically wins for these two paths. Mirrors public/_headers + netlify.toml.",
+          "source": "/.well-known/apple-app-site-association",
+          "headers": [
+            { "key": "Content-Type", "value": "application/json" },
+            { "key": "Cache-Control", "value": "public, max-age=300" }
+          ]
+        },
+        {
+          "source": "/.well-known/assetlinks.json",
+          "headers": [
+            { "key": "Content-Type", "value": "application/json" },
+            { "key": "Cache-Control", "value": "public, max-age=300" }
+          ]
+        }
+      ]
+    },
+    {
+      "target": "burgonomics-partner",
+      "public": "burgonomics-partner/dist",
+      "//ignore": "Same explicit ignorelist rationale as the burgonomics-app target: no dotfile blanket, no negation. The partner app also serves .well-known.",
+      "ignore": [
+        "firebase.json",
+        "**/node_modules/**",
+        "**/.firebase/**",
+        "**/.DS_Store",
+        "**/Thumbs.db",
+        "**/desktop.ini",
+        "**/*.log",
+        "**/*.local"
+      ],
+      "rewrites": [
+        {
+          "source": "**",
+          "destination": "/index.html"
+        }
+      ],
+      "headers": [
+        {
+          "source": "/assets/**",
+          "headers": [
+            { "key": "Cache-Control", "value": "public, max-age=31536000, immutable" }
+          ]
+        },
+        {
+          "source": "/index.html",
+          "headers": [
+            { "key": "Cache-Control", "value": "no-cache" }
+          ]
+        },
+        {
+          "source": "**",
+          "headers": [
+            { "key": "X-Content-Type-Options", "value": "nosniff" },
+            { "key": "X-Frame-Options", "value": "SAMEORIGIN" },
+            { "key": "Strict-Transport-Security", "value": "max-age=31536000; includeSubDomains" },
+            { "key": "Referrer-Policy", "value": "strict-origin-when-cross-origin" },
+            { "key": "Permissions-Policy", "value": "camera=(), microphone=(), geolocation=()" },
+            { "key": "Content-Security-Policy", "value": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self' https://*.googleapis.com https://*.gstatic.com https://*.firebaseio.com wss://*.firebaseio.com https://*.cloudfunctions.net; frame-ancestors 'self'; object-src 'none'; base-uri 'self'" }
+          ]
+        },
+        {
+          "//": "JSON MIME for the association files. apple-app-site-association has no extension, so without this the catch-all X-Content-Type-Options: nosniff above applies to a non-JSON response type and iOS rejects it. Placed after the \"**\" rule so it deterministically wins for these two paths. Mirrors public/_headers + netlify.toml.",
+          "source": "/.well-known/apple-app-site-association",
+          "headers": [
+            { "key": "Content-Type", "value": "application/json" },
+            { "key": "Cache-Control", "value": "public, max-age=300" }
+          ]
+        },
+        {
+          "source": "/.well-known/assetlinks.json",
+          "headers": [
+            { "key": "Content-Type", "value": "application/json" },
+            { "key": "Cache-Control", "value": "public, max-age=300" }
+          ]
+        }
+      ]
+    }
+  ],
+  "emulators": {
+    "functions": {
+      "port": 5001
+    },
+    "firestore": {
+      "port": 8085
+    },
+    "auth": {
+      "port": 9099
+    },
+    "ui": {
+      "enabled": true,
+      "port": 4000
+    }
+  }
+}

@@ -123,19 +123,30 @@ cd ../burgonomics-foundation-core && npm test
 cd ../burgonomics-partner && npm test
 ```
 
-### 4. Deploy to Firebase (`burgonomics-7faa8`)
+### 4. Deploy to Firebase — pick the config that matches the project
+
+`.firebaserc` defaults to staging (`burgonomics-7faa8`), so **always name both the
+config and the project**. The two configs are not interchangeable:
+
+| Config | Project | VPC connector |
+|---|---|---|
+| `firebase.json` | production (`burgonomics-prod`, alias `production`) | yes — prod connector, `ALL_TRAFFIC` egress for Petpooja IP whitelisting |
+| `firebase.staging.json` | staging (`burgonomics-7faa8`) | none — staging has no connector |
+
 ```bash
-# Deploy Firestore security rules and indexes
-npx firebase-tools deploy --only firestore --project burgonomics-7faa8
+# Production (from the repo root). The predeploy hook builds functions.
+npx firebase-tools deploy --config firebase.json -P production --only functions,firestore,storage
+npx firebase-tools deploy --config firebase.json -P production --only hosting:burgonomics-app,hosting:burgonomics-partner
 
-# Deploy Cloud Functions v2 in asia-south1
-cd functions && npm run build
-npx firebase-tools deploy --only functions --project burgonomics-7faa8
-
-# Deploy Web Hosting for both apps
-cd ..
-npx firebase-tools deploy --only hosting --project burgonomics-7faa8
+# Staging — NEVER use firebase.json here; it points at a production VPC resource.
+npx firebase-tools deploy --config firebase.staging.json --project burgonomics-7faa8 --only functions,firestore,storage
+npx firebase-tools deploy --config firebase.staging.json --project burgonomics-7faa8 --only hosting:burgonomics-app,hosting:burgonomics-partner
 ```
+
+Drop `--only ...` for a full deploy; the config still selects the project's
+hosting targets via `.firebaserc`. **Rule: a staging deploy must never reference
+a `burgonomics-prod` resource** — no connector, NAT, IP, or hardcoded project id.
+Guard it with `npm run test:deploy-config` (`node --test scripts/firebase-deploy-config.test.mjs`).
 
 ---
 
