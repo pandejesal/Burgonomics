@@ -563,29 +563,40 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           : payload.payload?.payment?.entity;
       const orderId = paymentEntity?.notes?.orderId;
       const branchId = paymentEntity?.notes?.branchId;
-      // payment.* carries the payment id on the entity itself; order.paid
-      // nests it under `payments` (either a bare id string or a full payment
-      // OBJECT, depending on Razorpay's payload version), then `payment_id`,
-      // then the event's own payment.entity. An object entry used to be
-      // written verbatim ("[object Object]") into payment.razorpayPaymentId,
-      // which breaks refund binding, coin-ledger dedupe, and the
-      // failed-attempt guard downstream.
-      const firstListedPayment = Array.isArray(paymentEntity?.payments)
-        ? paymentEntity.payments[0]
-        : undefined;
-      const listedPaymentId =
-        typeof firstListedPayment === "string"
-          ? firstListedPayment
-          : typeof firstListedPayment?.id === "string"
-          ? firstListedPayment.id
+      // The event's own payment entity is authoritative. `order.paid` also
+      // lists payments under order.entity, but that list can contain an earlier
+      // FAILED attempt on a pay-fail → retry → pay order. Binding that id made
+      // the real capture hit the foreignAttempt guard and every later refund
+      // fail NO_CAPTURED_PAYMENT. Prefer the event payment, then a listed entry
+      // that is actually captured; never bind a bare list entry blindly.
+      const eventPaymentEntity = payload.payload?.payment?.entity;
+      const eventPaymentId =
+        typeof eventPaymentEntity?.id === "string" ? eventPaymentEntity.id : undefined;
+      const listedPayments = Array.isArray(paymentEntity?.payments)
+        ? paymentEntity.payments
+        : [];
+      const capturedListedPayment = listedPayments.find(
+        (entry: any) =>
+          entry &&
+          typeof entry === "object" &&
+          (entry.status === "captured" || entry.captured === true),
+      );
+      // A single listed id string is the canonical legacy shape and is safe to
+      // use. A LIST of strings is ambiguous on a fail-retry-pay order; never
+      // bind the first one blindly (that was the wrong-payment bug).
+      const singleListedStringId =
+        listedPayments.length === 1 && typeof listedPayments[0] === "string"
+          ? listedPayments[0]
           : undefined;
+      const listedPaymentId =
+        typeof capturedListedPayment?.id === "string"
+          ? capturedListedPayment.id
+          : typeof paymentEntity?.payment_id === "string"
+          ? paymentEntity.payment_id
+          : singleListedStringId;
       const razorpayPaymentId =
         event === "order.paid"
-          ? listedPaymentId ||
-            (typeof paymentEntity?.payment_id === "string"
-              ? paymentEntity.payment_id
-              : undefined) ||
-            payload.payload?.payment?.entity?.id
+          ? eventPaymentId || listedPaymentId
           : paymentEntity?.id;
 
       if (orderId && !isSafeDocId(orderId)) {

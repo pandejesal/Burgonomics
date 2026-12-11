@@ -5,6 +5,7 @@
  * decision is unit-testable. Every entry is an EXACT origin — no wildcard, no
  * regex, no plain-http dev origin in production.
  */
+import { isDeclaredProduction } from "../config/env";
 
 /** Native shells (Capacitor) and the deployed web origins the apps use. */
 export const APP_ALLOWED_ORIGINS: readonly string[] = [
@@ -44,7 +45,7 @@ export function devAllowedOrigins(nodeEnv: string | undefined): string[] {
 /** A missing Origin is a non-browser agent (mobile client, server call). */
 export function isCorsOriginAllowed(
   origin: string | undefined,
-  nodeEnv: string | undefined = process.env.NODE_ENV
+  nodeEnv: string | undefined = isDeclaredProduction() ? "production" : "development"
 ): boolean {
   if (!origin) return true;
   if (APP_ALLOWED_ORIGINS.includes(origin)) return true;
@@ -58,7 +59,7 @@ export function isCorsOriginAllowed(
  */
 export function corsOriginError(
   origin: string | undefined,
-  nodeEnv: string | undefined = process.env.NODE_ENV
+  nodeEnv: string | undefined = isDeclaredProduction() ? "production" : "development"
 ): (Error & { status: number; statusCode: number }) | null {
   if (isCorsOriginAllowed(origin, nodeEnv)) return null;
   const err = new Error("CORS origin not allowed by Burgonomics security policy") as Error & {

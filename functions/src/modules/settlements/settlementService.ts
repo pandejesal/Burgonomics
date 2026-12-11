@@ -892,6 +892,29 @@ export async function markSettlementPaid(
         .doc(`${current.branchId}_${current.monthKey}`);
       const ledgerSnap: any = await tx.get(ledgerRef);
       const ledgerData = ledgerSnap && ledgerSnap.exists ? (ledgerSnap.data() as any) : null;
+      // A RazorpayX payout claims this ledger via activePayoutId. Recording a
+      // manual "mark paid" while that claim is live would later add the full
+      // payout amount on top of the manual payment (double credit). Refuse
+      // until the payout is terminal.
+      const activePayoutId = ledgerData?.activePayoutId;
+      if (activePayoutId) {
+        const payoutSnap: any = await tx.get(
+          db.collection(SETTLEMENT_PAYMENTS).doc(String(activePayoutId))
+        );
+        const payoutStatus = String(
+          (payoutSnap?.exists ? (payoutSnap.data() as any)?.status : "") || ""
+        ).toLowerCase();
+        if (
+          payoutSnap?.exists &&
+          !["processed", "failed", "reversed"].includes(payoutStatus)
+        ) {
+          throw new SettlementError(
+            "SETTLEMENT_PAYOUT_IN_PROGRESS",
+            `Payout ${activePayoutId} is ${payoutStatus || "in progress"} for this branch-month. Wait for it to finish (or fail) before recording a manual payment.`,
+            409
+          );
+        }
+      }
       const ledgerNet = Number(ledgerData?.settledNetPaise) || 0;
       const ledgerPayments: SettlementPaymentRecord[] = Array.isArray(ledgerData?.payments)
         ? ledgerData.payments
@@ -1162,15 +1185,21 @@ export async function runMonthlySettlementScheduler(
   }
 
   if (!wanted) {
-    // Only a pass that reached the end writes `completed`; a killed pass
-    // leaves the last checkpoint and the daily retry resumes after it.
+    // Only a fully successful pass writes `completed`. A pass with failed
+    // branches must stay retryable: the old code wrote completed:true even when
+    // failed[] was non-empty, so the next daily tick short-circuited and that
+    // branch silently missed its statement for the month.
+    const hadFailures = failed.length > 0;
     await progressRef
       .set(
         {
           monthKey,
           lastBranchId: null,
-          completed: true,
-          completedAt: FieldValue.serverTimestamp(),
+          completed: !hadFailures,
+          failedBranchIds: failed.map((f) => f.branchId),
+          ...(hadFailures
+            ? { lastFailedAt: FieldValue.serverTimestamp() }
+            : { completedAt: FieldValue.serverTimestamp() }),
           updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }

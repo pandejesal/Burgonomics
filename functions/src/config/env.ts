@@ -83,7 +83,9 @@ function declaredEnvForDefaults(): string {
     .trim()
     .toLowerCase();
   if (raw === "production" || raw === "staging" || raw === "dev") return raw;
-  return "staging";
+  // A process launched with only NODE_ENV=production is production for boot
+  // (deploymentEnv), so provider hosts must not silently default to staging.
+  return process.env.NODE_ENV === "production" ? "production" : "staging";
 }
 
 export const config = {

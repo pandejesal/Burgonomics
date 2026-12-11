@@ -165,8 +165,12 @@ export async function inviteStaffMember(
   let passwordResetLink: string | undefined;
   if (reusedAccount) {
     await auth.revokeRefreshTokens(uid);
-    passwordResetLink = await auth.generatePasswordResetLink(input.email);
   }
+  // EVERY invited account needs a credential. The old code minted this link
+  // only for a reused account; a newly created Admin-SDK account had no
+  // password, no email, and no reset flow in the partner app, so the invite was
+  // unreachable. A single-use set-password link covers both cases.
+  passwordResetLink = await auth.generatePasswordResetLink(input.email);
 
   // F06: NEVER silently reactivate. The old write stamped `active: true` with
   // `{merge:true}` on every invite/re-role, resurrecting a suspended account.

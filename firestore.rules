@@ -876,6 +876,12 @@ service cloud.firestore {
       // comment). Brand-owner creates are unrestricted (catalog imports).
       allow create: if isBrandOwner() || (
         isBranchOwner() && ownsBranch(request.resource.data.branchId) &&
+        // A branch role may only create the one product shape the partner app
+        // actually builds client-side: a combo meal. Without this gate any
+        // branch_staff login could mint a normal SKU at any price, while the
+        // update arm correctly masks price/name/category.
+        request.resource.data.isCombo == true &&
+        request.resource.data.categoryId == 'cat_combos' &&
         !request.resource.data.keys().hasAny([
           'costPrice', 'compareAtPrice', 'discountPercentage', 'petpoojaItemId',
           // r3 P2: the outbound stock-push version and lease are server-owned.
@@ -895,6 +901,9 @@ service cloud.firestore {
           'price', 'costPrice', 'compareAtPrice', 'discountPercentage', 'name', 'description',
           'categoryId', 'categoryName', 'branchId', 'restId', 'petpoojaItemId', 'id',
           'customizations', 'packingCharge', 'priceAvailable',
+          // Combo identity/components are creation-time facts; a staff edit must
+          // not turn a normal SKU into a combo or swap its contents.
+          'isCombo', 'comboComponents',
           // POS delisting state is decided by the Petpooja sync, never by a
           // client: without these a partner could clear the marker while the
           // SKU is still absent from the POS.

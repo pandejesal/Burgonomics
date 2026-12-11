@@ -933,7 +933,9 @@ describe("Razorpay webhook idempotency (real handler)", () => {
             amount: 25000,
             currency: "INR",
             notes: { orderId: "order_replay_1", branchId: "branch_surat_01" },
-            payments: [{ id: "pay_object_shape_1", amount: 25000, currency: "INR" }],
+            payments: [
+              { id: "pay_object_shape_1", amount: 25000, currency: "INR", status: "captured" },
+            ],
           },
         },
       },

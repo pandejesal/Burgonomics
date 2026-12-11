@@ -139,8 +139,10 @@ describe("Readiness-6: server staff invite", () => {
       role: "branch_staff",
       invited: true,
     });
-    expect(res.passwordResetLink).toBeUndefined();
-    expect(mockAuth.generatePasswordResetLink).not.toHaveBeenCalled();
+    // Every new Admin-SDK account needs a credential; the invite mints the
+    // single-use set-password link (nothing emails it).
+    expect(res.passwordResetLink).toBe("https://reset.example/staffer@burgonomics.in");
+    expect(mockAuth.generatePasswordResetLink).toHaveBeenCalledWith("staffer@burgonomics.in");
     expect(mockAuth.createUser).toHaveBeenCalledWith(
       expect.objectContaining({ email: "staffer@burgonomics.in" })
     );
