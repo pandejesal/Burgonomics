@@ -1099,7 +1099,7 @@ export async function resolveTicket(input: ResolveTicketInput) {
       );
     }
     const settledGatewayRefundId = existingPending ? gatewayRefundIdOf(existingPending) : null;
-    if (existingPending && settledGatewayRefundId) {
+    if (existingPending && settledGatewayRefundId && existingPending.status === "settled") {
       // Settled on a previous attempt whose commit aborted: replay the
       // recorded receipt into THIS commit instead of calling the gateway
       // (or autoRefund's replay) again.
@@ -1156,12 +1156,19 @@ export async function resolveTicket(input: ResolveTicketInput) {
     // marker (same-intent retries then replay via autoRefund's own ledger).
     try {
       const settledRefundId = gatewayRefundIdOf(refundResult);
+      // A gateway `pending` is ACCEPTED, not settled: if it later fails, a
+      // marker marked "settled" would replay a dead receipt without ever
+      // consulting autoRefund's failure/retry state. Only a proven processed
+      // status may claim settlement; otherwise the marker stays pending and a
+      // retry re-enters autoRefund with the same deterministic id.
+      const refundStatusWord = String((refundResult as any)?.status || "").toLowerCase();
+      const provenSettled = refundStatusWord === "processed";
       await writePendingResolutionMarker(ticketRef, {
         ...pendingMarker,
         gatewayRefundId: settledRefundId,
         refundId: settledRefundId,
         amountPaise: typeof refundResult?.amount === "number" ? refundResult.amount : null,
-        status: "settled",
+        status: provenSettled ? "settled" : "pending",
         refundResult: refundResult ?? null,
         markedAt: Date.now(),
       });
