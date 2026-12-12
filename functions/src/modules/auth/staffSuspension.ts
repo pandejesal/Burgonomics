@@ -163,8 +163,10 @@ export async function setStaffActive(
   });
 
   // Secondary: narrow the window in which the target's OLD token still works.
-  // Never fails the suspension; a retry re-attempts it.
-  if (result.changed) {
+  // Run on EVERY suspension call, not only a state-changing one: a failed
+  // revocation used to be a one-shot chance, and repeating the same suspend
+  // (`changed:false`) never retried it. Reactivation never revokes.
+  if (!input.active) {
     try {
       await auth.revokeRefreshTokens(input.targetUid);
     } catch (err: any) {

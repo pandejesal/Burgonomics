@@ -217,12 +217,16 @@ describe("F06 setStaffActive — authoritative, atomic, audited", () => {
     expect(auditWrites).toHaveLength(0);
   });
 
-  it("is idempotent: repeating the same value writes no second audit row", async () => {
+  it("is idempotent: repeating the same value writes no second audit row but still retries revocation", async () => {
     savedDocs[`users/${TARGET}`].active = false;
     const res = await setStaffActive({ targetUid: TARGET, active: false }, BRAND_CALLER);
     expect(res.changed).toBe(false);
     expect(auditWrites).toHaveLength(0);
-    expect(authCalls).toHaveLength(0);
+    // A failed revocation used to be a one-shot chance: the idempotent retry
+    // (changed:false) skipped revokeRefreshTokens forever. Every suspension
+    // call now re-attempts it; revocation is idempotent and harmless.
+    expect(authCalls).toHaveLength(1);
+    expect(authCalls[0].fn).toBe("revokeRefreshTokens");
   });
 
   it("never fails the suspension when token revocation throws (secondary, alerted)", async () => {
