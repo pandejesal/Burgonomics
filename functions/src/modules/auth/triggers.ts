@@ -207,6 +207,15 @@ export async function onUserDeletedCleanup(uid: string): Promise<boolean> {
           phone: FieldValue.delete(),
           email: FieldValue.delete(),
           name: "Deleted User",
+          // The modern customer profile writes THESE names (profileService
+          // sends fullName/dateOfBirth/gender/photoUrl). Leaving them behind
+          // kept the deleted person's identity forever while the erasure
+          // ledger reported complete.
+          fullName: FieldValue.delete(),
+          displayName: FieldValue.delete(),
+          dateOfBirth: FieldValue.delete(),
+          gender: FieldValue.delete(),
+          photoUrl: FieldValue.delete(),
           addresses: [],
           fcmTokens: FieldValue.delete(),
           role: "customer",
