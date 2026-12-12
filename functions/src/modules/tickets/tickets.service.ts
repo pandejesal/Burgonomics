@@ -1213,7 +1213,31 @@ export async function resolveTicket(input: ResolveTicketInput) {
   });
   resolutionCommitted = true;
   } finally {
-    if (!resolutionCommitted) await releaseResolutionClaim(ticketRef, claimToken);
+    if (!resolutionCommitted) {
+      await releaseResolutionClaim(ticketRef, claimToken);
+      // A marker from an attempt whose refund NEVER settled must not outlive
+      // it: it would 409 every corrected retry forever. A marker carrying a
+      // gateway refund id (or status "settled") is the opposite case — money
+      // moved and only the commit failed — and is kept for the replay.
+      try {
+        const markerSnap = await ticketRef.get();
+        const marker = markerSnap?.exists
+          ? pendingResolutionOf((markerSnap.data() || {}) as Record<string, any>)
+          : null;
+        const settled =
+          marker?.status === "settled" ||
+          Boolean(marker?.gatewayRefundId) ||
+          Boolean(marker?.refundId);
+        if (marker && !settled) {
+          await ticketRef.set(
+            { pendingResolution: FieldValue.delete(), updatedAt: FieldValue.serverTimestamp() },
+            { merge: true }
+          );
+        }
+      } catch {
+        // Best effort: a same-intent retry still replays the deterministic id.
+      }
+    }
   }
 
   // Customers never learned their ticket closed. Best-effort push (never
