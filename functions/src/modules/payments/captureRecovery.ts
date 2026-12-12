@@ -723,6 +723,9 @@ async function retryStuckDecisionAlert(args: {
   return delivered ? "delivered" : "pending";
 }
 
+/** Follow-up alert kinds: confirmed (fed — do not refund) vs compensated (refunded — no food, no further refund due). */
+type RecoveredAlertKind = "recovered_confirmed" | "recovered_compensated";
+
 /**
  * A stuck-decision order RECOVERED (confirmed, or compensated).
  *
@@ -743,6 +746,8 @@ async function clearCaptureStallOnRecovery(args: {
 }): Promise<void> {
   const orderRef = db.collection("orders").doc(args.orderId);
   const caseRef = gateCaseRef(args.paymentId);
+  const followUpKind: RecoveredAlertKind =
+    args.outcome === "confirmed" ? "recovered_confirmed" : "recovered_compensated";
   let needsFollowUp = false;
   try {
     await (db as any).runTransaction(async (tx: any) => {
@@ -788,7 +793,7 @@ async function clearCaptureStallOnRecovery(args: {
                 // Queue the follow-up on the SAME delivery record, so it uses
                 // the same lease/backoff/sanitized machinery.
                 state: "pending",
-                alertKind: "recovered_confirmed",
+                alertKind: followUpKind,
                 attempts: 0,
                 lastError: null,
                 leaseUntilMs: 0,
@@ -818,6 +823,7 @@ async function clearCaptureStallOnRecovery(args: {
       orderId: args.orderId,
       paymentId: args.paymentId,
       nowMs: args.nowMs,
+      alertKind: followUpKind,
     });
   }
 }
@@ -834,6 +840,7 @@ async function deliverRecoveredConfirmedAlert(args: {
   orderId: string;
   paymentId: string;
   nowMs: number;
+  alertKind?: RecoveredAlertKind;
 }): Promise<"delivered" | "pending" | "skipped"> {
   const caseRef = gateCaseRef(args.paymentId);
   // Same rule as the stuck-decision retry: a fault is PENDING delivery, never
@@ -857,7 +864,10 @@ async function deliverRecoveredConfirmedAlert(args: {
   const caseData = (snap.data() || {}) as any;
   if (caseData.status !== "needs_review") return "skipped";
   const delivery = deliveryOf(caseData);
-  if (delivery.alertKind !== "recovered_confirmed") return "skipped";
+  const recoveredKind: RecoveredAlertKind =
+    args.alertKind ??
+    (delivery.alertKind === "recovered_compensated" ? "recovered_compensated" : "recovered_confirmed");
+  if (delivery.alertKind !== recoveredKind) return "skipped";
   if (delivery.state === "delivered") return "skipped";
   if (delivery.state === "sending" && Number(delivery.leaseUntilMs) > args.nowMs) {
     return "skipped";
@@ -872,7 +882,7 @@ async function deliverRecoveredConfirmedAlert(args: {
       const current = (caseSnap.data() || {}) as any;
       if (current.status !== "needs_review") return 0;
       const currentDelivery = deliveryOf(current);
-      if (currentDelivery.alertKind !== "recovered_confirmed") return 0;
+      if (currentDelivery.alertKind !== recoveredKind) return 0;
       if (currentDelivery.state === "delivered") return 0;
       if (
         currentDelivery.state === "sending" &&
@@ -906,15 +916,23 @@ async function deliverRecoveredConfirmedAlert(args: {
         source: "payments",
         severity: "high",
         message:
-          `UPDATE — order ${args.orderId} RECOVERED AUTOMATICALLY and was CONFIRMED. ` +
-          `The customer WILL receive food. Do NOT refund this order. ` +
-          `(An earlier alert said it was neither confirmed nor refunded; that is now resolved.)`,
+          recoveredKind === "recovered_confirmed"
+            ? `UPDATE — order ${args.orderId} RECOVERED AUTOMATICALLY and was CONFIRMED. ` +
+              `The customer WILL receive food. Do NOT refund this order. ` +
+              `(An earlier alert said it was neither confirmed nor refunded; that is now resolved.)`
+            : `UPDATE — order ${args.orderId} RECOVERED AUTOMATICALLY and was REFUNDED (compensated). ` +
+              `The customer has already been refunded and will NOT receive food. ` +
+              `No further refund is due and automatic confirmation is withheld — do not confirm this order. ` +
+              `(An earlier alert said it was neither confirmed nor refunded; that is now resolved.)`,
         orderId: args.orderId,
         razorpayPaymentId: args.paymentId,
       },
       {
         requireAlertDelivery: true,
-        snapshotId: `err_capture_recovered_${args.orderId}`,
+        snapshotId:
+          recoveredKind === "recovered_confirmed"
+            ? `err_capture_recovered_${args.orderId}`
+            : `err_capture_recovered_compensated_${args.orderId}`,
       }
     );
     delivered = true;
@@ -940,7 +958,7 @@ async function deliverRecoveredConfirmedAlert(args: {
             ? {
                 ...currentDelivery,
                 state: "delivered",
-                alertKind: "recovered_confirmed",
+                alertKind: recoveredKind,
                 attempts: claimedAttempt,
                 deliveredAtMs: Date.now(),
                 lastError: null,
@@ -950,7 +968,7 @@ async function deliverRecoveredConfirmedAlert(args: {
             : {
                 ...currentDelivery,
                 state: "pending",
-                alertKind: "recovered_confirmed",
+                alertKind: recoveredKind,
                 attempts: claimedAttempt,
                 lastError: failureCode || "ALERT_DELIVERY_FAILED",
                 leaseUntilMs: 0,
@@ -1179,7 +1197,7 @@ type DeliveryRecord = {
    * follow-up that says the order was fulfilled, so a retry can never confuse it
    * with the original "stuck decision" page.
    */
-  alertKind?: "stuck_decision" | "recovered_confirmed" | "refund_exhausted";
+  alertKind?: "stuck_decision" | "recovered_confirmed" | "recovered_compensated" | "refund_exhausted";
 };
 
 function deliveryOf(caseData: any): DeliveryRecord {
@@ -1636,7 +1654,7 @@ export async function recoverStuckCaptureFulfilments(
       const caseData = ((typeof caseDoc?.data === "function" ? caseDoc.data() : caseDoc) ||
         {}) as any;
       const delivery = deliveryOf(caseData);
-      if (delivery.alertKind !== "recovered_confirmed") continue;
+      if (delivery.alertKind !== "recovered_confirmed" && delivery.alertKind !== "recovered_compensated") continue;
       if (caseData.status !== "needs_review") continue;
       if (Number(delivery.nextAttemptAtMs) > nowMs) {
         stats.escalationPending += 1;
@@ -1752,6 +1770,12 @@ export async function recoverStuckCaptureFulfilments(
           stats.completed += 1;
           // The sale is over and the money went back: return the coupon slot.
           await settleRecoveredCaptureCoupon(orderId, paymentId, order);
+          await clearCaptureStallOnRecovery({
+            orderId,
+            paymentId,
+            outcome: "compensated",
+            nowMs,
+          });
           continue;
         }
         if (outcome.outcome === "refund_exhausted") {

@@ -249,31 +249,38 @@ export async function confirmPendingCancelFromProvider(
 ): Promise<boolean> {
   try {
     const orderRef = db.collection("orders").doc(orderId);
-    const snap = await orderRef.get();
-    if (!snap.exists) return false;
-    const order = (snap.data() || {}) as any;
-    const record = order.dispatchPendingCancel;
-    if (!pendingCancelMatchesBooking(record, provider, providerOrderId)) {
-      // A stale/normalized mismatch is not proof about THIS record.
-      if (expectedProviderOrderId != null) {
-        if (!pendingCancelMatchesBooking(record, provider, expectedProviderOrderId)) return false;
-      } else {
-        return false;
+    // Read-match-write must be atomic: a non-transactional read here would
+    // clobber a concurrent retry/staff/new-cancel write to the whole
+    // dispatchPendingCancel map when the confirmation lands. Firestore
+    // retries the transaction on contention, re-running this fresh check.
+    return await db.runTransaction(async (tx) => {
+      const snap = await tx.get(orderRef);
+      if (!snap.exists) return false;
+      const order = (snap.data() || {}) as any;
+      const record = order.dispatchPendingCancel;
+      if (!pendingCancelMatchesBooking(record, provider, providerOrderId)) {
+        // A stale/normalized mismatch is not proof about THIS record.
+        if (expectedProviderOrderId != null) {
+          if (!pendingCancelMatchesBooking(record, provider, expectedProviderOrderId)) return false;
+        } else {
+          return false;
+        }
       }
-    }
-    if ((order.dispatchPendingCancel?.state || "") === "confirmed") return false;
-    await orderRef.set(
-      {
-        dispatchPendingCancel: buildPendingCancelConfirmation(
-          order.dispatchPendingCancel as PendingDispatchCancel,
-          confirmedBy,
-          null
-        ),
-        updatedAt: FieldValue.serverTimestamp(),
-      },
-      { merge: true }
-    );
-    return true;
+      if ((order.dispatchPendingCancel?.state || "") === "confirmed") return false;
+      tx.set(
+        orderRef,
+        {
+          dispatchPendingCancel: buildPendingCancelConfirmation(
+            order.dispatchPendingCancel as PendingDispatchCancel,
+            confirmedBy,
+            null
+          ),
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+      return true;
+    });
   } catch (err: any) {
     console.warn(
       `[Dispatch Cancel] could not record provider confirmation for order ${orderId}:`,

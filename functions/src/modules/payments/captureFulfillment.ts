@@ -864,8 +864,12 @@ export async function guardCaptureFulfillment(args: {
         capturedAmountPaise: args.capturedAmountPaise,
       });
       return {
-        outcome: "refund_failed",
-        detail: "second capture parked for manual refund",
+        // TERMINAL for the webhook: the second capture is durably parked for a
+        // manual refund. Reporting `refund_failed` made every redelivery 500
+        // and eventually disabled the whole webhook, while no retry could ever
+        // succeed (the gate is keyed to the first payment).
+        outcome: "already_compensated",
+        state: claim.state,
       };
     }
     // Only a PROVEN refund is "compensated". A refund that is pending or whose

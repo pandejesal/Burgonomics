@@ -25,6 +25,8 @@ import {
   type CashCompletionAfterStatement,
 } from "../settlements/cashCompletion";
 import { counterCashCollectedPatch } from "./counterCash.service";
+import { cashCollectedPatch } from "./deliveryHandover.service";
+import { cashDuePaiseOrNull } from "../settlements/cashEvidence";
 import {
   counterUpiCompletionAfterStatementInTx,
   counterUpiCompletionAuditRecord,
@@ -470,6 +472,31 @@ export async function bumpOrderStatus(params: BumpOrderStatusParams) {
         if (counterUpiStatementFlag) {
           Object.assign(writePayload, counterUpiCompletionFlagPatch(counterUpiStatementFlag));
           tx.set(counterUpiCompletionAuditRef(counterUpiStatementFlag), counterUpiCompletionAuditRecord(counterUpiStatementFlag));
+        }
+      }
+    }
+    // Brand-admin DELIVERED override on a COD delivery: branch callers are
+    // rejected above (DELIVERY_OTP_REQUIRED), so reaching DELIVERED here is
+    // the override/trusted-internal lane — and it bypassed the cash
+    // hand-over stamp entirely (only PICKED_UP/COMPLETED ran it), leaving
+    // collected cash unrecorded and the settlement month at placement.
+    // Run the same COD completion verifyDeliveryOtp runs, in THIS
+    // transaction, before the DELIVERED write.
+    if (finalMeta.code === "DELIVERED" && canonical === "delivered" && freshOrder.paymentChannel === "cash") {
+      const completedAtMs = Date.now();
+      const stampedDue = Number(freshOrder.cashDuePaise);
+      const due = Number.isSafeInteger(stampedDue) && stampedDue >= 0 ? stampedDue : cashDuePaiseOrNull(freshOrder);
+      const deliveryCashPatch = due === null ? {} : cashCollectedPatch({ ...freshOrder, cashDuePaise: due }, completedAtMs);
+      if (Object.keys(deliveryCashPatch).length > 0) {
+        try {
+          statementFlag = await cashCompletionAfterStatementInTx(tx, freshOrder, completedAtMs, orderRef.id);
+        } catch (err: any) {
+          console.error(`[Settlements] Statement check failed for COD hand-over ${orderId}:`, err?.message || err);
+        }
+        Object.assign(writePayload, deliveryCashPatch);
+        if (statementFlag) {
+          Object.assign(writePayload, cashCompletionFlagPatch(statementFlag));
+          tx.set(cashCompletionAuditRef(statementFlag), cashCompletionAuditRecord(statementFlag));
         }
       }
     }

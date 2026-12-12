@@ -1860,6 +1860,9 @@ export async function settleCouponObligation(
  *    `reconcileCouponOnCapture`, the conservative answer when the slot can no
  *    longer be proven ours to return. A committed slot on refunded money is
  *    recorded in `coupon_conflicts` for a human.
+ *  - the release THROWS (a datastore fault, not a proven version move) →
+ *    neither reconcile nor commit: alert, note a retryable conflict, and
+ *    leave the obligation `pending` for a later sweep.
  *  - already `committed` / `released`  → nothing to settle.
  *
  * Never leaves a bound slot `reserved` with no resolution: every branch either
@@ -1911,20 +1914,51 @@ export async function settleCouponOnTerminalRefund(
   // Gateway-bound: release through the version fence, which bumps the
   // redemption AND the binding in one transaction so a stale capture cannot
   // settle against the generation that no longer exists.
-  const boundReleased = await releaseExpiredGatewaySlot({
-    orderId,
-    gatewayOrderId: redemption.gatewayOrderId,
-    slotId: id,
-    version: Number(redemption.version) || 0,
-    nowMs,
-    releaseReason: "capture_refunded_terminal",
-  }).catch((err: any) => {
-    console.warn(
-      `[Coupons] terminal-refund release failed for ${orderId}:`,
+  let boundReleased: "released" | "noop" | "mismatch";
+  try {
+    boundReleased = await releaseExpiredGatewaySlot({
+      orderId,
+      gatewayOrderId: redemption.gatewayOrderId,
+      slotId: id,
+      version: Number(redemption.version) || 0,
+      nowMs,
+      releaseReason: "capture_refunded_terminal",
+    });
+  } catch (err: any) {
+    // A datastore fault is NOT proof the generation moved. Treating this
+    // throw as "mismatch" fell through to `reconcileCouponOnCapture`, which
+    // committed the coupon on money that was just refunded. Instead: alert,
+    // leave a retryable (non-terminal) conflict note, and leave the
+    // obligation `pending` so a later sweep settles it once reads recover.
+    const { code: firestoreCode } = classifyFirestoreError(err);
+    const codeDisplay = firestoreCode ?? "unknown";
+    console.error(
+      `[Coupons] terminal-refund release failed for ${orderId} (code ${codeDisplay}):`,
       err?.message || err
     );
-    return "mismatch" as const;
-  });
+    await writeConflictRow(id, redemption, "coupon_settlement_release_failed", {
+      readErrorCode: firestoreCode ?? null,
+      firestoreCode: firestoreCode ?? null,
+      detail: String(err?.message || err).slice(0, 200),
+    });
+    await captureErrorSnapshot(
+      {
+        source: "payments",
+        severity: "high",
+        message: `Coupon terminal-refund settlement release failed for order ${orderId} (Firestore code ${codeDisplay}) — obligation left pending for retry`,
+        orderId,
+        context: {
+          firestoreCode: codeDisplay,
+          readErrorCode: firestoreCode ?? null,
+          reason: "coupon_settlement_release_failed",
+          releaseReason: "capture_refunded_terminal",
+        },
+        errorStack: err?.stack,
+      },
+      { snapshotId: `err_coupon_terminal_refund_release_${id}` }
+    ).catch(() => undefined);
+    return "flagged";
+  }
   if (boundReleased === "released") return "released";
 
   // The generation moved (or the binding is gone): returning the slot is no

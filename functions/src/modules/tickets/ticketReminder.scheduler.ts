@@ -405,7 +405,6 @@ export async function checkTicketInactivityReminders(): Promise<{
       try {
         await commitTicketWrite(pending.ref, {
           branchReminderSent: true,
-          lastActivityAt: FieldValue.serverTimestamp(),
           updatedAt: FieldValue.serverTimestamp(),
         });
       } catch (err: any) {

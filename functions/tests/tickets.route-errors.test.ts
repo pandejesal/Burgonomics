@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { serviceError } from "../src/core/errors";
 import { ticketErrorResponse } from "../src/modules/tickets/ticketRouteErrors";
@@ -89,4 +91,21 @@ describe("/tickets/resolve(+Note) error mapping", () => {
       code: "TICKET_RESOLUTION_FAILED",
     });
   });
+});
+
+describe("/tickets/resolve(+Note) route role wiring", () => {
+  const src = readFileSync(resolve(__dirname, "../src/index.ts"), "utf8").replace(/\r\n/g, "\n");
+
+  // branch_staff is denied /tickets in the partner app and RBAC assigns
+  // resolution to branch_owner; the route must not re-admit branch_staff.
+  it.each(["/tickets/resolve", "/tickets/resolveNote"])(
+    "%s excludes branch_staff and keeps branch_owner",
+    (route) => {
+      const start = src.indexOf(`app.post(\n  "${route}"`);
+      expect(start).toBeGreaterThan(-1);
+      const block = src.slice(start, start + 600);
+      expect(block).toContain('requireRole(["brand_owner", "developer", "support", "branch_owner"])');
+      expect(block).not.toContain('"branch_staff"');
+    }
+  );
 });

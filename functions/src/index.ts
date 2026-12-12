@@ -3107,7 +3107,7 @@ app.post("/tickets/message", requireAuthWithStaffRegistryScope, validateBody(tic
 app.post(
   "/tickets/resolve",
   requireAuth,
-  requireRole(["brand_owner", "developer", "support", "branch_owner", "branch_staff"]),
+  requireRole(["brand_owner", "developer", "support", "branch_owner"]),
   validateBody(resolveTicketSchema),
   async (req: AuthenticatedRequest, res) => {
     try {
@@ -3164,7 +3164,7 @@ app.post(
 app.post(
   "/tickets/resolveNote",
   requireAuth,
-  requireRole(["brand_owner", "developer", "support", "branch_owner", "branch_staff"]),
+  requireRole(["brand_owner", "developer", "support", "branch_owner"]),
   validateBody(resolveNoteSchema),
   async (req: AuthenticatedRequest, res) => {
     try {
@@ -4464,6 +4464,10 @@ export const sweepStaleAdmissionReceiptsJob = onSchedule(
 // the branch document. See modules/branches/branchSecrets.ts.
 export { onBranchWrittenSecretsMirror } from "./modules/branches";
 export { onComboProductCreatedStampRestId } from "./modules/products/comboRestIdTrigger";
+// Direct client staff 86s land without the stockVersion bump every server
+// writer makes; this trigger fences them so a stale menu merge cannot re-list
+// an item whose POS push failed. See modules/products/stockVersionTrigger.
+export { onProductStockVersionBump } from "./modules/products/stockVersionTrigger";
 
 // A5/rule C: a Partner brand-directory save FULL-REPLACES `admin_stores/{id}`
 // with the public projection, which drops the staff-close override and can

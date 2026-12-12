@@ -1111,6 +1111,7 @@ export async function runMonthlySettlementScheduler(
         string,
         { monthKey: string; lastAttemptAtMs: number }
       >();
+      const gapKeys = new Set<string>();
       const monthAfter = (key: string): string => {
         const [y, m] = key.split("-").map(Number);
         const d = new Date(Date.UTC(y, m, 1));
@@ -1129,10 +1130,28 @@ export async function runMonthlySettlementScheduler(
         for (let i = 0; i < 36; i++) {
           next = monthAfter(next);
           if (next >= targetMonthKey) break;
-          if (!candidates.has(next)) {
-            candidates.set(next, { monthKey: next, lastAttemptAtMs: 0 });
-          }
+          gapKeys.add(next);
         }
+      }
+      // A gap month that ALREADY completed must not be re-added with a fake
+      // timestamp 0 — that would win every rotation and no-op forever. Read
+      // each gap run doc (bounded) and only queue the unfinished/absent ones.
+      if (gapKeys.size > 0) {
+        const keys = [...gapKeys];
+        const refs = keys.map((k) => db.collection("settlement_runs").doc(k));
+        const snaps: any[] =
+          typeof (db as any).getAll === "function"
+            ? await (db as any).getAll(...refs)
+            : await Promise.all(refs.map((r) => r.get().catch(() => null)));
+        snaps.forEach((snap, i) => {
+          const data = snap?.exists ? snap.data() : null;
+          if (!data || data.completed !== true) {
+            candidates.set(keys[i], {
+              monthKey: keys[i],
+              lastAttemptAtMs: Number((data as any)?.lastAttemptAtMs) || 0,
+            });
+          }
+        });
       }
       const targetSnap: any = await db
         .collection("settlement_runs")

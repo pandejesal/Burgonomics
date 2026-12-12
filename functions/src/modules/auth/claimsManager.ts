@@ -283,6 +283,9 @@ export async function setUserCustomClaims(
     claimsUpdatedAt: FieldValue.serverTimestamp(),
     updatedAt: FieldValue.serverTimestamp(),
   };
+  // Never persist a raw PIN on users/{uid}: only hashedPin/pinSet may be
+  // stored there. Strip any raw `pin` from the payload before the write.
+  delete (profileFields as { pin?: unknown }).pin;
   const userProfileRef = db.collection("users").doc(targetUid);
   try {
     await userProfileRef.create({ ...profileFields, active: true });

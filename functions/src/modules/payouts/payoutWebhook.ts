@@ -234,16 +234,52 @@ export async function handleRazorpayXPayoutWebhook(
     }
 
     // Amount verification (fail closed: never settle a mismatched amount).
-    if (typeof entity.amount === "number" && entity.amount !== record.amountPaise) {
-      await parkPayoutAmountMismatch({
-        firestore,
-        parkDocId: `ump_payout_${eventId}`,
-        context: event,
-        eventId,
-        payoutRecord: record,
-        razorpayPayoutId: entity.id,
-        gatewayAmountPaise: entity.amount,
-      });
+    // A processed event without a numeric amount cannot be cross-checked, so
+    // park it as a mismatch rather than settling on the signed event alone.
+    const gatewayAmountPaise =
+      typeof entity.amount === "number" && Number.isFinite(entity.amount)
+        ? entity.amount
+        : null;
+    const entityStatus =
+      typeof entity.status === "string" ? entity.status.trim().toLowerCase() : "";
+    const isProcessedEvent = event === "payout.processed" || entityStatus === "processed";
+    const amountMismatch =
+      gatewayAmountPaise === null
+        ? isProcessedEvent
+        : gatewayAmountPaise !== record.amountPaise;
+    if (amountMismatch) {
+      if (gatewayAmountPaise !== null) {
+        await parkPayoutAmountMismatch({
+          firestore,
+          parkDocId: `ump_payout_${eventId}`,
+          context: event,
+          eventId,
+          payoutRecord: record,
+          razorpayPayoutId: entity.id,
+          gatewayAmountPaise,
+        });
+      } else {
+        await captureErrorSnapshot({
+          source: "payments",
+          severity: "high",
+          message: `RazorpayX ${event} amount mismatch for ${record.id}: gateway=missing/non-numeric pa vs record=${record.amountPaise}pa — parked`,
+          branchId: record.branchId,
+        }).catch(() => undefined);
+        await firestore.collection("unmatched_payments").doc(`ump_payout_${eventId}`).set(
+          {
+            eventId,
+            event,
+            payoutRecordId: record.id,
+            razorpayPayoutId: entity.id,
+            gatewayAmountPaise: null,
+            expectedAmountPaise: record.amountPaise,
+            receivedAt: FieldValue.serverTimestamp(),
+            status: "needs_review",
+            reason: "payout_amount_mismatch",
+          },
+          { merge: true }
+        );
+      }
       await auditDocRef.set(
         { eventId, event, completedAt: FieldValue.serverTimestamp() },
         { merge: true }
