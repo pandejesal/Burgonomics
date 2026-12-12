@@ -152,6 +152,36 @@ export const INDEX_SHAPES = [
     purpose: "partner branch ratings read: newest ratings for one branch, bounded by limit",
     source: "src/modules/ratings/ratingsReadService.ts",
   },
+  {
+    id: "coupon_redemptions_code_reserved_at_ms_desc",
+    collection: "coupon_redemptions",
+    filters: [
+      { field: "code", op: "==", value: "__verify_indexes_no_such_code__" },
+    ],
+    orderBy: { field: "reservedAtMs", direction: "desc" },
+    purpose: "staff coupon usage panel: newest redemptions for one code",
+    source: "src/modules/coupons/couponService.ts",
+  },
+  {
+    id: "petpooja_sync_logs_store_id_created_at_desc",
+    collection: "petpooja_sync_logs",
+    filters: [
+      { field: "storeId", op: "==", value: "__verify_indexes_no_such_store__" },
+    ],
+    orderBy: { field: "createdAt", direction: "desc" },
+    purpose: "Petpooja status badge: newest sync log per store",
+    source: "src/modules/petpooja/status.ts",
+  },
+  {
+    id: "branch_secrets_petpooja_store_id_branch_id_asc",
+    collection: "branch_secrets",
+    filters: [
+      { field: "petpoojaStoreId", op: "==", value: "__verify_indexes_no_such_store__" },
+    ],
+    orderBy: { field: "branchId", direction: "asc" },
+    purpose: "outlet binding lookup by verified Petpooja store id",
+    source: "src/modules/branches/branchSecrets.ts",
+  },
 ];
 
 const USAGE = `Firestore composite-index preflight for the Burgonomics Functions backend.
