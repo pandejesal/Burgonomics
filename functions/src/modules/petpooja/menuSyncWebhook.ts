@@ -1691,6 +1691,15 @@ export function extractMenuRestId(payload: any): string | null {
   const explicit = p.rest_id || p.res_id || p.restID || p.restId;
   if (explicit) return String(explicit);
 
+  // SECURITY: the auth gate (`extractPetpoojaWebhookRestId`) validates the
+  // per-outlet bearer token against the TOP-LEVEL restaurant id. Reading the
+  // nested `menusharingcode` first let a body carry outlet A's top-level id
+  // (A's token passes) and outlet B's nested code (B's catalogue is written).
+  // Keep the same precedence as auth: the top-level outlet id wins.
+  const topLevelRestaurantId =
+    p.restaurantid ?? p.restaurantId ?? p.restaurant_id;
+  if (topLevelRestaurantId) return String(topLevelRestaurantId);
+
   const restaurants = Array.isArray(p.restaurants) ? p.restaurants : [];
   for (const r of restaurants) {
     const details = r?.details || {};
