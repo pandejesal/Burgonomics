@@ -813,6 +813,8 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
     payload: Record<string, any>;
     hasSnapshot: boolean;
     snapshotVersion: number;
+    /** Pre-run `inStock`, to detect an UNBUMPED (client) 86 landing mid-sync. */
+    snapshotInStock?: unknown;
     /** True only when this write was counted in `trustedInStockTrueCount`. */
     countedInStock: boolean;
     /** False for keep/unknown writes after a failed pre-run read: never counted. */
@@ -847,9 +849,22 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
             : typeof snap?.data === "function"
               ? snap.data()
               : undefined;
-        if (fresh && Number(fresh.stockVersion || 0) !== pending.snapshotVersion) {
+        // A staff 86 is a plain client write and cannot bump `stockVersion`, so
+        // a version-only fence loses a 86 that landed between the snapshot and
+        // this transaction (the async version trigger commits later). Compare
+        // the AVAILABILITY field too: any change since the snapshot means
+        // somebody else owns the stock state now — preserve it.
+        const stockMovedWithoutVersion =
+          fresh && pending.snapshotInStock !== fresh.inStock;
+        if (
+          fresh &&
+          (Number(fresh.stockVersion || 0) !== pending.snapshotVersion ||
+            stockMovedWithoutVersion)
+        ) {
           const payload = { ...pending.payload };
           delete payload.inStock;
+          delete payload.isAvailable;
+          delete payload.available;
           tx.set(pending.ref, payload, { merge: true });
           return { preserved: true, freshInStock: fresh.inStock };
         }
@@ -1110,6 +1125,7 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       payload: productPayload,
       hasSnapshot: currentStockVersionByItemId.has(rawItemId),
       snapshotVersion: currentStockVersionByItemId.get(rawItemId) ?? 0,
+      snapshotInStock: currentStockByItemId.get(rawItemId),
       countedInStock: stockVerdictIsTrusted && inStock,
       stockVerdictTrusted: stockVerdictIsTrusted,
     });

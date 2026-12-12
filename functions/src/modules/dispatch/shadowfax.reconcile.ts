@@ -991,6 +991,67 @@ async function deliverManualCancelAlert(params: {
   }
 }
 
+function normalizedCancelBookingId(value: unknown): string {
+  if (value === null || value === undefined) return "";
+  const text = (typeof value === "string" ? value : String(value)).trim();
+  return /^\d+$/.test(text) ? text.replace(/^0+(?=\d)/, "") : text;
+}
+
+function cancelRecordMatchesBooking(
+  record: any,
+  provider: string,
+  providerOrderId: string
+): boolean {
+  if (!record || typeof record !== "object") return false;
+  if (String(record.provider ?? "") !== provider) return false;
+  const expected = normalizedCancelBookingId(record.providerOrderId);
+  const actual = normalizedCancelBookingId(providerOrderId);
+  return expected !== "" && expected === actual;
+}
+
+function cancelRecordAttempts(record: any): number {
+  return typeof record?.attempts === "number" && Number.isFinite(record.attempts)
+    ? record.attempts
+    : 0;
+}
+
+/**
+ * A fresh `dispatchPendingCancel` record blocks writing a NEW record for
+ * `provider`/`providerOrderId` when it is already `confirmed` for that exact
+ * booking (never downgrade it), or when it is an unconfirmed record for a
+ * DIFFERENT booking/provider (a newer cancellation this stale write must not
+ * clobber). A confirmed record for a different booking does not block: the
+ * replacement could only have been booked after that confirmation.
+ */
+function freshCancelConflict(
+  record: any,
+  provider: string,
+  providerOrderId: string
+): "confirmed" | "superseded" | null {
+  if (!record || typeof record !== "object") return null;
+  if (cancelRecordMatchesBooking(record, provider, providerOrderId)) {
+    return record.state === "confirmed" ? "confirmed" : null;
+  }
+  return record.state === "confirmed" ? null : "superseded";
+}
+
+/**
+ * Every `dispatchPendingCancel` read-modify-write below runs in a transaction
+ * and is built from the FRESH record, never from a scan snapshot: a staff
+ * confirmation, a provider webhook, or a newer cancellation that lands while
+ * a provider call is in flight must win over this writer's stale copy.
+ */
+async function runCancelTransaction<T>(apply: (tx: any) => Promise<T>): Promise<T> {
+  if (db && typeof (db as any).runTransaction === "function") {
+    return await (db as any).runTransaction(apply);
+  }
+  // Test shims without transactions: the same rules on one fresh read.
+  return apply({
+    get: (ref: any) => ref.get(),
+    set: (ref: any, payload: any, opts?: any) => ref.set(payload, opts),
+  });
+}
+
 /**
  * Records the cancel intent and makes ONE bounded attempt.
  *
@@ -1041,29 +1102,49 @@ export async function recordAndAttemptProviderCancel(params: {
       reason,
       requestedBy,
     });
-    await orderRef.set(
-      {
-        dispatchPendingCancel: base,
-        dispatchCancelAlert: {
-          code: "DISPATCH_CANCEL_MANUAL_REQUIRED",
-          provider,
-          providerOrderId,
-          reason,
-          requestedBy,
-          message: manualCancelInstruction(provider, providerOrderId),
-          // A8-3: honest delivery state. `alerted` is true only when the push
-          // was actually handed to the staff channel (or was already delivered
-          // for this booking); a branch-less order records `false` and escalates
-          // through the snapshot instead of pretending it rang.
-          alerted: delivery.alerted,
-          alertChannel: delivery.channel,
-          alertReason: delivery.reason,
-          raisedAt: FieldValue.serverTimestamp(),
+    let conflict: "confirmed" | "superseded" | null = null;
+    let conflictAttempts = 0;
+    await runCancelTransaction(async (tx: any) => {
+      const snap = await tx.get(orderRef);
+      const fresh = snap?.exists ? snap.data() : undefined;
+      conflict = freshCancelConflict(
+        fresh?.dispatchPendingCancel,
+        provider,
+        providerOrderId
+      );
+      conflictAttempts = cancelRecordAttempts(fresh?.dispatchPendingCancel);
+      if (conflict) return;
+      tx.set(
+        orderRef,
+        {
+          dispatchPendingCancel: base,
+          dispatchCancelAlert: {
+            code: "DISPATCH_CANCEL_MANUAL_REQUIRED",
+            provider,
+            providerOrderId,
+            reason,
+            requestedBy,
+            message: manualCancelInstruction(provider, providerOrderId),
+            // A8-3: honest delivery state. `alerted` is true only when the push
+            // was actually handed to the staff channel (or was already delivered
+            // for this booking); a branch-less order records `false` and escalates
+            // through the snapshot instead of pretending it rang.
+            alerted: delivery.alerted,
+            alertChannel: delivery.channel,
+            alertReason: delivery.reason,
+            raisedAt: FieldValue.serverTimestamp(),
+          },
+          updatedAt: FieldValue.serverTimestamp(),
         },
-        updatedAt: FieldValue.serverTimestamp(),
-      },
-      { merge: true }
-    );
+        { merge: true }
+      );
+    });
+    if (conflict === "confirmed") {
+      return { state: "confirmed", attempts: conflictAttempts, lastError: null };
+    }
+    if (conflict === "superseded") {
+      return { state: "not_attempted", attempts: conflictAttempts, lastError: null };
+    }
     return { state: "pending", attempts: 0, lastError: null };
   }
 
@@ -1079,33 +1160,77 @@ export async function recordAndAttemptProviderCancel(params: {
       reason,
       requestedBy,
     });
-    await orderRef.set(
-      {
-        dispatchPendingCancel: { ...base, state: "dead_lettered", staffActionRequired: message },
-        dispatchCancelAlert: {
-          code: "DISPATCH_CANCEL_DEAD_LETTERED",
-          provider,
-          providerOrderId,
-          reason,
-          requestedBy,
-          message,
-          alerted: delivery.alerted,
-          alertChannel: delivery.channel,
-          alertReason: delivery.reason,
-          raisedAt: FieldValue.serverTimestamp(),
+    let conflict: "confirmed" | "superseded" | null = null;
+    let conflictAttempts = 0;
+    await runCancelTransaction(async (tx: any) => {
+      const snap = await tx.get(orderRef);
+      const fresh = snap?.exists ? snap.data() : undefined;
+      conflict = freshCancelConflict(
+        fresh?.dispatchPendingCancel,
+        provider,
+        providerOrderId
+      );
+      conflictAttempts = cancelRecordAttempts(fresh?.dispatchPendingCancel);
+      if (conflict) return;
+      tx.set(
+        orderRef,
+        {
+          dispatchPendingCancel: { ...base, state: "dead_lettered", staffActionRequired: message },
+          dispatchCancelAlert: {
+            code: "DISPATCH_CANCEL_DEAD_LETTERED",
+            provider,
+            providerOrderId,
+            reason,
+            requestedBy,
+            message,
+            alerted: delivery.alerted,
+            alertChannel: delivery.channel,
+            alertReason: delivery.reason,
+            raisedAt: FieldValue.serverTimestamp(),
+          },
+          updatedAt: FieldValue.serverTimestamp(),
         },
-        updatedAt: FieldValue.serverTimestamp(),
-      },
-      { merge: true }
-    );
+        { merge: true }
+      );
+    });
+    if (conflict === "confirmed") {
+      return { state: "confirmed", attempts: conflictAttempts, lastError: null };
+    }
+    if (conflict === "superseded") {
+      return { state: "not_attempted", attempts: conflictAttempts, lastError: null };
+    }
     return { state: "dead_lettered", attempts: 0, lastError: message };
   }
 
   // Write the intent BEFORE the call so a crash mid-call still leaves the trail.
-  await orderRef.set(
-    { dispatchPendingCancel: { ...base, state: "pending" } },
-    { merge: true }
-  );
+  // Transactional fresh-read fence: an already-confirmed record for this
+  // booking is never downgraded to `pending`, and an unconfirmed record for a
+  // different booking (a newer cancellation) is never overwritten — in both
+  // cases there is no provider call to make from this stale intent.
+  let conflict: "confirmed" | "superseded" | null = null;
+  let conflictAttempts = 0;
+  await runCancelTransaction(async (tx: any) => {
+    const snap = await tx.get(orderRef);
+    const fresh = snap?.exists ? snap.data() : undefined;
+    conflict = freshCancelConflict(
+      fresh?.dispatchPendingCancel,
+      "shadowfax",
+      providerOrderId
+    );
+    conflictAttempts = cancelRecordAttempts(fresh?.dispatchPendingCancel);
+    if (conflict) return;
+    tx.set(
+      orderRef,
+      { dispatchPendingCancel: { ...base, state: "pending" } },
+      { merge: true }
+    );
+  });
+  if (conflict === "confirmed") {
+    return { state: "confirmed", attempts: conflictAttempts, lastError: null };
+  }
+  if (conflict === "superseded") {
+    return { state: "not_attempted", attempts: conflictAttempts, lastError: null };
+  }
   return await attemptPendingProviderCancel(orderId, providerOrderId, base);
 }
 
@@ -1119,69 +1244,175 @@ async function attemptPendingProviderCancel(
   base: PendingDispatchCancel
 ): Promise<PendingCancelAttemptResult> {
   const orderRef = db.collection("orders").doc(orderId);
-  const attempts = (typeof base.attempts === "number" ? base.attempts : 0) + 1;
   const now = FieldValue.serverTimestamp();
+
+  // Fresh-read fence BEFORE the wire call: `base` may be a stale scan
+  // snapshot. A record confirmed (staff/provider), dead-lettered, replaced by
+  // a different booking, or removed since that snapshot must not be acted on
+  // — and its map must never be rewritten from the stale copy afterwards.
+  let preCallOutcome: PendingCancelAttemptResult | null = null;
+  await runCancelTransaction(async (tx: any) => {
+    const snap = await tx.get(orderRef);
+    const fresh = snap?.exists ? snap.data() : undefined;
+    const existing = fresh?.dispatchPendingCancel;
+    if (!cancelRecordMatchesBooking(existing, "shadowfax", providerOrderId)) {
+      preCallOutcome = {
+        state: "not_attempted",
+        attempts: cancelRecordAttempts(existing),
+        lastError: null,
+      };
+      return;
+    }
+    if (existing.state === "confirmed") {
+      preCallOutcome = {
+        state: "confirmed",
+        attempts: cancelRecordAttempts(existing),
+        lastError: null,
+      };
+    } else if (existing.state === "dead_lettered") {
+      preCallOutcome = {
+        state: "dead_lettered",
+        attempts: cancelRecordAttempts(existing),
+        lastError: typeof existing.lastError === "string" ? existing.lastError : null,
+      };
+    }
+  });
+  if (preCallOutcome) return preCallOutcome;
+
   try {
     await cancelShadowfaxOrder(providerOrderId, "Cancelled by restaurant");
-    const confirmed = buildPendingCancelConfirmation(
-      { ...base, attempts, state: "pending" },
-      "provider_cancel",
-      null
-    );
-    await orderRef.set(
-      {
-        dispatchPendingCancel: confirmed,
-        dispatchCancelAlert: null,
-        updatedAt: now,
-      },
-      { merge: true }
-    );
-    return { state: "confirmed", attempts, lastError: null };
-  } catch (err: any) {
-    const message = String(err?.message || err).slice(0, 300);
-    const deadLettered = attempts >= SHADOWFAX_MAX_CANCEL_ATTEMPTS;
-    const staffActionRequired = deadLettered
-      ? `${manualCancelInstruction("shadowfax", providerOrderId)} Automatic retries have stopped.`
-      : null;
-    try {
-      await orderRef.set(
+    // Outcome write in a transaction, built from the FRESH record: a staff or
+    // provider confirmation that landed during the call is never downgraded,
+    // and a newer record for another booking is never overwritten.
+    let outcome: PendingCancelAttemptResult = {
+      state: "not_attempted",
+      attempts: cancelRecordAttempts(base),
+      lastError: null,
+    };
+    await runCancelTransaction(async (tx: any) => {
+      const snap = await tx.get(orderRef);
+      const fresh = snap?.exists ? snap.data() : undefined;
+      const existing = fresh?.dispatchPendingCancel as PendingDispatchCancel | undefined;
+      if (!cancelRecordMatchesBooking(existing, "shadowfax", providerOrderId)) {
+        outcome = {
+          state: "not_attempted",
+          attempts: cancelRecordAttempts(existing),
+          lastError: null,
+        };
+        return;
+      }
+      if (existing!.state === "confirmed") {
+        outcome = {
+          state: "confirmed",
+          attempts: cancelRecordAttempts(existing),
+          lastError: null,
+        };
+        return;
+      }
+      const attempts = cancelRecordAttempts(existing) + 1;
+      const confirmed = buildPendingCancelConfirmation(
+        { ...existing!, attempts, state: "pending" },
+        "provider_cancel",
+        null
+      );
+      tx.set(
+        orderRef,
         {
-          dispatchPendingCancel: {
-            ...base,
-            state: deadLettered ? "dead_lettered" : "pending",
-            attempts,
-            lastAttemptAt: now,
-            lastError: message,
-            staffActionRequired,
-          },
-          dispatchCancelAlert: {
-            code: deadLettered ? "DISPATCH_CANCEL_DEAD_LETTERED" : "DISPATCH_CANCEL_PENDING",
-            provider: "shadowfax",
-            providerOrderId,
-            reason: base.reason,
-            requestedBy: base.requestedBy,
-            message: deadLettered
-              ? `A rider may still be driving to order ${orderId.slice(0, 8)}: the Shadowfax cancellation failed ${attempts} times (${message}). Cancel it in the Shadowfax dashboard now.`
-              : `A rider may still be driving to order ${orderId.slice(0, 8)}: the Shadowfax cancellation failed (${message}). It is retried every 5 minutes.`,
-            raisedAt: now,
-          },
+          dispatchPendingCancel: confirmed,
+          dispatchCancelAlert: null,
           updatedAt: now,
         },
         { merge: true }
       );
+      outcome = { state: "confirmed", attempts, lastError: null };
+    });
+    return outcome;
+  } catch (err: any) {
+    const message = String(err?.message || err).slice(0, 300);
+    // Fallback outcome if the recording transaction itself fails: the base
+    // snapshot count, exactly as this path behaved before — never a throw.
+    const fallbackAttempts =
+      (typeof base.attempts === "number" ? base.attempts : 0) + 1;
+    let outcome: PendingCancelAttemptResult = {
+      state:
+        fallbackAttempts >= SHADOWFAX_MAX_CANCEL_ATTEMPTS ? "dead_lettered" : "pending",
+      attempts: fallbackAttempts,
+      lastError: message,
+    };
+    let deadLettered = false;
+    try {
+      await runCancelTransaction(async (tx: any) => {
+        const snap = await tx.get(orderRef);
+        const fresh = snap?.exists ? snap.data() : undefined;
+        const existing = fresh?.dispatchPendingCancel as PendingDispatchCancel | undefined;
+        if (!cancelRecordMatchesBooking(existing, "shadowfax", providerOrderId)) {
+          outcome = {
+            state: "not_attempted",
+            attempts: cancelRecordAttempts(existing),
+            lastError: message,
+          };
+          return;
+        }
+        if (existing!.state === "confirmed") {
+          // Staff/provider proof landed while our call failed: it wins, and
+          // a failed attempt must never downgrade it back to pending.
+          outcome = {
+            state: "confirmed",
+            attempts: cancelRecordAttempts(existing),
+            lastError: null,
+          };
+          return;
+        }
+        const attempts = cancelRecordAttempts(existing) + 1;
+        deadLettered = attempts >= SHADOWFAX_MAX_CANCEL_ATTEMPTS;
+        const staffActionRequired = deadLettered
+          ? `${manualCancelInstruction("shadowfax", providerOrderId)} Automatic retries have stopped.`
+          : null;
+        tx.set(
+          orderRef,
+          {
+            dispatchPendingCancel: {
+              ...existing!,
+              state: deadLettered ? "dead_lettered" : "pending",
+              attempts,
+              lastAttemptAt: now,
+              lastError: message,
+              staffActionRequired,
+            },
+            dispatchCancelAlert: {
+              code: deadLettered ? "DISPATCH_CANCEL_DEAD_LETTERED" : "DISPATCH_CANCEL_PENDING",
+              provider: "shadowfax",
+              providerOrderId,
+              reason: existing!.reason,
+              requestedBy: existing!.requestedBy,
+              message: deadLettered
+                ? `A rider may still be driving to order ${orderId.slice(0, 8)}: the Shadowfax cancellation failed ${attempts} times (${message}). Cancel it in the Shadowfax dashboard now.`
+                : `A rider may still be driving to order ${orderId.slice(0, 8)}: the Shadowfax cancellation failed (${message}). It is retried every 5 minutes.`,
+              raisedAt: now,
+            },
+            updatedAt: now,
+          },
+          { merge: true }
+        );
+        outcome = {
+          state: deadLettered ? "dead_lettered" : "pending",
+          attempts,
+          lastError: message,
+        };
+      });
     } catch (writeErr: any) {
       console.error(
         `[Shadowfax Cancel] could not record the failed cancellation for order ${orderId}:`,
         writeErr?.message || writeErr
       );
     }
-    if (deadLettered) {
+    if (deadLettered && outcome.state === "dead_lettered") {
       try {
         const { captureErrorSnapshot } = await import("../../core/errors");
         await captureErrorSnapshot({
           source: "dispatch",
           severity: "high",
-          message: `Shadowfax cancellation dead-lettered for order ${orderId} after ${attempts} attempts — a rider may still be en route; cancel it in the dashboard`,
+          message: `Shadowfax cancellation dead-lettered for order ${orderId} after ${outcome.attempts} attempts — a rider may still be en route; cancel it in the dashboard`,
           orderId,
           context: { provider: "shadowfax", providerOrderId },
         });
@@ -1189,7 +1420,7 @@ async function attemptPendingProviderCancel(
         // Alert best-effort: the order document already carries the flag.
       }
     }
-    return { state: deadLettered ? "dead_lettered" : "pending", attempts, lastError: message };
+    return outcome;
   }
 }
 

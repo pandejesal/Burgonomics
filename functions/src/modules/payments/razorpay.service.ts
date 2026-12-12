@@ -300,9 +300,15 @@ export function classifyRefundFailure(err: any): {
   if (Number.isFinite(status) && status === 409) {
     return { claimReleased: false, reason: "gateway_conflict_unresolved_409" };
   }
+  // 408 proves only that the response did not arrive in time — the gateway may
+  // have created the refund. Releasing the claim let a retry with a NEW request
+  // id mint a new idempotency key and refund the same capture twice.
+  if (Number.isFinite(status) && status === 408) {
+    return { claimReleased: false, reason: "gateway_timeout_unresolved_408" };
+  }
   if (Number.isFinite(status) && status >= 400 && status < 500) {
-    // A 4xx with a retryable-signal body (rate limit / lock) is still a
-    // rejection: the gateway did not create a refund. 408/429 included.
+    // A real 4xx rejection (rate limit / lock / validation) means the gateway
+    // did not create a refund; the claim may be released.
     return { claimReleased: true, reason: `gateway_rejected_${status}` };
   }
   const code = String(err?.code || "");
@@ -1043,6 +1049,17 @@ export function resolveRedeemableCoins(
   }
   // Feature enabled: the balance is still server-checked, never trusted. The
   // caller awaits `verifyRedeemableCoinBalance` for the authoritative count.
+  //
+  // Until the reservation/debit gate is actually wired into the payment path
+  // (reserve at intent, debit at capture), enabling the flag would grant the
+  // 20% coin discount with NO funding behind it. Fail closed instead of
+  // silently paying out an unfunded discount.
+  const unwired: any = new Error(
+    "Grill-Coins redemption is not available yet — please complete checkout without redeeming points."
+  );
+  unwired.statusCode = 409;
+  unwired.code = "COIN_REDEMPTION_DISABLED";
+  throw unwired;
   return want;
 }
 

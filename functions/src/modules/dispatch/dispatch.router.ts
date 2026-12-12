@@ -1323,6 +1323,40 @@ export async function dispatchBook(params: DispatchBookParams): Promise<any> {
   let booked: any = null;
 
   for (const quote of walk) {
+    // DR7 for FAILOVER: the gate above validated ONLY walk[0]. When walk[0]
+    // fails and the ranked walk continues, the next provider's fare (always
+    // >= walk[0]) would be booked with no staff confirmation. Re-check the
+    // delta for every fallback provider before booking it.
+    const failoverIndex = walk.indexOf(quote);
+    if (failoverIndex > 0 && (hasNumericQuotedFare || params.requireFareBaseline === true)) {
+      const failoverBaseline = hasNumericQuotedFare
+        ? (params.quotedFare as number)
+        : persistedQuoteFare(quote.provider);
+      const failoverCheck =
+        failoverBaseline == null
+          ? null
+          : fareConfirmCheck(
+              failoverBaseline,
+              quote.fare,
+              config.dispatch.fareConfirmDeltaInr
+            );
+      if (failoverBaseline == null || failoverCheck?.needsConfirm) {
+        await releaseClaimIdle(orderDoc, { dispatchQuote: quoteSnapshot });
+        return {
+          needsFareConfirm: true,
+          provider: quote.provider,
+          quotedFare: failoverBaseline,
+          newFare: quote.fare,
+          delta: failoverCheck ? Math.round(failoverCheck.delta * 100) / 100 : null,
+          threshold: Math.round(config.dispatch.fareConfirmDeltaInr * 100) / 100,
+          confirmEndpoint: "/dispatch/book",
+          message:
+            failoverBaseline == null
+              ? `No previous fare is recorded for the fallback provider. Confirm the fresh quote (₹${quote.fare.toFixed(2)}) to book.`
+              : `Fallback fare is higher than the confirmed quote (₹${failoverCheck!.delta.toFixed(2)}). Confirm to book at the new fare.`,
+        };
+      }
+    }
     const adapter = ADAPTERS.find((a) => a.provider === quote.provider)!;
     try {
       // Porter adapter looks up Firestore orders/{orderId}, so keep internal orderId for Porter.
@@ -1749,6 +1783,17 @@ export async function markAcceptOverdueDispatches(
     if (isCancelledOrder(order) || order.status?.terminal === true) continue;
     if (String(order.deliveryStatus || "") !== "dispatched") continue;
     if (!order.dispatchOrderId) continue;
+    // A rider may already have ACCEPTED while deliveryStatus stays "dispatched"
+    // (the DRIVER_ALLOCATED webhook writes the rider identity, not a new
+    // deliveryStatus). Marking that booking overdue told staff "no rider
+    // accepted" and invited them to cancel a live, accepted rider.
+    const riderAccepted =
+      String(order.riderName || "").trim() !== "" ||
+      String(order.riderPhone || "").trim() !== "" ||
+      String(order.deliveryStatus || "").toLowerCase() === "driver_allocated" ||
+      order.driverAllocatedAt != null ||
+      order.riderAcceptedAt != null;
+    if (riderAccepted) continue;
     const provider = String(order.dispatchProvider || "");
     if (!["borzo", "shadowfax", "porter"].includes(provider)) continue;
 
@@ -2415,6 +2460,27 @@ export async function dispatchCancel(params: DispatchCancelParams): Promise<any>
   const remoteShadowfaxId = order.dispatchProvider === "shadowfax"
     ? String(order.dispatchOrderId || order.shadowfaxOrderId || "")
     : null;
+  // Release the in-progress guard ONLY while it still names THIS booking, so a
+  // stale failure never de-serializes a newer attempt that took the guard over.
+  // Best-effort: a cleanup fault must never mask the error staff must act on.
+  const releaseShadowfaxCancelGuard = async (providerOrderId: string): Promise<void> => {
+    if (!db || typeof (db as any).runTransaction !== "function") return;
+    try {
+      await (db as any).runTransaction(async (tx: any) => {
+        const snapshot = await tx.get(orderDoc.ref);
+        const fresh = snapshot.exists ? snapshot.data() : null;
+        const pending = fresh?.dispatchCancelPending;
+        if (!pending || pending.provider !== "shadowfax") return;
+        if (String(pending.providerOrderId || "") !== providerOrderId) return;
+        tx.set(orderDoc.ref, { dispatchCancelPending: null }, { merge: true });
+      });
+    } catch (cleanupErr: any) {
+      console.warn(
+        "[Dispatch] failed to release the Shadowfax cancellation guard:",
+        cleanupErr?.message || cleanupErr
+      );
+    }
+  };
   if (remoteShadowfaxId !== null) {
     if (!db || typeof (db as any).runTransaction !== "function") {
       const err: any = new Error("Shadowfax cancellation requires transactional booking protection");
@@ -2449,23 +2515,10 @@ export async function dispatchCancel(params: DispatchCancelParams): Promise<any>
       // no cancel (the guard 409s) and no rebook (the binding is still active).
       // Released ONLY while the guard still names THIS booking, so a newer
       // attempt that took it over is never de-serialized by a stale failure.
-      try {
-        await (db as any).runTransaction(async (tx: any) => {
-          const snapshot = await tx.get(orderDoc.ref);
-          const fresh = snapshot.exists ? snapshot.data() : null;
-          const pending = fresh?.dispatchCancelPending;
-          if (!pending || pending.provider !== "shadowfax") return;
-          if (String(pending.providerOrderId || "") !== remoteShadowfaxId) return;
-          tx.set(orderDoc.ref, { dispatchCancelPending: null }, { merge: true });
-        });
-      } catch (cleanupErr: any) {
-        // Never mask the provider failure staff must act on; the guard's clear
-        // is best-effort and a stale guard is still recoverable by support.
-        console.warn(
-          "[Dispatch] failed to release the Shadowfax cancellation guard:",
-          cleanupErr?.message || cleanupErr
-        );
-      }
+      // (Existing behaviour for a provider failure, before any remote effect:
+      // unchanged — the finalize guard-release below starts only after a
+      // successful remote cancel.)
+      await releaseShadowfaxCancelGuard(remoteShadowfaxId);
       throw cancelErr;
     }
   }
@@ -2538,6 +2591,14 @@ export async function dispatchCancel(params: DispatchCancelParams): Promise<any>
     };
   };
 
+  // Finalize. For Shadowfax the remote cancel has ALREADY succeeded here, so
+  // ANY non-success exit (finalize transaction throws, or resolves to a
+  // terminal/bindingChanged/notActive/missing outcome that throws below)
+  // must release dispatchCancelPending — otherwise it wedges the order:
+  // every later cancel 409s DISPATCH_CANCEL_IN_PROGRESS forever. The release
+  // is conditional (see releaseShadowfaxCancelGuard) so it can never clear a
+  // newer attempt's guard. Success clears the guard inside its own payload.
+  try {
   if (db && typeof (db as any).runTransaction === "function") {
     const outcome: any = await (db as any).runTransaction(async (tx: any) => {
       const fresh = await tx.get(orderDoc.ref);
@@ -2641,6 +2702,15 @@ export async function dispatchCancel(params: DispatchCancelParams): Promise<any>
         ? "Local booking released. Confirm the cancellation in the Porter enterprise dashboard — no provider cancel API is documented. No replacement rider will be booked until it is confirmed."
         : "Local dispatch released. Confirm the cancellation in the provider dashboard — no provider cancel API is documented. No replacement rider will be booked until it is confirmed.",
   };
+  } catch (finalizeErr) {
+    // Non-success exit AFTER the guard was set and the remote cancel
+    // succeeded: release the guard (conditionally, above) so a retry is not
+    // forever DISPATCH_CANCEL_IN_PROGRESS, then surface the original error.
+    if (remoteShadowfaxId !== null) {
+      await releaseShadowfaxCancelGuard(remoteShadowfaxId);
+    }
+    throw finalizeErr;
+  }
 }
 
 // ---------------------------------------------------------------------------

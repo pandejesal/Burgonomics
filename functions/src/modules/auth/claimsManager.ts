@@ -59,7 +59,9 @@ export interface CustomClaimsInput {
 export function validateAndNormalizeRole(rawRole: string): AppUserRole {
   const normalizedKey = rawRole?.trim().toLowerCase();
 
-  if (ROLE_ALIASES[normalizedKey]) {
+  // hasOwnProperty guard: '__proto__'/'constructor' resolve via the prototype
+  // chain on a plain object and must not pass as (non-string) alias hits.
+  if (Object.prototype.hasOwnProperty.call(ROLE_ALIASES, normalizedKey)) {
     return ROLE_ALIASES[normalizedKey];
   }
 

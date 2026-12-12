@@ -421,7 +421,21 @@ function refundedPaiseOf(order: any): number {
       (sum: number, v: any) => sum + (Number(v) || 0),
       0
     );
-    return Math.max(0, Math.round(mapped));
+    if (mapped > 0) return Math.max(0, Math.round(mapped));
+    // An EMPTY map on an order that carries a cumulative total means legacy
+    // refunds the map does not represent (the map is created lazily by the
+    // next refund). Only a proven SUCCESS status may vouch for that scalar:
+    // a failed/pending refund can leave the total non-zero while no money
+    // returned.
+    const refundStatus = String(
+      order?.refundStatus ?? order?.payment?.refundStatus ?? ""
+    ).toLowerCase();
+    const provenReturned =
+      refundStatus === "refunded" || refundStatus === "partially_refunded";
+    const legacyTotal = Number(order?.refundedTotalPaise);
+    return provenReturned && Number.isFinite(legacyTotal) && legacyTotal > 0
+      ? Math.round(legacyTotal)
+      : 0;
   }
   // Legacy orders captured before the processed-refund map existed only carry
   // the cumulative total. The same capture/refund paths write it, and pending

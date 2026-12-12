@@ -158,18 +158,20 @@ export function defaultRazorpayXTransport(req: RazorpayXRequest): Promise<Razorp
  */
 export function classifyPayoutFailure(err: any): PayoutFailureClassification {
   const status = Number(err?.statusCode ?? err?.status ?? err?.response?.status);
-  if (Number.isFinite(status) && status === 409) {
-    return {
-      definiteNotCreated: false,
-      uncertain: true,
-      reason: "gateway_conflict_unresolved_409",
-    };
-  }
   if (Number.isFinite(status) && status === 429) {
     return {
       definiteNotCreated: false,
       uncertain: true,
       reason: "gateway_throttled_429",
+    };
+  }
+  // 408 proves only that the response was not received in time; it does NOT
+  // prove the payout was never created. A retry with a new key could pay twice.
+  if (Number.isFinite(status) && (status === 408 || status === 409)) {
+    return {
+      definiteNotCreated: false,
+      uncertain: true,
+      reason: `gateway_timeout_or_conflict_${status}`,
     };
   }
   if (Number.isFinite(status) && status >= 400 && status < 500) {
@@ -355,7 +357,15 @@ export function createRazorpayXPayoutClient(
         "GET",
         `/v1/payouts?${query}`
       );
-      return Array.isArray(result?.items) ? result.items : [];
+      // A malformed/reshaped 2xx body is NOT proof that no payout exists. The
+      // probe uses this call to decide whether an uncertain payout was created;
+      // silently returning [] would let a retry mint a new key and pay twice.
+      if (!Array.isArray(result?.items)) {
+        throw new Error(
+          "fetchPayoutsByReferenceId: gateway response is missing the items array — outcome unknown"
+        );
+      }
+      return result.items;
     },
   };
 }

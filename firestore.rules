@@ -1656,10 +1656,27 @@ service cloud.firestore {
         || chatSenderNameIsOwn(request.resource.data.get('lastMessageSender', null));
     }
 
+    // Suspended-staff chat gate, PRIVILEGED PARTICIPANTS ONLY. A caller with
+    // an `admins/{uid}` registry row is staff retained after suspension
+    // (`users/{uid}.active == false`); the participant arms below would
+    // otherwise admit them on uid-in-participantIds alone, so for those
+    // callers this requires staffActive() (fail-closed, same cached
+    // admins/users reads hasRole() already performs). Customers and
+    // guest-auth users have NO admins row: the ternary returns true without
+    // touching staffActive(), so they gain no staff-profile prerequisite.
+    // Brand/support/branch/regional arms need no gate here: they already
+    // funnel through hasRole()/ownsBranch()/regionalOrderRead() -> staffActive().
+    function privilegedChatParticipantActive() {
+      return exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        ? staffActive()
+        : true;
+    }
+
     // Chat thread metadata â€” participants may read/update their own threads
     match /chats/{chatId} {
       allow read: if isBrandOwner() || (
         isAuthenticated() && request.auth.uid in resource.data.participantIds
+        && privilegedChatParticipantActive()
       ) || (
         hasRole(['support']) && 'support_team' in resource.data.participantIds
       ) || (
@@ -1694,12 +1711,14 @@ service cloud.firestore {
       // the support_team marker; support only replies), so a support
       // channel-create is fail-closed like any other non-owner caller.
       // Suspended callers fail closed via isBrandOwner()/isBranchOwner()
-      // (both funnel through hasRole -> staffActive()).
+      // (both funnel through hasRole -> staffActive()) on the channel arms,
+      // and via privilegedChatParticipantActive() on the DM arm below.
       allow create: if isAuthenticated()
         && request.auth.uid in request.resource.data.participantIds
         && (
           (
-            !chatId.matches('channel_.*')
+            privilegedChatParticipantActive()
+            && !chatId.matches('channel_.*')
             && request.resource.data.get('branchId', null) == null
             && request.resource.data.participantIds.size() == 2
             && (
@@ -1737,6 +1756,7 @@ service cloud.firestore {
       // leaves that field untouched is unaffected.
       allow update: if (isBrandOwner() && chatReplySenderIsOwn()) || (
         isAuthenticated() && request.auth.uid in resource.data.participantIds &&
+        privilegedChatParticipantActive() &&
         request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'lastMessageText', 'lastMessageSender', 'lastMessageAt', 'updatedAt'
         ]) && chatReplySenderIsOwn()
@@ -1815,6 +1835,7 @@ service cloud.firestore {
     match /chats/{pairId}/messages/{messageId} {
       allow read: if isBrandOwner() || (
         isAuthenticated() && request.auth.uid in chatParticipantIds(pairId)
+        && privilegedChatParticipantActive()
       ) || (
         hasRole(['support']) && 'support_team' in chatParticipantIds(pairId)
       ) || (
@@ -1836,6 +1857,7 @@ service cloud.firestore {
       ) || (
         isAuthenticated() &&
         request.auth.uid in chatParticipantIds(pairId) &&
+        privilegedChatParticipantActive() &&
         chatMessageShapeIsOwn() &&
         request.resource.data.chatId == pairId &&
         request.resource.data.readBy == [request.auth.uid]

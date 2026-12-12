@@ -1254,6 +1254,19 @@ export async function handleDispatchWebhook(
   let orderRef: DocumentReference | null = null;
   let mappedOrderId: string | null = null;
 
+  // A webhook-derived provider id is a Firestore document id here. A "/" would
+  // throw (500 → provider retry storm) or address a different path namespace.
+  // The same guard already protects the raw token and the order-id hint.
+  if (providerOrderId && !isSafeDocId(String(providerOrderId))) {
+    await captureErrorSnapshot({
+      source: "dispatch",
+      severity: "high",
+      message: `Dispatch webhook carried an unsafe provider order id (${String(providerOrderId).slice(0, 64)}) — parked, nothing applied`,
+    }).catch(() => undefined);
+    await markParked("unsafe_provider_order_id");
+    return;
+  }
+
   if (providerOrderId) {
     try {
       const mapSnap = await db.collection("dispatch_order_map").doc(String(providerOrderId)).get();
@@ -1867,7 +1880,11 @@ export async function handleDispatchWebhook(
     // Terminal guard (mission §4): delivered/cancelled are final. The ONLY
     // exemption is a DELIVERED re-confirm of an already-delivered order — a
     // late DELIVERED must never turn a CANCELLED order into a paid delivery.
-    const currentTerminal = TERMINAL_DELIVERY_STATUSES.includes(freshOrder.deliveryStatus);
+    // The canonical lock is the ORDER status (a kitchen/customer cancel writes
+    // `status` and leaves `deliveryStatus` at its dispatch value). Checking only
+    // deliveryStatus let a late carrier callback resurrect a CANCELLED order as
+    // DELIVERED / OUT_FOR_DELIVERY. `terminalDeliveryStatus` covers both shapes.
+    const currentTerminal = terminalDeliveryStatus(freshOrder) !== null;
     const terminalSelfConfirm =
       event === "DELIVERED" && freshOrder.deliveryStatus === "delivered";
     if (currentTerminal && !terminalSelfConfirm) return { kind: "terminal" };

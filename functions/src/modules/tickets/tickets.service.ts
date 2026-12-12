@@ -408,6 +408,7 @@ export async function resolveTicketNote(input: ResolveNoteInput) {
       status: "resolved",
       resolution,
       resolutionClaim: FieldValue.delete(),
+      pendingResolution: FieldValue.delete(),
       timeline: FieldValue.arrayUnion(event),
       updatedAt: FieldValue.serverTimestamp(),
     });
@@ -797,6 +798,61 @@ async function claimTicketResolution(
 }
 
 /**
+ * Durable pending-resolution marker for the refund path.
+ *
+ * A refund can SETTLE at the gateway and then still fail to land on the
+ * ticket when the resolution commit aborts (contention exhaustion). Without
+ * a durable record written BEFORE the money moves, that ticket reopens with
+ * no memory of the settled refund — and a corrected-amount retry derives a
+ * NEW refundRequestId and refunds a second time. The marker closes the gap:
+ * it is written before `autoRefund`, refreshed with the gateway refund id
+ * the moment the refund settles, replayed by same-intent retries, refuses
+ * different-intent retries while present, and is cleared by the resolution
+ * commit that consumes it.
+ */
+type PendingResolutionMarker = {
+  refundRequestId: string;
+  action: string;
+  /** Rupees for a partial refund; null for a full refund (amount uncapped here). */
+  amount: number | null;
+  amountRupees: number | null;
+  amountPaise?: number | null;
+  razorpayPaymentId: string | null;
+  gatewayRefundId: string | null;
+  refundId: string | null;
+  status: "pending" | "settled";
+  refundResult?: unknown;
+  markedAt: number;
+};
+
+function pendingResolutionOf(ticket: Record<string, any>): PendingResolutionMarker | null {
+  const marker = ticket?.pendingResolution;
+  if (!marker || typeof marker !== "object" || typeof marker.refundRequestId !== "string" || !marker.refundRequestId) {
+    return null;
+  }
+  return marker as PendingResolutionMarker;
+}
+
+function gatewayRefundIdOf(result: any): string | null {
+  const id = result?.id ?? result?.refundId ?? result?.gatewayRefundId;
+  return typeof id === "string" && id ? id : null;
+}
+
+async function writePendingResolutionMarker(
+  ticketRef: FirebaseFirestore.DocumentReference,
+  marker: PendingResolutionMarker
+): Promise<void> {
+  // A plain merge-set, deliberately NOT a transaction: the marker must be
+  // durable independently of the resolution commit (whose ABORTED is exactly
+  // the failure it exists to survive), and the lease already held by the
+  // caller serializes writers.
+  await ticketRef.set(
+    { pendingResolution: marker, updatedAt: FieldValue.serverTimestamp() },
+    { merge: true }
+  );
+}
+
+/**
  * Conditional final write: the resolution commits ONLY if this caller still
  * holds the lease. A takeover after TTL expiry makes this a typed 409 rather
  * than a silent overwrite of the successor's resolution.
@@ -806,27 +862,42 @@ async function commitResolvedTicket(
   claimToken: ClaimToken,
   payload: Record<string, any>
 ): Promise<void> {
-  await db.runTransaction(async (tx: FirebaseFirestore.Transaction) => {
-    const snap = await tx.get(ticketRef);
-    const claim = snap.exists ? ((snap.data() || {}) as any).resolutionClaim : undefined;
-    // Token = epoch ms + actor: two claims in the SAME millisecond (DS n-8)
-    // must not be interchangeable, or a release could erase a successor.
-    if (
-      !snap.exists ||
-      claim?.claimedAt !== claimToken.claimedAt ||
-      (claim?.actorUid ?? null) !== claimToken.actorUid
-    ) {
+  try {
+    await db.runTransaction(async (tx: FirebaseFirestore.Transaction) => {
+      const snap = await tx.get(ticketRef);
+      const claim = snap.exists ? ((snap.data() || {}) as any).resolutionClaim : undefined;
+      // Token = epoch ms + actor: two claims in the SAME millisecond (DS n-8)
+      // must not be interchangeable, or a release could erase a successor.
+      if (
+        !snap.exists ||
+        claim?.claimedAt !== claimToken.claimedAt ||
+        (claim?.actorUid ?? null) !== claimToken.actorUid
+      ) {
+        throw serviceError(
+          "TICKET_RESOLUTION_CLAIM_LOST",
+          `Ticket ${ticketRef.id}: the resolution lease moved on before this write — no overwrite performed.`,
+          409
+        );
+      }
+      // set+merge (not update): identical effect on an existing doc and usable
+      // by every Firestore shim in the suite (Transaction.update coverage is
+      // sparse there).
+      tx.set(ticketRef, payload, { merge: true });
+    });
+  } catch (err: any) {
+    // Commit contention (ABORTED / code 10 after the SDK's own retries) is
+    // retryable, never a bare 500: for the refund path the settled refund is
+    // already durable in the pending-resolution marker, so a same-intent
+    // retry replays it instead of refunding again.
+    if (err?.code === 10 || err?.code === "ABORTED") {
       throw serviceError(
-        "TICKET_RESOLUTION_CLAIM_LOST",
-        `Ticket ${ticketRef.id}: the resolution lease moved on before this write — no overwrite performed.`,
-        409
+        "TICKET_RESOLUTION_RETRY",
+        `Ticket ${ticketRef.id} resolution commit aborted due to contention — retry in a moment.`,
+        503
       );
     }
-    // set+merge (not update): identical effect on an existing doc and usable
-    // by every Firestore shim in the suite (Transaction.update coverage is
-    // sparse there).
-    tx.set(ticketRef, payload, { merge: true });
-  });
+    throw err;
+  }
 }
 
 /** Best-effort conditional lease release after a failed resolution. */
@@ -1012,10 +1083,58 @@ export async function resolveTicket(input: ResolveTicketInput) {
       .digest("hex")
       .slice(0, 32);
     const deterministicRequestId = `tkt_${ticketDigest}`;
+    const refundAmountRupees = action === "partial_refund" ? amount ?? null : null;
+    // Pending-resolution replay: a prior attempt may already have settled
+    // this refund and then lost its resolution commit. The durable marker
+    // is the ticket's only memory of that money — a DIFFERENT intent
+    // (corrected amount, other action/payment) must never refund again
+    // beside it, and the SAME intent replays the settled receipt below.
+    const existingPending = pendingResolutionOf(liveTicket);
+    if (existingPending && existingPending.refundRequestId !== deterministicRequestId) {
+      throw serviceError(
+        "TICKET_PENDING_REFUND_CONFLICT",
+        `Ticket ${ticketId} already has a refund in flight (request ${existingPending.refundRequestId}` +
+          `${existingPending.amountRupees != null ? `, ₹${existingPending.amountRupees}` : ""}) that has not been committed as resolved — retry that same refund to finish resolving; a different amount cannot be issued beside it.`,
+        409
+      );
+    }
+    const settledGatewayRefundId = existingPending ? gatewayRefundIdOf(existingPending) : null;
+    if (existingPending && settledGatewayRefundId) {
+      // Settled on a previous attempt whose commit aborted: replay the
+      // recorded receipt into THIS commit instead of calling the gateway
+      // (or autoRefund's replay) again.
+      refundResult =
+        existingPending.refundResult ??
+        {
+          id: settledGatewayRefundId,
+          refundId: settledGatewayRefundId,
+          gatewayRefundId: settledGatewayRefundId,
+          payment_id: razorpayPaymentId,
+          amountRupees: refundAmountRupees,
+          status: "processed",
+          reused: true,
+        };
+    } else {
     // Identity payload: the operator's free-text notes are NOT part of it (they
     // land on the resolution record below). A retry after a failed gateway call
     // with edited notes must replay the SAME request instead of a 409 conflict.
     const refundReason = `Ticket ${liveTicket.ticketNumber || ticketId} resolution: ${action}`;
+    // Durable BEFORE the money moves: if the process dies or the resolution
+    // commit aborts after the gateway settles, the ticket still carries the
+    // intent (and, after the call below, the gateway refund id). A failed
+    // marker write fails CLOSED here — no marker, no refund.
+    const pendingMarker: PendingResolutionMarker = {
+      refundRequestId: deterministicRequestId,
+      action,
+      amount: refundAmountRupees,
+      amountRupees: refundAmountRupees,
+      razorpayPaymentId,
+      gatewayRefundId: null,
+      refundId: null,
+      status: "pending",
+      markedAt: Date.now(),
+    };
+    await writePendingResolutionMarker(ticketRef, pendingMarker);
     refundResult = await autoRefund(
       {
         orderId: liveTicket.orderId,
@@ -1030,6 +1149,29 @@ export async function resolveTicket(input: ResolveTicketInput) {
       // only remaining ownership check downstream of the ticket.
       input.caller
     );
+    // The refund has settled: refresh the marker with the gateway id BEFORE
+    // the resolution commit, so an aborted commit leaves the settled receipt
+    // on the ticket for the retry to replay. Best-effort — the commit below
+    // records the same receipt, and a lost refresh still leaves the intent
+    // marker (same-intent retries then replay via autoRefund's own ledger).
+    try {
+      const settledRefundId = gatewayRefundIdOf(refundResult);
+      await writePendingResolutionMarker(ticketRef, {
+        ...pendingMarker,
+        gatewayRefundId: settledRefundId,
+        refundId: settledRefundId,
+        amountPaise: typeof refundResult?.amount === "number" ? refundResult.amount : null,
+        status: "settled",
+        refundResult: refundResult ?? null,
+        markedAt: Date.now(),
+      });
+    } catch (err: any) {
+      console.warn(
+        `[Tickets] settled-refund marker refresh failed for ${ticketId}:`,
+        err?.message || err
+      );
+    }
+    }
   }
 
   // 2. Loyalty is retired (owner decision 2026-11-20), so a ticket resolution
@@ -1062,6 +1204,9 @@ export async function resolveTicket(input: ResolveTicketInput) {
     resolution,
     // The lease is consumed by the resolution it guarded.
     resolutionClaim: FieldValue.delete(),
+    // The resolution now durably carries the refund receipt; the
+    // pending-resolution marker that guarded it is consumed.
+    pendingResolution: FieldValue.delete(),
     timeline: FieldValue.arrayUnion(event),
     lastActivityAt: FieldValue.serverTimestamp(),
     updatedAt: FieldValue.serverTimestamp(),

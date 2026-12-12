@@ -1848,11 +1848,30 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           : await findOrdersByCapturedPaymentId(paymentId);
 
       if (parkUnsettledProcessedRefund) {
+        // A signed `failed` entity is PROOF no money moved: release the pending
+        // reservation NOW instead of betting on a later `refund.failed` that may
+        // never be subscribed or delivered — the order would otherwise stay
+        // wedged with a consumed refund cap and permanent REFUND_IN_PROGRESS.
+        let releaseOutcome: string | null = null;
+        if (isFailedRefundEntity && typeof refundId === "string" && refundId) {
+          const noteOrderRaw = String((refundEntity?.notes as any)?.orderId || "").trim();
+          const noteOrderId = noteOrderRaw && isSafeDocId(noteOrderRaw) ? noteOrderRaw : "";
+          const notePaymentId = String((refundEntity?.notes as any)?.paymentId || "").trim();
+          const release = await releaseFailedRefund({
+            refundId,
+            orderId: noteOrderId,
+            paymentId:
+              notePaymentId || (typeof paymentId === "string" ? paymentId : ""),
+            eventId: `${eventId}_processed_failed`,
+            gatewayReason: "refund entity reports failed",
+          });
+          releaseOutcome = release.outcome;
+        }
         await captureErrorSnapshot({
           source: "payments",
-          severity: "high",
+          severity: releaseOutcome ? "medium" : "high",
           message: isFailedRefundEntity
-            ? `Processed refund ${refundId} (payment ${paymentId || "unknown"}, amount ${amount}) reports gateway status 'failed' — money never moved; reservation left untouched for the later refund.failed release, manual review required`
+            ? `Processed refund ${refundId} (payment ${paymentId || "unknown"}, amount ${amount}) reports gateway status 'failed' — money never moved; reservation released (${releaseOutcome || "not released"})`
             : `Processed refund ${refundId} (payment ${paymentId || "unknown"}) carries a missing/zero amount — refusing to settle the obligation or promote its records, manual review required`,
         });
         await db.collection("unmatched_payments").doc(safeEventDocId("ump_refund_", eventId)).set(
@@ -1865,9 +1884,11 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
             currency: refundEntity?.currency || "INR",
             gatewayRefundStatus: gatewayRefundStatus || null,
             receivedAt: FieldValue.serverTimestamp(),
-            status: "needs_review",
+            status: releaseOutcome ? "released" : "needs_review",
             reason: isFailedRefundEntity
-              ? "refund_processed_failed_status"
+              ? releaseOutcome
+                ? "refund_processed_failed_status_released"
+                : "refund_processed_failed_status"
               : "refund_processed_missing_or_zero_amount",
           },
           { merge: true }

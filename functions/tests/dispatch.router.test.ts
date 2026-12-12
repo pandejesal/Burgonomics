@@ -734,6 +734,59 @@ describe("dispatchCancel", () => {
       providerOrderId: "21030621",
     });
   });
+
+  it("releases the guard when the finalize transaction throws after a successful remote cancel", async () => {
+    config.shadowfax.apiKey = "your_api_token";
+    config.shadowfax.baseUrl = "https://hlbackend.staging.shadowfax.in";
+    seedOrder("ord_sfx_finalize_throw", { deliveryStatus: "dispatched", dispatchProvider: "shadowfax", dispatchOrderId: "21030620" });
+    fetchHandler = () => new Response(null, { status: 200 });
+    // Tx1 = guard set (ok), Tx2 = finalize (throws), Tx3 = guard release (ok).
+    const runTx = mockDb.runTransaction as any;
+    const origImpl = runTx.getMockImplementation();
+    runTx.mockImplementationOnce(origImpl);
+    runTx.mockImplementationOnce(async () => { throw new Error("finalize boom"); });
+    runTx.mockImplementationOnce(origImpl);
+    await expect(dispatchCancel({ orderId: "ord_sfx_finalize_throw" })).rejects.toThrow("finalize boom");
+    expect(docOf("ord_sfx_finalize_throw").dispatchCancelPending ?? null).toBeNull();
+  });
+
+  it("releases the guard when finalize exits non-success (terminal) after a successful remote cancel", async () => {
+    config.shadowfax.apiKey = "your_api_token";
+    config.shadowfax.baseUrl = "https://hlbackend.staging.shadowfax.in";
+    seedOrder("ord_sfx_finalize_terminal", { deliveryStatus: "dispatched", dispatchProvider: "shadowfax", dispatchOrderId: "21030620" });
+    fetchHandler = () => {
+      savedDocs["orders/ord_sfx_finalize_terminal"] = {
+        ...savedDocs["orders/ord_sfx_finalize_terminal"],
+        deliveryStatus: "delivered",
+      };
+      return new Response(null, { status: 200 });
+    };
+    await expect(dispatchCancel({ orderId: "ord_sfx_finalize_terminal" })).rejects.toMatchObject({
+      code: "DISPATCH_LOCKED",
+    });
+    expect(docOf("ord_sfx_finalize_terminal").dispatchCancelPending ?? null).toBeNull();
+  });
+
+  it("preserves a newer guard when finalize fails bindingChanged after a successful remote cancel", async () => {
+    config.shadowfax.apiKey = "your_api_token";
+    config.shadowfax.baseUrl = "https://hlbackend.staging.shadowfax.in";
+    seedOrder("ord_sfx_finalize_newer", { deliveryStatus: "dispatched", dispatchProvider: "shadowfax", dispatchOrderId: "21030620" });
+    fetchHandler = () => {
+      savedDocs["orders/ord_sfx_finalize_newer"] = {
+        ...savedDocs["orders/ord_sfx_finalize_newer"],
+        dispatchOrderId: "21030621",
+        dispatchCancelPending: { provider: "shadowfax", providerOrderId: "21030621" },
+      };
+      return new Response(null, { status: 200 });
+    };
+    await expect(dispatchCancel({ orderId: "ord_sfx_finalize_newer" })).rejects.toMatchObject({
+      code: "DISPATCH_BINDING_CHANGED",
+    });
+    expect(docOf("ord_sfx_finalize_newer").dispatchCancelPending).toEqual({
+      provider: "shadowfax",
+      providerOrderId: "21030621",
+    });
+  });
   it("409 NOTHING_TO_CANCEL when no dispatch is active", async () => {
     seedOrder("ord_cxl_no");
     await expect(dispatchCancel({ orderId: "ord_cxl_no" })).rejects.toMatchObject({

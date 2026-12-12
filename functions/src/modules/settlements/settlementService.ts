@@ -334,15 +334,13 @@ export async function readUnresolvedCaptureCount(
     .where("settlementCaptureUnresolved", "==", true);
   if (base && typeof base.count === "function") {
     try {
-      // Month-bounded: a capture created in a LATER month cannot be this
-      // month's money and must not keep an old statement non-payable. The
-      // composite (branchId, settlementCaptureUnresolved, createdAt) index
-      // serves this shape; if it is absent the paged scan below runs.
-      const bounded =
-        typeof base.where === "function"
-          ? base.where("createdAt", "<", new Date(month.endMs))
-          : base;
-      const aggregate: any = await bounded.count().get();
+      // CONSERVATIVE: deliberately NO month bound. A `createdAt <` range filter
+      // silently excludes legacy rows whose createdAt is a string or missing,
+      // while the paged scan below counts those rows. The aggregation could
+      // therefore report 0 and make a statement payable with an unresolved
+      // capture still open. Counting every unresolved capture for the branch
+      // can only keep a statement MORE incomplete, never wrongly payable.
+      const aggregate: any = await base.count().get();
       const total = Number(aggregate?.data?.()?.count);
       if (Number.isFinite(total)) {
         return { count: Math.max(0, Math.floor(total)), truncated: false };

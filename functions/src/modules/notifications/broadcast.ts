@@ -328,12 +328,16 @@ export async function broadcastToDevices(
     suppressedAll: waveDevices.length > 0 && eligible.length === 0,
     legacyUnresolved,
   };
+  // The resume cursor is a `device_tokens` doc id — normally the raw FCM token.
+  // It must reach the caller (the next wave starts after it) but must NOT be
+  // persisted into brand-readable history/audit documents.
+  const { nextCursor: resumeCursor, ...persistedMetrics } = metrics;
   if (broadcastRef) {
     await broadcastRef.set({
       title,
       body,
       data: input.data || {},
-      ...metrics,
+      ...persistedMetrics,
       // Legacy UI aliases: the same provider-acknowledgement numbers.
       successCount,
       failureCount,

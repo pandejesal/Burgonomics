@@ -680,6 +680,24 @@ export async function refundLateCaptureOnCancelledOrder(
     });
     const refundId = typeof result?.id === "string" ? result.id : "";
     const reused = result?.reused === true;
+    // `pending` means the gateway ACCEPTED the refund but has not settled it.
+    // Recording `auto_refunded` and retiring the retry lane here lost the
+    // compensation when the bank later failed that refund (no sweep resumes a
+    // terminal lane). Keep the lane and report a non-terminal outcome.
+    if (String((result as any)?.status || "").toLowerCase() === "pending") {
+      await captureErrorSnapshot({
+        source: "payments",
+        severity: "medium",
+        message: `Late capture ${razorpayPaymentId} on ${cancelledLabel} order ${orderId} — refund ${refundId} accepted as PENDING at the gateway; retry lane kept until it settles`,
+        orderId,
+        razorpayPaymentId,
+      }).catch(() => undefined);
+      return {
+        refunded: false,
+        reason: "refund_refused",
+        detail: "gateway accepted the refund as pending; not settled yet",
+      };
+    }
     // Retire any recovery lane seeded by an earlier failure: the money has
     // landed, so the sweep must not resume this payment again.
     await clearLateCaptureRefundRetryLane({
@@ -940,6 +958,23 @@ export async function refundUnfulfillableCapture(
     });
     const refundId = typeof result?.id === "string" ? result.id : "";
     const reused = result?.reused === true;
+    // Same rule as the cancelled-order lane: a gateway `pending` is accepted,
+    // not settled. Reporting `refunded: true` here made captureFulfillment
+    // write the terminal `refunded` gate, so a later bank failure could never
+    // be retried.
+    if (String((result as any)?.status || "").toLowerCase() === "pending") {
+      await captureErrorSnapshot({
+        source: "payments",
+        severity: "medium",
+        message: `Unfulfillable capture ${razorpayPaymentId} on order ${orderId} — refund ${refundId} accepted as PENDING at the gateway; gate left resumable`,
+        orderId,
+        razorpayPaymentId,
+      }).catch(() => undefined);
+      return {
+        refunded: false,
+        detail: "gateway accepted the refund as pending; not settled yet",
+      };
+    }
     await captureErrorSnapshot({
       source: "payments",
       severity: "medium",

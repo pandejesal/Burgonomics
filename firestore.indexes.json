@@ -381,6 +381,10 @@
         {
           "fieldPath": "settlementCaptureUnresolved",
           "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "createdAt",
+          "order": "ASCENDING"
         }
       ]
     },

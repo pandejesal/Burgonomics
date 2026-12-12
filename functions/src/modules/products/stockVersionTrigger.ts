@@ -84,6 +84,10 @@ export const onProductStockVersionBump = onDocumentWritten(
     region: REGION,
     document: "products/{productId}",
     timeoutSeconds: 60,
+    // The handler rethrows on a failed bump BECAUSE the bump is the stock fence.
+    // v2 event triggers default to no retry, so without this a transient failure
+    // silently left the 86 unfenced.
+    retry: true,
   },
   async (event) => {
     const productId = String(event.params?.productId || "");

@@ -181,6 +181,10 @@ jobs:
           RAZORPAY_KEY_SECRET: ${{ secrets.RZP_LIVE_KEY_SECRET || secrets.RAZORPAY_KEY_SECRET }}
           RAZORPAY_WEBHOOK_SECRET: ${{ secrets.RZP_LIVE_WEBHOOK_SECRET || secrets.RAZORPAY_WEBHOOK_SECRET }}
 
+      - name: Firestore composite-index preflight
+        if: ${{ inputs.deploy_scope == 'functions' || inputs.deploy_scope == 'both' }}
+        run: node scripts/verify-firestore-indexes.mjs --project burgonomics-prod
+
       - name: Deploy (explicit production project + config)
         run: |
           set -euo pipefail

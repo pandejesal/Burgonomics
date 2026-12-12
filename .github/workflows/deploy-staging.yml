@@ -144,6 +144,10 @@ jobs:
         run: npm ci
         working-directory: functions
 
+      - name: Firestore composite-index preflight
+        if: ${{ inputs.deploy_scope == 'functions' || inputs.deploy_scope == 'both' }}
+        run: node scripts/verify-firestore-indexes.mjs --project burgonomics-7faa8
+
       - name: Deploy (hardcoded staging project + staging config; never production)
         run: |
           set -euo pipefail
