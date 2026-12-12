@@ -3803,6 +3803,17 @@ export const apiErrorHandler = (
     return;
   }
   console.error("[api] unhandled request error:", err);
+  // A middleware-level refusal (CORS origin rejection) is a 403, not a server
+  // crash. Only the status is honoured; the body stays opaque so no internal
+  // error text can leak.
+  const status = Number(
+    (err as { statusCode?: unknown; status?: unknown })?.statusCode ??
+      (err as { status?: unknown })?.status
+  );
+  if (status === 403) {
+    res.status(403).json({ error: "Forbidden" });
+    return;
+  }
   res.status(500).json({ error: "Internal server error" });
 };
 app.use(apiErrorHandler);
