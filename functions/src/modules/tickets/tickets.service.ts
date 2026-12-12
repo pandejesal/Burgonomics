@@ -974,11 +974,12 @@ export async function resolveTicket(input: ResolveTicketInput) {
     // snapshot underneath the pre-read.
     await assertTicketOrderStillMatches(liveTicket);
     // NOTE: second-charge protection lives in autoRefund itself. Its identity is
-    // the durable refund request id derived below (ticket + action): a retry of
-    // THIS ticket replays the stored receipt, while a different ticket is a
-    // distinct intent that must still satisfy the cumulative captured cap and the
-    // ALREADY_REFUNDED guard. The resolution lease above stops two concurrent
-    // resolutions (and the status guard stops re-resolution of this ticket).
+    // the durable refund request id derived below (ticket + action + payment +
+    // amount): a retry of THIS exact intent replays the stored receipt, while a
+    // corrected amount is a distinct intent that must still satisfy the
+    // cumulative captured cap and the ALREADY_REFUNDED guard. The resolution
+    // lease above stops two concurrent resolutions (and the status guard stops
+    // re-resolution of this ticket).
     // Captured-payment proof, both storage shapes: nested server writes AND
     // the webhook's dotted-literal merge-set form (webhookHandler writes
     // "payment.razorpayPaymentId" literally — reading only the nested shape
@@ -994,9 +995,20 @@ export async function resolveTicket(input: ResolveTicketInput) {
         400
       );
     }
+    // The idempotency key MUST include the money variables: a corrected-amount
+    // retry that reused the ticket+action key would replay the earlier receipt
+    // and record the new amount as resolved. Scoped to this payment too, so a
+    // different captured payment can never collide with the previous intent.
     const ticketDigest = crypto
       .createHash("sha256")
-      .update(JSON.stringify([ticketId, action]))
+      .update(
+        JSON.stringify([
+          ticketId,
+          action,
+          razorpayPaymentId,
+          action === "partial_refund" ? amount ?? null : null,
+        ])
+      )
       .digest("hex")
       .slice(0, 32);
     const deterministicRequestId = `tkt_${ticketDigest}`;
