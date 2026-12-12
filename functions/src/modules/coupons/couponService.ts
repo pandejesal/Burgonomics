@@ -281,18 +281,29 @@ export async function createCoupon(
   }
 
   const nowMs = Date.now();
+  // An edit that omits the scope must keep the stored scope: defaulting a
+  // blank form to "all" widened a branch-limited promo to every outlet.
+  const effectiveBranchScope =
+    existing && input.branchScope === undefined ? existing.branchScope : branchScope;
   const doc = {
     code,
     title: input.title?.trim() || code,
     discountType: input.discountType,
     value: input.value,
-    maxDiscount: input.discountType === "percent" ? (input.maxDiscount ?? null) : null,
-    minOrder: input.minOrder ?? 0,
-    validFromMs: input.validFromMs ?? null,
-    validToMs: input.validToMs ?? null,
-    perCustomerLimit: input.perCustomerLimit ?? null,
-    totalCap: input.totalCap ?? null,
-    branchScope,
+    maxDiscount:
+      input.discountType === "percent"
+        ? input.maxDiscount ?? existing?.maxDiscount ?? null
+        : null,
+    // Fields the edit form omits must PRESERVE the stored term, not reset it
+    // to unlimited/unexpired. The form always sends blank fields as null, so
+    // treating omission as "clear" turned a capped shared promo into an
+    // uncapped, never-expiring one on one edit.
+    minOrder: input.minOrder ?? existing?.minOrder ?? 0,
+    validFromMs: input.validFromMs ?? existing?.validFromMs ?? null,
+    validToMs: input.validToMs ?? existing?.validToMs ?? null,
+    perCustomerLimit: input.perCustomerLimit ?? existing?.perCustomerLimit ?? null,
+    totalCap: input.totalCap ?? existing?.totalCap ?? null,
+    branchScope: effectiveBranchScope,
     // An update keeps the original customer binding only if it had one; a
     // brand-wide create never silently widens an issued-to-one-person coupon.
     customerScope: existing?.customerScope ?? null,
