@@ -122,6 +122,9 @@ const dmDoc = (uidA: string, uidB: string) => ({
   lastMessageAt: ts(NOW),
 });
 
+/** The deterministic id the hardened DM-create rule requires (either order). */
+const dmId = (uidA: string, uidB: string) => `dm_${[uidA, uidB].sort().join("_")}`;
+
 async function seed(path: string, fields: Record<string, any>): Promise<void> {
   const res = await fetch(`${ROOT}/${path}`, {
     method: "PATCH",
@@ -305,7 +308,7 @@ describe("brand and support channel create", () => {
   it("still lets support create a plain DM", async () => {
     expect(
       await clientCreateRoom(
-        "dm_support_triage",
+        dmId(SUPPORT, CUSTOMER),
         dmDoc(SUPPORT, CUSTOMER),
         TOKENS.support
       )
@@ -315,7 +318,7 @@ describe("brand and support channel create", () => {
 
 describe("DM creation is unchanged", () => {
   it("lets an ordinary user create a DM with themselves in participantIds", async () => {
-    expect(await clientCreateRoom("dm_customer_one", dmDoc(CUSTOMER, OWNER_A), TOKENS.customer)).toBe(200);
+    expect(await clientCreateRoom(dmId(CUSTOMER, OWNER_A), dmDoc(CUSTOMER, OWNER_A), TOKENS.customer)).toBe(200);
   });
 
   it("still denies a DM create that omits the caller from participantIds", async () => {

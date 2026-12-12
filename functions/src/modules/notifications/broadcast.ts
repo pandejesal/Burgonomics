@@ -29,6 +29,12 @@ export const BroadcastSchema = z
      * broadcast as promotional `offers` and bypass the announcements opt-in.
      */
     purpose: z.enum(["offers", "announcements"]).optional(),
+    /**
+     * Resume token from a previous wave (`nextCursor`). The ledger is walked in
+     * document-id order; starting after this id makes deferred devices
+     * reachable instead of permanently starving behind the 2000-device cap.
+     */
+    cursor: z.string().min(1).max(300).optional(),
   })
   .strict();
 
@@ -112,6 +118,20 @@ export async function broadcastToDevices(
     // device past the cap. Pages degrade gracefully on shims without
     // orderBy/startAfter (single bounded read, no refetch loop).
     let cursor: any = null;
+    // Resume from the previous wave's handoff point. Fetching the snapshot (one
+    // read) keeps `startAfter` semantics identical to the in-walk cursor.
+    if (
+      input.cursor &&
+      typeof db.collection("device_tokens").doc === "function"
+    ) {
+      try {
+        const startSnap = await db.collection("device_tokens").doc(input.cursor).get();
+        if (startSnap?.exists) cursor = startSnap;
+      } catch {
+        // A stale/deleted cursor must not abort the broadcast: start over.
+        cursor = null;
+      }
+    }
     for (let page = 0; page < BROADCAST_MAX_PAGES; page++) {
       let query: any = db.collection("device_tokens");
       let canPaginate = false;
@@ -193,6 +213,12 @@ export async function broadcastToDevices(
   const waveDevices = uniqueDevices.slice(0, BROADCAST_WAVE_LIMIT);
   const deferredCount = totalDevices - waveDevices.length;
   const waveCapped = deferredCount > 0;
+  // Handoff point for the next wave: the last device this request actually
+  // processed. Without it the next request would re-select the same prefix and
+  // every device past the cap would be unreachable forever.
+  const nextCursor = waveCapped
+    ? waveDevices[waveDevices.length - 1]?.docId ?? null
+    : null;
   if (waveCapped) {
     console.warn(
       `[Broadcast] wave capped at ${BROADCAST_WAVE_LIMIT} devices; ${deferredCount} deferred to a subsequent wave`
@@ -298,6 +324,7 @@ export async function broadcastToDevices(
     deferredCount,
     waveLimit: BROADCAST_WAVE_LIMIT,
     waveCapped,
+    nextCursor,
     eligible: eligible.length,
     customerEligible,
     staffDevices,

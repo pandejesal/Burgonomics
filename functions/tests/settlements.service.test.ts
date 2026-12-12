@@ -651,6 +651,27 @@ describe("runMonthlySettlementScheduler", () => {
     expect(run.skipped).toContain(OTHER);
   });
 
+  it("resumes an abandoned older month before the current target", async () => {
+    // A run for 2026-09 was killed and the calendar rolled over twice. The
+    // scheduler can only name the previous month, so without an explicit
+    // resume this doc would stay completed:false forever and its branches
+    // would never get a statement.
+    savedDocs["settlement_runs/2026-09"] = {
+      monthKey: "2026-09",
+      lastBranchId: null,
+      completed: false,
+    };
+    seedOnline("o_sep", BRANCH, new Date("2026-09-10T05:00:00Z").getTime(), 100000);
+
+    const run = await runMonthlySettlementScheduler({
+      now: DEC_1ST,
+      caller: { uid: "scheduler" },
+    });
+
+    expect(run.monthKey).toBe("2026-09");
+    expect(savedDocs["settlement_runs/2026-09"].completed).toBe(true);
+  });
+
   it("is a no-op on the first of a month before the previous month closed", async () => {
     const run = await runMonthlySettlementScheduler({
       now: NOV.startMs + 60_000,

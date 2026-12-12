@@ -886,6 +886,12 @@ service cloud.firestore {
         request.resource.data.categoryId == 'cat_combos' &&
         !request.resource.data.keys().hasAny([
           'costPrice', 'compareAtPrice', 'discountPercentage', 'petpoojaItemId',
+          // Cross-tenant catalogue injection: `restId` decides which outlet's
+          // customer menu renders the product. A branch role could write any
+          // value here and plant a combo in ANOTHER outlet's menu. It is
+          // derived server-side from the writer's own branch secrets
+          // (onComboProductCreatedStampRestId); clients may not choose it.
+          'restId',
           // r3 P2: the outbound stock-push version and lease are server-owned.
           // A client must not fabricate a version to force a stale vendor send,
           // nor plant a claim to block a legitimate toggle.

@@ -543,6 +543,11 @@ export async function listCouponUsage(
   const snap = await db
     .collection(COUPON_REDEMPTIONS)
     .where("code", "==", normalized)
+    // Order BEFORE the limit: without this the cap truncates an arbitrary
+    // document-id page (ids are order-derived, not time-sortable) and the
+    // post-fetch sort only reorders that slice. Requires the
+    // (code ASC, reservedAtMs DESC) composite in firestore.indexes.json.
+    .orderBy("reservedAtMs", "desc")
     .limit(Math.min(500, Math.max(1, limit)))
     .get();
   const docs = Array.isArray(snap?.docs) ? snap.docs : [];

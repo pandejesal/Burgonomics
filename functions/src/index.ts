@@ -4454,6 +4454,7 @@ export const sweepStaleAdmissionReceiptsJob = onSchedule(
 // from `branches/*` into the brand-only `branch_secrets/*` and strips them off
 // the branch document. See modules/branches/branchSecrets.ts.
 export { onBranchWrittenSecretsMirror } from "./modules/branches";
+export { onComboProductCreatedStampRestId } from "./modules/products/comboRestIdTrigger";
 
 // A5/rule C: a Partner brand-directory save FULL-REPLACES `admin_stores/{id}`
 // with the public projection, which drops the staff-close override and can

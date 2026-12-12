@@ -1063,6 +1063,8 @@ export interface SchedulerInput {
   caller?: CallerShape | null;
   /** Only these branches (tests / a targeted re-run). */
   branchIds?: string[];
+  /** Force a specific month (tests / an operator re-run of an older month). */
+  monthKey?: string;
 }
 
 /**
@@ -1080,14 +1082,41 @@ export async function runMonthlySettlementScheduler(
   failed: Array<{ branchId: string; error: string }>;
 }> {
   const now = typeof input.now === "number" && Number.isFinite(input.now) ? input.now : Date.now();
-  const monthKey = previousSettlementMonthKey(
-    istMonthKeyLocal(now)
-  );
+  let monthKey = input.monthKey && input.monthKey.trim()
+    ? input.monthKey.trim()
+    : previousSettlementMonthKey(istMonthKeyLocal(now));
   if (!monthKey) {
     throw new SettlementError("SETTLEMENT_BAD_MONTH", "Cannot resolve the previous month", 500);
   }
-
   const wanted = input.branchIds && input.branchIds.length > 0 ? new Set(input.branchIds) : null;
+
+  // Resume an ABANDONED older month first. The scheduler can only ever name
+  // the immediately previous month; once the calendar rolls over, a run left
+  // `completed:false` (killed pass, persistent branch failure) is never read
+  // again and its branches silently get no statement. Pick the oldest
+  // incomplete run and settle THAT month before the current target. Equality
+  // only + a small cap, so no composite index is needed.
+  if (!wanted && !input.monthKey) {
+    try {
+      const staleSnap: any = await db
+        .collection("settlement_runs")
+        .where("completed", "==", false)
+        .limit(5)
+        .get();
+      const staleKeys: string[] = (Array.isArray(staleSnap?.docs) ? staleSnap.docs : [])
+        .map((d: any) => String((typeof d?.data === "function" ? d.data() : d)?.monthKey || ""))
+        .filter((k: string) => /^\d{4}-\d{2}$/.test(k) && k < monthKey);
+      if (staleKeys.length > 0) {
+        monthKey = staleKeys.sort()[0];
+      }
+    } catch (err: any) {
+      // A datastore hiccup must not block the current month's settlement.
+      console.warn(
+        "[Settlement] abandoned-run lookup failed:",
+        (err as any)?.message || err
+      );
+    }
+  }
 
   // Durable progress for the scheduler lane. A 540s function can be killed
   // mid-pass; without this the branches after the cutoff were never settled for

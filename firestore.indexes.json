@@ -477,6 +477,20 @@
       ]
     },
     {
+      "collectionGroup": "coupon_redemptions",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "code",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "reservedAtMs",
+          "order": "DESCENDING"
+        }
+      ]
+    },
+    {
       "collectionGroup": "branch_monthly_fees",
       "queryScope": "COLLECTION",
       "fields": [
