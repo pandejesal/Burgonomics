@@ -1349,6 +1349,10 @@ export async function failPayoutRecord(params: {
   failureReason: string;
   db?: any;
   now?: number;
+  /** Manual release: refuse when a gateway id appeared after the caller's check. */
+  requireNoGatewayPayout?: boolean;
+  /** Manual release: refuse unless the record is still in one of these states. */
+  expectedStatusIn?: string[];
 }): Promise<PayoutRecord> {
   const firestore = params.db ?? defaultDb;
   const now = params.now ?? Date.now();
@@ -1360,6 +1364,23 @@ export async function failPayoutRecord(params: {
       throw new PayoutError("PAYOUT_NOT_FOUND", `Payout ${params.payoutRecordId} not found`, 404);
     }
     const existing = payoutSnap.data() as PayoutRecord;
+    // COMPARE-AND-SET for the manual release: a probe/webhook may have moved
+    // this record to `processing` with a real gateway id AFTER the caller's
+    // read. Failing it here would clear the lock and let a retry be paid while
+    // the first payout is live.
+    if (
+      params.requireNoGatewayPayout &&
+      (existing.razorpayPayoutId ||
+        (params.expectedStatusIn &&
+          !params.expectedStatusIn.includes(existing.status)))
+    ) {
+      throw new PayoutError(
+        "PAYOUT_RELEASE_RECHECK",
+        `Payout ${params.payoutRecordId} changed since the release check (status ${existing.status}) — refresh before releasing`,
+        409,
+        { payoutId: params.payoutRecordId, payoutStatus: existing.status }
+      );
+    }
     if (existing.status === "processed" || existing.status === "reversed" || existing.status === "failed") {
       return existing;
     }
@@ -1957,6 +1978,11 @@ export async function releaseStaleSettlementPayoutClaim(
       "PAYOUT_STALE_CLAIM_NO_GATEWAY_PAYOUT: brand-confirmed manual release after by-reference lookup found no RazorpayX payout",
     db: firestore,
     now,
+    // Enforced INSIDE the transaction: the outside read above is only a fast
+    // refusal. A probe/webhook can add a gateway id in the gap, and failing
+    // that record would free the lock for a second real payout.
+    requireNoGatewayPayout: true,
+    expectedStatusIn: ["claimed", "uncertain"],
   });
   if (failed.status !== "failed") {
     refuse("PAYOUT_STALE_CLAIM_NOT_RELEASABLE", `Payout ${record.id} is ${failed.status}; refusing to release`);
