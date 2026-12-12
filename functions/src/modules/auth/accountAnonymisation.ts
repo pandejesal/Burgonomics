@@ -432,10 +432,16 @@ export function ticketAnonymisationPatch(ticket: any, uid = ""): Record<string, 
     patch.attachments = DELETED();
   }
 
-  if (ticket.piiAnonymisedAt != null) return patch;
-  if ("customerName" in ticket) patch.customerName = ANONYMISED_NAME;
-  for (const field of ["customerPhone", "customerEmail"] as const) {
-    if (field in ticket) patch[field] = DELETED();
+  // Free-text scrubs also run on ALREADY-MARKED tickets: earlier versions of
+  // this module stamped the marker while leaving subject/description/timeline
+  // names behind, and a re-run must finish that erasure (same rationale as the
+  // attachment repair above).
+  const alreadyMarked = ticket.piiAnonymisedAt != null;
+  if (!alreadyMarked) {
+    if ("customerName" in ticket) patch.customerName = ANONYMISED_NAME;
+    for (const field of ["customerPhone", "customerEmail"] as const) {
+      if (field in ticket) patch[field] = DELETED();
+    }
   }
   // F8: subject and description are typed by the customer and routinely carry a
   // name, a phone number and an address. The case keeps its id, category,
@@ -449,6 +455,9 @@ export function ticketAnonymisationPatch(ticket: any, uid = ""): Record<string, 
   }
   const timeline = scrubTicketTimeline(ticket.timeline, uid);
   if (timeline.changed) patch.timeline = timeline.timeline;
+  if (alreadyMarked) {
+    return patch;
+  }
   if (isPlainObject(ticket.diagnostics) && typeof ticket.diagnostics?.deviceInfo === "string") {
     patch.diagnostics = { ...ticket.diagnostics, deviceInfo: DELETED() };
   }
@@ -995,12 +1004,17 @@ export async function anonymiseDeletedUserPii(
   });
   // No threads means no messages to scan; but a truncated THREAD scan leaves
   // unvisited threads whose messages were never covered — never claim success.
-  if (!counts.completedScopes.includes("chat_messages") && !counts.incompleteScopes.includes("chat_messages")) {
-    if (counts.incompleteScopes.includes("chats")) {
-      markScopeIncomplete(counts, "chat_messages", "thread scan incomplete");
-    } else {
-      counts.completedScopes.push("chat_messages");
-    }
+  // An early empty thread can already have pushed `chat_messages` into
+  // `completedScopes`, so an incomplete `chats` scan must MOVE it out rather
+  // than be ignored by the "neither list" guard.
+  if (counts.incompleteScopes.includes("chats")) {
+    counts.completedScopes = counts.completedScopes.filter((s) => s !== "chat_messages");
+    markScopeIncomplete(counts, "chat_messages", "thread scan incomplete");
+  } else if (
+    !counts.completedScopes.includes("chat_messages") &&
+    !counts.incompleteScopes.includes("chat_messages")
+  ) {
+    counts.completedScopes.push("chat_messages");
   }
 
   // ---- support feedback (F8): the comment is customer free text ----
