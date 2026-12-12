@@ -904,6 +904,18 @@ export async function markSettlementPaid(
       // manual "mark paid" while that claim is live would later add the full
       // payout amount on top of the manual payment (double credit). Refuse
       // until the payout is terminal.
+      // A blocked ledger is a manual-review hold from a late RazorpayX settle
+      // (money may already have moved). A manual "mark paid" on top would pay
+      // the branch twice, so it must be refused exactly like a live claim.
+      if (ledgerData?.payoutBlocked === true) {
+        throw new SettlementError(
+          "SETTLEMENT_PAYOUT_REVIEW_REQUIRED",
+          `Payouts for this branch-month are blocked for manual review (${String(
+            ledgerData.payoutBlockedReason || "late settle conflict"
+          )}). Resolve the RazorpayX payout before recording a manual payment.`,
+          409
+        );
+      }
       const activePayoutId = ledgerData?.activePayoutId;
       if (activePayoutId) {
         const payoutSnap: any = await tx.get(
