@@ -484,7 +484,8 @@ export async function bumpOrderStatus(params: BumpOrderStatusParams) {
     // transaction, before the DELIVERED write.
     if (finalMeta.code === "DELIVERED" && canonical === "delivered" && freshOrder.paymentChannel === "cash") {
       const completedAtMs = Date.now();
-      const stampedDue = Number(freshOrder.cashDuePaise);
+      const stampedDue =
+        typeof freshOrder.cashDuePaise === "number" ? freshOrder.cashDuePaise : NaN;
       const due = Number.isSafeInteger(stampedDue) && stampedDue >= 0 ? stampedDue : cashDuePaiseOrNull(freshOrder);
       const deliveryCashPatch = due === null ? {} : cashCollectedPatch({ ...freshOrder, cashDuePaise: due }, completedAtMs);
       if (Object.keys(deliveryCashPatch).length > 0) {
