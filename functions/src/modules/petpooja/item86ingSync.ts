@@ -2365,16 +2365,26 @@ async function resolveOrderByPosOrderId(
       );
       return null;
     }
-    const match = docs.find(
+    const matches = docs.filter(
       (d: any) => ((d.data() || {}) as any).branchId === branchId,
     );
-    if (!match) {
+    if (matches.length === 0) {
       console.warn(
         `[Petpooja Webhook] POS id ${posOrderId} matched only orders outside branch ${branchId} — refused`,
       );
       return null;
     }
-    return match;
+    // TWO orders in one branch can carry the same POS id (an
+    // `accepted_unconfirmed` order stamped from a callback, plus a retry that
+    // recorded the same id). Picking the first cancelled/refunded the wrong
+    // order; ambiguity must park, exactly like conflicting client refs.
+    if (matches.length > 1) {
+      console.warn(
+        `[Petpooja Webhook] POS id ${posOrderId} is ambiguous inside branch ${branchId} (${matches.length} orders) — refused`,
+      );
+      return null;
+    }
+    return matches[0];
   } catch (err) {
     console.warn(
       `[Petpooja Webhook] POS-id lookup failed for ${posOrderId}:`,
