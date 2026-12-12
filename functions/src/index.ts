@@ -1164,7 +1164,7 @@ app.post("/payments/createPaymentOrder", optionalAuthWithRevocationCheck, valida
 // POST /checkout/fees (R5): the checkout screen's ONLY source of packaging and
 // delivery fees. Auth is required (a quote is owned by its uid), the body is
 // zod-validated, and the route runs behind the normal rate limiter + App Check.
-app.post("/checkout/fees", requireAuth, validateBody(checkoutFeesSchema), async (req: AuthenticatedRequest, res) => {
+app.post("/checkout/fees", requireAuth, quoteRateLimiter, globalQuoteGate, validateBody(checkoutFeesSchema), async (req: AuthenticatedRequest, res) => {
   try {
     const body = req.body as Record<string, any>;
     const result = await resolveCheckoutFees({
