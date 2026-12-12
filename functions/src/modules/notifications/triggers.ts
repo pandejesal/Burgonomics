@@ -244,6 +244,16 @@ async function deliverCustomerConfirmation(
         allVeg: order.allVeg === true ? true : undefined,
         refundInitiated: order.refundStatus === "refunded" || order.refundStatus === "INITIATED" ? true : undefined,
         paymentMethod: order.payment?.method,
+        // Same honesty as the live status path: a capture is money recorded,
+        // and a queued refund row means review — never "no money was charged".
+        paymentCaptured:
+          Boolean(order.payment?.razorpayPaymentId) ||
+          Number(order.payment?.capturedAmountPaise) > 0 ||
+          order.paymentStatus === "paid" ||
+          order.payment?.status === "paid",
+        refundAwaitingReview: order.payment?.refundStatus === "PENDING_APPROVAL",
+        partiallyRefundedPaise:
+          Number(order.refundedTotalPaise) > 0 ? Number(order.refundedTotalPaise) : undefined,
       },
       statusCode || "PLACED"
     );
@@ -755,6 +765,18 @@ export async function sweepStaleAdmissionReceipts(
       const branchId = order.branchId || order.store?.id;
 
       if (kind === "kitchen_kot") {
+        // A retried admission receipt must never chime for an order that can
+        // no longer be cooked (the POS retry path retires terminal orders for
+        // the same reason).
+        const liveStatus = String(
+          typeof order.status === "string" ? order.status : order.status?.code || ""
+        ).toUpperCase();
+        const terminalNow =
+          order.status?.terminal === true ||
+          ["CANCELLED", "CANCELED", "DELIVERED", "COMPLETED", "REFUNDED", "FAILED"].includes(
+            liveStatus
+          );
+        if (terminalNow) continue;
         if (!branchId) {
           result.failed++;
           continue;
