@@ -363,6 +363,9 @@ describe("statement arithmetic", () => {
     expect(statement.brandCommissionPaise).toBe(60000);
     expect(statement.brandCommissionGstPaise).toBe(10800);
     expect(statement.platformFeeSource).toBe("commission");
+    expect(statement.feeApplicable).toBe(true);
+    expect(statement.feeApplicableReason).toBe("branch-active");
+    expect(statement.platformFeeInvalid).toBe(false);
     expect(statement.cashCollectedPaise).toBe(500000);
     // Cash FOOD money is NOT part of the payable: 12,800 - 350 - 302.08 - 708
     // - 280.96, never plus the 5,000 the branch already holds. The cash
@@ -460,6 +463,30 @@ describe("statement arithmetic", () => {
     expect(statement.platformFeePaise).toBe(0);
     expect(statement.netPayablePaise).toBe(0);
     expect(statement.platformFeeSource).toBe("commission");
+    expect(statement.feeApplicable).toBe(false);
+    expect(statement.feeApplicableReason).toBe("branch-inactive");
+    expect(statement.platformFeeInvalid).toBe(false);
+  });
+
+  it("persists the computed fee applicability/reason and invalid-fee flag", () => {
+    const statement = buildSettlementStatement({
+      branchId: "b5",
+      branchName: "Late outlet",
+      monthKey: "2026-11",
+      month,
+      version: 1,
+      summary,
+      fee: { feePaise: 200000, source: "settlementFee", invalid: true },
+      feeApplicable: { applicable: false, reason: "branch-opened-after-month" },
+      generatedAtMs: month.endMs + 60_000,
+      generatedBy: "scheduler",
+      source: "scheduler",
+      monthClosed: true,
+      now: month.endMs + 60_000,
+    });
+    expect(statement.feeApplicable).toBe(false);
+    expect(statement.feeApplicableReason).toBe("branch-opened-after-month");
+    expect(statement.platformFeeInvalid).toBe(true);
   });
 
   it("records a truncated scan instead of pretending the totals are complete", () => {

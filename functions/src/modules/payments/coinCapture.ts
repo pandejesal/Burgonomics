@@ -176,10 +176,14 @@ export async function ensureRedeemedCoinsFunded(input: {
     razorpayOrderId,
   });
   if (first.reason === "guest") return { outcome: "no_redemption" };
+  const required = Math.max(0, Math.floor(Number(redemption.coins) || 0));
   if (first.reason === "debited") {
-    return first.debited > 0
+    // PARTIAL IS NOT FUNDED: a legacy clamped/replayed ledger row can report a
+    // positive debit smaller than the discount. The discount is only backed
+    // when the WHOLE reservation was taken.
+    return required > 0 && first.debited >= required
       ? { outcome: "funded", coins: first.debited, reacquired: false }
-      : { outcome: "unfunded", coins: redemption.coins };
+      : { outcome: "unfunded", coins: required };
   }
 
   // No live reservation funds this discount any more (released while the
@@ -236,8 +240,23 @@ export async function ensureRedeemedCoinsFunded(input: {
     orderId,
     razorpayOrderId,
   });
-  if (second.reason === "debited" && second.debited > 0) {
+  if (second.reason === "debited" && second.debited >= required && required > 0) {
     return { outcome: "funded", coins: second.debited, reacquired: true };
   }
-  return { outcome: "unfunded", coins: redemption.coins };
+  // The re-acquire succeeded but the debit did not fully fund the discount:
+  // release the hold this function just created so the customer's coins are
+  // not locked until TTL for an order that will be refunded.
+  try {
+    const { releaseReservedCoins } = await import("./coinReservations");
+    await releaseReservedCoins({
+      razorpayOrderId,
+      reason: "capture_coin_funding_unavailable",
+    });
+  } catch (err: any) {
+    console.warn(
+      `[Coins] release after unfunded re-acquire failed for ${orderId}:`,
+      err?.message || err
+    );
+  }
+  return { outcome: "unfunded", coins: required };
 }

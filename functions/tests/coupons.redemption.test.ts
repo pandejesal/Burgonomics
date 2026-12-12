@@ -638,11 +638,15 @@ describe("release-expired gateway slot keeps the binding in lockstep", () => {
     expect(store.get("coupon_redemptions/ord_late").status).toBe("committed");
     expect(store.get("coupon_obligations/ord_late").status).toBe("settled");
     expect(store.get("coupon_stats/SAVE50").committed).toBe(1);
-    // The late settle is recorded for reconciliation, as before.
-    expect(store.get(`coupon_conflicts/${GATEWAY}`)).toMatchObject({
+    // The late settle is recorded for reconciliation, keyed by the redemption
+    // id (like every other conflict writer) so the obligation worker — which
+    // looks up coupon_conflicts/<redemptionId> — can correlate it.
+    expect(store.get("coupon_conflicts/ord_late")).toMatchObject({
       reason: "capture_after_release",
       state: "review",
     });
+    expect(store.get(`coupon_conflicts/${GATEWAY}`)).toBeUndefined();
+    expect(typeof store.get("coupon_conflicts/ord_late").detectedAtMs).toBe("number");
   });
 
   it("refuses to re-commit a slot that a terminal-refund settlement returned", async () => {

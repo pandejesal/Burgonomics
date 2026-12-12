@@ -32,14 +32,32 @@ const { store, control, audits, writeFails, mockDb } = vi.hoisted(() => {
    * the merge is SHALLOW — a field given as a map REPLACES the stored map
    * (it is not deep-merged), and a delete sentinel removes that field.
    */
-  function mergeWrite(target: any, patch: Record<string, any>, merge: boolean): any {
-    const next = merge && target ? { ...target } : {};
-    for (const [key, value] of Object.entries(patch)) {
-      if (value === "MOCK_DELETE") delete next[key];
-      else next[key] = value;
-    }
-    return next;
-  }
+   function mergeWrite(target: any, patch: Record<string, any>, merge: boolean): any {
+     const next = merge && target ? { ...target } : {};
+     for (const [key, value] of Object.entries(patch)) {
+       if (value === "MOCK_DELETE") {
+         delete next[key];
+       } else if (
+         merge &&
+         value &&
+         typeof value === "object" &&
+         !Array.isArray(value) &&
+         Object.values(value).includes("MOCK_DELETE")
+       ) {
+         // Nested delete sentinels are leaf masks on the real server: apply them
+         // inside the existing map while preserving the other keys.
+         const nested: Record<string, any> = { ...(next[key] || {}) };
+         for (const [innerKey, innerValue] of Object.entries(value)) {
+           if (innerValue === "MOCK_DELETE") delete nested[innerKey];
+           else nested[innerKey] = innerValue;
+         }
+         next[key] = nested;
+       } else {
+         next[key] = value;
+       }
+     }
+     return next;
+   }
 
   function docRef(path: string, filters: Array<[string, string, any]>) {
     const ref: any = {
@@ -299,8 +317,8 @@ describe("order anonymisation keeps money and drops the person", () => {
     expect(order.customerPhone).toBeUndefined();
     expect(order.customerEmail).toBeUndefined();
     expect(order.notes).toBeUndefined();
-    expect(order.address).toEqual({ anonymised: true });
-    expect(order.deliveryAddress).toEqual({ anonymised: true });
+    expect(order.address).toEqual({});
+    expect(order.deliveryAddress).toEqual({});
     expect(order.whatsappOptIn).toBe(false);
     // Tax/accounting record survives intact.
     expect(order.cashDuePaise).toBe(24800);

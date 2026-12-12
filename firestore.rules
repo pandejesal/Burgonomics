@@ -994,7 +994,12 @@ service cloud.firestore {
     // for brand roles by the isBrandOwner() arm, while operational fields
     // (inStock/available/86-ing duration) stay writable for branch operators.
     function menuItemMaskedKeys() {
-      return ['price', 'originalPrice', 'name', 'description', 'customizations', 'petpoojaItemId'];
+      return [
+        'price', 'originalPrice', 'name', 'description', 'customizations', 'petpoojaItemId',
+        // Mirror `products`: discount/margin fields and the stock-push
+        // version/lease are server-owned, never branch-client writable.
+        'compareAtPrice', 'discountPercentage', 'costPrice', 'stockVersion', 'stockPushClaim'
+      ];
     }
 
     match /menu/{branchId}/items/{itemId} {

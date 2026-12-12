@@ -218,7 +218,7 @@ describe("Petpooja status webhook — atomic terminal/replay transaction race de
 
     // 2. No refund parked for already delivered order
     expect(refundDocs()).toEqual([]);
-    expect(savedDocs["orders/ord_race_cancel"]["payment.refundStatus"]).toBeUndefined();
+    expect(savedDocs["orders/ord_race_cancel"].payment?.refundStatus).toBeUndefined();
 
     // 3. Must NOT have executed post-tx plain overwrite
     expect(writeMetrics.plainSetCalls).toBe(0);
@@ -284,7 +284,7 @@ describe("Petpooja status webhook — atomic terminal/replay transaction race de
     // Exactly one refund doc parked
     expect(refundDocs()).toEqual(["refunds/refund_pos_cancel_ord_concurrent_1"]);
     // Exactly one refund status stamp
-    expect(savedDocs["orders/ord_concurrent_1"]["payment.refundStatus"]).toBe("PENDING_APPROVAL");
+    expect(savedDocs["orders/ord_concurrent_1"].payment?.refundStatus).toBe("PENDING_APPROVAL");
   });
 
   it("Untrusted callbacks admitted by shape CANNOT change status (terminal or not), park refunds, or write sync state", async () => {
@@ -312,7 +312,7 @@ describe("Petpooja status webhook — atomic terminal/replay transaction race de
     });
     // SECURITY: Untrusted callback must NEVER inject refund request into staff queue
     expect(refundDocs()).toEqual([]);
-    expect(savedDocs["orders/ord_untrusted_1"]["payment.refundStatus"]).toBeUndefined();
+    expect(savedDocs["orders/ord_untrusted_1"].payment?.refundStatus).toBeUndefined();
     // ... and the refusal is parked for review rather than silently dropped.
     // POS-03 pins the machine-readable reason; the human detail rides alongside.
     expect(savedDocs["unmatched_petpooja_orders/upo_ord_untrusted_1"].reason).toBe(

@@ -122,9 +122,6 @@ export interface AnonymisationOptions {
   resumeCompletedErasure?: boolean;
 }
 
-/** Address map placeholder: the shape stays a map, the person is gone. */
-const ANONYMISED_ADDRESS = { anonymised: true } as const;
-
 /** Order fields that are personal data by name and are deleted outright. */
 export const ORDER_PII_FIELDS = [
   "customerName",
@@ -327,12 +324,16 @@ export function orderAnonymisationPatch(order: any, uid = ""): Record<string, an
   }
 
   for (const field of ["address", "deliveryAddress", "dropAddress", "customerAddress"] as const) {
-    if (field in order) patch[field] = { ...ANONYMISED_ADDRESS };
+    // EMPTY map, not `{anonymised:true}`: under `set(..., {merge:true})` the
+    // Admin SDK masks LEAF paths, so a non-empty marker only adds that key and
+    // leaves line1/phone/lat/lng in place. An empty map masks the parent path
+    // and replaces the whole address map.
+    if (field in order) patch[field] = {};
   }
 
   // A `customer` snapshot map (older paid orders) keeps only nothing personal.
   if (isPlainObject(order.customer)) {
-    patch.customer = { anonymised: true };
+    patch.customer = {};
   }
 
   // `items` and `customerLines` are two DIFFERENT retained copies (a legacy
@@ -349,11 +350,13 @@ export function orderAnonymisationPatch(order: any, uid = ""): Record<string, an
   // REWRITTEN without those keys rather than patched with nested delete
   // sentinels, so the stored shape never depends on a nested-delete rule.
   if (isPlainObject(order.cashReceipt)) {
-    const receipt = { ...order.cashReceipt };
+    const receiptPatch: Record<string, any> = {};
     for (const field of ["customerName", "customerPhone", "customerEmail", "address", "deliveryAddress"] as const) {
-      delete (receipt as any)[field];
+      if (field in (order.cashReceipt as any)) receiptPatch[field] = DELETED();
     }
-    patch.cashReceipt = receipt;
+    // A merge-set with nested delete sentinels removes exactly the PII leaves
+    // while preserving the tax amounts (an empty map would erase the receipt).
+    if (Object.keys(receiptPatch).length > 0) patch.cashReceipt = receiptPatch;
   }
 
   // Consent is personal: a deleted account cannot be opted in.

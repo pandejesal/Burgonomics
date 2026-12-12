@@ -360,12 +360,36 @@ export async function issueCouponToCustomer(
 
   const nowMs = Date.now();
   const existing = await readCoupon(code);
-  if (existing && existing.customerScope && existing.customerScope !== customerId) {
-    throw serviceError(
-      "COUPON_CODE_IN_USE",
-      `Coupon ${code} already belongs to a different customer. Use a different code.`,
-      409
-    );
+  // Issuing a code MINTS it when it does not exist, and reuses the stored scope
+  // when it does. Without a clamp, a regional account could issue a brand-wide
+  // code to one customer and every other outlet could honour it.
+  //
+  // An EXISTING coupon is never narrowed here (Muse review 2026-12-02, finding
+  // 1): intersecting `[OWN, OTHER]` with `[OWN]` and merge-writing it silently
+  // stripped `OTHER` — a cross-branch denial disguised as a 200. A non-brand
+  // caller must already hold EVERY branch the coupon covers, or it cannot issue
+  // it at all. This check must run BEFORE the shared/customer-scope refusals so
+  // a regional account still gets the authoritative 403 (not a generic 409).
+  const scope = await loadActorScope(actor);
+  if (existing) requireFullBranchCoverage(existing.branchScope, scope, "issue");
+  if (existing) {
+    // A shared brand-wide code (customerScope null) must never be narrowed into
+    // a one-customer code by an issue call: that silently removes the code from
+    // every other customer. Refuse and ask for a unique code.
+    if (!existing.customerScope) {
+      throw serviceError(
+        "COUPON_CODE_SHARED",
+        `Coupon ${code} is already a shared code. Use a unique code to issue it to one customer.`,
+        409
+      );
+    }
+    if (existing.customerScope !== customerId) {
+      throw serviceError(
+        "COUPON_CODE_IN_USE",
+        `Coupon ${code} already belongs to a different customer. Use a different code.`,
+        409
+      );
+    }
   }
 
   // Issuing a code MINTS it when it does not exist, and reuses the stored scope
@@ -377,8 +401,6 @@ export async function issueCouponToCustomer(
   // stripped `OTHER` — a cross-branch denial disguised as a 200. A non-brand
   // caller must already hold EVERY branch the coupon covers, or it cannot issue
   // it at all.
-  const scope = await loadActorScope(actor);
-  if (existing) requireFullBranchCoverage(existing.branchScope, scope, "issue");
   const branchScope = existing
     ? existing.branchScope
     : resolveBranchScope(input.branchScope, scope, "issue").branchScope;
@@ -392,8 +414,14 @@ export async function issueCouponToCustomer(
     minOrder: input.minOrder ?? existing?.minOrder ?? 0,
     validFromMs: existing?.validFromMs ?? null,
     validToMs: input.validToMs ?? existing?.validToMs ?? null,
-    perCustomerLimit: input.perCustomerLimit ?? existing?.perCustomerLimit ?? 1,
-    totalCap: existing?.totalCap ?? 1,
+    // PRESERVE an existing coupon's limits: `??` cannot tell "absent" from the
+    // explicit `null` that means "no limit", so `existing?.totalCap ?? 1`
+    // rewrote an uncapped shared promo to a cap of 1 after one issue. The issue
+    // schema has no cap field, so a new single-customer code is single-use.
+    perCustomerLimit: existing
+      ? existing.perCustomerLimit
+      : input.perCustomerLimit ?? 1,
+    totalCap: existing ? existing.totalCap : 1,
     branchScope,
     customerScope: customerId,
     active: true,

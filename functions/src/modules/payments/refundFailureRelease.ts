@@ -274,9 +274,19 @@ export async function releaseFailedRefund(
     // The reservation map is rebased without this refund's key (a merge-set
     // would keep an omitted key, so the helper names it with a delete).
     const ledger: Record<string, any> = mergeWithoutKey(txLedger, refundId);
-    const nextTotal = Object.entries(txLedger)
-      .filter(([key]) => key !== refundId)
-      .reduce((sum, [, v]) => sum + (Number(v) || 0), 0);
+    // Subtract THIS refund's reservation from the recorded monotonic scalar.
+    // Recomputing from the ledger alone erased any legacy scalar receipt the
+    // ledger does not represent (cancelRefundObligation documents that shape).
+    const thisRefundPaise = Number(txLedger?.[refundId]) || 0;
+    const recordedRefundedTotal = Number(data?.refundedTotalPaise);
+    const ledgerOnlyTotal = Object.entries(ledger).reduce(
+      (sum, [, v]) => sum + (Number(v) || 0),
+      0
+    );
+    const nextTotal =
+      Number.isFinite(recordedRefundedTotal) && recordedRefundedTotal > 0
+        ? Math.max(0, recordedRefundedTotal - thisRefundPaise)
+        : ledgerOnlyTotal;
 
     const capturedPaise =
       Number(data?.payment?.capturedAmountPaise) ||
@@ -318,7 +328,16 @@ export async function releaseFailedRefund(
     // words: writing a settled word here would hide the sibling from the
     // single-in-flight guard (the sibling `refund.processed` path deliberately
     // preserves them for exactly this reason).
-    const ownsPendingMarker = !pendingId || pendingId === refundId;
+    // A marker naming an id the ledger never reserved (or reserved zero) is
+    // stale junk: this failure owns it and clears it. A marker naming a DIFFERENT
+    // id that still has a live ledger reservation is a sibling refund and must
+    // keep its identity/status. Marker equality alone was not enough — the
+    // sibling `refund.processed` path already makes this same reservation check.
+    const markerReservedPaise = pendingId
+      ? Number(txLedger?.[pendingId]) || 0
+      : 0;
+    const ownsPendingMarker =
+      !pendingId || pendingId === refundId || markerReservedPaise <= 0;
     const foreignPendingRefund = !ownsPendingMarker;
     const writtenStatus = foreignPendingRefund
       ? (typeof data?.refundStatus === "string" ? data.refundStatus : "refund_pending")
@@ -339,9 +358,13 @@ export async function releaseFailedRefund(
       obligation && typeof obligation === "object" && !Array.isArray(obligation)
         ? obligation
         : {};
+    const obligationDecided =
+      String(priorObligation.status || "").toUpperCase() === "REJECTED" ||
+      String(priorObligation.status || "").toUpperCase() === "WITHDRAWN";
     const obligationWasInFlight =
-      String(priorObligation.status || "").toUpperCase() === "IN_FLIGHT" ||
-      priorObligation.gatewayRefundId === refundId;
+      !obligationDecided &&
+      (String(priorObligation.status || "").toUpperCase() === "IN_FLIGHT" ||
+        priorObligation.gatewayRefundId === refundId);
 
     // REVERSAL OF THE SETTLEMENT CORRECTION (round-b interaction).
     //

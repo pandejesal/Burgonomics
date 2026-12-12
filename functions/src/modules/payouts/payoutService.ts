@@ -1182,6 +1182,35 @@ export async function settlePayoutRecord(params: {
       ? ledgerData.payments
       : [];
 
+    // LATE SETTLE OF A MANUALLY RELEASED STALE CLAIM. The release freed
+    // activePayoutId so a RETRY could be claimed and paid. If that retry has
+    // already settled (or is active), crediting this old record on top pays the
+    // branch twice. Block instead of crediting; the webhook retries and offers
+    // remain visible.
+    if (
+      existing.status === "failed" &&
+      String(existing.failureReason || "").startsWith(
+        "PAYOUT_STALE_CLAIM_NO_GATEWAY_PAYOUT"
+      )
+    ) {
+      const stmtData = stmtSnap?.exists ? stmtSnap.data() : null;
+      const stmtNet = Number((stmtData as any)?.netPayablePaise) || 0;
+      const activeOther =
+        !!ledgerData?.activePayoutId && ledgerData.activePayoutId !== existing.id;
+      const settledByOther =
+        !!ledgerData?.lastSettledPayoutId &&
+        ledgerData.lastSettledPayoutId !== existing.id;
+      const wouldExceed = stmtNet > 0 && ledgerNet + existing.amountPaise > stmtNet;
+      if (activeOther || settledByOther || wouldExceed) {
+        throw new PayoutError(
+          "PAYOUT_LATE_SETTLE_BLOCKED",
+          `Late settle for ${existing.id} blocked: another payout already covers this statement (${activeOther ? "active retry" : settledByOther ? "settled retry" : "would exceed payable"}) — manual review required`,
+          409,
+          { payoutId: existing.id }
+        );
+      }
+    }
+
     const resolvedGatewayId = params.razorpayPayoutId ?? existing.razorpayPayoutId ?? existing.id;
     const utr = typeof params.utr === "string" && params.utr.trim() ? params.utr.trim() : null;
     const reference = utr || resolvedGatewayId;

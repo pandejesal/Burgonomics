@@ -155,7 +155,7 @@ const expectCanonicalStateUntouched = (orderId: string) => {
   expect(doc.petpoojaSyncStatus).toBe("pending_retry");
   expect(doc.cancelledAt).toBeUndefined();
   expect(doc.cancellationReason).toBeUndefined();
-  expect(doc["payment.refundStatus"]).toBeUndefined();
+  expect(doc.payment?.refundStatus).toBeUndefined();
   expect(doc.payment).toEqual({ razorpayPaymentId: "pay_deny_1" });
   expect(refundDocs()).toEqual([]);
 };
@@ -294,7 +294,7 @@ describe("handlePetpoojaWebhook — explicit verified context writes canonical s
       status: "PENDING",
       reason: "POS_CANCELLED",
     });
-    expect(doc["payment.refundStatus"]).toBe("PENDING_APPROVAL");
+    expect(doc.payment?.refundStatus).toBe("PENDING_APPROVAL");
   });
 
   it("applies a delivered claim", async () => {

@@ -34,14 +34,17 @@ export const onComboProductCreatedStampRestId = onDocumentCreated(
     if (!branchId) return;
     try {
       const secrets = await loadBranchSecrets(branchId);
-      const restId = String(
-        secrets.petpoojaStoreId || secrets.petpoojaRestId || branchId
-      ).trim();
+      // ONLY the verified Petpooja store binding. Falling back to the legacy
+      // restaurant code or our internal branchId repeats the bug menuSync
+      // already fixed: an internal id is not a menu scope, so the combo would
+      // never match the customer menu (and would be silently mis-scoped). No
+      // binding ⇒ leave restId absent; the combo stays Partner-only.
+      const restId = String(secrets.petpoojaStoreId || "").trim();
       if (!restId) return;
-      await snap.ref.set(
-        { restId, updatedAt: FieldValue.serverTimestamp() },
-        { merge: true }
-      );
+      // update(), not set(merge): a brand delete can race this trigger, and a
+      // merge-set would resurrect the product as a restId-only ghost that then
+      // matches the customer menu query. update() fails on a deleted doc.
+      await snap.ref.update({ restId, updatedAt: FieldValue.serverTimestamp() });
     } catch (err: any) {
       // Rethrow-free: the combo is already written; a failed stamp leaves it
       // Partner-only (safe), and the error is logged for the operator.

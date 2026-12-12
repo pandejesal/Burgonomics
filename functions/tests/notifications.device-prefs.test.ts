@@ -89,6 +89,7 @@ import {
   filterTokensByPrefs,
   getDevicePreferences,
   loadCanonicalPrefs,
+  loadPrefsForDevices,
   normalizeNotificationPrefs,
   updateDevicePreferences,
 } from "../src/modules/notifications/devicePrefs";
@@ -205,6 +206,28 @@ describe("canonical read at send time", () => {
     expect(result.legacyUnresolved).toBe(1);
   });
 
+  it("loadPrefsForDevices dedupes repeated devices before getAll (one read per unique doc)", async () => {
+    h.prefDocs.set("unit_user/install_a", { notificationPrefs: { offers: false } });
+    h.prefDocs.set("unit_user/install_b", { notificationPrefs: { announcements: true } });
+    const device = { uid: "unit_user", installationId: "install_a" };
+    const missing = { uid: "unit_user", installationId: "install_missing" };
+    const { byKey, docsRead } = await loadPrefsForDevices([
+      device,
+      device,
+      missing,
+      { uid: "unit_user", installationId: "install_b" },
+      device,
+      missing,
+      { uid: "unit_user", installationId: "install_b" },
+    ]);
+    expect(h.getAllCalls).toEqual([3]);
+    expect(docsRead).toBe(3);
+    expect(byKey.size).toBe(2);
+    expect(byKey.get("unit_user/install_a")?.offers).toBe(false);
+    expect(byKey.get("unit_user/install_b")?.announcements).toBe(true);
+    expect(byKey.has("unit_user/install_missing")).toBe(false);
+  });
+
   it("never reads preference documents for staff topics", () => {
     const result = filterTokensByPrefs(
       "operational",
@@ -253,6 +276,39 @@ describe("preference write CAS (contract §7)", () => {
       announcements: true,
       supportReplies: true,
     });
+  });
+
+  it("expectedVersion 0 on an existing doc with a missing version is a 409, not a create", async () => {
+    const fake = transactionDb({ notificationPrefs: { offers: false } });
+    (h.db as any).runTransaction = fake.runTransaction;
+    await expect(
+      updateDevicePreferences({
+        uid: "unit_user",
+        installationId: "install_a",
+        notificationPrefs: { offers: true },
+        expectedVersion: 0,
+      })
+    ).rejects.toMatchObject({
+      code: "PREF_VERSION_CONFLICT",
+      statusCode: 409,
+      currentVersion: 0,
+      currentPrefs: { offers: false, orderUpdates: true, announcements: false, supportReplies: true },
+    });
+    expect(fake.getWritten()).toBeNull();
+  });
+
+  it("expectedVersion 0 on an existing doc with a non-numeric version is a 409, not a create", async () => {
+    const fake = transactionDb({ version: "2", notificationPrefs: { announcements: true } });
+    (h.db as any).runTransaction = fake.runTransaction;
+    await expect(
+      updateDevicePreferences({
+        uid: "unit_user",
+        installationId: "install_a",
+        notificationPrefs: { announcements: false },
+        expectedVersion: 0,
+      })
+    ).rejects.toMatchObject({ code: "PREF_VERSION_CONFLICT", statusCode: 409, currentVersion: 0 });
+    expect(fake.getWritten()).toBeNull();
   });
 
   it("expectedVersion 1 on an empty record is a 409 conflict", async () => {

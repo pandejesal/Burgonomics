@@ -10,6 +10,7 @@ import {
   type DocumentSnapshotLike,
 } from "../../core/utils/firestoreBatchReads";
 import { refundUnfulfillableCapture } from "./lateCaptureRefund";
+import { buildTerminalCaptureParkPayload } from "./reconciliation";
 import {
   assertOutletOpenForOnlineOrders,
   isStorefrontOpen,
@@ -288,7 +289,7 @@ async function claimGate(args: {
   | { kind: "claimed" }
   | { kind: "fulfillable" }
   | { kind: "pending" }
-  | { kind: "compensated"; state: CaptureFulfillmentState }
+  | { kind: "compensated"; state: CaptureFulfillmentState; paymentId?: string }
   | { kind: "compensation_exhausted"; state: CaptureFulfillmentState }
   | {
       kind: "resume_compensation";
@@ -372,7 +373,11 @@ async function claimGate(args: {
       // compensation for another payment still forbids confirming this one; a
       // second live capture is the existing foreign-capture guards' business.
       if (isCompensationState(record.state)) {
-        return { kind: "compensated", state: record.state } as const;
+        return {
+          kind: "compensated",
+          state: record.state,
+          paymentId: record.paymentId,
+        } as const;
       }
       return { kind: "pending" } as const;
     }
@@ -769,6 +774,49 @@ async function runCompensatingRefund(args: {
  * caller must return a retryable signal. `refunded` / `already_compensated` →
  * never confirm, never KOT. `refund_failed` → never confirm; retry the refund.
  */
+/**
+ * A SECOND captured payment landing on an order already compensated for a
+ * different payment cannot be refunded through the normal gate (its record is
+ * keyed to the first payment, and `autoRefund` would validate the order's
+ * stamped payment id). Parking it in `unmatched_payments` with a high-severity
+ * snapshot is the safe, visible containment: automation stops, a human refunds
+ * the second capture, and the money is never invisible.
+ */
+async function parkForeignCaptureForManualRefund(args: {
+  orderId: string;
+  razorpayPaymentId: string;
+  razorpayOrderId?: string | null;
+  capturedAmountPaise?: number;
+}): Promise<void> {
+  try {
+    const payload = buildTerminalCaptureParkPayload({
+      orderId: args.orderId,
+      razorpayPaymentId: args.razorpayPaymentId,
+      razorpayOrderId: args.razorpayOrderId || null,
+      amountPaise:
+        typeof args.capturedAmountPaise === "number" ? args.capturedAmountPaise : null,
+      reason: "duplicate_capture_on_compensated_order",
+      source: "capture_fulfillment_gate",
+    });
+    await db
+      .collection("unmatched_payments")
+      .doc(`ump_term_${args.razorpayPaymentId}`)
+      .set(payload, { merge: true });
+    await captureErrorSnapshot({
+      source: "payments",
+      severity: "high",
+      message: `Second capture ${args.razorpayPaymentId} on order ${args.orderId}, which is already compensated for a different payment — parked; manual refund required`,
+      orderId: args.orderId,
+      razorpayPaymentId: args.razorpayPaymentId,
+    }).catch(() => undefined);
+  } catch (err: any) {
+    console.warn(
+      `[CaptureFulfillment] foreign-capture park failed for ${args.razorpayPaymentId}:`,
+      err?.message || err
+    );
+  }
+}
+
 export async function guardCaptureFulfillment(args: {
   orderRef: any;
   orderId: string;
@@ -803,6 +851,23 @@ export async function guardCaptureFulfillment(args: {
   if (claim.kind === "fulfillable") return { outcome: "fulfillable" };
   if (claim.kind === "pending") return { outcome: "pending" };
   if (claim.kind === "compensated") {
+    // A compensated state for a DIFFERENT payment id means this is a second
+    // capture on an order whose first capture was already refunded/refunding.
+    // It cannot be confirmed and it is not the gate record's refund identity,
+    // so park it for a manual refund instead of reporting "already
+    // compensated" and leaving the money unaccounted.
+    if (claim.paymentId && claim.paymentId !== args.razorpayPaymentId) {
+      await parkForeignCaptureForManualRefund({
+        orderId: args.orderId,
+        razorpayPaymentId: args.razorpayPaymentId,
+        razorpayOrderId: args.razorpayOrderId,
+        capturedAmountPaise: args.capturedAmountPaise,
+      });
+      return {
+        outcome: "refund_failed",
+        detail: "second capture parked for manual refund",
+      };
+    }
     // Only a PROVEN refund is "compensated". A refund that is pending or whose
     // attempt failed is NOT money returned, so it must never be reported as one
     // — the caller retries it instead.

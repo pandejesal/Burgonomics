@@ -696,8 +696,10 @@ describe("Petpooja POS Bridge Service", () => {
         [0, false],
         ["0", false],
         [false, false],
-        ["2", false], // the value the Push Menu payload carries for every item
-        [2, false],
+        ["2", true], // "Do Not Track" — no stock assertion, keep current state
+        // §22: 2 = Do Not Track. The vendor makes no assertion, so the item
+        // keeps its current state (true here) instead of being mass-86'd.
+        [2, true],
         ["ON", false],
         [undefined, false],
       ];

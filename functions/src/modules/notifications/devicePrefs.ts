@@ -203,6 +203,7 @@ export async function loadPrefsForDevices(
   devices: ReadonlyArray<{ uid?: string | null; installationId?: string | null }>
 ): Promise<{ byKey: Map<string, NotificationPrefs>; docsRead: number }> {
   const byKey = new Map<string, NotificationPrefs>();
+  const seen = new Set<string>();
   const keys: Array<{ key: string; ref: any }> = [];
   if (!db || typeof db.collection !== "function") return { byKey, docsRead: 0 };
 
@@ -212,7 +213,9 @@ export async function loadPrefsForDevices(
       typeof device.installationId === "string" ? device.installationId : "";
     if (!uid || !installationId) continue;
     const key = `${uid}/${installationId}`;
-    if (byKey.has(key)) continue;
+    // byKey is only populated after getAll below, so dedupe against `seen`.
+    if (seen.has(key)) continue;
+    seen.add(key);
     keys.push({
       key,
       ref: db.collection("users").doc(uid).collection("device_prefs").doc(installationId),
@@ -393,10 +396,11 @@ export async function updateDevicePreferences(
     const snap = await tx.get(ref);
     const currentData = snap.exists ? (snap.data() ?? {}) : {};
     const currentPrefs = normalizeNotificationPrefs(currentData.notificationPrefs);
-    const currentVersion =
-      typeof currentData.version === "number" && currentData.version >= 0
-        ? currentData.version
-        : 0;
+    const hasValidVersion =
+      typeof currentData.version === "number" &&
+      Number.isFinite(currentData.version) &&
+      currentData.version >= 0;
+    const currentVersion = hasValidVersion ? (currentData.version as number) : 0;
 
     const recent: RecentMutation[] = Array.isArray(currentData.recentMutations)
       ? (currentData.recentMutations as RecentMutation[])
@@ -426,7 +430,11 @@ export async function updateDevicePreferences(
       }
     }
 
-    if (input.expectedVersion !== currentVersion) {
+    // An existing doc with a missing/non-numeric version coerces to 0 above;
+    // expectedVersion 0 is a create, so it must conflict rather than overwrite.
+    const createOnExistingInvalidVersion =
+      snap.exists && input.expectedVersion === 0 && !hasValidVersion;
+    if (input.expectedVersion !== currentVersion || createOnExistingInvalidVersion) {
       throw new DevicePrefsVersionConflict({ currentVersion, currentPrefs });
     }
 

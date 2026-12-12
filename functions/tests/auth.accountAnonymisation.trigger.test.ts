@@ -195,7 +195,7 @@ describe("account deletion anonymises the retained order", () => {
     // The person is gone from the record we keep for tax.
     expect(order.customerName).toBeUndefined();
     expect(order.customerPhone).toBeUndefined();
-    expect(order.address).toEqual({ anonymised: true });
+    expect(order.address).toEqual({});
 
     // The accounting record survives.
     expect(order.totals).toEqual({ grandTotal: 149 });

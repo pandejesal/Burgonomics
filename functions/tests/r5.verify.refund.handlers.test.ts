@@ -178,15 +178,27 @@ describe("r5 real verify/autoRefund settlement proofs", () => {
     expect(Object.values(doc.settlementProcessedRefunds || {})).toEqual([]);
   });
 
-  it("a failed-status 2xx refund POST never enters the processed map", async () => {
+  it("a failed-status 2xx refund POST is refused and never settles the obligation", async () => {
     config.mock.paymentGateway = false;
     __setRefundPostForTests(async () => ({ id: "rfnd_r5_failed", status: "failed", amount: 5000 }));
     seedCaptured("order_r5_failed_post", "pay_r5_failed_post");
-    await autoRefund({
-      orderId: "order_r5_failed_post", razorpayPaymentId: "pay_r5_failed_post",
-      amountRupees: 50, refundRequestId: 'rr_r5_failed_001',
-    } as any);
+    await expect(
+      autoRefund({
+        orderId: "order_r5_failed_post",
+        razorpayPaymentId: "pay_r5_failed_post",
+        amountRupees: 50,
+        refundRequestId: "rr_r5_failed_001",
+      } as any)
+    ).rejects.toMatchObject({ code: "REFUND_GATEWAY_FAILED" });
     const doc = savedDocs["orders/order_r5_failed_post"];
-    expect(Object.values(doc.settlementProcessedRefunds || {}).reduce((a: number, v: any) => a + Number(v), 0)).toBe(0);
+    // No money moved: the obligation must not close and the ledger must not
+    // consume the refundable cap.
+    expect(doc.refundObligation?.status).not.toBe("SETTLED");
+    expect(
+      Object.values(doc.settlementProcessedRefunds || {}).reduce(
+        (a: number, v: any) => a + Number(v),
+        0
+      )
+    ).toBe(0);
   });
 });

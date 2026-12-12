@@ -689,7 +689,10 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
   let malformedItemCount = 0;
   let validItemsCount = 0;
   const validItemIds: string[] = [];
-  let inStockTrueCount = 0;
+  // Readiness counts TRUSTED verdicts only: a keep/unknown item whose previous
+  // state could not be read resolves "sellable" by default, and counting that
+  // guess let `catalogueReady` report green for a dark catalogue.
+  let trustedInStockTrueCount = 0;
   let unpricedSkuCount = 0;
   let unpricedInStockCount = 0;
   let unpricedVariationFlaggedCount = 0;
@@ -810,7 +813,10 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
     payload: Record<string, any>;
     hasSnapshot: boolean;
     snapshotVersion: number;
+    /** True only when this write was counted in `trustedInStockTrueCount`. */
     countedInStock: boolean;
+    /** False for keep/unknown writes after a failed pre-run read: never counted. */
+    stockVerdictTrusted: boolean;
   }
   const pendingWrites: PendingMenuWrite[] = [];
   let txMode: "unknown" | "usable" | "unusable" = "unknown";
@@ -858,9 +864,13 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       txMode = "usable";
       if (outcome?.preserved) {
         newerStockWritesPreserved++;
-        const freshInStock = outcome.freshInStock === true;
-        if (pending.countedInStock && !freshInStock) inStockTrueCount--;
-        else if (!pending.countedInStock && freshInStock) inStockTrueCount++;
+        // Only a trusted verdict may move the trusted readiness count; an
+        // unverified keep/unknown write stays out of it either way.
+        if (pending.stockVerdictTrusted) {
+          const freshInStock = outcome.freshInStock === true;
+          if (pending.countedInStock && !freshInStock) trustedInStockTrueCount--;
+          else if (!pending.countedInStock && freshInStock) trustedInStockTrueCount++;
+        }
       }
     }
     await chunkBatch.commit();
@@ -976,7 +986,7 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
     const stockVerdictIsTrusted =
       !currentStockReadFailed || (pushStockFlag !== "keep" && pushStockFlag !== "unknown");
     if (!stockVerdictIsTrusted) stockStateUnverifiedCount++;
-    if (inStock) inStockTrueCount++;
+    else if (inStock) trustedInStockTrueCount++;
 
     // PER-ITEM TAX METADATA (record-only; typed per the capture contract).
     const itemTaxIds = parseItemTaxCsv((item as any).item_tax);
@@ -1100,7 +1110,8 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       payload: productPayload,
       hasSnapshot: currentStockVersionByItemId.has(rawItemId),
       snapshotVersion: currentStockVersionByItemId.get(rawItemId) ?? 0,
-      countedInStock: inStock,
+      countedInStock: stockVerdictIsTrusted && inStock,
+      stockVerdictTrusted: stockVerdictIsTrusted,
     });
     if (pendingWrites.length >= MENU_SYNC_BATCH_LIMIT) {
       await flushPendingWrites();
@@ -1158,9 +1169,20 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
   // drift apart. An EMPTY feed is deliberately not an all-dark catalogue (an API
   // glitch must not look like a 100% 86-ing), and a partially dark catalogue is
   // normal 86-ing — only "items ingested AND none available" qualifies.
-  const allDark = validItemsCount > 0 && inStockTrueCount === 0;
-  const catalogueReady = validItemsCount > 0 && inStockTrueCount > 0;
-  const availabilityWarning = allDark ? "NO_ITEMS_IN_STOCK" : null;
+  // Readiness is computed from TRUSTED verdicts only: when the pre-run read
+  // failed, keep/unknown items carry no verdict, so with no trusted in-stock
+  // item the catalogue is UNVERIFIED (`STOCK_STATE_UNVERIFIED`), never green
+  // and never claimed all-dark. A trusted in-stock item still makes it ready.
+  const stockStateUnverified = stockStateUnverifiedCount > 0;
+  const allDark =
+    validItemsCount > 0 && trustedInStockTrueCount === 0 && !stockStateUnverified;
+  const catalogueReady = validItemsCount > 0 && trustedInStockTrueCount > 0;
+  const availabilityWarning =
+    stockStateUnverified && trustedInStockTrueCount === 0
+      ? "STOCK_STATE_UNVERIFIED"
+      : allDark
+        ? "NO_ITEMS_IN_STOCK"
+        : null;
 
   // The alarm that would have caught the 166-item Sold-Out incident. Still a
   // warn only: it never throws and does not change `status`, `error` or the
@@ -1577,7 +1599,9 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       // F4: TRUE when the pre-run stock read failed. Keep/unknown items then got
       // NO stock verdict (`stockStateUnverifiedCount` of them), so their previous
       // availability - including a staff 86 - is preserved instead of being
-      // overwritten with "sellable". The next healthy run resolves it.
+      // overwritten with "sellable". Those items are also excluded from
+      // `catalogueReady`/`allDark`: with no trusted in-stock item the row reads
+      // `STOCK_STATE_UNVERIFIED`, never green. The next healthy run resolves it.
       existingStockReadFailed: currentStockReadFailed,
       stockStateUnverifiedCount,
       // Items whose snapshot stock was NOT written back because a newer 86

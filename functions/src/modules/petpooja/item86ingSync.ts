@@ -528,7 +528,22 @@ export async function handlePetpoojaStockWebhook(
     );
   }
 
-  const inStockBool = in_stock === 1 || in_stock === "1" || in_stock === true;
+  // §22 encoding: 1 = In Stock, 0 = Out Of Stock, 2 = Do Not Track, anything
+  // unknown makes no assertion. Coercing "not 1" to out-of-stock mass-86'd
+  // every item in a real captured payload (which carries "2" on every line).
+  // Only an EXPLICIT 0 may mark a batch dark; keep/unknown is ignored.
+  const flagIsAvailable = in_stock === 1 || in_stock === "1" || in_stock === true;
+  // Omitted/null is fail-closed for the inbound stock verb (the historical
+  // contract): only the explicit "Do Not Track" 2 is ignored below.
+  const flagIsIgnored =
+    in_stock === 2 ||
+    (typeof in_stock === "string" && in_stock.trim() === "2");
+  if (flagIsIgnored) {
+    return stockIgnored(
+      "stock flag is Do Not Track or unrecognised — the vendor made no stock assertion, nothing applied"
+    );
+  }
+  const inStockBool = flagIsAvailable;
 
   // Rest-id resolution is a live `branch_secrets` query, and every id in one
   // payload shares the same rest_id — so it is resolved ONCE here instead of
@@ -3218,7 +3233,15 @@ export async function handlePetpoojaWebhook(
             createdAt: FieldValue.serverTimestamp(),
             updatedAt: FieldValue.serverTimestamp(),
           };
-          updateData["payment.refundStatus"] = "PENDING_APPROVAL";
+          // NESTED map, not a dotted key: `set(..., {merge:true})` treats a
+          // dotted key as a literal field name, so the real
+          // `payment.refundStatus` readers never saw the pending marker.
+          updateData.payment = {
+            ...(updateData.payment && typeof updateData.payment === "object"
+              ? updateData.payment
+              : {}),
+            refundStatus: "PENDING_APPROVAL",
+          };
         }
       }
     }

@@ -43,19 +43,31 @@ export function currentTier(ticket: any): TicketEscalationTier {
   return TICKET_TIER_ORDER.includes(tier) ? (tier as TicketEscalationTier) : "branch";
 }
 
-/** Best-effort millis for Firestore Timestamps, epoch numbers, and ISO strings. */
-function activityMillis(value: any, fallback: number): number {
-  if (value == null) return fallback;
+/** Best-effort millis for Firestore Timestamps, epoch numbers, and ISO strings; null when unparseable. */
+function parseActivityMillis(value: any): number | null {
+  if (value == null) return null;
   if (typeof value?.toMillis === "function") {
     const ms = value.toMillis();
-    return typeof ms === "number" ? ms : fallback;
+    return typeof ms === "number" && Number.isFinite(ms) ? ms : null;
   }
-  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
   if (typeof value === "string") {
     const ms = new Date(value).getTime();
-    return Number.isFinite(ms) ? ms : fallback;
+    return Number.isFinite(ms) ? ms : null;
   }
-  return fallback;
+  return null;
+}
+
+/**
+ * Ticket activity clock: `lastActivityAt` when parseable, else the
+ * `createdAt`-derived instant, else 0. Never `now` — an unparseable clock
+ * fell back to now previously, making inactivity 0 and silently disabling
+ * escalation forever; 0 makes an unknown-age ticket maximally overdue.
+ */
+function ticketActivityMillis(ticket: any): number {
+  const createdFallback = parseActivityMillis(ticket?.createdAt) ?? 0;
+  if (ticket?.lastActivityAt == null) return createdFallback;
+  return parseActivityMillis(ticket.lastActivityAt) ?? createdFallback;
 }
 
 /**
@@ -67,14 +79,12 @@ export function nextTierForInactivity(ticket: any, nowMillis: number): TicketEsc
   const idx = TICKET_TIER_ORDER.indexOf(tier);
   if (idx >= TICKET_TIER_ORDER.length - 1) return null; // already at final tier
 
-  // Compute when the current tier's clock started: from lastActivityAt if present,
-  // otherwise from createdAt. Accepts Timestamp objects, epoch numbers, and
-  // ISO strings — writers disagree on shape, and an unparseable clock must
-  // not silently disable escalation (it did: unknown shapes fell to Date.now()).
-  const lastActivity =
-    ticket.lastActivityAt != null
-      ? activityMillis(ticket.lastActivityAt, nowMillis)
-      : activityMillis(ticket.createdAt, nowMillis);
+  // Compute when the current tier's clock started: from lastActivityAt if
+  // parseable, otherwise from createdAt, otherwise 0. Accepts Timestamp
+  // objects, epoch numbers, and ISO strings — writers disagree on shape, and
+  // an unparseable clock must not silently disable escalation (it did:
+  // unknown shapes fell to Date.now()).
+  const lastActivity = ticketActivityMillis(ticket);
   const waitMs = TIER_WAIT_MS[tier];
 
   if (nowMillis - lastActivity >= waitMs) {
@@ -142,16 +152,20 @@ async function publishTicketAlert(params: {
   }
 
   const results = await Promise.allSettled(attempts);
-  // allSettled alone always fulfils, so a total send failure looked like a
-  // delivered reminder and `branchReminderSent` was stamped true. Throw when
-  // EVERY attempt failed so the caller's rejected branch leaves the flag
-  // unset and the next tick retries. One delivered topic is enough to count
-  // the reminder as sent.
-  if (attempts.length > 0 && results.every((r) => r.status === "rejected")) {
-    const first = results.find(
+  // A total send failure looked like a delivered reminder and
+  // `branchReminderSent` was stamped true. `sendFcmMessage` resolves `false`
+  // (it does not always reject) when the transport fails, so a fulfilled
+  // `false` must count as a failure too. Throw when NOTHING was delivered so
+  // the caller's rejected branch leaves the flag unset and the next tick
+  // retries. One delivered topic is enough to count the reminder as sent.
+  const anyDelivered = results.some(
+    (r) => r.status === "fulfilled" && (r as PromiseFulfilledResult<unknown>).value !== false
+  );
+  if (attempts.length > 0 && !anyDelivered) {
+    const firstRejected = results.find(
       (r): r is PromiseRejectedResult => r.status === "rejected"
     );
-    const reason = first?.reason;
+    const reason = firstRejected?.reason ?? "all push attempts failed";
     throw reason instanceof Error ? reason : new Error(String(reason));
   }
 }
@@ -279,9 +293,7 @@ export async function checkTicketInactivityReminders(): Promise<{
         actorName: "Automated Escalator",
         actorRole: "system",
         message: `No activity within SLA — automatically escalated to ${tierLabel}.`,
-        timestamp: new Date(
-          activityMillis(ticket.lastActivityAt ?? ticket.createdAt, now)
-        ).toISOString(),
+        timestamp: new Date(ticketActivityMillis(ticket)).toISOString(),
       };
 
       try {

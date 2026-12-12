@@ -1115,7 +1115,7 @@ export async function commitCouponRedemption(
     }
 
     const resolvedAtMs = nowMs;
-    if (late) tx.set(db.collection(COUPON_CONFLICTS).doc(capturedGateway!), {...binding, reason:'capture_after_release', state:'review', detectedAtMs:resolvedAtMs});
+    if (late) tx.set(db.collection(COUPON_CONFLICTS).doc(id), {...binding, reason:'capture_after_release', state:'review', detectedAtMs:Date.now()});
     tx.set(
       ref,
       {

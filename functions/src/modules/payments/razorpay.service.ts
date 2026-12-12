@@ -4871,6 +4871,20 @@ export async function autoRefund(
     // A 2xx POST whose gateway status is NOT `processed` is not proof of money
     // returned. Only a proven processed status may enter the statement map.
     const gatewayRefundStatus = String(refundResult?.status || "").toLowerCase();
+    // A 2xx with status `failed` means the refund did NOT move. Closing the
+    // obligation here (SETTLED), consuming the ledger cap and completing the
+    // operator row would record money that never returned — and the later
+    // `refund.failed` webhook deliberately refuses to release a settled id, so
+    // it could not self-heal. Throw: the outer failure path releases the claim,
+    // the reservation survives, and the client/retry sees a real failure.
+    if (gatewayRefundStatus === "failed") {
+      const failed: any = new Error(
+        "Razorpay returned refund status failed — no money moved; retry or handle manually"
+      );
+      failed.statusCode = 502;
+      failed.code = "REFUND_GATEWAY_FAILED";
+      throw failed;
+    }
     const gatewaySaysProcessed = gatewayRefundStatus === "processed";
     const orderCompleteData: Record<string, any> = {
       settlementProcessedRefunds: gatewaySaysProcessed

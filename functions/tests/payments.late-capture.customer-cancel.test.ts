@@ -81,24 +81,31 @@ const { mockDb, savedDocs, control, snapshots } = vi.hoisted(() => {
     return ref;
   };
 
-  const queryFor = (colName: string, field: string, op: string, value: any) => ({
-    limit: () => ({
-      get: async () => {
-        const docs = Object.entries(savedDocs)
-          .filter(([path]) => path.startsWith(`${colName}/`))
-          .filter(([, data]) => {
-            const nested = field.split(".").reduce((acc: any, key) => acc?.[key], data);
-            return op === "in" ? Array.isArray(value) && value.includes(nested) : nested === value;
-          })
-          .map(([path, data]) => ({
-            id: path.split("/")[1],
-            ref: makeRef(colName, path.split("/")[1]),
-            data: () => JSON.parse(JSON.stringify(data)),
-          }));
-        return { empty: docs.length === 0, docs };
-      },
-    }),
-  });
+  const queryFor = (colName: string, field: string, op: string, value: any) => {
+    const query: any = {
+      // Keyset paging used by the recovery sweep: order/startAfter are no-ops
+      // over this in-memory store (docs come back in insertion order).
+      orderBy: () => query,
+      startAfter: () => query,
+      limit: () => ({
+        get: async () => {
+          const docs = Object.entries(savedDocs)
+            .filter(([path]) => path.startsWith(`${colName}/`))
+            .filter(([, data]) => {
+              const nested = field.split(".").reduce((acc: any, key) => acc?.[key], data);
+              return op === "in" ? Array.isArray(value) && value.includes(nested) : nested === value;
+            })
+            .map(([path, data]) => ({
+              id: path.split("/")[1],
+              ref: makeRef(colName, path.split("/")[1]),
+              data: () => JSON.parse(JSON.stringify(data)),
+            }));
+          return { empty: docs.length === 0, docs };
+        },
+      }),
+    };
+    return query;
+  };
 
   const mockDb: any = {
     collection: (colName: string) => ({
@@ -139,6 +146,9 @@ vi.mock("firebase-admin", () => {
   };
   const firestoreFn: any = vi.fn(() => mockDb);
   firestoreFn.FieldValue = FieldValue;
+  // The recovery sweep pages with orderBy(FieldPath.documentId()); the mock
+  // query ignores the argument, so a stub sentinel is enough.
+  firestoreFn.FieldPath = { documentId: () => "__name__" };
   return {
     default: {
       firestore: firestoreFn,
@@ -202,6 +212,7 @@ import {
   planLateCaptureRefund,
   refundLateCaptureOnCancelledOrder,
   kitchenTicketAccepted,
+  LATE_CAPTURE_REFUND_MAX_ATTEMPTS,
 } from "../src/modules/payments/lateCaptureRefund";
 import { __setRefundPostForTests } from "../src/modules/payments/razorpay.service";
 import { config } from "../src/config/env";
@@ -611,6 +622,190 @@ describe("a capture after a CUSTOMER cancel is refunded, not kept", () => {
         amountPaise: null,
         amountUnknown: true,
       });
+    } finally {
+      restore();
+    }
+  });
+
+  it("a transient gateway failure persists a bounded retry the recovery sweep resumes", async () => {
+    savedDocs["orders/ord_retry"] = customerCancelledBeforeAcceptance("ord_retry");
+    let posts = 0;
+    __setRefundPostForTests(async (paymentId: string, body: any) => {
+      posts += 1;
+      if (posts === 1) throw new Error("gateway transient 502");
+      return {
+        id: `rfnd_${paymentId}`,
+        payment_id: paymentId,
+        amount: body.amount ?? 25000,
+        status: "processed",
+      };
+    });
+    try {
+      const first = await refundLateCaptureOnCancelledOrder({
+        orderId: "ord_retry",
+        razorpayPaymentId: "pay_retry",
+        razorpayOrderId: "rzp_retry",
+        capturedAmountPaise: 25000,
+        source: "webhook_capture_after_cancellation",
+      });
+      expect(first).toMatchObject({
+        refunded: false,
+        reason: "refund_refused",
+        parkReason: "late_capture_refund_failed",
+        refundAttempts: 1,
+      });
+      expect(first).not.toHaveProperty("refundRetryExhausted");
+      // Persisted against THIS payment, in the lane the recovery sweep scans:
+      // lane attempts run +2 ahead so sweep resumes (4, 5) stay within the
+      // 3-total-attempt bound including this first failure.
+      const orderAfterFail = savedDocs["orders/ord_retry"];
+      expect(orderAfterFail.captureFulfillmentState).toBe("refund_failed");
+      expect(orderAfterFail.captureFulfillment).toMatchObject({
+        state: "refund_failed",
+        paymentId: "pay_retry",
+        attempts: 3,
+      });
+      expect(orderAfterFail.lateCaptureRefundRetry).toMatchObject({
+        razorpayPaymentId: "pay_retry",
+        attempts: 1,
+        maxAttempts: LATE_CAPTURE_REFUND_MAX_ATTEMPTS,
+        state: "refund_failed",
+      });
+      expect(parkedDoc("pay_retry")).toMatchObject({
+        status: "needs_review",
+        reason: "late_capture_refund_failed",
+        lateCaptureRefundAttempts: 1,
+        lateCaptureRefundRetryState: "refund_failed",
+      });
+
+      // The resume (redelivery here; the scheduled sweep takes the same lane)
+      // retries the SAME payment identity and succeeds exactly once.
+      const second = await refundLateCaptureOnCancelledOrder({
+        orderId: "ord_retry",
+        razorpayPaymentId: "pay_retry",
+        razorpayOrderId: "rzp_retry",
+        capturedAmountPaise: 25000,
+        source: "webhook_capture_after_cancellation",
+      });
+      expect(second).toMatchObject({ refunded: true, refundAttempts: 2 });
+      expect(posts).toBe(2);
+      const order = savedDocs["orders/ord_retry"];
+      expect(order.refundedTotalPaise).toBe(25000);
+      // Lane retired — a landed refund must never be resumed again.
+      expect(order.captureFulfillment).toMatchObject({ state: "refunded", paymentId: "pay_retry" });
+      expect(order.captureFulfillmentState).toBe("refunded");
+      expect(order.lateCaptureRefundRetry).toMatchObject({ state: "refunded", attempts: 2 });
+      expect(parkedDoc("pay_retry")).toMatchObject({ status: "auto_refunded" });
+    } finally {
+      restore();
+    }
+  });
+
+  it("stops at the bound: parked needs_review, lane exhausted, HIGH alert, no 4th gateway call", async () => {
+    savedDocs["orders/ord_exhaust"] = customerCancelledBeforeAcceptance("ord_exhaust");
+    let posts = 0;
+    __setRefundPostForTests(async () => {
+      posts += 1;
+      throw new Error("gateway transient 502");
+    });
+    const call = () =>
+      refundLateCaptureOnCancelledOrder({
+        orderId: "ord_exhaust",
+        razorpayPaymentId: "pay_exhaust",
+        razorpayOrderId: "rzp_exhaust",
+        capturedAmountPaise: 25000,
+        source: "webhook_capture_after_cancellation",
+      });
+    try {
+      expect(LATE_CAPTURE_REFUND_MAX_ATTEMPTS).toBe(3);
+      await call();
+      expect(savedDocs["orders/ord_exhaust"].captureFulfillment.attempts).toBe(3);
+      await call();
+      expect(savedDocs["orders/ord_exhaust"].captureFulfillment.attempts).toBe(4);
+      const third = await call();
+      expect(third).toMatchObject({
+        refunded: false,
+        reason: "refund_refused",
+        refundAttempts: 3,
+        refundRetryExhausted: true,
+      });
+      expect(posts).toBe(3);
+      const order = savedDocs["orders/ord_exhaust"];
+      expect(order.captureFulfillmentState).toBe("refund_exhausted");
+      expect(order.captureFulfillment).toMatchObject({
+        state: "refund_exhausted",
+        paymentId: "pay_exhaust",
+      });
+      expect(order.lateCaptureRefundRetry).toMatchObject({ attempts: 3, state: "refund_exhausted" });
+      expect(parkedDoc("pay_exhaust")).toMatchObject({
+        status: "needs_review",
+        reason: "late_capture_refund_failed",
+        lateCaptureRefundAttempts: 3,
+        lateCaptureRefundRetryState: "refund_exhausted",
+      });
+      expect(
+        snapshots.some((s) => s.severity === "high" && s.message.includes("EXHAUSTED"))
+      ).toBe(true);
+      expect(order.refundedTotalPaise ?? 0).toBe(0);
+
+      // A further redelivery makes NO new gateway attempt.
+      const fourth = await call();
+      expect(fourth).toMatchObject({ refunded: false, refundRetryExhausted: true });
+      expect(posts).toBe(3);
+    } finally {
+      restore();
+    }
+  });
+
+  it("the EXISTING recovery sweep resumes the seeded lane and lands the refund", async () => {
+    savedDocs["orders/ord_sweep"] = customerCancelledBeforeAcceptance("ord_sweep");
+    let posts = 0;
+    __setRefundPostForTests(async (paymentId: string, body: any) => {
+      posts += 1;
+      if (posts === 1) {
+        // A PROVEN rejection (definite 4xx): no refund was created, so the
+        // claim is released and a resume under the sweep's identity is safe.
+        // (An uncertain failure retains the claim and is refused a new-key
+        // resume by autoRefund until reconciliation — by design.)
+        const err: any = new Error("gateway rate limited");
+        err.statusCode = 429;
+        throw err;
+      }
+      return {
+        id: `rfnd_${paymentId}`,
+        payment_id: paymentId,
+        amount: body.amount ?? 25000,
+        status: "processed",
+      };
+    });
+    try {
+      const first = await refundLateCaptureOnCancelledOrder({
+        orderId: "ord_sweep",
+        razorpayPaymentId: "pay_sweep",
+        razorpayOrderId: "rzp_sweep",
+        capturedAmountPaise: 25000,
+        source: "webhook_capture_after_cancellation",
+      });
+      expect(first).toMatchObject({ refunded: false, refundAttempts: 1 });
+      expect(savedDocs["orders/ord_sweep"].captureFulfillmentState).toBe("refund_failed");
+
+      const { recoverStuckCaptureFulfilments } = await import(
+        "../src/modules/payments/captureRecovery"
+      );
+      const stats = await recoverStuckCaptureFulfilments();
+      expect(stats.refunded).toBe(1);
+      expect(posts).toBe(2);
+      const order = savedDocs["orders/ord_sweep"];
+      expect(order.refundedTotalPaise).toBe(25000);
+      expect(order.captureFulfillment).toMatchObject({
+        state: "refunded",
+        paymentId: "pay_sweep",
+      });
+      expect(order.status).toMatchObject({ code: "CANCELLED" });
+
+      // A second sweep tick makes no further gateway attempt.
+      await recoverStuckCaptureFulfilments();
+      expect(posts).toBe(2);
     } finally {
       restore();
     }

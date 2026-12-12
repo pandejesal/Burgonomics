@@ -159,7 +159,7 @@ describe("Petpooja status webhook — terminal-state guard (finding 5)", () => {
     await handlePetpoojaWebhook({ order_id: "ord_2", status: -1, cancel_reason: "late replay" });
     expect(savedDocs["orders/ord_2"].status).toMatchObject({ code: "DELIVERED" });
     expect(refundDocs()).toEqual([]);
-    expect(savedDocs["orders/ord_2"]["payment.refundStatus"]).toBeUndefined();
+    expect(savedDocs["orders/ord_2"].payment?.refundStatus).toBeUndefined();
   });
 
   it("honors legacy bare-string terminal statuses too", async () => {
@@ -184,7 +184,7 @@ describe("Petpooja status webhook — terminal-state guard (finding 5)", () => {
       status: "PENDING",
       reason: "POS_CANCELLED",
     });
-    expect(savedDocs["orders/ord_4"]["payment.refundStatus"]).toBe("PENDING_APPROVAL");
+    expect(savedDocs["orders/ord_4"].payment?.refundStatus).toBe("PENDING_APPROVAL");
   });
 
   it("parks exactly ONE refund doc under CONCURRENT replayed cancels", async () => {

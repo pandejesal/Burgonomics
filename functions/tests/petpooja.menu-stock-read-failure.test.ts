@@ -199,9 +199,60 @@ describe("Push Menu stock read failure (F4)", () => {
     // may be written, and the merge keeps the staff 86 exactly as it was.
     expect(product(ITEM_A).inStock).toBe(false);
     expect(product(ITEM_B).inStock).toBe(true);
-    // The degraded run is reported, not silent.
-    expect(latestSyncLog()).toMatchObject({ existingStockReadFailed: true });
+    // The degraded run is reported, not silent — and readiness must not go
+    // green on unverified keep verdicts.
+    expect(latestSyncLog()).toMatchObject({
+      existingStockReadFailed: true,
+      catalogueReady: false,
+      availabilityWarning: "STOCK_STATE_UNVERIFIED",
+      stockStateUnverifiedCount: 2,
+    });
     expect(warn).toHaveBeenCalled();
+  });
+
+  it("a dark catalogue with a failed read reports unverified readiness, never green", async () => {
+    seedProduct(ITEM_A, { inStock: false, manuallySoldOut: true });
+    seedProduct(ITEM_B, { inStock: false, manuallySoldOut: true });
+    state.failStockRead = true;
+
+    await syncPetpoojaMenu(BRANCH, undefined, pushWith({ [ITEM_A]: "2", [ITEM_B]: "2" }));
+
+    expect(product(ITEM_A).inStock).toBe(false);
+    expect(product(ITEM_B).inStock).toBe(false);
+    expect(latestSyncLog()).toMatchObject({
+      catalogueReady: false,
+      availabilityWarning: "STOCK_STATE_UNVERIFIED",
+      stockStateUnverifiedCount: 2,
+    });
+  });
+
+  it("trusted-dark plus an unverified keep is unverified, not NO_ITEMS_IN_STOCK", async () => {
+    seedProduct(ITEM_A, { inStock: true });
+    seedProduct(ITEM_B, { inStock: true });
+    state.failStockRead = true;
+
+    await syncPetpoojaMenu(BRANCH, undefined, pushWith({ [ITEM_A]: "0", [ITEM_B]: "2" }));
+
+    expect(latestSyncLog()).toMatchObject({
+      catalogueReady: false,
+      availabilityWarning: "STOCK_STATE_UNVERIFIED",
+      stockStateUnverifiedCount: 1,
+    });
+  });
+
+  it("a trusted explicit in-stock item still makes the catalogue ready despite an unverified keep", async () => {
+    seedProduct(ITEM_A, { inStock: false });
+    seedProduct(ITEM_B, { inStock: false });
+    state.failStockRead = true;
+
+    await syncPetpoojaMenu(BRANCH, undefined, pushWith({ [ITEM_A]: "1", [ITEM_B]: "2" }));
+
+    expect(product(ITEM_A).inStock).toBe(true);
+    expect(latestSyncLog()).toMatchObject({
+      catalogueReady: true,
+      availabilityWarning: null,
+      stockStateUnverifiedCount: 1,
+    });
   });
 
   it("a failed read still lets the vendor's explicit 1 / 0 decide", async () => {
@@ -223,6 +274,10 @@ describe("Push Menu stock read failure (F4)", () => {
 
     expect(product(ITEM_A).inStock).toBe(false);
     expect(product(ITEM_B).inStock).toBe(true);
-    expect(latestSyncLog()).toMatchObject({ existingStockReadFailed: false });
+    expect(latestSyncLog()).toMatchObject({
+      existingStockReadFailed: false,
+      catalogueReady: true,
+      availabilityWarning: null,
+    });
   });
 });

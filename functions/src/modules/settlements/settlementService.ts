@@ -1089,26 +1089,69 @@ export async function runMonthlySettlementScheduler(
     throw new SettlementError("SETTLEMENT_BAD_MONTH", "Cannot resolve the previous month", 500);
   }
   const wanted = input.branchIds && input.branchIds.length > 0 ? new Set(input.branchIds) : null;
+  const targetMonthKey = monthKey;
 
-  // Resume an ABANDONED older month first. The scheduler can only ever name
-  // the immediately previous month; once the calendar rolls over, a run left
-  // `completed:false` (killed pass, persistent branch failure) is never read
-  // again and its branches silently get no statement. Pick the oldest
-  // incomplete run and settle THAT month before the current target. Equality
-  // only + a small cap, so no composite index is needed.
+  // Resume an ABANDONED older month — but ROTATE, do not pin to the oldest,
+  // and materialise every month that passed while a run was stuck. Pinning to
+  // the oldest let one failing branch block later months forever; a synthetic
+  // target with timestamp 0 would instead starve the stale month. Candidates:
+  //   • every incomplete run,
+  //   • every month BETWEEN an incomplete run and the current target (a month
+  //     swept past while an older run was stuck otherwise gets no run doc),
+  //   • the current target when it has not completed.
+  // Pick the least-recently-attempted; the attempt stamps lastAttemptAtMs.
   if (!wanted && !input.monthKey) {
     try {
       const staleSnap: any = await db
         .collection("settlement_runs")
         .where("completed", "==", false)
-        .limit(5)
+        .limit(20)
         .get();
-      const staleKeys: string[] = (Array.isArray(staleSnap?.docs) ? staleSnap.docs : [])
-        .map((d: any) => String((typeof d?.data === "function" ? d.data() : d)?.monthKey || ""))
-        .filter((k: string) => /^\d{4}-\d{2}$/.test(k) && k < monthKey);
-      if (staleKeys.length > 0) {
-        monthKey = staleKeys.sort()[0];
+      const candidates = new Map<
+        string,
+        { monthKey: string; lastAttemptAtMs: number }
+      >();
+      const monthAfter = (key: string): string => {
+        const [y, m] = key.split("-").map(Number);
+        const d = new Date(Date.UTC(y, m, 1));
+        return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
+      };
+      for (const d of Array.isArray(staleSnap?.docs) ? staleSnap.docs : []) {
+        const data = typeof d?.data === "function" ? d.data() : d;
+        const key = String(data?.monthKey || "");
+        if (!/^\d{4}-\d{2}$/.test(key)) continue;
+        const lastAttemptAtMs = Number(data?.lastAttemptAtMs) || 0;
+        if (key <= targetMonthKey) {
+          candidates.set(key, { monthKey: key, lastAttemptAtMs });
+        }
+        // Backfill the gap this stuck run created (bounded to 36 months).
+        let next = key;
+        for (let i = 0; i < 36; i++) {
+          next = monthAfter(next);
+          if (next >= targetMonthKey) break;
+          if (!candidates.has(next)) {
+            candidates.set(next, { monthKey: next, lastAttemptAtMs: 0 });
+          }
+        }
       }
+      const targetSnap: any = await db
+        .collection("settlement_runs")
+        .doc(targetMonthKey)
+        .get()
+        .catch(() => null);
+      const targetData = targetSnap?.exists ? targetSnap.data() : null;
+      if (!targetData || targetData.completed !== true) {
+        candidates.set(targetMonthKey, {
+          monthKey: targetMonthKey,
+          lastAttemptAtMs: Number(targetData?.lastAttemptAtMs) || 0,
+        });
+      }
+      const picked = [...candidates.values()].sort(
+        (a, b) =>
+          a.lastAttemptAtMs - b.lastAttemptAtMs ||
+          a.monthKey.localeCompare(b.monthKey)
+      )[0];
+      if (picked && picked.monthKey < monthKey) monthKey = picked.monthKey;
     } catch (err: any) {
       // A datastore hiccup must not block the current month's settlement.
       console.warn(
@@ -1152,9 +1195,18 @@ export async function runMonthlySettlementScheduler(
             monthKey,
             lastBranchId: null,
             completed: false,
+            lastAttemptAtMs: now,
             startedAt: FieldValue.serverTimestamp(),
             updatedAt: FieldValue.serverTimestamp(),
           },
+          { merge: true }
+        )
+        .catch(() => undefined);
+    } else {
+      // Rotation clock: the next tick picks the least recently attempted month.
+      await progressRef
+        .set(
+          { lastAttemptAtMs: now, updatedAt: FieldValue.serverTimestamp() },
           { merge: true }
         )
         .catch(() => undefined);

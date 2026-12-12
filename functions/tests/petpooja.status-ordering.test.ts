@@ -354,7 +354,7 @@ describe("Petpooja status webhook — vendor lifecycle callbacks never move stat
       reason: "POS_CANCELLED",
       status: "PENDING",
     });
-    expect(savedDocs["orders/ord_f4_cancel_ready"]["payment.refundStatus"]).toBe(
+    expect(savedDocs["orders/ord_f4_cancel_ready"].payment?.refundStatus).toBe(
       "PENDING_APPROVAL"
     );
   });

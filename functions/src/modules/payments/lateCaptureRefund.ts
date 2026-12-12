@@ -44,9 +44,41 @@ import { buildTerminalCaptureParkPayload } from "./reconciliation";
  * The refund decision is made on a FRESH read taken AFTER the capture stamp: a
  * POS acceptance/KOT relay landing between the first read and the write must
  * never be missed and auto-refunded.
+ *
+ * TRANSIENT GATEWAY FAILURES ARE RETRIED, BOUNDED. When `autoRefund` throws,
+ * the attempt is persisted against this payment (`lateCaptureRefundRetry` on
+ * the order, mirrored on the `ump_term_<payment>` park) and the order is
+ * seeded into the capture-fulfilment recovery lane
+ * (`captureFulfillmentState: "refund_failed"`, keyed by `paymentId`) — the
+ * lane the scheduled recovery sweep already scans and resumes. The bound is
+ * `LATE_CAPTURE_REFUND_MAX_ATTEMPTS` TOTAL gateway attempts for the payment,
+ * across this path and sweep resumes alike; at the bound the capture stays
+ * parked `needs_review` and a HIGH snapshot pages a human.
  */
 
 export const EXPIRY_CANCELLATION_REASON = "payment_not_completed";
+
+/**
+ * Total gateway attempts allowed for ONE late-capture automatic refund,
+ * across every actor (this path plus recovery-sweep resumes). A transient
+ * gateway failure is worth retrying; a refund that keeps failing after this
+ * many attempts is a human's, parked and paged HIGH.
+ */
+export const LATE_CAPTURE_REFUND_MAX_ATTEMPTS = 3;
+
+/**
+ * Lane-attempt offset between this module's true attempt count and the
+ * `captureFulfillment.attempts` the recovery sweep budgets on. The sweep
+ * increments the persisted lane count before each resume attempt and stops
+ * at its own budget of 5 (`CAPTURE_GATE_MAX_ATTEMPTS` in
+ * `captureFulfillment.ts`, deliberately not imported here — that module
+ * imports this one). Seeding the lane at `trueAttempts + 2` therefore allows
+ * exactly the remaining attempts up to the bound above: seed 3 after attempt
+ * 1 → resumes run at lane attempts 4 and 5 (gateway attempts 2 and 3) → the
+ * next tick escalates without another POST.
+ */
+const LATE_CAPTURE_GATE_ATTEMPT_OFFSET = 2;
+const LATE_CAPTURE_GATE_BUDGET = 5;
 
 export type LateCaptureRefundOutcome =
   | {
@@ -62,6 +94,8 @@ export type LateCaptureRefundOutcome =
        * refused the automatic refund, so ops lost the only explanation.
        */
       parkReason: string;
+      /** Persisted attempt count for this payment, including this success. */
+      refundAttempts?: number;
     }
   | {
       refunded: false;
@@ -80,6 +114,10 @@ export type LateCaptureRefundOutcome =
       queueFailed?: true;
       /** Firestore code of the queue fault, when one was reported. */
       queueCode?: number;
+      /** Persisted attempt count for this payment after this outcome. */
+      refundAttempts?: number;
+      /** The attempt bound was spent: parked for a human, never auto-retried. */
+      refundRetryExhausted?: true;
     };
 
 /** Where a cancelled order stood when the cancel landed. */
@@ -247,6 +285,167 @@ export function lateCaptureRefundRequestId(orderId: string, razorpayPaymentId: s
 function statusCodeOf(order: any): string {
   const raw = typeof order?.status === "string" ? order.status : order?.status?.code;
   return String(raw || "").toUpperCase();
+}
+
+/** The persisted late-capture retry record for THIS payment, or null. */
+function lateCaptureRefundRetryOf(
+  order: any,
+  razorpayPaymentId: string
+): { attempts: number; state: string; lastError: string | null } | null {
+  const raw = order?.lateCaptureRefundRetry;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  if (raw.razorpayPaymentId !== razorpayPaymentId) return null;
+  return {
+    attempts: Math.max(0, Math.floor(Number(raw.attempts) || 0)),
+    state: typeof raw.state === "string" ? raw.state : "",
+    lastError: typeof raw.lastError === "string" ? raw.lastError : null,
+  };
+}
+
+/** The capture-fulfilment lane record when it is keyed to THIS payment. */
+function captureGateOf(
+  order: any,
+  razorpayPaymentId: string
+): { state: string; attempts: number } | null {
+  const raw = order?.captureFulfillment;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  if (raw.paymentId !== razorpayPaymentId) return null;
+  return {
+    state: typeof raw.state === "string" ? raw.state : "",
+    attempts: Math.max(0, Math.floor(Number(raw.attempts) || 0)),
+  };
+}
+
+/**
+ * Attempts already spent on this payment's late-capture refund, wherever they
+ * were spent: this module's counter is the authority, but once the recovery
+ * sweep has resumed the lane its increments count too (lane attempts run
+ * `LATE_CAPTURE_GATE_ATTEMPT_OFFSET` ahead of true attempts — see the offset
+ * constant). A lane already moved to `refund_exhausted` is spent by definition.
+ */
+function priorLateCaptureRefundAttempts(
+  order: any,
+  razorpayPaymentId: string
+): { attempts: number; exhausted: boolean } {
+  const retry = lateCaptureRefundRetryOf(order, razorpayPaymentId);
+  let attempts = retry?.attempts ?? 0;
+  let exhausted = retry?.state === "refund_exhausted";
+  const gate = captureGateOf(order, razorpayPaymentId);
+  if (gate) {
+    if (gate.state === "refund_exhausted") exhausted = true;
+    else if (retry && (gate.state === "refund_failed" || gate.state === "refund_pending")) {
+      attempts = Math.max(attempts, gate.attempts - LATE_CAPTURE_GATE_ATTEMPT_OFFSET);
+    }
+  }
+  return { attempts, exhausted: exhausted || attempts >= LATE_CAPTURE_REFUND_MAX_ATTEMPTS };
+}
+
+/**
+ * Persist one failed attempt: the true counter on the order (mirrored on the
+ * park doc the sweep/ops already read), and — while budget remains — the
+ * `refund_failed` lane record the scheduled recovery sweep scans. At the
+ * bound the lane is written `refund_exhausted` (at the sweep's own budget, so
+ * the sweep escalates it) and the park stays `needs_review` for a human.
+ * `reason: "capture_after_expiry"` is the lane vocabulary for a capture that
+ * landed after the order ended; the sweep's resume preserves it instead of
+ * coercing the compensation to the item-unavailable label.
+ *
+ * One deliberate boundary, inherited from `autoRefund`: a PROVEN rejection
+ * (definite 4xx, pre-send transport failure) releases its claim, so the
+ * sweep's resume lands the refund. An UNCERTAIN failure (lost response, 5xx)
+ * retains the claim under THIS path's identity; `autoRefund` then refuses a
+ * new-key resume until reconciliation rather than risking a second payout,
+ * and the lane escalates at the bound. Same-key redelivery of this path
+ * remains the safe retry for that class.
+ */
+async function persistLateCaptureRefundFailure(args: {
+  orderRef: any;
+  input: LateCaptureRefundInput;
+  kind: "expiry" | "customer_cancelled_before_acceptance";
+  attempts: number;
+  detail: string;
+}): Promise<void> {
+  const exhausted = args.attempts >= LATE_CAPTURE_REFUND_MAX_ATTEMPTS;
+  const state = exhausted ? "refund_exhausted" : "refund_failed";
+  const now = Date.now();
+  const lastError = args.detail.slice(0, 300);
+  await args.orderRef.set(
+    {
+      lateCaptureRefundRetry: {
+        razorpayPaymentId: args.input.razorpayPaymentId,
+        attempts: args.attempts,
+        maxAttempts: LATE_CAPTURE_REFUND_MAX_ATTEMPTS,
+        state,
+        lastError,
+        updatedAt: now,
+      },
+      captureFulfillment: {
+        state,
+        paymentId: args.input.razorpayPaymentId,
+        atMs: now,
+        attempts: exhausted
+          ? LATE_CAPTURE_GATE_BUDGET
+          : args.attempts + LATE_CAPTURE_GATE_ATTEMPT_OFFSET,
+        detail:
+          args.kind === "expiry"
+            ? "late_capture_after_expiry"
+            : "late_capture_after_customer_cancel",
+        reason: "capture_after_expiry",
+        lastError,
+      },
+      captureFulfillmentState: state,
+    },
+    { merge: true }
+  );
+  await db
+    .collection("unmatched_payments")
+    .doc(`ump_term_${args.input.razorpayPaymentId}`)
+    .set(
+      {
+        lateCaptureRefundAttempts: args.attempts,
+        lateCaptureRefundMaxAttempts: LATE_CAPTURE_REFUND_MAX_ATTEMPTS,
+        lateCaptureRefundRetryState: state,
+        lateCaptureRefundLastError: lastError,
+      },
+      { merge: true }
+    );
+}
+
+/**
+ * A success after earlier failures must retire the recovery lane it seeded:
+ * left in `refund_failed`, the sweep would resume a refund that already
+ * landed. Only touches the lane when it (or our retry record) is keyed to
+ * this payment — a first-try success keeps today's write shape exactly.
+ */
+async function clearLateCaptureRefundRetryLane(args: {
+  orderRef: any;
+  order: any;
+  razorpayPaymentId: string;
+  attempts: number;
+}): Promise<void> {
+  const gate = captureGateOf(args.order, args.razorpayPaymentId);
+  const retry = lateCaptureRefundRetryOf(args.order, args.razorpayPaymentId);
+  if (!gate && !retry) return;
+  await args.orderRef.set(
+    {
+      lateCaptureRefundRetry: {
+        razorpayPaymentId: args.razorpayPaymentId,
+        attempts: args.attempts,
+        maxAttempts: LATE_CAPTURE_REFUND_MAX_ATTEMPTS,
+        state: "refunded",
+        lastError: null,
+        updatedAt: Date.now(),
+      },
+      captureFulfillment: {
+        state: "refunded",
+        paymentId: args.razorpayPaymentId,
+        atMs: Date.now(),
+        attempts: Math.max(gate?.attempts ?? 0, args.attempts),
+      },
+      captureFulfillmentState: "refunded",
+    },
+    { merge: true }
+  );
 }
 
 export async function refundLateCaptureOnCancelledOrder(
@@ -428,6 +627,45 @@ export async function refundLateCaptureOnCancelledOrder(
   }
 
   const cancelledLabel = plan.kind === "expiry" ? "expired" : "customer-cancelled";
+
+  // BOUND FIRST: attempts spent by redeliveries and by recovery-sweep resumes
+  // alike are already persisted against this payment. At the bound this path
+  // makes no further gateway call — the capture stays parked and paged HIGH.
+  const priorAttempts = priorLateCaptureRefundAttempts(freshOrder, razorpayPaymentId);
+  if (priorAttempts.exhausted) {
+    const detail = `late-capture refund retry budget exhausted after ${priorAttempts.attempts} attempt(s)`;
+    await parkLateCapture(input, "late_capture_refund_failed", detail);
+    try {
+      await persistLateCaptureRefundFailure({
+        orderRef,
+        input,
+        kind: plan.kind,
+        attempts: priorAttempts.attempts,
+        detail,
+      });
+    } catch (persistErr: any) {
+      console.warn(
+        `[LateCapture] exhausted-retry persist failed for ${razorpayPaymentId}:`,
+        persistErr?.message || persistErr
+      );
+    }
+    await captureErrorSnapshot({
+      source: "payments",
+      severity: "high",
+      message: `Automatic refund EXHAUSTED for late capture ${razorpayPaymentId} on ${cancelledLabel} order ${orderId} after ${priorAttempts.attempts} attempt(s) — parked in unmatched_payments, manual refund required`,
+      orderId,
+      razorpayPaymentId,
+    }).catch(() => undefined);
+    return {
+      refunded: false,
+      reason: "refund_refused",
+      detail,
+      parkReason: "late_capture_refund_failed",
+      refundAttempts: priorAttempts.attempts,
+      refundRetryExhausted: true,
+    };
+  }
+
   try {
     const result: any = await autoRefund({
       orderId,
@@ -442,6 +680,19 @@ export async function refundLateCaptureOnCancelledOrder(
     });
     const refundId = typeof result?.id === "string" ? result.id : "";
     const reused = result?.reused === true;
+    // Retire any recovery lane seeded by an earlier failure: the money has
+    // landed, so the sweep must not resume this payment again.
+    await clearLateCaptureRefundRetryLane({
+      orderRef,
+      order: freshOrder,
+      razorpayPaymentId,
+      attempts: priorAttempts.attempts + 1,
+    }).catch((clearErr: any) =>
+      console.warn(
+        `[LateCapture] retry-lane clear failed for ${razorpayPaymentId}:`,
+        clearErr?.message || clearErr
+      )
+    );
     await recordParkedCaptureOutcome(input, {
       status: "auto_refunded",
       reason: plan.kind === "expiry"
@@ -467,15 +718,74 @@ export async function refundLateCaptureOnCancelledOrder(
       parkReason: plan.kind === "expiry"
         ? "capture_after_expiry_refunded"
         : "capture_after_customer_cancel_refunded",
+      refundAttempts: priorAttempts.attempts + 1,
     };
   } catch (err: any) {
+    // Race guard: a recovery-sweep resume may have landed this refund while
+    // our own attempt was failing (its identity differs, so `autoRefund`
+    // refuses ours as already refunded). Never re-seed the lane over a
+    // proven refund — report the landed money instead of parking it.
+    let sweepRefundedId: string | null = null;
+    try {
+      const after = await orderRef.get();
+      const afterOrder = (after.exists ? after.data() : null) as Record<string, any> | null;
+      const gate = afterOrder ? captureGateOf(afterOrder, razorpayPaymentId) : null;
+      if (gate?.state === "refunded") {
+        sweepRefundedId =
+          typeof afterOrder?.refundId === "string" && afterOrder.refundId
+            ? afterOrder.refundId
+            : "";
+      }
+    } catch {
+      // Unreadable here: fall through to the normal failure handling below.
+    }
+    if (sweepRefundedId !== null) {
+      await recordParkedCaptureOutcome(input, {
+        status: "auto_refunded",
+        reason: plan.kind === "expiry"
+          ? "capture_after_expiry_refunded"
+          : "capture_after_customer_cancel_refunded",
+        refundId: sweepRefundedId || "",
+        reused: true,
+      });
+      return {
+        refunded: true,
+        reason: plan.kind === "expiry" ? "captured_after_expiry" : "captured_after_customer_cancel",
+        refundId: sweepRefundedId,
+        reused: true,
+        parkReason: plan.kind === "expiry"
+          ? "capture_after_expiry_refunded"
+          : "capture_after_customer_cancel_refunded",
+        refundAttempts: priorAttempts.attempts + 1,
+      };
+    }
     // The customer's money is captured and our automatic refund failed: park
-    // it where ops already look for unapplied captures and page.
+    // it where ops already look for unapplied captures, PERSIST the attempt
+    // against this payment so the recovery sweep resumes it (bounded), and
+    // page. At the bound the lane is exhausted and stays parked for a human.
+    const attempts = priorAttempts.attempts + 1;
+    const exhausted = attempts >= LATE_CAPTURE_REFUND_MAX_ATTEMPTS;
     await parkLateCapture(input, "late_capture_refund_failed", err?.message);
+    try {
+      await persistLateCaptureRefundFailure({
+        orderRef,
+        input,
+        kind: plan.kind,
+        attempts,
+        detail: err?.message || String(err),
+      });
+    } catch (persistErr: any) {
+      console.warn(
+        `[LateCapture] retry persist failed for ${razorpayPaymentId}:`,
+        persistErr?.message || persistErr
+      );
+    }
     await captureErrorSnapshot({
       source: "payments",
       severity: "high",
-      message: `Automatic refund FAILED for late capture ${razorpayPaymentId} on ${cancelledLabel} order ${orderId} — manual refund required (${err?.message || err})`,
+      message: exhausted
+        ? `Automatic refund EXHAUSTED for late capture ${razorpayPaymentId} on ${cancelledLabel} order ${orderId} after ${attempts} attempt(s) — parked in unmatched_payments, manual refund required (${err?.message || err})`
+        : `Automatic refund FAILED for late capture ${razorpayPaymentId} on ${cancelledLabel} order ${orderId} — parked for recovery retry ${attempts}/${LATE_CAPTURE_REFUND_MAX_ATTEMPTS} (${err?.message || err})`,
       orderId,
       razorpayPaymentId,
       errorStack: err?.stack,
@@ -485,6 +795,8 @@ export async function refundLateCaptureOnCancelledOrder(
       reason: "refund_refused",
       detail: err?.message || String(err),
       parkReason: "late_capture_refund_failed",
+      refundAttempts: attempts,
+      ...(exhausted ? { refundRetryExhausted: true as const } : {}),
     };
   }
 }

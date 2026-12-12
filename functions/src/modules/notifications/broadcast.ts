@@ -117,21 +117,7 @@ export async function broadcastToDevices(
     // instead of one capped `.limit()` read, which silently starved every
     // device past the cap. Pages degrade gracefully on shims without
     // orderBy/startAfter (single bounded read, no refetch loop).
-    let cursor: any = null;
-    // Resume from the previous wave's handoff point. Fetching the snapshot (one
-    // read) keeps `startAfter` semantics identical to the in-walk cursor.
-    if (
-      input.cursor &&
-      typeof db.collection("device_tokens").doc === "function"
-    ) {
-      try {
-        const startSnap = await db.collection("device_tokens").doc(input.cursor).get();
-        if (startSnap?.exists) cursor = startSnap;
-      } catch {
-        // A stale/deleted cursor must not abort the broadcast: start over.
-        cursor = null;
-      }
-    }
+    let cursor: string | null = input.cursor ?? null;
     for (let page = 0; page < BROADCAST_MAX_PAGES; page++) {
       let query: any = db.collection("device_tokens");
       let canPaginate = false;
@@ -150,7 +136,14 @@ export async function broadcastToDevices(
         }
       }
       if (cursor && canPaginate) {
+        // The walk orders by documentId, so a plain id string is a valid
+        // keyset value — no snapshot read. This keeps resume working even when
+        // the handoff doc was pruned/deleted by this very broadcast.
         query = query.startAfter(cursor);
+      } else if (cursor && !canPaginate) {
+        throw new Error(
+          "broadcast cursor resume requires startAfter support; refusing to resend the first wave"
+        );
       }
       if (typeof query.limit === "function") {
         query = query.limit(BROADCAST_PAGE_SIZE);
@@ -188,7 +181,7 @@ export async function broadcastToDevices(
       }
       if (docs.length === 0 || docs.length < BROADCAST_PAGE_SIZE) break;
       if (!canPaginate) break; // shim cannot advance a cursor — never refetch page 1
-      cursor = docs[docs.length - 1];
+      cursor = typeof docs[docs.length - 1]?.id === "string" ? docs[docs.length - 1].id : null;
       if (page === BROADCAST_MAX_PAGES - 1) {
         console.warn(
           `[Broadcast] device_tokens pagination hit the ${BROADCAST_MAX_PAGES}-page safety bound; remaining devices wait for the next wave`
