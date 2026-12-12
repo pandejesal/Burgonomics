@@ -441,7 +441,11 @@ export async function handlePetpoojaStockWebhook(
   // both so a rename on Petpooja's side can never silently drop an 86ing
   // toggle (the payload still has to authenticate through verifyPetpoojaAuth).
   const p = payload || {};
-  const rest_id = p.rest_id ?? p.restID ?? p.restId;
+  // Same precedence as the bearer gate (extractPetpoojaWebhookRestId):
+  // rest_id -> restId -> restID -> restaurantid. A different order let a body
+  // name outlet A in one spelling and outlet B in another, so the token was
+  // validated for B while the write landed on A.
+  const rest_id = p.rest_id ?? p.restId ?? p.restID ?? p.restaurantid;
   const rawItemRef = p.item_id ?? p.itemID ?? p.itemId;
   const in_stock = p.in_stock ?? p.inStock;
 

@@ -4450,6 +4450,23 @@ export async function autoRefund(
         },
         { merge: true }
       );
+      // The request record must also FAIL, and rotate its generation: leaving
+      // it `pending` under the same gateway key made every same-request retry
+      // replay the failed refund forever (a gateway replays a key it already
+      // marked failed), so the money could never move.
+      if (reqRef) {
+        await reqRef.set(
+          {
+            status: "failed",
+            gatewayStatus: "failed",
+            failureReason: "gateway returned refund status failed (no money moved)",
+            failedAt: Date.now(),
+            attemptGeneration: FieldValue.increment(1),
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+      }
     } catch (releaseErr: any) {
       console.warn(
         `[Payments] refund claim release after gateway-failed status failed for ${orderId}:`,
