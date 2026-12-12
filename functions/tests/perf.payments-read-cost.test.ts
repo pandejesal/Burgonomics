@@ -577,13 +577,16 @@ describe("finding 5 — manual-cancel alert reads the order once", () => {
 
   it("reads orders/{id} exactly once per call and dedupes the second call", async () => {
     await recordAndAttemptProviderCancel(params);
-    expect(orderGets("ord_m1")).toHaveLength(1);
+    // TWO reads per call: the branch/dedupe decision plus the fresh read INSIDE
+    // the record transaction (which prevents clobbering a concurrent staff or
+    // provider confirmation). Bounded, never N+1.
+    expect(orderGets("ord_m1")).toHaveLength(2);
     expect(h.control.fcmCalls).toHaveLength(1);
 
     await recordAndAttemptProviderCancel(params);
 
-    // One read per call, never two — and the retry stays silent.
-    expect(orderGets("ord_m1")).toHaveLength(2);
+    // One read per phase per call — and the retry stays silent.
+    expect(orderGets("ord_m1")).toHaveLength(4);
     expect(h.control.fcmCalls).toHaveLength(1);
     expect(h.docs.get("orders/ord_m1")?.dispatchCancelAlert).toMatchObject({
       code: "DISPATCH_CANCEL_MANUAL_REQUIRED",

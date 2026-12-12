@@ -129,12 +129,23 @@ describe("launch gate: Grill-Coins redemption is refused server-side", () => {
     expect(resolveRedeemableCoins("cust_rich", Number.NaN)).toBe(0);
   });
 
-  it("an explicitly enabled feature keeps the server-side balance check", async () => {
+  it("an enabled flag still fails closed while the reservation/debit gate is unwired", async () => {
     config.loyalty.redemptionEnabled = true;
     savedDocs["customers/cust_rich"] = { loyaltyPoints: 500 };
-    expect(resolveRedeemableCoins("cust_rich", 200)).toBe(200);
-    await expect(verifyRedeemableCoinBalance("cust_rich", 200)).resolves.toBeUndefined();
+    // Enabling the flag must NOT grant the 20% coin discount with no funding
+    // behind it: no reservation is written at intent and no debit runs at
+    // capture, so the only safe answer is the same 409.
+    let thrown: any = null;
+    try {
+      resolveRedeemableCoins("cust_rich", 200);
+    } catch (err) {
+      thrown = err;
+    }
+    expect(thrown?.statusCode).toBe(409);
+    expect(thrown?.code).toBe("COIN_REDEMPTION_DISABLED");
 
+    // The balance checker itself is intact and still refuses an over-spend.
+    await expect(verifyRedeemableCoinBalance("cust_rich", 200)).resolves.toBeUndefined();
     savedDocs["customers/cust_poor"] = { loyaltyPoints: 50 };
     const err: any = await verifyRedeemableCoinBalance("cust_poor", 600).then(
       () => null,

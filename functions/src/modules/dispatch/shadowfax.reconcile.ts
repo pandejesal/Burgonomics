@@ -928,10 +928,16 @@ async function deliverManualCancelAlert(params: {
     }
 
     const { captureErrorSnapshot } = await import("../../core/errors");
+    const dashboard =
+      provider === "porter"
+        ? "Porter enterprise"
+        : provider === "shadowfax"
+          ? "Shadowfax"
+          : "Borzo";
     const message =
       `Order ${orderId} was cancelled with a live ${provider} booking ${providerOrderId} that ` +
       `cannot be cancelled from here — a rider may still be driving to it. Cancel it in the ` +
-      `${provider === "porter" ? "Porter enterprise" : "Borzo"} dashboard, then confirm ` +
+      `${dashboard} dashboard, then confirm ` +
       `(POST /dispatch/cancel/confirm).`;
     await captureErrorSnapshot({
       source: "dispatch",
@@ -1104,18 +1110,51 @@ export async function recordAndAttemptProviderCancel(params: {
     });
     let conflict: "confirmed" | "superseded" | null = null;
     let conflictAttempts = 0;
-    await runCancelTransaction(async (tx: any) => {
-      const snap = await tx.get(orderRef);
-      const fresh = snap?.exists ? snap.data() : undefined;
-      conflict = freshCancelConflict(
-        fresh?.dispatchPendingCancel,
-        provider,
-        providerOrderId
+    try {
+      await runCancelTransaction(async (tx: any) => {
+        const snap = await tx.get(orderRef);
+        const fresh = snap?.exists ? snap.data() : undefined;
+        conflict = freshCancelConflict(
+          fresh?.dispatchPendingCancel,
+          provider,
+          providerOrderId
+        );
+        conflictAttempts = cancelRecordAttempts(fresh?.dispatchPendingCancel);
+        if (conflict) return;
+        tx.set(
+          orderRef,
+          {
+            dispatchPendingCancel: base,
+            dispatchCancelAlert: {
+              code: "DISPATCH_CANCEL_MANUAL_REQUIRED",
+              provider,
+              providerOrderId,
+              reason,
+              requestedBy,
+              message: manualCancelInstruction(provider, providerOrderId),
+              // A8-3: honest delivery state. `alerted` is true only when the push
+              // was actually handed to the staff channel (or was already delivered
+              // for this booking); a branch-less order records `false` and escalates
+              // through the snapshot instead of pretending it rang.
+              alerted: delivery.alerted,
+              alertChannel: delivery.channel,
+              alertReason: delivery.reason,
+              raisedAt: FieldValue.serverTimestamp(),
+            },
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+      });
+    } catch (txErr: any) {
+      // An unreadable order or exhausted transaction must never lose the
+      // durable record: fall back to the plain merge (no dedupe decision, so
+      // the alert is recorded honestly as not delivered).
+      console.warn(
+        `[Dispatch Cancel] transactional record failed for ${orderId}; using plain merge:`,
+        txErr?.message || txErr
       );
-      conflictAttempts = cancelRecordAttempts(fresh?.dispatchPendingCancel);
-      if (conflict) return;
-      tx.set(
-        orderRef,
+      await orderRef.set(
         {
           dispatchPendingCancel: base,
           dispatchCancelAlert: {
@@ -1125,20 +1164,17 @@ export async function recordAndAttemptProviderCancel(params: {
             reason,
             requestedBy,
             message: manualCancelInstruction(provider, providerOrderId),
-            // A8-3: honest delivery state. `alerted` is true only when the push
-            // was actually handed to the staff channel (or was already delivered
-            // for this booking); a branch-less order records `false` and escalates
-            // through the snapshot instead of pretending it rang.
-            alerted: delivery.alerted,
-            alertChannel: delivery.channel,
-            alertReason: delivery.reason,
+            alerted: false,
+            alertChannel: null,
+            alertReason: "order_unreadable",
             raisedAt: FieldValue.serverTimestamp(),
           },
           updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
-    });
+      return { state: "pending", attempts: 0, lastError: null };
+    }
     if (conflict === "confirmed") {
       return { state: "confirmed", attempts: conflictAttempts, lastError: null };
     }
