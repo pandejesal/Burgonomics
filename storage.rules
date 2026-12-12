@@ -100,7 +100,7 @@ service firebase.storage {
         && resource == null
         && request.resource.contentType.matches('image/.*')
         && !request.resource.contentType.matches('(?i)image/svg.*')
-        && request.resource.size < 5 * 1024 * 1024;
+        && request.resource.size <= 5 * 1024 * 1024;
 
       // Owner-only read. No update, no delete — evidence is immutable once
       // written, and removal is an administrative act (Admin SDK / console).

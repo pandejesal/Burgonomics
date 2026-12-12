@@ -131,6 +131,13 @@ describe("fail-closed boot on empty env", () => {
     for (const k of SECRET_KEYS.filter((k) => !k.startsWith("MOCK_"))) {
       process.env[k] = `live_value_for_${k}`;
     }
+    // Production Petpooja must name explicit live endpoints: the vendor's dev
+    // hosts are refused at boot (see env.ts PETPOOJA_DEV_HOSTS).
+    process.env.PETPOOJA_MENU_URL = "https://pos.example.test/V1/menu";
+    process.env.PETPOOJA_ORDER_URL = "https://pos.example.test/V1/order";
+    process.env.PETPOOJA_STOCK_URL = "https://pos.example.test/V1/stock";
+    process.env.PETPOOJA_CANCEL_URL = "https://pos.example.test/V1/cancel";
+    process.env.PETPOOJA_CALLBACK_URL = "https://api.example.test/petpooja/webhook";
     vi.resetModules();
     mod = await import("../src/config/env");
     expect(() => mod.assertProductionKeys()).not.toThrow();

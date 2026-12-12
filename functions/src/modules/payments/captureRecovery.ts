@@ -125,6 +125,51 @@ async function readScanPage(state: string, _nowMs: number): Promise<any[] | null
   }
 }
 
+/** Cursor lane for the pending follow-up scan (same cursor doc as the order lanes). */
+const PENDING_FOLLOWUP_LANE = "pending_followups";
+
+/**
+ * Reads ONE keyset page of pending alert cases, and persists the new cursor.
+ *
+ * Same contract as `readScanPage`, for the `unmatched_payments` follow-up lane:
+ * `where(alertDelivery.state == pending).orderBy(documentId()).startAfter(id)`.
+ * Without paging, the first `CAPTURE_RECOVERY_SCAN_LIMIT` pending rows were
+ * re-read every tick, so a page full of permanently pending cases (backing off,
+ * or a broken channel) starved every later follow-up forever. Keyset paging
+ * advances past them; a short page resets the cursor for the next tick.
+ * Returns null on a read failure (already alarmed); the caller skips this tick.
+ */
+async function readPendingFollowUpPage(): Promise<any[] | null> {
+  const lastId = await readScanCursor(PENDING_FOLLOWUP_LANE);
+  try {
+    let query = db
+      .collection("unmatched_payments")
+      .where("alertDelivery.state", "==", "pending")
+      .orderBy(FieldPath.documentId());
+
+    if (lastId) query = query.startAfter(lastId);
+
+    const page = await query.limit(CAPTURE_RECOVERY_SCAN_LIMIT).get();
+    const found = Array.isArray(page?.docs) ? page.docs : [];
+
+    const isLastPage = found.length < CAPTURE_RECOVERY_SCAN_LIMIT;
+    const nextId = isLastPage
+      ? ""
+      : String(found[found.length - 1]?.id ?? "");
+    await writeScanCursor(PENDING_FOLLOWUP_LANE, nextId);
+
+    return found;
+  } catch (err: any) {
+    await captureErrorSnapshot({
+      source: "payments",
+      severity: "high",
+      message: `Capture-fulfilment recovery pending follow-up scan failed — that lane is skipped this tick`,
+      errorStack: err?.stack,
+    }).catch(() => undefined);
+    return null;
+  }
+}
+
 /**
  * Per-lane last-document-id. Deliberately a plain cursor on a scheduler-owned
  * doc: it is NOT a source of truth, and a missing/corrupt value only means
@@ -1583,12 +1628,11 @@ export async function recoverStuckCaptureFulfilments(
   // case id, so a transient channel failure cannot silently lose the one message
   // that stops staff refunding a fulfilled order.
   try {
-    const pending = await db
-      .collection("unmatched_payments")
-      .where("alertDelivery.state", "==", "pending")
-      .limit(CAPTURE_RECOVERY_SCAN_LIMIT)
-      .get();
-    for (const caseDoc of Array.isArray(pending?.docs) ? pending.docs : []) {
+    // Cursor-paged like every other lane (see `readPendingFollowUpPage`): an
+    // unordered `.limit()` re-read the same first page every tick, so
+    // permanently pending rows starved all later follow-up alerts.
+    const pendingDocs = await readPendingFollowUpPage();
+    for (const caseDoc of pendingDocs ?? []) {
       const caseData = ((typeof caseDoc?.data === "function" ? caseDoc.data() : caseDoc) ||
         {}) as any;
       const delivery = deliveryOf(caseData);

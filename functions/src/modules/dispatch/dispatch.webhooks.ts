@@ -18,9 +18,10 @@ import {
  * mirrors its fail-closed shape for the other two providers:
  *   1. Signature verify (empty secret denies; no mock bypass). Borzo sends
  *      HMAC-SHA256 in X-DV-Signature (Callback Secret Key, doc-confirmed);
- *      Shadowfax has NO native HMAC — the configured secret is accepted as a
- *      static shared value in x-shadowfax-signature (custom header arranged
- *      with the Shadowfax team).
+ *      Shadowfax callbacks must likewise carry HMAC-SHA256 over the RAW body.
+ *      A static shared-header value is accepted ONLY as a documented
+ *      compatibility path when `config.shadowfax.contractVerified` is true
+ *      (see verifyDispatchWebhookSignature).
  *   2. Provider-aware payload extraction (real doc shapes): Borzo wraps
  *      `{event_type, event_datetime, order|delivery:{status, order_id,
  *      client_order_id, courier}}`, Shadowfax sends
@@ -361,9 +362,19 @@ export function classifyCancelCause(rawEvent: string, reasonText: string, reason
 /**
  * Fail-closed signature check: empty/missing secret always denies (401).
  * Borzo: HMAC-SHA256(rawBody, Callback Secret Key) in `X-DV-Signature`
- * (doc-confirmed); bare hex or `sha256=<hex>` prefix accepted. Shadowfax has
- * no native HMAC — their callbacks carry a custom header we ask the team to
- * configure with SHADOWFAX_WEBHOOK_SECRET as a static shared value.
+ * (doc-confirmed); bare hex or `sha256=<hex>` prefix accepted. Shadowfax:
+ * HMAC-SHA256 over the raw body with SHADOWFAX_WEBHOOK_SECRET (hex/base64,
+ * optional `sha256=` prefix) — a captured static header value alone must
+ * never authenticate an arbitrary body.
+ *
+ * COMPATIBILITY PATH (configured contract only): Shadowfax's native callback
+ * contract is unverified (see `contractVerified` in config/env.ts). If a
+ * human has confirmed that contract (`contractVerified === true`) and the
+ * vendor demonstrably sends only a static shared header value
+ * (x-shadowfax-signature = SHADOWFAX_WEBHOOK_SECRET, the arrangement this
+ * code shipped with), that static form is still accepted — AFTER the HMAC
+ * paths above fail — so a confirmed-contract deployment does not silently
+ * drop every callback. Default (contract not verified): HMAC only.
  */
 export function verifyDispatchWebhookSignature(
   provider: DispatchWebhookProvider,
@@ -372,11 +383,6 @@ export function verifyDispatchWebhookSignature(
 ): boolean {
   const secret = webhookSecretFor(provider);
   if (!rawBody || !signature || !secret) return false;
-  // Shadowfax has no native HMAC and the agreed arrangement is a STATIC shared
-  // value in the custom header. Do not accept a body-HMAC form here: no vendor
-  // confirmation exists for it, and inventing a second trust path is exactly
-  // what `dispatch.router.test.ts` pins against.
-  if (provider === "shadowfax") return timingSafeEqual(secret, signature.trim());
   // The vendor doc specifies "a HMAC hash using SHA256 and Callback Secret Key"
   // but NOT the encoding of the header value. Our verifier historically used
   // hex only, so a base64-sending Borzo would 401 forever and the status leg
@@ -392,9 +398,18 @@ export function verifyDispatchWebhookSignature(
   const expectedBase64 = Buffer.from(expectedHex, "hex").toString("base64");
   // Hex is case-insensitive; normalise only when it really looks like hex.
   const hexCandidate = /^[0-9a-fA-F]+$/.test(bare) ? bare.toLowerCase() : bare;
-  return (
+  if (
     timingSafeEqual(expectedHex, hexCandidate) ||
     timingSafeEqual(expectedBase64, bare)
+  ) {
+    return true;
+  }
+  // Compatibility path (see doc comment): static shared header, Shadowfax
+  // only, and only when the configured contract has been human-verified.
+  return (
+    provider === "shadowfax" &&
+    config.shadowfax.contractVerified === true &&
+    timingSafeEqual(secret, trimmed)
   );
 }
 
@@ -1154,11 +1169,12 @@ export async function handleDispatchWebhook(
     }
   }
 
-  // Shadowfax authenticates with a static shared-secret HEADER (not a
-  // body-bound HMAC), so a captured callback can be replayed verbatim. When the
-  // payload carries no vendor timestamp there is no freshness proof at all:
-  // park state-changing callbacks for review instead of applying them. Borzo's
-  // HMAC path and Porter are deliberately untouched (their contracts pass).
+  // The Shadowfax static-header compatibility path (contractVerified only,
+  // see verifyDispatchWebhookSignature) is NOT body-bound, so a captured
+  // callback can be replayed verbatim. When the payload carries no vendor
+  // timestamp there is no freshness proof at all: park state-changing
+  // callbacks for review instead of applying them. Borzo's HMAC path and
+  // Porter are deliberately untouched (their contracts pass).
   if (provider === "shadowfax" && eventTs === null && event !== null) {
     log(`Timestamp-less ${rawEvent} parked (no freshness proof)`);
     await parkDispatchEvent(

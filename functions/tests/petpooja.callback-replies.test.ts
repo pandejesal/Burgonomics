@@ -155,7 +155,10 @@ import {
   handlePetpoojaStoreStatus,
   stockWebhookReply,
 } from "../src/modules/petpooja/item86ingSync";
-import { menuPushAck } from "../src/modules/petpooja/menuSyncWebhook";
+import {
+  handlePetpoojaMenuWebhook,
+  menuPushAck,
+} from "../src/modules/petpooja/menuSyncWebhook";
 import { config } from "../src/config/env";
 
 const DOCUMENTED_STOCK_OK = {
@@ -514,5 +517,21 @@ describe("Update Store Status — documented 0/1 encoding and reply", () => {
 describe("Menu push — documented success body", () => {
   it("returns exactly the documented 200 OK body", () => {
     expect(menuPushAck()).toEqual(DOCUMENTED_MENU_PUSH_OK);
+  });
+
+  it("does not report success when every pushed item is malformed (itemCount 0)", async () => {
+    const result = await handlePetpoojaMenuWebhook({
+      rest_id: "res_ahm_01",
+      success: "1",
+      items: [
+        { itemid: "bad/id", itemname: "Slash Id", price: 100, in_stock: 1 },
+        { itemname: "Missing Id", price: 100, in_stock: 1 },
+        "not-an-object",
+      ],
+    });
+
+    // Nothing was ingested, so the route must NOT answer the documented
+    // success body for a listing that never happened.
+    expect(result).toEqual({ success: false, itemCount: 0 });
   });
 });

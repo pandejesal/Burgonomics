@@ -88,6 +88,37 @@ function declaredEnvForDefaults(): string {
   return process.env.NODE_ENV === "production" ? "production" : "staging";
 }
 
+/**
+ * The vendor's documented DEV hosts. A production process must never inherit
+ * them from a missing env var: a live KOT pushed at a dev gateway is a lost
+ * order. Production therefore defaults to empty and boot refuses an enabled
+ * Petpooja without explicit URLs (assertProductionKeys).
+ */
+const PETPOOJA_DEV_HOSTS = [
+  "qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com",
+  "47pfzh5sf2.execute-api.ap-southeast-1.amazonaws.com",
+];
+
+function petpoojaDefaultUrl(value: string | undefined, devDefault: string): string {
+  const explicit = String(value || "").trim();
+  if (explicit) return explicit;
+  return declaredEnvForDefaults() === "production" ? "" : devDefault;
+}
+
+function petpoojaCallbackUrl(): string {
+  const explicit = String(process.env.PETPOOJA_CALLBACK_URL || "").trim();
+  if (explicit) return explicit;
+  const project =
+    process.env.GCLOUD_PROJECT || process.env.FIREBASE_PROJECT_ID || "";
+  if (project) {
+    return `https://asia-south1-${project}.cloudfunctions.net/api/petpooja/webhook`;
+  }
+  // No project id: never derive a staging callback for a production boot.
+  return declaredEnvForDefaults() === "production"
+    ? ""
+    : "https://asia-south1-burgonomics-7faa8.cloudfunctions.net/api/petpooja/webhook";
+}
+
 export const config = {
   firebase: {
     projectId:
@@ -141,23 +172,27 @@ export const config = {
     // `webhookSecret` remains the fallback for unmapped outlets (migration-safe).
     webhookTokens: petpoojaWebhookTokens.tokens,
     webhookTokensError: petpoojaWebhookTokens.error,
-    menuUrl:
-      process.env.PETPOOJA_MENU_URL ||
-      "https://qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com/V1/mapped_restaurant_menus",
-    orderUrl:
-      process.env.PETPOOJA_ORDER_URL ||
-      "https://47pfzh5sf2.execute-api.ap-southeast-1.amazonaws.com/V1/save_order",
-    stockUrl:
-      process.env.PETPOOJA_STOCK_URL ||
-      "https://qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com/V1/update_item_stock",
+    menuUrl: petpoojaDefaultUrl(
+      process.env.PETPOOJA_MENU_URL,
+      "https://qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com/V1/mapped_restaurant_menus"
+    ),
+    orderUrl: petpoojaDefaultUrl(
+      process.env.PETPOOJA_ORDER_URL,
+      "https://47pfzh5sf2.execute-api.ap-southeast-1.amazonaws.com/V1/save_order"
+    ),
+    stockUrl: petpoojaDefaultUrl(
+      process.env.PETPOOJA_STOCK_URL,
+      "https://qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com/V1/update_item_stock"
+    ),
     // Update Order Status (cancel only). Proven against the sandbox on
     // 2026-11-20: this host + path answered HTTP 200 with success:"1" and
     // status:"-1" echoed (`petpooja-sandbox-20261120/logs/02-update-order-status.json`).
     // Note it is NOT the save_order host — the two APIs live on different
     // gateways, so it gets its own setting rather than a derived URL.
-    cancelUrl:
-      process.env.PETPOOJA_CANCEL_URL ||
-      "https://qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com/V1/update_order_status",
+    cancelUrl: petpoojaDefaultUrl(
+      process.env.PETPOOJA_CANCEL_URL,
+      "https://qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com/V1/update_order_status"
+    ),
     // The Push Menu `in_stock` encoding is now DOCUMENTED by the vendor's own
     // item editor (`references/petpooja_save_order_api.md` §22): stock2 = Do
     // Not Track, stock1 = In Stock, stock0 = Out Of Stock. The mapping lives in
@@ -169,9 +204,7 @@ export const config = {
     // default to "unavailable", which turned a real 166-item push carrying "2"
     // into a fully Sold Out catalogue. "Do Not Track" and "unknown" may never
     // mass-mark an outlet dark, so the failure direction is fixed in code.
-    callbackUrl:
-      process.env.PETPOOJA_CALLBACK_URL ||
-      `https://asia-south1-${process.env.GCLOUD_PROJECT || process.env.FIREBASE_PROJECT_ID || "burgonomics-7faa8"}.cloudfunctions.net/api/petpooja/webhook`,
+    callbackUrl: petpoojaCallbackUrl(),
   },
   porter: {
     // RETIRED as a dispatch partner. Porter is OPT-IN now: an unset or "false"
@@ -630,6 +663,16 @@ export function assertProductionKeys(): void {
           `set ALLOW_STAGING_MOCKS=true on a non-production project only.`
       );
     }
+    // The live project may never run in a non-production lane: declaring
+    // staging would accept test keys and vendor test hosts on prod traffic.
+    const projectId =
+      process.env.GCLOUD_PROJECT || process.env.FIREBASE_PROJECT_ID || "";
+    if (projectId === "burgonomics-prod") {
+      throw new Error(
+        "FATAL: project burgonomics-prod declared BURGONOMICS_ENV=staging — " +
+          "production MUST declare BURGONOMICS_ENV=production."
+      );
+    }
     return;
   }
   if (declared !== "production") return;
@@ -687,5 +730,50 @@ export function assertProductionKeys(): void {
       "FATAL: rzp_test_* RazorpayX key in production — set the rzp_live_* key " +
         "in functions/.env (dotenv file, not functions:config)."
     );
+  }
+  // The staging project may never declare production: that would enable the
+  // live-only guards and accept live keys on staging data.
+  const declaredProject =
+    process.env.GCLOUD_PROJECT || process.env.FIREBASE_PROJECT_ID || "";
+  if (declaredProject === "burgonomics-7faa8") {
+    throw new Error(
+      "FATAL: the staging project burgonomics-7faa8 declared production — " +
+        "refusing to enable live-only guards on staging."
+    );
+  }
+  // An enabled POS bridge must point at real endpoints. The old defaults were
+  // the vendor's DEV hosts and were used verbatim in production, so a missing
+  // override silently pushed live KOTs, 86ing and cancels at a dev gateway.
+  if (config.petpooja.enabled) {
+    const petpoojaUrls: Array<[string, string]> = [
+      ["PETPOOJA_MENU_URL", config.petpooja.menuUrl],
+      ["PETPOOJA_ORDER_URL", config.petpooja.orderUrl],
+      ["PETPOOJA_STOCK_URL", config.petpooja.stockUrl],
+      ["PETPOOJA_CANCEL_URL", config.petpooja.cancelUrl],
+      ["PETPOOJA_CALLBACK_URL", config.petpooja.callbackUrl],
+    ];
+    const missingUrls = petpoojaUrls
+      .filter(([, value]) => !String(value || "").trim())
+      .map(([name]) => name);
+    if (missingUrls.length > 0) {
+      throw new Error(
+        `FATAL: Petpooja is enabled in production but ${missingUrls.join(", ")} ` +
+          `${missingUrls.length === 1 ? "is" : "are"} unset — the vendor's dev hosts are never used in production.`
+      );
+    }
+    const devHosted = petpoojaUrls
+      .filter(([, value]) =>
+        // DNS is case-insensitive; a QLE1... spelling is the same dev gateway.
+        PETPOOJA_DEV_HOSTS.some((host) =>
+          String(value).toLowerCase().includes(host.toLowerCase())
+        )
+      )
+      .map(([name]) => name);
+    if (devHosted.length > 0) {
+      throw new Error(
+        `FATAL: ${devHosted.join(", ")} points at Petpooja's DEV hosts in production — ` +
+          `set the live endpoints issued for this merchant.`
+      );
+    }
   }
 }

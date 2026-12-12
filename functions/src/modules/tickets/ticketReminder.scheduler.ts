@@ -179,10 +179,22 @@ export async function checkTicketInactivityReminders(): Promise<{
 
   // Collect-then-flush: the old code awaited 1 write + up to 2 FCM sends per
   // ticket serially (100 tickets × ~500ms ≈ 60s, risking scheduler overrun).
-  // Writes go in one batch; alerts fan out concurrently with allSettled so
-  // one slow send never blocks the rest.
-  const batch = db.batch();
-  let batchedWrites = 0;
+  // Writes commit per ticket (isolated failures, logged + continued — see
+  // commitTicketWrite); alerts fan out concurrently with allSettled so one
+  // slow send never blocks the rest.
+  // Per-ticket writes (one batch per ticket, below): a single bad ticket must
+  // never starve the rest of the scan. The old one-batch-for-all commit meant
+  // one failing update rejected every escalation AND suppressed every alert.
+  const failures: Array<{ ticketId: string; message: string }> = [];
+  const commitTicketWrite = async (ref: any, payload: Record<string, any>): Promise<void> => {
+    if (db && typeof (db as any).batch === "function") {
+      const ticketBatch = (db as any).batch();
+      ticketBatch.update(ref, payload);
+      await ticketBatch.commit();
+      return;
+    }
+    await ref.update(payload);
+  };
   const alertJobs: Array<() => Promise<unknown>> = [];
   // Loop: reminder "sent" flags must only land when their alert actually
   // went out. The old code committed the flag in the pre-batch, so a failed
@@ -198,25 +210,48 @@ export async function checkTicketInactivityReminders(): Promise<{
 
     if (targetTier) {
       const tierLabel = targetTier.replace("_", " ");
+      // Idempotent SLA row: a stable id PLUS a timestamp derived from the
+      // ticket's own last-activity instant (not wall-clock at write time), so
+      // a retry or a concurrent second run produces a deep-equal timeline
+      // element and Firestore's arrayUnion dedupes it instead of appending a
+      // duplicate row.
+      const stableEventId = `auto_esc_${doc.id}_${currentTier(ticket)}_${targetTier}`;
+      const alreadyRecorded = Array.isArray(ticket.timeline)
+        ? ticket.timeline.some((entry: any) => entry?.id === stableEventId)
+        : false;
+      if (alreadyRecorded) continue;
       const event = {
+        id: stableEventId,
         action: `auto_escalated_to_${targetTier}`,
         actorId: "system",
         actorName: "Automated Escalator",
         actorRole: "system",
         message: `No activity within SLA — automatically escalated to ${tierLabel}.`,
-        timestamp: new Date().toISOString(),
+        timestamp: new Date(
+          activityMillis(ticket.lastActivityAt ?? ticket.createdAt, now)
+        ).toISOString(),
       };
 
-      batch.update(doc.ref, {
-        status: "escalated",
-        "assignedTo.tier": targetTier,
-        escalationTier: targetTier,
-        timeline: FieldValue.arrayUnion(event),
-        lastEscalationAt: FieldValue.serverTimestamp(),
-        lastActivityAt: FieldValue.serverTimestamp(),
-        updatedAt: FieldValue.serverTimestamp(),
-      });
-      batchedWrites++;
+      try {
+        await commitTicketWrite(doc.ref, {
+          status: "escalated",
+          "assignedTo.tier": targetTier,
+          escalationTier: targetTier,
+          timeline: FieldValue.arrayUnion(event),
+          lastEscalationAt: FieldValue.serverTimestamp(),
+          lastActivityAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+      } catch (err: any) {
+        // Per-ticket isolation: log and CONTINUE so one poisoned ticket
+        // cannot starve every later ticket in this scan (or every future
+        // scan, where it would keep failing first).
+        failures.push({ ticketId: doc.id, message: err?.message || String(err) });
+        logger.warn(
+          `[Ticket Escalator] Failed to escalate ticket ${doc.id}: ${err?.message || err} — continuing with remaining tickets`
+        );
+        continue;
+      }
 
       escalationEvents.push({ doc, targetTier });
       const ticketSnapshot = ticket;
@@ -263,26 +298,34 @@ export async function checkTicketInactivityReminders(): Promise<{
     }
   }
 
-  if (batchedWrites > 0) await batch.commit();
   if (alertJobs.length > 0) {
     const results = await Promise.allSettled(alertJobs.map((job) => job()));
     const failed = results.filter((r) => r.status === "rejected").length;
     // Flag only the reminders that actually went out — failed sends retry
     // on the next tick instead of going silent.
-    const flagBatch = db.batch();
-    let flagWrites = 0;
-    results.forEach((r, i) => {
-      if (r.status !== "fulfilled") return;
+    // Per-ticket flag writes too: one failing flag write must not discard
+    // the flags (and retries) of every other delivered reminder.
+    for (let i = 0; i < results.length; i++) {
+      const r = results[i];
+      if (r.status !== "fulfilled") continue;
       const pending = reminderFlagRefs.find((p) => p.jobIndex === i);
-      if (!pending) return;
-      flagBatch.update(pending.ref, {
-        branchReminderSent: true,
-        lastActivityAt: FieldValue.serverTimestamp(),
-        updatedAt: FieldValue.serverTimestamp(),
-      });
-      flagWrites++;
-    });
-    if (flagWrites > 0) await flagBatch.commit();
+      if (!pending) continue;
+      try {
+        await commitTicketWrite(pending.ref, {
+          branchReminderSent: true,
+          lastActivityAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+      } catch (err: any) {
+        failures.push({
+          ticketId: pending.ref?.id || "unknown",
+          message: err?.message || String(err),
+        });
+        logger.warn(
+          `[Ticket Escalator] Failed to flag reminder for ticket ${pending.ref?.id}: ${err?.message || err} — continuing`
+        );
+      }
+    }
     if (failed > 0) {
       logger.warn(`[Ticket Escalator] ${failed}/${alertJobs.length} alert sends failed (flags withheld for retry).`);
     }
@@ -292,6 +335,14 @@ export async function checkTicketInactivityReminders(): Promise<{
     logger.log(
       `[Ticket Escalator] Auto-escalated ${escalationEvents.length} ticket(s): ${escalationEvents
         .map((e) => e.targetTier)
+        .join(", ")}`
+    );
+  }
+
+  if (failures.length > 0) {
+    logger.warn(
+      `[Ticket Escalator] ${failures.length} ticket write(s) failed and were skipped: ${failures
+        .map((f) => f.ticketId)
         .join(", ")}`
     );
   }

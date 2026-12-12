@@ -503,3 +503,26 @@ Cost: one strict-lane request = 1 transaction = 1 read + 1 write while under
 the cap; a request refused at the cap costs 1 read only (no write). At the
 20/15-min cap the ceiling per bucket per window is 20 writes + denied-reads —
 the gate cannot move the Firestore bill on its own.
+
+## 11. CI deploy lanes (2026-12-12, manual + approval gated)
+
+No push or PR ever deploys. `functions-ci.yml` is CI-only (build/test/rules
+emulators, no secrets). Deploys run only from these `workflow_dispatch`
+workflows, each behind a GitHub **environment** (Settings → Environments;
+configure required reviewers on `production` and `staging` — the `environment:`
+key is the approval gate, and secrets below are scoped to that environment):
+
+| Workflow | Trigger | Target | Fail-loud gates |
+|---|---|---|---|
+| `deploy-production.yml` | manual dispatch + `production` approval; type `burgonomics-prod` | `firebase.json`, `--project burgonomics-prod` (functions/firestore/both) | Target mismatch → exit 1. **Live keys**: `scripts/release/check-live-keys.mjs` exits 1 when `RAZORPAY_KEY_ID`/`RZP_LIVE_KEY_ID` is absent, not `rzp_live_*`, or mock-like, or when `RAZORPAY_KEY_SECRET`/`RAZORPAY_WEBHOOK_SECRET` (or `RZP_LIVE_*` aliases) are absent — no mock success, no deploy. `FIREBASE_SERVICE_ACCOUNT` absent → exit 1. |
+| `deploy-staging.yml` | manual dispatch + `staging` approval; type `burgonomics-7faa8` | `firebase.staging.json`, `--project burgonomics-7faa8` (hardcoded) | Target mismatch → exit 1; `burgonomics-prod` is refused unconditionally (`assert-project.mjs`). Staging never runs the live-key gate (test keys / opt-in mocks, §1e.3). |
+| `android-release-aab.yml` | manual dispatch (`app`: customer/partner/both, `ref` default `main`) | Signed AAB artifact per app (no Play upload) | `scripts/release/check-release-secrets.mjs` exits 1 naming each absent `RELEASE_KEYSTORE_BASE64`, `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_PASSWORD`, `RELEASE_KEY_ALIAS` in that app's `android-release-*` environment. No unsigned/debug fallback, no generated keystore. |
+
+Production lane notes: a CI checkout has no `functions/.env` (§2a), so the lane
+writes one from the gated secrets (`BURGONOMICS_ENV=production`,
+`FIREBASE_PROJECT_ID=burgonomics-prod`, the Razorpay trio) before deploying —
+extend that block with further production-environment secrets as needed, never
+with fixture/mock values. The lane ends with `GET /api/health` on
+`asia-south1-burgonomics-prod`. Staging ends with the same check on
+`burgonomics-7faa8`. The config split is unchanged: `firebase.json` is
+production-only (VPC connector), `firebase.staging.json` is staging-only.

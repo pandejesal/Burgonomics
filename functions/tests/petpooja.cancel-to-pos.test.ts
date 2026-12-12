@@ -258,7 +258,9 @@ describe("POS cancel â€” exactly one vendor call, in the proven shape", () 
       reason: "order_cancelled",
     });
 
-    expect(outcome).toBe("cancelled");
+    // An accepted-no-id KOT has no POS order id, and the vendor echoes ids
+    // without validating them: the ack cannot prove this ticket closed.
+    expect(outcome).toBe("manual_required");
     expect(fetchCalls).toHaveLength(1);
     expect(fetchCalls[0].url).toMatch(/\/V1\/update_order_status$/);
     expect(fetchCalls[0].init.method).toBe("POST");
@@ -272,7 +274,8 @@ describe("POS cancel â€” exactly one vendor call, in the proven shape", () 
     // The uid never leaves the building.
     expect(JSON.stringify(fetchCalls[0].body)).not.toContain("cust_1");
 
-    expect(orderOf("ord_pushed").petpoojaCancelStatus).toBe("cancelled");
+    expect(orderOf("ord_pushed").petpoojaCancelStatus).toBe("manual_required");
+    expect(orderOf("ord_pushed").petpoojaCancelSkippedReason).toMatch(/by hand/i);
     expect(orderOf("ord_pushed").kotCancelFailed).toBeUndefined();
   });
 
@@ -282,10 +285,11 @@ describe("POS cancel â€” exactly one vendor call, in the proven shape", () 
     expect(await requestPetpoojaOrderCancel({ orderId: "ord_with_id" })).toBe("cancelled");
     expect(fetchCalls[0].body.orderID).toBe("POS-9911");
     expect(fetchCalls[0].body.clientorderID).toBe("ord_with_id");
+    expect(orderOf("ord_with_id").petpoojaCancelStatus).toBe("cancelled");
   });
 
   it("is idempotent: a replay of the same cancellation sends nothing", async () => {
-    seedOrder("ord_replay", { petpoojaAcceptedNoId: true });
+    seedOrder("ord_replay", { petpoojaOrderId: "POS-REPLAY" });
 
     expect(await requestPetpoojaOrderCancel({ orderId: "ord_replay" })).toBe("cancelled");
     expect(await requestPetpoojaOrderCancel({ orderId: "ord_replay" })).toBe("already_cancelled");
@@ -350,9 +354,9 @@ describe("POS cancel â€” races and retries", () => {
     orderOf("ord_inflight").petpoojaPushClaimedAt = null;
 
     const tick = await retryPendingPetpoojaOrderCancelsWorker();
-    expect(tick.cancelledCount).toBe(1);
+    expect(tick.manualRequiredCount).toBe(1);
     expect(fetchCalls).toHaveLength(1);
-    expect(orderOf("ord_inflight").petpoojaCancelStatus).toBe("cancelled");
+    expect(orderOf("ord_inflight").petpoojaCancelStatus).toBe("manual_required");
   });
 
   it("keeps deferring while the lease is younger than the claim TTL", async () => {
@@ -393,9 +397,9 @@ describe("POS cancel â€” races and retries", () => {
     });
 
     const tick = await retryPendingPetpoojaOrderCancelsWorker();
-    expect(tick.cancelledCount).toBe(1);
+    expect(tick.manualRequiredCount).toBe(1);
     expect(fetchCalls).toHaveLength(1);
-    expect(orderOf("ord_due").petpoojaCancelStatus).toBe("cancelled");
+    expect(orderOf("ord_due").petpoojaCancelStatus).toBe("manual_required");
   });
 
   it("dead-letters on the KOT retry budget with kotCancelFailed and a branch alert", async () => {
@@ -451,8 +455,8 @@ describe("POS cancel â€” disabled bridge", () => {
 
     state.enabled = true;
     const tick = await retryPendingPetpoojaOrderCancelsWorker();
-    expect(tick.cancelledCount).toBe(1);
+    expect(tick.manualRequiredCount).toBe(1);
     expect(fetchCalls).toHaveLength(1);
-    expect(orderOf("ord_disabled").petpoojaCancelStatus).toBe("cancelled");
+    expect(orderOf("ord_disabled").petpoojaCancelStatus).toBe("manual_required");
   });
 });

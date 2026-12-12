@@ -112,6 +112,9 @@ export type PosCancelOutcome =
   | "not_pushed"
   | "failed"
   | "blocked_configuration"
+  // The vendor ack carried no order id, so ticketing cannot prove which POS
+  // ticket closed; a human must cancel it in the dashboard.
+  | "manual_required"
   | "disabled"
   | "missing"
   | "unsupported"
@@ -122,6 +125,10 @@ const TERMINAL_STATUSES: ReadonlySet<string> = new Set([
   "not_pushed",
   "failed",
   "blocked_configuration",
+  // The vendor ack could not identify the ticket (no POS order id either
+  // stored or echoed). Retrying cannot resolve it; a human must cancel in the
+  // Petpooja dashboard. Terminal so the retry budget is not burned.
+  "manual_required",
 ]);
 
 /** Numeric-first read: a serverTimestamp sentinel must not read as 0. */
@@ -388,6 +395,21 @@ function cancelledPatch(ack: PosCancelAck) {
 }
 
 /**
+ * The vendor echoes ids without validating them, so `success:"1"` on a body
+ * that carried `orderID:""` does not prove OUR ticket closed. Never record
+ * "cancelled" in that case: stop retrying and tell staff to cancel it in the
+ * Petpooja dashboard.
+ */
+function manualRequiredPatch(ack: PosCancelAck) {
+  return {
+    ...cancelledPatch(ack),
+    petpoojaCancelStatus: "manual_required",
+    petpoojaCancelSkippedReason:
+      "POS acknowledged the cancel without an order id — cancel this ticket in Petpooja by hand; the ack cannot prove which ticket closed",
+  };
+}
+
+/**
  * P1: persist a provider acknowledgement ONLY while the caller still owns the
  * lease it claimed. An interrupt/overlap can let another instance take over a
  * stale `processing` lease and send its own cancel; a late success from the old
@@ -397,7 +419,7 @@ export async function recordPosCancelSuccessIfOwned(
   orderId: string,
   ack: PosCancelAck,
   claimedAtMs: number
-): Promise<"recorded" | "skipped"> {
+): Promise<"recorded" | "manual_required" | "skipped"> {
   const ref = db.collection("orders").doc(orderId);
   if (!db || typeof (db as any).runTransaction !== "function") {
     // Fail closed: a plain write could overwrite a newer claim.
@@ -410,6 +432,14 @@ export async function recordPosCancelSuccessIfOwned(
       if (!order) return "skipped" as const;
       if (String(order.petpoojaCancelStatus || "") !== "processing") return "skipped" as const;
       if (numberField(order.petpoojaCancelClaimedAt) !== claimedAtMs) return "skipped" as const;
+      // Identity proof: a stored POS order id, or one echoed in the ack. The
+      // vendor's ack for a body with orderID:"" is not proof.
+      const storedPosId = String(order.petpoojaOrderId || "").trim();
+      const echoedPosId = String(ack.posOrderId || "").trim();
+      if (!storedPosId && !echoedPosId) {
+        tx.set(ref, manualRequiredPatch(ack), { merge: true });
+        return "manual_required" as const;
+      }
       tx.set(ref, cancelledPatch(ack), { merge: true });
       return "recorded" as const;
     });
@@ -719,6 +749,17 @@ export async function requestPetpoojaOrderCancel(
       // vendor cancel is idempotent, so another instance taking over is safe;
       // clobbering its newer state with our late ack is not.
       const recorded = await recordPosCancelSuccessIfOwned(orderId, ack, claim.claimedAtMs);
+      if (recorded === "manual_required") {
+        logger.warn(
+          `[Petpooja Cancel] Order ${orderId}: POS ack carried no order id — staff must cancel it in Petpooja`
+        );
+        await alertCancelUndelivered(
+          orderId,
+          branchId,
+          "Petpooja accepted the cancel without an order id. Cancel this ticket in the Petpooja dashboard by hand."
+        );
+        return "manual_required";
+      }
       if (recorded !== "recorded") {
         logger.warn(
           `[Petpooja Cancel] ack for ${orderId} was not recorded — the lease moved on; no state overwritten`
@@ -829,10 +870,12 @@ async function deadLetterExhaustedCancel(doc: any): Promise<boolean> {
  */
 export async function retryPendingPetpoojaOrderCancelsWorker(): Promise<{
   cancelledCount: number;
+  manualRequiredCount: number;
   failedCount: number;
   deferredCount: number;
 }> {
   let cancelledCount = 0;
+  let manualRequiredCount = 0;
   let failedCount = 0;
   let deferredCount = 0;
 
@@ -852,7 +895,7 @@ export async function retryPendingPetpoojaOrderCancelsWorker(): Promise<{
     logger.info(
       "[Petpooja Cancel Worker] PETPOOJA_ENABLED=false — bridge disabled, skipping the outbound cancel tick"
     );
-    return { cancelledCount, failedCount, deferredCount };
+    return { cancelledCount, manualRequiredCount, failedCount, deferredCount };
   }
 
   for (const lane of PETPOOJA_CANCEL_OPEN_STATUSES) {
@@ -896,10 +939,11 @@ export async function retryPendingPetpoojaOrderCancelsWorker(): Promise<{
             : "system",
       });
       if (outcome === "cancelled" || outcome === "already_cancelled") cancelledCount++;
+      else if (outcome === "manual_required") manualRequiredCount++;
       else if (outcome === "failed" || outcome === "blocked_configuration") failedCount++;
       else if (outcome === "deferred" || outcome === "busy") deferredCount++;
     }
   }
 
-  return { cancelledCount, failedCount, deferredCount };
+  return { cancelledCount, manualRequiredCount, failedCount, deferredCount };
 }

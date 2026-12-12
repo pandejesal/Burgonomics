@@ -38,6 +38,7 @@
 - **Customer fail-open edges**: missing/blank store hours show "Hours unavailable" instead of "Open Now"; unknown fulfillment and a capped branch with an unknown bill refuse COD; an unreadable cancellation timestamp no longer grants a 60-second grace.
 - **CORS** now includes `https://www.burgonomics.com`, matching the Android/iOS universal-link hosts.
 - **Production OTP verified**: the supplied test number +91 9106515036 was configured in production Firebase Auth with code 123456 and completed a real Auth sign-in (uid `IcgbxVsEYvUD6a2EpH3kTXUasC52`, phone +919106515036). No SMS is sent for a Firebase test number.
+- **Second reviewer test number**: +91 8877661145 configured with fixed code 123456 in Firebase Auth `testPhoneNumbers` on both `burgonomics-prod` and `burgonomics-7faa8` (verified by Admin API read-back). No SMS is sent for this number; no app rebuild needed.
 
 ### Fixed (2026-12-01 production-readiness round 8)
 - **Legal identity verified**: GST REG-06 confirms PANCHTATVA FOODS (partnership), GSTIN 24ABHFP6677N1ZG and the Satellite, Ahmedabad registered address. The GSTIN/address confirmations and the CIN placeholder were closed; CIN prints as “Not applicable (partnership firm)”. Only FSSAI-per-outlet, Grievance Officer name/phone and mailbox verification remain.

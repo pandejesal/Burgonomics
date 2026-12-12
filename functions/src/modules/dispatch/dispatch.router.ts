@@ -383,9 +383,20 @@ async function commitBookingWrite(
   write: Record<string, any>
 ): Promise<{ committed: boolean; cancelled: boolean; closed: boolean }> {
   const decide = (fresh: any): { cancelled: boolean; closed: boolean } => {
+    // A cancellation may land with `status.code/kind` but no terminal
+    // deliveryStatus yet. Treat it as cancelled here too — otherwise the
+    // success write resurrects a CANCELLED order and erases the
+    // unproven-remote-cancel record.
+    if (isCancelledOrder(fresh)) return { cancelled: true, closed: true };
+    const kind = String(fresh?.status?.kind || "").toLowerCase();
+    const code = String(fresh?.status?.code || "").toUpperCase();
+    const finished =
+      ["completed", "cancelled", "failed"].includes(kind) ||
+      ["COMPLETED", "DELIVERED", "CANCELLED", "CANCELED", "PICKED_UP"].includes(code);
+    if (finished) return { cancelled: false, closed: true };
     const terminal = terminalDeliveryStatus(fresh);
-    if (terminal === null) return { cancelled: false, closed: false };
-    return { cancelled: isCancelledOrder(fresh), closed: true };
+    if (terminal !== null) return { cancelled: false, closed: true };
+    return { cancelled: false, closed: false };
   };
   if (db && typeof (db as any).runTransaction === "function") {
     const outcome: any = await (db as any).runTransaction(async (tx: any) => {
@@ -1230,25 +1241,37 @@ export async function dispatchBook(params: DispatchBookParams): Promise<any> {
   // provider must not lend its approved fare to a booking it will not serve.
   // Claim released — the confirm retry re-claims (no parked
   // dispatch_pending on an unbooked confirm step).
-  if (walk.length > 0 && typeof params.quotedFare === "number" && params.confirmFare !== true) {
+  // A booking may commit only against a fare staff actually saw. The HTTP
+  // boundary requires a numeric `quotedFare` (validation.ts); internal callers
+  // that already re-quoted and confirmed pass the number too. When a numeric
+  // fare is present it is ALWAYS compared — `confirmFare: true` cannot skip
+  // the drift check, it only marks that the caller already approved the retry
+  // (whose quotedFare is the fresh fare, so the delta is zero).
+  const hasNumericQuotedFare =
+    typeof params.quotedFare === "number" &&
+    Number.isFinite(params.quotedFare) &&
+    params.quotedFare >= 0;
+  if (walk.length > 0 && hasNumericQuotedFare) {
     const commit = walk[0];
-    const check = fareConfirmCheck(
-      params.quotedFare,
-      commit.fare,
-      config.dispatch.fareConfirmDeltaInr
-    );
-    if (check.needsConfirm) {
-      await releaseClaimIdle(orderDoc, { dispatchQuote: quoteSnapshot });
-      return {
-        needsFareConfirm: true,
-        provider: commit.provider,
-        quotedFare: params.quotedFare,
-        newFare: commit.fare,
-        delta: Math.round(check.delta * 100) / 100,
-        threshold: Math.round(check.threshold * 100) / 100,
-        confirmEndpoint: "/dispatch/book",
-        message: `Fare changed since the quote (₹${check.delta.toFixed(2)}). Confirm to book at the new fare.`,
-      };
+    {
+      const check = fareConfirmCheck(
+        params.quotedFare as number,
+        commit.fare,
+        config.dispatch.fareConfirmDeltaInr
+      );
+      if (check.needsConfirm) {
+        await releaseClaimIdle(orderDoc, { dispatchQuote: quoteSnapshot });
+        return {
+          needsFareConfirm: true,
+          provider: commit.provider,
+          quotedFare: params.quotedFare,
+          newFare: commit.fare,
+          delta: Math.round(check.delta * 100) / 100,
+          threshold: Math.round(check.threshold * 100) / 100,
+          confirmEndpoint: "/dispatch/book",
+          message: `Fare changed since the quote (₹${check.delta.toFixed(2)}). Confirm to book at the new fare.`,
+        };
+      }
     }
   }
 
@@ -1417,6 +1440,13 @@ export async function dispatchBook(params: DispatchBookParams): Promise<any> {
     // again, so the scheduled worker must stop seeing it as pending.
     rebookTrigger: null,
     autoRebookAttempts: 0,
+    // A fresh live booking also clears every marker left by the PREVIOUS
+    // booking. Without this, the 8-minute accept-overdue card re-arms
+    // instantly and a "manual-required" cancel flag makes the KDS bump refuse
+    // a carrier that is actually live.
+    dispatchAcceptOverdue: false,
+    dispatchProviderCancel: null,
+    dispatchCancelAlert: null,
     updatedAt: FieldValue.serverTimestamp(),
   };
   // Provider aliases: exactly ONE is non-null per order (the active
@@ -1472,8 +1502,16 @@ export async function dispatchBook(params: DispatchBookParams): Promise<any> {
       throw bookingVoidedError(orderId, booked.provider, String(booked.providerOrderId));
     }
     // Closed but NOT cancelled (e.g. delivered during the POST). The provider
-    // really did book, but the order no longer accepts a binding: say so
-    // honestly and keep the booking id for staff instead of a false "dispatched".
+    // really did book, and the order no longer accepts a binding. Void the
+    // remote booking too: otherwise a paid rider stays live on a dead order
+    // with no cancel record and no alert.
+    await voidBookingOnCancelledOrder({
+      orderId,
+      branchId: order.branchId,
+      provider: booked.provider,
+      providerOrderId: String(booked.providerOrderId),
+      staffName,
+    });
     throw bookingClosedError(orderId, booked.provider, String(booked.providerOrderId));
   }
 
@@ -1585,7 +1623,15 @@ export async function dispatchRebook(params: DispatchBookParams): Promise<any> {
     err.code = "NOT_REBOOKABLE";
     throw err;
   }
-  return dispatchBook(params);
+  const first = await dispatchBook(params);
+  // Staff tapped rebook, but dispatchBook still requires a numeric fare:
+  // confirm the fresh re-quote's fare explicitly on the retry (same
+  // two-step the auto-rebook worker uses). /dispatch/book itself stays
+  // strict — a direct caller must supply quotedFare + confirmFare.
+  if (first?.needsFareConfirm && typeof first.newFare === "number") {
+    return dispatchBook({ ...params, quotedFare: first.newFare, confirmFare: true });
+  }
+  return first;
 }
 
 // ---------------------------------------------------------------------------
@@ -1821,11 +1867,30 @@ export async function autoRebookDispatchWorker(): Promise<AutoRebookWorkerResult
     }
 
     try {
-      const bookResult = await dispatchBook({
+      // System rebook: no staff saw a quote card, so the first pass re-quotes
+      // and returns needsFareConfirm; the worker then confirms THAT numeric
+      // fare explicitly (same bounded, excluded walk) — dispatchBook never
+      // commits without a numeric quotedFare.
+      let bookResult = await dispatchBook({
         orderId: doc.id,
         staffName: "Auto Rebook",
         excludeProviders: excludedProvidersFor(order),
       });
+      if (bookResult?.needsFareConfirm && typeof bookResult.newFare === "number") {
+        bookResult = await dispatchBook({
+          orderId: doc.id,
+          staffName: "Auto Rebook",
+          excludeProviders: excludedProvidersFor(order),
+          quotedFare: bookResult.newFare,
+          confirmFare: true,
+        });
+      }
+      if (bookResult?.needsFareConfirm) {
+        // Fare drifted again between the re-quote and the confirm retry:
+        // count it as a failed attempt, never as rebooked.
+        result.failed++;
+        continue;
+      }
       // DR8 manual lane: dispatchBook does NOT throw when every walkable
       // provider only offers "book it yourself" (Porter unkeyed). It parks
       // the order on manual_pending and clears needsRebook, so counting it as

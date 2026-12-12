@@ -67,6 +67,7 @@ export function chunkValues<T>(values: readonly T[], size: number): T[][] {
 export interface BranchCityRow {
   readonly id: string;
   readonly city?: unknown;
+  readonly cityId?: unknown;
 }
 
 /**
@@ -86,8 +87,9 @@ export function branchIdsForCities(
   const ids = new Set<string>();
   for (const branch of branches) {
     if (!branch || typeof branch.id !== "string" || !branch.id) continue;
-    if (typeof branch.city !== "string") continue;
-    if (wanted.has(branch.city.trim())) ids.add(branch.id);
+    const rowCity = typeof branch.city === "string" ? branch.city : branch.cityId;
+    if (typeof rowCity !== "string") continue;
+    if (wanted.has(rowCity.trim())) ids.add(branch.id);
   }
   return Array.from(ids).sort();
 }

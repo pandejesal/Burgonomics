@@ -436,21 +436,36 @@ export async function sendMulticastFcm(
         result.failureCount += withheld + suppressedInChunk;
         if (destinations.length === 0) continue;
 
-        const response: any = await withTimeout(
-          messaging.sendEachForMulticast(
-            approved.kind === "customer"
-              ? {
-                  ...payload,
-                  data: accountData,
-                  tokens: destinations.map((device) => device.token),
-                }
-              : {
-                  ...payload,
-                  ...(payload.data !== undefined ? { data: payload.data } : {}),
-                  tokens: destinations.map((device) => device.token),
-                }
-          )
-        );
+        // Per-chunk isolation: one chunk's transport failure (e.g. a hung
+        // socket timing out) must not discard earlier chunks' successes,
+        // skip later chunks, or lose the dead tokens collected so far —
+        // the old outer catch reset successCount to 0 for the whole fan-out.
+        let response: any;
+        try {
+          response = await withTimeout(
+            messaging.sendEachForMulticast(
+              approved.kind === "customer"
+                ? {
+                    ...payload,
+                    data: accountData,
+                    tokens: destinations.map((device) => device.token),
+                  }
+                : {
+                    ...payload,
+                    ...(payload.data !== undefined ? { data: payload.data } : {}),
+                    tokens: destinations.map((device) => device.token),
+                  }
+            )
+          );
+        } catch (chunkErr: any) {
+          transportFailures += destinations.length;
+          result.failureCount += destinations.length;
+          console.warn(
+            "[FCM Multicast] Chunk send failed; remaining chunks continue:",
+            chunkErr?.message || chunkErr
+          );
+          continue;
+        }
         result.successCount += response.successCount;
         result.failureCount += response.failureCount;
         transportFailures += response.failureCount;
@@ -458,10 +473,13 @@ export async function sendMulticastFcm(
         response.responses.forEach((resp: any, idx: number) => {
           if (!resp.success && resp.error) {
             const errorCode = resp.error.code;
+            // ONLY token-bound errors prove the token is dead. `invalid-argument`
+            // is also returned for a malformed/oversized message and applies to
+            // every token in the batch — pruning on it would wipe the whole
+            // device ledger for one bad payload.
             if (
               errorCode === "messaging/registration-token-not-registered" ||
-              errorCode === "messaging/invalid-registration-token" ||
-              errorCode === "messaging/invalid-argument"
+              errorCode === "messaging/invalid-registration-token"
             ) {
               result.prunedTokens.push(destinations[idx].token);
             }
@@ -476,15 +494,37 @@ export async function sendMulticastFcm(
         candidateTokens.length > 0 &&
         (result.suppressedCount ?? 0) === candidateTokens.length;
 
-      // Automatically prune invalid tokens from Firestore
-      if (result.prunedTokens.length > 0 && approved.recipientUid) {
-        try {
-          await db.collection("users").doc(approved.recipientUid).update({
-            fcmTokens: FieldValue.arrayRemove(...result.prunedTokens),
-          });
-          console.log(`[FCM Prune] Removed ${result.prunedTokens.length} dead token(s)`);
-        } catch (pruneErr) {
-          console.warn("[FCM Prune] Failed to remove tokens from user:", pruneErr);
+      // Automatically prune invalid tokens from Firestore. Two stores:
+      // the owner's fcmTokens list (single-recipient sends) AND the
+      // device_tokens ledger (the token IS the doc id) — the ledger delete
+      // runs for EVERY send kind, including all_devices broadcasts which
+      // have no single recipientUid and previously pruned nothing.
+      if (result.prunedTokens.length > 0) {
+        if (approved.recipientUid && db && typeof db.collection === "function") {
+          try {
+            await db.collection("users").doc(approved.recipientUid).update({
+              fcmTokens: FieldValue.arrayRemove(...result.prunedTokens),
+            });
+            console.log(`[FCM Prune] Removed ${result.prunedTokens.length} dead token(s)`);
+          } catch (pruneErr) {
+            console.warn("[FCM Prune] Failed to remove tokens from user:", pruneErr);
+          }
+        }
+        if (db && typeof db.collection === "function") {
+          const deletions = await Promise.allSettled(
+            result.prunedTokens.map(async (token) => {
+              const ref: any = db.collection("device_tokens").doc(token);
+              if (ref && typeof ref.delete === "function") await ref.delete();
+            })
+          );
+          const pruneFailures = deletions.filter((d) => d.status === "rejected").length;
+          if (pruneFailures > 0) {
+            console.warn(
+              `[FCM Prune] ${pruneFailures}/${result.prunedTokens.length} dead device_tokens ledger deletes failed`
+            );
+          } else if (deletions.length > 0) {
+            console.log(`[FCM Prune] Deleted ${deletions.length} dead device_tokens ledger doc(s)`);
+          }
         }
       }
 
@@ -522,10 +562,14 @@ export async function sendMulticastFcm(
       throw error;
     }
     console.warn("[FCM Multicast] Error sending multicast message:", error?.message || error);
-    result.successCount = 0;
-    result.failureCount = candidateTokens.length;
-    result.providerAccepted = 0;
-    result.providerFailed = 0;
+    // Preserve any chunk successes already accrued — a late failure must
+    // not rewrite history to "nobody got it" (callers retry/alert on this).
+    result.failureCount = Math.max(
+      result.failureCount,
+      candidateTokens.length - result.successCount
+    );
+    result.providerAccepted = result.successCount;
+    result.providerFailed = transportFailures;
     if (inbox?.persisted) {
       await updateInboxDelivery({ ref: inbox.ref, uid: approved.recipientUid }, "failed");
     }

@@ -311,9 +311,10 @@ export async function createCashOrder(
       // 2. The branch comes from the STORE link, and a client branchId must
       // agree with it — a caller cannot point a store's order at another
       // outlet's packaging, COD switch or cash ceiling.
-      const resolvedStoreId =
-        input.storeId ??
-        (input.store && typeof input.store.id === "string" ? input.store.id : undefined);
+      // Canonical store identity comes ONLY from a resolved store doc (its
+      // snapshot id, or the branch outlet's storeId) — never from the
+      // client-supplied display `store` object, whose `id` is untrusted.
+      let resolvedStoreId: string | undefined;
       let branchId = input.branchId ?? null;
       let storeData: Record<string, any> | null = null;
       if (input.storeId) {
@@ -323,6 +324,8 @@ export async function createCashOrder(
           const storeSnap = await tx.get(db.collection(collection).doc(input.storeId));
           if (storeSnap.exists) {
             storeData = (storeSnap.data() || {}) as Record<string, any>;
+            resolvedStoreId =
+              typeof storeSnap.id === "string" && storeSnap.id ? storeSnap.id : input.storeId;
             break;
           }
         }
@@ -349,6 +352,7 @@ export async function createCashOrder(
         // read its gate here, inside the create transaction.
         const outlet = await assertOutletOpenForOnlineOrders({ branchId: input.branchId }, tx);
         storeData = outlet.data;
+        resolvedStoreId = outlet.storeId;
       }
       if (!branchId) throw new CashOrderError(400, "BRANCH_REQUIRED", "branchId or storeId is required.");
 
@@ -642,11 +646,13 @@ export async function createCashOrder(
       // An API caller may omit the display snapshot (the app's own cash path
       // sends one). Derive it from the same store doc that supplied the pricing
       // branch, so the confirmation screen has a real outlet to render.
-      const storeSnapshot: Record<string, unknown> | undefined = input.store
-        ? input.store
-        : storeData && storeId
+      // Display fields may come from the client snapshot, but the identity
+      // fields are forced to the resolved store doc / linked branch above, so
+      // a forged display `id`/`partnerBranchId` can never be read back as the
+      // canonical outlet.
+      const storeSnapshot: Record<string, unknown> | undefined =
+        storeData && storeId
           ? {
-              id: storeId,
               ...(typeof storeData.name === "string" ? { name: storeData.name } : {}),
               ...(typeof storeData.address === "string" ? { address: storeData.address } : {}),
               ...(typeof storeData.area === "string" ? { area: storeData.area } : {}),
@@ -654,6 +660,10 @@ export async function createCashOrder(
               ...(typeof storeData.phone === "string" ? { phone: storeData.phone } : {}),
               ...(typeof storeData.lat === "number" ? { lat: storeData.lat } : {}),
               ...(typeof storeData.lng === "number" ? { lng: storeData.lng } : {}),
+              ...(input.store ?? {}),
+              // Identity forced AFTER the client display spread so a forged id
+              // can never win, without duplicating the object keys.
+              id: storeId,
               partnerBranchId: branchId,
             }
           : undefined;

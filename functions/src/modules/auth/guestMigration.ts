@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { auth, db } from "../../core/firebase";
 import { FieldPath, FieldValue } from "firebase-admin/firestore";
@@ -60,6 +61,18 @@ export function mintGuestOwnershipProof(guestSessionId: string): string {
     throw new Error("Guest-proof issuer misconfigured — refusing to mint.");
   }
   return computeHmacSha256(`${GUEST_PROOF_LABEL}${guestSessionId}`, secret);
+}
+
+/**
+ * Server-side issuance: mints BOTH the unguessable guest session id and its
+ * signed ownership proof. Callers never choose the session id whose proof
+ * the server then signs, and never mint a proof themselves — the secret
+ * stays server-side and the client only ever holds the issued pair.
+ */
+export function issueGuestOwnershipProof(): { guestSessionId: string; guestProof: string } {
+  const guestSessionId = randomUUID();
+  assertUnguessableSessionId(guestSessionId);
+  return { guestSessionId, guestProof: mintGuestOwnershipProof(guestSessionId) };
 }
 
 /**
@@ -241,6 +254,16 @@ export async function migrateGuestAccount(
   if (caller?.uid && caller.uid !== permanentUid) {
     throw new Error("Migration refused: target account does not match the authenticated caller.");
   }
+  // A caller object was supplied but carries no verified uid: it proves
+  // nothing, so the client-asserted permanentUid must not be trusted.
+  if (caller != null && !caller.uid) {
+    const e = new Error(
+      "Migration refused: target account does not match the authenticated caller."
+    ) as Error & { code?: string; statusCode?: number };
+    e.code = "MIGRATION_CALLER_UNVERIFIED";
+    e.statusCode = 403;
+    throw e;
+  }
 
   // H1 FAIL-CLOSED (orchestrator decision 2026-10-20T03:00Z): a guest-session
   // relink is reachable ONLY with a VALID signed guest-ownership proof,
@@ -286,6 +309,18 @@ export async function migrateGuestAccount(
   if (anonymousUid && anonymousUid !== permanentUid) {
     const e = new Error(
       "Migration refused: cross-UID relink requires verifiable source ownership - no supported source-proof mechanism exists (BLOCKED)."
+    ) as Error & { code?: string; statusCode?: number };
+    e.code = "MIGRATION_SOURCE_UNOWNED";
+    e.statusCode = 403;
+    throw e;
+  }
+  // Same-UID anonymousUid is still CLIENT-ASSERTED until the verified token
+  // proves possession: the caller's own uid must BE the anonymous source.
+  // Without that bind, asserting anonymousUid == permanentUid would relink
+  // the anon cart/docs of an account the caller never proved they own.
+  if (anonymousUid && caller?.uid !== anonymousUid) {
+    const e = new Error(
+      "Migration refused: anonymous source uid does not match the authenticated caller."
     ) as Error & { code?: string; statusCode?: number };
     e.code = "MIGRATION_SOURCE_UNOWNED";
     e.statusCode = 403;

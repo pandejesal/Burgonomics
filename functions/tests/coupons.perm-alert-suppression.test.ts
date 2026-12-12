@@ -275,7 +275,11 @@ describe("HIGH+MEDIUM: release-failure alert suppression via real captureErrorSn
     expect(fetchCalls).toBe(1);
 
     // (b) Advance clock past 10m TTL -> dispatches ONE new alert on next tick, then suppresses again within new window.
+    // The shared alert dedupe reads wall-clock Date.now(); move it with the
+    // worker's injected clock so the TTL boundary is actually crossed.
+    const clock = vi.spyOn(Date, "now").mockReturnValue(NOW + 10 * 60 * 1000 + 1);
     const tick3 = await drainCouponObligations(10, { nowMs: NOW + 10 * 60 * 1000 + 1 });
+    clock.mockRestore();
     expect(tick3.left).toBe(1);
     expect(h.docs.get("coupon_obligations/ord_real_rel_perm_1").status).toBe("pending");
     expect(fetchCalls).toBe(2);

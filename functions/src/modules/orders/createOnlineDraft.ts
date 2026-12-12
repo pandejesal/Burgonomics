@@ -286,15 +286,20 @@ export async function createOnlineDraft(actorUid: string, raw: unknown): Promise
       }
 
       let storeData: Record<string, any> | null = null;
+      // Canonical store identity comes from the resolved store doc's snapshot
+      // id, never from a client-claimed identifier alone.
+      let resolvedStoreId = input.storeId;
       for (const collection of ["stores", "admin_stores"] as const) {
         const snapshot = await tx.get(db.collection(collection).doc(input.storeId));
         if (snapshot.exists) {
           storeData = snapshot.data() || {};
+          resolvedStoreId =
+            typeof snapshot.id === "string" && snapshot.id ? snapshot.id : input.storeId;
           break;
         }
       }
       if (!storeData) throw new OnlineDraftError(409, "STORE_NOT_LINKED", "This outlet isn't taking orders yet.");
-      const { branchId: linkedBranch } = await resolveStoreOutletIds(input.storeId, storeData, tx);
+      const { branchId: linkedBranch } = await resolveStoreOutletIds(resolvedStoreId, storeData, tx);
       if (!linkedBranch) {
         throw new OnlineDraftError(409, "STORE_NOT_LINKED", "This outlet isn't linked to a branch.");
       }
@@ -302,8 +307,8 @@ export async function createOnlineDraft(actorUid: string, raw: unknown): Promise
         throw new OnlineDraftError(409, "STORE_NOT_LINKED", "This outlet isn't linked to that branch.");
       }
       assertStorefrontOpenAndMatching(
-        { ...storeData, id: input.storeId },
-        input.storeId,
+        { ...storeData, id: resolvedStoreId },
+        resolvedStoreId,
         input.branchId ?? null,
         linkedBranch
       );
@@ -398,7 +403,7 @@ export async function createOnlineDraft(actorUid: string, raw: unknown): Promise
         return {
           lineId: `line_online_${input.orderId}_${index + 1}`,
           id: String(line.productId || line.id), productId: String(line.productId || line.id),
-          storeId: input.storeId,
+          storeId: resolvedStoreId,
           name: line.name,
           unitPrice: product ? applyCatalogBasePrice(line, Number(product.price), product.customizations) : Number(line.price) || 0,
           price: Number(line.price) || 0,
@@ -423,10 +428,10 @@ export async function createOnlineDraft(actorUid: string, raw: unknown): Promise
       const timestamp = FieldValue.serverTimestamp();
       const order: Record<string, any> = {
         id: input.orderId, orderId: input.orderId, customerId: actorUid, userId: actorUid,
-        branchId, storeId: input.storeId, shortCode: shortCodePlan.code,
+        branchId, storeId: resolvedStoreId, shortCode: shortCodePlan.code,
         orderType: input.orderType, fulfillment: input.orderType, fulfillmentType: input.orderType,
         store: {
-          id: input.storeId,
+          id: resolvedStoreId,
           ...(typeof storeData.name === "string" ? { name: storeData.name } : {}),
           ...(typeof storeData.address === "string" ? { address: storeData.address } : {}),
           ...(typeof storeData.area === "string" ? { area: storeData.area } : {}),

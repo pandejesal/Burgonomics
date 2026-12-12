@@ -25,6 +25,7 @@ export {
   normalizePhoneIN,
   areAddressesDuplicate,
   mintGuestOwnershipProof,
+  issueGuestOwnershipProof,
   verifyGuestOwnershipProof,
   assertUnguessableSessionId,
   isGuestOwnedDoc,

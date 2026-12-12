@@ -233,6 +233,9 @@ beforeEach(() => {
   config.borzo.webhookSecret = TEST_BORZO_WEBHOOK_SECRET;
   config.shadowfax = { ...savedConfig.shadowfax };
   config.shadowfax.webhookSecret = TEST_SHADOWFAX_WEBHOOK_SECRET;
+  // These cases pin the agreed static-header callback contract. HMAC is
+  // covered by the signature-hardening suites.
+  config.shadowfax.contractVerified = true;
 
   for (const k of Object.keys(savedDocs)) delete savedDocs[k];
   fcmSpy.mockClear();

@@ -216,7 +216,7 @@ describe("POS cancel fan-out â€” every cancellation source", () => {
       clientorderID: "ord_cust",
       status: "-1",
     });
-    expect(orderOf("ord_cust").petpoojaCancelStatus).toBe("cancelled");
+    expect(orderOf("ord_cust").petpoojaCancelStatus).toBe("manual_required");
   });
 
   it("staff cancel from the KDS cancels the order at the POS exactly once", async () => {
@@ -232,7 +232,7 @@ describe("POS cancel fan-out â€” every cancellation source", () => {
 
     expect(cancelCalls()).toHaveLength(1);
     expect(cancelCalls()[0].body.cancelReason).toMatch(/cancellation/);
-    expect(orderOf("ord_staff").petpoojaCancelStatus).toBe("cancelled");
+    expect(orderOf("ord_staff").petpoojaCancelStatus).toBe("manual_required");
   });
 
   it("a payment_not_completed cancellation reaches the POS through the same funnel", async () => {
@@ -247,7 +247,7 @@ describe("POS cancel fan-out â€” every cancellation source", () => {
     });
 
     expect(cancelCalls()).toHaveLength(1);
-    expect(orderOf("ord_unpaid").petpoojaCancelStatus).toBe("cancelled");
+    expect(orderOf("ord_unpaid").petpoojaCancelStatus).toBe("manual_required");
   });
 
   it("an order the POS never received is cancelled without any vendor call", async () => {

@@ -1,0 +1,163 @@
+# Staging deploy lane — MANUAL ONLY (workflow_dispatch) + GitHub `staging`
+# environment approval. HARD RULE: this lane can never target burgonomics-prod.
+#   - The typed confirmation must equal burgonomics-7faa8, and assert-project.mjs
+#     additionally refuses burgonomics-prod unconditionally for a staging lane.
+#   - The deploy command hardcodes --project burgonomics-7faa8 and
+#     --config firebase.staging.json (no VPC connector, no -P production).
+# Live-key gating is deliberately NOT applied here: staging uses test keys /
+# explicit opt-in mocks server-side (PRODUCTION_RUNBOOK.md §1e.3). The target
+# guard above is the staging lane's fail-loud gate. The functions/.env gate
+# below still applies: OTP_HMAC_SECRET is mandatory, BRANCH_SECRETS_STRICT=true
+# is written, and Petpooja ships either its full key set or PETPOOJA_ENABLED=false.
+name: Deploy staging (functions)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_project:
+        description: "Type burgonomics-7faa8 to confirm the STAGING target (production is refused)"
+        required: true
+        type: string
+      deploy_scope:
+        description: "What to deploy"
+        required: true
+        type: choice
+        default: functions
+        options:
+          - functions
+          - firestore
+          - both
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-staging
+  cancel-in-progress: false
+
+jobs:
+  deploy-staging:
+    name: Deploy to burgonomics-7faa8 staging (never production)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: staging
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # Fail loud on any mismatch; burgonomics-prod is refused outright here.
+      - name: Assert typed target is burgonomics-7faa8 (staging, never burgonomics-prod)
+        run: node scripts/release/assert-project.mjs burgonomics-7faa8 "${{ inputs.confirm_project }}"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: functions/package-lock.json
+
+      - name: Firebase service-account gate
+        run: |
+          set -euo pipefail
+          if [ -z "${FIREBASE_SERVICE_ACCOUNT:-}" ]; then
+            echo "::error::FIREBASE_SERVICE_ACCOUNT secret is absent in the staging environment — refusing to deploy"
+            exit 1
+          fi
+          printf '%s' "$FIREBASE_SERVICE_ACCOUNT" > "$RUNNER_TEMP/firebase-sa.json"
+          test -s "$RUNNER_TEMP/firebase-sa.json"
+          echo "GOOGLE_APPLICATION_CREDENTIALS=$RUNNER_TEMP/firebase-sa.json" >> "$GITHUB_ENV"
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+
+      # Fail before deploy when a boot-required secret is absent, then write
+      # the complete functions/.env: boot refuses an ambiguous BURGONOMICS_ENV
+      # and a missing OTP_HMAC_SECRET, and Petpooja keys are mandatory only
+      # when the bridge is enabled (otherwise PETPOOJA_ENABLED=false).
+      - name: Functions env gate + write functions/.env
+        run: |
+          set -euo pipefail
+          if [ -z "${OTP_HMAC_SECRET:-}" ]; then
+            echo "::error::OTP_HMAC_SECRET secret is absent in the staging environment — refusing to deploy (functions boot requires it)"
+            exit 1
+          fi
+          petpooja_keys_present=0
+          for v in PETPOOJA_APP_KEY PETPOOJA_APP_SECRET PETPOOJA_ACCESS_TOKEN PETPOOJA_WEBHOOK_SECRET; do
+            if [ -n "${!v:-}" ]; then petpooja_keys_present=$((petpooja_keys_present + 1)); fi
+          done
+          petpooja_enabled=false
+          case "${PETPOOJA_ENABLED:-}" in
+            false) petpooja_enabled=false ;;
+            true|"")
+              if [ "$petpooja_keys_present" -eq 4 ]; then
+                petpooja_enabled=true
+              elif [ "$petpooja_keys_present" -eq 0 ]; then
+                petpooja_enabled=false
+              else
+                echo "::error::partial Petpooja config (${petpooja_keys_present}/4 keys set) — set PETPOOJA_APP_KEY, PETPOOJA_APP_SECRET, PETPOOJA_ACCESS_TOKEN and PETPOOJA_WEBHOOK_SECRET, or set none with PETPOOJA_ENABLED=false; refusing to deploy"
+                exit 1
+              fi ;;
+            *) echo "::error::PETPOOJA_ENABLED must be 'true' or 'false' (got '${PETPOOJA_ENABLED}')"; exit 1 ;;
+          esac
+          {
+            printf 'BURGONOMICS_ENV=staging\n'
+            printf 'FIREBASE_PROJECT_ID=burgonomics-7faa8\n'
+            printf 'FIREBASE_REGION=asia-south1\n'
+            printf 'OTP_HMAC_SECRET=%s\n' "$OTP_HMAC_SECRET"
+            printf 'BRANCH_SECRETS_STRICT=true\n'
+            printf 'RAZORPAY_KEY_ID=%s\n' "${RAZORPAY_KEY_ID:-}"
+            printf 'RAZORPAY_KEY_SECRET=%s\n' "${RAZORPAY_KEY_SECRET:-}"
+            printf 'RAZORPAY_WEBHOOK_SECRET=%s\n' "${RAZORPAY_WEBHOOK_SECRET:-}"
+            printf 'PETPOOJA_ENABLED=%s\n' "$petpooja_enabled"
+            if [ "$petpooja_enabled" = "true" ]; then
+              printf 'PETPOOJA_APP_KEY=%s\n' "$PETPOOJA_APP_KEY"
+              printf 'PETPOOJA_APP_SECRET=%s\n' "$PETPOOJA_APP_SECRET"
+              printf 'PETPOOJA_ACCESS_TOKEN=%s\n' "$PETPOOJA_ACCESS_TOKEN"
+              printf 'PETPOOJA_WEBHOOK_SECRET=%s\n' "$PETPOOJA_WEBHOOK_SECRET"
+              if [ -n "${PETPOOJA_MENU_URL:-}" ]; then printf 'PETPOOJA_MENU_URL=%s\n' "$PETPOOJA_MENU_URL"; fi
+              if [ -n "${PETPOOJA_ORDER_URL:-}" ]; then printf 'PETPOOJA_ORDER_URL=%s\n' "$PETPOOJA_ORDER_URL"; fi
+              if [ -n "${PETPOOJA_STOCK_URL:-}" ]; then printf 'PETPOOJA_STOCK_URL=%s\n' "$PETPOOJA_STOCK_URL"; fi
+              if [ -n "${PETPOOJA_CANCEL_URL:-}" ]; then printf 'PETPOOJA_CANCEL_URL=%s\n' "$PETPOOJA_CANCEL_URL"; fi
+              if [ -n "${PETPOOJA_CALLBACK_URL:-}" ]; then printf 'PETPOOJA_CALLBACK_URL=%s\n' "$PETPOOJA_CALLBACK_URL"; fi
+            fi
+          } > functions/.env
+          echo "functions/.env written (variable names only; values not printed)"
+        env:
+          OTP_HMAC_SECRET: ${{ secrets.OTP_HMAC_SECRET }}
+          PETPOOJA_ENABLED: ${{ vars.PETPOOJA_ENABLED }}
+          PETPOOJA_APP_KEY: ${{ secrets.PETPOOJA_APP_KEY }}
+          PETPOOJA_APP_SECRET: ${{ secrets.PETPOOJA_APP_SECRET }}
+          PETPOOJA_ACCESS_TOKEN: ${{ secrets.PETPOOJA_ACCESS_TOKEN }}
+          PETPOOJA_WEBHOOK_SECRET: ${{ secrets.PETPOOJA_WEBHOOK_SECRET }}
+          PETPOOJA_MENU_URL: ${{ secrets.PETPOOJA_MENU_URL }}
+          PETPOOJA_ORDER_URL: ${{ secrets.PETPOOJA_ORDER_URL }}
+          PETPOOJA_STOCK_URL: ${{ secrets.PETPOOJA_STOCK_URL }}
+          PETPOOJA_CANCEL_URL: ${{ secrets.PETPOOJA_CANCEL_URL }}
+          PETPOOJA_CALLBACK_URL: ${{ secrets.PETPOOJA_CALLBACK_URL }}
+          RAZORPAY_KEY_ID: ${{ secrets.RAZORPAY_KEY_ID }}
+          RAZORPAY_KEY_SECRET: ${{ secrets.RAZORPAY_KEY_SECRET }}
+          RAZORPAY_WEBHOOK_SECRET: ${{ secrets.RAZORPAY_WEBHOOK_SECRET }}
+
+      - name: Install Firebase CLI (pinned, same as functions-ci.yml)
+        run: npm install --global firebase-tools@15.34.2
+
+      - name: Install functions dependencies
+        run: npm ci
+        working-directory: functions
+
+      - name: Deploy (hardcoded staging project + staging config; never production)
+        run: |
+          set -euo pipefail
+          case "${{ inputs.deploy_scope }}" in
+            functions)  firebase deploy --config firebase.staging.json --project burgonomics-7faa8 --only functions ;;
+            firestore)  firebase deploy --config firebase.staging.json --project burgonomics-7faa8 --only firestore ;;
+            both)       firebase deploy --config firebase.staging.json --project burgonomics-7faa8 --only functions,firestore ;;
+            *) echo "::error::unknown deploy_scope '${{ inputs.deploy_scope }}'"; exit 1 ;;
+          esac
+
+      - name: Post-deploy health check (staging)
+        run: |
+          set -euo pipefail
+          curl -fsS --retry 6 --retry-delay 10 --retry-all-errors \
+            https://asia-south1-burgonomics-7faa8.cloudfunctions.net/api/health
+          echo
+          echo "staging health check OK"

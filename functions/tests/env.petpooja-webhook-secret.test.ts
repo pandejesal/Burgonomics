@@ -90,6 +90,13 @@ describe("petpooja inbound secret: enabled production boot needs PETPOOJA_WEBHOO
       {
         BURGONOMICS_ENV: "production",
         PETPOOJA_WEBHOOK_SECRET: "unit_pp_inbound_token",
+        // Declared production also refuses the vendor's dev hosts, so the
+        // test must name real endpoints the way the runbook does.
+        PETPOOJA_MENU_URL: "https://pos.example.test/V1/menu",
+        PETPOOJA_ORDER_URL: "https://pos.example.test/V1/order",
+        PETPOOJA_STOCK_URL: "https://pos.example.test/V1/stock",
+        PETPOOJA_CANCEL_URL: "https://pos.example.test/V1/cancel",
+        PETPOOJA_CALLBACK_URL: "https://api.example.test/petpooja/webhook",
       },
       (env) => {
         expect(() => env.assertProductionKeys()).not.toThrow();

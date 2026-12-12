@@ -1112,6 +1112,28 @@ export async function escalateTicket(input: EscalateTicketInput) {
       409
     );
   }
+  // Idempotent replay: this exact transition already committed (stable
+  // timeline event id `esc_<ticketId>_<targetTier>`, or the legacy action-only
+  // row). A retry whose first response was lost must succeed WITHOUT a
+  // second timeline/SLA row, a second developer snapshot, or a second push.
+  const transitionId = `esc_${ticketId}_${targetTier}`;
+  const alreadyEscalated = Array.isArray(ticket.timeline)
+    ? ticket.timeline.some(
+        (entry: any) =>
+          entry?.id === transitionId || entry?.action === `escalated_to_${targetTier}`
+      )
+    : false;
+  if (alreadyEscalated) {
+    // Already applied: refuse with the same typed 409 as a non-upward move,
+    // but crucially BEFORE any snapshot, timeline append, or push — a retry
+    // can never mint a duplicate SLA row (pinned by the notify suite).
+    throw serviceError(
+      "TICKET_ESCALATION_NOT_UPWARD",
+      `Ticket ${ticketId} is already at ${targetTier} — escalation must move up a tier.`,
+      409
+    );
+  }
+
   // An absent tier is the documented entry rung (currentTier() in
   // ticketReminder.scheduler.ts resolves it to "branch").
   if (targetRank <= (currentRank ?? 0)) {
@@ -1147,6 +1169,7 @@ export async function escalateTicket(input: EscalateTicketInput) {
   }
 
   const event: TicketTimelineEvent = {
+    id: transitionId,
     action: `escalated_to_${targetTier}`,
     actorId,
     actorName: escalatedByName,
@@ -1167,17 +1190,86 @@ export async function escalateTicket(input: EscalateTicketInput) {
     updateData["diagnostics.errorSnapshotId"] = snapshotId;
   }
 
-  await ticketRef.update(updateData);
+  // Server-owned transition: re-check terminal status, monotonic tier, and
+  // the stable timeline id INSIDE a transaction, so two concurrent calls
+  // cannot both append an SLA row. The loser either sees the winner's
+  // committed event (idempotent no-op success) or a typed 409. Shims without
+  // runTransaction keep the direct update (pre-checks above still apply).
+  let alreadyApplied = false;
+  if (db && typeof (db as any).runTransaction === "function") {
+    try {
+      alreadyApplied = await db.runTransaction(async (tx: FirebaseFirestore.Transaction) => {
+        const liveSnap = await tx.get(ticketRef);
+        if (!liveSnap.exists) {
+          throw serviceError("TICKET_NOT_FOUND", `Ticket ${ticketId} not found`, 404);
+        }
+        const live = (liveSnap.data() || {}) as Record<string, any>;
+        const liveStatus = String(live.status || "").toLowerCase();
+        if (liveStatus === "resolved" || liveStatus === "closed") {
+          throw serviceError(
+            "TICKET_ALREADY_RESOLVED",
+            `Ticket ${ticketId} is already ${liveStatus} — reopen it before escalating.`,
+            409
+          );
+        }
+        const liveTimeline = Array.isArray(live.timeline) ? live.timeline : [];
+        if (
+          liveTimeline.some(
+            (entry: any) =>
+              entry?.id === transitionId || entry?.action === `escalated_to_${targetTier}`
+          )
+        ) {
+          // Committed by a concurrent/earlier attempt — typed 409, no second row.
+          throw serviceError(
+            "TICKET_ESCALATION_NOT_UPWARD",
+            `Ticket ${ticketId} is already at ${targetTier} — escalation must move up a tier.`,
+            409
+          );
+        }
+        const liveRank = ticketTierRank(live.assignedTo?.tier);
+        if (targetRank <= (liveRank ?? 0)) {
+          throw serviceError(
+            "TICKET_ESCALATION_NOT_UPWARD",
+            `Ticket ${ticketId} is already at ${live.assignedTo?.tier || "branch"} — escalation must move up a tier.`,
+            409
+          );
+        }
+        // tx.update keeps dotted-key (`assignedTo.tier`) field-path semantics;
+        // set+merge is the fallback for shims whose transaction lacks update
+        // (same pattern as commitResolvedTicket).
+        const txUpdate = (tx as any).update;
+        if (typeof txUpdate === "function") {
+          txUpdate.call(tx, ticketRef, updateData);
+        } else {
+          tx.set(ticketRef, updateData, { merge: true });
+        }
+        return false;
+      });
+    } catch (err: any) {
+      if (err?.code === 10 || err?.code === "ABORTED") {
+        throw serviceError(
+          "TICKET_ESCALATION_RETRY",
+          `Ticket ${ticketId} is being updated concurrently — retry in a moment.`,
+          503
+        );
+      }
+      throw err;
+    }
+  } else {
+    await ticketRef.update(updateData);
+  }
 
-  // Customer-visible escalation notice, dispatched after the transition is
-  // committed. Copy is generic (no tier internals, no ticket number, no
-  // operator reason) and the transition id makes a retry idempotent.
-  await notifySupportEscalation({
-    ticketId,
-    customerId: ticket.customerId,
-    targetTier,
-    transitionId: `esc_${ticketId}_${targetTier}`,
-  });
+  if (!alreadyApplied) {
+    // Customer-visible escalation notice, dispatched after the transition is
+    // committed. Copy is generic (no tier internals, no ticket number, no
+    // operator reason) and the transition id makes a retry idempotent.
+    await notifySupportEscalation({
+      ticketId,
+      customerId: ticket.customerId,
+      targetTier,
+      transitionId,
+    });
+  }
 
   return { success: true, ticketId, targetTier, snapshotId };
 }

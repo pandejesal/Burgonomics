@@ -77,7 +77,12 @@ describe("firestore.indexes.json - payment_discrepancies reconciliation query", 
       for (const field of idx.fields) {
         expect(typeof field.fieldPath).toBe("string");
         expect(field.fieldPath.length).toBeGreaterThan(0);
-        expect(["ASCENDING", "DESCENDING", "ARRAY_CONTAINS"]).toContain(field.order);
+        // Firestore uses `arrayConfig: "CONTAINS"` for an array field, and
+        // `order` for scalar fields.
+        const wellFormed =
+          ["ASCENDING", "DESCENDING"].includes(field.order) ||
+          field.arrayConfig === "CONTAINS";
+        expect(wellFormed).toBe(true);
       }
     }
   });

@@ -91,6 +91,9 @@ const ORDER_ID = "ord_sfx_missing_ts";
 beforeEach(() => {
   for (const key of Object.keys(savedDocs)) delete savedDocs[key];
   config.shadowfax.webhookSecret = SFX_SECRET;
+  // This suite calls the handler with the agreed static header value; the
+  // compat arm is selected by the human contract flag.
+  config.shadowfax.contractVerified = true;
   savedDocs[`orders/${ORDER_ID}`] = {
     id: ORDER_ID,
     branchId: "branch_1",

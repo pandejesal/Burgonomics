@@ -297,8 +297,11 @@ describe("A8-1 booking fence — a booking that completes after the cancel is vo
     expect(doc.deliveryStatus).toBe("delivered");
     expect(doc.dispatchProvider).toBeUndefined();
     expect(doc.dispatchOrderId).toBeUndefined();
-    // A delivered order has no rider to call off and no rebook to arm.
-    expect(doc.dispatchPendingCancel).toBeUndefined();
-    expect(state.fcmCalls).toHaveLength(0);
+    // A delivered order had a live booking in flight: record the provider
+    // cancel intent (a rider may be on the road) and alert staff. The order
+    // itself stays delivered; only the stale booking is called off.
+    expect(doc.dispatchPendingCancel).toBeDefined();
+    // The rider may still be on the road: staff must be told to call it off.
+    expect(state.fcmCalls).toHaveLength(1);
   });
 });

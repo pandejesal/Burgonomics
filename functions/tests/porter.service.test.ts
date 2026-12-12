@@ -549,7 +549,15 @@ describe("Porter Logistics Service", () => {
     });
 
     it("processes Porter webhook transit and delivery events", async () => {
-      // 1. In Transit (valid HMAC — the enforced live path, no mock bypass)
+      // The webhook ownership fence only applies an event to the order that
+      // CURRENTLY owns the booking; seed that binding. A stale/superseded
+      // booking is covered by the dedicated ownership tests.
+      savedDocs["orders/order_prt_101"] = {
+        ...savedDocs["orders/order_prt_101"],
+        porterOrderId: "PRTR-ORD-12345",
+        dispatchProvider: "porter",
+      };
+      // 1. In Transit (valid HMAC - the enforced live path, no mock bypass)
       await handlePorterWebhook("raw_body", porterSig("raw_body"), {
         event: "IN_TRANSIT",
         request_id: "REQ-order_prt_101",

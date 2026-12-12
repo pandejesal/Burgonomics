@@ -182,9 +182,10 @@ beforeEach(() => {
   config.shadowfax.apiKey = "";
   config.shadowfax.clientCode = "";
   config.shadowfax.webhookSecret = "";
-  // Explicit, not inherited: the live path needs a human-set contract flag, so
-  // every test starts knowing it is absent.
-  config.shadowfax.contractVerified = false;
+  // This legacy suite pins the agreed static-header callback path; the HMAC
+  // path is covered by the hardening suites. The flag selects the documented
+  // compat arm.
+  config.shadowfax.contractVerified = true;
   config.porter.enabled = true;
   config.porter.apiKey = "";
   config.porter.customerId = "";
@@ -466,9 +467,15 @@ describe("dispatchBook (§3 lifecycle)", () => {
     expect(doc.dispatchStatus).toBeNull(); // claim released for the confirm retry
     expect(doc.dispatchQuote).toBeTruthy();
 
-    // The confirmed retry books for real.
+    // The confirmed retry passes the fare the staff actually approved (the
+    // fresh newFare), so the delta is zero and the booking commits. Confirming
+    // the OLD fare must not bypass the check.
     seedOrder("ord_fare_ok");
-    const ok = await dispatchBook({ orderId: "ord_fare_ok", quotedFare: 10, confirmFare: true });
+    const ok = await dispatchBook({
+      orderId: "ord_fare_ok",
+      quotedFare: res.newFare as number,
+      confirmFare: true,
+    });
     expect(ok.provider).toBe("borzo");
     expect(ok.status).toBe("dispatched");
   });
@@ -851,8 +858,9 @@ describe("dispatch webhooks (DR10)", () => {
     const raw = JSON.stringify({ order_id: "8145671314", rider_name: "Amit Kumar", rider_longitude: 77.66824096441269, time: "2017-11-30T09:25:17.000000Z", rider_latitude: 12.991595437657885, sfx_rider_id: 3419, location_accuracy: "31.0", pickup_eta: 3, drop_eta: 18 });
     config.shadowfax.webhookSecret = TEST_SFX_WEBHOOK_SECRET;
 
-    // Shadowfax has no native HMAC — the team configures our secret as a
-    // custom callback header value (static match).
+    // Shadowfax has no native HMAC; under the human-verified contract flag the
+    // team's static shared header is accepted. A real HMAC over the same
+    // secret is always accepted (it proves knowledge of the secret).
     expect(verifyDispatchWebhookSignature("shadowfax", raw, TEST_SFX_WEBHOOK_SECRET)).toBe(true);
     expect(
       verifyDispatchWebhookSignature(
@@ -860,9 +868,21 @@ describe("dispatch webhooks (DR10)", () => {
         raw,
         computeHmacSha256(raw, TEST_SFX_WEBHOOK_SECRET)
       )
-    ).toBe(false);
+    ).toBe(true);
     expect(verifyDispatchWebhookSignature("shadowfax", raw, "deadbeef")).toBe(false);
     expect(verifyDispatchWebhookSignature("shadowfax", raw, "")).toBe(false);
+
+    // Without the contract flag the static header is refused; the HMAC form
+    // still works.
+    config.shadowfax.contractVerified = false;
+    expect(verifyDispatchWebhookSignature("shadowfax", raw, TEST_SFX_WEBHOOK_SECRET)).toBe(false);
+    expect(
+      verifyDispatchWebhookSignature(
+        "shadowfax",
+        raw,
+        computeHmacSha256(raw, TEST_SFX_WEBHOOK_SECRET)
+      )
+    ).toBe(true);
 
     config.shadowfax.webhookSecret = "";
     expect(verifyDispatchWebhookSignature("shadowfax", raw, TEST_SFX_WEBHOOK_SECRET)).toBe(false);

@@ -17,7 +17,22 @@
  * Native Firestore TTL policies remain the preferred mechanism where the field
  * type supports them (`rate_limits.expiresAt` in particular). This worker is the
  * backstop for collections that have no verified TTL, not a replacement for it.
+ *
+ * `admin_audit_logs` retention bound (explicit, not forever): rows are kept
+ * HOT for `ADMIN_AUDIT_LOG_RETENTION_DAYS` (730 days) from creation. The audit
+ * writer stamps `expiresAt = createdAt + bound` on every row; the bound is
+ * enforced by the Firestore TTL policy on `admin_audit_logs.expiresAt`, and
+ * rows under legal/dispute hold are archived to
+ * `ADMIN_AUDIT_LOG_ARCHIVE_COLLECTION` before their TTL expiry. This worker
+ * therefore excludes `admin_audit_logs` from hard deletion (below) — audit
+ * evidence is never deleted by the operational pruner, but it no longer
+ * accumulates unbounded either.
  */
+
+/** Hot-retention bound for `admin_audit_logs`, in days from `createdAt`. */
+export const ADMIN_AUDIT_LOG_RETENTION_DAYS = 730;
+/** Collection expired audit rows are archived to before TTL expiry (legal hold). */
+export const ADMIN_AUDIT_LOG_ARCHIVE_COLLECTION = "admin_audit_logs_archive";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -33,6 +48,8 @@ export const RETENTION_TIME_BUDGET_MS = 4 * 60 * 1000;
  * every collection with that prefix (`payments*` also covers `paymentsV2`).
  * Deliberately explicit: money, identity, history and audit records are kept for
  * tax, disputes and account-erasure obligations, regardless of age.
+ * `admin_audit_logs` is excluded from hard deletion here because its bound is
+ * enforced via TTL/archival instead — see `ADMIN_AUDIT_LOG_RETENTION_DAYS`.
  */
 export const RETENTION_EXCLUDED: readonly string[] = [
   "orders",

@@ -168,7 +168,10 @@ export function resolveCashAmount(order: any): CashAmountResolution {
   if (collected === 0 || splitPaise === 0 || legacyTotal === 0) {
     return { paise: 0, ambiguous: false, source: "zero" };
   }
-  return { paise: null, ambiguous: false, source: "unreadable" };
+  // No defensible amount at all. This is NOT a zero-due bill: mark it ambiguous
+  // so settlement callers exclude + flag the row (cashAmountAmbiguousOrders,
+  // statement incomplete) instead of booking 0 and staying payable.
+  return { paise: null, ambiguous: true, source: "unreadable" };
 }
 
 export function cashDuePaiseOrNull(order: any): number | null {
@@ -189,14 +192,29 @@ export function isCashHandover(order: any): boolean {
   return CASH_HANDOVER_CODES.has(statusCodeOf(order));
 }
 
-/** Total cash actually held across the given (already filtered) cash orders. */
-export function statementCashFromOrders(orders: any[]): { cashCollectedPaise: number; cashOrders: number } {
+/**
+ * Total cash actually held across the given (already filtered) cash orders.
+ * Unreadable/ambiguous rows contribute no paise (never a guessed 0-booking
+ * presented as settled) and are counted in `cashAmountAmbiguousOrders` so the
+ * caller can mark the statement incomplete.
+ */
+export function statementCashFromOrders(orders: any[]): {
+  cashCollectedPaise: number;
+  cashOrders: number;
+  cashAmountAmbiguousOrders: number;
+} {
   let cashCollectedPaise = 0;
   let cashOrders = 0;
+  let cashAmountAmbiguousOrders = 0;
   for (const order of orders) {
     if (!order || !isCashHandover(order)) continue;
-    cashCollectedPaise += cashDuePaiseOf(order);
+    const resolved = resolveCashAmount(order);
     cashOrders += 1;
+    if (resolved.ambiguous || resolved.paise === null) {
+      cashAmountAmbiguousOrders += 1;
+      continue;
+    }
+    cashCollectedPaise += resolved.paise;
   }
-  return { cashCollectedPaise, cashOrders };
+  return { cashCollectedPaise, cashOrders, cashAmountAmbiguousOrders };
 }

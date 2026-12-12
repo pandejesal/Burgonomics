@@ -50,6 +50,26 @@ function refusal(code: string, message: string, statusCode: number) {
   return Object.assign(new Error(message), { code, statusCode });
 }
 
+/**
+ * Suspension must also remove live chat membership: chat rules trust the
+ * `participantIds` array, not the staff profile. Idempotent, and called even
+ * when the flag already matches so a retry after a partial failure converges.
+ */
+async function removeSuspendedStaffFromChats(uid: string): Promise<void> {
+  const chats = db.collection("chats") as any;
+  // Test shims and very old deploy targets may not expose the query API;
+  // production Firestore always does.
+  if (typeof chats?.where !== "function") return;
+  const snap = await chats.where("participantIds", "array-contains", uid).get();
+  const docs = Array.isArray((snap as any)?.docs) ? (snap as any).docs : [];
+  if (docs.length === 0) return;
+  const batch = (db as any).batch();
+  for (const doc of docs) {
+    batch.update(doc.ref, { participantIds: FieldValue.arrayRemove(uid) });
+  }
+  await batch.commit();
+}
+
 export async function setStaffActive(
   rawInput: unknown,
   caller?: StaffCaller | DecodedIdToken | null
@@ -153,6 +173,13 @@ export async function setStaffActive(
         (err as any)?.message || err
       );
     }
+  }
+
+  // Chat membership is an access grant independent of role claims. Remove it
+  // for every suspension call (idempotent) so a retry after a partial failure
+  // still converges.
+  if (!input.active) {
+    await removeSuspendedStaffFromChats(input.targetUid);
   }
 
   return {

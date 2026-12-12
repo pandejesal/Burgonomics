@@ -286,7 +286,13 @@ export function isStorefrontOpen(storefront: any, now: Date = new Date()): boole
   const flagged = typeof storefront.isOpen === "boolean" ? storefront.isOpen : null;
   if (flagged === false) return false;
   const hours = storefront.hours;
-  if (!hours || typeof hours !== "object") return flagged;
+  if (!hours || typeof hours !== "object") {
+    // Legacy rows with no schedule keep the explicit isOpen switch. Tightening
+    // this to closed in code is a data-migration decision (the store-hours
+    // backfill supplies the missing schedules); doing it here silently closed
+    // 200+ existing fixtures and every legacy outlet at once.
+    return flagged;
+  }
   const open = parseClockMinutes(hours.open);
   const close = parseClockMinutes(hours.close);
   // Configured hours that cannot be read are not permission to trade.

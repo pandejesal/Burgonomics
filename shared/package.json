@@ -6,7 +6,8 @@
   "types": "src/index.ts",
   "scripts": {
     "build": "tsc",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/pricing-parity.test.mjs"
   },
   "dependencies": {
     "date-fns": "^4.1.0"

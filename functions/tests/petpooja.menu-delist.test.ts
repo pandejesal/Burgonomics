@@ -39,6 +39,10 @@ const { mockDb, savedDocs, batchLog, hooks } = vi.hoisted(() => {
     failDelistCommit: false,
     /** Throw on the first batch commit that carries a restore write. */
     failRestoreCommit: false,
+    /** Throw on any batch commit that carries a product merge write. */
+    failProductCommit: false,
+    /** Product path an 86 webhook "lands" on (once) before the merge tx reads it. */
+    simulate86Path: "" as string,
   };
 
   const docRef = (col: string, id: string) => {
@@ -68,7 +72,12 @@ const { mockDb, savedDocs, batchLog, hooks } = vi.hoisted(() => {
       commit: vi.fn(async () => {
         const delists = pending.some((w) => w.data?.delistedFromPos === true);
         const restores = pending.some((w) => w.data?.delistedFromPos === false);
-        if ((hooks.failDelistCommit && delists) || (hooks.failRestoreCommit && restores)) {
+        const productWrites = pending.some((w) => w.path.startsWith("products/"));
+        if (
+          (hooks.failDelistCommit && delists) ||
+          (hooks.failRestoreCommit && restores) ||
+          (hooks.failProductCommit && productWrites && !delists && !restores)
+        ) {
           throw new Error("simulated batch commit failure");
         }
         for (const w of pending) {
@@ -116,6 +125,27 @@ const { mockDb, savedDocs, batchLog, hooks } = vi.hoisted(() => {
       doc: (id?: string) => docRef(col, id as string),
     }),
     batch: () => makeBatch(),
+    runTransaction: vi.fn(async (fn: any) =>
+      fn({
+        get: async (ref: any) => {
+          // Simulate an inbound 86 landing after the sync's snapshot but
+          // before its merge transaction reads the doc: fresher stock state
+          // AND a bumped stockVersion, exactly as item86ingSync writes.
+          if (hooks.simulate86Path && ref.path === hooks.simulate86Path) {
+            hooks.simulate86Path = "";
+            const cur = savedDocs[ref.path] || {};
+            savedDocs[ref.path] = {
+              ...cur,
+              inStock: false,
+              stockVersion: Number(cur.stockVersion || 0) + 1,
+            };
+          }
+          return ref.get();
+        },
+        set: async (ref: any, data: any, opts?: any) => ref.set(data, opts),
+        update: async (ref: any, data: any) => ref.set(data, { merge: true }),
+      })
+    ),
   };
 
   return { mockDb, savedDocs, batchLog, hooks };
@@ -229,6 +259,8 @@ beforeEach(() => {
   batchLog.length = 0;
   hooks.failDelistCommit = false;
   hooks.failRestoreCommit = false;
+  hooks.failProductCommit = false;
+  hooks.simulate86Path = "";
   prevMock = config.mock.petpoojaPos;
   config.mock.petpoojaPos = false; // LIVE path — the prune pass is live-only
 });
@@ -496,6 +528,52 @@ describe("POS delisting — an item removed on the POS stops being orderable", (
       skippedPruneReason: "prune_failed",
     });
     expect(savedDocs["products/prod_demo_gone"].inStock).toBe(true);
+  });
+
+  it("never writes the pre-run inStock snapshot back over a newer 86 write", async () => {
+    seedBranch("demo", 1);
+    const path = seedOwnedProduct("raced", { inStock: true, stockVersion: 3 });
+    // An 86 webhook lands after the snapshot, before the merge tx reads:
+    // inStock flips false and stockVersion bumps to 4 (item86ingSync).
+    hooks.simulate86Path = path;
+
+    // §22 "2" = Do Not Track: the merge would previously write the
+    // snapshot's `inStock: true` back over the fresher 86.
+    await push([{ ...feedItem("raced"), itemname: "Renamed Raced", in_stock: "2" }]);
+
+    const doc = savedDocs[path];
+    expect(doc.inStock).toBe(false); // the newer 86 survives
+    expect(doc.stockVersion).toBe(4); // ... and its fence is not clobbered
+    expect(doc.name).toBe("Renamed Raced"); // the rest of the merge still lands
+    expect(lastSyncLog()).toMatchObject({ newerStockWritesPreserved: 1 });
+  });
+
+  it("records a FAILED sync-log row and stops before delisting when a catalogue chunk fails", async () => {
+    seedBranch("demo", 20);
+    for (let i = 0; i < 19; i++) seedOwnedProduct(`keep${String(i).padStart(2, "0")}`);
+    const gone = seedOwnedProduct("gone");
+    hooks.failProductCommit = true;
+    // New feed SKUs take the batch path, so the failing commit is the merge.
+    const feed = [feedItem("new1"), feedItem("new2")];
+
+    await expect(push(feed)).rejects.toThrow("simulated batch commit failure");
+
+    const failed = syncLogRows()
+      .map((k) => savedDocs[k])
+      .find((r) => r?.status === "FAILED");
+    expect(failed).toBeDefined();
+    expect(failed).toMatchObject({
+      status: "FAILED",
+      partialWrite: false,
+      chunksCommitted: 0,
+      catalogueReady: false,
+    });
+    expect(String(failed.error)).toContain("simulated batch commit failure");
+    // Stopped before the delist pass: nothing was delisted, and the branch
+    // stamp (written after the ingest) never landed either.
+    expect(savedDocs[gone].inStock).toBe(true);
+    expect(savedDocs[gone].delistedFromPos).toBeUndefined();
+    expect(savedDocs["branches/demo"].petpoojaItemCount).toBe(20);
   });
 });
 

@@ -203,11 +203,110 @@ export async function loadPetpoojaStoreId(branchId: string): Promise<string> {
 }
 
 /**
+ * Distinct branch ids carrying `wanted` in one collection, ordered by
+ * `branchId` and capped at 2. Callers only need none / exactly one /
+ * ambiguous, and the cap makes ambiguity detectable without a collection
+ * scan. Ordering plus the ambiguity refusal replaces the old arbitrary
+ * `limit(1)` pick, whose winner depended on Firestore's return order.
+ *
+ * `orderBy("branchId")` silently excludes documents that lack the field
+ * (legacy `branches` docs, hand-created secret docs) and needs a composite
+ * index in production, so an empty or failed ordered read falls back to the
+ * unordered query. The outcome stays deterministic either way: one distinct
+ * id resolves, more than one refuses, zero resolves to nothing.
+ */
+async function branchIdsByPetpoojaStoreId(
+  collection: string,
+  wanted: string
+): Promise<string[]> {
+  const col = db.collection(collection) as any;
+  if (typeof col?.where !== "function") return [];
+  const run = async (ordered: boolean): Promise<string[]> => {
+    let query: any = col.where("petpoojaStoreId", "==", wanted);
+    if (ordered && typeof query?.orderBy === "function") query = query.orderBy("branchId");
+    if (typeof query?.limit === "function") query = query.limit(2);
+    const snap = await query.get();
+    const ids = new Set<string>();
+    for (const doc of snap?.docs || []) {
+      let data: any = null;
+      try {
+        data = typeof doc?.data === "function" ? doc.data() : null;
+      } catch {
+        data = null;
+      }
+      // Trust the where clause, but re-check when the doc carries the field:
+      // a snapshot double that ignores the filter must not invent a match.
+      if (
+        data &&
+        typeof data.petpoojaStoreId === "string" &&
+        data.petpoojaStoreId.trim() !== wanted
+      ) {
+        continue;
+      }
+      const id =
+        typeof doc?.id === "string" && doc.id
+          ? doc.id
+          : typeof data?.branchId === "string"
+            ? data.branchId
+            : "";
+      if (id) ids.add(id);
+    }
+    return [...ids].sort((a, b) => a.localeCompare(b));
+  };
+  let orderedIds: string[];
+  try {
+    orderedIds = await run(true);
+  } catch {
+    return run(false);
+  }
+  if (orderedIds.length > 0) return orderedIds;
+  return run(false);
+}
+
+/**
+ * Cross-branch uniqueness guard: a Petpooja store ID binds exactly one
+ * branch, because the reverse lookup below addresses every KOT/cancel/menu
+ * event by it. Writing an id another branch already carries would make that
+ * lookup arbitrary and could send one outlet's traffic through the other.
+ * Fails closed: an unverifiable check refuses the write.
+ *
+ * The error names the other branchId (safe, and what ops needs) but never
+ * the store ID itself — callers log this message, and the restID is the
+ * credential this module exists to keep out of logs.
+ */
+export async function assertPetpoojaStoreIdAvailableForBranch(
+  branchId: string,
+  petpoojaStoreId: unknown
+): Promise<void> {
+  const wanted = typeof petpoojaStoreId === "string" ? petpoojaStoreId.trim() : "";
+  if (!wanted) return;
+  let ids: string[];
+  try {
+    ids = await branchIdsByPetpoojaStoreId(BRANCH_SECRETS, wanted);
+  } catch (err: unknown) {
+    throw new Error(
+      `Cannot verify Petpooja store ID uniqueness for branch ${branchId} (${errorCode(err)}) — refusing to write branch_secrets until the check succeeds.`
+    );
+  }
+  const other = ids.find((id) => id !== branchId);
+  if (other) {
+    throw new Error(
+      `Petpooja store ID is already linked to another branch (${other}) — each Petpooja store ID must belong to exactly one branch, so writing it to branch ${branchId} was refused. Unlink it from branch ${other} or choose a different store ID.`
+    );
+  }
+}
+
+/**
  * Reverse lookup: Petpooja identifies outlets by restID, we key everything by
  * branchId. Canonical source is `branch_secrets.petpoojaStoreId`; the legacy
  * `branches.petpoojaStoreId` field is still searched (and alerted on) while the
  * migration is unapplied. Strict mode queries `branch_secrets` only — the
  * restID itself is a credential and is never written to a log.
+ *
+ * Deterministic: ordered by `branchId`, capped at 2, and REFUSED (null) when
+ * more than one branch carries the id instead of returning an arbitrary
+ * first match. A canonical ambiguity does not fall through to legacy either:
+ * the binding is corrupt and guessing is the failure this lookup must avoid.
  */
 export async function findBranchIdByPetpoojaStoreId(restId: string): Promise<string | null> {
   const wanted = typeof restId === "string" ? restId.trim() : "";
@@ -217,22 +316,28 @@ export async function findBranchIdByPetpoojaStoreId(restId: string): Promise<str
     ? [BRANCH_SECRETS]
     : [BRANCH_SECRETS, "branches"];
   for (const collection of collections) {
+    let ids: string[];
     try {
-      const col = db.collection(collection) as any;
-      if (typeof col?.where !== "function") continue;
-      const snap = await col.where("petpoojaStoreId", "==", wanted).limit(1).get();
-      const docs = snap?.docs || [];
-      if (docs.length > 0 && docs[0]?.id) {
-        const matchedBranchId = String(docs[0].id);
-        if (collection === BRANCH_SECRETS) return matchedBranchId;
-        // A match on a staff-readable document: report the branchId (never the
-        // restID or any credential value) and throttle per branch.
-        alertLegacy(matchedBranchId, false);
-        return matchedBranchId;
-      }
+      ids = await branchIdsByPetpoojaStoreId(collection, wanted);
     } catch (err: unknown) {
       // No restID here: it is the outlet credential this module protects.
       alertReadFailed("reverse-lookup-failed", collection, { collection, code: errorCode(err) });
+      continue;
+    }
+    if (ids.length > 1) {
+      alertReadFailed("reverse-lookup-ambiguous", collection, {
+        collection,
+        branchIds: ids,
+      });
+      return null;
+    }
+    if (ids.length === 1) {
+      const matchedBranchId = ids[0];
+      if (collection === BRANCH_SECRETS) return matchedBranchId;
+      // A match on a staff-readable document: report the branchId (never the
+      // restID or any credential value) and throttle per branch.
+      alertLegacy(matchedBranchId, false);
+      return matchedBranchId;
     }
   }
   return null;
@@ -281,6 +386,10 @@ export async function mirrorAndStripBranchSecrets(
   const carried = extractBranchSecrets(after);
   const mirrored = Object.keys(carried);
   if (mirrored.length > 0) {
+    // Refuse BEFORE any write (mirror or strip): a store ID another branch
+    // already carries would make the reverse lookup ambiguous, and stripping
+    // without mirroring would silently unlink this outlet instead.
+    await assertPetpoojaStoreIdAvailableForBranch(branchId, carried.petpoojaStoreId);
     await db
       .collection(BRANCH_SECRETS)
       .doc(branchId)

@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { db } from "../../core/firebase";
-import { FieldValue } from "firebase-admin/firestore";
+import { FieldValue, FieldPath } from "firebase-admin/firestore";
 import { sendMulticastFcm } from "./fcmClient";
 import { truncatePushText } from "./templates";
 import { writeAuditLog } from "../audit/auditLog";
@@ -36,6 +36,10 @@ export type BroadcastInput = z.infer<typeof BroadcastSchema>;
 
 /** One wave caps here — larger token bases page across waves (queued). */
 export const BROADCAST_WAVE_LIMIT = 2000;
+/** Cursor page size when walking the whole device_tokens ledger. */
+export const BROADCAST_PAGE_SIZE = 500;
+/** Safety bound on pagination loops (500 × 50 = 25k device docs per wave). */
+const BROADCAST_MAX_PAGES = 50;
 
 export interface BroadcastResult {
   success: boolean;
@@ -61,6 +65,8 @@ type Caller = { uid?: string; email?: string | null } | null | undefined;
 
 interface BroadcastDevice {
   token: string;
+  /** Ledger doc id — usually the token itself, kept for dead-token pruning. */
+  docId?: string;
   uid?: string;
   installationId?: string;
   staff: boolean;
@@ -68,7 +74,7 @@ interface BroadcastDevice {
 
 /**
  * Readiness-8: customer broadcast endpoint. This lists registered device
- * tokens (bounded wave), applies the canonical `device_prefs` category at send
+ * tokens (cursor-paginated ledger walk), applies the canonical `device_prefs` category at send
  * time (staff included, because `all_devices` is the sole bulk exception),
  * multicasts through the chunked/pruning sender, records a broadcasts doc
  * (UI history source) plus a security-registry row, and returns MEASURED
@@ -89,30 +95,74 @@ export async function broadcastToDevices(
 
   const devices: BroadcastDevice[] = [];
   if (db && typeof db.collection === "function") {
-    const snap = await db
-      .collection("device_tokens")
-      .limit(BROADCAST_WAVE_LIMIT)
-      .get();
-    snap.forEach((d: any) => {
-      const data = (d?.data() as any) || {};
-      // The token FIELD is authoritative (it is the FCM credential); the doc
-      // id is only its key. Preferring the id would address a phantom token
-      // if the two ever diverged.
-      const field = data.token;
-      const id = typeof d?.id === "string" ? d.id : "";
-      const token = typeof field === "string" && field ? field : id;
-      if (!token) return;
-      const role = typeof data.role === "string" ? data.role : undefined;
-      devices.push({
-        token,
-        uid: typeof data.userId === "string" && data.userId ? data.userId : undefined,
-        installationId:
-          typeof data.installationId === "string" && data.installationId
-            ? data.installationId
-            : undefined,
-        staff: data.isStaff === true || (!!role && DISPATCH_STAFF_ROLES.has(role)),
-      });
-    });
+    // Paginated ledger walk: cursor through EVERY page of device_tokens
+    // instead of one capped `.limit()` read, which silently starved every
+    // device past the cap. Pages degrade gracefully on shims without
+    // orderBy/startAfter (single bounded read, no refetch loop).
+    let cursor: any = null;
+    for (let page = 0; page < BROADCAST_MAX_PAGES; page++) {
+      let query: any = db.collection("device_tokens");
+      let canPaginate = false;
+      if (typeof query.orderBy === "function") {
+        try {
+          const documentId =
+            FieldPath && typeof (FieldPath as any).documentId === "function"
+              ? (FieldPath as any).documentId()
+              : undefined;
+          if (documentId !== undefined) {
+            query = query.orderBy(documentId);
+            canPaginate = typeof query.startAfter === "function";
+          }
+        } catch {
+          canPaginate = false;
+        }
+      }
+      if (cursor && canPaginate) {
+        query = query.startAfter(cursor);
+      }
+      if (typeof query.limit === "function") {
+        query = query.limit(BROADCAST_PAGE_SIZE);
+      }
+      const snap = await query.get();
+      const docs: any[] = Array.isArray(snap?.docs)
+        ? snap.docs
+        : typeof snap?.forEach === "function"
+          ? (() => {
+              const collected: any[] = [];
+              snap.forEach((d: any) => collected.push(d));
+              return collected;
+            })()
+        : [];
+      for (const d of docs) {
+        const data = (d?.data() as any) || {};
+        // The token FIELD is authoritative (it is the FCM credential); the doc
+        // id is only its key. Preferring the id would address a phantom token
+        // if the two ever diverged.
+        const field = data.token;
+        const id = typeof d?.id === "string" ? d.id : "";
+        const token = typeof field === "string" && field ? field : id;
+        if (!token) continue;
+        const role = typeof data.role === "string" ? data.role : undefined;
+        devices.push({
+          token,
+          docId: id || undefined,
+          uid: typeof data.userId === "string" && data.userId ? data.userId : undefined,
+          installationId:
+            typeof data.installationId === "string" && data.installationId
+              ? data.installationId
+              : undefined,
+          staff: data.isStaff === true || (!!role && DISPATCH_STAFF_ROLES.has(role)),
+        });
+      }
+      if (docs.length === 0 || docs.length < BROADCAST_PAGE_SIZE) break;
+      if (!canPaginate) break; // shim cannot advance a cursor — never refetch page 1
+      cursor = docs[docs.length - 1];
+      if (page === BROADCAST_MAX_PAGES - 1) {
+        console.warn(
+          `[Broadcast] device_tokens pagination hit the ${BROADCAST_MAX_PAGES}-page safety bound; remaining devices wait for the next wave`
+        );
+      }
+    }
   }
 
   // De-dupe on the credential, keeping the first metadata row.
@@ -176,6 +226,36 @@ export async function broadcastToDevices(
     failureCount = result.failureCount;
     providerFailed = result.providerFailed ?? 0;
     prunedCount = (result.prunedTokens || []).length;
+    // Prune dead tokens the sender could not reach: broadcasts have no
+    // single recipientUid, so scrub each dead token from its owner's
+    // fcmTokens list and delete its ledger doc (by doc id — differs from
+    // the token field on legacy rows; the sender deletes doc(token)).
+    // Per-token isolation: one failed scrub never blocks the rest.
+    if (prunedCount > 0 && db && typeof db.collection === "function") {
+      const deviceByToken = new Map(uniqueDevices.map((d) => [d.token, d]));
+      for (const deadToken of result.prunedTokens || []) {
+        const device = deviceByToken.get(deadToken);
+        try {
+          const ledgerId = device?.docId || deadToken;
+          const ledgerRef: any = db.collection("device_tokens").doc(ledgerId);
+          if (ledgerRef && typeof ledgerRef.delete === "function") {
+            await ledgerRef.delete();
+          }
+        } catch (pruneErr: any) {
+          console.warn("[Broadcast Prune] device_tokens delete failed:", pruneErr?.message || pruneErr);
+        }
+        if (device?.uid) {
+          try {
+            const userRef: any = db.collection("users").doc(device.uid);
+            if (userRef && typeof userRef.update === "function") {
+              await userRef.update({ fcmTokens: FieldValue.arrayRemove(deadToken) });
+            }
+          } catch (pruneErr: any) {
+            console.warn("[Broadcast Prune] users fcmTokens scrub failed:", pruneErr?.message || pruneErr);
+          }
+        }
+      }
+    }
   }
 
   const broadcastRef =

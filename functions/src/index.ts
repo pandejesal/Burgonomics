@@ -342,9 +342,9 @@ const loadRetention = () => import("./modules/ops/retention");
 // Rate limiting middleware
 // F4: provider webhooks arrive from shared egress IPs and monitors poll
 // /health from one IP — a single global budget 429s them during lunch rush.
-// Webhook + health/config paths skip the general limiter; webhooks instead get
-// their own, looser budget (`webhookLimiter` below), and health/config are
-// public by design.
+// Webhook + health paths skip the general limiter; webhooks instead get
+// their own, looser budget (`webhookLimiter` below), and /health is public
+// by design. The bootstrap config route takes the general budget.
 //
 // H4 (2026-12-02): skipping the general limiter left every inbound webhook
 // UNBOUNDED. HMAC verification and event-id dedup refuse FORGED events; they do
@@ -391,9 +391,13 @@ const WEBHOOK_ENDPOINT_PATHS: ReadonlySet<string> = new Set(
  * ends in `/`, so the bare prefix itself does not match — only real subpaths do.
  */
 const DISPATCH_WEBHOOK_PATH_PREFIX = "/dispatch/webhooks/";
-/** Paths that must pass NEITHER limiter: public by design (see F4 above). */
+/**
+ * Paths that must pass NEITHER limiter: public by design (see F4 above).
+ * Only /health stays exempt (monitors poll it from one IP); the bootstrap
+ * config route is throttled by the general limiter like any other route.
+ */
 const PUBLIC_RATE_LIMIT_EXEMPT_PATHS: ReadonlySet<string> = new Set(
-  ["/health", "/config/app"].map(normalizedPath)
+  ["/health"].map(normalizedPath)
 );
 
 /** 15 minutes, shared by both budgets so their windows cannot drift apart. */
@@ -470,7 +474,7 @@ function rateLimitClientKey(req: Request): string {
  * caller on the IP key — this middleware can never reject a request or influence
  * an auth decision; it only names the bucket. Skipped for exactly the paths the
  * general limiter skips, so provider webhooks keep their egress-IP identity and
- * /health + /config/app pay nothing.
+ * /health pays nothing.
  */
 async function resolveRateLimitIdentity(
   req: Request,
@@ -562,7 +566,7 @@ const webhookLimiter = rateLimit({
   keyGenerator: rateLimitIpKey,
   validate: { forwardedHeader: false },
   // Only webhook paths are counted here; every other route is the general
-  // limiter's job (and /health + /config/app are exempt from both).
+  // limiter's job (and /health is exempt from both).
   skip: (req) => !isWebhookRateLimitedPath(req.path),
 });
 
@@ -840,12 +844,15 @@ app.use((_req, res, next) => {
  * state) sitting in a browser cache or an intermediary's is a cross-account
  * disclosure on a shared device, and this API has no cacheable public content.
  *
- * Same two paths the limiters exempt (public and identical for every caller),
- * but for a different reason — kept as its own predicate so the two policies
- * never get merged by mistake.
+ * Both bootstrap paths are public and identical for every caller, but cache
+ * policy is its own predicate: /config/app is rate-limited (general budget)
+ * yet still cacheable, so the two policies never get merged by mistake.
  */
+const PUBLIC_CACHEABLE_PATHS: ReadonlySet<string> = new Set(
+  ["/health", "/config/app"].map(normalizedPath)
+);
 function isPublicCacheablePath(path: string): boolean {
-  return PUBLIC_RATE_LIMIT_EXEMPT_PATHS.has(normalizedPath(path));
+  return PUBLIC_CACHEABLE_PATHS.has(normalizedPath(path));
 }
 app.use((req, res, next) => {
   if (!isPublicCacheablePath(req.path)) {
@@ -3845,12 +3852,15 @@ export const alertPendingPetpoojaOrders = onSchedule(
     region: REGION,
     schedule: "*/1 * * * *", // Every minute: 2-min alert / 5-min escalation
     timeZone: "Asia/Kolkata",
+    timeoutSeconds: 60,
   },
   async () => {
     assertScheduledRuntime();
     const { ran, result } = await withSchedulerLock(
       "alert-pending-petpooja-orders",
-      50 * 1000,
+      // Must outlive the 60s function timeout; a shorter TTL lets the next
+      // tick take over while this run is still legal.
+      2 * 60 * 1000,
       () => posPendingAlertsWorker()
     );
     if (!ran) {
@@ -3885,7 +3895,7 @@ export const retryPetpoojaOrderCancels = onSchedule(
       return;
     }
     console.log(
-      `[POS Cancel Worker] cancelled=${result!.cancelledCount} failed=${result!.failedCount} deferred=${result!.deferredCount}`
+      `[POS Cancel Worker] cancelled=${result!.cancelledCount} manual=${result!.manualRequiredCount} failed=${result!.failedCount} deferred=${result!.deferredCount}`
     );
   }
 );
@@ -4040,7 +4050,8 @@ export const autoRebookCancelledDispatches = onSchedule(
     const { autoRebookDispatchWorker } = await loadDispatch();
     const { ran, result } = await withSchedulerLock(
       "auto-rebook-dispatch",
-      4 * 60 * 1000,
+      // Must outlive the 540s function timeout.
+      12 * 60 * 1000,
       () => autoRebookDispatchWorker()
     );
     if (!ran) {
@@ -4100,7 +4111,8 @@ export const sweepStaleDispatchClaimsJob = onSchedule(
     const { sweepStaleDispatchClaims } = await loadDispatch();
     const { ran, result } = await withSchedulerLock(
       "sweep-stale-dispatch-claims",
-      4 * 60 * 1000,
+      // Must outlive the 540s function timeout.
+      12 * 60 * 1000,
       () => sweepStaleDispatchClaims()
     );
     if (!ran) {
@@ -4317,7 +4329,8 @@ export const recoverStuckCaptureFulfilmentsJob = onSchedule(
     assertScheduledRuntime();
     const { ran, result } = await withSchedulerLock(
       "recover-stuck-capture-fulfilments",
-      4 * 60 * 1000,
+      // Must outlive the 540s function timeout.
+      12 * 60 * 1000,
       () => recoverStuckCaptureFulfilments()
     );
     if (!ran) {

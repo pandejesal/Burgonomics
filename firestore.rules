@@ -841,7 +841,9 @@ service cloud.firestore {
             !request.resource.data.diff(resource.data).affectedKeys().hasAny([
               // The delivery radius and all commercial terms are brand-only.
               'servicedRadiusKm',
-              'monthlyFee', 'settlementFee', 'packaging', 'packagingFee', 'royaltyPercentage', 'brandRoyaltyPercent'
+              'monthlyFee', 'settlementFee', 'packaging', 'packagingFee', 'royaltyPercentage', 'brandRoyaltyPercent',
+              // Birth timestamps are immutable for branch roles.
+              'createdAt', 'createdAtMs'
             ])
           )
         );
@@ -898,7 +900,7 @@ service cloud.firestore {
         isBranchOwner() &&
         ownsBranch(resource.data.branchId) &&
         !request.resource.data.diff(resource.data).affectedKeys().hasAny([
-          'price', 'costPrice', 'compareAtPrice', 'discountPercentage', 'name', 'description',
+          'price', 'originalPrice', 'costPrice', 'compareAtPrice', 'discountPercentage', 'name', 'description',
           'categoryId', 'categoryName', 'branchId', 'restId', 'petpoojaItemId', 'id',
           'customizations', 'packingCharge', 'priceAvailable',
           // Combo identity/components are creation-time facts; a staff edit must
@@ -947,10 +949,24 @@ service cloud.firestore {
       allow write: if isBrandOwner();
     }
 
-    // Per-branch synced menu (partner app: sync + availability toggles)
+    // Per-branch synced menu (partner app: sync + availability toggles).
+    // Branch roles must not re-identify, re-order or re-image a category;
+    // identity/order/image stay brand-owned, mirroring the items arm below.
+    // Brand-owner writes remain unlimited.
+    function menuCategoryMaskedKeys() {
+      return ['name', 'order', 'image'];
+    }
+
     match /menu/{branchId}/categories/{docId} {
       allow read: if true;
-      allow create, update: if isBrandOwner() || ownsBranch(branchId);
+      allow create: if isBrandOwner() || (
+        ownsBranch(branchId) &&
+        !request.resource.data.keys().hasAny(menuCategoryMaskedKeys())
+      );
+      allow update: if isBrandOwner() || (
+        ownsBranch(branchId) &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny(menuCategoryMaskedKeys())
+      );
       allow delete: if isBrandOwner();
     }
 
@@ -972,7 +988,7 @@ service cloud.firestore {
     // for brand roles by the isBrandOwner() arm, while operational fields
     // (inStock/available/86-ing duration) stay writable for branch operators.
     function menuItemMaskedKeys() {
-      return ['price', 'name', 'description', 'customizations', 'petpoojaItemId'];
+      return ['price', 'originalPrice', 'name', 'description', 'customizations', 'petpoojaItemId'];
     }
 
     match /menu/{branchId}/items/{itemId} {
@@ -1203,6 +1219,15 @@ service cloud.firestore {
     // here so the anonymous `admin_stores` document can stay discovery-only.
     // Nothing outside the brand roles may read OR write it: guests, customers
     // and branch operators have no product path to this data.
+    //
+    // Legacy-PII data migration: the reviewed one-off script
+    // `scripts/backfill/adminStoresPrivatePiiMigration.ts` (BACKFILL_MODE=
+    // plan|apply, separate BACKFILL_PROD_CONFIRM for production, receipt
+    // file required to apply) copies any PRIVATE_STORE_KEYS still sitting on
+    // a pre-split `admin_stores` document into this collection via the Admin
+    // SDK and deletes them from the public document. Public read of
+    // `admin_stores` above is unchanged — the migration only removes
+    // non-public keys, never a storefront field.
     match /admin_stores_private/{storeId} {
       allow read, write: if isBrandOwner();
     }

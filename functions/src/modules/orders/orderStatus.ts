@@ -25,7 +25,15 @@ import {
   type CashCompletionAfterStatement,
 } from "../settlements/cashCompletion";
 import { counterCashCollectedPatch } from "./counterCash.service";
-import { counterUpiCompletionPatch } from "../settlements/counterUpiCompletion";
+import {
+  counterUpiCompletionAfterStatementInTx,
+  counterUpiCompletionAuditRecord,
+  counterUpiCompletionAuditRef,
+  counterUpiCompletionFlagPatch,
+  counterUpiCompletionPatch,
+  logCounterUpiCompletionAfterStatement,
+  type CounterUpiCompletionAfterStatement,
+} from "../settlements/counterUpiCompletion";
 
 /**
  * Server-side KDS order-status bump. Mirrors the partner
@@ -307,6 +315,7 @@ export async function bumpOrderStatus(params: BumpOrderStatusParams) {
     throw serviceError("STALE_ORDER_STATUS", "Order: expectedStatus was empty", 400);
   }
   let statementFlag: CashCompletionAfterStatement | null = null;
+  let counterUpiStatementFlag: CounterUpiCompletionAfterStatement | null = null;
   await db.runTransaction(async (tx) => {
     const live = await tx.get(orderRef);
     if (!live.exists) {
@@ -322,11 +331,24 @@ export async function bumpOrderStatus(params: BumpOrderStatusParams) {
     const current = freshOrder.status || {};
     // A terminal order (delivered/cancelled/completed/picked up) is frozen:
     // stale taps must never regress it, and a delivered order is not
-    // cancellable from a KDS screen.
-    if (current.terminal === true) {
+    // cancellable from a KDS screen. Legacy docs in this datastore store a
+    // bare string status (see customerCancel/orderRating), so the flag check
+    // alone let a plain "DELIVERED" be bumped back into a live state.
+    const rawStatusCode =
+      typeof freshOrder.status === "string" ? String(freshOrder.status) : "";
+    const currentCode = String(current.code || rawStatusCode || "").toUpperCase();
+    const currentKind = String(current.kind || "").toLowerCase();
+    const terminalStatus =
+      current.terminal === true ||
+      freshOrder.terminal === true ||
+      ["COMPLETED", "DELIVERED", "CANCELLED", "CANCELED", "PICKED_UP", "REFUNDED", "FAILED"].includes(
+        currentCode,
+      ) ||
+      ["completed", "cancelled", "failed"].includes(currentKind);
+    if (terminalStatus) {
       throw serviceError(
         "ORDER_STATUS_CONFLICT",
-        `Order ${orderId} is already ${current.code || "closed"}; status can no longer be changed`,
+        `Order ${orderId} is already ${current.code || currentCode || "closed"}; status can no longer be changed`,
         409,
       );
     }
@@ -431,7 +453,22 @@ export async function bumpOrderStatus(params: BumpOrderStatusParams) {
       // hand-over only records WHEN the sale became countable; never move the
       // entry-month `settlementEffectiveAtMs` and never write a cash stamp.
       const counterUpiPatch = counterUpiCompletionPatch(freshOrder, completedAtMs);
-      if (counterUpiPatch) Object.assign(writePayload, counterUpiPatch);
+      if (counterUpiPatch) {
+        Object.assign(writePayload, counterUpiPatch);
+        try {
+          // Read before the write (as cash above): a statement already
+          // generated for the settlement/hand-over month is flagged, never
+          // rewritten. The cash and counter-UPI lanes are disjoint, so this
+          // read never follows the cash audit write in the same transaction.
+          counterUpiStatementFlag = await counterUpiCompletionAfterStatementInTx(tx, freshOrder, completedAtMs, orderRef.id);
+        } catch (err: any) {
+          console.error(`[Settlements] Statement check failed for counter-UPI hand-over ${orderId}:`, err?.message || err);
+        }
+        if (counterUpiStatementFlag) {
+          Object.assign(writePayload, counterUpiCompletionFlagPatch(counterUpiStatementFlag));
+          tx.set(counterUpiCompletionAuditRef(counterUpiStatementFlag), counterUpiCompletionAuditRecord(counterUpiStatementFlag));
+        }
+      }
     }
     tx.update(orderRef, writePayload);
   });
@@ -492,6 +529,7 @@ export async function bumpOrderStatus(params: BumpOrderStatusParams) {
   }
 
   if (statementFlag) logCashCompletionAfterStatement(statementFlag);
+  if (counterUpiStatementFlag) logCounterUpiCompletionAfterStatement(counterUpiStatementFlag);
 
   // Return the meta we actually WROTE (fulfillment-specific), not the generic
   // delivery meta - the KDS response is a state artifact and dinein/takeaway

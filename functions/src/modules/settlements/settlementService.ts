@@ -334,9 +334,19 @@ export async function readUnresolvedCaptureCount(
     .where("settlementCaptureUnresolved", "==", true);
   if (base && typeof base.count === "function") {
     try {
-      const aggregate: any = await base.count().get();
+      // Month-bounded: a capture created in a LATER month cannot be this
+      // month's money and must not keep an old statement non-payable. The
+      // composite (branchId, settlementCaptureUnresolved, createdAt) index
+      // serves this shape; if it is absent the paged scan below runs.
+      const bounded =
+        typeof base.where === "function"
+          ? base.where("createdAt", "<", new Date(month.endMs))
+          : base;
+      const aggregate: any = await bounded.count().get();
       const total = Number(aggregate?.data?.()?.count);
-      if (Number.isFinite(total)) return { count: Math.max(0, Math.floor(total)), truncated: false };
+      if (Number.isFinite(total)) {
+        return { count: Math.max(0, Math.floor(total)), truncated: false };
+      }
     } catch {
       // A failing aggregation falls through to the paged scan below.
     }
@@ -1085,16 +1095,27 @@ export async function runMonthlySettlementScheduler(
   // schedule now retries until this document says completed.
   const progressRef = db.collection("settlement_runs").doc(monthKey);
   let resumeAfter: string | null = null;
+  let failedBranchIds = new Set<string>();
   if (!wanted) {
     const progressSnap = await progressRef.get().catch(() => null);
     const progress = (progressSnap?.data?.() || null) as any;
     if (progress?.completed === true) {
       return { monthKey, generated: [], skipped: [], failed: [] };
     }
+    const priorFailed: string[] = Array.isArray(progress?.failedBranchIds)
+      ? progress.failedBranchIds.filter((id: unknown): id is string => typeof id === "string")
+      : [];
+    failedBranchIds = new Set(priorFailed);
+    // A resumed pass must revisit earlier failures, not skip past them: a
+    // checkpoint after a failed branch used to lose that failure permanently
+    // (the final pass only saw its own list). Restart the scan when any are
+    // outstanding; already-generated statements are skipped, so this is safe.
     resumeAfter =
-      typeof progress?.lastBranchId === "string" && progress.lastBranchId
-        ? progress.lastBranchId
-        : null;
+      priorFailed.length > 0
+        ? null
+        : typeof progress?.lastBranchId === "string" && progress.lastBranchId
+          ? progress.lastBranchId
+          : null;
     if (!progressSnap?.exists) {
       await progressRef
         .set(
@@ -1141,6 +1162,9 @@ export async function runMonthlySettlementScheduler(
             monthKey,
             lastBranchId: lastProcessedId,
             completed: false,
+            // Failures recorded before a kill must survive the checkpoint;
+            // otherwise the resumed pass never revisits them.
+            failedBranchIds: [...failedBranchIds],
             updatedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
@@ -1173,6 +1197,7 @@ export async function runMonthlySettlementScheduler(
     } catch (err: any) {
       if (err instanceof SettlementError && err.code === "SETTLEMENT_MONTH_OPEN") throw err;
       failed.push({ branchId, error: String(err?.message || err) });
+      failedBranchIds.add(branchId);
       await captureErrorSnapshot({
         source: "system",
         severity: "high",
@@ -1189,14 +1214,19 @@ export async function runMonthlySettlementScheduler(
     // branches must stay retryable: the old code wrote completed:true even when
     // failed[] was non-empty, so the next daily tick short-circuited and that
     // branch silently missed its statement for the month.
-    const hadFailures = failed.length > 0;
+    // This pass rescanned from the start whenever earlier failures existed, so
+    // its `failed` list is the definitive outstanding set. Replacing (not
+    // unioning) is what lets the month reach completed after a retry fixes the
+    // branch; a union kept completed:false forever.
+    const finalFailedIds = failed.map((f) => f.branchId);
+    const hadFailures = finalFailedIds.length > 0;
     await progressRef
       .set(
         {
           monthKey,
           lastBranchId: null,
           completed: !hadFailures,
-          failedBranchIds: failed.map((f) => f.branchId),
+          failedBranchIds: finalFailedIds,
           ...(hadFailures
             ? { lastFailedAt: FieldValue.serverTimestamp() }
             : { completedAt: FieldValue.serverTimestamp() }),

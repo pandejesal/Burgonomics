@@ -485,6 +485,28 @@ describe("Petpooja Stock Consistency & Canonical Product Updates (Part B)", () =
     }
   });
 
+  it("bumps stockVersion on an inbound 86 so a concurrent menu merge cannot overwrite it", async () => {
+    const productPath = "products/prod_branch_ahmedabad_1_item_versioned_86";
+    setMockDoc(productPath, {
+      id: "prod_branch_ahmedabad_1_item_versioned_86",
+      branchId: "branch_ahmedabad_1",
+      petpoojaItemId: "item_versioned_86",
+      name: "Versioned Burger",
+      inStock: true,
+      stockVersion: 3,
+    });
+
+    const result = await handlePetpoojaStockWebhook(
+      { rest_id: "res_ahm_01", item_id: "item_versioned_86", in_stock: 0 },
+      { authenticated: true }
+    );
+
+    expect(result.outcome).toBe("applied");
+    expect(savedDocs[productPath].inStock).toBe(false);
+    // The fence menuSyncWebhook compares against its pre-run snapshot.
+    expect(savedDocs[productPath].stockVersion).toBe(4);
+  });
+
   it("applies a duplicated itemID once and does not race itself into a retry", async () => {
     // The documented `itemID` is an array, and a redelivered batch can legally
     // list the same id twice. Both entries share one batch snapshot, so writing

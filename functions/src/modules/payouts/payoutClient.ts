@@ -146,6 +146,10 @@ export function defaultRazorpayXTransport(req: RazorpayXRequest): Promise<Razorp
  *
  * Mirrors `classifyRefundFailure` in `modules/payments/razorpay.service.ts`:
  *  - HTTP 409 is an unresolved idempotency/in-flight conflict -> UNCERTAIN.
+ *  - HTTP 429 tells us NOTHING about whether the payout was created (the
+ *    gateway may have accepted it and throttled the response) -> UNCERTAIN.
+ *    Treating it as definite let a retry mint a new idempotency key and pay
+ *    the same settlement twice.
  *  - Any other HTTP 4xx -> DEFINITE rejection (`definiteNotCreated: true`).
  *  - Pre-request transport errors (`ENOTFOUND`, `EAI_AGAIN`, `ECONNREFUSED`,
  *    `EHOSTUNREACH`, `ENETUNREACH`) -> DEFINITE (`definiteNotCreated: true`).
@@ -159,6 +163,13 @@ export function classifyPayoutFailure(err: any): PayoutFailureClassification {
       definiteNotCreated: false,
       uncertain: true,
       reason: "gateway_conflict_unresolved_409",
+    };
+  }
+  if (Number.isFinite(status) && status === 429) {
+    return {
+      definiteNotCreated: false,
+      uncertain: true,
+      reason: "gateway_throttled_429",
     };
   }
   if (Number.isFinite(status) && status >= 400 && status < 500) {

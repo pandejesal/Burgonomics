@@ -1,0 +1,163 @@
+# Signed Android AAB release lane — MANUAL ONLY (workflow_dispatch).
+#
+# Builds a store-signed AAB per app from THIS repo's dispatch, checking out the
+# app repo at `ref` (default main). Each app signs with its own keystore held
+# as RELEASE_* secrets in its own GitHub environment (android-release-customer
+# / android-release-partner), because the two keystores differ. The gate
+# scripts/release/check-release-secrets.mjs FAILS LOUD (exit 1, naming the
+# missing secret) before any build step when RELEASE_KEYSTORE_BASE64,
+# RELEASE_STORE_PASSWORD, RELEASE_KEY_PASSWORD or RELEASE_KEY_ALIAS is absent
+# or undecodable — there is no unsigned/debug fallback and no ephemeral
+# throwaway keystore (the D1 failure in STORE_SUBMISSION_GUIDE.md §410).
+#
+# The decoded keystore is exposed to Gradle exactly as both apps' build.gradle
+# expect: RELEASE_STORE_FILE (absolute path) + RELEASE_STORE_PASSWORD +
+# RELEASE_KEY_PASSWORD + RELEASE_KEY_ALIAS. Artifact only — nothing is
+# uploaded to Play Console by this workflow.
+name: Android signed AAB release
+
+on:
+  workflow_dispatch:
+    inputs:
+      app:
+        description: "Which app to build a signed AAB for"
+        required: true
+        type: choice
+        default: both
+        options:
+          - both
+          - customer
+          - partner
+      ref:
+        description: "App-repo branch/tag to build"
+        required: false
+        type: string
+        default: main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-release-aab-${{ inputs.app }}
+  cancel-in-progress: false
+
+jobs:
+  # A job-level `if` cannot use the `matrix` context to select apps, so a
+  # prepare job emits the filtered matrix (only the requested app, or both)
+  # and the build job expands exactly that matrix.
+  prepare-matrix:
+    name: Select app matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      - name: Emit matrix for requested app
+        id: select
+        env:
+          REQUESTED_APP: ${{ inputs.app }}
+        run: |
+          set -euo pipefail
+          all_apps='{"include":[{"app":"customer","repository":"pandejesal/Burgonomics-App","path":"burgonomics-foundation-core","environment":"android-release-customer","artifact":"customer-release-aab","npm_ci":"npm ci --legacy-peer-deps"},{"app":"partner","repository":"pandejesal/Burgonomics-Partner","path":"burgonomics-partner","environment":"android-release-partner","artifact":"partner-release-aab","npm_ci":"npm ci"}]}'
+          matrix="$(jq -c --arg app "$REQUESTED_APP" '{include: [.include[] | select($app == "both" or .app == $app)]}' <<< "$all_apps")"
+          test "$(jq -r '.include | length' <<< "$matrix")" -ge 1
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  build-signed-aab:
+    name: Signed AAB (${{ matrix.app }})
+    needs: prepare-matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.prepare-matrix.outputs.matrix) }}
+    environment: ${{ matrix.environment }}
+    steps:
+      - name: Checkout (guard scripts)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Checkout app sources (${{ inputs.ref }})
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ matrix.repository }}
+          ref: ${{ inputs.ref }}
+          path: ${{ matrix.path }}
+          persist-credentials: false
+
+      - name: Set up JDK 17 (Android release builds)
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ${{ matrix.path }}/package-lock.json
+
+      # Gate: FAIL LOUD naming each missing RELEASE_* secret. No build runs
+      # (and no fallback keystore is generated) when this exits 1.
+      - name: Release-secrets gate (fail loud when keystore secrets are missing)
+        run: node scripts/release/check-release-secrets.mjs "${{ matrix.app }}"
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+
+      - name: Decode release keystore
+        run: |
+          set -euo pipefail
+          keystore_path="$GITHUB_WORKSPACE/${{ matrix.path }}/android/release.keystore"
+          printf '%s' "$RELEASE_KEYSTORE_BASE64" | base64 -d > "$keystore_path"
+          test -s "$keystore_path"
+          echo "RELEASE_STORE_FILE=$keystore_path" >> "$GITHUB_ENV"
+          echo "keystore decoded (${{ matrix.app }}); values not printed"
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+
+      # Legacy app gradle.properties may hardcode a Windows JAVA_HOME; on the
+      # ubuntu runner that path does not exist. Delete the line if present
+      # (no-op when already clean). setup-java provides JAVA_HOME.
+      - name: Remove Windows-only JAVA_HOME pin if present
+        run: sed -i '/org\.gradle\.java\.home/d' "${{ matrix.path }}/android/gradle.properties"
+
+      - name: Install app dependencies
+        run: ${{ matrix.npm_ci }}
+        working-directory: ${{ matrix.path }}
+
+      # cap:sync:android rebuilds the web bundle (customer: build:mobile;
+      # partner: build:mobile + android preflight) then syncs it into the
+      # Android project — the AAB never ships a stale committed bundle.
+      # A production-mode build needs real VITE_* values in the app env; the
+      # apps' own preflights fail closed when they are absent.
+      - name: Build web bundle and sync into Android (cap sync android)
+        run: npm run cap:sync:android
+        working-directory: ${{ matrix.path }}
+
+      - name: bundleRelease (signed with the decoded release keystore)
+        run: ./gradlew bundleRelease --no-daemon
+        working-directory: ${{ matrix.path }}/android
+        env:
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          # RELEASE_STORE_FILE is set in $GITHUB_ENV by the decode step.
+
+      - name: Verify signed AAB exists
+        run: |
+          set -euo pipefail
+          aab="${{ matrix.path }}/android/app/build/outputs/bundle/release/app-release.aab"
+          test -s "$aab"
+          ls -l "$aab"
+
+      - name: Upload signed AAB artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.path }}/android/app/build/outputs/bundle/release/app-release.aab
+          if-no-files-found: error
+          retention-days: 14

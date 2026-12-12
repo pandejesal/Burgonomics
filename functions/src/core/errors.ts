@@ -15,7 +15,105 @@ export interface DevErrorSnapshot {
   razorpayPaymentId?: string;
   porterOrderId?: string;
   petpoojaOrderId?: string;
+  /**
+   * Persisted developer-alert marker (epoch ms of the last ACKNOWLEDGED
+   * Slack/Discord send for this snapshot id). A deterministic `snapshotId`
+   * dedupes the Firestore row, but without this marker every retry/tick
+   * re-paged the channels. `lastAlertedAtMs` mirrors the naming the
+   * capture-recovery lanes already persist, so ops tooling reads either.
+   */
+  alertSentAtMs?: number;
+  lastAlertedAtMs?: number;
   createdAt: FieldValue;
+}
+
+/**
+ * How long an acknowledged developer alert suppresses re-alerting for the
+ * same deterministic snapshot id. Matches the 10-minute permanent-fault
+ * alert suppression TTL used by the coupon obligation worker, so a caller
+ * that re-arms its own alert after that TTL is not silently overruled here.
+ */
+export const DEVELOPER_ALERT_DEDUPE_WINDOW_MS = 10 * 60 * 1000;
+
+/** Alias kept short for call sites/tests that import the dedupe window. */
+export const ALERT_DEDUPE_WINDOW_MS = DEVELOPER_ALERT_DEDUPE_WINDOW_MS;
+
+/** Bounded in-process fallback, used only when the snapshot ref cannot be read. */
+const alertSentAtBySnapshotId = new Map<string, number>();
+const ALERT_SENT_FALLBACK_MAX_ENTRIES = 1000;
+
+function rememberAlertSent(snapshotId: string, atMs: number): void {
+  if (alertSentAtBySnapshotId.has(snapshotId)) alertSentAtBySnapshotId.delete(snapshotId);
+  while (alertSentAtBySnapshotId.size >= ALERT_SENT_FALLBACK_MAX_ENTRIES) {
+    const oldest = alertSentAtBySnapshotId.keys().next().value;
+    if (oldest === undefined) break;
+    alertSentAtBySnapshotId.delete(oldest);
+  }
+  alertSentAtBySnapshotId.set(snapshotId, atMs);
+}
+
+/** Epoch-ms for the shapes a stored timestamp can take (number/Date/ISO/Firestore Timestamp). */
+function toEpochMs(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) return value;
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isFinite(ms) && ms > 0 ? ms : null;
+  }
+  if (typeof value === "string" && value.trim()) {
+    const asNumber = Number(value);
+    if (Number.isFinite(asNumber) && asNumber > 0) return asNumber;
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+  if (value !== null && typeof value === "object") {
+    const candidate = value as Record<string, unknown>;
+    if (typeof candidate.toMillis === "function") {
+      const ms = (candidate.toMillis as () => unknown)();
+      return typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? ms : null;
+    }
+    const seconds = candidate._seconds ?? candidate.seconds;
+    if (typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0) {
+      const nanos = candidate._nanoseconds ?? candidate.nanoseconds;
+      const extraMs = typeof nanos === "number" && Number.isFinite(nanos) ? Math.floor(nanos / 1_000_000) : 0;
+      return seconds * 1000 + extraMs;
+    }
+  }
+  return null;
+}
+
+/** Last acknowledged alert send persisted on a snapshot doc, under any known field name. */
+function alertSentAtMsOf(data: unknown): number | null {
+  if (data === null || typeof data !== "object") return null;
+  const record = data as Record<string, unknown>;
+  const direct = [
+    record.alertSentAtMs,
+    record.lastAlertedAtMs,
+    record.alertedAtMs,
+    record.lastAlertAtMs,
+    record.alertSentAt,
+    record.lastAlertSentAt,
+    record.alertAtMs,
+  ];
+  for (const value of direct) {
+    const ms = toEpochMs(value);
+    if (ms !== null) return ms;
+  }
+  const nested = record.alert;
+  if (nested !== null && typeof nested === "object") {
+    const nestedRecord = nested as Record<string, unknown>;
+    return toEpochMs(nestedRecord.sentAtMs) ?? toEpochMs(nestedRecord.sentAt);
+  }
+  return null;
+}
+
+/**
+ * Honest alert heading: only a `p0_critical` snapshot is a P0. A `high`
+ * alert must not borrow P0 urgency — on-call triage reads the label.
+ */
+function alertHeading(severity: DevErrorSnapshot["severity"]): string {
+  return severity === "p0_critical"
+    ? "🚨 *[BURGONOMICS P0 ALERT]*"
+    : "⚠️ *[BURGONOMICS HIGH ALERT]*";
 }
 
 /**
@@ -135,6 +233,8 @@ export interface AlertDeliveryReport {
   channelsConfigured: number;
   /** Channels whose transport ACKNOWLEDGED (res.ok only). */
   channelsAcknowledged: number;
+  /** True when a fresh persisted marker suppressed this send (already paged within the window). */
+  deduplicated?: boolean;
   /**
    * Sanitized failure codes only — e.g. `slack_http_503`, `slack_transport`,
    * `discord_http_500`. Never a URL, body, or provider response text.
@@ -150,7 +250,13 @@ export interface CaptureErrorSnapshotOptions {
    * failure).
    */
   requireAlertDelivery?: boolean;
-  /** Deterministic snapshot id, so a retry overwrites one row instead of spamming. */
+  /**
+   * Deterministic snapshot id, so a retry overwrites one row instead of
+   * spamming — and, when the previous send for that id was acknowledged
+   * within `DEVELOPER_ALERT_DEDUPE_WINDOW_MS`, does not page again. The
+   * marker is persisted on the snapshot doc (`alertSentAtMs`), so this
+   * holds across instances/ticks, not just within one process.
+   */
   snapshotId?: string;
   /**
    * When true, still writes `dev_error_snapshots/{snapshotId}` (including a
@@ -184,10 +290,12 @@ export async function captureErrorSnapshot(
   snapshot: Omit<DevErrorSnapshot, "createdAt">,
   opts?: CaptureErrorSnapshotOptions
 ): Promise<string> {
+  const explicitSnapshotId =
+    typeof opts?.snapshotId === "string" && opts.snapshotId.trim() ? opts.snapshotId.trim() : null;
   const snapshotId =
-    typeof opts?.snapshotId === "string" && opts.snapshotId.trim()
-      ? opts.snapshotId.trim()
-      : `err_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+    explicitSnapshotId ?? `err_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+  const alertingSeverity = snapshot.severity === "high" || snapshot.severity === "p0_critical";
+  const nowMs = Date.now();
   const scrubbedContext: Record<string, any> | undefined = scrubContext(snapshot.context);
   // Caller-built messages often interpolate raw payment ids
   // (e.g. "Unmatched captured payment pay_...") — mask those too, along
@@ -229,26 +337,80 @@ export async function captureErrorSnapshot(
     Object.entries(maskedSnapshot).filter(([, value]) => value !== undefined)
   ) as DevErrorSnapshot;
 
-  try {
-    if (db && typeof db.collection === "function") {
-      await db.collection("dev_error_snapshots").doc(snapshotId).set(fullSnapshot);
+  // Developer-alert dedupe (deterministic ids only): read the marker a
+  // previous acknowledged send persisted on this snapshot doc. A fresh
+  // marker means retries/ticks for the same failure already paged within
+  // the window, so page once. An unreadable/missing marker fails OPEN to
+  // alerting — suppressing on uncertainty could swallow the only page.
+  // The bounded in-process map is consulted only when the ref cannot be
+  // read at all (get missing/throwing), never over a readable store.
+  let persistedAlertSentAtMs: number | null = null;
+  let alertDeduplicated = false;
+  if (explicitSnapshotId && db && typeof db.collection === "function") {
+    try {
+      const ref = db.collection("dev_error_snapshots").doc(snapshotId) as {
+        get?: () => Promise<{ exists?: boolean; data?: () => unknown }>;
+      };
+      if (typeof ref?.get === "function") {
+        const existing = await ref.get();
+        const existingData =
+          existing?.exists === false || typeof existing?.data !== "function" ? undefined : existing.data();
+        persistedAlertSentAtMs = alertSentAtMsOf(existingData);
+      } else {
+        persistedAlertSentAtMs = alertSentAtBySnapshotId.get(snapshotId) ?? null;
+      }
+    } catch (err) {
+      console.warn("[Errors] Could not read alert-sent marker; alerting fail-open:", err);
+      persistedAlertSentAtMs = alertSentAtBySnapshotId.get(snapshotId) ?? null;
     }
-  } catch (err) {
-    console.error("[Errors] Failed to write dev_error_snapshot to Firestore:", err);
+    if (
+      persistedAlertSentAtMs !== null &&
+      nowMs >= persistedAlertSentAtMs &&
+      nowMs - persistedAlertSentAtMs < DEVELOPER_ALERT_DEDUPE_WINDOW_MS
+    ) {
+      alertDeduplicated = true;
+    }
   }
 
   // If high or P0, dispatch webhook notification with sanitized PII.
   // NOTE: alert on fullSnapshot (masked), never the raw caller snapshot.
+  // Dispatch precedes the single snapshot write so that write can carry the
+  // marker only when a transport actually acknowledged — a failed send
+  // stays re-alertable on the next retry instead of being marked sent.
   let report: AlertDeliveryReport = {
     channelsConfigured: 0,
     channelsAcknowledged: 0,
     failures: [],
   };
-  if (
-    !opts?.suppressAlert &&
-    (snapshot.severity === "high" || snapshot.severity === "p0_critical")
-  ) {
+  if (alertDeduplicated) {
+    // Already acknowledged within the window: delivery proof stays honest
+    // for `requireAlertDelivery` callers without re-paging the channels.
+    report = { channelsConfigured: 1, channelsAcknowledged: 1, failures: [], deduplicated: true };
+  } else if (!opts?.suppressAlert && alertingSeverity) {
     report = await dispatchDeveloperAlert(snapshotId, fullSnapshot);
+  }
+
+  // Marker to persist on this write: a fresh ack stamps now; a deduped or
+  // suppressed retry preserves the previous marker (the plain `set` below
+  // would otherwise erase it and the next tick would page again).
+  const markerMs =
+    report.channelsAcknowledged > 0 && !alertDeduplicated
+      ? nowMs
+      : persistedAlertSentAtMs;
+  const persistedSnapshot: DevErrorSnapshot =
+    markerMs !== null
+      ? { ...fullSnapshot, alertSentAtMs: markerMs, lastAlertedAtMs: markerMs }
+      : fullSnapshot;
+  if (markerMs !== null && report.channelsAcknowledged > 0 && !alertDeduplicated) {
+    rememberAlertSent(snapshotId, markerMs);
+  }
+
+  try {
+    if (db && typeof db.collection === "function") {
+      await db.collection("dev_error_snapshots").doc(snapshotId).set(persistedSnapshot);
+    }
+  } catch (err) {
+    console.error("[Errors] Failed to write dev_error_snapshot to Firestore:", err);
   }
 
   if (opts?.requireAlertDelivery) {
@@ -338,7 +500,9 @@ export function toUserSafeMessage(err: any): string {
 }
 
 /**
- * Dispatches P0 developer alerts to Slack and/or Discord webhooks with PII redaction.
+ * Dispatches developer alerts to Slack and/or Discord webhooks with PII
+ * redaction. The heading names the snapshot's actual severity — `high` is
+ * not labelled P0; only `p0_critical` is.
  *
  * Returns a DELIVERY REPORT rather than swallowing everything: only a transport
  * that answered `res.ok` counts as acknowledged. Failure codes are sanitized to
@@ -351,7 +515,7 @@ async function dispatchDeveloperAlert(
   snapshot: Omit<DevErrorSnapshot, "createdAt">
 ): Promise<AlertDeliveryReport> {
   const alertText =
-    `🚨 *[BURGONOMICS P0 ALERT]*: ${snapshot.message}\n` +
+    `${alertHeading(snapshot.severity)}: ${snapshot.message}\n` +
     `• *Source*: \`${snapshot.source}\`\n` +
     `• *Severity*: \`${snapshot.severity}\`\n` +
     `• *Snapshot ID*: \`${snapshotId}\`\n` +

@@ -164,6 +164,8 @@ describe("storage.rules source is wired to firebase.json", () => {
     // (2026-11-29): matched case-insensitively, so image/Svg+xml cannot slip
     // through the lowercase-only pattern.
     expect(rules).toContain("!request.resource.contentType.matches('(?i)image/svg.*')");
+    // Boundary is inclusive (<= 5 MiB), matching the client's 5 * 1024 * 1024 cap.
+    expect(rules).toContain("request.resource.size <= 5 * 1024 * 1024");
   });
 
   // F06 — a SUSPENDED privileged operator must not keep evidence access just
@@ -231,18 +233,20 @@ describe("support-evidence uploads", () => {
     }
   });
 
-  it("7. denies a file at or over the 5 MB client limit", async () => {
+  it("7. denies a file over the 5 MiB client limit", async () => {
     const over = await upload(evidencePath(OWNER, "big.png"), mockToken(OWNER), {
       contentType: "image/png",
       bytes: Buffer.alloc(MAX_BYTES + 1),
     });
     expect(over.status).toBe(403);
+  });
 
+  it("7a. allows a file of exactly 5 MiB (boundary is <=, matching the client)", async () => {
     const exact = await upload(evidencePath(OWNER, "exact.png"), mockToken(OWNER), {
       contentType: "image/png",
       bytes: Buffer.alloc(MAX_BYTES),
     });
-    expect(exact.status).toBe(403);
+    expect(exact.status).toBe(200);
   });
 
   it("8. allows just under the limit", async () => {

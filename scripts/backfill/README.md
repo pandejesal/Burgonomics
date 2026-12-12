@@ -99,3 +99,41 @@ Rollback restores only the two moved fields — other keys in the saved document
 are audit evidence, and replaying them would overwrite later legitimate
 status/pricing edits. Private copies are left in place; readers work in either
 state.
+
+## Legacy PII out of `admin_stores` (`adminStoresPrivatePiiMigration.ts`)
+
+One-off, reviewed move of the legacy private fields (kitchen roster `staff`,
+manager contacts, compliance `documents`, webhook/queue metadata and private
+analytics — exactly `PRIVATE_FIELDS`, mirroring the partner split's
+`PRIVATE_STORE_KEYS`) off the anonymously-readable `admin_stores/*` documents
+into the brand-only `admin_stores_private/*`, then `FieldValue.delete()` of
+those keys. Public storefront keys and the `storeStatus*` staff-close markers
+are never touched, so anonymous discovery reads are unchanged. Unknown
+non-public keys are reported by name (plan only) and left alone.
+
+Compile once from `functions/` (same flow as the order backfill above), then
+run the compiled script with `NODE_PATH=node_modules`:
+
+```bash
+# Dry run (default; zero writes, field NAMES only — never values)
+STAGING_BACKFILL_CONFIRM=yes BACKFIRE_PROJECT=burgonomics-7faa8 \
+  BACKFILL_MODE=plan node ../scripts/backfill/dist/adminStoresPrivatePiiMigration.js
+
+# Reviewed apply (receipt with removed VALUES written BEFORE the first write;
+# store that file as a secret — it is the rollback source)
+STAGING_BACKFILL_CONFIRM=yes BACKFIRE_PROJECT=burgonomics-7faa8 \
+  BACKFILL_MODE=apply BACKFILL_RECEIPT_PATH=./admin-stores-pii-receipt.json \
+  node ../scripts/backfill/dist/adminStoresPrivatePiiMigration.js
+
+# Rollback: restores the removed values into admin_stores_private ONLY —
+# never back onto the world-readable document
+STAGING_BACKFILL_CONFIRM=yes BACKFIRE_PROJECT=burgonomics-7faa8 \
+  BACKFILL_MODE=rollback BACKFILL_ROLLBACK=./admin-stores-pii-receipt.json \
+  node ../scripts/backfill/dist/adminStoresPrivatePiiMigration.js
+```
+
+Production is a separate opt-in in every mode: `BACKFIRE_PROJECT=burgonomics-prod`
+AND `BACKFILL_PROD_CONFIRM=yes`; any other project id is refused before a
+Firebase app or client is created. The CLI uses the named app
+`admin-stores-pii-backfill-<project>`, never the default app. Do NOT run this
+against production without reviewing the plan output first.

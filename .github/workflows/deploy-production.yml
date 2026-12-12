@@ -1,0 +1,200 @@
+# Production deploy lane — MANUAL ONLY (workflow_dispatch) + GitHub
+# `production` environment approval (required reviewers, repo Settings ->
+# Environments). There is no push/PR trigger: merging to main never deploys.
+#
+# Fail-loud gates, in order:
+#   1. Typed confirmation must equal burgonomics-prod (scripts/release/assert-project.mjs).
+#   2. Live Razorpay keys must be present and live: RAZORPAY_KEY_ID (or RZP_LIVE_KEY_ID)
+#      must start rzp_live_; RAZORPAY_KEY_SECRET / RAZORPAY_WEBHOOK_SECRET present.
+#      scripts/release/check-live-keys.mjs exits 1 otherwise — no mock success,
+#      no deploy. The same values are written to functions/.env because a CI
+#      checkout has no .env (see PRODUCTION_RUNBOOK.md §2a) and functions read
+#      plain process.env via dotenv.
+#   3. FIREBASE_SERVICE_ACCOUNT must be present in the production environment.
+#   4. OTP_HMAC_SECRET must be present (boot refuses without it); the written
+#      functions/.env also sets BRANCH_SECRETS_STRICT=true (boot refuses
+#      production without it) and ships Petpooja either with its full key set
+#      (keys + live URLs) or explicitly as PETPOOJA_ENABLED=false.
+#
+# Deploy always names the project + config explicitly: --config firebase.json
+# -P production via --project burgonomics-prod (firebase.json carries the
+# production-only VPC connector). The .firebaserc default is staging and is
+# never relied on. Staging has its own lane (deploy-staging.yml) which can
+# never target this project.
+name: Deploy production (functions)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_project:
+        description: "Type burgonomics-prod to confirm the production target"
+        required: true
+        type: string
+      deploy_scope:
+        description: "What to deploy"
+        required: true
+        type: choice
+        default: functions
+        options:
+          - functions
+          - firestore
+          - both
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy-production:
+    name: Deploy to burgonomics-prod (approval-gated)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Environment approval gate: with required reviewers configured on the
+    # `production` environment, this job pauses for a human before any step
+    # (and before any secret is exposed) runs.
+    environment: production
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Assert typed target is burgonomics-prod
+        run: node scripts/release/assert-project.mjs burgonomics-prod "${{ inputs.confirm_project }}"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: functions/package-lock.json
+
+      # Gate 2: FAIL LOUD when live keys are absent/test/mock. Runs before the
+      # .env is written and long before any deploy command.
+      - name: Live-key gate (RZP_LIVE / RAZORPAY_* must be live, never mock)
+        run: node scripts/release/check-live-keys.mjs
+        env:
+          RAZORPAY_KEY_ID: ${{ secrets.RZP_LIVE_KEY_ID || secrets.RAZORPAY_KEY_ID }}
+          RAZORPAY_KEY_SECRET: ${{ secrets.RZP_LIVE_KEY_SECRET || secrets.RAZORPAY_KEY_SECRET }}
+          RAZORPAY_WEBHOOK_SECRET: ${{ secrets.RZP_LIVE_WEBHOOK_SECRET || secrets.RAZORPAY_WEBHOOK_SECRET }}
+
+      # Gate 3: fail loud when deploy credentials are absent (no anonymous deploy).
+      - name: Firebase service-account gate
+        run: |
+          set -euo pipefail
+          if [ -z "${FIREBASE_SERVICE_ACCOUNT:-}" ]; then
+            echo "::error::FIREBASE_SERVICE_ACCOUNT secret is absent in the production environment — refusing to deploy"
+            exit 1
+          fi
+          printf '%s' "$FIREBASE_SERVICE_ACCOUNT" > "$RUNNER_TEMP/firebase-sa.json"
+          test -s "$RUNNER_TEMP/firebase-sa.json"
+          echo "GOOGLE_APPLICATION_CREDENTIALS=$RUNNER_TEMP/firebase-sa.json" >> "$GITHUB_ENV"
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+
+      - name: Install Firebase CLI (pinned, same as functions-ci.yml)
+        run: npm install --global firebase-tools@15.34.2
+
+      - name: Install functions dependencies
+        run: npm ci
+        working-directory: functions
+
+      # A CI checkout has no functions/.env (gitignored); without this the
+      # deploy would ship zero env vars. Only gated values + project identity
+      # are written — never mock defaults. This step is also the fail-before-
+      # deploy gate for the remaining boot-required secrets: OTP_HMAC_SECRET
+      # (mandatory), BRANCH_SECRETS_STRICT=true (written unconditionally),
+      # and Petpooja — either its full key set + live URLs, or an explicit
+      # PETPOOJA_ENABLED=false. Partial Petpooja config refuses the deploy.
+      - name: Write functions/.env from gated production secrets
+        run: |
+          set -euo pipefail
+          if [ -z "${OTP_HMAC_SECRET:-}" ]; then
+            echo "::error::OTP_HMAC_SECRET secret is absent in the production environment — refusing to deploy (functions boot requires it)"
+            exit 1
+          fi
+          petpooja_keys_present=0
+          for v in PETPOOJA_APP_KEY PETPOOJA_APP_SECRET PETPOOJA_ACCESS_TOKEN PETPOOJA_WEBHOOK_SECRET; do
+            if [ -n "${!v:-}" ]; then petpooja_keys_present=$((petpooja_keys_present + 1)); fi
+          done
+          petpooja_enabled=false
+          case "${PETPOOJA_ENABLED:-}" in
+            false) petpooja_enabled=false ;;
+            true|"")
+              if [ "$petpooja_keys_present" -eq 4 ]; then
+                petpooja_enabled=true
+              elif [ "$petpooja_keys_present" -eq 0 ]; then
+                petpooja_enabled=false
+              else
+                echo "::error::partial Petpooja config (${petpooja_keys_present}/4 keys set) — set PETPOOJA_APP_KEY, PETPOOJA_APP_SECRET, PETPOOJA_ACCESS_TOKEN and PETPOOJA_WEBHOOK_SECRET, or set none with PETPOOJA_ENABLED=false; refusing to deploy"
+                exit 1
+              fi ;;
+            *) echo "::error::PETPOOJA_ENABLED must be 'true' or 'false' (got '${PETPOOJA_ENABLED}')"; exit 1 ;;
+          esac
+          if [ "$petpooja_enabled" = "true" ]; then
+            missing_urls=""
+            for v in PETPOOJA_MENU_URL PETPOOJA_ORDER_URL PETPOOJA_STOCK_URL PETPOOJA_CANCEL_URL; do
+              if [ -z "${!v:-}" ]; then missing_urls="${missing_urls} ${v}"; fi
+            done
+            if [ -n "$missing_urls" ]; then
+              echo "::error::Petpooja is enabled but live URL secret(s) absent:${missing_urls} — set them in the production environment or set PETPOOJA_ENABLED=false; refusing to deploy"
+              exit 1
+            fi
+          fi
+          {
+            printf 'BURGONOMICS_ENV=production\n'
+            printf 'FIREBASE_PROJECT_ID=burgonomics-prod\n'
+            printf 'FIREBASE_REGION=asia-south1\n'
+            printf 'OTP_HMAC_SECRET=%s\n' "$OTP_HMAC_SECRET"
+            printf 'BRANCH_SECRETS_STRICT=true\n'
+            printf 'RAZORPAY_KEY_ID=%s\n' "$RAZORPAY_KEY_ID"
+            printf 'RAZORPAY_KEY_SECRET=%s\n' "$RAZORPAY_KEY_SECRET"
+            printf 'RAZORPAY_WEBHOOK_SECRET=%s\n' "$RAZORPAY_WEBHOOK_SECRET"
+            printf 'PETPOOJA_ENABLED=%s\n' "$petpooja_enabled"
+            if [ "$petpooja_enabled" = "true" ]; then
+              printf 'PETPOOJA_APP_KEY=%s\n' "$PETPOOJA_APP_KEY"
+              printf 'PETPOOJA_APP_SECRET=%s\n' "$PETPOOJA_APP_SECRET"
+              printf 'PETPOOJA_ACCESS_TOKEN=%s\n' "$PETPOOJA_ACCESS_TOKEN"
+              printf 'PETPOOJA_WEBHOOK_SECRET=%s\n' "$PETPOOJA_WEBHOOK_SECRET"
+              printf 'PETPOOJA_MENU_URL=%s\n' "$PETPOOJA_MENU_URL"
+              printf 'PETPOOJA_ORDER_URL=%s\n' "$PETPOOJA_ORDER_URL"
+              printf 'PETPOOJA_STOCK_URL=%s\n' "$PETPOOJA_STOCK_URL"
+              printf 'PETPOOJA_CANCEL_URL=%s\n' "$PETPOOJA_CANCEL_URL"
+              if [ -n "${PETPOOJA_CALLBACK_URL:-}" ]; then printf 'PETPOOJA_CALLBACK_URL=%s\n' "$PETPOOJA_CALLBACK_URL"; fi
+            fi
+          } > functions/.env
+          echo "functions/.env written (variable names only; values not printed)"
+        env:
+          OTP_HMAC_SECRET: ${{ secrets.OTP_HMAC_SECRET }}
+          PETPOOJA_ENABLED: ${{ vars.PETPOOJA_ENABLED }}
+          PETPOOJA_APP_KEY: ${{ secrets.PETPOOJA_APP_KEY }}
+          PETPOOJA_APP_SECRET: ${{ secrets.PETPOOJA_APP_SECRET }}
+          PETPOOJA_ACCESS_TOKEN: ${{ secrets.PETPOOJA_ACCESS_TOKEN }}
+          PETPOOJA_WEBHOOK_SECRET: ${{ secrets.PETPOOJA_WEBHOOK_SECRET }}
+          PETPOOJA_MENU_URL: ${{ secrets.PETPOOJA_MENU_URL }}
+          PETPOOJA_ORDER_URL: ${{ secrets.PETPOOJA_ORDER_URL }}
+          PETPOOJA_STOCK_URL: ${{ secrets.PETPOOJA_STOCK_URL }}
+          PETPOOJA_CANCEL_URL: ${{ secrets.PETPOOJA_CANCEL_URL }}
+          PETPOOJA_CALLBACK_URL: ${{ secrets.PETPOOJA_CALLBACK_URL }}
+          RAZORPAY_KEY_ID: ${{ secrets.RZP_LIVE_KEY_ID || secrets.RAZORPAY_KEY_ID }}
+          RAZORPAY_KEY_SECRET: ${{ secrets.RZP_LIVE_KEY_SECRET || secrets.RAZORPAY_KEY_SECRET }}
+          RAZORPAY_WEBHOOK_SECRET: ${{ secrets.RZP_LIVE_WEBHOOK_SECRET || secrets.RAZORPAY_WEBHOOK_SECRET }}
+
+      - name: Deploy (explicit production project + config)
+        run: |
+          set -euo pipefail
+          case "${{ inputs.deploy_scope }}" in
+            functions)  firebase deploy --config firebase.json --project burgonomics-prod --only functions ;;
+            firestore)  firebase deploy --config firebase.json --project burgonomics-prod --only firestore ;;
+            both)       firebase deploy --config firebase.json --project burgonomics-prod --only functions,firestore ;;
+            *) echo "::error::unknown deploy_scope '${{ inputs.deploy_scope }}'"; exit 1 ;;
+          esac
+
+      - name: Post-deploy health check
+        run: |
+          set -euo pipefail
+          curl -fsS --retry 6 --retry-delay 10 --retry-all-errors \
+            https://asia-south1-burgonomics-prod.cloudfunctions.net/api/health
+          echo
+          echo "health check OK"

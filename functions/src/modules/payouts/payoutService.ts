@@ -60,6 +60,14 @@ export const NON_TERMINAL_PAYOUT_STATUSES = new Set<PayoutRecordStatus>([
   "uncertain",
 ]);
 
+/**
+ * How long a claim may sit without a gateway payout id before the probe marks
+ * it for MANUAL recovery. The by-reference listing is the only proof available
+ * here, and a missed listing would let a retry mint a new gateway identity and
+ * pay twice — so crossing this window pages ops; it never auto-releases.
+ */
+export const STALE_CLAIM_RELEASE_MS = 30 * 60 * 1000;
+
 const TERMINAL_REFUND_STATUSES = new Set([
   "COMPLETED",
   "FAILED",
@@ -1106,6 +1114,18 @@ export async function settlePayoutRecord(params: {
     if (existing.status === "processed" || existing.status === "reversed") {
       return existing;
     }
+    // A late `processed` for a payout we already failed must not credit the
+    // ledger: the failure was a proven terminal gateway state. The only failure
+    // that may still settle is our own stale-claim release (no gateway payout
+    // existed at release time), where a late success means the money DID move.
+    if (existing.status === "failed") {
+      const releasedClaim = String(existing.failureReason || "").startsWith(
+        "PAYOUT_STALE_CLAIM_NO_GATEWAY_PAYOUT"
+      );
+      if (!releasedClaim) {
+        return existing;
+      }
+    }
 
     const branchMonthKey = `${existing.branchId}_${existing.monthKey}`;
     const ledgerRef = firestore.collection(SETTLEMENT_PAYMENTS).doc(branchMonthKey);
@@ -1546,17 +1566,73 @@ export async function probeSettlementPayout(params: {
   }
 
   if (!entity) {
+    // A claim whose POST never reached RazorpayX has no gateway payout to
+    // find. The old code only bumped probeCount, so `activePayoutId` stayed
+    // set forever. Auto-releasing it would be worse: the by-reference listing
+    // is the ONLY proof, and if it misses an existing payout the retry mints a
+    // new gateway identity and pays twice. Keep the lock, page ops, and let a
+    // human confirm no payout exists before releasing.
+    const claimedAtMs =
+      typeof record.claimedAtMs === "number" && Number.isFinite(record.claimedAtMs)
+        ? record.claimedAtMs
+        : null;
+    const releasableStatus = record.status === "claimed" || record.status === "uncertain";
+    // The reference lookup used the CURRENT account number. A rotated source
+    // account would make a real payout invisible, so absence proves nothing
+    // unless the claim was made against the same account.
+    const sourceLast4 = String(record.sourceAccountNumberLast4 || "").trim();
+    const currentLast4 = maskAccountNumber(config.razorpayX.accountNumber).last4;
+    const lookupAccountMatches = Boolean(sourceLast4) && sourceLast4 === currentLast4;
+    const staleUnverified =
+      !record.razorpayPayoutId &&
+      releasableStatus &&
+      lookupAccountMatches &&
+      claimedAtMs !== null &&
+      now - claimedAtMs >= STALE_CLAIM_RELEASE_MS;
+    if (staleUnverified) {
+      await firestore
+        .collection(SETTLEMENT_PAYMENTS)
+        .doc(`${record.branchId}_${record.monthKey}`)
+        .set(
+          {
+            manualRecoveryRequired: {
+              reason: "stale_payout_claim",
+              payoutId: record.id,
+              branchId: record.branchId,
+              monthKey: record.monthKey,
+              detectedAtMs: now,
+              note:
+                "Claim has no gateway payout id and no reference match. Confirm in the RazorpayX dashboard that no payout exists, then release it before retrying.",
+            },
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+      await captureErrorSnapshot({
+        source: "payments",
+        severity: "high",
+        message: `Stale payout claim ${record.id} (${record.branchId} ${record.monthKey}) has no gateway payout id or reference match — locked for MANUAL release; do not retry until confirmed in RazorpayX`,
+        branchId: record.branchId,
+      }).catch(() => undefined);
+    }
+
     await payoutRef.set(
       {
         lastProbedAtMs: now,
         probeCount: nextProbeCount,
         updatedAtMs: now,
         updatedAt: FieldValue.serverTimestamp(),
+        ...(staleUnverified ? { staleClaimDetectedAtMs: now } : {}),
       },
       { merge: true }
     );
     return {
-      payout: { ...record, lastProbedAtMs: now, probeCount: nextProbeCount },
+      payout: {
+        ...record,
+        lastProbedAtMs: now,
+        probeCount: nextProbeCount,
+        ...(staleUnverified ? { staleClaimDetectedAtMs: now } : {}),
+      },
       resolved: false,
       probeSource,
     };

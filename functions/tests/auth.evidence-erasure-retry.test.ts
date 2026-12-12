@@ -402,7 +402,12 @@ describe("retryPendingEvidenceErasuresWorker", () => {
     expect(storageCalls).toEqual([]);
     expect(store.get(`${ANONYMISATION_LEDGER}/${UID_PENDING}`).evidenceFiles).toBe(2);
     expect(store.get(`${ANONYMISATION_LEDGER}/${UID_PENDING}`).evidenceRetryAttempts).toBe(1);
-    expect(snapshotCalls).toHaveLength(0);
+    // The evidence retry itself must not alert. A sensitive-action audit
+    // write may alert (auditLog now pages on failure); that is a separate lane.
+    const nonAudit = snapshotCalls.filter(
+      (s) => !/audit/i.test(String(s?.snapshot?.message ?? ""))
+    );
+    expect(nonAudit).toHaveLength(0);
   });
 
   it("keeps complete:false when another anonymisation failure remains after evidence succeeds", async () => {

@@ -693,7 +693,10 @@ export function summarizeSettlementOrders(
         // Unit-safe: the server's counter-UPI entry stamp wins; a legacy row
         // without it falls back to the existing cash amount resolver.
         const amount = resolveBranchUpiAmount(order);
-        if (amount.ambiguous) {
+        // Unreadable (paise === null) is ambiguous for settlement: exclude and
+        // flag it, never book 0 and commission the row as if settled.
+        const amountAmbiguous = amount.ambiguous || amount.paise === null;
+        if (amountAmbiguous) {
           cashAmountAmbiguousOrders += 1;
         } else {
           branchUpiCollectedPaise += amount.paise ?? 0;
@@ -705,7 +708,7 @@ export function summarizeSettlementOrders(
         // the same exact pre-GST counter base. A walk-in normally has no
         // delivery fee, but if one ever carried a fee the brand fronted, it is
         // recovered exactly like cash.
-        if (!amount.ambiguous) {
+        if (!amountAmbiguous) {
           cashCourierFeeExactPaise += courierFeePaiseOf(order);
           const netFoodPaise = netFoodPaiseOf(order);
           if (netFoodPaise !== null) {
@@ -727,7 +730,10 @@ export function summarizeSettlementOrders(
         // Review 5 finding 4: never multiply an ambiguous legacy total by 100.
         // A paise-stored `25900` must stay 25,900 paise, not become ₹25,900.
         const amount = resolveCashAmount(order);
-        if (amount.ambiguous) {
+        // Unreadable (paise === null, source "unreadable") must not book 0,
+        // commission the food base at ratio 1, or keep the statement payable:
+        // count it ambiguous so buildSettlementStatement marks it incomplete.
+        if (amount.ambiguous || amount.paise === null) {
           cashAmountAmbiguousOrders += 1;
           cashOrders += 1;
           continue;

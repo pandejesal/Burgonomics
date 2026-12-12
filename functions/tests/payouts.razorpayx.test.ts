@@ -1246,4 +1246,95 @@ describe("RazorpayX franchise payouts", () => {
     expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${initiated.payout.id}`].status).toBe("failed");
     expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_${MONTH}`].activePayoutId).toBeNull();
   });
+
+  it("releases a stale claim only when the gateway lookup covers the claim's own source account", async () => {
+    enablePayoutsConfig();
+    const stmtId = seedStatement();
+    const now = 1733100000000;
+    const last4 = config.razorpayX.accountNumber.slice(-4);
+    const recordId = "payout_stale_1";
+    savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_${MONTH}`] = {
+      branchId: BRANCH,
+      monthKey: MONTH,
+      settledNetPaise: 0,
+      activePayoutId: recordId,
+      activePayoutStatus: "claimed",
+      payoutAttemptCount: 1,
+      payoutIds: [recordId],
+    };
+    const baseRecord = {
+      recordType: "payout",
+      id: recordId,
+      branchId: BRANCH,
+      branchName: "Burgonomics - Surat",
+      monthKey: MONTH,
+      statementId: stmtId,
+      statementVersion: 1,
+      amountPaise: 150000,
+      currency: "INR",
+      mode: "IMPS",
+      purpose: "payout",
+      idempotencyKey: "pyx_stale_claim",
+      attemptNumber: 1,
+      status: "claimed",
+      razorpayPayoutId: null,
+      beneficiary: { fundAccountId: "fa_1" },
+      sourceAccountNumberLast4: last4,
+      claimedAtMs: now - 31 * 60 * 1000,
+      updatedAtMs: now - 31 * 60 * 1000,
+    };
+    savedDocs[`${SETTLEMENT_PAYMENTS}/${recordId}`] = { ...baseRecord };
+
+    const emptyLookup = createFakeTransport(async (req) => {
+      if (req.method === "GET" && req.path.startsWith("/v1/payouts?")) {
+        return { statusCode: 200, bodyText: JSON.stringify({ items: [] }) };
+      }
+      throw new Error(`Unexpected call ${req.method} ${req.path}`);
+    });
+
+    const probed = await probeSettlementPayout({
+      payoutRecordId: recordId,
+      transport: emptyLookup.transport,
+      now,
+    });
+    // NEVER auto-release: a missed listing would mint a new gateway identity
+    // and pay twice. The claim stays locked and ops is paged to verify.
+    expect(probed.resolved).toBe(false);
+    expect(probed.probeSource).toBe("by_reference");
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${recordId}`].status).toBe("claimed");
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${recordId}`].staleClaimDetectedAtMs).toBe(now);
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_${MONTH}`].activePayoutId).toBe(recordId);
+    expect(
+      savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_${MONTH}`].manualRecoveryRequired
+    ).toMatchObject({ reason: "stale_payout_claim", payoutId: recordId });
+
+    // A claim made from a DIFFERENT source account cannot be proven absent by
+    // a lookup against the current one: it must stay locked.
+    const otherId = "payout_stale_other_account";
+    savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_${MONTH}`] = {
+      branchId: BRANCH,
+      monthKey: MONTH,
+      settledNetPaise: 0,
+      activePayoutId: otherId,
+      activePayoutStatus: "claimed",
+      payoutAttemptCount: 2,
+      payoutIds: [recordId, otherId],
+    };
+    savedDocs[`${SETTLEMENT_PAYMENTS}/${otherId}`] = {
+      ...baseRecord,
+      id: otherId,
+      idempotencyKey: "pyx_stale_other",
+      attemptNumber: 2,
+      sourceAccountNumberLast4: "0000",
+    };
+
+    const kept = await probeSettlementPayout({
+      payoutRecordId: otherId,
+      transport: emptyLookup.transport,
+      now,
+    });
+    expect(kept.resolved).toBe(false);
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${otherId}`].status).toBe("claimed");
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_${MONTH}`].activePayoutId).toBe(otherId);
+  });
 });

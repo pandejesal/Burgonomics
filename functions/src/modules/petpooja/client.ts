@@ -69,22 +69,36 @@ export function getPetpoojaConfig(): PetpoojaClientConfig {
   // There is deliberately NO inbound HMAC verifier: the vendor confirmed
   // (2026-12) callbacks are unsigned bearer calls, so a general HMAC helper
   // here would invite re-wiring a trust path the vendor never offers.
+  //
+  // URLs have NO dev-host fallback here. Production leaves them empty unless
+  // explicitly configured, and this function refuses to hand a caller the
+  // vendor's dev gateway — a live KOT pushed there is a lost order.
+  const menuUrl = config.petpooja.menuUrl || "";
+  const orderUrl = config.petpooja.orderUrl || "";
+  const stockUrl = config.petpooja.stockUrl || "";
+  const cancelUrl = config.petpooja.cancelUrl || "";
+  const missing = [
+    ["PETPOOJA_MENU_URL", menuUrl],
+    ["PETPOOJA_ORDER_URL", orderUrl],
+    ["PETPOOJA_STOCK_URL", stockUrl],
+    ["PETPOOJA_CANCEL_URL", cancelUrl],
+  ]
+    .filter(([, value]) => !String(value).trim())
+    .map(([name]) => name);
+  if (missing.length > 0) {
+    throw new Error(
+      `PETPOOJA_NOT_CONFIGURED: ${missing.join(", ")} unset — refusing to call ` +
+        `the vendor's dev hosts. Set the live PETPOOJA_*_URL values in functions/.env.`
+    );
+  }
   return {
     appKey: config.petpooja.appKey || "",
     appSecret: config.petpooja.appSecret || "",
     accessToken: config.petpooja.accessToken || "",
     webhookSecret: config.petpooja.webhookSecret || "",
-    menuUrl:
-      config.petpooja.menuUrl ||
-      "https://qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com/V1/mapped_restaurant_menus",
-    orderUrl:
-      config.petpooja.orderUrl ||
-      "https://47pfzh5sf2.execute-api.ap-southeast-1.amazonaws.com/V1/save_order",
-    stockUrl:
-      config.petpooja.stockUrl ||
-      "https://qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com/V1/update_item_stock",
-    cancelUrl:
-      config.petpooja.cancelUrl ||
-      "https://qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com/V1/update_order_status",
+    menuUrl,
+    orderUrl,
+    stockUrl,
+    cancelUrl,
   };
 }

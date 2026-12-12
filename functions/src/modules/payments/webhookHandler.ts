@@ -88,6 +88,22 @@ function refundRequestDocIdFor(
 }
 
 /**
+ * Doc id for webhook-derived collections from the UNSIGNED
+ * `x-razorpay-event-id` header (the HMAC covers the body only). A crafted
+ * value containing `/`, `.` segments or excess length must never reach
+ * `doc()` raw — it would path-escape or throw and 500-retry-storm real
+ * money. Safe ids keep their readable form; anything else deterministically
+ * hashes to a safe suffix, so retries of the same delivery converge.
+ */
+function safeEventDocId(prefix: string, eventId: string): string {
+  if (isSafeDocId(eventId) && prefix.length + eventId.length <= 128) {
+    return `${prefix}${eventId}`;
+  }
+  const digest = crypto.createHash("sha256").update(eventId).digest("hex");
+  return `${prefix}h_${digest.slice(0, 48)}`;
+}
+
+/**
  * Settle the coupon slot of a capture whose money is already settled as a
  * REFUND (or held for a human on a cancelled order). Never throws: the money
  * decision is made by the time this runs, and a coupon bookkeeping fault must
@@ -368,7 +384,21 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
   // and a claim we deliberately HELD FOR RETRY are exempt (see the block below,
   // which answers 2xx for a bounded late delivery and parks anything absurdly
   // old instead of the old permanent 401 — C11 finding 3).
-  const auditDocRef = db.collection("payment_audits").doc(`aud_evt_${eventId}`);
+  const auditDocRef = db.collection("payment_audits").doc(safeEventDocId("aud_evt_", eventId));
+  // Complete the idempotency claim for branches that return early with a 200
+  // (refund.failed). Without this the redelivery re-acquires the claim and
+  // re-runs the release/announce side effects. Best-effort: a failed write
+  // leaves the claim open for provider retry rather than failing settled money.
+  const completeEventClaim = async (): Promise<void> => {
+    try {
+      await auditDocRef.set(
+        { eventId, event, completedAt: FieldValue.serverTimestamp() },
+        { merge: true }
+      );
+    } catch (err: any) {
+      console.warn("[Razorpay Webhook] claim completion failed:", err?.message || err);
+    }
+  };
   const CLAIM_TTL_MS = 10 * 60 * 1000;
   // Tri-state lease: "new" (we claimed it — process), "done" (a prior
   // attempt completed — 200 ack), "inflight" (a prior attempt claimed
@@ -473,10 +503,12 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
   // Contract now:
   //   • within LATE_DELIVERY_BOUND_MS: process normally, and stamp
   //     `lateDeliveryAt` on the claim so the lateness is evidence, not silence;
-  //   • beyond the bound: park visibly (`unmatched_payments`) and still answer
+  //   • beyond the bound: park visibly (`unmatched_payments`) and answer
   //     2xx, so the endpoint is never disabled by an event we simply cannot
   //     trust the age of. The claim is COMPLETED (not deleted) so the park is
-  //     traceable and a later redelivery does not re-park.
+  //     traceable and a later redelivery does not re-park. A FAILED park write
+  //     is the exception: it answers 500 BEFORE the claim is completed, so
+  //     Razorpay retries instead of the event vanishing behind a 200.
   // Auth never weakens: the HMAC above was already verified in full.
   const FRESHNESS_WINDOW_MS = 15 * 60 * 1000;
   /** Absolute bound for a late first delivery we will still act on: 30 days. */
@@ -494,7 +526,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
       ageDays,
     });
     try {
-      await db.collection("unmatched_payments").doc(`ump_${eventId}`).set(
+      await db.collection("unmatched_payments").doc(safeEventDocId("ump_", eventId)).set(
         {
           eventId,
           event,
@@ -512,10 +544,17 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
         { merge: true }
       );
     } catch (parkErr: any) {
-      console.warn(
-        "[Razorpay Webhook] late-delivery park write failed (still answering 2xx):",
+      // The park write is the ONLY durable record of this event: swallowing
+      // its failure and completing the claim below answered 200 for an event
+      // nobody parked, and Razorpay never retried it. Fail BEFORE the claim
+      // is completed instead — 500 so Razorpay redelivers, and the redelivery
+      // re-attempts the (idempotent, merge-set) park.
+      console.error(
+        "[Razorpay Webhook] late-delivery park write failed — 500 so Razorpay retries (claim left incomplete):",
         parkErr?.message || parkErr
       );
+      res.status(500).json({ error: "Late-delivery park write failed — retry requested" });
+      return;
     }
     try {
       // COMPLETE the claim, never delete it: the delivery was seen, signature
@@ -533,7 +572,15 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
         { merge: true }
       );
     } catch (claimErr: any) {
-      console.warn("[Razorpay Webhook] late-delivery claim completion failed:", claimErr?.message || claimErr);
+      // Parked but not completed: acking 200 here would strand the claim
+      // incomplete with no retry. 500 so the redelivery re-parks
+      // idempotently and retries the completion.
+      console.error(
+        "[Razorpay Webhook] late-delivery claim completion failed — 500 so Razorpay retries:",
+        claimErr?.message || claimErr
+      );
+      res.status(500).json({ error: "Late-delivery claim completion failed — retry requested" });
+      return;
     }
     // 2xx: Razorpay must stop retrying an event we have parked, and a stream of
     // these must never disable the endpoint.
@@ -588,16 +635,31 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
         listedPayments.length === 1 && typeof listedPayments[0] === "string"
           ? listedPayments[0]
           : undefined;
+      // A SINGLE object-shaped entry is also unambiguous — order.paid is the
+      // only payment list on the order, so its id is the captured payment even
+      // when the payload omitted a status field.
+      const singleListedObjectId =
+        listedPayments.length === 1 &&
+        listedPayments[0] &&
+        typeof listedPayments[0] === "object" &&
+        typeof (listedPayments[0] as any).id === "string"
+          ? String((listedPayments[0] as any).id)
+          : undefined;
       const listedPaymentId =
         typeof capturedListedPayment?.id === "string"
           ? capturedListedPayment.id
           : typeof paymentEntity?.payment_id === "string"
           ? paymentEntity.payment_id
-          : singleListedStringId;
+          : singleListedStringId ?? singleListedObjectId;
       const razorpayPaymentId =
         event === "order.paid"
           ? eventPaymentId || listedPaymentId
           : paymentEntity?.id;
+      // order.paid identifies the GATEWAY order in paymentEntity.id — never
+      // substitute it as the payment id. With no event payment and no
+      // resolvable listed payment, park for review instead of confirming
+      // against the gateway order id.
+      const orderPaidWithoutPaymentId = event === "order.paid" && !razorpayPaymentId;
 
       if (orderId && !isSafeDocId(orderId)) {
         // Fail-closed id shape: crafted notes.orderId values (slashes,
@@ -608,7 +670,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           severity: "high",
           message: `Webhook ${event} carries an unsafe order id — refusing ghost CONFIRM, parked for review`,
         });
-        await db.collection("unmatched_payments").doc(`ump_${eventId}`).set(
+        await db.collection("unmatched_payments").doc(safeEventDocId("ump_", eventId)).set(
           {
             eventId,
             event,
@@ -632,7 +694,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           severity: "high",
           message: `Unmatched captured payment ${paymentId} (${event}): no notes.orderId — manual review required`,
         });
-        await db.collection("unmatched_payments").doc(`ump_${eventId}`).set(
+        await db.collection("unmatched_payments").doc(safeEventDocId("ump_", eventId)).set(
           {
             eventId,
             event,
@@ -644,9 +706,31 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           },
           { merge: true }
         );
+      } else if (orderPaidWithoutPaymentId) {
+        await captureErrorSnapshot({
+          source: "payments",
+          severity: "high",
+          message: `Webhook order.paid for order ${orderId} carries no resolvable payment id — refusing to substitute the Razorpay order id as the payment id, parked for review`,
+          orderId,
+        }).catch(() => undefined);
+        await db.collection("unmatched_payments").doc(safeEventDocId("ump_", eventId)).set(
+          {
+            eventId,
+            event,
+            razorpayPaymentId: "unknown",
+            razorpayOrderId: typeof paymentEntity?.id === "string" ? paymentEntity.id : null,
+            amount: paymentEntity?.amount ? paymentEntity.amount / 100 : null,
+            currency: paymentEntity?.currency || "INR",
+            claimedOrderId: orderId || null,
+            receivedAt: FieldValue.serverTimestamp(),
+            status: "needs_review",
+            reason: "confirm_payment_id_unresolvable",
+          },
+          { merge: true }
+        );
       }
 
-      if (orderId && isSafeDocId(orderId)) {
+      if (orderId && isSafeDocId(orderId) && !orderPaidWithoutPaymentId) {
         // Loop 4: bind BEFORE confirming. Fetch the order first: a typo'd or
         // deleted id must not be resurrected as a partial CONFIRMED doc by the
         // merge-set below, and an under-captured / wrong-order payment must
@@ -741,7 +825,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
             orderId,
             razorpayPaymentId: razorpayPaymentId || undefined,
           });
-          await db.collection("unmatched_payments").doc(`ump_${eventId}`).set(
+          await db.collection("unmatched_payments").doc(safeEventDocId("ump_", eventId)).set(
             {
               eventId,
               event,
@@ -770,7 +854,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
             orderId,
             razorpayPaymentId: razorpayPaymentId || undefined,
           });
-          await db.collection("unmatched_payments").doc(`ump_${eventId}`).set(
+          await db.collection("unmatched_payments").doc(safeEventDocId("ump_", eventId)).set(
             {
               eventId,
               event,
@@ -797,7 +881,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
             orderId,
             razorpayPaymentId: razorpayPaymentId || undefined,
           });
-          await db.collection("unmatched_payments").doc(`ump_${eventId}`).set(
+          await db.collection("unmatched_payments").doc(safeEventDocId("ump_", eventId)).set(
             {
               eventId,
               event,
@@ -834,7 +918,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
             orderId,
             razorpayPaymentId: razorpayPaymentId || undefined,
           });
-          await db.collection("unmatched_payments").doc(`ump_${eventId}`).set(
+          await db.collection("unmatched_payments").doc(safeEventDocId("ump_", eventId)).set(
             {
               eventId,
               event,
@@ -867,7 +951,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
             orderId,
             razorpayPaymentId: razorpayPaymentId || undefined,
           });
-          await db.collection("unmatched_payments").doc(`ump_${eventId}`).set(
+          await db.collection("unmatched_payments").doc(safeEventDocId("ump_", eventId)).set(
             {
               eventId,
               event,
@@ -934,7 +1018,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           // and must not be rung at the kitchen. 200: Razorpay must not retry
           // money that has already been returned. BOTH arms park the decision,
           // so a suppressed delivery is never a silent 200 with no record.
-          await db.collection("unmatched_payments").doc(`ump_${eventId}`).set(
+          await db.collection("unmatched_payments").doc(safeEventDocId("ump_", eventId)).set(
             {
               eventId,
               event,
@@ -975,7 +1059,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           // receipt if the POST actually landed) and ask the provider to
           // redeliver. The scheduled recovery sweep is the path that does not
           // depend on that redelivery ever arriving.
-          await db.collection("unmatched_payments").doc(`ump_${eventId}`).set(
+          await db.collection("unmatched_payments").doc(safeEventDocId("ump_", eventId)).set(
             {
               eventId,
               event,
@@ -1370,7 +1454,22 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
             lateCaptureRefunded = refundOutcome.refunded === true;
             lateCaptureRefundId = refundOutcome.refunded ? refundOutcome.refundId : null;
           }
-          await db.collection("unmatched_payments").doc(`ump_${eventId}`).set(
+          // Benign duplicate: the second channel delivery (order.paid after
+          // payment.captured, or vice versa) for the SAME payment on an order
+          // already confirmed-or-later and not terminally ended. The money is
+          // already recorded on the order — parking it as needs_review would
+          // flood ops with a false unmatched-payment row per duplicate.
+          const benignSuppressedDuplicate =
+            suppressedReason === "suppressed_later_state" &&
+            !isCancelledOrder &&
+            isOrderLifecycleConfirmedOrLater(freshOrder) &&
+            !isTerminalOrderStatus(freshOrder) &&
+            freshOrder?.status?.terminal !== true &&
+            freshOrder?.terminal !== true &&
+            (!razorpayPaymentId ||
+              txOutcome?.recordedPaymentId === razorpayPaymentId);
+          if (!benignSuppressedDuplicate) {
+          await db.collection("unmatched_payments").doc(safeEventDocId("ump_", eventId)).set(
             {
               eventId,
               event,
@@ -1400,6 +1499,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
             },
             { merge: true }
           );
+          }
           // TERMINAL REFUND: the order will never be cooked (CANCELLED) or was
           // already refunded. Settle the coupon slot here — the capture path's
           // commit above is skipped for every suppressed confirmation, and
@@ -1428,7 +1528,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           message: `Webhook payment.failed for order ${String(orderId)} — ${reason}, parked for review`,
           razorpayPaymentId: failedPaymentId || undefined,
         }).catch(() => undefined);
-        await db.collection("unmatched_payments").doc(`ump_${eventId}`).set(
+        await db.collection("unmatched_payments").doc(safeEventDocId("ump_", eventId)).set(
           {
             eventId,
             event,
@@ -1631,7 +1731,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
 
       if (!failedRefundId) {
         // Nothing to address: park it rather than ack a money event silently.
-        await db.collection("unmatched_payments").doc(`ump_refund_failed_${eventId}`).set(
+        await db.collection("unmatched_payments").doc(safeEventDocId("ump_refund_failed_", eventId)).set(
           {
             eventId,
             event,
@@ -1643,6 +1743,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           },
           { merge: true }
         );
+        await completeEventClaim();
         res.status(200).json({ status: "refund_failed_parked" });
         return;
       }
@@ -1671,7 +1772,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           orderId: safeNoteOrderId || undefined,
           razorpayPaymentId: paymentIdFromNote || undefined,
         }).catch(() => undefined);
-        await db.collection("unmatched_payments").doc(`ump_refund_failed_${eventId}`).set(
+        await db.collection("unmatched_payments").doc(safeEventDocId("ump_refund_failed_", eventId)).set(
           {
             eventId,
             event,
@@ -1688,6 +1789,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           },
           { merge: true }
         );
+        await completeEventClaim();
         res.status(200).json({ status: "refund_failed_parked" });
         return;
       }
@@ -1709,6 +1811,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
         releasedOrder && releasedOrder.exists ? releasedOrder.data() : null
       );
 
+      await completeEventClaim();
       res.status(200).json({ status: "refund_failed_released", outcome: release.outcome });
       return;
     } else if (event === "refund.processed") {
@@ -1735,7 +1838,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           severity: "high",
           message: `Processed refund ${refundId} carries no payment_id — cannot bind it to an order; manual review required`,
         });
-        await db.collection("unmatched_payments").doc(`ump_refund_${eventId}`).set(
+        await db.collection("unmatched_payments").doc(safeEventDocId("ump_refund_", eventId)).set(
           {
             eventId,
             event,
@@ -1754,7 +1857,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           severity: "high",
           message: `Ambiguous processed refund ${refundId} (payment ${paymentId}, amount ${amount}) — ${matchedOrders.length} orders share this payment id; manual review required`,
         });
-        await db.collection("unmatched_payments").doc(`ump_refund_${eventId}`).set(
+        await db.collection("unmatched_payments").doc(safeEventDocId("ump_refund_", eventId)).set(
           {
             eventId,
             event,
@@ -1789,6 +1892,18 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           // overload is chosen (a bare `any` selects the Query overload and
           // makes `snap` a QuerySnapshot at compile time).
           const snap: any = await (tx as any).get(orderDoc.ref);
+          // The order matched the pre-transaction lookup but is gone now
+          // (deleted between lookup and tx). Refuse rather than merge-set a
+          // phantom order doc carrying only refund fields; the caller parks
+          // the event for review instead.
+          if (!snap.exists) {
+            return {
+              isNewRefund: false,
+              overCapturedPaise: 0,
+              refundWithoutCapture: false,
+              missingOrder: true,
+            };
+          }
           const data = (snap.exists ? snap.data() : {}) as any;
           const existingTotal = Number(data.refundedTotalPaise) || 0;
           let processedMap: Record<string, number> =
@@ -1801,13 +1916,19 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
             !Array.isArray(data.refundLedger)
               ? { ...(data.refundLedger as Record<string, number>) }
               : {};
+          // A `refund.processed` delivery whose entity reports `failed` never
+          // moved money: it must not enter refundLedger/refundedTotalPaise
+          // (that would permanently consume the refundable cap for a refund
+          // the bank declined).
+          const gatewayRefundStatus = String(refundEntity?.status || "").toLowerCase();
+          const isFailedRefund = gatewayRefundStatus === "failed";
           const isNewRefund =
+            !isFailedRefund &&
             typeof refundId === "string" && !!refundId && amountPaise > 0 && !(refundId in ledger);
           if (isNewRefund) {
             ledger[refundId] = amountPaise;
           }
           // Promote the processed amount EVEN on a replay (isNewRefund false).
-          const gatewayRefundStatus = String(refundEntity?.status || "").toLowerCase();
           if (gatewayRefundStatus === "failed") {
             processedMap = withoutProcessedRefund(processedMap, refundId);
           } else {
@@ -1820,6 +1941,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
               ? Math.round(data.refundAmount * 100)
               : 0;
           if (
+            !isFailedRefund &&
             scalarRefundId &&
             scalarRefundId !== refundId &&
             scalarRefundPaise > 0 &&
@@ -2143,6 +2265,28 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           }
           return { isNewRefund, overCapturedPaise, refundWithoutCapture };
         });
+        if ((refundOutcome as any).missingOrder) {
+          await captureErrorSnapshot({
+            source: "payments",
+            severity: "high",
+            message: `Processed refund ${refundId} (payment ${paymentId}, amount ${amount}) matched order ${orderDoc.id} on lookup but the doc no longer exists — refusing to recreate a phantom order; manual review required`,
+          });
+          await db.collection("unmatched_payments").doc(safeEventDocId("ump_refund_", eventId)).set(
+            {
+              eventId,
+              event,
+              razorpayPaymentId: paymentId,
+              refundId,
+              amount,
+              currency: refundEntity?.currency || "INR",
+              claimedOrderId: orderDoc.id,
+              receivedAt: FieldValue.serverTimestamp(),
+              status: "needs_review",
+              reason: "refund_order_not_found",
+            },
+            { merge: true }
+          );
+        }
         // A refund total above the recorded capture is a money-truth anomaly:
         // surface it for a human rather than accepting it silently. The order
         // doc keeps the monotonic total; this is the alert, not a rewrite.
@@ -2199,7 +2343,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           severity: "high",
           message: `Unmatched processed refund ${refundId} (payment ${paymentId}, amount ${amount}) — no order carries this payment id; manual review required`,
         });
-        await db.collection("unmatched_payments").doc(`ump_refund_${eventId}`).set(
+        await db.collection("unmatched_payments").doc(safeEventDocId("ump_refund_", eventId)).set(
           {
             eventId,
             event,

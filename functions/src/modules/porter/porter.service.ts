@@ -1394,6 +1394,69 @@ export async function handlePorterWebhook(
     throw new Error(`Pre-write order read failed: ${err?.message || err}`);
   }
 
+  // OWNERSHIP proof for the two terminal flips: a DELIVERED/RIDER_CANCELLED
+  // for a SUPERSEDED booking must never close a rebooked order. The order's
+  // CURRENT binding (porterOrderId + dispatchOrderId, rewritten by every
+  // book/rebook, plus dispatchProvider) must still name THIS callback's
+  // porterOrderId — the map/hint resolution above proves only where the
+  // callback CLAIMS to belong. DELIVERED is exempt from the terminal guard
+  // below, so without this fence a late completion from the old rider flips
+  // the new booking to delivered (or a stale cancel re-arms rebook on it).
+  if (event === "DELIVERED" || event === "RIDER_CANCELLED" || event === "NO_RIDERS_FOUND") {
+    const normBookingId = (v: unknown): string => {
+      if (v === null || v === undefined) return "";
+      const s = String(v).trim();
+      return /^\d+$/.test(s) ? s.replace(/^0+(?=\d)/, "") : s;
+    };
+    const callbackId = normBookingId(porterOrderId);
+    const ownedIds = [normBookingId(currentOrder.porterOrderId), normBookingId(currentOrder.dispatchOrderId)].filter(
+      (id) => id !== ""
+    );
+    const boundProvider =
+      typeof currentOrder.dispatchProvider === "string" ? currentOrder.dispatchProvider : "";
+    const ownsBooking =
+      callbackId !== "" &&
+      ownedIds.length > 0 &&
+      ownedIds.every((id) => id === callbackId) &&
+      (boundProvider === "" || boundProvider === "porter");
+    const foreignBound = callbackId === "" && boundProvider !== "" && boundProvider !== "porter";
+    if ((callbackId !== "" && !ownsBooking) || foreignBound) {
+      console.warn(
+        `[Porter Webhook] Superseded ${rawEvent} parked: callback porterOrderId=${callbackId || "n/a"} vs order binding porterOrderId=${normBookingId(currentOrder.porterOrderId) || "n/a"} dispatchOrderId=${normBookingId(currentOrder.dispatchOrderId) || "n/a"} provider=${boundProvider || "n/a"} — order untouched`
+      );
+      try {
+        await db
+          .collection("unmatched_porter_events")
+          .doc(parkId)
+          .set(
+            {
+              orderId: orderRef.id,
+              hintOrderId: orderId || null,
+              porterOrderId: porterOrderId || null,
+              boundPorterOrderId: normBookingId(currentOrder.porterOrderId) || null,
+              boundDispatchOrderId: normBookingId(currentOrder.dispatchOrderId) || null,
+              boundProvider: boundProvider || null,
+              rawEvent: rawEvent || null,
+              status: "needs_review",
+              reason: "superseded_booking",
+              receivedAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true }
+          );
+        await captureErrorSnapshot({
+          source: "porter",
+          severity: "high",
+          message: `Superseded Porter ${rawEvent} parked — the order no longer owns this booking, so no state was flipped`,
+          orderId: orderRef.id,
+        });
+      } catch (err) {
+        console.warn("[Porter Webhook] Failed to park superseded event:", (err as any)?.message || err);
+      }
+      await markProcessed();
+      return;
+    }
+  }
+
   // Terminal / wind-down guard. `delivered` AND `cancelled` are final, and a
   // rider-cancelled or customer-contained booking is not a live dispatch: a
   // late STARTED_DELIVERY/DRIVER_ALLOCATED must not resurrect it as in_transit

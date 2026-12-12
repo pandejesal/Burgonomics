@@ -52,6 +52,18 @@ export async function deleteUserAccount(
     stale.code = "REAUTH_REQUIRED";
     throw stale;
   }
-  await getAuth().deleteUser(uid);
+  try {
+    await getAuth().deleteUser(uid);
+  } catch (err: any) {
+    // No existence oracle: a missing account must be indistinguishable from
+    // a deleted one. Reauth already passed, so return the same success
+    // shape instead of leaking `auth/user-not-found` to the caller.
+    const code = String(err?.code ?? "");
+    const message = String(err?.message ?? "");
+    if (code === "auth/user-not-found" || /no user record|user-not-found/i.test(message)) {
+      return { success: true, uid };
+    }
+    throw err;
+  }
   return { success: true, uid };
 }

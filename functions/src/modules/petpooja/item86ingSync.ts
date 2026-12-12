@@ -832,6 +832,10 @@ async function applyStockToggleForItem(
               ? rest_id.slice(0, 128)
               : (rest_id ?? null),
           inStock: inStockBool,
+          // Fence for menuSyncWebhook: a menu merge that snapshotted the
+          // pre-86 state must see this bump and never write its stale
+          // `inStock` back over this toggle.
+          stockVersion: Number(freshData.stockVersion || 0) + 1,
           // The POS owns stock while the outlet is linked: an app-side
           // sold-out timer must not resurrect what the till just 86'd.
           ...POS_STOCK_SUPERSEDES_TIMER,
@@ -856,6 +860,7 @@ async function applyStockToggleForItem(
           if (hasAppSoldOutTimer(freshData)) {
             const timerPatch = {
               ...POS_STOCK_SUPERSEDES_TIMER,
+              stockVersion: Number(freshData.stockVersion || 0) + 1,
               updatedAt: FieldValue.serverTimestamp(),
             };
             if (initialUpdateTime) {
@@ -932,6 +937,7 @@ async function applyStockToggleForItem(
             if (hasAppSoldOutTimer(freshData)) {
               const timerPatch = {
                 ...POS_STOCK_SUPERSEDES_TIMER,
+                stockVersion: Number(freshData.stockVersion || 0) + 1,
                 updatedAt: FieldValue.serverTimestamp(),
               };
               if (initialUpdateTime) {
@@ -954,6 +960,8 @@ async function applyStockToggleForItem(
                   ? rest_id.slice(0, 128)
                   : (rest_id ?? null),
               inStock: inStockBool,
+              // Same menu-merge fence as the transactional path above.
+              stockVersion: Number(freshData.stockVersion || 0) + 1,
               // Same rule as the transactional path above: the POS toggle
               // cancels any app-side sold-out timer.
               ...POS_STOCK_SUPERSEDES_TIMER,

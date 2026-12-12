@@ -173,6 +173,8 @@ beforeEach(() => {
   config.shadowfax.apiKey = "k_sfx";
   config.shadowfax.clientCode = "c_sfx";
   config.shadowfax.webhookSecret = TEST_SFX_WEBHOOK_SECRET;
+  // This suite signs Shadowfax callbacks with the agreed static header value.
+  config.shadowfax.contractVerified = true;
   config.mock.borzoDispatch = false;
   config.mock.shadowfaxDispatch = false;
   config.mock.porterDispatch = false;

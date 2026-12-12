@@ -323,6 +323,8 @@ interface CatalogueRow {
   ref: any;
   itemId: string;
   inStock: unknown;
+  /** `stockVersion` at snapshot time — the fence against a newer 86 write. */
+  stockVersion: number;
   delisted: boolean;
   owned: boolean;
 }
@@ -647,15 +649,6 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
   // Firestore batches cap at 500 writes — a >500-SKU catalog in one batch
   // silently drops the tail (H10/M30). Commit in ≤500-item chunks.
   const MENU_SYNC_BATCH_LIMIT = 500;
-  let batch = db.batch();
-  let writesInBatch = 0;
-  const commitChunk = async () => {
-    if (writesInBatch > 0) {
-      await batch.commit();
-      batch = db.batch();
-      writesInBatch = 0;
-    }
-  };
 
   /**
    * Docs written by the staging DEMO menu loader deliberately borrow unused
@@ -699,6 +692,8 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
   // the sync needs the state already on this branch's product docs. Read once
   // per run (only when a flag actually asks for it) instead of one get per SKU.
   const currentStockByItemId: Map<string, unknown> = new Map();
+  /** `stockVersion` per snapshot-known item — see the guarded write below. */
+  const currentStockVersionByItemId: Map<string, number> = new Map();
   let currentStockReadFailed = false;
   const unknownInStockValues: Record<string, number> = {};
   let unknownInStockCount = 0;
@@ -746,10 +741,12 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
           const pid = dd.petpoojaItemId ? String(dd.petpoojaItemId) : "";
           if (!pid) continue;
           currentStockByItemId.set(pid, dd.inStock);
+          currentStockVersionByItemId.set(pid, Number(dd.stockVersion || 0));
           catalogueRows.push({
             ref: d.ref,
             itemId: pid,
             inStock: dd.inStock,
+            stockVersion: Number(dd.stockVersion || 0),
             delisted: dd.delistedFromPos === true || dd.ghostRetired === true,
             owned: isSyncOwnedProduct(dd),
           });
@@ -790,6 +787,82 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
     feedNeedsCurrentStock || (!config.mock.petpoojaPos && items.length > 0);
   if (needsCatalogueSnapshot) await loadCatalogueSnapshot();
 
+  // ---------------------------------------------------------------------------
+  // Guarded chunked writes. The loop below only BUFFERS payloads; the flush
+  // writes them in ≤500 chunks. For an item the snapshot saw, the write goes
+  // through a transaction that re-reads the CURRENT `inStock`/`stockVersion`:
+  // an inbound 86 webhook landing after the snapshot bumps `stockVersion`
+  // (item86ingSync), and such a newer write must win — the merge then writes
+  // every OTHER field but omits `inStock`, so the fresher stock state (and
+  // its version) survives untouched instead of the pre-run snapshot being
+  // written back over it. A datastore without a working transaction (some
+  // test doubles stub `runTransaction` as a no-op that never invokes the
+  // callback) is detected once and falls back to the plain batch path.
+  // ---------------------------------------------------------------------------
+  interface PendingMenuWrite {
+    ref: any;
+    payload: Record<string, any>;
+    hasSnapshot: boolean;
+    snapshotVersion: number;
+    countedInStock: boolean;
+  }
+  const pendingWrites: PendingMenuWrite[] = [];
+  let txMode: "unknown" | "usable" | "unusable" = "unknown";
+  let committedChunks = 0;
+  let committedItemWrites = 0;
+  let newerStockWritesPreserved = 0;
+
+  const flushPendingWrites = async (): Promise<void> => {
+    if (pendingWrites.length === 0) return;
+    const chunk = pendingWrites.splice(0, pendingWrites.length);
+    const chunkBatch = db.batch();
+    for (const pending of chunk) {
+      const guarded =
+        pending.hasSnapshot &&
+        txMode !== "unusable" &&
+        typeof (db as any).runTransaction === "function";
+      if (!guarded) {
+        chunkBatch.set(pending.ref, pending.payload, { merge: true });
+        continue;
+      }
+      let callbackRan = false;
+      const outcome: any = await (db as any).runTransaction(async (tx: any) => {
+        callbackRan = true;
+        const snap = await tx.get(pending.ref);
+        const fresh =
+          snap?.exists === false
+            ? undefined
+            : typeof snap?.data === "function"
+              ? snap.data()
+              : undefined;
+        if (fresh && Number(fresh.stockVersion || 0) !== pending.snapshotVersion) {
+          const payload = { ...pending.payload };
+          delete payload.inStock;
+          tx.set(pending.ref, payload, { merge: true });
+          return { preserved: true, freshInStock: fresh.inStock };
+        }
+        tx.set(pending.ref, pending.payload, { merge: true });
+        return { preserved: false, freshInStock: undefined };
+      });
+      if (!callbackRan) {
+        txMode = "unusable";
+        chunkBatch.set(pending.ref, pending.payload, { merge: true });
+        continue;
+      }
+      txMode = "usable";
+      if (outcome?.preserved) {
+        newerStockWritesPreserved++;
+        const freshInStock = outcome.freshInStock === true;
+        if (pending.countedInStock && !freshInStock) inStockTrueCount--;
+        else if (!pending.countedInStock && freshInStock) inStockTrueCount++;
+      }
+    }
+    await chunkBatch.commit();
+    committedChunks++;
+    committedItemWrites += chunk.length;
+  };
+
+  try {
   for (const item of items) {
     // Census bucket. Normalised ONLY for grouping (`String(value)`), so "2"
     // stays "2" and the numeric 1 / "1" / true collapse to one key. An absent or
@@ -1016,14 +1089,63 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       updatedAt: FieldValue.serverTimestamp(),
     };
 
-    batch.set(productRef, productPayload, { merge: true });
-    writesInBatch++;
-    if (writesInBatch >= MENU_SYNC_BATCH_LIMIT) {
-      await commitChunk();
+    pendingWrites.push({
+      ref: productRef,
+      payload: productPayload,
+      hasSnapshot: currentStockVersionByItemId.has(rawItemId),
+      snapshotVersion: currentStockVersionByItemId.get(rawItemId) ?? 0,
+      countedInStock: inStock,
+    });
+    if (pendingWrites.length >= MENU_SYNC_BATCH_LIMIT) {
+      await flushPendingWrites();
     }
   }
 
-  await commitChunk();
+  await flushPendingWrites();
+  } catch (err: any) {
+    // A failed chunk must never read as a clean sync: earlier chunks may
+    // already be committed (a partial catalogue), the delist pass below must
+    // NOT run against it, and the caller gets the original error. Record the
+    // partial state on a FAILED row first — best-effort, exactly like the
+    // fetch-failure row above, so a logging failure cannot mask the cause.
+    try {
+      await db.collection("petpooja_sync_logs").doc().set({
+        storeId: branchId,
+        storeName: branchId,
+        scope: "FULL",
+        status: "FAILED",
+        version: "live",
+        startedAt: new Date().toISOString(),
+        finishedAt: new Date().toISOString(),
+        createdAt: FieldValue.serverTimestamp(),
+        duration: "live",
+        created: committedItemWrites,
+        updated: 0,
+        deleted: 0,
+        conflicts: 0,
+        inStockValues: rawInStockValues,
+        catalogueReady: false,
+        availabilityWarning: null,
+        // PARTIAL WRITE, stated plainly: chunks committed before the failure
+        // stay committed; the delist pass was skipped.
+        partialWrite: committedItemWrites > 0,
+        chunksCommitted: committedChunks,
+        itemsCommitted: committedItemWrites,
+        validItemsCount,
+        malformedItemCount,
+        newerStockWritesPreserved,
+        error: err?.message || String(err),
+        simulated: config.mock.petpoojaPos,
+        source: "menuSyncWebhook",
+      });
+    } catch (logErr: any) {
+      console.warn(
+        "[Petpooja] chunk-failure sync log persist failed (non-blocking):",
+        logErr?.message || logErr
+      );
+    }
+    throw err;
+  }
 
   // "The catalogue came out unorderable" gets ONE definition, shared by the
   // operator warning and by the sync-log readiness fields, so the two can never
@@ -1442,6 +1564,9 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       // overwritten with "sellable". The next healthy run resolves it.
       existingStockReadFailed: currentStockReadFailed,
       stockStateUnverifiedCount,
+      // Items whose snapshot stock was NOT written back because a newer 86
+      // write (higher `stockVersion`) landed after the snapshot.
+      newerStockWritesPreserved,
       unpricedSkuCount,
       unpricedInStockCount,
       unpricedVariationFlaggedCount,
@@ -1810,8 +1935,14 @@ export async function handlePetpoojaMenuWebhook(payload: any): Promise<{
   }
 
   const result = await syncPetpoojaMenu(branchId, undefined, p);
+  // A feed that CARRIED items but ingested none (itemCount 0) was skipped
+  // wholesale as malformed — acknowledging that with the vendor's success
+  // body would report a listing that never happened, so the route answers
+  // its diagnostic failure body instead (`success:false`). A genuinely
+  // empty feed (no items carried) keeps its existing success reading.
+  const feedItemCount = Array.isArray(p.items) ? p.items.length : 0;
   return {
-    success: true,
+    success: result.itemCount > 0 || feedItemCount === 0,
     itemCount: result.itemCount,
   };
 }

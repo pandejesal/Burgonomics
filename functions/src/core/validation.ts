@@ -406,8 +406,10 @@ export const checkoutFeesSchema = z
 export const dispatchBookSchema = z.object({
   orderId: nonEmptyString,
   staffName: z.string().max(128).optional(),
-  // Staff-confirmed fare from the quote card — gates the DR7 delta check.
-  quotedFare: z.number().finite().min(0).max(100000).optional(),
+  // Staff-confirmed fare from the quote card. REQUIRED here so the HTTP
+  // boundary can never book a fare nobody saw; the DR7 delta check compares it
+  // against the fresh re-quote.
+  quotedFare: z.number().finite().min(0).max(100000),
   confirmFare: z.boolean().optional(),
   preferredProvider: z.enum(["borzo", "shadowfax", "porter"]).optional(),
 });

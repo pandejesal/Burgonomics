@@ -2,7 +2,7 @@ import { z } from "zod";
 import { auth, db } from "../../core/firebase";
 import { FieldValue } from "firebase-admin/firestore";
 import type { DecodedIdToken } from "firebase-admin/auth";
-import { resolveRegionalManagerBranchIds } from "./regionalScope";
+import { normalizeScopeIds, resolveRegionalManagerBranchIds } from "./regionalScope";
 
 export const APP_USER_ROLES = [
   "brand_owner",
@@ -161,6 +161,28 @@ function isAlreadyExistsError(err: any): boolean {
   return /ALREADY_EXISTS|already exists/i.test(message);
 }
 
+/**
+ * A revoked operator must not keep chat access through a stale participant
+ * list. Firestore grants chat read/write to any authenticated uid in
+ * `participantIds`, and neither demotion nor suspension used to touch it.
+ * Idempotent (arrayRemove is a no-op when absent), so a retried revocation
+ * converges.
+ */
+async function removeRevokedStaffFromChats(uid: string): Promise<void> {
+  const chats = db.collection("chats") as any;
+  // Test shims and very old deploy targets may not expose the query API;
+  // production Firestore always does.
+  if (typeof chats?.where !== "function") return;
+  const snap = await chats.where("participantIds", "array-contains", uid).get();
+  const docs = Array.isArray((snap as any)?.docs) ? (snap as any).docs : [];
+  if (docs.length === 0) return;
+  const batch = (db as any).batch();
+  for (const doc of docs) {
+    batch.update(doc.ref, { participantIds: FieldValue.arrayRemove(uid) });
+  }
+  await batch.commit();
+}
+
 export async function setUserCustomClaims(
   input: {
     uid?: string;
@@ -179,6 +201,14 @@ export async function setUserCustomClaims(
     throw new Error("Target UID is required to set custom claims.");
   }
 
+  // No self-service role changes: a caller may never mint or strip claims
+  // on their OWN account (self-escalation / self-lockout via a stolen brand
+  // token). Another brand admin must make the change.
+  const callerUid = (caller as any)?.uid;
+  if (callerUid && callerUid === targetUid) {
+    throw new Error("Permission denied: cannot change your own role (self-escalation denied).");
+  }
+
   const validatedRole = validateAndNormalizeRole(input.role);
   // SEC-03: omitted scope preserves what is stored; an explicit [] clears it
   // (revocation keeps working because it passes [] explicitly).
@@ -186,8 +216,13 @@ export async function setUserCustomClaims(
     input.branchIds !== undefined && input.cityIds !== undefined
       ? { branchIds: input.branchIds, cityIds: input.cityIds }
       : await loadExistingScope(targetUid);
-  const scopeBranchIds = input.branchIds !== undefined ? input.branchIds : scope.branchIds;
-  const cityIds = input.cityIds !== undefined ? input.cityIds : scope.cityIds;
+  // Scope ids are normalized server-side (trim/dedupe/drop blanks) so the
+  // claims, users mirror and admins registry can never carry a raw client
+  // list that disagrees with the derived regional scope.
+  const scopeBranchIds = normalizeScopeIds(
+    input.branchIds !== undefined ? input.branchIds : scope.branchIds
+  );
+  const cityIds = normalizeScopeIds(input.cityIds !== undefined ? input.cityIds : scope.cityIds);
 
   // Regional scope is DERIVED, never asserted by the client. The rules gate
   // regional reads on admins/{uid}.branchIds, and the partner UI used to send a
@@ -215,10 +250,14 @@ export async function setUserCustomClaims(
   // 1. Inject Firebase Auth custom claims
   await auth.setCustomUserClaims(targetUid, claims);
 
-  // 2. Invalidate refresh tokens to force client re-authentication with fresh claims
+  // 2. Invalidate refresh tokens to force client re-authentication with fresh claims.
+  // Revocation (customer) must ALSO clear live sessions: if session clearing
+  // fails the operation fails loudly (idempotent retry converges) instead of
+  // reporting success while old tokens keep the revoked role alive.
   try {
     await auth.revokeRefreshTokens(targetUid);
   } catch (err) {
+    if (validatedRole === "customer") throw err;
     console.warn("[Auth] Could not revoke refresh tokens:", (err as any)?.message || err);
   }
 
@@ -249,7 +288,16 @@ export async function setUserCustomClaims(
     await userProfileRef.create({ ...profileFields, active: true });
   } catch (err: any) {
     if (!isAlreadyExistsError(err)) throw err;
-    await userProfileRef.set(profileFields, { merge: true });
+    // An EXISTING profile may predate the `active` field entirely (customer
+    // signup never writes it). Merging without `active` left a freshly
+    // promoted operator permanently denied by isAccountActive/staffActive.
+    const existingSnap = await userProfileRef.get();
+    const existing = existingSnap?.exists ? (existingSnap.data() as any) : null;
+    const needsActiveInit = !existing || existing.active === undefined;
+    await userProfileRef.set(
+      needsActiveInit ? { ...profileFields, active: true } : profileFields,
+      { merge: true }
+    );
   }
 
   // 4. Keep the `admins/{uid}` registry in lockstep with claims. requireRole()
@@ -269,9 +317,17 @@ export async function setUserCustomClaims(
       { merge: true }
     );
   } else {
-    await adminRef.delete().catch(() => {
-      // No doc to delete — already clean.
-    });
+    // A failed delete used to be swallowed, leaving the "revoked" user in the
+    // sole role registry that requireRole/hasRole trust. Fail loud so the
+    // caller retries instead of reporting a revocation that did not happen.
+    await adminRef.delete();
+  }
+
+  // Revocation is also an access boundary: drop the uid from every chat
+  // participant list so the demoted account cannot keep reading/writing a
+  // branch room (the rules trust participantIds membership).
+  if (!claims.isStaff) {
+    await removeRevokedStaffFromChats(targetUid);
   }
 
   // Readiness-7: security-registry row for every role grant/revocation

@@ -678,6 +678,11 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
                 doc.ref,
                 {
                   petpoojaStatus: "failed",
+                  // Keep the badge-facing mirror in step: every other lane
+                  // writes both fields together, so leaving
+                  // `petpoojaSyncStatus` behind stranded the badge on
+                  // 'pending_retry' after dead-lettering.
+                  petpoojaSyncStatus: "failed",
                   kotSyncFailed: true,
                   updatedAt: FieldValue.serverTimestamp(),
                 },
@@ -705,6 +710,38 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
         }
         // A retired terminal row and a skipped-accepted row owe no alert.
         if (deadLetterOutcome !== "wrote") continue;
+        // A POS callback can still land in the gap between the dead-letter
+        // transaction committing and the staff alert below, recording
+        // acceptance on a row we just flipped to `failed`. Re-reading here —
+        // and again immediately before the FCM dispatch — keeps that race
+        // from paging the branch to hand-enter a KOT the POS already holds.
+        // A failed re-read fails closed (no page), matching this file's
+        // no-atomic-recheck rule above.
+        const wasAcceptedAfterDeadLetter = async (): Promise<boolean> => {
+          try {
+            const freshSnap = await doc.ref.get();
+            const freshData = freshSnap?.data() || {};
+            return (
+              hasRecordedPosAcceptance(freshData) ||
+              freshData.petpoojaStatus === "synced" ||
+              freshData.petpoojaSyncStatus === "synced" ||
+              freshData.petpoojaStatus === "accepted_unconfirmed" ||
+              freshData.petpoojaSyncStatus === "accepted_unconfirmed"
+            );
+          } catch (rereadErr: any) {
+            logger.warn(
+              `[Petpooja Retry Worker] dead-letter acceptance re-read failed for order ${doc.id} — suppressing manual-entry alert:`,
+              rereadErr?.message || rereadErr
+            );
+            return true;
+          }
+        };
+        if (await wasAcceptedAfterDeadLetter()) {
+          logger.info(
+            `[Petpooja Retry Worker] order ${doc.id} was accepted after the dead-letter transaction — suppressing the manual-entry alert`
+          );
+          continue;
+        }
         await captureErrorSnapshot({
           source: "petpooja",
           severity: "high",
@@ -713,6 +750,14 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
         });
         const branchId = doc.data()?.branchId;
         if (typeof branchId === "string" && branchId) {
+          // Final re-check at the trigger itself: acceptance may have
+          // landed while the error snapshot above was being captured.
+          if (await wasAcceptedAfterDeadLetter()) {
+            logger.info(
+              `[Petpooja Retry Worker] order ${doc.id} was accepted before the branch alert — suppressing the manual-entry page`
+            );
+            continue;
+          }
           try {
             await dispatchFCM({
               topic: `branch_${branchId}_orders`,
