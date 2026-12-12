@@ -170,6 +170,16 @@ function pinBranchLinks(finalDoc: Record<string, any>, existing: UnknownRecord):
   for (const key of BRANCH_LINK_KEYS) {
     const before = nonEmptyString(existing[key]);
     const submitted = nonEmptyString(finalDoc[key]);
+    // The Partner projection emits `branchId` but NEVER `partnerBranchId`, and
+    // JSON cannot distinguish "omitted" from "removed". An ABSENT key is
+    // therefore "unchanged": preserve the stored link instead of failing the
+    // whole save. A PRESENT different value (or an explicit null) is a
+    // relink/removal and is refused.
+    const explicitlyNull = key in finalDoc && finalDoc[key] == null;
+    if (submitted === undefined && !explicitlyNull && before !== undefined) {
+      finalDoc[key] = before;
+      continue;
+    }
     if (!submittedAny) {
       if (before !== undefined) finalDoc[key] = before;
       else delete finalDoc[key];

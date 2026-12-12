@@ -650,9 +650,25 @@ export async function createCashOrder(
       // fields are forced to the resolved store doc / linked branch above, so
       // a forged display `id`/`partnerBranchId` can never be read back as the
       // canonical outlet.
+      const clientStore = (input.store && typeof input.store === "object"
+        ? input.store
+        : {}) as Record<string, any>;
+      // The pickup pin/contact are AUTHORITY, not display: a client-chosen
+      // lat/lng made dispatch book the rider to an attacker-supplied pickup.
+      // Only keys the server does not derive may pass through.
+      const {
+        // The pickup PIN is authority, never display: a client-chosen lat/lng
+        // made dispatch book the rider to an attacker-supplied pickup. Other
+        // display fields may fall back to the client only when the server
+        // store document lacks them (server values win below).
+        lat: _clientLat,
+        lng: _clientLng,
+        ...clientStoreDisplay
+      } = clientStore;
       const storeSnapshot: Record<string, unknown> | undefined =
         storeData && storeId
           ? {
+              ...clientStoreDisplay,
               ...(typeof storeData.name === "string" ? { name: storeData.name } : {}),
               ...(typeof storeData.address === "string" ? { address: storeData.address } : {}),
               ...(typeof storeData.area === "string" ? { area: storeData.area } : {}),
@@ -660,7 +676,6 @@ export async function createCashOrder(
               ...(typeof storeData.phone === "string" ? { phone: storeData.phone } : {}),
               ...(typeof storeData.lat === "number" ? { lat: storeData.lat } : {}),
               ...(typeof storeData.lng === "number" ? { lng: storeData.lng } : {}),
-              ...(input.store ?? {}),
               // Identity forced AFTER the client display spread so a forged id
               // can never win, without duplicating the object keys.
               id: storeId,

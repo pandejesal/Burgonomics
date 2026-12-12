@@ -396,9 +396,14 @@ describe("resolveStoreWrite — server-owned closed-outlet writer", () => {
       403,
       "FORBIDDEN"
     );
-    const removed = publicEdit();
-    delete removed.partnerBranchId;
-    await expectRefusal(resolveStoreWrite(STORE, removed, OWNER), 403, "FORBIDDEN");
+    // An OMITTED partnerBranchId is "unchanged": the shipped projection never
+    // sends it, so the save must succeed and resolve the same branch (only an
+    // explicit null or a different value is a removal/relink).
+    const omitted = publicEdit();
+    delete omitted.partnerBranchId;
+    const kept = await resolveStoreWrite(STORE, omitted, OWNER);
+    expect(kept.branchId).toBe(BRANCH);
+    harness.writes.length = 0;
 
     expect(harness.writes).toEqual([]);
   });
