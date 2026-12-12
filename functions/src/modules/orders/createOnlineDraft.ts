@@ -104,11 +104,27 @@ export class OnlineDraftError extends Error {
 }
 
 const placed = { code: "PLACED", label: "Order placed", kind: "upcoming", terminal: false } as const;
-const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+/** Recursively sorts map keys so Firestore's read-time key order cannot change the hash. */
+const canonicalize = (value: unknown): unknown => {
+  if (Array.isArray(value)) return value.map(canonicalize);
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      out[key] = canonicalize((value as Record<string, unknown>)[key]);
+    }
+    return out;
+  }
+  return value;
+};
+const digest = (value: unknown) =>
+  createHash("sha256").update(JSON.stringify(canonicalize(value))).digest("hex");
+// Hashes written before canonicalisation existed: accepted so an in-flight
+// draft created seconds before this deploy is not falsely rejected.
+const legacyDigest = (value: unknown) =>
+  createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
-/** Identity of the immutable basket/context, excluding later server payment stamps. */
-export function onlineDraftBindingHash(order: any): string {
-  return digest({
+function onlineDraftBindingPayload(order: any): Record<string, unknown> {
+  return {
     customerId: order?.customerId ?? null,
     userId: order?.userId ?? null,
     orderId: order?.orderId ?? null,
@@ -138,7 +154,16 @@ export function onlineDraftBindingHash(order: any): string {
     deliveryAddress: order?.deliveryAddress ?? null,
     notes: order?.notes ?? null,
     fulfillmentInstructions: order?.fulfillmentInstructions ?? null,
-  });
+  };
+}
+
+/** Identity of the immutable basket/context, excluding later server payment stamps. */
+export function onlineDraftBindingHash(order: any): string {
+  return digest(onlineDraftBindingPayload(order));
+}
+
+function legacyOnlineDraftBindingHash(order: any): string {
+  return legacyDigest(onlineDraftBindingPayload(order));
 }
 
 /** Fail closed before any gateway call: only an intact server draft is payable. */
@@ -153,7 +178,10 @@ export function assertServerOnlineDraft(order: any, orderId: string, customerId:
   if (!proof || proof.version !== 1 || proof.source !== "server_online_draft") invalid();
   if (proof.orderId !== orderId || proof.customerId !== customerId || order.customerId !== customerId || order.userId !== customerId) invalid();
   if (typeof proof.attemptId !== "string" || !proof.attemptId || typeof proof.requestHash !== "string") invalid();
-  if (onlineDraftBindingHash(order) !== proof.requestHash) invalid();
+  if (
+    onlineDraftBindingHash(order) !== proof.requestHash &&
+    legacyOnlineDraftBindingHash(order) !== proof.requestHash
+  ) invalid();
   const pendingStates = new Set(["pending", "failed"]);
   if (order.paymentChannel !== undefined || order.paymentMethod !== "online" ||
       !pendingStates.has(String(order.paymentStatus)) || order.payment?.method !== "online" ||
