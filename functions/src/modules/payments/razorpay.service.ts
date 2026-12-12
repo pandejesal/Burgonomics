@@ -4418,6 +4418,35 @@ export async function autoRefund(
   // Everything downstream writes this PROVEN id.
   refundResult = { ...refundResult, id: responseRefundId };
 
+  // A 2xx whose entity says `failed` means no money moved. This MUST throw
+  // before the settlement transaction starts: a throw inside the transaction
+  // would abort it while the claim lease (written before the POST) stayed held,
+  // wedging the order on REFUND_IN_PROGRESS with no matching release path.
+  if (String(refundResult?.status || "").toLowerCase() === "failed") {
+    try {
+      await orderRef.set(
+        {
+          refundStatus: priorRefundStatus ? priorRefundStatus : null,
+          refundClaimedAt: null,
+          refundActiveClaim: null,
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    } catch (releaseErr: any) {
+      console.warn(
+        `[Payments] refund claim release after gateway-failed status failed for ${orderId}:`,
+        releaseErr?.message || releaseErr
+      );
+    }
+    const failed: any = new Error(
+      "Razorpay returned refund status failed — no money moved; retry or handle manually"
+    );
+    failed.statusCode = 502;
+    failed.code = "REFUND_GATEWAY_FAILED";
+    throw failed;
+  }
+
   // Update order record. refundedTotalPaise accumulates monotonically so
   // sequential partials and webhook replays converge instead of overwriting
   // (see webhookHandler refund.processed). The lease marker is cleared if still owned.

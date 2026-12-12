@@ -661,6 +661,18 @@ export async function initiateSettlementPayout(
       tx.get(ledgerRef),
     ]);
     const txLedgerData = (txLedgerSnap?.exists ? txLedgerSnap.data?.() : null) as any;
+    // A blocked ledger is a manual-review hold (late-settle conflict). No new
+    // claim may be made until an operator resolves the marker.
+    if (txLedgerData?.payoutBlocked === true) {
+      throw new PayoutError(
+        "PAYOUT_REVIEW_REQUIRED",
+        `Payouts for ${branchMonthKey} are blocked for manual review (${String(
+          txLedgerData.payoutBlockedReason || "late settle conflict"
+        )})`,
+        409,
+        { branchMonthKey, reason: txLedgerData.payoutBlockedReason || null }
+      );
+    }
     const txActiveSnap = txLedgerData?.activePayoutId
       ? await tx.get(
           firestore.collection(SETTLEMENT_PAYMENTS).doc(String(txLedgerData.activePayoutId))
@@ -1197,17 +1209,49 @@ export async function settlePayoutRecord(params: {
       const stmtNet = Number((stmtData as any)?.netPayablePaise) || 0;
       const activeOther =
         !!ledgerData?.activePayoutId && ledgerData.activePayoutId !== existing.id;
-      const settledByOther =
-        !!ledgerData?.lastSettledPayoutId &&
-        ledgerData.lastSettledPayoutId !== existing.id;
       const wouldExceed = stmtNet > 0 && ledgerNet + existing.amountPaise > stmtNet;
-      if (activeOther || settledByOther || wouldExceed) {
-        throw new PayoutError(
-          "PAYOUT_LATE_SETTLE_BLOCKED",
-          `Late settle for ${existing.id} blocked: another payout already covers this statement (${activeOther ? "active retry" : settledByOther ? "settled retry" : "would exceed payable"}) — manual review required`,
-          409,
-          { payoutId: existing.id }
+      // `lastSettledPayoutId` is NOT a conflict signal: it is set by every
+      // settlement, including a PARTIAL paid BEFORE this claim. Blocking on it
+      // refused a legitimate late settle and then left the residual payable —
+      // the scheduler could pay it again. The only safe blocks are a retry
+      // currently in flight or a credit that would exceed the statement.
+      if (activeOther || wouldExceed) {
+        const reason = activeOther ? "retry_in_flight" : "would_exceed_statement";
+        // Do NOT throw without a trace: park the money and the branch-month so
+        // no later attempt can pay the same residual again. The webhook answers
+        // 200 with the failed record; ops sees the marker.
+        tx.set(
+          payoutRef,
+          {
+            lateSettleBlockedAtMs: now,
+            lateSettleReason: reason,
+            manualRecoveryRequired: {
+              reason: "late_settle_conflict",
+              payoutId: existing.id,
+              amountPaise: existing.amountPaise,
+              statementId: existing.statementId,
+              detectedAtMs: now,
+            },
+            updatedAtMs: now,
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
         );
+        tx.set(
+          ledgerRef,
+          {
+            payoutBlocked: true,
+            payoutBlockedReason: reason,
+            payoutBlockedAtMs: now,
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+        return {
+          ...existing,
+          lateSettleBlockedAtMs: now,
+          lateSettleReason: reason,
+        } as PayoutRecord;
       }
     }
 

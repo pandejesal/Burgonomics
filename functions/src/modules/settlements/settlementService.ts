@@ -1172,6 +1172,15 @@ export async function runMonthlySettlementScheduler(
     const progressSnap = await progressRef.get().catch(() => null);
     const progress = (progressSnap?.data?.() || null) as any;
     if (progress?.completed === true) {
+      // A completed gap month can be re-added by the backfill with timestamp 0.
+      // Stamp the rotation clock before returning, otherwise every tick picks
+      // this finished month and the scheduler never reaches the real target.
+      await progressRef
+        .set(
+          { lastAttemptAtMs: now, updatedAt: FieldValue.serverTimestamp() },
+          { merge: true }
+        )
+        .catch(() => undefined);
       return { monthKey, generated: [], skipped: [], failed: [] };
     }
     const priorFailed: string[] = Array.isArray(progress?.failedBranchIds)

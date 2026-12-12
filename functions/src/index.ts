@@ -886,6 +886,10 @@ app.use(
       else callback(null, true);
     },
     credentials: true,
+    // Browsers cannot read a non-safelisted header cross-origin unless it is
+    // explicitly exposed. The verify route's 202 Retry-After contract was
+    // invisible to every web/Capacitor client without this.
+    exposedHeaders: ["Retry-After"],
   })
 );
 
@@ -1276,7 +1280,12 @@ app.post("/payments/verifyPayment", optionalAuthWithRevocationCheck, validateBod
       scope: "payments/verifyPayment",
       message: "Payment verification failed",
       code: "PAYMENT_VERIFY_FAILED",
-      extra: { code: err?.code },
+      extra: {
+        code: err?.code,
+        ...(err.statusCode === 202 && Number.isFinite(err.retryAfterMs)
+          ? { retryAfterMs: err.retryAfterMs }
+          : {}),
+      },
       opaqueWhenUntyped: true,
     });
   }

@@ -297,15 +297,43 @@ export async function checkTicketInactivityReminders(): Promise<{
       };
 
       try {
-        await commitTicketWrite(doc.ref, {
-          status: "escalated",
-          "assignedTo.tier": targetTier,
-          escalationTier: targetTier,
-          timeline: FieldValue.arrayUnion(event),
-          lastEscalationAt: FieldValue.serverTimestamp(),
-          lastActivityAt: FieldValue.serverTimestamp(),
-          updatedAt: FieldValue.serverTimestamp(),
+        // Transactional re-check: the scan snapshot may be minutes old. A
+        // concurrent resolution must never be reopened to "escalated", and a
+        // concurrent staff escalation must not be demoted by a stale tier.
+        const outcome = await db.runTransaction(async (tx: any) => {
+          const freshSnap = await tx.get(doc.ref);
+          if (!freshSnap.exists) return "missing";
+          const freshTicket = freshSnap.data() || {};
+          const freshStatus = String(freshTicket.status || "").toLowerCase();
+          if (freshStatus === "resolved" || freshStatus === "closed") {
+            return "terminal";
+          }
+          if (nextTierForInactivity(freshTicket, now) !== targetTier) {
+            return "changed";
+          }
+          tx.set(
+            doc.ref,
+            {
+              status: "escalated",
+              // Nested map, not "assignedTo.tier": set(merge) treats a dotted
+              // key as a literal field name (update() is what expands paths).
+              assignedTo: {
+                ...(freshTicket.assignedTo && typeof freshTicket.assignedTo === "object"
+                  ? freshTicket.assignedTo
+                  : {}),
+                tier: targetTier,
+              },
+              escalationTier: targetTier,
+              timeline: FieldValue.arrayUnion(event),
+              lastEscalationAt: FieldValue.serverTimestamp(),
+              lastActivityAt: FieldValue.serverTimestamp(),
+              updatedAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true }
+          );
+          return "ok";
         });
+        if (outcome !== "ok") continue;
       } catch (err: any) {
         // Per-ticket isolation: log and CONTINUE so one poisoned ticket
         // cannot starve every later ticket in this scan (or every future

@@ -160,9 +160,21 @@ function canonicalBranchId(doc: UnknownRecord): string | undefined {
  * writer's link can leak into this replacement.
  */
 function pinBranchLinks(finalDoc: Record<string, any>, existing: UnknownRecord): void {
+  // The shipped Partner projection emits NEITHER link key. Only when both are
+  // absent is this "unchanged" and the stored pair preserved. If the caller
+  // supplies one of the pair, that is a directory edit touching links: the
+  // strict relink/removal refusal below still applies.
+  const submittedAny = BRANCH_LINK_KEYS.some(
+    (key) => nonEmptyString(finalDoc[key]) !== undefined
+  );
   for (const key of BRANCH_LINK_KEYS) {
     const before = nonEmptyString(existing[key]);
     const submitted = nonEmptyString(finalDoc[key]);
+    if (!submittedAny) {
+      if (before !== undefined) finalDoc[key] = before;
+      else delete finalDoc[key];
+      continue;
+    }
     if (submitted !== before) {
       throw new ResolveStoreWriteError(
         403,
@@ -344,6 +356,12 @@ export async function resolveStoreWrite(
     // Pins BOTH links to the pre-write strings; a relink/removal throws here,
     // before any branch read and long before the single set() below.
     pinBranchLinks(finalDoc, existing);
+    // The caller projection omits the public POS outlet id as well. Preserve
+    // the stored value on a full replacement instead of silently deleting the
+    // outlet mapping (which the customer menu reads).
+    if (finalDoc.petpoojaRestId === undefined && existing.petpoojaRestId !== undefined) {
+      finalDoc.petpoojaRestId = existing.petpoojaRestId;
+    }
     // A divergent pair names two branches: the actor must hold every one of
     // them, not just the canonical branch used for the closure read.
     for (const id of resultingBranchIds(finalDoc)) {
