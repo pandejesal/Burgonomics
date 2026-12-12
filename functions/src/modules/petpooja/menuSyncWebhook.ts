@@ -383,7 +383,10 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       const branchSnap = await db.collection("branches").doc(branchId).get();
       const mockBranch = branchSnap.data() as any;
       restId = linkedStoreId || mockBranch?.petpoojaStoreId || branchId;
-      previousItemCount = Number(mockBranch?.petpoojaItemCount) || 0;
+      previousItemCount = Math.max(
+        Number(mockBranch?.petpoojaItemCount) || 0,
+        Number(mockBranch?.petpoojaItemCountHighWater) || 0
+      );
     } catch {
       restId = linkedStoreId || branchId;
     }
@@ -403,7 +406,10 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       throw unlinked;
     }
     restId = linked;
-    previousItemCount = Number(b?.petpoojaItemCount) || 0;
+    previousItemCount = Math.max(
+      Number(b?.petpoojaItemCount) || 0,
+      Number(b?.petpoojaItemCountHighWater) || 0
+    );
   } catch (err: any) {
     if (err?.unlinkedOutlet === true) throw err;
     throw new Error(
@@ -1237,14 +1243,21 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
   //   (b) the feed must cover DELIST_MIN_FEED_SHARE of the branch's known
   //       catalogue.
   // 80% (i.e. at most a 20% single-run drop) because a coarse 50% bar let one
-  // push delist 49% of a menu, and because each prune lowers the baseline the
-  // next guard is measured against — a slide of 100 → 60 → 36 → 21 wiped ~80%
-  // across ticks with no single step looking wrong. A real menu does not lose a
-  // fifth of its SKUs between two pushes; when it appears to, the correct
-  // failure direction is that items stay ORDERABLE and a human is told. A
-  // genuine large menu change therefore needs a person, deliberately — there is
-  // no override. A first-ever sync has no known catalogue (0), so the guard is
-  // inactive and there is nothing to prune anyway.
+  // push delist 49% of a menu. The 20% ceiling alone is NOT enough though: a
+  // 19% shrink passes both guards, and if that run then stamped the smaller
+  // feed as the new baseline, repeated 19% shrinks would ratchet the catalogue
+  // down (100 → 81 → 66 → …) with no single step looking wrong. So the
+  // baseline is a stable HIGH-WATER mark: a successful prune may raise it
+  // (growth) but never lowers it — the stamp below is monotonic. The current
+  // run's guards are unchanged; comparisons keep using the high-water
+  // baseline, so a second shrink is still measured against the original
+  // catalogue size and refused once the cumulative drop exceeds 20%. A real
+  // menu does not lose a fifth of its SKUs between two pushes; when it appears
+  // to, the correct failure direction is that items stay ORDERABLE and a human
+  // is told. A genuine large menu change therefore needs a person,
+  // deliberately — there is no override. A first-ever sync has no known
+  // catalogue (0), so the guard is inactive and there is nothing to prune
+  // anyway.
   //
   // ACTION: never DELETE a product — history, favourites and old orders refer to
   // it. Flip `inStock:false` + `delistedFromPos:true` + `delistedAt`, merging so
@@ -1479,13 +1492,16 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
   await db.collection("branches").doc(branchId).set(
     {
       lastPetpoojaSync: FieldValue.serverTimestamp(),
-      // A refused, skipped or failed prune must NOT lower the recorded
-      // catalogue size: that field is the guard's own memory of how many SKUs
-      // this branch has, and lowering it on a partial/empty feed would disarm
-      // the guard next tick.
-      petpoojaItemCount: pruneRefused
-        ? Math.max(previousItemCount, observedItemCount, validItemsCount)
-        : validItemsCount,
+      // HIGH-WATER BASELINE: `petpoojaItemCount` is the guard's stable memory
+      // and is MONOTONIC — a run may raise it (a larger feed) but never lower
+      // it. Lowering it after a successful sub-20% prune is exactly the
+      // ratchet this prevents: 100 → 81 (passes) → 66 (passes vs 81) → … would
+      // walk the catalogue down 19% at a time. It also covers refused,
+      // skipped (mock) and failed prunes, which likewise keep the prior size.
+      // The only callers that could legitimately shrink the catalogue below
+      // 80% of this mark are refused above and escalated to a human.
+      petpoojaItemCount: Math.max(previousItemCount, observedItemCount, validItemsCount),
+      petpoojaItemCountHighWater: Math.max(previousItemCount, observedItemCount, validItemsCount),
       // P1: only ever written when the push actually carried packaging keys, so
       // a keyless push (or a failed one) cannot clear a stored contract.
       ...(packagingInfo.packaging

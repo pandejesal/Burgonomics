@@ -1048,6 +1048,12 @@ export interface DispatchBookParams {
   /** Staff-confirmed fare from the quote card — gates the DR7 delta check. */
   quotedFare?: number;
   confirmFare?: boolean;
+  /**
+   * Rebook/auto-rebook lanes: require a fare baseline even when the caller
+   * supplies no `quotedFare`. The direct HTTP lane always supplies one
+   * (validation requires it); internal rebooks used to skip DR7 entirely.
+   */
+  requireFareBaseline?: boolean;
   /** Optional staff override: book this provider first when it quoted ok. */
   preferredProvider?: ProviderId;
   /**
@@ -1251,11 +1257,48 @@ export async function dispatchBook(params: DispatchBookParams): Promise<any> {
     typeof params.quotedFare === "number" &&
     Number.isFinite(params.quotedFare) &&
     params.quotedFare >= 0;
-  if (walk.length > 0 && hasNumericQuotedFare) {
+  // DR7 for internal callers: rebook/auto-rebook passed no quotedFare, so the
+  // gate never ran and a booking could commit at a fare nobody saw. When the
+  // caller supplies no fare, the baseline is the last quote persisted on the
+  // order for the provider that will actually be booked. If the order has no
+  // such quote either, force the caller through the confirm retry with the
+  // fresh numeric fare — never book an unseen fare.
+  const persistedQuoteFare = (provider: ProviderId): number | null => {
+    const providers = Array.isArray(order?.dispatchQuote?.providers)
+      ? order.dispatchQuote.providers
+      : [];
+    const hit = providers.find(
+      (p: any) =>
+        p &&
+        p.provider === provider &&
+        p.outcome === "ok" &&
+        typeof p.fare === "number" &&
+        Number.isFinite(p.fare) &&
+        p.fare >= 0
+    );
+    return hit ? (hit.fare as number) : null;
+  };
+  if (walk.length > 0 && (hasNumericQuotedFare || params.requireFareBaseline === true)) {
     const commit = walk[0];
+    const baselineFare = hasNumericQuotedFare
+      ? (params.quotedFare as number)
+      : persistedQuoteFare(commit.provider);
+    if (baselineFare == null) {
+      await releaseClaimIdle(orderDoc, { dispatchQuote: quoteSnapshot });
+      return {
+        needsFareConfirm: true,
+        provider: commit.provider,
+        quotedFare: null,
+        newFare: commit.fare,
+        delta: null,
+        threshold: Math.round(config.dispatch.fareConfirmDeltaInr * 100) / 100,
+        confirmEndpoint: "/dispatch/book",
+        message: `No previous fare is recorded for this order. Confirm the fresh quote (₹${commit.fare.toFixed(2)}) to book.`,
+      };
+    }
     {
       const check = fareConfirmCheck(
-        params.quotedFare as number,
+        baselineFare,
         commit.fare,
         config.dispatch.fareConfirmDeltaInr
       );
@@ -1623,7 +1666,7 @@ export async function dispatchRebook(params: DispatchBookParams): Promise<any> {
     err.code = "NOT_REBOOKABLE";
     throw err;
   }
-  const first = await dispatchBook(params);
+  const first = await dispatchBook({ ...params, requireFareBaseline: true });
   // Staff tapped rebook, but dispatchBook still requires a numeric fare:
   // confirm the fresh re-quote's fare explicitly on the retry (same
   // two-step the auto-rebook worker uses). /dispatch/book itself stays
@@ -1875,6 +1918,7 @@ export async function autoRebookDispatchWorker(): Promise<AutoRebookWorkerResult
         orderId: doc.id,
         staffName: "Auto Rebook",
         excludeProviders: excludedProvidersFor(order),
+        requireFareBaseline: true,
       });
       if (bookResult?.needsFareConfirm && typeof bookResult.newFare === "number") {
         bookResult = await dispatchBook({
@@ -2104,6 +2148,12 @@ export async function savePorterManualBooking(params: PorterManualParams): Promi
   // ACTIVE_DELIVERY_STATUSES, so the active-dispatch guards below skip exactly
   // the orders this lane must never touch — and the write rewinded
   // deliveryStatus to "dispatched". Same typed 409 dispatchBook throws.
+  // CUS-16 / F04: the paste lane bypassed the payment gates /dispatch/book
+  // enforces, so an unpaid online order or an unsettled walk-in tender could
+  // be bound to a live rider and flipped to "dispatched". Same refusals, before
+  // any transaction or write.
+  assertOnlineOrderPaid(order);
+  assertWalkInTenderSettled(order);
   assertDispatchNotLocked(order);
 
   const pid = String(params.porterOrderId || "").trim();
@@ -2237,8 +2287,11 @@ export async function savePorterManualBooking(params: PorterManualParams): Promi
       const holder = d.dispatchOrderId || d.porterOrderId;
       // Replay: already dispatched WITH this porter id → idempotent success.
       if (active && holder === pid) return { reuse: d };
-      // Another provider owns this active dispatch — never overwrite its ids.
-      if (active && holder && d.dispatchProvider !== "porter") {
+      // Any active holder with a different id is a conflict — including a
+      // DIFFERENT Porter id. Previously this only blocked non-Porter providers,
+      // so pasting a second Porter booking silently rebound the order while the
+      // first rider stayed live (two riders, one orphaned). Cancel first.
+      if (active && holder && holder !== pid) {
         return { foreignDispatch: d };
       }
       // Both claim classes block (generic book claim AND Porter's own
@@ -2267,7 +2320,7 @@ export async function savePorterManualBooking(params: PorterManualParams): Promi
     const active = isActiveDispatch(order);
     const holder = order.dispatchOrderId || order.porterOrderId;
     if (active && holder === pid) return storedDispatchSummary(order);
-    if (active && holder && order.dispatchProvider !== "porter") {
+    if (active && holder && holder !== pid) {
       throw foreignDispatchError(order);
     }
     if (isFreshGenericPending(order) || isFreshPorterPending(order)) throw dispatchInProgressError();

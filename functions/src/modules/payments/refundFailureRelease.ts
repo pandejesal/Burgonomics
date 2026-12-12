@@ -290,26 +290,45 @@ export async function releaseFailedRefund(
      * money still reserved: nothing left is the clean state (null), a partial
      * reservation is `partially_refunded`, and a full one is `refunded`.
      * `refund_pending` / `refunding` / `pending` are never restored.
+     *
+     * An UNKNOWN capture amount (0/missing) must never be read as a FULL
+     * refund: the sibling settlement path explicitly refuses that inference.
+     * Report a partial refund and flag it for review instead.
      */
+    const captureAmountUnknown = capturedPaise <= 0 && nextTotal > 0;
     const restoredStatus: string | null =
       nextTotal <= 0
         ? null
         : capturedPaise > 0 && nextTotal < capturedPaise
           ? "partially_refunded"
-          : "refunded";
+          : captureAmountUnknown
+            ? "partially_refunded"
+            : "refunded";
 
     const pendingId =
       typeof data?.refundPendingGatewayId === "string"
         ? data.refundPendingGatewayId.trim()
         : "";
-    // Only THIS refund's markers are cleared. A different still-reserved
-    // pending refund keeps its identity and its status words.
-    const ownsPendingMarker = !pendingId || pendingId === refundId;
-
     const priorPayment =
       data?.payment && typeof data.payment === "object" && !Array.isArray(data.payment)
         ? data.payment
         : {};
+    // Only THIS refund's status words and markers are cleared. A different
+    // still-reserved pending refund keeps its identity AND its `refund_pending`
+    // words: writing a settled word here would hide the sibling from the
+    // single-in-flight guard (the sibling `refund.processed` path deliberately
+    // preserves them for exactly this reason).
+    const ownsPendingMarker = !pendingId || pendingId === refundId;
+    const foreignPendingRefund = !ownsPendingMarker;
+    const writtenStatus = foreignPendingRefund
+      ? (typeof data?.refundStatus === "string" ? data.refundStatus : "refund_pending")
+      : restoredStatus;
+    const writtenPaymentRefundStatus = foreignPendingRefund
+      ? (typeof priorPayment?.refundStatus === "string"
+          ? priorPayment.refundStatus
+          : "pending")
+      : restoredStatus ?? "none";
+
     const priorKeyed =
       data?.refundKeyedReceipts && typeof data.refundKeyedReceipts === "object"
         ? mergeWithoutKey(data.refundKeyedReceipts as Record<string, string>, refundId)
@@ -360,26 +379,33 @@ export async function releaseFailedRefund(
         refundedTotalPaise: nextTotal,
         settlementProcessedRefunds: processedAfter,
         refundKeyedReceipts: priorKeyed,
-        refundStatus: restoredStatus,
+        refundStatus: writtenStatus,
         payment: {
           ...priorPayment,
-          refundStatus: restoredStatus ?? "none",
+          refundStatus: writtenPaymentRefundStatus,
         },
+        ...(captureAmountUnknown
+          ? {
+              refundNeedsReview: true,
+              refundCaptureAmountUnknown: true,
+            }
+          : {}),
         ...(ownsPendingMarker
           ? {
               refundPendingGatewayId: FieldValue.delete(),
               refundPendingSince: FieldValue.delete(),
             }
           : {}),
-        refundObligation: obligationWasInFlight
-          ? {
-              ...priorObligation,
-              status: "FAILED",
-              failedRefundId: refundId,
-              failureReason: reason,
-              failedAt: FieldValue.serverTimestamp(),
-            }
-          : priorObligation,
+        refundObligation:
+          obligationWasInFlight && ownsPendingMarker
+            ? {
+                ...priorObligation,
+                status: "FAILED",
+                failedRefundId: refundId,
+                failureReason: reason,
+                failedAt: FieldValue.serverTimestamp(),
+              }
+            : priorObligation,
         refundLastFailure: {
           gatewayRefundId: refundId,
           reason,

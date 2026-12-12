@@ -141,7 +141,19 @@ async function publishTicketAlert(params: {
     );
   }
 
-  await Promise.allSettled(attempts);
+  const results = await Promise.allSettled(attempts);
+  // allSettled alone always fulfils, so a total send failure looked like a
+  // delivered reminder and `branchReminderSent` was stamped true. Throw when
+  // EVERY attempt failed so the caller's rejected branch leaves the flag
+  // unset and the next tick retries. One delivered topic is enough to count
+  // the reminder as sent.
+  if (attempts.length > 0 && results.every((r) => r.status === "rejected")) {
+    const first = results.find(
+      (r): r is PromiseRejectedResult => r.status === "rejected"
+    );
+    const reason = first?.reason;
+    throw reason instanceof Error ? reason : new Error(String(reason));
+  }
 }
 
 /**
@@ -166,12 +178,52 @@ export async function checkTicketInactivityReminders(): Promise<{
   // Ordered oldest-first: beyond the 100-doc cap the most overdue tickets
   // escalate first (an unordered limit could starve old tickets forever).
   // Requires the (status, createdAt) composite in firestore.indexes.json.
-  const snapshot = await db
-    .collection("support_tickets")
-    .where("status", "in", ["open", "escalated", "in_progress"])
-    .orderBy("createdAt", "asc")
-    .limit(100)
-    .get();
+  //
+  // Keyset-page past terminal rows: unresolved tickets already at the final
+  // tier can never escalate (`nextTierForInactivity` returns null), so under
+  // a single oldest-first `limit(100)` they would permanently occupy the
+  // whole scan window and starve every newer ticket behind them. Page with
+  // `startAfter` until 100 actionable (non-final-tier) candidates are
+  // collected or the result set ends, preserving the per-run cap while
+  // guaranteeing final-tier rows never consume it. Filtering in memory (via
+  // `currentTier`, the engine's own source of truth) rather than with a tier
+  // inequality keeps new tickets — which have `assignedTo.tier` but no
+  // `escalationTier` yet — in the scan on the existing index.
+  const PAGE_SIZE = 100;
+  const MAX_CANDIDATES = 100;
+  const FINAL_TIER = TICKET_TIER_ORDER[TICKET_TIER_ORDER.length - 1];
+  const candidateDocs: any[] = [];
+  const seenDocIds = new Set<string>();
+  let cursorDoc: any = undefined;
+  while (candidateDocs.length < MAX_CANDIDATES) {
+    let query: any = db
+      .collection("support_tickets")
+      .where("status", "in", ["open", "escalated", "in_progress"])
+      .orderBy("createdAt", "asc")
+      .limit(PAGE_SIZE);
+    if (cursorDoc && typeof query.startAfter === "function") {
+      query = query.startAfter(cursorDoc);
+    }
+    const page = await query.get();
+    const pageDocs: any[] = page?.docs ?? [];
+    if (pageDocs.length === 0) break;
+    let sawNewDoc = false;
+    for (const doc of pageDocs) {
+      if (seenDocIds.has(doc.id)) continue;
+      seenDocIds.add(doc.id);
+      sawNewDoc = true;
+      if (currentTier(doc.data()) === FINAL_TIER) continue;
+      candidateDocs.push(doc);
+      if (candidateDocs.length >= MAX_CANDIDATES) break;
+    }
+    // No progress (e.g. a query double without `startAfter` replaying the
+    // first page) must terminate, not spin.
+    if (!sawNewDoc) break;
+    if (pageDocs.length < PAGE_SIZE) break;
+    const lastDoc = pageDocs[pageDocs.length - 1];
+    if (cursorDoc && lastDoc.id === cursorDoc.id) break;
+    cursorDoc = lastDoc;
+  }
 
   const now = Date.now();
   let remindedCount = 0;
@@ -203,7 +255,7 @@ export async function checkTicketInactivityReminders(): Promise<{
   // flags ride a follow-up batch keyed to fulfilled sends.
   const reminderFlagRefs: Array<{ ref: any; jobIndex: number }> = [];
 
-  for (const doc of snapshot.docs) {
+  for (const doc of candidateDocs) {
     const ticket = doc.data();
 
     const targetTier = nextTierForInactivity(ticket, now);

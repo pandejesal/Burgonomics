@@ -1819,6 +1819,20 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
       const paymentId = refundEntity?.payment_id;
       const refundId = refundEntity?.id;
       const amount = refundEntity?.amount ? refundEntity.amount / 100 : 0;
+      // A `refund.processed` delivery is NOT proof of settlement when its own
+      // entity says `failed`, or when it carries no positive amount: no money
+      // moved (or none is proven), so it must never stamp the order settled,
+      // settle the obligation, or promote the correlated request/row. Park it
+      // needs_review and leave the pending reservation untouched — the later
+      // `refund.failed` is the event that releases that reservation. An
+      // ABSENT status stays settleable (legacy payloads omit it); only an
+      // explicit `failed` parks here.
+      const gatewayRefundStatus = String(refundEntity?.status || "").trim().toLowerCase();
+      const isFailedRefundEntity = gatewayRefundStatus === "failed";
+      const refundAmountPaise = Math.round(Number(refundEntity?.amount) || 0);
+      const missingOrZeroAmount =
+        !Number.isFinite(Number(refundEntity?.amount)) || refundAmountPaise <= 0;
+      const parkUnsettledProcessedRefund = isFailedRefundEntity || missingOrZeroAmount;
 
       // Find order by paymentId across BOTH stored shapes (see
       // findOrdersByCapturedPaymentId — nested canonical plus the legacy
@@ -1828,11 +1842,37 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
       // match (reused payment intent) is ambiguous — park for review instead
       // of picking an arbitrary doc and stamping the wrong order refunded.
       const missingPaymentId = typeof paymentId !== "string" || !paymentId;
-      const matchedOrders = missingPaymentId
-        ? []
-        : await findOrdersByCapturedPaymentId(paymentId);
+      const matchedOrders =
+        missingPaymentId || parkUnsettledProcessedRefund
+          ? []
+          : await findOrdersByCapturedPaymentId(paymentId);
 
-      if (missingPaymentId) {
+      if (parkUnsettledProcessedRefund) {
+        await captureErrorSnapshot({
+          source: "payments",
+          severity: "high",
+          message: isFailedRefundEntity
+            ? `Processed refund ${refundId} (payment ${paymentId || "unknown"}, amount ${amount}) reports gateway status 'failed' — money never moved; reservation left untouched for the later refund.failed release, manual review required`
+            : `Processed refund ${refundId} (payment ${paymentId || "unknown"}) carries a missing/zero amount — refusing to settle the obligation or promote its records, manual review required`,
+        });
+        await db.collection("unmatched_payments").doc(safeEventDocId("ump_refund_", eventId)).set(
+          {
+            eventId,
+            event,
+            razorpayPaymentId: paymentId || null,
+            refundId: refundId || null,
+            amount,
+            currency: refundEntity?.currency || "INR",
+            gatewayRefundStatus: gatewayRefundStatus || null,
+            receivedAt: FieldValue.serverTimestamp(),
+            status: "needs_review",
+            reason: isFailedRefundEntity
+              ? "refund_processed_failed_status"
+              : "refund_processed_missing_or_zero_amount",
+          },
+          { merge: true }
+        );
+      } else if (missingPaymentId) {
         await captureErrorSnapshot({
           source: "payments",
           severity: "high",

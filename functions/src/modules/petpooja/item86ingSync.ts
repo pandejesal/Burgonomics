@@ -1492,6 +1492,10 @@ export async function pushItemStockToPetpooja(
 
           const updateData = {
             inStock: inStock,
+            // The menu-sync fence reads ONLY stockVersion. A successful POS
+            // 86 ACK must bump it, otherwise the next hourly feed can re-list
+            // an item the kitchen just 86'd.
+            stockVersion: FieldValue.increment(1),
             lastPetpoojaStockPush: FieldValue.serverTimestamp(),
             lastPetpoojaSync: FieldValue.serverTimestamp(),
             updatedAt: FieldValue.serverTimestamp(),
@@ -1508,7 +1512,10 @@ export async function pushItemStockToPetpooja(
                 lastUpdateTime: initialUpdateTime,
               });
             } catch {
-              tx.update(productRef, updateData);
+              // A rejected precondition means a newer local write landed while
+              // the POST was in flight. Never retry unconditionally — that is
+              // exactly how a fresh 86 gets clobbered.
+              return "stale_conflict";
             }
           } else {
             tx.update(productRef, updateData);

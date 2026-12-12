@@ -177,9 +177,24 @@ export async function setStaffActive(
 
   // Chat membership is an access grant independent of role claims. Remove it
   // for every suspension call (idempotent) so a retry after a partial failure
-  // still converges.
+  // still converges — but only while the account is STILL inactive. A
+  // concurrent reactivation that landed after the transaction must not lose
+  // its chat membership (removal is never undone on reactivation), and a
+  // cleanup failure must not turn an already-committed suspension into a 500.
   if (!input.active) {
-    await removeSuspendedStaffFromChats(input.targetUid);
+    try {
+      const freshProfile = await db.collection("users").doc(input.targetUid).get();
+      const stillInactive =
+        freshProfile.exists && (freshProfile.data() as any)?.active === false;
+      if (stillInactive) {
+        await removeSuspendedStaffFromChats(input.targetUid);
+      }
+    } catch (err: any) {
+      console.warn(
+        `[Auth] chat membership cleanup failed for ${input.targetUid}:`,
+        (err as any)?.message || err
+      );
+    }
   }
 
   return {

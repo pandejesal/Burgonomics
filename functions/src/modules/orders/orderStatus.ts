@@ -435,35 +435,38 @@ export async function bumpOrderStatus(params: BumpOrderStatusParams) {
       const cashPatch = counterCashCollectedPatch(
         freshOrder, caller, finalMeta.code as "PICKED_UP" | "COMPLETED", completedAtMs
       );
+      // Counter-UPI money was already collected at till entry. Its terminal
+      // hand-over only records WHEN the sale became countable; never move the
+      // entry-month `settlementEffectiveAtMs` and never write a cash stamp.
+      const counterUpiPatch = counterUpiCompletionPatch(freshOrder, completedAtMs);
+      // Firestore rejects reads after writes in a transaction, so BOTH
+      // statement checks (reads) run before ANY audit/order write below:
+      // a statement already generated for the relevant month is flagged,
+      // never rewritten (even if paid).
       if (cashPatch) {
-        Object.assign(writePayload, cashPatch);
         try {
-          // Read before the write: a statement already generated for the
-          // completion month is flagged, never rewritten (even if paid).
           statementFlag = await cashCompletionAfterStatementInTx(tx, freshOrder, completedAtMs, orderRef.id);
         } catch (err: any) {
           console.error(`[Settlements] Statement check failed for counter hand-over ${orderId}:`, err?.message || err);
         }
+      }
+      if (counterUpiPatch) {
+        try {
+          counterUpiStatementFlag = await counterUpiCompletionAfterStatementInTx(tx, freshOrder, completedAtMs, orderRef.id);
+        } catch (err: any) {
+          console.error(`[Settlements] Statement check failed for counter-UPI hand-over ${orderId}:`, err?.message || err);
+        }
+      }
+      // All transactional reads are done; only now queue writes.
+      if (cashPatch) {
+        Object.assign(writePayload, cashPatch);
         if (statementFlag) {
           Object.assign(writePayload, cashCompletionFlagPatch(statementFlag));
           tx.set(cashCompletionAuditRef(statementFlag), cashCompletionAuditRecord(statementFlag));
         }
       }
-      // Counter-UPI money was already collected at till entry. Its terminal
-      // hand-over only records WHEN the sale became countable; never move the
-      // entry-month `settlementEffectiveAtMs` and never write a cash stamp.
-      const counterUpiPatch = counterUpiCompletionPatch(freshOrder, completedAtMs);
       if (counterUpiPatch) {
         Object.assign(writePayload, counterUpiPatch);
-        try {
-          // Read before the write (as cash above): a statement already
-          // generated for the settlement/hand-over month is flagged, never
-          // rewritten. The cash and counter-UPI lanes are disjoint, so this
-          // read never follows the cash audit write in the same transaction.
-          counterUpiStatementFlag = await counterUpiCompletionAfterStatementInTx(tx, freshOrder, completedAtMs, orderRef.id);
-        } catch (err: any) {
-          console.error(`[Settlements] Statement check failed for counter-UPI hand-over ${orderId}:`, err?.message || err);
-        }
         if (counterUpiStatementFlag) {
           Object.assign(writePayload, counterUpiCompletionFlagPatch(counterUpiStatementFlag));
           tx.set(counterUpiCompletionAuditRef(counterUpiStatementFlag), counterUpiCompletionAuditRecord(counterUpiStatementFlag));

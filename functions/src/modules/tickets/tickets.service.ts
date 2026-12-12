@@ -100,6 +100,27 @@ export function assertTicketBranchAccess(
 }
 
 /**
+ * Refund release is brand-global (brand_owner/developer/support — the
+ * GLOBAL_TICKET_ROLES above), even though branch-scoped staff may resolve
+ * tickets on their own branch. A branch_staff/branch_owner/regional_manager
+ * caller on /tickets/resolve must therefore be refused BEFORE any gateway
+ * refund for full_refund/partial_refund, while non-money actions
+ * (explanation, discount_coupon; loyalty_credit is retired separately)
+ * remain available to branch roles. Branch-access checks run first so an
+ * out-of-branch caller still gets the branch-scope refusal.
+ */
+function assertTicketRefundReleaseAccess(caller: TicketCaller, action: string): void {
+  if (action !== "full_refund" && action !== "partial_refund") return;
+  if (!caller?.role || !GLOBAL_TICKET_ROLES.has(caller.role)) {
+    throw serviceError(
+      "TICKET_FORBIDDEN",
+      `Forbidden: role ${caller?.role || "none"} cannot release a ticket refund (release roles: brand_owner, developer, support)`,
+      403
+    );
+  }
+}
+
+/**
  * P1-A — the ORDER a ticket names is a MONEY TARGET, not a label.
  *
  * Before this, `createTicket` stamped whatever `orderId` the caller sent and
@@ -875,6 +896,10 @@ export async function resolveTicket(input: ResolveTicketInput) {
   // Loop 7 hardening (fail-closed): scoped staff MUST prove the ticket's
   // branch. Missing/empty/mismatched branchIds -> 403 BEFORE side effects.
   assertTicketBranchAccess(input.caller, ticket.branchId, "resolve tickets");
+  // Refund release gate: branch roles may resolve non-money actions on
+  // their branch, but only brand_owner/developer/support may release money.
+  // Before the lease and any side effect, so a refused refund burns nothing.
+  assertTicketRefundReleaseAccess(input.caller, action);
 
   // Double-refund guard (Loop 57 adversarial finding): a resolved/closed
   // ticket must never resolve again. The second pass would re-fire autoRefund
@@ -917,6 +942,9 @@ export async function resolveTicket(input: ResolveTicketInput) {
     // Re-assert branch access against the transaction-fresh snapshot: every
     // other decision moved onto it, so authorization must too.
     assertTicketBranchAccess(input.caller, liveTicket.branchId, "resolve tickets");
+    // Re-assert the refund-release gate on the transaction-fresh path too,
+    // immediately before any gateway call.
+    assertTicketRefundReleaseAccess(input.caller, action);
 
   // 1. If full or partial refund, trigger payment autoRefund with Route split reversal.
   // Fail LOUD when no captured payment exists: the old code left refundResult

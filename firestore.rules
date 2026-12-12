@@ -1673,8 +1673,11 @@ service cloud.firestore {
       // regional_manager (read-only oversight) or any other caller cannot
       // mint a channel and bootstrap their own uid into participantIds to
       // gain later participant rights, even if the UI is bypassed. DM
-      // creation (no channel_ prefix, no branchId) is unchanged: any
-      // authenticated caller in participantIds may create it. Support is
+      // creation (no channel_ prefix, no branchId) is clamped for EVERY
+      // caller (brand/branch arms below are channel-scoped, so they cannot
+      // bypass it): exactly 2 participantIds, the creator among them (the
+      // outer membership check), and the deterministic id dm_<a>_<b> built
+      // from those two entries in either order. Support is
       // deliberately NOT admitted here: no shipped flow has support create
       // a channel (channels are stamped by getOrCreateBranchChannel with
       // the support_team marker; support only replies), so a support
@@ -1687,8 +1690,19 @@ service cloud.firestore {
           (
             !chatId.matches('channel_.*')
             && request.resource.data.get('branchId', null) == null
+            && request.resource.data.participantIds.size() == 2
+            && (
+              chatId == 'dm_' + request.resource.data.participantIds[0] + '_' + request.resource.data.participantIds[1]
+              || chatId == 'dm_' + request.resource.data.participantIds[1] + '_' + request.resource.data.participantIds[0]
+            )
           )
-          || isBrandOwner()
+          || (
+            isBrandOwner()
+            && (
+              chatId.matches('channel_.*')
+              || request.resource.data.get('branchId', null) != null
+            )
+          )
           || (
             isBranchOwner()
             && request.resource.data.get('branchId', null) != null

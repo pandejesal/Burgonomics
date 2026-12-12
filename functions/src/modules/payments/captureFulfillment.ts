@@ -10,6 +10,11 @@ import {
   type DocumentSnapshotLike,
 } from "../../core/utils/firestoreBatchReads";
 import { refundUnfulfillableCapture } from "./lateCaptureRefund";
+import {
+  assertOutletOpenForOnlineOrders,
+  isStorefrontOpen,
+  STORE_CLOSED,
+} from "./outletStatus";
 
 /**
  * One guarded FIRST-CAPTURE path, shared by the two channels that can confirm a
@@ -36,6 +41,9 @@ import { refundUnfulfillableCapture } from "./lateCaptureRefund";
  *
  * An unreadable catalogue is an OUTAGE, never proof of unavailability: only a
  * product document that explicitly records `inStock === false` is refunded.
+ * The same rule applies to the outlet: the canonical open state is re-checked
+ * at capture, and only a PROVEN close (never a missing/unreadable storefront)
+ * compensates the capture, with reason `branch_closed`.
  */
 
 export type CaptureFulfillmentState =
@@ -62,6 +70,8 @@ export interface CaptureFulfillmentRecord {
   attempts?: number;
   /** Last known refund detail (gateway error / item list). */
   detail?: string;
+  /** Why a compensation was decided ("item_unavailable" / "branch_closed"). */
+  reason?: string;
   /** Last gateway error text while a refund keeps failing. */
   lastError?: string;
 }
@@ -215,6 +225,7 @@ function gateRecordOf(order: any): CaptureFulfillmentRecord | null {
     atMs: Number((raw as any).atMs) || 0,
     attempts: Number((raw as any).attempts) || 0,
     detail: typeof (raw as any).detail === "string" ? (raw as any).detail : undefined,
+    reason: typeof (raw as any).reason === "string" ? (raw as any).reason : undefined,
     lastError:
       typeof (raw as any).lastError === "string" ? (raw as any).lastError : undefined,
   };
@@ -283,6 +294,7 @@ async function claimGate(args: {
       kind: "resume_compensation";
       state: CaptureFulfillmentState;
       detail?: string;
+      reason?: string;
       attempts: number;
     }
 > {
@@ -331,6 +343,7 @@ async function claimGate(args: {
           kind: "resume_compensation",
           state: record.state,
           detail: record.detail,
+          reason: record.reason,
           attempts: record.attempts,
         } as const;
       }
@@ -393,6 +406,7 @@ async function recordGateState(args: {
   razorpayPaymentId: string;
   state: CaptureFulfillmentState;
   detail?: string;
+  reason?: string;
   lastError?: string;
   attempts?: number;
 }): Promise<boolean> {
@@ -405,6 +419,7 @@ async function recordGateState(args: {
           atMs: Date.now(),
           ...(typeof args.attempts === "number" ? { attempts: args.attempts } : {}),
           ...(args.detail ? { detail: args.detail.slice(0, 300) } : {}),
+          ...(args.reason ? { reason: args.reason } : {}),
           ...(args.lastError ? { lastError: args.lastError.slice(0, 300) } : {}),
         },
         // MIRROR of the state at the TOP level. Firestore's automatic index
@@ -474,6 +489,83 @@ export async function unavailableProductIds(items: any[]): Promise<{
 }
 
 /**
+ * Is the order's outlet PROVEN closed right now, on the canonical read?
+ *
+ * The capture can land long after the intent was minted, so the open state is
+ * re-checked here, at capture, through the same `assertOutletOpenForOnlineOrders`
+ * gate the order paths use (canonical storefront resolution + staff-close
+ * override + storefront hours). Only a proven close (`STORE_CLOSED`) counts:
+ * a missing/unlinked storefront, a mismatch, or an unreadable outlet is NOT
+ * proof of closure — exactly as a catalogue outage is never proof an item is
+ * 86'd — so those fall through to the normal availability decision instead of
+ * refunding a good order. Two explicit fallbacks cover documents the canonical
+ * resolver cannot use (an unlinked storefront named directly by the order, and
+ * a branch stamped closed by staff): both still need an explicit closed signal
+ * on the document itself.
+ */
+async function outletProvenClosed(orderData: Record<string, any>): Promise<boolean> {
+  const text = (value: unknown): string | null =>
+    typeof value === "string" && value.trim() ? value.trim() : null;
+  const storeId = text(orderData?.storeId);
+  const branchId = text(orderData?.branchId) ?? text(orderData?.partnerBranchId);
+  const restId = text(orderData?.petpoojaRestId) ?? text(orderData?.restId);
+  if (!storeId && !branchId && !restId) return false;
+
+  try {
+    await assertOutletOpenForOnlineOrders({ storeId, branchId, restId });
+    return false;
+  } catch (err: any) {
+    // Proven closed by the canonical gate (storefront flag/hours or the
+    // staff-close override on either document): a real close, not an outage.
+    if (err?.code === STORE_CLOSED) return true;
+  }
+
+  // Fallbacks, each requiring an explicit closed signal on its own document.
+  if (storeId) {
+    try {
+      for (const collection of ["stores", "admin_stores"] as const) {
+        const snap = await db.collection(collection).doc(storeId).get();
+        if (snap?.exists && isStorefrontOpen(snap.data() || {}) === false) return true;
+      }
+    } catch {
+      // Unreadable storefront: not proof of closure.
+    }
+  }
+  if (branchId) {
+    try {
+      const snap = await db.collection("branches").doc(branchId).get();
+      const branch = snap?.exists ? ((snap.data() || {}) as Record<string, any>) : null;
+      if (
+        branch?.storeStatusOverride === true ||
+        branch?.isOpen === false ||
+        String(branch?.acceptingOrdersStatus ?? "").toLowerCase() === "closed"
+      ) {
+        return true;
+      }
+    } catch {
+      // Unreadable branch: not proof of closure.
+    }
+  }
+  return false;
+}
+
+type CompensatingReason = "item_unavailable" | "branch_closed" | "capture_after_expiry";
+
+function compensationOutcome(result: {
+  outcome: "refunded" | "refund_failed" | "refund_exhausted" | "pending_sibling";
+  refundId?: string;
+  reused?: boolean;
+  detail?: string;
+}): CaptureFulfillmentOutcome {
+  if (result.outcome === "refunded") {
+    return { outcome: "refunded", refundId: result.refundId!, reused: !!result.reused };
+  }
+  if (result.outcome === "refund_exhausted") return { outcome: "refund_exhausted" };
+  if (result.outcome === "pending_sibling") return { outcome: "pending" };
+  return { outcome: "refund_failed", detail: result.detail || "refund failed" };
+}
+
+/**
  * Serializes writers on one stalled compensation and INCREMENTS the persisted
  * attempt counter inside the same transaction. Returns the number of attempts
  * now recorded, or null when this caller lost (a sibling owns the attempt).
@@ -520,6 +612,7 @@ async function claimResumeLease(args: {
           atMs: Date.now(),
           attempts,
           ...(record.detail ? { detail: record.detail } : {}),
+          ...(record.reason ? { reason: record.reason } : {}),
         },
         captureFulfillmentState: "refund_pending",
         updatedAt: FieldValue.serverTimestamp(),
@@ -555,6 +648,8 @@ async function runCompensatingRefund(args: {
   capturedAmountPaise?: number;
   detail: string;
   attempts: number;
+  /** Why the capture is unfulfillable; persisted so a resume keeps the reason. */
+  reason?: CompensatingReason;
   /** True when resuming an already-minted refund (needs the lease claim). */
   resume?: boolean;
 }): Promise<{
@@ -571,6 +666,7 @@ async function runCompensatingRefund(args: {
   // INCREMENTS the persisted counter, so a doomed refund actually reaches
   // `CAPTURE_GATE_MAX_ATTEMPTS` instead of restarting at 1 every tick.
   // The owner's first pass has nothing persisted yet and starts at 1.
+  const reason: CompensatingReason = args.reason ?? "item_unavailable";
   let attempts = args.attempts + 1;
   if (args.resume) {
     const claimed = await claimResumeLease({
@@ -599,6 +695,7 @@ async function runCompensatingRefund(args: {
       razorpayPaymentId: args.razorpayPaymentId,
       state: "refund_exhausted",
       detail: args.detail,
+      reason,
       lastError: "retry budget exhausted",
       attempts,
     });
@@ -610,6 +707,7 @@ async function runCompensatingRefund(args: {
     razorpayPaymentId: args.razorpayPaymentId,
     state: "refund_pending",
     detail: args.detail,
+    reason,
     attempts,
   });
   if (!pendingWritten) {
@@ -628,7 +726,7 @@ async function runCompensatingRefund(args: {
     razorpayPaymentId: args.razorpayPaymentId,
     razorpayOrderId: args.razorpayOrderId || null,
     capturedAmountPaise: args.capturedAmountPaise,
-    reason: "item_unavailable",
+    reason,
     detail: args.detail,
     source: "capture_fulfillment_gate",
   });
@@ -639,6 +737,7 @@ async function runCompensatingRefund(args: {
       razorpayPaymentId: args.razorpayPaymentId,
       state: "refund_failed",
       detail: args.detail,
+      reason,
       lastError: refund.detail,
       attempts,
     });
@@ -651,6 +750,7 @@ async function runCompensatingRefund(args: {
     razorpayPaymentId: args.razorpayPaymentId,
     state: "refunded",
     detail: args.detail,
+    reason,
     attempts,
   });
   return {
@@ -680,6 +780,18 @@ export async function guardCaptureFulfillment(args: {
   nowMs?: number;
 }): Promise<CaptureFulfillmentOutcome> {
   if (!args.razorpayPaymentId) return { outcome: "pending" };
+
+  // OUTLET RE-CHECK AT CAPTURE — taken BEFORE the claim below, deliberately.
+  // The intent/mint gate proved the outlet open when the customer started
+  // paying; the branch may have closed since (the gateway order stays payable
+  // for its whole TTL), so the canonical open state is re-read here, inside
+  // the same guard call. Taking it before `claimGate` (rather than between
+  // the claim and the decision write) keeps the live `checking` lease window
+  // exactly as wide as the item re-check always made it: a sibling channel
+  // must never be parked on `pending` merely because this caller spent longer
+  // reading the outlet. The verdict is only APPLIED by the caller that wins
+  // the claim, so an already-confirmed order is still never re-decided.
+  const outletClosed = await outletProvenClosed(args.orderData || {});
 
   const claim = await claimGate({
     orderRef: args.orderRef,
@@ -714,6 +826,10 @@ export async function guardCaptureFulfillment(args: {
       razorpayOrderId: args.razorpayOrderId,
       capturedAmountPaise: args.capturedAmountPaise,
       detail: claim.detail || "resumed",
+      reason:
+        claim.reason === "branch_closed" || claim.reason === "capture_after_expiry"
+          ? claim.reason
+          : "item_unavailable",
       staleState: claim.state,
       attempts: claim.attempts,
     });
@@ -732,6 +848,26 @@ export async function guardCaptureFulfillment(args: {
   }
 
   // We own the decision now.
+  //
+  // A capture that landed on a proven-closed outlet (re-checked above, at
+  // capture) is unfulfillable for the same reason an 86'd item is: compensate
+  // it through the existing `branch_closed` refund lane instead of confirming
+  // food nobody will cook. Only a PROVEN close diverts here — see
+  // `outletProvenClosed`.
+  if (outletClosed) {
+    const result = await runCompensatingRefund({
+      orderRef: args.orderRef,
+      orderId: args.orderId,
+      razorpayPaymentId: args.razorpayPaymentId,
+      razorpayOrderId: args.razorpayOrderId,
+      capturedAmountPaise: args.capturedAmountPaise,
+      detail: "branch_closed",
+      reason: "branch_closed",
+      attempts: 0,
+    });
+    return compensationOutcome(result);
+  }
+
   const items = Array.isArray(args.orderData?.items) ? args.orderData.items : [];
   if (items.length === 0) {
     await recordGateState({
@@ -780,18 +916,10 @@ export async function guardCaptureFulfillment(args: {
     razorpayOrderId: args.razorpayOrderId,
     capturedAmountPaise: args.capturedAmountPaise,
     detail: unavailable.join(","),
+    reason: "item_unavailable",
     attempts: 0,
   });
-  if (result.outcome === "refunded") {
-    return { outcome: "refunded", refundId: result.refundId!, reused: !!result.reused };
-  }
-  if (result.outcome === "refund_exhausted") {
-    return { outcome: "refund_exhausted" };
-  }
-  if (result.outcome === "pending_sibling") {
-    return { outcome: "pending" };
-  }
-  return { outcome: "refund_failed", detail: result.detail || "refund failed" };
+  return compensationOutcome(result);
 }
 
 /**
@@ -810,6 +938,7 @@ async function resumeCompensatingRefund(args: {
   razorpayOrderId?: string | null;
   capturedAmountPaise?: number;
   detail: string;
+  reason?: CompensatingReason;
   staleState: CaptureFulfillmentState;
   attempts: number;
 }): Promise<{
@@ -826,6 +955,7 @@ async function resumeCompensatingRefund(args: {
     razorpayOrderId: args.razorpayOrderId,
     capturedAmountPaise: args.capturedAmountPaise,
     detail: args.detail,
+    reason: args.reason,
     attempts: args.attempts,
     resume: true,
   });

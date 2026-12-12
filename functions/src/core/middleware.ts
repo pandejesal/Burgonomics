@@ -621,6 +621,36 @@ export function staffErrorStatus(err: any, fallback: number): number {
   return fallback;
 }
 
+/** Bounded, PII-free evidence for every App Check failure — never the token,
+ * headers, identity, or an unbounded provider error message. */
+function logAppCheckFailure(
+  outcome: "missing" | "invalid",
+  enforced: boolean,
+  reason: string
+): void {
+  const mode = enforced ? "enforcement" : "monitor";
+  const decision = enforced ? "rejected" : "allowed";
+  console.warn(
+    `[AppCheck] event=appcheck_${outcome} outcome=${outcome} mode=${mode} decision=${decision} reason=${reason}`
+  );
+}
+
+function boundedAppCheckReason(err: unknown, token?: string): string {
+  const code = (err as { code?: unknown } | null | undefined)?.code;
+  const raw =
+    typeof code === "string" && code.trim()
+      ? code
+      : err instanceof Error
+        ? err.message
+        : typeof err === "string"
+          ? err
+          : undefined;
+  if (!raw || !raw.trim()) return "verification_failed";
+  let sanitized = token ? raw.split(token).join("redacted") : raw;
+  sanitized = sanitized.replace(/\s+/g, " ").trim().slice(0, 80).trim();
+  return sanitized || "verification_failed";
+}
+
 /**
  * Firebase App Check attestation for app-originated routes.
  *
@@ -634,8 +664,15 @@ export async function requireAppCheck(
   res: Response,
   next: NextFunction
 ): Promise<void> {
-  const token = req.headers["x-firebase-appcheck"] as string | undefined;
+  const rawToken = req.headers["x-firebase-appcheck"];
+  const token =
+    typeof rawToken === "string" && rawToken.trim()
+      ? rawToken
+      : Array.isArray(rawToken) && typeof rawToken[0] === "string" && rawToken[0].trim()
+        ? rawToken[0]
+        : undefined;
   if (!token) {
+    logAppCheckFailure("missing", config.appCheck.enforcement, "missing_token");
     if (config.appCheck.enforcement) {
       res.status(403).json({ error: "Forbidden: missing App Check token" });
       return;
@@ -652,11 +689,15 @@ export async function requireAppCheck(
     await getAppCheck().verifyToken(token);
     next();
   } catch (err: any) {
+    logAppCheckFailure(
+      "invalid",
+      config.appCheck.enforcement,
+      boundedAppCheckReason(err, token)
+    );
     if (config.appCheck.enforcement) {
       res.status(403).json({ error: "Forbidden: invalid App Check token" });
       return;
     }
-    console.warn("[AppCheck] invalid token (monitor mode):", err?.message || err);
     next();
   }
 }

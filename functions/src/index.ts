@@ -1009,6 +1009,7 @@ app.use(
     // RazorpayX franchise payouts: same brand-only partner client, same money surface.
     "/settlements/payout",
     "/settlements/payoutStatus",
+    "/settlements/payout/releaseStaleClaim",
   ],
   requireAppCheck
 );
@@ -2931,6 +2932,29 @@ app.get(
         branchId,
         monthKey,
         payoutId,
+      });
+      res.status(200).json(result);
+    } catch (err: any) {
+      const { status, body } = payoutErrorResponse(err);
+      res.status(status).json(body);
+    }
+  }
+);
+
+app.post(
+  "/settlements/payout/releaseStaleClaim",
+  requireAuth,
+  requireRole(["brand_owner", "developer"]),
+  async (req: AuthenticatedRequest, res) => {
+    const { releaseStaleSettlementPayoutClaim, payoutErrorResponse } = await loadPayouts();
+    const { settlementCaller } = await loadSettlementRoutes();
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const result = await releaseStaleSettlementPayoutClaim({
+        caller: await settlementCaller(req.user),
+        payoutId: typeof body.payoutId === "string" ? body.payoutId : undefined,
+        payoutRecordId: typeof body.payoutRecordId === "string" ? body.payoutRecordId : undefined,
+        confirm: body.confirm,
       });
       res.status(200).json(result);
     } catch (err: any) {

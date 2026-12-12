@@ -119,6 +119,7 @@ export interface PayoutRecord {
   uncertainAtMs?: number | null;
   lastProbedAtMs?: number | null;
   probeCount?: number;
+  staleClaimDetectedAtMs?: number | null;
 }
 
 export interface ManualRecoveryMarker {
@@ -128,7 +129,10 @@ export interface ManualRecoveryMarker {
   outstandingPaise: number;
   amountOwedByBranchPaise: number;
   surfacedAtMs: number;
-  reason: "negative_outstanding";
+  reason: "negative_outstanding" | "stale_payout_claim";
+  payoutId?: string;
+  detectedAtMs?: number;
+  note?: string;
 }
 
 export class PayoutError extends Error {
@@ -939,6 +943,46 @@ export async function initiateSettlementPayout(
     );
   }
 
+  // Gateway answered 2xx with an id — but the returned entity must agree with
+  // the amount this record locked. The webhook and the probe both park a
+  // divergence; the synchronous response path used to book whatever the
+  // provider echoed. Never settle a mismatched amount.
+  if (
+    typeof (gwPayout as any)?.amount === "number" &&
+    (gwPayout as any).amount !== claimedRecord.amountPaise
+  ) {
+    const mismatchReason =
+      `gateway amount mismatch: expected ${claimedRecord.amountPaise}, got ${(gwPayout as any).amount}`.slice(
+        0,
+        400
+      );
+    await markPayoutUncertain({
+      payoutRecordId: claimedRecord.id,
+      reason: mismatchReason,
+      db: firestore,
+      now: Date.now(),
+    });
+    await captureErrorSnapshot({
+      source: "payments",
+      severity: "high",
+      message: `RazorpayX payout amount mismatch for ${claimedRecord.id} (${claimedRecord.branchId} ${claimedRecord.monthKey}): ${mismatchReason} — probe required`,
+      branchId: claimedRecord.branchId,
+    }).catch(() => undefined);
+    await writePayoutAudit(firestore, input.caller, "payout_uncertain", claimedRecord.id, {
+      branchId: claimedRecord.branchId,
+      monthKey: claimedRecord.monthKey,
+      statementId: claimedRecord.statementId,
+      amountPaise: claimedRecord.amountPaise,
+      reason: "amount_mismatch",
+    });
+    throw new PayoutError(
+      "PAYOUT_AMOUNT_MISMATCH",
+      "RazorpayX returned a different payout amount — reconciliation required before retrying",
+      503,
+      { payoutId: claimedRecord.id, reason: "amount_mismatch" }
+    );
+  }
+
   // Gateway answered 2xx with an id — apply its returned state.
   const gwStatus = String(gwPayout.status || "").trim().toLowerCase();
   const resolved = await applyGatewayPayoutEntity({
@@ -1590,24 +1634,53 @@ export async function probeSettlementPayout(params: {
       claimedAtMs !== null &&
       now - claimedAtMs >= STALE_CLAIM_RELEASE_MS;
     if (staleUnverified) {
-      await firestore
+      const ledgerRef = firestore
         .collection(SETTLEMENT_PAYMENTS)
-        .doc(`${record.branchId}_${record.monthKey}`)
-        .set(
-          {
-            manualRecoveryRequired: {
-              reason: "stale_payout_claim",
-              payoutId: record.id,
-              branchId: record.branchId,
-              monthKey: record.monthKey,
-              detectedAtMs: now,
-              note:
-                "Claim has no gateway payout id and no reference match. Confirm in the RazorpayX dashboard that no payout exists, then release it before retrying.",
-            },
-            updatedAt: FieldValue.serverTimestamp(),
-          },
-          { merge: true }
-        );
+        .doc(`${record.branchId}_${record.monthKey}`);
+      const ledgerSnap = await ledgerRef.get();
+      const existingMarkerRaw = ledgerSnap?.exists
+        ? ledgerSnap.data()?.manualRecoveryRequired
+        : null;
+      const existingMarker: Partial<ManualRecoveryMarker> =
+        existingMarkerRaw &&
+        typeof existingMarkerRaw === "object" &&
+        !Array.isArray(existingMarkerRaw)
+          ? existingMarkerRaw
+          : {};
+      const staleNote =
+        "Claim has no gateway payout id and no reference match. Confirm in the RazorpayX dashboard that no payout exists, then release it before retrying.";
+      const completeMarker: ManualRecoveryMarker = {
+        statementId: record.statementId,
+        branchId: record.branchId,
+        monthKey: record.monthKey,
+        outstandingPaise:
+          typeof record.amountPaise === "number" && Number.isFinite(record.amountPaise)
+            ? record.amountPaise
+            : 0,
+        amountOwedByBranchPaise: 0,
+        surfacedAtMs: now,
+        reason: "stale_payout_claim",
+        payoutId: record.id,
+        detectedAtMs: now,
+        note: staleNote,
+      };
+      // Preserve every field of an existing marker (e.g. a negative-outstanding
+      // marker) while guaranteeing a complete ManualRecoveryMarker shape;
+      // the stale-claim fields themselves always reflect this probe.
+      const marker: ManualRecoveryMarker = {
+        ...completeMarker,
+        ...existingMarker,
+        payoutId: record.id,
+        detectedAtMs: now,
+        note: staleNote,
+      };
+      await ledgerRef.set(
+        {
+          manualRecoveryRequired: marker,
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
       await captureErrorSnapshot({
         source: "payments",
         severity: "high",
@@ -1697,6 +1770,149 @@ export async function probeSettlementPayout(params: {
   };
 }
 
+export interface ReleaseStalePayoutClaimInput {
+  caller: StaffCaller | { uid: string; role?: string; email?: string | null } | null | undefined;
+  payoutId?: string;
+  payoutRecordId?: string;
+  confirm?: unknown;
+  transport?: RazorpayXTransport;
+  db?: any;
+  now?: number;
+}
+
+export interface ReleaseStalePayoutClaimResult {
+  payout: PayoutRecord;
+  released: true;
+}
+
+/**
+ * MANUAL release of a stale claim — the only path that frees `activePayoutId`
+ * when no gateway payout can be found. Deliberately NOT automatic: a missed
+ * by-reference listing would mint a new gateway identity on retry and pay
+ * twice, so a brand caller must pass `confirm: true` (they have checked the
+ * RazorpayX dashboard), and the by-reference lookup is re-run here at release
+ * time. Any payout found refuses the release; only an empty lookup fails the
+ * claim (via `failPayoutRecord`, which releases the lock). The probe's
+ * auto-release stays disabled.
+ */
+export async function releaseStaleSettlementPayoutClaim(
+  input: ReleaseStalePayoutClaimInput
+): Promise<ReleaseStalePayoutClaimResult> {
+  assertBrand(input.caller as any, "release a stale payout claim");
+  const payoutRecordId = String(input.payoutRecordId || input.payoutId || "").trim();
+  if (input.confirm !== true) {
+    throw new PayoutError(
+      "PAYOUT_STALE_CLAIM_CONFIRM_REQUIRED",
+      "Releasing a stale payout claim requires confirm: true after checking RazorpayX for an existing payout",
+      400,
+      { payoutId: payoutRecordId || null }
+    );
+  }
+  if (!payoutRecordId) {
+    throw new PayoutError("PAYOUT_ID_REQUIRED", "payoutId is required", 400);
+  }
+  assertPayoutsConfigured();
+
+  const firestore = input.db ?? defaultDb;
+  const now = typeof input.now === "number" && Number.isFinite(input.now) ? input.now : Date.now();
+  const payoutRef = firestore.collection(SETTLEMENT_PAYMENTS).doc(payoutRecordId);
+  const snap = await payoutRef.get();
+  if (!snap?.exists) {
+    throw new PayoutError("PAYOUT_NOT_FOUND", `Payout record ${payoutRecordId} not found`, 404);
+  }
+  const record = snap.data() as PayoutRecord;
+
+  const refuse = (code: string, message: string, details?: Record<string, unknown>): never => {
+    throw new PayoutError(code, message, 409, { payoutId: record.id, payoutStatus: record.status, ...details });
+  };
+  if (!NON_TERMINAL_PAYOUT_STATUSES.has(record.status)) {
+    refuse("PAYOUT_STALE_CLAIM_NOT_RELEASABLE", `Payout ${record.id} is already ${record.status}; nothing to release`);
+  }
+  if (record.status !== "claimed" && record.status !== "uncertain") {
+    refuse("PAYOUT_STALE_CLAIM_NOT_RELEASABLE", `Payout ${record.id} is ${record.status} with a gateway payout in flight; probe it by id instead`);
+  }
+  if (record.razorpayPayoutId) {
+    refuse("PAYOUT_STALE_CLAIM_NOT_RELEASABLE", `Payout ${record.id} already has gateway payout ${record.razorpayPayoutId}; probe it by id instead`, {
+      razorpayPayoutId: record.razorpayPayoutId,
+    });
+  }
+  // Absence in a lookup against the CURRENT account proves nothing about a
+  // claim made from a rotated source account (same guard as the probe).
+  const sourceLast4 = String(record.sourceAccountNumberLast4 || "").trim();
+  const currentLast4 = maskAccountNumber(config.razorpayX.accountNumber).last4;
+  if (!sourceLast4 || sourceLast4 !== currentLast4) {
+    refuse("PAYOUT_STALE_CLAIM_ACCOUNT_MISMATCH", `Payout ${record.id} was claimed from source account …${sourceLast4 || "unknown"}, not the current account; a lookup here cannot prove it absent`);
+  }
+  const claimedAtMs =
+    typeof record.claimedAtMs === "number" && Number.isFinite(record.claimedAtMs) ? record.claimedAtMs : null;
+  if (claimedAtMs === null || now - claimedAtMs < STALE_CLAIM_RELEASE_MS) {
+    refuse("PAYOUT_STALE_CLAIM_NOT_STALE", `Payout ${record.id} is not yet stale (claimed ${claimedAtMs ? new Date(claimedAtMs).toISOString() : "at an unknown time"}); probe it again after ${STALE_CLAIM_RELEASE_MS}ms`, {
+      claimedAtMs,
+      staleAfterMs: STALE_CLAIM_RELEASE_MS,
+    });
+  }
+
+  // Re-run the by-reference lookup at release time; a lookup failure throws
+  // and leaves the claim locked (fail-closed).
+  const client = createRazorpayXPayoutClient({ transport: input.transport });
+  const matches = await client.fetchPayoutsByReferenceId(config.razorpayX.accountNumber, record.id);
+  const existing = (Array.isArray(matches) ? matches : []).find(
+    (item) => item && typeof item.id === "string" && item.id.trim()
+  );
+  if (existing) {
+    refuse("PAYOUT_STALE_CLAIM_GATEWAY_PAYOUT_EXISTS", `Payout ${record.id} exists at RazorpayX as ${existing.id}; refusing to release — probe it instead`, {
+      razorpayPayoutId: existing.id,
+      gatewayStatus: typeof existing.status === "string" ? existing.status : null,
+    });
+  }
+
+  // Guard the lookup→fail gap: a webhook landing in between must not be failed.
+  const freshSnap = await payoutRef.get();
+  if (!freshSnap?.exists) {
+    throw new PayoutError("PAYOUT_NOT_FOUND", `Payout record ${payoutRecordId} not found`, 404);
+  }
+  const fresh = freshSnap.data() as PayoutRecord;
+  if (fresh.razorpayPayoutId || (fresh.status !== "claimed" && fresh.status !== "uncertain")) {
+    refuse("PAYOUT_STALE_CLAIM_NOT_RELEASABLE", `Payout ${record.id} changed while releasing (now ${fresh.status}${fresh.razorpayPayoutId ? `, gateway ${fresh.razorpayPayoutId}` : ""}); refusing to release`);
+  }
+
+  const failed = await failPayoutRecord({
+    payoutRecordId: record.id,
+    razorpayPayoutId: null,
+    gatewayStatus: "failed",
+    failureReason:
+      "PAYOUT_STALE_CLAIM_NO_GATEWAY_PAYOUT: brand-confirmed manual release after by-reference lookup found no RazorpayX payout",
+    db: firestore,
+    now,
+  });
+  if (failed.status !== "failed") {
+    refuse("PAYOUT_STALE_CLAIM_NOT_RELEASABLE", `Payout ${record.id} is ${failed.status}; refusing to release`);
+  }
+
+  // Clear this claim's stale marker (if the probe parked one) now it is released.
+  const ledgerRef = firestore.collection(SETTLEMENT_PAYMENTS).doc(`${record.branchId}_${record.monthKey}`);
+  const ledgerSnap = await ledgerRef.get();
+  const marker = ledgerSnap?.exists ? (ledgerSnap.data() as any)?.manualRecoveryRequired : null;
+  if (marker && typeof marker === "object" && marker.reason === "stale_payout_claim" && marker.payoutId === record.id) {
+    await ledgerRef.set(
+      { manualRecoveryRequired: FieldValue.delete(), updatedAt: FieldValue.serverTimestamp() },
+      { merge: true }
+    );
+  }
+
+  await writePayoutAudit(firestore, input.caller, "payout_stale_claim_released", record.id, {
+    branchId: record.branchId,
+    monthKey: record.monthKey,
+    statementId: record.statementId,
+    amountPaise: record.amountPaise,
+    confirmedByBrand: true,
+  });
+  return { payout: failed, released: true };
+}
+
+/** Alias matching the route name (`POST /settlements/payout/releaseStaleClaim`). */
+export const releaseStalePayoutClaim = releaseStaleSettlementPayoutClaim;
+
 /**
  * Probes all non-terminal (`claimed`, `processing`, `uncertain`) payouts in
  * `settlement_payments` without ever issuing a new POST or new idempotency key.
@@ -1715,10 +1931,18 @@ export async function reconcileUncertainPayouts(params: {
   const firestore = params.db ?? defaultDb;
   const now = params.now ?? Date.now();
 
-  const snap = await firestore
+  // Filter non-terminal statuses SERVER-SIDE and cap the scan. This used to
+  // read every historical payout record (terminal included) on every tick and
+  // discard them in memory — an unbounded, ever-growing read.
+  const nonTerminalStatuses = Array.from(NON_TERMINAL_PAYOUT_STATUSES);
+  let reconcileQuery: any = firestore
     .collection(SETTLEMENT_PAYMENTS)
-    .where("recordType", "==", "payout")
-    .get();
+    .where("recordType", "==", "payout");
+  if (nonTerminalStatuses.length > 0 && nonTerminalStatuses.length <= 10) {
+    reconcileQuery = reconcileQuery.where("status", "in", nonTerminalStatuses);
+  }
+  if (typeof reconcileQuery?.limit === "function") reconcileQuery = reconcileQuery.limit(500);
+  const snap = await reconcileQuery.get();
   const docs: any[] = Array.isArray(snap?.docs) ? snap.docs : [];
   const candidates = docs
     .map((d) => (typeof d.data === "function" ? d.data() : null) as PayoutRecord | null)

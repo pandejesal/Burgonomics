@@ -180,6 +180,7 @@ import { ensureBranchFundAccount } from "../src/modules/payouts/fundAccounts";
 import {
   initiateSettlementPayout,
   probeSettlementPayout,
+  releaseStaleSettlementPayoutClaim,
   reconcileUncertainPayouts,
   getPayoutStatus,
   runScheduledPayoutsWorker,
@@ -999,6 +1000,7 @@ describe("RazorpayX franchise payouts", () => {
     const indexSrc = readFileSync(resolve(__dirname, "../src/index.ts"), "utf8").replace(/\r\n/g, "\n");
     expect(indexSrc).toContain('"/settlements/payout"');
     expect(indexSrc).toContain('"/settlements/payoutStatus"');
+    expect(indexSrc).toContain('"/settlements/payout/releaseStaleClaim"');
     expect(indexSrc).toContain('"/payouts/webhook"');
     expect(indexSrc).toContain("export const monthlyBranchPayouts = onSchedule(");
   });
@@ -1336,5 +1338,98 @@ describe("RazorpayX franchise payouts", () => {
     expect(kept.resolved).toBe(false);
     expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${otherId}`].status).toBe("claimed");
     expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_${MONTH}`].activePayoutId).toBe(otherId);
+  });
+
+  it("manually releases a stale claim only for a confirmed brand caller when the re-run lookup finds nothing", async () => {
+    enablePayoutsConfig();
+    const stmtId = seedStatement();
+    const now = 1733100000000;
+    const last4 = config.razorpayX.accountNumber.slice(-4);
+    const recordId = "payout_release_stale_1";
+    const seedClaim = (overrides: Record<string, any> = {}) => {
+      savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_${MONTH}`] = {
+        branchId: BRANCH,
+        monthKey: MONTH,
+        settledNetPaise: 0,
+        activePayoutId: recordId,
+        activePayoutStatus: "claimed",
+        payoutAttemptCount: 1,
+        payoutIds: [recordId],
+        manualRecoveryRequired: { reason: "stale_payout_claim", payoutId: recordId },
+        ...overrides,
+      };
+      savedDocs[`${SETTLEMENT_PAYMENTS}/${recordId}`] = {
+        recordType: "payout",
+        id: recordId,
+        branchId: BRANCH,
+        branchName: "Burgonomics - Surat",
+        monthKey: MONTH,
+        statementId: stmtId,
+        statementVersion: 1,
+        amountPaise: 150000,
+        currency: "INR",
+        mode: "IMPS",
+        purpose: "payout",
+        idempotencyKey: "pyx_release_stale",
+        attemptNumber: 1,
+        status: "claimed",
+        razorpayPayoutId: null,
+        beneficiary: { fundAccountId: "fa_1" },
+        sourceAccountNumberLast4: last4,
+        claimedAtMs: now - 31 * 60 * 1000,
+        updatedAtMs: now - 31 * 60 * 1000,
+      };
+    };
+    const lookup = (items: any[]) =>
+      createFakeTransport(async (req) => {
+        if (req.method === "GET" && req.path.startsWith("/v1/payouts?")) {
+          return { statusCode: 200, bodyText: JSON.stringify({ items }) };
+        }
+        throw new Error(`Unexpected call ${req.method} ${req.path}`);
+      });
+
+    // No confirm -> refused before any lookup; non-brand -> forbidden.
+    seedClaim();
+    await expect(
+      releaseStaleSettlementPayoutClaim({ caller: OWNER, payoutId: recordId, transport: lookup([]).transport, now })
+    ).rejects.toMatchObject({ code: "PAYOUT_STALE_CLAIM_CONFIRM_REQUIRED", statusCode: 400 });
+    await expect(
+      releaseStaleSettlementPayoutClaim({ caller: BRANCH_OWNER, payoutId: recordId, confirm: true, transport: lookup([]).transport, now })
+    ).rejects.toMatchObject({ code: "SETTLEMENT_FORBIDDEN", statusCode: 403 });
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${recordId}`].status).toBe("claimed");
+
+    // Gateway payout found on the re-run lookup -> refuse, lock kept.
+    seedClaim();
+    await expect(
+      releaseStaleSettlementPayoutClaim({
+        caller: OWNER,
+        payoutId: recordId,
+        confirm: true,
+        transport: lookup([{ id: "pout_still_exists", status: "processing", amount: 150000, reference_id: recordId }]).transport,
+        now,
+      })
+    ).rejects.toMatchObject({ code: "PAYOUT_STALE_CLAIM_GATEWAY_PAYOUT_EXISTS", statusCode: 409 });
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${recordId}`].status).toBe("claimed");
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_${MONTH}`].activePayoutId).toBe(recordId);
+
+    // Confirmed + empty lookup -> claim failed, lock released, marker cleared, GET-only.
+    seedClaim();
+    const { transport, calls } = lookup([]);
+    const released = await releaseStaleSettlementPayoutClaim({
+      caller: OWNER,
+      payoutId: recordId,
+      confirm: true,
+      transport,
+      now,
+    });
+    expect(released.released).toBe(true);
+    expect(released.payout.status).toBe("failed");
+    expect(calls.every((c) => c.method === "GET")).toBe(true);
+    const saved = savedDocs[`${SETTLEMENT_PAYMENTS}/${recordId}`];
+    expect(saved.status).toBe("failed");
+    expect(saved.failureReason).toContain("PAYOUT_STALE_CLAIM_NO_GATEWAY_PAYOUT");
+    const ledger = savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_${MONTH}`];
+    expect(ledger.activePayoutId).toBeNull();
+    expect(ledger.manualRecoveryRequired).toBeUndefined();
   });
 });

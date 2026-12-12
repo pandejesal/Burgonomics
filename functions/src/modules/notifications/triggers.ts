@@ -913,7 +913,7 @@ export async function handleOrderDeliveryMirrorChange(
     const message = buildCustomerOrderUpdateMessage(fcmTokens[0] || "", customer, "OUT_FOR_DELIVERY");
     // The shared sender persists the inbox row BEFORE FCM, so a customer with no
     // registered token still sees the update in-app.
-    await sendMulticastFcm(
+    const result = await sendMulticastFcm(
       fcmTokens,
       {
         notification: { title, body: truncatePushText(body) },
@@ -931,6 +931,23 @@ export async function handleOrderDeliveryMirrorChange(
     );
     // Record AFTER a successful send so a failure still allows one retry on
     // the next genuine update, instead of silently dropping the copy forever.
+    // A persisted inbox row is proof the customer can read the update (and a
+    // re-send would duplicate it), so it also earns the marker; a send that
+    // reached zero devices AND wrote no inbox row earns none — leaving the
+    // marker unset keeps this transition retryable on a redelivery.
+    const delivered =
+      (typeof result?.successCount === "number" && result.successCount > 0) ||
+      result?.inboxPersisted === true;
+    if (!delivered) {
+      await captureErrorSnapshot({
+        source: "notifications",
+        severity: "medium",
+        message: `delivery-mirror push delivered zero devices and wrote no inbox row for order ${orderId} (${afterMirror}) — marker left unset for retry`,
+        orderId,
+        customerId,
+      }).catch(() => undefined);
+      return;
+    }
     await db.collection("orders").doc(orderId).set(
       {
         orderNotificationMirror: afterMirror,

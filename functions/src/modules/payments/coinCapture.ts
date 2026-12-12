@@ -116,8 +116,11 @@ export async function debitRedeemedCoinsIfReserved(input: {
       coins: reservation.coins,
       orderId,
       razorpayOrderId,
+      // The discount equals the WHOLE reservation: a partial debit must not
+      // be consumed as if fully funded.
+      requireFull: true,
     });
-    if (live) {
+    if (live && debit.debited === Math.floor(reservation.coins)) {
       consumeReservedCoinsInTx(tx, reservation);
       // The account entry is removed with a field delete, so no account read is
       // needed here any more.

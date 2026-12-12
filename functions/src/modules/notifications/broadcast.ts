@@ -34,11 +34,15 @@ export const BroadcastSchema = z
 
 export type BroadcastInput = z.infer<typeof BroadcastSchema>;
 
-/** One wave caps here — larger token bases page across waves (queued). */
+/**
+ * One wave caps here: a single request processes (and fans out to) at most
+ * this many devices. The ledger walk still counts the full token base so
+ * the remainder is disclosed as `deferredCount` instead of silently sent.
+ */
 export const BROADCAST_WAVE_LIMIT = 2000;
 /** Cursor page size when walking the whole device_tokens ledger. */
 export const BROADCAST_PAGE_SIZE = 500;
-/** Safety bound on pagination loops (500 × 50 = 25k device docs per wave). */
+/** Safety bound on pagination loops (500 × 50 = counted device docs). */
 const BROADCAST_MAX_PAGES = 50;
 
 export interface BroadcastResult {
@@ -48,6 +52,12 @@ export interface BroadcastResult {
   /** True when the caller omitted `purpose` and the server fell back. */
   purposeDefaulted: boolean;
   targeted: number;
+  /** Unique devices counted across the whole ledger walk. */
+  totalDevices: number;
+  /** Devices beyond this wave — counted and disclosed, never sent here. */
+  deferredCount: number;
+  waveLimit: number;
+  waveCapped: boolean;
   eligible: number;
   customerEligible: number;
   staffDevices: number;
@@ -78,7 +88,9 @@ interface BroadcastDevice {
  * time (staff included, because `all_devices` is the sole bulk exception),
  * multicasts through the chunked/pruning sender, records a broadcasts doc
  * (UI history source) plus a security-registry row, and returns MEASURED
- * counts — never estimates and never a "delivered" claim.
+ * counts — never estimates and never a "delivered" claim. One request is
+ * one wave: at most BROADCAST_WAVE_LIMIT devices are processed; any beyond
+ * that are counted and returned as `deferredCount`, not sent here.
  */
 export async function broadcastToDevices(
   rawInput: unknown,
@@ -173,8 +185,22 @@ export async function broadcastToDevices(
     return true;
   });
 
+  // Wave cap: only the first BROADCAST_WAVE_LIMIT devices are processed and
+  // fanned out to by this request. The rest are deferred — disclosed via
+  // `deferredCount` in the result, the broadcasts doc, and the audit log —
+  // rather than silently expanding one request to the full ledger.
+  const totalDevices = uniqueDevices.length;
+  const waveDevices = uniqueDevices.slice(0, BROADCAST_WAVE_LIMIT);
+  const deferredCount = totalDevices - waveDevices.length;
+  const waveCapped = deferredCount > 0;
+  if (waveCapped) {
+    console.warn(
+      `[Broadcast] wave capped at ${BROADCAST_WAVE_LIMIT} devices; ${deferredCount} deferred to a subsequent wave`
+    );
+  }
+
   const { byKey } = await loadPrefsForDevices(
-    uniqueDevices.map((device) => ({ uid: device.uid, installationId: device.installationId }))
+    waveDevices.map((device) => ({ uid: device.uid, installationId: device.installationId }))
   );
 
   const eligible: string[] = [];
@@ -183,7 +209,7 @@ export async function broadcastToDevices(
   let customerEligible = 0;
   let staffDevices = 0;
 
-  for (const device of uniqueDevices) {
+  for (const device of waveDevices) {
     if (device.staff) staffDevices += 1;
     const resolved = prefsForDevice(
       { uid: device.uid, installationId: device.installationId },
@@ -232,7 +258,7 @@ export async function broadcastToDevices(
     // the token field on legacy rows; the sender deletes doc(token)).
     // Per-token isolation: one failed scrub never blocks the rest.
     if (prunedCount > 0 && db && typeof db.collection === "function") {
-      const deviceByToken = new Map(uniqueDevices.map((d) => [d.token, d]));
+      const deviceByToken = new Map(waveDevices.map((d) => [d.token, d]));
       for (const deadToken of result.prunedTokens || []) {
         const device = deviceByToken.get(deadToken);
         try {
@@ -267,7 +293,11 @@ export async function broadcastToDevices(
   const metrics = {
     purpose,
     purposeDefaulted,
-    targeted: uniqueDevices.length,
+    targeted: waveDevices.length,
+    totalDevices,
+    deferredCount,
+    waveLimit: BROADCAST_WAVE_LIMIT,
+    waveCapped,
     eligible: eligible.length,
     customerEligible,
     staffDevices,
@@ -275,7 +305,7 @@ export async function broadcastToDevices(
     providerFailed,
     prunedCount,
     suppressedCount,
-    suppressedAll: uniqueDevices.length > 0 && eligible.length === 0,
+    suppressedAll: waveDevices.length > 0 && eligible.length === 0,
     legacyUnresolved,
   };
   if (broadcastRef) {
@@ -287,7 +317,7 @@ export async function broadcastToDevices(
       // Legacy UI aliases: the same provider-acknowledgement numbers.
       successCount,
       failureCount,
-      targeted: uniqueDevices.length,
+      targeted: waveDevices.length,
       sentByUid: caller?.uid || null,
       sentByEmail: (caller as any)?.email || null,
       createdAt: FieldValue.serverTimestamp(),

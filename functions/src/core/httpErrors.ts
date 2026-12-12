@@ -154,6 +154,21 @@ export function respondRouteError(
     respondInternalError(res, error, surface);
     return;
   }
+  // A 2xx status here is a deliberate "not a failure, retry later" signal
+  // (verifyPayment's 202 CAPTURE_FULFILLMENT_PENDING). It is authored by this
+  // service, so it must pass through with its code — collapsing it into the
+  // opaque 500 makes the client treat a live capture as a hard failure and
+  // re-pay. `isServiceRefusal` only recognises 4xx/5xx, so this branch must
+  // come before the opaque-when-untyped check.
+  if (status >= 200 && status < 300) {
+    const rawAccepted = (error as { message?: unknown } | null)?.message;
+    const acceptedMessage =
+      typeof rawAccepted === "string" && rawAccepted.length > 0
+        ? rawAccepted
+        : surface.message;
+    res.status(status).json({ error: acceptedMessage, ...(surface.extra ?? {}) });
+    return;
+  }
   if (surface.opaqueWhenUntyped === true && !isServiceRefusal(error)) {
     respondInternalError(res, error, surface);
     return;

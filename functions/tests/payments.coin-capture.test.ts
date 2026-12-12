@@ -275,9 +275,11 @@ describe("P1-H capture: consume and debit are one transaction", () => {
     expect(mockDb.runTransaction).toHaveBeenCalledTimes(1);
   });
 
-  it("never drives the balance negative, and reports what was ACTUALLY taken", async () => {
-    // A staff adjustment can still drain a held balance; the restore row must
-    // then match the coins really taken, not the reservation.
+  it("refuses a partial debit instead of calling a drained reservation funded", async () => {
+    // A staff adjustment can still drain a held balance. The capture lane must
+    // NOT take 30 of 60 and consume the reservation as fully spent: that would
+    // honour a 60-coin discount for 30 coins. It moves nothing and leaves the
+    // hold live so the caller compensates with a refund.
     seedCustomer(30);
     seedReservation("rzp_short_1");
 
@@ -287,9 +289,10 @@ describe("P1-H capture: consume and debit are one transaction", () => {
       razorpayOrderId: "rzp_short_1",
     });
 
-    expect(result).toMatchObject({ debited: 30, balanceAfter: 0, alreadyDone: false });
-    expect(docs.get(customerPath).loyaltyPoints).toBe(0);
-    expect(docs.get(ledgerPath("rzp_short_1"))).toMatchObject({ delta: -30, balanceAfter: 0 });
+    expect(result).toMatchObject({ debited: 0, balanceAfter: 30, alreadyDone: false });
+    expect(docs.get(customerPath).loyaltyPoints).toBe(30);
+    expect(docs.get(ledgerPath("rzp_short_1"))).toBeUndefined();
+    expect(docs.get(reservationPath("rzp_short_1")).status).toBe("reserved");
   });
 
   it("two concurrent captures debit the reservation EXACTLY once", async () => {

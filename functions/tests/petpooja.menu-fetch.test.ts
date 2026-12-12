@@ -507,7 +507,12 @@ describe("Petpooja menu PUSH webhook — the LIVE (mock=false) push path (FINDIN
         });
         expect(savedDocs[`products/prod_${DEMO_REST_ID}_${item.itemid}`]).toBeUndefined();
       }
-      expect(savedDocs["branches/demo"].petpoojaItemCount).toBe(20);
+      // HIGH-WATER stamp: max(previous, observed feed, valid catalogue). The
+      // valid catalogue here is 22 (20 feed items + the still-owned ghost and
+      // already-out local docs), so the baseline never drops when the POS feed
+      // shrinks. The response itemCount stays the observed feed size (20).
+      expect(savedDocs["branches/demo"].petpoojaItemCount).toBe(22);
+      expect(savedDocs["branches/demo"].petpoojaItemCountHighWater).toBe(22);
       expect(syncLogRows()).toHaveLength(1);
       expect(savedDocs[syncLogRows()[0]]).toMatchObject({
         storeId: "demo", status: "COMPLETED", created: 20, error: null, simulated: false,

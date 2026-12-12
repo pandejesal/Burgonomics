@@ -296,6 +296,14 @@ export async function debitRedeemedCoinsInTx(
     coins: number;
     orderId: string;
     razorpayOrderId: string;
+    /**
+     * Capture-lane funding gate: the debit must cover the WHOLE reservation.
+     * A balance drained below the hold must not yield a partial "funded"
+     * debit — the discount would be honoured for coins never taken. When the
+     * full amount is unavailable this moves nothing (debit 0) and leaves the
+     * reservation live for the caller to compensate.
+     */
+    requireFull?: boolean;
   }
 ): Promise<CoinRedemptionDebit> {
   if (isNoopCoinDebit(input)) return noCoinDebit();
@@ -318,8 +326,17 @@ export async function debitRedeemedCoinsInTx(
   const current = custSnap.exists
     ? Math.max(0, Math.floor(Number((custSnap.data() as any)?.loyaltyPoints) || 0))
     : 0;
-  const debit = Math.min(current, want);
+  const debit = input.requireFull
+    ? current >= want
+      ? want
+      : 0
+    : Math.min(current, want);
   const next = current - debit;
+  // A refused full debit is not a movement: writing a zero-delta ledger row
+  // would make every later replay read "already done, 0 coins".
+  if (debit === 0) {
+    return { debited: 0, balanceAfter: current, alreadyDone: false };
+  }
   if (custSnap.exists) {
     tx.set(
       customerRef as any,

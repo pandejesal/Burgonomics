@@ -785,6 +785,7 @@ async function scanCollection(scan: CollectionScan): Promise<void> {
         return;
       }
       let query: any = build();
+      const supportsStartAfter = typeof query?.startAfter === "function";
       // An equality-filtered Firestore query is ALREADY in document-id order.
       // Adding orderBy(__name__) would require a new composite index on every
       // collection; startAfter(DocumentSnapshot) keysets off that default order.
@@ -813,8 +814,16 @@ async function scanCollection(scan: CollectionScan): Promise<void> {
         return;
       }
       if (fresh === 0) {
-        incomplete("cursor-made-no-progress");
-        return;
+        // Sibling queries against the same collection (orders by customerId +
+        // userId, ratings by uid + customerId) overlap by design: modern docs
+        // carry both fields. Once a customer has more than one page of rows,
+        // the second query's first page can be entirely already-seen — the
+        // keyset cursor still advances, so this is NOT "no progress". Only a
+        // query without startAfter would repeat the same page forever.
+        if (!supportsStartAfter) {
+          incomplete("cursor-made-no-progress");
+          return;
+        }
       }
       cursor = pageDocs[pageDocs.length - 1];
     }

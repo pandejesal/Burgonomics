@@ -173,10 +173,25 @@ export async function deleteEvidenceForUser(
   for (const bucketName of bucketNames) {
     try {
       const bucket = getStorage().bucket(bucketName);
-      // `force: true` also removes noncurrent object versions. Erasure must not
-      // leave a previous generation of the photo behind in a versioned bucket.
-      const [files] = await bucket.deleteFiles({ prefix, force: true });
-      if (Array.isArray(files)) filesDeleted += files.length;
+      // Delete EVERY generation explicitly. `force: true` only suppresses
+      // per-file errors in the SDK — it does NOT include noncurrent versions
+      // (the listing defaults to live objects only). A versioned bucket would
+      // keep a downloadable previous generation of the photograph while this
+      // function reported `evidenceErased: true`. Listing with
+      // `versions: true` and deleting each object is the only complete erase.
+      const [files] = typeof (bucket as any).getFiles === "function"
+        ? await (bucket as any).getFiles({ prefix, versions: true })
+        : [];
+      if (typeof (bucket as any).getFiles === "function") {
+        for (const file of files ?? []) {
+          await file.delete();
+          filesDeleted += 1;
+        }
+      } else {
+        // Shim fallback (test doubles / older emulators): prefix delete only.
+        const [deleted] = await (bucket as any).deleteFiles({ prefix, force: true });
+        if (Array.isArray(deleted)) filesDeleted += deleted.length;
+      }
     } catch (err: any) {
       const failure = classifyStorageFailure(err);
       // Prefix and a sanitized code only: the bucket is public-facing

@@ -238,7 +238,11 @@ describe("menu push — one catalogue pre-pass", () => {
     // 1003 catalogue docs at 500/page = 3 pages. Before the fix the same push
     // read 3 pages for stock + 3 pages for delist/restore = 6.
     expect(productPageReads.length).toBe(3);
-    expect(savedDocs[`branches/${BRANCH}`].petpoojaItemCount).toBe(FEED_SIZE);
+    // HIGH-WATER baseline: 1000 feed items + the 2 still-owned absent docs
+    // (0005 was delisted) exceed the seeded 1000. A later shrink is measured
+    // against this, not against the smaller feed.
+    expect(savedDocs[`branches/${BRANCH}`].petpoojaItemCount).toBe(FEED_SIZE + 2);
+    expect(savedDocs[`branches/${BRANCH}`].petpoojaItemCountHighWater).toBe(FEED_SIZE + 2);
 
     // Stock decisions (unchanged): explicit flags decide, keep/absent keeps.
     expect(savedDocs[productPath("0001")].inStock).toBe(true);

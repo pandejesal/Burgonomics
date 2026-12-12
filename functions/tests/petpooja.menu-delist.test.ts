@@ -679,6 +679,43 @@ describe("POS delisting — REVIEW BLOCKERS: ratchet limits, visibility, re-list
     }
   });
 
+  it("a repeated 19% shrink cannot ratchet the baseline down", async () => {
+    // 100 -> 81 passes both guards (19% < 20%) and prunes 19. The bug: that
+    // run used to stamp petpoojaItemCount=81, so a further shrink to 66
+    // (19% of 81) passed too, and so on down. The baseline is now a stable
+    // high-water mark, so the second shrink is measured against 100 and
+    // refused (66 < 80% of 100).
+    seedBranch("demo", BASELINE);
+    const allIds: string[] = [];
+    for (let i = 0; i < BASELINE; i++) {
+      const id = `sku${String(i).padStart(3, "0")}`;
+      allIds.push(id);
+      seedOwnedProduct(id);
+    }
+    const delistedNow = () =>
+      Object.keys(savedDocs).filter(
+        (p) => p.startsWith("products/") && savedDocs[p].delistedFromPos === true
+      );
+
+    await push(allIds.slice(0, 81).map(feedItem));
+    expect(delistedNow()).toHaveLength(19);
+    expect(savedDocs["branches/demo"].petpoojaItemCount).toBe(BASELINE);
+    expect(savedDocs["branches/demo"].petpoojaItemCountHighWater).toBe(BASELINE);
+
+    await push(allIds.slice(0, 66).map(feedItem));
+    // No further delisting: only the first run's 19, and sku066..sku080 stay live.
+    expect(delistedNow()).toHaveLength(19);
+    for (const id of allIds.slice(66, 81)) {
+      expect(savedDocs[`products/prod_demo_${id}`].inStock).toBe(true);
+      expect(savedDocs[`products/prod_demo_${id}`].delistedFromPos).toBeUndefined();
+    }
+    expect(savedDocs["branches/demo"].petpoojaItemCount).toBe(BASELINE);
+    expect(lastSyncLog()).toMatchObject({
+      prunedCount: 0,
+      skippedPruneReason: "feed_below_threshold",
+    });
+  });
+
   it("re-delists a staff re-listed SKU that is still absent from the POS", async () => {
     // Staff flipped a delisted, POS-absent SKU back to orderable. Nothing about
     // the POS changed, so the next sync must put it back out of stock.
