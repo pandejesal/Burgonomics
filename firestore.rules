@@ -884,6 +884,13 @@ service cloud.firestore {
         // update arm correctly masks price/name/category.
         request.resource.data.isCombo == true &&
         request.resource.data.categoryId == 'cat_combos' &&
+        // A combo must cost at least ₹1. The client drawer enforces this, but
+        // a direct SDK write bypassed it: a ₹0 in-stock combo was orderable
+        // (free food at the till; fees-only online) because every pricing
+        // gate deliberately refuses only NEGATIVE prices.
+        'price' in request.resource.data &&
+        request.resource.data.price is number &&
+        request.resource.data.price >= 1 &&
         !request.resource.data.keys().hasAny([
           'costPrice', 'compareAtPrice', 'discountPercentage', 'petpoojaItemId',
           // Cross-tenant catalogue injection: `restId` decides which outlet's
