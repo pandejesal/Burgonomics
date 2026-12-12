@@ -435,6 +435,15 @@ export async function releaseFailedRefund(
           eventId,
           at: FieldValue.serverTimestamp(),
         },
+        // The pending POST also stamps a SCALAR receipt (refundId/refundAmount)
+        // that the claim guard reads as a legacy settled receipt with no status
+        // check. Leaving it made the retry look already-refunded forever.
+        ...(String(data?.refundId || "") === refundId
+          ? {
+              refundId: FieldValue.delete(),
+              refundAmount: FieldValue.delete(),
+            }
+          : {}),
         updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
