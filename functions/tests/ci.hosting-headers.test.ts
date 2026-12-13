@@ -5,8 +5,9 @@ import * as path from "path";
 /**
  * Hosting header contract for the partner admin console.
  *
- * The partner app is a staff console: it never opens the Razorpay checkout, has
- * no external <script>, and uses no browser geolocation (the Android manifest
+ * The partner app is a staff console: it never opens the Razorpay checkout, its
+ * only third-party script is reCAPTCHA for Firebase App Check (see below), and
+ * it uses no browser geolocation (the Android manifest
  * strips the location permissions; `rg navigator.geolocation` is empty). Its
  * Content-Security-Policy nonetheless allowed `checkout.razorpay.com` /
  * `*.razorpay.com` as script and frame sources and granted itself geolocation —
@@ -71,19 +72,25 @@ describe("customer hosting permissions are scoped to what the app uses", () => {
 describe("partner hosting CSP is least privilege", () => {
   const hosting = partnerHosting(firebaseJson());
 
-  it("loads no third-party script", () => {
+  it("loads only reCAPTCHA as a third-party script (App Check)", () => {
     const csp = header(hosting, "**", "Content-Security-Policy");
     expect(csp, "partner CSP").toBeTruthy();
-    expect(csp).toContain("script-src 'self';");
+    // Web App Check (ReCaptchaV3Provider) cannot mint a token otherwise:
+    // api.js from www.google.com, subresources from www.gstatic.com.
+    expect(csp).toContain("script-src 'self' https://www.google.com https://www.gstatic.com;");
     expect(csp).not.toMatch(/script-src[^;]*razorpay/);
+    expect(csp).not.toMatch(/script-src[^;]*(unsafe-inline|unsafe-eval)/);
   });
 
-  it("allows no payment frame and no third-party connect", () => {
+  it("allows no payment frame; connect is Firebase plus reCAPTCHA only", () => {
     const csp = header(hosting, "**", "Content-Security-Policy")!;
     expect(csp).not.toMatch(/frame-src[^;]*razorpay/);
     expect(csp).not.toMatch(/connect-src[^;]*razorpay/);
-    // The partner console talks to Firebase only.
+    expect(csp).toContain("frame-src 'self' https://www.google.com;");
+    // The partner console talks to Firebase only, plus reCAPTCHA token calls.
     expect(csp).toContain("connect-src 'self' https://*.googleapis.com");
+    expect(csp).toContain("https://www.google.com;");
+    expect(csp).not.toContain("apis.google.com");
   });
 
   it("does not grant geolocation the console never uses", () => {

@@ -201,12 +201,15 @@ it("a suspended held staff session can neither quote nor create", async () => {
   expect([...h.docs.keys()].some(k=>k.startsWith("orders/"))).toBe(false);
 });
 
-it("deduplicates one uid/attempt across order IDs even after the storefront closes", async () => {
+it("replays one uid/attempt for the same order ID even after the storefront closes", async () => {
   const first=await createCashOrder(CUSTOMER,cashInput("cash_original",{attemptId:"attempt_one"}));
   seedWorld(false);
-  const replay=await createCashOrder(CUSTOMER,cashInput("cash_another_tab",{attemptId:"attempt_one"}));
+  const replay=await createCashOrder(CUSTOMER,cashInput("cash_original",{attemptId:"attempt_one"}));
   expect(replay).toEqual({...first,replayed:true});
   expect(h.docs.has("orders/cash_another_tab")).toBe(false);
+  // P2: the same attemptId under a different orderId is a conflict, never
+  // another order's receipt.
+  await expect(createCashOrder(CUSTOMER,cashInput("cash_another_tab",{attemptId:"attempt_one"}))).rejects.toMatchObject({statusCode:409,code:"IDEMPOTENCY_CONFLICT"});
 });
 
 it("refuses a stale explicit store while its actual branch is closed", async () => {

@@ -170,6 +170,7 @@ const DISPATCHED = {
   deliveryAddress: { full: "102, Shivalik Highstreet", lat: 23.0338, lng: 72.5262 },
   customerPhone: "+91 99999 88888",
   customerName: "Aarav Shah",
+  paymentChannel: "razorpay",
   status: { code: "READY_FOR_PICKUP", label: "Ready", kind: "in_progress", terminal: false },
   deliveryStatus: "pending",
 };

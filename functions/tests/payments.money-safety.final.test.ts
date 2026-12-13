@@ -934,6 +934,18 @@ describe("ITEM 5 — a webhook-only capture of an 86'd cart is refunded, never c
       status: "auto_refunded",
       reason: "capture_item_unavailable_refunded",
     });
+
+    // The captured_unfulfillable 200 must COMPLETE the idempotency claim:
+    // the audit doc carries completedAt (not the claim's initial null), and a
+    // redelivery of the same event acks already_processed without re-running
+    // the gate (no second refund POST).
+    expect(call.out().body).toEqual({ status: "captured_unfulfillable" });
+    expect(docOf("payment_audits/aud_evt_evt_pay_wh86")?.completedAt).toBeTruthy();
+
+    const replay = mockReqRes(payload, signWebhook(JSON.stringify(payload)));
+    await handleRazorpayWebhook(replay.req, replay.res);
+    expect(replay.out()).toEqual({ statusCode: 200, body: { status: "already_processed" } });
+    expect(anyRefundPost()).toBe(1);
   });
 
   it("a still-sellable cart over the webhook confirms and rings EXACTLY once", async () => {

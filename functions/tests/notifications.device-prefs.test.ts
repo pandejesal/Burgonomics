@@ -291,7 +291,8 @@ describe("preference write CAS (contract §7)", () => {
     ).rejects.toMatchObject({
       code: "PREF_VERSION_CONFLICT",
       statusCode: 409,
-      currentVersion: 0,
+      // Invalid stored version recovers to 1 (not the create sentinel 0).
+      currentVersion: 1,
       currentPrefs: { offers: false, orderUpdates: true, announcements: false, supportReplies: true },
     });
     expect(fake.getWritten()).toBeNull();
@@ -307,8 +308,33 @@ describe("preference write CAS (contract §7)", () => {
         notificationPrefs: { announcements: false },
         expectedVersion: 0,
       })
-    ).rejects.toMatchObject({ code: "PREF_VERSION_CONFLICT", statusCode: 409, currentVersion: 0 });
+    ).rejects.toMatchObject({ code: "PREF_VERSION_CONFLICT", statusCode: 409, currentVersion: 1 });
     expect(fake.getWritten()).toBeNull();
+  });
+
+  it.each([
+    ["missing", { notificationPrefs: { offers: false } }],
+    ["non-numeric", { version: "2", notificationPrefs: { offers: false } }],
+    ["negative", { version: -1, notificationPrefs: { offers: false } }],
+    ["non-integer", { version: 1.5, notificationPrefs: { offers: false } }],
+  ])("expectedVersion 1 repairs an existing doc with a %s version, writing a valid v2", async (_label, seed) => {
+    const fake = transactionDb(seed);
+    (h.db as any).runTransaction = fake.runTransaction;
+    const result = await updateDevicePreferences({
+      uid: "unit_user",
+      installationId: "install_a",
+      notificationPrefs: { announcements: true },
+      expectedVersion: 1,
+    });
+    expect(result).toMatchObject({ replicated: false, version: 2, currentVersion: 2, stale: false });
+    // Existing explicit false is preserved through the repair merge.
+    expect(result.prefs).toEqual({
+      offers: false,
+      orderUpdates: true,
+      announcements: true,
+      supportReplies: true,
+    });
+    expect(fake.getWritten()).toMatchObject({ version: 2 });
   });
 
   it("expectedVersion 1 on an empty record is a 409 conflict", async () => {
@@ -439,6 +465,21 @@ describe("canonical read (GET contract)", () => {
         supportReplies: false,
       },
     });
+  });
+
+  it.each([
+    ["missing", { notificationPrefs: { offers: false } }],
+    ["non-numeric", { version: "2", notificationPrefs: { offers: false } }],
+    ["negative", { version: -1, notificationPrefs: { offers: false } }],
+  ])("returns recovered version 1 for an existing record with a %s version", async (_label, seed) => {
+    h.prefDocs.set("unit_user/install_a", seed);
+    const result = await getDevicePreferences({
+      uid: "unit_user",
+      installationId: "install_a",
+    });
+    expect(result.version).toBe(1);
+    expect(result.exists).toBe(true);
+    expect(result.notificationPrefs.offers).toBe(false);
   });
 
   it("returns documented defaults at version 0 for an absent record (never a 404)", async () => {

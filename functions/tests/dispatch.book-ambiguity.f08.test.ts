@@ -33,6 +33,7 @@ const { mockDb, savedDocs, defaultOrder } = vi.hoisted(() => {
     },
     customerPhone: "+91 99999 88888",
     customerName: "Aarav Shah",
+    paymentChannel: "razorpay",
     paymentStatus: "completed",
     status: "ready",
   });

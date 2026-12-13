@@ -14,6 +14,11 @@ import { FieldValue } from "firebase-admin/firestore";
 import { assertBranchAccess, type StaffCaller } from "../../core/middleware";
 import { loadBranchSecrets } from "../branches/branchSecrets";
 import { loadPendingPosSyncDivergenceItemIds } from "./posSyncDivergence";
+import { extractPetpoojaRestIdDetailed } from "./webhookAudit";
+import {
+  stockTripletPatch,
+  effectiveStockValue,
+} from "../products/stockVersionTrigger";
 
 export interface PetpoojaMenuItem {
   itemid: string;
@@ -324,10 +329,47 @@ interface CatalogueRow {
   ref: any;
   itemId: string;
   inStock: unknown;
+  isAvailable: unknown;
+  available: unknown;
   /** `stockVersion` at snapshot time — the fence against a newer 86 write. */
   stockVersion: number;
   delisted: boolean;
   owned: boolean;
+}
+
+/**
+ * Bounded escape from the monotonic delist baseline. Consecutive
+ * truncated-feed refusals are counted on the branch; at this threshold a
+ * stable-id HIGH snapshot asks an operator to confirm a legitimate shrink by
+ * setting `petpoojaDelistBaselineAckCount` (= the refusal count quoted in
+ * that snapshot) and `petpoojaDelistBaselineAckAt` on the branch document.
+ * The NEXT sync honours a matching ack and resets the baseline for that run
+ * only. A single push can never delist past the guard on its own: without
+ * both the consecutive refusals and the explicit ack it is still refused.
+ */
+export const DELIST_BASELINE_RESET_REFUSAL_THRESHOLD = 3;
+
+export function delistBaselineResetSnapshotId(branchId: string): string {
+  return `petpooja_delist_baseline_${String(branchId).replace(/[^A-Za-z0-9_-]/g, "_")}`;
+}
+
+export function isDelistBaselineAckHonoured(
+  refusalCountBefore: number,
+  ackCount: unknown,
+  ackAt: unknown
+): boolean {
+  const ackAtPresent =
+    ackAt !== undefined &&
+    ackAt !== null &&
+    ackAt !== false &&
+    ackAt !== 0 &&
+    !(typeof ackAt === "string" && ackAt.trim() === "");
+  const ack = Number(ackCount) || 0;
+  return (
+    refusalCountBefore >= DELIST_BASELINE_RESET_REFUSAL_THRESHOLD &&
+    ack >= refusalCountBefore &&
+    ackAtPresent
+  );
 }
 
 /**
@@ -367,6 +409,13 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
   // whether a feed is a genuine removal or a TRUNCATED payload.
   let previousItemCount = 0;
   let observedItemCount = 0;
+  // Delist-baseline escape state (see isDelistBaselineAckHonoured). The
+  // "before" count is frozen at branch load so every decision this run makes
+  // is against the state the operator actually acknowledged.
+  let delistRefusalCountBefore = 0;
+  let delistRefusalCount = 0;
+  let delistBaselineAckCount = 0;
+  let delistBaselineAckAt: unknown = null;
   // SEC-11: the outlet binding (and the vendor credential map) moved to the
   // brand-only `branch_secrets/{branchId}`; `branches` remains the legacy
   // fallback until the migration is applied.
@@ -388,6 +437,10 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
         Number(mockBranch?.petpoojaItemCount) || 0,
         Number(mockBranch?.petpoojaItemCountHighWater) || 0
       );
+      delistRefusalCountBefore = Number(mockBranch?.petpoojaDelistRefusalCount) || 0;
+      delistRefusalCount = delistRefusalCountBefore;
+      delistBaselineAckCount = Number(mockBranch?.petpoojaDelistBaselineAckCount) || 0;
+      delistBaselineAckAt = mockBranch?.petpoojaDelistBaselineAckAt ?? null;
     } catch {
       restId = linkedStoreId || branchId;
     }
@@ -411,6 +464,10 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       Number(b?.petpoojaItemCount) || 0,
       Number(b?.petpoojaItemCountHighWater) || 0
     );
+    delistRefusalCountBefore = Number(b?.petpoojaDelistRefusalCount) || 0;
+    delistRefusalCount = delistRefusalCountBefore;
+    delistBaselineAckCount = Number(b?.petpoojaDelistBaselineAckCount) || 0;
+    delistBaselineAckAt = b?.petpoojaDelistBaselineAckAt ?? null;
   } catch (err: any) {
     if (err?.unlinkedOutlet === true) throw err;
     throw new Error(
@@ -702,6 +759,12 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
   // the sync needs the state already on this branch's product docs. Read once
   // per run (only when a flag actually asks for it) instead of one get per SKU.
   const currentStockByItemId: Map<string, unknown> = new Map();
+  /** Full availability triplet per snapshot item — keep-state and the flush
+   * fence must both see a staff 86 recorded only in a sibling flag. */
+  const currentStockTripletByItemId: Map<
+    string,
+    { inStock: unknown; isAvailable: unknown; available: unknown }
+  > = new Map();
   /** `stockVersion` per snapshot-known item — see the guarded write below. */
   const currentStockVersionByItemId: Map<string, number> = new Map();
   let currentStockReadFailed = false;
@@ -758,11 +821,18 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
           const pid = dd.petpoojaItemId ? String(dd.petpoojaItemId) : "";
           if (!pid) continue;
           currentStockByItemId.set(pid, dd.inStock);
+          currentStockTripletByItemId.set(pid, {
+            inStock: dd.inStock,
+            isAvailable: dd.isAvailable,
+            available: dd.available,
+          });
           currentStockVersionByItemId.set(pid, Number(dd.stockVersion || 0));
           catalogueRows.push({
             ref: d.ref,
             itemId: pid,
             inStock: dd.inStock,
+            isAvailable: dd.isAvailable,
+            available: dd.available,
             stockVersion: Number(dd.stockVersion || 0),
             delisted: dd.delistedFromPos === true || dd.ghostRetired === true,
             owned: isSyncOwnedProduct(dd),
@@ -840,6 +910,9 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
     snapshotVersion: number;
     /** Pre-run `inStock`, to detect an UNBUMPED (client) 86 landing mid-sync. */
     snapshotInStock?: unknown;
+    /** Pre-run sibling flags — the fence compares the whole triplet. */
+    snapshotIsAvailable?: unknown;
+    snapshotAvailable?: unknown;
     /** True only when this write was counted in `trustedInStockTrueCount`. */
     countedInStock: boolean;
     /** False for keep/unknown writes after a failed pre-run read: never counted. */
@@ -877,10 +950,14 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
         // A staff 86 is a plain client write and cannot bump `stockVersion`, so
         // a version-only fence loses a 86 that landed between the snapshot and
         // this transaction (the async version trigger commits later). Compare
-        // the AVAILABILITY field too: any change since the snapshot means
-        // somebody else owns the stock state now — preserve it.
+        // the AVAILABILITY TRIPLET too: a sibling-only 86 (`isAvailable:false`
+        // with `inStock` untouched) is still somebody else owning the stock
+        // state now — preserve the whole triplet, write every other field.
         const stockMovedWithoutVersion =
-          fresh && pending.snapshotInStock !== fresh.inStock;
+          fresh &&
+          (pending.snapshotInStock !== fresh.inStock ||
+            pending.snapshotIsAvailable !== fresh.isAvailable ||
+            pending.snapshotAvailable !== fresh.available);
         if (
           fresh &&
           (Number(fresh.stockVersion || 0) !== pending.snapshotVersion ||
@@ -891,7 +968,7 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
           delete payload.isAvailable;
           delete payload.available;
           tx.set(pending.ref, payload, { merge: true });
-          return { preserved: true, freshInStock: fresh.inStock };
+          return { preserved: true, freshInStock: effectiveStockValue(fresh) };
         }
         tx.set(pending.ref, pending.payload, { merge: true });
         return { preserved: false, freshInStock: undefined };
@@ -936,6 +1013,20 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
     if (!item || typeof item !== "object") {
       malformedItemCount++;
       anomalyCensus["empty_or_missing_id"] = (anomalyCensus["empty_or_missing_id"] || 0) + 1;
+      continue;
+    }
+
+    // An addon row (`type: "addon"`) is not a product: add-ons are carried
+    // inside a product's customizations. Writing one as `products/*` would
+    // mint a phantom sellable SKU under the addon id. Counted, never written,
+    // and excluded from the valid-feed ids the delist pass compares against.
+    const feedItemType = String(
+      (item as any).type ?? (item as any).item_type ?? "",
+    )
+      .trim()
+      .toLowerCase();
+    if (feedItemType === "addon") {
+      anomalyCensus["addon_skipped"] = (anomalyCensus["addon_skipped"] || 0) + 1;
       continue;
     }
 
@@ -1004,10 +1095,16 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       unknownInStockCount++;
       unknownInStockValues[rawInStockKey] = (unknownInStockValues[rawInStockKey] || 0) + 1;
     }
-    // §22 "Do Not Track" and unknown values need the doc's CURRENT state.
+    // §22 "Do Not Track" and unknown values need the doc's CURRENT state —
+    // the EFFECTIVE triplet state, so a staff 86 held only in a sibling flag
+    // (`inStock:true, isAvailable:false`) is kept dark instead of being
+    // re-listed by a keep verdict resolved from `inStock` alone.
     let currentInStock: unknown;
     if (pushStockFlag === "keep" || pushStockFlag === "unknown") {
-      currentInStock = currentStockByItemId.get(rawItemId);
+      const triplet = currentStockTripletByItemId.get(rawItemId);
+      currentInStock = triplet
+        ? effectiveStockValue(triplet)
+        : currentStockByItemId.get(rawItemId);
     }
     const scopedAddonContract = variationAddonContract(item);
     if (scopedAddonContract.unsupported) itemsWithUnsupportedVariationScopedAddons++;
@@ -1130,7 +1227,10 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       imageUrl:
         item.itemimageurl || item.item_image_url || item.image_url || item.image || null,
       // F4: no verdict when the previous state could not be read (see above).
-      ...(stockVerdictIsTrusted ? { inStock } : {}),
+      // Triplet together: Partner ANDs inStock/isAvailable/available, so a
+      // vendor re-list (`in_stock:1`) must clear a staff 86 in the siblings,
+      // and a vendor 86 must dark them all.
+      ...(stockVerdictIsTrusted ? stockTripletPatch(inStock) : {}),
       // Raw Push Menu value, kept for the operator's next census. The
       // authoritative stock webhook writes `rawInStock` separately.
       pushInStock: rawInStock === undefined ? null : rawInStock,
@@ -1162,6 +1262,8 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       hasSnapshot: currentStockVersionByItemId.has(rawItemId),
       snapshotVersion: currentStockVersionByItemId.get(rawItemId) ?? 0,
       snapshotInStock: currentStockByItemId.get(rawItemId),
+      snapshotIsAvailable: currentStockTripletByItemId.get(rawItemId)?.isAvailable,
+      snapshotAvailable: currentStockTripletByItemId.get(rawItemId)?.available,
       countedInStock: stockVerdictIsTrusted && inStock,
       stockVerdictTrusted: stockVerdictIsTrusted,
     });
@@ -1329,9 +1431,15 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
   // menu does not lose a fifth of its SKUs between two pushes; when it appears
   // to, the correct failure direction is that items stay ORDERABLE and a human
   // is told. A genuine large menu change therefore needs a person,
-  // deliberately — there is no override. A first-ever sync has no known
-  // catalogue (0), so the guard is inactive and there is nothing to prune
-  // anyway.
+  // deliberately — but the baseline is no longer a one-way trap: after
+  // DELIST_BASELINE_RESET_REFUSAL_THRESHOLD consecutive truncated-feed
+  // refusals, a stable-id HIGH snapshot asks an operator to confirm the
+  // shrink via branches/{id}.petpoojaDelistBaselineAckCount/At, and the next
+  // sync honours that ack for that run only (see isDelistBaselineAckHonoured).
+  // No single push can take the catalogue dark: the escape needs repeated
+  // refusals AND an explicit ack naming the count. A first-ever sync has no
+  // known catalogue (0), so the guard is inactive and there is nothing to
+  // prune anyway.
   //
   // ACTION: never DELETE a product — history, favourites and old orders refer to
   // it. Flip `inStock:false` + `delistedFromPos:true` + `delistedAt`, merging so
@@ -1348,6 +1456,11 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
   let restoredCount = 0;
   let skippedPruneReason: string | null = null;
   let pruneRefused = false;
+  /** Set only after a prune pass commits cleanly (or an acked reset lands). */
+  let delistPassSucceeded = false;
+  /** Non-null only when an operator ack resets the baseline this run. */
+  let delistBaselineResetValue: number | null = null;
+  let honouredDelistBaselineAckCount = 0;
 
   /** Merge-write a set of delist/restore patches in ≤500-write batches. */
   const commitPatches = async (
@@ -1420,10 +1533,11 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
 
         // Already delisted, still absent, AND still out of stock: nothing to
         // write, and counting it would inflate the denominator until the guard
-        // refused every pass. The `inStock === false` half matters: if staff
+        // refused every pass. EFFECTIVE stock decides (the AND of the
+        // triplet, tolerating legacy docs missing sibling flags): if staff
         // re-listed this SKU while the POS still omits it, skipping
         // unconditionally would leave it orderable forever.
-        if (row.delisted && row.inStock === false) continue;
+        if (row.delisted && effectiveStockValue(row) === false) continue;
 
         delistCandidates.push(row.ref);
       }
@@ -1450,9 +1564,19 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
         knownItems > 0 &&
         delistCandidates.length > knownItems * DELIST_MAX_PRUNE_SHARE;
 
-      if (truncatedFeed || massDelisting) {
+      const feedPresentCount = ownedFeedIds.size + newFeedSkus;
+      const ackHonoured =
+        (truncatedFeed || massDelisting) &&
+        isDelistBaselineAckHonoured(
+          delistRefusalCountBefore,
+          delistBaselineAckCount,
+          delistBaselineAckAt
+        );
+
+      if ((truncatedFeed || massDelisting) && !ackHonoured) {
         pruneRefused = true;
         skippedPruneReason = "feed_below_threshold";
+        delistRefusalCount = delistRefusalCountBefore + 1;
         console.warn(
           `[Petpooja Menu Sync] REFUSING the POS delisting pass for branch ${branchId}: ${
             truncatedFeed
@@ -1470,7 +1594,39 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
           }. No product was delisted; re-run once the feed is complete.`,
           branchId,
         });
+        // Bounded escape escalation: after enough CONSECUTIVE refusals the
+        // shrink is either a persistent vendor truncation or a legitimate
+        // menu cut the monotonic baseline can never accept. Ask an operator
+        // to confirm — once, with a stable snapshot id so repeated ticks
+        // update one auditable alert instead of paging anew each hour.
+        if (delistRefusalCount >= DELIST_BASELINE_RESET_REFUSAL_THRESHOLD) {
+          await captureErrorSnapshot(
+            {
+              source: "petpooja",
+              severity: "high",
+              message: `Menu sync for branch ${branchId} has refused the POS delisting pass ${delistRefusalCount} time(s) in a row (feed ${feedIds.size} SKU(s) vs baseline ${knownItems}, ${delistCandidates.length} candidate(s) would be delisted). If this shrink is legitimate, confirm it by setting branches/${branchId}.petpoojaDelistBaselineAckCount=${delistRefusalCount} and petpoojaDelistBaselineAckAt=<now>; the next sync will honour that ack, reset the delist baseline to the feed size, and delist the absent SKUs. No SKU was delisted by this push.`,
+              branchId,
+              context: {
+                delistRefusalCount,
+                knownItems,
+                feedItemCount: feedIds.size,
+                delistCandidateCount: delistCandidates.length,
+              },
+            },
+            { snapshotId: delistBaselineResetSnapshotId(branchId) }
+          );
+        }
       } else {
+        if (ackHonoured) {
+          // Operator-confirmed legitimate shrink: reset the baseline to the
+          // feed-present catalogue for THIS run and let the pass below delist
+          // the absent SKUs. Consumed on success (see the branch stamp), so
+          // the same ack can never be replayed for a second shrink.
+          delistBaselineResetValue = feedPresentCount;
+          honouredDelistBaselineAckCount = delistBaselineAckCount;
+          observedItemCount = feedPresentCount;
+        }
+        delistRefusalCount = 0;
         // Restores are never dangerous (they only clear a marker), so they run
         // even when nothing is being delisted.
         if (restoreCandidates.length > 0) {
@@ -1496,7 +1652,9 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
             delistCandidates.map((ref) => ({
               ref,
               data: {
-                inStock: false,
+                // Triplet together — a delisted SKU must be dark in every
+                // flag Partner ANDs, not only in `inStock`.
+                ...stockTripletPatch(false),
                 // The POS no longer lists this SKU: it is not merely "out of
                 // stock today", it is gone from the source of truth. The marker
                 // says so, and is cleared if it ever comes back.
@@ -1520,6 +1678,7 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
             branchId,
           });
         }
+        delistPassSucceeded = true;
       }
     } catch (err: any) {
       // A prune failure must NEVER lose the sync result: the merge already
@@ -1527,6 +1686,12 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       // honestly in the sync log and to the operator instead of looking clean.
       prunedCount = 0;
       restoredCount = 0;
+      // No reset, refusal-count advance, or ack consumption on a failed pass:
+      // the ack (if any) stays pending so the next healthy sync can honour it.
+      delistBaselineResetValue = null;
+      honouredDelistBaselineAckCount = 0;
+      delistRefusalCount = delistRefusalCountBefore;
+      delistPassSucceeded = false;
       // The pass did not complete, so the catalogue memory must be preserved too.
       pruneRefused = true;
       skippedPruneReason = "prune_failed";
@@ -1563,6 +1728,11 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
     });
   }
 
+  const stampedBaseline =
+    delistBaselineResetValue !== null
+      ? delistBaselineResetValue
+      : Math.max(previousItemCount, observedItemCount, validItemsCount);
+
   await db.collection("branches").doc(branchId).set(
     {
       lastPetpoojaSync: FieldValue.serverTimestamp(),
@@ -1574,8 +1744,34 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       // skipped (mock) and failed prunes, which likewise keep the prior size.
       // The only callers that could legitimately shrink the catalogue below
       // 80% of this mark are refused above and escalated to a human.
-      petpoojaItemCount: Math.max(previousItemCount, observedItemCount, validItemsCount),
-      petpoojaItemCountHighWater: Math.max(previousItemCount, observedItemCount, validItemsCount),
+      petpoojaItemCount: stampedBaseline,
+      petpoojaItemCountHighWater: stampedBaseline,
+      // Consecutive truncated-feed refusals, so the escalation (and the
+      // operator ack that answers it) survives across ticks. Reset by any
+      // successful prune pass; preserved by refusals, empty feeds and
+      // prune failures.
+      petpoojaDelistRefusalCount: delistRefusalCount,
+      // A successful pass consumes any pending ack: an acked reset is spent
+      // (and a stale ack on a now-healthy feed can never be replayed later).
+      // The consumed values are kept as LastAck* for audit.
+      ...(delistPassSucceeded
+        ? {
+            petpoojaDelistBaselineAckCount: 0,
+            petpoojaDelistBaselineAckAt: null,
+            ...(delistBaselineAckCount > 0
+              ? {
+                  petpoojaDelistBaselineLastAckCount: delistBaselineAckCount,
+                  petpoojaDelistBaselineLastAckAt: delistBaselineAckAt ?? null,
+                }
+              : {}),
+            ...(delistBaselineResetValue !== null
+              ? {
+                  petpoojaDelistBaselineResetAt: FieldValue.serverTimestamp(),
+                  petpoojaDelistBaselineResetFeedSize: delistBaselineResetValue,
+                }
+              : {}),
+          }
+        : {}),
       // P1: only ever written when the push actually carried packaging keys, so
       // a keyless push (or a failed one) cannot clear a stored contract.
       ...(packagingInfo.packaging
@@ -1692,6 +1888,10 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       prunedCount,
       restoredCount,
       skippedPruneReason,
+      // Delist-baseline escape audit trail (record-only).
+      delistRefusalCount,
+      delistBaselineReset: delistPassSucceeded && delistBaselineResetValue !== null,
+      delistBaselineAckCount: honouredDelistBaselineAckCount,
       // ADDITIVE tax-metadata census (2026-10-26): the captured rows + every
       // straight count the branch decision depends on. Record-only.
       taxCatalogCaptured: taxCatalogue.rows.length,
@@ -1731,8 +1931,13 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
  */
 export function extractMenuRestId(payload: any): string | null {
   const p = payload || {};
-  const explicit = p.rest_id || p.res_id || p.restID || p.restId;
-  if (explicit) return String(explicit);
+  // ONE canonical precedence shared with the auth gate. If a payload carries
+  // two DIFFERENT top-level outlet ids, trust neither: the auth gate refuses
+  // the request, and returning null here keeps a direct handler call from
+  // resolving a different outlet than the one that was authorised.
+  const topLevel = extractPetpoojaRestIdDetailed(p);
+  if (topLevel.conflict) return null;
+  if (topLevel.restId) return topLevel.restId;
 
   // SECURITY: the auth gate (`extractPetpoojaWebhookRestId`) validates the
   // per-outlet bearer token against the TOP-LEVEL restaurant id. Reading the

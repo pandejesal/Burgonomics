@@ -166,6 +166,7 @@ vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appChec
 import {
   SETTLEMENT_STATEMENTS,
   SETTLEMENT_VERSIONS,
+  classifySettlementPendingCorrections,
   generateSettlementStatement,
   listSettlements,
   markSettlementPaid,
@@ -717,5 +718,96 @@ describe("cycle 9c cash in statements", () => {
     expect(statement!.cashCommissionTotalPaise).toBe(6743);
     expect(statement!.netPayablePaise).toBe(-6743);
     expect(statement!.branchOwes).toBe(true);
+  });
+});
+
+describe("mid-flight counter hand-over (pending corrections)", () => {
+  const HANDOVER_AT = NOV.startMs + 60_000;
+
+  function seedPending(orderId: string, tender: string, completedAtMs: number) {
+    savedDocs[`settlement_versions/${BRANCH}_2026-11`] = {
+      branchId: BRANCH,
+      monthKey: "2026-11",
+      latestVersion: 0,
+      pendingCorrections: {
+        [orderId]: { orderId, tender, completedAtMs, monthKey: "2026-11" },
+      },
+    };
+  }
+
+  it("classifies pending entries by the exact completion stamp in the scan", () => {
+    const pending = {
+      a: { orderId: "a", tender: "cash", completedAtMs: 111 },
+      b: { orderId: "b", tender: "counter_upi", completedAtMs: 222 },
+      c: { orderId: "c", tender: "cash", completedAtMs: 333 },
+    };
+    const scanned = [
+      { id: "a", cashCompletedAtMs: 111 },
+      { id: "b", counterUpiCompletedAtMs: 999 },
+    ];
+    expect(classifySettlementPendingCorrections(pending, scanned)).toEqual({
+      includedOrderIds: ["a"],
+      blockingOrderIds: ["b", "c"],
+    });
+    expect(classifySettlementPendingCorrections(null, scanned)).toEqual({
+      includedOrderIds: [],
+      blockingOrderIds: [],
+    });
+  });
+
+  it("clears a pending correction the scan already counted and publishes it", async () => {
+    seedCash("mid_cash", BRANCH, NOV.startMs + 2000, 1200);
+    savedDocs[`orders/mid_cash`].cashCompletedAtMs = HANDOVER_AT;
+    seedPending("mid_cash", "cash", HANDOVER_AT);
+    const statement = await generateSettlementStatement({
+      branchId: BRANCH, monthKey: "2026-11", caller: OWNER, source: "on_demand", now: DEC_1ST,
+    });
+    expect(statement!.cashOrders).toBe(1);
+    expect(savedDocs[`settlement_versions/${BRANCH}_2026-11`].pendingCorrections).toEqual({});
+    expect(savedDocs[`settlement_versions/${BRANCH}_2026-11`].latestVersion).toBe(1);
+  });
+
+  it("refuses to publish (no statement) while a pending hand-over is missing from the scan", async () => {
+    seedCash("mid_missing", BRANCH, NOV.startMs + 2000, 1200);
+    seedPending("mid_missing", "cash", HANDOVER_AT);
+    await expect(
+      generateSettlementStatement({
+        branchId: BRANCH, monthKey: "2026-11", caller: OWNER, source: "on_demand", now: DEC_1ST,
+      })
+    ).rejects.toMatchObject({ code: "SETTLEMENT_SCAN_CHANGED", statusCode: 409 });
+    expect(Object.keys(savedDocs).filter((p) => p.startsWith("branch_settlements/"))).toEqual([]);
+  });
+
+  it("aborts the pre-hand-over scan, rescans, and publishes WITH the mid-flight hand-over", async () => {
+    seedCash("mid_race", BRANCH, NOV.startMs + 2000, 1200, "READY_FOR_PICKUP");
+    const originalCollection = mockDb.collection;
+    let landed = false;
+    mockDb.collection = (col: string) => {
+      if (col !== "branch_secrets") return originalCollection(col);
+      // Fee resolution runs after the order scan, before the pending peek:
+      // landing the hand-over here reproduces scan-before / publish-after.
+      if (!landed) {
+        landed = true;
+        savedDocs[`orders/mid_race`] = {
+          ...savedDocs[`orders/mid_race`],
+          status: { code: "COMPLETED" },
+          cashCompletedAtMs: HANDOVER_AT,
+          cashCollectedPaise: 120000,
+        };
+        seedPending("mid_race", "cash", HANDOVER_AT);
+      }
+      return { doc: () => ({ get: async () => ({ exists: false, data: () => undefined }) }) };
+    };
+    try {
+      const statement = await generateSettlementStatement({
+        branchId: BRANCH, monthKey: "2026-11", caller: OWNER, source: "on_demand", now: DEC_1ST,
+      });
+      expect(landed).toBe(true);
+      expect(statement!.cashOrders).toBe(1);
+      expect(statement!.cashCollectedPaise).toBe(120000);
+      expect(savedDocs[`settlement_versions/${BRANCH}_2026-11`].pendingCorrections).toEqual({});
+    } finally {
+      mockDb.collection = originalCollection;
+    }
   });
 });

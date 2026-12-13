@@ -28,7 +28,7 @@ const { mockDb, docs, control } = vi.hoisted(() => {
     const attempt = async (): Promise<any> => {
       for (let tries = 0; tries <= 8; tries++) {
         const readVersions = new Map<string, number>();
-        const writes: Array<{ path: string; data: any; merge?: boolean }> = [];
+        const writes: Array<{ path: string; data?: any; merge?: boolean; deleted?: boolean }> = [];
         const tx = {
           get: async (ref: any) => {
             readVersions.set(ref.path, versionOf(ref.path));
@@ -37,6 +37,7 @@ const { mockDb, docs, control } = vi.hoisted(() => {
           },
           set: (ref: any, data: any, opts?: any) => void writes.push({ path: ref.path, data, merge: !!opts?.merge }),
           update: (ref: any, data: any) => void writes.push({ path: ref.path, data, merge: true }),
+          delete: (ref: any) => void writes.push({ path: ref.path, deleted: true }),
         };
         const result = await fn(tx);
         const conflicted = () => [...readVersions.entries()].some(([path, v]) => versionOf(path) !== v);
@@ -45,7 +46,10 @@ const { mockDb, docs, control } = vi.hoisted(() => {
           return result;
         }
         if (conflicted()) continue;
-        for (const w of writes) applyWrite(w.path, w.data, w.merge);
+        for (const w of writes) {
+          if (w.deleted) docs.delete(w.path);
+          else applyWrite(w.path, w.data, w.merge);
+        }
         return result;
       }
       const err: any = new Error("SIMULATED_TRANSACTION_CONTENTION: retries exhausted");
@@ -65,6 +69,7 @@ const { mockDb, docs, control } = vi.hoisted(() => {
         return { exists: data !== undefined, data: () => data, ref };
       },
       set: async (data: any, opts?: any) => applyWrite(path, data, !!opts?.merge),
+      delete: async () => { docs.delete(path); },
     };
     return ref;
   };
@@ -123,29 +128,35 @@ describe("withSchedulerLock transactional acquire (stress sweep)", () => {
 
   it("M1 RED: two simultaneous callers — exactly ONE runs the guarded function", async () => {
     const runs: string[] = [];
-    const [a, b] = await Promise.all([
-      withSchedulerLock("lock_m1", 60_000, async () => {
-        runs.push("a");
-        return "A";
-      }),
-      withSchedulerLock("lock_m1", 60_000, async () => {
-        runs.push("b");
-        return "B";
-      }),
-    ]);
-
+    let releaseWork!: () => void;
+    let enteredWork!: () => void;
+    const workEntered = new Promise<void>(resolve => { enteredWork = resolve; });
+    const workGate = new Promise<void>(resolve => { releaseWork = resolve; });
+    const first = withSchedulerLock("lock_m1", 60_000, async () => {
+      runs.push("a");
+      enteredWork();
+      await workGate;
+      return "A";
+    });
+    await workEntered;
+    // Second caller while the first run is still in progress must skip.
+    const second = await withSchedulerLock("lock_m1", 60_000, async () => {
+      runs.push("b");
+      return "B";
+    });
+    expect(second).toEqual({ ran: false });
+    releaseWork();
+    await expect(first).resolves.toEqual({ ran: true, result: "A" });
     expect(runs).toHaveLength(1);
-    const ranStates = [a.ran, b.ran].filter(Boolean);
-    expect(ranStates).toHaveLength(1);
+    // Lease released owner-fenced in finally (previously pinned as held).
+    expect(docs.has("scheduler_locks/lock_m1")).toBe(false);
   });
 
-  it("M1 side A: a fresh lock written by a previous tick still skips the next one", async () => {
-    const [first, second] = await Promise.allSettled([
-      withSchedulerLock("lock_m2", 60_000, async () => "once"),
-      withSchedulerLock("lock_m2", 60_000, async () => "twice"),
-    ]);
-    // After the race the lock exists and is live: any further caller skips.
-    const third = await withSchedulerLock("lock_m2", 60_000, async () => "third");
-    expect(third.ran).toBe(false);
+  it("M1 side A: lease released after a successful run, so the next tick runs within the TTL", async () => {
+    const first = await withSchedulerLock("lock_m2", 60_000, async () => "once");
+    expect(first).toEqual({ ran: true, result: "once" });
+    // Previously this skipped until TTL expiry; release now admits the next tick.
+    const second = await withSchedulerLock("lock_m2", 60_000, async () => "twice");
+    expect(second).toEqual({ ran: true, result: "twice" });
   });
 });

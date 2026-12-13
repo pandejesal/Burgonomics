@@ -1,6 +1,6 @@
 import { db } from "../../core/firebase";
 import { captureErrorSnapshot } from "../../core/errors";
-import { FieldValue, Timestamp } from "firebase-admin/firestore";
+import { FieldPath, FieldValue } from "firebase-admin/firestore";
 import {
   ANONYMISATION_LEDGER,
   anonymiseAndAuditDeletedUser,
@@ -9,45 +9,90 @@ import {
 } from "./accountAnonymisation";
 import { deleteEvidenceForUser, type EvidenceErasureResult } from "./evidenceStorage";
 
+const GUEST_CART_ID_PREFIXES = ["anon_", "guest_"] as const;
+const GUEST_CART_BATCH_LIMIT = 500;
+const GUEST_CART_PAGE_SIZE = 500;
+const GUEST_CART_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
+function guestCartDocumentIdField(): any {
+  return typeof (FieldPath as any)?.documentId === "function"
+    ? (FieldPath as any).documentId()
+    : "__name__";
+}
+
+function isStaleCart(data: any, cutoffMs: number): boolean {
+  const updatedAt = data?.updatedAt;
+  if (!updatedAt) return false;
+  if (typeof updatedAt.toMillis === "function") return updatedAt.toMillis() < cutoffMs;
+  if (updatedAt instanceof Date) return updatedAt.getTime() < cutoffMs;
+  if (typeof updatedAt === "number") return updatedAt < cutoffMs;
+  if (typeof updatedAt.seconds === "number") return updatedAt.seconds * 1000 < cutoffMs;
+  return false;
+}
+
 /**
  * Cleanup worker that purges stale guest carts older than 7 days.
+ *
+ * Queries each guest/anon document-id range directly and pages through it
+ * (keyset on document id), so long-lived non-guest carts can no longer fill
+ * the read window and starve guest cleanup forever. `updatedAt` is checked
+ * client-side: a `__name__` range plus an `updatedAt` range/orderBy in one
+ * query would need a composite index Firestore cannot serve from the
+ * automatic single-field indexes. Failures (query or batch commit) propagate
+ * to the caller instead of being swallowed into a success-shaped count, and
+ * the count is only produced after the batch actually commits.
  */
 export async function cleanupExpiredGuestSessionsWorker(): Promise<{
   cleanedCartsCount: number;
 }> {
-  const sevenDaysAgo = Timestamp.fromMillis(
-    Date.now() - 7 * 24 * 60 * 60 * 1000
-  );
+  const cutoffMs = Date.now() - GUEST_CART_MAX_AGE_MS;
+  const documentId = guestCartDocumentIdField();
+  const staleRefs: any[] = [];
 
-  let cleanedCartsCount = 0;
+  for (const prefix of GUEST_CART_ID_PREFIXES) {
+    if (staleRefs.length >= GUEST_CART_BATCH_LIMIT) break;
 
-  try {
-    // Oldest-stale-first (single-field range + same-field orderBy needs no
-    // composite). Window raised to the 500-write batch ceiling so a large
-    // backlog drains instead of re-cleaning the same head each tick.
-    const staleCartsSnap = await db
-      .collection("carts")
-      .where("updatedAt", "<", sevenDaysAgo)
-      .orderBy("updatedAt", "asc")
-      .limit(500)
-      .get();
+    let cursorDoc: any = undefined;
+    let cursorId: string | undefined = undefined;
+    for (;;) {
+      if (staleRefs.length >= GUEST_CART_BATCH_LIMIT) break;
 
-    if (!staleCartsSnap.empty) {
-      const batch = db.batch();
-      staleCartsSnap.docs.forEach((doc: any) => {
-        // Only purge guest / anonymous cart records
-        if (doc.id.startsWith("guest_") || doc.id.startsWith("anon_")) {
-          batch.delete(doc.ref);
-          cleanedCartsCount++;
-        }
-      });
-      await batch.commit();
+      let query: any = db
+        .collection("carts")
+        .where(documentId, ">=", prefix)
+        .where(documentId, "<", `${prefix}\uf8ff`);
+      if (typeof query?.orderBy === "function") query = query.orderBy(documentId);
+      if (cursorDoc !== undefined && typeof query?.startAfter === "function") {
+        query = query.startAfter(cursorDoc);
+      }
+      if (typeof query?.limit === "function") query = query.limit(GUEST_CART_PAGE_SIZE);
+
+      const snap = await query.get();
+      const docs: any[] = Array.isArray(snap?.docs) ? snap.docs : [];
+      if (docs.length === 0) break;
+
+      for (const doc of docs) {
+        if (staleRefs.length >= GUEST_CART_BATCH_LIMIT) break;
+        if (typeof doc?.id !== "string" || !doc.id.startsWith(prefix)) continue;
+        const data = typeof doc.data === "function" ? doc.data() : undefined;
+        if (isStaleCart(data, cutoffMs)) staleRefs.push(doc.ref);
+      }
+
+      const lastId = docs[docs.length - 1]?.id;
+      if (docs.length < GUEST_CART_PAGE_SIZE) break;
+      if (typeof lastId !== "string" || lastId === cursorId) break;
+      if (typeof query?.startAfter !== "function") break;
+      cursorId = lastId;
+      cursorDoc = docs[docs.length - 1];
     }
-  } catch (err) {
-    console.warn("[Auth Cleanup Worker] Error cleaning expired guest sessions:", (err as any)?.message || err);
   }
 
-  return { cleanedCartsCount };
+  if (staleRefs.length === 0) return { cleanedCartsCount: 0 };
+
+  const batch = db.batch();
+  for (const ref of staleRefs) batch.delete(ref);
+  await batch.commit();
+  return { cleanedCartsCount: staleRefs.length };
 }
 
 /**

@@ -116,8 +116,17 @@ vi.mock("firebase-admin/messaging", async () => (await __adminModules()).messagi
 vi.mock("firebase-admin/storage", async () => (await __adminModules()).storage);
 vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appCheck);
 
+vi.mock("../src/core/errors", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/core/errors")>();
+  return { ...actual, captureErrorSnapshot: vi.fn(async () => "snap") };
+});
+vi.mock("../src/modules/notifications/fcm.service", () => ({
+  dispatchFCM: vi.fn(async () => ({ successCount: 1 })),
+}));
+
 import { pollActivePorterOrdersWorker } from "../src/modules/porter/porter.service";
 import { config } from "../src/config/env";
+import { dispatchFCM } from "../src/modules/notifications/fcm.service";
 
 const okJson = (data: any, status = 200) =>
   new Response(JSON.stringify(data), {
@@ -148,6 +157,7 @@ beforeEach(() => {
   state.writes.length = 0;
   fetchCalls = [];
   fetchHandler = null;
+  vi.mocked(dispatchFCM).mockClear();
   savedCfg = { porter: { ...config.porter }, mock: { ...config.mock } };
   config.porter.enabled = true;
   config.porter.apiKey = "test_porter_key";
@@ -271,5 +281,160 @@ describe("A8-4 Porter poller fences a stale GET", () => {
     const doc = savedDocs["orders/ord_porter_plain_delivered"];
     expect(doc.deliveryStatus).toBe("delivered");
     expect(doc.status).toMatchObject({ code: "DELIVERED", terminal: true });
+  });
+});
+
+describe("P1 Porter poll-observed cancellation + transactional poll failure", () => {
+  it("polled CANCELLED with no reason parks needs_review (cancellation_unverified), no auto-rebook", async () => {
+    seedOrder("ord_porter_poll_cancel_unverified");
+    fetchHandler = () => okJson({ status: "CANCELLED" });
+
+    const res = await pollActivePorterOrdersWorker();
+
+    const doc = savedDocs["orders/ord_porter_poll_cancel_unverified"];
+    expect(doc.deliveryStatus).toBe("needs_review");
+    expect(doc.needsRebook).toBe(false);
+    expect(doc.rebookTrigger).toBe("cancellation_unverified");
+    expect(doc.riderCancellationReason).toMatch(/manual review required/);
+    expect(doc.delivery?.status).toBe("needs_review");
+    expect(res.updatedCount).toBe(1);
+    const alert = vi.mocked(dispatchFCM).mock.calls[0]?.[0] as any;
+    expect(alert?.data).toMatchObject({ type: "dispatch_manual_review", needsRebook: "false" });
+  });
+
+  it("polled NO_RIDERS_FOUND is a carrier fault: rider_cancelled + auto-rebook armed", async () => {
+    seedOrder("ord_porter_poll_no_riders");
+    fetchHandler = () => okJson({ status: "NO_RIDERS_FOUND" });
+
+    const res = await pollActivePorterOrdersWorker();
+
+    const doc = savedDocs["orders/ord_porter_poll_no_riders"];
+    expect(doc.deliveryStatus).toBe("rider_cancelled");
+    expect(doc.needsRebook).toBe(true);
+    expect(doc.rebookTrigger).toBe("carrier_cancelled");
+    expect(doc.status).toMatchObject({ code: "RIDER_CANCELLED", terminal: false });
+    expect(res.updatedCount).toBe(1);
+    const alert = vi.mocked(dispatchFCM).mock.calls[0]?.[0] as any;
+    expect(alert?.data).toMatchObject({ type: "rider_cancelled", needsRebook: "true" });
+  });
+
+  it("polled RIDER_CANCELLED with a carrier reason auto-rebooks; customer cancel parks for review", async () => {
+    seedOrder("ord_porter_poll_rider_cancelled");
+    fetchHandler = () => okJson({ status: "RIDER_CANCELLED", reason: "Rider unavailable for pickup" });
+    await pollActivePorterOrdersWorker();
+    expect(savedDocs["orders/ord_porter_poll_rider_cancelled"].deliveryStatus).toBe("rider_cancelled");
+    expect(savedDocs["orders/ord_porter_poll_rider_cancelled"].rebookTrigger).toBe("carrier_cancelled");
+
+    seedOrder("ord_porter_poll_customer_cancelled", { customerCancelled: true });
+    fetchHandler = () => okJson({ status: "CANCELLED", reason: "Cancelled by customer" });
+    await pollActivePorterOrdersWorker();
+    const doc = savedDocs["orders/ord_porter_poll_customer_cancelled"];
+    expect(doc.deliveryStatus).toBe("needs_review");
+    expect(doc.needsRebook).toBe(false);
+    expect(doc.rebookTrigger).toBe("customer_cancelled");
+  });
+
+  it("a polled carrier cancel does not clobber an order rebooked during the GET", async () => {
+    seedOrder("ord_porter_poll_cancel_rebooked");
+    state.onFreshRead = () => {
+      savedDocs["orders/ord_porter_poll_cancel_rebooked"] = {
+        ...savedDocs["orders/ord_porter_poll_cancel_rebooked"],
+        deliveryStatus: "dispatched",
+        dispatchProvider: "shadowfax",
+        dispatchOrderId: "21030620",
+        shadowfaxOrderId: "21030620",
+        porterOrderId: null,
+      };
+    };
+    fetchHandler = () => okJson({ status: "NO_RIDERS_FOUND" });
+
+    const res = await pollActivePorterOrdersWorker();
+
+    const doc = savedDocs["orders/ord_porter_poll_cancel_rebooked"];
+    expect(doc.dispatchProvider).toBe("shadowfax");
+    expect(doc.deliveryStatus).toBe("dispatched");
+    expect(state.writes.filter((w) => w.path === "orders/ord_porter_poll_cancel_rebooked")).toHaveLength(0);
+    expect(res.updatedCount).toBe(0);
+    expect(vi.mocked(dispatchFCM)).not.toHaveBeenCalled();
+  });
+
+  it("a polled cancel does not clobber a DELIVERED order closed during the GET", async () => {
+    seedOrder("ord_porter_poll_cancel_delivered");
+    state.onFreshRead = () => {
+      savedDocs["orders/ord_porter_poll_cancel_delivered"] = {
+        ...savedDocs["orders/ord_porter_poll_cancel_delivered"],
+        deliveryStatus: "delivered",
+        status: { code: "DELIVERED", label: "Delivered", kind: "completed", terminal: true },
+      };
+    };
+    fetchHandler = () => okJson({ status: "CANCELLED", reason: "Driver cancelled the delivery" });
+
+    await pollActivePorterOrdersWorker();
+
+    const doc = savedDocs["orders/ord_porter_poll_cancel_delivered"];
+    expect(doc.deliveryStatus).toBe("delivered");
+    expect(doc.status).toMatchObject({ code: "DELIVERED", terminal: true });
+    expect(doc.needsRebook).toBeUndefined();
+  });
+
+  it("recordPollFailure does not clobber a delivered order at the escalation threshold", async () => {
+    seedOrder("ord_porter_fail_delivered", { porterPollCount: 11 });
+    state.onFreshRead = () => {
+      savedDocs["orders/ord_porter_fail_delivered"] = {
+        ...savedDocs["orders/ord_porter_fail_delivered"],
+        deliveryStatus: "delivered",
+        status: { code: "DELIVERED", label: "Delivered", kind: "completed", terminal: true },
+      };
+    };
+    fetchHandler = () => okJson({ message: "boom" }, 500);
+
+    await pollActivePorterOrdersWorker();
+
+    const doc = savedDocs["orders/ord_porter_fail_delivered"];
+    expect(doc.deliveryStatus).toBe("delivered");
+    expect(doc.porterPollCount).toBe(11);
+    expect(state.writes.filter((w) => w.path === "orders/ord_porter_fail_delivered")).toHaveLength(0);
+    expect(vi.mocked(dispatchFCM)).not.toHaveBeenCalled();
+  });
+
+  it("recordPollFailure does not clobber an order rebooked to another provider during the GET", async () => {
+    seedOrder("ord_porter_fail_rebooked", { porterPollCount: 11 });
+    state.onFreshRead = () => {
+      savedDocs["orders/ord_porter_fail_rebooked"] = {
+        ...savedDocs["orders/ord_porter_fail_rebooked"],
+        deliveryStatus: "dispatched",
+        dispatchProvider: "shadowfax",
+        dispatchOrderId: "21030620",
+        porterOrderId: null,
+      };
+    };
+    fetchHandler = () => okJson({ message: "boom" }, 503);
+
+    await pollActivePorterOrdersWorker();
+
+    const doc = savedDocs["orders/ord_porter_fail_rebooked"];
+    expect(doc.dispatchProvider).toBe("shadowfax");
+    expect(doc.deliveryStatus).toBe("dispatched");
+    expect(state.writes.filter((w) => w.path === "orders/ord_porter_fail_rebooked")).toHaveLength(0);
+  });
+
+  it("recordPollFailure still increments, then escalates a genuinely owned unhealthy order", async () => {
+    seedOrder("ord_porter_fail_increment", { porterPollCount: 3 });
+    fetchHandler = () => okJson({ message: "boom" }, 500);
+    await pollActivePorterOrdersWorker();
+    let doc = savedDocs["orders/ord_porter_fail_increment"];
+    expect(doc.porterPollCount).toBe(4);
+    expect(doc.porterLastPollError).toMatch(/500/);
+    expect(doc.deliveryStatus).toBe("dispatched");
+
+    seedOrder("ord_porter_fail_escalate", { porterPollCount: 11 });
+    fetchHandler = () => okJson({ message: "boom" }, 503);
+    await pollActivePorterOrdersWorker();
+    doc = savedDocs["orders/ord_porter_fail_escalate"];
+    expect(doc.deliveryStatus).toBe("needs_review");
+    expect(doc.needsRebook).toBe(true);
+    expect(doc.porterPollCount).toBe(12);
+    const alertTypes = vi.mocked(dispatchFCM).mock.calls.map((c: any[]) => c[0]?.data?.type);
+    expect(alertTypes).toContain("porter_tracking_lost");
   });
 });

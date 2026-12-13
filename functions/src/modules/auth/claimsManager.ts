@@ -119,34 +119,72 @@ export interface SetClaimsResult {
  * not trusted for that role, because the rules gate regional reads on the
  * `admins/{uid}` mirror of this list.
  */
+export const EXISTING_SCOPE_UNAVAILABLE = "EXISTING_SCOPE_UNAVAILABLE";
+
+export interface ExistingScopeError extends Error {
+  statusCode: number;
+  code: string;
+  cause?: unknown;
+}
+
+/**
+ * A scope-preservation read failed. This is NOT "the user has no scope":
+ * the edit must abort (503) rather than mint claims with an invented [] that
+ * silently wipes the operator's branch/city grants.
+ */
+function existingScopeUnavailableError(uid: string, cause: unknown): ExistingScopeError {
+  const error = new Error(
+    "We couldn't verify this user's existing branch/city scope just now — no role changes were made. Please retry."
+  ) as ExistingScopeError;
+  error.code = EXISTING_SCOPE_UNAVAILABLE;
+  error.statusCode = 503;
+  error.cause = cause;
+  console.warn(
+    `[Auth] existing scope read failed for ${uid}:`,
+    (cause as { message?: string } | null)?.message || cause
+  );
+  return error;
+}
+
 /**
  * Existing branch/city scope for a user, used when a role edit OMITS the
  * field. Reads the current Auth claims first (authoritative), then the
- * `users/{uid}` mirror written by this module. Never throws: an unreadable
- * source falls through to the next, then to [].
+ * `users/{uid}` mirror written by this module (only when Auth has no claims
+ * object, e.g. a legacy profile never minted through here).
+ *
+ * Unreadable is distinguished from genuinely empty: a successful read that
+ * yields [] (no stored scope / first provision) is returned as [], but any
+ * attempted source that THROWS aborts the edit with a 503 — it must never
+ * collapse to [] and report success while wiping scope. (An auth double
+ * without `getUser` at all is a test shim, not a failed read; production
+ * Admin Auth always exposes it, so only the Firestore read is attempted.)
+ * Callers that pass both fields explicitly never reach this loader, so an
+ * explicit [] clears scope without needing a preservation read.
  */
 async function loadExistingScope(uid: string): Promise<{ branchIds: string[]; cityIds: string[] }> {
   const strings = (v: unknown): string[] =>
     Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
 
-  try {
-    if (typeof (auth as any).getUser === "function") {
-      const user = await (auth as any).getUser(uid);
-      const claims = user?.customClaims;
-      if (claims && typeof claims === "object") {
-        return { branchIds: strings(claims.branchIds), cityIds: strings(claims.cityIds) };
-      }
+  if (typeof (auth as any).getUser === "function") {
+    let user: any;
+    try {
+      user = await (auth as any).getUser(uid);
+    } catch (err) {
+      throw existingScopeUnavailableError(uid, err);
     }
-  } catch {
-    // Fall through to the Firestore mirror.
+    const claims = user?.customClaims;
+    if (claims && typeof claims === "object") {
+      return { branchIds: strings(claims.branchIds), cityIds: strings(claims.cityIds) };
+    }
+    // Readable Auth user with no claims object: fall through to the mirror.
   }
 
   try {
     const snap = await db.collection("users").doc(uid).get();
     const data = (snap.exists ? snap.data() : undefined) as any;
     return { branchIds: strings(data?.branchIds), cityIds: strings(data?.cityIds) };
-  } catch {
-    return { branchIds: [], cityIds: [] };
+  } catch (err) {
+    throw existingScopeUnavailableError(uid, err);
   }
 }
 
@@ -169,7 +207,18 @@ function isAlreadyExistsError(err: any): boolean {
  * `participantIds`, and neither demotion nor suspension used to touch it.
  * Idempotent (arrayRemove is a no-op when absent), so a retried revocation
  * converges.
+ *
+ * Writes are chunked at <=400 per batch (Firestore caps a batch at 500):
+ * a single unbounded batch deterministically failed for operators in
+ * >500 chats, so the revocation endpoint failed on every retry even
+ * though the claims/registry changes before this cleanup had committed.
+ * Committing per chunk makes progress durable — a failure mid-cleanup
+ * leaves only the uncommitted tail, and a retry re-queries
+ * `array-contains uid`, so already-cleaned chats are skipped (no-op)
+ * and only the remainder is written until converged.
  */
+const REVOKED_CHAT_CLEANUP_BATCH_SIZE = 400;
+
 async function removeRevokedStaffFromChats(uid: string): Promise<void> {
   const chats = db.collection("chats") as any;
   // Test shims and very old deploy targets may not expose the query API;
@@ -178,11 +227,36 @@ async function removeRevokedStaffFromChats(uid: string): Promise<void> {
   const snap = await chats.where("participantIds", "array-contains", uid).get();
   const docs = Array.isArray((snap as any)?.docs) ? (snap as any).docs : [];
   if (docs.length === 0) return;
-  const batch = (db as any).batch();
+
+  // Collect refs still needing cleanup, deduped. A snapshot doc whose
+  // participantIds no longer contains the uid (concurrent/earlier cleanup)
+  // is already converged — skip the write entirely.
+  const seen = new Set<string>();
+  const refs: unknown[] = [];
   for (const doc of docs) {
-    batch.update(doc.ref, { participantIds: FieldValue.arrayRemove(uid) });
+    try {
+      const data = typeof doc?.data === "function" ? doc.data() : undefined;
+      if (Array.isArray(data?.participantIds) && !data.participantIds.includes(uid)) {
+        continue;
+      }
+    } catch {
+      // Unreadable snapshot data: fall through to the idempotent arrayRemove.
+    }
+    const ref = doc?.ref ?? (doc?.id ? db.collection("chats").doc(doc.id) : null);
+    if (!ref) continue;
+    const key = String((ref as any)?.path ?? doc?.id ?? ref);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    refs.push(ref);
   }
-  await batch.commit();
+
+  for (let i = 0; i < refs.length; i += REVOKED_CHAT_CLEANUP_BATCH_SIZE) {
+    const batch = (db as any).batch();
+    for (const ref of refs.slice(i, i + REVOKED_CHAT_CLEANUP_BATCH_SIZE)) {
+      batch.update(ref, { participantIds: FieldValue.arrayRemove(uid) });
+    }
+    await batch.commit();
+  }
 }
 
 export async function setUserCustomClaims(

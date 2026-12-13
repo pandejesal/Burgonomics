@@ -951,6 +951,116 @@ async function settleTerminalCaptureCoupon(
 }
 
 /**
+ * Late-capture handling for a terminal order re-detected INSIDE
+ * `finishVerifiedPayment`'s transaction. The pre-split branch in
+ * `verifyPayment` is the only other place this runs, and it decides from a
+ * snapshot taken BEFORE `guardCaptureFulfillment`: a cancel that commits
+ * after that read sails past it (`already_confirmed` from the gate), and
+ * `finishVerifiedPayment` then refuses with ORDER_TERMINAL — previously
+ * with no refund, no park, no marker and no coupon settlement, while the
+ * customer's capture sat unaccounted. This mirrors the pre-split branch
+ * exactly (shared `refundLateCaptureOnCancelledOrder`, deterministic
+ * `ump_term_<payment>` park, coupon settlement only on proven refund,
+ * reconciliation marker) and is idempotent on the same identities. It
+ * must run AFTER the deciding transaction commits — the helpers do their
+ * own reads/writes and `autoRefund`'s — never inside it. Never confirms.
+ */
+async function handleTerminalLateCapture(args: {
+  orderRef: any;
+  orderId: string;
+  razorpayOrderId: string;
+  razorpayPaymentId: string;
+  orderData: Record<string, any> | null | undefined;
+  capturedAmountPaise?: number;
+  terminalReason?: string | null;
+  orderStatus?: string | null;
+}): Promise<void> {
+  const isRefunded =
+    args.terminalReason === "capture_on_refunded_order" ||
+    String(args.orderStatus || "").toUpperCase() === "REFUNDED";
+  const orderStatus =
+    String(args.orderStatus || "").toUpperCase() ||
+    (isRefunded ? "REFUNDED" : "CANCELLED");
+  let lateCaptureRefunded = false;
+  let lateCaptureRefundId: string | null = null;
+  let lateCaptureParkReason: string | null = null;
+  if (!isRefunded && orderStatus === "CANCELLED") {
+    try {
+      const { refundLateCaptureOnCancelledOrder } = await import("./lateCaptureRefund");
+      const outcome: any = await refundLateCaptureOnCancelledOrder({
+        orderId: args.orderId,
+        razorpayPaymentId: args.razorpayPaymentId,
+        razorpayOrderId: args.razorpayOrderId,
+        capturedAmountPaise:
+          typeof args.capturedAmountPaise === "number" ? args.capturedAmountPaise : null,
+        source: "verify_capture_after_cancellation",
+      });
+      lateCaptureRefunded = outcome.refunded === true;
+      lateCaptureRefundId = outcome.refunded ? outcome.refundId : null;
+      lateCaptureParkReason = outcome.parkReason ?? null;
+    } catch (err: any) {
+      // The shared helper is total by design; if it ever threw, the park and
+      // marker below still owe ops an artifact — never lose them to the throw.
+      lateCaptureParkReason = "late_capture_refund_failed";
+      console.warn(
+        `[Payments] late-capture handling threw for ${args.razorpayPaymentId}:`,
+        err?.message || err
+      );
+    }
+  }
+  await captureErrorSnapshot({
+    source: "payments",
+    severity: lateCaptureRefunded ? "medium" : "high",
+    message: lateCaptureRefunded
+      ? `Captured payment ${args.razorpayPaymentId} landed on ${orderStatus} order ${args.orderId} - automatically refunded, no confirmation`
+      : `Captured payment ${args.razorpayPaymentId} landed on ${orderStatus} order ${args.orderId} - parked in unmatched_payments, no confirmation`,
+    orderId: args.orderId,
+    razorpayPaymentId: args.razorpayPaymentId,
+  }).catch(() => undefined);
+  try {
+    await db.collection("unmatched_payments").doc(`ump_term_${args.razorpayPaymentId}`).set(
+      {
+        eventId: `verify_${args.razorpayPaymentId}`,
+        event: "verify_payment",
+        razorpayPaymentId: args.razorpayPaymentId,
+        razorpayOrderId: args.razorpayOrderId,
+        orderId: args.orderId,
+        amount: typeof args.capturedAmountPaise === "number" ? args.capturedAmountPaise / 100 : null,
+        currency: "INR",
+        claimedOrderId: args.orderId,
+        receivedAt: FieldValue.serverTimestamp(),
+        status: lateCaptureRefunded ? "auto_refunded" : "needs_review",
+        reason:
+          lateCaptureParkReason ||
+          (isRefunded ? "capture_on_refunded_order" : "capture_on_cancelled_order"),
+        ...(lateCaptureRefunded ? { autoRefundId: lateCaptureRefundId } : {}),
+        orderStatus,
+      },
+      { merge: true }
+    );
+  } catch (err: any) {
+    console.warn(
+      `[Payments] terminal-capture park failed for ${args.razorpayPaymentId}:`,
+      err?.message || err
+    );
+    await captureErrorSnapshot({
+      source: "payments",
+      severity: "high",
+      message: `Terminal-capture park failed for order ${args.orderId} (payment ${args.razorpayPaymentId}) — manual reconciliation required`,
+      orderId: args.orderId,
+      razorpayPaymentId: args.razorpayPaymentId,
+      errorStack: err?.stack,
+    }).catch(() => undefined);
+  }
+  await settleTerminalCaptureCoupon(args.orderId, args.orderData, lateCaptureRefunded || isRefunded);
+  await markOrderReconciliation(args.orderRef, {
+    state: "payment_review",
+    reason: isRefunded ? "capture_on_refunded_order" : "capture_on_cancelled_order",
+    razorpayPaymentId: args.razorpayPaymentId,
+  });
+}
+
+/**
  * P1-I — is the cart still sellable RIGHT NOW?
  *
  * Razorpay orders stay payable for their whole TTL, and a reused idempotency
@@ -1526,14 +1636,41 @@ export async function createPaymentOrder(params: CreateOrderParams) {
     const slotRef = db.collection('coupon_redemptions').doc(slotId);
     const keyRef = db.collection('payment_intents').doc(idempotencyKey);
     const refused = () => Object.assign(new Error('This discount is no longer bound to this payment attempt.'), {statusCode:409,code:'COUPON_GATEWAY_MISMATCH'});
+    // An expired stored intent with no fresh mint in hand is retryable, not a
+    // mismatch: the client starts a fresh checkout attempt (new mint reaches
+    // the supersede path below). Typed so routes/clients can branch on it.
+    const expiredRetryable = () => Object.assign(new Error('This payment attempt has expired — please start a fresh checkout attempt.'), {statusCode:409,code:'PAYMENT_INTENT_EXPIRED',retryable:true});
     return db.runTransaction(async tx => {
       const existing = (await tx.get(keyRef)).data();
       const slot = (await tx.get(slotRef)).data();
-      const intent = existing || fresh;
-      if (!intent || !slot || slot.status !== 'reserved' || slot.orderId !== params.orderId || slot.customerId !== params.customerId || slot.paymentIntentId !== idempotencyKey || slot.code !== couponCode?.trim().toUpperCase() || intent.orderId !== slot.orderId || intent.cartFingerprint !== fingerprint || intent.expiresAtMs <= Date.now() || Math.round(slot.discount*100) !== Math.round(intent.pricing.discount*100)) throw refused();
+      // Supersede: the stored intent is past its TTL and this call carries a
+      // freshly minted gateway order for the same key. The expired intent must
+      // not be validated against the slot/binding (it can never pass), so the
+      // FRESH intent is checked instead and then replaces it atomically below.
+      const superseding = !!(existing && fresh && isIntentExpired(existing) && typeof fresh.razorpayOrderId === 'string' && fresh.razorpayOrderId && fresh.razorpayOrderId !== existing.razorpayOrderId);
+      const intent = superseding ? fresh : (existing || fresh);
+      if (!intent || !slot || slot.status !== 'reserved' || slot.orderId !== params.orderId || slot.customerId !== params.customerId || slot.paymentIntentId !== idempotencyKey || slot.code !== couponCode?.trim().toUpperCase() || intent.orderId !== slot.orderId || intent.cartFingerprint !== fingerprint || Math.round(slot.discount*100) !== Math.round(intent.pricing.discount*100)) throw refused();
+      if (isIntentExpired(intent)) {
+        if (existing && isIntentExpired(existing) && !superseding) throw expiredRetryable();
+        throw refused();
+      }
       const gatewayOrderId = intent.razorpayOrderId;
       const generation = {slotId,orderId:slot.orderId,gatewayOrderId,version:slot.version,code:slot.code,customerId:slot.customerId};
       const bindingRef = db.collection('coupon_gateway_bindings').doc(gatewayOrderId);
+      if (superseding) {
+        // The slot must still name the expired gateway order (or none): a slot
+        // already bound to a DIFFERENT live gateway order is a true mismatch.
+        if (slot.gatewayOrderId && slot.gatewayOrderId !== existing.razorpayOrderId) throw refused();
+        if (!Number.isSafeInteger(slot.version)) throw refused();
+        const priorBinding = (await tx.get(bindingRef)).data();
+        if (priorBinding && (priorBinding.slotId !== slotId || priorBinding.gatewayOrderId !== gatewayOrderId || priorBinding.version !== slot.version)) throw refused();
+        const supersededIntent = {...fresh,couponSlot:generation,supersedes: typeof existing.razorpayOrderId === 'string' ? existing.razorpayOrderId : null};
+        tx.set(bindingRef,generation,{merge:true});
+        tx.set(slotRef,{gatewayOrderId},{merge:true});
+        tx.set(db.collection('coupon_obligations').doc(slotId),generation,{merge:true});
+        tx.set(keyRef,supersededIntent);
+        return supersededIntent;
+      }
       if (existing) {
         const binding = (await tx.get(bindingRef)).data();
         if (!binding || slot.gatewayOrderId !== gatewayOrderId || binding.version !== slot.version || binding.slotId !== slotId || binding.gatewayOrderId !== gatewayOrderId || (!fresh && gatewayOrderId !== candidate.razorpayOrderId)) throw refused();
@@ -2207,7 +2344,7 @@ export async function verifyPayment(
   // so a customer paying while the sweep is running can no longer have their
   // order cancelled mid-capture. Best effort: a marker failure never fails a
   // customer's payment (the sweep's own transaction re-read still guards).
-  await markPaymentVerificationInFlight(orderRef, {
+  const verificationAttempt = await markPaymentVerificationInFlight(orderRef, {
     razorpayOrderId,
     razorpayPaymentId,
   });
@@ -2463,6 +2600,19 @@ export async function verifyPayment(
     failedErr.code = "ORDER_ITEM_UNAVAILABLE";
     throw failedErr;
   }
+  if (fulfillment.outcome === "refund_pending") {
+    // The gateway accepted the compensation refund but has not settled it:
+    // retryable like `pending` (the client re-verifies with the same key and
+    // converges when the refund settles), never a confirmation and never the
+    // failure copy above.
+    const pendingRefundErr: any = new Error(
+      "An item in your order is no longer available and your refund is being processed — please retry in a moment (you will not be charged twice)."
+    );
+    pendingRefundErr.statusCode = 202;
+    pendingRefundErr.code = "CAPTURE_REFUND_PENDING";
+    pendingRefundErr.retryAfterMs = 2000;
+    throw pendingRefundErr;
+  }
 
   // COUPON COMMIT — AFTER the capture is proven FULFILABLE. This used to run
   // before the terminal-cancel branch and before `guardCaptureFulfillment`, so
@@ -2492,6 +2642,7 @@ export async function verifyPayment(
     transferResult,
     capturedAmountPaise,
     gatewayCreatedAtMs,
+    captureProven: provenCaptured,
   });
 
   // COUPON COMMIT — only AFTER the money is confirmed. The webhook channel
@@ -2563,10 +2714,14 @@ export async function verifyPayment(
   // P1-C layer 1 (RELEASER): the attempt reached a decision, so the order
   // becomes expirable again if it is genuinely unpaid. Every earlier refusal
   // above throws before this point, which is safe: the sweep refuses on a FRESH
-  // marker and a crashed/refused attempt ages out via the marker TTL.
+  // marker and a crashed/refused attempt ages out via the marker TTL. The
+  // release is a compare-and-set on `verificationAttempt` (payment id +
+  // startedAt this verify stamped), so a concurrent verify that overwrote the
+  // marker is never released by this attempt finishing.
   await clearPaymentVerificationInFlight(
     orderRef,
-    finished.success ? "CAPTURE_CONFIRMED" : "CAPTURE_NOT_CONFIRMED"
+    finished.success ? "CAPTURE_CONFIRMED" : "CAPTURE_NOT_CONFIRMED",
+    verificationAttempt
   );
 
   const orderSummary = {
@@ -2806,6 +2961,9 @@ export async function completeRecoveredCapture(args: {
       razorpayPaymentId,
       transferResult,
       capturedAmountPaise: capturedPaise,
+      // Only reachable while the gate says `fulfillable` for this payment:
+      // the capture was already proven by the channel that decided it.
+      captureProven: true,
     });
     if (!finished?.success) return false;
 
@@ -3108,6 +3266,9 @@ async function finishVerifiedPayment(args: {
   capturedAmountPaise?: number;
   /** F2: the gateway payment's own time (ms), so the fee month cannot move. */
   gatewayCreatedAtMs?: number;
+  /** Capture already proven by the caller (recovery lane); OR-ed with the
+   * amount/mock proof below, never a substitute for it on a fresh verify. */
+  captureProven?: boolean;
 }) {
   const { orderRef, orderData, orderId, razorpayOrderId, razorpayPaymentId, transferResult, capturedAmountPaise, gatewayCreatedAtMs } = args;
 
@@ -3203,10 +3364,11 @@ async function finishVerifiedPayment(args: {
       CONFIRMED_LATER_STATUSES.has(normalized) ||
       fresh?.status?.terminal === true ||
       fresh?.terminal === true;
+    const terminalCheck = isOrderTerminalForRouteTransfer(fresh);
     const terminalCanceledOrRefunded =
       normalized === "CANCELLED" ||
       normalized === "REFUNDED" ||
-      isOrderTerminalForRouteTransfer(fresh).isTerminal;
+      terminalCheck.isTerminal;
     const hasHash = hasDeliveryOtpHash(fresh);
 
     const performedConfirm = !alreadyCompleted && !laterStatus && !terminalCanceledOrRefunded;
@@ -3349,6 +3511,7 @@ async function finishVerifiedPayment(args: {
       generatedOtp,
       fresh,
       terminalCanceledOrRefunded,
+      terminalReason: terminalCheck.reason ?? null,
       statusCode: normalized,
     };
   });
@@ -3398,6 +3561,42 @@ async function finishVerifiedPayment(args: {
     // creation (D31-D33), so no captured order can carry a coin discount. The
     // coin ledger, earn path and staff adjustments are untouched — only the
     // redemption path on the payment lane is gone.
+  }
+
+  // TERMINAL RACE (cancel committed after verifyPayment's pre-split read):
+  // the capture is proven but this transaction re-detected a cancelled/
+  // refunded order. Run the pre-split branch's late-capture handling —
+  // refund (or park if ineligible), coupon settlement, reconciliation
+  // marker — AFTER the tx, then still refuse. Never confirms, never throws
+  // the terminal result away over a handling fault.
+  if (txOutcome.terminalCanceledOrRefunded) {
+    const captureProvenNow =
+      args.captureProven === true ||
+      typeof capturedAmountPaise === "number" ||
+      config.mock.paymentGateway === true;
+    if (captureProvenNow) {
+      try {
+        await handleTerminalLateCapture({
+          orderRef,
+          orderId,
+          razorpayOrderId,
+          razorpayPaymentId,
+          orderData: txOutcome.fresh || orderData,
+          capturedAmountPaise,
+          terminalReason: txOutcome.terminalReason ?? null,
+          orderStatus: txOutcome.statusCode || null,
+        });
+      } catch (err: any) {
+        await captureErrorSnapshot({
+          source: "payments",
+          severity: "high",
+          message: `Terminal late-capture handling failed for order ${orderId} (payment ${razorpayPaymentId}) — capture refused, manual reconciliation required (${err?.message || err})`,
+          orderId,
+          razorpayPaymentId,
+          errorStack: err?.stack,
+        }).catch(() => undefined);
+      }
+    }
   }
 
   const terminalCode = txOutcome.terminalCanceledOrRefunded ? "ORDER_TERMINAL" : undefined;
@@ -4615,7 +4814,10 @@ export async function autoRefund(
     // - A partial request is terminal only when the cumulative total has
     //   reached the capture authority; below it records "partially_refunded"
     //   so the claim guard still allows the designed remainder refund.
-    // - Unknown capture keeps the legacy "refunded" stamp (nothing to compare).
+    // - Unknown capture: a partial request records "partially_refunded" too —
+    //   nothing proves it reached the (unknown) capture, and the terminal
+    //   "refunded" stamp would block the designed remainder refund. Only a
+    //   full request (or a total proven against a known capture) is terminal.
     const freshCapture =
       Number(fresh?.payment?.capturedAmountPaise) ||
       Number(fresh?.["payment.capturedAmountPaise"]) ||
@@ -4623,7 +4825,7 @@ export async function autoRefund(
     const captureAuthority =
       Number.isFinite(freshCapture) && freshCapture > 0 ? freshCapture : capturedPaise;
     const refundStatusValue =
-      isFullRequest || captureAuthority === null || nextTotal >= captureAuthority
+      isFullRequest || (captureAuthority !== null && nextTotal >= captureAuthority)
         ? "refunded"
         : "partially_refunded";
 

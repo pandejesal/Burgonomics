@@ -51,6 +51,53 @@ describe("counter-UPI terminal completion stamp", () => {
     expect(hasServerPaymentChannel(paidUpi)).toBe(false);
   });
 
+  it("fails closed for walk-in UPI with absent/empty/failed/unknown status", () => {
+    const base = { customerId: "cust_walkin", paymentMethod: "upi" };
+    for (const order of [
+      { ...base },
+      { ...base, paymentStatus: "" },
+      { ...base, paymentStatus: "   " },
+      { ...base, paymentStatus: "failed", payment: { method: "upi", status: "failed" } },
+      { ...base, payment: { method: "upi", status: "failed" } },
+      { ...base, paymentStatus: "authorized", payment: { method: "upi", status: "authorized" } },
+      { ...base, paymentStatus: "pending" },
+      // A till amount stamp without a paid/captured proof is not settlement.
+      { ...base, counterUpiCollectedPaise: 10_900 },
+    ]) {
+      expect(isPendingUnsettledWalkInTender(order)).toBe(true);
+      expect(() => assertWalkInTenderSettled(order)).toThrowError(
+        expect.objectContaining({ code: "ORDER_NOT_PAID" })
+      );
+    }
+  });
+
+  it("admits walk-in UPI only on explicit settled proof", () => {
+    const base = { customerId: "cust_walkin", paymentMethod: "upi", paymentStatus: "failed" };
+    for (const order of [
+      { ...base, paymentChannel: "razorpay" },
+      { ...base, paymentChannel: "cash" },
+      { ...base, paymentStatus: "completed" },
+      { ...base, paymentStatus: "paid" },
+      { ...base, payment: { method: "upi", status: "captured" } },
+      { ...base, payment: { method: "upi", status: "pending", capturedAmountPaise: 10_900 } },
+      { ...base, capturedAmountPaise: 10_900 },
+    ]) {
+      expect(isPendingUnsettledWalkInTender(order)).toBe(false);
+      expect(() => assertWalkInTenderSettled(order)).not.toThrow();
+    }
+  });
+
+  it("keeps cash/counter and non-walk-in UPI outside this gate", () => {
+    for (const order of [
+      { customerId: "cust_walkin", paymentMethod: "cod", paymentStatus: "failed" },
+      { customerId: "cust_walkin", paymentMethod: "cash" },
+      { customerId: "cust_walkin", paymentMethod: "razorpay", paymentStatus: "pending" },
+      { customerId: "cust_1", paymentMethod: "upi", paymentStatus: "failed" },
+    ]) {
+      expect(isPendingUnsettledWalkInTender(order)).toBe(false);
+    }
+  });
+
   it("does not stamp cash, pending, online or non-walk-in orders", () => {
     for (const order of [
       { ...paidUpi, paymentStatus: "pending" },

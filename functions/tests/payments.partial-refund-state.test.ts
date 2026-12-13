@@ -520,4 +520,40 @@ describe("partial refund state (webhook + claim guard)", () => {
       autoRefund({ orderId: "ord_pr_unknown_full", razorpayPaymentId: "pay_pr_unknown_full" })
     ).rejects.toMatchObject({ statusCode: 409, code: "REFUND_CAPTURE_UNKNOWN" });
   });
+
+  // P2: a partial request with NO capture authority (no pricing total, no
+  // capturedAmountPaise) must not be stamped terminal "refunded" — nothing
+  // proves it reached the capture, and the terminal stamp blocks the remainder.
+  it("stamps a partial refund partially_refunded when the capture authority is unknown", async () => {
+    savedDocs["orders/ord_pr_unknown_partial"] = {
+      payment: { razorpayPaymentId: "pay_pr_unknown_partial" },
+    };
+    const res: any = await autoRefund({
+      orderId: "ord_pr_unknown_partial",
+      razorpayPaymentId: "pay_pr_unknown_partial",
+      amountRupees: 50,
+      reason: "partial, unknown capture",
+    });
+    expect(res.status).toBe("processed");
+    const order = savedDocs["orders/ord_pr_unknown_partial"];
+    expect(order).toMatchObject({
+      refundedTotalPaise: 5000,
+      refundStatus: "partially_refunded",
+    });
+    expect(order.payment.refundStatus).toBe("partially_refunded");
+  });
+
+  it("stamps a full refund refunded even when the capture authority is unknown", async () => {
+    savedDocs["orders/ord_pr_unknown_fullonly"] = {
+      payment: { razorpayPaymentId: "pay_pr_unknown_fullonly" },
+    };
+    const res: any = await autoRefund({
+      orderId: "ord_pr_unknown_fullonly",
+      razorpayPaymentId: "pay_pr_unknown_fullonly",
+      reason: "full, unknown capture",
+    });
+    expect(res.status).toBe("processed");
+    expect(savedDocs["orders/ord_pr_unknown_fullonly"].refundStatus).toBe("refunded");
+    expect(savedDocs["orders/ord_pr_unknown_fullonly"].payment.refundStatus).toBe("refunded");
+  });
 });

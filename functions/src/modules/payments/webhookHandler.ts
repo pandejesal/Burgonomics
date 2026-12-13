@@ -103,6 +103,111 @@ function safeEventDocId(prefix: string, eventId: string): string {
   return `${prefix}h_${digest.slice(0, 48)}`;
 }
 
+/** Finite paise amount from a gateway numeric field (number or numeric string). */
+export function finitePaiseAmount(value: unknown): number | null {
+  const n =
+    typeof value === "number"
+      ? value
+      : typeof value === "string" && value.trim().length > 0
+        ? Number(value)
+        : NaN;
+  return Number.isFinite(n) ? n : null;
+}
+
+export function firstFinitePaise(...values: unknown[]): number | null {
+  for (const value of values) {
+    const paise = finitePaiseAmount(value);
+    if (paise !== null) return paise;
+  }
+  return null;
+}
+
+export function gatewayCreatedAtSecToMs(value: unknown): number | undefined {
+  const n =
+    typeof value === "number"
+      ? value
+      : typeof value === "string" && value.trim().length > 0
+        ? Number(value)
+        : NaN;
+  if (!Number.isFinite(n) || n <= 0) return undefined;
+  return n < 1e12 ? Math.round(n * 1000) : Math.round(n);
+}
+
+/** Recorded captured paise across nested/dotted/legacy shapes, or null. */
+export function recordedCapturedPaiseOf(orderData: any): number | null {
+  if (!orderData || typeof orderData !== "object") return null;
+  return firstFinitePaise(
+    orderData.payment?.capturedAmountPaise,
+    orderData["payment.capturedAmountPaise"],
+    orderData.payment?.capturedPaise,
+    orderData["payment.capturedPaise"],
+    orderData.capturedAmountPaise,
+    orderData.capturedPaise
+  );
+}
+
+export interface ResolvedWebhookCaptureAmounts {
+  capturedPaise: number | null;
+  amountPaidPaise: number | null;
+  orderAmountPaise: number | null;
+  gatewayCreatedAtMs: number | undefined;
+  isPartialOrderPaid: boolean;
+}
+
+/**
+ * For `order.paid`, `paymentEntity` is the ORDER entity: its `amount` is the
+ * order total, not money moved. Prefer the payment's `amount_paid` (event
+ * payment, then order entity, then a listed payment object), falling back to
+ * the payment `amount`, and only then (legacy payloads) the order amount.
+ * The fee-month instant likewise prefers the payment's `created_at` over the
+ * order's creation time.
+ */
+export function resolveWebhookCaptureAmounts(args: {
+  event: string;
+  paymentEntity: any;
+  eventPaymentEntity?: any;
+  listedPayment?: any;
+}): ResolvedWebhookCaptureAmounts {
+  const { event, paymentEntity, eventPaymentEntity, listedPayment } = args;
+  const gatewayCreatedAtMs =
+    gatewayCreatedAtSecToMs(eventPaymentEntity?.created_at) ??
+    gatewayCreatedAtSecToMs(listedPayment?.created_at) ??
+    gatewayCreatedAtSecToMs(paymentEntity?.created_at);
+  if (event !== "order.paid") {
+    return {
+      capturedPaise: finitePaiseAmount(paymentEntity?.amount),
+      amountPaidPaise: null,
+      orderAmountPaise: null,
+      gatewayCreatedAtMs,
+      isPartialOrderPaid: false,
+    };
+  }
+  const amountPaidPaise = firstFinitePaise(
+    eventPaymentEntity?.amount_paid,
+    paymentEntity?.amount_paid,
+    listedPayment?.amount_paid
+  );
+  const orderAmountPaise = finitePaiseAmount(paymentEntity?.amount);
+  const capturedPaise = firstFinitePaise(
+    amountPaidPaise,
+    eventPaymentEntity?.amount,
+    listedPayment?.amount,
+    paymentEntity?.amount
+  );
+  const effectivePaidPaise =
+    amountPaidPaise ?? finitePaiseAmount(eventPaymentEntity?.amount);
+  return {
+    capturedPaise,
+    amountPaidPaise,
+    orderAmountPaise,
+    gatewayCreatedAtMs,
+    isPartialOrderPaid:
+      orderAmountPaise !== null &&
+      effectivePaidPaise !== null &&
+      effectivePaidPaise < orderAmountPaise,
+  };
+}
+
 /**
  * Settle the coupon slot of a capture whose money is already settled as a
  * REFUND (or held for a human on a cancelled order). Never throws: the money
@@ -277,6 +382,82 @@ export function webhookConfirmPosSyncFields(freshOrder: any): Record<string, any
 }
 
 /**
+ * Money-evidence markers that make "No money was charged" unsafe copy on a
+ * `payment.failed` push: a reconciliation park (`payment_review` — an earlier
+ * capture on this order could not be applied and may have moved money) or a
+ * capture/gate record. Conservative by design, mirroring
+ * `hasCaptureMarker` in notifications/templates.ts: a marker only ever moves
+ * copy toward neutral, never asserts money moved. A bare attempt payment id
+ * is NOT a marker here — it is stamped at intent creation and accompanies
+ * ordinary declines, so it alone proves nothing about a capture.
+ */
+const CAPTURED_PAYMENT_STATUSES_FOR_COPY: ReadonlySet<string> = new Set([
+  "paid",
+  "completed",
+  "captured",
+  "authorized",
+  "awaiting_capture",
+  "parked",
+]);
+
+export function hasReconciliationOrCaptureMarker(orderData: any): boolean {
+  if (!orderData || typeof orderData !== "object" || Array.isArray(orderData)) return false;
+  const nonEmpty = (v: unknown) =>
+    typeof v === "string" && v.trim().length > 0;
+  const positivePaise = (v: unknown) =>
+    typeof v === "number" && Number.isFinite(v) && v > 0;
+  const capturedStatus = (v: unknown) =>
+    typeof v === "string" &&
+    CAPTURED_PAYMENT_STATUSES_FOR_COPY.has(v.trim().toLowerCase());
+
+  const reconciliation = orderData.reconciliation;
+  if (
+    reconciliation &&
+    typeof reconciliation === "object" &&
+    !Array.isArray(reconciliation) &&
+    (nonEmpty(reconciliation.state) ||
+      nonEmpty(reconciliation.reason) ||
+      nonEmpty(reconciliation.razorpayPaymentId))
+  ) {
+    return true;
+  }
+  if (nonEmpty(orderData["reconciliation.state"])) return true;
+
+  const gate = orderData.captureFulfillment;
+  if (
+    gate &&
+    typeof gate === "object" &&
+    !Array.isArray(gate) &&
+    (nonEmpty(gate.state) || nonEmpty(gate.paymentId))
+  ) {
+    return true;
+  }
+  if (nonEmpty(orderData.captureFulfillmentState)) return true;
+  if (orderData.unfulfillableCapture != null) return true;
+
+  return (
+    positivePaise(orderData.capturedPaise) ||
+    positivePaise(orderData.capturedAmountPaise) ||
+    positivePaise(orderData.payment?.capturedPaise) ||
+    positivePaise(orderData.payment?.capturedAmountPaise) ||
+    capturedStatus(orderData.paymentStatus) ||
+    capturedStatus(orderData.payment?.status)
+  );
+}
+
+/**
+ * Customer copy for a `payment.failed` push. With a reconciliation/capture
+ * marker an earlier capture may genuinely have moved money, so the copy
+ * asserts neither charge nor non-charge; only a marker-free decline may say
+ * no money was charged for this attempt.
+ */
+export function paymentFailedNotificationBody(orderData: any): string {
+  return hasReconciliationOrCaptureMarker(orderData)
+    ? "Payment for your order did not go through. We're checking your payment status - open the app for the latest update."
+    : "Payment for your order did not go through. No money was charged - please try again.";
+}
+
+/**
  * Marks a delivery claim as HELD FOR RETRY instead of deleting it.
  *
  * The previous implementation deleted the claim, which destroyed the only proof
@@ -393,7 +574,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
   // old instead of the old permanent 401 — C11 finding 3).
   const auditDocRef = db.collection("payment_audits").doc(safeEventDocId("aud_evt_", eventId));
   // Complete the idempotency claim for branches that return early with a 200
-  // (refund.failed). Without this the redelivery re-acquires the claim and
+  // (refund.failed, captured_unfulfillable). Without this the redelivery re-acquires the claim and
   // re-runs the release/announce side effects. Best-effort: a failed write
   // leaves the claim open for provider retry rather than failing settled money.
   const completeEventClaim = async (): Promise<void> => {
@@ -429,12 +610,13 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
         const snap = await auditDocRef.get();
         const data = (snap.exists ? (snap.data() as any) : undefined) as any;
         if (data?.completedAt) return "done";
-        const claimedMs =
-          typeof data?.claimedAt?.toMillis === "function"
-            ? data.claimedAt.toMillis()
-            : typeof data?.claimedAt === "number"
-              ? data.claimedAt
+        const stampMsOf = (value: any): number =>
+          typeof value?.toMillis === "function"
+            ? value.toMillis()
+            : typeof value === "number"
+              ? value
               : 0;
+        const claimedMs = stampMsOf(data?.claimedAt);
         // PROVENANCE: a claim we deliberately HELD FOR RETRY (gate pending,
         // refund failed) is not a crash and not a forgery. Its redelivery is
         // processed as a retry, with only the freshness rule relaxed.
@@ -444,12 +626,49 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
         // re-stamping a fresh numeric lease, then process. A takeover is a
         // RECOVERY attempt — it is exempt from the payload freshness reject
         // (the caller distinguishes "takeover" from "new").
+        //
+        // CAS takeover: the re-stamp runs inside a transaction that re-reads
+        // the claim and only writes when BOTH lease stamps are still the
+        // stale values observed above (`claimedAt`, and `retryClaimedAt` for
+        // a held claim — together the lease's owner token; there is no
+        // separate owner field). Two concurrent redeliveries that both
+        // observed the same dead lease therefore cannot both take over: the
+        // loser's transaction re-reads the winner's fresh stamp, sees the
+        // mismatch, writes nothing, and answers "inflight" (→ 500, Razorpay
+        // retries) instead of processing the event a second time. The old
+        // read-then-set let both win, duplicating downstream side effects
+        // (customer push / POS alert rows) even though money writes were
+        // contained by their own transactions.
         if (Date.now() - claimedMs >= CLAIM_TTL_MS) {
-          await auditDocRef.set(
-            { claimedAt: Date.now(), ...(heldForRetry ? { retryClaimedAt: Date.now() } : {}) },
-            { merge: true }
-          );
-          return heldForRetry ? "retry_held" : "takeover";
+          const observedRetryStampMs = stampMsOf(data?.retryClaimedAt);
+          if (typeof (db as any)?.runTransaction !== "function") {
+            throw new Error("claim takeover requires a transaction-capable datastore");
+          }
+          return await db.runTransaction(async (tx: any) => {
+            const curSnap = await tx.get(auditDocRef);
+            const cur = (curSnap.exists ? (curSnap.data() as any) : undefined) as any;
+            if (cur?.completedAt) return "done" as const;
+            const curHeldForRetry =
+              typeof cur?.retryHeldAt === "number" && Number.isFinite(cur.retryHeldAt);
+            const curClaimedMs = stampMsOf(cur?.claimedAt);
+            const stillStale = Date.now() - curClaimedMs >= CLAIM_TTL_MS;
+            if (
+              curClaimedMs !== claimedMs ||
+              stampMsOf(cur?.retryClaimedAt) !== observedRetryStampMs ||
+              !stillStale
+            ) {
+              return (curHeldForRetry ? "retry_inflight" : "inflight") as
+                | "retry_inflight"
+                | "inflight";
+            }
+            const nowMs = Date.now();
+            tx.set(
+              auditDocRef,
+              { claimedAt: nowMs, ...(curHeldForRetry ? { retryClaimedAt: nowMs } : {}) },
+              { merge: true }
+            );
+            return (curHeldForRetry ? "retry_held" : "takeover") as "retry_held" | "takeover";
+          });
         }
         return heldForRetry ? "retry_inflight" : "inflight";
       } catch (leaseErr) {
@@ -754,8 +973,47 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
         );
         let storedPaise =
           Number.isFinite(storedTotal) && storedTotal > 0 ? Math.round(storedTotal * 100) : null;
-        const capturedPaise =
-          typeof paymentEntity?.amount === "number" ? paymentEntity.amount : null;
+        const listedPaymentObjectForAmounts =
+          capturedListedPayment ||
+          (listedPayments.length === 1 &&
+          listedPayments[0] &&
+          typeof listedPayments[0] === "object"
+            ? listedPayments[0]
+            : undefined);
+        const resolvedCapture = resolveWebhookCaptureAmounts({
+          event,
+          paymentEntity,
+          eventPaymentEntity,
+          listedPayment: listedPaymentObjectForAmounts,
+        });
+        const capturedPaise = resolvedCapture.capturedPaise;
+        const amountPaidPaise = resolvedCapture.amountPaidPaise;
+        const gatewayOrderAmountPaise = resolvedCapture.orderAmountPaise;
+        const isPartialOrderPaid = resolvedCapture.isPartialOrderPaid;
+        const captureGatewayCreatedAtMs = resolvedCapture.gatewayCreatedAtMs;
+        // A later payment.captured for the SAME payment may correct a capture
+        // an earlier order.paid overstated (order total / order creation time
+        // written as capture truth). Same-payment + lower actual amount (or a
+        // different payment created_at) is a correction, not a new mismatch.
+        const recordedPaymentIdOnOrder =
+          orderData?.payment?.razorpayPaymentId ??
+          orderData?.["payment.razorpayPaymentId"] ??
+          null;
+        const recordedCapturedPaiseOnOrder = recordedCapturedPaiseOf(orderData);
+        const recordedGatewayCreatedAtMsOnOrder = firstFinitePaise(
+          orderData?.payment?.gatewayCreatedAtMs,
+          orderData?.["payment.gatewayCreatedAtMs"]
+        );
+        const isCaptureCorrection =
+          event === "payment.captured" &&
+          !!razorpayPaymentId &&
+          recordedPaymentIdOnOrder === razorpayPaymentId &&
+          capturedPaise !== null &&
+          ((recordedCapturedPaiseOnOrder !== null &&
+            capturedPaise < recordedCapturedPaiseOnOrder) ||
+            (captureGatewayCreatedAtMs !== undefined &&
+              recordedGatewayCreatedAtMsOnOrder !== null &&
+              captureGatewayCreatedAtMs !== recordedGatewayCreatedAtMsOnOrder));
 
         // C03/B8 — an order doc with NO stored total must never be confirmed
         // blind (the old chain simply skipped the amount check and fell
@@ -880,7 +1138,46 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
             reason: "confirm_currency_mismatch",
             razorpayPaymentId: razorpayPaymentId || paymentEntity?.id || null,
           });
-        } else if (storedPaise !== null && capturedPaise !== null && capturedPaise !== storedPaise) {
+        } else if (isPartialOrderPaid) {
+          // order.paid amount_paid is below the gateway order amount: only a
+          // partial payment moved, so confirming would record the order total
+          // as a full capture. Park/flag for review; never CONFIRM.
+          await captureErrorSnapshot({
+            source: "payments",
+            severity: "high",
+            message: `Webhook ${event} partial payment for order ${orderId}: amount_paid ${amountPaidPaise ?? capturedPaise} paise vs gateway order amount ${gatewayOrderAmountPaise} paise — refusing CONFIRM, parked for review`,
+            orderId,
+            razorpayPaymentId: razorpayPaymentId || undefined,
+          });
+          await db.collection("unmatched_payments").doc(safeEventDocId("ump_", eventId)).set(
+            {
+              eventId,
+              event,
+              razorpayPaymentId: razorpayPaymentId || paymentEntity?.id || "unknown",
+              amount: capturedPaise !== null ? capturedPaise / 100 : null,
+              currency: paymentEntity?.currency || "INR",
+              claimedOrderId: orderId,
+              expectedAmount: storedPaise !== null ? storedPaise / 100 : null,
+              amountPaidPaise,
+              orderAmountPaise: gatewayOrderAmountPaise,
+              partialPayment: true,
+              receivedAt: FieldValue.serverTimestamp(),
+              status: "needs_review",
+              reason: "confirm_amount_mismatch",
+            },
+            { merge: true }
+          );
+          await markOrderReconciliation(orderRef, {
+            state: "payment_review",
+            reason: "confirm_amount_mismatch",
+            razorpayPaymentId: razorpayPaymentId || paymentEntity?.id || null,
+          });
+        } else if (
+          !isCaptureCorrection &&
+          storedPaise !== null &&
+          capturedPaise !== null &&
+          capturedPaise !== storedPaise
+        ) {
           await captureErrorSnapshot({
             source: "payments",
             severity: "high",
@@ -908,7 +1205,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
             reason: "confirm_amount_mismatch",
             razorpayPaymentId: razorpayPaymentId || paymentEntity?.id || null,
           });
-        } else if (storedPaise === null) {
+        } else if (storedPaise === null && !isCaptureCorrection) {
           // C03/B8 fail-closed park: the order doc carries no server-priced
           // total AND no sound server intent could supply one (fallback
           // above). Confirming anyway would validate the capture against
@@ -966,7 +1263,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
               amount: null,
               currency: paymentEntity?.currency || "INR",
               claimedOrderId: orderId,
-              expectedAmount: storedPaise / 100,
+              expectedAmount: storedPaise !== null ? storedPaise / 100 : null,
               receivedAt: FieldValue.serverTimestamp(),
               status: "needs_review",
               reason: "confirm_amount_unstated",
@@ -1059,6 +1356,10 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
               (captureFulfillment.outcome === "already_compensated" &&
                 captureFulfillment.state === "refunded")
           );
+          // Complete the idempotency claim BEFORE the 200: without it a
+          // redelivery re-acquires the claim and re-runs the park/refund-gate
+          // side effects instead of acking `already_processed`.
+          await completeEventClaim();
           res.status(200).json({ status: "captured_unfulfillable" });
           return;
         }
@@ -1086,6 +1387,32 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           );
           await holdEventClaimForRetry(eventId, auditDocRef, "refund_failed");
           res.status(500).json({ error: "Automatic refund failed — retry requested" });
+          return;
+        }
+        if (captureFulfillment.outcome === "refund_pending") {
+          // The gateway ACCEPTED the compensation refund but has not settled
+          // it: the gate lane stays `refund_pending`, resumable by the sweep
+          // when the refund settles or fails at the bank. NOT a confirmation
+          // (food plus refund) and NOT a failure to retry hot — hold the
+          // claim and answer retryable so a redelivery re-probes the lane.
+          await db.collection("unmatched_payments").doc(safeEventDocId("ump_", eventId)).set(
+            {
+              eventId,
+              event,
+              razorpayPaymentId: String(razorpayPaymentId || paymentEntity?.id || "unknown"),
+              amount: typeof capturedPaise === "number" ? capturedPaise / 100 : null,
+              currency: paymentEntity?.currency || "INR",
+              claimedOrderId: orderId,
+              receivedAt: FieldValue.serverTimestamp(),
+              status: "needs_review",
+              reason: "capture_item_unavailable_refund_pending",
+              detail: captureFulfillment.detail,
+              refundId: captureFulfillment.refundId || null,
+            },
+            { merge: true }
+          );
+          await holdEventClaimForRetry(eventId, auditDocRef, "refund_pending");
+          res.status(503).json({ error: "Automatic refund pending at gateway — retry shortly" });
           return;
         }
         // COUPON COMMIT — DECIDED AFTER THE CONFIRMATION (see below). Running it
@@ -1119,11 +1446,9 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
         // (delivery / legacy no-orderType), never overwrite an existing hash.
         const { mintDeliveryOtp } = await import("./razorpay.service");
          // F2: the gateway payment's own creation time decides the fee month.
-        const gatewayCreatedRaw = Number(paymentEntity?.created_at);
-        const gatewayCreatedAtMs =
-          Number.isFinite(gatewayCreatedRaw) && gatewayCreatedRaw > 0
-            ? Math.round(gatewayCreatedRaw * 1000)
-            : undefined;
+        // For order.paid that is the event/listed payment's created_at, NOT
+        // the order entity's created_at (resolved above; legacy fallback kept).
+        const gatewayCreatedAtMs = captureGatewayCreatedAtMs;
          // ONLY the provider-confirmed capture instant is authoritative: the
          // signed event's top-level created_at (Razorpay docs
          // /my/webhooks/payments.mdx, "Payment Captured").
@@ -1215,6 +1540,68 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
             };
           }
 
+          // Overstated-capture correction: a later payment.captured for the
+          // SAME payment whose actual amount / payment created_at differs
+          // from what an earlier order.paid recorded must be allowed to fix
+          // capture truth even when the lifecycle has moved past CONFIRMED.
+          // Correction-only: status, POS queue and claim ownership are
+          // preserved; only captured amount + gatewayCreatedAtMs are rewritten.
+          const freshRecordedCapturedPaise = recordedCapturedPaiseOf(fresh);
+          const freshRecordedGatewayCreatedAtMs = firstFinitePaise(
+            fresh?.payment?.gatewayCreatedAtMs,
+            fresh?.["payment.gatewayCreatedAtMs"]
+          );
+          const freshNeedsCaptureCorrection =
+            event === "payment.captured" &&
+            !!razorpayPaymentId &&
+            recordedPaymentId === razorpayPaymentId &&
+            capturedPaise !== null &&
+            ((freshRecordedCapturedPaise !== null &&
+              capturedPaise < freshRecordedCapturedPaise) ||
+              (gatewayCreatedAtMs !== undefined &&
+                freshRecordedGatewayCreatedAtMs !== null &&
+                gatewayCreatedAtMs !== freshRecordedGatewayCreatedAtMs));
+          const applyCaptureClaimCorrection = async () => {
+            if (!razorpayPaymentId) return;
+            const claimRef = db.collection("payment_captures").doc(razorpayPaymentId);
+            const claimSnap = await tx.get(claimRef);
+            const claimData = claimSnap && claimSnap.exists ? claimSnap.data() : undefined;
+            if (claimData && claimData.orderId === orderId) {
+              tx.set(claimRef, { amountPaise: capturedPaise }, { merge: true });
+            }
+          };
+          if (freshNeedsCaptureCorrection && laterState && !foreignAttempt) {
+            tx.set(
+              orderRef,
+              {
+                payment: {
+                  ...(fresh?.payment && typeof fresh.payment === "object" && !Array.isArray(fresh.payment)
+                    ? fresh.payment
+                    : {}),
+                  ...(razorpayPaymentId ? { razorpayPaymentId } : {}),
+                  capturedAmountPaise: capturedPaise,
+                  ...(typeof gatewayCreatedAtMs === "number" ? { gatewayCreatedAtMs } : {}),
+                },
+                "payment.capturedAmountPaise": capturedPaise,
+                ...(typeof gatewayCreatedAtMs === "number"
+                  ? { "payment.gatewayCreatedAtMs": gatewayCreatedAtMs }
+                  : {}),
+                receiptEvidence: receiptEvidenceStamp("capture", capturedPaise as number),
+                updatedAt: FieldValue.serverTimestamp(),
+              },
+              { merge: true }
+            );
+            await applyCaptureClaimCorrection();
+            suppressedReason = "suppressed_later_state";
+            return {
+              written: false,
+              reason: suppressedReason,
+              correctedCapture: true,
+              recordedPaymentId,
+              fresh,
+            };
+          }
+
           // Preserve a later/terminal status and an already-captured foreign
           // payment instead of regressing the order under a racing confirmation.
           if (laterState || foreignAttempt) {
@@ -1244,6 +1631,9 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
                 recordedCaptureOrderId: captureClaim.recordedOrderId,
                 fresh,
               };
+            }
+            if (captureClaim.kind === "owned_by_order" && freshNeedsCaptureCorrection) {
+              await applyCaptureClaimCorrection();
             }
           }
           // Same transaction as CONFIRMED: mint the delivery OTP hash when the
@@ -1470,14 +1860,15 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           // already recorded on the order — parking it as needs_review would
           // flood ops with a false unmatched-payment row per duplicate.
           const benignSuppressedDuplicate =
-            suppressedReason === "suppressed_later_state" &&
+            txOutcome?.correctedCapture === true ||
+            (suppressedReason === "suppressed_later_state" &&
             !isCancelledOrder &&
             isOrderLifecycleConfirmedOrLater(freshOrder) &&
             !isTerminalOrderStatus(freshOrder) &&
             freshOrder?.status?.terminal !== true &&
             freshOrder?.terminal !== true &&
             (!razorpayPaymentId ||
-              txOutcome?.recordedPaymentId === razorpayPaymentId);
+              txOutcome?.recordedPaymentId === razorpayPaymentId));
           if (!benignSuppressedDuplicate) {
           await db.collection("unmatched_payments").doc(safeEventDocId("ump_", eventId)).set(
             {
@@ -1667,7 +2058,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
                 targetId: orderId,
                 type: "payment_failed",
                 title: "Payment failed",
-                body: "Payment for your order did not go through. No money was charged - please try again.",
+                body: paymentFailedNotificationBody(orderData),
               });
               if (notice?.outcome === "failed") {
                 // The money outcome is recorded; the customer was not told. The

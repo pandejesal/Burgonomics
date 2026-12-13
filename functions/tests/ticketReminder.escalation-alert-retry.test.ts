@@ -1,0 +1,360 @@
+import { describe, it, expect, vi, beforeEach } from "vitest";
+
+// Regression: the escalator committed the tier change + stable timeline
+// event BEFORE attempting the FCM alert, and keyed "already handled" off
+// that timeline event. A failed alert therefore suppressed every later
+// tick (`alreadyRecorded` → skip) and the escalation was never re-alerted.
+// The fix splits alert delivery from escalation idempotency: the escalation
+// transaction stamps a durable `pendingEscalationAlertId` marker, cleared
+// only after a fulfilled send, and later ticks retry the alert from that
+// marker without re-escalating.
+
+const { mockDb, savedDocs, alertState } = vi.hoisted(() => {
+  const savedDocs: Record<string, any> = {};
+  const alertState = {
+    mode: "success" as "success" | "fail" | "reject",
+    calls: [] as any[],
+  };
+
+  const normalizeValue = (existing: any, value: any) => {
+    if (value && typeof value === "object" && value.__sentinel === "arrayUnion") {
+      const arr = Array.isArray(existing) ? [...existing] : [];
+      const exists = arr.some((item) => JSON.stringify(item) === JSON.stringify(value.item));
+      if (!exists) arr.push(value.item);
+      return arr;
+    }
+    return value;
+  };
+
+  const applyData = (target: Record<string, any>, data: Record<string, any>) => {
+    for (const [key, value] of Object.entries(data)) {
+      target[key] = normalizeValue(target[key], value);
+    }
+    return target;
+  };
+
+  const docRef = (col: string, id: string) => {
+    const path = col + "/" + id;
+    return {
+      id,
+      path,
+      get: vi.fn(async () => ({
+        exists: Object.prototype.hasOwnProperty.call(savedDocs, path),
+        data: () => savedDocs[path],
+        ref: docRef(col, id),
+      })),
+      set: vi.fn(async (data: any, opts?: any) => {
+        savedDocs[path] = applyData(opts?.merge && savedDocs[path] ? { ...savedDocs[path] } : {}, data);
+      }),
+      update: vi.fn(async (data: any) => {
+        savedDocs[path] = applyData({ ...(savedDocs[path] || {}) }, data);
+      }),
+    };
+  };
+
+  const collectionRef = (col: string) => {
+    const filters: Array<{ kind: "in" | "eq"; field: string; value: any }> = [];
+    const q: any = {
+      where: (field: string, op: string, value: any) => {
+        filters.push({ kind: op === "in" ? "in" : "eq", field, value });
+        return q;
+      },
+      orderBy: () => q,
+      limit: () => q,
+      startAfter: () => q,
+      get: vi.fn(async () => {
+        const docs = Object.keys(savedDocs)
+          .filter((p) => p.startsWith(col + "/"))
+          .filter((p) =>
+            filters.every((f) =>
+              f.kind === "in"
+                ? Array.isArray(f.value) && f.value.includes(savedDocs[p]?.[f.field])
+                : savedDocs[p]?.[f.field] === f.value
+            )
+          )
+          .map((p) => {
+            const id = p.slice(col.length + 1);
+            return { id, ref: docRef(col, id), exists: true, data: () => savedDocs[p] };
+          });
+        return { docs, empty: docs.length === 0 };
+      }),
+    };
+    return q;
+  };
+
+  const batch = () => {
+    const ops: Array<() => void> = [];
+    const b: any = {
+      update: (ref: any, data: any) => {
+        ops.push(() => applyData(savedDocs[ref.path] || (savedDocs[ref.path] = {}), data));
+        return b;
+      },
+      set: (ref: any, data: any, opts?: any) => {
+        ops.push(() =>
+          applyData(opts?.merge && savedDocs[ref.path] ? savedDocs[ref.path] : (savedDocs[ref.path] = {}), data)
+        );
+        return b;
+      },
+      commit: async () => {
+        for (const op of ops) op();
+      },
+    };
+    return b;
+  };
+
+  const mockDb: any = {
+    collection: (col: string) => {
+      const c: any = collectionRef(col);
+      c.doc = (id?: string) => docRef(col, id || "auto");
+      return c;
+    },
+    batch,
+    runTransaction: vi.fn(async (fn: any) =>
+      fn({
+        get: (ref: any) => ref.get(),
+        set: (ref: any, d: any, o?: any) => ref.set(d, o),
+        update: (ref: any, d: any) => ref.update(d),
+      })
+    ),
+  };
+  return { mockDb, savedDocs, alertState };
+});
+
+vi.mock("firebase-admin", () => {
+  const FieldValue = {
+    serverTimestamp: () => ({ __sentinel: "serverTimestamp" }),
+    increment: (n: number) => ({ __sentinel: "increment", n }),
+    arrayUnion: (item: any) => ({ __sentinel: "arrayUnion", item }),
+    delete: () => ({ __sentinel: "delete" }),
+  };
+  const firestoreFn: any = vi.fn(() => mockDb);
+  firestoreFn.FieldValue = FieldValue;
+  return {
+    default: {
+      firestore: firestoreFn,
+      auth: vi.fn(() => ({})),
+      messaging: vi.fn(() => ({})),
+      initializeApp: vi.fn(),
+      apps: [{ name: "mock" }],
+    },
+    firestore: firestoreFn,
+    auth: vi.fn(() => ({})),
+    messaging: vi.fn(() => ({})),
+    initializeApp: vi.fn(),
+    apps: [{ name: "mock" }],
+  };
+});
+
+async function __adminModules() {
+  const { moduleMocks } = await import("./helpers/firebaseAdminMock");
+  return moduleMocks(await import("firebase-admin"));
+}
+vi.mock("firebase-admin/app", async () => (await __adminModules()).app);
+vi.mock("firebase-admin/firestore", async () => (await __adminModules()).firestore);
+vi.mock("firebase-admin/auth", async () => (await __adminModules()).auth);
+vi.mock("firebase-admin/messaging", async () => (await __adminModules()).messaging);
+vi.mock("firebase-admin/storage", async () => (await __adminModules()).storage);
+vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appCheck);
+
+vi.mock("../src/modules/notifications/fcmClient", () => ({
+  sendFcmMessage: vi.fn(async (msg: any) => {
+    alertState.calls.push(msg);
+    if (alertState.mode === "reject") throw new Error("FCM transport down");
+    // `false` models the real client's resolve-false-on-failure contract.
+    return alertState.mode === "success";
+  }),
+}));
+vi.mock("../src/modules/notifications/sendGate", () => ({
+  TRUSTED_SERVER_ACTOR: { trusted: true },
+}));
+vi.mock("../src/modules/notifications/templates", () => ({
+  truncatePushText: (s: string) => s,
+  buildParityExtras: () => ({}),
+}));
+
+import {
+  checkTicketInactivityReminders,
+  pendingEscalationAlert,
+} from "../src/modules/tickets/ticketReminder.scheduler";
+
+const now = Date.now();
+const MIN = 60 * 1000;
+
+const seedTicket = (id: string, over: Record<string, any> = {}) => {
+  savedDocs["support_tickets/" + id] = {
+    id,
+    ticketNumber: "TICK-2026-0042",
+    branchId: "branch_t1",
+    status: "open",
+    assignedTo: { tier: "branch" },
+    timeline: [],
+    branchReminderSent: false,
+    createdAt: new Date(now - 70 * MIN).toISOString(),
+    updatedAt: new Date(now - 70 * MIN).toISOString(),
+    lastActivityAt: new Date(now - 70 * MIN).toISOString(),
+    ...over,
+  };
+};
+
+const escalatedCalls = () =>
+  alertState.calls.filter((c) => c.topic === "tickets_escalated");
+
+describe("escalation alert retry (pending marker split from timeline idempotency)", () => {
+  beforeEach(() => {
+    for (const key of Object.keys(savedDocs)) delete savedDocs[key];
+    alertState.calls = [];
+    alertState.mode = "success";
+  });
+
+  it("pendingEscalationAlert parses the marker and falls back to current tier", () => {
+    expect(pendingEscalationAlert({})).toBeNull();
+    expect(pendingEscalationAlert({ pendingEscalationAlertId: "" })).toBeNull();
+    expect(
+      pendingEscalationAlert({
+        pendingEscalationAlertId: "auto_esc_t1_branch_brand_support",
+        pendingEscalationTier: "brand_support",
+        assignedTo: { tier: "brand_support" },
+      })
+    ).toEqual({ eventId: "auto_esc_t1_branch_brand_support", targetTier: "brand_support" });
+    expect(
+      pendingEscalationAlert({
+        pendingEscalationAlertId: "auto_esc_t1_brand_support_developer_team",
+        pendingEscalationTier: "bogus",
+        assignedTo: { tier: "developer_team" },
+      })?.targetTier
+    ).toBe("developer_team");
+  });
+
+  it("failed fresh-escalation alert keeps the pending marker and retries next tick without double-escalating", async () => {
+    seedTicket("tk_retry");
+    const eventId = "auto_esc_tk_retry_branch_brand_support";
+
+    alertState.mode = "fail";
+    await checkTicketInactivityReminders();
+    const afterFail = savedDocs["support_tickets/tk_retry"];
+    expect(afterFail.assignedTo.tier).toBe("brand_support");
+    expect(afterFail.timeline).toHaveLength(1);
+    expect(afterFail.pendingEscalationAlertId).toBe(eventId);
+    expect(afterFail.pendingEscalationTier).toBe("brand_support");
+    expect(afterFail.escalationAlertSentEventId).toBeFalsy();
+    expect(escalatedCalls()).toHaveLength(1);
+
+    alertState.mode = "success";
+    await checkTicketInactivityReminders();
+    const afterRetry = savedDocs["support_tickets/tk_retry"];
+    expect(escalatedCalls()).toHaveLength(2);
+    expect(afterRetry.assignedTo.tier).toBe("brand_support");
+    expect(afterRetry.timeline).toHaveLength(1);
+    expect(afterRetry.pendingEscalationAlertId).toBeNull();
+    expect(afterRetry.pendingEscalationTier).toBeNull();
+    expect(afterRetry.escalationAlertSentEventId).toBe(eventId);
+
+    await checkTicketInactivityReminders();
+    expect(escalatedCalls()).toHaveLength(2);
+    expect(savedDocs["support_tickets/tk_retry"].timeline).toHaveLength(1);
+  });
+
+  it("successful fresh-escalation alert clears the pending marker in the same tick", async () => {
+    seedTicket("tk_ok");
+    await checkTicketInactivityReminders();
+    const doc = savedDocs["support_tickets/tk_ok"];
+    expect(doc.assignedTo.tier).toBe("brand_support");
+    expect(doc.timeline).toHaveLength(1);
+    expect(doc.pendingEscalationAlertId).toBeNull();
+    expect(doc.escalationAlertSentEventId).toBe("auto_esc_tk_ok_branch_brand_support");
+    expect(escalatedCalls()).toHaveLength(1);
+
+    await checkTicketInactivityReminders();
+    expect(escalatedCalls()).toHaveLength(1);
+    expect(savedDocs["support_tickets/tk_ok"].timeline).toHaveLength(1);
+  });
+
+  it("retries a pending alert on a final-tier (developer_team) ticket", async () => {
+    const eventId = "auto_esc_tk_final_brand_support_developer_team";
+    seedTicket("tk_final", {
+      status: "escalated",
+      assignedTo: { tier: "developer_team" },
+      escalationTier: "developer_team",
+      timeline: [
+        {
+          id: eventId,
+          action: "auto_escalated_to_developer_team",
+          actorId: "system",
+          timestamp: new Date(now - 10 * MIN).toISOString(),
+        },
+      ],
+      pendingEscalationAlertId: eventId,
+      pendingEscalationTier: "developer_team",
+      lastActivityAt: new Date(now - 10 * MIN).toISOString(),
+    });
+    await checkTicketInactivityReminders();
+    const doc = savedDocs["support_tickets/tk_final"];
+    expect(escalatedCalls()).toHaveLength(1);
+    expect(escalatedCalls()[0].notification.body).toContain("developer team");
+    expect(doc.assignedTo.tier).toBe("developer_team");
+    expect(doc.timeline).toHaveLength(1);
+    expect(doc.pendingEscalationAlertId).toBeNull();
+    expect(doc.escalationAlertSentEventId).toBe(eventId);
+  });
+
+  it("failed retry (rejected send) leaves the marker for a later tick", async () => {
+    const eventId = "auto_esc_tk_pend_branch_brand_support";
+    seedTicket("tk_pend", {
+      status: "escalated",
+      assignedTo: { tier: "brand_support" },
+      escalationTier: "brand_support",
+      timeline: [
+        {
+          id: eventId,
+          action: "auto_escalated_to_brand_support",
+          actorId: "system",
+          timestamp: new Date(now - 70 * MIN).toISOString(),
+        },
+      ],
+      pendingEscalationAlertId: eventId,
+      pendingEscalationTier: "brand_support",
+      lastActivityAt: new Date(now - 10 * MIN).toISOString(),
+    });
+
+    alertState.mode = "reject";
+    await checkTicketInactivityReminders();
+    expect(savedDocs["support_tickets/tk_pend"].pendingEscalationAlertId).toBe(eventId);
+    expect(savedDocs["support_tickets/tk_pend"].timeline).toHaveLength(1);
+    expect(escalatedCalls()).toHaveLength(1);
+
+    alertState.mode = "success";
+    await checkTicketInactivityReminders();
+    expect(savedDocs["support_tickets/tk_pend"].pendingEscalationAlertId).toBeNull();
+    expect(savedDocs["support_tickets/tk_pend"].escalationAlertSentEventId).toBe(eventId);
+    expect(savedDocs["support_tickets/tk_pend"].assignedTo.tier).toBe("brand_support");
+    expect(savedDocs["support_tickets/tk_pend"].timeline).toHaveLength(1);
+    expect(escalatedCalls()).toHaveLength(2);
+  });
+
+  it("pending retry defers the next hop instead of escalating twice in one tick", async () => {
+    const eventId = "auto_esc_tk_defer_branch_brand_support";
+    seedTicket("tk_defer", {
+      status: "escalated",
+      assignedTo: { tier: "brand_support" },
+      escalationTier: "brand_support",
+      timeline: [
+        {
+          id: eventId,
+          action: "auto_escalated_to_brand_support",
+          actorId: "system",
+          timestamp: new Date(now - 130 * MIN).toISOString(),
+        },
+      ],
+      pendingEscalationAlertId: eventId,
+      pendingEscalationTier: "brand_support",
+      // Past the brand_support SLA too — must still only retry the alert.
+      lastActivityAt: new Date(now - 130 * MIN).toISOString(),
+    });
+    await checkTicketInactivityReminders();
+    const doc = savedDocs["support_tickets/tk_defer"];
+    expect(escalatedCalls()).toHaveLength(1);
+    expect(doc.assignedTo.tier).toBe("brand_support");
+    expect(doc.timeline).toHaveLength(1);
+    expect(doc.pendingEscalationAlertId).toBeNull();
+  });
+});

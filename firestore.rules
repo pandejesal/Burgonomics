@@ -1732,9 +1732,20 @@ service cloud.firestore {
           && (!('lastMessageSender' in data)
             || data.lastMessageSender == 'System'
             // A raw uid is a display-neutral stamp used by room-creation
-            // fixtures/clients; it cannot impersonate a name.
+            // fixtures/clients; it cannot impersonate a name. The actual
+            // message document pins the sender against the stored profile at
+            // create, so the thread preview does not need a second (expensive)
+            // per-user lookup here — that lookup pushed this rule past the
+            // 1,000-expression evaluation budget.
             || data.lastMessageSender == request.auth.uid
-            || chatSenderNameIsOwn(data.get('lastMessageSender', null)))
+            || (data.lastMessageSender is string
+              && data.lastMessageSender.size() > 0
+              && !data.lastMessageSender.lower().matches('.*burgonomics support.*')
+              // Same identity rule as the message document: a stored profile
+              // name or the caller's exact role fallback. The blanket
+              // reserved-label blocklist rejected "Customer"/"Staff Member"
+              // previews, which the shipped getOrCreate* seeds write.
+              && chatSenderNameIsOwn(data.lastMessageSender)))
           && (!('lastMessageText' in data)
             || data.lastMessageText == null || data.lastMessageText is string)
           && (!('lastMessageAt' in data)
@@ -1749,7 +1760,12 @@ service cloud.firestore {
                 names.get(request.auth.uid, null) is string
                 && names.get(request.auth.uid, null).size() > 0
                 && !names.get(request.auth.uid, null).lower().matches('.*burgonomics support.*')
-                && !profileNameIsReserved(names.get(request.auth.uid, null))
+                // The caller's own entry must be THEIR name: a stored profile
+                // name, or the exact role fallback ("Customer" for a
+                // profile-less customer, "Staff Member" for branch staff, …).
+                // A blanket reserved-label blocklist rejected the documented
+                // profile-less customer fallback and broke every DM create.
+                && chatSenderNameIsOwn(names.get(request.auth.uid, null))
               ))
             && (isChannel || peerId == null || !(peerId in names) || (
               names.get(peerId, null) is string
@@ -1844,27 +1860,23 @@ service cloud.firestore {
       // SAME lastMessage-only field mask as the participant arm: it used to
       // be unmasked, so a brand client could rewrite membership/identity
       // fields on any thread (the setDoc-merge membership refresh shape).
-      allow update: if (isBrandOwner()
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-          'lastMessageText', 'lastMessageSender', 'lastMessageAt', 'updatedAt'
-        ]) && chatReplySenderIsOwn()) || (
-        isAuthenticated() && request.auth.uid in resource.data.participantIds &&
-        privilegedChatParticipantActive() &&
-        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-          'lastMessageText', 'lastMessageSender', 'lastMessageAt', 'updatedAt'
-        ]) && chatReplySenderIsOwn()
-      ) || (
-        hasRole(['support']) && 'support_team' in resource.data.participantIds &&
-        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-          'lastMessageText', 'lastMessageSender', 'lastMessageAt', 'updatedAt'
-        ]) && chatReplySenderIsOwn()
-      ) || (
-        // Branch channel reply-metadata refresh: same lastMessage-only mask
-        // as the participant/support arms, scoped to the outlet's channel.
-        isBranchOwner() && resource.data.branchId != null && ownsBranch(resource.data.branchId) &&
-        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-          'lastMessageText', 'lastMessageSender', 'lastMessageAt', 'updatedAt'
-        ]) && chatReplySenderIsOwn()
+      // HOIST the shared mask OUT of the role disjunction: repeating it in
+      // each arm multiplied the expression count and exhausted Firestore's
+      // 1,000-expression budget. The lastMessageSender value is only a preview
+      // string; the message document itself pins the real sender, so the
+      // update rule does not need a per-user name lookup here.
+      allow update: if request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+        'lastMessageText', 'lastMessageSender', 'lastMessageAt', 'updatedAt'
+      ]) && (
+        isBrandOwner() || (
+          isAuthenticated() && request.auth.uid in resource.data.participantIds &&
+          privilegedChatParticipantActive()
+        ) || (
+          hasRole(['support']) && 'support_team' in resource.data.participantIds
+        ) || (
+          // Branch channel reply-metadata refresh, scoped to the outlet.
+          isBranchOwner() && resource.data.branchId != null && ownsBranch(resource.data.branchId)
+        )
       );
       allow delete: if false;
     }

@@ -281,7 +281,15 @@ export async function createCashOrder(
       if (attemptRef) {
         const attempt = (await tx.get(attemptRef)).data();
         if (attempt) {
-          if (attempt.actorUid !== actorUid || attempt.requestHash !== requestHash || !attempt.receipt) {
+          // P2: the hash keys on attemptId, so it cannot by itself tell
+          // orders apart. A reused attemptId must never hand back another
+          // order's receipt — bind the replay to the requested orderId.
+          if (
+            attempt.actorUid !== actorUid ||
+            attempt.requestHash !== requestHash ||
+            !attempt.receipt ||
+            (attempt.orderId ?? attempt.receipt?.orderId) !== input.orderId
+          ) {
             throw new CashOrderError(409,"IDEMPOTENCY_CONFLICT","This checkout attempt already has a different receipt.");
           }
           return {...attempt.receipt,replayed:true} as CashOrderReceipt;
@@ -305,7 +313,27 @@ export async function createCashOrder(
         if (!existing.cashReceipt) {
           throw new CashOrderError(503, "RECEIPT_UNAVAILABLE", "Original receipt is unavailable.");
         }
+        if ((existing.cashReceipt as CashOrderReceipt).orderId !== input.orderId) {
+          throw new CashOrderError(
+            409,
+            "IDEMPOTENCY_CONFLICT",
+            "This order id was already used for a different order."
+          );
+        }
         return { ...(existing.cashReceipt as CashOrderReceipt), replayed: true };
+      }
+
+      // P2: a tip is never priced into this bill (totals/cashDuePaise come
+      // solely from computeSnapshotPricing), so accepting one would persist
+      // a promised tip nobody collects. Refuse it explicitly instead. This
+      // sits after the replay checks so a retry of an already-created
+      // receipt (whose hash includes tipAmount) can still recover it.
+      if (input.tipAmount !== undefined && input.tipAmount > 0) {
+        throw new CashOrderError(
+          422,
+          "TIP_UNSUPPORTED",
+          "Tips cannot be added to a cash order. Please remove the tip and retry."
+        );
       }
 
       // 2. The branch comes from the STORE link, and a client branchId must
@@ -776,7 +804,7 @@ export async function createCashOrder(
       // The idempotency marker carries `createdAt` (a Firestore Timestamp, not
       // a number) so the 30-day retention sweep can reap it; the replay window
       // itself is unchanged and still 30 days from this stamp.
-      if (attemptRef) tx.create(attemptRef, {actorUid, requestHash, receipt, createdAt:timestamp});
+      if (attemptRef) tx.create(attemptRef, {actorUid, requestHash, orderId: input.orderId, receipt, createdAt:timestamp});
       return receipt;
     });
   } catch (error: unknown) {

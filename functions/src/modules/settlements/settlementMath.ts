@@ -386,7 +386,14 @@ function isCashCompleted(order: any): boolean {
  * real zero-due bill, not an ambiguous amount.
  */
 function resolveBranchUpiAmount(order: any) {
-  const stamped = Number(order?.counterUpiCollectedPaise);
+  const raw = order?.counterUpiCollectedPaise;
+  // `Number(null)`/`Number("")` are 0: only a genuine number (or numeric
+  // string) may be read as a stamped zero. Null/empty/boolean is "not stamped"
+  // and must fall through to the legacy resolver, not book a ₹0 sale.
+  const stamped =
+    typeof raw === "number" || (typeof raw === "string" && raw.trim() !== "")
+      ? Number(raw)
+      : NaN;
   if (Number.isFinite(stamped) && stamped >= 0) {
     return { paise: Math.round(stamped), ambiguous: false, source: "counter_upi_stamp" };
   }
@@ -415,34 +422,69 @@ function collectedPaiseOf(order: any): number {
 function refundedPaiseOf(order: any): number {
   // ONLY processed refunds count. A pending or failed refund may reserve
   // `refundedTotalPaise`, but no money has returned to the customer.
+  const scalarRaw = Number(order?.refundedTotalPaise);
+  const scalar =
+    Number.isFinite(scalarRaw) && scalarRaw > 0 ? Math.round(scalarRaw) : 0;
+
   const processed = order?.settlementProcessedRefunds;
-  if (processed && typeof processed === "object" && !Array.isArray(processed)) {
-    const mapped = Object.values(processed).reduce(
-      (sum: number, v: any) => sum + (Number(v) || 0),
-      0
-    );
-    if (mapped > 0) return Math.max(0, Math.round(mapped));
-    // An EMPTY map on an order that carries a cumulative total means legacy
-    // refunds the map does not represent (the map is created lazily by the
-    // next refund). Only a proven SUCCESS status may vouch for that scalar:
-    // a failed/pending refund can leave the total non-zero while no money
-    // returned.
-    const refundStatus = String(
-      order?.refundStatus ?? order?.payment?.refundStatus ?? ""
-    ).toLowerCase();
-    const provenReturned =
-      refundStatus === "refunded" || refundStatus === "partially_refunded";
-    const legacyTotal = Number(order?.refundedTotalPaise);
-    return provenReturned && Number.isFinite(legacyTotal) && legacyTotal > 0
-      ? Math.round(legacyTotal)
+  const hasMap =
+    !!processed && typeof processed === "object" && !Array.isArray(processed);
+  const mapSum = hasMap
+    ? Object.values(processed).reduce((sum: number, v: any) => {
+        const n = Number(v);
+        return sum + (Number.isFinite(n) && n > 0 ? n : 0);
+      }, 0)
+    : 0;
+
+  // Legacy scalar receipt (`refundId` + `refundAmount` in rupees), mirroring
+  // razorpay.service / cancelRefundObligation.refundedPaiseOf: fold it in
+  // ONLY when a real refund id exists and the processed map does not already
+  // represent that id — otherwise max(scalar, mapSum + receipt) would
+  // double-count the same money. An id-less amount is not a receipt.
+  const scalarRefundId =
+    typeof order?.refundId === "string" && order.refundId.trim()
+      ? order.refundId.trim()
+      : null;
+  const scalarReceiptPaise =
+    typeof order?.refundAmount === "number" &&
+    Number.isFinite(order.refundAmount) &&
+    order.refundAmount > 0
+      ? Math.round(order.refundAmount * 100)
       : 0;
+  const unrepresentedScalar =
+    !!scalarRefundId &&
+    scalarReceiptPaise > 0 &&
+    !(hasMap && Object.prototype.hasOwnProperty.call(processed, scalarRefundId))
+      ? scalarReceiptPaise
+      : 0;
+
+  if (!hasMap) {
+    // Legacy orders captured before the processed-refund map existed only carry
+    // the cumulative total. The same capture/refund paths write it, and pending
+    // or failed refunds never increment it, so it is the best available record
+    // of money actually returned. The caller clamps it to the capture.
+    return Math.max(scalar, unrepresentedScalar);
   }
-  // Legacy orders captured before the processed-refund map existed only carry
-  // the cumulative total. The same capture/refund paths write it, and pending
-  // or failed refunds never increment it, so it is the best available record
-  // of money actually returned. The caller clamps it to the capture.
-  const legacy = Number(order?.refundedTotalPaise);
-  return Number.isFinite(legacy) && legacy > 0 ? Math.round(legacy) : 0;
+
+  if (mapSum > 0) {
+    // P1: the cumulative scalar can exceed the map when refunds landed before
+    // the map existed (pre-map refunds drop out of the map-only sum, so the
+    // branch would be overpaid). Take the larger of the scalar and
+    // map + unrepresented receipt, never their sum.
+    return Math.max(scalar, Math.round(mapSum) + unrepresentedScalar);
+  }
+
+  // An EMPTY map on an order that carries a cumulative total means legacy
+  // refunds the map does not represent (the map is created lazily by the
+  // next refund). Only a proven SUCCESS status may vouch for that scalar:
+  // a failed/pending refund can leave the total non-zero while no money
+  // returned.
+  const refundStatus = String(
+    order?.refundStatus ?? order?.payment?.refundStatus ?? ""
+  ).toLowerCase();
+  const provenReturned =
+    refundStatus === "refunded" || refundStatus === "partially_refunded";
+  return provenReturned ? Math.max(scalar, unrepresentedScalar) : 0;
 }
 
 function settlementPricingOf(order: any): any {
@@ -723,10 +765,27 @@ export function summarizeSettlementOrders(
         // delivery fee, but if one ever carried a fee the brand fronted, it is
         // recovered exactly like cash.
         if (!amountAmbiguous) {
-          cashCourierFeeExactPaise += courierFeePaiseOf(order);
+          // Same kept-ratio maths as completed cash below: a counter-UPI sale
+          // returned at the till (`refundedPaiseOf`) must not be commissioned
+          // on money the branch handed back, nor recover the full courier fee.
+          // Gross collected stays gross; only the base/fee shares shrink, and
+          // both accumulate exactly for the single month-end rounding point.
+          // No recorded return keeps ratio 1 — byte-identical maths.
+          const collectedBranchUpiPaise = amount.paise ?? 0;
+          const branchUpiRefundedPaise = Math.min(
+            collectedBranchUpiPaise,
+            refundedPaiseOf(order)
+          );
+          const branchUpiKeptRatio =
+            collectedBranchUpiPaise > 0
+              ? Math.max(0, collectedBranchUpiPaise - branchUpiRefundedPaise) /
+                collectedBranchUpiPaise
+              : 1;
+          cashCourierFeeExactPaise += courierFeePaiseOf(order) * branchUpiKeptRatio;
           const netFoodPaise = netFoodPaiseOf(order);
           if (netFoodPaise !== null) {
-            cashCommissionBaseExactPaise += netFoodPaise / (1 + GST_RATE);
+            cashCommissionBaseExactPaise +=
+              (netFoodPaise * branchUpiKeptRatio) / (1 + GST_RATE);
           }
         }
       } else {
@@ -799,10 +858,9 @@ export function summarizeSettlementOrders(
   const brandCommissionPaise = statementCommission.commissionPaise;
   const brandCommissionGstPaise = statementCommission.gstPaise;
   // The SAME helper on the counter base (cash + branch-UPI): one rounding point,
-  // same rate, separate line. Completed COD cash IS pro-rated by recorded cash
-  // hand-backs above (same kept-ratio maths as online refunds); branch-UPI
-  // counter sales are not — their returns ride cancelled orders, which never
-  // reach this point, so that tender's base is unchanged.
+  // same rate, separate line. Both counter tenders ARE pro-rated by recorded
+  // returns above (same kept-ratio maths as online refunds): a partially
+  // returned sale contributes only its kept share, a fully returned one none.
   const cashStatementCommission = brandCommissionForTotalNetFood(cashCommissionBaseExactPaise);
   const cashCommissionPaise = cashStatementCommission.commissionPaise;
   const cashCommissionGstPaise = cashStatementCommission.gstPaise;

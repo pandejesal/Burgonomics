@@ -387,29 +387,38 @@ export async function resolveStoreWrite(
     const branchSnap = await tx.get(db.collection("branches").doc(branchId));
     const branch = (branchSnap?.exists ? branchSnap.data() || {} : {}) as Record<string, any>;
 
-    // Mirrors the Partner `isStoreClosedByStaff` predicate: the branch's own
-    // override, a POS-staff "closed" status or an inactive branch all keep the
-    // outlet shut. The existing document's override is tested first and, when
-    // it is the marker in force, it supplies the provenance.
+    // Every closure keeps the gate shut, but only a genuine staff override
+    // takes staff ownership. A plain POS/inactive branch close
+    // (`acceptingOrdersStatus: "closed"` or `active: false`, no staff marker)
+    // must set `isOpen: false` WITHOUT stamping `storeStatusOverride`:
+    // promoting it (source "petpooja") makes `staffCloseOverrideInForce`
+    // treat it as a staff close, so the POS could never reopen the outlet.
+    // A Petpooja-sourced marker is POS-owned, not staff, and is not re-stamped.
     const existingMarker = existing.storeStatusOverride === true;
-    const branchMarker =
-      branch.storeStatusOverride === true ||
-      branch.acceptingOrdersStatus === "closed" ||
-      branch.active === false;
-    const closureInForce = existingMarker || branchMarker;
+    const branchMarker = branch.storeStatusOverride === true;
+    const plainBranchClose =
+      branch.acceptingOrdersStatus === "closed" || branch.active === false;
+    const closureInForce = existingMarker || branchMarker || plainBranchClose;
+    const existingStaffMarker =
+      existingMarker && existing.storeStatusSource !== "petpooja";
+    const branchStaffMarker =
+      branchMarker && branch.storeStatusSource !== "petpooja";
+    const staffOverrideInForce = existingStaffMarker || branchStaffMarker;
     if (closureInForce) {
       // A closed outlet cannot be reopened by a directory edit. The three
-      // server-owned fields come ONLY from the marker that triggered the
-      // closure; a caller-supplied storeStatus* key never survives the scrub.
-      const provenance = existingMarker ? existing : branch;
+      // server-owned fields come ONLY from the genuine staff marker in force;
+      // a caller-supplied storeStatus* key never survives the scrub.
       finalDoc.isOpen = false;
-      finalDoc.storeStatusOverride = true;
-      finalDoc.storeStatusSource =
-        typeof provenance.storeStatusSource === "string"
-          ? provenance.storeStatusSource
-          : "manual";
-      finalDoc.storeStatusUpdatedAt =
-        provenance.storeStatusUpdatedAt ?? FieldValue.serverTimestamp();
+      if (staffOverrideInForce) {
+        const provenance = existingStaffMarker ? existing : branch;
+        finalDoc.storeStatusOverride = true;
+        finalDoc.storeStatusSource =
+          typeof provenance.storeStatusSource === "string"
+            ? provenance.storeStatusSource
+            : "manual";
+        finalDoc.storeStatusUpdatedAt =
+          provenance.storeStatusUpdatedAt ?? FieldValue.serverTimestamp();
+      }
     }
 
     // Full replacement, not a merge: no stale private field may survive.

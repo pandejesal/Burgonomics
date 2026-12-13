@@ -571,7 +571,11 @@ async function resolveCatalogLines(order: any): Promise<PosCatalogLine[]> {
 
     let variation: PosCatalogLine["variation"];
     const addons: PosAddonRow[] = [];
-    let unitPrice = catalogPrice;
+    // Order-independent pricing: base is the variation's absolute price when
+    // selected, else the catalog base; add-on prices always add on top,
+    // regardless of selection order (a variation must never discard them).
+    let variationAbsolute: number | undefined;
+    let addonPriceTotal = 0;
 
     for (const selection of selections) {
       const match = selection.id ? optionIndex.get(selection.id) : undefined;
@@ -600,7 +604,7 @@ async function resolveCatalogLines(order: any): Promise<PosCatalogLine[]> {
           name: String(option?.name ?? selection.name ?? ""),
         };
         // The variation's absolute price is the line base (not base + delta).
-        if (Number.isFinite(absolute) && absolute >= 0) unitPrice = absolute;
+        if (Number.isFinite(absolute) && absolute >= 0) variationAbsolute = absolute;
       } else {
         const posGroupId = Number(group?.posGroupId);
         const posId = String(option?.id ?? "").trim();
@@ -620,10 +624,11 @@ async function resolveCatalogLines(order: any): Promise<PosCatalogLine[]> {
           name: String(option?.name ?? selection.name ?? ""),
           price: addonPrice,
         });
-        unitPrice += addonPrice;
+        addonPriceTotal += addonPrice;
       }
     }
 
+    const unitPrice = (variationAbsolute ?? catalogPrice) + addonPriceTotal;
     return {
       unitPrice: Math.round(Math.max(0, unitPrice) * 100) / 100,
       ...(posItemId ? { posItemId } : {}),
@@ -1629,6 +1634,12 @@ export async function pushKotForServerCashOrderOnCreate(
  *   - a genuinely new failure (no acceptance left, the push never landed) is a
  *     new decision and stays resolvable.
  *
+ * `printed` binds the same generation claim (`petpoojaResolvedGeneration`) and
+ * is terminal coverage for that acceptance: a later or racing `retry` sees the
+ * recorded `printed` resolution as a conflict and is refused. Legacy printed
+ * rows written without a generation claim are recognised from the resolution
+ * plus their recorded acceptance marker.
+ *
  * The caller is branch-scoped: a Branch-A staff member cannot resolve Branch-B's
  * ticket.
  */
@@ -1638,6 +1649,32 @@ const resolveRetryInFlight = new Set<string>();
 
 /** How long a durable resolve-retry claim blocks another instance. */
 const RESOLVE_RETRY_CLAIM_TTL_MS = 2 * 60 * 1000;
+
+/**
+ * Same-instance per-order resolve lock: a `printed` and a `retry` decision for
+ * the same order must serialise here so exactly one wins and the loser
+ * re-reads the winner's recorded resolution (and is refused as a conflict)
+ * instead of both acting on the same stale pre-read. Cross-instance, the
+ * transactions in each lane re-check coverage/conflicts on a fresh read.
+ */
+const resolveLockByOrder = new Map<string, Promise<void>>();
+
+async function withResolveOrderLock<T>(orderId: string, fn: () => Promise<T>): Promise<T> {
+  const previous = resolveLockByOrder.get(orderId) ?? Promise.resolve();
+  let release!: () => void;
+  const mine = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chain = previous.then(() => mine);
+  resolveLockByOrder.set(orderId, chain);
+  await previous.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (resolveLockByOrder.get(orderId) === chain) resolveLockByOrder.delete(orderId);
+  }
+}
 
 /** The acceptance counter on the order, as a number (absent ⇒ 0). */
 function acceptanceGenerationOf(order: any): number {
@@ -1675,6 +1712,17 @@ export interface ResolveKotResult {
 }
 
 export async function resolvePetpoojaKotAmbiguity(
+  orderId: string,
+  resolution: "printed" | "retry",
+  caller: StaffCaller,
+  options?: { idempotencyToken?: string }
+): Promise<ResolveKotResult> {
+  return withResolveOrderLock(orderId, () =>
+    resolvePetpoojaKotAmbiguityInternal(orderId, resolution, caller, options)
+  );
+}
+
+async function resolvePetpoojaKotAmbiguityInternal(
   orderId: string,
   resolution: "printed" | "retry",
   caller: StaffCaller,
@@ -1740,12 +1788,33 @@ export async function resolvePetpoojaKotAmbiguity(
   }
 
   /**
-   * True when this exact acceptance was already covered by a `retry` decision,
-   * so sending again would print the food twice. This is the cross-process half
-   * of the double-tap guard: it survives the in-flight lease, a dropped
-   * response, and a client that retries blindly.
+   * True when a recorded staff decision has already covered the acceptance
+   * generation currently on the order. `printed` is TERMINAL coverage: it is
+   * recognised from the resolution plus the acceptance it recorded (legacy
+   * rows written before `printed` bound a generation carry
+   * `petpoojaAcceptedNoId: true` with no resolved generation, and must still
+   * block any later retry), or from an explicitly covered generation.
+   */
+  const generationCoversAcceptance = (d: any): boolean =>
+    resolvedGenerationOf(d) >= 0 && resolvedGenerationOf(d) >= acceptanceGenerationOf(d);
+
+  const printedAlreadyCovered = (d: any): boolean =>
+    d?.petpoojaResolution === "printed" &&
+    (hasPosAcceptance(d) || generationCoversAcceptance(d));
+
+  const retryGenerationCovered = (d: any): boolean =>
+    d?.petpoojaResolution === "retry" && hasPosAcceptance(d) && generationCoversAcceptance(d);
+
+  /**
+   * True when this exact acceptance was already covered by a staff decision
+   * (`printed` or `retry`), so sending again would print the food twice. This
+   * is the cross-process half of the double-tap guard: it survives the
+   * in-flight lease, a dropped response, and a client that retries blindly.
    */
   const retryAlreadyCovered = (d: any): boolean => {
+    // A staff-confirmed print is terminal: the ticket is at the POS, so no
+    // later retry may clear the dedupe and POST a second KOT.
+    if (printedAlreadyCovered(d)) return true;
     if (!hasPosAcceptance(d)) return false;
     if (d?.petpoojaResolution !== "retry") return false;
     // An explicit client token identifies ONE decision: replaying it is the same
@@ -1754,8 +1823,41 @@ export async function resolvePetpoojaKotAmbiguity(
     // an earlier decision already covered — otherwise re-sending with a fresh
     // token would reprint the food. Coverage is decided by the generation.
     if (idempotencyToken && d?.petpoojaResolveToken === idempotencyToken) return true;
-    return resolvedGenerationOf(d) >= acceptanceGenerationOf(d) && resolvedGenerationOf(d) >= 0;
+    return generationCoversAcceptance(d);
   };
+
+  /**
+   * The recorded resolution when it CONFLICTS with the requested one: the
+   * recorded decision already covers the current acceptance (or, for an
+   * in-flight inline retry claim, is actively sending the one authorised
+   * push). A different resolution recorded against an acceptance that has
+   * since been superseded by an UNCOVERED new generation is a genuinely new
+   * decision and does not conflict. Runs for resolvable id-less rows too —
+   * a `printed` row reads resolvable (`petpoojaAcceptedNoId`) yet must refuse
+   * a retry, never silently re-push.
+   */
+  const conflictingResolution = (d: any): string | null => {
+    const recorded = d?.petpoojaResolution;
+    if (!recorded || recorded === resolution) return null;
+    if (recorded === "printed" && printedAlreadyCovered(d)) return recorded;
+    if (recorded === "retry" && retryGenerationCovered(d)) return recorded;
+    if (recorded === "retry" && resolution === "printed") {
+      const claimedAt = Number(d?.petpoojaResolveRetryAt);
+      if (
+        Number.isFinite(claimedAt) &&
+        claimedAt > 0 &&
+        Date.now() - claimedAt < RESOLVE_RETRY_CLAIM_TTL_MS
+      ) {
+        return recorded;
+      }
+    }
+    return null;
+  };
+
+  const conflictError = (recorded: string): Error =>
+    new Error(
+      `Order ${orderId} was already resolved as "${recorded}" — it cannot now be resolved as "${resolution}"`
+    );
 
   if (!resolvable(order as any)) {
     // Idempotent replay: the SAME resolution already recorded on this order is
@@ -1790,6 +1892,27 @@ export async function resolvePetpoojaKotAmbiguity(
       `Order ${orderId} is not parked for reconciliation — nothing to resolve`
     );
   }
+  // Resolvable rows can still carry a settled conflicting decision: a
+  // staff-confirmed `printed` leaves `petpoojaAcceptedNoId: true`, which
+  // `resolvable()` admits, so the different-resolution guard above (behind
+  // `!resolvable`) never ran for it. Run it here too — `printed` vs `retry`
+  // on the same acceptance is refused, never silently re-pushed.
+  const preReadConflict = conflictingResolution(order as any);
+  if (preReadConflict) throw conflictError(preReadConflict);
+
+  // Idempotent replay of the SAME terminal decision: already confirmed
+  // printed for this acceptance — report it, write nothing, send nothing.
+  if (resolution === "printed" && printedAlreadyCovered(order as any)) {
+    return {
+      resolved: "printed",
+      orderId,
+      pushed: false,
+      reused: true,
+      acceptanceGeneration: acceptanceGenerationOf(order),
+      ...(idempotencyToken ? { idempotencyToken } : {}),
+    };
+  }
+
   if ((order as any).petpoojaOrderId && resolution === "retry") {
     throw new Error(
       `Order ${orderId} carries a POS order id (${(order as any).petpoojaOrderId}) — the ticket is already registered; confirm it as printed instead of retrying`
@@ -1826,28 +1949,70 @@ export async function resolvePetpoojaKotAmbiguity(
   };
 
   // --- printed: keep the acceptance dedupe, the ticket IS at the POS ---------
+  // `printed` is a TERMINAL coverage state: it binds the acceptance generation
+  // it confirms (`petpoojaResolvedGeneration`), exactly like a retry binds the
+  // generation it consumed. Without that claim a later retry read the row as a
+  // fresh resolvable id-less acceptance and POSTed a second KOT.
   if (resolution === "printed") {
-    await orderDoc.ref.set(
-      {
-        ...evidence,
-        petpoojaStatus: "synced",
-        petpoojaSyncStatus: "synced",
-        // A human looked at the outlet and confirmed the ticket. That is real
-        // print evidence (unlike a relay ACK), so it is recorded as such — and
-        // attributed, never dressed up as a printer acknowledgement.
-        kotPrinted: true,
-        kotPrintedAt: now,
-        kotPrintedSource: "staff_confirmed",
-        kotSyncFailed: false,
-        petpoojaAcceptedNoId: true,
-        petpoojaAcceptedNoIdSource:
-          (order as any).petpoojaAcceptedNoIdSource || "staff_confirmed_print",
-        lastPetpoojaError: null,
-        petpoojaPushClaimedAt: null,
-        petpoojaClaimedAt: null,
-      },
-      { merge: true }
-    );
+    const printedFields = (d: any): Record<string, any> => ({
+      ...evidence,
+      petpoojaStatus: "synced",
+      petpoojaSyncStatus: "synced",
+      // A human looked at the outlet and confirmed the ticket. That is real
+      // print evidence (unlike a relay ACK), so it is recorded as such — and
+      // attributed, never dressed up as a printer acknowledgement.
+      kotPrinted: true,
+      kotPrintedAt: now,
+      kotPrintedSource: "staff_confirmed",
+      kotSyncFailed: false,
+      petpoojaAcceptedNoId: true,
+      petpoojaAcceptedNoIdSource: d?.petpoojaAcceptedNoIdSource || "staff_confirmed_print",
+      // Bind this decision to the acceptance it confirms, and cancel any
+      // pending retry cover: no later decision may treat this acceptance as
+      // uncovered again.
+      petpoojaAcceptanceGeneration: acceptanceGenerationOf(d),
+      petpoojaResolvedGeneration: acceptanceGenerationOf(d),
+      petpoojaRetryCoversNextAcceptance: false,
+      ...(idempotencyToken ? { petpoojaResolveToken: idempotencyToken } : {}),
+      lastPetpoojaError: null,
+      petpoojaPushClaimedAt: null,
+      petpoojaClaimedAt: null,
+      petpoojaResolveRetryAt: null,
+    });
+
+    // Transactional when available: re-read inside the transaction so a
+    // concurrent retry that claimed first wins and this `printed` is refused
+    // (and vice versa in the retry lane), instead of both overwriting the
+    // other's recorded resolution from the same stale pre-read.
+    if (db && typeof (db as any).runTransaction === "function") {
+      const outcome: any = await (db as any).runTransaction(async (tx: any) => {
+        const fresh = await tx.get(orderDoc.ref);
+        const d = (fresh.exists ? fresh.data() : undefined) as any;
+        if (!d) return { missing: true as const };
+        await assertOrderBranchAccess(caller, d);
+        const conflict = conflictingResolution(d);
+        if (conflict) return { conflictRecorded: conflict };
+        if (printedAlreadyCovered(d)) return { alreadyPrinted: true as const };
+        if (!resolvable(d)) return { notParked: true as const, recorded: d.petpoojaResolution };
+        tx.set(orderDoc.ref, printedFields(d), { merge: true });
+        return { claimed: true as const, generation: acceptanceGenerationOf(d) };
+      });
+      if (outcome?.missing) throw new Error(`Order ${orderId} does not exist`);
+      if (outcome?.conflictRecorded) throw conflictError(outcome.conflictRecorded);
+      if (outcome?.notParked) {
+        if (outcome.recorded) throw conflictError(outcome.recorded);
+        throw new Error(`Order ${orderId} is not parked for reconciliation — nothing to resolve`);
+      }
+      return {
+        resolved: "printed",
+        orderId,
+        ...(outcome?.alreadyPrinted ? { pushed: false, reused: true } : {}),
+        acceptanceGeneration: outcome?.generation ?? acceptanceGenerationOf(order),
+        ...(idempotencyToken ? { idempotencyToken } : {}),
+      };
+    }
+
+    await orderDoc.ref.set(printedFields(order), { merge: true });
     return {
       resolved: "printed",
       orderId,
@@ -1937,6 +2102,13 @@ export async function resolvePetpoojaKotAmbiguity(
             if (!d) return { missing: true as const };
             await assertOrderBranchAccess(caller, d);
             if (d.petpoojaOrderId) return { alreadyRegistered: true as const };
+            // A concurrent `printed` that landed first is a conflicting
+            // terminal decision, not a covered retry: refuse it rather than
+            // clearing the dedupe and POSTing a second KOT. Checked before
+            // `notParked`/`alreadyCovered` so the loser is refused, not
+            // silently answered as a replay.
+            const txConflict = conflictingResolution(d);
+            if (txConflict) return { conflictRecorded: txConflict };
             if (!resolvable(d)) return { notParked: true as const };
             if (d.petpoojaAcceptedNoId !== true) return { resolvedElsewhere: true as const };
             // Re-check INSIDE the transaction: a concurrent identical decision
@@ -1999,6 +2171,7 @@ export async function resolvePetpoojaKotAmbiguity(
         : { noTransaction: true as const };
 
     if (outcome?.missing) throw new Error(`Order ${orderId} does not exist`);
+    if (outcome?.conflictRecorded) throw conflictError(outcome.conflictRecorded);
     if (outcome?.alreadyRegistered) {
       throw new Error(
         `Order ${orderId} carries a POS order id — the ticket is already registered; confirm it as printed instead of retrying`

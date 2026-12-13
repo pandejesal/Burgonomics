@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
  */
 
 const harness = vi.hoisted(() => {
+  const DELETE_SENTINEL = "DELETE_SENTINEL";
   const docs: Record<string, any> = {};
   const reads: string[] = [];
   const writes: Array<{ path: string; data: any; options: any }> = [];
@@ -33,7 +34,12 @@ const harness = vi.hoisted(() => {
         throw new Error("mirror unavailable");
       }
       writes.push({ path, data, options });
-      docs[path] = { ...(docs[path] || {}), ...data };
+      const next = { ...(docs[path] || {}) };
+      for (const [key, value] of Object.entries(data)) {
+        if (value === DELETE_SENTINEL) delete next[key];
+        else next[key] = value;
+      }
+      docs[path] = next;
     },
   });
 
@@ -61,11 +67,11 @@ const harness = vi.hoisted(() => {
     }),
   };
 
-  return { docs, reads, writes, queryReads, failPrivate, failMirrorOnce, mockDb, writer };
+  return { docs, reads, writes, queryReads, failPrivate, failMirrorOnce, mockDb, writer, DELETE_SENTINEL };
 });
 
 vi.mock("firebase-admin", () => {
-  const FieldValue = { serverTimestamp: () => "MOCK_TIMESTAMP" };
+  const FieldValue = { serverTimestamp: () => "MOCK_TIMESTAMP", delete: () => harness.DELETE_SENTINEL };
   const firestoreFn: any = vi.fn(() => harness.mockDb);
   firestoreFn.FieldValue = FieldValue;
   return {
@@ -90,8 +96,10 @@ vi.mock("firebase-admin/storage", async () => (await __adminModules()).storage);
 vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appCheck);
 
 import {
+  branchSecretRestIdPatch,
   findStoreIdsByPrivateOutletId,
   mirrorStoreOutletIds,
+  privateOutletIdPatch,
   readOutletIdFields,
   resolveStoreOutletIds,
 } from "../src/modules/stores/privateOutletIds";
@@ -187,6 +195,86 @@ describe("mirrorStoreOutletIds", () => {
   it("writes nothing when there is no private value to copy", async () => {
     expect(await mirrorStoreOutletIds("store_8", { name: "no links" }, { writer: harness.writer })).toEqual([]);
     expect(harness.writer.set).not.toHaveBeenCalled();
+  });
+});
+
+describe("explicit clears and out-of-order retries", () => {
+  it("patch builders emit delete sentinels only for present-but-empty fields", () => {
+    expect(privateOutletIdPatch({ partnerBranchId: "", petpoojaRestId: null })).toEqual({
+      partnerBranchId: harness.DELETE_SENTINEL,
+      petpoojaRestId: harness.DELETE_SENTINEL,
+    });
+    expect(branchSecretRestIdPatch({ petpoojaRestId: "  " })).toEqual({
+      petpoojaRestId: harness.DELETE_SENTINEL,
+    });
+    // Absent fields stay absent: a migrated doc must not wipe the private copy.
+    expect(privateOutletIdPatch({ name: "x" })).toEqual({});
+    expect(branchSecretRestIdPatch({ name: "x" })).toEqual({});
+  });
+
+  it("mirror propagates an unlink: private fields and branch_secrets restId are deleted", async () => {
+    harness.docs["admin_stores_private/store_clear"] = {
+      partnerBranchId: "branch_old", petpoojaRestId: "rest_old",
+    };
+    harness.docs["branch_secrets/branch_old"] = { petpoojaRestId: "rest_old", other: "keep" };
+    const paths = await mirrorStoreOutletIds("store_clear", {
+      partnerBranchId: "", petpoojaRestId: "",
+    });
+    expect(paths).toEqual([
+      "admin_stores_private/store_clear",
+      "branch_secrets/branch_old",
+    ]);
+    expect(harness.docs["admin_stores_private/store_clear"]).toEqual({});
+    expect(harness.docs["branch_secrets/branch_old"]).toEqual({ other: "keep" });
+  });
+
+  it("rotation strips the restId from the previous branch's secrets", async () => {
+    harness.docs["admin_stores_private/store_rot"] = {
+      partnerBranchId: "branch_old", petpoojaRestId: "rest_old",
+    };
+    harness.docs["branch_secrets/branch_old"] = { petpoojaRestId: "rest_old", other: "keep" };
+    await mirrorStoreOutletIds("store_rot", {
+      partnerBranchId: "branch_new", petpoojaRestId: "rest_new",
+    });
+    expect(harness.docs["branch_secrets/branch_old"]).toEqual({ other: "keep" });
+    expect(harness.docs["branch_secrets/branch_new"]).toEqual({ petpoojaRestId: "rest_new" });
+    expect(harness.docs["admin_stores_private/store_rot"]).toEqual({
+      partnerBranchId: "branch_new", petpoojaRestId: "rest_new",
+    });
+  });
+
+  it("a stale retry cannot resurrect ids the current public doc has moved past", async () => {
+    harness.docs["admin_stores/store_stale"] = {
+      partnerBranchId: "branch_new", petpoojaRestId: "rest_new",
+    };
+    harness.docs["admin_stores_private/store_stale"] = {
+      partnerBranchId: "branch_new", petpoojaRestId: "rest_new",
+    };
+    const paths = await mirrorStoreOutletIds("store_stale", {
+      partnerBranchId: "branch_old", petpoojaRestId: "rest_old",
+    });
+    expect(paths).toEqual([]);
+    expect(harness.docs["admin_stores_private/store_stale"]).toEqual({
+      partnerBranchId: "branch_new", petpoojaRestId: "rest_new",
+    });
+    expect(harness.docs).not.toHaveProperty("branch_secrets/branch_old");
+  });
+
+  it("resolve treats an explicit public clear as fresher than the private copy", async () => {
+    harness.docs["admin_stores_private/store_unlink"] = {
+      partnerBranchId: "branch_old", petpoojaRestId: "rest_old",
+    };
+    harness.docs["branch_secrets/branch_old"] = { petpoojaRestId: "rest_old" };
+    const result = await resolveStoreOutletIds("store_unlink", {
+      partnerBranchId: "", petpoojaRestId: null,
+    });
+    expect(result.branchId).toBeUndefined();
+    expect(result.restId).toBeUndefined();
+    expect(result.branchSource).toBe("none");
+    expect(result.restSource).toBe("none");
+    expect(result.refreshedPrivateCopy).toBe(true);
+    expect(harness.docs["admin_stores_private/store_unlink"]).toEqual({});
+    expect(harness.docs["branch_secrets/branch_old"]).toEqual({});
   });
 });
 

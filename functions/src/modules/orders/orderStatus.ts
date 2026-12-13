@@ -21,8 +21,10 @@ import {
   cashCompletionAuditRecord,
   cashCompletionAuditRef,
   cashCompletionFlagPatch,
+  cashCompletionPendingCorrectionInTx,
   logCashCompletionAfterStatement,
   type CashCompletionAfterStatement,
+  type CashCompletionPendingCorrection,
 } from "../settlements/cashCompletion";
 import { counterCashCollectedPatch } from "./counterCash.service";
 import { cashCollectedPatch } from "./deliveryHandover.service";
@@ -33,8 +35,10 @@ import {
   counterUpiCompletionAuditRef,
   counterUpiCompletionFlagPatch,
   counterUpiCompletionPatch,
+  counterUpiCompletionPendingCorrectionInTx,
   logCounterUpiCompletionAfterStatement,
   type CounterUpiCompletionAfterStatement,
+  type CounterUpiCompletionPendingCorrection,
 } from "../settlements/counterUpiCompletion";
 
 /**
@@ -167,6 +171,18 @@ export interface BumpOrderStatusParams {
    * sees it, and the cancel loses — money and kitchen state stay consistent.
    */
   onlyIfUnpaid?: boolean;
+  /**
+   * Expiry-worker acceptance guard, honoured inside the `onlyIfUnpaid`
+   * transaction check: called with the FRESH transactional snapshot and
+   * returns a reason string when live fulfilment (rider assignment, POS/KOT
+   * acceptance, an in-flight booking claim) already owns the order. A
+   * non-null reason refuses the cancel with ORDER_ALREADY_ACCEPTED, so an
+   * acceptance landing after the caller's pre-cancel re-read — in the window
+   * before this transaction commits — still wins. Keeping the predicate with
+   * the caller (a callback, not an import) avoids a circular dependency:
+   * expireUnpaidOrders already imports bumpOrderStatus.
+   */
+  acceptanceGuard?: (freshOrder: any) => string | null;
 }
 
 /** True when the order presents a live carrier booking (any provider). */
@@ -318,6 +334,8 @@ export async function bumpOrderStatus(params: BumpOrderStatusParams) {
   }
   let statementFlag: CashCompletionAfterStatement | null = null;
   let counterUpiStatementFlag: CounterUpiCompletionAfterStatement | null = null;
+  let cashPending: CashCompletionPendingCorrection | null = null;
+  let counterUpiPending: CounterUpiCompletionPendingCorrection | null = null;
   await db.runTransaction(async (tx) => {
     const live = await tx.get(orderRef);
     if (!live.exists) {
@@ -361,10 +379,14 @@ export async function bumpOrderStatus(params: BumpOrderStatusParams) {
     // expectedStatus; the server stores uppercase Delivery codes like
     // READY_TO_SERVE/PICKED_UP, so the raw compare rejected nearly every
     // accompanied bump. Compare through the canonical vocabulary tables.
-    if (expected && !allowedExpectedCodes(expected, fulfillment).has(String(current.code || "").toUpperCase())) {
+    // Legacy docs store status as a bare string, so `current.code` is empty
+    // there; `currentCode` already folds in that raw code (see its derivation
+    // above), and comparing only `current.code` made every such order
+    // permanently STALE — unbumpable and uncancellable from staff screens.
+    if (expected && !allowedExpectedCodes(expected, fulfillment).has(currentCode)) {
       throw serviceError(
         "STALE_ORDER_STATUS",
-        `Order ${orderId} moved to ${current.code || "unknown"} since the screen loaded; refresh before acting`,
+        `Order ${orderId} moved to ${currentCode || "unknown"} since the screen loaded; refresh before acting`,
         409,
       );
     }
@@ -419,6 +441,18 @@ export async function bumpOrderStatus(params: BumpOrderStatusParams) {
           409,
         );
       }
+      // P2: re-evaluate the caller's rider/KOT acceptance signals on THIS
+      // fresh snapshot, not only on the caller's earlier re-read. An
+      // acceptance landing between that read and this commit must refuse the
+      // cancel here, where the transaction makes it atomic.
+      const acceptanceReason = params.acceptanceGuard?.(freshOrder);
+      if (acceptanceReason) {
+        throw serviceError(
+          "ORDER_ALREADY_ACCEPTED",
+          `Order ${orderId} already has live rider/kitchen acceptance (${acceptanceReason}); refusing to cancel it`,
+          409,
+        );
+      }
     }
     if (canonical === "cancelled") {
       // r2 P1: persist the POS-cancel intent WITH the status transition. A crash
@@ -451,12 +485,22 @@ export async function bumpOrderStatus(params: BumpOrderStatusParams) {
         } catch (err: any) {
           console.error(`[Settlements] Statement check failed for counter hand-over ${orderId}:`, err?.message || err);
         }
+        try {
+          cashPending = await cashCompletionPendingCorrectionInTx(tx, freshOrder, completedAtMs, orderRef.id);
+        } catch (err: any) {
+          console.error(`[Settlements] Pending-correction check failed for counter hand-over ${orderId}:`, err?.message || err);
+        }
       }
       if (counterUpiPatch) {
         try {
           counterUpiStatementFlag = await counterUpiCompletionAfterStatementInTx(tx, freshOrder, completedAtMs, orderRef.id);
         } catch (err: any) {
           console.error(`[Settlements] Statement check failed for counter-UPI hand-over ${orderId}:`, err?.message || err);
+        }
+        try {
+          counterUpiPending = await counterUpiCompletionPendingCorrectionInTx(tx, freshOrder, completedAtMs, orderRef.id);
+        } catch (err: any) {
+          console.error(`[Settlements] Pending-correction check failed for counter-UPI hand-over ${orderId}:`, err?.message || err);
         }
       }
       // All transactional reads are done; only now queue writes.
@@ -466,6 +510,7 @@ export async function bumpOrderStatus(params: BumpOrderStatusParams) {
           Object.assign(writePayload, cashCompletionFlagPatch(statementFlag));
           tx.set(cashCompletionAuditRef(statementFlag), cashCompletionAuditRecord(statementFlag));
         }
+        if (cashPending) tx.set(cashPending.ref, cashPending.data, { merge: true });
       }
       if (counterUpiPatch) {
         Object.assign(writePayload, counterUpiPatch);
@@ -473,6 +518,7 @@ export async function bumpOrderStatus(params: BumpOrderStatusParams) {
           Object.assign(writePayload, counterUpiCompletionFlagPatch(counterUpiStatementFlag));
           tx.set(counterUpiCompletionAuditRef(counterUpiStatementFlag), counterUpiCompletionAuditRecord(counterUpiStatementFlag));
         }
+        if (counterUpiPending) tx.set(counterUpiPending.ref, counterUpiPending.data, { merge: true });
       }
     }
     // Brand-admin DELIVERED override on a COD delivery: branch callers are
@@ -494,11 +540,17 @@ export async function bumpOrderStatus(params: BumpOrderStatusParams) {
         } catch (err: any) {
           console.error(`[Settlements] Statement check failed for COD hand-over ${orderId}:`, err?.message || err);
         }
+        try {
+          cashPending = await cashCompletionPendingCorrectionInTx(tx, freshOrder, completedAtMs, orderRef.id);
+        } catch (err: any) {
+          console.error(`[Settlements] Pending-correction check failed for COD hand-over ${orderId}:`, err?.message || err);
+        }
         Object.assign(writePayload, deliveryCashPatch);
         if (statementFlag) {
           Object.assign(writePayload, cashCompletionFlagPatch(statementFlag));
           tx.set(cashCompletionAuditRef(statementFlag), cashCompletionAuditRecord(statementFlag));
         }
+        if (cashPending) tx.set(cashPending.ref, cashPending.data, { merge: true });
       }
     }
     tx.update(orderRef, writePayload);

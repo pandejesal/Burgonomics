@@ -272,8 +272,23 @@ export interface UnfulfillableCaptureRefundInput extends LateCaptureRefundInput 
   detail?: string;
 }
 
+/**
+ * Detail carried by BOTH pending-gateway outcomes. Exported so the capture
+ * gate can recognise a pending acceptance even from a legacy-shaped result
+ * without string-matching a copy of the literal.
+ */
+export const GATEWAY_PENDING_REFUND_DETAIL =
+  "gateway accepted the refund as pending; not settled yet";
+
 export type UnfulfillableCaptureOutcome =
   | { refunded: true; refundId: string; reused: boolean }
+  /**
+   * The gateway ACCEPTED the refund but has not settled it (`status:
+   * "pending"`). Not a failure and not money returned: the caller must leave
+   * the lane `refund_pending` so the settlement webhook — or a later bank
+   * failure — is resumed under the SAME refund identity.
+   */
+  | { refunded: false; pending: true; refundId: string; reused: boolean; detail: string }
   | { refunded: false; detail: string };
 
 /** Deterministic, gateway-safe refund request id (8-128 chars [A-Za-z0-9_-]). */
@@ -945,7 +960,7 @@ export async function refundLateCaptureOnCancelledOrder(
       return {
         refunded: false,
         reason: "refund_refused",
-        detail: "gateway accepted the refund as pending; not settled yet",
+        detail: GATEWAY_PENDING_REFUND_DETAIL,
         parkReason: "late_capture_refund_pending",
         refundAttempts: pendingAttempts,
       };
@@ -1274,6 +1289,16 @@ export async function refundUnfulfillableCapture(
               lastError: refundId
                 ? `gateway_pending:${refundId}`.slice(0, 300)
                 : "gateway_pending",
+              // Preserve the gate claim fence: this lane write must never
+              // strip the current owner's token (see captureFulfillment).
+              ...(typeof (rawFreshGate as any)?.capturedClaimToken === "string" &&
+              (rawFreshGate as any).capturedClaimToken
+                ? { capturedClaimToken: (rawFreshGate as any).capturedClaimToken }
+                : {}),
+              ...(typeof (rawFreshGate as any)?.capturedClaimedAtMs === "number" &&
+              (rawFreshGate as any).capturedClaimedAtMs > 0
+                ? { capturedClaimedAtMs: (rawFreshGate as any).capturedClaimedAtMs }
+                : {}),
             },
             captureFulfillmentState: "refund_pending",
           },
@@ -1312,9 +1337,15 @@ export async function refundUnfulfillableCapture(
         orderId,
         razorpayPaymentId,
       }).catch(() => undefined);
+      // Structural pending (identity stays the `unful_…`/`latecap_…` request id
+      // minted above): the capture gate must park the lane at `refund_pending`,
+      // never overwrite it as `refund_failed`.
       return {
         refunded: false,
-        detail: "gateway accepted the refund as pending; not settled yet",
+        pending: true,
+        refundId,
+        reused,
+        detail: GATEWAY_PENDING_REFUND_DETAIL,
       };
     }
     await captureErrorSnapshot({

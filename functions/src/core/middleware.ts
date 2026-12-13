@@ -2,7 +2,7 @@ import { Request, Response, NextFunction } from "express";
 import { auth, db } from "./firebase";
 import { config } from "../config/env";
 import { timingSafeEqual } from "./security";
-import { extractPetpoojaWebhookRestId } from "../modules/petpooja/webhookAudit";
+import { extractPetpoojaRestIdDetailed } from "../modules/petpooja/webhookAudit";
 import { extractMenuRestId } from "../modules/petpooja/menuSyncWebhook";
 import type { Transaction } from "firebase-admin/firestore";
 import type { DecodedIdToken } from "firebase-admin/auth";
@@ -784,7 +784,17 @@ export function verifyPetpoojaAuth(req: Request, res: Response, next: NextFuncti
   // `restaurants[0].details.menusharingcode`. Without the same fallback the
   // handler uses, a configured per-outlet token can never resolve on menu-sync
   // and every push falls back to the global token (or 401).
-  const restId = extractPetpoojaWebhookRestId(req.body) ?? extractMenuRestId(req.body);
+  const extraction = extractPetpoojaRestIdDetailed(req.body);
+  if (extraction.conflict) {
+    // Two different outlet ids in one body: whichever one we picked, the other
+    // could be the outlet the handler acts on. Refuse before any handler runs.
+    console.warn(
+      "[Petpooja Auth] denied: payload carries conflicting outlet ids — fail-closed 401"
+    );
+    res.status(401).json({ error: "Unauthorized: conflicting Petpooja outlet ids" });
+    return;
+  }
+  const restId = extraction.restId ?? extractMenuRestId(req.body);
   const outletToken = restId ? config.petpooja.webhookTokens[restId] : undefined;
   const expectedToken = outletToken || config.petpooja.webhookSecret;
 

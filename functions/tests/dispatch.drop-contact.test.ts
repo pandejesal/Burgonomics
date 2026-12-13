@@ -234,6 +234,7 @@ function seedRealOrder(id: string, extra: Record<string, any> = {}) {
       lng: 72.5262,
     },
     status: "ready",
+    paymentChannel: "razorpay",
     paymentStatus: "paid",
     ...extra,
   };

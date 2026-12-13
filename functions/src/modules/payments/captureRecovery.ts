@@ -1819,11 +1819,18 @@ export async function recoverStuckCaptureFulfilments(
           else stats.skipped += 1;
           continue;
         }
-        if (outcome.outcome === "refund_failed" || outcome.outcome === "pending") {
+        if (
+          outcome.outcome === "refund_failed" ||
+          outcome.outcome === "pending" ||
+          outcome.outcome === "refund_pending"
+        ) {
           // `pending` here means a LIVE sibling owns the attempt (a lease
           // refusal), NOT a failure of ours: it must never be escalated, and it
-          // must never be re-labelled as an exhausted refund.
-          if (outcome.outcome === "pending") {
+          // must never be re-labelled as an exhausted refund. `refund_pending`
+          // is the same shape: the gateway accepted the refund and the probe
+          // was a no-op replay, so the lane stays resumable for settlement or
+          // bank failure — never escalated, never charged an attempt by us.
+          if (outcome.outcome === "pending" || outcome.outcome === "refund_pending") {
             stats.skipped += 1;
             continue;
           }
@@ -1964,9 +1971,11 @@ export async function recoverStuckCaptureFulfilments(
         await flagRecoveredCaptureCoupon(orderId, paymentId, CAPTURE_GATE_MAX_ATTEMPTS);
         continue;
       }
-      if (outcome.outcome === "pending") {
-        // Another actor took the lease while we looked: leave it alone. This is
-        // NOT a recovery failure and must never count toward a stall.
+      if (outcome.outcome === "pending" || outcome.outcome === "refund_pending") {
+        // Another actor took the lease while we looked — or the gateway
+        // accepted the refund as pending and it has not settled yet: leave
+        // the lane alone. This is NOT a recovery failure and must never
+        // count toward a stall.
         stats.skipped += 1;
         continue;
       }

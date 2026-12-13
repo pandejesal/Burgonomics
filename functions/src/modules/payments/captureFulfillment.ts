@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { settlementCaptureUnknown, isProviderConfirmedCapture, isManuallyConfirmedCapture } from "../settlements/settlementMath";
 import { COMPLETED_STATUS_CODES } from "../orders/orderStatus";
 import { db } from "../../core/firebase";
@@ -9,7 +10,10 @@ import {
   snapshotsById,
   type DocumentSnapshotLike,
 } from "../../core/utils/firestoreBatchReads";
-import { refundUnfulfillableCapture } from "./lateCaptureRefund";
+import {
+  GATEWAY_PENDING_REFUND_DETAIL,
+  refundUnfulfillableCapture,
+} from "./lateCaptureRefund";
 import { buildTerminalCaptureParkPayload } from "./reconciliation";
 import {
   assertOutletOpenForOnlineOrders,
@@ -71,6 +75,20 @@ export interface CaptureFulfillmentRecord {
   attempts?: number;
   /** Last known refund detail (gateway error / item list). */
   detail?: string;
+  /**
+   * Gateway refund id of an ACCEPTED-but-unsettled (`pending`) refund, written
+   * by the refund lane (`lateCaptureRefund.ts`). Its presence is how a resume
+   * knows the lane is probing a live gateway refund — a no-op replay — rather
+   * than making a new refund attempt.
+   */
+  refundId?: string;
+  /**
+   * Fencing token of the CURRENT claim owner (`claimGate` / resume lease).
+   * Only the holder may write the gate state; a takeover mints a new token,
+   * so a slow previous owner can no longer overwrite the takeover's verdict.
+   */
+  capturedClaimToken?: string;
+  capturedClaimedAtMs?: number;
   /** Why a compensation was decided ("item_unavailable" / "branch_closed"). */
   reason?: string;
   /** Last gateway error text while a refund keeps failing. */
@@ -90,6 +108,12 @@ export type CaptureFulfillmentOutcome =
   /** A compensation was recorded for this order: NEVER confirm. */
   | { outcome: "already_compensated"; state: CaptureFulfillmentState }
   | { outcome: "refunded"; refundId: string; reused: boolean }
+  /**
+   * The gateway ACCEPTED the compensation refund but has not settled it. The
+   * gate stays `refund_pending` (never `refund_failed`): not confirmable, not
+   * a failure, and resumable when the pending refund settles or fails.
+   */
+  | { outcome: "refund_pending"; refundId?: string; detail: string }
   | { outcome: "refund_failed"; detail: string }
   /** Budget spent: automation stopped, money still owed, a human owns it. */
   | { outcome: "refund_exhausted" };
@@ -226,6 +250,18 @@ function gateRecordOf(order: any): CaptureFulfillmentRecord | null {
     atMs: Number((raw as any).atMs) || 0,
     attempts: Number((raw as any).attempts) || 0,
     detail: typeof (raw as any).detail === "string" ? (raw as any).detail : undefined,
+    refundId:
+      typeof (raw as any).refundId === "string" && (raw as any).refundId
+        ? (raw as any).refundId
+        : undefined,
+    capturedClaimToken:
+      typeof (raw as any).capturedClaimToken === "string" && (raw as any).capturedClaimToken
+        ? (raw as any).capturedClaimToken
+        : undefined,
+    capturedClaimedAtMs:
+      typeof (raw as any).capturedClaimedAtMs === "number" && (raw as any).capturedClaimedAtMs > 0
+        ? (raw as any).capturedClaimedAtMs
+        : undefined,
     reason: typeof (raw as any).reason === "string" ? (raw as any).reason : undefined,
     lastError:
       typeof (raw as any).lastError === "string" ? (raw as any).lastError : undefined,
@@ -286,7 +322,7 @@ async function claimGate(args: {
   nowMs?: number;
 }): Promise<
   | { kind: "already_confirmed" }
-  | { kind: "claimed" }
+  | { kind: "claimed"; claimToken: string }
   | { kind: "fulfillable" }
   | { kind: "pending" }
   | { kind: "compensated"; state: CaptureFulfillmentState; paymentId?: string }
@@ -382,6 +418,8 @@ async function claimGate(args: {
       return { kind: "pending" } as const;
     }
 
+    const claimToken = randomUUID();
+    const claimedAtMs = Date.now();
     tx.set(
       args.orderRef,
       {
@@ -389,14 +427,16 @@ async function claimGate(args: {
         captureFulfillment: {
           state: "checking",
           paymentId: args.razorpayPaymentId,
-          atMs: Date.now(),
+          atMs: claimedAtMs,
+          capturedClaimToken: claimToken,
+          capturedClaimedAtMs: claimedAtMs,
         },
         captureFulfillmentState: "checking",
         updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
-    return { kind: "claimed" } as const;
+    return { kind: "claimed", claimToken } as const;
   })) as any;
 }
 
@@ -414,28 +454,61 @@ async function recordGateState(args: {
   reason?: string;
   lastError?: string;
   attempts?: number;
+  refundId?: string;
+  /**
+   * Fencing token of the claim owner. When supplied, the write runs in a
+   * transaction and lands ONLY if the stored record still carries this exact
+   * token for this payment — a takeover (new token) fences the stale owner
+   * out. A legacy record without a token refuses a tokened write (the claim
+   * paths that mint tokens are `claimGate`/`claimResumeLease`, never this
+   * writer); an unfenced caller may not write over a fenced record either.
+   * The token fields are always carried through, never overwritten here.
+   */
+  claimToken?: string;
 }): Promise<boolean> {
+  const payload = (existing: CaptureFulfillmentRecord | null) => ({
+    captureFulfillment: {
+      state: args.state,
+      paymentId: args.razorpayPaymentId,
+      atMs: Date.now(),
+      ...(typeof args.attempts === "number" ? { attempts: args.attempts } : {}),
+      ...(args.detail ? { detail: args.detail.slice(0, 300) } : {}),
+      ...(args.reason ? { reason: args.reason } : {}),
+      ...(args.lastError ? { lastError: args.lastError.slice(0, 300) } : {}),
+      ...(args.refundId ? { refundId: args.refundId } : {}),
+      ...(existing?.capturedClaimToken
+        ? { capturedClaimToken: existing.capturedClaimToken }
+        : {}),
+      ...(existing?.capturedClaimedAtMs
+        ? { capturedClaimedAtMs: existing.capturedClaimedAtMs }
+        : {}),
+    },
+    // MIRROR of the state at the TOP level. Firestore's automatic index
+    // covers a top-level field, and the recovery sweep needs an
+    // equality-scannable key with NO composite index. The nested record
+    // stays the authority for every decision.
+    captureFulfillmentState: args.state,
+    updatedAt: FieldValue.serverTimestamp(),
+  });
   try {
-    await args.orderRef.set(
-      {
-        captureFulfillment: {
-          state: args.state,
-          paymentId: args.razorpayPaymentId,
-          atMs: Date.now(),
-          ...(typeof args.attempts === "number" ? { attempts: args.attempts } : {}),
-          ...(args.detail ? { detail: args.detail.slice(0, 300) } : {}),
-          ...(args.reason ? { reason: args.reason } : {}),
-          ...(args.lastError ? { lastError: args.lastError.slice(0, 300) } : {}),
-        },
-        // MIRROR of the state at the TOP level. Firestore's automatic index
-        // covers a top-level field, and the recovery sweep needs an
-        // equality-scannable key with NO composite index. The nested record
-        // stays the authority for every decision.
-        captureFulfillmentState: args.state,
-        updatedAt: FieldValue.serverTimestamp(),
-      },
-      { merge: true }
-    );
+    if (db && typeof (db as any).runTransaction === "function") {
+      return (await (db as any).runTransaction(async (tx: any) => {
+        const snap = await tx.get(args.orderRef);
+        if (!snap || !snap.exists) return false;
+        const existing = gateRecordOf((snap.data() || {}) as any);
+        if (existing && existing.paymentId !== args.razorpayPaymentId) return false;
+        if (args.claimToken) {
+          if (!existing || existing.capturedClaimToken !== args.claimToken) return false;
+        } else if (existing?.capturedClaimToken) {
+          return false;
+        }
+        tx.set(args.orderRef, payload(existing), { merge: true });
+        return true;
+      })) as boolean;
+    }
+    // No transaction available: fencing is unprovable, keep the legacy merge
+    // write (claim paths already park retryable when transactions are absent).
+    await args.orderRef.set(payload(null), { merge: true });
     return true;
   } catch (err: any) {
     // A failure to record leaves the previous state, which ages out and is
@@ -557,7 +630,7 @@ async function outletProvenClosed(orderData: Record<string, any>): Promise<boole
 type CompensatingReason = "item_unavailable" | "branch_closed" | "capture_after_expiry";
 
 function compensationOutcome(result: {
-  outcome: "refunded" | "refund_failed" | "refund_exhausted" | "pending_sibling";
+  outcome: "refunded" | "refund_pending" | "refund_failed" | "refund_exhausted" | "pending_sibling";
   refundId?: string;
   reused?: boolean;
   detail?: string;
@@ -565,25 +638,57 @@ function compensationOutcome(result: {
   if (result.outcome === "refunded") {
     return { outcome: "refunded", refundId: result.refundId!, reused: !!result.reused };
   }
+  if (result.outcome === "refund_pending") {
+    return {
+      outcome: "refund_pending",
+      refundId: result.refundId,
+      detail: result.detail || GATEWAY_PENDING_REFUND_DETAIL,
+    };
+  }
   if (result.outcome === "refund_exhausted") return { outcome: "refund_exhausted" };
   if (result.outcome === "pending_sibling") return { outcome: "pending" };
   return { outcome: "refund_failed", detail: result.detail || "refund failed" };
 }
 
+/** The gateway refund id a `refund_pending` lane is already waiting on, if any. */
+function gatewayPendingRefundIdOf(record: CaptureFulfillmentRecord): string {
+  if (record.state !== "refund_pending") return "";
+  if (record.refundId) return record.refundId;
+  const marker = String(record.lastError || "");
+  if (marker.startsWith("gateway_pending:")) return marker.slice("gateway_pending:".length);
+  return "";
+}
+
 /**
- * Serializes writers on one stalled compensation and INCREMENTS the persisted
- * attempt counter inside the same transaction. Returns the number of attempts
- * now recorded, or null when this caller lost (a sibling owns the attempt).
+ * Serializes writers on one stalled compensation and claims the attempt inside
+ * the same transaction. Returns the claim, or null when this caller lost (a
+ * sibling owns the attempt).
  *
  * The counter must be read-modify-written transactionally. The old code passed
  * a hard-coded 0 on every resume, so a repeatedly failing refund recorded
  * attempt 1 forever and the `CAPTURE_GATE_MAX_ATTEMPTS` escalation could never
  * fire — the lane retried a doomed refund indefinitely.
+ *
+ * A lane that is waiting on an ACCEPTED gateway refund (`refund_pending` with
+ * a gateway pending marker) is claimed WITHOUT incrementing: resuming it is a
+ * probe of a refund the gateway already holds, so the replay is a no-op until
+ * that refund settles or fails, and counting probes burned the whole budget
+ * on replays that never reached the gateway (~20 minutes to `refund_exhausted`
+ * for money that was never even POSTed). The increment is spent only when the
+ * probe proves a NEW gateway attempt happened (a fresh refund id after a bank
+ * failure, or a failed re-POST) — see `runCompensatingRefund`.
  */
 async function claimResumeLease(args: {
   orderRef: any;
   razorpayPaymentId: string;
-}): Promise<number | null> {
+}): Promise<{
+  attempts: number;
+  counted: boolean;
+  priorAttempts: number;
+  priorPendingRefundId: string;
+  /** Fresh fencing token for this resume owner; supersedes any prior owner. */
+  claimToken: string;
+} | null> {
   if (!db || typeof (db as any).runTransaction !== "function") return null;
   return (await (db as any).runTransaction(async (tx: any) => {
     const snap = await tx.get(args.orderRef);
@@ -605,8 +710,18 @@ async function claimResumeLease(args: {
     }
 
     const persisted = Math.max(0, Math.floor(Number(record.attempts) || 0));
-    const attempts = persisted + 1;
+    const priorPendingRefundId = gatewayPendingRefundIdOf(record);
+    const hasGatewayPendingMarker =
+      record.state === "refund_pending" &&
+      (priorPendingRefundId !== "" || String(record.lastError || "").startsWith("gateway_pending"));
+    const counted = !hasGatewayPendingMarker;
+    const attempts = counted ? persisted + 1 : persisted;
 
+    // Claim ownership (this is the claim-owner path allowed to write over a
+    // legacy token-less record): mint a fresh token so the previous owner —
+    // including the original decider — is fenced out of every later write.
+    const claimToken = randomUUID();
+    const claimedAtMs = Date.now();
     tx.set(
       args.orderRef,
       {
@@ -614,18 +729,82 @@ async function claimResumeLease(args: {
         captureFulfillment: {
           state: "refund_pending",
           paymentId: args.razorpayPaymentId,
-          atMs: Date.now(),
+          atMs: claimedAtMs,
+          capturedClaimToken: claimToken,
+          capturedClaimedAtMs: claimedAtMs,
           attempts,
           ...(record.detail ? { detail: record.detail } : {}),
           ...(record.reason ? { reason: record.reason } : {}),
+          ...(record.lastError ? { lastError: record.lastError } : {}),
+          ...(record.refundId ? { refundId: record.refundId } : {}),
         },
         captureFulfillmentState: "refund_pending",
         updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
-    return attempts;
-  })) as number | null;
+    return { attempts, counted, priorAttempts: persisted, priorPendingRefundId, claimToken };
+  })) as {
+    attempts: number;
+    counted: boolean;
+    priorAttempts: number;
+    priorPendingRefundId: string;
+    claimToken: string;
+  } | null;
+}
+
+/**
+ * Rewrites ONLY the attempt counter of a live `refund_pending` lane, preserving
+ * every other field the refund lane wrote (gateway refund id, detail, reason,
+ * pending marker) and refreshing `atMs` so the recovery sweep's quiet period
+ * restarts from this probe. Guarded on the expected current count, so a lane a
+ * sibling already moved is never rewritten. Returns false when not applied.
+ */
+async function rewritePendingLaneAttempts(args: {
+  orderRef: any;
+  razorpayPaymentId: string;
+  expectedAttempts: number;
+  attempts: number;
+  claimToken?: string;
+}): Promise<boolean> {
+  if (!db || typeof (db as any).runTransaction !== "function") return false;
+  try {
+    return (await (db as any).runTransaction(async (tx: any) => {
+      const snap = await tx.get(args.orderRef);
+      if (!snap || !snap.exists) return false;
+      const fresh = (snap.data() || {}) as any;
+      const record = gateRecordOf(fresh);
+      if (!record) return false;
+      if (record.paymentId !== args.razorpayPaymentId) return false;
+      if (args.claimToken && record.capturedClaimToken !== args.claimToken) return false;
+      if (record.state !== "refund_pending") return false;
+      if (Math.max(0, Math.floor(Number(record.attempts) || 0)) !== args.expectedAttempts) {
+        return false;
+      }
+      tx.set(
+        args.orderRef,
+        {
+          captureFulfillment: {
+            ...(fresh.captureFulfillment as Record<string, any>),
+            state: "refund_pending",
+            paymentId: args.razorpayPaymentId,
+            atMs: Date.now(),
+            attempts: args.attempts,
+          },
+          captureFulfillmentState: "refund_pending",
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+      return true;
+    })) as boolean;
+  } catch (err: any) {
+    console.warn(
+      `[Payments] capture-gate attempt rewrite failed for ${args.razorpayPaymentId}:`,
+      err?.message || err
+    );
+    return false;
+  }
 }
 
 /**
@@ -641,7 +820,12 @@ async function claimResumeLease(args: {
  *     stored receipt instead of paying twice;
  *  3. mark `refunded` only after the gateway answered with a refund id;
  *  4. on failure mark `refund_failed` — a RETRYABLE state, not a verdict, so
- *     the next delivery and the recovery job both try again.
+ *     the next delivery and the recovery job both try again;
+ *  5. on a gateway-ACCEPTED `pending` refund leave the lane `refund_pending`
+ *     EXACTLY as the refund path wrote it (gateway refund id + marker): the
+ *     money is in flight, neither returned nor failed, so the next probe —
+ *     after settlement or after a bank failure releases the reservation —
+ *     resumes the SAME identity instead of re-POSTing or exhausting.
  *
  * Returns the outcome plus whether the attempt budget is exhausted.
  */
@@ -657,8 +841,10 @@ async function runCompensatingRefund(args: {
   reason?: CompensatingReason;
   /** True when resuming an already-minted refund (needs the lease claim). */
   resume?: boolean;
+  /** Fencing token from `claimGate` (first pass); a resume mints its own. */
+  claimToken?: string;
 }): Promise<{
-  outcome: "refunded" | "refund_failed" | "refund_exhausted" | "pending_sibling";
+  outcome: "refunded" | "refund_pending" | "refund_failed" | "refund_exhausted" | "pending_sibling";
   refundId?: string;
   reused?: boolean;
   detail?: string;
@@ -671,8 +857,21 @@ async function runCompensatingRefund(args: {
   // INCREMENTS the persisted counter, so a doomed refund actually reaches
   // `CAPTURE_GATE_MAX_ATTEMPTS` instead of restarting at 1 every tick.
   // The owner's first pass has nothing persisted yet and starts at 1.
+  //
+  // Exception: resuming a lane that is waiting on an accepted gateway refund
+  // claims WITHOUT incrementing (see `claimResumeLease`) — probing a pending
+  // refund is a no-op, and charging it an attempt exhausted live refunds.
   const reason: CompensatingReason = args.reason ?? "item_unavailable";
   let attempts = args.attempts + 1;
+  let counted = true;
+  let priorAttempts = args.attempts;
+  let priorPendingRefundId = "";
+  // Every decision write below is fenced by the CURRENT owner's token: the
+  // first-pass token from `claimGate`, or — on resume — the fresh token the
+  // lease claim minted. A fenced-out (false) write surfaces as
+  // `pending_sibling`, i.e. outcome `pending`: retryable, never a confirm
+  // and never a second refund POST.
+  let claimToken = args.claimToken;
   if (args.resume) {
     const claimed = await claimResumeLease({
       orderRef: args.orderRef,
@@ -688,14 +887,20 @@ async function runCompensatingRefund(args: {
         attempts: args.attempts,
       };
     }
-    attempts = claimed;
+    attempts = claimed.attempts;
+    counted = claimed.counted;
+    priorAttempts = claimed.priorAttempts;
+    priorPendingRefundId = claimed.priorPendingRefundId;
+    claimToken = claimed.claimToken;
   }
 
   // Budget spent: stop automating and hand the money to a human. The refund
   // identity is NOT lost — the record keeps its payment id and detail, so the
-  // claim survives into the separately monitored state.
-  if (attempts > CAPTURE_GATE_MAX_ATTEMPTS) {
-    await recordGateState({
+  // claim survives into the separately monitored state. An UNCOUNTED pending
+  // probe never exhausts here: no new attempt is being spent, and the probe is
+  // exactly how a settled (or bank-failed) pending refund gets resumed.
+  if (counted && attempts > CAPTURE_GATE_MAX_ATTEMPTS) {
+    const recorded = await recordGateState({
       orderRef: args.orderRef,
       razorpayPaymentId: args.razorpayPaymentId,
       state: "refund_exhausted",
@@ -703,24 +908,36 @@ async function runCompensatingRefund(args: {
       reason,
       lastError: "retry budget exhausted",
       attempts,
+      claimToken,
     });
+    if (!recorded) {
+      return { outcome: "pending_sibling", detail: "gate write fenced", attempts: args.attempts };
+    }
     return { outcome: "refund_exhausted", detail: args.detail, attempts };
   }
 
-  const pendingWritten = await recordGateState({
-    orderRef: args.orderRef,
-    razorpayPaymentId: args.razorpayPaymentId,
-    state: "refund_pending",
-    detail: args.detail,
-    reason,
-    attempts,
-  });
+  // An uncounted pending probe already persisted `refund_pending` + lease +
+  // gateway marker in its claim; rewriting it here would clobber the pending
+  // lane (gateway refund id / marker) the probe is about to resume.
+  const pendingWritten =
+    !counted ||
+    (await recordGateState({
+      orderRef: args.orderRef,
+      razorpayPaymentId: args.razorpayPaymentId,
+      state: "refund_pending",
+      detail: args.detail,
+      reason,
+      attempts,
+      refundId: priorPendingRefundId || undefined,
+      claimToken,
+    }));
   if (!pendingWritten) {
     // Without the pending mark a crash could be mistaken for "nothing spent".
-    // Fail the attempt (retryable) rather than move money on an unprovable
-    // state; the recovery job will pick the order up from its old state.
+    // Do NOT move money on an unprovable state: a lost claim (takeover) or a
+    // failed write is retryable `pending`, never a confirm and never a POST;
+    // the recovery job will pick the order up from its current state.
     return {
-      outcome: "refund_failed",
+      outcome: "pending_sibling",
       detail: "could not persist refund_pending",
       attempts: args.attempts,
     };
@@ -736,28 +953,117 @@ async function runCompensatingRefund(args: {
     source: "capture_fulfillment_gate",
   });
 
+  // Gateway ACCEPTED the refund but has not settled it. This is neither
+  // `refunded` nor a failure: the refund path already wrote the pending lane
+  // (gateway refund id + `gateway_pending` marker, same identity), so NOTHING
+  // is written over it here. A later settlement or bank failure is resumed
+  // from that lane; overwriting it with `refund_failed` (the old behaviour)
+  // made every sweep tick a counted, immediate retry of a no-op replay until
+  // the lane exhausted and the bank failure was orphaned.
+  const gatewayPending =
+    !refund.refunded &&
+    ((refund as { pending?: boolean }).pending === true ||
+      refund.detail === GATEWAY_PENDING_REFUND_DETAIL);
+  if (gatewayPending) {
+    const pendingRefundId =
+      (refund as { refundId?: string }).refundId || "";
+    const reused = (refund as { reused?: boolean }).reused === true;
+    // A no-op replay: the gateway handed back the SAME pending refund (stored
+    // receipt replayed, or the same refund id the lane was already waiting
+    // on). No new attempt was spent, so none is charged.
+    const noOpReplay =
+      reused ||
+      (priorPendingRefundId !== "" && pendingRefundId === priorPendingRefundId);
+    let effectiveAttempts = attempts;
+    if (args.resume && noOpReplay && counted) {
+      // The claim charged an attempt before we knew this was a replay of a
+      // live pending refund (e.g. a legacy `refund_failed` lane written over
+      // one). Give it back, preserving the pending lane byte-for-byte apart
+      // from the counter and its pacing timestamp.
+      const restored = await rewritePendingLaneAttempts({
+        orderRef: args.orderRef,
+        razorpayPaymentId: args.razorpayPaymentId,
+        expectedAttempts: attempts,
+        attempts: priorAttempts,
+        claimToken,
+      });
+      if (restored) effectiveAttempts = priorAttempts;
+    } else if (args.resume && !counted && !noOpReplay) {
+      // The probe minted a NEW gateway refund (the previous pending refund
+      // failed at the bank and its reservation was released): that IS a real
+      // attempt, so charge exactly one — on the lane just written, preserving
+      // its new gateway refund id.
+      const charged = await rewritePendingLaneAttempts({
+        orderRef: args.orderRef,
+        razorpayPaymentId: args.razorpayPaymentId,
+        expectedAttempts: priorAttempts,
+        attempts: priorAttempts + 1,
+        claimToken,
+      });
+      if (charged) effectiveAttempts = priorAttempts + 1;
+    }
+    return {
+      outcome: "refund_pending",
+      refundId: pendingRefundId || undefined,
+      reused,
+      detail: refund.detail,
+      attempts: effectiveAttempts,
+    };
+  }
+
   if (!refund.refunded) {
-    await recordGateState({
+    // A probe that FAILS made a real gateway attempt (the pending refund's
+    // reservation was released and the re-POST was refused), so it is charged
+    // even though its claim was uncounted.
+    const effectiveAttempts = counted ? attempts : priorAttempts + 1;
+    if (effectiveAttempts > CAPTURE_GATE_MAX_ATTEMPTS) {
+      const recorded = await recordGateState({
+        orderRef: args.orderRef,
+        razorpayPaymentId: args.razorpayPaymentId,
+        state: "refund_exhausted",
+        detail: args.detail,
+        reason,
+        lastError: refund.detail,
+        attempts: effectiveAttempts,
+        claimToken,
+      });
+      if (!recorded) {
+        return { outcome: "pending_sibling", detail: "gate write fenced", attempts: args.attempts };
+      }
+      return { outcome: "refund_exhausted", detail: refund.detail, attempts: effectiveAttempts };
+    }
+    const recorded = await recordGateState({
       orderRef: args.orderRef,
       razorpayPaymentId: args.razorpayPaymentId,
       state: "refund_failed",
       detail: args.detail,
       reason,
       lastError: refund.detail,
-      attempts,
+      attempts: effectiveAttempts,
+      claimToken,
     });
-    return { outcome: "refund_failed", detail: refund.detail, attempts };
+    if (!recorded) {
+      return { outcome: "pending_sibling", detail: "gate write fenced", attempts: args.attempts };
+    }
+    return { outcome: "refund_failed", detail: refund.detail, attempts: effectiveAttempts };
   }
 
   // Gateway proof in hand: the ONLY write that may claim "refunded".
-  await recordGateState({
+  const refundedRecorded = await recordGateState({
     orderRef: args.orderRef,
     razorpayPaymentId: args.razorpayPaymentId,
     state: "refunded",
     detail: args.detail,
     reason,
     attempts,
+    claimToken,
   });
+  if (!refundedRecorded) {
+    // Fenced out after the POST (a takeover owns the gate now): report
+    // pending, never "refunded" — the deterministic refund identity makes
+    // the owner's retry converge without a second POST.
+    return { outcome: "pending_sibling", detail: "gate write fenced", attempts: args.attempts };
+  }
   return {
     outcome: "refunded",
     refundId: refund.refundId,
@@ -905,6 +1211,16 @@ export async function guardCaptureFulfillment(args: {
     if (resumed.outcome === "refunded") {
       return { outcome: "refunded", refundId: resumed.refundId!, reused: !!resumed.reused };
     }
+    if (resumed.outcome === "refund_pending") {
+      // Accepted at the gateway, not settled: the lane stays `refund_pending`
+      // and resumable. Reporting it as a failure would burn the budget on
+      // no-op replays (see `runCompensatingRefund`).
+      return {
+        outcome: "refund_pending",
+        refundId: resumed.refundId,
+        detail: resumed.detail || GATEWAY_PENDING_REFUND_DETAIL,
+      };
+    }
     if (resumed.outcome === "refund_exhausted") {
       return { outcome: "refund_exhausted" };
     }
@@ -916,7 +1232,10 @@ export async function guardCaptureFulfillment(args: {
     return { outcome: "refund_failed", detail: resumed.detail || "refund retry failed" };
   }
 
-  // We own the decision now.
+  // We own the decision now. Every decision write below is fenced by this
+  // claim token: if a takeover superseded us while we were deciding,
+  // the write lands nowhere and the outcome is `pending` — never a confirm.
+  const claimToken = claim.claimToken;
   //
   // A capture that landed on a proven-closed outlet (re-checked above, at
   // capture) is unfulfillable for the same reason an 86'd item is: compensate
@@ -933,19 +1252,21 @@ export async function guardCaptureFulfillment(args: {
       detail: "branch_closed",
       reason: "branch_closed",
       attempts: 0,
+      claimToken,
     });
     return compensationOutcome(result);
   }
 
   const items = Array.isArray(args.orderData?.items) ? args.orderData.items : [];
   if (items.length === 0) {
-    await recordGateState({
+    const recorded = await recordGateState({
       orderRef: args.orderRef,
       razorpayPaymentId: args.razorpayPaymentId,
       state: "fulfillable",
       attempts: 1,
+      claimToken,
     });
-    return { outcome: "fulfillable" };
+    return recorded ? { outcome: "fulfillable" } : { outcome: "pending" };
   }
 
   const { unavailable, readFailed } = await unavailableProductIds(items);
@@ -959,23 +1280,25 @@ export async function guardCaptureFulfillment(args: {
     }).catch(() => undefined);
     // The customer paid and the cart is not proven bad: fulfil. The payment is
     // real money and an outage must never refund a good order.
-    await recordGateState({
+    const recorded = await recordGateState({
       orderRef: args.orderRef,
       razorpayPaymentId: args.razorpayPaymentId,
       state: "fulfillable",
       detail: "catalogue_read_failed",
       attempts: 1,
+      claimToken,
     });
-    return { outcome: "fulfillable" };
+    return recorded ? { outcome: "fulfillable" } : { outcome: "pending" };
   }
   if (unavailable.length === 0) {
-    await recordGateState({
+    const recorded = await recordGateState({
       orderRef: args.orderRef,
       razorpayPaymentId: args.razorpayPaymentId,
       state: "fulfillable",
       attempts: 1,
+      claimToken,
     });
-    return { outcome: "fulfillable" };
+    return recorded ? { outcome: "fulfillable" } : { outcome: "pending" };
   }
 
   const result = await runCompensatingRefund({
@@ -987,6 +1310,7 @@ export async function guardCaptureFulfillment(args: {
     detail: unavailable.join(","),
     reason: "item_unavailable",
     attempts: 0,
+    claimToken,
   });
   return compensationOutcome(result);
 }
@@ -1010,8 +1334,9 @@ async function resumeCompensatingRefund(args: {
   reason?: CompensatingReason;
   staleState: CaptureFulfillmentState;
   attempts: number;
+  claimToken?: string;
 }): Promise<{
-  outcome: "refunded" | "refund_failed" | "refund_exhausted" | "pending_sibling";
+  outcome: "refunded" | "refund_pending" | "refund_failed" | "refund_exhausted" | "pending_sibling";
   refundId?: string;
   reused?: boolean;
   detail?: string;
@@ -1027,5 +1352,6 @@ async function resumeCompensatingRefund(args: {
     reason: args.reason,
     attempts: args.attempts,
     resume: true,
+    claimToken: args.claimToken,
   });
 }

@@ -37,7 +37,7 @@ export function hasCapturedPayment(order: any): boolean {
   const captured =
     order?.payment?.capturedAmountPaise ?? order?.["payment.capturedAmountPaise"];
   if (typeof captured === "number" && Number.isFinite(captured) && captured > 0) return true;
-  const status = String(order?.payment?.status ?? order?.paymentStatus ?? "").toLowerCase();
+  const status = String(order?.payment?.status ?? order?.paymentStatus ?? "").trim().toLowerCase();
   return status === "completed" || status === "captured" || status === "paid";
 }
 
@@ -96,85 +96,176 @@ export function isUnsafeToExpire(order: any, nowMs: number = Date.now()): boolea
   return false;
 }
 
+/** The `verifying` marker as written — also the identity a releaser must match. */
+export interface PaymentVerificationAttemptMarker {
+  status: "verifying";
+  startedAt: number;
+  razorpayOrderId: string | null;
+  razorpayPaymentId: string | null;
+}
+
+/**
+ * Identity of ONE in-flight attempt, supplied by its releaser. Every field
+ * present must match the stored marker; absent fields are not checked (the
+ * legacy releaser passes none and keeps the status-only behaviour).
+ */
+export interface PaymentVerificationAttemptIdentity {
+  razorpayPaymentId?: string | null;
+  startedAt?: number | null;
+}
+
 /**
  * P1-C layer 1 (writer). Stamps a `verifying` attempt before the verify path
  * touches the gateway, so the expiry sweep — which can only see the order doc —
  * knows a confirm is genuinely in flight. Best-effort and merge-only: a marker
  * write must never fail a customer's payment, and it never rewrites any
  * existing payment truth. Never writes `undefined` (Firestore rejects it).
+ *
+ * Returns the marker values it stamped (the attempt identity): the caller
+ * threads them into `clearPaymentVerificationInFlight` so a concurrent verify
+ * that overwrote this marker is never released by THIS attempt finishing.
  */
 export async function markPaymentVerificationInFlight(
   orderRef: any,
   params: { razorpayOrderId?: string | null; razorpayPaymentId?: string | null }
-): Promise<void> {
-  if (!orderRef || typeof orderRef.set !== "function") return;
+): Promise<PaymentVerificationAttemptMarker | null> {
+  if (!orderRef || typeof orderRef.set !== "function") return null;
+  const marker: PaymentVerificationAttemptMarker = {
+    status: "verifying",
+    startedAt: Date.now(),
+    razorpayOrderId:
+      typeof params.razorpayOrderId === "string" && params.razorpayOrderId
+        ? params.razorpayOrderId
+        : null,
+    razorpayPaymentId:
+      typeof params.razorpayPaymentId === "string" && params.razorpayPaymentId
+        ? params.razorpayPaymentId
+        : null,
+  };
   try {
-    await orderRef.set(
-      {
-        paymentAttempt: {
-          status: "verifying",
-          startedAt: Date.now(),
-          razorpayOrderId:
-            typeof params.razorpayOrderId === "string" && params.razorpayOrderId
-              ? params.razorpayOrderId
-              : null,
-          razorpayPaymentId:
-            typeof params.razorpayPaymentId === "string" && params.razorpayPaymentId
-              ? params.razorpayPaymentId
-              : null,
-        },
-      },
-      { merge: true }
-    );
+    await orderRef.set({ paymentAttempt: marker }, { merge: true });
   } catch (err: any) {
     console.warn(
       "[PaymentGate] verifying-marker write failed (non-blocking):",
       err?.message || err
     );
   }
+  return marker;
+}
+
+/** CAS predicate: still `verifying`, and every supplied identity field matches. */
+function paymentAttemptMatchesIdentity(
+  stored: Record<string, any> | null,
+  identity?: PaymentVerificationAttemptIdentity | null
+): boolean {
+  if (!stored) return false;
+  if (String(stored.status || "").toLowerCase() !== "verifying") return false;
+  if (
+    typeof identity?.razorpayPaymentId === "string" &&
+    identity.razorpayPaymentId &&
+    stored.razorpayPaymentId !== identity.razorpayPaymentId
+  ) {
+    return false;
+  }
+  if (
+    typeof identity?.startedAt === "number" &&
+    Number.isFinite(identity.startedAt) &&
+    identity.startedAt > 0 &&
+    Number(stored.startedAt) !== identity.startedAt
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function orderDataOf(snap: any): any {
+  if (!snap || snap.exists === false) return null;
+  return typeof snap.data === "function" ? snap.data() : snap.data;
 }
 
 /**
- * P1-C layer 1 (releaser). Clears the marker once the attempt reached a
- * decision, so a genuinely unpaid order becomes expirable again (and a crashed
- * verify ages out via PAYMENT_ATTEMPT_MARKER_TTL_MS). `outcome` is stored for
- * audit only — `status` is what the sweep reads.
+ * P1-C layer 1 (releaser). Compare-and-set: clears the marker once THIS
+ * attempt reached a decision, so a genuinely unpaid order becomes expirable
+ * again (and a crashed verify ages out via PAYMENT_ATTEMPT_MARKER_TTL_MS).
+ *
+ * The marker is replaced ONLY when the stored attempt is still `verifying`
+ * AND, when `identity` supplies them, its `razorpayPaymentId`/`startedAt`
+ * match. A concurrent verify that overwrote the marker therefore survives
+ * this release untouched — the expiry sweep keeps refusing while it is still
+ * awaiting the gateway. On mismatch (or an already-settled marker) the stored
+ * marker is left exactly as-is. Runs in a transaction when the ref exposes
+ * the Firestore client, else a read-check-write. `outcome` is stored for
+ * audit only — `status` is what the sweep reads. Returns whether it settled.
  */
 export async function clearPaymentVerificationInFlight(
   orderRef: any,
-  outcome: string
-): Promise<void> {
-  if (!orderRef || typeof orderRef.set !== "function") return;
+  outcome: string,
+  identity?: PaymentVerificationAttemptIdentity | null
+): Promise<boolean> {
+  if (!orderRef) return false;
+  const settled = {
+    status: "settled",
+    outcome: typeof outcome === "string" && outcome ? outcome : "unknown",
+    settledAt: Date.now(),
+  };
   try {
-    await orderRef.set(
-      {
-        paymentAttempt: {
-          status: "settled",
-          outcome: typeof outcome === "string" && outcome ? outcome : "unknown",
-          settledAt: Date.now(),
-        },
-      },
-      { merge: true }
-    );
+    const firestore = orderRef.firestore ?? orderRef._firestore ?? null;
+    if (firestore && typeof firestore.runTransaction === "function") {
+      return await firestore.runTransaction(async (tx: any) => {
+        const fresh = orderDataOf(await tx.get(orderRef));
+        if (!paymentAttemptMatchesIdentity(paymentAttemptMarkerOf(fresh), identity)) {
+          return false;
+        }
+        tx.set(orderRef, { paymentAttempt: settled }, { merge: true });
+        return true;
+      });
+    }
+    if (typeof orderRef.get !== "function" || typeof orderRef.set !== "function") {
+      console.warn(
+        "[PaymentGate] verifying-marker clear skipped (ref cannot be read back for CAS; marker ages out by TTL)"
+      );
+      return false;
+    }
+    const fresh = orderDataOf(await orderRef.get());
+    if (!paymentAttemptMatchesIdentity(paymentAttemptMarkerOf(fresh), identity)) return false;
+    await orderRef.set({ paymentAttempt: settled }, { merge: true });
+    return true;
   } catch (err: any) {
     console.warn(
       "[PaymentGate] verifying-marker clear failed (non-blocking):",
       err?.message || err
     );
+    return false;
   }
 }
 
 /**
- * Refuses any forward move for an online order with no server capture marker.
- * Cancelling is deliberately NOT routed through this helper: an unpaid order
- * must always remain cancellable (customer, staff, or the expiry worker).
+ * Refuses any forward move (dispatch booking, Porter, in-house rider) for an
+ * order whose money is not provably settled. Cancelling is deliberately NOT
+ * routed through this helper: an unpaid order must always remain cancellable.
+ *
+ * F04 extension: this used to return early unless the payment method was
+ * literally "online". Legacy/unknown labels (`upi`, `card`, `wallet`, absent)
+ * therefore booked a courier for an order with no server capture marker. The
+ * gate now matches the kitchen: every non-walk-in order needs the
+ * server-owned `paymentChannel: "razorpay"` marker unless it carries the
+ * server cash marker, and a walk-in counter UPI tender must be settled.
  */
 export function assertOnlineOrderPaid(order: any): void {
-  if (!isOnlineCustomerOrder(order)) return;
+  // Walk-in counter stream: its own tender gate (settled proof required).
+  assertWalkInTenderSettled(order);
+  if (!requiresServerCaptureForKitchen(order)) return;
   if (hasServerPaymentChannel(order)) return;
+  // The KITCHEN gate deliberately trusts only the channel marker (F04). The
+  // dispatch lane also has to admit real paid orders whose server document
+  // carries the paid status but not the channel field (legacy captures and
+  // provider fixtures). `paymentStatus`/`payment.status` are server-owned in
+  // firestore.rules, so a completed/captured/paid status is proof here; a
+  // pending/failed/absent status still fails closed below.
+  if (hasCapturedPayment(order)) return;
   throw serviceError(
     "ORDER_NOT_PAID",
-    "This online order has not been paid, so it cannot move past PLACED. The customer must complete payment first.",
+    "This order has no server-confirmed payment, so it cannot move past PLACED. The customer must complete payment first.",
     409
   );
 }
@@ -221,14 +312,31 @@ export function requiresServerCaptureForKitchen(order: any): boolean {
  * divergence: dispatch only asked `isOnlineCustomerOrder` (method === "online"),
  * so a walk-in UPI order slipped past a gate the kitchen already enforced.
  *
- * A server-owned marker (`paymentChannel`) proves the tender regardless of the
- * (client-writable) pending label; nothing else does.
+ * Fail-closed: only an explicit settled proof clears the gate — a server
+ * `paymentChannel` marker, a paid status (`completed`/`captured`/`paid`, see
+ * `hasCapturedPayment`), or a positive captured amount
+ * (`payment.capturedAmountPaise`). The old `paymentStatus === "pending"` test
+ * failed OPEN: a walk-in UPI order whose `paymentStatus` was absent, empty,
+ * `"failed"` or any other unknown value read as "not pending" and slipped
+ * through to the kitchen and dispatch, even though its tender never settled.
+ * Absent/failed/unknown status is therefore UNSETTLED unless one of the
+ * proofs above is present. Cash/counter tenders are untouched: only the
+ * walk-in `upi` tender is gated here.
  */
 export function isPendingUnsettledWalkInTender(order: any): boolean {
   if (order?.customerId !== "cust_walkin") return false;
   if (paymentMethodOf(order) !== "upi") return false;
-  if (String(order?.paymentStatus ?? "").toLowerCase() !== "pending") return false;
-  return !hasServerPaymentChannel(order) && !hasServerCashChannel(order);
+  if (hasServerPaymentChannel(order) || hasServerCashChannel(order)) return false;
+  if (hasCapturedPayment(order)) return false;
+  // `hasCapturedPayment` reads only the first present status field; a paid
+  // marker on either field is still explicit proof.
+  const paidStatuses = [order?.payment?.status, order?.paymentStatus].map((s) =>
+    String(s ?? "").trim().toLowerCase()
+  );
+  if (paidStatuses.some((s) => s === "completed" || s === "captured" || s === "paid")) return false;
+  const collectedAmounts = [order?.capturedAmountPaise].map(Number);
+  if (collectedAmounts.some((n) => Number.isFinite(n) && n > 0)) return false;
+  return true;
 }
 
 /** Dispatch-side arm of {@link isPendingUnsettledWalkInTender}. */
@@ -243,8 +351,8 @@ export function assertWalkInTenderSettled(order: any): void {
 
 /**
  * F04 kitchen admission: refuse any forward kitchen move without the server
- * capture marker. Deliberately separate from `assertOnlineOrderPaid`, whose
- * narrower "online" semantics stay binding for dispatch booking and Porter.
+ * capture marker. `assertOnlineOrderPaid` (dispatch booking / Porter) applies
+ * the same rule plus the walk-in tender gate, so both lanes agree.
  *
  * Client-writable `payment.status` / `paymentStatus` / `capturedAmountPaise`
  * are NOT proof: only the server-written `paymentChannel` marker is.

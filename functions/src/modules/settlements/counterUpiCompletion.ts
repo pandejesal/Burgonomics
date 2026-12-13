@@ -19,6 +19,13 @@
  * hand-over transaction (reads before writes), then merge
  * `counterUpiCompletionFlagPatch(flag)` into the order write and
  * `tx.set(counterUpiCompletionAuditRef(flag), counterUpiCompletionAuditRecord(flag))`.
+ *
+ * Mid-flight race: a generation scanning before this hand-over but publishing
+ * after it sees no statement doc for the flag above. The hand-over therefore
+ * ALSO writes a pending correction (`counterUpiCompletionPendingCorrectionInTx`)
+ * into the settlement month's `settlement_versions` doc, which generation
+ * re-checks in its publish transaction and aborts-and-rescans on when the
+ * completion stamp is missing from its scan (see settlementService).
  */
 import { db } from "../../core/firebase";
 import {
@@ -26,7 +33,7 @@ import {
   settlementMonthKeyOf,
   settlementStatementId,
 } from "./settlementMath";
-import { SETTLEMENT_STATEMENTS } from "./settlementService";
+import { SETTLEMENT_STATEMENTS, SETTLEMENT_VERSIONS } from "./settlementService";
 
 const WALK_IN_CUSTOMER_ID = "cust_walkin";
 
@@ -167,6 +174,68 @@ export function counterUpiCompletionAuditRecord(
     createdAtMs: flag.completedAtMs,
     tender: "counter_upi",
     source: "counter_upi_handover",
+  };
+}
+
+/**
+ * Durable pending-correction intent for the mid-flight race (mirrors the cash
+ * lane): a generation that scanned this order's settlement month before the
+ * hand-over could publish after it with no statement doc at hand-over time to
+ * flag. Recording the completion stamp in the settlement month's
+ * `settlement_versions` doc lets the publish transaction abort-and-rescan when
+ * the stamp is missing from its scan, and clear the entry when it is present.
+ */
+export interface CounterUpiCompletionPendingCorrection {
+  readonly ref: any;
+  readonly data: Record<string, unknown>;
+  readonly orderId: string;
+  readonly monthKey: string;
+  readonly completedAtMs: number;
+}
+
+export async function counterUpiCompletionPendingCorrectionInTx(
+  tx: any,
+  order: any,
+  completedAtMs: number,
+  orderId: string | undefined
+): Promise<CounterUpiCompletionPendingCorrection | null> {
+  if (!isPaidCounterUpiOrder(order)) return null;
+  if (!Number.isSafeInteger(completedAtMs) || completedAtMs <= 0) return null;
+  if (!isFirstCounterUpiCompletion(order)) return null;
+  const branchId = typeof order?.branchId === "string" ? order.branchId.trim() : "";
+  const previousEffectiveAtMs = settlementEffectiveAtMsOf(order);
+  const settlementMonthKey = settlementMonthKeyOf(previousEffectiveAtMs);
+  if (!branchId || !settlementMonthKey) return null;
+  const resolvedOrderId = String(orderId ?? order?.id ?? order?.orderId ?? "");
+  if (!resolvedOrderId) return null;
+  const ref = db.collection(SETTLEMENT_VERSIONS).doc(`${branchId}_${settlementMonthKey}`);
+  const snapshot = await tx.get(ref);
+  const data = snapshot?.exists && typeof snapshot.data === "function" ? snapshot.data() : null;
+  const existing =
+    data?.pendingCorrections && typeof data.pendingCorrections === "object" && !Array.isArray(data.pendingCorrections)
+      ? data.pendingCorrections
+      : {};
+  return {
+    ref,
+    data: {
+      branchId,
+      monthKey: settlementMonthKey,
+      pendingCorrections: {
+        ...existing,
+        [resolvedOrderId]: {
+          orderId: resolvedOrderId,
+          tender: "counter_upi",
+          completedAtMs,
+          monthKey: settlementMonthKey,
+          settlementMonthKey,
+          handedOverMonthKey: settlementMonthKeyOf(completedAtMs),
+          previousEffectiveAtMs,
+        },
+      },
+    },
+    orderId: resolvedOrderId,
+    monthKey: settlementMonthKey,
+    completedAtMs,
   };
 }
 

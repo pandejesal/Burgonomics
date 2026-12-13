@@ -19,7 +19,7 @@ const PAYMENT_FIELD = "payment.razorpayPaymentId";
 const issueFor = (id: string) => db.collection(CAPTURE_ISSUES).doc(id);
 const correctionFor = (id: string) => db.collection(SETTLEMENT_CORRECTIONS).doc(id);
 const orderFor = (id: string) => db.collection("orders").doc(id);
-type Actor = { uid: string; email?: string | null };
+type Actor = { uid: string; email?: string | null; role?: string };
 type Pending = { branchId: string; publicationKey: string; months: string[] };
 type Result = { ok: true; regenerationPending?: boolean; monthKey?: string } | { ok: false; code: string; status?: number };
 const refusal = (code: string, status?: number): Result => ({ ok: false, code, status });
@@ -256,21 +256,49 @@ export async function queueRefundCorrectionInTx(tx: FirebaseFirestore.Transactio
   await queueMonthCorrectionInTx(tx, orderId, order.branchId, order.settlementEffectiveAtMs, "refund");
 }
 
-/** Requires the order lock. The statement itself is the durable publication receipt. */
-async function finishPending(orderId: string): Promise<boolean> {
+/**
+ * Requires the order lock. The statement itself is the durable publication receipt.
+ *
+ * `caller` is the human who asked for this regeneration (the retry route, which
+ * has already asserted a brand role). When present it — not the synthetic
+ * publication key — becomes the generating actor on the statement and its
+ * settlement audit row, and a capture-resolution audit row naming the actor,
+ * order and job is committed atomically with the pending-marker clearance, so
+ * a checkpoint failure leaves no orphan audit and a replay writes none twice.
+ * The scheduler sweep passes no caller and keeps the synthetic actor.
+ */
+async function finishPending(orderId: string, caller?: Actor | null): Promise<boolean> {
   const issueRef = issueFor(orderId);
   const correctionRef = correctionFor(orderId);
   const jobRef = (await issueRef.get()).exists ? issueRef : correctionRef;
-  const pending = (await jobRef.get()).data()?.pendingRegeneration as Pending | undefined;
+  const jobData = (await jobRef.get()).data();
+  const pending = jobData?.pendingRegeneration as Pending | undefined;
   if (!pending) return false;
+  const actualOrderId = typeof jobData?.orderId === "string" && jobData.orderId ? jobData.orderId : orderId;
   let remaining = [...pending.months];
   for (const month of pending.months) {
     try {
       const lock = await withSettlementPublicationLock(pending.branchId, month, async () => {
-        const prior = await db.collection(SETTLEMENT_STATEMENTS).where("generatedBy", "==", pending.publicationKey).limit(2).get();
-        if (!prior.docs.some(d => d.data().branchId === pending.branchId && d.data().monthKey === month)) {
-          await generateSettlementStatement({ branchId: pending.branchId, monthKey: month,
-            caller: { uid: pending.publicationKey, role: "brand_owner" }, source: "on_demand" });
+        let statementRegenerated = false;
+        // Dedup key: legacy statements carry the key in generatedBy; statements
+        // regenerated for a human caller carry it in capturePublicationKey
+        // (patched on below) so generatedBy can name the human.
+        const [byGeneratedBy, byPublicationKey] = await Promise.all([
+          db.collection(SETTLEMENT_STATEMENTS).where("generatedBy", "==", pending.publicationKey).limit(2).get(),
+          db.collection(SETTLEMENT_STATEMENTS).where("capturePublicationKey", "==", pending.publicationKey).limit(2).get(),
+        ]);
+        const alreadyPublished = [...byGeneratedBy.docs, ...byPublicationKey.docs]
+          .some(d => d.data().branchId === pending.branchId && d.data().monthKey === month);
+        if (!alreadyPublished) {
+          const statement = await generateSettlementStatement({ branchId: pending.branchId, monthKey: month,
+            caller: caller?.uid
+              ? { uid: caller.uid, email: caller.email ?? null, role: caller.role ?? "brand_owner" }
+              : { uid: pending.publicationKey, role: "brand_owner" }, source: "on_demand" });
+          statementRegenerated = !!statement;
+          if (statement?.id) {
+            await db.collection(SETTLEMENT_STATEMENTS).doc(statement.id)
+              .set({ capturePublicationKey: pending.publicationKey }, { merge: true });
+          }
         }
         const marker = monthMarker(pending.branchId, month);
         await db.runTransaction(async tx => {
@@ -284,6 +312,17 @@ async function finishPending(orderId: string): Promise<boolean> {
           if (Object.keys(jobs).length) tx.update(marker, { pending: jobs });
           else tx.delete(marker);
           tx.update(jobRef, { pendingRegeneration: months.length ? { ...current, months } : FieldValue.delete(), regenerationPending: months.length > 0 });
+          if (caller?.uid) {
+            tx.set(db.collection(CAPTURE_RESOLUTIONS).doc(`retry-${pending.publicationKey}-${month}-${caller.uid}`), {
+              orderId: actualOrderId, jobId: orderId, branchId: pending.branchId, monthKey: month,
+              publicationKey: pending.publicationKey, statementRegenerated,
+              uid: caller.uid, email: caller.email ?? null,
+              actorUid: caller.uid, actorEmail: caller.email ?? null,
+              actor: { uid: caller.uid, email: caller.email ?? null },
+              action: "retry_capture_regeneration", event: "retry_capture_regeneration",
+              atMs: Date.now(),
+            });
+          }
         });
       });
       if (lock.ran) remaining = remaining.filter(m => m !== month);
@@ -294,8 +333,17 @@ async function finishPending(orderId: string): Promise<boolean> {
   return remaining.length > 0;
 }
 
-export async function retryCaptureRegeneration(orderId: string): Promise<Result> {
-  const lock = await withOrderLock(orderId, async () => ({ ok: true as const, regenerationPending: await finishPending(orderId) }));
+export async function retryCaptureRegeneration(
+  orderIdOrInput: string | { orderId: string; caller?: Actor | null },
+  callerOrOptions?: Actor | { caller?: Actor | null } | null,
+): Promise<Result> {
+  const orderId = typeof orderIdOrInput === "string" ? orderIdOrInput : orderIdOrInput?.orderId;
+  if (typeof orderId !== "string" || !orderId) return refusal("invalid_request", 400);
+  const nested = callerOrOptions && typeof callerOrOptions === "object" && "caller" in callerOrOptions
+    ? callerOrOptions.caller : callerOrOptions;
+  const caller = (nested as Actor | null | undefined) ??
+    (typeof orderIdOrInput !== "string" ? orderIdOrInput.caller : undefined) ?? undefined;
+  const lock = await withOrderLock(orderId, async () => ({ ok: true as const, regenerationPending: await finishPending(orderId, caller) }));
   return lock.result ?? refusal("lock_busy", 409);
 }
 

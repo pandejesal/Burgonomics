@@ -188,6 +188,7 @@ import { expireAbandonedUnpaidOrders, __setAfterGatewayLookupForTests } from "..
 import {
   markPaymentVerificationInFlight,
   clearPaymentVerificationInFlight,
+  hasLivePaymentAttempt,
 } from "../src/modules/orders/paymentGate";
 import { refundLateCaptureOnCancelledOrder } from "../src/modules/payments/lateCaptureRefund";
 import { __setRefundPostForTests } from "../src/modules/payments/razorpay.service";
@@ -326,6 +327,89 @@ describe("P1-C layer 1 — the cancel transaction re-reads payment truth", () =>
 
     expect(stats.cancelled).toBe(1);
     expect(savedDocs["orders/ord_clear"].status.code).toBe("CANCELLED");
+  });
+
+  it("concurrent verifies: the first finisher cannot release the second's marker (CAS)", async () => {
+    savedDocs["orders/ord_concurrent"] = abandoned("ord_concurrent");
+    bindIntent("ord_concurrent", "rzp_concurrent");
+    control.razorpayPayments["rzp_concurrent"] = { items: [] };
+    const ref = db.collection("orders").doc("ord_concurrent");
+
+    // Two verifies in flight on the same order; B stamps over A's marker.
+    let fakeNow = Date.now();
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => fakeNow);
+    let attemptA: any, attemptB: any;
+    try {
+      attemptA = await markPaymentVerificationInFlight(ref, {
+        razorpayOrderId: "rzp_concurrent",
+        razorpayPaymentId: "pay_A",
+      });
+      fakeNow += 5_000;
+      attemptB = await markPaymentVerificationInFlight(ref, {
+        razorpayOrderId: "rzp_concurrent",
+        razorpayPaymentId: "pay_B",
+      });
+    } finally {
+      nowSpy.mockRestore();
+    }
+    expect(attemptA).toMatchObject({ status: "verifying", razorpayPaymentId: "pay_A" });
+    expect(savedDocs["orders/ord_concurrent"].paymentAttempt).toMatchObject({
+      status: "verifying",
+      razorpayPaymentId: "pay_B",
+      startedAt: attemptB.startedAt,
+    });
+
+    // A finishes first: its identity no longer matches the stored marker, so
+    // the release is a no-op and B's marker stays live...
+    expect(await clearPaymentVerificationInFlight(ref, "CAPTURE_NOT_CONFIRMED", attemptA)).toBe(false);
+    expect(savedDocs["orders/ord_concurrent"].paymentAttempt).toMatchObject({
+      status: "verifying",
+      razorpayPaymentId: "pay_B",
+    });
+    // ...and so does a release carrying B's payment id but A's startedAt.
+    expect(
+      await clearPaymentVerificationInFlight(ref, "CAPTURE_NOT_CONFIRMED", {
+        razorpayPaymentId: "pay_B",
+        startedAt: attemptA.startedAt,
+      })
+    ).toBe(false);
+    expect(hasLivePaymentAttempt(savedDocs["orders/ord_concurrent"])).toBe(true);
+
+    // The sweep still loses while B awaits the gateway.
+    let stats = await expireAbandonedUnpaidOrders();
+    expect(stats.cancelled).toBe(0);
+    expect(savedDocs["orders/ord_concurrent"].status.code).toBe("PLACED");
+
+    // B finishes: its own identity matches, the marker settles, expiry wins.
+    expect(await clearPaymentVerificationInFlight(ref, "CAPTURE_NOT_CONFIRMED", attemptB)).toBe(true);
+    expect(savedDocs["orders/ord_concurrent"].paymentAttempt.status).toBe("settled");
+    // An already-settled marker is never re-settled by a late releaser.
+    expect(await clearPaymentVerificationInFlight(ref, "CAPTURE_NOT_CONFIRMED", attemptB)).toBe(false);
+
+    stats = await expireAbandonedUnpaidOrders();
+    expect(stats.cancelled).toBe(1);
+    expect(savedDocs["orders/ord_concurrent"].status.code).toBe("CANCELLED");
+  });
+
+  it("a crashed verify (marker never cleared) still ages out and expires", async () => {
+    savedDocs["orders/ord_crashed"] = abandoned("ord_crashed");
+    bindIntent("ord_crashed", "rzp_crashed");
+    control.razorpayPayments["rzp_crashed"] = { items: [] };
+    const ref = db.collection("orders").doc("ord_crashed");
+    const attempt = await markPaymentVerificationInFlight(ref, {
+      razorpayOrderId: "rzp_crashed",
+      razorpayPaymentId: "pay_crashed",
+    });
+    expect(attempt).toMatchObject({ status: "verifying", razorpayPaymentId: "pay_crashed" });
+    expect(hasLivePaymentAttempt(savedDocs["orders/ord_crashed"])).toBe(true);
+
+    // No clear ever arrives; the clock passes the marker TTL.
+    savedDocs["orders/ord_crashed"].paymentAttempt.startedAt = Date.now() - 20 * 60_000;
+    expect(hasLivePaymentAttempt(savedDocs["orders/ord_crashed"])).toBe(false);
+
+    const stats = await expireAbandonedUnpaidOrders();
+    expect(stats.cancelled).toBe(1);
+    expect(savedDocs["orders/ord_crashed"].status.code).toBe("CANCELLED");
   });
 });
 

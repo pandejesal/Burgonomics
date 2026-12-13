@@ -115,6 +115,7 @@ import {
   resolveStoreWrite,
   sanitizePublicStoreDoc,
 } from "../src/modules/stores/resolveStoreWrite";
+import { staffCloseOverrideInForce } from "../src/modules/stores/storeStatus";
 
 function seedClosedOutlet(): void {
   harness.savedDocs[`admin_stores/${STORE}`] = {
@@ -511,25 +512,74 @@ describe("resolveStoreWrite — server-owned closed-outlet writer", () => {
     );
   });
 
-  it("closure marker isolated: branch acceptingOrdersStatus closed only", async () => {
-    await expectClosedWithProvenance(
-      {
-        acceptingOrdersStatus: "closed",
-        storeStatusSource: "pos",
-        storeStatusUpdatedAt: "POS_TS",
-      },
-      {},
-      "pos",
-      "POS_TS"
-    );
+  // A plain POS/inactive close keeps the gate shut but takes NO staff
+  // ownership: no override is stamped, so `staffCloseOverrideInForce` (the
+  // predicate the Petpooja handler checks before an "open") stays false.
+  async function expectClosedWithoutStaffOwnership(
+    branch: Record<string, any>,
+    store: Record<string, any> = {}
+  ): Promise<any> {
+    seedOpenOutlet(branch, store);
+    const result = await resolveStoreWrite(STORE, publicEdit(), OWNER);
+    expect(result.closurePreserved).toBe(true);
+    const written = publicWrite().data;
+    expect(written.isOpen).toBe(false);
+    expect(written).not.toHaveProperty("storeStatusOverride");
+    expect(written).not.toHaveProperty("storeStatusSource");
+    expect(written).not.toHaveProperty("storeStatusUpdatedAt");
+    expect(
+      staffCloseOverrideInForce(written, harness.savedDocs[`branches/${BRANCH}`])
+    ).toBe(false);
+    return written;
+  }
+
+  it("closure marker isolated: branch acceptingOrdersStatus closed only takes no staff ownership", async () => {
+    await expectClosedWithoutStaffOwnership({
+      acceptingOrdersStatus: "closed",
+      storeStatusSource: "petpooja",
+      storeStatusUpdatedAt: "POS_TS",
+    });
   });
 
-  it("closure marker isolated: branch active false only", async () => {
-    await expectClosedWithProvenance(
-      { active: false, storeStatusSource: "inactive", storeStatusUpdatedAt: "INACTIVE_TS" },
-      {},
-      "inactive",
-      "INACTIVE_TS"
+  it("closure marker isolated: branch active false only takes no staff ownership", async () => {
+    await expectClosedWithoutStaffOwnership({
+      active: false,
+      storeStatusSource: "inactive",
+      storeStatusUpdatedAt: "INACTIVE_TS",
+    });
+  });
+
+  it("POS close + directory save + POS open succeeds", async () => {
+    // The state a Petpooja "closed" leaves behind: gate shut, source
+    // "petpooja" on storefront and branch, and no staff override anywhere.
+    seedOpenOutlet(
+      {
+        acceptingOrdersStatus: "closed",
+        storeStatusSource: "petpooja",
+        storeStatusUpdatedAt: "POS_CLOSE_TS",
+      },
+      { isOpen: false, storeStatusSource: "petpooja", storeStatusUpdatedAt: "POS_CLOSE_TS" }
     );
+
+    // A brand directory save (client row still claims isOpen:true) must keep
+    // the outlet shut WITHOUT promoting the POS close to a staff close.
+    const saved = await resolveStoreWrite(STORE, publicEdit(), OWNER);
+    expect(saved.closurePreserved).toBe(true);
+    const written = publicWrite().data;
+    expect(written.isOpen).toBe(false);
+    expect(written).not.toHaveProperty("storeStatusOverride");
+    const branchAfterSave = harness.savedDocs[`branches/${BRANCH}`];
+    // The exact gate the Petpooja handler applies before an "open": false is
+    // what lets the POS reopen succeed instead of being refused as staff-closed.
+    expect(staffCloseOverrideInForce(written, branchAfterSave)).toBe(false);
+
+    const reopened = { ...written, isOpen: true, storeStatusSource: "petpooja" };
+    expect(
+      staffCloseOverrideInForce(reopened, {
+        ...branchAfterSave,
+        acceptingOrdersStatus: "open",
+      })
+    ).toBe(false);
+    expect(reopened.isOpen).toBe(true);
   });
 });

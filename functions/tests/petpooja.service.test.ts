@@ -684,11 +684,10 @@ describe("Petpooja POS Bridge Service", () => {
       // AUTHORITATIVE stock channel, and before this test only in_stock: 0 was
       // pinned, so the mapping for every other value was unspecified.
       //
-      // Pin it: ONLY 1 / "1" / true mean in stock; anything else - including the
-      // push payload's "2" - resolves to out-of-stock. That is deliberately the
-      // SAFE direction (never sell what the POS 86-ed) and deliberately NOT a
-      // tolerant mapping (C07): the real encoding stays unknown until an actual
-      // on/off callback is observed, so neither branch may be "relaxed" quietly.
+      // Pin it: ONLY explicit 1 / "1" / true mean in stock and explicit
+      // 0 / "0" / false mean out-of-stock. Unknown ("ON") or omitted values make
+      // no stock assertion, so they keep the current state instead of being
+      // mass-86'd (same keep-state rule as "2" / Do Not Track below).
       const cases: Array<[unknown, boolean]> = [
         [1, true],
         ["1", true],
@@ -700,8 +699,8 @@ describe("Petpooja POS Bridge Service", () => {
         // §22: 2 = Do Not Track. The vendor makes no assertion, so the item
         // keeps its current state (true here) instead of being mass-86'd.
         [2, true],
-        ["ON", false],
-        [undefined, false],
+        ["ON", true], // unknown encoding — no stock assertion, keep current state
+        [undefined, true], // omitted — keep current state
       ];
 
       for (const [in_stock, expected] of cases) {

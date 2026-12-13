@@ -21,6 +21,7 @@ const { mockDb, savedDocs } = vi.hoisted(() => {
     },
     customerPhone: "+91 99999 88888",
     customerName: "Aarav Shah",
+    paymentChannel: "razorpay",
     status: "ready",
   });
   const mergeSet = (colName: string, docId: string, data: any) => {
@@ -497,6 +498,7 @@ describe("Porter Logistics Service", () => {
         deliveryAddress: { full: "100 Ft Road, Indiranagar", lat: 12.9784, lng: 77.6408 },
         customerPhone: "+91 99999 88888",
         customerName: "Aarav Shah",
+        paymentChannel: "razorpay",
         status: "ready",
       };
       const previousMock = config.mock.porterDispatch;
@@ -532,6 +534,7 @@ describe("Porter Logistics Service", () => {
         deliveryAddress: { full: "102, Shivalik Highstreet, Vastrapur", lat: 23.0338, lng: 72.5262 },
         customerPhone: "+91 99999 88888",
         customerName: "Aarav Shah",
+        paymentChannel: "razorpay",
         status: "ready",
         // Promoted correlated callback: binding is live, the protected
         // deliveryStatus sidecar still reads cancelled.
@@ -581,6 +584,34 @@ describe("Porter Logistics Service", () => {
         terminal: true,
       });
       expect(savedDocs["orders/order_prt_101"]?.deliveryStatus).toBe("delivered");
+    });
+
+    it("settles a COD cash order on Porter DELIVERED webhook (collection stamp in same write)", async () => {
+      savedDocs["orders/order_prt_cod"] = {
+        branchId: "b1",
+        porterOrderId: "PRTR-COD-1",
+        dispatchProvider: "porter",
+        deliveryStatus: "in_transit",
+        paymentChannel: "cash",
+        paymentMethod: "cod",
+        paymentStatus: "pending",
+        payment: { method: "cod", status: "pending" },
+        cashDuePaise: 10900,
+        settlementEffectiveAtMs: Date.now() - 86_400_000,
+        store: { name: "Burgonomics CG Road", phone: "+91 98250 12345" },
+      };
+      await handlePorterWebhook("raw_body", porterSig("raw_body"), {
+        event: "DELIVERED",
+        request_id: "REQ-order_prt_cod",
+        order_id: "PRTR-COD-1",
+      });
+      const doc = savedDocs["orders/order_prt_cod"];
+      expect(doc.deliveryStatus).toBe("delivered");
+      expect(doc.cashCollectedPaise).toBe(10900);
+      expect(doc.paymentStatus).toBe("paid");
+      expect(typeof doc.cashCompletedAtMs).toBe("number");
+      expect(doc.settlementEffectiveAtMs).toBe(doc.cashCompletedAtMs);
+      expect(doc.receiptEvidence).toMatchObject({ kind: "cash", paise: 10900, by: "server" });
     });
 
     it("rejects a forged Porter webhook with 401 semantics and zero writes", async () => {      const before = Object.keys(savedDocs).length;
@@ -771,6 +802,7 @@ describe("Porter Logistics Service", () => {
     it("dispatches order manually via Branch POS Terminal fallback", async () => {
       savedDocs["orders/order_manual_103"] = {
         id: "order_manual_103",
+        paymentChannel: "razorpay",
         status: "ready",
       };
 
@@ -818,6 +850,7 @@ describe("Porter Logistics Service", () => {
       orderType: "delivery",
       customerPhone: "+91 99999 88888",
       customerName: "Aarav Shah",
+      paymentChannel: "razorpay",
       branchCoordinates: { lat: 23.0131, lng: 72.5085 },
       deliveryAddress: {
         full: "102, Shivalik Highstreet, Vastrapur",
@@ -984,6 +1017,7 @@ describe("Porter Logistics Service", () => {
       orderType: "delivery",
       customerPhone: "+91 99999 88888",
       customerName: "Aarav Shah",
+      paymentChannel: "razorpay",
       branchCoordinates: { lat: 23.0131, lng: 72.5085 },
       deliveryAddress: {
         full: "102, Shivalik Highstreet, Vastrapur",
@@ -1027,6 +1061,123 @@ describe("Porter Logistics Service", () => {
       expect(doc.deliveryStatus).toBeUndefined();
     });
 
+    const errJson = (status: number, body: any = { message: "upstream fault" }) =>
+      ({ ok: false, status, json: async () => body }) as any;
+
+    it("parks a 5xx create outcome as needs_reconciliation, never retryable dispatch_failed", async () => {
+      savedDocs["orders/order_5xx_1"] = liveOrder();
+      globalThis.fetch = vi.fn(async () => errJson(503));
+      const err: any = await bookPorterRider("order_5xx_1", "Store Manager").then(
+        () => null,
+        (e) => e
+      );
+      expect(err?.code).toBe("PROVIDER_BOOK_AMBIGUOUS");
+      expect(err?.statusCode).toBe(502);
+      const doc = savedDocs["orders/order_5xx_1"];
+      expect(doc.porterDispatchStatus).toBe("needs_reconciliation");
+      expect(doc.porterOrderId).toBeUndefined();
+    });
+
+    it("parks a timeout/abort during create as needs_reconciliation", async () => {
+      savedDocs["orders/order_timeout_1"] = liveOrder();
+      const timeout: any = new Error("The operation was aborted due to timeout");
+      timeout.name = "TimeoutError";
+      globalThis.fetch = vi.fn(async () => {
+        throw timeout;
+      });
+      const err: any = await bookPorterRider("order_timeout_1", "Store Manager").then(
+        () => null,
+        (e) => e
+      );
+      expect(err?.code).toBe("PROVIDER_BOOK_AMBIGUOUS");
+      expect(savedDocs["orders/order_timeout_1"].porterDispatchStatus).toBe(
+        "needs_reconciliation"
+      );
+    });
+
+    it("parks an unparseable 2xx body as needs_reconciliation (parse failure is uncertainty)", async () => {
+      savedDocs["orders/order_parse_1"] = liveOrder();
+      globalThis.fetch = vi.fn(
+        async () =>
+          ({
+            ok: true,
+            status: 200,
+            json: async () => {
+              throw new SyntaxError("Unexpected token < in JSON at position 0");
+            },
+          }) as any
+      );
+      const err: any = await bookPorterRider("order_parse_1", "Store Manager").then(
+        () => null,
+        (e) => e
+      );
+      expect(err?.code).toBe("PROVIDER_BOOK_AMBIGUOUS");
+      expect(savedDocs["orders/order_parse_1"].porterDispatchStatus).toBe("needs_reconciliation");
+      expect(savedDocs["orders/order_parse_1"].porterOrderId).toBeUndefined();
+    });
+
+    it("parks an unknown transport throw as needs_reconciliation", async () => {
+      savedDocs["orders/order_unknown_1"] = liveOrder();
+      globalThis.fetch = vi.fn(async () => {
+        throw new TypeError("fetch failed");
+      });
+      const err: any = await bookPorterRider("order_unknown_1", "Store Manager").then(
+        () => null,
+        (e) => e
+      );
+      expect(err?.code).toBe("PROVIDER_BOOK_AMBIGUOUS");
+      expect(savedDocs["orders/order_unknown_1"].porterDispatchStatus).toBe(
+        "needs_reconciliation"
+      );
+    });
+
+    it("parks an accidental 429 as needs_reconciliation, not a proven refusal", async () => {
+      savedDocs["orders/order_429_1"] = liveOrder();
+      globalThis.fetch = vi.fn(async () => errJson(429, { message: "rate limited" }));
+      const err: any = await bookPorterRider("order_429_1", "Store Manager").then(
+        () => null,
+        (e) => e
+      );
+      expect(err?.code).toBe("PROVIDER_BOOK_AMBIGUOUS");
+      expect(savedDocs["orders/order_429_1"].porterDispatchStatus).toBe("needs_reconciliation");
+    });
+
+    it("only a proven non-accidental 4xx refusal is retryable dispatch_failed (422 control)", async () => {
+      savedDocs["orders/order_422_1"] = liveOrder();
+      globalThis.fetch = vi.fn(async () => errJson(422, { message: "invalid drop pin" }));
+      const err: any = await bookPorterRider("order_422_1", "Store Manager").then(
+        () => null,
+        (e) => e
+      );
+      expect(err?.code).not.toBe("PROVIDER_BOOK_AMBIGUOUS");
+      expect(err?.httpStatus).toBe(422);
+      expect(savedDocs["orders/order_422_1"].porterDispatchStatus).toBe("dispatch_failed");
+    });
+
+    it("refuses a retry from the parked needs_reconciliation state without POSTing again", async () => {
+      savedDocs["orders/order_retry_blocked"] = liveOrder();
+      const fetchSpy = vi.fn(async () => errJson(500));
+      globalThis.fetch = fetchSpy;
+      const first: any = await bookPorterRider("order_retry_blocked", "Store Manager").then(
+        () => null,
+        (e) => e
+      );
+      expect(first?.code).toBe("PROVIDER_BOOK_AMBIGUOUS");
+      expect(savedDocs["orders/order_retry_blocked"].porterDispatchStatus).toBe(
+        "needs_reconciliation"
+      );
+      // Even with Porter now healthy, the parked order must not re-POST.
+      fetchSpy.mockImplementation(async () => okJson({ order_id: "PRTR-SHOULD-NOT-BOOK" }));
+      const second: any = await bookPorterRider("order_retry_blocked", "Store Manager").then(
+        () => null,
+        (e) => e
+      );
+      expect(second?.code).toBe("DISPATCH_RECONCILIATION_REQUIRED");
+      expect(second?.statusCode).toBe(409);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(savedDocs["orders/order_retry_blocked"].porterOrderId).toBeUndefined();
+    });
+
     it("a live 2xx WITH an order id still dispatches (positive control)", async () => {
       savedDocs["orders/order_live_ok_1"] = liveOrder();
       globalThis.fetch = vi.fn(async (_url: any, _init: any) =>
@@ -1060,6 +1211,51 @@ describe("Porter Logistics Service", () => {
       expect(doc.deliveryStatus).toBe("rider_cancelled");
       expect(doc.needsRebook).toBe(true);
       expect(doc.porterDispatchStatus).toBe("cancelled_by_store");
+      // The local release MUST carry the blocking pending-cancel record:
+      // the remote rider may still be live until the dashboard cancel is
+      // confirmed, so no replacement dispatch may proceed.
+      expect(doc.dispatchPendingCancel).toMatchObject({
+        provider: "porter",
+        providerOrderId: "PRTR-ORD-LIVE",
+        reason: "staff_cancelled",
+        state: "manual_required",
+        providerCanCancel: false,
+        requestedBy: "Store Manager",
+      });
+      expect(doc.dispatchPendingCancel.staffActionRequired).toMatch(/Porter enterprise dashboard/);
+    });
+
+    it("blocks rebook after a staff cancel until the remote cancel is confirmed", async () => {
+      savedDocs["orders/order_cancel_rebook_block"] = {
+        branchId: "branch_ahmedabad_1",
+        store: { name: "Burgonomics CG Road", phone: "+91 98250 12345" },
+        orderType: "delivery",
+        customerPhone: "+91 99999 88888",
+        customerName: "Aarav Shah",
+        paymentChannel: "razorpay",
+        branchCoordinates: { lat: 23.0131, lng: 72.5085 },
+        deliveryAddress: {
+          full: "102, Shivalik Highstreet, Vastrapur",
+          lat: 23.0338,
+          lng: 72.5262,
+        },
+        porterOrderId: "PRTR-ORD-LIVE3",
+        deliveryStatus: "dispatched",
+      };
+      await cancelPorterBooking("order_cancel_rebook_block", "Store Manager", ownBranchCaller);
+      const err: any = await rebookPorterRider(
+        "order_cancel_rebook_block",
+        "Store Manager",
+        ownBranchCaller
+      ).then(
+        () => null,
+        (e) => e
+      );
+      expect(err?.code).toBe("DISPATCH_CANCEL_UNCONFIRMED");
+      expect(err?.statusCode).toBe(409);
+      // No replacement booking was minted on top of the unconfirmed cancel.
+      expect(savedDocs["orders/order_cancel_rebook_block"].porterOrderId).toBe("PRTR-ORD-LIVE3");
+      expect(savedDocs["orders/order_cancel_rebook_block"].deliveryStatus).toBe("rider_cancelled");
     });
 
     it("409s when no active Porter booking exists", async () => {

@@ -690,10 +690,19 @@ export async function addTicketMessage(params: {
     timestamp: new Date().toISOString(),
   };
 
+  // Terminal tickets (resolved/closed) must never be reopened by a message:
+  // mirroring the firestore.rules contract, only the timeline append and
+  // updatedAt may change. Reopening would also let a later resolve overwrite
+  // the stored resolution (money) record.
+  const isTerminalTicket = ticket.status === "resolved" || ticket.status === "closed";
   await ticketRef.update({
     timeline: FieldValue.arrayUnion(event),
-    status: senderRole === "customer" ? "open" : "in_progress",
-    lastActivityAt: FieldValue.serverTimestamp(),
+    ...(isTerminalTicket
+      ? {}
+      : {
+          status: senderRole === "customer" ? "open" : "in_progress",
+          lastActivityAt: FieldValue.serverTimestamp(),
+        }),
     updatedAt: FieldValue.serverTimestamp(),
   });
 
@@ -850,6 +859,82 @@ async function writePendingResolutionMarker(
     { pendingResolution: marker, updatedAt: FieldValue.serverTimestamp() },
     { merge: true }
   );
+}
+
+/**
+ * Proven PRE-GATEWAY refusals from `autoRefund`: each is thrown before any
+ * gateway POST is attempted, so no money can have moved under this intent —
+ * the captured payment does not match, the amount exceeds the remaining
+ * refundable balance (or the order total), the order is already refunded, or
+ * a full refund cannot be issued beside existing partials. For these (and
+ * ONLY these) the pending marker is cleared and the refusal recorded, so a
+ * corrected-amount retry is a fresh intent instead of a permanent
+ * TICKET_PENDING_REFUND_CONFLICT. Every other failure (uncertain outcome,
+ * 5xx, timeout, in-progress, reconciliation) KEEPS the marker: money may
+ * already be out, and a different-amount retry must stay blocked.
+ */
+const PRE_GATEWAY_REFUND_REFUSAL_CODES = new Set([
+  "NO_CAPTURED_PAYMENT",
+  "REFUND_AMOUNT_EXCEEDS",
+  "REFUND_EXCEEDS_REMAINING",
+  "ALREADY_REFUNDED",
+  "REFUND_PARTIALS_EXIST",
+]);
+
+function isProvenPreGatewayRefundRefusal(err: any): boolean {
+  return PRE_GATEWAY_REFUND_REFUSAL_CODES.has(String(err?.code || ""));
+}
+
+/**
+ * Clear OUR pending marker after a proven pre-gateway refusal and record the
+ * refusal for staff. Conditional on still holding the resolution lease and
+ * on the marker still being ours — a takeover's marker is never erased.
+ * Best-effort: if the clear fails the marker stays (fail-closed conflict)
+ * and the original refusal still propagates.
+ */
+async function clearPendingResolutionMarkerAfterRefusal(
+  ticketRef: FirebaseFirestore.DocumentReference,
+  claimToken: ClaimToken,
+  marker: PendingResolutionMarker,
+  err: any
+): Promise<void> {
+  try {
+    await db.runTransaction(async (tx: FirebaseFirestore.Transaction) => {
+      const snap = await tx.get(ticketRef);
+      if (!snap.exists) return;
+      const live = (snap.data() || {}) as Record<string, any>;
+      const claim = live.resolutionClaim;
+      if (
+        claim?.claimedAt !== claimToken.claimedAt ||
+        (claim?.actorUid ?? null) !== claimToken.actorUid
+      ) {
+        return;
+      }
+      if (pendingResolutionOf(live)?.refundRequestId !== marker.refundRequestId) return;
+      tx.set(
+        ticketRef,
+        {
+          pendingResolution: FieldValue.delete(),
+          lastRefundRefusal: {
+            code: String(err?.code || ""),
+            message: String(err?.message || err?.code || "").slice(0, 300),
+            refundRequestId: marker.refundRequestId,
+            action: marker.action,
+            amountRupees: marker.amountRupees,
+            razorpayPaymentId: marker.razorpayPaymentId,
+            refusedAt: Date.now(),
+          },
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    });
+  } catch (clearErr: any) {
+    console.warn(
+      `[Tickets] pending-resolution marker clear after pre-gateway refusal failed for ${ticketRef.id}:`,
+      clearErr?.message || clearErr
+    );
+  }
 }
 
 /**
@@ -1135,20 +1220,31 @@ export async function resolveTicket(input: ResolveTicketInput) {
       markedAt: Date.now(),
     };
     await writePendingResolutionMarker(ticketRef, pendingMarker);
-    refundResult = await autoRefund(
-      {
-        orderId: liveTicket.orderId,
-        razorpayPaymentId,
-        amountRupees: action === "partial_refund" ? amount : undefined,
-        reason: refundReason,
-        refundRequestId: deterministicRequestId,
-      },
-      // P1-A: hand the VERIFIED staff caller through so autoRefund's own
-      // branch guard (`assertOrderBranchAccess`) runs. Passing nothing here
-      // was the second half of the exploit: a caller-less refund skipped the
-      // only remaining ownership check downstream of the ticket.
-      input.caller
-    );
+    try {
+      refundResult = await autoRefund(
+        {
+          orderId: liveTicket.orderId,
+          razorpayPaymentId,
+          amountRupees: action === "partial_refund" ? amount : undefined,
+          reason: refundReason,
+          refundRequestId: deterministicRequestId,
+        },
+        // P1-A: hand the VERIFIED staff caller through so autoRefund's own
+        // branch guard (`assertOrderBranchAccess`) runs. Passing nothing here
+        // was the second half of the exploit: a caller-less refund skipped the
+        // only remaining ownership check downstream of the ticket.
+        input.caller
+      );
+    } catch (err: any) {
+      // Proven pre-gateway refusal: no POST was made, so this intent never
+      // moved money — clear its marker (recording the refusal) or a
+      // corrected-amount retry would 409 forever beside it. Uncertain/5xx
+      // failures keep the marker (see PRE_GATEWAY_REFUND_REFUSAL_CODES).
+      if (isProvenPreGatewayRefundRefusal(err)) {
+        await clearPendingResolutionMarkerAfterRefusal(ticketRef, claimToken, pendingMarker, err);
+      }
+      throw err;
+    }
     // The refund has settled: refresh the marker with the gateway id BEFORE
     // the resolution commit, so an aborted commit leaves the settled receipt
     // on the ticket for the retry to replay. Best-effort — the commit below
@@ -1222,10 +1318,13 @@ export async function resolveTicket(input: ResolveTicketInput) {
   } finally {
     if (!resolutionCommitted) {
       // Only the LEASE is released here. The pending-resolution marker is
-      // deliberately NOT deleted: the marker refresh after a settled refund is
+      // NOT deleted here: the marker refresh after a settled refund is
       // best-effort, so "no gateway id on the marker" is not proof that no
       // money moved. Deleting it let a corrected-amount retry refund again; a
       // stuck marker only blocks retries until a human resolves the ticket.
+      // The one exception is a proven pre-gateway refusal from autoRefund,
+      // whose catch above clears the marker (and records the refusal) before
+      // this finally runs — no POST, no money, no intent to protect.
       await releaseResolutionClaim(ticketRef, claimToken);
     }
   }

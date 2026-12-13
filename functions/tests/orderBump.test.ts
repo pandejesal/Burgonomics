@@ -187,6 +187,34 @@ describe("bumpOrderStatus (server-side KDS bump)", () => {
     expect(savedDocs["orders/ord_1"].status).toMatchObject({ code: "PREPARING" });
   });
 
+  it("matches expectedStatus against a legacy bare-string status (bump and cancel)", async () => {
+    const cashLane = {
+      paymentChannel: "cash",
+      paymentMethod: "cod",
+      paymentStatus: "CASH_PENDING",
+      payment: { method: "cod", status: "CASH_PENDING" },
+    };
+    // Bare-string status: `current.code` is empty, so comparing only it made
+    // every accompanied bump/cancel 409 STALE forever.
+    savedDocs["orders/ord_legacy"] = { branchId: "b1", status: "pending", ...cashLane };
+    await bumpOrderStatus({
+      orderId: "ord_legacy",
+      status: "preparing",
+      expectedStatus: "pending",
+      caller: ownBranchCaller,
+    });
+    expect(savedDocs["orders/ord_legacy"].status).toMatchObject({ code: "PREPARING" });
+
+    savedDocs["orders/ord_legacy_cancel"] = { branchId: "b1", status: "PLACED", ...cashLane };
+    await bumpOrderStatus({
+      orderId: "ord_legacy_cancel",
+      status: "cancelled",
+      expectedStatus: "pending",
+      caller: ownBranchCaller,
+    });
+    expect(savedDocs["orders/ord_legacy_cancel"].status).toMatchObject({ code: "CANCELLED", terminal: true });
+  });
+
   it("rejects a bump whose expectedStatus is stale (409 STALE_ORDER_STATUS)", async () => {
     savedDocs["orders/ord_1"].status = { code: "PREPARING", terminal: false };
     await expect(

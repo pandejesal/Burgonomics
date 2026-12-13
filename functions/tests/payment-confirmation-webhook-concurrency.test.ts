@@ -739,8 +739,12 @@ describe("payment confirmation concurrency (webhook path)", () => {
     void a;
     void b;
 
-    expect(first.out().statusCode).toBe(200);
-    expect(second.out().statusCode).toBe(200);
+    // Guarded policy: exactly ONE racing delivery confirms (200); the
+    // pending sibling gets a retryable 202/503 so Razorpay redelivers and
+    // converges — never two confirmations of one capture.
+    const raceCodes = [first.out().statusCode, second.out().statusCode].sort((x, y) => x - y);
+    expect(raceCodes[0]).toBe(200);
+    expect([202, 503]).toContain(raceCodes[1]);
     const order = docs.get("orders/order_race_1")!.data;
     expect(order.paymentStatus).toBe("completed");
     expect(order.status).toMatchObject({ code: "CONFIRMED" });
@@ -790,7 +794,7 @@ describe("payment confirmation concurrency (webhook path)", () => {
     });
 
     const call = mockReqRes(capturedPayload("evt_race_x_1"));
-    const [, verified]: any[] = await Promise.all([
+    const [, verifySettled] = await Promise.allSettled([
       handleRazorpayWebhook(call.req, call.res),
       verifyPayment({
         orderId: "order_race_1",
@@ -800,8 +804,18 @@ describe("payment confirmation concurrency (webhook path)", () => {
       }),
     ]);
 
-    expect(call.out().statusCode).toBe(200);
-    expect(verified.success).toBe(true);
+    // Guarded policy: exactly ONE channel confirms; the pending sibling is
+    // retryable (verify → 202 CAPTURE_FULFILLMENT_PENDING, webhook → 202/503),
+    // never two confirmations racing to completion. Which channel won is
+    // settled below via `payment.verifiedAt` + the exact audit count.
+    const webhookCode = call.out().statusCode;
+    if (verifySettled.status === "rejected") {
+      expect([202, 503]).toContain((verifySettled.reason as any)?.statusCode);
+      expect(webhookCode).toBe(200);
+    } else {
+      expect(verifySettled.value.success).toBe(true);
+      expect([202, 503]).toContain(webhookCode);
+    }
     const order = docs.get("orders/order_race_1")!.data;
     expect(order.paymentStatus).toBe("completed");
     expect(order.status).toMatchObject({ code: "CONFIRMED" });

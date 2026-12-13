@@ -71,6 +71,7 @@ export default defineConfig({
             "tests/rules.chat-regional.emulator.test.ts",
             "tests/rules.chat-create-channel.emulator.test.ts",
             "tests/rules.public-surfaces.emulator.test.ts",
+            "tests/rules.registry-branch-scope.emulator.test.ts",
           ]),
     ],
   },

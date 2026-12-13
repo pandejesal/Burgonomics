@@ -166,6 +166,7 @@ const baseOrder = (over: Record<string, any> = {}) => ({
   },
   customerPhone: "+91 99999 88888",
   customerName: "Aarav Shah",
+  paymentChannel: "razorpay",
   status: "ready",
   ...over,
 });
@@ -361,6 +362,7 @@ describe("manualBranchDispatch: transactional in-house assignment", () => {
   it("decides from the re-read, not the stale pre-read (external booking landed in between)", async () => {
     seedOrder("ord_stale_read"); // pre-read: free
     control.txReadSnapshot = {
+      paymentChannel: "razorpay",
       deliveryStatus: "dispatched",
       dispatchStatus: "dispatched",
       dispatchProvider: "shadowfax",
@@ -625,6 +627,7 @@ describe("inactive/legacy provider-order bindings block in-house assignment", ()
   it("decides from the transactional re-read when the binding lands after the pre-read", async () => {
     seedOrder("ord_legacy_stale"); // pre-read: free
     control.txReadSnapshot = {
+      paymentChannel: "razorpay",
       deliveryStatus: "rider_cancelled",
       porterOrderId: "PRTR-TORN-9",
     };

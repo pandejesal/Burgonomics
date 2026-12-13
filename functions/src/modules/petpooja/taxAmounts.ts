@@ -19,11 +19,59 @@ export function allocatePetpoojaTax(amount: number, weights: number[]): number[]
   return minor.map((value) => value / 100);
 }
 
+/** A serialized Petpooja tax amount was missing, non-numeric, negative or non-finite. */
+export class InvalidPetpoojaTaxAmountError extends Error {
+  readonly code = "INVALID_PETPOOJA_TAX_AMOUNT";
+  constructor(amount: unknown) {
+    super(`Invalid Petpooja tax amount: ${typeof amount === "string" ? JSON.stringify(amount) : String(amount)}`);
+    this.name = "InvalidPetpoojaTaxAmountError";
+  }
+}
+
+/**
+ * Convert a validated amount to paise via its decimal string form, rounding
+ * half-up. Float multiplication would send 1.005 to 100 paise (100.4999...),
+ * and adding Number.EPSILON cannot recover the lost half-paise.
+ */
+function taxAmountToPaise(amount: unknown): number {
+  let representation: string;
+  if (typeof amount === "number") {
+    if (!Number.isFinite(amount) || amount < 0) throw new InvalidPetpoojaTaxAmountError(amount);
+    representation = String(amount);
+  } else if (typeof amount === "string") {
+    representation = amount.trim();
+    const numeric = representation === "" ? NaN : Number(representation);
+    if (!Number.isFinite(numeric) || numeric < 0) throw new InvalidPetpoojaTaxAmountError(amount);
+  } else {
+    throw new InvalidPetpoojaTaxAmountError(amount);
+  }
+  const match = /^\+?(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(representation);
+  if (!match) throw new InvalidPetpoojaTaxAmountError(amount);
+  const fraction = match[2] ?? match[3] ?? "";
+  const digits = (match[1] ?? "") + fraction;
+  const mantissa = BigInt(digits === "" ? "0" : digits);
+  if (mantissa === 0n) return 0;
+  // paise = mantissa * 10^exponent, rounded half-up when exponent is negative.
+  const exponent = Number(match[4] ?? 0) - fraction.length + 2;
+  let paise: bigint;
+  if (exponent >= 0) {
+    paise = mantissa * 10n ** BigInt(exponent);
+  } else if (-exponent > digits.length + 1) {
+    paise = 0n; // divisor exceeds twice the mantissa, so it rounds to zero.
+  } else {
+    const divisor = 10n ** BigInt(-exponent);
+    const quotient = mantissa / divisor;
+    paise = (mantissa % divisor) * 2n >= divisor ? quotient + 1n : quotient;
+  }
+  if (paise > BigInt(Number.MAX_SAFE_INTEGER)) throw new InvalidPetpoojaTaxAmountError(amount);
+  return Number(paise);
+}
+
 /** Summary rows must be the sum of the exact serialized item-tax amounts. */
 export function sumPetpoojaItemTax(
-  items: Array<{ item_tax?: Array<{ id: string; amount: string }> }>,
+  items: Array<{ item_tax?: Array<{ id: string; amount: string | number }> }>,
   taxId: string
 ): number {
   return items.reduce((sum, item) => sum + (item.item_tax || []).reduce((subtotal, row) =>
-    subtotal + (row.id === taxId ? Math.round(Number(row.amount) * 100) : 0), 0), 0) / 100;
+    subtotal + (row.id === taxId ? taxAmountToPaise(row.amount) : 0), 0), 0) / 100;
 }

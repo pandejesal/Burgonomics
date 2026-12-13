@@ -425,6 +425,51 @@ describe("addTicketMessage authz (Loop 57/58)", () => {
     ).rejects.toThrow(/outside your assigned branches/);
   });
 
+  it("does not reopen terminal tickets on message (timeline/updatedAt only)", async () => {
+    const resolution = { action: "full_refund", amount: 500, refundResult: { id: "rfnd_1" } };
+    savedDocs["support_tickets/tk_resolved_msg"] = {
+      customerId: "cust_1",
+      branchId: "branch_a",
+      status: "resolved",
+      resolution,
+      lastActivityAt: "prior-activity",
+    };
+    savedDocs["support_tickets/tk_closed_msg"] = {
+      customerId: "cust_1",
+      branchId: "branch_a",
+      status: "closed",
+      resolution,
+      lastActivityAt: "prior-activity",
+    };
+
+    const customerEvent = await addTicketMessage({
+      ticketId: "tk_resolved_msg",
+      senderId: "cust_1",
+      senderRole: "customer",
+      text: "Thanks, but one more question",
+      caller: { uid: "cust_1", role: "customer" },
+    });
+    const staffEvent = await addTicketMessage({
+      ticketId: "tk_closed_msg",
+      senderId: "staff_1",
+      senderRole: "branch_owner",
+      text: "Follow-up on closed ticket",
+      caller: { uid: "staff_1", role: "branch_owner", branchIds: ["branch_a"] },
+    });
+
+    for (const [ticketId, event, status] of [
+      ["tk_resolved_msg", customerEvent, "resolved"],
+      ["tk_closed_msg", staffEvent, "closed"],
+    ] as const) {
+      const saved = savedDocs[`support_tickets/${ticketId}`];
+      expect(saved.status).toBe(status);
+      expect(saved.resolution).toEqual(resolution);
+      expect(saved.lastActivityAt).toBe("prior-activity");
+      expect(saved.updatedAt).toBe("MOCK_SERVER_TIMESTAMP");
+      expect(saved.timeline).toEqual([event]);
+    }
+  });
+
   it("throws a clean not-found for missing tickets", async () => {
     await expect(
       addTicketMessage({

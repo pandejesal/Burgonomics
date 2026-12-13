@@ -10,6 +10,8 @@ import {
   confirmPendingCancelFromProvider,
   pendingCancelMatchesBooking,
 } from "./dispatch.cancelPending";
+import { applyProviderDeliveredCashSettlementInTx } from "../orders/settlements/providerDeliveredCash";
+import { logCashCompletionAfterStatement } from "../settlements/cashCompletion";
 
 /**
  * Borzo / Shadowfax webhook intake (DR10).
@@ -1495,6 +1497,13 @@ export async function handleDispatchWebhook(
             );
             const ignoredAfter = eventPatch.ignoredAfter;
 
+            // COD cash: settle in THIS transaction before any write, so a
+            // provider DELIVERED never terminal-completes an unpaid cash order.
+            let cashSettlement: Awaited<ReturnType<typeof applyProviderDeliveredCashSettlementInTx>> | null = null;
+            if (event === "DELIVERED" && !ignoredAfter) {
+              cashSettlement = await applyProviderDeliveredCashSettlementInTx(tx, freshOrder, targetOrderId);
+            }
+
             // Write map + order TOGETHER in transaction:
             tx.set(
               mapDocRef,
@@ -1523,7 +1532,7 @@ export async function handleDispatchWebhook(
                 ...(provider === "shadowfax" ? { shadowfaxOrderId: providerOrderId } : {}),
                 ...(ignoredAfter
                   ? { delivery: eventPatch.ignoredDeliveryMirror }
-                  : { deliveryStatus: "dispatched", ...eventPatch.updateData }),
+                  : { deliveryStatus: "dispatched", ...eventPatch.updateData, ...(cashSettlement?.patch ?? {}) }),
                 updatedAt: FieldValue.serverTimestamp(),
               },
               { merge: true }
@@ -1534,6 +1543,7 @@ export async function handleDispatchWebhook(
               freshOrder,
               riderCancelOutcome: eventPatch.riderCancelOutcome,
               ignoredAfter,
+              statementFlag: cashSettlement?.statementFlag ?? null,
             };
           });
 
@@ -1679,6 +1689,7 @@ export async function handleDispatchWebhook(
           }
 
           if (outcome?.ok) {
+            if (outcome.statementFlag) logCashCompletionAfterStatement(outcome.statementFlag);
             await markProcessed();
             if (outcome.riderCancelOutcome) {
               try {
@@ -1860,7 +1871,7 @@ export async function handleDispatchWebhook(
   // booking. Every predicate below is re-evaluated on the transaction read and
   // the event clock is monotonic per active booking.
   type WebhookTxOutcome =
-    | { kind: "ok"; riderCancelOutcome: ReturnType<typeof computeWebhookEventPatch>["riderCancelOutcome"] }
+    | { kind: "ok"; riderCancelOutcome: ReturnType<typeof computeWebhookEventPatch>["riderCancelOutcome"]; statementFlag?: any }
     | { kind: "binding_conflict"; conflict: BindingConflict }
     | { kind: "terminal" | "contained" | "stale_event" | "missing" | "ignored_after"; ignoredAfter?: string | null };
 
@@ -1925,15 +1936,22 @@ export async function handleDispatchWebhook(
       return { kind: "ignored_after", ignoredAfter: eventPatch.ignoredAfter };
     }
 
+    // COD cash settlement in THIS transaction, before the DELIVERED write.
+    let cashSettlement: Awaited<ReturnType<typeof applyProviderDeliveredCashSettlementInTx>> | null = null;
+    if (event === "DELIVERED") {
+      cashSettlement = await applyProviderDeliveredCashSettlementInTx(tx, freshOrder, orderRef.id);
+    }
+
     tx.set(
       orderRef,
       {
         ...eventPatch.updateData,
+        ...(cashSettlement?.patch ?? {}),
         ...(eventTs !== null ? { lastProviderEventAtMs: eventTs } : {}),
       },
       { merge: true }
     );
-    return { kind: "ok", riderCancelOutcome: eventPatch.riderCancelOutcome };
+    return { kind: "ok", riderCancelOutcome: eventPatch.riderCancelOutcome, statementFlag: cashSettlement?.statementFlag ?? null };
   };
 
   const outcome: WebhookTxOutcome =
@@ -1990,6 +2008,7 @@ export async function handleDispatchWebhook(
     return;
   }
   if (outcome.kind !== "ok") return; // defensive: every rejection is handled above
+  if (outcome.statementFlag) logCashCompletionAfterStatement(outcome.statementFlag);
   const riderCancelOutcome = outcome.riderCancelOutcome;
   await markProcessed();
 

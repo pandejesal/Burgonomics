@@ -10,9 +10,11 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
  *  - a fresh claim applies exactly once (positive control);
  *  - a STALE claim is taken over for crash recovery but can never resurrect a
  *    terminal order or double-settle it;
- *  - two concurrent takeovers of the SAME stale claim cannot double-settle
- *    (the D1 TOCTOU window: stale takeover is read-then-set, not CAS; damage
- *    must be contained by the downstream split/KOT/coin claims).
+ *  - two concurrent takeovers of the SAME stale claim cannot both proceed
+ *    (the D1 TOCTOU window is closed: stale takeover is a CAS inside a
+ *    transaction that re-reads and re-stamps only while the claim is still
+ *    the stale lease observed — exactly one takeover wins, the loser is
+ *    answered "inflight").
  *
  * Reading note (documented, not a silent reinterpretation): the owner asked
  * that a stale claim be "rejected or ignored". The production code deliberately
@@ -391,7 +393,7 @@ describe("Razorpay webhook idempotency claim (granted regression)", () => {
     expect(park).toMatchObject({ reason: "suppressed_later_state", status: "needs_review" });
   });
 
-  it("D1: two CONCURRENT takeovers of the SAME stale claim cannot double-settle", async () => {
+  it("D1/CAS: two CONCURRENT takeovers of the SAME stale claim — exactly one proceeds", async () => {
     control.seed("orders/order_race_stale_1", pendingOrder("order_race_stale_1", "pay_race_stale_1"));
     control.seed("branches/branch_surat_01", { razorpayAccountId: "acc_surat_1" });
     control.seed(`branch_monthly_fees/${branchMonthlyFeeId("branch_surat_01", istMonthKey())}`, monthlyFeeMet("branch_surat_01"));
@@ -424,18 +426,24 @@ describe("Razorpay webhook idempotency claim (granted regression)", () => {
     expect(order).toBeDefined();
     // Still exactly ONE claim document for the event id.
     expect(claimDocKeys()).toHaveLength(1);
-    // PROOF the D1 window really opened: both concurrent callers observed the
-    // stale lease and re-stamped it (read-then-set, no CAS), i.e. both took
-    // over � and the money-safety assertions above still hold.
+    // PROOF the CAS fired: both concurrent callers observed the SAME stale
+    // lease (barrier above), yet exactly ONE re-stamp committed - the loser
+    // re-read the winner's fresh stamp, saw the mismatch, wrote nothing.
     const takeovers = writeLog.filter(
       (e) =>
         e.path === "payment_audits/aud_evt_evt_race_stale_1" &&
         e.merge === true &&
         typeof e.data?.claimedAt === "number"
     );
-    expect(takeovers.length).toBeGreaterThanOrEqual(2);
-    // Each delivery must end in a determinate acknowledgement, never a silent drop.
-    expect([first.out().statusCode, second.out().statusCode].every((c) => c === 200 || c === 500)).toBe(true);
+    expect(takeovers).toHaveLength(1);
+    // Exactly one delivery proceeded (200 ok); the loser did not process:
+    // it was turned away as inflight (500 retry) - or, if it arrived after
+    // the winner completed, 200 already_processed. Either way it must not
+    // be a second `ok`.
+    const outcomes = [first.out(), second.out()];
+    expect(outcomes.filter((o) => o.body?.status === "ok")).toHaveLength(1);
+    const loser = outcomes.find((o) => o.body?.status !== "ok")!;
+    expect(loser.statusCode === 500 || loser.body?.status === "already_processed").toBe(true);
   });
 
   it("stale claim on an already-CONFIRMED order: re-entry keeps the single settlement receipt", async () => {

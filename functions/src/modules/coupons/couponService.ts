@@ -494,6 +494,88 @@ function scopeCoversStoredCoupon(
 }
 
 /**
+ * A list page plus whether more ACCEPTED rows exist beyond it. The flag rides
+ * on the array itself so existing array-shaped callers keep working; a scan
+ * that stopped early (page cap, no-progress cursor) also reports `true`
+ * rather than presenting a partial list as the complete one.
+ */
+export type TruncatedList<T> = T[] & { truncated: boolean };
+
+/** Raw documents read per Firestore page while hunting for accepted coupons. */
+const COUPON_SCAN_PAGE_SIZE = 200;
+/** Accepted coupons returned per list call (the page the caller asked for). */
+const COUPON_LIST_LIMIT = 200;
+/** Bound on the hunt: 100 pages x 200 = 20k documents scanned per list call. */
+const COUPON_MAX_SCAN_PAGES = 100;
+
+/**
+ * Pages the whole `coupons` collection until `maxResults` ACCEPTED coupons are
+ * collected (or the collection ends), instead of applying the page limit
+ * BEFORE the branch/customer filters — which silently hid in-scope coupons
+ * whenever 200 out-of-scope documents happened to sort first. The scope and
+ * support filters cannot be pushed into the query exactly (a stored scope is
+ * `"all"` or an arbitrary branch list, and visibility needs a subset test),
+ * so paging is the honest equivalent. `truncated` is set only when an
+ * accepted coupon exists beyond the returned page or the scan stopped early.
+ */
+async function collectCoupons<T>(
+  maxResults: number,
+  tryCollect: (coupon: Coupon) => Promise<T | null>
+): Promise<TruncatedList<T>> {
+  const out: T[] = [];
+  const seenDocIds = new Set<string>();
+  let cursorDoc: any;
+  let truncated = false;
+  let pages = 0;
+  while (pages < COUPON_MAX_SCAN_PAGES) {
+    pages += 1;
+    let query: any = db.collection(COUPONS).limit(COUPON_SCAN_PAGE_SIZE);
+    if (cursorDoc && typeof query?.startAfter === "function") {
+      query = query.startAfter(cursorDoc);
+    }
+    const snap = await query.get();
+    const docs: any[] = Array.isArray(snap?.docs) ? snap.docs : [];
+    if (docs.length === 0) break;
+    let sawNewDoc = false;
+    for (const doc of docs) {
+      const docId = String(doc?.id ?? "");
+      if (docId) {
+        if (seenDocIds.has(docId)) continue;
+        seenDocIds.add(docId);
+      }
+      sawNewDoc = true;
+      const coupon = normalizeCoupon(
+        doc.id,
+        typeof doc.data === "function" ? doc.data() : doc
+      );
+      if (!coupon) continue;
+      const item = await tryCollect(coupon);
+      if (item === null) continue;
+      if (out.length >= maxResults) {
+        truncated = true;
+        break;
+      }
+      out.push(item);
+    }
+    if (truncated) break;
+    // No progress (e.g. a datastore double without `startAfter` replaying the
+    // first page) must terminate, not spin. A full page was replayed, so
+    // unread documents may remain — report truncation, never fake completeness.
+    if (!sawNewDoc) {
+      truncated = docs.length >= COUPON_SCAN_PAGE_SIZE;
+      break;
+    }
+    if (docs.length < COUPON_SCAN_PAGE_SIZE) break;
+    if (pages >= COUPON_MAX_SCAN_PAGES) {
+      truncated = true;
+      break;
+    }
+    cursorDoc = docs[docs.length - 1];
+  }
+  return Object.assign(out, { truncated });
+}
+
+/**
  * Every coupon with its live usage, CLAMPED to the caller's branch scope.
  *
  * The route used to call this with no caller at all, so a `regional_manager`'s
@@ -505,17 +587,14 @@ function scopeCoversStoredCoupon(
  *
  * Ordered newest-first by creation.
  */
-export async function listCoupons(actor: CouponActor): Promise<CouponSummary[]> {
+export async function listCoupons(
+  actor: CouponActor
+): Promise<TruncatedList<CouponSummary>> {
   const scope = await loadActorScope(actor);
-  const snap = await db.collection(COUPONS).limit(200).get();
-  const docs = Array.isArray(snap?.docs) ? snap.docs : [];
   const nowMs = Date.now();
-  const out: CouponSummary[] = [];
-  for (const doc of docs) {
-    const coupon = normalizeCoupon(doc.id, typeof doc.data === "function" ? doc.data() : doc);
-    if (!coupon) continue;
+  const out = await collectCoupons<CouponSummary>(COUPON_LIST_LIMIT, async (coupon) => {
     // Out of scope: skip BEFORE the usage read, so a hidden coupon costs nothing.
-    if (!scopeCoversStoredCoupon(coupon.branchScope, scope)) continue;
+    if (!scopeCoversStoredCoupon(coupon.branchScope, scope)) return null;
     let stats = { committed: 0, reserved: 0 };
     try {
       const statsSnap = await couponStatsRef(coupon.code).get();
@@ -523,8 +602,8 @@ export async function listCoupons(actor: CouponActor): Promise<CouponSummary[]> 
     } catch {
       // A counter read failure must not hide the coupon; usage shows 0.
     }
-    out.push(toSummary(coupon, stats));
-  }
+    return toSummary(coupon, stats);
+  });
   return out.sort((a, b) => (b.createdAtMs ?? 0) - (a.createdAtMs ?? 0));
 }
 
@@ -620,65 +699,52 @@ export async function listCouponUsage(
  * Only the public-safe fields leave the server — never `totalCap` internals or
  * another customer's id.
  */
+export interface AvailableCoupon {
+  code: string;
+  title: string;
+  discountType: string;
+  value: number;
+  maxDiscount: number | null;
+  minOrder: number;
+  validToMs: number | null;
+}
+
 export async function listAvailableCoupons(params: {
   branchId?: string | null;
   customerId?: string | null;
   nowMs?: number;
-}): Promise<
-  Array<{
-    code: string;
-    title: string;
-    discountType: string;
-    value: number;
-    maxDiscount: number | null;
-    minOrder: number;
-    validToMs: number | null;
-  }>
-> {
+}): Promise<TruncatedList<AvailableCoupon>> {
   const nowMs = params.nowMs ?? Date.now();
-  const snap = await db.collection(COUPONS).limit(200).get();
-  const docs = Array.isArray(snap?.docs) ? snap.docs : [];
-  const out: Array<{
-    code: string;
-    title: string;
-    discountType: string;
-    value: number;
-    maxDiscount: number | null;
-    minOrder: number;
-    validToMs: number | null;
-  }> = [];
-
-  for (const doc of docs) {
-    const coupon = normalizeCoupon(doc.id, typeof doc.data === "function" ? doc.data() : doc);
-    if (!coupon || !coupon.active) continue;
-    if (coupon.validFromMs !== null && nowMs < coupon.validFromMs) continue;
-    if (coupon.validToMs !== null && nowMs > coupon.validToMs) continue;
+  return collectCoupons<AvailableCoupon>(COUPON_LIST_LIMIT, async (coupon) => {
+    if (!coupon.active) return null;
+    if (coupon.validFromMs !== null && nowMs < coupon.validFromMs) return null;
+    if (coupon.validToMs !== null && nowMs > coupon.validToMs) return null;
     if (
       coupon.branchScope !== "all" &&
       (!params.branchId || !coupon.branchScope.includes(params.branchId))
     ) {
-      continue;
+      return null;
     }
     // A coupon issued to another customer is not "available" to this one.
     if (coupon.customerScope && coupon.customerScope !== String(params.customerId ?? "")) {
-      continue;
+      return null;
     }
     try {
       const usage = await readCouponUsage(coupon.code, params.customerId, nowMs);
-      if (coupon.totalCap !== null && usage.totalUsed >= coupon.totalCap) continue;
+      if (coupon.totalCap !== null && usage.totalUsed >= coupon.totalCap) return null;
       if (
         coupon.perCustomerLimit !== null &&
         params.customerId &&
         usage.customerUsed >= coupon.perCustomerLimit
       ) {
-        continue;
+        return null;
       }
     } catch {
       // Unverifiable usage: hide it rather than promise a discount we cannot
       // honour. The quote route reports the outage explicitly.
-      continue;
+      return null;
     }
-    out.push({
+    return {
       code: coupon.code,
       title: coupon.title,
       discountType: coupon.discountType,
@@ -686,9 +752,8 @@ export async function listAvailableCoupons(params: {
       maxDiscount: coupon.maxDiscount,
       minOrder: coupon.minOrder,
       validToMs: coupon.validToMs,
-    });
-  }
-  return out;
+    };
+  });
 }
 
 export { COUPON_MESSAGES, couponMessage, couponRedemptionId, couponUsageRef, liveUsage };

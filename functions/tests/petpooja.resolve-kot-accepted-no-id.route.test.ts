@@ -442,4 +442,99 @@ describe("POST /petpooja/resolveKot admits accepted_unconfirmed", () => {
     expect(doc.kotSyncFailed).toBe(false);
     expect(doc.kotPrinted).toBe(true);
   });
+
+  it("printed is terminal: a later retry is refused and sends no second KOT", async () => {
+    seedAcceptedNoId("ord_printed_then_retry");
+
+    const printed = await post("/petpooja/resolveKot", {
+      orderId: "ord_printed_then_retry",
+      resolution: "printed",
+    });
+    expect(printed.status).toBe(200);
+    expect(await printed.json()).toMatchObject({ resolved: "printed" });
+    expect(posCalls()).toBe(0);
+
+    // `printed` binds the acceptance generation it confirms, like `retry` does.
+    const doc = h.savedDocs["orders/ord_printed_then_retry"];
+    expect(typeof doc.petpoojaResolvedGeneration).toBe("number");
+    expect(doc.petpoojaResolvedGeneration).toBe(doc.petpoojaAcceptanceGeneration);
+    expect(doc.petpoojaRetryCoversNextAcceptance).toBe(false);
+
+    const retry = await post("/petpooja/resolveKot", {
+      orderId: "ord_printed_then_retry",
+      resolution: "retry",
+    });
+    expect(retry.status).toBe(409);
+    expect(posCalls()).toBe(0);
+    expect(h.savedDocs["orders/ord_printed_then_retry"].petpoojaStatus).toBe("synced");
+    expect(h.savedDocs["orders/ord_printed_then_retry"].petpoojaResolution).toBe("printed");
+    expect(h.savedDocs["orders/ord_printed_then_retry"].petpoojaAcceptedNoId).toBe(true);
+
+    // Legacy printed rows (resolution + acceptance marker, no generation
+    // claim) are terminal too.
+    seedAcceptedNoId("ord_legacy_printed");
+    Object.assign(h.savedDocs["orders/ord_legacy_printed"], {
+      petpoojaStatus: "synced",
+      petpoojaSyncStatus: "synced",
+      petpoojaResolution: "printed",
+      kotPrinted: true,
+      kotPrintedSource: "staff_confirmed",
+    });
+    const legacyRetry = await post("/petpooja/resolveKot", {
+      orderId: "ord_legacy_printed",
+      resolution: "retry",
+    });
+    expect(legacyRetry.status).toBe(409);
+    expect(posCalls()).toBe(0);
+  });
+
+  it("concurrent printed/retry: exactly one wins, the loser is refused", async () => {
+    seedAcceptedNoId("ord_race_printed_retry");
+
+    const call = async (resolution: string) => {
+      const res = await post("/petpooja/resolveKot", {
+        orderId: "ord_race_printed_retry",
+        resolution,
+      });
+      return { resolution, status: res.status, body: await res.json() };
+    };
+    const results = await Promise.all([call("printed"), call("retry")]);
+    const winners = results.filter((r) => r.status === 200);
+    const losers = results.filter((r) => r.status === 409);
+    expect(winners).toHaveLength(1);
+    expect(losers).toHaveLength(1);
+    expect(losers[0].resolution).not.toBe(winners[0].resolution);
+
+    const doc = h.savedDocs["orders/ord_race_printed_retry"];
+    expect(doc.petpoojaResolution).toBe(winners[0].resolution);
+    if (winners[0].resolution === "printed") {
+      expect(posCalls()).toBe(0);
+      expect(doc.petpoojaStatus).toBe("synced");
+      expect(doc.petpoojaAcceptedNoId).toBe(true);
+    } else {
+      // The one authorised retry pushed exactly once and its id-less
+      // acceptance is the generation that decision covered.
+      expect(posCalls()).toBe(1);
+      expect(winners[0].body).toMatchObject({ pushed: true });
+      expect(doc.petpoojaResolvedGeneration).toBe(doc.petpoojaAcceptanceGeneration);
+    }
+  });
+
+  it("genuine retry of an unprinted parked row still pushes exactly once", async () => {
+    seedAcceptedNoId("ord_genuine_retry");
+
+    const res = await post("/petpooja/resolveKot", {
+      orderId: "ord_genuine_retry",
+      resolution: "retry",
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ resolved: "retry", pushed: true });
+    expect(posCalls()).toBe(1);
+
+    const doc = h.savedDocs["orders/ord_genuine_retry"];
+    expect(doc.petpoojaResolution).toBe("retry");
+    expect(doc.petpoojaAcceptedNoId).toBe(true);
+    expect(doc.petpoojaResolvedGeneration).toBe(doc.petpoojaAcceptanceGeneration);
+    expect(doc.petpoojaAcceptanceGeneration).toBeGreaterThan(0);
+  });
 });

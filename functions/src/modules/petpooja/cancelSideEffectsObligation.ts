@@ -2,6 +2,7 @@ import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 import {
   applyCancelSideEffects,
+  isRetryablePosCancelOutcome,
   type CancelSideEffectsResult,
 } from "../orders/cancelSideEffects";
 
@@ -107,7 +108,11 @@ export function posSideEffectFailures(result: CancelSideEffectsResult): string[]
   // recreate manual alerts and reset the provider retry budget.
   if (result.providerCancelSkipped === "helper_fault") failures.push("helper_fault");
   if (result.coinsRestored === "failed") failures.push("coin_restore");
-  if (result.posCancel === "helper_fault") failures.push("pos_side_effect");
+  // Any retryable POS outcome (swallowed helper fault, `pending_retry`,
+  // `busy`, `deferred`, `unsupported`, dead-lettered `failed`) keeps this
+  // obligation pending for the next drain — only a completed/no-op POS
+  // outcome may let it reach `done`.
+  if (isRetryablePosCancelOutcome(result.posCancel)) failures.push("pos_side_effect");
   return failures;
 }
 
@@ -133,9 +138,15 @@ async function recordObligationResult(
       if (data.status !== "processing") return false;
       if (data.claimToken !== token) return false;
       const done = failures.length === 0 && !fault;
+      const lastError = [...failures, fault ? String(fault?.message || fault).slice(0, 200) : ""]
+        .filter(Boolean)
+        .join("; ")
+        .slice(0, 300);
+      const posFailed = failures.includes("pos_side_effect");
       const common = {
         claimToken: null,
         claimedAt: null,
+        lastAttemptAt: FieldValue.serverTimestamp(),
         // r2: remember a successful coupon release so a retry of a different
         // failed obligation (e.g. courier) does not double-count the slot.
         ...(couponSucceeded ? { completedCoupon: true } : {}),
@@ -149,14 +160,24 @@ async function recordObligationResult(
               ...common,
               status: "done",
               processedAt: FieldValue.serverTimestamp(),
+              // A completed cleanup clears any earlier POS retry marker.
+              posCancelStatus: "completed",
+              posCancelLastError: null,
             }
           : {
               ...common,
               status: "pending",
-              lastError: [...failures, fault ? String(fault?.message || fault).slice(0, 200) : ""]
-                .filter(Boolean)
-                .join("; ")
-                .slice(0, 300),
+              lastError,
+              // Durable POS attempt/error marker: a failed POS cancel stays
+              // visibly pending (never `done`) with its attempt count + error.
+              ...(posFailed
+                ? {
+                    posCancelStatus: "pending_retry",
+                    posCancelAttempts: FieldValue.increment(1),
+                    posCancelLastError: lastError,
+                    posCancelLastAttemptAtMs: Date.now(),
+                  }
+                : {}),
             },
         { merge: true }
       );
@@ -202,6 +223,7 @@ export async function processPosCancelSideEffectObligation(
         {
           status: "processing",
           claimedAt: nowMs,
+          lastAttemptAtMs: nowMs,
           claimToken: token,
           attempts: Number(data.attempts || 0) + 1,
           updatedAt: FieldValue.serverTimestamp(),

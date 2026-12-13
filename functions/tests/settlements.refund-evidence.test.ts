@@ -219,3 +219,70 @@ describe("settlement refund evidence (review 5 finding 3)", () => {
     expect(summary.onlineOrders).toBe(1);
   });
 });
+
+describe("refundedPaiseOf scalar/map reconciliation (P1)", () => {
+  it("map-empty: a proven legacy scalar total still counts", () => {
+    const summary = summarizeSettlementOrders(
+      [
+        online("ord_map_empty", {
+          refundStatus: "partially_refunded",
+          settlementProcessedRefunds: {},
+          refundedTotalPaise: 20_000,
+        }),
+      ],
+      scope
+    );
+    expect(summary.onlineRefundedPaise).toBe(20_000);
+    expect(summary.onlineNetPaise).toBe(30_000);
+    expect(summary.refundEvidenceMissingOrders).toBe(0);
+  });
+
+  it("map-smaller-than-scalar: pre-map refunds in the scalar are not dropped", () => {
+    const summary = summarizeSettlementOrders(
+      [
+        online("ord_map_smaller", {
+          refundStatus: "partially_refunded",
+          settlementProcessedRefunds: { rf_new: 5_000 },
+          refundedTotalPaise: 20_000,
+        }),
+      ],
+      scope
+    );
+    expect(summary.onlineRefundedPaise).toBe(20_000);
+    expect(summary.onlineNetPaise).toBe(30_000);
+  });
+
+  it("map-smaller-than-scalar: an unrepresented scalar receipt adds to the map without double-counting the scalar", () => {
+    const summary = summarizeSettlementOrders(
+      [
+        online("ord_unrepresented_receipt", {
+          refundStatus: "partially_refunded",
+          settlementProcessedRefunds: { rf_new: 5_000 },
+          refundedTotalPaise: 5_000,
+          refundId: "rf_old",
+          refundAmount: 150,
+        }),
+      ],
+      scope
+    );
+    expect(summary.onlineRefundedPaise).toBe(20_000);
+    expect(summary.onlineNetPaise).toBe(30_000);
+  });
+
+  it("map-larger: the map sum wins and a represented scalar receipt is not counted twice", () => {
+    const summary = summarizeSettlementOrders(
+      [
+        online("ord_map_larger", {
+          refundStatus: "partially_refunded",
+          settlementProcessedRefunds: { rf_1: 12_000, rf_2: 8_000 },
+          refundedTotalPaise: 12_500,
+          refundId: "rf_1",
+          refundAmount: 120,
+        }),
+      ],
+      scope
+    );
+    expect(summary.onlineRefundedPaise).toBe(20_000);
+    expect(summary.onlineNetPaise).toBe(30_000);
+  });
+});

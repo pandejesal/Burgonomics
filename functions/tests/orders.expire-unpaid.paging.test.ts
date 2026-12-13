@@ -13,6 +13,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const h = vi.hoisted(() => {
   const docs = new Map<string, any>();
   const snapshots: any[] = [];
+  /** Fault-injection for the mid-run-abort test: fail the Nth `orders` page read. */
+  const control = { ordersGetCalls: 0, failOnOrdersGetCall: null as number | null };
   const copy = (value: any) => (value === undefined ? undefined : structuredClone(value));
   const apply = (path: string, data: any, merge?: boolean) => {
     docs.set(path, merge ? { ...(docs.get(path) ?? {}), ...copy(data) } : copy(data));
@@ -61,6 +63,12 @@ const h = vi.hoisted(() => {
         return builder;
       },
       get: async () => {
+        if (collection === "orders") {
+          control.ordersGetCalls += 1;
+          if (control.failOnOrdersGetCall === control.ordersGetCalls) {
+            throw new Error("simulated page read failure");
+          }
+        }
         const found = rows();
         return { empty: found.length === 0, docs: found.map((row) => ({ id: row.id, data: () => copy(row.data) })) };
       },
@@ -88,7 +96,18 @@ const h = vi.hoisted(() => {
     },
   };
 
-  return { docs, db, snapshots, reset: () => { docs.clear(); snapshots.length = 0; } };
+  return {
+    docs,
+    db,
+    snapshots,
+    control,
+    reset: () => {
+      docs.clear();
+      snapshots.length = 0;
+      control.ordersGetCalls = 0;
+      control.failOnOrdersGetCall = null;
+    },
+  };
 });
 
 vi.mock("../src/core/firebase", () => ({ db: h.db }));
@@ -136,6 +155,7 @@ vi.mock("../src/core/errors", async (importOriginal) => {
   };
 });
 
+import { captureErrorSnapshot } from "../src/core/errors";
 import { expireAbandonedUnpaidOrders, UNPAID_EXPIRY_SCAN_LIMIT } from "../src/modules/orders/expireUnpaidOrders";
 
 const OLD = new Date(Date.now() - 40 * 60_000).toISOString();
@@ -240,5 +260,35 @@ describe("unpaid expiry scan pages instead of reading a fixed 100-doc window (A2
     expect(stats.scanned).toBeLessThanOrEqual(UNPAID_EXPIRY_SCAN_LIMIT * 10);
     expect(stats.pageCapped).toBe(true);
     expect(h.snapshots.some((s) => /scan cap|page cap|not fully scanned/i.test(String(s.message)))).toBe(true);
+  });
+
+  it("persists the cursor after page 1, so a mid-run abort resumes at the next page (P2)", async () => {
+    for (let i = 1; i <= 100; i += 1) {
+      const id = `ord_a_young_${String(i).padStart(3, "0")}`;
+      h.docs.set(`orders/${id}`, draft(id, RECENT));
+    }
+    for (let i = 1; i <= 20; i += 1) {
+      const id = `ord_b_young_${String(i).padStart(3, "0")}`;
+      h.docs.set(`orders/${id}`, draft(id, RECENT));
+    }
+    // Page 2's read fails, and the scan-failure snapshot throws SYNCHRONOUSLY —
+    // escaping its `.catch(...)` chain — so the run aborts before the final
+    // write, exactly like a timeout/kill between pages. Only the per-page
+    // write can have persisted the cursor by then.
+    h.control.failOnOrdersGetCall = 2;
+    (captureErrorSnapshot as any).mockImplementationOnce(() => {
+      throw new Error("simulated mid-run abort");
+    });
+
+    await expect(expireAbandonedUnpaidOrders()).rejects.toThrow("simulated mid-run abort");
+    expect(h.docs.get("scheduler_locks/unpaid-expiry-cursor")?.cursorId).toBe("ord_a_young_100");
+
+    h.control.failOnOrdersGetCall = null;
+    h.control.ordersGetCalls = 0;
+    const stats = await expireAbandonedUnpaidOrders();
+
+    // Resumed after page 1: only the 20 tail docs are scanned, then wrap-around.
+    expect(stats.scanned).toBe(20);
+    expect(h.docs.get("scheduler_locks/unpaid-expiry-cursor")?.cursorId).toBe("");
   });
 });

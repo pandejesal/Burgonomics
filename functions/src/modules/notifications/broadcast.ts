@@ -1,3 +1,4 @@
+import { createHash } from "crypto";
 import { z } from "zod";
 import { db } from "../../core/firebase";
 import { FieldValue, FieldPath } from "firebase-admin/firestore";
@@ -51,8 +52,23 @@ export const BROADCAST_PAGE_SIZE = 500;
 /** Safety bound on pagination loops (500 × 50 = counted device docs). */
 const BROADCAST_MAX_PAGES = 50;
 
+export type BroadcastStatus =
+  | "sent"
+  | "partial"
+  | "failed"
+  | "no_eligible_devices"
+  | "no_devices";
+
+/** sha256-hex a resume cursor for persistence; the raw value is a credential-like FCM token/doc id. */
+function hashBroadcastCursor(cursor: string | null): string | null {
+  return cursor ? createHash("sha256").update(cursor).digest("hex") : null;
+}
+
 export interface BroadcastResult {
   success: boolean;
+  status: BroadcastStatus;
+  /** Devices the provider accepted — honest alias of successCount/providerAccepted. */
+  sentCount: number;
   broadcastId: string;
   purpose: CustomerPurpose;
   /** True when the caller omitted `purpose` and the server fell back. */
@@ -75,6 +91,10 @@ export interface BroadcastResult {
   suppressedCount: number;
   suppressedAll: boolean;
   legacyUnresolved: number;
+  /** Raw resume cursor — response-only, so the caller can start the next wave. Never persist it. */
+  nextCursor: string | null;
+  /** Opaque sha256 form of nextCursor; the only cursor form written to broadcasts/audit. */
+  nextCursorHash: string | null;
 }
 
 type Caller = { uid?: string; email?: string | null } | null | undefined;
@@ -309,7 +329,25 @@ export async function broadcastToDevices(
       : null;
   const broadcastId =
     (broadcastRef as any)?.id || `bc_${Date.now().toString(36)}`;
+  // Honest outcome: a wave that reached nobody (no devices, all suppressed,
+  // or every provider send rejected) is not a success, whatever was recorded.
+  const sentCount = successCount ?? 0;
+  const status: BroadcastStatus =
+    eligible.length === 0
+      ? waveDevices.length === 0
+        ? "no_devices"
+        : "no_eligible_devices"
+      : sentCount === 0
+        ? "failed"
+        : failureCount > 0 || providerFailed > 0
+          ? "partial"
+          : "sent";
+  const success = sentCount > 0;
+  const nextCursorHash = hashBroadcastCursor(nextCursor);
   const metrics = {
+    success,
+    status,
+    sentCount,
     purpose,
     purposeDefaulted,
     targeted: waveDevices.length,
@@ -317,7 +355,9 @@ export async function broadcastToDevices(
     deferredCount,
     waveLimit: BROADCAST_WAVE_LIMIT,
     waveCapped,
+    // Raw cursor: returned to the caller for resume only (see persistedMetrics).
     nextCursor,
+    nextCursorHash,
     eligible: eligible.length,
     customerEligible,
     staffDevices,
@@ -329,9 +369,15 @@ export async function broadcastToDevices(
     legacyUnresolved,
   };
   // The resume cursor is a `device_tokens` doc id — normally the raw FCM token.
-  // It must reach the caller (the next wave starts after it) but must NOT be
-  // persisted into brand-readable history/audit documents.
-  const { nextCursor: resumeCursor, ...persistedMetrics } = metrics;
+  // It must reach the caller (the next wave starts after it), but only its
+  // hashed/opaque form may be persisted into brand-readable history/audit docs.
+  const persistedMetrics = {
+    ...metrics,
+    nextCursor: nextCursorHash,
+    nextCursorHash,
+    successCount,
+    failureCount,
+  };
   if (broadcastRef) {
     await broadcastRef.set({
       title,
@@ -351,14 +397,13 @@ export async function broadcastToDevices(
   await writeAuditLog({
     actorUid: caller?.uid ?? null,
     actorEmail: (caller as any)?.email ?? null,
-    action: "broadcast_sent",
+    action: success ? "broadcast_sent" : "broadcast_not_sent",
     targetType: "broadcast",
     targetId: broadcastId,
-    metadata: metrics,
+    metadata: persistedMetrics,
   });
 
   return {
-    success: true,
     broadcastId,
     ...metrics,
     successCount,

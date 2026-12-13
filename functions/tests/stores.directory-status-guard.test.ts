@@ -286,11 +286,16 @@ describe("the admin_stores status guard trigger", () => {
     expect(savedDocs[`admin_stores/${STORE}`].isOpen).toBe(false);
     expect(savedDocs[`admin_stores/${STORE}`].storeStatusOverride).toBe(true);
     expect(savedDocs[`admin_stores/${STORE}`].storeStatusReason).toBe("Gas leak");
-    // The restore plus the additive private outlet copy (same trigger).
+    // The restore plus the additive private outlet mirror (same trigger):
+    // `admin_stores_private/{storeId}` carries the branch link, and
+    // `branch_secrets/{partnerBranchId}` is its restId half.
     expect(writeLog).toEqual([
       `set admin_stores/${STORE}`,
       `set admin_stores_private/${STORE}`,
+      `set branch_secrets/branch_dir_1`,
     ]);
+    expect(savedDocs[`admin_stores_private/${STORE}`].partnerBranchId).toBe("branch_dir_1");
+    expect(savedDocs[`branch_secrets/branch_dir_1`]).toBeDefined();
   });
 
   it("is idempotent: its own restore re-fires the trigger and writes nothing more", async () => {

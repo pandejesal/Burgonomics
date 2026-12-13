@@ -43,6 +43,32 @@ export function currentTier(ticket: any): TicketEscalationTier {
   return TICKET_TIER_ORDER.includes(tier) ? (tier as TicketEscalationTier) : "branch";
 }
 
+/**
+ * Durable alert-delivery state for an escalation, kept SEPARATE from the
+ * escalation's idempotency marker (the stable timeline event id).
+ *
+ * The tier change + timeline event commit atomically, before the FCM alert
+ * is attempted. Keying "alert already handled" off the timeline event meant
+ * a failed send suppressed every later tick (`alreadyRecorded` → skip) and
+ * the escalation went out silently. Instead the escalation transaction also
+ * stamps `pendingEscalationAlertId`/`pendingEscalationTier`; the marker is
+ * cleared (and `escalationAlertSentEventId` stamped) ONLY after a fulfilled
+ * send, so a failed alert is retried on a later tick without re-escalating.
+ * A missing/invalid pending tier falls back to the ticket's current tier —
+ * the escalation transaction already moved the ticket onto the target tier.
+ */
+export function pendingEscalationAlert(
+  ticket: any
+): { eventId: string; targetTier: TicketEscalationTier } | null {
+  const eventId = ticket?.pendingEscalationAlertId;
+  if (typeof eventId !== "string" || eventId.length === 0) return null;
+  const pendingTier = ticket?.pendingEscalationTier;
+  const targetTier = TICKET_TIER_ORDER.includes(pendingTier)
+    ? (pendingTier as TicketEscalationTier)
+    : currentTier(ticket);
+  return { eventId, targetTier };
+}
+
 /** Best-effort millis for Firestore Timestamps, epoch numbers, and ISO strings; null when unparseable. */
 function parseActivityMillis(value: any): number | null {
   if (value == null) return null;
@@ -226,7 +252,11 @@ export async function checkTicketInactivityReminders(): Promise<{
       if (seenDocIds.has(doc.id)) continue;
       seenDocIds.add(doc.id);
       sawNewDoc = true;
-      if (currentTier(doc.data()) === FINAL_TIER) continue;
+      // Final-tier tickets can never escalate again, but one whose escalation
+      // alert is still pending (failed send on the tick that committed the
+      // tier change) must stay in the scan so the alert is retried — the
+      // branch → brand_support → developer_team hop lands ON the final tier.
+      if (currentTier(doc.data()) === FINAL_TIER && !pendingEscalationAlert(doc.data())) continue;
       candidateDocs.push(doc);
       if (candidateDocs.length >= MAX_CANDIDATES) break;
     }
@@ -268,9 +298,77 @@ export async function checkTicketInactivityReminders(): Promise<{
   // Escalation status flips stay pre-committed (time-based truth); reminder
   // flags ride a follow-up batch keyed to fulfilled sends.
   const reminderFlagRefs: Array<{ ref: any; jobIndex: number }> = [];
+  // Escalation alerts are NOT flagged pre-send: clearing the pending marker
+  // is keyed to this jobIndex + eventId and only runs on a fulfilled send
+  // (see the allSettled pass below), so failures retry on the next tick.
+  const escalationAlertFlagRefs: Array<{ ref: any; jobIndex: number; eventId: string }> = [];
+  const queueEscalationAlert = (args: {
+    ticketSnapshot: any;
+    ticketId: string;
+    ref: any;
+    targetTier: TicketEscalationTier;
+    eventId: string;
+  }) => {
+    const tierLabel = args.targetTier.replace("_", " ");
+    escalationAlertFlagRefs.push({
+      ref: args.ref,
+      jobIndex: alertJobs.length,
+      eventId: args.eventId,
+    });
+    alertJobs.push(() =>
+      publishTicketAlert({
+        ticket: args.ticketSnapshot,
+        ticketId: args.ticketId,
+        title: `Escalated: ${args.ticketSnapshot?.ticketNumber || args.ticketId}`,
+        // No free-text subject on the push (PII paste risk) — branch-first.
+        body: `Ticket auto-escalated to ${tierLabel} for lack of activity — open Tickets to view.`,
+        dataType: "ticket_escalated",
+      })
+    );
+  };
+  // Clears the pending marker ONLY if it still names this escalation: a
+  // newer pending alert (concurrent tick) must never be wiped by a stale
+  // fulfilled send. Failure leaves the marker in place for the next tick.
+  const clearEscalationAlertPending = async (ref: any, eventId: string): Promise<void> => {
+    const cleared = {
+      pendingEscalationAlertId: null,
+      pendingEscalationTier: null,
+      escalationAlertSentEventId: eventId,
+      lastEscalationAlertSentAt: FieldValue.serverTimestamp(),
+    };
+    if (db && typeof (db as any).runTransaction === "function") {
+      await db.runTransaction(async (tx: any) => {
+        const freshSnap = await tx.get(ref);
+        if (!freshSnap.exists) return;
+        const freshTicket = freshSnap.data() || {};
+        if (freshTicket.pendingEscalationAlertId !== eventId) return;
+        tx.set(ref, cleared, { merge: true });
+      });
+      return;
+    }
+    await commitTicketWrite(ref, cleared);
+  };
 
   for (const doc of candidateDocs) {
     const ticket = doc.data();
+
+    // Retry an undelivered escalation alert BEFORE any tier math. The tier
+    // change + timeline event already committed on an earlier tick (that is
+    // what the pending marker records), so re-escalating here would
+    // double-escalate; and deferring the next hop until this alert lands
+    // keeps at most one undelivered escalation alert per ticket.
+    const pendingAlert = pendingEscalationAlert(ticket);
+    if (pendingAlert) {
+      queueEscalationAlert({
+        ticketSnapshot: ticket,
+        ticketId: doc.id,
+        ref: doc.ref,
+        targetTier: pendingAlert.targetTier,
+        eventId: pendingAlert.eventId,
+      });
+      remindedCount++;
+      continue;
+    }
 
     const targetTier = nextTierForInactivity(ticket, now);
 
@@ -285,6 +383,9 @@ export async function checkTicketInactivityReminders(): Promise<{
       const alreadyRecorded = Array.isArray(ticket.timeline)
         ? ticket.timeline.some((entry: any) => entry?.id === stableEventId)
         : false;
+      // Already-recorded WITH a pending marker never reaches here (retried
+      // above). Recorded with NO marker means the alert was delivered (or
+      // predates markers) — never escalate or alert twice for one hop.
       if (alreadyRecorded) continue;
       const event = {
         id: stableEventId,
@@ -324,6 +425,11 @@ export async function checkTicketInactivityReminders(): Promise<{
                 tier: targetTier,
               },
               escalationTier: targetTier,
+              // Alert-delivery marker, committed atomically WITH the tier
+              // change (split from timeline idempotency above): cleared only
+              // after a fulfilled send, so a failed alert retries next tick.
+              pendingEscalationAlertId: stableEventId,
+              pendingEscalationTier: targetTier,
               timeline: FieldValue.arrayUnion(event),
               lastEscalationAt: FieldValue.serverTimestamp(),
               lastActivityAt: FieldValue.serverTimestamp(),
@@ -346,18 +452,13 @@ export async function checkTicketInactivityReminders(): Promise<{
       }
 
       escalationEvents.push({ doc, targetTier });
-      const ticketSnapshot = ticket;
-      const ticketId = doc.id;
-      alertJobs.push(() =>
-        publishTicketAlert({
-          ticket: ticketSnapshot,
-          ticketId,
-          title: `Escalated: ${ticketSnapshot?.ticketNumber || ticketId}`,
-          // No free-text subject on the push (PII paste risk) — branch-first.
-          body: `Ticket auto-escalated to ${tierLabel} for lack of activity — open Tickets to view.`,
-          dataType: "ticket_escalated",
-        })
-      );
+      queueEscalationAlert({
+        ticketSnapshot: ticket,
+        ticketId: doc.id,
+        ref: doc.ref,
+        targetTier,
+        eventId: stableEventId,
+      });
 
       remindedCount++;
       continue;
@@ -400,21 +501,39 @@ export async function checkTicketInactivityReminders(): Promise<{
     for (let i = 0; i < results.length; i++) {
       const r = results[i];
       if (r.status !== "fulfilled") continue;
-      const pending = reminderFlagRefs.find((p) => p.jobIndex === i);
-      if (!pending) continue;
-      try {
-        await commitTicketWrite(pending.ref, {
-          branchReminderSent: true,
-          updatedAt: FieldValue.serverTimestamp(),
-        });
-      } catch (err: any) {
-        failures.push({
-          ticketId: pending.ref?.id || "unknown",
-          message: err?.message || String(err),
-        });
-        logger.warn(
-          `[Ticket Escalator] Failed to flag reminder for ticket ${pending.ref?.id}: ${err?.message || err} — continuing`
-        );
+      const pendingReminder = reminderFlagRefs.find((p) => p.jobIndex === i);
+      if (pendingReminder) {
+        try {
+          await commitTicketWrite(pendingReminder.ref, {
+            branchReminderSent: true,
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+        } catch (err: any) {
+          failures.push({
+            ticketId: pendingReminder.ref?.id || "unknown",
+            message: err?.message || String(err),
+          });
+          logger.warn(
+            `[Ticket Escalator] Failed to flag reminder for ticket ${pendingReminder.ref?.id}: ${err?.message || err} — continuing`
+          );
+        }
+      }
+      // Only a fulfilled escalation send clears the pending marker; a
+      // rejected job leaves it in place so the next tick retries the alert
+      // (without re-escalating — the retry path above never re-commits tier).
+      const pendingEscalation = escalationAlertFlagRefs.find((p) => p.jobIndex === i);
+      if (pendingEscalation) {
+        try {
+          await clearEscalationAlertPending(pendingEscalation.ref, pendingEscalation.eventId);
+        } catch (err: any) {
+          failures.push({
+            ticketId: pendingEscalation.ref?.id || "unknown",
+            message: err?.message || String(err),
+          });
+          logger.warn(
+            `[Ticket Escalator] Failed to clear pending escalation alert for ticket ${pendingEscalation.ref?.id}: ${err?.message || err} — will retry next tick`
+          );
+        }
       }
     }
     if (failed > 0) {

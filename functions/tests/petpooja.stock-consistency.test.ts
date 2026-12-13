@@ -18,6 +18,18 @@ const { mockDb, savedDocs, docMetadata, setMockDoc } = vi.hoisted(() => {
     docMetadata[path] = { updateTime: makeTimestamp(versionCounter++) };
   };
 
+  // Resolve the FieldValue.increment sentinel (below) against current values,
+  // as real Firestore does, so stockVersion assertions see the true bump.
+  const resolveMockIncrements = (existing: any, data: any) => {
+    const resolved = { ...data };
+    for (const [field, value] of Object.entries(resolved)) {
+      if (value && typeof value === "object" && "__mockIncrement" in (value as any)) {
+        resolved[field] = Number(existing?.[field] || 0) + (value as any).__mockIncrement;
+      }
+    }
+    return resolved;
+  };
+
   const docRef = (col: string, id: string) => {
     const path = `${col}/${id}`;
     return {
@@ -34,8 +46,9 @@ const { mockDb, savedDocs, docMetadata, setMockDoc } = vi.hoisted(() => {
         };
       }),
       set: vi.fn(async (data: any, opts?: any) => {
+        const resolved = resolveMockIncrements(savedDocs[path], data);
         savedDocs[path] =
-          opts?.merge && savedDocs[path] ? { ...savedDocs[path], ...data } : { ...data };
+          opts?.merge && savedDocs[path] ? { ...savedDocs[path], ...resolved } : { ...resolved };
         docMetadata[path] = { updateTime: makeTimestamp(versionCounter++) };
       }),
       update: vi.fn(async (data: any, precondition?: any) => {
@@ -45,7 +58,7 @@ const { mockDb, savedDocs, docMetadata, setMockDoc } = vi.hoisted(() => {
             throw new Error("FAILED_PRECONDITION: The precondition on the document was not met.");
           }
         }
-        savedDocs[path] = { ...savedDocs[path], ...data };
+        savedDocs[path] = { ...savedDocs[path], ...resolveMockIncrements(savedDocs[path], data) };
         docMetadata[path] = { updateTime: makeTimestamp(versionCounter++) };
       }),
     };
@@ -89,7 +102,7 @@ const { mockDb, savedDocs, docMetadata, setMockDoc } = vi.hoisted(() => {
 vi.mock("firebase-admin", () => {
   const FieldValue = {
     serverTimestamp: () => "MOCK_TIMESTAMP",
-    increment: (n: number) => n,
+    increment: (n: number) => ({ __mockIncrement: n }),
     arrayUnion: (item: any) => [item],
     delete: () => "MOCK_DELETE",
   };
@@ -382,25 +395,100 @@ describe("Petpooja Stock Consistency & Canonical Product Updates (Part B)", () =
     expect(evidence.itemId).toBe(itemId);
   });
 
-  it("omitted in_stock maps to fail-closed false and writes defined/null marker without writing undefined", async () => {
-    await handlePetpoojaStockWebhook(
+  it("omitted in_stock asserts nothing: ignored, no quarantine row, stock unchanged", async () => {
+    const productPath = "products/prod_branch_ahmedabad_1_pp_item_omit";
+    setMockDoc(productPath, {
+      id: "prod_branch_ahmedabad_1_pp_item_omit",
+      branchId: "branch_ahmedabad_1",
+      petpoojaItemId: "pp_item_omit",
+      inStock: true,
+      stockVersion: 3,
+    });
+
+    const result = await handlePetpoojaStockWebhook(
       {
-      rest_id: "unlinked_outlet_omit",
-      item_id: "pp_item_omit",
-      // in_stock omitted entirely
+        rest_id: "res_ahm_01",
+        item_id: "pp_item_omit",
+        // in_stock omitted entirely
       },
       { authenticated: true }
     );
 
+    expect(result).toMatchObject({ outcome: "ignored", retryable: false });
+    expect(savedDocs[productPath].inStock).toBe(true);
+    expect(savedDocs[productPath].stockVersion).toBe(3);
     const qId = computeStockQuarantineDocId("unlinked_outlet_omit", "pp_item_omit");
-    const evidence = savedDocs[`unmatched_petpooja_stock/${qId}`];
-    expect(evidence).toBeDefined();
-    // Fail-closed to false
-    expect(evidence.inStock).toBe(false);
-    // rawInStock is null, never undefined
-    expect(evidence.rawInStock).toBeNull();
-    expect(Object.prototype.hasOwnProperty.call(evidence, "rawInStock")).toBe(true);
-    expect(evidence.rawInStock).not.toBeUndefined();
+    expect(savedDocs[`unmatched_petpooja_stock/${qId}`]).toBeUndefined();
+  });
+
+  it("unknown in_stock values assert nothing (ignored like 2, state kept)", async () => {
+    const productPath = "products/prod_branch_ahmedabad_1_pp_item_unknown";
+    for (const unknown of [99, "yes", null, 2, "2"] as const) {
+      setMockDoc(productPath, {
+        id: "prod_branch_ahmedabad_1_pp_item_unknown",
+        branchId: "branch_ahmedabad_1",
+        petpoojaItemId: "pp_item_unknown",
+        inStock: true,
+        stockVersion: 3,
+      });
+      const result = await handlePetpoojaStockWebhook(
+        { rest_id: "res_ahm_01", item_id: "pp_item_unknown", in_stock: unknown },
+        { authenticated: true }
+      );
+      expect(result).toMatchObject({ outcome: "ignored", retryable: false });
+      expect(savedDocs[productPath].inStock).toBe(true);
+      expect(savedDocs[productPath].stockVersion).toBe(3);
+    }
+  });
+
+  it("only explicit 0/false (incl. \"0\") mark unavailable", async () => {
+    const productPath = "products/prod_branch_ahmedabad_1_pp_item_explicit";
+    for (const explicit of [false, "0", 0] as const) {
+      setMockDoc(productPath, {
+        id: "prod_branch_ahmedabad_1_pp_item_explicit",
+        branchId: "branch_ahmedabad_1",
+        petpoojaItemId: "pp_item_explicit",
+        inStock: true,
+        stockVersion: 3,
+      });
+      const result = await handlePetpoojaStockWebhook(
+        { rest_id: "res_ahm_01", item_id: "pp_item_explicit", in_stock: explicit },
+        { authenticated: true }
+      );
+      expect(result).toMatchObject({ outcome: "applied", retryable: false });
+      expect(savedDocs[productPath].inStock).toBe(false);
+      expect(savedDocs[productPath].stockVersion).toBe(4);
+    }
+  });
+
+  it("no-runTransaction POS ack bumps stockVersion like the transactional ACK", async () => {
+    const productPath = "products/prod_branch_ahmedabad_1_item_fallback_ack";
+    setMockDoc(productPath, {
+      id: "prod_branch_ahmedabad_1_item_fallback_ack",
+      branchId: "branch_ahmedabad_1",
+      petpoojaItemId: "item_fallback_ack",
+      name: "Fallback ACK Burger",
+      inStock: true,
+      stockVersion: 3,
+    });
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({ success: "1", message: "Item status updated successfully" }),
+    });
+
+    const origRunTx = mockDb.runTransaction;
+    mockDb.runTransaction = undefined;
+    try {
+      const res = await pushItemStockToPetpooja("branch_ahmedabad_1", "item_fallback_ack", false);
+      expect(res).toBe(true);
+    } finally {
+      mockDb.runTransaction = origRunTx;
+    }
+
+    expect(savedDocs[productPath].inStock).toBe(false);
+    // The menu-merge fence: without this bump a stale merge re-lists the item.
+    expect(savedDocs[productPath].stockVersion).toBe(4);
   });
 
   it("incoming stock webhook for existing product with branch or item ownership mismatch is parked for review instead of overwriting ownership", async () => {

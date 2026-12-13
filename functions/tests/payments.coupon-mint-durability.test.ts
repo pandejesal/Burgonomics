@@ -339,6 +339,38 @@ describe("finding 1 — coupon checkout persists its gateway binding", () => {
     // slot: this is an AMBIGUOUS persistence outcome, not a proven non-mint.
     expect(h.docs.get(`coupon_redemptions/${SLOT}`)?.status).toBe("reserved");
   });
+
+  it("supersedes an expired intent+binding on a same-key retry after the 24h TTL", async () => {
+    const first = await createPaymentOrder(request());
+    // Age ONLY the intent past its TTL; the coupon slot reservation (TTL +
+    // slack) is still live, so a same-key retry mints a fresh gateway order.
+    h.docs.get(`payment_intents/${KEY}`).expiresAtMs = Date.now() - 1000;
+
+    const second = await createPaymentOrder(request());
+
+    expect(second.razorpayOrderId).not.toBe(first.razorpayOrderId);
+    expect(second.amountPaise).toBe(42_200);
+    const intent = h.docs.get(`payment_intents/${KEY}`);
+    expect(intent.razorpayOrderId).toBe(second.razorpayOrderId);
+    expect(intent.supersedes).toBe(first.razorpayOrderId);
+    expect(intent.expiresAtMs).toBeGreaterThan(Date.now());
+    expect(intent.couponSlot).toMatchObject({
+      gatewayOrderId: second.razorpayOrderId,
+      slotId: SLOT,
+    });
+    expect(h.docs.get(`coupon_gateway_bindings/${second.razorpayOrderId}`)).toMatchObject({
+      slotId: SLOT,
+      gatewayOrderId: second.razorpayOrderId,
+    });
+    expect(h.docs.get(`coupon_redemptions/${SLOT}`)?.gatewayOrderId).toBe(
+      second.razorpayOrderId
+    );
+    expect(h.docs.get(`coupon_obligations/${SLOT}`)).toMatchObject({
+      gatewayOrderId: second.razorpayOrderId,
+    });
+    const discovered = await loadPaymentIntent(second.razorpayOrderId);
+    expect(discovered?.orderId).toBe(ORDER);
+  });
 });
 
 describe("finding 2 — failed-mint compensation", () => {

@@ -196,15 +196,25 @@ export async function setStaffStoreStatus(
     await (db as any).runTransaction(async (tx: any) => {
       const freshBranchSnap = await tx.get(branchRef);
       const freshBranch = freshBranchSnap?.exists ? freshBranchSnap.data() || {} : {};
+      // Re-read the storefront INSIDE the transaction, before any write:
+      // tx.set(merge) on a doc deleted since resolution would resurrect it,
+      // and mirroring the pre-transaction snapshot would stamp stale ids.
+      const freshStorefrontSnap = await tx.get(storeRef);
+      if (!freshStorefrontSnap?.exists) {
+        throw new Error(
+          "This outlet is not linked to a storefront — nothing was saved. The storefront no longer exists."
+        );
+      }
+      const freshStorefront = freshStorefrontSnap.data() || {};
       // A3/r2: read the Partner directory mirror INSIDE the transaction too. A
       // delayed mirror write from an older operation can then never clobber a
       // newer close: Firestore retries on a concurrent modification, and the
       // fresh snapshot decides whether a mirror write is still warranted.
       const adminRef = db.collection("admin_stores").doc(storefront.storeId);
       const adminSnap = storefront.collection === "admin_stores" ? null : await tx.get(adminRef);
-      // Private copies land in the SAME transaction as the public status write.
-      // The storefront link is read from the private-first resolver above.
-      await mirrorStoreOutletIds(storefront.storeId, storefront.data, {
+      // Private copies land in the SAME transaction as the public status write,
+      // mirrored from the FRESH storefront snapshot read above.
+      await mirrorStoreOutletIds(storefront.storeId, freshStorefront, {
         branchId,
         reader: tx,
         writer: tx,
@@ -222,18 +232,20 @@ export async function setStaffStoreStatus(
       );
       // The flag operators read on the outlet screens — kept in step so a stale
       // "open" there can never be what a human trusts over the real gate.
-      tx.set(
-        branchRef,
-        {
-          acceptingOrdersStatus: status,
-          active: desiredOpen ? true : freshBranch.active === false ? false : true,
-          storeStatusSource: "manual",
-          storeStatusOverride: override,
-          storeStatusReason: boundedReason,
-          storeStatusUpdatedAt: FieldValue.serverTimestamp(),
-        },
-        { merge: true }
-      );
+      // A close must NEVER write active:true (that would activate a closed
+      // outlet whose field was absent): only a reopen may set it. On a close,
+      // preserve an explicit false and omit the field otherwise, so merge
+      // keeps absent (or an existing true) untouched.
+      const branchPatch: Record<string, unknown> = {
+        acceptingOrdersStatus: status,
+        storeStatusSource: "manual",
+        storeStatusOverride: override,
+        storeStatusReason: boundedReason,
+        storeStatusUpdatedAt: FieldValue.serverTimestamp(),
+      };
+      if (desiredOpen) branchPatch.active = true;
+      else if (freshBranch.active === false) branchPatch.active = false;
+      tx.set(branchRef, branchPatch, { merge: true });
       if (adminSnap?.exists) {
         const adminCurrent = adminSnap.data() || {};
         if (adminCurrent.isOpen !== desiredOpen || adminCurrent.storeStatusOverride !== override) {

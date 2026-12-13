@@ -320,6 +320,7 @@ describe("POST /refunds/list branch scope", () => {
       returnedPaise: 2_500,
       outstandingPaise: 8_400,
       fullyReturned: false,
+      returnMethod: "upi",
     };
     const res = await post({ status: "COMPLETED" });
     const body: any = await res.json();
@@ -328,7 +329,68 @@ describe("POST /refunds/list branch scope", () => {
       returnedPaise: 2_500,
       outstandingPaise: 8_400,
       fullyReturned: false,
+      returnMethod: "upi",
     });
+  });
+
+  it("omits an unrecognised counter-return method instead of guessing", async () => {
+    savedDocs["refunds/rf_till_a"].status = "COMPLETED";
+    savedDocs["refunds/rf_till_a"].counterReturn = {
+      outstandingBeforePaise: 10_900,
+      returnedPaise: 2_500,
+      outstandingPaise: 8_400,
+      fullyReturned: false,
+      returnMethod: "card",
+    };
+    const res = await post({ status: "COMPLETED" });
+    const body: any = await res.json();
+    expect(body.refunds[0].counterReturn).not.toHaveProperty("returnMethod");
+  });
+
+  it("lists orphan rows for global brand/support (branchId null) but never for branch roles", async () => {
+    savedDocs["orders/ord_unresolvable"] = { id: "ord_unresolvable" };
+    savedDocs["refunds/rf_orphan_missing_order"] = {
+      orderId: "ord_missing",
+      status: "PENDING",
+      amountPaise: 1_000,
+      createdAt: { seconds: 1_765_000_300, nanoseconds: 0 },
+    };
+    savedDocs["refunds/rf_orphan_unresolvable"] = {
+      orderId: "ord_unresolvable",
+      status: "PENDING",
+      amountPaise: 2_000,
+      createdAt: { seconds: 1_765_000_400, nanoseconds: 0 },
+    };
+    savedDocs["refunds/rf_orphan_no_link"] = {
+      status: "PENDING",
+      amountPaise: 3_000,
+      createdAt: { seconds: 1_765_000_500, nanoseconds: 0 },
+    };
+
+    // Branch-scoped staff see none of the orphans (nor the other branch's row).
+    const scoped = await post({});
+    expect((await scoped.json() as any).refunds.map((row: any) => row.id)).toEqual(["rf_till_a"]);
+
+    for (const caller of [BRAND, SUPPORT]) {
+      const listed = await listRefundsForStaff({ caller: caller as any });
+      const byId = new Map(listed.refunds.map((row) => [row.id, row]));
+      expect(byId.get("rf_orphan_missing_order")).toMatchObject({
+        orderId: "ord_missing",
+        branchId: null,
+      });
+      expect(byId.get("rf_orphan_unresolvable")).toMatchObject({
+        orderId: "ord_unresolvable",
+        branchId: null,
+      });
+      expect(byId.get("rf_orphan_no_link")).toMatchObject({ branchId: null });
+    }
+
+    // A branch filter still narrows: orphans have no branch to match.
+    const filtered = await listRefundsForStaff({
+      caller: BRAND as any,
+      branchId: BRANCH_A,
+    });
+    expect(filtered.refunds.map((row) => row.id)).toEqual(["rf_till_a"]);
   });
 });
 

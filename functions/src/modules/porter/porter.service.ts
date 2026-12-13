@@ -4,6 +4,7 @@ import { config, assertLiveDispatchContext } from "../../config/env";
 import { extractRiderGps } from "../dispatch/dispatch.webhooks";
 import { ACTIVE_DELIVERY_STATUSES, hasOwnedLiveBooking } from "../dispatch/types";
 import {
+  buildPendingCancelWrite,
   dispatchCancelUnconfirmedError,
   pendingCancelBlocking,
 } from "../dispatch/dispatch.cancelPending";
@@ -20,6 +21,8 @@ import { assertOrderBranchAccess, type StaffCaller } from "../../core/middleware
 import { assertOnlineOrderPaid } from "../orders/paymentGate";
 import { isCourierCashDelivery } from "../dispatch/providers/cashCollection";
 import { mintCashDeliveryOtp } from "../orders/deliveryOtp";
+import { applyProviderDeliveredCashSettlementInTx } from "../orders/settlements/providerDeliveredCash";
+import { logCashCompletionAfterStatement } from "../settlements/cashCompletion";
 export { verifyDeliveryOtp, OTP_MAX_ATTEMPTS, OTP_LOCKOUT_MS, type VerifyDeliveryOtpParams } from "../orders/deliveryHandover.service";
 import {
   dropContactMissingError,
@@ -276,6 +279,102 @@ export function normalizePorterEvent(event: string | undefined | null): string {
   return e;
 }
 
+/** Normalized provider booking id (leading-zero-insensitive for numerics). */
+function normPorterBookingId(v: unknown): string {
+  if (v === null || v === undefined) return "";
+  const s = String(v).trim();
+  return /^\d+$/.test(s) ? s.replace(/^0+(?=\d)/, "") : s;
+}
+
+/**
+ * Ownership fence shared by webhook + poller: the order's CURRENT binding
+ * (porterOrderId + dispatchOrderId) must name THIS booking, and the bound
+ * provider must be Porter or unbound. A superseded/rebooked order fails here.
+ */
+function porterOwnsBooking(order: any, callbackBookingIdRaw: unknown): boolean {
+  const callbackBookingId = normPorterBookingId(callbackBookingIdRaw);
+  if (callbackBookingId === "") return false;
+  const ownedIds = [normPorterBookingId(order?.porterOrderId), normPorterBookingId(order?.dispatchOrderId)].filter(
+    (id) => id !== ""
+  );
+  if (ownedIds.length === 0 || !ownedIds.every((id) => id === callbackBookingId)) return false;
+  const boundProvider = typeof order?.dispatchProvider === "string" ? order.dispatchProvider : "";
+  return boundProvider === "" || boundProvider === "porter";
+}
+
+function porterCustomerCancelled(order: any): boolean {
+  return (
+    order?.customerCancelled === true ||
+    order?.status?.code === "CANCELLED" ||
+    order?.status?.kind === "cancelled"
+  );
+}
+
+export type PorterCancelAlert = "carrier" | "customer" | "returned" | "unverified";
+
+/**
+ * Cancellation cause classification shared by webhook + poller (identical
+ * regexes/priority): customer/returned/unverified park for manual review;
+ * ONLY an explicit carrier cause (incl. a NO_RIDERS_FOUND status, which by
+ * definition faults the carrier) may auto-rebook.
+ */
+function classifyPorterCancellation(
+  currentOrder: any,
+  payload: any,
+  rawStatus?: unknown
+): { cancelAlert: PorterCancelAlert; reason: string } {
+  const customerCancelled = porterCustomerCancelled(currentOrder);
+  const firstNonEmpty = (...candidates: any[]): string | undefined =>
+    candidates.find((c) => typeof c === "string" && c.trim());
+  const rawReason =
+    firstNonEmpty(payload?.reason, payload?.reason_text, payload?.cancellation_reason, payload?.cancellationReason) ||
+    "";
+  const reasonText = rawReason.replace(/[\s_-]+/g, " ");
+  const customerReason =
+    /\b(customer|client|buyer|consumer)\b/i.test(reasonText) &&
+    /cancel|no.?show|not available/i.test(reasonText);
+  const returnedReason = /\b(return(ed|ing)?|rts)\b/i.test(reasonText);
+  const carrierReason =
+    /\b(no riders?|no couriers?|no drivers?)\b/i.test(reasonText) ||
+    /\b(rider|courier|driver|captain)\b.{0,40}\b(cancel|unavailable|busy|rejected|refused|no.?show|did not)\b/i.test(
+      reasonText
+    ) ||
+    String(rawStatus ?? "").toUpperCase().trim() === "NO_RIDERS_FOUND";
+  const cancelAlert: PorterCancelAlert =
+    customerCancelled || customerReason
+      ? "customer"
+      : returnedReason
+        ? "returned"
+        : carrierReason
+          ? "carrier"
+          : "unverified";
+  const reason =
+    rawReason ||
+    (cancelAlert === "customer"
+      ? "Delivery cancelled by customer"
+      : cancelAlert === "returned"
+        ? "Parcel returned to seller"
+        : cancelAlert === "unverified"
+          ? "Cancellation reason not provided by the provider — manual review required"
+          : "Driver cancelled dispatch");
+  return { cancelAlert, reason };
+}
+
+/** Terminal/wind-down guard shared by the poller's transactional writes. */
+function porterPollGuardBlocks(order: any): boolean {
+  if (porterTerminalStatus(order)) return true;
+  const ds = typeof order?.deliveryStatus === "string" ? order.deliveryStatus : "";
+  return (
+    ds === "delivered" ||
+    ds === "cancelled" ||
+    ds === "rider_cancelled" ||
+    ds === "needs_review" ||
+    ds === "needs_reconciliation" ||
+    order?.dispatchStatus === "needs_reconciliation" ||
+    order?.porterDispatchStatus === "needs_reconciliation"
+  );
+}
+
 /** Pending-claim lease: a crash between claim and POST must not park the
  * order in dispatch_pending forever (every future book would 202). */
 const PORTER_DISPATCH_CLAIM_TTL_MS = 10 * 60 * 1000;
@@ -509,6 +608,62 @@ function storedDispatchSummary(d: any): any {
   };
 }
 
+function porterReconciliationRequiredError(): Error {
+  const err: any = new Error(
+    "This order has a Porter booking awaiting reconciliation — the previous create-order outcome is uncertain and a rider may already be booked. Reconcile it with Porter before booking again."
+  );
+  err.statusCode = 409;
+  err.code = "DISPATCH_RECONCILIATION_REQUIRED";
+  return err;
+}
+
+/**
+ * 4xx statuses that do NOT prove a clean refusal: the request timed out
+ * server-side (408), collided with an existing booking (409), is only
+ * conditionally accepted (425), or was rate-limited (429). None of these is
+ * evidence the order was not created, so none may read as retryable.
+ */
+const PORTER_ACCIDENTAL_4XX = new Set([408, 409, 425, 429]);
+
+/**
+ * The ONLY retryable create failure on the direct path: Porter returned a
+ * 4xx (attached as `httpStatus` by the create branch) that is not accidental
+ * — a proven refusal, so no booking exists and staff may retry safely.
+ * Everything else — 5xx/gateway faults, timeouts/aborts, unparseable
+ * responses, transport failures and unknown throws — leaves creation
+ * unproven and must park as needs_reconciliation (parity with the F08
+ * adapter classifier in porter.adapter.ts).
+ */
+function isProvenPorterCreateRefusal(err: any): boolean {
+  const status = err?.httpStatus;
+  return (
+    typeof status === "number" &&
+    status >= 400 &&
+    status < 500 &&
+    !PORTER_ACCIDENTAL_4XX.has(status)
+  );
+}
+
+/** Normalises an uncertain create outcome to the ambiguous shape every
+ *  consumer (adapter, router, staff retry guards) already parks on. The
+ *  original throwable rides along as a non-enumerable `cause`. */
+function porterCreateUncertainError(err: any): any {
+  if (err?.code === "PROVIDER_BOOK_AMBIGUOUS") return err;
+  const detail = typeof err?.message === "string" && err.message.trim() ? err.message.trim() : "";
+  const wrapped: any = new Error(
+    `Porter create-order outcome is uncertain — the booking may already exist; reconcile before any retry${detail ? ` (${detail})` : ""}`
+  );
+  wrapped.statusCode = 502;
+  wrapped.code = "PROVIDER_BOOK_AMBIGUOUS";
+  if (typeof err?.httpStatus === "number") wrapped.httpStatus = err.httpStatus;
+  Object.defineProperty(wrapped, "cause", {
+    value: err,
+    enumerable: false,
+    configurable: true,
+  });
+  return wrapped;
+}
+
 /**
  * Per-order dispatch gate (B2-S1): returns a stored summary for idempotent
  * replay, throws 202 on a fresh competing claim, or claims dispatch_pending
@@ -573,6 +728,13 @@ async function claimPorterDispatch(orderDoc: any, order: any): Promise<any | nul
       // owns the order — a direct Porter book is a replacement dispatch too.
       const unconfirmedCancel = pendingCancelBlocking(d);
       if (unconfirmedCancel) return { unconfirmedCancel };
+      // A parked uncertain create may already hold a live Porter booking:
+      // claiming here and POSTing again would book a second rider.
+      if (
+        d?.porterDispatchStatus === "needs_reconciliation" ||
+        d?.dispatchStatus === "needs_reconciliation"
+      )
+        return { needsReconciliation: true };
       if (isDispatched(d)) return { reuse: true, data: d };
       const cross = crossProvider(d);
       if (cross === "in_house") return { in_house: true };
@@ -587,6 +749,7 @@ async function claimPorterDispatch(orderDoc: any, order: any): Promise<any | nul
     if (outcome?.missing) throw orderMissingError(orderDoc.id);
     if (outcome?.terminal) throw manualAssignmentLockedError(outcome.terminal);
     if (outcome?.unconfirmedCancel) throw dispatchCancelUnconfirmedError(outcome.unconfirmedCancel);
+    if (outcome?.needsReconciliation) throw porterReconciliationRequiredError();
     if (outcome?.reuse) return storedDispatchSummary(outcome.data);
     if (outcome?.in_house) throw inHouseError();
     if (outcome?.conflict) throw conflictError(outcome.data);
@@ -601,6 +764,11 @@ async function claimPorterDispatch(orderDoc: any, order: any): Promise<any | nul
   if (terminal) throw manualAssignmentLockedError(terminal);
   const unconfirmedCancel = pendingCancelBlocking(order);
   if (unconfirmedCancel) throw dispatchCancelUnconfirmedError(unconfirmedCancel);
+  if (
+    order?.porterDispatchStatus === "needs_reconciliation" ||
+    order?.dispatchStatus === "needs_reconciliation"
+  )
+    throw porterReconciliationRequiredError();
   if (isDispatched(order)) return storedDispatchSummary(order);
   const cross = crossProvider(order);
   if (cross === "in_house") throw inHouseError();
@@ -875,16 +1043,18 @@ export async function bookPorterRider(
         orderId,
         branchId: order.branchId,
       });
-      // Release the pending claim as failed (retryable): without this a
-      // gateway outage parks every affected order in dispatch_pending until
-      // the 10-minute stale-takeover — with it, staff can retry immediately.
+      // Only a PROVEN 4xx refusal (see isProvenPorterCreateRefusal) may
+      // release the claim as retryable dispatch_failed. Every uncertain
+      // outcome — 5xx, timeout/abort, parse failure, unknown throw — parks
+      // as needs_reconciliation: the booking may already exist, and a blind
+      // retry would create a second live rider. The claim guard refuses any
+      // re-book from that parked state until reconciliation clears it.
+      const provenRefusal =
+        err?.code !== "PROVIDER_BOOK_AMBIGUOUS" && isProvenPorterCreateRefusal(err);
       try {
         await orderDoc.ref.set(
           {
-            porterDispatchStatus:
-              err?.code === "PROVIDER_BOOK_AMBIGUOUS"
-                ? "needs_reconciliation"
-                : "dispatch_failed",
+            porterDispatchStatus: provenRefusal ? "dispatch_failed" : "needs_reconciliation",
             porterDispatchError: err?.message || "Porter booking failed",
             updatedAt: FieldValue.serverTimestamp(),
           },
@@ -893,7 +1063,7 @@ export async function bookPorterRider(
       } catch {
         // Best-effort: the snapshot above is the durable trail.
       }
-      throw err;
+      throw provenRefusal ? err : porterCreateUncertainError(err);
     }
   }
 
@@ -970,7 +1140,11 @@ export async function bookPorterRider(
  * locally (rider_cancelled + needsRebook so the rebook/in-house flows take
  * over) and marks porterProviderCancel:"manual-required" so staff confirm
  * the cancellation in the Porter enterprise dashboard. A blind POST to an
- * unconfirmed endpoint would be fake traffic.
+ * unconfirmed endpoint would be fake traffic. The same write also records
+ * `dispatchPendingCancel` (manual_required): until a provider callback or a
+ * recorded staff confirmation proves the remote cancel, every replacement
+ * dispatch (rebook included) is refused — the released rider may still be
+ * live, and rebooking now would put two riders on one order.
  *
  * Refuses when no active Porter booking exists (409 NOTHING_TO_CANCEL).
  */
@@ -1009,6 +1183,15 @@ export async function cancelPorterBooking(
       deliveryStatus: "rider_cancelled",
       porterDispatchStatus: "cancelled_by_store",
       porterProviderCancel: "manual-required",
+      // Written atomically with the local release above: if this write fails
+      // the function throws and nothing is released, so there is never a
+      // rebookable order without the blocking pending-cancel record.
+      dispatchPendingCancel: buildPendingCancelWrite({
+        provider: "porter",
+        providerOrderId: String(porterOrderId),
+        reason: "staff_cancelled",
+        requestedBy: staffName || "Branch Staff",
+      }),
       needsRebook: true,
       // Staff-initiated cancel: stomp any stale `carrier_cancelled` trigger so
       // the auto-rebook worker never re-dispatches a cancel the staff chose.
@@ -1381,137 +1564,115 @@ export async function handlePorterWebhook(
     return;
   }
 
-  // ONE pre-write order read: it feeds the terminal guard AND the
-  // `order.delivery` mirror merge base below.
-  let currentOrder: Record<string, any> = {};
-  try {
-    const current = await orderRef.get();
-    currentOrder = (current.data() || {}) as Record<string, any>;
-  } catch (err: any) {
-    // Fail closed: if we cannot prove the order is not yet delivered, skip
-    // the flip rather than risk rewinding DELIVERED state.
-    console.error(`[Porter Webhook] pre-write order read failed:`, err?.message || err);
-    throw new Error(`Pre-write order read failed: ${err?.message || err}`);
-  }
+  // FINAL-WRITE transaction: EVERY event re-verifies the CURRENT provider
+  // binding (ownership proof) and the terminal/wind-down state on a FRESH
+  // read inside runTransaction, and the patch built from that fresh snapshot
+  // is committed by tx.set in the same transaction. The previous flow checked
+  // ownership only for DELIVERED/RIDER_CANCELLED/NO_RIDERS_FOUND on a
+  // pre-read and then merged non-transactionally, so a rebook (or a terminal
+  // flip) landing between the read and the write let a superseded booking's
+  // late DRIVER_ALLOCATED/STARTED_DELIVERY flip the new booking.
+  const normBookingId = normPorterBookingId;
+  const callbackBookingId = normBookingId(porterOrderId);
 
-  // OWNERSHIP proof for the two terminal flips: a DELIVERED/RIDER_CANCELLED
-  // for a SUPERSEDED booking must never close a rebooked order. The order's
-  // CURRENT binding (porterOrderId + dispatchOrderId, rewritten by every
-  // book/rebook, plus dispatchProvider) must still name THIS callback's
-  // porterOrderId — the map/hint resolution above proves only where the
-  // callback CLAIMS to belong. DELIVERED is exempt from the terminal guard
-  // below, so without this fence a late completion from the old rider flips
-  // the new booking to delivered (or a stale cancel re-arms rebook on it).
-  if (event === "DELIVERED" || event === "RIDER_CANCELLED" || event === "NO_RIDERS_FOUND") {
-    const normBookingId = (v: unknown): string => {
-      if (v === null || v === undefined) return "";
-      const s = String(v).trim();
-      return /^\d+$/.test(s) ? s.replace(/^0+(?=\d)/, "") : s;
-    };
-    const callbackId = normBookingId(porterOrderId);
-    const ownedIds = [normBookingId(currentOrder.porterOrderId), normBookingId(currentOrder.dispatchOrderId)].filter(
-      (id) => id !== ""
-    );
+  const applyPorterWebhookEvent = async (tx: any): Promise<any> => {
+    let freshSnap: any;
+    try {
+      freshSnap = await tx.get(orderRef);
+    } catch (err: any) {
+      // Fail closed: if we cannot prove the order state inside the
+      // transaction, skip the flip rather than risk rewinding it.
+      console.error(`[Porter Webhook] transactional order read failed:`, err?.message || err);
+      throw new Error(`Transactional order read failed: ${err?.message || err}`);
+    }
+    if (freshSnap?.exists === false) return { kind: "missing" as const };
+    const currentOrder: Record<string, any> = (freshSnap?.data?.() || {}) as Record<string, any>;
+
+    // OWNERSHIP proof for EVERY event: a callback for a SUPERSEDED booking
+    // must never touch the order. The order's CURRENT binding
+    // (porterOrderId + dispatchOrderId, rewritten by every book/rebook, plus
+    // dispatchProvider) must still name THIS callback's porterOrderId — the
+    // map/hint resolution above proves only where the callback CLAIMS to
+    // belong.
+    const ownedIds = [
+      normBookingId(currentOrder.porterOrderId),
+      normBookingId(currentOrder.dispatchOrderId),
+    ].filter((id) => id !== "");
     const boundProvider =
       typeof currentOrder.dispatchProvider === "string" ? currentOrder.dispatchProvider : "";
     const ownsBooking =
-      callbackId !== "" &&
+      callbackBookingId !== "" &&
       ownedIds.length > 0 &&
-      ownedIds.every((id) => id === callbackId) &&
+      ownedIds.every((id) => id === callbackBookingId) &&
       (boundProvider === "" || boundProvider === "porter");
-    const foreignBound = callbackId === "" && boundProvider !== "" && boundProvider !== "porter";
-    if ((callbackId !== "" && !ownsBooking) || foreignBound) {
-      console.warn(
-        `[Porter Webhook] Superseded ${rawEvent} parked: callback porterOrderId=${callbackId || "n/a"} vs order binding porterOrderId=${normBookingId(currentOrder.porterOrderId) || "n/a"} dispatchOrderId=${normBookingId(currentOrder.dispatchOrderId) || "n/a"} provider=${boundProvider || "n/a"} — order untouched`
-      );
-      try {
-        await db
-          .collection("unmatched_porter_events")
-          .doc(parkId)
-          .set(
-            {
-              orderId: orderRef.id,
-              hintOrderId: orderId || null,
-              porterOrderId: porterOrderId || null,
-              boundPorterOrderId: normBookingId(currentOrder.porterOrderId) || null,
-              boundDispatchOrderId: normBookingId(currentOrder.dispatchOrderId) || null,
-              boundProvider: boundProvider || null,
-              rawEvent: rawEvent || null,
-              status: "needs_review",
-              reason: "superseded_booking",
-              receivedAt: FieldValue.serverTimestamp(),
-            },
-            { merge: true }
-          );
-        await captureErrorSnapshot({
-          source: "porter",
-          severity: "high",
-          message: `Superseded Porter ${rawEvent} parked — the order no longer owns this booking, so no state was flipped`,
-          orderId: orderRef.id,
-        });
-      } catch (err) {
-        console.warn("[Porter Webhook] Failed to park superseded event:", (err as any)?.message || err);
-      }
-      await markProcessed();
-      return;
+    const foreignBound =
+      callbackBookingId === "" && boundProvider !== "" && boundProvider !== "porter";
+    // Absent binding is unproven ownership — parked for terminal events
+    // (the previous rule), for any positive mismatch, and whenever the
+    // order claims a live dispatch that should have carried a binding. The
+    // one allowed absent-binding path is a pre-binding legacy order with no
+    // live dispatch claim, already vouched for by the map/hint resolution.
+    const currentDeliveryStatus =
+      typeof currentOrder.deliveryStatus === "string" ? currentOrder.deliveryStatus : "";
+    const hasBindingEvidence = ownedIds.length > 0 || boundProvider !== "";
+    const claimsLiveDispatch =
+      (ACTIVE_DELIVERY_STATUSES as readonly string[]).includes(currentDeliveryStatus) ||
+      (typeof currentOrder.dispatchStatus === "string" && currentOrder.dispatchStatus !== "") ||
+      (typeof currentOrder.porterDispatchStatus === "string" &&
+        currentOrder.porterDispatchStatus !== "");
+    const terminalEvent =
+      event === "DELIVERED" || event === "RIDER_CANCELLED" || event === "NO_RIDERS_FOUND";
+    if (
+      (callbackBookingId !== "" &&
+        !ownsBooking &&
+        (terminalEvent || hasBindingEvidence || claimsLiveDispatch)) ||
+      foreignBound
+    ) {
+      return {
+        kind: "superseded" as const,
+        boundPorterOrderId: normBookingId(currentOrder.porterOrderId) || null,
+        boundDispatchOrderId: normBookingId(currentOrder.dispatchOrderId) || null,
+        boundProvider: boundProvider || null,
+      };
     }
-  }
 
-  // Terminal / wind-down guard. `delivered` AND `cancelled` are final, and a
-  // rider-cancelled or customer-contained booking is not a live dispatch: a
-  // late STARTED_DELIVERY/DRIVER_ALLOCATED must not resurrect it as in_transit
-  // (the same class the Borzo/Shadowfax webhook now fences). A fresh book
-  // rewrites these fields, so only a NEW booking can accept transitions again.
-  // DELIVERED stays exempt: a genuine late completion wins over a cancel.
-  const currentDeliveryStatus = typeof currentOrder.deliveryStatus === "string" ? currentOrder.deliveryStatus : "";
-  const terminalStatuses = new Set(["delivered", "cancelled"]);
-  const windDownStatuses = new Set(["rider_cancelled", "needs_review"]);
-  const customerCancelled =
-    currentOrder.customerCancelled === true ||
-    currentOrder.status?.code === "CANCELLED" ||
-    currentOrder.status?.kind === "cancelled";
-  const cancelEvent = event === "RIDER_CANCELLED" || event === "NO_RIDERS_FOUND";
-  if (
-    event !== "DELIVERED" &&
-    (terminalStatuses.has(currentDeliveryStatus) ||
-      windDownStatuses.has(currentDeliveryStatus) ||
-      (customerCancelled && !cancelEvent))
-  ) {
-    console.log(`[Porter Webhook] Late ${rawEvent} after ${customerCancelled ? "customer cancel" : currentDeliveryStatus} ignored (no rewind)`);
-    await markProcessed();
-    return;
-  }
-
-  // Monotonic per-booking event clock: a delayed retry whose event time is not
-  // NEWER than the last applied event must not rewind a newer state. Porter
-  // events without a timestamp keep arrival-order behaviour.
-  // `eventTs` was computed by the freshness gate above.
-  if (eventTs !== null) {
-    const storedTs = Number(currentOrder.lastProviderEventAtMs);
-    // Equal timestamps are legitimate (providers stamp whole seconds); exact
-    // redeliveries are deduped by event id/body hash, and terminal/wind-down
-    // states are already fenced above. Only a strictly older event is stale.
-    if (Number.isFinite(storedTs) && eventTs < storedTs) {
-      console.warn(`[Porter Webhook] Out-of-order ${rawEvent} ignored (event ${eventTs} < stored ${storedTs})`);
-      try {
-        await db.collection("unmatched_porter_events").doc(parkId).set(
-          {
-            orderId: orderId || null,
-            porterOrderId: porterOrderId || null,
-            rawEvent: rawEvent || null,
-            status: "needs_review",
-            reason: "stale_provider_event",
-            receivedAt: FieldValue.serverTimestamp(),
-          },
-          { merge: true }
-        );
-      } catch {
-        // Parking is best-effort; the warn above is the trail.
-      }
-      await markProcessed();
-      return;
+    // Terminal / wind-down guard, re-verified on the fresh snapshot.
+    // `delivered` AND `cancelled` are final, and a rider-cancelled or
+    // customer-contained booking is not a live dispatch: a late
+    // STARTED_DELIVERY/DRIVER_ALLOCATED must not resurrect it as in_transit.
+    // A fresh book rewrites these fields, so only a NEW booking can accept
+    // transitions again. DELIVERED stays exempt: a genuine late completion
+    // wins over a cancel.
+    const terminalStatuses = new Set(["delivered", "cancelled"]);
+    const windDownStatuses = new Set(["rider_cancelled", "needs_review"]);
+    const customerCancelled =
+      currentOrder.customerCancelled === true ||
+      currentOrder.status?.code === "CANCELLED" ||
+      currentOrder.status?.kind === "cancelled";
+    const cancelEvent = event === "RIDER_CANCELLED" || event === "NO_RIDERS_FOUND";
+    if (
+      event !== "DELIVERED" &&
+      (terminalStatuses.has(currentDeliveryStatus) ||
+        windDownStatuses.has(currentDeliveryStatus) ||
+        (customerCancelled && !cancelEvent))
+    ) {
+      return { kind: "terminal" as const, currentDeliveryStatus, customerCancelled };
     }
-  }
+
+    // Monotonic per-booking event clock on the fresh snapshot: a delayed
+    // retry whose event time is not NEWER than the last applied event must
+    // not rewind a newer state. Porter events without a timestamp keep
+    // arrival-order behaviour. `eventTs` was computed by the gate above.
+    if (eventTs !== null) {
+      const storedTs = Number(currentOrder.lastProviderEventAtMs);
+      // Equal timestamps are legitimate (providers stamp whole seconds);
+      // exact redeliveries are deduped by event id/body hash, and
+      // terminal/wind-down states are already fenced above. Only a strictly
+      // older event is stale.
+      if (Number.isFinite(storedTs) && eventTs < storedTs) {
+        return { kind: "stale" as const, storedTs };
+      }
+    }
 
   // `order.delivery` sub-object mirror — the customer tracking map reads
   // exactly this path for rider identity, live GPS and the tracking link.
@@ -1638,34 +1799,9 @@ export async function handlePorterWebhook(
       // customer cancel (local flag/status OR reason text) and a returned
       // parcel are manual review; an unclassifiable reason is also parked for
       // review. ONLY an explicit carrier-side cause may auto-rebook.
-      const rawReason = firstNonEmpty(payload.reason, payload.reason_text) || "";
-      const reasonText = rawReason.replace(/[\s_-]+/g, " ");
-      const customerReason =
-        /\b(customer|client|buyer|consumer)\b/i.test(reasonText) &&
-        /cancel|no.?show|not available/i.test(reasonText);
-      const returnedReason = /\b(return(ed|ing)?|rts)\b/i.test(reasonText);
-      const carrierReason =
-        /\b(no riders?|no couriers?|no drivers?)\b/i.test(reasonText) ||
-        /\b(rider|courier|driver|captain)\b.{0,40}\b(cancel|unavailable|busy|rejected|refused|no.?show|did not)\b/i.test(
-          reasonText
-        );
-      cancelAlert =
-        customerCancelled || customerReason
-          ? "customer"
-          : returnedReason
-            ? "returned"
-            : carrierReason
-              ? "carrier"
-              : "unverified";
-      const reason =
-        rawReason ||
-        (cancelAlert === "customer"
-          ? "Delivery cancelled by customer"
-          : cancelAlert === "returned"
-            ? "Parcel returned to seller"
-            : cancelAlert === "unverified"
-              ? "Cancellation reason not provided by the provider — manual review required"
-              : "Driver cancelled dispatch");
+      const classified = classifyPorterCancellation(currentOrder, payload, rawEvent);
+      cancelAlert = classified.cancelAlert;
+      const reason = classified.reason;
 
       if (cancelAlert !== "carrier") {
         // Manual review: no RIDER_CANCELLED status flip, no auto-rebook flag.
@@ -1714,7 +1850,120 @@ export async function handlePorterWebhook(
     };
   }
 
-  await orderRef.set(updateData, { merge: true });
+    // COD cash settlement in THIS transaction, before the DELIVERED write.
+    let statementFlag: any = null;
+    if (event === "DELIVERED") {
+      const cashSettlement = await applyProviderDeliveredCashSettlementInTx(tx, currentOrder, orderRef.id);
+      statementFlag = cashSettlement.statementFlag;
+      Object.assign(updateData, cashSettlement.patch);
+    }
+
+    tx.set(orderRef, updateData, { merge: true });
+    return { kind: "ok" as const, cancelAlert, branchId: currentOrder.branchId, statementFlag };
+  };
+
+  const txOutcome: any =
+    db && typeof (db as any).runTransaction === "function"
+      ? await (db as any).runTransaction(applyPorterWebhookEvent)
+      : // Test shims without transactions still get the same fresh re-check.
+        await applyPorterWebhookEvent({
+          get: (ref: any) => ref.get(),
+          set: (ref: any, data: any, opts?: any) => ref.set(data, opts),
+        });
+
+  if (txOutcome?.kind === "superseded") {
+    console.warn(
+      `[Porter Webhook] Superseded ${rawEvent} parked: callback porterOrderId=${callbackBookingId || "n/a"} vs order binding porterOrderId=${txOutcome.boundPorterOrderId || "n/a"} dispatchOrderId=${txOutcome.boundDispatchOrderId || "n/a"} provider=${txOutcome.boundProvider || "n/a"} — order untouched`
+    );
+    try {
+      await db
+        .collection("unmatched_porter_events")
+        .doc(parkId)
+        .set(
+          {
+            orderId: orderRef.id,
+            hintOrderId: orderId || null,
+            porterOrderId: porterOrderId || null,
+            boundPorterOrderId: txOutcome.boundPorterOrderId,
+            boundDispatchOrderId: txOutcome.boundDispatchOrderId,
+            boundProvider: txOutcome.boundProvider,
+            rawEvent: rawEvent || null,
+            status: "needs_review",
+            reason: "superseded_booking",
+            receivedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+      await captureErrorSnapshot({
+        source: "porter",
+        severity: "high",
+        message: `Superseded Porter ${rawEvent} parked — the order no longer owns this booking, so no state was flipped`,
+        orderId: orderRef.id,
+      });
+    } catch (err) {
+      console.warn("[Porter Webhook] Failed to park superseded event:", (err as any)?.message || err);
+    }
+    await markProcessed();
+    return;
+  }
+  if (txOutcome?.kind === "missing") {
+    console.warn(`[Porter Webhook] Order vanished before ${rawEvent} could be applied — parking (no write)`);
+    try {
+      await db
+        .collection("unmatched_porter_events")
+        .doc(parkId)
+        .set(
+          {
+            orderId: orderRef.id,
+            porterOrderId: porterOrderId || null,
+            rawEvent: rawEvent || null,
+            status: "needs_review",
+            reason: "no_matching_order",
+            receivedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+    } catch {
+      // Parking is best-effort; the warn above is the trail.
+    }
+    await markProcessed();
+    return;
+  }
+  if (txOutcome?.kind === "terminal") {
+    console.log(
+      `[Porter Webhook] Late ${rawEvent} after ${txOutcome.customerCancelled ? "customer cancel" : txOutcome.currentDeliveryStatus} ignored (no rewind)`
+    );
+    await markProcessed();
+    return;
+  }
+  if (txOutcome?.kind === "stale") {
+    console.warn(
+      `[Porter Webhook] Out-of-order ${rawEvent} ignored (event ${eventTs} < stored ${txOutcome.storedTs})`
+    );
+    try {
+      await db.collection("unmatched_porter_events").doc(parkId).set(
+        {
+          orderId: orderId || null,
+          porterOrderId: porterOrderId || null,
+          rawEvent: rawEvent || null,
+          status: "needs_review",
+          reason: "stale_provider_event",
+          receivedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    } catch {
+      // Parking is best-effort; the warn above is the trail.
+    }
+    await markProcessed();
+    return;
+  }
+  if (txOutcome?.kind !== "ok") {
+    throw new Error("handlePorterWebhook: unrecognised transaction outcome");
+  }
+  const cancelAlert = txOutcome.cancelAlert;
+  const webhookBranchId = txOutcome.branchId;
+  if (txOutcome.statementFlag) logCashCompletionAfterStatement(txOutcome.statementFlag);
   await markProcessed();
 
   // Branch alert follows the classified cause: only a carrier fault asks for
@@ -1722,7 +1971,7 @@ export async function handlePorterWebhook(
   if (event === "RIDER_CANCELLED" || event === "NO_RIDERS_FOUND") {
     const carrierCancel = cancelAlert === "carrier";
     try {
-      const branchId = currentOrder.branchId;
+      const branchId = webhookBranchId;
       if (typeof branchId === "string" && branchId) {
         const { dispatchFCM } = await import("../notifications/fcm.service");
         await dispatchFCM({
@@ -2076,51 +2325,81 @@ export async function pollActivePorterOrdersWorker(): Promise<{
     const STALE_MS = 2 * 60 * 60 * 1000;
     const failCount = Number(order.porterPollCount || 0) + 1;
     const recordPollFailure = async (reason: string) => {
-      if (failCount >= MAX_FAILED_POLLS || timeSinceUpdate >= STALE_MS) {
-        await doc.ref.set(
-          {
-            deliveryStatus: "needs_review",
-            needsRebook: true,
-            porterPollCount: failCount,
-            porterLastPollError: reason,
-            updatedAt: FieldValue.serverTimestamp(),
-          },
+      // Transactional fresh-read write (webhook parity): a failCount/escalation
+      // computed from the pre-GET snapshot must never clobber an order that was
+      // delivered, cancelled, contained, or rebooked to another booking/provider
+      // while the GET was in flight. Ownership + terminal guards re-verified on
+      // the fresh snapshot; the count is recomputed from it too.
+      let outcome: {
+        applied: boolean;
+        escalated: boolean;
+        failCount: number;
+        branchId: unknown;
+      } = { applied: false, escalated: false, failCount, branchId: order.branchId };
+      const applyFailure = async (tx: any) => {
+        const freshSnap = await tx.get(doc.ref);
+        const fresh = freshSnap?.exists ? freshSnap.data() : undefined;
+        if (!fresh) return;
+        if (!porterOwnsBooking(fresh, porterOrderId)) return;
+        if (porterPollGuardBlocks(fresh)) return;
+        if (fresh.needsRebook === true) return;
+        const freshFailCount = Number(fresh.porterPollCount || 0) + 1;
+        const freshUpdatedMs =
+          typeof fresh.updatedAt?.toMillis === "function" ? fresh.updatedAt.toMillis() : lastUpdated;
+        const escalated = freshFailCount >= MAX_FAILED_POLLS || now - freshUpdatedMs >= STALE_MS;
+        outcome = { applied: true, escalated, failCount: freshFailCount, branchId: fresh.branchId };
+        tx.set(
+          doc.ref,
+          escalated
+            ? {
+                deliveryStatus: "needs_review",
+                needsRebook: true,
+                porterPollCount: freshFailCount,
+                porterLastPollError: reason,
+                updatedAt: FieldValue.serverTimestamp(),
+              }
+            : {
+                porterPollCount: freshFailCount,
+                porterLastPollError: reason,
+                lastPolledAt: FieldValue.serverTimestamp(),
+                updatedAt: FieldValue.serverTimestamp(),
+              },
           { merge: true }
         );
-        const { captureErrorSnapshot } = await import("../../core/errors");
-        await captureErrorSnapshot({
-          source: "porter",
-          severity: "high",
-          message: `Porter tracking dark for order ${doc.id} (${failCount} failed polls) — needs manual review/rebook`,
-          orderId: doc.id,
-          branchId: order.branchId,
-        });
-        const branchId = order.branchId;
-        if (typeof branchId === "string" && branchId) {
-          try {
-            const { dispatchFCM } = await import("../notifications/fcm.service");
-            await dispatchFCM({
-              topic: `branch_${branchId}_orders`,
-              title: "Delivery tracking lost — review needed",
-              body: `Order #${doc.id.substring(0, 6)} has no courier updates. Check Porter or rebook.`,
-              data: { type: "porter_tracking_lost", orderId: doc.id, needsRebook: "true" },
-              purpose: "operational",
-              actor: { trusted: true },
-            });
-          } catch {
-            // Alert best-effort; snapshot above is the durable trail.
-          }
-        }
+      };
+      if (db && typeof (db as any).runTransaction === "function") {
+        await (db as any).runTransaction(applyFailure);
       } else {
-        await doc.ref.set(
-          {
-            porterPollCount: failCount,
-            porterLastPollError: reason,
-            lastPolledAt: FieldValue.serverTimestamp(),
-            updatedAt: FieldValue.serverTimestamp(),
-          },
-          { merge: true }
-        );
+        await applyFailure({
+          get: (ref: any) => ref.get(),
+          set: (ref: any, payload: any, opts?: any) => ref.set(payload, opts),
+        });
+      }
+      if (!outcome.applied || !outcome.escalated) return;
+      const branchId =
+        typeof outcome.branchId === "string" && outcome.branchId ? outcome.branchId : undefined;
+      const { captureErrorSnapshot } = await import("../../core/errors");
+      await captureErrorSnapshot({
+        source: "porter",
+        severity: "high",
+        message: `Porter tracking dark for order ${doc.id} (${outcome.failCount} failed polls) — needs manual review/rebook`,
+        orderId: doc.id,
+        branchId,
+      });
+      if (typeof branchId === "string" && branchId) {
+        try {
+          const { dispatchFCM } = await import("../notifications/fcm.service");
+          await dispatchFCM({
+            topic: `branch_${branchId}_orders`,
+            title: "Delivery tracking lost — review needed",
+            body: `Order #${doc.id.substring(0, 6)} has no courier updates. Check Porter or rebook.`,
+            data: { type: "porter_tracking_lost", orderId: doc.id, needsRebook: "true" },
+            purpose: "operational",
+            actor: { trusted: true },
+          });
+        } catch {
+          // Alert best-effort; snapshot above is the durable trail.
+        }
       }
     };
     try {
@@ -2155,61 +2434,99 @@ export async function pollActivePorterOrdersWorker(): Promise<{
         });
 
         if (response.ok) {
-          // Successful poll resets the dead-letter counter.
           const data = await response.json();
-          const normalized = normalizePorterEvent(data.status || data.event);
+          const rawPollStatus = data.status || data.event || data.order_status || data.orderStatus;
+          const normalized = normalizePorterEvent(rawPollStatus);
           const driver = data.driver_details || data.driver || {};
+          const isCancelPoll = normalized === "RIDER_CANCELLED";
 
-          const updatePayload: Record<string, any> = {
-            lastPolledAt: FieldValue.serverTimestamp(),
-            updatedAt: FieldValue.serverTimestamp(),
-          };
-
-          if (driver.name) updatePayload.riderName = driver.name;
-          if (driver.phone) updatePayload.riderPhone = driver.phone;
-          if (driver.vehicle_number) updatePayload.riderVehicleNumber = driver.vehicle_number;
-
-          if (normalized === "STARTED_DELIVERY") {
-            updatePayload.status = {
-              code: "OUT_FOR_DELIVERY",
-              label: "Out for delivery",
-              kind: "in_progress",
-              terminal: false,
-            };
-            updatePayload.deliveryStatus = "in_transit";
-          } else if (normalized === "DELIVERED") {
-            updatePayload.status = {
-              code: "DELIVERED",
-              label: "Delivered",
-              kind: "completed",
-              terminal: true,
-            };
-            updatePayload.deliveryStatus = "delivered";
-          }
-
-          updatePayload.porterPollCount = 0;
-          updatePayload.porterLastPollError = null;
-          // A8-4: the fresh-binding recheck + the status write happen in ONE
-          // transaction. A DELIVERED webhook (or a carrier cancel + auto-rebook
-          // to another provider) that landed during the 15s GET must win: the
-          // stale poll result is dropped instead of regressing a terminal order
-          // or writing onto the replacement booking.
+          // A8-4 + P1: the fresh-binding/terminal recheck, the status patch
+          // (incl. cancellation classification from the FRESH order), and the
+          // write happen in ONE transaction. A DELIVERED webhook (or a carrier
+          // cancel + auto-rebook to another provider) that landed during the
+          // 15s GET must win: the stale poll result is dropped instead of
+          // regressing a terminal order or writing onto the replacement booking.
+          // A polled CANCELLED/RIDER_CANCELLED/NO_RIDERS_FOUND applies the same
+          // review/rebook semantics as the webhook instead of resetting the
+          // failure counter and leaving the order in flight forever.
           let applied = false;
+          let cancelAlert: PorterCancelAlert | null = null;
+          let cancelBranchId: unknown;
+          let pollStatementFlag: any = null;
           const applyPoll = async (tx: any) => {
             const freshSnap = await tx.get(doc.ref);
             const fresh = freshSnap?.exists ? freshSnap.data() : undefined;
             if (!fresh) return;
-            if (fresh.dispatchProvider !== "porter") return;
-            if (String(fresh.porterOrderId ?? "") !== String(porterOrderId)) return;
-            if (
-              fresh.deliveryStatus === "delivered" ||
-              fresh.deliveryStatus === "cancelled" ||
-              fresh.deliveryStatus === "needs_review" ||
-              fresh.deliveryStatus === "needs_reconciliation" ||
-              fresh.dispatchStatus === "needs_reconciliation"
-            ) {
-              return;
+            if (!porterOwnsBooking(fresh, porterOrderId)) return;
+            if (porterPollGuardBlocks(fresh)) return;
+
+            const updatePayload: Record<string, any> = {
+              lastPolledAt: FieldValue.serverTimestamp(),
+              updatedAt: FieldValue.serverTimestamp(),
+              porterPollCount: 0,
+              porterLastPollError: null,
+            };
+            if (driver.name) updatePayload.riderName = driver.name;
+            if (driver.phone) updatePayload.riderPhone = driver.phone;
+            if (driver.vehicle_number) updatePayload.riderVehicleNumber = driver.vehicle_number;
+
+            if (isCancelPoll) {
+              const classified = classifyPorterCancellation(fresh, data, rawPollStatus);
+              cancelAlert = classified.cancelAlert;
+              cancelBranchId = fresh.branchId;
+              const deliveryMirror = {
+                ...(fresh.delivery && typeof fresh.delivery === "object" ? fresh.delivery : {}),
+                provider: fresh.dispatchProvider || "porter",
+                providerOrderId:
+                  fresh.porterOrderId != null ? String(fresh.porterOrderId) : String(porterOrderId),
+                riderCancellationReason: classified.reason,
+              };
+              if (classified.cancelAlert !== "carrier") {
+                updatePayload.deliveryStatus = "needs_review";
+                updatePayload.needsRebook = false;
+                updatePayload.rebookTrigger =
+                  classified.cancelAlert === "customer"
+                    ? "customer_cancelled"
+                    : classified.cancelAlert === "returned"
+                      ? "returned_to_seller"
+                      : "cancellation_unverified";
+                updatePayload.riderCancellationReason = classified.reason;
+                updatePayload.delivery = { ...deliveryMirror, status: "needs_review" };
+              } else {
+                updatePayload.status = {
+                  code: "RIDER_CANCELLED",
+                  label: "Rider cancelled — rebook required",
+                  kind: "in_progress",
+                  terminal: false,
+                };
+                updatePayload.deliveryStatus = "rider_cancelled";
+                updatePayload.needsRebook = true;
+                updatePayload.rebookTrigger = "carrier_cancelled";
+                updatePayload.riderCancellationReason = classified.reason;
+                updatePayload.delivery = { ...deliveryMirror, status: "rider_cancelled" };
+              }
+            } else if (normalized === "STARTED_DELIVERY") {
+              updatePayload.status = {
+                code: "OUT_FOR_DELIVERY",
+                label: "Out for delivery",
+                kind: "in_progress",
+                terminal: false,
+              };
+              updatePayload.deliveryStatus = "in_transit";
+            } else if (normalized === "DELIVERED") {
+              updatePayload.status = {
+                code: "DELIVERED",
+                label: "Delivered",
+                kind: "completed",
+                terminal: true,
+              };
+              updatePayload.deliveryStatus = "delivered";
+              // COD cash settlement in THIS transaction, before the write.
+              const cashSettlement = await applyProviderDeliveredCashSettlementInTx(tx, fresh, doc.id);
+              pollStatementFlag = cashSettlement.statementFlag;
+              Object.assign(updatePayload, cashSettlement.patch);
             }
+
             if (fresh.needsRebook === true && !updatePayload.deliveryStatus) return;
             tx.set(doc.ref, updatePayload, { merge: true });
             applied = true;
@@ -2221,6 +2538,29 @@ export async function pollActivePorterOrdersWorker(): Promise<{
               get: (ref: any) => ref.get(),
               set: (ref: any, payload: any, opts?: any) => ref.set(payload, opts),
             });
+          }
+          if (applied && pollStatementFlag) logCashCompletionAfterStatement(pollStatementFlag);
+          if (applied && isCancelPoll && typeof cancelBranchId === "string" && cancelBranchId) {
+            try {
+              const { dispatchFCM } = await import("../notifications/fcm.service");
+              const carrierCancel = cancelAlert === "carrier";
+              await dispatchFCM({
+                topic: `branch_${cancelBranchId}_orders`,
+                title: carrierCancel ? "Rider cancelled — rebook needed" : "Delivery cancelled — manual review",
+                body: carrierCancel
+                  ? `Order #${doc.id.substring(0, 6)} lost its rider. Open the delivery queue to rebook.`
+                  : `Order #${doc.id.substring(0, 6)}: cancellation needs staff review — no automatic rebook.`,
+                data: {
+                  type: carrierCancel ? "rider_cancelled" : "dispatch_manual_review",
+                  orderId: doc.id,
+                  needsRebook: carrierCancel ? "true" : "false",
+                },
+                purpose: "operational",
+                actor: { trusted: true },
+              });
+            } catch (err: any) {
+              console.warn("[Porter Polling Worker] branch cancel alert failed:", err?.message || err);
+            }
           }
           return applied ? "updated" : "polled";
         } else {

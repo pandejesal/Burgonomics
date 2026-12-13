@@ -1,3 +1,4 @@
+import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 
 /**
@@ -60,6 +61,49 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+/**
+ * Firestore delete sentinel. Real SDKs always expose `FieldValue.delete()`;
+ * the fallback mirrors couponAuthority for test doubles that omit it, so a
+ * clear is still an explicit, recognisable patch entry instead of a crash.
+ */
+function deleteSentinel(): unknown {
+  const fieldValue: any = FieldValue as any;
+  if (fieldValue && typeof fieldValue.delete === "function") return fieldValue.delete();
+  return { __fieldDelete: true };
+}
+
+/** A field explicitly set to "" / whitespace / null / undefined is a CLEAR, not an absent field. */
+function isExplicitClearValue(value: unknown): boolean {
+  return (
+    value === null ||
+    value === undefined ||
+    (typeof value === "string" && value.trim() === "")
+  );
+}
+
+type OutletFieldState =
+  | { kind: "value"; value: string }
+  | { kind: "clear" }
+  | { kind: "absent" };
+
+/**
+ * Distinguishes the three states a caller/trigger snapshot can carry:
+ * a usable value, an EXPLICIT clear (key present but empty), and ABSENT
+ * (key missing — e.g. an already-migrated doc, which must never wipe the
+ * private copy). Malformed non-string values are treated as absent, matching
+ * `readOutletIdFields`.
+ */
+function outletFieldState(
+  doc: Record<string, unknown> | null,
+  field: string
+): OutletFieldState {
+  if (!doc || !(field in doc)) return { kind: "absent" };
+  const value = nonEmptyString(doc[field]);
+  if (value) return { kind: "value", value };
+  if (isExplicitClearValue(doc[field])) return { kind: "clear" };
+  return { kind: "absent" };
+}
+
 /** Reads only the two moved fields from any store-shaped document. */
 export function readOutletIdFields(data: unknown): StoreOutletIds {
   const doc = asRecord(data);
@@ -115,11 +159,19 @@ export async function resolveStoreOutletIds(
 ): Promise<ResolvedStoreOutletIds> {
   const { ids: privateIds, found } = await loadPrivateStoreOutletIds(storeId, reader);
   const publicIds = readOutletIdFields(publicDoc);
+  const publicRecord = asRecord(publicDoc);
+  // An explicit public clear ("" / null) is FRESHER than a surviving private
+  // value: without this, the private-first read resurrects an unlinked outlet
+  // forever. An ABSENT public field is not a clear (migrated docs omit it).
+  const branchClearedPublicly = outletFieldState(publicRecord, BRANCH_LINK_FIELD).kind === "clear";
+  const restClearedPublicly = outletFieldState(publicRecord, REST_ID_FIELD).kind === "clear";
   const branchStale = Boolean(
-    privateIds.branchId && publicIds.branchId && privateIds.branchId !== publicIds.branchId
+    (privateIds.branchId && publicIds.branchId && privateIds.branchId !== publicIds.branchId) ||
+      (branchClearedPublicly && privateIds.branchId)
   );
   const restStale = Boolean(
-    privateIds.restId && publicIds.restId && privateIds.restId !== publicIds.restId
+    (privateIds.restId && publicIds.restId && privateIds.restId !== publicIds.restId) ||
+      (restClearedPublicly && privateIds.restId)
   );
   let refreshedPrivateCopy = false;
 
@@ -149,25 +201,37 @@ export async function resolveStoreOutletIds(
     }
   }
 
-  const branchId = branchStale ? publicIds.branchId : privateIds.branchId ?? publicIds.branchId;
-  const restId = restStale ? publicIds.restId : privateIds.restId ?? publicIds.restId;
+  const branchId = branchClearedPublicly
+    ? undefined
+    : branchStale
+      ? publicIds.branchId
+      : privateIds.branchId ?? publicIds.branchId;
+  const restId = restClearedPublicly
+    ? undefined
+    : restStale
+      ? publicIds.restId
+      : privateIds.restId ?? publicIds.restId;
   return {
     branchId,
     restId,
-    branchSource: branchStale
-      ? "public"
-      : privateIds.branchId
-        ? "private"
-        : publicIds.branchId
-          ? "public"
-          : "none",
-    restSource: restStale
-      ? "public"
-      : privateIds.restId
-        ? "private"
-        : publicIds.restId
-          ? "public"
-          : "none",
+    branchSource: branchClearedPublicly
+      ? "none"
+      : branchStale
+        ? "public"
+        : privateIds.branchId
+          ? "private"
+          : publicIds.branchId
+            ? "public"
+            : "none",
+    restSource: restClearedPublicly
+      ? "none"
+      : restStale
+        ? "public"
+        : privateIds.restId
+          ? "private"
+          : publicIds.restId
+            ? "public"
+            : "none",
     privateFound: found,
     refreshedPrivateCopy,
   };
@@ -205,26 +269,87 @@ export async function findStoreIdsByPrivateOutletId(
   }
 }
 
-/** Merge patch for `admin_stores_private/{storeId}`. */
-export function privateOutletIdPatch(data: unknown): Record<string, string> {
-  const ids = readOutletIdFields(data);
-  const patch: Record<string, string> = {};
-  if (ids.branchId) patch[BRANCH_LINK_FIELD] = ids.branchId;
-  if (ids.restId) patch[REST_ID_FIELD] = ids.restId;
+/**
+ * Merge patch for `admin_stores_private/{storeId}`.
+ *
+ * A field PRESENT but empty/null produces a `FieldValue.delete()` sentinel so
+ * an unlink/rotation actually propagates (a merge-set with the key omitted
+ * would leave the old credential in place). A field ABSENT from the document
+ * produces no key at all, so an already-migrated public doc cannot wipe the
+ * private copy it no longer carries.
+ */
+export function privateOutletIdPatch(data: unknown): Record<string, unknown> {
+  const doc = asRecord(data);
+  const patch: Record<string, unknown> = {};
+  for (const field of [BRANCH_LINK_FIELD, REST_ID_FIELD]) {
+    const state = outletFieldState(doc, field);
+    if (state.kind === "value") patch[field] = state.value;
+    else if (state.kind === "clear") patch[field] = deleteSentinel();
+  }
   return patch;
 }
 
-/** Merge patch for `branch_secrets/{branchId}` (the restId half only). */
-export function branchSecretRestIdPatch(data: unknown): Record<string, string> {
-  const ids = readOutletIdFields(data);
-  return ids.restId ? { [REST_ID_FIELD]: ids.restId } : {};
+/** Merge patch for `branch_secrets/{branchId}` (the restId half only). Explicit clears delete. */
+export function branchSecretRestIdPatch(data: unknown): Record<string, unknown> {
+  const state = outletFieldState(asRecord(data), REST_ID_FIELD);
+  if (state.kind === "value") return { [REST_ID_FIELD]: state.value };
+  if (state.kind === "clear") return { [REST_ID_FIELD]: deleteSentinel() };
+  return {};
+}
+
+/**
+ * Best-effort fresh read of the two public collections. Only used as evidence
+ * for the out-of-order guard; a missing/unreadable doc yields no evidence and
+ * the caller's snapshot is trusted (preserving tx/script callers whose public
+ * doc is stubbed or not yet committed).
+ */
+async function loadCurrentPublicOutletStates(
+  storeId: string
+): Promise<Record<string, OutletFieldState[]>> {
+  const evidence: Record<string, OutletFieldState[]> = {
+    [BRANCH_LINK_FIELD]: [],
+    [REST_ID_FIELD]: [],
+  };
+  if (!db || typeof db.collection !== "function") return evidence;
+  for (const collection of ["stores", "admin_stores"]) {
+    try {
+      const ref = db.collection(collection).doc(storeId);
+      if (!ref || typeof ref.get !== "function") continue;
+      const snap = await ref.get();
+      if (!snap?.exists) continue;
+      const doc = asRecord(snap.data?.());
+      if (!doc) continue;
+      for (const field of [BRANCH_LINK_FIELD, REST_ID_FIELD]) {
+        const state = outletFieldState(doc, field);
+        if (state.kind !== "absent") evidence[field].push(state);
+      }
+    } catch {
+      // No evidence: fall through and trust the caller's snapshot.
+    }
+  }
+  return evidence;
 }
 
 /**
  * Writes BOTH private copies for one store document. With a transaction reader
  * and writer the copies land atomically with the public write; the default is a
- * direct merge for triggers and scripts. Writes are skipped when there is no
- * value to copy, so an already-migrated public doc cannot invent one.
+ * direct merge for triggers and scripts.
+ *
+ * Explicit clears (field present but ""/null) propagate as delete sentinels to
+ * `admin_stores_private/{storeId}` AND to `branch_secrets/{branchId}` — a
+ * branch rotation additionally deletes the restId from the PREVIOUS branch's
+ * secret doc, so unlink/rotation never leaves the old credential behind.
+ * Absent fields write nothing, so an already-migrated public doc cannot wipe
+ * (or invent) a private copy.
+ *
+ * Out-of-order guard: trigger retries can deliver an older snapshot after a
+ * newer one already landed. On the non-transactional path (no reader — the
+ * trigger/script path) a field whose incoming state disagrees with a CURRENT
+ * public value is dropped instead of resurrecting the stale credential.
+ * Transactional callers skip this check: they resolved the snapshot inside
+ * their transaction (Firestore serialises via the reads below, and the public
+ * write has not committed yet, so the pre-tx public doc is not evidence).
+ * All reads happen before any write, as Firestore transactions require.
  */
 export async function mirrorStoreOutletIds(
   storeId: string,
@@ -241,26 +366,82 @@ export async function mirrorStoreOutletIds(
       : null;
   if (!nonEmptyString(storeId) || !writer || typeof writer.set !== "function") return [];
   const source = asRecord(data);
-  const privatePatch = privateOutletIdPatch(source);
+  if (!source) return [];
+
+  const branchState = outletFieldState(source, BRANCH_LINK_FIELD);
+  const restState = outletFieldState(source, REST_ID_FIELD);
+  if (branchState.kind === "absent" && restState.kind === "absent") return [];
+
+  // --- Reads first (tx-safe): previous private link + freshness evidence. ---
+  const previousPrivate = (await loadPrivateStoreOutletIds(storeId, options.reader)).ids;
+  const previousBranchId = previousPrivate.branchId;
+  const callerBranchId = nonEmptyString(options.branchId);
+
+  let effectiveBranch: OutletFieldState = branchState;
+  let effectiveRest: OutletFieldState = restState;
+  if (!options.reader) {
+    const evidence = await loadCurrentPublicOutletStates(storeId);
+    const isStale = (field: string, incoming: OutletFieldState): boolean =>
+      evidence[field].some((current) => {
+        if (incoming.kind === "value") {
+          return current.kind === "clear" || (current.kind === "value" && current.value !== incoming.value);
+        }
+        if (incoming.kind === "clear") return current.kind === "value";
+        return false;
+      });
+    if (isStale(BRANCH_LINK_FIELD, effectiveBranch)) effectiveBranch = { kind: "absent" };
+    if (isStale(REST_ID_FIELD, effectiveRest)) effectiveRest = { kind: "absent" };
+  }
+
+  // --- Target branch for the restId half, and any previous-branch cleanup. ---
+  const intendedBranchId =
+    effectiveBranch.kind === "value"
+      ? effectiveBranch.value
+      : effectiveBranch.kind === "clear"
+        ? undefined
+        : (callerBranchId ?? previousBranchId);
+  const rotatedAwayBranchId =
+    previousBranchId && intendedBranchId && previousBranchId !== intendedBranchId
+      ? previousBranchId
+      : undefined;
+
+  const branchSecretWrites = new Map<string, Record<string, unknown>>();
+  const queueRestDelete = (branchId: string | undefined) => {
+    if (!branchId) return;
+    const patch = branchSecretWrites.get(branchId) ?? {};
+    patch[REST_ID_FIELD] = deleteSentinel();
+    branchSecretWrites.set(branchId, patch);
+  };
+
+  if (effectiveRest.kind === "value") {
+    // Rotation: strip the credential from the branch it used to live on.
+    queueRestDelete(rotatedAwayBranchId);
+    if (intendedBranchId) {
+      branchSecretWrites.set(intendedBranchId, { [REST_ID_FIELD]: effectiveRest.value });
+    }
+  } else if (effectiveRest.kind === "clear") {
+    queueRestDelete(rotatedAwayBranchId);
+    queueRestDelete(intendedBranchId ?? previousBranchId ?? callerBranchId);
+  } else if (effectiveBranch.kind === "clear") {
+    // Branch-only unlink: the restId must die with the link even though the
+    // caller did not re-send it.
+    queueRestDelete(previousBranchId ?? callerBranchId);
+  }
+
+  // --- Writes. ---
   const paths: string[] = [];
+  const privatePatch = privateOutletIdPatch(source);
+  // Drop any field the freshness guard rejected.
+  if (effectiveBranch.kind === "absent") delete privatePatch[BRANCH_LINK_FIELD];
+  if (effectiveRest.kind === "absent") delete privatePatch[REST_ID_FIELD];
 
   if (Object.keys(privatePatch).length > 0) {
     await writer.set(db.collection(ADMIN_STORES_PRIVATE).doc(storeId), privatePatch, { merge: true });
     paths.push(`${ADMIN_STORES_PRIVATE}/${storeId}`);
   }
-
-  const restPatch = branchSecretRestIdPatch(source);
-  if (Object.keys(restPatch).length > 0) {
-    const branchId =
-      nonEmptyString(options.branchId) ??
-      nonEmptyString(source?.[BRANCH_LINK_FIELD]) ??
-      (await loadPrivateStoreOutletIds(storeId, options.reader)).ids.branchId;
-    if (branchId) {
-      await writer.set(db.collection(BRANCH_SECRETS_COLLECTION).doc(branchId), restPatch, {
-        merge: true,
-      });
-      paths.push(`${BRANCH_SECRETS_COLLECTION}/${branchId}`);
-    }
+  for (const [branchId, patch] of branchSecretWrites) {
+    await writer.set(db.collection(BRANCH_SECRETS_COLLECTION).doc(branchId), patch, { merge: true });
+    paths.push(`${BRANCH_SECRETS_COLLECTION}/${branchId}`);
   }
   return paths;
 }

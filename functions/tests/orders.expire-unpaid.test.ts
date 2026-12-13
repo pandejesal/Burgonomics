@@ -16,6 +16,7 @@ const { mockDb, savedDocs, control, snapshots } = vi.hoisted(() => {
     failUpdateFor: null as string | null,
     beforeTxRead: null as null | ((id: string) => void),
     queriedCollections: [] as string[],
+    failScan: false,
   };
 
   const mergeSet = (path: string, data: any) => {
@@ -51,6 +52,7 @@ const { mockDb, savedDocs, control, snapshots } = vi.hoisted(() => {
     return {
       limit: () => ({
         get: async () => {
+          if (colName === "orders" && control.failScan) throw new Error("scan unavailable");
           const docs = Object.entries(savedDocs)
             .filter(([path]) => path.startsWith(`${colName}/`))
             .filter(([, data]) => {
@@ -153,9 +155,9 @@ vi.mock("../src/core/errors", async (importOriginal) => {
   const actual = await importOriginal<any>();
   return {
     ...actual,
-    captureErrorSnapshot: vi.fn(async (snapshot: any) => {
-      snapshots.push(snapshot);
-      return "snap_1";
+    captureErrorSnapshot: vi.fn(async (snapshot: any, opts?: any) => {
+      snapshots.push({ ...snapshot, snapshotId: opts?.snapshotId ?? null });
+      return opts?.snapshotId ?? "snap_1";
     }),
   };
 });
@@ -185,6 +187,7 @@ describe("expireAbandonedUnpaidOrders", () => {
     control.failUpdateFor = null;
     control.beforeTxRead = null;
     control.queriedCollections = [];
+    control.failScan = false;
   });
 
   it("cancels a stale unpaid order with no gateway payment", async () => {
@@ -326,5 +329,72 @@ describe("expireAbandonedUnpaidOrders", () => {
     expect(savedDocs["orders/ord_good"].status.code).toBe("CANCELLED");
     expect(stats.failed).toBe(1);
     expect(stats.cancelled).toBe(1);
+  });
+
+  it("skips an order already carrying the blocked-capture marker without re-alerting or re-stamping", async () => {
+    const marker = {
+      razorpayOrderId: "rzp_blocked",
+      razorpayPaymentId: "pay_blocked",
+      gatewayStatus: "captured",
+      source: "gateway_check",
+      detectedAtMs: 12345,
+    };
+    savedDocs["orders/ord_blocked"] = abandoned("ord_blocked", {
+      unpaidExpiryBlockedCapture: marker,
+    });
+    savedDocs["payment_intents/intent_blocked"] = {
+      orderId: "ord_blocked",
+      razorpayOrderId: "rzp_blocked",
+    };
+    control.razorpayPayments["rzp_blocked"] = {
+      items: [{ id: "pay_blocked", status: "captured" }],
+    };
+
+    const stats = await expireAbandonedUnpaidOrders();
+
+    expect(savedDocs["orders/ord_blocked"].status.code).toBe("PLACED");
+    expect(stats.cancelled).toBe(0);
+    expect(stats.skippedAuthorized).toBe(1);
+    expect(snapshots.filter((s) => s.orderId === "ord_blocked")).toHaveLength(0);
+    expect(savedDocs["orders/ord_blocked"].unpaidExpiryBlockedCapture).toEqual(marker);
+  });
+
+  it("alerts once with a stable snapshotId on first blocked capture; the next sweep stays quiet", async () => {
+    savedDocs["orders/ord_auth2"] = abandoned("ord_auth2");
+    savedDocs["payment_intents/intent_auth2"] = {
+      orderId: "ord_auth2",
+      razorpayOrderId: "rzp_auth2",
+    };
+    control.razorpayPayments["rzp_auth2"] = {
+      items: [{ id: "pay_auth2", status: "captured" }],
+    };
+
+    await expireAbandonedUnpaidOrders();
+    const first = snapshots.filter((s) => s.orderId === "ord_auth2");
+    expect(first).toHaveLength(1);
+    expect(first[0].severity).toBe("high");
+    expect(first[0].snapshotId).toBe("err_unpaid_blocked_capture_ord_auth2");
+    const stampedAt = savedDocs["orders/ord_auth2"].unpaidExpiryBlockedCapture.detectedAtMs;
+    expect(typeof stampedAt).toBe("number");
+
+    const secondStats = await expireAbandonedUnpaidOrders();
+    expect(secondStats.cancelled).toBe(0);
+    expect(snapshots.filter((s) => s.orderId === "ord_auth2")).toHaveLength(1);
+    expect(
+      savedDocs["orders/ord_auth2"].unpaidExpiryBlockedCapture.detectedAtMs
+    ).toBe(stampedAt);
+  });
+
+  it("uses one stable snapshotId for a persistent scan failure across sweeps", async () => {
+    control.failScan = true;
+
+    await expireAbandonedUnpaidOrders();
+    await expireAbandonedUnpaidOrders();
+
+    expect(snapshots).toHaveLength(2);
+    expect(new Set(snapshots.map((s) => s.snapshotId)).size).toBe(1);
+    expect(snapshots[0].snapshotId).toBe("err_unpaid_expiry_scan_failed");
+    expect(snapshots[0].severity).toBe("high");
+    expect(snapshots[0].message).toMatch(/scan failed/);
   });
 });

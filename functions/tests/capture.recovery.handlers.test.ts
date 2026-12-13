@@ -403,7 +403,11 @@ describe('capture recovery HTTP handlers', () => {
     expect(store.docs.get(issuePath).pendingRegeneration).toBeUndefined();
     expect(store.docs.get(versions(M)).latestVersion).toBe(2);
     expect(store.docs.has(statement(N, 1))).toBe(false);
-    expect(audit()).toHaveLength(1);
+    // The reconciliation row plus the human retry row that finished the job.
+    expect(audit()).toHaveLength(2);
+    const retryAudit = audit().map(k => store.docs.get(k)).find((d: any) => d.action === 'retry_capture_regeneration');
+    expect(retryAudit).toMatchObject({ uid: 'brand_owner', orderId: ORDER, jobId: ORDER, monthKey: M, branchId: 'br' });
+    expect(store.docs.get(statement(M, 2)).capturePublicationKey).toBe(`capture-reconciliation:capture-month-conflict-${ORDER}-${PAY}`);
     expect(store.writes.filter(p => p === orderPath)).toHaveLength(1);
   });
   it('rejects mark-paid while the branch/month marker is present, then v2 is payable after regeneration', async () => {
@@ -443,6 +447,54 @@ describe('capture recovery HTTP handlers', () => {
     expect(store.docs.get(issuePath).pendingRegeneration).toBeUndefined();
     expect(store.docs.get(versions(M)).latestVersion).toBe(2);
     expect(store.docs.get(versions(N)).latestVersion).toBe(1);
+    // The sweep is not a human retry: synthetic actor, no retry audit row.
+    expect(store.docs.get(statement(N, 1)).generatedBy).toBe(`capture-reconciliation:capture-month-conflict-${ORDER}-${PAY}`);
+    expect(audit().map(k => store.docs.get(k)).filter((d: any) => d.action === 'retry_capture_regeneration')).toHaveLength(0);
+  });
+  it('attributes a human retry regeneration to the caller on statement, settlement audit and capture audit, exactly once', async () => {
+    seedConflict();
+    store.verify.mockImplementation(async () => ({ uid: 'brand_owner', role: 'brand_owner', email: 'owner@example.test' }));
+    store.fault.publication = true;
+    const now = vi.spyOn(Date, 'now').mockReturnValue(Date.UTC(2026, 10, 15));
+    try {
+      expect((await reconcile()).status).toBe(202);
+      expect(store.docs.has(statement(M, 2))).toBe(false);
+      expect((await retry()).status).toBe(200);
+      expect((await retry()).status).toBe(200);
+    } finally { now.mockRestore(); }
+    const regenerated = store.docs.get(statement(M, 2));
+    expect(regenerated.generatedBy).toBe('owner@example.test');
+    expect(regenerated.capturePublicationKey).toBe(`capture-reconciliation:capture-month-conflict-${ORDER}-${PAY}`);
+    expect(store.docs.get(versions(M)).latestVersion).toBe(2);
+    const settlementAudit = [...store.docs.entries()].filter(([k]) => k.startsWith('admin_audit_logs/')).map(([, v]) => v)
+      .find((d: any) => d.action === 'settlement_generated' && d.targetId === regenerated.id);
+    expect(settlementAudit).toMatchObject({ actorUid: 'brand_owner', actorEmail: 'owner@example.test' });
+    const retryRows = audit().map(k => store.docs.get(k)).filter((d: any) => d.action === 'retry_capture_regeneration');
+    expect(retryRows).toHaveLength(1);
+    expect(retryRows[0]).toMatchObject({
+      uid: 'brand_owner', email: 'owner@example.test', orderId: ORDER, jobId: ORDER,
+      branchId: 'br', monthKey: M, statementRegenerated: true,
+      publicationKey: `capture-reconciliation:capture-month-conflict-${ORDER}-${PAY}`,
+    });
+  });
+  it('records orderId and jobId on the retry audit row for a settlement-correction job', async () => {
+    seedOrder({ settlementEffectiveAtMs: OLD, settlementCaptureState: 'confirmed_manual', settlementCaptureUnresolved: false });
+    store.docs.set(statement(M, 1), { id: `br_${M}_v001`, branchId: 'br', monthKey: M, version: 1, paidStatus: 'paid', current: true, paymentReference: 'recorded-once', netPayablePaise: 21000, ledgerSchema: 1, outstandingPaise: 0, complete: true });
+    store.docs.set(versions(M), { latestVersion: 1 });
+    store.docs.set(ledgerPath, ledger);
+    const jobId = 'late-capture-job1';
+    const publicationKey = `settlement-correction:${jobId}`;
+    store.docs.set(`settlement_capture_regeneration/br_${M}`, { branchId: 'br', monthKey: M, pending: { [jobId]: publicationKey } });
+    store.docs.set(`settlement_corrections/${jobId}`, {
+      orderId: ORDER, kind: 'late-capture', branchId: 'br', monthKey: M, regenerationPending: true,
+      pendingRegeneration: { branchId: 'br', publicationKey, months: [M] },
+    });
+    const now = vi.spyOn(Date, 'now').mockReturnValue(Date.UTC(2026, 10, 15));
+    try { expect((await post('retryCaptureRegeneration', { orderId: jobId })).status).toBe(200); } finally { now.mockRestore(); }
+    expect(store.docs.get(statement(M, 2))).toMatchObject({ generatedBy: 'brand_owner', capturePublicationKey: publicationKey });
+    const retryRows = audit().map(k => store.docs.get(k)).filter((d: any) => d.action === 'retry_capture_regeneration');
+    expect(retryRows).toHaveLength(1);
+    expect(retryRows[0]).toMatchObject({ uid: 'brand_owner', orderId: ORDER, jobId, monthKey: M, branchId: 'br', statementRegenerated: true });
   });
 });
 

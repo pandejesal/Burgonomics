@@ -19,7 +19,13 @@ import { isAbandonedUnpaidOnlineOrder } from "./paymentGate";
  * gateway order is an unknown, not an unpaid, and the old code cancelled on a
  * partial answer). The cancel runs through the normal `bumpOrderStatus` path
  * with `onlyIfUnpaid`, whose transaction re-reads the order, so a capture
- * landing in the same moment wins and the cancel loses.
+ * landing in the same moment wins and the cancel loses. Live rider/kitchen
+ * acceptance (POS/KOT proof, rider identity, in-flight dispatch booking) also
+ * refuses the cancel — checked on the scan doc, again on a fresh re-read
+ * immediately before it, and again inside the cancel transaction via the
+ * `acceptanceGuard` passed with `onlyIfUnpaid` (so an acceptance landing
+ * after the re-read still wins) — and a blocked capture leaves a durable
+ * `unpaidExpiryBlockedCapture` marker on the order.
  * No customer message is sent.
  */
 export const UNPAID_EXPIRY_AGE_MS = 30 * 60_000;
@@ -122,6 +128,8 @@ export interface UnpaidExpiryStats {
   cancelled: number;
   skippedAuthorized: number;
   skippedUnknown: number;
+  /** Refused because a rider or kitchen ticket already owns the order. */
+  skippedAccepted: number;
   failed: number;
   /** True when the scan stopped at the per-tick page bound with more to read. */
   pageCapped?: boolean;
@@ -147,6 +155,155 @@ function createdAtMs(value: any): number | null {
     return value._seconds * 1000;
   }
   return null;
+}
+
+const RIDER_ASSIGNED_DELIVERY_STATUSES = new Set([
+  "driver_allocated",
+  "rider_assigned",
+  "in_transit",
+]);
+/** Mirrors customerCancel's booking-claim lease (A8-1 fence). */
+const DISPATCH_BOOKING_CLAIM_TTL_MS = 10 * 60_000;
+const POS_ACCEPTED_STATUSES = new Set([
+  "synced",
+  "reconciliation_required",
+  "processing",
+  "pending_retry",
+  "sent",
+]);
+
+function claimMs(value: any): number {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  return createdAtMs(value) ?? 0;
+}
+
+function nonEmptyString(value: any): boolean {
+  return typeof value === "string" && value.trim() !== "";
+}
+
+/**
+ * Why fulfilment already owns this order, or null when nobody does.
+ *
+ * `isAbandonedUnpaidOnlineOrder` only proves status PLACED/PENDING + unpaid.
+ * A doc can still be PLACED while its KOT was pushed/accepted by the POS or a
+ * rider was assigned (identity / allocated leg / in-house rider) — cancelling
+ * it would strand food and a rider. Mirrors the signals the late-capture lane
+ * (`kitchenTicketAccepted`), customer cancel (`hasAssignedRider` +
+ * booking-in-progress fence) and dispatch accept-timeout already treat as
+ * proof. A bare provider BOOKING (`dispatched` + bound id, no rider identity)
+ * is deliberately NOT here: it stays cancellable and gets the durable
+ * provider-cancel intent post-commit.
+ */
+export function liveRiderOrKitchenAcceptanceReason(
+  order: any,
+  nowMs: number = Date.now()
+): string | null {
+  if (!order || typeof order !== "object") return "order_unreadable";
+  const rawStatus =
+    typeof order.status === "object" && order.status !== null
+      ? order.status.code
+      : order.status;
+  const statusCode = String(rawStatus ?? "").trim().toUpperCase();
+  if (statusCode && statusCode !== "PLACED" && statusCode !== "PENDING") {
+    return `kitchen_status:${statusCode.toLowerCase()}`;
+  }
+  if (order.kotPushedAt) return "kitchen_kot_pushed";
+  if (order.petpoojaOrderId || order.petpoojaAcceptedNoId) {
+    return "kitchen_pos_accepted";
+  }
+  if (order.petpoojaAmbiguousProcessing === true) return "kitchen_pos_ambiguous";
+  const posStatus = String(order.petpoojaStatus ?? order.petpoojaSyncStatus ?? "")
+    .trim()
+    .toLowerCase();
+  if (POS_ACCEPTED_STATUSES.has(posStatus)) return `kitchen_pos_status:${posStatus}`;
+  if (order.petpoojaPushClaimedAt !== null && order.petpoojaPushClaimedAt !== undefined) {
+    return "kitchen_pos_send_claimed";
+  }
+  const deliveryStatus = String(order.deliveryStatus ?? "").trim().toLowerCase();
+  const hasRiderIdentity =
+    nonEmptyString(order.riderName) ||
+    nonEmptyString(order.riderPhone) ||
+    order.driverAllocatedAt != null ||
+    order.riderAcceptedAt != null;
+  if (hasRiderIdentity) return "rider_assigned";
+  if (RIDER_ASSIGNED_DELIVERY_STATUSES.has(deliveryStatus)) {
+    return `rider_delivery_status:${deliveryStatus}`;
+  }
+  if (
+    order.dispatchType === "manual_branch_terminal" &&
+    ["dispatched", "in_transit", "driver_allocated"].includes(deliveryStatus)
+  ) {
+    return "rider_in_house_assigned";
+  }
+  const genericClaim =
+    order.dispatchStatus === "dispatch_pending" &&
+    claimMs(order.dispatchClaimedAt) > 0 &&
+    nowMs - claimMs(order.dispatchClaimedAt) < DISPATCH_BOOKING_CLAIM_TTL_MS;
+  const porterClaim =
+    order.porterDispatchStatus === "dispatch_pending" &&
+    claimMs(order.porterDispatchClaimedAt) > 0 &&
+    nowMs - claimMs(order.porterDispatchClaimedAt) < DISPATCH_BOOKING_CLAIM_TTL_MS;
+  if (genericClaim || porterClaim) return "dispatch_booking_in_progress";
+  return null;
+}
+
+/**
+ * Stable snapshot ids: a persistent fault (same blocked order every tick, or a
+ * scan that keeps failing) must overwrite ONE snapshot row — and let
+ * `captureErrorSnapshot`'s persisted dedupe marker suppress re-paging —
+ * instead of minting a fresh random-id alert every 10-minute sweep.
+ */
+export const blockedCaptureSnapshotId = (orderId: string): string =>
+  `err_unpaid_blocked_capture_${orderId}`;
+export const UNPAID_EXPIRY_SCAN_FAILED_SNAPSHOT_ID = "err_unpaid_expiry_scan_failed";
+
+/** True when a prior sweep already stamped (and alerted on) this order's blocked capture. */
+export function hasUnpaidExpiryBlockedCaptureMarker(order: any): boolean {
+  const marker = order?.unpaidExpiryBlockedCapture;
+  if (!marker) return false;
+  return typeof marker !== "object" || Object.keys(marker).length > 0;
+}
+
+/**
+ * Durable blocked-capture marker for a live order the sweep refused to cancel.
+ * The snapshot alone is an alert; this stamp on the order is what a later
+ * capture-confirm / reconciliation pass (and ops) can find the blocked money
+ * by. Returns false (logged by caller) when the stamp could not be written —
+ * the order is still never cancelled on that account.
+ */
+async function persistBlockedCaptureMarker(
+  orderId: string,
+  details: {
+    razorpayOrderId?: string | null;
+    razorpayPaymentId?: string | null;
+    gatewayStatus?: string | null;
+    source: string;
+  },
+  nowMs: number
+): Promise<boolean> {
+  try {
+    const ref = db.collection("orders").doc(orderId);
+    if (typeof ref?.set !== "function") return false;
+    await ref.set(
+      {
+        unpaidExpiryBlockedCapture: {
+          razorpayOrderId: details.razorpayOrderId ?? null,
+          razorpayPaymentId: details.razorpayPaymentId ?? null,
+          gatewayStatus: details.gatewayStatus ?? null,
+          source: details.source,
+          detectedAtMs: nowMs,
+        },
+      },
+      { merge: true }
+    );
+    return true;
+  } catch (err: any) {
+    console.warn(
+      `[Unpaid Expiry] blocked-capture marker write failed for order ${orderId}:`,
+      err?.message || err
+    );
+    return false;
+  }
 }
 
 /** Gateway payment list for one Razorpay order (order-scoped). */
@@ -272,6 +429,7 @@ export async function expireAbandonedUnpaidOrders(
     cancelled: 0,
     skippedAuthorized: 0,
     skippedUnknown: 0,
+    skippedAccepted: 0,
     failed: 0,
   };
 
@@ -298,12 +456,15 @@ export async function expireAbandonedUnpaidOrders(
     try {
       docs = await readPlacedPage(cursorId);
     } catch (err: any) {
-      await captureErrorSnapshot({
-        source: "system",
-        severity: "high",
-        message: "Unpaid-order expiry scan failed — no orders were cancelled this tick",
-        errorStack: err?.stack,
-      }).catch(() => undefined);
+      await captureErrorSnapshot(
+        {
+          source: "system",
+          severity: "high",
+          message: "Unpaid-order expiry scan failed — no orders were cancelled this tick",
+          errorStack: err?.stack,
+        },
+        { snapshotId: UNPAID_EXPIRY_SCAN_FAILED_SNAPSHOT_ID }
+      ).catch(() => undefined);
       break;
     }
 
@@ -327,6 +488,37 @@ export async function expireAbandonedUnpaidOrders(
         const created = createdAtMs(order.createdAt ?? order.placedAt);
         if (created === null || nowMs - created < UNPAID_EXPIRY_AGE_MS) continue;
         stats.candidates += 1;
+
+        // Already flagged by a prior sweep: the blocked capture was stamped
+        // and alerted on then. Skip BEFORE the gateway check, marker write
+        // and alert so every later tick stays quiet instead of re-paging
+        // ops every 10 minutes for the same order.
+        if (hasUnpaidExpiryBlockedCaptureMarker(order)) {
+          stats.skippedAuthorized += 1;
+          console.warn(
+            `[Unpaid Expiry] order ${orderId} already carries unpaidExpiryBlockedCapture — skipped without re-alerting`
+          );
+          continue;
+        }
+
+        // A PLACED doc can already be owned by the kitchen (POS/KOT) or a
+        // rider. Cancelling it would strand cooking food / an assigned rider,
+        // so refuse here — and again on a fresh re-read below, immediately
+        // before the cancel — rather than relying on status alone.
+        const acceptanceReason = liveRiderOrKitchenAcceptanceReason(order, nowMs);
+        if (acceptanceReason) {
+          stats.skippedAccepted += 1;
+          console.warn(
+            `[Unpaid Expiry] order ${orderId} not cancelled — live fulfilment acceptance (${acceptanceReason})`
+          );
+          await captureErrorSnapshot({
+            source: "system",
+            severity: "medium",
+            message: `Abandoned unpaid order ${orderId} not cancelled: live rider/kitchen acceptance (${acceptanceReason}) already owns it — staff must reconcile the unpaid-but-accepted order`,
+            orderId,
+          }).catch(() => undefined);
+          continue;
+        }
 
         let gatewayOrderIds: string[];
         try {
@@ -357,6 +549,11 @@ export async function expireAbandonedUnpaidOrders(
 
         const razorpay = getRazorpayClient();
         let authorizedOrCaptured = false;
+        let blockedCapture: {
+          razorpayOrderId: string;
+          razorpayPaymentId: string | null;
+          gatewayStatus: string | null;
+        } | null = null;
         // P1-B: EVERY gateway order bound to this internal order must be CHECKED
         // before a cancel is allowed. The old loop set `gatewayAnswered` after
         // the first successful lookup and merely `break`-ed on a failure, so a
@@ -376,12 +573,18 @@ export async function expireAbandonedUnpaidOrders(
             );
             break;
           }
-          if (
-            payments.some(
-              (payment) => payment?.status === "authorized" || payment?.status === "captured"
-            )
-          ) {
+          const blockingPayment = payments.find(
+            (payment) => payment?.status === "authorized" || payment?.status === "captured"
+          );
+          if (blockingPayment) {
             authorizedOrCaptured = true;
+            blockedCapture = {
+              razorpayOrderId,
+              razorpayPaymentId:
+                typeof blockingPayment?.id === "string" ? blockingPayment.id : null,
+              gatewayStatus:
+                typeof blockingPayment?.status === "string" ? blockingPayment.status : null,
+            };
             break;
           }
         }
@@ -401,17 +604,72 @@ export async function expireAbandonedUnpaidOrders(
         }
         if (authorizedOrCaptured) {
           stats.skippedAuthorized += 1;
-          await captureErrorSnapshot({
-            source: "system",
-            severity: "high",
-            message: `Abandoned unpaid order ${orderId} has an authorized/captured gateway payment — not cancelled; reconcile the capture`,
+          // Durable, on the order itself — not only in the snapshot stream —
+          // so the blocked money stays findable by reconciliation even if
+          // the alert is missed. A failed stamp never turns into a cancel.
+          const stamped = await persistBlockedCaptureMarker(
             orderId,
-          }).catch(() => undefined);
+            { ...blockedCapture, source: "gateway_check" },
+            nowMs
+          );
+          await captureErrorSnapshot(
+            {
+              source: "system",
+              severity: "high",
+              message: `Abandoned unpaid order ${orderId} has an authorized/captured gateway payment — not cancelled; reconcile the capture (${blockedCapture?.gatewayStatus || "unknown"}${blockedCapture?.razorpayPaymentId ? ` ${blockedCapture.razorpayPaymentId}` : ""}; blocked-capture marker ${stamped ? "stamped on the order" : "FAILED to stamp — see order/log"})`,
+              orderId,
+            },
+            { snapshotId: blockedCaptureSnapshotId(orderId) }
+          ).catch(() => undefined);
           continue;
         }
         if (stats.cancelled >= UNPAID_EXPIRY_MAX_CANCELS) continue;
 
         if (afterGatewayLookupForTests) await afterGatewayLookupForTests(orderId);
+
+        // Fresh re-read immediately before the cancel: a POS acceptance or
+        // rider assignment landing after the gateway check (the test hook
+        // above simulates exactly that moment) must still lose the cancel.
+        // This read covers the auxiliary acceptance fields
+        // `isAbandonedUnpaidOnlineOrder` cannot see — but it cannot close the
+        // window between itself and the commit, so the same predicate is ALSO
+        // passed into the cancel transaction as `acceptanceGuard` below and
+        // re-evaluated there on the transactional snapshot. An unreadable
+        // fresh doc is an unknown — never cancel blind.
+        let freshOrder: any = null;
+        try {
+          const freshSnap = await db.collection("orders").doc(orderId).get();
+          freshOrder = freshSnap?.exists ? freshSnap.data() : null;
+        } catch (err: any) {
+          console.warn(
+            `[Unpaid Expiry] fresh re-read failed for order ${orderId} — skipped this tick:`,
+            err?.message || err
+          );
+        }
+        if (!freshOrder) {
+          stats.skippedUnknown += 1;
+          await captureErrorSnapshot({
+            source: "system",
+            severity: "medium",
+            message: `Abandoned unpaid order ${orderId} not cancelled: fresh order re-read before cancel failed — retried next tick`,
+            orderId,
+          }).catch(() => undefined);
+          continue;
+        }
+        const freshAcceptanceReason = liveRiderOrKitchenAcceptanceReason(freshOrder, nowMs);
+        if (freshAcceptanceReason) {
+          stats.skippedAccepted += 1;
+          console.warn(
+            `[Unpaid Expiry] order ${orderId} not cancelled — live fulfilment acceptance appeared before cancel (${freshAcceptanceReason})`
+          );
+          await captureErrorSnapshot({
+            source: "system",
+            severity: "medium",
+            message: `Abandoned unpaid order ${orderId} not cancelled: live rider/kitchen acceptance (${freshAcceptanceReason}) appeared before the cancel — staff must reconcile the unpaid-but-accepted order`,
+            orderId,
+          }).catch(() => undefined);
+          continue;
+        }
 
         await bumpOrderStatus({
           orderId,
@@ -419,13 +677,38 @@ export async function expireAbandonedUnpaidOrders(
           cancellationReason: "payment_not_completed",
           timelineEvent: { title: "Cancelled — payment not completed", actor: "system" },
           // Re-reads inside the cancel transaction: a capture that lands after
-          // the gateway check flips the guard and the cancel is refused.
+          // the gateway check flips the guard and the cancel is refused, and
+          // the acceptance predicate is re-evaluated on the fresh snapshot so
+          // a rider/KOT acceptance landing after the re-read above also
+          // refuses it (ORDER_ALREADY_ACCEPTED). The predicate's manual/
+          // provider distinctions are unchanged: a bare provider booking is
+          // still cancellable (provider-cancel intent post-commit), an
+          // in-house manual-branch rider is not.
           onlyIfUnpaid: true,
+          acceptanceGuard: (freshOrder) => liveRiderOrKitchenAcceptanceReason(freshOrder, nowMs),
         });
         stats.cancelled += 1;
       } catch (err: any) {
         // A capture landing in the same moment (or any other refusal) must not
         // poison the rest of the batch.
+        if (err?.code === "ORDER_ALREADY_ACCEPTED") {
+          // P2: acceptance landed after the fresh re-read and the cancel
+          // transaction's guard refused the cancel on its fresh snapshot.
+          // No blocked-capture marker here — no money is involved; the order
+          // is simply owned by fulfilment and needs staff reconciliation.
+          stats.skippedAccepted += 1;
+          console.warn(
+            `[Unpaid Expiry] order ${orderId} was NOT cancelled — live fulfilment acceptance appeared inside the cancel transaction:`,
+            err?.message || err
+          );
+          await captureErrorSnapshot({
+            source: "system",
+            severity: "medium",
+            message: `Abandoned unpaid order ${orderId} was not cancelled: live rider/kitchen acceptance (${err?.message || "no reason given"}) appeared before the cancel committed — staff must reconcile the unpaid-but-accepted order`,
+            orderId,
+          }).catch(() => undefined);
+          continue;
+        }
         if (err?.code === "ORDER_NOT_PAID") {
           stats.skippedUnknown += 1;
           // P1-C layer 1 refusal: the fresh doc showed money moving. Say why, so
@@ -435,12 +718,23 @@ export async function expireAbandonedUnpaidOrders(
             `[Unpaid Expiry] order ${orderId} was NOT cancelled — payment activity appeared inside the cancel transaction:`,
             err?.message || err
           );
-          await captureErrorSnapshot({
-            source: "system",
-            severity: "medium",
-            message: `Abandoned unpaid order ${orderId} was not cancelled: payment activity appeared before the cancel committed (${err?.message || "no reason given"})`,
+          // Same durable marker as the gateway branch: the refusal happened
+          // inside the transaction, and the blocked money must remain
+          // findable on the order, not only in the snapshot stream.
+          const stamped = await persistBlockedCaptureMarker(
             orderId,
-          }).catch(() => undefined);
+            { source: "cancel_tx_refusal" },
+            nowMs
+          );
+          await captureErrorSnapshot(
+            {
+              source: "system",
+              severity: "medium",
+              message: `Abandoned unpaid order ${orderId} was not cancelled: payment activity appeared before the cancel committed (${err?.message || "no reason given"}; blocked-capture marker ${stamped ? "stamped on the order" : "FAILED to stamp — see order/log"})`,
+              orderId,
+            },
+            { snapshotId: blockedCaptureSnapshotId(orderId) }
+          ).catch(() => undefined);
           continue;
         }
         stats.failed += 1;
@@ -457,6 +751,13 @@ export async function expireAbandonedUnpaidOrders(
         }).catch(() => undefined);
       }
     }
+
+    // P2: persist the cursor after each successfully processed page (best-effort,
+    // like captureRecovery's writeScanCursor — writeExpiryCursor never throws).
+    // Persisting only at the end meant a timeout/kill mid-run repeated the same
+    // head page forever and starved the tail; now a mid-run abort resumes after
+    // this page. The final write below stays as the idempotent backstop.
+    await writeExpiryCursor(cursorId);
 
     if (isLastPage) break;
   }

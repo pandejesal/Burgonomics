@@ -189,12 +189,19 @@ export async function markCounterUpiReturn(
         ? (aliasState as number)
         : undefined;
     const hasExpectedState = expectedState !== undefined;
-    // The explicit state (client key) identifies an OLD request even after the
-    // order has moved on; without one, the current state is the only truth.
-    const replayState = hasExpectedState ? (expectedState as number) : outstandingBefore;
+    const hasPriorReturn = Object.keys(history).length > 0 || !!recorded;
+    // Without an explicit state, derive the ONLY plausible pre-return state
+    // for an immediate retry: current outstanding + this amount (the money
+    // this very request would have removed). That derived state is used for
+    // replay LOOKUP only, and only an exact history/marker match at it may
+    // replay — see the stateless guard below. It is never recorded as fact
+    // for a new return, whose state is the current outstanding.
+    const candidateState = outstandingBefore + params.returnedPaise;
+    const replayState = hasExpectedState ? (expectedState as number) : candidateState;
     // Method is part of the replay identity: the same state+amount returned
     // "upi" and replayed as "cash" is a DIFFERENT claim about the same money.
     const replayKey = `${replayState}:${params.returnedPaise}:${params.method}`;
+    const writeKey = `${outstandingBefore}:${params.returnedPaise}:${params.method}`;
 
     // A state+amount+method repeat is a replay regardless of the row's current
     // status: it writes nothing and pages nobody. A DIFFERENT state with the
@@ -222,8 +229,11 @@ export async function markCounterUpiReturn(
     // Same state+amount already recorded under a DIFFERENT method: conflict,
     // not a silent overwrite — staff must look, not re-submit. Entries written
     // before the method existed carry no recorded method and cannot prove a
-    // mismatch, so they fall through to the legacy replay below.
-    for (const [key, entry] of Object.entries(history)) {
+    // mismatch, so they fall through to the legacy replay below. This only
+    // applies to a CLIENT-ASSERTED state: a derived candidate that merely
+    // coincides with a prior different-method entry is not an assertion, so
+    // a stateless caller falls through to the explicit-state guard instead.
+    for (const [key, entry] of hasExpectedState ? Object.entries(history) : []) {
       const parts = key.split(":");
       if (parts.length < 2 || Number(parts[0]) !== replayState || Number(parts[1]) !== params.returnedPaise) {
         continue;
@@ -238,8 +248,16 @@ export async function markCounterUpiReturn(
       }
     }
     // Legacy history entries were keyed without the method (`state:amount`).
+    // A recorded different method means this is not an exact match (for a
+    // stateless caller the explicit-state guard below then refuses).
     const legacyReplayed = history[`${replayState}:${params.returnedPaise}`];
-    if (legacyReplayed) {
+    if (
+      legacyReplayed &&
+      !(
+        isCounterReturnMethod(legacyReplayed.returnMethod) &&
+        legacyReplayed.returnMethod !== params.method
+      )
+    ) {
       return {
         result: {
           success: true as const,
@@ -259,40 +277,77 @@ export async function markCounterUpiReturn(
       };
     }
     // Legacy marker fallback for rows written before the per-state history.
+    // The recorded marker is the only truth here: a replay is recognised
+    // ONLY when the marker's own recorded outstanding-before equals the
+    // lookup state, and the result reports that recorded value. A marker
+    // with no usable recorded state can never verify a replay — refuse
+    // rather than echo a client-supplied (or derived) state as fact. A
+    // recorded-state mismatch falls through: an explicit caller gets the
+    // state-mismatch refusal below, a stateless caller the guard below.
     if (
       !replayed &&
       status === "COMPLETED" &&
       Object.keys(history).length === 0 &&
       recorded &&
-      (Number.isFinite(Number(recorded.outstandingBeforePaise))
-        ? Number(recorded.outstandingBeforePaise) === replayState
-        : true) &&
+      typeof recorded === "object" &&
       Number(recorded.returnedPaise) === params.returnedPaise
     ) {
-      if (isCounterReturnMethod(recorded.returnMethod) && recorded.returnMethod !== params.method) {
+      const methodConflict =
+        isCounterReturnMethod(recorded.returnMethod) && recorded.returnMethod !== params.method;
+      if (methodConflict && hasExpectedState) {
         fail(
           "COUNTER_RETURN_METHOD_CONFLICT",
           `This counter return was already recorded as "${recorded.returnMethod}"; refusing to overwrite it with "${params.method}".`,
           409
         );
       }
-      return {
-        result: {
-          success: true as const,
-          refundId: params.refundId,
-          orderId,
-          returnedPaise: params.returnedPaise,
-          returnMethod: isCounterReturnMethod(recorded.returnMethod)
-            ? recorded.returnMethod
-            : params.method,
-          outstandingBeforePaise: replayState,
-          outstandingPaise: Number(recorded.outstandingPaise),
-          fullyReturned: recorded.fullyReturned === true,
-        },
-        audit: false,
-        orderId,
-        branchId,
-      };
+      if (!methodConflict) {
+        const recordedStateRaw = recorded.outstandingBeforePaise;
+        const recordedState =
+          typeof recordedStateRaw === "number" ||
+          (typeof recordedStateRaw === "string" && recordedStateRaw.trim() !== "")
+            ? Number(recordedStateRaw)
+            : NaN;
+        if (!Number.isSafeInteger(recordedState) || recordedState < 0) {
+          fail(
+            "COUNTER_RETURN_STATE_MISMATCH",
+            "This legacy counter return has no recorded outstanding-before state, so this request cannot be verified as its replay; refusing to guess the state.",
+            409
+          );
+        }
+        if (recordedState === replayState) {
+          return {
+            result: {
+              success: true as const,
+              refundId: params.refundId,
+              orderId,
+              returnedPaise: params.returnedPaise,
+              returnMethod: isCounterReturnMethod(recorded.returnMethod)
+                ? recorded.returnMethod
+                : params.method,
+              outstandingBeforePaise: recordedState,
+              outstandingPaise: Number(recorded.outstandingPaise),
+              fullyReturned: recorded.fullyReturned === true,
+            },
+            audit: false,
+            orderId,
+            branchId,
+          };
+        }
+      }
+    }
+    // Stateless caller, a return already recorded, and no exact replay
+    // above: this could be a delayed retry of an older request OR a new
+    // return — indistinguishable without the state the client acted on.
+    // Require it (400) instead of risking a second application of the same
+    // money. A first-ever stateless return (no history, no marker) is
+    // provably not a retry and proceeds at the current outstanding.
+    if (!hasExpectedState && hasPriorReturn) {
+      fail(
+        "COUNTER_RETURN_EXPECTED_STATE_REQUIRED",
+        "Counter return requires expectedOutstandingPaise (or outstandingBeforePaise) equal to the outstanding before this return; without it a retry cannot be distinguished from a new return.",
+        400
+      );
     }
     // An explicit stale state with no recorded return at that state is NOT a
     // new return: refusing here stops an old retry from being re-applied.
@@ -363,7 +418,7 @@ export async function markCounterUpiReturn(
         // is a no-op. Each entry keeps ITS segment's method across reopens.
         counterReturns: {
           ...history,
-          [replayKey]: {
+          [writeKey]: {
             returnedPaise: params.returnedPaise,
             returnMethod: params.method,
             outstandingPaise,

@@ -261,6 +261,64 @@ describe("rule C — a staff close is the authority until staff reopen", () => {
     expect(savedDocs[`stores/${STORE}`].isOpen).toBe(true);
     expect(savedDocs[`stores/store_rule_c_second`].isOpen).toBe(true);
   });
+
+  it("a close never writes active:true when branches.active was absent", async () => {
+    delete savedDocs[`branches/${BRANCH}`].active;
+    await setStaffStoreStatus({ branchId: BRANCH, status: "closed", caller: brandCaller() });
+    expect(savedDocs[`branches/${BRANCH}`]).not.toHaveProperty("active");
+    expect(savedDocs[`branches/${BRANCH}`].acceptingOrdersStatus).toBe("closed");
+    expect(savedDocs[`stores/${STORE}`].isOpen).toBe(false);
+  });
+
+  it("a close preserves branches.active:false; only a reopen may set active:true", async () => {
+    savedDocs[`branches/${BRANCH}`].active = false;
+    await setStaffStoreStatus({ branchId: BRANCH, status: "closed", caller: brandCaller() });
+    expect(savedDocs[`branches/${BRANCH}`].active).toBe(false);
+
+    await setStaffStoreStatus({ branchId: BRANCH, status: "open", caller: brandCaller() });
+    expect(savedDocs[`branches/${BRANCH}`].active).toBe(true);
+  });
+
+  it("fails closed if the storefront was deleted after resolution — nothing written, no resurrection", async () => {
+    const original = mockDb.runTransaction;
+    mockDb.runTransaction = vi.fn(async (fn: any) => {
+      delete savedDocs[`stores/${STORE}`];
+      return original(fn);
+    });
+    writeLog.length = 0;
+    try {
+      await expect(
+        setStaffStoreStatus({ branchId: BRANCH, status: "closed", caller: brandCaller() })
+      ).rejects.toThrow(/not linked to a storefront/);
+    } finally {
+      mockDb.runTransaction = original;
+    }
+    expect(savedDocs[`stores/${STORE}`]).toBeUndefined();
+    expect(savedDocs[`branches/${BRANCH}`].acceptingOrdersStatus).toBe("open");
+    expect(writeLog).toEqual([]);
+  });
+
+  it("mirrors outlet ids from the fresh in-transaction storefront, not the stale pre-transaction snapshot", async () => {
+    const original = mockDb.runTransaction;
+    mockDb.runTransaction = vi.fn(async (fn: any) => {
+      savedDocs[`stores/${STORE}`].partnerBranchId = "branch_fresh";
+      savedDocs[`stores/${STORE}`].petpoojaRestId = "res_fresh";
+      return original(fn);
+    });
+    try {
+      await setStaffStoreStatus({ branchId: BRANCH, status: "closed", caller: brandCaller() });
+    } finally {
+      mockDb.runTransaction = original;
+    }
+    expect(savedDocs[`admin_stores_private/${STORE}`]).toMatchObject({
+      partnerBranchId: "branch_fresh",
+      petpoojaRestId: "res_fresh",
+    });
+    expect(savedDocs[`branch_secrets/branch_fresh`]).toMatchObject({
+      petpoojaRestId: "res_fresh",
+    });
+    expect(savedDocs[`stores/${STORE}`].isOpen).toBe(false);
+  });
 });
 
 describe("rule C — a POS open cannot undo a staff close", () => {

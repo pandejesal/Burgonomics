@@ -85,12 +85,58 @@ export interface CustomerOrderPayload {
   allVeg?: boolean;
   refundInitiated?: boolean;
   paymentMethod?: string;
-  /** Server-confirmed capture exists (paymentChannel=razorpay + capturedPaise). */
+  /**
+   * Server-confirmed capture exists (paymentChannel=razorpay + capturedPaise).
+   * `false` must mean the caller positively confirmed no capture; omitted
+   * (undefined) is unknown and must never be read as "no capture".
+   */
   paymentCaptured?: boolean;
+  /** Optional capture markers, when a caller passes them instead of paymentCaptured. */
+  paymentChannel?: string;
+  capturedPaise?: number;
+  capturedAmountPaise?: number;
+  razorpayPaymentId?: string;
+  paymentStatus?: string;
+  payment?: {
+    status?: string;
+    capturedAmountPaise?: number;
+    razorpayPaymentId?: string;
+  };
   /** A cancellation refund row is queued and awaiting staff approval. */
   refundAwaitingReview?: boolean;
   /** Paise already returned on this order (partial refund). */
   partiallyRefundedPaise?: number;
+}
+
+/**
+ * Any server capture evidence on the payload. Conservative by design: a
+ * marker only ever moves copy away from "No money was charged", never
+ * toward a money claim, so over-matching here is safe.
+ */
+const CAPTURED_PAYMENT_STATUSES = new Set([
+  "paid",
+  "completed",
+  "captured",
+  "authorized",
+  "awaiting_capture",
+  "parked",
+]);
+
+function hasCaptureMarker(o: CustomerOrderPayload): boolean {
+  const positivePaise = (v: unknown) => typeof v === "number" && Number.isFinite(v) && v > 0;
+  const nonEmpty = (v: unknown) => typeof v === "string" && v.trim().length > 0;
+  const statusCaptured = (v: unknown) =>
+    typeof v === "string" && CAPTURED_PAYMENT_STATUSES.has(v.trim().toLowerCase());
+  return (
+    String(o.paymentChannel || "").trim().toLowerCase() === "razorpay" ||
+    positivePaise(o.capturedPaise) ||
+    positivePaise(o.capturedAmountPaise) ||
+    nonEmpty(o.razorpayPaymentId) ||
+    statusCaptured(o.paymentStatus) ||
+    statusCaptured(o.payment?.status) ||
+    positivePaise(o.payment?.capturedAmountPaise) ||
+    nonEmpty(o.payment?.razorpayPaymentId)
+  );
 }
 
 /**
@@ -228,6 +274,14 @@ export const STATUS_MESSAGES: Record<
       }
       if (o.paymentCaptured === true) {
         return `Order #${o.orderNumber} was cancelled. Your payment is recorded and a refund review is required — our team will follow up.`;
+      }
+      // Fail safe: only an explicit `paymentCaptured === false` with no
+      // capture marker proves nothing was charged. An omitted flag is
+      // unknown (the caller may simply not have derived it, e.g. for a
+      // parked/captured payment), and any capture marker contradicts a
+      // "no money" claim — both get neutral copy that asserts neither.
+      if (o.paymentCaptured !== false || hasCaptureMarker(o)) {
+        return `Order #${o.orderNumber} was cancelled. Open the app to check your payment status.`;
       }
       return `Order #${o.orderNumber} was cancelled. No money was charged for this order.`;
     },

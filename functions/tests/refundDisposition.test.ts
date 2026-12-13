@@ -302,6 +302,84 @@ describe("disposeRefundRequest", () => {
     expect(savedDocs["refunds/rf_machine_global"].status).toBe("REJECTED");
   });
 
+  it.each([
+    ["brand_owner", { uid: "brand_1", role: "brand_owner", branchIds: [] }],
+    ["support", { uid: "support_1", role: "support", branchIds: [] }],
+  ])("lets %s dispose an orphan row whose order doc is missing", async (_label, caller) => {
+    savedDocs["refunds/rf_orphan"] = { orderId: "ord_missing", status: "PENDING" };
+
+    const res = await disposeRefundRequest({
+      refundId: "rf_orphan",
+      reason: "orphan cleanup",
+      caller: caller as any,
+    });
+
+    expect(res).toMatchObject({ id: "rf_orphan", status: "REJECTED" });
+    expect(savedDocs["refunds/rf_orphan"].status).toBe("REJECTED");
+  });
+
+  it("lets brand dispose an orphan row with no order link at all", async () => {
+    savedDocs["refunds/rf_orphan_nolink"] = { status: "PENDING" };
+
+    const res = await disposeRefundRequest({
+      refundId: "rf_orphan_nolink",
+      reason: "orphan cleanup",
+      caller: { uid: "brand_1", role: "brand_owner", branchIds: [] },
+    });
+
+    expect(res).toMatchObject({ id: "rf_orphan_nolink", status: "REJECTED" });
+  });
+
+  it.each([
+    ["brand_owner", { uid: "brand_1", role: "brand_owner", branchIds: [] }],
+    ["support", { uid: "support_1", role: "support", branchIds: [] }],
+  ])("lets %s dispose a row whose order has no resolvable branch", async (_label, caller) => {
+    savedDocs["refunds/rf_unresolvable"] = { orderId: "ord_unresolvable", status: "PENDING" };
+    savedDocs["orders/ord_unresolvable"] = { id: "ord_unresolvable" };
+
+    const res = await disposeRefundRequest({
+      refundId: "rf_unresolvable",
+      reason: "orphan cleanup",
+      caller: caller as any,
+    });
+
+    expect(res).toMatchObject({ id: "rf_unresolvable", status: "REJECTED" });
+  });
+
+  it("403s branch-scoped staff disposing an orphan row (missing order)", async () => {
+    savedDocs["refunds/rf_orphan_scoped"] = { orderId: "ord_missing", status: "PENDING" };
+
+    await expect(
+      disposeRefundRequest({
+        refundId: "rf_orphan_scoped",
+        reason: "x",
+        caller: { uid: "till_1", role: "branch_staff", branchIds: ["br_1"] },
+      })
+    ).rejects.toMatchObject({ statusCode: 403 });
+
+    expect(savedDocs["refunds/rf_orphan_scoped"].status).toBe("PENDING");
+    expect(savedDocs["refunds/rf_orphan_scoped"].disposition).toBeUndefined();
+  });
+
+  it("403s branch-scoped staff disposing a row whose order has no resolvable branch", async () => {
+    savedDocs["refunds/rf_unresolvable_scoped"] = {
+      orderId: "ord_unresolvable_scoped",
+      status: "PENDING",
+    };
+    savedDocs["orders/ord_unresolvable_scoped"] = { id: "ord_unresolvable_scoped" };
+
+    await expect(
+      disposeRefundRequest({
+        refundId: "rf_unresolvable_scoped",
+        reason: "x",
+        caller: { uid: "mgr_1", role: "regional_manager", branchIds: ["br_1"] },
+      })
+    ).rejects.toMatchObject({ statusCode: 403 });
+
+    expect(savedDocs["refunds/rf_unresolvable_scoped"].status).toBe("PENDING");
+    expect(savedDocs["refunds/rf_unresolvable_scoped"].disposition).toBeUndefined();
+  });
+
   it("keeps human-created rows disposable by branch staff on their own branch", async () => {
     savedDocs["refunds/rf_human"] = {
       orderId: "ord_human",
@@ -317,5 +395,55 @@ describe("disposeRefundRequest", () => {
     });
 
     expect(res).toMatchObject({ id: "rf_human", status: "REJECTED" });
+  });
+
+  // P1: rejection is terminal — the order markers the queue stamped
+  // (PENDING_APPROVAL / QUEUED) must be retired in the same transaction or
+  // payoutService blocks the branch forever on a REJECTED row.
+  it("clears the order's live refund markers when rejecting its machine row", async () => {
+    savedDocs["refunds/rf_term"] = {
+      orderId: "ord_term",
+      status: "PENDING",
+      ownership: "machine",
+      source: "order_cancel",
+      amountPaise: 45000,
+    };
+    savedDocs["orders/ord_term"] = {
+      branchId: "br_term",
+      payment: { refundStatus: "PENDING_APPROVAL", razorpayPaymentId: "pay_term", capturedAmountPaise: 45000 },
+      refundObligation: { status: "QUEUED", refundId: "rf_term", amountPaise: 45000 },
+    };
+
+    const res = await disposeRefundRequest({
+      refundId: "rf_term",
+      reason: "already returned as cash",
+      caller: { uid: "brand_1", role: "brand_owner", branchIds: [] },
+    });
+
+    expect(res).toMatchObject({ id: "rf_term", status: "REJECTED" });
+    expect(savedDocs["orders/ord_term"].payment.refundStatus).toBe("REJECTED");
+    expect(savedDocs["orders/ord_term"].refundObligation).toMatchObject({
+      status: "REJECTED",
+      refundId: "rf_term",
+    });
+  });
+
+  it("leaves order markers that belong to another refund request untouched", async () => {
+    savedDocs["refunds/rf_term2"] = {
+      orderId: "ord_term2",
+      status: "PENDING",
+      amountPaise: 12000,
+    };
+    const order = {
+      branchId: "br_term2",
+      payment: { refundStatus: "PENDING_APPROVAL", razorpayPaymentId: "pay_other" },
+      refundObligation: { status: "QUEUED", refundId: "rf_other", amountPaise: 45000 },
+    };
+    savedDocs["orders/ord_term2"] = order;
+
+    await disposeRefundRequest({ refundId: "rf_term2", reason: "duplicate" });
+
+    expect(savedDocs["refunds/rf_term2"].status).toBe("REJECTED");
+    expect(savedDocs["orders/ord_term2"]).toEqual(order);
   });
 });

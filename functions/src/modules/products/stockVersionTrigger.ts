@@ -11,6 +11,43 @@ const REGION = "asia-south1";
  */
 export const PRODUCT_STOCK_FIELDS = ["inStock", "isAvailable", "available"] as const;
 
+/**
+ * The triplet patch every stock writer must merge together. The Partner app
+ * ANDs the three flags (`inStock === true && isAvailable !== false &&
+ * available !== false`), so a writer that flips only `inStock` can never undo
+ * a staff 86 recorded as `isAvailable:false`/`available:false` — and vice versa.
+ */
+export function stockTripletPatch(inStock: boolean): {
+  inStock: boolean;
+  isAvailable: boolean;
+  available: boolean;
+} {
+  return { inStock, isAvailable: inStock, available: inStock };
+}
+
+/** True only when ALL THREE flags already hold the requested value. */
+export function stockTripletMatches(
+  doc: Record<string, any> | null | undefined,
+  inStock: boolean,
+): boolean {
+  if (!doc || typeof doc !== "object") return false;
+  return PRODUCT_STOCK_FIELDS.every((field) => doc[field] === inStock);
+}
+
+/**
+ * Effective availability of a product doc under the AND rule, tolerating
+ * legacy docs that carry only some of the triplet. `undefined` when no flag
+ * is a boolean (nothing asserted — callers keep their fresh-doc default).
+ */
+export function effectiveStockValue(
+  doc: Record<string, any> | null | undefined,
+): boolean | undefined {
+  if (!doc || typeof doc !== "object") return undefined;
+  const values = PRODUCT_STOCK_FIELDS.map((field) => doc[field]);
+  if (!values.some((value) => typeof value === "boolean")) return undefined;
+  return values.every((value) => value !== false);
+}
+
 function asObject(value: unknown): Record<string, any> | null {
   return value && typeof value === "object" ? (value as Record<string, any>) : null;
 }

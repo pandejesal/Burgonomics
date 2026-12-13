@@ -5,7 +5,7 @@ import {
   settlementMonthKeyOf,
   settlementStatementId,
 } from "./settlementMath";
-import { SETTLEMENT_STATEMENTS } from "./settlementService";
+import { SETTLEMENT_STATEMENTS, SETTLEMENT_VERSIONS } from "./settlementService";
 
 /** Ops list of late completions; each regeneration produces the next statement version. */
 export const SETTLEMENT_CASH_COMPLETION_AUDIT = "settlement_cash_completion_audit";
@@ -146,6 +146,72 @@ export function cashCompletionAuditRecord(flag: CashCompletionAfterStatement): R
     pendingStatementVersion: true,
     resolvedAtMs: null,
     createdAtMs: flag.completedAtMs,
+  };
+}
+
+/**
+ * Durable pending-correction intent for the mid-flight race. A statement
+ * generation may have scanned this month BEFORE the hand-over (order not yet
+ * countable) yet publish AFTER it, with no statement doc existing at hand-over
+ * time for the flag above to latch onto — the sale would be silently omitted.
+ * The hand-over therefore ALWAYS records its completion stamp in the month's
+ * `settlement_versions` doc (`pendingCorrections[orderId]`). Generation reads
+ * that same doc inside its publish transaction: an entry whose stamp is absent
+ * from the scanned orders aborts publication (`SETTLEMENT_SCAN_CHANGED`) so
+ * the caller rescans and publishes WITH the sale; entries already scanned are
+ * cleared in the same write. Reading the versions doc in this transaction also
+ * makes a hand-over that races the publish commit conflict-and-retry until it
+ * sees the published statement and takes the flag/audit path instead.
+ */
+export interface CashCompletionPendingCorrection {
+  readonly ref: any;
+  readonly data: Record<string, unknown>;
+  readonly orderId: string;
+  readonly monthKey: string;
+  readonly completedAtMs: number;
+}
+
+export async function cashCompletionPendingCorrectionInTx(
+  tx: any,
+  order: any,
+  completedAtMs: number,
+  orderId: string | undefined
+): Promise<CashCompletionPendingCorrection | null> {
+  const branchId = typeof order?.branchId === "string" ? order.branchId.trim() : "";
+  const completionMonthKey = settlementMonthKeyOf(completedAtMs);
+  if (!branchId || !completionMonthKey) return null;
+  if (!Number.isSafeInteger(completedAtMs) || completedAtMs <= 0) return null;
+  if (!isFirstCashCompletion(order)) return null;
+  const resolvedOrderId = String(orderId ?? order?.id ?? order?.orderId ?? "");
+  if (!resolvedOrderId) return null;
+  const ref = db.collection(SETTLEMENT_VERSIONS).doc(`${branchId}_${completionMonthKey}`);
+  const snapshot = await tx.get(ref);
+  const data = snapshot?.exists && typeof snapshot.data === "function" ? snapshot.data() : null;
+  const existing =
+    data?.pendingCorrections && typeof data.pendingCorrections === "object" && !Array.isArray(data.pendingCorrections)
+      ? data.pendingCorrections
+      : {};
+  const previousEffectiveAtMs = settlementEffectiveAtMsOf(order);
+  return {
+    ref,
+    data: {
+      branchId,
+      monthKey: completionMonthKey,
+      pendingCorrections: {
+        ...existing,
+        [resolvedOrderId]: {
+          orderId: resolvedOrderId,
+          tender: "cash",
+          completedAtMs,
+          monthKey: completionMonthKey,
+          previousMonthKey: settlementMonthKeyOf(previousEffectiveAtMs),
+          previousEffectiveAtMs,
+        },
+      },
+    },
+    orderId: resolvedOrderId,
+    monthKey: completionMonthKey,
+    completedAtMs,
   };
 }
 

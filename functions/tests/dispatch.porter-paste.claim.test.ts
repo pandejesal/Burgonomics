@@ -54,6 +54,7 @@ const { mockDb, savedDocs, defaultOrder, race, readCounts } = vi.hoisted(() => {
     },
     customerPhone: "+91 99999 88888",
     customerName: "Aarav Shah",
+    paymentChannel: "razorpay",
     status: "ready",
   });
   const mergeSet = (colName: string, docId: string, data: any) => {

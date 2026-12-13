@@ -146,6 +146,25 @@ describe("Petpooja status webhook — terminal-state guard (finding 5)", () => {
     for (const key of Object.keys(savedDocs)) delete savedDocs[key];
   });
 
+  it("settles a COD cash order on authenticated POS DELIVERED (status 10)", async () => {
+    seedInProgress("ord_cod_pos", {
+      paymentChannel: "cash",
+      paymentMethod: "cod",
+      paymentStatus: "pending",
+      payment: { method: "cod", status: "pending" },
+      cashDuePaise: 10900,
+      settlementEffectiveAtMs: Date.now() - 86_400_000,
+    });
+    await handlePetpoojaWebhook({ order_id: "ord_cod_pos", status: 10 });
+    const doc = savedDocs["orders/ord_cod_pos"];
+    expect(doc.status).toMatchObject({ code: "DELIVERED", terminal: true });
+    expect(doc.cashCollectedPaise).toBe(10900);
+    expect(doc.paymentStatus).toBe("paid");
+    expect(typeof doc.cashCompletedAtMs).toBe("number");
+    expect(doc.settlementEffectiveAtMs).toBe(doc.cashCompletedAtMs);
+    expect(doc.receiptEvidence).toMatchObject({ kind: "cash", paise: 10900, by: "server" });
+  });
+
   it("ignores a late 'accepted' after DELIVERED — no rewind", async () => {
     seedDelivered("ord_1");
     await handlePetpoojaWebhook({ order_id: "ord_1", status: 2 });

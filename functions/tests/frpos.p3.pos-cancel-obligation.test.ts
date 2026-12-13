@@ -11,6 +11,7 @@ const h = vi.hoisted(() => {
     couponRelease: 0,
     courierCleanup: 0,
     coinsRestore: 0,
+    posMode: "cancelled" as "cancelled" | "throw" | "pending_retry",
   };
   const docRef = (col: string, id: string): any => {
     const path = `${col}/${id}`;
@@ -90,6 +91,8 @@ vi.mock("../src/core/errors", async (importOriginal) => {
 vi.mock("../src/modules/petpooja/orderCancel", () => ({
   requestPetpoojaOrderCancel: vi.fn(async () => {
     calls.posCancel++;
+    if (calls.posMode === "throw") throw new Error("pos helper unavailable");
+    if (calls.posMode === "pending_retry") return "pending_retry";
     return "cancelled";
   }),
 }));
@@ -118,6 +121,7 @@ vi.mock("../src/modules/coupons/couponAuthority", async (importOriginal) => {
 import { applyCancelSideEffects } from "../src/modules/orders/cancelSideEffects";
 import {
   enqueuePosCancelSideEffects,
+  posSideEffectFailures,
   processPosCancelSideEffectObligation,
   processPendingPosCancelSideEffects,
   POS_CANCEL_SIDE_EFFECT_COLLECTION,
@@ -129,6 +133,7 @@ beforeEach(() => {
   calls.couponRelease = 0;
   calls.courierCleanup = 0;
   calls.coinsRestore = 0;
+  calls.posMode = "cancelled";
   savedDocs["orders/ord_pos"] = {
     id: "ord_pos",
     status: { code: "CANCELLED", kind: "cancelled" },
@@ -183,5 +188,50 @@ describe("P3 — durable POS cancellation obligation", () => {
     await enqueuePosCancelSideEffects("ord_pos", "b1");
     expect(savedDocs[`${POS_CANCEL_SIDE_EFFECT_COLLECTION}/pcs_ord_pos`].status).toBe("done");
     expect((await processPendingPosCancelSideEffects()).ran).toBe(0);
+  });
+});
+
+describe("failed POS cancel — durable retry marker, never complete", () => {
+  const base = {
+    providerCancelAttempted: false,
+    coinsRestored: "noop" as const,
+    couponReleased: "noop" as const,
+  };
+
+  it("classifies every retryable POS outcome as an obligation failure", () => {
+    for (const posCancel of ["helper_fault", "pending_retry", "busy", "deferred", "unsupported", "failed"]) {
+      expect(posSideEffectFailures({ ...base, posCancel })).toContain("pos_side_effect");
+    }
+    for (const posCancel of ["cancelled", "already_cancelled", "not_pushed", "skipped_pos_originated", "disabled", "manual_required", "blocked_configuration"]) {
+      expect(posSideEffectFailures({ ...base, posCancel })).not.toContain("pos_side_effect");
+    }
+  });
+
+  it("a swallowed POS helper fault writes a durable pending_retry marker on the order and does not throw", async () => {
+    calls.posMode = "throw";
+    const result = await applyCancelSideEffects({
+      orderId: "ord_pos",
+      requestedBy: "customer:c1",
+      reason: "order_cancelled",
+    });
+    expect(result.posCancel).toBe("helper_fault");
+    const order = savedDocs["orders/ord_pos"];
+    expect(order.petpoojaCancelStatus).toBe("pending_retry");
+    expect(order.petpoojaCancelAttemptCount).toBe(1);
+    expect(order.lastPetpoojaCancelError).toContain("pos helper unavailable");
+    expect(order.petpoojaCancelLastAttemptAtMs).toBeGreaterThan(0);
+    expect(order.petpoojaCancelNextRetryAtMs).toBeGreaterThan(0);
+    // The rest of the funnel still ran — the fault must not strand the coupon.
+    expect(calls.couponRelease).toBe(1);
+
+    // A second attempt increments the durable attempt count instead of
+    // silently completing.
+    await applyCancelSideEffects({
+      orderId: "ord_pos",
+      requestedBy: "customer:c1",
+      reason: "order_cancelled",
+    });
+    expect(savedDocs["orders/ord_pos"].petpoojaCancelAttemptCount).toBe(2);
+    expect(posSideEffectFailures(result)).toContain("pos_side_effect");
   });
 });

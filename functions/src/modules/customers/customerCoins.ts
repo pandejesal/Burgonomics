@@ -180,7 +180,10 @@ export async function adjustCustomerCoins(
     }
     const customer = snap.data()!;
 
-    const current = Number(customer.loyaltyPoints || 0);
+    // Clamp the stored balance first: a negative stored value (legacy/corrupt)
+    // plus a negative delta would otherwise make `next - current` a positive
+    // credit, turning a debit into a mint.
+    const current = Math.max(0, Number(customer.loyaltyPoints || 0));
     const next = Math.max(0, current + input.delta);
     const applied = next - current;
 

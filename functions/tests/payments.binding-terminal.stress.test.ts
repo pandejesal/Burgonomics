@@ -546,6 +546,22 @@ describe("Finding 2: TERMINAL / CANCELLED ORDER REFUSAL", () => {
     // A mid-flight cancellation is refused, never reported as a confirmation.
     expect(res?.ok).not.toBe(true);
     expect(res?.success).not.toBe(true);
-    expect(unmatchedParks()).toHaveLength(0);
+    // ...but never SILENTLY: the capture was proven on an order that turned
+    // terminal after the pre-split read, so `finishVerifiedPayment`'s
+    // re-detection must leave the same recovery artifact the pre-split
+    // terminal branch writes (park here — no eligible auto-refund basis on
+    // this fixture), plus the customer-visible reconciliation marker.
+    expect(unmatchedParks()).toHaveLength(1);
+    expect(docs.get(unmatchedParks()[0])!.data).toMatchObject({
+      orderId,
+      razorpayPaymentId: paymentId,
+      status: "needs_review",
+      orderStatus: "CANCELLED",
+    });
+    expect(docs.get(`orders/${orderId}`)!.data.reconciliation).toMatchObject({
+      state: "payment_review",
+      reason: "capture_on_cancelled_order",
+      razorpayPaymentId: paymentId,
+    });
   });
 });

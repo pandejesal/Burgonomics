@@ -130,6 +130,7 @@ const baseOrder = (over: Record<string, any> = {}) => ({
   },
   customerPhone: "+91 99999 88888",
   customerName: "Aarav Shah",
+  paymentChannel: "razorpay",
   status: "ready",
   ...over,
 });

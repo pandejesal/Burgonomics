@@ -62,10 +62,10 @@ import { deleteEvidenceForUser } from "./evidenceStorage";
  * their prices, every totals/pricing map, cash due, payment status, POS state,
  * settlement stamps, and all timestamps.
  *
- * The scrub is IDEMPOTENT (a document that already carries
- * `piiAnonymisedAt` is skipped, and every patch writes the same final values)
- * and AUDITED (one `admin_audit_logs` row plus a per-uid ledger document with
- * the counts that were changed).
+ * The scrub is IDEMPOTENT (every patch writes the same final values, and a
+ * marked order/ticket is only re-patched when a legacy copy of the PII still
+ * needs scrubbing) and AUDITED (one `admin_audit_logs` row plus a per-uid
+ * ledger document with the counts that were changed).
  */
 
 export const ANONYMISATION_LEDGER = "account_pii_anonymisation";
@@ -310,12 +310,14 @@ function customerOrderPatch(order: Record<string, any>, uid: string): Record<str
  *
  * Returns `{}` when there is nothing left to do, so callers can treat an empty
  * patch as "nothing to do" and the whole job is re-runnable. Documents scrubbed
- * by an OLDER version are already marked but can still carry the actor copies
- * this version owns; those are repaired without rewriting the marker.
+ * by an OLDER version are already marked but can still carry the copies this
+ * version owns (address maps, customer snapshot, line notes, receipt PII,
+ * consent); like the marked-ticket repair path, those are still returned by a
+ * re-run — without rewriting the marker — so the job settles once they are gone.
  */
 export function orderAnonymisationPatch(order: any, uid = ""): Record<string, any> {
   if (!isPlainObject(order)) return {};
-  if (order.piiAnonymisedAt != null) return customerOrderPatch(order, uid);
+  const alreadyMarked = order.piiAnonymisedAt != null;
 
   const patch: Record<string, any> = customerOrderPatch(order, uid);
 
@@ -327,12 +329,15 @@ export function orderAnonymisationPatch(order: any, uid = ""): Record<string, an
     // EMPTY map, not `{anonymised:true}`: under `set(..., {merge:true})` the
     // Admin SDK masks LEAF paths, so a non-empty marker only adds that key and
     // leaves line1/phone/lat/lng in place. An empty map masks the parent path
-    // and replaces the whole address map.
-    if (field in order) patch[field] = {};
+    // and replaces the whole address map. An already-empty map needs no write
+    // (keeps a marked, already-repaired order a true no-op).
+    if (field in order && !(isPlainObject(order[field]) && Object.keys(order[field]).length === 0)) {
+      patch[field] = {};
+    }
   }
 
   // A `customer` snapshot map (older paid orders) keeps only nothing personal.
-  if (isPlainObject(order.customer)) {
+  if (isPlainObject(order.customer) && Object.keys(order.customer).length > 0) {
     patch.customer = {};
   }
 
@@ -365,8 +370,10 @@ export function orderAnonymisationPatch(order: any, uid = ""): Record<string, an
     if ("whatsappOptInAt" in order) patch.whatsappOptInAt = DELETED();
   }
 
-  patch.piiAnonymisedAt = FieldValue.serverTimestamp();
-  patch.updatedAt = FieldValue.serverTimestamp();
+  if (!alreadyMarked) {
+    patch.piiAnonymisedAt = FieldValue.serverTimestamp();
+    patch.updatedAt = FieldValue.serverTimestamp();
+  }
   return patch;
 }
 
@@ -920,6 +927,71 @@ export async function anonymiseDeletedUserPii(
     }
   };
 
+  /**
+   * Orders and tickets carry arrays a concurrent writer appends to
+   * (`support_tickets.timeline` via arrayUnion replies, order line items).
+   * Writing a whole-array patch built from the scan snapshot would clobber
+   * any append that landed after that read, so for these collections the
+   * patch is REBUILT from a fresh read inside a transaction immediately
+   * before the write (Firestore retries the closure on contention). Fakes /
+   * shims without `runTransaction` fall back to a re-read via `ref.get()`
+   * right before writing, which narrows (cannot fully close) the same race.
+   */
+  const applyFreshTransactional = async (
+    doc: any,
+    buildPatch: (fresh: any) => Record<string, any>,
+    counter: keyof AnonymisationCounts
+  ): Promise<void> => {
+    const ref = doc?.ref;
+    if (!ref) {
+      counts.skipped += 1;
+      return;
+    }
+    const runTransaction = (db as any)?.runTransaction;
+    if (typeof runTransaction === "function") {
+      let written = false;
+      try {
+        await runTransaction.call(db, async (tx: any) => {
+          written = false;
+          const snap = await tx.get(ref);
+          const fresh = typeof snap?.data === "function" ? snap.data() : null;
+          if (!isPlainObject(fresh)) return;
+          const patch = buildPatch(fresh);
+          if (Object.keys(patch).length === 0) return;
+          tx.set(ref, patch, { merge: true });
+          written = true;
+        });
+      } catch (err: any) {
+        counts.failed += 1;
+        console.warn(
+          `[AccountDeletion] PII scrub failed for ${ref?.path || "(unknown)"}:`,
+          err?.message || err
+        );
+        return;
+      }
+      if (written) (counts as any)[counter] += 1;
+      else counts.skipped += 1;
+      return;
+    }
+    let fresh = typeof doc.data === "function" ? doc.data() : null;
+    try {
+      if (typeof ref.get === "function") {
+        const snap = await ref.get();
+        const reread = typeof snap?.data === "function" ? snap.data() : null;
+        if (reread != null) fresh = reread;
+      }
+    } catch {
+      // Keep the scan snapshot; the write below surfaces any real failure.
+    }
+    let patch: Record<string, any>;
+    try {
+      patch = buildPatch(fresh);
+    } catch {
+      patch = buildPatch(typeof doc.data === "function" ? doc.data() : null);
+    }
+    await apply(doc, patch, counter);
+  };
+
   // ---- photo evidence in Cloud Storage (the objects behind ticket attachments) ----
   // Runs FIRST: a download-token URL makes these objects the most exposed copy
   // of the deleted customer's data (anyone who ever saw the ticket can fetch
@@ -954,8 +1026,7 @@ export async function anonymiseDeletedUserPii(
   ];
   for (const build of orderQueries) {
     await scan("orders", build, async (doc) => {
-      const data = typeof doc.data === "function" ? doc.data() : null;
-      await apply(doc, orderAnonymisationPatch(data, uid), "orders");
+      await applyFreshTransactional(doc, (fresh) => orderAnonymisationPatch(fresh, uid), "orders");
     });
   }
 
@@ -967,8 +1038,7 @@ export async function anonymiseDeletedUserPii(
 
   // ---- support tickets (name/phone on the retained case, plus the timeline) ----
   await scan("tickets", () => db.collection("support_tickets").where("customerId", "==", uid), async (doc) => {
-    const data = typeof doc.data === "function" ? doc.data() : null;
-    await apply(doc, ticketAnonymisationPatch(data, uid), "tickets");
+    await applyFreshTransactional(doc, (fresh) => ticketAnonymisationPatch(fresh, uid), "tickets");
   });
 
   // ---- chat threads (participant display names + DM title) and messages ----

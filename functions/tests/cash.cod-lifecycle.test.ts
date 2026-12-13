@@ -610,6 +610,26 @@ describe("idempotency and ownership", () => {
     ).rejects.toMatchObject({ statusCode: 409, code: "IDEMPOTENCY_CONFLICT" });
   });
 
+  it("binds an attempt replay to the requested orderId — a reused attemptId conflicts, the same orderId replays", async () => {
+    const first = await createCashOrder(CUSTOMER, baseInput({ attemptId: "attempt_bound_1" }));
+    await expect(
+      createCashOrder(CUSTOMER, baseInput({ attemptId: "attempt_bound_1", orderId: "ord_cash_other" }))
+    ).rejects.toMatchObject({ statusCode: 409, code: "IDEMPOTENCY_CONFLICT" });
+    expect(h.docs.has("orders/ord_cash_other")).toBe(false);
+    const replay = await createCashOrder(CUSTOMER, baseInput({ attemptId: "attempt_bound_1" }));
+    expect(replay).toEqual({ ...first, replayed: true });
+  });
+
+  it("rejects a non-zero tip explicitly instead of persisting it unpriced", async () => {
+    await expect(
+      createCashOrder(CUSTOMER, baseInput({ tipAmount: 10, expectedTotalPaise: 12500 }))
+    ).rejects.toMatchObject({ statusCode: 422, code: "TIP_UNSUPPORTED" });
+    expect(h.docs.has(`orders/${ORDER}`)).toBe(false);
+    const receipt = await createCashOrder(CUSTOMER, baseInput({ tipAmount: 0 }));
+    expect(receipt.cashDuePaise).toBe(11500);
+    expect(h.docs.get(`orders/${ORDER}`).tipAmount).toBe(0);
+  });
+
   it("refuses an order id owned by another account", async () => {
     await createCashOrder(CUSTOMER, baseInput());
     await expect(createCashOrder("customer_b", baseInput())).rejects.toMatchObject({

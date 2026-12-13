@@ -437,7 +437,12 @@ describe("chained from the account-deletion trigger, with audit", () => {
 
 describe("patch helpers are pure and conservative", () => {
   it("an already-anonymised order yields no patch (idempotence by marker)", () => {
-    expect(orderAnonymisationPatch({ piiAnonymisedAt: "MOCK_SERVER_TS", customerName: "Ada" })).toEqual({});
+    // A marked order that is already CLEAN is a no-op; a marked LEGACY order
+    // still carrying PII is repaired (review finding (a)) without re-stamping.
+    expect(orderAnonymisationPatch({ piiAnonymisedAt: "MOCK_SERVER_TS" })).toEqual({});
+    expect(orderAnonymisationPatch({ piiAnonymisedAt: "MOCK_SERVER_TS", customerName: "Ada" })).toEqual({
+      customerName: "MOCK_DELETE",
+    });
     expect(ticketAnonymisationPatch({ piiAnonymisedAt: "MOCK_SERVER_TS" })).toEqual({});
     expect(quoteAnonymisationPatch({ piiAnonymisedAt: "MOCK_SERVER_TS" })).toEqual({});
   });

@@ -271,6 +271,68 @@ describe("PAY-16 KOT option prices come from the catalog", () => {
     });
   });
 
+  // P1: variation absolute (160) + add-on (30) = 190, order-independent.
+  // The old loop overwrote unitPrice with the absolute, discarding any
+  // add-on accumulated before it, so addon-first under-collected on COD.
+  const seedComboCatalog = () => {
+    savedDocs["products/prod_combo"] = {
+      id: "prod_combo",
+      branchId: BRANCH,
+      price: 100,
+      inStock: true,
+      petpoojaItemId: "101",
+      customizations: [
+        {
+          id: "gvar",
+          name: "Size",
+          kind: "variation",
+          minSelections: 1,
+          maxSelections: 1,
+          options: [
+            { id: "v_large", name: "Large", price: 0, absolutePrice: 160, isAvailable: true, posItemId: "v_large", posVariationId: "22" },
+          ],
+        },
+        {
+          id: "g1",
+          name: "Add-ons",
+          kind: "addon",
+          posGroupId: 7,
+          minSelections: 0,
+          maxSelections: 2,
+          options: [{ id: "opt_cheese", name: "Cheese", price: 30, isAvailable: true }],
+        },
+      ],
+    };
+  };
+
+  it.each([
+    ["variation-first", [{ id: "v_large", name: "Large" }, { id: "opt_cheese", name: "Cheese" }]],
+    ["addon-first", [{ id: "opt_cheese", name: "Cheese" }, { id: "v_large", name: "Large" }]],
+  ])("prices combined variation+addon as absolute+addon (%s)", async (_label, selections) => {
+    seedComboCatalog();
+    seedOrder("ord_combo", [
+      {
+        id: "l1",
+        petpoojaItemId: "101",
+        name: "Burger",
+        productId: "prod_combo",
+        price: 100,
+        quantity: 1,
+        customizations: selections,
+      },
+    ]);
+    savedDocs["orders/ord_combo"].pricing = {
+      foodSubtotal: 190, gst: 9.05, packagingFee: 0, deliveryFee: 0,
+      discount: 0, loyaltyDiscount: 0, grandTotal: 190,
+    };
+    expect(await pushOrderToPetpooja("ord_combo")).toBe(true);
+    const line = payload().orderinfo.OrderInfo.OrderItem.details[0];
+    expect(line.price).toBe("190.00");
+    expect(line.final_price).toBe("190.00");
+    expect(line.variation_id).toBe("22");
+    expect(line.AddonItem.details[0]).toMatchObject({ id: "opt_cheese", group_id: 7, price: "30.00" });
+  });
+
   it("parks the order when a selected option is not on the menu", async () => {
     seedOrder("ord_option_ghost", [
       {

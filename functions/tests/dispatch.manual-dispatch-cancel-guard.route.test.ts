@@ -171,6 +171,8 @@ function seedLiveBorzoOrder(over: Record<string, any> = {}) {
     customerPhone: "+91 99999 77777",
     fulfillment: "delivery",
     paymentMethod: "cod",
+    paymentChannel: "cash",
+    paymentStatus: "completed",
     status: { code: "CONFIRMED", label: "Confirmed", kind: "upcoming", terminal: false },
     deliveryStatus: "dispatched",
     dispatchStatus: "dispatched",

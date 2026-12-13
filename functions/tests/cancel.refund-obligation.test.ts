@@ -513,6 +513,151 @@ describe("ensureCancelledPaidRefundObligation (durable queue)", () => {
     expect(res.pendingRefundId).toBe("refund_cancel_ord_1");
   });
 
+  // P1: a re-cut remainder is a NEW amount to page on. The old amount's
+  // delivered marker / exhausted attempts / live claim must not suppress it.
+  it("resets the alert state when re-cutting to a remainder so it pages once", async () => {
+    const live = cancelled({ refundedTotalPaise: 15000, refundStatus: "partially_refunded" });
+    const { db, refunds } = makeDb({
+      order: live,
+      refunds: {
+        refund_cancel_ord_1: {
+          id: "refund_cancel_ord_1",
+          orderId: "ord_1",
+          status: "PENDING",
+          ownership: "machine",
+          amountPaise: 45000,
+          alertDeliveredAt: "TS",
+          alertAttempts: 3,
+          alertClaimedAt: Date.now(),
+          alertClaimToken: "stale_token",
+          alertLastError: "fcm down",
+        },
+      },
+    });
+    await ensureCancelledPaidRefundObligation({ orderId: "ord_1", after: live, db });
+    const row = refunds.get("refund_cancel_ord_1");
+    expect(row.amountPaise).toBe(30000);
+    expect(row.alertDeliveredAt).toBeUndefined();
+    expect(row.alertAttempts).toBe(0);
+    expect(row.alertClaimedAt).toBeUndefined();
+    expect(row.alertClaimToken).toBeUndefined();
+    expect(row.alertLastError).toBeUndefined();
+
+    const claim = await claimRefundReviewAlert({ refundId: "refund_cancel_ord_1", db });
+    expect(claim.claimed).toBe(true);
+    expect(claim.amountPaise).toBe(30000);
+  });
+
+  it("preserves a delivered alert on a same-amount replay (no duplicate page)", async () => {
+    const { db, refunds } = makeDb({
+      refunds: {
+        refund_cancel_ord_1: {
+          id: "refund_cancel_ord_1",
+          orderId: "ord_1",
+          status: "PENDING",
+          ownership: "machine",
+          amountPaise: 45000,
+          alertDeliveredAt: "TS",
+          alertAttempts: 1,
+        },
+      },
+    });
+    await ensureCancelledPaidRefundObligation({ orderId: "ord_1", after: cancelled(), db });
+    expect(refunds.get("refund_cancel_ord_1").alertDeliveredAt).toBe("TS");
+    const claim = await claimRefundReviewAlert({ refundId: "refund_cancel_ord_1", db });
+    expect(claim.claimed).toBe(false);
+    expect(claim.reason).toBe("delivered");
+  });
+
+  it("resets the alert state when reopening a partial counter return for the remainder", async () => {
+    const after = cancelledCounterUpi({ refundedTotalPaise: 2_500 });
+    const { db, refunds } = makeDb({
+      order: after,
+      refunds: {
+        refund_cancel_ord_1: {
+          id: "refund_cancel_ord_1",
+          orderId: "ord_1",
+          status: "COMPLETED",
+          ownership: "machine",
+          channel: "counter_upi",
+          amountPaise: 2_500,
+          counterReturn: { fullyReturned: false, returnedPaise: 2_500 },
+          alertDeliveredAt: "TS",
+          alertAttempts: 3,
+          alertClaimToken: "stale_token",
+        },
+      },
+    });
+    const res = await ensureCancelledPaidRefundObligation({ orderId: "ord_1", after, db });
+    expect(res.pendingRefundId).toBe("refund_cancel_ord_1");
+    const row = refunds.get("refund_cancel_ord_1");
+    expect(row).toMatchObject({ status: "PENDING", amountPaise: 8_400 });
+    expect(row.alertDeliveredAt).toBeUndefined();
+    expect(row.alertAttempts).toBe(0);
+    expect(row.alertClaimToken).toBeUndefined();
+
+    const claim = await claimRefundReviewAlert({ refundId: "refund_cancel_ord_1", db });
+    expect(claim.claimed).toBe(true);
+    expect(claim.amountPaise).toBe(8_400);
+  });
+
+  // P1: a terminal withdrawal must retire the order markers payoutService
+  // blocks on, or the branch can never be paid out again.
+  it("clears the PENDING_APPROVAL marker when withdrawing a fully-refunded machine row", async () => {
+    const live = cancelled({
+      refundedTotalPaise: 45000,
+      refundStatus: "refunded",
+      payment: { razorpayPaymentId: "pay_live_1", capturedAmountPaise: 45000, refundStatus: "PENDING_APPROVAL" },
+      refundObligation: { status: "QUEUED", refundId: "refund_cancel_ord_1", amountPaise: 45000 },
+    });
+    const { db, refunds, orders } = makeDb({
+      order: live,
+      refunds: {
+        refund_cancel_ord_1: {
+          id: "refund_cancel_ord_1",
+          orderId: "ord_1",
+          status: "PENDING",
+          ownership: "machine",
+          amountPaise: 45000,
+        },
+      },
+    });
+    await ensureCancelledPaidRefundObligation({ orderId: "ord_1", after: live, db });
+    expect(refunds.get("refund_cancel_ord_1").status).toBe("WITHDRAWN");
+    expect(orders.get("ord_1").refundObligation.status).toBe("WITHDRAWN");
+    expect(orders.get("ord_1").payment.refundStatus).toBe("REFUNDED");
+    expect(orders.get("ord_1").payment.capturedAmountPaise).toBe(45000);
+  });
+
+  it("heals stale order markers pointing at its own REJECTED row on replay", async () => {
+    const live = cancelled({
+      payment: { razorpayPaymentId: "pay_live_1", capturedAmountPaise: 45000, refundStatus: "PENDING_APPROVAL" },
+      refundObligation: { status: "QUEUED", refundId: "refund_cancel_ord_1", amountPaise: 45000 },
+    });
+    const { db, refunds, orders } = makeDb({
+      order: live,
+      refunds: {
+        refund_cancel_ord_1: {
+          id: "refund_cancel_ord_1",
+          orderId: "ord_1",
+          status: "REJECTED",
+          ownership: "machine",
+          amountPaise: 45000,
+        },
+      },
+    });
+    const res = await ensureCancelledPaidRefundObligation({ orderId: "ord_1", after: live, db });
+    expect(res.reason).toBe("already_queued");
+    expect(refunds.get("refund_cancel_ord_1").status).toBe("REJECTED");
+    expect(orders.get("ord_1").payment.refundStatus).toBe("REJECTED");
+    expect(orders.get("ord_1").refundObligation).toMatchObject({
+      status: "REJECTED",
+      refundId: "refund_cancel_ord_1",
+    });
+    // Capture truth survives the recursive merge.
+    expect(orders.get("ord_1").payment.capturedAmountPaise).toBe(45000);
+  });
+
   it("never touches a human-owned row, even when it is PENDING", async () => {
     const live = cancelled({ refundedTotalPaise: 45000, refundStatus: "refunded" });
     const { db, refunds } = makeDb({

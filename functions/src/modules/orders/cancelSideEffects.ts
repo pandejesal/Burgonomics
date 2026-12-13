@@ -1,9 +1,8 @@
 import { captureErrorSnapshot } from "../../core/errors";
 import { db } from "../../core/firebase";
-// Static: the snapshot key must be derivable even when the coupon authority
-// module cannot be dynamically imported — the very outage the snapshot reports.
-// `couponRedemptionId` is pure and needs none of the release path's state.
-import { couponRedemptionId } from "../coupons/couponAuthority";
+// NOTE: no static import of couponAuthority — a top-level import would load
+// (and could fault) that module before any try/catch here runs, defeating the
+// dynamic-import fault isolation in step 4 below. It is imported lazily there.
 
 /**
  * F24 — the ONE place an order cancellation's post-commit obligations live.
@@ -41,6 +40,137 @@ export interface CancelSideEffectsResult {
   /** Petpooja cancel outcome — absent when the POS never received the order. */
   posCancel?: string;
   couponReleased: "released" | "noop" | "failed";
+}
+
+/**
+ * POS outcomes that are NOT a completed cancel: the vendor call failed, was
+ * deferred/busy, or never ran (helper fault / unsupported datastore). These
+ * must keep the cancel obligation retryable — never recorded complete.
+ * Terminal human-handoff outcomes (`blocked_configuration`,
+ * `manual_required`) and genuine no-ops (`cancelled`, `already_cancelled`,
+ * `not_pushed`, `disabled`, `skipped_pos_originated`) are excluded: the
+ * 5-minute worker resumes a `disabled` intent when re-enabled, and the
+ * terminal outcomes have already dead-lettered with a staff alert.
+ */
+export const POS_CANCEL_RETRYABLE_OUTCOMES: ReadonlySet<string> = new Set([
+  "helper_fault",
+  "pending_retry",
+  "busy",
+  "deferred",
+  "unsupported",
+  "failed",
+]);
+
+export function isRetryablePosCancelOutcome(outcome: string | undefined): boolean {
+  return outcome !== undefined && POS_CANCEL_RETRYABLE_OUTCOMES.has(outcome);
+}
+
+const POS_CANCEL_TERMINAL_STATUSES: ReadonlySet<string> = new Set([
+  "cancelled",
+  "not_pushed",
+  "failed",
+  "blocked_configuration",
+  "manual_required",
+]);
+
+/** Mirror of PETPOOJA_CANCEL_CLAIM_TTL_MS in petpooja/orderCancel.ts. */
+const POS_CANCEL_CLAIM_TTL_MS = 10 * 60 * 1000;
+
+/** claimedAt as epoch ms: number | Timestamp-like → ms (0 when absent). */
+function posCancelClaimedAtMs(value: unknown): number {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (value && typeof (value as any).toMillis === "function") {
+    const ms = Number((value as any).toMillis());
+    return Number.isFinite(ms) ? ms : 0;
+  }
+  if (value && typeof (value as any).toDate === "function") {
+    const ms = Number((value as any).toDate()?.getTime());
+    return Number.isFinite(ms) ? ms : 0;
+  }
+  if (value && typeof value === "object") {
+    const seconds = (value as any).seconds ?? (value as any)._seconds;
+    if (typeof seconds === "number" && Number.isFinite(seconds)) return seconds * 1000;
+  }
+  return 0;
+}
+
+/** True while another instance holds the POS cancel lease. */
+function posCancelLeaseIsLive(order: any, nowMs: number): boolean {
+  const claimedAtMs = posCancelClaimedAtMs(order?.petpoojaCancelClaimedAt);
+  return claimedAtMs > 0 && nowMs - claimedAtMs < POS_CANCEL_CLAIM_TTL_MS;
+}
+
+/**
+ * Fallback redemption key when couponAuthority itself cannot be imported.
+ * MUST mirror `couponRedemptionId` in coupons/couponAuthority.ts exactly
+ * (safe ids pass through; unsafe ids are `~` + base64url) so the alert row
+ * dedupes with the release path's own snapshot. Only used on import outage;
+ * the lazily imported canonical function is preferred when available.
+ */
+function couponRedemptionIdFallback(orderId: string): string {
+  const raw = String(orderId ?? "");
+  if (!raw) return "";
+  if (/^[A-Za-z0-9_-]+$/.test(raw)) return raw;
+  return `~${Buffer.from(raw, "utf8").toString("base64url")}`;
+}
+
+/**
+ * Durable attempt/error marker for a POS cancel that raised before
+ * `requestPetpoojaOrderCancel` could record its own retry state (import
+ * fault). Mirrors the orderCancel failure fields so the existing 5-minute
+ * worker — which scans `pending`/`pending_retry`/`processing` — retries it
+ * instead of the swallowed error vanishing into a log line. Never throws.
+ *
+ * TRANSACTIONAL, and writes NOTHING unless the order (as read inside the
+ * transaction) is non-terminal AND its POS cancel lease is absent/expired:
+ * a plain read-modify-write could null a live lease another instance is
+ * mid-POST on (double-send) or overwrite a terminal status it just reached.
+ * Without transaction support it fails closed (no write), mirroring
+ * orderCancel's claim/failure writers.
+ */
+async function recordPosCancelHelperFaultMarker(
+  orderRef: any,
+  orderId: string,
+  err: any
+): Promise<void> {
+  try {
+    if (!db || typeof (db as any).runTransaction !== "function") {
+      console.warn(
+        `[CancelSideEffects] POS cancel retry marker skipped (no transaction support) for cancelled order ${orderId}`
+      );
+      return;
+    }
+    const nowMs = Date.now();
+    const message = String(err?.message || err).slice(0, 300);
+    await (db as any).runTransaction(async (tx: any) => {
+      const snap = await tx.get(orderRef);
+      if (!snap?.exists) return;
+      const live = ((snap.data() || {}) as any);
+      if (POS_CANCEL_TERMINAL_STATUSES.has(String(live.petpoojaCancelStatus || ""))) return;
+      if (posCancelLeaseIsLive(live, nowMs)) return;
+      const rawAttempts = Number(live.petpoojaCancelAttemptCount || 0);
+      const prevAttempts = Number.isFinite(rawAttempts) && rawAttempts > 0 ? Math.floor(rawAttempts) : 0;
+      tx.set(
+        orderRef,
+        {
+          petpoojaCancelStatus: "pending_retry",
+          petpoojaCancelAttemptCount: prevAttempts + 1,
+          petpoojaCancelLastAttemptAtMs: nowMs,
+          lastPetpoojaCancelError: message,
+          // Same 5/10/20/40-minute curve as the KOT/POS retry budget.
+          petpoojaCancelNextRetryAtMs:
+            nowMs + 5 * 60_000 * 2 ** Math.min(prevAttempts, 3),
+          petpoojaCancelClaimedAt: null,
+        },
+        { merge: true }
+      );
+    });
+  } catch (markerErr: any) {
+    console.warn(
+      `[CancelSideEffects] POS cancel retry marker failed for cancelled order ${orderId}:`,
+      markerErr?.message || markerErr
+    );
+  }
 }
 
 /**
@@ -161,14 +291,28 @@ export async function applyCancelSideEffects(input: {
       });
     }
   } catch (err: any) {
-    // A failed import or an unexpected fault must not fail the cancel; the
-    // order doc keeps whatever cancel state it had, and the 5-minute worker
-    // owns any recorded intent.
+    // A failed import or an unexpected fault must not fail the cancel, but it
+    // must NOT vanish into this log line either: persist a durable retry
+    // marker (the 5-minute worker scans `pending_retry`) and alert, keeping
+    // `helper_fault` so the obligation stays retryable, never complete.
     result.posCancel = "helper_fault";
     console.warn(
       `[CancelSideEffects] POS cancel skipped for cancelled order ${orderId}:`,
       err?.message || err
     );
+    await recordPosCancelHelperFaultMarker(orderRef, orderId, err);
+    const snapshotKey = orderId.replace(/[^A-Za-z0-9_-]/g, "_");
+    await captureErrorSnapshot(
+      {
+        source: "petpooja",
+        severity: "high",
+        message: `POS cancel helper fault for cancelled order ${orderId} — retry is queued on the order; verify the Petpooja cancel`,
+        orderId,
+        context: { reason: "pos_cancel_helper_fault" },
+        errorStack: err?.stack,
+      },
+      { snapshotId: `err_pos_cancel_${snapshotKey}` }
+    ).catch(() => undefined);
   }
 
   // --- 3. Grill Coins: deterministic, idempotent restore --------------------
@@ -201,10 +345,10 @@ export async function applyCancelSideEffects(input: {
   if (input.skipCoupon === true) {
     result.couponReleased = "noop";
   } else {
-    // The release call keeps its dynamic import so an authority-module fault is
+    // Genuinely lazy: couponAuthority is imported dynamically inside this
+    // try/catch (no static top-level import), so an authority-module fault is
     // handled here as an obligation failure, not as a failure to load this
-    // module. Only the pure key helper above is static, so that fault cannot
-    // also make the alert id random.
+    // module — and the alert id below stays deterministic via the fallback.
     let couponAuthority: typeof import("../coupons/couponAuthority") | null = null;
     let importErr: unknown = null;
     try {
@@ -229,10 +373,21 @@ export async function applyCancelSideEffects(input: {
         `[CancelSideEffects] coupon release failed for cancelled order ${orderId}:`,
         err?.message || err
       );
-      // Never derive the id from the dynamically imported namespace: in the
-      // outage case it is null, and a missing id gives each retry a fresh
-      // random snapshot instead of the one deterministic alert row.
-      const releaseSnapshotKey = couponRedemptionId(orderId);
+      // Deterministic alert id even when the dynamic import itself failed
+      // (namespace null): prefer the canonical key from the lazily imported
+      // module, else the pure local fallback mirroring it exactly. A missing
+      // id would give each retry a fresh random snapshot instead of the one
+      // deterministic alert row.
+      let releaseSnapshotKey = "";
+      try {
+        releaseSnapshotKey =
+          typeof couponAuthority?.couponRedemptionId === "function"
+            ? couponAuthority.couponRedemptionId(orderId)
+            : couponRedemptionIdFallback(orderId);
+      } catch {
+        releaseSnapshotKey = couponRedemptionIdFallback(orderId);
+      }
+      if (!releaseSnapshotKey) releaseSnapshotKey = couponRedemptionIdFallback(orderId);
       await captureErrorSnapshot(
         {
           source: "payments",

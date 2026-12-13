@@ -710,7 +710,7 @@ describe("recordCodCashReturn — service contract", () => {
   });
 });
 
-describe("online + counter-UPI settlement maths are byte-unchanged", () => {
+describe("online maths unchanged; counter-UPI returns pro-rate like cash", () => {
   it("an online processed refund still scales commission/courier exactly as before", () => {
     const online = {
       id: "ord_online_1",
@@ -742,7 +742,7 @@ describe("online + counter-UPI settlement maths are byte-unchanged", () => {
     expect(summary.gatewayFeePaise).toBe(472);
   });
 
-  it("a completed branch-UPI counter sale keeps its full base (counter-UPI unchanged)", () => {
+  it("a completed branch-UPI counter sale returned at the till pro-rates its base like cash", () => {
     seedCod({
       paymentChannel: undefined,
       paymentMethod: "upi",
@@ -756,10 +756,10 @@ describe("online + counter-UPI settlement maths are byte-unchanged", () => {
     const summary = summarizeSettlementOrders([h.orders.get(ORDER_ID)], scope);
     expect(summary.branchUpiOrders).toBe(1);
     expect(summary.branchUpiCollectedPaise).toBe(20_000);
-    // Deliberate scope: only COD cash hand-backs pro-rate the counter base;
-    // counter-UPI returns ride cancelled orders that never enter this base.
-    expect(summary.cashCommissionBasePaise).toBe(19_048);
-    expect(summary.cashCommissionTotalPaise).toBe(1_123);
+    // 25% returned: the same kept-ratio (0.75) as COD cash scales the
+    // pre-GST base, so returned counter-UPI money is never commissioned.
+    expect(summary.cashCommissionBasePaise).toBe(14_286);
+    expect(summary.cashCommissionTotalPaise).toBe(843);
   });
 });
 

@@ -28,6 +28,12 @@ import {
   findBranchIdByPetpoojaStoreId,
 } from "../branches/branchSecrets";
 import { COMPLETED_STATUS_CODES } from "../orders/orderStatus";
+import { applyProviderDeliveredCashSettlementInTx } from "../orders/settlements/providerDeliveredCash";
+import { logCashCompletionAfterStatement } from "../settlements/cashCompletion";
+import {
+  stockTripletPatch,
+  stockTripletMatches,
+} from "../products/stockVersionTrigger";
 
 /** P2/r2: how long a stock-push claim blocks an overlapping vendor send. */
 const STOCK_PUSH_CLAIM_TTL_MS = 10 * 60 * 1000;
@@ -512,6 +518,24 @@ export async function handlePetpoojaStockWebhook(
     return stockIgnored("missing item_id");
   }
 
+  // Addon toggles (`type: "addon"`) name an ADD-ON id, not a product: add-ons
+  // live inside a product's `customizations`, never as `products/*` docs.
+  // Resolving one as a product would either park a phantom SKU or — worse,
+  // when an addon id collides with a product id — 86/re-list the wrong item.
+  // Ignored honestly (no product write, no quarantine noise); a missing
+  // `type` keeps the legacy item behaviour above.
+  const stockPayloadType = String(
+    p.type ?? p.item_type ?? p.itemType ?? "",
+  )
+    .trim()
+    .toLowerCase();
+  if (stockPayloadType === "addon") {
+    console.warn(
+      `[Petpooja 86ing] addon stock toggle ignored (type=addon, no product doc) rest=${rest_id ?? "unknown"} items=${itemIds.join(",")}`,
+    );
+    return stockIgnored("addon stock toggle — addon ids have no product document");
+  }
+
   if (batch.truncated) {
     // NEVER answer success for a batch we did not fully process. Applying the
     // first MAX_STOCK_BATCH ids and replying `success` would leave the rest of
@@ -532,17 +556,16 @@ export async function handlePetpoojaStockWebhook(
     );
   }
 
-  // §22 encoding: 1 = In Stock, 0 = Out Of Stock, 2 = Do Not Track, anything
-  // unknown makes no assertion. Coercing "not 1" to out-of-stock mass-86'd
-  // every item in a real captured payload (which carries "2" on every line).
-  // Only an EXPLICIT 0 may mark a batch dark; keep/unknown is ignored.
+  // §22 encoding: 1 = In Stock, 0 = Out Of Stock, 2 = Do Not Track. Only an
+  // EXPLICIT available (1/"1"/true) or unavailable (0/"0"/false) value may
+  // assert a stock state; 2 and every unknown/omitted value assert NOTHING
+  // and keep current state, like 2. Coercing "not 1" to out-of-stock
+  // mass-86'd every item in a real captured payload (which carries "2" on
+  // every line).
   const flagIsAvailable = in_stock === 1 || in_stock === "1" || in_stock === true;
-  // Omitted/null is fail-closed for the inbound stock verb (the historical
-  // contract): only the explicit "Do Not Track" 2 is ignored below.
-  const flagIsIgnored =
-    in_stock === 2 ||
-    (typeof in_stock === "string" && in_stock.trim() === "2");
-  if (flagIsIgnored) {
+  const flagIsUnavailable =
+    in_stock === 0 || in_stock === "0" || in_stock === false;
+  if (!flagIsAvailable && !flagIsUnavailable) {
     return stockIgnored(
       "stock flag is Do Not Track or unrecognised — the vendor made no stock assertion, nothing applied"
     );
@@ -850,7 +873,9 @@ async function applyStockToggleForItem(
             typeof rest_id === "string"
               ? rest_id.slice(0, 128)
               : (rest_id ?? null),
-          inStock: inStockBool,
+          // Triplet together: Partner ANDs inStock/isAvailable/available, so
+          // writing only `inStock` cannot undo a staff 86 in the siblings.
+          ...stockTripletPatch(inStockBool),
           // Fence for menuSyncWebhook: a menu merge that snapshotted the
           // pre-86 state must see this bump and never write its stale
           // `inStock` back over this toggle.
@@ -862,22 +887,25 @@ async function applyStockToggleForItem(
           updatedAt: FieldValue.serverTimestamp(),
         };
 
-        // Idempotence: the value ALREADY held by the canonical doc is the
-        // requested one, so there is nothing to commit. Checked on the FRESH
+        // Idempotence: the TRIPLET already held by the canonical doc is the
+        // requested one, so there is nothing to commit. Compared on the FRESH
         // read (not the outer snapshot) so a concurrent staff write is still
         // seen as a version conflict above, never silently "already applied".
         // A replayed toggle must not bump updatedAt/lastPetpoojaSync, which
         // would invalidate concurrent readers' version preconditions and
         // re-drive downstream listeners for a state change that did not happen.
-        if (freshData.inStock === inStockBool) {
+        // `inStock` alone matching is NOT idempotent: a sibling still holding
+        // the opposite value (a staff 86) must be rewritten by this toggle.
+        if (stockTripletMatches(freshData, inStockBool)) {
           // Idempotent replay — EXCEPT for a lingering app-side timer. The POS
-          // owns stock now, so `disabledUntil` must go even when `inStock`
+          // owns stock now, so `disabledUntil` must go even when the triplet
           // already matches; otherwise the sold-out worker would later
           // resurrect an item the till just 86'd. Clearing the timer IS a
           // state change, so it is committed under the same precondition; a
           // replay with no timer still writes nothing.
           if (hasAppSoldOutTimer(freshData)) {
             const timerPatch = {
+              ...stockTripletPatch(inStockBool),
               ...POS_STOCK_SUPERSEDES_TIMER,
               stockVersion: Number(freshData.stockVersion || 0) + 1,
               updatedAt: FieldValue.serverTimestamp(),
@@ -950,11 +978,12 @@ async function applyStockToggleForItem(
 
           if (!versionMatches) {
             conflictReason = "stale_conflict";
-          } else if (freshData.inStock === inStockBool) {
-            // Same rule as the transactional path above: an idempotent toggle
-            // still clears a lingering app-side timer.
+          } else if (stockTripletMatches(freshData, inStockBool)) {
+            // Same rule as the transactional path above (triplet compare):
+            // an idempotent toggle still clears a lingering app-side timer.
             if (hasAppSoldOutTimer(freshData)) {
               const timerPatch = {
+                ...stockTripletPatch(inStockBool),
                 ...POS_STOCK_SUPERSEDES_TIMER,
                 stockVersion: Number(freshData.stockVersion || 0) + 1,
                 updatedAt: FieldValue.serverTimestamp(),
@@ -978,7 +1007,8 @@ async function applyStockToggleForItem(
                 typeof rest_id === "string"
                   ? rest_id.slice(0, 128)
                   : (rest_id ?? null),
-              inStock: inStockBool,
+              // Triplet together, as in the transactional path above.
+              ...stockTripletPatch(inStockBool),
               // Same menu-merge fence as the transactional path above.
               stockVersion: Number(freshData.stockVersion || 0) + 1,
               // Same rule as the transactional path above: the POS toggle
@@ -1194,7 +1224,7 @@ export async function pushItemStockToPetpooja(
       const prodSnap = await db.collection("products").doc(productId).get();
       if (prodSnap.exists) {
         await db.collection("products").doc(productId).update({
-          inStock: inStock,
+          ...stockTripletPatch(inStock),
           lastPetpoojaStockPush: FieldValue.serverTimestamp(),
           updatedAt: FieldValue.serverTimestamp(),
         });
@@ -1510,7 +1540,9 @@ export async function pushItemStockToPetpooja(
           }
 
           const updateData = {
-            inStock: inStock,
+            // Triplet together, so the ACK mirror cannot leave a sibling
+            // holding a staff toggle the POS has just superseded.
+            ...stockTripletPatch(inStock),
             // The menu-sync fence reads ONLY stockVersion. A successful POS
             // 86 ACK must bump it, otherwise the next hourly feed can re-list
             // an item the kitchen just 86'd.
@@ -1577,7 +1609,11 @@ export async function pushItemStockToPetpooja(
               conflictReason = "stale_conflict";
             } else {
               const updateData = {
-                inStock: inStock,
+                ...stockTripletPatch(inStock),
+                // Same menu-merge fence as the transactional ACK above: a
+                // successful POS 86 ACK must bump stockVersion, otherwise
+                // the next menu merge can re-list the 86'd item.
+                stockVersion: FieldValue.increment(1),
                 lastPetpoojaStockPush: FieldValue.serverTimestamp(),
                 lastPetpoojaSync: FieldValue.serverTimestamp(),
                 updatedAt: FieldValue.serverTimestamp(),
@@ -2952,6 +2988,7 @@ export async function handlePetpoojaWebhook(
         updateData: Record<string, any>;
         refundData: Record<string, any> | null;
         untrustedCancellation: boolean;
+        statementFlag?: any;
       };
 
   const planStatusUpdate = (
@@ -3413,13 +3450,21 @@ export async function handlePetpoojaWebhook(
         await enqueuePosCancelSideEffectsTx(tx, resolvedOrderId, branch);
       }
 
+      // COD cash: settle a POS DELIVERED in THIS transaction, before writes.
+      let statementFlag: any = null;
+      if (canonicalStatus === "delivered") {
+        const cashSettlement = await applyProviderDeliveredCashSettlementInTx(tx, freshOrderData, resolvedOrderId);
+        statementFlag = cashSettlement.statementFlag;
+        Object.assign(plan.updateData, cashSettlement.patch);
+      }
+
       // 3. ALL WRITES AFTER ALL READS
       if (plan.refundData) {
         tx.set(refundDocRef, plan.refundData);
       }
       tx.set(orderRef, plan.updateData, { merge: true });
 
-      return plan;
+      return { ...plan, statementFlag };
     });
 
     // Logging & side-effects outside retryable transaction
@@ -3508,6 +3553,7 @@ export async function handlePetpoojaWebhook(
       return;
     }
     if (txOutcome.action === "apply") {
+      if ((txOutcome as any).statementFlag) logCashCompletionAfterStatement((txOutcome as any).statementFlag);
       if (txOutcome.untrustedCancellation) {
         console.warn(
           `[Petpooja Webhook] Unauthenticated cancellation for order ${resolvedOrderId} — refund injection refused`,
@@ -3602,6 +3648,16 @@ export async function handlePetpoojaWebhook(
     });
 
     if (plan.action === "apply") {
+      // COD cash settlement on the no-transaction shim path (test datastores).
+      if (canonicalStatus === "delivered") {
+        const cashSettlement = await applyProviderDeliveredCashSettlementInTx(
+          { get: (ref: any) => ref.get(), set: (ref: any, data: any, opts?: any) => ref.set(data, opts) },
+          freshOrderData,
+          resolvedOrderId
+        );
+        if (cashSettlement.statementFlag) logCashCompletionAfterStatement(cashSettlement.statementFlag);
+        Object.assign(plan.updateData, cashSettlement.patch);
+      }
       if (plan.refundData) {
         await refundDocRef.set(plan.refundData);
       }

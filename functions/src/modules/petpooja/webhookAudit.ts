@@ -54,13 +54,59 @@ export interface PetpoojaWebhookAuditEntry {
  * `restId: "31z58ciw0h"` — leaving inbound calls unattributable to an outlet.
  * Returns null for a malformed body or an absent/unusable id; never throws.
  */
-export function extractPetpoojaWebhookRestId(payload: unknown): string | null {
-  if (!payload || typeof payload !== "object") return null;
+export type PetpoojaRestIdExtraction = {
+  /** Canonical outlet id, or null when the payload names none. */
+  restId: string | null;
+  /**
+   * True when the payload carries more than one DIFFERENT non-empty outlet id
+   * across the accepted aliases. Callers must refuse such a request: accepting
+   * one alias while authorising another is a cross-outlet identity confusion.
+   */
+  conflict: boolean;
+};
+
+/**
+ * Canonical Petpooja outlet-id extraction. ONE precedence everywhere:
+ *
+ *   rest_id -> restId -> restID -> restaurantid -> res_id
+ *           -> restaurantId -> restaurant_id
+ *
+ * `webhookAudit`, the auth gate, the order/stock handler and the menu handler
+ * must all consume this, otherwise a token issued to outlet A can authorise a
+ * payload the handler applies to outlet B.
+ */
+export function extractPetpoojaRestIdDetailed(payload: unknown): PetpoojaRestIdExtraction {
+  if (!payload || typeof payload !== "object") return { restId: null, conflict: false };
   const p = payload as Record<string, unknown>;
-  const raw = p.rest_id ?? p.restId ?? p.restID ?? p.restaurantid;
-  if (typeof raw === "number") return Number.isFinite(raw) ? String(raw) : null;
-  if (typeof raw === "string") return raw.length > 0 ? raw : null;
-  return null;
+  const keys = [
+    "rest_id",
+    "restId",
+    "restID",
+    "restaurantid",
+    "res_id",
+    "restaurantId",
+    "restaurant_id",
+  ] as const;
+  const seen: string[] = [];
+  for (const key of keys) {
+    const value = p[key];
+    const text =
+      typeof value === "number"
+        ? Number.isFinite(value)
+          ? String(value)
+          : ""
+        : typeof value === "string"
+          ? value.trim()
+          : "";
+    if (text) seen.push(text);
+  }
+  const unique = [...new Set(seen)];
+  if (unique.length > 1) return { restId: unique[0] ?? null, conflict: true };
+  return { restId: unique[0] ?? null, conflict: false };
+}
+
+export function extractPetpoojaWebhookRestId(payload: unknown): string | null {
+  return extractPetpoojaRestIdDetailed(payload).restId;
 }
 
 /**

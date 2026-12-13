@@ -204,6 +204,7 @@ function seedDemoOrder(id: string, extra: Record<string, any> = {}) {
     fulfillment: "delivery",
     deliveryStatus: "ready_for_pickup",
     status: "ready",
+    paymentChannel: "razorpay",
     paymentStatus: "paid",
     customerId: "uid_demo_customer",
     userId: "uid_demo_customer",

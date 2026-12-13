@@ -105,6 +105,24 @@ const HUMAN_DECISION_ROW_STATUSES = new Set([
 export const REFUND_ALERT_MAX_ATTEMPTS = 3;
 const REFUND_ALERT_CLAIM_TTL_MS = 5 * 60_000;
 
+/**
+ * Alert state belongs to ONE amount on the row. When the row is reopened for a
+ * remainder or re-cut to a new remainder, the previous amount's delivered
+ * marker / exhausted attempts / live claim must not suppress paging for the
+ * new remainder — reset it so the remainder pages staff exactly once. A
+ * same-amount replay never takes this patch, so a delivered alert is not
+ * repeated on every retry.
+ */
+function alertResetPatch(): Record<string, any> {
+  return {
+    alertDeliveredAt: FieldValue.delete(),
+    alertAttempts: 0,
+    alertClaimedAt: FieldValue.delete(),
+    alertClaimToken: FieldValue.delete(),
+    alertLastError: FieldValue.delete(),
+  };
+}
+
 function statusCodeOf(order: any): string {
   const raw = typeof order?.status === "object" ? order?.status?.code : order?.status;
   return String(raw || "").toUpperCase();
@@ -461,7 +479,14 @@ export async function ensureCancelledPaidRefundObligation(params: {
         !!existingRow?.counterReturn &&
         existingRow.counterReturn.fullyReturned === false &&
         num(existingRow.counterReturn.returnedPaise) > 0;
-      const withdrawMachineRequest = (reason: string, supersededBy?: string) => {
+      // `paymentRefundStatus`, when given, is the terminal marker that replaces
+      // this queue's `PENDING_APPROVAL` stamp on the order. Without it the
+      // payout gate (payoutService) blocks the branch forever on a row that is
+      // already WITHDRAWN. It is deliberately withheld where another row still
+      // owns the money: a PENDING sibling (`superseded_by_existing_request`)
+      // must keep the branch blocked, and an ambiguous history
+      // (`refund_history_ambiguous`) stays blocked for manual review.
+      const withdrawMachineRequest = (reason: string, supersededBy?: string, paymentRefundStatus?: string) => {
         if (!machinePending) return;
         tx.set(refundRef, {
           status: "WITHDRAWN",
@@ -471,6 +496,7 @@ export async function ensureCancelledPaidRefundObligation(params: {
           updatedAt: FieldValue.serverTimestamp(),
         }, { merge: true });
         tx.set(db.collection("orders").doc(orderId), {
+          ...(paymentRefundStatus ? { payment: { refundStatus: paymentRefundStatus } } : {}),
           refundObligation: {
             status: "WITHDRAWN",
             refundId: refundDocId,
@@ -487,6 +513,34 @@ export async function ensureCancelledPaidRefundObligation(params: {
       }
       // Never rewrite a human decision or an unknown-provenance deterministic row.
       if (existingRow && !machinePending && !partialCounterReturn) {
+        // Heal a terminal row rejected/withdrawn before its disposition
+        // cleared the order: the row is final, but `PENDING_APPROVAL` /
+        // `QUEUED` markers pointing at it would block branch payout forever.
+        // Only markers that reference THIS row are rewritten, and only while
+        // they still read as live — a replay after the heal writes nothing.
+        const terminalStatus = String(existingRow.status || "").toUpperCase();
+        if (terminalStatus === "REJECTED" || terminalStatus === "WITHDRAWN") {
+          const obligation = fresh?.refundObligation && typeof fresh.refundObligation === "object"
+            ? fresh.refundObligation
+            : null;
+          const obligationRefundId = typeof obligation?.refundId === "string" ? obligation.refundId : "";
+          const obligationStatus = String(obligation?.status || "").toUpperCase();
+          const paymentStatus = String(fresh?.payment?.refundStatus || "").toUpperCase();
+          const staleMarker =
+            paymentStatus === "PENDING_APPROVAL" ||
+            obligationStatus === "QUEUED" ||
+            obligationStatus === "PENDING";
+          if (staleMarker && (obligationRefundId === "" || obligationRefundId === refundDocId)) {
+            tx.set(db.collection("orders").doc(orderId), {
+              payment: { refundStatus: terminalStatus },
+              refundObligation: {
+                status: terminalStatus,
+                refundId: refundDocId,
+                updatedAt: FieldValue.serverTimestamp(),
+              },
+            }, { merge: true });
+          }
+        }
         return { created: false, reason: "already_queued" as CancelRefundSkipReason };
       }
 
@@ -504,7 +558,10 @@ export async function ensureCancelledPaidRefundObligation(params: {
           !(status === "COMPLETED" && completedAccounted);
       });
       if (decidedElsewhere) {
-        withdrawMachineRequest("superseded_by_decision", decidedElsewhere.id);
+        // The deciding row owns the money now; the machine withdrawal is
+        // terminal for the order markers too (a still-non-terminal sibling
+        // such as APPROVED keeps payout blocked via the refunds scan).
+        withdrawMachineRequest("superseded_by_decision", decidedElsewhere.id, "WITHDRAWN");
         return { created: false, reason: "existing_decision" as CancelRefundSkipReason,
           existingRefundId: decidedElsewhere.id };
       }
@@ -532,7 +589,7 @@ export async function ensureCancelledPaidRefundObligation(params: {
         // never counts as proof and never withdraws the row.
         if (!plan.eligible) {
           if (plan.reason === "fully_refunded") {
-            withdrawMachineRequest(plan.reason);
+            withdrawMachineRequest(plan.reason, undefined, "REFUNDED");
             return { created: false, reason: plan.reason };
           }
           // Refund in flight / channel gone: keep the row, alert nothing.
@@ -561,6 +618,9 @@ export async function ensureCancelledPaidRefundObligation(params: {
               // cannot inherit a stale note/processor on the reopened row.
               note: FieldValue.delete(),
               processedBy: FieldValue.delete(),
+              // The remainder is a NEW amount to page on: the completed
+              // segment's delivered/exhausted alert state must not suppress it.
+              ...alertResetPatch(),
               updatedAt: FieldValue.serverTimestamp(),
             },
             { merge: true }
@@ -585,6 +645,10 @@ export async function ensureCancelledPaidRefundObligation(params: {
               amountPaise: newAmount,
               capturedPaise: plan.capturedPaise,
               alreadyRefundedPaise: plan.refundedPaise,
+              // A re-cut remainder is a new amount: reset the alert state so
+              // it pages staff once instead of inheriting the old amount's
+              // delivered marker / exhausted attempts / live claim.
+              ...alertResetPatch(),
               updatedAt: FieldValue.serverTimestamp(),
             },
             { merge: true }

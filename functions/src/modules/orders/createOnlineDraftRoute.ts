@@ -21,6 +21,17 @@ export async function handleCreateOnlineDraft(req: AuthenticatedRequest, res: Re
       res.status(refusal.statusCode).json({ code: refusal.code, error: refusal.message });
       return;
     }
+    // assertServerOnlineDraft (e.g. via retire) throws a plain 409
+    // ORDER_DRAFT_INVALID rather than OnlineDraftError; map it explicitly
+    // instead of letting it fall through to 503.
+    if ((error as { code?: unknown } | null)?.code === "ORDER_DRAFT_INVALID") {
+      const refusal = error as Error;
+      res.status(409).json({
+        code: "ORDER_DRAFT_INVALID",
+        error: refusal.message || "This order was not created by the server checkout draft path.",
+      });
+      return;
+    }
     res.status(503).json({ code: "ONLINE_DRAFT_UNAVAILABLE", error: "Online checkout is temporarily unavailable." });
   }
 }

@@ -8,8 +8,10 @@ import {
   ApprovedSend,
   SendActor,
   assertSystemBadgeZero,
+  quarantineSendFailure,
   resolveSend,
 } from "./sendGate";
+import { isNotifiableCustomer } from "./admission";
 import {
   CATEGORY_BY_CUSTOMER_PURPOSE,
   CustomerPurpose,
@@ -40,6 +42,19 @@ export interface SendMulticastResult {
 /** B5-S1 (M21 server half): FCM fan-outs are time-bounded — a hung socket
  * must never stall the calling ticket/order flow. */
 export const FCM_SEND_TIMEOUT_MS = 10_000;
+
+/** FCM's own multicast ceiling: one transport call carries at most 500. */
+export const FCM_MULTICAST_CHUNK_SIZE = 500;
+
+/**
+ * Hard bound on ONE send's token list, applied after dedupe. A corrupt or
+ * hostile profile array must not fan out into unbounded ownership reads and
+ * transport calls. 2000 matches the existing bulk bounds (the broadcast
+ * wave limit and the device-prefs read budget in devicePrefs.ts), so the
+ * legitimate `all_devices` wave still fits whole. Tokens past the cap are
+ * counted as failures, never silently attempted.
+ */
+export const MAX_TOKENS_PER_SEND = 2000;
 
 function withTimeout<T>(promise: Promise<T>, ms = FCM_SEND_TIMEOUT_MS): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -189,6 +204,43 @@ interface InboxPersistence {
   persisted: boolean;
 }
 
+/**
+ * A guest/walk-in sentinel (`cust_walkin`, `guest_*`, `anonymous`, …) or a
+ * whitespace-padded id names no signed-in account: `users/{that}/notifications`
+ * is a row nobody can read and no badge ever counts. The send gate only
+ * proves a recipient string is present, so this file refuses those ids at
+ * its own chokepoints (inbox persistence, customer multicast, customer push)
+ * and quarantines instead — a durable inbox write for an ownerless id is
+ * worse than an honest refusal: it looks delivered and is not.
+ */
+function isGuestOrOwnerlessRecipient(uid: string | undefined): boolean {
+  return typeof uid === "string" && uid.length > 0 && !isNotifiableCustomer(uid);
+}
+
+async function quarantineGuestRecipient(params: {
+  source: string;
+  recipientUid: string;
+  purpose?: unknown;
+  payloadType?: unknown;
+}): Promise<void> {
+  try {
+    await quarantineSendFailure({
+      reason: "customer_recipient_missing",
+      purpose: params.purpose,
+      recipientUid: params.recipientUid,
+      actorUid: null,
+      source: params.source,
+      payloadType:
+        typeof params.payloadType === "string" ? params.payloadType : undefined,
+      message:
+        "notification send blocked: guest/ownerless recipient has no readable inbox",
+    });
+  } catch {
+    // Quarantine is the forensic trail, never the enforcement: the refusal
+    // at the call site stands even if the quarantine write itself failed.
+  }
+}
+
 function asRecord(value: unknown): Record<string, any> {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, any>)
@@ -214,6 +266,17 @@ export async function persistInboxDoc(params: {
 }): Promise<InboxPersistence> {
   const ref = randomUUID();
   const uid = params.recipientUid;
+  // Chokepoint for every inbox writer (customer multicast, direct staff,
+  // legacy writeCustomerInboxDoc): never write under a guest/ownerless id.
+  if (isGuestOrOwnerlessRecipient(uid)) {
+    await quarantineGuestRecipient({
+      source: "persistInboxDoc",
+      recipientUid: uid as string,
+      purpose: params.purpose,
+      payloadType: typeof params.data?.type === "string" ? params.data.type : undefined,
+    });
+    return { ref, persisted: false };
+  }
   if (!uid || !db || typeof db.collection !== "function") {
     return { ref, persisted: false };
   }
@@ -320,12 +383,48 @@ export async function sendMulticastFcm(
     assertSystemBadgeZero(payloadData);
   }
 
-  const candidateTokens = [...new Set(tokens.filter((t) => typeof t === "string" && t))];
+  const dedupedTokens = [...new Set(tokens.filter((t) => typeof t === "string" && t))];
+  const candidateTokens = dedupedTokens.slice(0, MAX_TOKENS_PER_SEND);
+  const overflowTokenCount = dedupedTokens.length - candidateTokens.length;
+  if (overflowTokenCount > 0) {
+    console.warn(
+      `[FCM] Token list capped at ${MAX_TOKENS_PER_SEND} per send; ${overflowTokenCount} token(s) not attempted`
+    );
+  }
+
+  // Ownerless/guest customer recipients refuse BEFORE the inbox write and
+  // before any transport (including the test stub below, which must never
+  // fake-accept a send to an account nobody can sign in to).
+  if (approved.kind === "customer" && isGuestOrOwnerlessRecipient(approved.recipientUid)) {
+    await quarantineGuestRecipient({
+      source: "sendMulticastFcm",
+      recipientUid: approved.recipientUid as string,
+      purpose: approved.purpose,
+      payloadType: typeof payloadData.type === "string" ? payloadData.type : undefined,
+    });
+    if (opts.critical) {
+      throw new Error(
+        "notification send blocked: guest/ownerless recipient has no readable inbox"
+      );
+    }
+    return {
+      successCount: 0,
+      failureCount: dedupedTokens.length,
+      prunedTokens: [],
+      providerAccepted: 0,
+      providerFailed: 0,
+      suppressedCount: 0,
+      suppressedAll: false,
+      legacyUnresolved: 0,
+      inboxRef: null,
+      inboxPersisted: false,
+    };
+  }
 
   if (isVitestTransportStub()) {
     return {
       successCount: candidateTokens.length,
-      failureCount: 0,
+      failureCount: overflowTokenCount,
       prunedTokens: [],
       providerAccepted: candidateTokens.length,
       providerFailed: 0,
@@ -357,7 +456,7 @@ export async function sendMulticastFcm(
     }
     return {
       successCount: 0,
-      failureCount: candidateTokens.length,
+      failureCount: candidateTokens.length + overflowTokenCount,
       prunedTokens: [],
       providerAccepted: 0,
       providerFailed: 0,
@@ -368,7 +467,9 @@ export async function sendMulticastFcm(
 
   const result: SendMulticastResult = {
     successCount: 0,
-    failureCount: 0,
+    // Over-cap tokens are never attempted; seed them as failures so every
+    // return path below reports the full input honestly.
+    failureCount: overflowTokenCount,
     prunedTokens: [],
     providerAccepted: 0,
     providerFailed: 0,
@@ -403,10 +504,9 @@ export async function sendMulticastFcm(
 
   // FCM caps multicast at 500 tokens per call — chunk, or large fan-outs
   // throw and NOBODY gets the push.
-  const CHUNK_SIZE = 500;
   const chunks: string[][] = [];
-  for (let i = 0; i < candidateTokens.length; i += CHUNK_SIZE) {
-    chunks.push(candidateTokens.slice(i, i + CHUNK_SIZE));
+  for (let i = 0; i < candidateTokens.length; i += FCM_MULTICAST_CHUNK_SIZE) {
+    chunks.push(candidateTokens.slice(i, i + FCM_MULTICAST_CHUNK_SIZE));
   }
 
   try {
@@ -511,10 +611,30 @@ export async function sendMulticastFcm(
           }
         }
         if (db && typeof db.collection === "function") {
+          let ledgerDeleteCount = 0;
+          let ledgerSkippedRebound = 0;
           const deletions = await Promise.allSettled(
             result.prunedTokens.map(async (token) => {
               const ref: any = db.collection("device_tokens").doc(token);
-              if (ref && typeof ref.delete === "function") await ref.delete();
+              if (!ref || typeof ref.delete !== "function") return;
+              // Recipient-bound sends proved ownership before the send; a
+              // token rebound to another user since then must never be
+              // pruned from under its new owner by our stale send. Re-prove
+              // ownership at delete time; an unreadable or foreign ledger
+              // row is left alone (the profile scrub above is already
+              // addressed to the recipient's own doc only). Broadcasts have
+              // no single recipient to re-prove against and keep the
+              // dead-credential delete.
+              if (approved.recipientUid && typeof ref.get === "function") {
+                const snap = await ref.get();
+                const currentOwner = snap?.data?.()?.userId;
+                if (!snap?.exists || currentOwner !== approved.recipientUid) {
+                  ledgerSkippedRebound += 1;
+                  return;
+                }
+              }
+              ledgerDeleteCount += 1;
+              await ref.delete();
             })
           );
           const pruneFailures = deletions.filter((d) => d.status === "rejected").length;
@@ -522,8 +642,13 @@ export async function sendMulticastFcm(
             console.warn(
               `[FCM Prune] ${pruneFailures}/${result.prunedTokens.length} dead device_tokens ledger deletes failed`
             );
-          } else if (deletions.length > 0) {
-            console.log(`[FCM Prune] Deleted ${deletions.length} dead device_tokens ledger doc(s)`);
+          } else if (ledgerDeleteCount > 0) {
+            console.log(`[FCM Prune] Deleted ${ledgerDeleteCount} dead device_tokens ledger doc(s)`);
+          }
+          if (ledgerSkippedRebound > 0) {
+            console.warn(
+              `[FCM Prune] Skipped ${ledgerSkippedRebound} ledger delete(s): token no longer owned by the recipient`
+            );
           }
         }
       }
@@ -551,7 +676,7 @@ export async function sendMulticastFcm(
 
     // Loop 5: no transport = nothing delivered. Report all-failed so callers
     // (dashboards, retry logic) never celebrate an unsent fan-out.
-    result.failureCount = candidateTokens.length;
+    result.failureCount = candidateTokens.length + overflowTokenCount;
     result.providerFailed = 0;
     if (inbox?.persisted) {
       await updateInboxDelivery({ ref: inbox.ref, uid: approved.recipientUid }, "failed");
@@ -674,6 +799,23 @@ export async function pushToCustomer(
     });
     if (approved.kind !== "customer") {
       throw new Error("pushToCustomer only carries customer account purposes");
+    }
+    // Guest/walk-in sentinel: no readable inbox and no owned devices — refuse
+    // before reading a profile that may not exist, and quarantine instead of
+    // writing users/{sentinel}/notifications nobody can open.
+    if (isGuestOrOwnerlessRecipient(customerId)) {
+      await quarantineGuestRecipient({
+        source: "pushToCustomer",
+        recipientUid: customerId as string,
+        purpose: approved.purpose,
+        payloadType: typeof data?.type === "string" ? data.type : undefined,
+      });
+      if (opts.critical) {
+        throw new Error(
+          "FCM unavailable — critical notification cannot be sent to a guest/ownerless recipient"
+        );
+      }
+      return emptyCustomerPushReport("missing_recipient");
     }
     if (!customerId || !db || typeof db.collection !== "function") {
       if (opts.critical) throw new Error("FCM unavailable — critical notification cannot be sent");

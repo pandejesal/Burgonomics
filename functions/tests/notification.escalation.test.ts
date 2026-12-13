@@ -27,6 +27,14 @@ vi.mock("firebase-functions/v2/firestore", () => ({
     configs.updated.push(cfg);
     return handler;
   },
+  // Transitive imports (e.g. products/stockVersionTrigger via the petpooja
+  // menu-sync webhook) register onDocumentWritten handlers at module scope;
+  // the double must expose it or import of the trigger module fails.
+  onDocumentWritten: (cfg: any, handler: any) => {
+    handlers.created.push(handler);
+    configs.created.push(cfg);
+    return handler;
+  },
 }));
 
 vi.mock("../src/modules/notifications/fcmClient", () => ({

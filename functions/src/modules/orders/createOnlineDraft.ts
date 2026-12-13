@@ -218,7 +218,16 @@ export async function retireOnlineDraft(actorUid: string, raw: unknown) {
     }
     const order = (await tx.get(orderRef)).data();
     if (order) {
-      assertServerOnlineDraft(order, orderId, actorUid);
+      try {
+        assertServerOnlineDraft(order, orderId, actorUid);
+      } catch (error: unknown) {
+        // assertServerOnlineDraft throws a plain 409 ORDER_DRAFT_INVALID;
+        // without this mapping the route mapper would fall through to 503.
+        if ((error as { code?: unknown })?.code === "ORDER_DRAFT_INVALID") {
+          throw new OnlineDraftError(409, "ORDER_DRAFT_INVALID", (error as Error).message);
+        }
+        throw error;
+      }
       if (order.onlineDraft.attemptId !== attemptId) {
         throw new OnlineDraftError(409, "IDEMPOTENCY_CONFLICT", "This draft belongs to a different attempt.");
       }
@@ -311,6 +320,19 @@ export async function createOnlineDraft(actorUid: string, raw: unknown): Promise
         }
         assertServerOnlineDraft(order, input.orderId, actorUid);
         return { ...order.onlineDraftReceipt, replayed: true } as OnlineDraftReceipt;
+      }
+
+      // P2: a tip is never priced into this bill (totals come solely from
+      // computeSnapshotPricing), so accepting one would persist a promised
+      // tip nobody collects. Refuse it explicitly instead. This sits after
+      // the replay checks so a retry of an already-created draft (whose
+      // fingerprint includes tipAmount) can still recover it.
+      if (input.tipAmount !== undefined && input.tipAmount > 0) {
+        throw new OnlineDraftError(
+          422,
+          "TIP_UNSUPPORTED",
+          "Tips cannot be added to an online order. Please remove the tip and retry."
+        );
       }
 
       let storeData: Record<string, any> | null = null;

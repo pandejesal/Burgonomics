@@ -36,6 +36,8 @@ export interface RefundListRow {
     returnedPaise: number;
     outstandingPaise: number;
     fullyReturned: boolean;
+    /** HOW the money went back (customer's choice); absent on legacy rows. */
+    returnMethod?: "upi" | "cash";
   };
 }
 
@@ -91,6 +93,11 @@ function isMachineRefund(row: Record<string, any>): boolean {
   return row.ownership === "machine" || row.source === "order_cancel";
 }
 
+/** Brand admins and support are global (no branch scope); every other staff role is branch-scoped. */
+function isGlobalRefundStaff(caller: StaffCaller | undefined): boolean {
+  return isBrandAdminClaim(caller) || caller?.role === "support";
+}
+
 function isScopeRefusal(err: unknown): boolean {
   const message = String((err as { message?: unknown } | null)?.message ?? "");
   return message.startsWith("Forbidden") || message.startsWith("Unauthorized");
@@ -144,14 +151,27 @@ function displayStatus(value: unknown): string {
   return DISPLAY_STATUSES.has(status) ? status : "UNKNOWN";
 }
 
-function displayCounterReturn(value: unknown): RefundListRow["counterReturn"] {
+function displayCounterReturn(
+  value: unknown,
+  fallbackMethod?: unknown
+): RefundListRow["counterReturn"] {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const row = value as Record<string, any>;
+  // Only the two recorded methods may surface; a corrupt/legacy value is
+  // omitted (the console renders nothing) rather than guessed at. The
+  // top-level refund field is the same write's mirror, used as fallback.
+  const returnMethod =
+    row.returnMethod === "upi" || row.returnMethod === "cash"
+      ? row.returnMethod
+      : fallbackMethod === "upi" || fallbackMethod === "cash"
+        ? fallbackMethod
+        : undefined;
   return {
     outstandingBeforePaise: safePaise(row.outstandingBeforePaise) ?? 0,
     returnedPaise: safePaise(row.returnedPaise) ?? 0,
     outstandingPaise: safePaise(row.outstandingPaise) ?? 0,
     fullyReturned: row.fullyReturned === true,
+    ...(returnMethod ? { returnMethod } : {}),
   };
 }
 
@@ -164,6 +184,8 @@ function displayCounterReturn(value: unknown): RefundListRow["counterReturn"] {
  * writes use (`assertOrderBranchAccess`); a `branchId` in the body is a filter,
  * never a grant, so a cross-branch request simply returns nothing. No gateway
  * id is ever included — a manual counter return carries none by design.
+ * Orphan rows (missing/unresolvable order) are listed only for global
+ * brand/support staff, with `branchId: null`, so they can be disposed.
  */
 export async function listRefundsForStaff(
   params: ListRefundsParams
@@ -232,30 +254,53 @@ export async function listRefundsForStaff(
       lastScannedId = safeText(doc.id) || lastScannedId;
       const raw = ((doc as any).data?.() || {}) as Record<string, any>;
       const orderId = safeText(raw.orderId);
-      if (!orderId) continue;
       const status = displayStatus(raw.status);
       if (requestedStatuses && !requestedStatuses.has(status)) continue;
 
       // Resolve the order branch through the SAME guard refund writes use. A
       // foreign/corrupt row is skipped instead of failing the whole ledger;
       // unexpected I/O errors still propagate.
+      //
+      // Orphans (no orderId, missing order doc, or an order whose branch
+      // cannot be resolved) are the exception: `assertOrderBranchAccess`
+      // throws on an unresolvable branch BEFORE its brand/support bypass, so
+      // relying on it would hide these rows from the very roles who must
+      // dispose of them. Global staff (brand/support) therefore pass an
+      // explicit scoped-role check here, with branchId null; branch-scoped
+      // roles never see them.
       let branchId: string | null | undefined;
+      const globalStaff = isGlobalRefundStaff(caller);
       try {
-        const orderSnap = await db.collection("orders").doc(orderId).get();
-        const order = orderSnap?.exists ? ((orderSnap.data() || {}) as Record<string, any>) : null;
-        if (!order) continue;
-        await assertOrderBranchAccess(caller, order);
-        if (!orderBranches.has(orderId)) {
-          orderBranches.set(orderId, await resolveOrderBranchId(order));
+        if (!orderId) {
+          if (!globalStaff) continue;
+          branchId = null;
+        } else {
+          const orderSnap = await db.collection("orders").doc(orderId).get();
+          const order = orderSnap?.exists ? ((orderSnap.data() || {}) as Record<string, any>) : null;
+          if (!order) {
+            if (!globalStaff) continue;
+            branchId = null;
+          } else {
+            if (!orderBranches.has(orderId)) {
+              orderBranches.set(orderId, await resolveOrderBranchId(order));
+            }
+            const resolvedBranchId = orderBranches.get(orderId);
+            if (!resolvedBranchId) {
+              if (!globalStaff) continue;
+              branchId = null;
+            } else {
+              await assertOrderBranchAccess(caller, order);
+              branchId = resolvedBranchId;
+            }
+          }
         }
-        branchId = orderBranches.get(orderId);
       } catch (err) {
         if (isScopeRefusal(err)) continue;
         throw err;
       }
       if (requestedBranch && branchId !== requestedBranch) continue;
 
-      const counterReturn = displayCounterReturn(raw.counterReturn);
+      const counterReturn = displayCounterReturn(raw.counterReturn, raw.returnMethod);
       refunds.push({
         id: safeText((doc as any).id) || safeText(raw.id),
         orderId,
@@ -335,17 +380,34 @@ export async function disposeRefundRequest(params: DisposeRefundParams) {
       );
     }
     // Staff boundary: resolve the linked order and confine the decision to
-    // the caller's branches. Docs without a resolvable order fail closed for
-    // scoped roles (brand admins and support pass). Passed the transaction so
-    // the branch resolution reads the same consistent view as the decision below.
+    // the caller's branches. Passed the transaction so the branch resolution
+    // reads the same consistent view as the decision below.
+    //
+    // Orphans need an explicit check BEFORE the generic guard:
+    // `assertOrderBranchAccess` throws on a missing/unresolvable branch
+    // before its brand/support bypass, which made orphan rows undisposable
+    // by anyone. Global staff (brand/support) may dispose them; scoped
+    // roles fail closed with 403.
+    const orderId = typeof data.orderId === "string" && data.orderId ? data.orderId : null;
+    const orderRef = orderId ? db.collection("orders").doc(orderId) : null;
+    // Read the order even without a caller: the terminal disposition below
+    // must clear the order markers this row's queue stamped (server-owned),
+    // still before any write in this transaction.
+    let orderSnap: any = orderRef ? await tx.get(orderRef) : null;
     if (caller) {
-      const orderId = typeof data.orderId === "string" ? data.orderId : null;
-      const orderSnap = orderId ? await tx.get(db.collection("orders").doc(orderId)) : null;
-      await assertOrderBranchAccess(
-        caller,
-        orderSnap && orderSnap.exists ? orderSnap.data()! : {},
-        tx
-      );
+      const order = orderSnap && orderSnap.exists ? orderSnap.data()! : null;
+      const resolvedBranchId = order ? await resolveOrderBranchId(order, tx) : null;
+      if (!resolvedBranchId) {
+        if (!isGlobalRefundStaff(caller)) {
+          throw serviceError(
+            "REFUND_DISPOSE_ORPHAN_FORBIDDEN",
+            "Forbidden: only brand or support staff may dispose a refund whose order is missing or has no resolvable branch.",
+            403
+          );
+        }
+      } else {
+        await assertOrderBranchAccess(caller, order!, tx);
+      }
     }
     if (data.status !== "PENDING") {
       const conflict: any = serviceError(
@@ -365,6 +427,43 @@ export async function disposeRefundRequest(params: DisposeRefundParams) {
       },
       updatedAt: FieldValue.serverTimestamp(),
     });
+    // Terminal disposition must also retire the order markers the queue
+    // stamped (`payment.refundStatus = PENDING_APPROVAL`,
+    // `refundObligation.status = QUEUED`): left behind, payoutService blocks
+    // the branch forever on a row that is already REJECTED. Only markers that
+    // reference THIS row (or carry no refundId) and still read as live are
+    // rewritten to the terminal REJECTED marker payout accepts; markers owned
+    // by another request, or an IN_FLIGHT obligation, are left untouched.
+    if (orderRef && orderSnap?.exists) {
+      const order = (orderSnap.data() || {}) as Record<string, any>;
+      const obligation =
+        order.refundObligation && typeof order.refundObligation === "object" && !Array.isArray(order.refundObligation)
+          ? order.refundObligation
+          : null;
+      const obligationRefundId = typeof obligation?.refundId === "string" ? obligation.refundId : "";
+      const obligationStatus = String(obligation?.status || "").toUpperCase();
+      const paymentStatus = String(order.payment?.refundStatus || "").toUpperCase();
+      const staleMarker =
+        paymentStatus === "PENDING_APPROVAL" ||
+        paymentStatus === "PENDING" ||
+        obligationStatus === "QUEUED" ||
+        obligationStatus === "PENDING";
+      if (staleMarker && (obligationRefundId === "" || obligationRefundId === refundId)) {
+        tx.set(
+          orderRef,
+          {
+            payment: { refundStatus: "REJECTED" },
+            refundObligation: {
+              status: "REJECTED",
+              refundId,
+              reason,
+              updatedAt: FieldValue.serverTimestamp(),
+            },
+          },
+          { merge: true }
+        );
+      }
+    }
     return { id: refundId, status: "REJECTED" as const };
   });
 }

@@ -212,6 +212,51 @@ describe("payment/order webhook customer notices (N-08)", () => {
     expect(notice.body).not.toContain("Asha");
     expect(notice.body).not.toContain("pay_n08_fail");
     expect(notice.title).not.toContain("order_n08_fail");
+    // Marker-free decline: the "no money charged" claim is proven for this attempt.
+    expect(notice.body).toContain("No money was charged");
+  });
+
+  it("uses neutral copy when a payment_review reconciliation marker exists", async () => {
+    savedDocs["orders/order_n08_review"] = {
+      id: "order_n08_review",
+      customerId: "cust_n08",
+      paymentStatus: "pending",
+      payment: { razorpayPaymentId: "pay_n08_review" },
+      reconciliation: {
+        state: "payment_review",
+        reason: "confirm_amount_mismatch",
+        razorpayPaymentId: "pay_n08_review",
+      },
+    };
+
+    const call = mockReqRes(failedEvent("evt_n08_review", "order_n08_review", "pay_n08_review"));
+    await handleRazorpayWebhook(call.req, call.res);
+
+    expect(call.out().statusCode).toBe(200);
+    expect(pushToCustomer).toHaveBeenCalledTimes(1);
+    const [notice] = sentNotices();
+    expect(notice.body).not.toContain("No money was charged");
+    expect(notice.body).toContain("checking your payment status");
+  });
+
+  it("uses neutral copy when a capture-fulfilment marker exists", async () => {
+    savedDocs["orders/order_n08_gate"] = {
+      id: "order_n08_gate",
+      customerId: "cust_n08",
+      paymentStatus: "pending",
+      payment: { razorpayPaymentId: "pay_n08_gate" },
+      captureFulfillment: { state: "refunded", paymentId: "pay_n08_gate" },
+      captureFulfillmentState: "refunded",
+    };
+
+    const call = mockReqRes(failedEvent("evt_n08_gate", "order_n08_gate", "pay_n08_gate"));
+    await handleRazorpayWebhook(call.req, call.res);
+
+    expect(call.out().statusCode).toBe(200);
+    expect(pushToCustomer).toHaveBeenCalledTimes(1);
+    const [notice] = sentNotices();
+    expect(notice.body).not.toContain("No money was charged");
+    expect(notice.body).toContain("checking your payment status");
   });
 
   it("classifies a new refund as orderUpdates with targetId = order id", async () => {

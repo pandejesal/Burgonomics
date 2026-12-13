@@ -55,6 +55,25 @@ function asRecord(value: unknown): Record<string, unknown> {
 }
 
 /**
+ * Recovery for a corrupt/missing stored version on an existing doc.
+ * Coercing it to 0 (the absent-doc version) deadlocked the CAS: 0 was the
+ * create sentinel rejected on existing docs, and every other value
+ * mismatched. An existing doc has been written at least once, so its
+ * effective version is 1; a client that reads 1 can then repair the doc
+ * with `expectedVersion: 1` (writing v2), while 0 still conflicts.
+ */
+function resolveStoredVersion(data: Record<string, unknown>, exists: boolean): number {
+  if (!exists) return 0;
+  const version = data.version;
+  return typeof version === "number" &&
+    Number.isFinite(version) &&
+    Number.isInteger(version) &&
+    version >= 0
+    ? version
+    : 1;
+}
+
+/**
  * Normalizes a stored prefs blob. An absent key inherits the documented
  * default; an explicit boolean is always preserved (a stored `false` is a
  * decision, never coerced back to the default).
@@ -356,8 +375,7 @@ export async function getDevicePreferences(input: {
     };
   }
   const data = (snap.data() ?? {}) as Record<string, unknown>;
-  const version =
-    typeof data.version === "number" && data.version >= 0 ? data.version : 0;
+  const version = resolveStoredVersion(data, true);
   return {
     installationId,
     notificationPrefs: normalizeNotificationPrefs(data.notificationPrefs),
@@ -369,7 +387,9 @@ export async function getDevicePreferences(input: {
 /**
  * CAS write for one installation (contract §7). Version is the only ordering:
  * - `expectedVersion: 0` on an absent doc creates at v1; on an existing doc 409.
- * - a matching `expectedVersion` writes version + 1.
+ * - a matching `expectedVersion` writes version + 1. An existing doc with a
+ *   missing/invalid stored version reads as v1 (see `resolveStoredVersion`),
+ *   so `expectedVersion: 1` repairs it by writing a valid v2.
  * - a replayed `mutationId` returns the recorded result without writing.
  *
  * The merge keeps a stored `false` (a partial patch cannot silently re-enable
@@ -396,11 +416,7 @@ export async function updateDevicePreferences(
     const snap = await tx.get(ref);
     const currentData = snap.exists ? (snap.data() ?? {}) : {};
     const currentPrefs = normalizeNotificationPrefs(currentData.notificationPrefs);
-    const hasValidVersion =
-      typeof currentData.version === "number" &&
-      Number.isFinite(currentData.version) &&
-      currentData.version >= 0;
-    const currentVersion = hasValidVersion ? (currentData.version as number) : 0;
+    const currentVersion = resolveStoredVersion(currentData, snap.exists);
 
     const recent: RecentMutation[] = Array.isArray(currentData.recentMutations)
       ? (currentData.recentMutations as RecentMutation[])
@@ -430,11 +446,7 @@ export async function updateDevicePreferences(
       }
     }
 
-    // An existing doc with a missing/non-numeric version coerces to 0 above;
-    // expectedVersion 0 is a create, so it must conflict rather than overwrite.
-    const createOnExistingInvalidVersion =
-      snap.exists && input.expectedVersion === 0 && !hasValidVersion;
-    if (input.expectedVersion !== currentVersion || createOnExistingInvalidVersion) {
+    if (input.expectedVersion !== currentVersion) {
       throw new DevicePrefsVersionConflict({ currentVersion, currentPrefs });
     }
 

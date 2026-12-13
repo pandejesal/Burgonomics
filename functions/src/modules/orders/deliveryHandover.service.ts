@@ -9,10 +9,12 @@ import {
   cashCompletionAuditRecord,
   cashCompletionAuditRef,
   cashCompletionFlagPatch,
+  cashCompletionPendingCorrectionInTx,
   codCompletionSettlementPatch,
   isFirstCashCompletion,
   logCashCompletionAfterStatement,
   type CashCompletionAfterStatement,
+  type CashCompletionPendingCorrection,
 } from "../settlements/cashCompletion";
 import {
   assertDeliveryOrderId, assertDeliveryOtpOrderActive, computeDeliveryOtpHash, DeliveryOtpError,
@@ -133,6 +135,7 @@ export async function verifyDeliveryOtp(params: VerifyDeliveryOtpParams): Promis
   }
   const orderRef = db.collection("orders").doc(orderId);
   let statementFlag: CashCompletionAfterStatement | null = null;
+  let cashPending: CashCompletionPendingCorrection | null = null;
   const outcome = await db.runTransaction(async (transaction) => {
     const snapshot = await transaction.get(orderRef);
     if (!snapshot.exists) throw new DeliveryOtpError("ORDER_NOT_FOUND", "Order not found", 404);
@@ -207,6 +210,11 @@ export async function verifyDeliveryOtp(params: VerifyDeliveryOtpParams): Promis
       } catch (err: any) {
         console.error(`[Settlements] Statement check failed for cash hand-over ${orderRef.id}:`, err?.message || err);
       }
+      try {
+        cashPending = await cashCompletionPendingCorrectionInTx(transaction, order, now, orderRef.id);
+      } catch (err: any) {
+        console.error(`[Settlements] Pending-correction check failed for cash hand-over ${orderRef.id}:`, err?.message || err);
+      }
     }
     transaction.set(orderRef, {
       deliveryOtpAttempts: 0, deliveryOtpLockedUntil: null,
@@ -232,6 +240,7 @@ export async function verifyDeliveryOtp(params: VerifyDeliveryOtpParams): Promis
         cashCompletionAuditRecord(statementFlag)
       );
     }
+    if (cashPending) transaction.set(cashPending.ref, cashPending.data, { merge: true });
     return { kind: "delivered" as const };
   });
   if (outcome.kind === "invalid") {

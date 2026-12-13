@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { allocatePetpoojaTax } from "../src/modules/petpooja/taxAmounts";
+import {
+  InvalidPetpoojaTaxAmountError,
+  allocatePetpoojaTax,
+  sumPetpoojaItemTax,
+} from "../src/modules/petpooja/taxAmounts";
 
 describe("Petpooja minor-unit tax allocation", () => {
   it("conserves an odd-paise total with deterministic row ordering", () => {
@@ -27,5 +31,29 @@ describe("Petpooja minor-unit tax allocation", () => {
     expect(() => allocatePetpoojaTax(1, [])).toThrow();
     expect(() => allocatePetpoojaTax(1, [0])).toThrow();
     expect(() => allocatePetpoojaTax(1, [NaN])).toThrow();
+  });
+});
+
+describe("Petpooja item-tax summation", () => {
+  const itemsWith = (amount: unknown) =>
+    [{ item_tax: [{ id: "gst", amount: amount as string }] }];
+
+  it("sums matching numeric-string and numeric amounts, ignoring other tax ids", () => {
+    expect(sumPetpoojaItemTax([
+      { item_tax: [{ id: "gst", amount: "2.50" }, { id: "other", amount: "999" }] },
+      { item_tax: [{ id: "gst", amount: 0.05 }] },
+    ], "gst")).toBe(2.55);
+  });
+
+  it("rounds 1.005 half-up to paise instead of down via float error", () => {
+    expect(sumPetpoojaItemTax(itemsWith("1.005"), "gst")).toBe(1.01);
+    expect(sumPetpoojaItemTax(itemsWith(1.005), "gst")).toBe(1.01);
+  });
+
+  it("fails closed for NaN, empty, infinite, negative and missing amounts", () => {
+    for (const amount of ["abc", "", "   ", "NaN", "Infinity", "-1", NaN, Infinity, -Infinity, undefined, null]) {
+      expect(() => sumPetpoojaItemTax(itemsWith(amount), "gst"))
+        .toThrow(InvalidPetpoojaTaxAmountError);
+    }
   });
 });

@@ -245,6 +245,69 @@ describe("cash commission (owner decision 2026-12-06)", () => {
     expect(walkInUpi.cashCommissionTotalPaise).toBe(1_123);
   });
 
+  it("pro-rates a partially returned branch-UPI sale's commission and courier recovery", () => {
+    // 20% returned at the till (4,700 of 23,500): the kept ratio 0.8 scales
+    // the courier fee AND the pre-GST food base exactly like cash — gross
+    // collected stays gross, only the shares the branch deducts shrink.
+    const summary = summarizeSettlementOrders(
+      [
+        cashOrder({
+          id: "ord_upi_return_partial",
+          paymentMethod: "upi",
+          customerId: "cust_walkin",
+          counterUpiCollectedPaise: 23_500,
+          refundedTotalPaise: 4_700,
+          pricing: {
+            foodSubtotal: 200,
+            discount: 0,
+            loyaltyDiscount: 0,
+            deliveryFee: 35,
+            grandTotal: 235,
+            split: { courierFeePaise: 3_500, deliverySubsidyPaise: 0 },
+          },
+        }),
+      ],
+      scope
+    );
+    expect(summary.branchUpiOrders).toBe(1);
+    expect(summary.branchUpiCollectedPaise).toBe(23_500);
+    expect(summary.cashCourierFeePaise).toBe(2_800); // 3,500 x 0.8
+    expect(summary.cashCommissionBasePaise).toBe(15_238); // 19,047.619... x 0.8
+    expect(summary.cashCommissionPaise).toBe(762);
+    expect(summary.cashCommissionGstPaise).toBe(137);
+    expect(summary.cashCommissionTotalPaise).toBe(899);
+  });
+
+  it("zeroes a fully returned branch-UPI sale's commission and courier recovery", () => {
+    const summary = summarizeSettlementOrders(
+      [
+        cashOrder({
+          id: "ord_upi_return_full",
+          paymentMethod: "upi",
+          customerId: "cust_walkin",
+          counterUpiCollectedPaise: 23_500,
+          settlementProcessedRefunds: { rf_counter_return: 23_500 },
+          pricing: {
+            foodSubtotal: 200,
+            discount: 0,
+            loyaltyDiscount: 0,
+            deliveryFee: 35,
+            grandTotal: 235,
+            split: { courierFeePaise: 3_500, deliverySubsidyPaise: 0 },
+          },
+        }),
+      ],
+      scope
+    );
+    expect(summary.branchUpiOrders).toBe(1);
+    expect(summary.branchUpiCollectedPaise).toBe(23_500); // gross stays gross
+    expect(summary.cashCourierFeePaise).toBe(0);
+    expect(summary.cashCommissionBasePaise).toBe(0);
+    expect(summary.cashCommissionPaise).toBe(0);
+    expect(summary.cashCommissionGstPaise).toBe(0);
+    expect(summary.cashCommissionTotalPaise).toBe(0);
+  });
+
   it("commissions cash and branch-UPI as ONE monthly counter base, rounded once", () => {
     const summary = summarizeSettlementOrders(
       [

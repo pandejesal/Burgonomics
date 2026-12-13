@@ -951,4 +951,135 @@ describe("Razorpay webhook idempotency (real handler)", () => {
       "[object"
     );
   });
+
+  it("order.paid with amount_paid below the gateway order amount parks instead of recording a full capture", async () => {
+    const payload = {
+      id: "evt_partial_paid_1",
+      event: "order.paid",
+      payload: {
+        order: {
+          entity: {
+            id: "rzp_order_partial_1",
+            amount: 25000,
+            amount_paid: 10000,
+            currency: "INR",
+            created_at: 1704067200,
+            notes: { orderId: "order_replay_1", branchId: "branch_surat_01" },
+            payments: ["pay_partial_1"],
+          },
+        },
+        payment: {
+          entity: {
+            id: "pay_partial_1",
+            amount: 10000,
+            amount_paid: 10000,
+            currency: "INR",
+            created_at: 1706745600,
+            notes: { orderId: "order_replay_1", branchId: "branch_surat_01" },
+          },
+        },
+      },
+    };
+    const call = mockReqRes(payload);
+    await handleRazorpayWebhook(call.req, call.res);
+    expect(call.out().statusCode).toBe(200);
+    expect(savedDocs["orders/order_replay_1"].paymentStatus).toBe("pending");
+    expect(savedDocs["orders/order_replay_1"].status).toBeUndefined();
+    expect(savedDocs["orders/order_replay_1"].payment?.capturedAmountPaise).not.toBe(25000);
+    expect(savedDocs["unmatched_payments/ump_evt_partial_paid_1"]).toMatchObject({
+      status: "needs_review",
+      reason: "confirm_amount_mismatch",
+      partialPayment: true,
+      amountPaidPaise: 10000,
+      orderAmountPaise: 25000,
+      claimedOrderId: "order_replay_1",
+    });
+    expect(savedDocs["orders/order_replay_1"].reconciliation).toMatchObject({
+      state: "payment_review",
+      reason: "confirm_amount_mismatch",
+    });
+  });
+
+  it("order.paid full capture uses the payment created_at (fee month), not the order created_at", async () => {
+    const payload = {
+      id: "evt_full_paid_time_1",
+      event: "order.paid",
+      payload: {
+        order: {
+          entity: {
+            id: "rzp_order_full_time_1",
+            amount: 25000,
+            amount_paid: 25000,
+            currency: "INR",
+            created_at: 1704067200,
+            notes: { orderId: "order_replay_1", branchId: "branch_surat_01" },
+            payments: ["pay_full_time_1"],
+          },
+        },
+        payment: {
+          entity: {
+            id: "pay_full_time_1",
+            amount: 25000,
+            currency: "INR",
+            created_at: 1706745600,
+            notes: { orderId: "order_replay_1", branchId: "branch_surat_01" },
+          },
+        },
+      },
+    };
+    const call = mockReqRes(payload);
+    await handleRazorpayWebhook(call.req, call.res);
+    expect(call.out().statusCode).toBe(200);
+    expect(savedDocs["orders/order_replay_1"].paymentStatus).toBe("completed");
+    expect(savedDocs["orders/order_replay_1"].payment).toMatchObject({
+      razorpayPaymentId: "pay_full_time_1",
+      capturedAmountPaise: 25000,
+      gatewayCreatedAtMs: 1706745600000,
+    });
+    expect(savedDocs["orders/order_replay_1"]["payment.gatewayCreatedAtMs"]).toBe(1706745600000);
+  });
+
+  it("later payment.captured corrects an over-stated order.paid capture without regressing later status", async () => {
+    savedDocs["orders/order_partial_corr_1"] = {
+      id: "order_partial_corr_1",
+      branchId: "branch_surat_01",
+      pricing: { grandTotal: 250 },
+      paymentStatus: "completed",
+      status: { code: "PREPARING", label: "Preparing", kind: "upcoming", terminal: false },
+      payment: {
+        status: "completed",
+        razorpayPaymentId: "pay_corr_1",
+        capturedAmountPaise: 25000,
+        gatewayCreatedAtMs: 1704067200000,
+      },
+      "payment.capturedAmountPaise": 25000,
+      "payment.gatewayCreatedAtMs": 1704067200000,
+      "payment.razorpayPaymentId": "pay_corr_1",
+    };
+    const payload = {
+      id: "evt_corr_cap_1",
+      event: "payment.captured",
+      payload: {
+        payment: {
+          entity: {
+            id: "pay_corr_1",
+            amount: 10000,
+            currency: "INR",
+            created_at: 1706745600,
+            notes: { orderId: "order_partial_corr_1", branchId: "branch_surat_01" },
+          },
+        },
+      },
+    };
+    const call = mockReqRes(payload);
+    await handleRazorpayWebhook(call.req, call.res);
+    expect(call.out().statusCode).toBe(200);
+    const order = savedDocs["orders/order_partial_corr_1"];
+    expect(order.status).toMatchObject({ code: "PREPARING" });
+    expect(order.payment.capturedAmountPaise).toBe(10000);
+    expect(order["payment.capturedAmountPaise"]).toBe(10000);
+    expect(order.payment.gatewayCreatedAtMs).toBe(1706745600000);
+    expect(order["payment.gatewayCreatedAtMs"]).toBe(1706745600000);
+    expect(savedDocs["unmatched_payments/ump_evt_corr_cap_1"]).toBeUndefined();
+  });
 });

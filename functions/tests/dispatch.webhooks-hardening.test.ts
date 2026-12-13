@@ -204,6 +204,45 @@ describe("dispatch webhook hardening (findings 3, 8, 10, 16)", () => {
     expect(keysWithPrefix("unmatched_dispatch_events/")).toHaveLength(1);
   });
 
+  it("settles a COD cash order on provider DELIVERED: collection stamp + pending correction, idempotent", async () => {
+    seedOrder("ord_cod_delivered", {
+      deliveryStatus: "in_transit",
+      dispatchProvider: "borzo",
+      dispatchOrderId: "BZ-COD-1",
+      branchId: "b1",
+      paymentChannel: "cash",
+      paymentMethod: "cod",
+      paymentStatus: "pending",
+      payment: { method: "cod", status: "pending" },
+      cashDuePaise: 10900,
+      settlementEffectiveAtMs: Date.now() - 86_400_000,
+    });
+    savedDocs["dispatch_order_map/BZ-COD-1"] = { orderId: "ord_cod_delivered", provider: "borzo" };
+
+    const payload = { event: "DELIVERED", order_id: "BZ-COD-1", timestamp: Date.now() };
+    const raw = JSON.stringify(payload);
+    await handleDispatchWebhook("borzo", raw, borzoSig(raw), payload);
+
+    const doc = docOf("ord_cod_delivered");
+    expect(doc.deliveryStatus).toBe("delivered");
+    expect(doc.cashCollectedPaise).toBe(10900);
+    expect(doc.paymentStatus).toBe("paid");
+    expect(typeof doc.cashCompletedAtMs).toBe("number");
+    expect(doc.settlementEffectiveAtMs).toBe(doc.cashCompletedAtMs);
+    expect(doc.receiptEvidence).toMatchObject({ kind: "cash", paise: 10900, by: "server" });
+    expect(doc.payment).toMatchObject({ method: "cod", status: "completed", cashCollectedPaise: 10900 });
+    const monthKey = new Date(doc.cashCompletedAtMs).toISOString().slice(0, 7);
+    expect(savedDocs[`settlement_versions/b1_${monthKey}`]?.pendingCorrections?.ord_cod_delivered).toMatchObject({ tender: "cash" });
+
+    // A distinct redelivery of the same completion must not restamp/re-audit.
+    const firstCompletedAtMs = doc.cashCompletedAtMs;
+    const payload2 = { event: "DELIVERED", order_id: "BZ-COD-1", timestamp: Date.now() + 1000, note: "redelivery-check" };
+    const raw2 = JSON.stringify(payload2);
+    await handleDispatchWebhook("borzo", raw2, borzoSig(raw2), payload2);
+    expect(docOf("ord_cod_delivered").cashCompletedAtMs).toBe(firstCompletedAtMs);
+    expect(docOf("ord_cod_delivered").cashCollectedPaise).toBe(10900);
+  });
+
   it("parks a hint for an order with no dispatch binding (unbound_order) and never flips its state (finding 8)", async () => {
     seedOrder("ord_unbound", { deliveryStatus: "ready" });
 

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 /** Server-created online drafts: no client-priced order may reach Razorpay. */
@@ -88,7 +89,7 @@ vi.mock("../src/modules/payments/razorpayClient", () => ({
   getRazorpayKeyId: () => "rzp_live_unittest",
 }));
 
-import { createOnlineDraft } from "../src/modules/orders/createOnlineDraft";
+import { createOnlineDraft, onlineDraftBindingHash, retireOnlineDraft } from "../src/modules/orders/createOnlineDraft";
 import { handleCreateOnlineDraft } from "../src/modules/orders/createOnlineDraftRoute";
 import { createPaymentOrder } from "../src/modules/payments/razorpay.service";
 import { bumpOrderStatus } from "../src/modules/orders/orderStatus";
@@ -333,6 +334,60 @@ describe("server online draft creation", () => {
     expect(status).toHaveBeenCalledWith(409);
     expect(json.mock.calls[0][0].code).toBe("STORE_CLOSED");
     expect(h.docs.has(`orders/${ORDER}`)).toBe(false);
+  });
+
+  it("rejects a non-zero tip explicitly instead of persisting it unpriced", async () => {
+    const { status, json } = await create(request({ tipAmount: 10 }));
+    expect(status).toHaveBeenCalledWith(422);
+    expect(json.mock.calls[0][0]).toMatchObject({ code: "TIP_UNSUPPORTED" });
+    expect(h.docs.has(`orders/${ORDER}`)).toBe(false);
+    const ok = await create(request({ tipAmount: 0 }));
+    expect(ok.status).toHaveBeenCalledWith(201);
+    expect(h.docs.get(`orders/${ORDER}`).tipAmount).toBe(0);
+  });
+
+  it("still replays a legacy draft created with a tip (tip check sits after replay)", async () => {
+    const canonicalize = (value: any): any => Array.isArray(value)
+      ? value.map(canonicalize)
+      : value && typeof value === "object"
+        ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, canonicalize(value[key])]))
+        : value;
+    const fingerprint = createHash("sha256").update(JSON.stringify(canonicalize({
+      actorUid: CUSTOMER, orderId: ORDER, attemptId: "attempt_online_1", storeId: "s1",
+      orderType: "takeaway", items: [{ productId: "p1", quantity: 1 }], tipAmount: 10,
+    }))).digest("hex");
+    const placedStatus = { code: "PLACED", label: "Order placed", kind: "upcoming", terminal: false };
+    const receipt = { orderId: ORDER, attemptId: "attempt_online_1", replayed: false, amountPaise: 11500, totals: { grandTotal: 115 }, status: placedStatus };
+    const legacy: Record<string, any> = {
+      id: ORDER, orderId: ORDER, customerId: CUSTOMER, userId: CUSTOMER, branchId: "branch_a", storeId: "s1",
+      orderType: "takeaway", fulfillment: "takeaway", fulfillmentType: "takeaway",
+      status: placedStatus, paymentMethod: "online", paymentStatus: "pending",
+      payment: { method: "online", label: "Pay Online", status: "pending" },
+      items: [{ lineId: `line_online_${ORDER}_1`, id: "p1", productId: "p1", storeId: "s1", name: "Burger", unitPrice: 100, price: 100, quantity: 1, modifiers: [], availability: "available" }],
+      tipAmount: 10, pricing: { grandTotal: 115 }, totals: { grandTotal: 115 },
+      checkoutFingerprint: fingerprint, onlineDraftReceipt: receipt,
+    };
+    legacy.onlineDraft = {
+      version: 1, source: "server_online_draft", orderId: ORDER, customerId: CUSTOMER,
+      attemptId: "attempt_online_1", requestHash: onlineDraftBindingHash(legacy), paymentStarted: false, createdAtMs: 1,
+    };
+    h.docs.set(`orders/${ORDER}`, legacy);
+    const replay = await create(request({ tipAmount: 10 }));
+    expect(replay.status).toHaveBeenCalledWith(200);
+    expect(replay.json.mock.calls[0][0]).toMatchObject({ orderId: ORDER, replayed: true });
+  });
+
+  it("maps retire of a non-server draft to 409 ORDER_DRAFT_INVALID, not 503", async () => {
+    h.docs.set(`orders/${ORDER}`, {
+      customerId: CUSTOMER, userId: CUSTOMER, branchId: "branch_a", orderType: "takeaway",
+      status: { code: "PLACED" }, paymentMethod: "online", paymentStatus: "pending",
+      payment: { method: "online", status: "pending" }, items: [{ productId: "p1", quantity: 1 }],
+    });
+    await expect(retireOnlineDraft(CUSTOMER, { operation: "retire", orderId: ORDER, attemptId: "attempt_online_1" }))
+      .rejects.toMatchObject({ statusCode: 409, code: "ORDER_DRAFT_INVALID" });
+    const { status, json } = await create({ operation: "retire", orderId: ORDER, attemptId: "attempt_online_1" });
+    expect(status).toHaveBeenCalledWith(409);
+    expect(json.mock.calls[0][0]).toMatchObject({ code: "ORDER_DRAFT_INVALID" });
   });
 });
 

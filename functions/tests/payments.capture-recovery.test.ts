@@ -32,6 +32,10 @@ const { mockDb, docs, writeLog, control, snapshots } = vi.hoisted(() => {
   const control: any = {
     refundPosts: [] as any[],
     refundFailuresRemaining: 0,
+    /** Gateway refund status the POST seam answers with ("processed" | "pending"). */
+    refundGatewayStatus: "processed",
+    /** Pins the minted refund id (a pending replay must return the SAME id). */
+    refundIdOverride: null as string | null,
     /** Runs INSIDE the window between the pending write and the refund POST. */
     crashBeforeRefundPost: false,
     /** Runs before a product read (a real interleave point for racing). */
@@ -53,11 +57,19 @@ const { mockDb, docs, writeLog, control, snapshots } = vi.hoisted(() => {
     return {
       id,
       path,
-      get: async () => ({
-        exists: docs.has(path),
-        data: () => (docs.has(path) ? JSON.parse(JSON.stringify(docs.get(path))) : undefined),
-        ref: docRef(col, id),
-      }),
+      get: async () => {
+        // Interleave seam: runs once, inside the slow owner's catalogue read.
+        if (col === "products" && control.onProductRead) {
+          const hook = control.onProductRead;
+          control.onProductRead = null;
+          await hook();
+        }
+        return {
+          exists: docs.has(path),
+          data: () => (docs.has(path) ? JSON.parse(JSON.stringify(docs.get(path))) : undefined),
+          ref: docRef(col, id),
+        };
+      },
       set: async (data: any, opts?: any) => {
         // The crash seam: the state IS persisted, then the process dies before
         // the refund POST runs. This is the exact "refund_pending, no money"
@@ -161,6 +173,16 @@ const { mockDb, docs, writeLog, control, snapshots } = vi.hoisted(() => {
         const result = await fn(tx);
         if ([...reads.entries()].some(([p, v]) => JSON.stringify(docs.get(p) ?? null) !== v)) continue;
         for (const w of writes) applyWrite(w.path, w.data, w.merge);
+        // Same crash seam as the direct `set` path: the refund_pending write
+        // is durable, then the process dies before the refund POST.
+        if (
+          control.crashBeforeRefundPost &&
+          writes.some(
+            (w) => w.path.startsWith("orders/") && w.data?.captureFulfillment?.state === "refund_pending"
+          )
+        ) {
+          throw new Error("PROCESS_CRASHED_BEFORE_REFUND");
+        }
         return result;
       }
       const err: any = new Error("ABORTED");
@@ -245,6 +267,8 @@ import {
 import { handleRazorpayWebhook } from "../src/modules/payments/webhookHandler";
 import { recoverStuckCaptureFulfilments } from "../src/modules/payments/captureRecovery";
 import {
+  guardCaptureFulfillment,
+  CAPTURE_GATE_LEASE_MS,
   CAPTURE_GATE_MAX_ATTEMPTS,
   CAPTURE_RECOVERY_AFTER_MS,
 } from "../src/modules/payments/captureFulfillment";
@@ -341,6 +365,8 @@ beforeEach(() => {
   snapshots.length = 0;
   control.refundPosts = [];
   control.refundFailuresRemaining = 0;
+  control.refundGatewayStatus = "processed";
+  control.refundIdOverride = null;
   control.crashBeforeRefundPost = false;
   control.onProductRead = null;
   control.gateway = {};
@@ -361,10 +387,10 @@ beforeEach(() => {
       throw new Error("gateway refund exploded (transient)");
     }
     return {
-      id: `rfnd_rec_${paymentId}`,
+      id: control.refundIdOverride ?? `rfnd_rec_${paymentId}`,
       payment_id: paymentId,
       amount: body.amount ?? 10000,
-      status: "processed",
+      status: control.refundGatewayStatus ?? "processed",
     };
   });
 });
@@ -540,6 +566,189 @@ describe("recovery: a transient refund failure is RETRYABLE", () => {
     expect(orderOf("ord_wh_retry")!.status.code).not.toBe("CONFIRMED");
     expect(status).toBe(200);
     void body;
+  });
+});
+
+describe("recovery: a gateway-PENDING compensation refund stays refund_pending", () => {
+  /** A lane waiting on an ACCEPTED gateway refund (id + marker), lease stale. */
+  const seedGatewayPendingLane = (
+    orderId: string,
+    gatewayOrderId: string,
+    paymentId: string,
+    pendingRefundId: string,
+    attempts = 1
+  ) => {
+    seedPaidOrder(orderId, gatewayOrderId, paymentId);
+    docs.set("products/p1", { id: "p1", name: "Burger", price: 100, inStock: false });
+    const order = docs.get(`orders/${orderId}`);
+    docs.set(`orders/${orderId}`, {
+      ...order,
+      captureFulfillment: {
+        state: "refund_pending",
+        paymentId,
+        atMs: Date.now() - CAPTURE_RECOVERY_AFTER_MS - 60_000,
+        attempts,
+        detail: "p1",
+        reason: "item_unavailable",
+        refundId: pendingRefundId,
+        lastError: `gateway_pending:${pendingRefundId}`,
+      },
+      captureFulfillmentState: "refund_pending",
+    });
+  };
+
+  const ageLane = (orderId: string) => {
+    const order = docs.get(`orders/${orderId}`);
+    docs.set(`orders/${orderId}`, {
+      ...order,
+      captureFulfillment: {
+        ...order.captureFulfillment,
+        atMs: Date.now() - CAPTURE_RECOVERY_AFTER_MS - 60_000,
+      },
+    });
+  };
+
+  it("first pass: a gateway pending answer leaves refund_pending (never refund_failed) with its refund id", async () => {
+    seedPaidOrder("ord_gw_pending", "rzp_gw_pending", "pay_gw_pending");
+    docs.set("products/p1", { id: "p1", name: "Burger", price: 100, inStock: false });
+    control.refundGatewayStatus = "pending";
+    __setPaymentsFetchForTests(async () => ({
+      id: "pay_gw_pending",
+      order_id: "rzp_gw_pending",
+      amount: 10000,
+      currency: "INR",
+      status: "captured",
+      notes: { orderId: "ord_gw_pending" },
+    }));
+
+    let err: any = null;
+    try {
+      await verifyPayment(
+        {
+          orderId: "ord_gw_pending",
+          razorpayOrderId: "rzp_gw_pending",
+          razorpayPaymentId: "pay_gw_pending",
+          razorpaySignature: signVerify("rzp_gw_pending", "pay_gw_pending"),
+        },
+        { uid: "cust_rec" }
+      );
+    } catch (e) {
+      err = e;
+    }
+
+    // Retryable, not the failure copy and NOT a confirmation.
+    expect(err).toMatchObject({ statusCode: 202, code: "CAPTURE_REFUND_PENDING" });
+    expect(refundPostCount()).toBe(1);
+    expect(orderOf("ord_gw_pending")!.status.code).not.toBe("CONFIRMED");
+    expect(orderOf("ord_gw_pending")!.captureFulfillmentState).toBe("refund_pending");
+    expect(orderOf("ord_gw_pending")!.captureFulfillment).toMatchObject({
+      state: "refund_pending",
+      paymentId: "pay_gw_pending",
+      attempts: 1,
+      refundId: "rfnd_rec_pay_gw_pending",
+      lastError: "gateway_pending:rfnd_rec_pay_gw_pending",
+    });
+    // The pending lane was never clobbered with `refund_failed`.
+    expect(
+      writeLog.filter(
+        (w) =>
+          w.path === "orders/ord_gw_pending" &&
+          w.data?.captureFulfillment?.state === "refund_failed"
+      )
+    ).toHaveLength(0);
+  });
+
+  it("repeated no-op probes burn NO attempts and never exhaust the lane", async () => {
+    seedGatewayPendingLane(
+      "ord_gw_probe",
+      "rzp_gw_probe",
+      "pay_gw_probe",
+      "rfnd_rec_pay_gw_probe",
+      1
+    );
+    control.refundGatewayStatus = "pending";
+
+    for (let tick = 0; tick < 3; tick++) {
+      const stats = await recoverStuckCaptureFulfilments();
+      expect(stats.refunded).toBe(0);
+      expect(stats.escalated).toBe(0);
+      expect(orderOf("ord_gw_probe")!.captureFulfillmentState).toBe("refund_pending");
+      expect(orderOf("ord_gw_probe")!.captureFulfillment).toMatchObject({
+        state: "refund_pending",
+        attempts: 1,
+        refundId: "rfnd_rec_pay_gw_probe",
+      });
+      ageLane("ord_gw_probe");
+    }
+    // Replays of the same pending refund do not re-POST at the gateway.
+    expect(refundPostCount()).toBeLessThanOrEqual(1);
+  });
+
+  it("a pending refund that has SETTLED resumes to refunded without burning an attempt", async () => {
+    seedGatewayPendingLane(
+      "ord_gw_settle",
+      "rzp_gw_settle",
+      "pay_gw_settle",
+      "rfnd_rec_pay_gw_settle",
+      2
+    );
+    // The probe now replays the settled refund (same id, processed).
+    control.refundGatewayStatus = "processed";
+
+    const stats = await recoverStuckCaptureFulfilments();
+    expect(stats.refunded).toBe(1);
+    expect(orderOf("ord_gw_settle")!.captureFulfillment).toMatchObject({
+      state: "refunded",
+      attempts: 2,
+    });
+    expect(orderOf("ord_gw_settle")!.status.code).not.toBe("CONFIRMED");
+  });
+
+  it("after a BANK failure a fresh pending refund charges exactly one attempt and stays resumable", async () => {
+    seedGatewayPendingLane(
+      "ord_gw_bankfail",
+      "rzp_gw_bankfail",
+      "pay_gw_bankfail",
+      "rfnd_rec_pay_gw_bankfail_old",
+      1
+    );
+    // The old pending refund failed at the bank (its reservation was released
+    // by the refund.failed webhook): the resume POSTs a NEW refund, which the
+    // gateway again accepts as pending under a NEW id.
+    control.refundGatewayStatus = "pending";
+
+    const stats = await recoverStuckCaptureFulfilments();
+    expect(stats.refunded).toBe(0);
+    expect(orderOf("ord_gw_bankfail")!.captureFulfillment).toMatchObject({
+      state: "refund_pending",
+      attempts: 2,
+      refundId: "rfnd_rec_pay_gw_bankfail",
+      lastError: "gateway_pending:rfnd_rec_pay_gw_bankfail",
+    });
+  });
+
+  it("after a bank failure a FAILED re-POST is a counted, retryable refund_failed — then lands", async () => {
+    seedGatewayPendingLane(
+      "ord_gw_bankfail2",
+      "rzp_gw_bankfail2",
+      "pay_gw_bankfail2",
+      "rfnd_rec_pay_gw_bankfail2_old",
+      1
+    );
+    control.refundFailuresRemaining = 1;
+
+    const first = await recoverStuckCaptureFulfilments();
+    expect(first.refunded).toBe(0);
+    expect(first.retried).toBe(1);
+    expect(orderOf("ord_gw_bankfail2")!.captureFulfillment).toMatchObject({
+      state: "refund_failed",
+      attempts: 2,
+    });
+
+    const second = await recoverStuckCaptureFulfilments();
+    expect(second.refunded).toBe(1);
+    expect(orderOf("ord_gw_bankfail2")!.captureFulfillment.state).toBe("refunded");
+    expect(orderOf("ord_gw_bankfail2")!.status.code).not.toBe("CONFIRMED");
   });
 });
 
@@ -1117,5 +1326,104 @@ describe("recovery: a compensated or recovered capture settles its coupon", () =
       state: "review",
     });
     expect(docs.get("coupon_obligations/ord_rec_exh")!.status).toBe("flagged");
+  });
+});
+
+// ===========================================================================
+// FENCING: a slow claim owner superseded by a takeover (new claim token)
+// cannot overwrite the takeover's verdict, cannot re-arm confirm with
+// `fulfillable`, and cannot issue a second refund. Its gate writes land
+// nowhere and its outcome is retryable `pending`.
+// ===========================================================================
+describe("capture gate fencing: stale owner after takeover", () => {
+  const runStaleOwnerScenario = async (opts: {
+    orderId: string;
+    gatewayOrderId: string;
+    paymentId: string;
+    /** Catalogue state the stale owner reads AFTER the takeover completes. */
+    staleReadsInStock: boolean;
+  }) => {
+    seedPaidOrder(opts.orderId, opts.gatewayOrderId, opts.paymentId);
+    docs.set("products/p1", { id: "p1", name: "Burger", price: 100, inStock: true });
+    const tokens = { stale: "", takeover: "" };
+    control.onProductRead = async () => {
+      tokens.stale = orderOf(opts.orderId)!.captureFulfillment.capturedClaimToken;
+      expect(tokens.stale).toBeTruthy();
+      // The stale owner's lease expires; the item is 86'd; a takeover claims,
+      // decides, and refunds — all while the stale owner is still reading.
+      const cur = docs.get(`orders/${opts.orderId}`);
+      docs.set(`orders/${opts.orderId}`, {
+        ...cur,
+        captureFulfillment: {
+          ...cur.captureFulfillment,
+          atMs: Date.now() - CAPTURE_GATE_LEASE_MS - 1_000,
+        },
+      });
+      docs.set("products/p1", { id: "p1", name: "Burger", price: 100, inStock: false });
+      const takeover = await guardCaptureFulfillment({
+        orderRef: mockDb.collection("orders").doc(opts.orderId),
+        orderId: opts.orderId,
+        razorpayPaymentId: opts.paymentId,
+        razorpayOrderId: opts.gatewayOrderId,
+        orderData: orderOf(opts.orderId),
+        capturedAmountPaise: 10000,
+      });
+      expect(takeover.outcome).toBe("refunded");
+      tokens.takeover = orderOf(opts.orderId)!.captureFulfillment.capturedClaimToken;
+      expect(tokens.takeover).toBeTruthy();
+      expect(tokens.takeover).not.toBe(tokens.stale);
+      // The catalogue state the stale owner will observe on release.
+      docs.set("products/p1", {
+        id: "p1",
+        name: "Burger",
+        price: 100,
+        inStock: opts.staleReadsInStock,
+      });
+    };
+    const stale = await guardCaptureFulfillment({
+      orderRef: mockDb.collection("orders").doc(opts.orderId),
+      orderId: opts.orderId,
+      razorpayPaymentId: opts.paymentId,
+      razorpayOrderId: opts.gatewayOrderId,
+      orderData: orderOf(opts.orderId),
+      capturedAmountPaise: 10000,
+    });
+    return { stale, tokens };
+  };
+
+  it("stale owner cannot overwrite a takeover's refunded state with fulfillable or re-arm confirm", async () => {
+    const { stale, tokens } = await runStaleOwnerScenario({
+      orderId: "ord_fence_fulfillable",
+      gatewayOrderId: "rzp_fence_fulfillable",
+      paymentId: "pay_fence_fulfillable",
+      staleReadsInStock: true,
+    });
+    // Fenced out: retryable pending, never fulfillable/confirmable.
+    expect(stale).toEqual({ outcome: "pending" });
+    expect(orderOf("ord_fence_fulfillable")!.captureFulfillment).toMatchObject({
+      state: "refunded",
+      paymentId: "pay_fence_fulfillable",
+      capturedClaimToken: tokens.takeover,
+    });
+    expect(orderOf("ord_fence_fulfillable")!.status.code).not.toBe("CONFIRMED");
+    expect(refundPostCount()).toBe(1);
+  });
+
+  it("stale owner cannot refund again after a takeover refunded", async () => {
+    const { stale, tokens } = await runStaleOwnerScenario({
+      orderId: "ord_fence_refund",
+      gatewayOrderId: "rzp_fence_refund",
+      paymentId: "pay_fence_refund",
+      staleReadsInStock: false,
+    });
+    // Its refund_pending write was fenced, so no second POST ever left.
+    expect(stale).toEqual({ outcome: "pending" });
+    expect(refundPostCount()).toBe(1);
+    expect(refundLedgerKeys()).toHaveLength(1);
+    expect(orderOf("ord_fence_refund")!.captureFulfillment).toMatchObject({
+      state: "refunded",
+      capturedClaimToken: tokens.takeover,
+    });
+    expect(orderOf("ord_fence_refund")!.status.code).not.toBe("CONFIRMED");
   });
 });

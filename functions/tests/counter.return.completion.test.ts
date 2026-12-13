@@ -282,7 +282,13 @@ describe("POST /refunds/markCounterReturn — service contract", () => {
     expect(h.audits).toHaveLength(1);
 
     // Distinct amount from the SAME state is a distinct action, not a replay.
-    const extra = await markCounterUpiReturn({ refundId: REFUND_ID, returnedPaise: 100, method: "upi", caller: staff });
+    const extra = await markCounterUpiReturn({
+      refundId: REFUND_ID,
+      returnedPaise: 100,
+      method: "upi",
+      expectedOutstandingPaise: 8_400,
+      caller: staff,
+    });
     expect(extra).toMatchObject({
       outstandingBeforePaise: 8_400,
       outstandingPaise: 8_300,
@@ -406,6 +412,7 @@ describe("POST /refunds/markCounterReturn — service contract", () => {
       refundId: REFUND_ID,
       returnedPaise: 12_500,
       method: "cash",
+      expectedOutstandingPaise: 22_500,
       caller: { ...staff, uid: "staff_2" },
     });
     expect(second).toMatchObject({ returnMethod: "cash" });
@@ -483,6 +490,158 @@ describe("POST /refunds/markCounterReturn — service contract", () => {
     expect(h.audits).toHaveLength(0);
   });
 
+  it("dedupes an immediate stateless retry via current outstanding + amount, without double-applying", async () => {
+    seed();
+    const input = { refundId: REFUND_ID, returnedPaise: 2_500, method: "upi" as const, caller: staff };
+    const first = await markCounterUpiReturn(input);
+    const refundBefore = structuredClone(h.refunds.get(REFUND_ID));
+    const orderBefore = structuredClone(h.orders.get(ORDER_ID));
+
+    // No expected state: outstanding is now 8_400, +2_500 = 10_900, exactly
+    // the recorded history key — a replay, not a second 2_500 hand-back.
+    const retry = await markCounterUpiReturn(input);
+    expect(retry).toEqual(first);
+    expect(h.refunds.get(REFUND_ID)).toEqual(refundBefore);
+    expect(h.orders.get(ORDER_ID)).toEqual(orderBefore);
+    expect(h.orders.get(ORDER_ID).refundedTotalPaise).toBe(2_500);
+    expect(h.audits).toHaveLength(1);
+  });
+
+  it("requires explicit state (400) for a stateless non-replay after a prior return, then applies with it", async () => {
+    seed();
+    await markCounterUpiReturn({
+      refundId: REFUND_ID,
+      returnedPaise: 2_500,
+      method: "upi",
+      caller: staff,
+    });
+    const refundBefore = structuredClone(h.refunds.get(REFUND_ID));
+    const orderBefore = structuredClone(h.orders.get(ORDER_ID));
+
+    // 8_400 + 100 matches no history entry: indistinguishable from a retry,
+    // so refuse (400) rather than risk applying twice.
+    await expect(
+      markCounterUpiReturn({ refundId: REFUND_ID, returnedPaise: 100, method: "upi", caller: staff })
+    ).rejects.toMatchObject({ code: "COUNTER_RETURN_EXPECTED_STATE_REQUIRED", statusCode: 400 });
+    expect(h.refunds.get(REFUND_ID)).toEqual(refundBefore);
+    expect(h.orders.get(ORDER_ID)).toEqual(orderBefore);
+    expect(h.audits).toHaveLength(1);
+
+    const applied = await markCounterUpiReturn({
+      refundId: REFUND_ID,
+      returnedPaise: 100,
+      method: "upi",
+      expectedOutstandingPaise: 8_400,
+      caller: staff,
+    });
+    expect(applied).toMatchObject({ outstandingBeforePaise: 8_400, outstandingPaise: 8_300 });
+    expect(h.orders.get(ORDER_ID).refundedTotalPaise).toBe(2_600);
+    expect(h.audits).toHaveLength(2);
+  });
+
+  it("requires explicit state for a delayed stateless retry; the explicit original state then replays", async () => {
+    seed();
+    const input = { refundId: REFUND_ID, returnedPaise: 2_500, method: "upi" as const, caller: staff };
+    const first = await markCounterUpiReturn(input);
+    await markCounterUpiReturn({
+      refundId: REFUND_ID,
+      returnedPaise: 100,
+      method: "upi",
+      expectedOutstandingPaise: 8_400,
+      caller: staff,
+    });
+
+    // Candidate is now 8_300 + 2_500 = 10_800 — no exact match for the
+    // delayed retry of the first request, so stateless must refuse.
+    await expect(markCounterUpiReturn(input)).rejects.toMatchObject({
+      code: "COUNTER_RETURN_EXPECTED_STATE_REQUIRED",
+      statusCode: 400,
+    });
+    const replay = await markCounterUpiReturn({
+      ...input,
+      expectedOutstandingPaise: first.outstandingBeforePaise,
+    });
+    expect(replay).toEqual(first);
+    expect(h.orders.get(ORDER_ID).refundedTotalPaise).toBe(2_600);
+    expect(h.audits).toHaveLength(2);
+  });
+
+  it("replays a legacy marker at its RECORDED state, stateless and explicit, writing nothing", async () => {
+    seed({
+      status: "COMPLETED",
+      amountPaise: 2_500,
+      counterReturn: {
+        outstandingBeforePaise: 10_900,
+        returnedPaise: 2_500,
+        returnMethod: "upi",
+        outstandingPaise: 8_400,
+        fullyReturned: false,
+      },
+    });
+    h.orders.get(ORDER_ID).refundedTotalPaise = 2_500;
+    h.orders.get(ORDER_ID).refundLedger = { [REFUND_ID]: 2_500 };
+    const refundBefore = structuredClone(h.refunds.get(REFUND_ID));
+    const orderBefore = structuredClone(h.orders.get(ORDER_ID));
+
+    const stateless = await markCounterUpiReturn({
+      refundId: REFUND_ID,
+      returnedPaise: 2_500,
+      method: "upi",
+      caller: staff,
+    });
+    expect(stateless).toMatchObject({
+      outstandingBeforePaise: 10_900,
+      outstandingPaise: 8_400,
+      fullyReturned: false,
+    });
+    const explicit = await markCounterUpiReturn({
+      refundId: REFUND_ID,
+      returnedPaise: 2_500,
+      method: "upi",
+      expectedOutstandingPaise: 10_900,
+      caller: staff,
+    });
+    expect(explicit).toEqual(stateless);
+    expect(h.refunds.get(REFUND_ID)).toEqual(refundBefore);
+    expect(h.orders.get(ORDER_ID)).toEqual(orderBefore);
+    expect(h.audits).toHaveLength(0);
+  });
+
+  it("refuses a legacy marker with no recorded state instead of echoing the client-supplied state", async () => {
+    seed({
+      status: "COMPLETED",
+      amountPaise: 2_500,
+      counterReturn: {
+        // outstandingBeforePaise deliberately absent — only the marker's own
+        // recorded value may be reported, never the caller's claim.
+        returnedPaise: 2_500,
+        returnMethod: "upi",
+        outstandingPaise: 8_400,
+        fullyReturned: false,
+      },
+    });
+    h.orders.get(ORDER_ID).refundedTotalPaise = 2_500;
+    h.orders.get(ORDER_ID).refundLedger = { [REFUND_ID]: 2_500 };
+    const refundBefore = structuredClone(h.refunds.get(REFUND_ID));
+    const orderBefore = structuredClone(h.orders.get(ORDER_ID));
+
+    await expect(
+      markCounterUpiReturn({
+        refundId: REFUND_ID,
+        returnedPaise: 2_500,
+        method: "upi",
+        expectedOutstandingPaise: 10_900,
+        caller: staff,
+      })
+    ).rejects.toMatchObject({ code: "COUNTER_RETURN_STATE_MISMATCH", statusCode: 409 });
+    await expect(
+      markCounterUpiReturn({ refundId: REFUND_ID, returnedPaise: 2_500, method: "upi", caller: staff })
+    ).rejects.toMatchObject({ code: "COUNTER_RETURN_STATE_MISMATCH", statusCode: 409 });
+    expect(h.refunds.get(REFUND_ID)).toEqual(refundBefore);
+    expect(h.orders.get(ORDER_ID)).toEqual(orderBefore);
+    expect(h.audits).toHaveLength(0);
+  });
+
   it("enforces branch scope on the linked order", async () => {
     seed();
     await expect(
@@ -544,6 +703,7 @@ describe("POST /refunds/markCounterReturn — service contract", () => {
       refundId: REFUND_ID,
       returnedPaise: 8_400,
       method: "cash",
+      expectedOutstandingPaise: 8_400,
       caller: { ...staff, uid: "staff_2" },
     });
     expect(second).toEqual({

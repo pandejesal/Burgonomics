@@ -524,6 +524,7 @@ describe("Petpooja menu PUSH webhook — the LIVE (mock=false) push path (FINDIN
         name: "Removed from POS", inStock: false, ghostRetired: true,
         ghostRetiredAt: "MOCK_TIMESTAMP", delistedFromPos: true,
         delistedAt: "MOCK_TIMESTAMP", updatedAt: "MOCK_TIMESTAMP",
+        available: false, isAvailable: false,
       });
       for (const [path, data] of Object.entries(protectedDocs)) {
         expect(savedDocs[path]).toEqual(data);
@@ -765,6 +766,7 @@ describe("demo re-push blast radius (isolation)", () => {
       ghostRetired: true,
       ghostRetiredAt: "MOCK_TIMESTAMP",
       updatedAt: "MOCK_TIMESTAMP",
+      available: false, isAvailable: false,
     });
     expect(savedDocs["products/prod_demo_stale"]).toMatchObject({
       inStock: false,

@@ -43,6 +43,11 @@ const { mockDb, savedDocs, batchLog, hooks } = vi.hoisted(() => {
     failProductCommit: false,
     /** Product path an 86 webhook "lands" on (once) before the merge tx reads it. */
     simulate86Path: "" as string,
+    /**
+     * Like simulate86Path, but flips `inStock` WITHOUT bumping `stockVersion`
+     * (a plain client staff 86) — exercises the inStock-moved fence alone.
+     */
+    simulate86NoVersionBumpPath: "" as string,
   };
 
   const docRef = (col: string, id: string) => {
@@ -140,6 +145,15 @@ const { mockDb, savedDocs, batchLog, hooks } = vi.hoisted(() => {
               stockVersion: Number(cur.stockVersion || 0) + 1,
             };
           }
+          if (
+            hooks.simulate86NoVersionBumpPath &&
+            ref.path === hooks.simulate86NoVersionBumpPath
+          ) {
+            hooks.simulate86NoVersionBumpPath = "";
+            const cur = savedDocs[ref.path] || {};
+            // No stockVersion bump: only the inStock-moved fence can save this.
+            savedDocs[ref.path] = { ...cur, inStock: false };
+          }
           return ref.get();
         },
         set: async (ref: any, data: any, opts?: any) => ref.set(data, opts),
@@ -190,7 +204,12 @@ vi.mock("firebase-admin/messaging", async () => (await __adminModules()).messagi
 vi.mock("firebase-admin/storage", async () => (await __adminModules()).storage);
 vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appCheck);
 
-import { syncPetpoojaMenu } from "../src/modules/petpooja/menuSyncWebhook";
+import {
+  syncPetpoojaMenu,
+  DELIST_BASELINE_RESET_REFUSAL_THRESHOLD,
+  delistBaselineResetSnapshotId,
+  isDelistBaselineAckHonoured,
+} from "../src/modules/petpooja/menuSyncWebhook";
 import { config } from "../src/config/env";
 
 let prevMock: boolean;
@@ -740,5 +759,146 @@ describe("POS delisting — REVIEW BLOCKERS: ratchet limits, visibility, re-list
       delistedFromPos: true,
     });
     expect(savedDocs[path].delistedAt).toBe("MOCK_TIMESTAMP");
+  });
+});
+
+describe("POS delisting — operator-confirmed baseline reset (bounded escape)", () => {
+  const seedShrunkMenu = (present: number, total = 100) => {
+    seedBranch("demo", total);
+    const ids: string[] = [];
+    for (let i = 0; i < total; i++) {
+      const id = `sku${String(i).padStart(3, "0")}`;
+      ids.push(id);
+      seedOwnedProduct(id);
+    }
+    return ids;
+  };
+  const delistedNow = () =>
+    Object.keys(savedDocs).filter(
+      (p) => p.startsWith("products/") && savedDocs[p].delistedFromPos === true
+    );
+  const stableSnapshot = () =>
+    savedDocs[`dev_error_snapshots/${delistBaselineResetSnapshotId("demo")}`];
+
+  it("honours an ack only after the threshold, with a count and a timestamp", () => {
+    const t = DELIST_BASELINE_RESET_REFUSAL_THRESHOLD;
+    expect(isDelistBaselineAckHonoured(t - 1, t, "2026-12-13T00:00:00Z")).toBe(false);
+    expect(isDelistBaselineAckHonoured(t, t - 1, "2026-12-13T00:00:00Z")).toBe(false);
+    expect(isDelistBaselineAckHonoured(t, t, null)).toBe(false);
+    expect(isDelistBaselineAckHonoured(t, t, "")).toBe(false);
+    expect(isDelistBaselineAckHonoured(t, t, "2026-12-13T00:00:00Z")).toBe(true);
+  });
+
+  it("counts consecutive refusals, escalates at the threshold, and delists nothing meanwhile", async () => {
+    const ids = seedShrunkMenu(60);
+    const feed = ids.slice(0, 60).map(feedItem);
+
+    await push(feed);
+    expect(savedDocs["branches/demo"].petpoojaDelistRefusalCount).toBe(1);
+    expect(stableSnapshot()).toBeUndefined();
+    expect(delistedNow()).toHaveLength(0);
+
+    await push(feed);
+    expect(savedDocs["branches/demo"].petpoojaDelistRefusalCount).toBe(2);
+    expect(stableSnapshot()).toBeUndefined();
+
+    // Third consecutive truncated feed: still refused (a single push — and
+    // even three pushes without an ack — never delists), but the stable-id
+    // HIGH snapshot now asks an operator to confirm the shrink.
+    await push(feed);
+    expect(savedDocs["branches/demo"].petpoojaDelistRefusalCount).toBe(3);
+    expect(delistedNow()).toHaveLength(0);
+    expect(savedDocs["branches/demo"].petpoojaItemCount).toBe(100);
+    const snap = stableSnapshot();
+    expect(snap).toMatchObject({ severity: "high", branchId: "demo" });
+    expect(String(snap.message)).toContain("petpoojaDelistBaselineAckCount=3");
+    expect(String(snap.message)).toContain("petpoojaDelistBaselineAckAt");
+    expect(lastSyncLog()).toMatchObject({
+      prunedCount: 0,
+      skippedPruneReason: "feed_below_threshold",
+      delistRefusalCount: 3,
+      delistBaselineReset: false,
+    });
+  });
+
+  it("does not honour an early or timestamp-less ack", async () => {
+    const ids = seedShrunkMenu(60);
+    const feed = ids.slice(0, 60).map(feedItem);
+
+    await push(feed); // refusal 1
+    // Operator acks prematurely (before the threshold is reached).
+    savedDocs["branches/demo"] = {
+      ...savedDocs["branches/demo"],
+      petpoojaDelistBaselineAckCount: 3,
+      petpoojaDelistBaselineAckAt: "2026-12-13T00:00:00Z",
+    };
+    await push(feed);
+    expect(delistedNow()).toHaveLength(0);
+    expect(savedDocs["branches/demo"].petpoojaDelistRefusalCount).toBe(2);
+
+    // Reach the threshold, then ack the count but omit the timestamp.
+    await push(feed);
+    expect(savedDocs["branches/demo"].petpoojaDelistRefusalCount).toBe(3);
+    savedDocs["branches/demo"] = {
+      ...savedDocs["branches/demo"],
+      petpoojaDelistBaselineAckCount: 3,
+      petpoojaDelistBaselineAckAt: null,
+    };
+    await push(feed);
+    expect(delistedNow()).toHaveLength(0);
+    expect(savedDocs["branches/demo"].petpoojaDelistRefusalCount).toBe(4);
+  });
+
+  it("the next sync after a matching ack resets the baseline and delists the absent SKUs, once", async () => {
+    const ids = seedShrunkMenu(60);
+    const feed = ids.slice(0, 60).map(feedItem);
+    for (let i = 0; i < 3; i++) await push(feed);
+    expect(delistedNow()).toHaveLength(0);
+
+    savedDocs["branches/demo"] = {
+      ...savedDocs["branches/demo"],
+      petpoojaDelistBaselineAckCount: 3,
+      petpoojaDelistBaselineAckAt: "2026-12-13T01:00:00Z",
+    };
+    await push(feed);
+
+    expect(delistedNow()).toHaveLength(40);
+    for (const id of ids.slice(60)) {
+      expect(savedDocs[`products/prod_demo_${id}`]).toMatchObject({
+        inStock: false,
+        delistedFromPos: true,
+      });
+    }
+    expect(savedDocs["branches/demo"]).toMatchObject({
+      petpoojaItemCount: 60,
+      petpoojaItemCountHighWater: 60,
+      petpoojaDelistRefusalCount: 0,
+      petpoojaDelistBaselineAckCount: 0,
+      petpoojaDelistBaselineAckAt: null,
+      petpoojaDelistBaselineLastAckCount: 3,
+      petpoojaDelistBaselineLastAckAt: "2026-12-13T01:00:00Z",
+      petpoojaDelistBaselineResetFeedSize: 60,
+    });
+    expect(lastSyncLog()).toMatchObject({
+      prunedCount: 40,
+      delistBaselineReset: true,
+      delistBaselineAckCount: 3,
+    });
+
+    // The ack is spent: a further 50% shrink is refused again, not replayed.
+    await push(ids.slice(0, 30).map(feedItem));
+    expect(delistedNow()).toHaveLength(40);
+    expect(savedDocs["branches/demo"].petpoojaItemCount).toBe(60);
+    expect(savedDocs["branches/demo"].petpoojaDelistRefusalCount).toBe(1);
+  });
+
+  it("a healthy full feed resets the consecutive-refusal count", async () => {
+    const ids = seedShrunkMenu(100);
+    await push(ids.slice(0, 60).map(feedItem));
+    expect(savedDocs["branches/demo"].petpoojaDelistRefusalCount).toBe(1);
+
+    await push(ids.map(feedItem));
+    expect(savedDocs["branches/demo"].petpoojaDelistRefusalCount).toBe(0);
+    expect(delistedNow()).toHaveLength(0);
   });
 });

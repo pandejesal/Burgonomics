@@ -767,6 +767,74 @@ describe("payment confirmation concurrency (verify path)", () => {
     }
   );
 
+  /**
+   * TERMINAL RACE — the cancel commits AFTER verifyPayment's pre-split
+   * terminal read. The gate then answers `already_confirmed` and
+   * `finishVerifiedPayment` re-detects the terminal order; that path must
+   * run the SAME late-capture handling (refund/park/marker/coupon) instead
+   * of silently returning ORDER_TERMINAL with the capture unaccounted.
+   * `injectCompetingCommit` fires inside the gate-claim transaction's
+   * commit — i.e. after the pre-split read, before the capture commit.
+   */
+  it("cancel committing after the pre-split read still refunds/parks the capture, never silently ORDER_TERMINAL", async () => {
+    const orderId = "order_terminal_race";
+    const paymentId = "pay_terminal_race";
+    control.seed(`payment_intents/intent_${orderId}`, {
+      razorpayOrderId: `rzp_${orderId}`,
+      orderId,
+      amountPaise: 25000,
+      createdAtMs: Date.now(),
+      expiresAtMs: Date.now() + 60_000,
+    });
+    control.seed(
+      `orders/${orderId}`,
+      transferredOrder({
+        paymentStatus: "pending",
+        status: { code: "PLACED", label: "Placed", kind: "upcoming", terminal: false },
+      })
+    );
+    control.injectCompetingCommit(() => {
+      // The expiry sweep / customer cancel lands mid-verify.
+      control.seed(
+        `orders/${orderId}`,
+        {
+          paymentStatus: "pending",
+          cancellationReason: "payment_not_completed",
+          status: { code: "CANCELLED", label: "Cancelled", kind: "cancelled", terminal: true },
+        },
+        true
+      );
+    });
+
+    const res: any = await verifyPayment(validParams(orderId, paymentId));
+
+    // Refused as terminal — but NOT silently: a recovery artifact exists.
+    expect(res.ok).toBe(false);
+    expect(res.code).toBe("ORDER_TERMINAL");
+    expect(res.success).toBe(false);
+    const order = docs.get(`orders/${orderId}`)!.data;
+    expect(order.status).toMatchObject({ code: "CANCELLED", terminal: true });
+    expect(order.paymentStatus).not.toBe("completed");
+    const park = docs.get(`unmatched_payments/ump_term_${paymentId}`);
+    expect(park, "late capture on the raced cancel must be parked").toBeDefined();
+    expect(park!.data).toMatchObject({
+      orderId,
+      razorpayPaymentId: paymentId,
+      orderStatus: "CANCELLED",
+    });
+    expect(["auto_refunded", "needs_review"]).toContain(park!.data.status);
+    // Expiry-cancelled captures are auto-refunded in full by the shared path.
+    expect(order.refundedTotalPaise).toBeGreaterThan(0);
+    expect(park!.data.status).toBe("auto_refunded");
+    expect(order.reconciliation).toMatchObject({
+      state: "payment_review",
+      reason: "capture_on_cancelled_order",
+      razorpayPaymentId: paymentId,
+    });
+    // Never confirmed: no confirmation audit was written.
+    expect(confirmAudits().filter((k) => !k.startsWith("payment_audits/aud_rfnd_"))).toHaveLength(0);
+  });
+
   it("fails closed on an invalid signature (no order write, no audit)", async () => {
     control.seed("orders/order_sig_1", transferredOrder({ paymentStatus: "pending" }));
 
@@ -818,13 +886,22 @@ describe("payment confirmation concurrency (verify path)", () => {
       transferredOrder({ paymentStatus: "pending", pricing: { grandTotal: 100, split: { branchTransferPaise: 9000 } } })
     );
 
-    const [a, b]: any[] = await Promise.all([
+    const settled = await Promise.allSettled([
       verifyPayment(validParams("order_race_vv", "pay_race_vv")),
       verifyPayment(validParams("order_race_vv", "pay_race_vv")),
     ]);
 
-    expect(a.success).toBe(true);
-    expect(b.success).toBe(true);
+    // Guarded policy: exactly ONE racing verify confirms (the 200 path);
+    // the pending sibling is refused with a retryable 202/503 — never a
+    // second confirmation. The client re-verifies with the same key and
+    // converges on the already-confirmed order.
+    const fulfilled = settled.filter((s) => s.status === "fulfilled") as PromiseFulfilledResult<any>[];
+    const rejected = settled.filter((s) => s.status === "rejected") as PromiseRejectedResult[];
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    const [winner] = fulfilled.map((s) => s.value);
+    expect(winner.success).toBe(true);
+    expect([202, 503]).toContain((rejected[0].reason as any)?.statusCode);
     const order = docs.get("orders/order_race_vv")!.data;
     expect(order.paymentStatus).toBe("completed");
     expect(order.status).toMatchObject({ code: "CONFIRMED" });
@@ -844,7 +921,7 @@ describe("payment confirmation concurrency (verify path)", () => {
       nowIssued.has(Number(auditParts![1])),
       "audit id must be stamped by the deterministic clock — a wall-clock id reopens the same-millisecond collision window"
     ).toBe(true);
-    expect([a, b].filter((r) => !!r.deliveryOtp)).toHaveLength(1);
+    expect([winner].filter((r) => !!r.deliveryOtp)).toHaveLength(1);
     const hash = order.deliveryOtpHash;
     expect(hash).toBeDefined();
     // No coin debit on either path (no intent).

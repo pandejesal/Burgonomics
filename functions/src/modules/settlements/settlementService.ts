@@ -453,6 +453,56 @@ export interface GenerateSettlementInput {
   scanLimits?: Partial<SettlementScanLimits>;
 }
 
+/** Bounded abort-and-rescan attempts when a hand-over lands mid-generation. */
+export const SETTLEMENT_SCAN_RETRY_LIMIT = 3;
+
+/**
+ * Classify a versions doc's `pendingCorrections` (cash/counter-UPI hand-overs
+ * recorded transactionally in `settlement_versions/{branch}_{month}`) against
+ * THIS scan. An entry is included only when the scanned copy of the order
+ * already carries the exact completion stamp the hand-over wrote — meaning
+ * the scan saw the post-hand-over doc and counted it. Anything else (order
+ * absent from the scan, or scanned pre-hand-over) blocks publication: the
+ * caller aborts and rescans instead of publishing a statement that silently
+ * omits a completed sale with no audit row.
+ */
+export function classifySettlementPendingCorrections(
+  pending: unknown,
+  scannedOrders: readonly any[]
+): { includedOrderIds: string[]; blockingOrderIds: string[] } {
+  const includedOrderIds: string[] = [];
+  const blockingOrderIds: string[] = [];
+  if (!pending || typeof pending !== "object" || Array.isArray(pending)) {
+    return { includedOrderIds, blockingOrderIds };
+  }
+  const byId = new Map<string, any>();
+  for (const order of scannedOrders || []) {
+    const id = String((order as any)?.id ?? (order as any)?.orderId ?? "");
+    if (id) byId.set(id, order);
+  }
+  for (const [key, raw] of Object.entries(pending as Record<string, any>)) {
+    const entry = raw && typeof raw === "object" ? raw : {};
+    const orderId = String(entry.orderId || key || "");
+    if (!orderId) continue;
+    const stampField = entry.tender === "counter_upi" ? "counterUpiCompletedAtMs" : "cashCompletedAtMs";
+    const scanned = byId.get(orderId);
+    const scannedStamp = Number(scanned?.[stampField]);
+    const entryStamp = Number(entry.completedAtMs);
+    if (
+      scanned &&
+      Number.isFinite(scannedStamp) &&
+      scannedStamp > 0 &&
+      Number.isFinite(entryStamp) &&
+      scannedStamp === entryStamp
+    ) {
+      includedOrderIds.push(orderId);
+    } else {
+      blockingOrderIds.push(orderId);
+    }
+  }
+  return { includedOrderIds, blockingOrderIds };
+}
+
 // Serialize all publications for the same branch/month, including retries.
 // An older scan which began before a capture move must finish before its
 // compensating publication; it must not supersede the repaired statement.
@@ -473,6 +523,28 @@ export async function generateSettlementStatementLocked(input: GenerateSettlemen
  * half-formed numbers). Returns null only in the `omitWhenEmpty` case.
  */
 export async function generateSettlementStatement(
+  input: GenerateSettlementInput
+): Promise<SettlementStatement | null> {
+  // A cash/counter-UPI hand-over that lands after the scan but before the
+  // publish transaction leaves a pending-correction stamp in the versions doc;
+  // the attempt below then aborts with SETTLEMENT_SCAN_CHANGED instead of
+  // publishing an omission. Rescan (still under the publication lock when
+  // called via generateSettlementStatementLocked) so the retry counts it.
+  for (let attempt = 0; attempt < SETTLEMENT_SCAN_RETRY_LIMIT; attempt += 1) {
+    try {
+      return await generateSettlementStatementAttempt(input);
+    } catch (err: any) {
+      if (err?.code !== "SETTLEMENT_SCAN_CHANGED" || attempt >= SETTLEMENT_SCAN_RETRY_LIMIT - 1) throw err;
+    }
+  }
+  throw new SettlementError(
+    "SETTLEMENT_SCAN_CHANGED",
+    "Settlement scan changed mid-generation repeatedly; no statement was written — retry shortly",
+    409
+  );
+}
+
+async function generateSettlementStatementAttempt(
   input: GenerateSettlementInput
 ): Promise<SettlementStatement | null> {
   const { branchId, monthKey, caller, source } = input;
@@ -533,6 +605,21 @@ export async function generateSettlementStatement(
     month
   );
 
+  // Mid-flight hand-over guard (cheap single-doc peek): a pending correction
+  // whose stamp this scan does not carry must rescan, never publish/omit.
+  // The publish transaction below re-checks authoritatively under contention.
+  const pendingPeekRef = db.collection(SETTLEMENT_VERSIONS).doc(`${branchId}_${monthKey}`);
+  const pendingPeekSnap: any = await pendingPeekRef.get();
+  const pendingPeekData = pendingPeekSnap?.exists ? (pendingPeekSnap.data() as any) : null;
+  const peekClass = classifySettlementPendingCorrections(pendingPeekData?.pendingCorrections, orders);
+  if (peekClass.blockingOrderIds.length > 0) {
+    throw new SettlementError(
+      "SETTLEMENT_SCAN_CHANGED",
+      `A counter hand-over completed during generation for ${branchId} ${monthKey} (orders ${peekClass.blockingOrderIds.join(", ")}); rescanning before publishing`,
+      409
+    );
+  }
+
   if (input.omitWhenEmpty && !feeApplicable.applicable && !traded && !unresolved.count && !unresolved.truncated) {
     return null;
   }
@@ -549,6 +636,26 @@ export async function generateSettlementStatement(
       tx.get(versionsRef),
     ]);
     const ledgerData = ledgerSnap && ledgerSnap.exists ? (ledgerSnap.data() as any) : null;
+    const versionsData = versionsSnap?.exists ? (versionsSnap.data() as any) : null;
+    // Authoritative mid-flight check: this transaction already read the
+    // versions doc, so a hand-over committing after the peek changes it and
+    // Firestore retries this callback onto the fresh snapshot — which then
+    // aborts here (before any write) and the wrapper rescans with the sale
+    // counted. Included entries are cleared below in the same publish write.
+    const pendingClass = classifySettlementPendingCorrections(versionsData?.pendingCorrections, orders);
+    if (pendingClass.blockingOrderIds.length > 0) {
+      throw new SettlementError(
+        "SETTLEMENT_SCAN_CHANGED",
+        `A counter hand-over completed during generation for ${branchId} ${monthKey} (orders ${pendingClass.blockingOrderIds.join(", ")}); rescanning before publishing`,
+        409
+      );
+    }
+    const remainingPending: Record<string, unknown> = {};
+    if (versionsData?.pendingCorrections && typeof versionsData.pendingCorrections === "object") {
+      for (const [pendingId, pendingEntry] of Object.entries(versionsData.pendingCorrections)) {
+        if (!pendingClass.includedOrderIds.includes(pendingId)) remainingPending[pendingId] = pendingEntry;
+      }
+    }
     const version =
       Math.max(0, Number(versionsSnap?.exists ? (versionsSnap.data() as any)?.latestVersion : 0) || 0) + 1;
     statement = buildSettlementStatement({
@@ -593,6 +700,9 @@ export async function generateSettlementStatement(
       monthKey,
       latestVersion: version,
       updatedAt: FieldValue.serverTimestamp(),
+      // Pending hand-overs this scan already counted are discharged by this
+      // publication; anything else stays for the next attempt/generation.
+      ...(versionsData?.pendingCorrections ? { pendingCorrections: remainingPending } : {}),
     }, { merge: true });
     tx.set(db.collection(SETTLEMENT_STATEMENTS).doc(statement.id), statement);
     // Retire earlier versions deterministically by known document IDs.

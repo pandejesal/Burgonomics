@@ -451,4 +451,100 @@ describe("resolveTicket concurrency", () => {
       "customer says the fries were cold and the burger was late"
     );
   });
+
+  it("7. corrected-amount retry after REFUND_EXCEEDS_REMAINING: proven pre-gateway refusal clears the marker", async () => {
+    seedTicket({ orderId: "order_refund_exceeds" });
+    savedDocs["orders/order_refund_exceeds"] = { payment: { razorpayPaymentId: "pay_exceeds_1" } };
+    const refusal: any = new Error("Refund exceeds the remaining refundable amount — refused.");
+    refusal.code = "REFUND_EXCEEDS_REMAINING";
+    refusal.statusCode = 400;
+    vi.mocked(autoRefund).mockRejectedValueOnce(refusal);
+
+    await expect(
+      resolveTicket({
+        ticketId: TICKET,
+        resolvedBy: "staff_a",
+        resolvedByName: "Staff A",
+        action: "partial_refund",
+        amount: 500,
+        notes: "too much",
+        caller: staffA,
+      })
+    ).rejects.toMatchObject({ code: "REFUND_EXCEEDS_REMAINING", statusCode: 400 });
+
+    // No gateway POST happened, so the marker must be gone (refusal recorded):
+    // a leftover marker would 409 the corrected retry forever.
+    const afterRefusal = savedDocs[`support_tickets/${TICKET}`];
+    expect(afterRefusal.status).toBe("open");
+    expect(afterRefusal.pendingResolution).toBe("MOCK_DELETE");
+    expect(afterRefusal.lastRefundRefusal).toMatchObject({
+      code: "REFUND_EXCEEDS_REMAINING",
+      amountRupees: 500,
+    });
+
+    // Corrected amount retries as a NEW intent and resolves — no CONFLICT.
+    const res: any = await resolveTicket({
+      ticketId: TICKET,
+      resolvedBy: "staff_a",
+      resolvedByName: "Staff A",
+      action: "partial_refund",
+      amount: 100,
+      notes: "corrected amount",
+      caller: staffA,
+    });
+    expect(res.success).toBe(true);
+
+    const calls = vi.mocked(autoRefund).mock.calls;
+    expect(calls).toHaveLength(2);
+    expect((calls[0][0] as any).amountRupees).toBe(500);
+    expect((calls[1][0] as any).amountRupees).toBe(100);
+    expect((calls[1][0] as any).refundRequestId).not.toBe((calls[0][0] as any).refundRequestId);
+    expect(afterRefusal.lastRefundRefusal.refundRequestId).toBe(
+      (calls[0][0] as any).refundRequestId
+    );
+    expect(savedDocs[`support_tickets/${TICKET}`].status).toBe("resolved");
+    expect(savedDocs[`support_tickets/${TICKET}`].resolution.amount).toBe(100);
+  });
+
+  it("8. uncertain refund failure KEEPS the marker: a different-amount retry still conflicts", async () => {
+    seedTicket({ orderId: "order_refund_uncertain" });
+    savedDocs["orders/order_refund_uncertain"] = { payment: { razorpayPaymentId: "pay_uncertain_1" } };
+    const uncertain: any = new Error("gateway 502 — outcome uncertain");
+    uncertain.code = "REFUND_GATEWAY_FAILED";
+    uncertain.statusCode = 502;
+    vi.mocked(autoRefund).mockRejectedValueOnce(uncertain);
+
+    await expect(
+      resolveTicket({
+        ticketId: TICKET,
+        resolvedBy: "staff_a",
+        resolvedByName: "Staff A",
+        action: "partial_refund",
+        amount: 500,
+        notes: "first try",
+        caller: staffA,
+      })
+    ).rejects.toMatchObject({ code: "REFUND_GATEWAY_FAILED" });
+
+    const callsAfterFirst = vi.mocked(autoRefund).mock.calls;
+    expect(callsAfterFirst).toHaveLength(1);
+    expect(savedDocs[`support_tickets/${TICKET}`].pendingResolution).toMatchObject({
+      refundRequestId: (callsAfterFirst[0][0] as any).refundRequestId,
+      status: "pending",
+    });
+
+    await expect(
+      resolveTicket({
+        ticketId: TICKET,
+        resolvedBy: "staff_a",
+        resolvedByName: "Staff A",
+        action: "partial_refund",
+        amount: 100,
+        notes: "corrected amount",
+        caller: staffA,
+      })
+    ).rejects.toMatchObject({ code: "TICKET_PENDING_REFUND_CONFLICT", statusCode: 409 });
+    // Blocked BEFORE the gateway: still exactly one autoRefund call.
+    expect(vi.mocked(autoRefund)).toHaveBeenCalledTimes(1);
+  });
 });

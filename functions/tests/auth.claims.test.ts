@@ -1,9 +1,11 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
-const { mockDb, mockAuth, savedDocs, customClaimsRecord, revokedTokens } = vi.hoisted(() => {
+const { mockDb, mockAuth, savedDocs, customClaimsRecord, revokedTokens, control } = vi.hoisted(() => {
   const savedDocs: Record<string, any> = {};
   const customClaimsRecord: Record<string, any> = {};
   const revokedTokens: string[] = [];
+  /** Failure switches for the scope-preservation reads (Auth / users mirror). */
+  const control = { failGetUser: false, failUserDocGet: false };
 
   const mockDb = {
     collection: (colName: string) => ({
@@ -18,6 +20,9 @@ const { mockDb, mockAuth, savedDocs, customClaimsRecord, revokedTokens } = vi.ho
           }
         }),
         get: vi.fn(async () => {
+          if (control.failUserDocGet && colName === "users") {
+            throw new Error("13 INTERNAL: Firestore users read failed");
+          }
           const docPath = `${colName}/${docId}`;
           return {
             exists: !!savedDocs[docPath],
@@ -62,6 +67,12 @@ const { mockDb, mockAuth, savedDocs, customClaimsRecord, revokedTokens } = vi.ho
   };
 
   const mockAuth = {
+    // Mirrors the minted claims: no record -> no claims object (legacy user),
+    // so the loader falls through to the Firestore mirror.
+    getUser: vi.fn(async (uid: string) => {
+      if (control.failGetUser) throw new Error("auth/internal-error: Auth read failed");
+      return { uid, customClaims: customClaimsRecord[uid] };
+    }),
     setCustomUserClaims: vi.fn(async (uid: string, claims: any) => {
       customClaimsRecord[uid] = claims;
     }),
@@ -70,7 +81,7 @@ const { mockDb, mockAuth, savedDocs, customClaimsRecord, revokedTokens } = vi.ho
     }),
   };
 
-  return { mockDb, mockAuth, savedDocs, customClaimsRecord, revokedTokens };
+  return { mockDb, mockAuth, savedDocs, customClaimsRecord, revokedTokens, control };
 });
 
 vi.mock("firebase-admin", () => {
@@ -120,6 +131,7 @@ import {
   assignUserRole,
   revokeUserRole,
   APP_USER_ROLES,
+  EXISTING_SCOPE_UNAVAILABLE,
 } from "../src/modules/auth/claimsManager";
 import { requireRole } from "../src/core/middleware";
 import {
@@ -133,6 +145,8 @@ describe("Auth Module — Claims Manager & Privilege Escalation Prevention", () 
     for (const key of Object.keys(savedDocs)) delete savedDocs[key];
     for (const key of Object.keys(customClaimsRecord)) delete customClaimsRecord[key];
     revokedTokens.length = 0;
+    control.failGetUser = false;
+    control.failUserDocGet = false;
   });
 
   describe("1. Role Validation Schema & Normalization", () => {
@@ -501,6 +515,82 @@ describe("Auth Module — Claims Manager & Privilege Escalation Prevention", () 
       await revokeUserRole(caller, "usr_suspended_02");
       expect(savedDocs["users/usr_suspended_02"].role).toBe("customer");
       expect(savedDocs["users/usr_suspended_02"].active).toBe(false);
+    });
+  });
+
+  // A failed Auth/Firestore scope read is unreadable, not empty. Collapsing
+  // it to [] would let an edit that omits scope silently wipe the operator's
+  // grants and report success — the edit must abort (503) and mint nothing.
+  describe("8. Unreadable existing scope aborts instead of wiping to []", () => {
+    const caller = { role: "brand_owner", isBrandAdmin: true } as any;
+
+    it("aborts when the Auth read fails, even if the mirror holds scope", async () => {
+      savedDocs["users/usr_scope_authfail"] = {
+        role: "branch_owner",
+        branchIds: ["branch_surat_01"],
+        cityIds: ["Surat"],
+      };
+      control.failGetUser = true;
+
+      await expect(
+        assignUserRole(caller, { targetUid: "usr_scope_authfail", role: "branch_owner" })
+      ).rejects.toMatchObject({ statusCode: 503, code: EXISTING_SCOPE_UNAVAILABLE });
+
+      expect(mockAuth.setCustomUserClaims).not.toHaveBeenCalled();
+      expect(customClaimsRecord["usr_scope_authfail"]).toBeUndefined();
+      expect(savedDocs["users/usr_scope_authfail"].branchIds).toEqual(["branch_surat_01"]);
+      expect(savedDocs["admins/usr_scope_authfail"]).toBeUndefined();
+    });
+
+    it("aborts when the Firestore mirror read fails and only one field is omitted", async () => {
+      control.failUserDocGet = true;
+
+      await expect(
+        assignUserRole(caller, {
+          targetUid: "usr_scope_fsfail",
+          role: "branch_owner",
+          branchIds: ["branch_surat_01"],
+          // cityIds omitted -> preservation read is required.
+        })
+      ).rejects.toMatchObject({ statusCode: 503, code: EXISTING_SCOPE_UNAVAILABLE });
+
+      expect(mockAuth.setCustomUserClaims).not.toHaveBeenCalled();
+      expect(customClaimsRecord["usr_scope_fsfail"]).toBeUndefined();
+      expect(savedDocs["users/usr_scope_fsfail"]).toBeUndefined();
+    });
+
+    it("still applies an explicit [] clear without a preservation read", async () => {
+      control.failGetUser = true;
+      control.failUserDocGet = true;
+
+      const result = await assignUserRole(caller, {
+        targetUid: "usr_scope_explicit_clear",
+        role: "branch_owner",
+        branchIds: [],
+        cityIds: [],
+      });
+
+      expect(result.success).toBe(true);
+      expect(result.claims.branchIds).toEqual([]);
+      expect(result.claims.cityIds).toEqual([]);
+      expect(customClaimsRecord["usr_scope_explicit_clear"].branchIds).toEqual([]);
+    });
+
+    it("applies a genuinely empty stored scope from a successful read", async () => {
+      customClaimsRecord["usr_scope_genuine_empty"] = {
+        role: "branch_owner",
+        branchIds: [],
+        cityIds: [],
+      };
+
+      const result = await assignUserRole(caller, {
+        targetUid: "usr_scope_genuine_empty",
+        role: "branch_owner",
+      });
+
+      expect(result.success).toBe(true);
+      expect(result.claims.branchIds).toEqual([]);
+      expect(result.claims.cityIds).toEqual([]);
     });
   });
 });

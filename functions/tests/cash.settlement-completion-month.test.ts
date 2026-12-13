@@ -90,7 +90,11 @@ vi.mock("../src/core/errors", async (importOriginal) => ({
 import { bumpOrderStatus } from "../src/modules/orders/orderStatus";
 import { cashCollectedPatch, verifyDeliveryOtp } from "../src/modules/orders/deliveryHandover.service";
 import { computeDeliveryOtpHash, deriveDeliveryOtp } from "../src/modules/orders/deliveryOtp";
-import { cashCompletionSettlementPatch } from "../src/modules/settlements/cashCompletion";
+import {
+  cashCompletionPendingCorrectionInTx,
+  cashCompletionSettlementPatch,
+} from "../src/modules/settlements/cashCompletion";
+import { counterUpiCompletionPendingCorrectionInTx } from "../src/modules/settlements/counterUpiCompletion";
 import { counterCashCollectedPatch } from "../src/modules/orders/counterCash.service";
 import {
   settlementMonthBounds,
@@ -347,5 +351,95 @@ describe("cash completion month settlement", () => {
     expect(orderOf(second).cashCompletionAfterStatement.orderId).toBe(second);
     expect(warn).toHaveBeenCalledWith(expect.stringContaining(first), expect.anything());
     expect(warn).toHaveBeenCalledWith(expect.stringContaining(second), expect.anything());
+  });
+
+  it("records a durable pending correction when no statement exists yet (mid-flight generation)", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(SEP_1_0010_IST);
+    const id = seedCounter("ord_counter_midflight");
+    await bumpOrderStatus({ orderId: id, status: "delivered", caller: STAFF });
+    // No statement was published, so there is no after-statement flag...
+    expect(orderOf(id).cashCompletionAfterStatement).toBeUndefined();
+    expect(h.docs.has(`settlement_cash_completion_audit/b1_2026-09_${id}`)).toBe(false);
+    // ...but the versions doc now carries the pending correction a generation
+    // already in flight must abort-and-rescan on (or clear if it counted it).
+    expect(h.docs.get("settlement_versions/b1_2026-09")).toMatchObject({
+      branchId: "b1",
+      monthKey: "2026-09",
+      pendingCorrections: {
+        [id]: {
+          orderId: id,
+          tender: "cash",
+          completedAtMs: SEP_1_0010_IST,
+          monthKey: "2026-09",
+          previousMonthKey: "2026-08",
+        },
+      },
+    });
+  });
+
+  it("keeps earlier pending corrections for the month when a second hand-over lands", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(SEP_1_0010_IST);
+    const first = seedCounter("ord_pending_first");
+    const second = seedCounter("ord_pending_second");
+    await bumpOrderStatus({ orderId: first, status: "delivered", caller: STAFF });
+    await bumpOrderStatus({ orderId: second, status: "delivered", caller: STAFF });
+    const pending = h.docs.get("settlement_versions/b1_2026-09").pendingCorrections;
+    expect(Object.keys(pending).sort()).toEqual([first, second]);
+  });
+
+  it("records a COD pending correction on OTP hand-over with no statement yet", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(SEP_1_0010_IST);
+    const id = seedCod("ord_cod_midflight");
+    const result = await verifyDeliveryOtp({ orderId: id, otp: deriveDeliveryOtp(id), caller: STAFF });
+    expect(result.success).toBe(true);
+    expect(orderOf(id).cashCompletionAfterStatement).toBeUndefined();
+    expect(h.docs.get("settlement_versions/b1_2026-09").pendingCorrections).toMatchObject({
+      [id]: { orderId: id, tender: "cash", completedAtMs: SEP_1_0010_IST, monthKey: "2026-09" },
+    });
+  });
+
+  it("builds counter-UPI pending corrections keyed by the till-entry month", async () => {
+    const order = {
+      id: "ignored_doc_id_loses",
+      branchId: "b1",
+      customerId: "cust_walkin",
+      paymentMethod: "upi",
+      paymentStatus: "completed",
+      payment: { method: "upi", status: "completed" },
+      counterUpiCollectedPaise: 10900,
+      settlementEffectiveAtMs: AUG_31_2350_IST,
+    };
+    const fakeTx = { get: async (reference: any) => reference.get() };
+    const pending = await counterUpiCompletionPendingCorrectionInTx(fakeTx, order, SEP_1_0010_IST, "ord_upi_midflight");
+    expect(pending).not.toBeNull();
+    expect(pending!.ref.path).toBe("settlement_versions/b1_2026-08");
+    expect(pending!.data).toMatchObject({
+      branchId: "b1",
+      monthKey: "2026-08",
+      pendingCorrections: {
+        ord_upi_midflight: {
+          orderId: "ord_upi_midflight",
+          tender: "counter_upi",
+          completedAtMs: SEP_1_0010_IST,
+          settlementMonthKey: "2026-08",
+          handedOverMonthKey: "2026-09",
+        },
+      },
+    });
+    // A repeated hand-over never re-records a pending correction.
+    const repeated = await counterUpiCompletionPendingCorrectionInTx(
+      fakeTx,
+      { ...order, counterUpiCompletedAtMs: SEP_1_0010_IST },
+      SEP_2_0010_IST,
+      "ord_upi_midflight"
+    );
+    expect(repeated).toBeNull();
+    const cashRepeated = await cashCompletionPendingCorrectionInTx(
+      fakeTx,
+      { branchId: "b1", cashCompletedAtMs: SEP_1_0010_IST },
+      SEP_2_0010_IST,
+      "ord_x"
+    );
+    expect(cashRepeated).toBeNull();
   });
 });

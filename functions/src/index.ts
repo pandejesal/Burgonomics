@@ -323,6 +323,7 @@ const loadDispatch = () => import("./modules/dispatch");
 const loadDispatchReadiness = () => import("./modules/dispatch/readiness");
 const loadPetpoojaTestRunner = () => import("./modules/petpooja/testRunner");
 const loadRetention = () => import("./modules/ops/retention");
+const loadAgeRetention = () => import("./modules/ops/ageRetention");
 
 // Live production-key enforcement.
 //
@@ -2864,9 +2865,10 @@ app.post(
     const { settlementCaller, settlementErrorResponse } = await loadSettlementRoutes();
     const { retryCaptureRegeneration } = await loadCaptureRecovery();
     try {
-      assertBrand(await settlementCaller(req.user), "retry capture regeneration");
+      const caller = await settlementCaller(req.user);
+      assertBrand(caller, "retry capture regeneration");
       if (!recoveryOrderId(req.body?.orderId)) return void res.status(400).json({ code: "invalid_request" });
-      const result = await retryCaptureRegeneration(req.body.orderId);
+      const result = await retryCaptureRegeneration(req.body.orderId, caller!);
       res.status(result.ok ? (result.regenerationPending ? 202 : 200) : result.status ?? 400).json(result);
     } catch (err: any) { const { status, body } = settlementErrorResponse(err); res.status(status).json(body); }
   }
@@ -4313,6 +4315,39 @@ export const pruneOperationalRetention = onSchedule(
     console.log(
       `[Retention Prune] scanned ${summary.scanned}, deleted ${summary.deleted}, ` +
         `failed ${summary.failed}`
+    );
+  }
+);
+
+// Age-based anonymisation (never deletion): support_tickets older than
+// 3 years and orders older than 8 years lose personal data via the reviewed
+// account-deletion patch builders; money/tax content is kept. Bounded
+// batches, already-marked docs skipped, counts recorded in
+// `ops_age_retention_runs/{runId}`. Daily at 04:30 IST, after the 04:15
+// retention prune. See modules/ops/ageRetention.ts.
+export const anonymiseAgedRecords = onSchedule(
+  {
+    region: REGION,
+    schedule: "30 4 * * *", // Daily at 04:30 AM IST
+    timeZone: "Asia/Kolkata",
+    timeoutSeconds: 540,
+  },
+  async () => {
+    assertScheduledRuntime();
+    const { anonymiseAgedRecordsWorker } = await loadAgeRetention();
+    const { ran, result } = await withSchedulerLock(
+      "anonymise-aged-records",
+      12 * 60 * 60 * 1000,
+      () => anonymiseAgedRecordsWorker()
+    );
+    if (!ran) {
+      console.log("[Age Retention] previous run still active — skipped");
+      return;
+    }
+    const summary = result as Awaited<ReturnType<typeof anonymiseAgedRecordsWorker>>;
+    console.log(
+      `[Age Retention] scanned ${summary.scanned}, anonymised ${summary.anonymised}, ` +
+        `skipped ${summary.skipped}, failed ${summary.failed}, opsRecorded ${summary.opsRecorded}`
     );
   }
 );

@@ -206,6 +206,21 @@ describe("Staff Grill-Coins adjustment (server-side, audited)", () => {
     expect(res.applied).toBe(-100);
   });
 
+  it("does not turn a debit into a credit when the stored balance is negative", async () => {
+    savedDocs["customers/cust_1"].loyaltyPoints = -100;
+    const res = await adjustCustomerCoins(
+      { customerId: "cust_1", delta: -50, reason: "Manual balance correction", requestId: "adjust_neg_stored_1" },
+      ADMIN
+    );
+    // Current clamps to 0 before the delta: a -50 debit applies nothing and
+    // must never credit +100 (next - (-100)) as the unclamped code did.
+    expect(res.balanceAfter).toBe(0);
+    expect(res.applied).toBe(0);
+    expect(savedDocs["customers/cust_1"].loyaltyPoints).toBe(0);
+    expect(addedDocs.filter((d) => d.col === "coin_transactions")).toHaveLength(1);
+    expect(addedDocs[0].data).toMatchObject({ delta: 0, applied: 0, balanceAfter: 0, requestedDelta: -50 });
+  });
+
   it("refuses to resolve branch scope from the customer-writable favoriteBranchId", async () => {
     // A customer can edit this field; it must never grant a multi-branch
     // operator a narrower branch they did not already hold unambiguously.

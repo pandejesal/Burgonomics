@@ -113,10 +113,18 @@ describe("Prompt 19: Backend FCM Push Notifications & Acoustic Audio Payloads", 
     });
 
     it("keeps refund/veg/ETA claims backend-backed", () => {      const base = { id: "o1", orderNumber: "BG-1", fulfillmentType: "delivery" };
-      // No flags => generic honest copy, no invented ETA/refund/veg.
+      // No flags => generic honest copy, no invented ETA/refund/veg. Omitted
+      // paymentCaptured is unknown, so cancelled copy must stay neutral.
       const cancelled = buildCustomerOrderUpdateMessage("t", base, "CANCELLED");
-      expect(cancelled.notification?.body).toContain("No money was charged");
+      expect(cancelled.notification?.body).not.toContain("No money was charged");
       expect(cancelled.notification?.body).not.toContain("refund has been initiated");
+      // Explicit paymentCaptured:false (no capture marker) proves no charge.
+      const provenUnpaid = buildCustomerOrderUpdateMessage(
+        "t",
+        { ...base, paymentCaptured: false },
+        "CANCELLED"
+      );
+      expect(provenUnpaid.notification?.body).toContain("No money was charged");
       const delivered = buildCustomerOrderUpdateMessage("t", base, "DELIVERED");
       expect(delivered.notification?.body).not.toContain("veg");
       const enRoute = buildCustomerOrderUpdateMessage("t", base, "OUT_FOR_DELIVERY");
@@ -130,6 +138,30 @@ describe("Prompt 19: Backend FCM Push Notifications & Acoustic Audio Payloads", 
       expect(refunded.notification?.body).toContain("refund has been initiated");
       const veg = buildCustomerOrderUpdateMessage("t", { ...base, allVeg: true }, "DELIVERED");
       expect(veg.notification?.body).toContain("veg");
+    });
+
+    it("CANCELLED fails safe when paymentCaptured is omitted or a capture marker exists", () => {
+      const base = { id: "o1", orderNumber: "BG-1", fulfillmentType: "delivery" };
+      // Omitted flag = unknown: neutral copy, never "No money was charged"
+      // (the old default lied for parked/captured payments).
+      const omitted = buildCustomerOrderUpdateMessage("t", base, "CANCELLED");
+      expect(omitted.notification?.body).toContain("was cancelled");
+      expect(omitted.notification?.body).toContain("check your payment status");
+      expect(omitted.notification?.body).not.toContain("No money was charged");
+      // A capture marker contradicts "no money" even alongside an explicit
+      // false flag, and even when the flag is omitted entirely.
+      for (const marker of [
+        { paymentChannel: "razorpay" },
+        { capturedPaise: 49900 },
+        { paymentStatus: "parked" },
+        { payment: { capturedAmountPaise: 49900 } },
+      ]) {
+        for (const payload of [{ ...base, ...marker }, { ...base, ...marker, paymentCaptured: false }]) {
+          const msg = buildCustomerOrderUpdateMessage("t", payload, "CANCELLED");
+          expect(msg.notification?.body).not.toContain("No money was charged");
+          expect(msg.notification?.body).not.toContain("refund has been initiated");
+        }
+      }
     });
 
     // MOP-S1 (B5-S1 follow-up 3): PLACED/CONFIRMED carry no unbacked

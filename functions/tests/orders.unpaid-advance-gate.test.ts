@@ -198,9 +198,10 @@ describe("bumpOrderStatus — unpaid online orders may not advance (CUS-16)", ()
  * is NOT proof of cash — it fails closed 409 ORDER_NOT_PAID. The client-writable
  * `payment.status` label is never accepted as proof.
  *
- * Scope note: this closes the KITCHEN admission only. `assertOnlineOrderPaid`
- * (dispatch booking / Porter) and the expiry/auto-cancel path keep their
- * existing narrow "online" semantics.
+ * Scope note: this file exercises the KITCHEN admission. `assertOnlineOrderPaid`
+ * (dispatch booking / Porter) now applies the same server-marker rule plus the
+ * walk-in tender gate, so both lanes agree — see
+ * paymentGate.dispatch-gate.test.ts.
  */
 describe("F04 — kitchen admission needs the server capture marker, not the method label", () => {
   beforeEach(() => {
@@ -364,6 +365,24 @@ describe("F04 — kitchen admission needs the server capture marker, not the met
       bumpOrderStatus({ orderId: "ord_f04_walkin_upi", status: "preparing", caller })
     ).rejects.toMatchObject({ statusCode: 409, code: "ORDER_NOT_PAID" });
   });
+
+  it.each(["failed", "", "authorized"])(
+    "also refuses walk-in UPI whose paymentStatus is %j (fail-closed, not just pending)",
+    async (paymentStatus) => {
+      const id = `ord_f04_walkin_upi_${paymentStatus || "empty"}`;
+      savedDocs[`orders/${id}`] = abandonedOnlineOrder({
+        customerId: "cust_walkin",
+        userId: "staff_1",
+        paymentMethod: "upi",
+        paymentStatus,
+        payment: { method: "upi", status: paymentStatus },
+      });
+      await expect(
+        bumpOrderStatus({ orderId: id, status: "preparing", caller })
+      ).rejects.toMatchObject({ statusCode: 409, code: "ORDER_NOT_PAID" });
+      expect(savedDocs[`orders/${id}`].status.code).toBe("PLACED");
+    }
+  );
 
   it("admits the same walk-in UPI order once a server settlement marker exists", async () => {
     // The shared predicate (paymentGate.isPendingUnsettledWalkInTender) keys on
