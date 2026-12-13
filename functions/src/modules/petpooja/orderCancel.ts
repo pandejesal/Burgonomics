@@ -496,6 +496,12 @@ async function claimCancelAttempt(
       if (status === "blocked_configuration") {
         return { state: "already", outcome: "blocked_configuration" };
       }
+      // Terminal human handoff (see TERMINAL_STATUSES): the vendor ack could
+      // not prove which ticket closed, so a replay must NEVER re-POST — staff
+      // were already paged to cancel that ticket in the dashboard by hand.
+      if (status === "manual_required") {
+        return { state: "already", outcome: "manual_required" };
+      }
 
       const nowMs = Date.now();
       // A retry already on the shared backoff is the WORKER's to send: a client
@@ -709,18 +715,29 @@ export async function requestPetpoojaOrderCancel(
   // ops re-enables the integration.
   if (!isPetpoojaEnabled()) {
     try {
-      const snap = await db.collection("orders").doc(orderId).get();
-      const order = (snap.exists ? snap.data() : undefined) as any;
-      // r2 P1: even the queued-intent path refuses a live order.
-      if (
-        order &&
-        orderStatusCode(order) === "CANCELLED" &&
-        !TERMINAL_STATUSES.has(String(order.petpoojaCancelStatus || ""))
-      ) {
-        await db
-          .collection("orders")
-          .doc(orderId)
-          .set(intentPatch(reason, requestedBy, Date.now()), { merge: true });
+      const ref = db.collection("orders").doc(orderId);
+      // Transactional, mirroring claimCancelAttempt: a plain read-modify-write
+      // could null a LIVE `processing` lease (intentPatch clears
+      // petpoojaCancelClaimedAt) or wipe a `pending_retry` backoff schedule,
+      // letting the in-flight owner lose its ack / an early retry burn budget.
+      // Without transaction support we fail closed (no write), like the claim.
+      if (db && typeof (db as any).runTransaction === "function") {
+        await (db as any).runTransaction(async (tx: any) => {
+          const snap = await tx.get(ref);
+          const order = (snap.exists ? snap.data() : undefined) as any;
+          // r2 P1: even the queued-intent path refuses a live order.
+          if (!order || orderStatusCode(order) !== "CANCELLED") return;
+          const status = String(order.petpoojaCancelStatus || "");
+          if (TERMINAL_STATUSES.has(status)) return;
+          // Intent already durable: preserve the recorded reason class and,
+          // for pending_retry, the backoff schedule it carries.
+          if (status === "pending" || status === "pending_retry") return;
+          if (status === "processing") {
+            const claimedAt = numberField(order.petpoojaCancelClaimedAt);
+            if (claimedAt > 0 && Date.now() - claimedAt < PETPOOJA_CANCEL_CLAIM_TTL_MS) return;
+          }
+          tx.set(ref, intentPatch(reason, requestedBy, Date.now()), { merge: true });
+        });
       }
     } catch (err: any) {
       logger.warn(

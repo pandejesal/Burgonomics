@@ -422,7 +422,10 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
   const linkedStoreId = await loadBranchSecrets(branchId).then(
     (s) => s.petpoojaStoreId,
     (err: any) => {
-      console.warn(`[Petpooja Menu Sync] branch_secrets read failed for ${branchId}:`, err?.message || err);
+      // Log ONLY the error code: a Firestore message can echo the credential doc.
+      const code =
+        typeof err?.code === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(err.code) ? err.code : "UNKNOWN";
+      console.warn(`[Petpooja Menu Sync] branch_secrets read failed for ${branchId} (code=${code})`);
       return "";
     }
   );
@@ -432,7 +435,10 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
     try {
       const branchSnap = await db.collection("branches").doc(branchId).get();
       const mockBranch = branchSnap.data() as any;
-      restId = linkedStoreId || mockBranch?.petpoojaStoreId || branchId;
+      restId =
+        normalizeRestIdValue(linkedStoreId) ??
+        normalizeRestIdValue(mockBranch?.petpoojaStoreId) ??
+        branchId;
       previousItemCount = Math.max(
         Number(mockBranch?.petpoojaItemCount) || 0,
         Number(mockBranch?.petpoojaItemCountHighWater) || 0
@@ -442,13 +448,14 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       delistBaselineAckCount = Number(mockBranch?.petpoojaDelistBaselineAckCount) || 0;
       delistBaselineAckAt = mockBranch?.petpoojaDelistBaselineAckAt ?? null;
     } catch {
-      restId = linkedStoreId || branchId;
+      restId = normalizeRestIdValue(linkedStoreId) ?? branchId;
     }
   } else
   try {
     const branchSnap = await db.collection("branches").doc(branchId).get();
     const b = branchSnap.data() as any;
-    const linked = linkedStoreId || b?.petpoojaStoreId;
+    const linked =
+      normalizeRestIdValue(linkedStoreId) ?? normalizeRestIdValue(b?.petpoojaStoreId);
     if (!linked) {
       // Marker, not message-matching: the hourly scheduler reports all
       // unlinked outlets as ONE configuration warning per run instead of an
@@ -775,8 +782,10 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
   let stockStateUnverifiedCount = 0;
   // POS-stock divergences still PENDING for this branch (loaded once per
   // sync below). For these ids the vendor feed predates the POS push that
-  // created the divergence, so its `in_stock` verdict is NOT written: local
-  // stock (e.g. a staff 86) is preserved until the divergence is cleared.
+  // created the divergence, so an explicit vendor `in_stock=1` is NOT
+  // written: local stock (e.g. a staff 86) is preserved until the divergence
+  // is cleared. An explicit `in_stock=0` is NEVER fenced — writing it can
+  // only take a SKU dark, never resurrect one.
   let pendingDivergenceItemIds = new Set<string>();
   let pendingDivergenceLoadFailed = false;
   let pendingDivergencePreservedCount = 0;
@@ -875,10 +884,11 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
   if (needsCatalogueSnapshot) await loadCatalogueSnapshot();
 
   // Load this branch's PENDING POS-stock divergences ONCE per sync, before
-  // any write. A failed load fails CLOSED for stock: every item is treated
-  // as diverged (no vendor `inStock` verdict is written), so uncertainty can
-  // never resurrect a staff 86 — the same direction as the F4 read-failure
-  // handling below. An empty feed needs no fence and costs no read.
+  // any write. A failed load fails CLOSED for the resurrecting direction
+  // only: every item is treated as diverged for an explicit `in_stock=1`
+  // (no such verdict is written), so uncertainty can never resurrect a
+  // staff 86. An explicit `in_stock=0` still writes — see below. An empty
+  // feed needs no fence and costs no read.
   if (items.length > 0) {
     try {
       pendingDivergenceItemIds = await loadPendingPosSyncDivergenceItemIds(branchId);
@@ -1120,19 +1130,26 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
     // whatever the doc already says, and a fresh doc stays sellable (a missing
     // `inStock` is sellable by contract). The vendor's explicit 1 / 0 still
     // write, because they do not depend on the previous state.
-    // Pending-divergence fence: the POS has not accepted our local stock
-    // state yet, and this feed was snapshot before that push — an explicit
-    // vendor `in_stock=1` here would overwrite a staff 86 that predates the
-    // snapshot. Like the F4 case below, such items write NO stock verdict
-    // (`merge` preserves the doc's current `inStock`) and are not counted as
-    // a trusted vendor verdict. The `stockVersion`/availability transaction
+    // Pending-divergence fence — ONLY the resurrecting direction: the POS
+    // has not accepted our local stock state yet, and this feed was snapshot
+    // before that push — an explicit vendor `in_stock=1` here would
+    // overwrite a staff 86 that predates the snapshot. Such items write NO
+    // stock verdict (`merge` preserves the doc's current `inStock`) and are
+    // not counted as a trusted vendor verdict. An explicit `in_stock=0` is
+    // ALWAYS written (trusted): fencing it dropped a vendor 86 and left the
+    // SKU orderable. Keep/unknown flags are not fenced either — their
+    // verdict is derived from the snapshot's local state, which is exactly
+    // what the fence protects. The `stockVersion`/availability transaction
     // fence at flush time is unchanged and still guards the other fields.
     const hasPendingDivergence =
       pendingDivergenceLoadFailed || pendingDivergenceItemIds.has(rawItemId);
-    if (hasPendingDivergence) pendingDivergencePreservedCount++;
+    const fencedByPendingDivergence =
+      hasPendingDivergence && pushStockFlag === "available";
+    if (fencedByPendingDivergence) pendingDivergencePreservedCount++;
     const stockVerdictIsTrusted =
-      !hasPendingDivergence &&
-      (!currentStockReadFailed || (pushStockFlag !== "keep" && pushStockFlag !== "unknown"));
+      pushStockFlag === "unavailable" ||
+      (!fencedByPendingDivergence &&
+        (!currentStockReadFailed || (pushStockFlag !== "keep" && pushStockFlag !== "unknown")));
     if (!stockVerdictIsTrusted) stockStateUnverifiedCount++;
     else if (inStock) trustedInStockTrueCount++;
 
@@ -1210,6 +1227,29 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
     // vendor's ids. NULL means "write nothing" — a plain item must not blank a
     // value a partner set on the doc.
     const customizations = buildItemCustomizations(item, addonGroupsById);
+    // PARTIAL-FEED ADDON FENCE: on a variation item the built array is
+    // non-empty even when an attached add-on group could not be resolved
+    // (top-level `addongroups` truncated/absent, an id-less attachment, or a
+    // group the mapper must skip). Merging that array would wholesale replace
+    // `customizations` and silently drop the add-on groups already stored on
+    // the doc — a plain (non-variation) item never had this hazard because
+    // its built value is null. Same for a non-uniform variation-scoped addon
+    // contract, whose built array drops every add-on group. Incomplete
+    // contract => write NO `customizations` this run (the complete next feed
+    // rewrites it); the item price above still updates.
+    const declaredAddonAttachments: any[] = [
+      ...(Array.isArray((item as any).addon) ? (item as any).addon : []),
+      ...scopedAddonContract.attachments,
+    ];
+    const hasUnresolvedAddonAttachment = declaredAddonAttachments.some((attachment: any) => {
+      const groupId = String(attachment?.addon_group_id ?? "").trim();
+      if (!groupId) return true;
+      const source = addonGroupsById.get(groupId);
+      if (!source) return true;
+      return !Number.isInteger(Number(source.addongroupid ?? groupId));
+    });
+    const customizationsToWrite =
+      scopedAddonContract.unsupported || hasUnresolvedAddonAttachment ? null : customizations;
 
     const productPayload = {
       id: productId,
@@ -1221,7 +1261,7 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       priceAvailable: priceKnown,
       // True when the sellable price came from a variation, for operators.
       priceFromVariation: hasPricedVariation(item),
-      ...(customizations ? { customizations } : {}),
+      ...(customizationsToWrite ? { customizations: customizationsToWrite } : {}),
       categoryId,
       categoryName,
       imageUrl:
@@ -1855,10 +1895,10 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       // Items whose snapshot stock was NOT written back because a newer 86
       // write (higher `stockVersion`) landed after the snapshot.
       newerStockWritesPreserved,
-      // Pending POS divergences loaded once for this branch: items whose
-      // vendor `in_stock` verdict was NOT written (local stock preserved
-      // until the divergence is cleared), and whether that load failed
-      // closed (every item preserved) instead of reading the ledger.
+      // Pending POS divergences loaded once for this branch: explicit
+      // vendor `in_stock=1` verdicts NOT written (local stock preserved
+      // until the divergence is cleared; explicit `0` always writes), and
+      // whether that load failed closed instead of reading the ledger.
       pendingPosDivergenceCount: pendingDivergenceItemIds.size,
       pendingPosDivergencePreservedCount: pendingDivergencePreservedCount,
       pendingPosDivergenceLoadFailed: pendingDivergenceLoadFailed,
@@ -1916,6 +1956,41 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
 }
 
 /**
+ * Canonical single-value rest-id normalisation — the ONE rule the auth gate
+ * uses (`extractPetpoojaRestIdDetailed`): a finite number stringifies, a
+ * string trims, anything else (whitespace-only, boolean, object) is not an
+ * outlet id. Every rest-id this module consumes — stored outlet bindings as
+ * well as payload candidates — goes through it, so a padded/whitespace or
+ * non-string value can never shadow a usable id via a bare `||` chain.
+ */
+function normalizeRestIdValue(value: unknown): string | null {
+  return extractPetpoojaRestIdDetailed({ rest_id: value }).restId;
+}
+
+/**
+ * Canonical rest-id aliases on ONE object, minus `restaurantid` (kept as the
+ * deferred last resort by `extractMenuRestId`). Conflict-aware: two different
+ * canonical aliases on the same object trust neither. Reading a single alias
+ * directly (e.g. only `restID`) let that alias shadow the canonical
+ * precedence (`rest_id` first) and bypass conflict detection entirely.
+ */
+function extractCanonicalRestIdAliases(source: unknown): {
+  restId: string | null;
+  conflict: boolean;
+} {
+  if (!source || typeof source !== "object") return { restId: null, conflict: false };
+  const s = source as Record<string, unknown>;
+  return extractPetpoojaRestIdDetailed({
+    rest_id: s.rest_id,
+    restId: s.restId,
+    restID: s.restID,
+    res_id: s.res_id,
+    restaurantId: s.restaurantId,
+    restaurant_id: s.restaurant_id,
+  });
+}
+
+/**
  * Extracts the Petpooja restID (menu sharing code) from a menu payload.
  *
  * The Menu API's fetch response puts the code in `restaurants[].details`.
@@ -1944,20 +2019,38 @@ export function extractMenuRestId(payload: any): string | null {
   // nested `menusharingcode` first let a body carry outlet A's top-level id
   // (A's token passes) and outlet B's nested code (B's catalogue is written).
   // Keep the same precedence as auth: the top-level outlet id wins.
-  const topLevelRestaurantId =
-    p.restaurantid ?? p.restaurantId ?? p.restaurant_id;
-  if (topLevelRestaurantId) return String(topLevelRestaurantId);
-
+  //
+  // The top-level aliases (`restaurantid`/`restaurantId`/`restaurant_id`)
+  // are already covered above by `extractPetpoojaRestIdDetailed` — the ONE
+  // canonical, conflict-aware extraction the auth gate uses first. They must
+  // NOT be re-read here with a bare truthiness check: that read accepted a
+  // whitespace-only string or a boolean/object and returned `" "` / `"true"`
+  // ahead of a valid nested sharing code, so a real push was dropped as an
+  // unlinked outlet (and, for a padded code, branch resolution missed on the
+  // untrimmed value). Every candidate below therefore goes through the SAME
+  // canonical normaliser (`normalizeRestIdValue` /
+  // `extractCanonicalRestIdAliases`): a finite number, or a string trimmed
+  // non-empty; anything else is not an outlet id and the search continues.
+  // Rest-id aliases are read from the containing OBJECT via the canonical
+  // extractor — never field-by-field — so an alias such as `restID` cannot
+  // shadow the canonical `rest_id` precedence or hide a conflict between
+  // two different canonical ids on the same object.
   const restaurants = Array.isArray(p.restaurants) ? p.restaurants : [];
   for (const r of restaurants) {
     const details = r?.details || {};
-    const code =
-      details.menusharingcode ||
-      details.menu_sharing_code ||
-      details.restID ||
-      r?.menusharingcode ||
-      r?.restID;
-    if (code) return String(code);
+    // Sharing-code spellings first (push-code precedence, unchanged).
+    const sharing =
+      normalizeRestIdValue(details.menusharingcode) ??
+      normalizeRestIdValue(details.menu_sharing_code);
+    if (sharing !== null) return sharing;
+    const detailsRest = extractCanonicalRestIdAliases(details);
+    if (detailsRest.conflict) return null;
+    if (detailsRest.restId) return detailsRest.restId;
+    const flat = normalizeRestIdValue(r?.menusharingcode);
+    if (flat !== null) return flat;
+    const entryRest = extractCanonicalRestIdAliases(r);
+    if (entryRest.conflict) return null;
+    if (entryRest.restId) return entryRest.restId;
   }
   // Last resort: the numeric Petpooja restaurant id (e.g. "5439"). It is a
   // weaker join key than the sharing code — and as wired it CANNOT resolve to a
@@ -1966,8 +2059,13 @@ export function extractMenuRestId(payload: any): string | null {
   // the alphanumeric sharing code (e.g. "31z58ciw0h"), so a numeric
   // restaurantid never matches. Kept (rather than dropped) so the caller can log
   // the unlinked outlet loudly and stage it, instead of the push vanishing.
+  // Deferred to here across ALL entries, so it never shadows a later entry's
+  // sharing code.
   for (const r of restaurants) {
-    if (r?.restaurantid) return String(r.restaurantid);
+    const usable =
+      normalizeRestIdValue(r?.details?.restaurantid) ??
+      normalizeRestIdValue(r?.restaurantid);
+    if (usable !== null) return usable;
   }
   return null;
 }

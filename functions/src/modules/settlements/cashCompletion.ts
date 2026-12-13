@@ -23,6 +23,21 @@ export function isFirstCashCompletion(order: any): boolean {
 }
 
 /**
+ * Doc id first, body ids only as fallback. An empty/blank candidate must NOT
+ * shadow a usable later one (`"" ?? bodyId` is `""`), and with no candidate at
+ * all the caller must bail: an empty id would collapse every late completion
+ * onto one `${branchId}_${monthKey}_` audit doc.
+ */
+function resolveCashCompletionOrderId(order: any, orderId: unknown): string {
+  for (const candidate of [orderId, order?.id, order?.orderId]) {
+    if (candidate === null || candidate === undefined) continue;
+    const resolved = String(candidate).trim();
+    if (resolved) return resolved;
+  }
+  return "";
+}
+
+/**
  * A cash sale is earned at hand-over, not at placement. Moving `settlementEffectiveAtMs`
  * to the completion instant keeps the ONE canonical query key intact (no new index and
  * no second month field), so statements continue to bucket every payment by the month
@@ -74,7 +89,10 @@ export interface CashCompletionAfterStatement {
 }
 
 /**
- * Read inside the hand-over transaction: v001 exists for every generated statement.
+ * Read inside the hand-over transaction: probe the CURRENT statement version
+ * (`settlement_versions.latestVersion`), not hard-coded v001 — a regenerated
+ * month's current statement, and its paid state, live on the latest version.
+ * A missing/unusable versions doc falls back to v001 for pre-ledger rows.
  * `orderId` is the Firestore DOC id, which `data()` never contains — without it a
  * row missing body-level id/orderId would reuse one audit doc per branch/month.
  */
@@ -84,17 +102,31 @@ export async function cashCompletionAfterStatementInTx(
   completedAtMs: number,
   orderId: string | undefined
 ): Promise<CashCompletionAfterStatement | null> {
+  // Same first-completion/instant contract as the pending-correction lane (and
+  // the counter-UPI twin): a repeated or undated hand-over must never mint a
+  // fresh flag/audit row pointing at a later completion month.
+  if (!Number.isSafeInteger(completedAtMs) || completedAtMs <= 0) return null;
+  if (!isFirstCashCompletion(order)) return null;
+  const resolvedOrderId = resolveCashCompletionOrderId(order, orderId);
+  if (!resolvedOrderId) return null;
   const branchId = typeof order?.branchId === "string" ? order.branchId.trim() : "";
   const completionMonthKey = settlementMonthKeyOf(completedAtMs);
   if (!branchId || !completionMonthKey) return null;
-  const statementId = settlementStatementId(branchId, completionMonthKey, 1);
+  const versionsRef = db.collection(SETTLEMENT_VERSIONS).doc(`${branchId}_${completionMonthKey}`);
+  const versionsSnap = await tx.get(versionsRef);
+  const versionsData =
+    versionsSnap?.exists && typeof versionsSnap.data === "function" ? versionsSnap.data() : null;
+  const rawLatestVersion = Number(versionsData?.latestVersion);
+  const latestVersion =
+    Number.isSafeInteger(rawLatestVersion) && rawLatestVersion >= 1 ? rawLatestVersion : 1;
+  const statementId = settlementStatementId(branchId, completionMonthKey, latestVersion);
   const snapshot = await tx.get(db.collection(SETTLEMENT_STATEMENTS).doc(statementId));
   if (!snapshot?.exists) return null;
   const previousEffectiveAtMs = settlementEffectiveAtMsOf(order);
   const data = typeof snapshot.data === "function" ? snapshot.data() : null;
   const paidAtMs = Number(data?.paidAtMs);
   return {
-    orderId: String(orderId ?? order?.id ?? order?.orderId ?? ""),
+    orderId: resolvedOrderId,
     branchId,
     previousMonthKey: settlementMonthKeyOf(previousEffectiveAtMs),
     completionMonthKey,
@@ -182,7 +214,7 @@ export async function cashCompletionPendingCorrectionInTx(
   if (!branchId || !completionMonthKey) return null;
   if (!Number.isSafeInteger(completedAtMs) || completedAtMs <= 0) return null;
   if (!isFirstCashCompletion(order)) return null;
-  const resolvedOrderId = String(orderId ?? order?.id ?? order?.orderId ?? "");
+  const resolvedOrderId = resolveCashCompletionOrderId(order, orderId);
   if (!resolvedOrderId) return null;
   const ref = db.collection(SETTLEMENT_VERSIONS).doc(`${branchId}_${completionMonthKey}`);
   const snapshot = await tx.get(ref);

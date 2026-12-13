@@ -530,6 +530,12 @@ function buildSuccessPatch(
   const prevRemaining = nonNegativeInt(fresh.remaining);
   const nextFailed = prevFailed > 0 ? prevFailed - 1 : 0;
   const nextComplete = nextFailed === 0 && prevRemaining === 0;
+  const prevIncompleteScopes = Array.isArray(fresh.incompleteScopes)
+    ? fresh.incompleteScopes.filter((s): s is string => typeof s === "string")
+    : [];
+  const prevCompletedScopes = Array.isArray(fresh.completedScopes)
+    ? fresh.completedScopes.filter((s): s is string => typeof s === "string")
+    : [];
   const serverTs = FieldValue.serverTimestamp();
   return {
     evidenceRetryPending: false,
@@ -544,7 +550,19 @@ function buildSuccessPatch(
     lastRunAt: serverTs,
     failed: nextFailed,
     complete: nextComplete,
-    ...(nextComplete ? { completedAt: serverTs } : {}),
+    ...(nextComplete
+      ? {
+          completedAt: serverTs,
+          // Mirror the main erasure path: captured copies are only needed
+          // while coverage is unproven, and `evidence` must leave the
+          // incomplete list (and join the completed list) once proven.
+          identifiers: FieldValue.delete(),
+          incompleteScopes: prevIncompleteScopes.filter((s) => s !== "evidence"),
+          completedScopes: prevCompletedScopes.includes("evidence")
+            ? prevCompletedScopes
+            : [...prevCompletedScopes, "evidence"],
+        }
+      : {}),
   };
 }
 

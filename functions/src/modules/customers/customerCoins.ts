@@ -319,6 +319,23 @@ export async function debitRedeemedCoinsInTx(
   const doneSnap = await tx.get(ledgerRef as any);
   if (doneSnap.exists) {
     const done = (doneSnap.data() || {}) as any;
+    // Identity before receipt: the ledger id is the razorpay order alone, so
+    // a replay addressed to a DIFFERENT customer/order must never inherit
+    // this row's debit as its own funded result. Report a no-op debit (the
+    // funding gate then reads unfunded and refunds) instead of lying.
+    const storedCustomerId =
+      typeof done.customerId === "string" && done.customerId ? done.customerId : null;
+    const storedOrderId =
+      typeof done.orderId === "string" && done.orderId ? done.orderId : null;
+    if (
+      (storedCustomerId && storedCustomerId !== input.customerId) ||
+      (storedOrderId && storedOrderId !== input.orderId)
+    ) {
+      console.warn(
+        `[Coins] redemption ledger ${coinRedemptionLedgerId(input.razorpayOrderId)} belongs to another customer/order — refusing replay debit.`
+      );
+      return noCoinDebit();
+    }
     return {
       debited: Math.abs(Number(done.delta) || 0),
       balanceAfter: Number(done.balanceAfter) || 0,
@@ -394,9 +411,18 @@ export async function debitRedeemedCoins(input: {
  *
  * Idempotent through the deterministic ledger id
  * `coin_redemption_restore_{orderId}`: a retried refund, a webhook replay, and
- * a cancel-after-refund all converge on ONE restore. No debit row means
+ * a cancel-after-refund all converge on ONE restore. A debit-scoped marker
+ * (`coin_redemption_restore_for_{razorpayOrderId}`) additionally stops two
+ * order ids pointing at the same debit from restoring it twice, and a replay
+ * whose order now names a different debit conflicts (409) instead of
+ * silently absorbing the second debit. No debit row means
  * nothing was debited, so nothing is written. Partial refunds callers must not
  * invoke this (see autoRefund) — only a full refund/cancel restores.
+ *
+ * Order identity is checked against the debit row, mirroring the debit path:
+ * a debit recorded for a DIFFERENT order (a duplicate sharing the same
+ * razorpayOrderId) is a no-op that writes nothing, so it can neither claim
+ * the coins nor block the real order's restore via the markers below.
  */
 export async function restoreRedeemedCoins(input: {
   orderId: string;
@@ -410,16 +436,10 @@ export async function restoreRedeemedCoins(input: {
   );
 
   return db.runTransaction(async (tx: any) => {
-    const doneSnap = await tx.get(restoreRef as any);
-    if (doneSnap.exists) {
-      const done = (doneSnap.data() || {}) as any;
-      return {
-        restored: Math.max(0, Number(done.delta) || 0),
-        balanceAfter: Number(done.balanceAfter) || 0,
-        alreadyDone: true,
-      };
-    }
-
+    // Resolve the debit identity FIRST. The order-scoped restore row alone
+    // cannot tell a true replay from a re-pointed order: if the order now
+    // names a different razorpay order, an earlier restore must not absorb
+    // the call and strand the second debit unrestored.
     let razorpayOrderId = input.razorpayOrderId || "";
     if (!razorpayOrderId) {
       const orderSnap = await tx.get(orderRef as any);
@@ -430,6 +450,25 @@ export async function restoreRedeemedCoins(input: {
         (typeof order?.["payment.razorpayOrderId"] === "string" &&
           order["payment.razorpayOrderId"]) ||
         "";
+    }
+
+    const doneSnap = await tx.get(restoreRef as any);
+    if (doneSnap.exists) {
+      const done = (doneSnap.data() || {}) as any;
+      const storedRazorpayOrderId =
+        typeof done.razorpayOrderId === "string" ? done.razorpayOrderId : "";
+      if (storedRazorpayOrderId && razorpayOrderId && storedRazorpayOrderId !== razorpayOrderId) {
+        throw coinAdjustmentError(
+          409,
+          "COINS_RESTORE_IDEMPOTENCY_CONFLICT",
+          "This order was already restored against a different coin debit."
+        );
+      }
+      return {
+        restored: Math.max(0, Number(done.delta) || 0),
+        balanceAfter: Number(done.balanceAfter) || 0,
+        alreadyDone: true,
+      };
     }
     if (!razorpayOrderId) return { restored: 0, balanceAfter: 0, alreadyDone: true };
 
@@ -443,10 +482,59 @@ export async function restoreRedeemedCoins(input: {
       return { restored: 0, balanceAfter: 0, alreadyDone: true };
     }
     const debit = (debitSnap.data() || {}) as any;
+    // Order identity before any restore claim, mirroring debitRedeemedCoinsInTx:
+    // the ledger id is the razorpay order alone, so a duplicate Firestore order
+    // sharing it must not restore (and, via the markers below, block) a debit
+    // taken for another order. A stored orderId that differs is a no-op and
+    // writes nothing; a legacy debit with no stored orderId is allowed, as on
+    // the debit path. Checked before the marker so a prior restore by the real
+    // order is not re-attributed to the duplicate either.
+    const storedOrderId =
+      typeof debit.orderId === "string" && debit.orderId ? debit.orderId : null;
+    if (storedOrderId && storedOrderId !== orderId) {
+      console.warn(
+        `[Coins] redemption debit for ${razorpayOrderId} belongs to order ${storedOrderId}, not ${orderId} — refusing restore.`
+      );
+      return { restored: 0, balanceAfter: 0, alreadyDone: true };
+    }
     const customerId = typeof debit.customerId === "string" ? debit.customerId : "";
     const coins = Math.abs(Math.floor(Number(debit.delta) || 0));
     if (!customerId || customerId === "guest" || coins <= 0) {
       return { restored: 0, balanceAfter: 0, alreadyDone: true };
+    }
+
+    // One debit restores ONCE, however many order ids point at it. The
+    // order-scoped row above cannot see a second order restoring the same
+    // debit, so a debit-scoped marker is checked (and later written) in the
+    // same transaction — without it, two orders would each mint the coins.
+    const restoreMarkerRef = db
+      .collection("coin_transactions")
+      .doc(`coin_redemption_restore_for_${razorpayOrderId}`);
+    const markerSnap = await tx.get(restoreMarkerRef as any);
+    if (markerSnap.exists) {
+      const marker = (markerSnap.data() || {}) as any;
+      if (marker.customerId && marker.customerId !== customerId) {
+        throw coinAdjustmentError(
+          409,
+          "COINS_RESTORE_IDEMPOTENCY_CONFLICT",
+          "This coin debit was already restored for a different customer."
+        );
+      }
+      const restored = Math.max(0, Math.floor(Number(marker.delta) || 0));
+      const balanceAfter = Number(marker.balanceAfter) || 0;
+      // Mirror this order's restore row so its own replays resolve here.
+      tx.set(restoreRef as any, {
+        customerId,
+        delta: restored,
+        balanceAfter,
+        type: "redemption_restore",
+        reason: `Restored on full refund/cancel of order ${orderId}`,
+        orderId,
+        razorpayOrderId,
+        originalLedgerId: coinRedemptionLedgerId(razorpayOrderId),
+        createdAt: FieldValue.serverTimestamp(),
+      });
+      return { restored, balanceAfter, alreadyDone: true };
     }
 
     const customerRef = db.collection("customers").doc(customerId);
@@ -466,6 +554,17 @@ export async function restoreRedeemedCoins(input: {
       { merge: true }
     );
     tx.set(restoreRef as any, {
+      customerId,
+      delta: coins,
+      balanceAfter: next,
+      type: "redemption_restore",
+      reason: `Restored on full refund/cancel of order ${orderId}`,
+      orderId,
+      razorpayOrderId,
+      originalLedgerId: coinRedemptionLedgerId(razorpayOrderId),
+      createdAt: FieldValue.serverTimestamp(),
+    });
+    tx.set(restoreMarkerRef as any, {
       customerId,
       delta: coins,
       balanceAfter: next,

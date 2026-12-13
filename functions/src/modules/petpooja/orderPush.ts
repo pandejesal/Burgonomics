@@ -382,6 +382,29 @@ export function unresolvedPriorSendParkPatch(): Record<string, any> {
   };
 }
 
+/**
+ * The manual-reconciliation / dead-letter fence for a DIRECT push. Both status
+ * spellings are consulted because `resolvable()` and `hasRecordedPosAcceptance`
+ * already treat either one as authoritative: a legacy or partially-written row
+ * can carry the park (or the dead-letter) on `petpoojaSyncStatus` alone, and a
+ * fence that reads only `petpoojaStatus` would blindly re-POST an ambiguous KOT
+ * the operator has not cleared yet.
+ */
+function isPetpoojaManualReconciliationParked(data: any): boolean {
+  if (!data) return false;
+  if (
+    data.petpoojaStatus === "reconciliation_required" ||
+    data.petpoojaSyncStatus === "reconciliation_required"
+  ) {
+    return true;
+  }
+  if (data.petpoojaAmbiguousProcessing === true) return true;
+  return (
+    !!data.kotSyncFailed &&
+    (data.petpoojaStatus === "failed" || data.petpoojaSyncStatus === "failed")
+  );
+}
+
 export interface PosAddonRow {
   posId: string;
   posGroupId: number;
@@ -576,8 +599,16 @@ async function resolveCatalogLines(order: any): Promise<PosCatalogLine[]> {
     // regardless of selection order (a variation must never discard them).
     let variationAbsolute: number | undefined;
     let addonPriceTotal = 0;
+    // Pricing charges each distinct option id once (applyCatalogBasePrice);
+    // a duplicated selection — or the same id in both customizations and
+    // modifiers — must not add its price (or a second add-on row) again here.
+    const seenOptionIds = new Set<string>();
 
     for (const selection of selections) {
+      if (selection.id) {
+        if (seenOptionIds.has(selection.id)) continue;
+        seenOptionIds.add(selection.id);
+      }
       const match = selection.id ? optionIndex.get(selection.id) : undefined;
       if (!match) {
         gaps.push({
@@ -789,8 +820,7 @@ async function resolveKotDeliveryFeeFromQuote(
 async function ensureAuthoritativeOrderPricing(
   order: any,
   orderId: string,
-  branchId: string,
-  kotDeliveryFee?: KotDeliveryFeeBinding
+  branchId: string
 ): Promise<any> {
   const existing = order?.pricing;
   if (existing && Number.isFinite(Number(existing.grandTotal))) return order;
@@ -805,6 +835,14 @@ async function ensureAuthoritativeOrderPricing(
   }
 
   const orderType = kotOrderType(order);
+  // Raw courier COST for the pricing engine only (it applies the free-delivery
+  // threshold and records any subsidy in `split`). The customer-payable fee is
+  // resolved by the caller AFTER this pricing is written — resolving it here
+  // would override a free-delivery 0 with the courier quote.
+  const courierQuote =
+    orderType === "delivery"
+      ? await resolveKotDeliveryFeeFromQuote(order, orderId, branchId, orderType)
+      : undefined;
 
   const pricing = await calculateOrderPricing({
     // The engine resolves the authoritative catalog price; `price` is only the
@@ -822,11 +860,11 @@ async function ensureAuthoritativeOrderPricing(
     branchId,
     orderType,
     // R6/R6b: the fee is NEVER read off the order document (client-writable).
-    // Only the courier quote already bound to THIS order (or bound moments ago
-    // by resolveKotDeliveryFee) may supply it. When no quote could be verified
-    // the fee is 0 and the order is flagged — the kitchen still cooks.
+    // Only the courier quote bound to THIS order supplies the courier cost.
+    // When no quote could be verified the cost is 0 and the caller flags the
+    // order after pricing — the kitchen still cooks.
     serverDeliveryFee:
-      orderType === "delivery" ? (kotDeliveryFee?.fee ?? 0) : undefined,
+      orderType === "delivery" ? (courierQuote?.fee ?? 0) : undefined,
     couponCode: order?.couponCode,
     // The client always sends zero points after D31–D33; never let a legacy
     // client payload re-introduce a redemption into a POS total.
@@ -2401,6 +2439,13 @@ export async function pushOrderToPetpooja(
   }
 
   const order = orderDoc.data()!;
+  // The snapshot the acceptance-generation bump is computed from. `order` is
+  // the pre-claim read; a staff retry decision (or another acceptance) can land
+  // between it and the POS ack, and computing the generation/cover fields from
+  // the stale snapshot would regress the counter and leave the new acceptance
+  // uncovered (a replayed staff retry could then POST a second KOT). Refreshed
+  // at claim time and again when the ack lands, before any acceptance write.
+  let acceptanceBaseOrder: any = order;
   // Staff boundary: branch-A staff cannot push Branch-B's KOT. System
   // callers (scheduler) pass no caller and skip the check.
   if (caller) await assertOrderBranchAccess(caller, order);
@@ -2456,11 +2501,7 @@ export async function pushOrderToPetpooja(
   // Manual reconciliation guard: an order flagged as ambiguous or parked for
   // reconciliation must NEVER be blindly re-pushed by direct callers or retry
   // loops. Operator intervention is required to verify physical POS/kitchen state first.
-  if (
-    order.petpoojaStatus === "reconciliation_required" ||
-    order.petpoojaAmbiguousProcessing === true ||
-    (order.kotSyncFailed && (order.petpoojaStatus === "failed" || order.petpoojaStatus === "reconciliation_required"))
-  ) {
+  if (isPetpoojaManualReconciliationParked(order)) {
     console.warn(
       `[Petpooja KOT Push] Order ${orderId} is parked for manual reconciliation (reconciliation marker / kotSyncFailed) — blocking blind direct push until operator resolves ambiguity`
     );
@@ -2527,12 +2568,9 @@ export async function pushOrderToPetpooja(
         const fresh = await tx.get(orderDoc.ref);
         const data = (fresh.exists ? fresh.data() : undefined) as any;
         if (!data) return "gone";
+        acceptanceBaseOrder = data;
         // Manual reconciliation guard inside claim transaction (pre-read race check)
-        if (
-          data.petpoojaStatus === "reconciliation_required" ||
-          data.petpoojaAmbiguousProcessing === true ||
-          (data.kotSyncFailed && (data.petpoojaStatus === "failed" || data.petpoojaStatus === "reconciliation_required"))
-        ) {
+        if (isPetpoojaManualReconciliationParked(data)) {
           return "blocked";
         }
         // A racing caller finished the push while we were reading — reuse
@@ -2647,8 +2685,19 @@ export async function pushOrderToPetpooja(
       console.warn(`[Petpooja KOT Push] Order ${orderId} vanished before push — refusing`);
       return false;
     }
+    acceptanceBaseOrder = freshData;
     // Acceptance still wins: never park an order the POS already holds.
     if (freshData.petpoojaOrderId || freshData.petpoojaAcceptedNoId) return true;
+    // Same manual-reconciliation fence as the transactional claim, on the FRESH
+    // read: a park that landed after the pre-read must stop this caller too.
+    // Refused without mutation — the transactional lane parks atomically; here
+    // a plain write could clobber the newer state.
+    if (isPetpoojaManualReconciliationParked(freshData)) {
+      console.warn(
+        `[Petpooja KOT Push] Order ${orderId} is parked for manual reconciliation on the fresh read — refusing push (no transaction support: refused without mutation)`
+      );
+      return false;
+    }
     // A terminal row needs no KOT. Without atomicity we cannot safely write the
     // retirement, so refuse WITHOUT mutation (no POST, no clobber).
     if (isCancelledOrTerminal(freshData)) {
@@ -2728,13 +2777,16 @@ export async function pushOrderToPetpooja(
 
     // B02: never build a KOT/COD payload from client-authored totals. Resolve
     // and persist server pricing first; the formatter itself also fails closed.
-    // R6b: cash delivery orders bind their courier quote HERE (nothing else
-    // did), and an unverifiable quote flags the order instead of blocking food.
+    // The customer-payable delivery fee is resolved AFTER pricing is written:
+    // resolveKotDeliveryFee reads pricing.deliveryFee/split, so a free-delivery
+    // order relays 0 instead of the raw courier quote. (Pricing itself takes
+    // the quote as courier cost — see ensureAuthoritativeOrderPricing.)
+    const pricedOrder = await ensureAuthoritativeOrderPricing(order, orderId, branchId);
     const deliveryBinding = await resolveKotDeliveryFee(
-      order,
+      pricedOrder,
       orderId,
       branchId,
-      kotOrderType(order)
+      kotOrderType(pricedOrder)
     );
     if (deliveryBinding.unverified) {
       console.warn(
@@ -2759,12 +2811,6 @@ export async function pushOrderToPetpooja(
       { merge: true }
     );
 
-    const pricedOrder = await ensureAuthoritativeOrderPricing(
-      order,
-      orderId,
-      branchId,
-      deliveryBinding
-    );
     // POS-11 + M3: price every POS line from the catalog and take the add-on /
     // variation POS ids from it too; park instead of relaying the order
     // document's (client-written) price or modifier ids.
@@ -2940,6 +2986,17 @@ export async function pushOrderToPetpooja(
     if (ok) {
       posAccepted = true;
       posAcceptedOrderId = String(petpoojaOrderId || "");
+      // Refresh the generation base from the CURRENT document before the
+      // acceptance write: a staff decision that landed while the POST was in
+      // flight (e.g. `petpoojaRetryCoversNextAcceptance`) belongs to this
+      // acceptance and must be honoured by the fields written below.
+      try {
+        const freshSnap = await orderDoc.ref.get();
+        const freshData = (freshSnap?.exists ? freshSnap.data() : undefined) as any;
+        if (freshData) acceptanceBaseOrder = freshData;
+      } catch {
+        // Best-effort: fall back to the claim-time snapshot.
+      }
       try {
         posAcceptedAckBody = JSON.stringify(result).slice(0, 500);
       } catch {
@@ -2952,7 +3009,7 @@ export async function pushOrderToPetpooja(
           petpoojaOrderId,
           petpoojaStatus: "synced",
           petpoojaSyncStatus: "synced",
-          ...acceptanceGenerationFields(order),
+          ...acceptanceGenerationFields(acceptanceBaseOrder),
           // KOT-IDEMPOTENCY: the client key and its result land in the SAME
           // write as the acceptance, so the two can never disagree.
           ...kotIdempotencyAcceptanceFields(idempotencyKey),
@@ -2974,7 +3031,7 @@ export async function pushOrderToPetpooja(
         {
           petpoojaAcceptedNoId: true,
           petpoojaAcceptedNoIdAt: FieldValue.serverTimestamp(),
-          ...acceptanceGenerationFields(order),
+          ...acceptanceGenerationFields(acceptanceBaseOrder),
           // KOT-IDEMPOTENCY: same merge as the acceptance above.
           ...kotIdempotencyAcceptanceFields(idempotencyKey),
           // Kept verbatim so an operator can see the vendor really did omit
@@ -3079,7 +3136,7 @@ export async function pushOrderToPetpooja(
       // F3 also recorded a POS acceptance, so it is a new acceptance generation
       // like any other AND it was produced by the push this call just made — a
       // decision waiting for its push therefore covers it.
-      ...acceptanceGenerationFields(order),
+      ...acceptanceGenerationFields(acceptanceBaseOrder),
       ...(posAcceptedOrderId
         ? { petpoojaOrderId: posAcceptedOrderId }
         : {
@@ -3110,6 +3167,7 @@ export async function pushOrderToPetpooja(
         const outcome = await (db as any).runTransaction(async (tx: any) => {
           const fresh = await tx.get(orderDoc.ref);
           const data = (fresh.exists ? fresh.data() : undefined) as any;
+          if (data) acceptanceBaseOrder = data;
           if (data?.petpoojaOrderId || data?.petpoojaAcceptedNoId) {
             tx.set(
               orderDoc.ref,

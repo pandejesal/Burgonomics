@@ -11,6 +11,12 @@ export function timingSafeEqual(a: string, b: string): boolean {
   if (typeof a !== "string" || typeof b !== "string") {
     return false;
   }
+  // Fail closed on empty material: a missing credential/proof/hash must never
+  // compare equal to another missing one ("" === "" is a classic auth bypass
+  // when an upstream guard forgets to reject empty input).
+  if (a.length === 0 || b.length === 0) {
+    return false;
+  }
   const digestA = crypto.createHash("sha256").update(a, "utf8").digest();
   const digestB = crypto.createHash("sha256").update(b, "utf8").digest();
   return crypto.timingSafeEqual(digestA, digestB);
@@ -18,8 +24,22 @@ export function timingSafeEqual(a: string, b: string): boolean {
 
 /**
  * Computes SHA256 HMAC.
+ *
+ * Fail-closed on misconfiguration: Node happily HMACs with an EMPTY key, and
+ * anyone can reproduce that digest — so an unset/blank secret must throw here
+ * rather than mint forgeable signatures. (The verify* helpers below return
+ * false on blank secrets before reaching this; direct callers that mint
+ * proofs fail loudly instead of silently signing with a known key.)
  */
 export function computeHmacSha256(payload: string, secret: string): string {
+  if (typeof payload !== "string") {
+    throw new TypeError("computeHmacSha256: payload must be a string");
+  }
+  if (typeof secret !== "string" || secret.trim().length === 0) {
+    throw new Error(
+      "FATAL: HMAC secret is unset/blank — refusing to sign with an empty key"
+    );
+  }
   return crypto.createHmac("sha256", secret).update(payload).digest("hex");
 }
 
@@ -32,7 +52,13 @@ export function verifyRazorpaySignature(
   signature: string,
   secret: string
 ): boolean {
-  if (!orderId || !paymentId || !signature || !secret) {
+  // Type guards first: malformed (non-string) runtime input fails closed as
+  // `false`, never as a thrown TypeError from the HMAC layer.
+  if (
+    typeof orderId !== "string" || typeof paymentId !== "string" ||
+    typeof signature !== "string" || typeof secret !== "string" ||
+    !orderId || !paymentId || !signature || secret.trim().length === 0
+  ) {
     return false;
   }
   const expectedSignature = computeHmacSha256(`${orderId}|${paymentId}`, secret);
@@ -47,7 +73,11 @@ export function verifyRazorpayWebhookSignature(
   signature: string,
   secret: string
 ): boolean {
-  if (!rawBody || !signature || !secret) {
+  if (
+    typeof rawBody !== "string" || typeof signature !== "string" ||
+    typeof secret !== "string" ||
+    !rawBody || !signature || secret.trim().length === 0
+  ) {
     return false;
   }
   const expectedSignature = computeHmacSha256(rawBody, secret);
@@ -62,7 +92,11 @@ export function verifyPorterWebhookSignature(
   signature: string,
   secret: string
 ): boolean {
-  if (!rawBody || !signature || !secret) {
+  if (
+    typeof rawBody !== "string" || typeof signature !== "string" ||
+    typeof secret !== "string" ||
+    !rawBody || !signature || secret.trim().length === 0
+  ) {
     return false;
   }
   const expectedSignature = computeHmacSha256(rawBody, secret);
@@ -78,7 +112,7 @@ export function verifyPorterWebhookSignature(
  */
 export function getOtpHmacSecret(): string {
   const dedicated = process.env.OTP_HMAC_SECRET;
-  if (!dedicated) {
+  if (!dedicated || dedicated.trim().length === 0) {
     throw new Error(
       "FATAL: OTP_HMAC_SECRET is unset — set a dedicated OTP HMAC secret in " +
         "functions/.env. The Razorpay webhook secret is never reused for OTPs."

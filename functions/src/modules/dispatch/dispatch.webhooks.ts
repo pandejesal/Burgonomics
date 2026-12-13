@@ -112,9 +112,28 @@ const DISPATCH_WEBHOOK_FUTURE_SKEW_MS = 5 * 60 * 1000;
 const TERMINAL_DELIVERY_STATUSES: readonly string[] = ["delivered", "cancelled"];
 
 function terminalDeliveryStatus(d: any): string | null {
+  // Cancelled-code shapes FIRST: legacy/string statuses and writers that stamp
+  // `{code: "CANCELLED"}` (or kind "cancelled") without `terminal: true` are
+  // still final — customerCancel's own terminal predicate reads the code the
+  // same way. Letting them through let a late DELIVERED resurrect a cancelled
+  // order and settle COD cash on it. Checked before the delivered leg so a
+  // cancelled code also defeats the DELIVERED self-confirm exemption below.
+  const statusRaw = d?.status;
+  const statusCode =
+    typeof statusRaw === "string"
+      ? statusRaw.trim().toUpperCase()
+      : typeof statusRaw?.code === "string"
+        ? statusRaw.code.trim().toUpperCase()
+        : "";
+  if (statusCode === "CANCELLED" || statusCode === "CANCELED" || statusRaw?.kind === "cancelled") {
+    return "cancelled";
+  }
   const ds = d?.deliveryStatus;
   if (ds === "delivered" || ds === "cancelled") return ds;
-  if (d?.status?.terminal === true || d?.status?.kind === "completed") return "completed";
+  if (statusRaw?.terminal === true || statusRaw?.kind === "completed") return "completed";
+  if (["DELIVERED", "COMPLETED", "PICKED_UP", "REFUNDED", "FAILED"].includes(statusCode)) {
+    return "completed";
+  }
   return null;
 }
 
@@ -150,6 +169,25 @@ function isContainedManualReview(order: Record<string, any>): boolean {
     order?.rebookTrigger === "customer_cancelled" ||
     order?.rebookTrigger === "returned_to_seller" ||
     order?.rebookTrigger === "cancellation_unverified"
+  );
+}
+
+/**
+ * Active CARRIER-cancel wind-down: `deliveryStatus: "rider_cancelled"` with the
+ * cancel outcome still attached (needsRebook / carrier trigger / RIDER_CANCELLED
+ * status code). A late ALLOTTED/COURIER_ASSIGNED or DISPATCHED on this booking
+ * must not resurrect it to dispatched/in_transit — Porter's webhook fences this
+ * exact state; this file only fenced the needs_review containment half. A bare
+ * rider_cancelled SIDECAR (correlated promotion leaves one with needsRebook
+ * false, trigger null, pre-dispatch order status) is deliberately NOT this:
+ * that booking is live and its progression events must still land.
+ */
+function isActiveRiderCancelled(order: Record<string, any>): boolean {
+  if (order?.deliveryStatus !== "rider_cancelled") return false;
+  return (
+    order?.needsRebook === true ||
+    order?.rebookTrigger === "carrier_cancelled" ||
+    order?.status?.code === "RIDER_CANCELLED"
   );
 }
 
@@ -654,10 +692,19 @@ function computeWebhookEventPatch(
   switch (event) {
     case "DRIVER_ALLOCATED": {
       // No rewind: a late/duplicate courier_assigned must not drag an order that
-      // is already on the road back to "dispatched". (DELIVERED/CANCELLED are
-      // handled by the terminal guard above.)
-      if (currentOrder.deliveryStatus === "in_transit") {
-        ignoredAfter = "in_transit";
+      // is already on the road back to "dispatched", nor resurrect an actively
+      // carrier-cancelled (or manual-review-contained) booking back to
+      // "dispatched". (DELIVERED/CANCELLED are handled by the terminal guard
+      // above; DELIVERED stays exempt — a genuine late completion wins.)
+      if (
+        currentOrder.deliveryStatus === "in_transit" ||
+        isActiveRiderCancelled(currentOrder) ||
+        isContainedManualReview(currentOrder)
+      ) {
+        ignoredAfter =
+          typeof currentOrder.deliveryStatus === "string" && currentOrder.deliveryStatus
+            ? currentOrder.deliveryStatus
+            : "in_transit";
         break;
       }
       const riderName = nonEmpty(
@@ -731,6 +778,17 @@ function computeWebhookEventPatch(
       break;
     }
     case "STARTED_DELIVERY": {
+      // No cancel resurrection (mirrors the DRIVER_ALLOCATED/ARRIVED guards and
+      // Porter's wind-down fence): a late DISPATCHED/PARCEL_PICKED_UP on an
+      // actively carrier-cancelled or contained booking is out-of-order noise,
+      // not a new dispatch — only a fresh book rewrites these states.
+      if (isActiveRiderCancelled(currentOrder) || isContainedManualReview(currentOrder)) {
+        ignoredAfter =
+          typeof currentOrder.deliveryStatus === "string" && currentOrder.deliveryStatus
+            ? currentOrder.deliveryStatus
+            : "rider_cancelled";
+        break;
+      }
       updateData.status = {
         code: "OUT_FOR_DELIVERY",
         label: "Out for delivery",
@@ -1450,14 +1508,77 @@ export async function handleDispatchWebhook(
             const terminal = terminalDeliveryStatus(freshOrder);
             if (terminal) return { terminal };
 
-            // Duplicate convergence on fresh snapshot:
+            // Duplicate convergence on fresh snapshot: a booking landing
+            // between the pre-read and this transaction must not drop the
+            // racing event. Apply its patch (RIDER_CANCELLED/DELIVERED incl.
+            // COD settlement) to the now-bound booking instead of merely
+            // marking the event processed.
             const curProviderId = freshOrder.dispatchOrderId ?? freshOrder.porterOrderId ?? null;
             if (
               freshOrder.deliveryStatus === "dispatched" &&
               curProviderId &&
               normalizeProviderOrderId(curProviderId) === normalizeProviderOrderId(providerOrderId)
             ) {
-              return { alreadyBound: true as const, freshOrder };
+              const storedScope = normalizeProviderOrderId(freshOrder.lastProviderEventDispatchOrderId);
+              const storedClock = Number(freshOrder.lastProviderEventAtMs);
+              if (
+                eventTs !== null &&
+                storedScope &&
+                storedScope === normalizeProviderOrderId(providerOrderId) &&
+                Number.isFinite(storedClock) &&
+                eventTs < storedClock
+              ) {
+                return { alreadyBound: true as const, staleProviderEvent: true as const, freshOrder };
+              }
+              const boundPatch = computeWebhookEventPatch(
+                freshOrder,
+                event,
+                rawEvent,
+                provider,
+                providerOrderId,
+                payload,
+                driver,
+                composedDriverName,
+                riderGps
+              );
+              if (boundPatch.ignoredAfter) {
+                return {
+                  alreadyBound: true as const,
+                  ignoredAfter: boundPatch.ignoredAfter,
+                  freshOrder,
+                };
+              }
+              let boundCashSettlement: Awaited<
+                ReturnType<typeof applyProviderDeliveredCashSettlementInTx>
+              > | null = null;
+              if (event === "DELIVERED") {
+                boundCashSettlement = await applyProviderDeliveredCashSettlementInTx(
+                  tx,
+                  freshOrder,
+                  targetOrderId
+                );
+              }
+              tx.set(
+                targetOrderRef,
+                {
+                  ...boundPatch.updateData,
+                  ...(boundCashSettlement?.patch ?? {}),
+                  ...(eventTs !== null
+                    ? {
+                        lastProviderEventAtMs: eventTs,
+                        lastProviderEventDispatchOrderId: String(providerOrderId),
+                      }
+                    : {}),
+                  updatedAt: FieldValue.serverTimestamp(),
+                },
+                { merge: true }
+              );
+              return {
+                alreadyBound: true as const,
+                freshOrder,
+                riderCancelOutcome: boundPatch.riderCancelOutcome,
+                statementFlag: boundCashSettlement?.statementFlag ?? null,
+              };
             }
 
             // Validate pending correlation on fresh order snapshot:
@@ -1533,6 +1654,11 @@ export async function handleDispatchWebhook(
                 ...(ignoredAfter
                   ? { delivery: eventPatch.ignoredDeliveryMirror }
                   : { deliveryStatus: "dispatched", ...eventPatch.updateData, ...(cashSettlement?.patch ?? {}) }),
+                // Book/bind time: scope the provider clock to THIS booking.
+                // A surviving lastProviderEventAtMs from a superseded booking
+                // must never park this booking's events as stale.
+                lastProviderEventAtMs: eventTs,
+                lastProviderEventDispatchOrderId: String(providerOrderId),
                 updatedAt: FieldValue.serverTimestamp(),
               },
               { merge: true }
@@ -1659,9 +1785,39 @@ export async function handleDispatchWebhook(
             return;
           }
 
+          if (outcome?.staleProviderEvent) {
+            log(`Out-of-order ${rawEvent} ignored on already-bound order ${targetOrderId}`);
+            await parkDispatchEvent(
+              provider,
+              parkId,
+              { orderId: targetOrderId, providerOrderId, rawEvent: rawEvent || null, reason: "stale_provider_event" },
+              `${provider} ${rawEvent || "unknown"} arrived after a newer event — no state rewind`,
+              "low",
+              { snapshot: false }
+            );
+            await markParked("stale_provider_event");
+            return;
+          }
+
           if (outcome?.alreadyBound) {
-            log(`order ${targetOrderId} already bound to ${providerOrderId} (duplicate converged)`);
+            log(`order ${targetOrderId} already bound to ${providerOrderId} (event patch applied)`);
+            if (outcome.statementFlag) logCashCompletionAfterStatement(outcome.statementFlag);
             await markProcessed();
+            if (outcome.riderCancelOutcome) {
+              try {
+                const branchId = outcome.freshOrder?.branchId;
+                if (typeof branchId === "string" && branchId) {
+                  await dispatchFCM({
+                    topic: `branch_${branchId}_orders`,
+                    ...riderCancelBranchAlert(targetOrderId, outcome.riderCancelOutcome),
+                    purpose: "operational",
+                    actor: { trusted: true },
+                  });
+                }
+              } catch {
+                // Best effort
+              }
+            }
             return;
           }
 
@@ -1895,10 +2051,11 @@ export async function handleDispatchWebhook(
     // `status` and leaves `deliveryStatus` at its dispatch value). Checking only
     // deliveryStatus let a late carrier callback resurrect a CANCELLED order as
     // DELIVERED / OUT_FOR_DELIVERY. `terminalDeliveryStatus` covers both shapes.
-    const currentTerminal = terminalDeliveryStatus(freshOrder) !== null;
-    const terminalSelfConfirm =
-      event === "DELIVERED" && freshOrder.deliveryStatus === "delivered";
-    if (currentTerminal && !terminalSelfConfirm) return { kind: "terminal" };
+    const currentTerminal = terminalDeliveryStatus(freshOrder);
+    // Self-confirm only a genuinely delivered-shaped terminal, never a
+    // cancelled-shaped one that happens to carry deliveryStatus "delivered".
+    const terminalSelfConfirm = event === "DELIVERED" && currentTerminal === "delivered";
+    if (currentTerminal !== null && !terminalSelfConfirm) return { kind: "terminal" };
 
     // F6-sticky: once the ACTIVE booking is contained for manual review, every
     // non-DELIVERED event is consumed. DELIVERED stays exempt: a real delivery
@@ -1911,14 +2068,29 @@ export async function handleDispatchWebhook(
     // Monotonic provider clock: a delayed callback whose event time is not
     // NEWER than the last applied event for this booking must not rewind state.
     // Timestamp-less Borzo events keep the arrival-order behaviour they had.
+    // The clock is scoped to the active dispatchOrderId: dispatchBook does
+    // not clear lastProviderEventAtMs on rebook, so an unscoped/mismatched
+    // timestamp belongs to a superseded booking and must not park this
+    // booking's events as stale. Legacy unscoped values reset on first use.
+    const clockDispatchOrderId = normalizeProviderOrderId(
+      freshOrder.dispatchOrderId ?? freshOrder.porterOrderId ?? null
+    );
     if (eventTs !== null) {
       const stored = Number(freshOrder.lastProviderEventAtMs);
+      const storedScope = normalizeProviderOrderId(freshOrder.lastProviderEventDispatchOrderId);
       // Providers commonly stamp events in the same second: equality is NOT
       // out-of-order. Exact redeliveries are already deduped by event id/body
       // hash, so a distinct event at the same instant may legitimately advance
       // the booking (ALLOTTED -> DELIVERED). Only a strictly older event is
       // stale; terminal/containment are re-checked BEFORE this clock guard.
-      if (Number.isFinite(stored) && eventTs < stored) return { kind: "stale_event" };
+      if (
+        Number.isFinite(stored) &&
+        storedScope &&
+        clockDispatchOrderId &&
+        storedScope === clockDispatchOrderId &&
+        eventTs < stored
+      )
+        return { kind: "stale_event" };
     }
 
     const eventPatch = computeWebhookEventPatch(
@@ -1947,7 +2119,13 @@ export async function handleDispatchWebhook(
       {
         ...eventPatch.updateData,
         ...(cashSettlement?.patch ?? {}),
-        ...(eventTs !== null ? { lastProviderEventAtMs: eventTs } : {}),
+        ...(eventTs !== null
+          ? {
+              lastProviderEventAtMs: eventTs,
+              lastProviderEventDispatchOrderId:
+                clockDispatchOrderId ?? String(providerOrderId ?? ""),
+            }
+          : {}),
       },
       { merge: true }
     );

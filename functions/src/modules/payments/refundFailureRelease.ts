@@ -50,6 +50,7 @@ export interface FailedRefundReleaseOutcome {
   outcome:
     | "released"
     | "already_settled"
+    | "already_released"
     | "order_not_found"
     | "unknown_order"
     | "no_change";
@@ -240,6 +241,32 @@ export async function releaseFailedRefund(
       // This order holds no reservation for the refund: still close the
       // records if they name THIS refund, so the console stops offering a
       // retry of a dead attempt. No money field is touched.
+      //
+      // REPLAY-SAFE: a redelivery of the same failure (a second
+      // `refund.failed`, or the `refund.processed`-failed release racing the
+      // real `refund.failed`) reaches this branch after the first delivery
+      // already closed the records. Closing again is not harmless: it bumps
+      // `attemptGeneration` a second time, rewrites `failedAt`, and — via
+      // `announceFailedRefund` treating `no_change` as released — re-alerts
+      // ops and re-messages the customer for one dead attempt. When the
+      // correlated records already read failed for THIS refund (or the
+      // order's `refundLastFailure` names it and no record still awaits
+      // closure), the release is already done: write nothing, say so.
+      const requestNamesThisRefund = !!requestData && requestData.refundId === refundId;
+      const rowNamesThisRefund = !!rowData && rowData.gatewayRefundId === refundId;
+      const requestAlreadyFailed =
+        requestNamesThisRefund && String(requestData?.status || "") === "failed";
+      const rowAlreadyFailed =
+        rowNamesThisRefund && String(rowData?.status || "").toUpperCase() === "FAILED";
+      const lastFailureNamesThisRefund =
+        String((data as any)?.refundLastFailure?.gatewayRefundId || "") === refundId;
+      const alreadyClosedForThisRefund =
+        (requestAlreadyFailed || rowAlreadyFailed || lastFailureNamesThisRefund) &&
+        !(requestNamesThisRefund && !requestAlreadyFailed) &&
+        !(rowNamesThisRefund && !rowAlreadyFailed);
+      if (alreadyClosedForThisRefund) {
+        return { outcome: "already_released" as const };
+      }
       const reason = boundedReason(input.gatewayReason);
       if (requestRef && requestData && requestData.refundId === refundId) {
         tx.set(
@@ -518,6 +545,10 @@ export async function announceFailedRefund(
 ): Promise<void> {
   const reason = boundedReason(input.gatewayReason);
   const orderId = outcome.orderId || input.orderId || "unknown order";
+
+  // A replayed failure whose release already committed must not page ops or
+  // re-message the customer a second time for the same dead attempt.
+  if (outcome.outcome === "already_released") return;
 
   if (outcome.outcome === "already_settled") {
     await captureErrorSnapshot({

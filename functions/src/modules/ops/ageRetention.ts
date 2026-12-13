@@ -73,6 +73,8 @@ export interface AgeCollectionResult {
   years: number;
   scanned: number;
   anonymised: number;
+  /** Rows that WOULD be anonymised in dry-run mode (0 in a live run). */
+  wouldAnonymise: number;
   /** Already marked, empty patch, or unusable timestamp. */
   skipped: number;
   /** Stopped with older rows still matching (time budget or run cap spent). */
@@ -89,8 +91,12 @@ export interface AgeRetentionSummary {
   collections: AgeCollectionResult[];
   scanned: number;
   anonymised: number;
+  /** Total rows counted in dry-run mode (0 in a live run). */
+  wouldAnonymise: number;
   skipped: number;
   failed: number;
+  /** True when nothing was written and only counts were produced. */
+  dryRun: boolean;
   /** Whether the counts document was written. */
   opsRecorded: boolean;
   opsErrorCode?: string;
@@ -104,6 +110,8 @@ export interface AgeRetentionWorkerOptions {
   timeBudgetMs?: number;
   maxUpdatesPerRun?: number;
   batchLimit?: number;
+  /** Preview only: scan and count, never write patches or the ops document. */
+  dryRun?: boolean;
   logger?: (line: string) => void;
 }
 
@@ -146,8 +154,13 @@ function finiteMillis(value: unknown): number | null {
     typeof value === "object" &&
     typeof (value as { toMillis?: unknown }).toMillis === "function"
   ) {
-    const read = (value as { toMillis: () => unknown }).toMillis();
-    ms = typeof read === "number" ? read : Number.NaN;
+    try {
+      const read = (value as { toMillis: () => unknown }).toMillis();
+      ms = typeof read === "number" ? read : Number.NaN;
+    } catch {
+      // Fail closed for THIS row (skip it); never abort the whole page.
+      ms = Number.NaN;
+    }
   }
   return typeof ms === "number" && Number.isFinite(ms) ? ms : null;
 }
@@ -188,6 +201,7 @@ export async function anonymiseAgedRecordsWorker(
     Number.MAX_SAFE_INTEGER
   );
   const logger = options.logger ?? ((line: string) => console.log(line));
+  const dryRun = options.dryRun === true;
   const firestore = (
     options.db ?? (await import("../../core/firebase")).db
   ) as unknown as AgeRetentionDb;
@@ -195,7 +209,8 @@ export async function anonymiseAgedRecordsWorker(
   const startedAtMs = now();
   const runId = new Date(startedAtMs).toISOString().replace(/[:.]/g, "-");
   const deadlineAt = startedAtMs + timeBudgetMs;
-  let totalAnonymised = 0;
+  // Budget counter: actual anonymisations live, would-counts in dry-run.
+  let totalPlanned = 0;
   const summary: AgeRetentionSummary = {
     runId,
     startedAtMs,
@@ -203,8 +218,10 @@ export async function anonymiseAgedRecordsWorker(
     collections: [],
     scanned: 0,
     anonymised: 0,
+    wouldAnonymise: 0,
     skipped: 0,
     failed: 0,
+    dryRun,
     opsRecorded: false,
   };
   const cutoffs: Record<string, string> = {};
@@ -215,6 +232,7 @@ export async function anonymiseAgedRecordsWorker(
       years: spec.years,
       scanned: 0,
       anonymised: 0,
+      wouldAnonymise: 0,
       skipped: 0,
       truncated: false,
       failed: false,
@@ -226,7 +244,7 @@ export async function anonymiseAgedRecordsWorker(
     try {
       let cursor: unknown;
       while (true) {
-        if (totalAnonymised >= maxUpdatesPerRun || now() >= deadlineAt) {
+        if (totalPlanned >= maxUpdatesPerRun || now() >= deadlineAt) {
           result.truncated = true;
           break;
         }
@@ -241,36 +259,48 @@ export async function anonymiseAgedRecordsWorker(
         result.scanned += docs.length;
         if (docs.length === 0) break;
 
-        const room = maxUpdatesPerRun - totalAnonymised;
-        const batch = firestore.batch();
+        const room = maxUpdatesPerRun - totalPlanned;
+        const batch = dryRun ? undefined : firestore.batch();
         let staged = 0;
         for (const doc of docs) {
-          const data = doc.data?.();
-          const createdMs = data ? finiteMillis(data.createdAt) : null;
-          if (!data || createdMs === null || createdMs >= cutoffMs) {
+          try {
+            const data = doc.data?.();
+            const createdMs = data ? finiteMillis(data.createdAt) : null;
+            if (!data || createdMs === null || createdMs >= cutoffMs) {
+              result.skipped += 1;
+              continue;
+            }
+            if (isAlreadyMarked(data)) {
+              result.skipped += 1;
+              continue;
+            }
+            const patch = spec.buildPatch(data);
+            if (!patch || Object.keys(patch).length === 0) {
+              result.skipped += 1;
+              continue;
+            }
+            if (staged >= room) {
+              result.truncated = true;
+              break;
+            }
+            if (batch) batch.set(doc.ref, patch, { merge: true });
+            staged += 1;
+          } catch {
+            // Fail closed per row: skip the unreadable/malformed doc and
+            // keep the already-staged writes — one poison row must not
+            // discard the page or block this collection on every run.
             result.skipped += 1;
-            continue;
           }
-          if (isAlreadyMarked(data)) {
-            result.skipped += 1;
-            continue;
-          }
-          const patch = spec.buildPatch(data);
-          if (!patch || Object.keys(patch).length === 0) {
-            result.skipped += 1;
-            continue;
-          }
-          if (staged >= room) {
-            result.truncated = true;
-            break;
-          }
-          batch.set(doc.ref, patch, { merge: true });
-          staged += 1;
         }
         if (staged > 0) {
-          await batch.commit();
-          result.anonymised += staged;
-          totalAnonymised += staged;
+          if (dryRun) {
+            result.wouldAnonymise += staged;
+            totalPlanned += staged;
+          } else if (batch) {
+            await batch.commit();
+            result.anonymised += staged;
+            totalPlanned += staged;
+          }
         }
         if (result.truncated) break;
         // Skipped/marked rows still advance the cursor, so a full page of
@@ -286,11 +316,13 @@ export async function anonymiseAgedRecordsWorker(
     logger(
       `[AgeRetention] ${result.collection} (>${result.years}y): scanned ${result.scanned}, ` +
         `anonymised ${result.anonymised}, skipped ${result.skipped}, truncated ${result.truncated}` +
+        `${dryRun ? `, dry-run would-anonymise ${result.wouldAnonymise}` : ""}` +
         `${result.failed ? `, failed (${result.errorCode ?? "unknown"})` : ""}`
     );
     summary.collections.push(result);
     summary.scanned += result.scanned;
     summary.anonymised += result.anonymised;
+    summary.wouldAnonymise += result.wouldAnonymise;
     summary.skipped += result.skipped;
     if (result.failed) summary.failed += 1;
   }
@@ -299,7 +331,8 @@ export async function anonymiseAgedRecordsWorker(
 
   // Record the counts in an ops document — one per run, written even when
   // a collection failed, so the failure stays visible. A failed ops write
-  // never masks a completed anonymisation.
+  // never masks a completed anonymisation. Dry-run writes nothing at all.
+  if (!dryRun) {
   try {
     const counts: Record<string, unknown> = {};
     for (const result of summary.collections) {
@@ -333,6 +366,7 @@ export async function anonymiseAgedRecordsWorker(
   } catch (err: unknown) {
     summary.opsErrorCode = errorCodeOf(err);
     logger(`[AgeRetention] ops counts document failed (${summary.opsErrorCode})`);
+  }
   }
 
   if (summary.failed === AGE_RETENTION_SPECS.length) {

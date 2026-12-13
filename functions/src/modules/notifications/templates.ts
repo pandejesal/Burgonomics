@@ -12,6 +12,17 @@ import type { Message } from "firebase-admin/messaging";
  */
 export const PUSH_BODY_MAX_CHARS = 120;
 
+/**
+ * Paise → rupee copy without losing or inventing money. Whole rupees render
+ * without decimals; a part-rupee amount keeps its exact 2dp value (₹260.50,
+ * never a rounded ₹261).
+ */
+export function formatPaiseForCopy(paise: unknown): string {
+  const value = Number(paise);
+  if (!Number.isFinite(value)) return "0";
+  return value % 100 === 0 ? String(value / 100) : (value / 100).toFixed(2);
+}
+
 /** Server-side truncate backstop for tray bodies (~120 chars, word-safe). */
 export function truncatePushText(text: string, maxChars = PUSH_BODY_MAX_CHARS): string {
   const clean = String(text || "").replace(/\s+/g, " ").trim();
@@ -265,8 +276,8 @@ export const STATUS_MESSAGES: Record<
       }
       const partialPaise = Number(o.partiallyRefundedPaise) || 0;
       if (partialPaise > 0) {
-        return `Order #${o.orderNumber} was cancelled. A partial refund of ₹${Math.round(
-          partialPaise / 100
+        return `Order #${o.orderNumber} was cancelled. A partial refund of ₹${formatPaiseForCopy(
+          partialPaise
         )} has already been processed${o.refundAwaitingReview === true ? "; the remaining refund is awaiting review" : ""}.`;
       }
       if (o.refundAwaitingReview === true) {
@@ -390,7 +401,7 @@ export function buildRefundReviewAlertMessage(
   badge?: number
 ): Message {
   const title = "Refund review required";
-  const rupees = Math.round((Number(refund.amountPaise) || 0) / 100);
+  const rupees = formatPaiseForCopy(refund.amountPaise);
   const body = truncatePushText(
     `Order #${refund.orderNumber} was paid and then cancelled. A refund of ₹${rupees} is awaiting approval — review the refund queue.`
   );

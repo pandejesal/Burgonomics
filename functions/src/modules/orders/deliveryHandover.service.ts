@@ -87,7 +87,14 @@ export function cashCollectedPatch(
   // Whole-patch first-completion gate: a repeated hand-over must not restate
   // the amount, move the month, or mint a second collection receipt.
   if (!isFirstCashCompletion(order)) return {};
-  const due = Number(order?.cashDuePaise);
+  // Fail closed on an unreadable amount: `Number(null) === 0` would mint a
+  // zero-due "paid" stamp and fractional/string dues would stamp non-paise
+  // money. Only a server-written safe-integer paise amount may be collected
+  // (0 is a real zero-due bill). Mirrors the deliveryOtp gate and the
+  // counter-cash lane's `cashDuePaiseOrNull` check.
+  const rawDue = order?.cashDuePaise;
+  if (typeof rawDue !== "number" || !Number.isSafeInteger(rawDue) || rawDue < 0) return {};
+  const due = rawDue;
   const existing =
     order?.payment && typeof order.payment === "object" && !Array.isArray(order.payment)
       ? order.payment
@@ -110,8 +117,10 @@ export function cashCollectedPatch(
     cashCollectedAt: collectedAt,
     cashCollectedAtMs: completedAtMs,
     // M8 r4: receipt may claim "Collected" only with the server stamp written
-    // in the same patch as the collected amount.
-    receiptEvidence: receiptEvidenceStamp("cash", due),
+    // in the same patch as the collected amount. Bind the stamp to the
+    // completion instant (not a second clock read) so the receipt can never
+    // disagree with the month the settlement patch moves the sale to.
+    receiptEvidence: { ...receiptEvidenceStamp("cash", due), stampedAtMs: completedAtMs },
     ...settlementPatch,
   };
 }
@@ -146,18 +155,28 @@ export async function verifyDeliveryOtp(params: VerifyDeliveryOtpParams): Promis
     if (!isBrandAdminClaim(staffCaller) && !["branch_owner", "branch_staff"].includes(staffCaller.role ?? "")) {
       const staffSnapshot = await transaction.get(db.collection("admins").doc(caller.uid!));
       const staffData = staffSnapshot.data();
+      // An explicitly suspended registry row admits nobody (mirrors requireRole).
+      if (staffData?.active === false) {
+        throw new DeliveryOtpError("FORBIDDEN", "Forbidden: staff authorization required", 403);
+      }
       const role: unknown = staffData?.role;
       if (typeof role !== "string" || !["brand_owner", "developer", "branch_owner", "branch_staff"].includes(role)) {
         throw new DeliveryOtpError("FORBIDDEN", "Forbidden: staff authorization required", 403);
       }
+      // Registry scope authority (mirrors readAdminRegistry): a present
+      // branchIds array is the whole scope (even empty = closed); otherwise
+      // the singular branchId; otherwise NO branches. Never fall back to the
+      // token's stale branchIds, and never honour a registry `isBrandAdmin`
+      // boolean — brand status derives from the registry ROLE only, so a
+      // branch_staff row cannot escalate to a global override.
       const adminBranchIds = Array.isArray(staffData?.branchIds)
         ? staffData.branchIds.filter((b: unknown): b is string => typeof b === "string")
-        : (typeof staffData?.branchId === "string" && staffData.branchId ? [staffData.branchId] : undefined);
+        : (typeof staffData?.branchId === "string" && staffData.branchId ? [staffData.branchId] : []);
       staffCaller = {
         ...caller,
         role,
-        branchIds: adminBranchIds ?? caller.branchIds,
-        isBrandAdmin: typeof staffData?.isBrandAdmin === "boolean" ? staffData.isBrandAdmin : caller.isBrandAdmin,
+        branchIds: adminBranchIds,
+        isBrandAdmin: role === "brand_owner" || role === "developer",
       };
     }
     await assertOrderBranchAccess(staffCaller, order, transaction);

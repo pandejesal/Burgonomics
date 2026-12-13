@@ -9,6 +9,7 @@ import {
   previousSettlementMonthKey,
   settlementEffectiveAtMsOf,
   settlementMonthBounds,
+  settlementStatementId,
   statementPaiseOf,
   type SettlementPaymentRecord,
   type SettlementStatement,
@@ -1145,6 +1146,44 @@ async function markPayoutProcessing(params: {
 }
 
 /**
+ * Resolves the CURRENT statement for a branch-month inside a transaction so
+ * settle/reverse can keep its stored outstanding/paidStatus in step with the
+ * ledger even when the payout's own statement version was superseded after
+ * the claim. Returns nulls when the record's statement is still current (or
+ * the versions doc is unreadable), meaning "update only the record's statement".
+ */
+async function readCurrentStatementInTx(params: {
+  firestore: any;
+  tx: any;
+  branchMonthKey: string;
+  recordStatementId: string;
+}): Promise<{ ref: any; data: any } | null> {
+  const versionsRef = params.firestore
+    .collection(SETTLEMENT_VERSIONS)
+    .doc(params.branchMonthKey);
+  const versionsSnap = await params.tx.get(versionsRef);
+  const latestVersion = Number(
+    versionsSnap?.exists ? (versionsSnap.data?.() as any)?.latestVersion : 0
+  ) || 0;
+  if (!Number.isInteger(latestVersion) || latestVersion < 1) return null;
+  let currentId: string;
+  try {
+    currentId = settlementStatementId(
+      String(params.branchMonthKey).slice(0, params.branchMonthKey.lastIndexOf("_")),
+      String(params.branchMonthKey).slice(params.branchMonthKey.lastIndexOf("_") + 1),
+      latestVersion
+    );
+  } catch {
+    return null;
+  }
+  if (currentId === params.recordStatementId) return null;
+  const ref = params.firestore.collection(SETTLEMENT_STATEMENTS).doc(currentId);
+  const snap = await params.tx.get(ref);
+  if (!snap?.exists) return null;
+  return { ref, data: snap.data() };
+}
+
+/**
  * Settles a payout record (`status -> "processed"`), credits `settlement_payments`
  * ledger (`settledNetPaise` + `payments[]`), updates the statement's
  * `outstandingPaise` / `paidStatus`, and releases `activePayoutId`.
@@ -1189,6 +1228,15 @@ export async function settlePayoutRecord(params: {
     const ledgerRef = firestore.collection(SETTLEMENT_PAYMENTS).doc(branchMonthKey);
     const stmtRef = firestore.collection(SETTLEMENT_STATEMENTS).doc(existing.statementId);
     const [ledgerSnap, stmtSnap] = await Promise.all([tx.get(ledgerRef), tx.get(stmtRef)]);
+    // If this payout's statement was superseded after the claim, the current
+    // statement must move with the ledger too — otherwise its stored
+    // outstandingPaise keeps the pre-settle value and misstates the balance.
+    const currentStmt = await readCurrentStatementInTx({
+      firestore,
+      tx,
+      branchMonthKey,
+      recordStatementId: existing.statementId,
+    });
 
     const ledgerData = (ledgerSnap?.exists ? ledgerSnap.data() : null) as any;
     const ledgerNet = Number(ledgerData?.settledNetPaise) || 0;
@@ -1336,6 +1384,25 @@ export async function settlePayoutRecord(params: {
       );
     }
 
+    if (currentStmt) {
+      const curStmt = currentStmt.data as SettlementStatement;
+      const curPayments = Array.isArray(curStmt.payments) ? [...curStmt.payments] : [];
+      const curOutstanding = curStmt.netPayablePaise - nextLedgerNet;
+      tx.set(
+        currentStmt.ref,
+        {
+          paidStatus: curOutstanding === 0 ? "paid" : "unpaid",
+          paidAtMs: curStmt.paidAtMs ?? nextLedgerPayments[0]?.paidAtMs ?? now,
+          paymentReference:
+            curStmt.paymentReference ?? nextLedgerPayments[0]?.reference ?? reference,
+          payments: [...curPayments, paymentEntry],
+          outstandingPaise: curOutstanding,
+          paidUpdatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    }
+
     return updatedPayout;
   });
 }
@@ -1464,6 +1531,16 @@ export async function reversePayoutRecord(params: {
     const stmtRef = firestore.collection(SETTLEMENT_STATEMENTS).doc(existing.statementId);
     const [ledgerSnap, stmtSnap] = await Promise.all([tx.get(ledgerRef), tx.get(stmtRef)]);
     const ledgerData = (ledgerSnap?.exists ? ledgerSnap.data() : null) as any;
+    // Keep the CURRENT statement in step with the ledger when this payout's
+    // statement was superseded: without this its stored outstandingPaise
+    // stays at the pre-reversal value (e.g. 0 after a full settle), which
+    // blocks re-payout of the restored residual as "nothing outstanding".
+    const currentStmt = await readCurrentStatementInTx({
+      firestore,
+      tx,
+      branchMonthKey,
+      recordStatementId: existing.statementId,
+    });
 
     const resolvedGatewayId = params.razorpayPayoutId ?? existing.razorpayPayoutId ?? existing.id;
     const reason = (params.failureReason || "RazorpayX payout reversed").slice(0, 400);
@@ -1532,6 +1609,22 @@ export async function reversePayoutRecord(params: {
             paidStatus: nextOutstanding === 0 ? "paid" : "unpaid",
             payments: [...stmtPayments, reversalEntry],
             outstandingPaise: nextOutstanding,
+            paidUpdatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+      }
+
+      if (currentStmt) {
+        const curStmt = currentStmt.data as SettlementStatement;
+        const curPayments = Array.isArray(curStmt.payments) ? [...curStmt.payments] : [];
+        const curOutstanding = curStmt.netPayablePaise - nextLedgerNet;
+        tx.set(
+          currentStmt.ref,
+          {
+            paidStatus: curOutstanding === 0 ? "paid" : "unpaid",
+            payments: [...curPayments, reversalEntry],
+            outstandingPaise: curOutstanding,
             paidUpdatedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
@@ -1619,6 +1712,26 @@ export async function applyGatewayPayoutEntity(params: {
     !TERMINAL_GATEWAY_STATUSES.has(entityStatus) && TERMINAL_GATEWAY_STATUSES.has(eventStatus)
       ? eventStatus
       : entityStatus;
+
+  // A signed terminal event that CONTRADICTS a terminal entity status is
+  // anomalous data (e.g. payout.failed carrying a "processed" entity): never
+  // settle/fail/reverse on one half of it. Park as uncertain so the probe —
+  // which fetches a fresh entity, with no competing event — resolves it.
+  // failed/rejected/cancelled are one failure class, not a contradiction.
+  const terminalClass = (s: string): string =>
+    s === "processed" ? "processed" : s === "reversed" ? "reversed" : "failed";
+  if (
+    TERMINAL_GATEWAY_STATUSES.has(entityStatus) &&
+    TERMINAL_GATEWAY_STATUSES.has(eventStatus) &&
+    terminalClass(entityStatus) !== terminalClass(eventStatus)
+  ) {
+    return await markPayoutUncertain({
+      payoutRecordId,
+      reason: `gateway status conflict: entity=${entityStatus} event=${eventStatus} source=${source}`,
+      db: firestore,
+      now,
+    });
+  }
 
   if (status === "processed") {
     return await settlePayoutRecord({
@@ -2173,14 +2286,23 @@ export async function getPayoutStatus(input: GetPayoutStatusInput): Promise<{
     .doc(`${branchId}_${monthKey}`)
     .get();
   const ledger = (ledgerSnap?.exists ? ledgerSnap.data() : null) as any;
-  const payoutIds: string[] = Array.isArray(ledger?.payoutIds) ? ledger.payoutIds : [];
-  const payouts: PayoutRecord[] = [];
-  for (const id of payoutIds) {
-    const pSnap = await firestore.collection(SETTLEMENT_PAYMENTS).doc(id).get();
-    if (pSnap?.exists) {
-      payouts.push(pSnap.data() as PayoutRecord);
-    }
-  }
+  const payoutIds: string[] = (Array.isArray(ledger?.payoutIds) ? ledger.payoutIds : []).filter(
+    (id: unknown): id is string => typeof id === "string" && id.length > 0
+  );
+  const payoutRefs = payoutIds.map((id) =>
+    firestore.collection(SETTLEMENT_PAYMENTS).doc(id)
+  );
+  // Batch the per-payout reads in one round trip (order-preserving); fall back
+  // to concurrent reads only for Firestore doubles without `getAll`.
+  const payoutSnaps: any[] =
+    payoutRefs.length === 0
+      ? []
+      : typeof firestore.getAll === "function"
+        ? await firestore.getAll(...payoutRefs)
+        : await Promise.all(payoutRefs.map((ref: any) => ref.get()));
+  const payouts: PayoutRecord[] = payoutSnaps
+    .filter((pSnap) => pSnap?.exists)
+    .map((pSnap) => pSnap.data() as PayoutRecord);
   const settledNetPaise = Number(ledger?.settledNetPaise) || 0;
 
   return {

@@ -196,8 +196,14 @@ export async function setStaffActive(
       throw refusal("TARGET_NOT_STAFF", "Only staff accounts can be suspended here.", 409);
     }
 
-    const current = target.active === true;
-    if (current === input.active) {
+    // No-op ONLY on an exact stored match. Coercing with `=== true` treated a
+    // legacy profile with NO `active` field as already-suspended: a suspend
+    // call then returned changed:false with no audit row, no suspendedAt/By
+    // stamp, and the post-commit chat purge skipped (its still-inactive check
+    // is `=== false`) — the operator kept chat membership indefinitely.
+    // A missing/garbage flag is not the requested state, so fall through and
+    // write the explicit boolean + audit in this transaction.
+    if (target.active === input.active) {
       return { changed: false };
     }
 

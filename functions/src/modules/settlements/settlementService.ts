@@ -612,7 +612,11 @@ async function generateSettlementStatementAttempt(
   const pendingPeekSnap: any = await pendingPeekRef.get();
   const pendingPeekData = pendingPeekSnap?.exists ? (pendingPeekSnap.data() as any) : null;
   const peekClass = classifySettlementPendingCorrections(pendingPeekData?.pendingCorrections, orders);
-  if (peekClass.blockingOrderIds.length > 0) {
+  // A truncated scan cannot be fixed by rescanning with the same bounds: the
+  // blocking hand-over may sit beyond the cap forever. Publish the honest
+  // incomplete floor instead (truncation already blocks payment) and retain
+  // the pending entry below for a later, wider rescan — never abort forever.
+  if (peekClass.blockingOrderIds.length > 0 && !truncated) {
     throw new SettlementError(
       "SETTLEMENT_SCAN_CHANGED",
       `A counter hand-over completed during generation for ${branchId} ${monthKey} (orders ${peekClass.blockingOrderIds.join(", ")}); rescanning before publishing`,
@@ -620,7 +624,9 @@ async function generateSettlementStatementAttempt(
     );
   }
 
-  if (input.omitWhenEmpty && !feeApplicable.applicable && !traded && !unresolved.count && !unresolved.truncated) {
+  // A truncated scan is a floor, never proof of an empty month: trades beyond
+  // the cap are unseen, so omitting here would silently skip the branch.
+  if (input.omitWhenEmpty && !truncated && !feeApplicable.applicable && !traded && !unresolved.count && !unresolved.truncated) {
     return null;
   }
 
@@ -643,7 +649,10 @@ async function generateSettlementStatementAttempt(
     // aborts here (before any write) and the wrapper rescans with the sale
     // counted. Included entries are cleared below in the same publish write.
     const pendingClass = classifySettlementPendingCorrections(versionsData?.pendingCorrections, orders);
-    if (pendingClass.blockingOrderIds.length > 0) {
+    // Same truncation rule as the peek above: on a truncated scan, publish the
+    // flagged incomplete floor and retain the entry (remainingPending) rather
+    // than aborting every rescan with the same bounds.
+    if (pendingClass.blockingOrderIds.length > 0 && !truncated) {
       throw new SettlementError(
         "SETTLEMENT_SCAN_CHANGED",
         `A counter hand-over completed during generation for ${branchId} ${monthKey} (orders ${pendingClass.blockingOrderIds.join(", ")}); rescanning before publishing`,
@@ -753,7 +762,7 @@ async function writeSettlementAudit(
   }
 }
 
-function asStatement(data: any): SettlementStatement | null {
+export function asStatement(data: any): SettlementStatement | null {
   if (!data || typeof data !== "object") return null;
   if (!data.id || !data.branchId || !data.monthKey) return null;
   // A stored document, not a built statement: rows written before a column
@@ -771,6 +780,10 @@ function asStatement(data: any): SettlementStatement | null {
     cashCommissionPaise: statementPaiseOf(data.cashCommissionPaise),
     cashCommissionGstPaise: statementPaiseOf(data.cashCommissionGstPaise),
     cashCommissionTotalPaise: statementPaiseOf(data.cashCommissionTotalPaise),
+    // Legacy minimal docs were accepted without these; default safely so CSV
+    // and other readers never throw on `new Date(undefined)` / `notes.join`.
+    generatedAtMs: millisOf(data.generatedAtMs, 0),
+    notes: Array.isArray(data.notes) ? data.notes : [],
   } as SettlementStatement;
 }
 

@@ -360,8 +360,17 @@ function classifyPorterCancellation(
   return { cancelAlert, reason };
 }
 
-/** Terminal/wind-down guard shared by the poller's transactional writes. */
-function porterPollGuardBlocks(order: any): boolean {
+/**
+ * Terminal/wind-down guard shared by the poller's transactional writes.
+ * A customer-cancelled order blocks every NON-cancel poll: a pre-cancel GET
+ * result (e.g. STARTED_DELIVERY) must not rewrite status after the cancel.
+ * Cancel polls stay allowed so they can park the order for review.
+ */
+function porterPollGuardBlocks(
+  order: any,
+  opts?: { allowCustomerCancelled?: boolean }
+): boolean {
+  if (!opts?.allowCustomerCancelled && porterCustomerCancelled(order)) return true;
   if (porterTerminalStatus(order)) return true;
   const ds = typeof order?.deliveryStatus === "string" ? order.deliveryStatus : "";
   return (
@@ -671,8 +680,13 @@ function porterCreateUncertainError(err: any): any {
  * transaction when available; read-check + direct claim on shims without it.
  */
 async function claimPorterDispatch(orderDoc: any, order: any): Promise<any | null> {
+  // `driver_allocated` is an ACTIVE status (ACTIVE_DELIVERY_STATUSES) and the
+  // cancel path below treats it as a live Porter booking. Omitting it here
+  // made the idempotent-replay check miss a live allocated booking, so a
+  // repeat tap claimed dispatch_pending and POSTed a SECOND paid rider.
   const isDispatched = (d: any): boolean =>
-    !!d?.porterOrderId && ["dispatched", "in_transit"].includes(d?.deliveryStatus);
+    !!d?.porterOrderId &&
+    ["dispatched", "in_transit", "driver_allocated"].includes(d?.deliveryStatus);
   // Cross-provider guards (multi-provider dispatch layer): the generic router
   // (/dispatch/book) runs its own claim over the same order doc. A direct
   // /porter/book tap must never race it or hijack another provider's booking.
@@ -1164,45 +1178,83 @@ export async function cancelPorterBooking(
   const order = orderDoc.data()!;
   if (caller) await assertOrderBranchAccess(caller, order);
 
-  const deliveryStatus = (order as any).deliveryStatus as string | undefined;
-  const porterOrderId = (order as any).porterOrderId as string | undefined;
-  const active =
-    !!porterOrderId &&
-    (deliveryStatus === "dispatched" ||
-      deliveryStatus === "in_transit" ||
-      deliveryStatus === "driver_allocated");
-  if (!active) {
+  const nothingToCancelError = (): Error => {
     const nothing: any = new Error("No active Porter booking to cancel for this order.");
     nothing.statusCode = 409;
     nothing.code = "NOTHING_TO_CANCEL";
-    throw nothing;
-  }
+    return nothing;
+  };
 
-  await orderDoc.ref.set(
-    {
-      deliveryStatus: "rider_cancelled",
-      porterDispatchStatus: "cancelled_by_store",
-      porterProviderCancel: "manual-required",
-      // Written atomically with the local release above: if this write fails
-      // the function throws and nothing is released, so there is never a
-      // rebookable order without the blocking pending-cancel record.
-      dispatchPendingCancel: buildPendingCancelWrite({
-        provider: "porter",
-        providerOrderId: String(porterOrderId),
-        reason: "staff_cancelled",
-        requestedBy: staffName || "Branch Staff",
-      }),
-      needsRebook: true,
-      // Staff-initiated cancel: stomp any stale `carrier_cancelled` trigger so
-      // the auto-rebook worker never re-dispatches a cancel the staff chose.
-      rebookTrigger: "staff_cancelled",
-      riderCancellationReason: `Booking cancelled by ${staffName || "Branch Staff"} — confirm cancellation in the Porter dashboard`,
-      cancelledBy: staffName || "Branch Staff",
-      cancelledAt: FieldValue.serverTimestamp(),
-      updatedAt: FieldValue.serverTimestamp(),
-    },
-    { merge: true }
-  );
+  // Check + write in ONE transaction on a FRESH read: the pre-read above is
+  // only a fast path. A DELIVERED webhook/poll (or rebook) landing between it
+  // and a blind merge set must win — overwriting it with
+  // rider_cancelled + needsRebook would resurrect a finished delivery.
+  const applyCancel = async (tx: any) => {
+    const freshSnap = await tx.get(orderDoc.ref);
+    const fresh = (freshSnap?.exists === false ? undefined : freshSnap?.data?.()) as any;
+    if (!fresh) return { missing: true as const };
+    // Re-authorize on the fresh document (branch may have changed).
+    if (caller) await assertOrderBranchAccess(caller, fresh);
+
+    const deliveryStatus = fresh.deliveryStatus as string | undefined;
+    const porterOrderId = fresh.porterOrderId as string | undefined;
+    const active =
+      !!porterOrderId &&
+      (deliveryStatus === "dispatched" ||
+        deliveryStatus === "in_transit" ||
+        deliveryStatus === "driver_allocated");
+    // Ownership fence (same predicate the webhook/poller use): a stale
+    // porterOrderId left on an order since rebooked to another carrier must
+    // not let a Porter cancel release — and pending-cancel-block — a live
+    // dispatch this order no longer owns.
+    if (!active || !porterOwnsBooking(fresh, porterOrderId)) {
+      return { nothing: true as const };
+    }
+
+    tx.set(
+      orderDoc.ref,
+      {
+        deliveryStatus: "rider_cancelled",
+        porterDispatchStatus: "cancelled_by_store",
+        porterProviderCancel: "manual-required",
+        // Written atomically with the local release above: if this write fails
+        // the function throws and nothing is released, so there is never a
+        // rebookable order without the blocking pending-cancel record.
+        dispatchPendingCancel: buildPendingCancelWrite({
+          provider: "porter",
+          providerOrderId: String(porterOrderId),
+          reason: "staff_cancelled",
+          requestedBy: staffName || "Branch Staff",
+        }),
+        needsRebook: true,
+        // Staff-initiated cancel: stomp any stale `carrier_cancelled` trigger so
+        // the auto-rebook worker never re-dispatches a cancel the staff chose.
+        rebookTrigger: "staff_cancelled",
+        riderCancellationReason: `Booking cancelled by ${staffName || "Branch Staff"} — confirm cancellation in the Porter dashboard`,
+        cancelledBy: staffName || "Branch Staff",
+        cancelledAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+    return { ok: true as const };
+  };
+
+  const outcome: any =
+    db && typeof (db as any).runTransaction === "function"
+      ? await (db as any).runTransaction(applyCancel)
+      : await applyCancel({
+          get: (ref: any) => ref.get(),
+          set: (ref: any, data: any, opts?: any) => ref.set(data, opts),
+        });
+  if (outcome?.missing) {
+    const missing: any = new Error(`Order ${orderId} not found`);
+    missing.statusCode = 404;
+    missing.code = "ORDER_NOT_FOUND";
+    throw missing;
+  }
+  if (outcome?.nothing) throw nothingToCancelError();
+  if (!outcome?.ok) throw new Error("cancelPorterBooking: unrecognised transaction outcome");
 
   return {
     success: true,
@@ -2458,7 +2510,7 @@ export async function pollActivePorterOrdersWorker(): Promise<{
             const fresh = freshSnap?.exists ? freshSnap.data() : undefined;
             if (!fresh) return;
             if (!porterOwnsBooking(fresh, porterOrderId)) return;
-            if (porterPollGuardBlocks(fresh)) return;
+            if (porterPollGuardBlocks(fresh, { allowCustomerCancelled: isCancelPoll })) return;
 
             const updatePayload: Record<string, any> = {
               lastPolledAt: FieldValue.serverTimestamp(),

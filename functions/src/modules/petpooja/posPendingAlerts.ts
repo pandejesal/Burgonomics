@@ -148,6 +148,21 @@ function hasPosObligation(order: any): boolean {
   return method === "cod" || method === "cash";
 }
 
+/**
+ * Accepted-no-id is not "no acceptance": the relay took the payload but the
+ * POS issued nothing to reconcile against, so the copy asks for a print
+ * check instead of blaming the connection. P1-K: an ambiguous POST is the
+ * same thing from the kitchen's side — somebody must LOOK at the outlet.
+ */
+function pendingReasonFor(order: any): string {
+  return order?.petpoojaStatus === "reconciliation_required" ||
+    order?.petpoojaAmbiguousProcessing === true
+    ? "the POS reply was ambiguous — the KOT may or may not have printed. Check the POS and confirm it"
+    : order?.petpoojaAcceptedNoId === true
+      ? "the POS accepted it without an order id — verify the KOT printed at the outlet"
+      : "it has no POS acceptance. Check the POS connection.";
+}
+
 function orderLabel(order: any, orderId: string): string {
   const shortCode =
     typeof order?.shortCode === "string" && order.shortCode.trim()
@@ -244,6 +259,155 @@ function isAlertCandidate(order: any): boolean {
  */
 function owesAnyStage(order: any, now: number): boolean {
   return needsStage(order, "2m", now) || needsStage(order, "5m", now);
+}
+
+/**
+ * Alert lease + resolve-race revalidation.
+ *
+ * The scan snapshot can be stale by dispatch time: the KOT may have been
+ * confirmed (`petpoojaOrderId` set, status moved on) or resolved by staff
+ * after the scan read it, and two overlapping ticks can both see a missing
+ * marker and both dispatch. Markers are still written ONLY after the
+ * transport accepts (so a failed dispatch retries), so before dispatching
+ * the worker transactionally claims the stage with a short lease ON THE
+ * FRESH document: the claim re-reads inside the transaction and refuses if
+ * the order no longer owes this stage or another worker holds a fresh
+ * lease. On transport failure the lease is released (only if still ours)
+ * so the next tick retries immediately; on success the final marker is
+ * written and the lease cleared. A crashed claim blocks only its stage
+ * until the lease expires — the next stage (escalation) still fires.
+ */
+export const POS_PENDING_ALERT_LEASE_MS = 10 * 60 * 1000;
+
+type AlertStage = "2m" | "5m" | "dead_letter" | "dead_letter_escalation";
+
+const ALERT_LEASE_FIELD: Record<AlertStage, string> = {
+  "2m": "posPendingAlert2mLeaseAt",
+  "5m": "posPendingEscalated5mLeaseAt",
+  dead_letter: "kotDeadLetterAlertLeaseAt",
+  dead_letter_escalation: "kotDeadLetterEscalatedLeaseAt",
+};
+
+/** True when this FRESH doc still owes exactly this stage to staff. */
+function stageStillOwed(order: any, stage: AlertStage, now: number): boolean {
+  if (!order || order.petpoojaOrderId) return false;
+  if (!hasPosObligation(order)) return false;
+  const branchId = typeof order.branchId === "string" ? order.branchId.trim() : "";
+  if (!branchId) return false;
+  if (stage === "dead_letter") {
+    return isDeadLetteredKot(order) && needsStage(order, "2m", now);
+  }
+  if (stage === "dead_letter_escalation") {
+    return isDeadLetteredKot(order) && needsStage(order, "5m", now);
+  }
+  if (order.petpoojaStatus === "failed") return false;
+  if (!(ALERT_STATUSES as readonly string[]).includes(order.petpoojaStatus)) return false;
+  return needsStage(order, stage, now);
+}
+
+function leaseIsFresh(order: any, stage: AlertStage, now: number): boolean {
+  const leaseAt = timestampMs(order?.[ALERT_LEASE_FIELD[stage]]);
+  return leaseAt > 0 && now - leaseAt < POS_PENDING_ALERT_LEASE_MS;
+}
+
+/**
+ * Claim `stage` for this order. Returns the fresh order to alert on, or
+ * null when the stage is no longer owed (resolved/raced) or another tick
+ * holds the lease. Falls back to a fresh `ref.get()` re-read on stores
+ * without `runTransaction` (test doubles / legacy shims), which still
+ * closes the resolve race; only the cross-worker atomicity needs the tx.
+ */
+async function claimAlertStage(
+  ref: any,
+  stage: AlertStage,
+  scannedOrder: any,
+  now: number
+): Promise<any | null> {
+  const leaseField = ALERT_LEASE_FIELD[stage];
+  if (db && typeof (db as any).runTransaction === "function" && ref) {
+    return await (db as any).runTransaction(async (tx: any) => {
+      const snap = typeof tx?.get === "function" ? await tx.get(ref) : null;
+      if (snap && snap.exists === false) return null;
+      const fresh = snap?.data?.() ?? scannedOrder;
+      if (!stageStillOwed(fresh, stage, now)) return null;
+      if (leaseIsFresh(fresh, stage, now)) return null;
+      tx.set(ref, { [leaseField]: now }, { merge: true });
+      return fresh;
+    });
+  }
+  let fresh = scannedOrder;
+  if (ref && typeof ref.get === "function") {
+    try {
+      const snap = await ref.get();
+      if (snap && snap.exists === false) return null;
+      const data = typeof snap?.data === "function" ? snap.data() : undefined;
+      if (data) fresh = data;
+    } catch {
+      // Keep the scan snapshot; stageStillOwed below still gates dispatch.
+    }
+  }
+  if (!stageStillOwed(fresh, stage, now)) return null;
+  if (leaseIsFresh(fresh, stage, now)) return null;
+  if (ref && typeof ref.set === "function") {
+    // A lease we cannot record must not dispatch blind: fail closed.
+    await ref.set({ [leaseField]: now }, { merge: true });
+  }
+  return fresh;
+}
+
+/** Write the durable stage marker(s) after transport success; clears our lease. */
+async function finalizeAlertStage(
+  ref: any,
+  stage: AlertStage,
+  markerData: Record<string, any>
+): Promise<void> {
+  const payload = { ...markerData, [ALERT_LEASE_FIELD[stage]]: 0 };
+  try {
+    if (db && typeof (db as any).runTransaction === "function" && ref) {
+      await (db as any).runTransaction(async (tx: any) => {
+        tx.set(ref, payload, { merge: true });
+      });
+      return;
+    }
+    if (ref && typeof ref.set === "function") {
+      await ref.set(payload, { merge: true });
+    }
+  } catch (err: any) {
+    // The alert WAS delivered; losing the marker write must not crash the
+    // tick for every other order. The lease expires and a re-alert may
+    // follow — preferable to silence, and visible in logs.
+    logger.warn(
+      `[POS Pending Alerts] marker write failed for stage ${stage}:`,
+      err?.message || err
+    );
+  }
+}
+
+/** Release our lease after a failed dispatch so the next tick retries at once. */
+async function releaseAlertLease(
+  ref: any,
+  stage: AlertStage,
+  claimedAt: number
+): Promise<void> {
+  const leaseField = ALERT_LEASE_FIELD[stage];
+  try {
+    if (db && typeof (db as any).runTransaction === "function" && ref) {
+      await (db as any).runTransaction(async (tx: any) => {
+        if (typeof tx?.get !== "function") return;
+        const snap = await tx.get(ref);
+        const fresh = snap?.data?.();
+        // Another worker may have reclaimed after expiry; clear only ours.
+        if (timestampMs(fresh?.[leaseField]) !== claimedAt) return;
+        tx.set(ref, { [leaseField]: 0 }, { merge: true });
+      });
+      return;
+    }
+    if (ref && typeof ref.set === "function") {
+      await ref.set({ [leaseField]: 0 }, { merge: true });
+    }
+  } catch {
+    // Best effort: the lease expires on its own and the stage retries then.
+  }
 }
 
 export async function posPendingAlertsWorker(): Promise<{
@@ -369,8 +533,10 @@ export async function posPendingAlertsWorker(): Promise<{
     // topic after POS_PENDING_ESCALATION_MS. Never auto-retries the KOT.
     if (isDeadLetteredKot(order)) {
       if (!owesAnyStage(order, now)) continue;
-      const label = orderLabel(order, doc.id);
       if (!order.kotDeadLetterAlertAt) {
+        const claimed = await claimAlertStage(doc.ref, "dead_letter", order, now);
+        if (!claimed) continue;
+        const label = orderLabel(claimed, doc.id);
         const ok = await dispatchFCM({
           topic: `branch_${branchId}_orders`,
           title: "POS ticket failed — retry or print needed",
@@ -385,11 +551,23 @@ export async function posPendingAlertsWorker(): Promise<{
           actor: TRUSTED_SERVER_ACTOR,
         });
         if (ok) {
-          await doc.ref.set({ kotDeadLetterAlertAt: Date.now() }, { merge: true });
+          await finalizeAlertStage(doc.ref, "dead_letter", {
+            kotDeadLetterAlertAt: Date.now(),
+          });
           alerts2m++;
+        } else {
+          await releaseAlertLease(doc.ref, "dead_letter", now);
         }
         continue;
       }
+      const claimed = await claimAlertStage(
+        doc.ref,
+        "dead_letter_escalation",
+        order,
+        now
+      );
+      if (!claimed) continue;
+      const label = orderLabel(claimed, doc.id);
       const branchOk = await dispatchFCM({
         topic: `branch_${branchId}_orders`,
         title: "ESCALATION: POS ticket still failed",
@@ -417,8 +595,12 @@ export async function posPendingAlertsWorker(): Promise<{
         actor: TRUSTED_SERVER_ACTOR,
       });
       if (branchOk || escalationOk) {
-        await doc.ref.set({ kotDeadLetterEscalatedAt: Date.now() }, { merge: true });
+        await finalizeAlertStage(doc.ref, "dead_letter_escalation", {
+          kotDeadLetterEscalatedAt: Date.now(),
+        });
         escalations5m++;
+      } else {
+        await releaseAlertLease(doc.ref, "dead_letter_escalation", now);
       }
       continue;
     }
@@ -429,22 +611,13 @@ export async function posPendingAlertsWorker(): Promise<{
     const age = now - paidAt;
     if (!owesAnyStage(order, now)) continue;
 
-    const label = orderLabel(order, doc.id);
-    const minutes = Math.floor(age / 60_000);
-    // Accepted-no-id is not "no acceptance": the relay took the payload but the
-    // POS issued nothing to reconcile against, so the copy asks for a print
-    // check instead of blaming the connection. P1-K: an ambiguous POST is the
-    // same thing from the kitchen's side — somebody must LOOK at the outlet.
-    const pendingReason =
-      order.petpoojaStatus === "reconciliation_required" ||
-      order.petpoojaAmbiguousProcessing === true
-        ? "the POS reply was ambiguous — the KOT may or may not have printed. Check the POS and confirm it"
-        : order.petpoojaAcceptedNoId === true
-          ? "the POS accepted it without an order id — verify the KOT printed at the outlet"
-          : "it has no POS acceptance. Check the POS connection.";
-
     if (age >= POS_PENDING_ESCALATION_MS) {
       if (order.posPendingEscalated5mAt) continue;
+      const claimed = await claimAlertStage(doc.ref, "5m", order, now);
+      if (!claimed) continue;
+      const label = orderLabel(claimed, doc.id);
+      const minutes = Math.max(0, Math.floor((now - paidAtMs(claimed)) / 60_000));
+      const pendingReason = pendingReasonFor(claimed);
       const branchOk = await dispatchFCM({
         topic: `branch_${branchId}_orders`,
         title: "ESCALATION: paid order still not confirmed in Petpooja",
@@ -474,21 +647,25 @@ export async function posPendingAlertsWorker(): Promise<{
       // At least one staff channel must have accepted the push before the
       // marker is written; otherwise the next tick retries the alert.
       if (branchOk || escalationOk) {
-        await doc.ref.set(
-          {
-            // The 2-minute marker is also set so a later tick cannot send a
-            // second, lower-stage alert after the escalation.
-            posPendingAlert2mAt: order.posPendingAlert2mAt || Date.now(),
-            posPendingEscalated5mAt: Date.now(),
-          },
-          { merge: true }
-        );
+        await finalizeAlertStage(doc.ref, "5m", {
+          // The 2-minute marker is also set so a later tick cannot send a
+          // second, lower-stage alert after the escalation.
+          posPendingAlert2mAt: claimed.posPendingAlert2mAt || Date.now(),
+          posPendingEscalated5mAt: Date.now(),
+        });
         escalations5m++;
+      } else {
+        await releaseAlertLease(doc.ref, "5m", now);
       }
       continue;
     }
 
     if (order.posPendingAlert2mAt) continue;
+    const claimed = await claimAlertStage(doc.ref, "2m", order, now);
+    if (!claimed) continue;
+    const label = orderLabel(claimed, doc.id);
+    const minutes = Math.max(0, Math.floor((now - paidAtMs(claimed)) / 60_000));
+    const pendingReason = pendingReasonFor(claimed);
     const ok = await dispatchFCM({
       topic: `branch_${branchId}_orders`,
       title: "Paid order waiting for Petpooja",
@@ -503,8 +680,10 @@ export async function posPendingAlertsWorker(): Promise<{
       actor: TRUSTED_SERVER_ACTOR,
     });
     if (ok) {
-      await doc.ref.set({ posPendingAlert2mAt: Date.now() }, { merge: true });
+      await finalizeAlertStage(doc.ref, "2m", { posPendingAlert2mAt: Date.now() });
       alerts2m++;
+    } else {
+      await releaseAlertLease(doc.ref, "2m", now);
     }
   }
 

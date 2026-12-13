@@ -346,12 +346,18 @@ export const STAFF_ROLES: readonly string[] = Object.freeze([
 ]);
 
 export function isBrandAdminClaim(caller: StaffCaller | undefined): boolean {
-  return (
-    !!caller &&
-    (caller.isBrandAdmin === true ||
-      caller.role === "brand_owner" ||
-      caller.role === "developer")
-  );
+  if (!caller) return false;
+  // Brand bypass must not ride on ONE signal when the OTHER signal explicitly
+  // contradicts it. Registry snapshots set both coherently
+  // (isBrandAdmin === isBrandRole(role)), so: a present non-brand role vetoes
+  // a stray `isBrandAdmin: true` (the branch_staff row carrying a brand flag),
+  // and an explicit `isBrandAdmin: false` vetoes a brand role claim. A single
+  // signal with the other ABSENT still counts (legacy/internal callers that
+  // carry only one of the two fields).
+  const role = typeof caller.role === "string" && caller.role ? caller.role : undefined;
+  if (role !== undefined && !isBrandRole(role)) return false;
+  if (caller.isBrandAdmin === false) return false;
+  return caller.isBrandAdmin === true || isBrandRole(role);
 }
 
 function callerBranchIds(caller: StaffCaller | undefined): string[] {
@@ -507,35 +513,29 @@ export function assertBranchAccess(
  */
 export const MAX_STORE_REFERENCE_LENGTH = 100;
 
-/** Effective branch of an order doc. Priority: an explicit authoritative
- * `branchId` (staff/pos backend writes), else the linked delivery store
- * resolved through the AUTHORITATIVE stores/{id}.partnerBranchId mapping.
+/** Effective branch of an order doc.
  *
  * The customer app writes a NESTED store snapshot (ordersService.ts:393-398
- * `store: input.store`) and, for orders that rely on it, the previous
- * storeId-only lookup had nothing to read - those orders denied as
- * unresolvable. NOTE: the same customer writer also stamps an explicit
- * `branchId` (ordersService.ts:470) and that field is client-writable, so an
- * explicit branchId is a client CLAIM, not a server truth; a future
- * cross-check against the store mapping must be a policy decision (see
- * resolveOrderBranchId comment below) before it is loosened OR trusted. The nested snapshot's
- * `store.id` is now accepted as a lookup KEY - after verifying the writer's
- * shape (object with a string id) - and, critically, we never trust any
- * claim INSIDE the client-copyable snapshot: `partnerBranchId` must come
- * back from the authoritative stores doc itself.
+ * `store: input.store`) and also stamps an explicit `branchId`
+ * (ordersService.ts:470). That field is client-writable, so it is a CLAIM,
+ * never trusted first: when the order carries a store reference it is
+ * cross-checked against the AUTHORITATIVE stores/{id}.partnerBranchId
+ * mapping — a mismatch, or a store that cannot be resolved, fails CLOSED
+ * (null => deny). Only an order with NO store reference falls back to its
+ * explicit branchId (server-written orders without a linked store). The
+ * nested snapshot's `store.id` is accepted only as a lookup KEY; no claim
+ * INSIDE the client-copyable snapshot is trusted.
  *
  * Conflicting (top-level storeId != nested store.id) or malformed references
- * fail CLOSED (null => deny), preserving the deny semantics for scoped and
- * global callers alike (assertOrderBranchAccess below does the enforcement).
+ * fail CLOSED, preserving the deny semantics for scoped and global callers
+ * alike (assertOrderBranchAccess below does the enforcement).
  */
 export async function resolveOrderBranchId(
   order: Record<string, any>,
   transaction?: Pick<Transaction, "get">
 ): Promise<string | null> {
-  // CAUTION: an explicit branchId on the order doc is user-input-shaped (the
-  // customer writer stamps it); it stays the priority per current policy, but
-  // treat it as a claim, not a provenance guarantee.
-  if (typeof order.branchId === "string" && order.branchId) return order.branchId;
+  const claimedBranchId =
+    typeof order.branchId === "string" && order.branchId ? order.branchId : null;
 
   const candidates: string[] = [];
   if (
@@ -574,12 +574,19 @@ export async function resolveOrderBranchId(
         snap?.exists ? snap.data() : undefined,
         transaction
       );
-      if (linked) return linked;
+      if (linked) {
+        // Cross-check: a forged client branchId must not override the store's
+        // authoritative outlet.
+        return claimedBranchId && claimedBranchId !== linked ? null : linked;
+      }
     } catch {
       // Unresolvable means deny (null falls through below).
     }
   }
-  return null;
+  // A store reference that cannot be resolved cannot vouch for a claimed
+  // branchId either — fail closed rather than trusting the claim.
+  if (candidates.length > 0) return null;
+  return claimedBranchId;
 }
 
 /**
@@ -746,6 +753,32 @@ export function parseBearerToken(header: unknown): string | null {
 }
 
 /**
+ * The outlet id the ORDER/STOCK handlers actually scope by:
+ * `rest_id ?? restId ?? restID ?? restaurantid` (item86ingSync). Mirrors that
+ * chain's `??` semantics exactly — the first non-nullish value wins, so an
+ * empty string short-circuits to "absent" instead of falling through to the
+ * next alias, just as it does in the handler's `String(... ?? "")`.
+ */
+function handlerVisiblePetpoojaRestId(body: unknown): string | null {
+  if (!body || typeof body !== "object") return null;
+  const p = body as Record<string, unknown>;
+  for (const key of ["rest_id", "restId", "restID", "restaurantid"] as const) {
+    const value = p[key];
+    if (value === undefined || value === null) continue;
+    const text =
+      typeof value === "number"
+        ? Number.isFinite(value)
+          ? String(value)
+          : ""
+        : typeof value === "string"
+          ? value.trim()
+          : "";
+    return text || null;
+  }
+  return null;
+}
+
+/**
  * Webhook authentication for the Petpooja POS bridge — BEARER TOKEN, bound to
  * the outlet in the payload when a per-outlet map is configured.
  *
@@ -769,8 +802,22 @@ export function parseBearerToken(header: unknown): string | null {
  * (access_token/app_secret), and raw-body HMAC signatures — the vendor does not
  * sign callbacks, so no HMAC contract is invented here.
  */
+/**
+ * Route paths are matched case-insensitively by Express, so route guards must
+ * normalise the same way: lower-cased, query stripped, trailing slashes
+ * dropped. Without this `/PETPOOJA/WEBHOOK` reached the handler while
+ * skipping the outlet-binding checks below (case-sensitive `endsWith`).
+ */
+function normalizeRoutePath(raw: unknown): string {
+  return String(raw || "")
+    .split("?")[0]
+    .trim()
+    .toLowerCase()
+    .replace(/\/+$/, "");
+}
+
 export function verifyPetpoojaAuth(req: Request, res: Response, next: NextFunction): void {
-  const routePath = String(req.path || req.originalUrl || "").split("?")[0];
+  const routePath = normalizeRoutePath(req.path || req.originalUrl || "");
   const bearer = parseBearerToken(req.headers["authorization"]);
 
   // 0. A misconfigured per-outlet map must never silently widen trust.
@@ -794,7 +841,37 @@ export function verifyPetpoojaAuth(req: Request, res: Response, next: NextFuncti
     res.status(401).json({ error: "Unauthorized: conflicting Petpooja outlet ids" });
     return;
   }
-  const restId = extraction.restId ?? extractMenuRestId(req.body);
+  // Bind the token to the outlet THIS route's handler will act on. The menu
+  // handler reads the nested sharing code (extractMenuRestId); the order/stock
+  // handlers scope ONLY by rest_id/restId/restID/restaurantid. Resolving the
+  // expected token from the broader alias set on those routes let a payload
+  // naming an outlet via `res_id`/`restaurantId`/`restaurant_id` (or the
+  // nested menu code) authenticate as that outlet — or as the global fallback
+  // — while the handler saw NO outlet and legacy-resolved the order unscoped,
+  // so one outlet's token could mutate another outlet's order. Fail closed:
+  // an outlet named only where this handler cannot see it is a 401, never a
+  // global-fallback admission. Unknown routes (unit calls without a path)
+  // keep the historical extraction.
+  const isMenuSyncRoute = routePath.endsWith("/petpooja/menu-sync");
+  const isOrderOrStockRoute =
+    routePath.endsWith("/petpooja/webhook") || routePath.endsWith("/petpooja/stockwebhook");
+  let restId: string | null;
+  if (isOrderOrStockRoute) {
+    const handlerRestId = handlerVisiblePetpoojaRestId(req.body);
+    const claimedRestId = extraction.restId ?? extractMenuRestId(req.body);
+    if (claimedRestId && !handlerRestId) {
+      console.warn(
+        "[Petpooja Auth] denied: payload names an outlet only via aliases this route's handler does not read — fail-closed 401"
+      );
+      res.status(401).json({ error: "Unauthorized: unrecognised Petpooja outlet id for this route" });
+      return;
+    }
+    restId = handlerRestId;
+  } else {
+    restId = isMenuSyncRoute
+      ? extractMenuRestId(req.body)
+      : extraction.restId ?? extractMenuRestId(req.body);
+  }
   const outletToken = restId ? config.petpooja.webhookTokens[restId] : undefined;
   const expectedToken = outletToken || config.petpooja.webhookSecret;
 

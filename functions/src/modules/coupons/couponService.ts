@@ -280,6 +280,21 @@ export async function createCoupon(
     );
   }
 
+  // Validate the EFFECTIVE window, not just the request: an edit that sends
+  // only one end preserves the stored other end below, so checking only
+  // `input` let e.g. validFrom=3000 with a stored validTo=2000 be stored — a
+  // coupon that is not-started before 3000 and expired after 2000, i.e.
+  // ineligible at every instant, with no error anywhere.
+  const effectiveValidFromMs = input.validFromMs ?? existing?.validFromMs ?? null;
+  const effectiveValidToMs = input.validToMs ?? existing?.validToMs ?? null;
+  if (
+    effectiveValidFromMs !== null &&
+    effectiveValidToMs !== null &&
+    effectiveValidToMs <= effectiveValidFromMs
+  ) {
+    throw serviceError("COUPON_INVALID", "The end date must be after the start date.", 400);
+  }
+
   const nowMs = Date.now();
   // An edit that omits the scope must keep the stored scope: defaulting a
   // blank form to "all" widened a branch-limited promo to every outlet.
@@ -299,8 +314,8 @@ export async function createCoupon(
     // treating omission as "clear" turned a capped shared promo into an
     // uncapped, never-expiring one on one edit.
     minOrder: input.minOrder ?? existing?.minOrder ?? 0,
-    validFromMs: input.validFromMs ?? existing?.validFromMs ?? null,
-    validToMs: input.validToMs ?? existing?.validToMs ?? null,
+    validFromMs: effectiveValidFromMs,
+    validToMs: effectiveValidToMs,
     perCustomerLimit: input.perCustomerLimit ?? existing?.perCustomerLimit ?? null,
     totalCap: input.totalCap ?? existing?.totalCap ?? null,
     branchScope: effectiveBranchScope,
@@ -360,7 +375,15 @@ export async function setCouponActive(input: {
 export async function issueCouponToCustomer(
   input: z.infer<typeof issueCouponSchema>,
   actor: CouponActor
-): Promise<{ code: string; customerId: string; title: string; discountType: string; value: number }> {
+): Promise<{
+  code: string;
+  customerId: string;
+  title: string;
+  discountType: string;
+  value: number;
+  /** Requested branch ids the caller does not hold, dropped by the clamp. [] for brand/existing. */
+  droppedBranches: string[];
+}> {
   const code = normalizeCouponCode(input.code);
   const customerId = String(input.customerId).trim();
   if (!code) throw serviceError("COUPON_INVALID", "A coupon code is required.", 400);
@@ -370,7 +393,16 @@ export async function issueCouponToCustomer(
   }
 
   const nowMs = Date.now();
-  const existing = await readCoupon(code);
+  // Actor scope is authorization input, loaded once before the transaction.
+  const scope = await loadActorScope(actor);
+  const couponRef = db.collection(COUPONS).doc(code);
+  const issueRef = db.collection(COUPON_ISSUES).doc(`${code}__${customerId}`);
+  // The coupon read, every refusal, and BOTH writes happen in ONE transaction:
+  // two concurrent issues of one new code to different customers can no longer
+  // both pass the "not mine / not shared" check and have the last write steal it.
+  return db.runTransaction(async (tx: any) => {
+  const couponSnap = await tx.get(couponRef);
+  const existing = couponSnap?.exists ? normalizeCoupon(code, couponSnap.data()) : null;
   // Issuing a code MINTS it when it does not exist, and reuses the stored scope
   // when it does. Without a clamp, a regional account could issue a brand-wide
   // code to one customer and every other outlet could honour it.
@@ -381,7 +413,6 @@ export async function issueCouponToCustomer(
   // caller must already hold EVERY branch the coupon covers, or it cannot issue
   // it at all. This check must run BEFORE the shared/customer-scope refusals so
   // a regional account still gets the authoritative 403 (not a generic 409).
-  const scope = await loadActorScope(actor);
   if (existing) requireFullBranchCoverage(existing.branchScope, scope, "issue");
   if (existing) {
     // A shared brand-wide code (customerScope null) must never be narrowed into
@@ -412,19 +443,41 @@ export async function issueCouponToCustomer(
   // stripped `OTHER` — a cross-branch denial disguised as a 200. A non-brand
   // caller must already hold EVERY branch the coupon covers, or it cannot issue
   // it at all.
-  const branchScope = existing
-    ? existing.branchScope
-    : resolveBranchScope(input.branchScope, scope, "issue").branchScope;
+  // Surface the clamp: a regional issue narrowed to held branches must say
+  // which requested branches were dropped instead of silently succeeding.
+  const resolvedScope = existing
+    ? { branchScope: existing.branchScope, droppedBranches: [] as string[] }
+    : resolveBranchScope(input.branchScope, scope, "issue");
+  const branchScope = resolvedScope.branchScope;
+
+  // Same effective-window rule as `createCoupon`: this function's validFrom is
+  // always the stored one, so a `validToMs` at or before it would mint a code
+  // that can never be used. Validate the window that will actually be stored.
+  const effectiveValidFromMs = existing?.validFromMs ?? null;
+  const effectiveValidToMs = input.validToMs ?? existing?.validToMs ?? null;
+  if (
+    effectiveValidFromMs !== null &&
+    effectiveValidToMs !== null &&
+    effectiveValidToMs <= effectiveValidFromMs
+  ) {
+    throw serviceError("COUPON_INVALID", "The end date must be after the start date.", 400);
+  }
 
   const doc = {
     code,
     title: input.title?.trim() || existing?.title || code,
     discountType: input.discountType,
     value: input.value,
-    maxDiscount: input.discountType === "percent" ? (input.maxDiscount ?? null) : null,
+    // Preserve an existing cap like every sibling limit below: omitting
+    // `maxDiscount` on a re-issue used to reset a capped percent coupon to
+    // uncapped (`null`), silently removing its rupee ceiling.
+    maxDiscount:
+      input.discountType === "percent"
+        ? (input.maxDiscount ?? existing?.maxDiscount ?? null)
+        : null,
     minOrder: input.minOrder ?? existing?.minOrder ?? 0,
-    validFromMs: existing?.validFromMs ?? null,
-    validToMs: input.validToMs ?? existing?.validToMs ?? null,
+    validFromMs: effectiveValidFromMs,
+    validToMs: effectiveValidToMs,
     // PRESERVE an existing coupon's limits: `??` cannot tell "absent" from the
     // explicit `null` that means "no limit", so `existing?.totalCap ?? 1`
     // rewrote an uncapped shared promo to a cap of 1 after one issue. The issue
@@ -435,28 +488,27 @@ export async function issueCouponToCustomer(
     totalCap: existing ? existing.totalCap : 1,
     branchScope,
     customerScope: customerId,
-    active: true,
+    // Re-issue must not resurrect a kill-switched coupon.
+    active: existing?.active ?? true,
     createdBy: existing?.createdBy ?? actor.uid,
     createdAtMs: existing?.createdAtMs ?? nowMs,
     updatedBy: actor.uid,
     updatedAtMs: nowMs,
     updatedAt: FieldValue.serverTimestamp(),
   };
-  await db.collection(COUPONS).doc(code).set(doc, { merge: true });
-  await db
-    .collection(COUPON_ISSUES)
-    .doc(`${code}__${customerId}`)
-    .set(
-      {
-        code,
-        customerId,
-        issuedBy: actor.uid,
-        issuedByRole: actor.role,
-        issuedAtMs: nowMs,
-        issuedAt: FieldValue.serverTimestamp(),
-      },
-      { merge: true }
-    );
+  tx.set(couponRef, doc, { merge: true });
+  tx.set(
+    issueRef,
+    {
+      code,
+      customerId,
+      issuedBy: actor.uid,
+      issuedByRole: actor.role,
+      issuedAtMs: nowMs,
+      issuedAt: FieldValue.serverTimestamp(),
+    },
+    { merge: true }
+  );
 
   return {
     code,
@@ -464,7 +516,9 @@ export async function issueCouponToCustomer(
     title: doc.title,
     discountType: doc.discountType,
     value: doc.value,
+    droppedBranches: resolvedScope.droppedBranches,
   };
+  });
 }
 
 /**

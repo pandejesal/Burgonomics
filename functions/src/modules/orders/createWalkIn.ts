@@ -142,14 +142,12 @@ export async function createWalkIn(actorUid: string, raw: unknown): Promise<Walk
       }
       const adminSnap = await tx.get(db.collection("admins").doc(actorUid));
       assertWalkInScope(adminSnap.exists ? adminSnap.data() : undefined, input.branchId, "create");
-      const branchSnap = await tx.get(db.collection("branches").doc(input.branchId));
-      if (!branchSnap.exists) {
-        throw new WalkInError(
-          503,
-          "BRANCH_UNAVAILABLE",
-          "Branch configuration is unavailable."
-        );
-      }
+      // The replay check runs BEFORE the branch-document read on purpose: a
+      // replay is answered from the stored receipt alone (no repricing, no
+      // stock re-check), so it must not depend on the mutable branch catalogue
+      // doc still existing. Scope and account-active were already re-checked
+      // above, so an out-of-scope actor still gets no receipt. A genuinely new
+      // order still requires the branch doc below.
       const orderSnap = await tx.get(orderRef);
       if (orderSnap.exists) {
         const existing = orderSnap.data();
@@ -173,17 +171,50 @@ export async function createWalkIn(actorUid: string, raw: unknown): Promise<Walk
         }
         return { ...(existing.walkInReceipt as WalkInReceipt), replayed: true };
       }
+      const branchSnap = await tx.get(db.collection("branches").doc(input.branchId));
+      if (!branchSnap.exists) {
+        throw new WalkInError(
+          503,
+          "BRANCH_UNAVAILABLE",
+          "Branch configuration is unavailable."
+        );
+      }
+      // Identical lines (same product + same notes) are ONE kitchen line: the
+      // till's cart is keyed by product, so a split line is a client bug, not a
+      // second item. Merging also closes the split-line bypass of the schema's
+      // and pricing engine's 1–99 quantity cap (60 + 60 otherwise prices as two
+      // legal lines of 60). The identity hash above stays on the RAW request,
+      // so a replay of a pre-merge split-line body still matches its receipt.
+      const mergedItems: Array<{ productId: string; quantity: number; notes?: string }> = [];
+      const mergedIndexByKey = new Map<string, number>();
+      for (const item of input.items) {
+        const key = `${item.productId}\0${item.notes ?? ""}`;
+        const existingIndex = mergedIndexByKey.get(key);
+        if (existingIndex === undefined) {
+          mergedIndexByKey.set(key, mergedItems.length);
+          mergedItems.push({ ...item });
+        } else {
+          mergedItems[existingIndex].quantity += item.quantity;
+        }
+      }
+      if (mergedItems.some((item) => item.quantity > 99)) {
+        throw new WalkInError(
+          400,
+          "INVALID_INPUT",
+          "Quantity for a single item must be between 1 and 99."
+        );
+      }
       const products = new Map<string, SnapshotProduct>();
       const lines: PricingLineItem[] = [];
       // Batched, deduped read: the till's basket is priced from one round trip.
       // Reads stay ahead of the reservation write below (transaction rule).
-      const productIds = dedupeDocIds(input.items.map((item) => item.productId));
+      const productIds = dedupeDocIds(mergedItems.map((item) => item.productId));
       const productSnapshots = await getAllInTx(
         tx,
         productIds.map((productId) => db.collection("products").doc(productId))
       );
       const productsById = snapshotsById(productIds, productSnapshots);
-      for (const item of input.items) {
+      for (const item of mergedItems) {
         const snapshot = productsById.get(item.productId);
         const { snapshot: product, line } = walkInLineFor(
           snapshot?.data(),

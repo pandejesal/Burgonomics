@@ -190,11 +190,28 @@ export function assertServerOnlineDraft(order: any, orderId: string, customerId:
   if (order.orderType === "delivery" && typeof order.deliveryQuoteId !== "string") invalid();
 }
 
+function legacyRequestHash(input: CreateOnlineDraftRequest, actorUid: string): string {
+  const { notes: _notes, fulfillmentInstructions: _instructions, whatsappOptIn: _optIn, ...identity } = input;
+  return digest({ actorUid, ...identity, items: identity.items.map(({ notes: _lineNote, ...item }) => item) });
+}
+
 function requestHash(input: CreateOnlineDraftRequest, actorUid: string): string {
   // Free text and display opt-in are not checkout identity: the durable client
   // replay record intentionally omits them, so a second tab/reload must still
   // converge on the same attempt. The draft binding hash remains stricter.
   const { notes: _notes, fulfillmentInstructions: _instructions, whatsappOptIn: _optIn, ...identity } = input;
+  // Semantically-empty optionals are not identity either: the client sends
+  // tipAmount only sometimes (the durable replay record spreads it when it is
+  // a number, the live service omits a zero tip), and a coupon code is
+  // case-insensitive (storage/lookup are upper-case). Without this, the same
+  // attempt retried in the other shape 409s as IDEMPOTENCY_CONFLICT instead
+  // of replaying. A non-zero tip stays in the hash (legacy tipped drafts).
+  if (identity.tipAmount === 0) delete identity.tipAmount;
+  if (identity.couponCode !== undefined) {
+    const code = identity.couponCode.trim().toUpperCase();
+    if (code) identity.couponCode = code;
+    else delete identity.couponCode;
+  }
   return digest({ actorUid, ...identity, items: identity.items.map(({ notes: _lineNote, ...item }) => item) });
 }
 
@@ -285,6 +302,11 @@ export async function createOnlineDraft(actorUid: string, raw: unknown): Promise
   if (!parsed.success) throw new OnlineDraftError(400, "INVALID_INPUT", "Invalid online order draft.");
   const input = parsed.data;
   const hash = requestHash(input, actorUid);
+  // Drafts written before hash normalisation replay under their original
+  // fingerprint when the retry arrives in the identical shape; new drafts
+  // are always written with the normalised hash.
+  const legacyHash = legacyRequestHash(input, actorUid);
+  const hashMatches = (stored: unknown) => stored === hash || stored === legacyHash;
   const orderRef = db.collection("orders").doc(input.orderId);
   const attemptRef = draftAttemptRef(actorUid, input.attemptId);
   const couponCode = input.couponCode?.trim().toUpperCase();
@@ -296,13 +318,13 @@ export async function createOnlineDraft(actorUid: string, raw: unknown): Promise
         if (attempt.actorUid === actorUid && attempt.retiredOrderId === input.orderId) {
           throw new OnlineDraftError(409, "DRAFT_RETIRED", "This checkout attempt has been retired.");
         }
-        if (attempt.actorUid !== actorUid || attempt.requestHash !== hash || !attempt.receipt) {
+        if (attempt.actorUid !== actorUid || !hashMatches(attempt.requestHash) || !attempt.receipt) {
           throw new OnlineDraftError(409, "IDEMPOTENCY_CONFLICT", "This checkout attempt already has a different draft.");
         }
         const existing = await tx.get(orderRef);
         if (!existing.exists) throw new OnlineDraftError(503, "DRAFT_UNAVAILABLE", "The original checkout draft is unavailable.");
         const order = existing.data();
-        if (order?.checkoutFingerprint !== hash) {
+        if (!hashMatches(order?.checkoutFingerprint)) {
           throw new OnlineDraftError(409, "IDEMPOTENCY_CONFLICT", "The original checkout context could not be verified.");
         }
         assertServerOnlineDraft(order, input.orderId, actorUid);
@@ -315,7 +337,7 @@ export async function createOnlineDraft(actorUid: string, raw: unknown): Promise
         if (order.customerId !== actorUid && order.userId !== actorUid) {
           throw new OnlineDraftError(403, "ORDER_NOT_OWNED", "This order belongs to a different account.");
         }
-        if (order.onlineDraft?.attemptId !== input.attemptId || order.checkoutFingerprint !== hash || !order.onlineDraftReceipt) {
+        if (order.onlineDraft?.attemptId !== input.attemptId || !hashMatches(order.checkoutFingerprint) || !order.onlineDraftReceipt) {
           throw new OnlineDraftError(409, "IDEMPOTENCY_CONFLICT", "This order id was already used for a different checkout.");
         }
         assertServerOnlineDraft(order, input.orderId, actorUid);
@@ -383,6 +405,11 @@ export async function createOnlineDraft(actorUid: string, raw: unknown): Promise
         const snapshot = productsById.get(item.productId);
         const product = snapshot?.data();
         if (!snapshot?.exists || !product || product.branchId !== branchId || product.inStock !== true ||
+            // Availability is a triplet (stockVersionTrigger.PRODUCT_STOCK_FIELDS):
+            // Partner ANDs inStock/isAvailable/available, and a staff 86 can be
+            // recorded in a sibling flag alone (`inStock:true, isAvailable:false`).
+            // Checking inStock alone would sell a marked-sold-out item.
+            product.isAvailable === false || product.available === false ||
             typeof product.price !== "number" || !Number.isFinite(product.price) || product.price < 0 ||
             product.price > 100000 || typeof product.name !== "string" || !product.name.trim() || product.priceAvailable === false) {
           throw new OnlineDraftError(409, "ITEM_UNAVAILABLE", "An item is unavailable or cannot be verified.");

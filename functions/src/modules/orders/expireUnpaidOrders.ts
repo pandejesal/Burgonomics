@@ -306,15 +306,41 @@ async function persistBlockedCaptureMarker(
   }
 }
 
-/** Gateway payment list for one Razorpay order (order-scoped). */
+/**
+ * Gateway payment list for one Razorpay order (order-scoped).
+ *
+ * A response that is neither an array nor an object carrying an `items`
+ * array — and any entry that is not an object with a string `status` — is
+ * an UNKNOWN, never an empty list: the old `return ... : []` fallthrough
+ * read a malformed/partial gateway answer as "no payments exist" and
+ * cancelled over it. Throwing routes the caller into its skippedUnknown
+ * path (skip this tick, retry next tick), so an unrecognised gateway
+ * shape can never masquerade as proof of non-payment.
+ */
 async function fetchOrderPayments(razorpay: any, razorpayOrderId: string): Promise<any[]> {
+  const extractItems = (res: any): any[] => {
+    const items = Array.isArray(res) ? res : Array.isArray(res?.items) ? res.items : null;
+    if (items === null) {
+      throw new Error(
+        `unrecognised Razorpay payment-list response shape for gateway order ${razorpayOrderId}`
+      );
+    }
+    for (const payment of items) {
+      if (!payment || typeof payment !== "object" || typeof payment.status !== "string") {
+        throw new Error(
+          `Razorpay payment-list entry without a status for gateway order ${razorpayOrderId}`
+        );
+      }
+    }
+    return items;
+  };
   if (razorpay?.orders?.fetchPayments) {
-    const res = await razorpay.orders.fetchPayments(razorpayOrderId);
-    return Array.isArray(res) ? res : Array.isArray(res?.items) ? res.items : [];
+    return extractItems(await razorpay.orders.fetchPayments(razorpayOrderId));
   }
   if (razorpay?.payments?.all) {
-    const res = await razorpay.payments.all({ order_id: razorpayOrderId, count: 100 });
-    return Array.isArray(res) ? res : Array.isArray(res?.items) ? res.items : [];
+    return extractItems(
+      await razorpay.payments.all({ order_id: razorpayOrderId, count: 100 })
+    );
   }
   throw new Error("Razorpay payment listing is unavailable");
 }
@@ -476,9 +502,17 @@ export async function expireAbandonedUnpaidOrders(
     // A short/empty page means the lane is drained: reset the cursor so the next
     // tick starts from the head again (bounded wrap-around, never an unbounded
     // walk). Otherwise resume after the last document just read.
+    // `cursorBeforePage` is the boundary this page was read from: if the
+    // per-tick cancel cap stops the page mid-way (below), the persisted
+    // cursor must resume after the last fully processed document instead —
+    // advancing to `lastId`/`""` would jump over the cap-skipped candidates
+    // and strand them until the lane wraps.
+    const cursorBeforePage = cursorId;
     cursorId = isLastPage ? "" : lastId;
+    let stoppedAtCancelCap = false;
 
-    for (const doc of docs) {
+    for (let docIndex = 0; docIndex < docs.length; docIndex += 1) {
+      const doc = docs[docIndex];
       const orderId = typeof doc.id === "string" ? doc.id : "";
       try {
         const order = (typeof doc.data === "function" ? doc.data() : doc) || {};
@@ -623,7 +657,17 @@ export async function expireAbandonedUnpaidOrders(
           ).catch(() => undefined);
           continue;
         }
-        if (stats.cancelled >= UNPAID_EXPIRY_MAX_CANCELS) continue;
+        if (stats.cancelled >= UNPAID_EXPIRY_MAX_CANCELS) {
+          // Cap reached mid-page: stop here and resume after the last fully
+          // processed document (the one before this candidate), so the
+          // persisted cursor never jumps over uncancelled candidates.
+          stoppedAtCancelCap = true;
+          cursorId =
+            docIndex > 0
+              ? String(docs[docIndex - 1]?.id ?? "") || cursorBeforePage
+              : cursorBeforePage;
+          break;
+        }
 
         if (afterGatewayLookupForTests) await afterGatewayLookupForTests(orderId);
 
@@ -759,7 +803,7 @@ export async function expireAbandonedUnpaidOrders(
     // this page. The final write below stays as the idempotent backstop.
     await writeExpiryCursor(cursorId);
 
-    if (isLastPage) break;
+    if (stoppedAtCancelCap || isLastPage) break;
   }
 
   await writeExpiryCursor(cursorId);

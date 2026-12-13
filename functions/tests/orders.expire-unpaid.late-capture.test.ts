@@ -335,8 +335,10 @@ describe("P1-C layer 1 — the cancel transaction re-reads payment truth", () =>
     control.razorpayPayments["rzp_concurrent"] = { items: [] };
     const ref = db.collection("orders").doc("ord_concurrent");
 
-    // Two verifies in flight on the same order; B stamps over A's marker.
-    let fakeNow = Date.now();
+    // Start in the recent PAST: B's stamp (fakeNow + 5s) then remains a real,
+    // non-future timestamp after the clock mock is restored. A future-dated
+    // marker is deliberately not "live" under the clock-skew guard.
+    let fakeNow = Date.now() - 6_000;
     const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => fakeNow);
     let attemptA: any, attemptB: any;
     try {

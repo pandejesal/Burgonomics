@@ -513,32 +513,55 @@ export async function ensureCancelledPaidRefundObligation(params: {
       }
       // Never rewrite a human decision or an unknown-provenance deterministic row.
       if (existingRow && !machinePending && !partialCounterReturn) {
-        // Heal a terminal row rejected/withdrawn before its disposition
-        // cleared the order: the row is final, but `PENDING_APPROVAL` /
-        // `QUEUED` markers pointing at it would block branch payout forever.
-        // Only markers that reference THIS row are rewritten, and only while
-        // they still read as live — a replay after the heal writes nothing.
+        // Heal a terminal row (REJECTED/WITHDRAWN/FAILED) before its
+        // disposition cleared the order: the row is final, but live markers
+        // pointing at it would block branch payout forever. FAILED is
+        // included because the failure-release writer can close the row
+        // without touching the order at all. Only markers that reference
+        // THIS row are rewritten, and only while they still read as live —
+        // a replay after the heal writes nothing.
+        //
+        // Each marker heals on its OWN staleness. `payment.refundStatus:
+        // "PENDING"` blocks payout exactly like PENDING_APPROVAL (the
+        // payoutService and refundRequests heal lists), so it is stale too;
+        // but a stale payment marker must never clobber a live IN_FLIGHT
+        // obligation, and a stale obligation must never clobber a REFUNDING
+        // payment marker — both mean money is moving for another refund.
         const terminalStatus = String(existingRow.status || "").toUpperCase();
-        if (terminalStatus === "REJECTED" || terminalStatus === "WITHDRAWN") {
+        if (
+          terminalStatus === "REJECTED" ||
+          terminalStatus === "WITHDRAWN" ||
+          terminalStatus === "FAILED"
+        ) {
           const obligation = fresh?.refundObligation && typeof fresh.refundObligation === "object"
             ? fresh.refundObligation
             : null;
           const obligationRefundId = typeof obligation?.refundId === "string" ? obligation.refundId : "";
           const obligationStatus = String(obligation?.status || "").toUpperCase();
           const paymentStatus = String(fresh?.payment?.refundStatus || "").toUpperCase();
-          const staleMarker =
-            paymentStatus === "PENDING_APPROVAL" ||
-            obligationStatus === "QUEUED" ||
-            obligationStatus === "PENDING";
-          if (staleMarker && (obligationRefundId === "" || obligationRefundId === refundDocId)) {
-            tx.set(db.collection("orders").doc(orderId), {
-              payment: { refundStatus: terminalStatus },
-              refundObligation: {
+          const paymentStale =
+            paymentStatus === "PENDING_APPROVAL" || paymentStatus === "PENDING";
+          const obligationStale =
+            obligationStatus === "QUEUED" || obligationStatus === "PENDING";
+          if (
+            (paymentStale || obligationStale) &&
+            (obligationRefundId === "" || obligationRefundId === refundDocId)
+          ) {
+            const healPatch: Record<string, any> = {};
+            if (paymentStale) {
+              healPatch.payment = { refundStatus: terminalStatus };
+            }
+            // An empty obligation status carries no live claim, so it heals
+            // alongside a stale payment marker; a non-empty live status
+            // (IN_FLIGHT/SETTLED/…) is never relabelled.
+            if (obligationStale || (paymentStale && obligationStatus === "")) {
+              healPatch.refundObligation = {
                 status: terminalStatus,
                 refundId: refundDocId,
                 updatedAt: FieldValue.serverTimestamp(),
-              },
-            }, { merge: true });
+              };
+            }
+            tx.set(db.collection("orders").doc(orderId), healPatch, { merge: true });
           }
         }
         return { created: false, reason: "already_queued" as CancelRefundSkipReason };
@@ -561,7 +584,18 @@ export async function ensureCancelledPaidRefundObligation(params: {
         // The deciding row owns the money now; the machine withdrawal is
         // terminal for the order markers too (a still-non-terminal sibling
         // such as APPROVED keeps payout blocked via the refunds scan).
-        withdrawMachineRequest("superseded_by_decision", decidedElsewhere.id, "WITHDRAWN");
+        // Withhold the WITHDRAWN payment marker while another refund is
+        // live (a money-movement claim or a REFUNDING marker): overwriting
+        // REFUNDING would hide money on the wire.
+        const refundInFlight =
+          hasLiveRefundClaim(fresh) ||
+          String(fresh?.payment?.refundStatus ?? "").toUpperCase() === "REFUNDING" ||
+          String(fresh?.refundStatus ?? "").toUpperCase() === "REFUNDING";
+        withdrawMachineRequest(
+          "superseded_by_decision",
+          decidedElsewhere.id,
+          refundInFlight ? undefined : "WITHDRAWN"
+        );
         return { created: false, reason: "existing_decision" as CancelRefundSkipReason,
           existingRefundId: decidedElsewhere.id };
       }
@@ -765,26 +799,31 @@ export async function ensureCancelledPaidRefundObligation(params: {
     // updates again needs an operator (documented residual, not a promise).
     const plan = planCancelRefundObligation(after, captureProof);
     try {
-      await db
-        .collection("orders")
-        .doc(orderId)
-        .set(
-          {
-            refundObligation: {
-              status: "PENDING",
-              amountPaise: plan.amountPaise ?? null,
-              // Mirror the success marker: a till return has NO gateway id and
-              // keeps its channel so ops can route the parked obligation.
-              ...(plan.channel === "counter_upi"
-                ? { channel: "counter_upi" }
-                : { paymentId: plan.paymentId ?? null }),
-              refundId: refundDocId,
-              lastError: String(err?.message || err).slice(0, 200),
-              updatedAt: FieldValue.serverTimestamp(),
+      // Stamp the retryable obligation ONLY when money is actually owed;
+      // an ineligible plan (e.g. fully refunded) must not park a PENDING
+      // marker that blocks payout forever.
+      if (plan.eligible) {
+        await db
+          .collection("orders")
+          .doc(orderId)
+          .set(
+            {
+              refundObligation: {
+                status: "PENDING",
+                amountPaise: plan.amountPaise ?? null,
+                // Mirror the success marker: a till return has NO gateway id and
+                // keeps its channel so ops can route the parked obligation.
+                ...(plan.channel === "counter_upi"
+                  ? { channel: "counter_upi" }
+                  : { paymentId: plan.paymentId ?? null }),
+                refundId: refundDocId,
+                lastError: String(err?.message || err).slice(0, 200),
+                updatedAt: FieldValue.serverTimestamp(),
+              },
             },
-          },
-          { merge: true }
-        );
+            { merge: true }
+          );
+      }
     } catch (markerErr: any) {
       console.error(
         `[CancelRefund] obligation marker write failed for order ${orderId}:`,

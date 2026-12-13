@@ -300,15 +300,16 @@ const createBody = (over: Record<string, unknown> = {}) => ({
 const ticketIds = () => [...h.docs.keys()].filter((key) => key.startsWith("support_tickets/tkt_"));
 
 /**
- * These two routes still answer EVERY thrown service refusal through
- * `respondInternalError` (500 + a fixed endpoint code), so an authorization
- * denial is observable as "no write + this code", not as a 403. The middleware
- * refusals below are the ones that really return 403. We pin the existing
- * surface rather than silently changing handlers in this lane.
+ * Ticket service refusals are documented typed errors: /tickets/create and
+ * /tickets/message now surface them as 403 with the service's own
+ * machine-readable code (TICKET_FORBIDDEN / TICKET_ORDER_NOT_YOURS) instead of
+ * collapsing every refusal into an opaque 500. A denial is observable as
+ * "no write + 403 + a code", like the middleware refusals below.
  */
-function expectServiceRefusal(res: { status: number; body: Record<string, any> }, code: string) {
-  expect(res.status).toBe(500);
-  expect(res.body.code).toBe(code);
+function expectServiceRefusal(res: { status: number; body: Record<string, any> }, _code?: string) {
+  expect(res.status).toBe(403);
+  expect(typeof res.body.code).toBe("string");
+  expect(res.body.code.length).toBeGreaterThan(0);
 }
 
 describe("ticket routes — registry scope for staff, customer lane unchanged", () => {

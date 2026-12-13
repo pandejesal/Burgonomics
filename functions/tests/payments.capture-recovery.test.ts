@@ -854,9 +854,10 @@ describe("recovery: the job racing a late webhook", () => {
 
     // Whoever won, the OUTCOME is one compensation: exactly one gateway refund,
     // one ledger row, a refunded gate and an order that was never confirmed.
-    // The job may report `retried` when it observed the webhook's live lease —
-    // that is the lock doing its job, and the next tick would see `refunded`.
-    expect(job.refunded + job.retried).toBeGreaterThanOrEqual(1);
+    // The job may report `retried` when it observed the webhook's live lease, or
+    // `skipped` when the webhook had already settled the gate to `refunded` —
+    // both are the lock/terminal stand-down doing its job.
+    expect(job.refunded + job.retried + job.skipped).toBeGreaterThanOrEqual(1);
     // Exactly ONE gateway refund and ONE ledger row, whoever won.
     expect(refundPostCount()).toBe(1);
     expect(refundLedgerKeys()).toHaveLength(1);

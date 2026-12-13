@@ -201,6 +201,23 @@ const placed: CashOrderReceipt["status"] = {
   terminal: false,
 };
 
+/** Normalised status code off an order doc (object or legacy string shape). */
+function orderStatusCodeOf(order: Record<string, any> | null | undefined): string {
+  const raw = typeof order?.status === "string" ? order.status : order?.status?.code;
+  return typeof raw === "string" ? raw.trim().toUpperCase() : "";
+}
+
+/**
+ * A replay must never answer a PLACED receipt for an order that is gone or
+ * has moved on (e.g. cancelled): re-read the order and refuse unless it is
+ * still PLACED.
+ */
+function assertOrderStillPlaced(order: Record<string, any> | null | undefined): void {
+  if (!order || orderStatusCodeOf(order) !== "PLACED" || order.status?.terminal === true) {
+    throw new CashOrderError(409, "ORDER_NOT_PLACED", "This order is no longer placed.");
+  }
+}
+
 /** Deterministic, order-independent hash of the request that created the doc. */
 function requestHashOf(input: CreateCashOrderRequest): string {
   return digest(
@@ -218,8 +235,15 @@ function requestHashOf(input: CreateCashOrderRequest): string {
         modifiers: item.modifiers ?? null,
       })),
       deliveryQuoteId: input.deliveryQuoteId ?? null,
-      couponCode: input.couponCode ?? null,
-      tipAmount: input.tipAmount ?? null,
+      // Identity is the SEMANTICS the pricing path uses, not the spelling the
+      // wire happened to carry: coupon codes are case-insensitive (stored and
+      // reserved upper-cased) and an absent/empty code — like a 0 tip, which
+      // the tip gate below treats exactly as no tip — is "none". Hashing the
+      // raw spellings made an honest retry that rebuilt the body with
+      // `SAVE10` (or dropped `tipAmount: 0`) answer IDEMPOTENCY_CONFLICT
+      // instead of replaying the receipt it already paid for.
+      couponCode: input.couponCode?.trim().toUpperCase() || null,
+      tipAmount: input.tipAmount && input.tipAmount > 0 ? input.tipAmount : null,
       // Distinct receipt authority, without changing existing cash hashes.
       ...(input.zeroDueOnly ? { zeroDueOnly: true } : {}),
       // M4 privacy + reconfirmation: display-only fields (notes, contact,
@@ -288,10 +312,20 @@ export async function createCashOrder(
             attempt.actorUid !== actorUid ||
             attempt.requestHash !== requestHash ||
             !attempt.receipt ||
-            (attempt.orderId ?? attempt.receipt?.orderId) !== input.orderId
+            // The RECEIPT handed back must itself name the requested order.
+            // The old `(attempt.orderId ?? receipt.orderId)` test let a
+            // matching attempt.orderId vouch for a receipt belonging to a
+            // different order, and returned that other order's receipt.
+            attempt.receipt.orderId !== input.orderId ||
+            (attempt.orderId !== undefined && attempt.orderId !== input.orderId)
           ) {
             throw new CashOrderError(409,"IDEMPOTENCY_CONFLICT","This checkout attempt already has a different receipt.");
           }
+          // The cached attempt receipt is not proof the order still exists:
+          // re-read it and refuse a missing / no-longer-PLACED order instead
+          // of answering "PLACED" for a cancelled or deleted order.
+          const replayOrderSnap = await tx.get(orderRef);
+          assertOrderStillPlaced(replayOrderSnap.exists ? replayOrderSnap.data() || {} : null);
           return {...attempt.receipt,replayed:true} as CashOrderReceipt;
         }
       }
@@ -320,6 +354,7 @@ export async function createCashOrder(
             "This order id was already used for a different order."
           );
         }
+        assertOrderStillPlaced(existing);
         return { ...(existing.cashReceipt as CashOrderReceipt), replayed: true };
       }
 
@@ -419,6 +454,11 @@ export async function createCashOrder(
           !product ||
           product.branchId !== branchId ||
           product.inStock !== true ||
+          // Availability is a triplet (stockVersionTrigger.PRODUCT_STOCK_FIELDS):
+          // a staff 86 can be recorded in a sibling flag alone
+          // (`inStock:true, isAvailable:false`); refuse any sibling `false`.
+          product.isAvailable === false ||
+          product.available === false ||
           typeof product.price !== "number" ||
           !Number.isFinite(product.price) ||
           product.price < 0 ||

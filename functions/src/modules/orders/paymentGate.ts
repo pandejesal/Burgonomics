@@ -34,11 +34,32 @@ export function hasServerCashChannel(order: any): boolean {
 }
 
 export function hasCapturedPayment(order: any): boolean {
-  const captured =
-    order?.payment?.capturedAmountPaise ?? order?.["payment.capturedAmountPaise"];
-  if (typeof captured === "number" && Number.isFinite(captured) && captured > 0) return true;
-  const status = String(order?.payment?.status ?? order?.paymentStatus ?? "").trim().toLowerCase();
-  return status === "completed" || status === "captured" || status === "paid";
+  // Legacy split shapes: a capture may be recorded on the nested map, under a
+  // literal dotted key, or at top level, and the paid status may live on any
+  // one of them while another field still says "pending". Reading only the
+  // first present source (the old `??` chain) let a stale nested "pending"
+  // shadow a top-level/dotted "completed" — dispatch then refused a paid
+  // legacy order and the expiry sweep treated it as unsafe-to-expire=false.
+  // Any explicit positive amount or paid status, on any spelling, is proof.
+  const amounts = [
+    order?.payment?.capturedAmountPaise,
+    order?.["payment.capturedAmountPaise"],
+    order?.capturedAmountPaise,
+  ];
+  const isPositiveAmount = (value: unknown): boolean =>
+    (typeof value === "number" || typeof value === "string") &&
+    Number.isFinite(Number(value)) &&
+    Number(value) > 0;
+  if (amounts.some(isPositiveAmount)) return true;
+  const statuses = [
+    order?.payment?.status,
+    order?.["payment.status"],
+    order?.paymentStatus,
+  ];
+  return statuses.some((s) => {
+    const status = String(s ?? "").trim().toLowerCase();
+    return status === "completed" || status === "captured" || status === "paid";
+  });
 }
 
 /**
@@ -62,6 +83,30 @@ export function paymentAttemptMarkerOf(order: any): Record<string, any> | null {
   return attempt as Record<string, any>;
 }
 
+/**
+ * Marker `startedAt` as epoch ms. Current writers stamp a number, but legacy
+ * docs may carry a numeric string or a Firestore Timestamp shape
+ * (`{ seconds, nanoseconds }` / `toMillis()`), which `Number(...)` reads as
+ * NaN — a live verify then looked aged-out and the sweep could cancel under
+ * an in-flight confirm.
+ */
+function paymentAttemptStartedAtMs(attempt: Record<string, any>): number {
+  const raw = attempt?.startedAt;
+  if (typeof raw === "number" || typeof raw === "string") return Number(raw);
+  if (raw instanceof Date) return raw.getTime();
+  if (raw && typeof raw === "object") {
+    if (typeof raw.toMillis === "function") {
+      const ms = Number(raw.toMillis());
+      if (Number.isFinite(ms)) return ms;
+    }
+    const seconds = Number(raw.seconds ?? raw._seconds);
+    if (!Number.isFinite(seconds)) return Number.NaN;
+    const nanoseconds = Number(raw.nanoseconds ?? raw._nanoseconds ?? 0);
+    return seconds * 1000 + (Number.isFinite(nanoseconds) ? nanoseconds / 1_000_000 : 0);
+  }
+  return Number.NaN;
+}
+
 /** True when a confirm is demonstrably in flight (fresh marker, verifying). */
 export function hasLivePaymentAttempt(
   order: any,
@@ -69,11 +114,15 @@ export function hasLivePaymentAttempt(
 ): boolean {
   const attempt = paymentAttemptMarkerOf(order);
   if (!attempt) return false;
-  const status = String(attempt.status || "").toLowerCase();
+  const status = String(attempt.status || "").trim().toLowerCase();
   if (status !== "verifying") return false;
-  const startedAt = Number(attempt.startedAt);
+  const startedAt = paymentAttemptStartedAtMs(attempt);
   if (!Number.isFinite(startedAt) || startedAt <= 0) return false;
-  return nowMs - startedAt < PAYMENT_ATTEMPT_MARKER_TTL_MS;
+  // Age must be in [0, TTL): a future-dated marker (clock skew/corruption)
+  // previously satisfied `age < TTL` forever and wedged the order out of
+  // expiry for as long as its stamp lay ahead of the clock.
+  const ageMs = nowMs - startedAt;
+  return ageMs >= 0 && ageMs < PAYMENT_ATTEMPT_MARKER_TTL_MS;
 }
 
 /**
@@ -171,7 +220,7 @@ function paymentAttemptMatchesIdentity(
     typeof identity?.startedAt === "number" &&
     Number.isFinite(identity.startedAt) &&
     identity.startedAt > 0 &&
-    Number(stored.startedAt) !== identity.startedAt
+    paymentAttemptStartedAtMs(stored) !== identity.startedAt
   ) {
     return false;
   }

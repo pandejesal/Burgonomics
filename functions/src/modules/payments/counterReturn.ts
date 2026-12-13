@@ -121,6 +121,34 @@ export async function markCounterUpiReturn(
       400
     );
   }
+  // Same boundary as the route schema (and codCashReturn): a direct caller
+  // must not write a zero/negative/fractional amount into the receipt
+  // ledger — `priorRefunded + returnedPaise` would shrink or corrupt
+  // `refundedTotalPaise`/`refundLedger[refundId]`, and a non-positive
+  // amountPaise on the COMPLETED row is invisible to `completedAccounted`.
+  if (!Number.isSafeInteger(params.returnedPaise) || params.returnedPaise <= 0) {
+    fail(
+      "COUNTER_RETURN_AMOUNT_INVALID",
+      "returnedPaise is required and must be a positive integer amount in paise.",
+      400
+    );
+  }
+  // A SUPPLIED outstanding state must be a well-formed one. Treating a
+  // malformed claim as "stateless" would silently apply the return at the
+  // current outstanding under a different replay identity than the caller
+  // asserted — refuse the guess instead.
+  for (const claimedState of [params.expectedOutstandingPaise, params.outstandingBeforePaise]) {
+    if (
+      claimedState !== undefined &&
+      !(typeof claimedState === "number" && Number.isSafeInteger(claimedState) && claimedState >= 0)
+    ) {
+      fail(
+        "COUNTER_RETURN_STATE_INVALID",
+        "expectedOutstandingPaise/outstandingBeforePaise, when supplied, must be a nonnegative integer amount in paise.",
+        400
+      );
+    }
+  }
   const db = params.db || defaultDb;
   const refundRef = db.collection("refunds").doc(params.refundId);
 

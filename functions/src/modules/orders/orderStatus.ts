@@ -154,6 +154,27 @@ function allowedExpectedCodes(expected: string, fulfillment: string): Set<string
   return codes;
 }
 
+/**
+ * Fulfillment-specific status meta for a canonical bump: dine-in ready serves
+ * (READY_TO_SERVE) and completes (COMPLETED), takeaway completes as
+ * PICKED_UP, everything else keeps the generic delivery meta.
+ */
+function resolveStatusMeta(canonical: string, fulfillment: string): DeliveryStatusMeta {
+  if (fulfillment === "dinein") {
+    if (canonical === "ready") {
+      return { code: "READY_TO_SERVE", label: "Ready to serve", kind: "in_progress", terminal: false };
+    }
+    if (canonical === "delivered") {
+      return { code: "COMPLETED", label: "Completed", kind: "completed", terminal: true };
+    }
+  } else if (fulfillment === "takeaway") {
+    if (canonical === "delivered") {
+      return { code: "PICKED_UP", label: "Picked up", kind: "completed", terminal: true };
+    }
+  }
+  return { ...PARTNER_TO_DELIVERY[canonical] };
+}
+
 export interface BumpOrderStatusParams {
   orderId: string;
   status: BumpStatus;
@@ -270,19 +291,8 @@ export async function bumpOrderStatus(params: BumpOrderStatusParams) {
   const preOrder = (preSnap.data() || {}) as any;
   if (caller) await assertOrderBranchAccess(caller, preOrder);
 
-  let finalMeta = { ...meta };
+  let finalMeta = resolveStatusMeta(canonical, (preOrder.fulfillmentType || preOrder.orderType || preOrder.fulfillment || "delivery").toLowerCase());
   const fulfillment = (preOrder.fulfillmentType || preOrder.orderType || preOrder.fulfillment || "delivery").toLowerCase();
-  if (fulfillment === "dinein") {
-    if (canonical === "ready") {
-      finalMeta = { code: "READY_TO_SERVE", label: "Ready to serve", kind: "in_progress", terminal: false };
-    } else if (canonical === "delivered") {
-      finalMeta = { code: "COMPLETED", label: "Completed", kind: "completed", terminal: true };
-    }
-  } else if (fulfillment === "takeaway") {
-    if (canonical === "delivered") {
-      finalMeta = { code: "PICKED_UP", label: "Picked up", kind: "completed", terminal: true };
-    }
-  }
 
   // OTP-01 (SEC-01): a DELIVERY handover needs customer-possession proof.
   // firestore.rules' directDeliveredBypass() blocks the client write for
@@ -337,6 +347,11 @@ export async function bumpOrderStatus(params: BumpOrderStatusParams) {
   let cashPending: CashCompletionPendingCorrection | null = null;
   let counterUpiPending: CounterUpiCompletionPendingCorrection | null = null;
   await db.runTransaction(async (tx) => {
+    // A retried attempt must not inherit stamp flags/audits from the last.
+    statementFlag = null;
+    counterUpiStatementFlag = null;
+    cashPending = null;
+    counterUpiPending = null;
     const live = await tx.get(orderRef);
     if (!live.exists) {
       throw serviceError("ORDER_NOT_FOUND", `Order ${orderId} not found`, 404);
@@ -414,7 +429,17 @@ export async function bumpOrderStatus(params: BumpOrderStatusParams) {
     // `undefined` by `mintCashDeliveryOtp`, so this can never mint for them.
     // A pre-fix COD delivery that was confirmed before this change is backfilled
     // on its next kitchen move, and an existing/consumed code is never replaced.
-    const writePayload: Record<string, any> = { ...payload };
+    // The stamp lanes below gate (and write `status`) on the terminal meta,
+    // so it must come from THIS snapshot — the pre-transaction meta was
+    // derived from an earlier read and a fulfillment correction landing
+    // between that read and this commit would otherwise write DELIVERED,
+    // skip the counter cash/UPI stamp entirely, or stamp counter cash
+    // through the COD lane without its counter_handover evidence.
+    const freshFulfillment = String(
+      freshOrder.fulfillmentType || freshOrder.orderType || freshOrder.fulfillment || "delivery"
+    ).toLowerCase();
+    finalMeta = resolveStatusMeta(canonical, freshFulfillment);
+    const writePayload: Record<string, any> = { ...payload, status: finalMeta };
     if (canonical !== "pending" && canonical !== "cancelled" && canonical !== "delivered") {
       const mintedOtp = mintCashDeliveryOtp(freshOrder, orderRef.id);
       if (mintedOtp) {

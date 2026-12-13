@@ -392,9 +392,20 @@ export async function resolveTicketNote(input: ResolveNoteInput) {
   // Same resolution lease as the money path: without it two concurrent notes
   // both pass the snapshot guard and the later write overwrites the earlier
   // note/timeline identity (audit trail corruption).
-  const { claimToken } = await claimTicketResolution(ticketRef, actorId, "TICKET_NOT_PENDING");
+  const { claimToken, ticket: liveTicket } = await claimTicketResolution(
+    ticketRef,
+    actorId,
+    "TICKET_NOT_PENDING"
+  );
   let committed = false;
   try {
+    // A durable pending-refund marker is money memory: a settled-but-
+    // uncommitted (or uncertain) refund. Closing here as a plain note used
+    // to DELETE the marker and record a money-free resolution over it,
+    // erasing the only ticket-side receipt. Refuse beside it — the refund
+    // path must replay/commit the marker first.
+    const pending = pendingResolutionOf(liveTicket);
+    if (pending) throw pendingRefundConflictError(input.ticketId, pending);
     const resolution = String(input.resolution || "").trim().slice(0, 2000) || "Resolved by staff.";
     const event: TicketTimelineEvent = {
       action: "resolved_note",
@@ -408,7 +419,8 @@ export async function resolveTicketNote(input: ResolveNoteInput) {
       status: "resolved",
       resolution,
       resolutionClaim: FieldValue.delete(),
-      pendingResolution: FieldValue.delete(),
+      // No pendingResolution delete here: the guard above refused beside a
+      // marker, and this path must never erase refund memory.
       timeline: FieldValue.arrayUnion(event),
       updatedAt: FieldValue.serverTimestamp(),
     });
@@ -693,18 +705,72 @@ export async function addTicketMessage(params: {
   // Terminal tickets (resolved/closed) must never be reopened by a message:
   // mirroring the firestore.rules contract, only the timeline append and
   // updatedAt may change. Reopening would also let a later resolve overwrite
-  // the stored resolution (money) record.
-  const isTerminalTicket = ticket.status === "resolved" || ticket.status === "closed";
-  await ticketRef.update({
-    timeline: FieldValue.arrayUnion(event),
-    ...(isTerminalTicket
-      ? {}
-      : {
-          status: senderRole === "customer" ? "open" : "in_progress",
-          lastActivityAt: FieldValue.serverTimestamp(),
-        }),
-    updatedAt: FieldValue.serverTimestamp(),
-  });
+  // the stored resolution (money) record. The terminal re-check (and the
+  // visibility proof) MUST run on the transaction-fresh document: the
+  // pre-read above can be stale by the time we write, and a concurrent
+  // resolve landing in between would otherwise be silently reopened here.
+  let committedCustomerId = ticket.customerId;
+  if (db && typeof (db as any).runTransaction === "function") {
+    try {
+      committedCustomerId = await db.runTransaction(async (tx: FirebaseFirestore.Transaction) => {
+        const liveSnap = await tx.get(ticketRef);
+        if (!liveSnap.exists) {
+          throw serviceError("TICKET_NOT_FOUND", `Ticket ${ticketId} not found`, 404);
+        }
+        const liveTicket = liveSnap.data() as any;
+        if (!caller.role || !STAFF_ROLES.has(caller.role)) {
+          if (liveTicket.customerId !== caller.uid) {
+            throw serviceError(
+              "TICKET_FORBIDDEN",
+              "Forbidden: customers may only message their own tickets",
+              403
+            );
+          }
+        } else {
+          assertTicketBranchAccess(caller, liveTicket.branchId, "message tickets");
+        }
+        const isTerminalTicket = liveTicket.status === "resolved" || liveTicket.status === "closed";
+        const payload: Record<string, any> = {
+          timeline: FieldValue.arrayUnion(event),
+          ...(isTerminalTicket
+            ? {}
+            : {
+                status: senderRole === "customer" ? "open" : "in_progress",
+                lastActivityAt: FieldValue.serverTimestamp(),
+              }),
+          updatedAt: FieldValue.serverTimestamp(),
+        };
+        const txUpdate = (tx as any).update;
+        if (typeof txUpdate === "function") {
+          txUpdate.call(tx, ticketRef, payload);
+        } else {
+          tx.set(ticketRef, payload, { merge: true });
+        }
+        return liveTicket.customerId;
+      });
+    } catch (err: any) {
+      if (err?.code === 10 || err?.code === "ABORTED") {
+        throw serviceError(
+          "TICKET_MESSAGE_RETRY",
+          `Ticket ${ticketId} is being updated concurrently — retry in a moment.`,
+          503
+        );
+      }
+      throw err;
+    }
+  } else {
+    const isTerminalTicket = ticket.status === "resolved" || ticket.status === "closed";
+    await ticketRef.update({
+      timeline: FieldValue.arrayUnion(event),
+      ...(isTerminalTicket
+        ? {}
+        : {
+            status: senderRole === "customer" ? "open" : "in_progress",
+            lastActivityAt: FieldValue.serverTimestamp(),
+          }),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+  }
 
   // Notify AFTER the message is committed — never inside a transaction, and
   // never in a way that can fail the write. Only a VERIFIED staff role pages
@@ -712,7 +778,7 @@ export async function addTicketMessage(params: {
   // nobody.
   await notifySupportReply({
     ticketId,
-    customerId: ticket.customerId,
+    customerId: committedCustomerId || ticket.customerId,
     authorUid: senderId,
     authorRole: caller.role ?? "",
     messageId,
@@ -842,6 +908,18 @@ function pendingResolutionOf(ticket: Record<string, any>): PendingResolutionMark
   return marker as PendingResolutionMarker;
 }
 
+function pendingRefundConflictError(
+  ticketId: string,
+  pending: PendingResolutionMarker
+): Error & { code: string; statusCode: number } {
+  return serviceError(
+    "TICKET_PENDING_REFUND_CONFLICT",
+    `Ticket ${ticketId} already has a refund in flight (request ${pending.refundRequestId}` +
+      `${pending.amountRupees != null ? `, ₹${pending.amountRupees}` : ""}) that has not been committed as resolved — retry that same refund to finish resolving; a different amount cannot be issued beside it.`,
+    409
+  );
+}
+
 function gatewayRefundIdOf(result: any): string | null {
   const id = result?.id ?? result?.refundId ?? result?.gatewayRefundId;
   return typeof id === "string" && id ? id : null;
@@ -849,16 +927,49 @@ function gatewayRefundIdOf(result: any): string | null {
 
 async function writePendingResolutionMarker(
   ticketRef: FirebaseFirestore.DocumentReference,
+  claimToken: ClaimToken,
   marker: PendingResolutionMarker
 ): Promise<void> {
-  // A plain merge-set, deliberately NOT a transaction: the marker must be
-  // durable independently of the resolution commit (whose ABORTED is exactly
-  // the failure it exists to survive), and the lease already held by the
-  // caller serializes writers.
-  await ticketRef.set(
-    { pendingResolution: marker, updatedAt: FieldValue.serverTimestamp() },
-    { merge: true }
-  );
+  // Its own transaction, deliberately separate from the resolution commit
+  // (whose ABORTED is exactly the failure the marker exists to survive) —
+  // but FENCED on the lease like every other resolution write. An
+  // unconditional merge-set let a resolver whose lease expired during a
+  // slow gateway call overwrite the successor's marker with its own intent
+  // after the takeover. Losing the lease here aborts BEFORE any further
+  // money movement (pre-refund write) or is swallowed by the caller's
+  // best-effort post-settlement refresh (the claim-lost commit then fails
+  // closed without touching the successor's state).
+  try {
+    await db.runTransaction(async (tx: FirebaseFirestore.Transaction) => {
+      const snap = await tx.get(ticketRef);
+      const claim = snap.exists ? ((snap.data() || {}) as any).resolutionClaim : undefined;
+      if (
+        !snap.exists ||
+        claim?.claimedAt !== claimToken.claimedAt ||
+        (claim?.actorUid ?? null) !== claimToken.actorUid
+      ) {
+        throw serviceError(
+          "TICKET_RESOLUTION_CLAIM_LOST",
+          `Ticket ${ticketRef.id}: the resolution lease moved on before this write — no overwrite performed.`,
+          409
+        );
+      }
+      tx.set(
+        ticketRef,
+        { pendingResolution: marker, updatedAt: FieldValue.serverTimestamp() },
+        { merge: true }
+      );
+    });
+  } catch (err: any) {
+    if (err?.code === 10 || err?.code === "ABORTED") {
+      throw serviceError(
+        "TICKET_RESOLUTION_RETRY",
+        `Ticket ${ticketRef.id} pending-refund marker write aborted due to contention — retry in a moment.`,
+        503
+      );
+    }
+    throw err;
+  }
 }
 
 /**
@@ -1102,6 +1213,17 @@ export async function resolveTicket(input: ResolveTicketInput) {
     // immediately before any gateway call.
     assertTicketRefundReleaseAccess(input.caller, action);
 
+    // Non-money closes must not consume a pending refund marker: the
+    // commit below deletes it, which would erase the durable record of a
+    // settled/uncertain refund and close the ticket as if no money moved.
+    // The refund path replays/commits the marker; note/explanation paths
+    // refuse beside it (same conflict the refund path raises for a
+    // different intent).
+    if (action !== "full_refund" && action !== "partial_refund") {
+      const pending = pendingResolutionOf(liveTicket);
+      if (pending) throw pendingRefundConflictError(ticketId, pending);
+    }
+
   // 1. If full or partial refund, trigger payment autoRefund with Route split reversal.
   // Fail LOUD when no captured payment exists: the old code left refundResult
   // null and still closed the ticket as resolved — staff saw success, the
@@ -1176,12 +1298,7 @@ export async function resolveTicket(input: ResolveTicketInput) {
     // beside it, and the SAME intent replays the settled receipt below.
     const existingPending = pendingResolutionOf(liveTicket);
     if (existingPending && existingPending.refundRequestId !== deterministicRequestId) {
-      throw serviceError(
-        "TICKET_PENDING_REFUND_CONFLICT",
-        `Ticket ${ticketId} already has a refund in flight (request ${existingPending.refundRequestId}` +
-          `${existingPending.amountRupees != null ? `, ₹${existingPending.amountRupees}` : ""}) that has not been committed as resolved — retry that same refund to finish resolving; a different amount cannot be issued beside it.`,
-        409
-      );
+      throw pendingRefundConflictError(ticketId, existingPending);
     }
     const settledGatewayRefundId = existingPending ? gatewayRefundIdOf(existingPending) : null;
     if (existingPending && settledGatewayRefundId && existingPending.status === "settled") {
@@ -1219,7 +1336,7 @@ export async function resolveTicket(input: ResolveTicketInput) {
       status: "pending",
       markedAt: Date.now(),
     };
-    await writePendingResolutionMarker(ticketRef, pendingMarker);
+    await writePendingResolutionMarker(ticketRef, claimToken, pendingMarker);
     try {
       refundResult = await autoRefund(
         {
@@ -1259,7 +1376,7 @@ export async function resolveTicket(input: ResolveTicketInput) {
       // retry re-enters autoRefund with the same deterministic id.
       const refundStatusWord = String((refundResult as any)?.status || "").toLowerCase();
       const provenSettled = refundStatusWord === "processed";
-      await writePendingResolutionMarker(ticketRef, {
+      await writePendingResolutionMarker(ticketRef, claimToken, {
         ...pendingMarker,
         gatewayRefundId: settledRefundId,
         refundId: settledRefundId,
@@ -1442,29 +1559,10 @@ export async function escalateTicket(input: EscalateTicketInput) {
     );
   }
 
-  // If escalated to developer team, create a formal error snapshot & dispatch alert.
-  // The operator-supplied reason is NOT persisted here: reporters paste PII
-  // (phones, order details) into free text and snapshots are staff-visible.
-  // Fetch the reason via ticketId when triaging.
-  if (targetTier === "developer_team") {
-    snapshotId = await captureErrorSnapshot({
-      source: "tickets",
-      severity: "high",
-      message: `Escalated ticket ${ticket.ticketNumber} to developer team`,
-      orderId: ticket.orderId,
-      branchId: ticket.branchId,
-      customerId: ticket.customerId,
-      razorpayPaymentId: ticket.diagnostics?.razorpayPaymentId,
-      porterOrderId: ticket.diagnostics?.porterOrderId,
-      petpoojaOrderId: ticket.diagnostics?.petpoojaOrderId,
-      errorStack: ticket.diagnostics?.errorStack,
-      context: {
-        ticketId,
-        ticketNumber: ticket.ticketNumber,
-        escalatedBy: escalatedByName,
-      },
-    });
-  }
+  // Developer snapshot/alert is deferred until AFTER the escalation
+  // transaction commits (below): firing it here pages developers for an
+  // escalation that may still 409 inside the transaction (concurrent
+  // resolve / concurrent escalation), leaving a lie in the alert queue.
 
   const event: TicketTimelineEvent = {
     id: transitionId,
@@ -1483,10 +1581,6 @@ export async function escalateTicket(input: EscalateTicketInput) {
     lastActivityAt: FieldValue.serverTimestamp(),
     updatedAt: FieldValue.serverTimestamp(),
   };
-
-  if (snapshotId) {
-    updateData["diagnostics.errorSnapshotId"] = snapshotId;
-  }
 
   // Server-owned transition: re-check terminal status, monotonic tier, and
   // the stable timeline id INSIDE a transaction, so two concurrent calls
@@ -1558,6 +1652,54 @@ export async function escalateTicket(input: EscalateTicketInput) {
   }
 
   if (!alreadyApplied) {
+    // Developer-team alert/snapshot fires only now that the transition has
+    // committed — a transaction 409 above never reaches here. The
+    // operator-supplied reason is NOT persisted: reporters paste PII into
+    // free text and snapshots are staff-visible; fetch it via ticketId.
+    // Best-effort post-commit: the escalation stands even if capture or the
+    // snapshot-id write fails (a retry would 409 as already-escalated and
+    // could never re-alert).
+    if (targetTier === "developer_team") {
+      try {
+        snapshotId =
+          (await captureErrorSnapshot({
+            source: "tickets",
+            severity: "high",
+            message: `Escalated ticket ${ticket.ticketNumber} to developer team`,
+            orderId: ticket.orderId,
+            branchId: ticket.branchId,
+            customerId: ticket.customerId,
+            razorpayPaymentId: ticket.diagnostics?.razorpayPaymentId,
+            porterOrderId: ticket.diagnostics?.porterOrderId,
+            petpoojaOrderId: ticket.diagnostics?.petpoojaOrderId,
+            errorStack: ticket.diagnostics?.errorStack,
+            context: {
+              ticketId,
+              ticketNumber: ticket.ticketNumber,
+              escalatedBy: escalatedByName,
+            },
+          })) || null;
+      } catch (err: any) {
+        console.warn(
+          `[Tickets] developer snapshot capture failed after escalation commit for ${ticketId}:`,
+          err?.message || err
+        );
+      }
+      if (snapshotId) {
+        try {
+          if (typeof ticketRef.update === "function") {
+            await ticketRef.update({ "diagnostics.errorSnapshotId": snapshotId });
+          } else {
+            await ticketRef.set({ "diagnostics.errorSnapshotId": snapshotId }, { merge: true });
+          }
+        } catch (err: any) {
+          console.warn(
+            `[Tickets] errorSnapshotId write failed after escalation commit for ${ticketId}:`,
+            err?.message || err
+          );
+        }
+      }
+    }
     // Customer-visible escalation notice, dispatched after the transition is
     // committed. Copy is generic (no tier internals, no ticket number, no
     // operator reason) and the transition id makes a retry idempotent.

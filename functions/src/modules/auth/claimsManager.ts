@@ -259,6 +259,59 @@ async function removeRevokedStaffFromChats(uid: string): Promise<void> {
   }
 }
 
+/**
+ * Demotion/suspension backstop for a caller that carries a uid.
+ *
+ * The sync claim assert trusts the presented token, but a brand token minted
+ * BEFORE a demotion/suspension stays valid until expiry (and `optionalAuth`
+ * does not even check revocation). `requireRole` already re-reads the
+ * `admins/{uid}` registry + `users/{uid}.active` per request, and
+ * `setStaffActive` does the same inside its transaction — this setter, the
+ * last line of defence the route-miswire comment above promises, must not be
+ * the one path that still mints on a stale claim alone.
+ *
+ * Deny on POSITIVE evidence of lost authority: a registry row whose role is
+ * no longer brand-level, an explicit suspension flag on either mirror, or
+ * (registry row gone, profile present) a profile role that is no longer
+ * brand-level. Absent rows are the documented bootstrap/internal state (no
+ * registry seeded yet, claim assert already applied) and are not proof of
+ * demotion, so they pass — mirroring the legacy-claim bootstrap the routes
+ * still fall back to. A read that throws propagates (fail closed): minting
+ * on an unverifiable caller is exactly the hole this closes.
+ */
+async function assertCallerStillBrandAuthorized(callerUid: string): Promise<void> {
+  const isBrandRole = (raw: unknown): boolean => {
+    if (typeof raw !== "string" || !raw.trim()) return false;
+    try {
+      const role = validateAndNormalizeRole(raw);
+      return role === "brand_owner" || role === "developer";
+    } catch {
+      return false;
+    }
+  };
+  const denied = (): never => {
+    throw new Error(
+      "Permission denied: caller is no longer an active brand owner/developer (demoted or suspended)."
+    );
+  };
+
+  const adminSnap: any = await db.collection("admins").doc(callerUid).get();
+  const adminData: any =
+    adminSnap?.exists && typeof adminSnap?.data === "function" ? adminSnap.data() : null;
+  if (adminSnap?.exists && !isBrandRole(adminData?.role)) denied();
+  if (adminData?.active === false) denied();
+
+  const userSnap: any = await db.collection("users").doc(callerUid).get();
+  if (!userSnap?.exists || typeof userSnap?.data !== "function") return;
+  const userData: any = userSnap.data();
+  if (userData?.active === false) denied();
+  // Registry row deleted by a demotion to customer: the profile mirror is the
+  // remaining evidence, and canonical writes always stamp its role.
+  if (!adminSnap?.exists && typeof userData?.role === "string" && userData.role.trim()) {
+    if (!isBrandRole(userData.role)) denied();
+  }
+}
+
 export async function setUserCustomClaims(
   input: {
     uid?: string;
@@ -283,6 +336,12 @@ export async function setUserCustomClaims(
   const callerUid = (caller as any)?.uid;
   if (callerUid && callerUid === targetUid) {
     throw new Error("Permission denied: cannot change your own role (self-escalation denied).");
+  }
+
+  // A stale brand claim (pre-demotion / pre-suspension token) must not mint:
+  // re-verify the caller's registry/profile authority before any write.
+  if (typeof callerUid === "string" && callerUid.trim()) {
+    await assertCallerStillBrandAuthorized(callerUid);
   }
 
   const validatedRole = validateAndNormalizeRole(input.role);

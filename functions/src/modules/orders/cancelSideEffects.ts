@@ -51,6 +51,9 @@ export interface CancelSideEffectsResult {
  * `not_pushed`, `disabled`, `skipped_pos_originated`) are excluded: the
  * 5-minute worker resumes a `disabled` intent when re-enabled, and the
  * terminal outcomes have already dead-lettered with a staff alert.
+ * `failed` is likewise terminal (retry budget spent, dead-lettered with a
+ * staff alert in petpooja/orderCancel.ts) — it must NOT sit in both sets,
+ * or the obligation would keep re-running a cancel nothing will ever send.
  */
 export const POS_CANCEL_RETRYABLE_OUTCOMES: ReadonlySet<string> = new Set([
   "helper_fault",
@@ -58,7 +61,6 @@ export const POS_CANCEL_RETRYABLE_OUTCOMES: ReadonlySet<string> = new Set([
   "busy",
   "deferred",
   "unsupported",
-  "failed",
 ]);
 
 export function isRetryablePosCancelOutcome(outcome: string | undefined): boolean {
@@ -220,13 +222,49 @@ export async function applyCancelSideEffects(input: {
     const fresh = await orderRef.get();
     const live = fresh.exists ? ((fresh.data() || {}) as any) : {};
     const { recordAndAttemptProviderCancel } = await import("../dispatch/shadowfax.reconcile");
-    const provider = (live.dispatchProvider || null) as "borzo" | "shadowfax" | "porter" | null;
-    const providerOrderId =
-      live.dispatchOrderId ??
-      live.shadowfaxOrderId ??
-      live.borzoOrderId ??
-      live.porterOrderId ??
-      null;
+    // Provider binding resolution. The normalized pair (dispatchProvider +
+    // dispatchOrderId) is preferred, but legacy/partial bindings may carry
+    // only a per-provider alias id: deriving the id without deriving its
+    // provider made those bookings silently skip the rider cancel
+    // (`no_live_booking`, rider keeps driving to a cancelled order). Derive
+    // the provider from the alias ONLY when dispatchOrderId is absent — if
+    // a dispatchOrderId is present but dispatchProvider is absent/unusable,
+    // its owning carrier is unknown, and pairing it with the first alias
+    // found would cancel another carrier's rider (or the wrong booking id
+    // altogether). Fail closed (`no_live_booking`) instead. When
+    // dispatchOrderId is absent take ONLY the owning provider's alias —
+    // never another carrier's stale alias id.
+    const aliasIdFor = (p: "borzo" | "shadowfax" | "porter"): unknown =>
+      p === "shadowfax"
+        ? live.shadowfaxOrderId
+        : p === "borzo"
+          ? live.borzoOrderId
+          : live.porterOrderId;
+    const rawProvider =
+      typeof live.dispatchProvider === "string" ? live.dispatchProvider.trim().toLowerCase() : "";
+    let provider: "borzo" | "shadowfax" | "porter" | null =
+      rawProvider === "borzo" || rawProvider === "shadowfax" || rawProvider === "porter"
+        ? rawProvider
+        : null;
+    let providerOrderId: unknown = live.dispatchOrderId ?? null;
+    const hasDispatchOrderId =
+      providerOrderId != null && String(providerOrderId).trim() !== "";
+    if (!provider && !hasDispatchOrderId) {
+      for (const candidate of ["shadowfax", "borzo", "porter"] as const) {
+        const aliasId = aliasIdFor(candidate);
+        if (aliasId != null && String(aliasId).trim() !== "") {
+          provider = candidate;
+          providerOrderId = aliasId;
+          break;
+        }
+      }
+    }
+    if (
+      provider &&
+      (providerOrderId == null || String(providerOrderId).trim() === "")
+    ) {
+      providerOrderId = aliasIdFor(provider) ?? null;
+    }
     // Only a LIVE binding is worth a remote cancel; a delivered booking is a
     // real fulfilment and must never be cancelled from a late order flip.
     const liveBooking = provider && providerOrderId && live.deliveryStatus !== "delivered";
@@ -365,8 +403,18 @@ export async function applyCancelSideEffects(input: {
       // it as "noop" made the obligation mark a lost slot as done.
       // `releaseCouponRedemption` itself logs at error and raises the high
       // error snapshot before resolving `{ released: false, failed: true }`.
+      // An explicit non-release reason (`gateway_still_bound`,
+      // `intent_mismatch`) means a slot IS held and was NOT freed — reporting
+      // it as "noop" let the obligation persist completedCoupon and mark the
+      // cleanup done with the slot still counted. Keep it retryable; a later
+      // pass (after the gateway binding settles) converges to released/noop.
       result.couponReleased =
-        released.failed === true ? "failed" : released.released ? "released" : "noop";
+        released.failed === true ||
+        (!released.released && typeof released.reason === "string" && released.reason !== "")
+          ? "failed"
+          : released.released
+            ? "released"
+            : "noop";
     } catch (err: any) {
       result.couponReleased = "failed";
       console.warn(

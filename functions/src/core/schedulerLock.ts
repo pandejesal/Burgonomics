@@ -16,6 +16,11 @@ const TRANSIENT_SCHEDULER_LOCK_CODES: ReadonlySet<string> = new Set([
   "unavailable",
   "aborted",
   "deadline-exceeded",
+  // Quota/rate-limit and cancelled RPCs are retryable on the next tick, like
+  // unavailable: classifying them unknown/permanent fired a high-severity
+  // degraded snapshot on every tick during a quota burst.
+  "resource-exhausted",
+  "cancelled",
 ]);
 
 const PERMANENT_SCHEDULER_LOCK_CODES: ReadonlySet<string> = new Set([
@@ -26,9 +31,11 @@ const PERMANENT_SCHEDULER_LOCK_CODES: ReadonlySet<string> = new Set([
 ]);
 
 const NUMERIC_SCHEDULER_LOCK_CODES: ReadonlyMap<number, string> = new Map([
+  [1, "cancelled"],
   [3, "invalid-argument"],
   [4, "deadline-exceeded"],
   [7, "permission-denied"],
+  [8, "resource-exhausted"],
   [9, "failed-precondition"],
   [10, "aborted"],
   [14, "unavailable"],
@@ -36,8 +43,23 @@ const NUMERIC_SCHEDULER_LOCK_CODES: ReadonlyMap<number, string> = new Map([
 ]);
 
 /**
+ * A lease is live only for a finite, positive stamp within the TTL window.
+ * Small future skew (another instance's clock slightly ahead) stays live, but
+ * a stamp more than a TTL in the future is corrupt/skewed-beyond-repair and
+ * must not suppress ticks unboundedly — TTL expiry plus per-doc leases remain
+ * the backstop. Non-finite stamps are stale in BOTH modes (the strict path
+ * previously accepted Infinity and blocked forever).
+ */
+function isSchedulerLeaseLive(claimedAtMs: unknown, nowMs: number, ttlMs: number): boolean {
+  if (typeof claimedAtMs !== "number" || !Number.isFinite(claimedAtMs) || claimedAtMs <= 0) return false;
+  if (claimedAtMs - nowMs > ttlMs) return false;
+  return nowMs - claimedAtMs < ttlMs;
+}
+
+/**
  * Classifies a Firestore lock fault. Transient codes (unavailable / aborted /
- * deadline-exceeded) are safe to fail open silently. Permanent codes
+ * deadline-exceeded / resource-exhausted / cancelled) are safe to fail open
+ * silently. Permanent codes
  * (permission-denied / invalid-argument, plus failed-precondition /
  * unauthenticated) mean the lock will never work until an operator fixes
  * rules/credentials, so the tick still runs but is flagged degraded and
@@ -146,7 +168,7 @@ export async function withSchedulerLock<T>(
     const now = Date.now();
     const acquired = await db.runTransaction(async tx => {
       const lease = (await tx.get(ref)).data();
-      if (typeof lease?.claimedAtMs === "number" && now - lease.claimedAtMs < ttlMs) return false;
+      if (isSchedulerLeaseLive(lease?.claimedAtMs, now, ttlMs)) return false;
       tx.set(ref, { owner, claimedAtMs: now });
       return true;
     });
@@ -177,11 +199,7 @@ export async function withSchedulerLock<T>(
       await (db as any).runTransaction(async (tx: any) => {
         const snap = await tx.get(ref);
         const data = (snap.exists ? snap.data() : undefined) as any;
-        const claimedAt =
-          typeof data?.claimedAtMs === "number" && Number.isFinite(data.claimedAtMs)
-            ? data.claimedAtMs
-            : 0;
-        if (claimedAt > 0 && nowMs - claimedAt < ttlMs) {
+        if (isSchedulerLeaseLive(data?.claimedAtMs, nowMs, ttlMs)) {
           acquired = false;
           return;
         }
@@ -199,11 +217,7 @@ export async function withSchedulerLock<T>(
       // Datastore shim without transactions: best effort, same semantics.
       const snap = await ref.get();
       const data = (snap.exists ? snap.data() : undefined) as any;
-      const claimedAt =
-        typeof data?.claimedAtMs === "number" && Number.isFinite(data.claimedAtMs)
-          ? data.claimedAtMs
-          : 0;
-      if (!(claimedAt > 0 && nowMs - claimedAt < ttlMs)) {
+      if (!isSchedulerLeaseLive(data?.claimedAtMs, nowMs, ttlMs)) {
         await ref.set(
           { owner, claimedAtMs: nowMs, lockedAt: new Date().toISOString() },
           { merge: true }

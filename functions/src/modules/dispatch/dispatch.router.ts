@@ -131,6 +131,25 @@ function terminalError(deliveryStatus: string): Error {
   return err;
 }
 
+/**
+ * Fresh-snapshot payment fence (defect: payment gate was evaluated ONLY on
+ * dispatchBook/savePorterManualBooking's pre-read). Every other booking
+ * precondition (terminal, in-house, unconfirmed cancel) is re-checked inside
+ * the claim/paste transaction because the pre-read can be stale; payment was
+ * the lone exception — a capture revoked/refunded (or a walk-in tender
+ * unsettled) between pre-read and claim still booked a paid courier. Returns
+ * the gate's typed ORDER_NOT_PAID error, or null when settled.
+ */
+function paymentGateErrorFor(d: any): any | null {
+  try {
+    assertOnlineOrderPaid(d);
+    assertWalkInTenderSettled(d);
+    return null;
+  } catch (err: any) {
+    return err;
+  }
+}
+
 function dispatchReconciliationRequiredError(): Error {
   const err: any = new Error(
     "This order has a provider booking awaiting reconciliation — a remote rider may already be on the way. Reconcile the booking before booking another carrier."
@@ -183,14 +202,36 @@ function isInHouseAssignmentActive(d: any): boolean {
   );
 }
 
-function terminalDeliveryStatus(d: any): string | null {
+export function terminalDeliveryStatus(d: any): string | null {
+  // Datastore shapes differ by writer: canonical object, code-only object, or
+  // bare string status (see commitBookingWrite / dispatch.webhooks). Parse all
+  // three before the claim, or a code-only CANCELLED order sails through the
+  // claim and gets a courier booked onto it.
+  const statusRaw = d?.status;
+  const statusCode =
+    typeof statusRaw === "string"
+      ? statusRaw.trim().toUpperCase()
+      : typeof statusRaw?.code === "string"
+        ? statusRaw.code.trim().toUpperCase()
+        : "";
+  const kind =
+    typeof statusRaw?.kind === "string" ? statusRaw.kind.trim().toLowerCase() : "";
+  // Cancelled first, so a cancelled code defeats any delivered/completed leg.
+  if (statusCode === "CANCELLED" || statusCode === "CANCELED" || kind === "cancelled") {
+    return "cancelled";
+  }
   const ds = d?.deliveryStatus;
   if (ds === "delivered" || ds === "cancelled") return ds;
   // Canonical status object can be terminal before deliveryStatus catches up.
   // `kind === "completed"` is included because a finished order sometimes
   // leaves the sidecar at "confirmed"/"ready" while the canonical object is
   // already closed — claiming or pasting on top of it would resurrect it.
-  if (d?.status?.terminal === true || d?.status?.kind === "completed") return "completed";
+  if (statusRaw?.terminal === true || kind === "completed" || kind === "failed") {
+    return "completed";
+  }
+  if (["DELIVERED", "COMPLETED", "PICKED_UP", "REFUNDED", "FAILED"].includes(statusCode)) {
+    return "completed";
+  }
   return null;
 }
 
@@ -541,6 +582,11 @@ async function claimDispatch(orderDoc: any, order: any): Promise<any | null> {
       // terminal flip or an in-house assignment landing in between must win.
       const terminal = terminalDeliveryStatus(d);
       if (terminal) return { terminal };
+      // Payment re-checked on the FRESH snapshot: the caller's pre-read gate
+      // can be stale by claim time (refund/unsettle landing in between), and
+      // no provider POST may leave for food nobody has paid for.
+      const unpaidError = paymentGateErrorFor(d);
+      if (unpaidError) return { unpaid: true as const, unpaidError };
       // P1-D: a local release whose REMOTE cancellation is unproven still owns
       // the order. Booking any replacement here is the two-riders-one-order
       // defect, so this is checked before every other claim decision.
@@ -591,6 +637,7 @@ async function claimDispatch(orderDoc: any, order: any): Promise<any | null> {
     });
     if (outcome?.missing) throw orderMissingError(orderDoc.id);
     if (outcome?.terminal) throw terminalError(outcome.terminal);
+    if (outcome?.unpaid) throw outcome.unpaidError;
     if (outcome?.unconfirmedCancel) throw dispatchCancelUnconfirmedError(outcome.unconfirmedCancel);
     if (outcome?.inHouse) throw inHouseAssignmentError();
     if (outcome?.reuse) return storedDispatchSummary(outcome.data);
@@ -603,6 +650,17 @@ async function claimDispatch(orderDoc: any, order: any): Promise<any | null> {
   // Fallback for Firestore shims without transactions (tests): same rules.
   const terminal = terminalDeliveryStatus(order);
   if (terminal) throw terminalError(terminal);
+  // Payment fence parity: re-read fresh when the ref allows it (the passed
+  // snapshot is the caller's possibly-stale pre-read); fall back to it.
+  let claimOrder = order;
+  try {
+    const freshSnap = await orderDoc.ref.get();
+    if (freshSnap?.exists) claimOrder = freshSnap.data();
+  } catch {
+    claimOrder = order;
+  }
+  const unpaidError = paymentGateErrorFor(claimOrder);
+  if (unpaidError) throw unpaidError;
   const unconfirmedCancel = pendingCancelBlocking(order);
   if (unconfirmedCancel) throw dispatchCancelUnconfirmedError(unconfirmedCancel);
   if (isInHouseAssignmentActive(order)) throw inHouseAssignmentError();
@@ -1976,8 +2034,35 @@ export async function autoRebookDispatchWorker(): Promise<AutoRebookWorkerResult
       }
       if (bookResult?.needsFareConfirm) {
         // Fare drifted again between the re-quote and the confirm retry:
-        // count it as a failed attempt, never as rebooked.
+        // count it as a failed attempt, never as rebooked. It must also COUNT
+        // in autoRebookAttempts (and clear needsRebook at the max): leaving
+        // both untouched re-scans this order every 5 minutes forever and,
+        // past the query limit, starves actionable orders out of the window.
         result.failed++;
+        const nextAttempts = attempts + 1;
+        const exhaustedNow = nextAttempts >= AUTO_REBOOK_MAX_ATTEMPTS;
+        try {
+          await doc.ref.set(
+            {
+              autoRebookAttempts: nextAttempts,
+              autoRebookLastError: "Fare drifted past the confirm threshold on auto-rebook",
+              ...(exhaustedNow
+                ? {
+                    needsRebook: false,
+                    autoRebookExhaustedAt: FieldValue.serverTimestamp(),
+                  }
+                : {}),
+              updatedAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true }
+          );
+        } catch (writeErr: any) {
+          console.error(
+            "[Auto Rebook] fare-drift attempt-count write failed:",
+            writeErr?.message || writeErr
+          );
+        }
+        if (exhaustedNow) result.exhausted++;
         continue;
       }
       // DR8 manual lane: dispatchBook does NOT throw when every walkable
@@ -2320,6 +2405,11 @@ export async function savePorterManualBooking(params: PorterManualParams): Promi
       // pre-read already refused the common case; this re-check closes the
       // same race window for a delivered/cancelled flip landing in-flight).
       assertDispatchNotLocked(d);
+      // Payment re-checked on the fresh snapshot (same fence as the claim):
+      // the pre-read gate at the top of this function can be stale by the
+      // time the paste write commits.
+      assertOnlineOrderPaid(d);
+      assertWalkInTenderSettled(d);
       // P1-D: this lane is the manual fallback for the walk, so it is exactly
       // the path staff reach for when a carrier cannot be auto-rebooked. An
       // unconfirmed remote cancellation still owns the order.
@@ -2359,6 +2449,17 @@ export async function savePorterManualBooking(params: PorterManualParams): Promi
     // Fallback for Firestore shims without transactions: same rules, one
     // snapshot (the pre-read), no weaker guarantee than before.
     assertDispatchNotLocked(order);
+    // Payment fence parity: re-read fresh when the ref allows it.
+    let pasteOrder = order;
+    try {
+      const freshSnap = await orderDoc.ref.get();
+      const freshData = freshSnap?.exists ? freshSnap.data() : undefined;
+      if (freshData) pasteOrder = freshData;
+    } catch {
+      pasteOrder = order;
+    }
+    assertOnlineOrderPaid(pasteOrder);
+    assertWalkInTenderSettled(pasteOrder);
     const unconfirmedCancel = pendingCancelBlocking(order);
     if (unconfirmedCancel) throw dispatchCancelUnconfirmedError(unconfirmedCancel);
     if (isInHouseAssignmentActive(order)) throw inHouseAssignmentError();

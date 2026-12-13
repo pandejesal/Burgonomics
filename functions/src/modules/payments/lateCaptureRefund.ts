@@ -194,6 +194,11 @@ export function kitchenTicketAccepted(order: any): boolean {
 function isCustomerInitiatedCancellation(order: any): boolean {
   const requestedBy = String(order?.petpoojaCancelRequestedBy ?? "").trim();
   if (/^customer:/i.test(requestedBy)) return true;
+  // A present, non-customer marker is server proof another actor cancelled
+  // (staff name/email/uid, "Branch Staff"): the free-text reason string —
+  // which staff bumpStatus accepts verbatim — must never override it into a
+  // customer cancel. The reason fallback is only for pre-marker documents.
+  if (requestedBy) return false;
   return order?.cancellationReason === "order_cancelled";
 }
 
@@ -352,7 +357,20 @@ function priorLateCaptureRefundAttempts(
       attempts = Math.max(attempts, gate.attempts - LATE_CAPTURE_GATE_ATTEMPT_OFFSET);
     }
   }
-  return { attempts, exhausted: exhausted || attempts >= LATE_CAPTURE_REFUND_MAX_ATTEMPTS };
+  // A lane WAITING on an accepted gateway refund (`refund_pending`) is not
+  // spent at the attempt bound: probing it costs no gateway attempt (the
+  // sweep's pending probes are deliberately uncounted, and a same-identity
+  // replay returns the stored pending receipt without POSTing). Treating a
+  // pending lane at the bound as exhausted converted a live pending refund
+  // into `refund_exhausted` on the next webhook redelivery — before the bank
+  // had even answered. The gate is the fresher record when both exist (a
+  // sweep failure rewrites the gate to `refund_failed` without touching this
+  // retry record), so it decides pending-ness when present.
+  const pendingLane = gate ? gate.state === "refund_pending" : retry?.state === "refund_pending";
+  return {
+    attempts,
+    exhausted: exhausted || (!pendingLane && attempts >= LATE_CAPTURE_REFUND_MAX_ATTEMPTS),
+  };
 }
 
 /**
@@ -449,6 +467,36 @@ async function persistLateCaptureRefundPending(args: {
   const lastError = args.refundId
     ? `gateway_pending:${args.refundId}`.slice(0, 300)
     : "gateway_pending";
+  // Carry the gate's claim fence through: replacing `captureFulfillment`
+  // wholesale without it strips the current owner's token, so a pending
+  // resume reads as unclaimed and a sibling can claim the same refund.
+  // Read fresh at the write (not from a caller's earlier snapshot) and only
+  // for THIS payment's gate.
+  let capturedClaimToken: string | undefined;
+  let capturedClaimedAtMs: number | undefined;
+  try {
+    const snap = await args.orderRef.get?.();
+    const existing = (snap?.exists === false ? null : snap?.data?.()) as
+      | Record<string, any>
+      | null
+      | undefined;
+    const rawGate =
+      existing?.captureFulfillment &&
+      typeof existing.captureFulfillment === "object" &&
+      !Array.isArray(existing.captureFulfillment)
+        ? existing.captureFulfillment
+        : null;
+    if (rawGate?.paymentId === args.input.razorpayPaymentId) {
+      if (typeof rawGate.capturedClaimToken === "string" && rawGate.capturedClaimToken) {
+        capturedClaimToken = rawGate.capturedClaimToken;
+      }
+      if (typeof rawGate.capturedClaimedAtMs === "number" && rawGate.capturedClaimedAtMs > 0) {
+        capturedClaimedAtMs = rawGate.capturedClaimedAtMs;
+      }
+    }
+  } catch {
+    // Unreadable here: write the lane without a fence rather than no lane.
+  }
   await args.orderRef.set(
     {
       lateCaptureRefundRetry: {
@@ -475,6 +523,8 @@ async function persistLateCaptureRefundPending(args: {
         reason: "capture_after_expiry",
         refundId: args.refundId || null,
         lastError,
+        ...(capturedClaimToken ? { capturedClaimToken } : {}),
+        ...(capturedClaimedAtMs ? { capturedClaimedAtMs } : {}),
       },
       captureFulfillmentState: "refund_pending",
     },
@@ -921,7 +971,13 @@ export async function refundLateCaptureOnCancelledOrder(
       // the recovery sweep can resume it if the bank later fails the refund,
       // and queue the durable staff review row. Alert-and-return alone left
       // no lane for that failure to be retried from.
-      const pendingAttempts = priorAttempts.attempts + 1;
+      // A REUSED pending receipt spent no new gateway attempt (autoRefund
+      // replayed the stored acceptance locally), so it must not be charged:
+      // charging redeliveries burned the whole budget on no-op replays and
+      // exhausted a lane whose refund was still pending at the gateway.
+      const pendingAttempts = reused
+        ? Math.max(priorAttempts.attempts, 1)
+        : priorAttempts.attempts + 1;
       await parkLateCapture(
         input,
         "late_capture_refund_pending",
@@ -1313,7 +1369,9 @@ export async function refundUnfulfillableCapture(
               rawFreshGate?.detail === "late_capture_after_customer_cancel"
                 ? "customer_cancelled_before_acceptance"
                 : "expiry",
-            attempts: prior.attempts + 1,
+            // Same no-charge rule as the cancelled-order lane: a reused
+            // pending receipt is a replay, not a new gateway attempt.
+            attempts: reused ? Math.max(prior.attempts, 1) : prior.attempts + 1,
             refundId,
           });
           await queueLateCapturePendingReviewRow({

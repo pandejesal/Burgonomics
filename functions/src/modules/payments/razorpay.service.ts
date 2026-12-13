@@ -3302,8 +3302,14 @@ async function finishVerifiedPayment(args: {
     }
 
     // FRESH SNAPSHOT BINDING CHECK (Finding 1 transactional backstop)
+    // `captureProven` (the recovery lane's gate-proven capture) ORs in exactly
+    // as documented on the parameter: without it, a recovery confirm with no
+    // derivable amount skipped this check and stamped a SECOND payment over
+    // the recorded first capture.
     const provenCaptured =
-      typeof capturedAmountPaise === "number" || config.mock.paymentGateway === true;
+      args.captureProven === true ||
+      typeof capturedAmountPaise === "number" ||
+      config.mock.paymentGateway === true;
     const recordedPaymentId =
       readRecordedPaymentField(fresh, "razorpayPaymentId") ||
       readRecordedPaymentField(fresh, "capturedPaymentId");
@@ -4015,6 +4021,26 @@ export async function autoRefund(
         // idempotency key (a failed key replays the failure), so the request
         // identity is preserved while the wire request is fresh. The failed
         // gateway id is kept for the audit trail.
+        //
+        // Identity is preserved means PAYLOAD too: the same discipline the
+        // completed/pending branches enforce. Without it, one request id
+        // could be retried with a different amount/reason and pay out a
+        // refund nobody requested under that identity. (Undefined stored
+        // fields are tolerated for pre-claim legacy records; the derived doc
+        // id already binds order+payment.)
+        const failedPaymentMatches =
+          existingReq.paymentId === undefined || existingReq.paymentId === razorpayPaymentId;
+        const failedAmountMatches =
+          existingReq.requestedPaise === undefined || existingReq.requestedPaise === requestedPaise;
+        const failedReasonMatches = (existingReq.reason ?? null) === (reason ?? null);
+        if (!failedPaymentMatches || !failedAmountMatches || !failedReasonMatches) {
+          const conflict: any = new Error(
+            `Failed refund request ${refundRequestId} payload mismatch — conflict refused.`
+          );
+          conflict.statusCode = 409;
+          conflict.code = "REFUND_REQUEST_CONFLICT";
+          throw conflict;
+        }
         const failedRefundId =
           typeof existingReq.refundId === "string" && existingReq.refundId.trim()
             ? existingReq.refundId.trim()

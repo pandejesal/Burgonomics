@@ -76,6 +76,10 @@ export async function applyProviderDeliveredCashSettlementInTx(
       cashCollectedAt: collectedAt,
     },
     paymentStatus: "paid",
+    // Stamp the resolved due even when it came from the pricing fallback:
+    // a completed COD order must carry the authoritative amount (counter
+    // lane does the same), so strict downstream readers never lose it.
+    cashDuePaise: due,
     cashCollectedPaise: due,
     cashCollectedAt: collectedAt,
     cashCollectedAtMs: completedAtMs,
@@ -96,10 +100,12 @@ export async function applyProviderDeliveredCashSettlementInTx(
     console.error(`[Settlements] Pending-correction check failed for provider-delivered cash completion ${orderId}:`, err?.message || err);
   }
 
+  // The flag belongs on the order patch unconditionally; only the audit /
+  // pending-correction doc writes depend on the caller passing a real tx.
+  if (statementFlag) Object.assign(patch, cashCompletionFlagPatch(statementFlag));
   if (typeof tx?.set === "function") {
     if (statementFlag) {
       tx.set(cashCompletionAuditRef(statementFlag), cashCompletionAuditRecord(statementFlag));
-      Object.assign(patch, cashCompletionFlagPatch(statementFlag));
     }
     if (pendingCorrection) tx.set(pendingCorrection.ref, pendingCorrection.data, { merge: true });
   }

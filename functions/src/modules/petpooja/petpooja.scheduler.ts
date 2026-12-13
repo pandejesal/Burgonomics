@@ -601,19 +601,21 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
                       : 0;
                 if (data.petpoojaPushClaimedAt && Date.now() - activePushAt < CLAIM_TTL_MS) return;
                 if (data.petpoojaStatus === "processing") {
+                  // A thrown attempt is still a spent attempt: count it (as
+                  // orderPush's failure write does) and schedule the next one
+                  // on the same backoff curve. Scheduling on the OLD count
+                  // without incrementing it left the delay pinned at the
+                  // first step and the budget unspent, so a pre-claim throw
+                  // looped every 5 minutes forever and never dead-lettered.
+                  const releasedRetryCount = (Number(data.petpoojaRetryCount) || 0) + 1;
                   tx.set(
                     doc.ref,
                     {
                       petpoojaStatus: "pending_retry",
                       petpoojaSyncStatus: "pending_retry",
                       petpoojaClaimedAt: null,
-                      // A thrown attempt is still a spent attempt: schedule
-                      // the next one on the same backoff curve, or the row
-                      // would be reclaimed on the very next 5-minute tick
-                      // while the POS is still failing.
-                      petpoojaNextRetryAtMs: petpoojaRetryScheduledAtMs(
-                        Number(data.petpoojaRetryCount) || 0
-                      ),
+                      petpoojaRetryCount: releasedRetryCount,
+                      petpoojaNextRetryAtMs: petpoojaRetryScheduledAtMs(releasedRetryCount),
                       updatedAt: FieldValue.serverTimestamp(),
                     },
                     { merge: true }
@@ -649,6 +651,13 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
             deadLetterOutcome = await (db as any).runTransaction(async (tx: any) => {
               const fresh = await tx.get(doc.ref);
               const freshData = (fresh.exists ? fresh.data() : undefined) as any;
+              // A vanished doc must never be resurrected as `failed`, and a
+              // row that left pending_retry (e.g. a live claim flipped it to
+              // `processing` after the scan, before its push claim exists for
+              // classifyPushClaim to see) must not be dead-lettered mid-attempt.
+              if (!freshData || freshData.petpoojaStatus !== "pending_retry") {
+                return "skipped" as const;
+              }
               // Recorded acceptance is a fact about the POS: preserve it exactly.
               if (hasRecordedPosAcceptance(freshData)) {
                 return "skipped" as const;
@@ -670,6 +679,12 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
               if (isCancelledOrTerminal(freshData)) {
                 tx.set(doc.ref, terminalOrderRetirementPatch(), { merge: true });
                 return "retired" as const;
+              }
+              // The scan snapshot is stale: if the budget was replenished
+              // (count back within the limit) the row is retryable again and
+              // the retry lane — not the dead-letter pass — owns it now.
+              if ((Number(freshData.petpoojaRetryCount) || 0) <= PETPOOJA_MAX_RETRY_ATTEMPTS) {
+                return "skipped" as const;
               }
               // kotSyncFailed is the visible flag: partner KDS reads Firestore (not
               // the POS), so the kitchen still sees the order — what failed is the

@@ -144,7 +144,8 @@ export async function handleCouponQuote(req: AuthenticatedRequest, res: Response
       branchId: branchId || null,
       customerId: req.user?.uid ?? null,
     });
-    res.status(200).json({
+    // A counter outage is not a successful quote: surface it as retryable 503.
+    res.status(quote.reason === "COUPON_USAGE_UNAVAILABLE" ? 503 : 200).json({
       valid: quote.eligible,
       code: quote.code,
       title: quote.title,

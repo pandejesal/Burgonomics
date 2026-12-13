@@ -816,6 +816,9 @@ describe("in-house winner landing after the preliminary read", () => {
     deliveryStatus: "dispatched",
     riderName: "Vikram Local Rider",
     riderPhone: "+91 98980 12345",
+    // The fresh snapshot is still the same paid order; the race under test is
+    // the in-house assignment, not payment.
+    paymentChannel: "razorpay",
   });
 
   it("generic claim takes 409 DISPATCH_EXISTS with zero writes/maps/fetch", async () => {

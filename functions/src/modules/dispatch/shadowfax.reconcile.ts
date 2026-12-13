@@ -16,6 +16,7 @@ import {
   providerCanCancelRemotely,
   type PendingDispatchCancel,
 } from "./dispatch.cancelPending";
+import { applyProviderDeliveredCashSettlementInTx } from "../orders/settlements/providerDeliveredCash";
 import { ACTIVE_SCAN_PAGE, scanActiveDocuments, staleEnough } from "./activeScan";
 
 /**
@@ -115,6 +116,23 @@ function pullStatus(data: any): string {
   return typeof raw === "string" ? raw.trim().toUpperCase().replace(/[\s-]+/g, "_") : "";
 }
 
+/**
+ * Closed or parked locally: a pull must never overwrite these. `needs_review`
+ * is a human-owned containment (dead-letter or rider-cancel park); revealing
+ * it back to dispatched/in_transit/delivered would silently undo that park.
+ * A terminal/completed order `status` is the same fence when `deliveryStatus`
+ * has not caught up yet.
+ */
+function isClosedOrParked(order: any): boolean {
+  return (
+    order?.deliveryStatus === "delivered" ||
+    order?.deliveryStatus === "cancelled" ||
+    order?.deliveryStatus === "needs_review" ||
+    order?.status?.terminal === true ||
+    order?.status?.kind === "completed"
+  );
+}
+
 function riderFromPull(data: any): {
   name?: string;
   phone?: string;
@@ -183,6 +201,7 @@ export function buildShadowfaxPollPatch(
   const status = pullStatus(data);
   const canonical = PULL_STATUS_ALIASES[status];
   if (!canonical) return null;
+  if (isClosedOrParked(current)) return null;
 
   const deliveryStatus = current.deliveryStatus;
   const rider = riderFromPull(data);
@@ -329,7 +348,7 @@ export async function pollActiveShadowfaxOrdersWorker(): Promise<ShadowfaxPollRe
       // terminal outcome that landed during the HTTP call wins.
       if (fresh.dispatchProvider !== "shadowfax") return;
       if (String(fresh.dispatchOrderId ?? fresh.shadowfaxOrderId ?? "") !== providerOrderId) return;
-      if (["needs_review", "cancelled", "delivered"].includes(fresh.deliveryStatus)) return;
+      if (isClosedOrParked(fresh)) return;
 
       const failCount = Number(fresh.shadowfaxPollCount || 0) + 1;
       const silentFor = now - toMillis(fresh.updatedAt);
@@ -441,7 +460,7 @@ export async function pollActiveShadowfaxOrdersWorker(): Promise<ShadowfaxPollRe
         return;
       }
       // Already contained / closed: idempotent, nothing to write or alert.
-      if (fresh.deliveryStatus === "needs_review" || fresh.deliveryStatus === "cancelled" || fresh.deliveryStatus === "delivered") {
+      if (isClosedOrParked(fresh)) {
         return;
       }
       const reasonText =
@@ -499,10 +518,24 @@ export async function pollActiveShadowfaxOrdersWorker(): Promise<ShadowfaxPollRe
       const data = await getShadowfaxOrderStatus(providerOrderId);
 
       if (CANCELLED_PULL_STATUSES.has(pullStatus(data))) {
-        await parkProviderCancelled(doc, order, data);
         // A8-2: contain the order (stop the tracker, alert staff, no rebook)
         // exactly like a webhook cancellation. `updatedAt` is NOT refreshed.
+        // Containment is decided on the FRESH document first: if a rebook,
+        // closure or earlier park landed mid-pull, this stale booking's
+        // cancellation must not create a park row, stamp poll fields onto the
+        // new/terminal document, or count as an update.
         const contained = await containProviderCancelled(doc, order, data);
+        if (!contained) return "polled";
+        try {
+          await parkProviderCancelled(doc, order, data);
+        } catch (parkErr: any) {
+          // Evidence row is best-effort once containment (the durable state,
+          // including its poll stamp) has landed; alerts below still run.
+          console.warn(
+            `[Shadowfax Poll] park row for contained cancellation on ${doc.id} failed:`,
+            parkErr?.message || parkErr
+          );
+        }
         if (contained) {
           try {
             const { captureErrorSnapshot } = await import("../../core/errors");
@@ -550,13 +583,8 @@ export async function pollActiveShadowfaxOrdersWorker(): Promise<ShadowfaxPollRe
             );
           }
         }
-        await doc.ref.set(
-          {
-            shadowfaxPolledAt: nowTs(),
-            shadowfaxLastPollError: null,
-          },
-          { merge: true }
-        );
+        // The containment transaction already stamped shadowfaxPolledAt /
+        // shadowfaxLastPollError; no unconditional write follows here.
         return "updated";
       }
 
@@ -571,7 +599,7 @@ export async function pollActiveShadowfaxOrdersWorker(): Promise<ShadowfaxPollRe
         if (String(fresh.dispatchOrderId ?? fresh.shadowfaxOrderId ?? "") !== providerOrderId) {
           return;
         }
-        if (fresh.deliveryStatus === "delivered" || fresh.deliveryStatus === "cancelled") return;
+        if (isClosedOrParked(fresh)) return;
         const patch = buildShadowfaxPollPatch(fresh, data, nowTs());
         if (!patch) {
           // Nothing to change, but the poll did happen and the provider is
@@ -589,7 +617,25 @@ export async function pollActiveShadowfaxOrdersWorker(): Promise<ShadowfaxPollRe
           );
           return;
         }
-        await tx.set(doc.ref, patch, { merge: true });
+        // COD PARITY: the webhook and Porter poll both run the provider-delivered
+        // cash settlement before terminal completion. Without it a Shadowfax
+        // poll that observes DELIVERED closes a cash order without recording the
+        // collected cash or its settlement month.
+        let finalPatch: any = patch;
+        if (
+          patch?.deliveryStatus === "delivered" ||
+          patch?.status?.code === "DELIVERED"
+        ) {
+          const cashSettlement = await applyProviderDeliveredCashSettlementInTx(
+            tx,
+            fresh,
+            doc.id
+          );
+          if (cashSettlement.applied) {
+            finalPatch = { ...patch, ...cashSettlement.patch };
+          }
+        }
+        await tx.set(doc.ref, finalPatch, { merge: true });
         applied = true;
       };
 

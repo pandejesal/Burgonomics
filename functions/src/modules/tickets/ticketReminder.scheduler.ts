@@ -56,6 +56,10 @@ export function currentTier(ticket: any): TicketEscalationTier {
  * send, so a failed alert is retried on a later tick without re-escalating.
  * A missing/invalid pending tier falls back to the ticket's current tier —
  * the escalation transaction already moved the ticket onto the target tier.
+ * When both are known the HIGHER tier wins: a manual upward escalation
+ * between the failed send and this retry must page the higher tier's team,
+ * not the stale pending tier; and a tier lost/reset on the ticket must not
+ * downgrade the alert for an escalation that already committed higher.
  */
 export function pendingEscalationAlert(
   ticket: any
@@ -63,9 +67,13 @@ export function pendingEscalationAlert(
   const eventId = ticket?.pendingEscalationAlertId;
   if (typeof eventId !== "string" || eventId.length === 0) return null;
   const pendingTier = ticket?.pendingEscalationTier;
-  const targetTier = TICKET_TIER_ORDER.includes(pendingTier)
-    ? (pendingTier as TicketEscalationTier)
-    : currentTier(ticket);
+  const pendingRank = ticketTierRank(pendingTier);
+  const current = currentTier(ticket);
+  const currentRank = ticketTierRank(current) ?? 0;
+  const targetTier =
+    pendingRank !== null && pendingRank > currentRank
+      ? (pendingTier as TicketEscalationTier)
+      : current;
   return { eventId, targetTier };
 }
 
@@ -183,15 +191,21 @@ async function publishTicketAlert(params: {
   // (it does not always reject) when the transport fails, so a fulfilled
   // `false` must count as a failure too. Throw when NOTHING was delivered so
   // the caller's rejected branch leaves the flag unset and the next tick
-  // retries. One delivered topic is enough to count the reminder as sent.
-  const anyDelivered = results.some(
+  // retries.
+  // Partial delivery is likewise NOT delivery: the two topics page different
+  // staff (escalation topic vs branch staff). Counting one landed topic as
+  // "sent" cleared the pending marker / stamped the reminder flag while the
+  // other team was never paged — and no later tick retried it. Require EVERY
+  // attempt to land; a retry re-sends both topics (a duplicate push to the
+  // topic that landed is cheaper than a silently unpaged team).
+  const allDelivered = results.every(
     (r) => r.status === "fulfilled" && (r as PromiseFulfilledResult<unknown>).value !== false
   );
-  if (attempts.length > 0 && !anyDelivered) {
+  if (attempts.length > 0 && !allDelivered) {
     const firstRejected = results.find(
       (r): r is PromiseRejectedResult => r.status === "rejected"
     );
-    const reason = firstRejected?.reason ?? "all push attempts failed";
+    const reason = firstRejected?.reason ?? "partial push delivery: at least one topic attempt failed";
     throw reason instanceof Error ? reason : new Error(String(reason));
   }
 }

@@ -95,14 +95,27 @@ describe("resolveOrderBranchId (G3: nested delivery-store snapshot resolution)",
     savedDocs["stores/str_001"] = { partnerBranchId: "branch_surat_01" };
   });
 
-  it("explicit branchId wins without touching stores/", async () => {
+  it("explicit branchId matching the store mapping wins", async () => {
+    const branch = await resolveOrderBranchId({
+      branchId: "branch_surat_01",
+      storeId: "str_001",
+      store: { id: "str_001" },
+    });
+    expect(branch).toBe("branch_surat_01");
+  });
+
+  it("refuses a forged branchId that disagrees with the store mapping", async () => {
     const branch = await resolveOrderBranchId({
       branchId: "branch_explicit",
       storeId: "str_001",
-      store: { id: "other" },
+      store: { id: "str_001" },
     });
+    expect(branch).toBeNull();
+  });
+
+  it("keeps the explicit branchId when the order names no store", async () => {
+    const branch = await resolveOrderBranchId({ branchId: "branch_explicit" });
     expect(branch).toBe("branch_explicit");
-    expect(getTargets).toHaveLength(0);
   });
 
   it("resolves a nested store snapshot via the AUTHORITATIVE stores doc", async () => {

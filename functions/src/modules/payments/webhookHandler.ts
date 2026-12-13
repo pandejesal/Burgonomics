@@ -1415,6 +1415,37 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           res.status(503).json({ error: "Automatic refund pending at gateway — retry shortly" });
           return;
         }
+        if (captureFulfillment.outcome === "refund_exhausted") {
+          // The compensation retry budget is SPENT: automation must neither
+          // retry the refund nor confirm the capture (the guard's own
+          // contract; the recovery job's escalation lane owns the owed
+          // money from here). This outcome used to fall through to the
+          // confirmation transaction, where it was only stopped by the
+          // in-transaction compensation lock — after which the
+          // provider-capture repair stamped this unfulfillable capture
+          // provider-CONFIRMED for settlement and, on a CANCELLED order,
+          // the late-capture helper re-POSTed a refund past the exhausted
+          // attempt budget. Park it terminally and complete the claim
+          // instead: 200 so Razorpay stops redelivering an event no retry
+          // can ever settle differently.
+          await db.collection("unmatched_payments").doc(safeEventDocId("ump_", eventId)).set(
+            {
+              eventId,
+              event,
+              razorpayPaymentId: String(razorpayPaymentId || paymentEntity?.id || "unknown"),
+              amount: typeof capturedPaise === "number" ? capturedPaise / 100 : null,
+              currency: paymentEntity?.currency || "INR",
+              claimedOrderId: orderId,
+              receivedAt: FieldValue.serverTimestamp(),
+              status: "needs_review",
+              reason: "capture_item_unavailable_refund_exhausted",
+            },
+            { merge: true }
+          );
+          await completeEventClaim();
+          res.status(200).json({ status: "captured_unfulfillable" });
+          return;
+        }
         // COUPON COMMIT — DECIDED AFTER THE CONFIRMATION (see below). Running it
         // here, gated on `fulfillable` OR `already_confirmed`, burned the
         // customer's single-use coupon on a capture that was then auto-refunded:
@@ -1561,16 +1592,25 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
               (gatewayCreatedAtMs !== undefined &&
                 freshRecordedGatewayCreatedAtMs !== null &&
                 gatewayCreatedAtMs !== freshRecordedGatewayCreatedAtMs));
-          const applyCaptureClaimCorrection = async () => {
-            if (!razorpayPaymentId) return;
+          // Firestore rejects a transaction read after any write, so the
+          // claim must be READ before tx.set(orderRef) below; only the claim
+          // WRITE is queued afterwards. Reading inside the apply step (after
+          // the order write) made every correction delivery 500 forever.
+          const readCaptureClaimForCorrection = async () => {
+            if (!razorpayPaymentId) return undefined;
             const claimRef = db.collection("payment_captures").doc(razorpayPaymentId);
             const claimSnap = await tx.get(claimRef);
-            const claimData = claimSnap && claimSnap.exists ? claimSnap.data() : undefined;
+            return claimSnap && claimSnap.exists ? claimSnap.data() : undefined;
+          };
+          const applyCaptureClaimCorrection = (claimData: any) => {
+            if (!razorpayPaymentId) return;
             if (claimData && claimData.orderId === orderId) {
+              const claimRef = db.collection("payment_captures").doc(razorpayPaymentId);
               tx.set(claimRef, { amountPaise: capturedPaise }, { merge: true });
             }
           };
           if (freshNeedsCaptureCorrection && laterState && !foreignAttempt) {
+            const claimDataBeforeOrderWrite = await readCaptureClaimForCorrection();
             tx.set(
               orderRef,
               {
@@ -1591,7 +1631,7 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
               },
               { merge: true }
             );
-            await applyCaptureClaimCorrection();
+            applyCaptureClaimCorrection(claimDataBeforeOrderWrite);
             suppressedReason = "suppressed_later_state";
             return {
               written: false,
@@ -1633,7 +1673,9 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
               };
             }
             if (captureClaim.kind === "owned_by_order" && freshNeedsCaptureCorrection) {
-              await applyCaptureClaimCorrection();
+              // Still before any write in this branch (owned_by_order writes
+              // nothing), so the read is legal here too.
+              applyCaptureClaimCorrection(await readCaptureClaimForCorrection());
             }
           }
           // Same transaction as CONFIRMED: mint the delivery OTP hash when the
@@ -2248,8 +2290,16 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
       // match (reused payment intent) is ambiguous — park for review instead
       // of picking an arbitrary doc and stamping the wrong order refunded.
       const missingPaymentId = typeof paymentId !== "string" || !paymentId;
+      // A missing/non-string refund id can never enter the per-refund
+      // ledger: the transaction below writes `refundId` verbatim onto the
+      // order (Firestore rejects an explicit undefined, turning this
+      // delivery into a permanent 500 retry loop) and its scalar-receipt
+      // backfill would mint a ledger entry from an unrelated delivery.
+      // Park it like a missing payment id instead — no ledger entry is
+      // provable without the gateway refund identity.
+      const missingRefundId = typeof refundId !== "string" || !refundId.trim();
       const matchedOrders =
-        missingPaymentId || parkUnsettledProcessedRefund
+        missingPaymentId || missingRefundId || parkUnsettledProcessedRefund
           ? []
           : await findOrdersByCapturedPaymentId(paymentId);
 
@@ -2273,9 +2323,17 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           });
           releaseOutcome = release.outcome;
         }
+        // Only an outcome that actually released (or had already released /
+        // closed) the reservation may be reported as "released".
+        // order_not_found / unknown_order / already_settled released nothing
+        // and must stay needs_review.
+        const reservationReleased =
+          releaseOutcome === "released" ||
+          releaseOutcome === "already_released" ||
+          releaseOutcome === "no_change";
         await captureErrorSnapshot({
           source: "payments",
-          severity: releaseOutcome ? "medium" : "high",
+          severity: reservationReleased ? "medium" : "high",
           message: isFailedRefundEntity
             ? `Processed refund ${refundId} (payment ${paymentId || "unknown"}, amount ${amount}) reports gateway status 'failed' — money never moved; reservation released (${releaseOutcome || "not released"})`
             : `Processed refund ${refundId} (payment ${paymentId || "unknown"}) carries a missing/zero amount — refusing to settle the obligation or promote its records, manual review required`,
@@ -2290,12 +2348,32 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
             currency: refundEntity?.currency || "INR",
             gatewayRefundStatus: gatewayRefundStatus || null,
             receivedAt: FieldValue.serverTimestamp(),
-            status: releaseOutcome ? "released" : "needs_review",
+            status: reservationReleased ? "released" : "needs_review",
             reason: isFailedRefundEntity
-              ? releaseOutcome
+              ? reservationReleased
                 ? "refund_processed_failed_status_released"
                 : "refund_processed_failed_status"
               : "refund_processed_missing_or_zero_amount",
+          },
+          { merge: true }
+        );
+      } else if (missingRefundId) {
+        await captureErrorSnapshot({
+          source: "payments",
+          severity: "high",
+          message: `Processed refund for payment ${paymentId} carries no refund id — cannot enter the per-refund ledger; manual review required`,
+        });
+        await db.collection("unmatched_payments").doc(safeEventDocId("ump_refund_", eventId)).set(
+          {
+            eventId,
+            event,
+            razorpayPaymentId: paymentId || null,
+            refundId: null,
+            amount,
+            currency: refundEntity?.currency || "INR",
+            receivedAt: FieldValue.serverTimestamp(),
+            status: "needs_review",
+            reason: "refund_missing_id",
           },
           { merge: true }
         );

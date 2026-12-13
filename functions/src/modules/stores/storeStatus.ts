@@ -1,6 +1,7 @@
 import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 import { assertBranchAccess, type StaffCaller } from "../../core/middleware";
+import { getAllDocs, getAllInTx } from "../../core/utils/firestoreBatchReads";
 import { loadBranchSecrets } from "../branches/branchSecrets";
 import {
   findStoreIdsByPrivateOutletId,
@@ -51,7 +52,10 @@ export interface StorefrontMatch {
 export async function resolveStorefrontForBranch(
   branchId: string,
   restId: string,
-  reader?: {get: (reference: any) => Promise<any>}
+  reader?: {
+    get: (reference: any) => Promise<any>;
+    getAll?: (...references: any[]) => Promise<any[]>;
+  }
 ): Promise<{ match: StorefrontMatch | null; ambiguous: boolean }> {
   // Private-first reverse lookup: the private docs key the SAME store ids, so a
   // hit there is resolved to the live storefront before the public query is
@@ -68,14 +72,20 @@ export async function resolveStorefrontForBranch(
     if (!col || typeof col.where !== "function") continue;
 
     const seen = new Map<string, StorefrontMatch>();
-    if (typeof col.doc === "function") {
-      for (const storeId of privateIds) {
-        const ref = col.doc(storeId);
-        const snap = reader ? await reader.get(ref) : await ref.get();
+    if (privateIds.length > 0 && typeof col.doc === "function") {
+      // One batched read for every private-linked id, not a sequential
+      // ref.get() per id (N+1). Transaction readers must keep reading via
+      // the transaction, so they batch through its own getAll when present.
+      const refs = privateIds.map((storeId) => col.doc(storeId));
+      const snaps = reader
+        ? await getAllInTx(reader, refs)
+        : await getAllDocs(db as any, refs);
+      snaps.forEach((snap, index) => {
         if (snap?.exists) {
+          const storeId = privateIds[index];
           seen.set(storeId, { storeId, collection, data: snap.data() || {} });
         }
-      }
+      });
     }
     if (seen.size === 0) {
       for (const [field, value] of [
@@ -113,14 +123,29 @@ export async function resolveStorefrontForBranch(
  * Is a staff close still in force? `storeStatusOverride` is stamped by
  * `setStaffStoreStatus` on both the storefront and the branch, and cleared
  * only by a staff reopen.
+ *
+ * A marker whose `storeStatusSource` is `"petpooja"` is POS-owned, not a
+ * staff close (the same distinction `resolveStoreWrite` makes): counting it
+ * here made the Petpooja handler refuse its own reopen forever, because a
+ * POS close that stamped the marker could never be undone by a POS "open".
+ * A missing source stays staff (fail closed for legacy staff stamps); the
+ * POS close itself still shut the gate via `isOpen: false`, which the order
+ * paths check independently.
  */
+function isStaffCloseMarker(doc: any): boolean {
+  return (
+    !!doc &&
+    typeof doc === "object" &&
+    doc.storeStatusOverride === true &&
+    doc.storeStatusSource !== "petpooja"
+  );
+}
+
 export function staffCloseOverrideInForce(
   storefront: any,
   branch: any
 ): boolean {
-  const store = storefront && typeof storefront === "object" ? storefront : null;
-  const br = branch && typeof branch === "object" ? branch : null;
-  return store?.storeStatusOverride === true || br?.storeStatusOverride === true;
+  return isStaffCloseMarker(storefront) || isStaffCloseMarker(branch);
 }
 
 export interface SetStaffStoreStatusInput {
@@ -195,7 +220,15 @@ export async function setStaffStoreStatus(
   if (db && typeof (db as any).runTransaction === "function") {
     await (db as any).runTransaction(async (tx: any) => {
       const freshBranchSnap = await tx.get(branchRef);
-      const freshBranch = freshBranchSnap?.exists ? freshBranchSnap.data() || {} : {};
+      // A branch deleted since resolution must fail closed like a deleted
+      // storefront: the merge `tx.set` below would otherwise resurrect it as
+      // a partial document carrying only the status patch.
+      if (!freshBranchSnap?.exists) {
+        throw new Error(
+          "This outlet's branch no longer exists — nothing was saved."
+        );
+      }
+      const freshBranch = freshBranchSnap.data() || {};
       // Re-read the storefront INSIDE the transaction, before any write:
       // tx.set(merge) on a doc deleted since resolution would resurrect it,
       // and mirroring the pre-transaction snapshot would stamp stale ids.

@@ -17,7 +17,7 @@ import {
   computePackagingFee,
   defaultCashOnDeliveryConfig,
   effectiveCashOnDeliveryForCheckout,
-  resolveBranchPricingConfig,
+  resolveCashOnDeliveryConfig,
 } from "./branchPricing";
 import { DELIVERY_FEE_QUOTES } from "./deliveryQuotes";
 import { FREE_DELIVERY_THRESHOLD_PAISE } from "./taxRates";
@@ -86,6 +86,48 @@ function unauthenticatedError(): Error {
   return err;
 }
 
+/**
+ * The store's free-delivery threshold, in paise. The storefront carries it as
+ * RUPEES at `pricing.freeDeliveryThreshold` (the same block as `deliveryFeeFlat`,
+ * in rupees); an explicit paise field wins next. A branch value is only a
+ * fallback. Anything absent, non-numeric, or non-positive FAILS CLOSED to the
+ * documented Rs.300 default — a malformed threshold must never read as
+ * "delivery is always free".
+ */
+export function resolveFreeDeliveryThresholdPaise(
+  storefront: unknown,
+  branch: unknown
+): number {
+  const asRecord = (v: unknown): Record<string, unknown> | null =>
+    v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+  const store = asRecord(storefront);
+  const branchDoc = asRecord(branch);
+  const storePricing = asRecord(store?.pricing);
+  const branchPricing = asRecord(branchDoc?.pricing);
+  const candidates: Array<{ value: unknown; scale: number }> = [
+    { value: storePricing?.freeDeliveryThreshold, scale: 100 },
+    { value: storePricing?.freeDeliveryThresholdPaise, scale: 1 },
+    { value: store?.freeDeliveryThresholdPaise, scale: 1 },
+    { value: branchPricing?.freeDeliveryThreshold, scale: 100 },
+    { value: branchPricing?.freeDeliveryThresholdPaise, scale: 1 },
+    { value: branchDoc?.freeDeliveryThresholdPaise, scale: 1 },
+  ];
+  for (const { value, scale } of candidates) {
+    if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) continue;
+    const paise = Math.round(value * scale);
+    if (Number.isSafeInteger(paise) && paise > 0) return paise;
+  }
+  return FREE_DELIVERY_THRESHOLD_PAISE;
+}
+
+function branchConfigUnavailable(reason: string, branchId: string): Error {
+  const err: any = new Error("Branch configuration unavailable — cannot calculate pricing");
+  err.statusCode = 503;
+  err.branchId = branchId;
+  err.reason = reason;
+  return err;
+}
+
 function invalidQuoteError(detail: string): Error {
   const err: any = new Error(
     `No usable courier fare was returned — ${detail}. Please retry the delivery quote.`
@@ -114,17 +156,77 @@ export async function resolveCheckoutFees(
   // still pay. Refuse BEFORE quoting anything — a fee for a closed outlet is a
   // price nobody can accept. `storeId` is the document the customer storefront
   // reads; the branch is only the fallback when a caller names no store.
-  await assertOutletOpenForOnlineOrders({ storeId: input.storeId, branchId });
-  const config = await resolveBranchPricingConfig(branchId);
+  // ONE `branches/{id}` read per request. The outlet gate already reads the
+  // branch (staff-close override); capturing that snapshot through its reader
+  // seam lets pricing, COD, pickup coordinates and the free-delivery threshold
+  // all derive from it, instead of resolveBranchPricingConfig and
+  // resolvePickupCoordinates each re-reading the same document (three reads).
+  let branchSnap: any;
+  const branchPath = `branches/${branchId}`;
+  const singleBranchReader = {
+    get: async (reference: any) => {
+      const snap = await reference.get();
+      if (reference?.path === branchPath) branchSnap = snap;
+      return snap;
+    },
+  };
+  const storefront = await assertOutletOpenForOnlineOrders(
+    { storeId: input.storeId, branchId },
+    singleBranchReader
+  );
+  const branchData: Record<string, any> = branchSnap?.exists
+    ? branchSnap.data() || {}
+    : {};
+  if (!branchSnap?.exists) {
+    // Fail closed, exactly as resolveBranchPricingConfig did: pricing off a
+    // missing branch doc would silently misprice the order.
+    const { captureErrorSnapshot } = await import("../../core/errors");
+    await captureErrorSnapshot({
+      source: "payments",
+      severity: "p0_critical",
+      message: `branch doc missing for ${branchId} — cannot price without verified royalty/packaging`,
+      branchId,
+    });
+    throw branchConfigUnavailable("BRANCH_DOC_MISSING", branchId);
+  }
+  let branchPackagingFee: number | undefined;
+  let cashOnDeliveryConfig;
+  try {
+    if (typeof branchData.packagingFee === "number") {
+      if (!Number.isFinite(branchData.packagingFee) || branchData.packagingFee < 0) {
+        throw new Error(
+          `branch packagingFee ${String(branchData.packagingFee)} is invalid for ${branchId} — refusing to price`
+        );
+      }
+      branchPackagingFee = branchData.packagingFee;
+    }
+    cashOnDeliveryConfig = resolveCashOnDeliveryConfig(branchData.cashOnDelivery, branchId);
+  } catch (err: any) {
+    const { captureErrorSnapshot } = await import("../../core/errors");
+    await captureErrorSnapshot({
+      source: "payments",
+      severity: "p0_critical",
+      message: `branch config read failed for ${branchId} — cannot price without verified royalty/packaging`,
+      branchId,
+      errorStack: err?.stack,
+    });
+    throw branchConfigUnavailable("BRANCH_CONFIG_UNREADABLE", branchId);
+  }
   const cashOnDelivery = effectiveCashOnDeliveryForCheckout(
-    config.cashOnDelivery ?? defaultCashOnDeliveryConfig(),
+    cashOnDeliveryConfig ?? defaultCashOnDeliveryConfig(),
     input.orderType
+  );
+  // The store-specific threshold (fail-closed Rs.300 default), resolved from
+  // the storefront the gate just read — no extra document read.
+  const freeDeliveryThresholdPaise = resolveFreeDeliveryThresholdPaise(
+    storefront.data,
+    branchData
   );
   // P2: the SAME helper the pricing engine uses. Dine-in is 0 inside it, so
   // the screen and the bill cannot disagree about packaging.
   const packagingFee = await computePackagingFee({
-    packaging: config.packaging ?? null,
-    branchFee: config.branchPackagingFee,
+    packaging: branchData.packaging ?? null,
+    branchFee: branchPackagingFee,
     orderType: input.orderType,
     branchId,
   });
@@ -140,7 +242,10 @@ export async function resolveCheckoutFees(
 
   // R5: pickup comes ONLY from server data for this branch/store. The request
   // body carries just the drop pin; there is no accepted pickup field at all.
-  const pickup = await resolvePickupCoordinates({ branchId });
+  // From the ONE branch snapshot above — never a second branch read.
+  const pickup = await resolvePickupCoordinates({
+    branchCoordinates: branchData.coordinates,
+  });
   if (!pickup) throw pickupGpsMissingError();
 
   // Fetched here, not at module scope: a pickup/dine-in checkout never quotes a
@@ -190,6 +295,9 @@ export async function resolveCheckoutFees(
       dropLat: Number(input.dropLat),
       dropLng: Number(input.dropLng),
       fee,
+      // Stamped so the priced order passes the STORE threshold to the pricing
+      // engine (its `freeDeliveryThresholdPaise` input) instead of the default.
+      freeDeliveryThresholdPaise,
       provider: String(quote?.winner || ""),
       providerQuoteId: typeof quote?.quoteId === "string" ? quote.quoteId : null,
       createdAt: FieldValue.serverTimestamp(),
@@ -209,7 +317,7 @@ export async function resolveCheckoutFees(
     // discount the priced order never honours. `computeSnapshotPricing` applies
     // the single authoritative waiver from the server-priced order.
     deliveryFee: fee,
-    freeDeliveryThresholdPaise: FREE_DELIVERY_THRESHOLD_PAISE,
+    freeDeliveryThresholdPaise,
     deliveryQuoteId,
     provider: String(quote?.winner || ""),
     expiresAt,

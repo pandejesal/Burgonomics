@@ -116,8 +116,18 @@ export function settlementMonthBounds(monthKey: string): SettlementMonthBounds {
   }
   const year = Number(key.slice(0, 4));
   const month = Number(key.slice(5, 7));
-  const startMs = Date.UTC(year, month - 1, 1) - IST_OFFSET_MS;
-  const endMs = Date.UTC(year, month, 1) - IST_OFFSET_MS;
+  // Date.UTC maps years 0-99 onto 1900-1999, so normalise through an absolute
+  // month index and restore the literal year: "0099-12" must end in the year
+  // 100, not bounce back to 0099.
+  const utcMonthStartMs = (monthIndex: number): number => {
+    const totalMonths = year * 12 + monthIndex;
+    const fullYear = Math.floor(totalMonths / 12);
+    const date = new Date(Date.UTC(fullYear, totalMonths - fullYear * 12, 1));
+    date.setUTCFullYear(fullYear);
+    return date.getTime();
+  };
+  const startMs = utcMonthStartMs(month - 1) - IST_OFFSET_MS;
+  const endMs = utcMonthStartMs(month) - IST_OFFSET_MS;
   return { startMs, endMs };
 }
 
@@ -134,8 +144,13 @@ export function previousSettlementMonthKey(monthKey: string): string {
   if (!MONTH_KEY.test(key)) return "";
   const year = Number(key.slice(0, 4));
   const month = Number(key.slice(5, 7));
-  if (month === 1) return `${year - 1}-12`;
-  return `${year}-${String(month - 1).padStart(2, "0")}`;
+  if (month === 1) {
+    // A year below 1000 must stay four digits ("0999-12") or the result fails
+    // MONTH_KEY downstream; year 0 has no representable previous month.
+    if (year - 1 < 0) return "";
+    return `${String(year - 1).padStart(4, "0")}-12`;
+  }
+  return `${String(year).padStart(4, "0")}-${String(month - 1).padStart(2, "0")}`;
 }
 
 export type SettlementFeeSource = "settlementFee" | "monthlyFee" | "default" | "commission";
@@ -458,11 +473,28 @@ function refundedPaiseOf(order: any): number {
       ? scalarReceiptPaise
       : 0;
 
+  const refundStatus = String(
+    order?.refundStatus ?? order?.payment?.refundStatus ?? ""
+  )
+    .trim()
+    .toLowerCase();
+  // A PENDING gateway refund reserves `refundedTotalPaise` (and the scalar
+  // receipt then names the pending id) but has returned no money: both the
+  // POST pending echo and a sibling still-reserved refund stamp
+  // `refund_pending`/`pending` while leaving the scalar inflated. Only the
+  // processed map is proven money here, so neither the scalar excess over
+  // the map nor the unrepresented receipt may count while pending. (The
+  // empty-map branch below already distrusted the scalar unproven; this
+  // extends the same rule to the map-present and legacy no-map shapes.)
+  if (refundStatus === "refund_pending" || refundStatus === "pending") {
+    return hasMap ? Math.round(mapSum) : 0;
+  }
+
   if (!hasMap) {
     // Legacy orders captured before the processed-refund map existed only carry
-    // the cumulative total. The same capture/refund paths write it, and pending
-    // or failed refunds never increment it, so it is the best available record
-    // of money actually returned. The caller clamps it to the capture.
+    // the cumulative total. The same capture/refund paths write it, and a
+    // pending reservation is already excluded above, so it is the best available
+    // record of money actually returned. The caller clamps it to the capture.
     return Math.max(scalar, unrepresentedScalar);
   }
 
@@ -478,10 +510,7 @@ function refundedPaiseOf(order: any): number {
   // refunds the map does not represent (the map is created lazily by the
   // next refund). Only a proven SUCCESS status may vouch for that scalar:
   // a failed/pending refund can leave the total non-zero while no money
-  // returned.
-  const refundStatus = String(
-    order?.refundStatus ?? order?.payment?.refundStatus ?? ""
-  ).toLowerCase();
+  // returned. (`refundStatus` is the trimmed/lower-cased value declared above.)
   const provenReturned =
     refundStatus === "refunded" || refundStatus === "partially_refunded";
   return provenReturned ? Math.max(scalar, unrepresentedScalar) : 0;
@@ -1132,6 +1161,13 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
     0,
     Math.round(Number(input.summary.cashAmountAmbiguousOrders) || 0)
   );
+  // A legacy row whose month-bearing stamp cannot be read is NOT silently
+  // omitted from a payable statement: the statement stays incomplete until the
+  // documented backfill stamps it (fail-closed, same as truncation).
+  const outOfScopeOrders = Math.max(
+    0,
+    Math.round(Number(input.summary.outOfScopeOrders) || 0)
+  );
   // M6: outstanding is revised net minus the ledger's settled net. It is a
   // SIGNED delta: a late refund can leave a negative (collect-back) balance.
   const outstandingPaise = netPayablePaise - priorSettledNetPaise;
@@ -1140,7 +1176,8 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
     !input.summary.unresolvedTruncated &&
     input.summary.captureUnresolved === 0 &&
     refundEvidenceMissingOrders === 0 &&
-    cashAmountAmbiguousOrders === 0;
+    cashAmountAmbiguousOrders === 0 &&
+    outOfScopeOrders === 0;
   const carried = Array.isArray(input.priorPaymentRecords) ? [...input.priorPaymentRecords] : [];
   // A complete statement with nothing outstanding is settled when either a
   // payment record proves it (`carried`) or the statement never owed anything
@@ -1193,8 +1230,8 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
       `${rupees(Math.abs(priorSettledNetPaise))} was already settled for this branch/month; only the delta is outstanding.`
     );
   }
-  if (netPayablePaise < 0) {
-    notes.push("Deductions (online/cash commission, courier recovery, gateway fee) exceed the online money collected: the branch owes the brand.");
+  if (outstandingPaise < 0) {
+    notes.push("Deductions (online/cash commission, courier recovery, gateway fee) exceed the online money collected, after prior payments: the branch owes the brand.");
   }
 
   return {
@@ -1233,7 +1270,9 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
     feeApplicable: input.feeApplicable.applicable,
     feeApplicableReason: input.feeApplicable.reason,
     netPayablePaise,
-    branchOwes: netPayablePaise < 0,
+    // One definition, shared with the CSV "Branch Owes Brand" column: the
+    // signed balance still outstanding after prior payments, not the raw net.
+    branchOwes: outstandingPaise < 0,
     feeNote: SETTLEMENT_FEE_NOTE,
     assumptionsVersion: SETTLEMENT_ASSUMPTIONS_VERSION,
     ordersTruncated: input.summary.truncated,
@@ -1351,8 +1390,10 @@ export function settlementCsvRow(statement: SettlementStatement): string {
     statement.netAdjustmentPaise === undefined ? "" : rupees(statement.netAdjustmentPaise),
     statement.outstandingPaise < 0 ? "yes" : "no",
     statement.outstandingPaise !== 0 ? "unpaid" : statement.paidStatus,
-    new Date(statement.generatedAtMs).toISOString(),
-    statement.notes.join(" "),
+    Number.isFinite(statement.generatedAtMs) && statement.generatedAtMs > 0
+      ? new Date(statement.generatedAtMs).toISOString()
+      : "",
+    Array.isArray(statement.notes) ? statement.notes.join(" ") : "",
   ]
     .map(csvCell)
     .join(",");

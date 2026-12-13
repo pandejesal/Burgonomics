@@ -38,6 +38,22 @@ import {
 /** P2/r2: how long a stock-push claim blocks an overlapping vendor send. */
 const STOCK_PUSH_CLAIM_TTL_MS = 10 * 60 * 1000;
 
+/**
+ * A `lastUpdateTime` precondition is evaluated at transaction COMMIT, not by
+ * `tx.update` — so the try/catch around `tx.update` never sees it. The outer
+ * catch must map it to `stale_conflict`, or the raw FAILED_PRECONDITION
+ * message skips the stale-conflict handling downstream.
+ */
+function conflictReasonForTxError(err: any, fallback: string): string {
+  if (err && (err.code === 9 || err.code === "9" || err.code === "FAILED_PRECONDITION")) {
+    return "stale_conflict";
+  }
+  const text = `${err?.code ?? ""} ${err?.message ?? ""} ${err?.status ?? ""}`;
+  return /FAILED_PRECONDITION|precondition/i.test(text)
+    ? "stale_conflict"
+    : err?.message || fallback;
+}
+
 /** Numeric-first read of a claim timestamp (serverTimestamp sentinels are not 0). */
 function numberFieldForStock(raw: any): number {
   if (typeof raw === "number" && Number.isFinite(raw)) return raw;
@@ -949,7 +965,7 @@ async function applyStockToggleForItem(
         `[Petpooja 86ing] Transaction update failed for ${productId}:`,
         txErr?.message || txErr,
       );
-      conflictReason = txErr?.message || "transaction_failed";
+      conflictReason = conflictReasonForTxError(txErr, "transaction_failed");
     }
   } else {
     // Fallback path without runTransaction: check updateTime / precondition
@@ -1584,7 +1600,7 @@ export async function pushItemStockToPetpooja(
           `[Petpooja Stock Push] Transaction commit failed for ${productId}:`,
           txErr?.message || txErr,
         );
-        conflictReason = txErr?.message || "transaction_failed";
+        conflictReason = conflictReasonForTxError(txErr, "transaction_failed");
       }
     } else {
       // Fallback path without runTransaction
@@ -3112,21 +3128,33 @@ export async function handlePetpoojaWebhook(
         : undefined;
     const terminalNow =
       (typeof currentStatus === "object" && currentStatus?.terminal === true) ||
+      // bumpStatus (orderStatus.ts) also freezes a top-level `terminal`
+      // stamp; a doc carrying only that flag must not be rewound either.
+      freshOrderData.terminal === true ||
       currentKind === "completed" ||
       currentKind === "cancelled" ||
+      currentKind === "failed" ||
       // COMPLETED (dine-in delivered) and PICKED_UP (takeaway delivered) are
       // the other terminal codes in this repository; they come from the ONE
       // canonical completed family (orderStatus.ts) — never re-list them here.
-      // Keep this in step with `isCancelledOrTerminal` (orderPush.ts) so a row
-      // carrying only the code — no `kind`, no `terminal` flag — still cannot
-      // be rewound by a late vendor callback. Known writers do set
-      // `kind:"completed"`, so this closes a vocabulary gap rather than a
-      // reachable live path.
+      // Keep this in step with `isCancelledOrTerminal` (orderPush.ts) AND the
+      // terminal list in bumpStatus (orderStatus.ts): CANCELED is the US
+      // spelling routeTransfers/razorpay also store, and REFUNDED/FAILED are
+      // terminal there — a row carrying only the code (legacy bare-string
+      // statuses included), no `kind`, no `terminal` flag, must still not be
+      // rewound by a late vendor callback (which would also re-park refunds
+      // and re-settle COD cash on a finished order).
       (typeof currentCode === "string" &&
-        [...COMPLETED_STATUS_CODES, "CANCELLED"].includes(
-          currentCode.toUpperCase(),
-        )) ||
-      freshOrderData.deliveryStatus === "delivered";
+        [
+          ...COMPLETED_STATUS_CODES,
+          "CANCELLED",
+          "CANCELED",
+          "REFUNDED",
+          "FAILED",
+        ].includes(currentCode.trim().toUpperCase())) ||
+      String(freshOrderData.deliveryStatus ?? "")
+        .trim()
+        .toLowerCase() === "delivered";
 
     if (terminalNow) {
       return { action: "terminal_ignored", currentCode, currentKind };
@@ -3265,22 +3293,40 @@ export async function handlePetpoojaWebhook(
           !alreadyRefunded &&
           !hasExistingPendingRefund
         ) {
+          const amountPaise =
+            typeof payment?.amount === "number"
+              ? payment.amount
+              : typeof freshOrderData.pricing?.grandTotal === "number"
+                ? Math.round(freshOrderData.pricing.grandTotal * 100)
+                : null;
           refundData = {
+            // Canonical machine-row identity, mirroring the row
+            // cancelRefundObligation writes: consumers key off these fields
+            // (`isMachineRefund` gates brand-only disposal on
+            // ownership/source, the console renders paymentId/gatewayStatus,
+            // the alert claim counts alertAttempts). Without them this row
+            // read as a human-created request a branch operator could reject.
+            id: `refund_pos_cancel_${resolvedOrderId}`,
             orderId: resolvedOrderId,
             branchId: freshOrderData.branchId ?? null,
+            paymentId: payment.razorpayPaymentId,
             razorpayPaymentId: payment.razorpayPaymentId,
-            amountPaise:
-              typeof payment?.amount === "number"
-                ? payment.amount
-                : typeof freshOrderData.pricing?.grandTotal === "number"
-                  ? Math.round(freshOrderData.pricing.grandTotal * 100)
-                  : null,
+            amountPaise,
+            currency: "INR",
             reason: "POS_CANCELLED",
             detail:
               payload.cancel_reason ||
               payload.reason ||
               "Cancelled by kitchen operator in Petpooja POS",
             status: "PENDING",
+            source: "petpooja_pos_cancel",
+            ownership: "machine",
+            processedBy: null,
+            gatewayStatus:
+              amountPaise === null
+                ? "awaiting_amount_reconciliation"
+                : "awaiting_approval",
+            alertAttempts: 0,
             createdAt: FieldValue.serverTimestamp(),
             updatedAt: FieldValue.serverTimestamp(),
           };

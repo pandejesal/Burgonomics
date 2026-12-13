@@ -52,18 +52,98 @@ import {
 
 const BORZO_API_VERSION_PATH = "/api/business/1.8";
 
-/** Bare base (`https://robot-in.borzodelivery.com`) or full versioned base both work. */
-function borzoApiBase(): string {
-  const raw = (config.borzo.baseUrl || "").replace(/\/+$/, "");
-  if (/\/api\/business\/[\d.]+$/.test(raw)) return raw;
-  return `${raw}${BORZO_API_VERSION_PATH}`;
+/**
+ * Fail closed on a missing/whitespace token BEFORE any provider call
+ * (Shadowfax parity). `isEligible()` checks truthiness only, so "   " would
+ * pass eligibility and reach the wire as a whitespace auth token -> opaque
+ * 401 -> transient -> the router walks to another courier for a LOCAL config
+ * fault. Deliberately a PLAIN Error (503 DISPATCH_PROVIDER_UNCONFIGURED), not
+ * ProviderDispatchError: at book time the router walks only on the typed
+ * error, so a missing credential can never be mistaken for a provider fault.
+ */
+function assertBorzoCredentials(operation: string): void {
+  if (!(config.borzo.apiKey || "").trim()) {
+    const err: any = new Error(
+      `Borzo ${operation} requires BORZO_API_KEY - refusing to call the provider with an empty token`
+    );
+    err.statusCode = 503;
+    err.code = "DISPATCH_PROVIDER_UNCONFIGURED";
+    throw err;
+  }
+}
+
+/**
+ * Fail closed on a misconfigured BORZO_BASE_URL before any provider call
+ * (Shadowfax parity). env.ts only defaults EMPTY values, so a truthy garbage
+ * base previously reached fetch verbatim: an http:// base sent the auth token
+ * in cleartext, and an unparseable base threw inside fetch where book()
+ * parks it as PROVIDER_BOOK_AMBIGUOUS (needs_reconciliation) — a local typo
+ * indistinguishable from a possibly-created order. Accepts exactly the two
+ * documented shapes: bare host (`https://robot-in.borzodelivery.com`) or the
+ * host already carrying `/api/business/<version>`; both normalise to the
+ * versioned base. Refuses non-https, unparseable, userinfo/query/fragment,
+ * and any other path. The error echo carries only scheme+hostname (never
+ * userinfo or query), so a pasted credential in the value cannot leak into
+ * staff-visible dispatchError. Returns the validated base so guard and wire
+ * read the same value.
+ */
+function assertBorzoBaseUrl(operation: string): string {
+  const raw = (config.borzo.baseUrl || "").trim();
+  let parsed: URL | null = null;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    parsed = null;
+  }
+  const path = parsed ? parsed.pathname.replace(/\/+$/, "") : "";
+  if (
+    !parsed ||
+    parsed.protocol !== "https:" ||
+    !parsed.hostname ||
+    parsed.username ||
+    parsed.password ||
+    parsed.search ||
+    parsed.hash ||
+    /[\?#]/.test(raw) ||
+    (path !== "" && !/^\/api\/business\/[\d.]+$/.test(path))
+  ) {
+    const echo = parsed && parsed.hostname ? ` "${parsed.protocol}//${parsed.hostname}"` : " (unusable)";
+    const err: any = new Error(
+      `Borzo ${operation} requires a usable absolute https:// BORZO_BASE_URL - got${echo}, refusing to send the auth token to a misconfigured base`
+    );
+    err.statusCode = 503;
+    err.code = "DISPATCH_PROVIDER_MISCONFIGURED";
+    throw err;
+  }
+  return `${parsed.origin}${path || BORZO_API_VERSION_PATH}`;
 }
 
 function borzoHeaders(): Record<string, string> {
   return {
     "Content-Type": "application/json",
-    "X-DV-Auth-Token": config.borzo.apiKey,
+    // Trimmed: validate-what-you-send (Shadowfax parity). A pasted key with
+    // trailing whitespace must not reach the wire verbatim as a 401.
+    "X-DV-Auth-Token": (config.borzo.apiKey || "").trim(),
   };
+}
+
+/**
+ * Tracking link from a create-order response: only a trimmed absolute https
+ * URL may be bound and persisted (the router writes `booked.trackingUrl`
+ * verbatim into the customer-visible order). A whitespace-only,
+ * javascript: or http: value from a malformed/provider-echo body is dropped
+ * to "" (no tracking shown) instead of persisted.
+ */
+function borzoTrackingUrl(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  try {
+    const u = new URL(trimmed);
+    return u.protocol === "https:" && u.hostname ? trimmed : "";
+  } catch {
+    return "";
+  }
 }
 
 /**
@@ -389,7 +469,9 @@ export const borzoAdapter: ProviderAdapter = {
     if (!config.borzo.enabled) return false;
     // Mock mode mints a local [TEST] rider and receives no vendor callbacks.
     if (config.mock.borzoDispatch) return true;
-    if (!config.borzo.apiKey) return false;
+    // Trimmed: a whitespace-only env value is not a key (it would pass a
+    // truthiness check, then fail on the wire as an opaque 401).
+    if (!(config.borzo.apiKey || "").trim()) return false;
     // F2 runtime half: in a declared-production process a keyed Borzo with no
     // callback secret can book a real rider whose status callbacks the (empty
     // secret) verifier must deny — an order that can never be tracked or
@@ -427,7 +509,10 @@ export const borzoAdapter: ProviderAdapter = {
       };
     }
 
-    const res = await fetchProviderJson("borzo", `${borzoApiBase()}/calculate-order`, {
+    assertBorzoCredentials("quote");
+    const borzoBase = assertBorzoBaseUrl("quote");
+
+    const res = await fetchProviderJson("borzo", `${borzoBase}/calculate-order`, {
       method: "POST",
       headers: borzoHeaders(),
       body: JSON.stringify(buildOrderPayload(ctx, false)),
@@ -511,6 +596,12 @@ export const borzoAdapter: ProviderAdapter = {
         geoSource: "live_gps",
       };
     }
+    // Credential/base fail-closed BEFORE the wire try (F08 R4 posture): a
+    // LOCAL config fault keeps its exact plain-Error classification and
+    // zero-fetch guarantee instead of parking as book ambiguity or walking
+    // as a transient 401.
+    assertBorzoCredentials("book");
+    const borzoBase = assertBorzoBaseUrl("book");
     // (F08 R4) Payload/contact/header construction happens OUTSIDE the wire
     // try: a typed LOCAL gate there keeps its exact classification AND its
     // zero-fetch guarantee, and can never be confused with a wire outcome.
@@ -524,7 +615,7 @@ export const borzoAdapter: ProviderAdapter = {
     }
     let res: ProviderHttpResponse;
     try {
-      res = await fetchProviderJson("borzo", `${borzoApiBase()}/create-order`, {
+      res = await fetchProviderJson("borzo", `${borzoBase}/create-order`, {
         method: "POST",
         // (F08 proof) never auto-follow a redirect on a CREATE: a followed POST
         // could be delivered, answered 307/308, then fail DNS at the redirect
@@ -638,14 +729,14 @@ export const borzoAdapter: ProviderAdapter = {
     }
 
     // Tracking link arrives on the destination point (drop point is last).
+    // Only a trimmed absolute https URL binds (see borzoTrackingUrl).
     const points = Array.isArray(order.points) ? order.points : [];
     const trackingUrl =
       [...points]
         .reverse()
-        .find((p: any) => typeof p?.tracking_url === "string" && p.tracking_url)
-        ?.tracking_url ||
-      res.data?.tracking_url ||
-      "";
+        .map((p: any) => borzoTrackingUrl(p?.tracking_url))
+        .find((u: string) => u !== "") ||
+      borzoTrackingUrl(res.data?.tracking_url);
 
     const courier = order.courier || res.data?.courier || order.performer || res.data?.performer || {};
     // Real identity only. Borzo's create-order response commonly carries no

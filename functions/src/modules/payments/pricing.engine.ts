@@ -130,21 +130,36 @@ function round2(n: number): number {
 export function computeItemUnitPrice(item: PricingLineItem): number {
   let unitPrice = Number(item.price) || 0;
 
+  // Selections are a SET: `validateOptionSelections` counts distinct ids, so
+  // pricing must charge each option once. The same id repeated (or sent in
+  // both customizations and modifiers after a cart restore) was charged per
+  // entry here — an overcharge the validation had already waved through.
+  const seenOptionIds = new Set<string>();
+  const addOnce = (rawId: unknown, delta: number): void => {
+    const id = String(rawId ?? "").trim();
+    if (id) {
+      if (seenOptionIds.has(id)) return;
+      seenOptionIds.add(id);
+    }
+    // Loop 3: addon deltas are never negative — a tampered client item
+    // must not discount via negative customizations (use coupons).
+    unitPrice += Math.max(0, Number(delta) || 0);
+  };
+
   if (Array.isArray(item.customizations)) {
     for (const c of item.customizations) {
-      // Loop 3: addon deltas are never negative — a tampered client item
-      // must not discount via negative customizations (use coupons).
-      unitPrice += Math.max(0, Number(c.price) || 0);
+      addOnce(c?.id ?? (c as any)?.optionId, c.price);
     }
   }
 
   if (Array.isArray(item.modifiers)) {
     for (const m of item.modifiers) {
-      unitPrice += Math.max(0, Number(m.priceDelta) || 0);
+      addOnce(m?.id ?? (m as any)?.optionId, m.priceDelta);
     }
   }
 
-  return Math.max(0, unitPrice);
+  // Paise-exact: 1.10 + 2.20 must be 3.30, not 3.3000000000000003.
+  return round2(Math.max(0, unitPrice));
 }
 
 /** Branch config (royalty/packaging) lives in the shared helper. */
@@ -312,6 +327,10 @@ export function applyCatalogBasePrice(
           .join(", ") || "unnamed option"})`
       );
     }
+    // Charge each distinct option once per line (see computeItemUnitPrice):
+    // a duplicated selection entry — or the same id in both arrays — must not
+    // add its catalog price again.
+    const chargedOptionIds = new Set<string>();
     for (const selection of selections) {
       if (!selection.id) {
         throw itemOptionUnverified(
@@ -319,6 +338,8 @@ export function applyCatalogBasePrice(
           `a ${selection.kind}${selection.label ? ` "${selection.label}"` : ""} has no id`
         );
       }
+      if (chargedOptionIds.has(selection.id)) continue;
+      chargedOptionIds.add(selection.id);
       const price = optionPrices.get(selection.id);
       if (price === undefined || !Number.isFinite(price)) {
         throw itemOptionUnverified(
@@ -336,7 +357,9 @@ export function applyCatalogBasePrice(
     }
   }
 
-  return Math.max(0, base);
+  // Paise-exact unit price: catalog paise sums carry binary float drift
+  // (1.10 + 2.20 = 3.3000000000000003) that must not reach the bill.
+  return round2(Math.max(0, base));
 }
 
 /**
@@ -630,6 +653,9 @@ export function computeSnapshotPricing(
     const qty = Math.max(1, Math.floor(Number(item.quantity) || 1));
     foodSubtotal += unitPrice * qty;
   }
+  // Paise-exact subtotal BEFORE coupon/loyalty/free-delivery read it: unit
+  // prices are rounded, but `unit * qty` sums still drift in binary float.
+  foodSubtotal = round2(foodSubtotal);
 
   // 2. Branch config is mandatory: a walk-in total is never priced off defaults.
   const config = input.branchConfig;

@@ -43,9 +43,16 @@ export interface CashAmountResolution {
   source: CashAmountSource;
 }
 
-/** A real, non-negative number; `null`/`""` never read as a legitimate zero. */
+/**
+ * A real, non-negative amount: a genuine number, or a non-blank numeric
+ * string (the same stamp convention `settlementMath` uses). Everything else
+ * is unreadable — never coerced. `Number(true) === 1` and `Number([]) === 0`
+ * would otherwise invent a ₹1 sale or a fake zero-due bill out of corrupt
+ * fields, and `Number(" ") === 0` would read blank as a legitimate zero.
+ */
 function finiteNonNegative(raw: unknown): number | null {
-  if (raw === null || raw === undefined || raw === "") return null;
+  if (typeof raw !== "number" && typeof raw !== "string") return null;
+  if (typeof raw === "string" && raw.trim() === "") return null;
   const value = Number(raw);
   if (!Number.isFinite(value) || value < 0) return null;
   return value;

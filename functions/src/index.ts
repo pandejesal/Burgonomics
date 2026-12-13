@@ -869,8 +869,10 @@ app.use((req, res, next) => {
   try {
     enforceProductionKeysOnce();
     next();
-  } catch (err: any) {
-    res.status(503).json({ error: err?.message || "Production keys not configured" });
+  } catch {
+    // Static body only: the boot-guard message names missing secrets and the
+    // config posture, which an unauthenticated caller must never learn.
+    res.status(503).json({ error: "Service unavailable" });
   }
 });
 
@@ -2979,6 +2981,34 @@ app.post(
 // 4. SUPPORT TICKETING & ESCALATOR ROUTES
 // ==========================================
 
+/**
+ * Ticket refusals on create/message/escalate are DOCUMENTED typed errors
+ * (400/403/404/409 from tickets.service, plus a possible 503): they must keep
+ * their status and machine-readable code exactly like /tickets/resolve does
+ * via ticketErrorResponse. Answering every refusal as an opaque 500 made a
+ * deliberate "not your ticket" 403 (or a missing ticket's 404) indistinguishable
+ * from a crash — clients retried forbidden writes and ops paged on non-outages.
+ * Untyped throws still collapse to the fixed 500 surface via respondRouteError.
+ */
+function respondTicketRouteError(
+  res: Response,
+  err: any,
+  scope: string,
+  message: string,
+  code: string
+): void {
+  const status = [400, 403, 404, 409, 503].includes(err?.statusCode)
+    ? err.statusCode
+    : staffErrorStatus(err, 500);
+  respondRouteError(res, err, status, {
+    scope,
+    message,
+    code,
+    extra: { ...(typeof err?.code === "string" && err.code ? { code: err.code } : {}) },
+    opaqueWhenUntyped: true,
+  });
+}
+
 app.post(
   "/tickets/create",
   requireAuthWithStaffRegistryScope,
@@ -2995,11 +3025,7 @@ app.post(
       const result = await createTicket({ ...req.body, customerId, caller: req.user });
       res.status(200).json(result);
     } catch (err: any) {
-      respondInternalError(res, err, {
-        scope: "tickets/create",
-        message: "Failed to create support ticket",
-        code: "TICKET_CREATE_FAILED",
-      });
+      respondTicketRouteError(res, err, "tickets/create", "Failed to create support ticket", "TICKET_CREATE_FAILED");
     }
   }
 );
@@ -3092,11 +3118,7 @@ app.post("/tickets/message", requireAuthWithStaffRegistryScope, validateBody(tic
     const result = await addTicketMessage({ ...req.body, senderId, senderRole, caller });
     res.status(200).json(result);
   } catch (err: any) {
-    respondInternalError(res, err, {
-      scope: "tickets/message",
-      message: "Failed to add message",
-      code: "TICKET_MESSAGE_FAILED",
-    });
+    respondTicketRouteError(res, err, "tickets/message", "Failed to add message", "TICKET_MESSAGE_FAILED");
   }
 });
 
@@ -3151,11 +3173,7 @@ app.post(
       const result = await escalateTicket({ ...req.body, escalatedBy, caller });
       res.status(200).json(result);
     } catch (err: any) {
-      respondInternalError(res, err, {
-        scope: "tickets/escalate",
-        message: "Failed to escalate ticket",
-        code: "TICKET_ESCALATE_FAILED",
-      });
+      respondTicketRouteError(res, err, "tickets/escalate", "Failed to escalate ticket", "TICKET_ESCALATE_FAILED");
     }
   }
 );
@@ -3590,11 +3608,23 @@ app.post(
       const result = await assignUserRole(req.user, req.body);
       res.status(200).json(result);
     } catch (err: any) {
-      const status = err.message?.includes("Permission denied") ? 403 : 400;
+      // Typed service refusals keep their OWN status — notably the retryable
+      // 503s (EXISTING_SCOPE_UNAVAILABLE / REGIONAL_BRANCH_SCOPE_UNAVAILABLE,
+      // thrown when a scope read fails and NO claims were minted). Collapsing
+      // those to 400 told the brand console the request was malformed and must
+      // not be retried, when the correct action is "retry shortly". Mirrors
+      // /auth/setClaims above; untyped crashes still answer opaque 500.
+      const status =
+        err.statusCode === 400 || err.statusCode === 403 || err.statusCode === 503
+          ? err.statusCode
+          : err.message?.includes("Permission denied")
+            ? 403
+            : 400;
       respondRouteError(res, err, status, {
         scope: "auth/assignRole",
         message: "Failed to assign user role",
         code: "ASSIGN_ROLE_FAILED",
+        extra: { ...(typeof err?.code === "string" && err.code ? { code: err.code } : {}) },
         opaqueWhenUntyped: true,
       });
     }
@@ -3613,11 +3643,19 @@ app.post(
       const result = await revokeUserRole(req.user, targetUid);
       res.status(200).json(result);
     } catch (err: any) {
-      const status = err.message?.includes("Permission denied") ? 403 : 400;
+      // Same typed-status honouring as /auth/assignRole: a deliberate 503/400
+      // from the claims service must not be re-labelled by message sniffing.
+      const status =
+        err.statusCode === 400 || err.statusCode === 403 || err.statusCode === 503
+          ? err.statusCode
+          : err.message?.includes("Permission denied")
+            ? 403
+            : 400;
       respondRouteError(res, err, status, {
         scope: "auth/revokeRole",
         message: "Failed to revoke user role",
         code: "REVOKE_ROLE_FAILED",
+        extra: { ...(typeof err?.code === "string" && err.code ? { code: err.code } : {}) },
         opaqueWhenUntyped: true,
       });
     }

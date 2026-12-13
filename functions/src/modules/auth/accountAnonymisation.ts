@@ -295,6 +295,7 @@ function customerOrderPatch(order: Record<string, any>, uid: string): Record<str
   if (
     typeof order.cancellationReason === "string" &&
     order.cancellationReason.length > 0 &&
+    order.cancellationReason !== REDACTED_TEXT &&
     !ORDER_SYSTEM_CANCELLATION_REASONS.includes(order.cancellationReason as any)
   ) {
     patch.cancellationReason = REDACTED_TEXT;
@@ -406,7 +407,7 @@ export function scrubTicketTimeline(timeline: unknown, uid: string): { changed: 
     }
     // F8: the event's own text is customer-authored free text ("Ticket raised:
     // <subject>", a reply body). The case keeps the EVENT; the words go.
-    if (typeof copy.message === "string" && copy.message.length > 0) {
+    if (typeof copy.message === "string" && copy.message.length > 0 && copy.message !== REDACTED_TEXT) {
       copy.message = REDACTED_TEXT;
       changed = true;
     }
@@ -444,11 +445,14 @@ export function ticketAnonymisationPatch(ticket: any, uid = ""): Record<string, 
   // names behind, and a re-run must finish that erasure (same rationale as the
   // attachment repair above).
   const alreadyMarked = ticket.piiAnonymisedAt != null;
-  if (!alreadyMarked) {
-    if ("customerName" in ticket) patch.customerName = ANONYMISED_NAME;
-    for (const field of ["customerPhone", "customerEmail"] as const) {
-      if (field in ticket) patch[field] = DELETED();
-    }
+  // Identity fields are repaired on marked tickets too: an earlier version
+  // stamped the marker while leaving name/phone/email (and diagnostics)
+  // behind, and gating these on `!alreadyMarked` left that PII forever.
+  if ("customerName" in ticket && ticket.customerName !== ANONYMISED_NAME) {
+    patch.customerName = ANONYMISED_NAME;
+  }
+  for (const field of ["customerPhone", "customerEmail"] as const) {
+    if (field in ticket) patch[field] = DELETED();
   }
   // F8: subject and description are typed by the customer and routinely carry a
   // name, a phone number and an address. The case keeps its id, category,
@@ -462,11 +466,11 @@ export function ticketAnonymisationPatch(ticket: any, uid = ""): Record<string, 
   }
   const timeline = scrubTicketTimeline(ticket.timeline, uid);
   if (timeline.changed) patch.timeline = timeline.timeline;
-  if (alreadyMarked) {
-    return patch;
-  }
   if (isPlainObject(ticket.diagnostics) && typeof ticket.diagnostics?.deviceInfo === "string") {
     patch.diagnostics = { ...ticket.diagnostics, deviceInfo: DELETED() };
+  }
+  if (alreadyMarked) {
+    return patch;
   }
   patch.piiAnonymisedAt = FieldValue.serverTimestamp();
   patch.updatedAt = FieldValue.serverTimestamp();
@@ -508,11 +512,18 @@ export function chatThreadAnonymisationPatch(chat: any, uid: string): Record<str
   let changed = false;
 
   if (names && previous && previous !== ANONYMISED_NAME) {
-    patch.participantNames = { ...names, [uid]: ANONYMISED_NAME };
+    // Leaf-path write, not the whole map: a snapshot copy would clobber a
+    // concurrent rename of another participant landed after the scan read.
+    patch[`participantNames.${uid}`] = ANONYMISED_NAME;
     changed = true;
   }
   if (typeof chat.title === "string" && previous) {
-    const rewritten = chat.title.split(previous).join(ANONYMISED_NAME);
+    // Only exact ` & `-delimited segments: unanchored replace would mangle
+    // another participant whose name merely contains `previous` ("Ada"/"Adam").
+    const rewritten = chat.title
+      .split(" & ")
+      .map((segment) => (segment === previous ? ANONYMISED_NAME : segment))
+      .join(" & ");
     if (rewritten !== chat.title) {
       patch.title = rewritten;
       changed = true;

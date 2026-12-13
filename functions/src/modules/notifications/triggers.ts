@@ -68,6 +68,35 @@ function isRefundObligationSelfWrite(before: any, after: any): boolean {
   return sawSelfKey;
 }
 
+const TERMINAL_ORDER_STATUS_CODES = new Set([
+  "CANCELLED",
+  "CANCELED",
+  "DELIVERED",
+  "COMPLETED",
+  "REFUNDED",
+  "FAILED",
+  "PICKED_UP",
+]);
+
+function orderStatusCodeOf(order: any): string {
+  const raw =
+    typeof order?.status === "object" ? order.status?.code : order?.status;
+  return String(raw ?? "").trim().toUpperCase();
+}
+
+/**
+ * Terminal regardless of representation: canonical status objects carry
+ * `terminal: true` / a completed kind, but code-only and plain-string
+ * statuses (legacy/imported docs) carry neither — the code itself decides.
+ */
+function isTerminalOrder(order: any): boolean {
+  if (!order) return false;
+  if (order.status?.terminal === true) return true;
+  const kind = String(order.status?.kind ?? "").trim().toLowerCase();
+  if (kind === "completed" || kind === "cancelled" || kind === "canceled") return true;
+  return TERMINAL_ORDER_STATUS_CODES.has(orderStatusCodeOf(order));
+}
+
 /** Kitchen admission, reusing the ONE predicate the rest of the system uses. */
 function kitchenAdmitted(order: any): boolean {
   // `requiresServerCaptureForKitchen` names the LANE (an online order needs a
@@ -768,15 +797,16 @@ export async function sweepStaleAdmissionReceipts(
         // A retried admission receipt must never chime for an order that can
         // no longer be cooked (the POS retry path retires terminal orders for
         // the same reason).
-        const liveStatus = String(
-          typeof order.status === "string" ? order.status : order.status?.code || ""
-        ).toUpperCase();
-        const terminalNow =
-          order.status?.terminal === true ||
-          ["CANCELLED", "CANCELED", "DELIVERED", "COMPLETED", "REFUNDED", "FAILED"].includes(
-            liveStatus
-          );
-        if (terminalNow) continue;
+        if (isTerminalOrder(order)) {
+          // Close the receipt instead of leaving it leased: a bare continue
+          // re-renews it every sweep until it parks with a false "re-push by
+          // hand" page for an order that can no longer be cooked.
+          await markAdmissionNoticeSent(orderId, kind, {
+            deliveredVia: "terminal_order",
+          });
+          result.recovered++;
+          continue;
+        }
         if (!branchId) {
           result.failed++;
           continue;
@@ -788,6 +818,16 @@ export async function sweepStaleAdmissionReceipts(
         } else {
           result.failed++;
         }
+        continue;
+      }
+
+      // Same admission re-check as the kitchen lane: a confirmation receipt
+      // must never re-send for an order that has since gone terminal.
+      if (isTerminalOrder(order)) {
+        await markAdmissionNoticeSent(orderId, kind, {
+          deliveredVia: "terminal_order",
+        });
+        result.recovered++;
         continue;
       }
 
@@ -880,12 +920,9 @@ export async function handleOrderDeliveryMirrorChange(
   // A status-code change is the status trigger's event: stay out of it.
   if (beforeCode !== afterCode) return;
 
-  const terminal =
-    after?.status?.terminal === true || after?.status?.kind === "completed" || after?.status === "delivered";
-  const cancelled =
-    String(afterCode || "").toUpperCase() === "CANCELLED" || after?.status?.kind === "cancelled";
-  if (terminal || cancelled) return;
-  if (after?.deliveryStatus === "delivered" || after?.deliveryStatus === "cancelled") return;
+  if (isTerminalOrder(after)) return;
+  const deliveryStatus = String(after?.deliveryStatus ?? "").toLowerCase();
+  if (deliveryStatus === "delivered" || deliveryStatus === "cancelled") return;
 
   const beforeMirror = String(before?.delivery?.status ?? "").toLowerCase();
   const afterMirror = String(after?.delivery?.status ?? "").toLowerCase();
@@ -916,7 +953,9 @@ export async function handleOrderDeliveryMirrorChange(
   if (marker === afterMirror) return;
 
   const customerId = after?.customerId || after?.userId || after?.customer?.id;
-  if (!customerId) return;
+  // Same gate as every other customer send in this module: the walk-in/guest
+  // sentinel names no account, so it must never reach the transport or inbox.
+  if (!isNotifiableCustomer(customerId)) return;
   const orderNumber =
     after?.shortCode || after?.orderNumber || String(orderId).substring(0, 6).toUpperCase();
 

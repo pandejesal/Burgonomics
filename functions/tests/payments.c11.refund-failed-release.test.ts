@@ -598,7 +598,9 @@ describe("refund failure vs the settlement correction (round-b hot spot)", () =>
       orderId: "ord_c11_still_pending",
       razorpayPaymentId: paymentId,
       amountRupees: REFUND_PAISE / 100,
-      reason: "retry after the bank declined",
+      // Same request identity must carry the SAME payload; a changed reason
+      // is a different intent and is now refused (409) rather than re-POSTed.
+      reason: "bank rejected the credit",
       refundRequestId: "refundreq_c11_still_pending",
     });
 

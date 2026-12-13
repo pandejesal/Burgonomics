@@ -234,6 +234,8 @@ export interface RetentionPolicyResult {
   field: string;
   scanned: number;
   deleted: number;
+  /** Rows that WOULD be deleted in dry-run mode (0 in a live run). */
+  wouldDelete: number;
   /** Stopped with older rows still matching (time budget or run cap spent). */
   truncated: boolean;
   failed: boolean;
@@ -245,7 +247,11 @@ export interface RetentionSummary {
   policies: RetentionPolicyResult[];
   scanned: number;
   deleted: number;
+  /** Total rows counted in dry-run mode (0 in a live run). */
+  wouldDelete: number;
   failed: number;
+  /** True when nothing was deleted and only counts were produced. */
+  dryRun: boolean;
 }
 
 export interface RetentionWorkerOptions {
@@ -256,6 +262,8 @@ export interface RetentionWorkerOptions {
   timeBudgetMs?: number;
   maxDeletesPerRun?: number;
   batchLimit?: number;
+  /** Preview only: scan and count eligible rows, never delete anything. */
+  dryRun?: boolean;
   /** Injectable logger; receives collection/field names and counters only. */
   logger?: (line: string) => void;
 }
@@ -279,8 +287,14 @@ function finiteMillis(value: unknown): number | null {
     typeof value === "object" &&
     typeof (value as { toMillis?: unknown }).toMillis === "function"
   ) {
-    const read = (value as { toMillis: () => unknown }).toMillis();
-    ms = typeof read === "number" ? read : Number.NaN;
+    try {
+      const read = (value as { toMillis: () => unknown }).toMillis();
+      ms = typeof read === "number" ? read : Number.NaN;
+    } catch {
+      // A malformed Timestamp whose accessor throws must fail closed for
+      // THIS row (skip it), not abort the whole policy page after page.
+      ms = Number.NaN;
+    }
   }
   return typeof ms === "number" && Number.isFinite(ms) ? ms : null;
 }
@@ -342,14 +356,24 @@ export async function pruneOperationalRetentionWorker(
     Number.MAX_SAFE_INTEGER
   );
   const logger = options.logger ?? ((line: string) => console.log(line));
+  const dryRun = options.dryRun === true;
   const firestore = (
     options.db ?? (await import("../../core/firebase")).db
   ) as unknown as RetentionDb;
 
   const startedAt = now();
   const deadlineAt = startedAt + timeBudgetMs;
-  let totalDeleted = 0;
-  const summary: RetentionSummary = { policies: [], scanned: 0, deleted: 0, failed: 0 };
+  // Budget counter: actual deletes live, would-deletes in dry-run, so the
+  // per-run cap and truncation behave identically in both modes.
+  let totalPlanned = 0;
+  const summary: RetentionSummary = {
+    policies: [],
+    scanned: 0,
+    deleted: 0,
+    wouldDelete: 0,
+    failed: 0,
+    dryRun,
+  };
 
   for (const policy of RETENTION_POLICIES) {
     const result: RetentionPolicyResult = {
@@ -357,6 +381,7 @@ export async function pruneOperationalRetentionWorker(
       field: policy.field,
       scanned: 0,
       deleted: 0,
+      wouldDelete: 0,
       truncated: false,
       failed: false,
     };
@@ -374,7 +399,7 @@ export async function pruneOperationalRetentionWorker(
       let cursor: unknown;
 
       while (true) {
-        if (totalDeleted >= maxDeletesPerRun || now() >= deadlineAt) {
+        if (totalPlanned >= maxDeletesPerRun || now() >= deadlineAt) {
           result.truncated = true;
           break;
         }
@@ -393,16 +418,26 @@ export async function pruneOperationalRetentionWorker(
         // full page of them cannot block the processed rows behind it.
         const eligible: unknown[] = [];
         for (const doc of docs) {
-          if (rowIsEligible(policy, doc.data?.(), cutoffMs)) eligible.push(doc.ref);
+          try {
+            if (rowIsEligible(policy, doc.data?.(), cutoffMs)) eligible.push(doc.ref);
+          } catch {
+            // Fail closed per row: an unreadable row is never deleted and
+            // must not poison the rest of the page/policy.
+          }
         }
-        const room = maxDeletesPerRun - totalDeleted;
+        const room = maxDeletesPerRun - totalPlanned;
         const toDelete = eligible.length > room ? eligible.slice(0, room) : eligible;
         if (toDelete.length > 0) {
-          const batch = firestore.batch();
-          for (const ref of toDelete) batch.delete(ref);
-          await batch.commit();
-          result.deleted += toDelete.length;
-          totalDeleted += toDelete.length;
+          if (dryRun) {
+            result.wouldDelete += toDelete.length;
+            totalPlanned += toDelete.length;
+          } else {
+            const batch = firestore.batch();
+            for (const ref of toDelete) batch.delete(ref);
+            await batch.commit();
+            result.deleted += toDelete.length;
+            totalPlanned += toDelete.length;
+          }
         }
         if (eligible.length > toDelete.length) {
           result.truncated = true;
@@ -421,11 +456,13 @@ export async function pruneOperationalRetentionWorker(
     logger(
       `[Retention] ${result.collection}.${result.field}: scanned ${result.scanned}, ` +
         `deleted ${result.deleted}, truncated ${result.truncated}` +
+        `${dryRun ? `, dry-run would-delete ${result.wouldDelete}` : ""}` +
         `${result.failed ? `, failed (${result.errorCode ?? "unknown"})` : ""}`
     );
     summary.policies.push(result);
     summary.scanned += result.scanned;
     summary.deleted += result.deleted;
+    summary.wouldDelete += result.wouldDelete;
     if (result.failed) summary.failed += 1;
   }
 

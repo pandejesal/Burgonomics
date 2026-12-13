@@ -94,10 +94,48 @@ export function manualCancelInstruction(
   );
 }
 
+/**
+ * The booking the order CURRENTLY owns, as (provider, providerOrderId) pairs:
+ * the normalized dispatch binding plus each per-provider alias still set.
+ * A local release retires all of these to null, so a released order has no
+ * current booking here and its pending-cancel record still blocks.
+ */
+function currentBookingCandidates(order: any): Array<{ provider: string; providerOrderId: unknown }> {
+  const candidates: Array<{ provider: string; providerOrderId: unknown }> = [];
+  const provider = typeof order?.dispatchProvider === "string" ? order.dispatchProvider : "";
+  const dispatchOrderId = order?.dispatchOrderId;
+  if (provider && dispatchOrderId != null && String(dispatchOrderId) !== "") {
+    candidates.push({ provider, providerOrderId: dispatchOrderId });
+  }
+  const aliases: Array<[string, unknown]> = [
+    ["porter", order?.porterOrderId],
+    ["borzo", order?.borzoOrderId],
+    ["shadowfax", order?.shadowfaxOrderId],
+  ];
+  for (const [aliasProvider, aliasId] of aliases) {
+    if (aliasId != null && String(aliasId) !== "") {
+      candidates.push({ provider: aliasProvider, providerOrderId: aliasId });
+    }
+  }
+  return candidates;
+}
+
 export function pendingCancelBlocking(order: any): PendingDispatchCancel | null {
   const record = order?.dispatchPendingCancel;
   if (!record || typeof record !== "object") return null;
   if (!BLOCKING_STATES.includes(record.state)) return null;
+  // Stale-record guard: ownership is per-BOOKING. If the order is already live
+  // on a different booking (a rebook landed, e.g. through a lane that did not
+  // rewrite this record), the old record no longer owns the order and must not
+  // block it forever. A released order has no current booking (all binding
+  // fields retired to null), so it still blocks exactly as before.
+  const candidates = currentBookingCandidates(order);
+  if (
+    candidates.length > 0 &&
+    !candidates.some((c) => pendingCancelMatchesBooking(record, c.provider, c.providerOrderId))
+  ) {
+    return null;
+  }
   return record as PendingDispatchCancel;
 }
 
@@ -258,13 +296,19 @@ export async function confirmPendingCancelFromProvider(
       if (!snap.exists) return false;
       const order = (snap.data() || {}) as any;
       const record = order.dispatchPendingCancel;
-      if (!pendingCancelMatchesBooking(record, provider, providerOrderId)) {
-        // A stale/normalized mismatch is not proof about THIS record.
-        if (expectedProviderOrderId != null) {
-          if (!pendingCancelMatchesBooking(record, provider, expectedProviderOrderId)) return false;
-        } else {
-          return false;
-        }
+      // The evidence is the booking the PROVIDER reported cancelled. It must
+      // match THIS record; an expected id that merely agrees with the record
+      // (while the reported booking is a different one) is the caller's
+      // expectation, not provider proof, and must never confirm it — that
+      // would free the order while the recorded rider may still be live.
+      // When an expected id is supplied it must ALSO match, so evidence and
+      // expectation have to agree with the record together.
+      if (!pendingCancelMatchesBooking(record, provider, providerOrderId)) return false;
+      if (
+        expectedProviderOrderId != null &&
+        !pendingCancelMatchesBooking(record, provider, expectedProviderOrderId)
+      ) {
+        return false;
       }
       if ((order.dispatchPendingCancel?.state || "") === "confirmed") return false;
       tx.set(

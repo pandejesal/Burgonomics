@@ -314,6 +314,10 @@ export function assertProviderOk(res: ProviderHttpResponse, provider: ProviderId
 /** Defensive fare extraction — provider payload keys are verified at key grant. */
 export function pickFiniteNumber(...candidates: unknown[]): number | null {
   for (const c of candidates) {
+    // An empty/whitespace string is ABSENT, not zero: Number("") === 0 would
+    // otherwise return a ₹0 fare (or 0 ETA/distance) from a field the
+    // provider sent blank, instead of falling through to the next candidate.
+    if (typeof c === "string" && !c.trim()) continue;
     const n = typeof c === "string" ? Number(c) : c;
     if (typeof n === "number" && Number.isFinite(n) && n >= 0) return n;
   }

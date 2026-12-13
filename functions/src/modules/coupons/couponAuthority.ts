@@ -165,6 +165,8 @@ export const COUPON_REFUSAL_CODES = new Set<string>([
   "COUPON_USAGE_UNAVAILABLE",
   "COUPON_ORDER_CONFLICT",
   "COUPON_PRICE_CHANGED",
+  "COUPON_SLOT_WRONG_INTENT",
+  "COUPON_SLOT_EXPIRED",
   // The Partner till has no coupon control (F9, 2026-11-22). A coupon sent by
   // a walk-in caller is a known, customer/staff-facing refusal, not an outage.
   "COUPON_NOT_SUPPORTED_FOR_WALKIN",
@@ -286,10 +288,13 @@ export function normalizeCoupon(code: string, raw: any): Coupon | null {
       branchScopeRaw.trim().toLowerCase() === "all" ? "all" : [branchScopeRaw.trim()];
   }
 
-  const validFromMs = toEpochMs(raw.validFrom ?? raw.startsAt ?? raw.validFromMs);
-  const validToMs = toEpochMs(
-    raw.validTo ?? raw.expiresAt ?? raw.validUntil ?? raw.validToMs
-  );
+  // Canonical *Ms fields win: edits write them, so a stale legacy
+  // validFrom/expiresAt must not shadow the edited window forever.
+  const validFromMs =
+    toEpochMs(raw.validFromMs) ?? toEpochMs(raw.validFrom ?? raw.startsAt);
+  const validToMs =
+    toEpochMs(raw.validToMs) ??
+    toEpochMs(raw.validTo ?? raw.expiresAt ?? raw.validUntil);
 
   return {
     code: normalizedCode,
@@ -549,13 +554,14 @@ export async function readCouponUsage(
   customerId?: string | null,
   nowMs: number = Date.now()
 ): Promise<CouponUsageSnapshot> {
-  const statsSnap = await couponStatsRef(code).get();
+  const [statsSnap, usageSnap] = await Promise.all([
+    couponStatsRef(code).get(),
+    customerId ? couponUsageRef(code, customerId).get() : Promise.resolve(null),
+  ]);
   const stats = counterFrom(statsSnap.exists ? statsSnap.data() : null);
-  let customerUsed = 0;
-  if (customerId) {
-    const usageSnap = await couponUsageRef(code, customerId).get();
-    customerUsed = liveUsage(counterFrom(usageSnap.exists ? usageSnap.data() : null), nowMs);
-  }
+  const customerUsed = usageSnap?.exists
+    ? liveUsage(counterFrom(usageSnap.data()), nowMs)
+    : 0;
   return { totalUsed: liveUsage(stats, nowMs), customerUsed };
 }
 
@@ -776,6 +782,52 @@ export async function reserveCouponInTx(
         409
       );
     }
+    // Intent alone is not identity: legacy callers bind intent to the order id,
+    // so a retry naming a different customer, branch or gateway order must not
+    // inherit the slot's discount either.
+    if (String(existing.customerId ?? "") !== String(customerId ?? "")) {
+      throw couponError(
+        "COUPON_ORDER_CONFLICT",
+        "This coupon slot belongs to a different customer — refresh checkout.",
+        409
+      );
+    }
+    if (
+      existing.branchId &&
+      params.branchId &&
+      String(existing.branchId) !== String(params.branchId)
+    ) {
+      throw couponError(
+        "COUPON_ORDER_CONFLICT",
+        "This coupon slot belongs to a different store — refresh checkout.",
+        409
+      );
+    }
+    if (
+      existing.gatewayOrderId &&
+      params.gatewayOrderId &&
+      String(existing.gatewayOrderId) !== String(params.gatewayOrderId)
+    ) {
+      throw couponError(
+        "COUPON_ORDER_CONFLICT",
+        "This coupon slot is bound to a different gateway order — refresh checkout.",
+        409
+      );
+    }
+    // A retry priced with a different discount is a changed bill, not a replay
+    // of the same reservation — the fresh path already refuses that mismatch.
+    if (
+      Number.isFinite(Number(params.expectedDiscount)) &&
+      Number.isFinite(Number(existing.discount)) &&
+      Math.round(Number(existing.discount) * 100) !==
+        Math.round(Number(params.expectedDiscount) * 100)
+    ) {
+      throw couponError(
+        "COUPON_PRICE_CHANGED",
+        "This coupon's value changed — please review the new total and try again.",
+        409
+      );
+    }
     if (
       existing.status === "reserved" &&
       typeof existing.expiresAtMs === "number" &&
@@ -786,6 +838,47 @@ export async function reserveCouponInTx(
         "The coupon hold on this checkout expired — please refresh and try again.",
         409
       );
+    }
+    // Cash retry over an online hold: commitNow must actually commit (counters
+    // + obligation) instead of returning the still-reserved row, which left a
+    // placed cash order's coupon uncounted and its obligation pending forever.
+    if (params.commitNow === true && existing.status === "reserved") {
+      const rid = couponRedemptionId(orderId);
+      const committed: CouponReservation = {
+        ...existing,
+        status: "committed",
+        committedAtMs: nowMs,
+      };
+      tx.set(
+        statsRef,
+        {
+          code,
+          committed: stats.committed + 1,
+          reservations: { [rid]: deleteField() },
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+      if (usageRef) {
+        tx.set(
+          usageRef,
+          {
+            code,
+            customerId: committed.customerId,
+            committed: usage.committed + 1,
+            reservations: { [rid]: deleteField() },
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+      }
+      tx.set(redemptionRef, { status: "committed", committedAtMs: nowMs }, { merge: true });
+      tx.set(
+        db.collection(COUPON_OBLIGATIONS).doc(rid),
+        { status: "settled", resolvedAtMs: nowMs },
+        { merge: true }
+      );
+      return committed;
     }
     return existing;
   }
@@ -1513,6 +1606,8 @@ export async function releaseExpiredGatewaySlot(params: {
    * TTL proved the gateway non-capturable when a refund did.
    */
   releaseReason?: string;
+  /** Optional owner-intent fence, checked against the re-read redemption. */
+  paymentIntentId?: string;
 }): Promise<"released" | "noop" | "mismatch"> {
   const id = couponRedemptionId(params.orderId);
   const resolvedAtMs = params.nowMs ?? Date.now();
@@ -1532,7 +1627,9 @@ export async function releaseExpiredGatewaySlot(params: {
       binding.slotId !== params.slotId || binding.slotId !== id ||
       binding.orderId !== params.orderId ||
       binding.gatewayOrderId !== params.gatewayOrderId ||
-      binding.version !== params.version || redemption.version !== params.version
+      binding.version !== params.version || redemption.version !== params.version ||
+      (params.paymentIntentId && redemption.paymentIntentId &&
+        params.paymentIntentId !== redemption.paymentIntentId)
     ) return "mismatch";
 
     const statsRef = couponStatsRef(redemption.code);
@@ -1906,6 +2003,23 @@ export async function settleCouponOnTerminalRefund(
   if (redemption.status === "committed") return "noop";
   if (redemption.status === "released") return "released";
 
+  // Intent fence: a settlement naming a DIFFERENT intent than the slot's owner
+  // must not return the coupon — that call is about some other payment attempt
+  // (or a forged/stale lane), and releasing would hand the slot back while the
+  // real intent may still capture. Flag it; never release.
+  const namedIntent =
+    typeof paymentIntentId === "string" ? paymentIntentId.trim() : "";
+  if (
+    namedIntent &&
+    redemption.paymentIntentId &&
+    namedIntent !== redemption.paymentIntentId
+  ) {
+    await recordCouponConflict(id, redemption, "coupon_settlement_intent_mismatch", {
+      namedPaymentIntentId: namedIntent,
+    });
+    return "flagged";
+  }
+
   if (!redemption.gatewayOrderId) {
     // Nothing can capture this slot any more (no gateway order was minted), so
     // the slot is safe to return even though the cancel's own release was
@@ -1913,6 +2027,8 @@ export async function settleCouponOnTerminalRefund(
     const released = await releaseCouponRedemption({
       orderId,
       reason: "capture_refunded_terminal",
+      // Re-fence inside the release transaction (closes the read/release race).
+      ...(namedIntent ? { paymentIntentId: namedIntent } : {}),
     });
     if (released.released) return "released";
     if (released.failed) return "flagged";
@@ -1931,6 +2047,7 @@ export async function settleCouponOnTerminalRefund(
       version: Number(redemption.version) || 0,
       nowMs,
       releaseReason: "capture_refunded_terminal",
+      ...(namedIntent ? { paymentIntentId: namedIntent } : {}),
     });
   } catch (err: any) {
     // A datastore fault is NOT proof the generation moved. Treating this

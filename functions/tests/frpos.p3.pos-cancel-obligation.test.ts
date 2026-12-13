@@ -199,10 +199,10 @@ describe("failed POS cancel — durable retry marker, never complete", () => {
   };
 
   it("classifies every retryable POS outcome as an obligation failure", () => {
-    for (const posCancel of ["helper_fault", "pending_retry", "busy", "deferred", "unsupported", "failed"]) {
+    for (const posCancel of ["helper_fault", "pending_retry", "busy", "deferred", "unsupported"]) {
       expect(posSideEffectFailures({ ...base, posCancel })).toContain("pos_side_effect");
     }
-    for (const posCancel of ["cancelled", "already_cancelled", "not_pushed", "skipped_pos_originated", "disabled", "manual_required", "blocked_configuration"]) {
+    for (const posCancel of ["cancelled", "already_cancelled", "not_pushed", "skipped_pos_originated", "disabled", "manual_required", "blocked_configuration", "failed"]) {
       expect(posSideEffectFailures({ ...base, posCancel })).not.toContain("pos_side_effect");
     }
   });

@@ -11,6 +11,7 @@ import {
   isCompensationState,
   isOrderLifecycleConfirmedOrLater,
   isTerminalOrderStatus,
+  orderStatusCode,
   type CaptureFulfillmentState,
 } from "./captureFulfillment";
 
@@ -318,11 +319,19 @@ async function commitRecoveredCaptureCoupon(
 async function settleRecoveredCaptureCoupon(
   orderId: string,
   paymentId: string,
-  order: any
+  order: any,
+  refundProven: boolean
 ): Promise<void> {
   try {
     const { settleCouponOnTerminalRefund } = await import("../coupons/couponAuthority");
-    await settleCouponOnTerminalRefund(orderId, couponIntentOf(order));
+    // PROOF, not assumption: only a caller that KNOWS the money went back may
+    // release the slot. The guard's `refunded`/proven-`already_compensated`
+    // outcomes pass `true`; a merely terminal lifecycle (CANCELLED) passes
+    // `false`, leaving the slot `reserved` for the lane that proves the refund
+    // (mirrors `completeRecoveredCapture` in razorpay.service).
+    await settleCouponOnTerminalRefund(orderId, couponIntentOf(order), Date.now(), {
+      refundProven,
+    });
   } catch (err: any) {
     await captureErrorSnapshot({
       source: "payments",
@@ -559,6 +568,8 @@ async function recordCaptureRecoveryFailure(args: {
     state: args.state,
     failedAttempts: claim.failedAttempts,
     caseRef,
+    // The case was just created above with delivery attempt 1.
+    claimedAttempt: 1,
   });
   return delivered ? "escalated" : "pending";
 }
@@ -576,6 +587,8 @@ async function sendStuckDecisionAlert(args: {
   state: CaptureFulfillmentState;
   failedAttempts: number;
   caseRef: any;
+  /** The attempt THIS send claimed (case creation = 1; a retry increments). */
+  claimedAttempt?: number;
 }): Promise<boolean> {
   let delivered = false;
   let failureCode = "";
@@ -625,10 +638,18 @@ async function sendStuckDecisionAlert(args: {
       ) {
         return false;
       }
-      if (Number(delivery.attempts) > 1 && !delivered) return false;
+      // Record against OUR claimed attempt only: a newer attempt (attempts
+      // beyond ours) owns the record. The old `attempts > 1` refusal froze
+      // every retry at attempt 1, so its backoff never grew past the base.
+      const claimed = Math.max(
+        1,
+        Math.floor(Number(args.claimedAttempt) || 0) ||
+          Math.floor(Number(delivery.attempts) || 1)
+      );
+      if (Number(delivery.attempts) > claimed) return false;
       if (delivery.state === "delivered" && !delivered) return false;
 
-      const attempts = Math.max(1, Math.floor(Number(delivery.attempts) || 1));
+      const attempts = claimed;
       tx.set(
         args.caseRef,
         {
@@ -726,12 +747,74 @@ async function retryStuckDecisionAlert(args: {
   if (Number(delivery.nextAttemptAtMs) > args.nowMs) return "skipped";
   if (delivery.state === "delivered") return "skipped";
 
+  // CLAIM the retry before sending (mirrors `deliverRecoveredConfirmedAlert`):
+  // increment the attempt counter and take the lease atomically, revalidating
+  // BOTH the case and the still-stuck order inside the transaction. Without
+  // this, every retry re-sent at attempt 1 — the counter never moved and the
+  // backoff stayed at the base delay forever — and concurrent sweeps could
+  // send duplicates because nobody held a lease.
+  const orderRef = db.collection("orders").doc(args.orderId);
+  const claimedAttempt = await (db as any)
+    .runTransaction(async (tx: any) => {
+      const caseSnap = await tx.get(caseRef);
+      if (!caseSnap || !caseSnap.exists) return 0;
+      const currentOrderSnap = await tx.get(orderRef);
+      const current = (caseSnap.data() || {}) as any;
+      if (current.status !== "needs_review") return 0;
+      const currentDelivery = deliveryOf(current);
+      if (currentDelivery.state === "superseded" || currentDelivery.state === "delivered") return 0;
+      if (
+        currentDelivery.alertKind === "recovered_confirmed" ||
+        currentDelivery.alertKind === "recovered_compensated"
+      ) {
+        return 0;
+      }
+      if (
+        currentDelivery.state === "sending" &&
+        Number(currentDelivery.leaseUntilMs) > args.nowMs
+      ) {
+        return 0;
+      }
+      if (Number(currentDelivery.nextAttemptAtMs) > args.nowMs) return 0;
+      // The order must STILL be stuck (and unconfirmed) at claim time: a
+      // confirmed/later lifecycle owes no stuck-decision page.
+      if (!currentOrderSnap || !currentOrderSnap.exists) return 0;
+      const liveOrder = (currentOrderSnap.data() || {}) as any;
+      const liveRecord = gateOf(liveOrder);
+      if (
+        !liveRecord ||
+        liveRecord.paymentId !== args.paymentId ||
+        (liveRecord.state !== "checking" && liveRecord.state !== "fulfillable")
+      ) {
+        return 0;
+      }
+      if (isOrderLifecycleConfirmedOrLater(liveOrder)) return 0;
+      const claimed = Math.max(0, Math.floor(Number(currentDelivery.attempts) || 0)) + 1;
+      tx.set(
+        caseRef,
+        {
+          alertDelivery: {
+            ...currentDelivery,
+            state: "sending",
+            attempts: claimed,
+            leaseUntilMs: args.nowMs + CAPTURE_GATE_LEASE_MS,
+            nextAttemptAtMs: args.nowMs + CAPTURE_GATE_LEASE_MS,
+          },
+        },
+        { merge: true }
+      );
+      return claimed;
+    })
+    .catch(() => 0);
+  if (!claimedAttempt) return "skipped";
+
   const delivered = await sendStuckDecisionAlert({
     orderId: args.orderId,
     paymentId: args.paymentId,
     state: args.state,
     failedAttempts: Number(caseData.attempts) || attempts,
     caseRef,
+    claimedAttempt,
   });
   return delivered ? "delivered" : "pending";
 }
@@ -1721,11 +1804,27 @@ export async function recoverStuckCaptureFulfilments(
       const order = (typeof doc.data === "function" ? doc.data() : doc) || {};
       gate = gateOf(order);
       if (!gate) continue;
-      if (!RECOVERABLE_STATES.has(gate.state as CaptureFulfillmentState)) continue;
+      // `refunded` is let through ONLY so the terminal stand-down below can
+      // settle it explicitly; every other non-recoverable state is ignored.
+      if (gate.state !== "refunded" && !RECOVERABLE_STATES.has(gate.state as CaptureFulfillmentState)) continue;
 
       paymentId = gate.paymentId || capturedPaymentIdOf(order);
       if (!paymentId) {
         stats.skipped += 1;
+        continue;
+      }
+
+      // ── REFUNDED IS TERMINAL — BEFORE ANY ATTEMPT-BUDGET REASONING ──────
+      // A settled capture can still carry a stale retry count >= the budget
+      // (the `refunded` write preserves the attempts that preceded it), and
+      // the top-level lane mirror that got this doc scanned may lag the nested
+      // record. Budget-first handling here overwrote that terminal success
+      // with `refund_exhausted` and paged a MANUAL refund — a double-refund
+      // risk on money already returned. Terminal wins, unconditionally.
+      if (gate.state === "refunded") {
+        stats.refunded += 1;
+        stats.completed += 1;
+        await settleRecoveredCaptureCoupon(orderId, paymentId, order, true);
         continue;
       }
 
@@ -1796,7 +1895,12 @@ export async function recoverStuckCaptureFulfilments(
           stats.refunded += 1;
           stats.completed += 1;
           // The sale is over and the money went back: return the coupon slot.
-          await settleRecoveredCaptureCoupon(orderId, paymentId, order);
+          await settleRecoveredCaptureCoupon(
+            orderId,
+            paymentId,
+            order,
+            outcome.outcome === "refunded" || outcome.state === "refunded"
+          );
           await clearCaptureStallOnRecovery({
             orderId,
             paymentId,
@@ -1854,6 +1958,21 @@ export async function recoverStuckCaptureFulfilments(
             continue;
           }
           const recorded = after?.exists ? gateOf(after.data() as any) : null;
+          // A sibling settled this capture while our attempt failed: the
+          // re-read gate is `refunded` (with the stale count that got us
+          // here). Terminal success beats the budget branch below — never
+          // escalate, never flag a coupon conflict for money already back.
+          if (recorded?.state === "refunded") {
+            stats.refunded += 1;
+            stats.completed += 1;
+            await settleRecoveredCaptureCoupon(
+              orderId,
+              paymentId,
+              (after.data() || {}) as any,
+              true
+            );
+            continue;
+          }
           const used = Math.max(recorded?.attempts ?? 0, gate.attempts);
           if (used >= CAPTURE_GATE_MAX_ATTEMPTS) {
             const result = await escalateExhaustedRefund({
@@ -1891,7 +2010,15 @@ export async function recoverStuckCaptureFulfilments(
           // instead — the money is going back, so the coupon is returned, never
           // burned.
           if (isTerminalOrderStatus(order)) {
-            await settleRecoveredCaptureCoupon(orderId, paymentId, order);
+            // Only a REFUNDED lifecycle proves the money went back; a CANCELLED
+            // order may still carry a pending/refusable refund, so its slot
+            // stays reserved until the refund lane proves settlement.
+            await settleRecoveredCaptureCoupon(
+              orderId,
+              paymentId,
+              order,
+              orderStatusCode(order) === "REFUNDED"
+            );
           } else {
             await commitRecoveredCaptureCoupon(orderId, paymentId, order);
           }
@@ -1943,7 +2070,12 @@ export async function recoverStuckCaptureFulfilments(
         // Same settlement as the owed lane: a compensation completed by this
         // sweep must never leave the coupon `reserved` (nothing else in the
         // system frees it — see `settleRecoveredCaptureCoupon`).
-        await settleRecoveredCaptureCoupon(orderId, paymentId, order);
+        await settleRecoveredCaptureCoupon(
+          orderId,
+          paymentId,
+          order,
+          outcome.outcome === "refunded" || outcome.state === "refunded"
+        );
         await clearCaptureStallOnRecovery({
           orderId,
           paymentId,

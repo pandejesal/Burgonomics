@@ -325,7 +325,13 @@ async function claimGate(args: {
   | { kind: "claimed"; claimToken: string }
   | { kind: "fulfillable" }
   | { kind: "pending" }
-  | { kind: "compensated"; state: CaptureFulfillmentState; paymentId?: string }
+  | {
+      kind: "compensated";
+      state: CaptureFulfillmentState;
+      paymentId?: string;
+      detail?: string;
+      refundId?: string;
+    }
   | { kind: "compensation_exhausted"; state: CaptureFulfillmentState }
   | {
       kind: "resume_compensation";
@@ -373,7 +379,14 @@ async function claimGate(args: {
         const leaseLive =
           Number.isFinite(record.atMs) && record.atMs > 0 && age < CAPTURE_GATE_LEASE_MS;
         if (leaseLive && record.state === "refund_pending") {
-          return { kind: "compensated", state: record.state } as const;
+          // Carry the pending lane's identity/detail so the guard can report
+          // `refund_pending` (accepted, unsettled) — not `refund_failed`.
+          return {
+            kind: "compensated",
+            state: record.state,
+            detail: record.detail,
+            refundId: gatewayPendingRefundIdOf(record) || record.refundId,
+          } as const;
         }
         // A failed attempt has nothing in flight, so it is retryable at once.
         return {
@@ -698,14 +711,22 @@ async function claimResumeLease(args: {
     if (!record) return null;
     if (record.paymentId !== args.razorpayPaymentId) return null;
     if (record.state === "refunded" || record.state === "refund_exhausted") return null;
+    // Only a stalled COMPENSATION lane may be resumed. The caller decided to
+    // resume from an earlier read; if the record meanwhile reached
+    // `fulfillable` (a sibling owner completed the decision) or a fresh
+    // `checking`, claiming it here would overwrite that verdict with
+    // `refund_pending` and POST a refund for a fulfillable order. Refuse:
+    // the caller reports `pending_sibling` and re-reads on its next delivery.
+    if (record.state !== "refund_pending" && record.state !== "refund_failed") return null;
 
     const age = Date.now() - record.atMs;
     const leaseLive =
       Number.isFinite(record.atMs) && record.atMs > 0 && age < CAPTURE_GATE_LEASE_MS;
     // A KNOWN-FAILED attempt has nothing in flight, so it is claimable
-    // immediately — only an in-flight (`refund_pending`/`checking`) lease has to
-    // run out before a sibling may take over.
-    if (leaseLive && (record.state === "refund_pending" || record.state === "checking")) {
+    // immediately — only an in-flight refund_pending lease has to run out
+    // before a sibling may take over. (`checking`/`fulfillable` were refused
+    // above, so they cannot reach this branch.)
+    if (leaseLive && record.state === "refund_pending") {
       return null;
     }
 
@@ -1180,7 +1201,18 @@ export async function guardCaptureFulfillment(args: {
     }
     // Only a PROVEN refund is "compensated". A refund that is pending or whose
     // attempt failed is NOT money returned, so it must never be reported as one
-    // — the caller retries it instead.
+    // — the caller retries it instead. A live `refund_pending` lane is its own
+    // retryable outcome (the gateway accepted the refund; it has not settled
+    // or failed): reporting it as `refund_failed` sends the verify channel
+    // down the terminal 409 copy and the webhook down the hot-failure park,
+    // and burns the distinction the resume path carefully preserves.
+    if (claim.state === "refund_pending") {
+      return {
+        outcome: "refund_pending",
+        refundId: claim.refundId,
+        detail: claim.detail || GATEWAY_PENDING_REFUND_DETAIL,
+      };
+    }
     if (claim.state !== "refunded") {
       return { outcome: "refund_failed", detail: "compensation in progress" };
     }

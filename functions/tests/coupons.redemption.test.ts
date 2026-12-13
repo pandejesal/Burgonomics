@@ -700,7 +700,8 @@ describe("release-expired gateway slot keeps the binding in lockstep", () => {
     seedCoupon("SAVE50", { totalCap: 5 });
     await reserve("ord_unbound", "uid_a");
     // No gateway order was ever minted: the release cannot be version-fenced.
-    expect(await settleCouponOnTerminalRefund("ord_unbound", "pi_ord_unbound", NOW + 1_000)).toBe(
+    // reserve() binds no explicit intent, so the slot intent defaults to the order id.
+    expect(await settleCouponOnTerminalRefund("ord_unbound", "ord_unbound", NOW + 1_000)).toBe(
       "released"
     );
     expect(store.get("coupon_redemptions/ord_unbound").releaseReason).toBe(

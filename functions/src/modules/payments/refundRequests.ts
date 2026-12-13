@@ -32,9 +32,10 @@ export interface RefundListRow {
   createdAt: string;
   /** Server-confirmed till receipt — never a claim that a gateway paid out. */
   counterReturn?: {
-    outstandingBeforePaise: number;
-    returnedPaise: number;
-    outstandingPaise: number;
+    /** Only parsed amounts surface; an unreadable/legacy field is omitted, never 0. */
+    outstandingBeforePaise?: number;
+    returnedPaise?: number;
+    outstandingPaise?: number;
     fullyReturned: boolean;
     /** HOW the money went back (customer's choice); absent on legacy rows. */
     returnMethod?: "upi" | "cash";
@@ -166,10 +167,23 @@ function displayCounterReturn(
       : fallbackMethod === "upi" || fallbackMethod === "cash"
         ? fallbackMethod
         : undefined;
+  // Never fabricate ₹0 for an unreadable/legacy amount: a till receipt
+  // showing outstandingPaise 0 while cash is still owed hides the debt.
+  // Emit only parsed amounts; omit the receipt entirely when none parse.
+  const outstandingBeforePaise = safePaise(row.outstandingBeforePaise);
+  const returnedPaise = safePaise(row.returnedPaise);
+  const outstandingPaise = safePaise(row.outstandingPaise);
+  if (
+    outstandingBeforePaise === null &&
+    returnedPaise === null &&
+    outstandingPaise === null
+  ) {
+    return undefined;
+  }
   return {
-    outstandingBeforePaise: safePaise(row.outstandingBeforePaise) ?? 0,
-    returnedPaise: safePaise(row.returnedPaise) ?? 0,
-    outstandingPaise: safePaise(row.outstandingPaise) ?? 0,
+    ...(outstandingBeforePaise !== null ? { outstandingBeforePaise } : {}),
+    ...(returnedPaise !== null ? { returnedPaise } : {}),
+    ...(outstandingPaise !== null ? { outstandingPaise } : {}),
     fullyReturned: row.fullyReturned === true,
     ...(returnMethod ? { returnMethod } : {}),
   };
@@ -433,7 +447,16 @@ export async function disposeRefundRequest(params: DisposeRefundParams) {
     // the branch forever on a row that is already REJECTED. Only markers that
     // reference THIS row (or carry no refundId) and still read as live are
     // rewritten to the terminal REJECTED marker payout accepts; markers owned
-    // by another request, or an IN_FLIGHT obligation, are left untouched.
+    // by another request are left untouched.
+    //
+    // Each marker heals on its OWN staleness (mirrors the heal in
+    // cancelRefundObligation): a stale payment marker must never clobber a
+    // live IN_FLIGHT obligation, and a stale obligation must never clobber a
+    // REFUNDING payment marker — both mean money is moving for a refund, and
+    // payoutService must keep blocking on the surviving marker. The old
+    // combined write relabelled BOTH markers whenever either was stale, so
+    // rejecting a queued row also erased the in-flight marker of the gateway
+    // refund behind it and let payout proceed over money still moving.
     if (orderRef && orderSnap?.exists) {
       const order = (orderSnap.data() || {}) as Record<string, any>;
       const obligation =
@@ -443,25 +466,32 @@ export async function disposeRefundRequest(params: DisposeRefundParams) {
       const obligationRefundId = typeof obligation?.refundId === "string" ? obligation.refundId : "";
       const obligationStatus = String(obligation?.status || "").toUpperCase();
       const paymentStatus = String(order.payment?.refundStatus || "").toUpperCase();
-      const staleMarker =
-        paymentStatus === "PENDING_APPROVAL" ||
-        paymentStatus === "PENDING" ||
-        obligationStatus === "QUEUED" ||
-        obligationStatus === "PENDING";
-      if (staleMarker && (obligationRefundId === "" || obligationRefundId === refundId)) {
-        tx.set(
-          orderRef,
-          {
-            payment: { refundStatus: "REJECTED" },
-            refundObligation: {
-              status: "REJECTED",
-              refundId,
-              reason,
-              updatedAt: FieldValue.serverTimestamp(),
-            },
-          },
-          { merge: true }
-        );
+      const paymentStale =
+        paymentStatus === "PENDING_APPROVAL" || paymentStatus === "PENDING";
+      const obligationStale =
+        obligationStatus === "QUEUED" || obligationStatus === "PENDING";
+      if (
+        (paymentStale || obligationStale) &&
+        (obligationRefundId === "" || obligationRefundId === refundId)
+      ) {
+        const healPatch: Record<string, any> = {};
+        if (paymentStale) {
+          healPatch.payment = { refundStatus: "REJECTED" };
+        }
+        // An empty obligation status carries no live claim, so it heals
+        // alongside a stale payment marker; a non-empty live status
+        // (IN_FLIGHT/SETTLED/…) is never relabelled.
+        if (obligationStale || (paymentStale && obligationStatus === "")) {
+          healPatch.refundObligation = {
+            status: "REJECTED",
+            refundId,
+            reason,
+            updatedAt: FieldValue.serverTimestamp(),
+          };
+        }
+        if (Object.keys(healPatch).length > 0) {
+          tx.set(orderRef, healPatch, { merge: true });
+        }
       }
     }
     return { id: refundId, status: "REJECTED" as const };

@@ -156,7 +156,10 @@ describe("M2 mapper", () => {
     item.in_stock = "1";
     await syncPetpoojaMenu(BRANCH, undefined, body);
     expect(product("30672").inStock).toBe(false);
-    expect(product("30672").customizations).toHaveLength(1);
+    // Incomplete variation-scoped add-on contract: fail closed by writing NO
+    // customizations this run (the complete next feed rewrites them) rather
+    // than persisting an arbitrary variation's groups.
+    expect(product("30672").customizations ?? []).toHaveLength(0);
     expect(lastLog().itemsWithUnsupportedVariationScopedAddons).toBe(1);
   });
 

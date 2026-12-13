@@ -3,8 +3,8 @@ import { FieldPath, FieldValue } from "firebase-admin/firestore";
 import { randomUUID } from "node:crypto";
 import { captureErrorSnapshot } from "../../core/errors";
 import { withSchedulerLock } from "../../core/schedulerLock";
-import { isProviderConfirmedCapture, settlementCaptureStamp, settlementMonthBounds } from "../settlements/settlementMath";
-import { CAPTURE_REGENERATION, SETTLEMENT_STATEMENTS, generateSettlementStatement, withSettlementPublicationLock } from "../settlements/settlementService";
+import { isProviderConfirmedCapture, settlementCaptureStamp, settlementMonthBounds, settlementStatementId } from "../settlements/settlementMath";
+import { CAPTURE_REGENERATION, SETTLEMENT_STATEMENTS, SETTLEMENT_VERSIONS, generateSettlementStatement, withSettlementPublicationLock } from "../settlements/settlementService";
 import { istMonthKey } from "./monthlyFee";
 import { getRazorpayClient } from "./razorpayClient";
 
@@ -280,6 +280,7 @@ async function finishPending(orderId: string, caller?: Actor | null): Promise<bo
     try {
       const lock = await withSettlementPublicationLock(pending.branchId, month, async () => {
         let statementRegenerated = false;
+        let publishedStatementId: string | null = null;
         // Dedup key: legacy statements carry the key in generatedBy; statements
         // regenerated for a human caller carry it in capturePublicationKey
         // (patched on below) so generatedBy can name the human.
@@ -287,23 +288,64 @@ async function finishPending(orderId: string, caller?: Actor | null): Promise<bo
           db.collection(SETTLEMENT_STATEMENTS).where("generatedBy", "==", pending.publicationKey).limit(2).get(),
           db.collection(SETTLEMENT_STATEMENTS).where("capturePublicationKey", "==", pending.publicationKey).limit(2).get(),
         ]);
-        const alreadyPublished = [...byGeneratedBy.docs, ...byPublicationKey.docs]
-          .some(d => d.data().branchId === pending.branchId && d.data().monthKey === month);
-        if (!alreadyPublished) {
-          const statement = await generateSettlementStatement({ branchId: pending.branchId, monthKey: month,
-            caller: caller?.uid
-              ? { uid: caller.uid, email: caller.email ?? null, role: caller.role ?? "brand_owner" }
-              : { uid: pending.publicationKey, role: "brand_owner" }, source: "on_demand" });
-          statementRegenerated = !!statement;
-          if (statement?.id) {
-            await db.collection(SETTLEMENT_STATEMENTS).doc(statement.id)
-              .set({ capturePublicationKey: pending.publicationKey }, { merge: true });
+        const published = [...byGeneratedBy.docs, ...byPublicationKey.docs]
+          .find(d => d.data().branchId === pending.branchId && d.data().monthKey === month);
+        if (published) {
+          publishedStatementId = published.id;
+        } else {
+          // Durable publication claim BEFORE generating. The statement's own
+          // transaction (in settlementService) cannot carry our receipt, and
+          // the post-generation capturePublicationKey patch is a second,
+          // non-atomic write: a crash/failure between the two left no usable
+          // receipt (a human caller's generatedBy never matches the dedup
+          // query), so a retry regenerated a duplicate version. Claiming the
+          // next version id on the job first — under this publication lock, so
+          // `latestVersion` cannot move — lets a retry adopt that exact
+          // statement instead of generating another.
+          const freshJob = (await jobRef.get()).data();
+          const claim = freshJob?.publicationClaims?.[month];
+          if (typeof claim?.statementId === "string" && claim.statementId && !claim.statementId.includes("/")
+            && claim.publicationKey === pending.publicationKey && claim.branchId === pending.branchId && claim.monthKey === month) {
+            const claimed = await db.collection(SETTLEMENT_STATEMENTS).doc(claim.statementId).get();
+            const claimedData = claimed.data();
+            if (claimed.exists && claimedData?.branchId === pending.branchId && claimedData?.monthKey === month
+              && (!claimedData.capturePublicationKey || claimedData.capturePublicationKey === pending.publicationKey)) {
+              publishedStatementId = claim.statementId;
+            }
+          }
+          if (!publishedStatementId) {
+            const claimedStatementId = await db.runTransaction(async tx => {
+              const jobSnap = await tx.get(jobRef);
+              const jobNow = jobSnap.data();
+              const currentPending = jobNow?.pendingRegeneration as Pending | undefined;
+              if (currentPending?.publicationKey !== pending.publicationKey || !currentPending.months.includes(month)) return null;
+              const versionsSnap = await tx.get(db.collection(SETTLEMENT_VERSIONS).doc(`${pending.branchId}_${month}`));
+              const expectedVersion = Math.max(0, Number(versionsSnap.data()?.latestVersion) || 0) + 1;
+              const statementId = settlementStatementId(pending.branchId, month, expectedVersion);
+              const claims = jobNow?.publicationClaims && typeof jobNow.publicationClaims === "object" ? jobNow.publicationClaims : {};
+              tx.set(jobRef, { publicationClaims: { ...claims, [month]: { publicationKey: pending.publicationKey, branchId: pending.branchId, monthKey: month, statementId } } }, { merge: true });
+              return statementId;
+            });
+            if (!claimedStatementId) throw new Error("Regeneration job changed before publication claim");
+            const statement = await generateSettlementStatement({ branchId: pending.branchId, monthKey: month,
+              caller: caller?.uid
+                ? { uid: caller.uid, email: caller.email ?? null, role: caller.role ?? "brand_owner" }
+                : { uid: pending.publicationKey, role: "brand_owner" }, source: "on_demand" });
+            statementRegenerated = !!statement;
+            if (statement?.id) {
+              publishedStatementId = statement.id;
+              await db.collection(SETTLEMENT_STATEMENTS).doc(statement.id)
+                .set({ capturePublicationKey: pending.publicationKey }, { merge: true });
+            }
           }
         }
         const marker = monthMarker(pending.branchId, month);
         await db.runTransaction(async tx => {
-          const current = (await tx.get(jobRef)).data()?.pendingRegeneration as Pending | undefined;
+          const jobSnap = await tx.get(jobRef);
+          const current = jobSnap.data()?.pendingRegeneration as Pending | undefined;
           const active = (await tx.get(marker)).data();
+          const publishedSnap = publishedStatementId
+            ? await tx.get(db.collection(SETTLEMENT_STATEMENTS).doc(publishedStatementId)) : null;
           if (current?.publicationKey !== pending.publicationKey || !current.months.includes(month)) return;
           if (active?.pending?.[orderId] !== pending.publicationKey) throw new Error("Regeneration marker identity changed");
           const months = current.months.filter(m => m !== month);
@@ -311,7 +353,17 @@ async function finishPending(orderId: string, caller?: Actor | null): Promise<bo
           delete jobs[orderId];
           if (Object.keys(jobs).length) tx.update(marker, { pending: jobs });
           else tx.delete(marker);
-          tx.update(jobRef, { pendingRegeneration: months.length ? { ...current, months } : FieldValue.delete(), regenerationPending: months.length > 0 });
+          const claims = { ...(jobSnap.data()?.publicationClaims ?? {}) };
+          const hadClaim = month in claims;
+          delete claims[month];
+          tx.update(jobRef, { pendingRegeneration: months.length ? { ...current, months } : FieldValue.delete(), regenerationPending: months.length > 0,
+            ...(hadClaim ? { publicationClaims: Object.keys(claims).length ? claims : FieldValue.delete() } : {}) });
+          // Receipt committed atomically with the clearance (and the human
+          // audit below): the immediate patch above is only a fast path, this
+          // is the durable one an adopted statement relies on.
+          if (publishedStatementId && publishedSnap?.exists) {
+            tx.set(db.collection(SETTLEMENT_STATEMENTS).doc(publishedStatementId), { capturePublicationKey: pending.publicationKey }, { merge: true });
+          }
           if (caller?.uid) {
             tx.set(db.collection(CAPTURE_RESOLUTIONS).doc(`retry-${pending.publicationKey}-${month}-${caller.uid}`), {
               orderId: actualOrderId, jobId: orderId, branchId: pending.branchId, monthKey: month,
