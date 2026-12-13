@@ -135,7 +135,13 @@ export async function repairSettlementCaptureInTx(tx: FirebaseFirestore.Transact
   // Only an active conflict requires admin reconciliation. A resolved
   // cross-month duplicate returned above; a same-month event may still upgrade.
   if (issue?.status === "conflict") return null;
-  if (data.settlementCaptureState === "not_captured") {
+  // The month's statement may already be issued: any state that was not
+  // already counted (pending/unknown/not_captured) must queue a regeneration,
+  // not only the explicit not_captured case.
+  if (
+    data.settlementCaptureState !== "confirmed" &&
+    data.settlementCaptureState !== "confirmed_manual"
+  ) {
     await queueMonthCorrectionInTx(tx, order.id, data.branchId, atMs, "late-capture");
   }
   tx.set(order.ref, settlementCaptureStamp(atMs), { merge: true });
@@ -177,6 +183,10 @@ export async function resolveCaptureManually(input: {
     if (issue?.status === "conflict") return refusal("already_resolved");
     const version = (Number(fresh?.settlementResolutionVersion) || 0) + 1;
     const resolution = { uid: caller.uid, email: caller.email ?? null, atMs: now, reason, providerStatus: "captured", providerCreatedAtMs: authorizedAt, istMonthKey: monthKey };
+    // Reads before writes: the correction marker lookup must run before the
+    // order update. A manual resolution moves real money into a month whose
+    // statement may already be paid.
+    await queueMonthCorrectionInTx(tx, orderId, fresh!.branchId, capturedAtMs, "late-capture");
     tx.update(ref, { settlementCaptureState: "confirmed_manual", settlementCaptureUnresolved: false, settlementEffectiveAtMs: capturedAtMs,
       settlementCreatedAtMs: createdAtMsOf(fresh!), settlementResolutionVersion: version, settlementResolution: resolution });
     tx.create(db.collection(CAPTURE_RESOLUTIONS).doc(`${orderId}_${version}`), { orderId, paymentId, capturedAtMs, ...resolution });
