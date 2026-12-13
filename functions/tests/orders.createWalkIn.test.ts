@@ -143,6 +143,16 @@ describe("walk-in creation", () => {
     expect(orders()).toHaveLength(1);
     expect(Object.keys(state.docs).filter((path) => path.startsWith("admin_audit_logs/"))).toHaveLength(1);
   });
+  it("stamps the audit row with the canonical 730-day expiresAt", async () => {
+    const before = Date.now();
+    const result = await create();
+    const audit = state.docs[`admin_audit_logs/${result.orderId}`];
+    expect(audit).toBeTruthy();
+    expect(audit.expiresAt).toBeInstanceOf(Date);
+    const retentionMs = 730 * 24 * 60 * 60 * 1000;
+    expect(audit.expiresAt.getTime()).toBeGreaterThanOrEqual(before + retentionMs);
+    expect(audit.expiresAt.getTime()).toBeLessThanOrEqual(Date.now() + retentionMs);
+  });
   it("does not commit an order if audit creation fails", async () => {
     state.setFailAudit(true);
     await expect(create()).rejects.toBeDefined();

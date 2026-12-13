@@ -27,6 +27,18 @@ export interface AuditLogInput {
 const SENSITIVE_ACTION_PATTERN =
   /refund|role|permission|bank|payout|settlement|coin|return_completed|staff_invited|suspend|anonym|deletion|broadcast|admin_sends|walkin_created/;
 
+/**
+ * The canonical `expiresAt` stamp for every `admin_audit_logs` row:
+ * `now + ADMIN_AUDIT_LOG_RETENTION_DAYS` (730 days). EVERY writer of the
+ * collection must stamp its rows through this helper so the documented
+ * retention bound is not selectively violated by a writer that forgets
+ * the field (the TTL policy can only expire rows that carry it).
+ */
+export function adminAuditLogExpiresAt(nowMs: number = Date.now()): Date {
+  const base = Number.isFinite(nowMs) ? nowMs : Date.now();
+  return new Date(base + ADMIN_AUDIT_LOG_RETENTION_DAYS * 24 * 60 * 60 * 1000);
+}
+
 export function isSensitiveAuditAction(input: AuditLogInput): boolean {
   if (input?.sensitive === true) return true;
   const action = typeof input?.action === "string" ? input.action.toLowerCase() : "";
@@ -125,9 +137,7 @@ export async function writeAuditLog(input: AuditLogInput): Promise<boolean> {
       targetId: input.targetId ?? null,
       metadata: input.metadata ?? null,
       createdAt: FieldValue.serverTimestamp(),
-      expiresAt: new Date(
-        Date.now() + ADMIN_AUDIT_LOG_RETENTION_DAYS * 24 * 60 * 60 * 1000
-      ),
+      expiresAt: adminAuditLogExpiresAt(),
     });
     return true;
   } catch (err: any) {

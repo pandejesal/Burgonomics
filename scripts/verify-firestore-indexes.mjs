@@ -61,6 +61,7 @@ export const ALERT_STATUSES = [
   "accepted_unconfirmed",
   "blocked_configuration",
   "reconciliation_required",
+  "failed",
 ];
 
 /**

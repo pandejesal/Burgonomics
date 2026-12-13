@@ -1871,8 +1871,16 @@ export async function settleCouponObligation(
 export async function settleCouponOnTerminalRefund(
   orderId: string,
   paymentIntentId?: string | null,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  opts?: { refundProven?: boolean }
 ): Promise<"committed" | "released" | "noop" | "flagged" | "none"> {
+  // PROVEN-REFUND GUARD: releasing on order status alone returned the coupon
+  // while a pending/failed refund (or a staff-queued PENDING refund) could
+  // still be refused, burning the customer's one slot on money never returned.
+  // Callers that know the refund outcome pass it explicitly; `false` leaves
+  // the slot `reserved` for the lane that later proves settlement. Omitting
+  // opts preserves legacy callers whose lane already completed the refund.
+  if (opts?.refundProven === false) return "noop";
   const id = couponRedemptionId(orderId);
   if (!id) return "none";
   let redemption: CouponReservation | null;

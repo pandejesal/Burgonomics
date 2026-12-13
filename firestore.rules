@@ -100,13 +100,20 @@ service cloud.firestore {
     // Scope check only: both arms below are reachable SOLELY through
     // registry-backed hasRole() (sec/rules-demotion-authority), so a demoted
     // caller (no/ineligible admins doc) is already denied before scope is
-    // read. The token branchIds read is a stale-scope convenience for still-
-    // active staff, not a role grant.
+    // read. The branch scope itself is REGISTRY-ONLY, exactly like
+    // ownsBranchAsOwner()/regionalOrderRead(): `admins/{uid}.branchIds` is
+    // the sole authority and the legacy singular `admins/{uid}.branchId`
+    // is accepted only as an additional field on that same registry row.
+    // The ID-token `branchIds` claim is never consulted - a token minted
+    // before a reassignment carries the STALE scope for up to ~1h, so a
+    // reassigned operator kept the old outlet (and lost the new one).
     function ownsBranch(branchId) {
       return isBrandOwner() || (
-        isBranchOwner() && (
-          (exists(/databases/$(database)/documents/admins/$(request.auth.uid)) && getAdminDoc().data.branchId == branchId) ||
-          (request.auth.token != null && branchId in request.auth.token.branchIds)
+        isBranchOwner() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) && (
+          (getAdminDoc().data.get('branchIds', []) is list
+            && branchId in getAdminDoc().data.get('branchIds', [])) ||
+          getAdminDoc().data.get('branchId', '') == branchId
         )
       );
     }
@@ -1681,6 +1688,70 @@ service cloud.firestore {
 
     // Chat thread metadata â€” participants may read/update their own threads
     match /chats/{chatId} {
+      // CREATE identity/field mask: a participant must not mint an
+      // official-looking room or impersonate staff at birth. Every field
+      // below is OPTIONAL (the minimal {type, participantIds} shape stays
+      // legal), but when present it is constrained:
+      //   type              - must agree with the room shape: a channel
+      //                       (channel_* id or a branchId payload) is
+      //                       'branch_channel', a DM is 'direct_dm'
+      //                       ('direct' = legacy alias). A DM claiming
+      //                       'branch_channel' is refused.
+      //   title             - a bounded string that is not a reserved
+      //                       staff label and does not carry the brand
+      //                       support identity.
+      //   lastMessageSender - exactly 'System' (the getOrCreate* seed) or
+      //                       the caller's OWN stored/fallback name via
+      //                       chatSenderNameIsOwn(); never another actor.
+      //   lastMessageText / lastMessageAt - plain types only (string /
+      //                       timestamp-or-string-or-null).
+      //   participantNames  - a MAP whose keys are a subset of
+      //                       participantIds; the caller's own entry must
+      //                       be their own name, and on a DM the peer entry
+      //                       may not be 'System' or the brand-support
+      //                       identity. (A peer's ordinary display name is
+      //                       caller-asserted in the shipped flows - the
+      //                       initiator writes both labels - so it cannot
+      //                       be verified here without a per-peer read.)
+      function chatCreateIdentityFieldsAreSafe() {
+        let data = request.resource.data;
+        let isChannel = chatId.matches('channel_.*') || data.get('branchId', null) != null;
+        let names = data.get('participantNames', null);
+        let peerId = data.get('participantIds', []).size() == 2
+          ? (data.participantIds[0] == request.auth.uid ? data.participantIds[1] : data.participantIds[0])
+          : null;
+        return (
+          (!('type' in data) || (isChannel
+            ? data.type == 'branch_channel'
+            : data.type in ['direct_dm', 'direct']))
+          && (!('title' in data) || (
+            data.title is string && data.title.size() > 0 && data.title.size() <= 500
+            && !profileNameIsReserved(data.title)
+            && !data.title.lower().matches('.*burgonomics support.*')
+          ))
+          && (!('lastMessageSender' in data)
+            || data.lastMessageSender == 'System'
+            || chatSenderNameIsOwn(data.get('lastMessageSender', null)))
+          && (!('lastMessageText' in data)
+            || data.lastMessageText == null || data.lastMessageText is string)
+          && (!('lastMessageAt' in data)
+            || data.lastMessageAt == null || data.lastMessageAt is timestamp
+            || data.lastMessageAt is string)
+          && (names == null || (
+            names is map
+            && data.participantIds is list
+            && names.keys().hasOnly(data.participantIds)
+            && (!(request.auth.uid in names)
+              || chatSenderNameIsOwn(names.get(request.auth.uid, null)))
+            && (isChannel || peerId == null || !(peerId in names) || (
+              names.get(peerId, null) is string
+              && names.get(peerId, null) != 'System'
+              && !names.get(peerId, null).lower().matches('.*burgonomics support.*')
+            ))
+          ))
+        );
+      }
+
       allow read: if isBrandOwner() || (
         isAuthenticated() && request.auth.uid in resource.data.participantIds
         && privilegedChatParticipantActive()
@@ -1722,6 +1793,7 @@ service cloud.firestore {
       // and via privilegedChatParticipantActive() on the DM arm below.
       allow create: if isAuthenticated()
         && request.auth.uid in request.resource.data.participantIds
+        && chatCreateIdentityFieldsAreSafe()
         && (
           (
             privilegedChatParticipantActive()
@@ -1760,8 +1832,14 @@ service cloud.firestore {
       // still opens).
       // Every arm (brand, participant, support, branch) pins a freshly written
       // lastMessageSender to the caller's own stored name. Reply metadata that
-      // leaves that field untouched is unaffected.
-      allow update: if (isBrandOwner() && chatReplySenderIsOwn()) || (
+      // leaves that field untouched is unaffected. The brand arm carries the
+      // SAME lastMessage-only field mask as the participant arm: it used to
+      // be unmasked, so a brand client could rewrite membership/identity
+      // fields on any thread (the setDoc-merge membership refresh shape).
+      allow update: if (isBrandOwner()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'lastMessageText', 'lastMessageSender', 'lastMessageAt', 'updatedAt'
+        ]) && chatReplySenderIsOwn()) || (
         isAuthenticated() && request.auth.uid in resource.data.participantIds &&
         privilegedChatParticipantActive() &&
         request.resource.data.diff(resource.data).affectedKeys().hasOnly([

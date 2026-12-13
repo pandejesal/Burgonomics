@@ -612,6 +612,19 @@ async function sendStuckDecisionAlert(args: {
       // A staff decision or a newer attempt wins; never rewrite their record.
       if (caseData.status !== "needs_review") return false;
       const delivery = deliveryOf(caseData);
+      // Re-read before persisting (checked, not assumed): while our send was in
+      // flight the order may have RECOVERED and queued its follow-up on this
+      // same record, or another lane may have superseded it. A superseded
+      // record must never become "delivered", and a queued recovered_*
+      // follow-up must survive for the follow-up lane — our post-send write
+      // would spread over both and silently lose the follow-up.
+      if (delivery.state === "superseded") return false;
+      if (
+        delivery.alertKind === "recovered_confirmed" ||
+        delivery.alertKind === "recovered_compensated"
+      ) {
+        return false;
+      }
       if (Number(delivery.attempts) > 1 && !delivered) return false;
       if (delivery.state === "delivered" && !delivered) return false;
 
@@ -731,6 +744,11 @@ type RecoveredAlertKind = "recovered_confirmed" | "recovered_compensated";
  *
  *  - an undelivered alert is marked `superseded`: nobody should be paged for a
  *    decision that no longer needs making;
+ *  - a `sending` alert is POTENTIALLY DELIVERED (a send is in flight and staff
+ *    may already hold it), so it is treated like a delivered one: never
+ *    superseded, and the follow-up is queued. The in-flight sender re-reads
+ *    the case before persisting and must not overwrite the queued follow-up,
+ *    so the follow-up is still queued after that send settles;
  *  - an ALREADY DELIVERED alert is left in place (staff may already be holding
  *    the case) AND a SECOND, follow-up alert is queued through the same outbox:
  *    "order X recovered automatically and was confirmed; the customer will
@@ -772,7 +790,13 @@ async function clearCaptureStallOnRecovery(args: {
       if (!stampCase) return true;
       const delivery = deliveryOf(caseData);
 
-      const alreadyDelivered = delivery.state === "delivered";
+      // `sending` is potentially deliverable: staff may receive that page at
+      // any moment, so it needs the follow-up exactly like a delivered alert.
+      // Queueing the follow-up on this record is safe against the in-flight
+      // sender because sendStuckDecisionAlert re-reads the case and refuses to
+      // overwrite a recovered_* (or superseded) record when its send settles.
+      const alreadyDelivered =
+        delivery.state === "delivered" || delivery.state === "sending";
       needsFollowUp = alreadyDelivered;
 
       tx.set(
@@ -949,6 +973,9 @@ async function deliverRecoveredConfirmedAlert(args: {
       const current = (caseSnap.data() || {}) as any;
       if (current.status !== "needs_review") return false;
       const currentDelivery = deliveryOf(current);
+      // Superseded while our follow-up was in flight: never resurrect it as
+      // delivered/pending (same checked-rewrite rule as the stuck sender).
+      if (currentDelivery.state === "superseded") return false;
       if (Number(currentDelivery.attempts) > claimedAttempt) return false;
 
       tx.set(

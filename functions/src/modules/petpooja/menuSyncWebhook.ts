@@ -13,6 +13,7 @@ import {
 import { FieldValue } from "firebase-admin/firestore";
 import { assertBranchAccess, type StaffCaller } from "../../core/middleware";
 import { loadBranchSecrets } from "../branches/branchSecrets";
+import { loadPendingPosSyncDivergenceItemIds } from "./posSyncDivergence";
 
 export interface PetpoojaMenuItem {
   itemid: string;
@@ -709,6 +710,13 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
   // F4: keep/unknown items written WITHOUT a stock verdict because the
   // pre-run state read failed. Counted so the sync log can say so.
   let stockStateUnverifiedCount = 0;
+  // POS-stock divergences still PENDING for this branch (loaded once per
+  // sync below). For these ids the vendor feed predates the POS push that
+  // created the divergence, so its `in_stock` verdict is NOT written: local
+  // stock (e.g. a staff 86) is preserved until the divergence is cleared.
+  let pendingDivergenceItemIds = new Set<string>();
+  let pendingDivergenceLoadFailed = false;
+  let pendingDivergencePreservedCount = 0;
 
   /**
    * Pre-run catalogue snapshot — ONE paginated read of this branch's products,
@@ -795,6 +803,23 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
   const needsCatalogueSnapshot =
     feedNeedsCurrentStock || (!config.mock.petpoojaPos && items.length > 0);
   if (needsCatalogueSnapshot) await loadCatalogueSnapshot();
+
+  // Load this branch's PENDING POS-stock divergences ONCE per sync, before
+  // any write. A failed load fails CLOSED for stock: every item is treated
+  // as diverged (no vendor `inStock` verdict is written), so uncertainty can
+  // never resurrect a staff 86 — the same direction as the F4 read-failure
+  // handling below. An empty feed needs no fence and costs no read.
+  if (items.length > 0) {
+    try {
+      pendingDivergenceItemIds = await loadPendingPosSyncDivergenceItemIds(branchId);
+    } catch (err: any) {
+      pendingDivergenceLoadFailed = true;
+      console.warn(
+        `[Petpooja Menu Sync] could not read pending POS divergences for branch ${branchId} — preserving local stock for every item this run:`,
+        err?.message || err
+      );
+    }
+  }
 
   // ---------------------------------------------------------------------------
   // Guarded chunked writes. The loop below only BUFFERS payloads; the flush
@@ -998,8 +1023,19 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
     // whatever the doc already says, and a fresh doc stays sellable (a missing
     // `inStock` is sellable by contract). The vendor's explicit 1 / 0 still
     // write, because they do not depend on the previous state.
+    // Pending-divergence fence: the POS has not accepted our local stock
+    // state yet, and this feed was snapshot before that push — an explicit
+    // vendor `in_stock=1` here would overwrite a staff 86 that predates the
+    // snapshot. Like the F4 case below, such items write NO stock verdict
+    // (`merge` preserves the doc's current `inStock`) and are not counted as
+    // a trusted vendor verdict. The `stockVersion`/availability transaction
+    // fence at flush time is unchanged and still guards the other fields.
+    const hasPendingDivergence =
+      pendingDivergenceLoadFailed || pendingDivergenceItemIds.has(rawItemId);
+    if (hasPendingDivergence) pendingDivergencePreservedCount++;
     const stockVerdictIsTrusted =
-      !currentStockReadFailed || (pushStockFlag !== "keep" && pushStockFlag !== "unknown");
+      !hasPendingDivergence &&
+      (!currentStockReadFailed || (pushStockFlag !== "keep" && pushStockFlag !== "unknown"));
     if (!stockVerdictIsTrusted) stockStateUnverifiedCount++;
     else if (inStock) trustedInStockTrueCount++;
 
@@ -1623,6 +1659,13 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       // Items whose snapshot stock was NOT written back because a newer 86
       // write (higher `stockVersion`) landed after the snapshot.
       newerStockWritesPreserved,
+      // Pending POS divergences loaded once for this branch: items whose
+      // vendor `in_stock` verdict was NOT written (local stock preserved
+      // until the divergence is cleared), and whether that load failed
+      // closed (every item preserved) instead of reading the ledger.
+      pendingPosDivergenceCount: pendingDivergenceItemIds.size,
+      pendingPosDivergencePreservedCount: pendingDivergencePreservedCount,
+      pendingPosDivergenceLoadFailed: pendingDivergenceLoadFailed,
       unpricedSkuCount,
       unpricedInStockCount,
       unpricedVariationFlaggedCount,

@@ -1705,7 +1705,14 @@ export async function resolvePetpoojaKotAmbiguity(
       ? options.idempotencyToken.trim().slice(0, 100)
       : null;
 
-  /** States a human may resolve. `accepted_unconfirmed` is the id-less ack. */
+  /**
+   * States a human may resolve. `accepted_unconfirmed` is the id-less ack.
+   * A dead-lettered order (`failed` + `kotSyncFailed`, no POS acceptance) is
+   * resolvable too: staff confirm `printed`, or `retry` re-queues exactly one
+   * deliberate push below. The direct-push guard in `pushOrderToPetpooja`
+   * still refuses to blindly re-POST it until this staff decision clears the
+   * marker — admission here is the ONLY exit from the dead-letter state.
+   */
   const resolvable = (d: any): boolean =>
     d?.petpoojaStatus === "reconciliation_required" ||
     d?.petpoojaSyncStatus === "reconciliation_required" ||
@@ -1713,7 +1720,9 @@ export async function resolvePetpoojaKotAmbiguity(
     d?.petpoojaAcceptedUnrecorded === true ||
     (d?.petpoojaAcceptedNoId === true && !d?.petpoojaOrderId) ||
     d?.petpoojaStatus === "accepted_unconfirmed" ||
-    d?.petpoojaSyncStatus === "accepted_unconfirmed";
+    d?.petpoojaSyncStatus === "accepted_unconfirmed" ||
+    (d?.kotSyncFailed === true &&
+      (d?.petpoojaStatus === "failed" || d?.petpoojaSyncStatus === "failed"));
 
   // A press that lands while THIS resolution is still running is a double tap:
   // answer it with the in-flight outcome instead of a second push (or a
@@ -1810,6 +1819,10 @@ export async function resolvePetpoojaKotAmbiguity(
     petpoojaResolution: resolution,
     petpoojaResolvedBranchId: branchId,
     updatedAt: now,
+    // A staff decision closes the dead-letter generation: its alert markers
+    // must not suppress the alert for a LATER dead-letter of this order.
+    kotDeadLetterAlertAt: null,
+    kotDeadLetterEscalatedAt: null,
   };
 
   // --- printed: keep the acceptance dedupe, the ticket IS at the POS ---------

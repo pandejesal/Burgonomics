@@ -535,7 +535,7 @@ describe('signed late-webhook and scheduler handlers', () => {
     expect(store.docs.get(issuePath).status).toBe('resolved');
     expect(audit()).toHaveLength(1);
   });
-  it('updates the issue only, gates reminders, and does not abort when the alert channel fails', async () => {
+  it('updates the issue only, retries a failed alert next tick, and does not abort when the alert channel fails', async () => {
     seedOrder();
     const instant = PROVIDER + 36_000_000;
     const now = vi.spyOn(Date, 'now').mockReturnValue(instant);
@@ -553,7 +553,47 @@ describe('signed late-webhook and scheduler handlers', () => {
     expect(store.docs.get(orderPath)).toStrictEqual(before);
     const issue = store.docs.get(issuePath);
     expect(issue).toMatchObject({ status: 'open', orderId: ORDER, paymentId: PAY, providerStatus: 'captured', providerCaptured: true, attempts: 3 });
-    expect(store.alert.mock.calls.filter(([, opts]) => opts?.snapshotId === `capture-recovery-issue-${ORDER}`)).toHaveLength(2);
+    // A failed send stamps nothing, so EVERY tick is due again — including the
+    // +30m tick the old pre-send stamp used to suppress for a full day.
+    expect(issue.lastAlertedAtMs).toBeUndefined();
+    expect(store.alert.mock.calls.filter(([, opts]) => opts?.snapshotId === `capture-recovery-issue-${ORDER}`)).toHaveLength(3);
+  });
+  it('stamps lastAlertedAtMs only after a successful sweep alert, then gates the reminder', async () => {
+    seedOrder();
+    const instant = PROVIDER + 36_000_000;
+    const now = vi.spyOn(Date, 'now').mockReturnValue(instant);
+    const tick = (endpoints as Record<string, any>).sweepStuckSettlementCapturesJob;
+    try {
+      await tick.run({});
+      expect(store.docs.get(issuePath).lastAlertedAtMs).toBe(instant);
+      now.mockReturnValue(instant + 1_800_000);
+      await tick.run({});
+    } finally { now.mockRestore(); }
+    expect(store.alert.mock.calls.filter(([, opts]) => opts?.snapshotId === `capture-recovery-issue-${ORDER}`)).toHaveLength(1);
+    expect(store.docs.get(issuePath).lastAlertedAtMs).toBe(instant);
+  });
+  it('month-conflict: a failed alert leaves lastAlertedAtMs unset and the next webhook retries', async () => {
+    seedOrder({ settlementEffectiveAtMs: OLD, settlementCaptureState: 'confirmed_manual', settlementCaptureUnresolved: false });
+    store.docs.set(issuePath, { status: 'resolved' });
+    store.alert.mockRejectedValue(new Error('No alert channel configured'));
+    await withSignedClock(PROVIDER, async () => {
+      expect((await signedWebhook('evt_conflict_fail_1', PROVIDER)).status).toBe(200);
+      expect(store.docs.get(issuePath)).toMatchObject({ status: 'conflict', conflict: { manualMonthKey: M, webhookMonthKey: N } });
+      expect(store.docs.get(issuePath).lastAlertedAtMs).toBeUndefined();
+      expect((await signedWebhook('evt_conflict_fail_2', PROVIDER)).status).toBe(200);
+    });
+    expect(store.docs.get(issuePath).lastAlertedAtMs).toBeUndefined();
+    expect(store.alert.mock.calls.filter(([, opts]) => opts?.snapshotId === `capture-month-conflict-${ORDER}-${PAY}`)).toHaveLength(2);
+  });
+  it('month-conflict: a successful alert stamps lastAlertedAtMs after the send', async () => {
+    seedOrder({ settlementEffectiveAtMs: OLD, settlementCaptureState: 'confirmed_manual', settlementCaptureUnresolved: false });
+    store.docs.set(issuePath, { status: 'resolved' });
+    await withSignedClock(PROVIDER, async () => {
+      expect((await signedWebhook('evt_conflict_ok', PROVIDER)).status).toBe(200);
+    });
+    expect(store.docs.get(issuePath)).toMatchObject({ status: 'conflict', conflict: { manualMonthKey: M, webhookMonthKey: N } });
+    expect(store.docs.get(issuePath).lastAlertedAtMs).toBe(PROVIDER + 1000);
+    expect(store.alert.mock.calls.filter(([, opts]) => opts?.snapshotId === `capture-month-conflict-${ORDER}-${PAY}`)).toHaveLength(1);
   });
   it('a signed webhook wins while the manual provider fetch is in flight', async () => {
     seedOrder();

@@ -412,6 +412,222 @@ async function persistLateCaptureRefundFailure(args: {
 }
 
 /**
+ * Persist a gateway-ACCEPTED but unsettled (`pending`) refund as a resumable
+ * recovery lane. Unlike a failure, the money may still land on its own (the
+ * `refund.processed` webhook settles it), so the lane is `refund_pending` —
+ * labelled at the sweep's own attempt scale (`attempts + offset`, capped at
+ * the gate budget) exactly like the failure lane — and the capture is parked
+ * `needs_review` plus queued as a PENDING staff row in the Refunds console.
+ * If the bank later fails the pending refund, the lane is still there for the
+ * sweep to resume (same `latecap_` identity, see
+ * `originalLateCaptureRefundIdentityOf`) or for staff to settle by hand;
+ * without this seed the pending branch was alert-and-forget.
+ */
+async function persistLateCaptureRefundPending(args: {
+  orderRef: any;
+  input: LateCaptureRefundInput;
+  kind: "expiry" | "customer_cancelled_before_acceptance";
+  attempts: number;
+  refundId: string;
+}): Promise<void> {
+  const now = Date.now();
+  const lastError = args.refundId
+    ? `gateway_pending:${args.refundId}`.slice(0, 300)
+    : "gateway_pending";
+  await args.orderRef.set(
+    {
+      lateCaptureRefundRetry: {
+        razorpayPaymentId: args.input.razorpayPaymentId,
+        attempts: args.attempts,
+        maxAttempts: LATE_CAPTURE_REFUND_MAX_ATTEMPTS,
+        state: "refund_pending",
+        lastError,
+        pendingRefundId: args.refundId || null,
+        updatedAt: now,
+      },
+      captureFulfillment: {
+        state: "refund_pending",
+        paymentId: args.input.razorpayPaymentId,
+        atMs: now,
+        attempts: Math.min(
+          args.attempts + LATE_CAPTURE_GATE_ATTEMPT_OFFSET,
+          LATE_CAPTURE_GATE_BUDGET
+        ),
+        detail:
+          args.kind === "expiry"
+            ? "late_capture_after_expiry"
+            : "late_capture_after_customer_cancel",
+        reason: "capture_after_expiry",
+        refundId: args.refundId || null,
+        lastError,
+      },
+      captureFulfillmentState: "refund_pending",
+    },
+    { merge: true }
+  );
+  await db
+    .collection("unmatched_payments")
+    .doc(`ump_term_${args.input.razorpayPaymentId}`)
+    .set(
+      {
+        lateCaptureRefundAttempts: args.attempts,
+        lateCaptureRefundMaxAttempts: LATE_CAPTURE_REFUND_MAX_ATTEMPTS,
+        lateCaptureRefundRetryState: "refund_pending",
+        lateCaptureRefundPendingRefundId: args.refundId || null,
+        lateCaptureRefundLastError: lastError,
+      },
+      { merge: true }
+    );
+}
+
+/**
+ * The durable staff surface for a gateway-pending late-capture refund: one
+ * PENDING row in the Refunds console (`refunds/refund_cancel_<order>`, the
+ * same deterministic id the cancel-obligation queue uses). Written directly
+ * rather than through `ensureCancelledPaidRefundObligation`, whose plan
+ * stands down once the pending refund's ledger reservation reads as
+ * refunded — exactly the state where a human still needs a row if the bank
+ * later fails it. An existing human-decided row is never touched; an existing
+ * machine row is enriched, never re-decided. Never throws: the park row and
+ * the recovery lane above are already durable if this write fails.
+ */
+async function queueLateCapturePendingReviewRow(args: {
+  orderId: string;
+  razorpayPaymentId: string;
+  capturedPaise: number;
+  branchId?: unknown;
+  refundId: string;
+}): Promise<void> {
+  try {
+    const { cancelRefundRequestId } = await import("../orders/cancelRefundObligation");
+    const rowId = cancelRefundRequestId(args.orderId);
+    const ref = db.collection("refunds").doc(rowId);
+    const snap = await ref.get();
+    const existing = snap?.exists ? ((snap.data() || {}) as Record<string, any>) : null;
+    if (existing) {
+      const status = String(existing.status || "").toUpperCase();
+      if (
+        status === "COMPLETED" ||
+        status === "REJECTED" ||
+        status === "WITHDRAWN" ||
+        status === "APPROVED" ||
+        status === "PROCESSING" ||
+        status === "IN_PROGRESS"
+      ) {
+        return;
+      }
+      await ref.set(
+        {
+          gatewayStatus: "pending",
+          gatewayRefundId: args.refundId || null,
+          lateCapturePendingRefundId: args.refundId || null,
+          updatedAt: Date.now(),
+        },
+        { merge: true }
+      );
+      return;
+    }
+    const amountUnknown = !(args.capturedPaise > 0);
+    await ref.set(
+      {
+        id: rowId,
+        orderId: args.orderId,
+        paymentId: args.razorpayPaymentId,
+        razorpayPaymentId: args.razorpayPaymentId,
+        branchId: args.branchId ?? null,
+        amountPaise: amountUnknown ? null : args.capturedPaise,
+        capturedPaise: amountUnknown ? null : args.capturedPaise,
+        ...(amountUnknown ? { amountUnknown: true } : {}),
+        currency: "INR",
+        reason: "LATE_CAPTURE_REFUND_PENDING_REVIEW",
+        detail:
+          "Late-capture refund accepted as pending at the gateway but not settled — chase settlement or refund manually if it fails.",
+        status: "PENDING",
+        source: "order_cancel",
+        ownership: "machine",
+        processedBy: null,
+        gatewayStatus: "pending",
+        gatewayRefundId: args.refundId || null,
+        lateCapturePendingRefundId: args.refundId || null,
+        alertAttempts: 0,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      },
+      { merge: true }
+    );
+  } catch (err: any) {
+    console.warn(
+      `[LateCapture] pending-refund review row failed for ${args.razorpayPaymentId}:`,
+      err?.message || err
+    );
+  }
+}
+
+/**
+ * The ORIGINAL late-capture refund identity when this payment's compensation
+ * was minted by `refundLateCaptureOnCancelledOrder` (identity
+ * `latecap_<order>_<payment>`), or null when it was minted by the
+ * unfulfillable lane (`unful_<order>_<payment>`).
+ *
+ * The recovery sweep resumes EVERY owed lane through
+ * `refundUnfulfillableCapture`, which minted its own `unful_` identity. For a
+ * lane seeded by a late capture whose gateway attempt ended UNCERTAIN (lost
+ * response, 5xx), `autoRefund` retains the outstanding claim under the
+ * `latecap_` identity and REFUSES any different key, so every sweep resume
+ * was refused — and each refusal still burned a lane attempt. Resuming under
+ * the original identity (and the original reason string, which `autoRefund`
+ * payload-checks on a same-identity replay) makes the resume a same-key
+ * replay the gateway dedupes, instead of a guaranteed refusal.
+ */
+function originalLateCaptureRefundIdentityOf(
+  order: any,
+  orderId: string,
+  razorpayPaymentId: string
+): { requestId: string; reason: string } | null {
+  if (!order || typeof order !== "object") return null;
+  const requestId = lateCaptureRefundRequestId(orderId, razorpayPaymentId);
+  const claimRequestId =
+    typeof order.refundActiveClaim?.requestId === "string" && order.refundActiveClaim.requestId
+      ? order.refundActiveClaim.requestId
+      : typeof order.refundClaimedRequestId === "string" && order.refundClaimedRequestId
+        ? order.refundClaimedRequestId
+        : null;
+  const rawGate =
+    order.captureFulfillment &&
+    typeof order.captureFulfillment === "object" &&
+    !Array.isArray(order.captureFulfillment)
+      ? order.captureFulfillment
+      : null;
+  const gateDetail = typeof rawGate?.detail === "string" ? rawGate.detail : "";
+  const keyedReceipts =
+    order.refundKeyedReceipts &&
+    typeof order.refundKeyedReceipts === "object" &&
+    !Array.isArray(order.refundKeyedReceipts)
+      ? Object.values(order.refundKeyedReceipts)
+      : [];
+  const isLateCaptureOrigin =
+    claimRequestId === requestId ||
+    keyedReceipts.includes(requestId) ||
+    lateCaptureRefundRetryOf(order, razorpayPaymentId) !== null ||
+    (rawGate?.paymentId === razorpayPaymentId && gateDetail.startsWith("late_capture_"));
+  if (!isLateCaptureOrigin) return null;
+  const claimReason =
+    typeof order.refundActiveClaim?.reason === "string" && order.refundActiveClaim.reason
+      ? order.refundActiveClaim.reason
+      : typeof order.refundClaimedReason === "string" && order.refundClaimedReason
+        ? order.refundClaimedReason
+        : null;
+  return {
+    requestId,
+    reason:
+      claimReason ??
+      (gateDetail === "late_capture_after_customer_cancel"
+        ? `Automatic refund — payment captured after the customer cancelled before the kitchen accepted the order (order ${orderId})`
+        : `Automatic refund — payment captured after the order expired unpaid (order ${orderId})`),
+  };
+}
+
+/**
  * A success after earlier failures must retire the recovery lane it seeded:
  * left in `refund_failed`, the sweep would resume a refund that already
  * landed. Only touches the lane when it (or our retry record) is keyed to
@@ -685,6 +901,40 @@ export async function refundLateCaptureOnCancelledOrder(
     // compensation when the bank later failed that refund (no sweep resumes a
     // terminal lane). Keep the lane and report a non-terminal outcome.
     if (String((result as any)?.status || "").toLowerCase() === "pending") {
+      // Seed the resumable lane BEFORE returning: park the capture, persist
+      // `refund_pending` against this payment (payment id + attempt count) so
+      // the recovery sweep can resume it if the bank later fails the refund,
+      // and queue the durable staff review row. Alert-and-return alone left
+      // no lane for that failure to be retried from.
+      const pendingAttempts = priorAttempts.attempts + 1;
+      await parkLateCapture(
+        input,
+        "late_capture_refund_pending",
+        refundId
+          ? `gateway refund ${refundId} accepted as pending; not settled yet`
+          : "gateway refund accepted as pending; not settled yet"
+      );
+      try {
+        await persistLateCaptureRefundPending({
+          orderRef,
+          input,
+          kind: plan.kind,
+          attempts: pendingAttempts,
+          refundId,
+        });
+      } catch (persistErr: any) {
+        console.warn(
+          `[LateCapture] pending-refund lane persist failed for ${razorpayPaymentId}:`,
+          persistErr?.message || persistErr
+        );
+      }
+      await queueLateCapturePendingReviewRow({
+        orderId,
+        razorpayPaymentId,
+        capturedPaise,
+        branchId: freshOrder.branchId,
+        refundId,
+      });
       await captureErrorSnapshot({
         source: "payments",
         severity: "medium",
@@ -696,6 +946,8 @@ export async function refundLateCaptureOnCancelledOrder(
         refunded: false,
         reason: "refund_refused",
         detail: "gateway accepted the refund as pending; not settled yet",
+        parkReason: "late_capture_refund_pending",
+        refundAttempts: pendingAttempts,
       };
     }
     // Retire any recovery lane seeded by an earlier failure: the money has
@@ -945,16 +1197,30 @@ export async function refundUnfulfillableCapture(
     return { refunded: false, detail: err?.message || String(err) };
   }
 
+  // A sweep resume of a lane seeded by the late-capture path must reuse THAT
+  // path's identity (`latecap_…`) and reason: after an uncertain failure the
+  // outstanding claim lives under `latecap_…`, and `autoRefund` refuses a
+  // different key outright — burning the attempt budget on a guaranteed
+  // refusal. A genuine first-pass unfulfillable capture keeps `unful_…`.
+  const lateCaptureOrigin = originalLateCaptureRefundIdentityOf(
+    order,
+    orderId,
+    razorpayPaymentId
+  );
   try {
     const result: any = await autoRefund({
       orderId,
       razorpayPaymentId,
-      reason: `Automatic refund — order could not be fulfilled (${input.reason})`,
+      reason:
+        lateCaptureOrigin?.reason ??
+        `Automatic refund — order could not be fulfilled (${input.reason})`,
       // Same deterministic identity shape as the expiry path, but scoped to the
       // fulfilment failure so the two lanes can never collide on one payment.
-      refundRequestId: `unful_${String(orderId).replace(/[^A-Za-z0-9_-]/g, "")}_${String(
-        razorpayPaymentId
-      ).replace(/[^A-Za-z0-9_-]/g, "")}`.slice(0, 120),
+      refundRequestId:
+        lateCaptureOrigin?.requestId ??
+        `unful_${String(orderId).replace(/[^A-Za-z0-9_-]/g, "")}_${String(
+          razorpayPaymentId
+        ).replace(/[^A-Za-z0-9_-]/g, "")}`.slice(0, 120),
     });
     const refundId = typeof result?.id === "string" ? result.id : "";
     const reused = result?.reused === true;
@@ -963,6 +1229,82 @@ export async function refundUnfulfillableCapture(
     // write the terminal `refunded` gate, so a later bank failure could never
     // be retried.
     if (String((result as any)?.status || "").toLowerCase() === "pending") {
+      // Same rule as the cancelled-order lane: never alert-and-return on a
+      // pending acceptance. Park the capture durably and (re)seed the
+      // `refund_pending` lane with this payment id, preserving the caller's
+      // gate detail/reason/attempts, so a later bank failure is resumable
+      // from the sweep. A late-capture-origin resume additionally refreshes
+      // its retry record and staff review row under the original identity.
+      await parkLateCapture(
+        input,
+        `unfulfillable_${input.reason}_refund_pending`,
+        refundId
+          ? `gateway refund ${refundId} accepted as pending; not settled yet`
+          : "gateway refund accepted as pending; not settled yet"
+      );
+      try {
+        const freshSnap = await orderRef.get();
+        const fresh = ((freshSnap.exists ? freshSnap.data() : null) || {}) as Record<
+          string,
+          any
+        >;
+        const freshGate = captureGateOf(fresh, razorpayPaymentId);
+        const rawFreshGate =
+          fresh.captureFulfillment &&
+          typeof fresh.captureFulfillment === "object" &&
+          !Array.isArray(fresh.captureFulfillment)
+            ? fresh.captureFulfillment
+            : null;
+        const now = Date.now();
+        await orderRef.set(
+          {
+            captureFulfillment: {
+              state: "refund_pending",
+              paymentId: razorpayPaymentId,
+              atMs: now,
+              attempts: freshGate?.attempts ? freshGate.attempts : 1,
+              detail:
+                (typeof rawFreshGate?.detail === "string" && rawFreshGate.detail) ||
+                input.detail ||
+                input.reason,
+              reason:
+                (typeof rawFreshGate?.reason === "string" && rawFreshGate.reason) ||
+                input.reason,
+              refundId: refundId || null,
+              lastError: refundId
+                ? `gateway_pending:${refundId}`.slice(0, 300)
+                : "gateway_pending",
+            },
+            captureFulfillmentState: "refund_pending",
+          },
+          { merge: true }
+        );
+        if (lateCaptureOrigin) {
+          const prior = priorLateCaptureRefundAttempts(fresh, razorpayPaymentId);
+          await persistLateCaptureRefundPending({
+            orderRef,
+            input,
+            kind:
+              rawFreshGate?.detail === "late_capture_after_customer_cancel"
+                ? "customer_cancelled_before_acceptance"
+                : "expiry",
+            attempts: prior.attempts + 1,
+            refundId,
+          });
+          await queueLateCapturePendingReviewRow({
+            orderId,
+            razorpayPaymentId,
+            capturedPaise,
+            branchId: fresh.branchId,
+            refundId,
+          });
+        }
+      } catch (persistErr: any) {
+        console.warn(
+          `[LateCapture] unfulfillable pending-refund lane persist failed for ${razorpayPaymentId}:`,
+          persistErr?.message || persistErr
+        );
+      }
       await captureErrorSnapshot({
         source: "payments",
         severity: "medium",

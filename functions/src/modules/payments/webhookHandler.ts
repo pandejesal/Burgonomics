@@ -113,15 +113,22 @@ function safeEventDocId(prefix: string, eventId: string): string {
 async function settleCouponForTerminalCapture(
   orderId: string,
   orderData: Record<string, any> | null | undefined,
-  razorpayPaymentId: string
+  razorpayPaymentId: string,
+  refundProven: boolean
 ): Promise<void> {
+  // Only a PROVEN refund (late-capture helper `refunded:true`, a `refunded`
+  // gate outcome/state, or an already-REFUNDED settled order) may release the
+  // slot. Pending/failed/ineligible-and-queued refunds keep it `reserved`.
+  if (!refundProven) return;
   try {
     const { settleCouponOnTerminalRefund } = await import("../coupons/couponAuthority");
     const intentId =
       typeof orderData?.couponIntentId === "string" ? orderData.couponIntentId : "";
     // Total: an order with no coupon redemption settles as "none" without a
     // write, so no extra guard read is needed here.
-    await settleCouponOnTerminalRefund(orderId, intentId || undefined);
+    await settleCouponOnTerminalRefund(orderId, intentId || undefined, Date.now(), {
+      refundProven: true,
+    });
   } catch (err: any) {
     await captureErrorSnapshot({
       source: "payments",
@@ -1047,7 +1054,10 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           await settleCouponForTerminalCapture(
             orderId,
             orderData,
-            String(razorpayPaymentId || paymentEntity?.id || "unknown")
+            String(razorpayPaymentId || paymentEntity?.id || "unknown"),
+            captureFulfillment.outcome === "refunded" ||
+              (captureFulfillment.outcome === "already_compensated" &&
+                captureFulfillment.state === "refunded")
           );
           res.status(200).json({ status: "captured_unfulfillable" });
           return;
@@ -1508,10 +1518,15 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           // expiry worker, which never frees a slot the gateway may capture.
           const freshStatus = orderStatusCode(freshOrder);
           if (freshStatus === "CANCELLED" || freshStatus === "REFUNDED") {
+            // NOT status alone: CANCELLED settles only when the late-capture
+            // helper proved `refunded:true`; a pending/failed/ineligible
+            // (staff-queued) refund keeps the slot reserved. REFUNDED is the
+            // already-settled guard and stays proven.
             await settleCouponForTerminalCapture(
               orderId,
               freshOrder,
-              String(razorpayPaymentId || paymentEntity?.id || "unknown")
+              String(razorpayPaymentId || paymentEntity?.id || "unknown"),
+              lateCaptureRefunded || freshStatus === "REFUNDED"
             );
           }
         }

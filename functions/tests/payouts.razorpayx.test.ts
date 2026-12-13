@@ -487,6 +487,17 @@ describe("RazorpayX franchise payouts", () => {
     });
     expect((res.payout.beneficiary as any).accountNumber).toBeUndefined();
 
+    // Canonical 730-day retention stamp on the payout audit writer's payload.
+    const payoutAudits = Object.entries(savedDocs).filter(
+      ([path, data]) => path.startsWith("admin_audit_logs/") && (data as any)?.action === "payout_initiated"
+    );
+    expect(payoutAudits).toHaveLength(1);
+    const payoutAuditRow: any = (payoutAudits[0] as any)[1];
+    expect(payoutAuditRow.expiresAt).toBeInstanceOf(Date);
+    const retentionMs = 730 * 24 * 60 * 60 * 1000;
+    expect(payoutAuditRow.expiresAt.getTime()).toBeGreaterThan(Date.now() + retentionMs - 60_000);
+    expect(payoutAuditRow.expiresAt.getTime()).toBeLessThanOrEqual(Date.now() + retentionMs);
+
     // Concurrent replay while a payout is still in "claimed" status (before POST /v1/payouts finishes)
     const stmtId2 = seedStatement({
       id: `${BRANCH}_2026-10_v001`,

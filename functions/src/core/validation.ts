@@ -181,6 +181,15 @@ export const disposeRefundSchema = z.object({
 export const listRefundsSchema = z.object({
   branchId: nonEmptyString.max(128).optional(),
   status: z.enum(["PENDING", "COMPLETED", "FAILED", "REJECTED", "WITHDRAWN"]).optional(),
+  // Server-side paging: the cursor is a Firestore document id (never a path).
+  cursor: z
+    .string()
+    .regex(/^[A-Za-z0-9_-]{1,128}$/, "Invalid cursor")
+    .optional(),
+  statuses: z
+    .array(z.enum(["PENDING", "COMPLETED", "FAILED", "REJECTED", "WITHDRAWN"]))
+    .max(6)
+    .optional(),
   limit: z.number().int().positive().max(200).optional(),
 });
 

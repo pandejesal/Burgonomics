@@ -684,6 +684,13 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
                   // 'pending_retry' after dead-lettering.
                   petpoojaSyncStatus: "failed",
                   kotSyncFailed: true,
+                  // Dead-letter generation stamp + alert markers reset: the
+                  // POS-pending alert lane keys its one branch alert + one
+                  // escalation off these, and a stale marker from a previous
+                  // generation must never suppress this generation's alert.
+                  kotSyncFailedAt: FieldValue.serverTimestamp(),
+                  kotDeadLetterAlertAt: null,
+                  kotDeadLetterEscalatedAt: null,
                   updatedAt: FieldValue.serverTimestamp(),
                 },
                 { merge: true }
@@ -758,17 +765,48 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
             );
             continue;
           }
-          try {
-            await dispatchFCM({
-              topic: `branch_${branchId}_orders`,
-              title: "KOT sync failed - enter manually",
-              body: `Order #${doc.id.substring(0, 6)} is confirmed but POS sync failed after retries. Enter the KOT in Petpooja by hand.`,
-              data: { type: "kot_sync_failed", orderId: doc.id },
-              purpose: "operational",
-              actor: { trusted: true },
-            });
-          } catch (fcmErr: any) {
-            logger.warn("[Petpooja Retry Worker] KOT-failed branch alert failed:", fcmErr?.message || fcmErr);
+          // Bounded retry with exponential backoff (250ms, 500ms). Only an
+          // explicit `false` (or a throw) counts as undelivered; on success
+          // the durable `kotDeadLetterAlertAt` marker is written so the
+          // POS-pending alert lane does not re-alert for this generation.
+          // If every attempt fails the marker stays null and that lane
+          // retries the branch alert on its next tick — the alert is never
+          // silently lost with a single fire-and-forget dispatch.
+          let alertDelivered = false;
+          for (let attempt = 0; attempt < 3 && !alertDelivered; attempt++) {
+            try {
+              const res: any = await dispatchFCM({
+                topic: `branch_${branchId}_orders`,
+                title: "KOT sync failed - enter manually",
+                body: `Order #${doc.id.substring(0, 6)} is confirmed but POS sync failed after retries. Open the order to retry the push or confirm it printed.`,
+                data: { type: "kot_sync_failed", orderId: doc.id },
+                purpose: "operational",
+                actor: { trusted: true },
+              });
+              alertDelivered = res !== false;
+            } catch (fcmErr: any) {
+              logger.warn(
+                `[Petpooja Retry Worker] KOT-failed branch alert attempt ${attempt + 1} failed:`,
+                fcmErr?.message || fcmErr
+              );
+            }
+            if (!alertDelivered && attempt < 2) {
+              await new Promise((r) => setTimeout(r, 250 * 2 ** attempt));
+            }
+          }
+          if (alertDelivered) {
+            try {
+              await doc.ref.set({ kotDeadLetterAlertAt: Date.now() }, { merge: true });
+            } catch (markerErr: any) {
+              logger.warn(
+                "[Petpooja Retry Worker] dead-letter alert marker write failed (alert lane will retry):",
+                markerErr?.message || markerErr
+              );
+            }
+          } else {
+            logger.warn(
+              `[Petpooja Retry Worker] KOT-failed branch alert undelivered for order ${doc.id} — kotDeadLetterAlertAt left null for the POS-pending alert lane to retry`
+            );
           }
         }
         failedCount++;

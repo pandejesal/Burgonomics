@@ -21,6 +21,8 @@ import { TRUSTED_SERVER_ACTOR } from "../notifications/sendGate";
  * retries, so an operator alert is its only safety net) and writes
  * idempotency markers. The accepted-but-id-less state is never retried (that
  * would print a duplicate KOT), so an operator alert is its only safety net.
+ * Dead-lettered orders (`failed` + `kotSyncFailed`) join the same lane with
+ * their own markers: one branch alert, one bounded escalation, no re-push.
  */
 
 export const POS_PENDING_ALERT_MS = 2 * 60 * 1000;
@@ -63,7 +65,36 @@ const ALERT_STATUSES = [
   "accepted_unconfirmed",
   "blocked_configuration",
   "reconciliation_required",
+  // Dead-lettered KOTs (retries exhausted in petpooja.scheduler.ts). Scanned
+  // here but ONLY alerted when `kotSyncFailed === true`; a bare `failed`
+  // status with no dead-letter marker is not this lane's work.
+  "failed",
 ] as const;
+
+/**
+ * A dead-lettered order: retries exhausted, `failed` + `kotSyncFailed`, and
+ * no POS acceptance. It owes staff a retry-or-print decision, not another
+ * automatic push — so it gets its OWN durable alert markers
+ * (`kotDeadLetterAlertAt` / `kotDeadLetterEscalatedAt`), because the generic
+ * 2m/5m markers may already have fired (and been consumed) while the order
+ * was still `pending_retry`, long before it dead-lettered.
+ */
+function isDeadLetteredKot(order: any): boolean {
+  return (
+    order?.kotSyncFailed === true &&
+    (order?.petpoojaStatus === "failed" || order?.petpoojaSyncStatus === "failed")
+  );
+}
+
+/** When the order dead-lettered (scheduler stamps `kotSyncFailedAt`). */
+function deadLetterAtMs(order: any): number {
+  return (
+    timestampMs(order?.kotSyncFailedAt) ||
+    timestampMs(order?.kotDeadLetterAt) ||
+    timestampMs(order?.updatedAt) ||
+    paidAtMs(order)
+  );
+}
 
 type AlertStatus = (typeof ALERT_STATUSES)[number];
 
@@ -164,6 +195,21 @@ async function scanStatus(
 
 /** True when this doc still owes the given stage to its staff. */
 function needsStage(order: any, stage: "2m" | "5m", now: number): boolean {
+  // Dead-letter lane: one branch alert, then ONE bounded escalation 5 minutes
+  // after that alert — keyed on its own markers, inside the same 24h horizon
+  // (from the dead-letter time) as every other stage.
+  if (isDeadLetteredKot(order)) {
+    const at = deadLetterAtMs(order);
+    if (!at || now < at || now - at > POS_PENDING_ALERT_MAX_AGE_MS) return false;
+    if (stage === "2m") return !order.kotDeadLetterAlertAt;
+    const alertedAt = timestampMs(order.kotDeadLetterAlertAt);
+    return (
+      alertedAt > 0 &&
+      now - alertedAt >= POS_PENDING_ESCALATION_MS &&
+      !order.kotDeadLetterEscalatedAt &&
+      now - at <= POS_PENDING_ALERT_MAX_AGE_MS
+    );
+  }
   const paidAt = paidAtMs(order);
   if (!paidAt) return false;
   const age = now - paidAt;
@@ -181,10 +227,13 @@ function needsStage(order: any, stage: "2m" | "5m", now: number): boolean {
 /** True when this doc could still owe this worker an alert (alert eligibility). */
 function isAlertCandidate(order: any): boolean {
   if (!order || order.petpoojaOrderId) return false;
+  // The `failed` scan is dead-letter-only: a failed status without the
+  // `kotSyncFailed` marker never alerts here.
+  if (order.petpoojaStatus === "failed" && !isDeadLetteredKot(order)) return false;
   if (!hasPosObligation(order)) return false;
   const branchId = typeof order.branchId === "string" ? order.branchId.trim() : "";
   if (!branchId) return false;
-  return paidAtMs(order) > 0;
+  return paidAtMs(order) > 0 || deadLetterAtMs(order) > 0;
 }
 
 /**
@@ -313,6 +362,67 @@ export async function posPendingAlertsWorker(): Promise<{
         ? order.branchId.trim()
         : "";
     if (!branchId) continue;
+
+    // Dead-letter lane: alert branch once (durable `kotDeadLetterAlertAt`
+    // marker, written ONLY after the transport accepts, so a failed dispatch
+    // is retried next tick), then ONE bounded escalation to branch + staff
+    // topic after POS_PENDING_ESCALATION_MS. Never auto-retries the KOT.
+    if (isDeadLetteredKot(order)) {
+      if (!owesAnyStage(order, now)) continue;
+      const label = orderLabel(order, doc.id);
+      if (!order.kotDeadLetterAlertAt) {
+        const ok = await dispatchFCM({
+          topic: `branch_${branchId}_orders`,
+          title: "POS ticket failed — retry or print needed",
+          body: `${label}: the Petpooja KOT failed after retries and no ticket is confirmed at the POS. Open the order to retry the push or confirm it printed.`,
+          data: {
+            type: "kot_sync_failed",
+            orderId: doc.id,
+            branchId,
+            stage: "dead_letter",
+          },
+          purpose: "operational",
+          actor: TRUSTED_SERVER_ACTOR,
+        });
+        if (ok) {
+          await doc.ref.set({ kotDeadLetterAlertAt: Date.now() }, { merge: true });
+          alerts2m++;
+        }
+        continue;
+      }
+      const branchOk = await dispatchFCM({
+        topic: `branch_${branchId}_orders`,
+        title: "ESCALATION: POS ticket still failed",
+        body: `${label}: the Petpooja KOT is dead-lettered and still unresolved. Open the order to retry the push or confirm it printed.`,
+        data: {
+          type: "kot_sync_failed",
+          orderId: doc.id,
+          branchId,
+          stage: "dead_letter_escalation",
+        },
+        purpose: "operational",
+        actor: TRUSTED_SERVER_ACTOR,
+      });
+      const escalationOk = await dispatchFCM({
+        topic: "tickets_escalated",
+        title: "POS ticket failed escalation",
+        body: `${label} at ${branchId}: Petpooja KOT dead-lettered and unresolved.`,
+        data: {
+          type: "kot_sync_failed",
+          orderId: doc.id,
+          branchId,
+          stage: "dead_letter_escalation",
+        },
+        purpose: "operational",
+        actor: TRUSTED_SERVER_ACTOR,
+      });
+      if (branchOk || escalationOk) {
+        await doc.ref.set({ kotDeadLetterEscalatedAt: Date.now() }, { merge: true });
+        escalations5m++;
+      }
+      continue;
+    }
+    if (order.petpoojaStatus === "failed") continue;
 
     const paidAt = paidAtMs(order);
     if (!paidAt) continue;

@@ -1651,6 +1651,62 @@ describe("COUPON — commit only a capture that will be fulfilled", () => {
     });
   });
 
+  it("webhook: cancelled capture + pending (staff-queued) refund keeps coupon reserved; refunded:true releases it", async () => {
+    // Pending: staff-cancelled => helper queues a PENDING refund, refunded:false.
+    const pendId = "ord_cp_cancel_pend";
+    seedOrder(pendId, {
+      pricing: { grandTotal: 250, split: { branchTransferPaise: 25000 } },
+      couponIntentId: `intent_${pendId}`,
+      status: { code: "CANCELLED", label: "Cancelled", kind: "cancelled", terminal: true },
+      cancellationReason: "Customer called it off",
+      cancelledFromStatus: "CONFIRMED",
+      petpoojaCancelRequestedBy: "staff@burgonomics.in",
+      payment: { method: "online", label: "Pay Online", status: "pending" },
+    });
+    seedIntent(`intent_${pendId}`, {
+      razorpayOrderId: "rzp_cp_cancel_pend",
+      orderId: pendId,
+      amountPaise: 25000,
+      pricing: { grandTotal: 250, loyaltyDiscount: 0, split: { branchTransferPaise: 25000 } },
+    });
+    seedCouponState(pendId, "rzp_cp_cancel_pend");
+    const pendPayload = capturedPayload(pendId, "rzp_cp_cancel_pend", "pay_cp_cancel_pend", 25000);
+    const pendCall = mockReqRes(pendPayload, signWebhook(JSON.stringify(pendPayload)));
+    await handleRazorpayWebhook(pendCall.req, pendCall.res);
+    expect(pendCall.out().statusCode).toBe(200);
+    expect(anyRefundPost()).toBe(0);
+    expect(docOf(`refunds/refund_cancel_${pendId}`)).toMatchObject({ status: "PENDING" });
+    // Not proven refunded: slot must stay reserved, never released/committed.
+    expect(docOf(`coupon_redemptions/${pendId}`).status).toBe("reserved");
+    expect(docOf(`coupon_stats/${CODE}`).committed).toBe(0);
+
+    // Proven: expiry-cancelled => helper refunded:true => slot released.
+    const doneId = "ord_cp_cancel_done";
+    seedOrder(doneId, {
+      pricing: { grandTotal: 250, split: { branchTransferPaise: 25000 } },
+      couponIntentId: `intent_${doneId}`,
+      payment: { method: "online", label: "Pay Online", status: "pending" },
+      paymentStatus: "pending",
+      status: { code: "CANCELLED", label: "Cancelled", kind: "cancelled", terminal: true },
+      cancellationReason: "payment_not_completed",
+      cancelledFromStatus: "PLACED",
+    });
+    seedIntent(`intent_${doneId}`, {
+      razorpayOrderId: "rzp_cp_cancel_done",
+      orderId: doneId,
+      amountPaise: 25000,
+      pricing: { grandTotal: 250, loyaltyDiscount: 0, split: { branchTransferPaise: 25000 } },
+    });
+    seedCouponState(doneId, "rzp_cp_cancel_done");
+    const donePayload = capturedPayload(doneId, "rzp_cp_cancel_done", "pay_cp_cancel_done", 25000);
+    const doneCall = mockReqRes(donePayload, signWebhook(JSON.stringify(donePayload)));
+    await handleRazorpayWebhook(doneCall.req, doneCall.res);
+    expect(doneCall.out().statusCode).toBe(200);
+    expect(anyRefundPost()).toBe(1);
+    expect(docOf(`coupon_redemptions/${doneId}`).status).toBe("released");
+    expect(docOf(`coupon_redemptions/${doneId}`).releaseReason).toBe("capture_refunded_terminal");
+  });
+
   it("webhook: an 86'd capture is refunded and the coupon is NOT burned", async () => {
     const orderId = "ord_cp_86_w";
     const gatewayOrderId = "rzp_cp_86_w";

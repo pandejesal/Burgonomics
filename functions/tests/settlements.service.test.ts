@@ -498,6 +498,12 @@ describe("markSettlementPaid", () => {
         (data as any)?.action === "settlement_marked_paid"
     );
     expect(markAudits).toHaveLength(1);
+    // Canonical 730-day retention stamp on every audit writer's payload.
+    const auditRow: any = (markAudits[0] as any)[1];
+    expect(auditRow.expiresAt).toBeInstanceOf(Date);
+    const retentionMs = 730 * 24 * 60 * 60 * 1000;
+    expect(auditRow.expiresAt.getTime()).toBeGreaterThan(Date.now() + retentionMs - 60_000);
+    expect(auditRow.expiresAt.getTime()).toBeLessThanOrEqual(Date.now() + retentionMs);
   });
 
   it("N1: refuses a second payment on an already-paid statement", async () => {

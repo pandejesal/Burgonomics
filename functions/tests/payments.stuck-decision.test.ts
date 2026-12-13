@@ -555,6 +555,173 @@ describe("stuck DECISION escalation (checking / fulfillable)", () => {
     }
   });
 
+  it("a `sending` alert is potentially deliverable: recovery queues+sends the follow-up, never superseded", async () => {
+    seedOrder("ord_sending", "fulfillable");
+    docs.set("orders/ord_sending", {
+      ...orderOf("ord_sending"),
+      captureStall: {
+        paymentId: "pay_ord_sending",
+        gateState: "fulfillable",
+        failedAttempts: 13,
+        firstFailureAtMs: Date.now() - CAPTURE_STALL_ESCALATE_AFTER_MS - 60_000,
+        lastFailureAtMs: Date.now(),
+        escalatedAtMs: Date.now() - 60_000,
+      },
+    });
+    docs.set("unmatched_payments/ump_gate_pay_ord_sending", {
+      eventId: "gate_pay_ord_sending",
+      orderId: "ord_sending",
+      razorpayPaymentId: "pay_ord_sending",
+      claimedOrderId: "ord_sending",
+      amount: null,
+      currency: "INR",
+      status: "needs_review",
+      reason: "capture_decision_stuck",
+      gateState: "fulfillable",
+      attempts: 13,
+      staffAction: "confirm_or_refund_manually",
+      receivedAt: "MOCK_TS",
+      alertDelivery: {
+        state: "sending",
+        attempts: 1,
+        escalatedAtMs: Date.now() - 60_000,
+        leaseUntilMs: Date.now() + 300_000,
+        nextAttemptAtMs: Date.now() + 300_000,
+        lastError: null,
+      },
+    });
+    const alerts = await installRealAlerts("ok");
+    try {
+      control.confirmSucceedsOnce.add("ord_sending");
+      await recoverStuckCaptureFulfilments();
+
+      // The in-flight page may land, so the case is NOT superseded and the
+      // recovered follow-up is queued and actually sent on the same outbox.
+      const staffCase = caseOf("pay_ord_sending");
+      expect(staffCase.status).toBe("needs_review");
+      expect(staffCase.recovered).toMatchObject({ outcome: "confirmed" });
+      expect(staffCase.alertDelivery.state).toBe("delivered");
+      expect(staffCase.alertDelivery.state).not.toBe("superseded");
+      expect(staffCase.alertDelivery.alertKind).toBe("recovered_confirmed");
+      expect(alerts.sends).toHaveLength(1);
+      expect(alerts.sends[0].text).toContain("RECOVERED AUTOMATICALLY");
+      expect(alerts.sends[0].text.toLowerCase()).toContain("do not refund");
+      expect(orderOf("ord_sending").captureStall).toBeNull();
+    } finally {
+      alerts.restore();
+    }
+  });
+
+  it("the stuck sender must not overwrite a superseded record as delivered", async () => {
+    seedOrder("ord_super", "fulfillable");
+    control.confirmFailsFor.add("ord_super");
+    docs.set("unmatched_payments/ump_gate_pay_ord_super", {
+      orderId: "ord_super",
+      razorpayPaymentId: "pay_ord_super",
+      claimedOrderId: "ord_super",
+      status: "needs_review",
+      reason: "capture_decision_stuck",
+      gateState: "fulfillable",
+      attempts: 13,
+      staffAction: "confirm_or_refund_manually",
+      alertDelivery: {
+        state: "superseded",
+        attempts: 1,
+        lastError: "gate_moved_on",
+        leaseUntilMs: 0,
+        nextAttemptAtMs: 0,
+      },
+    });
+    const alerts = await installRealAlerts("ok");
+    try {
+      await recoverStuckCaptureFulfilments();
+      // The transport send physically happened, but the checked post-send
+      // rewrite refuses to turn the superseded record into a delivery.
+      const staffCase = caseOf("pay_ord_super");
+      expect(staffCase.alertDelivery.state).toBe("superseded");
+      expect(staffCase.alertDelivery.lastError).toBe("gate_moved_on");
+      expect(staffCase.alertDelivery.deliveredAtMs).toBeUndefined();
+    } finally {
+      alerts.restore();
+    }
+  });
+
+  it("an in-flight stuck send settling AFTER recovery does not overwrite the recovered follow-up", async () => {
+    seedOrder("ord_inflight", "fulfillable");
+    control.confirmFailsFor.add("ord_inflight");
+    docs.set("orders/ord_inflight", {
+      ...orderOf("ord_inflight"),
+      captureStall: {
+        paymentId: "pay_ord_inflight",
+        gateState: "fulfillable",
+        failedAttempts: 13,
+        firstFailureAtMs: Date.now() - CAPTURE_STALL_ESCALATE_AFTER_MS - 60_000,
+        lastFailureAtMs: Date.now(),
+      },
+    });
+    docs.set("unmatched_payments/ump_gate_pay_ord_inflight", {
+      orderId: "ord_inflight",
+      razorpayPaymentId: "pay_ord_inflight",
+      claimedOrderId: "ord_inflight",
+      status: "needs_review",
+      reason: "capture_decision_stuck",
+      gateState: "fulfillable",
+      attempts: 13,
+      staffAction: "confirm_or_refund_manually",
+      alertDelivery: {
+        state: "pending",
+        attempts: 1,
+        lastError: "slack_transport",
+        leaseUntilMs: 0,
+        nextAttemptAtMs: 0,
+      },
+    });
+    const alerts = await installRealAlerts("ok");
+    let releaseFirst!: () => void;
+    const firstFetch = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let fetchCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: any, options: any) => {
+        fetchCalls += 1;
+        const text = JSON.parse(options.body).text;
+        if (fetchCalls === 1) {
+          await firstFetch;
+        }
+        alerts.sends.push({ text });
+        return { ok: true, status: 200 };
+      })
+    );
+    try {
+      // Sweep 1 blocks inside the stuck-alert transport (state still pending).
+      const first = recoverStuckCaptureFulfilments();
+      for (let i = 0; i < 1000 && fetchCalls === 0; i += 1) await Promise.resolve();
+      expect(fetchCalls).toBe(1);
+
+      // Sweep 2 recovers the order while sweep 1's send is still in flight:
+      // it delivers, then recovery queues+sends the follow-up.
+      control.confirmFailsFor.delete("ord_inflight");
+      control.confirmSucceedsOnce.add("ord_inflight");
+      await recoverStuckCaptureFulfilments();
+      expect(caseOf("pay_ord_inflight").alertDelivery.alertKind).toBe("recovered_confirmed");
+
+      // Sweep 1's stuck send now settles successfully — its post-send rewrite
+      // must refuse to overwrite the recovered follow-up record.
+      releaseFirst();
+      await first;
+
+      const staffCase = caseOf("pay_ord_inflight");
+      expect(staffCase.recovered).toMatchObject({ outcome: "confirmed" });
+      expect(staffCase.alertDelivery.alertKind).toBe("recovered_confirmed");
+      expect(staffCase.alertDelivery.state).toBe("delivered");
+      expect(alerts.sends.some((s) => s.text.includes("RECOVERED AUTOMATICALLY"))).toBe(true);
+    } finally {
+      alerts.restore();
+    }
+  });
+
   it("a healthy order that confirms at once never gets a case", async () => {
     seedOrder("ord_ok", "fulfillable");
     control.confirmSucceedsOnce.add("ord_ok");

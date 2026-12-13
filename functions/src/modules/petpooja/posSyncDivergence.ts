@@ -310,3 +310,42 @@ export async function resolvePosSyncDivergence(
 
   return { branchId, itemId, cleared };
 }
+
+/**
+ * Loads this branch's PENDING divergences once per menu sync: the Petpooja
+ * item ids whose local stock state has NOT yet been accepted by the POS.
+ *
+ * Presence IS the pending state — `resolvePosSyncDivergence` deletes the row
+ * when the POS accepts the push, so every row still in the collection is
+ * pending by construction. The menu sync uses this set to refuse the vendor
+ * feed's `in_stock` verdict for those ids: the feed predates the POS push
+ * that created the divergence, so its explicit `in_stock=1` would resurrect
+ * a staff 86 the POS has not been told about yet.
+ *
+ * Filtered twice on purpose: the query scopes to the branch, and each row's
+ * own `branchId` is re-checked client-side, so a row belonging to another
+ * outlet can never fence this branch's stock.
+ */
+export async function loadPendingPosSyncDivergenceItemIds(
+  branchId: string
+): Promise<Set<string>> {
+  const snap = await db
+    .collection(POS_SYNC_DIVERGENCE_COLLECTION)
+    .where("branchId", "==", branchId)
+    .get();
+  const itemIds = new Set<string>();
+  for (const doc of snap?.docs || []) {
+    const data: any =
+      typeof doc?.data === "function" ? doc.data() : (doc as any)?.data;
+    if (!data || typeof data !== "object") continue;
+    if (data.branchId !== branchId) continue;
+    const itemId =
+      data.itemId !== undefined && data.itemId !== null && String(data.itemId) !== ""
+        ? String(data.itemId)
+        : doc?.id && String(doc.id).startsWith(`${branchId}_`)
+          ? String(doc.id).slice(branchId.length + 1)
+          : "";
+    if (itemId) itemIds.add(itemId);
+  }
+  return itemIds;
+}

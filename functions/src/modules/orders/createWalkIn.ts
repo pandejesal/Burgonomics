@@ -17,6 +17,7 @@ import {
   getAllInTx,
   snapshotsById,
 } from "../../core/utils/firestoreBatchReads";
+import { adminAuditLogExpiresAt } from "../audit/auditLog";
 
 /** Re-exported so the route wiring and its tests keep one import site. */
 export { createWalkInSchema };
@@ -312,6 +313,7 @@ export async function createWalkIn(actorUid: string, raw: unknown): Promise<Walk
         targetId: orderId,
         metadata: { branchId: input.branchId, tender: input.tender },
         createdAt: timestamp,
+        expiresAt: adminAuditLogExpiresAt(placedAtMs),
       });
       return receipt;
     });

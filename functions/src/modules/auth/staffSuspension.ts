@@ -3,6 +3,7 @@ import type { DecodedIdToken } from "firebase-admin/auth";
 import { auth, db } from "../../core/firebase";
 import { isBrandAdminClaim, type StaffCaller } from "../../core/middleware";
 import { staffSuspensionSchema, type StaffSuspensionInput } from "./staffSuspension.schema";
+import { adminAuditLogExpiresAt } from "../audit/auditLog";
 
 /**
  * F06 — server-owned staff suspension.
@@ -158,6 +159,7 @@ export async function setStaffActive(
       targetId: input.targetUid,
       metadata: { role: targetRole, reason: input.reason ?? null },
       createdAt: FieldValue.serverTimestamp(),
+      expiresAt: adminAuditLogExpiresAt(),
     });
     return { changed: true };
   });

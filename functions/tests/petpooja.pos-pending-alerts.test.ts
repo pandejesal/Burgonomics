@@ -194,6 +194,45 @@ describe("paid-but-POS-pending alerts", () => {
     expect(dispatchFCM).toHaveBeenCalledTimes(1);
   });
 
+  it("alerts a dead-lettered KOT (failed + kotSyncFailed) on its own marker, then escalates once", async () => {
+    const now = Date.now();
+    addOrder("dead_letter", {
+      petpoojaStatus: "failed",
+      petpoojaSyncStatus: "failed",
+      kotSyncFailed: true,
+      kotSyncFailedAt: now - 60_000,
+      // Generic 2m/5m markers already consumed while pending_retry: they must
+      // not suppress the dead-letter alert.
+      posPendingAlert2mAt: now - 30 * MINUTE,
+      posPendingEscalated5mAt: now - 25 * MINUTE,
+      payment: { status: "completed", verifiedAt: now - 40 * MINUTE },
+    });
+    await expect(posPendingAlertsWorker()).resolves.toEqual({ alerts2m: 1, escalations5m: 0 });
+    expect(vi.mocked(dispatchFCM).mock.calls[0][0]).toMatchObject({
+      topic: "branch_b1_orders",
+      data: { type: "kot_sync_failed", stage: "dead_letter", orderId: "dead_letter" },
+    });
+    expect(vi.mocked(dispatchFCM).mock.calls[0][0].body).toMatch(/retry the push or confirm it printed/);
+    expect(savedDocs["orders/dead_letter"].kotDeadLetterAlertAt).toBeTypeOf("number");
+
+    // No re-alert next tick; one bounded escalation 5m after the alert.
+    await expect(posPendingAlertsWorker()).resolves.toEqual({ alerts2m: 0, escalations5m: 0 });
+    savedDocs["orders/dead_letter"].kotDeadLetterAlertAt = Date.now() - (POS_PENDING_ESCALATION_MS + 10_000);
+    await expect(posPendingAlertsWorker()).resolves.toEqual({ alerts2m: 0, escalations5m: 1 });
+    expect(savedDocs["orders/dead_letter"].kotDeadLetterEscalatedAt).toBeTypeOf("number");
+    await expect(posPendingAlertsWorker()).resolves.toEqual({ alerts2m: 0, escalations5m: 0 });
+  });
+
+  it("ignores a bare failed status with no kotSyncFailed marker", async () => {
+    addOrder("bare_failed", {
+      petpoojaStatus: "failed",
+      petpoojaSyncStatus: "failed",
+      payment: { status: "completed", verifiedAt: Date.now() - 3 * MINUTE },
+    });
+    await expect(posPendingAlertsWorker()).resolves.toEqual({ alerts2m: 0, escalations5m: 0 });
+    expect(dispatchFCM).not.toHaveBeenCalled();
+  });
+
   it("does not write the marker when the alert transport fails, so the next tick retries", async () => {
     addOrder("retry_alert", {
       payment: { status: "completed", verifiedAt: Date.now() - 3 * MINUTE },

@@ -109,13 +109,14 @@ import {
 const MINUTE = 60_000;
 const SCAN_LIMIT = 100;
 const MAX_SCAN_PAGES = 5;
-/** The five statuses the worker scans (mirrors ALERT_STATUSES). */
+/** The six statuses the worker scans (mirrors ALERT_STATUSES). */
 const STATUSES = [
   "pending_retry",
   "processing",
   "accepted_unconfirmed",
   "blocked_configuration",
   "reconciliation_required",
+  "failed",
 ];
 
 let seq = 0;

@@ -160,6 +160,11 @@ describe("F06 setStaffActive — authoritative, atomic, audited", () => {
       targetId: TARGET,
       actorUid: ACTOR,
     });
+    // Canonical 730-day retention stamp on every audit writer's payload.
+    expect(auditWrites[0].expiresAt).toBeInstanceOf(Date);
+    const retentionMs = 730 * 24 * 60 * 60 * 1000;
+    expect(auditWrites[0].expiresAt.getTime()).toBeGreaterThan(Date.now() + retentionMs - 60_000);
+    expect(auditWrites[0].expiresAt.getTime()).toBeLessThanOrEqual(Date.now() + retentionMs);
   });
 
   it("reactivates and audits the opposite action", async () => {

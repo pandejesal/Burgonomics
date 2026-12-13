@@ -200,6 +200,18 @@ function seedAcceptedNoId(orderId: string) {
   };
 }
 
+function seedDeadLettered(orderId: string) {
+  seedAcceptedNoId(orderId);
+  const doc = h.savedDocs[`orders/${orderId}`];
+  doc.petpoojaStatus = "failed";
+  doc.petpoojaSyncStatus = "failed";
+  doc.kotSyncFailed = true;
+  doc.petpoojaRetryCount = 99;
+  doc.petpoojaAcceptedNoId = false;
+  delete doc.petpoojaAcceptedNoIdAt;
+  delete doc.petpoojaAcceptedNoIdAck;
+}
+
 function post(path: string, body: Record<string, any>) {
   return fetch(`${baseUrl}${path}`, {
     method: "POST",
@@ -388,5 +400,46 @@ describe("POST /petpooja/resolveKot admits accepted_unconfirmed", () => {
     });
     expect(conflicting.status).toBe(409);
     expect(posCalls()).toBe(1);
+  });
+
+  it("dead-lettered order: direct push still refuses (no blind re-POST), resolveKot retry re-queues one push", async () => {
+    seedDeadLettered("ord_dead_retry");
+
+    const pushRes = await post("/petpooja/pushOrder", { orderId: "ord_dead_retry" });
+    expect(posCalls()).toBe(0);
+    expect(h.savedDocs["orders/ord_dead_retry"].petpoojaStatus).toBe("failed");
+    expect(pushRes.status).toBeLessThan(500);
+
+    const res = await post("/petpooja/resolveKot", {
+      orderId: "ord_dead_retry",
+      resolution: "retry",
+    });
+    expect(res.status).toBe(200);
+    const body: any = await res.json();
+    expect(body).toMatchObject({ resolved: "retry", orderId: "ord_dead_retry", pushed: false });
+
+    const doc = h.savedDocs["orders/ord_dead_retry"];
+    expect(doc.petpoojaStatus).toBe("pending_retry");
+    expect(doc.kotSyncFailed).toBe(false);
+    expect(doc.petpoojaRetryCount).toBe(0);
+    expect(doc.petpoojaResolution).toBe("retry");
+    expect(doc.kotDeadLetterAlertAt).toBeNull();
+  });
+
+  it("dead-lettered order: staff confirm printed settles it synced with no push", async () => {
+    seedDeadLettered("ord_dead_printed");
+
+    const res = await post("/petpooja/resolveKot", {
+      orderId: "ord_dead_printed",
+      resolution: "printed",
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ resolved: "printed", orderId: "ord_dead_printed" });
+    expect(posCalls()).toBe(0);
+
+    const doc = h.savedDocs["orders/ord_dead_printed"];
+    expect(doc.petpoojaStatus).toBe("synced");
+    expect(doc.kotSyncFailed).toBe(false);
+    expect(doc.kotPrinted).toBe(true);
   });
 });

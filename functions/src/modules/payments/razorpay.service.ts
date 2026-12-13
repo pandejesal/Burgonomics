@@ -928,14 +928,17 @@ async function refuseAmbiguousMint(args: {
  */
 async function settleTerminalCaptureCoupon(
   orderId: string,
-  orderData: Record<string, any> | null | undefined
+  orderData: Record<string, any> | null | undefined,
+  refundProven: boolean
 ): Promise<void> {
+  // Only a PROVEN refund releases the slot (see webhookHandler twin).
+  if (!refundProven) return;
   try {
     const intentId =
       typeof orderData?.couponIntentId === "string" ? orderData.couponIntentId : undefined;
     // `settleCouponOnTerminalRefund` is a no-op ("none") when the order has no
     // redemption, so no extra guard read is needed here.
-    await settleCouponOnTerminalRefund(orderId, intentId);
+    await settleCouponOnTerminalRefund(orderId, intentId, Date.now(), { refundProven: true });
   } catch (err: any) {
     await captureErrorSnapshot({
       source: "payments",
@@ -2327,13 +2330,17 @@ export async function verifyPayment(
       },
       { merge: true }
     );
-    // TERMINAL REFUND on this channel too: a cancelled order's late capture
-    // (refunded, or held for staff) and an already-REFUNDED order's capture both
-    // end the sale, so the coupon slot is settled explicitly. Leaving it
-    // `reserved` counted it against the cap while the coupon was neither
-    // consumed nor returned — and `releaseCouponRedemption` cannot free a
-    // gateway-bound slot.
-    await settleTerminalCaptureCoupon(orderId, orderData);
+    // TERMINAL REFUND on this channel too — but NOT on status alone: a
+    // cancelled order's late capture settles the slot only when the helper
+    // proved `refunded:true`; a pending/failed/ineligible (staff-queued)
+    // refund keeps it `reserved`. An already-REFUNDED order is the settled
+    // guard and stays proven. `releaseCouponRedemption` cannot free a
+    // gateway-bound slot, so the proven case still settles explicitly.
+    await settleTerminalCaptureCoupon(
+      orderId,
+      orderData,
+      lateCaptureRefunded || statusBeforeSplit === "REFUNDED"
+    );
     const terminalErr: any = new Error(
       `Order ${orderId} is ${statusBeforeSplit.toLowerCase()} - payment captured and parked for reconciliation`
     );
@@ -2428,10 +2435,10 @@ export async function verifyPayment(
     throw pendingErr;
   }
   if (fulfillment.outcome === "already_compensated") {
-    // The capture was compensated (or is being compensated): money is going
-    // back, so the discounted slot must be settled — never left `reserved`
-    // behind a sale that will not happen.
-    await settleTerminalCaptureCoupon(orderId, orderData);
+    // Only a `refunded`-state compensation is PROVEN money back; the foreign-
+    // capture parked-manual-refund arm also reports already_compensated with
+    // a pending/failed state, which must keep the slot reserved.
+    await settleTerminalCaptureCoupon(orderId, orderData, fulfillment.state === "refunded");
     const compensatedErr: any = new Error(
       "This payment was already refunded because an item became unavailable — nothing more was charged. Contact support if you need help."
     );
@@ -2440,7 +2447,7 @@ export async function verifyPayment(
     throw compensatedErr;
   }
   if (fulfillment.outcome === "refunded") {
-    await settleTerminalCaptureCoupon(orderId, orderData);
+    await settleTerminalCaptureCoupon(orderId, orderData, true);
     const refundedErr: any = new Error(
       "An item in your order is no longer available, so your payment has been refunded in full. Nothing was charged."
     );
@@ -2724,7 +2731,11 @@ export async function completeRecoveredCapture(args: {
       if (!couponIntentId && !gatewayOrderId) return;
       try {
         if (terminal) {
-          await settleCouponOnTerminalRefund(orderId, couponIntentId || undefined);
+          // No refund helper ran on this lane: only an already-REFUNDED
+          // (settled) order is proven; a merely CANCELLED order keeps the slot.
+          await settleCouponOnTerminalRefund(orderId, couponIntentId || undefined, Date.now(), {
+            refundProven: orderStatusCode(orderData) === "REFUNDED",
+          });
           return;
         }
         const outcome = await commitCouponForFulfilledCapture(orderId, gatewayOrderId || undefined);

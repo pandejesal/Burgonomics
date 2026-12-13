@@ -351,6 +351,50 @@ describe("Push Menu `in_stock` — §22 encoding, mapped exactly", () => {
     }
   });
 
+  it("a staff 86 predating the sync snapshot survives vendor `1` while its POS divergence is PENDING, then vendor `1` applies once cleared", async () => {
+    const [divergedId, otherId] = REAL_ITEM_IDS;
+    // Staff 86 landed BEFORE this sync's snapshot (inStock:false on the doc),
+    // the POS push of that 86 failed, and the server ledger still holds the
+    // PENDING divergence — the POS has not been told yet.
+    seedProduct(divergedId, { inStock: false, manuallySoldOut: true });
+    seedProduct(otherId, { inStock: false });
+    savedDocs[`pos_sync_divergences/${BRANCH}_${divergedId}`] = {
+      branchId: BRANCH,
+      itemId: divergedId,
+      productId: `prod_${BRANCH}_${divergedId}`,
+      wantInStock: false,
+      attempts: 0,
+      lastError: "petpooja 503",
+    };
+    // Another branch's pending row for the control item must not fence DEMO.
+    savedDocs[`pos_sync_divergences/other_branch_${otherId}`] = {
+      branchId: "other_branch",
+      itemId: otherId,
+      wantInStock: false,
+      attempts: 0,
+    };
+
+    const body = pushWith({ [divergedId]: "1", [otherId]: "1" });
+    await syncPetpoojaMenu(BRANCH, undefined, body);
+
+    // The vendor's snapshot predates the POS push, so its explicit `1` must
+    // NOT resurrect the 86 while the divergence is pending…
+    expect(product(divergedId).inStock).toBe(false);
+    // …while a non-diverged item takes the vendor verdict normally.
+    expect(product(otherId).inStock).toBe(true);
+    expect(latestSyncLog()).toMatchObject({
+      pendingPosDivergenceCount: 1,
+      pendingPosDivergencePreservedCount: 1,
+      pendingPosDivergenceLoadFailed: false,
+    });
+
+    // Divergence cleared (POS accepted the push; the row is deleted) → the
+    // next sync's vendor `1` applies.
+    delete savedDocs[`pos_sync_divergences/${BRANCH}_${divergedId}`];
+    await syncPetpoojaMenu(BRANCH, undefined, body);
+    expect(product(divergedId).inStock).toBe(true);
+  });
+
   it("an UNPRICED item stays unsellable under every encoding, including `2`", async () => {
     const body = pushWith({ [REAL_ITEM_IDS[0]]: "2", [REAL_ITEM_IDS[1]]: "1" });
     body.items[0].price = "0";

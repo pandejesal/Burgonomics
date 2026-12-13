@@ -61,12 +61,46 @@ const providerCreatedMs = (provider: any) => typeof provider?.created_at === "nu
   ? provider.created_at * 1000 : null;
 const due = (previous: unknown, now: number) => typeof previous !== "number" || now - previous >= ALERT_TTL_MS;
 
-export async function deliverCaptureRecoveryAlert(orderId: string, snapshotId: string): Promise<void> {
+/**
+ * Sends the alert FIRST and only then stamps `lastAlertedAtMs`.
+ *
+ * Callers must not stamp inside their transaction before calling this: a stamp
+ * written before the send survived a failed delivery and suppressed the alert
+ * for the whole TTL. On success the issue is stamped (transactionally, and
+ * only while it is still the same open/conflict issue); on failure the
+ * pre-send value is restored (deleted when there was none), so the next
+ * sweep/webhook is due again immediately. Never throws: a lost alert channel
+ * must not reject an otherwise-settled delivery.
+ */
+export async function deliverCaptureRecoveryAlert(orderId: string, snapshotId: string): Promise<boolean> {
+  const ref = issueFor(orderId);
+  let previousAlertedAtMs: unknown;
+  try { previousAlertedAtMs = (await ref.get()).data()?.lastAlertedAtMs; } catch { previousAlertedAtMs = undefined; }
+  let delivered = false;
   try {
     await captureErrorSnapshot({ source: "payments", severity: "high", orderId, message: `Capture recovery needs review: ${snapshotId}` }, { snapshotId, requireAlertDelivery: true });
+    delivered = true;
   } catch (err) {
     console.warn("[Capture Recovery] alert delivery failed:", err instanceof Error ? err.message : "Unknown error");
   }
+  try {
+    await db.runTransaction(async tx => {
+      const issue = (await tx.get(ref)).data();
+      if (!issue || (issue.status !== "open" && issue.status !== "conflict")) return;
+      if (snapshotId.startsWith("capture-month-conflict-") && issue.conflict?.snapshotId !== snapshotId) return;
+      if (delivered) {
+        tx.set(ref, { lastAlertedAtMs: Date.now() }, { merge: true });
+      } else if (issue.lastAlertedAtMs === previousAlertedAtMs ||
+          (typeof issue.lastAlertedAtMs !== "number" && typeof previousAlertedAtMs !== "number")) {
+        // Reset to the pre-send value (delete when there was none) — but only
+        // if no concurrent successful send has stamped in the meantime.
+        tx.set(ref, { lastAlertedAtMs: typeof previousAlertedAtMs === "number" ? previousAlertedAtMs : FieldValue.delete() }, { merge: true });
+      }
+    });
+  } catch (err) {
+    console.warn("[Capture Recovery] alert stamp update failed:", err instanceof Error ? err.message : "Unknown error");
+  }
+  return delivered;
 }
 
 /** Called only from the signed webhook's fresh-read transaction. */
@@ -90,9 +124,10 @@ export async function repairSettlementCaptureInTx(tx: FirebaseFirestore.Transact
     const first = issue?.conflict?.snapshotId !== snapshotId;
     const now = Date.now();
     if (!first && !due(issue?.lastAlertedAtMs, now)) return null;
+    // No `lastAlertedAtMs` here: the caller sends first (deliverCaptureRecoveryAlert)
+    // and stamps only on success, so a failed send stays due on the next webhook.
     tx.set(ref, {
       orderId: order.id, paymentId, status: "conflict", firstConflictAtMs: first ? now : issue?.firstConflictAtMs ?? now,
-      lastAlertedAtMs: now,
       ...(first ? { conflict: { snapshotId, paymentId, manualAtMs: heldAtMs, webhookAtMs: atMs, manualMonthKey, webhookMonthKey } } : {}),
     }, { merge: true });
     return snapshotId;
@@ -334,9 +369,11 @@ export async function runCaptureRecoverySweep(now = Date.now()): Promise<void> {
           const issue = (await tx.get(issueRef)).data();
           if (!fresh || fresh.paymentChannel !== "razorpay" || fresh.settlementCaptureUnresolved !== true || paymentIdOf(fresh) !== paymentId || isProviderConfirmedCapture(fresh) || fresh.settlementCaptureState === "confirmed_manual" || (issue && issue.status !== "open")) return false;
           const dispatch = due(issue?.lastAlertedAtMs, now);
+          // No `lastAlertedAtMs` here either: it is stamped after a successful
+          // send by deliverCaptureRecoveryAlert, and left/reset on failure.
           tx.set(issueRef, { orderId: doc.id, paymentId, providerStatus: String(provider.status ?? ""), providerCaptured: provider.captured === true,
             providerCreatedAtMs: providerCreatedMs(provider), firstSeenAtMs: issue?.firstSeenAtMs ?? now, lastSeenAtMs: now,
-            createdMonthKey: istMonthKey(created), attempts: (Number(issue?.attempts) || 0) + 1, status: "open", ...(dispatch ? { lastAlertedAtMs: now } : {}) }, { merge: true });
+            createdMonthKey: istMonthKey(created), attempts: (Number(issue?.attempts) || 0) + 1, status: "open" }, { merge: true });
           return dispatch;
         });
         if (alert) await deliverCaptureRecoveryAlert(doc.id, `capture-recovery-issue-${doc.id}`);

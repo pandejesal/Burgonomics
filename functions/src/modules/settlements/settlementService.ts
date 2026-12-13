@@ -21,6 +21,7 @@ import {
   type SettlementPaymentRecord,
 } from "./settlementMath";
 import { resolveSettlementFeePaiseForBranch } from "./branchCommercialTerms";
+import { adminAuditLogExpiresAt } from "../audit/auditLog";
 
 /**
  * Franchise settlement service (owner decision 2026-11-30, cash courier
@@ -634,6 +635,7 @@ async function writeSettlementAudit(
       targetId: statementId,
       metadata,
       createdAt: FieldValue.serverTimestamp(),
+      expiresAt: adminAuditLogExpiresAt(),
     });
   } catch (err: any) {
     // The statement is already stored; a logging failure must not undo it.

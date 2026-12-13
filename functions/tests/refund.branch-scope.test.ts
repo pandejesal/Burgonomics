@@ -20,24 +20,62 @@ const { savedDocs, mockDb } = vi.hoisted(() => {
       id,
       path,
       get: async () => ({
+        id,
         exists: Object.prototype.hasOwnProperty.call(savedDocs, path),
         data: () => savedDocs[path],
       }),
     };
   };
 
+  const tsMillis = (value: any): number => {
+    if (typeof value === "number") return value;
+    if (typeof value === "string") return Date.parse(value) || 0;
+    if (value && typeof value === "object") {
+      if (typeof value.seconds === "number") {
+        return value.seconds * 1000 + (typeof value.nanoseconds === "number" ? value.nanoseconds / 1e6 : 0);
+      }
+      if (typeof value.toMillis === "function") return value.toMillis();
+    }
+    return 0;
+  };
+
   const query = (col: string): any => {
+    const state: { filters: Array<[string, string, any]>; orderField?: string; orderDir?: string; limitN?: number; startAfterId?: string } = { filters: [] };
     const q: any = {
-      where: () => q,
-      orderBy: () => q,
-      limit: () => q,
+      where: (field: string, op: string, value: any) => { state.filters.push([field, op, value]); return q; },
+      orderBy: (field: string, dir?: string) => { state.orderField = field; state.orderDir = dir || "asc"; return q; },
+      limit: (n: number) => { state.limitN = n; return q; },
+      startAfter: (...args: any[]) => { state.startAfterId = args.map((a) => (a && typeof a === "object" ? a.id : a)).filter(Boolean)[0]; return q; },
       get: async () => {
-        const docs = Object.keys(savedDocs)
+        let docs = Object.keys(savedDocs)
           .filter((path) => path.startsWith(`${col}/`))
           .map((path) => {
             const id = path.slice(col.length + 1);
             return { id, data: () => savedDocs[path], ref: docRef(col, id) };
           });
+        for (const [field, op, value] of state.filters) {
+          docs = docs.filter((d: any) => {
+            const v = savedDocs[`${col}/${d.id}`]?.[field];
+            if (op === "==") return v === value;
+            if (op === "in") return Array.isArray(value) && value.includes(v);
+            return true;
+          });
+        }
+        if (state.orderField) {
+          const field = state.orderField;
+          // Firestore excludes docs missing the ordered field.
+          docs = docs.filter((d: any) => savedDocs[`${col}/${d.id}`]?.[field] !== undefined);
+          const sign = state.orderDir === "desc" ? -1 : 1;
+          docs.sort((a: any, b: any) => {
+            const diff = tsMillis(savedDocs[`${col}/${a.id}`]?.[field]) - tsMillis(savedDocs[`${col}/${b.id}`]?.[field]);
+            return diff !== 0 ? sign * diff : a.id.localeCompare(b.id);
+          });
+        }
+        if (state.startAfterId) {
+          const idx = docs.findIndex((d: any) => d.id === state.startAfterId);
+          docs = idx >= 0 ? docs.slice(idx + 1) : [];
+        }
+        if (typeof state.limitN === "number") docs = docs.slice(0, state.limitN);
         return { docs, empty: docs.length === 0 };
       },
     };
@@ -291,6 +329,46 @@ describe("POST /refunds/list branch scope", () => {
       outstandingPaise: 8_400,
       fullyReturned: false,
     });
+  });
+});
+
+describe("listRefundsForStaff pagination (service level)", () => {
+  function seedPagedRows() {
+    // rf_till_b is newest of the base pair (1765000100), rf_till_a 1765000000.
+    savedDocs["refunds/rf_new"] = {
+      orderId: "ord_till_a",
+      status: "FAILED",
+      amountPaise: 7_500,
+      reason: "gateway declined",
+      createdAt: { seconds: 1_765_000_200, nanoseconds: 0 },
+    };
+  }
+
+  it("pages deterministically newest-first and ends with a null cursor", async () => {
+    seedPagedRows();
+    const page1 = await listRefundsForStaff({ caller: BRAND as any, limit: 2 });
+    expect(page1.refunds.map((r) => r.id)).toEqual(["rf_new", "rf_till_b"]);
+    expect(page1.nextCursor).toBe("rf_till_b");
+
+    const page2 = await listRefundsForStaff({ caller: BRAND as any, limit: 2, cursor: page1.nextCursor! });
+    expect(page2.refunds.map((r) => r.id)).toEqual(["rf_till_a"]);
+    expect(page2.nextCursor).toBeNull();
+  });
+
+  it("filters by a multi-status set without hiding later pages' rows", async () => {
+    seedPagedRows();
+    const failed = await listRefundsForStaff({ caller: BRAND as any, statuses: ["FAILED"] });
+    expect(failed.refunds.map((r) => r.id)).toEqual(["rf_new"]);
+    expect(failed.nextCursor).toBeNull();
+  });
+
+  it("rejects an unknown cursor and an invalid status filter with 400", async () => {
+    await expect(
+      listRefundsForStaff({ caller: BRAND as any, cursor: "rf_missing" })
+    ).rejects.toMatchObject({ statusCode: 400 });
+    await expect(
+      listRefundsForStaff({ caller: BRAND as any, statuses: ["BOGUS"] })
+    ).rejects.toMatchObject({ statusCode: 400 });
   });
 });
 

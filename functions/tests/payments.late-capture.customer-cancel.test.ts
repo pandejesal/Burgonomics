@@ -811,6 +811,130 @@ describe("a capture after a CUSTOMER cancel is refunded, not kept", () => {
     }
   });
 
+  it("a gateway PENDING refund seeds the refund_pending recovery lane, park and staff row", async () => {
+    savedDocs["orders/ord_pendingpay"] = customerCancelledBeforeAcceptance("ord_pendingpay");
+    __setRefundPostForTests(async (paymentId: string, body: any) => ({
+      id: `rfnd_${paymentId}`,
+      payment_id: paymentId,
+      amount: body.amount ?? 25000,
+      status: "pending",
+    }));
+    try {
+      const outcome = await refundLateCaptureOnCancelledOrder({
+        orderId: "ord_pendingpay",
+        razorpayPaymentId: "pay_pendingpay",
+        razorpayOrderId: "rzp_pendingpay",
+        capturedAmountPaise: 25000,
+        source: "webhook_capture_after_cancellation",
+      });
+      // Accepted is not settled: non-terminal outcome, but NOT alert-and-forget.
+      expect(outcome).toMatchObject({
+        refunded: false,
+        reason: "refund_refused",
+        detail: "gateway accepted the refund as pending; not settled yet",
+        parkReason: "late_capture_refund_pending",
+        refundAttempts: 1,
+      });
+      const order = savedDocs["orders/ord_pendingpay"];
+      expect(order.captureFulfillmentState).toBe("refund_pending");
+      expect(order.captureFulfillment).toMatchObject({
+        state: "refund_pending",
+        paymentId: "pay_pendingpay",
+        attempts: 3,
+        detail: "late_capture_after_customer_cancel",
+        reason: "capture_after_expiry",
+        refundId: "rfnd_pay_pendingpay",
+      });
+      expect(order.lateCaptureRefundRetry).toMatchObject({
+        razorpayPaymentId: "pay_pendingpay",
+        attempts: 1,
+        state: "refund_pending",
+        pendingRefundId: "rfnd_pay_pendingpay",
+      });
+      expect(parkedDoc("pay_pendingpay")).toMatchObject({
+        status: "needs_review",
+        reason: "late_capture_refund_pending",
+        lateCaptureRefundAttempts: 1,
+        lateCaptureRefundRetryState: "refund_pending",
+        lateCaptureRefundPendingRefundId: "rfnd_pay_pendingpay",
+      });
+      // Durable staff surface: one PENDING Refunds-console row to chase if the
+      // bank later fails this pending refund.
+      expect(savedDocs["refunds/refund_cancel_ord_pendingpay"]).toMatchObject({
+        orderId: "ord_pendingpay",
+        paymentId: "pay_pendingpay",
+        razorpayPaymentId: "pay_pendingpay",
+        amountPaise: 25000,
+        capturedPaise: 25000,
+        status: "PENDING",
+        ownership: "machine",
+        reason: "LATE_CAPTURE_REFUND_PENDING_REVIEW",
+        gatewayStatus: "pending",
+        gatewayRefundId: "rfnd_pay_pendingpay",
+      });
+      expect(order.status).toMatchObject({ code: "CANCELLED" });
+    } finally {
+      restore();
+    }
+  });
+
+  it("the sweep resumes an UNCERTAIN late-capture failure under the ORIGINAL latecap identity, not unful_", async () => {
+    savedDocs["orders/ord_sweep_samekey"] =
+      customerCancelledBeforeAcceptance("ord_sweep_samekey");
+    const keys: string[] = [];
+    let posts = 0;
+    __setRefundPostForTests(async (paymentId: string, body: any, key: string) => {
+      posts += 1;
+      keys.push(key);
+      if (posts === 1) {
+        // UNCERTAIN failure (lost response): the claim is RETAINED under the
+        // latecap_<order>_<payment> identity. A resume under unful_… would be
+        // refused by autoRefund on every tick, burning the attempt budget.
+        throw new Error("socket hang up");
+      }
+      return {
+        id: `rfnd_${paymentId}`,
+        payment_id: paymentId,
+        amount: body.amount ?? 25000,
+        status: "processed",
+      };
+    });
+    try {
+      const first = await refundLateCaptureOnCancelledOrder({
+        orderId: "ord_sweep_samekey",
+        razorpayPaymentId: "pay_sweep_samekey",
+        razorpayOrderId: "rzp_sweep_samekey",
+        capturedAmountPaise: 25000,
+        source: "webhook_capture_after_cancellation",
+      });
+      expect(first).toMatchObject({ refunded: false, refundAttempts: 1 });
+      const seeded = savedDocs["orders/ord_sweep_samekey"];
+      expect(seeded.captureFulfillmentState).toBe("refund_failed");
+      expect(seeded.refundActiveClaim).toMatchObject({
+        requestId: "latecap_ord_sweep_samekey_pay_sweep_samekey",
+      });
+
+      const { recoverStuckCaptureFulfilments } = await import(
+        "../src/modules/payments/captureRecovery"
+      );
+      const stats = await recoverStuckCaptureFulfilments();
+      expect(stats.refunded).toBe(1);
+      // Exactly one resume POST happened — not a refused resume per tick.
+      expect(posts).toBe(2);
+      // Same gateway idempotency key ⇒ the resume replayed the ORIGINAL intent.
+      expect(keys[1]).toBe(keys[0]);
+      const order = savedDocs["orders/ord_sweep_samekey"];
+      expect(order.refundedTotalPaise).toBe(25000);
+      expect(order.captureFulfillment).toMatchObject({
+        state: "refunded",
+        paymentId: "pay_sweep_samekey",
+      });
+      expect(order.status).toMatchObject({ code: "CANCELLED" });
+    } finally {
+      restore();
+    }
+  });
+
   it("keeps the EXPIRY path unchanged", async () => {
     savedDocs["orders/ord_expiry"] = CANCELLED("ord_expiry", {
       cancellationReason: "payment_not_completed",

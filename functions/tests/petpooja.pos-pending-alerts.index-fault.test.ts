@@ -76,6 +76,7 @@ const STATUSES = [
   "accepted_unconfirmed",
   "blocked_configuration",
   "reconciliation_required",
+  "failed",
 ];
 
 function firestoreError(code: number, message: string): any {

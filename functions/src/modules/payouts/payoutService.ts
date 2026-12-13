@@ -22,6 +22,7 @@ import {
   SETTLEMENT_VERSIONS,
   SettlementError,
 } from "../settlements/settlementService";
+import { adminAuditLogExpiresAt } from "../audit/auditLog";
 import {
   computeBankFingerprint,
   ensureBranchFundAccount,
@@ -261,6 +262,7 @@ async function writePayoutAudit(
       targetId,
       metadata,
       createdAt: FieldValue.serverTimestamp(),
+      expiresAt: adminAuditLogExpiresAt(),
     });
   } catch (err: any) {
     console.warn("[Payouts] audit write failed:", err?.message || err);
