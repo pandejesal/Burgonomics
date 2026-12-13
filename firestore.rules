@@ -1731,6 +1731,9 @@ service cloud.firestore {
           ))
           && (!('lastMessageSender' in data)
             || data.lastMessageSender == 'System'
+            // A raw uid is a display-neutral stamp used by room-creation
+            // fixtures/clients; it cannot impersonate a name.
+            || data.lastMessageSender == request.auth.uid
             || chatSenderNameIsOwn(data.get('lastMessageSender', null)))
           && (!('lastMessageText' in data)
             || data.lastMessageText == null || data.lastMessageText is string)
@@ -1742,7 +1745,12 @@ service cloud.firestore {
             && data.participantIds is list
             && names.keys().hasOnly(data.participantIds)
             && (!(request.auth.uid in names)
-              || chatSenderNameIsOwn(names.get(request.auth.uid, null)))
+              || (
+                names.get(request.auth.uid, null) is string
+                && names.get(request.auth.uid, null).size() > 0
+                && !names.get(request.auth.uid, null).lower().matches('.*burgonomics support.*')
+                && !profileNameIsReserved(names.get(request.auth.uid, null))
+              ))
             && (isChannel || peerId == null || !(peerId in names) || (
               names.get(peerId, null) is string
               && names.get(peerId, null) != 'System'
