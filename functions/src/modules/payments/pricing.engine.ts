@@ -236,7 +236,7 @@ export function validateOptionSelections(
     const options: any[] = Array.isArray(group.options) ? group.options : [];
     const groupId = String(group.id ?? "");
     const selectedInGroup = options.filter((option) =>
-      selectedIds.has(String(option?.id ?? "").trim())
+      selectedIds.has(String(option?.id ?? option?.optionId ?? "").trim())
     );
 
     const minSelections = Number(group.minSelections) || 0;
