@@ -70,6 +70,8 @@ export default defineConfig({
             "tests/rules.chat-branch-staff.emulator.test.ts",
             "tests/rules.chat-regional.emulator.test.ts",
             "tests/rules.chat-create-channel.emulator.test.ts",
+            "tests/rules.ticket-client-mask.emulator.test.ts",
+            "tests/rules.notifications-brand-mask.emulator.test.ts",
             "tests/rules.public-surfaces.emulator.test.ts",
             "tests/rules.registry-branch-scope.emulator.test.ts",
           ]),
