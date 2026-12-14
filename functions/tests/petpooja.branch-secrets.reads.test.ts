@@ -253,6 +253,14 @@ describe("reverse lookups resolve a branch_secrets outlet", () => {
     expect(await resolveBranchIdForRestId(OUTLET)).toBe(BRANCH);
   });
 
+  it("maps the alphanumeric rest code stored as petpoojaRestId", async () => {
+    savedDocs[`branch_secrets/${BRANCH}`] = {
+      branchId: BRANCH,
+      petpoojaRestId: "dzk8i3gy",
+    };
+    expect(await resolveBranchIdForRestId("dzk8i3gy")).toBe(BRANCH);
+  });
+
   it("maps the QA relay outlet through branch_secrets", async () => {
     const mapping = await resolveRelayOutletMapping(OUTLET);
     expect(mapping).toMatchObject({ partnerBranchId: BRANCH, petpoojaStoreId: OUTLET });

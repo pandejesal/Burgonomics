@@ -221,46 +221,55 @@ async function branchIdsByPetpoojaStoreId(
 ): Promise<string[]> {
   const col = db.collection(collection) as any;
   if (typeof col?.where !== "function") return [];
-  const run = async (ordered: boolean): Promise<string[]> => {
-    let query: any = col.where("petpoojaStoreId", "==", wanted);
-    if (ordered && typeof query?.orderBy === "function") query = query.orderBy("branchId");
-    if (typeof query?.limit === "function") query = query.limit(2);
-    const snap = await query.get();
-    const ids = new Set<string>();
-    for (const doc of snap?.docs || []) {
-      let data: any = null;
-      try {
-        data = typeof doc?.data === "function" ? doc.data() : null;
-      } catch {
-        data = null;
+
+  // The vendor gives us BOTH a numeric restaurant id (135148) and an
+  // alphanumeric rest code (dzk8i3gy), and a callback may carry either as
+  // `restID`. Match both fields so the same outlet resolves regardless of
+  // which form the vendor sends; the uniqueness guard below must see both.
+  const runField = async (field: "petpoojaStoreId" | "petpoojaRestId"): Promise<string[]> => {
+    const run = async (ordered: boolean): Promise<string[]> => {
+      let query: any = col.where(field, "==", wanted);
+      if (ordered && typeof query?.orderBy === "function") query = query.orderBy("branchId");
+      if (typeof query?.limit === "function") query = query.limit(2);
+      const snap = await query.get();
+      const found = new Set<string>();
+      for (const doc of snap?.docs || []) {
+        let data: any = null;
+        try {
+          data = typeof doc?.data === "function" ? doc.data() : null;
+        } catch {
+          data = null;
+        }
+        // Trust the where clause, but re-check when the doc carries the field:
+        // a snapshot double that ignores the filter must not invent a match.
+        if (data && typeof data[field] === "string" && data[field].trim() !== wanted) {
+          continue;
+        }
+        const id =
+          typeof doc?.id === "string" && doc.id
+            ? doc.id
+            : typeof data?.branchId === "string"
+              ? data.branchId
+              : "";
+        if (id) found.add(id);
       }
-      // Trust the where clause, but re-check when the doc carries the field:
-      // a snapshot double that ignores the filter must not invent a match.
-      if (
-        data &&
-        typeof data.petpoojaStoreId === "string" &&
-        data.petpoojaStoreId.trim() !== wanted
-      ) {
-        continue;
-      }
-      const id =
-        typeof doc?.id === "string" && doc.id
-          ? doc.id
-          : typeof data?.branchId === "string"
-            ? data.branchId
-            : "";
-      if (id) ids.add(id);
+      return [...found].sort((a, b) => a.localeCompare(b));
+    };
+    let orderedIds: string[];
+    try {
+      orderedIds = await run(true);
+    } catch {
+      return run(false);
     }
-    return [...ids].sort((a, b) => a.localeCompare(b));
-  };
-  let orderedIds: string[];
-  try {
-    orderedIds = await run(true);
-  } catch {
+    if (orderedIds.length > 0) return orderedIds;
     return run(false);
+  };
+
+  const ids = new Set<string>();
+  for (const field of ["petpoojaStoreId", "petpoojaRestId"] as const) {
+    for (const id of await runField(field)) ids.add(id);
   }
-  if (orderedIds.length > 0) return orderedIds;
-  return run(false);
+  return [...ids].sort((a, b) => a.localeCompare(b));
 }
 
 /**
