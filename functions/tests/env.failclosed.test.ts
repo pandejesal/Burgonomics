@@ -62,12 +62,27 @@ const SECRET_KEYS = [
   "MOCK_PETPOOJA_POS",
 ];
 
+/**
+ * Petpooja endpoint overrides set by the production-boot case. They are not
+ * secrets, but they are process env: leaving them behind made later cases
+ * inherit production-shaped URLs (and hid the "missing URL" default).
+ */
+const PETPOOJA_URL_KEYS = [
+  "PETPOOJA_MENU_URL",
+  "PETPOOJA_ORDER_URL",
+  "PETPOOJA_STOCK_URL",
+  "PETPOOJA_CANCEL_URL",
+  "PETPOOJA_CALLBACK_URL",
+];
+
+const ISOLATED_KEYS = [...SECRET_KEYS, ...PETPOOJA_URL_KEYS];
+
 let savedEnv: Record<string, string | undefined> = {};
 let savedNodeEnv: string | undefined;
 
 beforeEach(() => {
   savedEnv = {};
-  for (const k of SECRET_KEYS) {
+  for (const k of ISOLATED_KEYS) {
     savedEnv[k] = process.env[k];
     delete process.env[k];
   }
@@ -77,7 +92,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  for (const k of SECRET_KEYS) {
+  for (const k of ISOLATED_KEYS) {
     if (savedEnv[k] === undefined) delete process.env[k];
     else process.env[k] = savedEnv[k];
   }

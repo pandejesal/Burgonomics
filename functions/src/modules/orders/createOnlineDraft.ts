@@ -22,7 +22,11 @@ import {
   snapshotsById,
 } from "../../core/utils/firestoreBatchReads";
 import { checkoutEstimatedAt } from "./checkoutEta";
-import { DELIVERY_FEE_QUOTES, assertDeliveryQuoteBindable } from "../payments/deliveryQuotes";
+import {
+  DELIVERY_FEE_QUOTES,
+  assertDeliveryQuoteBindable,
+  releaseBoundDeliveryQuote,
+} from "../payments/deliveryQuotes";
 import {
   evaluateCoupon,
   isCouponRefusal,
@@ -252,10 +256,9 @@ export async function retireOnlineDraft(actorUid: string, raw: unknown) {
           order.payment?.status !== "pending" || order.couponIntentId || order.razorpayOrderId || order.payment?.razorpayOrderId) {
         throw new OnlineDraftError(409, "DRAFT_PAYMENT_IN_PROGRESS", "Finish the previous online payment before starting another checkout.");
       }
-      const quoteRef = order.deliveryQuoteId ? db.collection(DELIVERY_FEE_QUOTES).doc(order.deliveryQuoteId) : null;
-      if (quoteRef && (await tx.get(quoteRef)).data()?.usedByOrderId === orderId) {
-        tx.set(quoteRef, { usedByOrderId: null, usedAt: null }, { merge: true });
-      }
+      // Same release path the expiry sweep reaches through its cancel
+      // side-effects: only THIS order's claim is handed back.
+      await releaseBoundDeliveryQuote(orderId, order.deliveryQuoteId, tx as any);
       tx.update(orderRef, {
         status: { code: "CANCELLED", label: "Cancelled", kind: "cancelled", terminal: true },
         cancellationReason: "checkout_draft_replaced",

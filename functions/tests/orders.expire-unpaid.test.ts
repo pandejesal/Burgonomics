@@ -179,6 +179,22 @@ const abandoned = (id: string, over: Record<string, any> = {}) => ({
   ...over,
 });
 
+/** The server-owned checkout draft shape createOnlineDraft commits. */
+const serverDraft = (id: string, over: Record<string, any> = {}) =>
+  abandoned(id, {
+    onlineDraft: {
+      version: 1,
+      source: "server_online_draft",
+      orderId: id,
+      customerId: "cust_qa",
+      attemptId: `attempt_${id}`,
+      requestHash: "draft_hash",
+      paymentStarted: false,
+      createdAtMs: Date.now(),
+    },
+    ...over,
+  });
+
 describe("expireAbandonedUnpaidOrders", () => {
   beforeEach(() => {
     for (const key of Object.keys(savedDocs)) delete savedDocs[key];
@@ -473,5 +489,184 @@ describe("expireAbandonedUnpaidOrders", () => {
     expect(snapshots[0].snapshotId).toBe("err_unpaid_expiry_scan_failed");
     expect(snapshots[0].severity).toBe("high");
     expect(snapshots[0].message).toMatch(/scan failed/);
+  });
+
+  // --- Abandoned draft with no payment intent (A) ---------------------------
+
+  it("expires an aged server draft that never bound an intent and releases its delivery quote", async () => {
+    savedDocs["orders/ord_draft"] = serverDraft("ord_draft", {
+      orderType: "delivery",
+      fulfillment: "delivery",
+      deliveryQuoteId: "dfq_draft",
+    });
+    savedDocs["delivery_fee_quotes/dfq_draft"] = {
+      uid: "cust_qa",
+      fee: 50,
+      usedByOrderId: "ord_draft",
+      usedAt: "t0",
+    };
+
+    const stats = await expireAbandonedUnpaidOrders();
+
+    expect(savedDocs["orders/ord_draft"].status).toMatchObject({
+      code: "CANCELLED",
+      terminal: true,
+    });
+    expect(stats.cancelled).toBe(1);
+    // The single-use quote is handed back through the shared cancel path.
+    expect(savedDocs["delivery_fee_quotes/dfq_draft"].usedByOrderId).toBeNull();
+  });
+
+  it("does not expire a draft when an intent document exists even without a parseable gateway id", async () => {
+    savedDocs["orders/ord_corrupt_intent"] = serverDraft("ord_corrupt_intent");
+    // A payment attempt BEGAN (the intent was written) but its gateway id was
+    // lost: this is an unknown, never proof that the customer never paid.
+    savedDocs["payment_intents/intent_corrupt"] = {
+      orderId: "ord_corrupt_intent",
+      createdAtMs: Date.now(),
+    };
+
+    const stats = await expireAbandonedUnpaidOrders();
+
+    expect(savedDocs["orders/ord_corrupt_intent"].status.code).toBe("PLACED");
+    expect(stats.cancelled).toBe(0);
+    expect(stats.skippedUnknown).toBe(1);
+  });
+
+  it("does not expire a draft whose payment was started or whose order carries a gateway id", async () => {
+    savedDocs["orders/ord_fenced"] = serverDraft("ord_fenced", {
+      onlineDraft: {
+        version: 1,
+        source: "server_online_draft",
+        orderId: "ord_fenced",
+        customerId: "cust_qa",
+        attemptId: "attempt_fenced",
+        requestHash: "draft_hash",
+        paymentStarted: true,
+        createdAtMs: Date.now(),
+      },
+    });
+    savedDocs["orders/ord_identified"] = serverDraft("ord_identified", {
+      payment: {
+        method: "online",
+        status: "pending",
+        razorpayOrderId: "order_recorded",
+      },
+    });
+
+    const stats = await expireAbandonedUnpaidOrders();
+
+    expect(savedDocs["orders/ord_fenced"].status.code).toBe("PLACED");
+    expect(savedDocs["orders/ord_identified"].status.code).toBe("PLACED");
+    expect(stats.cancelled).toBe(0);
+    expect(stats.skippedUnknown).toBe(2);
+  });
+
+  it("keeps a young unstarted draft until the age gate", async () => {
+    savedDocs["orders/ord_young_draft"] = serverDraft("ord_young_draft", {
+      createdAt: recentIso,
+      placedAt: recentIso,
+    });
+
+    const stats = await expireAbandonedUnpaidOrders();
+
+    expect(savedDocs["orders/ord_young_draft"].status.code).toBe("PLACED");
+    expect(stats.candidates).toBe(0);
+    expect(stats.cancelled).toBe(0);
+  });
+
+  it("scans legacy string-status orders in a separate lane", async () => {
+    savedDocs["orders/ord_legacy_status"] = {
+      ...abandoned("ord_legacy_status"),
+      // Legacy datastore shape: status is a bare string, invisible to
+      // where("status.code", "in", ...).
+      status: "PLACED",
+    };
+    savedDocs["payment_intents/intent_legacy_status"] = {
+      orderId: "ord_legacy_status",
+      razorpayOrderId: "rzp_legacy_status",
+    };
+    control.razorpayPayments["rzp_legacy_status"] = { items: [] };
+
+    const stats = await expireAbandonedUnpaidOrders();
+
+    expect(savedDocs["orders/ord_legacy_status"].status.code).toBe("CANCELLED");
+    expect(stats.cancelled).toBe(1);
+  });
+
+  // --- Blocked-capture marker revalidation (B) ------------------------------
+
+  it("re-checks a blocked marker: a released authorization hold no longer blocks expiry", async () => {
+    savedDocs["orders/ord_hold"] = abandoned("ord_hold", {
+      unpaidExpiryBlockedCapture: {
+        razorpayOrderId: "rzp_hold",
+        razorpayPaymentId: "pay_hold",
+        gatewayStatus: "authorized",
+        source: "gateway_check",
+        detectedAtMs: 1,
+      },
+    });
+    savedDocs["payment_intents/intent_hold"] = {
+      orderId: "ord_hold",
+      razorpayOrderId: "rzp_hold",
+    };
+    control.razorpayPayments["rzp_hold"] = {
+      items: [{ id: "pay_hold", status: "authorized" }],
+    };
+
+    const blocked = await expireAbandonedUnpaidOrders();
+    expect(savedDocs["orders/ord_hold"].status.code).toBe("PLACED");
+    expect(blocked.skippedAuthorized).toBe(1);
+
+    // The hold was released at the gateway: the marker must not outlive it.
+    control.razorpayPayments["rzp_hold"] = {
+      items: [{ id: "pay_hold", status: "failed" }],
+    };
+    const released = await expireAbandonedUnpaidOrders();
+
+    expect(savedDocs["orders/ord_hold"].status.code).toBe("CANCELLED");
+    expect(savedDocs["orders/ord_hold"].unpaidExpiryBlockedCapture).toBeNull();
+    expect(released.cancelled).toBe(1);
+  });
+
+  it("clears a stale live-verify marker when the gateway is clean", async () => {
+    savedDocs["orders/ord_stale_marker"] = abandoned("ord_stale_marker", {
+      unpaidExpiryBlockedCapture: { source: "cancel_tx_refusal", detectedAtMs: 1 },
+    });
+    savedDocs["payment_intents/intent_stale"] = {
+      orderId: "ord_stale_marker",
+      razorpayOrderId: "rzp_stale",
+    };
+    control.razorpayPayments["rzp_stale"] = { items: [] };
+
+    const stats = await expireAbandonedUnpaidOrders();
+
+    expect(savedDocs["orders/ord_stale_marker"].status.code).toBe("CANCELLED");
+    expect(savedDocs["orders/ord_stale_marker"].unpaidExpiryBlockedCapture).toBeNull();
+    expect(stats.cancelled).toBe(1);
+  });
+
+  it("checks the marker's gateway id even when its intent document is gone", async () => {
+    savedDocs["orders/ord_lost_intent"] = abandoned("ord_lost_intent", {
+      unpaidExpiryBlockedCapture: {
+        razorpayOrderId: "rzp_lost",
+        razorpayPaymentId: "pay_lost",
+        gatewayStatus: "captured",
+        source: "gateway_check",
+        detectedAtMs: 1,
+      },
+    });
+    control.razorpayPayments["rzp_lost"] = {
+      items: [{ id: "pay_lost", status: "captured" }],
+    };
+
+    const stats = await expireAbandonedUnpaidOrders();
+
+    expect(savedDocs["orders/ord_lost_intent"].status.code).toBe("PLACED");
+    expect(stats.skippedAuthorized).toBe(1);
+    expect(savedDocs["orders/ord_lost_intent"].unpaidExpiryBlockedCapture).toMatchObject({
+      razorpayOrderId: "rzp_lost",
+      gatewayStatus: "captured",
+    });
   });
 });

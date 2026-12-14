@@ -276,6 +276,36 @@ describe("expire sweep — live rider/kitchen acceptance refuses the cancel", ()
     expect(stats.skippedAccepted).toBe(1);
   });
 
+  it("interleaved: payment starting after the scan still blocks a no-intent draft cancel", async () => {
+    savedDocs["orders/ord_draft_race"] = abandoned("ord_draft_race", {
+      onlineDraft: {
+        version: 1,
+        source: "server_online_draft",
+        orderId: "ord_draft_race",
+        customerId: "cust_1",
+        attemptId: "attempt_draft_race",
+        requestHash: "hash",
+        paymentStarted: false,
+        createdAtMs: Date.now() - 35 * 60_000,
+      },
+    });
+    // No intent at scan time; createPaymentOrder fences paymentStarted before
+    // minting, so the fresh pre-cancel read must see the fence and refuse.
+    control.afterGatewayLookup = async (orderId) => {
+      if (orderId !== "ord_draft_race") return;
+      savedDocs["orders/ord_draft_race"] = {
+        ...savedDocs["orders/ord_draft_race"],
+        onlineDraft: { ...savedDocs["orders/ord_draft_race"].onlineDraft, paymentStarted: true },
+      };
+    };
+
+    const stats = await expireAbandonedUnpaidOrders();
+
+    expect(savedDocs["orders/ord_draft_race"].status.code).toBe("PLACED");
+    expect(stats.cancelled).toBe(0);
+    expect(stats.skippedUnknown).toBe(1);
+  });
+
   it("interleaved: a KOT acceptance landing INSIDE the cancel transaction still blocks the cancel", async () => {
     savedDocs["orders/ord_kot_tx_race"] = abandoned("ord_kot_tx_race");
     bindIntent("ord_kot_tx_race", "rzp_kot_tx_race");

@@ -128,6 +128,40 @@ export async function findDeliveryFeeQuoteForOrder(
   }
 }
 
+/**
+ * Hands a claimed delivery quote back once its order no longer needs it
+ * (draft retirement, cancellation, expiry). Only a quote bound to THIS order is
+ * released: a quote someone else claimed is never touched.
+ *
+ * `io` lets a caller running inside a Firestore transaction pass `tx`
+ * (read/write in the same commit); otherwise the quote document is read and
+ * written directly. Best-effort by contract: callers on a cancel path must not
+ * fail because the quote could not be released.
+ */
+export async function releaseBoundDeliveryQuote(
+  orderId: string,
+  quoteId: unknown,
+  io?: { get: (ref: any) => Promise<any>; set: (ref: any, data: any, opts?: any) => unknown }
+): Promise<"released" | "noop" | "failed"> {
+  const id = typeof quoteId === "string" ? quoteId.trim() : "";
+  if (!id || !orderId || !db || typeof db.collection !== "function") return "noop";
+  try {
+    const quoteRef = db.collection(DELIVERY_FEE_QUOTES).doc(id);
+    const reader = io ?? { get: (ref: any) => ref.get(), set: (ref: any, data: any, opts?: any) => ref.set(data, opts) };
+    const snap = await reader.get(quoteRef);
+    const data = snap?.exists ? snap.data() : null;
+    if (!data || data.usedByOrderId !== orderId) return "noop";
+    await reader.set(quoteRef, { usedByOrderId: null, usedAt: null }, { merge: true });
+    return "released";
+  } catch (err: any) {
+    console.warn(
+      `[Checkout] delivery quote release failed for order ${orderId}:`,
+      err?.message || err
+    );
+    return "failed";
+  }
+}
+
 export interface DeliveryQuoteBinding {
   quote: any;
   orderId?: string;

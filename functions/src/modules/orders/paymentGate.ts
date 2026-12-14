@@ -557,7 +557,14 @@ export function isAbandonedUnpaidOnlineOrder(order: any): boolean {
   if (!isUnpaidTerminalStatus(order?.payment?.status)) return false;
   const topStatus = String(order?.paymentStatus ?? "").toLowerCase();
   if (topStatus && !isUnpaidTerminalStatus(topStatus)) return false;
-  const code = String(order?.status?.code ?? "").toUpperCase();
+  // Legacy docs store `status` as a bare string; read both shapes so the
+  // expiry sweep's legacy lane and the cancel transaction agree on them.
+  const rawStatus = order?.status;
+  const code = String(
+    rawStatus && typeof rawStatus === "object" ? rawStatus.code : rawStatus ?? ""
+  )
+    .trim()
+    .toUpperCase();
   return code === "PLACED" || code === "PENDING";
 }
 

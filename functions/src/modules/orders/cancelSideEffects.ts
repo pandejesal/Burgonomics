@@ -1,5 +1,6 @@
 import { captureErrorSnapshot } from "../../core/errors";
 import { db } from "../../core/firebase";
+import { releaseBoundDeliveryQuote } from "../payments/deliveryQuotes";
 // NOTE: no static import of couponAuthority — a top-level import would load
 // (and could fault) that module before any try/catch here runs, defeating the
 // dynamic-import fault isolation in step 4 below. It is imported lazily there.
@@ -9,10 +10,12 @@ import { db } from "../../core/firebase";
  *
  * Extracted behaviour-identically from orderStatus.ts so that BOTH the staff
  * KDS bump (`POST /orders/bumpStatus`) and the customer-owned cancel
- * (`POST /orders/customerCancel`) converge on the same three helpers:
+ * (`POST /orders/customerCancel`) converge on the same obligations:
  *
  *   1. a DURABLE provider-cancel intent recorded on the order BEFORE the wire
  *      call (retried by the existing 5-minute reconciler tick),
+ *   1b. the single-use delivery-fee quote handed back (the same release path
+ *      online draft retirement uses),
  *   2. the idempotent Grill-Coins restore (deterministic ledger id
  *      `coin_redemption_restore_{orderId}`), and
  *   3. the POS cancel (Petpooja "Update Order Status", status "-1") for an
@@ -36,6 +39,8 @@ export interface CancelSideEffectsResult {
   providerCancelSkipped?: string;
   /** P3/r2: an explicit courier-cleanup failure keeps the obligation retryable. */
   courierCleanup?: "attempted" | "failed";
+  /** Delivery-fee quote handed back (or why it was not). */
+  deliveryQuoteReleased?: "released" | "noop" | "failed";
   coinsRestored: "restored" | "noop" | "failed";
   /** Petpooja cancel outcome — absent when the POS never received the order. */
   posCancel?: string;
@@ -309,6 +314,26 @@ export async function applyCancelSideEffects(input: {
       },
       errorStack: err?.stack,
     }).catch(() => undefined);
+  }
+
+  // --- 1b. Delivery quote: hand the claimed courier price back --------------
+  // An order that will never be fulfilled must not keep its single-use quote
+  // claimed: retention only prunes UNBOUND quotes, so a cancelled order's
+  // quote would otherwise stay bound forever. Same release path as online
+  // draft retirement; only THIS order's claim is touched.
+  try {
+    const fresh = await orderRef.get();
+    const live = fresh.exists ? ((fresh.data() || {}) as any) : {};
+    result.deliveryQuoteReleased = await releaseBoundDeliveryQuote(
+      orderId,
+      live.deliveryQuoteId
+    );
+  } catch (err: any) {
+    result.deliveryQuoteReleased = "failed";
+    console.warn(
+      `[CancelSideEffects] delivery quote release skipped for cancelled order ${orderId}:`,
+      err?.message || err
+    );
   }
 
   // --- 2. POS: cancel the order at Petpooja, exactly once --------------------
