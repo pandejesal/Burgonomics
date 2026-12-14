@@ -830,6 +830,23 @@ const globalQuoteGate = globalStrictRateLimit("quote");
 export const app = express();
 app.set("trust proxy", 1);
 
+// Petpooja-only production profile: serve the vendor bridge and health, and
+// refuse every payment/order/customer route. This is what lets the POS bridge
+// go live before Razorpay KYC without exposing half-configured payments.
+if (process.env.PETPOOJA_ONLY === "true") {
+  app.use((req, res, next) => {
+    const path = normalizedPath(req.path);
+    if (path === "/health" || path.startsWith("/petpooja/")) {
+      next();
+      return;
+    }
+    res.status(503).json({
+      error: "This deployment serves only the Petpooja bridge.",
+      code: "PETPOOJA_ONLY",
+    });
+  });
+}
+
 // S7 — baseline transport hardening, first in the chain so EVERY outcome
 // (including a 503 fail-closed, a 404 and an error) carries it:
 //   • `x-powered-by` advertises the runtime and version for no benefit;

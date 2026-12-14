@@ -139,6 +139,12 @@ export const config = {
   loyalty: {
     redemptionEnabled: process.env.GRILL_COINS_REDEMPTION_ENABLED === "true",
   },
+  /**
+   * Petpooja-only production profile. When true, the process boots without
+   * Razorpay credentials and serves ONLY /health and /petpooja/*; every other
+   * route returns 503. Used to bring the POS bridge live before payments KYC.
+   */
+  petpoojaOnly: process.env.PETPOOJA_ONLY === "true",
   razorpay: {
     keyId: process.env.RAZORPAY_KEY_ID || "",
     keySecret: process.env.RAZORPAY_KEY_SECRET || "",
@@ -502,6 +508,14 @@ export function assertWebhookSecrets(
 function integrationEnabledForSecret(envName: string): boolean {
   if (envName.startsWith("PORTER_")) return config.porter.enabled;
   if (envName.startsWith("PETPOOJA_")) return config.petpooja.enabled;
+  // Petpooja-only profile: payments and the delivery OTP are intentionally
+  // absent, and every non-Petpooja route is 503. Do not demand unused secrets.
+  if (
+    config.petpoojaOnly &&
+    (envName.startsWith("RAZORPAY_") || envName === "OTP_HMAC_SECRET")
+  ) {
+    return false;
+  }
   return true;
 }
 
@@ -654,6 +668,13 @@ export function assertProductionKeys(): void {
   // Using deploymentEnv() directly ensures Cloud Run containers (which always set
   // NODE_ENV=production) honor BURGONOMICS_ENV="dev" or "staging".
   const declared = deploymentEnv();
+  // A Petpooja-only process with Petpooja disabled would boot with no usable
+  // feature at all. Refuse that ambiguity rather than silently serving 503s.
+  if (config.petpoojaOnly && !config.petpooja.enabled) {
+    throw new Error(
+      "FATAL: PETPOOJA_ONLY=true requires PETPOOJA_ENABLED=true — refusing a bridge with no bridge."
+    );
+  }
   // Staging mirrors prod secrets for ENABLED integrations; a capability that is
   // switched off does not demand credentials it will never use (C11). Mocks are
   // banned here too by default — a staging project with live-shaped secrets is

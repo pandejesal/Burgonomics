@@ -40,6 +40,13 @@ const CORE: Record<string, string> = {
 const TOUCHED = [
   ...Object.keys(CORE),
   "PETPOOJA_WEBHOOK_SECRET",
+  "PETPOOJA_ONLY",
+  "PETPOOJA_MENU_URL",
+  "PETPOOJA_ORDER_URL",
+  "PETPOOJA_STOCK_URL",
+  "PETPOOJA_CANCEL_URL",
+  "PETPOOJA_CALLBACK_URL",
+  "BRANCH_SECRETS_STRICT",
   "BURGONOMICS_ENV",
   "NODE_ENV",
 ];
@@ -143,6 +150,49 @@ describe("petpooja inbound secret: enabled production boot needs PETPOOJA_WEBHOO
       { BURGONOMICS_ENV: "dev", PETPOOJA_WEBHOOK_SECRET: undefined },
       (env) => {
         expect(() => env.assertProductionKeys()).not.toThrow();
+      }
+    );
+  });
+});
+
+describe("Petpooja-only production profile", () => {
+  it("boots without Razorpay keys when Petpooja-only and fully configured", async () => {
+    await inFreshEnv(
+      {
+        BURGONOMICS_ENV: "production",
+        PETPOOJA_ONLY: "true",
+        PETPOOJA_ENABLED: "true",
+        PETPOOJA_WEBHOOK_SECRET: "unit_pp_inbound_token",
+        PETPOOJA_MENU_URL:
+          "https://pponlineordercb.petpooja.com/mapped_restaurant_menus",
+        PETPOOJA_ORDER_URL: "https://pponlineordercb.petpooja.com/save_order",
+        PETPOOJA_STOCK_URL:
+          "https://pponlineordercb.petpooja.com/update_item_stock",
+        PETPOOJA_CANCEL_URL:
+          "https://pponlineordercb.petpooja.com/update_order_status",
+        PETPOOJA_CALLBACK_URL:
+          "https://asia-south1-burgonomics-prod.cloudfunctions.net/api/petpooja/webhook",
+        RAZORPAY_KEY_ID: undefined,
+        RAZORPAY_KEY_SECRET: undefined,
+        RAZORPAY_WEBHOOK_SECRET: undefined,
+        OTP_HMAC_SECRET: undefined,
+        BRANCH_SECRETS_STRICT: "true",
+      },
+      (env) => {
+        expect(() => env.assertProductionKeys()).not.toThrow();
+      }
+    );
+  });
+
+  it("refuses Petpooja-only when Petpooja itself is disabled", async () => {
+    await inFreshEnv(
+      {
+        BURGONOMICS_ENV: "production",
+        PETPOOJA_ONLY: "true",
+        PETPOOJA_ENABLED: "false",
+      },
+      (env) => {
+        expect(() => env.assertProductionKeys()).toThrow(/PETPOOJA_ONLY/);
       }
     );
   });
