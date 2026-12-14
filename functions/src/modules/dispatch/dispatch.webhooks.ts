@@ -1211,9 +1211,12 @@ export async function handleDispatchWebhook(
     }
   };
 
-  // Freshness: a stale retry must not rewind newer order state.
+  // Freshness: a stale retry must not rewind newer order state. DELIVERED is
+  // the exception: it is forward-only, and the terminal guard below still
+  // refuses it on a cancelled booking. Borzo has no status poller, so parking
+  // a late completion left the order in transit forever and COD unsettled.
   const eventTs = eventTimestampMs(payload);
-  if (eventTs !== null) {
+  if (eventTs !== null && event !== "DELIVERED") {
     const skew = Date.now() - eventTs;
     if (skew > DISPATCH_WEBHOOK_FRESHNESS_MS || skew < -DISPATCH_WEBHOOK_FUTURE_SKEW_MS) {
       log(`Stale event ${rawEvent} parked (skew ${Math.round(skew / 1000)}s)`);

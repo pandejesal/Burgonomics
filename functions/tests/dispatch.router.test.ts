@@ -1021,11 +1021,12 @@ describe("dispatch webhooks (DR10)", () => {
     });
   });
 
-  it("parks stale events (>15min old) instead of rewinding newer order state", async () => {
+  it("parks stale non-terminal events (>15min old) instead of rewinding newer order state", async () => {
     seedOrder("ord_stale", { deliveryStatus: "in_transit" });
     const payload = {
-      event: "DELIVERED",
+      event: "RIDER_CANCELLED",
       order_id: "BZ-DEL-1",
+      reason: "Rider too busy",
       timestamp: Date.now() - 20 * 60 * 1000,
     };
     const raw = JSON.stringify(payload);
@@ -1035,6 +1036,30 @@ describe("dispatch webhooks (DR10)", () => {
     const parkKeys = keysWithPrefix("unmatched_dispatch_events/");
     expect(parkKeys).toHaveLength(1);
     expect(savedDocs[parkKeys[0]]).toMatchObject({ reason: "stale_event" });
+  });
+
+  it("applies a late DELIVERED because it is forward-only", async () => {
+    seedOrder("ord_late_del", {
+      deliveryStatus: "in_transit",
+      dispatchProvider: "borzo",
+      dispatchOrderId: "BZ-DEL-1",
+      branchId: "branch_ahmedabad_1",
+    });
+    savedDocs["dispatch_order_map/BZ-DEL-1"] = { orderId: "ord_late_del", provider: "borzo" };
+
+    const payload = {
+      event: "DELIVERED",
+      order_id: "BZ-DEL-1",
+      timestamp: Date.now() - 20 * 60 * 1000,
+    };
+    const raw = JSON.stringify(payload);
+    await handleDispatchWebhook("borzo", raw, borzoSig(raw), payload);
+
+    // Borzo has no status poller; parking a late completion left the order in
+    // transit forever and COD unsettled. The terminal guard still refuses this
+    // event on a cancelled booking.
+    expect(docOf("ord_late_del").deliveryStatus).toBe("delivered");
+    expect(keysWithPrefix("unmatched_dispatch_events/")).toHaveLength(0);
   });
 
   it("applies RIDER_CANCELLED with needsRebook and marks the dedup doc processed", async () => {
