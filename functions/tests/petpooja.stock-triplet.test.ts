@@ -332,6 +332,22 @@ describe("outbound POS stock push — triplet writes", () => {
     expect(res).toBe(true);
     expect(tripletOf("30792")).toEqual({ inStock: false, isAvailable: false, available: false });
   });
+
+  it("refuses a contradictory success status with an explicit negative success", async () => {
+    seedProduct("30793", { inStock: true, isAvailable: true, available: true });
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({ status: "success", success: "0", message: "Item not found" }),
+    });
+
+    const res = await pushItemStockToPetpooja(BRANCH, "30793", false);
+
+    // The body says "success" and "refused" at once. The refusal wins, so the
+    // local triplet must not be committed while the POS still has it live.
+    expect(res).toBe(false);
+    expect(tripletOf("30793")).toEqual({ inStock: true, isAvailable: true, available: true });
+  });
 });
 
 describe("menu sync — triplet product payload", () => {

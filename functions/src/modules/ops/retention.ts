@@ -20,13 +20,14 @@
  *
  * `admin_audit_logs` retention bound (explicit, not forever): rows are kept
  * HOT for `ADMIN_AUDIT_LOG_RETENTION_DAYS` (730 days) from creation. The audit
- * writer stamps `expiresAt = createdAt + bound` on every row; the bound is
- * enforced by the Firestore TTL policy on `admin_audit_logs.expiresAt`, and
- * rows under legal/dispute hold are archived to
- * `ADMIN_AUDIT_LOG_ARCHIVE_COLLECTION` before their TTL expiry. This worker
- * therefore excludes `admin_audit_logs` from hard deletion (below) — audit
- * evidence is never deleted by the operational pruner, but it no longer
- * accumulates unbounded either.
+ * writer stamps `expiresAt = createdAt + bound` on every row. Where a Firestore
+ * TTL policy exists on `admin_audit_logs.expiresAt`, `modules/ops/auditArchive.ts`
+ * copies rows inside the 30-day expiry window to
+ * `ADMIN_AUDIT_LOG_ARCHIVE_COLLECTION` before the TTL can remove them; it
+ * deletes the hot row only after a successful copy and extends `expiresAt` for
+ * a row marked `legalHold: true`. This worker therefore excludes
+ * `admin_audit_logs` from hard deletion (below) — audit evidence is never
+ * deleted by the operational pruner.
  */
 
 /** Hot-retention bound for `admin_audit_logs`, in days from `createdAt`. */

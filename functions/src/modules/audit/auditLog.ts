@@ -101,10 +101,11 @@ async function alertSensitiveAuditFailure(input: AuditLogInput, code: string): P
  *
  * Retention bound: every row carries `expiresAt` =
  * createdAt + `ADMIN_AUDIT_LOG_RETENTION_DAYS` (see ops/retention.ts).
- * The retention worker deliberately never hard-deletes this collection;
- * the bound is enforced by the Firestore TTL policy on `expiresAt`
- * (archive to `admin_audit_logs_archive` before expiry where a legal
- * hold applies), so audit rows are bounded, not kept forever.
+ * The retention worker deliberately never hard-deletes this collection.
+ * `modules/ops/auditArchive.ts` copies rows inside the 30-day expiry window to
+ * `admin_audit_logs_archive` before any TTL can remove them, deletes the hot
+ * row only after a successful copy, and extends `expiresAt` for a row marked
+ * `legalHold: true`.
  */
 export async function writeAuditLog(input: AuditLogInput): Promise<boolean> {
   const sensitive = isSensitiveAuditAction(input);

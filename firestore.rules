@@ -109,6 +109,7 @@ service cloud.firestore {
     // reassigned operator kept the old outlet (and lost the new one).
     function ownsBranch(branchId) {
       return isBrandOwner() || (
+        branchId is string && branchId.size() > 0 &&
         isBranchOwner() &&
         exists(/databases/$(database)/documents/admins/$(request.auth.uid)) && (
           (getAdminDoc().data.get('branchIds', []) is list
@@ -125,6 +126,7 @@ service cloud.firestore {
     // and the legacy singular branchId on that row are accepted.
     function ownsBranchAsOwner(branchId) {
       return isBrandOwner() || (
+        branchId is string && branchId.size() > 0 &&
         hasRole(['branch_owner']) &&
         exists(/databases/$(database)/documents/admins/$(request.auth.uid)) && (
           (getAdminDoc().data.get('branchIds', []) is list

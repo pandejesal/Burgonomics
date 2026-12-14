@@ -218,7 +218,12 @@ export const config = {
     apiKey: process.env.PORTER_API_KEY || "",
     customerId: process.env.PORTER_CUSTOMER_ID || "",
     webhookSecret: process.env.PORTER_WEBHOOK_SECRET || "",
-    baseUrl: process.env.PORTER_BASE_URL || "https://api.porter.in",
+    baseUrl:
+      process.env.PORTER_BASE_URL ||
+      // No implicit live host outside production. A staging/dev process that
+      // re-enables Porter without a URL must fail at the request, not book a
+      // real rider against the live carrier.
+      (declaredEnvForDefaults() === "production" ? "https://api.porter.in" : ""),
   },
   // Multi-provider dispatch (references/delivery_routing.md §9). Providers are
   // OPTIONAL: an unset key excludes the provider from the quote fan-out (it is

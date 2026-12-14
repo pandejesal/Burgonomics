@@ -173,6 +173,7 @@ import { operatingStatusErrorResponse } from "./modules/stores/storeStatusRouteE
 import { registerResolveStoreWriteRoute } from "./modules/stores/resolveStoreWriteRoute";
 import { registerOutletLinkRoutes } from "./modules/stores/outletLinkRoutes";
 import { registerRatingsReadRoute } from "./modules/ratings/ratingsReadRoute";
+import { registerConsentRoutes } from "./modules/consent/consentRoutes";
 import { getOwnerDeliveryOtp } from "./modules/orders/deliveryHandover.service";
 import { DeliveryOtpError } from "./modules/orders/deliveryOtp";
 import {
@@ -324,6 +325,7 @@ const loadDispatchReadiness = () => import("./modules/dispatch/readiness");
 const loadPetpoojaTestRunner = () => import("./modules/petpooja/testRunner");
 const loadRetention = () => import("./modules/ops/retention");
 const loadAgeRetention = () => import("./modules/ops/ageRetention");
+const loadAuditArchive = () => import("./modules/ops/auditArchive");
 
 // Live production-key enforcement.
 //
@@ -3800,6 +3802,9 @@ app.post(
 // rule the store-status and settlement routes use.
 registerRatingsReadRoute(app);
 
+// DPDP consent evidence: server-owned, append-only, uid from the verified token.
+registerConsentRoutes(app);
+
 registerResolveStoreWriteRoute(app);
 
 // Phase 1 (private outlet ids): additive replacement read channels. The apps
@@ -4386,6 +4391,39 @@ export const anonymiseAgedRecords = onSchedule(
     console.log(
       `[Age Retention] scanned ${summary.scanned}, anonymised ${summary.anonymised}, ` +
         `skipped ${summary.skipped}, failed ${summary.failed}, opsRecorded ${summary.opsRecorded}`
+    );
+  }
+);
+
+// Audit archive + legal hold: copy rows inside the 30-day expiry window to
+// `admin_audit_logs_archive` before any TTL can remove them. Expired,
+// non-held rows are deleted only after the copy succeeds; a held row keeps
+// its hot copy by extending `expiresAt`. Daily at 04:45 IST, after the age
+// anonymisation run. See modules/ops/auditArchive.ts.
+export const archiveAdminAuditLogs = onSchedule(
+  {
+    region: REGION,
+    schedule: "45 4 * * *", // Daily at 04:45 AM IST
+    timeZone: "Asia/Kolkata",
+    timeoutSeconds: 540,
+  },
+  async () => {
+    assertScheduledRuntime();
+    const { archiveAdminAuditLogsWorker } = await loadAuditArchive();
+    const { ran, result } = await withSchedulerLock(
+      "archive-admin-audit-logs",
+      12 * 60 * 60 * 1000,
+      () => archiveAdminAuditLogsWorker()
+    );
+    if (!ran) {
+      console.log("[Audit Archive] previous run still active — skipped");
+      return;
+    }
+    const summary = result as Awaited<ReturnType<typeof archiveAdminAuditLogsWorker>>;
+    console.log(
+      `[Audit Archive] scanned ${summary.scanned}, archived ${summary.archived}, ` +
+        `deleted ${summary.deleted}, held-extended ${summary.heldExtended}, ` +
+        `failed ${summary.failed}, truncated ${summary.truncated}`
     );
   }
 );

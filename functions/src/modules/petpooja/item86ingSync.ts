@@ -1477,9 +1477,20 @@ export async function pushItemStockToPetpooja(
     // all documented forms, like orderPush does. Anything else (HTTP error,
     // empty/garbage body, explicit reject) is a FAILURE, and a failure must
     // leave an alert behind: the KDS is about to show "not synced".
+    //
+    // The same contradiction the KOT path vetoes applies here: a body that
+    // says `status:"success"` but carries `success:"0"/0/false` (or an HTTP
+    // error code) is a REFUSAL, not an acknowledgement. Accepting it would
+    // commit the local stock triplet while the POS kept the item live.
+    const explicitNegativeSuccess =
+      result?.success === "0" ||
+      result?.success === 0 ||
+      result?.success === false ||
+      (typeof result?.code === "number" && result.code >= 400);
     const acked =
       response.ok &&
       !!result &&
+      !explicitNegativeSuccess &&
       (result.success === "1" ||
         result.success === 1 ||
         result.success === true ||
