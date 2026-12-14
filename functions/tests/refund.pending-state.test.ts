@@ -41,10 +41,12 @@ function releaseBlock(): string {
 }
 
 describe("a pending gateway refund is not stamped settled", () => {
-  it("detects the gateway's pending state on the refund response", () => {
+  it("requires proof (processed + positive matching amount) before settling", () => {
     const block = releaseBlock();
-    expect(block).toContain("gatewaySaysPending");
-    expect(block).toContain('refundResult.status.toLowerCase() === "pending"');
+    expect(block).toContain("gatewayProvenProcessed");
+    expect(block).toContain('gatewayRefundStatus === "processed"');
+    expect(block).toContain("hasProvenRefundAmount");
+    expect(block).toContain("echoedAmountMatchesRequest");
   });
 
   it("marks the order in-flight instead of refunded", () => {
@@ -76,7 +78,7 @@ describe("a pending gateway refund is not stamped settled", () => {
 
   it("returns before the completion write, so nothing downstream says refunded", () => {
     const block = releaseBlock();
-    const pendingBranch = block.indexOf("if (gatewaySaysPending) {");
+    const pendingBranch = block.indexOf("if (!gatewayProvenProcessed) {");
     const earlyReturn = block.indexOf("return { nextTotal, fullyRefunded: false };", pendingBranch);
     const completion = block.indexOf("orderCompleteData.refundStatus = refundStatusValue");
     expect(pendingBranch).toBeGreaterThan(-1);

@@ -272,8 +272,8 @@ export function postRefundWithIdempotency(
  *
  * Only two outcomes do:
  *  - a definite gateway 4xx (the gateway answered and refused the request),
- *    EXCEPT HTTP 409 — see the in-function note; it is an unresolved in-flight/
- *    already-processed conflict, never a refusal, and
+ *    EXCEPT HTTP 408/409/429 — see the in-function notes; those are unresolved
+ *    or throttled outcomes, never a refusal, and
  *  - an error that provably never left this process (DNS/connect failures and
  *    a refused connection happen before the request is written).
  *
@@ -306,9 +306,20 @@ export function classifyRefundFailure(err: any): {
   if (Number.isFinite(status) && status === 408) {
     return { claimReleased: false, reason: "gateway_timeout_unresolved_408" };
   }
+  // (audit MEDIUM-HIGH #2) HTTP 429 is NOT a rejection either. A throttle can
+  // be answered AFTER the gateway already created the refund, so a 429 proves
+  // nothing about the money. Treating it as definite released the claim, and a
+  // retry under a NEW request id minted a new idempotency key and refunded the
+  // same capture twice. Keep the claim and force same-key
+  // replay/reconciliation. This mirrors `classifyPayoutFailure`, and the 429
+  // uncertainty `createPaymentOrder` already honours.
+  if (Number.isFinite(status) && status === 429) {
+    return { claimReleased: false, reason: "gateway_throttled_429" };
+  }
   if (Number.isFinite(status) && status >= 400 && status < 500) {
-    // A real 4xx rejection (rate limit / lock / validation) means the gateway
-    // did not create a refund; the claim may be released.
+    // A real 4xx rejection (validation / auth / lock) means the gateway did
+    // not create a refund; the claim may be released. 408/409/429 never reach
+    // here.
     return { claimReleased: true, reason: `gateway_rejected_${status}` };
   }
   const code = String(err?.code || "");
@@ -3727,6 +3738,92 @@ export function refundRequestDocId(
 }
 
 /**
+ * Releases a refund claim after a PROVEN gateway rejection, transactionally.
+ *
+ * The old release was a plain merge-set computed from the claim-time snapshot.
+ * That could REGRESS a refund settled concurrently: a `refund.processed`
+ * webhook landing between the claim and this release writes `refundObligation
+ * SETTLED`, a settled `refundStatus` and the ledger entry, and the stale write
+ * then restored the pre-claim status over it. So the release re-reads the
+ * order in a transaction and:
+ *  - clears the lease only while THIS request still owns it (the same fencing
+ *    as the success path's `stillOwnsClaim`),
+ *  - restores `refundStatus` only when the stored value still describes the
+ *    claim: not a settled word that changed after it, and not a sibling
+ *    pending identity holding a live ledger reservation,
+ *  - never touches the ledger, the obligation, the pending marker or records.
+ */
+async function releaseRefundClaimAfterRejection(args: {
+  runTx: (fn: (tx: any) => Promise<any>) => Promise<any>;
+  orderRef: any;
+  refundRequestId?: string;
+  priorRefundStatus: string | null | undefined;
+}): Promise<void> {
+  const { runTx, orderRef, refundRequestId, priorRefundStatus } = args;
+  await runTx(async (tx: any) => {
+    const snap = await tx.get(orderRef);
+    if (!snap || !snap.exists) return;
+    const fresh = (snap.data() || {}) as any;
+
+    const freshHasClaimObj =
+      fresh.refundActiveClaim &&
+      typeof fresh.refundActiveClaim === "object" &&
+      !Array.isArray(fresh.refundActiveClaim) &&
+      typeof fresh.refundActiveClaim.claimedAt === "number" &&
+      Number.isFinite(fresh.refundActiveClaim.claimedAt) &&
+      fresh.refundActiveClaim.claimedAt > 0;
+    const freshHasClaimedAt =
+      typeof fresh.refundClaimedAt === "number" &&
+      Number.isFinite(fresh.refundClaimedAt) &&
+      fresh.refundClaimedAt > 0;
+    const freshClaim = freshHasClaimObj
+      ? fresh.refundActiveClaim
+      : freshHasClaimedAt
+        ? { requestId: fresh.refundClaimedRequestId ?? null }
+        : null;
+    const stillOwnsClaim =
+      !freshClaim || (freshClaim.requestId ?? null) === (refundRequestId ?? null);
+    if (!stillOwnsClaim) return;
+
+    const storedStatus =
+      typeof fresh.refundStatus === "string" ? fresh.refundStatus : null;
+    // A settled word that no longer matches the pre-claim value was written by
+    // a concurrent settlement (the webhook), never by this claim.
+    const storedIsSettled =
+      storedStatus === "refunded" || storedStatus === "partially_refunded";
+    const settlementLanded =
+      storedIsSettled && storedStatus !== (priorRefundStatus ?? null);
+    // A sibling pending identity with a live ledger reservation keeps its
+    // `refund_pending` words; restoring over it would hide it from the
+    // single-in-flight guard.
+    const pendingId =
+      typeof fresh.refundPendingGatewayId === "string"
+        ? fresh.refundPendingGatewayId.trim()
+        : "";
+    const freshLedger =
+      fresh.refundLedger &&
+      typeof fresh.refundLedger === "object" &&
+      !Array.isArray(fresh.refundLedger)
+        ? (fresh.refundLedger as Record<string, number>)
+        : {};
+    const siblingPending = !!pendingId && (Number(freshLedger[pendingId]) || 0) > 0;
+
+    tx.set(
+      orderRef,
+      {
+        ...(settlementLanded || siblingPending
+          ? {}
+          : { refundStatus: priorRefundStatus ? priorRefundStatus : null }),
+        refundClaimedAt: null,
+        refundActiveClaim: null,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+  });
+}
+
+/**
  * Executes a full or partial refund with proportional Route transfer reversal.
  *
  * Fail-closed + idempotent (B2-S1, H-M6/C9 companion): the order must exist
@@ -4379,9 +4476,17 @@ export async function autoRefund(
       const knownPendingReservedPaise = pendingGatewayId
         ? Number(ledgerForPending[pendingGatewayId]) || 0
         : 0;
+      // An ACCEPTED identity also blocks when its amount is UNKNOWN: a
+      // missing/zero gateway echo reserves nothing in the ledger, yet
+      // `refundId` naming the pending gateway refund proves the gateway holds
+      // one. Refusing is the only fail-closed answer (the webhook settles it,
+      // or ops reconciles). A marker with neither a reservation nor that
+      // accepted-id receipt is stale junk and does not block here.
+      const acceptedIdentityWithoutReservation =
+        !!pendingGatewayId && String(data?.refundId || "") === pendingGatewayId;
       if (
         pendingGatewayId &&
-        knownPendingReservedPaise > 0 &&
+        (knownPendingReservedPaise > 0 || acceptedIdentityWithoutReservation) &&
         String(data.refundStatus || "") === "refund_pending" &&
         !isMatchingPendingRecovery
       ) {
@@ -4474,12 +4579,23 @@ export async function autoRefund(
     // transaction, so no claim-time ledger snapshot is needed here. The prior
     // status is returned so a gateway failure can release the claim WITHOUT
     // erasing a "partially_refunded" state.
+    //
+    // `expectedRefundPaise` is the EXACT paise this POST was for: the explicit
+    // partial amount, or the remaining capture of a full request. The
+    // settlement proof compares the gateway echo against it, so a response
+    // that names a different amount can never be booked as this refund.
     return {
       existingTotal,
       priorRefundStatus: typeof data.refundStatus === "string" ? data.refundStatus : null,
       routeTransferStatus:
         typeof data.routeTransferStatus === "string" ? data.routeTransferStatus : null,
       gatewayKey: gatewayKeyToUse,
+      expectedRefundPaise:
+        requestedPaise !== null
+          ? requestedPaise
+          : authorityCapturePaise !== null
+            ? Math.max(0, authorityCapturePaise - recordedRefundedPaise)
+            : null,
     };
   });
   if ((claimed as any).replay) return (claimed as any).replay;
@@ -4488,6 +4604,7 @@ export async function autoRefund(
     | null
     | undefined;
   const gatewayKey = (claimed as any).gatewayKey as string;
+  const expectedRefundPaise = (claimed as any).expectedRefundPaise as number | null;
   // F7a: `reverse_all` is sent ONLY when a transfer actually exists to reverse.
   // Razorpay's partial-refund behaviour is undocumented, so the key is omitted
   // for every non-settled lane instead of asking the gateway to decide.
@@ -4536,7 +4653,10 @@ export async function autoRefund(
     refundResult = {
       id: mockRefundId,
       payment_id: razorpayPaymentId,
-      amount: refundPayload.amount || 10000,
+      // Mirror the request like the live gateway does: the explicit partial
+      // amount, or the remaining capture for a full request. The old constant
+      // 10000 echo disagreed with every capture that was not exactly ₹100.
+      amount: refundPayload.amount ?? expectedRefundPaise ?? 10000,
       status: "processed",
     };
   } else {
@@ -4594,22 +4714,17 @@ export async function autoRefund(
       // PROVEN REJECTION: the gateway answered with a definite 4xx (or the
       // request provably never left), so no money moved. Release the claim
       // lease so a later legitimate refund is not wedged behind
-      // REFUND_IN_PROGRESS for the full TTL. Restore the pre-claim status so a
-      // "partially_refunded" order keeps its history. If the release write
-      // fails, the original 502 still wins.
+      // REFUND_IN_PROGRESS for the full TTL. The release is transactionally
+      // fenced: it restores the pre-claim status so a "partially_refunded"
+      // order keeps its history, but never over a refund a concurrent webhook
+      // settled. If the release write fails, the original 502 still wins.
       try {
-        await orderRef.set(
-          {
-            refundStatus: priorRefundStatus ? priorRefundStatus : null,
-            // `null`, not a delete sentinel: every reader here guards on a
-            // positive numeric stamp or an object shape, so `null` reads as
-            // "no lease" on both real Firestore and the datastore shims.
-            refundClaimedAt: null,
-            refundActiveClaim: null,
-            updatedAt: FieldValue.serverTimestamp(),
-          },
-          { merge: true }
-        );
+        await releaseRefundClaimAfterRejection({
+          runTx,
+          orderRef,
+          refundRequestId,
+          priorRefundStatus,
+        });
       } catch (releaseErr: any) {
         console.warn(
           `[Payments] refund claim release failed for order ${orderId} (retry will wait for the lease TTL):`,
@@ -4684,15 +4799,12 @@ export async function autoRefund(
   // wedging the order on REFUND_IN_PROGRESS with no matching release path.
   if (String(refundResult?.status || "").toLowerCase() === "failed") {
     try {
-      await orderRef.set(
-        {
-          refundStatus: priorRefundStatus ? priorRefundStatus : null,
-          refundClaimedAt: null,
-          refundActiveClaim: null,
-          updatedAt: FieldValue.serverTimestamp(),
-        },
-        { merge: true }
-      );
+      await releaseRefundClaimAfterRejection({
+        runTx,
+        orderRef,
+        refundRequestId,
+        priorRefundStatus,
+      });
       // The request record must also FAIL, and rotate its generation: leaving
       // it `pending` under the same gateway key made every same-request retry
       // replay the failed refund forever (a gateway replays a key it already
@@ -4897,16 +5009,47 @@ export async function autoRefund(
      *   https://razorpay.com/docs/api/refunds/entity
      *   https://razorpay.com/docs/payments/refunds/faqs
      *
-     * So a pending refund must NOT be stamped settled. The money is committed
-     * with the gateway but has not reached the customer, so the order is marked
-     * in-flight and the webhook promotes it. Treating it as settled told the
-     * customer "refunded" before the gateway had moved anything, and dropped the
-     * console row an operator would need to chase a stuck refund.
+     * A 2xx is therefore NOT proof of settlement by itself. The proof shape is
+     * `processed` AND a finite amount > 0 AND that amount equal to what this
+     * POST was for (`expectedRefundPaise`). A missing/`created` status, a
+     * missing/zero amount (the same shape the `refund.processed` webhook
+     * parks) or a mismatched amount all mean "accepted, not proven". They keep
+     * the accepted identity, reserve what is known, and mark the order
+     * in-flight for the webhook to promote. Treating them as settled told the
+     * customer "refunded" before the gateway had moved anything, consumed the
+     * refund cap with an amount nobody could verify, and dropped the console
+     * row an operator would need to chase a stuck refund.
      */
-    const gatewaySaysPending =
-      typeof refundResult?.status === "string" &&
-      refundResult.status.toLowerCase() === "pending";
-    if (gatewaySaysPending) {
+    const gatewayRefundStatus = String(refundResult?.status || "").toLowerCase();
+    const echoedRefundPaise = Number(refundResult?.amount);
+    const hasProvenRefundAmount =
+      Number.isFinite(echoedRefundPaise) && echoedRefundPaise > 0;
+    // `expectedRefundPaise` is null only when nothing on record can bound the
+    // capture (a full request on a capture-less legacy order): then a positive
+    // echoed amount is the most that can be checked, matching the pre-existing
+    // full-intent semantics.
+    const echoedAmountMatchesRequest =
+      expectedRefundPaise === null || echoedRefundPaise === expectedRefundPaise;
+    const gatewayProvenProcessed =
+      gatewayRefundStatus === "processed" &&
+      hasProvenRefundAmount &&
+      echoedAmountMatchesRequest;
+    if (gatewayRefundStatus === "failed") {
+      // A 2xx with status `failed` means the refund did NOT move. Closing the
+      // obligation here (SETTLED), consuming the ledger cap and completing the
+      // operator row would record money that never returned — and the later
+      // `refund.failed` webhook deliberately refuses to release a settled id,
+      // so it could not self-heal. Throw: the outer failure path releases the
+      // claim, the reservation survives, and the client/retry sees a real
+      // failure.
+      const failed: any = new Error(
+        "Razorpay returned refund status failed — no money moved; retry or handle manually"
+      );
+      failed.statusCode = 502;
+      failed.code = "REFUND_GATEWAY_FAILED";
+      throw failed;
+    }
+    if (!gatewayProvenProcessed) {
       const inFlightData: Record<string, any> = {
         settlementProcessedRefunds: withoutProcessedRefund(fresh?.settlementProcessedRefunds, refundId),
         refundAmount: amountRupees ?? null,
@@ -5177,32 +5320,16 @@ export async function autoRefund(
       return { nextTotal, fullyRefunded: false };
     }
 
-    // A 2xx POST whose gateway status is NOT `processed` is not proof of money
-    // returned. Only a proven processed status may enter the statement map.
-    const gatewayRefundStatus = String(refundResult?.status || "").toLowerCase();
-    // A 2xx with status `failed` means the refund did NOT move. Closing the
-    // obligation here (SETTLED), consuming the ledger cap and completing the
-    // operator row would record money that never returned — and the later
-    // `refund.failed` webhook deliberately refuses to release a settled id, so
-    // it could not self-heal. Throw: the outer failure path releases the claim,
-    // the reservation survives, and the client/retry sees a real failure.
-    if (gatewayRefundStatus === "failed") {
-      const failed: any = new Error(
-        "Razorpay returned refund status failed — no money moved; retry or handle manually"
-      );
-      failed.statusCode = 502;
-      failed.code = "REFUND_GATEWAY_FAILED";
-      throw failed;
-    }
-    const gatewaySaysProcessed = gatewayRefundStatus === "processed";
+    // PROVEN settlement: `processed`, a positive finite amount, and that amount
+    // matches what the POST was for (the preamble above already routed every
+    // unproven shape into the pending lane). Only now may the statement map
+    // carry this refund.
     const orderCompleteData: Record<string, any> = {
-      settlementProcessedRefunds: gatewaySaysProcessed
-        ? processedRefundMap(
-            fresh?.settlementProcessedRefunds,
-            refundId,
-            Number(refundResult.amount) || 0
-          )
-        : withoutProcessedRefund(fresh?.settlementProcessedRefunds, refundId),
+      settlementProcessedRefunds: processedRefundMap(
+        fresh?.settlementProcessedRefunds,
+        refundId,
+        Number(refundResult.amount) || 0
+      ),
       refundAmount: amountRupees ?? null,
       refundedTotalPaise: nextTotal,
       refundLedger: freshLedger,

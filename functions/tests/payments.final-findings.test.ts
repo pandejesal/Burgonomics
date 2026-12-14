@@ -611,3 +611,338 @@ describe("FINDING 2 — only a PROVEN rejection releases the refund claim", () =
     expect(refundLedgerKeys()).toHaveLength(1);
   });
 });
+
+// ===========================================================================
+// FINDINGS 6/7/8 (audit wave) — settlement proof, HTTP 429, release fencing.
+// ===========================================================================
+describe("refund settlement proof, 429 and release fencing", () => {
+  const seedRefundableOrder = (orderId: string, paymentId: string) => {
+    docs.set(`orders/${orderId}`, {
+      id: orderId,
+      customerId: "cust_fin",
+      branchId: BRANCH,
+      payment: {
+        razorpayPaymentId: paymentId,
+        status: "completed",
+        capturedAmountPaise: 10000,
+      },
+      "payment.razorpayPaymentId": paymentId,
+      "payment.capturedAmountPaise": 10000,
+      pricing: { grandTotal: 100 },
+      paymentStatus: "completed",
+    });
+  };
+
+  /** The operator row the refund console reads, keyed by the request's row id. */
+  const seedOperatorRow = (rowId: string, orderId: string) => {
+    docs.set(`refunds/${rowId}`, {
+      id: rowId,
+      orderId,
+      status: "PENDING",
+      amountPaise: 4000,
+    });
+  };
+
+  const requestDoc = (orderId: string, paymentId: string, requestId: string) =>
+    docs.get(
+      `payment_refund_requests/prfnd_${crypto
+        .createHash("sha256")
+        .update(JSON.stringify([orderId, paymentId, requestId]))
+        .digest("hex")
+        .slice(0, 48)}`
+    );
+
+  /** A real, signed `refund.processed` webhook through the product handler. */
+  const deliverRefundProcessed = async (
+    eventId: string,
+    refundId: string,
+    paymentId: string,
+    amountPaise: number
+  ) => {
+    const payload = {
+      id: eventId,
+      event: "refund.processed",
+      created_at: Math.floor(Date.now() / 1000),
+      payload: {
+        refund: {
+          entity: {
+            id: refundId,
+            payment_id: paymentId,
+            amount: amountPaise,
+            currency: "INR",
+            status: "processed",
+          },
+        },
+      },
+    };
+    const raw = JSON.stringify(payload);
+    const req: any = {
+      headers: {
+        "x-razorpay-signature": signWebhook(raw),
+        "x-razorpay-event-id": payload.id,
+      },
+      rawBody: Buffer.from(raw, "utf8"),
+      body: payload,
+    };
+    const res: any = { status: () => ({ json: () => undefined }) };
+    await handleRazorpayWebhook(req, res);
+  };
+
+  it.each([
+    ["missing", undefined],
+    ["created", "created"],
+  ])(
+    "a 2xx with a %s status keeps the refund pending (never settled), and the real webhook still settles it once",
+    async (_label, status) => {
+      seedRefundableOrder("ord_unproven", "pay_unproven");
+      seedOperatorRow("proof_a", "ord_unproven");
+      control.refundQueue = [
+        { id: "rfnd_unproven", payment_id: "pay_unproven", amount: 4000, ...(status ? { status } : {}) },
+      ];
+
+      const out: any = await autoRefund({
+        orderId: "ord_unproven",
+        razorpayPaymentId: "pay_unproven",
+        amountRupees: 40,
+        reason: "ticket A",
+        refundRequestId: "refundreq_proof_a",
+      });
+      // The accepted identity is returned, but nothing is claimed settled.
+      expect(out.id).toBe("rfnd_unproven");
+
+      const parked = orderOf("ord_unproven");
+      expect(parked.refundObligation?.status).toBe("IN_FLIGHT");
+      expect(parked.refundObligation?.status).not.toBe("SETTLED");
+      expect(parked.refundObligation?.settledRefundId).toBeUndefined();
+      expect(parked.refundStatus).toBe("refund_pending");
+      expect(parked.refundId).toBe("rfnd_unproven");
+      expect(parked.refundPendingGatewayId).toBe("rfnd_unproven");
+      expect(parked.refundLedger).toMatchObject({ rfnd_unproven: 4000 });
+      expect(requestDoc("ord_unproven", "pay_unproven", "refundreq_proof_a").status).toBe(
+        "pending"
+      );
+      expect(docs.get("refunds/proof_a").status).toBe("IN_FLIGHT");
+
+      // The accepted identity still owns the lane: a SECOND request id must be
+      // refused before it can post another refund.
+      await expect(
+        autoRefund({
+          orderId: "ord_unproven",
+          razorpayPaymentId: "pay_unproven",
+          amountRupees: 40,
+          reason: "ticket A2",
+          refundRequestId: "refundreq_proof_a2",
+        })
+      ).rejects.toMatchObject({ statusCode: 409, code: "REFUND_IN_PROGRESS" });
+      expect(control.refundPosts).toHaveLength(1);
+
+      // The authoritative final signal: the real signed webhook.
+      await deliverRefundProcessed("evt_proof_settle", "rfnd_unproven", "pay_unproven", 4000);
+      const settled = orderOf("ord_unproven");
+      expect(settled.refundObligation).toMatchObject({
+        status: "SETTLED",
+        settledRefundId: "rfnd_unproven",
+      });
+      expect(settled.refundLedger).toEqual({ rfnd_unproven: 4000 });
+      expect(settled.refundedTotalPaise).toBe(4000);
+      expect(requestDoc("ord_unproven", "pay_unproven", "refundreq_proof_a").status).toBe(
+        "completed"
+      );
+      expect(docs.get("refunds/proof_a").status).toBe("COMPLETED");
+
+      // A redelivery must not double-count the same refund id.
+      await deliverRefundProcessed("evt_proof_settle_2", "rfnd_unproven", "pay_unproven", 4000);
+      expect(orderOf("ord_unproven").refundLedger).toEqual({ rfnd_unproven: 4000 });
+      expect(orderOf("ord_unproven").refundedTotalPaise).toBe(4000);
+    }
+  );
+
+  it.each([
+    ["missing", undefined],
+    ["zero", 0],
+  ])(
+    "a processed 2xx with a %s amount is parked like the webhook guard (no invented ledger entry)",
+    async (_label, amount) => {
+      seedRefundableOrder("ord_noamount", "pay_noamount");
+      seedOperatorRow("proof_b", "ord_noamount");
+      control.refundQueue = [
+        {
+          id: "rfnd_noamount",
+          payment_id: "pay_noamount",
+          status: "processed",
+          ...(amount !== undefined ? { amount } : {}),
+        },
+      ];
+
+      const out: any = await autoRefund({
+        orderId: "ord_noamount",
+        razorpayPaymentId: "pay_noamount",
+        reason: "ticket B",
+        refundRequestId: "refundreq_proof_b",
+      });
+      expect(out.id).toBe("rfnd_noamount");
+
+      const parked = orderOf("ord_noamount");
+      expect(parked.refundObligation?.status).toBe("IN_FLIGHT");
+      expect(parked.refundObligation?.settledRefundId).toBeUndefined();
+      expect(parked.refundStatus).toBe("refund_pending");
+      expect(parked.refundPendingGatewayId).toBe("rfnd_noamount");
+      // No amount was echoed, so no money may be invented in the ledger.
+      expect(parked.refundLedger ?? {}).not.toHaveProperty("rfnd_noamount");
+      expect(parked.refundedTotalPaise ?? 0).toBe(0);
+      expect(requestDoc("ord_noamount", "pay_noamount", "refundreq_proof_b").status).toBe(
+        "pending"
+      );
+      expect(docs.get("refunds/proof_b").status).toBe("IN_FLIGHT");
+
+      // No ledger reservation exists to count against the cap, but the
+      // ACCEPTED identity still blocks a second request id: the money may be
+      // out with an amount nobody knows yet. (A FULL second request avoids the
+      // unkeyed-legacy ambiguity refusal so this pins the in-flight guard.)
+      await expect(
+        autoRefund({
+          orderId: "ord_noamount",
+          razorpayPaymentId: "pay_noamount",
+          reason: "ticket B2",
+          refundRequestId: "refundreq_proof_b2",
+        })
+      ).rejects.toMatchObject({ statusCode: 409, code: "REFUND_IN_PROGRESS" });
+      expect(control.refundPosts).toHaveLength(1);
+    }
+  );
+
+  it("a processed 2xx with the requested amount settles once and the cap refuses a second request", async () => {
+    seedRefundableOrder("ord_proven", "pay_proven");
+    seedOperatorRow("proof_c", "ord_proven");
+    control.refundQueue = [
+      { id: "rfnd_proven", payment_id: "pay_proven", amount: 8000, status: "processed" },
+    ];
+
+    const out: any = await autoRefund({
+      orderId: "ord_proven",
+      razorpayPaymentId: "pay_proven",
+      amountRupees: 80,
+      reason: "ticket C",
+      refundRequestId: "refundreq_proof_c",
+    });
+    expect(out.id).toBe("rfnd_proven");
+
+    const settled = orderOf("ord_proven");
+    expect(settled.refundObligation).toMatchObject({
+      status: "SETTLED",
+      settledRefundId: "rfnd_proven",
+    });
+    expect(settled.refundLedger).toMatchObject({ rfnd_proven: 8000 });
+    expect(settled.refundedTotalPaise).toBe(8000);
+    expect(settled.refundStatus).toBe("partially_refunded");
+    expect(requestDoc("ord_proven", "pay_proven", "refundreq_proof_c").status).toBe(
+      "completed"
+    );
+    expect(docs.get("refunds/proof_c").status).toBe("COMPLETED");
+
+    // The ledger stays AUTHORITATIVE: a second request id cannot refund past
+    // the capture even though the scalar status is only "partially_refunded".
+    await expect(
+      autoRefund({
+        orderId: "ord_proven",
+        razorpayPaymentId: "pay_proven",
+        amountRupees: 40,
+        reason: "ticket D",
+        refundRequestId: "refundreq_proof_d",
+      })
+    ).rejects.toMatchObject({ statusCode: 400, code: "REFUND_EXCEEDS_REMAINING" });
+    expect(control.refundPosts).toHaveLength(1);
+  });
+
+  it("a 429 keeps the claim and the same key reconciles; a 400 releases it", async () => {
+    seedRefundableOrder("ord_429", "pay_429");
+    const throttled: any = new Error("Too many requests");
+    throttled.statusCode = 429;
+    control.refundQueue = [throttled];
+
+    await expect(
+      autoRefund({
+        orderId: "ord_429",
+        razorpayPaymentId: "pay_429",
+        amountRupees: 40,
+        reason: "ticket E",
+        refundRequestId: "refundreq_429_a",
+      })
+    ).rejects.toMatchObject({ code: "REFUND_RECONCILIATION_REQUIRED" });
+
+    // Throttled is not rejected: the outstanding identity (and key) survives.
+    const kept = orderOf("ord_429");
+    expect(kept.refundActiveClaim).toMatchObject({ requestId: "refundreq_429_a" });
+    expect(kept.refundClaimedAt).toBeGreaterThan(0);
+    const keptKey = kept.refundActiveClaim.gatewayKey;
+    // No status regression: the claim's own word is still stored.
+    expect(kept.refundStatus).toBe("refunding");
+
+    // Same request id: replays the ORIGINAL key and reconciles.
+    control.refundQueue = [
+      { id: "rfnd_429_ok", payment_id: "pay_429", amount: 4000, status: "processed" },
+    ];
+    const ok: any = await autoRefund({
+      orderId: "ord_429",
+      razorpayPaymentId: "pay_429",
+      amountRupees: 40,
+      reason: "ticket E",
+      refundRequestId: "refundreq_429_a",
+    });
+    expect(ok.id).toBe("rfnd_429_ok");
+    expect(control.refundPosts[1].key).toBe(keptKey);
+    expect(orderOf("ord_429").refundLedger).toMatchObject({ rfnd_429_ok: 4000 });
+
+    // A definite 400 IS a rejection: the lease is released for a later intent.
+    seedRefundableOrder("ord_400", "pay_400");
+    const rejected: any = new Error("The amount must be at least 1");
+    rejected.statusCode = 400;
+    control.refundQueue = [rejected];
+    await expect(
+      autoRefund({
+        orderId: "ord_400",
+        razorpayPaymentId: "pay_400",
+        amountRupees: 40,
+        reason: "ticket F",
+        refundRequestId: "refundreq_400_a",
+      })
+    ).rejects.toMatchObject({ code: "REFUND_GATEWAY_FAILED" });
+    expect(orderOf("ord_400").refundActiveClaim).toBeNull();
+    expect(orderOf("ord_400").refundClaimedAt ?? null).toBeNull();
+    expect(orderOf("ord_400").refundStatus ?? null).toBeNull();
+  });
+
+  it("a webhook settlement between claim and a definite-rejection release survives the release", async () => {
+    seedRefundableOrder("ord_race", "pay_race");
+    __setRefundPostForTests(async (paymentId: string, body: any, key: string) => {
+      control.refundPosts.push({ paymentId, body, key });
+      // The gateway callback lands while the POST is still on the wire...
+      await deliverRefundProcessed("evt_race_settle", "rfnd_race_settled", paymentId, 4000);
+      // ...and the POST itself then answers a definite rejection.
+      const err: any = new Error("Bad request");
+      err.statusCode = 400;
+      throw err;
+    });
+
+    await expect(
+      autoRefund({
+        orderId: "ord_race",
+        razorpayPaymentId: "pay_race",
+        amountRupees: 40,
+        reason: "ticket G",
+        refundRequestId: "refundreq_race_a",
+      })
+    ).rejects.toMatchObject({ code: "REFUND_GATEWAY_FAILED" });
+
+    // The stale release must not restore the pre-claim status over the
+    // settlement the webhook committed, nor rewrite its money.
+    const after = orderOf("ord_race");
+    expect(after.refundObligation).toMatchObject({
+      status: "SETTLED",
+      settledRefundId: "rfnd_race_settled",
+    });
+    expect(after.refundLedger).toEqual({ rfnd_race_settled: 4000 });
+    expect(after.refundedTotalPaise).toBe(4000);
+    expect(after.refundStatus).toBe("partially_refunded");
+  });
+});
