@@ -729,6 +729,10 @@ export async function expireAbandonedUnpaidOrders(
           // still cancellable (provider-cancel intent post-commit), an
           // in-house manual-branch rider is not.
           onlyIfUnpaid: true,
+          // The gateway check above proved no payment exists for every bound
+          // order, so the cancel may also stamp the payment state failed (the
+          // app's release proof). The transaction re-guards it.
+          markPaymentFailedOnUnpaidCancel: true,
           acceptanceGuard: (freshOrder) => liveRiderOrKitchenAcceptanceReason(freshOrder, nowMs),
         });
         stats.cancelled += 1;

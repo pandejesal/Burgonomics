@@ -10,6 +10,7 @@ import {
   assertKitchenAdmissionPaid,
   isAbandonedUnpaidOnlineOrder,
   isPendingUnsettledWalkInTender,
+  isUnpaidCancelSafeToMarkFailed,
   isUnsafeToExpire,
 } from "./paymentGate";
 import { mintCashDeliveryOtp } from "./deliveryOtp";
@@ -192,6 +193,18 @@ export interface BumpOrderStatusParams {
    * sees it, and the cancel loses — money and kitchen state stay consistent.
    */
   onlyIfUnpaid?: boolean;
+  /**
+   * Expiry-worker only: when the unpaid cancel commits, also stamp the order's
+   * payment state as `failed` in the SAME transaction. `failed` is the value
+   * the customer app already treats as proof that nothing was captured, so a
+   * dismissed gateway modal no longer wedges the durable do-not-pay guard.
+   *
+   * Requires `onlyIfUnpaid` (the caller has already proved, by asking the
+   * gateway for every bound order, that no payment exists) and is re-guarded
+   * on the transactional snapshot: an identity/reconciliation/authorization
+   * marker that landed since the scan keeps the payment state untouched.
+   */
+  markPaymentFailedOnUnpaidCancel?: boolean;
   /**
    * Expiry-worker acceptance guard, honoured inside the `onlyIfUnpaid`
    * transaction check: called with the FRESH transactional snapshot and
@@ -480,6 +493,36 @@ export async function bumpOrderStatus(params: BumpOrderStatusParams) {
       }
     }
     if (canonical === "cancelled") {
+      // Expiry-worker only: the sweep proved (gateway check over every bound
+      // order) that nothing was paid before asking for this cancel. Stamp the
+      // payment state as failed in this SAME write so the customer app can
+      // release its durable do-not-pay guard instead of blocking forever.
+      // Re-guarded on the transactional snapshot: a capture, authorization,
+      // refund, payment identity or reconciliation marker that landed since
+      // the scan keeps the payment state exactly as it is (the order may
+      // still cancel; its money stays for the late-capture/reconciliation
+      // lanes).
+      if (params.markPaymentFailedOnUnpaidCancel && params.onlyIfUnpaid) {
+        if (isUnpaidCancelSafeToMarkFailed(freshOrder)) {
+          const freshPayment =
+            freshOrder.payment &&
+            typeof freshOrder.payment === "object" &&
+            !Array.isArray(freshOrder.payment)
+              ? freshOrder.payment
+              : {};
+          const failedAtMs = Date.now();
+          // Keep BOTH storage shapes in lockstep (the app reads the nested
+          // map; other readers use the top-level field), never dropping the
+          // fields the draft already carries (method/label/gateway order id).
+          writePayload.payment = {
+            ...freshPayment,
+            status: "failed",
+            failedAtMs,
+            failureReason: "payment_not_completed",
+          };
+          writePayload.paymentStatus = "failed";
+        }
+      }
       // r2 P1: persist the POS-cancel intent WITH the status transition. A crash
       // before the post-commit side-effect funnel still leaves a durable,
       // server-owned obligation the 5-minute worker can claim.

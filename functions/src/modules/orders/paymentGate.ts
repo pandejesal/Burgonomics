@@ -145,6 +145,95 @@ export function isUnsafeToExpire(order: any, nowMs: number = Date.now()): boolea
   return false;
 }
 
+/**
+ * Statuses that mean money moved or is held for this order. `pending` and
+ * `failed` are deliberately absent: they are the only "nothing was taken"
+ * states. An unrecognised status is NOT trusted either (see
+ * {@link hasPaymentMoneyOrReconciliationMarker}).
+ */
+const MONEY_MOVED_OR_HELD_STATUSES = new Set([
+  "paid",
+  "completed",
+  "captured",
+  "authorized",
+  "awaiting_capture",
+  "authorized_pending_capture",
+  "processing",
+  "refunded",
+  "partially_refunded",
+]);
+
+/** Status vocabulary the expiry sweep may rewrite to `failed`: nothing else. */
+const UNPAID_ONLY_STATUSES = new Set(["", "pending", "failed", "created", "initiated"]);
+
+function paymentStatusesOf(order: any): string[] {
+  return [order?.payment?.status, order?.["payment.status"], order?.paymentStatus]
+    .map((raw) => (typeof raw === "string" ? raw.trim().toLowerCase() : ""))
+    .filter(Boolean);
+}
+
+/**
+ * True when the order carries any marker that money moved, is held, or may be
+ * ambiguous for this order: a paid/held payment status, an unrecognised status
+ * vocabulary, a gateway payment/transaction id in any stored spelling, a
+ * captured amount, a reconciliation marker, a late-capture marker or a
+ * blocked-capture marker.
+ *
+ * The unpaid-expiry sweep consults this on the transactional snapshot BEFORE
+ * stamping `payment.status: "failed"`: that stamp is a customer-facing release
+ * proof, so it must never be written over ambiguity. Fail-closed: an
+ * unreadable order reads as "has a marker".
+ */
+export function hasPaymentMoneyOrReconciliationMarker(order: any): boolean {
+  if (!order || typeof order !== "object") return true;
+  const statuses = paymentStatusesOf(order);
+  if (statuses.some((status) => MONEY_MOVED_OR_HELD_STATUSES.has(status))) return true;
+  if (statuses.some((status) => !UNPAID_ONLY_STATUSES.has(status))) return true;
+  const payment =
+    order?.payment && typeof order.payment === "object" && !Array.isArray(order.payment)
+      ? order.payment
+      : {};
+  const attempt = paymentAttemptMarkerOf(order);
+  const ids = [
+    payment.transactionId,
+    payment.razorpayPaymentId,
+    payment.paymentId,
+    payment.gatewayPaymentId,
+    order?.["payment.transactionId"],
+    order?.["payment.razorpayPaymentId"],
+    order?.["payment.paymentId"],
+    order?.transactionId,
+    order?.razorpayPaymentId,
+    order?.paymentId,
+    attempt?.razorpayPaymentId,
+  ];
+  if (ids.some((id) => typeof id === "string" && id.trim() !== "")) return true;
+  if (order?.reconciliation !== null && order?.reconciliation !== undefined) return true;
+  if (
+    order?.["reconciliation.state"] !== null &&
+    order?.["reconciliation.state"] !== undefined
+  ) {
+    return true;
+  }
+  if (order?.paymentLateCapture || order?.unpaidExpiryBlockedCapture) return true;
+  return false;
+}
+
+/**
+ * The extra, last-instant guard for stamping `payment.status: "failed"` while
+ * cancelling an order the sweep proved unpaid: no capture/authorization/refund
+ * truth, no gateway payment identity, no reconciliation marker, and no live
+ * verify attempt. Evaluated inside the cancel transaction on the FRESH doc.
+ */
+export function isUnpaidCancelSafeToMarkFailed(order: any, nowMs: number = Date.now()): boolean {
+  if (!order || typeof order !== "object") return false;
+  if (hasServerPaymentChannel(order)) return false;
+  if (hasCapturedPayment(order)) return false;
+  if (isUnsafeToExpire(order, nowMs)) return false;
+  if (hasPaymentMoneyOrReconciliationMarker(order)) return false;
+  return true;
+}
+
 /** The `verifying` marker as written — also the identity a releaser must match. */
 export interface PaymentVerificationAttemptMarker {
   status: "verifying";

@@ -209,6 +209,63 @@ describe("expireAbandonedUnpaidOrders", () => {
     expect(stats.cancelled).toBe(1);
   });
 
+  it("marks the cancelled unpaid order's payment failed as the app's release proof", async () => {
+    savedDocs["orders/ord_stamp"] = abandoned("ord_stamp");
+    savedDocs["payment_intents/intent_s"] = {
+      orderId: "ord_stamp",
+      razorpayOrderId: "rzp_s",
+      createdAtMs: Date.now() - 35 * 60_000,
+    };
+    // A gateway attempt that was only ever CREATED: nothing authorized/captured.
+    control.razorpayPayments["rzp_s"] = { items: [{ id: "pay_created", status: "created" }] };
+
+    const stats = await expireAbandonedUnpaidOrders();
+
+    expect(stats.cancelled).toBe(1);
+    expect(savedDocs["orders/ord_stamp"].status.code).toBe("CANCELLED");
+    // The customer app releases its durable do-not-pay guard on this value,
+    // so the cancel must write it in the same commit as the cancellation.
+    expect(savedDocs["orders/ord_stamp"].payment).toMatchObject({
+      method: "online",
+      label: "Pay Online",
+      status: "failed",
+      failureReason: "payment_not_completed",
+    });
+    expect(typeof savedDocs["orders/ord_stamp"].payment.failedAtMs).toBe("number");
+    expect(savedDocs["orders/ord_stamp"].paymentStatus).toBe("failed");
+    // Still no invented capture truth.
+    expect(savedDocs["orders/ord_stamp"].paymentChannel).toBeUndefined();
+    expect(savedDocs["orders/ord_stamp"].payment.capturedAmountPaise).toBeUndefined();
+  });
+
+  it("never rewrites a payment identity or reconciliation marker to failed", async () => {
+    savedDocs["orders/ord_identity"] = abandoned("ord_identity", {
+      payment: { method: "online", label: "Pay Online", status: "pending", transactionId: "pay_legacy" },
+    });
+    savedDocs["payment_intents/intent_i"] = { orderId: "ord_identity", razorpayOrderId: "rzp_i" };
+    control.razorpayPayments["rzp_i"] = { items: [] };
+
+    savedDocs["orders/ord_recon"] = abandoned("ord_recon", {
+      reconciliation: { state: "payment_review", reason: "confirm_amount_mismatch" },
+    });
+    savedDocs["payment_intents/intent_r"] = { orderId: "ord_recon", razorpayOrderId: "rzp_r" };
+    control.razorpayPayments["rzp_r"] = { items: [] };
+
+    await expireAbandonedUnpaidOrders();
+
+    // Both still cancel (the existing guards allow it), but neither payment
+    // state is rewritten: an identity/reconciliation marker is ambiguity.
+    expect(savedDocs["orders/ord_identity"].status.code).toBe("CANCELLED");
+    expect(savedDocs["orders/ord_identity"].payment.status).toBe("pending");
+    expect(savedDocs["orders/ord_identity"].payment.transactionId).toBe("pay_legacy");
+    expect(savedDocs["orders/ord_recon"].status.code).toBe("CANCELLED");
+    expect(savedDocs["orders/ord_recon"].payment.status).toBe("pending");
+    expect(savedDocs["orders/ord_recon"].reconciliation).toEqual({
+      state: "payment_review",
+      reason: "confirm_amount_mismatch",
+    });
+  });
+
   it("skips an order with an authorized or captured payment and raises a snapshot", async () => {
     savedDocs["orders/ord_auth"] = abandoned("ord_auth");
     savedDocs["payment_intents/intent_a"] = {
@@ -222,8 +279,28 @@ describe("expireAbandonedUnpaidOrders", () => {
     const stats = await expireAbandonedUnpaidOrders();
 
     expect(savedDocs["orders/ord_auth"].status.code).toBe("PLACED");
+    // An authorization is a held charge: its payment state is never rewritten.
+    expect(savedDocs["orders/ord_auth"].payment.status).toBe("pending");
     expect(stats.skippedAuthorized).toBe(1);
     expect(snapshots.some((s) => s.severity === "high")).toBe(true);
+  });
+
+  it("never marks an order failed when the gateway shows a captured payment", async () => {
+    savedDocs["orders/ord_cap"] = abandoned("ord_cap");
+    savedDocs["payment_intents/intent_cap"] = {
+      orderId: "ord_cap",
+      razorpayOrderId: "rzp_cap",
+    };
+    control.razorpayPayments["rzp_cap"] = {
+      items: [{ id: "pay_cap", status: "captured" }],
+    };
+
+    const stats = await expireAbandonedUnpaidOrders();
+
+    expect(stats.skippedAuthorized).toBe(1);
+    expect(savedDocs["orders/ord_cap"].status.code).toBe("PLACED");
+    expect(savedDocs["orders/ord_cap"].payment.status).toBe("pending");
+    expect(savedDocs["orders/ord_cap"].paymentStatus).toBeUndefined();
   });
 
   it("never cancels when the gateway is unreachable", async () => {
