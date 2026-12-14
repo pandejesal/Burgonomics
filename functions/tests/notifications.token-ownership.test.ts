@@ -87,8 +87,14 @@ const h = vi.hoisted(() => {
       const bufferedDeletes: string[] = [];
       const bufferedUpdates: Array<() => void> = [];
       const result = await fn({
-        get: async (target: { __run?: () => Promise<unknown>; _docId: string }) => {
+        get: async (target: { __run?: () => Promise<unknown>; _docId: string; _mount?: string }) => {
           if (typeof target.__run === "function") return target.__run();
+          if (target._mount === "users") {
+            const doc = store.users.get(target._docId);
+            return doc
+              ? { exists: true, data: () => ({ ...doc }) }
+              : { exists: false, data: () => ({}) };
+          }
           store.concurrencyHook?.();
           return tokenSnap(target._docId);
         },
@@ -131,6 +137,7 @@ const h = vi.hoisted(() => {
           }
           return {
             _docId: id,
+            _mount: "users",
             update: async (patch: { fcmTokens: { __op: string; vals: string[] }; updatedAt?: unknown }) =>
               applyRemove(id, patch),
           };
@@ -333,28 +340,51 @@ describe("unregisterDeviceToken token ownership", () => {
     expect(h.store.refDeletes).toEqual([]);
   });
 
-  it("8. legacy ownerless doc: fail-closed (no delete by anyone), own list scrubbed, distinct warn", async () => {
+  it("8. legacy ownerless doc: remediated ONLY for a caller already in its fan-out history", async () => {
     h.store.tokens.set(TOKEN, { platform: "android" }); // no userId at all
     h.store.users.set(OWNER, { fcmTokens: [TOKEN] });
 
     const res = await unregisterDeviceToken({ token: TOKEN, uid: OWNER });
 
+    // Constant non-owner response (no oracle), but the bricked row is gone
+    // and every holder list is scrubbed.
+    expect(res).toEqual({ success: true, removedFromUsers: 0 });
+    expect(h.store.tokens.has(TOKEN)).toBe(false);
+    expect(h.store.txDeleteOps).toEqual([`device_tokens/${TOKEN}`]);
+    expect(h.store.users.get(OWNER)!.fcmTokens).not.toContain(TOKEN);
+  });
+
+  it("8b. ownerless doc + caller NOT in the fan-out history: still fail-closed, nothing deleted", async () => {
+    h.store.tokens.set(TOKEN, { platform: "android" });
+    h.store.users.set(ATTACKER, { fcmTokens: [ATTACKER_OWN] });
+
+    const res = await unregisterDeviceToken({ token: TOKEN, uid: ATTACKER });
+
     expect(res).toEqual({ success: true, removedFromUsers: 0 });
     expect(h.store.tokens.has(TOKEN)).toBe(true);
-    expect(h.store.tokens.get(TOKEN)!.userId).toBeUndefined();
-    expect(h.store.users.get(OWNER)!.fcmTokens).not.toContain(TOKEN);
-    expect(h.store.userOps).toEqual([`users/${OWNER}`]);
+    expect(h.store.txDeleteOps).toEqual([]);
     expect(warns.some(w => w.includes("no owner stored"))).toBe(true);
   });
 
-  it("9. legacy doc with non-string userId: still fail-closed, own list scrubbed, constant response", async () => {
+  it("8c. ownerless doc + no authenticated uid: never deleted", async () => {
+    h.store.tokens.set(TOKEN, { platform: "android" });
+    h.store.users.set(OWNER, { fcmTokens: [TOKEN] });
+
+    const res = await unregisterDeviceToken({ token: TOKEN, uid: undefined });
+
+    expect(res).toEqual({ success: true, removedFromUsers: 0 });
+    expect(h.store.tokens.has(TOKEN)).toBe(true);
+    expect(h.store.txDeleteOps).toEqual([]);
+  });
+
+  it("9. legacy doc with non-string userId: same history-gated remediation", async () => {
     h.store.tokens.set(TOKEN, { userId: 123 as unknown as string });
     h.store.users.set(OWNER, { fcmTokens: [TOKEN] });
 
     const res = await unregisterDeviceToken({ token: TOKEN, uid: OWNER });
 
     expect(res).toEqual({ success: true, removedFromUsers: 0 });
-    expect(h.store.tokens.has(TOKEN)).toBe(true);
+    expect(h.store.tokens.has(TOKEN)).toBe(false);
     expect(h.store.users.get(OWNER)!.fcmTokens).not.toContain(TOKEN);
   });
 

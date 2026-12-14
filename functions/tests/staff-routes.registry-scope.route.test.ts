@@ -246,6 +246,21 @@ function seed() {
   });
   h.docs.set("users/staff_inactive", { uid: "staff_inactive", active: false });
 
+  // device_tokens ledger rows for the topic routes: ownership is now required
+  // (fail closed) on BOTH subscribe and unsubscribe.
+  const device = (id: string, uid: string) =>
+    h.docs.set(`device_tokens/${id}`, { token: id, userId: uid, platform: "android" });
+  device("device_staff", "staff_a");
+  device("device_brand", "brand_1");
+  device("device_legacy", "legacy_store_staff");
+  device("device_dual", "dual_legacy_staff");
+  device("device_customer", "cust_1");
+  device("device_ghost", "ghost_staff");
+  device("device_suspended", "staff_suspended");
+  device("device_foreign", "cust_2");
+  // Legacy ownerless row: no userId, must never be usable.
+  h.docs.set("device_tokens/device_ownerless", { token: "device_ownerless", platform: "android" });
+
   h.docs.set("orders/ord_mine", { customerId: "cust_1", branchId: "branch_b" });
   h.docs.set("orders/ord_other", { customerId: "cust_2", branchId: "branch_b" });
   h.docs.set("orders/ord_b", { customerId: "cust_9", branchId: "branch_b" });
@@ -469,7 +484,7 @@ describe("ticket routes — registry scope for staff, customer lane unchanged", 
 describe("topic routes — subscriptions follow the registry branch scope", () => {
   const topics = ["branch_branch_a_orders", "branch_branch_b_orders", "tickets_escalated"];
 
-  it("subscribe and unsubscribe both use registry branch_b, not the stale branch_a claim", async () => {
+  it("subscribe stays registry branch_b; unsubscribe releases every topic the owned token holds", async () => {
     const subscribed = await post(
       "/notifications/subscribe",
       { token: "device_staff", topics },
@@ -483,14 +498,16 @@ describe("topic routes — subscriptions follow the registry branch scope", () =
       "tickets_escalated",
     ]);
 
+    // Branch switch: the OLD branch topic is no longer in the caller's scope,
+    // but the token is proven to be theirs, so release must not filter it out.
     const unsubscribed = await post(
       "/notifications/unsubscribe",
       { token: "device_staff", topics },
       "staffStaleA"
     );
     expect(unsubscribed.status).toBe(200);
-    expect(unsubscribed.body.unsubscribed).toEqual(["branch_branch_b_orders", "tickets_escalated"]);
-    expect(h.unsubscribeFromTopic).toHaveBeenCalledTimes(2);
+    expect(unsubscribed.body.unsubscribed).toEqual(topics);
+    expect(h.unsubscribeFromTopic).toHaveBeenCalledTimes(3);
   });
 
   it("a demoted brand token cannot subscribe to the stale brand branch", async () => {
@@ -557,5 +574,52 @@ describe("topic routes — subscriptions follow the registry branch scope", () =
     expect(res.status).toBe(403);
     expect(res.body.code).toBe("ACCOUNT_SUSPENDED");
     expect(h.subscribeToTopic).not.toHaveBeenCalled();
+  });
+
+  it("ownerless device token is denied on subscribe (fail closed, no wildcard admit)", async () => {
+    const res = await post(
+      "/notifications/subscribe",
+      { token: "device_ownerless", topics },
+      "staffStaleA"
+    );
+    expect(res.status).toBe(403);
+    expect(h.subscribeToTopic).not.toHaveBeenCalled();
+  });
+
+  it("unknown device token is denied on subscribe", async () => {
+    const res = await post(
+      "/notifications/subscribe",
+      { token: "device_never_registered", topics },
+      "staffStaleA"
+    );
+    expect(res.status).toBe(403);
+    expect(h.subscribeToTopic).not.toHaveBeenCalled();
+  });
+
+  it("another account's token is denied on both topic routes", async () => {
+    for (const path of ["/notifications/subscribe", "/notifications/unsubscribe"]) {
+      h.subscribeToTopic.mockClear();
+      h.unsubscribeFromTopic.mockClear();
+      const res = await post(path, { token: "device_foreign", topics }, "staffStaleA");
+      expect(res.status).toBe(403);
+      expect(h.subscribeToTopic).not.toHaveBeenCalled();
+      expect(h.unsubscribeFromTopic).not.toHaveBeenCalled();
+    }
+  });
+
+  it("branch-switch unsubscribe is authorized by token ownership, not current branch scope", async () => {
+    // staff_a is registered to branch_b now; the token still holds branch_a
+    // topics from the previous assignment. Releasing them must succeed.
+    const res = await post(
+      "/notifications/unsubscribe",
+      { token: "device_staff", topics: ["branch_branch_a_orders", "branch_branch_a_tickets"] },
+      "staffStaleA"
+    );
+    expect(res.status).toBe(200);
+    expect(res.body.unsubscribed).toEqual([
+      "branch_branch_a_orders",
+      "branch_branch_a_tickets",
+    ]);
+    expect(h.unsubscribeFromTopic).toHaveBeenCalledTimes(2);
   });
 });

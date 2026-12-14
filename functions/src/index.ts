@@ -200,7 +200,11 @@ import { drainCouponObligationsScheduled } from "./modules/coupons/couponObligat
 import { dispatchFCM, dispatchFCMWithReport } from "./modules/notifications/fcm.service";
 import { sweepStaleAdmissionReceipts } from "./modules/notifications/triggers";
 import { unregisterDeviceToken } from "./modules/notifications/unregisterToken";
-import { filterSubscribableTopics, topicCallerFromClaims } from "./modules/notifications/topics";
+import {
+  filterReleasableTopics,
+  filterSubscribableTopics,
+  topicCallerFromClaims,
+} from "./modules/notifications/topics";
 import { resolveTopicCaller } from "./modules/notifications/topicCaller";
 import { registerDeviceToken, httpResponseFor } from "./core/deviceTokenRegister";
 import { authorizeDispatch } from "./modules/notifications/registry";
@@ -3506,7 +3510,11 @@ app.post("/notifications/subscribe", requireAuthWithStaffRegistryScope, validate
     const { db, messaging } = await import("./core/firebase");
     const tokenDoc = await db.collection("device_tokens").doc(token).get();
     const ownerId = tokenDoc.exists ? (tokenDoc.data() as any)?.userId : undefined;
-    if (ownerId && ownerId !== req.user?.uid) {
+    // Fail CLOSED: a missing doc, an ownerless legacy row, or a foreign owner
+    // all refuse. The previous `if (ownerId && ownerId !== uid)` admitted the
+    // first two, so any caller could attach their own token to topics (or
+    // probe/re-use a token whose ownership was never proven).
+    if (typeof ownerId !== "string" || ownerId !== req.user?.uid) {
       res.status(403).json({ error: "token belongs to a different user" });
       return;
     }
@@ -3537,11 +3545,11 @@ app.post("/notifications/unsubscribe", requireAuthWithStaffRegistryScope, valida
     // Same post-gate caller as subscribe: registry scope only, never the
     // stale token's branchIds.
     const caller = topicCallerFromClaims(req.user);
-    // Loop 4/120: same staff-only branch-topic filter as subscribe, plus the
-    // token-ownership check subscribe already had (unsubscribing someone
-    // else's token must 403, not silently detach their kitchen alerts).
-    // SEC-01: staff are limited to their assigned branchIds.
-    const clean = filterSubscribableTopics(topics, caller);
+    // Release is authorized by TOKEN OWNERSHIP + staff role, not by the
+    // caller's CURRENT branch scope: after a branch switch the topics to drop
+    // belong to the previous branch and would fail a scope filter, leaving
+    // the old outlet paging this terminal forever. Shape allowlist only.
+    const clean = filterReleasableTopics(topics, caller);
     if (clean.length === 0) {
       res.status(400).json({ error: "no unsubscribable topics" });
       return;
@@ -3549,7 +3557,9 @@ app.post("/notifications/unsubscribe", requireAuthWithStaffRegistryScope, valida
     const { db, messaging } = await import("./core/firebase");
     const tokenDoc = await db.collection("device_tokens").doc(token).get();
     const ownerId = tokenDoc.exists ? (tokenDoc.data() as any)?.userId : undefined;
-    if (ownerId && ownerId !== req.user?.uid) {
+    // Ownership is still mandatory (and fail-closed on an ownerless doc):
+    // only the account the token is bound to may release its topics.
+    if (typeof ownerId !== "string" || ownerId !== req.user?.uid) {
       res.status(403).json({ error: "token belongs to a different user" });
       return;
     }

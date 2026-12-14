@@ -118,6 +118,49 @@ export interface FcmSendOptions {
   purpose: NotificationPurpose;
   actor?: SendActor | null;
   critical?: boolean;
+  /**
+   * Server-resolved owner of `message.token`, when the caller has one. Used
+   * only to re-prove ownership before pruning a dead token; never trusted as
+   * the recipient of the message itself.
+   */
+  recipientUid?: string;
+}
+
+/** Provider codes that PROVE the token itself is dead (never invalid-argument). */
+const DEAD_TOKEN_CODES = new Set([
+  "messaging/registration-token-not-registered",
+  "messaging/invalid-registration-token",
+]);
+
+/**
+ * Removes a token FCM just declared dead from the device_tokens ledger and its
+ * owner's fan-out list. The ledger delete is ownership-checked when the caller
+ * supplied the resolved recipient: a token rebound since the send must not be
+ * deleted from under its new owner (same rule as the multicast prune path).
+ * Best-effort: pruning never turns a failed send into a thrown one.
+ */
+async function pruneUnregisteredToken(token: string, recipientUid?: string): Promise<void> {
+  try {
+    if (!db || typeof db.collection !== "function") return;
+    const ref = db.collection("device_tokens").doc(token);
+    if (recipientUid && typeof ref.get === "function") {
+      const snap = await ref.get();
+      if (!snap?.exists || snap.data?.()?.userId !== recipientUid) return;
+    }
+    await ref.delete();
+    if (recipientUid) {
+      try {
+        await db.collection("users").doc(recipientUid).update({
+          fcmTokens: FieldValue.arrayRemove(token),
+        });
+      } catch (err: any) {
+        console.warn("[FCM Prune] Failed to remove dead token from user:", err?.message || err);
+      }
+    }
+    console.log("[FCM Prune] Deleted 1 dead device_tokens ledger doc");
+  } catch (err: any) {
+    console.warn("[FCM Prune] Dead token cleanup failed:", err?.message || err);
+  }
 }
 
 /**
@@ -158,6 +201,13 @@ export async function sendFcmMessage(
     }
     return false;
   } catch (error: any) {
+    // A token-bound provider error proves the credential is dead: prune it
+    // from the ledger/profile exactly like the multicast path does, or a
+    // reinstall keeps a permanently failing token forever.
+    const messageToken = (message as { token?: string }).token;
+    if (messageToken && DEAD_TOKEN_CODES.has(String(error?.code ?? ""))) {
+      await pruneUnregisteredToken(messageToken, opts.recipientUid);
+    }
     if (opts.critical) {
       throw error;
     }

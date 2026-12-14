@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import {
+  filterReleasableTopics,
   filterSubscribableTopics,
   normalizeBranchScope,
   topicCallerFromClaims,
@@ -110,8 +111,45 @@ describe("filterSubscribableTopics", () => {
   });
 });
 
-describe("legacy scope shapes and doc fallback (SEC-01b)", () => {
-  const topicsFor = (branch: string) => [
+// Release (unsubscribe) is authorized by token ownership + staff role, NOT by
+// the caller's current branch scope: after a branch switch the stale topics
+// belong to the previous branch and must still be releasable.
+describe("filterReleasableTopics", () => {
+  it("allows a staff caller to release topics outside its CURRENT branch scope", () => {
+    expect(
+      filterReleasableTopics(
+        ["branch_branch_old_orders", "branch_branch_old_tickets", "tickets_escalated"],
+        { role: "branch_staff", branchIds: ["branch_new"] }
+      )
+    ).toEqual([
+      "branch_branch_old_orders",
+      "branch_branch_old_tickets",
+      "tickets_escalated",
+    ]);
+  });
+
+  it("refuses customers and anonymous callers", () => {
+    expect(filterReleasableTopics(["branch_b1_orders"], { role: "customer" })).toEqual([]);
+    expect(filterReleasableTopics(["branch_b1_orders"], {})).toEqual([]);
+  });
+
+  it("keeps the published-topic allowlist: garbage and unknown fan-outs are dropped", () => {
+    expect(
+      filterReleasableTopics(
+        ["branch_b1_orders", "../../etc", "branch_!_orders", "not_a_topic", 42 as any],
+        { role: "branch_staff" }
+      )
+    ).toEqual(["branch_b1_orders"]);
+  });
+
+  it("dedupes and caps at 12", () => {
+    const many = Array.from({ length: 20 }, (_, i) => `branch_b${i}_orders`);
+    const out = filterReleasableTopics([...many, "branch_b0_orders"], { role: "support" });
+    expect(out).toHaveLength(12);
+  });
+});
+
+describe("legacy scope shapes and doc fallback (SEC-01b)", () => {  const topicsFor = (branch: string) => [
     `branch_${branch}_orders`,
     "branch_branch_B_orders",
   ];

@@ -36,9 +36,16 @@ import { db } from "../../core/firebase";
  *     skipped entirely — no other user's list may be purged on the strength
  *     of an unowned string. The caller's own profile IS still scrubbed
  *     (self-service logout), it is just not surfaced in the count.
- *   - Legacy ownerless docs (no userId) are fail-closed: no caller can
- *     destroy them; a distinct warning makes the backlog visible without
- *     echoing the token (store-only prefix, no full-token logging).
+ *   - Legacy ownerless docs (no userId) are fail-closed BY DEFAULT: no
+ *     caller can destroy them; a distinct warning makes the backlog visible
+ *     without echoing the token (store-only prefix, no full-token logging).
+ *     REMEDIATION (bricked-token fix): an ownerless row is deleted for the
+ *     exact token ONLY when the caller's own users/{uid}.fcmTokens fan-out
+ *     list already names that token AND the caller is authenticated. That
+ *     proves the caller was one of the accounts this token actually served;
+ *     an arbitrary caller cannot claim it (register still refuses ownerless
+ *     rows, and no ownership is ever written here). The response stays the
+ *     constant non-owner body so the path remains oracle-free.
  *   - LOG PRIVACY (PRIVACY lane): no warning in this module may carry a uid,
  *     a `users/<uid>` doc path or a token prefix — a foreign (or the caller's
  *     own) account identifier belongs in that account's record, not in a
@@ -73,12 +80,28 @@ export async function unregisterDeviceToken(params: {
   // inside the same transaction that performs the delete. A token doc being
   // re-registered concurrently flips the in-transaction snapshot, not a
   // stale pre-read.
-  type Gate = "deleted" | "unknown" | "foreign" | "ownerless";
+  type Gate = "deleted" | "unknown" | "foreign" | "ownerless" | "ownerless_remediated";
   const gate: Gate = await db.runTransaction(async (tx: FirebaseFirestore.Transaction) => {
     const snap = await tx.get(tokenRef);
     if (!snap.exists) return "unknown" as const;
-    const owner = ((snap.data() ?? {}) as { userId?: string }).userId;
+    const owner = ((snap.data() ?? {}) as { userId?: unknown }).userId;
     if (typeof owner !== "string") {
+      // Ownerless legacy row: bricked for every caller (register refuses it,
+      // and unconditional unregister refusal left no way out). Safe
+      // remediation: detach this EXACT token only when the caller's own
+      // fan-out list already names it, proving this device actually served
+      // the caller. No ownership is claimed or rewritten; a caller without
+      // that history still gets the fail-closed branch.
+      if (uid) {
+        const callerSnap = await tx.get(db.collection("users").doc(uid));
+        const callerData = (callerSnap.data() ?? {}) as { fcmTokens?: unknown };
+        const listed =
+          Array.isArray(callerData.fcmTokens) && callerData.fcmTokens.includes(token);
+        if (listed) {
+          tx.delete(tokenRef);
+          return "ownerless_remediated" as const;
+        }
+      }
       console.warn(`unregisterToken: token doc has no owner stored - fail-closed, no caller may detach it until it is re-registered`);
       return "ownerless" as const;
     }
@@ -87,33 +110,33 @@ export async function unregisterDeviceToken(params: {
     return "deleted" as const;
   });
 
-  if (gate === "deleted") {
-    // Bounded holders cleanup — ONLY under a transaction-confirmed
-    // ownership. An unowned string must never reach other users' lists.
-    //
-    // REBIND RACE (Loop120 close-out): the scrub used to run as unprotected
-    // writes AFTER this transaction. A concurrent register that rebound the
-    // token to a new account between the delete and the scrub had its fresh
-    // users-list membership arrayRemove'd again. The scrub therefore runs in
-    // ITS OWN transaction that FIRST re-reads device_tokens/{token}:
-    //   - token doc exists again  -> a rebind won the race; skip the scrub
-    //     wholesale (warning). Stale holders keep the token until an owner
-    //     refresh prunes their list: registerDeviceToken only scans on its
-    //     refreshed path, so a fresh claim does not clean them itself,
-    //   - concurrent holder mutations -> Firestore retries the transaction
-    //     instead of writing through a stale snapshot.
-    // Nothing is claimed about writes outside these transactions: the delete
-    // and the scrub are two commits, and the rebind-skip is what keeps the
-    // window closed semantically (a rebind lands either before the re-read —
-    // scrub skipped — or after the scrub commit — untouched by it).
-    // Scrub failures stay best-effort: a transient holders-scan failure must
-    // not 500 a logout AFTER the token identity was already destroyed.
-    let removedFromUsers = 0;
+  // Bounded holders cleanup — ONLY under a transaction-confirmed ownership
+  // (or the ownerless remediation above, whose caller was proven to be in the
+  // fan-out history). An unowned string must never reach other users' lists.
+  //
+  // REBIND RACE (Loop120 close-out): the scrub used to run as unprotected
+  // writes AFTER this transaction. A concurrent register that rebound the
+  // token to a new account between the delete and the scrub had its fresh
+  // users-list membership arrayRemove'd again. The scrub therefore runs in
+  // ITS OWN transaction that FIRST re-reads device_tokens/{token}:
+  //   - token doc exists again  -> a rebind won the race; skip the scrub
+  //     wholesale (warning). Stale holders keep the token until an owner
+  //     refresh prunes their list: registerDeviceToken only scans on its
+  //     refreshed path, so a fresh claim does not clean them itself,
+  //   - concurrent holder mutations -> Firestore retries the transaction
+  //     instead of writing through a stale snapshot.
+  // Nothing is claimed about writes outside these transactions: the delete
+  // and the scrub are two commits, and the rebind-skip is what keeps the
+  // window closed semantically (a rebind lands either before the re-read —
+  // scrub skipped — or after the scrub commit — untouched by it).
+  // Scrub failures stay best-effort: a transient holders-scan failure must
+  // not 500 a logout AFTER the token identity was already destroyed.
+  const scrubHolders = async (): Promise<number> => {
     // Scale only (never a holder identity): a failed scrub transaction leaves
     // this many lists unattempted, and "how much" is what ops needs to triage.
     let holdersScanned = 0;
     try {
-      removedFromUsers = await db.runTransaction(async (tx: FirebaseFirestore.Transaction) => {
+      return await db.runTransaction(async (tx: FirebaseFirestore.Transaction) => {
         const rebind = await tx.get(tokenRef);
         if (rebind.exists) {
           console.warn(`unregisterToken: token re-registered during detach - holders scrub skipped, stale lists prune on the next owner refresh`);
@@ -143,9 +166,19 @@ export async function unregisterDeviceToken(params: {
         (err as { message?: string })?.message ?? "unknown";
       const scope = holdersScanned > 0 ? ` over up to ${holdersScanned} holder list(s)` : "";
       console.warn(`unregisterToken: holders scrub failed after token delete (${String(code)})${scope} - logout continues`);
-      return { success: true, removedFromUsers: 0 };
+      return 0;
     }
-    return { success: true, removedFromUsers };
+  };
+
+  if (gate === "deleted") {
+    return { success: true, removedFromUsers: await scrubHolders() };
+  }
+  if (gate === "ownerless_remediated") {
+    // The exact token was detached for a caller proven by its fan-out
+    // history; keep the constant non-owner response (no oracle) but still
+    // clean every holder list so the token is truly free to re-register.
+    await scrubHolders();
+    return { success: true, removedFromUsers: 0 };
   }
 
   // Non-owner paths: constant caller-visible response — no existence

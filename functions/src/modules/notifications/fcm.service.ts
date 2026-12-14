@@ -126,6 +126,24 @@ function emptyDispatchReport(): FCMDispatchReport {
 }
 
 /**
+ * Pre-transport ownership re-proof for a DIRECT token send. The route's
+ * resolveDispatchTarget read is a snapshot; this re-reads the authoritative
+ * ledger row right before transport. Fail closed: a missing doc, a foreign
+ * owner, or an unreadable ledger all withhold the send (the old code sent to
+ * whoever the token had been rebound to since the route decision).
+ */
+async function tokenOwnedBy(token: string, recipientUid: string): Promise<boolean> {
+  if (!db || typeof db.collection !== "function") return true;
+  try {
+    const snap = await db.collection("device_tokens").doc(token).get();
+    if (!snap?.exists) return false;
+    return ((snap.data() ?? {}) as { userId?: unknown }).userId === recipientUid;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Dispatches high-priority push notifications via FCM and writes to in-app
  * notification center.
  *
@@ -257,6 +275,20 @@ export async function dispatchFCMWithReport(
     return { ...emptyDispatchReport(), delivered };
   }
   if (token) {
+    // The route resolved the token owner BEFORE the role matrix, but that
+    // decision is a snapshot: between it and the transport the ledger row can
+    // be re-registered to a different account. Re-prove ownership immediately
+    // before the send; an unreadable or foreign row withholds the push (no
+    // inbox row either). This mirrors the multicast path's pre-send proof.
+    if (approved.recipientUid) {
+      const stillOwned = await tokenOwnedBy(token, approved.recipientUid);
+      if (!stillOwned) {
+        console.warn(
+          "[FCM] Direct staff send withheld: device token is no longer owned by the resolved recipient"
+        );
+        return emptyDispatchReport();
+      }
+    }
     // DIRECT staff send: the gate marks `writesInbox` only when a concrete,
     // server-resolved recipient uid is present and no topic is targeted. The
     // row is written under the RECIPIENT's uid — never the caller's; the route
@@ -277,7 +309,11 @@ export async function dispatchFCMWithReport(
 
     const delivered = await sendFcmMessage(
       { ...basePayload, token },
-      { purpose: STAFF_PURPOSE, actor: params.actor }
+      {
+        purpose: STAFF_PURPOSE,
+        actor: params.actor,
+        recipientUid: approved.recipientUid,
+      }
     );
 
     // A tray-row failure must NOT withhold an operational push: the device is

@@ -26,14 +26,34 @@ const h = vi.hoisted(() => {
   const writes: Array<{ path: string; doc: any }> = [];
   const updates: Array<{ path: string; patch: any }> = [];
   const events: string[] = [];
+  // device_tokens ledger the pre-send ownership re-proof reads.
+  const ledger = new Map<string, string>();
+  const pruned: string[] = [];
   let failInboxWrite = false;
   let sendThrows = false;
+  let sendErrorCode = "messaging/internal";
   let unreadCount = 0;
   let usersTouched = 0;
   let inboxAttempts = 0;
 
   const db = {
     collection(name: string) {
+      if (name === "device_tokens") {
+        return {
+          doc(token: string) {
+            return {
+              get: async () => ({
+                exists: ledger.has(token),
+                data: () => ({ userId: ledger.get(token) }),
+              }),
+              delete: async () => {
+                ledger.delete(token);
+                pruned.push(token);
+              },
+            };
+          },
+        };
+      }
       if (name !== "users") throw new Error(`unexpected collection: ${name}`);
       return {
         doc(uid: string) {
@@ -83,7 +103,9 @@ const h = vi.hoisted(() => {
 
   const send = vi.fn(async () => {
     events.push("fcm");
-    if (sendThrows) throw Object.assign(new Error("unit transport down"), { code: "messaging/internal" });
+    if (sendThrows) {
+      throw Object.assign(new Error("unit transport down"), { code: sendErrorCode });
+    }
     return "projects/unit/messages/1";
   });
 
@@ -92,11 +114,14 @@ const h = vi.hoisted(() => {
     writes,
     updates,
     events,
+    ledger,
+    pruned,
     db,
     send,
     reset() {
       failInboxWrite = false;
       sendThrows = false;
+      sendErrorCode = "messaging/internal";
       unreadCount = 0;
       usersTouched = 0;
       inboxAttempts = 0;
@@ -106,6 +131,9 @@ const h = vi.hoisted(() => {
     },
     setSendThrows(value: boolean) {
       sendThrows = value;
+    },
+    setSendErrorCode(value: string) {
+      sendErrorCode = value;
     },
     setUnreadCount(value: number) {
       unreadCount = value;
@@ -166,6 +194,9 @@ beforeEach(() => {
   h.writes.length = 0;
   h.updates.length = 0;
   h.events.length = 0;
+  h.ledger.clear();
+  h.ledger.set(STAFF_TOKEN, STAFF_UID);
+  h.pruned.length = 0;
   h.send.mockClear();
   h.reset();
 });
@@ -365,5 +396,49 @@ describe("a failed inbox write is honest, never fatal", () => {
     // The writer WAS attempted — this is a reported failure, not a silent
     // no-op that would make the assertions above vacuous.
     expect(h.inboxAttempts()).toBe(1);
+  });
+});
+
+describe("direct staff send re-proves token ownership before transport", () => {
+  it("withholds the send and the inbox row when the ledger now names another account", async () => {
+    h.ledger.set(STAFF_TOKEN, "some_other_uid");
+
+    const report = await dispatchFCMWithReport(directStaffParams());
+
+    expect(h.send).not.toHaveBeenCalled();
+    expect(report.delivered).toBe(false);
+    expect(report.inboxPersisted).toBe(false);
+    expect(h.inbox.size).toBe(0);
+  });
+
+  it("withholds the send when the ledger row is gone", async () => {
+    h.ledger.delete(STAFF_TOKEN);
+
+    const report = await dispatchFCMWithReport(directStaffParams());
+
+    expect(h.send).not.toHaveBeenCalled();
+    expect(report.delivered).toBe(false);
+    expect(report.inboxPersisted).toBe(false);
+  });
+
+  it("prunes a not-registered token from the ledger after the provider rejects it", async () => {
+    h.setSendThrows(true);
+    h.setSendErrorCode("messaging/registration-token-not-registered");
+
+    const report = await dispatchFCMWithReport(directStaffParams());
+
+    expect(report.delivered).toBe(false);
+    expect(h.pruned).toEqual([STAFF_TOKEN]);
+    expect(h.ledger.has(STAFF_TOKEN)).toBe(false);
+  });
+
+  it("never prunes on a non-token error (bad payload must not wipe the ledger)", async () => {
+    h.setSendThrows(true);
+    h.setSendErrorCode("messaging/invalid-argument");
+
+    await dispatchFCMWithReport(directStaffParams());
+
+    expect(h.pruned).toEqual([]);
+    expect(h.ledger.get(STAFF_TOKEN)).toBe(STAFF_UID);
   });
 });

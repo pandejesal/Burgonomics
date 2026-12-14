@@ -54,6 +54,14 @@ export function topicCallerFromClaims(user: any): TopicCaller {
 const BRANCH_TOPIC_RE = /^branch_([A-Za-z0-9_-]+)_(orders|tickets)$/;
 export const MAX_TOPICS_PER_CALL = 12;
 
+/**
+ * Topics the server actually publishes to (the full fan-out vocabulary).
+ * Release is stricter about SHAPE than subscribe's per-topic matrix but
+ * deliberately not about the caller's CURRENT branch scope.
+ */
+const KNOWN_TOPIC_RE =
+  /^(branch_[A-Za-z0-9_-]+_(orders|tickets)|regional_managers|superadmins|tickets_escalated)$/;
+
 export function filterSubscribableTopics(topics: unknown, caller: TopicCaller): string[] {
   if (!Array.isArray(topics)) return [];
   const { role, isBrandAdmin } = caller;
@@ -82,5 +90,31 @@ export function filterSubscribableTopics(topics: unknown, caller: TopicCaller): 
       if (t === "tickets_escalated") return isStaff;
       return false;
     })
+    .slice(0, MAX_TOPICS_PER_CALL);
+}
+
+/**
+ * Topics a STAFF caller may RELEASE from a token it owns.
+ *
+ * Unsubscribe is the cleanup half of a branch/account switch: the topics to
+ * release are the ones the token accumulated under a PREVIOUS branch scope,
+ * so filtering against the caller's current branchIds (as subscribe does)
+ * made exactly the stale topics unreleasable. Authorization here is
+ * therefore:
+ *   - token ownership (the route requires device_tokens/{token}.userId ===
+ *     caller uid), plus
+ *   - a staff role (customers have no operational topics to release), plus
+ *   - a known published topic shape.
+ * It is deliberately NOT branch-scoped: releasing a topic only ever narrows
+ * what this token receives, and the token is proven to be the caller's.
+ * Subscribe keeps its branch scope (filterSubscribableTopics above).
+ */
+export function filterReleasableTopics(topics: unknown, caller: TopicCaller): string[] {
+  if (!Array.isArray(topics)) return [];
+  const isStaff = !!caller.role && caller.role !== "customer";
+  if (!isStaff) return [];
+  return [...new Set(topics)]
+    .filter((t): t is string => typeof t === "string")
+    .filter((t) => KNOWN_TOPIC_RE.test(t))
     .slice(0, MAX_TOPICS_PER_CALL);
 }
