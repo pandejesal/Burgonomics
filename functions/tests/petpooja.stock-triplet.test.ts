@@ -213,6 +213,44 @@ const tripletOf = (itemId: string) => {
   return { inStock: doc.inStock, isAvailable: doc.isAvailable, available: doc.available };
 };
 
+/** A branch product whose add-on group declares `optionId`. */
+function seedAddonProduct(
+  itemId: string,
+  optionId: string,
+  isAvailable = true,
+  extra: Record<string, any> = {},
+) {
+  setMockDoc(productPath(itemId), {
+    id: `prod_${BRANCH}_${itemId}`,
+    branchId: BRANCH,
+    petpoojaItemId: itemId,
+    name: `Item ${itemId}`,
+    price: 100,
+    inStock: true,
+    isAvailable: true,
+    available: true,
+    stockVersion: 2,
+    customizations: [
+      {
+        id: "17259",
+        name: "Soft Drinks",
+        kind: "addon",
+        minSelections: 0,
+        maxSelections: 2,
+        posGroupId: 17259,
+        options: [
+          { id: optionId, name: "Coke", price: 10, isAvailable },
+          { id: "other_addon", name: "Fries", price: 20, isAvailable: true },
+        ],
+      },
+    ],
+    ...extra,
+  });
+}
+
+const addonOptions = (itemId: string) =>
+  savedDocs[productPath(itemId)]?.customizations?.[0]?.options || [];
+
 const productWrites = (itemId: string) =>
   writeLog.filter((w) => w.includes(productPath(itemId)));
 
@@ -291,7 +329,7 @@ describe("inbound POS stock webhook — triplet writes", () => {
     expect(productWrites("30791")).toHaveLength(writesAfter86);
   });
 
-  it("an addon toggle (type=addon) writes no product doc, even on an id collision", async () => {
+  it("an addon toggle (type=addon) never writes the product doc, even on an id collision", async () => {
     seedProduct("30791", { inStock: true, isAvailable: true, available: true });
 
     const result = await handlePetpoojaStockWebhook(
@@ -299,14 +337,25 @@ describe("inbound POS stock webhook — triplet writes", () => {
       { authenticated: true },
     );
 
+    // The addon id is not declared in any product customization, so the toggle
+    // is parked for review instead of being applied to the colliding product.
     expect(result.outcome).toBe("ignored");
     expect(result.retryable).toBe(false);
     expect(tripletOf("30791")).toEqual({ inStock: true, isAvailable: true, available: true });
     expect(productWrites("30791")).toEqual([]);
-    expect(writeLog.some((w) => w.includes("unmatched_petpooja_stock"))).toBe(false);
+    const parked = Object.entries(savedDocs).find(([path]) =>
+      path.startsWith("unmatched_petpooja_stock/"),
+    );
+    expect(parked?.[1]).toMatchObject({
+      branchId: BRANCH,
+      itemId: "30791",
+      inStock: false,
+      status: "needs_review",
+    });
+    expect(String((parked?.[1] as any)?.reason)).toMatch(/addon option 30791/i);
   });
 
-  it("an addon toggle for an unknown addon id creates no product doc", async () => {
+  it("an addon toggle for an unknown addon id creates no product doc and is parked", async () => {
     const result = await handlePetpoojaStockWebhook(
       { restID: REST, type: "addon", inStock: true, itemID: ["addon_999"] },
       { authenticated: true },
@@ -315,6 +364,52 @@ describe("inbound POS stock webhook — triplet writes", () => {
     expect(result.outcome).toBe("ignored");
     expect(savedDocs[productPath("addon_999")]).toBeUndefined();
     expect(Object.keys(savedDocs).filter((p) => p.startsWith("products/"))).toEqual([]);
+    expect(
+      Object.values(savedDocs).some(
+        (doc: any) =>
+          doc?.itemId === "addon_999" && doc?.status === "needs_review",
+      ),
+    ).toBe(true);
+  });
+
+  it("an addon toggle flips isAvailable on every declaring product and bumps the stock fence", async () => {
+    seedAddonProduct("5001", "93021");
+    seedAddonProduct("5002", "93021");
+
+    const result = await handlePetpoojaStockWebhook(
+      { restID: REST, type: "addon", inStock: false, itemID: ["93021"] },
+      { authenticated: true },
+    );
+
+    expect(result.outcome).toBe("applied");
+    for (const itemId of ["5001", "5002"]) {
+      expect(addonOptions(itemId)).toEqual([
+        { id: "93021", name: "Coke", price: 10, isAvailable: false },
+        { id: "other_addon", name: "Fries", price: 20, isAvailable: true },
+      ]);
+      expect(savedDocs[productPath(itemId)].stockVersion).toBe(3);
+      // Only the option moves: the product-level triplet is not the addon's.
+      expect(tripletOf(itemId)).toEqual({ inStock: true, isAvailable: true, available: true });
+    }
+  });
+
+  it("a re-list toggle restores isAvailable and a replay does not bump the version twice", async () => {
+    seedAddonProduct("5001", "93021", false);
+
+    const relisted = await handlePetpoojaStockWebhook(
+      { restID: REST, type: "addon", inStock: true, itemID: ["93021"] },
+      { authenticated: true },
+    );
+    expect(relisted.outcome).toBe("applied");
+    expect(addonOptions("5001")[0].isAvailable).toBe(true);
+    expect(savedDocs[productPath("5001")].stockVersion).toBe(3);
+
+    const replay = await handlePetpoojaStockWebhook(
+      { restID: REST, type: "addon", inStock: true, itemID: ["93021"] },
+      { authenticated: true },
+    );
+    expect(replay.outcome).toBe("applied");
+    expect(savedDocs[productPath("5001")].stockVersion).toBe(3);
   });
 });
 

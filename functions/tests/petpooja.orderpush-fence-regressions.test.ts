@@ -121,7 +121,7 @@ describe("Petpooja KOT push — fence / acceptance-generation regressions", () =
           quantity: 1,
         },
       ],
-      pricing: { grandTotal: 199, gst: 9.95 },
+      pricing: { grandTotal: 208.95, gst: 9.95 },
       status: "pending",
     };
   });

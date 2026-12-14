@@ -204,6 +204,12 @@ describe("POS-11 POS line prices come from the catalog", () => {
       { id: "l1", petpoojaItemId: "101", name: "Cheap", productId: "prod_199", price: 1, quantity: 1 },
       { id: "l2", petpoojaItemId: "102", name: "Big", productId: "prod_500", price: 1, quantity: 2 },
     ]);
+    // Catalog-priced lines: 199 + 500 x2 = 1199, plus 15 packing.
+    savedDocs["orders/ord_price_mix"].pricing = {
+      ...savedDocs["orders/ord_price_mix"].pricing,
+      foodSubtotal: 1199,
+      grandTotal: 1214,
+    };
     expect(await pushOrderToPetpooja("ord_price_mix")).toBe(true);
     const lines = payload().orderinfo.OrderInfo.OrderItem.details;
     expect(lines.map((l: any) => l.price)).toEqual(["199.00", "500.00"]);
@@ -260,6 +266,12 @@ describe("PAY-16 KOT option prices come from the catalog", () => {
         modifiers: [{ id: "opt_cheese", name: "Cheese", priceDelta: 0 }],
       },
     ]);
+    // Catalog-priced line: 200 + the 30 add-on, plus 15 packing.
+    savedDocs["orders/ord_option_price"].pricing = {
+      ...savedDocs["orders/ord_option_price"].pricing,
+      foodSubtotal: 230,
+      grandTotal: 245,
+    };
     expect(await pushOrderToPetpooja("ord_option_price")).toBe(true);
     const info = payload().orderinfo.OrderInfo;
     expect(info.OrderItem.details[0].price).toBe("230.00");

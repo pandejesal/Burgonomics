@@ -162,12 +162,28 @@ function seedCustomerAppOrder(id: string, extra: Record<string, any> = {}) {
       deliveryFee: 60,
       discount: 0,
       loyaltyDiscount: 0,
+      // The server pricing engine's own breakdown. Its presence is what lets
+      // the KOT trust pricing.deliveryFee as the customer-payable fee (R6c),
+      // so the ticket total reconciles to grandTotal instead of falling back
+      // to an unverified quote.
+      split: {},
     },
     paymentStatus: "completed",
     status: "pending",
     ...extra,
   };
 }
+
+/** Pricing of a takeaway order: nothing is delivered, so no delivery fee is relayed. */
+const TAKEAWAY_PRICING = {
+  grandTotal: 250,
+  gst: 11.9,
+  packagingFee: 0,
+  deliveryFee: 0,
+  discount: 0,
+  loyaltyDiscount: 0,
+  split: {},
+};
 
 function relayed(): any {
   const call = fetchMock.mock.calls[fetchMock.mock.calls.length - 1];
@@ -231,8 +247,10 @@ describe("KOT-PHONE customer contact on the relayed KOT", () => {
     expect(getUserSpy).not.toHaveBeenCalled();
   });
 
-  it("a FAILED Auth lookup never blocks the KOT and is logged", async () => {
-    seedCustomerAppOrder("ord_phone_auth_down");
+  it("a FAILED Auth lookup never blocks a non-delivery KOT and is logged", async () => {
+    // A takeaway ticket has no rider to contact, so the missing phone stays an
+    // alarm. Delivery is the blocking case (pinned below).
+    seedCustomerAppOrder("ord_phone_auth_down", { fulfillmentType: "TAKEAWAY", pricing: TAKEAWAY_PRICING });
     getUserSpy.mockRejectedValueOnce(
       Object.assign(new Error("auth/user-not-found"), { code: "auth/user-not-found" })
     );
@@ -262,12 +280,76 @@ describe("KOT-PHONE customer contact on the relayed KOT", () => {
     }
   });
 
-  it("keeps the ticket relayed when the profile has no phone at all", async () => {
-    seedCustomerAppOrder("ord_phone_none");
+  it("keeps a non-delivery ticket relayed when the profile has no phone at all", async () => {
+    seedCustomerAppOrder("ord_phone_none", { fulfillmentType: "TAKEAWAY", pricing: TAKEAWAY_PRICING });
     getUserSpy.mockResolvedValueOnce({ uid: UID, phoneNumber: undefined });
 
     expect(await pushOrderToPetpooja("ord_phone_none")).toBe(true);
     expect(relayed().Customer.details.phone).toBe("");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("parks a delivery KOT with no customer phone instead of POSTing it", async () => {
+    seedCustomerAppOrder("ord_phone_delivery_missing");
+    getUserSpy.mockResolvedValueOnce({ uid: UID, phoneNumber: undefined });
+
+    const pushed = await pushOrderToPetpooja("ord_phone_delivery_missing");
+
+    expect(pushed).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
+    const doc = savedDocs["orders/ord_phone_delivery_missing"];
+    expect(doc.petpoojaStatus).toBe("blocked_configuration");
+    expect(doc.kotSyncFailed).toBe(true);
+    expect(String(doc.lastPetpoojaError)).toMatch(/phone/i);
+  });
+
+  it("parks a KOT whose total does not reconcile to the grandTotal instead of POSTing", async () => {
+    seedCustomerAppOrder("ord_total_mismatch", {
+      pricing: {
+        grandTotal: 999,
+        gst: 11.9,
+        packagingFee: 0,
+        deliveryFee: 60,
+        discount: 0,
+        loyaltyDiscount: 0,
+      },
+    });
+
+    const pushed = await pushOrderToPetpooja("ord_total_mismatch");
+
+    expect(pushed).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
+    const doc = savedDocs["orders/ord_total_mismatch"];
+    expect(doc.petpoojaStatus).toBe("blocked_configuration");
+    expect(String(doc.lastPetpoojaError)).toMatch(/reconcile/i);
+  });
+
+  it("parks a zero-total KOT instead of POSTing it", async () => {
+    savedDocs["products/prod_phone"].price = 0;
+    seedCustomerAppOrder("ord_zero_total", {
+      pricing: {
+        grandTotal: 0,
+        gst: 0,
+        packagingFee: 0,
+        deliveryFee: 0,
+        discount: 0,
+        loyaltyDiscount: 0,
+      },
+    });
+
+    const pushed = await pushOrderToPetpooja("ord_zero_total");
+
+    expect(pushed).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
+    const doc = savedDocs["orders/ord_zero_total"];
+    expect(doc.petpoojaStatus).toBe("blocked_configuration");
+    expect(String(doc.lastPetpoojaError)).toMatch(/total/i);
+  });
+
+  it("still pushes a reconciled order", async () => {
+    seedCustomerAppOrder("ord_total_ok");
+
+    expect(await pushOrderToPetpooja("ord_total_ok")).toBe(true);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

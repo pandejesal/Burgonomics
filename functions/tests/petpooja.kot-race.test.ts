@@ -113,7 +113,7 @@ describe("Petpooja KOT push — duplicate-push race (finding 4)", () => {
       customerName: "Test Customer",
       customerPhone: "+919825000001",
       items: [{ id: "itm_1", productId: "prod_branch_k1_7765862", petpoojaItemId: "7765862", name: "Burger", price: 199, quantity: 1 }],
-      pricing: { grandTotal: 199, gst: 9.95 },
+      pricing: { grandTotal: 208.95, gst: 9.95 },
       status: "pending",
     };
   });

@@ -253,6 +253,20 @@ describe("partial feed — unresolved add-on groups never drop stored customizat
     expect(product("v1").customizations).toEqual(STORED_CUSTOMIZATIONS);
   });
 
+  it("preserves stored add-on groups when the declared group carries no usable options", async () => {
+    seedProductWithCustomizations();
+    await syncPetpoojaMenu(BRANCH, undefined, {
+      success: "1",
+      // Truncated feed: the group shell arrived, its option rows did not.
+      addongroups: [
+        { addongroupid: "17259", addongroup_name: "Soft Drinks", addongroupitems: [] },
+      ],
+      items: [variationItemWithAddon()],
+    });
+    expect(product("v1").price).toBe(200);
+    expect(product("v1").customizations).toEqual(STORED_CUSTOMIZATIONS);
+  });
+
   it("writes the resolved customizations when the add-on catalogue is complete (control)", async () => {
     seedProductWithCustomizations();
     await syncPetpoojaMenu(BRANCH, undefined, {

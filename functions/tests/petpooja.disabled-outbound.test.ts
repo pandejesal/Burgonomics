@@ -207,7 +207,8 @@ function seedOrder(id: string, extra: Record<string, any> = {}) {
       deliveryFee: 0,
       discount: 0,
       loyaltyDiscount: 0,
-      grandTotal: 250,
+      // Food 235 + GST 11.19 + packing 15: the exclusive menu's ticket total.
+      grandTotal: 261.19,
     },
     ...extra,
   };

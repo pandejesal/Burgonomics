@@ -124,6 +124,9 @@ function seedOrder(id: string, extra: Record<string, any> = {}) {
     branchId: BRANCH,
     customerId: UID,
     userId: UID,
+    customerName: "Cash Customer",
+    // A delivery KOT without a contactable customer is parked before the POST.
+    customerPhone: "+919825012345",
     fulfillmentType: "DELIVERY",
     paymentMethod: "COD",
     createdAtMs: CREATED_AT,

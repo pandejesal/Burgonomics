@@ -61,6 +61,22 @@ export class PetpoojaStructuralError extends Error {
   }
 }
 
+/**
+ * A KOT whose own data is known-broken before it is sent: a total that does
+ * not reconcile to the customer grandTotal, a resolved total of 0, or a
+ * delivery order with no customer phone. Same park class as unverified POS
+ * mappings (`blocked_configuration`) because a retry cannot fix any of them —
+ * an operator has to. Extends the structural error so the existing catch
+ * classifies it without a second code path.
+ */
+export class PetpoojaKotBlockedError extends PetpoojaStructuralError {
+  constructor(field: string, reason: string) {
+    super([{ field, reason }]);
+    this.message = `BLOCKED_CONFIGURATION: KOT blocked: ${field}: ${reason}`;
+    this.name = "PetpoojaKotBlockedError";
+  }
+}
+
 /** First non-empty explicit POS id from the given candidates (never a local id). */
 function firstPosId(candidates: unknown[]): string {
   for (const candidate of candidates) {
@@ -2921,6 +2937,55 @@ export async function pushOrderToPetpooja(
       { phone: customerContact.phone, name: customerContact.name }
     );
 
+    // KNOWN-BROKEN KOT FENCE: never POST a ticket whose money or contact is
+    // already known to be wrong. Each case parks structurally
+    // (`blocked_configuration`) rather than `pending_retry`: a retry cannot
+    // reconcile a total, conjure a phone or invent pricing, so it would only
+    // burn attempts and keep the kitchen blind.
+    const payloadOrderInfo = payload?.orderinfo?.OrderInfo;
+    const resolvedTotalPaise = Math.round(
+      Number(payloadOrderInfo?.Order?.details?.total) * 100
+    );
+    const customerTotalPaise = Math.round(
+      Number(pricedOrder?.pricing?.grandTotal) * 100
+    );
+    // The KOT total may legitimately differ from the customer grandTotal by
+    // the delivery fee this push re-binds (R6b): a COD order prices the quote
+    // at push time, and a takeaway relays no delivery charge even if one was
+    // stored. Anything ELSE is a real mismatch. Charge GST is 0 in our engine.
+    const relayedDeliveryFeePaise = Math.round(
+      Number(payloadOrderInfo?.Order?.details?.delivery_charges) * 100
+    );
+    const pricedDeliveryFeePaise =
+      Math.round(Number(pricedOrder?.pricing?.deliveryFee) * 100) || 0;
+    const expectedKotTotalPaise =
+      customerTotalPaise - pricedDeliveryFeePaise + relayedDeliveryFeePaise;
+    if (
+      Number.isFinite(resolvedTotalPaise) &&
+      Number.isFinite(expectedKotTotalPaise) &&
+      resolvedTotalPaise !== expectedKotTotalPaise
+    ) {
+      throw new PetpoojaKotBlockedError(
+        "Order.details.total",
+        `KOT total ${(resolvedTotalPaise / 100).toFixed(2)} does not reconcile to the customer grandTotal ${(customerTotalPaise / 100).toFixed(2)} (expected ${(expectedKotTotalPaise / 100).toFixed(2)} after the ${(relayedDeliveryFeePaise / 100).toFixed(2)} relayed delivery charge vs ${(pricedDeliveryFeePaise / 100).toFixed(2)} already priced) — on COD the printed collect_cash would be wrong`
+      );
+    }
+    if (!(resolvedTotalPaise > 0)) {
+      throw new PetpoojaKotBlockedError(
+        "Order.details.total",
+        `resolved KOT total is ${Number.isFinite(resolvedTotalPaise) ? (resolvedTotalPaise / 100).toFixed(2) : String(payloadOrderInfo?.Order?.details?.total)} — pricing data missing upstream`
+      );
+    }
+    if (
+      String(payloadOrderInfo?.Order?.details?.order_type) === "H" &&
+      !payloadOrderInfo?.Customer?.details?.phone
+    ) {
+      throw new PetpoojaKotBlockedError(
+        "Customer.details.phone",
+        "delivery KOT has no customer phone — the rider could never reach the customer"
+      );
+    }
+
     // Debug visibility: missing contact or zero totals push a broken KOT that
     // looks successful. Flag loudly instead of masking with fallbacks.
     if (!payload.orderinfo.OrderInfo.Customer.details.phone) {
@@ -2928,15 +2993,6 @@ export async function pushOrderToPetpooja(
         source: "petpooja",
         severity: "medium",
         message: `KOT push for order ${orderId} has no customer phone — rider contact will fail`,
-        orderId,
-        branchId,
-      });
-    }
-    if (!(Number(payload.orderinfo.OrderInfo.Order.details.total) > 0)) {
-      await captureErrorSnapshot({
-        source: "petpooja",
-        severity: "medium",
-        message: `KOT push for order ${orderId} resolved total=0 — pricing data missing upstream`,
         orderId,
         branchId,
       });
@@ -3388,7 +3444,7 @@ export async function pushOrderToPetpooja(
       message: posAccepted
         ? `Petpooja POS ACKNOWLEDGED the KOT for order ${orderId} but the acceptance could not be persisted — parked reconciliation_required with NO retry (an automatic re-POST would duplicate the ticket): ${err.message}`
         : structural
-          ? `Petpooja KOT blocked for order ${orderId} — unverified POS ids: ${err.message}`
+          ? `Petpooja KOT blocked for order ${orderId} (${parkedStatus}) — ${err.message}`
           : `Petpooja KOT Push failed for order ${orderId} (Attempt ${retryForSnapshot}): ${err.message}`,
       orderId,
       branchId,

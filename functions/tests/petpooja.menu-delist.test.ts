@@ -48,6 +48,13 @@ const { mockDb, savedDocs, batchLog, hooks } = vi.hoisted(() => {
      * (a plain client staff 86) — exercises the inStock-moved fence alone.
      */
     simulate86NoVersionBumpPath: "" as string,
+    /**
+     * Product path whose delist marker a "concurrent staff re-list" clears on
+     * a transaction read. `markerClearAfterGets` lets the merge read pass first
+     * so the clear lands exactly between the snapshot and the restore write.
+     */
+    simulateMarkerClearPath: "" as string,
+    markerClearAfterGets: 0,
   };
 
   const docRef = (col: string, id: string) => {
@@ -154,9 +161,39 @@ const { mockDb, savedDocs, batchLog, hooks } = vi.hoisted(() => {
             // No stockVersion bump: only the inStock-moved fence can save this.
             savedDocs[ref.path] = { ...cur, inStock: false };
           }
+          if (
+            hooks.simulateMarkerClearPath &&
+            ref.path === hooks.simulateMarkerClearPath
+          ) {
+            if (hooks.markerClearAfterGets > 0) {
+              hooks.markerClearAfterGets--;
+            } else {
+              hooks.simulateMarkerClearPath = "";
+              const cur = savedDocs[ref.path] || {};
+              // Concurrent staff re-list: the marker is gone before the
+              // restore transaction rechecks it.
+              savedDocs[ref.path] = {
+                ...cur,
+                delistedFromPos: false,
+                ghostRetired: false,
+                delistedAt: null,
+              };
+            }
+          }
           return ref.get();
         },
-        set: async (ref: any, data: any, opts?: any) => ref.set(data, opts),
+        set: (ref: any, data: any, opts?: any) => {
+          // The delist/restore pass now writes inside its recheck transaction;
+          // the failure hooks apply to those writes (the merge never carries a
+          // delist marker). Thrown synchronously, like a real tx.set failure.
+          if (hooks.failDelistCommit && data?.delistedFromPos === true) {
+            throw new Error("simulated batch commit failure");
+          }
+          if (hooks.failRestoreCommit && data?.delistedFromPos === false) {
+            throw new Error("simulated batch commit failure");
+          }
+          return ref.set(data, opts);
+        },
         update: async (ref: any, data: any) => ref.set(data, { merge: true }),
       })
     ),
@@ -280,6 +317,8 @@ beforeEach(() => {
   hooks.failRestoreCommit = false;
   hooks.failProductCommit = false;
   hooks.simulate86Path = "";
+  hooks.simulateMarkerClearPath = "";
+  hooks.markerClearAfterGets = 0;
   prevMock = config.mock.petpoojaPos;
   config.mock.petpoojaPos = false; // LIVE path — the prune pass is live-only
 });
@@ -335,6 +374,51 @@ describe("POS delisting — an item removed on the POS stops being orderable", (
     expect(doc.delistedAt).toBeNull();
     // Stock comes from the push (in_stock: 1), not from the stale delist.
     expect(doc.inStock).toBe(true);
+  });
+
+  it("skips a delist row that moved after the snapshot (concurrent POS 86) and counts it", async () => {
+    seedBranch("demo", 20);
+    const raced = seedOwnedProduct("raced", { inStock: true, stockVersion: 5 });
+    const feed = [];
+    for (let i = 0; i < 19; i++) {
+      seedOwnedProduct(`keep${String(i).padStart(2, "0")}`);
+      feed.push(feedItem(`keep${String(i).padStart(2, "0")}`));
+    }
+    // The 86 lands between the pre-run snapshot and the delist transaction.
+    hooks.simulate86Path = raced;
+
+    await push(feed);
+
+    const doc = savedDocs[raced];
+    // The concurrent 86 survives: no stale delist write overwrites it.
+    expect(doc.inStock).toBe(false);
+    expect(doc.stockVersion).toBe(6);
+    expect(doc.delistedFromPos).toBeUndefined();
+    expect(lastSyncLog()).toMatchObject({
+      prunedCount: 0,
+      delistSkippedMovedCount: 1,
+    });
+  });
+
+  it("skips a restore row whose delist marker was cleared after the snapshot and counts it", async () => {
+    seedBranch("demo", 2);
+    const path = seedOwnedProduct("back", {
+      inStock: false,
+      delistedFromPos: true,
+      delistedAt: "OLD_DELIST",
+    });
+    // The staff re-list clears the marker after the snapshot; the merge read
+    // passes first, the restore transaction then sees the moved marker.
+    hooks.simulateMarkerClearPath = path;
+    hooks.markerClearAfterGets = 1;
+
+    await push([feedItem("back"), feedItem("other")]);
+
+    expect(savedDocs[path].delistedFromPos).toBe(false);
+    expect(lastSyncLog()).toMatchObject({
+      restoredCount: 0,
+      restoreSkippedMovedCount: 1,
+    });
   });
 
   it("keeps a manual 86 on a PRESENT item exactly as today (the push owns in_stock)", async () => {

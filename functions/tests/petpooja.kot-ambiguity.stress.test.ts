@@ -251,7 +251,7 @@ const seedPending = (id: string, retryCount = 0, createdAt = 1700000000000 - 600
     customerName: "Ambiguous Case",
     customerPhone: "+919825000001",
     items: [{ id: "itm_1", productId: "prod_branch_ahmedabad_1_7765862", petpoojaItemId: "7765862", name: "Smash Burger", price: 250, quantity: 1 }],
-    pricing: { grandTotal: 250, gst: 12.5 },
+    pricing: { grandTotal: 262.5, gst: 12.5 },
     status: "pending",
     paymentStatus: "completed",
     petpoojaStatus: "pending_retry",

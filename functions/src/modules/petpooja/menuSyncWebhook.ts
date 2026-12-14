@@ -8,6 +8,7 @@ import {
   buildItemCustomizations,
   effectiveItemPrice,
   hasPricedVariation,
+  usableAddonOptions,
   variationAddonContract,
 } from "./menuMapper";
 import { FieldValue } from "firebase-admin/firestore";
@@ -17,6 +18,8 @@ import { loadPendingPosSyncDivergenceItemIds } from "./posSyncDivergence";
 import { extractPetpoojaRestIdDetailed } from "./webhookAudit";
 import {
   stockTripletPatch,
+  stockVersionBumpPatch,
+  stockVersionOf,
   effectiveStockValue,
 } from "../products/stockVersionTrigger";
 
@@ -1246,7 +1249,12 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       if (!groupId) return true;
       const source = addonGroupsById.get(groupId);
       if (!source) return true;
-      return !Number.isInteger(Number(source.addongroupid ?? groupId));
+      if (!Number.isInteger(Number(source.addongroupid ?? groupId))) return true;
+      // The group is present but carries no usable option (a truncated or
+      // partial feed): the mapper emits no group for it, so merging the built
+      // array would replace the stored customizations with a broken (and, if
+      // required, unorderable) set. Treat it as unresolved and write nothing.
+      return usableAddonOptions(source).length === 0;
     });
     const customizationsToWrite =
       scopedAddonContract.unsupported || hasUnresolvedAddonAttachment ? null : customizations;
@@ -1489,11 +1497,12 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
   const DELIST_MIN_FEED_SHARE = 0.8;
   /** Hard ceiling on one run's prune: 20% of the baseline. A bigger drop needs a human. */
   const DELIST_MAX_PRUNE_SHARE = 0.2;
-  /** Firestore caps a batch at 500 writes; prune writes are chunked to match. */
-  const DELIST_BATCH_LIMIT = 500;
 
   let prunedCount = 0;
   let restoredCount = 0;
+  /** Rows skipped because their doc moved after the pre-run snapshot. */
+  let delistSkippedMovedCount = 0;
+  let restoreSkippedMovedCount = 0;
   let skippedPruneReason: string | null = null;
   let pruneRefused = false;
   /** Set only after a prune pass commits cleanly (or an acked reset lands). */
@@ -1502,19 +1511,89 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
   let delistBaselineResetValue: number | null = null;
   let honouredDelistBaselineAckCount = 0;
 
-  /** Merge-write a set of delist/restore patches in ≤500-write batches. */
+  /**
+   * One delist/restore patch plus the pre-run snapshot it was decided from.
+   * The transaction re-reads the doc and writes only when the snapshot is
+   * still current, so a concurrent staff re-list / POS 86 is never overwritten.
+   */
+  interface DelistPatchPlan {
+    row: CatalogueRow;
+    data: Record<string, any>;
+    /** "delist" also fences stock; "restore" only the delist marker. */
+    kind: "delist" | "restore";
+  }
+
+  /** Rows per transaction: Firestore caps one at 500 reads + writes. */
+  const DELIST_TX_CHUNK = 100;
+
+  /**
+   * Merge-write delist/restore patches, per row, in a transaction that
+   * rechecks the snapshot:
+   *   - delist: `stockVersion`, the availability triplet and the delist marker
+   *     must all still match (it writes the triplet, so any stock move wins);
+   *   - restore: only the delist marker must still match (it clears the
+   *     marker without touching stock).
+   * A row that moved is SKIPPED and counted, never clobbered. Without a
+   * transaction the snapshot cannot be rechecked, so the pass fails closed.
+   */
   const commitPatches = async (
-    patches: Array<{ ref: any; data: Record<string, any> }>
-  ): Promise<number> => {
-    let written = 0;
-    for (let i = 0; i < patches.length; i += DELIST_BATCH_LIMIT) {
-      const chunk = patches.slice(i, i + DELIST_BATCH_LIMIT);
-      const b = db.batch();
-      for (const patch of chunk) b.set(patch.ref, patch.data, { merge: true });
-      await b.commit();
-      written += chunk.length;
+    plans: DelistPatchPlan[]
+  ): Promise<{ written: number; skipped: number }> => {
+    if (plans.length === 0) return { written: 0, skipped: 0 };
+    if (typeof (db as any).runTransaction !== "function") {
+      throw new Error("datastore does not support transactions for the delist pass");
     }
-    return written;
+    let written = 0;
+    let skipped = 0;
+    for (let i = 0; i < plans.length; i += DELIST_TX_CHUNK) {
+      const chunk = plans.slice(i, i + DELIST_TX_CHUNK);
+      let callbackRan = false;
+      const decisions: boolean[] = await (db as any).runTransaction(
+        async (tx: any) => {
+          callbackRan = true;
+          const decided: Array<{ plan: DelistPatchPlan; write: boolean; fresh?: any }> = [];
+          for (const plan of chunk) {
+            const snap = await tx.get(plan.row.ref);
+            if (!snap || snap.exists === false) {
+              decided.push({ plan, write: false });
+              continue;
+            }
+            const fresh =
+              (typeof snap.data === "function" ? snap.data() : undefined) || {};
+            const freshDelisted =
+              fresh.delistedFromPos === true || fresh.ghostRetired === true;
+            const markerMoved = freshDelisted !== plan.row.delisted;
+            const stockMoved =
+              stockVersionOf(fresh) !== plan.row.stockVersion ||
+              fresh.inStock !== plan.row.inStock ||
+              fresh.isAvailable !== plan.row.isAvailable ||
+              fresh.available !== plan.row.available;
+            const moved = markerMoved || (plan.kind === "delist" && stockMoved);
+            decided.push({ plan, write: !moved, fresh });
+          }
+          for (const decision of decided) {
+            if (!decision.write) continue;
+            const patch =
+              decision.plan.kind === "delist"
+                ? {
+                    ...decision.plan.data,
+                    ...stockVersionBumpPatch(stockVersionOf(decision.fresh)),
+                  }
+                : decision.plan.data;
+            tx.set(decision.plan.row.ref, patch, { merge: true });
+          }
+          return decided.map((decision) => decision.write);
+        }
+      );
+      if (!callbackRan) {
+        // A shim that resolves without running the callback cannot recheck the
+        // snapshot; writing nothing and claiming success would silently stop
+        // delisting, so fail the pass (reported, exit stays orderable).
+        throw new Error("datastore transaction did not run the delist callback");
+      }
+      (decisions || []).forEach((w: boolean) => (w ? written++ : skipped++));
+    }
+    return { written, skipped };
   };
 
   if (config.mock.petpoojaPos) {
@@ -1548,8 +1627,8 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
 
       const feedIds = new Set(validItemIds);
       // Two-phase on purpose: classify first, so a refused pass writes nothing.
-      const delistCandidates: any[] = [];
-      const restoreCandidates: any[] = [];
+      const delistCandidates: CatalogueRow[] = [];
+      const restoreCandidates: CatalogueRow[] = [];
       /** Feed ids whose existing doc this sync does NOT own (combo / demo). */
       const feedIdsNotOwned = new Set<string>();
       const ownedFeedIds = new Set<string>();
@@ -1564,7 +1643,7 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
           }
           // Back in the feed → clear the delist marker. The ingest loop has
           // already taken this SKU's stock from the push.
-          if (row.delisted) restoreCandidates.push(row.ref);
+          if (row.delisted) restoreCandidates.push(row);
           ownedFeedIds.add(row.itemId);
           continue;
         }
@@ -1579,7 +1658,7 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
         // unconditionally would leave it orderable forever.
         if (row.delisted && effectiveStockValue(row) === false) continue;
 
-        delistCandidates.push(row.ref);
+        delistCandidates.push(row);
       }
 
       // A feed-present SKU is live catalogue and must count toward the
@@ -1670,9 +1749,10 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
         // Restores are never dangerous (they only clear a marker), so they run
         // even when nothing is being delisted.
         if (restoreCandidates.length > 0) {
-          restoredCount = await commitPatches(
-            restoreCandidates.map((ref) => ({
-              ref,
+          const restored = await commitPatches(
+            restoreCandidates.map((row) => ({
+              row,
+              kind: "restore" as const,
               data: {
                 delistedFromPos: false,
                 delistedAt: null,
@@ -1682,15 +1762,21 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
               },
             }))
           );
+          restoredCount = restored.written;
+          restoreSkippedMovedCount = restored.skipped;
           console.log(
-            `[Petpooja Menu Sync] restored ${restoredCount} returned SKU(s) for branch ${branchId} (cleared delistedFromPos)`
+            `[Petpooja Menu Sync] restored ${restoredCount} returned SKU(s) for branch ${branchId} (cleared delistedFromPos)` +
+              (restoreSkippedMovedCount > 0
+                ? `; ${restoreSkippedMovedCount} skipped (moved since the snapshot)`
+                : "")
           );
         }
 
         if (delistCandidates.length > 0) {
-          prunedCount = await commitPatches(
-            delistCandidates.map((ref) => ({
-              ref,
+          const pruned = await commitPatches(
+            delistCandidates.map((row) => ({
+              row,
+              kind: "delist" as const,
               data: {
                 // Triplet together — a delisted SKU must be dark in every
                 // flag Partner ANDs, not only in `inStock`.
@@ -1708,15 +1794,24 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
               },
             }))
           );
-          await captureErrorSnapshot({
-            source: "petpooja",
-            // HIGH, and once per sync (not per item): a slow ratchet — a few
-            // SKUs delisted on each of several pushes — must never be silent.
-            // Only the branch id and a count: no customer data.
-            severity: "high",
-            message: `Menu sync delisted ${prunedCount} POS SKU(s) for branch ${branchId} (absent from the POS feed, flipped out-of-stock — not deleted). Verify the outlet's menu if this was not expected; items can be re-listed from the partner app.`,
-            branchId,
-          });
+          prunedCount = pruned.written;
+          delistSkippedMovedCount = pruned.skipped;
+          if (delistSkippedMovedCount > 0) {
+            console.warn(
+              `[Petpooja Menu Sync] skipped ${delistSkippedMovedCount} delist row(s) for branch ${branchId}: the document moved (stock/version/marker) after the pre-run snapshot`
+            );
+          }
+          if (prunedCount > 0) {
+            await captureErrorSnapshot({
+              source: "petpooja",
+              // HIGH, and once per sync (not per item): a slow ratchet — a few
+              // SKUs delisted on each of several pushes — must never be silent.
+              // Only the branch id and a count: no customer data.
+              severity: "high",
+              message: `Menu sync delisted ${prunedCount} POS SKU(s) for branch ${branchId} (absent from the POS feed, flipped out-of-stock — not deleted). Verify the outlet's menu if this was not expected; items can be re-listed from the partner app.`,
+              branchId,
+            });
+          }
         }
         delistPassSucceeded = true;
       }
@@ -1726,6 +1821,8 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       // honestly in the sync log and to the operator instead of looking clean.
       prunedCount = 0;
       restoredCount = 0;
+      delistSkippedMovedCount = 0;
+      restoreSkippedMovedCount = 0;
       // No reset, refusal-count advance, or ack consumption on a failed pass:
       // the ack (if any) stays pending so the next healthy sync can honour it.
       delistBaselineResetValue = null;
@@ -1927,6 +2024,11 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       // it pruned nothing — exactly why. `null` means "the pass ran clean".
       prunedCount,
       restoredCount,
+      // Rows the delist/restore transaction skipped because a concurrent write
+      // (staff re-list, POS 86, another menu merge) moved the document after
+      // the pre-run snapshot. The next sync re-evaluates them.
+      delistSkippedMovedCount,
+      restoreSkippedMovedCount,
       skippedPruneReason,
       // Delist-baseline escape audit trail (record-only).
       delistRefusalCount,

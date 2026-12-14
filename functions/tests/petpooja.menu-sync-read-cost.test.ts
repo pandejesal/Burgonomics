@@ -95,6 +95,14 @@ const { mockDb, savedDocs, productPageReads, batchLog } = vi.hoisted(() => {
       doc: (id?: string) => docRef(col, id as string),
     }),
     batch: () => makeBatch(),
+    // The delist/restore pass rechecks its pre-run snapshot in a transaction
+    // before writing.
+    runTransaction: vi.fn(async (fn: any) =>
+      fn({
+        get: (ref: any) => ref.get(),
+        set: (ref: any, data: any, opts?: any) => ref.set(data, opts),
+      })
+    ),
   };
 
   return { mockDb, savedDocs, productPageReads, batchLog };

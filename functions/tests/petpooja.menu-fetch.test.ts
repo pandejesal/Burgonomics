@@ -88,7 +88,14 @@ const { mockDb, savedDocs } = vi.hoisted(() => {
       }),
     }),
     batch: () => batch,
-    runTransaction: vi.fn(),
+    // The delist/restore pass rechecks its pre-run snapshot in a transaction
+    // before writing.
+    runTransaction: vi.fn(async (fn: any) =>
+      fn({
+        get: (ref: any) => ref.get(),
+        set: (ref: any, data: any, opts?: any) => ref.set(data, opts),
+      })
+    ),
   };
   return { mockDb, savedDocs, batch };
 });
@@ -525,6 +532,8 @@ describe("Petpooja menu PUSH webhook — the LIVE (mock=false) push path (FINDIN
         ghostRetiredAt: "MOCK_TIMESTAMP", delistedFromPos: true,
         delistedAt: "MOCK_TIMESTAMP", updatedAt: "MOCK_TIMESTAMP",
         available: false, isAvailable: false,
+        // Same stock fence as every other server stock writer.
+        stockVersion: 1,
       });
       for (const [path, data] of Object.entries(protectedDocs)) {
         expect(savedDocs[path]).toEqual(data);
@@ -767,6 +776,9 @@ describe("demo re-push blast radius (isolation)", () => {
       ghostRetiredAt: "MOCK_TIMESTAMP",
       updatedAt: "MOCK_TIMESTAMP",
       available: false, isAvailable: false,
+      // The delist writes the stock triplet, so it bumps the same fence every
+      // other server stock writer bumps.
+      stockVersion: 1,
     });
     expect(savedDocs["products/prod_demo_stale"]).toMatchObject({
       inStock: false,

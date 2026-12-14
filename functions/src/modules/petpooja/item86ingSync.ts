@@ -535,22 +535,18 @@ export async function handlePetpoojaStockWebhook(
   }
 
   // Addon toggles (`type: "addon"`) name an ADD-ON id, not a product: add-ons
-  // live inside a product's `customizations`, never as `products/*` docs.
-  // Resolving one as a product would either park a phantom SKU or — worse,
-  // when an addon id collides with a product id — 86/re-list the wrong item.
-  // Ignored honestly (no product write, no quarantine noise); a missing
-  // `type` keeps the legacy item behaviour above.
+  // live inside a product's `customizations[].options[]`, never as a
+  // `products/*` doc. Resolving one as a product would either park a phantom
+  // SKU or — worse, when an addon id collides with a product id — 86/re-list
+  // the wrong item. They are resolved against customization options below,
+  // after the stock flag and the branch are known; a missing `type` keeps the
+  // legacy item behaviour.
   const stockPayloadType = String(
     p.type ?? p.item_type ?? p.itemType ?? "",
   )
     .trim()
     .toLowerCase();
-  if (stockPayloadType === "addon") {
-    console.warn(
-      `[Petpooja 86ing] addon stock toggle ignored (type=addon, no product doc) rest=${rest_id ?? "unknown"} items=${itemIds.join(",")}`,
-    );
-    return stockIgnored("addon stock toggle — addon ids have no product document");
-  }
+  const isAddonToggle = stockPayloadType === "addon";
 
   if (batch.truncated) {
     // NEVER answer success for a batch we did not fully process. Applying the
@@ -593,6 +589,20 @@ export async function handlePetpoojaStockWebhook(
   // re-querying the same key for every item in the batch.
   const branchId = await resolveBranchIdForRestId(rest_id);
 
+  // Addon ids resolve through `customizations[].options[]` on the branch's
+  // products, never through a `products/*` doc of their own.
+  if (isAddonToggle) {
+    return applyStockTogglesForIds(itemIds, (item_id) =>
+      applyAddonStockToggleForItem(
+        rest_id,
+        item_id,
+        in_stock,
+        inStockBool,
+        branchId,
+      ),
+    );
+  }
+
   // The product docs are read in ONE batch, deduped, and only for ids that
   // survive the doc-id guard: an id with a slash must never reach a path.
   // These snapshots feed the per-item pre-checks only; each write is still
@@ -616,34 +626,44 @@ export async function handlePetpoojaStockWebhook(
   // Every listed id is applied independently: one unknown SKU must not discard
   // the rest of the batch, and one failing SKU must not turn a landed toggle
   // into a silent success. The caller sees one aggregate outcome.
-  //
-  // Ids are DEDUPED before they are applied. A payload that lists the same item
-  // twice used to launch two write transactions on the same document from the
-  // same snapshot: the first committed, the second's version precondition then
-  // failed and the whole batch answered retry — whereas the old sequential code
-  // re-read the fresh doc and took the idempotent unchanged→applied path. One
-  // document is now written at most once per payload, and every listed id is
-  // mapped back onto that single outcome.
-  //
-  // Bounded concurrency: up to MAX_STOCK_BATCH distinct ids are walked in groups
-  // of ITEM_CONCURRENCY so a wide batch does not open 200 simultaneous write
-  // transactions. Outcomes are keyed by id rather than collected in completion
-  // order, so the aggregate below reads exactly as it did sequentially.
+  return applyStockTogglesForIds(itemIds, (item_id) =>
+    applyStockToggleForItem(
+      rest_id,
+      item_id,
+      in_stock,
+      inStockBool,
+      branchId,
+      productSnapshots.get(item_id),
+    ),
+  );
+}
+
+/**
+ * Applies one toggle per distinct id with bounded concurrency and folds the
+ * per-id outcomes into the batch result.
+ *
+ * Ids are DEDUPED before they are applied. A payload that lists the same id
+ * twice used to launch two write transactions on the same document from the
+ * same snapshot: the first committed, the second's version precondition then
+ * failed and the whole batch answered retry. One document is written at most
+ * once per payload, and every listed id is mapped back onto that single
+ * outcome.
+ *
+ * Bounded concurrency: up to MAX_STOCK_BATCH distinct ids are walked in groups
+ * of ITEM_CONCURRENCY so a wide batch does not open 200 simultaneous write
+ * transactions. Outcomes are keyed by id rather than collected in completion
+ * order, so the aggregate reads exactly as it did sequentially.
+ */
+async function applyStockTogglesForIds(
+  itemIds: string[],
+  apply: (itemId: string) => Promise<PetpoojaStockWebhookResult>,
+): Promise<PetpoojaStockWebhookResult> {
   const uniqueIds = dedupeDocIds(itemIds);
   const uniqueOutcomes = new Map<string, PetpoojaStockWebhookResult>();
   for (let index = 0; index < uniqueIds.length; index += ITEM_CONCURRENCY) {
     const slice = uniqueIds.slice(index, index + ITEM_CONCURRENCY);
     const settled = await Promise.allSettled(
-      slice.map((item_id) =>
-        applyStockToggleForItem(
-          rest_id,
-          item_id,
-          in_stock,
-          inStockBool,
-          branchId,
-          productSnapshots.get(item_id),
-        ),
-      ),
+      slice.map((item_id) => apply(item_id)),
     );
     slice.forEach((item_id, position) => {
       const result = settled[position];
@@ -1165,6 +1185,287 @@ async function applyStockToggleForItem(
     branchId,
   });
   return stockRetry(conflictReason || "stock toggle not applied");
+}
+
+/** True when any customization option on the product carries `optionId`. */
+function customizationsContainOption(
+  customizations: unknown,
+  optionId: string,
+): boolean {
+  if (!Array.isArray(customizations)) return false;
+  return customizations.some((group: any) =>
+    (Array.isArray(group?.options) ? group.options : []).some(
+      (option: any) => String(option?.id ?? "").trim() === optionId,
+    ),
+  );
+}
+
+/**
+ * Rewrites `customizations` so every option carrying `optionId` holds
+ * `isAvailable = inStockBool`. Returns `next: null` when the option is no
+ * longer declared (a concurrent menu merge rewrote the array) and
+ * `changed: false` when every occurrence already holds the requested state
+ * (idempotent replay).
+ */
+function setOptionAvailability(
+  customizations: unknown,
+  optionId: string,
+  inStockBool: boolean,
+): { next: any[] | null; changed: boolean } {
+  if (!Array.isArray(customizations)) return { next: null, changed: false };
+  let found = false;
+  let changed = false;
+  const next = customizations.map((group: any) => {
+    const options = Array.isArray(group?.options) ? group.options : [];
+    let groupChanged = false;
+    const nextOptions = options.map((option: any) => {
+      if (String(option?.id ?? "").trim() !== optionId) return option;
+      found = true;
+      if (option.isAvailable === inStockBool) return option;
+      groupChanged = true;
+      changed = true;
+      return { ...option, isAvailable: inStockBool };
+    });
+    return groupChanged ? { ...group, options: nextOptions } : group;
+  });
+  return { next: found ? next : null, changed };
+}
+
+/**
+ * Branch products whose stored `customizations[].options[]` declare
+ * `optionId`. Add-ons are shared group rows, so several products can carry the
+ * same option id; every one of them must follow the POS toggle. Paginated like
+ * the menu-sync catalogue walk so a large branch is never silently truncated.
+ */
+async function findBranchProductsDeclaringOption(
+  branchId: string,
+  optionId: string,
+): Promise<Array<{ ref: any; data: any }>> {
+  const matches: Array<{ ref: any; data: any }> = [];
+  const PAGE = 500;
+  let lastDoc: any = null;
+  for (;;) {
+    let pageQuery: any = db
+      .collection("products")
+      .where("branchId", "==", branchId)
+      .orderBy("__name__")
+      .limit(PAGE);
+    if (lastDoc && typeof pageQuery.startAfter === "function") {
+      pageQuery = pageQuery.startAfter(lastDoc);
+    }
+    const snap = await pageQuery.get();
+    const docs = snap?.docs || [];
+    for (const doc of docs) {
+      const data =
+        (typeof doc?.data === "function" ? doc.data() : undefined) || {};
+      if (customizationsContainOption(data.customizations, optionId)) {
+        matches.push({
+          ref: doc?.ref ?? db.collection("products").doc(String(doc?.id ?? "")),
+          data,
+        });
+      }
+    }
+    if (docs.length < PAGE) break;
+    lastDoc = docs[docs.length - 1];
+    if (!lastDoc || typeof pageQuery.startAfter !== "function") break;
+  }
+  return matches;
+}
+
+/**
+ * Flipped `isAvailable` for one option id inside one product, transactionally.
+ * The version bump is the same fence the product-level toggles use, so a menu
+ * merge that snapshotted the pre-toggle customizations can never write its
+ * stale group back over this flip.
+ */
+async function flipAddonAvailability(
+  ref: any,
+  optionId: string,
+  inStockBool: boolean,
+): Promise<
+  "applied" | "unchanged" | "missing" | "option_gone" | "no_transaction"
+> {
+  if (!db || typeof (db as any).runTransaction !== "function") {
+    return "no_transaction";
+  }
+  return await (db as any).runTransaction(async (tx: any) => {
+    const snap = await tx.get(ref);
+    if (!snap?.exists) return "missing";
+    const data =
+      (typeof snap.data === "function" ? snap.data() : undefined) || {};
+    const { next, changed } = setOptionAvailability(
+      data.customizations,
+      optionId,
+      inStockBool,
+    );
+    if (next === null) return "option_gone";
+    if (!changed) return "unchanged";
+    tx.update(ref, {
+      customizations: next,
+      stockVersion: Number(data.stockVersion || 0) + 1,
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    return "applied";
+  });
+}
+
+/**
+ * Parks a stock toggle that could not be applied to any product in the
+ * existing `unmatched_petpooja_stock` review queue. Same composition as the
+ * missing-product path so operators read one shape for every unmatched toggle.
+ */
+async function parkUnmatchedStockToggle(params: {
+  rest_id: any;
+  branchId: string | null;
+  item_id: unknown;
+  in_stock: any;
+  inStockBool: boolean;
+  reason: string;
+}): Promise<void> {
+  const { rest_id, branchId, item_id, in_stock, inStockBool, reason } = params;
+  const qDocId = computeStockQuarantineDocId(branchId ?? rest_id, item_id);
+  await db
+    .collection("unmatched_petpooja_stock")
+    .doc(qDocId)
+    .set(
+      {
+        restId:
+          typeof rest_id === "string"
+            ? rest_id.slice(0, 128)
+            : rest_id != null
+              ? String(rest_id).slice(0, 128)
+              : null,
+        branchId,
+        itemId: String(item_id).slice(0, 128),
+        inStock: inStockBool,
+        rawInStock:
+          in_stock !== undefined
+            ? typeof in_stock === "object"
+              ? null
+              : in_stock
+            : null,
+        status: "needs_review",
+        reason,
+        receivedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true },
+    );
+}
+
+/**
+ * Applies one `type:"addon"` toggle: resolves the branch products declaring the
+ * option id and flips `isAvailable` on every occurrence in a transaction.
+ * Unresolvable toggles are PARKED with evidence rather than ignored, mirroring
+ * the missing-product path.
+ */
+async function applyAddonStockToggleForItem(
+  rest_id: any,
+  item_id: string,
+  in_stock: any,
+  inStockBool: boolean,
+  branchId: string | null,
+): Promise<PetpoojaStockWebhookResult> {
+  if (!isSafeDocId(String(item_id))) {
+    await captureErrorSnapshot({
+      source: "petpooja",
+      severity: "medium",
+      message:
+        "Petpooja addon 86ing webhook arrived with an unsafe item_id — stock toggle dropped, manual review required",
+    });
+    return stockIgnored("unsafe item_id");
+  }
+
+  if (!branchId) {
+    console.warn(
+      `[Petpooja 86ing] rest_id ${rest_id || "(empty)"} unlinked — capturing addon review evidence, no canonical mutation`,
+    );
+    await parkUnmatchedStockToggle({
+      rest_id,
+      branchId: null,
+      item_id,
+      in_stock,
+      inStockBool,
+      reason: `restID ${typeof rest_id === "string" ? rest_id.slice(0, 64) : "(empty)"} did not resolve to a linked branch`,
+    });
+    await captureErrorSnapshot({
+      source: "petpooja",
+      severity: "medium",
+      message: `Petpooja addon 86ing webhook for unlinked outlet ${typeof rest_id === "string" ? rest_id.slice(0, 64) : "(empty)"} option ${item_id} parked for review — no canonical inventory mutated`,
+    });
+    return stockIgnored("unlinked outlet");
+  }
+
+  let matches: Array<{ ref: any; data: any }>;
+  try {
+    matches = await findBranchProductsDeclaringOption(branchId, item_id);
+  } catch (err: any) {
+    console.warn(
+      `[Petpooja 86ing] addon option lookup failed for ${item_id} at branch ${branchId}:`,
+      err?.message || err,
+    );
+    await captureErrorSnapshot({
+      source: "petpooja",
+      severity: "high",
+      message: `Petpooja addon 86ing lookup failed for option ${item_id} at branch ${branchId}: ${err?.message || err} — asking Petpooja to redeliver`,
+      branchId,
+    });
+    return stockRetry("addon option lookup failed");
+  }
+
+  if (matches.length === 0) {
+    console.warn(
+      `[Petpooja 86ing] addon option ${item_id} is not declared by any product at branch ${branchId} — parked for review, no stock changed`,
+    );
+    await parkUnmatchedStockToggle({
+      rest_id,
+      branchId,
+      item_id,
+      in_stock,
+      inStockBool,
+      reason: `addon option ${item_id} is not declared in any product customizations at branch ${branchId}`,
+    });
+    await captureErrorSnapshot({
+      source: "petpooja",
+      severity: "medium",
+      message: `Petpooja addon 86ing for option ${item_id} at branch ${branchId} matched no product customization — parked for review, no stock changed`,
+      branchId,
+    });
+    return stockIgnored("addon option not found");
+  }
+
+  let settledCount = 0;
+  for (const match of matches) {
+    try {
+      const outcome = await flipAddonAvailability(
+        match.ref,
+        item_id,
+        inStockBool,
+      );
+      if (outcome === "applied" || outcome === "unchanged") {
+        settledCount++;
+        continue;
+      }
+      if (outcome === "missing" || outcome === "option_gone") {
+        // This product no longer declares the option (deleted or rewritten by
+        // a menu merge). Other declaring products may still hold it.
+        continue;
+      }
+      return stockRetry(
+        `addon option update for ${item_id} did not commit (${outcome})`,
+      );
+    } catch (err: any) {
+      console.warn(
+        `[Petpooja 86ing] addon option update failed for ${item_id}:`,
+        err?.message || err,
+      );
+      return stockRetry("addon option update failed");
+    }
+  }
+
+  if (settledCount > 0) return { outcome: "applied", retryable: false };
+  return stockRetry(
+    `addon option ${item_id} vanished from every declaring product before the update`,
+  );
 }
 
 /**

@@ -147,7 +147,7 @@ describe("KOT Truth & Relay Semantics (Review Finding 5 & Limitations)", () => {
           quantity: 1,
         },
       ],
-      pricing: { grandTotal: 200, gst: 10 },
+      pricing: { grandTotal: 210, gst: 10 },
       status: "pending",
     };
   });

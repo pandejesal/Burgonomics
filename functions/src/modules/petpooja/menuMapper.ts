@@ -107,6 +107,21 @@ function variationGroup(item: any): MappedGroup | null {
   };
 }
 
+/**
+ * Usable add-on rows in a vendor group: rows that carry a real addon id.
+ * A truncated/partial feed can send the group shell with an empty (or id-less)
+ * `addongroupitems`; emitting that group would make a REQUIRED attachment
+ * unsatisfiable and block every order of the item in pricing validation.
+ */
+export function usableAddonOptions(group: any): any[] {
+  return (Array.isArray(group?.addongroupitems) ? group.addongroupitems : [])
+    .map((option: any) => ({
+      id: String(option?.addonitemid ?? "").trim(),
+      raw: option,
+    }))
+    .filter((option: { id: string }) => option.id !== "");
+}
+
 function addonGroups(
   item: any,
   addonGroupsById: Map<string, any>
@@ -120,9 +135,8 @@ function addonGroups(
     const posGroupId = Number(source.addongroupid ?? groupId);
     if (!Number.isInteger(posGroupId)) continue; // never fabricate a group id
 
-    const options: MappedOption[] = (Array.isArray(source.addongroupitems)
-      ? source.addongroupitems
-      : []
+    const options: MappedOption[] = (
+      Array.isArray(source.addongroupitems) ? source.addongroupitems : []
     )
       .map((option: any) => ({
         id: String(option?.addonitemid ?? "").trim(),
@@ -131,6 +145,11 @@ function addonGroups(
         isAvailable: isActive(option?.active),
       }))
       .filter((option: MappedOption) => option.id !== "");
+
+    // No usable option: the group would be empty on the item. A required group
+    // with zero options makes the item unorderable, and the same group on a
+    // complete feed maps normally on the next push.
+    if (options.length === 0) continue;
 
     groups.push({
       id: String(source.addongroupid ?? groupId),

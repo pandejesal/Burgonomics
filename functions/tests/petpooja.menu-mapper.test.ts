@@ -277,6 +277,38 @@ describe("M2 mapper", () => {
     expect(options[1]).toMatchObject({ id: "1150784", isAvailable: false, price: 10 });
   });
 
+  it("a truncated add-on group (no usable options) is not emitted, so a required group cannot block ordering", async () => {
+    const truncated = JSON.parse(JSON.stringify(fixture));
+    // The group shell survived the feed cut but its option rows did not.
+    truncated.addongroups[0].addongroupitems = [];
+    // Required attachment: an emitted empty group would fail pricing for every
+    // order of this item.
+    for (const item of truncated.items) {
+      for (const attachment of Array.isArray(item.addon) ? item.addon : []) {
+        attachment.addon_item_selection_min = "1";
+      }
+    }
+
+    await syncPetpoojaMenu(BRANCH, undefined, truncated);
+
+    const groups = product("118829149").customizations ?? [];
+    expect(groups.every((group: any) => group.kind !== "addon")).toBe(true);
+    const priced = await calculateOrderPricing({
+      items: [
+        {
+          id: "l1",
+          productId: `prod_${BRANCH}_118829149`,
+          name: "Veg Loaded Pizza",
+          price: 100,
+          quantity: 1,
+        },
+      ],
+      branchId: BRANCH,
+      orderType: "takeaway",
+    });
+    expect(priced.foodSubtotal).toBe(100);
+  });
+
   it("33: customer-shape round trip — mapToCustomizationGroups output prices through the engine", async () => {
     await syncPetpoojaMenu(BRANCH, undefined, fixture);
     const stored = product("118829149");

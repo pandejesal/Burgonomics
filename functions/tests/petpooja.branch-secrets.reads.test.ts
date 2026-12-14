@@ -163,7 +163,7 @@ function seedOrder(): void {
         quantity: 1,
       },
     ],
-    pricing: { grandTotal: 199, gst: 9.95 },
+    pricing: { grandTotal: 208.95, gst: 9.95 },
     status: "pending",
   };
   // The BRANCH document carries only display data (what every operator role

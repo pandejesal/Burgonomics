@@ -90,7 +90,16 @@ const { mockDb, savedDocs } = vi.hoisted(() => {
       },
     }),
     batch: () => batch,
-    runTransaction: vi.fn(),
+    // The delist/restore pass rechecks its pre-run snapshot in a transaction
+    // before writing, so the double must run the callback against the docs.
+    runTransaction: vi.fn(async (fn: any) =>
+      fn({
+        get: (ref: any) => ref.get(),
+        set: (ref: any, data: any, opts?: any) => ref.set(data, opts),
+        update: (ref: any, data: any, opts?: any) =>
+          ref.set(data, { ...(opts || {}), merge: true }),
+      })
+    ),
   };
 
   return { mockDb, savedDocs, batch };

@@ -225,16 +225,21 @@ describe("P1-J POS identity comes from the catalog document only", () => {
       price: 120,
       inStock: true,
     };
-    seedOrder("ord_prefixed", [
-      {
-        id: "l1",
-        productId: "prod_branch_p1j_7765862",
-        name: "Legacy Bun",
-        price: 120,
-        quantity: 1,
-        petpoojaItemId: EXPENSIVE_POS_ID,
-      },
-    ]);
+    seedOrder(
+      "ord_prefixed",
+      [
+        {
+          id: "l1",
+          productId: "prod_branch_p1j_7765862",
+          name: "Legacy Bun",
+          price: 120,
+          quantity: 1,
+          petpoojaItemId: EXPENSIVE_POS_ID,
+        },
+      ],
+      // Server pricing matches what the catalog prices this line at (120).
+      { pricing: { grandTotal: 120, gst: 0, packagingFee: 0, deliveryFee: 0, discount: 0 } }
+    );
 
     expect(await pushOrderToPetpooja("ord_prefixed")).toBe(true);
     const line = relayedPayload().orderinfo.OrderInfo.OrderItem.details[0];
@@ -312,25 +317,30 @@ describe("P1-J POS identity comes from the catalog document only", () => {
         },
       ],
     };
-    seedOrder("ord_addon", [
-      {
-        id: "l1",
-        productId: "prod_with_option",
-        name: "Plain Bun",
-        price: 109,
-        quantity: 1,
-        // Client claims a DIFFERENT POS addon and group id.
-        modifiers: [
-          {
-            id: "OPT_CATALOG",
-            name: "Cheese",
-            priceDelta: 10,
-            petpoojaItemId: EXPENSIVE_POS_ID,
-            petpoojaGroupId: 999,
-          },
-        ],
-      },
-    ]);
+    seedOrder(
+      "ord_addon",
+      [
+        {
+          id: "l1",
+          productId: "prod_with_option",
+          name: "Plain Bun",
+          price: 109,
+          quantity: 1,
+          // Client claims a DIFFERENT POS addon and group id.
+          modifiers: [
+            {
+              id: "OPT_CATALOG",
+              name: "Cheese",
+              priceDelta: 10,
+              petpoojaItemId: EXPENSIVE_POS_ID,
+              petpoojaGroupId: 999,
+            },
+          ],
+        },
+      ],
+      // Catalog: base 99 + the Cheese option 10 = 109.
+      { pricing: { grandTotal: 109, gst: 0, packagingFee: 0, deliveryFee: 0, discount: 0 } }
+    );
 
     expect(await pushOrderToPetpooja("ord_addon")).toBe(true);
     const line = relayedPayload().orderinfo.OrderInfo.OrderItem.details[0];
