@@ -797,10 +797,11 @@ function handlerVisiblePetpoojaRestId(body: unknown): string | null {
  * separate middleware (`guardPetpoojaReplay`) so this gate stays usable by the
  * existing synchronous route tests.
  *
- * Deliberately not accepted inbound: `x-petpooja-token` / `content_key` /
- * body `app_key` (caller-controlled), our outbound bearers
- * (access_token/app_secret), and raw-body HMAC signatures — the vendor does not
- * sign callbacks, so no HMAC contract is invented here.
+ * Deliberately not accepted inbound: `content_key`, body `app_key`, our
+ * outbound bearers (access_token/app_secret), and raw-body HMAC signatures —
+ * the vendor does not sign callbacks, so no HMAC contract is invented here.
+ * `x-petpooja-token` IS accepted: Petpooja confirmed it as the production
+ * callback header, and it carries the same shared token as the Bearer form.
  */
 /**
  * Route paths are matched case-insensitively by Express, so route guards must
@@ -819,6 +820,14 @@ function normalizeRoutePath(raw: unknown): string {
 export function verifyPetpoojaAuth(req: Request, res: Response, next: NextFunction): void {
   const routePath = normalizeRoutePath(req.path || req.originalUrl || "");
   const bearer = parseBearerToken(req.headers["authorization"]);
+  const rawVendorToken = req.headers["x-petpooja-token"];
+  const vendorToken = Array.isArray(rawVendorToken)
+    ? rawVendorToken[0]
+    : rawVendorToken;
+  // Petpooja's production callbacks use `x-petpooja-token`; the Bearer form is
+  // kept for the existing tests and any already-configured outlet. A presented
+  // Bearer always wins, so a wrong Bearer cannot be rescued by a valid header.
+  const presentedToken = bearer || (typeof vendorToken === "string" ? vendorToken.trim() : "");
 
   // 0. A misconfigured per-outlet map must never silently widen trust.
   if (config.petpooja.webhookTokensError) {
@@ -877,7 +886,7 @@ export function verifyPetpoojaAuth(req: Request, res: Response, next: NextFuncti
 
   // 1. Verified caller: the outlet's token (or the global fallback), compared
   //    timing-safely. Nothing else is accepted on a canonical write path.
-  if (bearer && expectedToken && timingSafeEqual(bearer, expectedToken)) {
+  if (presentedToken && expectedToken && timingSafeEqual(presentedToken, expectedToken)) {
     (req as any).petpoojaAuthenticated = true;
     (req as any).petpoojaTokenScope = outletToken ? "outlet" : "global";
     // Every admitted callback is logged with its receipt time; the route audit

@@ -220,7 +220,7 @@ describe("fail-closed boot on empty env", () => {
     expect(() => security.getOtpHmacSecret()).toThrow(/OTP_HMAC_SECRET is unset/);
   });
 
-  it("Petpooja middleware 401s on empty env and accepts ONLY the static bearer token", async () => {
+  it("Petpooja middleware 401s on empty env and accepts the shared token as Bearer or x-petpooja-token", async () => {
     const { verifyPetpoojaAuth } = await import("../src/core/middleware");
     const { config } = await import("../src/config/env");
     const res: any = {
@@ -250,6 +250,39 @@ describe("fail-closed boot on empty env", () => {
     );
     expect(next2).toHaveBeenCalledTimes(1);
     expect(res2.status).not.toHaveBeenCalled();
+
+    // Petpooja's production header: the same shared token in x-petpooja-token.
+    const resVendor: any = { status: vi.fn(() => ({ json: vi.fn() })) };
+    const nextVendor = vi.fn();
+    verifyPetpoojaAuth(
+      {
+        path: "/petpooja/stockWebhook",
+        headers: { "x-petpooja-token": "test_pp_webhook_token" },
+        body: {},
+      } as any,
+      resVendor,
+      nextVendor
+    );
+    expect(nextVendor).toHaveBeenCalledTimes(1);
+    expect(resVendor.status).not.toHaveBeenCalled();
+
+    // A wrong Bearer cannot be rescued by a valid vendor header.
+    const resConflict: any = { status: vi.fn(() => ({ json: vi.fn() })) };
+    const nextConflict = vi.fn();
+    verifyPetpoojaAuth(
+      {
+        path: "/petpooja/stockWebhook",
+        headers: {
+          authorization: "Bearer wrong",
+          "x-petpooja-token": "test_pp_webhook_token",
+        },
+        body: {},
+      } as any,
+      resConflict,
+      nextConflict
+    );
+    expect(resConflict.status).toHaveBeenCalledWith(401);
+    expect(nextConflict).not.toHaveBeenCalled();
 
     // Legacy/caller-controlled/outbound credentials are NOT inbound credentials.
     config.petpooja.appKey = "test_pp_app_key";
