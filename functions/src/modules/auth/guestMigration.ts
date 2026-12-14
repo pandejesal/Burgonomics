@@ -37,6 +37,16 @@ export interface MigrationCaller {
   email?: string;
 }
 
+export interface MigrationOptions {
+  /**
+   * Explicit flag for a genuinely internal in-process path (scheduler, test
+   * harness) that has no ID-token caller. HTTP routes must never set it:
+   * without a verified uid the target bind and the OTP phone guard are
+   * unenforceable.
+   */
+  internal?: boolean;
+}
+
 /** Firestore write-batch ceiling guard: relink chunks stay ≤400 ops so a
  *  single commit never approaches the 500-op hard limit (H10/M30). */
 export const MIGRATION_CHUNK_LIMIT = 400;
@@ -243,7 +253,8 @@ export async function verifyBonusEligibility(
  */
 export async function migrateGuestAccount(
   rawInput: unknown,
-  caller?: MigrationCaller | null
+  caller?: MigrationCaller | null,
+  options?: MigrationOptions
 ): Promise<MigrationResult> {
   const input = MigrateGuestSchema.parse(rawInput);
   const { guestSessionId, anonymousUid, permanentUid, phone, email, name, addresses, guestProof } = input;
@@ -251,18 +262,21 @@ export async function migrateGuestAccount(
   // In-function authn bind: the migration target must be the caller's own
   // verified UID. Migrating INTO someone else's account is refused even if a
   // route ever passes a caller-supplied permanentUid through unchecked.
-  if (caller?.uid && caller.uid !== permanentUid) {
-    throw new Error("Migration refused: target account does not match the authenticated caller.");
-  }
-  // A caller object was supplied but carries no verified uid: it proves
-  // nothing, so the client-asserted permanentUid must not be trusted.
-  if (caller != null && !caller.uid) {
+  //
+  // A caller object without a uid (or no caller at all) proves nothing, so
+  // the client-asserted permanentUid must not be trusted: fail closed unless
+  // an internal path explicitly opted out.
+  const callerUid = typeof caller?.uid === "string" ? caller.uid.trim() : "";
+  if (!callerUid && options?.internal !== true) {
     const e = new Error(
-      "Migration refused: target account does not match the authenticated caller."
+      "Migration refused: an authenticated caller UID is required."
     ) as Error & { code?: string; statusCode?: number };
     e.code = "MIGRATION_CALLER_UNVERIFIED";
     e.statusCode = 403;
     throw e;
+  }
+  if (callerUid && callerUid !== permanentUid) {
+    throw new Error("Migration refused: target account does not match the authenticated caller.");
   }
 
   // H1 FAIL-CLOSED (orchestrator decision 2026-10-20T03:00Z): a guest-session

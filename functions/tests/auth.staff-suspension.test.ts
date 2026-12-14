@@ -21,12 +21,28 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
  * Only the datastore + Admin-Auth boundaries are stubbed.
  */
 
-const { mockDb, mockAuth, savedDocs, auditWrites, authCalls, state } = vi.hoisted(() => {
+const { mockDb, mockAuth, mockMessaging, savedDocs, auditWrites, authCalls, topicCalls, state } = vi.hoisted(() => {
   const savedDocs: Record<string, any> = {};
   const auditWrites: any[] = [];
   const authCalls: Array<{ fn: string; uid: string }> = [];
-  const state = { throwOnRevoke: false };
+  const topicCalls: Array<{ token: string; topic: string }> = [];
+  const state = { throwOnRevoke: false, reactivateAfterCommit: null as string | null };
   let seq = 0;
+
+  const applyPatch = (path: string, data: Record<string, any>) => {
+    if (savedDocs[path] === undefined) throw new Error(`No document: ${path}`);
+    const next: any = { ...savedDocs[path] };
+    for (const [key, value] of Object.entries(data)) {
+      if (value && typeof value === "object" && (value as any).__op === "arrayRemove") {
+        next[key] = (next[key] || []).filter(
+          (item: unknown) => !(value as any).vals.includes(item)
+        );
+      } else {
+        next[key] = value;
+      }
+    }
+    savedDocs[path] = next;
+  };
 
   const makeRef = (path: string) => ({
     __path: path,
@@ -41,13 +57,13 @@ const { mockDb, mockAuth, savedDocs, auditWrites, authCalls, state } = vi.hoiste
       savedDocs[path] = next;
       if (path.startsWith("admin_audit_logs/")) auditWrites.push(next);
     }),
-    update: vi.fn(async (d: any) => {
-      if (savedDocs[path] === undefined) throw new Error(`No document: ${path}`);
-      savedDocs[path] = { ...savedDocs[path], ...d };
-    }),
+    update: vi.fn(async (d: any) => applyPatch(path, d)),
     create: vi.fn(async (d: any) => {
       if (savedDocs[path] !== undefined) throw new Error("ALREADY_EXISTS");
       savedDocs[path] = { ...d };
+    }),
+    delete: vi.fn(async () => {
+      delete savedDocs[path];
     }),
   });
 
@@ -58,14 +74,48 @@ const { mockDb, mockAuth, savedDocs, auditWrites, authCalls, state } = vi.hoiste
         auditWrites.push(d);
         return { id: `log_${auditWrites.length}` };
       },
+      where: (field: string, op: string, value: unknown) => {
+        const query: any = {
+          limit: () => query,
+          get: async () => {
+            const prefix = `${col}/`;
+            const matched = Object.keys(savedDocs)
+              .filter((p) => p.startsWith(prefix) && !p.slice(prefix.length).includes("/"))
+              .filter((p) =>
+                op === "array-contains"
+                  ? Array.isArray(savedDocs[p][field]) && savedDocs[p][field].includes(value)
+                  : savedDocs[p][field] === value
+              );
+            return {
+              docs: matched.map((p) => ({
+                id: p.slice(prefix.length),
+                data: () => savedDocs[p],
+                ref: makeRef(p),
+              })),
+              size: matched.length,
+            };
+          },
+        };
+        return query;
+      },
     }),
-    runTransaction: async (fn: any) =>
-      fn({
+    runTransaction: async (fn: any) => {
+      const result = await fn({
         get: (ref: any) => ref.get(),
         set: (ref: any, d: any, o?: any) => ref.set(d, o),
         update: (ref: any, d: any) => ref.update(d),
         create: (ref: any, d: any) => ref.create(d),
-      }),
+        delete: (ref: any) => ref.delete(),
+      });
+      // Simulates a concurrent reactivation landing after the suspension
+      // transaction commits, before the post-commit revocation re-check.
+      if (state.reactivateAfterCommit) {
+        const path = state.reactivateAfterCommit;
+        if (savedDocs[path]) savedDocs[path] = { ...savedDocs[path], active: true };
+        state.reactivateAfterCommit = null;
+      }
+      return result;
+    },
   };
 
   // Admin-Auth seam: revocation is secondary, so a failure must be observable
@@ -77,7 +127,14 @@ const { mockDb, mockAuth, savedDocs, auditWrites, authCalls, state } = vi.hoiste
     }),
   };
 
-  return { mockDb, mockAuth, savedDocs, auditWrites, authCalls, state };
+  const mockMessaging = {
+    unsubscribeFromTopic: vi.fn(async (token: string, topic: string) => {
+      topicCalls.push({ token, topic });
+      return { failureCount: 0, successCount: 1 };
+    }),
+  };
+
+  return { mockDb, mockAuth, mockMessaging, savedDocs, auditWrites, authCalls, topicCalls, state };
 });
 
 vi.mock("firebase-admin", () => {
@@ -85,6 +142,7 @@ vi.mock("firebase-admin", () => {
     serverTimestamp: () => "MOCK_TIMESTAMP",
     increment: (n: number) => n,
     arrayUnion: (i: any) => i,
+    arrayRemove: (...vals: unknown[]) => ({ __op: "arrayRemove", vals }),
     delete: () => "MOCK_DELETE",
   };
   const firestoreFn: any = vi.fn(() => mockDb);
@@ -122,7 +180,7 @@ vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appChec
 vi.mock("../src/core/firebase", () => ({
   db: mockDb,
   auth: mockAuth,
-  messaging: {},
+  messaging: mockMessaging,
 }));
 
 import { setStaffActive } from "../src/modules/auth/staffSuspension";
@@ -141,7 +199,10 @@ describe("F06 setStaffActive — authoritative, atomic, audited", () => {
     for (const k of Object.keys(savedDocs)) delete savedDocs[k];
     auditWrites.length = 0;
     authCalls.length = 0;
+    topicCalls.length = 0;
+    mockMessaging.unsubscribeFromTopic.mockClear();
     state.throwOnRevoke = false;
+    state.reactivateAfterCommit = null;
     savedDocs[`admins/${ACTOR}`] = { role: "brand_owner" };
     savedDocs[`users/${ACTOR}`] = { role: "brand_owner", active: true };
     savedDocs[`users/${TARGET}`] = { role: "branch_staff", active: true, branchIds: ["b1"] };
@@ -234,12 +295,66 @@ describe("F06 setStaffActive — authoritative, atomic, audited", () => {
     expect(authCalls[0].fn).toBe("revokeRefreshTokens");
   });
 
-  it("never fails the suspension when token revocation throws (secondary, alerted)", async () => {
+  it("never fails the suspension when token revocation throws, but reports it honestly", async () => {
     state.throwOnRevoke = true;
     const res = await setStaffActive({ targetUid: TARGET, active: false }, BRAND_CALLER);
     expect(res.success).toBe(true);
     expect(savedDocs[`users/${TARGET}`].active).toBe(false);
     expect(auditWrites).toHaveLength(1);
+    // Not a silent warning: the caller sees the failed revocation.
+    expect(res.revocation.status).toBe("failed");
+    expect(res.warnings.some((w) => w.startsWith("refresh_token_revocation_failed"))).toBe(true);
+  });
+
+  it("refuses with a typed 409 when the users profile and admins registry disagree", async () => {
+    savedDocs[`admins/${TARGET}`] = { role: "branch_owner", branchIds: ["b1"] };
+
+    await expect(
+      setStaffActive({ targetUid: TARGET, active: false }, BRAND_CALLER)
+    ).rejects.toMatchObject({ statusCode: 409, code: "TARGET_ROLE_DIVERGENCE" });
+
+    // Neither authority was acted on.
+    expect(savedDocs[`users/${TARGET}`].active).toBe(true);
+    expect(savedDocs[`admins/${TARGET}`].active).toBeUndefined();
+    expect(auditWrites).toHaveLength(0);
+  });
+
+  it("mirrors the active flag into the admins registry the middleware reads", async () => {
+    savedDocs[`admins/${TARGET}`] = { role: "branch_staff", branchIds: ["b1"] };
+
+    await setStaffActive({ targetUid: TARGET, active: false }, BRAND_CALLER);
+    expect(savedDocs[`admins/${TARGET}`].active).toBe(false);
+
+    await setStaffActive({ targetUid: TARGET, active: true }, BRAND_CALLER);
+    expect(savedDocs[`admins/${TARGET}`].active).toBe(true);
+  });
+
+  it("does not revoke when a reactivation landed after the transaction", async () => {
+    state.reactivateAfterCommit = `users/${TARGET}`;
+
+    const res = await setStaffActive({ targetUid: TARGET, active: false }, BRAND_CALLER);
+
+    expect(res.revocation.status).toBe("skipped");
+    expect(authCalls).toHaveLength(0);
+    // The concurrent reactivation is the surviving state.
+    expect(savedDocs[`users/${TARGET}`].active).toBe(true);
+  });
+
+  it("releases the suspended operator's device topics and detaches the token", async () => {
+    savedDocs[`admins/${TARGET}`] = { role: "branch_staff", branchIds: ["b1"] };
+    savedDocs["device_tokens/tok_1"] = { userId: TARGET };
+    savedDocs[`users/${TARGET}`].fcmTokens = ["tok_1"];
+
+    const res = await setStaffActive({ targetUid: TARGET, active: false }, BRAND_CALLER);
+
+    expect(res.notificationCleanup.removedTokens).toBe(1);
+    expect(savedDocs["device_tokens/tok_1"]).toBeUndefined();
+    expect(savedDocs[`users/${TARGET}`].fcmTokens).toEqual([]);
+    expect(topicCalls.map((c) => c.topic).sort()).toEqual([
+      "branch_b1_orders",
+      "branch_b1_tickets",
+      "tickets_escalated",
+    ]);
   });
 
   it("does not touch role, branchIds or claims while changing active", async () => {

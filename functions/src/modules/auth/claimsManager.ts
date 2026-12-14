@@ -3,6 +3,12 @@ import { auth, db } from "../../core/firebase";
 import { FieldValue } from "firebase-admin/firestore";
 import type { DecodedIdToken } from "firebase-admin/auth";
 import { normalizeScopeIds, resolveRegionalManagerBranchIds } from "./regionalScope";
+import {
+  emptyChannelCleanup,
+  releaseStaffNotificationChannels,
+  type StaffChannelCleanupResult,
+  type StaffScopeSnapshot,
+} from "../notifications/staffChannelCleanup";
 
 export const APP_USER_ROLES = [
   "brand_owner",
@@ -74,11 +80,30 @@ export function validateAndNormalizeRole(rawRole: string): AppUserRole {
   );
 }
 
+export interface CallerGuardOptions {
+  /**
+   * Explicit flag for a genuinely internal in-process path (scheduler, test
+   * harness) that runs without an ID-token caller. HTTP routes must never set
+   * it: a caller object without a verified uid would otherwise skip both the
+   * self-change ban and the stale-brand re-verification below.
+   */
+  internal?: boolean;
+}
+
+/** Trimmed verified caller uid, or "" when the caller carries none. */
+function callerUidOf(
+  caller?: DecodedIdToken | { uid?: string; role?: string; isBrandAdmin?: boolean } | null
+): string {
+  const uid = (caller as { uid?: unknown } | null | undefined)?.uid;
+  return typeof uid === "string" ? uid.trim() : "";
+}
+
 /**
  * Asserts that the caller has sufficient superadmin / brand privileges to assign RBAC roles.
  */
 export function assertCallerCanAssignRole(
-  callerClaims?: DecodedIdToken | { role?: string; isBrandAdmin?: boolean } | null
+  callerClaims?: DecodedIdToken | { uid?: string; role?: string; isBrandAdmin?: boolean } | null,
+  options?: CallerGuardOptions
 ): void {
   if (!callerClaims) {
     throw new Error("Caller authorization required: Missing authentication token.");
@@ -94,6 +119,14 @@ export function assertCallerCanAssignRole(
   if (!isBrandAdmin) {
     throw new Error("Permission denied: Only Superadmins / Brand Owners can assign RBAC roles.");
   }
+
+  // A role string alone is not a verified caller: require the uid every
+  // ID-token path carries, unless an internal path explicitly opted out.
+  if (!callerUidOf(callerClaims) && options?.internal !== true) {
+    throw new Error(
+      "Caller authorization required: verified caller UID is missing from the authentication token."
+    );
+  }
 }
 
 export interface SetClaimsResult {
@@ -101,6 +134,15 @@ export interface SetClaimsResult {
   targetUid: string;
   role: AppUserRole;
   claims: CustomClaimsPayload;
+  /**
+   * Honest outcome of the secondary steps. The Firestore authority is already
+   * committed when these are populated: a failed refresh-token revocation or
+   * device-channel release narrows the old session's window but must never be
+   * reported as if it succeeded silently.
+   */
+  warnings?: string[];
+  revocation?: { status: "succeeded" | "failed"; error?: string };
+  notificationCleanup?: StaffChannelCleanupResult;
 }
 
 /**
@@ -165,6 +207,23 @@ async function loadExistingScope(uid: string): Promise<{ branchIds: string[]; ci
   const strings = (v: unknown): string[] =>
     Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
 
+  // Per FIELD, not per object: a legacy claims shape like `{role}` (or one
+  // that only ever carried branchIds) must not short-circuit the mirrors with
+  // an invented [] for the missing array - that silently wiped registry scope
+  // on the next role edit.
+  let branchIds: string[] | undefined;
+  let cityIds: string[] | undefined;
+  const take = (data: any): void => {
+    if (!data || typeof data !== "object") return;
+    if (branchIds === undefined && Array.isArray(data.branchIds)) {
+      branchIds = strings(data.branchIds);
+    }
+    if (cityIds === undefined && Array.isArray(data.cityIds)) {
+      cityIds = strings(data.cityIds);
+    }
+  };
+  const complete = (): boolean => branchIds !== undefined && cityIds !== undefined;
+
   if (typeof (auth as any).getUser === "function") {
     let user: any;
     try {
@@ -172,33 +231,49 @@ async function loadExistingScope(uid: string): Promise<{ branchIds: string[]; ci
     } catch (err) {
       throw existingScopeUnavailableError(uid, err);
     }
-    const claims = user?.customClaims;
-    if (claims && typeof claims === "object") {
-      return { branchIds: strings(claims.branchIds), cityIds: strings(claims.cityIds) };
-    }
-    // Readable Auth user with no claims object: fall through to the mirror.
+    take(user?.customClaims);
+    // Readable Auth user with no (or partial) claims: fall through.
   }
 
-  try {
-    const snap = await db.collection("users").doc(uid).get();
-    const data = (snap.exists ? snap.data() : undefined) as any;
-    return { branchIds: strings(data?.branchIds), cityIds: strings(data?.cityIds) };
-  } catch (err) {
-    throw existingScopeUnavailableError(uid, err);
+  // The admins registry is the authority middleware and rules read, so it
+  // outranks the users profile mirror when claims could not answer.
+  if (!complete()) {
+    try {
+      const snap = await db.collection("admins").doc(uid).get();
+      take(snap?.exists ? snap.data() : undefined);
+    } catch (err) {
+      throw existingScopeUnavailableError(uid, err);
+    }
   }
+
+  if (!complete()) {
+    try {
+      const snap = await db.collection("users").doc(uid).get();
+      take(snap?.exists ? snap.data() : undefined);
+    } catch (err) {
+      throw existingScopeUnavailableError(uid, err);
+    }
+  }
+
+  return { branchIds: branchIds ?? [], cityIds: cityIds ?? [] };
 }
 
 /**
- * Firestore `create()` on an existing document. gRPC surfaces code 6 with an
- * `ALREADY_EXISTS` message; the admin SDK also reports `already-exists`. The
- * message check keeps a proxy/wrapped error from turning a normal "profile
- * exists" into a failed role assignment.
+ * The authority snapshot a registry/profile row represents, used to work out
+ * which FCM topics lose their justification after a change.
  */
-function isAlreadyExistsError(err: any): boolean {
-  if (!err) return false;
-  if (err.code === 6 || err.code === "already-exists") return true;
-  const message = String(err.message || err.details || "");
-  return /ALREADY_EXISTS|already exists/i.test(message);
+function scopeSnapshotFrom(data: any): StaffScopeSnapshot {
+  const role = typeof data?.role === "string" ? data.role.trim() : "";
+  const list = (value: unknown): string[] =>
+    Array.isArray(value)
+      ? value.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+      : [];
+  return {
+    role: role || undefined,
+    branchIds: list(data?.branchIds),
+    cityIds: list(data?.cityIds),
+    isBrandAdmin: data?.isBrandAdmin === true || role === "brand_owner" || role === "developer",
+  };
 }
 
 /**
@@ -320,10 +395,11 @@ export async function setUserCustomClaims(
     branchIds?: string[];
     cityIds?: string[];
   },
-  caller?: DecodedIdToken | { role?: string; isBrandAdmin?: boolean } | null
+  caller?: DecodedIdToken | { uid?: string; role?: string; isBrandAdmin?: boolean } | null,
+  options?: CallerGuardOptions
 ): Promise<SetClaimsResult> {
   // In-function authz: deny first, even if the HTTP route was miswired.
-  assertCallerCanAssignRole(caller ?? null);
+  assertCallerCanAssignRole(caller ?? null, options);
 
   const targetUid = input.targetUid || input.uid;
   if (!targetUid) {
@@ -333,14 +409,20 @@ export async function setUserCustomClaims(
   // No self-service role changes: a caller may never mint or strip claims
   // on their OWN account (self-escalation / self-lockout via a stolen brand
   // token). Another brand admin must make the change.
-  const callerUid = (caller as any)?.uid;
-  if (callerUid && callerUid === targetUid) {
+  const callerUid = callerUidOf(caller);
+  if (!callerUid) {
+    // assertCallerCanAssignRole already refused this unless the internal flag
+    // was set; a uid-less caller can never be re-verified or self-checked.
+    if (options?.internal !== true) {
+      throw new Error("Caller authorization required: verified caller UID is missing.");
+    }
+  } else if (callerUid === targetUid) {
     throw new Error("Permission denied: cannot change your own role (self-escalation denied).");
   }
 
   // A stale brand claim (pre-demotion / pre-suspension token) must not mint:
   // re-verify the caller's registry/profile authority before any write.
-  if (typeof callerUid === "string" && callerUid.trim()) {
+  if (callerUid) {
     await assertCallerStillBrandAuthorized(callerUid);
   }
 
@@ -382,33 +464,18 @@ export async function setUserCustomClaims(
     isBrandAdmin: validatedRole === "brand_owner" || validatedRole === "developer",
   };
 
-  // 1. Inject Firebase Auth custom claims
-  await auth.setCustomUserClaims(targetUid, claims);
-
-  // 2. Invalidate refresh tokens to force client re-authentication with fresh claims.
-  // Revocation (customer) must ALSO clear live sessions: if session clearing
-  // fails the operation fails loudly (idempotent retry converges) instead of
-  // reporting success while old tokens keep the revoked role alive.
-  try {
-    await auth.revokeRefreshTokens(targetUid);
-  } catch (err) {
-    if (validatedRole === "customer") throw err;
-    console.warn("[Auth] Could not revoke refresh tokens:", (err as any)?.message || err);
-  }
-
-  // 3. Synchronize with Firestore `users/{uid}` collection.
+  // 1. AUTHORITATIVE Firestore authority FIRST: `admins/{uid}` (the row
+  // requireRole/hasRole trust) plus the `users/{uid}` mirror, in ONE
+  // transaction when the datastore exposes it. Demotion used to write claims,
+  // revoke, and only THEN touch the registry: a failure in between left the
+  // OLD staff role authoritative in `admins/{uid}`. With this order a later
+  // claims/revocation failure can never restore the old registry role.
   //
   // F06: `active` is SERVER-OWNED and only POST /auth/suspendStaff may change
-  // it. A role assignment must never reactivate a suspended operator, so an
-  // EXISTING profile is merged WITHOUT the field.
-  //
-  // MEDIUM (audit): a FIRST-TIME provision must initialize `active: true`.
-  // `isAccountActive` denies a profile without `active === true`, so a bare
-  // role grant to a uid with no users doc created a phantom suspension and
-  // every requireRole route 403'd the operator. `create()` is the atomic
-  // "write only if absent" primitive: if the document already exists the
-  // attempt fails and we merge without touching `active`, so a concurrent
-  // suspension can never be overwritten by provisioning.
+  // it. An EXISTING profile is merged WITHOUT the field. A FIRST-TIME
+  // provision initializes `active: true` (`isAccountActive` denies a profile
+  // without it), but the read and the decision happen INSIDE the transaction,
+  // so a concurrent suspension is never overwritten by provisioning.
   const profileFields = {
     role: validatedRole,
     branchIds,
@@ -422,43 +489,126 @@ export async function setUserCustomClaims(
   // stored there. Strip any raw `pin` from the payload before the write.
   delete (profileFields as { pin?: unknown }).pin;
   const userProfileRef = db.collection("users").doc(targetUid);
-  try {
-    await userProfileRef.create({ ...profileFields, active: true });
-  } catch (err: any) {
-    if (!isAlreadyExistsError(err)) throw err;
-    // An EXISTING profile may predate the `active` field entirely (customer
-    // signup never writes it). Merging without `active` left a freshly
-    // promoted operator permanently denied by isAccountActive/staffActive.
-    const existingSnap = await userProfileRef.get();
-    const existing = existingSnap?.exists ? (existingSnap.data() as any) : null;
-    const needsActiveInit = !existing || existing.active === undefined;
-    await userProfileRef.set(
-      needsActiveInit ? { ...profileFields, active: true } : profileFields,
-      { merge: true }
-    );
-  }
-
-  // 4. Keep the `admins/{uid}` registry in lockstep with claims. requireRole()
-  // falls back to this doc when claims are stale, so a demotion that leaves
-  // the doc behind would keep working as a backdoor pass. Operators get a
-  // mirrored doc; customers (revocations) get the doc deleted.
   const adminRef = db.collection("admins").doc(targetUid);
-  if (claims.isStaff) {
-    await adminRef.set(
-      {
+
+  const writeAuthority = async (): Promise<StaffScopeSnapshot> => {
+    const apply = async (
+      read: (ref: any) => Promise<any>,
+      write: (ref: any, data: any, opts?: any) => unknown,
+      remove: (ref: any) => unknown
+    ): Promise<StaffScopeSnapshot> => {
+      // Reads first: Firestore transactions require every read before writes.
+      const adminSnap = await read(adminRef);
+      const profileSnap = await read(userProfileRef);
+      const adminData =
+        adminSnap?.exists && typeof adminSnap.data === "function" ? adminSnap.data() : null;
+      const profileData =
+        profileSnap?.exists && typeof profileSnap.data === "function"
+          ? profileSnap.data()
+          : null;
+      const previousScope = scopeSnapshotFrom(adminData ?? profileData ?? {});
+
+      if (!profileSnap?.exists) {
+        await write(userProfileRef, { ...profileFields, active: true });
+      } else {
+        const needsActiveInit = !profileData || profileData.active === undefined;
+        await write(
+          userProfileRef,
+          needsActiveInit ? { ...profileFields, active: true } : profileFields,
+          { merge: true }
+        );
+      }
+
+      if (claims.isStaff) {
+        await write(
+          adminRef,
+          {
+            role: validatedRole,
+            branchIds,
+            cityIds,
+            claimsUpdatedAt: FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+      } else {
+        // A failed delete must fail loud: leaving the "revoked" user in the
+        // sole role registry that requireRole/hasRole trust is a live grant.
+        await remove(adminRef);
+      }
+      return previousScope;
+    };
+
+    const runTransaction = (db as any).runTransaction;
+    if (typeof runTransaction === "function") {
+      return runTransaction(async (tx: any) =>
+        apply(
+          (ref) => tx.get(ref),
+          (ref, data, opts) => tx.set(ref, data, opts),
+          (ref) => (typeof tx.delete === "function" ? tx.delete(ref) : ref.delete())
+        )
+      );
+    }
+    // Test shims / very old targets without transactions: same authority-first
+    // order and the same read-before-write, just not atomic. Production
+    // Firestore always exposes runTransaction.
+    return apply(
+      (ref) => ref.get(),
+      (ref, data, opts) => ref.set(data, opts),
+      (ref) => ref.delete()
+    );
+  };
+
+  const previousScope = await writeAuthority();
+
+  // 2. Release the FCM topics the OLD scope could hold but the new one no
+  // longer justifies (demotion or branch/city reduction). Best effort and
+  // bounded: the authority write above is what actually removes access, and a
+  // device that cannot be reached must never fail the role change.
+  let notificationCleanup: StaffChannelCleanupResult = emptyChannelCleanup("skipped");
+  try {
+    notificationCleanup = await releaseStaffNotificationChannels({
+      uid: targetUid,
+      previous: previousScope,
+      next: {
         role: validatedRole,
         branchIds,
         cityIds,
-        claimsUpdatedAt: FieldValue.serverTimestamp(),
-        updatedAt: FieldValue.serverTimestamp(),
+        isBrandAdmin: claims.isBrandAdmin,
       },
-      { merge: true }
+    });
+  } catch (err) {
+    notificationCleanup = {
+      ...emptyChannelCleanup("failed"),
+      errors: [`channel_cleanup_threw:${(err as any)?.code ?? "error"}`],
+    };
+  }
+
+  // 3. Inject Firebase Auth custom claims (secondary to the registry: every
+  // staff route re-reads Firestore authority, so a stale claim cannot restore
+  // a demoted role).
+  await auth.setCustomUserClaims(targetUid, claims);
+
+  // 4. Invalidate refresh tokens to force client re-authentication with fresh
+  // claims. A failure is SURFACED, never a silent warning: the registry change
+  // stands, but the caller must know the old token still exists. Revocation
+  // (customer) additionally fails the call after the audit row is kept.
+  const warnings: string[] = [];
+  let revocation: { status: "succeeded" | "failed"; error?: string } = {
+    status: "succeeded",
+  };
+  try {
+    await auth.revokeRefreshTokens(targetUid);
+  } catch (err) {
+    const message = (err as any)?.message || String(err);
+    revocation = { status: "failed", error: message };
+    warnings.push(`refresh_token_revocation_failed: ${message}`);
+    console.warn("[Auth] Could not revoke refresh tokens:", message);
+  }
+  if (notificationCleanup.status === "failed") {
+    warnings.push(
+      `notification_channel_cleanup_failed: ${notificationCleanup.errors[0] ?? "unknown"}`
     );
-  } else {
-    // A failed delete used to be swallowed, leaving the "revoked" user in the
-    // sole role registry that requireRole/hasRole trust. Fail loud so the
-    // caller retries instead of reporting a revocation that did not happen.
-    await adminRef.delete();
   }
 
   // Revocation is also an access boundary: drop the uid from every chat
@@ -472,19 +622,39 @@ export async function setUserCustomClaims(
   // (best-effort — never fails the claims write).
   const { writeAuditLog } = await import("../audit/auditLog");
   await writeAuditLog({
-    actorUid: (caller as any)?.uid ?? null,
+    actorUid: callerUid || null,
     actorEmail: (caller as any)?.email ?? null,
     action: claims.isStaff ? "role_assigned" : "role_revoked",
     targetType: "user",
     targetId: targetUid,
-    metadata: { role: validatedRole, branchIds, cityIds },
+    metadata: {
+      role: validatedRole,
+      branchIds,
+      cityIds,
+      ...(revocation.status === "failed" ? { revocationFailed: true } : {}),
+      ...(notificationCleanup.status === "failed"
+        ? { notificationCleanupFailed: true }
+        : {}),
+    },
   });
+
+  if (!claims.isStaff && revocation.status === "failed") {
+    const error = new Error(
+      "Role was revoked but existing sessions could not be invalidated; retry to converge."
+    ) as Error & { code?: string; statusCode?: number };
+    error.code = "REFRESH_TOKEN_REVOCATION_FAILED";
+    error.statusCode = 503;
+    throw error;
+  }
 
   return {
     success: true,
     targetUid,
     role: validatedRole,
     claims,
+    warnings,
+    revocation,
+    notificationCleanup,
   };
 }
 
@@ -492,7 +662,7 @@ export async function setUserCustomClaims(
  * Full RBAC role assignment workflow with caller privilege verification and Zod validation.
  */
 export async function assignUserRole(
-  callerClaims: DecodedIdToken | { role?: string; isBrandAdmin?: boolean } | null | undefined,
+  callerClaims: DecodedIdToken | { uid?: string; role?: string; isBrandAdmin?: boolean } | null | undefined,
   input: unknown
 ): Promise<SetClaimsResult> {
   // 1. Check caller privilege
@@ -518,7 +688,7 @@ export async function assignUserRole(
  * Revokes all elevated RBAC privileges, resetting the user to default 'customer' claims.
  */
 export async function revokeUserRole(
-  callerClaims: DecodedIdToken | { role?: string; isBrandAdmin?: boolean } | null | undefined,
+  callerClaims: DecodedIdToken | { uid?: string; role?: string; isBrandAdmin?: boolean } | null | undefined,
   targetUid: string
 ): Promise<SetClaimsResult> {
   assertCallerCanAssignRole(callerClaims);

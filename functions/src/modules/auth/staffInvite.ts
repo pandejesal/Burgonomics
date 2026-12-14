@@ -19,8 +19,11 @@ export const InviteStaffSchema = z
       .regex(/^\+[1-9]\d{7,14}$/, "Phone must be E.164 (+country code, digits only)")
       .optional(),
     role: z.string().min(1, "Role is required"),
-    branchIds: z.array(z.string().min(1)).max(50).optional().default([]),
-    cityIds: z.array(z.string().min(1)).max(50).optional().default([]),
+    // NO default: an omitted scope must stay `undefined` so the setter
+    // preserves the operator's stored grants. A default of [] made every
+    // re-invite an explicit clear-scope and wiped branches/cities.
+    branchIds: z.array(z.string().min(1)).max(50).optional(),
+    cityIds: z.array(z.string().min(1)).max(50).optional(),
   })
   // Strict: a client PIN (or any unknown credential) must fail LOUD, never
   // be silently dropped — staff set their own PIN at first sign-in.
@@ -126,7 +129,7 @@ export async function inviteStaffMember(
   // the single authority on the claim value; this call only fails early.
   if (role === "regional_manager") {
     await resolveRegionalManagerBranchIds({
-      cityIds: input.cityIds,
+      cityIds: input.cityIds ?? [],
       requestedBranchIds: input.branchIds,
     });
   }
@@ -174,12 +177,9 @@ export async function inviteStaffMember(
 
   // F06: NEVER silently reactivate. The old write stamped `active: true` with
   // `{merge:true}` on every invite/re-role, resurrecting a suspended account.
-  // Existence must be sampled BEFORE setUserCustomClaims, which mirrors role
-  // fields into `users/{uid}` (merge) and would otherwise make a brand-new
-  // account look "existing" and leave it without an `active` value.
+  // `active` is owned by `setUserCustomClaims` (first provision only, inside
+  // its authority transaction), so this path never writes it at all.
   const userProfileRef = db.collection("users").doc(uid);
-  const userProfileSnap = await userProfileRef.get();
-  const profileExisted = userProfileSnap.exists;
 
   const claimsResult = await setUserCustomClaims(
     { targetUid: uid, role, branchIds: input.branchIds, cityIds: input.cityIds },
@@ -204,7 +204,6 @@ export async function inviteStaffMember(
         role,
         branchIds: effectiveBranchIds,
         cityIds: effectiveCityIds,
-        ...(profileExisted ? {} : { active: true }),
         invitedBy: (caller as any)?.uid || null,
         invitedAt: FieldValue.serverTimestamp(),
         updatedAt: FieldValue.serverTimestamp(),

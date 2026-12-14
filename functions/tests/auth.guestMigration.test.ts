@@ -334,18 +334,21 @@ describe("Auth Module — Guest Account Migration, Order Relink & Loyalty Fraud 
       };
 
       const proof_1 = await proofFor(guestSessionId);
-      const migrationResult = await migrateGuestAccount({
-        guestSessionId,
-        permanentUid,
-        phone,
-        guestProof: proof_1,
-        addresses: [
-          // 1 duplicate address
-          { lat: 23.0132, lng: 72.5086, fullAddress: "Existing Home Duplicate" },
-          // 1 new unique address
-          { lat: 23.0338, lng: 72.5262, fullAddress: "Work Office Vastrapur" },
-        ],
-      });
+      const migrationResult = await migrateGuestAccount(
+        {
+          guestSessionId,
+          permanentUid,
+          phone,
+          guestProof: proof_1,
+          addresses: [
+            // 1 duplicate address
+            { lat: 23.0132, lng: 72.5086, fullAddress: "Existing Home Duplicate" },
+            // 1 new unique address
+            { lat: 23.0338, lng: 72.5262, fullAddress: "Work Office Vastrapur" },
+          ],
+        },
+        { uid: permanentUid }
+      );
 
       expect(migrationResult.success).toBe(true);
       expect(migrationResult.migratedOrdersCount).toBe(2);
@@ -461,10 +464,13 @@ describe("Auth Module — Guest Account Migration, Order Relink & Loyalty Fraud 
       const { auth } = await import("../src/core/firebase");
       (auth.getUser as any).mockClear();
       await expect(
-        migrateGuestAccount({
-          anonymousUid: "usr_identified_victim",
-          permanentUid: "usr_attacker_999",
-        })
+        migrateGuestAccount(
+          {
+            anonymousUid: "usr_identified_victim",
+            permanentUid: "usr_attacker_999",
+          },
+          { uid: "usr_attacker_999" }
+        )
       ).rejects.toMatchObject({
         code: "MIGRATION_SOURCE_UNOWNED",
         statusCode: 403,
@@ -633,6 +639,18 @@ describe("Auth Module — Guest Account Migration, Order Relink & Loyalty Fraud 
           { uid: "usr_attacker_acct" }
         )
       ).rejects.toThrow(/does not match the authenticated caller/);
+    });
+
+    it("refuses a caller-less migration unless the internal path is explicitly flagged", async () => {
+      const input = { permanentUid: "usr_guard_1" };
+
+      await expect(migrateGuestAccount(input)).rejects.toMatchObject({
+        code: "MIGRATION_CALLER_UNVERIFIED",
+        statusCode: 403,
+      });
+      await expect(
+        migrateGuestAccount(input, undefined, { internal: true })
+      ).resolves.toMatchObject({ success: true, permanentUid: "usr_guard_1" });
     });
 
     it("refuses guessable/short guest session ids outright", async () => {

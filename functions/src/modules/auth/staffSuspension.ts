@@ -4,6 +4,13 @@ import { auth, db } from "../../core/firebase";
 import { isBrandAdminClaim, type StaffCaller } from "../../core/middleware";
 import { staffSuspensionSchema, type StaffSuspensionInput } from "./staffSuspension.schema";
 import { adminAuditLogExpiresAt } from "../audit/auditLog";
+import { validateAndNormalizeRole } from "./claimsManager";
+import {
+  emptyChannelCleanup,
+  releaseStaffNotificationChannels,
+  type StaffChannelCleanupResult,
+  type StaffScopeSnapshot,
+} from "../notifications/staffChannelCleanup";
 
 /**
  * F06 — server-owned staff suspension.
@@ -55,6 +62,10 @@ export interface SetStaffActiveResult {
   active: boolean;
   /** False when the stored value already matched the request. */
   changed: boolean;
+  /** Honest outcome of the post-commit refresh-token revocation. */
+  revocation: { status: "succeeded" | "failed" | "skipped"; error?: string };
+  notificationCleanup: StaffChannelCleanupResult;
+  notificationCleanupFailed: boolean;
   chatCleanup: ChatCleanupResult;
   chatCleanupFailed: boolean;
   chatCleanupError?: string;
@@ -182,7 +193,9 @@ export async function setStaffActive(
 
     // --- target: must exist and must be staff --------------------------------
     const targetRef = db.collection("users").doc(input.targetUid);
+    const targetAdminRef = db.collection("admins").doc(input.targetUid);
     const targetSnap = await tx.get(targetRef);
+    const targetAdminSnap = await tx.get(targetAdminRef);
     if (!targetSnap.exists) {
       throw refusal(
         "TARGET_PROFILE_MISSING",
@@ -191,10 +204,50 @@ export async function setStaffActive(
       );
     }
     const target = (targetSnap.data() || {}) as any;
-    const targetRole = String(target.role ?? "");
-    if (!(STAFF_ROLES as readonly string[]).includes(targetRole)) {
+    const targetRole = String(target.role ?? "").trim();
+    const targetAdmin = targetAdminSnap.exists ? (targetAdminSnap.data() as any) : null;
+    const registryRole = String(targetAdmin?.role ?? "").trim();
+
+    // DIVERGENCE: admission trusts `admins/{uid}` while this check used to
+    // validate `users/{uid}.role`. If they disagree, acting on either would
+    // suspend (or spare) the wrong authority, so refuse with a typed 409 and
+    // leave both rows untouched for reconciliation.
+    const canonicalRole = (raw: string): string => {
+      if (!raw) return "";
+      try {
+        return validateAndNormalizeRole(raw);
+      } catch {
+        return raw;
+      }
+    };
+    if (targetAdminSnap.exists && canonicalRole(registryRole) !== canonicalRole(targetRole)) {
+      throw refusal(
+        "TARGET_ROLE_DIVERGENCE",
+        `Staff registry and profile disagree for this account (admins: ${
+          registryRole || "none"
+        }, profile: ${targetRole || "none"}). Reconcile them before changing access.`,
+        409
+      );
+    }
+    const effectiveRole = registryRole || targetRole;
+    if (!(STAFF_ROLES as readonly string[]).includes(canonicalRole(effectiveRole))) {
       throw refusal("TARGET_NOT_STAFF", "Only staff accounts can be suspended here.", 409);
     }
+
+    const scopeList = (value: unknown): string[] =>
+      Array.isArray(value)
+        ? value.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+        : [];
+    const scopeSource = targetAdmin ?? target;
+    const previousScope: StaffScopeSnapshot = {
+      role: registryRole || targetRole || undefined,
+      branchIds: scopeList(scopeSource?.branchIds),
+      cityIds: scopeList(scopeSource?.cityIds),
+      isBrandAdmin:
+        scopeSource?.isBrandAdmin === true ||
+        canonicalRole(effectiveRole) === "brand_owner" ||
+        canonicalRole(effectiveRole) === "developer",
+    };
 
     // No-op ONLY on an exact stored match. Coercing with `=== true` treated a
     // legacy profile with NO `active` field as already-suspended: a suspend
@@ -204,7 +257,15 @@ export async function setStaffActive(
     // A missing/garbage flag is not the requested state, so fall through and
     // write the explicit boolean + audit in this transaction.
     if (target.active === input.active) {
-      return { changed: false };
+      // Converge the registry mirror on a retry without a duplicate audit row.
+      if (targetAdminSnap.exists && targetAdmin?.active !== input.active) {
+        tx.set(
+          targetAdminRef,
+          { active: input.active, updatedAt: FieldValue.serverTimestamp() },
+          { merge: true }
+        );
+      }
+      return { changed: false, previousScope };
     }
 
     tx.set(
@@ -219,6 +280,17 @@ export async function setStaffActive(
       },
       { merge: true }
     );
+    // Mirror the flag into BOTH authorities the readers consult:
+    // `users/{uid}.active` is the Firestore-rules arm (`staffActive`) and
+    // `admins/{uid}.active` is requireRole's explicit suspension arm. Only an
+    // existing registry row is touched - suspension never invents one.
+    if (targetAdminSnap.exists) {
+      tx.set(
+        targetAdminRef,
+        { active: input.active, updatedAt: FieldValue.serverTimestamp() },
+        { merge: true }
+      );
+    }
     tx.set(auditRef, {
       actorUid,
       actorEmail: (caller as any)?.email ?? null,
@@ -229,21 +301,107 @@ export async function setStaffActive(
       createdAt: FieldValue.serverTimestamp(),
       expiresAt: adminAuditLogExpiresAt(),
     });
-    return { changed: true };
+    return { changed: true, previousScope };
   });
 
   // Secondary: narrow the window in which the target's OLD token still works.
   // Run on EVERY suspension call, not only a state-changing one: a failed
   // revocation used to be a one-shot chance, and repeating the same suspend
   // (`changed:false`) never retried it. Reactivation never revokes.
+  //
+  // RE-CHECK BEFORE REVOKING: a reactivation that landed after the transaction
+  // must not be killed by a stale revoke. One fresh read gates both the
+  // revocation and the notification-channel release.
+  let stillInactive = false;
+  let recheckError: string | undefined;
   if (!input.active) {
     try {
-      await auth.revokeRefreshTokens(input.targetUid);
+      const freshProfile = await db.collection("users").doc(input.targetUid).get();
+      stillInactive = freshProfile.exists && (freshProfile.data() as any)?.active === false;
     } catch (err: any) {
+      recheckError = (err as any)?.message || String(err);
+    }
+  }
+
+  const warnings: string[] = [];
+  let revocation: SetStaffActiveResult["revocation"] = { status: "skipped" };
+  if (!input.active && stillInactive) {
+    try {
+      await auth.revokeRefreshTokens(input.targetUid);
+      revocation = { status: "succeeded" };
+    } catch (err: any) {
+      const message = (err as any)?.message || String(err);
+      revocation = { status: "failed", error: message };
+      warnings.push(`refresh_token_revocation_failed: ${message}`);
       console.warn(
         `[Auth] refresh-token revocation failed for ${input.targetUid}:`,
-        (err as any)?.message || err
+        message
       );
+    }
+  } else if (!input.active && recheckError) {
+    // Cannot prove the account is still inactive: skip rather than kill a
+    // possibly-reactivated session, and say so.
+    revocation = { status: "skipped", error: `activation re-check failed: ${recheckError}` };
+    warnings.push("refresh_token_revocation_skipped: activation re-check failed");
+  }
+
+  // Release FCM topics the suspended operator's devices still hold. A
+  // suspended token must not keep receiving branch KOT / escalation pushes;
+  // reactivation requires re-registration because the token rows are removed.
+  // Best effort per token - the suspension already committed.
+  let notificationCleanup = emptyChannelCleanup("skipped");
+  if (!input.active && stillInactive) {
+    try {
+      notificationCleanup = await releaseStaffNotificationChannels({
+        uid: input.targetUid,
+        previous: result.previousScope,
+        next: null,
+      });
+    } catch (err: any) {
+      notificationCleanup = {
+        ...emptyChannelCleanup("failed"),
+        errors: [`channel_cleanup_threw:${(err as any)?.code ?? "error"}`],
+      };
+    }
+  }
+  const notificationCleanupFailed = notificationCleanup.status === "failed";
+  if (notificationCleanupFailed) {
+    const message = notificationCleanup.errors[0] ?? "notification channel cleanup failed";
+    warnings.push(`notification_channel_cleanup_failed: ${message}`);
+    console.warn(
+      `[Auth] notification channel cleanup failed for ${input.targetUid}:`,
+      message
+    );
+    // Snapshot of failures: dedicated audit row + primary-row annotation.
+    try {
+      await db
+        .collection("admin_audit_logs")
+        .doc()
+        .set({
+          actorUid,
+          actorEmail: (caller as any)?.email ?? null,
+          action: "staff_suspension_notification_cleanup_failed",
+          targetType: "user",
+          targetId: input.targetUid,
+          metadata: { notificationCleanup },
+          createdAt: FieldValue.serverTimestamp(),
+          expiresAt: adminAuditLogExpiresAt(),
+        });
+    } catch (auditErr: any) {
+      console.warn(
+        `[Auth] notification cleanup failure audit failed for ${input.targetUid}:`,
+        (auditErr as any)?.message || auditErr
+      );
+    }
+    if (result.changed && typeof (auditRef as any)?.update === "function") {
+      try {
+        await (auditRef as any).update({
+          "metadata.notificationCleanupFailed": true,
+          "metadata.notificationCleanup": notificationCleanup,
+        });
+      } catch {
+        // The dedicated failure audit + response field already report it.
+      }
     }
   }
 
@@ -256,14 +414,9 @@ export async function setStaffActive(
   // It is reported honestly (response + audit) instead of being swallowed:
   // the suspension stands, but callers can see/retry the cleanup.
   let chatCleanup: ChatCleanupResult = emptyChatCleanup("skipped");
-  if (!input.active) {
+  if (!input.active && stillInactive) {
     try {
-      const freshProfile = await db.collection("users").doc(input.targetUid).get();
-      const stillInactive =
-        freshProfile.exists && (freshProfile.data() as any)?.active === false;
-      if (stillInactive) {
-        chatCleanup = await removeSuspendedStaffFromChats(input.targetUid);
-      }
+      chatCleanup = await removeSuspendedStaffFromChats(input.targetUid);
     } catch (err: any) {
       chatCleanup = {
         ...emptyChatCleanup("failed"),
@@ -273,7 +426,6 @@ export async function setStaffActive(
   }
 
   const chatCleanupFailed = chatCleanup.status === "failed";
-  const warnings: string[] = [];
   if (chatCleanupFailed) {
     const errorMessage = chatCleanup.error ?? "chat membership cleanup failed";
     warnings.push(`chat_cleanup_failed: ${errorMessage}`);
@@ -328,6 +480,9 @@ export async function setStaffActive(
     targetUid: input.targetUid,
     active: input.active,
     changed: result.changed,
+    revocation,
+    notificationCleanup,
+    notificationCleanupFailed,
     chatCleanup,
     chatCleanupFailed,
     ...(chatCleanupFailed ? { chatCleanupError: chatCleanup.error } : {}),

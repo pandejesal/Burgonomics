@@ -1,0 +1,157 @@
+import { db, messaging } from "../../core/firebase";
+import { topicsForStaffScope, type TopicCaller } from "./topics";
+import { unregisterDeviceToken } from "./unregisterToken";
+
+/**
+ * Releases the FCM topics a suspended/demoted operator's devices still hold.
+ *
+ * A role change or suspension updates `admins/{uid}` + `users/{uid}` and the
+ * custom claims, but FCM topic subscriptions live on the device token and are
+ * NOT touched by any of those writes. Without this cleanup a demoted or
+ * suspended operator keeps receiving branch KOT / ticket escalation pushes on
+ * their phone until the app happens to unsubscribe.
+ *
+ * FCM has no "list topics for this token" API, so the candidate set is derived
+ * from the topic vocabulary the server publishes to (`topicsForStaffScope`):
+ * every topic the PREVIOUS scope could hold, minus every topic the NEXT scope
+ * still justifies. The tokens are then detached through the existing
+ * `unregisterDeviceToken` owner-gated path, so reactivation requires a fresh
+ * registration and no foreign token list is ever touched.
+ *
+ * Best effort by contract: a failing unsubscribe/removal is counted and
+ * returned, never thrown. Suspension stands even when a device cannot be
+ * reached.
+ */
+
+export interface StaffScopeSnapshot {
+  role?: string;
+  branchIds?: string[];
+  cityIds?: string[];
+  isBrandAdmin?: boolean;
+}
+
+export interface StaffChannelCleanupResult {
+  /** `skipped`: nothing to release or the query API is unavailable. */
+  status: "succeeded" | "failed" | "skipped";
+  matchedTokens: number;
+  attemptedTokens: number;
+  removedTokens: number;
+  releasedTopics: string[];
+  topicUnsubscribeFailures: number;
+  tokenRemovalFailures: number;
+  /** Failure codes/counts only - never a token or uid. */
+  errors: string[];
+}
+
+/** Bounded like the chat cleanup: a pathological fan-out must not hang a suspension. */
+const MAX_TOKENS_PER_CLEANUP = 100;
+
+export function emptyChannelCleanup(
+  status: StaffChannelCleanupResult["status"]
+): StaffChannelCleanupResult {
+  return {
+    status,
+    matchedTokens: 0,
+    attemptedTokens: 0,
+    removedTokens: 0,
+    releasedTopics: [],
+    topicUnsubscribeFailures: 0,
+    tokenRemovalFailures: 0,
+    errors: [],
+  };
+}
+
+/** Topics held by `previous` that `next` no longer justifies. */
+export function staleStaffTopics(
+  previous?: StaffScopeSnapshot | null,
+  next?: StaffScopeSnapshot | null
+): string[] {
+  const held = new Set(topicsForStaffScope((previous ?? {}) as TopicCaller));
+  for (const topic of topicsForStaffScope((next ?? {}) as TopicCaller)) {
+    held.delete(topic);
+  }
+  return [...held];
+}
+
+function errorCode(err: unknown): string {
+  const code = (err as { code?: string | number } | null)?.code;
+  if (typeof code === "string" && code) return code;
+  if (typeof code === "number") return String(code);
+  const message = (err as { message?: string } | null)?.message;
+  // Messages can echo a token; keep only a stable, non-identifying shape.
+  return message ? "error" : "unknown";
+}
+
+export async function releaseStaffNotificationChannels(params: {
+  uid: string;
+  previous?: StaffScopeSnapshot | null;
+  /** Omitted means the account loses all staff channels (suspension). */
+  next?: StaffScopeSnapshot | null;
+}): Promise<StaffChannelCleanupResult> {
+  const uid = String(params.uid ?? "").trim();
+  const releaseTopics = staleStaffTopics(params.previous, params.next);
+  if (!uid || releaseTopics.length === 0) {
+    return emptyChannelCleanup("skipped");
+  }
+
+  const result = emptyChannelCleanup("succeeded");
+  result.releasedTopics = releaseTopics;
+
+  try {
+    const collection = db.collection("device_tokens") as any;
+    if (typeof collection?.where !== "function") {
+      // Test shims / very old deploy targets: no query surface to enumerate.
+      result.status = "skipped";
+      return result;
+    }
+    let query: any = collection.where("userId", "==", uid);
+    if (typeof query?.limit === "function") query = query.limit(MAX_TOKENS_PER_CLEANUP);
+    const snap = await query.get();
+    const docs = Array.isArray(snap?.docs) ? snap.docs : [];
+    result.matchedTokens = docs.length;
+
+    const unsubscribe =
+      typeof (messaging as any)?.unsubscribeFromTopic === "function"
+        ? (messaging as any).unsubscribeFromTopic.bind(messaging)
+        : null;
+
+    for (const doc of docs) {
+      const token =
+        typeof doc?.id === "string" && doc.id
+          ? doc.id
+          : String((typeof doc?.data === "function" ? doc.data() : doc?.data)?.token ?? "");
+      if (!token) continue;
+      result.attemptedTokens += 1;
+
+      if (unsubscribe) {
+        for (const topic of releaseTopics) {
+          try {
+            await unsubscribe(token, topic);
+          } catch (err) {
+            result.topicUnsubscribeFailures += 1;
+            result.errors.push(`topic_unsubscribe_failed:${errorCode(err)}`);
+          }
+        }
+      }
+
+      try {
+        await unregisterDeviceToken({ token, uid });
+        result.removedTokens += 1;
+      } catch (err) {
+        result.tokenRemovalFailures += 1;
+        result.errors.push(`token_removal_failed:${errorCode(err)}`);
+      }
+    }
+  } catch (err) {
+    result.status = "failed";
+    result.errors.push(`token_query_failed:${errorCode(err)}`);
+    return result;
+  }
+
+  if (result.topicUnsubscribeFailures > 0 || result.tokenRemovalFailures > 0) {
+    result.status = "failed";
+  }
+  // De-duplicate identical failure codes so a full outage is one line.
+  result.errors = [...new Set(result.errors)];
+  return result;
+}

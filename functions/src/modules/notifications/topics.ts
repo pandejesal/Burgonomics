@@ -118,3 +118,31 @@ export function filterReleasableTopics(topics: unknown, caller: TopicCaller): st
     .filter((t) => KNOWN_TOPIC_RE.test(t))
     .slice(0, MAX_TOPICS_PER_CALL);
 }
+
+/**
+ * Every fan-out topic a staff scope can legitimately hold, derived from the
+ * SAME vocabulary the subscribe allowlist and the publishers use (never a
+ * second hand-maintained list).
+ *
+ * A device token has no server-readable topic membership (FCM exposes no
+ * "list topics for token"), so a suspension/demotion can only release the
+ * topics the OLD authority could have attached. Callers diff this set for the
+ * previous scope against the next one and unsubscribe the difference.
+ */
+export function topicsForStaffScope(caller: TopicCaller): string[] {
+  const role = typeof caller.role === "string" ? caller.role : undefined;
+  const isStaff = !!role && role !== "customer";
+  if (!isStaff) return [];
+  const isBrandAdmin =
+    caller.isBrandAdmin === true || role === "brand_owner" || role === "developer";
+  const topics = new Set<string>(["tickets_escalated"]);
+  for (const branchId of normalizeBranchScope(caller.branchIds)) {
+    topics.add(`branch_${branchId}_orders`);
+    topics.add(`branch_${branchId}_tickets`);
+  }
+  if (isBrandAdmin) topics.add("superadmins");
+  if (isBrandAdmin || role === "regional_manager" || role === "support") {
+    topics.add("regional_managers");
+  }
+  return [...topics];
+}

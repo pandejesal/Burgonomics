@@ -104,7 +104,7 @@ vi.mock("firebase-admin/messaging", async () => (await __adminModules()).messagi
 vi.mock("firebase-admin/storage", async () => (await __adminModules()).storage);
 vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appCheck);
 
-import { inviteStaffMember } from "../src/modules/auth/staffInvite";
+import { InviteStaffSchema, inviteStaffMember } from "../src/modules/auth/staffInvite";
 
 const BRAND_CALLER: any = { uid: "brand_1", role: "brand_owner" };
 
@@ -222,6 +222,73 @@ describe("Readiness-6: server staff invite", () => {
 
     expect(res.invited).toBe(true);
     expect(savedDocs["users/uid_new_active"].active).toBe(true);
+  });
+
+  // Re-invites used to default an omitted scope to [] and then treat it as an
+  // explicit clear, silently wiping the operator's branches/cities.
+  describe("scope on re-invite: omitted preserves, explicit [] clears", () => {
+    const seedExistingOperator = () => {
+      mockAuth.getUserByEmail.mockResolvedValueOnce({
+        uid: "uid_existing_scope",
+        emailVerified: false,
+        providerData: [],
+      });
+      savedDocs["users/uid_existing_scope"] = {
+        role: "branch_owner",
+        branchIds: ["branch_keep_01"],
+        cityIds: ["Surat"],
+        active: false,
+      };
+      savedDocs["admins/uid_existing_scope"] = {
+        role: "branch_owner",
+        branchIds: ["branch_keep_01"],
+        cityIds: ["Surat"],
+      };
+    };
+
+    it("the invite schema keeps an omitted scope as undefined (no [] default)", () => {
+      const parsed = InviteStaffSchema.parse({
+        name: "No Scope",
+        email: "noscope@burgonomics.in",
+        role: "branch_owner",
+      });
+      expect(parsed.branchIds).toBeUndefined();
+      expect(parsed.cityIds).toBeUndefined();
+    });
+
+    it("re-inviting without a scope preserves the existing grants", async () => {
+      seedExistingOperator();
+
+      await inviteStaffMember(
+        { name: "Existing", email: "existing@burgonomics.in", role: "branch_owner" },
+        BRAND_CALLER
+      );
+
+      expect(savedDocs["admins/uid_existing_scope"].branchIds).toEqual(["branch_keep_01"]);
+      expect(savedDocs["admins/uid_existing_scope"].cityIds).toEqual(["Surat"]);
+      expect(savedDocs["users/uid_existing_scope"].branchIds).toEqual(["branch_keep_01"]);
+      // A re-invite never resurrects a suspended operator either.
+      expect(savedDocs["users/uid_existing_scope"].active).toBe(false);
+    });
+
+    it("re-inviting with an explicit [] clears the grants", async () => {
+      seedExistingOperator();
+
+      await inviteStaffMember(
+        {
+          name: "Existing",
+          email: "existing@burgonomics.in",
+          role: "branch_owner",
+          branchIds: [],
+          cityIds: [],
+        },
+        BRAND_CALLER
+      );
+
+      expect(savedDocs["admins/uid_existing_scope"].branchIds).toEqual([]);
+      expect(savedDocs["admins/uid_existing_scope"].cityIds).toEqual([]);
+      expect(savedDocs["users/uid_existing_scope"].branchIds).toEqual([]);
+    });
   });
 
   // A regional manager's branches are DERIVED from their cities; the invite used

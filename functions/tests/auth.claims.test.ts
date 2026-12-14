@@ -1,11 +1,21 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
-const { mockDb, mockAuth, savedDocs, customClaimsRecord, revokedTokens, control } = vi.hoisted(() => {
+const { mockDb, mockAuth, savedDocs, customClaimsRecord, revokedTokens, control, auditRows } = vi.hoisted(() => {
   const savedDocs: Record<string, any> = {};
   const customClaimsRecord: Record<string, any> = {};
   const revokedTokens: string[] = [];
-  /** Failure switches for the scope-preservation reads (Auth / users mirror). */
-  const control = { failGetUser: false, failUserDocGet: false };
+  const auditRows: any[] = [];
+  /**
+   * Failure switches for the scope-preservation reads (Auth / one users doc).
+   * The users failure is per-document: the caller re-verification and the
+   * authority transaction also read users docs and must keep working.
+   */
+  const control = {
+    failGetUser: false,
+    failUserDocGetFor: null as string | null,
+    failSetClaims: false,
+    failRevoke: false,
+  };
 
   const mockDb = {
     collection: (colName: string) => ({
@@ -20,7 +30,7 @@ const { mockDb, mockAuth, savedDocs, customClaimsRecord, revokedTokens, control 
           }
         }),
         get: vi.fn(async () => {
-          if (control.failUserDocGet && colName === "users") {
+          if (control.failUserDocGetFor && colName === "users" && docId === control.failUserDocGetFor) {
             throw new Error("13 INTERNAL: Firestore users read failed");
           }
           const docPath = `${colName}/${docId}`;
@@ -42,6 +52,10 @@ const { mockDb, mockAuth, savedDocs, customClaimsRecord, revokedTokens, control 
           }
           savedDocs[docPath] = data;
         }),
+      }),
+      add: vi.fn(async (data: any) => {
+        if (colName === "admin_audit_logs") auditRows.push(data);
+        return { id: `audit_${auditRows.length}` };
       }),
       // The regional scope resolver asks `branches.where("city", "in", …)`.
       // Filtering the in-memory docs keeps those suites honest: a seeded
@@ -74,14 +88,16 @@ const { mockDb, mockAuth, savedDocs, customClaimsRecord, revokedTokens, control 
       return { uid, customClaims: customClaimsRecord[uid] };
     }),
     setCustomUserClaims: vi.fn(async (uid: string, claims: any) => {
+      if (control.failSetClaims) throw new Error("auth/internal-error: claims write failed");
       customClaimsRecord[uid] = claims;
     }),
     revokeRefreshTokens: vi.fn(async (uid: string) => {
+      if (control.failRevoke) throw new Error("auth/internal-error: revocation failed");
       revokedTokens.push(uid);
     }),
   };
 
-  return { mockDb, mockAuth, savedDocs, customClaimsRecord, revokedTokens, control };
+  return { mockDb, mockAuth, savedDocs, customClaimsRecord, revokedTokens, control, auditRows };
 });
 
 vi.mock("firebase-admin", () => {
@@ -146,7 +162,10 @@ describe("Auth Module — Claims Manager & Privilege Escalation Prevention", () 
     for (const key of Object.keys(customClaimsRecord)) delete customClaimsRecord[key];
     revokedTokens.length = 0;
     control.failGetUser = false;
-    control.failUserDocGet = false;
+    control.failUserDocGetFor = null;
+    control.failSetClaims = false;
+    control.failRevoke = false;
+    auditRows.length = 0;
   });
 
   describe("1. Role Validation Schema & Normalization", () => {
@@ -174,10 +193,25 @@ describe("Auth Module — Claims Manager & Privilege Escalation Prevention", () 
 
   describe("2. Caller Privilege Verification (Privilege Escalation Prevention)", () => {
     it("allows authorized Superadmins / Brand Owners and Developers", () => {
-      expect(() => assertCallerCanAssignRole({ role: "brand_owner" } as any)).not.toThrow();
-      expect(() => assertCallerCanAssignRole({ role: "developer" } as any)).not.toThrow();
-      expect(() => assertCallerCanAssignRole({ role: "superadmin" } as any)).not.toThrow();
-      expect(() => assertCallerCanAssignRole({ isBrandAdmin: true } as any)).not.toThrow();
+      expect(() =>
+        assertCallerCanAssignRole({ uid: "brand_1", role: "brand_owner" } as any)
+      ).not.toThrow();
+      expect(() =>
+        assertCallerCanAssignRole({ uid: "brand_1", role: "developer" } as any)
+      ).not.toThrow();
+      expect(() =>
+        assertCallerCanAssignRole({ uid: "brand_1", role: "superadmin" } as any)
+      ).not.toThrow();
+      expect(() =>
+        assertCallerCanAssignRole({ uid: "brand_1", isBrandAdmin: true } as any)
+      ).not.toThrow();
+    });
+
+    it("refuses a brand role without a verified caller UID (no self-ban bypass)", () => {
+      expect(() => assertCallerCanAssignRole({ role: "brand_owner" } as any)).toThrow(
+        /caller UID is missing/
+      );
+      expect(() => assertCallerCanAssignRole({ role: "brand_owner" } as any, { internal: true })).not.toThrow();
     });
 
     it("strictly blocks unauthorized callers (support, branch staff, customer, unauthenticated)", () => {
@@ -199,7 +233,7 @@ describe("Auth Module — Claims Manager & Privilege Escalation Prevention", () 
           branchIds: ["branch_surat_01"],
           cityIds: ["Surat"],
         },
-        { role: "brand_owner", isBrandAdmin: true } as any
+        { uid: "brand_caller", role: "brand_owner", isBrandAdmin: true } as any
       );
 
       expect(result.success).toBe(true);
@@ -230,7 +264,7 @@ describe("Auth Module — Claims Manager & Privilege Escalation Prevention", () 
           targetUid,
           role: "brand_owner",
         },
-        { role: "developer", isBrandAdmin: true } as any
+        { uid: "brand_caller", role: "developer", isBrandAdmin: true } as any
       );
 
       expect(customClaimsRecord[targetUid].isBrandAdmin).toBe(true);
@@ -241,7 +275,7 @@ describe("Auth Module — Claims Manager & Privilege Escalation Prevention", () 
     // `active`, so isAccountActive() was false and every requireRole route
     // 403'd the freshly provisioned operator (a phantom suspension).
     it("initializes active === true for a FIRST-TIME provision", async () => {
-      const caller = { role: "brand_owner", isBrandAdmin: true } as any;
+      const caller = { uid: "brand_caller", role: "brand_owner", isBrandAdmin: true } as any;
       await setUserCustomClaims(
         { targetUid: "usr_first_provision", role: "branch_staff", branchIds: ["b1"], cityIds: [] },
         caller
@@ -260,7 +294,7 @@ describe("Auth Module — Claims Manager & Privilege Escalation Prevention", () 
           branchIds: ["b1"],
           cityIds: [],
         },
-        { role: "brand_owner", isBrandAdmin: true } as any
+        { uid: "brand_caller", role: "brand_owner", isBrandAdmin: true } as any
       );
 
       expect(savedDocs["users/usr_suspended"].active).toBe(false);
@@ -271,7 +305,7 @@ describe("Auth Module — Claims Manager & Privilege Escalation Prevention", () 
       const uid = "usr_route_ok";
       await setUserCustomClaims(
         { targetUid: uid, role: "branch_staff", branchIds: ["b1"], cityIds: [] },
-        { role: "brand_owner", isBrandAdmin: true } as any
+        { uid: "brand_caller", role: "brand_owner", isBrandAdmin: true } as any
       );
 
       const req: any = { user: { uid, role: "branch_staff", branchIds: ["b1"] } };
@@ -289,7 +323,7 @@ describe("Auth Module — Claims Manager & Privilege Escalation Prevention", () 
 
   describe("4. End-to-End assignUserRole & revokeUserRole Workflows", () => {
     it("executes full role assignment when called by authorized brand_owner", async () => {
-      const callerClaims = { role: "brand_owner", isBrandAdmin: true };
+      const callerClaims = { uid: "brand_caller", role: "brand_owner", isBrandAdmin: true };
       const result = await assignUserRole(callerClaims as any, {
         targetUid: "usr_kitchen_99",
         role: "kitchen_staff", // alias for branch_staff
@@ -312,7 +346,7 @@ describe("Auth Module — Claims Manager & Privilege Escalation Prevention", () 
     });
 
     it("revokes user elevated role back to customer", async () => {
-      const callerClaims = { role: "developer" };
+      const callerClaims = { uid: "brand_caller", role: "developer" };
       const targetUid = "usr_staff_retired";
 
       // Stale admins doc from the staff era — the classic backdoor remnant.
@@ -330,7 +364,7 @@ describe("Auth Module — Claims Manager & Privilege Escalation Prevention", () 
     });
 
     it("mirrors operator roles into the admins registry on assignment", async () => {
-      const callerClaims = { role: "brand_owner", isBrandAdmin: true };
+      const callerClaims = { uid: "brand_caller", role: "brand_owner", isBrandAdmin: true };
       const targetUid = "usr_new_manager";
       await assignUserRole(callerClaims as any, {
         targetUid,
@@ -342,7 +376,7 @@ describe("Auth Module — Claims Manager & Privilege Escalation Prevention", () 
   });
 
   describe("5. In-Function Caller Assert (B3-S1: deny even if the route is miswired)", () => {
-    const brandCaller = { role: "brand_owner", isBrandAdmin: true } as any;
+    const brandCaller = { uid: "brand_caller", role: "brand_owner", isBrandAdmin: true } as any;
 
     it("denies setUserCustomClaims for every non-brand caller role", async () => {
       for (const role of ["customer", "branch_staff", "branch_owner", "support", "regional_manager", "driver"]) {
@@ -389,7 +423,7 @@ describe("Auth Module — Claims Manager & Privilege Escalation Prevention", () 
   });
 
   describe("6. City/branch scope survives role edits (SEC-03)", () => {
-    const caller = { role: "brand_owner", isBrandAdmin: true } as const;
+    const caller = { uid: "brand_caller", role: "brand_owner", isBrandAdmin: true } as const;
 
     it("keeps cityIds through route validation and the assign flow", async () => {
       savedDocs["branches/branch_surat_01"] = { city: "Surat" };
@@ -522,7 +556,7 @@ describe("Auth Module — Claims Manager & Privilege Escalation Prevention", () 
   // it to [] would let an edit that omits scope silently wipe the operator's
   // grants and report success — the edit must abort (503) and mint nothing.
   describe("8. Unreadable existing scope aborts instead of wiping to []", () => {
-    const caller = { role: "brand_owner", isBrandAdmin: true } as any;
+    const caller = { uid: "brand_caller", role: "brand_owner", isBrandAdmin: true } as any;
 
     it("aborts when the Auth read fails, even if the mirror holds scope", async () => {
       savedDocs["users/usr_scope_authfail"] = {
@@ -543,7 +577,7 @@ describe("Auth Module — Claims Manager & Privilege Escalation Prevention", () 
     });
 
     it("aborts when the Firestore mirror read fails and only one field is omitted", async () => {
-      control.failUserDocGet = true;
+      control.failUserDocGetFor = "usr_scope_fsfail";
 
       await expect(
         assignUserRole(caller, {
@@ -560,8 +594,10 @@ describe("Auth Module — Claims Manager & Privilege Escalation Prevention", () 
     });
 
     it("still applies an explicit [] clear without a preservation read", async () => {
+      // The loader's first source (Auth) is unreadable: an explicit [] must
+      // never need it. The users doc read stays healthy because the authority
+      // transaction legitimately reads the target profile.
       control.failGetUser = true;
-      control.failUserDocGet = true;
 
       const result = await assignUserRole(caller, {
         targetUid: "usr_scope_explicit_clear",
@@ -591,6 +627,118 @@ describe("Auth Module — Claims Manager & Privilege Escalation Prevention", () 
       expect(result.success).toBe(true);
       expect(result.claims.branchIds).toEqual([]);
       expect(result.claims.cityIds).toEqual([]);
+    });
+  });
+
+  // The `admins/{uid}` registry + `users/{uid}` mirror are the authority
+  // middleware and rules read; claims are secondary. A demotion must therefore
+  // land the registry FIRST: a later claims/revocation failure may not leave
+  // the old staff role authoritative.
+  describe("9. Demotion ordering and secondary-failure honesty", () => {
+    const caller = { uid: "brand_caller", role: "brand_owner", isBrandAdmin: true } as any;
+    const target = "usr_demote_registry";
+
+    beforeEach(() => {
+      savedDocs[`admins/${target}`] = {
+        role: "branch_owner",
+        branchIds: ["b1"],
+        cityIds: [],
+      };
+      savedDocs[`users/${target}`] = {
+        role: "branch_owner",
+        branchIds: ["b1"],
+        cityIds: [],
+        active: true,
+      };
+    });
+
+    it("a claims write failure leaves the registry no longer granting the old role", async () => {
+      control.failSetClaims = true;
+
+      await expect(revokeUserRole(caller, target)).rejects.toThrow(/claims write failed/);
+
+      expect(savedDocs[`admins/${target}`]).toBeUndefined();
+      expect(savedDocs[`users/${target}`].role).toBe("customer");
+      expect(customClaimsRecord[target]).toBeUndefined();
+    });
+
+    it("a revocation failure is surfaced (not a silent warning) after the registry demotion", async () => {
+      control.failRevoke = true;
+
+      await expect(revokeUserRole(caller, target)).rejects.toMatchObject({
+        code: "REFRESH_TOKEN_REVOCATION_FAILED",
+        statusCode: 503,
+      });
+
+      // Registry authority is already gone, claims/profile already demoted.
+      expect(savedDocs[`admins/${target}`]).toBeUndefined();
+      expect(savedDocs[`users/${target}`].role).toBe("customer");
+      expect(customClaimsRecord[target].role).toBe("customer");
+      // The audit row is kept on the failure path.
+      expect(auditRows.some((row) => row.action === "role_revoked")).toBe(true);
+      expect(auditRows.some((row) => row.metadata?.revocationFailed === true)).toBe(true);
+    });
+
+    it("a successful demotion updates claims and profile and deletes the registry row", async () => {
+      const result = await revokeUserRole(caller, target);
+
+      expect(result.role).toBe("customer");
+      expect(result.revocation?.status).toBe("succeeded");
+      expect(result.warnings).toEqual([]);
+      expect(customClaimsRecord[target].role).toBe("customer");
+      expect(savedDocs[`users/${target}`].role).toBe("customer");
+      expect(savedDocs[`admins/${target}`]).toBeUndefined();
+      expect(revokedTokens).toContain(target);
+    });
+
+    it("a staff-to-staff demotion rewrites the registry role in lockstep", async () => {
+      const result = await assignUserRole(caller, {
+        targetUid: target,
+        role: "branch_staff",
+        branchIds: ["b1"],
+      });
+
+      expect(result.role).toBe("branch_staff");
+      expect(savedDocs[`admins/${target}`].role).toBe("branch_staff");
+      expect(savedDocs[`users/${target}`].role).toBe("branch_staff");
+      expect(customClaimsRecord[target].role).toBe("branch_staff");
+    });
+
+    it("a legacy claims object without scope arrays falls through to the registry", async () => {
+      // Old claims shape: only `role`. The registry still holds the grants.
+      customClaimsRecord[target] = { role: "branch_owner" };
+      savedDocs[`admins/${target}`] = { branchIds: ["branch_registry"], cityIds: ["Surat"] };
+      savedDocs[`users/${target}`] = { branchIds: ["branch_profile"], cityIds: ["Rajkot"] };
+
+      const result = await assignUserRole(caller, { targetUid: target, role: "branch_owner" });
+
+      // Registry is preferred over the users mirror.
+      expect(result.claims.branchIds).toEqual(["branch_registry"]);
+      expect(result.claims.cityIds).toEqual(["Surat"]);
+    });
+
+    it("an existing active:true profile is never rewritten to a different activation state", async () => {
+      savedDocs[`users/${target}`] = { role: "branch_staff", active: true };
+
+      await setUserCustomClaims(
+        { targetUid: target, role: "support", branchIds: [], cityIds: [] },
+        caller
+      );
+
+      expect(savedDocs[`users/${target}`].active).toBe(true);
+      expect(savedDocs[`users/${target}`].role).toBe("support");
+    });
+
+    it("refuses a caller object with no uid instead of skipping the self-change ban", async () => {
+      await expect(
+        setUserCustomClaims(
+          { targetUid: target, role: "support", branchIds: [], cityIds: [] },
+          { role: "brand_owner", isBrandAdmin: true } as any
+        )
+      ).rejects.toThrow(/caller UID is missing/);
+      // Nothing was written.
+      expect(savedDocs[`admins/${target}`].role).toBe("branch_owner");
+      expect(customClaimsRecord[target]).toBeUndefined();
     });
   });
 });
