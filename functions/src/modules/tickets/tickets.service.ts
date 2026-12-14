@@ -6,6 +6,10 @@ import { autoRefund } from "../payments/razorpay.service";
 import { unboundEvidenceUrlIndices } from "./evidenceUrls";
 import { ticketTierRank } from "./ticketReminder.scheduler";
 import {
+  dispatchTicketEscalationAlert,
+  escalationLevelForTier,
+} from "./notificationDispatcher";
+import {
   notifySupportEscalation,
   notifySupportReply,
   notifySupportResolution,
@@ -625,6 +629,74 @@ async function resolveTicketSenderName(uid: string, role: string): Promise<strin
   return isStaff ? "Staff" : "Customer";
 }
 
+interface MessageCommitState {
+  customerId?: string;
+  ticketNumber?: string;
+  branchId?: string;
+  tier?: string;
+}
+
+/**
+ * Builds the single transactional write for a ticket message.
+ *
+ * Terminal tickets: a STAFF reply keeps the historical guard (timeline +
+ * updatedAt only). A CUSTOMER reply is different: leaving it terminal made the
+ * reply invisible to every queue and to the reminder scheduler (which scans
+ * only open/escalated/in_progress), so the customer was talking into a closed
+ * room unless someone manually reopened. It now reopens to "open" in the SAME
+ * write, re-bases lastActivityAt (the SLA clock) and appends a stable
+ * `ticket_reopened` audit event. The stored `resolution` (the money record) is
+ * never touched.
+ */
+function buildTicketMessageWrite(params: {
+  liveTicket: Record<string, any>;
+  event: TicketTimelineEvent;
+  senderId: string;
+  senderName: string;
+  senderRole: string;
+  isInternalNote: boolean;
+  isCustomerAuthor: boolean;
+  messageId: string;
+}): { payload: Record<string, any>; reopenEvent: TicketTimelineEvent | null } {
+  const terminalStatus =
+    params.liveTicket.status === "resolved" || params.liveTicket.status === "closed";
+  const reopen = terminalStatus && params.isCustomerAuthor && !params.isInternalNote;
+  const reopenEvent: TicketTimelineEvent | null = reopen
+    ? {
+        id: `reopen_${params.messageId}`,
+        action: "ticket_reopened",
+        actorId: params.senderId,
+        actorName: params.senderName,
+        actorRole: "customer",
+        message: `Reopened from ${params.liveTicket.status} by a customer reply.`,
+        timestamp: params.event.timestamp,
+      }
+    : null;
+
+  const payload: Record<string, any> = {
+    // arrayUnion accepts multiple elements: the reply and the reopen audit row
+    // land atomically in one write (never one without the other).
+    timeline: reopenEvent
+      ? FieldValue.arrayUnion(params.event, reopenEvent)
+      : FieldValue.arrayUnion(params.event),
+    updatedAt: FieldValue.serverTimestamp(),
+  };
+
+  if (!params.isInternalNote && (!terminalStatus || reopen)) {
+    payload.status = reopen
+      ? "open"
+      : params.senderRole === "customer"
+        ? "open"
+        : "in_progress";
+    payload.lastActivityAt = FieldValue.serverTimestamp();
+  }
+  if (reopen) {
+    payload.reopenedAt = FieldValue.serverTimestamp();
+    payload.reopenedFrom = params.liveTicket.status;
+  }
+  return { payload, reopenEvent };
+}
+
 /**
  * Adds a message or reply to a support ticket thread.
  *
@@ -754,17 +826,21 @@ export async function addTicketMessage(params: {
     timestamp: eventTimestamp,
   };
 
-  // Terminal tickets (resolved/closed) must never be reopened by a message:
-  // mirroring the firestore.rules contract, only the timeline append and
-  // updatedAt may change. Reopening would also let a later resolve overwrite
-  // the stored resolution (money) record. The terminal re-check (and the
-  // visibility proof) MUST run on the transaction-fresh document: the
-  // pre-read above can be stale by the time we write, and a concurrent
-  // resolve landing in between would otherwise be silently reopened here.
-  let committedCustomerId = ticket.customerId;
+  // Terminal re-check (and the visibility proof) MUST run on the
+  // transaction-fresh document: the pre-read above can be stale by the time we
+  // write, and a concurrent resolve landing in between would otherwise be
+  // silently reopened. A customer reply on a terminal ticket NOW reopens it
+  // (see buildTicketMessageWrite); a staff reply keeps the historical guard.
+  const isCustomerAuthor = !caller.role || !STAFF_ROLES.has(caller.role);
+  let committed: MessageCommitState = {
+    customerId: ticket.customerId,
+    ticketNumber: ticket.ticketNumber,
+    branchId: ticket.branchId,
+    tier: ticket.assignedTo?.tier,
+  };
   if (db && typeof (db as any).runTransaction === "function") {
     try {
-      committedCustomerId = await db.runTransaction(async (tx: FirebaseFirestore.Transaction) => {
+      committed = await db.runTransaction(async (tx: FirebaseFirestore.Transaction) => {
         const liveSnap = await tx.get(ticketRef);
         if (!liveSnap.exists) {
           throw serviceError("TICKET_NOT_FOUND", `Ticket ${ticketId} not found`, 404);
@@ -781,21 +857,16 @@ export async function addTicketMessage(params: {
         } else {
           assertTicketBranchAccess(caller, liveTicket.branchId, "message tickets");
         }
-        const isTerminalTicket = liveTicket.status === "resolved" || liveTicket.status === "closed";
-        const payload: Record<string, any> = {
-          timeline: FieldValue.arrayUnion(event),
-          // An internal note is staff paperwork, not customer activity: it must
-          // not reopen an open case, flip status, or reset the customer-facing
-          // activity clock (which drives reminders/escalation). The terminal
-          // guard is unchanged for both visibilities.
-          ...(isTerminalTicket || isInternalNote
-            ? {}
-            : {
-                status: senderRole === "customer" ? "open" : "in_progress",
-                lastActivityAt: FieldValue.serverTimestamp(),
-              }),
-          updatedAt: FieldValue.serverTimestamp(),
-        };
+        const { payload } = buildTicketMessageWrite({
+          liveTicket,
+          event,
+          senderId,
+          senderName,
+          senderRole,
+          isInternalNote,
+          isCustomerAuthor,
+          messageId,
+        });
         // The staff note and the parent marker commit in the SAME
         // transaction: the marker can never point at a missing note (or the
         // note exist without the parent's audit-trail entry).
@@ -808,7 +879,12 @@ export async function addTicketMessage(params: {
         } else {
           tx.set(ticketRef, payload, { merge: true });
         }
-        return liveTicket.customerId;
+        return {
+          customerId: liveTicket.customerId,
+          ticketNumber: liveTicket.ticketNumber,
+          branchId: liveTicket.branchId,
+          tier: liveTicket.assignedTo?.tier,
+        };
       });
     } catch (err: any) {
       if (err?.code === 10 || err?.code === "ABORTED") {
@@ -821,17 +897,16 @@ export async function addTicketMessage(params: {
       throw err;
     }
   } else {
-    const isTerminalTicket = ticket.status === "resolved" || ticket.status === "closed";
-    const payload: Record<string, any> = {
-      timeline: FieldValue.arrayUnion(event),
-      ...(isTerminalTicket || isInternalNote
-        ? {}
-        : {
-            status: senderRole === "customer" ? "open" : "in_progress",
-            lastActivityAt: FieldValue.serverTimestamp(),
-          }),
-      updatedAt: FieldValue.serverTimestamp(),
-    };
+    const { payload } = buildTicketMessageWrite({
+      liveTicket: ticket,
+      event,
+      senderId,
+      senderName,
+      senderRole,
+      isInternalNote,
+      isCustomerAuthor,
+      messageId,
+    });
     if (!isInternalNote) {
       await ticketRef.update(payload);
     } else {
@@ -851,6 +926,12 @@ export async function addTicketMessage(params: {
         await ticketRef.update(payload);
       }
     }
+    committed = {
+      customerId: ticket.customerId,
+      ticketNumber: ticket.ticketNumber,
+      branchId: ticket.branchId,
+      tier: ticket.assignedTo?.tier,
+    };
   }
 
   // Notify AFTER the message is committed — never inside a transaction, and
@@ -861,11 +942,35 @@ export async function addTicketMessage(params: {
   if (!isInternalNote) {
     await notifySupportReply({
       ticketId,
-      customerId: committedCustomerId || ticket.customerId,
+      customerId: committed.customerId || ticket.customerId,
       authorUid: senderId,
       authorRole: caller.role ?? "",
       messageId,
     });
+    if (isCustomerAuthor) {
+      // The customer half of the thread has no owner watching it: a customer
+      // reply used to page nobody while the partner screen is a one-shot read.
+      // Dispatch to the branch/tier alert topics with generic copy (never the
+      // customer's text), at-most-once on the persisted message id. Post-commit
+      // and caught: a push failure can never fail or roll back the message.
+      try {
+        await dispatchTicketEscalationAlert({
+          ticketId,
+          ticketNumber: committed.ticketNumber || ticket.ticketNumber || ticketId,
+          branchId: committed.branchId || ticket.branchId,
+          escalationLevel: escalationLevelForTier(
+            committed.tier ?? ticket.assignedTo?.tier
+          ),
+          kind: "customer_reply",
+          stableId: messageId,
+        });
+      } catch (err: any) {
+        console.warn(
+          `[Tickets] staff alert failed after customer reply commit for ${ticketId}:`,
+          err?.message || err
+        );
+      }
+    }
   }
 
   return event;
@@ -1783,6 +1888,28 @@ export async function escalateTicket(input: EscalateTicketInput) {
           );
         }
       }
+    }
+    // Tier-aware STAFF alert, dispatched only after the transition committed
+    // (a transaction 409 above never reaches here). The transition id is the
+    // stable key: the shared dispatch ledger makes a replay at-most-once, so a
+    // retried request can never page the tier twice. Best-effort: the
+    // escalation stands even when the push fails.
+    try {
+      await dispatchTicketEscalationAlert({
+        ticketId,
+        ticketNumber: ticket.ticketNumber || ticketId,
+        branchId: ticket.branchId,
+        escalationLevel: escalationLevelForTier(targetTier),
+        kind: "escalation",
+        // Operator reason is free text and may carry PII: never put it in a
+        // push payload. Detail is reached via the ticket id.
+        stableId: transitionId,
+      });
+    } catch (err: any) {
+      console.warn(
+        `[Tickets] staff tier alert failed after escalation commit for ${ticketId}:`,
+        err?.message || err
+      );
     }
     // Customer-visible escalation notice, dispatched after the transition is
     // committed. Copy is generic (no tier internals, no ticket number, no

@@ -29,9 +29,9 @@ const hoisted = vi.hoisted(() => {
       const next: any = { ...(store[full] || {}) };
       for (const [key, value] of Object.entries(data)) {
         if (value && typeof value === "object" && "__arrayUnion" in (value as any)) {
-          const item = (value as any).__arrayUnion;
+          const items = (value as any).__arrayUnion;
           const current = Array.isArray(next[key]) ? next[key] : [];
-          next[key] = [...current, item];
+          next[key] = [...current, ...(Array.isArray(items) ? items : [items])];
           continue;
         }
         if (value === "MOCK_DELETE") {
@@ -129,7 +129,7 @@ vi.mock("firebase-admin", () => {
   const FieldValue = {
     serverTimestamp: () => "MOCK_SERVER_TIMESTAMP",
     increment: (n: number) => ({ __increment: n }),
-    arrayUnion: (item: any) => ({ __arrayUnion: item }),
+    arrayUnion: (...items: any[]) => ({ __arrayUnion: items }),
     delete: () => "MOCK_DELETE",
   };
   const firestoreFn: any = vi.fn(() => hoisted.mockDb);
@@ -189,6 +189,8 @@ import {
   SUPPORT_REPLY_BODY,
   SUPPORT_REPLY_TITLE,
 } from "../src/modules/tickets/supportNotifications";
+import { dispatchTicketEscalationAlert } from "../src/modules/tickets/notificationDispatcher";
+import { sendFcmMessage } from "../src/modules/notifications/fcmClient";
 
 const { store, pushToCustomer, coreCalls } = hoisted;
 
@@ -572,6 +574,133 @@ describe("support reply publisher", () => {
   });
 });
 
+describe("staff alerts for customer replies (branch/tier topics)", () => {
+  const sendMock = () => vi.mocked(sendFcmMessage as any) as any;
+
+  it("pages staff once on an open ticket, never the customer, and dedupes the message id", async () => {
+    seedTicket("tk_cust_open");
+
+    const event: any = await addTicketMessage({
+      ticketId: "tk_cust_open",
+      senderId: "cust_1",
+      senderName: "Customer",
+      senderRole: "customer",
+      text: "Any update on my refund?",
+      caller: { uid: "cust_1", role: "customer" },
+    });
+
+    // No customer push for the customer's own reply; the message persisted.
+    expect(pushToCustomer).not.toHaveBeenCalled();
+    expect(store["support_tickets/tk_cust_open"].timeline).toHaveLength(1);
+    expect(store["support_tickets/tk_cust_open"].timeline[0].id).toBe(event.id);
+
+    // One branch-tier staff page, generic copy, targetId = ticketId.
+    expect(sendMock()).toHaveBeenCalledTimes(1);
+    const [message, opts] = sendMock().mock.calls[0];
+    expect(message.topic).toBe("branch_b1_tickets");
+    expect(message.data).toMatchObject({
+      type: "ticket_customer_reply",
+      ticketId: "tk_cust_open",
+      targetId: "tk_cust_open",
+    });
+    expect(message.notification.body).not.toContain("Any update on my refund?");
+    expect(message.notification.body).not.toContain("TICK-2026-1234");
+    expect(opts.purpose).toBe("operational");
+
+    // At-most-once ledger keyed by the stable message id.
+    expect(
+      store[`notification_dispatch/${notificationAttemptId("staffAlerts", event.id)}`]
+    ).toMatchObject({ purpose: "staffAlerts", targetId: "tk_cust_open", outcome: "sent" });
+
+    // A duplicate delivery of the SAME persisted message id is not a page.
+    await dispatchTicketEscalationAlert({
+      ticketId: "tk_cust_open",
+      ticketNumber: "TICK-2026-1234",
+      branchId: "b1",
+      escalationLevel: "L1_STORE",
+      kind: "customer_reply",
+      stableId: event.id,
+    });
+    expect(sendMock()).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the persisted message when the staff alert transport fails", async () => {
+    seedTicket("tk_alert_fail");
+    sendMock().mockRejectedValueOnce(new Error("messaging/internal-error"));
+
+    const event: any = await addTicketMessage({
+      ticketId: "tk_alert_fail",
+      senderId: "cust_1",
+      senderName: "Customer",
+      senderRole: "customer",
+      text: "Still waiting",
+      caller: { uid: "cust_1", role: "customer" },
+    });
+
+    // The write stands; the failed alert is recorded, never retried into a
+    // duplicate and never thrown into the caller.
+    expect(store["support_tickets/tk_alert_fail"].timeline).toHaveLength(1);
+    expect(store["support_tickets/tk_alert_fail"].timeline[0].id).toBe(event.id);
+    expect(
+      store[`notification_dispatch/${notificationAttemptId("staffAlerts", event.id)}`]
+    ).toMatchObject({ outcome: "failed", detail: "topic_delivery_incomplete" });
+  });
+
+  it("reopens a resolved ticket on a customer reply, records it, and pages staff", async () => {
+    const resolution = { action: "explanation", notes: "already handled" };
+    seedTicket("tk_cust_resolved", {
+      status: "resolved",
+      resolution,
+      lastActivityAt: "old-activity",
+    });
+
+    const event: any = await addTicketMessage({
+      ticketId: "tk_cust_resolved",
+      senderId: "cust_1",
+      senderName: "Customer",
+      senderRole: "customer",
+      text: "It happened again",
+      caller: { uid: "cust_1", role: "customer" },
+    });
+
+    const stored = store["support_tickets/tk_cust_resolved"];
+    // Back in the queue and on the SLA clock; the money resolution survives.
+    expect(stored.status).toBe("open");
+    expect(stored.reopenedFrom).toBe("resolved");
+    expect(stored.lastActivityAt).toBe("MOCK_SERVER_TIMESTAMP");
+    expect(stored.resolution).toEqual(resolution);
+    expect(stored.timeline).toHaveLength(2);
+    expect(stored.timeline[0].id).toBe(event.id);
+    expect(stored.timeline[1]).toMatchObject({
+      id: `reopen_${event.id}`,
+      action: "ticket_reopened",
+      actorId: "cust_1",
+      actorRole: "customer",
+    });
+    // The reopened ticket is visible to staff.
+    expect(sendMock()).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the terminal guard for staff replies (no reopen, no staff alert)", async () => {
+    seedTicket("tk_staff_terminal", { status: "closed" });
+
+    await addTicketMessage({
+      ticketId: "tk_staff_terminal",
+      senderId: "staff_1",
+      senderName: "Staff One",
+      senderRole: "branch_staff",
+      text: "Wrapping up.",
+      caller: STAFF,
+    });
+
+    expect(store["support_tickets/tk_staff_terminal"].status).toBe("closed");
+    expect(store["support_tickets/tk_staff_terminal"].timeline).toHaveLength(1);
+    // Staff-authored replies still notify the CUSTOMER only.
+    expect(sendMock()).not.toHaveBeenCalled();
+    expect(pushToCustomer).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("customer-visible escalation publisher", () => {
   it("notifies the customer generically after the escalation commits", async () => {
     seedTicket("tk_esc");
@@ -625,6 +754,73 @@ describe("customer-visible escalation publisher", () => {
       })
     ).rejects.toMatchObject({ code: "TICKET_ESCALATION_NOT_UPWARD" });
 
+    expect(pushToCustomer).toHaveBeenCalledTimes(1);
+  });
+
+  it("pages the escalation tier once on manual escalation and never on replay", async () => {
+    seedTicket("tk_manual_esc");
+    const caller = { uid: "staff_1", role: "support" };
+    const send = vi.mocked(sendFcmMessage as any) as any;
+
+    await escalateTicket({
+      ticketId: "tk_manual_esc",
+      targetTier: "brand_support",
+      reason: "customer phone 9876543210",
+      escalatedBy: "staff_1",
+      escalatedByName: "Staff One",
+      caller,
+    });
+
+    // The customer notice is unchanged...
+    expect(pushToCustomer).toHaveBeenCalledTimes(1);
+    // ...and the tier is paged on its topic, the shared escalation topic and
+    // the branch topic.
+    expect(send).toHaveBeenCalledTimes(3);
+    const topics = send.mock.calls.map((c: any[]) => c[0].topic).sort();
+    expect(topics).toEqual(["branch_b1_tickets", "regional_managers", "tickets_escalated"]);
+    const regional = send.mock.calls
+      .map((c: any[]) => c[0])
+      .find((m: any) => m.topic === "regional_managers");
+    expect(regional.notification.body).not.toContain("9876543210");
+    // Stale minute claims from the old dispatcher copy are gone.
+    expect(regional.notification.body).not.toContain("15m");
+    expect(regional.data).toMatchObject({
+      type: "ticket_escalated",
+      ticketId: "tk_manual_esc",
+    });
+
+    // At-most-once ledger keyed by the stable transition id.
+    expect(
+      store[
+        `notification_dispatch/${notificationAttemptId(
+          "staffAlerts",
+          "esc_tk_manual_esc_brand_support"
+        )}`
+      ]
+    ).toMatchObject({ outcome: "sent", targetId: "tk_manual_esc" });
+
+    // A direct replay of the same transition is a no-op...
+    await dispatchTicketEscalationAlert({
+      ticketId: "tk_manual_esc",
+      ticketNumber: "TICK-2026-1234",
+      branchId: "b1",
+      escalationLevel: "L2_REGIONAL",
+      stableId: "esc_tk_manual_esc_brand_support",
+    });
+    expect(send).toHaveBeenCalledTimes(3);
+
+    // ...and the service retry is refused before any side effect.
+    await expect(
+      escalateTicket({
+        ticketId: "tk_manual_esc",
+        targetTier: "brand_support",
+        reason: "replay",
+        escalatedBy: "staff_1",
+        escalatedByName: "Staff One",
+        caller,
+      })
+    ).rejects.toMatchObject({ code: "TICKET_ESCALATION_NOT_UPWARD" });
+    expect(send).toHaveBeenCalledTimes(3);
     expect(pushToCustomer).toHaveBeenCalledTimes(1);
   });
 });

@@ -35,6 +35,15 @@ export const ORDER_PURPOSE = "orderUpdates" as const;
 export type CustomerPurpose = typeof SUPPORT_PURPOSE | typeof ORDER_PURPOSE;
 
 /**
+ * Staff-facing alert purpose for the shared dispatch ledger. Staff alerts are
+ * topic broadcasts (the recipient set is unknown), so they own no inbox row —
+ * only the at-most-once `notification_dispatch` claim.
+ */
+export const STAFF_ALERT_PURPOSE = "staffAlerts" as const;
+export type StaffAlertPurpose = typeof STAFF_ALERT_PURPOSE;
+export type NotificationPurpose = CustomerPurpose | StaffAlertPurpose;
+
+/**
  * The single contract-shaped request every customer account send passes.
  * `targetId` is supplied by the sender (ticket id / order id) — never guessed.
  * The notifications core turns it into the inbox document's `targetId`; it is
@@ -192,10 +201,10 @@ export function notificationAttemptId(purpose: string, stableId: string): string
   return `${segment(purpose)}:${segment(stableId)}`;
 }
 
-interface AttemptClaimInput {
-  readonly purpose: CustomerPurpose;
+export interface AttemptClaimInput {
+  readonly purpose: NotificationPurpose;
   readonly stableId: string;
-  readonly recipientUid: string;
+  readonly recipientUid?: string;
   readonly targetId: string;
 }
 
@@ -204,15 +213,18 @@ interface AttemptClaimInput {
  * only exists for harnesses whose document reference has no `create`. When the
  * ledger cannot be written we WITHHOLD the send: an unrecorded dispatch could
  * be replayed into a duplicate push, which the contract forbids.
+ *
+ * Exported so the staff-alert dispatcher reuses THIS ledger (same collection,
+ * same key shape) instead of inventing a parallel dedupe store.
  */
-async function claimNotificationAttempt(
+export async function claimNotificationAttempt(
   input: AttemptClaimInput
 ): Promise<"claimed" | "duplicate" | "ledger_unavailable"> {
   const attemptId = notificationAttemptId(input.purpose, input.stableId);
   const record = {
     purpose: input.purpose,
     stableId: input.stableId,
-    recipientUid: input.recipientUid,
+    recipientUid: input.recipientUid ?? null,
     targetId: input.targetId,
     outcome: "pending",
     attemptedAt: FieldValue.serverTimestamp(),
@@ -238,8 +250,8 @@ async function claimNotificationAttempt(
   }
 }
 
-async function recordNotificationOutcome(
-  purpose: CustomerPurpose,
+export async function recordNotificationOutcome(
+  purpose: NotificationPurpose,
   stableId: string,
   result: AccountSendResult
 ): Promise<void> {
@@ -263,7 +275,10 @@ async function recordNotificationOutcome(
   }
 }
 
-interface StableDispatchInput extends AttemptClaimInput {
+interface StableDispatchInput
+  extends Omit<AttemptClaimInput, "purpose" | "recipientUid"> {
+  readonly purpose: CustomerPurpose;
+  readonly recipientUid: string;
   readonly title: string;
   readonly body: string;
   readonly type: string;

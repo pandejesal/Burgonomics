@@ -228,8 +228,9 @@ describe("PII-free push contract (H17)", () => {
       subject: NASTY_SUBJECT,
       branchId: "b1",
     });
-    // L1:1 + L2:2 + L3:2 + reminder:1 = 6 topic sends
-    expect(sentTopic.length).toBe(6);
+    // L1: tier topic + tickets_escalated = 2; L2: regional + escalated +
+    // branch = 3; L3: superadmins + escalated + branch = 3; reminder: 1.
+    expect(sentTopic.length).toBe(9);
     for (const m of sentTopic) {
       expect(m.notification.body).not.toContain("9876543210");
       expect(m.notification.body).not.toContain("Shivalik");

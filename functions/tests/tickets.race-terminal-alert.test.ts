@@ -95,6 +95,11 @@ vi.mock("../src/modules/tickets/supportNotifications", () => ({
   notifySupportReply: notifyReply,
   notifySupportEscalation: notifyEscalation,
   notifySupportResolution: vi.fn(async () => {}),
+  // The staff tier alert reuses the shared dispatch ledger; this suite pins
+  // "developer alert only after commit", not the alert transport.
+  STAFF_ALERT_PURPOSE: "staffAlerts",
+  claimNotificationAttempt: vi.fn(async () => "duplicate"),
+  recordNotificationOutcome: vi.fn(async () => {}),
 }));
 
 import { addTicketMessage, escalateTicket } from "../src/modules/tickets/tickets.service";

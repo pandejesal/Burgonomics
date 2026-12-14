@@ -1,16 +1,43 @@
 import { sendFcmMessage } from "../notifications/fcmClient";
 import { TRUSTED_SERVER_ACTOR } from "../notifications/sendGate";
 import { truncatePushText, buildParityExtras } from "../notifications/templates";
+import {
+  claimNotificationAttempt,
+  recordNotificationOutcome,
+  STAFF_ALERT_PURPOSE,
+} from "./supportNotifications";
 
 export type EscalationLevelCode = "L1_STORE" | "L2_REGIONAL" | "L3_EXECUTIVE";
+
+/** Alert flavour: an escalation transition or a customer reply needing staff. */
+export type TicketStaffAlertKind = "escalation" | "customer_reply";
 
 export interface TicketAlertPayload {
   ticketId: string;
   ticketNumber: string;
-  subject: string;
+  /** Accepted for source compatibility; NEVER rendered (PII paste risk). */
+  subject?: string;
   branchId?: string;
   escalationLevel: EscalationLevelCode;
   reason?: string;
+  /** Alert flavour; defaults to "escalation" (historical payload shape). */
+  kind?: TicketStaffAlertKind;
+  /**
+   * Stable id of the persisted event this alert announces (message id,
+   * escalation transition id). When present the alert is at-most-once through
+   * the shared `notification_dispatch` ledger.
+   */
+  stableId?: string;
+}
+
+/**
+ * Maps the ticket's 3-tier ladder onto the alert routing levels.
+ * branch -> L1_STORE, brand_support -> L2_REGIONAL, developer_team -> L3.
+ */
+export function escalationLevelForTier(tier: unknown): EscalationLevelCode {
+  if (tier === "developer_team") return "L3_EXECUTIVE";
+  if (tier === "brand_support") return "L2_REGIONAL";
+  return "L1_STORE";
 }
 
 /**
@@ -31,6 +58,49 @@ export function resolveEscalationTopic(
 }
 
 /**
+ * Generic, PII-free copy. The ticket number is the only identifier rendered;
+ * the subject and any customer/staff free text stay in Firestore (H17).
+ *
+ * The escalation copy deliberately makes NO minute claims: the previous
+ * "15m"/"60m" text had drifted from the live tier clocks (branch 60m,
+ * brand_support +120m, developer_team +240m) and contradicted the SLA that
+ * actually escalated the ticket.
+ */
+function staffAlertCopy(
+  kind: TicketStaffAlertKind,
+  escalationLevel: EscalationLevelCode,
+  ticketNumber: string,
+  branchId?: string
+): { title: string; body: string } {
+  if (kind === "customer_reply") {
+    return {
+      title: `Customer replied: ${ticketNumber}`,
+      body: branchId
+        ? `A customer replied to a support ticket at branch ${branchId} — open Tickets to view.`
+        : `A customer replied to a support ticket — open Tickets to view.`,
+    };
+  }
+  if (escalationLevel === "L1_STORE") {
+    return {
+      title: `New support ticket ${ticketNumber}`,
+      body: branchId
+        ? `New issue reported at branch ${branchId} — open Tickets to view.`
+        : `New support ticket reported — open Tickets to view.`,
+    };
+  }
+  if (escalationLevel === "L2_REGIONAL") {
+    return {
+      title: `SLA escalation (L2): ${ticketNumber}`,
+      body: `Unresolved past the regional SLA window. Escalated to Regional Operations — open Tickets to view.`,
+    };
+  }
+  return {
+    title: `Critical SLA escalation (L3): ${ticketNumber}`,
+    body: `Unresolved past the executive SLA window. Escalated to Brand Executives — open Tickets to view.`,
+  };
+}
+
+/**
  * Dispatches high-priority multicast/topic FCM alerts across 3-tier escalation topics.
  *
  * B5-S1 (H17): push copy carries NO free-text subject — reporters paste phones
@@ -38,92 +108,123 @@ export function resolveEscalationTopic(
  * `payload.subject` is accepted for source compatibility but NEVER rendered;
  * full detail rides in data.ticketId (open Tickets to read it). Bodies are
  * server-truncated (~120ch) and shipped with shared apns+webpush parity (H34).
+ *
+ * Delivery is all-or-nothing (mirrors the reminder scheduler): a partial fan-out
+ * rejects, so the caller's ledger outcome is never recorded as delivered while
+ * one team was silently unpaged. With a `stableId` the alert is claimed in the
+ * shared dispatch ledger BEFORE any send, so a retry cannot double-page.
  */
 export async function dispatchTicketEscalationAlert(payload: TicketAlertPayload): Promise<void> {
   const { ticketId, ticketNumber, branchId, escalationLevel, reason } = payload;
-  const attempts: Array<Promise<unknown>> = [];
-
-  let title = `Ticket ${ticketNumber} needs attention`;
-  let body = branchId
-    ? `Branch ${branchId}: urgent ticket awaiting action — open Tickets to view.`
-    : `Urgent ticket awaiting action — open Tickets to view.`;
-  let topic = resolveEscalationTopic(escalationLevel, branchId);
-
-  if (escalationLevel === "L1_STORE") {
-    title = `New support ticket ${ticketNumber}`;
-    body = branchId
-      ? `New issue reported at branch ${branchId} — open Tickets to view.`
-      : `New support ticket reported — open Tickets to view.`;
-    topic = branchId ? `branch_${branchId}_tickets` : "branch_general_tickets";
-  } else if (escalationLevel === "L2_REGIONAL") {
-    title = `SLA breach (L2): ${ticketNumber}`;
-    body = `Unresolved after 15m. Escalated to Regional Operations — open Tickets to view.`;
-    topic = "regional_managers";
-  } else if (escalationLevel === "L3_EXECUTIVE") {
-    title = `Critical SLA breach (L3): ${ticketNumber}`;
-    body = `Unresolved after 60m. Escalated to Brand Executives — open Tickets to view.`;
-    topic = "superadmins";
-  }
-
+  const kind: TicketStaffAlertKind = payload.kind ?? "escalation";
+  const { title, body } = staffAlertCopy(kind, escalationLevel, ticketNumber, branchId);
   const safeBody = truncatePushText(body);
 
-  // 1. Send to target escalation topic. Staff alert ⇒ `operational` purpose
-  //    from trusted server context (contract §2). Routing through the core is
-  //    mandatory: no raw `messaging.send` outside sendGate/fcmClient.
-  attempts.push(
-    sendFcmMessage(
-      {
-        topic,
-        notification: { title, body: safeBody },
-        data: {
+  const data: Record<string, string> =
+    kind === "customer_reply"
+      ? {
+          type: "ticket_customer_reply",
+          ticketId,
+          ticketNumber,
+          // The inbox/deep-link target is the ticket itself.
+          targetId: ticketId,
+        }
+      : {
           type: "ticket_escalated",
           ticketId,
           ticketNumber,
           escalationLevel,
           reason: reason || "",
-        },
-        android: {
-          priority: "high",
-          notification: {
-            // Must match a channel created on device (burgonomics_updates_channel).
-            // The old tickets_alerts ID exists nowhere — Android silently drops it.
-            sound: "default",
-            channelId: "burgonomics_updates_channel",
-          },
-        },
+        };
+
+  // Deferred jobs: nothing is sent until (and unless) the ledger claim below
+  // succeeds. Eager sends would page first and dedupe afterwards.
+  const jobs: Array<() => Promise<unknown>> = [];
+  const topicJob = (topic: string, withChannel: boolean) => () =>
+    sendFcmMessage(
+      {
+        topic,
+        notification: { title, body: safeBody },
+        data,
+        android: withChannel
+          ? {
+              priority: "high",
+              notification: {
+                // Must match a channel created on device
+                // (burgonomics_updates_channel). The old tickets_alerts ID
+                // exists nowhere — Android silently drops it.
+                sound: "default",
+                channelId: "burgonomics_updates_channel",
+              },
+            }
+          : { priority: "high" },
         // Shared iOS/Web parity (H34): same title/body, no badge on shared
         // staff topic terminals.
         ...buildParityExtras(title, safeBody),
       },
       { purpose: "operational", actor: TRUSTED_SERVER_ACTOR }
-    )
-  );
-
-  // 2. Also notify the specific branch topic if L2/L3 so local managers stay in sync.
-  // MUST be the suffixed form: bare `branch_<id>` has zero subscribers (the
-  // subscribe allowlist only permits branch_*_orders/tickets) — the old bare
-  // topic paged nobody.
-  if (branchId && (escalationLevel === "L2_REGIONAL" || escalationLevel === "L3_EXECUTIVE")) {
-    attempts.push(
-      sendFcmMessage(
-        {
-          topic: `branch_${branchId}_tickets`,
-          notification: { title, body: safeBody },
-          data: {
-            type: "ticket_escalated",
-            ticketId,
-            ticketNumber,
-            escalationLevel,
-          },
-          android: { priority: "high" },
-          ...buildParityExtras(title, safeBody),
-        },
-        { purpose: "operational", actor: TRUSTED_SERVER_ACTOR }
-      )
     );
+
+  // 1. The precise tier topic (regional_managers / superadmins / branch).
+  jobs.push(topicJob(resolveEscalationTopic(escalationLevel, branchId), true));
+
+  // 2. Escalations also go to the shared `tickets_escalated` topic the
+  //    inactivity scheduler targets, so the generic staff fan-out never
+  //    depends on a device having subscribed to a tier topic. Duplicate
+  //    delivery is accepted (the scheduler makes the same trade): an extra
+  //    push is cheaper than a silently unpaged team.
+  if (kind === "escalation") {
+    jobs.push(topicJob("tickets_escalated", false));
   }
 
-  await Promise.allSettled(attempts);
+  // 3. Also notify the specific branch topic for L2/L3 so local managers stay
+  //    in sync. MUST be the suffixed form: bare `branch_<id>` has zero
+  //    subscribers (the subscribe allowlist only permits branch_*_orders/tickets).
+  if (branchId && (escalationLevel === "L2_REGIONAL" || escalationLevel === "L3_EXECUTIVE")) {
+    jobs.push(topicJob(`branch_${branchId}_tickets`, false));
+  }
+
+  const deliverAll = async (): Promise<void> => {
+    const results = await Promise.allSettled(jobs.map((job) => job()));
+    // `sendFcmMessage` resolves `false` (it does not always reject) when the
+    // transport fails, so a fulfilled `false` counts as a failure too.
+    const allDelivered = results.every(
+      (r) => r.status === "fulfilled" && (r as PromiseFulfilledResult<unknown>).value !== false
+    );
+    if (!allDelivered) {
+      throw new Error("ticket staff alert delivery incomplete: at least one topic attempt failed");
+    }
+  };
+
+  if (!payload.stableId) {
+    await deliverAll();
+    return;
+  }
+
+  const claim = await claimNotificationAttempt({
+    purpose: STAFF_ALERT_PURPOSE,
+    stableId: payload.stableId,
+    // Topic broadcast: no single recipient, no inbox row.
+    targetId: ticketId,
+  });
+  if (claim !== "claimed") {
+    // duplicate (already paged) or ledger_unavailable (send withheld, exactly
+    // like the customer notification path).
+    return;
+  }
+  try {
+    await deliverAll();
+    await recordNotificationOutcome(STAFF_ALERT_PURPOSE, payload.stableId, {
+      outcome: "sent",
+      detail: "topic_fanout",
+    });
+  } catch (err) {
+    await recordNotificationOutcome(STAFF_ALERT_PURPOSE, payload.stableId, {
+      outcome: "failed",
+      detail: "topic_delivery_incomplete",
+    });
+    throw err;
+  }
 }
 
 /**

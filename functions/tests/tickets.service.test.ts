@@ -41,7 +41,7 @@ vi.mock("firebase-admin", () => {
   const FieldValue = {
     serverTimestamp: () => "MOCK_SERVER_TIMESTAMP",
     increment: (n: number) => n,
-    arrayUnion: (item: any) => [item],
+    arrayUnion: (...items: any[]) => items,
     delete: () => "MOCK_DELETE",
   };
   const firestoreFn: any = vi.fn(() => mockDb);
@@ -425,7 +425,7 @@ describe("addTicketMessage authz (Loop 57/58)", () => {
     ).rejects.toThrow(/outside your assigned branches/);
   });
 
-  it("does not reopen terminal tickets on message (timeline/updatedAt only)", async () => {
+  it("reopens a terminal ticket on a CUSTOMER reply, keeps the guard for staff", async () => {
     const resolution = { action: "full_refund", amount: 500, refundResult: { id: "rfnd_1" } };
     savedDocs["support_tickets/tk_resolved_msg"] = {
       customerId: "cust_1",
@@ -457,17 +457,28 @@ describe("addTicketMessage authz (Loop 57/58)", () => {
       caller: { uid: "staff_1", role: "branch_owner", branchIds: ["branch_a"] },
     });
 
-    for (const [ticketId, event, status] of [
-      ["tk_resolved_msg", customerEvent, "resolved"],
-      ["tk_closed_msg", staffEvent, "closed"],
-    ] as const) {
-      const saved = savedDocs[`support_tickets/${ticketId}`];
-      expect(saved.status).toBe(status);
-      expect(saved.resolution).toEqual(resolution);
-      expect(saved.lastActivityAt).toBe("prior-activity");
-      expect(saved.updatedAt).toBe("MOCK_SERVER_TIMESTAMP");
-      expect(saved.timeline).toEqual([event]);
-    }
+    // Customer reply: reopened so it re-enters the queue + SLA clock, with a
+    // timeline audit row; the stored resolution (money record) is preserved.
+    const reopened = savedDocs["support_tickets/tk_resolved_msg"];
+    expect(reopened.status).toBe("open");
+    expect(reopened.reopenedFrom).toBe("resolved");
+    expect(reopened.lastActivityAt).toBe("MOCK_SERVER_TIMESTAMP");
+    expect(reopened.resolution).toEqual(resolution);
+    expect(reopened.timeline).toHaveLength(2);
+    expect(reopened.timeline[0]).toEqual(customerEvent);
+    expect(reopened.timeline[1]).toMatchObject({
+      action: "ticket_reopened",
+      actorId: "cust_1",
+      actorRole: "customer",
+    });
+
+    // Staff reply on a terminal ticket: today's guard, unchanged.
+    const staffed = savedDocs["support_tickets/tk_closed_msg"];
+    expect(staffed.status).toBe("closed");
+    expect(staffed.lastActivityAt).toBe("prior-activity");
+    expect(staffed.resolution).toEqual(resolution);
+    expect(staffed.updatedAt).toBe("MOCK_SERVER_TIMESTAMP");
+    expect(staffed.timeline).toEqual([staffEvent]);
   });
 
   it("throws a clean not-found for missing tickets", async () => {
