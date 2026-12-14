@@ -243,7 +243,7 @@ beforeAll(async () => {
             success: "1",
             message: "Your order is saved.",
             restID: "res_kot_1",
-            clientOrderID: "whatever",
+            clientOrderID: "",
             orderID: "",
             code: 200,
           };

@@ -184,7 +184,14 @@ beforeAll(() => {
     const body = init?.body ? JSON.parse(String(init.body)) : null;
     fetchCalls.push({ url: String(url), init, body });
     if (fetchHandler) return fetchHandler(String(url), init);
-    return json(SANDBOX_ACK);
+    // The real vendor echoes the client reference and outlet it was sent;
+    // keeping the canned ack static would name a DIFFERENT ticket and is now
+    // correctly parked as manual_required.
+    return json({
+      ...SANDBOX_ACK,
+      clientOrderID: body?.clientorderID || "",
+      restID: body?.restID || "",
+    });
   }) as any;
 });
 
@@ -458,5 +465,114 @@ describe("POS cancel â€” disabled bridge", () => {
     expect(tick.manualRequiredCount).toBe(1);
     expect(fetchCalls).toHaveLength(1);
     expect(orderOf("ord_disabled").petpoojaCancelStatus).toBe("manual_required");
+  });
+});
+
+/**
+ * IDENTITY (audit 2026-12-14) — a `success:"1"` cancel ack must be bound to
+ * the ticket we sent. The vendor echoes ids without validating them, so a
+ * crossed/stale ack could mark the WRONG ticket cancelled while the real
+ * kitchen ticket stayed live.
+ *
+ * Conditional-on-present: an omitted echo is not evidence either way. A
+ * present contradiction is terminal `manual_required` with an alert, never
+ * `cancelled`.
+ */
+describe("POS cancel — the acknowledgement must identify the ticket", () => {
+  const REST = "31z58ciw0h";
+  const ackBody = (extra: Record<string, any> = {}) => ({
+    success: "1",
+    message: "Order status updated successfully.",
+    restID: REST,
+    orderID: "",
+    ...extra,
+  });
+
+  it("CONTROL: matching echoed ids still record cancelled", async () => {
+    seedOrder("ord_match", { petpoojaOrderId: "POS-MATCH" });
+    fetchHandler = () =>
+      json(
+        ackBody({
+          clientOrderID: "ord_match",
+          orderID: "POS-MATCH",
+        })
+      );
+
+    expect(await requestPetpoojaOrderCancel({ orderId: "ord_match" })).toBe("cancelled");
+    expect(orderOf("ord_match").petpoojaCancelStatus).toBe("cancelled");
+  });
+
+  it("a mismatched echoed POS order id goes manual_required, never cancelled", async () => {
+    seedOrder("ord_mismatch_pos", { petpoojaOrderId: "POS-1" });
+    fetchHandler = () =>
+      json(ackBody({ clientOrderID: "ord_mismatch_pos", orderID: "POS-OTHER" }));
+
+    expect(await requestPetpoojaOrderCancel({ orderId: "ord_mismatch_pos" })).toBe(
+      "manual_required"
+    );
+    expect(orderOf("ord_mismatch_pos").petpoojaCancelStatus).toBe("manual_required");
+    expect(String(orderOf("ord_mismatch_pos").petpoojaCancelSkippedReason)).toMatch(/by hand/i);
+    expect(fcm).toHaveLength(1);
+    expect(fcm[0].data.type).toBe("kot_cancel_failed");
+  });
+
+  it("a mismatched echoed clientOrderID goes manual_required", async () => {
+    seedOrder("ord_mismatch_client", { petpoojaOrderId: "POS-2" });
+    fetchHandler = () =>
+      json(ackBody({ clientOrderID: "ord_someone_else", orderID: "POS-2" }));
+
+    expect(await requestPetpoojaOrderCancel({ orderId: "ord_mismatch_client" })).toBe(
+      "manual_required"
+    );
+    expect(orderOf("ord_mismatch_client").petpoojaCancelStatus).toBe("manual_required");
+  });
+
+  it("a mismatched echoed restID goes manual_required", async () => {
+    seedOrder("ord_mismatch_rest", { petpoojaOrderId: "POS-3" });
+    fetchHandler = () =>
+      json(
+        ackBody({
+          clientOrderID: "ord_mismatch_rest",
+          orderID: "POS-3",
+          restID: "another_outlet",
+        })
+      );
+
+    expect(await requestPetpoojaOrderCancel({ orderId: "ord_mismatch_rest" })).toBe(
+      "manual_required"
+    );
+    expect(orderOf("ord_mismatch_rest").petpoojaCancelStatus).toBe("manual_required");
+  });
+
+  it("no stored POS id + our client id echoed as orderID is NOT proof", async () => {
+    seedOrder("ord_echo_client", {
+      petpoojaAcceptedNoId: true,
+      petpoojaStatus: "accepted_unconfirmed",
+    });
+    fetchHandler = () =>
+      json(
+        ackBody({
+          clientOrderID: "ord_echo_client",
+          orderID: "ord_echo_client",
+        })
+      );
+
+    expect(await requestPetpoojaOrderCancel({ orderId: "ord_echo_client" })).toBe(
+      "manual_required"
+    );
+    expect(orderOf("ord_echo_client").petpoojaCancelStatus).toBe("manual_required");
+  });
+
+  it("no stored POS id + empty echo keeps today's manual_required behaviour", async () => {
+    seedOrder("ord_empty_echo", {
+      petpoojaAcceptedNoId: true,
+      petpoojaStatus: "accepted_unconfirmed",
+    });
+    fetchHandler = () => json(ackBody({ clientOrderID: "", orderID: "" }));
+
+    expect(await requestPetpoojaOrderCancel({ orderId: "ord_empty_echo" })).toBe(
+      "manual_required"
+    );
+    expect(orderOf("ord_empty_echo").petpoojaCancelStatus).toBe("manual_required");
   });
 });

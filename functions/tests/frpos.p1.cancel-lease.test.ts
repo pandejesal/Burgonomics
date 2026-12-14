@@ -127,6 +127,8 @@ const ACK = {
   ok: true,
   message: "Order status updated successfully.",
   posOrderId: "",
+  clientOrderId: "",
+  restId: "",
 };
 
 const originalFetch = globalThis.fetch;
@@ -139,7 +141,6 @@ beforeAll(() => {
         success: "1",
         message: "Order status updated successfully.",
         restID: "31z58ciw0h",
-        clientOrderID: "ord_pushed",
         orderID: "",
         status: "-1",
       }),

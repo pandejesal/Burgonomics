@@ -72,6 +72,16 @@ export interface PosCancelAck {
   message: string;
   /** Echoed POS order id, when the vendor returns one. */
   posOrderId: string;
+  /** Echoed client reference (OUR order id), "" when the vendor omits it. */
+  clientOrderId: string;
+  /** Echoed outlet code, "" when the vendor omits it. */
+  restId: string;
+}
+
+/** A non-empty string form of an echoed vendor field, or "" when absent. */
+function echoedField(value: any): string {
+  if (value === null || value === undefined) return "";
+  return String(value).trim();
 }
 
 /**
@@ -80,15 +90,26 @@ export interface PosCancelAck {
  * Success is `success:"1"` / 1 / true (the documented shape, proven in the
  * sandbox). A body that ALSO says success "0"/0/false is a contradiction and is
  * NOT an acceptance — the same rule the KOT ack applies.
+ *
+ * The echoed ids are carried out verbatim (empty when absent) so the caller can
+ * bind the acknowledgement to the ticket it actually sent: the vendor echoes ids
+ * without validating them, so `success:"1"` alone proves nothing.
  */
 export function readPosCancelAck(body: any): PosCancelAck {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
-    return { ok: false, message: "unreadable acknowledgement body", posOrderId: "" };
+    return {
+      ok: false,
+      message: "unreadable acknowledgement body",
+      posOrderId: "",
+      clientOrderId: "",
+      restId: "",
+    };
   }
   const message =
     typeof body.message === "string" ? body.message.slice(0, 200) : "";
-  const posOrderId =
-    body.orderID != null && body.orderID !== "" ? String(body.orderID) : "";
+  const posOrderId = echoedField(body.orderID);
+  const clientOrderId = echoedField(body.clientOrderID);
+  const restId = echoedField(body.restID);
   const negative =
     body.success === "0" || body.success === 0 || body.success === false;
   // Official update_order_status response signals success as success:"1"/1/true.
@@ -103,11 +124,26 @@ export function readPosCancelAck(body: any): PosCancelAck {
       ok: false,
       message: "contradictory acknowledgement (refusal with a success status)",
       posOrderId,
+      clientOrderId,
+      restId,
     };
   }
-  if (negative) return { ok: false, message: message || "vendor refusal", posOrderId };
+  if (negative)
+    return {
+      ok: false,
+      message: message || "vendor refusal",
+      posOrderId,
+      clientOrderId,
+      restId,
+    };
   if (!positive) {
-    return { ok: false, message: message || "no recognised acknowledgement", posOrderId };
+    return {
+      ok: false,
+      message: message || "no recognised acknowledgement",
+      posOrderId,
+      clientOrderId,
+      restId,
+    };
   }
-  return { ok: true, message, posOrderId };
+  return { ok: true, message, posOrderId, clientOrderId, restId };
 }

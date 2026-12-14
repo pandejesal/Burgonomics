@@ -261,7 +261,7 @@ async function postPosCancel(
   orderId: string,
   order: any,
   reason?: string
-): Promise<PosCancelAck> {
+): Promise<{ ack: PosCancelAck; sentRestId: string }> {
   const branchId = typeof order?.branchId === "string" ? order.branchId : "";
   if (!branchId) {
     throw new PosCancelBlockedConfigurationError(
@@ -334,7 +334,9 @@ async function postPosCancel(
   if (!ack.ok) {
     throw new Error(`Petpooja cancel refused: ${ack.message}`.slice(0, 300));
   }
-  return ack;
+  // Carry the outlet we actually addressed so the ack can be bound to it: the
+  // vendor echoes `restID` without validating it.
+  return { ack, sentRestId: restId };
 }
 
 function cancelReasonClass(reason?: string): string {
@@ -399,13 +401,18 @@ function cancelledPatch(ack: PosCancelAck) {
  * that carried `orderID:""` does not prove OUR ticket closed. Never record
  * "cancelled" in that case: stop retrying and tell staff to cancel it in the
  * Petpooja dashboard.
+ *
+ * `reason` names the specific identity contradiction when there is one; the
+ * no-id case keeps its original copy.
  */
-function manualRequiredPatch(ack: PosCancelAck) {
+function manualRequiredPatch(ack: PosCancelAck, reason?: string) {
+  const detail = reason
+    ? `POS acknowledged the cancel but ${reason} — cancel this ticket in Petpooja by hand`
+    : "POS acknowledged the cancel without an order id — cancel this ticket in Petpooja by hand; the ack cannot prove which ticket closed";
   return {
     ...cancelledPatch(ack),
     petpoojaCancelStatus: "manual_required",
-    petpoojaCancelSkippedReason:
-      "POS acknowledged the cancel without an order id — cancel this ticket in Petpooja by hand; the ack cannot prove which ticket closed",
+    petpoojaCancelSkippedReason: detail.slice(0, 300),
   };
 }
 
@@ -414,11 +421,17 @@ function manualRequiredPatch(ack: PosCancelAck) {
  * lease it claimed. An interrupt/overlap can let another instance take over a
  * stale `processing` lease and send its own cancel; a late success from the old
  * instance must not clobber that newer state. Mirrors `recordCancelFailure`.
+ *
+ * IDENTITY (audit 2026-12-14): the ack must describe the ticket we sent.
+ * `sentRestId` is the outlet from the request body; the order document supplies
+ * our own id and the stored POS id. Any contradiction is `manual_required`
+ * (terminal, alerted), never `cancelled`.
  */
 export async function recordPosCancelSuccessIfOwned(
   orderId: string,
   ack: PosCancelAck,
-  claimedAtMs: number
+  claimedAtMs: number,
+  sentRestId: string = ""
 ): Promise<"recorded" | "manual_required" | "skipped"> {
   const ref = db.collection("orders").doc(orderId);
   if (!db || typeof (db as any).runTransaction !== "function") {
@@ -432,10 +445,34 @@ export async function recordPosCancelSuccessIfOwned(
       if (!order) return "skipped" as const;
       if (String(order.petpoojaCancelStatus || "") !== "processing") return "skipped" as const;
       if (numberField(order.petpoojaCancelClaimedAt) !== claimedAtMs) return "skipped" as const;
-      // Identity proof: a stored POS order id, or one echoed in the ack. The
-      // vendor's ack for a body with orderID:"" is not proof.
+
       const storedPosId = String(order.petpoojaOrderId || "").trim();
       const echoedPosId = String(ack.posOrderId || "").trim();
+      const echoedClientId = String(ack.clientOrderId || "").trim();
+      const echoedRestId = String(ack.restId || "").trim();
+      const expectedRestId = String(sentRestId || "").trim();
+
+      // Conditional-on-present: the vendor may omit any echo, and an absent
+      // value is not evidence either way. Only a PRESENT contradiction counts.
+      let identityProblem = "";
+      if (echoedClientId && echoedClientId !== orderId) {
+        identityProblem = `it names client order ${echoedClientId.slice(0, 64)} instead of ${orderId.slice(0, 64)}`;
+      } else if (echoedRestId && expectedRestId && echoedRestId !== expectedRestId) {
+        identityProblem = `it names outlet ${echoedRestId.slice(0, 64)} instead of ${expectedRestId.slice(0, 64)}`;
+      } else if (storedPosId && echoedPosId && echoedPosId !== storedPosId) {
+        identityProblem = `it names POS order ${echoedPosId.slice(0, 64)} but this ticket is ${storedPosId.slice(0, 64)}`;
+      } else if (!storedPosId && echoedPosId && echoedPosId === orderId) {
+        // Documented safeguard: the vendor echoes our client reference into
+        // `orderID` without validating it. That is NOT proof a ticket closed.
+        identityProblem = "it echoes our client reference as the POS order id, which cannot prove which ticket closed";
+      }
+      if (identityProblem) {
+        tx.set(ref, manualRequiredPatch(ack, identityProblem), { merge: true });
+        return "manual_required" as const;
+      }
+
+      // Identity proof: a stored POS order id, or a different POS id echoed in
+      // the ack. The vendor's ack for a body with orderID:"" is not proof.
       if (!storedPosId && !echoedPosId) {
         tx.set(ref, manualRequiredPatch(ack), { merge: true });
         return "manual_required" as const;
@@ -761,19 +798,24 @@ export async function requestPetpoojaOrderCancel(
 
     const branchId = typeof claim.order?.branchId === "string" ? claim.order.branchId : "";
     try {
-      const ack = await postPosCancel(orderId, claim.order, reason);
+      const { ack, sentRestId } = await postPosCancel(orderId, claim.order, reason);
       // P1: write the result only if we STILL own the lease we claimed. The
       // vendor cancel is idempotent, so another instance taking over is safe;
       // clobbering its newer state with our late ack is not.
-      const recorded = await recordPosCancelSuccessIfOwned(orderId, ack, claim.claimedAtMs);
+      const recorded = await recordPosCancelSuccessIfOwned(
+        orderId,
+        ack,
+        claim.claimedAtMs,
+        sentRestId
+      );
       if (recorded === "manual_required") {
         logger.warn(
-          `[Petpooja Cancel] Order ${orderId}: POS ack carried no order id — staff must cancel it in Petpooja`
+          `[Petpooja Cancel] Order ${orderId}: the POS ack cannot be bound to this ticket — staff must cancel it in Petpooja`
         );
         await alertCancelUndelivered(
           orderId,
           branchId,
-          "Petpooja accepted the cancel without an order id. Cancel this ticket in the Petpooja dashboard by hand."
+          "Petpooja acknowledged the cancel without proving which ticket it closed. Cancel this ticket in the Petpooja dashboard by hand."
         );
         return "manual_required";
       }

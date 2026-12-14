@@ -307,6 +307,57 @@ function kotInBandRefusalMessage(body: any): string | null {
   return (message || "refused by POS server").slice(0, 200);
 }
 
+/** A non-empty string form of a vendor field, or "" when absent/empty. */
+function ackField(value: any): string {
+  if (value === null || value === undefined) return "";
+  return String(value).trim();
+}
+
+/**
+ * ACK IDENTITY (audit 2026-12-14): a success-shaped acknowledgement is only
+ * trusted when it describes the ticket WE sent. The vendor legitimately omits
+ * echoes on some responses, so validation is conditional-on-present: an
+ * absent/empty `clientOrderID`, `restID` or `code` proves nothing and must
+ * keep the existing acceptance behaviour. A PRESENT value that contradicts
+ * the request does prove the ack is not about our ticket.
+ *
+ * Mirrors the stock path's contradiction veto (item86ingSync.ts): a body that
+ * says success while carrying an HTTP-style failure code, a failed status, or
+ * another order/outlet's echo is parked for reconciliation, never recorded as
+ * `synced` (which would stop every retry while the real ticket stayed live).
+ *
+ * Returns a bounded, operator-facing reason, or null when the ack is
+ * consistent with the ticket we sent.
+ */
+function kotAckIdentityProblem(
+  body: any,
+  expected: { orderId: string; restId: string }
+): string | null {
+  const rawCode = (body as any)?.code;
+  const numericCode =
+    typeof rawCode === "number"
+      ? rawCode
+      : typeof rawCode === "string" && rawCode.trim() !== ""
+        ? Number(rawCode.trim())
+        : Number.NaN;
+  if (Number.isFinite(numericCode) && numericCode >= 400) {
+    return `The POS acknowledgement carried code ${numericCode} alongside a success flag — the KOT may already be at the kitchen`;
+  }
+  const status = ackField((body as any)?.status).toLowerCase();
+  if (status === "failed" || status === "error") {
+    return `The POS acknowledgement carried status "${ackField((body as any)?.status)}" alongside a success flag — the KOT may already be at the kitchen`;
+  }
+  const clientOrderId = ackField((body as any)?.clientOrderID);
+  if (clientOrderId && clientOrderId !== expected.orderId) {
+    return `The POS acknowledged client order ${clientOrderId.slice(0, 64)} instead of ${expected.orderId.slice(0, 64)} — the KOT may already be at the kitchen`;
+  }
+  const restId = ackField((body as any)?.restID);
+  if (restId && restId !== expected.restId) {
+    return `The POS acknowledged outlet ${restId.slice(0, 64)} instead of ${expected.restId.slice(0, 64)} — the KOT may already be at the kitchen`;
+  }
+  return null;
+}
+
 /**
  * Astra Finding 2 — what a previously persisted SEND claim proves.
  *
@@ -2190,6 +2241,12 @@ async function resolvePetpoojaKotAmbiguityInternal(
                 ...evidence,
                 petpoojaStatus: "pending_retry",
                 petpoojaSyncStatus: "pending_retry",
+                // OPERATOR-AUTHORISED ATTEMPT: the same fresh budget the
+                // ambiguous-POST retry lane above grants. Without this, the
+                // scheduler's "exhausted" check (which runs before the due
+                // check) dead-letters the very row an operator just asked to
+                // push. A failure of THIS attempt starts counting again from 1.
+                petpoojaRetryCount: 0,
                 kotSyncFailed: false,
                 // The dedupe this state relied on is now explicitly lifted by a
                 // human. Written as `false`/`null`, never `undefined`.
@@ -2989,6 +3046,22 @@ export async function pushOrderToPetpooja(
     // ambiguous rather than accepted or retried.
     const ok =
       result.success === "1" || result.success === 1 || result.success === true;
+
+    // ACK IDENTITY (audit 2026-12-14): `success:"1"` alone does not prove the
+    // ack describes OUR ticket. The vendor may echo a failure code, a failed
+    // status, or another order/outlet, and accepting that as `synced` marks the
+    // WRONG POS ticket while the real kitchen ticket stays live. Only a
+    // success-shaped ack is vetoed here: a refusal keeps the existing retry
+    // policy below. Absent/empty echoes are accepted exactly as before.
+    if (ok) {
+      const identityProblem = kotAckIdentityProblem(result, {
+        orderId,
+        restId: String(resId),
+      });
+      if (identityProblem) {
+        throw markKotAmbiguous(new Error(identityProblem), identityProblem);
+      }
+    }
 
     // An ack WITHOUT an order id confirms network relay acceptance by the POS server.
     // Petpooja's sandbox answers {"success":"1","message":"Your order is

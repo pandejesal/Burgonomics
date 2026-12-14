@@ -256,8 +256,12 @@ describe("Petpooja KOT push — duplicate-push race (finding 4)", () => {
       json: async () => ({
         success: "1",
         message: "Your order is saved.",
-        restID: "31z58ciw0h",
-        clientOrderID: "bgx_items_tax_1",
+        restID: "res_k1",
+        // Echoes THIS ticket's client reference and outlet. The audit
+        // (2026-12-14) made a present-but-mismatching echo an ambiguous park,
+        // so a captured response from another order/outlet can no longer
+        // stand in as proof for this one.
+        clientOrderID: "kot_1",
         orderID: "",
         code: 200,
       }),

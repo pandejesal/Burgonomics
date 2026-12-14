@@ -151,6 +151,7 @@ import { retryPendingPetpoojaOrdersWorker } from "../src/modules/petpooja/petpoo
 import { posPendingAlertsWorker } from "../src/modules/petpooja/posPendingAlerts";
 import { dispatchFCM } from "../src/modules/notifications/fcm.service";
 import { config } from "../src/config/env";
+import { PETPOOJA_MAX_RETRY_ATTEMPTS } from "../src/modules/petpooja/retryBackoff";
 
 const BRANCH = "branch_k1x";
 const MINUTE = 60_000;
@@ -455,6 +456,52 @@ describe("P1-K staff resolve path for an ambiguous KOT", () => {
     // Idempotent: the same paid order never posts twice.
     expect(await pushOrderToPetpooja("ord_resolve_retry")).toBe(true);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("an operator-authorised retry gets a fresh retry budget instead of dead-lettering", async () => {
+    // The acceptance-dedupe retry lane (unlike the ambiguous-POST lane) used to
+    // leave the spent count in place. The scheduler checks "exhausted" BEFORE
+    // "due", so the first failure after the operator's retry landed at count 6
+    // and was dead-lettered on the next tick.
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.now());
+    seedOrder("ord_resolve_retry_budget", {
+      paymentStatus: "completed",
+      petpoojaStatus: "reconciliation_required",
+      petpoojaSyncStatus: "reconciliation_required",
+      petpoojaAmbiguousProcessing: true,
+      petpoojaAcceptedNoId: true,
+      kotSyncFailed: true,
+      petpoojaRetryCount: PETPOOJA_MAX_RETRY_ATTEMPTS + 1,
+      lastPetpoojaError: "fetch failed",
+    });
+
+    // The inline push this decision authorises hits a pre-send transport
+    // error: retryable, so it must schedule attempt 1, not dead-letter 6.
+    fetchMock.mockRejectedValueOnce(transportError("ECONNREFUSED"));
+    const result = await resolvePetpoojaKotAmbiguity(
+      "ord_resolve_retry_budget",
+      "retry",
+      staff
+    );
+    expect(result).toMatchObject({ resolved: "retry" });
+
+    const afterFailure = savedDocs["orders/ord_resolve_retry_budget"];
+    expect(afterFailure.petpoojaRetryCount).toBe(1);
+    expect(afterFailure.petpoojaStatus).toBe("pending_retry");
+
+    // Due again: the worker gets exactly one fresh push, not a dead letter.
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({ success: "1", orderID: "pp_budget_fresh" }),
+    });
+    vi.setSystemTime(Number(afterFailure.petpoojaNextRetryAtMs) + 1);
+    const tick = await retryPendingPetpoojaOrdersWorker();
+    expect(tick.retriedCount).toBe(1);
+    expect(savedDocs["orders/ord_resolve_retry_budget"].petpoojaOrderId).toBe(
+      "pp_budget_fresh"
+    );
   });
 
   it("refuses a caller from another branch", async () => {
@@ -2070,5 +2117,120 @@ describe("Astra F3 — a terminal order is never sent a KOT", () => {
       p.startsWith("dev_error_snapshots/")
     );
     expect(snapshots).toHaveLength(0);
+  });
+});
+
+/**
+ * ACK IDENTITY (audit 2026-12-14) — a success-shaped KOT ack is only trusted
+ * when it describes the ticket we sent.
+ *
+ * `success:"1"` alone used to be enough, even when the same body carried
+ * `code:500`, `status:"failed"`, or an echo naming another order/outlet. That
+ * recorded the WRONG POS ticket as `synced` (retries stop) while the real
+ * kitchen ticket stayed live. The stock path already vetoes the same
+ * contradictions (item86ingSync.ts).
+ *
+ * Conditional-on-present: the vendor legitimately omits echoes on some
+ * responses, so an ABSENT/EMPTY `clientOrderID`/`restID` must still be accepted.
+ * Only a present, non-empty, contradicting value parks.
+ */
+describe("Ack identity — a success-shaped KOT ack must describe the ticket we sent", () => {
+  const ORDER = "ord_ack_identity";
+
+  const ack = (extra: Record<string, any> = {}) => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      success: "1",
+      message: "Your order is saved.",
+      restID: "res_k1x",
+      clientOrderID: ORDER,
+      orderID: "pp_identity_1",
+      code: 200,
+      ...extra,
+    }),
+  });
+
+  /** Park contract: reconciliation_required, nothing accepted, no retry burn. */
+  async function expectIdentityPark(orderId: string) {
+    expect(await pushOrderToPetpooja(orderId)).toBe(false);
+
+    const doc = savedDocs[`orders/${orderId}`];
+    expect(doc.petpoojaStatus).toBe("reconciliation_required");
+    expect(doc.petpoojaSyncStatus).toBe("reconciliation_required");
+    expect(doc.petpoojaAmbiguousProcessing).toBe(true);
+    expect(doc.kotSyncFailed).toBe(true);
+    expect(doc.petpoojaRetryCount).toBeUndefined();
+    // Never recorded as accepted, in either shape.
+    expect(doc.petpoojaOrderId).toBeUndefined();
+    expect(doc.petpoojaAcceptedNoId).toBeUndefined();
+    expect(doc.kotPrinted).toBeUndefined();
+    expect(doc.petpoojaPushClaimedAt).toBeNull();
+    expect(doc.petpoojaClaimedAt).toBeNull();
+
+    // One POST only: the worker never re-sends an ack it could not trust.
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const tick = await retryPendingPetpoojaOrdersWorker();
+    expect(tick.retriedCount).toBe(0);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  }
+
+  it("CONTROL: a matching echo is still recorded as synced", async () => {
+    seedOrder(ORDER);
+    fetchMock.mockResolvedValueOnce(ack());
+
+    expect(await pushOrderToPetpooja(ORDER)).toBe(true);
+    const doc = savedDocs[`orders/${ORDER}`];
+    expect(doc.petpoojaStatus).toBe("synced");
+    expect(doc.petpoojaOrderId).toBe("pp_identity_1");
+    expect(doc.petpoojaAmbiguousProcessing).toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("CONTROL: an empty/absent echo is still accepted exactly as before", async () => {
+    seedOrder(ORDER);
+    fetchMock.mockResolvedValueOnce(
+      ack({ restID: "", clientOrderID: "", orderID: "pp_empty_echo" })
+    );
+
+    expect(await pushOrderToPetpooja(ORDER)).toBe(true);
+    const doc = savedDocs[`orders/${ORDER}`];
+    expect(doc.petpoojaStatus).toBe("synced");
+    expect(doc.petpoojaOrderId).toBe("pp_empty_echo");
+  });
+
+  it("parks when clientOrderID names another order", async () => {
+    seedOrder(ORDER);
+    fetchMock.mockResolvedValueOnce(ack({ clientOrderID: "ord_someone_else" }));
+
+    await expectIdentityPark(ORDER);
+  });
+
+  it("parks when restID names another outlet", async () => {
+    seedOrder(ORDER);
+    fetchMock.mockResolvedValueOnce(ack({ restID: "res_another_outlet" }));
+
+    await expectIdentityPark(ORDER);
+  });
+
+  it("parks when success:'1' carries code 500", async () => {
+    seedOrder(ORDER);
+    fetchMock.mockResolvedValueOnce(ack({ code: 500 }));
+
+    await expectIdentityPark(ORDER);
+  });
+
+  it("parks when success:'1' carries a numeric-string code '500'", async () => {
+    seedOrder(ORDER);
+    fetchMock.mockResolvedValueOnce(ack({ code: "500" }));
+
+    await expectIdentityPark(ORDER);
+  });
+
+  it("parks when success:'1' carries status:'failed'", async () => {
+    seedOrder(ORDER);
+    fetchMock.mockResolvedValueOnce(ack({ status: "failed" }));
+
+    await expectIdentityPark(ORDER);
   });
 });

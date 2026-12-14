@@ -344,7 +344,7 @@ describe("F3 — POS ACK + failed acceptance write", () => {
   it("an ID-less ack whose write fails also parks reconciliation_required and dedupes", async () => {
     seedOrder("ord_f3_noid");
     fetchMock.mockResolvedValueOnce(
-      posAck({ restID: "31z58ciw0h", clientOrderID: "ord_f3_noid", orderID: "", code: 200 })
+      posAck({ restID: "res_pos_1", clientOrderID: "ord_f3_noid", orderID: "", code: 200 })
     );
     hooks.failNextAcceptanceWrite = true;
 
