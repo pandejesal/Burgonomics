@@ -468,9 +468,10 @@ describe("addTicketMessage authz (Loop 57/58)", () => {
     expect(reopened.reopenedFrom).toBe("resolved");
     expect(reopened.lastActivityAt).toBe("MOCK_SERVER_TIMESTAMP");
     expect(reopened.resolution).toEqual(resolution);
-    // A new activity cycle: the branch reminder can fire again and the old
-    // escalation-alert-sent markers cannot suppress the next alert.
-    expect(reopened.branchReminderSent).toBe(false);
+    // The reopen itself pages staff and re-bases the escalation clock, so the
+    // one-time createdAt-based branch reminder stays consumed (no stale page);
+    // the old escalation-alert-sent markers cannot suppress the next alert.
+    expect(reopened.branchReminderSent).toBe(true);
     expect(reopened.escalationAlertSentEventId).toBeNull();
     expect(reopened.lastEscalationAlertSentAt).toBeNull();
     expect(reopened.timeline).toHaveLength(2);
@@ -513,7 +514,7 @@ describe("addTicketMessage authz (Loop 57/58)", () => {
     // status matches it (no `open` ticket carrying a high tier).
     expect(reopened.assignedTo.tier).toBe("brand_support");
     expect(reopened.status).toBe("escalated");
-    expect(reopened.branchReminderSent).toBe(false);
+    expect(reopened.branchReminderSent).toBe(true);
   });
 
   it("throws a clean not-found for missing tickets", async () => {

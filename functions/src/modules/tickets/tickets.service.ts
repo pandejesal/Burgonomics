@@ -708,12 +708,15 @@ function buildTicketMessageWrite(params: {
   if (reopen) {
     payload.reopenedAt = FieldValue.serverTimestamp();
     payload.reopenedFrom = params.liveTicket.status;
-    // A new activity cycle: the 60-minute branch reminder must be able to fire
-    // again (the scheduler requires the flag to be exactly `false`), and the
-    // alert-sent markers from the previous cycle must not stand as if the new
-    // activity had already been alerted. A pending (undelivered) escalation
+    // Mark the one-time branch reminder as already consumed: the reopen itself
+    // pages staff (pendingCustomerReplyAlertId below) and the escalation clock
+    // restarts from lastActivityAt. Leaving it armed would let the scheduler's
+    // createdAt-based first reminder fire a stale "open for over 60 mins" page
+    // on the next tick for an old ticket that was just answered.
+    // The alert-sent markers from the previous cycle must not stand as if the
+    // new activity had already been alerted. A pending (undelivered) escalation
     // alert is intentionally left in place: its retry still owes a page.
-    payload.branchReminderSent = false;
+    payload.branchReminderSent = true;
     payload.escalationAlertSentEventId = null;
     payload.lastEscalationAlertSentAt = null;
   }

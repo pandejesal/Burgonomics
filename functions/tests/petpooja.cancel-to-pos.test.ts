@@ -502,6 +502,21 @@ describe("POS cancel — the acknowledgement must identify the ticket", () => {
     expect(orderOf("ord_match").petpoojaCancelStatus).toBe("cancelled");
   });
 
+  it("CONTROL: a case-only echo difference still records cancelled", async () => {
+    seedOrder("ord_case_echo", { petpoojaOrderId: "POS-CASE" });
+    fetchHandler = () =>
+      json(
+        ackBody({
+          clientOrderID: "ORD_CASE_ECHO",
+          orderID: "pos-case",
+          restID: REST.toUpperCase(),
+        })
+      );
+
+    expect(await requestPetpoojaOrderCancel({ orderId: "ord_case_echo" })).toBe("cancelled");
+    expect(orderOf("ord_case_echo").petpoojaCancelStatus).toBe("cancelled");
+  });
+
   it("a mismatched echoed POS order id goes manual_required, never cancelled", async () => {
     seedOrder("ord_mismatch_pos", { petpoojaOrderId: "POS-1" });
     fetchHandler = () =>

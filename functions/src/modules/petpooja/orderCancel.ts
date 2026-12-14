@@ -463,7 +463,7 @@ export async function recordPosCancelSuccessIfOwned(
         identityProblem = `it names client order ${echoedClientId.slice(0, 64)} instead of ${orderId.slice(0, 64)}`;
       } else if (echoedRestId && expectedRestId && !sameIdentity(echoedRestId, expectedRestId)) {
         identityProblem = `it names outlet ${echoedRestId.slice(0, 64)} instead of ${expectedRestId.slice(0, 64)}`;
-      } else if (storedPosId && echoedPosId && echoedPosId !== storedPosId) {
+      } else if (storedPosId && echoedPosId && !sameIdentity(echoedPosId, storedPosId)) {
         identityProblem = `it names POS order ${echoedPosId.slice(0, 64)} but this ticket is ${storedPosId.slice(0, 64)}`;
       } else if (!storedPosId && echoedPosId && sameIdentity(echoedPosId, orderId)) {
         // Documented safeguard: the vendor echoes our client reference into
