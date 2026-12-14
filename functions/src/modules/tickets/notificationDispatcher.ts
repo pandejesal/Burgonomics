@@ -3,6 +3,7 @@ import { TRUSTED_SERVER_ACTOR } from "../notifications/sendGate";
 import { truncatePushText, buildParityExtras } from "../notifications/templates";
 import {
   claimNotificationAttempt,
+  reclaimFailedNotificationAttempt,
   recordNotificationOutcome,
   STAFF_ALERT_PURPOSE,
 } from "./supportNotifications";
@@ -11,6 +12,21 @@ export type EscalationLevelCode = "L1_STORE" | "L2_REGIONAL" | "L3_EXECUTIVE";
 
 /** Alert flavour: an escalation transition or a customer reply needing staff. */
 export type TicketStaffAlertKind = "escalation" | "customer_reply";
+
+/**
+ * What one alert dispatch proved.
+ *
+ * `sent` = this call delivered the whole fan-out; `already_sent` = the shared
+ * ledger records a previous full delivery; `unresolved` = a ledger record
+ * exists but does not prove delivery (withheld, never re-sent); and
+ * `ledger_unavailable` = the claim could not be written, so nothing was sent.
+ * Callers that hold a retry marker clear it only for `sent`/`already_sent`.
+ */
+export type TicketStaffAlertOutcome =
+  | "sent"
+  | "already_sent"
+  | "unresolved"
+  | "ledger_unavailable";
 
 export interface TicketAlertPayload {
   ticketId: string;
@@ -28,6 +44,12 @@ export interface TicketAlertPayload {
    * the shared `notification_dispatch` ledger.
    */
   stableId?: string;
+  /**
+   * Retry mode (scheduler): a ledger record whose outcome is `failed` may be
+   * re-claimed exactly once, because a failed all-or-nothing fan-out delivered
+   * nothing. Any other recorded outcome is never re-sent.
+   */
+  retryFailed?: boolean;
 }
 
 /**
@@ -114,7 +136,9 @@ function staffAlertCopy(
  * one team was silently unpaged. With a `stableId` the alert is claimed in the
  * shared dispatch ledger BEFORE any send, so a retry cannot double-page.
  */
-export async function dispatchTicketEscalationAlert(payload: TicketAlertPayload): Promise<void> {
+export async function dispatchTicketEscalationAlert(
+  payload: TicketAlertPayload
+): Promise<TicketStaffAlertOutcome> {
   const { ticketId, ticketNumber, branchId, escalationLevel, reason } = payload;
   const kind: TicketStaffAlertKind = payload.kind ?? "escalation";
   const { title, body } = staffAlertCopy(kind, escalationLevel, ticketNumber, branchId);
@@ -198,7 +222,7 @@ export async function dispatchTicketEscalationAlert(payload: TicketAlertPayload)
 
   if (!payload.stableId) {
     await deliverAll();
-    return;
+    return "sent";
   }
 
   const claim = await claimNotificationAttempt({
@@ -207,10 +231,21 @@ export async function dispatchTicketEscalationAlert(payload: TicketAlertPayload)
     // Topic broadcast: no single recipient, no inbox row.
     targetId: ticketId,
   });
-  if (claim !== "claimed") {
-    // duplicate (already paged) or ledger_unavailable (send withheld, exactly
-    // like the customer notification path).
-    return;
+  if (claim === "ledger_unavailable") {
+    // Send withheld, exactly like the customer notification path.
+    return "ledger_unavailable";
+  }
+  if (claim === "duplicate") {
+    if (!payload.retryFailed) return "unresolved";
+    // A FAILED fan-out delivered nothing, so exactly one retry may re-open it;
+    // a sent/pending record must never be re-sent (that would page twice).
+    const retry = await reclaimFailedNotificationAttempt(
+      STAFF_ALERT_PURPOSE,
+      payload.stableId
+    );
+    if (retry === "already_sent") return "already_sent";
+    if (retry === "ledger_unavailable") return "ledger_unavailable";
+    if (retry !== "claimed") return "unresolved";
   }
   try {
     await deliverAll();
@@ -218,6 +253,7 @@ export async function dispatchTicketEscalationAlert(payload: TicketAlertPayload)
       outcome: "sent",
       detail: "topic_fanout",
     });
+    return "sent";
   } catch (err) {
     await recordNotificationOutcome(STAFF_ALERT_PURPOSE, payload.stableId, {
       outcome: "failed",

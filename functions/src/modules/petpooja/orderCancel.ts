@@ -451,17 +451,21 @@ export async function recordPosCancelSuccessIfOwned(
       const echoedClientId = String(ack.clientOrderId || "").trim();
       const echoedRestId = String(ack.restId || "").trim();
       const expectedRestId = String(sentRestId || "").trim();
+      // Vendor echoes may differ only by case; identity comparisons are
+      // case-insensitive (trimmed above), while messages keep the raw value.
+      const sameIdentity = (a: string, b: string) =>
+        a.toLowerCase() === b.toLowerCase();
 
       // Conditional-on-present: the vendor may omit any echo, and an absent
       // value is not evidence either way. Only a PRESENT contradiction counts.
       let identityProblem = "";
-      if (echoedClientId && echoedClientId !== orderId) {
+      if (echoedClientId && !sameIdentity(echoedClientId, orderId)) {
         identityProblem = `it names client order ${echoedClientId.slice(0, 64)} instead of ${orderId.slice(0, 64)}`;
-      } else if (echoedRestId && expectedRestId && echoedRestId !== expectedRestId) {
+      } else if (echoedRestId && expectedRestId && !sameIdentity(echoedRestId, expectedRestId)) {
         identityProblem = `it names outlet ${echoedRestId.slice(0, 64)} instead of ${expectedRestId.slice(0, 64)}`;
       } else if (storedPosId && echoedPosId && echoedPosId !== storedPosId) {
         identityProblem = `it names POS order ${echoedPosId.slice(0, 64)} but this ticket is ${storedPosId.slice(0, 64)}`;
-      } else if (!storedPosId && echoedPosId && echoedPosId === orderId) {
+      } else if (!storedPosId && echoedPosId && sameIdentity(echoedPosId, orderId)) {
         // Documented safeguard: the vendor echoes our client reference into
         // `orderID` without validating it. That is NOT proof a ticket closed.
         identityProblem = "it echoes our client reference as the POS order id, which cannot prove which ticket closed";

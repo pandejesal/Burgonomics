@@ -228,7 +228,14 @@ async function branchIdsByPetpoojaStoreId(
   // which form the vendor sends; the uniqueness guard below must see both.
   const runField = async (field: "petpoojaStoreId" | "petpoojaRestId"): Promise<string[]> => {
     const run = async (ordered: boolean): Promise<string[]> => {
-      let query: any = col.where(field, "==", wanted);
+      // The two field queries are spelled out literally, one per field: the
+      // deploy preflight (scripts/verify-firestore-indexes.mjs) reads literal
+      // `.where(...).orderBy(...)` pairs, and a variable field hides both
+      // shapes from it. Behaviour is identical to the former loop.
+      let query: any =
+        field === "petpoojaStoreId"
+          ? col.where("petpoojaStoreId", "==", wanted)
+          : col.where("petpoojaRestId", "==", wanted);
       if (ordered && typeof query?.orderBy === "function") query = query.orderBy("branchId");
       if (typeof query?.limit === "function") query = query.limit(2);
       const snap = await query.get();

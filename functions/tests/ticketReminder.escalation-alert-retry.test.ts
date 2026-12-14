@@ -174,6 +174,7 @@ vi.mock("../src/modules/notifications/templates", () => ({
 
 import {
   checkTicketInactivityReminders,
+  pendingCustomerReplyAlert,
   pendingEscalationAlert,
 } from "../src/modules/tickets/ticketReminder.scheduler";
 
@@ -356,5 +357,90 @@ describe("escalation alert retry (pending marker split from timeline idempotency
     expect(doc.assignedTo.tier).toBe("brand_support");
     expect(doc.timeline).toHaveLength(1);
     expect(doc.pendingEscalationAlertId).toBeNull();
+  });
+});
+
+/**
+ * A customer reply's staff page is dispatched after the message commits and is
+ * fire-once. The message transaction now stamps `pendingCustomerReplyAlertId`,
+ * and the scheduler retries it through the same ledger: a recorded FAILED
+ * fan-out (which delivered nothing) may be re-opened once; a recorded SENT one
+ * is never re-sent.
+ */
+describe("customer-reply staff alert retry", () => {
+  const REPLY_JOB = "msg_reply_retry_1";
+
+  const seedReplyTicket = (id: string, over: Record<string, any> = {}) =>
+    seedTicket(id, {
+      status: "open",
+      assignedTo: { tier: "branch" },
+      createdAt: new Date(now - 10 * MIN).toISOString(),
+      lastActivityAt: new Date(now - 10 * MIN).toISOString(),
+      pendingCustomerReplyAlertId: REPLY_JOB,
+      ...over,
+    });
+
+  const seedLedger = (outcome: string) => {
+    savedDocs[`notification_dispatch/staffAlerts:${REPLY_JOB}`] = {
+      purpose: "staffAlerts",
+      stableId: REPLY_JOB,
+      targetId: "tk_reply_retry",
+      outcome,
+    };
+  };
+
+  const replyCalls = () =>
+    alertState.calls.filter((c) => c.data?.type === "ticket_customer_reply");
+
+  beforeEach(() => {
+    for (const key of Object.keys(savedDocs)) delete savedDocs[key];
+    alertState.calls = [];
+    alertState.mode = "success";
+  });
+
+  it("parses the marker and ignores empty values", () => {
+    expect(pendingCustomerReplyAlert({})).toBeNull();
+    expect(pendingCustomerReplyAlert({ pendingCustomerReplyAlertId: "" })).toBeNull();
+    expect(
+      pendingCustomerReplyAlert({ pendingCustomerReplyAlertId: REPLY_JOB })
+    ).toBe(REPLY_JOB);
+  });
+
+  it("retries a failed dispatch, clears the marker, and does not send twice", async () => {
+    seedReplyTicket("tk_reply_retry");
+    seedLedger("failed");
+
+    await checkTicketInactivityReminders();
+    expect(replyCalls()).toHaveLength(1);
+    expect(savedDocs["support_tickets/tk_reply_retry"].pendingCustomerReplyAlertId).toBeNull();
+    expect(savedDocs[`notification_dispatch/staffAlerts:${REPLY_JOB}`].outcome).toBe("sent");
+
+    await checkTicketInactivityReminders();
+    expect(replyCalls()).toHaveLength(1);
+  });
+
+  it("never re-pages when the ledger already records a sent alert", async () => {
+    seedReplyTicket("tk_reply_retry");
+    seedLedger("sent");
+
+    await checkTicketInactivityReminders();
+    expect(replyCalls()).toHaveLength(0);
+    expect(savedDocs["support_tickets/tk_reply_retry"].pendingCustomerReplyAlertId).toBeNull();
+  });
+
+  it("keeps the marker when the retry fails again", async () => {
+    seedReplyTicket("tk_reply_retry");
+    seedLedger("failed");
+    alertState.mode = "reject";
+
+    await checkTicketInactivityReminders();
+    expect(replyCalls()).toHaveLength(1);
+    expect(savedDocs["support_tickets/tk_reply_retry"].pendingCustomerReplyAlertId).toBe(REPLY_JOB);
+    expect(savedDocs[`notification_dispatch/staffAlerts:${REPLY_JOB}`].outcome).toBe("failed");
+
+    alertState.mode = "success";
+    await checkTicketInactivityReminders();
+    expect(replyCalls()).toHaveLength(2);
+    expect(savedDocs["support_tickets/tk_reply_retry"].pendingCustomerReplyAlertId).toBeNull();
   });
 });

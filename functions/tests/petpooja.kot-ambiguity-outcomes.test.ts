@@ -2187,6 +2187,32 @@ describe("Ack identity — a success-shaped KOT ack must describe the ticket we 
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  it("accepts a CASE-ONLY echo of the outlet and client order id", async () => {
+    seedOrder(ORDER);
+    fetchMock.mockResolvedValueOnce(
+      ack({
+        restID: "RES_K1X",
+        clientOrderID: ORDER.toUpperCase(),
+        orderID: "pp_case_echo",
+      })
+    );
+
+    expect(await pushOrderToPetpooja(ORDER)).toBe(true);
+    const doc = savedDocs[`orders/${ORDER}`];
+    expect(doc.petpoojaStatus).toBe("synced");
+    expect(doc.petpoojaOrderId).toBe("pp_case_echo");
+    expect(doc.petpoojaAmbiguousProcessing).toBeUndefined();
+  });
+
+  it("still parks when the echo differs beyond case", async () => {
+    seedOrder(ORDER);
+    fetchMock.mockResolvedValueOnce(
+      ack({ restID: "RES_K1X_OTHER", clientOrderID: ORDER.toUpperCase() })
+    );
+
+    await expectIdentityPark(ORDER);
+  });
+
   it("CONTROL: an empty/absent echo is still accepted exactly as before", async () => {
     seedOrder(ORDER);
     fetchMock.mockResolvedValueOnce(

@@ -433,6 +433,10 @@ describe("addTicketMessage authz (Loop 57/58)", () => {
       status: "resolved",
       resolution,
       lastActivityAt: "prior-activity",
+      assignedTo: { tier: "branch" },
+      branchReminderSent: true,
+      escalationAlertSentEventId: "auto_esc_old_branch_brand_support",
+      lastEscalationAlertSentAt: "prior-alert",
     };
     savedDocs["support_tickets/tk_closed_msg"] = {
       customerId: "cust_1",
@@ -464,6 +468,11 @@ describe("addTicketMessage authz (Loop 57/58)", () => {
     expect(reopened.reopenedFrom).toBe("resolved");
     expect(reopened.lastActivityAt).toBe("MOCK_SERVER_TIMESTAMP");
     expect(reopened.resolution).toEqual(resolution);
+    // A new activity cycle: the branch reminder can fire again and the old
+    // escalation-alert-sent markers cannot suppress the next alert.
+    expect(reopened.branchReminderSent).toBe(false);
+    expect(reopened.escalationAlertSentEventId).toBeNull();
+    expect(reopened.lastEscalationAlertSentAt).toBeNull();
     expect(reopened.timeline).toHaveLength(2);
     expect(reopened.timeline[0]).toEqual(customerEvent);
     expect(reopened.timeline[1]).toMatchObject({
@@ -479,6 +488,32 @@ describe("addTicketMessage authz (Loop 57/58)", () => {
     expect(staffed.resolution).toEqual(resolution);
     expect(staffed.updatedAt).toBe("MOCK_SERVER_TIMESTAMP");
     expect(staffed.timeline).toEqual([staffEvent]);
+  });
+
+  it("keeps a reopened ticket's tier above branch and reopens it as escalated, never open", async () => {
+    savedDocs["support_tickets/tk_resolved_high"] = {
+      customerId: "cust_1",
+      branchId: "branch_a",
+      status: "resolved",
+      assignedTo: { tier: "brand_support" },
+      escalationTier: "brand_support",
+      branchReminderSent: true,
+    };
+
+    await addTicketMessage({
+      ticketId: "tk_resolved_high",
+      senderId: "cust_1",
+      senderRole: "customer",
+      text: "It happened again",
+      caller: { uid: "cust_1", role: "customer" },
+    });
+
+    const reopened = savedDocs["support_tickets/tk_resolved_high"];
+    // The upward-only ladder is preserved: the tier is not demoted, and the
+    // status matches it (no `open` ticket carrying a high tier).
+    expect(reopened.assignedTo.tier).toBe("brand_support");
+    expect(reopened.status).toBe("escalated");
+    expect(reopened.branchReminderSent).toBe(false);
   });
 
   it("throws a clean not-found for missing tickets", async () => {

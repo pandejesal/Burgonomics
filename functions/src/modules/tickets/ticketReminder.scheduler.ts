@@ -4,6 +4,10 @@ import * as logger from "firebase-functions/logger";
 import { truncatePushText, buildParityExtras } from "../notifications/templates";
 import { sendFcmMessage } from "../notifications/fcmClient";
 import { TRUSTED_SERVER_ACTOR } from "../notifications/sendGate";
+import {
+  dispatchTicketEscalationAlert,
+  escalationLevelForTier,
+} from "./notificationDispatcher";
 
 export type TicketEscalationTier = "branch" | "brand_support" | "developer_team";
 
@@ -75,6 +79,46 @@ export function pendingEscalationAlert(
       ? (pendingTier as TicketEscalationTier)
       : current;
   return { eventId, targetTier };
+}
+
+/**
+ * Durable retry marker for the staff page that announces a CUSTOMER reply.
+ *
+ * `addTicketMessage` writes `pendingCustomerReplyAlertId = messageId` in the
+ * same transaction as the message, because the post-commit dispatch is
+ * fire-once: a transport failure would otherwise lose the staff page with no
+ * record that it was owed. The scheduler retries it against the shared
+ * `notification_dispatch` ledger (same stable id) and clears the marker only
+ * after a full fan-out is proven.
+ */
+export function pendingCustomerReplyAlert(ticket: any): string | null {
+  const eventId = ticket?.pendingCustomerReplyAlertId;
+  return typeof eventId === "string" && eventId.length > 0 ? eventId : null;
+}
+
+/**
+ * Clears the customer-reply retry marker, conditional on it still naming THIS
+ * message: a newer customer reply (concurrent write) must never lose its
+ * marker to a stale successful send.
+ */
+export async function clearPendingCustomerReplyAlert(
+  ref: any,
+  eventId: string
+): Promise<void> {
+  const cleared = {
+    pendingCustomerReplyAlertId: null,
+    updatedAt: FieldValue.serverTimestamp(),
+  };
+  if (db && typeof (db as any).runTransaction === "function") {
+    await db.runTransaction(async (tx: any) => {
+      const freshSnap = await tx.get(ref);
+      if (!freshSnap.exists) return;
+      if ((freshSnap.data() || {}).pendingCustomerReplyAlertId !== eventId) return;
+      tx.set(ref, cleared, { merge: true });
+    });
+    return;
+  }
+  await ref.update(cleared);
 }
 
 /** Best-effort millis for Firestore Timestamps, epoch numbers, and ISO strings; null when unparseable. */
@@ -270,7 +314,14 @@ export async function checkTicketInactivityReminders(): Promise<{
       // alert is still pending (failed send on the tick that committed the
       // tier change) must stay in the scan so the alert is retried — the
       // branch → brand_support → developer_team hop lands ON the final tier.
-      if (currentTier(doc.data()) === FINAL_TIER && !pendingEscalationAlert(doc.data())) continue;
+      // A pending CUSTOMER-REPLY alert is retried for the same reason.
+      if (
+        currentTier(doc.data()) === FINAL_TIER &&
+        !pendingEscalationAlert(doc.data()) &&
+        !pendingCustomerReplyAlert(doc.data())
+      ) {
+        continue;
+      }
       candidateDocs.push(doc);
       if (candidateDocs.length >= MAX_CANDIDATES) break;
     }
@@ -316,6 +367,9 @@ export async function checkTicketInactivityReminders(): Promise<{
   // is keyed to this jobIndex + eventId and only runs on a fulfilled send
   // (see the allSettled pass below), so failures retry on the next tick.
   const escalationAlertFlagRefs: Array<{ ref: any; jobIndex: number; eventId: string }> = [];
+  // Same for the customer-reply retry marker: cleared only when the dispatch
+  // proved a full fan-out (or the ledger already recorded one).
+  const customerReplyAlertFlagRefs: Array<{ ref: any; jobIndex: number; eventId: string }> = [];
   const queueEscalationAlert = (args: {
     ticketSnapshot: any;
     ticketId: string;
@@ -365,6 +419,31 @@ export async function checkTicketInactivityReminders(): Promise<{
 
   for (const doc of candidateDocs) {
     const ticket = doc.data();
+
+    // Retry an undelivered staff page for a customer reply. The message (and
+    // this marker) committed earlier; the ledger's stable id dedupes, and a
+    // recorded `failed` fan-out is the only record a retry may re-open. Never
+    // blocks the escalation math below: both may be owed on one ticket.
+    const pendingReplyAlert = pendingCustomerReplyAlert(ticket);
+    if (pendingReplyAlert) {
+      customerReplyAlertFlagRefs.push({
+        ref: doc.ref,
+        jobIndex: alertJobs.length,
+        eventId: pendingReplyAlert,
+      });
+      alertJobs.push(() =>
+        dispatchTicketEscalationAlert({
+          ticketId: doc.id,
+          ticketNumber: ticket.ticketNumber || doc.id,
+          branchId: ticket.branchId,
+          escalationLevel: escalationLevelForTier(currentTier(ticket)),
+          kind: "customer_reply",
+          stableId: pendingReplyAlert,
+          retryFailed: true,
+        })
+      );
+      remindedCount++;
+    }
 
     // Retry an undelivered escalation alert BEFORE any tier math. The tier
     // change + timeline event already committed on an earlier tick (that is
@@ -546,6 +625,24 @@ export async function checkTicketInactivityReminders(): Promise<{
           });
           logger.warn(
             `[Ticket Escalator] Failed to clear pending escalation alert for ticket ${pendingEscalation.ref?.id}: ${err?.message || err} — will retry next tick`
+          );
+        }
+      }
+      // The customer-reply marker clears only when a full fan-out is proven:
+      // this send delivered every topic, or the ledger already recorded one.
+      // `unresolved` (a withheld/unknown prior attempt) keeps it for a human
+      // rather than claiming a page that may never have gone out.
+      const pendingReply = customerReplyAlertFlagRefs.find((p) => p.jobIndex === i);
+      if (pendingReply && (r.value === "sent" || r.value === "already_sent")) {
+        try {
+          await clearPendingCustomerReplyAlert(pendingReply.ref, pendingReply.eventId);
+        } catch (err: any) {
+          failures.push({
+            ticketId: pendingReply.ref?.id || "unknown",
+            message: err?.message || String(err),
+          });
+          logger.warn(
+            `[Ticket Escalator] Failed to clear pending customer-reply alert for ticket ${pendingReply.ref?.id}: ${err?.message || err} — will retry next tick`
           );
         }
       }

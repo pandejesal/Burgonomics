@@ -4,7 +4,7 @@ import { captureErrorSnapshot, serviceError } from "../../core/errors";
 import { resolveOrderBranchId } from "../../core/middleware";
 import { autoRefund } from "../payments/razorpay.service";
 import { unboundEvidenceUrlIndices } from "./evidenceUrls";
-import { ticketTierRank } from "./ticketReminder.scheduler";
+import { clearPendingCustomerReplyAlert, ticketTierRank } from "./ticketReminder.scheduler";
 import {
   dispatchTicketEscalationAlert,
   escalationLevelForTier,
@@ -314,8 +314,13 @@ export interface TicketTimelineEvent {
   /** Stable id of the persisted event; also the push dedupe key. */
   id?: string;
   action: string;
-  actorId: string;
-  actorName: string;
+  /**
+   * Author identity. Absent on the text-free marker an INTERNAL note leaves on
+   * the customer-readable parent ticket: the author lives only in the
+   * staff-only `staff_notes/{id}` document.
+   */
+  actorId?: string;
+  actorName?: string;
   actorRole: string;
   message?: string;
   /**
@@ -683,16 +688,41 @@ function buildTicketMessageWrite(params: {
   };
 
   if (!params.isInternalNote && (!terminalStatus || reopen)) {
-    payload.status = reopen
-      ? "open"
-      : params.senderRole === "customer"
-        ? "open"
-        : "in_progress";
+    if (reopen) {
+      // Tier consistency on reopen. The ladder is upward-only (escalateTicket
+      // refuses to demote, and the scheduler reads currentTier from
+      // assignedTo.tier), so a ticket that was assigned above branch keeps its
+      // tier and re-enters the queue as `escalated` - never `open` with a high
+      // tier, which no transition produces. A branch-tier ticket reopens as
+      // plain `open`. Either way lastActivityAt re-bases the SLA clock, so the
+      // next hop is measured from the customer's new activity.
+      const assignedTier =
+        params.liveTicket.assignedTo?.tier ?? params.liveTicket.escalationTier;
+      const aboveBranch = (ticketTierRank(assignedTier) ?? 0) > 0;
+      payload.status = aboveBranch ? "escalated" : "open";
+    } else {
+      payload.status = params.senderRole === "customer" ? "open" : "in_progress";
+    }
     payload.lastActivityAt = FieldValue.serverTimestamp();
   }
   if (reopen) {
     payload.reopenedAt = FieldValue.serverTimestamp();
     payload.reopenedFrom = params.liveTicket.status;
+    // A new activity cycle: the 60-minute branch reminder must be able to fire
+    // again (the scheduler requires the flag to be exactly `false`), and the
+    // alert-sent markers from the previous cycle must not stand as if the new
+    // activity had already been alerted. A pending (undelivered) escalation
+    // alert is intentionally left in place: its retry still owes a page.
+    payload.branchReminderSent = false;
+    payload.escalationAlertSentEventId = null;
+    payload.lastEscalationAlertSentAt = null;
+  }
+  if (params.isCustomerAuthor && !params.isInternalNote) {
+    // Durable retry marker for the post-commit staff page: the dispatch below
+    // is fire-once, so a transport failure would otherwise lose the page with
+    // no record that it was owed. The scheduler retries it on the same ledger
+    // id and clears this only after a full fan-out.
+    payload.pendingCustomerReplyAlertId = params.messageId;
   }
   return { payload, reopenEvent };
 }
@@ -816,8 +846,10 @@ export async function addTicketMessage(params: {
   const event: TicketTimelineEvent = {
     id: messageId,
     action: "message_added",
-    actorId: senderId,
-    actorName: senderName,
+    // The parent ticket is customer-readable. For an internal note it carries
+    // only a text-free, author-free marker: the staff author's identity and the
+    // note text live in the staff-only staff_notes doc above.
+    ...(isInternalNote ? {} : { actorId: senderId, actorName: senderName }),
     actorRole: senderRole,
     // NEVER on the parent for an internal note: only the staff_notes doc above
     // carries the text.
@@ -953,8 +985,10 @@ export async function addTicketMessage(params: {
       // Dispatch to the branch/tier alert topics with generic copy (never the
       // customer's text), at-most-once on the persisted message id. Post-commit
       // and caught: a push failure can never fail or roll back the message.
+      // The pending marker written with the message makes a failed page
+      // retryable from the reminder scheduler.
       try {
-        await dispatchTicketEscalationAlert({
+        const alertOutcome = await dispatchTicketEscalationAlert({
           ticketId,
           ticketNumber: committed.ticketNumber || ticket.ticketNumber || ticketId,
           branchId: committed.branchId || ticket.branchId,
@@ -964,6 +998,9 @@ export async function addTicketMessage(params: {
           kind: "customer_reply",
           stableId: messageId,
         });
+        if (alertOutcome === "sent" || alertOutcome === "already_sent") {
+          await clearPendingCustomerReplyAlert(ticketRef, messageId);
+        }
       } catch (err: any) {
         console.warn(
           `[Tickets] staff alert failed after customer reply commit for ${ticketId}:`,

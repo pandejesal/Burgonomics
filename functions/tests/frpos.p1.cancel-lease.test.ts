@@ -225,4 +225,34 @@ describe("P1 — reclaim leases and fence result writes", () => {
     expect(recorded).toBe("recorded");
     expect(savedDocs["orders/ord_owned"].petpoojaCancelStatus).toBe("cancelled");
   });
+
+  it("accepts a CASE-ONLY echo of the outlet and client order id", async () => {
+    const claimedAt = Date.now() - 1000;
+    seedLeasedOrder("ord_case_ack", claimedAt);
+
+    const recorded = await recordPosCancelSuccessIfOwned(
+      "ord_case_ack",
+      { ...ACK, restId: "31Z58CIW0H", clientOrderId: "ORD_CASE_ACK" },
+      claimedAt,
+      "31z58ciw0h"
+    );
+
+    expect(recorded).toBe("recorded");
+    expect(savedDocs["orders/ord_case_ack"].petpoojaCancelStatus).toBe("cancelled");
+  });
+
+  it("still parks a genuinely different outlet echo", async () => {
+    const claimedAt = Date.now() - 1000;
+    seedLeasedOrder("ord_diff_ack", claimedAt);
+
+    const recorded = await recordPosCancelSuccessIfOwned(
+      "ord_diff_ack",
+      { ...ACK, restId: "31z58ciw0h" },
+      claimedAt,
+      "some_other_outlet"
+    );
+
+    expect(recorded).toBe("manual_required");
+    expect(savedDocs["orders/ord_diff_ack"].petpoojaCancelStatus).toBe("manual_required");
+  });
 });

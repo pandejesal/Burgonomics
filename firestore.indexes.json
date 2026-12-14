@@ -565,6 +565,48 @@
       ]
     },
     {
+      "collectionGroup": "branch_secrets",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "petpoojaRestId",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "branchId",
+          "order": "ASCENDING"
+        }
+      ]
+    },
+    {
+      "collectionGroup": "branches",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "petpoojaStoreId",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "branchId",
+          "order": "ASCENDING"
+        }
+      ]
+    },
+    {
+      "collectionGroup": "branches",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "petpoojaRestId",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "branchId",
+          "order": "ASCENDING"
+        }
+      ]
+    },
+    {
       "collectionGroup": "settlement_payments",
       "queryScope": "COLLECTION",
       "fields": [

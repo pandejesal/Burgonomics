@@ -275,6 +275,59 @@ export async function recordNotificationOutcome(
   }
 }
 
+/**
+ * Re-opens a dispatch slot whose recorded outcome is `failed`, for exactly one
+ * retry.
+ *
+ * The at-most-once claim is `create()`-based, so a retry after a failed
+ * fan-out would otherwise be a permanent no-op and the page would never be
+ * attempted again. A `failed` record PROVES the previous all-or-nothing fan-out
+ * delivered nothing, so one retry may flip it back to `pending` and send. Any
+ * other outcome (`sent`, `pending`, `unknown`) proves - or may hide - a
+ * delivered page and is NEVER re-opened, so a retry cannot page twice. The flip
+ * is transactional: concurrent retries race on one document and only one wins.
+ */
+export async function reclaimFailedNotificationAttempt(
+  purpose: NotificationPurpose,
+  stableId: string
+): Promise<"claimed" | "already_sent" | "duplicate" | "ledger_unavailable"> {
+  const attemptId = notificationAttemptId(purpose, stableId);
+  const verdictFor = (record: any): "claimed" | "already_sent" | "duplicate" => {
+    const outcome = String(record?.outcome || "");
+    if (outcome === "failed") return "claimed";
+    if (outcome === "sent") return "already_sent";
+    return "duplicate";
+  };
+  try {
+    const ref = db.collection(NOTIFICATION_DISPATCH_COLLECTION).doc(attemptId);
+    if (db && typeof (db as any).runTransaction === "function") {
+      return await (db as any).runTransaction(async (tx: any) => {
+        const snap = await tx.get(ref);
+        if (!snap?.exists) return "duplicate";
+        const verdict = verdictFor(snap.data());
+        if (verdict !== "claimed") return verdict;
+        tx.update(ref, {
+          outcome: "pending",
+          retriedAt: FieldValue.serverTimestamp(),
+        });
+        return "claimed";
+      });
+    }
+    const snap = await ref.get();
+    if (!snap?.exists) return "duplicate";
+    const verdict = verdictFor(snap.data());
+    if (verdict !== "claimed") return verdict;
+    await ref.update({ outcome: "pending", retriedAt: FieldValue.serverTimestamp() });
+    return "claimed";
+  } catch (err) {
+    logger.warn("[Support Notifications] Dispatch ledger retry claim unavailable", {
+      purpose,
+      detail: errorMessage(err),
+    });
+    return "ledger_unavailable";
+  }
+}
+
 interface StableDispatchInput
   extends Omit<AttemptClaimInput, "purpose" | "recipientUid"> {
   readonly purpose: CustomerPurpose;

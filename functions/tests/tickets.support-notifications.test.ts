@@ -300,6 +300,10 @@ describe("support reply publisher", () => {
     const stored = store["support_tickets/tk_internal"];
     expect(stored.timeline).toHaveLength(1);
     expect(stored.timeline[0]).toMatchObject({ id: event.id, visibility: "internal" });
+    // The marker carries no author identity either: the staff author lives
+    // only in the staff-only note, never on the customer-readable parent.
+    expect(stored.timeline[0].actorId).toBeUndefined();
+    expect(stored.timeline[0].actorName).toBeUndefined();
     // The note TEXT is stored in the staff-only subcollection, under the same
     // event id, with everything the partner renderer needs.
     const notePath = `support_tickets/tk_internal/staff_notes/${event.id}`;
@@ -310,12 +314,15 @@ describe("support reply publisher", () => {
       actorId: "staff_1",
       actorRole: "branch_staff",
     });
+    expect(typeof store[notePath].actorName).toBe("string");
     expect(typeof store[notePath].atMs).toBe("number");
     // ...and NOWHERE on the customer-readable parent document: the timeline
-    // marker is text-free so an SDK/devtools read of the ticket cannot leak it.
+    // marker is text-free and author-free so an SDK/devtools read of the
+    // ticket cannot leak the note or who wrote it.
     expect(stored.timeline[0].message).toBeUndefined();
     expect(JSON.stringify(stored)).not.toContain("Suspected fraud");
     expect(JSON.stringify(stored)).not.toContain("do not promise a refund");
+    expect(JSON.stringify(stored)).not.toContain(store[notePath].actorName);
     // Internal paperwork must not reopen, flip status, or re-clock activity
     // (the reminder/escalation clock reads lastActivityAt).
     expect(stored.status).toBe("open");
@@ -641,6 +648,8 @@ describe("staff alerts for customer replies (branch/tier topics)", () => {
     // duplicate and never thrown into the caller.
     expect(store["support_tickets/tk_alert_fail"].timeline).toHaveLength(1);
     expect(store["support_tickets/tk_alert_fail"].timeline[0].id).toBe(event.id);
+    // The page is still OWED: the durable marker survives for the scheduler.
+    expect(store["support_tickets/tk_alert_fail"].pendingCustomerReplyAlertId).toBe(event.id);
     expect(
       store[`notification_dispatch/${notificationAttemptId("staffAlerts", event.id)}`]
     ).toMatchObject({ outcome: "failed", detail: "topic_delivery_incomplete" });
@@ -679,6 +688,8 @@ describe("staff alerts for customer replies (branch/tier topics)", () => {
     });
     // The reopened ticket is visible to staff.
     expect(sendMock()).toHaveBeenCalledTimes(1);
+    // A successful fan-out retires the retry marker in the same request.
+    expect(store["support_tickets/tk_cust_resolved"].pendingCustomerReplyAlertId).toBeNull();
   });
 
   it("keeps the terminal guard for staff replies (no reopen, no staff alert)", async () => {
@@ -695,6 +706,8 @@ describe("staff alerts for customer replies (branch/tier topics)", () => {
 
     expect(store["support_tickets/tk_staff_terminal"].status).toBe("closed");
     expect(store["support_tickets/tk_staff_terminal"].timeline).toHaveLength(1);
+    // A staff reply never arms the customer-reply retry marker.
+    expect(store["support_tickets/tk_staff_terminal"].pendingCustomerReplyAlertId).toBeUndefined();
     // Staff-authored replies still notify the CUSTOMER only.
     expect(sendMock()).not.toHaveBeenCalled();
     expect(pushToCustomer).toHaveBeenCalledTimes(1);

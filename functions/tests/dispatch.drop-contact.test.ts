@@ -374,6 +374,10 @@ describe("P1-F: the drop contact is resolved server-side from the verified profi
     config.porter.apiKey = "porter_key_test";
     config.porter.customerId = "porter_customer_test";
     config.porter.webhookSecret = "porter_whsec_test";
+    // Explicit base URL like the sibling dispatch suites: with the default
+    // empty value the booking URL is relative and the host predicate below
+    // would never see it.
+    config.porter.baseUrl = "https://api.porter.in";
     config.mock.porterDispatch = false;
     seedRealOrder("ord_p1f_porter");
     fetchHandler = (url) => {

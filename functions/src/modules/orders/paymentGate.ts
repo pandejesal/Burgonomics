@@ -291,6 +291,25 @@ export async function markPaymentVerificationInFlight(
   return marker;
 }
 
+/**
+ * Does this identity say anything about WHICH attempt is being released?
+ *
+ * An empty identity matches any `verifying` marker (every supplied field is
+ * checked conditionally), so releasing with it could clear a concurrent
+ * verify's marker. Such a releaser must leave the marker to the TTL instead.
+ */
+function identityCanFenceRelease(
+  identity?: PaymentVerificationAttemptIdentity | null
+): boolean {
+  const paymentId =
+    typeof identity?.razorpayPaymentId === "string" ? identity.razorpayPaymentId.trim() : "";
+  const startedAt = identity?.startedAt;
+  return (
+    !!paymentId ||
+    (typeof startedAt === "number" && Number.isFinite(startedAt) && startedAt > 0)
+  );
+}
+
 /** CAS predicate: still `verifying`, and every supplied identity field matches. */
 function paymentAttemptMatchesIdentity(
   stored: Record<string, any> | null,
@@ -330,7 +349,9 @@ function orderDataOf(snap: any): any {
  * AND, when `identity` supplies them, its `razorpayPaymentId`/`startedAt`
  * match. A concurrent verify that overwrote the marker therefore survives
  * this release untouched — the expiry sweep keeps refusing while it is still
- * awaiting the gateway. On mismatch (or an already-settled marker) the stored
+ * awaiting the gateway. An identity that supplies NEITHER field cannot fence
+ * anything, so the release is refused (returns false) and the marker is left
+ * to the TTL. On mismatch (or an already-settled marker) the stored
  * marker is left exactly as-is. Runs in a transaction when the ref exposes
  * the Firestore client, else a read-check-write. `outcome` is stored for
  * audit only — `status` is what the sweep reads. Returns whether it settled.
@@ -341,6 +362,15 @@ export async function clearPaymentVerificationInFlight(
   identity?: PaymentVerificationAttemptIdentity | null
 ): Promise<boolean> {
   if (!orderRef) return false;
+  // A release that cannot name the attempt it owns would match ANY verifying
+  // marker and could clear a concurrent verify's. Refuse; the marker ages out
+  // by PAYMENT_ATTEMPT_MARKER_TTL_MS.
+  if (!identityCanFenceRelease(identity)) {
+    console.warn(
+      "[PaymentGate] verifying-marker clear skipped (no attempt identity to fence on; marker ages out by TTL)"
+    );
+    return false;
+  }
   const settled = {
     status: "settled",
     outcome: typeof outcome === "string" && outcome ? outcome : "unknown",

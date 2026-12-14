@@ -183,6 +183,36 @@ export const INDEX_SHAPES = [
     purpose: "outlet binding lookup by verified Petpooja store id",
     source: "src/modules/branches/branchSecrets.ts",
   },
+  {
+    id: "branch_secrets_petpooja_rest_id_branch_id_asc",
+    collection: "branch_secrets",
+    filters: [
+      { field: "petpoojaRestId", op: "==", value: "__verify_indexes_no_such_rest__" },
+    ],
+    orderBy: { field: "branchId", direction: "asc" },
+    purpose: "outlet binding lookup by Petpooja rest id (alphanumeric form)",
+    source: "src/modules/branches/branchSecrets.ts",
+  },
+  {
+    id: "branches_petpooja_store_id_branch_id_asc",
+    collection: "branches",
+    filters: [
+      { field: "petpoojaStoreId", op: "==", value: "__verify_indexes_no_such_store__" },
+    ],
+    orderBy: { field: "branchId", direction: "asc" },
+    purpose: "legacy outlet binding lookup by Petpooja store id",
+    source: "src/modules/branches/branchSecrets.ts",
+  },
+  {
+    id: "branches_petpooja_rest_id_branch_id_asc",
+    collection: "branches",
+    filters: [
+      { field: "petpoojaRestId", op: "==", value: "__verify_indexes_no_such_rest__" },
+    ],
+    orderBy: { field: "branchId", direction: "asc" },
+    purpose: "legacy outlet binding lookup by Petpooja rest id",
+    source: "src/modules/branches/branchSecrets.ts",
+  },
 ];
 
 const USAGE = `Firestore composite-index preflight for the Burgonomics Functions backend.

@@ -317,11 +317,11 @@ describe("P1-C layer 1 — the cancel transaction re-reads payment truth", () =>
     bindIntent("ord_clear", "rzp_clear");
     control.razorpayPayments["rzp_clear"] = { items: [] };
     const ref = db.collection("orders").doc("ord_clear");
-    await markPaymentVerificationInFlight(ref, {
+    const attempt = await markPaymentVerificationInFlight(ref, {
       razorpayOrderId: "rzp_clear",
       razorpayPaymentId: "pay_clear",
     });
-    await clearPaymentVerificationInFlight(ref, "PAYMENT_NOT_CAPTURED");
+    await clearPaymentVerificationInFlight(ref, "PAYMENT_NOT_CAPTURED", attempt);
 
     const stats = await expireAbandonedUnpaidOrders();
 

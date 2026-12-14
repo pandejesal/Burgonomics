@@ -613,6 +613,144 @@ describe("F23 — a gateway 409 in-flight is uncertainty, not a rejection", () =
 });
 
 /**
+ * C11 review pin - THROTTLED (429) refund POST.
+ *
+ * A 429 is uncertainty, not a rejection: the claim is kept and the request
+ * record stays `pending` with its ORIGINAL `gatewayKey` and `attemptGeneration`
+ * untouched. A same-request retry must therefore send the SAME idempotency key
+ * (Razorpay replays the original refund). The failed-status branch that bumps
+ * the generation must never be reached by a 429.
+ *
+ * Contrast: a definite 400 proves no money moved, releases the claim, and lets
+ * the gateway be reached again - a same-request retry is no longer wedged, and
+ * a later intent mints a NEW key.
+ */
+describe("C11 pin - a throttled 429 refund retries on the SAME gateway key", () => {
+  const prevMock = config.mock.paymentGateway;
+  const REQ = "throttle_req_alpha";
+
+  beforeEach(() => {
+    docs.clear();
+    control.refundPosts = [];
+    config.mock.paymentGateway = false;
+    seed();
+  });
+  afterEach(() => {
+    config.mock.paymentGateway = prevMock;
+    __setRefundPostForTests(null);
+  });
+
+  it("keeps the pending request record and reuses the key on retry", async () => {
+    const keys: string[] = [];
+    let mode: "throttle429" | "accept" = "throttle429";
+    __setRefundPostForTests(async (_paymentId, _body, key) => {
+      keys.push(key);
+      if (mode === "throttle429") {
+        const err: any = new Error("Too many requests");
+        err.statusCode = 429;
+        throw err;
+      }
+      return { id: "rfnd_after_throttle", payment_id: PAY, amount: 20000, status: "processed" };
+    });
+
+    const firstErr: any = await autoRefund({
+      orderId: ORDER,
+      razorpayPaymentId: PAY,
+      amountRupees: 200,
+      reason: "throttle pin",
+      refundRequestId: REQ,
+    }).then((r) => ({ unexpected: r }), (e) => e);
+    expect(firstErr.unexpected).toBeUndefined();
+    expect(firstErr.code).toBe("REFUND_RECONCILIATION_REQUIRED");
+    expect(firstErr.statusCode).toBe(409);
+
+    // The request record is still the ORIGINAL attempt: pending, same key,
+    // generation never bumped (the failed-status branch was not reached).
+    const requestPath = `payment_refund_requests/${refundRequestDocId(ORDER, PAY, REQ)}`;
+    const after429 = docs.get(requestPath);
+    expect(after429.status).toBe("pending");
+    expect(after429.gatewayKey).toBe(keys[0]);
+    expect(after429.attemptGeneration).toBeUndefined();
+    // The claim survives, naming the same key.
+    expect(docs.get(`orders/${ORDER}`).refundActiveClaim).toMatchObject({
+      requestId: REQ,
+      gatewayKey: keys[0],
+    });
+
+    mode = "accept";
+    const retried: any = await autoRefund({
+      orderId: ORDER,
+      razorpayPaymentId: PAY,
+      amountRupees: 200,
+      reason: "throttle pin",
+      refundRequestId: REQ,
+    });
+    expect(retried.id).toBe("rfnd_after_throttle");
+    expect(keys).toHaveLength(2);
+    // THE PIN: the retry reused the same idempotency key.
+    expect(keys[1]).toBe(keys[0]);
+  });
+
+  it("a definite 400 releases the claim, so a retry reaches the gateway and a later intent gets a new key", async () => {
+    const keys: string[] = [];
+    let mode: "bad400" | "accept" = "bad400";
+    __setRefundPostForTests(async (_paymentId, _body, key) => {
+      keys.push(key);
+      if (mode === "bad400") {
+        const err: any = new Error("The amount must be at least 1");
+        err.statusCode = 400;
+        throw err;
+      }
+      return {
+        id: `rfnd_after_400_${keys.length}`,
+        payment_id: PAY,
+        amount: 10000,
+        status: "processed",
+      };
+    });
+
+    const A = "release_req_alpha";
+    const B = "release_req_bravo";
+    const aErr: any = await autoRefund({
+      orderId: ORDER,
+      razorpayPaymentId: PAY,
+      amountRupees: 100,
+      reason: "400 pin",
+      refundRequestId: A,
+    }).then((r) => ({ unexpected: r }), (e) => e);
+    expect(aErr.unexpected).toBeUndefined();
+    expect(aErr.code).toBe("REFUND_GATEWAY_FAILED");
+    // Proven rejection: no live lease remains.
+    expect(docs.get(`orders/${ORDER}`).refundActiveClaim).not.toMatchObject({ requestId: A });
+
+    mode = "accept";
+    // Same request id: the released lease means this is a real POST, not a
+    // REFUND_IN_PROGRESS refusal.
+    const again: any = await autoRefund({
+      orderId: ORDER,
+      razorpayPaymentId: PAY,
+      amountRupees: 100,
+      reason: "400 pin",
+      refundRequestId: A,
+    });
+    expect(again.id).toBe("rfnd_after_400_2");
+    expect(keys).toHaveLength(2);
+
+    // A later, distinct intent mints a different key.
+    const later: any = await autoRefund({
+      orderId: ORDER,
+      razorpayPaymentId: PAY,
+      amountRupees: 100,
+      reason: "400 pin",
+      refundRequestId: B,
+    });
+    expect(later.id).toBe("rfnd_after_400_3");
+    expect(keys).toHaveLength(3);
+    expect(keys[2]).not.toBe(keys[0]);
+  });
+});
+
+/**
  * RESIDUAL 12 — the provider-origin marker must not touch money semantics.
  *
  * The HTTPS wrapper tags a gateway response error with `providerOrigin:

@@ -115,4 +115,42 @@ describe("payment-attempt marker TTL", () => {
     ).toBe(true);
     expect(doc.paymentAttempt.status).toBe("settled");
   });
+
+  it("refuses a release with no attempt identity, so a concurrent verify keeps its marker", async () => {
+    const doc: any = {
+      paymentAttempt: {
+        status: "verifying",
+        startedAt: now - 1_000,
+        razorpayPaymentId: "pay_concurrent",
+      },
+    };
+    const ref: any = {
+      get: async () => ({ exists: true, data: () => doc }),
+      set: async (patch: any) => {
+        doc.paymentAttempt = patch.paymentAttempt;
+      },
+    };
+
+    // null / undefined / empty fields cannot fence which attempt is released.
+    expect(await clearPaymentVerificationInFlight(ref, "CAPTURE_NOT_CONFIRMED")).toBe(false);
+    expect(await clearPaymentVerificationInFlight(ref, "CAPTURE_NOT_CONFIRMED", null)).toBe(false);
+    expect(
+      await clearPaymentVerificationInFlight(ref, "CAPTURE_NOT_CONFIRMED", {
+        razorpayPaymentId: "   ",
+        startedAt: 0,
+      })
+    ).toBe(false);
+    expect(doc.paymentAttempt).toMatchObject({
+      status: "verifying",
+      razorpayPaymentId: "pay_concurrent",
+    });
+
+    // A real identity still settles it.
+    expect(
+      await clearPaymentVerificationInFlight(ref, "CAPTURE_NOT_CONFIRMED", {
+        razorpayPaymentId: "pay_concurrent",
+      })
+    ).toBe(true);
+    expect(doc.paymentAttempt.status).toBe("settled");
+  });
 });

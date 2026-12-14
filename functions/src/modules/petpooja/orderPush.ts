@@ -314,6 +314,15 @@ function ackField(value: any): string {
 }
 
 /**
+ * Identity form for vendor echoes: case-insensitive (the vendor sometimes
+ * echoes our ids in a different case), whitespace already trimmed by ackField.
+ * Display uses the raw value; only the comparison is normalised.
+ */
+function ackIdentity(value: any): string {
+  return ackField(value).toLowerCase();
+}
+
+/**
  * ACK IDENTITY (audit 2026-12-14): a success-shaped acknowledgement is only
  * trusted when it describes the ticket WE sent. The vendor legitimately omits
  * echoes on some responses, so validation is conditional-on-present: an
@@ -348,11 +357,11 @@ function kotAckIdentityProblem(
     return `The POS acknowledgement carried status "${ackField((body as any)?.status)}" alongside a success flag — the KOT may already be at the kitchen`;
   }
   const clientOrderId = ackField((body as any)?.clientOrderID);
-  if (clientOrderId && clientOrderId !== expected.orderId) {
+  if (clientOrderId && ackIdentity(clientOrderId) !== ackIdentity(expected.orderId)) {
     return `The POS acknowledged client order ${clientOrderId.slice(0, 64)} instead of ${expected.orderId.slice(0, 64)} — the KOT may already be at the kitchen`;
   }
   const restId = ackField((body as any)?.restID);
-  if (restId && restId !== expected.restId) {
+  if (restId && ackIdentity(restId) !== ackIdentity(expected.restId)) {
     return `The POS acknowledged outlet ${restId.slice(0, 64)} instead of ${expected.restId.slice(0, 64)} — the KOT may already be at the kitchen`;
   }
   return null;
