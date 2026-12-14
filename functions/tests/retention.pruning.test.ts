@@ -1,12 +1,22 @@
 import { describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+
+const { captureSnapshot } = vi.hoisted(() => ({
+  captureSnapshot: vi.fn(async () => "ops_snapshot"),
+}));
+// The retention worker pages a failed policy through captureErrorSnapshot;
+// mock it so the suite stays hermetic and can assert the stable id.
+vi.mock("../src/core/errors", () => ({ captureErrorSnapshot: captureSnapshot }));
+
 import {
   RETENTION_BATCH_LIMIT,
   RETENTION_EXCLUDED,
+  RETENTION_OPS_COLLECTION,
   RETENTION_POLICIES,
   isRetentionExcluded,
   pruneOperationalRetentionWorker,
+  retentionFailureSnapshotId,
   type RetentionPolicy,
 } from "../src/modules/ops/retention";
 import { withSchedulerLock } from "../src/core/schedulerLock";
@@ -155,6 +165,22 @@ function createFakeFirestore(
           });
         return { docs: rows, empty: rows.length === 0 };
       },
+    };
+    // Ops run records live on their own collection; the fake exposes the same
+    // doc surface so the worker's audit trail is assertable.
+    query.doc = (id: string) => {
+      const path = `${name}/${id}`;
+      return {
+        path,
+        id,
+        get: async () => ({ exists: store.has(path), data: () => store.get(path) }),
+        set: async (data: Record<string, unknown>, opts?: { merge?: boolean }) => {
+          store.set(
+            path,
+            opts?.merge ? { ...(store.get(path) ?? {}), ...data } : { ...data }
+          );
+        },
+      };
     };
     return query;
   }
@@ -440,6 +466,10 @@ describe("pruneOperationalRetentionWorker", () => {
     });
     expect(logs[0]).toContain("truncated true");
     expect(fake.commitSizes).toEqual([400]);
+    // Truncation is part of the auditable record, not just a log word.
+    const ops = fake.store.get(`${RETENTION_OPS_COLLECTION}/${summary.runId}`) as any;
+    expect(ops.policies.dispatch_webhook_events.truncated).toBe(true);
+    expect(ops.truncated).toContain("dispatch_webhook_events.receivedAt");
   });
 
   it("shares the time budget across policies and truncates when it is spent", async () => {
@@ -461,6 +491,7 @@ describe("pruneOperationalRetentionWorker", () => {
   });
 
   it("isolates a failing policy and still prunes every other collection", async () => {
+    captureSnapshot.mockClear();
     const failCollections = new Set(["dispatch_webhook_events"]);
     const fake = createFakeFirestore(seedAllPolicies(), { failCollections });
     const logs: string[] = [];
@@ -474,18 +505,51 @@ describe("pruneOperationalRetentionWorker", () => {
     expect(summary.deleted).toBe(RETENTION_POLICIES.length - 1);
     expect(summary.policies[0]).toMatchObject({ failed: true, deleted: 0, errorCode: "permission-denied" });
     expect(summary.policies.slice(1).every((p) => p.deleted === 1 && !p.failed)).toBe(true);
+    // The failed policy raises ONE stable-id snapshot; the rest of the run
+    // continues and the ops record keeps the partial run auditable.
+    const snapshotId = retentionFailureSnapshotId(
+      "dispatch_webhook_events",
+      "receivedAt"
+    );
+    expect(captureSnapshot).toHaveBeenCalledTimes(1);
+    expect(captureSnapshot).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: expect.stringContaining("dispatch_webhook_events.receivedAt"),
+        context: expect.objectContaining({ errorCode: "permission-denied" }),
+      }),
+      expect.objectContaining({ snapshotId })
+    );
+    expect(summary.opsRecorded).toBe(true);
+    const ops = fake.store.get(`${RETENTION_OPS_COLLECTION}/${summary.runId}`) as any;
+    expect(ops).toMatchObject({ failed: 1, deleted: RETENTION_POLICIES.length - 1 });
+    expect(ops.policies.dispatch_webhook_events).toMatchObject({
+      failed: true,
+      errorCode: "permission-denied",
+      snapshotId,
+    });
+    expect(ops.policies.petpooja_store_status_events).toMatchObject({
+      deleted: 1,
+      truncated: false,
+      failed: false,
+    });
     // Neither the payload nor the phone number inside the thrown message is
     // allowed into a log line; only the error CODE is reported.
     expect(logs.join("\n")).not.toContain("+919000000001");
     expect(logs.join("\n")).not.toContain("secret");
   });
 
-  it("throws only when every policy failed", async () => {
+  it("reports every failed policy instead of throwing away the summary", async () => {
     const failCollections = new Set(RETENTION_POLICIES.map((p) => p.collection));
     const fake = createFakeFirestore({}, { failCollections });
-    await expect(
-      pruneOperationalRetentionWorker({ db: fake.db, now: () => NOW })
-    ).rejects.toThrow(/all 11 policies/);
+    const summary = await pruneOperationalRetentionWorker({
+      db: fake.db,
+      now: () => NOW,
+      logger: () => {},
+    });
+    // The worker stays total; the SCHEDULER is what throws (source contract
+    // below), so the per-policy counts and ops record survive the failure.
+    expect(summary.failed).toBe(RETENTION_POLICIES.length);
+    expect(summary.policies.every((p) => p.failed)).toBe(true);
   });
 
   it("is idempotent: a second run with no new stale rows deletes nothing", async () => {
@@ -578,6 +642,10 @@ describe("daily scheduler wiring", () => {
     expect(handler).toContain("withSchedulerLock(");
     expect(handler).toContain('"prune-operational-retention"');
     expect(handler).toContain("12 * 60 * 60 * 1000");
+    expect(handler).toContain("truncated");
+    // Any failed policy fails the scheduled run loudly (mirrors settlements).
+    expect(handler).toMatch(/if \(summary\.failed > 0\)/);
+    expect(handler).toMatch(/throw new Error\(/);
     expect(source).toContain('schedule: "0 3 * * *", // Daily at 3:00 AM IST');
   });
 });

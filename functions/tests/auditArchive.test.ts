@@ -1,4 +1,13 @@
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const { captureSnapshot } = vi.hoisted(() => ({
+  captureSnapshot: vi.fn(async () => "ops_snapshot"),
+}));
+
+// The ops workers page failures through captureErrorSnapshot; keep the suite
+// hermetic and assert the stable ids they pass.
+vi.mock("../src/core/errors", () => ({ captureErrorSnapshot: captureSnapshot }));
+
 import {
   AUDIT_ARCHIVE_COLLECTION,
   AUDIT_LEGAL_HOLD_EXTENSION_DAYS,
@@ -31,6 +40,7 @@ function createFakeDb(seed: Record<string, any>) {
   function ref(name: string, id: string) {
     const path = `${name}/${id}`;
     return {
+      get: async () => ({ exists: store.has(path), data: () => store.get(path) }),
       set: async (data: Record<string, any>, options?: { merge?: boolean }) => {
         if (name === AUDIT_ARCHIVE_COLLECTION && failArchive) {
           throw new Error("archive unavailable");
@@ -102,6 +112,10 @@ function createFakeDb(seed: Record<string, any>) {
 }
 
 describe("admin audit archive and legal hold", () => {
+  beforeEach(() => {
+    captureSnapshot.mockClear();
+  });
+
   it("copies before deleting, keeps unexpired rows, and extends a legal hold", async () => {
     const { db, store, archiveWrites } = createFakeDb({
       expired: { action: "refund_processed", expiresAt: new Date(NOW - DAY) },
@@ -139,9 +153,40 @@ describe("admin audit archive and legal hold", () => {
       sourceId: "expired",
       legalHold: false,
     });
+    // The durable copy must not inherit the hot expiry: it carries a
+    // far-future archive bound and keeps the original only as evidence.
+    const archive = store.get("admin_audit_logs_archive/expired");
+    expect(archive.expiresAt.getTime()).toBeGreaterThan(NOW + 50 * 365 * DAY);
+    expect(archive.sourceExpiresAt).toEqual(new Date(NOW - DAY));
     expect(store.get("admin_audit_logs/held").expiresAt.getTime()).toBe(
       NOW + AUDIT_LEGAL_HOLD_EXTENSION_DAYS * DAY
     );
+  });
+
+  it("extends a legal hold on observation, BEFORE the row expires", async () => {
+    const { db, store } = createFakeDb({
+      held: {
+        action: "payout_changed",
+        // Well inside the 30-day archive window but not expired yet.
+        expiresAt: new Date(NOW + 10 * DAY),
+        legalHold: true,
+      },
+    });
+
+    const summary = await archiveAdminAuditLogsWorker({
+      db,
+      now: () => NOW,
+      logger: () => undefined,
+    });
+
+    expect(summary.heldExtended).toBe(1);
+    expect(summary.failed).toBe(0);
+    expect(store.get("admin_audit_logs/held").expiresAt.getTime()).toBe(
+      NOW + AUDIT_LEGAL_HOLD_EXTENSION_DAYS * DAY
+    );
+    // The row is archived but never deleted while held.
+    expect(store.has("admin_audit_logs_archive/held")).toBe(true);
+    expect(store.has("admin_audit_logs/held")).toBe(true);
   });
 
   it("dry-run reports what would happen without writing or deleting", async () => {
@@ -173,22 +218,50 @@ describe("admin audit archive and legal hold", () => {
     expect(store.has("admin_audit_logs_archive/expired")).toBe(false);
   });
 
-  it("never deletes a hot row when the archive write fails", async () => {
+  it("alerts and fails the run when an expired row cannot be archived, keeping it hot", async () => {
     const { db, store, failArchive } = createFakeDb({
       expired: { action: "refund_processed", expiresAt: new Date(NOW - DAY) },
     });
     failArchive(true);
 
-    const summary = await archiveAdminAuditLogsWorker({
+    await expect(
+      archiveAdminAuditLogsWorker({
+        db,
+        now: () => NOW,
+        logger: () => undefined,
+      })
+    ).rejects.toThrow(/expired row/);
+
+    expect(captureSnapshot).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: expect.stringMatching(/could not copy/i),
+      }),
+      expect.objectContaining({ snapshotId: "ops_audit_archive_copy_failed" })
+    );
+    // No copy means no delete: the hot row (and its evidence) survives.
+    expect(store.has("admin_audit_logs/expired")).toBe(true);
+    expect(store.has("admin_audit_logs_archive/expired")).toBe(false);
+  });
+
+  it("does not re-copy a row already archived with a TTL-safe marker", async () => {
+    const { db, archiveWrites } = createFakeDb({
+      soon: { action: "role_assigned", expiresAt: new Date(NOW + 10 * DAY) },
+    });
+    const first = await archiveAdminAuditLogsWorker({
       db,
       now: () => NOW,
       logger: () => undefined,
     });
+    expect(first.archived).toBe(1);
 
-    expect(summary.failed).toBe(1);
-    expect(summary.deleted).toBe(0);
-    expect(store.has("admin_audit_logs/expired")).toBe(true);
-    expect(store.has("admin_audit_logs_archive/expired")).toBe(false);
+    const second = await archiveAdminAuditLogsWorker({
+      db,
+      now: () => NOW,
+      logger: () => undefined,
+    });
+    expect(second.archived).toBe(0);
+    expect(second.alreadyArchived).toBe(1);
+    expect(archiveWrites).toEqual(["soon"]);
   });
 
   it("fails loudly when Firestore is unavailable", async () => {

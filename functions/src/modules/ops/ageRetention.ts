@@ -11,6 +11,18 @@
  * ops document (`ops_age_retention_runs/{runId}`) so a run is auditable
  * after the fact.
  *
+ * Two reliability rules on top of that:
+ *  - the scan RESUMES from a persisted cursor (`scheduler_locks` doc) instead
+ *    of restarting at the oldest (already anonymised) row after a truncated
+ *    run; a completed pass wraps the cursor so skipped rows are revisited;
+ *  - a ticket's Storage evidence objects are deleted BEFORE its attachment
+ *    references are dropped. If Storage fails, the whole row is left untouched
+ *    (no `piiAnonymisedAt`) so a later run retries it.
+ *
+ * Ticket STATUS is deliberately not a gate: a ticket still marked open after
+ * three years must not keep the customer's contact data forever. The case and
+ * staff replies stay usable; only the customer's personal fields are erased.
+ *
  * This complements — and does not edit — the physical retention worker in
  * retention.ts, which deliberately excludes `orders` and `support_tickets`
  * from hard deletion.
@@ -19,6 +31,8 @@ import {
   orderAnonymisationPatch,
   ticketAnonymisationPatch,
 } from "../auth/accountAnonymisation";
+import { deleteTicketEvidenceObjects } from "../auth/evidenceStorage";
+import { captureOpsFailure, opsFailureSnapshotId } from "./opsAlerts";
 
 /** Age at which a support ticket's personal data is anonymised. */
 export const AGE_RETENTION_TICKET_YEARS = 3;
@@ -32,6 +46,22 @@ export const AGE_RETENTION_MAX_UPDATES_PER_RUN = 2000;
 export const AGE_RETENTION_TIME_BUDGET_MS = 4 * 60 * 1000;
 /** Collection holding one counts document per run. */
 export const AGE_RETENTION_OPS_COLLECTION = "ops_age_retention_runs";
+/**
+ * Persistent resumable cursor (last scanned document id per collection) kept on
+ * a scheduler-owned document, the same pattern captureRecovery uses. It is NOT
+ * a source of truth: a missing/corrupt value only means "start from the
+ * beginning", which can duplicate a scan but can never skip a row.
+ */
+export const AGE_RETENTION_CURSOR_COLLECTION = "scheduler_locks";
+export const AGE_RETENTION_CURSOR_DOC = "age-retention-cursors";
+
+/** Honest outcome of deleting a ticket's Storage evidence objects. */
+export interface TicketEvidenceOutcome {
+  ok: boolean;
+  retryable: boolean;
+  reason: string;
+  filesDeleted: number;
+}
 
 /** Minimal Firestore surface consumed here (the Admin SDK satisfies it). */
 export interface AgeRetentionQuery {
@@ -44,8 +74,15 @@ export interface AgeRetentionQuery {
   }>;
 }
 
+export interface AgeRetentionDocSnapshot {
+  exists?: boolean;
+  id?: string;
+  data?(): Record<string, unknown> | undefined;
+}
+
 export interface AgeRetentionDocRef {
   set(data: Record<string, unknown>, options?: { merge?: boolean }): Promise<unknown>;
+  get?(): Promise<AgeRetentionDocSnapshot>;
 }
 
 export interface AgeRetentionCollection {
@@ -77,6 +114,12 @@ export interface AgeCollectionResult {
   wouldAnonymise: number;
   /** Already marked, empty patch, or unusable timestamp. */
   skipped: number;
+  /** Storage evidence objects deleted for anonymised tickets. */
+  evidenceDeleted: number;
+  /** Tickets left untouched because their Storage evidence could not be deleted. */
+  evidenceFailed: number;
+  /** Cursor document id this run resumed from (null when it started fresh). */
+  resumedFrom: string | null;
   /** Stopped with older rows still matching (time budget or run cap spent). */
   truncated: boolean;
   failed: boolean;
@@ -94,6 +137,9 @@ export interface AgeRetentionSummary {
   /** Total rows counted in dry-run mode (0 in a live run). */
   wouldAnonymise: number;
   skipped: number;
+  evidenceFailed: number;
+  /** Any collection stopped before the end of its range. */
+  truncated: boolean;
   failed: number;
   /** True when nothing was written and only counts were produced. */
   dryRun: boolean;
@@ -113,12 +159,20 @@ export interface AgeRetentionWorkerOptions {
   /** Preview only: scan and count, never write patches or the ops document. */
   dryRun?: boolean;
   logger?: (line: string) => void;
+  /**
+   * Test/deployment seam for the Storage evidence deletion. Defaults to the
+   * real `deleteTicketEvidenceObjects` helper (Admin Storage).
+   */
+  deleteTicketEvidence?: (attachments: unknown, uid: string) => Promise<TicketEvidenceOutcome>;
 }
 
 interface AgeSpec {
   readonly collection: string;
   readonly years: number;
-  readonly buildPatch: (data: Record<string, unknown>) => Record<string, unknown>;
+  readonly buildPatch: (
+    data: Record<string, unknown>,
+    uid: string
+  ) => Record<string, unknown>;
 }
 
 /** The complete, reviewed allowlist. Hardcoded — never caller-supplied. */
@@ -126,7 +180,7 @@ export const AGE_RETENTION_SPECS: readonly AgeSpec[] = [
   {
     collection: "support_tickets",
     years: AGE_RETENTION_TICKET_YEARS,
-    buildPatch: (data) => ticketAnonymisationPatch(data),
+    buildPatch: (data, uid) => ticketAnonymisationPatch(data, uid),
   },
   {
     collection: "orders",
@@ -177,6 +231,69 @@ function isAlreadyMarked(data: Record<string, unknown> | undefined): boolean {
 }
 
 /**
+ * Reads the persisted last-document-id for a collection. Only a non-empty
+ * string is usable; anything else means "start from the beginning", which can
+ * duplicate a scan but can never skip a row.
+ */
+async function readAgeCursor(
+  firestore: AgeRetentionDb,
+  collection: string
+): Promise<string> {
+  try {
+    const ref = firestore
+      .collection(AGE_RETENTION_CURSOR_COLLECTION)
+      .doc(AGE_RETENTION_CURSOR_DOC);
+    if (typeof ref.get !== "function") return "";
+    const snap = await ref.get();
+    const raw = snap?.exists === false ? undefined : snap?.data?.()?.[collection];
+    return typeof raw === "string" && raw.length > 0 ? raw : "";
+  } catch {
+    return "";
+  }
+}
+
+/** Persists (or clears, with "") the cursor; a failed write only means re-scan. */
+async function writeAgeCursor(
+  firestore: AgeRetentionDb,
+  collection: string,
+  id: string,
+  nowMs: number
+): Promise<boolean> {
+  try {
+    await firestore
+      .collection(AGE_RETENTION_CURSOR_COLLECTION)
+      .doc(AGE_RETENTION_CURSOR_DOC)
+      .set({ [collection]: id, updatedAtMs: nowMs }, { merge: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Rebuilds the query anchor by re-reading the cursor document itself: a real
+ * DocumentSnapshot is the only cursor value whose (createdAt, __name__)
+ * position is exact, and the age worker never deletes rows, so the anchor
+ * normally still exists. A missing/malformed anchor resets to the start.
+ */
+async function resumeAnchor(
+  firestore: AgeRetentionDb,
+  collection: string,
+  id: string
+): Promise<unknown | undefined> {
+  if (!id) return undefined;
+  try {
+    const ref = firestore.collection(collection).doc(id);
+    if (typeof ref.get !== "function") return undefined;
+    const snap = await ref.get();
+    const data = snap?.exists === false ? undefined : snap?.data?.();
+    return data && finiteMillis(data.createdAt) !== null ? snap : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Anonymises every aged `support_tickets` / `orders` document within the
  * run bounds. A failing collection is isolated: it is reported and the
  * other collection still runs. The worker throws ONLY when every
@@ -202,6 +319,7 @@ export async function anonymiseAgedRecordsWorker(
   );
   const logger = options.logger ?? ((line: string) => console.log(line));
   const dryRun = options.dryRun === true;
+  const deleteEvidence = options.deleteTicketEvidence ?? deleteTicketEvidenceObjects;
   const firestore = (
     options.db ?? (await import("../../core/firebase")).db
   ) as unknown as AgeRetentionDb;
@@ -220,6 +338,8 @@ export async function anonymiseAgedRecordsWorker(
     anonymised: 0,
     wouldAnonymise: 0,
     skipped: 0,
+    evidenceFailed: 0,
+    truncated: false,
     failed: 0,
     dryRun,
     opsRecorded: false,
@@ -234,6 +354,9 @@ export async function anonymiseAgedRecordsWorker(
       anonymised: 0,
       wouldAnonymise: 0,
       skipped: 0,
+      evidenceDeleted: 0,
+      evidenceFailed: 0,
+      resumedFrom: null,
       truncated: false,
       failed: false,
     };
@@ -242,7 +365,18 @@ export async function anonymiseAgedRecordsWorker(
     cutoffs[spec.collection] = cutoff.toISOString();
 
     try {
-      let cursor: unknown;
+      // Resume after the last page this collection reached on a previous run
+      // instead of restarting at the oldest (already anonymised) row. A
+      // completed pass clears the cursor, so retries and skipped rows behind
+      // it are still revisited (bounded wrap-around).
+      const savedCursorId = await readAgeCursor(firestore, spec.collection);
+      let cursor = await resumeAnchor(firestore, spec.collection, savedCursorId);
+      result.resumedFrom = cursor !== undefined ? savedCursorId : null;
+      // Stale cursor (anchor row gone): clear it instead of re-reading it forever.
+      if (savedCursorId && cursor === undefined) {
+        await writeAgeCursor(firestore, spec.collection, "", now());
+      }
+
       while (true) {
         if (totalPlanned >= maxUpdatesPerRun || now() >= deadlineAt) {
           result.truncated = true;
@@ -257,7 +391,12 @@ export async function anonymiseAgedRecordsWorker(
         const snap = await query.get();
         const docs = Array.isArray(snap?.docs) ? snap.docs : [];
         result.scanned += docs.length;
-        if (docs.length === 0) break;
+        if (docs.length === 0) {
+          // End of the range reached: wrap the cursor so the next run starts
+          // fresh and can retry rows that were skipped behind it.
+          if (savedCursorId) await writeAgeCursor(firestore, spec.collection, "", now());
+          break;
+        }
 
         const room = maxUpdatesPerRun - totalPlanned;
         const batch = dryRun ? undefined : firestore.batch();
@@ -270,14 +409,35 @@ export async function anonymiseAgedRecordsWorker(
               result.skipped += 1;
               continue;
             }
-            if (isAlreadyMarked(data)) {
+            const uid = typeof data.customerId === "string" ? data.customerId : "";
+            const attachments =
+              spec.collection === "support_tickets" && Array.isArray(data.attachments)
+                ? data.attachments
+                : [];
+            // Already marked rows are settled EXCEPT a ticket that still
+            // carries attachment references: an earlier version stamped the
+            // marker while leaving the photos behind, so that one is repaired.
+            if (isAlreadyMarked(data) && attachments.length === 0) {
               result.skipped += 1;
               continue;
             }
-            const patch = spec.buildPatch(data);
+            const patch = spec.buildPatch(data, uid);
             if (!patch || Object.keys(patch).length === 0) {
               result.skipped += 1;
               continue;
+            }
+            // The patch drops the attachment references, so the Storage
+            // objects behind them must be erased FIRST: once the URLs are
+            // gone there is no way to find the photographs again. A failed
+            // delete leaves the whole row untouched (no marker) for retry.
+            if (!dryRun && attachments.length > 0) {
+              const outcome = await deleteEvidence(attachments, uid);
+              if (!outcome.ok) {
+                result.evidenceFailed += 1;
+                result.errorCode = result.errorCode ?? `evidence_${outcome.reason}`;
+                continue;
+              }
+              result.evidenceDeleted += outcome.filesDeleted;
             }
             if (staged >= room) {
               result.truncated = true;
@@ -302,11 +462,26 @@ export async function anonymiseAgedRecordsWorker(
             totalPlanned += staged;
           }
         }
+        // A mid-page truncation must NOT advance the cursor past docs this
+        // run never examined.
         if (result.truncated) break;
         // Skipped/marked rows still advance the cursor, so a full page of
         // them cannot block the unmarked rows behind it.
-        cursor = docs[docs.length - 1];
-        if (docs.length < batchLimit) break;
+        const lastDoc = docs[docs.length - 1];
+        cursor = lastDoc;
+        if (docs.length < batchLimit) {
+          await writeAgeCursor(firestore, spec.collection, "", now());
+          break;
+        }
+        const lastId = String((lastDoc as { id?: unknown }).id ?? "");
+        if (lastId) {
+          const persisted = await writeAgeCursor(firestore, spec.collection, lastId, now());
+          if (!persisted) {
+            logger(
+              `[AgeRetention] ${spec.collection}: cursor could not be persisted; next run restarts at the range head`
+            );
+          }
+        }
       }
     } catch (err: unknown) {
       result.failed = true;
@@ -315,15 +490,30 @@ export async function anonymiseAgedRecordsWorker(
 
     logger(
       `[AgeRetention] ${result.collection} (>${result.years}y): scanned ${result.scanned}, ` +
-        `anonymised ${result.anonymised}, skipped ${result.skipped}, truncated ${result.truncated}` +
+        `anonymised ${result.anonymised}, skipped ${result.skipped}, ` +
+        `evidence-deleted ${result.evidenceDeleted}, evidence-failed ${result.evidenceFailed}, ` +
+        `resumed ${result.resumedFrom ?? "fresh"}, truncated ${result.truncated}` +
         `${dryRun ? `, dry-run would-anonymise ${result.wouldAnonymise}` : ""}` +
         `${result.failed ? `, failed (${result.errorCode ?? "unknown"})` : ""}`
     );
+    if (result.evidenceFailed > 0) {
+      await captureOpsFailure({
+        snapshotId: opsFailureSnapshotId("age_retention_evidence_failed", result.collection),
+        message: `Age retention could not delete Storage evidence for ${result.evidenceFailed} ${result.collection} row(s); rows were left retryable`,
+        context: {
+          collection: result.collection,
+          evidenceFailed: result.evidenceFailed,
+          evidenceDeleted: result.evidenceDeleted,
+        },
+      });
+    }
     summary.collections.push(result);
     summary.scanned += result.scanned;
     summary.anonymised += result.anonymised;
     summary.wouldAnonymise += result.wouldAnonymise;
     summary.skipped += result.skipped;
+    summary.evidenceFailed += result.evidenceFailed;
+    if (result.truncated) summary.truncated = true;
     if (result.failed) summary.failed += 1;
   }
 
@@ -342,6 +532,9 @@ export async function anonymiseAgedRecordsWorker(
         scanned: result.scanned,
         anonymised: result.anonymised,
         skipped: result.skipped,
+        evidenceDeleted: result.evidenceDeleted,
+        evidenceFailed: result.evidenceFailed,
+        resumedFrom: result.resumedFrom,
         truncated: result.truncated,
         failed: result.failed,
         ...(result.errorCode ? { errorCode: result.errorCode } : {}),
@@ -357,6 +550,8 @@ export async function anonymiseAgedRecordsWorker(
         scanned: summary.scanned,
         anonymised: summary.anonymised,
         skipped: summary.skipped,
+        evidenceFailed: summary.evidenceFailed,
+        truncated: summary.truncated,
         failed: summary.failed,
         collections: counts,
       },

@@ -800,6 +800,18 @@ export const deleteAccountSchema = z.object({
   confirm: z.literal(true),
 });
 
+// Ops: legal hold on one admin_audit_logs row (brand-only route). The case id
+// is mandatory because a hold without a case reference cannot be released or
+// defended later; free-text reason is optional and capped.
+export const auditLegalHoldSchema = z
+  .object({
+    auditLogId: nonEmptyString.max(200),
+    hold: z.boolean(),
+    caseId: z.string().trim().min(3).max(120),
+    reason: z.string().trim().max(500).optional(),
+  })
+  .strict();
+
 // Franchise settlement (owner decision 2026-11-20). Months are `YYYY-MM`; the
 // service re-proves every key, so these schemas only reject shapeless bodies.
 export const settlementGenerateSchema = z.object({

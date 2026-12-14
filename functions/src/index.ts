@@ -288,6 +288,7 @@ import {
   migrateGuestSchema,
   verifyBonusSchema,
   deleteAccountSchema,
+  auditLegalHoldSchema,
   storeOperatingStatusSchema,
   settlementGenerateSchema,
   settlementListSchema,
@@ -330,6 +331,7 @@ const loadPetpoojaTestRunner = () => import("./modules/petpooja/testRunner");
 const loadRetention = () => import("./modules/ops/retention");
 const loadAgeRetention = () => import("./modules/ops/ageRetention");
 const loadAuditArchive = () => import("./modules/ops/auditArchive");
+const loadAuditLegalHold = () => import("./modules/ops/auditLegalHold");
 
 // Live production-key enforcement.
 //
@@ -3718,6 +3720,34 @@ app.post(
   }
 );
 
+// Ops/audit: the ONLY writer of `admin_audit_logs.legalHold`, the flag the
+// archive worker honours. Brand-only (branch roles can never reach it); the
+// service re-checks the caller and writes the hold + audit row atomically.
+// Not App Check-enrolled yet: no shipped client calls it, and enrolling ahead
+// of the client would 403 the first integration when enforcement is on.
+app.post(
+  "/ops/auditLegalHold",
+  requireAuth,
+  requireRole(["brand_owner", "developer"]),
+  validateBody(auditLegalHoldSchema),
+  async (req: AuthenticatedRequest, res) => {
+    try {
+      const { setAuditLegalHold } = await loadAuditLegalHold();
+      const result = await setAuditLegalHold(req.body, req.user);
+      res.status(200).json(result);
+    } catch (err: any) {
+      const typed =
+        typeof err?.statusCode === "number" && err.statusCode >= 400 && err.statusCode < 500;
+      respondRouteError(res, err, typed ? err.statusCode : 500, {
+        scope: "ops/auditLegalHold",
+        message: "Failed to change audit legal hold",
+        code: "AUDIT_LEGAL_HOLD_FAILED",
+        extra: { ...(typeof err?.code === "string" ? { code: err.code } : {}) },
+      });
+    }
+  }
+);
+
 app.post(
   "/auth/migrateGuest",
   requireAuth,
@@ -4268,7 +4298,9 @@ export const monthlyBranchSettlements = onSchedule(
       // the next tick. The job now runs daily, but a completed month short-circuits
       // before the branch scan, so the long lease only covers an in-flight pass.
       60 * 60 * 1000,
-      () => runMonthlySettlementScheduler()
+      () => runMonthlySettlementScheduler(),
+      // Money-adjacent: a missing lease must skip the tick, never run unguarded.
+      "strict-operation"
     );
     if (!ran) {
       console.log("[Settlements] previous run still active — skipped");
@@ -4307,7 +4339,9 @@ export const monthlyBranchPayouts = onSchedule(
     const { ran, result } = await withSchedulerLock(
       "monthly-branch-payouts",
       60 * 60 * 1000,
-      () => runScheduledPayoutsWorker()
+      () => runScheduledPayoutsWorker(),
+      // Money movement: never run without the lease.
+      "strict-operation"
     );
     if (!ran) {
       console.log("[Payouts] previous run still active — skipped");
@@ -4337,6 +4371,9 @@ export const cleanupExpiredGuestSessions = onSchedule(
     region: REGION,
     schedule: "0 3 * * *", // Daily at 3:00 AM IST
     timeZone: "Asia/Kolkata",
+    // Cart + subcollection cleanup across every expired guest: minutes, not the
+    // 60s v2 default (matches the other ops jobs).
+    timeoutSeconds: 540,
   },
   async () => {
     assertScheduledRuntime();
@@ -4382,10 +4419,23 @@ export const pruneOperationalRetention = onSchedule(
       return;
     }
     const summary = result as Awaited<ReturnType<typeof pruneOperationalRetentionWorker>>;
+    const truncated = summary.policies.filter((policy) => policy.truncated);
     console.log(
       `[Retention Prune] scanned ${summary.scanned}, deleted ${summary.deleted}, ` +
-        `failed ${summary.failed}`
+        `failed ${summary.failed}, truncated ${truncated.length}` +
+        `${truncated.length > 0 ? ` (${truncated.map((p) => `${p.collection}.${p.field}`).join(",")})` : ""}, ` +
+        `opsRecorded ${summary.opsRecorded}`
     );
+    if (summary.failed > 0) {
+      // Fail loud: a broken policy would otherwise grow its collection forever
+      // while the run reports green. Per-policy isolation already ran the rest.
+      throw new Error(
+        `Retention prune failed for ${summary.policies
+          .filter((policy) => policy.failed)
+          .map((policy) => `${policy.collection}.${policy.field}(${policy.errorCode ?? "unknown"})`)
+          .join(",")}`
+      );
+    }
   }
 );
 
@@ -4417,7 +4467,8 @@ export const anonymiseAgedRecords = onSchedule(
     const summary = result as Awaited<ReturnType<typeof anonymiseAgedRecordsWorker>>;
     console.log(
       `[Age Retention] scanned ${summary.scanned}, anonymised ${summary.anonymised}, ` +
-        `skipped ${summary.skipped}, failed ${summary.failed}, opsRecorded ${summary.opsRecorded}`
+        `skipped ${summary.skipped}, evidenceFailed ${summary.evidenceFailed}, ` +
+        `truncated ${summary.truncated}, failed ${summary.failed}, opsRecorded ${summary.opsRecorded}`
     );
   }
 );

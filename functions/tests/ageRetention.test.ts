@@ -102,6 +102,7 @@ interface QueryCall {
   collection: string;
   cutoffMs: number;
   limit: number;
+  usedCursor: boolean;
 }
 
 function createFakeFirestore(seed: Record<string, Array<{ id: string; data: any }>>) {
@@ -144,7 +145,7 @@ function createFakeFirestore(seed: Record<string, Array<{ id: string; data: any 
         return query;
       },
       async get() {
-        queryCalls.push({ collection: name, cutoffMs: millisOf(cutoff), limit });
+        queryCalls.push({ collection: name, cutoffMs: millisOf(cutoff), limit, usedCursor: after !== undefined });
         const rows = [...store.entries()]
           .filter(
             ([path]) =>
@@ -327,5 +328,125 @@ describe("anonymiseAgedRecordsWorker", () => {
     expect(summary.anonymised).toBe(1);
     expect(summary.collections.some((c) => c.truncated)).toBe(true);
     expect(fake.commitSizes).toEqual([1]);
+  });
+
+  it("resumes from the persisted cursor after a truncated run instead of rescanning the head", async () => {
+    const base = yearsAgo(4).getTime();
+    const tickets = Array.from({ length: 6 }, (_, i) => ({
+      id: `t${i}`,
+      data: {
+        createdAt: new Date(base + i * 1000),
+        ...(i < 3
+          ? { piiAnonymisedAt: "MOCK_SERVER_TS" }
+          : { customerName: `Person ${i}` }),
+      },
+    }));
+    const fake = createFakeFirestore({ support_tickets: tickets, orders: [] });
+    const options = {
+      db: fake.db,
+      now: () => NOW,
+      batchLimit: 2,
+      maxUpdatesPerRun: 1,
+      logger: () => {},
+    };
+
+    const first = await anonymiseAgedRecordsWorker(options);
+    expect(first.truncated).toBe(true);
+    const cursorDoc = fake.store.get("scheduler_locks/age-retention-cursors");
+    expect(typeof cursorDoc.support_tickets).toBe("string");
+    const savedCursor = cursorDoc.support_tickets;
+
+    const queriesBefore = fake.queryCalls.length;
+    const second = await anonymiseAgedRecordsWorker(options);
+    const resumedQuery = fake.queryCalls
+      .slice(queriesBefore)
+      .find((call) => call.collection === "support_tickets");
+    // The second run starts AFTER the saved document, not at the oldest row.
+    expect(resumedQuery?.usedCursor).toBe(true);
+    expect(second.collections[0].resumedFrom).toBe(savedCursor);
+    expect(second.truncated).toBe(true);
+
+    // A completed pass wraps the cursor so skipped rows are revisited.
+    await anonymiseAgedRecordsWorker({ ...options, maxUpdatesPerRun: 2000 });
+    expect(fake.store.get("scheduler_locks/age-retention-cursors").support_tickets).toBe("");
+  });
+
+  it("leaves a ticket unmarked and retryable when Storage evidence deletion fails", async () => {
+    const fake = createFakeFirestore({
+      support_tickets: [
+        {
+          id: "old_ticket",
+          data: {
+            createdAt: yearsAgo(4),
+            customerId: "u_evidence",
+            customerName: "Ada Lovelace",
+            attachments: ["https://firebasestorage.googleapis.com/v0/b/bucket/o/photo"],
+          },
+        },
+      ],
+      orders: [],
+    });
+    const seen: Array<{ attachments: unknown; uid: string }> = [];
+    const failed = await anonymiseAgedRecordsWorker({
+      db: fake.db,
+      now: () => NOW,
+      logger: () => {},
+      deleteTicketEvidence: async (attachments, uid) => {
+        seen.push({ attachments, uid });
+        return { ok: false, retryable: true, reason: "failed", filesDeleted: 0 };
+      },
+    });
+
+    expect(failed.evidenceFailed).toBe(1);
+    expect(seen[0]).toMatchObject({ uid: "u_evidence" });
+    const afterFailure = fake.store.get("support_tickets/old_ticket");
+    // The patch (which drops the attachment URLs) must NOT be applied: once
+    // the URLs are gone the objects can never be found again.
+    expect(afterFailure.attachments).toHaveLength(1);
+    expect(afterFailure.piiAnonymisedAt).toBeUndefined();
+    expect(afterFailure.customerName).toBe("Ada Lovelace");
+
+    const retried = await anonymiseAgedRecordsWorker({
+      db: fake.db,
+      now: () => NOW,
+      logger: () => {},
+      deleteTicketEvidence: async () => ({
+        ok: true,
+        retryable: false,
+        reason: "deleted",
+        filesDeleted: 2,
+      }),
+    });
+    expect(retried.collections[0].evidenceDeleted).toBe(2);
+    const afterSuccess = fake.store.get("support_tickets/old_ticket");
+    expect(afterSuccess.attachments).toBeUndefined();
+    expect(afterSuccess.piiAnonymisedAt).toBe("MOCK_SERVER_TS");
+  });
+
+  it("deletes the ticket's own Storage evidence before dropping its attachment references", async () => {
+    const { resolveEvidenceBuckets } = await import("../src/modules/tickets/evidenceUrls");
+    const bucket = resolveEvidenceBuckets()[0];
+    const objectPath = "support-evidence/u_real/tkt_1/photo.jpg";
+    const url = `https://firebasestorage.googleapis.com/v0/b/${bucket}/o/${encodeURIComponent(objectPath)}?alt=media`;
+    const fake = createFakeFirestore({
+      support_tickets: [
+        {
+          id: "old_ticket",
+          data: { createdAt: yearsAgo(4), customerId: "u_real", attachments: [url] },
+        },
+      ],
+      orders: [],
+    });
+
+    const summary = await anonymiseAgedRecordsWorker({
+      db: fake.db,
+      now: () => NOW,
+      logger: () => {},
+    });
+
+    expect(summary.collections[0].evidenceFailed).toBe(0);
+    const row = fake.store.get("support_tickets/old_ticket");
+    expect(row.attachments).toBeUndefined();
+    expect(row.piiAnonymisedAt).toBe("MOCK_SERVER_TS");
   });
 });

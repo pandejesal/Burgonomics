@@ -30,10 +30,14 @@
  * deleted by the operational pruner.
  */
 
+import { captureOpsFailure, opsFailureSnapshotId } from "./opsAlerts";
+
 /** Hot-retention bound for `admin_audit_logs`, in days from `createdAt`. */
 export const ADMIN_AUDIT_LOG_RETENTION_DAYS = 730;
 /** Collection expired audit rows are archived to before TTL expiry (legal hold). */
 export const ADMIN_AUDIT_LOG_ARCHIVE_COLLECTION = "admin_audit_logs_archive";
+/** One counts document per retention run, so a partial run stays auditable. */
+export const RETENTION_OPS_COLLECTION = "ops_retention_runs";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -225,8 +229,16 @@ export interface RetentionBatch {
   commit(): Promise<unknown>;
 }
 
+export interface RetentionOpsDocRef {
+  set(data: Record<string, unknown>, options?: { merge?: boolean }): Promise<unknown>;
+}
+
+export interface RetentionCollection extends RetentionQuery {
+  doc(id: string): RetentionOpsDocRef;
+}
+
 export interface RetentionDb {
-  collection(name: string): RetentionQuery;
+  collection(name: string): RetentionCollection;
   batch(): RetentionBatch;
 }
 
@@ -242,9 +254,14 @@ export interface RetentionPolicyResult {
   failed: boolean;
   /** Error CODE only — messages may carry payload fragments or PII. */
   errorCode?: string;
+  /** Stable-id failure snapshot captured for this policy (failed only). */
+  snapshotId?: string;
 }
 
 export interface RetentionSummary {
+  runId: string;
+  startedAtMs: number;
+  finishedAtMs: number;
   policies: RetentionPolicyResult[];
   scanned: number;
   deleted: number;
@@ -253,6 +270,9 @@ export interface RetentionSummary {
   failed: number;
   /** True when nothing was deleted and only counts were produced. */
   dryRun: boolean;
+  /** Whether the `ops_retention_runs/{runId}` counts document was written. */
+  opsRecorded: boolean;
+  opsErrorCode?: string;
 }
 
 export interface RetentionWorkerOptions {
@@ -334,10 +354,20 @@ function rowIsEligible(policy: RetentionPolicy, data: Record<string, unknown> | 
 }
 
 /**
+ * Stable per-policy snapshot id: a retrying tick overwrites the same row, and
+ * the alert dedupe window suppresses a second page for the same failure.
+ */
+export function retentionFailureSnapshotId(collection: string, field: string): string {
+  return opsFailureSnapshotId("retention_failed", `${collection}_${field}`);
+}
+
+/**
  * Prunes every allowlisted collection. A failing policy is isolated: it is
- * reported in the summary and the remaining policies still run. The worker
- * throws ONLY when every policy failed — a silent all-green summary on a total
- * outage would hide an unbounded-growth incident.
+ * snapshotted, reported in the summary and the remaining policies still run.
+ * The summary is always returned (even when every policy failed) and the
+ * SCHEDULER fails loudly on any `failed > 0` — a silent all-green summary on a
+ * total outage would hide an unbounded-growth incident, while throwing here
+ * would lose the per-policy counts the ops record and the log need.
  */
 export async function pruneOperationalRetentionWorker(
   options: RetentionWorkerOptions = {}
@@ -363,17 +393,22 @@ export async function pruneOperationalRetentionWorker(
   ) as unknown as RetentionDb;
 
   const startedAt = now();
+  const runId = new Date(startedAt).toISOString().replace(/[:.]/g, "-");
   const deadlineAt = startedAt + timeBudgetMs;
   // Budget counter: actual deletes live, would-deletes in dry-run, so the
   // per-run cap and truncation behave identically in both modes.
   let totalPlanned = 0;
   const summary: RetentionSummary = {
+    runId,
+    startedAtMs: startedAt,
+    finishedAtMs: startedAt,
     policies: [],
     scanned: 0,
     deleted: 0,
     wouldDelete: 0,
     failed: 0,
     dryRun,
+    opsRecorded: false,
   };
 
   for (const policy of RETENTION_POLICIES) {
@@ -452,6 +487,20 @@ export async function pruneOperationalRetentionWorker(
     } catch (err: unknown) {
       result.failed = true;
       result.errorCode = errorCodeOf(err);
+      // Stable-id snapshot per policy: a broken policy is a page, not a
+      // counter nobody reads. Failure to alert must not abort the others.
+      const snapshotId = retentionFailureSnapshotId(policy.collection, policy.field);
+      result.snapshotId = snapshotId;
+      await captureOpsFailure({
+        snapshotId,
+        message: `Operational retention policy failed for ${policy.collection}.${policy.field}`,
+        context: {
+          collection: policy.collection,
+          field: policy.field,
+          errorCode: result.errorCode,
+          retentionDays: policy.retentionDays,
+        },
+      });
     }
 
     logger(
@@ -467,10 +516,50 @@ export async function pruneOperationalRetentionWorker(
     if (result.failed) summary.failed += 1;
   }
 
-  if (summary.failed === RETENTION_POLICIES.length) {
-    throw new Error(
-      `Operational retention failed for all ${RETENTION_POLICIES.length} policies`
-    );
+  summary.finishedAtMs = now();
+
+  // One counts document per run, written even when a policy failed so a
+  // partial run stays auditable. A failed ops write never masks the prunes
+  // that did complete; dry-run writes nothing at all.
+  if (!dryRun) {
+    try {
+      const policies: Record<string, unknown> = {};
+      for (const result of summary.policies) {
+        policies[result.collection] = {
+          field: result.field,
+          scanned: result.scanned,
+          deleted: result.deleted,
+          wouldDelete: result.wouldDelete,
+          truncated: result.truncated,
+          failed: result.failed,
+          ...(result.errorCode ? { errorCode: result.errorCode } : {}),
+          ...(result.snapshotId ? { snapshotId: result.snapshotId } : {}),
+        };
+      }
+      await firestore.collection(RETENTION_OPS_COLLECTION).doc(runId).set(
+        {
+          runId,
+          startedAtMs: summary.startedAtMs,
+          finishedAtMs: summary.finishedAtMs,
+          startedAt: new Date(summary.startedAtMs).toISOString(),
+          finishedAt: new Date(summary.finishedAtMs).toISOString(),
+          dryRun,
+          scanned: summary.scanned,
+          deleted: summary.deleted,
+          failed: summary.failed,
+          truncated: summary.policies
+            .filter((result) => result.truncated)
+            .map((result) => `${result.collection}.${result.field}`),
+          policies,
+        },
+        { merge: true }
+      );
+      summary.opsRecorded = true;
+    } catch (err: unknown) {
+      summary.opsErrorCode = errorCodeOf(err);
+      logger(`[Retention] ops run record failed (${summary.opsErrorCode})`);
+    }
   }
+
   return summary;
 }

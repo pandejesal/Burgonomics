@@ -1,7 +1,9 @@
 import {
   EVIDENCE_ROOT,
   evidenceUserPrefix,
+  isEvidenceObjectPathBoundToCaller,
   isSafeEvidenceUid,
+  parseEvidenceUrl,
   resolveEvidenceBuckets,
 } from "../tickets/evidenceUrls";
 
@@ -227,6 +229,173 @@ export async function deleteEvidenceForUser(
     bucket: bucketNames[0] ?? null,
     buckets: bucketNames,
     prefix,
+    filesDeleted,
+  };
+}
+
+export interface EvidenceObjectErasureResult {
+  ok: boolean;
+  retryable: boolean;
+  reason: EvidenceErasureReason | "invalid_uid";
+  bucket: string | null;
+  buckets?: string[];
+  /** Evidence object paths targeted (not credentials). */
+  objectPaths: string[];
+  filesDeleted: number;
+  errorCode?: string;
+}
+
+/**
+ * Deletes the Storage objects behind ONE ticket's attachment URLs.
+ *
+ * `deleteEvidenceForUser` erases a whole uid's evidence folder, which is right
+ * for account deletion but wrong for age retention: the customer may still have
+ * a recent ticket whose photos must stay. This helper therefore targets only
+ * the exact objects the aged ticket references, and only when they are provably
+ * inside that ticket customer's own `support-evidence/<uid>/` folder. A URL
+ * that is foreign, unparseable or bound to another uid is left alone (the
+ * ticket's reference is still removed by the anonymisation patch, but we never
+ * delete another person's object).
+ *
+ * Same honest outcome contract as `deleteEvidenceForUser`: `ok` is true only
+ * when every targeted object was confirmed deleted (0 objects is a success: an
+ * old ticket may have no evidence). A retryable failure keeps the ticket
+ * unmarked so a later run retries it.
+ */
+export async function deleteTicketEvidenceObjects(
+  attachments: unknown,
+  uid: string,
+  deps: { bucketName?: string | null } = {}
+): Promise<EvidenceObjectErasureResult> {
+  const buckets =
+    deps && "bucketName" in deps
+      ? deps.bucketName
+        ? [deps.bucketName]
+        : []
+      : resolveEvidenceBuckets();
+  const targets: Array<{ bucket: string; objectPath: string }> = [];
+  const seen = new Set<string>();
+  if (Array.isArray(attachments) && buckets.length === 0 && attachments.length > 0) {
+    // Without a resolvable bucket nothing can be proven deleted; same honest
+    // failure as the account-erasure path (never stamp an unverified erasure).
+    return {
+      ok: false,
+      retryable: true,
+      reason: "no_bucket",
+      bucket: null,
+      buckets,
+      objectPaths: [],
+      filesDeleted: 0,
+    };
+  }
+  if (Array.isArray(attachments) && buckets.length > 0) {
+    for (const raw of attachments) {
+      const parsed = parseEvidenceUrl(raw, buckets);
+      if (!parsed) continue;
+      if (!parsed.objectPath.startsWith(`${EVIDENCE_ROOT}/`)) continue;
+      // Ownership proof: only the ticket customer's own folder is deleted.
+      if (!isSafeEvidenceUid(uid) || !isEvidenceObjectPathBoundToCaller(parsed.objectPath, uid)) {
+        continue;
+      }
+      const key = `${parsed.bucket}\u0000${parsed.objectPath}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      targets.push(parsed);
+    }
+  }
+  const objectPaths = targets.map((target) => target.objectPath);
+  const bucketNames = [...new Set(targets.map((target) => target.bucket))];
+
+  if (targets.length === 0) {
+    return {
+      ok: true,
+      retryable: false,
+      reason: "deleted",
+      bucket: null,
+      buckets,
+      objectPaths,
+      filesDeleted: 0,
+    };
+  }
+
+  let getStorage: (() => { bucket(name?: string): any }) | undefined;
+  try {
+    ({ getStorage } = await import("firebase-admin/storage"));
+  } catch {
+    getStorage = undefined;
+  }
+  if (typeof getStorage !== "function") {
+    return {
+      ok: false,
+      retryable: true,
+      reason: "storage_unavailable",
+      bucket: bucketNames[0] ?? null,
+      buckets: bucketNames,
+      objectPaths,
+      filesDeleted: 0,
+    };
+  }
+
+  let filesDeleted = 0;
+  let firstFailure: { reason: EvidenceErasureReason; errorCode: string; bucket: string } | null =
+    null;
+  for (const target of targets) {
+    try {
+      const bucket = getStorage().bucket(target.bucket);
+      if (typeof bucket.getFiles === "function") {
+        // Every generation, matching the account-erasure path: a versioned
+        // bucket must not keep a downloadable previous copy.
+        const [files] = await bucket.getFiles({ prefix: target.objectPath, versions: true });
+        for (const file of files ?? []) {
+          if (file?.name !== target.objectPath) continue;
+          await file.delete();
+          filesDeleted += 1;
+        }
+      } else if (typeof bucket.file === "function") {
+        await bucket.file(target.objectPath).delete({ ignoreNotFound: true });
+        filesDeleted += 1;
+      } else if (typeof bucket.deleteFiles === "function") {
+        const [deleted] = await bucket.deleteFiles({ prefix: target.objectPath, force: true });
+        if (Array.isArray(deleted)) filesDeleted += deleted.length;
+      } else {
+        throw Object.assign(new Error("storage delete unavailable"), { code: "unavailable" });
+      }
+    } catch (err: any) {
+      const message = typeof err?.message === "string" ? err.message : "";
+      // An object that is already gone is a success; a missing BUCKET is not.
+      const objectGone =
+        (err?.code === 404 || err?.code === "404" || err?.code === "not-found") &&
+        !/bucket[\s\S]{0,60}(does not exist|not found|no such bucket)/i.test(message);
+      if (objectGone) continue;
+      const failure = classifyStorageFailure(err);
+      console.warn(
+        `[Evidence Erasure] ticket evidence delete failed for ${target.objectPath}:`,
+        failure.reason,
+        failure.errorCode
+      );
+      if (!firstFailure) firstFailure = { ...failure, bucket: target.bucket };
+    }
+  }
+
+  if (firstFailure) {
+    return {
+      ok: false,
+      retryable: true,
+      reason: firstFailure.reason,
+      bucket: firstFailure.bucket,
+      buckets: bucketNames,
+      objectPaths,
+      filesDeleted,
+      errorCode: firstFailure.errorCode,
+    };
+  }
+  return {
+    ok: true,
+    retryable: false,
+    reason: "deleted",
+    bucket: bucketNames[0] ?? null,
+    buckets: bucketNames,
+    objectPaths,
     filesDeleted,
   };
 }
