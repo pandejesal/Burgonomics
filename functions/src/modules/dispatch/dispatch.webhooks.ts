@@ -946,6 +946,11 @@ function eventTimestampMs(payload: any): number | null {
     payload?.delivery_time ??
     payload?.return_time ??
     payload?.rts_time ??
+    // Shadowfax CANCELLED callbacks carry ONLY `cancel_time`; without this the
+    // event was parked as "missing_timestamp" and the cancellation was never
+    // contained (the order stayed dispatched until the 15-minute poller).
+    payload?.cancel_time ??
+    payload?.cancelled_at ??
     payload?.time;
   if (raw === undefined || raw === null) return null;
   if (typeof raw === "number" && Number.isFinite(raw)) {

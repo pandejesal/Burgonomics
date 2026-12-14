@@ -140,6 +140,20 @@ describe("Shadowfax timestamp-less callbacks", () => {
     expect(parkedRows()).toEqual([]);
   });
 
+  it("accepts cancel_time as the timestamp on a CANCELLED callback", async () => {
+    const payload = {
+      order_status: "CANCELLED",
+      sfx_order_id: "SFX-1",
+      client_order_id: ORDER_ID,
+      cancel_time: new Date().toISOString(),
+    };
+    await handleDispatchWebhook("shadowfax", JSON.stringify(payload), SFX_SECRET, payload);
+
+    // The documented CANCELLED body has no allot/delivery time. It must be
+    // contained, not parked as an unverifiable timestamp-less event.
+    expect(parkedRows()).toEqual([]);
+  });
+
   it("still refuses a bad signature before any park", async () => {
     const payload = { order_status: "DELIVERED", sfx_order_id: "SFX-1", client_order_id: ORDER_ID };
     await expect(
