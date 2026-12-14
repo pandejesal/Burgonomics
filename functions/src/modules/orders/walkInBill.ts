@@ -77,6 +77,8 @@ export function walkInLineFor(
     !product ||
     product.branchId !== branchId ||
     product.inStock !== true ||
+    product.isAvailable === false ||
+    product.available === false ||
     typeof product.price !== "number" ||
     !Number.isFinite(product.price) ||
     product.price < 0 ||

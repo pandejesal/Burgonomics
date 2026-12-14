@@ -248,6 +248,16 @@ export function validateOptionSelections(
         `a required option group${group.name ? ` "${group.name}"` : ""} has no selection`
       );
     }
+    // "Choose any 2 sides" is a minimum, not just a required-any check. The
+    // customer UI enforces it, but the server is the authority for a stale or
+    // tampered client.
+    if (minSelections > 1 && selectedInGroup.length < minSelections) {
+      throw itemOptionError(
+        "ITEM_OPTION_REQUIRED",
+        itemName,
+        `option group${group.name ? ` "${group.name}"` : ""} requires at least ${minSelections} selection(s), got ${selectedInGroup.length}`
+      );
+    }
 
     const maxSelections = Number(group.maxSelections);
     if (
