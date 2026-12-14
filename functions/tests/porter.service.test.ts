@@ -158,6 +158,19 @@ beforeEach(() => {
   config.porter.webhookSecret = TEST_PORTER_WEBHOOK_SECRET;
   prevOtpSecret = process.env.OTP_HMAC_SECRET;
   process.env.OTP_HMAC_SECRET = TEST_OTP_SECRET;
+  // Canonical outlet records: pickup GPS comes ONLY from
+  // branches/{branchId}.coordinates (the client-writable order snapshot is not
+  // authority). Coordinates match each suite's order fixtures.
+  savedDocs["branches/branch_ahmedabad_1"] = {
+    name: "Burgonomics CG Road",
+    phone: "+91 98250 12345",
+    coordinates: { lat: 23.0131, lng: 72.5085 },
+  };
+  savedDocs["branches/branch_bengaluru_1"] = {
+    name: "Burgonomics Indiranagar",
+    phone: "+91 98250 12345",
+    coordinates: { lat: 12.9719, lng: 77.6412 },
+  };
 });
 
 afterEach(() => {

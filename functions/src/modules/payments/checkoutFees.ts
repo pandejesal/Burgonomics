@@ -8,8 +8,8 @@ import { db } from "../../core/firebase";
 import {
   dropGpsMissingError,
   isRealCoordinatePair,
+  pickupCoordinatesFromBranch,
   pickupGpsMissingError,
-  resolvePickupCoordinates,
 } from "../../core/utils/pickupCoords";
 import { resolveBranchId } from "./branchResolver";
 import { assertOutletOpenForOnlineOrders } from "./outletStatus";
@@ -242,10 +242,9 @@ export async function resolveCheckoutFees(
 
   // R5: pickup comes ONLY from server data for this branch/store. The request
   // body carries just the drop pin; there is no accepted pickup field at all.
-  // From the ONE branch snapshot above — never a second branch read.
-  const pickup = await resolvePickupCoordinates({
-    branchCoordinates: branchData.coordinates,
-  });
+  // From the ONE canonical branch snapshot above — never a second branch read
+  // and never the client-writable order snapshot.
+  const pickup = pickupCoordinatesFromBranch(branchData);
   if (!pickup) throw pickupGpsMissingError();
 
   // Fetched here, not at module scope: a pickup/dine-in checkout never quotes a

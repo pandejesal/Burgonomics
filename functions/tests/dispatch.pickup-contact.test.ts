@@ -361,7 +361,8 @@ describe("pickup contact is resolved from the CANONICAL branch before book/claim
     // `orders.store` is an allowed key of the customer order-create allowlist
     // (firestore.rules), so a customer can stamp ANY phone at placement. A
     // hostile-but-valid snapshot with no canonical branch record must be a
-    // typed 422, never a booking to that number.
+    // typed 422, never a booking to that number. The pickup GPS gate runs
+    // first and is equally canonical-only, so the refusal is the GPS code.
     seedDemoOrder("ord_legacy_snapshot", {
       store: { name: "Burgonomics Legacy", phone: "+91 98250 12345" },
     });
@@ -370,7 +371,7 @@ describe("pickup contact is resolved from the CANONICAL branch before book/claim
 
     const err: any = await dispatchBook({ orderId: "ord_legacy_snapshot" }).catch((e) => e);
 
-    expect(err).toMatchObject({ statusCode: 422, code: "DISPATCH_PICKUP_PHONE_MISSING" });
+    expect(err).toMatchObject({ statusCode: 422, code: "DISPATCH_PICKUP_GPS_MISSING" });
     expect(fetchCalls).toHaveLength(0);
     const doc = savedDocs["orders/ord_legacy_snapshot"];
     expect(doc.dispatchStatus).toBeUndefined();
@@ -433,7 +434,9 @@ describe("pickup contact is resolved from the CANONICAL branch before book/claim
 
     try {
       const err: any = await dispatchBook({ orderId: "ord_branch_read_throws" }).catch((e) => e);
-      expect(err).toMatchObject({ statusCode: 422, code: "DISPATCH_PICKUP_PHONE_MISSING" });
+      // The pickup GPS gate reads the same canonical document first, so a
+      // read failure is its typed 422; the phone resolver would refuse too.
+      expect(err).toMatchObject({ statusCode: 422, code: "DISPATCH_PICKUP_GPS_MISSING" });
       expect(fetchCalls).toHaveLength(0);
       expect(savedDocs["orders/ord_branch_read_throws"].dispatchStatus).toBeUndefined();
     } finally {
@@ -450,7 +453,7 @@ describe("pickup contact is resolved from the CANONICAL branch before book/claim
 
     const err: any = await dispatchBook({ orderId: "ord_unsafe_branch" }).catch((e) => e);
 
-    expect(err).toMatchObject({ statusCode: 422, code: "DISPATCH_PICKUP_PHONE_MISSING" });
+    expect(err).toMatchObject({ statusCode: 422, code: "DISPATCH_PICKUP_GPS_MISSING" });
     expect(fetchCalls).toHaveLength(0);
     expect(savedDocs["orders/ord_unsafe_branch"].dispatchStatus).toBeUndefined();
   });
@@ -640,10 +643,13 @@ describe("pickup-contact resolution stays multi-tenant safe", () => {
     expect(savedDocs["orders/ord_other_branch"].dispatchStatus).toBeUndefined();
   });
 
-  it("never uses another branch's phone when the order's branch document is missing", async () => {
-    // The order points at branchId `demo` (no branches/demo doc). A sibling
-    // branch's number exists and must NOT leak across tenants.
+  it("never uses another branch's phone when the order's branch has no usable phone", async () => {
+    // The order points at branchId `demo`. Its canonical record exists with a
+    // valid GPS pin but no phone; a sibling branch's number exists and must
+    // NOT leak across tenants (the pickup GPS gate passes, the phone gate is
+    // what refuses here).
     seedDemoOrder("ord_no_branch_doc");
+    seedBranchPhone("demo", undefined);
     seedBranchPhone("branch_other", "+91 98250 99999");
     borzoWire("BRZ-NEVER");
 

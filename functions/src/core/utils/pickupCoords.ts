@@ -5,18 +5,23 @@ import { isSafeDocId } from "../security";
  * REAL pickup (store) coordinate resolution for dispatch — ZERO-FAKE / H-R19.
  *
  * A courier must never be booked against a fabricated pickup: a made-up store
- * pin sends the rider to the wrong place while the food goes cold. Resolution
- * order (first REAL pair wins, nothing is ever defaulted):
- *   1. `order.branchCoordinates` — the store GPS snapshotted onto the order at
- *      placement (customer app writes it from the outlet registry).
- *   2. `order.store.lat/lng` — legacy orders carrying the store record inline.
- *   3. `branches/{branchId}.coordinates.{lat,lng}` — the canonical branch
- *      document (references/firestore_schema.md Branch.coordinates) so an
- *      older order without a snapshot still dispatches to the RIGHT store.
+ * pin sends the rider to the wrong place while the food goes cold.
  *
- * Every candidate must be a finite, in-range, non-null-island pair; anything
- * else is treated as "no coordinate" and the caller fails closed (422) instead
- * of routing to (0,0) or a default city pin.
+ * AUTHORITY: the canonical `branches/{order.branchId}.coordinates.{lat,lng}`
+ * document ONLY (references/firestore_schema.md Branch.coordinates).
+ *
+ * WHY NOTHING ELSE. `orders.branchCoordinates` and `orders.store` are allowed
+ * keys of the customer order-create allowlist (firestore.rules
+ * `orderCreateAllowedKeys`), so a customer can stamp ANY pickup point at
+ * placement. Trusting either dispatches a paid rider to an attacker-chosen
+ * location. The order snapshot is therefore NOT a candidate: an absent or
+ * unsafe branchId, a missing branch document, and absent/invalid canonical
+ * coordinates all resolve to null, and the caller fails closed with the typed
+ * 422 `DISPATCH_PICKUP_GPS_MISSING` instead of routing to (0,0), a default city
+ * pin, or the forged snapshot.
+ *
+ * Coordinates must be a finite, in-range, non-null-island pair; anything else
+ * is treated as "no coordinate".
  */
 
 export interface PickupCoordinates {
@@ -46,28 +51,32 @@ function pair(lat: unknown, lng: unknown): PickupCoordinates | null {
 }
 
 /**
- * Resolves the store pickup GPS for an order, or null when no REAL coordinate
- * exists anywhere (caller must fail closed). The branch-document read only
- * happens when the order snapshot carries none, and a failed read degrades to
- * null (422, retryable) — never to a default pin.
+ * Validates the canonical branch document's `coordinates` field. Callers that
+ * already hold a `branches/{id}` snapshot (checkout pricing) use this directly
+ * so the document is read once and never re-derived from client data.
+ */
+export function pickupCoordinatesFromBranch(
+  branch: Record<string, any> | null | undefined
+): PickupCoordinates | null {
+  const coords = branch?.coordinates;
+  return pair(coords?.lat, coords?.lng);
+}
+
+/**
+ * Resolves the store pickup GPS for an order from the canonical branch
+ * document, or null when no REAL canonical coordinate exists (caller must fail
+ * closed). A read failure is also null (422, retryable) — never a default pin.
  */
 export async function resolvePickupCoordinates(
   order: Record<string, any> | null | undefined
 ): Promise<PickupCoordinates | null> {
   const o = order || {};
-
-  const snapshot = pair(o.branchCoordinates?.lat, o.branchCoordinates?.lng);
-  if (snapshot) return snapshot;
-
-  const inlineStore = pair(o.store?.lat, o.store?.lng);
-  if (inlineStore) return inlineStore;
-
   const branchId = typeof o.branchId === "string" ? o.branchId : "";
   if (!branchId || !isSafeDocId(branchId)) return null;
   try {
     const snap = await db.collection("branches").doc(branchId).get();
-    const coords = snap.data?.()?.coordinates;
-    return pair(coords?.lat, coords?.lng);
+    if (!snap?.exists) return null;
+    return pickupCoordinatesFromBranch(snap.data?.() || {});
   } catch (err: any) {
     // Fail closed: an unreadable branch doc must not become a default pin.
     console.warn(

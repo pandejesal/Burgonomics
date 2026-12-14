@@ -871,8 +871,8 @@ export async function bookPorterRider(
   // against a fabricated drop pin.
   if (!(drop?.lat && drop?.lng)) throw dropGpsMissingError();
   // Fail-closed PICKUP GPS (H-R19 parity): never book a courier to a default
-  // store pin. Real coordinates only: order.branchCoordinates (snapshot) →
-  // order.store → branches/{branchId}.coordinates (the canonical branch doc).
+  // store pin, and never to a client-supplied one. Real coordinates only from
+  // the canonical branches/{branchId}.coordinates document.
   const pickupCoords = await resolvePickupCoordinates(order);
   if (!pickupCoords) throw pickupGpsMissingError();
 

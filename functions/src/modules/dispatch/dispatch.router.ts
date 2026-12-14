@@ -890,8 +890,8 @@ function assertOrderDispatchable(order: any): void {
   if (!(drop?.lat && drop?.lng)) throw dropGpsMissingError();
   // Fail-closed PICKUP GPS (H-R19 parity): a courier booked against a
   // fabricated pickup would be sent to the wrong store — the same class of
-  // fake as a fabricated drop pin. Resolved separately (order snapshot →
-  // branch document) by resolvePickupCoordinates, still pre-claim; a miss
+  // fake as a fabricated drop pin. Resolved separately (canonical branch
+  // document only) by resolvePickupCoordinates, still pre-claim; a miss
   // throws DISPATCH_PICKUP_GPS_MISSING (422, retryable).
 }
 
@@ -905,7 +905,7 @@ function assertDispatchNotLocked(order: any): void {
 
 /**
  * Builds the quote context from REAL coordinates only: pickup is resolved
- * pre-claim (order snapshot → branch document — see resolvePickupCoordinates)
+ * pre-claim from the canonical branch document (see resolvePickupCoordinates)
  * and the drop was validated in assertOrderDispatchable. No default city pin,
  * no null island: a miss never reaches here (422 upstream).
  */
@@ -1204,7 +1204,7 @@ export async function dispatchBook(params: DispatchBookParams): Promise<any> {
 
   assertOrderDispatchable(order);
   // Pickup GPS resolved BEFORE the claim (a bad order never parks a lease):
-  // branchCoordinates snapshot → order.store → branches/{branchId}.coordinates.
+  // branches/{branchId}.coordinates ONLY — the order snapshot is client-writable.
   const pickup = await resolvePickupCoordinates(order);
   if (!pickup) throw pickupGpsMissingError();
   // Pickup CONTACT resolved from the CANONICAL branch record only. A missing

@@ -60,7 +60,7 @@ const { mockDb, savedDocs } = vi.hoisted(() => {
               name: "Burgonomics CG Road",
               razorpayAccountId: "acc_branch_ahmedabad_1",
               active: true,
-              branchCoordinates: { lat: 23.0131, lng: 72.5085 },
+              coordinates: { lat: 23.0131, lng: 72.5085 },
             }),
             ref,
           };
@@ -606,7 +606,7 @@ describe("End-to-End Platform Integration Flow", () => {
       name: "Burgonomics CG Road",
       razorpayAccountId: "acc_branch_ahmedabad_1",
       active: true,
-      branchCoordinates: { lat: 23.0131, lng: 72.5085 },
+      coordinates: { lat: 23.0131, lng: 72.5085 },
     };
     savedDocs[`branch_monthly_fees/${branchMonthlyFeeId("branch_ahmedabad_cg_road", istMonthKey())}`] = {
       branchId: "branch_ahmedabad_cg_road",
