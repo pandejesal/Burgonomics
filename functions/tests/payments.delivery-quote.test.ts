@@ -341,6 +341,81 @@ describe("createPaymentOrder charges the persisted courier quote (R6)", () => {
   });
 });
 
+describe("createPaymentOrder uses the quote's outlet threshold", () => {
+  it("charges delivery below the outlet's Rs.499 threshold", async () => {
+    seedQuote("dfq_thr_499_charge", { freeDeliveryThresholdPaise: 49_900 });
+    seedOrder(ORDER_ID, {
+      deliveryQuoteId: "dfq_thr_499_charge",
+      // 2 x 199 = Rs.398, below Rs.499 even though above the Rs.300 default.
+      items: [{ id: "l1", productId: "p1", name: "Burger", price: 199, quantity: 2 }],
+    });
+
+    const res = await createPaymentOrder(
+      baseOrderParams({ deliveryQuoteId: "dfq_thr_499_charge" })
+    );
+    expect(res.pricing).toMatchObject({
+      deliveryFee: FEE,
+      freeDeliveryThresholdPaise: 49_900,
+      freeDeliveryApplied: false,
+    });
+    expect(res.pricing.split.deliverySubsidyPaise).toBe(0);
+  });
+
+  it("waives delivery above the outlet's Rs.499 threshold and records the subsidy", async () => {
+    seedQuote("dfq_thr_499_free", { freeDeliveryThresholdPaise: 49_900 });
+    seedOrder(ORDER_ID, {
+      deliveryQuoteId: "dfq_thr_499_free",
+      // 3 x 199 = Rs.597, above Rs.499.
+      items: [{ id: "l1", productId: "p1", name: "Burger", price: 199, quantity: 3 }],
+    });
+
+    const res = await createPaymentOrder(
+      baseOrderParams({ deliveryQuoteId: "dfq_thr_499_free" })
+    );
+    expect(res.pricing).toMatchObject({
+      deliveryFee: 0,
+      freeDeliveryThresholdPaise: 49_900,
+      freeDeliveryApplied: true,
+    });
+    expect(res.pricing.split.deliverySubsidyPaise).toBe(4255); // Rs.42.55 courier
+  });
+
+  it("keeps the Rs.300 fallback for a legacy quote with no threshold", async () => {
+    seedQuote("dfq_legacy_threshold");
+    seedOrder(ORDER_ID, {
+      deliveryQuoteId: "dfq_legacy_threshold",
+      items: [{ id: "l1", productId: "p1", name: "Burger", price: 199, quantity: 2 }],
+    });
+
+    const res = await createPaymentOrder(
+      baseOrderParams({ deliveryQuoteId: "dfq_legacy_threshold" })
+    );
+    // Rs.398 clears the legacy default even though it would not clear Rs.499.
+    expect(res.pricing).toMatchObject({
+      deliveryFee: 0,
+      freeDeliveryThresholdPaise: 30_000,
+      freeDeliveryApplied: true,
+    });
+  });
+
+  it("ignores a client-supplied threshold; the bound quote is authoritative", async () => {
+    seedQuote("dfq_thr_authority", { freeDeliveryThresholdPaise: 49_900 });
+    seedOrder(ORDER_ID, {
+      deliveryQuoteId: "dfq_thr_authority",
+      items: [{ id: "l1", productId: "p1", name: "Burger", price: 199, quantity: 2 }],
+    });
+
+    const res = await createPaymentOrder({
+      ...baseOrderParams({ deliveryQuoteId: "dfq_thr_authority" }),
+      // A caller trying to make delivery free: never read.
+      freeDeliveryThresholdPaise: 1,
+      deliveryFee: 0,
+    } as any);
+    expect(res.pricing.freeDeliveryThresholdPaise).toBe(49_900);
+    expect(res.pricing.deliveryFee).toBe(FEE);
+  });
+});
+
 describe("repricing at verify (R7)", () => {
   it("reuses the stored server fee and never calls a provider", async () => {
     const fetchSpy = vi.fn();

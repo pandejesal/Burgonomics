@@ -49,7 +49,7 @@ import { assertDeliveryMinimum } from "./deliveryMinimum";
 import { settlementCapturePending, isProviderConfirmedCapture, isManuallyConfirmedCapture, processedRefundMap, withoutProcessedRefund } from "../settlements/settlementMath";
 import { queueRefundCorrectionInTx } from "./settlementCaptureRecovery";
 import { ensureMonthlyFeeHold, applyRefundToMonthlyFee, type MonthlyFeeHold } from "./monthlyFee";
-import { bindDeliveryQuote, deliveryQuoteError } from "./deliveryQuotes";
+import { bindDeliveryQuote, deliveryQuoteError, type BoundDeliveryQuote } from "./deliveryQuotes";
 import { assertServerOnlineDraft } from "../orders/createOnlineDraft";
 import { getRazorpayClient, getRazorpayKeyId } from "./razorpayClient";
 import { isOrderTerminalForRouteTransfer } from "./routeTransfers";
@@ -363,7 +363,8 @@ export interface CreateOrderParams {
 
 /**
  * R6: loads the persisted courier quote and binds it to this order inside a
- * transaction, returning the fee to charge.
+ * transaction, returning the fee to charge and the outlet free-delivery
+ * threshold the quote was minted with.
  *
  * The quote is the ONLY source of a delivery fee. Every binding is enforced
  * here, atomically with the single-use claim:
@@ -379,7 +380,7 @@ async function bindDeliveryQuoteForOrder(args: {
   uid: string;
   branchId: string;
   requireExistingBinding?: boolean;
-}): Promise<number> {
+}): Promise<BoundDeliveryQuote> {
   const { quoteId, orderId, uid, branchId } = args;
   if (!quoteId) {
     throw deliveryQuoteError(
@@ -1784,7 +1785,7 @@ export async function createPaymentOrder(params: CreateOrderParams) {
   // is loaded and bound to this order inside a transaction before any gateway
   // order is minted; the client `deliveryFee` and the old static ₹35 are gone.
   // A delivery without a usable quote refuses here — never 0, never a default.
-  const serverDeliveryFee =
+  const boundDeliveryQuote =
     orderType === "delivery"
       ? await bindDeliveryQuoteForOrder({
           // The server draft resolved and bound this quote. A payment request
@@ -1796,6 +1797,7 @@ export async function createPaymentOrder(params: CreateOrderParams) {
           requireExistingBinding: typeof orderData.onlineDraft.paymentStarted === "boolean",
         })
       : undefined;
+  const serverDeliveryFee = boundDeliveryQuote?.fee;
 
   const pricing = await calculateOrderPricing({
     // PAY-13: the DOCUMENT's cart, not the request's.
@@ -1803,6 +1805,11 @@ export async function createPaymentOrder(params: CreateOrderParams) {
     branchId,
     orderType,
     serverDeliveryFee,
+    // The quote's outlet threshold is the ONLY free-delivery rule this charge
+    // may use; a request body can never supply it.
+    ...(boundDeliveryQuote?.freeDeliveryThresholdPaise !== undefined
+      ? { freeDeliveryThresholdPaise: boundDeliveryQuote.freeDeliveryThresholdPaise }
+      : {}),
     couponCode,
     // The per-customer coupon limit applies to the customer who is paying.
     customerId: params.customerId,

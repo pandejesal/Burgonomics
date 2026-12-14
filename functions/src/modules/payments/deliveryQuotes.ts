@@ -25,12 +25,43 @@ export interface DeliveryFeeQuote {
   dropLat: number;
   dropLng: number;
   fee: number;
+  /**
+   * The outlet free-delivery threshold stamped by POST /checkout/fees. Absent
+   * on quotes minted before the stamp existed; the pricing engine then uses the
+   * documented Rs.300 default.
+   */
+  freeDeliveryThresholdPaise?: number;
   provider: string;
   providerQuoteId: string | null;
   createdAt: unknown;
   createdAtMs: number;
   expiresAt: number;
   usedByOrderId: string | null;
+}
+
+/**
+ * The free-delivery threshold a persisted quote carries, in paise, or
+ * `undefined` for a legacy quote with no usable stamp. Fail closed: anything
+ * absent, non-numeric or non-positive is "no threshold", so the engine keeps
+ * its Rs.300 default rather than reading a malformed value as "always free".
+ */
+export function deliveryQuoteFreeDeliveryThresholdPaise(
+  quote: any
+): number | undefined {
+  const value = Number(quote?.freeDeliveryThresholdPaise);
+  if (!Number.isFinite(value) || value <= 0) return undefined;
+  const paise = Math.round(value);
+  return Number.isSafeInteger(paise) && paise > 0 ? paise : undefined;
+}
+
+/**
+ * A validated quote binding: the fee to charge plus the outlet threshold the
+ * quote was minted with. Both travel together so a pricing lane cannot bind a
+ * fee and forget the rule that decides whether the customer pays it.
+ */
+export interface BoundDeliveryQuote {
+  fee: number;
+  freeDeliveryThresholdPaise?: number;
 }
 
 export function deliveryQuoteError(
@@ -118,11 +149,12 @@ export const CASH_QUOTE_GRACE_MS = 5 * 60 * 1000;
 
 /**
  * Enforces R6's binding rules on a persisted quote. Returns the fee to charge
- * (never a default). Throws 409 DELIVERY_QUOTE_REQUIRED when there is no
+ * (never a default) and the outlet free-delivery threshold the quote carries
+ * (absent on legacy quotes). Throws 409 DELIVERY_QUOTE_REQUIRED when there is no
  * usable quote and 409 DELIVERY_QUOTE_EXPIRED for any binding mismatch —
  * expired, other uid, other branch, another address, or another order.
  */
-export function assertDeliveryQuoteBindable(input: DeliveryQuoteBinding): number {
+export function assertDeliveryQuoteBindable(input: DeliveryQuoteBinding): BoundDeliveryQuote {
   const { quote, orderId, uid, branchId, dropLat, dropLng, expiryAtMs } = input;
   if (!quote) {
     throw deliveryQuoteError(
@@ -184,7 +216,13 @@ export function assertDeliveryQuoteBindable(input: DeliveryQuoteBinding): number
       "That delivery price was already used for another order — get a new one."
     );
   }
-  return Math.round(fee * 100) / 100;
+  const thresholdPaise = deliveryQuoteFreeDeliveryThresholdPaise(quote);
+  return {
+    fee: Math.round(fee * 100) / 100,
+    ...(thresholdPaise !== undefined
+      ? { freeDeliveryThresholdPaise: thresholdPaise }
+      : {}),
+  };
 }
 
 /**
@@ -229,12 +267,15 @@ export interface BindDeliveryQuoteInput {
 /**
  * Loads the persisted quote and binds it to the order inside ONE transaction
  * (R6/R6b): validates every binding and claims the quote atomically, so two
- * concurrent accepts cannot both spend it. Returns the fee, never a default.
+ * concurrent accepts cannot both spend it. Returns the fee and the outlet
+ * free-delivery threshold the quote was minted with, never a default.
  *
  * The order document supplies the drop pin and (for expiryMode
  * "orderCreated") the creation time — both server-written, never request data.
  */
-export async function bindDeliveryQuote(input: BindDeliveryQuoteInput): Promise<number> {
+export async function bindDeliveryQuote(
+  input: BindDeliveryQuoteInput
+): Promise<BoundDeliveryQuote> {
   const { quoteId, orderId, uid, branchId, expiryMode } = input;
   if (!quoteId) {
     throw deliveryQuoteError(
@@ -252,7 +293,7 @@ export async function bindDeliveryQuote(input: BindDeliveryQuoteInput): Promise<
   const quoteRef = db.collection(DELIVERY_FEE_QUOTES).doc(quoteId);
   const orderRef = db.collection("orders").doc(orderId);
 
-  const runTx: (fn: (tx: any) => Promise<number>) => Promise<number> =
+  const runTx: (fn: (tx: any) => Promise<BoundDeliveryQuote>) => Promise<BoundDeliveryQuote> =
     typeof (db as any).runTransaction === "function"
       ? (fn) => (db as any).runTransaction(fn)
       : async (fn) =>
@@ -280,7 +321,7 @@ export async function bindDeliveryQuote(input: BindDeliveryQuoteInput): Promise<
       expiryAtMs = createdAt;
     }
 
-    const fee = assertDeliveryQuoteBindable({
+    const bound = assertDeliveryQuoteBindable({
       quote: quoteSnap?.exists ? quoteSnap.data() : null,
       orderId,
       uid,
@@ -304,6 +345,6 @@ export async function bindDeliveryQuote(input: BindDeliveryQuoteInput): Promise<
         { merge: true }
       );
     }
-    return fee;
+    return bound;
   });
 }

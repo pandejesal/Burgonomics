@@ -1,5 +1,5 @@
 import { db } from "../../core/firebase";
-import { findDeliveryFeeQuoteForOrder, bindDeliveryQuote } from "../payments/deliveryQuotes";
+import { findDeliveryFeeQuoteForOrder, bindDeliveryQuote, deliveryQuoteFreeDeliveryThresholdPaise } from "../payments/deliveryQuotes";
 import { allocatePetpoojaTax, sumPetpoojaItemTax } from "./taxAmounts";
 import { petpoojaFinancials } from "./financials";
 import { config, assertLivePetpoojaContext } from "../../config/env";
@@ -710,6 +710,11 @@ function kotOrderType(order: any): "delivery" | "takeaway" | "dinein" {
 interface KotDeliveryFeeBinding {
   /** Fee for delivery_charges; undefined only for non-delivery orders. */
   fee?: number;
+  /**
+   * The outlet free-delivery threshold from the same quote the fee was read
+   * from. Absent on legacy quotes; the pricing engine then applies Rs.300.
+   */
+  freeDeliveryThresholdPaise?: number;
   /** True when no verified quote could be used — the KOT still relays. */
   unverified: boolean;
   reason?: string;
@@ -774,7 +779,14 @@ async function resolveKotDeliveryFeeFromQuote(
   const boundFee = Number(bound?.fee);
 
   if (Number.isFinite(boundFee) && boundFee > 0) {
-    return { fee: Math.round(boundFee * 100) / 100, unverified: false };
+    const boundThreshold = deliveryQuoteFreeDeliveryThresholdPaise(bound);
+    return {
+      fee: Math.round(boundFee * 100) / 100,
+      ...(boundThreshold !== undefined
+        ? { freeDeliveryThresholdPaise: boundThreshold }
+        : {}),
+      unverified: false,
+    };
   }
 
   const quoteId =
@@ -790,14 +802,20 @@ async function resolveKotDeliveryFeeFromQuote(
   }
 
   try {
-    const fee = await bindDeliveryQuote({
+    const boundQuote = await bindDeliveryQuote({
       quoteId,
       orderId,
       uid: String(order?.customerId || order?.userId || ""),
       branchId,
       expiryMode: "orderCreated",
     });
-    return { fee, unverified: false };
+    return {
+      fee: boundQuote.fee,
+      ...(boundQuote.freeDeliveryThresholdPaise !== undefined
+        ? { freeDeliveryThresholdPaise: boundQuote.freeDeliveryThresholdPaise }
+        : {}),
+      unverified: false,
+    };
   } catch (err: any) {
     return {
       fee: 0,
@@ -865,6 +883,12 @@ async function ensureAuthoritativeOrderPricing(
     // order after pricing — the kitchen still cooks.
     serverDeliveryFee:
       orderType === "delivery" ? (courierQuote?.fee ?? 0) : undefined,
+    // The SAME outlet threshold the quote carries, so the kitchen total and
+    // the customer charge waive at the same basket. Absent on a legacy quote:
+    // the engine keeps its documented Rs.300 default.
+    ...(courierQuote?.freeDeliveryThresholdPaise !== undefined
+      ? { freeDeliveryThresholdPaise: courierQuote.freeDeliveryThresholdPaise }
+      : {}),
     couponCode: order?.couponCode,
     // The client always sends zero points after D31–D33; never let a legacy
     // client payload re-introduce a redemption into a POS total.

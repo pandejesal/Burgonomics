@@ -162,6 +162,7 @@ import {
   type SnapshotProduct,
 } from "../src/modules/payments/pricing.engine";
 import { clearBranchPricingCache } from "../src/modules/payments/branchPricing";
+import { priceWalkInLines } from "../src/modules/orders/walkInBill";
 
 const DEFAULT_CONFIG = {
   packagingFee: 15,
@@ -581,5 +582,44 @@ describe("snapshot pricing — no I/O, no logging", () => {
     } finally {
       warn.mockRestore();
     }
+  });
+});
+
+describe("walk-in bill threads the delivery quote threshold", () => {
+  // The counter routes refuse delivery today, so no live caller supplies a
+  // quote. The builder still carries the threshold whenever a delivery bill is
+  // priced, instead of silently applying the Rs.300 default.
+  const bill = (quantity: number, threshold?: number) =>
+    priceWalkInLines({
+      lines: [line("prod_bigbang", { quantity })],
+      products: productsOf(["prod_bigbang"]),
+      branchConfig: DEFAULT_CONFIG,
+      branchId: "b1",
+      orderType: "delivery",
+      serverDeliveryFee: 35,
+      ...(threshold !== undefined ? { freeDeliveryThresholdPaise: threshold } : {}),
+    });
+
+  it("charges below the supplied Rs.499 threshold", () => {
+    // 2 x 249 = 498.
+    const totals = bill(2, 49_900);
+    expect(totals.freeDeliveryThresholdPaise).toBe(49_900);
+    expect(totals.freeDeliveryApplied).toBe(false);
+    expect(totals.deliveryFee).toBe(35);
+  });
+
+  it("waives at/above the supplied Rs.499 threshold", () => {
+    // 3 x 249 = 747.
+    const totals = bill(3, 49_900);
+    expect(totals.freeDeliveryThresholdPaise).toBe(49_900);
+    expect(totals.freeDeliveryApplied).toBe(true);
+    expect(totals.deliveryFee).toBe(0);
+    expect(totals.split.deliverySubsidyPaise).toBe(3500);
+  });
+
+  it("keeps the Rs.300 fallback when no threshold is supplied", () => {
+    const totals = bill(2);
+    expect(totals.freeDeliveryThresholdPaise).toBe(30_000);
+    expect(totals.deliveryFee).toBe(0);
   });
 });

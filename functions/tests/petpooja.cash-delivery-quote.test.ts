@@ -415,3 +415,67 @@ describe("R6b cash delivery KOT — quote binding", () => {
     expect(savedDocs["orders/ord_client_fee"].deliveryFeeUnverified).toBe(true);
   });
 });
+
+describe("KOT total follows the quote's outlet threshold", () => {
+  it("charges the kitchen ticket at Rs.499 for a Rs.470 basket", async () => {
+    seedQuote("dfq_thr_499_charged", { freeDeliveryThresholdPaise: 49_900 });
+    seedOrder("ord_thr_499_charged", {
+      deliveryQuoteId: "dfq_thr_499_charged",
+      pricing: undefined,
+      items: [{ id: "l1", petpoojaItemId: "101", name: "Burger", price: 235, quantity: 2 }],
+    });
+
+    expect(await pushOrderToPetpooja("ord_thr_499_charged")).toBe(true);
+    const pricing = savedDocs["orders/ord_thr_499_charged"].pricing;
+    expect(pricing).toMatchObject({
+      deliveryFee: 60,
+      freeDeliveryThresholdPaise: 49_900,
+      freeDeliveryApplied: false,
+    });
+    const details = deliveredPayload().orderinfo.OrderInfo.Order.details;
+    expect(details.delivery_charges).toBe("60.00");
+    // Kitchen ticket total is the same bill the customer is charged.
+    expect(Number(details.total)).toBe(pricing.grandTotal);
+    expect(Number(details.collect_cash)).toBe(pricing.grandTotal);
+  });
+
+  it("waives the kitchen ticket delivery at Rs.499 and relays the brand subsidy", async () => {
+    seedQuote("dfq_thr_499_free", { freeDeliveryThresholdPaise: 49_900 });
+    seedOrder("ord_thr_499_free", {
+      deliveryQuoteId: "dfq_thr_499_free",
+      pricing: undefined,
+      items: [{ id: "l1", petpoojaItemId: "101", name: "Burger", price: 235, quantity: 3 }],
+    });
+
+    expect(await pushOrderToPetpooja("ord_thr_499_free")).toBe(true);
+    const pricing = savedDocs["orders/ord_thr_499_free"].pricing;
+    expect(pricing).toMatchObject({
+      deliveryFee: 0,
+      freeDeliveryThresholdPaise: 49_900,
+      freeDeliveryApplied: true,
+      split: { deliverySubsidyPaise: 6000, courierFeePaise: 0 },
+    });
+    const details = deliveredPayload().orderinfo.OrderInfo.Order.details;
+    expect(details.delivery_charges).toBe("0.00");
+    expect(Number(details.total)).toBe(pricing.grandTotal);
+  });
+
+  it("keeps the Rs.300 fallback for a legacy quote with no threshold", async () => {
+    seedQuote("dfq_legacy_threshold");
+    seedOrder("ord_legacy_threshold", {
+      deliveryQuoteId: "dfq_legacy_threshold",
+      pricing: undefined,
+      items: [{ id: "l1", petpoojaItemId: "101", name: "Burger", price: 235, quantity: 2 }],
+    });
+
+    expect(await pushOrderToPetpooja("ord_legacy_threshold")).toBe(true);
+    const pricing = savedDocs["orders/ord_legacy_threshold"].pricing;
+    // Rs.470 clears the legacy default even though it would not clear Rs.499.
+    expect(pricing).toMatchObject({
+      deliveryFee: 0,
+      freeDeliveryThresholdPaise: 30_000,
+      freeDeliveryApplied: true,
+    });
+    expect(deliveredPayload().orderinfo.OrderInfo.Order.details.delivery_charges).toBe("0.00");
+  });
+});

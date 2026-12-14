@@ -426,6 +426,7 @@ export async function createOnlineDraft(actorUid: string, raw: unknown): Promise
 
       let address: Record<string, any> | undefined;
       let serverDeliveryFee: number | undefined;
+      let freeDeliveryThresholdPaise: number | undefined;
       if (input.orderType === "delivery") {
         if (!input.addressId) throw new OnlineDraftError(422, "ADDRESS_REQUIRED", "Select a saved delivery address.");
         const addressSnap = await tx.get(db.collection("users").doc(actorUid).collection("addresses").doc(input.addressId));
@@ -436,7 +437,7 @@ export async function createOnlineDraft(actorUid: string, raw: unknown): Promise
         address = savedAddress;
         if (!input.deliveryQuoteId) throw new OnlineDraftError(409, "DELIVERY_QUOTE_REQUIRED", "A delivery checkout needs a delivery price.");
         const quote = await tx.get(db.collection(DELIVERY_FEE_QUOTES).doc(input.deliveryQuoteId));
-        serverDeliveryFee = assertDeliveryQuoteBindable({
+        const boundQuote = assertDeliveryQuoteBindable({
           quote: quote.exists ? quote.data() : null,
           orderId: input.orderId,
           uid: actorUid,
@@ -444,6 +445,11 @@ export async function createOnlineDraft(actorUid: string, raw: unknown): Promise
           dropLat: savedAddress.lat,
           dropLng: savedAddress.lng,
         });
+        serverDeliveryFee = boundQuote.fee;
+        // The outlet's threshold travels with the quote the server just bound,
+        // so the draft total uses the same rule the payment will. Absent on a
+        // legacy quote: the engine keeps its documented Rs.300 default.
+        freeDeliveryThresholdPaise = boundQuote.freeDeliveryThresholdPaise;
       } else {
         if (input.addressId) throw new OnlineDraftError(422, "ADDRESS_UNSUPPORTED", "A delivery address is only valid for delivery.");
         if (input.deliveryQuoteId) throw new OnlineDraftError(422, "DELIVERY_QUOTE_UNSUPPORTED", "A delivery quote is only valid for delivery.");
@@ -467,6 +473,7 @@ export async function createOnlineDraft(actorUid: string, raw: unknown): Promise
         orderType: input.orderType,
         ...(couponCode ? { coupon, customerId: actorUid } : {}),
         ...(serverDeliveryFee !== undefined ? { serverDeliveryFee } : {}),
+        ...(freeDeliveryThresholdPaise !== undefined ? { freeDeliveryThresholdPaise } : {}),
       });
       if (couponCode) {
         const evaluation = evaluateCoupon(normalizeCoupon(couponCode, coupon), {

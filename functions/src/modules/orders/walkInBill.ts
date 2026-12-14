@@ -125,6 +125,17 @@ export function priceWalkInLines(input: {
   branchConfig: BranchPricingConfig;
   branchId: string;
   orderType: "takeaway" | "dinein" | "delivery";
+  /**
+   * SERVER-ONLY courier quote for a delivery bill. The counter routes refuse
+   * delivery today, so no live caller supplies this; it exists so a bill that
+   * ever prices one takes the same persisted quote as every other lane.
+   */
+  serverDeliveryFee?: number;
+  /**
+   * SERVER-ONLY outlet threshold from that same quote. Never a client value:
+   * absent means the pricing engine's documented Rs.300 default.
+   */
+  freeDeliveryThresholdPaise?: number;
 }): PricingBreakdown {
   // `packagingUsedFallback` is the seam's post-commit signal for callers that
   // must record a fallback; a counter bill has no audit field for it, so it is
@@ -135,6 +146,12 @@ export function priceWalkInLines(input: {
     branchConfig: input.branchConfig,
     branchId: input.branchId,
     orderType: input.orderType,
+    ...(input.serverDeliveryFee !== undefined
+      ? { serverDeliveryFee: input.serverDeliveryFee }
+      : {}),
+    ...(input.freeDeliveryThresholdPaise !== undefined
+      ? { freeDeliveryThresholdPaise: input.freeDeliveryThresholdPaise }
+      : {}),
   });
   return totals;
 }

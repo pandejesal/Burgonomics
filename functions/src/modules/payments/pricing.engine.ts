@@ -755,8 +755,9 @@ export function computeSnapshotPricing(
   let freeDeliveryApplied = false;
   const freeDeliveryThresholdPaise =
     typeof input.freeDeliveryThresholdPaise === "number" &&
-    Number.isFinite(input.freeDeliveryThresholdPaise)
-      ? input.freeDeliveryThresholdPaise
+    Number.isFinite(input.freeDeliveryThresholdPaise) &&
+    input.freeDeliveryThresholdPaise > 0
+      ? Math.round(input.freeDeliveryThresholdPaise)
       : FREE_DELIVERY_THRESHOLD_PAISE;
   if (input.orderType === "delivery") {
     const quoted = Number(input.serverDeliveryFee);

@@ -103,8 +103,11 @@ test("grand total adds fees only (no tax on top) in both engines", () => {
 });
 
 test("free delivery is measured on the GROSS subtotal in both engines", () => {
-  // Customer compares the pre-discount subtotal in paise.
-  assert.match(customer, /toPaise\(subtotal\) >= FREE_DELIVERY_THRESHOLD_PAISE/);
+  // Customer compares the pre-discount subtotal in paise against the
+  // server-resolved outlet threshold carried in the pricing config (the
+  // Rs.300 constant remains only as the legacy fallback).
+  assert.match(customer, /toPaise\(subtotal\) >= freeDeliveryThresholdPaise/);
+  assert.match(customer, /FREE_DELIVERY_THRESHOLD_PAISE/);
   // Functions compares foodSubtotalPaise (before discount/loyalty) likewise.
   assert.match(functionsEngine, /foodSubtotalPaise >= freeDeliveryThresholdPaise/);
 });

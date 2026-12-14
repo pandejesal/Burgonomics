@@ -492,6 +492,7 @@ export async function createCashOrder(
       // in this same transaction (same rule as the online path: no static fee,
       // no default, and one quote can never back two orders).
       let serverDeliveryFee: number | undefined;
+      let freeDeliveryThresholdPaise: number | undefined;
       // Display-only snapshots for the counter lanes; a DELIVERY never takes its
       // coordinates from here (see below).
       let address = input.deliveryAddress ?? input.address;
@@ -521,7 +522,7 @@ export async function createCashOrder(
         }
         const quoteSnap = await tx.get(db.collection(DELIVERY_FEE_QUOTES).doc(quoteId));
         const drop = address ?? {};
-        serverDeliveryFee = assertDeliveryQuoteBindable({
+        const boundQuote = assertDeliveryQuoteBindable({
           quote: quoteSnap.exists ? quoteSnap.data() : null,
           orderId: input.orderId,
           uid: actorUid,
@@ -529,6 +530,10 @@ export async function createCashOrder(
           dropLat: typeof drop.lat === "number" ? drop.lat : undefined,
           dropLng: typeof drop.lng === "number" ? drop.lng : undefined,
         });
+        serverDeliveryFee = boundQuote.fee;
+        // Same outlet threshold the quote was minted with, so the cash bill
+        // and the online charge cannot waive at different baskets.
+        freeDeliveryThresholdPaise = boundQuote.freeDeliveryThresholdPaise;
         // The claim is a WRITE. It is deliberately deferred until after every
         // read (including the coupon authority's reads) — Firestore rejects a
         // tx.get after a tx.set, and the old order of these two lines is the
@@ -566,6 +571,7 @@ export async function createCashOrder(
         ...(couponCode ? { coupon } : {}),
         ...(couponCode ? { customerId: actorUid } : {}),
         ...(serverDeliveryFee !== undefined ? { serverDeliveryFee } : {}),
+        ...(freeDeliveryThresholdPaise !== undefined ? { freeDeliveryThresholdPaise } : {}),
       });
 
       // A bad code is the CUSTOMER's to fix. Check eligibility with the SAME

@@ -320,6 +320,76 @@ describe("server online draft creation", () => {
     expect(h.docs.get("delivery_fee_quotes/quote_12345").usedByOrderId).toBe("ord_online_delivery");
   });
 
+  function seedThresholdQuote(id: string, threshold?: number, fee = 50) {
+    h.docs.set(`delivery_fee_quotes/${id}`, {
+      uid: CUSTOMER, branchId: "branch_a", dropLat: 21.2, dropLng: 72.8,
+      fee, expiresAt: Date.now() + 600_000, usedByOrderId: null,
+      ...(threshold !== undefined ? { freeDeliveryThresholdPaise: threshold } : {}),
+    });
+  }
+
+  it("prices a delivery draft at the quote's Rs.499 threshold, and the charge agrees", async () => {
+    h.docs.set(`users/${CUSTOMER}/addresses/addr_1`, { lat: 21.2, lng: 72.8 });
+    seedThresholdQuote("quote_thr_499_charge", 49_900);
+    const orderId = "ord_thr_499_charged";
+    const created = await create(request({
+      orderId, attemptId: "attempt_thr_charged", orderType: "delivery", addressId: "addr_1",
+      deliveryQuoteId: "quote_thr_499_charge", items: [{ productId: "p1", quantity: 4 }],
+    }));
+    expect(created.status).toHaveBeenCalledWith(201);
+    // 400 food + 15 packaging + 50 courier: Rs.400 is below the outlet's Rs.499.
+    expect(h.docs.get(`orders/${orderId}`).pricing).toMatchObject({
+      deliveryFee: 50, freeDeliveryThresholdPaise: 49_900, grandTotal: 465,
+    });
+
+    const paid = await createPaymentOrder({ orderId, customerId: CUSTOMER, orderType: "delivery", items: [] });
+    // The charge uses the SAME bound quote threshold as the draft.
+    expect(paid.pricing).toMatchObject({
+      deliveryFee: 50, freeDeliveryThresholdPaise: 49_900, grandTotal: 465,
+    });
+    expect(paid.amountPaise).toBe(46500);
+  });
+
+  it("waives delivery above the quote's Rs.499 threshold and records the brand subsidy", async () => {
+    h.docs.set(`users/${CUSTOMER}/addresses/addr_1`, { lat: 21.2, lng: 72.8 });
+    seedThresholdQuote("quote_thr_499_free", 49_900);
+    const orderId = "ord_thr_499_free";
+    const created = await create(request({
+      orderId, attemptId: "attempt_thr_free", orderType: "delivery", addressId: "addr_1",
+      deliveryQuoteId: "quote_thr_499_free", items: [{ productId: "p1", quantity: 5 }],
+    }));
+    expect(created.status).toHaveBeenCalledWith(201);
+    expect(h.docs.get(`orders/${orderId}`).pricing).toMatchObject({
+      deliveryFee: 0, freeDeliveryThresholdPaise: 49_900, grandTotal: 515,
+      split: { deliverySubsidyPaise: 5000 },
+    });
+
+    const paid = await createPaymentOrder({ orderId, customerId: CUSTOMER, orderType: "delivery", items: [] });
+    expect(paid.pricing).toMatchObject({ deliveryFee: 0, freeDeliveryThresholdPaise: 49_900, grandTotal: 515 });
+    expect(paid.amountPaise).toBe(51500);
+  });
+
+  it("keeps the Rs.300 fallback for a legacy quote with no stored threshold", async () => {
+    h.docs.set(`users/${CUSTOMER}/addresses/addr_1`, { lat: 21.2, lng: 72.8 });
+    seedThresholdQuote("quote_legacy_no_threshold");
+    const orderId = "ord_legacy_threshold";
+    const created = await create(request({
+      orderId, attemptId: "attempt_legacy_threshold", orderType: "delivery", addressId: "addr_1",
+      deliveryQuoteId: "quote_legacy_no_threshold", items: [{ productId: "p1", quantity: 4 }],
+    }));
+    expect(created.status).toHaveBeenCalledWith(201);
+    // Rs.400 clears the legacy Rs.300 default even though it would not clear 499.
+    expect(h.docs.get(`orders/${orderId}`).pricing).toMatchObject({
+      deliveryFee: 0, freeDeliveryThresholdPaise: 30_000,
+    });
+  });
+
+  it("refuses a client-supplied threshold: only the server quote decides", async () => {
+    const { status } = await create(request({ freeDeliveryThresholdPaise: 1 }));
+    expect(status).toHaveBeenCalledWith(400);
+    expect(h.docs.has(`orders/${ORDER}`)).toBe(false);
+  });
+
   it("refuses an invalid coupon before writing a draft", async () => {
     h.docs.set("coupons/BAD", { ...h.docs.get("coupons/QA20"), active: false });
     const { status, json } = await create(request({ couponCode: "BAD" }));

@@ -823,6 +823,73 @@ describe("delivery cash address authority", () => {
   });
 });
 
+describe("delivery cash prices from the quote's outlet threshold", () => {
+  function seedThresholdQuote(id: string, threshold?: number, fee = 50) {
+    h.docs.set(`delivery_fee_quotes/${id}`, {
+      uid: CUSTOMER,
+      branchId: "branch_a",
+      dropLat: 21.2,
+      dropLng: 72.8,
+      fee,
+      expiresAt: Date.now() + 600_000,
+      usedByOrderId: null,
+      ...(threshold !== undefined ? { freeDeliveryThresholdPaise: threshold } : {}),
+    });
+  }
+
+  /**
+   * Forces the server's PRICE_CHANGED refusal, which carries the bill it just
+   * computed. The cash delivery lane then refuses the tender, but the returned
+   * totals prove which threshold the pricing used.
+   */
+  async function pricedBill(quantity: number, quoteId: string) {
+    return createCashOrder(
+      CUSTOMER,
+      baseInput({
+        orderType: "delivery",
+        addressId: "saved_home",
+        deliveryQuoteId: quoteId,
+        items: [{ productId: "p1", quantity }],
+        expectedTotalPaise: 0,
+      })
+    ).then(
+      () => null,
+      (err) => err
+    );
+  }
+
+  it("charges below Rs.499 and waives at/above it", async () => {
+    seedThresholdQuote("dfq_thr_499_charged", 49_900);
+    const charged: any = await pricedBill(4, "dfq_thr_499_charged");
+    expect(charged).toMatchObject({ code: "PRICE_CHANGED" });
+    expect(charged.totals).toMatchObject({
+      deliveryFee: 50,
+      freeDeliveryThresholdPaise: 49_900,
+      freeDeliveryApplied: false,
+    });
+
+    seedThresholdQuote("dfq_thr_499_free", 49_900);
+    const free: any = await pricedBill(5, "dfq_thr_499_free");
+    expect(free).toMatchObject({ code: "PRICE_CHANGED" });
+    expect(free.totals).toMatchObject({
+      deliveryFee: 0,
+      freeDeliveryThresholdPaise: 49_900,
+      freeDeliveryApplied: true,
+    });
+  });
+
+  it("uses Rs.300 only for a legacy quote with no stored threshold", async () => {
+    seedThresholdQuote("dfq_legacy_no_threshold");
+    const legacy: any = await pricedBill(4, "dfq_legacy_no_threshold");
+    expect(legacy).toMatchObject({ code: "PRICE_CHANGED" });
+    expect(legacy.totals).toMatchObject({
+      deliveryFee: 0,
+      freeDeliveryThresholdPaise: 30_000,
+      freeDeliveryApplied: true,
+    });
+  });
+});
+
 describe("cash is collected at hand-off through the delivery OTP", () => {
   const STAFF = { uid: "staff_a", role: "branch_staff", branchIds: ["branch_a"] };
 
