@@ -314,6 +314,12 @@ export interface TicketTimelineEvent {
   actorName: string;
   actorRole: string;
   message?: string;
+  /**
+   * Who may see this event. "internal" is staff-only: the customer reader
+   * (ticketReads.timelineMessages) drops it and it never push-notifies.
+   * Absent on legacy events = "customer".
+   */
+  visibility?: "customer" | "internal";
   timestamp: string;
 }
 
@@ -636,6 +642,11 @@ export async function addTicketMessage(params: {
   senderName?: string;
   senderRole: string;
   text: string;
+  /**
+   * "internal" = staff-only note (never shown to the customer, never pushed).
+   * Absent or "customer" = the normal customer-visible reply.
+   */
+  visibility?: "customer" | "internal";
   caller?: TicketCaller;
 }) {
   const { ticketId, text, caller } = params;
@@ -683,6 +694,16 @@ export async function addTicketMessage(params: {
     }
   }
 
+  // Visibility: an internal note is staff-only. Only a VERIFIED staff caller
+  // may request one; a customer asking for "internal" is refused rather than
+  // silently storing a note they could never see. Missing = "customer", so
+  // every existing client keeps today's reply behavior.
+  const visibility: "customer" | "internal" =
+    params.visibility === "internal" ? "internal" : "customer";
+  if (visibility === "internal" && (!caller.role || !STAFF_ROLES.has(caller.role))) {
+    throw serviceError("TICKET_FORBIDDEN", "Forbidden: only staff may add internal notes", 403);
+  }
+
   // Stable id for THIS persisted message: the push announces exactly one
   // stored event, so a retried request (or a replayed caller) cannot page the
   // customer twice for the same message.
@@ -699,8 +720,10 @@ export async function addTicketMessage(params: {
     actorName: senderName,
     actorRole: senderRole,
     message: cleanText,
+    visibility,
     timestamp: new Date().toISOString(),
   };
+  const isInternalNote = visibility === "internal";
 
   // Terminal tickets (resolved/closed) must never be reopened by a message:
   // mirroring the firestore.rules contract, only the timeline append and
@@ -732,7 +755,11 @@ export async function addTicketMessage(params: {
         const isTerminalTicket = liveTicket.status === "resolved" || liveTicket.status === "closed";
         const payload: Record<string, any> = {
           timeline: FieldValue.arrayUnion(event),
-          ...(isTerminalTicket
+          // An internal note is staff paperwork, not customer activity: it must
+          // not reopen an open case, flip status, or reset the customer-facing
+          // activity clock (which drives reminders/escalation). The terminal
+          // guard is unchanged for both visibilities.
+          ...(isTerminalTicket || isInternalNote
             ? {}
             : {
                 status: senderRole === "customer" ? "open" : "in_progress",
@@ -762,7 +789,7 @@ export async function addTicketMessage(params: {
     const isTerminalTicket = ticket.status === "resolved" || ticket.status === "closed";
     await ticketRef.update({
       timeline: FieldValue.arrayUnion(event),
-      ...(isTerminalTicket
+      ...(isTerminalTicket || isInternalNote
         ? {}
         : {
             status: senderRole === "customer" ? "open" : "in_progress",
@@ -775,14 +802,17 @@ export async function addTicketMessage(params: {
   // Notify AFTER the message is committed — never inside a transaction, and
   // never in a way that can fail the write. Only a VERIFIED staff role pages
   // the customer (never the body-supplied role); a customer's own reply pages
-  // nobody.
-  await notifySupportReply({
-    ticketId,
-    customerId: committedCustomerId || ticket.customerId,
-    authorUid: senderId,
-    authorRole: caller.role ?? "",
-    messageId,
-  });
+  // nobody. An INTERNAL note pages nobody at all: it is staff-only text and
+  // must never reach the customer's device.
+  if (!isInternalNote) {
+    await notifySupportReply({
+      ticketId,
+      customerId: committedCustomerId || ticket.customerId,
+      authorUid: senderId,
+      authorRole: caller.role ?? "",
+      messageId,
+    });
+  }
 
   return event;
 }

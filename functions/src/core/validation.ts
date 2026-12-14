@@ -622,6 +622,10 @@ export const ticketMessageSchema = z.object({
   senderId: z.string().min(1).max(128).optional(),
   senderName: z.string().trim().min(1).max(120).optional(),
   text: z.string().trim().min(1).max(2000),
+  // "internal" is a staff-only note: stored on the ticket timeline but never
+  // rendered to the customer and never push-notified. Absent = "customer"
+  // (backward compatible: every existing client sends no visibility).
+  visibility: z.enum(["customer", "internal"]).optional(),
 });
 
 // POST /support/feedback — customer star rating + optional comment.

@@ -247,6 +247,8 @@ describe("support reply publisher", () => {
     });
 
     expect(event.id).toMatch(/^msg_/);
+    // No visibility from this (legacy) caller = customer-visible.
+    expect(event.visibility).toBe("customer");
     expect(pushToCustomer).toHaveBeenCalledTimes(1);
     const [request] = sentRequests();
     expect(request.uid).toBe("cust_1");
@@ -274,6 +276,70 @@ describe("support reply publisher", () => {
     });
     // Delivery is never claimed without a provider ACK.
     expect(attempt.outcome).not.toBe("sent");
+  });
+
+  it("stores an internal note with visibility internal, pages nobody, and leaves the customer-facing clock alone", async () => {
+    seedTicket("tk_internal", { status: "open" });
+
+    const event: any = await addTicketMessage({
+      ticketId: "tk_internal",
+      senderId: "staff_1",
+      senderName: "Staff One",
+      senderRole: "branch_staff",
+      text: "Suspected fraud — do not promise a refund.",
+      visibility: "internal",
+      caller: STAFF,
+    });
+
+    expect(event.visibility).toBe("internal");
+    // Never push staff-only text to the customer.
+    expect(pushToCustomer).not.toHaveBeenCalled();
+
+    const stored = store["support_tickets/tk_internal"];
+    expect(stored.timeline).toHaveLength(1);
+    expect(stored.timeline[0]).toMatchObject({ id: event.id, visibility: "internal" });
+    // Internal paperwork must not reopen, flip status, or re-clock activity
+    // (the reminder/escalation clock reads lastActivityAt).
+    expect(stored.status).toBe("open");
+    expect(stored.lastActivityAt).toBeUndefined();
+  });
+
+  it("keeps a customer-visible reply visible and push-notified", async () => {
+    seedTicket("tk_visible");
+
+    const event: any = await addTicketMessage({
+      ticketId: "tk_visible",
+      senderId: "staff_1",
+      senderName: "Staff One",
+      senderRole: "branch_staff",
+      text: "Your refund has been processed.",
+      visibility: "customer",
+      caller: STAFF,
+    });
+
+    expect(event.visibility).toBe("customer");
+    expect(pushToCustomer).toHaveBeenCalledTimes(1);
+    expect(store["support_tickets/tk_visible"].timeline).toHaveLength(1);
+    expect(store["support_tickets/tk_visible"].status).toBe("in_progress");
+  });
+
+  it("refuses an internal note from a customer", async () => {
+    seedTicket("tk_self_internal");
+
+    await expect(
+      addTicketMessage({
+        ticketId: "tk_self_internal",
+        senderId: "cust_1",
+        senderName: "Customer",
+        senderRole: "customer",
+        text: "hide this from myself",
+        visibility: "internal",
+        caller: { uid: "cust_1", role: "customer" },
+      }),
+    ).rejects.toMatchObject({ code: "TICKET_FORBIDDEN" });
+
+    expect(store["support_tickets/tk_self_internal"].timeline).toHaveLength(0);
+    expect(pushToCustomer).not.toHaveBeenCalled();
   });
 
   it("sends nothing for a customer replying on their own ticket (self-reply)", async () => {
