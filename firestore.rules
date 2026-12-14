@@ -1396,11 +1396,22 @@ service cloud.firestore {
     // The server's already-resolved check depends on status, not that map.
     // Both roles and collections share this mask: no field erasure, tenant
     // re-stamping, terminal-status spoofing, or money-map replacement.
-    // Once resolved/closed, clients cannot reopen, rewrite resolution, or
-    // reassign. Only `updatedAt` remains writable - the reply fallback that
-    // appended to `timeline` was retired (partner useTicket.addMessage goes
-    // through POST /tickets/message and updateTicket throws), so a client has no
+    // Once resolved/closed, clients cannot reopen or reassign. Only
+    // `updatedAt` remains writable. The reply fallback that appended to
+    // `timeline` was retired (partner useTicket.addMessage goes through
+    // POST /tickets/message and updateTicket throws), so a client has no
     // legitimate timeline write left at all.
+    //
+    // OUTCOMES ARE SERVER-ONLY. `resolution` and `assignedTo` are NO LONGER in
+    // the client mask: a branch/brand client could plant an official-looking
+    // resolution the customer reads, or escalate `assignedTo.tier` itself,
+    // skipping POST /tickets/resolve and /tickets/escalate (which enforce
+    // staff role, branch scope, audit trail, and the tier rank check). Neither
+    // shipped app has a direct ticket writer left: partner updateTicket is a
+    // throwing stub, useTicket.addMessage goes to the server route, and the
+    // foundation support UI only reads. The workflow fields a client may
+    // still advance are status (non-terminal only), lastActivityAt and
+    // updatedAt.
     //
     // TIMELINE IS SERVER-ONLY (sec/rules-status-timeline). It is absent from the
     // mask below, so ANY client update that changes it is refused, in either
@@ -1415,34 +1426,36 @@ service cloud.firestore {
     // unaffected.
     // The allowlist also denies resolutionClaim as defence in depth; a
     // resolution lease is not present in that committed backend revision.
+    //
+    // Timestamps are pinned to request.time when written: lastActivityAt is
+    // the SLA clock the reminder/escalator reads, so a client must not be able
+    // to backdate or future-date it. A client that writes one must use
+    // FieldValue.serverTimestamp() (the value the server routes use too).
     function ticketWorkflowUpdateOnly() {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
       return !request.resource.data.diff(resource.data).removedKeys().hasAny([
           'status', 'resolution', 'assignedTo', 'timeline', 'lastActivityAt', 'updatedAt'
         ])
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-          'status', 'resolution', 'assignedTo', 'lastActivityAt', 'updatedAt'
-        ])
+        && changed.hasOnly(['status', 'lastActivityAt', 'updatedAt'])
         && (
-          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['status'])
+          !changed.hasAny(['status'])
           || (request.resource.data.status is string
               && ['open', 'in_progress', 'escalated'].hasAny([request.resource.data.status]))
         )
         && (
-          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['resolution'])
-          || (resource.data.get('resolution', '') is string
-              && request.resource.data.resolution is string)
+          !changed.hasAny(['lastActivityAt'])
+          || (request.resource.data.lastActivityAt is timestamp
+              && request.resource.data.lastActivityAt == request.time)
         )
         && (
-          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['assignedTo'])
-          || (request.resource.data.assignedTo is map
-              && 'tier' in request.resource.data.assignedTo
-              && request.resource.data.assignedTo.keys().hasOnly(['tier'])
-              && ['branch', 'brand_support', 'developer_team'].hasAny([request.resource.data.assignedTo.tier]))
+          !changed.hasAny(['updatedAt'])
+          || (request.resource.data.updatedAt is timestamp
+              && request.resource.data.updatedAt == request.time)
         )
         && (
           !(resource.data.get('status', '') == 'resolved'
             || resource.data.get('status', '') == 'closed')
-          || request.resource.data.diff(resource.data).affectedKeys().hasOnly(['updatedAt'])
+          || changed.hasOnly(['updatedAt'])
         );
     }
 
@@ -1684,6 +1697,82 @@ service cloud.firestore {
         || chatSenderNameIsOwn(request.resource.data.get('lastMessageSender', null));
     }
 
+    // Channel identity is the document id, not a payload claim: a branch
+    // channel is `chats/channel_<branchId>` and its branchId field must be the
+    // same branch. A payload branchId on any other id no longer marks a
+    // channel, so a DM-shaped room cannot inherit branch-wide reads.
+    function chatChannelIdMatches(roomId, branchId) {
+      return branchId is string && branchId.size() > 0 && roomId == 'channel_' + branchId;
+    }
+
+    // Participants a branch channel may carry at CREATE: the caller, the
+    // outlet's own pseudo-participant, and the three reserved team markers the
+    // partner chatService stamps. Real uids beyond the caller are refused: a
+    // registry lookup per arbitrary list entry is not expressible in rules, and
+    // no shipped flow adds one (staff join through the branch read/message
+    // arms, not membership).
+    function chatChannelParticipantsArePinned(branchId) {
+      return request.resource.data.participantIds is list
+        && request.resource.data.participantIds.size() <= 5
+        && request.resource.data.participantIds.hasOnly([
+          branchId, request.auth.uid, 'brand_hq', 'dev_team', 'support_team'
+        ]);
+    }
+
+    // DM peer label: the initiator writes both participantNames entries, so a
+    // free-text peer label could plant a spoofed identity in the peer's inbox.
+    // When the peer has a users/{uid} profile with a stored name, the label
+    // must be one of that profile's names. A missing profile (or a profile with
+    // no stored name) falls back to the lookalike checks below - there is
+    // nothing to pin to. The `get` is cached with chatSenderNameIsOwn's reads
+    // when the peer is also the caller; otherwise it is one extra document.
+    function chatPeerLabelIsBound(peerId, claimed) {
+      return peerId is string && peerId.size() > 0
+        && claimed is string
+        && claimed != 'System'
+        && !claimed.lower().matches('.*burgonomics support.*')
+        && (
+          !exists(/databases/$(database)/documents/users/$(peerId))
+          || !chatHasStoredName(get(/databases/$(database)/documents/users/$(peerId)).data)
+          || chatStoredNameMatches(get(/databases/$(database)/documents/users/$(peerId)).data, claimed)
+        );
+    }
+
+    // Preview sender at CREATE: the caller's own stored/fallback name (or its
+    // raw uid, which is display-neutral, never an impersonation). 'System' is
+    // admitted only on a channel create; a DM preview claiming it would inject
+    // a spoofed room into the peer's inbox.
+    function chatPreviewSenderIsOwn(claimed, allowSystem) {
+      return (allowSystem && claimed == 'System')
+        || claimed == request.auth.uid
+        || (
+          claimed is string
+          && claimed.size() > 0
+          && !claimed.lower().matches('.*burgonomics support.*')
+          && chatSenderNameIsOwn(claimed)
+        );
+    }
+
+    // Reply metadata timestamps: the preview drives inbox ordering and the
+    // support SLA view, so a client write must be a real timestamp, not an
+    // arbitrary string or a far-future stamp that pins the room to the top.
+    // A five-minute skew allowance covers client clocks; the client writes
+    // Timestamp.now() (chatService.sendMessage) rather than a server stamp, so
+    // exact request.time pinning would reject a skewed-but-honest client.
+    function chatPreviewTimestampsAreBounded() {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      return (!changed.hasAny(['lastMessageAt'])
+          || (
+            request.resource.data.lastMessageAt is timestamp
+            && request.resource.data.lastMessageAt <= request.time + duration.value(5, 'm')
+          ))
+        && (!changed.hasAny(['updatedAt'])
+          || (
+            request.resource.data.updatedAt is timestamp
+            && request.resource.data.updatedAt <= request.time + duration.value(5, 'm')
+          ));
+    }
+
     // Suspended-staff chat gate, PRIVILEGED PARTICIPANTS ONLY. A caller with
     // an `admins/{uid}` registry row is staff retained after suspension
     // (`users/{uid}.active == false`); the participant arms below would
@@ -1707,29 +1796,30 @@ service cloud.firestore {
       // below is OPTIONAL (the minimal {type, participantIds} shape stays
       // legal), but when present it is constrained:
       //   type              - must agree with the room shape: a channel
-      //                       (channel_* id or a branchId payload) is
-      //                       'branch_channel', a DM is 'direct_dm'
-      //                       ('direct' = legacy alias). A DM claiming
-      //                       'branch_channel' is refused.
+      //                       (channel_* id) is 'branch_channel', a DM is
+      //                       'direct_dm' ('direct' = legacy alias). A DM
+      //                       claiming 'branch_channel' is refused, and a
+      //                       payload branchId no longer makes a room a
+      //                       channel.
       //   title             - a bounded string that is not a reserved
       //                       staff label and does not carry the brand
       //                       support identity.
-      //   lastMessageSender - exactly 'System' (the getOrCreate* seed) or
-      //                       the caller's OWN stored/fallback name via
+      //   lastMessageSender - 'System' only on a channel seed, or the
+      //                       caller's OWN stored/fallback name via
       //                       chatSenderNameIsOwn(); never another actor.
       //   lastMessageText / lastMessageAt - plain types only (string /
       //                       timestamp-or-string-or-null).
       //   participantNames  - a MAP whose keys are a subset of
       //                       participantIds; the caller's own entry must
       //                       be their own name, and on a DM the peer entry
-      //                       may not be 'System' or the brand-support
-      //                       identity. (A peer's ordinary display name is
-      //                       caller-asserted in the shipped flows - the
-      //                       initiator writes both labels - so it cannot
-      //                       be verified here without a per-peer read.)
+      //                       is pinned to the peer's users/{uid} stored name
+      //                       when that profile has one, and may never be
+      //                       'System' or the brand-support identity.
       function chatCreateIdentityFieldsAreSafe() {
         let data = request.resource.data;
-        let isChannel = chatId.matches('channel_.*') || data.get('branchId', null) != null;
+        // The ID decides what a room is. A payload branchId on a non-channel
+        // id is no longer a channel signal (it was the DM-shaped bypass).
+        let isChannel = chatId.matches('channel_.*');
         let names = data.get('participantNames', null);
         let peerId = data.get('participantIds', []).size() == 2
           ? (data.participantIds[0] == request.auth.uid ? data.participantIds[1] : data.participantIds[0])
@@ -1743,23 +1833,15 @@ service cloud.firestore {
             && !profileNameIsReserved(data.title)
             && !data.title.lower().matches('.*burgonomics support.*')
           ))
+          // A raw uid is a display-neutral stamp used by room-creation
+          // fixtures/clients; it cannot impersonate a name. The actual
+          // message document pins the sender against the stored profile at
+          // create, so the thread preview does not need a second (expensive)
+          // per-user lookup here. 'System' is a channel-create seed only:
+          // getOrCreateBranchChannel stamps it, getOrCreateDirectDm no longer
+          // does, and a DM preview claiming it spoofs the peer's inbox row.
           && (!('lastMessageSender' in data)
-            || data.lastMessageSender == 'System'
-            // A raw uid is a display-neutral stamp used by room-creation
-            // fixtures/clients; it cannot impersonate a name. The actual
-            // message document pins the sender against the stored profile at
-            // create, so the thread preview does not need a second (expensive)
-            // per-user lookup here — that lookup pushed this rule past the
-            // 1,000-expression evaluation budget.
-            || data.lastMessageSender == request.auth.uid
-            || (data.lastMessageSender is string
-              && data.lastMessageSender.size() > 0
-              && !data.lastMessageSender.lower().matches('.*burgonomics support.*')
-              // Same identity rule as the message document: a stored profile
-              // name or the caller's exact role fallback. The blanket
-              // reserved-label blocklist rejected "Customer"/"Staff Member"
-              // previews, which the shipped getOrCreate* seeds write.
-              && chatSenderNameIsOwn(data.lastMessageSender)))
+            || chatPreviewSenderIsOwn(data.lastMessageSender, isChannel))
           && (!('lastMessageText' in data)
             || data.lastMessageText == null || data.lastMessageText is string)
           && (!('lastMessageAt' in data)
@@ -1781,11 +1863,8 @@ service cloud.firestore {
                 // profile-less customer fallback and broke every DM create.
                 && chatSenderNameIsOwn(names.get(request.auth.uid, null))
               ))
-            && (isChannel || peerId == null || !(peerId in names) || (
-              names.get(peerId, null) is string
-              && names.get(peerId, null) != 'System'
-              && !names.get(peerId, null).lower().matches('.*burgonomics support.*')
-            ))
+            && (isChannel || peerId == null || !(peerId in names)
+              || chatPeerLabelIsBound(peerId, names.get(peerId, null)))
           ))
         );
       }
@@ -1798,37 +1877,38 @@ service cloud.firestore {
       ) || (
         // Branch channel read: branch staff who did not create the room are
         // not in participantIds, but the channel belongs to their outlet.
-        // DMs carry no branchId, so they stay member-only (fail closed).
-        isBranchOwner() && resource.data.branchId != null && ownsBranch(resource.data.branchId)
+        // The doc id must BE channel_<branchId>: a payload branchId on a
+        // DM-shaped id is not a channel and grants no branch-wide read.
+        isBranchOwner() && chatChannelIdMatches(chatId, resource.data.get('branchId', null))
+        && ownsBranch(resource.data.get('branchId', null))
       ) || (
         // Regional oversight (read-only): a regional manager may READ the
-        // branch channels of its assigned branches. regionalOrderRead pins
-        // the caller to an active regional_manager registry row whose
-        // branchIds include the channel's branch. DMs carry no branchId,
-        // so they stay member-only (fail closed). No write arm below admits
-        // regional — oversight never posts, edits, or deletes.
-        regionalOrderRead(resource.data.branchId) && resource.data.branchId != null
+        // branch channels of its assigned branches. Same id/branch binding,
+        // then regionalOrderRead pins the caller to an active
+        // regional_manager registry row whose branchIds include the channel's
+        // branch. No write arm below admits regional.
+        chatChannelIdMatches(chatId, resource.data.get('branchId', null))
+        && regionalOrderRead(resource.data.get('branchId', null))
       );
       // Branch-channel create clamp (regional read-only invariant): a branch
-      // channel is a room whose doc id starts with `channel_` OR whose
-      // payload carries a non-null branchId (belt-and-braces: either signal
-      // alone marks the room as a branch channel). Only the brand or a
-      // branch owner/staff who owns that branch may birth one — a
-      // regional_manager (read-only oversight) or any other caller cannot
-      // mint a channel and bootstrap their own uid into participantIds to
-      // gain later participant rights, even if the UI is bypassed. DM
-      // creation (no channel_ prefix, no branchId) is clamped for EVERY
-      // caller (brand/branch arms below are channel-scoped, so they cannot
-      // bypass it): exactly 2 participantIds, the creator among them (the
-      // outer membership check), and the deterministic id dm_<a>_<b> built
-      // from those two entries in either order. Support is
-      // deliberately NOT admitted here: no shipped flow has support create
-      // a channel (channels are stamped by getOrCreateBranchChannel with
-      // the support_team marker; support only replies), so a support
-      // channel-create is fail-closed like any other non-owner caller.
-      // Suspended callers fail closed via isBrandOwner()/isBranchOwner()
-      // (both funnel through hasRole -> staffActive()) on the channel arms,
-      // and via privilegedChatParticipantActive() on the DM arm below.
+      // channel is `chats/channel_<branchId>` AND carries that same branchId
+      // payload. Only the brand or a branch owner/staff who owns that branch
+      // may birth one, and its participantIds are pinned to the caller, the
+      // outlet's pseudo-participant and the reserved team markers (see
+      // chatChannelParticipantsArePinned) - a regional_manager (read-only
+      // oversight) or any other caller cannot mint a channel, squat another
+      // outlet's id, or bootstrap an outsider into membership. DM creation is
+      // clamped for EVERY caller (the channel arms no longer accept a payload
+      // branchId on a DM-shaped id): no branchId, exactly 2 distinct
+      // participantIds, the creator among them (the outer membership check),
+      // and the deterministic id dm_<a>_<b> built from those two entries in
+      // either order. Support is deliberately NOT admitted here: no shipped
+      // flow has support create a channel (channels are stamped by
+      // getOrCreateBranchChannel with the support_team marker; support only
+      // replies), so a support channel-create is fail-closed like any other
+      // non-owner caller. Suspended callers fail closed via isBrandOwner()/
+      // isBranchOwner() (both funnel through hasRole -> staffActive()) on the
+      // channel arms, and via privilegedChatParticipantActive() on the DM arm.
       allow create: if isAuthenticated()
         && request.auth.uid in request.resource.data.participantIds
         && chatCreateIdentityFieldsAreSafe()
@@ -1838,6 +1918,7 @@ service cloud.firestore {
             && !chatId.matches('channel_.*')
             && request.resource.data.get('branchId', null) == null
             && request.resource.data.participantIds.size() == 2
+            && request.resource.data.participantIds[0] != request.resource.data.participantIds[1]
             && (
               chatId == 'dm_' + request.resource.data.participantIds[0] + '_' + request.resource.data.participantIds[1]
               || chatId == 'dm_' + request.resource.data.participantIds[1] + '_' + request.resource.data.participantIds[0]
@@ -1845,15 +1926,14 @@ service cloud.firestore {
           )
           || (
             isBrandOwner()
-            && (
-              chatId.matches('channel_.*')
-              || request.resource.data.get('branchId', null) != null
-            )
+            && chatChannelIdMatches(chatId, request.resource.data.get('branchId', null))
+            && chatChannelParticipantsArePinned(request.resource.data.get('branchId', null))
           )
           || (
             isBranchOwner()
-            && request.resource.data.get('branchId', null) != null
             && ownsBranch(request.resource.data.get('branchId', null))
+            && chatChannelIdMatches(chatId, request.resource.data.get('branchId', null))
+            && chatChannelParticipantsArePinned(request.resource.data.get('branchId', null))
           )
         );
       // Field mask (audit): thread metadata is NOT freely updatable â€”
@@ -1876,12 +1956,14 @@ service cloud.firestore {
       // fields on any thread (the setDoc-merge membership refresh shape).
       // HOIST the shared mask OUT of the role disjunction: repeating it in
       // each arm multiplied the expression count and exhausted Firestore's
-      // 1,000-expression budget. The lastMessageSender value is only a preview
-      // string; the message document itself pins the real sender, so the
-      // update rule does not need a per-user name lookup here.
+      // 1,000-expression budget. chatReplySenderIsOwn() re-pins a freshly
+      // written lastMessageSender to the caller's own name (an UNCHANGED
+      // legacy value is not a fresh claim, so partial replies stay legal), and
+      // chatPreviewTimestampsAreBounded() keeps the preview timestamps real
+      // timestamps instead of arbitrary strings or far-future stamps.
       allow update: if request.resource.data.diff(resource.data).affectedKeys().hasOnly([
         'lastMessageText', 'lastMessageSender', 'lastMessageAt', 'updatedAt'
-      ]) && (
+      ]) && chatReplySenderIsOwn() && chatPreviewTimestampsAreBounded() && (
         isBrandOwner() || (
           isAuthenticated() && request.auth.uid in resource.data.participantIds &&
           privilegedChatParticipantActive()
@@ -1910,6 +1992,15 @@ service cloud.firestore {
     // (admins/{uid}, users/{uid}, chats/{pairId}).
     function chatBranchId(pairId) {
       return get(/databases/$(database)/documents/chats/$(pairId)).data.get('branchId', null);
+    }
+
+    // Same id/branch binding as the thread read: branch-wide message access
+    // requires the room to BE channel_<branchId>. A DM-shaped parent carrying
+    // a branchId payload is not a branch channel. chatBranchId is cached, so
+    // this adds no second document access.
+    function chatMessageBranchChannel(pairId) {
+      let branchId = chatBranchId(pairId);
+      return branchId is string && branchId.size() > 0 && pairId == 'channel_' + branchId;
     }
 
     // Hardening (audit F3): a participant could forge the message author, so a
@@ -1959,17 +2050,17 @@ service cloud.firestore {
         hasRole(['support']) && 'support_team' in chatParticipantIds(pairId)
       ) || (
         // Branch channel history: staff of the outlet the room belongs to
-        // may read even when they did not create the room. DMs carry no
-        // branchId on the parent doc, so they stay member-only.
-        isBranchOwner() && chatBranchId(pairId) != null && ownsBranch(chatBranchId(pairId))
+        // may read even when they did not create the room. The parent id must
+        // be channel_<branchId>; a DM-shaped parent with a branchId payload
+        // stays member-only.
+        isBranchOwner() && chatMessageBranchChannel(pairId) && ownsBranch(chatBranchId(pairId))
       ) || (
         // Regional oversight (read-only): a regional manager may READ the
-        // message history of its assigned branches' channels.
-        // regionalOrderRead pins the caller to an active regional_manager
-        // registry row whose branchIds include the room's branch. A DM has
-        // no parent branchId, so it stays member-only (fail closed). No
-        // message create/update/delete arm below admits regional.
-        regionalOrderRead(chatBranchId(pairId)) && chatBranchId(pairId) != null
+        // message history of its assigned branches' channels. Same id/branch
+        // binding, then regionalOrderRead pins the caller to an active
+        // regional_manager registry row whose branchIds include the room's
+        // branch. No message create/update/delete arm below admits regional.
+        chatMessageBranchChannel(pairId) && regionalOrderRead(chatBranchId(pairId))
       );
       allow create: if (
         isBrandOwner() && chatMessageShapeIsOwn()
@@ -1996,12 +2087,13 @@ service cloud.firestore {
       ) || (
         // Branch channel reply: staff of the outlet the room belongs to may
         // post even when they did not create the room (not in
-        // participantIds). chatBranchId pins the room to a branch channel —
-        // DMs without a parent branchId stay member-only — and the shape /
-        // chatId / readBy pins mirror the participant arm, so a branch
-        // staffer still cannot forge another author's identity.
+        // participantIds). chatMessageBranchChannel pins the room to
+        // channel_<branchId> - DMs, even with a branchId payload, stay
+        // member-only - and the shape / chatId / readBy pins mirror the
+        // participant arm, so a branch staffer still cannot forge another
+        // author's identity.
         isBranchOwner() &&
-        chatBranchId(pairId) != null &&
+        chatMessageBranchChannel(pairId) &&
         ownsBranch(chatBranchId(pairId)) &&
         chatMessageShapeIsOwn() &&
         request.resource.data.chatId == pairId &&
@@ -2038,15 +2130,17 @@ service cloud.firestore {
     }
 
     // Top-level notifications (partner useNotifications reads/updates own by userId)
-    // B3-S1 (batch-1 queued field mask): owner updates are read-receipts
-    // ONLY â€” body/userId/priority rewrites are server-owned via dispatchFCM.
+    // B3-S1 (batch-1 queued field mask): read-receipts ONLY, for the owner AND
+    // for brand authority â€” body/userId/priority rewrites are server-owned via
+    // dispatchFCM. The brand arm used to be an unmasked grant over every
+    // customer's inbox row; it now carries the same mask as the user-scoped
+    // copy at users/{uid}/notifications.
     match /notifications/{notifId} {
       allow read: if isAdmin() || (isAuthenticated() && resource.data.userId == request.auth.uid);
       allow create: if false; // server-only (no direct-client writer)
-      allow update: if isBrandOwner() || (
-        isAuthenticated() && resource.data.userId == request.auth.uid
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read', 'readAt', 'updatedAt'])
-      );
+      allow update: if (
+        isBrandOwner() || (isAuthenticated() && resource.data.userId == request.auth.uid)
+      ) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read', 'readAt', 'updatedAt']);
       allow delete: if isBrandOwner();
     }
 

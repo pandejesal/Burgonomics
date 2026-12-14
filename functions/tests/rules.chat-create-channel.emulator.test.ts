@@ -56,6 +56,28 @@ const STRANGER = "uid_chat_cc_stranger";
 
 const BRANCH_ONE = "branch_one";
 const BRANCH_TWO = "branch_two";
+const BRANCH_THREE = "branch_three";
+const BRANCH_OWNER_EXTRA = "branch_owner_extra";
+
+/**
+ * Stored profile names. The chat rules bind a caller's own participant/preview
+ * label to its stored name (or exact role fallback), so fixtures that claim a
+ * human label must also seed that name on users/{uid} - exactly what the real
+ * client writes.
+ */
+const nameFor: Record<string, string> = {
+  [BRAND]: "Brand Owner",
+  [SUSPENDED_BRAND]: "Suspended Brand",
+  [OWNER_A]: "Outlet Owner",
+  [STAFF_A]: "Staff Member",
+  [SUSPENDED_STAFF]: "Suspended Staff",
+  [OWNER_B]: "Second Outlet Owner",
+  [REGIONAL]: "Regional Manager",
+  [SUSPENDED_REGIONAL]: "Suspended Regional",
+  [SUPPORT]: "Support Agent",
+  [CUSTOMER]: "Asha",
+  [STRANGER]: "Stranger",
+};
 
 const b64 = (o: unknown) => Buffer.from(JSON.stringify(o)).toString("base64url");
 const tokenFor = (uid: string) =>
@@ -95,7 +117,7 @@ const branchChannelDoc = (branchId: string, creatorUid: string) => ({
     mapValue: {
       fields: {
         [branchId]: str("Outlet"),
-        [creatorUid]: str("Creator"),
+        [creatorUid]: str(nameFor[creatorUid] ?? "Creator"),
         brand_hq: str("Brand HQ"),
         dev_team: str("Dev Team"),
         support_team: str("Support"),
@@ -113,7 +135,12 @@ const branchChannelDoc = (branchId: string, creatorUid: string) => ({
 const dmDoc = (uidA: string, uidB: string) => ({
   participantIds: arr([str(uidA), str(uidB)]),
   participantNames: {
-    mapValue: { fields: { [uidA]: str("Asha"), [uidB]: str("Outlet Owner") } },
+    mapValue: {
+      fields: {
+        [uidA]: str(nameFor[uidA] ?? "Customer"),
+        [uidB]: str(nameFor[uidB] ?? "Staff Member"),
+      },
+    },
   },
   createdAt: ts(NOW),
   updatedAt: ts(NOW),
@@ -134,10 +161,22 @@ async function seed(path: string, fields: Record<string, any>): Promise<void> {
   if (!res.ok) throw new Error(`seed ${path} failed: ${res.status} ${await res.text()}`);
 }
 
-async function staffProfile(uid: string, role: string, branchId: string | null, active: boolean): Promise<void> {
+async function staffProfile(
+  uid: string,
+  role: string,
+  branchId: string | null,
+  active: boolean,
+  extraBranchIds: string[] = []
+): Promise<void> {
   const adminFields: Record<string, any> = { role: str(role), active: bool(true) };
   if (branchId !== null) adminFields.branchId = str(branchId);
-  await Promise.all([seed(`admins/${uid}`, adminFields), seed(`users/${uid}`, { active: bool(active) })]);
+  if (extraBranchIds.length > 0 && branchId !== null) {
+    adminFields.branchIds = arr([branchId, ...extraBranchIds].map((id) => str(id)));
+  }
+  await Promise.all([
+    seed(`admins/${uid}`, adminFields),
+    seed(`users/${uid}`, { active: bool(active), name: str(nameFor[uid]) }),
+  ]);
 }
 
 async function regionalProfile(uid: string, branchIds: string[], active: boolean): Promise<void> {
@@ -149,6 +188,11 @@ async function regionalProfile(uid: string, branchIds: string[], active: boolean
     }),
     seed(`users/${uid}`, { active: bool(active) }),
   ]);
+}
+
+async function clientGet(path: string, token: string): Promise<number> {
+  const res = await fetch(`${ROOT}/${path}`, { headers: { Authorization: `Bearer ${token}` } });
+  return res.status;
 }
 
 async function clientCreateRoom(
@@ -172,15 +216,40 @@ beforeAll(async () => {
     regionalProfile(REGIONAL, [BRANCH_ONE], true),
     // Suspended: the role/scope is right, the account is not.
     regionalProfile(SUSPENDED_REGIONAL, [BRANCH_ONE], false),
-    staffProfile(OWNER_A, "branch_owner", BRANCH_ONE, true),
+    seed(`users/${CUSTOMER}`, { active: bool(true), name: str(nameFor[CUSTOMER]) }),
+    seed(`users/${STRANGER}`, { active: bool(true), name: str(nameFor[STRANGER]) }),
+    staffProfile(OWNER_A, "branch_owner", BRANCH_ONE, true, [BRANCH_OWNER_EXTRA]),
     staffProfile(STAFF_A, "branch_staff", BRANCH_ONE, true),
     staffProfile(SUSPENDED_STAFF, "branch_staff", BRANCH_ONE, false),
     staffProfile(OWNER_B, "branch_owner", BRANCH_TWO, true),
     staffProfile(BRAND, "brand_owner", BRANCH_ONE, true),
     staffProfile(SUSPENDED_BRAND, "brand_owner", BRANCH_ONE, false),
     staffProfile(SUPPORT, "support", null, true),
-    seed(`users/${CUSTOMER}`, { active: bool(true) }),
-    seed(`users/${STRANGER}`, { active: bool(true) }),
+    // Attacker-shaped DM: a dm_ id carrying a branchId payload. The branch
+    // read/message arms must not treat it as a branch channel.
+    seed(`chats/dm_branch_payload`, {
+      branchId: str(BRANCH_ONE),
+      participantIds: arr([str(OWNER_B), str(CUSTOMER)]),
+      participantNames: {
+        mapValue: {
+          fields: { [OWNER_B]: str(nameFor[OWNER_B]), [CUSTOMER]: str(nameFor[CUSTOMER]) },
+        },
+      },
+      createdAt: ts(NOW),
+      updatedAt: ts(NOW),
+      lastMessageText: str("dm id with a branch payload"),
+      lastMessageSender: str(nameFor[OWNER_B]),
+      lastMessageAt: ts(NOW),
+    }),
+    seed(`chats/dm_branch_payload/messages/hist_payload_1`, {
+      chatId: str("dm_branch_payload"),
+      senderId: str(OWNER_B),
+      senderName: str(nameFor[OWNER_B]),
+      senderRole: str("branch_owner"),
+      text: str("payload only"),
+      createdAt: ts(NOW),
+      readBy: arr([str(OWNER_B)]),
+    }),
   ]);
 }, 120_000);
 
@@ -226,6 +295,119 @@ describe("regional_manager cannot mint branch channels", () => {
   });
 });
 
+describe("channel identity is bound to the document id and participant set", () => {
+  it("denies a channel_* create whose branchId payload names another outlet", async () => {
+    // id says BRANCH_TWO, payload says BRANCH_ONE (the caller's own outlet).
+    expect(
+      await clientCreateRoom(
+        "channel_branch_two",
+        branchChannelDoc(BRANCH_ONE, OWNER_A),
+        TOKENS.ownerA
+      )
+    ).toBe(403);
+    // id says BRANCH_ONE, payload says BRANCH_TWO (a foreign outlet).
+    expect(
+      await clientCreateRoom(
+        "channel_branch_one",
+        branchChannelDoc(BRANCH_TWO, OWNER_A),
+        TOKENS.ownerA
+      )
+    ).toBe(403);
+    // The id binding is not role-scoped: brand authority is bound too.
+    expect(
+      await clientCreateRoom(
+        "channel_branch_one",
+        branchChannelDoc(BRANCH_TWO, BRAND),
+        TOKENS.brand
+      )
+    ).toBe(403);
+  });
+
+  it("denies a channel create that smuggles an outsider real uid into participantIds", async () => {
+    const smuggled = branchChannelDoc(BRANCH_ONE, OWNER_A);
+    smuggled.participantIds = arr([
+      str(BRANCH_ONE),
+      str(OWNER_A),
+      str(STRANGER),
+      str("support_team"),
+    ]);
+    expect(
+      await clientCreateRoom("channel_branch_one", smuggled, TOKENS.ownerA)
+    ).toBe(403);
+  });
+
+  it("keeps the shipped channel shape (reserved markers + System preview) legal", async () => {
+    expect(
+      await clientCreateRoom(
+        "channel_branch_three",
+        { ...branchChannelDoc(BRANCH_THREE, BRAND), lastMessageSender: str("System") },
+        TOKENS.brand
+      )
+    ).toBe(200);
+  });
+
+  it("does not grant branch reads or message access to a DM-shaped id with a branchId payload", async () => {
+    // Without the id binding this branch staffer would read both the thread
+    // and its history through ownsBranch(branchId).
+    expect(await clientGet(`chats/dm_branch_payload`, TOKENS.staffA)).toBe(403);
+    expect(await clientGet(`chats/dm_branch_payload/messages/hist_payload_1`, TOKENS.staffA)).toBe(403);
+    // The real participants are unaffected.
+    expect(await clientGet(`chats/dm_branch_payload`, TOKENS.ownerB)).toBe(200);
+    expect(await clientGet(`chats/dm_branch_payload/messages/hist_payload_1`, TOKENS.ownerB)).toBe(200);
+  });
+});
+
+describe("DM create cannot spoof a room into the peer's inbox", () => {
+  it("denies a DM-shaped create carrying a branchId payload", async () => {
+    expect(
+      await clientCreateRoom(
+        dmId(CUSTOMER, OWNER_A),
+        { ...dmDoc(CUSTOMER, OWNER_A), branchId: str(BRANCH_ONE) },
+        TOKENS.customer
+      )
+    ).toBe(403);
+    // Brand authority cannot turn a dm_ id into a branch channel either.
+    expect(
+      await clientCreateRoom(
+        dmId(BRAND, CUSTOMER),
+        { ...dmDoc(BRAND, CUSTOMER), branchId: str(BRANCH_ONE) },
+        TOKENS.brand
+      )
+    ).toBe(403);
+  });
+
+  it("denies a 'System' preview on DM create", async () => {
+    expect(
+      await clientCreateRoom(
+        dmId(CUSTOMER, OWNER_A),
+        { ...dmDoc(CUSTOMER, OWNER_A), lastMessageSender: str("System") },
+        TOKENS.customer
+      )
+    ).toBe(403);
+  });
+
+  it("denies a peer label that does not match the peer's stored profile name", async () => {
+    const spoofedPeer = dmDoc(CUSTOMER, OWNER_A);
+    spoofedPeer.participantNames = {
+      mapValue: {
+        fields: { [CUSTOMER]: str(nameFor[CUSTOMER]), [OWNER_A]: str("Fake Outlet Owner") },
+      },
+    };
+    expect(
+      await clientCreateRoom(dmId(CUSTOMER, OWNER_A), spoofedPeer, TOKENS.customer)
+    ).toBe(403);
+    const supportLookalike = dmDoc(CUSTOMER, OWNER_A);
+    supportLookalike.participantNames = {
+      mapValue: {
+        fields: { [CUSTOMER]: str(nameFor[CUSTOMER]), [OWNER_A]: str("Burgonomics Support") },
+      },
+    };
+    expect(
+      await clientCreateRoom(dmId(CUSTOMER, OWNER_A), supportLookalike, TOKENS.customer)
+    ).toBe(403);
+  });
+});
+
 describe("branch owners and staff create only their own branch channel", () => {
   it("lets branch_staff and branch_owner create their own branch channel", async () => {
     expect(
@@ -237,8 +419,8 @@ describe("branch owners and staff create only their own branch channel", () => {
     ).toBe(200);
     expect(
       await clientCreateRoom(
-        "channel_branch_one_owner",
-        branchChannelDoc(BRANCH_ONE, OWNER_A),
+        `channel_${BRANCH_OWNER_EXTRA}`,
+        branchChannelDoc(BRANCH_OWNER_EXTRA, OWNER_A),
         TOKENS.ownerA
       )
     ).toBe(200);
