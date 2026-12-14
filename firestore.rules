@@ -1486,6 +1486,18 @@ service cloud.firestore {
         ticketWorkflowUpdateOnly()
       );
       allow delete: if false;
+
+      // STAFF-ONLY NOTES. The parent ticket is readable as a WHOLE document by
+      // its customer (arm above), so internal note text must never live on it:
+      // tickets.service.addTicketMessage writes the text here and only a
+      // text-free marker onto the parent timeline, both in one transaction.
+      // Read follows the staff role set (isStaff = brand/developer/support/
+      // regional/branch_owner/branch_staff, active account required); no
+      // client ever writes - the Admin SDK bypasses these rules.
+      match /staff_notes/{noteId} {
+        allow read: if isStaff();
+        allow create, update, delete: if false;
+      }
     }
 
     match /tickets/{ticketId} {

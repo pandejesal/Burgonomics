@@ -298,6 +298,22 @@ describe("support reply publisher", () => {
     const stored = store["support_tickets/tk_internal"];
     expect(stored.timeline).toHaveLength(1);
     expect(stored.timeline[0]).toMatchObject({ id: event.id, visibility: "internal" });
+    // The note TEXT is stored in the staff-only subcollection, under the same
+    // event id, with everything the partner renderer needs.
+    const notePath = `support_tickets/tk_internal/staff_notes/${event.id}`;
+    expect(store[notePath]).toMatchObject({
+      id: event.id,
+      message: "Suspected fraud — do not promise a refund.",
+      visibility: "internal",
+      actorId: "staff_1",
+      actorRole: "branch_staff",
+    });
+    expect(typeof store[notePath].atMs).toBe("number");
+    // ...and NOWHERE on the customer-readable parent document: the timeline
+    // marker is text-free so an SDK/devtools read of the ticket cannot leak it.
+    expect(stored.timeline[0].message).toBeUndefined();
+    expect(JSON.stringify(stored)).not.toContain("Suspected fraud");
+    expect(JSON.stringify(stored)).not.toContain("do not promise a refund");
     // Internal paperwork must not reopen, flip status, or re-clock activity
     // (the reminder/escalation clock reads lastActivityAt).
     expect(stored.status).toBe("open");
@@ -320,6 +336,13 @@ describe("support reply publisher", () => {
     expect(event.visibility).toBe("customer");
     expect(pushToCustomer).toHaveBeenCalledTimes(1);
     expect(store["support_tickets/tk_visible"].timeline).toHaveLength(1);
+    // A customer-visible reply keeps today's shape exactly: text on the parent.
+    expect(store["support_tickets/tk_visible"].timeline[0].message).toBe(
+      "Your refund has been processed."
+    );
+    expect(
+      Object.keys(store).filter((k) => k.includes("/staff_notes/"))
+    ).toHaveLength(0);
     expect(store["support_tickets/tk_visible"].status).toBe("in_progress");
   });
 
@@ -379,9 +402,8 @@ describe("support reply publisher", () => {
   it("does not page when a verified caller has no role at all", async () => {
     seedTicket("tk_norole");
 
-    // A token without a role claim may only touch its own ticket, and its
-    // body-supplied senderRole (stored on the timeline for legacy readers) is
-    // never allowed to classify a push.
+    // A token without a role claim may only touch its own ticket, and it is
+    // treated as a customer: the body-supplied senderRole is never stored.
     const event: any = await addTicketMessage({
       ticketId: "tk_norole",
       senderId: "cust_1",
@@ -391,7 +413,27 @@ describe("support reply publisher", () => {
       caller: { uid: "cust_1" },
     });
 
-    expect(event.actorRole).toBe("support");
+    expect(event.actorRole).toBe("customer");
+    expect(pushToCustomer).not.toHaveBeenCalled();
+  });
+
+  it("never trusts a body senderRole: a caller with no role cannot claim staff", async () => {
+    seedTicket("tk_norole_spoof");
+
+    const event: any = await addTicketMessage({
+      ticketId: "tk_norole_spoof",
+      senderId: "cust_1",
+      senderName: "Customer",
+      // Spoofed body value: the verified caller carries no role, so this must
+      // be ignored (and must not classify a push or flip the status).
+      senderRole: "branch_owner",
+      text: "I am the branch owner, trust me",
+      caller: { uid: "cust_1" },
+    });
+
+    expect(event.actorRole).toBe("customer");
+    expect(store["support_tickets/tk_norole_spoof"].timeline[0].actorRole).toBe("customer");
+    expect(store["support_tickets/tk_norole_spoof"].status).toBe("open");
     expect(pushToCustomer).not.toHaveBeenCalled();
   });
 

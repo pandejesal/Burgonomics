@@ -651,7 +651,10 @@ export async function addTicketMessage(params: {
 }) {
   const { ticketId, text, caller } = params;
   const senderId = caller?.uid || params.senderId;
-  const senderRole = caller?.role || params.senderRole;
+  // The verified caller is the identity authority: its role decides, and a
+  // caller WITHOUT a role is a customer. The body value is only a legacy
+  // fallback for caller-less module calls (which are refused below anyway).
+  const senderRole = caller ? caller.role || "customer" : params.senderRole;
   if (!ticketId || !senderId) {
     throw serviceError("TICKET_INVALID_INPUT", "Ticket message: missing ticketId/senderId", 400);
   }
@@ -712,6 +715,31 @@ export async function addTicketMessage(params: {
   // Derived AFTER the visibility check so an unauthorised caller cannot probe
   // profile existence through this path.
   const senderName = await resolveTicketSenderName(senderId, senderRole);
+  const eventTimestamp = new Date().toISOString();
+  const isInternalNote = visibility === "internal";
+
+  // Staff-only notes live in `support_tickets/{ticketId}/staff_notes/{eventId}`
+  // (rules: staff read, every client write denied). The parent ticket is
+  // customer-readable as a WHOLE document, so its timeline only ever carries a
+  // text-free marker for an internal note - the text must not exist there.
+  // Resolved only for an internal note: a customer-visible reply must not
+  // depend on a subcollection-capable harness at all.
+  const staffNoteRef = isInternalNote ? ticketRef.collection("staff_notes").doc(messageId) : null;
+  const staffNote: Record<string, any> = {
+    id: messageId,
+    ticketId,
+    action: "message_added",
+    actorId: senderId,
+    actorName: senderName,
+    actorRole: senderRole,
+    message: cleanText,
+    visibility: "internal",
+    timestamp: eventTimestamp,
+    // Sort key for the partner thread merge (ISO strings are ordered, but a
+    // numeric millisecond keeps legacy/mixed timestamp shapes comparable).
+    atMs: Date.parse(eventTimestamp),
+    createdAt: FieldValue.serverTimestamp(),
+  };
 
   const event: TicketTimelineEvent = {
     id: messageId,
@@ -719,11 +747,12 @@ export async function addTicketMessage(params: {
     actorId: senderId,
     actorName: senderName,
     actorRole: senderRole,
-    message: cleanText,
+    // NEVER on the parent for an internal note: only the staff_notes doc above
+    // carries the text.
+    ...(isInternalNote ? {} : { message: cleanText }),
     visibility,
-    timestamp: new Date().toISOString(),
+    timestamp: eventTimestamp,
   };
-  const isInternalNote = visibility === "internal";
 
   // Terminal tickets (resolved/closed) must never be reopened by a message:
   // mirroring the firestore.rules contract, only the timeline append and
@@ -767,6 +796,12 @@ export async function addTicketMessage(params: {
               }),
           updatedAt: FieldValue.serverTimestamp(),
         };
+        // The staff note and the parent marker commit in the SAME
+        // transaction: the marker can never point at a missing note (or the
+        // note exist without the parent's audit-trail entry).
+        if (staffNoteRef) {
+          tx.set(staffNoteRef, staffNote);
+        }
         const txUpdate = (tx as any).update;
         if (typeof txUpdate === "function") {
           txUpdate.call(tx, ticketRef, payload);
@@ -787,7 +822,7 @@ export async function addTicketMessage(params: {
     }
   } else {
     const isTerminalTicket = ticket.status === "resolved" || ticket.status === "closed";
-    await ticketRef.update({
+    const payload: Record<string, any> = {
       timeline: FieldValue.arrayUnion(event),
       ...(isTerminalTicket || isInternalNote
         ? {}
@@ -796,7 +831,26 @@ export async function addTicketMessage(params: {
             lastActivityAt: FieldValue.serverTimestamp(),
           }),
       updatedAt: FieldValue.serverTimestamp(),
-    });
+    };
+    if (!isInternalNote) {
+      await ticketRef.update(payload);
+    } else {
+      // No transaction in this harness: a batch keeps the two writes atomic.
+      const batch = typeof (db as any).batch === "function" ? (db as any).batch() : null;
+      if (batch && staffNoteRef) {
+        batch.set(staffNoteRef, staffNote);
+        batch.update(ticketRef, payload);
+        await batch.commit();
+      } else if (staffNoteRef) {
+        // Neither transaction nor batch (non-Firestore shim): no atomicity is
+        // available. Write the note FIRST so the parent marker can never point
+        // at text that was never stored.
+        await staffNoteRef.set(staffNote);
+        await ticketRef.update(payload);
+      } else {
+        await ticketRef.update(payload);
+      }
+    }
   }
 
   // Notify AFTER the message is committed — never inside a transaction, and

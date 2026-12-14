@@ -213,6 +213,13 @@ beforeAll(async () => {
       ticket("branch_three", BRANCH_OUT, OTHER_CUSTOMER, 1_700_000_020_000)
     ),
   ]);
+  // Internal note text lives in a staff-only subcollection of the ticket.
+  await seed(`support_tickets/ticket_branch_one/staff_notes/note_one`, {
+    id: str("note_one"),
+    message: str("Suspected fraud — do not promise a refund."),
+    visibility: str("internal"),
+    actorRole: str("branch_staff"),
+  });
   await Promise.all([
     ...collections,
     seed(`admins/${SUPPORT}`, { role: str("support"), active: bool(true) }),
@@ -348,5 +355,49 @@ describe.each(COLLECTIONS)("%s read arms", (collectionId) => {
         TOKENS.brand
       )
     ).toBe(403);
+  });
+});
+
+/**
+ * Internal notes are stored in `support_tickets/{ticketId}/staff_notes/{noteId}`
+ * precisely because the parent ticket is customer-readable as a whole document.
+ * This pins the subcollection contract: staff roles read, the customer (who CAN
+ * read the parent) never does, and no client writes at all.
+ */
+describe("support_tickets staff_notes subcollection", () => {
+  const NOTE = "support_tickets/ticket_branch_one/staff_notes/note_one";
+  const PARENT = "support_tickets/ticket_branch_one";
+
+  it("lets every staff role read internal notes and denies the customer", async () => {
+    // The customer owns the PARENT ticket (positive control)...
+    expect(await clientGet(PARENT, TOKENS.customer)).toBe(200);
+    // ...but the staff-only note text is not theirs to read.
+    expect(await clientGet(NOTE, TOKENS.customer)).toBe(403);
+    expect(await clientGet(NOTE, TOKENS.otherCustomer)).toBe(403);
+    expect(await unauthGet(NOTE)).toBe(403);
+    // Suspended staff: right role, inactive account -> fail closed.
+    expect(await clientGet(NOTE, TOKENS.inactiveSupport)).toBe(403);
+
+    expect(await clientGet(NOTE, TOKENS.brand)).toBe(200);
+    expect(await clientGet(NOTE, TOKENS.support)).toBe(200);
+    expect(await clientGet(NOTE, TOKENS.regional)).toBe(200);
+    expect(await clientGet(NOTE, TOKENS.branchOwner)).toBe(200);
+    expect(await clientGet(NOTE, TOKENS.branchStaff)).toBe(200);
+  });
+
+  it("denies every client write to internal notes", async () => {
+    expect(await clientPatch(NOTE, { message: str("edited") }, TOKENS.brand)).toBe(403);
+    expect(await clientPatch(NOTE, { message: str("edited") }, TOKENS.support)).toBe(403);
+    expect(
+      await clientCreate(
+        "support_tickets/ticket_branch_one/staff_notes",
+        "note_forged",
+        { message: str("forged") },
+        TOKENS.brand
+      )
+    ).toBe(403);
+    expect(await clientDelete(NOTE, TOKENS.brand)).toBe(403);
+    // Positive control: the note survived every refused write.
+    expect(await clientGet(NOTE, TOKENS.support)).toBe(200);
   });
 });
