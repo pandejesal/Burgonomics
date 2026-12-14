@@ -142,6 +142,25 @@ export const INDEX_SHAPES = [
     source: "src/modules/auth/triggers.ts",
   },
   {
+    id: "account_pii_anonymisation_complete_last_run_at_asc",
+    collection: "account_pii_anonymisation",
+    filters: [{ field: "complete", op: "==", value: false }],
+    orderBy: { field: "lastRunAt", direction: "asc" },
+    purpose: "incomplete-erasure reconciliation sweep (oldest incomplete row first)",
+    source: "src/modules/auth/erasureSweep.ts",
+  },
+  {
+    // Collection GROUP query: the deleted author's messages must be found even
+    // after they were removed from the thread's participantIds.
+    id: "messages_sender_id_collection_group",
+    collection: "messages",
+    collectionGroup: true,
+    filters: [{ field: "senderId", op: "==", value: "__verify_indexes_no_such_sender__" }],
+    orderBy: { field: "senderId", direction: "asc" },
+    purpose: "account erasure scrubs a deleted author's chat messages across every thread",
+    source: "src/modules/auth/accountAnonymisation.ts",
+  },
+  {
     id: "order_ratings_branch_id_created_at_desc",
     collection: "order_ratings",
     filters: [
@@ -290,7 +309,9 @@ export function connectFirestore(projectId) {
 
 /** Build the real query for one shape. No writes, never more than one doc. */
 export function buildQuery(db, shape) {
-  let query = db.collection(shape.collection);
+  let query = shape.collectionGroup
+    ? db.collectionGroup(shape.collection)
+    : db.collection(shape.collection);
   for (const filter of shape.filters) {
     query = query.where(filter.field, filter.op, filter.value);
   }

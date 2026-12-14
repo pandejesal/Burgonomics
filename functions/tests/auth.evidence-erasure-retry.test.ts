@@ -631,8 +631,10 @@ describe("retryPendingEvidenceErasuresWorker", () => {
       scanned: 1,
       erased: 0,
       retried: 0,
-      exhausted: 1,
-      skipped: 0,
+      // The alert did not land, so NOTHING was latched: the run is counted as
+      // skipped, not exhausted, and the row stays in the retry query.
+      exhausted: 0,
+      skipped: 1,
       failed: 0,
     });
     expect(snapshotCalls).toHaveLength(0);

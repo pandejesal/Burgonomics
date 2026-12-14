@@ -492,6 +492,10 @@ export function quoteAnonymisationPatch(quote: any): Record<string, any> {
   return patch;
 }
 
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 /**
  * A chat THREAD keeps the display name of every participant in
  * `participantNames[uid]`, repeats it inside a direct-message `title`
@@ -501,54 +505,159 @@ export function quoteAnonymisationPatch(quote: any): Record<string, any> {
  *
  * Only the deleted member's entries are rewritten; every other participant's
  * name is somebody else's data.
+ *
+ * The `piiAnonymisedAt` marker is NOT a gate: a thread an older build marked
+ * while a name copy survived is repaired on the next pass. It is only STAMPED
+ * once the fields this job owns are verified clean on the projected document,
+ * so the marker never promises more than the scrub delivered.
  */
 export function chatThreadAnonymisationPatch(chat: any, uid: string): Record<string, any> {
   if (!isPlainObject(chat) || !uid) return {};
-  if (chat.piiAnonymisedAt != null) return {};
 
   const names = isPlainObject(chat.participantNames) ? chat.participantNames : null;
   const previous = names && typeof names[uid] === "string" ? names[uid] : "";
+  // Only a REAL name can be attributed to the deleted user. On a re-run the
+  // stored value is already the placeholder, and "Deleted User" must not be
+  // treated as a name to redact elsewhere.
+  const attributable = !!previous && previous !== ANONYMISED_NAME;
+  const next: Record<string, any> = { ...chat };
   const patch: Record<string, any> = {};
-  let changed = false;
 
-  if (names && previous && previous !== ANONYMISED_NAME) {
+  if (names && attributable) {
     // Leaf-path write, not the whole map: a snapshot copy would clobber a
     // concurrent rename of another participant landed after the scan read.
+    next.participantNames = { ...names, [uid]: ANONYMISED_NAME };
     patch[`participantNames.${uid}`] = ANONYMISED_NAME;
-    changed = true;
   }
-  if (typeof chat.title === "string" && previous) {
+  if (typeof chat.title === "string" && attributable) {
     // Only exact ` & `-delimited segments: unanchored replace would mangle
     // another participant whose name merely contains `previous` ("Ada"/"Adam").
-    const rewritten = chat.title
+    let rewritten = chat.title
       .split(" & ")
       .map((segment) => (segment === previous ? ANONYMISED_NAME : segment))
       .join(" & ");
+    if (rewritten === chat.title) {
+      // Whole-word occurrences the ` & ` rule cannot reach ("Chat with Ada").
+      // Word boundaries keep "Adam" intact when the deleted user was "Ada".
+      const pattern = new RegExp(`\\b${escapeRegExp(previous)}\\b`, "g");
+      rewritten = chat.title.replace(pattern, ANONYMISED_NAME);
+    }
     if (rewritten !== chat.title) {
+      next.title = rewritten;
       patch.title = rewritten;
-      changed = true;
     }
   }
-  if (typeof chat.lastMessageSender === "string" && previous && chat.lastMessageSender === previous) {
+  if (typeof chat.lastMessageSender === "string" && attributable && chat.lastMessageSender === previous) {
+    next.lastMessageSender = ANONYMISED_NAME;
     patch.lastMessageSender = ANONYMISED_NAME;
-    changed = true;
   }
   // F8: the thread's preview repeats the last message body. Only the deleted
   // user's own line is redacted; a staff preview is somebody else's text.
   if (
     typeof chat.lastMessageText === "string" &&
     chat.lastMessageText.length > 0 &&
-    previous &&
+    chat.lastMessageText !== REDACTED_TEXT &&
+    attributable &&
     chat.lastMessageSender === previous
   ) {
+    next.lastMessageText = REDACTED_TEXT;
     patch.lastMessageText = REDACTED_TEXT;
-    changed = true;
   }
 
-  if (!changed) return {};
-  patch.piiAnonymisedAt = FieldValue.serverTimestamp();
-  patch.updatedAt = FieldValue.serverTimestamp();
+  if (Object.keys(patch).length === 0) return {};
+  if (!chatThreadCarriesOwnedPii(next, uid, previous)) {
+    patch.piiAnonymisedAt = FieldValue.serverTimestamp();
+    patch.updatedAt = FieldValue.serverTimestamp();
+  }
   return patch;
+}
+
+/** True while a thread still carries a name copy this job owns. */
+function chatThreadCarriesOwnedPii(
+  chat: Record<string, any>,
+  uid: string,
+  previousName: string
+): boolean {
+  const names = isPlainObject(chat.participantNames) ? chat.participantNames : null;
+  if (names && typeof names[uid] === "string" && names[uid] !== ANONYMISED_NAME) return true;
+  if (!previousName || previousName === ANONYMISED_NAME) return false;
+  if (typeof chat.title === "string") {
+    const pattern = new RegExp(`\\b${escapeRegExp(previousName)}\\b`);
+    if (pattern.test(chat.title)) return true;
+  }
+  if (chat.lastMessageSender === previousName) return true;
+  return false;
+}
+
+/**
+ * One customer-authored MESSAGE. The first pass cleared `senderName`, the body
+ * and `senderEmail`; the image URL, the order-reference customer name and the
+ * ticket-reference title are the same person's data and survived it.
+ *
+ * Idempotent without the marker gate: the patch is rebuilt from the current
+ * document every run, so a message an older build marked while these copies
+ * remained is still repaired. The marker is only written when the projected
+ * document is verified clean.
+ */
+export function chatMessageAnonymisationPatch(message: any, uid: string): Record<string, any> {
+  if (!uid || !isPlainObject(message) || message.senderId !== uid) return {};
+
+  const next: Record<string, any> = { ...message };
+  const patch: Record<string, any> = {};
+
+  if (next.senderName !== ANONYMISED_NAME) {
+    next.senderName = ANONYMISED_NAME;
+    patch.senderName = ANONYMISED_NAME;
+  }
+  if (typeof next.text === "string" && next.text.length > 0 && next.text !== REDACTED_TEXT) {
+    next.text = REDACTED_TEXT;
+    patch.text = REDACTED_TEXT;
+  }
+  if (hasContactValue(next.senderEmail)) {
+    delete next.senderEmail;
+    patch.senderEmail = DELETED();
+  }
+  // A chat image is the customer's own upload; its URL outlives the object.
+  if (hasContactValue(next.imageUrl)) {
+    delete next.imageUrl;
+    patch.imageUrl = DELETED();
+  }
+  if (isPlainObject(next.orderReference) && hasContactValue(next.orderReference.customerName)) {
+    next.orderReference = { ...next.orderReference };
+    delete next.orderReference.customerName;
+    patch.orderReference = { customerName: DELETED() };
+  }
+  if (isPlainObject(next.ticketReference) && hasContactValue(next.ticketReference.title)) {
+    next.ticketReference = { ...next.ticketReference };
+    delete next.ticketReference.title;
+    patch.ticketReference = { title: DELETED() };
+  }
+
+  if (Object.keys(patch).length === 0) return {};
+  if (!messageCarriesOwnedPii(next)) {
+    patch.piiAnonymisedAt = FieldValue.serverTimestamp();
+  }
+  return patch;
+}
+
+/** True while a message still carries PII this job owns. */
+function messageCarriesOwnedPii(message: Record<string, any>): boolean {
+  if (!isPlainObject(message)) return true;
+  if (message.senderName !== ANONYMISED_NAME) return true;
+  if (typeof message.text === "string" && message.text.length > 0 && message.text !== REDACTED_TEXT) {
+    return true;
+  }
+  if (hasContactValue(message.senderEmail)) return true;
+  if (hasContactValue(message.imageUrl)) return true;
+  if (message.orderReference != null) {
+    if (!isPlainObject(message.orderReference)) return true;
+    if (hasContactValue(message.orderReference.customerName)) return true;
+  }
+  if (message.ticketReference != null) {
+    if (!isPlainObject(message.ticketReference)) return true;
+    if (hasContactValue(message.ticketReference.title)) return true;
+  }
+  return false;
 }
 
 /**
@@ -725,28 +834,60 @@ export async function readDeletedAccountContext(uid: string): Promise<DeletedAcc
 /**
  * Persist the captured copies on the ledger BEFORE the profile is sanitised.
  * A later run whose user/customer reads are gone can still find phone/email-only
- * coin and audit rows. The copies are removed once the erasure is complete.
+ * coin and audit rows. The copies are removed once the erasure is complete, and
+ * the reconciliation sweep removes them after a bounded window even when it
+ * never completes (a captured identity must not live forever).
+ *
+ * `identifiersCapturedAt` is the FIRST capture: a retry must not restart the
+ * retention clock, so an existing stamp is preserved.
  */
 export async function persistErasureIdentifiers(
   uid: string,
   identifiers: AnonymisationIdentifiers
 ): Promise<boolean> {
   if (!uid || !hasIdentifier(identifiers)) return true;
+  const ref = db.collection(ANONYMISATION_LEDGER).doc(uid);
+  let capturedAt: any = FieldValue.serverTimestamp();
+  let alreadyComplete = false;
   try {
-    await db
-      .collection(ANONYMISATION_LEDGER)
-      .doc(uid)
-      .set(
-        {
-          uid,
-          identifiers: {
-            email: identifiers.email ?? null,
-            phone: identifiers.phone ?? null,
-          },
-          identifiersCapturedAt: FieldValue.serverTimestamp(),
-        },
+    const snap: any = await ref.get();
+    const data = typeof snap?.data === "function" ? snap.data() : null;
+    const existing = data?.identifiersCapturedAt;
+    if (existing != null) capturedAt = existing;
+    alreadyComplete = data?.complete === true;
+  } catch {
+    // Best effort: a failed read only means the clock may restart once.
+  }
+  if (alreadyComplete) {
+    // A proven erasure has nothing left to find with these copies; keeping
+    // them would resurrect the identity after completion.
+    try {
+      await ref.set(
+        { identifiers: FieldValue.delete(), identifiersCapturedAt: FieldValue.delete() },
         { merge: true }
       );
+    } catch (err: any) {
+      console.warn(`[AccountDeletion] could not clear stale identifiers for ${uid}:`, err?.message || err);
+    }
+    return true;
+  }
+  try {
+    await ref.set(
+      {
+        uid,
+        identifiers: {
+          email: identifiers.email ?? null,
+          phone: identifiers.phone ?? null,
+        },
+        identifiersCapturedAt: capturedAt,
+        // The row must stay discoverable by the reconciliation sweep even if
+        // this process dies before the anonymisation writes its own ledger
+        // fields - otherwise the captured identity would never be swept.
+        complete: false,
+        lastRunAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
     return true;
   } catch (err: any) {
     console.warn(`[AccountDeletion] could not persist identifiers for ${uid}:`, err?.message || err);
@@ -783,6 +924,10 @@ function markScopeIncomplete(
   scope: ErasureScope,
   reason: string
 ): void {
+  // A scope can be tentatively completed by an early empty scan and then
+  // fail (e.g. a later page, a missing identifier, a truncated thread walk).
+  // Keep the two lists disjoint so the ledger never records both.
+  counts.completedScopes = counts.completedScopes.filter((entry) => entry !== scope);
   if (!counts.incompleteScopes.includes(scope)) counts.incompleteScopes.push(scope);
   counts.remaining += 1;
   console.warn(`[AccountDeletion] PII scope ${scope} incomplete (${reason})`);
@@ -1053,6 +1198,18 @@ export async function anonymiseDeletedUserPii(
   });
 
   // ---- chat threads (participant display names + DM title) and messages ----
+  // One message scrub shared by BOTH discovery paths so they cannot drift.
+  const scrubChatMessage = async (message: any): Promise<void> => {
+    const data = typeof message.data === "function" ? message.data() : null;
+    if (!data || data.senderId !== uid) return;
+    const patch = chatMessageAnonymisationPatch(data, uid);
+    if (Object.keys(patch).length === 0) {
+      counts.skipped += 1;
+      return;
+    }
+    if (await commit(message.ref, patch)) counts.messages += 1;
+  };
+
   await scan("chats", () => db.collection("chats").where("participantIds", "array-contains", uid), async (thread) => {
     const threadData = typeof thread.data === "function" ? thread.data() : null;
     const threadPatch = chatThreadAnonymisationPatch(threadData, uid);
@@ -1060,29 +1217,32 @@ export async function anonymiseDeletedUserPii(
       if (await commit(thread.ref, threadPatch)) counts.chats += 1;
     }
 
-    await scan("chat_messages", () => thread.ref.collection("messages"), async (message) => {
-      // Shared: N threads must not each get their own `maxPages`.
-      const data = typeof message.data === "function" ? message.data() : null;
-      if (!data || data.senderId !== uid) return;
-      if (data.piiAnonymisedAt != null) {
-        counts.skipped += 1;
-        return;
-      }
-      if (
-        await commit(message.ref, {
-          senderName: ANONYMISED_NAME,
-          // F8: the message BODY is customer-authored free text.
-          ...(typeof data.text === "string" && data.text.length > 0
-            ? { text: REDACTED_TEXT }
-            : {}),
-          ...(hasContactValue(data.senderEmail) ? { senderEmail: DELETED() } : {}),
-          piiAnonymisedAt: FieldValue.serverTimestamp(),
-        })
-      ) {
-        counts.messages += 1;
-      }
-    }, true);
+    // Shared: N threads must not each get their own `maxPages`.
+    await scan("chat_messages", () => thread.ref.collection("messages"), scrubChatMessage, true);
   });
+
+  // A user removed from a thread (suspension/demotion `arrayRemove`, or a
+  // support thread that names `support_team`) is no longer reachable through
+  // `participantIds`, so their messages would never be visited by the scan
+  // above. The author is still on every message: walk the `messages`
+  // collection group by `senderId` instead. Requires the
+  // (messages, senderId) COLLECTION_GROUP index in firestore.indexes.json.
+  // Capability-guarded like recursiveDelete: shims/fakes without a collection
+  // group keep the per-thread path, production always has it.
+  if (typeof (db as any).collectionGroup === "function") {
+    await scan(
+      "chat_messages",
+      () =>
+        (db as any)
+          .collectionGroup("messages")
+          .where("senderId", "==", uid)
+          .orderBy("senderId"),
+      scrubChatMessage
+      // Its OWN page budget: the thread scans above are shared across an
+      // unbounded number of threads, and sharing with them could starve the
+      // one scan that covers authors who left their threads.
+    );
+  }
   // No threads means no messages to scan; but a truncated THREAD scan leaves
   // unvisited threads whose messages were never covered — never claim success.
   // An early empty thread can already have pushed `chat_messages` into
@@ -1126,7 +1286,15 @@ export async function anonymiseDeletedUserPii(
 
   // ---- coin ledger: actor/contact PII out, accounting figures in ----
   const knownPhone = typeof identifiers.phone === "string" ? identifiers.phone.trim() : "";
-  if (identifiersProvided && !knownPhone && !resumeCompletedErasure) {
+  const knownEmail = typeof identifiers.email === "string" ? identifiers.email.trim() : "";
+  // A CAPTURED identifier proves the identity read succeeded; a missing one
+  // then means the account genuinely never had it (an email-only customer has
+  // no phone, so no phone-keyed welcome-bonus row can exist for them). Only an
+  // EMPTY identity set is unknown rather than absent, and that still fails
+  // closed. Treating "no phone" as a permanent gap made `complete` unreachable
+  // for every email-only account and kept its ledger identifiers forever.
+  const identityCaptured = !!(knownPhone || knownEmail);
+  if (identifiersProvided && !knownPhone && !identityCaptured && !resumeCompletedErasure) {
     // A phone-only legacy row (welcome bonus) cannot be found without the
     // phone. Report the gap instead of certifying a partial erasure.
     markScopeIncomplete(counts, "coin_transactions", "no phone identifier");
@@ -1146,8 +1314,7 @@ export async function anonymiseDeletedUserPii(
   }
 
   // ---- admin audit log: actor/target PII out, the EVENT stays ----
-  const knownEmail = typeof identifiers.email === "string" ? identifiers.email.trim() : "";
-  if (identifiersProvided && !knownEmail && !resumeCompletedErasure) {
+  if (identifiersProvided && !knownEmail && !identityCaptured && !resumeCompletedErasure) {
     markScopeIncomplete(counts, "admin_audit_logs", "no actor email identifier");
   }
   const auditQueries = [
@@ -1207,9 +1374,23 @@ export async function anonymiseAndAuditDeletedUser(
           // says so explicitly, so an operator (or a worker) can query
           // `evidenceRetryPending == true` instead of trusting `complete`.
           evidenceRetryPending: !counts.evidenceErased,
-          ...(counts.evidenceErased ? { evidenceRetryExhausted: false } : {}),
+          ...(counts.evidenceErased
+            ? {
+                evidenceRetryExhausted: false,
+                // The evidence worker's config-fault block is over once
+                // Storage answered; a stale cooldown would hide a new fault.
+                evidenceConfigBlocked: false,
+                evidenceRetryNextAtMs: 0,
+                evidenceConfigSnapshotId: FieldValue.delete(),
+              }
+            : {}),
           // The captured copies are only needed while coverage is unproven.
-          ...(complete ? { identifiers: FieldValue.delete() } : {}),
+          ...(complete
+            ? {
+                identifiers: FieldValue.delete(),
+                identifiersCapturedAt: FieldValue.delete(),
+              }
+            : {}),
           ...counts,
         },
         { merge: true }

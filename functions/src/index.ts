@@ -228,6 +228,7 @@ import {
   cleanupExpiredGuestSessionsWorker,
   onUserDeletedCleanup,
   retryPendingEvidenceErasuresWorker,
+  resweepIncompleteErasuresWorker,
 } from "./modules/auth";
 import { adjustCustomerCoins } from "./modules/customers/customerCoins";
 import { PAYOUT_SCHEDULER_CRON } from "./config/env";
@@ -4615,12 +4616,23 @@ export const drainCouponObligationsJob = onSchedule(
 
 // Revokes staff access and strips PII when an Auth account is deleted.
 // onUserDeletedCleanup was dead code until this wiring — no trigger existed.
+//
+// A cleanup that reports incomplete is THROWN, not logged-and-forgotten: the
+// Auth user is already gone, so this is the last chance the platform has to
+// retry the event (where the runtime supports it) and it must not look like a
+// success. The reconciliation sweep (`resweepIncompleteAccountErasures`) is
+// the scheduled backstop for the runs no retry reaches.
 export const onAuthUserDeletedCleanup = functionsV1
   .region(REGION)
   .auth.user()
   .onDelete(async (deletedUser) => {
     const ok = await onUserDeletedCleanup(deletedUser.uid);
-    console.log(`[Auth Cleanup] User deletion cleanup ${ok ? "done" : "FAILED"}`);
+    if (!ok) {
+      throw new Error(
+        `[Auth Cleanup] User deletion cleanup incomplete for ${deletedUser.uid}; ledger marked incomplete for the reconciliation sweep`
+      );
+    }
+    console.log("[Auth Cleanup] User deletion cleanup done");
   });
 
 export {
@@ -4756,6 +4768,41 @@ export const retryPendingEvidenceErasures = onSchedule(
     console.log(
       `[Evidence Erasure Retry] scanned ${result!.scanned}, erased ${result!.erased}, ` +
         `retried ${result!.retried}, exhausted ${result!.exhausted}, ` +
+        `skipped ${result!.skipped}, failed ${result!.failed}`
+    );
+  }
+);
+
+// Erasure reconciliation: an Auth deletion whose cleanup was partial leaves
+// `account_pii_anonymisation/{uid}.complete == false`, and the Auth user is
+// already gone - nothing else retries the Firestore anonymisation. This sweep
+// re-runs the same idempotent cleanup for a bounded batch of incomplete rows,
+// alerts on rows that keep failing, purges captured identifiers after their
+// retention window, and re-arms config-class evidence latches.
+export const resweepIncompleteAccountErasures = onSchedule(
+  {
+    region: REGION,
+    schedule: "*/30 * * * *",
+    timeZone: "Asia/Kolkata",
+    // 10 rows x the cleanup's 45s anonymisation budget: above the 60s default
+    // so a backlog never dies mid-batch.
+    timeoutSeconds: 540,
+  },
+  async () => {
+    assertScheduledRuntime();
+    const { ran, result } = await withSchedulerLock(
+      "resweep-incomplete-account-erasures",
+      12 * 60 * 1000,
+      () => resweepIncompleteErasuresWorker()
+    );
+    if (!ran) {
+      console.log("[Erasure Sweep] previous tick still running — skipped");
+      return;
+    }
+    console.log(
+      `[Erasure Sweep] scanned ${result!.scanned}, completed ${result!.completed}, ` +
+        `retried ${result!.retried}, alerted ${result!.alerted}, ` +
+        `identifiersPurged ${result!.identifiersPurged}, ` +
         `skipped ${result!.skipped}, failed ${result!.failed}`
     );
   }

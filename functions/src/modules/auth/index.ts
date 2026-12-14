@@ -43,3 +43,14 @@ export type {
   EvidenceRetryStats,
   RetryPendingEvidenceErasuresOptions,
 } from "./triggers";
+export {
+  resweepIncompleteErasuresWorker,
+  ERASURE_RESWEEP_BATCH_LIMIT,
+  ERASURE_RESWEEP_ALERT_AFTER_ATTEMPTS,
+  ERASURE_RESWEEP_MAX_ATTEMPTS,
+  ERASURE_IDENTIFIER_RETENTION_MS,
+} from "./erasureSweep";
+export type {
+  ErasureResweepStats,
+  ErasureResweepOptions,
+} from "./erasureSweep";

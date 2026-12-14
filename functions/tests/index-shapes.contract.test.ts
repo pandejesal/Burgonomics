@@ -164,7 +164,7 @@ function vocabulary(source: string): SourceVocabulary {
   const wheres = new Set<string>();
   const orderBys = new Set<string>();
 
-  for (const match of source.matchAll(/\.collection\(\s*([^)]+?)\s*\)/g)) {
+  for (const match of source.matchAll(/\.collection(?:Group)?\(\s*([^)]+?)\s*\)/g)) {
     for (const collection of argumentValues(match[1])) collections.add(collection);
   }
 

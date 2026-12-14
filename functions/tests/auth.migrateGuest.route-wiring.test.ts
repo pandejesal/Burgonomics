@@ -84,6 +84,7 @@ vi.mock("../src/modules/auth", () => ({
   cleanupExpiredGuestSessionsWorker: vi.fn(),
   onUserDeletedCleanup: vi.fn(),
   retryPendingEvidenceErasuresWorker: vi.fn(),
+  resweepIncompleteErasuresWorker: vi.fn(),
 }));
 
 import { app } from "../src/index";

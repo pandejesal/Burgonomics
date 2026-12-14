@@ -337,6 +337,29 @@ export async function onUserDeletedCleanup(uid: string): Promise<boolean> {
 export const EVIDENCE_RETRY_BATCH_LIMIT = 50;
 export const EVIDENCE_RETRY_MAX_ATTEMPTS = 5;
 
+/**
+ * Failures caused by DEPLOYMENT/configuration, not by the customer's data or a
+ * transient transport error: no bucket could be resolved, the configured
+ * bucket does not exist, or the runtime has no Storage client. An operator can
+ * fix all three without touching the ledger, so they must never latch a
+ * terminal "exhausted" state that no path re-arms.
+ */
+export const EVIDENCE_CONFIG_CLASS_REASONS = [
+  "no_bucket",
+  "bucket_missing",
+  "storage_unavailable",
+] as const;
+
+/** Slow re-check cadence once the fast retry budget is spent on a config fault. */
+export const EVIDENCE_CONFIG_RETRY_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+
+export function isEvidenceConfigClassReason(reason: unknown): boolean {
+  return (
+    typeof reason === "string" &&
+    (EVIDENCE_CONFIG_CLASS_REASONS as readonly string[]).includes(reason)
+  );
+}
+
 export interface EvidenceRetryStats {
   scanned: number;
   erased: number;
@@ -353,6 +376,8 @@ export interface RetryPendingEvidenceErasuresOptions {
   maxAttempts?: number;
   /** Optional bucket override passed to deleteEvidenceForUser (tests). */
   bucketName?: string | null;
+  /** Clock seam for the config-fault cooldown (tests). */
+  now?: () => number;
 }
 
 function nonNegativeInt(value: unknown): number {
@@ -363,6 +388,15 @@ function nonNegativeInt(value: unknown): number {
 
 function evidenceSnapshotId(uid: string): string {
   return `evidence_erasure_exhausted_${uid}`;
+}
+
+/**
+ * Stable id for the "blocked on configuration, still retrying" alert. It is
+ * deliberately distinct from the exhaustion snapshot: a config-blocked row is
+ * NOT exhausted, and a later real exhaustion must still be able to alert.
+ */
+function evidenceConfigBlockedSnapshotId(uid: string): string {
+  return `evidence_erasure_config_blocked_${uid}`;
 }
 
 /**
@@ -409,13 +443,16 @@ async function readLedgerRow(docRef: any): Promise<Record<string, any> | null> {
  * resolved. Keeping the latch (and `evidenceRetryPending: false`) out of the
  * attempt transaction means a failed alert leaves the row in the retry query,
  * so the next tick re-alerts instead of the row going silent forever.
+ *
+ * Returns the committed action so the caller only counts `exhausted` when the
+ * latch really landed.
  */
 async function latchEvidenceExhaustion(
   docRef: any,
   uid: string,
   snapshotId: string
-): Promise<void> {
-  await commitEvidenceRetryDecision(docRef, (fresh) => {
+): Promise<"exhausted" | "skipped"> {
+  const outcome = await commitEvidenceRetryDecision(docRef, (fresh) => {
     if (
       fresh.evidenceRetryPending !== true ||
       fresh.evidenceErased === true ||
@@ -443,6 +480,7 @@ async function latchEvidenceExhaustion(
       },
     };
   });
+  return outcome.action === "exhausted" ? "exhausted" : "skipped";
 }
 
 async function emitEvidenceExhaustedSnapshot(args: {
@@ -543,6 +581,10 @@ function buildSuccessPatch(
     evidenceErased: true,
     evidenceFailure: null,
     evidenceRetryLastErrorCode: null,
+    // A config fault no longer blocks anything once Storage answered.
+    evidenceConfigBlocked: false,
+    evidenceRetryNextAtMs: 0,
+    evidenceConfigSnapshotId: FieldValue.delete(),
     evidenceFiles: prevFiles + nonNegativeInt(filesDeleted),
     ...(options.countAttempt === false ? {} : { evidenceRetryAttempts: prevAttempts + 1 }),
     evidenceRetrySucceededAt: serverTs,
@@ -557,6 +599,7 @@ function buildSuccessPatch(
           // while coverage is unproven, and `evidence` must leave the
           // incomplete list (and join the completed list) once proven.
           identifiers: FieldValue.delete(),
+          identifiersCapturedAt: FieldValue.delete(),
           incompleteScopes: prevIncompleteScopes.filter((s) => s !== "evidence"),
           completedScopes: prevCompletedScopes.includes("evidence")
             ? prevCompletedScopes
@@ -605,6 +648,7 @@ export async function retryPendingEvidenceErasuresWorker(
   );
   const storageDeps =
     "bucketName" in options ? { bucketName: options.bucketName } : {};
+  const now = options.now ?? (() => Date.now());
 
   let docs: any[] = [];
   try {
@@ -705,7 +749,8 @@ export async function retryPendingEvidenceErasuresWorker(
       }
 
       const currentAttempts = nonNegativeInt(current.evidenceRetryAttempts);
-      if (currentAttempts >= maxAttempts) {
+      const configClassFailure = isEvidenceConfigClassReason(current.evidenceFailure);
+      if (currentAttempts >= maxAttempts && !configClassFailure) {
         // Retry budget spent. The attempt is recorded FIRST and the terminal
         // latch only after the alert resolves, so a failed emit leaves the row
         // in the retry query instead of consuming the one snapshot that never
@@ -758,19 +803,81 @@ export async function retryPendingEvidenceErasuresWorker(
                   ? current.evidenceRetryLastErrorCode
                   : undefined,
             });
-            await latchEvidenceExhaustion(doc.ref, uid, snapshotId);
+            const latched = await latchEvidenceExhaustion(doc.ref, uid, snapshotId);
+            // The counter follows the COMMITTED latch, not the alert attempt:
+            // a failed emit leaves the row retryable and must not be reported
+            // as exhausted.
+            if (latched === "exhausted") stats.exhausted += 1;
+            else stats.skipped += 1;
           } catch (err: any) {
             // Row remains `evidenceRetryPending: true`; the next tick re-alerts.
+            stats.skipped += 1;
             console.warn(
               `[Evidence Erasure Retry] exhaustion alert failed for ${uid}; row stays retryable:`,
               err?.message || err
             );
           }
-          stats.exhausted += 1;
         } else {
           stats.skipped += 1;
         }
         continue;
+      }
+
+      if (currentAttempts >= maxAttempts && configClassFailure) {
+        // A configuration fault (no bucket / missing bucket / no Storage
+        // client) is fixable by an operator, so it is NEVER latched terminal.
+        // Keep the row in the retry query on a slow cadence, and keep the
+        // stable alert visible while it is blocked.
+        if (!current.evidenceConfigSnapshotId) {
+          const snapshotId = evidenceConfigBlockedSnapshotId(uid);
+          try {
+            await captureErrorSnapshot(
+              {
+                source: "auth",
+                severity: "high",
+                customerId: uid,
+                message: `Support evidence Storage erasure blocked by configuration (${current.evidenceFailure}); still retrying`,
+                context: {
+                  reason: current.evidenceFailure ?? null,
+                  attempts: currentAttempts,
+                  maxAttempts,
+                  errorCode: current.evidenceRetryLastErrorCode ?? null,
+                },
+              },
+              { snapshotId }
+            );
+            await doc.ref.set(
+              { evidenceConfigSnapshotId: snapshotId },
+              { merge: true }
+            );
+          } catch (err: any) {
+            console.warn(
+              `[Evidence Erasure Retry] config-blocked alert failed for ${uid}; will retry:`,
+              err?.message || err
+            );
+          }
+        }
+        const nextAt =
+          typeof current.evidenceRetryNextAtMs === "number"
+            ? current.evidenceRetryNextAtMs
+            : 0;
+        if (nextAt > now()) {
+          // Touch lastRunAt so a large blocked backlog rotates behind newer
+          // rows instead of permanently occupying the oldest-first window.
+          try {
+            await doc.ref.set(
+              { lastRunAt: FieldValue.serverTimestamp() },
+              { merge: true }
+            );
+          } catch (err: any) {
+            console.warn(
+              `[Evidence Erasure Retry] could not rotate blocked row ${uid}:`,
+              err?.message || err
+            );
+          }
+          stats.skipped += 1;
+          continue;
+        }
       }
 
       let result: EvidenceErasureResult;
@@ -827,14 +934,20 @@ export async function retryPendingEvidenceErasuresWorker(
           return { action: "skipped" };
         }
         const nextAttempts = nonNegativeInt(fresh.evidenceRetryAttempts) + 1;
-        const exhausted = !result.retryable || nextAttempts >= maxAttempts;
+        const configClass = isEvidenceConfigClassReason(result.reason);
+        // A config fault never exhausts: after the fast budget it keeps
+        // retrying on the cooldown below. Every other retryable reason still
+        // has a finite budget.
+        const exhausted = !result.retryable || (!configClass && nextAttempts >= maxAttempts);
         const serverTs = FieldValue.serverTimestamp();
         if (!exhausted) {
+          const blocked = configClass && nextAttempts >= maxAttempts;
           return {
             action: "retried",
             attempts: nextAttempts,
             patch: {
               evidenceRetryPending: true,
+              evidenceRetryExhausted: false,
               evidenceErased: false,
               complete: false,
               evidenceFailure: result.reason,
@@ -842,6 +955,15 @@ export async function retryPendingEvidenceErasuresWorker(
               evidenceRetryLastErrorCode: result.errorCode ?? null,
               evidenceLastRetryAt: serverTs,
               lastRunAt: serverTs,
+              ...(configClass
+                ? {
+                    evidenceConfigBlocked: true,
+                    // 0 while the fast budget lasts; a cooldown once it is spent.
+                    evidenceRetryNextAtMs: blocked
+                      ? now() + EVIDENCE_CONFIG_RETRY_COOLDOWN_MS
+                      : 0,
+                  }
+                : {}),
             },
           };
         }
@@ -876,16 +998,20 @@ export async function retryPendingEvidenceErasuresWorker(
             bucket: result.bucket,
             errorCode: result.errorCode,
           });
-          await latchEvidenceExhaustion(doc.ref, uid, snapshotId);
+          const latched = await latchEvidenceExhaustion(doc.ref, uid, snapshotId);
+          // Count only the COMMITTED latch: if the alert failed the row stays
+          // retryable and the next tick re-alerts.
+          if (latched === "exhausted") stats.exhausted += 1;
+          else stats.skipped += 1;
         } catch (err: any) {
           // Nothing was persisted by the alert lane, so the row keeps
           // `evidenceRetryPending: true` and the next tick retries it.
+          stats.skipped += 1;
           console.warn(
             `[Evidence Erasure Retry] exhaustion alert failed for ${uid}; row stays retryable:`,
             err?.message || err
           );
         }
-        stats.exhausted += 1;
       } else {
         stats.skipped += 1;
       }
