@@ -573,6 +573,15 @@ routed exactly three paths: `save_order`, `update_order_status`, and
 "unreconciled"), so there is no API by which we can open the store, and no
 order-listing or order-fetch route that could return a POS order id.
 
+> **2026-12 update — stock is POS-managed.** Petpooja has instructed us NOT to
+> call `update_item_stock`. Their integration now consumes our stock webhook,
+> and item on/off toggles happen at the POS itself. The outbound stock push is
+> therefore disabled by default (`PETPOOJA_STOCK_PUSH_ENABLED=false`,
+> exact-string opt-in for a future approved endpoint), the stock URL is no
+> longer required at boot, and the app records such pushes as
+> `pos-managed`/`skipped` rather than syncing them. The observations above stay
+> as the record of why that endpoint was never a dependable bidirectional path.
+
 One genuine discovery: `update_order_status` IS deployed and authenticated on both
 hosts — the undocumented route matching the sandbox guide's "Update Order Status
 API (cancel)". It accepts `{restID, orderID, status}` and echoes them; it does not

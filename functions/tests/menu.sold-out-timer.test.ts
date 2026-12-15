@@ -168,10 +168,15 @@ import {
   soldOutUntilMsOf,
 } from "../src/modules/menu/soldOutTimer.scheduler";
 import { handlePetpoojaStockWebhook } from "../src/modules/petpooja/item86ingSync";
+import { config } from "../src/config/env";
 
 const productOf = (id: string) => savedDocs[`products/${id}`];
 
 beforeEach(() => {
+  // This suite pins the ENABLED outbound path; stock push is vendor-managed
+  // and OFF by default (PETPOOJA_STOCK_PUSH_ENABLED). The vendor-managed case
+  // below opts back out explicitly.
+  config.petpooja.stockPushEnabled = true;
   for (const k of Object.keys(savedDocs)) delete savedDocs[k];
   posPushes.length = 0;
   snapshots.length = 0;
@@ -272,6 +277,28 @@ describe("sold-out timer", () => {
     expect(snapshots.some((s) => /POS may still show it sold out/i.test(String(s.message)))).toBe(
       true
     );
+  });
+
+  it("vendor-managed mode skips the POS push, records skipped and raises no failure snapshot", async () => {
+    // Petpooja owns item availability: the app restore must still land, but
+    // nothing may be pushed and the product must not claim a POS failure.
+    config.petpooja.stockPushEnabled = false;
+    seedSoldOut("prod_b1_30791", Date.now() - 1_000);
+
+    const result = await restoreDueSoldOutItems();
+
+    expect(result.restoredCount).toBe(1);
+    expect(result.posSynced).toBe(0);
+    expect(result.posFailed).toBe(0);
+    expect(productOf("prod_b1_30791")).toMatchObject({
+      inStock: true,
+      isAvailable: true,
+      available: true,
+      disabledUntil: null,
+      lastAutoRestorePosSync: "skipped",
+    });
+    expect(posPushes).toHaveLength(0);
+    expect(snapshots).toHaveLength(0);
   });
 
   it("a POS-originated 86 clears the timer, so the worker can never resurrect it", async () => {

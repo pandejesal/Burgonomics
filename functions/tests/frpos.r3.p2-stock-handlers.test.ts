@@ -86,6 +86,7 @@ vi.mock("../src/core/errors", async (importOriginal) => {
 });
 
 import { pushItemStockToPetpooja } from "../src/modules/petpooja/item86ingSync";
+import { config } from "../src/config/env";
 
 const originalFetch = globalThis.fetch;
 beforeAll(() => {
@@ -99,6 +100,9 @@ beforeAll(() => {
 afterAll(() => { globalThis.fetch = originalFetch; });
 
 beforeEach(() => {
+  // This suite pins the ENABLED outbound path; stock push is vendor-managed
+  // and OFF by default (PETPOOJA_STOCK_PUSH_ENABLED), so opt in explicitly.
+  config.petpooja.stockPushEnabled = true;
   for (const k of Object.keys(savedDocs)) delete savedDocs[k];
   for (const k of Object.keys(meta)) delete meta[k];
   state.posts = 0; state.bodies = []; state.re86DuringClaim = false; state.txCalls = 0;

@@ -1469,9 +1469,33 @@ async function applyAddonStockToggleForItem(
 }
 
 /**
+ * Distinct stock-push outcome for the POS-MANAGED mode.
+ *
+ * Petpooja owns item availability while the outlet is linked (their integration
+ * consumes our stock webhook and toggles happen at the POS), so an outbound
+ * push is a deliberate no-op. A bare `true` would claim the POS was synced and a
+ * bare `false` would look like a rejected toggle the KDS must retry; callers
+ * must be able to tell the three apart.
+ */
+export const STOCK_PUSH_POS_MANAGED = "pos-managed" as const;
+
+/** `true` = pushed and acknowledged, `false` = failed, string = vendor-managed no-op. */
+export type StockPushResult = boolean | typeof STOCK_PUSH_POS_MANAGED;
+
+/** True when the push was skipped because Petpooja manages item availability. */
+export function isPosManagedStockPush(
+  result: StockPushResult,
+): result is typeof STOCK_PUSH_POS_MANAGED {
+  return result === STOCK_PUSH_POS_MANAGED;
+}
+
+/**
  * Outgoing stock toggle from Partner POS App to Petpooja Cloud API.
  * Resolves the branch's Petpooja restID (ops-linked) — never sends the
  * internal branchId as rest_id.
+ *
+ * VENDOR-MANAGED BY DEFAULT: with `stockPushEnabled` off this returns
+ * `STOCK_PUSH_POS_MANAGED` before any provider call, claim or failure snapshot.
  */
 export async function pushItemStockToPetpooja(
   branchId: string,
@@ -1484,7 +1508,7 @@ export async function pushItemStockToPetpooja(
   pushToken?: string,
   /** Internal: a reconciliation send must not recurse into another reconciliation. */
   isReconcile?: boolean,
-): Promise<boolean> {
+): Promise<StockPushResult> {
   // Validate safe branch/item identifiers before vendor I/O
   if (
     !branchId ||
@@ -1502,6 +1526,23 @@ export async function pushItemStockToPetpooja(
 
   // Staff boundary: branch-A staff cannot 86 Branch-B's items.
   if (caller) assertBranchAccess(caller, branchId);
+
+  // VENDOR-MANAGED STOCK (Petpooja instruction, 2026-12): the POS owns item
+  // availability. Their integration consumes our stock webhook and toggles
+  // happen at the POS, so we must NOT call update_item_stock. Deliberately
+  // ahead of the zero-mock gate and the bridge-off refusal: in this mode there
+  // is no outbound work at all, so neither a mutable mock flag nor a disabled
+  // bridge can turn it into a failed POS sync (which the Partner app would
+  // record as a divergence row for stock the POS already owns). Identifier
+  // validation and the staff branch boundary still run first.
+  if (!config.petpooja.stockPushEnabled) {
+    console.log(
+      `[Petpooja Stock Push] POS-managed stock: no push for branch ${branchId} item ${itemId} ` +
+        `(PETPOOJA_STOCK_PUSH_ENABLED is not "true")`,
+    );
+    return STOCK_PUSH_POS_MANAGED;
+  }
+
   // ZERO-MOCK runtime gate: a declared-production process must never "push"
   // a toggle it never sent (the mock branch below would return true).
   assertLivePetpoojaContext(`stock push for branch ${branchId} item ${itemId}`);
@@ -1976,7 +2017,10 @@ export async function pushItemStockToPetpooja(
       // P2/r2: our send already reached the POS, but a newer local toggle won
       // the ack race. Re-assert the CURRENT availability so the vendor cannot
       // keep the state we sent. One bounded reconciliation; never recurse.
-      if (!isReconcile) {
+      // Vendor-managed mode never reaches this path (the entry guard returns
+      // first), and the explicit check keeps the reconciliation a no-op if the
+      // mode is flipped while a send is in flight.
+      if (!isReconcile && config.petpooja.stockPushEnabled) {
         try {
           const currentSnap = await productRef.get();
           const current = currentSnap?.exists ? currentSnap.data() || {} : null;

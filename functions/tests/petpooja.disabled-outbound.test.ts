@@ -461,6 +461,16 @@ describe("PETPOOJA_ENABLED=false — staff KOT reconciliation", () => {
 });
 
 describe("PETPOOJA_ENABLED=false — outbound stock (86ing) push", () => {
+  // This suite pins the OUTBOUND path. Stock push is vendor-managed and OFF by
+  // default (PETPOOJA_STOCK_PUSH_ENABLED), which would no-op before the
+  // disabled-bridge refusal these cases prove.
+  beforeEach(() => {
+    config.petpooja.stockPushEnabled = true;
+  });
+  afterEach(() => {
+    config.petpooja.stockPushEnabled = false;
+  });
+
   function seedStockProduct() {
     savedDocs[`products/prod_${BRANCH}_101`] = {
       id: `prod_${BRANCH}_101`,

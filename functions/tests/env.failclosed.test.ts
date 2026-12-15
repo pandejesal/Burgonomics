@@ -150,7 +150,6 @@ describe("fail-closed boot on empty env", () => {
     // hosts are refused at boot (see env.ts PETPOOJA_DEV_HOSTS).
     process.env.PETPOOJA_MENU_URL = "https://pos.example.test/V1/menu";
     process.env.PETPOOJA_ORDER_URL = "https://pos.example.test/V1/order";
-    process.env.PETPOOJA_STOCK_URL = "https://pos.example.test/V1/stock";
     process.env.PETPOOJA_CANCEL_URL = "https://pos.example.test/V1/cancel";
     process.env.PETPOOJA_CALLBACK_URL = "https://api.example.test/petpooja/webhook";
     vi.resetModules();

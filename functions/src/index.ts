@@ -91,6 +91,7 @@ import {
   handlePetpoojaStockWebhook,
   handlePetpoojaWebhook,
   pushItemStockToPetpooja,
+  isPosManagedStockPush,
 } from "./modules/petpooja/item86ingSync";
 // The POS-stock divergence ledger. Imported directly (not via the barrel) so
 // the routes, their tests and the rules suite all name the same symbols.
@@ -1935,8 +1936,20 @@ app.post(
   async (req: AuthenticatedRequest, res) => {
     try {
       const { branchId, itemId, inStock } = req.body;
-      const success = await pushItemStockToPetpooja(branchId, itemId, inStock, req.user);
-      if (!success) {
+      const result = await pushItemStockToPetpooja(branchId, itemId, inStock, req.user);
+      if (isPosManagedStockPush(result)) {
+        // The vendor owns item availability: we never pushed, so there is no
+        // failure to report. The local (online-ordering) toggle has already
+        // landed; staff toggle availability at the Petpooja POS itself.
+        res.status(200).json({
+          success: true,
+          posManaged: true,
+          message:
+            "Item availability is managed on the Petpooja POS. This change applies to online ordering only.",
+        });
+        return;
+      }
+      if (!result) {
         // Fail-closed to the KDS: apiRequest only throws on non-2xx, so a
         // 200 {success:false} would read as "synced" in the Partner app and
         // the kitchen would believe a rejected/unreachable POS toggle landed.

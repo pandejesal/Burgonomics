@@ -147,12 +147,18 @@ describe("Petpooja POS Bridge Service", () => {
   // Explicit sandbox opt-in (was auto-mock): fail-closed env defaults to
   // live, so tests exercising mock paths must set MOCK_PETPOOJA_POS.
   let prevMock = false;
+  let prevStockPush = false;
   beforeEach(() => {
     prevMock = config.mock.petpoojaPos;
     config.mock.petpoojaPos = true;
+    // This suite pins the ENABLED outbound stock path; stock push is
+    // vendor-managed and OFF by default (PETPOOJA_STOCK_PUSH_ENABLED).
+    prevStockPush = config.petpooja.stockPushEnabled;
+    config.petpooja.stockPushEnabled = true;
   });
   afterEach(() => {
     config.mock.petpoojaPos = prevMock;
+    config.petpooja.stockPushEnabled = prevStockPush;
   });
   it("synchronizes mock catalog into Firestore with items and categories", async () => {
     const result = await syncPetpoojaMenu("branch_ahmedabad_1");

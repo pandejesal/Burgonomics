@@ -167,6 +167,14 @@ export const config = {
   },
   petpooja: {
     enabled: process.env.PETPOOJA_ENABLED !== "false",
+    /**
+     * Outbound item on/off stock push. VENDOR-MANAGED and disabled by default
+     * (Petpooja instruction, 2026-12): the vendor's integration consumes OUR
+     * stock webhook and item toggles happen at the POS, so we must not call
+     * their `update_item_stock` endpoint. Exact-string opt-in only, for a
+     * future endpoint the vendor explicitly approves.
+     */
+    stockPushEnabled: process.env.PETPOOJA_STOCK_PUSH_ENABLED === "true",
     appKey: process.env.PETPOOJA_APP_KEY || "",
     appSecret: process.env.PETPOOJA_APP_SECRET || "",
     accessToken: process.env.PETPOOJA_ACCESS_TOKEN || "",
@@ -186,6 +194,9 @@ export const config = {
       process.env.PETPOOJA_ORDER_URL,
       "https://47pfzh5sf2.execute-api.ap-southeast-1.amazonaws.com/V1/save_order"
     ),
+    // Parsed for a future APPROVED endpoint only. Item on/off stock push is
+    // vendor-managed (see stockPushEnabled), so an empty value is valid and is
+    // no longer required at boot.
     stockUrl: petpoojaDefaultUrl(
       process.env.PETPOOJA_STOCK_URL,
       "https://qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com/V1/update_item_stock"
@@ -770,11 +781,13 @@ export function assertProductionKeys(): void {
   // An enabled POS bridge must point at real endpoints. The old defaults were
   // the vendor's DEV hosts and were used verbatim in production, so a missing
   // override silently pushed live KOTs, 86ing and cancels at a dev gateway.
+  // PETPOOJA_STOCK_URL is deliberately NOT required: item on/off stock push is
+  // vendor-managed (PETPOOJA_STOCK_PUSH_ENABLED, default false) and the vendor
+  // asked us not to call it. It stays parsed for a future approved endpoint.
   if (config.petpooja.enabled) {
     const petpoojaUrls: Array<[string, string]> = [
       ["PETPOOJA_MENU_URL", config.petpooja.menuUrl],
       ["PETPOOJA_ORDER_URL", config.petpooja.orderUrl],
-      ["PETPOOJA_STOCK_URL", config.petpooja.stockUrl],
       ["PETPOOJA_CANCEL_URL", config.petpooja.cancelUrl],
       ["PETPOOJA_CALLBACK_URL", config.petpooja.callbackUrl],
     ];

@@ -27,7 +27,6 @@ const PROD_BASE: Record<string, string | undefined> = {
   PETPOOJA_WEBHOOK_SECRET: "live_pp_inbound",
   PETPOOJA_MENU_URL: "https://pponlineordercb.petpooja.com/mapped_restaurant_menus",
   PETPOOJA_ORDER_URL: "https://pponlineordercb.petpooja.com/save_order",
-  PETPOOJA_STOCK_URL: "https://pponlineordercb.petpooja.com/update_item_stock",
   PETPOOJA_CANCEL_URL: "https://pponlineordercb.petpooja.com/update_order_status",
   PETPOOJA_CALLBACK_URL:
     "https://asia-south1-burgonomics-prod.cloudfunctions.net/api/petpooja/webhook",
@@ -39,6 +38,7 @@ const PROD_BASE: Record<string, string | undefined> = {
   MOCK_PETPOOJA_POS: undefined,
   MOCK_BORZO_DISPATCH: undefined,
   MOCK_SHADOWFAX_DISPATCH: undefined,
+  PETPOOJA_STOCK_PUSH_ENABLED: undefined,
   ALLOW_STAGING_MOCKS: undefined,
   RAZORPAYX_PAYOUTS_ENABLED: undefined,
   RAZORPAYX_PAYOUT_SCHEDULER_ENABLED: undefined,
@@ -100,6 +100,26 @@ describe("production boot guards", () => {
       });
     }
   );
+
+  it("does not require PETPOOJA_STOCK_URL: item stock push is vendor-managed", async () => {
+    // Petpooja's integration consumes our stock webhook and toggles happen at
+    // the POS, so we must not call update_item_stock. An empty stock URL is a
+    // valid production configuration; the URL stays parsed for a future
+    // approved endpoint only.
+    await inFreshEnv({ PETPOOJA_STOCK_URL: undefined }, (env) => {
+      expect(() => env.assertProductionKeys()).not.toThrow();
+      expect(env.config.petpooja.stockPushEnabled).toBe(false);
+    });
+  });
+
+  it("opts into the outbound stock push only on the exact string 'true'", async () => {
+    await inFreshEnv({ PETPOOJA_STOCK_PUSH_ENABLED: "TRUE" }, (env) => {
+      expect(env.config.petpooja.stockPushEnabled).toBe(false);
+    });
+    await inFreshEnv({ PETPOOJA_STOCK_PUSH_ENABLED: "true" }, (env) => {
+      expect(env.config.petpooja.stockPushEnabled).toBe(true);
+    });
+  });
 
   it("refuses a production Petpooja URL pointing at the vendor's DEV host", async () => {
     await inFreshEnv(

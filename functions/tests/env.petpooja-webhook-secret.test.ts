@@ -101,7 +101,6 @@ describe("petpooja inbound secret: enabled production boot needs PETPOOJA_WEBHOO
         // test must name real endpoints the way the runbook does.
         PETPOOJA_MENU_URL: "https://pos.example.test/V1/menu",
         PETPOOJA_ORDER_URL: "https://pos.example.test/V1/order",
-        PETPOOJA_STOCK_URL: "https://pos.example.test/V1/stock",
         PETPOOJA_CANCEL_URL: "https://pos.example.test/V1/cancel",
         PETPOOJA_CALLBACK_URL: "https://api.example.test/petpooja/webhook",
       },
@@ -166,8 +165,6 @@ describe("Petpooja-only production profile", () => {
         PETPOOJA_MENU_URL:
           "https://pponlineordercb.petpooja.com/mapped_restaurant_menus",
         PETPOOJA_ORDER_URL: "https://pponlineordercb.petpooja.com/save_order",
-        PETPOOJA_STOCK_URL:
-          "https://pponlineordercb.petpooja.com/update_item_stock",
         PETPOOJA_CANCEL_URL:
           "https://pponlineordercb.petpooja.com/update_order_status",
         PETPOOJA_CALLBACK_URL:

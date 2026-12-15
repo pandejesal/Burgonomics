@@ -1,8 +1,12 @@
 import { db } from "../../core/firebase";
 import { FieldValue, Timestamp } from "firebase-admin/firestore";
 import * as logger from "firebase-functions/logger";
+import { config } from "../../config/env";
 import { isPetpoojaEnabled } from "../petpooja/client";
-import { pushItemStockToPetpooja } from "../petpooja/item86ingSync";
+import {
+  isPosManagedStockPush,
+  pushItemStockToPetpooja,
+} from "../petpooja/item86ingSync";
 
 /**
  * SOLD-OUT TIMER — an item marked unavailable "until a time" must come back on
@@ -40,12 +44,15 @@ import { pushItemStockToPetpooja } from "../petpooja/item86ingSync";
  * a running timer is never resurrected by this worker.
  *
  * POS PROPAGATION IS BEST-EFFORT AND REPORTED HONESTLY. The app is the source of
- * truth for the storefront; the same `pushItemStockToPetpooja` path the Partner
- * app uses is called once so the physical POS agrees. That endpoint is still
- * unproven with the vendor (2026-11-20 sandbox: the configured host answers 403,
- * so it is our route, not theirs — `petpooja-sandbox-20261120/RESULTS.md:40`),
- * so a failure is RECORDED on the product and snapshotted as `medium` instead of
- * being hidden, and it never blocks the restore.
+ * truth for the storefront. Item availability on the physical POS is
+ * VENDOR-MANAGED (Petpooja, 2026-12): the POS owns it, their integration
+ * consumes our stock webhook, and we must not call update_item_stock. The push
+ * is therefore skipped unless PETPOOJA_STOCK_PUSH_ENABLED is explicitly true
+ * for a future approved endpoint; the restore records `skipped` and never a
+ * failure snapshot. In enabled mode the same `pushItemStockToPetpooja` path the
+ * Partner app uses is called once so the physical POS agrees; a failure there
+ * is RECORDED on the product and snapshotted as `medium` instead of being
+ * hidden, and it never blocks the restore.
  */
 
 /** Rows restored per tick — bounded so one tick cannot run past its timeout. */
@@ -241,6 +248,10 @@ async function pushRestoredStockToPos(product: any): Promise<"synced" | "skipped
   const branchId = typeof product?.branchId === "string" ? product.branchId : "";
   const petpoojaItemId = product?.petpoojaItemId;
   if (!branchId || !petpoojaItemId) return "skipped";
+  // VENDOR-MANAGED STOCK: Petpooja owns item availability, so there is nothing
+  // to push. The local restore above already happened; recording `skipped`
+  // (not `failed`) keeps the POS-sync panel honest and raises no snapshot.
+  if (!config.petpooja.stockPushEnabled) return "skipped";
   if (!isPetpoojaEnabled()) return "skipped";
   // P2: never push a hardcoded "true". `product` is the fresh snapshot captured
   // inside the restore transaction, so the value reflects the availability that
@@ -258,6 +269,9 @@ async function pushRestoredStockToPos(product: any): Promise<"synced" | "skipped
       expectedVersion,
       pushToken
     );
+    // Defence in depth: if the mode flips mid-restore the push itself answers
+    // `pos-managed`; that is a skip, never a failure.
+    if (isPosManagedStockPush(ok)) return "skipped";
     return ok ? "synced" : "failed";
   } catch (err: any) {
     logger.warn(

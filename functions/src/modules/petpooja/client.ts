@@ -75,12 +75,15 @@ export function getPetpoojaConfig(): PetpoojaClientConfig {
   // vendor's dev gateway — a live KOT pushed there is a lost order.
   const menuUrl = config.petpooja.menuUrl || "";
   const orderUrl = config.petpooja.orderUrl || "";
+  // Stock push is VENDOR-MANAGED (config.petpooja.stockPushEnabled, default
+  // false) and Petpooja asked us not to call update_item_stock. The URL is
+  // still parsed for a future approved endpoint, so it is NOT required here:
+  // an empty stock URL is a valid configuration.
   const stockUrl = config.petpooja.stockUrl || "";
   const cancelUrl = config.petpooja.cancelUrl || "";
   const missing = [
     ["PETPOOJA_MENU_URL", menuUrl],
     ["PETPOOJA_ORDER_URL", orderUrl],
-    ["PETPOOJA_STOCK_URL", stockUrl],
     ["PETPOOJA_CANCEL_URL", cancelUrl],
   ]
     .filter(([, value]) => !String(value).trim())

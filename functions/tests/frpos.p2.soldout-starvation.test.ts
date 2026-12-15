@@ -127,6 +127,7 @@ import {
   restoreDueSoldOutItems,
   availabilityForPosPush,
 } from "../src/modules/menu/soldOutTimer.scheduler";
+import { config } from "../src/config/env";
 
 const due = () => Date.now() - 60_000;
 
@@ -149,6 +150,9 @@ function seedStale(id: string) {
 }
 
 beforeEach(() => {
+  // This suite pins the ENABLED outbound path; stock push is vendor-managed
+  // and OFF by default (PETPOOJA_STOCK_PUSH_ENABLED).
+  config.petpooja.stockPushEnabled = true;
   for (const k of Object.keys(savedDocs)) delete savedDocs[k];
   posPushes.length = 0;
   savedDocs["branches/b1"] = { id: "b1", petpoojaStoreId: "r1" };

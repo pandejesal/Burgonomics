@@ -134,7 +134,10 @@ jobs:
           esac
           if [ "$petpooja_enabled" = "true" ]; then
             missing_urls=""
-            for v in PETPOOJA_MENU_URL PETPOOJA_ORDER_URL PETPOOJA_STOCK_URL PETPOOJA_CANCEL_URL; do
+            # PETPOOJA_STOCK_URL is deliberately not required: item on/off stock
+            # push is vendor-managed (PETPOOJA_STOCK_PUSH_ENABLED, default false)
+            # and Petpooja asked us not to call update_item_stock.
+            for v in PETPOOJA_MENU_URL PETPOOJA_ORDER_URL PETPOOJA_CANCEL_URL; do
               if [ -z "${!v:-}" ]; then missing_urls="${missing_urls} ${v}"; fi
             done
             if [ -n "$missing_urls" ]; then
@@ -159,7 +162,7 @@ jobs:
               printf 'PETPOOJA_WEBHOOK_SECRET=%s\n' "$PETPOOJA_WEBHOOK_SECRET"
               printf 'PETPOOJA_MENU_URL=%s\n' "$PETPOOJA_MENU_URL"
               printf 'PETPOOJA_ORDER_URL=%s\n' "$PETPOOJA_ORDER_URL"
-              printf 'PETPOOJA_STOCK_URL=%s\n' "$PETPOOJA_STOCK_URL"
+              if [ -n "${PETPOOJA_STOCK_URL:-}" ]; then printf 'PETPOOJA_STOCK_URL=%s\n' "$PETPOOJA_STOCK_URL"; fi
               printf 'PETPOOJA_CANCEL_URL=%s\n' "$PETPOOJA_CANCEL_URL"
               if [ -n "${PETPOOJA_CALLBACK_URL:-}" ]; then printf 'PETPOOJA_CALLBACK_URL=%s\n' "$PETPOOJA_CALLBACK_URL"; fi
             fi

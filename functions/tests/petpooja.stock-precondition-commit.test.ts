@@ -204,6 +204,7 @@ const REST = "res_ahm_01";
 const productPath = (itemId: string) => `products/prod_${BRANCH}_${itemId}`;
 const fetchMock = vi.fn();
 let prevMock = false;
+let prevStockPush = false;
 
 function seedProduct(itemId: string) {
   setMockDoc(productPath(itemId), {
@@ -226,6 +227,10 @@ beforeEach(() => {
   control.failProductUpdateCommits = 0;
   prevMock = config.mock.petpoojaPos;
   config.mock.petpoojaPos = false;
+  // This suite pins the ENABLED outbound path; stock push is vendor-managed
+  // and OFF by default (PETPOOJA_STOCK_PUSH_ENABLED).
+  prevStockPush = config.petpooja.stockPushEnabled;
+  config.petpooja.stockPushEnabled = true;
   fetchMock.mockReset();
   fetchMock.mockResolvedValue({
     ok: true,
@@ -239,6 +244,7 @@ beforeEach(() => {
 
 afterEach(() => {
   config.mock.petpoojaPos = prevMock;
+  config.petpooja.stockPushEnabled = prevStockPush;
   vi.unstubAllGlobals();
 });
 
