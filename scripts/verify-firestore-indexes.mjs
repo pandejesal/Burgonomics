@@ -50,7 +50,7 @@ export const EXIT_INDEX_MISSING = 1;
 export const EXIT_SETUP_ERROR = 2;
 
 /**
- * The five states the POS pending-alert worker scans newest-first. Kept in
+ * The six states the POS pending-alert worker scans newest-first. Kept in
  * lockstep with `ALERT_STATUSES` in
  * `functions/src/modules/petpooja/posPendingAlerts.ts`; the contract test in
  * `functions/tests/index-shapes.contract.test.ts` fails if the two drift.

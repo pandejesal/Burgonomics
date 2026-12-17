@@ -32,7 +32,7 @@ A comprehensive architectural, integration, security, build configuration, and s
 
 #### Firebase (Auth/Firestore/Functions/Storage)
 - **Configuration**:
-  - In [`src/core/config/firebase.ts:5-13`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-foundation-core/src/core/config/firebase.ts#L5-L13), Firebase web credentials are hardcoded as static string literals (`apiKey: "AIzaSyAuoa6yU-S8bNR3QDI3DjTUvbKNyBu3_Fs"`, `projectId: "burgonomics-7faa8"`) rather than read from `import.meta.env.VITE_FIREBASE_*`.
+  - In [`src/core/config/firebase.ts:5-13`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-foundation-core/src/core/config/firebase.ts#L5-L13), Firebase web credentials are hardcoded as static string literals (`apiKey: "AIza...(redacted)"`, `projectId: "burgonomics-7faa8"`) rather than read from `import.meta.env.VITE_FIREBASE_*`.
 - **Adapter Layer**:
   - [`src/core/integrations/firebase/index.ts:26-40`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-foundation-core/src/core/integrations/firebase/index.ts#L26-L40) implements an empty stub contract (`firebaseAdapter` returning mock `prompt` permissions and `null` push token). The actual operational logic resides in [`src/shared/platform/pushNotifications.ts`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-foundation-core/src/shared/platform/pushNotifications.ts).
 

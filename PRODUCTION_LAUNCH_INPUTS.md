@@ -198,7 +198,7 @@ Only the facts listed here were re-verified this evening.
 ### GAPS (owner inputs, unchanged)
 
 - **Production Functions still NOT deployed:** `cloudfunctions.googleapis.com` / `run.googleapis.com` disabled on `burgonomics-prod`; API 404 is platform-level. Blocked on live Razorpay keys.
-- **Legal pages still serve 5 `[TO BE SUPPLIED]` markers:** privacy 2 (grievance officer name/phone), terms 1 (per-outlet FSSAI), grievance 2. Refund policy is clean.
+- **Legal pages (superseded by later legal-facts update — see `client-handover/STORE_SUBMISSION_CHECKLIST.md` §0):** generated `LEGAL-FACTS-NEEDED.md` reports **0 facts missing, 2 facts unverified (1 release-blocking)** — per-outlet FSSAI licence (masked constant omitted; **blocks store submission**) and operational monitoring of the temporary `support@burgonomics.com` contact (owner decision 2026-12-16; dedicated privacy/nodal mailboxes are not printed and remain a follow-up). CIN resolved (partnership firm, no CIN applies); named Grievance Officer/phone not required (owner decision 2026-12-10). Partner Terms/EULA are now drafted in the Partner app `/terms` route (legal review recommended).
 - **iOS Universal Links:** `burgonomics.web.app/.well-known/apple-app-site-association` is an empty 37-byte placeholder and `partner.burgonomics.com/.well-known/apple-app-site-association` is missing. Android assetlinks are present. AASA must be generated with the real TEAM_ID and published per host before store submission; otherwise links fall back to the browser.
 - **Petpooja production token delivery + numeric outlet IDs still pending;** static egress IP `34.180.60.7` verified IN_USE.
 
@@ -235,9 +235,10 @@ assumed.
   used on the project; prod `/api` returns the platform 404 page (272 bytes,
   HTML) while staging `/api/health` returns 200. Blocker: live Razorpay keys
   still absent (owner item 3 below).
-- **Legal pages still show `[TO BE SUPPLIED]`** for the Grievance Officer
-  name/phone (privacy, grievance pages) and per-outlet FSSAI (terms). Owner
-  items 1–2 below still block.
+- **Legal pages (current state supersedes this 2026-12-03 snapshot):** 0
+  `[TO BE SUPPLIED]` marks; still blocking on 2 unverified facts — mailbox
+  confirmation and per-outlet FSSAI (see checklist §0). Owner items 1–2 below
+  reflect the current blockers.
 - **Notification dependency (new):** if no developer-alert channel
   (`SLACK_DEV_WEBHOOK_URL` / `DISCORD_DEV_WEBHOOK_URL`) is configured, a
   notification-store outage causes visible trigger redeliveries for customer
@@ -256,15 +257,22 @@ assumed.
 - Production Firebase project `burgonomics-prod` is active on Blaze.
 - Production Firestore rules, Storage rules and all 29 composite indexes
   deployed (content equals repo — see verified state 2026-12-03).
-  Production Cloud Functions are NOT yet deployed — blocked on the live
-  Razorpay keys below.
-- Production Authentication: **Phone provider enabled**, authorized domains
-  include `burgonomics.web.app` and `burgonomics-partner-prod.web.app`, SMS
-  region policy is Allow. The supplied test number **+91 9106515036** is
-  configured as a Firebase test phone number with code **123456**, and a real
-  production Auth sign-in was completed (`uid` issued, phone verified). No SMS
-  was sent for the test number by design; remove it from the test-number list
-  for a live SMS test.
+  Production Cloud Functions: only the **old Petpooja-only `api`** is deployed.
+  The coordinated full rollout (new exclusive-GST API + rules/functions,
+  `PETPOOJA_ONLY` off) is prepared in
+  `scripts/release/production-rollout.mjs` and remains blocked on the live
+  Razorpay keys and per-outlet FSSAI data below.
+- Production Authentication (2026-12-17): **Phone provider enabled**, authorized
+  domains include `burgonomics.web.app` and `burgonomics-partner-prod.web.app`,
+  SMS region policy is India allowlist. **1 test phone number is configured** in
+  production and an API-level `sendVerificationCode` + `signInWithPhoneNumber`
+  check with the fixed code succeeded on 2026-12-17 (test Auth user created, no
+  SMS sent). The test number and fixed code are **not reproduced here** — they
+  belong only in App Store Connect / Google Play review notes, never in this
+  repo. App UI OTP sign-in on physical Android/iOS is **still NOT verified** (an
+  API-level check does not prove the app UI; the emulator previously hit a
+  reCAPTCHA timeout); this remains a blocking pre-submission item — see
+  `client-handover/STORE_SUBMISSION_CHECKLIST.md` §0.4.
 - Production Cloud Messaging V1 enabled; **Web Push key pair generated**.
 - Release SHA-1 + SHA-256 registered for both Android apps.
 - Production Android/iOS/Web SDK configs downloaded to
@@ -279,30 +287,34 @@ assumed.
 
 ## Blocking: put these in `functions/.env.burgonomics-prod`
 
-The file already exists with `BURGONOMICS_ENV=production`,
-`FIREBASE_PROJECT_ID=burgonomics-prod`, a generated `OTP_HMAC_SECRET` and a
-generated `RAZORPAY_WEBHOOK_SECRET`, with Petpooja/Borzo/Shadowfax/Porter
-explicitly disabled. **Only the two Razorpay live credentials are empty:**
+The file already exists with `BURGONOMICS_ENV=production`, a generated
+`OTP_HMAC_SECRET`, `RAZORPAY_WEBHOOK_SECRET`, the live Petpooja bridge config
+(`PETPOOJA_ENABLED=true`), and Borzo/Shadowfax/Porter disabled. It is currently
+`PETPOOJA_ONLY=true` (API serves only `/health` and `/petpooja/*`). For the full
+Customer/payments rollout: set `PETPOOJA_ONLY=false` (or remove it), add the
+live Razorpay server credentials, and add the live Razorpay publishable key to
+`burgonomics-foundation-core/.env.production.local` (and the GitHub
+`MOBILE_PRODUCTION_ENV` secret):
 
 ```ini
 RAZORPAY_KEY_ID=rzp_live_...
 RAZORPAY_KEY_SECRET=...
 ```
 
-(If Petpooja is to be enabled for launch, also fill its keys and set
-`PETPOOJA_ENABLED=true`; the boot guard then demands them and the vendor must
-confirm that `save_order` persists orders.)
-
-Then I run:
+Then run the guarded rollout from the repository root:
 
 ```bash
-firebase deploy --project production --only functions,hosting,firestore,storage
+node scripts/release/production-rollout.mjs --check
+node scripts/release/production-rollout.mjs --confirm burgonomics-prod
 ```
 
-Rules/storage/indexes are already up to date on prod, so including them is
-a no-op freshness check, not a change. A storage-only redeploy must always
-use the explicit project form so it cannot hit the staging default in
-`.firebaserc`:
+`--check` fails closed on any missing live key, `PETPOOJA_ONLY=true`, wrong
+native Firebase config, or unresolved release-blocking FSSAI fact. The
+confirmed run performs the staff-rule and index preflights, builds `functions`,
+deploys `functions,firestore` with `firebase.json` to `burgonomics-prod` using
+production env temporarily, and verifies `/api/health`. No web/hosting deploy is
+performed (web is out of scope); a storage-only redeploy must always use the
+explicit project form so it cannot hit the staging default in `.firebaserc`:
 
 ```bash
 firebase deploy --only storage -P production
@@ -310,8 +322,8 @@ firebase deploy --only storage -P production
 
 ### Live webhook URLs to register (go live only after the Functions deploy)
 
-Prod `/api` today returns the platform 404 (Functions not deployed yet);
-staging `/api/health` returns 200. Register these after the deploy above:
+Production currently serves the old Petpooja-only `api`; the full API routes
+are in the coordinated rollout above. Register/confirm these after the deploy:
 
 - Razorpay: `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/payments/webhook`
 - Petpooja order: `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/petpooja/webhook`
@@ -321,8 +333,12 @@ staging `/api/health` returns 200. Register these after the deploy above:
 
 ## Blocking: frontend production build
 
-Put these in `burgonomics-foundation-core/.env.production.local` and the
-partner equivalent (do not commit them):
+Write two separate files (do not commit them). The rollout preflight
+(`node scripts/release/production-rollout.mjs --check`) enforces exactly the
+variables each app reads — they are not interchangeable:
+
+**Both apps** (`burgonomics-foundation-core/.env.production.local` and
+`burgonomics-partner/.env.production.local`):
 
 - `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`,
   `VITE_FIREBASE_PROJECT_ID=burgonomics-prod`,
@@ -330,26 +346,43 @@ partner equivalent (do not commit them):
   `VITE_FIREBASE_MESSAGING_SENDER_ID=411634422858`,
   the matching web `VITE_FIREBASE_APP_ID`
 - `VITE_APP_ENV=production`
-- `VITE_FUNCTIONS_API_URL=https://asia-south1-burgonomics-prod.cloudfunctions.net/api`
-- `VITE_PAYMENTS_API_BASE_URL=https://asia-south1-burgonomics-prod.cloudfunctions.net/api/payments`
-- `VITE_RAZORPAY_KEY_ID=rzp_live_...` (publishable)
+- `VITE_RAZORPAY_KEY_ID=rzp_live_...` (publishable; Customer only — required live)
 - `VITE_PUSH_ENABLED=true`
 - `VITE_PUSH_VAPID_PUBLIC_KEY=BAZJogEgFFY0L_daBRUHjn7kkHBepQbqmA2e6b_IYfo1d8F-7M6P2kAjwL7VpborZ7qeXcfDjnnQNVx38wnqGeI`
 - `VITE_MAPS_API_KEY=...` (Google Maps; address picker)
 - `VITE_PETPOOJA_ENABLED=false` until the vendor endpoint persists orders
 
-Without the live Razorpay key the production build intentionally fails closed;
-I will not bypass that guard.
+**Customer only** — `burgonomics-foundation-core` reads these
+(`src/core/config/env.ts`; `VITE_API_URL` is a legacy alias, leave it unset):
+
+- `VITE_API_BASE_URL=https://asia-south1-burgonomics-prod.cloudfunctions.net/api`
+- `VITE_PAYMENTS_API_BASE_URL=https://asia-south1-burgonomics-prod.cloudfunctions.net/api/payments`
+
+**Partner only** — the Partner app reads `VITE_FUNCTIONS_API_URL`
+(`src/services/partnerFunctionsApi.ts`) and `VITE_API_BASE`
+(`src/core/config/env.ts`; required or its production build fails closed). It
+does NOT read `VITE_API_BASE_URL` / `VITE_PAYMENTS_API_BASE_URL`:
+
+- `VITE_FUNCTIONS_API_URL=https://asia-south1-burgonomics-prod.cloudfunctions.net/api`
+- `VITE_API_BASE=https://asia-south1-burgonomics-prod.cloudfunctions.net/api`
+
+Without the live Razorpay key the production Customer build intentionally fails
+closed; I will not bypass that guard.
 
 ## Still owner-supplied
 
-1. **FSSAI licence number for every live outlet** and the outlet list (name,
+1. **FSSAI licence number for every live outlet** (real 14-digit number per
+   outlet; the masked constant must be replaced) and the outlet list (name,
    full address, coordinates, opening hours). The customer app must show the
    licence of the kitchen that cooks the order.
-2. **Grievance Officer**: full name, monitored phone, and confirmation that
-   `privacy@burgonomics.com`, `nodal@burgonomics.com` and
-   `support@burgonomics.com` are created and monitored. The pages still block
-   on these.
+2. **Temporary support contact / mailboxes**: owner decision 2026-12-16 uses
+   `support@burgonomics.com` as the temporary printed privacy/grievance/nodal
+   contact while dedicated `privacy@burgonomics.com`/`nodal@burgonomics.com`
+   mailboxes are arranged; confirm support@ is monitored (external test email
+   received and answered) and create dedicated mailboxes as an operational
+   follow-up. A named Grievance Officer and officer phone are **not required**
+   (owner decision 2026-12-10); CIN is resolved as partnership firm, no CIN
+   applies.
 3. **Razorpay live KYC/keys** and webhook secret.
 4. **Petpooja** live credentials + per-outlet `restID` + vendor confirmation
    that `save_order` persists orders and that GCP egress is whitelisted.
@@ -371,8 +404,11 @@ I will not bypass that guard.
 7. **Google Play Console** app access/service account for uploads, and the
    production signing-key backup.
 8. **Monitoring**: alert email/phone and a monthly budget threshold.
-9. **One test phone number** (your own) for a real OTP send/receive test, and
-   permission to incur the SMS charge.
+9. **Test phone number / OTP** — **done 2026-12-17:** production has 1 reviewer
+   test number configured and API-level sign-in with the fixed code verified
+   (no SMS sent; values are kept only in store review notes). Remaining: physical
+   Android/iOS app-UI OTP verification on the production build; permission to
+   incur real SMS charges for a live non-test OTP send/receive test.
 10. Confirm the official support WhatsApp number. I used the deck's
     **+91 63576 80401** in the app.
 11. Confirm whether production should start with Petpooja/Borzo/Shadowfax

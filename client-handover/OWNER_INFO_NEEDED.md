@@ -57,11 +57,12 @@ hold up store submission or legal compliance; the rest can follow.
 - [ ] **B4. Grievance phone** — now `+91-7XXXXXXXXX` (same as A4? confirm same or separate)
   `src/routes/privacy.tsx:140`
   Real value: ___
-- [ ] **B5. Privacy inboxes** — confirm `privacy@burgonomics.com` (grievance),
-  `nodal@burgonomics.com` (nodal), `dpo@burgonomics.com` (DPO) + nodal officer
-  name ("Same as Grievance Officer"?)
-  `src/routes/privacy.tsx:138,142,144`, `src/core/constants/app.ts:9-10`
-  Confirmed: ___
+- [x] **B5. Privacy inboxes — temporary contact decided (owner 2026-12-16):**
+  customer legal pages print `support@burgonomics.com` as the temporary
+  privacy/grievance/nodal contact while dedicated `privacy@burgonomics.com` /
+  `nodal@burgonomics.com` mailboxes are not available. Operational follow-up:
+  confirm support@ is monitored and create dedicated mailboxes later; no
+  `dpo@` address is printed.
 - [ ] **B6. Support channels (backend-driven, empty without backend)** — supply
   call number, email, WhatsApp URL, chat/form availability for `GET /v1/support/channels`
   `src/features/support/services/supportService.ts:203-218`, `src/routes/support.tsx:156-176`

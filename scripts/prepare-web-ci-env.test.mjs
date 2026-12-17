@@ -31,10 +31,11 @@ const WORKFLOW = readFileSync(path.join(ROOT, ".github/workflows/web-e2e.yml"), 
 const APPS = ["burgonomics-foundation-core", "burgonomics-partner"];
 const CANARY = "CANARY_WEB_CI_ENV_MUST_NOT_BE_COPIED";
 
-function runGenerator(script, targetDirectory, cwd = ROOT) {
-  return spawnSync(process.execPath, [script, targetDirectory], {
+function runGenerator(script, targetDirectory, cwd = ROOT, { args = [], env = {} } = {}) {
+  return spawnSync(process.execPath, [script, targetDirectory, ...args], {
     cwd,
     encoding: "utf8",
+    env: { ...process.env, CI: "", ...env },
   });
 }
 
@@ -96,7 +97,7 @@ test("web-e2e workflow generates a fixture for both apps before either staging b
 test("fixture is SDK-shaped but cannot reach a live project, key or endpoint", () => {
   const { root, appDir } = scratchApp();
   try {
-    const result = runGenerator(SCRIPT, APPS[0], root);
+    const result = runGenerator(SCRIPT, APPS[0], root, { env: { CI: "true" } });
     assert.equal(result.status, 0, `generator failed: ${result.stderr}`);
 
     const files = readFixture(appDir);
@@ -157,9 +158,13 @@ test("generator never reads an existing .env and never echoes it", () => {
   const source = readFileSync(SCRIPT, "utf8");
   assert.doesNotMatch(
     source,
-    /readFile|readFileSync|createReadStream|dotenv|process\.env/i,
-    "the generator must not read a developer .env or ambient credentials",
+    /readFile|readFileSync|createReadStream|dotenv/i,
+    "the generator must not read a developer .env",
   );
+  // The only ambient variable it may consult is CI (the write guard). Any other
+  // process.env read could pull a developer secret into the fixture.
+  const ambient = [...source.matchAll(/process\.env\.([A-Z0-9_]+)/g)].map((m) => m[1]);
+  assert.deepEqual([...new Set(ambient)], ["CI"], "the generator must only read process.env.CI");
 
   const { root, appDir } = scratchApp();
   try {
@@ -169,7 +174,7 @@ test("generator never reads an existing .env and never echoes it", () => {
     writeFileSync(path.join(appDir, ".env"), canary, "utf8");
     writeFileSync(path.join(appDir, ".env.staging"), canary, "utf8");
 
-    const result = runGenerator(SCRIPT, APPS[0], root);
+    const result = runGenerator(SCRIPT, APPS[0], root, { env: { CI: "true" } });
     assert.equal(result.status, 0, `generator failed: ${result.stderr}`);
     assert.ok(!result.stdout.includes(CANARY));
     assert.ok(!result.stderr.includes(CANARY));
@@ -246,3 +251,34 @@ test("generator only accepts the two known app dirs, never an escape or absolute
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("REGRESSION: outside CI the generator refuses to overwrite a real checkout's .env", () => {
+  const { root, appDir } = scratchApp();
+  try {
+    // A developer checkout: these files are real configuration, not fixtures.
+    const realEnv = "VITE_FIREBASE_PROJECT_ID=burgonomics-7faa8\n";
+    writeFileSync(path.join(appDir, ".env"), realEnv, "utf8");
+    writeFileSync(path.join(appDir, ".env.staging"), realEnv, "utf8");
+
+    const refused = runGenerator(SCRIPT, APPS[0], root);
+    assert.equal(refused.status, 1, "a non-CI run must refuse to write");
+    assert.match(refused.stderr, /outside CI/);
+    assert.match(refused.stderr, /CI=true|--force/);
+    // Nothing was overwritten.
+    assert.equal(readFileSync(path.join(appDir, ".env"), "utf8"), realEnv);
+    assert.equal(readFileSync(path.join(appDir, ".env.staging"), "utf8"), realEnv);
+    assert.equal(existsSync(path.join(appDir, ".env")), true);
+
+    // An explicit --force is the deliberate local opt-in and reports the key
+    // names it overwrote (never the values).
+    const forced = runGenerator(SCRIPT, APPS[0], root, { args: ["--force"] });
+    assert.equal(forced.status, 0, `--force run failed: ${forced.stderr}`);
+    assert.match(forced.stdout, /Overwrote burgonomics-foundation-core\/\.env/);
+    assert.match(forced.stdout, /Overwritten keys: VITE_APP_ENV/);
+    assert.ok(!forced.stdout.includes("burgonomics-7faa8"), "must not echo an overwritten value");
+    assert.match(readFileSync(path.join(appDir, ".env"), "utf8"), /VITE_APP_ENV=staging/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+

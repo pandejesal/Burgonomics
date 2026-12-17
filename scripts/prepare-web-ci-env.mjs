@@ -13,7 +13,12 @@
  * Firebase project, Razorpay account or Cloud Functions endpoint. It never
  * reads an existing `.env` and never copies a developer secret into the bundle.
  *
- * Usage: node scripts/prepare-web-ci-env.mjs <app-directory>
+ * Usage: node scripts/prepare-web-ci-env.mjs <app-directory> [--force]
+ *
+ * REFUSES TO WRITE OUTSIDE CI unless `--force` is passed: the target app dirs
+ * are real checkouts on a developer machine, and writing the fixture there
+ * silently replaces their `.env` / `.env.staging` (a real, possibly live
+ * configuration). The workflow runner sets CI=true, so the lane needs no flag.
  */
 import { existsSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -84,9 +89,9 @@ function fixtureText() {
     .join("\n")}\n`;
 }
 
-function main(targetDirectory) {
+function main(targetDirectory, { force = false } = {}) {
   if (!targetDirectory) {
-    throw new Error("Usage: node scripts/prepare-web-ci-env.mjs <app-directory>");
+    throw new Error("Usage: node scripts/prepare-web-ci-env.mjs <app-directory> [--force]");
   }
 
   const normalized = path.normalize(targetDirectory).replace(/\\/g, "/");
@@ -116,15 +121,36 @@ function main(targetDirectory) {
     throw new Error(`Target app directory does not exist: ${directory}`);
   }
 
+  // Guard before ANY write: outside CI the target is a developer's checkout and
+  // the fixture would replace the real .env files. An explicit --force is the
+  // only local opt-in.
+  const ciValue = String(process.env.CI ?? "").trim().toLowerCase();
+  const inCi = ciValue === "true" || ciValue === "1";
+  if (!inCi && !force) {
+    throw new Error(
+      `Refusing to overwrite ${targetDirectory}/.env and .env.staging outside CI — ` +
+        "these are real developer files. Re-run with CI=true (the web-e2e lane sets it) " +
+        "or pass --force if you deliberately want the non-live fixture there.",
+    );
+  }
+
   const contents = fixtureText();
   for (const name of [".env", ".env.staging"]) {
-    writeFileSync(path.join(directory, name), contents, "utf8");
+    const target = path.join(directory, name);
+    const existing = existsSync(target);
+    writeFileSync(target, contents, "utf8");
+    // Names only: the fixture is non-live, but stdout ends up in CI logs.
+    console.log(`${existing ? "Overwrote" : "Created"} ${targetDirectory}/${name}`);
   }
+  console.log(`Overwritten keys: ${Object.keys(FIXTURE).join(", ")}`);
   console.log(`Prepared non-live staging env fixture in ${targetDirectory}`);
 }
 
 try {
-  main(process.argv[2]);
+  const args = process.argv.slice(2);
+  const force = args.includes("--force");
+  const target = args.find((arg) => !arg.startsWith("--"));
+  main(target, { force });
 } catch (error) {
   console.error(error instanceof Error ? error.message : String(error));
   process.exitCode = 1;

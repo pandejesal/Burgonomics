@@ -109,8 +109,11 @@ a refund fight after launch.
   at submit time. `[NEEDS: device capture]`
 - **App Privacy labels:** §6.
 - **Review notes:** a working reviewer account plus OTP instructions —
-  `[NEEDS: demo phone number + how the reviewer receives the OTP]`. Test-mode
-  payments must be disclosed in the notes; never claim live charging.
+  `[NEEDS: verified test number + fixed code, entered only in App Store Connect review notes]`.
+  **Status 2026-12-17:** production has 1 test phone number configured and API-level sign-in with
+  the fixed code was verified; app UI OTP sign-in on physical Android/iOS is still NOT verified —
+  do not claim it works until tested on a physical device. Test-mode payments must be disclosed in
+  the notes; never claim live charging.
 - **Export compliance:** standard HTTPS only → "no non-exempt encryption".
 
 ---
@@ -156,8 +159,13 @@ Internal operations app. The listing may describe what the console does; it may
   branch]`. A password-only demo account on a real branch is not acceptable; use
   a demo branch with fake data.
 - **Data safety / App Privacy:** staff account identifiers, order data, no
-  advertising, analytics or crash-reporting SDKs (the partner app's
-  `firebase-analytics` dependency was removed 2026-11-30). §5/§6.
+  advertising, analytics, ads or crash-reporting SDKs (the partner app's
+  `firebase-analytics` dependency was removed 2026-11-30; no Photos). Fill the
+  Partner-app forms from the separate Partner tables in `STORE_SUBMISSION_GUIDE.md` §4 —
+  not from the Customer-app rows.
+- **Terms/EULA — being drafted/shipped inside the Partner app at `/terms`** (owner decision
+  2026-12-16). Legal review is recommended before submission. Do not paste Customer `/legal/terms` or
+  invent terms text; `[NEEDS: Partner Terms/EULA legal review and public URL if the store field requires one]`.
 
 ---
 
@@ -172,7 +180,7 @@ Internal operations app. The listing may describe what the console does; it may
 | Platforms shipping | Web (Customer app), Android, iPhone |
 | Customer hosting target | `burgonomics-app` → `burgonomics-foundation-core/dist/mobile` |
 | Partner hosting target | `burgonomics-partner` → `burgonomics-partner/dist` |
-| versionCode / versionName | `android/version.properties` in each app — bump before every upload. `[NEEDS: confirm the next value at submit time; never reuse an uploaded code]` |
+| versionCode / versionName | `android/version.properties` in each app (Android) and `CURRENT_PROJECT_VERSION`/`MARKETING_VERSION` in iOS `project.pbxproj` — signed lanes bump deterministically via `scripts/bump-release-version.mjs` using dispatch inputs `version_code`, `version_name`, `version_offset` (`committed + 1 + offset`, or explicit strictly-greater code; duplicates fail before signing). `[NEEDS: confirm the next value at submit time; never reuse an uploaded code]` |
 
 Build candidates from 2026-10-17 are **not** the binaries to submit: the code
 has changed since (privacy hardening, this wave's tracker/legal fixes). Rebuild
@@ -211,13 +219,26 @@ and `/grievance`, linked from the sign-in screen (terms + privacy) and from
 (`src/features/legal/content/legalContent.ts`), so the app and the public URLs
 cannot drift.
 
-> **Hard gate:** three of the four pages currently render a visible
-> `[TO BE SUPPLIED: …]` mark and a "not publishable yet" banner. The missing
-> facts and the unverified ones are listed in
-> `burgonomics-foundation-core/LEGAL-FACTS-NEEDED.md` and repeated as a blocking
-> section in `client-handover/STORE_SUBMISSION_CHECKLIST.md`. **Do not submit
-> either app while that list is non-empty.** Apple and Google both read the
-> privacy URL, and Indian law reads the grievance page.
+> **Hard gate:** the generated `LEGAL-FACTS-NEEDED.md` reports **0 facts missing
+> and 2 facts unverified (1 release-blocking)** — no page currently renders a
+> `[TO BE SUPPLIED: …]` mark. The privacy/grievance/nodal contact is the temporary
+> monitored `support@burgonomics.com` address (owner decision 2026-12-16);
+> dedicated `privacy@`/`nodal@` mailboxes do not exist and are not printed. Keep
+> support@ monitored and create the dedicated mailboxes later — an operational
+> note, not a blocker. The one open **release-blocking** fact is the per-outlet
+> FSSAI licence (masked constant, not printed). CIN is resolved (partnership firm,
+> no CIN applies) and a named Grievance Officer/phone is not required (owner
+> decision 2026-12-10). **Do not submit either app while the FSSAI fact remains
+> unverified.** Apple and Google both read the privacy URL, and Indian law reads
+> the grievance page.
+>
+> **Play account-deletion web page shipped; live production URL pending deploy:**
+> `/legal/delete-account` is generated for Customer and Partner staff accounts
+> (staging: `https://burgonomics-7faa8.web.app/legal/delete-account`); confirm the
+> production URL returns 200 after `deploy-hosting` and enter it on both Play
+> forms. **Partner Terms/EULA is being drafted/shipped inside the Partner app at
+> `/terms` (owner decision 2026-12-16); legal review is recommended, and a public
+> URL may still be required for the store field.**
 
 ---
 
@@ -274,7 +295,7 @@ upload; `NSPhotoLibraryUsageDescription` is deliberately absent.
 | "Track your order from kitchen to doorstep, with live status updates" | Replaced with status tracking. Live rider GPS depends on courier webhooks (`DISPATCH_REQUIRE_LIVE` gating, test-host Borzo) that have never run against a real rider. |
 | Partner: "Porter dispatch" as a named capability | Porter is legacy-only in the order data; the live adapters are Borzo (test host) and Shadowfax (disabled). Copy says "a courier integration" without naming a brand as the working path. |
 | Partner: "POS billing & Porter dispatch" in the short description | POS billing is not a claim this app can make; it is an operations console over the customer app's orders. |
-| Any reference to `burgonomics.com/privacy` | Domain is out of scope and its legal pages 404. All four URLs are on the Customer app's own hosting (§4). |
+| Any reference to `burgonomics.com/privacy` | Domain is out of scope and unattached (not the legal-docs host). All four URLs are on the Customer app's own hosting (§4; staging `https://burgonomics-7faa8.web.app/legal/<slug>`). |
 | "New branches are added regularly" | No evidence of a branch pipeline; drop it rather than promise growth. |
 | Screenshots of a coins wallet | Feature is not shipping. |
 
@@ -282,34 +303,53 @@ upload; `NSPhotoLibraryUsageDescription` is deliberately absent.
 
 ## 8. Submission sequence
 
-1. **Owner supplies** the facts in `LEGAL-FACTS-NEEDED.md` (FSSAI per outlet,
-   Grievance Officer name + phone, the CIN question) and confirms the printed
-   values (registered address, GSTIN, mailboxes). Re-run `npm run legal:facts
-   -- --check`, `npm run legal:html`, and `npm test -- tests/legal-pages.test.ts`
-   in the Customer app; all four pages must show zero marks.
-2. **Rebuild** both apps from the release branch (not the 2026-10-17 AABs), bump
-   `versionCode`/`versionName`, verify signatures, record artifact SHA-256.
+1. **Owner closes the one release blocker** in `LEGAL-FACTS-NEEDED.md`: supply the
+   real per-outlet FSSAI licence number(s). The privacy/grievance/nodal contact is
+   already the temporary monitored `support@burgonomics.com` address (owner
+   decision 2026-12-16); keep it monitored, note it as an operational item, and
+   create dedicated privacy/nodal mailboxes later. CIN (partnership firm, no CIN
+   applies), GSTIN/registered address and the named-officer/phone question are
+   already resolved. Re-run `npm run legal:facts -- --check`, `npm run legal:html`,
+   and `npm test -- tests/legal-pages.test.ts` in the Customer app; the generated
+   file must report 0 missing and no unconfirmed release-blocking fact.
+2. **Rebuild** both apps from the release branch (not the 2026-10-17 AABs) through
+   the signed lanes (deterministic `version_code`/`version_name`/`version_offset`
+   dispatch inputs via `bump-release-version.mjs`; Android lanes also pin and verify
+   `RELEASE_CERT_SHA256`), verify signatures, record artifact SHA-256.
 3. **Deploy hosting** for the Customer app so the `/legal/*` URLs resolve on the
-   environment the store form points at. Fetch each of the four URLs and confirm
-   HTTP 200 **and** that the page body contains no `[TO BE SUPPLIED:`.
+   environment the store form points at: staging is
+   `https://burgonomics-7faa8.web.app/legal/<slug>`; production base is pending until
+   `deploy-hosting` runs with a real `TEAM_ID` (from `APPLE_TEAM_ID`), then fill the
+   prod base in the form. Fetch each of the legal URLs plus `/legal/delete-account`
+   and confirm HTTP 200 **and** that the page body contains no `[TO BE SUPPLIED:`;
+   then enter the live production `/legal/delete-account` URL in both Play
+   account-deletion web request URL fields.
 4. **Capture screenshots** per §1.1/§2, with no loyalty screen and no fabricated
    numbers.
-5. **Fill the console forms** using §1/§2/§5/§6. Reviewer credentials are
-   mandatory for both apps.
+5. **Fill the console forms** using §1/§2/§5/§6 and the separate Customer/Partner
+   tables in `STORE_SUBMISSION_GUIDE.md` §4. Reviewer credentials are mandatory for
+   both apps; the Customer test number + fixed code live only in store review notes.
+   Production has 1 test number configured and API-level sign-in verified (2026-12-17),
+   but app UI OTP on physical Android/iOS remains NOT verified (blocker). Partner Terms/EULA is
+   shipped in the Partner app at `/terms` (owner decision 2026-12-16); internal consistency review
+   completed 2026-12-17, independent lawyer review recommended, and confirm a public URL if the
+   store field requires one.
 6. **Internal/closed testing first**, then production. Do not describe test-mode
    payments as live charging.
 
 ## 9. Open items only a human can close
 
-- [ ] Every item in `LEGAL-FACTS-NEEDED.md` (see §4).
-- [ ] Production hosting base URL for the legal pages.
-- [ ] Reviewer account for the Customer app (phone + OTP delivery method).
-- [ ] Reviewer account for the Partner app (demo branch, fake data).
+- [ ] The one release-blocking legal fact in `LEGAL-FACTS-NEEDED.md` (see §4): real per-outlet FSSAI licence number(s). Operational note: keep the temporary `support@burgonomics.com` legal contact monitored, and create dedicated privacy/nodal mailboxes later.
+- [ ] Production hosting base URL for the legal pages (staging is `https://burgonomics-7faa8.web.app/legal/<slug>`; prod pending `deploy-hosting` with real `APPLE_TEAM_ID`).
+- [ ] Play account-deletion web URL — `/legal/delete-account` page shipped; confirm the live production URL after `deploy-hosting` and enter it on both Play forms.
+- [ ] Partner app Terms/EULA — shipped inside the Partner app at `/terms` (owner decision 2026-12-16); internal consistency review completed 2026-12-17, independent lawyer review recommended, and confirm a public URL if the store field requires one. Do not invent text or reuse Customer terms.
+- [ ] Reviewer access for the Customer app: production test phone number configured 2026-12-17 and API-level sign-in verified; test number + fixed code in store review notes only; app UI OTP sign-in still NOT verified on physical Android and iOS.
+- [ ] Reviewer account for the Partner app (demo branch, fake data; existence/sign-in still unverified).
 - [ ] App icon 512 (Play) / 1024 (App Store), feature graphic 1024×500.
 - [ ] Screenshot sets for both apps at current required sizes.
-- [ ] Apple Team ID for the AASA association file (pre-existing blocker, unchanged).
-- [ ] `ios/App/App/GoogleService-Info.plist` for both apps.
-- [ ] Confirmation of the App Privacy / Data safety answers in §5/§6.
+- [ ] Apple Team ID for the AASA association file (use `deploy-hosting` with production `APPLE_TEAM_ID`; pre-existing blocker, unchanged).
+- [ ] `ios/App/App/GoogleService-Info.plist` for both apps (gitignored; `configure-ios-firebase.mjs` fails closed without it or `GOOGLE_SERVICE_INFO_PLIST_BASE64`).
+- [ ] Confirmation of the separate Customer and Partner App Privacy / Data safety answers in §5/§6 and `STORE_SUBMISSION_GUIDE.md` §4.
 
 ---
 

@@ -32,16 +32,87 @@
 - The old flat Rs.2,000 monthly platform fee is no longer applied to statements; the 5% + GST commission replaces it.
 - Razorpay notes and the store copy now describe the net branch share and free delivery at Rs.300.
 
+### Changed (2026-12-17 — reviewer OTP config, cloud macOS and guarded rollout)
+- **Production reviewer test phone configured and API-sign-in verified.** Through
+  the Identity Platform Admin API, production `burgonomics-prod` now has **1 test
+  phone number** configured (matching the owner staging test number) with a fixed
+  six-digit code; the number and fixed code stay out of the repo and belong only
+  in App Store Connect / Google Play review notes. An API-level
+  `sendVerificationCode` + `signInWithPhoneNumber` check against production
+  succeeded on 2026-12-17 (test Auth user created, no SMS sent). **Reviewer OTP
+  app UI sign-in on physical Android/iOS remains NOT verified** and is still a
+  blocking pre-submission item. See `client-handover/STORE_SUBMISSION_CHECKLIST.md`
+  §0.4.
+- **Support mailbox domain verified.** DNS MX/SPF confirms `burgonomics.com` uses
+  Google Workspace (`smtp.google.com`); inbox monitoring remains an operational
+  note (engineering tooling cannot read the mailbox). Partner Terms `/terms` and
+  privacy pages received an internal consistency review on 2026-12-17; independent
+  lawyer review remains recommended but is not a store gate.
+- **Cloud macOS iOS lanes prepared.** GitHub Actions app repos retain the manual
+  `ios-distribution.yml` (signed archive/TestFlight) and credential-free
+  `ios-unsigned-ipa.yml` lanes on `macos-26`. Production `MOBILE_PRODUCTION_ENV`,
+  `GOOGLE_SERVICE_INFO_PLIST_BASE64`, `GOOGLE_SERVICES_JSON_BASE64` and
+  `RELEASE_CERT_SHA256` were populated for both app repos on 2026-12-17, and both
+  unsigned cloud-macOS IPA builds succeeded. Signed IPA/archive still requires
+  Apple Developer Program signing secrets and a push of the latest local app code.
+- **Guarded production rollout added.** `scripts/release/production-rollout.mjs`
+  (`--check` / `--confirm burgonomics-prod`) fails closed on missing live Razorpay
+  keys, `PETPOOJA_ONLY=true`, wrong native Firebase project, or unresolved
+  FSSAI release blocker; the confirmed path swaps in the production Functions env,
+  runs staff-rule/index preflights, deploys functions + Firestore using
+  `firebase.json`, and checks production `/api/health`. No deploy was run on
+  2026-12-17.
+
+### Changed (2026-12-16 — store-submission docs aligned with current verified state)
+- **Reviewer OTP / test-number claims corrected.** Reviewer phone test numbers and app UI OTP
+  sign-in on physical Android and iOS are **NOT verified** and remain a **blocking pre-submission
+  item**: the 2026-12-10 release timeline reports 0 test phone numbers in production, and
+  `RELEASE_STATUS_2026-12-09.md` records that the app's own UI OTP flow was not verified on device
+  (an API-level Identity Toolkit check does not prove the app UI; the emulator hit a reCAPTCHA
+  timeout). The reviewer test number and fixed code must live **only in App Store Connect /
+  Google Play review notes** — never in this repository, docs, chat or commits. Actual
+  number/code values previously recorded in this changelog were removed; see
+  `client-handover/STORE_SUBMISSION_CHECKLIST.md` §0.4.
+- **Temporary legal contact (owner decision 2026-12-16).** The customer-facing privacy,
+  grievance and nodal contact is now the monitored `support@burgonomics.com` mailbox. Dedicated
+  privacy and nodal mailboxes do not exist yet, so those addresses are no longer printed on any
+  customer legal page. `grievanceEmail` and `nodalEmail` both point at
+  support@ in `src/core/constants/app.ts`; operational note: keep support@ monitored and answer
+  within the printed timelines, then create the dedicated mailboxes later and regenerate the legal
+  pages. This is an operational item, not a release blocker.
+- **Legal-facts checklist mirrors generated `LEGAL-FACTS-NEEDED.md`:** 0 facts missing, 2 facts
+  unverified (**1 release-blocking**) — (C1) the temporary support-mailbox monitoring note
+  (operational, non-blocking), and (C2) per-outlet FSSAI licence (masked constant
+  `1072XXXXXXXXXX`, not printed; **blocks release**). CIN is resolved (partnership firm, no CIN
+  applies) and a named Grievance Officer/phone is not required (owner decision 2026-12-10); GSTIN
+  and registered address are confirmed. The "do not submit either app" gate stays in force until
+  the FSSAI fact is closed.
+- **Store guide/privacy parity:** Partner-app Google Play Data Safety and Apple Privacy tables
+  added separately from the Customer tables, grounded in
+  `burgonomics-partner/ios/App/App/PrivacyInfo.xcprivacy` (9 declared types, no analytics/ads/Photos),
+  plus a root parity test.
+- **Legal URLs / release lanes:** actual shipping paths recorded
+  (`https://burgonomics-7faa8.web.app/legal/<slug>`; production base pending `deploy-hosting` with
+  real `TEAM_ID`); `burgonomics.com` remains out of scope/unattached. **Play account-deletion web
+  page shipped:** `/legal/delete-account` is generated into `public/legal/delete-account/index.html`
+  (Customer in-app steps + email channel + Burgonomics Partner staff-account steps, linked from
+  `/legal/`), staging URL `https://burgonomics-7faa8.web.app/legal/delete-account`; the live production
+  URL must be confirmed after `deploy-hosting` and entered on both Play Console forms. Release notes now reflect
+  `version_code`/`version_name`/`version_offset` bump automation, pinned `RELEASE_CERT_SHA256`
+  certificate verification, fail-closed `configure-ios-firebase.mjs`, manual GitHub
+  `ios-distribution` environment reviewers, and Partner Terms/EULA now being drafted/shipped inside the
+  Partner app at `/terms` (owner decision 2026-12-16; legal review recommended, public store URL still to
+  confirm).
+
 ### Fixed (2026-12-01 round 9 — phantom KOT and remaining fail-open paths)
 - **Petpooja phantom KOT (critical)**: the partner gateway treated a 200 response without `success:true` as an acknowledged KOT and dropped it from the outbox. It now requires `success === true`; anything else is queued for replay, and `replayWebhook` keeps unproven entries. Addon mapping rejects missing id/name/price instead of inventing `mod_N`/`Addon`/0.
 - **Server cash is fail-closed**: any delivery reaching `assertCashOnDeliveryAllowed` is refused (the server-verified zero-due lane bypasses it explicitly), and an unconfigured branch no longer defaults to cash with a ₹5,000 cap. Existing explicitly enabled counter-cash branches still work.
 - **Customer fail-open edges**: missing/blank store hours show "Hours unavailable" instead of "Open Now"; unknown fulfillment and a capped branch with an unknown bill refuse COD; an unreadable cancellation timestamp no longer grants a 60-second grace.
 - **CORS** now includes `https://www.burgonomics.com`, matching the Android/iOS universal-link hosts.
-- **Production OTP verified**: the supplied test number +91 9106515036 was configured in production Firebase Auth with code 123456 and completed a real Auth sign-in (uid `IcgbxVsEYvUD6a2EpH3kTXUasC52`, phone +919106515036). No SMS is sent for a Firebase test number.
-- **Second reviewer test number**: +91 8877661145 configured with fixed code 123456 in Firebase Auth `testPhoneNumbers` on both `burgonomics-prod` and `burgonomics-7faa8` (verified by Admin API read-back). No SMS is sent for this number; no app rebuild needed.
+- **Reviewer OTP claims superseded (corrected 2026-12-16):** the test-phone entries previously here are **not verified** as reviewer access. As of 2026-12-10 the CEO release timeline reports **0 test phone numbers in production**, and `RELEASE_STATUS_2026-12-09.md` records that the app's own UI OTP sign-in on a physical Android/iOS device is **not verified** (the API-level Identity Toolkit check does not prove the app UI; the emulator hit a reCAPTCHA timeout). Reviewer phone test numbers / app UI OTP sign-in on physical Android and iOS remain a **blocking pre-submission item** (`client-handover/STORE_SUBMISSION_CHECKLIST.md` §0.4). The reviewer test number and fixed code must live **only in App Store Connect / Google Play review notes** — never in this repository, docs, chat or commits. The actual number/code values formerly recorded here have been removed.
 
 ### Fixed (2026-12-01 production-readiness round 8)
-- **Legal identity verified**: GST REG-06 confirms PANCHTATVA FOODS (partnership), GSTIN 24ABHFP6677N1ZG and the Satellite, Ahmedabad registered address. The GSTIN/address confirmations and the CIN placeholder were closed; CIN prints as “Not applicable (partnership firm)”. Only FSSAI-per-outlet, Grievance Officer name/phone and mailbox verification remain.
+- **Legal identity verified**: GST REG-06 confirms PANCHTATVA FOODS (partnership), GSTIN 24ABHFP6677N1ZG and the Satellite, Ahmedabad registered address. The GSTIN/address confirmations and the CIN placeholder were closed; CIN prints as “Not applicable (partnership firm)”. State at that time (superseded 2026-12-16; see above): generated `burgonomics-foundation-core/LEGAL-FACTS-NEEDED.md` reported **0 facts missing, 2 facts unverified** — the then-proposed grievance/privacy mailboxes `privacy@burgonomics.com` and `nodal@burgonomics.com` (no proof either existed or was monitored), and FSSAI licence number per outlet (masked constant `1072XXXXXXXXXX`, not printed). CIN is resolved (partnership firm, no CIN applies) and a named Grievance Officer/phone is not required (owner decision 2026-12-10); GSTIN and registered address are confirmed.
 - **Counter cash is fail-closed**: requires a ready quote and the server's explicit `cashOnDelivery.enabled === true` within a valid ceiling. Missing fields, non-ready quotes and malformed caps can no longer open unlimited cash.
 - **Outlet hours are fail-closed**: no configured schedule means CLOSED with “Outlet hours are not configured yet.”; the old 11:00–23:00 fallback is gone.
 - **Petpooja KOT mapper is fail-closed**: missing order/store/customer/item/tax fields throw a typed error instead of fabricating a customer, phone, price or order id; `unitPrice` lines carry the real price; `preorder_date` uses IST.

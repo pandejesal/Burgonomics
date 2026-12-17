@@ -10,6 +10,21 @@ const REQUIRED = [
   "RELEASE_KEY_ALIAS",
 ];
 
+/**
+ * A keystore is a binary container, not arbitrary bytes:
+ *   - PKCS#12 (.p12/.keystore): a DER SEQUENCE, so the first byte is 0x30.
+ *   - JKS (legacy .jks): the 4-byte magic 0xFEEDFACE.
+ * decode-only validation accepted anything that happened to decode (a
+ * truncated text secret included) and then failed later at signing time.
+ */
+const JKS_MAGIC = [0xfe, 0xed, 0xfe, 0xed];
+
+function looksLikeKeystore(bytes) {
+  if (bytes.length === 0) return false;
+  if (bytes[0] === 0x30) return true;
+  return JKS_MAGIC.every((byte, index) => bytes[index] === byte);
+}
+
 export function validateReleaseSecrets(env = process.env) {
   const problems = [];
   for (const name of REQUIRED) {
@@ -19,18 +34,20 @@ export function validateReleaseSecrets(env = process.env) {
   }
   const keystoreBase64 = (env.RELEASE_KEYSTORE_BASE64 ?? "").trim();
   if (keystoreBase64) {
-    let decodedBytes = 0;
-    try {
-      decodedBytes = Buffer.from(keystoreBase64, "base64").byteLength;
-    } catch {
-      decodedBytes = 0;
-    }
-    if (decodedBytes === 0) {
+    // Buffer.from(base64) never throws: undecodable characters are skipped, so
+    // a non-base64 string can silently decode to zero or garbage bytes.
+    const bytes = Buffer.from(keystoreBase64, "base64");
+    if (bytes.length === 0) {
       problems.push("RELEASE_KEYSTORE_BASE64 does not decode to any bytes (corrupt or empty keystore)");
+    } else if (!looksLikeKeystore(bytes)) {
+      problems.push(
+        "RELEASE_KEYSTORE_BASE64 does not start like a keystore (expected PKCS#12 ASN.1 SEQUENCE 0x30 or JKS magic FEEDFACE) — re-encode the real .p12/.jks file",
+      );
     }
   }
   return problems;
 }
+
 
 const isMain = process.argv[1]?.endsWith("check-release-secrets.mjs");
 if (isMain) {

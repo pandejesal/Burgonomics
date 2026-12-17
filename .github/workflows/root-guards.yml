@@ -1,0 +1,71 @@
+# Root guard suites — credential-free proof for the repository root.
+#
+# WHY THIS EXISTS (round-7 finding W1-R7-F4): the root guard suites
+# (deploy-config contract, production-rollout preflight, web-CI env generator,
+# hosting/AASA validator, Android release-lane pins, store-listing honesty,
+# store/privacy parity, staff-rule audit, rules-drift comparator and the shared
+# pricing parity) only ran when a human remembered them. None of them was in
+# CI, so a regression in a deploy lane or in the store copy could ship green.
+#
+# Scope: read-only, zero secrets, zero deploys, zero network beyond the public
+# app-repo checkouts. The two app repositories are checked out at `main`
+# (never a pinned SHA) into the sibling paths the parity suites resolve:
+#   - store-privacy-parity reads each app's PrivacyInfo.xcprivacy
+#   - shared pricing parity reads the customer pricing engine
+# Both repos are public; the token is not persisted.
+name: Root guard suites
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: root-guards-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  guard-suites:
+    name: Root guard suites (node --test, no secrets)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout (root repo)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # The parity suites read the shipped clients, not a frozen copy. A client
+      # drift therefore turns this lane red without any root push, exactly like
+      # the functions App Check contract.
+      - name: Checkout customer app sources (main, privacy manifest + pricing engine)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: pandejesal/Burgonomics-App
+          ref: main
+          path: burgonomics-foundation-core
+          persist-credentials: false
+
+      - name: Checkout partner app sources (main, privacy manifest)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: pandejesal/Burgonomics-Partner
+          ref: main
+          path: burgonomics-partner
+          persist-credentials: false
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      # `npm test` is the root aggregate: every guard suite in the repository
+      # root, with no dependency install (all suites use Node built-ins only).
+      - name: Root guard suites (npm test)
+        run: npm test
+
+      - name: Shared pricing parity (@burgonomics/shared)
+        run: npm test --prefix shared

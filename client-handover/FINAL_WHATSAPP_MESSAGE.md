@@ -1,0 +1,45 @@
+# Burgonomics — FINAL WhatsApp message (ready to paste)
+
+> Paste the block below into the Burgonomics group. Client-facing only.
+
+---
+
+BURGONOMICS — FINAL iOS + ANDROID BUILD REQUIREMENTS
+
+Both apps are code-complete. The Android builds are ready; the iOS builds need your Apple signing and store access to become final signed IPAs. Please share the items below so we can publish both apps.
+
+1. Razorpay (live)
+• Live key ID
+• Live key secret
+• Razorpay Route linked-account ID (acc_...) for each outlet
+
+2. Petpooja
+• App key, app secret and access token (live)
+• restID for each outlet
+• Petpooja numeric item IDs for your menu items
+
+3. Apple (customer app + partner app)
+• Apple Developer Program account access and Team ID
+• App Store Connect API key — Issuer ID, Key ID and private key
+• Distribution certificate and provisioning profiles
+• APNs auth key (.p8) with Key ID
+• TestFlight access for reviewers
+
+4. Google Play (customer app + partner app)
+• Play Console access for both apps
+• Production signing / upload key details
+
+5. Borzo
+• Production API token
+• Customer ID
+• Callback secret key
+
+6. Shadowfax
+• API token
+• Client code
+• Callback secret
+
+7. Store listing
+• FSSAI licence number for each live outlet
+
+Once these are shared, we will deliver the final signed iOS IPAs, TestFlight builds and the Play Store uploads for both apps.

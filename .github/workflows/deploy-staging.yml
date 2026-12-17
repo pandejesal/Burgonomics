@@ -8,7 +8,15 @@
 # explicit opt-in mocks server-side (PRODUCTION_RUNBOOK.md §1e.3). The target
 # guard above is the staging lane's fail-loud gate. The functions/.env gate
 # below still applies: OTP_HMAC_SECRET is mandatory, BRANCH_SECRETS_STRICT=true
-# is written, and Petpooja ships either its full key set or PETPOOJA_ENABLED=false.
+# is written, and Petpooja ships either its full key set AND live endpoint URLs
+# (menu/order/cancel, plus stock when stock push is on) or PETPOOJA_ENABLED=false.
+#
+# Petpooja-only parity (`petpooja_only=true` input): the OTP requirement is
+# skipped, PETPOOJA_ONLY=true is written, and the deploy ships ONLY the
+# Petpooja functions (api + the four Petpooja schedulers; hourlyPetpoojaMenuSync
+# excluded pending the vendor-pull decision — see deploy-production.yml). A
+# credential-free `test` job runs the targeted env/workflow contract suites
+# first and the deploy job `needs` it, same as production.
 name: Deploy staging (functions)
 
 on:
@@ -27,6 +35,11 @@ on:
           - functions
           - firestore
           - both
+      petpooja_only:
+        description: "Petpooja-only profile: skip the OTP gate, write PETPOOJA_ONLY=true, deploy only Petpooja functions (requires deploy_scope functions or both)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -36,8 +49,44 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Credential-free proof before anything deploy-shaped runs (same targeted
+  # suites as the production lane; no secrets, no environment).
+  test:
+    name: Targeted env/workflow contract tests (no secrets)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: functions/package-lock.json
+
+      - name: Install functions dependencies
+        run: npm ci
+        working-directory: functions
+
+      - name: Targeted env + workflow contract tests
+        run: >-
+          npx vitest run
+          tests/ci.functions-workflow.test.ts
+          tests/env.deploy-guards.test.ts
+          tests/env.failclosed.test.ts
+          tests/env.petpooja-webhook-secret.test.ts
+          tests/env.staging-readiness.test.ts
+          tests/env.staging-mock-ban.test.ts
+          tests/env.dispatch-webhook-secrets.test.ts
+          tests/env.numeric-guards.test.ts
+          tests/petpooja.client-config.test.ts
+        working-directory: functions
+
   deploy-staging:
     name: Deploy to burgonomics-7faa8 staging (never production)
+    needs: test
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: staging
@@ -76,7 +125,17 @@ jobs:
       - name: Functions env gate + write functions/.env
         run: |
           set -euo pipefail
-          if [ -z "${OTP_HMAC_SECRET:-}" ]; then
+          petpooja_only=false
+          case "${PETPOOJA_ONLY_INPUT:-false}" in
+            true) petpooja_only=true ;;
+            false|"") ;;
+            *) echo "::error::petpooja_only input must be true or false"; exit 1 ;;
+          esac
+          if [ "$petpooja_only" = "true" ] && [ "${DEPLOY_SCOPE}" = "firestore" ]; then
+            echo "::error::petpooja_only requires deploy_scope 'functions' or 'both' — refusing a firestore-only Petpooja-only deploy"
+            exit 1
+          fi
+          if [ "$petpooja_only" != "true" ] && [ -z "${OTP_HMAC_SECRET:-}" ]; then
             echo "::error::OTP_HMAC_SECRET secret is absent in the staging environment — refusing to deploy (functions boot requires it)"
             exit 1
           fi
@@ -84,10 +143,22 @@ jobs:
           for v in PETPOOJA_APP_KEY PETPOOJA_APP_SECRET PETPOOJA_ACCESS_TOKEN PETPOOJA_WEBHOOK_SECRET; do
             if [ -n "${!v:-}" ]; then petpooja_keys_present=$((petpooja_keys_present + 1)); fi
           done
+          # Accepted spellings mirror the runtime parser (env.ts
+          # parsePetpoojaEnabled): trimmed/lowercased true|1|yes|on enables,
+          # false|0|no|off disables; unset keeps the keys-present inference
+          # (4 keys -> on, 0 keys -> off, partial -> refuse).
+          petpooja_enabled_norm="$(printf '%s' "${PETPOOJA_ENABLED:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
           petpooja_enabled=false
-          case "${PETPOOJA_ENABLED:-}" in
-            false) petpooja_enabled=false ;;
-            true|"")
+          case "$petpooja_enabled_norm" in
+            true|1|yes|on)
+              if [ "$petpooja_keys_present" -eq 4 ]; then
+                petpooja_enabled=true
+              else
+                echo "::error::PETPOOJA_ENABLED is on but only ${petpooja_keys_present}/4 Petpooja keys set — set PETPOOJA_APP_KEY, PETPOOJA_APP_SECRET, PETPOOJA_ACCESS_TOKEN and PETPOOJA_WEBHOOK_SECRET, or disable the bridge; refusing to deploy"
+                exit 1
+              fi ;;
+            false|0|no|off) petpooja_enabled=false ;;
+            "")
               if [ "$petpooja_keys_present" -eq 4 ]; then
                 petpooja_enabled=true
               elif [ "$petpooja_keys_present" -eq 0 ]; then
@@ -96,38 +167,82 @@ jobs:
                 echo "::error::partial Petpooja config (${petpooja_keys_present}/4 keys set) — set PETPOOJA_APP_KEY, PETPOOJA_APP_SECRET, PETPOOJA_ACCESS_TOKEN and PETPOOJA_WEBHOOK_SECRET, or set none with PETPOOJA_ENABLED=false; refusing to deploy"
                 exit 1
               fi ;;
-            *) echo "::error::PETPOOJA_ENABLED must be 'true' or 'false' (got '${PETPOOJA_ENABLED}')"; exit 1 ;;
+            *) echo "::error::PETPOOJA_ENABLED must be a runtime-recognized boolean (true/1/yes/on or false/0/no/off)"; exit 1 ;;
           esac
+          # Outbound stock push is opt-in (runtime: exact "true" only).
+          stock_push_enabled=false
+          case "$(printf '%s' "${PETPOOJA_STOCK_PUSH_ENABLED:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')" in
+            true) stock_push_enabled=true ;;
+            false|0|no|off|"") ;;
+            *) echo "::error::PETPOOJA_STOCK_PUSH_ENABLED must be a recognized boolean (true/1/yes/on or false/0/no/off)"; exit 1 ;;
+          esac
+          # FAIL CLOSED, same as the production writer: an enabled bridge without
+          # its live endpoints used to pass this gate and then fail per call at
+          # runtime. PETPOOJA_STOCK_URL is required only when the outbound stock
+          # push is enabled.
+          if [ "$petpooja_enabled" = "true" ]; then
+            missing_urls=""
+            for v in PETPOOJA_MENU_URL PETPOOJA_ORDER_URL PETPOOJA_CANCEL_URL; do
+              if [ -z "${!v:-}" ]; then missing_urls="${missing_urls} ${v}"; fi
+            done
+            if [ "$stock_push_enabled" = "true" ] && [ -z "${PETPOOJA_STOCK_URL:-}" ]; then
+              missing_urls="${missing_urls} PETPOOJA_STOCK_URL"
+            fi
+            if [ -n "$missing_urls" ]; then
+              echo "::error::Petpooja is enabled but URL secret(s) absent:${missing_urls} — set them in the staging environment or set PETPOOJA_ENABLED=false; refusing to deploy"
+              exit 1
+            fi
+          fi
+          if [ "$petpooja_only" = "true" ] && [ "$petpooja_enabled" != "true" ]; then
+            echo "::error::petpooja_only requires an enabled, fully configured Petpooja bridge (PETPOOJA_ENABLED on with all keys) — refusing a Petpooja-only profile with no bridge"
+            exit 1
+          fi
           {
             printf 'BURGONOMICS_ENV=staging\n'
             printf 'FIREBASE_PROJECT_ID=burgonomics-7faa8\n'
             printf 'FIREBASE_REGION=asia-south1\n'
-            printf 'OTP_HMAC_SECRET=%s\n' "$OTP_HMAC_SECRET"
             printf 'BRANCH_SECRETS_STRICT=true\n'
-            printf 'RAZORPAY_KEY_ID=%s\n' "${RAZORPAY_KEY_ID:-}"
-            printf 'RAZORPAY_KEY_SECRET=%s\n' "${RAZORPAY_KEY_SECRET:-}"
-            printf 'RAZORPAY_WEBHOOK_SECRET=%s\n' "${RAZORPAY_WEBHOOK_SECRET:-}"
+            if [ "$petpooja_only" != "true" ]; then
+              printf 'OTP_HMAC_SECRET=%s\n' "$OTP_HMAC_SECRET"
+              printf 'RAZORPAY_KEY_ID=%s\n' "${RAZORPAY_KEY_ID:-}"
+              printf 'RAZORPAY_KEY_SECRET=%s\n' "${RAZORPAY_KEY_SECRET:-}"
+              printf 'RAZORPAY_WEBHOOK_SECRET=%s\n' "${RAZORPAY_WEBHOOK_SECRET:-}"
+            else
+              printf 'PETPOOJA_ONLY=true\n'
+            fi
             printf 'PETPOOJA_ENABLED=%s\n' "$petpooja_enabled"
             if [ "$petpooja_enabled" = "true" ]; then
               printf 'PETPOOJA_APP_KEY=%s\n' "$PETPOOJA_APP_KEY"
               printf 'PETPOOJA_APP_SECRET=%s\n' "$PETPOOJA_APP_SECRET"
               printf 'PETPOOJA_ACCESS_TOKEN=%s\n' "$PETPOOJA_ACCESS_TOKEN"
               printf 'PETPOOJA_WEBHOOK_SECRET=%s\n' "$PETPOOJA_WEBHOOK_SECRET"
+              if [ -n "${PETPOOJA_WEBHOOK_TOKENS:-}" ]; then printf 'PETPOOJA_WEBHOOK_TOKENS=%s\n' "$PETPOOJA_WEBHOOK_TOKENS"; fi
+              printf 'PETPOOJA_STOCK_PUSH_ENABLED=%s\n' "$stock_push_enabled"
               if [ -n "${PETPOOJA_MENU_URL:-}" ]; then printf 'PETPOOJA_MENU_URL=%s\n' "$PETPOOJA_MENU_URL"; fi
               if [ -n "${PETPOOJA_ORDER_URL:-}" ]; then printf 'PETPOOJA_ORDER_URL=%s\n' "$PETPOOJA_ORDER_URL"; fi
               if [ -n "${PETPOOJA_STOCK_URL:-}" ]; then printf 'PETPOOJA_STOCK_URL=%s\n' "$PETPOOJA_STOCK_URL"; fi
               if [ -n "${PETPOOJA_CANCEL_URL:-}" ]; then printf 'PETPOOJA_CANCEL_URL=%s\n' "$PETPOOJA_CANCEL_URL"; fi
               if [ -n "${PETPOOJA_CALLBACK_URL:-}" ]; then printf 'PETPOOJA_CALLBACK_URL=%s\n' "$PETPOOJA_CALLBACK_URL"; fi
+              if [ -n "${PETPOOJA_REQUIRE_REPLAY_HEADERS:-}" ]; then printf 'PETPOOJA_REQUIRE_REPLAY_HEADERS=%s\n' "$PETPOOJA_REQUIRE_REPLAY_HEADERS"; fi
             fi
+            if [ -n "${SLACK_DEV_WEBHOOK_URL:-}" ]; then printf 'SLACK_DEV_WEBHOOK_URL=%s\n' "$SLACK_DEV_WEBHOOK_URL"; fi
+            if [ -n "${DISCORD_DEV_WEBHOOK_URL:-}" ]; then printf 'DISCORD_DEV_WEBHOOK_URL=%s\n' "$DISCORD_DEV_WEBHOOK_URL"; fi
           } > functions/.env
           echo "functions/.env written (variable names only; values not printed)"
         env:
+          DEPLOY_SCOPE: ${{ inputs.deploy_scope }}
+          PETPOOJA_ONLY_INPUT: ${{ inputs.petpooja_only }}
           OTP_HMAC_SECRET: ${{ secrets.OTP_HMAC_SECRET }}
           PETPOOJA_ENABLED: ${{ vars.PETPOOJA_ENABLED }}
           PETPOOJA_APP_KEY: ${{ secrets.PETPOOJA_APP_KEY }}
           PETPOOJA_APP_SECRET: ${{ secrets.PETPOOJA_APP_SECRET }}
           PETPOOJA_ACCESS_TOKEN: ${{ secrets.PETPOOJA_ACCESS_TOKEN }}
           PETPOOJA_WEBHOOK_SECRET: ${{ secrets.PETPOOJA_WEBHOOK_SECRET }}
+          PETPOOJA_WEBHOOK_TOKENS: ${{ secrets.PETPOOJA_WEBHOOK_TOKENS }}
+          PETPOOJA_STOCK_PUSH_ENABLED: ${{ vars.PETPOOJA_STOCK_PUSH_ENABLED }}
+          PETPOOJA_REQUIRE_REPLAY_HEADERS: ${{ vars.PETPOOJA_REQUIRE_REPLAY_HEADERS }}
+          SLACK_DEV_WEBHOOK_URL: ${{ secrets.SLACK_DEV_WEBHOOK_URL }}
+          DISCORD_DEV_WEBHOOK_URL: ${{ secrets.DISCORD_DEV_WEBHOOK_URL }}
           PETPOOJA_MENU_URL: ${{ secrets.PETPOOJA_MENU_URL }}
           PETPOOJA_ORDER_URL: ${{ secrets.PETPOOJA_ORDER_URL }}
           PETPOOJA_STOCK_URL: ${{ secrets.PETPOOJA_STOCK_URL }}
@@ -148,15 +263,30 @@ jobs:
         if: ${{ inputs.deploy_scope == 'functions' || inputs.deploy_scope == 'both' }}
         run: node scripts/verify-firestore-indexes.mjs --project burgonomics-7faa8
 
+      # Petpooja-only ships the same explicit list as production (hourly
+      # vendor-pull menu sync excluded pending the vendor decision).
       - name: Deploy (hardcoded staging project + staging config; never production)
         run: |
           set -euo pipefail
+          petpooja_functions="functions:api,functions:retryPetpoojaOrders,functions:retryPetpoojaOrderCancels,functions:alertPendingPetpoojaOrders,functions:restoreSoldOutItems"
           case "${{ inputs.deploy_scope }}" in
-            functions)  firebase deploy --config firebase.staging.json --project burgonomics-7faa8 --only functions ;;
+            functions)
+              if [ "${PETPOOJA_ONLY_INPUT}" = "true" ]; then
+                firebase deploy --config firebase.staging.json --project burgonomics-7faa8 --only "$petpooja_functions"
+              else
+                firebase deploy --config firebase.staging.json --project burgonomics-7faa8 --only functions
+              fi ;;
             firestore)  firebase deploy --config firebase.staging.json --project burgonomics-7faa8 --only firestore ;;
-            both)       firebase deploy --config firebase.staging.json --project burgonomics-7faa8 --only functions,firestore ;;
+            both)
+              if [ "${PETPOOJA_ONLY_INPUT}" = "true" ]; then
+                firebase deploy --config firebase.staging.json --project burgonomics-7faa8 --only "$petpooja_functions,firestore"
+              else
+                firebase deploy --config firebase.staging.json --project burgonomics-7faa8 --only functions,firestore
+              fi ;;
             *) echo "::error::unknown deploy_scope '${{ inputs.deploy_scope }}'"; exit 1 ;;
           esac
+        env:
+          PETPOOJA_ONLY_INPUT: ${{ inputs.petpooja_only }}
 
       - name: Post-deploy health check (staging)
         run: |

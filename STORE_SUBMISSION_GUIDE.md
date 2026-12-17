@@ -16,52 +16,75 @@
 | **Default Language** | English (en-US / en-IN) | English (en-US / en-IN) |
 | **Support URL** | `[NEEDS: production hosting base]/legal/grievance` | `[NEEDS: production hosting base]/legal/grievance` |
 | **Privacy Policy URL** | `[NEEDS: production hosting base]/legal/privacy` | `[NEEDS: production hosting base]/legal/privacy` |
-| **Terms of Service URL** | `[NEEDS: production hosting base]/legal/terms` | `[NEEDS: production hosting base]/legal/terms` |
+| **Terms of Service URL** | `[NEEDS: production hosting base]/legal/terms` | `[NEEDS: public URL for Partner Terms/EULA — in-app /terms drafted; legal review recommended]` (confirm the store field's URL requirement; do not paste Customer terms or invent text) |
 | **Refund & Cancellation URL** | `[NEEDS: production hosting base]/legal/refund-policy` | `[NEEDS: production hosting base]/legal/refund-policy` |
 
-> **Legal URLs are NOT `burgonomics.com`.** That domain is out of scope for this wave and its legal
-> paths 404. The four documents ship inside the Customer app and are published at `/legal/<slug>` on
-> its own Firebase Hosting target, so fill the production base URL once hosting is deployed. While
-> `burgonomics-foundation-core/LEGAL-FACTS-NEEDED.md` lists anything open, the pages show a
-> "not publishable yet" banner and **neither app may be submitted** — see
-> `client-handover/STORE_SUBMISSION_CHECKLIST.md` §0.
+**Actual shipping paths today:** the Customer app ships static legal HTML at
+`burgonomics-foundation-core/public/legal/<slug>/index.html` and publishes it at `/legal/<slug>` on its
+own Firebase Hosting target. The staging host is live as
+`https://burgonomics-7faa8.web.app/legal/<slug>` (e.g. `https://burgonomics-7faa8.web.app/legal/privacy`,
+`/legal/terms`, `/legal/refund-policy`, `/legal/grievance`, and index `/legal/`). Production
+(`burgonomics-prod`) will use the same `/legal/<slug>` paths once the manual `deploy-hosting.yml` lane
+deploys hosting with a real `TEAM_ID` (from the production `APPLE_TEAM_ID` secret); **the production
+hosting base is not confirmed yet**, so the store-form cells above keep `[NEEDS: production hosting base]`
+until the operator confirms the prod URLs and fills the base in. Never paste the staging `web.app` host
+into a production store form.
+
+> **`burgonomics.com` remains out of scope and unattached.** It is not the legal-docs host for this wave
+> (`burgonomics.com` is not attached to Firebase; its old site is a separate unattached marketing MPA), so
+> no store field points at it. Use the Customer-app hosting `/legal/<slug>` paths above. While
+> `burgonomics-foundation-core/LEGAL-FACTS-NEEDED.md` lists a release-blocking fact open (currently the
+> per-outlet FSSAI licence; the file reports 2 unverified facts, **1 release-blocking**), **neither app
+> may be submitted** — see `client-handover/STORE_SUBMISSION_CHECKLIST.md` §0. The one open blocking
+> owner item is the per-outlet FSSAI licence (masked constant, not printed). The privacy/grievance/nodal contact is the temporary
+> monitored `support@burgonomics.com` address (owner decision 2026-12-16); dedicated `privacy@`/`nodal@`
+> mailboxes are not printed, and the operational note is to keep support@ monitored and create those
+> mailboxes later. CIN is resolved (partnership firm, no CIN applies) and a named Grievance Officer/phone
+> is not required (owner decision 2026-12-10).
 
 ---
 
 ## 🔐 2. App Reviewer Demo Credentials (Mandatory for Store Approval)
 
 > [!WARNING]
-> **No reviewer phone number, fixed code or password is written in this repository.** They are credentials:
-> they live in the team's secure store — `_secrets\` on the release workstation (see
-> `staging-review-20261030\_secrets\qa-credentials.json` for the partner accounts) and the Burgonomics
-> password manager — and are typed straight into App Store Connect / Google Play Console at submission
-> time. Never paste them into a document, ticket, chat or commit.
+> **No reviewer phone number, fixed code or password is written in this repository.** The reviewer test
+> phone number and fixed code must live **only in the App Store Connect / Google Play Console review
+> notes** at submission time (never in this repo, docs, tickets, chat or commits). Partner reviewer email
+> and password likewise are entered only in the store review notes; never paste credentials here.
 
 ### Customer App Reviewer Login — current state
 
-Read from the live Firebase Auth config on 20 November 2026 (names and counts only):
+Read from the live Firebase Auth config on 20 November 2026 (names and counts only) and refreshed on
+2026-12-17 via the Identity Platform Admin API:
 
 | Project | Phone sign-in | Test phone numbers | Authorized domains |
 |---|---|---|---|
-| Staging `burgonomics-7faa8` | enabled | **1** | 3 (`localhost`, `burgonomics-7faa8.firebaseapp.com`, `burgonomics-7faa8.web.app`) |
-| Production `burgonomics-prod` | enabled | **0** | 4 (the production hosts) |
+| Staging `burgonomics-7faa8` | enabled | **2** | 3 (`localhost`, `burgonomics-7faa8.firebaseapp.com`, `burgonomics-7faa8.web.app`) |
+| Production `burgonomics-prod` | enabled | **1** (configured 2026-12-17) | 4 (the production hosts) |
 
-**The number this guide used to print is configured in neither project.** A reviewer who typed it would get
-"invalid number", so it must not be submitted. The one number that does work is a staging test number and is
-a different number.
+**Reviewer phone test number / API sign-in: configured and verified at API level on 2026-12-17. App UI
+OTP sign-in on physical Android and iOS is still NOT verified — this remains a blocking pre-submission
+item.** The production project now has one test phone number configured, and a production Identity
+Toolkit `sendVerificationCode` + `signInWithPhoneNumber` call with that number and its fixed code
+succeeded on 2026-12-17 (test Auth user created, no SMS sent). An API-level check still does not prove
+the app UI: the app's own UI OTP flow has not been verified on a physical Android or iOS device (the
+emulator previously hit a reCAPTCHA timeout). Do not claim OTP reviewer sign-in works in either store
+until it is verified end-to-end on a physical device against the production build; never print the test
+number or fixed code in this repository or docs.
 
-**All three of these must be true before either store is submitted:**
-1. One test phone number exists in the project the submitted build points at. Today that is staging only;
-   production has none. Owner picks the number, engineering configures it (console changes are listed in
-   `fix-wave-20261120-r1\otp-signin\FIREBASE-AUTH-CHANGES.md`).
-2. That number and its fixed code are recorded in the secure store, not here.
-3. The reviewer note below is filled in from the secure store at submission time.
+**All of these must be true before either store is submitted:**
+1. Production has the test phone number configured (done 2026-12-17) and sign-in through the app's own UI
+   is verified on physical Android and iOS (still pending).
+2. That number and its fixed code are written **only in the App Store Connect / Play Console review
+   notes** at submission time — never in this repository or any doc.
+3. The reviewer note below has its two blanks filled from those review notes at submission time.
 
-**Reviewer note to paste (fill the two blanks from the secure store):**
-> "Enter phone number `<from secure store>` and tap Continue. When the code screen appears, enter
-> `<fixed code from secure store>`. No SMS is sent to this number; the code is fixed for review. This build
-> is connected to our rehearsal environment, so outlet and menu data may be limited. You can browse the menu,
-> build a cart and reach checkout; payments run in the payment provider's test mode and no money moves."
+**Reviewer note to paste (fill the two blanks from the review notes — never store them in the repo):**
+> "Enter phone number `<from store review notes only>` and tap Continue. When the code screen appears, enter
+> `<fixed code from store review notes only>`. No SMS is sent to this number; the code is fixed for review.
+> This build is connected to our rehearsal environment, so outlet and menu data may be limited. You can
+> browse the menu, build a cart and reach checkout; payments run in the payment provider's test mode and no
+> money moves."
 
 Do **not** claim a pre-selected sandbox address, a demo branch called "Ahmedabad Central", or an instant
 sandbox payment: none of those exist in the app.
@@ -69,7 +92,8 @@ sandbox payment: none of those exist in the app.
 ### Partner App Reviewer Login — current state
 
 - **Authentication Method**: Email & Password, role `branch_owner`.
-- **Email, password and assigned branch**: in the secure store (`_secrets\qa-credentials.json`), never here.
+- **Email, password and assigned branch**: entered only in the store review notes at submission time,
+  never in this repository or docs.
 - **Not verified:** no successful sign-in with a `reviewer@...` account is recorded anywhere, so the account's
   existence must be confirmed by an Auth user lookup before submission. Do not describe it as working until
   that check is done.
@@ -156,19 +180,28 @@ sandbox payment: none of those exist in the app.
   regional, support and brand-owner scopes see different screens.
   ```
 
+- **Terms/EULA (Partner app) — being drafted/shipped in the Partner app `/terms` route** (owner
+  decision 2026-12-16). Legal review is recommended before submission. Do not paste the Customer
+  `/legal/terms` as Partner terms or invent terms text; confirm a public URL if the store's terms field
+  requires one, and keep the field honest until that URL is live.
+
 ---
 
 ## 🛡️ 4. Google Play Data Safety & Apple Privacy Questionnaire
 
-### Google Play Data Safety Form Responses
-> **Corrected 2026-10-08** after code-ground-truth audit (Phase 3 SME): dropped phantom Crashlytics row (no such SDK installed), widened shared parties to actual processors, declared email + DOB/gender (previously undeclared), fixed non-ephemeral identifiers. **Refreshed 2026-11-30 (H5):** the partner app's `firebase-analytics` dependency was removed and its manifest strips the advertising/attribution permissions; no analytics events are logged in either app, so the "no analytics" answer is now literally true. Customer-app listing; partner-app listing gets its own form at submission time (staff email/name/account data).
+> **Both apps have separate forms.** Fill the Customer-app form from the Customer tables and the
+> Partner-app form from the Partner tables below. Do not copy customer rows into the Partner form or
+> vice versa.
+
+### Google Play Data Safety Form Responses — Customer app (`com.burgonomics`)
+> **Corrected 2026-10-08** after code-ground-truth audit (Phase 3 SME): dropped phantom Crashlytics row (no such SDK installed), widened shared parties to actual processors, declared email + DOB/gender (previously undeclared), fixed non-ephemeral identifiers. **Refreshed 2026-11-30 (H5):** the partner app's `firebase-analytics` dependency was removed and its manifest strips the advertising/attribution permissions; no analytics events are logged in either app, so the "no analytics" answer is now literally true. Customer-app listing only — see the separate Partner-app form below.
 
 | Data Type | Collected? | Shared? | Purpose | Ephemeral / Optional? |
 |---|---|---|---|---|
 | **Approximate Location** | Yes | Yes (courier: Porter/Borzo/Shadowfax) | Delivery address detection & nearest branch routing | Required |
 | **Precise Location** | Yes | Yes (courier: Porter/Borzo/Shadowfax) | Pinpoint doorstep delivery drop-off | Optional (User can enter manual address) |
 | **Name** | Yes | Yes (Petpooja POS + couriers, in order payload only) | Account profile & order receipts | Required |
-| **Email** | Yes | No | Account profile / partner-staff login | Optional (customer) / Required (partner staff) |
+| **Email** | Yes | No | Account profile (customer) | Optional |
 | **Phone Number** | Yes | Yes (courier rider + Petpooja order payload) | Phone OTP login & order contact | Required |
 | **Address** | Yes | Yes (couriers + Petpooja order payload) | Delivery fulfillment | Required for delivery |
 | **Purchase History** | Yes | No | Order history, receipts & support | Required |
@@ -180,12 +213,54 @@ sandbox payment: none of those exist in the app.
 - **Crash Logs / Analytics**: **NOT collected** — neither app ships Crashlytics, an analytics SDK, or any analytics event logging. Verified in both `package.json` files and both `android/app/build.gradle` files; the partner app's `firebase-analytics` dependency was removed 2026-11-30. Do not declare on either form.
 - **Partner release APK permissions (2026-11-30)**: `INTERNET`, `ACCESS_NETWORK_STATE`, `VIBRATE`, `POST_NOTIFICATIONS`, `C2DM.RECEIVE` and the app's own dynamic-receiver permission only. `AD_ID`, `ACCESS_ADSERVICES_*` and `BIND_GET_INSTALL_REFERRER_SERVICE` are absent (stripped in `burgonomics-partner/android/app/src/main/AndroidManifest.xml`). There is no advertising or install-attribution collection to declare.
 - **Data Encryption in Transit**: Yes (HTTPS / TLS 1.3 enforced).
-- **Account Deletion Mechanism**: Yes (In-app `Delete Account` button in Profile > Settings, plus web request URL).
+- **Account Deletion Mechanism (Customer)**: In-app **Profile → Settings → Delete Account** exists. A
+  public web deletion page now ships at `/legal/delete-account` (generated into
+  `public/legal/delete-account/index.html` by `render-legal-html.ts`, linked from `/legal/`); staging URL
+  is `https://burgonomics-7faa8.web.app/legal/delete-account`. Confirm the production URL returns 200
+  after `deploy-hosting` and enter it in the Google Play Console account-deletion web request URL field;
+  do not use the staging URL in a production form.
 - **Third-party processors (privacy-page parity)**: Google/Firebase, Razorpay, Petpooja, Porter, Borzo, Shadowfax.
+
+### Google Play Data Safety Form Responses — Partner app (`com.burgonomics.partner`)
+
+Ground truth for processing: the Partner app is an internal staff operations console. It signs staff in
+with Firebase Auth email/password and processes customer order/contact/delivery data received from the
+backend to run the kitchen display, dispatch, refunds and support tickets. It has no
+analytics/advertising/crash-reporting SDK and does not collect Photos, customer marketing profiles or
+advertising identifiers.
+
+| Data Type | Collected / processed? | Shared? | Purpose | Notes |
+|---|---|---|---|---|
+| **Email address** | Yes | No (processors: Google Firebase Auth/hosting only) | Staff account sign-in & account administration | Required for staff accounts |
+| **Name** | Yes | Yes (backend/order payload only where shown on orders) | Staff account profile; customer name shown on orders/tickets for fulfilment | Required |
+| **User ID / account identifiers** | Yes | No (Firebase processors) | Staff authentication, RBAC roles & audit attribution | Persistent while account exists |
+| **Phone number** | Yes (customer order contact shown to staff) | Yes (as part of order processing/POS or courier only where needed) | Customer order contact / hand-over support | Staff do not register a customer profile; this is order data |
+| **Physical address** | Yes (customer delivery address shown to staff) | Yes (courier/POS only as part of order fulfilment) | Delivery operations and dispatch | Order/delivery fulfilment |
+| **Precise / approximate location** | Yes (customer drop-off coordinates shown to staff for delivery) | Yes (courier dispatch as part of order fulfilment) | Delivery dispatch and rider hand-off | No independent customer tracking |
+| **Purchase / order history** | Yes (customer order history, items, payment references) | No (processors: Firebase backend; payment references from Razorpay) | Kitchen tickets, order operations, refunds and support | Order operations data |
+| **Customer support messages** | Yes | No (processors: Firebase backend) | Support/ticket queue and escalation | Ticket content |
+| **Device / app identifiers** | Yes | No | FCM push notification routing (KDS/new-order alerts) + Firebase App Check (Play Integrity) | Persistent while signed in (NOT ephemeral); no advertising ID |
+
+- **Crash Logs / Analytics**: **NOT collected** on the Partner form either — no Crashlytics, analytics
+  SDK or analytics event logging ships (`firebase-analytics` removed 2026-11-30). Do not declare
+  Diagnostics/Analytics.
+- **Advertising / install attribution**: none. `AD_ID`, `ACCESS_ADSERVICES_*` and
+  `BIND_GET_INSTALL_REFERRER_SERVICE` are absent from the Partner release manifest; no ads or
+  install-attribution collection to declare.
+- **Photos / Videos**: **NOT collected by the Partner app** — it does not upload support photos (that is
+  a Customer-app support-ticket feature). Do not add Photos & Videos to the Partner form.
+- **Data Encryption in Transit**: Yes (HTTPS / TLS).
+- **Account Deletion (Partner)**: in-app **Settings → Danger zone → Delete my account…** re-authenticates
+  with the account password and calls the server deletion endpoint. The public
+  `/legal/delete-account` page includes the Burgonomics Partner staff-account deletion steps and email
+  channel; enter the live production URL (verified after `deploy-hosting`) in the Partner Play Console
+  account-deletion web request URL field.
+- **Third-party processors**: Google/Firebase, Razorpay (payment references/refunds), and the
+  POS/courier only as part of order processing. No advertising, analytics or tracking processors.
 
 ---
 
-### Apple App Privacy Nutrition Labels (Customer app)
+### Apple App Privacy Nutrition Labels — Customer app (`com.burgonomics`)
 
 Ground truth: `burgonomics-foundation-core/ios/App/App/PrivacyInfo.xcprivacy`.
 `NSPrivacyTracking` is false and `NSPrivacyTrackingDomains` is empty. The manifest
@@ -216,9 +291,66 @@ tracking, and has purpose App Functionality:
 
 ---
 
+### Apple App Privacy Nutrition Labels — Partner app (`com.burgonomics.partner`)
+
+Ground truth: `burgonomics-partner/ios/App/App/PrivacyInfo.xcprivacy`.
+`NSPrivacyTracking` is false and `NSPrivacyTrackingDomains` is empty. The manifest
+declares exactly eight collected data types; every one is linked to the account/user,
+not used for tracking, and has purpose App Functionality. The only required-reason API
+declared is `NSPrivacyAccessedAPICategoryUserDefaults` with reason `CA92.1` (Capacitor
+Preferences; no App Group entitlement).
+
+| Privacy label | Manifest data type |
+|---|---|
+| Contact Info — Customer Support | `NSPrivacyCollectedDataTypeCustomerSupport` |
+| Contact Info — Email Address | `NSPrivacyCollectedDataTypeEmailAddress` |
+| Contact Info — Name | `NSPrivacyCollectedDataTypeName` |
+| Contact Info — Phone Number | `NSPrivacyCollectedDataTypePhoneNumber` |
+| Identifiers — User ID | `NSPrivacyCollectedDataTypeUserID` |
+| Identifiers — Device ID | `NSPrivacyCollectedDataTypeDeviceID` |
+| Contact Info — Physical Address (customer delivery address shown for operations) | `NSPrivacyCollectedDataTypePhysicalAddress` |
+| Purchases — Purchase History (order history and payment references) | `NSPrivacyCollectedDataTypePurchaseHistory` |
+
+- **No analytics, ads or tracking:** `NSPrivacyTracking` is false, tracking domains are
+  empty, and no analytics/ad SDK is bundled (`firebase-analytics` removed 2026-11-30).
+  Data Used to Track You: **None**.
+- **Not declared for Partner:** Photos or Videos (support-ticket photo upload is
+  Customer-only), Other Data Types (optional DOB/gender is Customer-only), Precise and
+  Coarse Location (the app has no location API; order coordinates are backend order
+  data already covered by Physical Address), Diagnostics/crash reports and Financial
+  Info (payments stay in Razorpay's hosted checkout; no card/UPI data stored). Do not
+  add these to the Partner form.
+- **What the types cover in the Partner app:** staff account email, name and UID
+  (Firebase Auth/RBAC); customer order/contact/delivery data processed for operations
+  (address, order/phone identity, order history/payment references, support messages)
+  shown to authorised staff and sent to fulfilment processors.
+- `[NEEDS: whoever holds the Apple account confirms these labels before submission]`
+
+---
+
 ## 📦 5. Native Release Compilation & Build Commands
 
+> **Release lane reality (current):** signed Android and iOS lanes use deterministic version bump
+> automation (`scripts/bump-release-version.mjs`), require a pinned upload certificate for Android, and
+> fail closed on missing production/native configuration. Do not hand-bump `version.properties` or
+> `project.pbxproj` for a lane build; the dispatch inputs below drive the bump.
+
 ### Step 1: Android Release App Bundle (`.aab`) Compilation (Windows / Mac)
+
+**Preferred signed CI lanes:** dispatch the root `.github/workflows/android-release-aab.yml` (manual,
+choose `customer`, `partner` or `both`) or each app repo's manual Android release lane. These lanes:
+- accept optional dispatch inputs `version_code`, `version_name` and `version_offset` and call the app's
+  `scripts/bump-release-version.mjs android` (candidate = `committed + 1 + offset`, or an explicit
+  `version_code` that must strictly exceed committed; duplicate/backwards codes fail before signing);
+- require the app's production secrets (`MOBILE_PRODUCTION_ENV`, `GOOGLE_SERVICES_JSON_BASE64`) and
+  release keystore secrets (`RELEASE_KEYSTORE_BASE64`, `RELEASE_STORE_PASSWORD`,
+  `RELEASE_KEY_PASSWORD`, `RELEASE_KEY_ALIAS`) — no debug/unsigned fallback;
+- require `RELEASE_CERT_SHA256` (64-hex SHA-256 of the upload certificate) pinned in the release
+  environment and **verify the produced AAB/APK certificate SHA-256 against it** before upload; a
+  missing, malformed or mismatched pin fails closed. Root lane environments are
+  `android-release-customer` and `android-release-partner`.
+
+Local equivalent (for diagnosis only; production-signed artifacts should come from the pinned lane):
 ```bash
 # 1. Build Customer App
 cd burgonomics-foundation-core
@@ -250,25 +382,64 @@ local Mac, Xcode or Transporter is needed.
    only) -> Run workflow**.
 2. Tick `approve_distribution`; tick `upload_to_testflight` to send the same IPA
    to App Store Connect (TestFlight). The upload does not submit for review.
-3. Download the `customer-signed-ios-ipa` / `partner-signed-ios-ipa` artifact
+3. Optional dispatch inputs `version_code` (`CURRENT_PROJECT_VERSION`),
+   `version_name` (`MARKETING_VERSION`, X.Y.Z) and `version_offset` feed
+   `scripts/bump-release-version.mjs ios`: blank means `committed + 1 + offset`;
+   an explicit code must strictly exceed committed; duplicate/backwards fails
+   before signing.
+4. Download the `customer-signed-ios-ipa` / `partner-signed-ios-ipa` artifact
    (14-day retention).
-4. If uploaded, Apple processes the build before it appears in TestFlight.
+5. If uploaded, Apple processes the build before it appears in TestFlight.
 
-Prerequisites: repo variable `IOS_DISTRIBUTION_ENABLED=true` and the secrets
-listed in `client-handover/STORE_SUBMISSION_CHECKLIST.md` section 4.1. The
-simulator lane (`.github/workflows/ios-build.yml`) is credential-free and cannot
-produce a signed IPA.
+Prerequisites: repo variable `IOS_DISTRIBUTION_ENABLED=true`, the secrets listed in
+`client-handover/STORE_SUBMISSION_CHECKLIST.md` section 4.1, and **manual GitHub environment
+configuration**: the workflow targets `environment: ios-distribution`, but required reviewers are a
+GitHub repository setting and **cannot be verified in-repo** (the lane only emits a warning). The owner
+must configure required reviewers on that environment in each repo before treating the approval gate as
+real. The simulator lane (`.github/workflows/ios-build.yml`) is credential-free and cannot produce a
+signed IPA.
+
+**Local iOS script:** `mac-build.sh` in both apps runs `npx cap sync ios`, then
+`node scripts/configure-ios-firebase.mjs` (Customer also runs `node scripts/patch-ios-spm.js`).
+`configure-ios-firebase.mjs` **fails closed** when the gitignored
+`ios/App/App/GoogleService-Info.plist` is absent unless `GOOGLE_SERVICE_INFO_PLIST_BASE64` is supplied.
+The CI distribution lane runs `configure-ios-firebase.mjs` too.
+
+**AASA / hosting:** `public/.well-known/apple-app-site-association` needs the real Apple team id.
+Use the root manual `.github/workflows/deploy-hosting.yml` lane with production-environment secrets
+`FIREBASE_SERVICE_ACCOUNT`, `APPLE_TEAM_ID`, `MOBILE_PRODUCTION_ENV` and
+`GOOGLE_SERVICES_JSON_BASE64`: it builds both publish dirs with `TEAM_ID` set (from `APPLE_TEAM_ID`) so
+`generate-aasa.mjs` emits the real team id, validates AASA/assetlinks fail-closed, and deploys hosting
+only to `burgonomics-prod`.
 
 ---
 
 ## 🚀 6. 15-Day Submission Checklist & Sign-Off
 
 - [x] iOS Native projects generated for both Customer and Partner apps.
-- [ ] Reviewer sign-in configured for store approval — **not done.** Production has zero test phone numbers
-  and no deployed backend; the number this checklist used to assume is configured in neither project. See §2.
+- [ ] **Customer reviewer phone test number configured 2026-12-17 and API-level sign-in verified;
+  app UI OTP sign-in on physical Android/iOS is NOT verified (blocker).** Production has one test phone
+  number configured; an API-level Identity Toolkit sign-in with the fixed code succeeded on 2026-12-17.
+  API-level sign-in does not verify the app UI, and physical Android + iOS UI OTP verification is still
+  missing. Test number + fixed code live only in the App Store Connect / Play review notes — never in
+  this repo. See §2 and checklist §0.4.
+- [ ] **Partner app Terms/EULA — drafted and shipped in the Partner app `/terms` route (owner
+  decision 2026-12-16); internal consistency review completed 2026-12-17, independent lawyer review
+  recommended.** Do not invent terms text or reuse Customer terms without owner decision, and confirm a
+  public URL if the store field requires one.
+- [ ] **Play account-deletion web URL — page shipped; enter live production URL.** `/legal/delete-account`
+  is generated for Customer and Partner staff accounts (staging:
+  `https://burgonomics-7faa8.web.app/legal/delete-account`). Confirm the production URL after
+  `deploy-hosting` and enter it on both Play Data Safety forms.
+- [ ] **Production hosting base / legal URLs** — staging ships at
+  `https://burgonomics-7faa8.web.app/legal/<slug>`; production base is unconfirmed until `deploy-hosting`
+  runs with a real `APPLE_TEAM_ID` and prod hosting secrets. Keep `[NEEDS: production hosting base]` until
+  confirmed.
 - [x] Store App Icons (512x512 RGBA for Play, 1024x1024 source artwork) and Feature Graphics (1024x500) generated.
-- [x] App Privacy, Data Safety, and Reviewer copy prepared.
-- [x] GitHub Actions iOS distribution workflow configured and statically validated (signed IPA + optional TestFlight); the simulator lane is credential-free.
+- [ ] **Data Safety / Privacy labels confirmed separately per app.** Customer and Partner tables in §4 are
+  separate; account holder confirmations still pending.
+- [x] GitHub Actions iOS distribution workflow configured and statically validated (signed IPA + optional TestFlight); the simulator lane is credential-free. Note: `ios-distribution` environment required reviewers are a manual GitHub setting not verifiable in-repo; Android signed lanes pin and verify `RELEASE_CERT_SHA256`.
+- [x] **Cloud macOS production secrets populated (2026-12-17):** `MOBILE_PRODUCTION_ENV`, `GOOGLE_SERVICE_INFO_PLIST_BASE64`, `GOOGLE_SERVICES_JSON_BASE64`, `RELEASE_CERT_SHA256` set in both app repos; unsigned macOS-26 workflow smoke-tested successfully for both apps. Still missing Apple Developer Program secrets (`APPLE_TEAM_ID`, `ASC_API_KEY_BASE64`, `ASC_KEY_ID`, `ASC_ISSUER_ID`, `IOS_CERTIFICATE_BASE64`, `IOS_CERTIFICATE_PASSWORD`, `IOS_PROFILE_BASE64`) and a push of latest app code before a signed IPA can be produced.
 
 ---
 
@@ -362,18 +533,21 @@ produce a signed IPA.
 ## 🌐 9. Phase 3 Execution Log — Legal/Support URLs (2026-10-08)
 
 > [!WARNING]
-> **Superseded by fix wave 2026-11-20.** The marketing-site legal URLs described in this section
-> live on a separate Firebase site (`burgonomics-site`) whose custom-domain attach was never done, so
-> `burgonomics.com/privacy|/terms|/support` still 404. That domain is **out of scope** for this wave.
-> The legal pages the apps actually need (privacy, terms, refund/cancellation, grievance) now ship
-> **inside the Customer app** at `/legal/<slug>` on its own hosting target — see §1's URL table and
-> `client-handover/STORE_SUBMISSION_CHECKLIST.md` §0. Read this section as history only.
+> **Superseded by fix wave 2026-11-20.** The marketing-site legal URLs described in this section are
+> historical and are **not** the URLs to put in a store form. `burgonomics.com` remains out of scope for
+> this wave and is not attached to Firebase; its legal paths are not the docs host. The legal pages the
+> apps actually need (privacy, terms, refund/cancellation, grievance) now ship **as static HTML inside the
+> Customer app** and are published at `/legal/<slug>` on its own hosting target — staging today at
+> `https://burgonomics-7faa8.web.app/legal/<slug>`, with the production base pending until the
+> `deploy-hosting` lane deploys `burgonomics-prod` (operator fills the prod base). See §1's URL table and
+> `client-handover/STORE_SUBMISSION_CHECKLIST.md` §0. Read this section as history only; do not re-run its
+> custom-domain attach plan.
 
 > Owner: store-submission readiness agent. **STATUS: DEPLOYED & LIVE on `burgonomics-site.web.app` — custom-domain attach is the only remaining user click.** Workflow: ANALYZE → SME ×2 (deploy-path / content-inventory) → COLLATE → CODE → QA_REVIEW (APPROVED 7/7) → TEST (PHASE3-GATES: PASS).
 
 ### 9.1 Hosting architecture discovered (answer to "wasn't it Firebase?")
 - **Firebase Hosting was already the configured path**: `firebase.json` targets `burgonomics-app` → customer `dist/mobile` (site `burgonomics-7faa8` → burgonomics-7faa8.web.app) and `burgonomics-partner` → partner `dist` (site `burgonomics-partner.web.app`). Both pre-existed.
-- `burgonomics.com` itself was **never attached to Firebase** — it resolves (NS1 DNS: `dns*.p06.nsone.net`) to an **old hand-written MPA on Netlify** whose source exists nowhere findable (not in any of the 21 GitHub repos, not on Desktop, no Netlify CLI login). Its `/privacy|/terms|/support|/partner/support` = 404 because only `index.html` + `menu.html` physically exist (Netlify extensionless→.html serving; no SPA fallback).
+- `burgonomics.com` itself was **never attached to Firebase** — it resolves (NS1 DNS: `dns*.p06.nsone.net`) to an **old hand-written MPA on Netlify** whose source exists nowhere findable (not in any of the 21 GitHub repos, not on Desktop, no Netlify CLI login). It is out of scope for this wave and is not where the legal docs ship; use the Customer-app `/legal/<slug>` paths in §1.
 - React marketing repo `pandejesal/burgonomics-website` also deploys to **Vercel** (`burgonomics-website.vercel.app`, team safe-sponsor-ai, no custom domains) — kept as secondary; pushed commits auto-sync it.
 
 ### 9.2 Shipped (commits `79066c5` + `ced540f` on `main`, pushed)
@@ -393,13 +567,12 @@ produce a signed IPA.
 | **Live `https://burgonomics-site.web.app/{,privacy,terms,support,partner/support}`** | ✅ **5×200**, content verified in served JS |
 | Existing app sites (`burgonomics-7faa8`, `burgonomics-partner`) | ✅ unchanged |
 
-### 9.4 Remaining for user (Phase 3 close-out)
-1. **Firebase console → Hosting → `burgonomics-site` → Custom domains → add `burgonomics.com` (+`www`)** — console shows the exact DNS records for the NS1 zone; once verified, `https://burgonomics.com/privacy|/terms|/support|/partner/support` all go live (the old Netlify MPA stops serving the domain).
-2. Then re-run the URL sweep as final evidence.
+### 9.4 Remaining for user (Phase 3 close-out) — superseded
+1. **Do not attach `burgonomics.com` for this wave** — the domain is out of scope and unattached; this old close-out step is obsolete. The legal docs ship on the Customer app's own hosting at `/legal/<slug>` (staging `https://burgonomics-7faa8.web.app/legal/<slug>`; production base pending the `deploy-hosting` lane).
 
 ### 9.5 Carried forward
 - **Phase 2 E2E save_order proof**: still blocked on Petpooja trio (user: "coming later"); direct-POST probe → emulator chain → live deploy sequence ready per §8.6.
-- Partner-app Data Safety form (own listing) to fill at submission using §4 table + partner-staff rows.
+- Partner-app Data Safety and Apple Privacy forms (own listing) to fill at submission using the separate Partner tables in §4; Partner Terms/EULA is being drafted/shipped in the Partner app `/terms` route (owner decision 2026-12-16), with legal review recommended and a public URL to confirm if the store field requires one.
 - Open orchestrator defect (re-flagged): `Glassdoors Studio` in customer `privacy.tsx`/`terms.tsx` + address prefix — those in-app pages must be cleaned before they ship in the customer app build.
 
 ## 🚀 10. Phase 4 Execution Log — Release Build Automation (2026-10-09)

@@ -14,6 +14,18 @@
 # expect: RELEASE_STORE_FILE (absolute path) + RELEASE_STORE_PASSWORD +
 # RELEASE_KEY_PASSWORD + RELEASE_KEY_ALIAS. Artifact only — nothing is
 # uploaded to Play Console by this workflow.
+#
+# Native config (fresh-checkout fix): each app's production env + Firebase
+# config are injected per matrix job by that app's
+# scripts/prepare-native-config.mjs (MOBILE_PRODUCTION_ENV +
+# GOOGLE_SERVICES_JSON_BASE64 from THIS job's android-release-* environment)
+# BEFORE cap:sync -- without it a fresh checkout has no .env/google-services
+# and every build dies in the apps' preflights, exactly like the per-app
+# lanes already do. Version is bumped deterministically by the app's
+# scripts/bump-release-version.mjs (committed + 1 + offset, or an explicit
+# strictly-greater dispatch input; duplicates fail before signing), and the
+# signed AAB's certificate SHA-256 is verified against RELEASE_CERT_SHA256
+# before upload.
 name: Android signed AAB release
 
 on:
@@ -33,6 +45,21 @@ on:
         required: false
         type: string
         default: main
+      version_code:
+        description: "Explicit VERSION_CODE (must exceed the committed value; blank = committed + 1 + offset)"
+        required: false
+        type: string
+        default: ""
+      version_name:
+        description: "Explicit VERSION_NAME X.Y.Z (blank = keep committed)"
+        required: false
+        type: string
+        default: ""
+      version_offset:
+        description: "Non-negative int added after committed + 1 (deterministic bump)"
+        required: false
+        type: string
+        default: "0"
 
 permissions:
   contents: read
@@ -67,7 +94,7 @@ jobs:
     name: Signed AAB (${{ matrix.app }})
     needs: prepare-matrix
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       max-parallel: 1
@@ -85,11 +112,11 @@ jobs:
           path: ${{ matrix.path }}
           persist-credentials: false
 
-      - name: Set up JDK 17 (Android release builds)
+      - name: Set up JDK 21 (Android release builds, unified with per-app lanes)
         uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: "21"
 
       - name: Set up Node.js 22
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -129,6 +156,45 @@ jobs:
         run: ${{ matrix.npm_ci }}
         working-directory: ${{ matrix.path }}
 
+      # Deterministic version bump (scripts/bump-release-version.mjs):
+      # committed + 1 + offset, or an explicit input that must strictly
+      # exceed the committed value. A duplicate/backwards code fails HERE,
+      # before native config, sync, or signing. Inputs arrive via env only.
+      - name: Bump release version (deterministic, fail on duplicate)
+        id: bump-version
+        run: node scripts/bump-release-version.mjs android
+        working-directory: ${{ matrix.path }}
+        env:
+          RELEASE_VERSION_CODE: ${{ inputs.version_code }}
+          RELEASE_VERSION_NAME: ${{ inputs.version_name }}
+          RELEASE_VERSION_OFFSET: ${{ inputs.version_offset }}
+
+      # Release gate (customer): release-tooling suites (incl. boot-budget
+      # unit tests + python archive guards) must pass before signing. The
+      # full web unit suite is PR-CI gated on the ref; this bounded gate
+      # re-proves the signing-lane tooling on the release ref itself.
+      # Partner's gate is its boot budget, below, because its budget reads
+      # the dist/ its mobile build emits.
+      - name: Release gate -- customer release-tooling tests
+        if: ${{ matrix.app == 'customer' }}
+        run: |
+          node --test "scripts/*.test.cjs" "scripts/*.test.mjs"
+          python3 -m unittest discover -s scripts -p "test_*.py"
+        working-directory: ${{ matrix.path }}
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+
+      # Fresh-checkout fix (mirrors the per-app lanes): inject this app's
+      # production env + google-services.json from the android-release-*
+      # environment BEFORE cap:sync:android rebuilds/syncs the bundle.
+      # Fails closed (naming the missing secret) on a bare checkout.
+      - name: Prepare native production configuration
+        run: node scripts/prepare-native-config.mjs android
+        working-directory: ${{ matrix.path }}
+        env:
+          MOBILE_PRODUCTION_ENV: ${{ secrets.MOBILE_PRODUCTION_ENV }}
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+
       # cap:sync:android rebuilds the web bundle (customer: build:mobile;
       # partner: build:mobile + android preflight) then syncs it into the
       # Android project — the AAB never ships a stale committed bundle.
@@ -138,13 +204,26 @@ jobs:
         run: npm run cap:sync:android
         working-directory: ${{ matrix.path }}
 
+      # Release gate (partner): boot budget over the dist/ the mobile build
+      # just emitted, before any signing task runs.
+      - name: Release gate -- partner boot budget
+        if: ${{ matrix.app == 'partner' }}
+        run: npm run check:budget
+        working-directory: ${{ matrix.path }}
+
       - name: bundleRelease (signed with the decoded release keystore)
-        run: ./gradlew bundleRelease --no-daemon
+        run: |
+          chmod +x gradlew
+          ./gradlew bundleRelease --no-daemon
         working-directory: ${{ matrix.path }}/android
         env:
           RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
           RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
           RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          # Pinned upload-certificate fingerprint: Gradle verifies the
+          # keystore cert against it at signing time, and the verify step
+          # below re-checks the produced artifact before upload.
+          RELEASE_CERT_SHA256: ${{ secrets.RELEASE_CERT_SHA256 }}
           # RELEASE_STORE_FILE is set in $GITHUB_ENV by the decode step.
 
       - name: Verify signed AAB exists
@@ -153,6 +232,14 @@ jobs:
           aab="${{ matrix.path }}/android/app/build/outputs/bundle/release/app-release.aab"
           test -s "$aab"
           ls -l "$aab"
+
+      # Cert pin re-check on the produced artifact (apksigner for APK,
+      # keytool for AAB), fail closed on missing/malformed/mismatched pin.
+      - name: Verify release certificate SHA-256
+        run: bash scripts/verify-release-cert.sh android/app/build/outputs/bundle/release/app-release.aab
+        working-directory: ${{ matrix.path }}
+        env:
+          RELEASE_CERT_SHA256: ${{ secrets.RELEASE_CERT_SHA256 }}
 
       - name: Upload signed AAB artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

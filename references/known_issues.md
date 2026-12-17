@@ -107,9 +107,10 @@ Added by the full review; earlier entries are left as written. Each statement be
 
 ### Update, night of 31 October 2026
 
-Owner decided: menu prices are GST-inclusive, and the delivery fee comes from Borzo and Shadowfax. The GST and delivery entries above are superseded by the following.
+Owner decided (updated 2026-12-16): menu prices EXCLUDE GST, 5% GST is added at checkout on the discounted net food AND on the packaging fee, and the delivery fee comes from Borzo and Shadowfax. The GST and delivery entries above are superseded by the following.
 
-- GST is included, never added. The included share is net food x 5/105, on client and server. Royalty is taken on the ex-GST food value; that base needs owner sign-off before Route goes live.
+- Menu prices are pre-GST; 5% GST (CGST 2.5% + SGST 2.5%) is added at checkout on net food and on packaging, on client and server. Delivery is untaxed. Brand royalty is taken on the pre-GST net food value. Legacy orders saved before 2026-12-16 remain GST-inclusive and are detected by the absence of `pricing.taxModel === "exclusive"`.
+- Petpooja KOTs for new orders send `tax_inclusive:false` + food `item_tax`, packaging GST in `pc_tax_amount`/`pc_tax_percentage`/`pc_gst_details`, and use the paid-price snapshot so menu price changes after payment do not block/alter the kitchen ticket. The manual menu-sync button and vendor push updates both remain active.
 - The delivery fee is a live courier quote from POST /checkout/fees, stored in `delivery_fee_quotes` and bound to one order. No static fee exists. If no courier can quote, delivery is unavailable. Only Borzo is enabled until Shadowfax has credentials.
 - `createPaymentOrder` prices the order document only. The branch comes from the order, and option prices come from the catalog.
 - POS `total` and the tax shape now follow Petpooja's BINDING 2 Nov 2026 ruling

@@ -1,6 +1,6 @@
 # BURGONOMICS — Production Runbook
 
-> Single reference for going live and staying live. Last updated: 2026-09-04.
+> Single reference for going live and staying live. Last updated: 2026-12-17.
 > Rule: **Petpooja is the only POS.** Everything else is a dev fallback.
 
 ## 1. System map
@@ -10,7 +10,8 @@
 | Delivery / Customer app | `burgonomics-foundation-core/` | Firebase Hosting `burgonomics-app` → `dist/mobile` | `npx tsc --noEmit && npm run build` |
 | Partner / POS Ops app | `burgonomics-partner/` | Firebase Hosting `burgonomics-partner` → `dist` | `npm run typecheck && npm run build` |
 | Backend API + schedulers | `functions/` | Cloud Functions `asia-south1`, `api` entrypoint | `npm test && npm run build` |
-| DB + rules | `firestore.rules`, `firestore.indexes.json` | `firebase deploy --only firestore` | — |
+| DB + rules | `firestore.rules`, `firestore.indexes.json` | `firebase deploy --config firebase.json --project burgonomics-prod --only firestore` | — |
+| Hosting assets (both apps) | app repos `dist/mobile` + `dist` | `.github/workflows/deploy-hosting.yml` (`--only hosting`) | AASA/assetlinks validator (fail closed) |
 | Legacy (do not deploy) | `_archive/`, `*/netlify/functions` | — | reference only |
 
 Firebase projects (region `asia-south1`):
@@ -77,8 +78,10 @@ to `firebase.json`, add a row to this table.
 
 ## 1c. Scheduler jobs on staging (`burgonomics-7faa8`, 2026-12-04)
 
-The 19 `onSchedule` exports in `functions/src/index.ts` map 1:1 to 19 Cloud
-Scheduler jobs in `asia-south1` on staging. **18 are ENABLED. One is PAUSED:**
+The 25 `onSchedule` exports in `functions/src/index.ts` map 1:1 to 25 Cloud
+Scheduler jobs in `asia-south1` on staging. The table below is the 2026-12-04
+snapshot (19 jobs then; the six added since follow the same rule — confirm
+live state with the `gcloud` command below before assuming). **One is PAUSED:**
 
 | Job | Schedule (Asia/Kolkata) | State | Why |
 |---|---|---|---|
@@ -92,9 +95,9 @@ gcloud scheduler jobs list --project burgonomics-7faa8 --location asia-south1 \
   --format="table(name.basename(), schedule, state)"
 ```
 
-A first `firebase deploy --only functions` to production creates all 19 jobs
+A first `firebase deploy --only functions` to production creates all 25 jobs
 automatically (Cloud Functions v2 registers each schedule), so production starts
-with 19 ENABLED. The staging pause is project state and does not travel with a
+with 25 ENABLED. The staging pause is project state and does not travel with a
 deploy. Resume that one job — using the function name from the table above (v2
 scheduler jobs are named `firebase-schedule-<function>-asia-south1`) — only if
 staging should actually generate branch statements; do not resume it just to
@@ -105,7 +108,18 @@ gcloud scheduler jobs resume firebase-schedule-monthlyBranchSettlements-asia-sou
   --location asia-south1 --project burgonomics-7faa8
 ```
 
-## 1d. Franchise money flow (owner-confirmed 2026-12-06)
+## 1d. Franchise money flow (owner-confirmed 2026-12-06; GST model updated 2026-12-16)
+
+Owner decision 2026-12-16: menu prices are **ex-GST**; 5% GST (CGST 2.5% + SGST
+2.5%) is added at checkout on the discounted food amount **and on the packaging
+fee**; delivery is untaxed. New orders are stamped `pricing.taxModel =
+"exclusive"` with `foodGst`/`packagingGst`; orders saved before 2026-12-16
+without that stamp remain GST-inclusive legacy rows. Petpooja KOTs for new
+orders send `tax_inclusive:false` + food `item_tax`, packaging GST in the
+`pc_*` fields, and use the order's paid-price snapshot so menu price changes
+after payment do not block or reprice the kitchen ticket. The manual menu-sync
+button and vendor-triggered menu pushes both remain active
+(`PETPOOJA_MENU_URL` must be configured for manual sync).
 
 All outlets are franchise-owned. All online money is collected centrally by
 Panchtatva Foods. The brand retains 5% of the pre-GST net food value, 18% GST on
@@ -151,11 +165,16 @@ Short addendum; sections above and below are unchanged. More context is in
    shape but is staging-only (it refuses `burgonomics-prod`).
    `ALLOW_LEGACY_CLAIM_ADMIN` (default `false`) is a bootstrap-only fallback —
    unset it after seeding.
-2. **Petpooja replay auth.** `PETPOOJA_WEBHOOK_TOKENS` is an optional
-   `restID`→token map (per-outlet entry wins over `PETPOOJA_WEBHOOK_SECRET`).
-   Create a Firestore TTL policy on `petpooja_webhook_replays.expiresAt`;
-   header-less callbacks still get body-hash dedup and are marked
-   `replayGuard: "timestamp_absent"`. Set
+2. **Petpooja replay auth.** Inbound callbacks are unsigned BEARER calls
+   (`Authorization: Bearer <token>` or the vendor's `x-petpooja-token` header)
+   — there is no inbound HMAC. `PETPOOJA_WEBHOOK_TOKENS` is a per-outlet
+   `restID`→token map and is **exclusive once configured**: the payload's
+   restID must map to the presented token, and the global
+   `PETPOOJA_WEBHOOK_SECRET` no longer authenticates unmapped or restID-less
+   payloads (the global secret applies only while the map is empty). A
+   malformed map denies every callback. Create a Firestore TTL policy on
+   `petpooja_webhook_replays.expiresAt`; header-less callbacks still get
+   body-hash dedup and are marked `replayGuard: "timestamp_absent"`. Set
    `PETPOOJA_REQUIRE_REPLAY_HEADERS=true` only after the vendor sends
    timestamp/event headers.
 3. **Staging mocks.** `ALLOW_STAGING_MOCKS=true` is an explicit opt-in on a
@@ -221,6 +240,11 @@ Short addendum; sections above and below are unchanged. More context is in
 > refuse to boot. If you deploy from anywhere other than this working tree,
 > copy `functions/.env` across FIRST and prove it landed; `firebase deploy`
 > prints `Loaded environment variables from functions\.env` when it did.
+> **Do not "fix" this by removing `.env*` / `**/.env*` from `functions.ignore`
+> in `firebase.json`.** That list keeps the dotenv file out of the uploaded
+> source bundle on purpose: the CLI reads it locally and injects the values as
+> function environment. Uploading it would ship your secrets to Cloud Storage
+> and would make the console the source of truth for credentials.
 > Second trap, same class: the CLI's source-analysis step must load the whole
 > bundle within 10 s. A cold cache (fresh worktree, first run) takes ~30 s and
 > fails with "User code failed to load. Cannot determine backend specification.
@@ -228,18 +252,23 @@ Short addendum; sections above and below are unchanged. More context is in
 
 | Variable | From | Format | Used by |
 |---|---|---|---|
-| `PETPOOJA_APP_KEY` | Petpooja team via `developerapi.petpooja.com` | 32 chars | save_order / fetch menu |
-| `PETPOOJA_APP_SECRET` | Petpooja team (same panel) | 40 chars | save_order body + webhook HMAC verify |
-| `PETPOOJA_ACCESS_TOKEN` | Petpooja team (same panel) | 40 chars | `Authorization: Bearer` |
-| `PETPOOJA_MENU_URL` / `PETPOOJA_ORDER_URL` | defaults OK | AWS execute-api URLs | menu / order push |
+| `PETPOOJA_APP_KEY` | Petpooja team via `developerapi.petpooja.com` | 32 chars | outbound only: save_order body / menu headers |
+| `PETPOOJA_APP_SECRET` | Petpooja team (same panel) | 40 chars | outbound only: save_order body. NEVER an inbound credential — callbacks are unsigned bearers, there is no webhook HMAC |
+| `PETPOOJA_ACCESS_TOKEN` | Petpooja team (same panel) | 40 chars | outbound `Authorization: Bearer` |
+| `PETPOOJA_WEBHOOK_SECRET` | set per environment | — | inbound shared bearer (only while `PETPOOJA_WEBHOOK_TOKENS` is empty) |
+| `PETPOOJA_WEBHOOK_TOKENS` | JSON `restID -> token` map | — | per-outlet inbound bearers; EXCLUSIVE once configured (no global fallback) |
+| `PETPOOJA_MENU_URL` / `PETPOOJA_ORDER_URL` / `PETPOOJA_CANCEL_URL` | live endpoints issued for this merchant | clean `https://…`, no userinfo | menu / order push / cancel. REQUIRED in production when the bridge is on — the AWS dev/sandbox hosts are refused there, never a default |
 | `RAZORPAY_KEY_ID` / `KEY_SECRET` / `WEBHOOK_SECRET` | Razorpay dashboard | `rzp_live_…` | payments; deploy **refuses** to boot in production on mock keys (`assertProductionKeys`) |
 | `OTP_HMAC_SECRET` | `openssl rand -hex 32` — set BEFORE first prod deploy | 64 hex chars | delivery-OTP HMAC. Dedicated secret, no fallback: `assertProductionKeys` refuses to boot in production without it |
-| `PORTER_API_KEY` / `PORTER_CUSTOMER_ID` / `PORTER_WEBHOOK_SECRET` | Porter Enterprise onboarding (`porter.in/api-integrations`, ~1 business day, `help@porter.in`) | — | quote/book dispatch; deploy **refuses** mock keys in production (same guard) |
+| `PORTER_*` | — | — | **RETIRED, opt-in only** (`PORTER_ENABLED=true` re-arms). Not required at boot and never in the required-key checklist: finishing the retirement (blank keys) must not brick production |
 | `FIREBASE_SERVICE_ACCOUNT` / `FIREBASE_PROJECT_ID` | GCP console | JSON | admin SDK |
 
-Mock auto-detection (server): any key missing or containing `mock` ⇒ that
-integration runs in mock mode (`functions/src/config/env.ts` → `config.mock.*`).
-No code change needed to flip — just set real keys and redeploy.
+Mock semantics (server): a mock engages **only** on the exact string
+`MOCK_*="true"` (`functions/src/config/env.ts` `explicitMock`). A missing,
+empty, renamed or mistyped flag is LIVE, fail-closed — production boot refuses
+any active mock and stages demand live keys for enabled integrations. There is
+no missing-key auto-mock: blank keys deny webhooks and refuse enabled paths,
+they never mint mock orders/riders.
 
 ### 2b. Clients (`.env`, Vite — safe to ship, no secrets)
 
@@ -247,7 +276,9 @@ No code change needed to flip — just set real keys and redeploy.
 |---|---|
 | `VITE_PETPOOJA_ENABLED=true` | use live Petpooja gateway (default `false` = offline mock) |
 | `VITE_PETPOOJA_PROXY_URL` | override Functions base (default derived from project id) |
-| `VITE_FUNCTIONS_API_URL` | override Functions base (Partner) |
+| `VITE_API_BASE_URL` | Customer app's canonical API base (production: the `burgonomics-prod` `/api` URL) |
+| `VITE_FUNCTIONS_API_URL` | override Functions base (Partner `partnerFunctionsApi.ts`; Customer functions helper) |
+| `VITE_API_BASE` | Partner app's `appConfig.api.baseUrl` — REQUIRED in a production build (fails closed) |
 | `VITE_PAYMENTS_API_BASE_URL` | payments base (Delivery) |
 | `VITE_RAZORPAY_KEY_ID` | publishable key only (`rzp_live_…` in prod) |
 | `VITE_FIREBASE_*` / `VITE_FIREBASE_CONFIG` | Firebase web config (browser-public by design) |
@@ -257,18 +288,36 @@ No code change needed to flip — just set real keys and redeploy.
 0. **Staff preflight (mandatory, §1a)**: run the read-only audit against the
    exact project before any `firestore.rules` change or staff migration. An
    exit of `1` (denials) or `2` (read/ADC failure) blocks the change.
-1. **Keys**: Petpooja key set → Functions env. Porter key set → Functions env.
-   Razorpay live keys → Functions env + client publishable key.
-2. **Link outlets** (§5): set `stores/{id}.partnerBranchId` + confirm restIDs.
-3. **Deploy backend**: run the composite-index preflight below, then
-   `firebase deploy --only functions,firestore` from repo root.
+1. **Keys**: Petpooja key set (outbound trio + inbound bearer/map + live
+   `PETPOOJA_MENU_URL`/`PETPOOJA_ORDER_URL`/`PETPOOJA_CANCEL_URL`) → Functions
+   env. Razorpay live keys → Functions env + client publishable key. Porter is
+   retired and NOT part of go-live (opt-in only, §2a).
+2. **Link outlets** (§5): write the canonical `branch_secrets/{branchId}`
+   outlet binding + set `stores/{id}.partnerBranchId` + confirm restIDs.
+3. **Deploy backend**: run the composite-index preflight below, then from the
+   repo root (naming BOTH the config and the project — `.firebaserc` defaults to
+   staging, so a bare `--only` deploy would hit `burgonomics-7faa8`):
+   ```bash
+   firebase deploy --config firebase.json --project burgonomics-prod --only functions,firestore
+   # storage.rules is not part of the rollout script; ship it explicitly when it changed:
+   firebase deploy --config firebase.json --project burgonomics-prod --only storage
+   ```
 4. **Verify backend**: `GET …/api/health` → assert the FIELD, not the exact body:
    `curl -s …/api/health | jq -e '.status == "healthy"'`
    (the handler returns `{status, timestamp, service}` — exact-match checks false-fail).
 5. **Flip clients**: `VITE_PETPOOJA_ENABLED=true` in both apps → rebuild → deploy hosting:
-   `firebase deploy --only hosting:burgonomics-app,hosting:burgonomics-partner`.
+   ```bash
+   firebase deploy --config firebase.json --project burgonomics-prod \
+     --only hosting:burgonomics-app,hosting:burgonomics-partner
+   ```
+   The credential-free path is the manual `Deploy hosting (manual)` workflow
+   (`.github/workflows/deploy-hosting.yml`): it builds both publish dirs with
+   `APPLE_TEAM_ID`, runs `scripts/validate-mobile-hosting.cjs` (AASA +
+   assetlinks, fail closed), records each app's resolved commit id in the job
+   summary, and only then runs `--only hosting` against `burgonomics-prod`.
 6. **Smoke test**: place a test order → KOT prints (Partner Orders), menu sync pulls
-   (Partner Dashboard → Petpooja sync), Porter dispatch assigns a rider.
+   (Partner Dashboard → Petpooja sync), a live dispatch provider (Borzo /
+   Shadowfax) or the branch's in-house rider is assigned.
 7. **Watch**: Functions logs, `petpooja_sync_logs`, `petpooja_webhook_logs`,
    Partner Admin → Petpooja dashboard (outbox depth must be 0).
 
@@ -303,6 +352,11 @@ non-index read error), so it is not a pass either.
 - Menu base `https://qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com/V1`
   (`/mapped_restaurant_menus`); Orders base
   `https://47pfzh5sf2.execute-api.ap-southeast-1.amazonaws.com/V1` (`/save_order`).
+  These two AWS hosts are the vendor's **DEV/sandbox gateways**: they are the
+  staging/dev defaults only. Production must set the live merchant endpoints
+  (`PETPOOJA_MENU_URL`, `PETPOOJA_ORDER_URL`, `PETPOOJA_CANCEL_URL`) —
+  `assertProductionKeys` refuses dev hosts, http and credentialed URLs there,
+  and the runtime client re-refuses them per call.
 - Order auth: `Content_key: <app_key>` + `Authorization: Bearer <access_token>` headers,
   `rest_id` per outlet; body carries `app_key/app_secret/access_token`.
 - KOT callback statuses: `-1` cancelled, `1/2/3` accepted, `4` dispatch (+ rider),
@@ -317,9 +371,15 @@ Delivery (`stores/*`) and Partner (`branches/*`) were seeded independently.
 Until linked, customer orders appear only under **All Outlets**, and the
 Delivery menu for the store is empty.
 
-1. In the Petpooja panel, confirm the outlet's restID, then write that SAME
-   restID to both records: `stores/{storeId}.petpoojaRestId` and
-   `branches/{branchId}.petpoojaStoreId`.
+1. In the Petpooja panel, confirm the outlet's restID, then write the outlet
+   binding **canonically on `branch_secrets/{branchId}` — BOTH fields**:
+   `petpoojaStoreId` (the KOT/cancel address) and `petpoojaRestId` (the
+   branch's rest code). Production runs with `BRANCH_SECRETS_STRICT=true`,
+   which suppresses the legacy `branches.petpoojaStoreId` read entirely: a
+   binding written only on the staff-readable `branches` doc is invisible to
+   every outbound POS path. Also write the SAME restID to
+   `stores/{storeId}.petpoojaRestId` (the Delivery-menu join key — see the
+   warning below).
 2. Set Firestore `stores/{storeId}.partnerBranchId = "{branchId}"`.
 
 > **Do NOT "clean up" old `rest_*` / `str_*` values without reading this.**
@@ -331,10 +391,14 @@ Delivery menu for the store is empty.
 > matching value. Blanking it falls back to the store id, matches nothing, and
 > **empties that store's menu in the customer app**. Test every store's menu
 > before and after such a change.
-> `branches/{id}.petpoojaStoreId` is the opposite case: it IS safe to null when
-> unlinked, because it is what the menu-sync scheduler and the KOT relay use as
-> the outlet restID — a placeholder there makes us call Petpooja with an outlet
-> code that maps to nothing (silent `created: 0` sync logs every run) instead of
+> `branches/{id}.petpoojaStoreId` is the opposite case: it is the LEGACY
+> binding field on a staff-readable document. Under
+> `BRANCH_SECRETS_STRICT=true` (production) it is not read at all — the
+> canonical binding is `branch_secrets/{branchId}` (both fields, step 1) —
+> and a value left there must be backfilled away
+> (`npm run backfill:branch-secrets`), never trusted as a link. A placeholder
+> there makes a non-strict process call Petpooja with an outlet code that
+> maps to nothing (silent `created: 0` sync logs every run) instead of
 > failing closed. See `references/petpooja_save_order_api.md` §16.9.
 3. Add the same pair to Partner `utils/storeBranchRegistry.ts` with
    `verified: true` (covers historical orders lacking `branchId`).
@@ -342,7 +406,12 @@ Delivery menu for the store is empty.
 5. Verify: branch-scoped Orders/KDS/Analytics show the outlet's orders AND
    the Delivery menu + Partner menu show the same items with live 86-ing.
 
-## 6. Porter reference (implementation matches the real API)
+## 6. Porter reference (RETIRED — historical implementation notes)
+
+> Porter is retired as a dispatch partner (contract cancelled) and is opt-in
+> only (`PORTER_ENABLED=true` re-arms it). It is not required for go-live and
+> its keys are not part of the production checklist. The notes below remain
+> only so historical orders can still be reconciled.
 
 - Enterprise: `porter.in/api-integrations`. Covers Ahmedabad, Surat, Vadodara
   (all brand cities). Activation ~1 business day, training included.
@@ -357,16 +426,30 @@ Delivery menu for the store is empty.
 |---|---|---|
 | `burgonomics-foundation-core/` | `github.com/pandejesal/Burgonomics-App` | `main` |
 | `burgonomics-partner/` | `github.com/pandejesal/Burgonomics-Partner` | `feat/partner-device-smoke` |
-| repo root (functions, rules, docs) | `github.com/pandejesal/Burgonomics` | `master` |
+| repo root (functions, rules, docs) | `github.com/pandejesal/Burgonomics` | `main` |
 
-All remotes use clean `https://github.com/…` URLs (no tokens on disk —
-`gh` credential helper handles auth). repos are public; make private via
-`gh repo edit <name> --visibility private` if desired.
+All three repositories use `main` as their only long-lived branch (`master`
+was renamed on 2026-11-28). All remotes use clean `https://github.com/…` URLs
+(no tokens on disk — `gh` credential helper handles auth). repos are public;
+make private via `gh repo edit <name> --visibility private` if desired.
 - ⚠️ **STILL REQUIRED — rotate the classic token**: it was removed from disk
   but is still valid on GitHub (and appeared in a chat log). GitHub → Settings
   → Developer settings → Personal access tokens → revoke the `ghp_…` token.
   Note: the `gh` CLI session token in this environment cannot push (read-only
   scope) — after revoking, run `gh auth login` once to restore push access.
+
+### 7a. Deploy lanes (GitHub Actions, all manual)
+
+| Workflow | Target | Inputs | Notes |
+|---|---|---|---|
+| `.github/workflows/deploy-production.yml` | `burgonomics-prod` (`firebase.json`) | `confirm_project`, `deploy_scope` (functions / firestore / storage / both), `petpooja_only` | `production` environment approval; live-key, service-account, OTP and Petpooja-URL gates; `storage.rules` only via `deploy_scope=storage` |
+| `.github/workflows/deploy-staging.yml` | `burgonomics-7faa8` (`firebase.staging.json`) | `confirm_project`, `deploy_scope`, `petpooja_only` | refuses `burgonomics-prod`; an enabled Petpooja bridge requires its menu/order/cancel URLs (+ `PETPOOJA_STOCK_URL` when stock push is on) |
+| `.github/workflows/deploy-hosting.yml` | `burgonomics-prod` hosting only | `confirm_project`, `customer_ref`, `partner_ref` (both default `main`) | builds both publish dirs, validates AASA/assetlinks, records the resolved commit ids in the job summary, then `--only hosting` |
+| `.github/workflows/android-release-aab.yml` | signed AAB artifacts | `app`, `ref`, version inputs | artifact only — never uploads to Play |
+| `.github/workflows/root-guards.yml` | none (read-only) | — | `npm test` + `npm test --prefix shared`, credential-free |
+
+Every lane runs a credential-free guard job before any secret-bearing step.
+None of them relies on the `.firebaserc` default.
 
 ## 8. Debugging rules (why fallbacks were removed)
 
@@ -514,8 +597,8 @@ key is the approval gate, and secrets below are scoped to that environment):
 
 | Workflow | Trigger | Target | Fail-loud gates |
 |---|---|---|---|
-| `deploy-production.yml` | manual dispatch + `production` approval; type `burgonomics-prod` | `firebase.json`, `--project burgonomics-prod` (functions/firestore/both) | Target mismatch → exit 1. **Live keys**: `scripts/release/check-live-keys.mjs` exits 1 when `RAZORPAY_KEY_ID`/`RZP_LIVE_KEY_ID` is absent, not `rzp_live_*`, or mock-like, or when `RAZORPAY_KEY_SECRET`/`RAZORPAY_WEBHOOK_SECRET` (or `RZP_LIVE_*` aliases) are absent — no mock success, no deploy. `FIREBASE_SERVICE_ACCOUNT` absent → exit 1. |
-| `deploy-staging.yml` | manual dispatch + `staging` approval; type `burgonomics-7faa8` | `firebase.staging.json`, `--project burgonomics-7faa8` (hardcoded) | Target mismatch → exit 1; `burgonomics-prod` is refused unconditionally (`assert-project.mjs`). Staging never runs the live-key gate (test keys / opt-in mocks, §1e.3). |
+| `deploy-production.yml` | manual dispatch + `production` approval; type `burgonomics-prod` | `firebase.json`, `--project burgonomics-prod` (functions/firestore/both) | Credential-free `test` job first (deploy `needs` it). Target mismatch → exit 1. **Live keys**: `scripts/release/check-live-keys.mjs` exits 1 when `RAZORPAY_KEY_ID`/`RZP_LIVE_KEY_ID` is absent, not `rzp_live_*`, or mock-like, or when `RAZORPAY_KEY_SECRET`/`RAZORPAY_WEBHOOK_SECRET` (or `RZP_LIVE_*` aliases) are absent — no mock success, no deploy. `FIREBASE_SERVICE_ACCOUNT` absent → exit 1. |
+| `deploy-staging.yml` | manual dispatch + `staging` approval; type `burgonomics-7faa8` | `firebase.staging.json`, `--project burgonomics-7faa8` (hardcoded) | Credential-free `test` job first (deploy `needs` it). Target mismatch → exit 1; `burgonomics-prod` is refused unconditionally (`assert-project.mjs`). Staging never runs the live-key gate (test keys / opt-in mocks, §1e.3). |
 | `android-release-aab.yml` | manual dispatch (`app`: customer/partner/both, `ref` default `main`) | Signed AAB artifact per app (no Play upload) | `scripts/release/check-release-secrets.mjs` exits 1 naming each absent `RELEASE_KEYSTORE_BASE64`, `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_PASSWORD`, `RELEASE_KEY_ALIAS` in that app's `android-release-*` environment. No unsigned/debug fallback, no generated keystore. |
 
 Production lane notes: a CI checkout has no `functions/.env` (§2a), so the lane
@@ -526,3 +609,19 @@ with fixture/mock values. The lane ends with `GET /api/health` on
 `asia-south1-burgonomics-prod`. Staging ends with the same check on
 `burgonomics-7faa8`. The config split is unchanged: `firebase.json` is
 production-only (VPC connector), `firebase.staging.json` is staging-only.
+
+**Petpooja-only profile (`petpooja_only=true` dispatch input, both lanes):**
+brings the POS bridge live before payments KYC. The Razorpay live-key gate and
+the OTP requirement are skipped, `PETPOOJA_ONLY=true` is written, the Petpooja
+runtime knobs (`PETPOOJA_WEBHOOK_TOKENS`, `PETPOOJA_STOCK_PUSH_ENABLED`,
+`PETPOOJA_REQUIRE_REPLAY_HEADERS`, alert webhook URLs) propagate from the
+environment, and only the Petpooja functions deploy (`api`,
+`retryPetpoojaOrders`, `retryPetpoojaOrderCancels`,
+`alertPendingPetpoojaOrders`, `restoreSoldOutItems`). It requires an enabled,
+fully configured bridge and a functions-scoped deploy. `hourlyPetpoojaMenuSync`
+(the vendor-pull menu sync) is deliberately excluded from that list pending a
+vendor-confirmation decision — menu ingest arrives via the push webhook in
+this profile; the pull ships via a normal full functions deploy. The runtime
+serves only `/health` and `/petpooja/*` in this profile (everything else 503).
+`PETPOOJA_ENABLED` accepts the runtime spellings (`true/1/yes/on`,
+`false/0/no/off`, case/space-insensitive) in both lanes.

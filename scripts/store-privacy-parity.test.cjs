@@ -1,0 +1,223 @@
+"use strict";
+
+/**
+ * Hermetic guard: the store privacy tables in STORE_SUBMISSION_GUIDE.md §4 must
+ * match the two shipped Apple privacy manifests, per app, without mixing the
+ * Customer and Partner forms.
+ *
+ * Ground truth XML:
+ *   - burgonomics-foundation-core/ios/App/App/PrivacyInfo.xcprivacy (Customer)
+ *   - burgonomics-partner/ios/App/App/PrivacyInfo.xcprivacy        (Partner)
+ *
+ * Scope: read-only. `BURG_STORE_DOC_ROOT` lets the same file run against another
+ * checkout.
+ *
+ *   node --test scripts/store-privacy-parity.test.cjs
+ */
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const ROOT = process.env.BURG_STORE_DOC_ROOT || path.join(__dirname, "..");
+const read = (rel) => fs.readFileSync(path.join(ROOT, rel), "utf8");
+
+const GUIDE = "STORE_SUBMISSION_GUIDE.md";
+const CUSTOMER_MANIFEST = path.join(
+  "burgonomics-foundation-core",
+  "ios",
+  "App",
+  "App",
+  "PrivacyInfo.xcprivacy",
+);
+const PARTNER_MANIFEST = path.join(
+  "burgonomics-partner",
+  "ios",
+  "App",
+  "App",
+  "PrivacyInfo.xcprivacy",
+);
+
+/** Remove XML comments so prose examples never become parsed data. */
+function stripXmlComments(xml) {
+  return String(xml).replace(/<!--[\s\S]*?-->/g, "");
+}
+
+/**
+ * Return the balanced <array>...</array> block that follows
+ * `<key>${key}</key>` in plist text. Handles nested arrays inside the block.
+ */
+function arrayBlockAfterKey(xml, key) {
+  const keyToken = `<key>${key}</key>`;
+  const keyIndex = xml.indexOf(keyToken);
+  assert.notEqual(keyIndex, -1, `manifest missing key ${key}`);
+  const start = xml.indexOf("<array", keyIndex + keyToken.length);
+  assert.notEqual(start, -1, `manifest key ${key} has no following <array>`);
+
+  const tagRe = /<\/?array\s*>/g;
+  tagRe.lastIndex = start;
+  let depth = 0;
+  let match;
+  while ((match = tagRe.exec(xml))) {
+    if (match[0].startsWith("</")) {
+      depth -= 1;
+      if (depth === 0) return xml.slice(start, match.index + match[0].length);
+    } else {
+      depth += 1;
+    }
+  }
+  assert.fail(`unbalanced <array> block for key ${key}`);
+}
+
+/** Parse NSPrivacyCollectedDataType <string> values from a manifest. */
+function collectedDataTypes(manifestRelPath) {
+  const xml = stripXmlComments(read(manifestRelPath));
+  const block = arrayBlockAfterKey(xml, "NSPrivacyCollectedDataTypes");
+  const values = new Set();
+  const re =
+    /<key>NSPrivacyCollectedDataType<\/key>\s*<string>([^<]+)<\/string>/g;
+  for (const match of block.matchAll(re)) values.add(match[1].trim());
+  return { xml, block, values: [...values].sort() };
+}
+
+/** Slice a markdown section starting at heading up to the next `---` rule. */
+function sectionFromHeading(markdown, heading) {
+  const start = markdown.indexOf(heading);
+  assert.notEqual(start, -1, `guide missing heading: ${heading}`);
+  const after = markdown.slice(start + heading.length);
+  const rule = after.search(/\n---(?:\r?\n|$)/);
+  const body = rule === -1 ? after : after.slice(0, rule);
+  return heading + body;
+}
+
+/** Collected-data type tokens named in a markdown section. */
+function tokensInSection(section) {
+  const tokens = new Set();
+  for (const match of section.matchAll(/NSPrivacyCollectedDataType[A-Za-z]+/g)) {
+    tokens.add(match[0]);
+  }
+  return [...tokens].sort();
+}
+
+test("both app privacy manifests parse cleanly and disable tracking", () => {
+  for (const manifest of [CUSTOMER_MANIFEST, PARTNER_MANIFEST]) {
+    const { xml, values } = collectedDataTypes(manifest);
+    assert.ok(values.length > 0, `${manifest}: no collected data types parsed`);
+    assert.match(
+      xml,
+      /<key>NSPrivacyTracking<\/key>\s*<false\s*\/>/,
+      `${manifest}: NSPrivacyTracking must be false`,
+    );
+    assert.match(
+      xml,
+      /<key>NSPrivacyTrackingDomains<\/key>\s*<array\s*\/>|<key>NSPrivacyTrackingDomains<\/key>\s*<array>\s*<\/array>/,
+      `${manifest}: NSPrivacyTrackingDomains must be empty`,
+    );
+  }
+  assert.equal(
+    collectedDataTypes(CUSTOMER_MANIFEST).values.length,
+    11,
+    "Customer manifest is expected to declare 11 collected data types",
+  );
+  assert.equal(
+    collectedDataTypes(PARTNER_MANIFEST).values.length,
+    8,
+    // 9 -> 8 on 2026-12-17: PreciseLocation was removed from the Partner
+    // manifest (no location API in that app; the declared claim was unsupported).
+    "Partner manifest is expected to declare 8 collected data types",
+  );
+});
+
+test("Customer Apple privacy table covers every foundation PrivacyInfo.xcprivacy data type", () => {
+  const guide = read(GUIDE);
+  const section = sectionFromHeading(
+    guide,
+    "### Apple App Privacy Nutrition Labels — Customer app",
+  );
+  const manifest = collectedDataTypes(CUSTOMER_MANIFEST).values;
+  const inGuide = tokensInSection(section);
+
+  for (const value of manifest) {
+    assert.ok(
+      section.includes(value),
+      `${GUIDE}: Customer Apple table missing manifest data type ${value}`,
+    );
+  }
+  assert.deepEqual(
+    inGuide,
+    manifest,
+    `${GUIDE}: Customer Apple table must list exactly the manifest's data types`,
+  );
+});
+
+test("Partner Apple privacy table covers every partner PrivacyInfo.xcprivacy data type", () => {
+  const guide = read(GUIDE);
+  const section = sectionFromHeading(
+    guide,
+    "### Apple App Privacy Nutrition Labels — Partner app",
+  );
+  const manifest = collectedDataTypes(PARTNER_MANIFEST).values;
+  const inGuide = tokensInSection(section);
+
+  for (const value of manifest) {
+    assert.ok(
+      section.includes(value),
+      `${GUIDE}: Partner Apple table missing manifest data type ${value}`,
+    );
+  }
+  assert.deepEqual(
+    inGuide,
+    manifest,
+    `${GUIDE}: Partner Apple table must list exactly the manifest's data types`,
+  );
+  for (const forbidden of [
+    "NSPrivacyCollectedDataTypePhotosorVideos",
+    "NSPrivacyCollectedDataTypeOtherDataTypes",
+  ]) {
+    assert.ok(
+      !section.includes(forbidden),
+      `${GUIDE}: Partner Apple table must not declare Customer-only type ${forbidden}`,
+    );
+  }
+});
+
+test("the guide keeps Customer and Partner Play Data Safety forms separate and honest", () => {
+  const guide = read(GUIDE);
+  const customerHeading =
+    "### Google Play Data Safety Form Responses — Customer app (`com.burgonomics`)";
+  const partnerHeading =
+    "### Google Play Data Safety Form Responses — Partner app (`com.burgonomics.partner`)";
+  assert.ok(guide.includes(customerHeading), `${GUIDE}: missing Customer Play form heading`);
+  assert.ok(guide.includes(partnerHeading), `${GUIDE}: missing Partner Play form heading`);
+
+  const partnerSection = sectionFromHeading(guide, partnerHeading);
+  for (const required of [
+    "staff account sign-in",
+    "Staff account",
+    "customer order",
+    "NO",
+    "NOT collected",
+    "Do not add Photos & Videos to the Partner form",
+    "AD_ID",
+  ]) {
+    assert.ok(
+      partnerSection.toLowerCase().includes(required.toLowerCase()),
+      `${GUIDE}: Partner Play form missing required coverage: ${required}`,
+    );
+  }
+  assert.match(
+    partnerSection,
+    /Account Deletion \(Partner\)[\s\S]{0,600}\/legal\/delete-account[\s\S]{0,400}production URL/i,
+    `${GUIDE}: Partner Play form must reference the shipped /legal/delete-account page and live production URL`,
+  );
+  assert.match(
+    guide,
+    /Account Deletion Mechanism \(Customer\)[\s\S]{0,700}\/legal\/delete-account[\s\S]{0,500}production URL/i,
+    `${GUIDE}: Customer Play form must reference the shipped /legal/delete-account page and live production URL`,
+  );
+  assert.ok(
+    !/web request URL requirement is NOT yet satisfied/i.test(guide),
+    `${GUIDE}: stale claim that the Play deletion web page does not exist`,
+  );
+});

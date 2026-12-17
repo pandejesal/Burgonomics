@@ -276,6 +276,20 @@ test("malformed firebase.json and empty hosting FAIL loudly instead of throwing"
   }
 });
 
+test("hosting deploy lane sets TEAM_ID and validates before deploying (no unresolved-teamid allowance)", () => {
+  const workflowPath = path.join(REPO_ROOT_FALLBACK(), ".github", "workflows", "deploy-hosting.yml");
+  const yml = fs.readFileSync(workflowPath, "utf8");
+  assert.ok(yml.includes("TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}"), "hosting lane must set TEAM_ID from APPLE_TEAM_ID");
+  const validateAt = yml.indexOf("node scripts/validate-mobile-hosting.cjs");
+  const deployAt = yml.indexOf("firebase deploy --config firebase.json --project burgonomics-prod --only hosting");
+  assert.ok(validateAt !== -1 && deployAt !== -1 && validateAt < deployAt, "validator must gate the hosting deploy");
+  assert.ok(!yml.includes("validate-mobile-hosting.cjs --allow-unresolved-teamid"), "production hosting must fail on unresolved TEAMID");
+});
+
+function REPO_ROOT_FALLBACK() {
+  return path.resolve(__dirname, "..");
+}
+
 test("the real root firebase.json passes every structural guard", () => {
   // Structural only: the repo has no dist/mobile until someone builds, and the
   // published AASA still carries TEAMID, so those two FAIL rows are expected.

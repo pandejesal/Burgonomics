@@ -148,6 +148,12 @@ hosting targets via `.firebaserc`. **Rule: a staging deploy must never reference
 a `burgonomics-prod` resource** — no connector, NAT, IP, or hardcoded project id.
 Guard it with `npm run test:deploy-config` (`node --test scripts/firebase-deploy-config.test.mjs`).
 
+The manual production lane (`deploy-production.yml`) exposes the same surface
+through its `deploy_scope` input: `functions`, `firestore`, `storage` (rules
+only) or `both`. Hosting is its own lane (`deploy-hosting.yml`), never part of
+the functions deploy. The credential-free guard suites run with `npm test`
+(root) and `npm test --prefix shared`.
+
 ---
 
 ## 🛡️ Store Reviewer Demo Credentials

@@ -61,22 +61,33 @@ Each branch stores credentials under `branches/{branchId}.petpooja`:
 ## 5. Callback Trust Boundary and Remaining Exposure
 
 **Contract (vendor-confirmed, supersedes the old "no inbound credential"
-allowance):** Petpooja sends `Authorization: Bearer <token>` on every callback
-it POSTs to us, **one token for all outlets**. Our server compares it
-timing-safely (`timingSafeEqual`) against `PETPOOJA_WEBHOOK_SECRET`
-(`functions/src/config/env.ts` → `config.petpooja.webhookSecret`) in
-`verifyPetpoojaAuth` (`functions/src/core/middleware.ts`). That gate protects
+allowance):** Petpooja sends an unsigned bearer token on every callback it
+POSTs to us — `Authorization: Bearer <token>` or its production
+`x-petpooja-token` header (a presented Bearer always wins, so a wrong Bearer
+cannot be rescued by a valid header). Our server compares it timing-safely
+(`timingSafeEqual`) in `verifyPetpoojaAuth`
+(`functions/src/core/middleware.ts`). That gate protects
 `/petpooja/webhook`, `/petpooja/stockWebhook` and `/petpooja/menu-sync`.
+There is **no inbound HMAC**: the vendor does not sign callbacks, so no HMAC
+contract is assumed (and none is invented).
 
-- Missing, malformed, wrong-scheme (anything but `Bearer`) or non-matching
-  credentials are answered **HTTP 401 before the route handler runs**: no order,
-  KOT, stock or store write, and no review-queue row, is produced.
-- An unset/empty `PETPOOJA_WEBHOOK_SECRET` fails closed — every callback is
-  401'd. There is no mock bypass and no fallback to `PETPOOJA_APP_KEY`,
-  `content_key`, `x-petpooja-token`, `body.app_key`, the outbound
-  `access_token`/`app_secret`, or an HMAC signature. Petpooja does not sign
-  callbacks, so no HMAC contract is assumed (and none is invented).
-- Staging and production use the same variable name with their own value.
+- Missing, malformed, wrong-scheme or non-matching credentials are answered
+  **HTTP 401 before the route handler runs**: no order, KOT, stock or store
+  write, and no review-queue row, is produced.
+- **Per-outlet map is exclusive.** `PETPOOJA_WEBHOOK_TOKENS`
+  (`restID`→token JSON) lets outlets rotate independently: when configured,
+  the payload's restID must map to the presented token — the global secret
+  never authenticates an unmapped outlet or a restID-less payload, and one
+  outlet's token cannot authenticate another outlet's payload. Only while
+  the map is empty/unconfigured does the single shared
+  `PETPOOJA_WEBHOOK_SECRET` authenticate every outlet (backward-compatible
+  mode, warned once per process).
+- An unset/empty expected token fails closed — every callback is 401'd. There
+  is no mock bypass and no fallback to `PETPOOJA_APP_KEY`, `content_key`,
+  `body.app_key`, or the outbound `access_token`/`app_secret`. A malformed
+  `PETPOOJA_WEBHOOK_TOKENS` map also denies every callback (no silent fallback
+  to the global token).
+- Staging and production use the same variable names with their own values.
 
 **Exception, unchanged and by design:** Get Store Status — the documented bare
 `{"restID"}` body with no status key and no order reference — stays
@@ -97,10 +108,10 @@ request, no second status write); a repeat outside it re-applies idempotently
 field are distinct and are never dropped.
 
 Remaining exposure, deliberately: the Get Store Status read itself, and any
-holder of the single shared bearer token — one token for every outlet, so a
-leaked token is a fleet-wide credential rotation event, not a per-outlet one.
-Per-outlet tokens or a signed-callback contract would need a new vendor
-commitment; neither is claimed here.
+holder of a bearer token — in shared-token mode one leaked token is a
+fleet-wide rotation event; with the exclusive per-outlet map configured
+(above) a leak is scoped to its outlet. A signed-callback contract would need
+a new vendor commitment; none is claimed here.
 
 The regression owner is
 `functions/tests/petpooja.webhook-bearer-auth.test.ts` (with the handler-side
