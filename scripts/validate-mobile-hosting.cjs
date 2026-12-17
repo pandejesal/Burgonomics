@@ -369,15 +369,19 @@ function checkAssetLinks(report, target, publishDir, applicationId) {
     report.skipped(target, "assetlinks-package", "applicationId not found in android/app/build.gradle");
     return;
   }
-  const wrong = packages.filter((p) => p !== applicationId);
-  if (wrong.length > 0) {
+  // Both apps share the hosting origins, so a correct assetlinks.json lists
+  // BOTH packages (customer + partner). What matters for this site's app is
+  // that its own applicationId is present: App Links verification fails when
+  // the calling app has no matching statement, not when a sibling app the site
+  // also authorizes has one.
+  if (!packages.includes(applicationId)) {
     report.fail(
       target,
       "assetlinks-package",
-      `${wrong.join(", ")} != android applicationId ${applicationId} — App Links will not verify.`,
+      `${packages.join(", ")} does not include android applicationId ${applicationId} — App Links will not verify.`,
     );
   } else {
-    report.pass(target, "assetlinks-package", `package_name matches ${applicationId}`);
+    report.pass(target, "assetlinks-package", `package_name list includes ${applicationId}`);
   }
 }
 

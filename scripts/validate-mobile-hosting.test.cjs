@@ -240,6 +240,29 @@ test("assetlinks package_name that does not match applicationId FAILs", () => {
   }
 });
 
+test("assetlinks listing both apps (customer + partner) PASSes for each site", () => {
+  const fx = makeFixture({
+    assetlinks: [
+      {
+        relation: ["delegate_permission/common.handle_all_urls"],
+        target: { namespace: "android_app", package_name: "com.burgonomics", sha256_cert_fingerprints: ["AA"] },
+      },
+      {
+        relation: ["delegate_permission/common.handle_all_urls"],
+        target: { namespace: "android_app", package_name: "com.burgonomics.partner", sha256_cert_fingerprints: ["BB"] },
+      },
+    ],
+  });
+  try {
+    const findings = validate({ repoRoot: fx.root });
+    const hit = findings.filter((f) => f.check === "assetlinks-package" && f.level === "FAIL");
+    assert.equal(hit.length, 0, render(findings));
+    assert.ok(findings.some((f) => f.check === "assetlinks-package" && f.level === "PASS"));
+  } finally {
+    fx.cleanup();
+  }
+});
+
 test("legacy AASA shape (details[].appID + paths[]) is accepted, not reported empty", () => {
   // The partner site ships the pre-Team-ID-AASA format; iOS still honours it.
   const fx = makeFixture({
