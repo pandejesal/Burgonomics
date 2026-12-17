@@ -175,8 +175,8 @@ jobs:
             false|"") ;;
             *) echo "::error::petpooja_only input must be true or false"; exit 1 ;;
           esac
-          if [ "$petpooja_only" = "true" ] && [ "${DEPLOY_SCOPE}" = "firestore" ]; then
-            echo "::error::petpooja_only requires deploy_scope 'functions' or 'both' — refusing a firestore-only Petpooja-only deploy"
+          if [ "$petpooja_only" = "true" ] && { [ "${DEPLOY_SCOPE}" = "firestore" ] || [ "${DEPLOY_SCOPE}" = "storage" ]; }; then
+            echo "::error::petpooja_only requires deploy_scope 'functions' or 'both' — refusing a firestore-only or storage-only Petpooja-only deploy"
             exit 1
           fi
           if [ "$petpooja_only" != "true" ] && [ -z "${OTP_HMAC_SECRET:-}" ]; then

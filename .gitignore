@@ -4,6 +4,9 @@
 .swarm/
 .swarm-worktrees/
 .firebase/
+.session-evidence/
+.orchestration/
+.vera/
 ~/.local/
 **/opencode-nexus/
 

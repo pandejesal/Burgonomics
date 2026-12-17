@@ -1,7 +1,7 @@
 # SPEC: Deploy Cloud Functions Backend
 
 ## Problem Statement
-The Burgonomics Firebase project (`burgonomics-7faa8`) has **Firestore deployed and working** (delivery app reads/writes orders, menus, users directly), but **Cloud Functions are NOT deployed** (all endpoints return 404 across all regions).
+Two Firebase projects exist and are never interchangeable: **`burgonomics-prod`** is the production project this spec deploys Functions into, and **`burgonomics-7faa8`** is the staging/rehearsal twin (the `.firebaserc` default and the project the test customer build points at). Firestore is deployed and working on both (the delivery app reads/writes orders, menus and users), but **Cloud Functions are NOT deployed to `burgonomics-prod`** (its endpoints return 404 across all regions). Every command below names `--project burgonomics-prod` and `--config firebase.json` explicitly so a staging default can never receive a production deploy.
 
 ## Current State
 - ✅ Firestore: Deployed, rules active, delivery app functional
@@ -12,16 +12,16 @@ The Burgonomics Firebase project (`burgonomics-7faa8`) has **Firestore deployed 
 ## Domains Affected
 1. **Payments/Razorpay** - Payment order creation, verification, refunds, webhooks
 2. **POS/Petpooja** - Menu sync, order push, KOT webhooks, stock webhooks
-3. **Logistics/Porter** - Quote, booking, rebooking, cancellation, webhooks
-4. **Multi-provider Dispatch** - Borzo/Shadowfax/Porter routing, booking, webhooks
+3. **Logistics/Dispatch** - Borzo and Shadowfax quote, booking, rebooking, cancellation, webhooks, plus an in-house rider fallback (Porter is retired; its adapter serves legacy orders only)
+4. **Multi-provider Dispatch** - Borzo/Shadowfax routing (Porter retired), booking, webhooks
 5. **Delivery OTP** - OTP verification for delivery handover
-6. **Tickets/Loyalty** - Server-side resolution with loyalty/refund
+6. **Tickets** - Server-side ticket resolution with refund/credit handling (the loyalty ledger is retired)
 7. **Notifications/FCM** - Topic management, device token registration
 8. **Auth/Account** - Account deletion, staff invite, custom claims
 
 ## Deployment Prerequisites
-- [ ] `functions/.env` filled with REAL keys (see KEYS_REQUEST_FOR_BURGONOMICS.md)
-- [ ] `google-services.json` present in `functions/`
+- [ ] Firebase CLI signed in **as an account that can deploy to `burgonomics-prod`**: either `firebase login` (Application Default Credentials) on the operator machine, or `GOOGLE_APPLICATION_CREDENTIALS` pointing at a service-account key whose roles cover Cloud Functions, Firestore and Cloud Storage deploys (`firebase deploy --project burgonomics-prod` fails closed without one).
+- [ ] `functions/.env` filled with REAL keys (see `KEYS_REQUEST_FOR_BURGONOMICS.md`) — the bundle's `.env` is gitignored and CLI-injected at deploy time; `google-services.json` is not used by Functions and must not be added to `functions/`.
 - [ ] Firestore rules/indexes deployed (or deploy first)
 
 ## Deployment Commands
@@ -47,7 +47,7 @@ curl https://asia-south1-burgonomics-prod.cloudfunctions.net/api/health
 - [ ] `GET /api/health` returns 200 with `{"status":"healthy",...}`
 - [ ] `POST /api/payments/createPaymentOrder` accepts valid payload
 - [ ] `POST /api/petpooja/syncMenu` works for staff
-- [ ] `POST /api/porter/quote` returns fare quote
+- [ ] `POST /api/porter/quote` returns a quote for the legacy Porter adapter only (not a live dispatch lane)
 - [ ] `POST /api/dispatch/quote` returns multi-provider quotes
 - [ ] All webhook endpoints respond to provider callbacks
 - [ ] No `assertProductionKeys` errors in Functions logs

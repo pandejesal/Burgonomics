@@ -9,7 +9,7 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -411,23 +411,214 @@ test("REGRESSION: an /assets/** rule placed before \"**\" fails the ordering gua
   }
 });
 
-test("documented deploy commands always name --config and --project", () => {
-  const docs = [
-    "_config/deployment_strategy.md",
-    "PRODUCTION_RUNBOOK.md",
-    "PRODUCTION_LAUNCH_INPUTS.md",
-    "STORE_SUBMISSION_GUIDE.md",
-  ];
-  for (const doc of docs) {
-    const lines = readFileSync(path.join(ROOT, doc), "utf8").split(/\r?\n/);
-    lines.forEach((line, index) => {
-      // Only command lines (optionally indented in a fenced block); prose that
-      // mentions firebase deploy mid-sentence is not matched.
-      if (!/^\s*firebase deploy\b/.test(line)) return;
-      assert.match(line, /--config\s+\S+/, `${doc}:${index + 1} deploy command lacks --config`);
-      assert.match(line, /--project\s+\S+/, `${doc}:${index + 1} deploy command lacks --project`);
-    });
+/**
+ * W3-R7-F7: `.firebaserc` defaults to staging, so a bare `firebase deploy`
+ * ships production work to the staging project. The guard below used to read
+ * four hand-listed files and only lines that START with the command — the
+ * runbook's "Still open" item wrapped it in parentheses
+ * (`firebase deploy --only` / `firestore`), which slipped through. Scope is now
+ * every root *.md plus client-handover/**, and two command shapes are read:
+ *
+ *   1. fenced code-block commands, joined across `\` continuations;
+ *   2. imperative prose instructions ("0. Deploy … (`firebase deploy …`)").
+ *
+ * A mention inside a description or a warning ("a bare `firebase deploy` ships
+ * production work to staging") is prose, not a command, and must not fail.
+ */
+const DEPLOY_CALL = /\bfirebase\s+deploy\b/;
+const hasConfigAndProject = (text) => /--config\s+\S+/.test(text) && /--project\s+\S+/.test(text);
+
+/** Root-level *.md plus client-handover/**.md — the docs an operator copies from. */
+function markdownFiles(root) {
+  const found = [];
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    if (entry.isFile() && entry.name.endsWith(".md")) found.push(path.join(root, entry.name));
   }
+  const walk = (dir) => {
+    if (!existsSync(dir)) return;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.name.endsWith(".md")) found.push(full);
+    }
+  };
+  walk(path.join(root, "client-handover"));
+  return found.sort();
+}
+
+/** Problems for one document; exported via the fixture tests below. */
+function bareDeployProblems(name, text) {
+  const problems = [];
+  const lines = text.split(/\r?\n/);
+  let inFence = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (/^\s{0,3}(?:`{3,}|~{3,})/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) {
+      if (!/^\s*(?:\$\s+)?(?:sudo\s+)?firebase\s+deploy\b/.test(line)) continue;
+      let statement = line.trim();
+      let next = i;
+      while (/\\\s*$/.test(statement) && next + 1 < lines.length) {
+        next += 1;
+        statement += ` ${lines[next].trim()}`;
+      }
+      if (!hasConfigAndProject(statement)) {
+        problems.push(`${name}:${i + 1} fenced deploy command lacks --config/--project: ${statement.slice(0, 160)}`);
+      }
+      continue;
+    }
+    // Prose: only an imperative instruction is a copy-paste command.
+    const lead = line
+      .replace(/^\s*(?:[-*>]\s+|\d+[.)]\s+)+/, "")
+      .replace(/^[*_]{1,3}/, "")
+      .trim();
+    if (!/^(?:Deploy|Redeploy|Run|Re-run|Execute)(?:\s|:|$)/i.test(lead)) continue;
+    if (!DEPLOY_CALL.test(line)) continue;
+    let statement = line.trim();
+    let next = i;
+    while (!/[.:;]\s*$/.test(statement) && next + 1 < lines.length && lines[next + 1].trim() !== "") {
+      next += 1;
+      statement += ` ${lines[next].trim()}`;
+    }
+    if (!hasConfigAndProject(statement)) {
+      problems.push(`${name}:${i + 1} prose deploy instruction lacks --config/--project: ${statement.slice(0, 160)}`);
+    }
+  }
+  return problems;
+}
+
+test("every documented deploy command names --config and --project (root docs + client-handover)", () => {
+  const files = markdownFiles(ROOT);
+  assert.ok(files.length >= 20, `expected the operator docs to be scanned, found ${files.length}`);
+  const problems = files.flatMap((file) =>
+    bareDeployProblems(path.relative(ROOT, file).replace(/\\/g, "/"), readFileSync(file, "utf8")),
+  );
+  assert.deepEqual(problems, [], `bare firebase deploy found:\n${problems.join("\n")}`);
+});
+
+test("REGRESSION: a bare deploy in a fenced block or an imperative sentence fails", () => {
+  const doc = [
+    "Deploy the rules:",
+    "",
+    "```bash",
+    "firebase deploy --only firestore",
+    "```",
+    "",
+    "0. Deploy `firestore.rules` (`firebase deploy --only",
+    "   firestore`) before the next order arrives.",
+  ].join("\n");
+  const problems = bareDeployProblems("fixture.md", doc);
+  assert.equal(problems.length, 2, problems.join("\n"));
+});
+
+test("an explanatory mention of a bare firebase deploy is prose, not a command", () => {
+  const doc = [
+    "A bare `firebase deploy` ships production work to staging, so never run it.",
+    "",
+    "**`firebase deploy --only functions:api` ships the WHOLE functions bundle.**",
+    "",
+    "> `firebase deploy` reports indexes as deployed while their builds are still running.",
+  ].join("\n");
+  assert.deepEqual(bareDeployProblems("fixture.md", doc), []);
+});
+
+// --- factory-configuration truth (W3-R7-F2 / F3) -----------------------------
+
+/**
+ * W3-R7-F2: the runtime has no `defineSecret`, no `runWith({ secrets })` and no
+ * Secret Manager binding — `functions/src/config/env.ts` reads plain
+ * `process.env`, and the CLI injects `functions/.env` at deploy time. A doc
+ * that points an operator at "Secret Manager" sends them to a vault the code
+ * never reads.
+ */
+const SERVER_SECRET_KEYS = [
+  "RAZORPAY_KEY_SECRET",
+  "PETPOOJA_APP_KEY",
+  "PETPOOJA_APP_SECRET",
+  "PORTER_API_KEY",
+  "BORZO_API_KEY",
+  "SHADOWFAX_API_KEY",
+];
+
+function secretTargetProblems(doc) {
+  const problems = [];
+  const rows = doc.split(/\r?\n/).filter((line) => /^\|\s*`[A-Z0-9_]+`\s*\|/.test(line));
+  for (const key of SERVER_SECRET_KEYS) {
+    const row = rows.find((line) => line.includes(`\`${key}\``));
+    if (!row) {
+      problems.push(`${key}: no environment-variable table row`);
+      continue;
+    }
+    const target = (row.split("|")[2] ?? "").trim();
+    if (/secret manager/i.test(target)) {
+      problems.push(`${key}: documented as Secret Manager, but the runtime reads dotenv (no defineSecret)`);
+    }
+    if (!/functions\/\.env/.test(target)) {
+      problems.push(`${key}: target is not functions/.env`);
+    }
+  }
+  const razorpay = rows.find((line) => line.includes("`RAZORPAY_KEY_SECRET`")) ?? "";
+  if (/\broute\b/i.test(razorpay)) problems.push("RAZORPAY_KEY_SECRET still describes the retired Route API");
+  if (!/no\s+`?defineSecret`?/i.test(doc)) {
+    problems.push("the doc must state that the bundle has no defineSecret binding");
+  }
+  return problems;
+}
+
+test("server secrets are documented as dotenv-injected, never as Secret Manager", () => {
+  const doc = readFileSync(path.join(ROOT, "_config/deployment_strategy.md"), "utf8");
+  const problems = secretTargetProblems(doc);
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+test("REGRESSION: a Secret Manager target for a server key fails the secret-target guard", () => {
+  const doc = readFileSync(path.join(ROOT, "_config/deployment_strategy.md"), "utf8").replace(
+    /\| `RAZORPAY_KEY_SECRET` \| `functions\/\.env` \|/,
+    "| `RAZORPAY_KEY_SECRET` | Secret Manager |",
+  );
+  const problems = secretTargetProblems(doc);
+  assert.ok(problems.some((p) => /Secret Manager/.test(p)), problems.join("\n"));
+});
+
+/**
+ * W3-R7-F3: the factory configuration still prescribed Porter dispatch, Razorpay
+ * Route splits/linked accounts and a Grill Coins loyalty ledger. All three are
+ * retired (Route 2026-11-30, loyalty 2026-11-20, Porter replaced by
+ * Borzo/Shadowfax/in-house). The words may survive only next to a retirement
+ * note — never as the current architecture.
+ */
+const RETIRED_CAPABILITY_DOCS = ["_config/architecture_overview.md", "_config/project_context.md"];
+const RETIREMENT_NOTE = /\b(retired|retirement|decommission\w*|no longer|legacy|not part of|replaced by|sunset)\b/i;
+
+function retiredCapabilityProblems(name, text) {
+  const problems = [];
+  text.split(/\r?\n/).forEach((line, index) => {
+    if (!/\b(Porter|Route|loyalty|Grill\s?Coins)\b/i.test(line)) return;
+    if (RETIREMENT_NOTE.test(line)) return;
+    problems.push(`${name}:${index + 1} states a retired capability as current: ${line.trim().slice(0, 140)}`);
+  });
+  return problems;
+}
+
+test("factory config names retired capabilities only as retired", () => {
+  const problems = RETIRED_CAPABILITY_DOCS.flatMap((doc) =>
+    retiredCapabilityProblems(doc, readFileSync(path.join(ROOT, doc), "utf8")),
+  );
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+test("REGRESSION: a current Porter/Route/loyalty claim fails the retirement guard", () => {
+  const doc = [
+    "- **Logistics**: Porter API (real-time bike courier quotes & dispatch).",
+    "- **Payment Gateway**: Razorpay PG + Razorpay Route (automated royalty splits).",
+    "- Earn loyalty points on every order.",
+  ].join("\n");
+  assert.equal(retiredCapabilityProblems("fixture.md", doc).length, 3);
+  // "Router" is a package name, not the Razorpay Route rail.
+  assert.deepEqual(retiredCapabilityProblems("fixture.md", "- Built with TanStack Router."), []);
 });
 
 test("the functions npm deploy script names the production config and project", () => {

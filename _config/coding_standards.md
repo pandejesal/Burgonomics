@@ -14,7 +14,7 @@
 ## 2. Server State & Data Boundaries
 - **Client Data Fetching**: TanStack Query (`useQuery`, `useMutation`) or realtime Firestore listeners (`onSnapshot`) with strict unmount cleanup.
 - **Never fetch in raw useEffect**: Avoid unmanaged `useEffect` data fetching loops.
-- **Zod Validation at Boundaries**: All API inputs, Cloud Function parameters, and webhook payloads (Razorpay, Petpooja, Porter) must be validated using Zod.
+- **Zod Validation at Boundaries**: All API inputs, Cloud Function parameters, and webhook payloads (Razorpay, Petpooja, Borzo, Shadowfax; Porter legacy only) must be validated using Zod.
 
 ---
 
@@ -30,7 +30,7 @@
 ## 4. Backend Cloud Functions v2 Standards
 - Cloud Functions located in root `/functions`.
 - Functions must be idempotent: Use `orderId` or `event.id` as deduplication keys.
-- Secret management: Never commit private API keys. Use Firebase Secret Manager (`defineSecret`).
+- Secret management: Never commit private API keys. Runtime secrets live in the gitignored `functions/.env` and are injected as plain environment variables by the Firebase CLI at deploy time (`process.env`; no `defineSecret`/`runWith({ secrets })` in this bundle — see `_config/deployment_strategy.md` §3).
 - Error handling: Graceful error snapshots written to `dev_error_snapshots/{id}` with technical stack traces for developer inspection.
 
 ## 5. Cross-Account, Payment and Release Invariants

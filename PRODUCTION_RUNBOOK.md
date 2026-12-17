@@ -495,8 +495,9 @@ None of them relies on the `.firebaserc` default.
 - KOT numeric callback codes (community consensus + in-repo simulation agree).
 
 **Still open:**
-0. Deploy `firestore.rules` + `firestore.indexes.json` (`firebase deploy --only
-   firestore`) — the `products` staff-write rule with the price guard and all
+0. Deploy `firestore.rules` + `firestore.indexes.json`:
+   `firebase deploy --config firebase.json --project burgonomics-prod --only firestore`
+   — the `products` staff-write rule with the price guard and all
    new composites only take effect after deploy.
 1. ~~Menu pipeline~~ DONE 2026-09-04: canonical `products` collection (server
    writes with `branchId` + `restId`; Partner reads by `branchId`, Delivery by

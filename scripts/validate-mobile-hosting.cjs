@@ -12,9 +12,13 @@
  * configs are checked — `firebase.json` (production) and
  * `firebase.staging.json` when present — so the staging twin cannot drift.
  *
- * It is deliberately NOT wired into `firebase deploy`, `mac-build.sh`, or any
- * workflow: a local Xcode archive must stay possible on a borrowed Mac while
- * the published AASA still carries a `TEAMID.` placeholder.
+ * It is deliberately NOT wired into `firebase deploy` or `mac-build.sh`: a
+ * local Xcode archive must stay possible on a borrowed Mac while the published
+ * AASA still carries a `TEAMID.` placeholder (that local path passes
+ * --allow-unresolved-teamid). It IS a required gate in the production hosting
+ * lane: `.github/workflows/deploy-hosting.yml` runs it with no flag after the
+ * mobile build and before `firebase deploy --only hosting`, so a placeholder
+ * AASA or a missing assetlinks file cannot ship.
  *
  *   node scripts/validate-mobile-hosting.cjs
  *   node scripts/validate-mobile-hosting.cjs --allow-unresolved-teamid

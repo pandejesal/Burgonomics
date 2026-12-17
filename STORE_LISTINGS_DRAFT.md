@@ -55,7 +55,8 @@ a refund fight after launch.
   Delivery orders are prepaid through Razorpay's secure checkout. Takeaway
   and dine-in orders can be paid in cash at the counter. Delivery is free on
   food orders of Rs.300 or more; below that the checkout shows the courier
-  quote. Prices are in Indian Rupees and include GST at 5%.
+  quote. Prices are in Indian Rupees; 5% GST (CGST 2.5% + SGST 2.5%) is added
+  at checkout on food and packaging, not on delivery.
 
   CANCELLATIONS AND REFUNDS
   You can cancel from the app while your order is being prepared or earlier,
@@ -80,7 +81,7 @@ a refund fight after launch.
   | "reach the store or support from the order screen" | `RiderContactCard` "Call store" and the support ticket path (this package fixed the dead Call-store button). |
   | cancellation window | `functions/src/modules/orders/customerCancel.ts` — PREPARING or earlier, no rider assigned. Copy matches the server, not the old FAQ. |
   | "refunded to the method you paid with" | `cancelRefundObligation.ts` queues one human-approved refund, then Razorpay returns to the original method. |
-  | "GST at 5%" | Pricing config + the terms page; CGST 2.5% + SGST 2.5%. |
+  | "5% GST added at checkout" | Pricing config + the terms page; 5% is **exclusive** (owner decision 2026-12-16) — CGST 2.5% + SGST 2.5% are added on food and packaging only, never on the delivery fee. The old "prices include GST" wording was wrong and must not return. |
 
 - **Category:** Food & Drink. **Tags:** Food & Drink, Shopping.
 - **Graphics:** `[NEEDS: app icon 512×512, feature graphic 1024×500, ≥4 phone screenshots]`

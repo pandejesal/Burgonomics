@@ -141,7 +141,8 @@ sandbox payment: none of those exist in the app.
   Delivery orders are prepaid through Razorpay's secure checkout. Takeaway
   and dine-in orders can be paid in cash at the counter. Delivery is free on
   food orders of Rs.300 or more; below that the checkout shows the courier
-  quote. Prices are in Indian Rupees and include GST at 5%.
+  quote. Prices are in Indian Rupees; 5% GST (CGST 2.5% + SGST 2.5%) is added
+  at checkout on food and packaging, not on delivery.
 
   CANCELLATIONS AND REFUNDS
   You can cancel from the app while your order is being prepared or earlier,

@@ -122,6 +122,42 @@ test("the launch scope the owner decided is stated, not implied", () => {
   assert.match(listings, /prepaid/i, "the listings must state that delivery is prepaid");
 });
 
+/**
+ * W3-R7-F1: the owner's 2026-12-16 decision made GST **exclusive**. Menu prices
+ * are pre-GST; 5% (CGST 2.5% + SGST 2.5%) is added at checkout on food and
+ * packaging and never on delivery. Both paste-ready blocks still said "prices
+ * include GST at 5%", which under-quotes every order by the tax amount — a
+ * store-listing claim a reviewer (or a customer) can act on. The guard below
+ * fails if any paste-ready listing block claims inclusive prices again.
+ */
+test("paste-ready copy quotes GST as exclusive, added at checkout", () => {
+  const pasteBlocks = (text) =>
+    [...text.matchAll(/```markdown\n([\s\S]*?)```/g)].map((match) => match[1]);
+  const blocks = [
+    ...pasteBlocks(read(LISTINGS)).map((block) => [LISTINGS, block]),
+    ...pasteBlocks(read(GUIDE)).map((block) => [GUIDE, block]),
+  ];
+  assert.ok(blocks.length >= 3, "expected the paste-ready listing blocks in both docs");
+
+  const GST_INCLUSIVE = /include[sd]?\s+GST|GST[-\s]inclusive|inclusive of GST/i;
+  const GST_EXCLUSIVE = /5%\s+GST\s+\(CGST 2\.5%\s*\+\s*SGST 2\.5%\)\s+is added\s+at checkout/i;
+  const PRICES_GST = /GST|Indian Rupees|Rs\.\d/;
+  let pricingBlocks = 0;
+  for (const [name, block] of blocks) {
+    assert.ok(!GST_INCLUSIVE.test(block), `${name}: a paste block still claims GST-inclusive prices`);
+    // The partner block is an internal-ops listing and states no prices; every
+    // block that talks about money must carry the exclusive-GST sentence.
+    if (!PRICES_GST.test(block)) continue;
+    pricingBlocks += 1;
+    assert.match(
+      block,
+      GST_EXCLUSIVE,
+      `${name}: a paste block must state that 5% GST (CGST 2.5% + SGST 2.5%) is added at checkout`,
+    );
+  }
+  assert.ok(pricingBlocks >= 2, "expected the customer paste blocks to state pricing + GST");
+});
+
 test("every remaining claim is marked as verified or as needing a human", () => {
   const listings = read(LISTINGS);
   const needs = (listings.match(/\[NEEDS: /g) || []).length;

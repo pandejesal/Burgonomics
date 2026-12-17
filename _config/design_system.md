@@ -120,7 +120,7 @@ source is installed or accepted**. Current candidate/gate evidence is in the
 1. **La Pino'z Brand Header (`LaPinozHeader.tsx`)**:
    - Full-bleed Forest Green header (`#0E4825`) with bottom curve (`rounded-b-3xl`).
    - Integrated Segmented Switch (`[ 🛵 Delivery | 🛍️ Takeaway | 🍽️ Dine-In ]`).
-   - Location selector pill, loyalty coins badge, and white search pill (magnifier only, no mic).
+   - Location selector pill and white search pill (magnifier only, no mic). (Loyalty coins / Grill Coins are retired — do not render a coins badge.)
 2. **Explore Menu 3-Column Grid (`CategoryGrid.tsx`)**:
    - 3-column cards with circular food imagery (`64px`), 2px green ring, bold category name, and item count.
 3. **1-Tap Bestseller & Product Cards (`BestSellerCard.tsx`)**:
@@ -129,9 +129,9 @@ source is installed or accepted**. Current candidate/gate evidence is in the
 4. **Floating Mini-Cart Bar (`FloatingCartBar.tsx`)**:
    - Slides up above the 4 bottom tabs whenever `cart.itemCount > 0`.
 5. **Single-Page Structured Checkout (`src/routes/checkout.tsx`)**:
-   - Top-to-bottom card architecture: Fulfillment details → Review with notes → Coupons & Loyalty points → Itemized bill with 5% GST → Razorpay / Cash → Sticky Place Order CTA.
+   - Top-to-bottom card architecture: Fulfillment details → Review with notes → Coupons & Offers → Itemized bill with 5% GST (exclusive, added at checkout) → Razorpay / Cash → Sticky Place Order CTA.
 6. **Animated Live Order Tracker (`VisualOrderTracker.tsx`)**:
-   - Preparation milestone animation, dynamic ETA countdown, 4-digit Pickup PIN, Porter live driver card, and 1-tap Call Restaurant button.
+   - Preparation milestone animation, dynamic ETA countdown, 4-digit Pickup PIN, live rider card (Borzo/Shadowfax/in-house dispatch; Porter retired), and 1-tap Call Restaurant button.
 
 ---
 

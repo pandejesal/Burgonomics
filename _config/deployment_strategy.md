@@ -62,7 +62,22 @@ The config split is pinned by `npm run test:deploy-config` (`scripts/firebase-de
 | `VITE_FIREBASE_API_KEY` | Client App | Firebase Web Client API Key |
 | `VITE_FIREBASE_PROJECT_ID` | Client App | Firebase Project ID (`burgonomics-prod` production, `burgonomics-7faa8` staging — never mix) |
 | `RAZORPAY_KEY_ID` | Functions / Client | Razorpay Public Key |
-| `RAZORPAY_KEY_SECRET` | Secret Manager | Razorpay Secret Key for HMAC & Route API |
-| `PETPOOJA_APP_KEY` | Secret Manager | Petpooja API Key |
-| `PETPOOJA_APP_SECRET` | Secret Manager | Petpooja API Secret |
-| `PORTER_API_KEY` | Secret Manager | Porter Logistics API Key |
+| `RAZORPAY_KEY_SECRET` | `functions/.env` | Razorpay Secret Key for HMAC verification |
+| `PETPOOJA_APP_KEY` | `functions/.env` | Petpooja API Key |
+| `PETPOOJA_APP_SECRET` | `functions/.env` | Petpooja API Secret |
+| `PORTER_API_KEY` | `functions/.env` | Porter Logistics API Key (retired lane; the adapter is kept for legacy orders only) |
+| `BORZO_API_KEY` | `functions/.env` | Borzo dispatch API key |
+| `BORZO_WEBHOOK_SECRET` | `functions/.env` | Borzo webhook signature secret |
+| `SHADOWFAX_API_KEY` | `functions/.env` | Shadowfax dispatch API key |
+| `SHADOWFAX_WEBHOOK_SECRET` | `functions/.env` | Shadowfax webhook signature secret |
+
+**How the values reach the runtime.** `functions/src/config/env.ts` reads plain
+`process.env`; there is no `defineSecret`, no `runWith({ secrets })` and no
+Firebase Secret Manager binding anywhere in the functions bundle. The values
+live in `functions/.env` (gitignored and excluded from the upload bundle by
+`functions.ignore`), and the Firebase CLI reads that file locally at deploy time
+and injects the entries as function environment variables. A deploy from a
+checkout without `functions/.env` therefore ships zero variables — copy the file
+first and look for `Loaded environment variables from functions\.env` in the CLI
+output. Never move these into Secret Manager without also adding `defineSecret`
+wiring; the code would not read it.

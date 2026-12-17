@@ -1,4 +1,4 @@
-# Backend (Firebase functions/) CI â€” R16 backend CI placement repair, 2026-10-13.
+# Backend (Firebase functions/) CI — R16 backend CI placement repair, 2026-10-13.
 #
 # Why this file exists at the repo root: GitHub Actions only discovers workflows
 # under the repository-root .github/workflows/ directory. The pre-existing
@@ -149,9 +149,12 @@ jobs:
       - name: Install Firebase CLI
         run: npm install --global firebase-tools@15.34.2
 
-      # Runs all sixteen emulator suites in one emulator boot (firebase.json lives
-      # at the repo root; the script passes --config ../firebase.json). Demo
-      # project id only - no credentials, no production access.
+      # Runs every emulator suite named in `test:firestore-rules:all` (22 suites
+      # in one emulator boot as of 2026-12-17; the script's own file list is the
+      # source of truth — `tests/ci.functions-workflow.test.ts` fails if one is
+      # orphaned). firebase.json lives at the repo root; the script passes
+      # --config ../firebase.json. Demo project id only - no credentials, no
+      # production access.
       - name: Rules suites (all emulator lanes)
         run: npm run test:firestore-rules:all
         working-directory: functions
@@ -199,7 +202,7 @@ jobs:
 
       # Boots only storage+firestore (the rules call firestore.get for staff
       # tokens) against --project demo-burgonomics-storage-rules, then runs the
-      # 14-assertion suite with STORAGE_EMULATOR_HOST exported by the emulator.
+      # 20-test suite with STORAGE_EMULATOR_HOST exported by the emulator.
       - name: Storage rules suite (emulator)
         run: npm run test:storage-rules
         working-directory: functions
