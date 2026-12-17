@@ -278,10 +278,9 @@ function auditPartner(site, problems) {
   for (const path of PARTNER_ROUTES) problems.push(...statusProblems(site, path));
   auditCsp(site, "/", problems);
   auditAssociation(site, ASSETLINKS, { packageName: "com.burgonomics.partner" }, problems);
-  const aasa = site.pages?.[AASA];
-  if (aasa && !aasa.error && aasa.status === 200) {
-    auditAssociation(site, AASA, { appIdSuffix: ".com.burgonomics.partner" }, problems);
-  }
+  // Unconditional, exactly like the customer audit: a missing/unreachable
+  // partner AASA must fail the lane, not silently pass (W6-R7-F1).
+  auditAssociation(site, AASA, { appIdSuffix: ".com.burgonomics.partner" }, problems);
 }
 
 /**

@@ -35,6 +35,7 @@ const stripComments = (text) =>
 const CODE = {
   deployHosting: stripComments(readWorkflow("deploy-hosting.yml")),
   deployProduction: stripComments(readWorkflow("deploy-production.yml")),
+  deployStaging: stripComments(readWorkflow("deploy-staging.yml")),
   functionsCi: stripComments(readWorkflow("functions-ci.yml")),
   harnessGate: stripComments(readWorkflow("customer-emulator-harness-gate.yml")),
 };
@@ -177,6 +178,59 @@ test("REGRESSION: an unconditional live-key gate would be rejected", () => {
   ].join("\n");
   const condition = /if:\s*(\$\{\{[^\n]+\}\})/.exec(fixture)?.[1] ?? "";
   assert.doesNotMatch(condition, FUNCTIONS_SCOPE, "fixture must model the pre-fix unconditional gate");
+});
+
+/**
+ * W6-R7-F11: staging's functions/.env writer was unconditional, so a
+ * firestore-only or storage-only rules deploy demanded OTP_HMAC_SECRET and a
+ * complete Petpooja configuration it would never read. It must be
+ * functions-scoped exactly like production, while the petpooja_only scope
+ * guard stays a separate, always-reachable step (a rules-only
+ * petpooja_only dispatch must be refused, not silently skipped).
+ */
+test("the staging .env writer is functions-scoped with an always-reachable petpooja guard", () => {
+  const writer = stepNamed(CODE.deployStaging, "Functions env gate + write functions/.env");
+  assert.ok(writer, "staging env writer missing");
+  assert.match(writer, /OTP_HMAC_SECRET/, "the staging OTP gate must stay in the writer");
+  const condition = /if:\s*(\$\{\{[^\n]+\}\})/.exec(writer)?.[1] ?? "";
+  assert.match(condition, FUNCTIONS_SCOPE, "staging env writer must run only for functions/both scopes");
+
+  const scopeGuard = stepNamed(CODE.deployStaging, "Petpooja-only profile requires a functions deploy");
+  assert.ok(scopeGuard, "staging petpooja_only scope guard missing");
+  assert.match(scopeGuard, /if:\s*\$\{\{\s*inputs\.petpooja_only\s*\}\}/);
+  assert.doesNotMatch(scopeGuard, FUNCTIONS_SCOPE, "the scope guard must never be functions-gated itself");
+  assert.ok(
+    CODE.deployStaging.indexOf(scopeGuard) < CODE.deployStaging.indexOf(writer),
+    "the petpooja_only scope guard must run before the staging env writer",
+  );
+
+  // Typed-target and service-account gates stay unconditional for every scope.
+  for (const name of ["Assert typed target is burgonomics-7faa8", "Firebase service-account gate"]) {
+    const block = stepNamed(CODE.deployStaging, name);
+    assert.ok(block, `staging gate missing: ${name}`);
+    assert.doesNotMatch(block, /\n\s+if:/, `${name} must run for every deploy_scope`);
+  }
+
+  // The rules-only deploy path must not touch Razorpay/OTP/Petpooja env at all.
+  const deploy = stepNamed(CODE.deployStaging, "Deploy (hardcoded staging project + staging config");
+  assert.ok(deploy, "staging deploy step missing");
+  const firestoreCase = deploy
+    .split("\n")
+    .filter((line) => /^\s+firestore\)/.test(line))
+    .join("\n");
+  assert.match(firestoreCase, /firebase deploy --config firebase\.staging\.json --project burgonomics-7faa8 --only firestore/);
+  assert.doesNotMatch(firestoreCase, /RAZORPAY|OTP_HMAC|PETPOOJA_/i);
+});
+
+test("REGRESSION: an unconditional staging .env writer is rejected", () => {
+  const fixture = [
+    "      - name: Functions env gate + write functions/.env",
+    "        run: |",
+    "          printf 'OTP_HMAC_SECRET=%s\\n' \"$OTP_HMAC_SECRET\" > functions/.env",
+  ].join("\n");
+  const block = fixture;
+  const condition = /if:\s*(\$\{\{[^\n]+\}\})/.exec(block)?.[1] ?? "";
+  assert.doesNotMatch(condition, FUNCTIONS_SCOPE, "fixture must model the pre-fix unconditional staging writer");
 });
 
 // --- W5-R2-F1 / F3 ---------------------------------------------------------

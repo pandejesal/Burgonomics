@@ -490,3 +490,49 @@ test("the checklist's partner upload points at code3 / 2026-12-17", () => {
   );
 });
 
+/**
+ * W6-R7-F13: `client-handover/ANDROID_APK_HANDOVER.md` presented the
+ * 2026-11-29 TESTED APK as "the final Android build" with no supersession
+ * notice, so a human could still send a two-build-old APK (and a customer one
+ * with no production counterpart). The page must open with a HISTORICAL banner
+ * that names the current partner production build and the staging-only
+ * customer build.
+ */
+const APK_HANDOVER = path.join("client-handover", "ANDROID_APK_HANDOVER.md");
+
+function apkHandoverProblems(text) {
+  const problems = [];
+  const head = text.slice(0, 1200);
+  if (!/HISTORICAL|SUPERSEDED/i.test(head)) {
+    problems.push("opens without a HISTORICAL/SUPERSEDED banner");
+  }
+  if (!/release-builds\/2026-12-17\/burgonomics-partner-ANDROID-PRODUCTION-v1\.0\.1-code3\.aab/.test(head)) {
+    problems.push("banner does not name the current partner code3 production AAB");
+  }
+  if (!/2026-12-16/.test(head) || !/STAGING|do NOT upload|do not upload/i.test(head)) {
+    problems.push("banner does not name the 2026-12-16 customer build as staging-only / not to upload");
+  }
+  if (/\bfinal Android build\b|\bFINAL Android build\b/i.test(text)) {
+    problems.push("still calls the 29 Nov APK 'the final Android build'");
+  }
+  return problems;
+}
+
+test("the 29 Nov APK handover is marked historical and points at the current builds", () => {
+  const text = read(APK_HANDOVER);
+  assert.deepEqual(apkHandoverProblems(text), [], apkHandoverProblems(text).join("\n"));
+});
+
+test("REGRESSION: the old unmarked 'final build' handover is rejected", () => {
+  const stale = [
+    "# Android APK handover — send to the Burgonomics tester",
+    "",
+    "## Send THIS file (tested on an Android 14 emulator)",
+    "",
+    "Burgonomics final Android build for your phone",
+  ].join("\n");
+  const problems = apkHandoverProblems(stale);
+  assert.ok(problems.some((p) => /HISTORICAL/.test(p)), problems.join("\n"));
+  assert.ok(problems.some((p) => /final Android build/.test(p)), problems.join("\n"));
+});
+

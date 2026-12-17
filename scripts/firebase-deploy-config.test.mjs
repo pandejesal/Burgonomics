@@ -752,7 +752,18 @@ test("REGRESSION: a Secret Manager target for a server key fails the secret-targ
  * Borzo/Shadowfax/in-house). The words may survive only next to a retirement
  * note — never as the current architecture.
  */
-const RETIRED_CAPABILITY_DOCS = ["_config/architecture_overview.md", "_config/project_context.md", "README.md"];
+const RETIRED_CAPABILITY_DOCS = [
+  "_config/architecture_overview.md",
+  "_config/project_context.md",
+  "README.md",
+  // W6-R7-F3/F4/F6: the WhatsApp handover, the workspace entrypoints and the
+  // backend README still sold Route linked accounts, Porter dispatch and a
+  // Grill-Coins loyalty programme as current capabilities.
+  "CONTEXT.md",
+  "AGENTS.md",
+  "functions/README.md",
+  "client-handover/FINAL_WHATSAPP_MESSAGE.md",
+];
 const RETIREMENT_NOTE = /\b(retired|retirement|decommission\w*|no longer|legacy|not part of|replaced by|sunset)\b/i;
 
 function retiredCapabilityProblems(name, text) {
@@ -784,28 +795,54 @@ test("REGRESSION: a current Porter/Route/loyalty claim fails the retirement guar
 });
 
 /**
- * W5-R7-F11: the README is the repo's front door and used absolute
+ * W5-R7-F11 / W6-R7-F5: the entrypoint docs used absolute
  * `file:///c:/Users/DELL/...` links (broken for every other operator and the
- * Git host) plus the gitignored, local-only `CLIENT_HANDOVER_AND_KEYS.md`
- * presented as the master handover doc. Relative links to tracked files only.
+ * Git host). Every markdown link in the entrypoint set must be relative to its
+ * own file and resolve to a tracked path. The local-only, gitignored
+ * CLIENT_HANDOVER_AND_KEYS.md is not part of the set.
  */
-test("README links are relative and every target exists (no file:// URLs)", () => {
-  for (const doc of ["README.md", "functions/README.md"]) {
-    const text = readFileSync(path.join(ROOT, doc), "utf8");
-    assert.doesNotMatch(text, /file:\/\/\//i, `${doc}: absolute file:/// link is back`);
-
-    const targets = [...text.matchAll(/\[[^\]]*\]\(([^)]+)\)/g)].map((match) => match[1].trim());
-    assert.ok(targets.length > 0, `${doc}: expected relative links`);
-    for (const raw of targets) {
-      if (/^(?:https?:|mailto:|#)/i.test(raw)) continue;
-      const target = decodeURI(raw.split("#")[0]);
-      if (!target) continue;
-      assert.ok(
-        existsSync(path.resolve(ROOT, path.dirname(doc), target)),
-        `${doc}: link target does not exist: ${raw}`,
-      );
+function entrypointDocs(root) {
+  const docs = ["README.md", "functions/README.md", "AGENTS.md", "GEMINI.md", "CONTEXT.md", "functions/AGENTS.md"];
+  const configDir = path.join(root, "_config");
+  if (existsSync(configDir)) {
+    for (const entry of readdirSync(configDir, { withFileTypes: true })) {
+      if (entry.isFile() && entry.name.endsWith(".md")) docs.push(`_config/${entry.name}`);
     }
   }
+  return docs;
+}
+
+function docLinkProblems(doc, text, root) {
+  const problems = [];
+  if (/file:\/\/\//i.test(text)) problems.push(`${doc}: absolute file:/// link is back`);
+  const targets = [...text.matchAll(/\[[^\]]*\]\(([^)]+)\)/g)].map((match) => match[1].trim());
+  for (const raw of targets) {
+    if (/^(?:https?:|mailto:|#)/i.test(raw)) continue;
+    const target = decodeURI(raw.split("#")[0]);
+    if (!target) continue;
+    if (!existsSync(path.resolve(root, path.dirname(doc), target))) {
+      problems.push(`${doc}: link target does not exist: ${raw}`);
+    }
+  }
+  return problems;
+}
+
+test("entrypoint docs use relative links that resolve (no file:// URLs)", () => {
+  const problems = entrypointDocs(ROOT).flatMap((doc) =>
+    docLinkProblems(doc, readFileSync(path.join(ROOT, doc), "utf8"), ROOT),
+  );
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+test("REGRESSION: an absolute or dangling entrypoint link fails the guard", () => {
+  const doc = [
+    "- **Rules**: See [GEMINI.md](file:///c:/Users/DELL/Desktop/Burgonomics/GEMINI.md)",
+    "- **Router**: See [CONTEXT.md](CONTEXT.md)",
+    "- **Missing**: See [gone.md](gone/missing.md)",
+  ].join("\n");
+  const problems = docLinkProblems("AGENTS.md", doc, ROOT);
+  assert.ok(problems.some((p) => /file:\/\/\//.test(p)), problems.join("\n"));
+  assert.ok(problems.some((p) => /does not exist: gone\/missing\.md/.test(p)), problems.join("\n"));
 });
 
 /**
@@ -844,6 +881,7 @@ test("historical prompt/docs never claim GST-inclusive prices", () => {
     }
   };
   walk("docs");
+  walk("references");
   assert.ok(files.length >= 3, `expected the archived prompt docs, found ${files.length}`);
 
   const problems = files.flatMap((rel) =>
@@ -869,6 +907,61 @@ test("REGRESSION: an inclusive-GST prompt/doc line fails the guard", () => {
     ),
     [],
   );
+});
+
+/**
+ * W6-R7-F9: the architecture/spec diagrams invented a `verifyPhoneOtp` function
+ * that does not exist anywhere in `functions/src`. The real auth surface is the
+ * HTTP route set (setClaims / assignRole / revokeRole / migrateGuest /
+ * verifyBonusEligibility, plus Firebase phone-auth on the client). The fiction
+ * must not return to any operator doc.
+ */
+function operatorDocs(root) {
+  const found = new Set();
+  const addMarkdown = (dir) => {
+    if (!existsSync(dir)) return;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) addMarkdown(full);
+      else if (entry.name.endsWith(".md")) found.add(full);
+    }
+  };
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    if (entry.isFile() && entry.name.endsWith(".md") && !LOCAL_ONLY_DOCS.has(entry.name)) {
+      found.add(path.join(root, entry.name));
+    }
+  }
+  for (const dir of ["_config", "references", "client-handover", "docs", "scripts"]) addMarkdown(path.join(root, dir));
+  const functionsReadme = path.join(root, "functions", "README.md");
+  if (existsSync(functionsReadme)) found.add(functionsReadme);
+  return [...found].sort();
+}
+
+test("operator docs never name the fabricated verifyPhoneOtp function", () => {
+  const problems = operatorDocs(ROOT)
+    .filter((file) => /verifyPhoneOtp/i.test(readFileSync(file, "utf8")))
+    .map((file) => `${path.relative(ROOT, file).replace(/\\/g, "/")} names verifyPhoneOtp (no such backend function)`);
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+/**
+ * W6-R7-F7: `POST /petpooja/menu-sync` is a live route (index.ts) but was
+ * missing from the backend README's endpoint table. Every shipped Petpooja
+ * route must be documented where an operator looks for it.
+ */
+test("the backend README documents every shipped Petpooja route", () => {
+  const readme = readFileSync(path.join(ROOT, "functions/README.md"), "utf8");
+  const documented = [...readme.matchAll(/^\|\s*`([^`]+)`\s*\|/gm)].map((match) => match[1]);
+  for (const route of [
+    "/petpooja/syncMenu",
+    "/petpooja/pushOrder",
+    "/petpooja/pushStock",
+    "/petpooja/stockWebhook",
+    "/petpooja/menu-sync",
+    "/petpooja/webhook",
+  ]) {
+    assert.ok(documented.includes(route), `functions/README.md endpoint table is missing ${route}`);
+  }
 });
 
 test("the functions npm deploy script names the production config and project", () => {

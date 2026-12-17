@@ -65,7 +65,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: android-release-aab-${{ inputs.app }}
+  # W6-R7-F14: ONE lane-wide group. `android-release-aab-${{ inputs.app }}` let
+  # app=both and a concurrent app=customer run sign the same app at once; the
+  # group must not interpolate the matrix selector, and cancel-in-progress
+  # stays false so a queued release is never half-cancelled mid-signing.
+  group: android-release-aab
   cancel-in-progress: false
 
 jobs:

@@ -7,9 +7,12 @@
 # Live-key gating is deliberately NOT applied here: staging uses test keys /
 # explicit opt-in mocks server-side (PRODUCTION_RUNBOOK.md §1e.3). The target
 # guard above is the staging lane's fail-loud gate. The functions/.env gate
-# below still applies: OTP_HMAC_SECRET is mandatory, BRANCH_SECRETS_STRICT=true
-# is written, and Petpooja ships either its full key set AND live endpoint URLs
-# (menu/order/cancel, plus stock when stock push is on) or PETPOOJA_ENABLED=false.
+# below is FUNCTIONS-SCOPED (W6-R7-F11): for a firestore/storage rules hotfix
+# it is skipped, so no OTP/Petpooja key is required; when functions are in scope
+# OTP_HMAC_SECRET is mandatory, BRANCH_SECRETS_STRICT=true is written, and
+# Petpooja ships either its full key set AND live endpoint URLs (menu/order/
+# cancel, plus stock when stock push is on) or PETPOOJA_ENABLED=false. The
+# petpooja_only scope guard is a separate, always-reachable step.
 #
 # Petpooja-only parity (`petpooja_only=true` input): the OTP requirement is
 # skipped, PETPOOJA_ONLY=true is written, and the deploy ships ONLY the
@@ -119,11 +122,26 @@ jobs:
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
 
+      # W6-R7-F11: petpooja_only is a functions profile; refuse it for a
+      # rules-only scope BEFORE the functions-scoped writer can be skipped, so
+      # the guard is always reachable (mirrors deploy-production.yml).
+      - name: Petpooja-only profile requires a functions deploy
+        if: ${{ inputs.petpooja_only }}
+        run: |
+          set -euo pipefail
+          case "${{ inputs.deploy_scope }}" in
+            functions|both) ;;
+            *) echo "::error::petpooja_only requires deploy_scope 'functions' or 'both' — refusing a ${{ inputs.deploy_scope }}-only Petpooja-only deploy"; exit 1 ;;
+          esac
+
       # Fail before deploy when a boot-required secret is absent, then write
       # the complete functions/.env: boot refuses an ambiguous BURGONOMICS_ENV
       # and a missing OTP_HMAC_SECRET, and Petpooja keys are mandatory only
       # when the bridge is enabled (otherwise PETPOOJA_ENABLED=false).
+      # Functions-scoped only (W6-R7-F11): firestore/storage rule deploys never
+      # read this file, so a rules hotfix must not require OTP/Petpooja keys.
       - name: Functions env gate + write functions/.env
+        if: ${{ inputs.deploy_scope == 'functions' || inputs.deploy_scope == 'both' }}
         run: |
           set -euo pipefail
           petpooja_only=false

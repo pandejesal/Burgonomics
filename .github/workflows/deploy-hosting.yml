@@ -26,13 +26,15 @@
 # in the `production` environment; every gate fails closed naming the
 # missing secret. Nothing is deployed to functions/firestore here.
 #
-# Credential-free `test` job first (round-7 findings W1-R7-F10 / W4-R7-F1): the
+# Credential-free `test` job first (round-7 findings W1-R7-F10 / W4-R7-F1 / W6-R7-F10): the
 # hosting validator, the deploy-config contract and the release-secrets gate run
-# before the approval-gated job. It checks both app repos out at `main` because
-# the CSP-parity contract reads the shipped customer shell; a root-only checkout
-# made the job deterministically red. Each app has its OWN ref input (default
-# `main`), so the two repositories cannot be forced onto one branch by accident,
-# and the job summary records the resolved commit id of each checkout.
+# before the approval-gated job. It checks both app repos out at each app's own
+# ref input (default `main`) because the CSP-parity contract reads the shipped
+# customer shell; a root-only checkout made the job deterministically red, and a
+# hardcoded `main` checked a different commit than the ref the deploy job ships.
+# Each app has its OWN ref input (default `main`), so the two repositories cannot
+# be forced onto one branch by accident, and the job summary records the resolved
+# commit id of each checkout.
 name: Deploy hosting (manual)
 
 on:
@@ -71,24 +73,22 @@ jobs:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      # firebase-deploy-config.test.mjs proves the customer shell's meta CSP is
-      # a subset of the hosting CSP by reading the customer app's index.html, so
-      # a root-only checkout made this job deterministically red. Both app repos
-      # are public and checked out at `main` into the sibling paths the suites
-      # resolve (same shape as root-guards.yml); no token is persisted.
-      - name: Checkout customer app sources (main, shipped index.html CSP)
+      # W6-R7-F10: the test job must build the SAME revisions the deploy job
+      # deploys, or the CSP-parity contract checks a different commit than the
+      # one shipped. Each app keeps its own ref input (input default `main`).
+      - name: Checkout customer app sources (input ref, shipped index.html CSP)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: pandejesal/Burgonomics-App
-          ref: main
+          ref: ${{ inputs.customer_ref || 'main' }}
           path: burgonomics-foundation-core
           persist-credentials: false
 
-      - name: Checkout partner app sources (main)
+      - name: Checkout partner app sources (input ref)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: pandejesal/Burgonomics-Partner
-          ref: main
+          ref: ${{ inputs.partner_ref || 'main' }}
           path: burgonomics-partner
           persist-credentials: false
 

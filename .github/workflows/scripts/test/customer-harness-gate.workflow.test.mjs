@@ -192,6 +192,40 @@ test("pin validation is fail-closed and output-captured", () => {
   assert.doesNotMatch(CODE, /defaults:\s*\{\s*run[\s\S]*?commit/);
 });
 
+/**
+ * W6-R7-F2: a PR-supplied manifest could point the gate at ANY public repo and
+ * execute its run-lane.mjs; and a rules PR could quietly re-pin the harness.
+ * The gate must compare the manifest with the PR base commit and the validator
+ * must enforce the canonical repository.
+ */
+test("PR manifests are pinned to the canonical repo and cannot drift from the base ref", () => {
+  const pinAt = CODE.indexOf("name: Validate the immutable customer-harness pin");
+  assert.ok(pinAt > 0, "pin step missing");
+  const pinEnd = CODE.indexOf("\n      - ", pinAt);
+  const pin = CODE.slice(pinAt, pinEnd < 0 ? undefined : pinEnd);
+  assert.match(
+    pin,
+    /PR_BASE_SHA:\s*\$\{\{\s*github\.event\.pull_request\.base\.sha\s*\}\}/,
+    "the PR base sha must feed the drift comparison",
+  );
+  assert.match(pin, /--base-ref "\$PR_BASE_SHA"/, "pull requests must compare against the base copy");
+  // Non-PR dispatches still validate shape + canonical repo (no base ref).
+  assert.match(pin, /else\n\s+node \.github\/workflows\/scripts\/validate-customer-harness-pin\.mjs/);
+
+  const rootCheckoutAt = CODE.indexOf("- uses: actions/checkout@");
+  assert.ok(rootCheckoutAt > 0, "root checkout missing");
+  const rootCheckout = CODE.slice(rootCheckoutAt, rootCheckoutAt + 400);
+  assert.match(rootCheckout, /fetch-depth:\s*0/, "git show <base sha>:<manifest> needs the base objects");
+
+  const validator = readFileSync(
+    path.join(REPO_ROOT, ".github/workflows/scripts/validate-customer-harness-pin.mjs"),
+    "utf8",
+  );
+  assert.match(validator, /export const CANONICAL_HARNESS_REPO = "pandejesal\/Burgonomics-App"/);
+  assert.match(validator, /not an allowed customer-harness repository/);
+  assert.match(validator, /manifestDriftProblems/);
+});
+
 test("parity routing: root-PR rules copied into the harness with hash proof", () => {
   assert.match(CODE, /root-rule-parity\.mjs/);
   assert.match(CODE, /parity-proof\.json/);

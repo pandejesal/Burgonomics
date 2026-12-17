@@ -239,6 +239,43 @@ test("a wrong association content-type fails (iOS rejects a non-JSON AASA)", () 
   assert.ok(auditLiveHosting(snapshot).some((p) => /expected application\/json/.test(p)));
 });
 
+/**
+ * W6-R7-F1: the partner AASA was audited only when the fetch returned 200, so
+ * a 404 or an unreachable partner host silently PASSED the lane. The partner
+ * association is now audited unconditionally, exactly like the customer one.
+ */
+test("REGRESSION — a missing partner AASA (HTTP 404) fails the live check", () => {
+  const snapshot = goodSnapshot();
+  snapshot.partner.pages["/.well-known/apple-app-site-association"] = page("Not Found", { status: 404 });
+  const problems = auditLiveHosting(snapshot);
+  assert.ok(
+    problems.some((p) => p.includes(DEFAULT_PARTNER_BASE) && /apple-app-site-association: HTTP 404/.test(p)),
+    problems.join("\n"),
+  );
+});
+
+test("REGRESSION — an unreachable partner AASA (fetch error) fails the live check", () => {
+  const snapshot = goodSnapshot();
+  snapshot.partner.pages["/.well-known/apple-app-site-association"] = {
+    error: "ECONNRESET",
+  };
+  const problems = auditLiveHosting(snapshot);
+  assert.ok(
+    problems.some((p) => p.includes(DEFAULT_PARTNER_BASE) && /unreachable \(ECONNRESET\)/.test(p)),
+    problems.join("\n"),
+  );
+});
+
+test("REGRESSION — a partner AASA that was never fetched fails the live check", () => {
+  const snapshot = goodSnapshot();
+  delete snapshot.partner.pages["/.well-known/apple-app-site-association"];
+  const problems = auditLiveHosting(snapshot);
+  assert.ok(
+    problems.some((p) => p.includes(DEFAULT_PARTNER_BASE) && /apple-app-site-association: not fetched/.test(p)),
+    problems.join("\n"),
+  );
+});
+
 test("cspDirectives parses directive token lists", () => {
   const directives = cspDirectives(CUSTOMER_CSP);
   assert.equal(directives.get("script-src")[0], "'self'");

@@ -86,18 +86,24 @@ test("hosting lane gates on a credential-free test job and takes per-app refs", 
     "test job must run the hosting validator suite",
   );
 
-  // W4-R7-F1: firebase-deploy-config.test.mjs proves the customer shell's meta
-  // CSP is a subset of the hosting CSP by reading the checked-out customer
-  // index.html. A root-only checkout made this job deterministically red, so
-  // both app repos must be checked out at main into the sibling paths.
-  for (const [repository, dir] of [
-    ["pandejesal/Burgonomics-App", "burgonomics-foundation-core"],
-    ["pandejesal/Burgonomics-Partner", "burgonomics-partner"],
+  // W4-R7-F1 / W6-R7-F10: firebase-deploy-config.test.mjs proves the customer
+  // shell's meta CSP is a subset of the hosting CSP by reading the checked-out
+  // customer index.html. A root-only checkout made this job deterministically
+  // red, so both app repos must be checked out into the sibling paths — at the
+  // SAME per-app ref input the deploy job builds, so the CSP parity check reads
+  // the commit that is actually shipped.
+  for (const [repository, dir, refExpression] of [
+    ["pandejesal/Burgonomics-App", "burgonomics-foundation-core", "${{ inputs.customer_ref || 'main' }}"],
+    ["pandejesal/Burgonomics-Partner", "burgonomics-partner", "${{ inputs.partner_ref || 'main' }}"],
   ]) {
     const at = testJob.indexOf(`repository: ${repository}`);
     assert.ok(at !== -1, `test job must check out ${repository} for the CSP-parity suite`);
     const block = testJob.slice(at, at + 400);
-    assert.ok(block.includes("ref: main"), `${repository} test-job ref must be main`);
+    assert.ok(
+      block.includes(`ref: ${refExpression}`),
+      `${repository} test-job ref must be ${refExpression} (same input as the deploy job)`,
+    );
+    assert.ok(!/ref: main\n/.test(block), `${repository} test-job ref must not hardcode main`);
     assert.ok(block.includes(`path: ${dir}`), `${repository} test-job path must be ${dir}`);
     assert.ok(
       block.includes("persist-credentials: false"),
@@ -112,6 +118,21 @@ test("hosting lane gates on a credential-free test job and takes per-app refs", 
     yml.slice(deployJobAt).includes("needs: test"),
     "deploy job must need the test job",
   );
+
+  // W6-R7-F10: the test job's checkouts and the deploy job's checkouts must
+  // derive from the SAME per-app input, so parity is checked on the shipped
+  // commit. `|| 'main'` mirrors the input default without shadowing it.
+  const deployJob = yml.slice(deployJobAt);
+  for (const input of ["customer_ref", "partner_ref"]) {
+    assert.ok(
+      testJob.includes("${{ inputs." + input + " || 'main' }}"),
+      `test job must build ${input} (with the main fallback)`,
+    );
+    assert.ok(
+      deployJob.includes(`ref: \${{ inputs.${input} }}`),
+      `deploy job must build ${input}`,
+    );
+  }
 
   // Per-app refs, both defaulting to main; the old single `ref` input is gone.
   for (const input of ["customer_ref:", "partner_ref:"]) {
@@ -130,6 +151,21 @@ test("hosting lane gates on a credential-free test job and takes per-app refs", 
     yml.includes("rev-parse HEAD") && yml.includes("GITHUB_STEP_SUMMARY"),
     "the resolved commit ids must be recorded in the job summary",
   );
+});
+
+/**
+ * W6-R7-F14: `concurrency.group: android-release-aab-${{ inputs.app }}` let an
+ * `app=both` run and an `app=customer` run proceed at the same time and sign
+ * the same app twice. The group must be lane-wide (no input interpolation) and
+ * must never cancel an in-flight signing run.
+ */
+test("the AAB lane serialises the whole release lane, not one app value", () => {
+  const yml = read(".github/workflows/android-release-aab.yml");
+  const group = /^concurrency:\n(?:.*\n)*?\s+group:\s*(\S+)/m.exec(yml)?.[1] ?? "";
+  assert.ok(group, "concurrency.group missing");
+  assert.doesNotMatch(group, /inputs\.app/, `concurrency.group must not interpolate inputs.app: ${group}`);
+  assert.match(group, /^android-release-aab$/, `concurrency.group must be the fixed lane name: ${group}`);
+  assert.match(yml, /cancel-in-progress:\s*false/, "a release run must never be cancelled mid-signing");
 });
 
 /**

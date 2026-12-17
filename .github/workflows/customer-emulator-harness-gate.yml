@@ -11,6 +11,11 @@
 #   - no manifest / invalid pin / moving ref -> job fails with
 #     NEEDS_FINAL_HARNESS_SHA guidance (no sibling checkout, no moving
 #     default, no baseline fallback);
+#   - the manifest repo must be the canonical customer harness
+#     (pandejesal/Burgonomics-App): a PR cannot point this gate at an arbitrary
+#     public repository and execute its run-lane.mjs;
+#   - on a pull_request the manifest must equal the base commit's copy, so the
+#     pin can never be re-pointed inside a rules PR (bump it on the base branch);
 #   - the PR's rules bytes are copied INTO the pinned harness checkout and
 #     hash-proven equal before the lane runs (tested rule bytes == PR bytes);
 #   - no credentials anywhere; demo emulator project only; no deploy;
@@ -50,12 +55,29 @@ jobs:
     steps:
       # Official actions pinned to verified v4 tag commit SHAs (gh api
       # repos/actions/.../commits/<sha>, verified 2026-10-27).
+      # fetch-depth: 0 (W6-R7-F2) — the pin step compares the PR manifest with
+      # the base commit's copy via `git show <base sha>:<manifest>`, which needs
+      # the base commit's objects in the local clone.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 (root PR)
+        with:
+          fetch-depth: 0
 
-      # Fail-closed: absent/invalid manifest -> NEEDS_FINAL_HARNESS_SHA.
+      # Fail-closed: absent/invalid manifest -> NEEDS_FINAL_HARNESS_SHA; a
+      # non-canonical repo -> refused; on a pull_request the manifest must equal
+      # the base commit's copy (immutable pin, no smuggling in a rules PR).
       - id: pin
         name: Validate the immutable customer-harness pin
-        run: node .github/workflows/scripts/validate-customer-harness-pin.mjs .github/customer-emulator-harness.json >> "$GITHUB_OUTPUT"
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [ -n "${PR_BASE_SHA:-}" ]; then
+            node .github/workflows/scripts/validate-customer-harness-pin.mjs \
+              --base-ref "$PR_BASE_SHA" .github/customer-emulator-harness.json >> "$GITHUB_OUTPUT"
+          else
+            node .github/workflows/scripts/validate-customer-harness-pin.mjs \
+              .github/customer-emulator-harness.json >> "$GITHUB_OUTPUT"
+          fi
 
       # SECOND, independent checkout: the PINNED customer harness commit
       # only — never a sibling worktree, never a moving default branch.
