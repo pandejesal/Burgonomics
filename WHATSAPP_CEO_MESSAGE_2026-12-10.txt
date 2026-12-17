@@ -1,0 +1,29 @@
+Hi, sharing the Burgonomics launch status before our meeting — plain summary below, full detail attached in the report file.
+
+WHAT'S READY
+• Both apps (Customer + Partner/KDS) and backend are built and compile today (verified: TypeScript passes in all 3, staging builds pass).
+• On the TEST setup, the full flow works: browse menu → cart → Razorpay test payment → order → tracking. Kitchen live stream (KDS) uses real-time updates with sound alarm. Payment amount is set by the server, not the phone — safer.
+• No fake/demo shortcuts in the production build: test-mode tricks are locked out of release builds.
+
+WHAT'S NOT LIVE YET (honest gap)
+• Production server is not deployed yet (staging works, production doesn't — verified today).
+• Live payments need Razorpay live KYC (company documents). Only test payments proven so far.
+• Kitchen printing (Petpooja) needs live outlet codes + item codes from our Petpooja account, then a real outlet test.
+• Delivery partners: Borzo is test-ready (needs production activation), Shadowfax needs a contract/token (currently kept OFF on purpose), Porter is currently retired.
+• iPhone app needs Apple Developer account + signing (TestFlight) — not done yet. Android is closer (signing ready, needs final rebuild).
+• Legal pages need 3 company facts: FSSAI number per outlet, Grievance Officer name + phone, and confirmation that support mailboxes are monitored.
+
+TIMELINE — realistic view
+• Engineering finishing work after company inputs arrive: about 1 week (deploy production, map Petpooja codes, rebuild apps, test on a real phone, submit listings).
+• After submission, Play Store / App Store review time is theirs, not ours (days to ~2 weeks is normal planning).
+• Full scope (live payments + Petpooja printing + live delivery partner): plan 3–6 weeks FROM the date company inputs (Section A in report) are handed over. If inputs slip, the date slips with them. Faster option: launch software-first (payments + counter/KDS) and switch on POS/delivery outlet-by-outlet.
+
+FOR THE CEO MEETING — decisions needed from you
+1. Launch scope: full (payments+POS+delivery live) OR software-first OR closed pilot for 1–2 outlets?
+2. Who owns Razorpay KYC this week? Who calls Petpooja account manager?
+3. Apple Developer enrollment — who is handling it (needs D-U-N-S)?
+4. Grievance Officer name/phone + FSSAI per outlet + confirm support@ / privacy@ mailboxes work.
+5. Confirm official support helpline/WhatsApp number and a test phone number for OTP/store review.
+6. Delivery at launch: Borzo production yes/no? Shadowfax chase yes/no?
+
+Full checklist with every item, owners, and evidence is in the attached report (CEO_RELEASE_TIMELINE_2026-12-10.md). Happy to walk through it in the meeting — I won't promise a fixed store date until the items above have owners and dates.
