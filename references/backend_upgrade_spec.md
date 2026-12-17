@@ -94,8 +94,8 @@ flowchart TD
 | **Delivery Dispatch** | **Borzo / Shadowfax multi-provider router + restaurant in-house riders** | Customer pays the best live Borzo/Shadowfax quote at checkout (parallel quote fan-out, cheapest serviceable wins — see `delivery_routing.md`). Staff dispatch from the Partner dispatch panel; if no provider is serviceable or staff prefers it, the restaurant assigns its **own rider** via `POST /orders/manualDispatch` (`deliveryStatus: dispatched`, `dispatchType: "manual_branch_terminal"`) — that is a restaurant-driven delivery, never customer pickup. **Porter is retired: quotes, paid booking and rebooking only exist when the operator explicitly sets `PORTER_ENABLED="true"`; there is no history-only mode.** Rider-cancellation alerts carry a 1-click rebook / restaurant in-house delivery path; fare drift is staff-confirmed per the router. |
 | **Payments** | **Razorpay Dual Verification + COD + Auto-Refunds** | Server-created Razorpay orders, HMAC signature verification, idempotent webhooks (`order.paid`), full & partial refund support, and native COD handling. |
 | **Push Notifications** | **FCM + Firestore Notifications + Loud POS Audio** | High-priority native push notifications, in-app notification center, and looping audio alarm on Partner POS for new orders. |
-| **Auth & RBAC** | **Firebase Phone OTP (Customer) + Custom Claims (Partner)** | Secure SMS OTP for buyers; `brand_owner`, `branch_manager`, `kitchen_staff` role claims for POS & strict Firestore security rules. |
-| **Sandbox & Secrets** | **Secret Manager + Graceful Mock Fallbacks** | Development sandbox mocks third-party APIs if credentials are not yet supplied, preventing crashes. |
+| **Auth & RBAC** | **Firebase Phone OTP (Customer) + Custom Claims (Partner)** | Secure SMS OTP for buyers; canonical app-user claim roles `brand_owner`, `developer`, `support`, `regional_manager`, `branch_owner`, `branch_staff`, `driver`, `customer` for POS & strict Firestore security rules. Older assign-time spellings (`branch_manager`, `cashier`, `kitchen_staff`, `superadmin`, `support_agent`) are normalized to those roles at claim-assignment time, never stored as claims. |
+| **Sandbox & Secrets** | **dotenv-injected env (`functions/.env`) + fail-closed boot** | The Firebase CLI injects `functions/.env` as plain environment variables at deploy time and the code reads `process.env` (no `defineSecret`/`runWith({ secrets })`); production boot refuses mock or missing gateway keys instead of falling back. |
 
 ---
 
@@ -372,7 +372,7 @@ MOCK_PETPOOJA_POS=false
 
 ### Stage 1: Firebase Project & Functions Scaffold
 - [x] Initialize `/functions` workspace with TypeScript, Node.js 20, and Firebase Functions v2 (`firebase-functions/v2`).
-- [x] Configure `firebase.json` with `asia-south1` deployment region and Secret Manager definitions.
+- [x] Configure `firebase.json` with `asia-south1` deployment region and dotenv environment injection (`functions/.env` read by the CLI; no Secret Manager definitions in the bundle).
 - [x] Implement sandbox mock engine for all external APIs so smoke tests pass without live keys.
 
 ### Stage 2: Authoritative Server Pricing, Razorpay Route & Split Settlement
@@ -417,5 +417,5 @@ MOCK_PETPOOJA_POS=false
 
 ### Stage 7: Security Verification & Final Smoke Gate
 - [x] Run `npx tsc --noEmit` across `/functions`, `burgonomics-foundation-core`, and `burgonomics-partner`.
-- [x] Verify Firestore Security Rules against custom claims (`brand_owner`, `branch_manager`, `cashier`).
+- [x] Verify Firestore Security Rules against the canonical custom claims (`brand_owner`, `developer`, `support`, `regional_manager`, `branch_owner`, `branch_staff`, `driver`, `customer`).
 - [x] Execute end-to-end sandbox purchase flow: Cart → Realtime provider Quote → Razorpay Route Split Payment → Petpooja KOT Push → Partner Book Rider → Ticket Creation → Escalation to Dev Team (historical run while Porter was the API provider and per-order Route splits were live; today the dispatch leg runs through Borzo / Shadowfax / in-house and settlement uses the §3.1 monthly statement).

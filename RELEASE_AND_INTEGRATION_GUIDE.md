@@ -76,7 +76,7 @@ Gateway behaviour is **fail-closed**, not fail-open:
 | **Kitchen Webhook & Refund** | Chef cancels item or entire order in Petpooja POS | `POST /api/petpooja/webhook` (Inbound webhook) | Sets the order to the cancelled state and **parks a refund request for staff approval** (`refunds/refund_pos_cancel_<orderId>`, `status: PENDING`, `payment.refundStatus: PENDING_APPROVAL`). It does **not** auto-refund — per the recorded 2026-09-23 product decision in `item86ingSync.ts`. |
 
 ### How to Switch to Live Petpooja
-In `functions/.env` (and GCP Secret Manager):
+In `functions/.env` (gitignored; the CLI injects it as plain environment variables at deploy time — the bundle has no `defineSecret`/Secret Manager binding):
 ```ini
 PETPOOJA_ENABLED=true
 MOCK_PETPOOJA_POS=false

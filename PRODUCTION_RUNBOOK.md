@@ -95,13 +95,13 @@ gcloud scheduler jobs list --project burgonomics-7faa8 --location asia-south1 \
   --format="table(name.basename(), schedule, state)"
 ```
 
-A first `firebase deploy --only functions` to production creates all 25 jobs
-automatically (Cloud Functions v2 registers each schedule), so production starts
-with 25 ENABLED. The staging pause is project state and does not travel with a
-deploy. Resume that one job — using the function name from the table above (v2
-scheduler jobs are named `firebase-schedule-<function>-asia-south1`) — only if
-staging should actually generate branch statements; do not resume it just to
-make the counts match:
+The first `firebase deploy --config firebase.json --project burgonomics-prod --only functions`
+to production creates all 25 jobs automatically (Cloud Functions v2 registers each
+schedule), so production starts with 25 ENABLED. The staging pause is project
+state and does not travel with a deploy. Resume that one job — using the
+function name from the table above (v2 scheduler jobs are named
+`firebase-schedule-<function>-asia-south1`) — only if staging should actually
+generate branch statements; do not resume it just to make the counts match:
 
 ```bash
 gcloud scheduler jobs resume firebase-schedule-monthlyBranchSettlements-asia-south1 \

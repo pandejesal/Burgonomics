@@ -196,39 +196,91 @@ interface Order {
 
 ### `support_tickets/{ticketId}`
 ```typescript
+// Source of truth: functions/src/modules/tickets/tickets.service.ts
+// (TicketStatus / TicketTier / TicketTimelineEvent / createTicket) and
+// ticketReminder.scheduler.ts (escalation ladder).
 interface SupportTicket {
   id: string;
-  orderId: string;
+  ticketNumber: string;
   customerId: string;
   customerName: string;
   customerPhone: string;
+  orderId: string | null;              // validated order id, or null
   branchId: string;
-  category: 'missing_item' | 'food_quality' | 'delivery_delay' | 'billing_issue' | 'other';
+  category: 'wrong_item' | 'late_delivery' | 'food_quality' | 'payment_issue' | 'app_bug' | 'general_inquiry';
+  priority: 'low' | 'medium' | 'high' | 'urgent';
+  status: 'open' | 'in_progress' | 'escalated' | 'resolved' | 'closed';
+  subject: string;
   description: string;
-  photoUrls?: string[];
-  status: 'open' | 'under_review' | 'resolved' | 'escalated' | 'closed';
-  currentAssignee: {
-    tier: 'branch_manager' | 'brand_owner' | 'support_team' | 'developer_team';
-    assignedToId?: string;
+  // Evidence must be an https URL inside support-evidence/{customerId}/ of
+  // this deployment's Storage bucket; anything else is refused at create.
+  attachments: string[];
+  // Upward-only ladder: branch -> brand_support -> developer_team.
+  assignedTo: {
+    tier: 'branch' | 'brand_support' | 'developer_team';
   };
-  resolution?: {
-    type: 'refund' | 'coupon' | 'explanation' | 'rejected';
-    amount?: number;
-    couponCode?: string;
-    note: string;
+  timeline: Array<{
+    id?: string;                       // stable event/dedupe id
+    action: string;
+    actorId?: string;
+    actorName?: string;
+    actorRole: string;
+    message?: string;
+    visibility?: 'customer' | 'internal';
+    timestamp: string;                 // ISO 8601
+  }>;
+  diagnostics: {
+    razorpayPaymentId?: string;
+    porterOrderId?: string;
+    petpoojaOrderId?: string;
+    errorStack?: string;
+    clientAppVersion?: string;
+    deviceInfo?: string;
+  };
+  branchReminderSent: boolean;
+  // Set when the inactivity scheduler moves the ticket up a tier.
+  escalationTier?: 'branch' | 'brand_support' | 'developer_team';
+  pendingEscalationAlertId?: string | null;
+  pendingEscalationTier?: string | null;
+  escalationAlertSentEventId?: string | null;
+  lastEscalationAlertSentAt?: Timestamp | null;
+  // A refund path writes the money receipt object; the no-money staff path
+  // writes a plain note string. Never client-writable.
+  resolution?: string | {
+    action: 'full_refund' | 'partial_refund' | 'discount_coupon' | 'explanation';
+    amount: number;
+    couponCode: string | null;
+    refundResult?: unknown;
     resolvedBy: string;
+    resolvedByName: string;
+    notes: string;
     resolvedAt: Timestamp;
   };
-  escalationHistory: Array<{
-    fromTier: string;
-    toTier: string;
-    reason: string;
-    timestamp: Timestamp;
-  }>;
+  // Short-lived resolution lease; deleted when the resolution commits.
+  resolutionClaim?: { actorUid: string | null; claimedAt: number };
+  // Durable in-flight refund marker, written before money moves.
+  pendingResolution?: {
+    refundRequestId: string;
+    action: string;
+    amount: number | null;
+    amountRupees: number | null;
+    amountPaise?: number | null;
+    razorpayPaymentId: string | null;
+    gatewayRefundId: string | null;
+    refundId: string | null;
+    status: 'pending' | 'settled';
+    refundResult?: unknown;
+    markedAt: number;
+  };
   lastActivityAt: Timestamp;
   createdAt: Timestamp;
+  updatedAt: Timestamp;
 }
 ```
+
+Internal staff notes live in the subcollection
+`support_tickets/{ticketId}/staff_notes/{eventId}`; the parent `timeline` only
+carries a text-free `visibility: "internal"` marker for them.
 
 ### `payment_audits/{auditId}`
 ```typescript

@@ -1,7 +1,7 @@
 # Burgonomics — Backend Cloud Functions v2
 
 > **Firebase Cloud Functions v2 (TypeScript) in region `asia-south1` (Mumbai)**  
-> Authoritative backend service handling payments, marketplace splits, POS syncing, logistics dispatch, ticketing escalator, push notifications, and RBAC enforcement.
+> Authoritative backend service handling payments, commission settlement, POS syncing, logistics dispatch, ticketing escalator, push notifications, and RBAC enforcement.
 
 ---
 
@@ -12,22 +12,30 @@ The backend is organized in `/functions` as a single TypeScript package executin
 ```
 functions/
 ├── src/
-│   ├── config/                 # Firebase Admin SDK & Secret Manager definitions
+│   ├── config/                 # Runtime env parsing (plain process.env, dotenv-injected) & fail-closed boot guard
 │   ├── core/                   # Auth & RBAC middleware, pricing engine, Zod validators, error logger
 │   │   ├── middleware.ts       # requireAuth, requireRole, verifyPetpoojaAuth
 │   │   ├── firebase.ts         # Firebase Admin & Firestore references
 │   │   └── errors.ts           # DPDP PII-masked dev error snapshot & webhook dispatch
 │   ├── modules/
-│   │   ├── auth/               # setUserCustomClaims & token revocation
-│   │   ├── payments/           # Razorpay Route split, HMAC verification & refunds
+│   │   ├── auth/               # setUserCustomClaims (canonical 8 app roles) & token revocation
+│   │   ├── payments/           # Razorpay HMAC verification, refunds & webhook idempotency
+│   │   ├── settlements/        # 5% + GST brand commission and month-end branch statements
 │   │   ├── petpooja/           # Menu ingestion, KOT order push & 86ing stock webhook
-│   │   ├── porter/             # Delivery quotes, rider booking & tracking webhooks
-│   │   ├── tickets/            # 3-tier escalation, auto-refunds & 60-min reminder cron
+│   │   ├── dispatch/           # Borzo / Shadowfax quotes, booking & tracking webhooks
+│   │   ├── porter/             # Retired Porter adapter (409 PORTER_RETIRED unless re-armed)
+│   │   ├── tickets/            # 3-tier escalation, refunds & tier inactivity reminder cron
 │   │   └── notifications/      # FCM topic dispatch & loud POS audio triggers
 │   └── index.ts                # Cloud Functions v2 endpoint exports & CORS whitelist
 ├── tsconfig.json
 └── package.json
 ```
+
+Razorpay Route per-order splits are retired (2026-11-30): online money is
+collected centrally, the brand keeps 5% of pre-GST food value + 18% GST on that
+commission plus the courier fee, and the franchise is paid in the month-end
+statement (`settlements/`). Porter is retired as well — Borzo, Shadowfax and
+restaurant in-house riders are the live delivery paths.
 
 ---
 
@@ -37,7 +45,7 @@ functions/
    - Validates incoming `Authorization: Bearer <ID_TOKEN>`.
    - Enforces `auth.verifyIdToken(token, true)` with `checkRevoked: true` to prevent usage of revoked tokens.
 2. **Role-Based Access Control (`requireRole`)**:
-   - Enforces 6-tier custom claims roles: `brand_owner`, `developer`, `support`, `regional_manager`, `branch_owner`, `branch_staff`.
+   - Enforces the canonical app-user claim roles: `brand_owner`, `developer`, `support`, `regional_manager`, `branch_owner`, `branch_staff`, `driver`, `customer` (assign-time aliases such as `branch_manager`, `cashier`, `kitchen_staff` normalize to these; they are not stored as claims).
    - Verifies claims from token or validates against the Firestore `admins` collection.
 3. **Webhook Verification (`verifyPetpoojaAuth`)**:
    - Authenticates Petpooja POS webhook tokens and headers before ingesting orders or stock updates.
@@ -58,17 +66,17 @@ Implementation-module names are NOT routes — curl these paths (all POST except
 |---|---|---|
 | `GET /health` | public | `{status:"healthy", timestamp, service}` — assert `.status`, not the exact body |
 | `/payments/createPaymentOrder` | optional + schema | server-priced order (MRP from `products`, 5% GST, packaging, coupons, loyalty ≤20%), idempotent retries |
-| `/payments/verifyPayment` | optional + schema | HMAC verify + Razorpay Route split (no double-transfer on retry) |
-| `/payments/refund` | staff | full/partial refund with Route reversal |
-| `/payments/webhook` | Razorpay HMAC | capture/fail/transfer/refund events; claim-first idempotency |
+| `/payments/verifyPayment` | optional + schema | HMAC verify + idempotent fulfilment (Route per-order splits are retired; franchise payouts run through the month-end statement) |
+| `/payments/refund` | staff | full/partial refund (no Route reversal — Route is retired) |
+| `/payments/webhook` | Razorpay HMAC | capture/fail/refund events; claim-first idempotency |
 | `/petpooja/syncMenu` | staff | on-demand branch menu sync |
 | `/petpooja/pushOrder` | staff | push one KOT now |
 | `/petpooja/pushStock` | staff | single-item 86-ing push |
 | `/petpooja/stockWebhook` | Petpooja token | POS → us stock updates |
 | `/petpooja/webhook` | Petpooja token | KOT status callbacks |
-| `/porter/quote` | optional + schema | fare quote; **400 `PORTER_QUOTE_GPS_MISSING`** unless both pickup and drop GPS are real (no fallback pin is ever priced) |
-| `/porter/book`, `/porter/rebook` | staff + branch scope | dispatch / re-dispatch (caller must hold the order's branch) |
-| `/porter/webhook` | Porter HMAC | rider lifecycle; cancellation flips canonical `RIDER_CANCELLED` + pages the branch |
+| `/porter/quote` | optional + schema | retired adapter: **400 `PORTER_QUOTE_GPS_MISSING`** unless both pickup and drop GPS are real; otherwise fails with `409 PORTER_RETIRED` unless `PORTER_ENABLED="true"` re-arms it |
+| `/porter/book`, `/porter/rebook` | staff + branch scope | retired adapter (same `409 PORTER_RETIRED` gate); live dispatch is Borzo / Shadowfax / in-house |
+| `/porter/webhook` | Porter HMAC | historical Porter callbacks only; live rider lifecycle arrives from Borzo / Shadowfax |
 | `/orders/verifyDeliveryOtp` | staff + branch scope | 4-digit handover OTP (3 attempts, 15-min lockout) |
 | `/orders/manualDispatch` | staff + branch scope | in-house rider fallback |
 | `/tickets/create`, `/tickets/message` | auth | customer tickets + replies |
@@ -80,7 +88,7 @@ Implementation-module names are NOT routes — curl these paths (all POST except
 | `/auth/migrateGuest` | auth | guest→permanent migration (anonymous-source proof required) |
 | `/auth/verifyBonusEligibility` | auth | welcome-bonus check (advisory; grant is atomic) |
 
-Schedulers: hourly menu sync, 5-min KOT retry + Route-transfer retry + Porter poll, 15-min ticket reminders, daily guest-cart purge. Auth user-deletion cleanup trigger included.
+Schedulers: hourly menu sync, 5-min KOT + cancel retries, 1-min pending-order alerts, sold-out restore, 15-min ticket reminders, Borzo/Shadowfax delivery polls (plus a Porter poll only while Porter is re-armed), dispatch claim sweeps, monthly branch statements + payouts, and retention/erasure maintenance. Auth user-deletion cleanup trigger included.
 
 ---
 
@@ -103,12 +111,14 @@ OTP_HMAC_SECRET=<openssl rand -hex 32>   # set BEFORE first deploy; rotating the
 PETPOOJA_APP_KEY=xxxxxxxx
 PETPOOJA_APP_SECRET=xxxxxxxx
 PETPOOJA_ACCESS_TOKEN=xxxxxxxx
+# Porter is retired (2026-11-30): leave these unset; the adapter only serves
+# legacy orders and direct quote/book calls fail closed with 409 PORTER_RETIRED.
 PORTER_API_KEY=prt_live_xxxxxxxx
 PORTER_CUSTOMER_ID=cust_xxxxxxxx
 PORTER_WEBHOOK_SECRET=prt_whsec_xxxxxxxx
 ```
 
-Production boot **refuses** mock/missing Razorpay, Porter, and Petpooja keys (`assertProductionKeys`).
+Production boot **refuses** a missing Razorpay, Petpooja or `OTP_HMAC_SECRET` value (`assertProductionKeys`), and refuses a keyed Borzo/Shadowfax provider without its webhook secret. Porter is retired and is never required.
 
 `BURGONOMICS_ENV` must be `production`, `staging`, or `dev` (ambiguous values are fatal on
 the first request/scheduler tick). **Staging also bans every `MOCK_*` flag by default** —
