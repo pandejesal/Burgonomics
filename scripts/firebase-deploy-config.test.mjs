@@ -426,28 +426,77 @@ test("REGRESSION: an /assets/** rule placed before \"**\" fails the ordering gua
  * A mention inside a description or a warning ("a bare `firebase deploy` ships
  * production work to staging") is prose, not a command, and must not fail.
  */
-const DEPLOY_CALL = /\bfirebase\s+deploy\b/;
-const hasConfigAndProject = (text) => /--config\s+\S+/.test(text) && /--project\s+\S+/.test(text);
+const DEPLOY_CALL = /\b(?:npx\s+)?(?:firebase-tools|firebase)\s+deploy\b/;
 /** Imperative/sequencing lead-ins that introduce a copy-paste command. */
 const PROSE_DEPLOY_LEAD =
   /^(?:Deploy|Redeploy|Run|Re-run|Execute|Then|Next|Finally|Afterwards|After that|To deploy)(?:\s|:|,|$)/i;
+/** Fenced command lines, including the npx spellings the docs actually use. */
+const FENCE_DEPLOY = /^\s*(?:\$\s+)?(?:sudo\s+)?(?:npx\s+)?(?:firebase-tools|firebase)\s+deploy\b/;
 
-/** Root-level *.md plus client-handover/**.md — the docs an operator copies from. */
+/**
+ * The project a deploy command names: `--project X` or the short `-P X`
+ * spelling. A config without a project (or vice versa) is a bare deploy.
+ */
+function deployTarget(statement) {
+  const config = /--config\s+([^\s`"']+)/.exec(statement)?.[1];
+  const project = /--project\s+([^\s`"']+)/.exec(statement)?.[1] ?? /(?:^|\s)-P\s*([^\s`"']+)/.exec(statement)?.[1];
+  return { config: config ? path.basename(config) : undefined, project };
+}
+
+const PROD_PROJECT_NAMES = new Set(["burgonomics-prod", "production"]);
+const STAGING_PROJECT_NAMES = new Set(["burgonomics-7faa8", "staging", "default"]);
+const PROD_CONFIG = "firebase.json";
+const STAGING_CONFIG = "firebase.staging.json";
+
+/**
+ * W5-R7-F2: naming a project without a config is still ambiguous (`.firebaserc`
+ * supplies the default project; the config supplies the VPC connector). Naming
+ * the wrong pair is worse: `firebase.json` + `burgonomics-7faa8` borrows the
+ * production VPC connector for a staging deploy, and `firebase.staging.json` +
+ * `burgonomics-prod` strips production's connector.
+ */
+function deployTargetProblems(statement) {
+  const { config, project } = deployTarget(statement);
+  if (!config || !project) return ["lacks --config/--project"];
+  const problems = [];
+  if (config === PROD_CONFIG && STAGING_PROJECT_NAMES.has(project)) {
+    problems.push(`production config firebase.json targets staging project ${project}`);
+  }
+  if (config === STAGING_CONFIG && PROD_PROJECT_NAMES.has(project)) {
+    problems.push(`staging config firebase.staging.json targets production project ${project}`);
+  }
+  return problems;
+}
+
+/**
+ * Gitignored, local-only handover worksheet (credentials + vendor URLs). It is
+ * never committed or reviewed, so it is not an operator doc this guard can
+ * police; CI checkouts do not contain it at all.
+ */
+const LOCAL_ONLY_DOCS = new Set(["CLIENT_HANDOVER_AND_KEYS.md"]);
+
+/** Root-level *.md, client-handover/**, functions/README.md, docs/** and references/**. */
 function markdownFiles(root) {
-  const found = [];
+  const found = new Set();
   for (const entry of readdirSync(root, { withFileTypes: true })) {
-    if (entry.isFile() && entry.name.endsWith(".md")) found.push(path.join(root, entry.name));
+    if (entry.isFile() && entry.name.endsWith(".md") && !LOCAL_ONLY_DOCS.has(entry.name)) {
+      found.add(path.join(root, entry.name));
+    }
   }
   const walk = (dir) => {
     if (!existsSync(dir)) return;
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) walk(full);
-      else if (entry.name.endsWith(".md")) found.push(full);
+      else if (entry.name.endsWith(".md")) found.add(full);
     }
   };
   walk(path.join(root, "client-handover"));
-  return found.sort();
+  walk(path.join(root, "docs"));
+  walk(path.join(root, "references"));
+  const functionsReadme = path.join(root, "functions/README.md");
+  if (existsSync(functionsReadme)) found.add(functionsReadme);
+  return [...found].sort();
 }
 
 /** Problems for one document; exported via the fixture tests below. */
@@ -462,15 +511,18 @@ function bareDeployProblems(name, text) {
       continue;
     }
     if (inFence) {
-      if (!/^\s*(?:\$\s+)?(?:sudo\s+)?firebase\s+deploy\b/.test(line)) continue;
+      if (!FENCE_DEPLOY.test(line)) continue;
       let statement = line.trim();
       let next = i;
       while (/\\\s*$/.test(statement) && next + 1 < lines.length) {
         next += 1;
         statement += ` ${lines[next].trim()}`;
       }
-      if (!hasConfigAndProject(statement)) {
-        problems.push(`${name}:${i + 1} fenced deploy command lacks --config/--project: ${statement.slice(0, 160)}`);
+      const targetProblems = deployTargetProblems(statement);
+      if (targetProblems.length) {
+        problems.push(
+          `${name}:${i + 1} fenced deploy command ${targetProblems.join("; ")}: ${statement.slice(0, 160)}`,
+        );
       }
       continue;
     }
@@ -487,14 +539,16 @@ function bareDeployProblems(name, text) {
       next += 1;
       statement += ` ${lines[next].trim()}`;
     }
-    if (!hasConfigAndProject(statement)) {
-      problems.push(`${name}:${i + 1} prose deploy instruction lacks --config/--project: ${statement.slice(0, 160)}`);
-    }
+    const targetProblems = deployTargetProblems(statement);
+    if (!targetProblems.length) continue;
+    problems.push(
+      `${name}:${i + 1} prose deploy instruction ${targetProblems.join("; ")}: ${statement.slice(0, 160)}`,
+    );
   }
   return problems;
 }
 
-test("every documented deploy command names --config and --project (root docs + client-handover)", () => {
+test("every documented deploy command names --config and --project (root + docs + references)", () => {
   const files = markdownFiles(ROOT);
   assert.ok(files.length >= 20, `expected the operator docs to be scanned, found ${files.length}`);
   const problems = files.flatMap((file) =>
@@ -530,6 +584,56 @@ test("an explanatory mention of a bare firebase deploy is prose, not a command",
     "> `firebase deploy` reports indexes as deployed while their builds are still running.",
   ].join("\n");
   assert.deepEqual(bareDeployProblems("fixture.md", doc), []);
+});
+
+/**
+ * W5-R7-F2: the guard used to know only the `firebase deploy` spelling and only
+ * `--project`. The docs (and `functions/README.md`) use `npx firebase-tools
+ * deploy`, `npx firebase deploy` and `-P <alias>`, with a project but no
+ * `--config` — which is exactly the ambiguous shape (prod VPC config implied by
+ * `.firebaserc` while the project is staging). Both the flagless and the
+ * wrong-pair shapes must fail.
+ */
+test("REGRESSION: npx/-P deploy spellings without --config fail", () => {
+  const doc = [
+    "```bash",
+    "npx firebase-tools deploy --only functions --project burgonomics-7faa8",
+    "npx firebase deploy --only firestore",
+    "```",
+  ].join("\n");
+  const problems = bareDeployProblems("fixture.md", doc);
+  assert.equal(problems.length, 2, problems.join("\n"));
+  assert.ok(problems.every((problem) => problem.includes("lacks --config/--project")), problems.join("\n"));
+});
+
+test("REGRESSION: a project named with the wrong config fails", () => {
+  const prodConfigStagingProject = bareDeployProblems(
+    "fixture.md",
+    "```bash\nnpx firebase-tools deploy --config firebase.json --project burgonomics-7faa8 --only functions\n```",
+  );
+  assert.equal(prodConfigStagingProject.length, 1, prodConfigStagingProject.join("\n"));
+  assert.match(prodConfigStagingProject[0], /production config firebase\.json targets staging project burgonomics-7faa8/);
+
+  const stagingConfigProdProject = bareDeployProblems(
+    "fixture.md",
+    "```bash\nnpx firebase-tools deploy --config firebase.staging.json -P production --only functions\n```",
+  );
+  assert.equal(stagingConfigProdProject.length, 1, stagingConfigProdProject.join("\n"));
+  assert.match(stagingConfigProdProject[0], /staging config firebase\.staging\.json targets production project production/);
+
+  // The canonical pairs stay green, including the short -P alias.
+  assert.deepEqual(
+    bareDeployProblems(
+      "fixture.md",
+      [
+        "```bash",
+        "npx firebase-tools deploy --config firebase.json -P production --only functions",
+        "npx firebase-tools deploy --config firebase.staging.json --project burgonomics-7faa8 --only functions",
+        "```",
+      ].join("\n"),
+    ),
+    [],
+  );
 });
 
 // --- factory-configuration truth (W3-R7-F2 / F3) -----------------------------
@@ -648,7 +752,7 @@ test("REGRESSION: a Secret Manager target for a server key fails the secret-targ
  * Borzo/Shadowfax/in-house). The words may survive only next to a retirement
  * note — never as the current architecture.
  */
-const RETIRED_CAPABILITY_DOCS = ["_config/architecture_overview.md", "_config/project_context.md"];
+const RETIRED_CAPABILITY_DOCS = ["_config/architecture_overview.md", "_config/project_context.md", "README.md"];
 const RETIREMENT_NOTE = /\b(retired|retirement|decommission\w*|no longer|legacy|not part of|replaced by|sunset)\b/i;
 
 function retiredCapabilityProblems(name, text) {
@@ -677,6 +781,94 @@ test("REGRESSION: a current Porter/Route/loyalty claim fails the retirement guar
   assert.equal(retiredCapabilityProblems("fixture.md", doc).length, 3);
   // "Router" is a package name, not the Razorpay Route rail.
   assert.deepEqual(retiredCapabilityProblems("fixture.md", "- Built with TanStack Router."), []);
+});
+
+/**
+ * W5-R7-F11: the README is the repo's front door and used absolute
+ * `file:///c:/Users/DELL/...` links (broken for every other operator and the
+ * Git host) plus the gitignored, local-only `CLIENT_HANDOVER_AND_KEYS.md`
+ * presented as the master handover doc. Relative links to tracked files only.
+ */
+test("README links are relative and every target exists (no file:// URLs)", () => {
+  for (const doc of ["README.md", "functions/README.md"]) {
+    const text = readFileSync(path.join(ROOT, doc), "utf8");
+    assert.doesNotMatch(text, /file:\/\/\//i, `${doc}: absolute file:/// link is back`);
+
+    const targets = [...text.matchAll(/\[[^\]]*\]\(([^)]+)\)/g)].map((match) => match[1].trim());
+    assert.ok(targets.length > 0, `${doc}: expected relative links`);
+    for (const raw of targets) {
+      if (/^(?:https?:|mailto:|#)/i.test(raw)) continue;
+      const target = decodeURI(raw.split("#")[0]);
+      if (!target) continue;
+      assert.ok(
+        existsSync(path.resolve(ROOT, path.dirname(doc), target)),
+        `${doc}: link target does not exist: ${raw}`,
+      );
+    }
+  }
+});
+
+/**
+ * W5-R7-F12: the archived prompt streams are kept as history, but they still
+ * prescribed GST-inclusive prices (the owner made GST exclusive on 2026-12-16)
+ * and quoted a stale test count. A historical banner plus corrected wording is
+ * minimum; the guard keeps the inclusive claim from coming back anywhere under
+ * scripts/*.md or docs/**.
+ */
+const GST_INCLUSIVE_LINE =
+  /include[sd]?\s+(?:of\s+)?(?:5%\s*|five\s*percent\s*)?GST|GST[\s-]?inclusive|inclusive\s+of\s+(?:5%\s*)?GST|incl\.?\s*5%\s*GST/i;
+const GST_EXCLUSIVE_NOTE =
+  /\b(exclusive|excludes?|not inclusive|no longer|legacy|historical|retired|superseded|must not|added\s+at\s+checkout)\b/i;
+
+function inclusiveGstProblems(name, text) {
+  const problems = [];
+  text.split(/\r?\n/).forEach((line, index) => {
+    if (!GST_INCLUSIVE_LINE.test(line)) return;
+    if (GST_EXCLUSIVE_NOTE.test(line)) return;
+    problems.push(`${name}:${index + 1} claims GST-inclusive prices: ${line.trim().slice(0, 140)}`);
+  });
+  return problems;
+}
+
+test("historical prompt/docs never claim GST-inclusive prices", () => {
+  const files = [];
+  for (const entry of readdirSync(path.join(ROOT, "scripts"), { withFileTypes: true })) {
+    if (entry.isFile() && entry.name.endsWith(".md")) files.push(path.join("scripts", entry.name));
+  }
+  const walk = (dir) => {
+    if (!existsSync(path.join(ROOT, dir))) return;
+    for (const entry of readdirSync(path.join(ROOT, dir), { withFileTypes: true })) {
+      const rel = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(rel);
+      else if (entry.name.endsWith(".md")) files.push(rel);
+    }
+  };
+  walk("docs");
+  assert.ok(files.length >= 3, `expected the archived prompt docs, found ${files.length}`);
+
+  const problems = files.flatMap((rel) =>
+    inclusiveGstProblems(rel.replace(/\\/g, "/"), readFileSync(path.join(ROOT, rel), "utf8")),
+  );
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+test("REGRESSION: an inclusive-GST prompt/doc line fails the guard", () => {
+  const problems = inclusiveGstProblems(
+    "fixture.md",
+    ["# Old prompt", "Menu prices are inclusive of 5% GST.", "Items Subtotal (incl. 5% GST)"].join("\n"),
+  );
+  assert.equal(problems.length, 2, problems.join("\n"));
+  // The corrected/exclusive wording is legal, including the historical banner.
+  assert.deepEqual(
+    inclusiveGstProblems(
+      "fixture.md",
+      [
+        "> Historical archive — superseded; menu prices exclude GST and 5% is added at checkout.",
+        "Menu prices exclude GST; GST at 5% is added at checkout.",
+      ].join("\n"),
+    ),
+    [],
+  );
 });
 
 test("the functions npm deploy script names the production config and project", () => {

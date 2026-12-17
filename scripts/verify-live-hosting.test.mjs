@@ -1,0 +1,348 @@
+/**
+ * Hermetic tests for scripts/verify-live-hosting.mjs — the post-deploy check
+ * that the LIVE customer/partner Firebase Hosting sites serve the fixed legal
+ * copy, canonical URLs, CSP and association files.
+ *
+ *   node --test scripts/verify-live-hosting.test.mjs
+ *
+ * Zero dependencies, zero network: the auditor is pure and every fetch case
+ * injects a fake implementation.
+ */
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  CUSTOMER_ROUTES,
+  DEFAULT_CUSTOMER_BASE,
+  DEFAULT_PARTNER_BASE,
+  INCLUSIVE_GST,
+  PARTNER_ROUTES,
+  auditLiveHosting,
+  collectSnapshot,
+  cspDirectives,
+  fetchPage,
+  main,
+} from "./verify-live-hosting.mjs";
+
+/** The CSP firebase.json ships for burgonomics-app (no unsafe-inline/eval). */
+const CUSTOMER_CSP =
+  "default-src 'self'; script-src 'self' https://checkout.razorpay.com https://*.razorpay.com https://www.google.com https://www.gstatic.com https://apis.google.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: https:; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self' https://api.razorpay.com https://lumberjack.razorpay.com https://*.razorpay.com https://*.googleapis.com https://*.gstatic.com https://*.firebaseio.com wss://*.firebaseio.com https://*.cloudfunctions.net https://www.google.com https://nominatim.openstreetmap.org; frame-src https://checkout.razorpay.com https://*.razorpay.com https://api.razorpay.com https://www.google.com https://*.firebaseapp.com; frame-ancestors 'self'; object-src 'none'; base-uri 'self'";
+
+const PARTNER_CSP =
+  "default-src 'self'; script-src 'self' https://www.google.com https://www.gstatic.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self' https://*.googleapis.com https://*.gstatic.com https://*.firebaseio.com wss://*.firebaseio.com https://*.cloudfunctions.net https://www.google.com; frame-src 'self' https://www.google.com; frame-ancestors 'self'; object-src 'none'; base-uri 'self'";
+
+/** 25C963BC… — the release certificate fingerprint registered in assetlinks. */
+const CERT_FINGERPRINT =
+  "25:C9:63:BC:E4:6F:15:A4:0B:2D:D6:34:88:6F:83:25:BA:D4:34:32:8F:8C:CC:A7:83:68:73:62:8E:C3:CF:D7";
+
+const HOME_HTML = [
+  "<!doctype html><html><head>",
+  `<link rel="canonical" href="${DEFAULT_CUSTOMER_BASE}/" />`,
+  '<meta property="og:title" content="BURGONOMICS" />',
+  `<meta property="og:url" content="${DEFAULT_CUSTOMER_BASE}/" />`,
+  "</head><body><div id=\"root\"></div></body></html>",
+].join("");
+
+const TERMS_HTML =
+  "<!doctype html><html><body><p>All prices are in Indian Rupees and exclude GST. " +
+  "GST at 5% (CGST 2.5% + SGST 2.5%) is added at checkout, including on the packaging fee, " +
+  "and is shown in the bill breakup before you pay.</p></body></html>";
+
+const PRIVACY_HTML =
+  "<!doctype html><html><body><p>Privacy, grievance and nodal requests: " +
+  "<a href=\"mailto:support@burgonomics.com\">support@burgonomics.com</a>.</p></body></html>";
+
+const aasaBody = (appId) =>
+  JSON.stringify({
+    applinks: {
+      apps: [],
+      details: [
+        {
+          appID: appId,
+          paths: ["/legal/*"],
+        },
+      ],
+    },
+  });
+
+const assetlinksBody = (packageName) =>
+  JSON.stringify([
+    {
+      relation: ["delegate_permission/common.handle_all_urls"],
+      target: {
+        namespace: "android_app",
+        package_name: packageName,
+        sha256_cert_fingerprints: [CERT_FINGERPRINT],
+      },
+    },
+  ]);
+
+function page(body, { status = 200, headers = {} } = {}) {
+  return { status, headers, body };
+}
+
+function goodCustomerSite(overrides = {}) {
+  const pages = {
+    "/": page(HOME_HTML, { headers: { "content-security-policy": CUSTOMER_CSP } }),
+    "/legal/terms": page(TERMS_HTML),
+    "/legal/privacy": page(PRIVACY_HTML),
+    "/legal/grievance": page("<p>Grievance redressal</p>"),
+    "/legal/refund-policy": page("<p>Refund and cancellation policy</p>"),
+    "/legal/delete-account": page("<p>Account deletion steps</p>"),
+    "/.well-known/apple-app-site-association": page(aasaBody("ABCDE12345.com.burgonomics"), {
+      headers: { "content-type": "application/json" },
+    }),
+    "/.well-known/assetlinks.json": page(assetlinksBody("com.burgonomics"), {
+      headers: { "content-type": "application/json" },
+    }),
+    ...overrides,
+  };
+  return { baseUrl: DEFAULT_CUSTOMER_BASE, pages };
+}
+
+function goodPartnerSite(overrides = {}) {
+  const pages = {
+    "/": page("<!doctype html><html><body>Partner</body></html>", {
+      headers: { "content-security-policy": PARTNER_CSP },
+    }),
+    "/terms": page("<p>Partner Terms/EULA</p>"),
+    "/.well-known/apple-app-site-association": page(aasaBody("ABCDE12345.com.burgonomics.partner"), {
+      headers: { "content-type": "application/json" },
+    }),
+    "/.well-known/assetlinks.json": page(assetlinksBody("com.burgonomics.partner"), {
+      headers: { "content-type": "application/json" },
+    }),
+    ...overrides,
+  };
+  return { baseUrl: DEFAULT_PARTNER_BASE, pages };
+}
+
+const goodSnapshot = () => ({ customer: goodCustomerSite(), partner: goodPartnerSite() });
+
+test("the fixed live sites pass every check", () => {
+  assert.deepEqual(auditLiveHosting(goodSnapshot()), []);
+});
+
+test("customer routes cover the four legal pages, delete-account and home", () => {
+  for (const path of ["/", "/legal/terms", "/legal/privacy", "/legal/grievance", "/legal/refund-policy", "/legal/delete-account"]) {
+    assert.ok(CUSTOMER_ROUTES.includes(path), `missing customer route ${path}`);
+  }
+  assert.deepEqual(PARTNER_ROUTES, ["/", "/terms"]);
+});
+
+test("REGRESSION — GST-inclusive Terms copy fails the live check", () => {
+  const snapshot = goodSnapshot();
+  snapshot.customer.pages["/legal/terms"] = page(
+    "<p>Menu prices include GST at 5%. Taxes are included in the price.</p>",
+  );
+  const problems = auditLiveHosting(snapshot);
+  assert.ok(problems.some((p) => /GST-inclusive/.test(p)), problems.join("\n"));
+  assert.equal(INCLUSIVE_GST.test("All prices exclude GST; GST is added at checkout."), false);
+});
+
+test("REGRESSION — the stale legal facts fail (mailboxes, DPO, placeholder, masked FSSAI)", () => {
+  const stale = {
+    "/legal/privacy": page(
+      "<p>privacy@burgonomics.com · nodal@burgonomics.com · Data Protection Officer</p>",
+    ),
+    "/legal/terms": page("<p>[TO BE SUPPLIED: FSSAI] 1072XXXXXXXXXX</p>"),
+  };
+  const problems = auditLiveHosting({ customer: goodCustomerSite(stale), partner: goodPartnerSite() });
+  for (const fragment of [
+    "privacy@burgonomics.com",
+    "nodal@burgonomics.com",
+    "Data Protection Officer",
+    "TO BE SUPPLIED",
+  ]) {
+    assert.ok(problems.some((p) => p.includes(fragment)), `missing stale-fact problem for ${fragment}:\n${problems.join("\n")}`);
+  }
+  assert.ok(
+    problems.some((p) => p.includes("/legal/terms") && p.includes("1072")),
+    problems.join("\n"),
+  );
+});
+
+test("REGRESSION — a weak CSP (unsafe-inline/unsafe-eval script) fails", () => {
+  const snapshot = goodSnapshot();
+  snapshot.customer.pages["/"] = page(HOME_HTML, {
+    headers: {
+      "content-security-policy":
+        "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self'; frame-ancestors 'self'; object-src 'none'",
+    },
+  });
+  const problems = auditLiveHosting(snapshot);
+  assert.ok(problems.some((p) => /script-src still allows 'unsafe-inline'/.test(p)), problems.join("\n"));
+  assert.ok(problems.some((p) => /'unsafe-eval'/.test(p)), problems.join("\n"));
+});
+
+test("a missing CSP header fails", () => {
+  const snapshot = goodSnapshot();
+  snapshot.customer.pages["/"] = page(HOME_HTML);
+  assert.ok(auditLiveHosting(snapshot).some((p) => /no Content-Security-Policy/.test(p)));
+});
+
+test("REGRESSION — an empty AASA / TEAMID placeholder fails", () => {
+  const snapshot = goodSnapshot();
+  snapshot.customer.pages["/.well-known/apple-app-site-association"] = page(
+    JSON.stringify({ applinks: { apps: [], details: [] } }),
+    { headers: { "content-type": "application/json" } },
+  );
+  let problems = auditLiveHosting(snapshot);
+  assert.ok(problems.some((p) => /applinks\.details is empty/.test(p)), problems.join("\n"));
+
+  snapshot.customer.pages["/.well-known/apple-app-site-association"] = page(
+    JSON.stringify({ applinks: { details: [{ appID: "TEAMID.com.burgonomics", paths: ["*"] }] } }),
+    { headers: { "content-type": "application/json" } },
+  );
+  problems = auditLiveHosting(snapshot);
+  assert.ok(problems.some((p) => /TEAMID placeholder/.test(p)), problems.join("\n"));
+});
+
+test("canonical/og pointing away from the web.app site fails", () => {
+  const snapshot = goodSnapshot();
+  snapshot.customer.pages["/"] = page(
+    '<link rel="canonical" href="https://burgonomics.com/" /><meta property="og:url" content="https://burgonomics.com/" />',
+    { headers: { "content-security-policy": CUSTOMER_CSP } },
+  );
+  const problems = auditLiveHosting(snapshot);
+  assert.ok(problems.some((p) => p.includes("canonical points at https://burgonomics.com/")), problems.join("\n"));
+  assert.ok(problems.some((p) => p.includes("og:url points at")), problems.join("\n"));
+});
+
+test("a non-200 legal route fails", () => {
+  const snapshot = goodSnapshot();
+  snapshot.customer.pages["/legal/grievance"] = page("Not found", { status: 404 });
+  assert.ok(auditLiveHosting(snapshot).some((p) => /legal\/grievance: HTTP 404/.test(p)));
+});
+
+test("empty assetlinks / wrong package fails", () => {
+  const snapshot = goodSnapshot();
+  snapshot.partner.pages["/.well-known/assetlinks.json"] = page("[]", {
+    headers: { "content-type": "application/json" },
+  });
+  assert.ok(auditLiveHosting(snapshot).some((p) => /empty assetlinks array/.test(p)));
+
+  snapshot.partner.pages["/.well-known/assetlinks.json"] = page(assetlinksBody("com.burgonomics"), {
+    headers: { "content-type": "application/json" },
+  });
+  assert.ok(
+    auditLiveHosting(snapshot).some((p) => /no target for package com\.burgonomics\.partner/.test(p)),
+  );
+});
+
+test("a wrong association content-type fails (iOS rejects a non-JSON AASA)", () => {
+  const snapshot = goodSnapshot();
+  snapshot.customer.pages["/.well-known/apple-app-site-association"] = page(
+    aasaBody("ABCDE12345.com.burgonomics"),
+    { headers: { "content-type": "text/html" } },
+  );
+  assert.ok(auditLiveHosting(snapshot).some((p) => /expected application\/json/.test(p)));
+});
+
+test("cspDirectives parses directive token lists", () => {
+  const directives = cspDirectives(CUSTOMER_CSP);
+  assert.equal(directives.get("script-src")[0], "'self'");
+  assert.ok(directives.get("frame-ancestors").includes("'self'"));
+  assert.deepEqual(cspDirectives(""), new Map());
+});
+
+test("fetchPage retries a transient 5xx and then succeeds", async () => {
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls += 1;
+    if (calls === 1) return { status: 503, headers: new Headers(), text: async () => "busy" };
+    return { status: 200, headers: new Headers({ "content-type": "text/html" }), text: async () => "ok" };
+  };
+  const result = await fetchPage("https://example.test/", { attempts: 2, delayMs: 0, fetchImpl });
+  assert.equal(calls, 2);
+  assert.equal(result.status, 200);
+  assert.equal(result.body, "ok");
+});
+
+test("collectSnapshot turns an unreachable site into a fail-closed page error", async () => {
+  const fetchImpl = async () => {
+    throw new Error("ECONNREFUSED");
+  };
+  const snapshot = await collectSnapshot({
+    customerBase: DEFAULT_CUSTOMER_BASE,
+    partnerBase: DEFAULT_PARTNER_BASE,
+    fetchImpl,
+    attempts: 1,
+    delayMs: 0,
+  });
+  assert.match(snapshot.customer.pages["/"].error, /ECONNREFUSED/);
+  const problems = auditLiveHosting(snapshot);
+  assert.ok(problems.some((p) => /unreachable \(ECONNREFUSED\)/.test(p)), problems.join("\n"));
+});
+
+test("main exits 0 on a fixed live snapshot and 1 on a stale one (fail closed)", async () => {
+  const stdout = { write() {} };
+  const capture = () => {
+    let text = "";
+    return { stderr: { write: (value) => { text += value; } }, text: () => text };
+  };
+
+  const good = capture();
+  const goodCode = await main({
+    env: {},
+    stdout,
+    stderr: good.stderr,
+    attempts: 1,
+    delayMs: 0,
+    fetchImpl: async (url) => {
+      const mapped = new Map([
+        [`${DEFAULT_CUSTOMER_BASE}/`, HOME_HTML],
+        [`${DEFAULT_CUSTOMER_BASE}/legal/terms`, TERMS_HTML],
+        [`${DEFAULT_CUSTOMER_BASE}/legal/privacy`, PRIVACY_HTML],
+        [`${DEFAULT_CUSTOMER_BASE}/legal/grievance`, "<p>grievance</p>"],
+        [`${DEFAULT_CUSTOMER_BASE}/legal/refund-policy`, "<p>refund</p>"],
+        [`${DEFAULT_CUSTOMER_BASE}/legal/delete-account`, "<p>delete</p>"],
+        [`${DEFAULT_PARTNER_BASE}/`, "<p>partner</p>"],
+        [`${DEFAULT_PARTNER_BASE}/terms`, "<p>terms</p>"],
+      ]);
+      const headers = new Headers();
+      if (url.endsWith(".well-known/apple-app-site-association")) {
+        headers.set("content-type", "application/json");
+        return {
+          status: 200,
+          headers,
+          text: async () =>
+            url.startsWith(DEFAULT_CUSTOMER_BASE)
+              ? aasaBody("ABCDE12345.com.burgonomics")
+              : aasaBody("ABCDE12345.com.burgonomics.partner"),
+        };
+      }
+      if (url.endsWith(".well-known/assetlinks.json")) {
+        headers.set("content-type", "application/json");
+        return {
+          status: 200,
+          headers,
+          text: async () =>
+            assetlinksBody(url.startsWith(DEFAULT_CUSTOMER_BASE) ? "com.burgonomics" : "com.burgonomics.partner"),
+        };
+      }
+      if (url === `${DEFAULT_CUSTOMER_BASE}/` || url === `${DEFAULT_PARTNER_BASE}/`) {
+        headers.set(
+          "content-security-policy",
+          url.startsWith(DEFAULT_CUSTOMER_BASE) ? CUSTOMER_CSP : PARTNER_CSP,
+        );
+      }
+      return { status: 200, headers, text: async () => mapped.get(url) ?? "<p>ok</p>" };
+    },
+  });
+  assert.equal(goodCode, 0, good.text());
+  assert.deepEqual(good.text(), "");
+
+  const stale = capture();
+  const staleCode = await main({
+    env: {},
+    stdout,
+    stderr: stale.stderr,
+    attempts: 1,
+    delayMs: 0,
+    fetchImpl: async () => ({ status: 404, headers: new Headers(), text: async () => "missing" }),
+  });
+  assert.equal(staleCode, 1);
+  assert.match(stale.text(), /LIVE HOSTING FAILED/);
+  assert.match(stale.text(), /HTTP 404/);
+});

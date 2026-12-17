@@ -251,3 +251,7 @@ jobs:
         run: node scripts/firestore-rules-drift.mjs
         env:
           RULES_REF: ${{ vars.FIRESTORE_RULES_REF }}
+          # Optional PAT for private mirrors (the script sends it as a bearer
+          # token). Both app repos are public today, so an empty value is
+          # harmless and the job still fails loudly on a 404/HTTP error.
+          RULES_SYNC_TOKEN: ${{ secrets.RULES_SYNC_TOKEN }}

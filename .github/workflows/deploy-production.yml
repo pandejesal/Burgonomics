@@ -4,19 +4,31 @@
 #
 # Fail-loud gates, in order:
 #   1. Typed confirmation must equal burgonomics-prod (scripts/release/assert-project.mjs).
-#   2. Live Razorpay keys must be present and live: RAZORPAY_KEY_ID (or RZP_LIVE_KEY_ID)
+#      This gate runs for EVERY deploy_scope (functions / firestore / storage / both).
+#   2. For functions-scoped deploys (functions, both; not petpooja_only): live
+#      Razorpay keys must be present and live: RAZORPAY_KEY_ID (or RZP_LIVE_KEY_ID)
 #      must start rzp_live_; RAZORPAY_KEY_SECRET / RAZORPAY_WEBHOOK_SECRET present.
 #      scripts/release/check-live-keys.mjs exits 1 otherwise — no mock success,
 #      no deploy. The same values are written to functions/.env because a CI
 #      checkout has no .env (see PRODUCTION_RUNBOOK.md §2a) and functions read
 #      plain process.env via dotenv.
-#   3. FIREBASE_SERVICE_ACCOUNT must be present in the production environment.
-#   4. OTP_HMAC_SECRET must be present (boot refuses without it); the written
-#      functions/.env also sets BRANCH_SECRETS_STRICT=true (boot refuses
-#      production without it) and ships Petpooja either with its full key set
-#      (keys + live URLs) or explicitly as PETPOOJA_ENABLED=false.
+#   3. FIREBASE_SERVICE_ACCOUNT must be present in the production environment —
+#      for every deploy_scope (firestore/storage deployments need credentials
+#      too).
+#   4. For functions-scoped deploys: OTP_HMAC_SECRET must be present (boot
+#      refuses without it); the written functions/.env also sets
+#      BRANCH_SECRETS_STRICT=true (boot refuses production without it) and ships
+#      Petpooja either with its full key set (keys + live URLs) or explicitly as
+#      PETPOOJA_ENABLED=false.
 #   5. A `test` job (no secrets) runs the targeted env + workflow-contract
 #      suites first; the approval-gated deploy job `needs` it.
+#
+# Rules/storage hotfixes (deploy_scope=firestore|storage) do NOT require live
+# Razorpay keys or OTP_HMAC_SECRET: shipping a firestore.rules or storage.rules
+# fix must not be blocked on a payment/OTP secret the rule file never reads.
+# They still require the typed target confirmation (gate 1), the Firebase
+# service account (gate 3) and the approval environment; the index preflight
+# runs whenever functions are in scope.
 #
 # Petpooja-only profile (`petpooja_only=true` input): brings the POS bridge
 # live before payments KYC. The Razorpay live-key gate and the OTP requirement
@@ -127,11 +139,13 @@ jobs:
           cache-dependency-path: functions/package-lock.json
 
       # Gate 2: FAIL LOUD when live keys are absent/test/mock. Runs before the
-      # .env is written and long before any deploy command. Skipped only by
-      # the explicit petpooja_only profile (payments intentionally absent;
-      # the runtime serves only /health + /petpooja/* in that profile).
+      # .env is written and long before any deploy command. Applies only when
+      # functions are in scope (W5-R7-F9): a firestore/storage rules hotfix does
+      # not read these keys and must not be blocked on them. Skipped by the
+      # explicit petpooja_only profile too (payments intentionally absent; the
+      # runtime serves only /health + /petpooja/* in that profile).
       - name: Live-key gate (RZP_LIVE / RAZORPAY_* must be live, never mock)
-        if: ${{ !inputs.petpooja_only }}
+        if: ${{ !inputs.petpooja_only && (inputs.deploy_scope == 'functions' || inputs.deploy_scope == 'both') }}
         run: node scripts/release/check-live-keys.mjs
         env:
           RAZORPAY_KEY_ID: ${{ secrets.RZP_LIVE_KEY_ID || secrets.RAZORPAY_KEY_ID }}
@@ -159,6 +173,17 @@ jobs:
         run: npm ci
         working-directory: functions
 
+      # W5-R7-F9: petpooja_only is a functions profile; refuse it for a
+      # rules-only scope instead of silently skipping the profile.
+      - name: Petpooja-only profile requires a functions deploy
+        if: ${{ inputs.petpooja_only }}
+        run: |
+          set -euo pipefail
+          case "${{ inputs.deploy_scope }}" in
+            functions|both) ;;
+            *) echo "::error::petpooja_only requires deploy_scope 'functions' or 'both' — refusing a ${{ inputs.deploy_scope }}-only Petpooja-only deploy"; exit 1 ;;
+          esac
+
       # A CI checkout has no functions/.env (gitignored); without this the
       # deploy would ship zero env vars. Only gated values + project identity
       # are written — never mock defaults. This step is also the fail-before-
@@ -166,7 +191,10 @@ jobs:
       # (mandatory), BRANCH_SECRETS_STRICT=true (written unconditionally),
       # and Petpooja — either its full key set + live URLs, or an explicit
       # PETPOOJA_ENABLED=false. Partial Petpooja config refuses the deploy.
+      # Functions-scoped only (W5-R7-F9): firestore/storage rule deploys never
+      # read this file, so a rules hotfix must not require OTP/Petpooja keys.
       - name: Write functions/.env from gated production secrets
+        if: ${{ inputs.deploy_scope == 'functions' || inputs.deploy_scope == 'both' }}
         run: |
           set -euo pipefail
           petpooja_only=false

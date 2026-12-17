@@ -14,7 +14,13 @@
 #   3. runs scripts/validate-mobile-hosting.cjs with NO
 #      --allow-unresolved-teamid: a missing/mismatched AASA, a blanket
 #      dotfile ignore, or a wrong JSON content-type FAILS the lane,
-#   4. only then runs `firebase deploy --only hosting`.
+#   4. only then runs `firebase deploy --only hosting`,
+#   5. and finally reads the LIVE sites (scripts/verify-live-hosting.mjs) and
+#      fails closed unless the customer/partner hosts serve the fixed bundle:
+#      exclusive-GST Terms, no privacy@/nodal@ mailboxes or DPO line, no
+#      [TO BE SUPPLIED/FSSAI placeholder, web.app canonical/OG, a CSP without
+#      script 'unsafe-inline'/'unsafe-eval', and non-empty AASA/assetlinks.
+#      A green deploy is not proof; reviewers read the live site.
 # Artifact secrets: FIREBASE_SERVICE_ACCOUNT + APPLE_TEAM_ID +
 # MOBILE_PRODUCTION_ENV + GOOGLE_SERVICES_JSON_BASE64 (per app) must exist
 # in the `production` environment; every gate fails closed naming the
@@ -98,6 +104,7 @@ jobs:
           scripts/firebase-deploy-config.test.mjs
           scripts/release/check-release-secrets.test.mjs
           scripts/validate-android-release-workflow.test.cjs
+          scripts/verify-live-hosting.test.mjs
 
   deploy-hosting:
     name: Build publish dirs, validate AASA, deploy hosting
@@ -207,7 +214,7 @@ jobs:
           GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
         run: |
           set -euo pipefail
-          npm ci --legacy-peer-deps
+          npm ci --legacy-peer-deps --ignore-scripts
           node scripts/prepare-native-config.mjs android
           npm run build:mobile
 
@@ -220,7 +227,7 @@ jobs:
           GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
         run: |
           set -euo pipefail
-          npm ci
+          npm ci --ignore-scripts
           node scripts/prepare-native-config.mjs android
           npm run build:mobile
 
@@ -232,3 +239,13 @@ jobs:
 
       - name: Deploy hosting only (explicit production project + config)
         run: firebase deploy --config firebase.json --project burgonomics-prod --only hosting
+
+      # Post-deploy verification (round-7 findings W5-R2-F1/F3, W5-R7-F1): the
+      # live customer host once served a stale bundle (GST-inclusive Terms,
+      # privacy@/nodal@ mailboxes, a DPO line, an FSSAI placeholder, a weaker
+      # CSP and an empty AASA) while this lane reported success. Read the live
+      # sites and fail closed on any stale fact. CDN propagation is handled with
+      # a bounded retry inside the script; a real failure is not retried in a
+      # loop here.
+      - name: Verify live customer + partner hosting (legal, canonical, CSP, associations)
+        run: node scripts/verify-live-hosting.mjs

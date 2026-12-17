@@ -1,0 +1,207 @@
+"use strict";
+/**
+ * Static contract tests for the root GitHub Actions lanes (no YAML dependency).
+ *
+ *   node --test scripts/deploy-workflow-contracts.test.cjs
+ *
+ * Pins three round-7 findings that a YAML shape change could undo silently:
+ *   - W5-R7-F7: every cross-repo checkout sets `persist-credentials: false`.
+ *   - W5-R7-F8: the rules-drift compare step receives RULES_SYNC_TOKEN (the
+ *     script reads it for private mirrors; docs/script agree on the name).
+ *   - W5-R7-F9: the production lane's live-key / OTP / Petpooja gates apply
+ *     only when functions are in scope, while the typed-target and service
+ *     account gates stay unconditional (fail-closed for every scope).
+ *   - W5-R2-F1/F3: the hosting lane verifies the LIVE sites after deploy and
+ *     installs both app repos with --ignore-scripts.
+ */
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const ROOT = path.resolve(__dirname, "..");
+const WORKFLOW_DIR = path.join(ROOT, ".github", "workflows");
+
+const readWorkflow = (name) =>
+  fs.readFileSync(path.join(WORKFLOW_DIR, name), "utf8").replace(/\r\n?/g, "\n");
+
+/** Comment lines carry prose that looks like code; strip them for assertions. */
+const stripComments = (text) =>
+  text
+    .split("\n")
+    .filter((line) => line.trimStart()[0] !== "#")
+    .join("\n");
+
+const CODE = {
+  deployHosting: stripComments(readWorkflow("deploy-hosting.yml")),
+  deployProduction: stripComments(readWorkflow("deploy-production.yml")),
+  functionsCi: stripComments(readWorkflow("functions-ci.yml")),
+  harnessGate: stripComments(readWorkflow("customer-emulator-harness-gate.yml")),
+};
+
+/** One YAML list item (a workflow step) per block, at 6-space indentation. */
+function stepBlocks(text) {
+  const blocks = [];
+  let current = [];
+  for (const line of text.split("\n")) {
+    if (/^ {6}- /.test(line)) {
+      if (current.length) blocks.push(current.join("\n"));
+      current = [line];
+    } else if (current.length) {
+      current.push(line);
+    }
+  }
+  if (current.length) blocks.push(current.join("\n"));
+  return blocks;
+}
+
+function stepNamed(text, nameFragment) {
+  return stepBlocks(text).find((block) => block.includes(`- name: ${nameFragment}`));
+}
+
+/** Checkout steps that name a foreign/other repository. */
+function repositoryCheckouts(text) {
+  return stepBlocks(text)
+    .filter((block) => /uses:\s*actions\/checkout@/.test(block))
+    .filter((block) => /^\s+repository:/m.test(block));
+}
+
+// --- W5-R7-F7 --------------------------------------------------------------
+
+function missingPersistCredentials(workflowName, text) {
+  return repositoryCheckouts(text)
+    .filter((block) => !/persist-credentials:\s*false/.test(block))
+    .map((block) => `${workflowName}: checkout of ${/repository:\s*(\S+)/.exec(block)?.[1] ?? "?"} persists credentials`);
+}
+
+test("every cross-repo checkout sets persist-credentials: false", () => {
+  const workflows = fs.readdirSync(WORKFLOW_DIR).filter((name) => name.endsWith(".yml"));
+  const problems = workflows.flatMap((name) => missingPersistCredentials(name, stripComments(readWorkflow(name))));
+  assert.deepEqual(problems, [], problems.join("\n"));
+  assert.ok(repositoryCheckouts(CODE.harnessGate).length >= 1, "the harness gate should have a repository checkout");
+});
+
+test("REGRESSION: a repository checkout without persist-credentials: false is rejected", () => {
+  const fixture = [
+    "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4",
+    "        with:",
+    "          repository: pandejesal/Burgonomics-App",
+    "          path: burgonomics-foundation-core",
+  ].join("\n");
+  assert.equal(missingPersistCredentials("fixture.yml", fixture).length, 1);
+  assert.deepEqual(
+    missingPersistCredentials(
+      "fixture.yml",
+      `${fixture}\n          persist-credentials: false`,
+    ),
+    [],
+  );
+});
+
+// --- W5-R7-F8 --------------------------------------------------------------
+
+test("the rules-drift compare step receives RULES_SYNC_TOKEN", () => {
+  const block = stepNamed(CODE.functionsCi, "Compare firestore.rules across the three repositories");
+  assert.ok(block, "drift compare step missing");
+  assert.match(block, /run:\s*node scripts\/firestore-rules-drift\.mjs/);
+  assert.match(block, /RULES_REF:\s*\$\{\{\s*vars\.FIRESTORE_RULES_REF\s*\}\}/);
+  assert.match(block, /RULES_SYNC_TOKEN:\s*\$\{\{\s*secrets\.RULES_SYNC_TOKEN\s*\}\}/);
+});
+
+// --- W5-R7-F9 --------------------------------------------------------------
+
+const FUNCTIONS_SCOPE =
+  /inputs\.deploy_scope\s*==\s*'functions'\s*\|\|\s*inputs\.deploy_scope\s*==\s*'both'/;
+
+test("the live-key gate is functions-scoped but still blocks every functions deploy", () => {
+  const block = stepNamed(CODE.deployProduction, "Live-key gate");
+  assert.ok(block, "live-key gate missing");
+  assert.match(block, /node scripts\/release\/check-live-keys\.mjs/, "live-key gate must still run the checker");
+  const condition = /if:\s*(\$\{\{[^\n]+\}\})/.exec(block)?.[1] ?? "";
+  assert.match(condition, /!inputs\.petpooja_only/, "live-key gate must keep the Petpooja-only exemption");
+  assert.match(condition, FUNCTIONS_SCOPE, "live-key gate must run only for functions/both scopes");
+});
+
+test("the OTP/Petpooja .env writer is functions-scoped and guarded separately", () => {
+  const writer = stepNamed(CODE.deployProduction, "Write functions/.env from gated production secrets");
+  assert.ok(writer, "env writer missing");
+  assert.match(writer, /OTP_HMAC_SECRET/, "OTP gate must still live in the writer");
+  const condition = /if:\s*(\$\{\{[^\n]+\}\})/.exec(writer)?.[1] ?? "";
+  assert.match(condition, FUNCTIONS_SCOPE, "env writer must run only for functions/both scopes");
+
+  const scopeGuard = stepNamed(CODE.deployProduction, "Petpooja-only profile requires a functions deploy");
+  assert.ok(scopeGuard, "petpooja_only scope guard missing");
+  assert.match(scopeGuard, /if:\s*\$\{\{\s*inputs\.petpooja_only\s*\}\}/);
+  assert.ok(
+    CODE.deployProduction.indexOf(scopeGuard) < CODE.deployProduction.indexOf(writer),
+    "the petpooja_only scope guard must run before the env writer",
+  );
+});
+
+test("typed-target and service-account gates stay unconditional for every scope", () => {
+  const target = stepNamed(CODE.deployProduction, "Assert typed target is burgonomics-prod");
+  assert.ok(target, "typed-target gate missing");
+  assert.doesNotMatch(target, /\n\s+if:/, "typed-target assertion must run for every deploy_scope");
+  assert.match(target, /assert-project\.mjs burgonomics-prod/);
+
+  const sa = stepNamed(CODE.deployProduction, "Firebase service-account gate");
+  assert.ok(sa, "service-account gate missing");
+  assert.doesNotMatch(sa, /\n\s+if:/, "service-account gate must run for every deploy_scope");
+
+  const preflight = stepNamed(CODE.deployProduction, "Firestore composite-index preflight");
+  assert.ok(preflight, "index preflight missing");
+  assert.match(
+    preflight,
+    /if:\s*\$\{\{\s*inputs\.deploy_scope\s*==\s*'functions'\s*\|\|\s*inputs\.deploy_scope\s*==\s*'both'\s*\}\}/,
+    "index preflight must stay functions-scoped",
+  );
+});
+
+test("the firestore-only deploy path never needs a Razorpay key", () => {
+  const deploy = stepNamed(CODE.deployProduction, "Deploy (explicit production project + config)");
+  assert.ok(deploy, "deploy step missing");
+  const firestoreCase = deploy
+    .split("\n")
+    .filter((line) => /^\s+firestore\)/.test(line))
+    .join("\n");
+  assert.match(firestoreCase, /firebase deploy --config firebase\.json --project burgonomics-prod --only firestore/);
+  assert.doesNotMatch(firestoreCase, /RAZORPAY/i, "the rules-only case must not require a Razorpay key");
+  assert.doesNotMatch(firestoreCase, /OTP_HMAC/i, "the rules-only case must not require OTP_HMAC_SECRET");
+});
+
+test("REGRESSION: an unconditional live-key gate would be rejected", () => {
+  const fixture = [
+    "      - name: Live-key gate (RZP_LIVE / RAZORPAY_* must be live, never mock)",
+    "        if: ${{ !inputs.petpooja_only }}",
+    "        run: node scripts/release/check-live-keys.mjs",
+  ].join("\n");
+  const condition = /if:\s*(\$\{\{[^\n]+\}\})/.exec(fixture)?.[1] ?? "";
+  assert.doesNotMatch(condition, FUNCTIONS_SCOPE, "fixture must model the pre-fix unconditional gate");
+});
+
+// --- W5-R2-F1 / F3 ---------------------------------------------------------
+
+test("the hosting lane verifies the live sites after deploy", () => {
+  const deployAt = CODE.deployHosting.indexOf(
+    "firebase deploy --config firebase.json --project burgonomics-prod --only hosting",
+  );
+  const verifyAt = CODE.deployHosting.indexOf("node scripts/verify-live-hosting.mjs");
+  assert.ok(deployAt !== -1, "hosting deploy command missing");
+  assert.ok(verifyAt !== -1, "post-deploy live verification step missing");
+  assert.ok(verifyAt > deployAt, "live verification must run AFTER the deploy");
+  const block = stepNamed(CODE.deployHosting, "Verify live customer + partner hosting");
+  assert.ok(block, "verification step must be named so it is reviewable");
+  assert.match(block, /run:\s*node scripts\/verify-live-hosting\.mjs/);
+});
+
+test("the hosting lane never installs app dependencies without --ignore-scripts", () => {
+  const installs = CODE.deployHosting
+    .split("\n")
+    .filter((line) => /\bnpm\s+(?:ci|install)\b/.test(line))
+    // A pinned global CLI install is not a project install and is exempt.
+    .filter((line) => !/--global\b|(?:^|\s)-g(?:\s|$)/.test(line));
+  assert.ok(installs.length >= 2, "expected both app-repo installs");
+  for (const line of installs) {
+    assert.match(line, /--ignore-scripts/, `install on the secret-bearing runner lacks --ignore-scripts: ${line.trim()}`);
+  }
+});

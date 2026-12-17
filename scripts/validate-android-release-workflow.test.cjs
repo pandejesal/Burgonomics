@@ -144,6 +144,9 @@ const APP_INSTALL_WORKFLOWS = [
   ".github/workflows/web-e2e.yml",
   ".github/workflows/customer-emulator-harness-gate.yml",
   ".github/workflows/android-release-aab.yml",
+  // W5-R2-F3 / W5-R7-F1: the hosting lane installs BOTH app repos on a runner
+  // that holds the Firebase service account and APPLE_TEAM_ID.
+  ".github/workflows/deploy-hosting.yml",
 ];
 
 function bareNpmInstallProblems(name, text) {
@@ -165,6 +168,23 @@ function bareNpmInstallProblems(name, text) {
 test("app-repo installs in root lanes never execute dependency lifecycle scripts", () => {
   const problems = APP_INSTALL_WORKFLOWS.flatMap((rel) => bareNpmInstallProblems(rel, read(rel)));
   assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+test("REGRESSION: the hosting lane's --legacy-peer-deps install still needs --ignore-scripts", () => {
+  const yml = read(".github/workflows/deploy-hosting.yml");
+  // Both app installs are project installs (not a global CLI), so both must
+  // suppress dependency lifecycle scripts; the customer one also carries
+  // --legacy-peer-deps, which must not be read as an exemption.
+  const installs = yml.split(/\r?\n/).filter((line) => /\bnpm\s+ci\b/.test(line));
+  assert.ok(installs.length >= 2, "expected both app-repo installs in the hosting lane");
+  for (const line of installs) {
+    assert.match(line, /--ignore-scripts/, `hosting install lacks --ignore-scripts: ${line.trim()}`);
+  }
+  assert.equal(
+    bareNpmInstallProblems("fixture.yml", "        run: npm ci --legacy-peer-deps").length,
+    1,
+    "a --legacy-peer-deps install without --ignore-scripts must be rejected",
+  );
 });
 
 test("REGRESSION: a bare npm ci / npm install in an app-install lane is rejected", () => {
@@ -246,6 +266,53 @@ test("backend upgrade spec names the canonical claim roles, aliases only as alia
       /alias|normaliz|never stored/i,
       `a stale claim name is presented as current: ${line.trim().slice(0, 160)}`,
     );
+  }
+});
+
+/**
+ * W5-R7-F6: `references/firestore_schema.md` calls itself the single source of
+ * truth but listed a fraction of `firestore.rules`, presented the legacy
+ * `branches.petpooja` credential map as current (production runs
+ * BRANCH_SECRETS_STRICT=true and reads `branch_secrets/{branchId}`), and
+ * omitted `driver` from the users role union.
+ */
+test("firestore schema names the real collections, the legacy vendor map and every claim role", () => {
+  const schema = read("references/firestore_schema.md");
+
+  for (const collection of [
+    "branch_secrets",
+    "rate_limits",
+    "settlement_payments",
+    "coupon_redemptions",
+    "account_pii_anonymisation",
+    "petpooja_sync_logs",
+    "petpooja_webhook_replays",
+    "dispatch_order_map",
+    "order_ratings",
+    "admin_stores",
+  ]) {
+    assert.ok(schema.includes(collection), `firestore_schema.md must list ${collection}`);
+  }
+
+  const branchBlock = schema.slice(
+    schema.indexOf("### `branches/{branchId}`"),
+    schema.indexOf("\n### `products/{productId}`"),
+  );
+  assert.ok(branchBlock.length > 0, "branches schema block missing");
+  assert.match(
+    branchBlock,
+    /LEGACY[\s\S]{0,700}petpooja\??:\s*\{/i,
+    "branches.petpooja must be marked LEGACY next to the field",
+  );
+  assert.ok(
+    branchBlock.includes("branch_secrets/{branchId}"),
+    "branches schema must name the canonical branch_secrets/{branchId} binding",
+  );
+
+  const usersBlock = schema.slice(schema.indexOf("### `users/{uid}`"), schema.indexOf("\n### `orders/{orderId}`"));
+  assert.match(usersBlock, /role:[^\n]*'driver'/, "users.role union must include driver");
+  for (const role of CANONICAL_CLAIM_ROLES) {
+    assert.ok(usersBlock.includes(`'${role}'`), `users.role union must include ${role}`);
   }
 });
 

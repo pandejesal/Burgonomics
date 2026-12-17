@@ -37,6 +37,16 @@ function readWorkflow(): string {
   throw new Error("functions-ci.yml not found from the functions test cwd");
 }
 
+/** Extract one top-level job block (stops before the next job at 2-space indent). */
+function jobBlock(yml: string, name: string): string {
+  const marker = `\n  ${name}:\n`;
+  const start = yml.indexOf(marker);
+  expect(start, `${name} job`).toBeGreaterThan(-1);
+  const rest = yml.slice(start + 1);
+  const next = rest.search(/\n {2}[a-zA-Z0-9_-]+:\n/);
+  return next === -1 ? rest : rest.slice(0, next);
+}
+
 /** The `branches:` list under `on.push`. */
 function pushBranches(yml: string): string[] {
   const block = yml.match(/\n {2}push:\n {4}branches:\n((?: {6}- .+\n)+)/);
@@ -167,12 +177,12 @@ describe("Functions CI emulator job", () => {
     // firebase-tools 15 refuses anything below 21 ("no longer supports Java
     // version before 21"); the local JBR is 21, which is why the suites ran here.
     expect(yml).toContain('java-version: "21"');
-    const job = yml.slice(yml.indexOf("firestore-rules-emulator:"));
+    const job = jobBlock(yml, "firestore-rules-emulator");
     expect(job).not.toContain("secrets.");
   });
 
   it("installs the firebase CLI at a pinned version (it is not a dependency)", () => {
-    const job = yml.slice(yml.indexOf("firestore-rules-emulator:"));
+    const job = jobBlock(yml, "firestore-rules-emulator");
     const install = job.match(/run: npm install --global firebase-tools@(\d+\.\d+\.\d+)/);
     expect(install, "pinned firebase-tools install").toBeTruthy();
     // The CLI must be present before any emulator script runs.
@@ -193,11 +203,7 @@ describe("Functions CI emulator job", () => {
  */
 describe("Functions CI storage-rules job", () => {
   const yml = readWorkflow();
-  const job = () => {
-    const at = yml.indexOf("\n  storage-rules-emulator:\n");
-    expect(at, "storage-rules-emulator job").toBeGreaterThan(-1);
-    return yml.slice(at);
-  };
+  const job = () => jobBlock(yml, "storage-rules-emulator");
 
   it("runs the storage rules suite in its own job and cannot be skipped quietly", () => {
     expect(job()).toContain("run: npm run test:storage-rules");

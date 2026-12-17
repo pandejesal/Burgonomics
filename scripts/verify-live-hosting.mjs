@@ -1,0 +1,397 @@
+#!/usr/bin/env node
+/**
+ * Post-deploy verification for the LIVE Firebase Hosting sites.
+ *
+ * Why this exists (round-7 findings W5-R2-F1 / W5-R2-F3 / W5-R7-F1): a green
+ * `firebase deploy --only hosting` proves the upload succeeded, not that the
+ * live sites serve the fixed bundle. The live customer site was observed
+ * serving a stale build: GST-inclusive Terms, the uncreated
+ * privacy@/nodal@ mailboxes, a "Data Protection Officer" line, an FSSAI
+ * placeholder, a weaker CSP and an empty apple-app-site-association. Reviewers
+ * read the live site, so every one of those facts has to be asserted AFTER the
+ * deploy or the lane can report success while shipping copy that was fixed
+ * months ago.
+ *
+ * The auditor is pure: `auditLiveHosting(snapshot)` takes already-fetched
+ * pages and returns problems. `collectSnapshot()` is the only network code, so
+ * the unit tests never touch the internet.
+ *
+ * Usage:
+ *   node scripts/verify-live-hosting.mjs
+ *
+ *   CUSTOMER_SITE_BASE   override the customer site base (default
+ *                        https://burgonomics.web.app)
+ *   PARTNER_SITE_BASE    override the partner site base (default
+ *                        https://burgonomics-partner-prod.web.app)
+ *
+ * Exit codes: 0 every live check passed, 1 a live fact is stale/missing.
+ */
+import { pathToFileURL } from "node:url";
+
+export const DEFAULT_CUSTOMER_BASE = "https://burgonomics.web.app";
+export const DEFAULT_PARTNER_BASE = "https://burgonomics-partner-prod.web.app";
+
+/** Routes Apple/Google reviewers and customers actually open. */
+export const CUSTOMER_ROUTES = [
+  "/",
+  "/legal/terms",
+  "/legal/privacy",
+  "/legal/grievance",
+  "/legal/refund-policy",
+  "/legal/delete-account",
+];
+export const PARTNER_ROUTES = ["/", "/terms"];
+
+const AASA = "/.well-known/apple-app-site-association";
+const ASSETLINKS = "/.well-known/assetlinks.json";
+
+/**
+ * Inclusive-GST wording. The owner's 2026-12-16 decision made GST exclusive
+ * (menu prices are pre-GST; 5% = CGST 2.5% + SGST 2.5% is added at checkout on
+ * food and packaging, never on delivery), so any of these on a live page is a
+ * stale bundle. "exclude GST" does NOT match: `include` is not a substring of
+ * `exclude`.
+ */
+export const INCLUSIVE_GST =
+  /include[sd]?\s+(?:of\s+)?(?:5%\s*|five\s*percent\s*)?GST|GST[\s-]?inclusive|inclusive\s+of\s+(?:5%\s*)?GST|incl\.?\s*5%\s*GST|prices?\s+include\b[^.\n]{0,20}\bGST/i;
+
+/** Facts that must not be live anywhere on the customer legal surfaces. */
+export const STALE_LEGAL_FACTS = [
+  { pattern: /\[\s*TO BE SUPPLIED/i, label: "a [TO BE SUPPLIED: …] placeholder" },
+  { pattern: /1072X{6,}/i, label: "the masked FSSAI placeholder 1072XXXXXXXXXX" },
+  { pattern: /privacy@burgonomics\.com/i, label: "the uncreated privacy@burgonomics.com mailbox" },
+  { pattern: /nodal@burgonomics\.com/i, label: "the uncreated nodal@burgonomics.com mailbox" },
+  { pattern: /Data Protection Officer/i, label: "a Data Protection Officer line" },
+];
+
+function headerValue(headers, name) {
+  if (!headers) return undefined;
+  const key = Object.keys(headers).find((candidate) => candidate.toLowerCase() === name.toLowerCase());
+  return key === undefined ? undefined : headers[key];
+}
+
+/** Directive -> token list, e.g. script-src -> ["'self'", "https://…"]. */
+export function cspDirectives(csp) {
+  const directives = new Map();
+  for (const part of String(csp ?? "").split(";")) {
+    const tokens = part.trim().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) continue;
+    directives.set(tokens[0].toLowerCase(), tokens.slice(1));
+  }
+  return directives;
+}
+
+function parseJson(body) {
+  try {
+    return { value: JSON.parse(body) };
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+function canonicalHref(html) {
+  const tag = /<link\b[^>]*rel=["']canonical["'][^>]*>/i.exec(html);
+  if (!tag) return undefined;
+  const href = /href=["']([^"']+)["']/i.exec(tag[0]);
+  return href ? href[1] : undefined;
+}
+
+function ogUrl(html) {
+  const tag = /<meta\b[^>]*property=["']og:url["'][^>]*>/i.exec(html);
+  if (!tag) return undefined;
+  const content = /content=["']([^"']+)["']/i.exec(tag[0]);
+  return content ? content[1] : undefined;
+}
+
+function normaliseBase(baseUrl) {
+  return String(baseUrl).replace(/\/+$/, "");
+}
+
+/** Problems for one page that must be HTTP 200 and non-empty. */
+function statusProblems(site, path) {
+  const page = site.pages?.[path];
+  if (!page) return [`${site.baseUrl}${path}: not fetched`];
+  if (page.error) return [`${site.baseUrl}${path}: unreachable (${page.error})`];
+  const problems = [];
+  if (page.status !== 200) problems.push(`${site.baseUrl}${path}: HTTP ${page.status}, expected 200`);
+  if (!page.body || page.body.trim().length === 0) problems.push(`${site.baseUrl}${path}: empty body`);
+  return problems;
+}
+
+function auditCsp(site, path, problems) {
+  const page = site.pages?.[path];
+  if (!page || page.error) return;
+  const csp = headerValue(page.headers, "content-security-policy");
+  if (!csp) {
+    problems.push(`${site.baseUrl}${path}: no Content-Security-Policy header`);
+    return;
+  }
+  const directives = cspDirectives(csp);
+  const scriptSrc = directives.get("script-src") ?? directives.get("default-src") ?? [];
+  for (const token of ["'unsafe-inline'", "'unsafe-eval'"]) {
+    if (scriptSrc.includes(token)) {
+      problems.push(`${site.baseUrl}${path}: script-src still allows ${token}`);
+    }
+  }
+  if ((csp.match(/'unsafe-eval'/g) ?? []).length > 0) {
+    problems.push(`${site.baseUrl}${path}: CSP still allows 'unsafe-eval' anywhere`);
+  }
+  if (!directives.has("frame-ancestors")) {
+    problems.push(`${site.baseUrl}${path}: CSP has no frame-ancestors directive`);
+  }
+  if (!directives.has("object-src")) {
+    problems.push(`${site.baseUrl}${path}: CSP has no object-src directive`);
+  }
+}
+
+function auditAssociation(site, path, { packageName, appIdSuffix }, problems) {
+  const page = site.pages?.[path];
+  if (!page) {
+    problems.push(`${site.baseUrl}${path}: not fetched`);
+    return;
+  }
+  if (page.error) {
+    problems.push(`${site.baseUrl}${path}: unreachable (${page.error})`);
+    return;
+  }
+  if (page.status !== 200) {
+    problems.push(`${site.baseUrl}${path}: HTTP ${page.status}, expected 200`);
+    return;
+  }
+  const contentType = headerValue(page.headers, "content-type") ?? "";
+  if (!/application\/json/i.test(contentType)) {
+    problems.push(`${site.baseUrl}${path}: content-type is ${contentType || "(missing)"}, expected application/json`);
+  }
+  if (/TEAMID/i.test(page.body)) {
+    problems.push(`${site.baseUrl}${path}: still carries a TEAMID placeholder`);
+  }
+  const parsed = parseJson(page.body);
+  if (parsed.error) {
+    problems.push(`${site.baseUrl}${path}: not valid JSON (${parsed.error})`);
+    return;
+  }
+
+  if (path === AASA) {
+    const applinks = parsed.value?.applinks;
+    if (!applinks || typeof applinks !== "object") {
+      problems.push(`${site.baseUrl}${path}: no applinks object (empty AASA)`);
+      return;
+    }
+    const details = Array.isArray(applinks.details) ? applinks.details : [];
+    if (details.length === 0) {
+      problems.push(`${site.baseUrl}${path}: applinks.details is empty (empty AASA)`);
+      return;
+    }
+    // Apple's current format is `appIDs: [...]`; the shipped generator writes
+    // the legacy single `appID: "TEAMID.bundle"`. Accept both, never skip.
+    const appIDs = details.flatMap((detail) => {
+      const ids = [];
+      if (Array.isArray(detail?.appIDs)) ids.push(...detail.appIDs);
+      if (typeof detail?.appID === "string") ids.push(detail.appID);
+      return ids;
+    });
+    if (appIDs.length === 0) {
+      problems.push(`${site.baseUrl}${path}: no appIDs in applinks.details`);
+    } else if (!appIDs.some((appID) => String(appID).endsWith(appIdSuffix))) {
+      problems.push(`${site.baseUrl}${path}: no appID ends with ${appIdSuffix}`);
+    }
+    return;
+  }
+
+  // assetlinks.json
+  const entries = Array.isArray(parsed.value) ? parsed.value : [];
+  if (entries.length === 0) {
+    problems.push(`${site.baseUrl}${path}: empty assetlinks array`);
+    return;
+  }
+  const entry = entries.find((candidate) => candidate?.target?.package_name === packageName);
+  if (!entry) {
+    problems.push(`${site.baseUrl}${path}: no target for package ${packageName}`);
+    return;
+  }
+  const fingerprints = Array.isArray(entry.target.sha256_cert_fingerprints)
+    ? entry.target.sha256_cert_fingerprints
+    : [];
+  if (fingerprints.length === 0) {
+    problems.push(`${site.baseUrl}${path}: no sha256_cert_fingerprints for ${packageName}`);
+  }
+  for (const fingerprint of fingerprints) {
+    if (!/^([0-9A-F]{2}:){31}[0-9A-F]{2}$/i.test(String(fingerprint))) {
+      problems.push(`${site.baseUrl}${path}: malformed certificate fingerprint ${String(fingerprint).slice(0, 24)}…`);
+    }
+  }
+}
+
+function auditCustomer(site, problems) {
+  for (const path of CUSTOMER_ROUTES) problems.push(...statusProblems(site, path));
+  auditCsp(site, "/", problems);
+  auditAssociation(site, AASA, { appIdSuffix: ".com.burgonomics" }, problems);
+  auditAssociation(site, ASSETLINKS, { packageName: "com.burgonomics" }, problems);
+
+  const base = normaliseBase(site.baseUrl);
+  const home = site.pages?.["/"];
+  if (home && !home.error && home.status === 200) {
+    const canonical = canonicalHref(home.body);
+    const og = ogUrl(home.body);
+    if (!canonical) {
+      problems.push(`${site.baseUrl}/: no canonical link`);
+    } else if (!canonical.startsWith(base)) {
+      problems.push(`${site.baseUrl}/: canonical points at ${canonical}, expected ${base}`);
+    } else if (/burgonomics\.com/i.test(canonical)) {
+      problems.push(`${site.baseUrl}/: canonical still points at the unattached burgonomics.com`);
+    }
+    if (!og) {
+      problems.push(`${site.baseUrl}/: no og:url`);
+    } else if (!og.startsWith(base)) {
+      problems.push(`${site.baseUrl}/: og:url points at ${og}, expected ${base}`);
+    }
+  }
+
+  for (const path of CUSTOMER_ROUTES) {
+    const page = site.pages?.[path];
+    if (!page || page.error || page.status !== 200) continue;
+    for (const { pattern, label } of STALE_LEGAL_FACTS) {
+      if (pattern.test(page.body)) problems.push(`${site.baseUrl}${path}: still prints ${label}`);
+    }
+  }
+
+  const terms = site.pages?.["/legal/terms"];
+  if (terms && !terms.error && terms.status === 200) {
+    if (INCLUSIVE_GST.test(terms.body)) {
+      problems.push(`${site.baseUrl}/legal/terms: still claims GST-inclusive prices (owner decision 2026-12-16 made GST exclusive)`);
+    }
+    if (!/exclude[sd]?\s+GST/i.test(terms.body)) {
+      problems.push(`${site.baseUrl}/legal/terms: does not state that prices exclude GST`);
+    }
+    if (!/added\s+at\s+checkout/i.test(terms.body)) {
+      problems.push(`${site.baseUrl}/legal/terms: does not state that GST is added at checkout`);
+    }
+  }
+
+  const privacy = site.pages?.["/legal/privacy"];
+  if (privacy && !privacy.error && privacy.status === 200 && !/support@burgonomics\.com/i.test(privacy.body)) {
+    problems.push(`${site.baseUrl}/legal/privacy: temporary support@burgonomics.com contact missing`);
+  }
+}
+
+function auditPartner(site, problems) {
+  for (const path of PARTNER_ROUTES) problems.push(...statusProblems(site, path));
+  auditCsp(site, "/", problems);
+  auditAssociation(site, ASSETLINKS, { packageName: "com.burgonomics.partner" }, problems);
+  const aasa = site.pages?.[AASA];
+  if (aasa && !aasa.error && aasa.status === 200) {
+    auditAssociation(site, AASA, { appIdSuffix: ".com.burgonomics.partner" }, problems);
+  }
+}
+
+/**
+ * Pure auditor. `snapshot` is
+ * `{ customer: { baseUrl, pages }, partner: { baseUrl, pages } }` where each
+ * page is `{ status, headers, body }` or `{ error }`.
+ */
+export function auditLiveHosting(snapshot) {
+  const problems = [];
+  if (!snapshot?.customer?.pages) problems.push("customer snapshot missing");
+  else auditCustomer(snapshot.customer, problems);
+  if (!snapshot?.partner?.pages) problems.push("partner snapshot missing");
+  else auditPartner(snapshot.partner, problems);
+  return problems;
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** One page, with optional retry for CDN propagation right after a deploy. */
+export async function fetchPage(url, { attempts = 1, delayMs = 0, fetchImpl = globalThis.fetch } = {}) {
+  let lastError;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      const response = await fetchImpl(url, {
+        redirect: "follow",
+        headers: { "user-agent": "burgonomics-live-hosting-verifier" },
+        signal: AbortSignal.timeout(20000),
+      });
+      const body = await response.text();
+      const headers = {};
+      for (const [key, value] of response.headers) headers[key.toLowerCase()] = value;
+      // Retry any failure status: right after a deploy the CDN can still 404 a
+      // freshly uploaded route. A real failure exhausts the bounded attempts.
+      if (response.status >= 400 && attempt < attempts) {
+        lastError = new Error(`HTTP ${response.status}`);
+      } else {
+        return { status: response.status, headers, body };
+      }
+    } catch (error) {
+      lastError = error;
+    }
+    if (attempt < attempts) await sleep(delayMs);
+  }
+  throw lastError instanceof Error ? lastError : new Error(String(lastError));
+}
+
+/** Network collection; every failure becomes a page error, never a skip. */
+export async function collectSnapshot({
+  customerBase = DEFAULT_CUSTOMER_BASE,
+  partnerBase = DEFAULT_PARTNER_BASE,
+  fetchImpl = globalThis.fetch,
+  attempts = 5,
+  delayMs = 5000,
+} = {}) {
+  const fetchInto = async (site, paths) => {
+    const pages = {};
+    for (const path of paths) {
+      const url = `${normaliseBase(site)}${path}`;
+      try {
+        pages[path] = await fetchPage(url, { attempts, delayMs, fetchImpl });
+      } catch (error) {
+        pages[path] = { error: error instanceof Error ? error.message : String(error) };
+      }
+    }
+    return { baseUrl: site, pages };
+  };
+  const customerPaths = [...CUSTOMER_ROUTES, AASA, ASSETLINKS];
+  const partnerPaths = [...PARTNER_ROUTES, AASA, ASSETLINKS];
+  return {
+    customer: await fetchInto(customerBase, customerPaths),
+    partner: await fetchInto(partnerBase, partnerPaths),
+  };
+}
+
+export async function main({
+  env = process.env,
+  stdout = process.stdout,
+  stderr = process.stderr,
+  fetchImpl = globalThis.fetch,
+  attempts = 5,
+  delayMs = 5000,
+} = {}) {
+  const snapshot = await collectSnapshot({
+    customerBase: env.CUSTOMER_SITE_BASE || DEFAULT_CUSTOMER_BASE,
+    partnerBase: env.PARTNER_SITE_BASE || DEFAULT_PARTNER_BASE,
+    fetchImpl,
+    attempts,
+    delayMs,
+  });
+  const problems = auditLiveHosting(snapshot);
+  if (problems.length === 0) {
+    stdout.write(
+      `live hosting OK: ${snapshot.customer.baseUrl} + ${snapshot.partner.baseUrl} ` +
+        `(${CUSTOMER_ROUTES.length + PARTNER_ROUTES.length} routes, legal/canonical/CSP/associations)\n`,
+    );
+    return 0;
+  }
+  stderr.write(`LIVE HOSTING FAILED — ${problems.length} stale/missing fact(s):\n`);
+  for (const problem of problems) stderr.write(`  - ${problem}\n`);
+  stderr.write("Fix the app repo, redeploy hosting, and re-run this check. Do not retry a deploy in a loop.\n");
+  return 1;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main()
+    .then((exitCode) => {
+      process.exitCode = exitCode;
+    })
+    .catch((error) => {
+      process.stderr.write(`FAIL (cannot verify live hosting): ${error instanceof Error ? error.message : String(error)}\n`);
+      process.exitCode = 2;
+    });
+}
