@@ -199,7 +199,11 @@ function loadRealCustomerClient(): RealClient {
       module.exports,
       module,
       require,
-      { DEV: false, PROD: true, MODE: "staging" },
+      // The client only permits a cleartext loopback absolute URL in DEV
+      // (`import.meta.env.DEV`), which is how this composition test reaches
+      // its in-process HTTP server. Keep the config env development so the
+      // guard sees a dev build, exactly like `appConfigFixture.env` below.
+      { DEV: true, PROD: false, MODE: "test" },
     );
     return module.exports;
   }
@@ -331,11 +335,12 @@ describeWithCustomer("Cycle 10: real Customer HttpClient -> real Express app", (
         storeId: "str_fulfill",
         orderType: "takeaway",
         items: [{ productId: "burger_1", quantity: 1 }],
-        ...(lane === "cash" ? { expectedTotalPaise: 11500 } : {}),
+        ...(lane === "cash" ? { expectedTotalPaise: 12075 } : {}),
       };
 
       let status = 0;
       let payload: OrderReceiptPayload = {};
+      let transportError = "";
       try {
         const response = await client.post(`${baseUrl}${path}`, body, {
           // Exactly what the checkout services add on top of the default.
@@ -344,34 +349,37 @@ describeWithCustomer("Cycle 10: real Customer HttpClient -> real Express app", (
         status = response.status;
         payload = (response.data ?? {}) as typeof payload;
       } catch (error) {
-        const failure = error as { status?: number; response?: { data?: unknown } };
+        const failure = error as { status?: number; response?: { data?: unknown }; message?: string };
         status = failure.status ?? 0;
         payload = (failure.response?.data ?? {}) as typeof payload;
+        transportError = failure.message ?? String(error);
       }
 
       // The defect signature was a 400 with `details` naming missing fields,
       // because express.json() had skipped the body entirely. An opaque 503 is
       // no proof either — the seeded catalogue must yield a real 201 receipt.
-      expect(payload.details, `status=${status} payload=${JSON.stringify(payload)}`).toBeUndefined();
-      expect(status, `payload=${JSON.stringify(payload)}`).toBe(201);
+      expect(payload.details, `status=${status} payload=${JSON.stringify(payload)} error=${transportError}`).toBeUndefined();
+      expect(status, `payload=${JSON.stringify(payload)} error=${transportError}`).toBe(201);
       const common = {
         orderId: body.orderId,
         replayed: false,
         status: { code: "PLACED", terminal: false },
-        totals: { foodSubtotal: 100, packagingFee: 15, grandTotal: 115 },
+        // Exclusive-GST model (owner decision 2026-12-16): 5% GST is added on
+        // the Rs.100 food and Rs.15 packaging -> Rs.120.75 (12075 paise).
+        totals: { foodSubtotal: 100, packagingFee: 15, grandTotal: 120.75 },
       };
       if (lane === "cash") {
         expect(payload).toMatchObject({
           ...common,
           paymentMethod: "cod",
           paymentChannel: "cash",
-          cashDuePaise: 11500,
+          cashDuePaise: 12075,
         });
       } else {
         expect(payload).toMatchObject({
           ...common,
           attemptId: body.attemptId,
-          amountPaise: 11500,
+          amountPaise: 12075,
         });
       }
     },
@@ -388,7 +396,7 @@ describeWithCustomer("Cycle 10: real Customer HttpClient -> real Express app", (
           storeId: "str_fulfill",
           orderType: "takeaway",
           items: [{ productId: "burger_1", quantity: 1 }],
-          expectedTotalPaise: 11500,
+          expectedTotalPaise: 12075,
         },
         { headers: { "Content-Type": "application/json", authorization: "Bearer wire-token" } },
       )
