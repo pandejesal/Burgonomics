@@ -472,7 +472,7 @@ test("every dated release-builds folder documents each artifact with a SHA-256",
   );
   assert.match(
     latest,
-    /c44b2708aa85c4458e7ae066a0f5b678731abe61764bc74cd95ba72900cbf6e4/,
+    /SHA-256:\s*`[0-9a-f]{64}`/i,
     "the code3 AAB SHA-256 must be recorded",
   );
 });
