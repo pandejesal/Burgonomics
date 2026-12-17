@@ -99,8 +99,8 @@ NOT Secret Manager bindings — the code reads plain `process.env`; anything els
 reaches runtime and production silently runs mocked). Copy `.env.example`, fill, redeploy:
 
 ```bash
-# Firebase Cloud Functions (asia-south1, project burgonomics-7faa8)
-FIREBASE_PROJECT_ID=burgonomics-7faa8
+# Firebase Cloud Functions (asia-south1, production project burgonomics-prod)
+FIREBASE_PROJECT_ID=burgonomics-prod
 FIREBASE_REGION=asia-south1
 
 # Gateway Secrets
@@ -158,7 +158,7 @@ cd functions && npm install
 # 2. Type check (0 errors)
 npx tsc --noEmit
 
-# 3. Run test suite (230 tests passing across 23 test suites)
+# 3. Run the test suite (counts live in CI, not in this file)
 npm test
 
 # 4. Build TypeScript bundle (output: dist/index.js)
@@ -169,37 +169,28 @@ npm run serve
 # or: firebase emulators:start --only functions,firestore
 ```
 
-### Test Suite Verification Matrix
-- `tests/auth.claims.test.ts` (15 tests)
-- `tests/auth.guestMigration.test.ts` (17 tests)
-- `tests/batch4.bridge.test.ts` (4 tests)
-- `tests/customerCoins.test.ts` (5 tests)
-- `tests/e2e.flow.test.ts` (5 tests)
-- `tests/env.failclosed.test.ts` (6 tests)
-- `tests/fcm.notifications.test.ts` (5 tests)
-- `tests/notifications.test.ts` (9 tests)
-- `tests/orderBackfill.test.ts` (7 tests)
-- `tests/paymentSignature.test.ts` (2 tests)
-- `tests/payments.route-splits.test.ts` (10 tests)
-- `tests/petpooja.service.test.ts` (12 tests)
-- `tests/porter.service.test.ts` (22 tests)
-- `tests/pricing.engine.test.ts` (11 tests)
-- `tests/pricing.parity.test.ts` (24 tests)
-- `tests/razorpay.service.test.ts` (17 tests)
-- `tests/routeValidation.test.ts` (3 tests)
-- `tests/ticketReminder.escalator.test.ts` (10 tests)
-- `tests/tickets.notify.test.ts` (22 tests)
-- `tests/tickets.service.test.ts` (13 tests)
-- `tests/webhook.reject.test.ts` (3 tests)
-- `tests/webhook.replay.test.ts` (4 tests)
-- `tests/webhooks.idempotency.test.ts` (4 tests)
+### Test Suites
 
-**Total**: **230 Tests Passing** | **100% Green**
+`npm test` is the authority — the list of suites and the test count grow with every
+hardening lane, and the functions CI job (`.github/workflows/functions-ci.yml`) records
+the actual counts for the commit it runs on. Do not quote a total from this file.
 
 ### Production Deployment
-See [`RELEASE_AND_INTEGRATION_GUIDE.md`](file:///c:/Users/DELL/Desktop/Burgonomics/RELEASE_AND_INTEGRATION_GUIDE.md) for full deployment instructions:
+
+Production and staging are separate projects with separate configs. Every command names
+BOTH the config and the project; `.firebaserc` defaults to staging, so a command that
+names only a project can borrow the wrong deploy surface.
+
 ```bash
-# Deploy all functions to asia-south1
-npx firebase-tools deploy --only functions --project burgonomics-7faa8
+# Production (project burgonomics-prod, config firebase.json with the prod VPC connector)
+cd functions && npm run build && cd ..
+npx firebase-tools deploy --config firebase.json --project burgonomics-prod --only functions
+
+# Staging (project burgonomics-7faa8, config firebase.staging.json — never firebase.json)
+npx firebase-tools deploy --config firebase.staging.json --project burgonomics-7faa8 --only functions
 ```
+
+The approval-gated lanes (`deploy-production.yml` / `deploy-staging.yml`) are the normal
+path. See [RELEASE_AND_INTEGRATION_GUIDE.md](../RELEASE_AND_INTEGRATION_GUIDE.md) and
+[PRODUCTION_RUNBOOK.md](../PRODUCTION_RUNBOOK.md) §7a.
 

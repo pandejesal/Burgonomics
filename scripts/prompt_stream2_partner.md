@@ -1,5 +1,9 @@
 # OpenCode Stream 2: Burgonomics Partner App "Clean Cut" for App Store
 
+> **Historical archive — superseded, do not execute as current spec.** This
+> prompt was run during an earlier build wave and is kept for traceability only.
+> Current claims/pricing live in the app docs and tests, not in this archive.
+
 You are working in `burgonomics-partner`. Implement the "Clean Cut" launch requirements:
 
 ## 1. Eliminate Mock / Unintegrated Routes

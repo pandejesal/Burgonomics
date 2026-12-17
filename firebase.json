@@ -88,7 +88,7 @@
           ]
         },
         {
-          "//": "JSON MIME for the association files. apple-app-site-association has no extension, so without this the catch-all X-Content-Type-Options: nosniff above applies to a non-JSON response type and iOS rejects it. Placed after the \"**\" rule so it deterministically wins for these two paths. Mirrors public/_headers + netlify.toml.",
+          "//": "JSON MIME for the association files. apple-app-site-association has no extension, so without this the catch-all X-Content-Type-Options: nosniff above applies to a non-JSON response type and iOS rejects it. Placed after the \"**\" rule so it deterministically wins for these two paths. Source of truth: this Firebase Hosting headers block. The customer app's public/_headers only mirrors these two rules for a non-Firebase static preview of its dist/; neither app repo has a netlify.toml, and Firebase Hosting ignores _headers.",
           "source": "/.well-known/apple-app-site-association",
           "headers": [
             { "key": "Content-Type", "value": "application/json" },
@@ -150,7 +150,7 @@
           ]
         },
         {
-          "//": "JSON MIME for the association files. apple-app-site-association has no extension, so without this the catch-all X-Content-Type-Options: nosniff above applies to a non-JSON response type and iOS rejects it. Placed after the \"**\" rule so it deterministically wins for these two paths. Mirrors public/_headers + netlify.toml.",
+          "//": "JSON MIME for the association files. apple-app-site-association has no extension, so without this the catch-all X-Content-Type-Options: nosniff above applies to a non-JSON response type and iOS rejects it. Placed after the \"**\" rule so it deterministically wins for these two paths. Source of truth: this Firebase Hosting headers block. The customer app's public/_headers only mirrors these two rules for a non-Firebase static preview of its dist/; neither app repo has a netlify.toml, and Firebase Hosting ignores _headers.",
           "source": "/.well-known/apple-app-site-association",
           "headers": [
             { "key": "Content-Type", "value": "application/json" },

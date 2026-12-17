@@ -2,7 +2,7 @@
 
 > **Authoritative Monorepo for Burgonomics QSR: Customer Ordering Mobile App, Partner Operations POS, and Firebase Cloud Functions v2 Backend Engine.**  
 > Built under the **Interpretable Context Methodology (ICM)**.  
-> **Backend Region**: `asia-south1` (Mumbai) | **Firebase Project**: `burgonomics-7faa8`
+> **Backend Region**: `asia-south1` (Mumbai) | **Firebase Projects**: production `burgonomics-prod` · staging `burgonomics-7faa8`
 
 ---
 
@@ -26,7 +26,7 @@ Burgonomics is architected as two dedicated applications backed by a single auth
       │   Delivery, Takeaway, DineIn│                                   │ • Loud Audio Alarm          │
       │ • 1-Tap Quick Add & MiniCart│                                   │ • 1-Tap Petpooja KOT Push   │
       │ • Razorpay / UPI / Cards    │                                   │ • Borzo/Shadowfax Dispatch  │
-      │ • Grill Coins Loyalty       │                                   │ • 3-Tier Support Tickets    │
+      │ • Offers & Coupons          │                                   │ • 3-Tier Support Tickets    │
       │ • Live Order Tracking       │                                   │ • Franchise Settlement     │
       └──────────────┬──────────────┘                                   └──────────────┬──────────────┘
                      │                                                                 │
@@ -62,15 +62,20 @@ Burgonomics is architected as two dedicated applications backed by a single auth
 
 | Document | Description | Link |
 |---|---|---|
-| **Release, Integration & Store Guide** | Authoritative guide for Petpooja & Porter live operations, App Store/Play Store publication, and production deployment. | [RELEASE_AND_INTEGRATION_GUIDE.md](file:///c:/Users/DELL/Desktop/Burgonomics/RELEASE_AND_INTEGRATION_GUIDE.md) |
-| **Client Handover & API Keys** | Master 4-day handover timeline, copy-paste `.env` templates, and vendor webhook registration URLs. | [CLIENT_HANDOVER_AND_KEYS.md](file:///c:/Users/DELL/Desktop/Burgonomics/CLIENT_HANDOVER_AND_KEYS.md) |
-| **Store Submission Guide** | Apple App Store & Google Play metadata, reviewer test credentials, and Xcode/Gradle build instructions. | [STORE_SUBMISSION_GUIDE.md](file:///c:/Users/DELL/Desktop/Burgonomics/STORE_SUBMISSION_GUIDE.md) |
-| **Production Runbook (Next Steps & Deployment)** | Step-by-step Firebase deployment, hosting targets, and post-deploy smoke commands. | [PRODUCTION_RUNBOOK.md](file:///c:/Users/DELL/Desktop/Burgonomics/PRODUCTION_RUNBOOK.md) |
-| **ICM Task Router (Layer 1)** | Workspace stage matrix and Layer 3 specifications index. | [CONTEXT.md](file:///c:/Users/DELL/Desktop/Burgonomics/CONTEXT.md) |
-| **Global Agent Rules (Layer 0)** | Strict 60-30-10 design system tokens and workspace protocols. | [GEMINI.md](file:///c:/Users/DELL/Desktop/Burgonomics/GEMINI.md) |
-| **Changelog & Release Notes** | SemVer release history from v1.0.0 to v2.6.1 (Release Candidate). | [references/changelog.md](file:///c:/Users/DELL/Desktop/Burgonomics/references/changelog.md) |
-| **Active Roadmap & Issues** | Resolved defects and active operational watchlist. | [references/known_issues.md](file:///c:/Users/DELL/Desktop/Burgonomics/references/known_issues.md) |
-| **Quality Loop Campaign Archive** | Closed 20/20-loop hardening record (loops 1-60) + UI sweep ban log. | [_archive/QUALITY_LOOP.md](file:///c:/Users/DELL/Desktop/Burgonomics/_archive/QUALITY_LOOP.md) |
+| **Release, Integration & Store Guide** | Authoritative guide for Petpooja delivery operations, App Store/Play Store publication, and production deployment. | [RELEASE_AND_INTEGRATION_GUIDE.md](RELEASE_AND_INTEGRATION_GUIDE.md) |
+| **Production Runbook** | Deployment lanes, outlet linking, and post-deploy smoke commands. | [PRODUCTION_RUNBOOK.md](PRODUCTION_RUNBOOK.md) |
+| **Production Handoff** | Go-live checklist, secret locations, and owner-owned launch inputs. | [PRODUCTION_HANDOFF.md](PRODUCTION_HANDOFF.md) |
+| **Client Handover Pack** | Owner facts still to supply plus the signed release-build hashes. | [client-handover/OWNER_INFO_NEEDED.md](client-handover/OWNER_INFO_NEEDED.md) |
+| **Store Submission Guide** | Apple App Store & Google Play metadata, reviewer test credentials, and Xcode/Gradle build instructions. | [STORE_SUBMISSION_GUIDE.md](STORE_SUBMISSION_GUIDE.md) |
+| **ICM Task Router (Layer 1)** | Workspace stage matrix and Layer 3 specifications index. | [CONTEXT.md](CONTEXT.md) |
+| **Global Agent Rules (Layer 0)** | Strict 60-30-10 design system tokens and workspace protocols. | [GEMINI.md](GEMINI.md) |
+| **Changelog & Release Notes** | Release history and the recorded legal/entity facts. | [references/changelog.md](references/changelog.md) |
+| **Active Roadmap & Issues** | Resolved defects and active operational watchlist. | [references/known_issues.md](references/known_issues.md) |
+| **Quality Loop Campaign Archive** | Closed 20/20-loop hardening record (loops 1-60) + UI sweep ban log. | [_archive/QUALITY_LOOP.md](_archive/QUALITY_LOOP.md) |
+
+> The client handover/API-key worksheet is kept **outside git** on the release
+> workstation (`_secrets/`) by design; this repository never links to it and no
+> credential lives in a tracked file.
 
 ---
 
@@ -78,9 +83,9 @@ Burgonomics is architected as two dedicated applications backed by a single auth
 
 | Subsystem | Directory | Typecheck | Test Suite Status | Build Status |
 |---|---|---|---|---|
-| **Backend Functions** | `functions/` | ✅ `tsc --noEmit` (0 errors) | ✅ CI suites: Porter, Petpooja, E2E flow, Pricing, Tickets + authz + notify, Razorpay, Auth, Payments, Webhooks, Notifications, Escalator, Env fail-closed | ✅ `dist/index.js` |
-| **Customer App** | `burgonomics-foundation-core/` | ✅ `tsc --noEmit` (0 errors) | ✅ CI suites: Pricing, Cart 3-way, BOGO, Parity, Porter, Reconcile, Auth, Payments, Support, Benchmarks | ✅ `dist/mobile/` |
-| **Partner POS App** | `burgonomics-partner/` | ✅ `tsc --noEmit` (0 errors) | ✅ CI suites: KDS, Thermal KOT, Porter logistics, RBAC, Analytics, Tickets, Orders, Settings | ✅ `dist/` |
+| **Backend Functions** | `functions/` | ✅ `tsc --noEmit` (0 errors) | ✅ CI suites: Petpooja, E2E flow, Pricing, Tickets + authz + notify, Razorpay, Auth, Payments, Webhooks, Notifications, Escalator, Env fail-closed; legacy Porter adapter (retired) | ✅ `dist/index.js` |
+| **Customer App** | `burgonomics-foundation-core/` | ✅ `tsc --noEmit` (0 errors) | ✅ CI suites: Pricing, Cart 3-way, BOGO, Parity, Reconcile, Auth, Payments, Support, Benchmarks; legacy Porter (retired) | ✅ `dist/mobile/` |
+| **Partner POS App** | `burgonomics-partner/` | ✅ `tsc --noEmit` (0 errors) | ✅ CI suites: KDS, Thermal KOT, RBAC, Analytics, Tickets, Orders, Settings; legacy Porter logistics (retired) | ✅ `dist/` |
 | **Total Monorepo Suite** | **Monorepo** | ✅ **0 Type Errors** | ✅ **Each lane runs in its own CI** (counts and status live there, not in this file) | ✅ **Release Ready** |
 
 ---

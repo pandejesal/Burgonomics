@@ -217,7 +217,7 @@ would be refused.
 ### Production `.env` for Cloud Functions (`functions/.env`)
 ```ini
 # Firebase Cloud Functions (asia-south1)
-FIREBASE_PROJECT_ID=burgonomics-7faa8
+FIREBASE_PROJECT_ID=burgonomics-prod
 FIREBASE_REGION=asia-south1
 
 # Razorpay (Live / Production)
@@ -259,20 +259,33 @@ MOCK_PETPOOJA_POS=false
 ```
 
 ### Full Deployment Execution
+
+Every command names BOTH the config and the project: `.firebaserc` defaults to staging
+(`burgonomics-7faa8`), so a command with only `--project` silently borrows the production
+connector from `firebase.json` or the staging absence from `firebase.staging.json`.
+Production and staging are not interchangeable.
+
 ```bash
+# Production (project burgonomics-prod) — the config carries the prod-only VPC connector.
 # 1. Deploy Firestore Security Rules & Indexes
-npx firebase-tools deploy --only firestore --project burgonomics-7faa8
+npx firebase-tools deploy --config firebase.json --project burgonomics-prod --only firestore
 
 # 2. Deploy Cloud Functions v2
 cd functions
 npm run build
-npx firebase-tools deploy --only functions --project burgonomics-7faa8
-
-# 3. Deploy Multi-Site Web Hosting
-cd ../burgonomics-foundation-core && npm run build
-cd ../burgonomics-partner && npm run build
 cd ..
-npx firebase-tools deploy --only hosting --project burgonomics-7faa8
+npx firebase-tools deploy --config firebase.json --project burgonomics-prod --only functions
+
+# 3. Deploy Multi-Site Web Hosting (normally the manual deploy-hosting.yml lane,
+#    which builds both publish dirs and validates the AASA/assetlinks first)
+cd burgonomics-foundation-core && npm run build && cd ..
+cd burgonomics-partner && npm run build && cd ..
+npx firebase-tools deploy --config firebase.json --project burgonomics-prod --only hosting:burgonomics-app,hosting:burgonomics-partner
+
+# Staging (project burgonomics-7faa8) — NEVER firebase.json here: it points at a
+# production VPC resource. Use the staging config and name the staging project.
+npx firebase-tools deploy --config firebase.staging.json --project burgonomics-7faa8 --only firestore
+npx firebase-tools deploy --config firebase.staging.json --project burgonomics-7faa8 --only functions
 ```
 
 ---

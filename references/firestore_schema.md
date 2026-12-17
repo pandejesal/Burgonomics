@@ -1,15 +1,19 @@
 # BURGONOMICS — Firestore Schema & Security (Layer 3 Constraint)
 
-> **Reference Specification**: Single source of truth for Firestore database collections, TypeScript interfaces, security rules, indexes, and relations.  
-> **Authoritative Sources**: [backend_upgrade_spec.md](backend_upgrade_spec.md) and [ui_ux_spec.md](ui_ux_spec.md).
+> **Reference Specification**: Data shapes and relations for the Firestore collections. `firestore.rules` is the authoritative source for which collections exist and who may read/write each one; this document explains the fields.
+> **Related specs**: [backend_upgrade_spec.md](backend_upgrade_spec.md) and [ui_ux_spec.md](ui_ux_spec.md).
 
 ---
 
 ## 1. Top-Level Collections Hierarchy
 
+`firestore.rules` is authoritative for every collection and who may read/write it;
+this document describes the data shape. The core collections are:
+
 ```
 /firestore
   ├── branches/{branchId}
+  ├── branch_secrets/{branchId}          # brand-only canonical Petpooja outlet binding
   ├── products/{productId}
   ├── users/{uid}
   ├── orders/{orderId}
@@ -20,6 +24,27 @@
   ├── payment_audits/{auditId}
   └── dev_error_snapshots/{snapshotId}
 ```
+
+### 1a. Operational collections also present in `firestore.rules`
+
+| Collection | Access (per `firestore.rules`) | Purpose |
+|---|---|---|
+| `branch_secrets/{branchId}` | brand roles only (`isBrandOwner()`) | Canonical Petpooja outlet binding (`petpoojaStoreId` + `petpoojaRestId`). Supersedes the legacy `branches.petpooja` map. |
+| `admin_stores/{storeId}` / `admin_stores_private/{storeId}` | public read on the discovery doc, brand-owner write; the private doc is brand-owner only | Admin-managed store records. The private doc holds the outlet ids and private fields mirrored to `branch_secrets`. |
+| `rate_limits/{docId}` | server-only (`allow read, write: if false`) | Hashed OTP/quote windows with an `expiresAt` TTL policy. |
+| `settlement_payments/{docId}` | server-only (`allow read, write: if false`) | One doc per branch+month recording the money actually paid out. |
+| `coupon_redemptions/{redemptionId}` | server-only (`allow read, write: if false`) | Redemption ledger written inside the pricing transaction. |
+| `coupon_stats/{code}`, `coupon_customer_usage/{usageId}`, `coupon_issues/{issueId}` | server-only | Atomic cap/usage counters built from the redemption ledger. |
+| `petpooja_sync_logs/{docId}` | brand-role read, server-only write | Menu/KOT sync diagnostics (first place to look when a push fails). |
+| `dispatch_order_map/{docId}` | server-only (`allow read, write: if false`) | Order ↔ Borzo/Shadowfax dispatch correlation. |
+| `order_ratings/{orderId}` | server-only (`allow read, write: if false`) | Post-order rating, written through the API. |
+| `petpooja_webhook_replays/{docId}` | Admin SDK only — no client rule | Webhook replay ledger with an `expiresAt` TTL. |
+| `account_pii_anonymisation/{uid}` | Admin SDK only — no client rule | Per-uid erasure ledger (counts scrubbed + `complete` flag) written by account deletion. |
+
+The same file also owns `stores`, `banners`, `categories`, `combos`, `offers`,
+`notifications`, `device_tokens`, the payment/refund audit collections, the
+settlement statement/version collections, `POS` webhook audits and the ticket
+collections. When this document and `firestore.rules` disagree, the rules win.
 
 ---
 
@@ -54,7 +79,15 @@ interface Branch {
   features: {
     porterEnabled: boolean;             // HISTORICAL branch-level flag from the retired Porter era; no current code reads it. The only live Porter switch is the backend env opt-in PORTER_ENABLED="true"
   };
-  petpooja: {
+  /**
+   * LEGACY (pre-`branch_secrets`): per-branch Petpooja credential map on the
+   * staff-readable branch doc. The canonical binding is now
+   * `branch_secrets/{branchId}` (`petpoojaStoreId` + `petpoojaRestId`), and
+   * production runs `BRANCH_SECRETS_STRICT=true`, which suppresses this read
+   * entirely. Backfill with `npm run backfill:branch-secrets`; never treat a
+   * value here as the live link (see PRODUCTION_RUNBOOK.md §5).
+   */
+  petpooja?: {
     restId: string;
     appKey: string;
     appSecret: string;
@@ -91,7 +124,7 @@ interface UserProfile {
   phone: string;
   name: string;
   email?: string;
-  role: 'brand_owner' | 'developer' | 'support' | 'regional_manager' | 'branch_owner' | 'branch_staff' | 'customer';
+  role: 'brand_owner' | 'developer' | 'support' | 'regional_manager' | 'branch_owner' | 'branch_staff' | 'driver' | 'customer';
   branchIds?: string[];                 // Scoped branches for branch staff/owners
   cityIds?: string[];                   // Scoped cities for regional managers
   loyaltyPoints: number;                // Global Grill Coins balance (1 coin = ₹1, max 20% redemption)

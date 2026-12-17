@@ -20,7 +20,7 @@ Two Firebase projects exist and are never interchangeable: **`burgonomics-prod`*
 8. **Auth/Account** - Account deletion, staff invite, custom claims
 
 ## Deployment Prerequisites
-- [ ] Firebase CLI signed in **as an account that can deploy to `burgonomics-prod`**: either `firebase login` (Application Default Credentials) on the operator machine, or `GOOGLE_APPLICATION_CREDENTIALS` pointing at a service-account key whose roles cover Cloud Functions, Firestore and Cloud Storage deploys (`firebase deploy --project burgonomics-prod` fails closed without one).
+- [ ] Firebase CLI signed in **as an account that can deploy to `burgonomics-prod`**: either `firebase login` (Application Default Credentials) on the operator machine, or `GOOGLE_APPLICATION_CREDENTIALS` pointing at a service-account key whose roles cover Cloud Functions, Firestore and Cloud Storage deploys (`firebase deploy --config firebase.json --project burgonomics-prod` fails closed without one).
 - [ ] `functions/.env` filled with REAL keys (see `KEYS_REQUEST_FOR_BURGONOMICS.md`) — the bundle's `.env` is gitignored and CLI-injected at deploy time; `google-services.json` is not used by Functions and must not be added to `functions/`.
 - [ ] Firestore rules/indexes deployed (or deploy first)
 

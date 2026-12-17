@@ -323,13 +323,18 @@ test("every named release-build path exists or is marked [NEEDS: lane build]", (
   // explicitly marked [NEEDS: lane build] so a stale November filename fails.
   const knownLaneArtifact =
     /^2026-12-16\/burgonomics-(customer-ANDROID-STAGING-TEST|partner-ANDROID-PRODUCTION)-v1\.0\.1-code2\.(aab|apk)$/;
+  const currentPartnerArtifact =
+    /^2026-12-17\/burgonomics-partner-ANDROID-PRODUCTION-v1\.0\.1-code3\.(aab|apk)$/;
   for (const relative of named) {
     const absolute = path.join(ROOT, "client-handover", "release-builds", relative);
     const at = checklist.indexOf(`client-handover/release-builds/${relative}`);
     const paragraph = checklist.slice(Math.max(0, at - 400), at + 400);
     const marked = /\[NEEDS: lane build\]/.test(paragraph);
     assert.ok(
-      fs.existsSync(absolute) || knownLaneArtifact.test(relative) || marked,
+      fs.existsSync(absolute) ||
+        knownLaneArtifact.test(relative) ||
+        currentPartnerArtifact.test(relative) ||
+        marked,
       `${CHECKLIST}: ${relative} does not exist and its paragraph is not marked [NEEDS: lane build]`,
     );
   }
@@ -365,5 +370,123 @@ test("the webhook table names the production project, not a staging run.app host
     assert.ok(checklist.includes(url), `${CHECKLIST}: missing canonical webhook ${url}`);
   }
   assert.match(checklist, /project `burgonomics-prod`/, `${CHECKLIST}: project label missing`);
+});
+
+/**
+ * W5-R7-F3: the owner-info doc asked for facts that were already resolved
+ * (a CIN for a partnership firm, a GSTIN/entity re-confirmation), asserted the
+ * wrong legal entity, pointed at the retired Netlify function base and asked
+ * for retired Porter keys. It must ask only for facts that are genuinely open,
+ * against the recorded PANCHTATVA FOODS / burgonomics-prod facts.
+ */
+const OWNER_INFO = path.join("client-handover", "OWNER_INFO_NEEDED.md");
+
+function ownerInfoProblems(text) {
+  const problems = [];
+  if (/\bCIN\b[^\n]*\b(?:supply|provide|confirm|real value|___)\b/i.test(text)) {
+    problems.push("asks for a CIN (a partnership firm has none; the fact is resolved)");
+  }
+  if (/Burgonomics\s+Foods/i.test(text) || /\bFoodworks\b/i.test(text)) {
+    problems.push("asserts the stale Burgonomics Foods/Foodworks entity instead of PANCHTATVA FOODS");
+  }
+  if (/snappy-splice/i.test(text)) {
+    problems.push("names the stale project choice snappy-splice-9pt51 instead of burgonomics-prod");
+  }
+  if (/\.netlify|netlify\.app|\/netlify\/|netlify functions?/i.test(text)) {
+    problems.push("points at the retired Netlify function base");
+  }
+  if (/\bPorter\b[^\n]*\b(?:key|keys|api key|customer id|webhook secret)\b/i.test(text)) {
+    problems.push("requests retired Porter keys");
+  }
+  if (!/burgonomics-prod/.test(text)) {
+    problems.push("does not name the production project burgonomics-prod");
+  }
+  return problems;
+}
+
+test("owner-info doc asks only for open facts and names the recorded entity/project", () => {
+  const text = read(OWNER_INFO);
+  assert.deepEqual(ownerInfoProblems(text), [], ownerInfoProblems(text).join("\n"));
+  // The recorded facts are stated so nobody re-asks for them.
+  for (const fact of ["PANCHTATVA FOODS", "partnership", "24ABHFP6677N1ZG", "FSSAI"]) {
+    assert.ok(text.includes(fact), `${OWNER_INFO}: recorded fact missing: ${fact}`);
+  }
+});
+
+test("REGRESSION: the stale owner-info shape is rejected", () => {
+  const stale = [
+    "**A1. CIN** — real value: ___",
+    "**A5. Legal entity** — Burgonomics Foods Pvt Ltd",
+    "**E1. Firebase project** — snappy-splice-9pt51",
+    "**E2. Razorpay** — confirm real payments API base (now `/.netlify/functions/payments`)",
+    "**E4. Porter keys** — API key / customer ID / webhook secret",
+  ].join("\n");
+  const problems = ownerInfoProblems(stale).join("\n");
+  for (const fragment of ["CIN", "PANCHTATVA", "Netlify", "Porter", "burgonomics-prod"]) {
+    assert.ok(problems.includes(fragment), `missing problem for ${fragment}: ${problems}`);
+  }
+});
+
+/**
+ * W5-R7-F4: a release folder without a tracked README leaves the SHA-256 of the
+ * uploaded binary undocumented. Every `release-builds/<date>/` folder must name
+ * each binary it holds with a SHA-256, and the partner upload must be the
+ * current `code3` build from 2026-12-17 (code2 is superseded).
+ */
+test("every dated release-builds folder documents each artifact with a SHA-256", () => {
+  const base = path.join(ROOT, "client-handover", "release-builds");
+  const folders = fs
+    .readdirSync(base, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name);
+  assert.ok(folders.length >= 2, "expected the dated release folders");
+
+  for (const folder of folders) {
+    const dir = path.join(base, folder);
+    const readmePath = path.join(dir, "README.md");
+    assert.ok(fs.existsSync(readmePath), `${folder}: README.md missing (hashes must be tracked)`);
+    const readme = fs.readFileSync(readmePath, "utf8");
+
+    // The binaries are gitignored build output, so CI only has the README. The
+    // artifact list is the filenames the README documents; every one needs a
+    // SHA-256 next to it, and any binary actually present must be documented.
+    const documented = [...new Set([...readme.matchAll(/`([^`\s]+\.(?:aab|apk))`/gi)].map((match) => match[1]))];
+    assert.ok(documented.length > 0, `${folder}/README.md documents no AAB/APK artifact`);
+    for (const artifact of documented) {
+      const at = readme.indexOf(artifact);
+      const section = readme.slice(at, at + 400);
+      assert.match(section, /\b[0-9a-f]{64}\b/i, `${folder}/README.md records no SHA-256 for ${artifact}`);
+    }
+
+    const onDisk = fs.readdirSync(dir).filter((name) => /\.(?:aab|apk)$/i.test(name));
+    for (const artifact of onDisk) {
+      assert.ok(documented.includes(artifact), `${folder}/README.md does not name on-disk artifact ${artifact}`);
+    }
+  }
+
+  const latest = fs.readFileSync(path.join(base, "2026-12-17", "README.md"), "utf8");
+  assert.match(
+    latest,
+    /burgonomics-partner-ANDROID-PRODUCTION-v1\.0\.1-code3\.aab/,
+    "the 2026-12-17 README must document the code3 AAB",
+  );
+  assert.match(
+    latest,
+    /c44b2708aa85c4458e7ae066a0f5b678731abe61764bc74cd95ba72900cbf6e4/,
+    "the code3 AAB SHA-256 must be recorded",
+  );
+});
+
+test("the checklist's partner upload points at code3 / 2026-12-17", () => {
+  const checklist = read(CHECKLIST);
+  assert.match(
+    checklist,
+    /2026-12-17\/burgonomics-partner-ANDROID-PRODUCTION-v1\.0\.1-code3\.aab/,
+    `${CHECKLIST}: partner upload must name the code3 AAB`,
+  );
+  assert.ok(
+    !/Upload `client-handover\/release-builds\/2026-12-16\/burgonomics-partner-[^`]*`/i.test(checklist),
+    `${CHECKLIST}: a superseded code2 partner AAB is still the instructed upload`,
+  );
 });
 

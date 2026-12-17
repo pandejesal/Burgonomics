@@ -1,5 +1,12 @@
 # OpenCode Stream 1: Burgonomics Customer App Launch Enhancements
 
+> **Historical archive — superseded, do not execute as current spec.** This
+> prompt was run during an earlier build wave and is kept for traceability only.
+> GST is **exclusive** (owner decision 2026-12-16): menu prices exclude GST and
+> 5% (CGST 2.5% + SGST 2.5%) is added at checkout on food and packaging, never
+> on delivery. Test/lane counts are whatever `npm test` and CI report at the
+> current commit, not a number written here.
+
 You are working in `burgonomics-foundation-core`. Implement the following launch requirements cleanly:
 
 ## 1. Store Operating Hours (11:00 AM to 11:00 PM IST)
@@ -22,16 +29,19 @@ You are working in `burgonomics-foundation-core`. Implement the following launch
   - Delivery fee = ₹0. Packaging fee = ₹15 for Takeaway, ₹0 for Dine-In.
   - Payment method allows both **Razorpay Online** and **Pay at Counter / Cash**.
 
-## 3. GST Inclusive Bill Breakdown
-- Menu prices are inclusive of 5% GST.
+## 3. GST Bill Breakdown (GST added at checkout — exclusive)
+- Menu prices exclude GST; 5% GST (CGST 2.5% + SGST 2.5%) is added at checkout
+  on food and packaging, and never on delivery.
 - Order summary displays:
-  - Items Subtotal (incl. 5% GST)
-  - Taxes (CGST 2.5% + SGST 2.5% - included in price)
+  - Items Subtotal (pre-GST)
+  - Taxes (CGST 2.5% + SGST 2.5% — added at checkout)
   - Packaging Fee
   - Delivery Fee
   - Total To Pay
 
-## 4. Test Phone Bypass in `authService.ts`
-- Ensure phone number `9106515036` (or `+919106515036`) allows smooth login with test OTP `123456` or `12356` without getting blocked by reCAPTCHA in WebView.
+## 4. Reviewer Phone Sign-In in `authService.ts`
+- Ensure reviewer phone sign-in works through the app UI in the test lane.
+- The reviewer test number and fixed OTP live **only in App Store Connect /
+  Google Play review notes** — never in this repository, docs, chat or commits.
 
 Run `npm run build:mobile` to verify zero TypeScript errors and a clean build.

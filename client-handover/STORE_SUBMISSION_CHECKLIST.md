@@ -2,7 +2,7 @@
 
 **Target**: Google Play Store & Apple App Store Launch  
 **Live Firebase Backend**: `https://asia-south1-burgonomics-prod.cloudfunctions.net/api` (`asia-south1`, project `burgonomics-prod`)  
-**Artifacts reviewed**: 2026-12-16 signed lane build (checklist last reviewed 2026-12-17)
+**Artifacts reviewed**: 2026-12-17 signed lane build (partner code3); checklist last reviewed 2026-12-17
 
 ---
 
@@ -131,18 +131,23 @@ launch.
 
 ## 📁 1. Release Files Directory (`client-handover/`)
 
-All required binaries, store graphics, and screenshots are organized (current
-signed lane artifacts are dated **2026-12-16**; older `.aab`/`.apk` files are
+All required binaries, store graphics, and screenshots are organized (the
+current signed partner lane artifact is dated **2026-12-17**; the 2026-12-16
+customer artifact is staging-only, and older `.aab`/`.apk` files are
 superseded and must not be uploaded):
 
 ```
 client-handover/
 ├── release-builds/
-│   ├── 2026-12-16/                                             (signed lane output)
-│   │   ├── burgonomics-partner-ANDROID-PRODUCTION-v1.0.1-code2.aab  -> Partner Play upload (production config)
-│   │   ├── burgonomics-partner-ANDROID-PRODUCTION-v1.0.1-code2.apk  -> internal POS device testing
+│   ├── 2026-12-17/                                             (current signed partner lane output)
+│   │   ├── burgonomics-partner-ANDROID-PRODUCTION-v1.0.1-code3.aab  -> Partner Play upload (production config)
+│   │   ├── burgonomics-partner-ANDROID-PRODUCTION-v1.0.1-code3.apk  -> internal POS device testing
+│   │   └── README.md                                            (SHA-256 + config of each artifact)
+│   ├── 2026-12-16/                                             (previous lane output)
 │   │   ├── burgonomics-customer-ANDROID-STAGING-TEST-v1.0.1-code2.aab  -> STAGING TEST ONLY — do NOT upload to Play
 │   │   ├── burgonomics-customer-ANDROID-STAGING-TEST-v1.0.1-code2.apk  -> staging internal testing only
+│   │   ├── burgonomics-partner-ANDROID-PRODUCTION-v1.0.1-code2.aab  -> superseded by code3 (do not upload)
+│   │   ├── burgonomics-partner-ANDROID-PRODUCTION-v1.0.1-code2.apk  -> superseded by code3
 │   │   └── README.md                                            (SHA-256 + config of each artifact)
 │   └── (older files here are superseded; keep for history only)
 ├── store-assets/
@@ -161,8 +166,8 @@ client-handover/
 > no live `VITE_RAZORPAY_KEY_ID` was available; it is for rehearsal only. Build
 > the production Customer AAB through `.github/workflows/android-release-aab.yml`
 > (`customer-release-aab` artifact) after the live Razorpay key exists, then
-> upload that artifact. Partner's 2026-12-16 artifact is already a production
-> build.
+> upload that artifact. Partner's 2026-12-17 `code3` artifact is already a
+> production build and supersedes the 2026-12-16 `code2` build.
 
 ---
 
@@ -255,8 +260,9 @@ Register these URLs in your third-party developer consoles to receive live updat
    - **Feature Graphic**: Upload `client-handover/store-assets/partner-feature-graphic-1024x500.png`.
    - **Phone Screenshots**: Upload screenshots from `client-handover/screens/02-partner-app-new/` (e.g. `02-dashboard.png`, `03-orders.png`, `05-delivery-queue.png`, `06-kds.png`).
 4. Under **Releases**:
-   - Upload `client-handover/release-builds/2026-12-16/burgonomics-partner-ANDROID-PRODUCTION-v1.0.1-code2.aab`
-     (production build, signed; SHA-256 in that folder's `README.md`).
+   - Upload `client-handover/release-builds/2026-12-17/burgonomics-partner-ANDROID-PRODUCTION-v1.0.1-code3.aab`
+     (production build, signed, versionCode 3; SHA-256 in that folder's `README.md`).
+     The older `2026-12-16/...-code2.aab` is superseded — do not upload it.
    - Review and rollout.
 
 ---
