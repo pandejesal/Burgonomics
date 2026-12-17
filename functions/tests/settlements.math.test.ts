@@ -1,18 +1,19 @@
 import { describe, it, expect } from "vitest";
 
 /**
- * Franchise settlement: month-end statement maths (owner decision 2026-11-20).
+ * Franchise settlement: month-end statement maths (owner decision 2026-11-30).
  *
- * The owner's words: "if one branch makes X amount of money, 2k gets cut of
- * it, no matter the earning, not per order but month end".
+ * The flat monthly fee was retired; statements are commission-only:
  *
- *   net payable = online collected centrally - online refunds - flat monthly fee
+ *   net payable = online collected centrally - online refunds - courier fees
+ *                 - gateway fee - online commission+GST - counter commission+GST
  *   cash sales (COD + counter) are shown for information only, they never move
  *   the net payable because the branch already holds that money.
  *
  * Pure module: no Firestore, no clock, no network.
  */
 
+import { DEFAULT_MONTHLY_FEE_RUPEES } from "../src/modules/payments/branchPricing";
 import {
   DEFAULT_SETTLEMENT_FEE_RUPEES,
   SETTLEMENT_ASSUMPTIONS_VERSION,
@@ -58,12 +59,14 @@ describe("settlement month buckets (Asia/Kolkata)", () => {
   });
 });
 
-describe("flat monthly fee resolution", () => {
-  it("defaults to ₹2,000 when the branch carries no fee", () => {
+describe("legacy flat monthly fee resolution (retired model)", () => {
+  it("defaults to the ONE live monthly-fee default, so the two can never drift", () => {
     const resolved = resolveSettlementFeePaise({});
     expect(resolved.feePaise).toBe(DEFAULT_SETTLEMENT_FEE_RUPEES * 100);
     expect(resolved.source).toBe("default");
-    expect(DEFAULT_SETTLEMENT_FEE_RUPEES).toBe(2000);
+    // W2-R5-F5: settlementMath used to carry a conflicting ₹2,000 default while
+    // the live pricing constant is ₹2,500. The retired helper now mirrors it.
+    expect(DEFAULT_SETTLEMENT_FEE_RUPEES).toBe(DEFAULT_MONTHLY_FEE_RUPEES);
   });
 
   it("a branch's own settlementFee wins, then monthlyFee, then the default", () => {
@@ -363,9 +366,6 @@ describe("statement arithmetic", () => {
     expect(statement.brandCommissionPaise).toBe(60000);
     expect(statement.brandCommissionGstPaise).toBe(10800);
     expect(statement.platformFeeSource).toBe("commission");
-    expect(statement.feeApplicable).toBe(true);
-    expect(statement.feeApplicableReason).toBe("branch-active");
-    expect(statement.platformFeeInvalid).toBe(false);
     expect(statement.cashCollectedPaise).toBe(500000);
     // Cash FOOD money is NOT part of the payable: 12,800 - 350 - 302.08 - 708
     // - 280.96, never plus the 5,000 the branch already holds. The cash
@@ -463,12 +463,11 @@ describe("statement arithmetic", () => {
     expect(statement.platformFeePaise).toBe(0);
     expect(statement.netPayablePaise).toBe(0);
     expect(statement.platformFeeSource).toBe("commission");
-    expect(statement.feeApplicable).toBe(false);
-    expect(statement.feeApplicableReason).toBe("branch-inactive");
-    expect(statement.platformFeeInvalid).toBe(false);
   });
 
-  it("persists the computed fee applicability/reason and invalid-fee flag", () => {
+  it("reports no retired flat fee at all — there is nothing to charge (W2-R5-F5)", () => {
+    // A caller still passing the retired fee inputs must not make the statement
+    // report a fee it never charges.
     const statement = buildSettlementStatement({
       branchId: "b5",
       branchName: "Late outlet",
@@ -477,16 +476,20 @@ describe("statement arithmetic", () => {
       version: 1,
       summary,
       fee: { feePaise: 200000, source: "settlementFee", invalid: true },
-      feeApplicable: { applicable: false, reason: "branch-opened-after-month" },
+      feeApplicable: { applicable: true, reason: "branch-active" },
       generatedAtMs: month.endMs + 60_000,
       generatedBy: "scheduler",
       source: "scheduler",
       monthClosed: true,
       now: month.endMs + 60_000,
     });
-    expect(statement.feeApplicable).toBe(false);
-    expect(statement.feeApplicableReason).toBe("branch-opened-after-month");
-    expect(statement.platformFeeInvalid).toBe(true);
+    expect(statement).not.toHaveProperty("feeApplicable");
+    expect(statement).not.toHaveProperty("feeApplicableReason");
+    expect(statement).not.toHaveProperty("platformFeeInvalid");
+    expect(statement).not.toHaveProperty("platformFeeInputPaise");
+    // `platformFeePaise` remains the LEGACY NAME for the online commission line.
+    expect(statement.platformFeeSource).toBe("commission");
+    expect(statement.platformFeePaise).toBe(statement.brandCommissionPaise + statement.brandCommissionGstPaise);
   });
 
   it("records a truncated scan instead of pretending the totals are complete", () => {

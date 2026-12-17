@@ -50,8 +50,16 @@ import { brandCommissionForTotalNetFood } from "../payments/brandCommission";
 import { GST_RATE, RAZORPAY_GATEWAY_FEE_RATE } from "../payments/taxRates";
 import { resolveCashAmount } from "./cashEvidence";
 
-/** The documented default flat fee per branch per active month, in rupees. */
-export const DEFAULT_SETTLEMENT_FEE_RUPEES = 2000;
+/**
+ * LEGACY. The flat per-branch monthly settlement fee is RETIRED (owner decision
+ * 2026-11-30): statements charge commission only, never a flat fee. This value
+ * survives solely for the deprecated commercial-terms helper
+ * `resolveSettlementFeePaise`; the ONE live monthly-fee default is
+ * `DEFAULT_MONTHLY_FEE_RUPEES` in `payments/branchPricing` (₹2,500). The value
+ * is unified with it and a test asserts they never drift apart, so the codebase
+ * cannot carry two conflicting money defaults again.
+ */
+export const DEFAULT_SETTLEMENT_FEE_RUPEES = 2500;
 
 /**
  * Bump when an assumption that changes amounts is added or altered.
@@ -332,14 +340,21 @@ export interface SettlementOrderSummary {
    * excluded from the totals and flagged on the statement.
    */
   cashAmountAmbiguousOrders?: number;
+  /**
+   * W2-R5-F1: rows carrying explicit gateway money while also declaring a cash
+   * tender (or otherwise unplaceable in either lane). Excluded from both lanes;
+   * the statement is incomplete until a human reconciles them.
+   */
+  onlineLaneAmbiguousOrders?: number;
   manuallyResolvedCaptures?: string[];
   /** The unresolved scan hit its cap; count is a floor, statement incomplete. */
   unresolvedTruncated: boolean;
   /**
-   * Money-bearing orders created in the month whose `settlementEffectiveAtMs`
-   * stamp is missing (or unreadable). They cannot be bucketed, so the month's
-   * totals omit them; the service's completeness probe counts them here and
-   * the statement stays incomplete until the staging backfill stamps them.
+   * Money-bearing orders created in the statement month OR the month before it
+   * whose `settlementEffectiveAtMs` stamp is missing (or unreadable). They
+   * cannot be bucketed, so the month's totals omit them; the service's
+   * completeness probe counts them here and the statement stays incomplete
+   * until the staging backfill stamps them.
    */
   legacyUnstampedOrders?: number;
   /** The un-stamped probe hit its cap; the count is a floor, statement incomplete. */
@@ -403,7 +418,11 @@ export function isUnstampedSettlementOrder(order: any): boolean {
   const at = settlementEffectiveAtMsOf(order);
   if (Number.isFinite(at) && at > 0) return false;
   if (statusCodeOf(order).toLowerCase() === "cancelled") return false;
-  if (isOnlineOrder(order)) {
+  // W2-R5-F1: an ambiguous online lane carries money we cannot place, so it
+  // blocks completeness exactly like a lane we can prove.
+  const lane = classifyOnlineLane(order);
+  if (lane === "ambiguous") return true;
+  if (lane === "online") {
     if (order?.settlementCaptureState === "not_captured") return false;
     return collectedPaiseOf(order) > 0;
   }
@@ -419,10 +438,55 @@ function statusCodeOf(order: any): string {
 }
 
 /**
- * The server-stamped marker is the ONLY proof of an online capture.
+ * The server-stamped channel marker is the PRIMARY proof of an online capture.
+ * W2-R5-F1: a legacy row can carry real gateway money with NO marker, and
+ * dropping it silently made a statement report `complete: true` while omitting
+ * collected money. Explicit gateway-capture evidence (the capture amount or the
+ * gateway split total) is the second proof; `pricing.grandTotal` alone is NOT,
+ * because every cash/counter order carries it too.
  */
-function isOnlineOrder(order: any): boolean {
-  return order?.paymentChannel === "razorpay";
+type OnlineLane = "online" | "not_online" | "ambiguous";
+
+/** A REAL gateway capture amount — never the bill's own split total. */
+function explicitGatewayCapturePaiseOf(order: any): number {
+  const captured = Number(order?.payment?.capturedAmountPaise);
+  if (Number.isFinite(captured) && captured > 0) return Math.round(captured);
+  const nested = Number(order?.["payment.capturedAmountPaise"]);
+  if (Number.isFinite(nested) && nested > 0) return Math.round(nested);
+  return 0;
+}
+
+function gatewayCapturePaiseOf(order: any): number {
+  const explicit = explicitGatewayCapturePaiseOf(order);
+  if (explicit > 0) return explicit;
+  const splitTotal = Number(order?.pricing?.split?.totalAmountPaise);
+  if (Number.isFinite(splitTotal) && splitTotal > 0) return Math.round(splitTotal);
+  return 0;
+}
+
+/** A row that identifies as cash / counter-UPI by tender, never as gateway. */
+function isCounterTender(order: any): boolean {
+  const tender = tenderMethod(order);
+  if (tender === "cod" || tender === "cash") return true;
+  if (order?.customerId !== WALK_IN_CUSTOMER_ID) return false;
+  return !tender || tender === "upi" || tender === "cash" || tender === "cod";
+}
+
+function classifyOnlineLane(order: any): OnlineLane {
+  const channel = String(order?.paymentChannel ?? "").trim().toLowerCase();
+  if (channel === "razorpay") return "online";
+  // Any other written channel is a deliberate non-gateway marker.
+  if (channel) return "not_online";
+  // A cash/counter tender is NEVER gateway money. Every walk-in order stores a
+  // `pricing.split.totalAmountPaise`, so the split total alone cannot override
+  // the tender — otherwise every counter sale would look "ambiguous". Only a
+  // REAL capture amount on a cash tender is contradictory evidence.
+  if (isCounterTender(order)) {
+    return explicitGatewayCapturePaiseOf(order) > 0 ? "ambiguous" : "not_online";
+  }
+  // No marker and not a counter tender: explicit gateway money claims the
+  // online lane (never the grandTotal fallback, which cash orders share too).
+  return gatewayCapturePaiseOf(order) > 0 ? "online" : "not_online";
 }
 
 function tenderMethod(order: any): string {
@@ -459,15 +523,24 @@ function resolveBranchUpiAmount(order: any) {
 
 /** The gateway capture amount; falls back to the priced total it billed. */
 function collectedPaiseOf(order: any): number {
-  const captured = Number(order?.payment?.capturedAmountPaise);
-  if (Number.isFinite(captured) && captured > 0) return Math.round(captured);
-  const nested = Number(order?.["payment.capturedAmountPaise"]);
-  if (Number.isFinite(nested) && nested > 0) return Math.round(nested);
-  const splitTotal = Number(order?.pricing?.split?.totalAmountPaise);
-  if (Number.isFinite(splitTotal) && splitTotal > 0) return Math.round(splitTotal);
+  const gateway = gatewayCapturePaiseOf(order);
+  if (gateway > 0) return gateway;
   const grand = Number(order?.pricing?.grandTotal);
   if (Number.isFinite(grand) && grand > 0) return Math.round(grand * 100);
   return 0;
+}
+
+/**
+ * The ONE refund-status reader: both stored spellings are read (top-level
+ * `refundStatus`, then `payment.refundStatus`), trimmed and lower-cased. Several
+ * writers use `payment.refundStatus` (upper-case) while others use the
+ * top-level key; reading only one made full-refund detection disagree with the
+ * refunded-amount maths on the very same row (W2-R5-F4).
+ */
+function refundStatusOf(order: any): string {
+  const top = String(order?.refundStatus ?? "").trim().toLowerCase();
+  if (top) return top;
+  return String(order?.payment?.refundStatus ?? "").trim().toLowerCase();
 }
 
 /**
@@ -515,11 +588,7 @@ function refundedPaiseOf(order: any): number {
       ? scalarReceiptPaise
       : 0;
 
-  const refundStatus = String(
-    order?.refundStatus ?? order?.payment?.refundStatus ?? ""
-  )
-    .trim()
-    .toLowerCase();
+  const refundStatus = refundStatusOf(order);
   // A PENDING gateway refund reserves `refundedTotalPaise` (and the scalar
   // receipt then names the pending id) but has returned no money: both the
   // POST pending echo and a sibling still-reserved refund stamp
@@ -780,6 +849,7 @@ export function summarizeSettlementOrders(
   let captureUnresolved = 0;
   let refundEvidenceMissingOrders = 0;
   let cashAmountAmbiguousOrders = 0;
+  let onlineLaneAmbiguousOrders = 0;
   const manuallyResolvedCaptures: string[] = [];
 
   for (const order of orders || []) {
@@ -792,7 +862,17 @@ export function summarizeSettlementOrders(
       outOfScopeOrders += 1;
       continue;
     }
-    if (isOnlineOrder(order)) {
+    // W2-R5-F1: the lane is decided by EVIDENCE, not only by the channel
+    // marker. A contradictory row (gateway money + cash tender) fits neither
+    // lane; excluding it silently would let the statement claim completeness
+    // while money is missing, so it is excluded AND counted as incomplete.
+    const lane = classifyOnlineLane(order);
+    if (lane === "ambiguous") {
+      onlineLaneAmbiguousOrders += 1;
+      excludedOrders += 1;
+      continue;
+    }
+    if (lane === "online") {
       if (order.settlementCaptureState === "not_captured") {
         excludedOrders += 1;
         continue;
@@ -820,9 +900,7 @@ export function summarizeSettlementOrders(
       if (order?.settlementCaptureUnresolved === true) captureUnresolved += 1;
       if (isManuallyConfirmedCapture(order) && typeof order.id === "string") manuallyResolvedCaptures.push(order.id);
       const evidenceRefunded = Math.min(collected, refundedPaiseOf(order));
-      const declaresFullRefund = FULL_REFUND_STATUSES.has(
-        String(order?.refundStatus ?? "").trim().toLowerCase()
-      );
+      const declaresFullRefund = FULL_REFUND_STATUSES.has(refundStatusOf(order));
       const refundEvidenceMissing = declaresFullRefund && evidenceRefunded <= 0;
       if (refundEvidenceMissing) refundEvidenceMissingOrders += 1;
       const refunded = refundEvidenceMissing ? collected : evidenceRefunded;
@@ -1009,6 +1087,7 @@ export function summarizeSettlementOrders(
     captureUnresolved,
     refundEvidenceMissingOrders,
     cashAmountAmbiguousOrders,
+    onlineLaneAmbiguousOrders,
     ...(manuallyResolvedCaptures.length ? { manuallyResolvedCaptures: manuallyResolvedCaptures.sort() } : {}),
     unresolvedTruncated: false,
     ordersScanned: (orders || []).length,
@@ -1036,8 +1115,17 @@ export interface BuildSettlementStatementInput {
   month: SettlementMonthBounds;
   version: number;
   summary: SettlementOrderSummary;
-  fee: SettlementFeeResolution;
-  feeApplicable: BranchFeeApplicability;
+  /**
+   * @deprecated The flat/monthly branch fee model is RETIRED (owner decision
+   * 2026-11-30): statements are commission-only. Accepted and ignored so
+   * existing callers keep compiling; nothing is ever charged from it.
+   */
+  fee?: SettlementFeeResolution;
+  /**
+   * @deprecated Retired with the flat fee model; accepted and ignored. The
+   * statement no longer reports a fee applicability it does not charge.
+   */
+  feeApplicable?: BranchFeeApplicability;
   generatedAtMs: number;
   generatedBy: string;
   source: SettlementSource;
@@ -1108,11 +1196,11 @@ export interface SettlementStatement {
    * (`cashCommissionTotalPaise`) and is never folded in here.
    */
   platformFeePaise: number;
+  /**
+   * Always `"commission"`: the money in `platformFeePaise` is the online
+   * commission + GST, never a flat fee. Kept for schema/Audit compatibility.
+   */
   platformFeeSource: SettlementFeeSource;
-  platformFeeInvalid: boolean;
-  platformFeeInputPaise: number;
-  feeApplicable: boolean;
-  feeApplicableReason: BranchFeeReason;
   netPayablePaise: number;
   branchOwes: boolean;
   feeNote: string;
@@ -1127,11 +1215,11 @@ export interface SettlementStatement {
   /** Captures with no provider-confirmed time — payment is blocked. */
   unresolvedCaptures: number;
   /**
-   * Money-bearing orders created in the month with no readable
-   * `settlementEffectiveAtMs` stamp. Their month is unknown, so they are not
-   * counted in the totals; this field makes the omission visible and blocks
-   * payment until the reviewed backfill stamps them. Absent (0) on older
-   * statements.
+   * Money-bearing orders created in the statement month or the month before it
+   * with no readable `settlementEffectiveAtMs` stamp. Their month is unknown, so
+   * they are not counted in the totals; this field makes the omission visible
+   * and blocks payment until the reviewed backfill stamps them. Absent (0) on
+   * older statements.
    */
   legacyUnstampedOrders?: number;
   /**
@@ -1145,6 +1233,12 @@ export interface SettlementStatement {
    * not be proven. Absent (0) on older statements.
    */
   cashAmountAmbiguousOrders?: number;
+  /**
+   * W2-R5-F1: rows carrying explicit gateway money that also declare a cash
+   * tender (or otherwise fit neither lane). Excluded from every total; the
+   * statement stays incomplete until a human reconciles them.
+   */
+  onlineLaneAmbiguousOrders?: number;
   manuallyResolvedCaptures?: string[];
   notes: string[];
   paidStatus: SettlementPaidStatus;
@@ -1255,6 +1349,12 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
     0,
     Math.round(Number(input.summary.cashAmountAmbiguousOrders) || 0)
   );
+  // W2-R5-F1: an unplaceable online lane means gateway money may be missing
+  // from these totals, so the statement can never claim completeness.
+  const onlineLaneAmbiguousOrders = Math.max(
+    0,
+    Math.round(Number(input.summary.onlineLaneAmbiguousOrders) || 0)
+  );
   // A legacy row whose month-bearing stamp cannot be read is NOT silently
   // omitted from a payable statement: the statement stays incomplete until the
   // documented backfill stamps it (fail-closed, same as truncation). The count
@@ -1278,6 +1378,7 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
     input.summary.captureUnresolved === 0 &&
     refundEvidenceMissingOrders === 0 &&
     cashAmountAmbiguousOrders === 0 &&
+    onlineLaneAmbiguousOrders === 0 &&
     outOfScopeOrders === 0 &&
     legacyUnstampedOrders === 0;
   const carried = Array.isArray(input.priorPaymentRecords) ? [...input.priorPaymentRecords] : [];
@@ -1309,6 +1410,11 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
       `${cashAmountAmbiguousOrders} completed cash/counter order(s) have an ambiguous total unit (rupees vs paise); their cash is excluded from this statement until reviewed.`
     );
   }
+  if (onlineLaneAmbiguousOrders > 0) {
+    notes.push(
+      `${onlineLaneAmbiguousOrders} order(s) carry captured gateway money but also declare a cash tender (or fit neither settlement lane); they are excluded from both totals and payment is blocked until a human reconciles them.`
+    );
+  }
   if (input.summary.unresolvedTruncated) {
     notes.push(
       "Unresolved-capture scan hit its page cap, so the unresolved count is a floor; regenerate with a higher scan bound to complete it."
@@ -1324,7 +1430,7 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
   }
   if (legacyUnstampedOrders > 0) {
     notes.push(
-      `${legacyUnstampedOrders} order(s) created in this month carry no settlement month stamp; their money is not in these totals. Run the reviewed settlement backfill, then regenerate — payment is blocked until then.`
+      `${legacyUnstampedOrders} order(s) for this branch carry no settlement month stamp (created in or before this month); their money is not in these totals. Run the reviewed settlement backfill, then regenerate — payment is blocked until then.`
     );
   }
   if (input.summary.truncated) {
@@ -1377,10 +1483,6 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
     branchUpiOrders: input.summary.branchUpiOrders,
     platformFeePaise: feePaise,
     platformFeeSource: "commission",
-    platformFeeInvalid: input.fee.invalid,
-    platformFeeInputPaise: feePaise,
-    feeApplicable: input.feeApplicable.applicable,
-    feeApplicableReason: input.feeApplicable.reason,
     netPayablePaise,
     // One definition, shared with the CSV "Branch Owes Brand" column: the
     // signed balance still outstanding after prior payments, not the raw net.
@@ -1393,6 +1495,7 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
     ...(legacyUnstampedOrders > 0 ? { legacyUnstampedOrders } : {}),
     refundEvidenceMissingOrders,
     cashAmountAmbiguousOrders,
+    onlineLaneAmbiguousOrders,
     ...(manuallyResolvedCaptures.length ? { manuallyResolvedCaptures } : {}),
     notes,
     paidStatus,

@@ -147,12 +147,12 @@ describe("Functions CI workflow contract", () => {
 });
 
 /**
- * The sixteen Firestore-rules emulator suites are the only proof that the
- * shipped `firestore.rules` / `storage.rules` enforce what the app assumes.
- * Until this job existed they ran on one machine and in no CI at all (round-1
- * finding G1: five had no npm script). The runner gets a JDK because the emulator
- * requires one, and the job must stay credential-free: the emulator runs against
- * a demo project id, never a real one.
+ * The Firestore-rules emulator suites named in `test:firestore-rules:all` are
+ * the only proof that the shipped `firestore.rules` / `storage.rules` enforce
+ * what the app assumes. Until this job existed they ran on one machine and in
+ * no CI at all (round-1 finding G1: five had no npm script). The runner gets a
+ * JDK because the emulator requires one, and the job must stay credential-free:
+ * the emulator runs against a demo project id, never a real one.
  */
 describe("Functions CI emulator job", () => {
   const yml = readWorkflow();
@@ -581,6 +581,34 @@ describe("Deploy workflow contracts (production + staging)", () => {
     expect(yml).toContain(
       "firebase deploy --config firebase.json --project burgonomics-prod --only storage",
     );
+  });
+
+  /**
+   * Round-7 finding W2-R7-F6: production gained an explicit storage scope but
+   * staging did not, so storage.rules could never ship to staging.
+   */
+  it("staging offers the same explicit storage scope (staging config + project)", () => {
+    const yml = readDeployWorkflow("deploy-staging.yml");
+    expect(yml).toMatch(/\n {10}- storage\n/);
+    expect(yml).toContain(
+      "firebase deploy --config firebase.staging.json --project burgonomics-7faa8 --only storage",
+    );
+  });
+
+  /**
+   * Round-7 finding W2-R7-F1: `npm --prefix functions run deploy` invoked a bare
+   * `firebase deploy --only functions`, which follows the `.firebaserc` default
+   * (staging) instead of production.
+   */
+  it("the functions npm deploy script names the production config and project", () => {
+    const pkg = JSON.parse(
+      fs.readFileSync(path.resolve(process.cwd(), "package.json"), "utf8"),
+    ) as { scripts: Record<string, string> };
+    const deploy = pkg.scripts.deploy;
+    expect(deploy).toContain("--config ../firebase.json");
+    expect(deploy).toContain("--project burgonomics-prod");
+    expect(deploy).toContain("--only functions");
+    expect(deploy).not.toMatch(/firebase deploy --only/);
   });
 });
 

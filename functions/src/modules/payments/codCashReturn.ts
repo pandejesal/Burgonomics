@@ -113,6 +113,28 @@ function isPlainObject(value: unknown): value is Record<string, any> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
+/**
+ * The outstanding-after amount to report for a REPLAY (W2-R5-F3).
+ *
+ * Entries written by the current code carry `outstandingPaise`; a legacy row
+ * written before that field existed does not, and `Number(undefined)` is NaN.
+ * A NaN must never travel back to a client as a money amount, so fall back to
+ * the same in-transaction evidence the forward path uses:
+ * `max(0, collectedPaise - refunds now recorded)`. At replay time the recorded
+ * refunds already include this return, so the result is exactly the
+ * outstanding-after of the replayed segment — derived, never guessed from the
+ * client's claim.
+ */
+function replayOutstandingPaise(
+  entry: any,
+  collectedPaise: number,
+  refundedNowPaise: number
+): number {
+  const recorded = Number(entry?.outstandingPaise);
+  if (Number.isFinite(recorded) && recorded >= 0) return Math.round(recorded);
+  return Math.max(0, Math.round(collectedPaise) - Math.round(refundedNowPaise));
+}
+
 function statusCodeOf(order: any): string {
   const raw = order?.status;
   const code = typeof raw === "string" ? raw : raw?.code;
@@ -333,7 +355,7 @@ export async function recordCodCashReturn(
                 ? existingRow.reason
                 : reason,
             outstandingBeforePaise: replayState,
-            outstandingPaise: Number(replayed.outstandingPaise),
+            outstandingPaise: replayOutstandingPaise(replayed, collectedPaise, priorRefunded),
             fullyReturned: replayed.fullyReturned === true,
           },
           audit: false,

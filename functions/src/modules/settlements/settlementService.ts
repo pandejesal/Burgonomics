@@ -6,11 +6,11 @@ import { getAllInTx } from "../../core/utils/firestoreBatchReads";
 import type { StaffCaller } from "../../core/middleware";
 import {
   buildSettlementStatement,
-  isBranchFeeApplicable,
   isUnstampedSettlementOrder,
   previousSettlementMonthKey,
   settlementCsv,
   settlementMonthBounds,
+  settlementMonthKeyOf,
   settlementStatementId,
   settlementEffectiveAtMsOf,
   statementPaiseOf,
@@ -21,7 +21,6 @@ import {
   type SettlementSource,
   type SettlementPaymentRecord,
 } from "./settlementMath";
-import { resolveSettlementFeePaiseForBranch } from "./branchCommercialTerms";
 import { adminAuditLogExpiresAt } from "../audit/auditLog";
 
 /**
@@ -306,21 +305,32 @@ async function readBranchMonthOrders(
 }
 
 /**
- * M7/R5-F1: the completeness probe for un-stamped legacy orders.
+ * M7/R5-F1/F2: the completeness probe for un-stamped legacy orders.
  *
  * The canonical month query can only see rows that carry `settlementEffectiveAtMs`.
  * A legacy row without the stamp is therefore invisible to it — and a statement
  * built only from that query would report `complete: true` while quietly
  * omitting real money. Firestore cannot query "field is missing", so this probe
- * scans the branch's rows whose `createdAt` falls inside the month and counts
- * the money-bearing ones that have no readable stamp. The count is injected into
- * the statement summary and forces `complete: false` with an explicit note.
+ * scans `createdAt` windows and counts the money-bearing rows that have no
+ * readable stamp. The count is injected into the statement summary and forces
+ * `complete: false` with an explicit note.
  *
- * Two passes: `createdAt` is a Firestore Timestamp on server-written rows, but
- * older/migrated rows can carry an ISO string. A single range query can only
- * match one of those types, so both are scanned and de-duplicated by doc id.
- * The same page bound as the unresolved-capture scan applies; hitting it means
- * the count is a floor and the statement stays incomplete.
+ * TWO windows (W2-R5-F2):
+ *  - the statement month itself (an un-stamped row created in the month);
+ *  - the calendar month BEFORE it (a legacy row created then and captured
+ *    during the statement month). Without the second window a later month
+ *    reported `complete: true` while that money was missing from both the
+ *    canonical query and the probe.
+ * The prior window is exactly one month, so the scan volume is bounded by a
+ * month of orders (the same order of magnitude as the canonical scan). A branch
+ * whose monthly volume already overflows the probe bound is a branch the
+ * canonical scan truncates too: its statement is incomplete either way.
+ *
+ * Two passes per window: `createdAt` is a Firestore Timestamp on server-written
+ * rows, but older/migrated rows can carry an ISO string. A single range query
+ * can only match one of those types, so both are scanned and de-duplicated by
+ * doc id. The same page bound as the unresolved-capture scan applies; hitting it
+ * means the count is a floor and the statement stays incomplete.
  */
 export async function readLegacyUnstampedOrderCount(
   branchId: string,
@@ -329,14 +339,16 @@ export async function readLegacyUnstampedOrderCount(
 ): Promise<{ count: number; truncated: boolean }> {
   const ids = new Set<string>();
 
-  const probe = async (lower: string | Date, upper: string | Date): Promise<boolean> =>
+  const probe = async (lower: string | Date | null, upper: string | Date): Promise<boolean> =>
     forEachSettlementPage(
       (limit) => {
-        const query: any = db
+        // `lower === null` is the open-ended "created before" bound (Firestore
+        // allows a single range field, so it is the only inequality there).
+        let query: any = db
           .collection("orders")
           .where("branchId", "==", branchId)
-          .where("createdAt", ">=", lower)
           .where("createdAt", "<", upper);
+        if (lower !== null) query = query.where("createdAt", ">=", lower);
         // Firestore requires the FIRST orderBy to be the range field; the
         // implicit document-id tiebreaker keeps the keyset cursor exact across
         // rows that share a millisecond.
@@ -353,12 +365,26 @@ export async function readLegacyUnstampedOrderCount(
       }
     );
 
-  const timestampsExhausted = await probe(new Date(month.startMs), new Date(month.endMs));
-  const stringsExhausted = await probe(
-    new Date(month.startMs).toISOString(),
-    new Date(month.endMs).toISOString()
-  );
-  return { count: ids.size, truncated: !(timestampsExhausted && stringsExhausted) };
+  const monthLower = new Date(month.startMs);
+  const monthUpper = new Date(month.endMs);
+  const priorLower = new Date(previousSettlementMonthBounds(month).startMs);
+  const settlements = await Promise.all([
+    probe(monthLower, monthUpper),
+    probe(monthLower.toISOString(), monthUpper.toISOString()),
+    probe(priorLower, monthLower),
+    probe(priorLower.toISOString(), monthLower.toISOString()),
+  ]);
+  return { count: ids.size, truncated: settlements.some((exhausted) => !exhausted) };
+}
+
+/** The month before `month`, for the prior-created completeness probe. */
+function previousSettlementMonthBounds(month: SettlementMonthBounds): SettlementMonthBounds {
+  // Asia/Kolkata months are contiguous, so the prior month ends exactly where
+  // this one starts; `startMs` is derived by the same month maths (no DST).
+  const startMs = settlementMonthBounds(
+    previousSettlementMonthKey(settlementMonthKeyOf(month.startMs + 1))
+  ).startMs;
+  return { startMs, endMs: month.startMs };
 }
 
 /**
@@ -654,20 +680,10 @@ async function generateSettlementStatementAttempt(
   summary.legacyUnstampedOrders = legacyUnstamped.count;
   summary.legacyUnstampedTruncated = legacyUnstamped.truncated;
 
-  // STEP 1 dual-read: `branch_secrets/{branchId}` wins when it carries a
-  // commercial field, otherwise the branch document value stands. With no
-  // secrets present the resolved fee is identical to the branch-only read.
-  const fee = await resolveSettlementFeePaiseForBranch(branchId, branchData);
+  // W2-R5-F5: the flat/monthly branch fee model is retired — statements charge
+  // commission only. No fee is resolved here, so no branch/monthly fee is read
+  // and no uncharged "fee applicability" is reported on the statement.
   const traded = summary.onlineOrders > 0 || summary.cashOrders > 0 || summary.branchUpiOrders > 0;
-  const feeApplicable = isBranchFeeApplicable(
-    {
-      active: branchData?.active,
-      status: branchData?.status,
-      createdAtMs: millisOf(branchData?.createdAt, month.startMs - 1),
-    },
-    traded,
-    month
-  );
 
   // Mid-flight hand-over guard (cheap single-doc peek): a pending correction
   // whose stamp this scan does not carry must rescan, never publish/omit.
@@ -695,7 +711,6 @@ async function generateSettlementStatementAttempt(
   if (
     input.omitWhenEmpty &&
     !truncated &&
-    !feeApplicable.applicable &&
     !traded &&
     !unresolved.count &&
     !unresolved.truncated &&
@@ -749,8 +764,6 @@ async function generateSettlementStatementAttempt(
       month,
       version,
       summary,
-      fee,
-      feeApplicable,
       generatedAtMs: now,
       generatedBy: String(caller?.email || caller?.uid || input.source),
       source,
@@ -795,14 +808,6 @@ async function generateSettlementStatementAttempt(
     }
   });
 
-  if (fee.invalid) {
-    await captureErrorSnapshot({
-      source: "system",
-      severity: "medium",
-      message: `Settlement ${statement!.id}: configured fee for ${branchId} was unusable; default applied`,
-      branchId,
-    }).catch(() => undefined);
-  }
   await writeSettlementAudit(caller, "settlement_generated", statement!.id, {
     branchId,
     monthKey,
@@ -1508,7 +1513,7 @@ export async function runMonthlySettlementScheduler(
         omitWhenEmpty: true,
       });
       if (!statement) {
-        // Dormant branch, no fee, no trade: nothing is owed, so nothing is filed.
+        // No trade and no blocker: nothing is owed, so nothing is filed.
         skipped.push(branchId);
         continue;
       }

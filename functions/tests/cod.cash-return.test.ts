@@ -440,6 +440,31 @@ describe("recordCodCashReturn — service contract", () => {
     expect(h.audits).toHaveLength(1);
   });
 
+  it("derives outstandingPaise on a replay of a legacy entry that never stored it (W2-R5-F3)", async () => {
+    seedCod();
+    const first = await recordCodCashReturn({
+      orderId: ORDER_ID,
+      returnedPaise: 5_000,
+      reason: "wrong_item",
+      caller: staff,
+    });
+    // A row written before `outstandingPaise` existed: only the amount and the
+    // state key survive. `Number(undefined)` used to leak NaN to the client.
+    delete h.refunds.get(first.refundId).cashReturns["20000:5000"].outstandingPaise;
+
+    const replay = await recordCodCashReturn({
+      orderId: ORDER_ID,
+      returnedPaise: 5_000,
+      reason: "wrong_item",
+      expectedOutstandingPaise: first.outstandingBeforePaise,
+      caller: staff,
+    });
+    expect(Number.isFinite(replay.outstandingPaise)).toBe(true);
+    // Derived from the same evidence the forward path uses: 20,000 - 5,000.
+    expect(replay.outstandingPaise).toBe(15_000);
+    expect(replay.fullyReturned).toBe(false);
+  });
+
   it("refuses a stale explicit state that has no recorded return", async () => {
     seedCod();
     await recordCodCashReturn({ orderId: ORDER_ID, returnedPaise: 5_000, reason: "wrong_item", caller: staff });

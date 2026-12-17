@@ -1268,8 +1268,16 @@ describe("Astra F2 — an expired unresolved push claim parks instead of re-POST
     expect(fetchMock).not.toHaveBeenCalled();
     const doc = savedDocs["orders/ord_f2_accepted_id"];
     expect(doc.petpoojaOrderId).toBe("pp_f2_already_at_pos");
-    // The winner's synced evidence is not rewritten into a park.
-    expect(doc.petpoojaStatus).toBe("processing");
+    // W2-R6-F1 ORACLE CORRECTION (approved): the winner's evidence is still not
+    // rewritten into a park, but the status is no longer left at the corrupted
+    // `processing`. An acceptance marker with a non-acceptance status is a
+    // stranded row (no retry lane takes `processing`, and the crash lane used to
+    // skip accepted rows), so the dedupe now records the canonical acceptance
+    // status and releases the stale claim. This is strictly stronger than the
+    // old "state untouched" assertion — nothing is regressed, only settled.
+    expect(doc.petpoojaStatus).toBe("synced");
+    expect(doc.petpoojaSyncStatus).toBe("synced");
+    expect(doc.petpoojaPushClaimedAt).toBeNull();
   });
 
   it("an accepted-no-id order wins over a stale claim — deduped, no POST", async () => {

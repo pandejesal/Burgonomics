@@ -783,20 +783,34 @@ describe("mid-flight counter hand-over (pending corrections)", () => {
     const originalCollection = mockDb.collection;
     let landed = false;
     mockDb.collection = (col: string) => {
-      if (col !== "branch_secrets") return originalCollection(col);
-      // Fee resolution runs after the order scan, before the pending peek:
-      // landing the hand-over here reproduces scan-before / publish-after.
-      if (!landed) {
-        landed = true;
-        savedDocs[`orders/mid_race`] = {
-          ...savedDocs[`orders/mid_race`],
-          status: { code: "COMPLETED" },
-          cashCompletedAtMs: HANDOVER_AT,
-          cashCollectedPaise: 120000,
-        };
-        seedPending("mid_race", "cash", HANDOVER_AT);
-      }
-      return { doc: () => ({ get: async () => ({ exists: false, data: () => undefined }) }) };
+      if (col !== "settlement_versions") return originalCollection(col);
+      const real = originalCollection(col);
+      return {
+        ...real,
+        doc: (id?: string) => {
+          const ref = real.doc(id);
+          return {
+            ...ref,
+            // The pending-corrections PEEK runs after the order scan and before
+            // the publish transaction. Landing the hand-over on that first read
+            // reproduces scan-before / publish-after; every later read (the
+            // transaction's authoritative versions read) stays real.
+            get: async () => {
+              if (!landed) {
+                landed = true;
+                savedDocs[`orders/mid_race`] = {
+                  ...savedDocs[`orders/mid_race`],
+                  status: { code: "COMPLETED" },
+                  cashCompletedAtMs: HANDOVER_AT,
+                  cashCollectedPaise: 120000,
+                };
+                seedPending("mid_race", "cash", HANDOVER_AT);
+              }
+              return ref.get();
+            },
+          };
+        },
+      };
     };
     try {
       const statement = await generateSettlementStatement({

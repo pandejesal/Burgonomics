@@ -19,6 +19,7 @@ import {
   providerCapturedAtMs,
   settlementEffectiveAtMsOf,
   settlementMonthBounds,
+  isUnstampedSettlementOrder,
   summarizeSettlementOrders,
   type SettlementFeeResolution,
 } from "../src/modules/settlements/settlementMath";
@@ -139,6 +140,97 @@ describe("M7 — effective capture month and booked refunds", () => {
     expect(full.onlineCollectedPaise).toBe(50000);
     expect(full.onlineRefundedPaise).toBe(50000);
     expect(full.onlineNetPaise).toBe(0);
+  });
+});
+
+describe("W2-R5-F1 — the online lane keys on evidence, not only the channel marker", () => {
+  it("counts a stamped legacy row with captured gateway money and no paymentChannel", () => {
+    const order = online("ord_legacy_no_channel", { paymentChannel: undefined });
+    const summary = summarizeSettlementOrders([order], scope(NOV));
+    expect(summary.onlineOrders).toBe(1);
+    expect(summary.onlineCollectedPaise).toBe(50000);
+    expect(summary.onlineLaneAmbiguousOrders).toBe(0);
+    // The un-stamped twin is money-bearing, so the completeness probe sees it.
+    expect(
+      isUnstampedSettlementOrder({ ...order, settlementEffectiveAtMs: undefined })
+    ).toBe(true);
+  });
+
+  it("never reclassifies a cash order through its grandTotal fallback", () => {
+    const cash = {
+      id: "ord_cash_grand",
+      branchId: "br_a",
+      settlementEffectiveAtMs: NOV.startMs + 1000,
+      payment: { method: "cod" },
+      status: { code: "DELIVERED" },
+      pricing: { grandTotal: 250 },
+    };
+    const summary = summarizeSettlementOrders([cash], scope(NOV));
+    expect(summary.onlineOrders).toBe(0);
+    expect(summary.onlineCollectedPaise).toBe(0);
+    expect(summary.cashCollectedPaise).toBe(25000);
+    expect(summary.onlineLaneAmbiguousOrders).toBe(0);
+  });
+
+  it("keeps a walk-in counter sale in the counter lane despite its pricing split", () => {
+    // Every walk-in order stores `pricing: totals` (including `split`), so the
+    // split total must never make a counter tender look like gateway money.
+    const walkIn = {
+      id: "ord_walkin_split",
+      branchId: "br_a",
+      customerId: "cust_walkin",
+      settlementEffectiveAtMs: NOV.startMs + 1000,
+      paymentMethod: "upi",
+      payment: { method: "upi", status: "completed" },
+      status: { code: "COMPLETED" },
+      counterUpiCollectedPaise: 20000,
+      pricing: { grandTotal: 200, split: { totalAmountPaise: 20000 } },
+    };
+    const summary = summarizeSettlementOrders([walkIn], scope(NOV));
+    expect(summary.branchUpiOrders).toBe(1);
+    expect(summary.branchUpiCollectedPaise).toBe(20000);
+    expect(summary.onlineOrders).toBe(0);
+    expect(summary.onlineLaneAmbiguousOrders).toBe(0);
+  });
+
+  it("excludes contradictory gateway money on a cash tender and blocks completeness", () => {
+    const contradictory = online("ord_lane_conflict", {
+      paymentChannel: undefined,
+      payment: { capturedAmountPaise: 50000, method: "cod" },
+      status: { code: "DELIVERED" },
+      pricing: { grandTotal: 500 },
+    });
+    const summary = summarizeSettlementOrders([contradictory], scope(NOV));
+    expect(summary.onlineOrders).toBe(0);
+    expect(summary.cashCollectedPaise).toBe(0);
+    expect(summary.onlineLaneAmbiguousOrders).toBe(1);
+
+    const statement = build({ summary });
+    expect(statement.complete).toBe(false);
+    expect(statement.onlineLaneAmbiguousOrders).toBe(1);
+    expect(statement.notes.join(" ")).toMatch(/reconcile/i);
+  });
+});
+
+describe("W2-R5-F4 — full-refund detection reads both refundStatus spellings", () => {
+  it("produces the same refundEvidenceMissingOrders from the top-level and nested spellings", () => {
+    const topLevel = online("ord_refund_top", {
+      refundStatus: "refunded",
+      settlementProcessedRefunds: {},
+      refundedTotalPaise: 0,
+    });
+    const nested = online("ord_refund_nested", {
+      refundStatus: undefined,
+      payment: { capturedAmountPaise: 50000, refundStatus: "REFUNDED" },
+      settlementProcessedRefunds: {},
+      refundedTotalPaise: 0,
+    });
+    const a = summarizeSettlementOrders([topLevel], scope(NOV));
+    const b = summarizeSettlementOrders([nested], scope(NOV));
+    expect(a.refundEvidenceMissingOrders).toBe(1);
+    expect(b.refundEvidenceMissingOrders).toBe(1);
+    expect(a.onlineRefundedPaise).toBe(b.onlineRefundedPaise);
+    expect(a.onlineRefundedPaise).toBe(50000);
   });
 });
 

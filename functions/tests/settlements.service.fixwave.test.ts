@@ -659,4 +659,25 @@ describe("R5-F1 un-stamped legacy orders can never be silently omitted", () => {
     );
     expect(probes.some((q) => typeof q.filters.find((f: any) => f.field === "createdAt" && f.op === ">=").value === "string")).toBe(true);
   });
+
+  it("a prior-month-created un-stamped captured order keeps the LATER month incomplete (W2-R5-F2)", async () => {
+    seedOnline("stamped_dec", DEC.startMs + 1000);
+    // Created in November, money captured, never stamped: the December
+    // canonical query and the December createdAt window both miss it, so only
+    // the prior-created probe can see it.
+    seedUnstamped("legacy_prior_month", NOV.startMs + 2000);
+
+    const statement = (await generateSettlementStatement({
+      branchId: BRANCH,
+      monthKey: "2026-12",
+      caller: OWNER,
+      source: "on_demand",
+      now: DEC_END,
+    }))!;
+    expect(statement.onlineOrders).toBe(1);
+    expect(statement.legacyUnstampedOrders).toBe(1);
+    expect(statement.complete).toBe(false);
+    expect(statement.paidStatus).toBe("unpaid");
+    expect(statement.notes.join(" ")).toMatch(/backfill/i);
+  });
 });

@@ -2449,6 +2449,104 @@ export function hasRecordedPosAcceptance(order: any): boolean {
 }
 
 /**
+ * POS statuses that already RECORD an outcome (an acceptance, a deliberate
+ * reconciliation park, a configuration block, a dead-letter, or "no ticket
+ * owed"). A repair must never rewrite any of these: they are operator-visible
+ * decisions, not bookkeeping gaps.
+ */
+const ACCEPTANCE_SETTLED_STATUSES: ReadonlySet<string> = new Set([
+  "synced",
+  "accepted_unconfirmed",
+  "reconciliation_required",
+  "blocked_configuration",
+  "pending_configuration",
+  "failed",
+  "not_applicable",
+]);
+
+/**
+ * W2-R6-F1 — self-healing repair for an ACCEPTANCE MARKER that disagrees with
+ * the recorded status.
+ *
+ * `petpoojaOrderId` / `petpoojaAcceptedNoId` are written only after the POS
+ * acknowledged a POST, so their presence is PROOF of acceptance. Several lanes
+ * can leave that proof behind with a non-acceptance status still on the row
+ * (a crashed ack write, a non-atomic queue stamp, an operator resolution):
+ * `pending_retry` or — worse — `processing`. Every dedupe lane then answered
+ * "already pushed" WITHOUT writing the canonical status, and the retry
+ * scheduler's crash lane skipped the row because
+ * `hasRecordedPosAcceptance` was true: the order was stranded in `processing`
+ * forever (no retry lane takes `processing`, the alert lane reads acceptance).
+ *
+ * Returns the canonical acceptance patch when the row needs the repair, or
+ * `null` when it is already settled. The repair never POSTs and never changes
+ * WHAT the POS knows — it only records the acceptance that already exists and
+ * releases the stale claims that kept the row out of every lane.
+ */
+export function strandedAcceptanceRepairPatch(order: any): Record<string, any> | null {
+  const posOrderId =
+    typeof order?.petpoojaOrderId === "string" ? order.petpoojaOrderId.trim() : "";
+  const acceptedNoId = order?.petpoojaAcceptedNoId === true || !!order?.petpoojaAcceptedNoId;
+  if (!posOrderId && !acceptedNoId) return null;
+  const currentStatus =
+    typeof order?.petpoojaStatus === "string" ? order.petpoojaStatus.trim() : "";
+  if (ACCEPTANCE_SETTLED_STATUSES.has(currentStatus)) return null;
+  // Canonical acceptance state: a POS id means the ticket is traceable at the
+  // outlet (`synced`); an id-less ack is `accepted_unconfirmed` — never
+  // `synced`, which would assert a reconciliation handle we do not have.
+  const canonical = posOrderId ? "synced" : "accepted_unconfirmed";
+  if (currentStatus === canonical) return null;
+  return {
+    petpoojaStatus: canonical,
+    petpoojaSyncStatus: canonical,
+    // The stale scheduler claim / send claim are what kept this row invisible
+    // to the retry lane and unrepairable by it. Releasing them cannot POST.
+    petpoojaClaimedAt: null,
+    petpoojaPushClaimedAt: null,
+    petpoojaNextRetryAtMs: null,
+    petpoojaAcceptanceRepairedAt: FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
+  };
+}
+
+/**
+ * Commit `strandedAcceptanceRepairPatch` behind a FRESH transactional read.
+ *
+ * Fail closed without `runTransaction`: a plain read-then-write could overwrite
+ * a newer acceptance/retry state (the same rule the quarantine lanes follow), so
+ * the row is left to the crash lane or an operator instead. Never throws — a
+ * dedupe answer must not fail because the repair could not be written.
+ */
+async function repairStrandedAcceptance(
+  orderRef: any,
+  lane: string,
+  orderId: string
+): Promise<boolean> {
+  if (!db || typeof (db as any).runTransaction !== "function") {
+    console.warn(
+      `[Petpooja KOT Push] no transaction support — cannot atomically repair the stranded acceptance status for order ${orderId} (${lane}); leaving it to the crash lane / operator`
+    );
+    return false;
+  }
+  try {
+    return await (db as any).runTransaction(async (tx: any) => {
+      const fresh = await tx.get(orderRef);
+      const data = (fresh?.exists ? fresh.data() : undefined) as any;
+      const patch = strandedAcceptanceRepairPatch(data);
+      if (!patch) return false;
+      tx.set(orderRef, patch, { merge: true });
+      return true;
+    });
+  } catch (err: any) {
+    console.warn(
+      `[Petpooja KOT Push] failed to repair the stranded acceptance status for order ${orderId} (${lane}) — leaving it to the crash lane / operator:`,
+      err?.message || err
+    );
+    return false;
+  }
+}
+
+/**
  * The one transition that may push a cash/PAID-counter-UPI KOT: the FIRST
  * departure from PLACED into any non-terminal, non-cancelled status (the KDS
  * accept bump normally lands on PREPARING; a direct PLACED → READY or CONFIRMED
@@ -3435,15 +3533,17 @@ function kotIdempotencyAcceptanceFields(key: string | null): Record<string, any>
 /**
  * Durably queue an order for the POS retry worker when a push attempt wrote
  * nothing (failed claim transaction, disabled bridge thrown before the
- * claim, a caller catching the throw). Transactional when the datastore
- * supports it: the fresh snapshot decides via the ONE shared guarded helper
- * (`posSyncQueueFields`), so a row already owned by a recorded acceptance,
- * a reconciliation park, an in-flight `processing` claim, or a dead-letter
- * is never overwritten — and a terminal order is never queued. Returns
- * whether a `pending_retry` stamp is on the order afterwards (an order
- * already `pending_retry` counts: the stamp is re-written idempotently).
- * Total by design: it never throws into a payment/status path that has
- * already succeeded, it just reports `false`.
+ * claim, a caller catching the throw). ALWAYS transactional (W2-R6-F2): the
+ * fresh snapshot inside the transaction decides via the ONE shared guarded
+ * helper (`posSyncQueueFields`), so a row already owned by a recorded
+ * acceptance, a reconciliation park, an in-flight `processing` claim, or a
+ * dead-letter is never overwritten — and a terminal order is never queued.
+ * Without `runTransaction` it FAILS CLOSED (returns `false`, writes nothing):
+ * a read-then-set stamp could drag a freshly `synced` row back into the retry
+ * lane. Returns whether a `pending_retry` stamp is on the order afterwards (an
+ * order already `pending_retry` counts: the stamp is re-written
+ * idempotently). Total by design: it never throws into a payment/status path
+ * that has already succeeded, it just reports `false`.
  */
 export async function queueOrderForPetpoojaRetry(
   orderId: string,
@@ -3474,14 +3574,17 @@ export async function queueOrderForPetpoojaRetry(
         return true;
       });
     }
-    const snap = await orderRef.get();
-    const data = (snap?.exists ? snap.data() : undefined) as any;
-    if (!data || isCancelledOrTerminal(data)) return false;
-    if (!admitted(data)) return false;
-    const fields = posSyncQueueFields(data);
-    if (Object.keys(fields).length === 0) return false;
-    await orderRef.set(fields, { merge: true });
-    return true;
+    // W2-R6-F2 — FAIL CLOSED. This used to do a plain read-then-set: nothing
+    // made the `pending_retry` stamp conditional on the state it just read, so
+    // an acceptance (or a newer retry state) committing in between was written
+    // over — the queue stamp could drag a `synced` row back into the retry lane.
+    // A missing `runTransaction` cannot justify that write. Report `false` and
+    // leave the row to a transactional lane (webhook/cash-confirm stamps) or an
+    // operator; total by contract, so it never throws into a payment path.
+    console.warn(
+      `[Petpooja KOT Push] no transaction support — refusing to queue order ${orderId} for retry without an atomic recheck (no write)`
+    );
+    return false;
   } catch {
     return false;
   }
@@ -3549,10 +3652,23 @@ export async function pushOrderToPetpooja(
   //  - `petpoojaAcceptedNoId` — accepted, POS omitted the id (see the ack
   //    handling below). The order IS at the POS either way, so both dedupe.
   if (order.petpoojaOrderId || order.petpoojaAcceptedNoId) {
+    // W2-R6-F1: an acceptance marker must never be a BARE return. If the row
+    // still carries a non-acceptance status (a crashed ack write, a non-atomic
+    // queue stamp, an operator resolution), answer "already pushed" AND record
+    // the canonical acceptance state so the row stops being stranded in
+    // `processing` / `pending_retry` with no lane that owns it. The cheap
+    // predicate runs first: a row that is already settled costs no transaction.
+    const repaired = strandedAcceptanceRepairPatch(order)
+      ? await repairStrandedAcceptance(orderDoc.ref, "pre-read dedupe", orderId)
+      : false;
     console.warn(
       `[Petpooja KOT Push] Order ${orderId} already pushed (${
         order.petpoojaOrderId || "accepted, POS returned no id"
-      }) — deduped, no duplicate KOT`
+      }) — deduped, no duplicate KOT${
+        repaired
+          ? "; recorded the canonical acceptance status and released the stale claims"
+          : ""
+      }`
     );
     return true;
   }
@@ -3631,6 +3747,8 @@ export async function pushOrderToPetpooja(
       | "retired"
       | "terminal"
       | "notAdmitted";
+    /** W2-R6-F1: the claim transaction itself recorded a stranded acceptance. */
+    let acceptanceRepairedInClaim = false;
     try {
       claim = await (db as any).runTransaction(async (tx: any) => {
         const fresh = await tx.get(orderDoc.ref);
@@ -3644,7 +3762,17 @@ export async function pushOrderToPetpooja(
         // A racing caller finished the push while we were reading — reuse
         // its outcome, never POST a second KOT. Both accepted shapes count.
         // Acceptance is PROVEN, so it outranks any stale send claim below.
-        if (data.petpoojaOrderId || data.petpoojaAcceptedNoId) return "dup";
+        // W2-R6-F1: the same transaction RECORDS the canonical acceptance
+        // status when the marker landed without it (a crashed ack write can
+        // leave `processing` behind), so a claimed row cannot be stranded here.
+        if (data.petpoojaOrderId || data.petpoojaAcceptedNoId) {
+          const repair = strandedAcceptanceRepairPatch(data);
+          if (repair) {
+            tx.set(orderDoc.ref, repair, { merge: true });
+            acceptanceRepairedInClaim = true;
+          }
+          return "dup";
+        }
         // Manual-push kitchen admission (#7) BEFORE any write-producing
         // branch below (unresolved-claim park, terminal retirement): a staff
         // caller must not cause ANY state write on an order with no
@@ -3761,7 +3889,11 @@ export async function pushOrderToPetpooja(
     }
     if (claim === "dup") {
       console.warn(
-        `[Petpooja KOT Push] Order ${orderId} already pushed by a concurrent caller — deduped, no duplicate KOT`
+        `[Petpooja KOT Push] Order ${orderId} already pushed by a concurrent caller — deduped, no duplicate KOT${
+          acceptanceRepairedInClaim
+            ? "; recorded the canonical acceptance status and released the stale claims"
+            : ""
+        }`
       );
       return true;
     }
@@ -3787,7 +3919,15 @@ export async function pushOrderToPetpooja(
     }
     acceptanceBaseOrder = freshData;
     // Acceptance still wins: never park an order the POS already holds.
-    if (freshData.petpoojaOrderId || freshData.petpoojaAcceptedNoId) return true;
+    if (freshData.petpoojaOrderId || freshData.petpoojaAcceptedNoId) {
+      // W2-R6-F1: without a transaction the canonical acceptance status cannot
+      // be recorded safely (a plain read-then-write could clobber a newer
+      // state), so the dedupe stays honest and the crash lane / operator own it.
+      console.warn(
+        `[Petpooja KOT Push] Order ${orderId} already pushed (acceptance marker present) — deduped, no duplicate KOT (no transaction support: stranded status left unrepaired)`
+      );
+      return true;
+    }
     // Same manual-reconciliation fence as the transactional claim, on the FRESH
     // read: a park that landed after the pre-read must stop this caller too.
     // Refused without mutation — the transactional lane parks atomically; here
@@ -4274,6 +4414,12 @@ export async function pushOrderToPetpooja(
     // off the same stale base. Releases our claim either way.
     let pushedByRacer = false;
     let parked = false;
+    /**
+     * W2-R6-F2: true when no atomic failure write could be committed (the
+     * guarded transaction threw, or the datastore has none). The row is then
+     * deliberately left untouched for the crash lane / an operator.
+     */
+    let guardedFailureWriteUnavailable = false;
     // R4b: a structural refusal (unverified POS ids) is NOT retryable — the
     // mapping will not fix itself. Park it for an operator instead of feeding
     // the retry worker a guaranteed failure. PAY-16: an option that is not on
@@ -4317,8 +4463,12 @@ export async function pushOrderToPetpooja(
               ])
             : null;
     const parkedStatus = structural ? "blocked_configuration" : "pending_retry";
-    const fallbackRetry = structural ? (order.petpoojaRetryCount || 0) : (order.petpoojaRetryCount || 0) + 1;
-    let retryForSnapshot = fallbackRetry;
+    // Attempt number for the snapshot only. The retry count itself is written
+    // ONLY inside the guarded transaction, from its fresh read (W2-R6-F2: there
+    // is no unguarded fallback write any more).
+    let retryForSnapshot = structural
+      ? Number(order.petpoojaRetryCount) || 0
+      : (Number(order.petpoojaRetryCount) || 0) + 1;
 
     // TRANSPORT-AMBIGUITY (stress sweep 2026-10-24, K1; widened 2026-11-02,
     // P1-K): if the request MAY have been written, ANY uncertain outcome is
@@ -4446,9 +4596,20 @@ export async function pushOrderToPetpooja(
           parked = true;
         }
       } catch (txErr: any) {
-        // Transactional write failed — fall back to the legacy write below.
+        // W2-R6-F2 — FAIL CLOSED. The guarded transaction did not commit, so
+        // this caller knows NOTHING about the row's current state: the
+        // transaction itself is what makes the failure write conditional on a
+        // fresh read. The old plain `set` fallback could therefore regress a
+        // concurrent `synced` acceptance back to `pending_retry` /
+        // `reconciliation_required` (a merge keeps the acceptance id but
+        // replaces the acceptance STATE), which is exactly the "non-atomic
+        // fallback" the fail-closed rule forbids. No order write happens here:
+        // the row keeps its claims and the scheduler's crash lane (or an
+        // operator) owns it — an expired send claim parks it for reconciliation
+        // without a second POST.
+        guardedFailureWriteUnavailable = true;
         console.warn(
-          `[Petpooja KOT Push] guarded failure write failed for order ${orderId}:`,
+          `[Petpooja KOT Push] guarded failure write failed for order ${orderId} — writing NOTHING (fail closed); the crash lane / an operator owns the row:`,
           txErr?.message || txErr
         );
       }
@@ -4461,28 +4622,14 @@ export async function pushOrderToPetpooja(
     }
 
     if (!parked) {
-      await orderDoc.ref.set(
-        posAccepted
-          ? // F3: same rule as the transactional path — an acknowledged POST is
-            // never a retry candidate, even when the transaction itself failed.
-            parkAcceptedUnrecorded()
-          : !structural && kotTransportAmbiguous
-            ? parkTransportAmbiguous()
-            : {
-                petpoojaStatus: parkedStatus,
-                petpoojaSyncStatus: parkedStatus,
-                petpoojaRetryCount: fallbackRetry,
-                // Same schedule as the transactional write above.
-                petpoojaNextRetryAtMs: structural
-                  ? null
-                  : petpoojaRetryScheduledAtMs(fallbackRetry),
-                lastPetpoojaError: err.message,
-                ...(structural ? { kotSyncFailed: true } : {}),
-                petpoojaPushClaimedAt: null,
-                petpoojaClaimedAt: null,
-                updatedAt: FieldValue.serverTimestamp(),
-              },
-        { merge: true }
+      // W2-R6-F2 — no guarded write committed above, so NO order write may
+      // happen here (neither after a failed transaction nor on a datastore
+      // without `runTransaction`). A read-then-write fallback cannot be made
+      // conditional on the state it read, and the row's claims are deliberately
+      // left intact for the crash lane's transactional recheck.
+      guardedFailureWriteUnavailable = true;
+      console.warn(
+        `[Petpooja KOT Push] Order ${orderId} failure write skipped (no atomic recheck available) — leaving the row to the crash lane / an operator; no pending_retry or park was written`
       );
     }
 
@@ -4494,10 +4641,18 @@ export async function pushOrderToPetpooja(
       // bury it at medium.
       severity: posAccepted || structural ? "high" : "medium",
       message: posAccepted
-        ? `Petpooja POS ACKNOWLEDGED the KOT for order ${orderId} but the acceptance could not be persisted — parked reconciliation_required with NO retry (an automatic re-POST would duplicate the ticket): ${err.message}`
+        ? `Petpooja POS ACKNOWLEDGED the KOT for order ${orderId} but the acceptance could not be persisted — ${
+            guardedFailureWriteUnavailable
+              ? "no atomic park could be written, so the row keeps its claims for the crash lane (no re-POST by this caller)"
+              : "parked reconciliation_required with NO retry (an automatic re-POST would duplicate the ticket)"
+          }: ${err.message}`
         : structural
           ? `Petpooja KOT blocked for order ${orderId} (${parkedStatus}) — ${err.message}`
-          : `Petpooja KOT Push failed for order ${orderId} (Attempt ${retryForSnapshot}): ${err.message}`,
+          : `Petpooja KOT Push failed for order ${orderId} (Attempt ${retryForSnapshot})${
+              guardedFailureWriteUnavailable
+                ? " — NO failure state was written (no atomic recheck); the crash lane / an operator owns the row"
+                : ""
+            }: ${err.message}`,
       orderId,
       branchId,
     });

@@ -12,6 +12,7 @@ import {
   isKitchenAdmittedForKotQueue,
   unresolvedPriorSendParkPatch,
   isProvenPrePostRefusal,
+  strandedAcceptanceRepairPatch,
   PETPOOJA_PUSH_CLAIM_TTL_MS,
 } from "./orderPush";
 import { isPetpoojaEnabled } from "./client";
@@ -122,18 +123,28 @@ async function writeRetrySweepCursor(cursorId: string): Promise<void> {
 
 /**
  * Read ONE page of the `pending_retry` lane in document-id order, skipping the
- * rows the caller already saw. Returns the docs that still need classification
- * plus counters for the tick log. Never throws on a lane that cannot page: it
- * degrades to a single unordered page (`where(status).limit`) rather than
- * dropping the sweep entirely.
+ * rows the caller already saw, and hand every timestamp-less row to `collect`
+ * (the tick's shared lane classifier). Returns counters for the tick log.
+ * Never throws on a lane that cannot page: it degrades to a single unordered
+ * page (`where(status).limit`) rather than dropping the sweep entirely.
+ *
+ * CURSOR SAFETY (W2-R6-F3): the persisted `__name__` cursor may only move past
+ * rows this tick actually ACCEPTED. It used to advance to the last row of the
+ * page even when every row was dropped by the claim cap, so a tail of
+ * timestamp-less rows behind a full cap was skipped forever ("collected but
+ * dropped"). The page now STOPS at the first cap-dropped row and the cursor is
+ * left on the last accepted id, so the dropped tail is re-read next tick.
+ * `overflowed` reports that deferral honestly instead of silently losing rows.
  */
 async function scanPendingRetryDocsWithoutCreatedAt(
   pastDeadline: () => boolean,
-  seen: Set<string>
-): Promise<{ docs: any[]; withTimestamp: number }> {
-  const docs: any[] = [];
+  seen: Set<string>,
+  collect: (doc: any) => "collected" | "dropped" | "skipped"
+): Promise<{ collected: number; withTimestamp: number; overflowed: number }> {
+  let collected = 0;
   let withTimestamp = 0;
-  if (pastDeadline()) return { docs, withTimestamp };
+  let overflowed = 0;
+  if (pastDeadline()) return { collected, withTimestamp, overflowed };
   const cursorId = await readRetrySweepCursor();
   let query: any = db
     .collection("orders")
@@ -149,27 +160,53 @@ async function scanPendingRetryDocsWithoutCreatedAt(
   const pageDocs = (snap?.docs || []) as any[];
   if (pageDocs.length === 0) {
     if (canPage && cursorId) await writeRetrySweepCursor("");
-    return { docs, withTimestamp };
+    return { collected, withTimestamp, overflowed };
   }
-  let lastId = cursorId;
+  // Last row the cursor may safely move PAST: everything up to and including it
+  // was classified by this tick. A cap-dropped row must stay behind the cursor.
+  let lastAcceptedId = cursorId;
+  let stoppedAtCap = false;
+  let pageFullyConsumed = true;
   for (const doc of pageDocs) {
-    if (typeof doc?.id === "string" && doc.id) lastId = doc.id;
-    if (seen.has(doc?.id)) continue;
+    if (seen.has(doc?.id)) {
+      if (typeof doc?.id === "string" && doc.id) lastAcceptedId = doc.id;
+      continue;
+    }
     const data = (typeof doc.data === "function" ? doc.data() : undefined) || {};
     // A timestamped row is the ordered scan's job — it is in the page only
     // because both scans read the same lane.
     if (data.createdAt !== null && data.createdAt !== undefined) {
       withTimestamp++;
+      if (typeof doc?.id === "string" && doc.id) lastAcceptedId = doc.id;
       continue;
     }
-    docs.push(doc);
+    const outcome = collect(doc);
+    if (outcome === "dropped") {
+      // The claim/park caps are full: STOP here and leave the cursor BEFORE this
+      // row. Advancing past it would skip it every tick while the cap refills.
+      stoppedAtCap = true;
+      pageFullyConsumed = false;
+      overflowed++;
+      break;
+    }
+    if (outcome === "collected") collected++;
+    if (typeof doc?.id === "string" && doc.id) lastAcceptedId = doc.id;
   }
   if (canPage) {
-    await writeRetrySweepCursor(
-      pageDocs.length < MISSING_CREATED_AT_SCAN_LIMIT ? "" : lastId
+    // Reset the cursor only after a COMPLETE page was consumed (the whole lane
+    // was walked); otherwise resume after the last classified row.
+    const nextCursor =
+      pageFullyConsumed && pageDocs.length < MISSING_CREATED_AT_SCAN_LIMIT
+        ? ""
+        : lastAcceptedId;
+    await writeRetrySweepCursor(nextCursor);
+  }
+  if (stoppedAtCap) {
+    logger.info(
+      `[Petpooja Retry Worker] missing-createdAt sweep stopped at the tick claim cap — the remaining row(s) stay behind the cursor for the next tick`
     );
   }
-  return { docs, withTimestamp };
+  return { collected, withTimestamp, overflowed };
 }
 
 /**
@@ -339,13 +376,32 @@ export async function retryPendingPetpoojaOrdersWorker(opts?: {
       }
 
       // Fresh transaction recheck before parking/returning any row.
-      let parkResult: "parked" | "returned" | "retired" | "skipped" = "skipped";
+      let parkResult:
+        | "parked"
+        | "returned"
+        | "retired"
+        | "repaired"
+        | "skipped" = "skipped";
       if (db && typeof (db as any).runTransaction === "function") {
         try {
           parkResult = await (db as any).runTransaction(async (tx: any) => {
             const fresh = await tx.get(procDoc.ref);
             const freshData = (fresh.exists ? fresh.data() : undefined) as any;
             if (!freshData) return "skipped";
+
+            // W2-R6-F1 — SELF-HEALING ACCEPTANCE REPAIR. An acceptance marker
+            // with a non-acceptance status means the POS already holds this KOT
+            // but the row never recorded it (a crashed ack write, a non-atomic
+            // queue stamp). This used to be `skipped` because
+            // `hasRecordedPosAcceptance` was true, which left the row in
+            // `processing` FOREVER: no retry lane takes `processing` and this
+            // lane refused it. Record the canonical acceptance status and
+            // release the claims instead — no POST, no alert, no retry burn.
+            const acceptanceRepair = strandedAcceptanceRepairPatch(freshData);
+            if (acceptanceRepair) {
+              tx.set(procDoc.ref, acceptanceRepair, { merge: true });
+              return "repaired";
+            }
 
             // If an accepted racer won, never overwrite success!
             if (hasRecordedPosAcceptance(freshData) || freshData.petpoojaStatus === "synced") {
@@ -453,6 +509,10 @@ export async function retryPendingPetpoojaOrdersWorker(opts?: {
         logger.info(
           `[Petpooja Retry Worker] order ${procDoc.id} was stale-processing, terminal and never sent — retired as not_applicable`
         );
+      } else if (parkResult === "repaired") {
+        logger.info(
+          `[Petpooja Retry Worker] order ${procDoc.id} was stale-processing but already accepted by the POS — recorded the canonical acceptance status and released the claims (no POST)`
+        );
       }
     }
   } catch (procScanErr: any) {
@@ -512,9 +572,17 @@ export async function retryPendingPetpoojaOrdersWorker(opts?: {
    * Classify ONE scanned `pending_retry` doc into this tick's lanes. Shared by
    * the createdAt-ordered scan and the missing-`createdAt` sweep below so the
    * two paths can never disagree about due/budget/terminal handling.
+   *
+   * Returns whether the doc was HANDLED this tick ("collected"), skipped for a
+   * reason that owns no budget ("skipped"), or rejected because the relevant
+   * per-tick cap is FULL ("dropped"). The sweep uses the difference: a dropped
+   * row must stay behind its persisted cursor (W2-R6-F3), while a skipped row
+   * (not due, already covered, budget-exhausted elsewhere) may be walked past.
    */
-  const collectPendingRetryCandidate = (doc: any): void => {
-    if (!doc || seenScanDocIds.has(doc.id)) return;
+  const collectPendingRetryCandidate = (
+    doc: any
+  ): "collected" | "dropped" | "skipped" => {
+    if (!doc || seenScanDocIds.has(doc.id)) return "skipped";
     seenScanDocIds.add(doc.id);
     const data = (typeof doc.data === "function" ? doc.data() : undefined) || {};
     // Astra F3: a terminal row must be retired regardless of its retry
@@ -525,28 +593,75 @@ export async function retryPendingPetpoojaOrdersWorker(opts?: {
     // quarantine rather than being silently drained or stranded.
     if (isCancelledOrTerminal(data)) {
       if (!hasRecordedPosAcceptance(data)) {
-        if (terminalRetireDocs.length < DEAD_LETTER_BATCH_LIMIT) {
-          terminalRetireDocs.push(doc);
-        }
+        if (terminalRetireDocs.length >= DEAD_LETTER_BATCH_LIMIT) return "dropped";
+        terminalRetireDocs.push(doc);
       }
-      return;
+      return "collected";
     }
     const retryCount = Number(data.petpoojaRetryCount || 0);
     if (retryCount > PETPOOJA_MAX_RETRY_ATTEMPTS) {
       // Spent budget: dead-lettered regardless of its timestamp — that
       // pass never POSTs, it only flips the row and alerts the branch.
-      if (exhaustedDocs.length < DEAD_LETTER_BATCH_LIMIT) {
-        exhaustedDocs.push(doc);
-      }
-      return;
+      if (exhaustedDocs.length >= DEAD_LETTER_BATCH_LIMIT) return "dropped";
+      exhaustedDocs.push(doc);
+      return "collected";
     }
     // Not due yet: skipped here, BEFORE any claim, so it holds no lease
     // and costs no provider call.
-    if (!isPetpoojaRetryDue(data, nowFn())) return;
-    if (retryableDocs.length < PETPOOJA_SCAN_CLAIM_LIMIT) {
-      retryableDocs.push(doc);
-    }
+    if (!isPetpoojaRetryDue(data, nowFn())) return "skipped";
+    if (retryableDocs.length >= PETPOOJA_SCAN_CLAIM_LIMIT) return "dropped";
+    retryableDocs.push(doc);
+    return "collected";
   };
+
+  // MISSING-TIMESTAMP SWEEP — runs BEFORE the createdAt-ordered scan.
+  //
+  // Firestore OMITS documents that do not carry the ordered field, so
+  // `where(petpoojaStatus == "pending_retry").orderBy("createdAt")` can never
+  // return a legacy/hand-written row with no `createdAt` — the old comment
+  // claimed those rows "are always inside the first pages", which was simply
+  // false: they were invisible to this worker forever. One bounded page per
+  // tick, walked with a persisted `__name__` cursor, visits every row in the
+  // lane over successive ticks and collects the timestamp-less ones into the
+  // SAME due/budget/terminal lanes as the ordered scan.
+  //
+  // WHY FIRST (W2-R6-F3): the ordered scan fills the shared claim cap with
+  // timestamped rows, so a sweep that ran second was left with no budget, its
+  // cursor advanced past the very rows it could not collect, and a tail of
+  // timestamp-less rows was skipped forever. Giving the sweep first claim on the
+  // cap guarantees it progresses every tick; the ordered scan picks up whatever
+  // budget remains and, because its rows leave the lane when pushed, it makes
+  // progress on the next tick too.
+  /**
+   * A permanent scan fault already paged this tick (the sweep and the ordered
+   * scan read the same lane, so they must not raise two snapshots for it).
+   */
+  let permanentScanFaultReported = false;
+  try {
+    const sweep = await scanPendingRetryDocsWithoutCreatedAt(
+      pastDeadline,
+      seenScanDocIds,
+      collectPendingRetryCandidate
+    );
+    if (sweep.collected > 0) {
+      logger.info(
+        `[Petpooja Retry Worker] missing-createdAt sweep collected ${sweep.collected} row(s) the ordered scan cannot return (${sweep.withTimestamp} timestamped row(s) skipped as the ordered scan's work)`
+      );
+    }
+  } catch (sweepErr: any) {
+    logger.warn(
+      "[Petpooja Retry Worker] missing-createdAt sweep failed (ordered scan continues):",
+      sweepErr?.message || sweepErr
+    );
+    if (isPermanentScanError(sweepErr)) {
+      // ONE deduped snapshot per LANE and faulty tick: the sweep and the
+      // createdAt-ordered scan read the same `pending_retry` lane, so they share
+      // the ordered lane's snapshot id and the ordered catch below does not
+      // raise a second page for the same fault.
+      permanentScanFaultReported = true;
+      await captureScanFaultSnapshot("pending_retry", sweepErr);
+    }
+  }
 
   try {
     let cursor: any = null;
@@ -586,45 +701,12 @@ export async function retryPendingPetpoojaOrdersWorker(opts?: {
     );
     // A permanent fault (missing index / permission) will fail identically
     // every tick: raise ONE deduped snapshot instead of a warn line nobody
-    // reads. Transient faults stay log-only and simply skip this tick.
-    if (isPermanentScanError(scanErr)) {
+    // reads. Transient faults stay log-only and simply skip this tick. A fault
+    // the sweep already reported this tick is not paged twice.
+    if (isPermanentScanError(scanErr) && !permanentScanFaultReported) {
       await captureScanFaultSnapshot("pending_retry", scanErr);
     }
     return { retriedCount, failedCount };
-  }
-
-  // MISSING-TIMESTAMP SWEEP.
-  //
-  // Firestore OMITS documents that do not carry the ordered field, so
-  // `where(petpoojaStatus == "pending_retry").orderBy("createdAt")` can never
-  // return a legacy/hand-written row with no `createdAt` — the old comment
-  // claimed those rows "are always inside the first pages", which was simply
-  // false: they were invisible to this worker forever. One bounded page per
-  // tick, walked with a persisted `__name__` cursor, visits every row in the
-  // lane over successive ticks and collects the timestamp-less ones into the
-  // SAME due/budget/terminal lanes as the ordered scan.
-  try {
-    const sweep = await scanPendingRetryDocsWithoutCreatedAt(
-      pastDeadline,
-      seenScanDocIds
-    );
-    for (const doc of sweep.docs) collectPendingRetryCandidate(doc);
-    if (sweep.docs.length > 0) {
-      // Honest correction of the old "legacy rows are the oldest, so the first
-      // ordered page contains them" claim: the ordered scan above cannot see a
-      // row without `createdAt` at all.
-      logger.info(
-        `[Petpooja Retry Worker] missing-createdAt sweep collected ${sweep.docs.length} row(s) the ordered scan cannot return (${sweep.withTimestamp} timestamped row(s) skipped as already-covered)`
-      );
-    }
-  } catch (sweepErr: any) {
-    logger.warn(
-      "[Petpooja Retry Worker] missing-createdAt sweep failed (ordered scan results are kept):",
-      sweepErr?.message || sweepErr
-    );
-    if (isPermanentScanError(sweepErr)) {
-      await captureScanFaultSnapshot("pending_retry_missing_createdAt", sweepErr);
-    }
   }
 
   // Skip empty ticks: nothing pending → no claim transaction, no writes.
@@ -642,6 +724,8 @@ export async function retryPendingPetpoojaOrdersWorker(opts?: {
   const claimedEntries: Array<{ doc: any; claimedAt: number }> = [];
   /** Astra F3 retirements committed in the claim transaction (no POST). */
   const retiredDocs: any[] = [];
+  /** W2-R6-F1 acceptances repaired in the claim transaction (no POST). */
+  const repairedAcceptanceDocs: any[] = [];
   if (pendingDocs.length > 0 && db && typeof (db as any).runTransaction === "function") {
     try {
       const claimed: any[] = await (db as any).runTransaction(async (tx: any) => {
@@ -665,6 +749,21 @@ export async function retryPendingPetpoojaOrdersWorker(opts?: {
         for (const { doc, freshSnap } of readEntries) {
           const data = (freshSnap.exists ? freshSnap.data() : undefined) as any;
           if (!data || data.petpoojaStatus !== "pending_retry") continue;
+
+          // W2-R6-F1 — SELF-HEALING ACCEPTANCE DEDUPE. An acceptance marker on a
+          // row still in `pending_retry` is proof the POS already holds the KOT
+          // (the push pre-read would answer "already pushed"). Claiming it into
+          // `processing` is exactly how such a row used to be stranded: the push
+          // returned true without a status write, the retry lane only takes
+          // `pending_retry`, and the crash lane skipped the accepted row. Record
+          // the canonical acceptance status and release the stale claims HERE,
+          // atomically, and never claim/POST it.
+          const acceptanceRepair = strandedAcceptanceRepairPatch(data);
+          if (acceptanceRepair) {
+            tx.set(doc.ref, acceptanceRepair, { merge: true });
+            repairedAcceptanceDocs.push(doc);
+            continue;
+          }
 
           // Astra F3: a cancellation can land between the scan and this fresh
           // read. Recorded acceptance wins. Otherwise a prior SEND claim decides:
@@ -725,6 +824,11 @@ export async function retryPendingPetpoojaOrdersWorker(opts?: {
         return won;
       });
       claimedEntries.push(...claimed);
+      if (repairedAcceptanceDocs.length > 0) {
+        logger.info(
+          `[Petpooja Retry Worker] repaired ${repairedAcceptanceDocs.length} already-accepted order(s) stranded in pending_retry — canonical acceptance status recorded, no POST`
+        );
+      }
     } catch (err: any) {
       // A failed claim transaction pushes NOTHING this tick (the tx is
       // atomic, so no half-claims exist), but it must not abort the tick:

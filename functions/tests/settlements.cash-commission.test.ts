@@ -196,6 +196,7 @@ describe("cash commission (owner decision 2026-12-06)", () => {
         cashCommissionTotalPaise: 1_123,
         cashAmountAmbiguousOrders: 0,
         refundEvidenceMissingOrders: 0,
+        onlineLaneAmbiguousOrders: 0,
         ordersScanned: 1,
       })
     );

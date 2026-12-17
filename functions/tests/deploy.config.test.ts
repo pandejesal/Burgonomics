@@ -141,7 +141,7 @@ describe("hosting fonts + app-shell cache (OPS-J)", () => {
     }
   });
 
-  it("leaves the partner hosting headers unchanged", () => {
+  it("keeps partner hosting cache rules in effective order (shell revalidates, assets immutable)", () => {
     const partner = config.hosting.find((h: any) => h.target === "burgonomics-partner");
     const cacheRules = (partner.headers || [])
       .filter((r: any) =>
@@ -152,12 +152,19 @@ describe("hosting fonts + app-shell cache (OPS-J)", () => {
         (r.headers as any[]).find((h: any) => String(h.key).toLowerCase() === "cache-control")!
           .value,
       ]);
+    // Firebase applies matching header rules in order and the LAST one wins:
+    // /assets/** must come after the catch-all/SPA rules so hashed assets stay
+    // immutable (W2-R7-F5).
     expect(cacheRules).toEqual([
-      ["/assets/**", "public, max-age=31536000, immutable"],
       ["/index.html", "no-cache"],
+      ["/assets/**", "public, max-age=31536000, immutable"],
       ["/.well-known/apple-app-site-association", "public, max-age=300"],
       ["/.well-known/assetlinks.json", "public, max-age=300"],
     ]);
+    const partnerHeaderSources = (partner.headers || []).map((r: any) => r.source);
+    const assetsIndex = partnerHeaderSources.lastIndexOf("/assets/**");
+    const catchAllIndex = partnerHeaderSources.indexOf("**");
+    expect(assetsIndex).toBeGreaterThan(catchAllIndex);
   });
 
   it("adds no robots/noindex rule (staging headers would follow a production launch)", () => {

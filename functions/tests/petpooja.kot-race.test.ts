@@ -168,8 +168,15 @@ describe("Petpooja KOT push — duplicate-push race (finding 4)", () => {
     const pushed = await pushOrderToPetpooja("kot_1");
     expect(pushed).toBe(true);
     expect(fetchMock).not.toHaveBeenCalled();
-    // State untouched — the winner's synced marker is never regressed.
-    expect(savedDocs["orders/kot_1"].petpoojaStatus).toBe("pending_retry");
+    // W2-R6-F1 ORACLE CORRECTION (approved): the marker is never regressed and
+    // no KOT is re-sent, but the corrupted status is no longer LEFT corrupted.
+    // This row was stranded by exactly that corruption (`pending_retry` with an
+    // acceptance marker: the retry lane re-reads it forever and the dedupe never
+    // settles it), so the dedupe now records the canonical acceptance status
+    // (`synced`, the POS id is present) and releases the claims.
+    expect(savedDocs["orders/kot_1"].petpoojaStatus).toBe("synced");
+    expect(savedDocs["orders/kot_1"].petpoojaSyncStatus).toBe("synced");
+    expect(savedDocs["orders/kot_1"].petpoojaOrderId).toBe("pp_old_1");
   });
 
   it("yields to an in-flight push (live claim) instead of double-POSTing", async () => {
