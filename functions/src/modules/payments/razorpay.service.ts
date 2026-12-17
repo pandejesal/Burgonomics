@@ -48,7 +48,9 @@ import { assertOutletOpenForOnlineOrders } from "./outletStatus";
 import { assertDeliveryMinimum } from "./deliveryMinimum";
 import { settlementCapturePending, isProviderConfirmedCapture, isManuallyConfirmedCapture, processedRefundMap, withoutProcessedRefund } from "../settlements/settlementMath";
 import { queueRefundCorrectionInTx } from "./settlementCaptureRecovery";
-import { ensureMonthlyFeeHold, applyRefundToMonthlyFee, type MonthlyFeeHold } from "./monthlyFee";
+// W5-R5-F3: `ensureMonthlyFeeHold` is a deliberately-throwing retired export
+// (monthlyFee.ts keeps it as a tripwire); importing it here was dead weight.
+import { applyRefundToMonthlyFee, type MonthlyFeeHold } from "./monthlyFee";
 import { bindDeliveryQuote, deliveryQuoteError, type BoundDeliveryQuote } from "./deliveryQuotes";
 import { assertServerOnlineDraft } from "../orders/createOnlineDraft";
 import { getRazorpayClient, getRazorpayKeyId } from "./razorpayClient";

@@ -185,6 +185,7 @@ import {
   requestPetpoojaOrderCancel,
   retryPendingPetpoojaOrderCancelsWorker,
   isPosCancelEligible,
+  posCancelIneligibilityReason,
   planPetpoojaOrderCancel,
   readPosCancelAck,
   buildPosCancelRequestBody,
@@ -890,5 +891,81 @@ describe("POS cancel — the acknowledgement must identify the ticket", () => {
       "manual_required"
     );
     expect(orderOf("ord_empty_echo").petpoojaCancelStatus).toBe("manual_required");
+  });
+});
+
+/**
+ * W5-R6-F3: `petpoojaStatus` is canonical and `petpoojaSyncStatus` its mirror,
+ * but legacy/partial rows (or a crashed mirror write) carry only ONE of them.
+ * Reading the canonical field alone judged a mirror-only
+ * `reconciliation_required` / `synced` / `accepted_unconfirmed` row as "never
+ * pushed", recorded `not_pushed` and left a refunded order cooking in the
+ * kitchen. Both functions now read both spellings, and the audit copy reports
+ * the mirror truth instead of `(none)`.
+ */
+describe("POS cancel — mirror-only POS status snapshots", () => {
+  it.each(["synced", "accepted_unconfirmed", "reconciliation_required"])(
+    "decides SEND for a mirror-only %s row",
+    (status) => {
+      const order = { status: { code: "CANCELLED" }, petpoojaSyncStatus: status };
+      expect(isPosCancelEligible(order)).toBe(true);
+      expect(planPetpoojaOrderCancel(order)).toEqual({ kind: "send", posOrderId: "" });
+    }
+  );
+
+  it("still skips a mirror-only pending_retry row (the KOT never reached the POS)", () => {
+    const order = { status: { code: "CANCELLED" }, petpoojaSyncStatus: "pending_retry" };
+    expect(isPosCancelEligible(order)).toBe(false);
+    const decision = planPetpoojaOrderCancel(order);
+    expect(decision.kind).toBe("skip");
+    if (decision.kind === "skip") {
+      expect(decision.reason).toMatch(/pending_retry/);
+      expect(decision.reason).toMatch(/retires a closed order without a POST/);
+    }
+  });
+
+  it("reports the mirror spelling in the audit copy instead of '(none)'", () => {
+    expect(
+      posCancelIneligibilityReason({ petpoojaSyncStatus: "blocked_configuration" })
+    ).toMatch(/blocked on configuration/);
+    expect(posCancelIneligibilityReason({ petpoojaSyncStatus: "failed" })).toMatch(
+      /dead-lettered/
+    );
+    // A mirror-only status that grants no eligibility is still reported truthfully.
+    expect(posCancelIneligibilityReason({ petpoojaSyncStatus: "processing" })).toBe(
+      "no recorded POS acceptance (petpoojaStatus=processing)"
+    );
+    // Canonical + mirror disagreement is shown as one joined token, deduped.
+    expect(
+      posCancelIneligibilityReason({
+        petpoojaStatus: "processing",
+        petpoojaSyncStatus: "processing",
+      })
+    ).toBe("no recorded POS acceptance (petpoojaStatus=processing)");
+  });
+
+  it("POSTs the cancel for a mirror-only synced row end to end", async () => {
+    seedOrder("ord_mirror_synced", { petpoojaSyncStatus: "synced" });
+
+    // No stored POS id: the identity guard still parks the ack as
+    // manual_required, but the REQUEST must go out (that is the fix).
+    expect(await requestPetpoojaOrderCancel({ orderId: "ord_mirror_synced" })).toBe(
+      "manual_required"
+    );
+    expect(fetchCalls).toHaveLength(1);
+    expect(orderOf("ord_mirror_synced").petpoojaCancelStatus).toBe("manual_required");
+  });
+
+  it("never POSTs for a mirror-only pending_retry row and records not_pushed", async () => {
+    seedOrder("ord_mirror_queued", { petpoojaSyncStatus: "pending_retry" });
+
+    expect(await requestPetpoojaOrderCancel({ orderId: "ord_mirror_queued" })).toBe(
+      "not_pushed"
+    );
+    expect(fetchCalls).toHaveLength(0);
+    expect(orderOf("ord_mirror_queued").petpoojaCancelStatus).toBe("not_pushed");
+    expect(orderOf("ord_mirror_queued").petpoojaCancelSkippedReason).toMatch(
+      /pending_retry/
+    );
   });
 });

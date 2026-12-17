@@ -1648,24 +1648,65 @@ async function retireConfirmedMarker(
   // capture channels use. The helper is `{}` when acceptance/park/
   // processing already owns the row, the push dedupes on recorded
   // acceptance, and a terminal order is never queued or pushed.
+  //
+  // W5-R6-F1 (P2): the queue stamp is decided from a FRESH TRANSACTIONAL READ,
+  // never from the page snapshot this sweep scanned. Computing it from `order`
+  // made the merge unconditional on the state it was derived from: a park
+  // (`reconciliation_required` / `petpoojaAmbiguousProcessing`) or a POS
+  // acceptance (`petpoojaOrderId` / `petpoojaAcceptedNoId`) committing between
+  // the page read and this write was overwritten with `pending_retry` — the
+  // parked row then retried, and a dead-letter replay could ring the kitchen
+  // twice. The retire write therefore re-reads inside `runTransaction` and
+  // recomputes the guarded fields from THAT read, exactly as
+  // `queueOrderForPetpoojaRetry` does (petpooja/orderPush.ts). Without
+  // `runTransaction` the queue stamp FAILS CLOSED: only the idempotent marker
+  // lands, and the skipped stamp is logged and snapshotted instead of guessed
+  // from a potentially stale snapshot.
   const terminal = order ? isTerminalOrderStatus(order) : false;
-  let queueFields: Record<string, any> = {};
-  if (order && !terminal) {
-    const { posSyncQueueFields } = await import("./posSyncQueue");
-    queueFields = posSyncQueueFields(order);
-  }
+  const orderRef = db.collection("orders").doc(orderId);
   try {
-    await db
-      .collection("orders")
-      .doc(orderId)
-      .set(
+    if (db && typeof (db as any).runTransaction === "function") {
+      const { posSyncQueueFields } = await import("./posSyncQueue");
+      await (db as any).runTransaction(async (tx: any) => {
+        const fresh = await tx.get(orderRef);
+        const freshOrder = (fresh?.exists ? fresh.data() : undefined) as any;
+        // A row deleted mid-sweep is not ours to mark.
+        if (!freshOrder) return;
+        const queueFields = isTerminalOrderStatus(freshOrder)
+          ? {}
+          : posSyncQueueFields(freshOrder);
+        // `captureFulfillmentState` lands even when the queue stamp is skipped
+        // (park/acceptance/terminal already own the POS lane): leaving the row
+        // in the scanned lane would re-scan it forever.
+        tx.set(
+          orderRef,
+          {
+            captureFulfillmentState: "confirmed",
+            ...queueFields,
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+      });
+    } else {
+      console.warn(
+        `[Capture Recovery] no transaction support — retiring order ${orderId} (payment ${paymentId}) without a POS queue stamp (fail closed)`
+      );
+      await captureErrorSnapshot({
+        source: "payments",
+        severity: "medium",
+        message: `Capture recovery could not queue order ${orderId} for POS retry: no runTransaction support, so no pending_retry stamp was written (fail closed) — the order is confirmed and needs operator attention for the KOT`,
+        orderId,
+        razorpayPaymentId: paymentId || undefined,
+      }).catch(() => undefined);
+      await orderRef.set(
         {
           captureFulfillmentState: "confirmed",
-          ...queueFields,
           updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
+    }
   } catch (err: any) {
     console.warn(
       `[Capture Recovery] could not retire the confirmed marker for ${orderId} (payment ${paymentId}):`,

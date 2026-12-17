@@ -88,8 +88,18 @@ interface ConsentCollectionRef {
   }>;
 }
 
+interface ConsentWriteBatch {
+  set(
+    ref: ConsentDocRef,
+    data: Record<string, unknown>,
+    options?: { merge?: boolean }
+  ): unknown;
+  commit(): Promise<unknown>;
+}
+
 interface ConsentDb {
   collection(name: string): ConsentCollectionRef;
+  batch?(): ConsentWriteBatch;
 }
 
 export interface ConsentWorkerOptions {
@@ -118,8 +128,11 @@ function isStateRow(value: Record<string, unknown> | undefined): value is Record
 /**
  * Records one consent decision. Returns the current state row for the purpose.
  *
- * The event append is deliberately separate from the state merge: a later
- * withdrawal must not overwrite the evidence that consent was once granted.
+ * State and evidence are committed in one atomic batch (W5-R5-F2), so a failed
+ * write can never leave an effective state row without its append-only event.
+ * The event id is deterministic (purpose + instant + decision), which makes a
+ * retry idempotent while a later decision - even in the same millisecond -
+ * still appends a distinct row and never overwrites earlier evidence.
  */
 export async function recordConsent(
   input: RecordConsentInput,
@@ -158,13 +171,38 @@ export async function recordConsent(
   );
   const userRef = firestore.collection("users").doc(input.uid);
   const stateRef = userRef.collection("consent_state").doc(input.purpose);
+  const eventRef = userRef
+    .collection("consent_events")
+    .doc(
+      `consent_${input.purpose}_${nowMs}_${row.granted ? "grant" : "withdraw"}`
+    );
 
-  await stateRef.set({ ...row }, { merge: true });
-  await userRef.collection("consent_events").add({
+  if (typeof firestore.batch !== "function") {
+    throw new ConsentError(
+      "Consent storage unavailable.",
+      503,
+      "CONSENT_UNAVAILABLE"
+    );
+  }
+
+  const eventRow = {
     ...row,
     at: new Date(nowMs),
     actor: "customer",
-  });
+  };
+  try {
+    const batch = firestore.batch();
+    batch.set(stateRef, { ...row }, { merge: true });
+    batch.set(eventRef, eventRow);
+    await batch.commit();
+  } catch (error) {
+    if (error instanceof ConsentError) throw error;
+    throw new ConsentError(
+      "Failed to record consent.",
+      503,
+      "CONSENT_RECORD_FAILED"
+    );
+  }
 
   return row;
 }

@@ -25,6 +25,20 @@
  */
 
 /**
+ * POS/KOT states that mean the retry machinery (or a terminal answer) owns the
+ * row, so a confirm/accept lane must never re-stamp it `pending_retry`.
+ */
+const SETTLED_POS_SYNC_STATUSES: ReadonlySet<string> = new Set([
+  "processing",
+  "synced",
+  "reconciliation_required",
+  "blocked_configuration",
+  "pending_configuration",
+  "failed",
+  "not_applicable",
+]);
+
+/**
  * The guarded queue fields for an order snapshot: both POS status fields set
  * to `pending_retry`, or `{}` when a row already owned by the retry
  * machinery, a reconciliation park, or a recorded POS acceptance must not be
@@ -43,27 +57,21 @@ export function posSyncQueueFields(freshOrder: any): Record<string, any> {
   if (!freshOrder || typeof freshOrder !== "object") return {};
   if (freshOrder.petpoojaOrderId || freshOrder.petpoojaAcceptedNoId) return {};
   if (freshOrder.petpoojaAmbiguousProcessing === true) return {};
-  const status = typeof freshOrder.petpoojaStatus === "string" ? freshOrder.petpoojaStatus : "";
-  if (
-    status === "processing" ||
-    status === "synced" ||
-    status === "reconciliation_required" ||
-    status === "blocked_configuration" ||
-    status === "pending_configuration" ||
-    status === "failed" ||
-    status === "not_applicable"
-  ) {
-    return {};
+  // W5-R6-F2: BOTH spellings of the POS status decide. `petpoojaStatus` is the
+  // canonical field and `petpoojaSyncStatus` its mirror, but legacy/partial rows
+  // carry only ONE of them. Reading the canonical field alone judged a row whose
+  // only status was `petpoojaSyncStatus: "synced"` (or a park) as a bare row and
+  // re-stamped `pending_retry` — dragging an accepted/parked order back into the
+  // retry lane, where a replayed push is a duplicate-KOT hazard.
+  const statuses: string[] = [];
+  for (const raw of [freshOrder.petpoojaStatus, freshOrder.petpoojaSyncStatus]) {
+    if (typeof raw === "string" && raw) statuses.push(raw);
   }
+  if (statuses.some((status) => SETTLED_POS_SYNC_STATUSES.has(status))) return {};
   // `accepted_unconfirmed` is a RECORDED POS acceptance (the relay acked without
   // a usable id) — `hasRecordedPosAcceptance` treats it as real POS knowledge, so
   // requeueing it here would risk a second ticket at the outlet.
-  if (
-    status === "accepted_unconfirmed" ||
-    freshOrder.petpoojaSyncStatus === "accepted_unconfirmed"
-  ) {
-    return {};
-  }
+  if (statuses.includes("accepted_unconfirmed")) return {};
   return { petpoojaStatus: "pending_retry", petpoojaSyncStatus: "pending_retry" };
 }
 

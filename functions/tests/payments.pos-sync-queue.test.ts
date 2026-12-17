@@ -135,19 +135,36 @@ describe("posSyncQueueFields — the shared guarded queue stamp", () => {
     expect(posSyncQueueFields({ petpoojaOrderId: "pp_1" })).toEqual({});
     expect(posSyncQueueFields({ petpoojaAcceptedNoId: true })).toEqual({});
     expect(posSyncQueueFields({ petpoojaAmbiguousProcessing: true })).toEqual({});
-    for (const status of [
-      "processing",
-      "synced",
-      "reconciliation_required",
-      "blocked_configuration",
-      "pending_configuration",
-      "failed",
-      "not_applicable",
-      "accepted_unconfirmed",
-    ]) {
-      expect(posSyncQueueFields({ petpoojaStatus: status }), status).toEqual({});
+    // W5-R6-F2: BOTH spellings decide. Legacy/partial rows carry only one, so a
+    // settled `petpoojaSyncStatus` beside a missing canonical field must still
+    // refuse the stamp (otherwise the row is dragged back into the retry lane).
+    for (const field of ["petpoojaStatus", "petpoojaSyncStatus"]) {
+      for (const status of [
+        "processing",
+        "synced",
+        "reconciliation_required",
+        "blocked_configuration",
+        "pending_configuration",
+        "failed",
+        "not_applicable",
+        "accepted_unconfirmed",
+      ]) {
+        expect(posSyncQueueFields({ [field]: status }), `${field}=${status}`).toEqual({});
+      }
     }
-    expect(posSyncQueueFields({ petpoojaSyncStatus: "accepted_unconfirmed" })).toEqual({});
+    // A settled MIRROR status outranks a canonical `pending_retry`: settling is
+    // the newer knowledge, and requeueing a parked/accepted row is the hazard.
+    expect(
+      posSyncQueueFields({ petpoojaStatus: "pending_retry", petpoojaSyncStatus: "synced" })
+    ).toEqual({});
+    expect(
+      posSyncQueueFields({
+        petpoojaStatus: "pending_retry",
+        petpoojaSyncStatus: "reconciliation_required",
+      })
+    ).toEqual({});
+    // A mirror-only queued row re-stamps idempotently (still the retry lane).
+    expect(posSyncQueueFields({ petpoojaSyncStatus: "pending_retry" })).toEqual(QUEUED);
     expect(posSyncQueueFields(null)).toEqual({});
     expect(posSyncQueueFields(undefined)).toEqual({});
     expect(posSyncQueueFields("order")).toEqual({});

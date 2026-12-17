@@ -10,10 +10,10 @@ import { isDeclaredProduction } from "../config/env";
 /** Native shells (Capacitor) and the deployed web origins the apps use. */
 export const APP_ALLOWED_ORIGINS: readonly string[] = [
   "https://burgonomics.com",
-  // The customer app treats www as a first-class origin: the Android manifest
-  // verifies `www.burgonomics.com` and the iOS universal-link entitlement adds
-  // `applinks:www.burgonomics.com`. Without this entry a web/universal-link
-  // session on the www host fails CORS against the API.
+  // Legacy marketing/www web origins kept so existing browser sessions on those
+  // hosts can still reach the API. Native App Links / Universal Links now
+  // declare only https://burgonomics.web.app (see AndroidManifest.xml and
+  // App.entitlements); www is no longer a declared association host.
   "https://www.burgonomics.com",
   "https://partner.burgonomics.com",
   "https://burgonomics.netlify.app",

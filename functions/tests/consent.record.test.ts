@@ -15,12 +15,14 @@ import {
 function createFakeDb() {
   const docs = new Map<string, any>();
   let counter = 0;
+  let failNextCommit = false;
 
   function collection(path: string): any {
     return {
       doc(id: string) {
         const full = `${path}/${id}`;
         return {
+          __path: full,
           set: async (data: Record<string, any>, options?: { merge?: boolean }) => {
             docs.set(
               full,
@@ -51,7 +53,51 @@ function createFakeDb() {
     };
   }
 
-  return { db: { collection }, docs };
+  const db = {
+    collection,
+    batch() {
+      const ops: Array<{
+        ref: { __path: string };
+        data: Record<string, any>;
+        options?: { merge?: boolean };
+      }> = [];
+      return {
+        set(
+          ref: { __path: string },
+          data: Record<string, any>,
+          options?: { merge?: boolean }
+        ) {
+          ops.push({ ref, data, options });
+        },
+        async commit() {
+          if (failNextCommit) {
+            failNextCommit = false;
+            throw new Error("simulated commit failure");
+          }
+          // Atomic application: all staged writes land together or none do.
+          const next = new Map(docs);
+          for (const op of ops) {
+            next.set(
+              op.ref.__path,
+              op.options?.merge
+                ? { ...(next.get(op.ref.__path) ?? {}), ...op.data }
+                : { ...op.data }
+            );
+          }
+          docs.clear();
+          for (const [key, value] of next) docs.set(key, value);
+        },
+      };
+    },
+  };
+
+  return {
+    db,
+    docs,
+    failNextCommit: () => {
+      failNextCommit = true;
+    },
+  };
 }
 
 const NOW = Date.UTC(2026, 11, 14, 9, 0, 0);
@@ -118,6 +164,47 @@ describe("DPDP consent records", () => {
     expect(events).toHaveLength(2);
     const decisions = events.map((p) => docs.get(p).granted).sort();
     expect(decisions).toEqual([false, true]);
+  });
+
+  it("commits state and evidence atomically and is idempotent on retry (W5-R5-F2)", async () => {
+    const { db, docs, failNextCommit } = createFakeDb();
+    failNextCommit();
+    await expect(
+      recordConsent(
+        { uid: "cust_a", purpose: "analytics", granted: true, nowMs: NOW },
+        { db }
+      )
+    ).rejects.toMatchObject({ statusCode: 503, code: "CONSENT_RECORD_FAILED" });
+    expect(docs.size).toBe(0);
+
+    const first = await recordConsent(
+      { uid: "cust_a", purpose: "analytics", granted: true, nowMs: NOW },
+      { db }
+    );
+    const second = await recordConsent(
+      { uid: "cust_a", purpose: "analytics", granted: true, nowMs: NOW },
+      { db }
+    );
+    expect(second).toEqual(first);
+    let events = [...docs.keys()].filter((p) =>
+      p.startsWith("users/cust_a/consent_events/")
+    );
+    expect(events).toHaveLength(1);
+
+    // A different decision at the same millisecond appends a distinct row and
+    // never overwrites the earlier evidence.
+    await recordConsent(
+      { uid: "cust_a", purpose: "analytics", granted: false, nowMs: NOW },
+      { db }
+    );
+    events = [...docs.keys()].filter((p) =>
+      p.startsWith("users/cust_a/consent_events/")
+    );
+    expect(events).toHaveLength(2);
+    expect(events.map((p) => docs.get(p).granted).sort()).toEqual([false, true]);
+    expect(docs.get("users/cust_a/consent_state/analytics")).toMatchObject({
+      granted: false,
+    });
   });
 
   it("refuses unknown purposes, non-boolean decisions and a missing uid", async () => {

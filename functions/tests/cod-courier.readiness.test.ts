@@ -80,6 +80,23 @@ describe("courier COD readiness (off until the owner confirms)", () => {
     }
   });
 
+  it("fails closed on a non-finite or negative takeaway/dine-in total (W5-R5-F1)", () => {
+    const enabled = { ...defaultCashOnDeliveryConfig(), enabled: true };
+    for (const orderType of ["takeaway", "dinein", undefined]) {
+      for (const total of [Number.NaN, -1, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, undefined, "12345"]) {
+        expect(() =>
+          assertCashOnDeliveryAllowed(enabled, total as number, orderType)
+        ).toThrowError(expect.objectContaining({ code: "COD_AMOUNT_INVALID", statusCode: 409 }));
+      }
+    }
+    // A finite amount equal to the cap still passes; one paisa above refuses.
+    const cap = enabled.maxOrderValuePaise;
+    expect(() => assertCashOnDeliveryAllowed(enabled, cap, "takeaway")).not.toThrow();
+    expect(() => assertCashOnDeliveryAllowed(enabled, cap + 1, "takeaway")).toThrowError(
+      expect.objectContaining({ code: "COD_LIMIT_EXCEEDED", statusCode: 409 })
+    );
+  });
+
   it("refuses a payable cash booking even when the order snapshot and branch both say ready", async () => {
     const readyReadiness = resolveCourierCodReadiness({ enabled: true, providers: { borzo: true } });
     const order = baseOrder({

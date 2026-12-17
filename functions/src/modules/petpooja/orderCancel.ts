@@ -46,8 +46,9 @@ import { loadBranchSecretsOutcome } from "../branches/branchSecrets";
  *
  * EXACTLY-ONCE, AND NEVER FOR A NEVER-PUSHED ORDER:
  *   - eligibility is decided from POS FACTS on the order (`petpoojaOrderId`,
- *     `petpoojaAcceptedNoId`, `petpoojaStatus`). An order with no POS history is
- *     recorded `not_pushed` and NO request is ever made. `pending_retry` /
+ *     `petpoojaAcceptedNoId`, `petpoojaStatus`/`petpoojaSyncStatus`). An order
+ *     with no POS history is recorded `not_pushed` and NO request is ever made.
+ *     `pending_retry` /
  *     `failed` / `blocked_configuration` rows are also refused: those states
  *     mean the KOT provably never reached the POS (a proven rejection or a
  *     pre-POST failure), and the retry worker retires a closed row without a
@@ -192,6 +193,25 @@ function orderStatusCode(order: any): string {
 }
 
 /**
+ * Both spellings of the POS status on an order, canonical first.
+ *
+ * `petpoojaStatus` is the canonical field and `petpoojaSyncStatus` its mirror,
+ * but legacy/partial rows (and a crashed mirror write) carry only ONE of them.
+ * Reading a single field judged a `petpoojaSyncStatus: "reconciliation_required"`
+ * / `"synced"` / `"accepted_unconfirmed"` row as never-pushed, recorded
+ * `not_pushed` and left a refunded order live in the kitchen (W5-R6-F3).
+ */
+function posSyncStatuses(order: any): string[] {
+  const statuses: string[] = [];
+  for (const raw of [order?.petpoojaStatus, order?.petpoojaSyncStatus]) {
+    if (typeof raw !== "string" || !raw.trim()) continue;
+    const status = raw.trim();
+    if (!statuses.includes(status)) statuses.push(status);
+  }
+  return statuses;
+}
+
+/**
  * True when this order can be shown to exist at the POS. This is the ONLY gate
  * that permits a vendor call, so it is deliberately narrow: an acceptance
  * marker, an id-less acceptance, or a parked ambiguity (the POS may hold it).
@@ -202,33 +222,36 @@ function orderStatusCode(order: any): string {
 export function isPosCancelEligible(order: any): boolean {
   if (order?.petpoojaOrderId) return true;
   if (order?.petpoojaAcceptedNoId === true) return true;
-  const status = String(order?.petpoojaStatus || "");
-  if (status === "synced" || status === "accepted_unconfirmed") return true;
+  const statuses = posSyncStatuses(order);
+  if (statuses.includes("synced") || statuses.includes("accepted_unconfirmed")) return true;
   // The POS may hold a ticket whose acknowledgement we could not persist.
-  if (status === "reconciliation_required") return true;
+  if (statuses.includes("reconciliation_required")) return true;
   if (order?.petpoojaAmbiguousProcessing === true) return true;
   return false;
 }
 
 /** Why an ineligible order must not be cancelled at the POS (audit copy). */
 export function posCancelIneligibilityReason(order: any): string {
-  const status = String(order?.petpoojaStatus || "(none)");
-  if (status === "pending_retry") {
+  const statuses = posSyncStatuses(order);
+  const has = (status: string) => statuses.includes(status);
+  if (has("pending_retry")) {
     return "KOT push never reached the POS (pending_retry) — the retry worker retires a closed order without a POST";
   }
-  if (status === "failed" || order?.kotSyncFailed === true) {
+  if (has("failed") || order?.kotSyncFailed === true) {
     return "KOT push dead-lettered — the POS never received this order";
   }
-  if (status === "blocked_configuration") {
+  if (has("blocked_configuration")) {
     return "KOT push was blocked on configuration — the POS never received this order";
   }
-  if (status === "not_applicable") {
+  if (has("not_applicable")) {
     // A retired row is still "no recorded acceptance" — keep the audit prefix
     // that every skip reason shares so log searches find all of them, and add
     // the specific cause after it.
     return "no recorded POS acceptance — order was retired as never-sent (not_applicable)";
   }
-  return `no recorded POS acceptance (petpoojaStatus=${status})`;
+  // Report BOTH spellings: a mirror-only status is the truth this audit must
+  // show, not a misleading "(none)" from the canonical field alone.
+  return `no recorded POS acceptance (petpoojaStatus=${statuses.length ? statuses.join("+") : "(none)"})`;
 }
 
 /** True while another sender holds the KOT push lease. */

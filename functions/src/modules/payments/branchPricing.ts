@@ -182,6 +182,18 @@ export function assertCashOnDeliveryAllowed(
     err.code = "COURIER_COD_DISABLED";
     throw err;
   }
+  // W5-R5-F1: fail closed on the amount itself, not only the cap. A NaN or
+  // negative total used to slip past the `totalPaise > cap` comparison and be
+  // admitted as cash. Reject anything that is not a finite, non-negative
+  // number before the ceiling check.
+  if (typeof totalPaise !== "number" || !Number.isFinite(totalPaise) || totalPaise < 0) {
+    const err: any = new Error(
+      "We could not verify the order total for cash payment. Please pay online."
+    );
+    err.statusCode = 409;
+    err.code = "COD_AMOUNT_INVALID";
+    throw err;
+  }
   const effective = config ?? defaultCashOnDeliveryConfig();
   if (effective.enabled !== true) {
     const err: any = new Error(
