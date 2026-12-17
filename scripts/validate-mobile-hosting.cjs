@@ -8,7 +8,9 @@
  * ------------
  * A read-only gate you run by hand before a store release. It never builds,
  * never installs, never deploys, never touches the network, and never invents
- * an Apple Team ID. It only reads files and prints findings.
+ * an Apple Team ID. It only reads files and prints findings. Both deploy
+ * configs are checked — `firebase.json` (production) and
+ * `firebase.staging.json` when present — so the staging twin cannot drift.
  *
  * It is deliberately NOT wired into `firebase deploy`, `mac-build.sh`, or any
  * workflow: a local Xcode archive must stay possible on a borrowed Mac while
@@ -52,7 +54,14 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const REPO_ROOT = path.resolve(__dirname, "..");
-const FIREBASE_JSON = path.join(REPO_ROOT, "firebase.json");
+
+/**
+ * Every deploy config whose hosting shape must hold. firebase.json is
+ * production; firebase.staging.json is its twin. Validating only the first let
+ * the staging config drift (round-7 finding W2-R7-F7): a staging ignore/header
+ * change could never turn this preflight red.
+ */
+const CONFIG_FILES = ["firebase.json", "firebase.staging.json"];
 
 const WELL_KNOWN_FILES = [
   { hosting: "/.well-known/apple-app-site-association", disk: "apple-app-site-association" },
@@ -432,60 +441,73 @@ function readApplicationId(appRoot) {
  * Orchestration
  * ------------------------------------------------------------------ */
 
-function validate({ repoRoot = REPO_ROOT, allowUnresolvedTeamId = false } = {}) {
+function validate({ repoRoot = REPO_ROOT, allowUnresolvedTeamId = false, configFiles = CONFIG_FILES } = {}) {
   const report = createReport();
-  const firebasePath = path.join(repoRoot, "firebase.json");
+  let readableConfigs = 0;
 
-  let config;
-  try {
-    config = JSON.parse(fs.readFileSync(firebasePath, "utf8"));
-    report.pass("config", "firebase-json-parses", firebasePath);
-  } catch (err) {
-    report.fail("config", "firebase-json-parses", `${firebasePath}: ${err.message}`);
-    report.findings.repoRoot = repoRoot;
-    return report.findings;
-  }
+  for (const configName of configFiles) {
+    const firebasePath = path.join(repoRoot, configName);
+    // firebase.json is mandatory; further configs (the staging twin) are
+    // validated when present. Reading only firebase.json let
+    // firebase.staging.json drift its hosting ignore/header shape unnoticed.
+    if (configName !== CONFIG_FILES[0] && !fs.existsSync(firebasePath)) continue;
 
-  const hosting = config.hosting;
-  if (!Array.isArray(hosting) || hosting.length === 0) {
-    report.fail("config", "hosting-present", "firebase.json has no hosting[] entries");
-    report.findings.repoRoot = repoRoot;
-    return report.findings;
-  }
-
-  for (const site of hosting) {
-    const target = site.target || "(unnamed)";
-    const ignore = site.ignore || [];
-
-    checkIgnoreList(report, target, ignore);
-
-    const declared = site.public;
-    if (typeof declared !== "string" || declared.length === 0) {
-      report.fail(target, "publish-dir-declared", "hosting.public is not set");
+    let config;
+    try {
+      config = JSON.parse(fs.readFileSync(firebasePath, "utf8"));
+      report.pass("config", "firebase-json-parses", firebasePath);
+    } catch (err) {
+      report.fail("config", "firebase-json-parses", `${firebasePath}: ${err.message}`);
       continue;
     }
-    const publishDir = path.resolve(repoRoot, declared);
-    if (!fs.existsSync(publishDir) || !fs.statSync(publishDir).isDirectory()) {
-      report.fail(
-        target,
-        "publish-dir-exists",
-        `${declared} does not exist. Firebase would refuse the deploy with ` +
-          `"Directory '${declared}' for Hosting does not exist." Build it first ` +
-          `(the app that owns it, e.g. cd burgonomics-foundation-core && npm run build:mobile).`,
-      );
-      // Structural checks below need the dir; report what is knowable and move on.
+    readableConfigs += 1;
+
+    const hosting = config.hosting;
+    if (!Array.isArray(hosting) || hosting.length === 0) {
+      report.fail("config", "hosting-present", `${configName} has no hosting[] entries`);
+      continue;
+    }
+
+    for (const site of hosting) {
+      // The label carries the config file so a staging-only FAIL cannot be
+      // mistaken for the production site (or vice versa).
+      const target = `${configName}:${site.target || "(unnamed)"}`;
+      const ignore = site.ignore || [];
+
+      checkIgnoreList(report, target, ignore);
+
+      const declared = site.public;
+      if (typeof declared !== "string" || declared.length === 0) {
+        report.fail(target, "publish-dir-declared", "hosting.public is not set");
+        continue;
+      }
+      const publishDir = path.resolve(repoRoot, declared);
+      if (!fs.existsSync(publishDir) || !fs.statSync(publishDir).isDirectory()) {
+        report.fail(
+          target,
+          "publish-dir-exists",
+          `${declared} does not exist. Firebase would refuse the deploy with ` +
+            `"Directory '${declared}' for Hosting does not exist." Build it first ` +
+            `(the app that owns it, e.g. cd burgonomics-foundation-core && npm run build:mobile).`,
+        );
+        // Structural checks below need the dir; report what is knowable and move on.
+        checkJsonMimeHeader(report, target, site.headers);
+        continue;
+      }
+      report.pass(target, "publish-dir-exists", `${declared} -> ${publishDir}`);
+
+      // bundle/application ids come from the app that owns this publish dir
+      const appRoot = appRootFor(repoRoot, declared);
+
+      checkWellKnownNotIgnored(report, target, ignore, publishDir);
       checkJsonMimeHeader(report, target, site.headers);
-      continue;
+      checkAasa(report, target, publishDir, readBundleIds(appRoot), allowUnresolvedTeamId);
+      checkAssetLinks(report, target, publishDir, readApplicationId(appRoot));
     }
-    report.pass(target, "publish-dir-exists", `${declared} -> ${publishDir}`);
+  }
 
-    // bundle/application ids come from the app that owns this publish dir
-    const appRoot = appRootFor(repoRoot, declared);
-
-    checkWellKnownNotIgnored(report, target, ignore, publishDir);
-    checkJsonMimeHeader(report, target, site.headers);
-    checkAasa(report, target, publishDir, readBundleIds(appRoot), allowUnresolvedTeamId);
-    checkAssetLinks(report, target, publishDir, readApplicationId(appRoot));
+  if (readableConfigs === 0 && !fs.existsSync(path.join(repoRoot, CONFIG_FILES[0]))) {
+    report.fail("config", "firebase-json-parses", `no readable deploy config under ${repoRoot}`);
   }
 
   report.findings.repoRoot = repoRoot;

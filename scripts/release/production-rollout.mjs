@@ -29,7 +29,9 @@
  *     burgonomics-partner/src/core/config/env.ts and partnerFunctionsApi.ts).
  *   - Production native Firebase config for both Android and iOS apps.
  *   - Generated legal facts no longer report a release-blocking FSSAI item
- *     (a missing LEGAL-FACTS-NEEDED.md is a failure, never a silent pass).
+ *     (the status line must read 0 facts missing and 0 release-blocking; a
+ *     missing or unparseable LEGAL-FACTS-NEEDED.md is a failure, never a
+ *     silent pass).
  *
  * The deploy swaps functions/.env for functions/.env.burgonomics-prod for the
  * duration of the firebase command and restores the previous file in finally.
@@ -300,8 +302,33 @@ export function auditProductionRollout(root = REPO_ROOT) {
     );
   } else {
     const legalFacts = readText(legalFactsPath);
-    if (/\b1 release-blocking\b/.test(legalFacts) || /BLOCKS store submission until confirmed/.test(legalFacts)) {
-      problems.push("Legal facts still report a release-blocking item (per-outlet FSSAI licence); supply and verify it before the full rollout");
+    // The generator prints exactly one status line:
+    //   Status today: N facts missing, M facts unverified (K release-blocking).
+    // Matching free text ("1 release-blocking") passed a file that said 2
+    // blocking facts, and the "BLOCKS store submission" sentence only ever
+    // existed in a test fixture, so the gate was vacuous on real output. Parse
+    // both counters and require them to be zero; an unparseable file fails
+    // closed instead of silently passing.
+    const status = /Status today:\s*(\d+)\s+facts? missing,\s*(\d+)\s+facts? unverified\s*\((\d+)\s+release-blocking\)/i.exec(
+      legalFacts,
+    );
+    if (!status) {
+      problems.push(
+        "burgonomics-foundation-core/LEGAL-FACTS-NEEDED.md has no 'Status today: N facts missing, M facts unverified (K release-blocking)' line — the FSSAI/legal gate cannot be proven, so the rollout is blocked",
+      );
+    } else {
+      const missing = Number(status[1]);
+      const blocking = Number(status[3]);
+      if (missing > 0) {
+        problems.push(
+          `Legal facts still report ${missing} missing fact(s); every fact must be supplied before the full rollout`,
+        );
+      }
+      if (blocking > 0) {
+        problems.push(
+          `Legal facts still report ${blocking} release-blocking fact(s) (currently the per-outlet FSSAI licence); supply and verify it before the full rollout`,
+        );
+      }
     }
   }
 

@@ -1564,10 +1564,16 @@ Implemented in `orderPush.ts` / `financials.ts`:
   `enable_delivery: 1` — this is the documented restaurant-rider case (§5 above:
   "`0` = third-party rider, `1` = restaurant rider") and is unchanged.
 - Takeaway/dine-in: `enable_delivery: 0`, unchanged.
-- Charge GST on delivery/packing: our pricing engine charges none today
-  (`dc_tax_percentage` / `pc_tax_percentage` are `"0"`, amounts `"0.00"`), so
-  `tax_total` carries no charge GST. If that configuration ever changes, the
-  ruling requires that GST in `tax_total` AND `total`.
+- **Historical (2026-11-02 wording, superseded 2026-12-17):** "our pricing engine
+  charges none today (`dc_tax_percentage` / `pc_tax_percentage` are `"0"`,
+  amounts `"0.00"`), so `tax_total` carries no charge GST. If that configuration
+  ever changes, the ruling requires that GST in `tax_total` AND `total`."
+- **Current shipped shape (owner decision 2026-12-16, exclusive GST model):**
+  delivery stays untaxed (`dc_tax_percentage` is still `"0"`), but packaging GST
+  **is** charged: `orderPush.ts` derives `packagingGstPercentage` from the
+  order's `packagingGst`/`packagingFee` and sends it as `pc_tax_percentage`
+  (`orderPush.ts:2166`) with the matching `pc_*` rows, and that GST is included in
+  `tax_total` and `total`. See `PRODUCTION_RUNBOOK.md` §1d.
 
 ### 23.3 Tax-inclusive items (VERBATIM RULING)
 
@@ -1593,8 +1599,15 @@ Shape chosen and shipped:
 - `tax_total` therefore carries only GST genuinely ADDED: food GST for an
   exclusive menu, plus any delivery/packing GST. For our inclusive menu with
   untaxed charges that is `"0.00"`.
-- Internal rule retained: menu prices are GST-INCLUSIVE and GST is never added on
-  top of food.
+- **Historical rule (2026-11-02, superseded 2026-12-17):** menu prices were
+  GST-INCLUSIVE and GST was never added on top of food.
+- **Current shipped shape (owner decision 2026-12-16):** menu prices are
+  **ex-GST**; new orders are stamped `pricing.taxModel = "exclusive"` with
+  `foodGst`/`packagingGst`, and 5% GST is added at checkout on the discounted
+  food amount **and** the packaging fee (delivery untaxed). KOTs for new orders
+  send `tax_inclusive: false` + food `item_tax` rows. The inclusive path above is
+  retained only for legacy orders saved before 2026-12-16, whose stored prices
+  already contain GST. See `PRODUCTION_RUNBOOK.md` §1d.
 
 ### 23.4 The exclusive path is unchanged (the two approved orders)
 

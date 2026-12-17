@@ -30,18 +30,28 @@ npx cap sync
 
 ## 2. Firebase Backend Deployment (`asia-south1`)
 
-Cloud Functions v2 and Firestore security rules are deployed via Firebase CLI:
+Cloud Functions v2, Firestore security rules and Cloud Storage rules are deployed via Firebase CLI. **Every command must name the config and the project explicitly**: `.firebaserc` defaults to the staging project (`burgonomics-7faa8`), so a bare `firebase deploy` ships production work to staging. Production uses `firebase.json` (production-only VPC connector); staging uses `firebase.staging.json` (no connector).
 
 ```bash
+# PRODUCTION (burgonomics-prod) — run from the repository root
 # Deploy Firestore rules & indexes
-firebase deploy --only firestore
+firebase deploy --config firebase.json --project burgonomics-prod --only firestore
 
 # Deploy Cloud Functions v2
-firebase deploy --only functions
+firebase deploy --config firebase.json --project burgonomics-prod --only functions
 
 # Deploy Cloud Storage rules
-firebase deploy --only storage
+firebase deploy --config firebase.json --project burgonomics-prod --only storage
 ```
+
+```bash
+# STAGING (burgonomics-7faa8) — run from the repository root
+firebase deploy --config firebase.staging.json --project burgonomics-7faa8 --only firestore
+firebase deploy --config firebase.staging.json --project burgonomics-7faa8 --only functions
+firebase deploy --config firebase.staging.json --project burgonomics-7faa8 --only storage
+```
+
+The config split is pinned by `npm run test:deploy-config` (`scripts/firebase-deploy-config.test.mjs`).
 
 ---
 
@@ -50,7 +60,7 @@ firebase deploy --only storage
 | Environment Variable | Target | Description |
 |---|---|---|
 | `VITE_FIREBASE_API_KEY` | Client App | Firebase Web Client API Key |
-| `VITE_FIREBASE_PROJECT_ID` | Client App | Firebase Project ID (`burgonomics-7faa8`) |
+| `VITE_FIREBASE_PROJECT_ID` | Client App | Firebase Project ID (`burgonomics-prod` production, `burgonomics-7faa8` staging — never mix) |
 | `RAZORPAY_KEY_ID` | Functions / Client | Razorpay Public Key |
 | `RAZORPAY_KEY_SECRET` | Secret Manager | Razorpay Secret Key for HMAC & Route API |
 | `PETPOOJA_APP_KEY` | Secret Manager | Petpooja API Key |

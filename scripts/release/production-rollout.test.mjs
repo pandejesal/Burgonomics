@@ -144,7 +144,63 @@ test("preflight rejects staging native config and unresolved FSSAI blocker", () 
     const result = auditProductionRollout(root);
     assert.equal(result.ok, false);
     assert.ok(result.problems.some((p) => p.includes("Customer Android") && p.includes("burgonomics-7faa8")));
-    assert.ok(result.problems.some((p) => /release-blocking item/.test(p)));
+    assert.ok(result.problems.some((p) => /release-blocking fact/.test(p)));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("REGRESSION: the legal gate parses both counters — 1 missing fact fails", () => {
+  const root = makeValidFixture();
+  try {
+    write(
+      path.join(root, "burgonomics-foundation-core/LEGAL-FACTS-NEEDED.md"),
+      "**Status today: 1 facts missing, 0 facts unverified (0 release-blocking).**\n",
+    );
+    const result = auditProductionRollout(root);
+    assert.equal(result.ok, false);
+    assert.ok(
+      result.problems.some((p) => /1 missing fact/.test(p)),
+      result.problems.join("\n"),
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("REGRESSION: the legal gate counts release-blocking facts, not the literal '1'", () => {
+  // The old regex only matched "1 release-blocking"; a file with two blocking
+  // facts slipped through. Both counters are now parsed.
+  const root = makeValidFixture();
+  try {
+    write(
+      path.join(root, "burgonomics-foundation-core/LEGAL-FACTS-NEEDED.md"),
+      "**Status today: 0 facts missing, 0 facts unverified (2 release-blocking).**\n",
+    );
+    const result = auditProductionRollout(root);
+    assert.equal(result.ok, false);
+    assert.ok(
+      result.problems.some((p) => /2 release-blocking fact/.test(p)),
+      result.problems.join("\n"),
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the legal gate fails closed when the status line cannot be parsed", () => {
+  const root = makeValidFixture();
+  try {
+    write(
+      path.join(root, "burgonomics-foundation-core/LEGAL-FACTS-NEEDED.md"),
+      "Legal facts are somewhere in this folder.\n",
+    );
+    const result = auditProductionRollout(root);
+    assert.equal(result.ok, false);
+    assert.ok(
+      result.problems.some((p) => /Status today/.test(p)),
+      result.problems.join("\n"),
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

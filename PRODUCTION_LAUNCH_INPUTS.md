@@ -317,7 +317,7 @@ performed (web is out of scope); a storage-only redeploy must always use the
 explicit project form so it cannot hit the staging default in `.firebaserc`:
 
 ```bash
-firebase deploy --only storage -P production
+firebase deploy --config firebase.json --project burgonomics-prod --only storage
 ```
 
 ### Live webhook URLs to register (go live only after the Functions deploy)
@@ -478,8 +478,8 @@ Rules/storage freshness check — re-running must report `already up to date`
 when prod already matches the repo:
 
 ```bash
-firebase deploy --only firestore:rules -P production
-firebase deploy --only storage -P production
+firebase deploy --config firebase.json --project burgonomics-prod --only firestore:rules
+firebase deploy --config firebase.json --project burgonomics-prod --only storage
 ```
 
 Hosting + legal pages (all must return 200; then confirm no `[TO BE

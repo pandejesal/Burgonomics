@@ -29,6 +29,31 @@ function writeConfig(root, name, parsed) {
   writeFileSync(path.join(root, name), `${JSON.stringify(parsed, null, 2)}\n`);
 }
 
+/** Hosting sites keyed by target, so the two configs can be compared per site. */
+function hostingByTarget(config) {
+  const map = new Map();
+  for (const site of config.hosting ?? []) map.set(site.target, site);
+  return map;
+}
+
+/** Index of the first header rule whose `source` equals `source`, or -1. */
+function ruleIndex(site, source) {
+  return (site.headers ?? []).findIndex((rule) => rule.source === source);
+}
+
+/** Directive tokens from a CSP string, e.g. connect-src -> [...]. */
+function cspDirective(csp, directive) {
+  const match = new RegExp(`(?:^|;)\\s*${directive}\\s+([^;]+)`, "i").exec(String(csp ?? ""));
+  return match ? match[1].trim().split(/\s+/) : [];
+}
+
+function hostingCsp(site) {
+  const rule = (site.headers ?? []).find((entry) =>
+    (entry.headers ?? []).some((header) => String(header.key).toLowerCase() === "content-security-policy"),
+  );
+  return rule?.headers.find((header) => String(header.key).toLowerCase() === "content-security-policy")?.value;
+}
+
 /** Pure auditor — used for the real files and for mutated fixtures. */
 function auditDeployConfigs(root) {
   const problems = [];
@@ -116,6 +141,39 @@ function auditDeployConfigs(root) {
   const targets = (config) => (config.hosting ?? []).map((entry) => entry.target).join(",");
   if (!staging.hosting?.length || targets(staging) !== targets(production)) {
     problems.push("staging: hosting targets drift from production");
+  }
+  // Parity is not just the target list: a staging site that ignores or headers
+  // a different file set would validate/deploy something other than what
+  // production ships (the hosting validator read only firebase.json, so this
+  // drift was invisible).
+  const prodHosting = hostingByTarget(production);
+  const stagingHosting = hostingByTarget(staging);
+  for (const [target, prodSite] of prodHosting) {
+    const stagingSite = stagingHosting.get(target);
+    if (!stagingSite) continue;
+    for (const key of ["ignore", "headers", "rewrites"]) {
+      if (!isDeepStrictEqual(stagingSite[key], prodSite[key])) {
+        problems.push(`staging: hosting[${target}].${key} drift from production`);
+      }
+    }
+  }
+
+  // Firebase applies matching header rules in order and the LAST one wins for a
+  // given key, so an /assets/** immutable rule placed BEFORE the `**` rule is
+  // dead config: the catch-all wins.
+  for (const [name, config] of [
+    ["production", production],
+    ["staging", staging],
+  ]) {
+    for (const site of config.hosting ?? []) {
+      const catchAll = ruleIndex(site, "**");
+      const assets = ruleIndex(site, "/assets/**");
+      if (assets !== -1 && catchAll !== -1 && assets < catchAll) {
+        problems.push(
+          `${name}: hosting[${site.target}] /assets/** rule precedes "**" — the immutable cache would be overridden`,
+        );
+      }
+    }
   }
 
   return { problems, production, staging };
@@ -250,4 +308,133 @@ test("a malformed staging config fails closed instead of passing", () => {
   } finally {
     fixture.cleanup();
   }
+});
+
+// --- hosting header/CSP parity (round-7 findings W2-R7-F4/F5/F7) -------------
+
+test("customer hosting CSP allows the Razorpay lumberjack beacon in both configs", () => {
+  for (const name of ["firebase.json", "firebase.staging.json"]) {
+    const { parsed } = readConfig(ROOT, name);
+    const site = hostingByTarget(parsed).get("burgonomics-app");
+    assert.ok(site, `${name}: burgonomics-app site`);
+    const connectSrc = cspDirective(hostingCsp(site), "connect-src");
+    assert.ok(
+      connectSrc.includes("https://lumberjack.razorpay.com"),
+      `${name}: connect-src must keep https://lumberjack.razorpay.com (the app shell's meta CSP allows it)`,
+    );
+  }
+});
+
+test("customer index.html connect-src origins are a subset of the hosting CSP", () => {
+  const indexHtml = path.join(ROOT, "burgonomics-foundation-core/index.html");
+  assert.ok(existsSync(indexHtml), "customer app checkout missing; cannot prove CSP parity");
+  const html = readFileSync(indexHtml, "utf8");
+  const meta = /http-equiv="Content-Security-Policy"[\s\S]*?content="([^"]+)"/i.exec(html);
+  assert.ok(meta, "customer index.html has no meta Content-Security-Policy");
+  const metaOrigins = cspDirective(meta[1], "connect-src").filter((token) => token.startsWith("https://"));
+  assert.ok(metaOrigins.length > 0, "meta CSP declares no https connect-src origins");
+
+  for (const name of ["firebase.json", "firebase.staging.json"]) {
+    const { parsed } = readConfig(ROOT, name);
+    const connectSrc = cspDirective(hostingCsp(hostingByTarget(parsed).get("burgonomics-app")), "connect-src");
+    for (const origin of metaOrigins) {
+      assert.ok(
+        connectSrc.includes(origin),
+        `${name}: hosting connect-src is missing ${origin} that the app shell's meta CSP allows`,
+      );
+    }
+  }
+});
+
+test("the assets immutable rule follows the catch-all so it is not dead config", () => {
+  for (const name of ["firebase.json", "firebase.staging.json"]) {
+    const { parsed } = readConfig(ROOT, name);
+    for (const site of parsed.hosting ?? []) {
+      const catchAll = ruleIndex(site, "**");
+      const assets = ruleIndex(site, "/assets/**");
+      assert.notEqual(catchAll, -1, `${name}: hosting[${site.target}] has no "**" header rule`);
+      assert.notEqual(assets, -1, `${name}: hosting[${site.target}] has no /assets/** header rule`);
+      assert.ok(
+        assets > catchAll,
+        `${name}: hosting[${site.target}] /assets/** must come AFTER "**" (last match wins)`,
+      );
+    }
+  }
+});
+
+test("REGRESSION: staging hosting ignore/headers/rewrites drift fails", () => {
+  const fixture = makeFixture((root) => {
+    const { parsed } = readConfig(root, "firebase.staging.json");
+    const site = parsed.hosting.find((entry) => entry.target === "burgonomics-partner");
+    site.ignore.pop();
+    site.headers.find((rule) => rule.source === "**").headers.push({ key: "X-Staging-Only", value: "1" });
+    site.rewrites[0].destination = "/staging.html";
+    writeConfig(root, "firebase.staging.json", parsed);
+  });
+  try {
+    const { problems } = auditDeployConfigs(fixture.root);
+    for (const key of ["ignore", "headers", "rewrites"]) {
+      assert.ok(
+        problems.some((p) => p.includes(`hosting[burgonomics-partner].${key} drift`)),
+        `expected ${key} drift in:\n${problems.join("\n")}`,
+      );
+    }
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("REGRESSION: an /assets/** rule placed before \"**\" fails the ordering guard", () => {
+  const fixture = makeFixture((root) => {
+    const { parsed } = readConfig(root, "firebase.json");
+    const site = parsed.hosting.find((entry) => entry.target === "burgonomics-partner");
+    const assets = site.headers.findIndex((rule) => rule.source === "/assets/**");
+    const [rule] = site.headers.splice(assets, 1);
+    site.headers.unshift(rule);
+    writeConfig(root, "firebase.json", parsed);
+    // Keep staging in parity so only the ordering guard fires.
+    const staging = readConfig(root, "firebase.staging.json").parsed;
+    const stagingSite = staging.hosting.find((entry) => entry.target === "burgonomics-partner");
+    const stagingAssets = stagingSite.headers.findIndex((rule) => rule.source === "/assets/**");
+    const [stagingRule] = stagingSite.headers.splice(stagingAssets, 1);
+    stagingSite.headers.unshift(stagingRule);
+    writeConfig(root, "firebase.staging.json", staging);
+  });
+  try {
+    const { problems } = auditDeployConfigs(fixture.root);
+    assert.ok(
+      problems.some((p) => /assets\/\*\* rule precedes/.test(p)),
+      problems.join("\n"),
+    );
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("documented deploy commands always name --config and --project", () => {
+  const docs = [
+    "_config/deployment_strategy.md",
+    "PRODUCTION_RUNBOOK.md",
+    "PRODUCTION_LAUNCH_INPUTS.md",
+    "STORE_SUBMISSION_GUIDE.md",
+  ];
+  for (const doc of docs) {
+    const lines = readFileSync(path.join(ROOT, doc), "utf8").split(/\r?\n/);
+    lines.forEach((line, index) => {
+      // Only command lines (optionally indented in a fenced block); prose that
+      // mentions firebase deploy mid-sentence is not matched.
+      if (!/^\s*firebase deploy\b/.test(line)) return;
+      assert.match(line, /--config\s+\S+/, `${doc}:${index + 1} deploy command lacks --config`);
+      assert.match(line, /--project\s+\S+/, `${doc}:${index + 1} deploy command lacks --project`);
+    });
+  }
+});
+
+test("the functions npm deploy script names the production config and project", () => {
+  const pkg = JSON.parse(readFileSync(path.join(ROOT, "functions/package.json"), "utf8"));
+  const deploy = pkg.scripts?.deploy ?? "";
+  assert.match(deploy, /--config\s+\.\.\/firebase\.json/, "deploy must use the root production config");
+  assert.match(deploy, /--project\s+burgonomics-prod/, "deploy must name burgonomics-prod");
+  assert.match(deploy, /--only\s+functions/, "deploy must be functions-scoped");
+  assert.doesNotMatch(deploy, /firebase deploy --only/, "bare firebase deploy --only is back");
 });

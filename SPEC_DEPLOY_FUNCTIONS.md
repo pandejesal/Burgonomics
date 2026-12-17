@@ -31,15 +31,15 @@ cd C:\Users\DELL\Desktop\Burgonomics\functions
 cp .env.example .env
 # Edit .env with REAL keys from KEYS_REQUEST_FOR_BURGONOMICS.md
 
-# 2. Deploy Firestore (rules + indexes)
+# 2. Deploy Firestore rules + indexes (explicit production project/config; never rely on .firebaserc default)
 cd C:\Users\DELL\Desktop\Burgonomics
-firebase deploy --only firestore
+firebase deploy --config firebase.json --project burgonomics-prod --only firestore
 
 # 3. Deploy Functions (requires real keys - assertProductionKeys blocks mock)
-firebase deploy --only functions
+firebase deploy --config firebase.json --project burgonomics-prod --only functions
 
-# 4. Verify deployment
-curl https://asia-south1-burgonomics-7faa8.cloudfunctions.net/api/health
+# 4. Verify deployment (production API; staging uses burgonomics-7faa8)
+curl https://asia-south1-burgonomics-prod.cloudfunctions.net/api/health
 # Expected: {"status":"healthy","timestamp":"...","service":"burgonomics-api"}
 ```
 

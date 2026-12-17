@@ -323,6 +323,66 @@ test("the real root firebase.json passes every structural guard", () => {
     assert.deepEqual(bad, [], `${check}\n${render(findings)}`);
   }
 });
+
+test("REGRESSION: firebase.staging.json is validated too, not just firebase.json", () => {
+  // Round-7 finding W2-R7-F7: the preflight read only firebase.json, so a
+  // staging header/ignore change could not turn it red. A staging customer site
+  // without the JSON content-type rules must FAIL here.
+  const fx = makeFixture();
+  try {
+    fs.writeFileSync(
+      path.join(fx.root, "firebase.staging.json"),
+      JSON.stringify(
+        {
+          hosting: [
+            {
+              target: "burgonomics-app",
+              public: "burgonomics-foundation-core/dist/mobile",
+              ignore: GOOD_IGNORE,
+              headers: [{ source: "**", headers: [{ key: "X-Content-Type-Options", value: "nosniff" }] }],
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+    );
+    const findings = validate({ repoRoot: fx.root });
+    const fails = findings.filter((f) => f.check === "json-content-type" && f.level === "FAIL");
+    assert.equal(fails.length, 2, render(findings));
+    assert.ok(
+      fails.every((f) => f.site.startsWith("firebase.staging.json:")),
+      `staging FAILs must be attributed to firebase.staging.json:\n${render(findings)}`,
+    );
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("a healthy firebase.staging.json adds no FAIL rows for the customer site", () => {
+  const fx = makeFixture();
+  try {
+    fs.copyFileSync(
+      path.join(__dirname, "..", "firebase.staging.json"),
+      path.join(fx.root, "firebase.staging.json"),
+    );
+    const findings = validate({ repoRoot: fx.root });
+    const stagingCustomer = findings.filter((f) => f.site === "firebase.staging.json:burgonomics-app");
+    // Non-vacuity: the staging site was actually evaluated (the partner target
+    // legitimately FAILs here because the fixture builds only the customer dir).
+    assert.ok(
+      stagingCustomer.some((f) => f.check === "aasa-bundleid" && f.level === "PASS"),
+      render(findings),
+    );
+    assert.deepEqual(
+      stagingCustomer.filter((f) => f.level === "FAIL"),
+      [],
+      render(findings),
+    );
+  } finally {
+    fx.cleanup();
+  }
+});
 /* ------------------------------------------------------------------ *
  * Regressions found in independent review (2026-10-23)
  * ------------------------------------------------------------------ */

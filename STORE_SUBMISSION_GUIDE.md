@@ -511,7 +511,7 @@ only to `burgonomics-prod`.
 - Customer order flow while Petpooja flag off: order **persists**, `petpoojaStatus:"Failed"` (`ordersService.ts:242-251`) — not an order-loss bug.
 - No script anywhere hits the real sandbox; shortest proof = direct POST (`references/petpooja_save_order_api.md:119-125`).
 - Local run: `firebase emulators:start` — functions 5001 / firestore 8085 / auth 9099 / UI 4000; `functions/.env` loads at runtime; no host gating on Petpooja client; App Check monitor mode (`APP_CHECK_ENFORCEMENT=false`) so curl/device calls aren't blocked.
-- Deploy: `npm --prefix functions run deploy` (`firebase deploy --only functions`); with `BURGONOMICS_ENV=dev` empty optional secrets don't block deploy/boot.
+- Deploy: `npm --prefix functions run deploy` — runs `firebase deploy --config ../firebase.json --project burgonomics-prod --only functions` from `functions/` (equivalent from the repo root: `firebase deploy --config firebase.json --project burgonomics-prod --only functions`) so it can never hit the staging `.firebaserc` default; with `BURGONOMICS_ENV=dev` empty optional secrets don't block deploy/boot.
 
 ### 8.5 Verification (all green)
 | Gate | Result |

@@ -425,7 +425,7 @@ Delivery menu for the store is empty.
 | Local | Remote | Branch pushed |
 |---|---|---|
 | `burgonomics-foundation-core/` | `github.com/pandejesal/Burgonomics-App` | `main` |
-| `burgonomics-partner/` | `github.com/pandejesal/Burgonomics-Partner` | `feat/partner-device-smoke` |
+| `burgonomics-partner/` | `github.com/pandejesal/Burgonomics-Partner` | `main` |
 | repo root (functions, rules, docs) | `github.com/pandejesal/Burgonomics` | `main` |
 
 All three repositories use `main` as their only long-lived branch (`master`
@@ -443,7 +443,7 @@ make private via `gh repo edit <name> --visibility private` if desired.
 | Workflow | Target | Inputs | Notes |
 |---|---|---|---|
 | `.github/workflows/deploy-production.yml` | `burgonomics-prod` (`firebase.json`) | `confirm_project`, `deploy_scope` (functions / firestore / storage / both), `petpooja_only` | `production` environment approval; live-key, service-account, OTP and Petpooja-URL gates; `storage.rules` only via `deploy_scope=storage` |
-| `.github/workflows/deploy-staging.yml` | `burgonomics-7faa8` (`firebase.staging.json`) | `confirm_project`, `deploy_scope`, `petpooja_only` | refuses `burgonomics-prod`; an enabled Petpooja bridge requires its menu/order/cancel URLs (+ `PETPOOJA_STOCK_URL` when stock push is on) |
+| `.github/workflows/deploy-staging.yml` | `burgonomics-7faa8` (`firebase.staging.json`) | `confirm_project`, `deploy_scope` (functions / firestore / storage / both), `petpooja_only` | refuses `burgonomics-prod`; an enabled Petpooja bridge requires its menu/order/cancel URLs (+ `PETPOOJA_STOCK_URL` when stock push is on) |
 | `.github/workflows/deploy-hosting.yml` | `burgonomics-prod` hosting only | `confirm_project`, `customer_ref`, `partner_ref` (both default `main`) | builds both publish dirs, validates AASA/assetlinks, records the resolved commit ids in the job summary, then `--only hosting` |
 | `.github/workflows/android-release-aab.yml` | signed AAB artifacts | `app`, `ref`, version inputs | artifact only — never uploads to Play |
 | `.github/workflows/root-guards.yml` | none (read-only) | — | `npm test` + `npm test --prefix shared`, credential-free |
@@ -597,8 +597,8 @@ key is the approval gate, and secrets below are scoped to that environment):
 
 | Workflow | Trigger | Target | Fail-loud gates |
 |---|---|---|---|
-| `deploy-production.yml` | manual dispatch + `production` approval; type `burgonomics-prod` | `firebase.json`, `--project burgonomics-prod` (functions/firestore/both) | Credential-free `test` job first (deploy `needs` it). Target mismatch → exit 1. **Live keys**: `scripts/release/check-live-keys.mjs` exits 1 when `RAZORPAY_KEY_ID`/`RZP_LIVE_KEY_ID` is absent, not `rzp_live_*`, or mock-like, or when `RAZORPAY_KEY_SECRET`/`RAZORPAY_WEBHOOK_SECRET` (or `RZP_LIVE_*` aliases) are absent — no mock success, no deploy. `FIREBASE_SERVICE_ACCOUNT` absent → exit 1. |
-| `deploy-staging.yml` | manual dispatch + `staging` approval; type `burgonomics-7faa8` | `firebase.staging.json`, `--project burgonomics-7faa8` (hardcoded) | Credential-free `test` job first (deploy `needs` it). Target mismatch → exit 1; `burgonomics-prod` is refused unconditionally (`assert-project.mjs`). Staging never runs the live-key gate (test keys / opt-in mocks, §1e.3). |
+| `deploy-production.yml` | manual dispatch + `production` approval; type `burgonomics-prod` | `firebase.json`, `--project burgonomics-prod` (functions/firestore/storage/both) | Credential-free `test` job first (deploy `needs` it). Target mismatch → exit 1. **Live keys**: `scripts/release/check-live-keys.mjs` exits 1 when `RAZORPAY_KEY_ID`/`RZP_LIVE_KEY_ID` is absent, not `rzp_live_*`, or mock-like, or when `RAZORPAY_KEY_SECRET`/`RAZORPAY_WEBHOOK_SECRET` (or `RZP_LIVE_*` aliases) are absent — no mock success, no deploy. `FIREBASE_SERVICE_ACCOUNT` absent → exit 1. |
+| `deploy-staging.yml` | manual dispatch + `staging` approval; type `burgonomics-7faa8` | `firebase.staging.json`, `--project burgonomics-7faa8` (hardcoded; functions/firestore/storage/both) | Credential-free `test` job first (deploy `needs` it). Target mismatch → exit 1; `burgonomics-prod` is refused unconditionally (`assert-project.mjs`). Staging never runs the live-key gate (test keys / opt-in mocks, §1e.3). |
 | `android-release-aab.yml` | manual dispatch (`app`: customer/partner/both, `ref` default `main`) | Signed AAB artifact per app (no Play upload) | `scripts/release/check-release-secrets.mjs` exits 1 naming each absent `RELEASE_KEYSTORE_BASE64`, `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_PASSWORD`, `RELEASE_KEY_ALIAS` in that app's `android-release-*` environment. No unsigned/debug fallback, no generated keystore. |
 
 Production lane notes: a CI checkout has no `functions/.env` (§2a), so the lane

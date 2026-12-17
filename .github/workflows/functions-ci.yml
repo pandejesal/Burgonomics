@@ -13,10 +13,11 @@
 # WIRE_BORZO/WIRE_BORZO_BOOK env flags which are deliberately NOT set here, so
 # `vitest run` skips them in CI.
 #
-# Firestore-rules emulator lane: a SEPARATE job (round-1 finding G1). The sixteen
-# suites (tests/rules.*.emulator.test.ts, tests/capture.*, tests/fr-checkout.*)
-# are the only proof that the shipped firestore.rules enforces what the app
-# assumes; before this job they ran on one machine and in no CI. The job needs a
+# Firestore-rules emulator lane: a SEPARATE job (round-1 finding G1). The suites
+# named in functions/package.json `test:firestore-rules:all` (tests/rules.*,
+# tests/capture.*, tests/fr-checkout.*) are the only proof that the shipped
+# firestore.rules enforces what the app assumes; before this job they ran on one
+# machine and in no CI. The job needs a
 # JDK for the emulator, installs the `firebase` CLI at a pinned version (it is
 # deliberately not a package dependency), uses demo project ids only, and passes
 # no secrets.
