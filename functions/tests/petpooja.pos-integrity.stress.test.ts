@@ -264,6 +264,7 @@ beforeEach(() => {
   setMockDoc("products/prod_branch_pos_1_7765862", {
     id: "prod_branch_pos_1_7765862",
     branchId: "branch_pos_1",
+    name: "Burger",
     petpoojaItemId: "7765862",
       price: 199,
       inStock: true,
@@ -289,7 +290,9 @@ const seedOrder = (id: string, extra: Record<string, any> = {}) => {
     customerName: "Integrity Customer",
     customerPhone: "+919825000123",
     items: [{ id: "itm_1", productId: "prod_branch_pos_1_7765862", petpoojaItemId: "7765862", name: "Burger", price: 199, quantity: 1 }],
-    pricing: { grandTotal: 208.95, gst: 9.95 },
+    // New-model (ex-GST) order: carries the pricing engine's exclusive stamp
+    // (a legacy row without taxModel is GST-inclusive by definition).
+    pricing: { taxModel: "exclusive", taxInclusive: false, grandTotal: 208.95, gst: 9.95 },
     status: "pending",
     ...extra,
   });

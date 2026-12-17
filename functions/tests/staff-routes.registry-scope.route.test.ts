@@ -32,6 +32,7 @@ const h = vi.hoisted(() => {
     inactive: { uid: "staff_inactive", role: "branch_staff", branchIds: ["branch_b"] },
     demoted: { uid: "staff_demoted", role: "branch_staff", branchIds: ["branch_a"] },
     ghostStaff: { uid: "ghost_staff", role: "branch_staff", branchIds: ["branch_a"] },
+    support1: { uid: "support_1", role: "support", branchIds: [] },
     legacyStoreStaff: { uid: "legacy_store_staff", role: "branch_staff", branchIds: ["branch_a"] },
     dualLegacyStaff: { uid: "dual_legacy_staff", role: "branch_staff", branchIds: ["branch_b"] },
   };
@@ -97,6 +98,13 @@ const h = vi.hoisted(() => {
     where: (field: string, op: string, value: unknown) => query(name).where(field, op, value),
     orderBy: () => query(name),
     get: async () => query(name).get(),
+    // Audit writers (admin_audit_logs) add() a row; model the write so the
+    // dispatch audit assertion can read it back from the same store.
+    add: async (data: any) => {
+      const id = `auto_${docs.size}_${Math.random().toString(36).slice(2, 8)}`;
+      docs.set(`${name}/${id}`, { ...data });
+      return { id };
+    },
   });
 
   const db = {
@@ -216,6 +224,7 @@ function seed() {
     "staff_inactive",
     "staff_demoted",
     "ghost_staff",
+    "support_1",
     "legacy_store_staff",
     "dual_legacy_staff",
     "cust_9",
@@ -231,6 +240,7 @@ function seed() {
   h.docs.set("admins/staff_suspended", { role: "branch_staff", active: false, branchIds: ["branch_b"] });
   h.docs.set("admins/staff_inactive", { role: "branch_staff", active: true, branchIds: ["branch_b"] });
   h.docs.set("admins/staff_demoted", { role: "customer", branchIds: [] });
+  h.docs.set("admins/support_1", { role: "support", active: true, branchIds: [] });
   // Legacy registry row: only the singular store field carries the scope.
   h.docs.set("admins/legacy_store_staff", {
     role: "branch_staff",
@@ -491,11 +501,12 @@ describe("topic routes — subscriptions follow the registry branch scope", () =
       "staffStaleA"
     );
     expect(subscribed.status).toBe(200);
-    expect(subscribed.body.subscribed).toEqual(["branch_branch_b_orders", "tickets_escalated"]);
-    expect(h.subscribeToTopic).toHaveBeenCalledTimes(2);
+    // tickets_escalated is brand/support/regional-scoped: a branch_staff
+    // subscribe is filtered to its own branch topic only.
+    expect(subscribed.body.subscribed).toEqual(["branch_branch_b_orders"]);
+    expect(h.subscribeToTopic).toHaveBeenCalledTimes(1);
     expect(h.subscribeToTopic.mock.calls.map((call) => call[1])).toEqual([
       "branch_branch_b_orders",
-      "tickets_escalated",
     ]);
 
     // Branch switch: the OLD branch topic is no longer in the caller's scope,
@@ -517,8 +528,11 @@ describe("topic routes — subscriptions follow the registry branch scope", () =
       "brandStaleA"
     );
     expect(res.status).toBe(200);
-    expect(res.body.subscribed).toEqual(["branch_branch_b_orders", "tickets_escalated"]);
+    // Registry role is branch_staff now: no stale branch A, and no
+    // cross-branch tickets_escalated audience either.
+    expect(res.body.subscribed).toEqual(["branch_branch_b_orders"]);
     expect(res.body.subscribed).not.toContain("branch_branch_a_orders");
+    expect(res.body.subscribed).not.toContain("tickets_escalated");
   });
 
   it("legacy assignedStoreId registry scope still grants the assigned outlet's topics", async () => {
@@ -528,7 +542,7 @@ describe("topic routes — subscriptions follow the registry branch scope", () =
       "legacyStoreStaff"
     );
     expect(res.status).toBe(200);
-    expect(res.body.subscribed).toEqual(["branch_branch_b_orders", "tickets_escalated"]);
+    expect(res.body.subscribed).toEqual(["branch_branch_b_orders"]);
     expect(res.body.subscribed).not.toContain("branch_branch_a_orders");
   });
 
@@ -539,7 +553,7 @@ describe("topic routes — subscriptions follow the registry branch scope", () =
       "dualLegacyStaff"
     );
     expect(res.status).toBe(200);
-    expect(res.body.subscribed).toEqual(["branch_branch_a_orders", "tickets_escalated"]);
+    expect(res.body.subscribed).toEqual(["branch_branch_a_orders"]);
     expect(res.body.subscribed).not.toContain("branch_branch_b_orders");
   });
 
@@ -621,5 +635,87 @@ describe("topic routes — subscriptions follow the registry branch scope", () =
       "branch_branch_a_tickets",
     ]);
     expect(h.unsubscribeFromTopic).toHaveBeenCalledTimes(2);
+  });
+});
+
+// HTTP topic PUBLISH (POST /notifications/dispatch) must not reuse the
+// subscribe allowlist: branch_staff previously could fan arbitrary
+// title/body/data out to tickets_escalated/superadmins. Publish is now
+// brand/support for globals, own-branch + allowlisted data keys for
+// branch-scoped roles, and every accepted publish is audited (no copy).
+describe("topic dispatch route — publish authorization", () => {
+  const dispatch = (token: string, body: Record<string, unknown>) =>
+    post("/notifications/dispatch", body, token);
+
+  it("branch_staff cannot publish to global escalation topics", async () => {
+    for (const topic of ["tickets_escalated", "regional_managers", "superadmins"]) {
+      const res = await dispatch("staffStaleA", { topic, title: "Hi", body: "All branches paged" });
+      expect(res.status).toBe(403);
+    }
+  });
+
+  it("branch_staff may publish to its registry branch topic with template data only", async () => {
+    // requireAuth replaces role/branchIds from the admins registry, so
+    // staffStaleA's stale branch_a CLAIM grants nothing: registry branch_b
+    // is its publish scope (the same authority subscribe uses).
+    const ok = await dispatch("staffStaleA", {
+      topic: "branch_branch_b_orders",
+      title: "Launch",
+      body: "We are live",
+      data: { type: "NEW_KOT", orderId: "o1", branchId: "branch_b" },
+    });
+    expect(ok.status).toBe(200);
+
+    const staleClaimBranch = await dispatch("staffStaleA", {
+      topic: "branch_branch_a_orders",
+      title: "Launch",
+      body: "We are live",
+    });
+    expect(staleClaimBranch.status).toBe(403);
+
+    const rogueData = await dispatch("staffStaleA", {
+      topic: "branch_branch_b_orders",
+      title: "Launch",
+      body: "We are live",
+      data: { click_action: "https://evil.example/phish" },
+    });
+    expect(rogueData.status).toBe(403);
+  });
+
+  it("support may publish globally with allowlisted data, and the publish is audited without copy", async () => {
+    const res = await dispatch("support1", {
+      topic: "tickets_escalated",
+      title: "Escalation copy must not be audited",
+      body: "Body copy must not be audited either",
+      data: { type: "ticket_escalated", ticketId: "tk_1", branchId: "branch_a" },
+    });
+    expect(res.status).toBe(200);
+
+    const audits = [...h.docs.entries()].filter(([k]) => k.startsWith("admin_audit_logs/"));
+    expect(audits).toHaveLength(1);
+    const row = audits[0][1];
+    expect(row.action).toBe("notification_broadcast_topic_dispatch");
+    expect(row.targetId).toBe("tickets_escalated");
+    expect(row.actorUid).toBe("support_1");
+    const serialized = JSON.stringify(row);
+    expect(serialized).not.toContain("Escalation copy must not be audited");
+    expect(serialized).not.toContain("Body copy must not be audited");
+  });
+
+  it("brand admin may publish to any branch topic; customers are refused by role middleware", async () => {
+    const res = await dispatch("brandStaleA", {
+      topic: "branch_branch_b_tickets",
+      title: "Heads up",
+      body: "Please check tickets",
+      data: { type: "ticket_reminder", ticketId: "tk_2" },
+    });
+    expect(res.status).toBe(200);
+
+    const customer = await dispatch("customer", {
+      topic: "branch_branch_a_orders",
+      title: "Hi",
+      body: "spam",
+    });
+    expect(customer.status).toBe(403);
   });
 });

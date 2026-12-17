@@ -281,8 +281,17 @@ function istMinutesOfDay(now: Date): number {
 
 export function isStorefrontOpen(storefront: any, now: Date = new Date()): boolean | null {
   if (!storefront || typeof storefront !== "object") return null;
-  // A3: the close override wins even when the gate flag reads open.
-  if (storefront.storeStatusOverride === true) return false;
+  // A3: the close override wins even when the gate flag reads open — but only
+  // a STAFF-sourced marker is a staff close. A legacy marker stamped by the
+  // POS itself (`storeStatusSource: "petpooja"`, the same distinction
+  // `staffCloseOverrideInForce` makes) must not hold the outlet closed after
+  // a successful POS reopen set `isOpen: true`; the applied POS update also
+  // clears the marker explicitly.
+  if (
+    storefront.storeStatusOverride === true &&
+    storefront.storeStatusSource !== "petpooja"
+  )
+    return false;
   const flagged = typeof storefront.isOpen === "boolean" ? storefront.isOpen : null;
   if (flagged === false) return false;
   const hours = storefront.hours;

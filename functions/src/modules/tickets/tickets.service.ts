@@ -351,6 +351,12 @@ export interface CreateTicketInput {
     clientAppVersion?: string;
     deviceInfo?: string;
   };
+  /**
+   * Optional client retry key. Same key from the same caller -> the SAME
+   * support_tickets document (a timeout retry cannot create a second ticket).
+   * Absent = legacy random-id behaviour.
+   */
+  idempotencyKey?: string;
 }
 
 export interface ResolveTicketInput {
@@ -472,6 +478,78 @@ function generateTicketNumber(): string {
 }
 
 /**
+ * IDEMPOTENCY (retry-safe customer writes).
+ *
+ * Every customer-write route used to mint its document id from the clock
+ * (`tkt_${Date.now()}_${random}`, `fb_${Date.now()}_${random}`) and `addTicketMessage`
+ * from `crypto.randomUUID()`. A request that COMMITTED but whose response was
+ * lost (client timeout, dropped connection, app killed mid-await) looked
+ * identical to one that never arrived, so the user's retry created a second
+ * ticket / reply / feedback row and (for replies) paged again.
+ *
+ * The client now sends an optional `idempotencyKey` per submission intent and
+ * reuses it across retries. When a key is present the document id is DERIVED:
+ *
+ *     id = `${prefix}_${uid}_${sha256(`${uid}:${key}`).slice(0, 24)}`
+ *
+ * Properties this buys us:
+ * - the uid is inside the hash AND in the id, so the same key sent by two users
+ *   can never converge on one document (no cross-account data leak / denial);
+ * - the id is stable across instances and retries without a ledger collection
+ *   (no extra read on the hot path, no stale-key table to clean up);
+ * - the write becomes a `exists ? read : create` transaction, so concurrent
+ *   duplicates converge on one document instead of one winner + orphans.
+ *
+ * Absent key = legacy behaviour exactly as before (random id, plain set).
+ */
+export const IDEMPOTENCY_KEY_MIN_LENGTH = 8;
+export const IDEMPOTENCY_KEY_MAX_LENGTH = 128;
+const IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9._:-]+$/;
+
+/**
+ * Trim + shape-check a caller-supplied idempotency key. `null` means "no key"
+ * (legacy path). Anything present but malformed is a typed 400 — never silently
+ * dropped, because dropping it would silently disable retry protection.
+ */
+export function normalizeIdempotencyKey(raw: unknown, scope: string): string | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== "string") {
+    throw serviceError("IDEMPOTENCY_KEY_INVALID", `${scope}: idempotencyKey must be a string`, 400);
+  }
+  const key = raw.trim();
+  if (
+    key.length < IDEMPOTENCY_KEY_MIN_LENGTH ||
+    key.length > IDEMPOTENCY_KEY_MAX_LENGTH ||
+    !IDEMPOTENCY_KEY_PATTERN.test(key)
+  ) {
+    throw serviceError(
+      "IDEMPOTENCY_KEY_INVALID",
+      `${scope}: idempotencyKey must be ${IDEMPOTENCY_KEY_MIN_LENGTH}-${IDEMPOTENCY_KEY_MAX_LENGTH} URL-safe characters`,
+      400
+    );
+  }
+  return key;
+}
+
+/**
+ * Deterministic document id for a keyed write. `prefix` keeps the existing id
+ * families (`tkt_…`, `fb_…`, `msg_…`) so operators and tests that filter by
+ * prefix keep working; the trailing digest is what makes a retry converge.
+ */
+export function deriveIdempotentDocId(
+  prefix: "tkt" | "fb" | "msg",
+  uid: string,
+  key: string
+): string {
+  const digest = crypto
+    .createHash("sha256")
+    .update(`${uid}:${key}`)
+    .digest("hex")
+    .slice(0, 24);
+  return `${prefix}_${uid}_${digest}`;
+}
+
+/**
  * Creates a support ticket with auto-assignment to the branch.
  *
  * B5-S1 honesty + abuse rules:
@@ -508,6 +586,27 @@ export async function createTicket(input: CreateTicketInput & { caller?: TicketC
     );
   }
 
+  // IDEMPOTENCY (retry safety). Normalized here so a malformed key is a 400
+  // before any read/write, and the REPLAY short-circuit runs BEFORE the staff,
+  // order-binding and spam guards below: those exist to gate NEW load, and a
+  // replay creates none. Re-running them could also refuse a retry for the
+  // very ticket it is retrying — the spam window would count the doc this key
+  // already wrote. The deterministic id binds the caller's uid into the hash,
+  // so another user's identical key can never resolve to this document.
+  const idempotencyKey = normalizeIdempotencyKey(input.idempotencyKey, "Ticket create");
+  const ticketId = idempotencyKey
+    ? deriveIdempotentDocId("tkt", customerId, idempotencyKey)
+    : `tkt_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+  const ticketRef = db.collection("support_tickets").doc(ticketId);
+  if (idempotencyKey) {
+    const existing = await ticketRef.get();
+    if (existing.exists) {
+      // A retry whose first attempt committed: answer with the SAME ticket.
+      // No second write, no second creation trigger, no second push.
+      return { ...(existing.data() as Record<string, any>), idempotentReplay: true };
+    }
+  }
+
   // STAFF-RAISED TICKETS: the body branch is a write target, not a label. The
   // registry-scoped route caller must hold it; customers keep their existing
   // identity/own-order binding below. The guard is inert for global ticket
@@ -534,7 +633,6 @@ export async function createTicket(input: CreateTicketInput & { caller?: TicketC
 
   await assertTicketSpamGuards(customerId);
 
-  const ticketId = `tkt_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
   const ticketNumber = generateTicketNumber();
   const now = new Date().toISOString();
 
@@ -585,9 +683,45 @@ export async function createTicket(input: CreateTicketInput & { caller?: TicketC
     lastActivityAt: FieldValue.serverTimestamp(),
   };
 
-  await db.collection("support_tickets").doc(ticketId).set(ticketData);
+  if (idempotencyKey) {
+    // Transactional create-if-absent: two concurrent retries of the same intent
+    // converge on ONE document (the loser returns the winner's ticket), so the
+    // `support_tickets` create trigger in modules/notifications/triggers.ts
+    // fires exactly once.
+    const existing = await createTicketIfAbsent(ticketRef, ticketData);
+    if (existing) return { ...existing, idempotentReplay: true };
+  } else {
+    await ticketRef.set(ticketData);
+  }
 
   return { ...ticketData };
+}
+
+/**
+ * Writes `ticketData` only when the deterministic document is still absent, and
+ * returns the document that already existed otherwise.
+ *
+ * Real Firestore always exposes `runTransaction`; a non-Firestore harness gets
+ * a check-then-set fallback (best effort, same as the rest of this service's
+ * optional-transaction paths) so the module still runs under a shim.
+ */
+async function createTicketIfAbsent(
+  ticketRef: FirebaseFirestore.DocumentReference,
+  ticketData: Record<string, any>
+): Promise<Record<string, any> | null> {
+  const txCapable = typeof (db as any).runTransaction === "function";
+  if (txCapable) {
+    return db.runTransaction(async (tx: FirebaseFirestore.Transaction) => {
+      const snap = await tx.get(ticketRef);
+      if (snap.exists) return (snap.data() || {}) as Record<string, any>;
+      tx.set(ticketRef, ticketData);
+      return null;
+    });
+  }
+  const snap = await ticketRef.get();
+  if (snap.exists) return (snap.data() || {}) as Record<string, any>;
+  await ticketRef.set(ticketData);
+  return null;
 }
 
 /**
@@ -639,6 +773,27 @@ interface MessageCommitState {
   ticketNumber?: string;
   branchId?: string;
   tier?: string;
+  /** Set when a keyed retry found the message already stored (replay). */
+  replay?: TicketTimelineEvent;
+}
+
+/**
+ * The stored timeline row with `id`, or null. Timeline is a plain array on the
+ * ticket document (arrayUnion appends), so a keyed retry can recognise its own
+ * previously committed event without a separate idempotency ledger.
+ */
+function findTimelineEvent(
+  ticket: Record<string, any> | undefined,
+  id: string
+): TicketTimelineEvent | null {
+  const timeline = ticket?.timeline;
+  if (!Array.isArray(timeline)) return null;
+  for (const entry of timeline) {
+    if (entry && typeof entry === "object" && (entry as any).id === id) {
+      return entry as TicketTimelineEvent;
+    }
+  }
+  return null;
 }
 
 /**
@@ -752,6 +907,11 @@ export async function addTicketMessage(params: {
    * Absent or "customer" = the normal customer-visible reply.
    */
   visibility?: "customer" | "internal";
+  /**
+   * Optional client retry key. Same key from the same caller -> the SAME stored
+   * timeline message (a retried reply is never posted or pushed twice).
+   */
+  idempotencyKey?: string;
   caller?: TicketCaller;
 }) {
   const { ticketId, text, caller } = params;
@@ -814,14 +974,30 @@ export async function addTicketMessage(params: {
 
   // Stable id for THIS persisted message: the push announces exactly one
   // stored event, so a retried request (or a replayed caller) cannot page the
-  // customer twice for the same message.
-  const messageId = `msg_${crypto.randomUUID()}`;
+  // customer twice for the same message. With a client idempotency key the id
+  // is DERIVED (uid-bound), so a retry lands on the same event instead of
+  // appending a duplicate reply.
+  const idempotencyKey = normalizeIdempotencyKey(params.idempotencyKey, "Ticket message");
+  const messageId = idempotencyKey
+    ? deriveIdempotentDocId("msg", senderId, idempotencyKey)
+    : `msg_${crypto.randomUUID()}`;
 
   // Derived AFTER the visibility check so an unauthorised caller cannot probe
   // profile existence through this path.
   const senderName = await resolveTicketSenderName(senderId, senderRole);
   const eventTimestamp = new Date().toISOString();
   const isInternalNote = visibility === "internal";
+
+  // IDEMPOTENT REPLAY: a keyed retry whose first attempt committed must answer
+  // with the STORED event. Nothing is appended (no duplicate reply), nothing is
+  // pushed (the first attempt already announced this message id), and the
+  // customer-reply alert marker is left exactly as the original write set it
+  // (the scheduler still owns that retry). Only keyed requests look: the legacy
+  // random-id path can never find a match.
+  if (idempotencyKey) {
+    const stored = findTimelineEvent(ticket, messageId);
+    if (stored) return stored;
+  }
 
   // Staff-only notes live in `support_tickets/{ticketId}/staff_notes/{eventId}`
   // (rules: staff read, every client write denied). The parent ticket is
@@ -891,6 +1067,21 @@ export async function addTicketMessage(params: {
           }
         } else {
           assertTicketBranchAccess(caller, liveTicket.branchId, "message tickets");
+        }
+        // Re-check the key on the TRANSACTION-FRESH document: a concurrent
+        // retry of the same key may have committed between the pre-read and
+        // this write. Its stored event is the answer; we write nothing.
+        if (idempotencyKey) {
+          const stored = findTimelineEvent(liveTicket, messageId);
+          if (stored) {
+            return {
+              customerId: liveTicket.customerId,
+              ticketNumber: liveTicket.ticketNumber,
+              branchId: liveTicket.branchId,
+              tier: liveTicket.assignedTo?.tier,
+              replay: stored,
+            } as MessageCommitState;
+          }
         }
         const { payload } = buildTicketMessageWrite({
           liveTicket,
@@ -968,6 +1159,11 @@ export async function addTicketMessage(params: {
       tier: ticket.assignedTo?.tier,
     };
   }
+
+  // A transaction-fresh replay means another attempt of this same key already
+  // committed while we were writing: return that stored event and dispatch
+  // nothing (it was announced by the attempt that actually wrote it).
+  if (committed.replay) return committed.replay;
 
   // Notify AFTER the message is committed — never inside a transaction, and
   // never in a way that can fail the write. Only a VERIFIED staff role pages

@@ -150,8 +150,16 @@ describe("server online draft creation", () => {
     const order = h.docs.get(`orders/${ORDER}`);
     expect(order.items[0].notes).toBe("Toast both sides");
     const captured = { ...order, paymentChannel: "razorpay", paymentStatus: "completed" };
-    const payload = formatPetpoojaOrderPayload(captured, { name: "Surat" }, "PP_B1", "branch_a", ORDER,
-      undefined, [{ posItemId: "PP-1", unitPrice: 100, addons: [] }]);
+    const payload = formatPetpoojaOrderPayload(captured, {
+      name: "Surat",
+      // Captured outlet tax rows: new exclusive-model orders carry food GST
+      // and require matched tax rows (owner decision 2026-12-16).
+      petpoojaTaxes: [
+        { id: "3928", name: "CGST", rate: 2.5 },
+        { id: "3929", name: "SGST", rate: 2.5 },
+      ],
+    }, "PP_B1", "branch_a", ORDER,
+      undefined, [{ posItemId: "PP-1", unitPrice: 100, name: "Burger", addons: [] }]);
     expect(payload.orderinfo.OrderInfo.OrderItem.details[0].description).toBe("Toast both sides");
   });
 
@@ -167,8 +175,16 @@ describe("server online draft creation", () => {
     const order = h.docs.get(orderPath);
     expect(order.items[0].notes).toBe("Toast both sides");
     const captured = { ...order, paymentChannel: "razorpay", paymentStatus: "completed" };
-    const payload = formatPetpoojaOrderPayload(captured, { name: "Surat" }, "PP_B1", "branch_a", body.orderId,
-      undefined, [{ posItemId: "PP-1", unitPrice: 109, addons: [] }]);
+    const payload = formatPetpoojaOrderPayload(captured, {
+      name: "Surat",
+      // Captured outlet tax rows: new exclusive-model orders carry food GST
+      // and require matched tax rows (owner decision 2026-12-16).
+      petpoojaTaxes: [
+        { id: "3928", name: "CGST", rate: 2.5 },
+        { id: "3929", name: "SGST", rate: 2.5 },
+      ],
+    }, "PP_B1", "branch_a", body.orderId,
+      undefined, [{ posItemId: "PP-1", unitPrice: 109, name: "Burger", addons: [] }]);
     expect(payload.orderinfo.OrderInfo.OrderItem.details[0].description).toBe("Toast both sides");
   });
 
@@ -210,7 +226,7 @@ describe("server online draft creation", () => {
     const refreshedId = "ord_quote_refreshed";
     const refreshed = await create({ ...original, orderId: refreshedId, attemptId: "attempt_refreshed_1", deliveryQuoteId: "quote_fresh_123" });
     expect(refreshed.status).toHaveBeenCalledWith(201);
-    await expect(pay(refreshedId)).resolves.toMatchObject({ amountPaise: 28000 });
+    await expect(pay(refreshedId)).resolves.toMatchObject({ amountPaise: 29075 });
     const fenced = await create({ operation: "retire", orderId: refreshedId, attemptId: "attempt_refreshed_1" });
     expect(fenced.json.mock.calls[0][0]).toMatchObject({ code: "DRAFT_PAYMENT_IN_PROGRESS" });
     expect(h.gatewayCreate).toHaveBeenCalledTimes(1);
@@ -219,13 +235,13 @@ describe("server online draft creation", () => {
   it("resolves owner, store, branch, price and coupon in the real handler", async () => {
     const { status, json } = await create(request({ couponCode: "QA20" }));
     expect(status).toHaveBeenCalledWith(201);
-    expect(json.mock.calls[0][0]).toMatchObject({ orderId: ORDER, replayed: false, amountPaise: 9500 });
+    expect(json.mock.calls[0][0]).toMatchObject({ orderId: ORDER, replayed: false, amountPaise: 9975 });
     expect(h.docs.get(`orders/${ORDER}`)).toMatchObject({
       customerId: CUSTOMER, userId: CUSTOMER, branchId: "branch_a", storeId: "s1",
       orderType: "takeaway", fulfillment: "takeaway",
       paymentMethod: "online", paymentStatus: "pending", payment: { method: "online", status: "pending" },
       status: { code: "PLACED" },
-      pricing: { grandTotal: 95, discount: 20 }, totals: { grandTotal: 95, promoDiscount: 20 },
+      pricing: { grandTotal: 99.75, discount: 20 }, totals: { grandTotal: 99.75, promoDiscount: 20 },
       couponCode: "QA20", notes: "No onions",
       onlineDraft: { version: 1, source: "server_online_draft", orderId: ORDER, customerId: CUSTOMER, attemptId: "attempt_online_1" },
     });
@@ -270,7 +286,7 @@ describe("server online draft creation", () => {
     const second = await create(request({ notes: undefined, fulfillmentInstructions: undefined }));
     expect(first.status).toHaveBeenCalledWith(201);
     expect(second.status).toHaveBeenCalledWith(200);
-    expect(second.json.mock.calls[0][0]).toMatchObject({ orderId: ORDER, replayed: true, amountPaise: 11500 });
+    expect(second.json.mock.calls[0][0]).toMatchObject({ orderId: ORDER, replayed: true, amountPaise: 12075 });
     expect([...h.docs.keys()].filter((path) => path.startsWith("orders/"))).toHaveLength(1);
   });
 
@@ -315,7 +331,7 @@ describe("server online draft creation", () => {
     expect(status).toHaveBeenCalledWith(201);
     expect(h.docs.get("orders/ord_online_delivery")).toMatchObject({
       address: { line1: "1 Main", lat: 21.2, lng: 72.8 }, deliveryQuoteId: "quote_12345",
-      pricing: { grandTotal: 165, deliveryFee: 50 },
+      pricing: { grandTotal: 170.75, deliveryFee: 50 },
     });
     expect(h.docs.get("delivery_fee_quotes/quote_12345").usedByOrderId).toBe("ord_online_delivery");
   });
@@ -339,15 +355,15 @@ describe("server online draft creation", () => {
     expect(created.status).toHaveBeenCalledWith(201);
     // 400 food + 15 packaging + 50 courier: Rs.400 is below the outlet's Rs.499.
     expect(h.docs.get(`orders/${orderId}`).pricing).toMatchObject({
-      deliveryFee: 50, freeDeliveryThresholdPaise: 49_900, grandTotal: 465,
+      deliveryFee: 50, freeDeliveryThresholdPaise: 49_900, grandTotal: 485.75,
     });
 
     const paid = await createPaymentOrder({ orderId, customerId: CUSTOMER, orderType: "delivery", items: [] });
     // The charge uses the SAME bound quote threshold as the draft.
     expect(paid.pricing).toMatchObject({
-      deliveryFee: 50, freeDeliveryThresholdPaise: 49_900, grandTotal: 465,
+      deliveryFee: 50, freeDeliveryThresholdPaise: 49_900, grandTotal: 485.75,
     });
-    expect(paid.amountPaise).toBe(46500);
+    expect(paid.amountPaise).toBe(48575);
   });
 
   it("waives delivery above the quote's Rs.499 threshold and records the brand subsidy", async () => {
@@ -360,13 +376,13 @@ describe("server online draft creation", () => {
     }));
     expect(created.status).toHaveBeenCalledWith(201);
     expect(h.docs.get(`orders/${orderId}`).pricing).toMatchObject({
-      deliveryFee: 0, freeDeliveryThresholdPaise: 49_900, grandTotal: 515,
+      deliveryFee: 0, freeDeliveryThresholdPaise: 49_900, grandTotal: 540.75,
       split: { deliverySubsidyPaise: 5000 },
     });
 
     const paid = await createPaymentOrder({ orderId, customerId: CUSTOMER, orderType: "delivery", items: [] });
-    expect(paid.pricing).toMatchObject({ deliveryFee: 0, freeDeliveryThresholdPaise: 49_900, grandTotal: 515 });
-    expect(paid.amountPaise).toBe(51500);
+    expect(paid.pricing).toMatchObject({ deliveryFee: 0, freeDeliveryThresholdPaise: 49_900, grandTotal: 540.75 });
+    expect(paid.amountPaise).toBe(54075);
   });
 
   it("keeps the Rs.300 fallback for a legacy quote with no stored threshold", async () => {
@@ -473,10 +489,10 @@ describe("server draft → real payment handler", () => {
       .rejects.toMatchObject({ code: "ORDER_NOT_PAID" });
     const first = await payment();
     const replay = await payment();
-    expect(first.amountPaise).toBe(9500);
+    expect(first.amountPaise).toBe(9975);
     expect(replay.id).toBe(first.id);
     expect(h.gatewayCreate).toHaveBeenCalledTimes(1);
-    expect(h.docs.get(`orders/${ORDER}`).pricing.grandTotal).toBe(95);
+    expect(h.docs.get(`orders/${ORDER}`).pricing.grandTotal).toBe(99.75);
     await expect(bumpOrderStatus({ orderId: ORDER, status: "preparing", caller: staff }))
       .rejects.toMatchObject({ code: "ORDER_NOT_PAID" });
     h.docs.set(`orders/${ORDER}`, {

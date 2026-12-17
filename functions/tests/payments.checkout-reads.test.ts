@@ -232,11 +232,11 @@ describe("a fresh checkout reads the outlet once", () => {
 
     const result = await createPaymentOrder(request({ idempotencyKey: "k_reads" }));
 
-    // Server-priced amount: 500 food + 22 packaging at branch A.
+    // Server-priced amount: 500 food + 25.00 food GST + 22 packaging + 1.10.
     expect(result.pricing.foodSubtotal).toBe(500);
     expect(result.pricing.packagingFee).toBe(22);
-    expect(result.pricing.grandTotal).toBe(522);
-    expect(result.amountPaise).toBe(52_200);
+    expect(result.pricing.grandTotal).toBe(548.1);
+    expect(result.amountPaise).toBe(54_810);
 
     // The duplicate outlet gate is gone: the storefront document — which only
     // the outlet gate reads — is fetched ONCE (before the change: 2).
@@ -255,7 +255,7 @@ describe("a fresh checkout reads the outlet once", () => {
     // snapshot: the first decides whether we may price at all, the second is
     // what fails the commit when the draft was retired or re-minted meanwhile.
     expect(h.reads[ORDER_PATH]).toBe(2);
-    expect(h.docs[ORDER_PATH].pricing.grandTotal).toBe(522);
+    expect(h.docs[ORDER_PATH].pricing.grandTotal).toBe(548.1);
     expect(h.docs[ORDER_PATH].onlineDraft.paymentStarted).toBe(true);
   });
 });
@@ -307,13 +307,13 @@ describe("the ownership and amount gates did not move", () => {
       })
     );
 
-    expect(result.amountPaise).toBe(52_200);
+    expect(result.amountPaise).toBe(54_810);
     expect(result.pricing.foodSubtotal).toBe(500);
     expect(result.pricing.packagingFee).toBe(22);
     const intent = h.docs["payment_intents/k_tampered"];
-    expect(intent.amountPaise).toBe(52_200);
-    expect(intent.pricing.grandTotal).toBe(522);
-    expect(h.docs[ORDER_PATH].pricing.grandTotal).toBe(522);
+    expect(intent.amountPaise).toBe(54_810);
+    expect(intent.pricing.grandTotal).toBe(548.1);
+    expect(h.docs[ORDER_PATH].pricing.grandTotal).toBe(548.1);
   });
 
   it("refuses a closed outlet and mints nothing", async () => {
@@ -334,7 +334,7 @@ describe("the ownership and amount gates did not move", () => {
     const second = await createPaymentOrder(request({ idempotencyKey: "k_reuse" }));
 
     expect(second.razorpayOrderId).toBe(first.razorpayOrderId);
-    expect(second.amountPaise).toBe(52_200);
+    expect(second.amountPaise).toBe(54_810);
     expect(
       Object.keys(h.docs).filter((path) => path.startsWith("payment_intents/"))
     ).toHaveLength(1);

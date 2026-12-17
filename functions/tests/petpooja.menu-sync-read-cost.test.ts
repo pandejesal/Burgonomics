@@ -348,7 +348,10 @@ describe("menu push — tax census without a per-item row scan", () => {
       ],
     });
 
-    expect(savedDocs[productPath("1001")].petpoojaTaxUnsupported).toBe(false);
+    // Exclusive-GST model: these items carry no `tax_inclusive` (null =
+    // undecodable), so we cannot know they are ex-GST — even the
+    // fully-resolvable 1001 is flagged unsupported.
+    expect(savedDocs[productPath("1001")].petpoojaTaxUnsupported).toBe(true);
     expect(savedDocs[productPath("1001")].petpoojaItemTaxIds).toEqual(["T1", "T2"]);
     expect(savedDocs[productPath("1002")].petpoojaTaxUnsupported).toBe(true);
     expect(savedDocs[productPath("1003")].petpoojaTaxUnsupported).toBe(true);

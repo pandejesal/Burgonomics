@@ -262,6 +262,31 @@ describe("P2 one documented packaging rule", () => {
     expect(withDefault.packagingFee).toBe(15);
   });
 
+  it("R5-F3: a packaging edit is charged at the SAME fee the fees route quotes, despite the cache", async () => {
+    seedBranch(undefined, { packagingFee: 15 });
+    // Warm the 60s branch-config cache with the old fee.
+    const before = await calculateOrderPricing(basket("takeaway"));
+    expect(before.packagingFee).toBe(15);
+
+    // The outlet edits packaging 15 -> 25. No cache clear happens here: the
+    // write is not routed through this process, which is exactly the production
+    // case the 60s cache used to break.
+    savedDocs[`branches/${BRANCH}`].packagingFee = 25;
+
+    // Quote (reads the branch document live) and charge (pricing engine) must
+    // agree inside the cache window.
+    const quote = await resolveCheckoutFees({
+      branchId: BRANCH,
+      storeId: "store_demo",
+      orderType: "takeaway",
+      customerId: "uid_1",
+    });
+    const charge = await calculateOrderPricing(basket("takeaway"));
+    expect(quote.packagingFee).toBe(25);
+    expect(charge.packagingFee).toBe(25);
+    expect(charge.packagingFee).toBe(quote.packagingFee);
+  });
+
   it("uses the branch fallback for a branch with no packaging at all, dining in 0", async () => {
     seedBranch({ ...DOC_PACKAGING, understood: false, applicableOn: "ITEM" }, { packagingFee: 12 });
     const fee = await computePackagingFee({

@@ -308,6 +308,7 @@ describe("Root workflow action pins", () => {
     "functions-ci.yml",
     "customer-emulator-harness-gate.yml",
     "web-e2e.yml",
+    "root-guards.yml",
   ] as const;
   type WorkflowName = (typeof workflows)[number];
 
@@ -443,6 +444,184 @@ describe("Root workflow action pins", () => {
   });
 });
 
+/**
+ * Deploy lanes (deploy-production.yml / deploy-staging.yml): manual +
+ * approval-gated, preceded by a credential-free `test` job the deploy job
+ * needs, with a petpooja_only profile that skips the Razorpay/OTP gates,
+ * writes PETPOOJA_ONLY=true, propagates the Petpooja runtime knobs, mirrors
+ * the runtime PETPOOJA_ENABLED spellings, and ships an explicit Petpooja
+ * function list. Action refs must stay on the reviewed SHAs pinned above.
+ */
+describe("Deploy workflow contracts (production + staging)", () => {
+  const deployWorkflows = ["deploy-production.yml", "deploy-staging.yml"] as const;
+
+  const readDeployWorkflow = (name: (typeof deployWorkflows)[number]): string => {
+    for (const file of [
+      path.resolve(process.cwd(), "..", ".github", "workflows", name),
+      path.resolve(__dirname, "..", "..", ".github", "workflows", name),
+    ]) {
+      if (fs.existsSync(file)) {
+        return fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n");
+      }
+    }
+    throw new Error(`${name} not found from the functions test cwd`);
+  };
+
+  const vettedDeployPins: Record<string, string> = {
+    "actions/checkout": "11d5960a326750d5838078e36cf38b85af677262",
+    "actions/setup-node": "49933ea5288caeca8642d1e84afbd3f7d6820020",
+  };
+
+  for (const name of deployWorkflows) {
+    const yml = readDeployWorkflow(name);
+
+    it(`${name} offers the petpooja_only profile input`, () => {
+      expect(yml).toMatch(/\n {6}petpooja_only:\n/);
+      expect(yml).toContain("PETPOOJA_ONLY=true");
+    });
+
+    it(`${name} gates the deploy job behind a credential-free test job`, () => {
+      expect(yml).toMatch(/\n {2}test:\n/);
+      expect(yml).toMatch(/\n {4}needs: test\n/);
+      const testJob = yml.slice(yml.indexOf("\n  test:\n"), yml.indexOf("\n  deploy-"));
+      expect(testJob).not.toContain("${{ secrets.");
+      expect(testJob).toContain("tests/env.deploy-guards.test.ts");
+    });
+
+    it(`${name} propagates the Petpooja runtime knobs + alert webhooks into functions/.env`, () => {
+      for (const knob of [
+        "PETPOOJA_WEBHOOK_TOKENS",
+        "PETPOOJA_STOCK_PUSH_ENABLED",
+        "PETPOOJA_REQUIRE_REPLAY_HEADERS",
+        "SLACK_DEV_WEBHOOK_URL",
+        "DISCORD_DEV_WEBHOOK_URL",
+      ]) {
+        expect(yml, knob).toContain(knob);
+      }
+    });
+
+    it(`${name} accepts the runtime PETPOOJA_ENABLED spellings`, () => {
+      expect(yml).toContain("true|1|yes|on)");
+      expect(yml).toContain("false|0|no|off");
+    });
+
+    it(`${name} petpooja_only deploy ships the explicit Petpooja function list only`, () => {
+      for (const fn of [
+        "functions:api",
+        "functions:retryPetpoojaOrders",
+        "functions:retryPetpoojaOrderCancels",
+        "functions:alertPendingPetpoojaOrders",
+        "functions:restoreSoldOutItems",
+      ]) {
+        expect(yml, fn).toContain(fn);
+      }
+      // The hourly vendor-pull menu sync is pending a vendor decision and
+      // must never ride the petpooja_only list.
+      expect(yml).not.toContain("functions:hourlyPetpoojaMenuSync");
+    });
+
+    it(`${name} pins every actions/* ref to the reviewed SHAs`, () => {
+      const uses = [
+        ...yml.matchAll(
+          /^[ \t]*(?:-[ \t]+)?uses:[ \t]*(\S+)[ \t]*(?:#[ \t]*(.*?))?[ \t]*$/gm,
+        ),
+      ].map((m) => ({ ref: m[1], comment: (m[2] ?? "").trim() }));
+      expect(uses.length, `${name} official action uses`).toBeGreaterThan(0);
+      for (const use of uses) {
+        const at = use.ref.lastIndexOf("@");
+        const action = use.ref.slice(0, at);
+        const sha = use.ref.slice(at + 1);
+        expect(sha, `${name}: ${action} ref`).toMatch(/^[0-9a-f]{40}$/);
+        expect(use.comment, `${name}: ${action} needs a leading "# vN" comment`).toMatch(
+          /^v\d+\b/,
+        );
+        const vetted = vettedDeployPins[action];
+        if (vetted) {
+          expect(sha, `${name}: ${action}`).toBe(vetted);
+        }
+      }
+    });
+  }
+
+  it("production skips the live Razorpay gate only under petpooja_only", () => {
+    const yml = readDeployWorkflow("deploy-production.yml");
+    expect(yml).toContain("!inputs.petpooja_only");
+  });
+
+  /**
+   * Round-7 finding W1-R7-F8: the staging writer accepted
+   * PETPOOJA_ENABLED=true with no endpoint URLs, while production failed closed.
+   * An enabled bridge with no menu/order/cancel URL only fails later, per call.
+   */
+  it("both lanes fail closed when an enabled Petpooja bridge has no endpoint URLs", () => {
+    for (const name of deployWorkflows) {
+      const yml = readDeployWorkflow(name);
+      expect(yml, `${name}: missing-urls accumulator`).toContain('missing_urls=""');
+      for (const url of [
+        "PETPOOJA_MENU_URL",
+        "PETPOOJA_ORDER_URL",
+        "PETPOOJA_CANCEL_URL",
+        "PETPOOJA_STOCK_URL",
+      ]) {
+        expect(yml, `${name}: ${url} not in the missing-urls gate`).toContain(url);
+      }
+      expect(yml, `${name}: no refusal message`).toMatch(
+        /URL secret\(s\) absent|live URL secret\(s\) absent/,
+      );
+    }
+  });
+
+  /**
+   * Round-7 finding W1-R7-F13: storage.rules was in firebase.json but not
+   * reachable from the production lane's deploy_scope.
+   */
+  it("production offers an explicit storage scope that deploys only storage", () => {
+    const yml = readDeployWorkflow("deploy-production.yml");
+    expect(yml).toMatch(/\n {10}- storage\n/);
+    expect(yml).toContain(
+      "firebase deploy --config firebase.json --project burgonomics-prod --only storage",
+    );
+  });
+});
+
+/**
+ * Round-7 finding W1-R7-F4: the root guard suites (deploy-config contract,
+ * rollout preflight, hosting validator, store-listing/privacy parity, staff
+ * audit, shared pricing parity) ran nowhere in CI. `root-guards.yml` is the
+ * credential-free lane; it must stay read-only, run `npm test`, and check the
+ * app repos out at `main` for the parity suites that read them.
+ */
+describe("Root guard suites workflow", () => {
+  const yml = fs
+    .readFileSync(
+      path.resolve(process.cwd(), "..", ".github", "workflows", "root-guards.yml"),
+      "utf8",
+    )
+    .replace(/\r\n/g, "\n");
+
+  it("exists as a credential-free job with no deploy steps", () => {
+    expect(yml).toMatch(/\n {2}guard-suites:\n/);
+    expect(yml).not.toContain("${{ secrets.");
+    expect(yml).not.toMatch(/firebase deploy/);
+  });
+
+  it("runs the root aggregate and the shared parity suite", () => {
+    expect(yml).toContain("run: npm test");
+    expect(yml).toContain("npm test --prefix shared");
+  });
+
+  it("checks both app repos out at main for the parity suites", () => {
+    for (const [repository, dir] of APP_SOURCES) {
+      const at = yml.indexOf(`repository: ${repository}`);
+      expect(at, `${repository} checkout`).toBeGreaterThan(-1);
+      const block = yml.slice(at, at + 400);
+      expect(block, `${repository} ref`).toContain("ref: main");
+      expect(block, `${repository} path`).toContain(`path: ${dir}`);
+      expect(block, `${repository} credentials`).toContain("persist-credentials: false");
+    }
+  });
+});
+
 /** Deploy-bundle hygiene: transient probes must not ride along with the bundle. */
 describe("Functions deploy bundle config", () => {
   const config = JSON.parse(
@@ -456,5 +635,17 @@ describe("Functions deploy bundle config", () => {
     }
     expect(ignore).not.toContain("**/.*");
     expect(ignore.some((pattern) => pattern.startsWith("!"))).toBe(false);
+  });
+
+  /**
+   * Round-7 finding W1-R7-F11: `functions.ignore` keeps the dotenv file out of
+   * the uploaded source bundle; the CLI reads it locally and injects the values.
+   * Deleting these entries to "make the deploy see the env" would ship secrets.
+   */
+  it("keeps the dotenv ignore entries (env is CLI-injected, never uploaded)", () => {
+    for (const pattern of [".env*", "**/.env*"]) {
+      expect(ignore, `${pattern} was removed from functions.ignore`).toContain(pattern);
+    }
+    expect(config.functions[0]).toHaveProperty("//env-ignore");
   });
 });

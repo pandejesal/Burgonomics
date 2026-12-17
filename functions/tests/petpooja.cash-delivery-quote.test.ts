@@ -198,6 +198,7 @@ beforeEach(() => {
   savedDocs["products/l1"] = {
     id: "l1",
     branchId: BRANCH,
+    name: "Burger",
     price: 235,
     inStock: true,
     petpoojaItemId: "101",

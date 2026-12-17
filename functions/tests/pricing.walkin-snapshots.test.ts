@@ -1,5 +1,12 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { brandCommissionForNetFood } from "../src/modules/payments/brandCommission";
+import { brandCommissionForPreGstNetFood } from "../src/modules/payments/brandCommission";
+
+// This suite exercises the redemption math; the launch switch is enabled
+// explicitly so `computeSnapshotPricing` applies the discount under test.
+// Production leaves it unset — see loyalty.redeem.test.ts for the gate.
+vi.hoisted(() => {
+  process.env.GRILL_COINS_REDEMPTION_ENABLED = "true";
+});
 
 /**
  * Snapshot pricing seam — R1 walk-in scope (takeaway / dine-in, simple
@@ -227,12 +234,17 @@ function snapshotInput(
 /** Fields the walk-in transaction persists as money — the parity surface. */
 function money(result: any) {
   return {
+    taxModel: result.taxModel,
+    taxInclusive: result.taxInclusive,
     foodSubtotal: result.foodSubtotal,
     packagingFee: result.packagingFee,
     deliveryFee: result.deliveryFee,
     gst: result.gst,
+    foodGst: result.foodGst,
+    packagingGst: result.packagingGst,
     cgst: result.cgst,
     sgst: result.sgst,
+    lineSnapshots: result.lineSnapshots,
     discount: result.discount,
     loyaltyDiscount: result.loyaltyDiscount,
     grandTotal: result.grandTotal,
@@ -258,7 +270,7 @@ beforeEach(() => {
 });
 
 describe("snapshot pricing — parity with the live engine", () => {
-  it("matches the engine for a takeaway basket (inclusive GST, packaging, split)", async () => {
+  it("matches the engine for a takeaway basket (exclusive GST, packaging, split)", async () => {
     const items = [line("prod_hero", { quantity: 2 })];
     const engine = await calculateOrderPricing({
       items,
@@ -271,9 +283,11 @@ describe("snapshot pricing — parity with the live engine", () => {
     expect(snapshot.foodSubtotal).toBe(198);
     expect(snapshot.packagingFee).toBe(15);
     expect(snapshot.deliveryFee).toBe(0);
-    // Menu prices are GST-inclusive: 198·5/105, never added on top.
-    expect(snapshot.gst).toBe(9.43);
-    expect(snapshot.grandTotal).toBe(213);
+    // Exclusive: 5% ADDED on food (9.90) and packaging (0.75).
+    expect(snapshot.foodGst).toBe(9.9);
+    expect(snapshot.packagingGst).toBe(0.75);
+    expect(snapshot.gst).toBe(10.65);
+    expect(snapshot.grandTotal).toBe(223.65);
     expect(snapshot.pricingDegraded).toBe(false);
   });
 
@@ -290,7 +304,8 @@ describe("snapshot pricing — parity with the live engine", () => {
 
     expect(money(snapshot)).toEqual(money(engine));
     expect(snapshot.packagingFee).toBe(0);
-    expect(snapshot.grandTotal).toBe(249);
+    // 249 + 5% food GST (12.45); no packaging, no delivery.
+    expect(snapshot.grandTotal).toBe(261.45);
   });
 
   it("matches the engine for a delivery with a server courier quote", async () => {
@@ -309,7 +324,7 @@ describe("snapshot pricing — parity with the live engine", () => {
     expect(money(snapshot)).toEqual(money(engine));
     expect(snapshot.deliveryFee).toBe(35);
     expect(snapshot.split.courierFeePaise).toBe(3500);
-    const commission = brandCommissionForNetFood(24_900);
+    const commission = brandCommissionForPreGstNetFood(24_900);
     expect(snapshot.split.branchTransferPaise).toBe(
       Math.round(snapshot.grandTotal * 100) - 3500 - commission.totalPaise
     );
@@ -329,8 +344,9 @@ describe("snapshot pricing — parity with the live engine", () => {
 
     expect(money(snapshot)).toEqual(money(engine));
     expect(snapshot.discount).toBe(80); // 10% of 996 = 99.6, capped at 80
-    expect(snapshot.gst).toBe(43.62);
-    expect(snapshot.grandTotal).toBe(931); // 916 + 15, GST inside the 916
+    // Net food 916 (pre-GST): food GST 45.80 + packaging GST 0.75 = 46.55.
+    expect(snapshot.gst).toBe(46.55);
+    expect(snapshot.grandTotal).toBe(977.55); // 916 + 46.55 + 15
   });
 
   it("matches the engine for loyalty redemption (20% cap)", async () => {
@@ -346,7 +362,8 @@ describe("snapshot pricing — parity with the live engine", () => {
     );
 
     expect(money(snapshot)).toEqual(money(engine));
-    expect(snapshot.loyaltyDiscount).toBe(20);
+    // 20% of Rs.99 = Rs.19.80 exactly (paise cap, not a rupee-rounded Rs.20).
+    expect(snapshot.loyaltyDiscount).toBe(19.8);
   });
 
   it("matches the engine when Petpooja packaging is understood (ORDER charge)", async () => {
@@ -396,7 +413,7 @@ describe("snapshot pricing — parity with the live engine", () => {
       Math.round(snapshot.grandTotal * 100)
     );
     expect(snapshot.split.courierFeePaise).toBe(0);
-    const commission = brandCommissionForNetFood(Math.round(3 * 249 * 100));
+    const commission = brandCommissionForPreGstNetFood(Math.round(3 * 249 * 100));
     expect(snapshot.split.branchTransferPaise).toBe(
       snapshot.split.totalAmountPaise - commission.totalPaise
     );

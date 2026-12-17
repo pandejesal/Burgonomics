@@ -291,15 +291,16 @@ describe("finding 1 — coupon checkout persists its gateway binding", () => {
   it("leaves a readable payment_intents doc with the exact gateway order id", async () => {
     const result = await createPaymentOrder(request());
 
-    // ₹500 food - ₹100 coupon + ₹22 packaging = ₹422.
-    expect(result.amountPaise).toBe(42_200);
+    // ₹500 pre-GST food - ₹100 coupon = ₹400 net + 5% GST ₹20; ₹22 packaging +
+    // 5% GST ₹1.10 → ₹443.10.
+    expect(result.amountPaise).toBe(44_310);
     expect(result.razorpayOrderId).toMatch(/^order_mock_/);
 
     const intent = h.docs.get(`payment_intents/${KEY}`);
     expect(intent).toBeDefined();
     expect(intent).toMatchObject({
       razorpayOrderId: result.razorpayOrderId,
-      amountPaise: 42_200,
+      amountPaise: 44_310,
       orderId: ORDER,
       customerId: UID,
     });
@@ -349,7 +350,7 @@ describe("finding 1 — coupon checkout persists its gateway binding", () => {
     const second = await createPaymentOrder(request());
 
     expect(second.razorpayOrderId).not.toBe(first.razorpayOrderId);
-    expect(second.amountPaise).toBe(42_200);
+    expect(second.amountPaise).toBe(44_310);
     const intent = h.docs.get(`payment_intents/${KEY}`);
     expect(intent.razorpayOrderId).toBe(second.razorpayOrderId);
     expect(intent.supersedes).toBe(first.razorpayOrderId);

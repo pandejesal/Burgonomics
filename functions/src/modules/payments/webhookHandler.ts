@@ -13,6 +13,7 @@ import { applyRefundToMonthlyFee } from "./monthlyFee";
 import { deliverCaptureRecoveryAlert, queueRefundCorrectionInTx, repairSettlementCaptureInTx } from "./settlementCaptureRecovery";
 import { settlementCaptureStamp, providerCapturedAtMs, isProviderConfirmedCapture, processedRefundMap, withoutProcessedRefund } from "../settlements/settlementMath";
 import { releaseFailedRefund, announceFailedRefund } from "./refundFailureRelease";
+import { posSyncQueueFields } from "./posSyncQueue";
 import { dispatchCustomerAccountNotification } from "../tickets/supportNotifications";
 
 /**
@@ -352,34 +353,12 @@ export function webhookConfirmSettlementFields(_freshOrder: any): Record<string,
  * acceptance already owns: a `synced` order must not be dragged back into the
  * lane by a duplicate `order.paid`, and a dead-lettered (`failed`) or
  * reconciliation-parked row must not be requeued behind the operator's back.
+ *
+ * The pure helper itself lives in `./posSyncQueue` (shared verbatim with the
+ * verify-confirm, server-cash-create and cash-accept lanes); this export is
+ * the name this handler and its tests have always used.
  */
-export function webhookConfirmPosSyncFields(freshOrder: any): Record<string, any> {
-  if (!freshOrder || typeof freshOrder !== "object") return {};
-  if (freshOrder.petpoojaOrderId || freshOrder.petpoojaAcceptedNoId) return {};
-  if (freshOrder.petpoojaAmbiguousProcessing === true) return {};
-  const status = typeof freshOrder.petpoojaStatus === "string" ? freshOrder.petpoojaStatus : "";
-  if (
-    status === "processing" ||
-    status === "synced" ||
-    status === "reconciliation_required" ||
-    status === "blocked_configuration" ||
-    status === "pending_configuration" ||
-    status === "failed" ||
-    status === "not_applicable"
-  ) {
-    return {};
-  }
-  // `accepted_unconfirmed` is a RECORDED POS acceptance (the relay acked without
-  // a usable id) — `hasRecordedPosAcceptance` treats it as real POS knowledge, so
-  // requeueing it here would risk a second ticket at the outlet.
-  if (
-    status === "accepted_unconfirmed" ||
-    freshOrder.petpoojaSyncStatus === "accepted_unconfirmed"
-  ) {
-    return {};
-  }
-  return { petpoojaStatus: "pending_retry", petpoojaSyncStatus: "pending_retry" };
-}
+export const webhookConfirmPosSyncFields = posSyncQueueFields;
 
 /**
  * Money-evidence markers that make "No money was charged" unsafe copy on a
@@ -995,6 +974,10 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
         // an earlier order.paid overstated (order total / order creation time
         // written as capture truth). Same-payment + lower actual amount (or a
         // different payment created_at) is a correction, not a new mismatch.
+        // NOTE: "correction" describes WHERE the number came from, never a pass
+        // on the amount gate — the corrected amount still has to equal the
+        // order's stored total below or the delivery parks
+        // (`confirm_amount_correction_mismatch`), never CONFIRMs.
         const recordedPaymentIdOnOrder =
           orderData?.payment?.razorpayPaymentId ??
           orderData?.["payment.razorpayPaymentId"] ??
@@ -1173,15 +1156,29 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
             razorpayPaymentId: razorpayPaymentId || paymentEntity?.id || null,
           });
         } else if (
-          !isCaptureCorrection &&
           storedPaise !== null &&
           capturedPaise !== null &&
           capturedPaise !== storedPaise
         ) {
+          // A CORRECTION is not a licence to skip reconciliation. The same-payment
+          // / lower-amount / different-created_at recognition above only says
+          // "this delivery is telling us the REAL capture for a payment we
+          // already recorded" — it says nothing about the capture matching what
+          // the order is owed. Gating this branch on `!isCaptureCorrection` let
+          // a corrected capture of ANY lower amount fall through to CONFIRM,
+          // recording an underpaid order as paid and ringing the kitchen. A
+          // correction therefore reconciles against the stored total exactly
+          // like any other capture: equal amount confirms, anything else parks
+          // with its own reason (never CONFIRM, never queue a KOT).
+          const correctionReason = isCaptureCorrection
+            ? "confirm_amount_correction_mismatch"
+            : "confirm_amount_mismatch";
           await captureErrorSnapshot({
             source: "payments",
             severity: "high",
-            message: `Webhook ${event} amount mismatch for order ${orderId}: captured ${capturedPaise} paise vs priced ${storedPaise} — refusing CONFIRM, parked for review`,
+            message: isCaptureCorrection
+              ? `Webhook ${event} capture correction for order ${orderId}: corrected ${capturedPaise} paise does not match priced ${storedPaise} — refusing CONFIRM, parked for review`
+              : `Webhook ${event} amount mismatch for order ${orderId}: captured ${capturedPaise} paise vs priced ${storedPaise} — refusing CONFIRM, parked for review`,
             orderId,
             razorpayPaymentId: razorpayPaymentId || undefined,
           });
@@ -1194,15 +1191,16 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
               currency: paymentEntity?.currency || "INR",
               claimedOrderId: orderId,
               expectedAmount: storedPaise / 100,
+              ...(isCaptureCorrection ? { captureCorrection: true } : {}),
               receivedAt: FieldValue.serverTimestamp(),
               status: "needs_review",
-              reason: "confirm_amount_mismatch",
+              reason: correctionReason,
             },
             { merge: true }
           );
           await markOrderReconciliation(orderRef, {
             state: "payment_review",
-            reason: "confirm_amount_mismatch",
+            reason: correctionReason,
             razorpayPaymentId: razorpayPaymentId || paymentEntity?.id || null,
           });
         } else if (storedPaise === null && !isCaptureCorrection) {

@@ -154,12 +154,14 @@ describe("staff notification channel cleanup", () => {
   });
 
   it("derives stale topics for a demotion to customer", () => {
+    // tickets_escalated is brand/support/regional-scoped now, so a previous
+    // branch_owner scope never justified it — only its branch topics go stale.
     expect(
       staleStaffTopics(
         { role: "branch_owner", branchIds: ["b1"] },
         { role: "customer", branchIds: ["b1"] }
       ).sort()
-    ).toEqual(["branch_b1_orders", "branch_b1_tickets", "tickets_escalated"]);
+    ).toEqual(["branch_b1_orders", "branch_b1_tickets"]);
   });
 
   it("derives only the dropped branch topics on a scope reduction", () => {
@@ -176,8 +178,9 @@ describe("staff notification channel cleanup", () => {
       { role: "brand_owner", branchIds: [], isBrandAdmin: true },
       { role: "branch_staff", branchIds: [] }
     );
-    // Still staff, so tickets_escalated stays justified; only the brand tier goes.
-    expect(stale.sort()).toEqual(["regional_managers", "superadmins"]);
+    // A demotion to branch_staff loses the whole brand tier INCLUDING the
+    // cross-branch tickets_escalated audience (brand/support/regional only).
+    expect(stale.sort()).toEqual(["regional_managers", "superadmins", "tickets_escalated"]);
   });
 
   it("unsubscribes every token from the released topics and detaches it", async () => {
@@ -197,10 +200,10 @@ describe("staff notification channel cleanup", () => {
     expect(h.docs["device_tokens/tokA"]).toBeUndefined();
     expect(h.docs["device_tokens/tokB"]).toBeUndefined();
     expect(h.docs["users/u1"].fcmTokens).toEqual([]);
-    // 3 topics x 2 tokens.
-    expect(h.unsubscribeCalls).toHaveLength(6);
+    // 2 branch topics x 2 tokens (branch_owner never held tickets_escalated).
+    expect(h.unsubscribeCalls).toHaveLength(4);
     expect(new Set(h.unsubscribeCalls.map((c) => c.topic))).toEqual(
-      new Set(["branch_b1_orders", "branch_b1_tickets", "tickets_escalated"])
+      new Set(["branch_b1_orders", "branch_b1_tickets"])
     );
   });
 
@@ -220,7 +223,7 @@ describe("staff notification channel cleanup", () => {
     h.docs["device_tokens/tokA"] = { userId: "u1" };
     h.docs["device_tokens/tokB"] = { userId: "u1" };
     h.docs["users/u1"] = { fcmTokens: ["tokA", "tokB"] };
-    h.state.failTopics.add("tickets_escalated");
+    h.state.failTopics.add("branch_b1_orders");
 
     const result = await releaseStaffNotificationChannels({
       uid: "u1",

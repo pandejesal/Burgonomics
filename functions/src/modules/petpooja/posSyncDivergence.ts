@@ -46,6 +46,10 @@ import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 import { assertBranchAccess, type StaffCaller } from "../../core/middleware";
 import { isSafeDocId } from "../../core/security";
+// NOTE: the product availability derivation below deliberately mirrors
+// `effectiveStockValue` (modules/products/stockVersionTrigger) instead of
+// importing it — that module registers a Firestore trigger at import time,
+// which this ledger module must not drag into every route that reads it.
 
 /** Top-level collection holding one row per diverged (outlet, POS item). */
 export const POS_SYNC_DIVERGENCE_COLLECTION = "pos_sync_divergences";
@@ -56,6 +60,15 @@ export const POS_SYNC_DIVERGENCE_COLLECTION = "pos_sync_divergences";
  * than at every reader.
  */
 export const MAX_POS_DIVERGENCE_ERROR_CHARS = 300;
+
+/**
+ * Clock-skew allowance for a client-supplied `attemptedAtMs` (#16). A device
+ * clock slightly ahead of the server is normal; a stamp further in the
+ * future than this is clamped to server-now so it cannot poison the
+ * idempotency watermark (a far-future stamp would make every later genuine
+ * attempt look "already counted" forever).
+ */
+export const POS_DIVERGENCE_ATTEMPT_SKEW_MS = 5 * 60 * 1000;
 
 /** One row of the server ledger, as the Partner app consumes it. */
 export interface PosSyncDivergenceRecord {
@@ -72,6 +85,13 @@ export interface PosSyncDivergenceRecord {
   lastError?: string;
   /** Epoch ms of the newest counted attempt (idempotency watermark). */
   lastAttemptAtMs?: number;
+  /**
+   * Desired-state generation (#16): starts at 1 and increments ONLY when
+   * `wantInStock` changes. Resolve can CAS on it so a device clearing an old
+   * want cannot delete a row whose target state has since flipped. Legacy
+   * rows written before this field existed read as generation 1.
+   */
+  generation?: number;
 }
 
 export interface ReportPosSyncDivergenceInput {
@@ -97,6 +117,25 @@ export interface ReportPosSyncDivergenceResult {
   created: boolean;
   /** This call changed nothing (an idempotent replay). */
   reused: boolean;
+  /** Desired-state generation of the row after this call (see PosSyncDivergenceRecord). */
+  generation: number;
+}
+
+export interface ResolvePosSyncDivergenceInput {
+  branchId: string;
+  itemId: string;
+  /**
+   * CAS guard (#16): when present, the row is deleted ONLY if its current
+   * `wantInStock` still equals this. A mismatch returns `cleared: false` +
+   * `stale: true` instead of deleting another device's newer divergence.
+   */
+  wantInStock?: boolean;
+  /**
+   * CAS guard (#16): when present, the row is deleted ONLY if its current
+   * generation still equals this (the generation the caller observed when it
+   * decided the POS had accepted the push).
+   */
+  generation?: number;
 }
 
 export interface ResolvePosSyncDivergenceResult {
@@ -104,6 +143,15 @@ export interface ResolvePosSyncDivergenceResult {
   itemId: string;
   /** The row existed and was removed. False for an idempotent replay. */
   cleared: boolean;
+  /**
+   * True when a CAS guard (want/generation) did not match, so nothing was
+   * deleted. Absent on every non-CAS path (back-compatible response shape).
+   */
+  stale?: boolean;
+  /** The row's current want, present only when `stale` (so callers can re-decide). */
+  wantInStock?: boolean;
+  /** The row's current generation, present only when `stale`. */
+  generation?: number;
 }
 
 /**
@@ -155,6 +203,158 @@ function conflictError(message: string): Error {
   return err;
 }
 
+function unknownProductError(branchId: string, itemId: string): Error {
+  const err: any = new Error(
+    `No product for branch ${branchId} item ${itemId} — refusing divergence report for an unknown POS item`
+  );
+  err.statusCode = 400;
+  err.code = "POS_DIVERGENCE_UNKNOWN_PRODUCT";
+  return err;
+}
+
+function productMismatchError(message: string): Error {
+  const err: any = new Error(message);
+  err.statusCode = 409;
+  err.code = "POS_DIVERGENCE_PRODUCT_MISMATCH";
+  return err;
+}
+
+/** Desired-state generation of a stored row; legacy rows (no field) read as 1. */
+function generationField(raw: unknown): number {
+  const n = numberField(raw);
+  return n >= 1 ? Math.floor(n) : 1;
+}
+
+/**
+ * The product's effective availability under the AND rule (mirrors
+ * `effectiveStockValue` in stockVersionTrigger): `undefined` when no flag is
+ * a boolean (nothing asserted — the client's want then stands uncontradicted).
+ */
+function deriveWantInStock(product: any): boolean | undefined {
+  const values = [product?.inStock, product?.isAvailable, product?.available];
+  if (!values.some((value) => typeof value === "boolean")) return undefined;
+  return values.every((value) => value !== false);
+}
+
+/**
+ * Server-side product validation (#16): a divergence report is only as
+ * trustworthy as the product it names, and the client supplies BOTH ids — so
+ * the server derives them instead:
+ *   - `productId` is DERIVED as `prod_{branchId}_{itemId}` (the canonical
+ *     menu-sync doc id). The client-supplied spelling is accepted only as a
+ *     fallback for legacy docs minted under another id, and only when the
+ *     canonical doc does not exist.
+ *   - the product must exist, belong to this branch, and name this POS item;
+ *   - when the product asserts a stock state, the reported `wantInStock`
+ *     must equal it (a report is born from a local toggle that landed BEFORE
+ *     the failed push, so a contradiction means a forged or stale report).
+ * Returns the DERIVED productId to store. Store-read failures propagate
+ * (fail closed: an unreadable catalog must not accept reports).
+ */
+/** Pure product/want validation over one already-read product doc (#3). */
+function validateDivergenceProductData(
+  data: any,
+  productId: string,
+  input: {
+    branchId: string;
+    itemId: string;
+    productId?: string;
+    wantInStock: boolean;
+  }
+): void {
+  if (!data || typeof data !== "object") {
+    throw unknownProductError(input.branchId, input.itemId);
+  }
+  if (input.productId && input.productId !== productId) {
+    throw productMismatchError(
+      `productId ${input.productId} does not match the derived product ${productId} for branch ${input.branchId} item ${input.itemId}`
+    );
+  }
+  if (data.branchId !== input.branchId) {
+    throw productMismatchError(
+      `product ${productId} belongs to branch ${String(data.branchId)}, not ${input.branchId} — refusing cross-branch divergence report`
+    );
+  }
+  const vendorItemId = data.petpoojaItemId ?? data.itemId;
+  if (
+    vendorItemId !== undefined &&
+    vendorItemId !== null &&
+    String(vendorItemId) !== String(input.itemId)
+  ) {
+    throw productMismatchError(
+      `product ${productId} names POS item ${String(vendorItemId)}, not ${input.itemId} — refusing mismatched divergence report`
+    );
+  }
+  const derivedWant = deriveWantInStock(data);
+  if (derivedWant !== undefined && derivedWant !== input.wantInStock) {
+    throw productMismatchError(
+      `wantInStock ${input.wantInStock} contradicts product ${productId} availability (${derivedWant}) — the local toggle this report describes has not landed or a newer toggle superseded it`
+    );
+  }
+}
+
+/**
+ * TRANSACTIONAL product read + validation (#3 race fix): the product doc is
+ * read through the SAME transaction that writes the divergence row, and the
+ * wanted state is derived from that fresh read. A toggle landing between a
+ * report's arrival and its commit is therefore seen by the validation that
+ * gates the write — a stale want/generation can no longer persist, and a
+ * report that was stale out-of-transaction but becomes correct by commit
+ * time is judged at commit time. All reads precede any write (Firestore
+ * transaction rule), including the legacy-alt-id fallback read.
+ */
+async function loadAndValidateDivergenceProductTx(
+  tx: any,
+  input: {
+    branchId: string;
+    itemId: string;
+    productId?: string;
+    wantInStock: boolean;
+  }
+): Promise<{ productId: string }> {
+  const canonicalId = `prod_${input.branchId}_${input.itemId}`;
+  const canonicalRef = db.collection("products").doc(canonicalId);
+  const canonicalSnap = await tx.get(canonicalRef);
+  let productId = canonicalId;
+  let data: any = canonicalSnap?.exists ? canonicalSnap.data() : undefined;
+  if (!data && input.productId && input.productId !== canonicalId) {
+    // Legacy doc minted under a non-canonical id (e.g. a renumbered POS
+    // item): the client-named doc is the only candidate left.
+    const altRef = db.collection("products").doc(input.productId);
+    const altSnap = await tx.get(altRef);
+    if (altSnap?.exists) {
+      data = altSnap.data();
+      productId = input.productId;
+    }
+  }
+  validateDivergenceProductData(data, productId, input);
+  return { productId };
+}
+
+/**
+ * Advisory collision pre-check (#16): `{branchId}_{itemId}` doc ids can
+ * collide for different (branch, item) pairs. Checked BEFORE product
+ * validation so a colliding second report is refused with the collision
+ * code (not a confusing product mismatch) and never reaches a write. The
+ * transaction re-checks authoritatively; this only preserves the error
+ * identity.
+ */
+async function assertNoDivergenceDocCollision(
+  branchId: string,
+  itemId: string,
+  docId: string
+): Promise<void> {
+  const ref = db.collection(POS_SYNC_DIVERGENCE_COLLECTION).doc(docId);
+  const snap = await ref.get();
+  if (!snap?.exists) return;
+  const data = (snap.data() || {}) as Record<string, unknown>;
+  if (data.branchId !== branchId || data.itemId !== itemId) {
+    throw conflictError(
+      `Divergence row ${docId} already belongs to branch ${String(data.branchId)} item ${String(data.itemId)}`
+    );
+  }
+}
+
 /**
  * Records (or refreshes) one divergence. Branch-scoped: `assertBranchAccess`
  * refuses a caller acting on an outlet outside its own branches, so a staff
@@ -182,15 +382,46 @@ export async function reportPosSyncDivergence(
   // Staff boundary: branch-A staff cannot report on branch B.
   assertBranchAccess(caller, branchId);
 
-  const docId = posSyncDivergenceDocId(branchId, itemId);
-  const ref = db.collection(POS_SYNC_DIVERGENCE_COLLECTION).doc(docId);
+  return upsertPosSyncDivergence(input);
+}
+
+/**
+ * Server-internal upsert (no staff caller): the shared core behind
+ * `reportPosSyncDivergence` and the sold-out timer's restore-push failure
+ * path. Identifiers/want are assumed validated by the public wrapper (the
+ * timer passes ids read from the product doc itself); product validation,
+ * timestamp clamping and the transactional write all run here, so an
+ * internal report is held to exactly the same standard as a client one.
+ */
+export async function upsertPosSyncDivergence(
+  input: ReportPosSyncDivergenceInput
+): Promise<ReportPosSyncDivergenceResult> {
+  const branchId = input.branchId;
+  const itemId = input.itemId;
   const wantInStock = input.wantInStock;
   const lastError = boundedError(input.lastError);
-  const attemptedAtMs =
+
+  const docId = posSyncDivergenceDocId(branchId, itemId);
+  // Collision identity first (see assertNoDivergenceDocCollision): this
+  // advisory pre-check only preserves the collision error identity — the
+  // transaction re-checks authoritatively below. Product validation is NOT
+  // done here any more (#3): it runs inside the write transaction, against a
+  // fresh transactional product read, so a toggle landing after this call
+  // starts can neither sneak a stale want in nor lose a now-correct report.
+  await assertNoDivergenceDocCollision(branchId, itemId, docId);
+
+  // Clamp a far-future client clock to server-now (+ skew allowance): an
+  // unclamped future stamp would poison the counted-attempt watermark.
+  const nowMs = Date.now();
+  let attemptedAtMs =
     typeof input.attemptedAtMs === "number" && Number.isFinite(input.attemptedAtMs)
       ? Math.floor(input.attemptedAtMs)
       : undefined;
-  const productId = input.productId;
+  if (attemptedAtMs !== undefined && attemptedAtMs > nowMs + POS_DIVERGENCE_ATTEMPT_SKEW_MS) {
+    attemptedAtMs = nowMs;
+  }
+
+  const ref = db.collection(POS_SYNC_DIVERGENCE_COLLECTION).doc(docId);
 
   const outcome: ReportPosSyncDivergenceResult = await db.runTransaction(async (tx) => {
     const snap = await tx.get(ref);
@@ -206,23 +437,44 @@ export async function reportPosSyncDivergence(
       );
     }
 
+    // Fresh transactional product read + want derivation (#3), still before
+    // any write: the serialization point for "does this report describe the
+    // product's current availability" is this transaction, not a read taken
+    // before it.
+    const { productId } = await loadAndValidateDivergenceProductTx(tx, {
+      branchId,
+      itemId,
+      productId: input.productId,
+      wantInStock,
+    });
+
     const now = FieldValue.serverTimestamp();
 
     if (!data) {
       tx.set(ref, {
         branchId,
         itemId,
-        ...(productId ? { productId } : {}),
+        productId,
         wantInStock,
         attempts: 0,
+        generation: 1,
         ...(lastError ? { lastError } : {}),
         createdAt: now,
         updatedAt: now,
       });
-      return { branchId, itemId, wantInStock, attempts: 0, created: true, reused: false };
+      return {
+        branchId,
+        itemId,
+        wantInStock,
+        attempts: 0,
+        created: true,
+        reused: false,
+        generation: 1,
+      };
     }
 
     const currentAttempts = Math.max(0, Math.floor(numberField(data.attempts)));
+    const currentGeneration = generationField(data.generation);
     const recordedAttemptAt = Math.floor(numberField(data.lastAttemptAtMs));
     // Counted only if it is NEWER than the attempt already on the row, so a
     // replayed report (apiRequest retries, two devices seeing one failure)
@@ -230,7 +482,11 @@ export async function reportPosSyncDivergence(
     const countsAttempt = attemptedAtMs !== undefined && attemptedAtMs > recordedAttemptAt;
     const stateChanged = data.wantInStock !== wantInStock;
     const errorChanged = lastError !== undefined && data.lastError !== lastError;
-    const productAdded = !!productId && data.productId !== productId;
+    const productAdded = data.productId !== productId;
+    // Backfill the generation on legacy rows even when nothing else moved —
+    // no: a pure replay must write NOTHING (see the reused return below), so
+    // generation backfill rides on any real change instead.
+    const generation = stateChanged ? currentGeneration + 1 : currentGeneration;
 
     if (!countsAttempt && !stateChanged && !errorChanged && !productAdded) {
       return {
@@ -240,6 +496,7 @@ export async function reportPosSyncDivergence(
         attempts: currentAttempts,
         created: false,
         reused: true,
+        generation: currentGeneration,
       };
     }
 
@@ -252,6 +509,7 @@ export async function reportPosSyncDivergence(
         ...(productAdded ? { productId } : {}),
         wantInStock,
         attempts,
+        generation,
         ...(countsAttempt ? { lastAttemptAtMs: attemptedAtMs } : {}),
         // A newer failure reason replaces the old one; an absent one keeps it,
         // so a retry that failed without a message does not blank the context.
@@ -267,6 +525,7 @@ export async function reportPosSyncDivergence(
       attempts,
       created: false,
       reused: false,
+      generation,
     };
   });
 
@@ -280,22 +539,53 @@ export async function reportPosSyncDivergence(
  * already cleared.
  */
 export async function resolvePosSyncDivergence(
-  input: { branchId: string; itemId: string },
+  input: ResolvePosSyncDivergenceInput,
   caller?: StaffCaller
 ): Promise<ResolvePosSyncDivergenceResult> {
   const branchId = input?.branchId;
   const itemId = input?.itemId;
   assertSafeIdentifier(branchId, "branchId");
   assertSafeIdentifier(itemId, "itemId");
+  if (input?.wantInStock !== undefined && typeof input.wantInStock !== "boolean") {
+    const err: any = new Error("Invalid wantInStock: a boolean is required when present");
+    err.statusCode = 400;
+    throw err;
+  }
+  if (
+    input?.generation !== undefined &&
+    (typeof input.generation !== "number" ||
+      !Number.isFinite(input.generation) ||
+      Math.floor(input.generation) !== input.generation ||
+      input.generation < 1)
+  ) {
+    const err: any = new Error("Invalid generation: a positive integer is required when present");
+    err.statusCode = 400;
+    throw err;
+  }
 
   assertBranchAccess(caller, branchId);
 
+  return clearPosSyncDivergenceCore(input);
+}
+
+/**
+ * The transactional clear behind `resolvePosSyncDivergence` and the
+ * server-internal reconciliation path. With no CAS fields this is exactly
+ * the historical behavior (delete if present, absent row is a success). With
+ * CAS fields (#16) a want/generation mismatch deletes NOTHING and answers
+ * `stale: true` with the row's current want+generation, so the caller can
+ * re-decide against the newer divergence instead of erasing it.
+ */
+async function clearPosSyncDivergenceCore(
+  input: ResolvePosSyncDivergenceInput
+): Promise<ResolvePosSyncDivergenceResult> {
+  const { branchId, itemId } = input;
   const docId = posSyncDivergenceDocId(branchId, itemId);
   const ref = db.collection(POS_SYNC_DIVERGENCE_COLLECTION).doc(docId);
 
-  const cleared = await db.runTransaction(async (tx) => {
+  return await db.runTransaction(async (tx) => {
     const snap = await tx.get(ref);
-    if (!snap.exists) return false;
+    if (!snap.exists) return { branchId, itemId, cleared: false };
     const data = (snap.data() || {}) as Record<string, unknown>;
     // Same collision guard as the report path: never delete a row that proves
     // it belongs to a different (outlet, item) pair.
@@ -304,11 +594,50 @@ export async function resolvePosSyncDivergence(
         `Divergence row ${docId} already belongs to branch ${String(data.branchId)} item ${String(data.itemId)}`
       );
     }
-    tx.delete(ref);
-    return true;
+    const generation = generationField(data.generation);
+    const wantMatches =
+      input.wantInStock === undefined || data.wantInStock === input.wantInStock;
+    const generationMatches = input.generation === undefined || generation === input.generation;
+    if (!wantMatches || !generationMatches) {
+      return {
+        branchId,
+        itemId,
+        cleared: false,
+        stale: true,
+        wantInStock: typeof data.wantInStock === "boolean" ? data.wantInStock : undefined,
+        generation,
+      };
+    }
+    if (typeof tx.delete === "function") {
+      tx.delete(ref);
+    } else if (typeof (ref as any).delete === "function") {
+      await (ref as any).delete();
+    } else {
+      // A transaction double without delete cannot clear the row; report not
+      // cleared rather than pretending. Real Firestore always has tx.delete.
+      return { branchId, itemId, cleared: false };
+    }
+    return { branchId, itemId, cleared: true };
   });
+}
 
-  return { branchId, itemId, cleared };
+/**
+ * Server-internal reconciliation (#16): clear a divergence because the POS
+ * itself now agrees with local stock — the inbound stock webhook applied (or
+ * found unchanged) the toggle, or the sold-out timer's restore push was
+ * accepted. No staff caller; the callers are server paths acting on verified
+ * state. Unconditional (no CAS): the POS-acknowledged state IS the local
+ * state now, so any pending row for the item is obsolete by construction.
+ * Returns the resolve result; store errors propagate for the caller to log
+ * (reconciliation must never fail the webhook/restore that triggered it).
+ */
+export async function clearPosSyncDivergenceServer(
+  branchId: string,
+  itemId: string
+): Promise<ResolvePosSyncDivergenceResult> {
+  assertSafeIdentifier(branchId, "branchId");
+  assertSafeIdentifier(itemId, "itemId");
+  return clearPosSyncDivergenceCore({ branchId, itemId });
 }
 
 /**
@@ -348,4 +677,39 @@ export async function loadPendingPosSyncDivergenceItemIds(
     if (itemId) itemIds.add(itemId);
   }
   return itemIds;
+}
+
+/**
+ * The directional sibling of `loadPendingPosSyncDivergenceItemIds` (#16):
+ * itemId -> `wantInStock` for this branch's pending rows. The menu sync
+ * fences BOTH directions against the want — a feed verdict OPPOSITE to the
+ * want predates the failed push and must not overwrite local stock (vendor
+ * `1` resurrecting a staff 86, or vendor `0` undoing a staff re-list). Rows
+ * whose want is not a boolean cannot fence a direction and are skipped.
+ * Same double branch-filtering as the Set loader above.
+ */
+export async function loadPendingPosSyncDivergenceWantMap(
+  branchId: string
+): Promise<Map<string, boolean>> {
+  const snap = await db
+    .collection(POS_SYNC_DIVERGENCE_COLLECTION)
+    .where("branchId", "==", branchId)
+    .get();
+  const wants = new Map<string, boolean>();
+  for (const doc of snap?.docs || []) {
+    const data: any =
+      typeof doc?.data === "function" ? doc.data() : (doc as any)?.data;
+    if (!data || typeof data !== "object") continue;
+    if (data.branchId !== branchId) continue;
+    const itemId =
+      data.itemId !== undefined && data.itemId !== null && String(data.itemId) !== ""
+        ? String(data.itemId)
+        : doc?.id && String(doc.id).startsWith(`${branchId}_`)
+          ? String(doc.id).slice(branchId.length + 1)
+          : "";
+    if (itemId && typeof data.wantInStock === "boolean") {
+      wants.set(itemId, data.wantInStock);
+    }
+  }
+  return wants;
 }

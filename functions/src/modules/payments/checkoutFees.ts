@@ -87,13 +87,57 @@ function unauthenticatedError(): Error {
 }
 
 /**
- * The store's free-delivery threshold, in paise. The storefront carries it as
- * RUPEES at `pricing.freeDeliveryThreshold` (the same block as `deliveryFeeFlat`,
- * in rupees); an explicit paise field wins next. A branch value is only a
- * fallback. Anything absent, non-numeric, or non-positive FAILS CLOSED to the
- * documented Rs.300 default — a malformed threshold must never read as
- * "delivery is always free".
+ * The store's free-delivery threshold, in paise.
+ *
+ * ONE scope wins: the storefront's `pricing` block, then any other storefront
+ * paise field, then the same two shapes on the branch document. Within a scope
+ * the two spellings are MUTUALLY EXCLUSIVE evidence of the same rule:
+ *   - `freeDeliveryThreshold` is RUPEES (the legacy storefront shape) and is
+ *     multiplied by 100;
+ *   - `freeDeliveryThresholdPaise` is already paise.
+ * If both are present in one scope and disagree, the value is ambiguous and the
+ * documented Rs.300 default is used with a warning — never "whichever is bigger".
+ * The old first-match loop tried the rupees field first, so `30000` in it
+ * (a value that is really paise) became 3,000,000 paise and waived ALL delivery.
+ *
+ * A threshold above Rs.2,000 (200,000 paise) is implausible for this business
+ * and is refused the same way: a malformed number must never read as
+ * "delivery is always free". Absent/non-numeric/non-positive values fail closed
+ * to the same default.
  */
+export const MAX_PLAUSIBLE_FREE_DELIVERY_THRESHOLD_PAISE = 200_000;
+
+function positiveNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+function warnThreshold(message: string): void {
+  console.warn(`[checkout] free-delivery threshold unusable: ${message}; using the documented Rs.300 default`);
+}
+
+/**
+ * Resolve one scope's two spellings. Returns the paise value, `null` when the
+ * scope declares neither, or `"conflict"` when both are present and disagree.
+ */
+function resolveThresholdScope(
+  scope: Record<string, unknown> | null,
+  rupeesKey: string,
+  paiseKey: string,
+  label: string
+): number | null | "conflict" {
+  if (!scope) return null;
+  const rupees = positiveNumber(scope[rupeesKey]);
+  const paise = positiveNumber(scope[paiseKey]);
+  const rupeesPaise = rupees === null ? null : Math.round(rupees * 100);
+  if (rupeesPaise !== null && paise !== null && rupeesPaise !== paise) {
+    warnThreshold(
+      `${label} carries both ${rupeesKey}=${rupees} (Rs.) and ${paiseKey}=${paise}, which disagree`
+    );
+    return "conflict";
+  }
+  return paise ?? rupeesPaise;
+}
+
 export function resolveFreeDeliveryThresholdPaise(
   storefront: unknown,
   branch: unknown
@@ -104,18 +148,47 @@ export function resolveFreeDeliveryThresholdPaise(
   const branchDoc = asRecord(branch);
   const storePricing = asRecord(store?.pricing);
   const branchPricing = asRecord(branchDoc?.pricing);
-  const candidates: Array<{ value: unknown; scale: number }> = [
-    { value: storePricing?.freeDeliveryThreshold, scale: 100 },
-    { value: storePricing?.freeDeliveryThresholdPaise, scale: 1 },
-    { value: store?.freeDeliveryThresholdPaise, scale: 1 },
-    { value: branchPricing?.freeDeliveryThreshold, scale: 100 },
-    { value: branchPricing?.freeDeliveryThresholdPaise, scale: 1 },
-    { value: branchDoc?.freeDeliveryThresholdPaise, scale: 1 },
+
+  const scopes: Array<{ value: number | null | "conflict"; label: string }> = [
+    {
+      value: resolveThresholdScope(
+        storePricing,
+        "freeDeliveryThreshold",
+        "freeDeliveryThresholdPaise",
+        "store pricing"
+      ),
+      label: "store pricing",
+    },
+    {
+      // Legacy storefront root: paise spelling only.
+      value: positiveNumber(store?.freeDeliveryThresholdPaise),
+      label: "store",
+    },
+    {
+      value: resolveThresholdScope(
+        branchPricing,
+        "freeDeliveryThreshold",
+        "freeDeliveryThresholdPaise",
+        "branch pricing"
+      ),
+      label: "branch pricing",
+    },
+    {
+      value: positiveNumber(branchDoc?.freeDeliveryThresholdPaise),
+      label: "branch",
+    },
   ];
-  for (const { value, scale } of candidates) {
-    if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) continue;
-    const paise = Math.round(value * scale);
-    if (Number.isSafeInteger(paise) && paise > 0) return paise;
+
+  for (const scope of scopes) {
+    if (scope.value === "conflict") return FREE_DELIVERY_THRESHOLD_PAISE;
+    if (scope.value === null) continue;
+    const paise = Math.round(scope.value);
+    if (!Number.isSafeInteger(paise) || paise <= 0) continue;
+    if (paise > MAX_PLAUSIBLE_FREE_DELIVERY_THRESHOLD_PAISE) {
+      warnThreshold(`${scope.label} declares ${paise} paise, above the Rs.2,000 plausible maximum`);
+      return FREE_DELIVERY_THRESHOLD_PAISE;
+    }
+    return paise;
   }
   return FREE_DELIVERY_THRESHOLD_PAISE;
 }

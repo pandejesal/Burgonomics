@@ -191,17 +191,33 @@ async function publishTicketAlert(params: {
   // Staff topic alerts ⇒ `operational` purpose from trusted server context
   // (contract §2). Raw `messaging.send` outside sendGate/fcmClient is no
   // longer permitted; gate refusals reject and are counted by allSettled.
+  // Tap scoping + on-device channel for BOTH copies: branchId rides in data
+  // whenever the ticket names its branch (the global copy included, so a
+  // support/regional tap opens the right branch context), and every copy
+  // targets burgonomics_updates_channel — the channel the partner app
+  // creates. Priority-only android blocks fell back to whatever manifest
+  // default the device happened to carry.
+  const alertData: Record<string, string> = {
+    type: dataType,
+    ticketId: String(ticketId),
+    ticketNumber: ticket?.ticketNumber || "",
+    ...(branchId ? { branchId: String(branchId) } : {}),
+  };
+  const alertAndroid = {
+    priority: "high" as const,
+    notification: {
+      sound: "default",
+      channelId: "burgonomics_updates_channel",
+    },
+  };
+
   attempts.push(
     sendFcmMessage(
       {
         topic: ESCALATED_TOPIC,
         notification: { title, body: safeBody },
-        data: {
-          type: dataType,
-          ticketId,
-          ticketNumber: ticket?.ticketNumber || "",
-        },
-        android: { priority: "high" },
+        data: alertData,
+        android: alertAndroid,
         ...buildParityExtras(title, safeBody),
       },
       { purpose: "operational", actor: TRUSTED_SERVER_ACTOR }
@@ -216,12 +232,8 @@ async function publishTicketAlert(params: {
         {
           topic: `branch_${branchId}_tickets`,
           notification: { title, body: safeBody },
-          data: {
-            type: dataType,
-            ticketId,
-            ticketNumber: ticket?.ticketNumber || "",
-          },
-          android: { priority: "high" },
+          data: alertData,
+          android: alertAndroid,
           ...buildParityExtras(title, safeBody),
         },
         { purpose: "operational", actor: TRUSTED_SERVER_ACTOR }

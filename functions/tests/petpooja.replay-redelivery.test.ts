@@ -12,7 +12,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const { mockDb, savedDocs, replayPrefix } = vi.hoisted(() => {
   const savedDocs: Record<string, any> = {};
   const replayPrefix = "petpooja_webhook_replays/";
-  const clone = (value: any) => JSON.parse(JSON.stringify(value));
+  const clone = (value: any) =>
+    value === undefined ? undefined : JSON.parse(JSON.stringify(value));
 
   const alreadyExists = () => {
     const err: any = new Error("Document already exists");
@@ -34,8 +35,12 @@ const { mockDb, savedDocs, replayPrefix } = vi.hoisted(() => {
         if (exists()) throw alreadyExists();
         savedDocs[path] = clone(data);
       }),
-      set: vi.fn(async (data: any) => {
-        savedDocs[path] = clone(data);
+      set: vi.fn(async (data: any, options?: any) => {
+        savedDocs[path] =
+          options?.merge && exists() ? { ...savedDocs[path], ...clone(data) } : clone(data);
+      }),
+      update: vi.fn(async (data: any) => {
+        savedDocs[path] = { ...(savedDocs[path] || {}), ...clone(data) };
       }),
       delete: vi.fn(async () => {
         delete savedDocs[path];
@@ -45,6 +50,24 @@ const { mockDb, savedDocs, replayPrefix } = vi.hoisted(() => {
 
   const mockDb: any = {
     collection: (col: string) => ({ doc: (id?: string) => docRef(col, id || "auto") }),
+    runTransaction: vi.fn(async (fn: any) => {
+      const tx = {
+        get: async (ref: any) => ref.get(),
+        delete: async (ref: any) => {
+          delete savedDocs[ref.path];
+        },
+        set: async (ref: any, data: any, options?: any) => {
+          savedDocs[ref.path] =
+            options?.merge && Object.prototype.hasOwnProperty.call(savedDocs, ref.path)
+              ? { ...savedDocs[ref.path], ...clone(data) }
+              : clone(data);
+        },
+        update: async (ref: any, data: any) => {
+          savedDocs[ref.path] = { ...(savedDocs[ref.path] || {}), ...clone(data) };
+        },
+      };
+      return fn(tx);
+    }),
   };
   return { mockDb, savedDocs, replayPrefix };
 });
@@ -126,6 +149,48 @@ interface Invocation {
   req: any;
 }
 
+/** Drain the microtask queue so pending fenced transactions settle. */
+async function flushAsync(): Promise<void> {
+  await new Promise<void>(resolve => setImmediate(resolve));
+}
+
+/**
+ * Begin an invocation whose handler response is deferred, so a test can
+ * interleave a second invoker between the first claim and its late
+ * settlement (the owner-fence race).
+ */
+async function beginInvocation(
+  body: any,
+  headers: Record<string, string>,
+  options: { path?: string } = {}
+) {
+  const req: any = {
+    path: options.path ?? STOCK_PATH,
+    headers,
+    body,
+    rawBody: JSON.stringify(body),
+  };
+  const res = makeResponse();
+  let guardPromise: Promise<void> | undefined;
+  let reached = false;
+  verifyPetpoojaAuth(req, res, () => {
+    guardPromise = guardPetpoojaReplay(req, res, () => {
+      reached = true;
+    });
+  });
+  if (guardPromise) await guardPromise;
+  return {
+    req,
+    res,
+    reached: () => reached,
+    respond: async (status: number) => {
+      res.status(status).json({ applied: status < 500 });
+      res.emit("finish");
+      await flushAsync();
+    },
+  };
+}
+
 async function invoke(
   body: any,
   headers: Record<string, string>,
@@ -156,9 +221,8 @@ async function invoke(
     // Express emits `finish` after the handler writes its response.
     res.emit("finish");
   }
-  // The release listener's delete is async; let its microtasks settle.
-  await Promise.resolve();
-  await Promise.resolve();
+  // The settlement listener's fenced transaction is async; let it settle.
+  await flushAsync();
 
   return {
     status: res.statusCode,
@@ -252,6 +316,37 @@ describe("expired replay claims are reclaimed without a TTL policy", () => {
     expect(Date.parse(rows[0][1].expiresAt)).toBeGreaterThan(Date.now());
   });
 
+  it("reclaims an in-flight claim past inFlightExpiresAt even while the completed-record expiry is future", async () => {
+    savedDocs[`${replayPrefix}${keyFor(body)}`] = {
+      state: "claimed",
+      claimOwner: "stale-owner",
+      inFlightExpiresAt: new Date(Date.now() - 60_000).toISOString(),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    };
+
+    const result = await invoke(body, headers, { path: "/petpooja/webhook" });
+    expect(result).toMatchObject({ status: 200, reachedHandler: true });
+    expect(replayRows()).toHaveLength(1);
+    expect(replayRows()[0][1].claimOwner).not.toBe("stale-owner");
+  });
+
+  it("does not reclaim a completed record on its in-flight bound — only expiresAt governs it", async () => {
+    savedDocs[`${replayPrefix}${keyFor(body)}`] = {
+      state: "completed",
+      claimOwner: "done-owner",
+      inFlightExpiresAt: new Date(Date.now() - 60_000).toISOString(),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    };
+
+    const result = await invoke(body, headers, { path: "/petpooja/webhook" });
+    expect(result).toMatchObject({
+      status: 409,
+      code: "REPLAY_DETECTED",
+      reachedHandler: false,
+    });
+    expect(replayRows()[0][1].claimOwner).toBe("done-owner");
+  });
+
   it("keeps refusing an identical body while the claim is still active", async () => {
     savedDocs[`${replayPrefix}${keyFor(body)}`] = {
       expiresAt: new Date(Date.now() + 60_000).toISOString(),
@@ -264,6 +359,139 @@ describe("expired replay claims are reclaimed without a TTL policy", () => {
       reachedHandler: false,
     });
     expect(replayRows()).toHaveLength(1);
+  });
+});
+
+describe("owner-fenced claim settlement", () => {
+  const stockBody = { rest_id: "outlet_x", item_id: "sku_1", in_stock: 0 };
+  const headers = { authorization: `Bearer ${GLOBAL_TOKEN}` };
+
+  it("a late retryable release cannot delete the fresh claim that reclaimed the expired one", async () => {
+    const path = `${replayPrefix}${keyFor(stockBody)}`;
+
+    // Invoker A claims the delivery but its handler is still running.
+    const a = await beginInvocation(stockBody, headers);
+    expect(a.reached()).toBe(true);
+    const ownerA = a.req.petpoojaReplayClaimOwner;
+    expect(typeof ownerA).toBe("string");
+    expect(savedDocs[path].claimOwner).toBe(ownerA);
+    expect(savedDocs[path].state).toBe("claimed");
+
+    // A's in-flight bound lapses (crashed/slow invoker); invoker B legitimately
+    // reclaims the expired claim and completes the delivery.
+    savedDocs[path] = {
+      ...savedDocs[path],
+      inFlightExpiresAt: new Date(Date.now() - 60_000).toISOString(),
+    };
+    const b = await beginInvocation(stockBody, headers);
+    expect(b.reached()).toBe(true);
+    const ownerB = b.req.petpoojaReplayClaimOwner;
+    expect(ownerB).not.toBe(ownerA);
+    expect(savedDocs[path].claimOwner).toBe(ownerB);
+    await b.respond(200);
+    expect(savedDocs[path]).toMatchObject({ claimOwner: ownerB, state: "completed" });
+
+    // A finally answers retryable: its late release must be fenced off B's claim.
+    await a.respond(503);
+    expect(savedDocs[path]).toMatchObject({ claimOwner: ownerB, state: "completed" });
+
+    // And the delivery is still deduped afterwards.
+    const duplicate = await invoke(stockBody, headers, { handlerStatus: 200 });
+    expect(duplicate).toMatchObject({
+      status: 409,
+      code: "REPLAY_DETECTED",
+      reachedHandler: false,
+    });
+  });
+
+  it("exposes the retryable release as an awaitable settlement promise", async () => {
+    const inv = await beginInvocation(stockBody, headers);
+    expect(inv.reached()).toBe(true);
+    inv.res.status(503).json({ applied: false });
+    inv.res.emit("finish");
+    await inv.req.petpoojaReplaySettlement;
+    expect(replayRows()).toHaveLength(0);
+  });
+
+  it("stamps a non-retryable finish completed under its own owner", async () => {
+    const inv = await beginInvocation(stockBody, headers);
+    await inv.respond(200);
+    const rows = replayRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0][1]).toMatchObject({
+      claimOwner: inv.req.petpoojaReplayClaimOwner,
+      state: "completed",
+    });
+    expect(Date.parse(rows[0][1].expiresAt)).toBeGreaterThan(Date.now());
+  });
+});
+
+describe("authenticated bare Get Store Status polls are not deduped", () => {
+  it("passes the same authenticated {restID} body twice on /petpooja/webhook", async () => {
+    const body = { restID: "outlet_x" };
+    const headers = { authorization: `Bearer ${GLOBAL_TOKEN}` };
+
+    const first = await invoke(body, headers, { path: "/petpooja/webhook" });
+    const second = await invoke(body, headers, { path: "/petpooja/webhook" });
+
+    expect(first).toMatchObject({ status: 200, reachedHandler: true, tokenScope: "global" });
+    expect(second).toMatchObject({ status: 200, reachedHandler: true });
+    expect(replayRows()).toHaveLength(0);
+  });
+});
+
+describe("transaction failure fails closed (no non-transactional fallback)", () => {
+  const stockBody = { rest_id: "outlet_x", item_id: "sku_1", in_stock: 0 };
+  const headers = { authorization: `Bearer ${GLOBAL_TOKEN}` };
+
+  it("a failed release transaction keeps the claim instead of deleting it unchecked", async () => {
+    (mockDb.runTransaction as any).mockRejectedValueOnce(new Error("tx unavailable"));
+
+    const first = await invoke(stockBody, headers, { handlerStatus: 503 });
+    expect(first).toMatchObject({ status: 503, reachedHandler: true });
+    // Claim kept (still `claimed`): the fallback read-check-then-delete is gone.
+    expect(replayRows()).toHaveLength(1);
+    expect(replayRows()[0][1].state).toBe("claimed");
+
+    const duplicate = await invoke(stockBody, headers, { handlerStatus: 200 });
+    expect(duplicate).toMatchObject({ status: 409, code: "REPLAY_DETECTED", reachedHandler: false });
+  });
+
+  it("a failed completion transaction keeps the claim in claimed state", async () => {
+    (mockDb.runTransaction as any).mockRejectedValueOnce(new Error("tx unavailable"));
+
+    const first = await invoke(stockBody, headers, { handlerStatus: 200 });
+    expect(first).toMatchObject({ status: 200, reachedHandler: true });
+    expect(replayRows()).toHaveLength(1);
+    expect(replayRows()[0][1].state).toBe("claimed");
+  });
+
+  it("a failed reclaim transaction keeps the expired duplicate instead of reclaiming it", async () => {
+    const body = { restID: "outlet_x", order_id: "ord_tx_reclaim", status: "Accept" };
+    const expiredAt = new Date(Date.now() - 60_000).toISOString();
+    savedDocs[`${replayPrefix}${keyFor(body)}`] = { expiresAt: expiredAt };
+    (mockDb.runTransaction as any).mockRejectedValueOnce(new Error("tx unavailable"));
+
+    const result = await invoke(body, headers, { path: "/petpooja/webhook" });
+    expect(result).toMatchObject({ status: 409, code: "REPLAY_DETECTED", reachedHandler: false });
+    expect(replayRows()).toHaveLength(1);
+    expect(replayRows()[0][1].expiresAt).toBe(expiredAt);
+  });
+
+  it("without runTransaction an expired claim is not reclaimed (no unchecked delete)", async () => {
+    const body = { restID: "outlet_x", order_id: "ord_no_tx", status: "Accept" };
+    const expiredAt = new Date(Date.now() - 60_000).toISOString();
+    savedDocs[`${replayPrefix}${keyFor(body)}`] = { expiresAt: expiredAt };
+    const original = mockDb.runTransaction;
+    mockDb.runTransaction = undefined;
+    try {
+      const result = await invoke(body, headers, { path: "/petpooja/webhook" });
+      expect(result).toMatchObject({ status: 409, code: "REPLAY_DETECTED", reachedHandler: false });
+    } finally {
+      mockDb.runTransaction = original;
+    }
+    expect(replayRows()).toHaveLength(1);
+    expect(replayRows()[0][1].expiresAt).toBe(expiredAt);
   });
 });
 
@@ -292,7 +520,17 @@ describe("menu-push per-outlet bearer binding", () => {
     expect(replayRows()).toHaveLength(0);
   });
 
-  it("still falls back to the global token for an unmapped nested outlet", async () => {
+  it("401s the global token for an unmapped nested outlet when a per-outlet map is configured", async () => {
+    const unmapped = { restaurants: [{ details: { menusharingcode: "outlet_unmapped" } }] };
+    const result = await invoke(unmapped, { authorization: `Bearer ${OTHER_TOKEN}` }, {
+      path: MENU_PATH,
+    });
+    expect(result).toMatchObject({ status: 401, reachedHandler: false });
+    expect(replayRows()).toHaveLength(0);
+  });
+
+  it("preserves the global-token fallback for an unmapped nested outlet when the map is empty", async () => {
+    config.petpooja.webhookTokens = {};
     const unmapped = { restaurants: [{ details: { menusharingcode: "outlet_unmapped" } }] };
     const result = await invoke(unmapped, { authorization: `Bearer ${OTHER_TOKEN}` }, {
       path: MENU_PATH,

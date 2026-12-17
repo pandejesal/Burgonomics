@@ -162,6 +162,8 @@ const MINUTE = 60 * 1000;
 function seedOrder(id: string, overrides: Record<string, any> = {}) {
   savedDocs[`orders/${id}`] = {
     id,
+    // Server-cash marker: admitted, so the caller-less claim may take it.
+    paymentChannel: "cash",
     branchId: "branch_scheduler_1",
     status: "pending",
     petpoojaStatus: "pending_retry",

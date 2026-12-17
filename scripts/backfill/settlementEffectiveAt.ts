@@ -4,6 +4,15 @@
  * Never run against production. The only entry point is the CLI at the bottom;
  * importing this module is side-effect free (no Firestore client, no writes).
  *
+ * WHY THIS IS STILL REQUIRED. The settlement service reads ONE key,
+ * `settlementEffectiveAtMs`, and no longer guesses a month from `createdAt`/
+ * `placedAt`. A row without the key is therefore invisible to the month query.
+ * `settlementService.readLegacyUnstampedOrderCount` counts exactly those rows
+ * per (branch, month) and forces the statement `complete: false` with a note, so
+ * an un-backfilled month is BLOCKED, never quietly under-reported. Running this
+ * backfill is what makes such a month payable; until then, the probe keeps
+ * failing closed.
+ *
  * Rules (mirrors the live writers exactly):
  *  - online (paymentChannel === "razorpay"): the numeric key is stamped ONLY
  *    from a provider-confirmed capture instant (payment.captured_at or

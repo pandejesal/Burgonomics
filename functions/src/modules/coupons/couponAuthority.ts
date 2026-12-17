@@ -22,7 +22,12 @@ import { COUPON_RESERVATION_TTL_MS } from "../payments/lifetimes";
  *   code             the document id, upper-cased
  *   discountType     "percent" | "flat"
  *   value            percent points, or rupees for a flat coupon
- *   minOrder         food subtotal (₹, GST-inclusive) required to use it
+ *   minOrder         food subtotal (₹) required to use it. Since the
+ *                    2026-12-16 exclusive-GST model this is the order's
+ *                    PRE-GST menu food subtotal (the `pricing.foodSubtotal`
+ *                    the pricing engine stamps); orders placed under the old
+ *                    inclusive menu compare it against their legacy
+ *                    GST-inclusive subtotal, exactly as before.
  *   maxDiscount      rupee ceiling for a percent coupon (null = no ceiling)
  *   validFrom/validTo  absolute window; both ends inclusive
  *   perCustomerLimit max redemptions by one customer (null = unlimited)
@@ -52,6 +57,7 @@ export const COUPON_STATS = "coupon_stats";
 export const COUPON_CUSTOMER_USAGE = "coupon_customer_usage";
 export const COUPON_ISSUES = "coupon_issues";
 export const COUPON_CONFLICTS = "coupon_conflicts";
+export const COUPON_GATEWAY_BINDINGS = "coupon_gateway_bindings";
 
 /**
  * Release reasons that mean the money for this slot was RETURNED by a terminal
@@ -82,7 +88,13 @@ export interface Coupon {
   value: number;
   /** Rupee ceiling for a percent coupon. null = uncapped. */
   maxDiscount: number | null;
-  /** Minimum food subtotal in rupees. */
+  /**
+   * Minimum food subtotal in rupees. Compared against the caller's
+   * `foodSubtotal`: the order's PRE-GST menu food subtotal under the
+   * 2026-12-16 exclusive model, and the legacy GST-inclusive subtotal for
+   * orders persisted before it. No formula change — only what the stored
+   * subtotal means flipped with the tax model.
+   */
   minOrder: number;
   validFromMs: number | null;
   validToMs: number | null;
@@ -1120,7 +1132,7 @@ export async function commitCouponRedemption(
         return "flagged";
       }
     }
-    const binding = capturedGateway ? (await tx.get(db.collection('coupon_gateway_bindings').doc(capturedGateway))).data() : null;
+    const binding = capturedGateway ? (await tx.get(db.collection(COUPON_GATEWAY_BINDINGS).doc(capturedGateway))).data() : null;
     if (capturedGateway && (!binding || binding.orderId !== orderId || binding.slotId !== id || binding.gatewayOrderId !== capturedGateway)) {
       if (snap.exists) throw couponError('COUPON_CAPTURE_BINDING', 'Capture does not match the reserved gateway order.', 409);
       return 'none';
@@ -1615,7 +1627,7 @@ export async function releaseExpiredGatewaySlot(params: {
   return db.runTransaction(async (tx: any) => {
     const [refSnap, bindingSnap, obligationSnap] = await Promise.all([
       tx.get(db.collection(COUPON_REDEMPTIONS).doc(id)),
-      tx.get(db.collection("coupon_gateway_bindings").doc(params.gatewayOrderId)),
+      tx.get(db.collection(COUPON_GATEWAY_BINDINGS).doc(params.gatewayOrderId)),
       tx.get(db.collection(COUPON_OBLIGATIONS).doc(id)),
     ]);
     const redemption = refSnap.exists ? (refSnap.data() as CouponReservation) : null;
@@ -1647,7 +1659,7 @@ export async function releaseExpiredGatewaySlot(params: {
     // 409 COUPON_CAPTURE_BINDING - before its `late` branch could settle the
     // obligation. The release fence still works: both sides move together, so a
     // capture carrying the OLD generation is still refused.
-    tx.set(db.collection("coupon_gateway_bindings").doc(params.gatewayOrderId), {
+    tx.set(db.collection(COUPON_GATEWAY_BINDINGS).doc(params.gatewayOrderId), {
       version: params.version + 1, releasedAtMs: resolvedAtMs,
     }, { merge: true });
     tx.set(db.collection(COUPON_OBLIGATIONS).doc(id), {

@@ -236,9 +236,17 @@ export function effectiveCashOnDeliveryForCheckout(
 /**
  * Resolves royalty/packaging for a branch. `branchId` absent or no datastore
  * yields the documented defaults (callers flag that separately).
+ *
+ * `opts.fresh` bypasses the 60s cache. `POST /checkout/fees` reads the branch
+ * document live (it needs the outlet gate and COD from the same snapshot), so a
+ * cached pricing read would let the checkout screen quote a NEW packaging fee
+ * while the bill charged the OLD one for up to a minute. The pricing engine
+ * therefore resolves with `{ fresh: true }`; the cache remains for callers that
+ * only need a stable, cheap config.
  */
 export async function resolveBranchPricingConfig(
-  branchId?: string
+  branchId?: string,
+  opts?: { fresh?: boolean }
 ): Promise<BranchPricingConfig> {
   if (!branchId || !db || typeof db.collection !== "function") {
     return {
@@ -248,7 +256,7 @@ export async function resolveBranchPricingConfig(
     };
   }
 
-  const cached = branchConfigCache.get(branchId);
+  const cached = opts?.fresh ? undefined : branchConfigCache.get(branchId);
   if (cached && Date.now() - cached.at < BRANCH_CACHE_TTL_MS) {
     return {
       packagingFee: cached.packagingFee,

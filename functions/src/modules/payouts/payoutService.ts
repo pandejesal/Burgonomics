@@ -6,6 +6,7 @@ import { db as defaultDb } from "../../core/firebase";
 import type { StaffCaller } from "../../core/middleware";
 import { BRANCH_SECRETS } from "../branches/branchSecrets";
 import {
+  isUnstampedSettlementOrder,
   previousSettlementMonthKey,
   settlementEffectiveAtMsOf,
   settlementMonthBounds,
@@ -400,16 +401,7 @@ export async function assertNoNonTerminalRefundsForBranchMonth(params: {
 
   // 2. Check in-month orders for an in-flight refund claim/pending state
   // (covers direct POST /payments/refund calls that did not originate from a `refunds` doc).
-  const ordersSnap = await read(
-    firestore
-      .collection("orders")
-      .where("branchId", "==", branchId)
-      .where("settlementEffectiveAtMs", ">=", month.startMs)
-      .where("settlementEffectiveAtMs", "<", month.endMs)
-  );
-  const orderDocs: any[] = Array.isArray(ordersSnap?.docs) ? ordersSnap.docs : [];
-  for (const doc of orderDocs) {
-    const order = (typeof doc.data === "function" ? doc.data() : {}) || {};
+  const orderHasInFlightRefund = (order: any): boolean => {
     const topRefundStatus = String(order.refundStatus || "").toLowerCase();
     const nestedRefundStatus = String(order.payment?.refundStatus || "").toUpperCase();
     const obligationStatus = String(order.refundObligation?.status || "").toUpperCase();
@@ -420,24 +412,78 @@ export async function assertNoNonTerminalRefundsForBranchMonth(params: {
       (typeof order.refundClaimedAt === "number" &&
         Number.isFinite(order.refundClaimedAt) &&
         order.refundClaimedAt > 0);
-    if (
+    return Boolean(
       hasActiveRefundClaim ||
-      topRefundStatus === "refunding" ||
-      topRefundStatus === "refund_pending" ||
-      nestedRefundStatus === "PENDING_APPROVAL" ||
-      nestedRefundStatus === "PENDING" ||
-      nestedRefundStatus === "REFUNDING" ||
-      obligationStatus === "QUEUED" ||
-      obligationStatus === "PENDING" ||
-      obligationStatus === "IN_FLIGHT"
-    ) {
-      throw new PayoutError(
-        "PAYOUT_REFUND_NON_TERMINAL",
-        `Cannot pay out ${branchId} for ${monthKey}: order ${doc.id} has a non-terminal refund in flight`,
-        409,
-        { orderId: doc.id }
-      );
+        topRefundStatus === "refunding" ||
+        topRefundStatus === "refund_pending" ||
+        nestedRefundStatus === "PENDING_APPROVAL" ||
+        nestedRefundStatus === "PENDING" ||
+        nestedRefundStatus === "REFUNDING" ||
+        obligationStatus === "QUEUED" ||
+        obligationStatus === "PENDING" ||
+        obligationStatus === "IN_FLIGHT"
+    );
+  };
+  const blockInFlightOrder = (orderId: string): never => {
+    throw new PayoutError(
+      "PAYOUT_REFUND_NON_TERMINAL",
+      `Cannot pay out ${branchId} for ${monthKey}: order ${orderId} has a non-terminal refund in flight`,
+      409,
+      { orderId }
+    );
+  };
+  const ordersSnap = await read(
+    firestore
+      .collection("orders")
+      .where("branchId", "==", branchId)
+      .where("settlementEffectiveAtMs", ">=", month.startMs)
+      .where("settlementEffectiveAtMs", "<", month.endMs)
+  );
+  const orderDocs: any[] = Array.isArray(ordersSnap?.docs) ? ordersSnap.docs : [];
+  for (const doc of orderDocs) {
+    const order = (typeof doc.data === "function" ? doc.data() : {}) || {};
+    if (orderHasInFlightRefund(order)) blockInFlightOrder(doc.id);
+  }
+
+  // 2b. Legacy rows carry no `settlementEffectiveAtMs` stamp, so the range
+  // query above never returns them. The statement completeness probe blocks
+  // payment for such rows, but this payout guard must not depend on statement
+  // generation having run: scan `createdAt` inside the month (both Firestore
+  // Timestamp and legacy ISO-string shapes) and block on any money-bearing
+  // un-stamped row with an in-flight refund. A truncated scan fails closed.
+  const LEGACY_ORDER_SCAN_LIMIT = 500;
+  const seenLegacyOrderIds = new Set<string>();
+  let legacyScanTruncated = false;
+  const probeLegacyOrders = async (lower: string | Date, upper: string | Date): Promise<void> => {
+    const snap: any = await read(
+      firestore
+        .collection("orders")
+        .where("branchId", "==", branchId)
+        .where("createdAt", ">=", lower)
+        .where("createdAt", "<", upper)
+        .limit(LEGACY_ORDER_SCAN_LIMIT)
+    );
+    const docs: any[] = Array.isArray(snap?.docs) ? snap.docs : [];
+    if (docs.length >= LEGACY_ORDER_SCAN_LIMIT) legacyScanTruncated = true;
+    for (const doc of docs) {
+      if (seenLegacyOrderIds.has(doc.id)) continue;
+      const order = (typeof doc.data === "function" ? doc.data() : {}) || {};
+      if (!isUnstampedSettlementOrder({ id: doc.id, ...order })) continue;
+      seenLegacyOrderIds.add(doc.id);
+      if (orderHasInFlightRefund(order)) blockInFlightOrder(doc.id);
     }
+  };
+  await probeLegacyOrders(new Date(month.startMs), new Date(month.endMs));
+  await probeLegacyOrders(
+    new Date(month.startMs).toISOString(),
+    new Date(month.endMs).toISOString()
+  );
+  if (legacyScanTruncated) {
+    throw new PayoutError(
+      "PAYOUT_REFUND_NON_TERMINAL",
+      `Cannot pay out ${branchId} for ${monthKey}: legacy un-stamped order scan was truncated; reconcile before paying out`,
+      409
+    );
   }
 
   // 3. Check pending settlement corrections for this branch/month (both

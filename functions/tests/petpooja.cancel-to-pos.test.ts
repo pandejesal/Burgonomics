@@ -55,26 +55,58 @@ const h = vi.hoisted(() => {
   const mockDb: any = {
     collection: (col: string) => ({
       doc: (id: string) => makeRef(`${col}/${id}`, id),
-      where: (field: string, op: string, value: any) => ({
-        limit: (n: number) => ({
+      where: (field: string, op: string, value: any) => {
+        // Chainable query shim: where/orderBy/startAfter/limit in any order,
+        // mirroring the paged worker scans (orderBy("__name__") + startAfter).
+        const filters = [{ field, op, value }];
+        let limitN = Number.POSITIVE_INFINITY;
+        let cursorId: string | null = null;
+        let orderField: string | null = null;
+        const query: any = {
+          where: (f: string, o: string, v: any) => {
+            filters.push({ field: f, op: o, value: v });
+            return query;
+          },
+          orderBy: (f: string) => {
+            orderField = f;
+            return query;
+          },
+          startAfter: (doc: any) => {
+            cursorId = typeof doc === "string" ? doc : doc?.id ?? null;
+            return query;
+          },
+          limit: (n: number) => {
+            limitN = n;
+            return query;
+          },
           get: async () => {
-            const docs = Object.keys(savedDocs)
+            let keys = Object.keys(savedDocs)
               .filter((k) => k.startsWith(`${col}/`))
-              .filter((k) => {
-                const actual = savedDocs[k]?.[field];
-                if (op === "==") return actual === value;
-                if (op === "<=") return Number(actual) <= Number(value);
-                return false;
-              })
-              .slice(0, n)
-              .map((k) => {
-                const id = k.slice(col.length + 1);
-                return { id, exists: true, data: () => savedDocs[k], ref: makeRef(k, id) };
-              });
+              .filter((k) =>
+                filters.every(({ field: f, op: o, value: v }) => {
+                  const actual = savedDocs[k]?.[f];
+                  if (o === "==") return actual === v;
+                  if (o === "<=") return Number(actual) <= Number(v);
+                  return false;
+                })
+              );
+            if (orderField === "__name__") keys.sort();
+            if (cursorId !== null) {
+              const idx = keys.findIndex((k) => k.slice(col.length + 1) === cursorId);
+              keys =
+                idx >= 0
+                  ? keys.slice(idx + 1)
+                  : keys.filter((k) => k.slice(col.length + 1) > (cursorId as string));
+            }
+            const docs = keys.slice(0, limitN).map((k) => {
+              const id = k.slice(col.length + 1);
+              return { id, exists: true, data: () => savedDocs[k], ref: makeRef(k, id) };
+            });
             return { empty: docs.length === 0, docs };
           },
-        }),
-      }),
+        };
+        return query;
+      },
     }),
     runTransaction: async (fn: any) =>
       fn({
@@ -284,6 +316,13 @@ describe("POS cancel â€” exactly one vendor call, in the proven shape", () 
     expect(orderOf("ord_pushed").petpoojaCancelStatus).toBe("manual_required");
     expect(orderOf("ord_pushed").petpoojaCancelSkippedReason).toMatch(/by hand/i);
     expect(orderOf("ord_pushed").kotCancelFailed).toBeUndefined();
+    // manual_required is NOT a completed cancel: no completion stamp, no
+    // ack-derived POS id recorded, and no stored POS id invented. Both are
+    // explicit nulls in the patch (not absent), so no stale legacy value
+    // can survive the merge write.
+    expect(orderOf("ord_pushed").petpoojaCancelCompletedAt).toBeNull();
+    expect(orderOf("ord_pushed").petpoojaCancelPosOrderId).toBeNull();
+    expect(orderOf("ord_pushed").petpoojaOrderId).toBeUndefined();
   });
 
   it("sends the POS order id when the vendor issued one", async () => {
@@ -319,6 +358,86 @@ describe("POS cancel â€” exactly one vendor call, in the proven shape", () 
     expect(readPosCancelAck({ status: "success", message: "Order status updated successfully." }).ok).toBe(false);
     expect(readPosCancelAck({ success: "1" }).ok).toBe(true);
     expect(readPosCancelAck({ success: true }).ok).toBe(true);
+  });
+
+  it("vetoes a success-claimed ack carrying a failure code (numeric or numeric-string)", () => {
+    // Mirrors the KOT ack veto (kotAckIdentityProblem): success:"1" alongside
+    // a >= 400 code/errorCode proves nothing about this ticket.
+    for (const body of [
+      { success: "1", code: 500 },
+      { success: "1", code: "500" },
+      { success: "1", errorCode: 400 },
+      { success: "1", errorCode: "404" },
+      { success: 1, code: 503, status: "-1" },
+      { success: true, errorCode: " 500 " },
+      // The vendor's REAL errorCode shape is non-numeric: Number() => NaN
+      // used to slip straight past the >= 400 check. Any present errorCode
+      // that is not "", "0" or 0 now vetoes.
+      { success: "1", errorCode: "GN_105" },
+      { success: "1", status: "-1", errorCode: "GN_105" },
+      { success: "1", errorCode: "409 Conflict" },
+      // Leading-integer `code` forms ("409 Conflict") also parse as failures.
+      { success: "1", code: "409 Conflict" },
+      { success: "1", code: "503 Service Unavailable" },
+    ]) {
+      const ack = readPosCancelAck(body);
+      expect(ack.ok, JSON.stringify(body)).toBe(false);
+      expect(ack.contradictory, JSON.stringify(body)).toBe(true);
+    }
+    // Non-failure codes do not veto the documented shape.
+    expect(readPosCancelAck({ success: "1", status: "-1", code: 200 }).ok).toBe(true);
+    expect(readPosCancelAck({ success: "1", status: "-1", code: "200" }).ok).toBe(true);
+    expect(readPosCancelAck({ success: "1", errorCode: 0 }).ok).toBe(true);
+    expect(readPosCancelAck({ success: "1", errorCode: "0" }).ok).toBe(true);
+    expect(readPosCancelAck({ success: "1", errorCode: " 0 " }).ok).toBe(true);
+    expect(readPosCancelAck({ success: "1", errorCode: "" }).ok).toBe(true);
+    expect(readPosCancelAck({ success: "1", code: "200 OK" }).ok).toBe(true);
+  });
+
+  it("vetoes a success-claimed ack with a contradictory alphabetic status (any casing)", () => {
+    // Documented cancel echo is status:"-1" (or none); success/error/failed
+    // statuses in any casing contradict it, even beside success:"1".
+    for (const status of ["success", "SUCCESS", "Success", "error", "Error", "ERROR", "failed", "Failed", "FAILED"]) {
+      expect(readPosCancelAck({ success: "1", status }).ok, `status=${status}`).toBe(false);
+    }
+    expect(readPosCancelAck({ success: "1", status: "-1" }).ok).toBe(true);
+    expect(readPosCancelAck({ success: "1" }).ok).toBe(true);
+    // The refusal-with-success-status contradiction is now casing-insensitive too.
+    expect(readPosCancelAck({ success: "0", status: "SUCCESS" }).ok).toBe(false);
+    expect(readPosCancelAck({ success: "0", status: "Success" }).message).toMatch(/contradictory/);
+    expect(readPosCancelAck({ success: "0", status: "Success" }).contradictory).toBe(true);
+  });
+
+  it("status is an ALLOWLIST: only \"-1\" (or absent) may accompany success:\"1\"", () => {
+    // The old denylist (success/error/failed) let present-but-unlisted
+    // statuses — "5", "0", "rejected", "failure" — return ok:true beside a
+    // success flag. Every non-empty status other than "-1" now vetoes.
+    for (const status of ["5", "0", "rejected", "failure", "FAILED ", 5, 0, "-2", "cancelled"]) {
+      const ack = readPosCancelAck({ success: "1", status });
+      expect(ack.ok, `status=${JSON.stringify(status)}`).toBe(false);
+      expect(ack.contradictory, `status=${JSON.stringify(status)}`).toBe(true);
+      expect(ack.message).toMatch(/contradictory/);
+    }
+    expect(readPosCancelAck({ success: "1", status: "-1" }).ok).toBe(true);
+    expect(readPosCancelAck({ success: "1", status: -1 }).ok).toBe(true);
+    expect(readPosCancelAck({ success: "1", status: " -1 " }).ok).toBe(true);
+    expect(readPosCancelAck({ success: "1", status: "" }).ok).toBe(true);
+    expect(readPosCancelAck({ success: "1" }).contradictory).toBeUndefined();
+  });
+
+  it("sanitizes a vendor status interpolated into the ack message (controls stripped, ~32 chars)", () => {
+    const polluted = readPosCancelAck({
+      success: "1",
+      status: "5\r\nINJECTED-LOG-LINE\n" + "x".repeat(100),
+    });
+    expect(polluted.ok).toBe(false);
+    expect(polluted.message).not.toMatch(/[\r\n]/);
+    expect([...polluted.message].some((ch) => ch.charCodeAt(0) < 32)).toBe(false);
+    // The interpolated status segment is bounded to ~32 chars.
+    const match = polluted.message.match(/status "([^"]*)"/);
+    expect(match).not.toBeNull();
+    expect((match as RegExpMatchArray)[1].length).toBeLessThanOrEqual(32);
+    expect((match as RegExpMatchArray)[1]).not.toContain("INJECTED-LOG-LINE\n");
   });
 
   it("builds exactly the body the sandbox accepted (no extra keys, no PII)", () => {
@@ -431,6 +550,78 @@ describe("POS cancel â€” races and retries", () => {
     expect(snapshots.some((s) => /cancel it at the till/i.test(String(s.message)))).toBe(true);
   });
 
+  it("worker paging: >100 not-yet-due rows cannot starve a due cancel behind them", async () => {
+    // 150 future-scheduled rows seeded FIRST (the old single-page scan
+    // fetched only these and stopped), then one due row behind them.
+    for (let i = 0; i < 150; i++) {
+      seedOrder(`ord_future_${String(i).padStart(3, "0")}`, {
+        petpoojaOrderId: `POS-FUTURE-${i}`,
+        petpoojaCancelStatus: "pending_retry",
+        petpoojaCancelAttemptCount: 1,
+        petpoojaCancelNextRetryAtMs: Date.now() + 60 * 60 * 1000,
+      });
+    }
+    // The due row sorts AFTER every future row in __name__ order, so only a
+    // scan that pages past the first 100 lane members can reach it.
+    seedOrder("ord_zz_due_behind", {
+      petpoojaOrderId: "POS-DUE-BEHIND",
+      petpoojaCancelStatus: "pending_retry",
+      petpoojaCancelAttemptCount: 1,
+      petpoojaCancelNextRetryAtMs: Date.now() - 1_000,
+    });
+
+    const tick = await retryPendingPetpoojaOrderCancelsWorker();
+
+    expect(tick.cancelledCount).toBe(1);
+    expect(fetchCalls).toHaveLength(1);
+    expect(fetchCalls[0].body.clientorderID).toBe("ord_zz_due_behind");
+    expect(orderOf("ord_zz_due_behind").petpoojaCancelStatus).toBe("cancelled");
+    // The future rows were scanned past, not sent.
+    expect(orderOf("ord_future_000").petpoojaCancelStatus).toBe("pending_retry");
+    expect(orderOf("ord_future_149").petpoojaCancelStatus).toBe("pending_retry");
+  });
+
+  it("crash-loop dead-letter: a spent budget on an expired processing lease dead-letters without another POST", async () => {
+    // Attempt budget is consumed at CLAIM time, so a worker crashing after
+    // its final claim leaves count > MAX on a `processing` row. The worker
+    // must dead-letter it (the lease is expired) instead of reclaiming and
+    // POSTing forever.
+    seedOrder("ord_crash_loop", {
+      petpoojaOrderId: "POS-CRASH",
+      petpoojaCancelStatus: "processing",
+      petpoojaCancelClaimedAt: Date.now() - PETPOOJA_CANCEL_CLAIM_TTL_MS - 1_000,
+      petpoojaCancelAttemptCount: PETPOOJA_MAX_RETRY_ATTEMPTS + 1,
+      petpoojaCancelNextRetryAtMs: null,
+    });
+
+    const tick = await retryPendingPetpoojaOrderCancelsWorker();
+
+    expect(tick.failedCount).toBe(1);
+    expect(fetchCalls).toHaveLength(0);
+    expect(orderOf("ord_crash_loop").petpoojaCancelStatus).toBe("failed");
+    expect(orderOf("ord_crash_loop").kotCancelFailed).toBe(true);
+    expect(fcm).toHaveLength(1);
+  });
+
+  it("stale-lease takeover consumes budget once (no double-count on the failure write)", async () => {
+    seedOrder("ord_takeover", {
+      petpoojaAcceptedNoId: true,
+      petpoojaCancelStatus: "processing",
+      petpoojaCancelClaimedAt: Date.now() - PETPOOJA_CANCEL_CLAIM_TTL_MS - 1_000,
+      petpoojaCancelAttemptCount: 1,
+      petpoojaCancelNextRetryAtMs: null,
+    });
+    fetchHandler = () => json({ message: "still down" }, 503);
+
+    const tick = await retryPendingPetpoojaOrderCancelsWorker();
+
+    expect(fetchCalls).toHaveLength(1);
+    expect(orderOf("ord_takeover").petpoojaCancelStatus).toBe("pending_retry");
+    // Claim takeover 1 -> 2; the failure write reads (not re-increments) it.
+    expect(orderOf("ord_takeover").petpoojaCancelAttemptCount).toBe(2);
+    expect(tick.failedCount).toBe(0);
+  });
+
   it("blocks configuration on an unlinked outlet: no call, no retry, one alert", async () => {
     delete savedDocs["branches/b1"];
     savedDocs["branches/b1"] = { id: "b1" };
@@ -443,6 +634,23 @@ describe("POS cancel â€” races and retries", () => {
     expect(orderOf("ord_unlinked").petpoojaCancelStatus).toBe("blocked_configuration");
     expect(orderOf("ord_unlinked").petpoojaCancelNextRetryAtMs).toBeNull();
     expect(fcm).toHaveLength(1);
+  });
+
+  it("in strict mode a legacy-only branches field blocks the cancel: no POST (#2)", async () => {
+    // branches/b1 carries ONLY the legacy field (seeded in beforeEach);
+    // strict mode must suppress it inside the loader — the caller must not
+    // re-read it directly and POST a cancel to the stale outlet.
+    seedOrder("ord_strict_legacy", { petpoojaAcceptedNoId: true });
+    vi.stubEnv("BRANCH_SECRETS_STRICT", "true");
+    let outcome: string;
+    try {
+      outcome = await requestPetpoojaOrderCancel({ orderId: "ord_strict_legacy" });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect(outcome).toBe("blocked_configuration");
+    expect(fetchCalls).toHaveLength(0);
+    expect(orderOf("ord_strict_legacy").petpoojaCancelStatus).toBe("blocked_configuration");
   });
 });
 
@@ -500,6 +708,9 @@ describe("POS cancel — the acknowledgement must identify the ticket", () => {
 
     expect(await requestPetpoojaOrderCancel({ orderId: "ord_match" })).toBe("cancelled");
     expect(orderOf("ord_match").petpoojaCancelStatus).toBe("cancelled");
+    // The genuine cancelled path still stamps completion and the ack POS id.
+    expect(orderOf("ord_match").petpoojaCancelCompletedAt).toBeDefined();
+    expect(orderOf("ord_match").petpoojaCancelPosOrderId).toBe("POS-MATCH");
   });
 
   it("CONTROL: a case-only echo difference still records cancelled", async () => {
@@ -527,8 +738,98 @@ describe("POS cancel — the acknowledgement must identify the ticket", () => {
     );
     expect(orderOf("ord_mismatch_pos").petpoojaCancelStatus).toBe("manual_required");
     expect(String(orderOf("ord_mismatch_pos").petpoojaCancelSkippedReason)).toMatch(/by hand/i);
+    // The mismatched ack POS id is NOT recorded anywhere, and the stored
+    // POS id / prior error are untouched; the completion fields are
+    // explicitly nulled (never a completion stamp).
+    expect(orderOf("ord_mismatch_pos").petpoojaOrderId).toBe("POS-1");
+    expect(orderOf("ord_mismatch_pos").petpoojaCancelPosOrderId).toBeNull();
+    expect(orderOf("ord_mismatch_pos").petpoojaCancelCompletedAt).toBeNull();
     expect(fcm).toHaveLength(1);
     expect(fcm[0].data.type).toBe("kot_cancel_failed");
+  });
+
+  it("manual_required patch preserves prior safe error/ids and writes no completion fields", async () => {
+    seedOrder("ord_manual_patch", {
+      petpoojaOrderId: "POS-KEEP",
+      lastPetpoojaCancelError: "earlier timeout",
+      // Stale legacy completion fields from an earlier lifecycle: the patch
+      // must NULL them explicitly under merge, not merely omit them.
+      petpoojaCancelPosOrderId: "POS-PRIOR-SNAPSHOT",
+      petpoojaCancelCompletedAt: "STALE-COMPLETION-TS",
+    });
+    fetchHandler = () =>
+      json(ackBody({ clientOrderID: "ord_manual_patch", orderID: "POS-OTHER" }));
+
+    expect(await requestPetpoojaOrderCancel({ orderId: "ord_manual_patch" })).toBe(
+      "manual_required"
+    );
+    const order = orderOf("ord_manual_patch");
+    expect(order.petpoojaCancelStatus).toBe("manual_required");
+    expect(order.petpoojaOrderId).toBe("POS-KEEP");
+    expect(order.petpoojaCancelPosOrderId).toBeNull();
+    expect(order.lastPetpoojaCancelError).toBe("earlier timeout");
+    expect(order.petpoojaCancelCompletedAt).toBeNull();
+    expect(order.petpoojaCancelClaimedAt).toBeNull();
+    expect(order.petpoojaCancelNextRetryAtMs).toBeNull();
+  });
+
+  it("a vetoed success ack (failure code / contradictory status) is manual_required + alert, never cancelled/retried", async () => {
+    seedOrder("ord_veto_code", { petpoojaOrderId: "POS-VETO" });
+    fetchHandler = () =>
+      json(
+        ackBody({
+          clientOrderID: "ord_veto_code",
+          orderID: "POS-VETO",
+          code: 500,
+        })
+      );
+
+    // A contradictory ack is DETERMINISTIC: re-POSTing would re-elicit it.
+    // The row parks manual_required immediately (terminal), pages the
+    // branch, and is never recorded cancelled — no completion stamp and no
+    // recorded cancel POS id (both explicitly nulled).
+    expect(await requestPetpoojaOrderCancel({ orderId: "ord_veto_code" })).toBe("manual_required");
+    expect(orderOf("ord_veto_code").petpoojaCancelStatus).toBe("manual_required");
+    expect(orderOf("ord_veto_code").petpoojaCancelCompletedAt).toBeNull();
+    expect(orderOf("ord_veto_code").petpoojaCancelPosOrderId).toBeNull();
+    expect(orderOf("ord_veto_code").petpoojaOrderId).toBe("POS-VETO");
+    expect(orderOf("ord_veto_code").petpoojaCancelAttemptCount).toBe(1);
+    expect(fcm).toHaveLength(1);
+    expect(fcm[0].data.type).toBe("kot_cancel_failed");
+    expect(snapshots.some((s) => s.severity === "high")).toBe(true);
+
+    // Terminal: a replay sends nothing further.
+    expect(await requestPetpoojaOrderCancel({ orderId: "ord_veto_code" })).toBe("manual_required");
+    expect(fetchCalls).toHaveLength(1);
+
+    // The vendor's real non-numeric errorCode vetoes the same way.
+    seedOrder("ord_veto_gn", { petpoojaOrderId: "POS-VETO-GN" });
+    fetchHandler = () =>
+      json(
+        ackBody({
+          clientOrderID: "ord_veto_gn",
+          orderID: "POS-VETO-GN",
+          errorCode: "GN_105",
+        })
+      );
+    expect(await requestPetpoojaOrderCancel({ orderId: "ord_veto_gn" })).toBe("manual_required");
+    expect(orderOf("ord_veto_gn").petpoojaCancelStatus).toBe("manual_required");
+
+    seedOrder("ord_veto_status", { petpoojaOrderId: "POS-VETO-2" });
+    fetchHandler = () =>
+      json(
+        ackBody({
+          clientOrderID: "ord_veto_status",
+          orderID: "POS-VETO-2",
+          status: "FAILED",
+        })
+      );
+
+    expect(await requestPetpoojaOrderCancel({ orderId: "ord_veto_status" })).toBe("manual_required");
+    expect(orderOf("ord_veto_status").petpoojaCancelStatus).toBe("manual_required");
+    expect(orderOf("ord_veto_status").petpoojaCancelCompletedAt).toBeNull();
+    // One immediate branch alert per vetoed order (3 vetoes above).
+    expect(fcm).toHaveLength(3);
   });
 
   it("a mismatched echoed clientOrderID goes manual_required", async () => {

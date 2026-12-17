@@ -134,8 +134,15 @@ describe("counter bill preview vs booking (F4)", () => {
     const quote = await quoteWalkIn("staff", cart);
     expect(quote.totals.foodSubtotal).toBe(100);
     expect(quote.totals.packagingFee).toBe(15);
-    expect(quote.totals.grandTotal).toBe(115);
-    expect(quote.totals.split.totalAmountPaise).toBe(11500);
+    // Exclusive GST (owner decision 2026-12-16): ₹100 pre-GST food + ₹15
+    // packaging + 5% on each leg (₹5 + ₹0.75) = ₹120.75.
+    expect(quote.totals.foodGst).toBe(5);
+    expect(quote.totals.packagingGst).toBe(0.75);
+    expect(quote.totals.gst).toBe(5.75);
+    expect(quote.totals.grandTotal).toBe(120.75);
+    expect(quote.totals.split.totalAmountPaise).toBe(12075);
+    expect(quote.totals.taxModel).toBe("exclusive");
+    expect(quote.totals.taxInclusive).toBe(false);
     expect(quote.branchName).toBe("Burgonomics - HL Road");
   });
 
@@ -148,18 +155,21 @@ describe("counter bill preview vs booking (F4)", () => {
     );
     expect(receipt.replayed).toBe(false);
     expect(receipt.totals).toEqual(quote.totals);
-    expect(receipt.totals.grandTotal).toBe(115);
+    expect(receipt.totals.grandTotal).toBe(120.75);
     expect(receipt.totals.packagingFee).toBe(15);
     expect(receipt.branchName).toBe(quote.branchName);
     // And the stored order carries the same money the customer was shown.
-    expect(state.docs[`orders/${receipt.orderId}`].pricing.grandTotal).toBe(115);
-    expect(state.docs[`orders/${receipt.orderId}`].total).toBe(115);
+    expect(state.docs[`orders/${receipt.orderId}`].pricing.grandTotal).toBe(120.75);
+    expect(state.docs[`orders/${receipt.orderId}`].total).toBe(120.75);
   });
 
   it("prices dine-in with no packaging on the same branch (the one P2 rule)", async () => {
     const quote = await quoteWalkIn("staff", { ...cart, orderType: "dinein" });
     expect(quote.totals.packagingFee).toBe(0);
-    expect(quote.totals.grandTotal).toBe(100);
+    expect(quote.totals.packagingGst).toBe(0);
+    // ₹100 pre-GST food + 5% GST only = ₹105.
+    expect(quote.totals.grandTotal).toBe(105);
+    expect(quote.totals.split.totalAmountPaise).toBe(10500);
   });
 
   it("quotes nothing and writes nothing for a foreign branch", async () => {

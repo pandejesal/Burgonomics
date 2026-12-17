@@ -568,7 +568,9 @@ describe("ITEM 1 — intent reuse re-checks availability without re-pricing", ()
     seedDelivery();
     const first: any = await createDelivery();
     expect(first.razorpayOrderId).toBeTruthy();
-    expect(first.amountPaise).toBe(24255);
+    // ₹200 pre-GST food (2 × ₹100) + 5% GST ₹10 + ₹42.55 delivery (untaxed,
+    // branch packaging ₹0) = ₹252.55.
+    expect(first.amountPaise).toBe(25255);
 
     // The retry after a dropped connection / refresh: the client re-sends the
     // checkout without the quote id. The QUIOTE is already bound to the order,
@@ -585,7 +587,7 @@ describe("ITEM 1 — intent reuse re-checks availability without re-pricing", ()
 
     expect(retry.reused).toBe(true);
     expect(retry.razorpayOrderId).toBe(first.razorpayOrderId);
-    expect(retry.amountPaise).toBe(24255);
+    expect(retry.amountPaise).toBe(25255);
     expect(retry.pricing.deliveryFee).toBe(42.55);
   });
 

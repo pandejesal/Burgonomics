@@ -611,7 +611,18 @@ describe("financial primitives: restaurant liability and inclusive-vs-exclusive"
         items: [
           { id: "101", name: "Synthetic test item", price: 200, quantity: 1, isVeg: true, gstType: "goods" },
         ],
-        pricing: { itemTotal: 200, discount: 0, gst: 10, packagingFee: 20, deliveryFee: 40, grandTotal: 270 },
+        pricing: {
+          taxModel: "exclusive",
+          taxInclusive: false,
+          itemTotal: 200,
+          discount: 0,
+          gst: 11,
+          foodGst: 10,
+          packagingGst: 1,
+          packagingFee: 20,
+          deliveryFee: 40,
+          grandTotal: 271,
+        },
       } as any,
       "fixture_res",
       "bgx_financial_contract",
@@ -625,11 +636,446 @@ describe("financial primitives: restaurant liability and inclusive-vs-exclusive"
     const info = payload.orderinfo.OrderInfo;
     expect(info.OrderItem.details[0].tax_inclusive).toBe(false);
     expect(info.OrderItem.details[0].gst_liability).toBe("restaurant");
-    // The runner is EXCLUSIVE; total now also carries the 40 delivery fee.
-    expect(info.Order.details.total).toBe("270.00");
-    expect(info.Order.details.tax_total).toBe("10.00");
+    // The runner is EXCLUSIVE; total carries 40 delivery + 5% packaging GST.
+    expect(info.Order.details.total).toBe("271.00");
+    expect(info.Order.details.tax_total).toBe("11.00");
+    expect(info.Order.details.pc_tax_amount).toBe("1.00");
+    expect(info.Order.details.pc_tax_percentage).toBe("5");
+    expect(info.Order.details.pc_gst_details).toEqual([
+      { gst_liable: "restaurant", amount: "1.00" },
+    ]);
     expect(info.Tax.details.map((row: any) => row.restaurant_liable_amt)).toEqual(["5.00", "5.00"]);
     expect(info.Order.details.enable_delivery).toBe(0);
-    expect(info.Order.details.collect_cash).toBe("270.00");
+    expect(info.Order.details.collect_cash).toBe("271.00");
   });
 });
+
+describe("exclusive-GST model (owner decision 2026-12-16): KOT lines, food vs packaging GST", () => {
+  const exclusiveOrder = (
+    pricing: Record<string, any> = {},
+    extra: Record<string, any> = {}
+  ) =>
+    order({
+      fulfillmentType: "DELIVERY",
+      paymentMethod: "COD",
+      dispatchProvider: "borzo",
+      ...extra,
+      items: extra.items ?? [
+        { id: "l1", petpoojaItemId: "101", name: "Burger", price: 235, quantity: 2 },
+        { id: "l2", petpoojaItemId: "102", name: "Fries", price: 105, quantity: 1 },
+      ],
+      pricing: {
+        taxModel: "exclusive",
+        taxInclusive: false,
+        foodSubtotal: 575,
+        foodGst: 28.75,
+        packagingFee: 15,
+        packagingGst: 0.75,
+        gst: 29.5,
+        deliveryFee: 60,
+        discount: 0,
+        loyaltyDiscount: 0,
+        grandTotal: 679.5,
+        ...pricing,
+      },
+    });
+
+  it("emits EX-GST lines with food item_tax rows, adds 5% packaging GST, and reconciles grandTotal", () => {
+    const o = exclusiveOrder();
+    const info = formatPetpoojaOrderPayload(o, BRANCH, "PP_B1", "b1", o.id).orderinfo.OrderInfo;
+    for (const line of info.OrderItem.details) {
+      expect(line.tax_inclusive).toBe(false);
+      expect(Array.isArray(line.item_tax)).toBe(true);
+      expect(line.price).toBe(line.final_price);
+    }
+    const itemTaxPaise = info.OrderItem.details.reduce(
+      (sum: number, line: any) =>
+        sum + line.item_tax.reduce((s: number, t: any) => s + Math.round(Number(t.amount) * 100), 0),
+      0
+    );
+    expect(itemTaxPaise).toBe(2875); // FOOD GST only; packaging GST excluded
+    const taxRowPaise = info.Tax.details.reduce(
+      (sum: number, row: any) => sum + Math.round(Number(row.tax) * 100),
+      0
+    );
+    expect(taxRowPaise).toBe(2875);
+    expect(info.Order.details).toMatchObject({
+      packing_charges: "15.00",
+      pc_tax_amount: "0.75",
+      pc_tax_percentage: "5",
+      dc_tax_percentage: "0",
+      dc_tax_amount: "0.00",
+      tax_total: "29.50",
+      total: "679.50",
+      collect_cash: "679.50",
+    });
+    expect(info.Order.details.pc_gst_details).toEqual([
+      { gst_liable: "restaurant", amount: "0.75" },
+    ]);
+    expect(info.Order.details.dc_gst_details).toEqual([
+      { gst_liable: "restaurant", amount: "0.00" },
+    ]);
+  });
+
+  it("falls back to gst - packagingGst when pricing.foodGst is absent", () => {
+    const o = exclusiveOrder({ foodGst: undefined });
+    const info = formatPetpoojaOrderPayload(o, BRANCH, "PP_B1", "b1", o.id).orderinfo.OrderInfo;
+    const itemTaxPaise = info.OrderItem.details.reduce(
+      (sum: number, line: any) =>
+        sum + line.item_tax.reduce((s: number, t: any) => s + Math.round(Number(t.amount) * 100), 0),
+      0
+    );
+    expect(itemTaxPaise).toBe(2875);
+    expect(info.Order.details.tax_total).toBe("29.50");
+    expect(info.Order.details.total).toBe("679.50");
+  });
+
+  it("ignores the per-item captured catalog taxInclusive flag for new exclusive orders", () => {
+    const o = exclusiveOrder();
+    const catalogLines = [
+      {
+        unitPrice: 235,
+        name: "Burger",
+        posItemId: "101",
+        addons: [],
+        taxInclusive: true,
+      },
+      {
+        unitPrice: 105,
+        name: "Fries",
+        posItemId: "102",
+        addons: [],
+        taxInclusive: null as any,
+      },
+    ];
+    const info = formatPetpoojaOrderPayload(
+      o,
+      BRANCH,
+      "PP_B1",
+      "b1",
+      o.id,
+      undefined,
+      catalogLines
+    ).orderinfo.OrderInfo;
+    for (const line of info.OrderItem.details) {
+      expect(line.tax_inclusive).toBe(false);
+      expect(Array.isArray(line.item_tax)).toBe(true);
+    }
+  });
+
+  it("charges packaging GST without blocking on missing branch tax rows when food GST is 0", () => {
+    const o = exclusiveOrder(
+      {
+        foodSubtotal: 200,
+        foodGst: 0,
+        packagingFee: 15,
+        packagingGst: 0.75,
+        gst: 0.75,
+        deliveryFee: 0,
+        grandTotal: 215.75,
+      },
+      {
+        items: [{ id: "l1", petpoojaItemId: "101", name: "Burger", price: 200, quantity: 1 }],
+      }
+    );
+    const branchNoTaxes = { id: "b1", petpoojaStoreId: "PP_B1", petpoojaTaxes: [] };
+    const info = formatPetpoojaOrderPayload(o, branchNoTaxes, "PP_B1", "b1", o.id).orderinfo.OrderInfo;
+    expect(info.OrderItem.details[0].item_tax).toEqual([]);
+    expect(info.Tax.details).toEqual([]);
+    expect(info.Order.details.pc_tax_amount).toBe("0.75");
+    expect(info.Order.details.pc_tax_percentage).toBe("5");
+    expect(info.Order.details.tax_total).toBe("0.75");
+    expect(info.Order.details.total).toBe("215.75");
+  });
+
+  it("still blocks an exclusive order with positive food GST but no captured tax rows", () => {
+    const o = exclusiveOrder();
+    const branchNoTaxes = { id: "b1", petpoojaStoreId: "PP_B1", petpoojaTaxes: [] };
+    expect(() =>
+      formatPetpoojaOrderPayload(o, branchNoTaxes, "PP_B1", "b1", o.id)
+    ).toThrow(/positive order GST has no matched tax rows/);
+  });
+});
+
+/**
+ * Audit finding (KOT tax allocation): the food GST used to be divided EVENLY
+ * across every captured outlet row, so an outlet catalogue of CGST 2.5 +
+ * SGST 2.5 + an 18% packing/service row printed 6% of rate against a 5% amount
+ * and put packing tax on the food lines. Only the rows that COMPOSE the food
+ * rate may carry food GST now, and an outlet whose catalogue cannot represent
+ * it parks instead of asserting a percentage the amounts do not follow.
+ */
+describe("exclusive food-GST row selection (mixed outlet catalogue)", () => {
+  const MIXED_TAXES = [
+    { id: "11", name: "CGST", rate: 2.5 },
+    { id: "12", name: "SGST", rate: 2.5 },
+    { id: "13", name: "Packing GST", rate: 18 },
+  ];
+  const paiseOf = (wire: string) => Math.round(Number(wire) * 100);
+  const lineRows = (line: any) => (line.item_tax || []) as Array<{ id: string; amount: string; tax_percentage: string }>;
+
+  // 575 pre-GST food -> 28.75 food GST (5%), packaging 15 -> 0.75 packaging GST.
+  const exclusivePricing = (overrides: Record<string, any> = {}) => ({
+    taxModel: "exclusive",
+    taxInclusive: false,
+    foodSubtotal: 575,
+    foodGst: 28.75,
+    packagingFee: 15,
+    packagingGst: 0.75,
+    gst: 29.5,
+    deliveryFee: 0,
+    discount: 0,
+    loyaltyDiscount: 0,
+    grandTotal: 619.5,
+    ...overrides,
+  });
+  const twoItems = () => [
+    { id: "l1", petpoojaItemId: "101", name: "Burger", price: 235, quantity: 2 },
+    { id: "l2", petpoojaItemId: "102", name: "Fries", price: 105, quantity: 1 },
+  ];
+  const build = (
+    taxes: Array<{ id: string; name: string; rate: number }>,
+    pricing: Record<string, any> = {},
+    items: any[] = twoItems()
+  ) =>
+    formatPetpoojaOrderPayload(
+      order({ fulfillmentType: "DELIVERY", paymentMethod: "COD", items, pricing: exclusivePricing(pricing) }),
+      { id: "b1", petpoojaStoreId: "PP_B1", petpoojaTaxes: taxes },
+      "PP_B1",
+      "b1",
+      "ord_rows"
+    ).orderinfo.OrderInfo;
+
+  it("splits 5% food GST across the CGST/SGST pair only, never the 18% packing row", () => {
+    const info = build(MIXED_TAXES);
+    // The bottom Tax block is the SELECTED food subset, exact sum included.
+    expect(info.Tax.details.map((row: any) => row.id)).toEqual(["11", "12"]);
+    expect(info.Tax.details.map((row: any) => row.price)).toEqual(["2.5", "2.5"]);
+    const summaryPaise = info.Tax.details.reduce(
+      (sum: number, row: any) => sum + paiseOf(row.tax),
+      0
+    );
+    expect(summaryPaise).toBe(2875);
+    for (const line of info.OrderItem.details) {
+      const rows = lineRows(line);
+      expect(rows.map((row) => row.id)).toEqual(["11", "12"]);
+      expect(rows.map((row) => row.tax_percentage)).toEqual(["2.5", "2.5"]);
+      // Rate-weighted (2.5/2.5 => as close to 50/50 as paise allows).
+      expect(Math.abs(paiseOf(rows[0].amount) - paiseOf(rows[1].amount))).toBeLessThanOrEqual(1);
+    }
+    const itemPaise = info.OrderItem.details.reduce(
+      (sum: number, line: any) => sum + lineRows(line).reduce((n, row) => n + paiseOf(row.amount), 0),
+      0
+    );
+    expect(itemPaise).toBe(summaryPaise);
+    // Packaging GST stays in the Order's packing fields, never in food rows.
+    expect(info.Order.details.pc_tax_amount).toBe("0.75");
+    expect(info.Order.details.pc_tax_percentage).toBe("5");
+    expect(info.Order.details.tax_total).toBe("29.50");
+    expect(info.Order.details.total).toBe("619.50");
+  });
+
+  it("uses a single 5% row when the outlet publishes one", () => {
+    const info = build([
+      { id: "15", name: "GST 5%", rate: 5 },
+      { id: "13", name: "Packing GST", rate: 18 },
+    ]);
+    expect(info.Tax.details.map((row: any) => row.id)).toEqual(["15"]);
+    expect(info.Tax.details.map((row: any) => row.tax)).toEqual(["28.75"]);
+    for (const line of info.OrderItem.details) {
+      const rows = lineRows(line);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ id: "15", tax_percentage: "5" });
+    }
+    const itemPaise = info.OrderItem.details.reduce(
+      (sum: number, line: any) => sum + lineRows(line).reduce((n, row) => n + paiseOf(row.amount), 0),
+      0
+    );
+    expect(itemPaise).toBe(2875);
+  });
+
+  it("prefers the fewest rows when a single 5% row and a 2.5 pair both exist", () => {
+    const info = build([
+      { id: "11", name: "CGST", rate: 2.5 },
+      { id: "12", name: "SGST", rate: 2.5 },
+      { id: "15", name: "GST 5%", rate: 5 },
+    ]);
+    expect(info.Tax.details.map((row: any) => row.id)).toEqual(["15"]);
+  });
+
+  it("weights the split by the captured rate instead of splitting evenly", () => {
+    const info = build(
+      [
+        { id: "21", name: "State share", rate: 1.5 },
+        { id: "22", name: "Central share", rate: 3.5 },
+      ],
+      { foodSubtotal: 200, foodGst: 10, packagingFee: 0, packagingGst: 0, gst: 10, grandTotal: 210 },
+      [{ id: "l1", petpoojaItemId: "101", name: "Burger", price: 200, quantity: 1 }]
+    );
+    const rows = lineRows(info.OrderItem.details[0]);
+    // 10.00 split 1.5 : 3.5 => 3.00 / 7.00, not 5.00 / 5.00.
+    expect(rows.map((row) => row.amount)).toEqual(["3.00", "7.00"]);
+    expect(info.Tax.details.map((row: any) => row.tax)).toEqual(["3.00", "7.00"]);
+  });
+
+  it("conserves every paise in the largest remainder (odd food GST, exact sum)", () => {
+    const info = build(
+      MIXED_TAXES,
+      { foodSubtotal: 199, foodGst: 9.95, packagingFee: 0, packagingGst: 0, gst: 9.95, grandTotal: 208.95 },
+      [{ id: "l1", petpoojaItemId: "101", name: "Burger", price: 199, quantity: 1 }]
+    );
+    const rows = lineRows(info.OrderItem.details[0]);
+    // 9.95 across 2.5/2.5: 4.98 + 4.97 — never 4.97/4.97 with a lost paise.
+    expect(rows.map((row) => row.amount)).toEqual(["4.98", "4.97"]);
+    expect(rows.reduce((n, row) => n + paiseOf(row.amount), 0)).toBe(995);
+    expect(info.Tax.details.map((row: any) => row.tax)).toEqual(["4.98", "4.97"]);
+    expect(info.Order.details.tax_total).toBe("9.95");
+    expect(info.Order.details.total).toBe("208.95");
+  });
+
+  it("blocks when the captured catalogue cannot represent 5% food GST", () => {
+    for (const taxes of [
+      // A lone 18% packing row: the food rate is simply not in the catalogue.
+      [{ id: "13", name: "Packing GST", rate: 18 }],
+      // No subset sums to 5%: 2.5, 12, 14.5 and 14.5 are all outside tolerance.
+      [
+        { id: "11", name: "CGST", rate: 2.5 },
+        { id: "13", name: "Packing GST", rate: 12 },
+      ],
+    ]) {
+      const caught = (() => {
+        try {
+          build(taxes);
+          return null;
+        } catch (err: any) {
+          return err;
+        }
+      })();
+      expect(caught).toBeInstanceOf(PetpoojaStructuralError);
+      expect(String(caught.message)).toContain("food_gst_rows_unrepresentable");
+      expect(String(caught.message)).toContain("cannot represent the 5%");
+      expect(caught.gaps?.[0]?.field).toBe("Tax.details");
+    }
+  });
+});
+
+/**
+ * Audit finding (legacy/mixed classification): a persisted order WITHOUT
+ * `pricing.taxModel` is GST-inclusive by definition. A catalog flag flipped
+ * after payment must not restate a paid ticket as ex-GST.
+ */
+describe("legacy tax-model classification (transition)", () => {
+  const paiseOf = (wire: string) => Math.round(Number(wire) * 100);
+  const legacyPricing = () => ({
+    foodSubtotal: 575,
+    gst: 27.38,
+    packagingFee: 15,
+    deliveryFee: 60,
+    discount: 0,
+    loyaltyDiscount: 0,
+    grandTotal: 650,
+  });
+
+  it("keeps a legacy order inclusive even when today's catalog flag says ex-GST", () => {
+    const o = order({ fulfillmentType: "DELIVERY", paymentMethod: "COD", pricing: legacyPricing() });
+    const catalogLines = [
+      { unitPrice: 235, name: "Burger", posItemId: "101", addons: [], taxInclusive: false },
+      { unitPrice: 105, name: "Fries", posItemId: "102", addons: [], taxInclusive: false },
+    ];
+    const info = formatPetpoojaOrderPayload(
+      o,
+      BRANCH,
+      "PP_B1",
+      "b1",
+      o.id,
+      undefined,
+      catalogLines
+    ).orderinfo.OrderInfo;
+    for (const line of info.OrderItem.details) {
+      expect(line.tax_inclusive).toBe(true);
+      expect(line).not.toHaveProperty("item_tax");
+    }
+    expect(info.Tax.details).toEqual([]);
+    expect(info.Order.details.tax_total).toBe("0.00");
+    // The push path's ticket-total fence compares this to pricing.grandTotal:
+    // an inclusive KOT collects exactly what the legacy customer paid.
+    expect(Number(info.Order.details.total) * 100).toBe(
+      Math.round(o.pricing.grandTotal * 100)
+    );
+    expect(info.Order.details.collect_cash).toBe("650.00");
+  });
+
+  it("keeps an explicit legacy pricing.taxInclusive:false order ex-GST", () => {
+    // A pre-2026-12-16 ex-GST row: GST was ADDED on the pre-GST food and no
+    // packaging GST existed yet.
+    const o = order({
+      fulfillmentType: "DELIVERY",
+      paymentMethod: "COD",
+      pricing: {
+        taxInclusive: false,
+        foodSubtotal: 575,
+        gst: 28.75,
+        packagingFee: 15,
+        deliveryFee: 60,
+        discount: 0,
+        loyaltyDiscount: 0,
+        grandTotal: 678.75,
+      },
+    });
+    const info = formatPetpoojaOrderPayload(o, BRANCH, "PP_B1", "b1", o.id).orderinfo.OrderInfo;
+    for (const line of info.OrderItem.details) {
+      expect(line.tax_inclusive).toBe(false);
+      expect(Array.isArray(line.item_tax)).toBe(true);
+    }
+    const summaryPaise = info.Tax.details.reduce(
+      (sum: number, row: any) => sum + paiseOf(row.tax),
+      0
+    );
+    expect(summaryPaise).toBe(2875);
+    expect(info.Order.details.tax_total).toBe("28.75");
+    expect(info.Order.details.pc_tax_amount).toBe("0.00");
+    expect(Number(info.Order.details.total) * 100).toBe(67875);
+  });
+
+  it("never emits a basket that mixes inclusive and ex-GST lines", () => {
+    // One persisted tax model decides EVERY line, so a caller cannot produce a
+    // half-inclusive ticket that no single GST allocation could explain. (The
+    // formatter's mixed-basket guard would park such a basket outright; it is
+    // unreachable through the order-level stamp, which is the point.)
+    const o = order({ fulfillmentType: "TAKEAWAY", paymentMethod: "COD", pricing: legacyPricing() });
+    const catalogLines = [
+      { unitPrice: 235, name: "Burger", posItemId: "101", addons: [], taxInclusive: true },
+      { unitPrice: 105, name: "Fries", posItemId: "102", addons: [], taxInclusive: false },
+    ];
+    const legacyInfo = formatPetpoojaOrderPayload(
+      o, BRANCH, "PP_B1", "b1", o.id, undefined, catalogLines
+    ).orderinfo.OrderInfo;
+    expect(new Set(legacyInfo.OrderItem.details.map((line: any) => line.tax_inclusive))).toEqual(
+      new Set([true])
+    );
+
+    const exclusiveInfo = formatPetpoojaOrderPayload(
+      {
+        ...o,
+        pricing: {
+          taxModel: "exclusive",
+          taxInclusive: false,
+          foodSubtotal: 575,
+          foodGst: 28.75,
+          packagingFee: 15,
+          packagingGst: 0.75,
+          gst: 29.5,
+          deliveryFee: 0,
+          discount: 0,
+          loyaltyDiscount: 0,
+          grandTotal: 619.5,
+        },
+      },
+      BRANCH, "PP_B1", "b1", o.id, undefined, catalogLines
+    ).orderinfo.OrderInfo;
+    expect(new Set(exclusiveInfo.OrderItem.details.map((line: any) => line.tax_inclusive))).toEqual(
+      new Set([false])
+    );
+  });
+});
+

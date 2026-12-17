@@ -143,7 +143,8 @@ async function createCodDelivery(orderId = ORDER, extra: Record<string, any> = {
     storeId: "s1",
     orderType: "takeaway",
     items: [{ productId: "p1", quantity: 1 }],
-    expectedTotalPaise: 11500,
+    // ₹100 pre-GST food + 5% GST ₹5 + ₹15 packaging + 5% GST ₹0.75 = ₹120.75.
+    expectedTotalPaise: 12075,
   });
   const seeded = documentOf(orderId);
   h.docs.set(`orders/${orderId}`, {
@@ -152,15 +153,16 @@ async function createCodDelivery(orderId = ORDER, extra: Record<string, any> = {
     fulfillment: "delivery",
     fulfillmentType: "delivery",
     deliveryAddress: { line1: "1 Main Road", lat: 21.2, lng: 72.8, city: "Surat" },
-    cashDuePaise: 16500,
+    // ₹120.75 + ₹50 delivery (untaxed) = ₹170.75 cash due.
+    cashDuePaise: 17075,
     pricing: {
       ...seeded.pricing,
-      grandTotal: 165,
+      grandTotal: 170.75,
       deliveryFee: 50,
-      split: { ...seeded.pricing.split, totalAmountPaise: 16500 },
+      split: { ...seeded.pricing.split, totalAmountPaise: 17075 },
     },
-    totals: { ...seeded.totals, grandTotal: 165, deliveryFee: 50 },
-    total: 165,
+    totals: { ...seeded.totals, grandTotal: 170.75, deliveryFee: 50 },
+    total: 170.75,
     deliveryFee: 50,
     cashOnDelivery: {
       maxOrderValuePaise: seeded.cashOnDelivery?.maxOrderValuePaise ?? 500000,
@@ -196,6 +198,45 @@ describe("F6: a COD delivery order gets its hand-over code at confirmation", () 
     expect(order.deliveryOtpConsumedAt).toBeUndefined();
   });
 
+  it("durably queues the KOT in the accept transaction — and never before acceptance", async () => {
+    // Walk-in cash: no queue stamp exists at creation; the SERVER cash
+    // create lane stamps its own orders, this seeded walk-in does not.
+    h.docs.set("orders/ord_walkin_queue", {
+      customerId: "cust_walkin", branchId: "branch_a", orderType: "takeaway",
+      status: { code: "PLACED", terminal: false },
+      paymentMethod: "cash", paymentStatus: "pending", payment: { method: "cash", status: "pending" },
+    });
+    expect(h.docs.get("orders/ord_walkin_queue").petpoojaStatus).toBeUndefined();
+
+    await bumpOrderStatus({ orderId: "ord_walkin_queue", status: "accepted", caller: STAFF });
+
+    const walkin = h.docs.get("orders/ord_walkin_queue");
+    expect(walkin.status).toMatchObject({ code: "CONFIRMED", terminal: false });
+    // The accept intent is durable in the SAME write as the status, so a
+    // disabled bridge / crash / failed claim in the inline trigger push
+    // cannot lose the ticket: the retry worker's pending_retry scan sees it.
+    expect(walkin.petpoojaStatus).toBe("pending_retry");
+    expect(walkin.petpoojaSyncStatus).toBe("pending_retry");
+
+    // Server cash orders are stamped at create and stay queued at accept.
+    await createCodDelivery();
+    expect(documentOf().petpoojaStatus).toBe("pending_retry");
+    await bumpOrderStatus({ orderId: ORDER, status: "accepted", caller: STAFF });
+    expect(documentOf().petpoojaStatus).toBe("pending_retry");
+    expect(documentOf().petpoojaSyncStatus).toBe("pending_retry");
+
+    // A gateway order's accept bump is NOT this lane: no queue stamp is
+    // written here (its confirm already queued/synced the KOT).
+    h.docs.set("orders/ord_gateway_queue", {
+      customerId: CUSTOMER, branchId: "branch_a", orderType: "delivery",
+      status: { code: "PLACED", terminal: false },
+      paymentChannel: "razorpay",
+      paymentMethod: "upi", paymentStatus: "completed", payment: { method: "upi", status: "completed" },
+    });
+    await bumpOrderStatus({ orderId: "ord_gateway_queue", status: "accepted", caller: STAFF });
+    expect(h.docs.get("orders/ord_gateway_queue").petpoojaStatus).toBeUndefined();
+  });
+
   it("is idempotent: a repeated accept never rewrites or reissues the code", async () => {
     await createCodDelivery();
     await bumpOrderStatus({ orderId: ORDER, status: "accepted", caller: STAFF });
@@ -224,7 +265,7 @@ describe("F6: a COD delivery order gets its hand-over code at confirmation", () 
   });
 
   it("leaves COD takeaway and walk-in alone, and refuses a client-typed 'cod' without the server marker", async () => {
-    await createCodDelivery(ORDER, { orderType: "takeaway", deliveryQuoteId: undefined, expectedTotalPaise: 11500, address: undefined, deliveryAddress: undefined });
+    await createCodDelivery(ORDER, { orderType: "takeaway", deliveryQuoteId: undefined, expectedTotalPaise: 12075, address: undefined, deliveryAddress: undefined });
     await bumpOrderStatus({ orderId: ORDER, status: "accepted", caller: STAFF });
     expect(documentOf().status.code).toBe("CONFIRMED");
     expect(hasDeliveryOtpHash(documentOf())).toBe(false);
@@ -249,15 +290,18 @@ describe("F6: a COD delivery order gets its hand-over code at confirmation", () 
       bumpOrderStatus({ orderId: "ord_client_cod", status: "accepted", caller: STAFF })
     ).rejects.toMatchObject({ statusCode: 409, code: "ORDER_NOT_PAID" });
     expect(h.docs.get("orders/ord_client_cod").deliveryOtpHash).toBeUndefined();
+    // A refused accept queues nothing: no ticket (or worker row) for a bump
+    // that never committed.
+    expect(h.docs.get("orders/ord_client_cod").petpoojaStatus).toBeUndefined();
   });
 
   it("never mints for an already-collected or gateway-paid order", async () => {
     await createCodDelivery();
     h.docs.set(`orders/${ORDER}`, {
       ...documentOf(),
-      cashCollectedPaise: 16500,
+      cashCollectedPaise: 17075,
       paymentStatus: "paid",
-      payment: { method: "cod", status: "completed", cashCollectedPaise: 16500 },
+      payment: { method: "cod", status: "completed", cashCollectedPaise: 17075 },
     });
     await bumpOrderStatus({ orderId: ORDER, status: "accepted", caller: STAFF });
     expect(documentOf().deliveryOtpHash).toBeUndefined();
@@ -334,13 +378,13 @@ describe("F6 end to end: dispatch, lockout, then the correct code completes the 
     const delivered = documentOf();
     expect(delivered.status).toMatchObject({ code: "DELIVERED", terminal: true });
     expect(delivered.deliveryStatus).toBe("delivered");
-    expect(delivered.cashCollectedPaise).toBe(16500);
+    expect(delivered.cashCollectedPaise).toBe(17075);
     expect(delivered.cashCollectedAt).toBe("SERVER_TS");
     expect(delivered.paymentStatus).toBe("paid");
     expect(delivered.payment).toMatchObject({
       method: "cod",
       status: "completed",
-      cashCollectedPaise: 16500,
+      cashCollectedPaise: 17075,
     });
     // Cash is never dressed up as a gateway capture.
     expect(delivered.paymentChannel).toBe("cash");

@@ -372,8 +372,12 @@ describe("Petpooja menuSyncWebhook Firestore doc ID validation (F2 stress)", () 
       .map((k) => savedDocs[k]);
     const latestLog = syncLogs[syncLogs.length - 1];
     expect(latestLog.status).toBe("COMPLETED");
-    // 5 valid items: the 2 originals, the padded-id item, and the 3 fillers.
-    expect(latestLog.created).toBe(5);
+    // 5 valid items: the padded-id original + 3 fillers already existed
+    // (updated), only the non-padded sku_distinct is new (created), and the
+    // ghost SKU was delisted (deleted). Truthful counters, not valid-count.
+    expect(latestLog.created).toBe(1);
+    expect(latestLog.updated).toBe(4);
+    expect(latestLog.deleted).toBe(1);
     expect(latestLog.malformedItemCount).toBe(2);
     expect(latestLog.anomalyCensus["exceeds_1500_bytes"]).toBe(2);
   });

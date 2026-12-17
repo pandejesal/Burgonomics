@@ -204,13 +204,16 @@ const TERMINAL_CODE_ONLY_SHAPES: Array<{ label: string; status: any }> = [
 describe("Petpooja status webhook — vendor lifecycle callbacks never move status backwards (F4)", () => {
   beforeEach(() => {
     for (const key of Object.keys(savedDocs)) delete savedDocs[key];
+    // Legacy client refs require a scoped branch: link branch_f4 to the
+    // restID these payloads now carry (unscoped legacy refs park instead).
+    savedDocs["branches/branch_f4"] = { petpoojaStoreId: "31z58ciw0h", name: "HL Road" };
   });
 
   it("keeps READY_FOR_PICKUP when a delayed ACCEPTED arrives afterwards", async () => {
     seedAt("ord_f4_ready_then_accept", "READY_FOR_PICKUP");
 
     await handlePetpoojaWebhook(
-      { order_id: "ord_f4_ready_then_accept", status: 2, id: "evt_f4_late_accept" },
+      { restID: "31z58ciw0h", order_id: "ord_f4_ready_then_accept", status: 2, id: "evt_f4_late_accept" },
       trusted
     );
 
@@ -226,7 +229,7 @@ describe("Petpooja status webhook — vendor lifecycle callbacks never move stat
     seedAt("ord_f4_ofd_then_ready", "OUT_FOR_DELIVERY");
 
     await handlePetpoojaWebhook(
-      { order_id: "ord_f4_ofd_then_ready", status: 5, id: "evt_f4_late_ready" },
+      { restID: "31z58ciw0h", order_id: "ord_f4_ofd_then_ready", status: 5, id: "evt_f4_late_ready" },
       trusted
     );
 
@@ -238,7 +241,7 @@ describe("Petpooja status webhook — vendor lifecycle callbacks never move stat
 
     // A -> B: the forward leg legitimately applies.
     await handlePetpoojaWebhook(
-      { order_id: "ord_f4_aba", status: 5, id: "evt_f4_aba_1" },
+      { restID: "31z58ciw0h", order_id: "ord_f4_aba", status: 5, id: "evt_f4_aba_1" },
       trusted
     );
     expect(statusCode("ord_f4_aba")).toBe("READY_FOR_PICKUP");
@@ -246,14 +249,14 @@ describe("Petpooja status webhook — vendor lifecycle callbacks never move stat
     // B -> A: the delayed re-accept must NOT rewind (the single-last-id replay
     // marker sees a different id, so only an ordering check can stop this).
     await handlePetpoojaWebhook(
-      { order_id: "ord_f4_aba", status: 2, id: "evt_f4_aba_2" },
+      { restID: "31z58ciw0h", order_id: "ord_f4_aba", status: 2, id: "evt_f4_aba_2" },
       trusted
     );
     expect(statusCode("ord_f4_aba")).toBe("READY_FOR_PICKUP");
 
     // And the vendor's own next report of the same rank changes nothing.
     await handlePetpoojaWebhook(
-      { order_id: "ord_f4_aba", status: 5, id: "evt_f4_aba_3" },
+      { restID: "31z58ciw0h", order_id: "ord_f4_aba", status: 5, id: "evt_f4_aba_3" },
       trusted
     );
     expect(statusCode("ord_f4_aba")).toBe("READY_FOR_PICKUP");
@@ -267,7 +270,7 @@ describe("Petpooja status webhook — vendor lifecycle callbacks never move stat
     });
 
     await handlePetpoojaWebhook(
-      { order_id: "ord_f4_staff_preparing", status: "Accept", id: "evt_f4_staff" },
+      { restID: "31z58ciw0h", order_id: "ord_f4_staff_preparing", status: "Accept", id: "evt_f4_staff" },
       trusted
     );
 
@@ -283,7 +286,7 @@ describe("Petpooja status webhook — vendor lifecycle callbacks never move stat
     seedAt("ord_f4_forward", "PLACED");
 
     await handlePetpoojaWebhook(
-      { order_id: "ord_f4_forward", status: "Accept", id: "evt_f4_fwd_1" },
+      { restID: "31z58ciw0h", order_id: "ord_f4_forward", status: "Accept", id: "evt_f4_fwd_1" },
       trusted
     );
     expect(savedDocs["orders/ord_f4_forward"].status).toMatchObject({
@@ -293,7 +296,7 @@ describe("Petpooja status webhook — vendor lifecycle callbacks never move stat
     });
 
     await handlePetpoojaWebhook(
-      { order_id: "ord_f4_forward", status: 5, id: "evt_f4_fwd_2" },
+      { restID: "31z58ciw0h", order_id: "ord_f4_forward", status: 5, id: "evt_f4_fwd_2" },
       trusted
     );
     expect(savedDocs["orders/ord_f4_forward"].status).toMatchObject({
@@ -302,7 +305,7 @@ describe("Petpooja status webhook — vendor lifecycle callbacks never move stat
     });
 
     await handlePetpoojaWebhook(
-      { order_id: "ord_f4_forward", status: 4, id: "evt_f4_fwd_3" },
+      { restID: "31z58ciw0h", order_id: "ord_f4_forward", status: 4, id: "evt_f4_fwd_3" },
       trusted
     );
     expect(savedDocs["orders/ord_f4_forward"].status).toMatchObject({
@@ -317,7 +320,7 @@ describe("Petpooja status webhook — vendor lifecycle callbacks never move stat
     seedAt("ord_f4_dinein", "READY_TO_SERVE", { fulfillmentType: "dinein" });
 
     await handlePetpoojaWebhook(
-      { order_id: "ord_f4_dinein", status: 5, id: "evt_f4_dinein" },
+      { restID: "31z58ciw0h", order_id: "ord_f4_dinein", status: 5, id: "evt_f4_dinein" },
       trusted
     );
 
@@ -331,7 +334,7 @@ describe("Petpooja status webhook — vendor lifecycle callbacks never move stat
 
     await handlePetpoojaWebhook(
       {
-        order_id: "ord_f4_cancel_ready",
+        restID: "31z58ciw0h", order_id: "ord_f4_cancel_ready",
         status: -1,
         cancel_reason: "item 86ed mid-prep",
         id: "evt_f4_cancel",
@@ -368,7 +371,7 @@ describe("Petpooja status webhook — vendor lifecycle callbacks never move stat
 
     await handlePetpoojaWebhook(
       {
-        order_id: "ord_f4_late_id",
+        restID: "31z58ciw0h", order_id: "ord_f4_late_id",
         petpooja_order_id: "PP-F4-LATE-1",
         status: "Accept",
         id: "evt_f4_late_id",
@@ -393,7 +396,7 @@ describe("Petpooja status webhook — vendor lifecycle callbacks never move stat
     seedAt("ord_f4_raw", "READY_FOR_PICKUP");
 
     await handlePetpoojaWebhook(
-      { order_id: "ord_f4_raw", status: 2, id: "evt_f4_raw" },
+      { restID: "31z58ciw0h", order_id: "ord_f4_raw", status: 2, id: "evt_f4_raw" },
       trusted
     );
 
@@ -413,7 +416,7 @@ describe("Petpooja status webhook — vendor lifecycle callbacks never move stat
     };
 
     await handlePetpoojaWebhook(
-      { order_id: "ord_f4_legacy", status: "Accept", id: "evt_f4_legacy" },
+      { restID: "31z58ciw0h", order_id: "ord_f4_legacy", status: "Accept", id: "evt_f4_legacy" },
       trusted
     );
 
@@ -435,6 +438,7 @@ describe("Petpooja status webhook — vendor lifecycle callbacks never move stat
     for (const claim of untrustedClaims) {
       await handlePetpoojaWebhook(
         {
+          restID: "31z58ciw0h",
           order_id: claim.orderRef,
           status: claim.status,
           id: `evt_untrusted_${claim.orderRef}`,
@@ -463,6 +467,7 @@ describe("Petpooja status webhook — code-only terminal vocabulary is honoured 
 
   beforeEach(() => {
     for (const key of Object.keys(savedDocs)) delete savedDocs[key];
+    savedDocs["branches/branch_f4"] = { petpoojaStoreId: "31z58ciw0h", name: "HL Road" };
     fetchSpy.mockClear();
     vi.stubGlobal("fetch", fetchSpy);
   });
@@ -490,7 +495,7 @@ describe("Petpooja status webhook — code-only terminal vocabulary is honoured 
       const original = seedCodeOnly(orderId, status);
 
       await handlePetpoojaWebhook(
-        { order_id: orderId, status: "Accept", id: "evt_l2_late_accept" },
+        { restID: "31z58ciw0h", order_id: orderId, status: "Accept", id: "evt_l2_late_accept" },
         trusted
       );
 
@@ -513,7 +518,7 @@ describe("Petpooja status webhook — code-only terminal vocabulary is honoured 
       // A refund-requesting cancellation is the destructive shape: if the
       // terminal guard misses the code-only row, a refund row appears.
       await handlePetpoojaWebhook(
-        { order_id: orderId, status: -1, cancel_reason: "late POS cancel", id: "evt_l2_late_cancel" },
+        { restID: "31z58ciw0h", order_id: orderId, status: -1, cancel_reason: "late POS cancel", id: "evt_l2_late_cancel" },
         trusted
       );
 
@@ -530,7 +535,7 @@ describe("Petpooja status webhook — code-only terminal vocabulary is honoured 
     seedAt("ord_l2_forward", "CONFIRMED");
 
     await handlePetpoojaWebhook(
-      { order_id: "ord_l2_forward", status: 5, id: "evt_l2_forward" },
+      { restID: "31z58ciw0h", order_id: "ord_l2_forward", status: 5, id: "evt_l2_forward" },
       trusted
     );
 
@@ -547,11 +552,11 @@ describe("Petpooja status webhook — code-only terminal vocabulary is honoured 
     seedAt("ord_l2_cancelled", "CANCELLED");
 
     await handlePetpoojaWebhook(
-      { order_id: "ord_l2_delivered", status: "Accept", id: "evt_l2_delivered" },
+      { restID: "31z58ciw0h", order_id: "ord_l2_delivered", status: "Accept", id: "evt_l2_delivered" },
       trusted
     );
     await handlePetpoojaWebhook(
-      { order_id: "ord_l2_cancelled", status: "Accept", id: "evt_l2_cancelled" },
+      { restID: "31z58ciw0h", order_id: "ord_l2_cancelled", status: "Accept", id: "evt_l2_cancelled" },
       trusted
     );
 
@@ -568,7 +573,7 @@ describe("Petpooja status webhook — code-only terminal vocabulary is honoured 
     seedAt("ord_l2_ready_from_placed", "PLACED");
 
     await handlePetpoojaWebhook(
-      { order_id: "ord_l2_ready_from_placed", status: 5, id: "evt_l2_ready" },
+      { restID: "31z58ciw0h", order_id: "ord_l2_ready_from_placed", status: 5, id: "evt_l2_ready" },
       trusted
     );
 

@@ -324,11 +324,16 @@ describe("KOT-PHONE customer contact on the relayed KOT", () => {
     expect(String(doc.lastPetpoojaError)).toMatch(/reconcile/i);
   });
 
-  it("parks a zero-total KOT instead of POSTing it", async () => {
+  it("parks a KOT resolving to zero against a positive grandTotal instead of POSTing it", async () => {
+    // A RECONCILED ₹0 (resolved == expected == 0, e.g. a 100% coupon) pushes
+    // since the financial/blocker follow-up — see
+    // petpooja.kot-financial-blockers.test.ts. What still parks is a zero
+    // RESOLVED total against a positive customer total: pricing data missing
+    // upstream, fenced here as a mismatch.
     savedDocs["products/prod_phone"].price = 0;
     seedCustomerAppOrder("ord_zero_total", {
       pricing: {
-        grandTotal: 0,
+        grandTotal: 250,
         gst: 0,
         packagingFee: 0,
         deliveryFee: 0,

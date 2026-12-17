@@ -220,8 +220,14 @@ describe("Petpooja status webhook — atomic terminal/replay transaction race de
     expect(refundDocs()).toEqual([]);
     expect(savedDocs["orders/ord_race_cancel"].payment?.refundStatus).toBeUndefined();
 
-    // 3. Must NOT have executed post-tx plain overwrite
-    expect(writeMetrics.plainSetCalls).toBe(0);
+    // 3. Must NOT have executed a post-tx plain overwrite OF THE ORDER.
+    // #18: the single plain set is the terminal-conflict PARK write to the
+    // review queue (never the order doc) — evidence, not a mutation.
+    expect(writeMetrics.plainSetCalls).toBe(1);
+    expect(savedDocs["orders/ord_race_cancel"].petpoojaKitchenStatus).toBeUndefined();
+    expect(
+      savedDocs["unmatched_petpooja_orders/upo_ord_race_cancel"]
+    ).toMatchObject({ type: "terminal_conflict" });
   });
 
   it("Happy path applied callback executes inside transaction exactly once and NEVER falls through to legacy plain-write path", async () => {
@@ -444,5 +450,47 @@ describe("Petpooja status webhook — atomic terminal/replay transaction race de
     // Event parked for review
     expect(savedDocs["unmatched_petpooja_orders/upo_PP-RACE-1"]).toBeDefined();
     expect(savedDocs["unmatched_petpooja_orders/upo_PP-RACE-1"].status).toBe("needs_review");
+  });
+
+  it("Race: POS-resolved order transferred to another branch between lookup and tx -> authenticated POS callback is not applied from the old outlet", async () => {
+    savedDocs["orders/ord_pos_branch_race"] = {
+      id: "ord_pos_branch_race",
+      branchId: "branch_race_1",
+      petpoojaOrderId: "PP-BRANCH-1",
+      petpoojaStatus: "pending_retry",
+      status: { code: "PENDING", label: "Pending", kind: "upcoming", terminal: false },
+    };
+    savedDocs["branches/branch_race_2"] = { petpoojaStoreId: "store_race_2", name: "Second Branch" };
+
+    // After the POS-id lookup scoped the order to branch_race_1, the order is
+    // transferred to branch_race_2 before the transaction reads it.
+    let injected = false;
+    txHooks.beforeTxGet = async (path: string) => {
+      if (path === "orders/ord_pos_branch_race" && !injected) {
+        injected = true;
+        savedDocs["orders/ord_pos_branch_race"].branchId = "branch_race_2";
+      }
+    };
+
+    await handlePetpoojaWebhook(
+      {
+        restID: "store_race_1",
+        orderID: "PP-BRANCH-1",
+        status: "Accept",
+      },
+      { authenticated: true }
+    );
+
+    // Branch recheck on the fresh snapshot must refuse the stale outlet scope:
+    // no kitchen status, no synced stamp, no transaction write to the order.
+    expect(savedDocs["orders/ord_pos_branch_race"].branchId).toBe("branch_race_2");
+    expect(savedDocs["orders/ord_pos_branch_race"].petpoojaKitchenStatus).toBeUndefined();
+    expect(savedDocs["orders/ord_pos_branch_race"].petpoojaStatus).toBe("pending_retry");
+    expect(savedDocs["orders/ord_pos_branch_race"].status).toMatchObject({ code: "PENDING" });
+    expect(writeMetrics.txSetCalls).toBe(0);
+
+    // Event parked for review under the resolved order id.
+    expect(savedDocs["unmatched_petpooja_orders/upo_ord_pos_branch_race"]).toBeDefined();
+    expect(savedDocs["unmatched_petpooja_orders/upo_ord_pos_branch_race"].status).toBe("needs_review");
   });
 });

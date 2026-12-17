@@ -372,6 +372,16 @@ describe("Item On/Off — documented itemID array", () => {
       body: DOCUMENTED_STOCK_FAILED,
     });
   });
+
+  it("answers a batch-level refusal with HTTP 400 and the documented failure body", () => {
+    // W1-R6-F4: an over-cap batch is a caller-fixable refusal, not a success.
+    // The body already said `code: 400`, so pairing it with HTTP 200 was a
+    // contradiction (any status-only caller read it as success).
+    expect(stockWebhookReply({ outcome: "refused", retryable: false, reason: "over cap" })).toEqual({
+      httpStatus: 400,
+      body: DOCUMENTED_STOCK_FAILED,
+    });
+  });
 });
 
 describe("Get Store Status — documented body from real branch state", () => {

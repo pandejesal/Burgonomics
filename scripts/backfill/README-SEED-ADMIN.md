@@ -36,29 +36,31 @@ reported as errors and the run stops; the script never creates branches.
 
 ## 3. Plan (read-only, the default)
 
-Build + run from the repo root (Windows cmd/PowerShell):
+Build + run from the repo root (any shell; the npm script calls the portable
+`scripts/backfill/run.mjs` launcher):
 
 ```bash
 npm --prefix functions run backfill:seed-admin -- \
   --uid "<firebaseAuthUid>" \
-  --email pandejesal@gmail.com \
-  --phone "+91 9106515036" \
+  --email "<operator email address>" \
+  --phone "<E.164 phone number>" \
   --outlets ./outlets.json \
   --project burgonomics-prod
 ```
 
-The npm script compiles `scripts/backfill/tsconfig.json`, sets `NODE_PATH` and
-runs the compiled tool. The plan prints the resolved project, the two target
+The npm script compiles `scripts/backfill/tsconfig.json`, then runs the compiled
+tool through `scripts/backfill/run.mjs` (which sets `NODE_PATH` portably). The
+plan prints the resolved project, the two target
 paths and their exact field payloads, the validated branch list, and the number
 of existing `admins` rows. It performs **zero writes**.
 
-POSIX equivalent:
+Manual equivalent:
 
 ```bash
 cd functions && ./node_modules/.bin/tsc -p ../scripts/backfill/tsconfig.json && \
-  NODE_PATH=node_modules node ../scripts/backfill/dist/seedFirstAdmin.js \
-  --uid "<firebaseAuthUid>" --email pandejesal@gmail.com \
-  --phone "+91 9106515036" --outlets ./outlets.json --project burgonomics-prod
+  node ../scripts/backfill/run.mjs seedFirstAdmin.js \
+  --uid "<firebaseAuthUid>" --email "<operator email address>" \
+  --phone "<E.164 phone number>" --outlets ./outlets.json --project burgonomics-prod
 ```
 
 Auth: `GOOGLE_APPLICATION_CREDENTIALS=/path/to/serviceAccount.json` or

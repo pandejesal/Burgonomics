@@ -1,5 +1,12 @@
 import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
+import {
+  assertPetpoojaStoreIdAvailableForBranch,
+  isLegitimateOutletAliasPair,
+  normalizeOutletBindingValue,
+  outletBindingQueryValues,
+  outletBindingValueMatches,
+} from "../branches/branchSecrets";
 
 /**
  * Private homes for the two outlet identifiers that currently sit on the
@@ -17,9 +24,37 @@ export const ADMIN_STORES_PRIVATE = "admin_stores_private";
 export const BRANCH_SECRETS_COLLECTION = "branch_secrets";
 export const BRANCH_LINK_FIELD = "partnerBranchId";
 export const REST_ID_FIELD = "petpoojaRestId";
+/**
+ * The canonical outbound binding field on `branch_secrets`. The mirror
+ * writes the outlet code to BOTH this and `petpoojaRestId` (same value) so
+ * the loader, reverse lookup and status badge all see one binding (#4a);
+ * cleanup clears both fields when they still carry the removed value.
+ */
+export const STORE_ID_FIELD = "petpoojaStoreId";
 
 export type OutletIdKind = "branchId" | "restId";
 export type OutletIdSource = "private" | "public" | "none";
+
+/**
+ * A FAILED private-outlet read/query. Typed so fail-closed callers (store
+ * status GET/UPDATE, the outlet gate) can distinguish "the private copy
+ * could not be read" from "there is no private copy" and refuse instead of
+ * hiding a live claim behind an empty result. The outlet VALUES are never
+ * carried on this error (the restId is a credential); only the field name /
+ * document id and the underlying cause code are retained.
+ */
+export class PrivateOutletLookupError extends Error {
+  readonly code = "PRIVATE_OUTLET_LOOKUP_FAILED";
+  readonly field?: string;
+  readonly storeId?: string;
+  constructor(message: string, opts?: { field?: string; storeId?: string; cause?: unknown }) {
+    super(message);
+    this.name = "PrivateOutletLookupError";
+    this.field = opts?.field;
+    this.storeId = opts?.storeId;
+    if (opts?.cause !== undefined) (this as any).cause = opts.cause;
+  }
+}
 
 export interface StoreOutletIds {
   branchId?: string;
@@ -53,6 +88,17 @@ export interface MirrorOptions {
 
 function nonEmptyString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+/**
+ * Outlet-binding (restId) normalisation shared with the branch loader:
+ * a finite numeric restId (ops store `135148` as a number) is a usable
+ * binding coerced to its string form on every read AND write here, never
+ * "absent". The branch-link field stays string-only (it is a Firestore
+ * document id, and existing readers pin that behaviour).
+ */
+function restIdValue(value: unknown): string | undefined {
+  return normalizeOutletBindingValue(value) || undefined;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -90,15 +136,18 @@ type OutletFieldState =
  * Distinguishes the three states a caller/trigger snapshot can carry:
  * a usable value, an EXPLICIT clear (key present but empty), and ABSENT
  * (key missing — e.g. an already-migrated doc, which must never wipe the
- * private copy). Malformed non-string values are treated as absent, matching
- * `readOutletIdFields`.
+ * private copy). For the restId field a finite NUMBER is a value (shared
+ * `normalizeOutletBindingValue`), so numeric-stored ids flow through
+ * mirror/patch builders as strings; other malformed values are absent,
+ * matching `readOutletIdFields`.
  */
-function outletFieldState(
+export function outletFieldState(
   doc: Record<string, unknown> | null,
   field: string
 ): OutletFieldState {
   if (!doc || !(field in doc)) return { kind: "absent" };
-  const value = nonEmptyString(doc[field]);
+  const value =
+    field === REST_ID_FIELD ? restIdValue(doc[field]) : nonEmptyString(doc[field]);
   if (value) return { kind: "value", value };
   if (isExplicitClearValue(doc[field])) return { kind: "clear" };
   return { kind: "absent" };
@@ -110,14 +159,18 @@ export function readOutletIdFields(data: unknown): StoreOutletIds {
   if (!doc) return {};
   return {
     branchId: nonEmptyString(doc[BRANCH_LINK_FIELD]),
-    restId: nonEmptyString(doc[REST_ID_FIELD]),
+    restId: restIdValue(doc[REST_ID_FIELD]),
   };
 }
 
 /**
- * Loads the private copy. A failed or missing read is NOT an unlinked outlet:
- * callers fall back to the public field while it still exists. The error is
- * reported without identifiers, because Firestore messages can echo documents.
+ * Loads the private copy. A MISSING read is not an unlinked outlet (callers
+ * fall back to the public field while it still exists), but a FAILED read
+ * propagates as a typed `PrivateOutletLookupError`: swallowing it as
+ * "not found" hid a live private claim behind the public fallback and let
+ * fail-closed paths (store-status GET/UPDATE, the outlet gate) proceed on
+ * an incomplete picture. The error is reported without outlet values,
+ * because Firestore messages can echo documents.
  */
 export async function loadPrivateStoreOutletIds(
   storeId: string,
@@ -136,7 +189,10 @@ export async function loadPrivateStoreOutletIds(
         typeof code === "string" ? code : "UNKNOWN"
       )}`
     );
-    return { ids: {}, found: false };
+    throw new PrivateOutletLookupError(
+      `Private outlet lookup failed for storeId=${JSON.stringify(storeId)}`,
+      { storeId, cause: err }
+    );
   }
 }
 
@@ -240,24 +296,52 @@ export async function resolveStoreOutletIds(
 /**
  * Reverse lookup on the PRIVATE collection. Returns document ids only, never
  * the identifier values; callers still read the storefront to decide whether a
- * hit is a live outlet. A failed lookup degrades to the caller's public query.
+ * hit is a live outlet. A failed lookup PROPAGATES as a typed
+ * `PrivateOutletLookupError` (fail closed): degrading to [] hid a second
+ * private claimant behind the public query, which is exactly the ambiguity
+ * the store-status paths must refuse on.
  */
 export async function findStoreIdsByPrivateOutletId(
   kind: OutletIdKind,
-  value: string,
+  value: string | number,
   reader?: FirestoreDocReader
 ): Promise<string[]> {
-  const wanted = nonEmptyString(value);
+  const wanted = kind === "restId" ? restIdValue(value) : nonEmptyString(value);
   if (!wanted) return [];
   const col = db?.collection?.(ADMIN_STORES_PRIVATE) as any;
   if (!col || typeof col.where !== "function") return [];
   const field = kind === "branchId" ? BRANCH_LINK_FIELD : REST_ID_FIELD;
+  // Firestore equality is type-sensitive: an integer-like restId is
+  // queried as BOTH the string and the numeric form so numeric-stored
+  // private copies are visible here too (unioned, deduped by store id).
+  const queryValues: Array<string | number> =
+    kind === "restId" ? outletBindingQueryValues(wanted) : [wanted];
   try {
-    const query = col.where(field, "==", wanted).limit(5);
-    const snap = reader ? await reader.get(query) : await query.get();
-    return (snap?.docs || [])
-      .map((doc: any) => (doc?.id ? String(doc.id) : ""))
-      .filter((id: string) => Boolean(id));
+    const ids = new Set<string>();
+    for (const queryValue of queryValues) {
+      const query = col.where(field, "==", queryValue).limit(5);
+      const snap = reader ? await reader.get(query) : await query.get();
+      for (const doc of snap?.docs || []) {
+        // Re-check when the snapshot carries data (a filter-ignoring
+        // double must not invent a match); normalised, so a numeric
+        // stored id matches the wanted string form.
+        let data: any = null;
+        try {
+          data = typeof doc?.data === "function" ? doc.data() : null;
+        } catch {
+          data = null;
+        }
+        if (data && field in data) {
+          const stored =
+            kind === "restId"
+              ? restIdValue(data[field])
+              : nonEmptyString(data[field]);
+          if (stored && !outletBindingValueMatches(stored, wanted)) continue;
+        }
+        if (doc?.id) ids.add(String(doc.id));
+      }
+    }
+    return [...ids];
   } catch (err: unknown) {
     const code = (err as { code?: unknown } | null)?.code;
     console.warn(
@@ -265,7 +349,10 @@ export async function findStoreIdsByPrivateOutletId(
         typeof code === "string" ? code : "UNKNOWN"
       )}`
     );
-    return [];
+    throw new PrivateOutletLookupError(
+      `Private outlet lookup failed for field=${field}`,
+      { field, cause: err }
+    );
   }
 }
 
@@ -289,11 +376,19 @@ export function privateOutletIdPatch(data: unknown): Record<string, unknown> {
   return patch;
 }
 
-/** Merge patch for `branch_secrets/{branchId}` (the restId half only). Explicit clears delete. */
+/**
+ * Merge patch for `branch_secrets/{branchId}`: BOTH outlet fields (same
+ * value), so a store-linked outlet resolves outbound (`petpoojaStoreId`)
+ * as well as inbound (`petpoojaRestId`). Explicit clears delete both.
+ */
 export function branchSecretRestIdPatch(data: unknown): Record<string, unknown> {
   const state = outletFieldState(asRecord(data), REST_ID_FIELD);
-  if (state.kind === "value") return { [REST_ID_FIELD]: state.value };
-  if (state.kind === "clear") return { [REST_ID_FIELD]: deleteSentinel() };
+  if (state.kind === "value") {
+    return { [REST_ID_FIELD]: state.value, [STORE_ID_FIELD]: state.value };
+  }
+  if (state.kind === "clear") {
+    return { [REST_ID_FIELD]: deleteSentinel(), [STORE_ID_FIELD]: deleteSentinel() };
+  }
   return {};
 }
 
@@ -340,7 +435,17 @@ async function loadCurrentPublicOutletStates(
  * branch rotation additionally deletes the restId from the PREVIOUS branch's
  * secret doc, so unlink/rotation never leaves the old credential behind.
  * Absent fields write nothing, so an already-migrated public doc cannot wipe
- * (or invent) a private copy.
+ * (or invent) a private copy. A restId value is written to BOTH
+ * `petpoojaRestId` and `petpoojaStoreId` on the branch secret (one canonical
+ * binding), after a cross-field uniqueness check that runs through
+ * `options.reader` when supplied (so tx callers — store-status,
+ * resolve-store-write — register the check as transaction reads and a
+ * concurrent bind retries instead of both passing); cleanup of a previous
+ * branch clears each field only when it still carries the removed value
+ * (or is the other half of that value's alias pair on the same doc). An
+ * existing legitimate alias pair on the intended branch is preserved
+ * untouched when the wanted restId is one half of it. Numeric restIds
+ * are normalised to strings on every read and write.
  *
  * Out-of-order guard: trigger retries can deliver an older snapshot after a
  * newer one already landed. On the non-transactional path (no reader — the
@@ -405,20 +510,22 @@ export async function mirrorStoreOutletIds(
       ? previousBranchId
       : undefined;
 
-  const branchSecretWrites = new Map<string, Record<string, unknown>>();
+  // Cleanup targets carry the restId this store previously held: a
+  // branch_secrets field is cleared only when it still carries THAT value,
+  // so a different live binding another store/outlet placed on the branch
+  // in the meantime is preserved (never silently clobbered).
+  const removedRestId = previousPrivate.restId;
+  const deleteTargets = new Map<string, string | undefined>();
   const queueRestDelete = (branchId: string | undefined) => {
     if (!branchId) return;
-    const patch = branchSecretWrites.get(branchId) ?? {};
-    patch[REST_ID_FIELD] = deleteSentinel();
-    branchSecretWrites.set(branchId, patch);
+    if (!deleteTargets.has(branchId)) deleteTargets.set(branchId, removedRestId);
   };
 
+  const wantedRestId =
+    effectiveRest.kind === "value" ? effectiveRest.value : undefined;
   if (effectiveRest.kind === "value") {
     // Rotation: strip the credential from the branch it used to live on.
     queueRestDelete(rotatedAwayBranchId);
-    if (intendedBranchId) {
-      branchSecretWrites.set(intendedBranchId, { [REST_ID_FIELD]: effectiveRest.value });
-    }
   } else if (effectiveRest.kind === "clear") {
     queueRestDelete(rotatedAwayBranchId);
     queueRestDelete(intendedBranchId ?? previousBranchId ?? callerBranchId);
@@ -426,6 +533,143 @@ export async function mirrorStoreOutletIds(
     // Branch-only unlink: the restId must die with the link even though the
     // caller did not re-send it.
     queueRestDelete(previousBranchId ?? callerBranchId);
+  }
+
+  // --- Branch-secrets reads + conflict checks (all before any write). ---
+  const readBranchSecret = async (
+    targetBranchId: string
+  ): Promise<Record<string, unknown> | null> => {
+    try {
+      const ref = db.collection(BRANCH_SECRETS_COLLECTION).doc(targetBranchId);
+      const snap = options.reader ? await options.reader.get(ref) : await ref.get();
+      if (!snap?.exists) return null;
+      return asRecord(snap.data?.()) ?? {};
+    } catch (err: unknown) {
+      const code = (err as { code?: unknown } | null)?.code;
+      console.warn(
+        `[OutletIds] branch_secrets read failed branchId=${JSON.stringify(targetBranchId)} code=${JSON.stringify(
+          typeof code === "string" ? code : "UNKNOWN"
+        )}`
+      );
+      return null;
+    }
+  };
+
+  const branchSecretDocs = new Map<string, Record<string, unknown> | null>();
+  const readTargets = new Set<string>(deleteTargets.keys());
+  if (wantedRestId && intendedBranchId) readTargets.add(intendedBranchId);
+  for (const targetBranchId of readTargets) {
+    branchSecretDocs.set(targetBranchId, await readBranchSecret(targetBranchId));
+  }
+
+  // Set when the intended branch already carries a legitimate alias
+  // pair (numeric id + sharing code) of which `wantedRestId` is one
+  // half: the pair is preserved untouched below instead of collapsing
+  // both fields to the one value this store carries.
+  let preserveExistingAliasPair = false;
+  if (wantedRestId && intendedBranchId) {
+    // Cross-field uniqueness (#4a): refuse BEFORE any write when another
+    // branch already carries this outlet code in EITHER field, or when the
+    // check cannot be verified — writing it here would make the reverse
+    // lookup ambiguous. The refusal message names only branch ids. The
+    // check runs through the caller's reader when supplied, so inside a
+    // transaction (store-status / resolve-store-write) a concurrent bind
+    // conflicts with this transaction's reads instead of both passing.
+    try {
+      await assertPetpoojaStoreIdAvailableForBranch(
+        intendedBranchId,
+        wantedRestId,
+        options.reader
+      );
+    } catch (err: unknown) {
+      console.error(
+        `[OutletIds] refusing branch_secrets mirror storeId=${JSON.stringify(storeId)} branchId=${JSON.stringify(intendedBranchId)}: ${
+          err instanceof Error ? err.message : "uniqueness check failed"
+        }`
+      );
+      throw err;
+    }
+    // Same-branch clobber guard: an existing binding on the intended
+    // branch that THIS store did not previously carry belongs to another
+    // outlet/store — replacing it would silently repoint the branch.
+    // Values are normalised first, so a numeric-stored binding is seen
+    // (and compared) exactly like its string form.
+    const existing = branchSecretDocs.get(intendedBranchId);
+    if (existing) {
+      const existingStoreValue = normalizeOutletBindingValue(existing[STORE_ID_FIELD]);
+      const existingRestValue = normalizeOutletBindingValue(existing[REST_ID_FIELD]);
+      const existingValues = [existingRestValue, existingStoreValue].filter(
+        (value): value is string => Boolean(value)
+      );
+      preserveExistingAliasPair = Boolean(
+        existingStoreValue &&
+          existingRestValue &&
+          existingStoreValue !== existingRestValue &&
+          isLegitimateOutletAliasPair(existingStoreValue, existingRestValue) &&
+          (existingStoreValue === wantedRestId || existingRestValue === wantedRestId)
+      );
+      const foreign = preserveExistingAliasPair
+        ? []
+        : existingValues.filter(
+            (value) =>
+              value !== wantedRestId &&
+              !(previousBranchId === intendedBranchId && value === removedRestId)
+          );
+      if (foreign.length > 0) {
+        console.error(
+          `[OutletIds] refusing to overwrite existing outlet binding branchId=${JSON.stringify(intendedBranchId)} storeId=${JSON.stringify(storeId)} fields=${[REST_ID_FIELD, STORE_ID_FIELD].join(",")}`
+        );
+        throw new Error(
+          `branch_secrets for branch ${intendedBranchId} already carries a different Petpooja outlet binding — refusing to mirror store ${storeId} over it. Unlink the existing binding first.`
+        );
+      }
+    }
+  }
+
+  // Conditional cleanup: clear each field only when it still carries the
+  // removed value (or is absent/empty); preserve any other live binding.
+  // With no known removed value (explicit unlink without a prior private
+  // copy) both fields are cleared, as before — now including
+  // `petpoojaStoreId`, whose stale survivor previously kept resolving the
+  // old outlet after rotation.
+  const branchSecretWrites = new Map<string, Record<string, unknown>>();
+  for (const [targetBranchId, removedValue] of deleteTargets) {
+    const doc = branchSecretDocs.get(targetBranchId) ?? null;
+    const patch: Record<string, unknown> = {};
+    // Normalised reads: a numeric-stored field value compares equal to
+    // its string removed form instead of surviving cleanup as "absent".
+    const docStoreValue = doc
+      ? normalizeOutletBindingValue(doc[STORE_ID_FIELD]) || undefined
+      : undefined;
+    const docRestValue = doc
+      ? normalizeOutletBindingValue(doc[REST_ID_FIELD]) || undefined
+      : undefined;
+    // A legitimate alias pair ON THIS DOC whose one half is the removed
+    // value is the removed outlet's other name: clear both halves so no
+    // alias survivor keeps resolving the old outlet after unlink/rotation.
+    const pairAliasesRemoved = Boolean(
+      removedValue &&
+        docStoreValue &&
+        docRestValue &&
+        docStoreValue !== docRestValue &&
+        isLegitimateOutletAliasPair(docStoreValue, docRestValue) &&
+        (docStoreValue === removedValue || docRestValue === removedValue)
+    );
+    for (const field of [REST_ID_FIELD, STORE_ID_FIELD]) {
+      const current = field === STORE_ID_FIELD ? docStoreValue : docRestValue;
+      if (!removedValue || !current || current === removedValue || pairAliasesRemoved) {
+        patch[field] = deleteSentinel();
+      }
+    }
+    if (Object.keys(patch).length > 0) branchSecretWrites.set(targetBranchId, patch);
+  }
+  if (wantedRestId && intendedBranchId && !preserveExistingAliasPair) {
+    // Canonical write: BOTH fields, same value — one binding every reader
+    // (outbound loader, reverse lookup, status badge) agrees on.
+    branchSecretWrites.set(intendedBranchId, {
+      [REST_ID_FIELD]: wantedRestId,
+      [STORE_ID_FIELD]: wantedRestId,
+    });
   }
 
   // --- Writes. ---

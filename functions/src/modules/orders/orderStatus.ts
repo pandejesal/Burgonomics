@@ -41,6 +41,11 @@ import {
   type CounterUpiCompletionAfterStatement,
   type CounterUpiCompletionPendingCorrection,
 } from "../settlements/counterUpiCompletion";
+import {
+  isCashOrPayAtStoreOrder,
+  isPaidCounterUpiWalkIn,
+  posSyncQueueFields,
+} from "../payments/posSyncQueue";
 
 /**
  * Server-side KDS order-status bump. Mirrors the partner
@@ -459,6 +464,32 @@ export async function bumpOrderStatus(params: BumpOrderStatusParams) {
         writePayload.deliveryOtpHash = mintedOtp.deliveryOtpHash;
         writePayload.deliveryOtpVersion = mintedOtp.deliveryOtpVersion;
       }
+    }
+    // KOT DURABILITY — the accept intent is durable in THIS transaction.
+    // The cash/walk-in KOT used to exist only as the post-commit status
+    // trigger's inline push (`pushKotForCashOrderOnAccept`): a disabled
+    // bridge (thrown before any write), a crash, or a failed push-claim left
+    // an accepted order with no `petpoojaStatus` the retry worker could see.
+    // This is the same transition `orderPush.isCashKotAcceptTransition`
+    // gates on — first departure from PLACED into a live, non-cancelled
+    // status for a cash/pay-at-store or paid counter-UPI walk-in order —
+    // expressed with the meta this transaction already resolved (the
+    // `pending` bump IS the PLACED meta; terminal metas carry `terminal`).
+    // `isCashOrPayAtStoreOrder`/`isPaidCounterUpiWalkIn` are the shared
+    // predicates from `payments/posSyncQueue` (the one copy orderPush also
+    // uses; importing orderPush here would cycle). The helper returns `{}`
+    // for a row acceptance/park/processing state already owns, and the
+    // inline trigger push still dedupes on its claim/acceptance markers, so
+    // stamping here can never print a second ticket. A walk-in therefore
+    // queues ONLY at staff acceptance — never at creation.
+    if (
+      currentCode === "PLACED" &&
+      canonical !== "pending" &&
+      canonical !== "cancelled" &&
+      finalMeta.terminal !== true &&
+      (isCashOrPayAtStoreOrder(freshOrder) || isPaidCounterUpiWalkIn(freshOrder))
+    ) {
+      Object.assign(writePayload, posSyncQueueFields(freshOrder));
     }
     if (params.onlyIfUnpaid) {
       // P1-C layer 1: the doc was re-read INSIDE this transaction, so this is

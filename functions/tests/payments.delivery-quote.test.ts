@@ -218,10 +218,11 @@ describe("createPaymentOrder charges the persisted courier quote (R6)", () => {
         deliveryFee: 0,
       })
     );
-    // 199 food (inclusive) + 15 packaging + 42.55 courier quote = 256.55
+    // 199 food (pre-GST) + 9.95 food GST + 15 packaging + 0.75 packaging GST
+    // + 42.55 courier quote (untaxed) = 267.25
     expect(res.pricing.deliveryFee).toBe(FEE);
-    expect(res.pricing.grandTotal).toBe(256.55);
-    expect(res.amountPaise).toBe(25655);
+    expect(res.pricing.grandTotal).toBe(267.25);
+    expect(res.amountPaise).toBe(26725);
     expect(savedDocs[`delivery_fee_quotes/dfq_good_quote_1`].usedByOrderId).toBe(ORDER_ID);
   });
 
@@ -247,10 +248,11 @@ describe("createPaymentOrder charges the persisted courier quote (R6)", () => {
     const res: any = await createPaymentOrder(
       baseOrderParams({ deliveryQuoteId: "dfq_good_quote_1", couponCode: "WELCOME20" })
     );
-    // 199 food − ₹40 coupon (whole-rupee rule) + 15 packing + 42.55 = ₹216.55.
+    // Net food 199 − ₹40 coupon = 159 (pre-GST) + 7.95 food GST + 15 packing
+    // + 0.75 packaging GST + 42.55 courier = ₹225.25.
     expect(res.pricing.discount).toBe(40);
-    expect(res.pricing.grandTotal).toBe(216.55);
-    expect(res.amountPaise).toBe(21655);
+    expect(res.pricing.grandTotal).toBe(225.25);
+    expect(res.amountPaise).toBe(22525);
     expect(savedDocs[`coupon_redemptions/${ORDER_ID}`]).toMatchObject({
       code: "WELCOME20",
       customerId: UID,
@@ -337,7 +339,8 @@ describe("createPaymentOrder charges the persisted courier quote (R6)", () => {
       baseOrderParams({ orderType: "takeaway" as const })
     );
     expect(res.pricing.deliveryFee).toBe(0);
-    expect(res.pricing.grandTotal).toBe(214); // 199 + 15
+    // 199 + 9.95 food GST + 15 packaging + 0.75 packaging GST (exclusive).
+    expect(res.pricing.grandTotal).toBe(224.7);
   });
 });
 

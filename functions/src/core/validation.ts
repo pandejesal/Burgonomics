@@ -337,6 +337,10 @@ export const reportPosSyncDivergenceSchema = z.object({
 export const resolvePosSyncDivergenceSchema = z.object({
   branchId: posSyncIdentifier,
   itemId: posSyncIdentifier,
+  // CAS guards (#16, both optional/back-compatible): clear only the exact
+  // divergence generation/want the caller resolved against.
+  wantInStock: z.boolean().optional(),
+  generation: z.number().int().positive().optional(),
 });
 
 // MT-01: Petpooja sandbox test relay. scenarioId is bounded (not enum'd) so
@@ -604,6 +608,31 @@ const evidenceUrlSchema = z
     message: "evidence URL must be an absolute https URL",
   });
 
+/**
+ * Client-supplied idempotency key for the three customer-write support routes
+ * (ticket create, ticket message, feedback).
+ *
+ * WHY: none of these routes accepted a key, so a request whose response was
+ * LOST (client timeout / dropped connection) but which committed server-side was
+ * indistinguishable from one that never arrived. A user's retry therefore
+ * created a second ticket / message / feedback row. The key makes the retry
+ * land on the SAME document: the services derive the doc id from
+ * sha256(uid + ":" + key), so retries converge and different users can never
+ * collide (the uid is inside the hash).
+ *
+ * Bounds: 8..128 chars after trimming, and a URL-safe charset only — the value
+ * is hashed, but an unbounded/arbitrary payload has no legitimate use and a
+ * non-string would stringify into strange digests. Absent = today's behaviour
+ * (random id, no dedupe).
+ */
+const idempotencyKeySchema = z
+  .string()
+  .trim()
+  .min(8, "idempotencyKey must be at least 8 characters")
+  .max(128, "idempotencyKey must be at most 128 characters")
+  .regex(/^[A-Za-z0-9._:-]+$/, "idempotencyKey contains unsupported characters")
+  .optional();
+
 export const createTicketSchema = z.object({
   customerId: z.string().min(1).max(128).optional(),
   customerName: z.string().trim().min(1).max(120),
@@ -615,6 +644,8 @@ export const createTicketSchema = z.object({
   subject: z.string().trim().min(4).max(120),
   description: z.string().trim().min(1).max(2000),
   attachments: z.array(evidenceUrlSchema).max(3).optional(),
+  // Optional retry key: same key -> same ticket document (never a duplicate).
+  idempotencyKey: idempotencyKeySchema,
 });
 
 export const ticketMessageSchema = z.object({
@@ -626,6 +657,9 @@ export const ticketMessageSchema = z.object({
   // rendered to the customer and never push-notified. Absent = "customer"
   // (backward compatible: every existing client sends no visibility).
   visibility: z.enum(["customer", "internal"]).optional(),
+  // Optional retry key: same key -> same stored message (never a duplicate
+  // reply, and the customer/staff push is not re-sent).
+  idempotencyKey: idempotencyKeySchema,
 });
 
 // POST /support/feedback — customer star rating + optional comment.
@@ -637,6 +671,8 @@ export const supportFeedbackSchema = z.object({
   rating: z.number().int().min(1).max(5),
   comment: z.string().trim().max(2000).optional(),
   orderId: z.string().trim().min(1).max(128).optional(),
+  // Optional retry key: same key -> the SAME support_feedback document.
+  idempotencyKey: idempotencyKeySchema,
 });
 
 export const resolveTicketSchema = z.object({

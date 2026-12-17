@@ -627,7 +627,14 @@ async function outletProvenClosed(orderData: Record<string, any>): Promise<boole
       const snap = await db.collection("branches").doc(branchId).get();
       const branch = snap?.exists ? ((snap.data() || {}) as Record<string, any>) : null;
       if (
-        branch?.storeStatusOverride === true ||
+        // Source-aware, mirroring `staffCloseOverrideInForce(null, branch)`:
+        // a legacy POS-sourced marker (`storeStatusSource: "petpooja"`) is
+        // POS-owned, not a staff close — counting the bare boolean here
+        // refunded a good order as `branch_closed` even after the POS had
+        // reopened the outlet. An unsourced marker still counts (legacy
+        // staff stamps), matching the staff predicate exactly.
+        (branch?.storeStatusOverride === true &&
+          branch?.storeStatusSource !== "petpooja") ||
         branch?.isOpen === false ||
         String(branch?.acceptingOrdersStatus ?? "").toLowerCase() === "closed"
       ) {

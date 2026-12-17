@@ -139,9 +139,11 @@ vi.mock("../src/core/firebase", () => {
 });
 
 import {
+  listAvailableCoupons,
   listCouponUsage,
   listCoupons,
   handleCouponUsage,
+  handleListAvailableCoupons,
   handleListCoupons,
 } from "../src/modules/coupons";
 
@@ -188,6 +190,11 @@ function seedFixtures() {
   store.set("coupons/ONLY_A", couponDoc("ONLY_A", [BRANCH_A]));
   store.set("coupons/ONLY_B", couponDoc("ONLY_B", [BRANCH_B]));
   store.set("coupons/A_AND_B", couponDoc("A_AND_B", [BRANCH_A, BRANCH_B]));
+
+  // Customer-facing storefront linked to branch_a (public link field;
+  // the private copy is absent in this harness, which resolveBranchId
+  // falls back from exactly like production).
+  store.set("stores/store_a", { partnerBranchId: BRANCH_A });
 
   // Redemptions of ONLY_A: the caller's branch, a foreign branch (drift after a
   // scope change/legacy doc) and a row with no branch at all (unprovable).
@@ -335,5 +342,66 @@ describe("coupon read routes pass the CALLER to the service", () => {
     const { status, body } = read();
     expect(status).toBe(401);
     expect(body.coupons).toEqual([]);
+  });
+});
+
+// GET /coupons/available?storeId= — the customer app addresses its outlet
+// as a STORE. The route used to read only `branchId`, so storeId calls
+// listed brand-wide coupons only and branch-scoped offers for the very
+// outlet on screen silently vanished. storeId now resolves store→branch
+// the same way the quote route does.
+describe("coupon available route — storeId resolves to branch", () => {
+  const availableFor = async (query: Record<string, string>) => {
+    const { res, read } = fakeResponse();
+    await handleListAvailableCoupons(
+      { user: { uid: "cust_1" }, query } as any,
+      res
+    );
+    const { status, body } = read();
+    expect(status).toBe(200);
+    return (body.coupons as Array<{ code: string }>).map((c) => c.code).sort();
+  };
+
+  it("lists the branch-scoped coupon for ?storeId=<linked store>", async () => {
+    expect(await availableFor({ storeId: "store_a" })).toEqual([
+      "A_AND_B",
+      "GLOBAL_ALL",
+      "ONLY_A",
+    ]);
+  });
+
+  it("explicit branchId scopes the same way when no storeId is sent", async () => {
+    expect(await availableFor({ branchId: BRANCH_B })).toEqual([
+      "A_AND_B",
+      "GLOBAL_ALL",
+      "ONLY_B",
+    ]);
+  });
+
+  it("a sent storeId wins over a disagreeing branchId (no wrong-outlet list)", async () => {
+    // store_a is linked to branch_a: its branch is authoritative, so the
+    // claimed branch_b must not surface branch_b's coupons for this outlet.
+    expect(await availableFor({ branchId: BRANCH_B, storeId: "store_a" })).toEqual([
+      "A_AND_B",
+      "GLOBAL_ALL",
+      "ONLY_A",
+    ]);
+  });
+
+  it("an unlinked store degrades to brand-wide only (never invents a branch)", async () => {
+    expect(await availableFor({ storeId: "store_never_linked" })).toEqual(["GLOBAL_ALL"]);
+    // Even with a claimed branchId: once a storeId was sent there is no
+    // fallback to the client-claimed branch.
+    expect(await availableFor({ storeId: "store_never_linked", branchId: BRANCH_B })).toEqual([
+      "GLOBAL_ALL",
+    ]);
+    expect(await availableFor({})).toEqual(["GLOBAL_ALL"]);
+  });
+
+  it("pins the service contract the route now feeds (branch-scoped visibility)", async () => {
+    const codes = (await listAvailableCoupons({ branchId: BRANCH_A, customerId: "cust_1" }))
+      .map((c) => c.code)
+      .sort();
+    expect(codes).toEqual(["A_AND_B", "GLOBAL_ALL", "ONLY_A"]);
   });
 });

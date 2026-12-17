@@ -185,12 +185,13 @@ describe("PAY-13 createPaymentOrder prices the order document", () => {
         items: [{ id: "l1", productId: "p1", name: "Cheap", price: 10, quantity: 1 }],
       })
     );
-    // 2 x catalog 500 + 15 packaging = 1015 (the doc's written price 10 is
-    // irrelevant; the catalog is authoritative).
+    // 2 x catalog 500 = 1000 pre-GST + 50 food GST + 15 packaging + 0.75
+    // packaging GST = 1065.75 (the doc's written price 10 is irrelevant; the
+    // catalog is authoritative).
     expect(res.pricing.foodSubtotal).toBe(1000);
-    expect(res.pricing.grandTotal).toBe(1015);
-    expect(res.amountPaise).toBe(101500);
-    expect(savedDocs["orders/ord_doc"].pricing.grandTotal).toBe(1015);
+    expect(res.pricing.grandTotal).toBe(1065.75);
+    expect(res.amountPaise).toBe(106575);
+    expect(savedDocs["orders/ord_doc"].pricing.grandTotal).toBe(1065.75);
   });
 
   it("ignores a tampered request price entirely", async () => {
@@ -203,8 +204,9 @@ describe("PAY-13 createPaymentOrder prices the order document", () => {
         items: [{ id: "l1", productId: "p1", name: "Burger", price: 0.01, quantity: 1 }],
       })
     );
-    expect(res.pricing.grandTotal).toBe(214);
-    expect(res.amountPaise).toBe(21400);
+    // 199 + 9.95 food GST + 15 packaging + 0.75 packaging GST (exclusive).
+    expect(res.pricing.grandTotal).toBe(224.7);
+    expect(res.amountPaise).toBe(22470);
   });
 
   it("refuses an order with no priceable items instead of pricing the request", async () => {

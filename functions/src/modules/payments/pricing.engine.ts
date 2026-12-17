@@ -1,11 +1,14 @@
 import { db } from "../../core/firebase";
+// Aliased: `computeSnapshotPricing` has a local `const config` for the branch
+// pricing snapshot, and a shadowed import would silently read the wrong object.
+import { config as runtimeConfig } from "../../config/env";
 import {
   computePackagingFee,
   resolveBranchPricingConfig,
   resolvePackagingFeeSnapshot,
   type BranchPricingConfig,
 } from "./branchPricing";
-import { brandCommissionForNetFood } from "./brandCommission";
+import { brandCommissionForPreGstNetFood } from "./brandCommission";
 import { FREE_DELIVERY_THRESHOLD_PAISE, GST_RATE } from "./taxRates";
 // ONE coupon formula. The discount is not computed here any more: it is the
 // coupon authority's answer, so a preview and the charge cannot disagree.
@@ -26,6 +29,36 @@ export interface PricingLineItem {
   notes?: string;
   customizations?: Array<{ id: string; name: string; price: number }>;
   modifiers?: Array<{ id: string; name: string; priceDelta: number }>;
+  /**
+   * LEGACY line shape: add-ons carried under `selectedAddons` instead of
+   * `modifiers`/`customizations` (older carts and docs). Priced from the
+   * catalog exactly like a modifier, deduped by option id against the other
+   * arrays — see `applyCatalogBasePrice`.
+   */
+  selectedAddons?: Array<{
+    id?: string;
+    optionId?: string;
+    name?: string;
+    price?: number;
+    priceDelta?: number;
+  }>;
+}
+
+/**
+ * One priced line, frozen onto the order's `pricing` snapshot so the POS relay
+ * and any later audit can see exactly what the customer was charged per line
+ * under the exclusive-GST model: the pre-GST catalog base, each priced option's
+ * catalog delta, and the resolved all-in (still pre-GST) unit price.
+ */
+export interface PricingLineSnapshot {
+  productId: string;
+  /** Catalog base price in rupees, pre-GST (before any option deltas). */
+  basePrice: number;
+  /** Resolved all-in unit price in rupees, pre-GST (base + priced options). */
+  unitPrice: number;
+  /** Each priced option id → its catalog `option.price` delta, in rupees. */
+  optionPrices: Record<string, number>;
+  quantity: number;
 }
 
 export interface CalculateOrderPricingInput {
@@ -71,14 +104,30 @@ export interface CalculateOrderPricingInput {
 }
 
 export interface PricingBreakdown {
+  /**
+   * Tax model stamp (owner decision 2026-12-16): menu prices EXCLUDE GST and
+   * GST is added at checkout. Orders persisted before this stamp are legacy
+   * GST-inclusive rows — settlements/reprice detect them by its absence.
+   */
+  taxModel: "exclusive";
+  /** Always `false` under the exclusive model (GST is added, not included). */
+  taxInclusive: false;
+  /** Pre-GST catalog subtotal in rupees (before discount/loyalty). */
   foodSubtotal: number;
+  /** Pre-GST packaging charge in rupees, as resolved (unchanged resolution). */
   packagingFee: number;
   deliveryFee: number;
-  /** GST INCLUDED in the menu prices — reported, never added (R1). */
+  /** Total GST added at checkout: `foodGst + packagingGst`, in rupees. */
   gst: number;
+  /** 5% GST on the pre-GST net food, in rupees. */
+  foodGst: number;
+  /** 5% GST on the packaging fee, in rupees. */
+  packagingGst: number;
   /** Half of `gst`, rounded in paise; `cgst + sgst === gst` exactly. */
   cgst: number;
   sgst: number;
+  /** Per-line pre-GST price evidence, one entry per input item in order. */
+  lineSnapshots: PricingLineSnapshot[];
   discount: number;
   loyaltyDiscount: number;
   grandTotal: number;
@@ -112,9 +161,11 @@ export interface PricingBreakdown {
 }
 
 /**
- * Owner decision 2026-10-31: menu prices are GST-inclusive. The GST share of an
- * inclusive amount at rate r is amount·r/(1+r) — NOT amount·r. The rate lives in
- * `taxRates.ts` so the brand-commission module uses the same 5%.
+ * Owner decision 2026-12-16: menu prices EXCLUDE GST. GST at 5% is ADDED at
+ * checkout on the net food and on the packaging fee (delivery untaxed). The
+ * rate lives in `taxRates.ts` so the brand-commission module uses the same 5%.
+ * Legacy inclusive orders (no `taxModel` stamp) are handled only at the
+ * settlement/reprice seams — never by re-deriving a new bill inclusively.
  */
 export { GST_RATE } from "./taxRates";
 
@@ -155,6 +206,18 @@ export function computeItemUnitPrice(item: PricingLineItem): number {
   if (Array.isArray(item.modifiers)) {
     for (const m of item.modifiers) {
       addOnce(m?.id ?? (m as any)?.optionId, m.priceDelta);
+    }
+  }
+
+  // Legacy `selectedAddons` carry their delta under `price` (older carts) or
+  // `priceDelta`; deduped by id above so a line carrying the same add-on in
+  // both shapes is still charged once.
+  if (Array.isArray(item.selectedAddons)) {
+    for (const m of item.selectedAddons) {
+      addOnce(
+        m?.id ?? (m as any)?.optionId,
+        (m as any)?.priceDelta ?? (m as any)?.price
+      );
     }
   }
 
@@ -230,6 +293,10 @@ export function validateOptionSelections(
     const id = String(m?.id ?? (m as any)?.optionId ?? "").trim();
     if (id) selectedIds.add(id);
   }
+  for (const m of (item as any).selectedAddons || []) {
+    const id = String(m?.id ?? m?.optionId ?? "").trim();
+    if (id) selectedIds.add(id);
+  }
 
   for (const group of productCustomizations) {
     if (!group || typeof group !== "object") continue;
@@ -299,7 +366,25 @@ export function applyCatalogBasePrice(
   catalogPrice: number,
   productCustomizations?: any[]
 ): number {
+  return resolveCatalogLinePrice(item, catalogPrice, productCustomizations)
+    .unitPrice;
+}
+
+/**
+ * The catalog-pricing rule with its evidence: the resolved unit price AND the
+ * per-option catalog deltas actually charged (deduped by option id), so the
+ * snapshot seam can freeze both onto the order (`lineSnapshots`) without a
+ * second, possibly divergent, pricing pass. Legacy `selectedAddons` are
+ * priced exactly like modifiers (same catalog lookup, same dedupe), so a line
+ * that carries them only in that shape is charged — and snapshotted — too.
+ */
+export function resolveCatalogLinePrice(
+  item: PricingLineItem,
+  catalogPrice: number,
+  productCustomizations?: any[]
+): { unitPrice: number; optionPrices: Record<string, number> } {
   let base = catalogPrice;
+  const chargedOptionPrices: Record<string, number> = {};
   const selections: Array<{ id: string; kind: string; label: string }> = [];
   if (Array.isArray(item.customizations)) {
     for (const c of item.customizations) {
@@ -312,6 +397,15 @@ export function applyCatalogBasePrice(
   }
   if (Array.isArray(item.modifiers)) {
     for (const m of item.modifiers) {
+      selections.push({
+        id: String(m?.id ?? (m as any)?.optionId ?? "").trim(),
+        kind: "modifier",
+        label: String((m as any)?.name || m?.id || ""),
+      });
+    }
+  }
+  if (Array.isArray(item.selectedAddons)) {
+    for (const m of item.selectedAddons) {
       selections.push({
         id: String(m?.id ?? (m as any)?.optionId ?? "").trim(),
         kind: "modifier",
@@ -364,12 +458,16 @@ export function applyCatalogBasePrice(
         );
       }
       base += price;
+      chargedOptionPrices[selection.id] = price;
     }
   }
 
   // Paise-exact unit price: catalog paise sums carry binary float drift
   // (1.10 + 2.20 = 3.3000000000000003) that must not reach the bill.
-  return round2(Math.max(0, base));
+  return {
+    unitPrice: round2(Math.max(0, base)),
+    optionPrices: chargedOptionPrices,
+  };
 }
 
 /**
@@ -473,7 +571,7 @@ export async function assertCatalogLinesSellable(items: any[]): Promise<void> {
  * checked" and "what we charged".
  */
 export interface SnapshotProduct {
-  /** Catalogue price in rupees, GST-inclusive. Must be finite and >= 0. */
+  /** Catalogue price in rupees, pre-GST (exclusive model). Must be finite and >= 0. */
   price: number;
   /** Sellable ONLY when explicitly `true` — the engine's fail-closed rule. */
   inStock: unknown;
@@ -590,9 +688,12 @@ function computeCouponDiscount(
  * after it has read `products`, `branches` and (optionally) `coupons`.
  *
  * `calculateOrderPricing` delegates here after doing the reads, so there is
- * exactly ONE money formula: inclusive GST (reported, never added), packaging,
- * coupon and loyalty clamps, paise-exact CGST/SGST split, grand total and the
- * F3 branch/courier split.
+ * exactly ONE money formula: exclusive GST added at checkout (5% on the net
+ * food AND on the packaging fee; delivery untaxed), packaging, coupon and
+ * loyalty clamps, paise-exact CGST/SGST split, grand total and the F3
+ * branch/courier split. The result is stamped `taxModel: "exclusive"` /
+ * `taxInclusive: false` and carries per-line `lineSnapshots`; order creators
+ * spread the totals, so the persisted `pricing` object inherits all three.
  *
  * Fail closed on anything unverifiable: a missing or non-finite catalogue
  * price, a line that is not explicitly `inStock: true`, a missing/invalid
@@ -623,6 +724,7 @@ export function computeSnapshotPricing(
 
   // 1. Authoritative line prices come ONLY from the supplied snapshot.
   let foodSubtotal = 0;
+  const lineSnapshots: PricingLineSnapshot[] = [];
   for (const item of input.items) {
     const itemKey = String(item.productId || item.id || "");
     const itemName = String((item as any)?.name || "An item");
@@ -655,13 +757,20 @@ export function computeSnapshotPricing(
     }
 
     // PAY-16: option deltas come from the product's own catalogue data too.
-    const unitPrice = applyCatalogBasePrice(
+    const { unitPrice, optionPrices } = resolveCatalogLinePrice(
       item,
       catalogPrice,
       product.customizations
     );
     const qty = Math.max(1, Math.floor(Number(item.quantity) || 1));
     foodSubtotal += unitPrice * qty;
+    lineSnapshots.push({
+      productId: itemKey,
+      basePrice: round2(catalogPrice),
+      unitPrice,
+      optionPrices,
+      quantity: qty,
+    });
   }
   // Paise-exact subtotal BEFORE coupon/loyalty/free-delivery read it: unit
   // prices are rounded, but `unit * qty` sums still drift in binary float.
@@ -728,28 +837,43 @@ export function computeSnapshotPricing(
     input.customerId ?? null
   );
 
-  // 6. Loyalty points deduction (1 pt = ₹1, strictly capped at 20% of subtotal).
+  // 6. Loyalty points deduction (1 pt = Rs.1, strictly capped at 20% of the
+  // subtotal). The coin switch is checked HERE too (D31-D33): the snapshot seam
+  // is reachable without the HTTP checkout gate, so a direct caller must not be
+  // able to buy an unfunded discount while redemption is off. Production keeps
+  // `GRILL_COINS_REDEMPTION_ENABLED` unset, so this refuses; the route's
+  // `resolveRedeemableCoins` refusal still runs first on the public path.
+  const foodSubtotalPaise = Math.round(foodSubtotal * 100);
   let loyaltyDiscount = 0;
   if (input.loyaltyPointsToRedeem && input.loyaltyPointsToRedeem > 0) {
-    const maxLoyalty = Math.round(foodSubtotal * 0.2);
-    loyaltyDiscount = Math.min(
-      input.loyaltyPointsToRedeem,
-      maxLoyalty,
-      Math.max(0, foodSubtotal - discount)
-    );
+    if (runtimeConfig.loyalty?.redemptionEnabled !== true) {
+      throw pricingInputError(
+        409,
+        "COIN_REDEMPTION_DISABLED",
+        "Grill-Coins redemption is not available at the moment — please complete checkout without redeeming points."
+      );
+    }
+    // PAISE-exact cap: 20% of the pre-GST subtotal. The old rupee-rounded cap
+    // (`Math.round(foodSubtotal * 0.2)`) could grant up to 50 paise more than
+    // 20% on a fractional subtotal (e.g. Rs.99 -> Rs.20 instead of Rs.19.80).
+    const requestedPaise = Math.max(0, Math.round(Number(input.loyaltyPointsToRedeem) * 100));
+    const capPaise = Math.round(foodSubtotalPaise * 0.2);
+    const discountPaise = Math.round(discount * 100);
+    const availablePaise = Math.max(0, foodSubtotalPaise - discountPaise);
+    loyaltyDiscount = Math.max(0, Math.min(requestedPaise, capPaise, availablePaise)) / 100;
   }
 
-  // 7. GST is INCLUDED in the menu price (owner decision 2026-10-31, R1).
-  // The inclusive share of `netFood` at 5% is netFood·5/105; reporting it must
-  // never change the amount the customer pays. Packaging and delivery sit
-  // outside the base (unchanged).
+  // 7. Exclusive GST (owner decision 2026-12-16): catalog prices are pre-GST,
+  // so `netFood` below is ALREADY the tax base. 5% GST is added on it at
+  // checkout, and 5% is added on the packaging fee too. Delivery stays untaxed.
   const netFood = round2(Math.max(0, foodSubtotal - discount - loyaltyDiscount));
   const netFoodPaise = Math.round(netFood * 100);
-  const foodSubtotalPaise = Math.round(foodSubtotal * 100);
 
-  // 7. Delivery fee: the persisted courier quote is the ONLY source. Above the
-  //    free-delivery threshold the customer pays 0 and the brand absorbs the
-  //    quote; the quote is still required and recorded as the brand's cost.
+  // 8. Delivery fee: the persisted courier quote is the ONLY source. Above the
+  //    free-delivery threshold (still measured on the pre-discount menu
+  //    subtotal — now pre-GST, same Rs.300 rule) the customer pays 0 and the
+  //    brand absorbs the quote; the quote is still required and recorded as
+  //    the brand's cost.
   let deliveryFee = 0;
   let courierCostPaise = 0;
   let freeDeliveryApplied = false;
@@ -776,22 +900,35 @@ export function computeSnapshotPricing(
     freeDeliveryApplied = foodSubtotalPaise >= freeDeliveryThresholdPaise;
     deliveryFee = freeDeliveryApplied ? 0 : round2(quoted);
   }
-  const gst = round2((netFood * GST_RATE) / (1 + GST_RATE));
-  const gstPaise = Math.round(gst * 100);
+  // 9. GST added at checkout, in paise-exact integers: 5% on the pre-GST net
+  // food and 5% on the packaging fee. Each leg rounds once, in paise, so the
+  // total is exactly the sum of its legs.
+  const packagingFeePaise = Math.round(packagingFee * 100);
+  const foodGstPaise = Math.round(netFoodPaise * GST_RATE);
+  const packagingGstPaise = Math.round(packagingFeePaise * GST_RATE);
+  const gstPaise = foodGstPaise + packagingGstPaise;
+  const gst = gstPaise / 100;
   // Split in paise so CGST + SGST always equals GST exactly.
   const cgstPaise = Math.round(gstPaise / 2);
   const sgstPaise = gstPaise - cgstPaise;
 
-  // 9. Grand Total (R2): net food + packaging + delivery, rounded to paise -
-  // no whole-rupee rounding and no tax added on top.
-  const grandTotal = round2(Math.max(0, netFood + packagingFee + deliveryFee));
-  const grandPaise = Math.round(grandTotal * 100);
+  // 10. Grand Total: pre-GST net food + its GST + packaging + its GST +
+  // delivery (untaxed), summed in paise — no whole-rupee rounding.
+  const deliveryFeePaise = Math.round(deliveryFee * 100);
+  const grandPaise =
+    netFoodPaise +
+    foodGstPaise +
+    packagingFeePaise +
+    packagingGstPaise +
+    deliveryFeePaise;
+  const grandTotal = grandPaise / 100;
 
-  // 10. Brand commission (owner decision 2026-11-30): 5% of pre-GST net food
-  // plus 18% GST on the commission. The branch gets the rest after the
-  // customer-paid courier fee and the commission. Free delivery is a brand
-  // cost, not a branch cost.
-  const commission = brandCommissionForNetFood(netFoodPaise);
+  // 11. Brand commission (owner decision 2026-11-30, base now direct): 5% of
+  // the pre-GST net food (which `netFoodPaise` already is) plus 18% GST on
+  // the commission — no /1.05 extraction any more. The branch gets the rest
+  // after the customer-paid courier fee and the commission. Free delivery is
+  // a brand cost, not a branch cost.
+  const commission = brandCommissionForPreGstNetFood(netFoodPaise);
   const courierFeePaise = Math.round(deliveryFee * 100);
   const deliverySubsidyPaise = freeDeliveryApplied ? courierCostPaise : 0;
   const branchTransferPaise = Math.max(
@@ -800,12 +937,17 @@ export function computeSnapshotPricing(
   );
 
   return {
+    taxModel: "exclusive",
+    taxInclusive: false,
     foodSubtotal,
     packagingFee,
     deliveryFee,
     gst,
+    foodGst: foodGstPaise / 100,
+    packagingGst: packagingGstPaise / 100,
     cgst: cgstPaise / 100,
     sgst: sgstPaise / 100,
+    lineSnapshots,
     discount,
     loyaltyDiscount,
     grandTotal,
@@ -827,8 +969,10 @@ export function computeSnapshotPricing(
 
 /**
  * Authoritative Server-Side Pricing Engine (Check 15 & Check 57)
- * Validates product prices against Firestore catalog, calculates 5% GST, packaging, delivery,
- * coupon rules, loyalty caps (max 20%), and the 5% + GST brand commission split.
+ * Validates product prices against Firestore catalog, adds 5% GST at checkout
+ * on net food and packaging (catalog prices are pre-GST; delivery untaxed),
+ * packaging, delivery, coupon rules, loyalty caps (max 20%), and the 5% + GST
+ * brand commission split.
  *
  * The reads happen here; every rupee of the bill is computed by the pure
  * `computeSnapshotPricing` seam, so the live path and the walk-in transaction
@@ -997,7 +1141,11 @@ export async function calculateOrderPricing(
   let couponUsage: { totalUsed?: number; customerUsed?: number } | undefined;
 
   const couponCode = input.couponCode?.trim().toUpperCase();
-  const branchRead: Promise<void> = resolveBranchPricingConfig(input.branchId).then(
+  const branchRead: Promise<void> = resolveBranchPricingConfig(input.branchId, {
+    // Live read: `POST /checkout/fees` reads the branch document for the quote,
+    // so the charge must see the same packaging fee — never a <=60s stale cache.
+    fresh: true,
+  }).then(
     (cfg) => {
       branchState.config = cfg;
     }
@@ -1095,6 +1243,12 @@ export interface RepriceVerification {
   storedPaise: number | null;
   matches: boolean;
   pricingDegraded: boolean;
+  /**
+   * The tax model the STORED order was sold under: `"exclusive"` when its
+   * pricing snapshot carries the stamp, `"legacy"` for pre-stamp
+   * GST-inclusive orders (recomputed below under the legacy formula).
+   */
+  taxModel: "exclusive" | "legacy";
 }
 
 /**
@@ -1123,6 +1277,19 @@ export interface RepriceVerification {
  * signature-bound orders without a stored cart (legacy docs) must keep
  * verifying while the gateway-amount check covers them. Adopters (batch 3+
  * reprice-before-pay routes) should treat matches=false as refuse-to-charge.
+ *
+ * Tax-model detection (2026-12-16): a stored `pricing.taxModel === "exclusive"`
+ * order is repriced under the current exclusive formula and compared directly.
+ * A stored order WITHOUT the stamp was sold GST-inclusive; its expected total
+ * is reconstructed by removing the two GST legs the current engine adds
+ * (food + packaging) from the recomputation, which reproduces the legacy
+ * `netFood + packaging + delivery` total exactly while the catalog numerics
+ * are unchanged. Residual: if the catalog prices themselves were flipped to
+ * pre-GST numerics by the menu lane, a legacy order's recomputation moves with
+ * the catalog — the same behaviour any catalog edit already had (the mismatch
+ * then correctly refuses the stale total). Fresh payment intents always price
+ * exclusively via `calculateOrderPricing`; this legacy path only preserves
+ * verification of totals already agreed.
  */
 export async function repriceOrderForVerification(
   orderData: any
@@ -1188,13 +1355,28 @@ export async function repriceOrderForVerification(
     Number.isFinite(storedGrandTotal) && storedGrandTotal >= 0
       ? Math.round(storedGrandTotal * 100)
       : null;
-  const expectedPaise = Math.round(recomputed.grandTotal * 100);
+
+  // Legacy GST-inclusive orders carry no taxModel stamp: strip the two GST
+  // legs the exclusive engine just added to reproduce their agreed total.
+  const storedTaxModel =
+    (orderData as any)?.pricing?.taxModel ??
+    (orderData as any)?.totals?.taxModel;
+  const taxModel: "exclusive" | "legacy" =
+    storedTaxModel === "exclusive" ? "exclusive" : "legacy";
+  let expectedPaise = Math.round(recomputed.grandTotal * 100);
+  if (taxModel === "legacy") {
+    const addedGstPaise =
+      Math.round((recomputed.foodGst ?? 0) * 100) +
+      Math.round((recomputed.packagingGst ?? 0) * 100);
+    expectedPaise = Math.max(0, expectedPaise - addedGstPaise);
+  }
 
   return {
-    expectedGrandTotal: recomputed.grandTotal,
+    expectedGrandTotal: expectedPaise / 100,
     expectedPaise,
     storedPaise,
     matches: storedPaise !== null && storedPaise === expectedPaise,
     pricingDegraded: recomputed.pricingDegraded,
+    taxModel,
   };
 }

@@ -10,6 +10,16 @@
  * own branchIds, while brand admins and support keep all outlets. Role-gated
  * fan-out topics keep their existing checks. Pure function — unit tested in
  * tests/fcm.topics.test.ts.
+ *
+ * SUBSCRIBE vs PUBLISH are different authorities and are now enforced by
+ * different functions below: a caller may be allowed to RECEIVE a topic it
+ * may never SEND to. `authorizeHttpTopicPublish` (HTTP dispatch route) is
+ * deliberately stricter than `filterSubscribableTopics`: global fan-out
+ * topics (tickets_escalated / regional_managers / superadmins) are
+ * brand/support-publish-only, branch topics are own-branch publish-only for
+ * branch-scoped roles, and every HTTP publish is confined to allowlisted
+ * data keys. Trusted server senders (templates, escalators, schedulers)
+ * never pass through the HTTP authorizer — they publish via the send gate.
  */
 export interface TopicCaller {
   role?: string;
@@ -87,7 +97,15 @@ export function filterSubscribableTopics(topics: unknown, caller: TopicCaller): 
         return role === "regional_manager" || isBrandAdmin === true || role === "support";
       }
       if (t === "superadmins") return isBrandAdmin === true;
-      if (t === "tickets_escalated") return isStaff;
+      // tickets_escalated is the cross-branch escalation fan-out: EVERY
+      // ticket escalation (all branches) lands here. Subscribing all staff
+      // (the old rule) paged branch_staff of outlet B with outlet A's
+      // escalations. The audience is now brand/support/regional only —
+      // branch staff still receive their own escalations on
+      // branch_<id>_tickets (and POS/KOT alerts on branch_<id>_orders).
+      if (t === "tickets_escalated") {
+        return isBrandAdmin === true || role === "support" || role === "regional_manager";
+      }
       return false;
     })
     .slice(0, MAX_TOPICS_PER_CALL);
@@ -135,7 +153,7 @@ export function topicsForStaffScope(caller: TopicCaller): string[] {
   if (!isStaff) return [];
   const isBrandAdmin =
     caller.isBrandAdmin === true || role === "brand_owner" || role === "developer";
-  const topics = new Set<string>(["tickets_escalated"]);
+  const topics = new Set<string>();
   for (const branchId of normalizeBranchScope(caller.branchIds)) {
     topics.add(`branch_${branchId}_orders`);
     topics.add(`branch_${branchId}_tickets`);
@@ -143,6 +161,134 @@ export function topicsForStaffScope(caller: TopicCaller): string[] {
   if (isBrandAdmin) topics.add("superadmins");
   if (isBrandAdmin || role === "regional_manager" || role === "support") {
     topics.add("regional_managers");
+    // Same audience as the subscribe gate above (cross-branch fan-out):
+    // brand/support/regional only, never branch-scoped staff.
+    topics.add("tickets_escalated");
   }
   return [...topics];
+}
+
+/**
+ * Data keys an HTTP topic publish may carry. This is the vocabulary the
+ * SERVER templates themselves emit (templates.ts KOT/ticket/refund,
+ * notificationDispatcher, POS-pending alerts): ids and routing facts only.
+ * Anything else — click_action/URL smuggling, free-form payloads — is
+ * refused before transport. Trusted server senders do not pass through
+ * this list; it binds only the HTTP dispatch route.
+ */
+export const HTTP_TOPIC_PUBLISH_DATA_KEYS: ReadonlySet<string> = new Set([
+  "type",
+  "orderId",
+  "orderNumber",
+  "ticketId",
+  "ticketNumber",
+  "branchId",
+  "status",
+  "fulfillmentType",
+  "totalAmount",
+  "amountPaise",
+  "priority",
+  "escalationLevel",
+  "reason",
+  "targetId",
+  "stage",
+]);
+
+/** Fan-out topics with no branch of their own — global by definition. */
+const GLOBAL_FANOUT_TOPICS: ReadonlySet<string> = new Set([
+  "regional_managers",
+  "superadmins",
+  "tickets_escalated",
+]);
+
+export type TopicPublishDenyReason =
+  | "not_staff"
+  | "unknown_topic"
+  | "global_topic_forbidden"
+  | "branch_outside_scope"
+  | "data_keys_forbidden";
+
+export interface TopicPublishDecision {
+  allowed: boolean;
+  reason?: TopicPublishDenyReason;
+  /** Owning branch parsed from a branch topic (undefined for fan-outs). */
+  branchId?: string;
+}
+
+function isBrandAdminCaller(caller: TopicCaller): boolean {
+  return (
+    caller.isBrandAdmin === true ||
+    caller.role === "brand_owner" ||
+    caller.role === "developer"
+  );
+}
+
+/**
+ * HTTP topic-publish authorization (POST /notifications/dispatch, topic
+ * path). Pure — unit tested in tests/fcm.topics.test.ts and the dispatch
+ * route suite.
+ *
+ * Rules (fail closed, in order):
+ *  1. staff role only (customers/anonymous never publish);
+ *  2. topic must be a known published topic (branch_*, regional_managers,
+ *     superadmins, tickets_escalated) — unknown shapes (`upcoming_*`, …)
+ *     are refused;
+ *  3. data keys, when present, must be within HTTP_TOPIC_PUBLISH_DATA_KEYS,
+ *     and a `data.branchId` smuggled onto a branch topic must name THAT
+ *     branch;
+ *  4. global fan-out topics publish ONLY as brand/support
+ *     (brand_owner/developer/support) — branch_owner, branch_staff and
+ *     regional_manager are refused, so a low-privilege account can no
+ *     longer fan arbitrary copy out to every escalation audience;
+ *  5. branch topics publish as brand/support (any branch) or as a
+ *     branch-scoped caller holding THAT branch in its assigned scope.
+ *
+ * The route answers one generic 403 for every denial (no scope oracle);
+ * the reason here is for logs/tests only.
+ */
+export function authorizeHttpTopicPublish(
+  caller: TopicCaller,
+  topic: unknown,
+  data?: Record<string, unknown> | null
+): TopicPublishDecision {
+  const deny = (reason: TopicPublishDenyReason, branchId?: string): TopicPublishDecision => ({
+    allowed: false,
+    reason,
+    branchId,
+  });
+  const role = typeof caller.role === "string" ? caller.role : undefined;
+  const isStaff = !!role && role !== "customer";
+  if (!isStaff) return deny("not_staff");
+  if (typeof topic !== "string" || !KNOWN_TOPIC_RE.test(topic)) {
+    return deny("unknown_topic");
+  }
+  const branchMatch = BRANCH_TOPIC_RE.exec(topic);
+  const topicBranchId = branchMatch ? branchMatch[1] : undefined;
+
+  if (data && typeof data === "object" && !Array.isArray(data)) {
+    for (const key of Object.keys(data)) {
+      if (!HTTP_TOPIC_PUBLISH_DATA_KEYS.has(key)) return deny("data_keys_forbidden", topicBranchId);
+    }
+    const dataBranchId = data.branchId;
+    if (
+      topicBranchId &&
+      typeof dataBranchId === "string" &&
+      dataBranchId.trim() &&
+      dataBranchId.trim() !== topicBranchId
+    ) {
+      return deny("data_keys_forbidden", topicBranchId);
+    }
+  }
+
+  const isGlobalPublisher = isBrandAdminCaller(caller) || role === "support";
+  if (GLOBAL_FANOUT_TOPICS.has(topic)) {
+    return isGlobalPublisher ? { allowed: true } : deny("global_topic_forbidden");
+  }
+  // Branch topic.
+  if (isGlobalPublisher) return { allowed: true, branchId: topicBranchId };
+  const assigned = normalizeBranchScope(caller.branchIds);
+  if (topicBranchId && assigned.includes(topicBranchId)) {
+    return { allowed: true, branchId: topicBranchId };
+  }
+  return deny("branch_outside_scope", topicBranchId);
 }

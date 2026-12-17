@@ -50,7 +50,7 @@ const NUMERIC_SCHEDULER_LOCK_CODES: ReadonlyMap<number, string> = new Map([
  * the backstop. Non-finite stamps are stale in BOTH modes (the strict path
  * previously accepted Infinity and blocked forever).
  */
-function isSchedulerLeaseLive(claimedAtMs: unknown, nowMs: number, ttlMs: number): boolean {
+export function isSchedulerLeaseLive(claimedAtMs: unknown, nowMs: number, ttlMs: number): boolean {
   if (typeof claimedAtMs !== "number" || !Number.isFinite(claimedAtMs) || claimedAtMs <= 0) return false;
   if (claimedAtMs - nowMs > ttlMs) return false;
   return nowMs - claimedAtMs < ttlMs;

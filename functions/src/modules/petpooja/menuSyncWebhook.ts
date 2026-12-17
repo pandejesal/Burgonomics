@@ -2,10 +2,10 @@ import { db } from "../../core/firebase";
 import { config, assertLivePetpoojaContext } from "../../config/env";
 import { captureErrorSnapshot } from "../../core/errors";
 import { getPetpoojaConfig, assertPetpoojaEnabled } from "./client";
-import { interpretPackaging, itemPackingCharge } from "./packaging";
+import { interpretPackaging, itemPackingCharge, selectRestaurantDetails } from "./packaging";
 import {
   addonGroupIndex,
-  buildItemCustomizations,
+  buildItemCustomizationsDetailed,
   effectiveItemPrice,
   hasPricedVariation,
   usableAddonOptions,
@@ -14,7 +14,14 @@ import {
 import { FieldValue } from "firebase-admin/firestore";
 import { assertBranchAccess, type StaffCaller } from "../../core/middleware";
 import { loadBranchSecrets } from "../branches/branchSecrets";
-import { loadPendingPosSyncDivergenceItemIds } from "./posSyncDivergence";
+import { loadPendingPosSyncDivergenceWantMap } from "./posSyncDivergence";
+import {
+  acquireMenuSyncLease,
+  releaseMenuSyncLease,
+  isMenuSyncBusyError,
+  isMenuSyncLeaseUnavailableError,
+} from "./menuSyncLease";
+import { degradedReasonsForSyncLog, type PetpoojaSyncState } from "./status";
 import { extractPetpoojaRestIdDetailed } from "./webhookAudit";
 import {
   stockTripletPatch,
@@ -40,7 +47,11 @@ export interface PetpoojaMenuItem {
   // today, but a number is tolerated and normalised with `String(...)` on write.
   item_categoryid?: string | number;
   in_stock: string | number | boolean;
-  item_attributeid?: string; // 1 = Veg, 2 = NonVeg, 3 = Egg
+  item_attributeid?: string | number; // 1 = Veg, 2 = NonVeg, 3 = Egg (vendor spellings)
+  // Capture-only (#23): raw scalar order-type codes (e.g. "1,2,3"). Vendor
+  // code meanings are UNCONFIRMED, so this is stored as metadata + censused,
+  // never used to gate delivery availability.
+  item_ordertype?: string | number;
   itemimageurl?: string;
   item_image_url?: string;
   image_url?: string;
@@ -220,6 +231,47 @@ export function parseTaxInclusiveFlag(raw: unknown): boolean | null {
 }
 
 /**
+ * Veg decode (#23), matching the customer app's unknown-preserving
+ * semantics (`mapProductDoc`: only a boolean is a diet claim; anything else
+ * renders no mark): "1"/1 is veg; the evidenced non-veg codes "0"/0 and
+ * "2"/2 (references/petpooja_save_order_api.md §17.5: the payload's own
+ * attributes decode 2 = non-veg) are non-veg. EVERYTHING else — absent,
+ * null, present empty/whitespace string, unrecognised codes, booleans,
+ * arrays/objects — is UNKNOWN (`null`), never a guessed veg claim. The old
+ * default wrote `true` for an absent flag, turning unknown and non-veg
+ * items into veg ones.
+ */
+export function resolvePetpoojaIsVeg(raw: unknown): boolean | null {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed === "1") return true;
+    if (trimmed === "0" || trimmed === "2") return false;
+    return null;
+  }
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    if (raw === 1) return true;
+    if (raw === 0 || raw === 2) return false;
+    return null;
+  }
+  return null;
+}
+
+/**
+ * `item_ordertype` capture (#23): the raw scalar (trimmed string, or a
+ * finite number stringified), capped; anything else records null. Stored
+ * as `petpoojaItemOrderType` metadata + censused only — the vendor codes
+ * are unconfirmed, so delivery availability is NEVER gated on this.
+ */
+export function captureItemOrderType(raw: unknown): string | null {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    return trimmed === "" ? null : trimmed.slice(0, 128);
+  }
+  if (typeof raw === "number" && Number.isFinite(raw)) return String(raw).slice(0, 128);
+  return null;
+}
+
+/**
  * Builds `categoryid -> categoryname` from the payload's top-level `categories`
  * array — the join the push's item-level `item_categoryid` needs to resolve a
  * human name. The vendor sends the id on the ITEM (`item_categoryid`, e.g.
@@ -324,6 +376,27 @@ function resolvePushStock(
 }
 
 /**
+ * A usable item name is a non-empty string. Anything else (missing, null,
+ * number, object) would write a non-string `name` — real Firestore rejects
+ * `undefined` outright and aborts the whole chunk — so such a row is skipped
+ * (counted malformed) instead of poisoning its chunk-mates.
+ */
+function isUsableItemName(raw: unknown): raw is string {
+  return typeof raw === "string" && raw.trim().length > 0;
+}
+
+/**
+ * Coerce an optional vendor string field safely: strings pass through
+ * (capped), finite numbers stringify, everything else falls back. Never
+ * writes an object/array/undefined into a string-typed product field.
+ */
+function safeOptionalString(raw: unknown, fallback: string, maxLength: number): string {
+  if (typeof raw === "string") return raw.slice(0, maxLength);
+  if (typeof raw === "number" && Number.isFinite(raw)) return String(raw).slice(0, maxLength);
+  return fallback;
+}
+
+/**
  * One product document as observed by the pre-run catalogue snapshot: the stock
  * state the §22 keep/unknown flags inherit, and the fields the delist/restore
  * pass decides on. `owned` mirrors `isSyncOwnedProduct` at snapshot time.
@@ -376,16 +449,162 @@ export function isDelistBaselineAckHonoured(
 }
 
 /**
+ * The shrink an operator ack actually confirmed. Persisted on the branch
+ * when the threshold refusal raises its stable snapshot, so an ack minted
+ * for one feed (e.g. a stable 60-of-100 shrink) cannot be replayed against
+ * a DIFFERENT shrink (e.g. a later 10-item feed): the next sync honours the
+ * ack only when its own feed-present / candidate / baseline counts match
+ * this context exactly. No persisted context means no bound ack to honour —
+ * the run is a fresh refusal, which re-escalates and persists fresh context.
+ */
+export interface DelistBaselineAckContext {
+  feedPresentCount: number;
+  candidateCount: number;
+  baselineCount: number;
+}
+
+function ackContextCount(value: unknown): number | null {
+  if (value === null || value === undefined || typeof value === "boolean") return null;
+  if (typeof value === "string" && value.trim() === "") return null;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
+}
+
+/** Reads the persisted ack context (flat fields, aliases, or the nested object). */
+export function parseDelistBaselineAckContext(data: any): DelistBaselineAckContext | null {
+  if (!data || typeof data !== "object") return null;
+  const nested =
+    data.petpoojaDelistBaselineAckContext &&
+    typeof data.petpoojaDelistBaselineAckContext === "object"
+      ? (data.petpoojaDelistBaselineAckContext as Record<string, unknown>)
+      : null;
+  const pick = (...values: unknown[]): number | null => {
+    for (const value of values) {
+      const n = ackContextCount(value);
+      if (n !== null) return n;
+    }
+    return null;
+  };
+  const feedPresentCount = pick(
+    nested?.feedPresentCount,
+    data.petpoojaDelistBaselineAckFeedPresentCount,
+    data.petpoojaDelistBaselineAckKnownFeedCount,
+    data.petpoojaDelistEscalationFeedPresentCount
+  );
+  const candidateCount = pick(
+    nested?.candidateCount,
+    nested?.delistCandidateCount,
+    data.petpoojaDelistBaselineAckCandidateCount,
+    data.petpoojaDelistBaselineAckDelistCandidateCount,
+    data.petpoojaDelistEscalationCandidateCount
+  );
+  const baselineCount = pick(
+    nested?.baselineCount,
+    nested?.knownItems,
+    data.petpoojaDelistBaselineAckBaselineCount,
+    data.petpoojaDelistBaselineAckKnownItems,
+    data.petpoojaDelistEscalationBaselineCount
+  );
+  if (feedPresentCount === null || candidateCount === null || baselineCount === null) {
+    return null;
+  }
+  return { feedPresentCount, candidateCount, baselineCount };
+}
+
+/** Exact match: a bound ack confirms ONE shrink shape, not a similar one. */
+export function delistBaselineAckMatchesContext(
+  expected: DelistBaselineAckContext | null | undefined,
+  actual: DelistBaselineAckContext
+): boolean {
+  return Boolean(
+    expected &&
+      expected.feedPresentCount === actual.feedPresentCount &&
+      expected.candidateCount === actual.candidateCount &&
+      expected.baselineCount === actual.baselineCount
+  );
+}
+
+/** Result of one completed menu sync (see syncPetpoojaMenuInternal). */
+export interface PetpoojaMenuSyncResult {
+  itemCount: number;
+  categoriesCount: number;
+  /** Additive readiness truth (same fields the sync-log row carries). */
+  catalogueReady: boolean;
+  availabilityWarning: string | null;
+  syncState: PetpoojaSyncState;
+  degradedReasons: string[];
+  prunedCount: number;
+  skippedPruneReason: string | null;
+  simulated: boolean;
+  error: string | null;
+}
+
+/**
+ * Public menu-sync entrypoint (#10): EVERY caller — hourly scheduler sweep,
+ * staff-triggered `/petpooja/syncMenu`, vendor menu PUSH
+ * (`handlePetpoojaMenuWebhook`) — goes through the per-branch owner-fenced
+ * lease in `menuSyncLease` before any catalog work starts, and the lease is
+ * released in a `finally` when the run finishes (success or throw).
+ *
+ * Busy/unavailable behaviour per entrypoint (all fail-closed, none queue):
+ *   - manual staff route: `MenuSyncBusyError` -> typed 409 (index route);
+ *     lease-store fault -> typed 503.
+ *   - vendor PUSH: both errors -> 503 via `menuSyncFailureStatus`. Vendor
+ *     retry semantics are UNCONFIRMED (the vendor may never redeliver a
+ *     503), so this is a deliberate fail-closed choice over concurrent
+ *     ingest: a dropped push is recovered by the next hourly pull, while a
+ *     raced double-ingest corrupts silently.
+ *   - scheduler sweep: the typed rejection is logged here and by the
+ *     sweep's allSettled handling; the next hourly tick retries. (The
+ *     scheduler module itself is intentionally untouched by this change.)
+ *
+ * The cheap guards (staff branch access, zero-mock production ban) run
+ * BEFORE the lease so a lease-store fault can never mask a 403/mock refusal.
+ */
+export async function syncPetpoojaMenu(
+  branchId: string,
+  caller?: StaffCaller,
+  incomingMenu?: any
+): Promise<PetpoojaMenuSyncResult> {
+  if (caller) assertBranchAccess(caller, branchId);
+  assertLivePetpoojaContext(`menu sync for branch ${branchId}`);
+  let lease;
+  try {
+    lease = await acquireMenuSyncLease(branchId);
+  } catch (err: any) {
+    const kind = isMenuSyncBusyError(err)
+      ? "busy (another menu sync holds this branch's lease)"
+      : isMenuSyncLeaseUnavailableError(err)
+        ? "lease store unavailable (failing closed)"
+        : "lease acquisition failed";
+    console.warn(
+      `[Petpooja Menu Sync] branch ${branchId} menu sync SKIPPED — ${kind}: ${err?.message || err}`
+    );
+    throw err;
+  }
+  try {
+    return await syncPetpoojaMenuInternal(branchId, caller, incomingMenu);
+  } finally {
+    await releaseMenuSyncLease(lease);
+  }
+}
+
+/**
  * Synchronizes menu from Petpooja endpoint into the canonical `products`
  * collection — the single menu source both apps read (Partner filters by
  * `branchId`, Delivery by `restId`). `petpoojaItemId` is the join key for
  * 86-ing in both directions. Legacy `petpooja_products` /
  * `petpooja_categories` / `menu/{branch}/…` collections are deprecated.
+ *
+ * Internal: only `syncPetpoojaMenu` (the lease-holding wrapper above) calls
+ * this. The asserts at its head are repeated deliberately so the invariants
+ * hold even if a future caller reaches for the internal directly.
  */
-export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, incomingMenu?: any): Promise<{
-  itemCount: number;
-  categoriesCount: number;
-}> {
+async function syncPetpoojaMenuInternal(
+  branchId: string,
+  caller?: StaffCaller,
+  incomingMenu?: any
+): Promise<PetpoojaMenuSyncResult> {
   // Staff boundary: branch-A staff cannot sync Branch-B's menu.
   if (caller) assertBranchAccess(caller, branchId);
   // ZERO-MOCK runtime gate: the canned catalog below must never be written
@@ -412,6 +631,10 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
   // whether a feed is a genuine removal or a TRUNCATED payload.
   let previousItemCount = 0;
   let observedItemCount = 0;
+  // The branch's stored packaging contract, frozen at branch load (#24): a
+  // tax-only push merges its two tax fields into THIS object instead of
+  // clobbering the stored charge with a fresh partial contract.
+  let existingBranchPackaging: any = null;
   // Delist-baseline escape state (see isDelistBaselineAckHonoured). The
   // "before" count is frozen at branch load so every decision this run makes
   // is against the state the operator actually acknowledged.
@@ -419,9 +642,13 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
   let delistRefusalCount = 0;
   let delistBaselineAckCount = 0;
   let delistBaselineAckAt: unknown = null;
+  // The shrink shape the ack was minted against (persisted at escalation).
+  // Frozen at branch load like the refusal count; null = no bound context.
+  let delistBaselineAckContext: DelistBaselineAckContext | null = null;
   // SEC-11: the outlet binding (and the vendor credential map) moved to the
-  // brand-only `branch_secrets/{branchId}`; `branches` remains the legacy
-  // fallback until the migration is applied.
+  // brand-only `branch_secrets/{branchId}`. The ONLY legacy read is inside
+  // `loadBranchSecrets` itself (non-strict mode, alerted); in strict mode a
+  // `branches.petpoojaStoreId`-only outlet refuses the live sync below.
   const linkedStoreId = await loadBranchSecrets(branchId).then(
     (s) => s.petpoojaStoreId,
     (err: any) => {
@@ -438,10 +665,11 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
     try {
       const branchSnap = await db.collection("branches").doc(branchId).get();
       const mockBranch = branchSnap.data() as any;
-      restId =
-        normalizeRestIdValue(linkedStoreId) ??
-        normalizeRestIdValue(mockBranch?.petpoojaStoreId) ??
-        branchId;
+      // Mock mode queries no outlet: the canonical loader value (which in
+      // non-strict mode already includes the alerted legacy read) or the
+      // branch id as a label. Never re-read `branches.petpoojaStoreId`
+      // directly — that bypassed strict mode.
+      restId = normalizeRestIdValue(linkedStoreId) ?? branchId;
       previousItemCount = Math.max(
         Number(mockBranch?.petpoojaItemCount) || 0,
         Number(mockBranch?.petpoojaItemCountHighWater) || 0
@@ -450,6 +678,8 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       delistRefusalCount = delistRefusalCountBefore;
       delistBaselineAckCount = Number(mockBranch?.petpoojaDelistBaselineAckCount) || 0;
       delistBaselineAckAt = mockBranch?.petpoojaDelistBaselineAckAt ?? null;
+      delistBaselineAckContext = parseDelistBaselineAckContext(mockBranch);
+      existingBranchPackaging = mockBranch?.packaging ?? null;
     } catch {
       restId = normalizeRestIdValue(linkedStoreId) ?? branchId;
     }
@@ -457,8 +687,7 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
   try {
     const branchSnap = await db.collection("branches").doc(branchId).get();
     const b = branchSnap.data() as any;
-    const linked =
-      normalizeRestIdValue(linkedStoreId) ?? normalizeRestIdValue(b?.petpoojaStoreId);
+    const linked = normalizeRestIdValue(linkedStoreId);
     if (!linked) {
       // Marker, not message-matching: the hourly scheduler reports all
       // unlinked outlets as ONE configuration warning per run instead of an
@@ -478,6 +707,8 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
     delistRefusalCount = delistRefusalCountBefore;
     delistBaselineAckCount = Number(b?.petpoojaDelistBaselineAckCount) || 0;
     delistBaselineAckAt = b?.petpoojaDelistBaselineAckAt ?? null;
+    delistBaselineAckContext = parseDelistBaselineAckContext(b);
+    existingBranchPackaging = b?.packaging ?? null;
   } catch (err: any) {
     if (err?.unlinkedOutlet === true) throw err;
     throw new Error(
@@ -567,9 +798,12 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
     };
   } else {
     try {
-      const petpoojaConfig = getPetpoojaConfig();
+      const petpoojaConfig = getPetpoojaConfig("menu");
       const response = await fetch(petpoojaConfig.menuUrl, {
               method: "POST",
+              // #23: never follow a redirect with credential headers attached
+              // (app-secret/access-token would ride to the redirect target).
+              redirect: "error",
               // Loop: hung gateway held the function until platform timeout.
               signal: AbortSignal.timeout(15_000),
         headers: {
@@ -606,6 +840,23 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       // marked `vendorRefusal` (severity medium). Both happen inside this try, so
       // they route through the captureErrorSnapshot below.
       throwIfUnusableMenuBody(parsed, restId);
+      // Pull identity check (#31): the vendor does not validate restID on the
+      // pull path and may echo a bogus/swapped outlet. When the response names
+      // an outlet, it MUST be the outlet we asked for — never ingest another
+      // branch's catalogue into this branch.
+      const returnedOutletId = normalizeRestIdValue(extractMenuRestId(parsed));
+      const requestedOutletId = normalizeRestIdValue(restId);
+      if (
+        returnedOutletId &&
+        requestedOutletId &&
+        returnedOutletId !== requestedOutletId
+      ) {
+        const mismatch: any = new Error(
+          `Petpooja Menu API returned outlet ${returnedOutletId} for requested outlet ${requestedOutletId} — refusing to ingest another outlet's catalogue`
+        );
+        mismatch.vendorRefusal = true;
+        throw mismatch;
+      }
       menuData = parsed;
     } catch (err: any) {
       await captureErrorSnapshot({
@@ -674,12 +925,12 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
   const items = (menuData.items || []) as PetpoojaMenuItem[];
   const categories = menuData.categories || [];
 
-  // P1: the outlet-level packaging contract rides `restaurants[0].details`.
-  // Absent keys mean "the vendor sent nothing this time": leave whatever is
-  // stored and warn — never clear it, and never guess a value.
-  const outletDetails = Array.isArray(menuData.restaurants)
-    ? menuData.restaurants[0]?.details
-    : undefined;
+  // P1/#24: the outlet-level packaging contract rides the MATCHED
+  // `restaurants[].details` entry for THIS outlet — not blindly `[0]`, which
+  // on a multi-outlet payload stored another outlet's contract here. Absent
+  // keys mean "the vendor sent nothing this time": leave whatever is stored
+  // and warn — never clear it, and never guess a value.
+  const outletDetails = selectRestaurantDetails(menuData.restaurants, restId);
   const packagingInfo = interpretPackaging(outletDetails);
   // D8/P1: a push without packaging keys leaves the stored value alone and
   // raises a warning IN THE SYNC LOG (not a console warn on every hourly push,
@@ -708,8 +959,24 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
   // asks made that quadratic in the catalogue.
   const taxCatalogueRowIds = new Set(taxCatalogue.rows.map((row) => row.id));
   let itemsTaxInclusiveTrueCount = 0;
+  let itemsTaxInclusiveFalseCount = 0;
   let itemsTaxInclusiveUnknownCount = 0;
+  let itemsTaxUnsupportedCount = 0;
+  let itemsTaxUnsupportedWithMetadataCount = 0;
   let itemTaxIdsUnresolvableCount = 0;
+  // #23 mapper-hazard census (record-only, except the unsellable verdict the
+  // per-item loop derives from the same counters).
+  let variationDeclaredButUnusableCount = 0;
+  let variationDuplicateOptionIdsDropped = 0;
+  let variationOptionsDroppedInvalid = 0;
+  let addonDuplicateOptionIdsDropped = 0;
+  let addonOptionsDroppedInvalid = 0;
+  let addonGroupsDroppedInvalidLimits = 0;
+  let requiredAddonUnsatisfiableGroupCount = 0;
+  let itemsForcedUnsellableByCustomizationHazards = 0;
+  let itemsVegUnknownCount = 0;
+  let itemsWithPetpoojaItemOrderType = 0;
+  const petpoojaItemOrderTypeValues: Record<string, number> = {};
   const seenTaxGroupIds = new Set<string>();
   let mixedTaxGroupCatalogue = false;
 
@@ -757,6 +1024,17 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
   let malformedItemCount = 0;
   let validItemsCount = 0;
   const validItemIds: string[] = [];
+  /** Distinct ingested itemids (first-wins): a repeated feed row never re-writes. */
+  const seenValidItemIds = new Set<string>();
+  /**
+   * Feed-present itemids skipped only for an unusable name. They are NOT
+   * ingested (no valid count, no write — the previous doc is preserved) but
+   * the vendor DID list them, so the delist pass must not treat them absent.
+   */
+  const feedPresentSkippedIds = new Set<string>();
+  /** Truthful sync-log counters (distinct feed ids vs the pre-run snapshot). */
+  let createdCount = 0;
+  let updatedCount = 0;
   // Readiness counts TRUSTED verdicts only: a keep/unknown item whose previous
   // state could not be read resolves "sellable" by default, and counting that
   // guess let `catalogueReady` report green for a dark catalogue.
@@ -765,6 +1043,11 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
   let unpricedInStockCount = 0;
   let unpricedVariationFlaggedCount = 0;
   let unpricedInStockVariationMissingCount = 0;
+  // #24 census: items carrying a usable ITEM-level vendor packing charge.
+  // The outlet-level contract is "ORDER"-only in the vendor doc; item-level
+  // charges being present at all is a fact operators must SEE (counted on
+  // the sync log), not silently flatten into the outlet charge.
+  let itemsWithItemPackingCharge = 0;
   // §22 "Do Not Track" / unrecognised values KEEP the item's current state, so
   // the sync needs the state already on this branch's product docs. Read once
   // per run (only when a flag actually asks for it) instead of one get per SKU.
@@ -784,12 +1067,15 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
   // pre-run state read failed. Counted so the sync log can say so.
   let stockStateUnverifiedCount = 0;
   // POS-stock divergences still PENDING for this branch (loaded once per
-  // sync below). For these ids the vendor feed predates the POS push that
-  // created the divergence, so an explicit vendor `in_stock=1` is NOT
-  // written: local stock (e.g. a staff 86) is preserved until the divergence
-  // is cleared. An explicit `in_stock=0` is NEVER fenced — writing it can
-  // only take a SKU dark, never resurrect one.
-  let pendingDivergenceItemIds = new Set<string>();
+  // sync below), as itemId -> wanted local state (#16). The vendor feed
+  // predates the POS push that created a divergence, so a feed verdict in
+  // the OPPOSITE direction of the want is NOT written (either way: `1`
+  // resurrecting a staff 86, or `0` undoing a staff re-list) — local stock
+  // is preserved until the divergence clears. When outbound stock push is
+  // vendor-managed (`stockPushEnabled` off) the POS owns availability, the
+  // ledger cannot be pending against it, and the load+fence are skipped
+  // entirely.
+  let pendingDivergenceWantByItemId = new Map<string, boolean>();
   let pendingDivergenceLoadFailed = false;
   let pendingDivergencePreservedCount = 0;
 
@@ -887,14 +1173,17 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
   if (needsCatalogueSnapshot) await loadCatalogueSnapshot();
 
   // Load this branch's PENDING POS-stock divergences ONCE per sync, before
-  // any write. A failed load fails CLOSED for the resurrecting direction
-  // only: every item is treated as diverged for an explicit `in_stock=1`
-  // (no such verdict is written), so uncertainty can never resurrect a
-  // staff 86. An explicit `in_stock=0` still writes — see below. An empty
-  // feed needs no fence and costs no read.
-  if (items.length > 0) {
+  // any write — ONLY when outbound stock push is enabled (#16). In
+  // vendor-managed mode there is no outbound push to diverge from, so the
+  // ledger is neither loaded nor fenced (a stale row left by an earlier
+  // enabled period must not freeze this branch's feed verdicts).
+  //
+  // A failed load fails CLOSED both ways: with no want map, no explicit
+  // vendor verdict (1 or 0) is trusted this run, so uncertainty can neither
+  // resurrect a staff 86 nor undo a staff re-list.
+  if (items.length > 0 && config.petpooja.stockPushEnabled) {
     try {
-      pendingDivergenceItemIds = await loadPendingPosSyncDivergenceItemIds(branchId);
+      pendingDivergenceWantByItemId = await loadPendingPosSyncDivergenceWantMap(branchId);
     } catch (err: any) {
       pendingDivergenceLoadFailed = true;
       console.warn(
@@ -930,12 +1219,31 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
     countedInStock: boolean;
     /** False for keep/unknown writes after a failed pre-run read: never counted. */
     stockVerdictTrusted: boolean;
+    /** Created/updated split against the pre-run owned snapshot (partial rows). */
+    commitKind: "created" | "updated";
+    /** Set once this write's commit has been counted (guarded tx or batch). */
+    countedAsCommitted?: boolean;
   }
   const pendingWrites: PendingMenuWrite[] = [];
   let txMode: "unknown" | "usable" | "unusable" = "unknown";
   let committedChunks = 0;
   let committedItemWrites = 0;
+  // Partial-failure counters: a guarded per-item transaction commits on its
+  // own, BEFORE the chunk batch commits, so its write must be counted the
+  // moment its transaction resolves — otherwise a chunk failure after some
+  // guarded writes under-reports them (and used to label every committed
+  // write "created", even updates to pre-existing docs).
+  let partialCreatedCount = 0;
+  let partialUpdatedCount = 0;
   let newerStockWritesPreserved = 0;
+  let preRunOwnedIdsForPendingWrites: Set<string> | null = null;
+  const noteCommittedWrite = (pending: PendingMenuWrite): void => {
+    if (pending.countedAsCommitted) return;
+    pending.countedAsCommitted = true;
+    committedItemWrites++;
+    if (pending.commitKind === "updated") partialUpdatedCount++;
+    else partialCreatedCount++;
+  };
 
   const flushPendingWrites = async (): Promise<void> => {
     if (pendingWrites.length === 0) return;
@@ -992,6 +1300,10 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
         continue;
       }
       txMode = "usable";
+      // This transaction has committed. Count it NOW, before the chunk batch
+      // below: a later guarded-tx or batch failure must still report the
+      // writes that already landed (created/updated split included).
+      noteCommittedWrite(pending);
       if (outcome?.preserved) {
         newerStockWritesPreserved++;
         // Only a trusted verdict may move the trusted readiness count; an
@@ -1005,7 +1317,9 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
     }
     await chunkBatch.commit();
     committedChunks++;
-    committedItemWrites += chunk.length;
+    // Batch-committed writes (unguarded + tx-unusable fallbacks) count here;
+    // guarded writes were already counted as their transactions resolved.
+    for (const pending of chunk) noteCommittedWrite(pending);
   };
 
   try {
@@ -1065,6 +1379,26 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       continue;
     }
 
+    // Duplicate itemid in ONE feed: first-wins. A later row for an id already
+    // ingested this run is censused and skipped — it must not inflate
+    // validItemsCount/baseline or write the same doc twice with mixed fields.
+    if (seenValidItemIds.has(rawItemId)) {
+      anomalyCensus["duplicate_itemid"] = (anomalyCensus["duplicate_itemid"] || 0) + 1;
+      continue;
+    }
+
+    // Missing/non-string/empty name: skip ONLY this row (counted malformed).
+    // Writing `name: undefined` makes real Firestore reject the whole chunk;
+    // skipping preserves any previous doc for this SKU and lets every other
+    // item commit. The id stays feed-present for the delist pass (above).
+    if (!isUsableItemName(item.itemname)) {
+      malformedItemCount++;
+      anomalyCensus["missing_itemname"] = (anomalyCensus["missing_itemname"] || 0) + 1;
+      feedPresentSkippedIds.add(rawItemId);
+      continue;
+    }
+    seenValidItemIds.add(rawItemId);
+
     validItemsCount++;
     validItemIds.push(rawItemId);
     const productRef = db.collection("products").doc(productId);
@@ -1121,7 +1455,25 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
     }
     const scopedAddonContract = variationAddonContract(item);
     if (scopedAddonContract.unsupported) itemsWithUnsupportedVariationScopedAddons++;
-    const inStock = !scopedAddonContract.unsupported && resolvePushStock(
+    // #23 mapper hazards, computed BEFORE the stock verdict so an
+    // unsatisfiable declared contract can force this item unsellable: a
+    // declared variation row set with no usable option (effective price is
+    // already 0 for those), a required addon group nobody can satisfy, or a
+    // declared addon group with invalid selection limits. All censused.
+    const customizationDetail = buildItemCustomizationsDetailed(item, addonGroupsById);
+    const customizationCensus = customizationDetail.census;
+    const customizations = customizationDetail.groups;
+    if (customizationCensus.variationDeclaredButUnusable) variationDeclaredButUnusableCount++;
+    variationDuplicateOptionIdsDropped += customizationCensus.variationDuplicateOptionIdsDropped;
+    variationOptionsDroppedInvalid +=
+      customizationCensus.variationDroppedInvalidId + customizationCensus.variationDroppedInvalidPrice;
+    addonDuplicateOptionIdsDropped += customizationCensus.addonDuplicateOptionIdsDropped;
+    addonOptionsDroppedInvalid +=
+      customizationCensus.addonOptionsDroppedInvalidId + customizationCensus.addonOptionsDroppedInvalidPrice;
+    addonGroupsDroppedInvalidLimits += customizationCensus.addonGroupsDroppedInvalidLimits;
+    requiredAddonUnsatisfiableGroupCount += customizationCensus.requiredAddonUnsatisfiableGroups;
+    if (customizationCensus.forceItemUnsellable) itemsForcedUnsellableByCustomizationHazards++;
+    const inStock = !scopedAddonContract.unsupported && !customizationCensus.forceItemUnsellable && resolvePushStock(
       pushStockFlag,
       effectivePrice,
       currentInStock
@@ -1133,26 +1485,47 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
     // whatever the doc already says, and a fresh doc stays sellable (a missing
     // `inStock` is sellable by contract). The vendor's explicit 1 / 0 still
     // write, because they do not depend on the previous state.
-    // Pending-divergence fence — ONLY the resurrecting direction: the POS
-    // has not accepted our local stock state yet, and this feed was snapshot
-    // before that push — an explicit vendor `in_stock=1` here would
-    // overwrite a staff 86 that predates the snapshot. Such items write NO
-    // stock verdict (`merge` preserves the doc's current `inStock`) and are
-    // not counted as a trusted vendor verdict. An explicit `in_stock=0` is
-    // ALWAYS written (trusted): fencing it dropped a vendor 86 and left the
-    // SKU orderable. Keep/unknown flags are not fenced either — their
+    // Pending-divergence fence — BOTH directions against the wanted state
+    // (#16): the POS has not accepted our local stock state yet, and this
+    // feed was snapshot before that push, so a feed verdict OPPOSITE to the
+    // pending want is stale by construction. `want=false` + feed `1` would
+    // resurrect a staff 86; `want=true` + feed `0` would undo a staff
+    // re-list. Such items write NO stock verdict (`merge` preserves the
+    // doc's current `inStock`) and are not counted as a trusted vendor
+    // verdict. A verdict AGREEING with the want writes normally (it can
+    // only confirm local state). Keep/unknown flags are not fenced — their
     // verdict is derived from the snapshot's local state, which is exactly
-    // what the fence protects. The `stockVersion`/availability transaction
-    // fence at flush time is unchanged and still guards the other fields.
-    const hasPendingDivergence =
-      pendingDivergenceLoadFailed || pendingDivergenceItemIds.has(rawItemId);
-    const fencedByPendingDivergence =
-      hasPendingDivergence && pushStockFlag === "available";
+    // what the fence protects. A FAILED load (no want map at all) fences
+    // both explicit directions. Vendor-managed mode never fences. The
+    // `stockVersion`/availability transaction fence at flush time is
+    // unchanged and still guards the other fields.
+    let fencedByPendingDivergence = false;
+    if (config.petpooja.stockPushEnabled) {
+      if (pendingDivergenceLoadFailed) {
+        fencedByPendingDivergence =
+          pushStockFlag === "available" || pushStockFlag === "unavailable";
+      } else {
+        const pendingWant = pendingDivergenceWantByItemId.get(rawItemId);
+        fencedByPendingDivergence =
+          pendingWant !== undefined &&
+          ((pendingWant === false && pushStockFlag === "available") ||
+            (pendingWant === true && pushStockFlag === "unavailable"));
+      }
+    }
     if (fencedByPendingDivergence) pendingDivergencePreservedCount++;
+    // The fence outranks every other trust rule — including the explicit
+    // `unavailable` fast path: a fenced vendor `0` (want=true) or `1`
+    // (want=false) must write NO stock verdict, exactly like F4's
+    // unread-state keep/unknown case.
+    // A customization-forced unsellable verdict writes even on keep/unknown
+    // flags (it is a local contract verdict, not a vendor stock guess), but
+    // never through the pending-divergence fence above.
     const stockVerdictIsTrusted =
-      pushStockFlag === "unavailable" ||
-      (!fencedByPendingDivergence &&
-        (!currentStockReadFailed || (pushStockFlag !== "keep" && pushStockFlag !== "unknown")));
+      !fencedByPendingDivergence &&
+      (customizationCensus.forceItemUnsellable ||
+        pushStockFlag === "unavailable" ||
+        !currentStockReadFailed ||
+        (pushStockFlag !== "keep" && pushStockFlag !== "unknown"));
     if (!stockVerdictIsTrusted) stockStateUnverifiedCount++;
     else if (inStock) trustedInStockTrueCount++;
 
@@ -1160,23 +1533,38 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
     const itemTaxIds = parseItemTaxCsv((item as any).item_tax);
     const taxInclusive = parseTaxInclusiveFlag((item as any).tax_inclusive);
     if (taxInclusive === true) itemsTaxInclusiveTrueCount++;
+    if (taxInclusive === false) itemsTaxInclusiveFalseCount++;
     if (taxInclusive === null) itemsTaxInclusiveUnknownCount++;
+    let itemTaxIdsUnresolvable = false;
     for (const taxId of itemTaxIds) {
       seenTaxGroupIds.add(taxId);
       if (!taxCatalogueRowIds.has(taxId)) {
+        itemTaxIdsUnresolvable = true;
         itemTaxIdsUnresolvableCount++;
       }
     }
-    // The pull-model order push applies ONE uniform GST group (the branch
-    // catalogue):
-    //  tax-INCLUSIVE items or items whose tax rows are not verifiable from
-    //  this catalogue cannot be represented — flagged truthfully for the next
-    //  vendor decision, never silently mapped onto an unrelated default.
+    // Owner decision 2026-12-16: menu prices are now EX-GST (`taxModel:
+    // exclusive`), so `tax_inclusive === false` is the SUPPORTED shape and
+    // must NOT be flagged. The unrepresentable shapes are: tax-inclusive items
+    // (`true`), undecodable flags (`null` — we cannot know it is ex-GST), and
+    // item-tax ids the captured catalogue cannot name (only when the feed
+    // actually captured a tax catalogue, taxCategories > 0). Record-only: no
+    // new blocking consumer beyond the existing testRunner reader of this
+    // flag.
     const itemTaxUnsupported =
-      taxInclusive === true ||
-      (taxCatalogue.rows.length > 0 &&
-        itemTaxIds.length > 0 &&
-        itemTaxIds.some((taxId) => !taxCatalogueRowIds.has(taxId)));
+      taxInclusive !== false ||
+      (taxCatalogue.rows.length > 0 && itemTaxIds.length > 0 && itemTaxIdsUnresolvable);
+    if (itemTaxUnsupported) {
+      itemsTaxUnsupportedCount++;
+      // Alert scoping: a legacy feed carrying NO tax metadata at all (no
+      // `tax_inclusive`, no `item_tax`) flags every item unsupported-by-null
+      // but must not raise a fresh operator snapshot on every sync. The
+      // per-item flag/census stay truthful; the alert fires when an
+      // unsupported item actually carried tax metadata.
+      if ((item as any).tax_inclusive !== undefined || itemTaxIds.length > 0) {
+        itemsTaxUnsupportedWithMetadataCount++;
+      }
+    }
 
     // Record-only: keep the raw-price hazard visible even though
     // `resolvePushStock` now blocks every unpriced item from sale.
@@ -1202,10 +1590,19 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       }
     }
 
-    const isVeg =
-      item.item_attributeid !== undefined && item.item_attributeid !== null
-        ? String(item.item_attributeid).trim() === "1"
-        : true;
+    // #23: unknown stays unknown (`null`, tri-state) — absent and present
+    // empty/whitespace/unrecognised attribute ids are treated identically,
+    // never defaulted to veg. See resolvePetpoojaIsVeg.
+    const isVeg = resolvePetpoojaIsVeg((item as any).item_attributeid);
+    if (isVeg === null) itemsVegUnknownCount++;
+    const petpoojaItemOrderType = captureItemOrderType((item as any).item_ordertype);
+    if (petpoojaItemOrderType !== null) {
+      itemsWithPetpoojaItemOrderType++;
+      if (Object.keys(petpoojaItemOrderTypeValues).length < 20 || petpoojaItemOrderTypeValues[petpoojaItemOrderType] !== undefined) {
+        petpoojaItemOrderTypeValues[petpoojaItemOrderType] =
+          (petpoojaItemOrderTypeValues[petpoojaItemOrderType] || 0) + 1;
+      }
+    }
 
     // Read the vendor's OWN spellings first, keep the legacy ones as fallback
     // (alias-tolerant read, matching orderPush.ts). The push sends
@@ -1224,12 +1621,17 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
     // The lookup normalises with the same String(...) so it stays consistent
     // with the (now always string) id above.
     const categoryName =
-      categoryNames.get(String(categoryId)) || item.itemcategoryname || "Other";
+      safeOptionalString(
+        categoryNames.get(String(categoryId)) || item.itemcategoryname || "Other",
+        "Other",
+        256
+      ) || "Other";
 
     // M2: add-ons + variations, in the customer/engine shape, with the
     // vendor's ids. NULL means "write nothing" — a plain item must not blank a
-    // value a partner set on the doc.
-    const customizations = buildItemCustomizations(item, addonGroupsById);
+    // value a partner set on the doc. Built above (before the stock verdict)
+    // via buildItemCustomizationsDetailed; `customizations`/`customizationCensus`
+    // are already in scope here.
     // PARTIAL-FEED ADDON FENCE: on a variation item the built array is
     // non-empty even when an attached add-on group could not be resolved
     // (top-level `addongroups` truncated/absent, an id-less attachment, or a
@@ -1256,14 +1658,30 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       // required, unorderable) set. Treat it as unresolved and write nothing.
       return usableAddonOptions(source).length === 0;
     });
+    // The mapper's own unresolved/forced verdicts fence the same write: a
+    // group dropped for invalid limits, an unsatisfiable required group, or
+    // a declared-but-unusable variation set must never wholesale-replace the
+    // stored customizations with an incomplete array this run.
     const customizationsToWrite =
-      scopedAddonContract.unsupported || hasUnresolvedAddonAttachment ? null : customizations;
+      scopedAddonContract.unsupported ||
+      hasUnresolvedAddonAttachment ||
+      customizationCensus.forceItemUnsellable ||
+      customizationCensus.addonAttachmentsUnresolved > 0
+        ? null
+        : customizations;
+
+    const itemPackingChargeValue = itemPackingCharge((item as any).item_packingcharges);
+    if (itemPackingChargeValue !== null) itemsWithItemPackingCharge++;
 
     const productPayload = {
       id: productId,
       petpoojaItemId: rawItemId,
       name: item.itemname,
-      description: item.itemdescription || item.item_description || "",
+      description: safeOptionalString(
+        item.itemdescription || item.item_description || "",
+        "",
+        10000
+      ),
       // M2: a variation item is priced by its lowest active variation.
       price: effectivePrice,
       priceAvailable: priceKnown,
@@ -1272,8 +1690,13 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       ...(customizationsToWrite ? { customizations: customizationsToWrite } : {}),
       categoryId,
       categoryName,
-      imageUrl:
-        item.itemimageurl || item.item_image_url || item.image_url || item.image || null,
+      imageUrl: (() => {
+        const rawImage =
+          item.itemimageurl || item.item_image_url || item.image_url || item.image || null;
+        if (rawImage === null) return null;
+        const coerced = safeOptionalString(rawImage, "", 2048);
+        return coerced === "" ? null : coerced;
+      })(),
       // F4: no verdict when the previous state could not be read (see above).
       // Triplet together: Partner ANDs inStock/isAvailable/available, so a
       // vendor re-list (`in_stock:1`) must clear a staff 86 in the siblings,
@@ -1286,10 +1709,12 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       branchId,
       // P1: item-level packaging charge. `""` (the vendor's "none") is null,
       // never 0 silently — the pricing helper treats null as "no charge".
-      packingCharge: itemPackingCharge((item as any).item_packingcharges),
+      packingCharge: itemPackingChargeValue,
       // Tax metadata, captured verbatim (2026-10-26): ids/name/rate from the
       // feed; `taxInclusive: null` = undecodable shape (recorded, never
-      // coerced); unsupported = unrepresentable in the uniform GST model.
+      // coerced); unsupported = unrepresentable in the exclusive-GST model
+      // (inclusive true, undecodable null, or unresolved captured-catalogue
+      // item-tax ids).
       petpoojaItemTaxIds: itemTaxIds,
       petpoojaTaxInclusive: taxInclusive,
       petpoojaGstType:
@@ -1297,6 +1722,8 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
           ? (item as any).gst_type
           : null,
       petpoojaTaxUnsupported: itemTaxUnsupported,
+      // #23 capture-only metadata (raw scalar; never gates availability).
+      petpoojaItemOrderType,
       // Delivery filters products by this restId (stores/{id}.petpoojaRestId
       // must equal the branch's restId once outlets are linked — Runbook §5).
       restId,
@@ -1304,6 +1731,12 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       updatedAt: FieldValue.serverTimestamp(),
     };
 
+    if (preRunOwnedIdsForPendingWrites === null) {
+      preRunOwnedIdsForPendingWrites =
+        catalogueLoaded && !catalogueReadFailed
+          ? new Set(catalogueRows.filter((row) => row.owned).map((row) => row.itemId))
+          : new Set<string>();
+    }
     pendingWrites.push({
       ref: productRef,
       payload: productPayload,
@@ -1314,6 +1747,7 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       snapshotAvailable: currentStockTripletByItemId.get(rawItemId)?.available,
       countedInStock: stockVerdictIsTrusted && inStock,
       stockVerdictTrusted: stockVerdictIsTrusted,
+      commitKind: preRunOwnedIdsForPendingWrites.has(rawItemId) ? "updated" : "created",
     });
     if (pendingWrites.length >= MENU_SYNC_BATCH_LIMIT) {
       await flushPendingWrites();
@@ -1338,8 +1772,10 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
         finishedAt: new Date().toISOString(),
         createdAt: FieldValue.serverTimestamp(),
         duration: "live",
-        created: committedItemWrites,
-        updated: 0,
+        // Truthful partial split: guarded transactions counted as each one
+        // resolved (before the failed batch), batch writes only on commit.
+        created: partialCreatedCount,
+        updated: partialUpdatedCount,
         deleted: 0,
         conflicts: 0,
         inStockValues: rawInStockValues,
@@ -1364,6 +1800,25 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       );
     }
     throw err;
+  }
+
+  // TRUTHFUL created/updated: distinct ingested ids split by the PRE-RUN
+  // snapshot (owned docs). Without a loaded snapshot (mock explicit-flag
+  // feeds) there is no pre-run ownership to split by, so every distinct id
+  // reads as created — the same reading the old fabricated counter gave for
+  // a genuinely new catalogue.
+  {
+    const distinctFeedIds = new Set(validItemIds);
+    if (catalogueLoaded && !catalogueReadFailed) {
+      const preRunOwnedIdsForCounters = new Set(
+        catalogueRows.filter((row) => row.owned).map((row) => row.itemId)
+      );
+      updatedCount = [...distinctFeedIds].filter((id) => preRunOwnedIdsForCounters.has(id)).length;
+      createdCount = distinctFeedIds.size - updatedCount;
+    } else {
+      createdCount = distinctFeedIds.size;
+      updatedCount = 0;
+    }
   }
 
   // "The catalogue came out unorderable" gets ONE definition, shared by the
@@ -1503,6 +1958,11 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
   /** Rows skipped because their doc moved after the pre-run snapshot. */
   let delistSkippedMovedCount = 0;
   let restoreSkippedMovedCount = 0;
+  /** Benign skips: the doc was deleted after the snapshot — nothing to patch. */
+  let delistSkippedDeletedCount = 0;
+  let restoreSkippedDeletedCount = 0;
+  /** True when a prune/restore pass failed AFTER some chunks committed. */
+  let partialPrune = false;
   let skippedPruneReason: string | null = null;
   let pruneRefused = false;
   /** Set only after a prune pass commits cleanly (or an acked reset lands). */
@@ -1510,6 +1970,23 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
   /** Non-null only when an operator ack resets the baseline this run. */
   let delistBaselineResetValue: number | null = null;
   let honouredDelistBaselineAckCount = 0;
+  /** Active denominator computed this run (stamp for refused/moved/failed runs). */
+  let delistKnownItemsForStamp: number | null = null;
+  /** Escalation context to persist when this run raises the stable snapshot. */
+  let delistAckEscalationContext: DelistBaselineAckContext | null = null;
+  /** Committed-chunk accumulators, read by the catch to preserve partials. */
+  const restorePatchAcc: PatchAccumulator = {
+    written: 0,
+    skipped: 0,
+    movedSkipped: 0,
+    deletedSkipped: 0,
+  };
+  const delistPatchAcc: PatchAccumulator = {
+    written: 0,
+    skipped: 0,
+    movedSkipped: 0,
+    deletedSkipped: 0,
+  };
 
   /**
    * One delist/restore patch plus the pre-run snapshot it was decided from.
@@ -1536,26 +2013,47 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
    * A row that moved is SKIPPED and counted, never clobbered. Without a
    * transaction the snapshot cannot be rechecked, so the pass fails closed.
    */
+  interface PatchAccumulator {
+    written: number;
+    skipped: number;
+    movedSkipped: number;
+    deletedSkipped: number;
+  }
+  const newPatchAccumulator = (): PatchAccumulator => ({
+    written: 0,
+    skipped: 0,
+    movedSkipped: 0,
+    deletedSkipped: 0,
+  });
+  /**
+   * Chunk outcomes accumulate into `acc` AFTER each committed chunk, so a
+   * later-chunk failure preserves the counts already committed (the caller
+   * reads them in its catch instead of zeroing a partial prune).
+   */
   const commitPatches = async (
-    plans: DelistPatchPlan[]
-  ): Promise<{ written: number; skipped: number }> => {
-    if (plans.length === 0) return { written: 0, skipped: 0 };
+    plans: DelistPatchPlan[],
+    acc: PatchAccumulator = newPatchAccumulator()
+  ): Promise<PatchAccumulator> => {
+    if (plans.length === 0) return acc;
     if (typeof (db as any).runTransaction !== "function") {
       throw new Error("datastore does not support transactions for the delist pass");
     }
-    let written = 0;
-    let skipped = 0;
     for (let i = 0; i < plans.length; i += DELIST_TX_CHUNK) {
       const chunk = plans.slice(i, i + DELIST_TX_CHUNK);
       let callbackRan = false;
-      const decisions: boolean[] = await (db as any).runTransaction(
-        async (tx: any) => {
+      const decisions: Array<{ write: boolean; skipReason?: "moved" | "deleted" }> =
+        await (db as any).runTransaction(async (tx: any) => {
           callbackRan = true;
-          const decided: Array<{ plan: DelistPatchPlan; write: boolean; fresh?: any }> = [];
+          const decided: Array<{
+            plan: DelistPatchPlan;
+            write: boolean;
+            skipReason?: "moved" | "deleted";
+            fresh?: any;
+          }> = [];
           for (const plan of chunk) {
             const snap = await tx.get(plan.row.ref);
             if (!snap || snap.exists === false) {
-              decided.push({ plan, write: false });
+              decided.push({ plan, write: false, skipReason: "deleted" });
               continue;
             }
             const fresh =
@@ -1569,7 +2067,12 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
               fresh.isAvailable !== plan.row.isAvailable ||
               fresh.available !== plan.row.available;
             const moved = markerMoved || (plan.kind === "delist" && stockMoved);
-            decided.push({ plan, write: !moved, fresh });
+            decided.push({
+              plan,
+              write: !moved,
+              skipReason: moved ? "moved" : undefined,
+              fresh,
+            });
           }
           for (const decision of decided) {
             if (!decision.write) continue;
@@ -1582,18 +2085,27 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
                 : decision.plan.data;
             tx.set(decision.plan.row.ref, patch, { merge: true });
           }
-          return decided.map((decision) => decision.write);
-        }
-      );
+          return decided.map((decision) => ({
+            write: decision.write,
+            skipReason: decision.skipReason,
+          }));
+        });
       if (!callbackRan) {
         // A shim that resolves without running the callback cannot recheck the
         // snapshot; writing nothing and claiming success would silently stop
         // delisting, so fail the pass (reported, exit stays orderable).
         throw new Error("datastore transaction did not run the delist callback");
       }
-      (decisions || []).forEach((w: boolean) => (w ? written++ : skipped++));
+      (decisions || []).forEach((d) => {
+        if (d.write) acc.written++;
+        else {
+          acc.skipped++;
+          if (d.skipReason === "deleted") acc.deletedSkipped++;
+          else acc.movedSkipped++;
+        }
+      });
     }
-    return { written, skipped };
+    return acc;
   };
 
   if (config.mock.petpoojaPos) {
@@ -1626,15 +2138,27 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       }
 
       const feedIds = new Set(validItemIds);
-      // Two-phase on purpose: classify first, so a refused pass writes nothing.
+      // Feed-present for delist purposes includes name-malformed rows: the
+      // vendor listed that SKU, so its previous doc is preserved untouched.
+      const presentIds = new Set<string>([...feedIds, ...feedPresentSkippedIds]);
+      // Two-phase on purpose: classify first, so a refused pass writes no delists.
       const delistCandidates: CatalogueRow[] = [];
       const restoreCandidates: CatalogueRow[] = [];
       /** Feed ids whose existing doc this sync does NOT own (combo / demo). */
       const feedIdsNotOwned = new Set<string>();
       const ownedFeedIds = new Set<string>();
+      /** Owned ids present only as name-malformed rows (still active pre-run). */
+      const malformedOwnedFeedIds = new Set<string>();
 
       for (const row of catalogueRows) {
-        if (feedIds.has(row.itemId)) {
+        if (presentIds.has(row.itemId)) {
+          if (feedPresentSkippedIds.has(row.itemId) && !feedIds.has(row.itemId)) {
+            // Name-malformed feed row: preserve the previous doc entirely —
+            // no restore, no delist, no ingest write for this SKU. An owned
+            // doc still counts toward the ACTIVE pre-run denominator.
+            if (row.owned) malformedOwnedFeedIds.add(row.itemId);
+            continue;
+          }
           if (!row.owned) {
             // A doc this sync does not own (a combo, a demo-tagged doc). It is
             // never delisted, restored or counted — same exclusion as before.
@@ -1661,36 +2185,99 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
         delistCandidates.push(row);
       }
 
-      // A feed-present SKU is live catalogue and must count toward the
-      // denominator, or the share guard would compare a feed only against the
-      // SKUs it omits. Feed SKUs with no pre-existing doc are created by this
-      // run's own merge, so they belong to the catalogue too — only ids an
-      // unowned doc already claims are excluded.
+      // Same-run NEW feed SKUs (no pre-existing owned doc) must NOT inflate
+      // the guard denominator: a 100-owned catalogue fed 10 existing + 490
+      // invented SKUs would otherwise measure 90 delists against 590 and
+      // sail through both guards. The denominator is therefore the ACTIVE
+      // pre-run owned catalogue: distinct owned ids that are present in the
+      // feed (valid or name-malformed) plus the delist candidates. Absent
+      // delisted-dark GHOST docs are excluded — counting them made a stable
+      // feed look truncated forever after an acked shrink (100 stamped to
+      // 60, then 60 present measured against 60 active + 40 ghosts = 100).
+      // knownActiveItems (with new SKUs) is retained only for the stamp on
+      // a successful pass and for the genuine first-sync fallback below.
       let newFeedSkus = 0;
       for (const itemId of feedIds) {
         if (!ownedFeedIds.has(itemId) && !feedIdsNotOwned.has(itemId)) newFeedSkus++;
       }
       const knownActiveItems =
         ownedFeedIds.size + newFeedSkus + delistCandidates.length;
+      const preRunActiveOwnedIds = new Set<string>([
+        ...ownedFeedIds,
+        ...malformedOwnedFeedIds,
+        ...delistCandidates.map((row) => row.itemId),
+      ]);
+      const preRunActiveOwned = preRunActiveOwnedIds.size;
 
       // The guard's memory of the catalogue size, observed by this run.
       observedItemCount = knownActiveItems;
 
-      const knownItems = Math.max(previousItemCount, knownActiveItems);
-      const truncatedFeed = knownItems > 0 && feedIds.size < knownItems * DELIST_MIN_FEED_SHARE;
+      // A branch baseline OR any active pre-run owned docs pin the guard:
+      // the denominator is max(previous, active pre-run) and never includes
+      // same-run padding SKUs. Only with neither (a genuine first sync with
+      // nothing active pre-run) does the post-ingest fallback size apply.
+      const knownItems =
+        previousItemCount > 0 || preRunActiveOwned > 0
+          ? Math.max(previousItemCount, preRunActiveOwned)
+          : knownActiveItems;
+      delistKnownItemsForStamp = knownItems;
+      const truncatedFeed =
+        knownItems > 0 && presentIds.size < knownItems * DELIST_MIN_FEED_SHARE;
       const massDelisting =
         delistCandidates.length > 0 &&
         knownItems > 0 &&
         delistCandidates.length > knownItems * DELIST_MAX_PRUNE_SHARE;
 
-      const feedPresentCount = ownedFeedIds.size + newFeedSkus;
+      const feedPresentCount = presentIds.size - feedIdsNotOwned.size;
+      const currentAckContext: DelistBaselineAckContext = {
+        feedPresentCount,
+        candidateCount: delistCandidates.length,
+        baselineCount: knownItems,
+      };
+      // Bound ack: threshold/count/timestamp AND an exact context match
+      // against the shrink persisted at escalation. A mismatched (or
+      // context-less) ack is not honoured — the run below is a fresh
+      // refusal, which increments the count and re-persists fresh context.
+      // Empty/failed/moved runs never reach honouring here, and a moved
+      // candidate later in this pass un-honours (and un-consumes) it.
       const ackHonoured =
         (truncatedFeed || massDelisting) &&
         isDelistBaselineAckHonoured(
           delistRefusalCountBefore,
           delistBaselineAckCount,
           delistBaselineAckAt
+        ) &&
+        delistBaselineAckMatchesContext(delistBaselineAckContext, currentAckContext);
+
+      // Restores run INDEPENDENTLY of a delist refusal: they only clear the
+      // marker on feed-present owned docs, so a returning SKU must not stay
+      // `delistedFromPos:true` (with inStock:true from the ingest) merely
+      // because this run's delists were refused.
+      if (restoreCandidates.length > 0) {
+        const restored = await commitPatches(
+          restoreCandidates.map((row) => ({
+            row,
+            kind: "restore" as const,
+            data: {
+              delistedFromPos: false,
+              delistedAt: null,
+              ghostRetired: false,
+              ghostRetiredAt: null,
+              updatedAt: FieldValue.serverTimestamp(),
+            },
+          })),
+          restorePatchAcc
         );
+        restoredCount = restored.written;
+        restoreSkippedMovedCount = restored.movedSkipped;
+        restoreSkippedDeletedCount = restored.deletedSkipped;
+        console.log(
+          `[Petpooja Menu Sync] restored ${restoredCount} returned SKU(s) for branch ${branchId} (cleared delistedFromPos)` +
+            (restoreSkippedMovedCount > 0
+              ? `; ${restoreSkippedMovedCount} skipped (moved since the snapshot)`
+              : "")
+        );
+      }
 
       if ((truncatedFeed || massDelisting) && !ackHonoured) {
         pruneRefused = true;
@@ -1719,6 +2306,10 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
         // to confirm — once, with a stable snapshot id so repeated ticks
         // update one auditable alert instead of paging anew each hour.
         if (delistRefusalCount >= DELIST_BASELINE_RESET_REFUSAL_THRESHOLD) {
+          // Persist the exact shrink shape being escalated (stamped onto the
+          // branch below with this run's other stamp fields); the ack is
+          // honoured only by a later run matching it exactly.
+          delistAckEscalationContext = { ...currentAckContext };
           await captureErrorSnapshot(
             {
               source: "petpooja",
@@ -1730,6 +2321,9 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
                 knownItems,
                 feedItemCount: feedIds.size,
                 delistCandidateCount: delistCandidates.length,
+                feedPresentCount: currentAckContext.feedPresentCount,
+                candidateCount: currentAckContext.candidateCount,
+                baselineCount: currentAckContext.baselineCount,
               },
             },
             { snapshotId: delistBaselineResetSnapshotId(branchId) }
@@ -1746,31 +2340,6 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
           observedItemCount = feedPresentCount;
         }
         delistRefusalCount = 0;
-        // Restores are never dangerous (they only clear a marker), so they run
-        // even when nothing is being delisted.
-        if (restoreCandidates.length > 0) {
-          const restored = await commitPatches(
-            restoreCandidates.map((row) => ({
-              row,
-              kind: "restore" as const,
-              data: {
-                delistedFromPos: false,
-                delistedAt: null,
-                ghostRetired: false,
-                ghostRetiredAt: null,
-                updatedAt: FieldValue.serverTimestamp(),
-              },
-            }))
-          );
-          restoredCount = restored.written;
-          restoreSkippedMovedCount = restored.skipped;
-          console.log(
-            `[Petpooja Menu Sync] restored ${restoredCount} returned SKU(s) for branch ${branchId} (cleared delistedFromPos)` +
-              (restoreSkippedMovedCount > 0
-                ? `; ${restoreSkippedMovedCount} skipped (moved since the snapshot)`
-                : "")
-          );
-        }
 
         if (delistCandidates.length > 0) {
           const pruned = await commitPatches(
@@ -1792,10 +2361,12 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
                 ghostRetiredAt: FieldValue.serverTimestamp(),
                 updatedAt: FieldValue.serverTimestamp(),
               },
-            }))
+            })),
+            delistPatchAcc
           );
           prunedCount = pruned.written;
-          delistSkippedMovedCount = pruned.skipped;
+          delistSkippedMovedCount = pruned.movedSkipped;
+          delistSkippedDeletedCount = pruned.deletedSkipped;
           if (delistSkippedMovedCount > 0) {
             console.warn(
               `[Petpooja Menu Sync] skipped ${delistSkippedMovedCount} delist row(s) for branch ${branchId}: the document moved (stock/version/marker) after the pre-run snapshot`
@@ -1813,16 +2384,39 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
             });
           }
         }
-        delistPassSucceeded = true;
+        if (delistSkippedMovedCount > 0) {
+          // A moved-skip means a candidate was NOT delisted this run (a
+          // concurrent stock write won). The pass did not complete: do not
+          // consume an ack, do not reset the baseline, and preserve the
+          // refusal count so the next sync re-evaluates honestly. Benign
+          // deleted-doc skips (above) do NOT block success.
+          delistPassSucceeded = false;
+          delistBaselineResetValue = null;
+          honouredDelistBaselineAckCount = 0;
+          delistRefusalCount = delistRefusalCountBefore;
+          observedItemCount = knownItems;
+          pruneRefused = true;
+          skippedPruneReason = "delist_skipped_moved";
+          console.warn(
+            `[Petpooja Menu Sync] delist pass for branch ${branchId} did not fully succeed: ${delistSkippedMovedCount} candidate(s) moved after the snapshot — ack/baseline left untouched for the next sync`
+          );
+        } else {
+          delistPassSucceeded = true;
+        }
       }
     } catch (err: any) {
       // A prune failure must NEVER lose the sync result: the merge already
       // committed and the caller still gets its counts. The failure is reported
       // honestly in the sync log and to the operator instead of looking clean.
-      prunedCount = 0;
-      restoredCount = 0;
-      delistSkippedMovedCount = 0;
-      restoreSkippedMovedCount = 0;
+      // Counts from chunks that DID commit are preserved (accumulators were
+      // updated per chunk) — a partial prune must not read as zero.
+      prunedCount = delistPatchAcc.written;
+      restoredCount = restorePatchAcc.written;
+      delistSkippedMovedCount = delistPatchAcc.movedSkipped;
+      restoreSkippedMovedCount = restorePatchAcc.movedSkipped;
+      delistSkippedDeletedCount = delistPatchAcc.deletedSkipped;
+      restoreSkippedDeletedCount = restorePatchAcc.deletedSkipped;
+      partialPrune = prunedCount > 0 || restoredCount > 0;
       // No reset, refusal-count advance, or ack consumption on a failed pass:
       // the ack (if any) stays pending so the next healthy sync can honour it.
       delistBaselineResetValue = null;
@@ -1848,11 +2442,16 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
   // Honest handling of tax shapes the uniform payload CANNOT represent:
   // recorded loudly (catalogue decision needed from the vendor), never
   // silently flattened into an unrelated default.
-  if (itemsTaxInclusiveTrueCount > 0 || itemTaxIdsUnresolvableCount > 0) {
+  if (itemsTaxUnsupportedWithMetadataCount > 0) {
     await captureErrorSnapshot({
       source: "petpooja",
       severity: "medium",
-      message: `Menu sync for branch ${branchId} captured tax metadata it cannot order-push representably: ${itemsTaxInclusiveTrueCount} tax-inclusive item(s), ${itemTaxIdsUnresolvableCount} item-tax row(s) not named by the captured catalogue. Recorded on the product docs (petpoojaTaxInclusive/petpoojaItemTaxIds/petpoojaTaxUnsupported); order push keeps the branch-level rows until the vendor decides the mixed model. Vendor decision needed.`,
+      // Owner decision 2026-12-16 (exclusive-GST model): ex-GST items
+      // (tax_inclusive=false) are the SUPPORTED shape and are NOT reported
+      // here. Tax-inclusive items, undecodable inclusivity, and unresolvable
+      // item-tax rows (when a tax catalogue was captured) are the
+      // unrepresentable cases flagged per-item above.
+      message: `Menu sync for branch ${branchId} captured tax metadata it cannot order-push representably: ${itemsTaxInclusiveTrueCount} tax-inclusive (tax_inclusive=true) item(s), ${itemsTaxInclusiveUnknownCount} undecodable tax_inclusive item(s), ${itemTaxIdsUnresolvableCount} item-tax row(s) not named by the captured catalogue. Recorded on the product docs (petpoojaTaxInclusive/petpoojaItemTaxIds/petpoojaTaxUnsupported); new exclusive-GST orders send ex-GST lines with GST added, so inclusive/undecodable items need vendor/operator correction.`,
       branchId,
     });
   }
@@ -1868,8 +2467,62 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
   const stampedBaseline =
     delistBaselineResetValue !== null
       ? delistBaselineResetValue
-      : Math.max(previousItemCount, observedItemCount, validItemsCount);
+      : pruneRefused
+        ? // A refused/failed/moved/empty pass keeps the prior baseline exactly
+          // when one exists: a refused run's (possibly inflated) feed must not
+          // raise the mark. With NO prior baseline, stamp the ACTIVE pre-run
+          // denominator computed this run — never the inflated observed/valid
+          // counts (a padded feed's invented SKUs are not catalogue memory).
+          // Empty/failed-before-denominator runs keep 0 (stamp-less), so the
+          // next run re-derives the active denominator from live docs.
+          previousItemCount > 0
+          ? previousItemCount
+          : delistKnownItemsForStamp !== null
+            ? delistKnownItemsForStamp
+            : previousItemCount
+        : Math.max(previousItemCount, observedItemCount, validItemsCount);
 
+  // #24/#4 packaging stamp decision (computed once, before the branch
+  // write): charge key present -> full replace; charge key ABSENT but other
+  // keys present -> merge ONLY the present fields into the stored contract
+  // (never clobber the stored charge with nulls); no keys (or a partial push
+  // with no stored contract to merge into) -> write nothing. Present fields
+  // are still censused on the sync log either way.
+  // #4 merge rules: a FULL replace happens only when the charge key itself
+  // is present. Every other present key merges individually into the stored
+  // contract — `pc_taxes_id` alone never nulls `taxOnPacking` (and vice
+  // versa), and a partial money push (e.g. only `packaging_applicable_on`)
+  // never clobbers the stored charge with `charge: null` / `understood:
+  // false`. With no stored contract to merge into, a partial push writes
+  // nothing (censused on the sync log either way).
+  const hasStoredPackaging =
+    existingBranchPackaging &&
+    typeof existingBranchPackaging === "object";
+  const packagingPartialMerged = Boolean(
+    packagingInfo.present &&
+      !packagingInfo.chargePresent &&
+      hasStoredPackaging
+  );
+  const packagingTaxOnlyMerged = Boolean(
+    packagingPartialMerged && !packagingInfo.moneyPresent && packagingInfo.taxPresent
+  );
+  let packagingStamp: Record<string, any> | null = null;
+  if (packagingInfo.chargePresent && packagingInfo.packaging) {
+    packagingStamp = {
+      ...packagingInfo.packaging,
+      syncedAt: FieldValue.serverTimestamp(),
+    };
+  } else if (packagingPartialMerged && packagingInfo.packaging) {
+    const merged: Record<string, any> = { ...existingBranchPackaging };
+    if (packagingInfo.applicableOnPresent) merged.applicableOn = packagingInfo.packaging.applicableOn;
+    if (packagingInfo.chargeTypePresent) merged.chargeType = packagingInfo.packaging.chargeType;
+    if (packagingInfo.taxOnPackingPresent) merged.taxOnPacking = packagingInfo.packaging.taxOnPacking;
+    if (packagingInfo.pcTaxIdsPresent) merged.pcTaxIds = packagingInfo.packaging.pcTaxIds;
+    merged.syncedAt = FieldValue.serverTimestamp();
+    packagingStamp = merged;
+  }
+
+  try {
   await db.collection("branches").doc(branchId).set(
     {
       lastPetpoojaSync: FieldValue.serverTimestamp(),
@@ -1888,6 +2541,20 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       // successful prune pass; preserved by refusals, empty feeds and
       // prune failures.
       petpoojaDelistRefusalCount: delistRefusalCount,
+      // Escalation context: when this run raised the stable snapshot at the
+      // refusal threshold, persist the exact shrink shape the coming ack
+      // will be bound to (feed-present / candidates / baseline).
+      ...(delistAckEscalationContext
+        ? {
+            petpoojaDelistBaselineAckFeedPresentCount:
+              delistAckEscalationContext.feedPresentCount,
+            petpoojaDelistBaselineAckCandidateCount:
+              delistAckEscalationContext.candidateCount,
+            petpoojaDelistBaselineAckBaselineCount:
+              delistAckEscalationContext.baselineCount,
+            petpoojaDelistBaselineAckContext: { ...delistAckEscalationContext },
+          }
+        : {}),
       // A successful pass consumes any pending ack: an acked reset is spent
       // (and a stale ack on a now-healthy feed can never be replayed later).
       // The consumed values are kept as LastAck* for audit.
@@ -1895,6 +2562,10 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
         ? {
             petpoojaDelistBaselineAckCount: 0,
             petpoojaDelistBaselineAckAt: null,
+            petpoojaDelistBaselineAckFeedPresentCount: null,
+            petpoojaDelistBaselineAckCandidateCount: null,
+            petpoojaDelistBaselineAckBaselineCount: null,
+            petpoojaDelistBaselineAckContext: null,
             ...(delistBaselineAckCount > 0
               ? {
                   petpoojaDelistBaselineLastAckCount: delistBaselineAckCount,
@@ -1909,16 +2580,10 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
               : {}),
           }
         : {}),
-      // P1: only ever written when the push actually carried packaging keys, so
-      // a keyless push (or a failed one) cannot clear a stored contract.
-      ...(packagingInfo.packaging
-        ? {
-            packaging: {
-              ...packagingInfo.packaging,
-              syncedAt: FieldValue.serverTimestamp(),
-            },
-          }
-        : {}),
+      // P1/#24: written only per the stamp decision above — a money-asserting
+      // push replaces the contract, a tax-only push merges tax fields into
+      // the stored one, and anything else cannot clear a stored contract.
+      ...(packagingStamp ? { packaging: packagingStamp } : {}),
       // PROVENANCE-BACKED tax catalogue: only outlet-pushed rows ever land
       // here (orderPush reads these ids first); absent rows change nothing, so
       // a broken capture can never plant a guess.
@@ -1934,6 +2599,84 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
     },
     { merge: true }
   );
+  } catch (stampErr: any) {
+    // The ingest (and any prune) already committed, but the branch stamp
+    // failed. Leaving the previous green COMPLETED row as the latest word
+    // would hide that — write an explicit FAILED/partial row (best-effort),
+    // then surface the original stamp error to the caller.
+    //
+    // Ack-honoured delist exception: the delist already committed, so the
+    // ack must be consumed NOW with a dedicated write. Otherwise the ack
+    // (and its context) survives on the branch and could be replayed by a
+    // later run for a different shrink. Best-effort only: a second failure
+    // is warned, and the original stamp error still surfaces below.
+    if (delistPassSucceeded && delistBaselineResetValue !== null && honouredDelistBaselineAckCount > 0) {
+      try {
+        await db.collection("branches").doc(branchId).set(
+          {
+            petpoojaItemCount: stampedBaseline,
+            petpoojaItemCountHighWater: stampedBaseline,
+            petpoojaDelistRefusalCount: 0,
+            petpoojaDelistBaselineAckCount: 0,
+            petpoojaDelistBaselineAckAt: null,
+            petpoojaDelistBaselineAckFeedPresentCount: null,
+            petpoojaDelistBaselineAckCandidateCount: null,
+            petpoojaDelistBaselineAckBaselineCount: null,
+            petpoojaDelistBaselineAckContext: null,
+            petpoojaDelistBaselineLastAckCount: honouredDelistBaselineAckCount,
+            petpoojaDelistBaselineLastAckAt: delistBaselineAckAt ?? null,
+            petpoojaDelistBaselineResetAt: FieldValue.serverTimestamp(),
+            petpoojaDelistBaselineResetFeedSize: delistBaselineResetValue,
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+      } catch (consumeErr: any) {
+        console.warn(
+          "[Petpooja] ack-consume write after stamp failure also failed (ack may survive; context binding still gates replay):",
+          consumeErr?.message || consumeErr
+        );
+      }
+    }
+    try {
+      await db.collection("petpooja_sync_logs").doc().set({
+        storeId: branchId,
+        storeName: branchId,
+        scope: "FULL",
+        status: "FAILED",
+        version: "live",
+        startedAt: new Date().toISOString(),
+        finishedAt: new Date().toISOString(),
+        createdAt: FieldValue.serverTimestamp(),
+        duration: "live",
+        created: createdCount,
+        updated: updatedCount,
+        deleted: prunedCount,
+        conflicts: 0,
+        inStockValues: rawInStockValues,
+        catalogueReady: false,
+        availabilityWarning: null,
+        partialWrite: committedItemWrites > 0 || prunedCount > 0 || restoredCount > 0,
+        partialPrune,
+        chunksCommitted: committedChunks,
+        itemsCommitted: committedItemWrites,
+        validItemsCount,
+        malformedItemCount,
+        prunedCount,
+        restoredCount,
+        skippedPruneReason,
+        error: stampErr?.message || String(stampErr),
+        simulated: config.mock.petpoojaPos,
+        source: "menuSyncWebhook",
+      });
+    } catch (logErr: any) {
+      console.warn(
+        "[Petpooja] branch-stamp-failure sync log persist failed (non-blocking):",
+        logErr?.message || logErr
+      );
+    }
+    throw stampErr;
+  }
 
   // Server-side sync audit trail (clients cannot write here by rules).
   // doc().set (not .add) for wider datastore-shim compatibility.
@@ -1961,8 +2704,10 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       finishedAt: new Date().toISOString(),
       createdAt: FieldValue.serverTimestamp(),
       duration: "live",
-      created: validItemsCount,
-      updated: 0,
+      // TRUTHFUL counters: created = distinct feed ids not owned pre-run,
+      // updated = existing owned ids, deleted = actual pruned count.
+      created: createdCount,
+      updated: updatedCount,
       // TRUTHFUL READINESS: `status` reports that the INGEST completed, which
       // stayed true for a 100%-dark catalogue — exactly how a fully Sold-Out
       // outlet produced a green row with `error: null`. These two fields carry
@@ -1971,7 +2716,7 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       // their existing meanings, so no existing consumer changes behaviour.
       catalogueReady,
       availabilityWarning,
-      deleted: 0,
+      deleted: prunedCount,
       conflicts: 0,
       // ADDITIVE observability: the RAW `in_stock` values seen this run, grouped
       // by String(value) — e.g. { "2": 166 }. Record-only; it never influences
@@ -1996,7 +2741,8 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       // vendor `in_stock=1` verdicts NOT written (local stock preserved
       // until the divergence is cleared; explicit `0` always writes), and
       // whether that load failed closed instead of reading the ledger.
-      pendingPosDivergenceCount: pendingDivergenceItemIds.size,
+      pendingPosDivergenceCount: pendingDivergenceWantByItemId.size,
+      pendingPosDivergenceStockPushEnabled: config.petpooja.stockPushEnabled,
       pendingPosDivergencePreservedCount: pendingDivergencePreservedCount,
       pendingPosDivergenceLoadFailed: pendingDivergenceLoadFailed,
       unpricedSkuCount,
@@ -2011,6 +2757,18 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
         : null,
       // P1/D8: the absent-keys warning lives here, on the sync log.
       packagingWarning,
+      // #24 honesty census: which half of the contract this push actually
+      // asserted, whether a tax-only merge landed, whether an out-of-bound
+      // charge was sanitised away, tax-on-packing asked-but-unhonoured, and
+      // the item-level packing-charge census. Record-only.
+      packagingMoneyPresent: packagingInfo.moneyPresent,
+      packagingTaxPresent: packagingInfo.taxPresent,
+      packagingChargePresent: packagingInfo.chargePresent,
+      packagingPartialMerged,
+      packagingTaxOnlyMerged,
+      packagingChargeCapped: packagingInfo.chargeCapped,
+      packagingTaxOnPackingUnsupported: packagingInfo.taxOnPackingUnsupported,
+      itemsWithItemPackingCharge,
       addonGroupCount,
       itemsAllowingAddons,
       itemsAllowingVariations,
@@ -2029,11 +2787,17 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       // the pre-run snapshot. The next sync re-evaluates them.
       delistSkippedMovedCount,
       restoreSkippedMovedCount,
+      delistSkippedDeletedCount,
+      restoreSkippedDeletedCount,
+      partialPrune,
       skippedPruneReason,
       // Delist-baseline escape audit trail (record-only).
       delistRefusalCount,
       delistBaselineReset: delistPassSucceeded && delistBaselineResetValue !== null,
       delistBaselineAckCount: honouredDelistBaselineAckCount,
+      delistKnownItems: delistKnownItemsForStamp,
+      delistAckContextBound: delistBaselineAckContext,
+      delistAckEscalationContext,
       // ADDITIVE tax-metadata census (2026-10-26): the captured rows + every
       // straight count the branch decision depends on. Record-only.
       taxCatalogCaptured: taxCatalogue.rows.length,
@@ -2041,8 +2805,23 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
       taxCatalogUnsupportedReasons: taxCatalogue.unsupportedReasons.slice(0, 5),
       petpoojaTaxesWritten: taxCatalogue.rows.length > 0,
       itemsTaxInclusiveTrueCount,
+      itemsTaxInclusiveFalseCount,
       itemsTaxInclusiveUnknownCount,
+      itemsTaxUnsupportedCount,
+      itemsTaxUnsupportedWithMetadataCount,
       itemTaxIdsUnresolvableCount,
+      // #23 mapper-hazard + capture census (record-only).
+      variationDeclaredButUnusableCount,
+      variationDuplicateOptionIdsDropped,
+      variationOptionsDroppedInvalid,
+      addonDuplicateOptionIdsDropped,
+      addonOptionsDroppedInvalid,
+      addonGroupsDroppedInvalidLimits,
+      requiredAddonUnsatisfiableGroupCount,
+      itemsForcedUnsellableByCustomizationHazards,
+      itemsVegUnknownCount,
+      itemsWithPetpoojaItemOrderType,
+      petpoojaItemOrderTypeValues,
       error: unexplainedVendorMessage,
       simulated: config.mock.petpoojaPos,
       source: "menuSyncWebhook",
@@ -2051,9 +2830,30 @@ export async function syncPetpoojaMenu(branchId: string, caller?: StaffCaller, i
     console.warn("[Petpooja] sync log persist failed (non-blocking):", (err as any)?.message || err);
   }
 
+  // Additive readiness return: the ingest counts above keep their exact
+  // meaning, but a caller (manual sync route → header badge) must not read
+  // "items written" as "catalogue orderable". `syncState`/`degradedReasons`
+  // reuse the status service's derivation so the response and the logged
+  // row can never disagree.
+  const degradedReasons = degradedReasonsForSyncLog({
+    catalogueReady,
+    availabilityWarning,
+    skippedPruneReason,
+    error: unexplainedVendorMessage,
+    malformedItemCount,
+  });
+
   return {
     itemCount: validItemsCount,
     categoriesCount: categories.length,
+    catalogueReady,
+    availabilityWarning,
+    syncState: degradedReasons.length > 0 ? "degraded" : "ok",
+    degradedReasons,
+    prunedCount,
+    skippedPruneReason,
+    simulated: config.mock.petpoojaPos,
+    error: unexplainedVendorMessage,
   };
 }
 
@@ -2336,6 +3136,14 @@ function isFalsySuccessFlag(success: any): boolean {
  * `success`/`status`) is marked retryable with 503.
  */
 export function menuSyncFailureStatus(err: any): number {
+  // #10 lease refusals on the vendor PUSH route are 503 (retryable) in both
+  // forms — busy (concurrent sync) and lease-store unavailable (fail-closed).
+  // Vendor retry semantics are UNCONFIRMED: Petpooja may or may not redeliver
+  // a 503, so failing closed (503 + audit row) is a deliberate choice over
+  // racing a concurrent ingest; the next hourly pull recovers a dropped push.
+  // The manual staff route maps busy to 409 instead (see index.ts) — that
+  // mapping lives at the route, this one serves the webhook only.
+  if (isMenuSyncBusyError(err) || isMenuSyncLeaseUnavailableError(err)) return 503;
   return err?.vendorRefusal === true ? 503 : 400;
 }
 

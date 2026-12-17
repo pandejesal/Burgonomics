@@ -448,3 +448,34 @@ export async function auditAdminDispatch(params: {
     },
   });
 }
+
+/**
+ * Audit row for an HTTP topic publish (POST /notifications/dispatch).
+ * A topic fan-out reaches an unbounded audience, so every ACCEPTED publish
+ * is recorded — actor, topic, owning branch and the data TYPE only. Title/
+ * body/copy and free-form data values never enter the audit row. The
+ * `broadcast` action name keeps the row in the sensitive-audit class (a
+ * lost write alerts instead of dying silently). Denials are not audited
+ * here (they send nothing); the route's generic 403 is the record.
+ */
+export async function auditTopicDispatch(params: {
+  actorUid: string;
+  role?: string | null;
+  topic: string;
+  branchId?: string | null;
+  dataType?: string | null;
+}): Promise<void> {
+  await writeAuditLog({
+    actorUid: params.actorUid,
+    action: "notification_broadcast_topic_dispatch",
+    targetType: "notification_topic",
+    targetId: params.topic,
+    metadata: {
+      role: typeof params.role === "string" ? params.role.slice(0, 64) : null,
+      branchId: params.branchId ?? null,
+      dataType:
+        typeof params.dataType === "string" ? params.dataType.slice(0, 64) : null,
+      targetClass: "topic",
+    },
+  });
+}

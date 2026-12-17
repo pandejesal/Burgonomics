@@ -171,6 +171,7 @@ describe("CASH-KOT push on staff acceptance", () => {
     savedDocs["products/itm_1"] = {
       id: "itm_1",
       branchId: "branch_a",
+      name: "Burger",
       price: 199,
       inStock: true,
       petpoojaItemId: "7765862",

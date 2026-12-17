@@ -1638,8 +1638,22 @@ async function escalateExhaustedRefund(args: {
  */
 async function retireConfirmedMarker(
   orderId: string,
-  paymentId: string
+  paymentId: string,
+  order?: any
 ): Promise<void> {
+  // Already-confirmed durability: retiring the scan marker must not be the
+  // last write. An order confirmed before the durable POS queue existed (or
+  // whose confirm died before stamping it) still owes its KOT — stamp the
+  // guarded queue fields here and attempt the same post-confirm push the
+  // capture channels use. The helper is `{}` when acceptance/park/
+  // processing already owns the row, the push dedupes on recorded
+  // acceptance, and a terminal order is never queued or pushed.
+  const terminal = order ? isTerminalOrderStatus(order) : false;
+  let queueFields: Record<string, any> = {};
+  if (order && !terminal) {
+    const { posSyncQueueFields } = await import("./posSyncQueue");
+    queueFields = posSyncQueueFields(order);
+  }
   try {
     await db
       .collection("orders")
@@ -1647,6 +1661,7 @@ async function retireConfirmedMarker(
       .set(
         {
           captureFulfillmentState: "confirmed",
+          ...queueFields,
           updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
@@ -1656,6 +1671,20 @@ async function retireConfirmedMarker(
       `[Capture Recovery] could not retire the confirmed marker for ${orderId} (payment ${paymentId}):`,
       err?.message || err
     );
+    return;
+  }
+  if (!terminal && order) {
+    try {
+      const { pushConfirmedOrderToPos } = await import("./razorpay.service");
+      await pushConfirmedOrderToPos(orderId);
+    } catch (err: any) {
+      // The helper never throws by contract; this guards the import itself
+      // so a POS-stack fault can never fail the sweep's retirement lane.
+      console.warn(
+        `[Capture Recovery] already-confirmed KOT push attempt failed for ${orderId} (payment ${paymentId}):`,
+        err?.message || err
+      );
+    }
   }
 }
 
@@ -2002,7 +2031,7 @@ export async function recoverStuckCaptureFulfilments(
       // non-owed states — an owed refund is handled above, never here.
       if (isOrderLifecycleConfirmedOrLater(order)) {
         if (gate.state === "fulfillable") {
-          await retireConfirmedMarker(orderId, gate.paymentId);
+          await retireConfirmedMarker(orderId, gate.paymentId, order);
           // The sale IS real, but its coupon may still be `reserved`: a
           // confirmation can write CONFIRMED and die before its commit, and this
           // retire is the last automatic chance to close the obligation. A

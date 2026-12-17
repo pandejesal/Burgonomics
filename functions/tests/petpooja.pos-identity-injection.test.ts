@@ -222,6 +222,7 @@ describe("P1-J POS identity comes from the catalog document only", () => {
     savedDocs["products/prod_branch_p1j_7765862"] = {
       id: "prod_branch_p1j_7765862",
       branchId: BRANCH,
+      name: "Legacy Bun",
       price: 120,
       inStock: true,
     };
@@ -304,6 +305,7 @@ describe("P1-J POS identity comes from the catalog document only", () => {
     savedDocs["products/prod_with_option"] = {
       id: "prod_with_option",
       branchId: BRANCH,
+      name: "Plain Bun",
       price: 99,
       inStock: true,
       petpoojaItemId: CHEAP_POS_ID,

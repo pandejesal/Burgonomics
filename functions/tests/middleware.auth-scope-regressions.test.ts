@@ -172,7 +172,39 @@ describe("Petpooja token binding to the outlet the handler scopes by", () => {
     expect(req.petpoojaTokenScope).toBe("outlet");
   });
 
-  it("still falls back to the global token for an unmapped handler-visible outlet", () => {
+  it("401s the global token for an unmapped handler-visible outlet when a per-outlet map is configured", () => {
+    const { res, next } = invoke(
+      "/petpooja/webhook",
+      { restID: "outlet_new", order_id: "ord_1", status: "Accept" },
+      GLOBAL
+    );
+    expect(res.status).toHaveBeenCalledWith(401);
+    expect(next).not.toHaveBeenCalled();
+  });
+
+  it("401s a restID-less order payload under the global token when a per-outlet map is configured", () => {
+    const { res, next } = invoke(
+      "/petpooja/webhook",
+      { order_id: "ord_1", status: "Accept" },
+      GLOBAL
+    );
+    expect(res.status).toHaveBeenCalledWith(401);
+    expect(next).not.toHaveBeenCalled();
+  });
+
+  it("admits a numeric restID bound to its mapped outlet token (stringified like the string form)", () => {
+    (config.petpooja as any).webhookTokens = { "12345": TOKEN_A };
+    const { req, next } = invoke(
+      "/petpooja/webhook",
+      { restID: 12345, order_id: "ord_1", status: "Accept" },
+      TOKEN_A
+    );
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(req.petpoojaTokenScope).toBe("outlet");
+  });
+
+  it("preserves the global-token fallback when the per-outlet map is empty", () => {
+    (config.petpooja as any).webhookTokens = {};
     const { req, next } = invoke(
       "/petpooja/webhook",
       { restID: "outlet_new", order_id: "ord_1", status: "Accept" },

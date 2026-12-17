@@ -7,6 +7,10 @@ import {
   isPosManagedStockPush,
   pushItemStockToPetpooja,
 } from "../petpooja/item86ingSync";
+import {
+  clearPosSyncDivergenceServer,
+  upsertPosSyncDivergence,
+} from "../petpooja/posSyncDivergence";
 
 /**
  * SOLD-OUT TIMER — an item marked unavailable "until a time" must come back on
@@ -51,8 +55,10 @@ import {
  * for a future approved endpoint; the restore records `skipped` and never a
  * failure snapshot. In enabled mode the same `pushItemStockToPetpooja` path the
  * Partner app uses is called once so the physical POS agrees; a failure there
- * is RECORDED on the product and snapshotted as `medium` instead of being
- * hidden, and it never blocks the restore.
+ * is RECORDED on the product, snapshotted as `medium`, and entered in the
+ * POS-sync divergence ledger (#16, want = restored availability) instead of
+ * being hidden, and it never blocks the restore. A synced/skipped restore
+ * CLEARS any stale divergence row for the item.
  */
 
 /** Rows restored per tick — bounded so one tick cannot run past its timeout. */
@@ -312,6 +318,48 @@ async function recordPosSyncOutcome(docId: string, outcome: "synced" | "skipped"
 }
 
 /**
+ * #16 divergence-ledger reconciliation for one committed restore. The local
+ * restore has landed; what remains is whether the POS agrees:
+ *   - push `failed`  -> the app and the POS now DISAGREE, so record (or
+ *     refresh) the pending divergence row with the restored availability as
+ *     the want — every device at the outlet then sees it, and the menu sync
+ *     fences stale feed verdicts against it;
+ *   - push `synced`/`skipped` -> no disagreement is pending (vendor-managed
+ *     skip = no outbound push exists to diverge), so clear any stale row.
+ * Best-effort: a ledger fault never blocks or un-restores the item.
+ */
+async function reconcileDivergenceAfterRestore(
+  product: any,
+  sync: "synced" | "skipped" | "failed"
+): Promise<void> {
+  const branchId = typeof product?.branchId === "string" ? product.branchId : "";
+  const petpoojaItemId = product?.petpoojaItemId;
+  const itemId =
+    petpoojaItemId !== undefined && petpoojaItemId !== null && String(petpoojaItemId) !== ""
+      ? String(petpoojaItemId)
+      : "";
+  if (!branchId || !itemId) return;
+  try {
+    if (sync === "failed") {
+      await upsertPosSyncDivergence({
+        branchId,
+        itemId,
+        wantInStock: availabilityForPosPush(product),
+        lastError: "sold-out timer restore POS push failed",
+        attemptedAtMs: Date.now(),
+      });
+    } else {
+      await clearPosSyncDivergenceServer(branchId, itemId);
+    }
+  } catch (err: any) {
+    logger.warn(
+      `[SoldOutTimer] divergence reconciliation failed for ${branchId}/${itemId}:`,
+      err?.message || err
+    );
+  }
+}
+
+/**
  * 5-minute worker: restore every product whose sold-out timer has arrived.
  *
  * Empty ticks return immediately (no writes, no POS calls).
@@ -369,6 +417,7 @@ export async function restoreDueSoldOutItems(nowMs: number = Date.now()): Promis
         if (sync === "synced") posSynced++;
         if (sync === "failed") posFailed++;
         await recordPosSyncOutcome(chunk[j].id, sync);
+        await reconcileDivergenceAfterRestore(product, sync);
       }
     }
     if (docs.length < SOLD_OUT_RESTORE_BATCH) break;

@@ -15,7 +15,6 @@ import rateLimit, { ipKeyGenerator } from "express-rate-limit";
 import {
   requireAuth,
   requireAuthWithStaffRegistryScope,
-  optionalAuth,
   optionalAuthWithRevocationCheck,
   requireRole,
   requireAppCheck,
@@ -89,7 +88,6 @@ import {
 } from "./modules/petpooja/menuSyncWebhook";
 import {
   handlePetpoojaStockWebhook,
-  handlePetpoojaWebhook,
   pushItemStockToPetpooja,
   isPosManagedStockPush,
 } from "./modules/petpooja/item86ingSync";
@@ -101,10 +99,18 @@ import {
 } from "./modules/petpooja/posSyncDivergence";
 // P1-K: the staff reconciliation entry for an ambiguous KOT. Imported directly
 // (not via the barrel) so the route and its tests share one symbol.
-import { resolvePetpoojaKotAmbiguity, pushOrderToPetpooja } from "./modules/petpooja/orderPush";
+import {
+  resolvePetpoojaKotAmbiguity,
+  pushOrderToPetpooja,
+  queueOrderForPetpoojaRetry,
+} from "./modules/petpooja/orderPush";
 // Direct module import (not via the barrel): the /petpooja/menu-sync route's
 // 503-vs-400 mapping is a pure helper kept testable without booting this app.
 import { menuSyncFailureStatus, menuPushAck } from "./modules/petpooja/menuSyncWebhook";
+import {
+  isMenuSyncBusyError,
+  isMenuSyncLeaseUnavailableError,
+} from "./modules/petpooja/menuSyncLease";
 import { getPetpoojaBranchStatus } from "./modules/petpooja/status";
 // Direct module import: the documented Item On/Off reply body is a pure helper,
 // unit-testable without booting this app.
@@ -113,6 +119,17 @@ import {
   stockAuditOutcome,
   stockAuditPartialCount,
   summariseStockItemRef,
+  handlePetpoojaWebhookDetailed,
+  orderWebhookAuditOutcome,
+  isPetpoojaWebhookRetryableError,
+  // Staff review surface for the parked inbound-event queues (read + ACK only;
+  // never re-applies a parked callback to an order or product).
+  listUnmatchedPetpoojaOrders,
+  listUnmatchedPetpoojaStock,
+  reviewUnmatchedPetpoojaOrder,
+  reviewUnmatchedPetpoojaStock,
+  reviewUnmatchedPetpoojaSchema,
+  PetpoojaUnmatchedReviewError,
 } from "./modules/petpooja/item86ingSync";
 import { auditPetpoojaWebhook } from "./modules/petpooja/webhookAudit";
 // Franchise bank identity: brand-only storage endpoints. This module does NOT
@@ -183,6 +200,10 @@ import {
   resolveTicket,
   resolveTicketNote,
   escalateTicket,
+  // Retry-safe customer writes: the feedback route derives its document id the
+  // same way the ticket service derives ticket/message ids.
+  normalizeIdempotencyKey,
+  deriveIdempotentDocId,
 } from "./modules/tickets/tickets.service";
 import { requireCallerBoundEvidence } from "./modules/tickets/evidenceUrls";
 import { ticketErrorResponse } from "./modules/tickets/ticketRouteErrors";
@@ -202,6 +223,7 @@ import { dispatchFCM, dispatchFCMWithReport } from "./modules/notifications/fcm.
 import { sweepStaleAdmissionReceipts } from "./modules/notifications/triggers";
 import { unregisterDeviceToken } from "./modules/notifications/unregisterToken";
 import {
+  authorizeHttpTopicPublish,
   filterReleasableTopics,
   filterSubscribableTopics,
   topicCallerFromClaims,
@@ -211,6 +233,7 @@ import { registerDeviceToken, httpResponseFor } from "./core/deviceTokenRegister
 import { authorizeDispatch } from "./modules/notifications/registry";
 import {
   auditAdminDispatch,
+  auditTopicDispatch,
   resolveDispatchTarget,
 } from "./modules/notifications/sendGate";
 import {
@@ -1238,7 +1261,7 @@ app.post(
   validateBody(couponQuoteSchema),
   handleCouponQuote
 );
-app.get("/coupons/available", optionalAuth, handleListAvailableCoupons);
+app.get("/coupons/available", optionalAuthWithRevocationCheck, handleListAvailableCoupons);
 
 // Staff management: owner / brand roles only. Branch staff cannot create or
 // disable a brand-wide promotion.
@@ -1685,6 +1708,18 @@ app.post(
       const result = await syncPetpoojaMenu(branchId, req.user);
       res.status(200).json(result);
     } catch (err: any) {
+      // #10 per-branch lease: a concurrent sync is a typed 409 (not a 500 —
+      // the operator's click raced the scheduler/manual/vendor sync, and a
+      // retry in a few seconds is the correct response); a lease-store
+      // fault is a typed 503 (fail-closed, retryable once the store heals).
+      if (isMenuSyncBusyError(err)) {
+        res.status(409).json({ code: "MENU_SYNC_BUSY", error: err.message });
+        return;
+      }
+      if (isMenuSyncLeaseUnavailableError(err)) {
+        res.status(503).json({ code: "MENU_SYNC_LEASE_UNAVAILABLE", error: err.message });
+        return;
+      }
       respondRouteError(res, err, staffErrorStatus(err, 500), {
         scope: "petpooja/syncMenu",
         message: "Menu sync failed",
@@ -1822,40 +1857,64 @@ app.post("/petpooja/webhook", verifyPetpoojaAuth, guardPetpoojaReplay, async (re
     // The handler answers the documented Get/Update Store Status callbacks
     // itself and hands back that reply, so this route sends the vendor's
     // documented body instead of a bare {"status":"success"}.
-    const storeReply = await handlePetpoojaWebhook(p, {
+    const detailed = await handlePetpoojaWebhookDetailed(p, {
       authenticated: (req as any).petpoojaAuthenticated === true,
     });
+    const storeReply = detailed.reply;
     if (storeReply) {
       await auditPetpoojaWebhook({
         endpoint: "/petpooja/webhook",
         outcome: storeReply.body?.status === "success" ? "ok" : "error",
         payload: p,
+        orderId: detailed.orderId,
+        event: detailed.outcome,
         detail: `store-status ${storeReply.kind}`,
       });
       res.status(storeReply.httpStatus).json(storeReply.body);
       return;
     }
+    // #18: audit the DETAILED outcome honestly (applied/parked/replay/
+    // untrusted/terminal-conflict) instead of a blanket `ok`. `orderId`
+    // prefers the handler's resolved id, falling back to every wire alias
+    // (order_id / clientOrderID / client_order_id / orderID /
+    // petpooja_order_id).
     await auditPetpoojaWebhook({
       endpoint: "/petpooja/webhook",
-      outcome: "ok",
+      outcome: orderWebhookAuditOutcome(detailed),
       // Pass the raw body so the audit derives restId through the shared
       // extractor (rest_id ?? restId ?? restID ?? restaurantid, mirroring the
       // handler). An order-status callback carries the outlet id as `restID`,
       // which the previous inline `rest_id ?? restId` list dropped to null.
       payload: p,
-      orderId: p.order_id ?? p.clientOrderID ?? p.client_order_id ?? null,
+      orderId:
+        detailed.orderId ??
+        p.order_id ?? p.clientOrderID ?? p.client_order_id ?? p.orderID ?? p.petpooja_order_id ?? null,
+      event: detailed.outcome,
+      detail: detailed.reason || undefined,
     });
     res.status(200).json({ status: "success" });
   } catch (err: any) {
+    const retryable = isPetpoojaWebhookRetryableError(err);
     await auditPetpoojaWebhook({
       endpoint: "/petpooja/webhook",
       outcome: "error",
       // See the ok-branch note: derive restId from the raw body via the shared
       // extractor so a `restID`-shaped callback is attributed, not nulled.
       payload: p,
-      orderId: p.order_id ?? p.clientOrderID ?? p.client_order_id ?? null,
+      orderId: p.order_id ?? p.clientOrderID ?? p.client_order_id ?? p.orderID ?? p.petpooja_order_id ?? null,
+      event: retryable ? err.kind : undefined,
       detail: err?.message,
     });
+    if (retryable) {
+      // #18: transient lookup/park failure — 503 releases the replay-guard
+      // claim (>=500 settlement) and the vendor redelivers. Never a 200.
+      respondRouteError(res, err, 503, {
+        scope: "petpooja/webhook",
+        message: "Petpooja webhook temporarily unavailable — retry",
+        code: err.code || "PETPOOJA_WEBHOOK_RETRYABLE",
+      });
+      return;
+    }
     respondInternalError(res, err, {
       // Reachable WITHOUT a credential (the documented bare Get Store Status
       // read), which is exactly why the failure text must not be the error's.
@@ -1885,8 +1944,29 @@ app.post(
       });
       res.status(200).json({ success });
     } catch (err: any) {
+      // A failed push-claim transaction (`PETPOOJA_CLAIM_UNAVAILABLE`, typed
+      // 503 from orderPush) and a disabled bridge both left NOTHING written
+      // unless queued: make the staff-requested push durable for the retry
+      // worker (idempotent no-op when acceptance/park/processing owns the
+      // row) and answer 503, never a bare 500 that hides the queue outcome.
+      const retryablePosRefusal =
+        err?.code === "PETPOOJA_CLAIM_UNAVAILABLE" || err?.code === "PETPOOJA_DISABLED";
+      if (retryablePosRefusal && typeof queueOrderForPetpoojaRetry === "function") {
+        // Caller-present queueing is admission-gated inside
+        // `queueOrderForPetpoojaRetry` (strict manual predicate on a fresh
+        // snapshot): an unpaid manual push during a disabled bridge / failed
+        // claim writes NO `pending_retry` — it just answers 503 below, so the
+        // caller-less scheduler can never inherit an unadmitted ticket.
+        await queueOrderForPetpoojaRetry(req.body.orderId, req.user).catch(() => false);
+      }
       const status =
-        err?.code === "KOT_IDEMPOTENCY_KEY_INVALID" ? 400 : staffErrorStatus(err, 500);
+        err?.code === "KOT_IDEMPOTENCY_KEY_INVALID"
+          ? 400
+          : err?.code === "ORDER_NOT_PAID"
+            ? 409
+            : retryablePosRefusal
+              ? 503
+              : staffErrorStatus(err, 500);
       respondRouteError(res, err, status, {
         scope: "petpooja/pushOrder",
         message: "KOT push failed",
@@ -2038,8 +2118,11 @@ app.post(
 );
 
 // MT-01: sandbox 5-scenario relay (dine-in KOT / modifiers / delivery GST+fee /
-// cancel+discount / bulk). Falls back to a `pp_test_*` order id ONLY in mock
-// mode; a live relay must return a real Petpooja order id or it throws.
+// cancel+discount / bulk). The cancelled scenario is refused 409 before any
+// POST (no safe cancel relay — save_order would mint a live ticket). Mock
+// mode reports petpoojaOrderId:null / simulated:true, never a fabricated POS
+// id. branch_staff is deliberately NOT admitted (F2): this relay can print a
+// live kitchen ticket, so it stays with the higher/developer roles above.
 app.post(
   "/petpooja/testRunner",
   requireAuth,
@@ -2047,7 +2130,6 @@ app.post(
     "brand_owner",
     "developer",
     "branch_owner",
-    "branch_staff",
     "superadmin",
     "manager",
   ]),
@@ -2078,6 +2160,134 @@ app.post(
         scope: "petpooja/testRunner",
         message: "Petpooja test runner failed",
         code: "PETPOOJA_TEST_RUNNER_FAILED",
+      });
+    }
+  }
+);
+
+// ==========================================
+// 2b. PETPOOJA PARKED-EVENT STAFF REVIEW ROUTES
+// ==========================================
+//
+// The two `unmatched_petpooja_*` queues are written by the inbound webhook
+// handlers above but had no staff reader. These routes are READ + ACK ONLY:
+//
+//   GET  /petpooja/unmatched                      — bounded rows from both queues
+//                                                   (`?status=open|all`, default
+//                                                   `open` = no terminal verdict)
+//   POST /petpooja/unmatched/orders/:id/review    — record a decision on an
+//   POST /petpooja/unmatched/stock/:id/review       order/stock park doc
+//
+// Nothing here re-applies a parked callback to an order, product or stock
+// field. A true replay needs the raw vendor callback body (or vendor
+// redelivery), which v1 deliberately does not fake.
+
+/** Brand-global staff who may drain the parked-event review queue. */
+const PETPOOJA_UNMATCHED_REVIEW_ROLES = ["brand_owner", "developer", "support"] as const;
+
+/** A park row is still open until it carries a terminal review verdict. */
+function isOpenUnmatchedPark(data: Record<string, any>): boolean {
+  const status = typeof data?.status === "string" ? data.status.trim().toLowerCase() : "";
+  return status !== "reviewed" && status !== "ignored";
+}
+
+/** `open` (default) or `all`; a malformed/duplicate value is null -> 400. */
+function parseUnmatchedStatusFilter(raw: unknown): "open" | "all" | null {
+  if (raw === undefined) return "open";
+  if (Array.isArray(raw)) return null;
+  if (raw === "open" || raw === "all") return raw;
+  return null;
+}
+
+/** Typed review refusals keep their status; anything else is an opaque 500. */
+function unmatchedReviewHttpStatus(err: unknown): number {
+  return err instanceof PetpoojaUnmatchedReviewError ? err.statusCode : 500;
+}
+
+app.get(
+  "/petpooja/unmatched",
+  requireAuth,
+  requireRole([...PETPOOJA_UNMATCHED_REVIEW_ROLES]),
+  async (req: AuthenticatedRequest, res) => {
+    const filter = parseUnmatchedStatusFilter((req.query as any)?.status);
+    if (filter === null) {
+      res.status(400).json({ error: "Invalid status filter — use open or all" });
+      return;
+    }
+    try {
+      // Bounded reads (limit 200 each): this surface must never pull an
+      // unbounded queue into memory. Filtering happens after the bounded read,
+      // so an over-full `open` queue is a bounded slice, not a full page
+      // (documented residual until cursor paging exists).
+      const [orders, stock] = await Promise.all([
+        listUnmatchedPetpoojaOrders(200),
+        listUnmatchedPetpoojaStock(200),
+      ]);
+      res.status(200).json({
+        orders: filter === "all" ? orders : orders.filter((row) => isOpenUnmatchedPark(row.data)),
+        stock: filter === "all" ? stock : stock.filter((row) => isOpenUnmatchedPark(row.data)),
+      });
+    } catch (err: unknown) {
+      respondRouteError(res, err, 500, {
+        scope: "petpooja/unmatched",
+        message: "Could not read the Petpooja review queue",
+        code: "PETPOOJA_UNMATCHED_READ_FAILED",
+      });
+    }
+  }
+);
+
+app.post(
+  "/petpooja/unmatched/orders/:id/review",
+  requireAuth,
+  requireRole([...PETPOOJA_UNMATCHED_REVIEW_ROLES]),
+  validateBody(reviewUnmatchedPetpoojaSchema),
+  async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await reviewUnmatchedPetpoojaOrder(
+        String((req.params as any)?.id ?? ""),
+        String(req.user?.uid ?? ""),
+        req.body ?? {}
+      );
+      // Bounded audit line: decision identity and verdict only — never the
+      // parked payload/evidence (that stays on the server-only park doc).
+      console.info(
+        `[petpooja/unmatched/orders/review] id=${result.id} status=${result.status} ` +
+          `alreadyReviewed=${result.alreadyReviewed}`
+      );
+      res.status(200).json(result);
+    } catch (err: unknown) {
+      respondRouteError(res, err, unmatchedReviewHttpStatus(err), {
+        scope: "petpooja/unmatched/orders/review",
+        message: "Could not record the review decision",
+        code: "PETPOOJA_UNMATCHED_REVIEW_FAILED",
+      });
+    }
+  }
+);
+
+app.post(
+  "/petpooja/unmatched/stock/:id/review",
+  requireAuth,
+  requireRole([...PETPOOJA_UNMATCHED_REVIEW_ROLES]),
+  validateBody(reviewUnmatchedPetpoojaSchema),
+  async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await reviewUnmatchedPetpoojaStock(
+        String((req.params as any)?.id ?? ""),
+        String(req.user?.uid ?? ""),
+        req.body ?? {}
+      );
+      console.info(
+        `[petpooja/unmatched/stock/review] id=${result.id} status=${result.status} ` +
+          `alreadyReviewed=${result.alreadyReviewed}`
+      );
+      res.status(200).json(result);
+    } catch (err: unknown) {
+      respondRouteError(res, err, unmatchedReviewHttpStatus(err), {
+        scope: "petpooja/unmatched/stock/review",
+        message: "Could not record the review decision",
+        code: "PETPOOJA_UNMATCHED_REVIEW_FAILED",
       });
     }
   }
@@ -3098,10 +3308,45 @@ app.post(
       // Admin app is initialised once in core/firebase.
       const { db } = await import("./core/firebase");
 
+      // IDEMPOTENCY (retry safety). A feedback POST that COMMITTED but whose
+      // response was lost used to look identical to one that never arrived, so
+      // the customer's retry wrote a second row. With a client key the document
+      // id is derived from sha256(customerId + ":" + key), so retries converge
+      // on ONE row and another account's identical key can never hit this one.
+      // Absent key = the legacy clock-based id, unchanged.
+      let idempotencyKey: string | null;
+      try {
+        idempotencyKey = normalizeIdempotencyKey(req.body.idempotencyKey, "Feedback");
+      } catch {
+        // Malformed key is the caller's fault and must be a 400, never a 500.
+        res.status(400).json({
+          error: "Invalid idempotency key",
+          code: "IDEMPOTENCY_KEY_INVALID",
+        });
+        return;
+      }
+
       const requestedOrderId =
         typeof req.body.orderId === "string" && req.body.orderId.trim()
           ? req.body.orderId.trim()
           : null;
+
+      const id = idempotencyKey
+        ? deriveIdempotentDocId("fb", customerId, idempotencyKey)
+        : `fb_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+      const feedbackRef = db.collection("support_feedback").doc(id);
+
+      if (idempotencyKey) {
+        // Replay of an already-committed submission: answer with the same id
+        // and write nothing. The stored row already carries the order that was
+        // ownership-checked when it was first recorded, so a since-deleted
+        // order cannot turn a retry into a 403 for feedback that exists.
+        const existing = await feedbackRef.get();
+        if (existing.exists) {
+          res.status(201).json({ id, idempotentReplay: true });
+          return;
+        }
+      }
 
       if (requestedOrderId) {
         const orderSnap = await db.collection("orders").doc(requestedOrderId).get();
@@ -3120,15 +3365,33 @@ app.post(
         }
       }
 
-      const id = `fb_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-      await db.collection("support_feedback").doc(id).set({
+      const feedbackData = {
         id,
         customerId,
         rating: req.body.rating,
         comment: req.body.comment ?? "",
         orderId: requestedOrderId,
         createdAt: FieldValue.serverTimestamp(),
-      });
+      };
+
+      if (idempotencyKey) {
+        // create-if-absent so two concurrent attempts of the same key converge
+        // on one row (the loser reads the winner's document).
+        const hasTransaction = typeof (db as any).runTransaction === "function";
+        if (hasTransaction) {
+          await db.runTransaction(async (tx: FirebaseFirestore.Transaction) => {
+            const snap = await tx.get(feedbackRef);
+            if (snap.exists) return;
+            tx.set(feedbackRef, feedbackData);
+          });
+        } else {
+          // Non-Firestore shim: best-effort check-then-set (no atomicity).
+          const snap = await feedbackRef.get();
+          if (!snap.exists) await feedbackRef.set(feedbackData);
+        }
+      } else {
+        await feedbackRef.set(feedbackData);
+      }
       res.status(201).json({ id });
     } catch (err: any) {
       respondInternalError(res, err, {
@@ -3293,23 +3556,31 @@ app.post(
         purpose?: "operational" | "orderUpdates" | "supportReplies";
       };
       const caller = await resolveTopicCaller(req.user as any);
-      const isBrandAdmin = caller.isBrandAdmin === true;
       // The server-resolved caller is authoritative; the token claim is the
       // fallback for the downstream role matrix / audit actor.
       const role = caller.role ?? ((req.user as any)?.role as string | undefined);
       if (topic) {
-        // Topic path is unchanged (contract §3.5): staff operational only.
-        const clean = filterSubscribableTopics([topic], caller);
-        if (clean.length === 0) {
-          res.status(403).json({ error: "Forbidden: topic is outside your role scope" });
+        // Topic PUBLISH authority is NOT the subscribe allowlist: receiving
+        // a topic never implied the right to fan copy out to it (branch
+        // staff could previously publish arbitrary title/body/data to the
+        // global tickets_escalated/superadmins audiences). authorizeHttp-
+        // TopicPublish confines HTTP publishes to brand/support globals,
+        // own-branch topics for branch-scoped roles, and allowlisted data
+        // keys. Every denial is the same generic 403 (no scope oracle);
+        // every accepted publish is audited below.
+        const decision = authorizeHttpTopicPublish(caller, topic, data);
+        if (!decision.allowed) {
+          res.status(403).json({ error: "Forbidden" });
           return;
         }
-        if (!isBrandAdmin) {
-          const m = /^branch_([A-Za-z0-9_-]+)_(orders|tickets)$/.exec(topic);
-          if (m && !(caller.branchIds || []).includes(m[1])) {
-            res.status(403).json({ error: "Forbidden: topic is outside your assigned branches" });
-            return;
-          }
+        if (req.user?.uid) {
+          await auditTopicDispatch({
+            actorUid: req.user.uid,
+            role,
+            topic,
+            branchId: decision.branchId ?? null,
+            dataType: typeof data?.type === "string" ? data.type : null,
+          });
         }
         const success = await dispatchFCM({
           topic,

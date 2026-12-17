@@ -25,6 +25,32 @@ export function hasServerPaymentChannel(order: any): boolean {
   return order?.paymentChannel === "razorpay";
 }
 
+/**
+ * The ONE "server-confirmed payment" predicate shared by the kitchen gate
+ * and the dispatch gate, so the two lanes can never diverge again (they
+ * did: dispatch admitted legacy captures via `hasCapturedPayment` while
+ * the kitchen refused everything without `paymentChannel`, leaving a
+ * legitimately paid legacy order bookable-but-not-cookable — and the
+ * partner app's channel check read the same legacy shape as unpaid).
+ *
+ * Proof is EITHER the server-owned `paymentChannel: "razorpay"` marker OR
+ * legacy capture evidence (`hasCapturedPayment`: a completed/captured/paid
+ * status on the nested `payment.status` or the dotted `payment.status`
+ * spelling, or a positive captured amount on any spelling) recorded
+ * before the channel marker existed. Those fields are server-owned after
+ * create in firestore.rules (nested payment.capturedAmountPaise frozen by
+ * orderReceiptEvidenceServerOwned, nested payment.status pending-only at
+ * create), so a persisted legacy capture is server-attested evidence, not
+ * a client label. The bare top-level `paymentStatus` is deliberately NOT
+ * proof: its value at create is not constrained by the rules, so a forged
+ * "completed" planted on a self-created order must never admit the
+ * kitchen, a courier, or a KOT. A pending/failed/absent status with no
+ * amount still fails closed in both lanes.
+ */
+export function hasServerConfirmedPayment(order: any): boolean {
+  return hasServerPaymentChannel(order) || hasCapturedPayment(order);
+}
+
 /** The server-only proof that this is a real cash order (never a client label). */
 export function hasServerCashChannel(order: any): boolean {
   // A2: ONLY the server-owned marker admits customer cash. `paymentMethod` and
@@ -34,13 +60,19 @@ export function hasServerCashChannel(order: any): boolean {
 }
 
 export function hasCapturedPayment(order: any): boolean {
-  // Legacy split shapes: a capture may be recorded on the nested map, under a
-  // literal dotted key, or at top level, and the paid status may live on any
-  // one of them while another field still says "pending". Reading only the
-  // first present source (the old `??` chain) let a stale nested "pending"
-  // shadow a top-level/dotted "completed" — dispatch then refused a paid
-  // legacy order and the expiry sweep treated it as unsafe-to-expire=false.
-  // Any explicit positive amount or paid status, on any spelling, is proof.
+  // Legacy split shapes: a capture may be recorded on the nested map or
+  // under a literal dotted key, and the paid status may live on either one
+  // while another field still says "pending". Reading only the first
+  // present source (the old `??` chain) let a stale nested "pending"
+  // shadow a dotted "completed" — dispatch then refused a paid legacy
+  // order and the expiry sweep treated it as unsafe-to-expire=false. Any
+  // explicit positive amount (on any spelling, including the top-level
+  // `capturedAmountPaise`) or a paid status on the nested/dotted spellings
+  // is proof. The bare top-level `paymentStatus` is excluded on purpose:
+  // unlike the nested status (pending-only at create) it is not
+  // create-value-constrained by firestore.rules, so trusting it let a
+  // self-created order claim "completed" and reach the kitchen unfunded
+  // (the fake-free-food legacy vector).
   const amounts = [
     order?.payment?.capturedAmountPaise,
     order?.["payment.capturedAmountPaise"],
@@ -51,11 +83,7 @@ export function hasCapturedPayment(order: any): boolean {
     Number.isFinite(Number(value)) &&
     Number(value) > 0;
   if (amounts.some(isPositiveAmount)) return true;
-  const statuses = [
-    order?.payment?.status,
-    order?.["payment.status"],
-    order?.paymentStatus,
-  ];
+  const statuses = [order?.payment?.status, order?.["payment.status"]];
   return statuses.some((s) => {
     const status = String(s ?? "").trim().toLowerCase();
     return status === "completed" || status === "captured" || status === "paid";
@@ -423,14 +451,10 @@ export function assertOnlineOrderPaid(order: any): void {
   // Walk-in counter stream: its own tender gate (settled proof required).
   assertWalkInTenderSettled(order);
   if (!requiresServerCaptureForKitchen(order)) return;
-  if (hasServerPaymentChannel(order)) return;
-  // The KITCHEN gate deliberately trusts only the channel marker (F04). The
-  // dispatch lane also has to admit real paid orders whose server document
-  // carries the paid status but not the channel field (legacy captures and
-  // provider fixtures). `paymentStatus`/`payment.status` are server-owned in
-  // firestore.rules, so a completed/captured/paid status is proof here; a
-  // pending/failed/absent status still fails closed below.
-  if (hasCapturedPayment(order)) return;
+  // Shared predicate (see hasServerConfirmedPayment): the channel marker OR
+  // legacy capture evidence. This lane has always admitted legacy captures;
+  // the kitchen gate now admits the same proof through the same helper.
+  if (hasServerConfirmedPayment(order)) return;
   throw serviceError(
     "ORDER_NOT_PAID",
     "This order has no server-confirmed payment, so it cannot move past PLACED. The customer must complete payment first.",
@@ -447,10 +471,12 @@ export function assertOnlineOrderPaid(order: any): void {
  * all. None of those say "online", so the old kitchen gate (which only compared
  * against "online") admitted orders whose money never arrived.
  *
- * Rule: anything that is NOT the walk-in counter stream needs the EXISTING
- * server-owned `paymentChannel: "razorpay"` marker. Explicit cash/COD is the
- * only exemption. A missing, empty, non-string or unknown method is NOT proof
- * of cash — it fails closed.
+ * Rule: anything that is NOT the walk-in counter stream needs
+ * server-confirmed payment (`hasServerConfirmedPayment`: the
+ * `paymentChannel: "razorpay"` marker, or legacy capture evidence recorded
+ * before that marker existed). Server-marked cash/COD is the only
+ * non-capture exemption. A missing, empty, non-string or unknown method is
+ * NOT proof of cash — it fails closed.
  */
 export function requiresServerCaptureForKitchen(order: any): boolean {
   // The walk-in counter stream is tendered at the counter and has its own gate
@@ -518,16 +544,29 @@ export function assertWalkInTenderSettled(order: any): void {
 }
 
 /**
- * F04 kitchen admission: refuse any forward kitchen move without the server
- * capture marker. `assertOnlineOrderPaid` (dispatch booking / Porter) applies
- * the same rule plus the walk-in tender gate, so both lanes agree.
+ * F04 kitchen admission: refuse any forward kitchen move without
+ * server-confirmed payment. `assertOnlineOrderPaid` (dispatch booking /
+ * Porter) applies the SAME shared predicate plus the walk-in tender gate,
+ * so both lanes agree on every shape — including legacy captures recorded
+ * before the `paymentChannel` marker existed (completed/captured/paid
+ * status or a positive captured amount, `hasCapturedPayment`).
  *
- * Client-writable `payment.status` / `paymentStatus` / `capturedAmountPaise`
- * are NOT proof: only the server-written `paymentChannel` marker is.
+ * The F04 hardening stands where it matters: every non-walk-in, non-server-
+ * cash order still needs server-confirmed proof (`requiresServerCapture-
+ * ForKitchen`); a client `cod` label, a pending/failed status, or no
+ * capture evidence at all still fails closed here. What changed is only
+ * the legacy-capture divergence: dispatch already treated a persisted
+ * completed/capturedAmount proof as paid (those fields are server-owned
+ * after create in firestore.rules — see hasServerConfirmedPayment), while
+ * this gate refused it, stranding paid legacy orders at PLACED. The bare
+ * top-level `paymentStatus` is NOT part of that proof in either lane: it
+ * is not create-value-constrained by the rules' nested pending-only
+ * helper, so a "completed" planted at create is a client label, not
+ * server-attested evidence (see `hasCapturedPayment`).
  */
 export function assertKitchenAdmissionPaid(order: any): void {
   if (!requiresServerCaptureForKitchen(order)) return;
-  if (hasServerPaymentChannel(order)) return;
+  if (hasServerConfirmedPayment(order)) return;
   throw serviceError(
     "ORDER_NOT_PAID",
     "This order has no server-confirmed payment, so the kitchen cannot start it. The customer must complete payment first.",

@@ -160,6 +160,7 @@ describe("Petpooja Retry Lifecycle & Scheduler Lease Mismatch (Part A)", () => {
     savedDocs["products/prod_branch_ahmedabad_1_7765862"] = {
       id: "prod_branch_ahmedabad_1_7765862",
       branchId: "branch_ahmedabad_1",
+      name: "Burger",
       petpoojaItemId: "7765862",
       price: 200,
       inStock: true,
@@ -205,12 +206,17 @@ describe("Petpooja Retry Lifecycle & Scheduler Lease Mismatch (Part A)", () => {
 
     savedDocs["orders/ord_seq_retry"] = {
       id: "ord_seq_retry",
+      // Server-cash marker: a queued row the caller-less worker may push.
+      paymentChannel: "cash",
       fulfillment: "takeaway", payment: { method: "cod" },
       branchId: "branch_ahmedabad_1",
       customerName: "Sequential Retry Test",
       customerPhone: "+919825000002",
       items: [{ id: "itm_1", productId: "prod_branch_ahmedabad_1_7765862", petpoojaItemId: "7765862", name: "Smash Burger", price: 250, quantity: 1 }],
-      pricing: { grandTotal: 212.5, gst: 12.5 },
+      // New-model (ex-GST) order: the pricing engine's exclusive stamp. Without
+      // it this row is legacy (GST-inclusive) and its total could not include
+      // the added GST the customer was charged.
+      pricing: { taxModel: "exclusive", taxInclusive: false, grandTotal: 212.5, gst: 12.5 },
       status: "pending",
       petpoojaStatus: "pending_retry",
       petpoojaRetryCount: 0,
@@ -290,12 +296,15 @@ describe("Petpooja Retry Lifecycle & Scheduler Lease Mismatch (Part A)", () => {
 
     savedDocs["orders/ord_cand_1"] = {
       id: "ord_cand_1",
+      paymentChannel: "cash",
       fulfillment: "takeaway", payment: { method: "cod" },
       branchId: "branch_ahmedabad_1",
       customerName: "Candidate 1",
       customerPhone: "+919825000004",
       items: [{ id: "itm_1", productId: "prod_branch_ahmedabad_1_7765862", petpoojaItemId: "7765862", name: "Burger 1", price: 150, quantity: 1 }],
-      pricing: { grandTotal: 207.5, gst: 7.5 },
+      // New-model (ex-GST) order: the pricing engine's exclusive stamp, so the
+      // KOT total is catalog 200 + 7.5 food GST = 207.5.
+      pricing: { taxModel: "exclusive", taxInclusive: false, grandTotal: 207.5, gst: 7.5 },
       status: "pending",
       petpoojaStatus: "pending_retry",
       petpoojaRetryCount: 0,
@@ -304,12 +313,14 @@ describe("Petpooja Retry Lifecycle & Scheduler Lease Mismatch (Part A)", () => {
 
     savedDocs["orders/ord_cand_2"] = {
       id: "ord_cand_2",
+      paymentChannel: "cash",
       fulfillment: "takeaway", payment: { method: "cod" },
       branchId: "branch_ahmedabad_1",
       customerName: "Candidate 2",
       customerPhone: "+919825000005",
       items: [{ id: "itm_2", productId: "prod_branch_ahmedabad_1_7765862", petpoojaItemId: "7765862", name: "Burger 2", price: 180, quantity: 1 }],
-      pricing: { grandTotal: 209, gst: 9.0 },
+      // New-model (ex-GST) order: the pricing engine's exclusive stamp.
+      pricing: { taxModel: "exclusive", taxInclusive: false, grandTotal: 209, gst: 9.0 },
       status: "pending",
       petpoojaStatus: "pending_retry",
       petpoojaRetryCount: 0,
@@ -330,8 +341,13 @@ describe("Petpooja Retry Lifecycle & Scheduler Lease Mismatch (Part A)", () => {
     expect(savedDocs["orders/ord_cand_2"].petpoojaStatus).toBe("synced");
   });
 
-  it("crash visibility: stale processing claim is detected, fresh tx rechecks and parks for manual reconciliation with kotSyncFailed without provider POST", async () => {
-    // Finding 6: Pusher crashed mid-flight leaving doc in 'processing' with stale lease (>10m)
+  it("crash visibility: stale processing claim with NO send claim returns to pending_retry (never sent, no budget burned, no POST)", async () => {
+    // Finding 6, updated for the mass-parking fix: a pusher/scheduler that
+    // crashed AFTER the scheduler claim but BEFORE any send claim never
+    // POSTed, so the row is provably unsent — returning it to pending_retry
+    // (not parking) is correct. Only a stale row WITH an expired send claim
+    // parks for reconciliation; that case is pinned in
+    // petpooja.scheduler-followups.test.ts.
     const baseTime = 1700000000000;
     vi.useFakeTimers();
     vi.setSystemTime(baseTime);
@@ -346,25 +362,23 @@ describe("Petpooja Retry Lifecycle & Scheduler Lease Mismatch (Part A)", () => {
       status: "pending",
       petpoojaStatus: "processing",
       petpoojaClaimedAt: baseTime - 15 * 60 * 1000, // 15 mins ago (stale lease)
+      // No petpoojaPushClaimedAt: no send was ever attempted for this row.
+      petpoojaRetryCount: 0,
       createdAt: baseTime - 20 * 60 * 1000,
     };
 
     const tick = await retryPendingPetpoojaOrdersWorker();
-    // Failed count incremented due to parked reconciliation
-    expect(tick.failedCount).toBe(1);
-    // CRITICAL: NO provider POST is executed!
+    // Returned, not parked: no failure counted, no retry budget burned.
+    expect(tick.failedCount).toBe(0);
+    // CRITICAL: NO provider POST is executed by the crash lane itself!
     expect(fetchMock).not.toHaveBeenCalled();
 
     const doc = savedDocs["orders/ord_crashed_processing"];
-    expect(doc.petpoojaStatus).toBe("reconciliation_required");
-    expect(doc.kotSyncFailed).toBe(true);
-    expect(doc.petpoojaAmbiguousProcessing).toBe(true);
+    expect(doc.petpoojaStatus).toBe("pending_retry");
+    expect(doc.kotSyncFailed).toBeUndefined();
+    expect(doc.petpoojaAmbiguousProcessing).toBeUndefined();
     expect(doc.petpoojaClaimedAt).toBeNull();
-
-    // Now verify direct push is BLOCKED on this order by the reconciliation marker!
-    const directRes = await pushOrderToPetpooja("ord_crashed_processing");
-    expect(directRes).toBe(false);
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(doc.petpoojaRetryCount).toBe(0);
   });
 
   it("crash visibility: active competitor or live processing push is not parked or clobbered", async () => {
@@ -588,7 +602,9 @@ describe("Petpooja Retry Lifecycle & Scheduler Lease Mismatch (Part A)", () => {
       customerName: "Won Racer Cleanup",
       customerPhone: "+919825000014",
       items: [{ id: "itm_1", productId: "prod_branch_ahmedabad_1_7765862", petpoojaItemId: "7765862", name: "Burger", price: 200, quantity: 1 }],
-      pricing: { grandTotal: 210, gst: 10 },
+      // New-model (ex-GST) order: the pricing engine's exclusive stamp (200 +
+      // 10 food GST = 210), so the racer test reaches its POS POST.
+      pricing: { taxModel: "exclusive", taxInclusive: false, grandTotal: 210, gst: 10 },
       status: "pending",
       petpoojaStatus: "processing",
       petpoojaClaimedAt: baseTime,

@@ -43,13 +43,17 @@ vi.mock("firebase-admin/storage", async () => (await __adminModules()).storage);
 vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appCheck);
 
 import { calculateOrderPricing, computeSnapshotPricing } from "../src/modules/payments/pricing.engine";
-import { brandCommissionForNetFood } from "../src/modules/payments/brandCommission";
+import { brandCommissionForPreGstNetFood } from "../src/modules/payments/brandCommission";
 import { clearBranchPricingCache } from "../src/modules/payments/branchPricing";
 
 describe("checkout and snapshot packaging parity", () => {
+  // Exclusive GST: food 100 -> +5.00; packaging fee -> +5% of its paise value.
+  // Fractional fee 1.005 -> 100 paise (Math.round(1.005*100) = 100 in float),
+  // packaging GST 5 paise: grand = 10000+500+100+5 = 10605.
+  // Integer fee 15 -> 1500 + 75 GST: grand = 10000+500+1500+75 = 12075.
   it.each([
-    { branchId: "fractional", fee: 1.005, total: 101.01, paise: 10101 },
-    { branchId: "integer", fee: 15, total: 115, paise: 11500 },
+    { branchId: "fractional", fee: 1.005, total: 106.05, paise: 10605 },
+    { branchId: "integer", fee: 15, total: 120.75, paise: 12075 },
   ])("preserves totals for $branchId packaging", async ({ branchId, fee, total, paise }) => {
     clearBranchPricingCache();
     const items = [{ id: "line", productId: "burger", name: "Burger", price: 100, quantity: 1 }];
@@ -64,7 +68,7 @@ describe("checkout and snapshot packaging parity", () => {
     expect(snapshot.grandTotal).toBe(total);
     expect(checkout.grandTotal).toBe(snapshot.grandTotal);
     expect(checkout.split).toEqual(snapshot.split);
-    const commission = brandCommissionForNetFood(10_000);
+    const commission = brandCommissionForPreGstNetFood(10_000);
     expect(checkout.split).toEqual({
       courierFeePaise: 0,
       courierCostPaise: 0,

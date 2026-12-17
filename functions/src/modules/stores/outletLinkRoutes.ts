@@ -64,9 +64,13 @@ export const CHECKOUT_FEE_FIELDS = [
   "isOpen",
   "status",
   "storeStatusOverride",
+  // The foundation parser is source-aware (a POS-sourced marker is not a
+  // staff close); omitting the source made every legacy marker read as a
+  // staff close on the customer side.
+  "storeStatusSource",
 ] as const;
 
-const ADMIN_LIST_FIELDS = [
+export const ADMIN_LIST_FIELDS = [
   "title",
   "name",
   "address",
@@ -88,6 +92,7 @@ const ADMIN_LIST_FIELDS = [
   "deliveryRadiusKm",
   "status",
   "storeStatusOverride",
+  "storeStatusSource",
 ] as const;
 
 /** The staff list is paged: NEVER a full-collection scan + unbounded reads. */

@@ -12,6 +12,7 @@ const harness = vi.hoisted(() => {
   const writes: Array<{ path: string; data: any; options: any }> = [];
   const queryReads: string[] = [];
   const failPrivate = { value: false };
+  const failPrivateQuery = { value: false };
   const failMirrorOnce = { value: false };
 
   const docRef = (path: string) => ({
@@ -49,6 +50,9 @@ const harness = vi.hoisted(() => {
       where: (field: string, _op: string, value: string) => ({
         limit: (_n: number) => ({
           get: async () => {
+            if (failPrivateQuery.value && collection === "admin_stores_private") {
+              throw new Error("private unavailable");
+            }
             queryReads.push(`${collection}.${field}=${value}`);
             const matches = Object.keys(docs)
               .filter((key) => key.startsWith(`${collection}/`))
@@ -67,7 +71,7 @@ const harness = vi.hoisted(() => {
     }),
   };
 
-  return { docs, reads, writes, queryReads, failPrivate, failMirrorOnce, mockDb, writer, DELETE_SENTINEL };
+  return { docs, reads, writes, queryReads, failPrivate, failPrivateQuery, failMirrorOnce, mockDb, writer, DELETE_SENTINEL };
 });
 
 vi.mock("firebase-admin", () => {
@@ -98,7 +102,9 @@ vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appChec
 import {
   branchSecretRestIdPatch,
   findStoreIdsByPrivateOutletId,
+  loadPrivateStoreOutletIds,
   mirrorStoreOutletIds,
+  PrivateOutletLookupError,
   privateOutletIdPatch,
   readOutletIdFields,
   resolveStoreOutletIds,
@@ -111,6 +117,7 @@ beforeEach(() => {
   harness.writes.length = 0;
   harness.queryReads.length = 0;
   harness.failPrivate.value = false;
+  harness.failPrivateQuery.value = false;
   harness.failMirrorOnce.value = false;
   harness.writer.set.mockClear();
 });
@@ -151,19 +158,72 @@ describe("resolveStoreOutletIds", () => {
     });
   });
 
-  it("degrades to the public field when the private read fails", async () => {
+  it("treats a NUMERIC restId as a usable binding (shared normaliser), branch link stays string-only", async () => {
+    expect(readOutletIdFields({ partnerBranchId: 42, petpoojaRestId: 135148 })).toEqual({
+      branchId: undefined, restId: "135148",
+    });
+    const result = await resolveStoreOutletIds("store_num", { petpoojaRestId: 135148 });
+    expect(result.restId).toBe("135148");
+    expect(result.restSource).toBe("public");
+  });
+
+  it("does not flag a numeric private restId stale against its string public form", async () => {
+    harness.docs["admin_stores_private/store_num2"] = {
+      partnerBranchId: "branch_num", petpoojaRestId: 135148,
+    };
+    const result = await resolveStoreOutletIds("store_num2", {
+      partnerBranchId: "branch_num", petpoojaRestId: "135148",
+    });
+    expect(result).toMatchObject({
+      branchId: "branch_num", restId: "135148",
+      branchSource: "private", restSource: "private", refreshedPrivateCopy: false,
+    });
+  });
+
+  it("propagates a typed error when the private read fails (fail closed, no public degrade)", async () => {
     harness.failPrivate.value = true;
-    const result = await resolveStoreOutletIds("store_4", { partnerBranchId: "public_branch" });
-    expect(result.branchId).toBe("public_branch");
-    expect(result.branchSource).toBe("public");
+    await expect(
+      resolveStoreOutletIds("store_4", { partnerBranchId: "public_branch" })
+    ).rejects.toBeInstanceOf(PrivateOutletLookupError);
+    await expect(loadPrivateStoreOutletIds("store_4")).rejects.toMatchObject({
+      code: "PRIVATE_OUTLET_LOOKUP_FAILED",
+      storeId: "store_4",
+    });
   });
 });
 
 describe("private reverse lookup", () => {
+  it("propagates a typed error when the private collection query throws", async () => {
+    harness.failPrivateQuery.value = true;
+    await expect(findStoreIdsByPrivateOutletId("restId", "rest_boom")).rejects.toBeInstanceOf(
+      PrivateOutletLookupError
+    );
+    await expect(findStoreIdsByPrivateOutletId("branchId", "branch_boom")).rejects.toMatchObject({
+      code: "PRIVATE_OUTLET_LOOKUP_FAILED",
+      field: "partnerBranchId",
+    });
+  });
+
   it("queries the private collection by field name and returns ids only", async () => {
     harness.docs["admin_stores_private/store_5"] = { petpoojaRestId: "rest_5" };
     expect(await findStoreIdsByPrivateOutletId("restId", "rest_5")).toEqual(["store_5"]);
     expect(harness.queryReads).toEqual(["admin_stores_private.petpoojaRestId=rest_5"]);
+  });
+
+  it("finds NUMERIC-stored restIds by querying BOTH string and numeric forms", async () => {
+    harness.docs["admin_stores_private/store_num_rev"] = { petpoojaRestId: 135148 };
+    harness.queryReads.length = 0;
+    expect(await findStoreIdsByPrivateOutletId("restId", "135148")).toEqual(["store_num_rev"]);
+    // Two query shapes (string form + numeric form); both render alike in
+    // the harness log, and the numeric shape is what matches the doc.
+    expect(harness.queryReads).toEqual([
+      "admin_stores_private.petpoojaRestId=135148",
+      "admin_stores_private.petpoojaRestId=135148",
+    ]);
+    expect(await findStoreIdsByPrivateOutletId("restId", 135148)).toEqual(["store_num_rev"]);
+    // A string-stored copy resolves from the same wanted value too.
+    harness.docs["admin_stores_private/store_str_rev"] = { petpoojaRestId: "999888" };
+    expect(await findStoreIdsByPrivateOutletId("restId", "999888")).toEqual(["store_str_rev"]);
   });
 });
 
@@ -180,7 +240,12 @@ describe("mirrorStoreOutletIds", () => {
     expect(harness.writer.set.mock.calls[0][1]).toEqual({
       partnerBranchId: "branch_6", petpoojaRestId: "rest_6",
     });
-    expect(harness.writer.set.mock.calls[1][1]).toEqual({ petpoojaRestId: "rest_6" });
+    // Canonical both-field write (#4a): outbound `petpoojaStoreId` AND
+    // inbound `petpoojaRestId`, same value, so store-only links resolve
+    // on every path.
+    expect(harness.writer.set.mock.calls[1][1]).toEqual({
+      petpoojaRestId: "rest_6", petpoojaStoreId: "rest_6",
+    });
   });
 
   it("uses the caller's branchId when the public field is already gone", async () => {
@@ -206,6 +271,17 @@ describe("explicit clears and out-of-order retries", () => {
     });
     expect(branchSecretRestIdPatch({ petpoojaRestId: "  " })).toEqual({
       petpoojaRestId: harness.DELETE_SENTINEL,
+      petpoojaStoreId: harness.DELETE_SENTINEL,
+    });
+    expect(branchSecretRestIdPatch({ petpoojaRestId: "rest_9" })).toEqual({
+      petpoojaRestId: "rest_9", petpoojaStoreId: "rest_9",
+    });
+    // Numeric restIds coerce to strings on write (shared normaliser).
+    expect(branchSecretRestIdPatch({ petpoojaRestId: 135148 })).toEqual({
+      petpoojaRestId: "135148", petpoojaStoreId: "135148",
+    });
+    expect(privateOutletIdPatch({ petpoojaRestId: 135148 })).toEqual({
+      petpoojaRestId: "135148",
     });
     // Absent fields stay absent: a migrated doc must not wipe the private copy.
     expect(privateOutletIdPatch({ name: "x" })).toEqual({});
@@ -216,7 +292,9 @@ describe("explicit clears and out-of-order retries", () => {
     harness.docs["admin_stores_private/store_clear"] = {
       partnerBranchId: "branch_old", petpoojaRestId: "rest_old",
     };
-    harness.docs["branch_secrets/branch_old"] = { petpoojaRestId: "rest_old", other: "keep" };
+    harness.docs["branch_secrets/branch_old"] = {
+      petpoojaRestId: "rest_old", petpoojaStoreId: "rest_old", other: "keep",
+    };
     const paths = await mirrorStoreOutletIds("store_clear", {
       partnerBranchId: "", petpoojaRestId: "",
     });
@@ -228,16 +306,22 @@ describe("explicit clears and out-of-order retries", () => {
     expect(harness.docs["branch_secrets/branch_old"]).toEqual({ other: "keep" });
   });
 
-  it("rotation strips the restId from the previous branch's secrets", async () => {
+  it("rotation strips BOTH outlet fields from the previous branch's secrets", async () => {
     harness.docs["admin_stores_private/store_rot"] = {
       partnerBranchId: "branch_old", petpoojaRestId: "rest_old",
     };
-    harness.docs["branch_secrets/branch_old"] = { petpoojaRestId: "rest_old", other: "keep" };
+    // The stale `petpoojaStoreId` survivor is the #4b defect: it kept
+    // reverse-resolving (and out-bounding) the old outlet after rotation.
+    harness.docs["branch_secrets/branch_old"] = {
+      petpoojaRestId: "rest_old", petpoojaStoreId: "rest_old", other: "keep",
+    };
     await mirrorStoreOutletIds("store_rot", {
       partnerBranchId: "branch_new", petpoojaRestId: "rest_new",
     });
     expect(harness.docs["branch_secrets/branch_old"]).toEqual({ other: "keep" });
-    expect(harness.docs["branch_secrets/branch_new"]).toEqual({ petpoojaRestId: "rest_new" });
+    expect(harness.docs["branch_secrets/branch_new"]).toEqual({
+      petpoojaRestId: "rest_new", petpoojaStoreId: "rest_new",
+    });
     expect(harness.docs["admin_stores_private/store_rot"]).toEqual({
       partnerBranchId: "branch_new", petpoojaRestId: "rest_new",
     });
@@ -334,6 +418,154 @@ describe("mirror trigger retry contract", () => {
     expect(harness.docs["admin_stores_private/store_12"]).toEqual({
       partnerBranchId: "branch_new", petpoojaRestId: "rest_new",
     });
-    expect(harness.docs["branch_secrets/branch_new"]).toEqual({ petpoojaRestId: "rest_new" });
+    expect(harness.docs["branch_secrets/branch_new"]).toEqual({
+      petpoojaRestId: "rest_new", petpoojaStoreId: "rest_new",
+    });
+  });
+
+  it("rotation cleanup preserves a DIFFERENT live binding on the previous branch", async () => {
+    harness.docs["admin_stores_private/store_keep"] = {
+      partnerBranchId: "branch_old", petpoojaRestId: "rest_old",
+    };
+    // Another outlet has since been bound to branch_old: its binding does
+    // not carry the removed value, so cleanup must leave it untouched.
+    harness.docs["branch_secrets/branch_old"] = {
+      petpoojaRestId: "rest_live", petpoojaStoreId: "rest_live", other: "keep",
+    };
+    await mirrorStoreOutletIds("store_keep", {
+      partnerBranchId: "branch_new2", petpoojaRestId: "rest_new2",
+    });
+    expect(harness.docs["branch_secrets/branch_old"]).toEqual({
+      petpoojaRestId: "rest_live", petpoojaStoreId: "rest_live", other: "keep",
+    });
+    expect(harness.docs["branch_secrets/branch_new2"]).toEqual({
+      petpoojaRestId: "rest_new2", petpoojaStoreId: "rest_new2",
+    });
+  });
+
+  it("refuses to clobber a foreign binding already on the intended branch", async () => {
+    harness.docs["branch_secrets/branch_taken"] = {
+      petpoojaRestId: "rest_foreign", petpoojaStoreId: "rest_foreign",
+    };
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await expect(
+        mirrorStoreOutletIds("store_clobber", {
+          partnerBranchId: "branch_taken", petpoojaRestId: "rest_mine",
+        })
+      ).rejects.toThrow(/already carries a different Petpooja outlet binding/);
+    } finally {
+      errSpy.mockRestore();
+    }
+    // Nothing was written: no private copy, no branch_secrets overwrite.
+    expect(harness.docs).not.toHaveProperty("admin_stores_private/store_clobber");
+    expect(harness.docs["branch_secrets/branch_taken"]).toEqual({
+      petpoojaRestId: "rest_foreign", petpoojaStoreId: "rest_foreign",
+    });
+  });
+
+  it("refuses a rest code another branch already carries (cross-field uniqueness)", async () => {
+    harness.docs["branch_secrets/branch_other"] = { petpoojaStoreId: "rest_dup" };
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await expect(
+        mirrorStoreOutletIds("store_dup", {
+          partnerBranchId: "branch_mine", petpoojaRestId: "rest_dup",
+        })
+      ).rejects.toThrow(/already linked to another branch \(branch_other\)/);
+    } finally {
+      errSpy.mockRestore();
+    }
+    expect(harness.docs).not.toHaveProperty("admin_stores_private/store_dup");
+    expect(harness.docs).not.toHaveProperty("branch_secrets/branch_mine");
+  });
+
+  it("allows rotating the SAME store's own previous binding on the same branch", async () => {
+    harness.docs["admin_stores_private/store_same"] = {
+      partnerBranchId: "branch_same", petpoojaRestId: "rest_v1",
+    };
+    harness.docs["branch_secrets/branch_same"] = {
+      petpoojaRestId: "rest_v1", petpoojaStoreId: "rest_v1",
+    };
+    await mirrorStoreOutletIds("store_same", {
+      partnerBranchId: "branch_same", petpoojaRestId: "rest_v2",
+    });
+    expect(harness.docs["branch_secrets/branch_same"]).toEqual({
+      petpoojaRestId: "rest_v2", petpoojaStoreId: "rest_v2",
+    });
+  });
+
+  it("coerces a NUMERIC restId to strings in both private copies on mirror", async () => {
+    await mirrorStoreOutletIds("store_num_mirror", {
+      partnerBranchId: "branch_num_mirror", petpoojaRestId: 135148,
+    });
+    expect(harness.docs["admin_stores_private/store_num_mirror"]).toEqual({
+      partnerBranchId: "branch_num_mirror", petpoojaRestId: "135148",
+    });
+    expect(harness.docs["branch_secrets/branch_num_mirror"]).toEqual({
+      petpoojaRestId: "135148", petpoojaStoreId: "135148",
+    });
+  });
+
+  it("uniqueness refuses a numeric-stored binding on another branch (string wanted form)", async () => {
+    harness.docs["branch_secrets/branch_num_other"] = { petpoojaStoreId: 135148 };
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await expect(
+        mirrorStoreOutletIds("store_num_dup", {
+          partnerBranchId: "branch_num_mine", petpoojaRestId: "135148",
+        })
+      ).rejects.toThrow(/already linked to another branch \(branch_num_other\)/);
+    } finally {
+      errSpy.mockRestore();
+    }
+    expect(harness.docs).not.toHaveProperty("admin_stores_private/store_num_dup");
+    expect(harness.docs).not.toHaveProperty("branch_secrets/branch_num_mine");
+  });
+
+  it("preserves an existing ALIAS PAIR when the wanted restId is one half of it", async () => {
+    harness.docs["branch_secrets/branch_alias"] = {
+      petpoojaStoreId: "135148", petpoojaRestId: "dzk8i3gy",
+    };
+    await mirrorStoreOutletIds("store_alias", {
+      partnerBranchId: "branch_alias", petpoojaRestId: "dzk8i3gy",
+    });
+    // Not collapsed to both-fields-one-value: the numeric alias survives.
+    expect(harness.docs["branch_secrets/branch_alias"]).toEqual({
+      petpoojaStoreId: "135148", petpoojaRestId: "dzk8i3gy",
+    });
+    expect(harness.docs["admin_stores_private/store_alias"]).toEqual({
+      partnerBranchId: "branch_alias", petpoojaRestId: "dzk8i3gy",
+    });
+  });
+
+  it("runs cross-branch uniqueness through the caller's reader (tx-aware) before writing", async () => {
+    harness.docs["branch_secrets/branch_tx_other"] = { petpoojaStoreId: "rest_tx_dup" };
+    const queryTargets: unknown[] = [];
+    const reader = {
+      get: async (target: any) => {
+        if (target && !target.path && typeof target.get === "function") {
+          queryTargets.push(target);
+        }
+        return target.get();
+      },
+    };
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await expect(
+        mirrorStoreOutletIds(
+          "store_tx_dup",
+          { partnerBranchId: "branch_tx_mine", petpoojaRestId: "rest_tx_dup" },
+          { reader }
+        )
+      ).rejects.toThrow(/already linked to another branch \(branch_tx_other\)/);
+    } finally {
+      errSpy.mockRestore();
+    }
+    // The uniqueness queries went through the supplied reader, so a real
+    // transaction would register them as reads (concurrent binds retry).
+    expect(queryTargets.length).toBeGreaterThan(0);
+    expect(harness.docs).not.toHaveProperty("admin_stores_private/store_tx_dup");
+    expect(harness.docs).not.toHaveProperty("branch_secrets/branch_tx_mine");
   });
 });

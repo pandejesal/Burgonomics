@@ -168,6 +168,9 @@ const ADDRESS_REDACTED = "[redacted: address]";
 function scrubFreeText(text: string): string {
   return (
     text
+      // Free text lands in single-line alert/log rendering: never let CR/LF
+      // from an interpolated name/message split it into forged extra lines.
+      .replace(/[\r\n]+/g, " ")
       // A payment id may be embedded in a longer token (`ump_gate_pay_abc`), where
       // `\b` does NOT fire after the underscore — that was leaking raw ids into
       // alert text. Anchor on the id shape itself instead.

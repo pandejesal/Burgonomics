@@ -388,8 +388,10 @@ describe("Petpooja route wiring — verified context reaches the handlers", () =
 
   it("passes the verified flag to the order webhook handler", () => {
     const block = routeBlock("/petpooja/webhook");
+    // #18: the route calls the DETAILED handler (same verified-flag shape);
+    // the legacy wrapper delegates to it with the identical argument.
     expect(block).toMatch(
-      /handlePetpoojaWebhook\(\s*p,\s*\{\s*authenticated:\s*\(req as any\)\.petpoojaAuthenticated === true\s*,?\s*\}\s*\)/
+      /handlePetpoojaWebhookDetailed\(\s*p,\s*\{\s*authenticated:\s*\(req as any\)\.petpoojaAuthenticated === true\s*,?\s*\}\s*\)/
     );
     // An absent flag used to read as trusted via `!== false` — that is the bug.
     expect(block).not.toMatch(/petpoojaAuthenticated !== false/);

@@ -190,6 +190,106 @@ describe("verifyPayment fail-closed (B2-S1)", () => {
     expect(savedDocs["orders/order_b2s1_1"]["payment.capturedAmountPaise"]).toBe(10000);
   });
 
+  it("stamps the durable POS queue in the confirm transaction, so a disabled bridge cannot strand the KOT", async () => {
+    const prevEnabled = config.petpooja.enabled;
+    config.petpooja.enabled = false; // the inline push will refuse before any write
+    try {
+      seedPricedOrder("order_queue_disabled");
+      __setPaymentsFetchForTests(async () => ({
+        id: "pay_queue_1",
+        order_id: "order_rzp_1",
+        amount: 10000,
+        currency: "INR",
+        status: "captured",
+      }));
+      const res = await verifyPayment({
+        orderId: "order_queue_disabled",
+        razorpayOrderId: "order_rzp_1",
+        razorpayPaymentId: "pay_queue_1",
+        razorpaySignature: liveSig("order_rzp_1", "pay_queue_1"),
+      });
+      // The payment is confirmed AND the KOT obligation is on the order from
+      // the confirm commit itself — the retry worker's pending_retry scan
+      // finds it even though the bridge refused the inline push.
+      expect(res.success).toBe(true);
+      const order = savedDocs["orders/order_queue_disabled"];
+      expect(order.paymentStatus).toBe("completed");
+      expect(order.petpoojaStatus).toBe("pending_retry");
+      expect(order.petpoojaSyncStatus).toBe("pending_retry");
+      expect(order.petpoojaOrderId).toBeUndefined();
+    } finally {
+      config.petpooja.enabled = prevEnabled;
+    }
+  });
+
+  it("never drags an already-synced order back into the POS queue on confirm", async () => {
+    seedPricedOrder("order_queue_synced");
+    savedDocs["orders/order_queue_synced"] = {
+      ...savedDocs["orders/order_queue_synced"],
+      petpoojaStatus: "synced",
+      petpoojaSyncStatus: "synced",
+      petpoojaOrderId: "pp_already_there",
+    };
+    __setPaymentsFetchForTests(async () => ({
+      id: "pay_queue_2",
+      order_id: "order_rzp_1",
+      amount: 10000,
+      currency: "INR",
+      status: "captured",
+    }));
+    const res = await verifyPayment({
+      orderId: "order_queue_synced",
+      razorpayOrderId: "order_rzp_1",
+      razorpayPaymentId: "pay_queue_2",
+      razorpaySignature: liveSig("order_rzp_1", "pay_queue_2"),
+    });
+    expect(res.success).toBe(true);
+    expect(savedDocs["orders/order_queue_synced"].petpoojaStatus).toBe("synced");
+    expect(savedDocs["orders/order_queue_synced"].petpoojaOrderId).toBe("pp_already_there");
+  });
+
+  it("already-confirmed replay stamps the durable POS queue in the verify transaction", async () => {
+    const prevEnabled = config.petpooja.enabled;
+    config.petpooja.enabled = false; // inline push refuses; the queue stamp must land in the tx
+    try {
+      seedPricedOrder("order_queue_replay");
+      // Simulates a webhook-confirmed order whose confirm died before any
+      // POS queue stamp (and before the delivery OTP hash).
+      Object.assign(savedDocs["orders/order_queue_replay"], {
+        paymentStatus: "completed",
+        "payment.status": "completed",
+        payment: {
+          method: "online",
+          status: "completed",
+          razorpayPaymentId: "pay_replay_1",
+          razorpayOrderId: "order_rzp_1",
+        },
+        status: { code: "CONFIRMED", label: "Order confirmed", kind: "upcoming", terminal: false },
+      });
+      __setPaymentsFetchForTests(async () => ({
+        id: "pay_replay_1",
+        order_id: "order_rzp_1",
+        amount: 10000,
+        currency: "INR",
+        status: "captured",
+      }));
+      const res = await verifyPayment({
+        orderId: "order_queue_replay",
+        razorpayOrderId: "order_rzp_1",
+        razorpayPaymentId: "pay_replay_1",
+        razorpaySignature: liveSig("order_rzp_1", "pay_replay_1"),
+      });
+      expect(res.success).toBe(true);
+      const order = savedDocs["orders/order_queue_replay"];
+      expect(order.petpoojaStatus).toBe("pending_retry");
+      expect(order.petpoojaSyncStatus).toBe("pending_retry");
+      // The OTP backfill on this branch is preserved alongside the stamp.
+      expect(order.deliveryOtpHash).toEqual(expect.any(String));
+    } finally {
+      config.petpooja.enabled = prevEnabled;
+    }
+  });
+
   it("rejects amount mismatch with 409 + discrepancy doc, never confirms", async () => {
     seedPricedOrder();
     __setPaymentsFetchForTests(async () => ({

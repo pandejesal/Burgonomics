@@ -1,5 +1,5 @@
 ﻿import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { brandCommissionForNetFood } from "../src/modules/payments/brandCommission";
+import { brandCommissionForPreGstNetFood } from "../src/modules/payments/brandCommission";
 
 // Porter is retired (opt-in). This suite exercises Porter booking, so it
 // declares the capability explicitly; hoisted so config sees it at import time.
@@ -119,13 +119,23 @@ const { mockDb, savedDocs } = vi.hoisted(() => {
         // `stores`/`admin_stores` are queried for REAL: the outlet gate resolves
         // a branch's live storefront by `partnerBranchId` (A4), so a storefront
         // seeded in this fixture is found exactly as production data is.
-        if (colName === "stores" || colName === "admin_stores") {
+        // `branches`/`branch_secrets` likewise: the POS webhook now scopes its
+        // legacy client ref by resolving the callback restID to a branch, so
+        // the seeded outlet binding must be found by the real filter (the
+        // canned matched_doc below would invent/no match and park the event).
+        if (
+          colName === "stores" ||
+          colName === "admin_stores" ||
+          colName === "branches" ||
+          colName === "branch_secrets"
+        ) {
           const filters: Array<[string, any]> = [[field, val]];
           const realStoreQuery: any = {
             where: (f2: string, o2: string, v2: any) => {
               filters.push([f2, v2]);
               return realStoreQuery;
             },
+            orderBy: () => realStoreQuery,
             limit: () => realStoreQuery,
             get: async () => {
               const found = Object.entries(savedDocs)
@@ -266,6 +276,14 @@ describe("End-to-End Platform Integration Flow", () => {
     process.env.OTP_HMAC_SECRET = "test_otp_hmac_e2e_only";
     // A4: the branch this lifecycle orders from has a live customer storefront.
     savedDocs["stores/store_cg_road"] = openStorefront("branch_ahmedabad_cg_road");
+    // Tenant scope: the POS callback below carries this outlet's restID so
+    // its legacy client ref resolves scoped (unscoped legacy refs park).
+    savedDocs["branches/branch_ahmedabad_cg_road"] = {
+      petpoojaStoreId: "PP_E2E_01",
+      name: "Burgonomics CG Road",
+      active: true,
+      coordinates: { lat: 23.0131, lng: 72.5085 },
+    };
   });
   afterEach(() => {
     config.mock.paymentGateway = prevMocks.pg;
@@ -296,22 +314,24 @@ describe("End-to-End Platform Integration Flow", () => {
     });
 
     expect(pricing.foodSubtotal).toBe(497); // 199*2 + 99
-    // Inclusive GST share: round2(497 * 5/105) = 23.67 — reported, never added.
-    expect(pricing.gst).toBe(23.67);
+    // Exclusive GST added: food 24.85 (5% of 497) + packaging 0.75 = 25.60.
+    expect(pricing.foodGst).toBe(24.85);
+    expect(pricing.packagingGst).toBe(0.75);
+    expect(pricing.gst).toBe(25.6);
     // R5/R6: the fee is the persisted courier quote (₹35); the client 40 is
     // ignored. Gross 497 is above ₹300, so the customer pays 0 delivery.
     expect(pricing.deliveryFee).toBe(0);
     expect(pricing.packagingFee).toBe(15);
-    // R2: 497 + 15 = 512 — no tax on top, delivery waived.
-    expect(pricing.grandTotal).toBe(512);
+    // 497 + 24.85 + 15 + 0.75 = 537.60 — delivery waived, delivery untaxed.
+    expect(pricing.grandTotal).toBe(537.6);
 
-    // 2026-11-30 split: 5% + GST commission; the free-delivery courier cost is
-    // the brand's, not a branch deduction.
-    const commission = brandCommissionForNetFood(49_700);
+    // 2026-11-30 split: 5% + GST commission on the pre-GST food; the
+    // free-delivery courier cost is the brand's, not a branch deduction.
+    const commission = brandCommissionForPreGstNetFood(49_700);
     expect(pricing.split.courierFeePaise).toBe(0);
     expect(pricing.split.brandCommissionPaise).toBe(commission.commissionPaise);
     expect(pricing.split.brandCommissionGstPaise).toBe(commission.gstPaise);
-    expect(pricing.split.branchTransferPaise).toBe(51_200 - commission.totalPaise);
+    expect(pricing.split.branchTransferPaise).toBe(53_760 - commission.totalPaise);
     expect(
       pricing.split.courierFeePaise +
         pricing.split.brandCommissionPaise +
@@ -422,6 +442,7 @@ describe("End-to-End Platform Integration Flow", () => {
     // canonical state for a credential/signature-verified callback.
     await handlePetpoojaWebhook(
       {
+        restID: "PP_E2E_01",
         order_id: orderId,
         status: 5,
       },

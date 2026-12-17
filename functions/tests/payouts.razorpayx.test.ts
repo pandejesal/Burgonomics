@@ -748,6 +748,21 @@ describe("RazorpayX franchise payouts", () => {
     ).rejects.toMatchObject({ code: "PAYOUT_REFUND_NON_TERMINAL", statusCode: 409 });
     delete savedDocs["orders/ord_ref_1"].refundActiveClaim;
 
+    // Legacy un-stamped order (no settlementEffectiveAtMs) with an active refund
+    // claim in the month must also block payout (completeness probe bypass).
+    savedDocs["orders/ord_legacy_unstamped"] = {
+      id: "ord_legacy_unstamped",
+      branchId: BRANCH,
+      createdAt: new Date(NOV.startMs + 60_000),
+      paymentChannel: "razorpay",
+      payment: { capturedAmountPaise: 50000 },
+      refundActiveClaim: { requestId: "req_legacy", claimedAt: NOV.startMs + 65_000 },
+    };
+    await expect(
+      initiateSettlementPayout({ statementId: validId, caller: OWNER, transport })
+    ).rejects.toMatchObject({ code: "PAYOUT_REFUND_NON_TERMINAL", statusCode: 409 });
+    delete savedDocs["orders/ord_legacy_unstamped"];
+
     // Job-keyed settlement correction with regenerationPending=true blocks payout
     savedDocs["settlement_corrections/refund-job-1"] = {
       branchId: BRANCH,

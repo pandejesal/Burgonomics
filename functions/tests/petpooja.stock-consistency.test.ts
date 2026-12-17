@@ -61,6 +61,10 @@ const { mockDb, savedDocs, docMetadata, setMockDoc } = vi.hoisted(() => {
         savedDocs[path] = { ...savedDocs[path], ...resolveMockIncrements(savedDocs[path], data) };
         docMetadata[path] = { updateTime: makeTimestamp(versionCounter++) };
       }),
+      delete: vi.fn(async () => {
+        delete savedDocs[path];
+        delete docMetadata[path];
+      }),
     };
   };
 
@@ -93,6 +97,7 @@ const { mockDb, savedDocs, docMetadata, setMockDoc } = vi.hoisted(() => {
         get: async (ref: any) => ref.get(),
         set: async (ref: any, data: any, opts?: any) => ref.set(data, opts),
         update: async (ref: any, data: any, precondition?: any) => ref.update(data, precondition),
+        delete: async (ref: any) => ref.delete(),
       });
     }),
   };
@@ -197,6 +202,30 @@ describe("Petpooja Stock Consistency & Canonical Product Updates (Part B)", () =
     const res = await pushItemStockToPetpooja("branch_ahmedabad_1", "item_burger_1", false);
     expect(res).toBe(true);
     expect(savedDocs["products/prod_branch_ahmedabad_1_item_burger_1"].inStock).toBe(false);
+  });
+
+  it("stock push fetch refuses redirects (#18)", async () => {
+    setMockDoc("products/prod_branch_ahmedabad_1_item_redirect", {
+      id: "prod_branch_ahmedabad_1_item_redirect",
+      branchId: "branch_ahmedabad_1",
+      petpoojaItemId: "item_redirect",
+      name: "Redirect Probe Burger",
+      inStock: true,
+      updatedAt: 1000,
+    });
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({ success: "1", message: "Item status updated successfully" }),
+    });
+    const res = await pushItemStockToPetpooja(
+      "branch_ahmedabad_1",
+      "item_redirect",
+      false
+    );
+    expect(res).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({ redirect: "error" });
   });
 
   it("guards against stale POS acknowledgement overwriting fresher UI toggle", async () => {
@@ -601,6 +630,30 @@ describe("Petpooja Stock Consistency & Canonical Product Updates (Part B)", () =
     expect(savedDocs[productPath].stockVersion).toBe(4);
   });
 
+  it("applies a stock toggle carrying a numeric rest_id exactly like its string form", async () => {
+    setMockDoc("branches/branch_numeric", {
+      petpoojaStoreId: "98765",
+      name: "Numeric Outlet",
+    });
+    const productPath = "products/prod_branch_numeric_pp_item_num";
+    setMockDoc(productPath, {
+      id: "prod_branch_numeric_pp_item_num",
+      branchId: "branch_numeric",
+      petpoojaItemId: "pp_item_num",
+      name: "Numeric Burger",
+      inStock: true,
+      stockVersion: 3,
+    });
+
+    const result = await handlePetpoojaStockWebhook(
+      { rest_id: 98765, item_id: "pp_item_num", in_stock: 0 },
+      { authenticated: true }
+    );
+
+    expect(result.outcome).toBe("applied");
+    expect(savedDocs[productPath].inStock).toBe(false);
+  });
+
   it("applies a duplicated itemID once and does not race itself into a retry", async () => {
     // The documented `itemID` is an array, and a redelivered batch can legally
     // list the same id twice. Both entries share one batch snapshot, so writing
@@ -637,14 +690,80 @@ describe("Petpooja Stock Consistency & Canonical Product Updates (Part B)", () =
     expect(result.outcome).toBe("applied");
     expect(savedDocs[productPath].inStock).toBe(false);
 
-    // ONE transaction for the duplicated id: dedupe collapses the repeat before
-    // it can race the first copy on the same snapshot.
-    expect(mockDb.runTransaction.mock.calls.length - transactionsBefore).toBe(1);
+    // ONE product transaction for the duplicated id: dedupe collapses the
+    // repeat before it can race the first copy on the same snapshot. The
+    // second transaction is the #16 divergence-ledger reconcile (clearing
+    // any pending row now that the POS toggle has landed locally) — it
+    // touches `pos_sync_divergences`, never the product doc, which the
+    // single-write version assertion below proves.
+    expect(mockDb.runTransaction.mock.calls.length - transactionsBefore).toBe(2);
 
     // And exactly one committed write. The harness stamps a fresh doc version
     // (toMillis = counter * 1000) per write, so one step proves a single write.
     const writtenVersions =
       docMetadata[productPath].updateTime.toMillis() - versionBefore;
     expect(writtenVersions).toBe(1000);
+  });
+
+  it("#16: an applied POS stock webhook clears the item's pending divergence row", async () => {
+    const productPath = "products/prod_branch_ahmedabad_1_7532306";
+    setMockDoc(productPath, {
+      id: "prod_branch_ahmedabad_1_7532306",
+      branchId: "branch_ahmedabad_1",
+      petpoojaItemId: "7532306",
+      name: "Diverged Burger",
+      inStock: true,
+    });
+    // Staff 86'd locally; the outbound push failed, so the ledger holds a
+    // pending want=false row. The POS now toggles it off itself.
+    const divergencePath = "pos_sync_divergences/branch_ahmedabad_1_7532306";
+    setMockDoc(divergencePath, {
+      branchId: "branch_ahmedabad_1",
+      itemId: "7532306",
+      productId: productPath,
+      wantInStock: false,
+      attempts: 1,
+      generation: 1,
+    });
+
+    const result = await handlePetpoojaStockWebhook(
+      { rest_id: "res_ahm_01", item_id: "7532306", in_stock: 0 },
+      { authenticated: true },
+    );
+
+    expect(result).toMatchObject({ outcome: "applied", retryable: false });
+    expect(savedDocs[productPath].inStock).toBe(false);
+    // POS and app now agree — the divergence row is obsolete.
+    expect(savedDocs[divergencePath]).toBeUndefined();
+  });
+
+  it("#16: an UNCHANGED POS stock webhook (already in state) also clears the pending divergence", async () => {
+    const productPath = "products/prod_branch_ahmedabad_1_7532306";
+    setMockDoc(productPath, {
+      id: "prod_branch_ahmedabad_1_7532306",
+      branchId: "branch_ahmedabad_1",
+      petpoojaItemId: "7532306",
+      name: "Diverged Burger",
+      inStock: false,
+      isAvailable: false,
+      available: false,
+    });
+    const divergencePath = "pos_sync_divergences/branch_ahmedabad_1_7532306";
+    setMockDoc(divergencePath, {
+      branchId: "branch_ahmedabad_1",
+      itemId: "7532306",
+      productId: productPath,
+      wantInStock: false,
+      attempts: 2,
+      generation: 1,
+    });
+
+    const result = await handlePetpoojaStockWebhook(
+      { rest_id: "res_ahm_01", item_id: "7532306", in_stock: 0 },
+      { authenticated: true },
+    );
+
+    expect(result).toMatchObject({ outcome: "applied", retryable: false });
+    expect(savedDocs[divergencePath]).toBeUndefined();
   });
 });

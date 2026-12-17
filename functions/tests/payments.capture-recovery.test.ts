@@ -1274,6 +1274,16 @@ describe("recovery: a compensated or recovered capture settles its coupon", () =
     expect(docs.get("coupon_redemptions/ord_rec_rep")!.status).toBe("committed");
     expect(docs.get(`coupon_stats/${CODE}`)!.committed).toBe(1);
     expect(docs.get("coupon_obligations/ord_rec_rep")!.status).toBe("settled");
+    // The already-confirmed recovery also owes the KOT: with no acceptance
+    // or queue stamp on the seed, the recovery stamps pending_retry and
+    // attempts the push (this harness's POS stub accepts in mock mode, so
+    // the row may finish synced) — the ticket obligation is never lost.
+    expect(
+      writeLog.some(
+        (w: any) => w.path === "orders/ord_rec_rep" && w.data?.petpoojaStatus === "pending_retry"
+      )
+    ).toBe(true);
+    expect(["pending_retry", "synced"]).toContain(docs.get("orders/ord_rec_rep")!.petpoojaStatus);
   });
 
   it("a compensation completed by the sweep returns the coupon slot", async () => {

@@ -198,19 +198,25 @@ function pushWith(stockByItemId: Record<string, any>) {
 }
 
 let prevMock: boolean;
+let prevStockPushEnabled: boolean;
 
 beforeEach(() => {
   for (const key of Object.keys(savedDocs)) delete savedDocs[key];
   writeLog.length = 0;
   prevMock = config.mock.petpoojaPos;
+  prevStockPushEnabled = config.petpooja.stockPushEnabled;
   // Mock mode keeps the POS delisting pass out of this file: this test is
   // about the `in_stock` mapping only.
   config.mock.petpoojaPos = true;
+  // #16: the pending-divergence fence this file pins only runs when outbound
+  // stock push is enabled (vendor-managed mode skips load+fence entirely).
+  config.petpooja.stockPushEnabled = true;
   savedDocs[`branches/${BRANCH}`] = { petpoojaStoreId: "31z58ciw0h" };
 });
 
 afterEach(() => {
   config.mock.petpoojaPos = prevMock;
+  config.petpooja.stockPushEnabled = prevStockPushEnabled;
 });
 
 describe("Push Menu `in_stock` — §22 encoding, mapped exactly", () => {

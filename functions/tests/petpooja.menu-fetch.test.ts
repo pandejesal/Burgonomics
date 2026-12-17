@@ -215,6 +215,38 @@ describe("Petpooja Menu API — a 200 that reports the vendor's own failure", ()
   afterEach(() => {
     config.mock.petpoojaPos = prevMock;
     vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
+
+  it("#23 pull fetch never follows redirects with credential headers", async () => {
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ success: "0", message: "unable to fetch Object from s3 bucket" }),
+    });
+    await expect(syncPetpoojaMenu("demo")).rejects.toThrow(/refused the catalog lookup/);
+    const init = fetchMock.mock.calls[0][1];
+    expect(init.method).toBe("POST");
+    expect(init.redirect).toBe("error");
+  });
+
+  it("#31 rejects a pull whose response names a different outlet, ingesting nothing", async () => {
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ...REAL_PUSH_BODY,
+        restaurants: [{ restaurantid: "5439", details: { menusharingcode: "OTHER_OUTLET" } }],
+      }),
+    });
+
+    const caught = await syncPetpoojaMenu("demo").catch((e) => e);
+    expect(String(caught?.message || caught)).toMatch(
+      /returned outlet OTHER_OUTLET for requested outlet 31z58ciw0h/
+    );
+    expect(caught.vendorRefusal).toBe(true);
+    expect(productRows()).toHaveLength(0);
+    expect(savedDocs["branches/demo"].lastPetpoojaSync).toBeUndefined();
   });
 
   it("rejects instead of logging a healthy empty sync (the live 10:30Z shape)", async () => {
@@ -279,6 +311,17 @@ describe("Petpooja Menu API — a 200 that reports the vendor's own failure", ()
     const rows = snapshotRows();
     expect(rows.length).toBe(1);
     expect(savedDocs[rows[0]].severity).toBe("high");
+  });
+
+  it("refuses the live pull in strict mode when only the legacy branches field exists (#2)", async () => {
+    // beforeEach seeds branches/demo with ONLY petpoojaStoreId (legacy).
+    // Strict mode suppresses it inside the loader; the caller must not
+    // re-read it directly and pull the stale outlet's menu.
+    vi.stubEnv("BRANCH_SECRETS_STRICT", "true");
+    const caught = await syncPetpoojaMenu("demo").catch((e) => e);
+    expect(String(caught?.message || caught)).toMatch(/has no linked Petpooja outlet/);
+    expect(caught.unlinkedOutlet).toBe(true);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("still syncs a genuinely empty catalog (guards against over-correction)", async () => {
@@ -493,6 +536,16 @@ describe("Petpooja menu PUSH webhook — the LIVE (mock=false) push path (FINDIN
       "products/prod_demo_local": { branchId: "demo", inStock: true },
     };
     Object.assign(savedDocs, protectedDocs);
+    // Prior-stamp memory of the 22-item catalogue this push is measured
+    // against (20 feed SKUs from the previous sync + the 2 absent docs
+    // below). The guard denominator is now the ACTIVE pre-run catalogue
+    // floored by this stamp, so same-run new SKUs cannot pad it — a
+    // stamp-less branch with active docs is measured on those docs alone.
+    savedDocs["branches/demo"] = {
+      petpoojaStoreId: DEMO_REST_ID,
+      petpoojaItemCount: 22,
+      petpoojaItemCountHighWater: 22,
+    };
     // Absent from the POS and already out of stock, but never marked delisted.
     // It gains the truthful delist marker now (it IS gone from the POS) and its
     // stock is untouched — it was not sellable before and is not now.
@@ -1385,6 +1438,14 @@ describe("Petpooja Menu API — a body with NO `items` array (census edge, live 
       await expect(syncPetpoojaMenu("demo")).resolves.toEqual({
         itemCount: 0,
         categoriesCount: 0,
+        catalogueReady: false,
+        availabilityWarning: null,
+        syncState: "degraded",
+        degradedReasons: ["catalogue_not_ready", "prune_skipped:empty_feed"],
+        prunedCount: 0,
+        skippedPruneReason: "empty_feed",
+        simulated: false,
+        error: null,
       });
 
       expect(syncLogRows().length).toBe(1);

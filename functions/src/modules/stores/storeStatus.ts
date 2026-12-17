@@ -4,8 +4,12 @@ import { assertBranchAccess, type StaffCaller } from "../../core/middleware";
 import { getAllDocs, getAllInTx } from "../../core/utils/firestoreBatchReads";
 import { loadBranchSecrets } from "../branches/branchSecrets";
 import {
+  BRANCH_LINK_FIELD,
+  REST_ID_FIELD,
   findStoreIdsByPrivateOutletId,
   mirrorStoreOutletIds,
+  outletFieldState,
+  resolveStoreOutletIds,
 } from "./privateOutletIds";
 
 /**
@@ -44,11 +48,127 @@ export interface StorefrontMatch {
  *
  * `stores/*` is authoritative; the customer directory falls back to
  * `admin_stores/*` when `stores` is empty, so an outlet whose entry is
- * `admin_stores`-only is NOT "unlinked". `stores` wins when both exist.
- *
- * Ambiguity (two docs in the SAME collection claiming the branch) is reported,
- * never guessed: closing the wrong outlet is worse than a failed call.
+ * `admin_stores`-only is NOT "unlinked". Valid candidates are collected
+ * across BOTH collections (the same store id in both is one mirror and is
+ * deduped, `stores` winning); more than one DISTINCT store id claiming the
+ * branch/rest — in either collection, or split across them — is ambiguous
+ * and reported, never guessed: closing the wrong outlet is worse than a
+ * failed call, and a duplicate split across collections would otherwise
+ * leave the outlet orderable through one doc while staff/POS flip the other.
  */
+interface ClaimSources {
+  privateBranch: boolean;
+  privateRest: boolean;
+  publicBranch: boolean;
+  publicRest: boolean;
+}
+
+/**
+ * Fresh-public/clear validation for one candidate storefront — the equivalent
+ * of `resolveStoreOutletIds` for a candidate whose linkage source is already
+ * known (the private reverse index matched this branch/rest, or a public
+ * equality query matched it):
+ *
+ *   - a public field carrying a VALUE is the freshest word: it must equal the
+ *     expected branch/rest, and a divergent branch value kills the candidate
+ *     entirely (the store now belongs to another branch — a surviving private
+ *     copy must not flip the old branch's storefront);
+ *   - an explicit public branch CLEAR ("" / null) kills the candidate
+ *     ENTIRELY, exactly like a divergent branch value: the unlink is the
+ *     freshest word, so a surviving private restId must not keep validating
+ *     the old branch through the rest claim. A rest clear kills only the
+ *     rest claim (the branch linkage is the tenant boundary);
+ *   - an ABSENT public field (already-migrated doc) leaves the private claim
+ *     standing.
+ *
+ * A divergent rest value kills only the rest claim, not a branch claim: the
+ * branch linkage is the tenant boundary, while a rotated outlet code on the
+ * same branch's storefront is still that branch's storefront.
+ */
+function candidateClaimsBranchOrRest(
+  data: Record<string, any>,
+  expectedBranch: string,
+  expectedRest: string,
+  sources: ClaimSources
+): boolean {
+  const record = (data && typeof data === "object" ? data : {}) as Record<
+    string,
+    unknown
+  >;
+  const pubBranch = outletFieldState(record, BRANCH_LINK_FIELD);
+  const pubRest = outletFieldState(record, REST_ID_FIELD);
+  if (
+    pubBranch.kind === "value" &&
+    expectedBranch &&
+    pubBranch.value !== expectedBranch
+  ) {
+    return false;
+  }
+  // Explicit branch clear mirrors the divergent rule: the candidate is dead
+  // even when a stale private restId (or a matching public restId) would
+  // otherwise keep it validating through the rest claim.
+  if (pubBranch.kind === "clear") return false;
+  let branchClaim = false;
+  if (pubBranch.kind === "value") {
+    branchClaim = Boolean(expectedBranch && pubBranch.value === expectedBranch);
+  } else if (pubBranch.kind === "absent") {
+    branchClaim = sources.privateBranch || sources.publicBranch;
+  }
+  let restClaim = false;
+  if (pubRest.kind === "value") {
+    restClaim = Boolean(expectedRest && pubRest.value === expectedRest);
+  } else if (pubRest.kind === "absent") {
+    restClaim = sources.privateRest || sources.publicRest;
+  }
+  return branchClaim || restClaim;
+}
+
+/**
+ * Re-validates a storefront resolved earlier against fresh linkage, for use
+ * INSIDE a write transaction: resolves the outlet ids (private-first with the
+ * fresh-public/clear rules of `resolveStoreOutletIds`) and requires the store
+ * to still claim the expected branch or rest, with no fresh public branch
+ * pointing at a different branch. A relink that landed between resolution and
+ * the transaction commits therefore refuses instead of writing the wrong
+ * storefront (or mirroring a wrong restId onto the expected branch).
+ */
+export async function storefrontStillLinkedToBranchOrRest(
+  storeId: string,
+  data: Record<string, any>,
+  expectedBranchId: string,
+  expectedRestId: string,
+  reader?: { get: (reference: any) => Promise<any> }
+): Promise<boolean> {
+  const expectedBranch =
+    typeof expectedBranchId === "string" ? expectedBranchId.trim() : "";
+  const expectedRest =
+    typeof expectedRestId === "string" ? expectedRestId.trim() : "";
+  // An explicit public branch clear kills the candidate entirely, mirroring
+  // `candidateClaimsBranchOrRest`: without this, `resolveStoreOutletIds`
+  // clears the branch but a surviving (private or public) restId match would
+  // still validate the store for the OLD branch.
+  const record = (data && typeof data === "object" ? data : {}) as Record<
+    string,
+    unknown
+  >;
+  if (outletFieldState(record, BRANCH_LINK_FIELD).kind === "clear") return false;
+  const resolved = await resolveStoreOutletIds(storeId, data, reader);
+  if (
+    expectedBranch &&
+    resolved.branchId &&
+    resolved.branchId !== expectedBranch
+  ) {
+    return false;
+  }
+  const branchMatches = Boolean(
+    expectedBranch && resolved.branchId === expectedBranch
+  );
+  const restMatches = Boolean(
+    expectedRest && resolved.restId === expectedRest
+  );
+  return branchMatches || restMatches;
+}
+
 export async function resolveStorefrontForBranch(
   branchId: string,
   restId: string,
@@ -57,21 +177,62 @@ export async function resolveStorefrontForBranch(
     getAll?: (...references: any[]) => Promise<any[]>;
   }
 ): Promise<{ match: StorefrontMatch | null; ambiguous: boolean }> {
+  const expectedBranch = typeof branchId === "string" ? branchId.trim() : "";
+  const expectedRest = typeof restId === "string" ? restId.trim() : "";
   // Private-first reverse lookup: the private docs key the SAME store ids, so a
   // hit there is resolved to the live storefront before the public query is
-  // considered. A failed/absent private query degrades to today's public query.
-  const privateIds = [
-    ...new Set([
-      ...(await findStoreIdsByPrivateOutletId("branchId", branchId, reader)),
-      ...(await findStoreIdsByPrivateOutletId("restId", restId, reader)),
-    ]),
+  // considered. A FAILED private query propagates (typed throw from
+  // `findStoreIdsByPrivateOutletId`): swallowing it as "no private claims"
+  // hid a second claimant and defeated the fail-closed ambiguity rule.
+  // The two fields are tracked separately: which private field matched is what
+  // lets a candidate be validated against its fresh public doc below.
+  const privateBranchIds = [
+    ...new Set(
+      await findStoreIdsByPrivateOutletId("branchId", expectedBranch, reader)
+    ),
   ];
+  const privateRestIds = [
+    ...new Set(
+      await findStoreIdsByPrivateOutletId("restId", expectedRest, reader)
+    ),
+  ];
+  const privateBranchSet = new Set(privateBranchIds);
+  const privateRestSet = new Set(privateRestIds);
+  const privateIds = [
+    ...new Set([...privateBranchIds, ...privateRestIds]),
+  ];
+
+  // Valid candidates across BOTH collections, deduped by store id (the same
+  // id in `stores` and `admin_stores` is one outlet's mirror pair, not two
+  // claimants; `stores` is read first so its copy wins the dedupe).
+  const validByStoreId = new Map<string, StorefrontMatch>();
+  // Store ids SEEN in an earlier collection (valid or not). `stores` is the
+  // customer directory's precedence: when its copy of an id exists but does
+  // not validly claim this branch (e.g. an explicit branch clear), the
+  // `admin_stores` mirror of the SAME id must not resurrect the claim —
+  // flipping the mirror while customers read the `stores` doc is exactly
+  // the split-brain this cross-collection check exists to refuse.
+  const seenInEarlierCollections = new Set<string>();
 
   for (const collection of ["stores", "admin_stores"] as const) {
     const col = db.collection(collection) as any;
     if (!col || typeof col.where !== "function") continue;
 
     const seen = new Map<string, StorefrontMatch>();
+    const sourcesById = new Map<string, ClaimSources>();
+    const sourcesFor = (storeId: string): ClaimSources => {
+      let sources = sourcesById.get(storeId);
+      if (!sources) {
+        sources = {
+          privateBranch: false,
+          privateRest: false,
+          publicBranch: false,
+          publicRest: false,
+        };
+        sourcesById.set(storeId, sources);
+      }
+      return sources;
+    };
     if (privateIds.length > 0 && typeof col.doc === "function") {
       // One batched read for every private-linked id, not a sequential
       // ref.get() per id (N+1). Transaction readers must keep reading via
@@ -84,37 +245,66 @@ export async function resolveStorefrontForBranch(
         if (snap?.exists) {
           const storeId = privateIds[index];
           seen.set(storeId, { storeId, collection, data: snap.data() || {} });
+          const sources = sourcesFor(storeId);
+          sources.privateBranch = privateBranchSet.has(storeId);
+          sources.privateRest = privateRestSet.has(storeId);
         }
       });
     }
-    if (seen.size === 0) {
-      for (const [field, value] of [
-        ["partnerBranchId", branchId],
-        ["petpoojaRestId", restId],
-      ] as Array<[string, string]>) {
-        if (!value) continue;
-        try {
-          const query = col.where(field, "==", value).limit(5);
-          const snap = reader ? await reader.get(query) : await query.get();
-          for (const doc of snap?.docs || []) {
-            if (!doc?.id) continue;
-            seen.set(String(doc.id), {
-              storeId: String(doc.id),
+    // ALWAYS run the public queries and UNION them with the private hits: a
+    // private hit must never hide a second public claimant (that second
+    // claimant is exactly the ambiguity the caller refuses on), and a stale
+    // private copy must never be the only evidence considered.
+    for (const [field, value, kind] of [
+      ["partnerBranchId", expectedBranch, "publicBranch"],
+      ["petpoojaRestId", expectedRest, "publicRest"],
+    ] as Array<[string, string, "publicBranch" | "publicRest"]>) {
+      if (!value) continue;
+      try {
+        const query = col.where(field, "==", value).limit(5);
+        const snap = reader ? await reader.get(query) : await query.get();
+        for (const doc of snap?.docs || []) {
+          if (!doc?.id) continue;
+          const storeId = String(doc.id);
+          if (!seen.has(storeId)) {
+            seen.set(storeId, {
+              storeId,
               collection,
               data: doc.data() || {},
             });
           }
-        } catch (err: any) {
-          console.warn(
-            `[Store Status] storefront lookup in ${collection} by ${field} failed:`,
-            err?.message || err
-          );
-          throw err;
+          sourcesFor(storeId)[kind] = true;
         }
+      } catch (err: any) {
+        console.warn(
+          `[Store Status] storefront lookup in ${collection} by ${field} failed:`,
+          err?.message || err
+        );
+        throw err;
       }
     }
-    if (seen.size > 1) return { match: null, ambiguous: true };
-    if (seen.size === 1) return { match: [...seen.values()][0], ambiguous: false };
+    const valid = [...seen.values()].filter((candidate) =>
+      candidateClaimsBranchOrRest(
+        candidate.data,
+        expectedBranch,
+        expectedRest,
+        sourcesFor(candidate.storeId)
+      )
+    );
+    for (const candidate of valid) {
+      if (seenInEarlierCollections.has(candidate.storeId)) continue;
+      if (!validByStoreId.has(candidate.storeId)) {
+        validByStoreId.set(candidate.storeId, candidate);
+      }
+    }
+    for (const storeId of seen.keys()) seenInEarlierCollections.add(storeId);
+    // Do NOT return on the first collection with a valid candidate: a
+    // second DISTINCT claimant in the other collection is exactly the
+    // cross-collection ambiguity the caller must refuse on.
+  }
+  if (validByStoreId.size > 1) return { match: null, ambiguous: true };
+  if (validByStoreId.size === 1) {
+    return { match: [...validByStoreId.values()][0], ambiguous: false };
   }
   return { match: null, ambiguous: false };
 }
@@ -181,16 +371,13 @@ export async function setStaffStoreStatus(
   assertBranchAccess(caller, branchId);
 
   const branchRef = db.collection("branches").doc(branchId);
-  const branchSnap = await branchRef.get();
-  const branchData = branchSnap?.exists ? branchSnap.data() || {} : {};
-  // SEC-11: the outlet binding is brand-only (`branch_secrets`); the branch
-  // document is only the legacy fallback until the migration is applied.
-  const linkedStoreId = await loadBranchSecrets(branchId)
+  // SEC-11: the outlet binding is brand-only (`branch_secrets`). The ONLY
+  // legacy read is inside `loadBranchSecrets` itself (non-strict mode,
+  // alerted); in strict mode a `branches.petpoojaStoreId`-only outlet does
+  // not resolve through that field here.
+  const restId = await loadBranchSecrets(branchId)
     .then((s) => s.petpoojaStoreId)
     .catch(() => "");
-  const restId =
-    linkedStoreId ||
-    (typeof branchData.petpoojaStoreId === "string" ? branchData.petpoojaStoreId : "");
 
   const resolved = await resolveStorefrontForBranch(branchId, restId);
   if (resolved.ambiguous) {
@@ -239,6 +426,23 @@ export async function setStaffStoreStatus(
         );
       }
       const freshStorefront = freshStorefrontSnap.data() || {};
+      // Re-validate the linkage against the FRESH documents before any write:
+      // a relink that landed between resolution and this transaction (the
+      // storefront moved to another branch/rest, or its link was cleared)
+      // must refuse here rather than stamp this branch's status — or mirror
+      // this branch's ids — onto a storefront that no longer belongs to it.
+      const stillLinked = await storefrontStillLinkedToBranchOrRest(
+        storefront.storeId,
+        freshStorefront,
+        branchId,
+        restId,
+        tx
+      );
+      if (!stillLinked) {
+        throw new Error(
+          "This outlet is no longer linked to this branch — nothing was saved. The storefront link changed; refresh and try again."
+        );
+      }
       // A3/r2: read the Partner directory mirror INSIDE the transaction too. A
       // delayed mirror write from an older operation can then never clobber a
       // newer close: Firestore retries on a concurrent modification, and the

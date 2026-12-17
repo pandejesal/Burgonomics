@@ -39,6 +39,7 @@
 import { getApps, initializeApp, type App } from "firebase-admin/app";
 import { FieldPath, FieldValue, getFirestore } from "firebase-admin/firestore";
 import * as fs from "fs";
+import * as path from "path";
 
 export const MIGRATED_FIELDS = ["petpooja", "petpoojaStoreId", "petpoojaRestId", "restIDs"] as const;
 export const DROPPED_FIELDS = ["razorpayAccountId"] as const;
@@ -82,8 +83,18 @@ export interface BranchMigrationReceiptEntry {
   branchId: string;
   /** Exactly the branch fields removed, with their VALUES, for rollback. */
   removed: Record<string, unknown>;
-  /** The secret document as written (its "before" is always absent). */
+  /** The secret payload written for this branch, derived from FRESH data. */
   secret: Record<string, unknown>;
+  /**
+   * The existing `branch_secrets/{branchId}` document captured before this
+   * branch was mutated (null when it did not exist). Audit evidence for a
+   * mid-loop failure: the entry is flushed to the receipt BEFORE the first
+   * write for the branch, so the removed values are recoverable even when a
+   * later write in the same iteration throws.
+   */
+  secretBefore?: Record<string, unknown> | null;
+  /** Set once this branch's secret write and strip both completed. */
+  applied?: boolean;
 }
 
 export interface BranchMigrationResult {
@@ -94,10 +105,63 @@ export interface BranchMigrationResult {
   skipped: number;
   entries: BranchMigrationPlan[];
   receipt: BranchMigrationReceiptEntry[];
+  /** Skip counts by reason (no identifier values, ever). */
+  census: Record<string, number>;
+}
+
+/**
+ * One numeric-aware normalisation for the outlet binding fields, shared by
+ * plan/apply/rollback in this script and matching the runtime
+ * `normalizeOutletBindingValue`: a finite number stringifies (ops have
+ * stored numeric restaurant ids), a string trims, anything else is absent.
+ * Non-id fields (`petpooja`, `restIDs`) are copied verbatim.
+ */
+export function normalizeBranchBindingValue(value: unknown): string | undefined {
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) return undefined;
+    const text = String(value).trim();
+    return text.length > 0 ? text : undefined;
+  }
+  if (typeof value === "string") {
+    const text = value.trim();
+    return text.length > 0 ? text : undefined;
+  }
+  return undefined;
+}
+
+const ID_FIELDS: ReadonlySet<string> = new Set(["petpoojaStoreId", "petpoojaRestId"]);
+
+/** The value copied into `branch_secrets`/the receipt for one migrated field. */
+function migratedValue(field: string, value: unknown): unknown {
+  if (!ID_FIELDS.has(field)) return value;
+  return normalizeBranchBindingValue(value) ?? value;
 }
 
 function isPresent(value: unknown): boolean {
+  if (typeof value === "number") return Number.isFinite(value);
   return value !== undefined && value !== null && value !== "";
+}
+
+/** Canonical form for deep comparison: finite numbers stringify, keys sort. */
+function canonicalForCompare(value: unknown): unknown {
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  if (Array.isArray(value)) return value.map(canonicalForCompare);
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      out[key] = canonicalForCompare((value as Record<string, unknown>)[key]);
+    }
+    return out;
+  }
+  return value;
+}
+
+function valuesEqual(a: unknown, b: unknown): boolean {
+  return JSON.stringify(canonicalForCompare(a)) === JSON.stringify(canonicalForCompare(b));
+}
+
+function cloneDoc(value: unknown): Record<string, unknown> {
+  return JSON.parse(JSON.stringify(value ?? {}));
 }
 
 /** Pure: decides what a single branch document needs. No I/O. */
@@ -112,7 +176,14 @@ export function planBranchMigration(branchId: string, data: any): BranchMigratio
 
   for (const field of MIGRATED_FIELDS) {
     if (field in data) {
-      if (isPresent(data[field])) secret[field] = data[field];
+      if (ID_FIELDS.has(field)) {
+        // Numeric ids stringify and strings trim (one shared rule); an empty
+        // or non-finite binding copies nothing but is still stripped below.
+        const normalized = normalizeBranchBindingValue(data[field]);
+        if (normalized !== undefined) secret[field] = normalized;
+      } else if (isPresent(data[field])) {
+        secret[field] = data[field];
+      }
       removed.push(field);
     }
   }
@@ -150,6 +221,7 @@ export async function planBranchSecretsMigration(db: any, pageSize = 300): Promi
     skipped: 0,
     entries: [],
     receipt: [],
+    census: {},
   };
   let cursor: any = null;
   for (;;) {
@@ -174,7 +246,54 @@ export async function planBranchSecretsMigration(db: any, pageSize = 300): Promi
   return result;
 }
 
-/** Applies the plans. Keeps a per-document receipt with the REMOVED VALUES. */
+/**
+ * Persists the receipt atomically (tmp file + rename, mode 0600, like the
+ * sibling outlet-ids backfill): a crash mid-write can never leave a torn
+ * receipt, and the last fully-flushed version is always the rollback source.
+ */
+export function writeBranchSecretsReceipt(
+  receiptPath: string,
+  result: BranchMigrationResult
+): void {
+  const dir = path.dirname(receiptPath);
+  if (dir && dir !== ".") fs.mkdirSync(dir, { recursive: true });
+  const target = `${receiptPath}.tmp`;
+  fs.writeFileSync(
+    target,
+    JSON.stringify(
+      {
+        createdAt: new Date().toISOString(),
+        project: String(process.env.BACKFIRE_PROJECT || ""),
+        migratedFields: MIGRATED_FIELDS,
+        droppedFields: DROPPED_FIELDS,
+        written: result.written,
+        census: result.census,
+        receipt: result.receipt,
+      },
+      null,
+      2
+    ),
+    { mode: 0o600 }
+  );
+  fs.renameSync(target, receiptPath);
+}
+
+/**
+ * Applies the plans, deriving every write from FRESH data:
+ *
+ *   1. the receipt file is flushed BEFORE the first mutation of the run;
+ *   2. per branch, the branch document is re-read and the secret is derived
+ *      from that fresh document (never the plan-time `plan.secret`, which a
+ *      rotation between plan and apply would make stale), and only fields
+ *      actually present fresh are stripped;
+ *   3. the existing `branch_secrets` document is read first — a conflicting
+ *      existing field refuses the branch (skip + census, no strip), because
+ *      merge-writing over it would silently repoint the branch;
+ *   4. the branch's receipt entry (removed VALUES + secret before-image) is
+ *      flushed BEFORE that branch's first write, and flushed again once the
+ *      branch completes — a mid-loop failure therefore leaves a rollback-
+ *      able receipt for every branch already touched.
+ */
 export async function applyBranchSecretsMigration(
   db: any,
   plans: BranchMigrationPlan[],
@@ -188,34 +307,83 @@ export async function applyBranchSecretsMigration(
     skipped: 0,
     entries: plans,
     receipt: [],
+    census: {},
   };
   const del = FieldValue.delete();
+  const flush = (): void => {
+    if (receiptPath) writeBranchSecretsReceipt(receiptPath, result);
+  };
+  const skip = (reason: string): void => {
+    result.skipped += 1;
+    result.census[reason] = (result.census[reason] ?? 0) + 1;
+    flush();
+  };
+
+  // Receipt first: even an empty run leaves a flushed, parseable receipt.
+  flush();
 
   for (const plan of plans) {
     const branchRef = db.collection("branches").doc(plan.branchId);
     const before = await branchRef.get();
     if (!before?.exists) {
-      result.skipped += 1;
+      skip("missing_branch");
       continue;
     }
     const current = before.data() ?? {};
+
+    // Fresh derivation: the plan only supplies the branchId. A credential
+    // rotated since planning is copied in its NEW form; a field removed
+    // since planning is not stripped; a field added since planning is
+    // copied and stripped like any other.
+    const freshPlan = planBranchMigration(plan.branchId, current);
+    if (freshPlan.action === "skip") {
+      skip("nothing_to_move");
+      continue;
+    }
     const removed: Record<string, unknown> = {};
     const stripPatch: Record<string, unknown> = {};
-    for (const field of plan.removedFields) {
+    for (const field of freshPlan.removedFields) {
       if (field in current) {
-        removed[field] = current[field];
+        removed[field] = migratedValue(field, current[field]);
         stripPatch[field] = del;
       }
     }
     if (Object.keys(removed).length === 0) {
-      result.skipped += 1;
+      skip("nothing_to_move");
       continue;
     }
 
-    if (Object.keys(plan.secret).length > 0) {
+    // Existing-secret conflict check, before any write for this branch.
+    const secretSnap = await db.collection("branch_secrets").doc(plan.branchId).get();
+    const secretBefore: Record<string, unknown> | null = secretSnap?.exists
+      ? cloneDoc(secretSnap.data())
+      : null;
+    const conflictField = MIGRATED_FIELDS.find(
+      (field) =>
+        field in freshPlan.secret &&
+        secretBefore !== null &&
+        field in secretBefore &&
+        !valuesEqual(secretBefore[field], freshPlan.secret[field])
+    );
+    if (conflictField) {
+      skip("conflicting_existing_secret");
+      continue;
+    }
+
+    // Receipt BEFORE this branch's first mutation.
+    const entry: BranchMigrationReceiptEntry = {
+      branchId: plan.branchId,
+      removed,
+      secret: freshPlan.secret,
+      secretBefore,
+    };
+    result.receipt.push(entry);
+    flush();
+
+    if (Object.keys(freshPlan.secret).length > 0) {
       await db.collection("branch_secrets").doc(plan.branchId).set(
         {
-          ...plan.secret,
+          ...freshPlan.secret,
           migratedAt: FieldValue.serverTimestamp(),
           updatedAt: FieldValue.serverTimestamp(),
         },
@@ -223,27 +391,12 @@ export async function applyBranchSecretsMigration(
       );
     }
     await branchRef.update(stripPatch);
-    result.receipt.push({ branchId: plan.branchId, removed, secret: plan.secret });
+    entry.applied = true;
     result.written += 1;
+    flush();
   }
 
-  if (receiptPath) {
-    fs.writeFileSync(
-      receiptPath,
-      JSON.stringify(
-        {
-          createdAt: new Date().toISOString(),
-          project: String(process.env.BACKFIRE_PROJECT || ""),
-          migratedFields: MIGRATED_FIELDS,
-          droppedFields: DROPPED_FIELDS,
-          written: result.written,
-          receipt: result.receipt,
-        },
-        null,
-        2
-      )
-    );
-  }
+  flush();
   return result;
 }
 
@@ -273,7 +426,7 @@ export async function rollbackBranchSecretsMigration(
   for (const entry of entries) {
     const restore: Record<string, unknown> = {};
     for (const field of MIGRATED_FIELDS) {
-      if (field in entry.removed) restore[field] = entry.removed[field];
+      if (field in entry.removed) restore[field] = migratedValue(field, entry.removed[field]);
     }
     if (Object.keys(restore).length === 0) continue;
     await db.collection("branch_secrets").doc(entry.branchId).set(
@@ -364,6 +517,7 @@ export async function cli(env: NodeJS.ProcessEnv = process.env): Promise<void> {
       scanned: applied.scanned,
       written: applied.written,
       skipped: applied.skipped,
+      census: applied.census,
       receiptPath,
     })
   );

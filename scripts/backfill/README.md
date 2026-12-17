@@ -13,7 +13,8 @@ walks up from this dir, so the mapping + `NODE_PATH` below are required).
 
 ## Run
 
-From repo root via npm (Windows/cmd):
+From repo root via npm (cross-platform — the `backfill:*` scripts call
+`scripts/backfill/run.mjs`, which sets `NODE_PATH` portably):
 
 ```bash
 npm --prefix functions run backfill:orders
@@ -25,13 +26,18 @@ Apply writes:
 npm --prefix functions run backfill:orders -- --apply
 ```
 
-POSIX shells (`set` is cmd-only) — same steps manually from repo root:
+Same steps manually from repo root (any shell):
 
 ```bash
-cd functions && ./node_modules/.bin/tsc -p ../scripts/backfill/tsconfig.json && NODE_PATH=node_modules node ../scripts/backfill/dist/backfillOrders.js [--apply]
+cd functions
+./node_modules/.bin/tsc -p ../scripts/backfill/tsconfig.json
+node ../scripts/backfill/run.mjs backfillOrders.js [--apply]
 ```
 
-Then delete `scripts/backfill/dist/`.
+Then delete `scripts/backfill/dist/`. It is generated output and is listed in
+the root `.gitignore`; copies committed earlier are still tracked, so remove
+them from the index once (`git rm -r --cached scripts/backfill/dist`) so a
+build cannot dirty the tree. Recompile before every run.
 
 Auth: `GOOGLE_APPLICATION_CREDENTIALS=/path/to/serviceAccount.json` or
 `gcloud auth application-default login`. Optional: `FIREBASE_PROJECT_ID`
@@ -112,24 +118,24 @@ are never touched, so anonymous discovery reads are unchanged. Unknown
 non-public keys are reported by name (plan only) and left alone.
 
 Compile once from `functions/` (same flow as the order backfill above), then
-run the compiled script with `NODE_PATH=node_modules`:
+run the compiled script through the portable wrapper:
 
 ```bash
 # Dry run (default; zero writes, field NAMES only — never values)
 STAGING_BACKFILL_CONFIRM=yes BACKFIRE_PROJECT=burgonomics-7faa8 \
-  BACKFILL_MODE=plan node ../scripts/backfill/dist/adminStoresPrivatePiiMigration.js
+  BACKFILL_MODE=plan node ../scripts/backfill/run.mjs adminStoresPrivatePiiMigration.js
 
 # Reviewed apply (receipt with removed VALUES written BEFORE the first write;
 # store that file as a secret — it is the rollback source)
 STAGING_BACKFILL_CONFIRM=yes BACKFIRE_PROJECT=burgonomics-7faa8 \
   BACKFILL_MODE=apply BACKFILL_RECEIPT_PATH=./admin-stores-pii-receipt.json \
-  node ../scripts/backfill/dist/adminStoresPrivatePiiMigration.js
+  node ../scripts/backfill/run.mjs adminStoresPrivatePiiMigration.js
 
 # Rollback: restores the removed values into admin_stores_private ONLY —
 # never back onto the world-readable document
 STAGING_BACKFILL_CONFIRM=yes BACKFIRE_PROJECT=burgonomics-7faa8 \
   BACKFILL_MODE=rollback BACKFILL_ROLLBACK=./admin-stores-pii-receipt.json \
-  node ../scripts/backfill/dist/adminStoresPrivatePiiMigration.js
+  node ../scripts/backfill/run.mjs adminStoresPrivatePiiMigration.js
 ```
 
 Production is a separate opt-in in every mode: `BACKFIRE_PROJECT=burgonomics-prod`

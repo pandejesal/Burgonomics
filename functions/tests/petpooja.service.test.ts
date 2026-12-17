@@ -505,20 +505,23 @@ describe("Petpooja POS Bridge Service", () => {
     });
 
     it("maps takeaway and dine-in fulfillment types correctly", () => {
+      // Real items: an item-less order is a structural block now (even at a
+      // reconciled ₹0), so type mapping is exercised on a priced line.
+      const item = { id: "l1", petpoojaItemId: "7765862", name: "Fixture Item", price: 100, quantity: 1 };
       const takeawayOrder = {
         id: "ord_1002",
         fulfillmentType: "TAKEAWAY",
         paymentMethod: "COD",
-        items: [],
-        pricing: { grandTotal: 0 },
+        items: [item],
+        pricing: { grandTotal: 100, gst: 0, discount: 0, packagingFee: 0, deliveryFee: 0 },
       };
       const dineInOrder = {
         id: "ord_1003",
         fulfillmentType: "DINE_IN",
         paymentMethod: "PREPAID",
         paymentChannel: "razorpay",
-        items: [],
-        pricing: { grandTotal: 0 },
+        items: [item],
+        pricing: { grandTotal: 100, gst: 0, discount: 0, packagingFee: 0, deliveryFee: 0 },
       };
 
       const payload1 = formatPetpoojaOrderPayload(takeawayOrder, null, "TEST_RES_ID");
@@ -629,6 +632,416 @@ describe("Petpooja POS Bridge Service", () => {
         )
       ).toThrow(/no verified Petpooja item id/);
     });
+
+    // ---- #19 KOT ticket truth / PII minimization ---------------------------
+
+    const kotBaseOrder = (extra: Record<string, any> = {}) => ({
+      id: "ord_kot19",
+      branchId: "branch_surat_01",
+      fulfillmentType: "DELIVERY",
+      paymentMethod: "COD",
+      customerName: "Aarav Mehta",
+      customerPhone: "+919825100001",
+      customerEmail: "aarav@example.com",
+      items: [
+        { id: "l1", petpoojaItemId: "101", name: "Burger", price: 100, quantity: 1 },
+      ],
+      pricing: {
+        subtotal: 100,
+        foodSubtotal: 100,
+        gst: 0,
+        deliveryFee: 0,
+        packagingFee: 0,
+        discount: 0,
+        grandTotal: 100,
+      },
+      ...extra,
+    });
+
+    it("#19 prints the catalog name and catalog variation label, not the order line name", () => {
+      const order = kotBaseOrder({
+        items: [
+          { id: "l1", productId: "prod_cheap", name: "Tampered Premium Wagyu", price: 9999, quantity: 1 },
+        ],
+        pricing: { grandTotal: 99, gst: 0, deliveryFee: 0, packagingFee: 0, discount: 0 },
+      });
+      const plain = formatPetpoojaOrderPayload(
+        order,
+        capturedBranch(),
+        "PP_SURAT_01",
+        "branch_surat_01",
+        "ord_kot19",
+        undefined,
+        [{ unitPrice: 99, posItemId: "101", name: "Plain Bun", addons: [] }]
+      );
+      const plainLine = plain.orderinfo.OrderInfo.OrderItem.details[0];
+      expect(plainLine.name).toBe("Plain Bun");
+      expect(plainLine.price).toBe("99.00");
+
+      const varied = formatPetpoojaOrderPayload(
+        { ...order, pricing: { grandTotal: 160, gst: 0, deliveryFee: 0, packagingFee: 0, discount: 0 } },
+        capturedBranch(),
+        "PP_SURAT_01",
+        "branch_surat_01",
+        "ord_kot19",
+        undefined,
+        [
+          {
+            unitPrice: 160,
+            posItemId: "base_101",
+            name: "Catalog Burger",
+            variation: { posItemId: "v_large", posVariationId: "22", name: "Large" },
+            addons: [],
+          },
+        ]
+      );
+      const variedLine = varied.orderinfo.OrderInfo.OrderItem.details[0];
+      expect(variedLine.name).toBe("Catalog Burger (Large)");
+      expect(variedLine.variation_name).toBe("Large");
+      expect(variedLine.variation_id).toBe("22");
+      expect(variedLine.id).toBe("v_large");
+    });
+
+    it("#19 parks a catalog line with no catalog name instead of printing the order name / undefined", () => {
+      const order = kotBaseOrder();
+      expect(() =>
+        formatPetpoojaOrderPayload(
+          order,
+          capturedBranch(),
+          "PP_SURAT_01",
+          "branch_surat_01",
+          "ord_kot19",
+          undefined,
+          [{ unitPrice: 100, posItemId: "101", addons: [] }]
+        )
+      ).toThrow(/no catalog name/);
+      expect(() =>
+        formatPetpoojaOrderPayload(
+          order,
+          capturedBranch(),
+          "PP_SURAT_01",
+          "branch_surat_01",
+          "ord_kot19",
+          undefined,
+          [{ unitPrice: 100, posItemId: "101", name: "  \n  ", addons: [] }]
+        )
+      ).toThrow(/no catalog name/);
+      // Legacy (no catalog) path: a nameless line has nothing to print either.
+      expect(() =>
+        formatPetpoojaOrderPayload(
+          kotBaseOrder({
+            items: [{ id: "l1", petpoojaItemId: "101", price: 100, quantity: 1 }],
+          }),
+          capturedBranch(),
+          "PP_SURAT_01",
+          "branch_surat_01",
+          "ord_kot19"
+        )
+      ).toThrow(/no name to print/);
+    });
+
+    it("#19 joins fulfillmentInstructions + notes + specialInstructions on the Order description (distinct, non-empty)", () => {
+      const withInstructions = formatPetpoojaOrderPayload(
+        kotBaseOrder({ fulfillmentInstructions: "Less spicy, no onion" }),
+        capturedBranch(),
+        "PP_SURAT_01",
+        "branch_surat_01",
+        "ord_kot19"
+      );
+      expect(withInstructions.orderinfo.OrderInfo.Order.details.description).toBe(
+        "Less spicy, no onion"
+      );
+
+      const priority = formatPetpoojaOrderPayload(
+        kotBaseOrder({
+          fulfillmentInstructions: "Ring the bell twice",
+          notes: "Legacy note",
+          specialInstructions: "Legacy special",
+        }),
+        capturedBranch(),
+        "PP_SURAT_01",
+        "branch_surat_01",
+        "ord_kot19"
+      );
+      // Cooking/allergy notes must not be dropped just because
+      // fulfillmentInstructions is also present: every distinct source joins.
+      expect(priority.orderinfo.OrderInfo.Order.details.description).toBe(
+        "Ring the bell twice; Legacy note; Legacy special"
+      );
+
+      const deduped = formatPetpoojaOrderPayload(
+        kotBaseOrder({
+          fulfillmentInstructions: "No onion",
+          notes: "no onion",
+          specialInstructions: "  ",
+        }),
+        capturedBranch(),
+        "PP_SURAT_01",
+        "branch_surat_01",
+        "ord_kot19"
+      );
+      expect(deduped.orderinfo.OrderInfo.Order.details.description).toBe("No onion");
+
+      const legacyOnly = formatPetpoojaOrderPayload(
+        kotBaseOrder({ notes: "Legacy note" }),
+        capturedBranch(),
+        "PP_SURAT_01",
+        "branch_surat_01",
+        "ord_kot19"
+      );
+      expect(legacyOnly.orderinfo.OrderInfo.Order.details.description).toBe("Legacy note");
+    });
+
+    it("#19 composes the full delivery address from components when `full` is absent", () => {
+      const composed = formatPetpoojaOrderPayload(
+        kotBaseOrder({
+          deliveryAddress: {
+            line1: "B-42 Sunshine Heights",
+            line2: "Near FC Road",
+            landmark: "Opposite Metro",
+            city: "Surat",
+            state: "Gujarat",
+            pincode: "395007",
+          },
+        }),
+        capturedBranch(),
+        "PP_SURAT_01",
+        "branch_surat_01",
+        "ord_kot19"
+      );
+      expect(composed.orderinfo.OrderInfo.Customer.details.address).toBe(
+        "B-42 Sunshine Heights, Near FC Road, Opposite Metro, Surat, Gujarat, 395007"
+      );
+
+      // The `address` shape composes the same way.
+      const viaAddress = formatPetpoojaOrderPayload(
+        kotBaseOrder({
+          address: { line1: "1 MG Road", city: "Surat", pincode: "395001" },
+        }),
+        capturedBranch(),
+        "PP_SURAT_01",
+        "branch_surat_01",
+        "ord_kot19"
+      );
+      expect(viaAddress.orderinfo.OrderInfo.Customer.details.address).toBe(
+        "1 MG Road, Surat, 395001"
+      );
+
+      // A stored `full` still wins verbatim over the components.
+      const fullFirst = formatPetpoojaOrderPayload(
+        kotBaseOrder({
+          deliveryAddress: { full: "Stored Full Address", line1: "Line One", city: "Surat" },
+        }),
+        capturedBranch(),
+        "PP_SURAT_01",
+        "branch_surat_01",
+        "ord_kot19"
+      );
+      expect(fullFirst.orderinfo.OrderInfo.Customer.details.address).toBe("Stored Full Address");
+    });
+
+    it("#19 sends email/latitude/longitude only for delivery orders", () => {
+      const piiFields = {
+        customerEmail: "aarav@example.com",
+        deliveryAddress: { full: "123 Somewhere", lat: 21.17, lng: 72.83 },
+      };
+      const takeaway = formatPetpoojaOrderPayload(
+        kotBaseOrder({ ...piiFields, fulfillmentType: "TAKEAWAY" }),
+        capturedBranch(),
+        "PP_SURAT_01",
+        "branch_surat_01",
+        "ord_kot19"
+      );
+      const takeawayCustomer = takeaway.orderinfo.OrderInfo.Customer.details;
+      expect(takeawayCustomer.email).toBe("");
+      expect(takeawayCustomer.latitude).toBe("");
+      expect(takeawayCustomer.longitude).toBe("");
+      expect(takeawayCustomer.address).toBe("");
+      // Name/phone are still required at the counter.
+      expect(takeawayCustomer.name).toBe("Aarav Mehta");
+      expect(takeawayCustomer.phone).toBe("+919825100001");
+
+      const delivery = formatPetpoojaOrderPayload(
+        kotBaseOrder(piiFields),
+        capturedBranch(),
+        "PP_SURAT_01",
+        "branch_surat_01",
+        "ord_kot19"
+      );
+      const deliveryCustomer = delivery.orderinfo.OrderInfo.Customer.details;
+      expect(deliveryCustomer.email).toBe("aarav@example.com");
+      expect(deliveryCustomer.latitude).toBe("21.17");
+      expect(deliveryCustomer.longitude).toBe("72.83");
+      expect(deliveryCustomer.address).toBe("123 Somewhere");
+    });
+
+    it("#19 sanitizes printed fields: CR/LF/control stripped and lengths capped", () => {
+      const payload = formatPetpoojaOrderPayload(
+        kotBaseOrder({
+          customerName: "Evil\nName",
+          tableNumber: "T-1\nEVIL",
+          fulfillmentInstructions: "no\nonion",
+          deliveryAddress: {
+            line1: "Line1\nInjected",
+            line2: "Line2",
+            city: "Surat",
+            pincode: "395007",
+          },
+          items: [
+            {
+              id: "l1",
+              petpoojaItemId: "101",
+              name: "Bad\nBurger\r\nNow",
+              price: 100,
+              quantity: 1,
+              notes: "extra\ncheese\rnow",
+            },
+          ],
+        }),
+        capturedBranch(),
+        "PP_SURAT_01",
+        "branch_surat_01",
+        "ord_kot19"
+      );
+      const info = payload.orderinfo.OrderInfo;
+      const line = info.OrderItem.details[0];
+      expect(line.name).toBe("Bad Burger Now");
+      expect(line.description).toBe("extra cheese now");
+      expect(info.Order.details.description).toBe("no onion");
+      expect(info.Order.details.table_no).toBe("T-1 EVIL");
+      expect(info.Customer.details.name).toBe("Evil Name");
+      expect(info.Customer.details.address).toBe("Line1 Injected, Line2, Surat, 395007");
+      for (const field of [
+        line.name,
+        line.description,
+        info.Order.details.description,
+        info.Order.details.table_no,
+        info.Customer.details.name,
+        info.Customer.details.address,
+      ]) {
+        expect(field).not.toMatch(/[\r\n\u0000-\u001F\u007F]/);
+      }
+
+      const longName = formatPetpoojaOrderPayload(
+        kotBaseOrder({
+          items: [
+            { id: "l1", petpoojaItemId: "101", name: "A".repeat(200), price: 100, quantity: 1 },
+          ],
+        }),
+        capturedBranch(),
+        "PP_SURAT_01",
+        "branch_surat_01",
+        "ord_kot19"
+      );
+      expect(longName.orderinfo.OrderInfo.OrderItem.details[0].name).toHaveLength(120);
+    });
+
+    it("#19 strips bidi/format controls but preserves ZWJ/ZWNJ, and caps by code point", () => {
+      const payload = formatPetpoojaOrderPayload(
+        kotBaseOrder({
+          // U+202E RIGHT-TO-LEFT OVERRIDE + U+200F RLM around printable text.
+          customerName: "A\u202Eevil\u200F Name",
+          items: [
+            {
+              id: "l1",
+              petpoojaItemId: "101",
+              // ZWJ (U+200D) inside an Indic conjunct-style cluster must survive.
+              name: "क\u200Dष Burger",
+              price: 100,
+              quantity: 1,
+              notes: "प\u200Cepsi\u2066 now",
+            },
+          ],
+        }),
+        capturedBranch(),
+        "PP_SURAT_01",
+        "branch_surat_01",
+        "ord_kot19"
+      );
+      const info = payload.orderinfo.OrderInfo;
+      expect(info.Customer.details.name).toBe("A evil Name");
+      expect(info.OrderItem.details[0].name).toContain("\u200D");
+      expect(info.OrderItem.details[0].description).toContain("\u200C");
+      expect(info.OrderItem.details[0].description).not.toContain("\u2066");
+      for (const field of [
+        info.Customer.details.name,
+        info.OrderItem.details[0].name,
+        info.OrderItem.details[0].description,
+      ]) {
+        expect(field).not.toMatch(/[\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/);
+      }
+
+      // Code-point cap: 200 astral characters cap to 120 whole code points
+      // (never a lone surrogate half).
+      const emoji = formatPetpoojaOrderPayload(
+        kotBaseOrder({
+          items: [
+            { id: "l1", petpoojaItemId: "101", name: "🍔".repeat(200), price: 100, quantity: 1 },
+          ],
+        }),
+        capturedBranch(),
+        "PP_SURAT_01",
+        "branch_surat_01",
+        "ord_kot19"
+      );
+      const emojiName = emoji.orderinfo.OrderInfo.OrderItem.details[0].name;
+      expect([...emojiName]).toHaveLength(120);
+      expect(emojiName).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
+    });
+
+    it("#19 coerces guest/no_of_persons to a clamped integer string", () => {
+      const personsOf = (extra: Record<string, any>) =>
+        formatPetpoojaOrderPayload(
+          kotBaseOrder(extra),
+          capturedBranch(),
+          "PP_SURAT_01",
+          "branch_surat_01",
+          "ord_kot19"
+        ).orderinfo.OrderInfo.Order.details.no_of_persons;
+      expect(personsOf({ guestCount: 4 })).toBe("4");
+      expect(personsOf({ guestCount: "6" })).toBe("6");
+      expect(personsOf({ noOfPersons: 3 })).toBe("3");
+      expect(personsOf({ guestCount: -2 })).toBe("0");
+      expect(personsOf({ guestCount: 2.9 })).toBe("2");
+      expect(personsOf({ guestCount: 500 })).toBe("99");
+      expect(personsOf({ guestCount: "evil\n7" })).toBe("0");
+      expect(personsOf({ guestCount: "  " })).toBe("0");
+    });
+
+    it("#19 structural gap messages never carry CR/LF from free-text names", () => {
+      let caught: any;
+      try {
+        formatPetpoojaOrderPayload(
+          kotBaseOrder({
+            items: [
+              {
+                // No id / petpoojaItemId at all: parks with the item name in
+                // the reason, alongside the unverified add-on below.
+                name: "Bad\nBurger\r\nNow\u202E",
+                price: 100,
+                quantity: 1,
+                modifiers: [{ name: "Evil\nAddon", price: 10 }],
+              },
+            ],
+          }),
+          capturedBranch(),
+          "PP_SURAT_01",
+          "branch_surat_01",
+          "ord_kot19"
+        );
+      } catch (err: any) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(Error);
+      expect(caught.message).not.toMatch(/[\r\n]/);
+      expect(caught.message).not.toContain("\u202E");
+      for (const gap of caught.gaps || []) {
+        expect(gap.field).not.toMatch(/[\r\n]/);
+        expect(gap.reason).not.toMatch(/[\r\n]/);
+      }
+      expect(caught.message).toContain("Bad Burger Now");
+      expect(caught.message).toContain("Evil Addon");
+    });
   });
 
 
@@ -656,6 +1069,32 @@ describe("Petpooja POS Bridge Service", () => {
       expect(normalizePetpoojaStatus(null)).toBe("unknown");
       expect(normalizePetpoojaStatus(undefined)).toBe("unknown");
       expect(normalizePetpoojaStatus("INVALID_STATUS")).toBe("unknown");
+    });
+
+    it("maps negated, waiting and ambiguous strings to unknown so they cannot reach delivered/accepted", () => {
+      // Regression: the old substring heuristic mapped "Waiting For
+      // Acceptance" -> accepted (contains ACCEPT), "NOT_ACCEPTED" ->
+      // accepted, and "NOT_DELIVERED"/"UNDELIVERED"/"DELIVERY_PENDING" ->
+      // delivered (contains DELIVER), which could trigger COD cash
+      // settlement for an order that was never even accepted.
+      expect(normalizePetpoojaStatus("Waiting For Acceptance")).toBe("unknown");
+      expect(normalizePetpoojaStatus("NOT_ACCEPTED")).toBe("unknown");
+      expect(normalizePetpoojaStatus("NOT_DELIVERED")).toBe("unknown");
+      expect(normalizePetpoojaStatus("UNDELIVERED")).toBe("unknown");
+      expect(normalizePetpoojaStatus("DELIVERY_PENDING")).toBe("unknown");
+    });
+
+    it("still maps legitimate accepted/ready/delivered strings and codes", () => {
+      expect(normalizePetpoojaStatus("ACCEPTED")).toBe("accepted");
+      expect(normalizePetpoojaStatus("Accept")).toBe("accepted");
+      expect(normalizePetpoojaStatus("READY")).toBe("ready");
+      expect(normalizePetpoojaStatus("DELIVERED")).toBe("delivered");
+      expect(normalizePetpoojaStatus(10)).toBe("delivered");
+      // Case/separator-insensitive exact tokens.
+      expect(normalizePetpoojaStatus("out for delivery")).toBe(
+        "out_for_delivery"
+      );
+      expect(normalizePetpoojaStatus("food-ready")).toBe("ready");
     });
   });
 
@@ -885,8 +1324,17 @@ describe("Petpooja POS Bridge Service", () => {
     });
 
     it("processes webhook food ready status update", async () => {
+      savedDocs["branches/branch_ahmedabad_1"] = { petpoojaStoreId: "PP_AHM_01" };
+      savedDocs["orders/order_test_999"] = {
+        id: "order_test_999",
+        branchId: "branch_ahmedabad_1",
+        status: { code: "PENDING", label: "Pending", kind: "upcoming", terminal: false },
+        payment: { razorpayPaymentId: "pay_test_123" },
+        pricing: { grandTotal: 250 },
+      };
       await handlePetpoojaWebhook(
         {
+          restID: "PP_AHM_01",
           order_id: "order_test_999",
           status: "FOOD_READY",
         },
@@ -901,8 +1349,17 @@ describe("Petpooja POS Bridge Service", () => {
     });
 
     it("processes webhook numeric 5 (food ready) status update", async () => {
+      savedDocs["branches/branch_ahmedabad_1"] = { petpoojaStoreId: "PP_AHM_01" };
+      savedDocs["orders/order_test_999"] = {
+        id: "order_test_999",
+        branchId: "branch_ahmedabad_1",
+        status: { code: "PENDING", label: "Pending", kind: "upcoming", terminal: false },
+        payment: { razorpayPaymentId: "pay_test_123" },
+        pricing: { grandTotal: 250 },
+      };
       await handlePetpoojaWebhook(
         {
+          restID: "PP_AHM_01",
           order_id: "order_test_999",
           status: 5,
         },

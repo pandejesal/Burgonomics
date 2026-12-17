@@ -154,6 +154,7 @@ describe("P1 — delivery fee resolved after pricing is written", () => {
     savedDocs["products/prod_free"] = {
       id: "prod_free",
       branchId: BRANCH,
+      name: "Feast",
       price: 400,
       inStock: true,
       petpoojaItemId: "201",
@@ -206,6 +207,7 @@ describe("P2 — duplicate option selections are charged once", () => {
     savedDocs["products/prod_addon"] = {
       id: "prod_addon",
       branchId: BRANCH,
+      name: "Burger",
       price: 200,
       inStock: true,
       petpoojaItemId: "202",

@@ -30,27 +30,57 @@ const h = vi.hoisted(() => {
   const mockDb: any = {
     collection: (col: string) => ({
       doc: (id: string) => makeRef(`${col}/${id}`, id),
-      where: (field: string, op: string, value: any) => ({
-        limit: (n: number) => ({
-          get: async () =>
-            ({
-              docs: Object.keys(savedDocs)
-                .filter((k) => k.startsWith(`${col}/`))
-                .filter((k) => {
-                  const actual = savedDocs[k]?.[field];
-                  if (op === "==") return actual === value;
-                  if (op === "<=") return Number(actual) <= Number(value);
+      where: (field: string, op: string, value: any) => {
+        // Chainable query shim for the paged worker scans.
+        const filters = [{ field, op, value }];
+        let limitN = Number.POSITIVE_INFINITY;
+        let cursorId: string | null = null;
+        let orderField: string | null = null;
+        const query: any = {
+          where: (f: string, o: string, v: any) => {
+            filters.push({ field: f, op: o, value: v });
+            return query;
+          },
+          orderBy: (f: string) => {
+            orderField = f;
+            return query;
+          },
+          startAfter: (doc: any) => {
+            cursorId = typeof doc === "string" ? doc : doc?.id ?? null;
+            return query;
+          },
+          limit: (n: number) => {
+            limitN = n;
+            return query;
+          },
+          get: async () => {
+            let keys = Object.keys(savedDocs)
+              .filter((k) => k.startsWith(`${col}/`))
+              .filter((k) =>
+                filters.every(({ field: f, op: o, value: v }) => {
+                  const actual = savedDocs[k]?.[f];
+                  if (o === "==") return actual === v;
+                  if (o === "<=") return Number(actual) <= Number(v);
                   return false;
                 })
-                .slice(0, n)
-                .map((k) => {
-                  const id = k.slice(col.length + 1);
-                  return { id, exists: true, data: () => savedDocs[k], ref: makeRef(k, id) };
-                }),
-              empty: false,
-            } as any),
-        }),
-      }),
+              );
+            if (orderField === "__name__") keys.sort();
+            if (cursorId !== null) {
+              const idx = keys.findIndex((k) => k.slice(col.length + 1) === cursorId);
+              keys =
+                idx >= 0
+                  ? keys.slice(idx + 1)
+                  : keys.filter((k) => k.slice(col.length + 1) > (cursorId as string));
+            }
+            const docs = keys.slice(0, limitN).map((k) => {
+              const id = k.slice(col.length + 1);
+              return { id, exists: true, data: () => savedDocs[k], ref: makeRef(k, id) };
+            });
+            return { empty: docs.length === 0, docs } as any;
+          },
+        };
+        return query;
+      },
     }),
     runTransaction: async (fn: any) => {
       // Test hook: simulate a competing instance taking over the lease just
@@ -122,6 +152,7 @@ import {
   recordPosCancelSuccessIfOwned,
   retryPendingPetpoojaOrderCancelsWorker,
 } from "../src/modules/petpooja/orderCancel";
+import { PETPOOJA_MAX_RETRY_ATTEMPTS } from "../src/modules/petpooja/retryBackoff";
 
 const ACK = {
   ok: true,
@@ -192,6 +223,32 @@ describe("P1 — reclaim leases and fence result writes", () => {
     expect(result.cancelledCount).toBeGreaterThanOrEqual(1);
   });
 
+  it("reclaiming an expired lease consumes one attempt at claim time", async () => {
+    seedLeasedOrder("ord_reclaim_budget", Date.now() - PETPOOJA_CANCEL_CLAIM_TTL_MS - 1000);
+    // seedLeasedOrder starts at attemptCount 1 (a prior crashed claim).
+    const result = await retryPendingPetpoojaOrderCancelsWorker();
+
+    expect(fetchCalls).toBe(1);
+    expect(savedDocs["orders/ord_reclaim_budget"].petpoojaCancelStatus).toBe("cancelled");
+    // The takeover claim itself spent the next attempt; the success write
+    // does not spend another.
+    expect(savedDocs["orders/ord_reclaim_budget"].petpoojaCancelAttemptCount).toBe(2);
+    expect(result.cancelledCount).toBeGreaterThanOrEqual(1);
+  });
+
+  it("dead-letters a spent-budget expired lease without POSTing again (crash loop terminates)", async () => {
+    seedLeasedOrder("ord_spent", Date.now() - PETPOOJA_CANCEL_CLAIM_TTL_MS - 1000, {
+      petpoojaCancelAttemptCount: PETPOOJA_MAX_RETRY_ATTEMPTS + 1,
+    });
+
+    const result = await retryPendingPetpoojaOrderCancelsWorker();
+
+    expect(fetchCalls).toBe(0);
+    expect(savedDocs["orders/ord_spent"].petpoojaCancelStatus).toBe("failed");
+    expect(savedDocs["orders/ord_spent"].kotCancelFailed).toBe(true);
+    expect(result.failedCount).toBeGreaterThanOrEqual(1);
+  });
+
   it("does not steal a processing row whose lease is still live", async () => {
     seedLeasedOrder("ord_live", Date.now());
 
@@ -254,5 +311,11 @@ describe("P1 — reclaim leases and fence result writes", () => {
 
     expect(recorded).toBe("manual_required");
     expect(savedDocs["orders/ord_diff_ack"].petpoojaCancelStatus).toBe("manual_required");
+    // manual_required writes no completion stamp and no ack POS id — both
+    // are explicitly nulled so a stale legacy value cannot survive merge —
+    // and leaves the stored POS id untouched.
+    expect(savedDocs["orders/ord_diff_ack"].petpoojaOrderId).toBe("pos_123");
+    expect(savedDocs["orders/ord_diff_ack"].petpoojaCancelPosOrderId).toBeNull();
+    expect(savedDocs["orders/ord_diff_ack"].petpoojaCancelCompletedAt).toBeNull();
   });
 });

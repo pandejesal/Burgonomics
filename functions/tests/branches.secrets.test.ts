@@ -47,19 +47,37 @@ const { store, writes, db } = vi.hoisted(() => {
 
   const db: any = {
     collection: (name: string) => {
-      const build = (filters: Array<[string, string, any]>): any => {
+      // Faithful orderBy/limit: Firestore `orderBy(field)` EXCLUDES docs
+      // missing the field, and `limit(n)` caps the result. The reverse
+      // lookup's ordered+unordered union exists precisely because of the
+      // exclusion — a no-op orderBy double would hide that defect.
+      const build = (
+        filters: Array<[string, string, any]>,
+        orderedField: string | null = null,
+        limitN: number | null = null
+      ): any => {
         const api: any = {
           doc: (id: string) => docRef(`${name}/${id}`),
-          limit: () => api,
-          orderBy: () => api,
+          limit: (n: number) => build(filters, orderedField, n),
+          orderBy: (field: string) => build(filters, field, limitN),
           startAfter: () => api,
           where: (field: string, op: string, value: any) =>
-            build([...filters, [field, op, value]]),
+            build([...filters, [field, op, value]], orderedField, limitN),
           get: async () => {
-            const docs = [...store.keys()]
+            let paths = [...store.keys()]
               .filter((p) => p.startsWith(`${name}/`) && !p.slice(name.length + 1).includes("/"))
-              .filter((p) => filters.every(([f, , v]) => store.get(p)?.[f] === v))
-              .map((p) => ({ ...docRef(p) }));
+              .filter((p) => filters.every(([f, , v]) => store.get(p)?.[f] === v));
+            if (orderedField) {
+              paths = paths
+                .filter((p) => store.get(p)?.[orderedField] !== undefined)
+                .sort((a, b) =>
+                  String(store.get(a)?.[orderedField]).localeCompare(
+                    String(store.get(b)?.[orderedField])
+                  )
+                );
+            }
+            if (limitN !== null) paths = paths.slice(0, limitN);
+            const docs = paths.map((p) => ({ ...docRef(p) }));
             return { docs, empty: docs.length === 0 };
           },
         };
@@ -104,6 +122,8 @@ import {
   loadBranchSecrets,
   loadPetpoojaStoreId,
   findBranchIdByPetpoojaStoreId,
+  assertPetpoojaStoreIdAvailableForBranch,
+  canonicalOutletBindingPatch,
   extractBranchSecrets,
   branchSecretStripPatch,
   mirrorAndStripBranchSecrets,
@@ -154,6 +174,79 @@ describe("loadBranchSecrets", () => {
     store.set("branches/b1", { petpoojaStoreId: "pp_1" });
     expect((await loadBranchSecrets("b1")).petpoojaStoreId).toBe("pp_1");
   });
+
+  it("coalesces a restId-only canonical doc into the outlet binding (#4a store-only link)", async () => {
+    // The store mirror historically wrote ONLY `petpoojaRestId`; outbound
+    // readers require `petpoojaStoreId`. A restId-only canonical doc must
+    // resolve outbound instead of being discarded as unlinked.
+    store.set("branch_secrets/b1", { petpoojaRestId: "rest_only_1" });
+    const secrets = await loadBranchSecrets("b1");
+    expect(secrets.petpoojaStoreId).toBe("rest_only_1");
+    expect(secrets.petpoojaRestId).toBe("rest_only_1");
+    expect(secrets.source).toBe("branch_secrets");
+    expect(await loadPetpoojaStoreId("b1")).toBe("rest_only_1");
+  });
+
+  it("refuses a canonical doc whose two outlet fields conflict (no guessing, no legacy fallthrough)", async () => {
+    store.set("branch_secrets/b1", { petpoojaStoreId: "pp_a", petpoojaRestId: "pp_b" });
+    store.set("branches/b1", { petpoojaStoreId: "pp_legacy" });
+    const secrets = await loadBranchSecrets("b1");
+    expect(secrets.petpoojaStoreId).toBe("");
+    expect(secrets.source).toBe("none");
+  });
+
+  it("refuses a legacy doc whose two outlet fields conflict", async () => {
+    store.set("branches/b1", { petpoojaStoreId: "pp_a", petpoojaRestId: "pp_b" });
+    const secrets = await loadBranchSecrets("b1");
+    expect(secrets.petpoojaStoreId).toBe("");
+    expect(secrets.source).toBe("none");
+  });
+
+  it("stringifies a finite numeric stored binding (canonical normaliser rule)", async () => {
+    store.set("branch_secrets/b1", { petpoojaStoreId: 5439 });
+    const secrets = await loadBranchSecrets("b1");
+    expect(secrets.petpoojaStoreId).toBe("5439");
+    expect(secrets.source).toBe("branch_secrets");
+  });
+
+  it("treats both fields carrying the SAME value as one canonical binding", async () => {
+    store.set("branch_secrets/b1", { petpoojaStoreId: "pp_same", petpoojaRestId: "pp_same" });
+    const secrets = await loadBranchSecrets("b1");
+    expect(secrets.petpoojaStoreId).toBe("pp_same");
+    expect(secrets.source).toBe("branch_secrets");
+  });
+
+  it("loads a legitimate numeric/alphanumeric ALIAS pair, preferring petpoojaStoreId outbound", async () => {
+    // Vendor alias semantics: numeric restaurant id + alphanumeric
+    // sharing code name ONE outlet. Either field order is valid; the
+    // store id wins the outbound coalesce, both values stay readable
+    // for reverse lookup.
+    store.set("branch_secrets/b1", { petpoojaStoreId: "135148", petpoojaRestId: "dzk8i3gy" });
+    const secrets = await loadBranchSecrets("b1");
+    expect(secrets.petpoojaStoreId).toBe("135148");
+    expect(secrets.petpoojaRestId).toBe("dzk8i3gy");
+    expect(secrets.source).toBe("branch_secrets");
+
+    store.set("branch_secrets/b1", { petpoojaStoreId: "dzk8i3gy", petpoojaRestId: "135148" });
+    const flipped = await loadBranchSecrets("b1");
+    expect(flipped.petpoojaStoreId).toBe("dzk8i3gy");
+    expect(flipped.petpoojaRestId).toBe("135148");
+  });
+
+  it("loads an alias pair from the legacy branch copy too", async () => {
+    store.set("branches/b1", { petpoojaStoreId: 135148, petpoojaRestId: "dzk8i3gy" });
+    const secrets = await loadBranchSecrets("b1");
+    expect(secrets.petpoojaStoreId).toBe("135148");
+    expect(secrets.source).toBe("branches_legacy");
+  });
+
+  it("still refuses a same-form numeric pair differing, with no legacy rescue", async () => {
+    store.set("branch_secrets/b1", { petpoojaStoreId: 135148, petpoojaRestId: 246810 });
+    store.set("branches/b1", { petpoojaStoreId: "pp_legacy" });
+    const secrets = await loadBranchSecrets("b1");
+    expect(secrets.petpoojaStoreId).toBe("");
+    expect(secrets.source).toBe("none");
+  });
 });
 
 describe("findBranchIdByPetpoojaStoreId", () => {
@@ -171,6 +264,59 @@ describe("findBranchIdByPetpoojaStoreId", () => {
     store.set("branches/b1", { petpoojaStoreId: "pp_1" });
     expect(await findBranchIdByPetpoojaStoreId("pp_unknown")).toBeNull();
     expect(await findBranchIdByPetpoojaStoreId("")).toBeNull();
+  });
+
+  it("refuses ambiguity when a branchId-less duplicate hides behind the ordered query", async () => {
+    // Firestore `orderBy("branchId")` excludes docs missing `branchId`:
+    // the ordered shape sees only b_has, so stopping there (the old code)
+    // resolved to an arbitrary branch. The unordered union must surface
+    // b_less too, and the lookup must refuse (null) instead of guessing.
+    store.set("branch_secrets/b_has", { branchId: "b_has", petpoojaStoreId: "pp_dup" });
+    store.set("branch_secrets/b_less", { petpoojaStoreId: "pp_dup" });
+    expect(await findBranchIdByPetpoojaStoreId("pp_dup")).toBeNull();
+  });
+
+  it("refuses ambiguity across the two outlet fields on one rest code", async () => {
+    store.set("branch_secrets/b_one", { branchId: "b_one", petpoojaStoreId: "pp_x" });
+    store.set("branch_secrets/b_two", { branchId: "b_two", petpoojaRestId: "pp_x" });
+    expect(await findBranchIdByPetpoojaStoreId("pp_x")).toBeNull();
+  });
+
+  it("resolves a restId-only canonical binding in reverse", async () => {
+    store.set("branch_secrets/b_rest_only", { petpoojaRestId: "rest_rev_1" });
+    expect(await findBranchIdByPetpoojaStoreId("rest_rev_1")).toBe("b_rest_only");
+  });
+
+  it("resolves NUMERIC-stored bindings in reverse (string and numeric wanted forms)", async () => {
+    store.set("branch_secrets/b_num_store", { petpoojaStoreId: 135148 });
+    store.set("branch_secrets/b_num_rest", { petpoojaRestId: 246810 });
+    expect(await findBranchIdByPetpoojaStoreId("135148")).toBe("b_num_store");
+    expect(await findBranchIdByPetpoojaStoreId(135148)).toBe("b_num_store");
+    expect(await findBranchIdByPetpoojaStoreId("246810")).toBe("b_num_rest");
+  });
+
+  it("resolves BOTH halves of an alias pair in reverse", async () => {
+    store.set("branch_secrets/b_alias", { petpoojaStoreId: "135148", petpoojaRestId: "dzk8i3gy" });
+    expect(await findBranchIdByPetpoojaStoreId("135148")).toBe("b_alias");
+    expect(await findBranchIdByPetpoojaStoreId("dzk8i3gy")).toBe("b_alias");
+  });
+
+  it("refuses ambiguity when the same id is stored as a string on one branch and a number on another", async () => {
+    store.set("branch_secrets/b_str", { petpoojaStoreId: "135148" });
+    store.set("branch_secrets/b_num", { petpoojaStoreId: 135148 });
+    expect(await findBranchIdByPetpoojaStoreId("135148")).toBeNull();
+  });
+
+  it("uniqueness guard sees numeric-stored duplicates and accepts numeric wanted values", async () => {
+    store.set("branch_secrets/b_other", { petpoojaStoreId: 135148 });
+    await expect(assertPetpoojaStoreIdAvailableForBranch("b_mine", "135148")).rejects.toThrow(
+      /already linked to another branch \(b_other\)/
+    );
+    await expect(assertPetpoojaStoreIdAvailableForBranch("b_mine", 135148)).rejects.toThrow(
+      /already linked to another branch \(b_other\)/
+    );
+    await expect(assertPetpoojaStoreIdAvailableForBranch("b_other", "135148")).resolves.toBeUndefined();
+    await expect(assertPetpoojaStoreIdAvailableForBranch("b_mine", "free_code_1")).resolves.toBeUndefined();
   });
 });
 
@@ -193,12 +339,14 @@ describe("mirror and strip", () => {
   });
 
   it("moves the POS fields and DROPS the retired Route account id", async () => {
+    // A legitimate alias pair (numeric id + sharing code) mirrors
+    // verbatim; a same-form differing pair refuses (pinned below).
     const after = {
       name: "Surat",
-      petpoojaStoreId: "pp_1",
-      petpoojaRestId: "rest_1",
+      petpoojaStoreId: "135148",
+      petpoojaRestId: "dzk8i3gy",
       petpooja: { appKey: "k" },
-      restIDs: ["pp_1"],
+      restIDs: ["135148"],
       razorpayAccountId: "acc_retired_1",
     };
     const result = await mirrorAndStripBranchSecrets("b1", null, after);
@@ -209,8 +357,10 @@ describe("mirror and strip", () => {
       "restIDs",
     ]);
     const secret = store.get(`${BRANCH_SECRETS}/b1`);
-    expect(secret.petpoojaStoreId).toBe("pp_1");
-    expect(secret.petpoojaRestId).toBe("rest_1");
+    expect(secret.petpoojaStoreId).toBe("135148");
+    expect(secret.petpoojaRestId).toBe("dzk8i3gy");
+    // The mirrored pair is loadable and outbound-preferring.
+    expect((await loadBranchSecrets("b1")).petpoojaStoreId).toBe("135148");
     expect(secret.petpooja).toEqual({ appKey: "k" });
     // Retired with Route: it must not be carried over, and never re-planted.
     expect(secret.razorpayAccountId).toBeUndefined();
@@ -218,9 +368,12 @@ describe("mirror and strip", () => {
   });
 
   it("mirrors and strips a legacy branch petpoojaRestId, then reads it canonically", async () => {
+    // Both fields carry the one canonical outlet code (the #4a shape the
+    // mirror now writes); differing values are a refused conflict, pinned
+    // in the loader tests above.
     store.set("branches/b_rest", {
       name: "Surat",
-      petpoojaStoreId: "pp_1",
+      petpoojaStoreId: "rest_legacy_1",
       petpoojaRestId: "rest_legacy_1",
     });
     const result = await mirrorAndStripBranchSecrets(
@@ -259,6 +412,114 @@ describe("mirror and strip", () => {
     store.set("branch_secrets/b1", { petpoojaStoreId: "pp_1" });
     await mirrorAndStripBranchSecrets("b1", { name: "Surat" }, null);
     expect(store.has("branch_secrets/b1")).toBe(false);
+  });
+
+  it("REFUSES a both-fields same-form conflict before any write or strip (branch copy not lost)", async () => {
+    store.set("branches/b1", { name: "Surat", petpoojaStoreId: "pp_a", petpoojaRestId: "pp_b" });
+    await expect(
+      mirrorAndStripBranchSecrets("b1", null, store.get("branches/b1"))
+    ).rejects.toThrow(/Conflicting Petpooja outlet binding/);
+    expect(writes).toHaveLength(0);
+    expect(store.has(`${BRANCH_SECRETS}/b1`)).toBe(false);
+    // Not stripped: ops still sees (and can reconcile) the branch copy.
+    expect(store.get("branches/b1")).toMatchObject({
+      petpoojaStoreId: "pp_a",
+      petpoojaRestId: "pp_b",
+    });
+  });
+
+  it("REFUSES a single-field update conflicting same-form with a stale sibling, writing nothing", async () => {
+    // The merge-leaves-stale-sibling shape: canonical holds only the old
+    // store id; the branch carries only a new same-form rest id.
+    store.set(`${BRANCH_SECRETS}/b1`, { petpoojaStoreId: "old_alpha" });
+    store.set("branches/b1", { name: "Surat", petpoojaRestId: "new_alpha" });
+    await expect(
+      mirrorAndStripBranchSecrets("b1", null, store.get("branches/b1"))
+    ).rejects.toThrow(/Conflicting Petpooja outlet binding/);
+    expect(writes).toHaveLength(0);
+    expect(store.get(`${BRANCH_SECRETS}/b1`)).toEqual({ petpoojaStoreId: "old_alpha" });
+    expect(store.get("branches/b1")).toMatchObject({ petpoojaRestId: "new_alpha" });
+  });
+
+  it("resets BOTH fields on a single-field rotation over an equal canonical pair", async () => {
+    store.set(`${BRANCH_SECRETS}/b1`, { petpoojaStoreId: "old_alpha", petpoojaRestId: "old_alpha" });
+    store.set("branches/b1", { name: "Surat", petpoojaRestId: "new_alpha" });
+    const result = await mirrorAndStripBranchSecrets("b1", null, store.get("branches/b1"));
+    expect(result.mirrored.sort()).toEqual(["petpoojaRestId", "petpoojaStoreId"]);
+    expect(store.get(`${BRANCH_SECRETS}/b1`)).toMatchObject({
+      petpoojaStoreId: "new_alpha",
+      petpoojaRestId: "new_alpha",
+    });
+    expect(store.get("branches/b1").petpoojaRestId).toBeUndefined();
+    expect((await loadBranchSecrets("b1")).petpoojaStoreId).toBe("new_alpha");
+  });
+
+  it("preserves an existing alias sibling on a single-field alias update", async () => {
+    store.set(`${BRANCH_SECRETS}/b1`, { petpoojaStoreId: "135148", petpoojaRestId: "oldcode1" });
+    store.set("branches/b1", { name: "Surat", petpoojaRestId: "dzk8i3gy" });
+    await mirrorAndStripBranchSecrets("b1", null, store.get("branches/b1"));
+    expect(store.get(`${BRANCH_SECRETS}/b1`)).toMatchObject({
+      petpoojaStoreId: "135148",
+      petpoojaRestId: "dzk8i3gy",
+    });
+    expect((await loadBranchSecrets("b1")).petpoojaStoreId).toBe("135148");
+  });
+
+  it("coerces a numeric carried binding to strings on both canonical fields", async () => {
+    store.set("branches/b1", { name: "Surat", petpoojaStoreId: 135148 });
+    await mirrorAndStripBranchSecrets("b1", null, store.get("branches/b1"));
+    const secret = store.get(`${BRANCH_SECRETS}/b1`);
+    expect(secret.petpoojaStoreId).toBe("135148");
+    expect(typeof secret.petpoojaStoreId).toBe("string");
+    expect(secret.petpoojaRestId).toBe("135148");
+    expect((await loadBranchSecrets("b1")).petpoojaStoreId).toBe("135148");
+  });
+
+  it("runs the uniqueness check through a caller-supplied reader (tx-aware) and refuses before stripping", async () => {
+    store.set("branch_secrets/b_other", { petpoojaStoreId: 135148 });
+    store.set("branches/b1", { name: "Surat", petpoojaStoreId: "135148" });
+    const readerQueries: unknown[] = [];
+    const reader = {
+      get: async (target: any) => {
+        if (!target?.path) readerQueries.push(target);
+        return target.get();
+      },
+    };
+    await expect(
+      mirrorAndStripBranchSecrets("b1", null, store.get("branches/b1"), { reader })
+    ).rejects.toThrow(/already linked to another branch \(b_other\)/);
+    expect(readerQueries.length).toBeGreaterThan(0);
+    expect(writes).toHaveLength(0);
+    expect(store.get("branches/b1")).toMatchObject({ petpoojaStoreId: "135148" });
+  });
+});
+
+describe("canonicalOutletBindingPatch (pure)", () => {
+  it("accepts equal and alias pairs, rejects same-form pairs", () => {
+    expect(canonicalOutletBindingPatch("pp_same", "pp_same", "", "")).toEqual({
+      petpoojaStoreId: "pp_same",
+      petpoojaRestId: "pp_same",
+    });
+    expect(canonicalOutletBindingPatch(135148, "dzk8i3gy", "", "")).toEqual({
+      petpoojaStoreId: "135148",
+      petpoojaRestId: "dzk8i3gy",
+    });
+    expect(() => canonicalOutletBindingPatch("pp_a", "pp_b", "", "")).toThrow(/Conflicting/);
+    expect(() => canonicalOutletBindingPatch("135148", "246810", "", "")).toThrow(/Conflicting/);
+  });
+
+  it("single-field: resets both when no sibling, preserves alias sibling, refuses stale same-form sibling", () => {
+    expect(canonicalOutletBindingPatch("", "rest_new", "", "")).toEqual({
+      petpoojaStoreId: "rest_new",
+      petpoojaRestId: "rest_new",
+    });
+    expect(canonicalOutletBindingPatch("", "dzk8i3gy", "135148", "oldcode1")).toEqual({
+      petpoojaRestId: "dzk8i3gy",
+    });
+    expect(() => canonicalOutletBindingPatch("", "new_alpha", "old_alpha", "")).toThrow(
+      /Conflicting/
+    );
+    expect(canonicalOutletBindingPatch("", "", "old_alpha", "old_alpha")).toEqual({});
   });
 });
 

@@ -201,6 +201,11 @@ function seedOrder(id: string, extra: Record<string, any> = {}) {
     deliveryAddress: { lat: DROP.lat, lng: DROP.lng },
     items: [{ id: "l1", petpoojaItemId: "101", name: "Burger", price: 235, quantity: 1 }],
     pricing: {
+      // New-model (ex-GST) order: carries the pricing engine's exclusive stamp,
+      // so the KOT adds the food GST the customer was charged. A legacy row
+      // (no taxModel) is GST-inclusive by definition.
+      taxModel: "exclusive",
+      taxInclusive: false,
       foodSubtotal: 235,
       gst: 11.19,
       packagingFee: 15,
@@ -262,6 +267,7 @@ beforeEach(() => {
   savedDocs["products/l1"] = {
     id: "l1",
     branchId: BRANCH,
+    name: "Burger",
     price: 235,
     inStock: true,
     petpoojaItemId: "101",

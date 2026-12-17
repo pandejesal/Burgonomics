@@ -1,7 +1,12 @@
 import { db } from "../../core/firebase";
 import { FieldValue } from "firebase-admin/firestore";
 import * as logger from "firebase-functions/logger";
-import { getPetpoojaConfig, isPetpoojaEnabled } from "./client";
+import { assertLivePetpoojaContext, isDeclaredProduction } from "../../config/env";
+import {
+  getPetpoojaConfig,
+  isPetpoojaEnabled,
+  PetpoojaNotConfiguredError,
+} from "./client";
 import {
   buildPosCancelRequestBody,
   posCancelReasonText,
@@ -15,7 +20,7 @@ import {
 } from "./retryBackoff";
 import { dispatchFCM } from "../notifications/fcm.service";
 import { processPendingPosCancelSideEffects } from "./cancelSideEffectsObligation";
-import { loadBranchSecrets } from "../branches/branchSecrets";
+import { loadBranchSecretsOutcome } from "../branches/branchSecrets";
 
 /**
  * Petpooja "Update Order Status" — the CANCEL half of the POS bridge.
@@ -90,8 +95,34 @@ export const PETPOOJA_CANCEL_OPEN_STATUSES = ["pending", "pending_retry", "proce
 const CANCEL_SCAN_LIMIT = 100;
 
 /**
+ * Lane scans PAGE (100 rows at a time, `__name__` order + startAfter cursor)
+ * until they have collected a full tick's worth of actionable (due or
+ * budget-exhausted) rows, so >100 not-yet-due rows fetched first can no
+ * longer starve due cancels behind them. The page cap bounds read
+ * amplification per tick; collected rows leave the lane when processed, so
+ * progress is guaranteed across ticks.
+ */
+const CANCEL_SCAN_MAX_PAGES = 20;
+
+/**
+ * Tick budget: the cancel schedule (index.ts `retryPetpoojaOrderCancels`)
+ * allows 540s. Stop starting new pages/rows after this much wall time and
+ * return the counts completed, leaving the rest for the next tick instead of
+ * being killed mid-send.
+ */
+export const PETPOOJA_CANCEL_TICK_BUDGET_MS = 8 * 60 * 1000;
+
+/** Persistent per-lane keyset cursor (scheduler-owned, loss is harmless). */
+const CANCEL_SCAN_CURSOR_COLLECTION = "scheduler_locks";
+const CANCEL_SCAN_CURSOR_PREFIX = "petpooja-cancel-scan-";
+
+/** Bounded retry of durable cancel-alert markers per tick. */
+const CANCEL_ALERT_RETRY_LIMIT = 20;
+
+/**
  * Recorded states. `cancelled` / `not_pushed` / `failed` /
- * `blocked_configuration` are terminal: nothing is ever sent again.
+ * `blocked_configuration` / `pos_originated` are terminal: nothing is ever
+ * sent again.
  */
 export type PosCancelStatus =
   | "pending"
@@ -100,7 +131,10 @@ export type PosCancelStatus =
   | "cancelled"
   | "not_pushed"
   | "failed"
-  | "blocked_configuration";
+  | "blocked_configuration"
+  // The POS itself cancelled the order (POS-originated webhook/obligation).
+  // No outbound cancel POST may ever be sent for it.
+  | "pos_originated";
 
 /** What one call to `requestPetpoojaOrderCancel` achieved. */
 export type PosCancelOutcome =
@@ -118,7 +152,9 @@ export type PosCancelOutcome =
   | "disabled"
   | "missing"
   | "unsupported"
-  | "not_cancelled";
+  | "not_cancelled"
+  // The POS already cancelled this order (POS-originated); no outbound call.
+  | "skipped_pos_originated";
 
 const TERMINAL_STATUSES: ReadonlySet<string> = new Set([
   "cancelled",
@@ -129,6 +165,7 @@ const TERMINAL_STATUSES: ReadonlySet<string> = new Set([
   // stored or echoed). Retrying cannot resolve it; a human must cancel in the
   // Petpooja dashboard. Terminal so the retry budget is not burned.
   "manual_required",
+  "pos_originated",
 ]);
 
 /** Numeric-first read: a serverTimestamp sentinel must not read as 0. */
@@ -217,14 +254,30 @@ export function planPetpoojaOrderCancel(
   order: any,
   nowMs: number = Date.now()
 ): PosCancelDecision {
+  // A marker-bearing `processing` row is NOT an in-flight push: the POS
+  // acceptance marker is already durable, but the status write that should
+  // have flipped `petpoojaStatus` to synced never landed (the push scheduler
+  // skips marker-bearing stale processing rows). Defying the push metadata
+  // forever would deadlock the cancel obligation; treat the recorded marker
+  // as proof the POS holds the ticket and let the cancel proceed.
+  const hasAcceptanceMarker =
+    Boolean(order?.petpoojaOrderId) || order?.petpoojaAcceptedNoId === true;
   // DEFER FIRST, BEFORE ELIGIBILITY. A push that is still in flight has not
   // written its POS fact yet, so this snapshot cannot prove the order is
   // absent from the POS — judging it ineligible here would record `not_pushed`
   // and race the acceptance write, leaving a live order in the kitchen.
-  if (String(order?.petpoojaStatus || "") === "processing") {
-    return { kind: "defer", reason: "KOT push in flight (petpoojaStatus=processing)" };
+  const processing = String(order?.petpoojaStatus || "") === "processing";
+  const livePushClaim = pushClaimIsLive(order, nowMs);
+  if (processing) {
+    // Marker-bearing stale processing row: the POS already has the ticket and
+    // the push lease is no longer live — recover by proceeding, never defer
+    // forever. A marker with a LIVE push lease still defers until the lease
+    // settles/expires.
+    if (!hasAcceptanceMarker || livePushClaim) {
+      return { kind: "defer", reason: "KOT push in flight (petpoojaStatus=processing)" };
+    }
   }
-  if (pushClaimIsLive(order, nowMs)) {
+  if (livePushClaim && !(processing && hasAcceptanceMarker)) {
     return { kind: "defer", reason: "KOT push lease is live" };
   }
   if (!isPosCancelEligible(order)) {
@@ -239,12 +292,159 @@ export function planPetpoojaOrderCancel(
 export { posCancelReasonText, readPosCancelAck, buildPosCancelRequestBody } from "./cancelPayload";
 export type { PosCancelAck } from "./cancelPayload";
 
+interface PosCancelVendorMeta {
+  vendorErrorCode?: string;
+  httpStatus?: number;
+  vendorMessage?: string;
+}
+
 class PosCancelBlockedConfigurationError extends Error {
   readonly petpoojaCancelBlockedConfiguration = true;
-  constructor(message: string) {
+  readonly vendorErrorCode?: string;
+  readonly httpStatus?: number;
+  readonly vendorMessage?: string;
+  constructor(message: string, meta: PosCancelVendorMeta = {}) {
     super(message);
     this.name = "PosCancelBlockedConfigurationError";
+    this.vendorErrorCode = meta.vendorErrorCode;
+    this.httpStatus = meta.httpStatus;
+    this.vendorMessage = meta.vendorMessage;
   }
+}
+
+/**
+ * Non-OK / refused vendor answer that remains retryable (5xx, timeout-shaped
+ * statuses, unreadable bodies, 200 refusal). Carries the parsed vendor error
+ * code/message so `recordCancelFailure` can persist them for audit instead of
+ * discarding the response body.
+ */
+class PosCancelVendorHttpError extends Error {
+  readonly httpStatus?: number;
+  readonly vendorErrorCode?: string;
+  readonly vendorMessage?: string;
+  constructor(message: string, meta: PosCancelVendorMeta = {}) {
+    super(message);
+    this.name = "PosCancelVendorHttpError";
+    this.httpStatus = meta.httpStatus;
+    this.vendorErrorCode = meta.vendorErrorCode;
+    this.vendorMessage = meta.vendorMessage;
+  }
+}
+
+/**
+ * A DETERMINISTICALLY contradictory acknowledgement: the vendor claimed
+ * success (or refused with a success status) while also carrying a failure
+ * code/status veto (`readPosCancelAck` flags these `contradictory: true`).
+ * Re-POSTing would only re-elicit the same contradiction, so the caller
+ * parks the row `manual_required` and alerts immediately — it must NOT burn
+ * the ~75-minute retry budget silently. Transport failures (HTTP 5xx,
+ * unreadable bodies) stay generic errors and remain retryable.
+ */
+class PosCancelContradictoryAckError extends Error {
+  readonly petpoojaCancelContradictoryAck = true;
+  readonly ack: PosCancelAck;
+  constructor(ack: PosCancelAck) {
+    super(
+      `Petpooja cancel contradictory acknowledgement: ${ack.message}`.slice(0, 300)
+    );
+    this.name = "PosCancelContradictoryAckError";
+    this.ack = ack;
+  }
+}
+
+async function capturePosCancelSnapshot(
+  snapshot: any,
+  options?: { snapshotId?: string }
+): Promise<void> {
+  try {
+    const { captureErrorSnapshot } = await import("../../core/errors");
+    await captureErrorSnapshot(snapshot, options);
+  } catch (err: any) {
+    // Snapshotting is best-effort, but a failed snapshot must never be silent.
+    logger.error(
+      "[Petpooja Cancel] failed to capture error snapshot:",
+      err?.message || err
+    );
+  }
+}
+
+function sanitizeCancelAuditToken(value: unknown, maxChars: number): string {
+  return String(value ?? "")
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, "")
+    .trim()
+    .slice(0, maxChars);
+}
+
+/**
+ * Parse a non-OK vendor body without assuming JSON: returns a bounded,
+ * sanitized error code + message (+ raw snippet fallback) for audit/state.
+ */
+async function parseCancelErrorResponse(response: any): Promise<{
+  vendorCode: string;
+  vendorMessage: string;
+  rawSnippet: string;
+}> {
+  let raw = "";
+  try {
+    if (response && typeof response.text === "function") {
+      raw = await response.text();
+    } else if (response && typeof response.json === "function") {
+      raw = JSON.stringify(await response.json());
+    }
+  } catch {
+    raw = "";
+  }
+  const rawSnippet = sanitizeCancelAuditToken(raw, 200);
+  if (!raw) return { vendorCode: "", vendorMessage: "", rawSnippet: "" };
+  let parsed: any = null;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    parsed = null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { vendorCode: "", vendorMessage: rawSnippet, rawSnippet };
+  }
+  let vendorCode = "";
+  const codeCandidates = [
+    parsed.errorCode,
+    parsed.error_code,
+    parsed.code,
+    parsed.error && typeof parsed.error === "object" ? parsed.error.code : undefined,
+  ];
+  for (const candidate of codeCandidates) {
+    if (candidate === undefined || candidate === null) continue;
+    const token = sanitizeCancelAuditToken(candidate, 48);
+    if (token && token !== "0" && token !== "200") {
+      vendorCode = token;
+      break;
+    }
+  }
+  let vendorMessage = "";
+  const messageCandidates = [
+    parsed.message,
+    parsed.error_message,
+    parsed.error && typeof parsed.error === "object" ? parsed.error.message : undefined,
+    typeof parsed.error === "string" ? parsed.error : undefined,
+    parsed.detail,
+  ];
+  for (const candidate of messageCandidates) {
+    if (typeof candidate === "string" && candidate.trim()) {
+      vendorMessage = sanitizeCancelAuditToken(candidate, 200);
+      break;
+    }
+  }
+  if (!vendorMessage && !vendorCode) vendorMessage = rawSnippet;
+  return { vendorCode, vendorMessage, rawSnippet };
+}
+
+function strictPetpoojaRuntime(): boolean {
+  const raw = String(process.env.BURGONOMICS_ENV || "")
+    .trim()
+    .toLowerCase();
+  if (raw === "staging" || raw === "production") return true;
+  if (raw === "dev") return false;
+  return isDeclaredProduction();
 }
 
 /**
@@ -262,6 +462,17 @@ async function postPosCancel(
   order: any,
   reason?: string
 ): Promise<{ ack: PosCancelAck; sentRestId: string }> {
+  // ZERO-MOCK runtime gate: in a declared-production process the mock flag
+  // must never turn a cancel into a phantom operation. Refuse terminally (a
+  // configuration fault, not a retryable vendor failure).
+  try {
+    assertLivePetpoojaContext(`POS cancel for order ${orderId}`);
+  } catch (err: any) {
+    throw new PosCancelBlockedConfigurationError(
+      String(err?.message || err).slice(0, 300),
+      { vendorErrorCode: "MOCK_PETPOOJA_POS_IN_PRODUCTION" }
+    );
+  }
   const branchId = typeof order?.branchId === "string" ? order.branchId : "";
   if (!branchId) {
     throw new PosCancelBlockedConfigurationError(
@@ -269,27 +480,102 @@ async function postPosCancel(
     );
   }
   // SEC-11: the outlet binding lives in `branch_secrets/{branchId}` (brand-only
-  // rules); `branches` is the legacy fallback until the migration is applied.
-  const secrets = await loadBranchSecrets(branchId);
-  let restId = secrets.petpoojaStoreId;
-  if (!restId) {
-    const branchSnap = await db.collection("branches").doc(branchId).get();
-    restId = branchSnap.exists
-      ? ((branchSnap.data() as any)?.petpoojaStoreId as string | undefined) || ""
-      : "";
+  // rules). The ONLY legacy read is inside the loader itself (non-strict mode,
+  // alerted); in strict mode a `branches.petpoojaStoreId`-only outlet is
+  // blocked below instead of cancelling at a stale outlet.
+  let loaderOutcome;
+  try {
+    loaderOutcome = await loadBranchSecretsOutcome(branchId);
+  } catch (err: any) {
+    const code = sanitizeCancelAuditToken(err?.code || "READ_ERROR", 64);
+    await capturePosCancelSnapshot({
+      source: "petpooja",
+      severity: "high",
+      message: `POS cancel for order ${orderId} paused: branch_secrets read threw (code ${code}) — will retry instead of blocking configuration`,
+      orderId,
+      branchId,
+      context: { reason: "branch_secrets_read_failed", errorCode: code },
+    });
+    throw new PosCancelVendorHttpError(
+      `Petpooja cancel temporary branch_secrets read failure (${code}) — retryable`,
+      { vendorErrorCode: code }
+    );
   }
+  if (!loaderOutcome.ok) {
+    await capturePosCancelSnapshot({
+      source: "petpooja",
+      severity: "high",
+      message: `POS cancel for order ${orderId} paused: branch_secrets read failed at ${loaderOutcome.collection} (code ${loaderOutcome.code}) — will retry instead of blocking configuration`,
+      orderId,
+      branchId,
+      context: {
+        reason: "branch_secrets_read_failed",
+        errorCode: loaderOutcome.code,
+        collection: loaderOutcome.collection,
+        failureKinds: loaderOutcome.failures.map((f) => f.kind),
+      },
+    });
+    throw new PosCancelVendorHttpError(
+      `Petpooja cancel temporary branch_secrets read failure (${loaderOutcome.code}) — retryable`,
+      { vendorErrorCode: loaderOutcome.code }
+    );
+  }
+  const restId = loaderOutcome.secrets.petpoojaStoreId;
   if (!restId) {
     // Fail closed and loud: cancelling at the wrong outlet (or at a guessed
     // one) would close somebody else's order. Not retryable — the mapping is
     // an ops task.
+    const conflict = loaderOutcome.conflictingBinding === true;
     throw new PosCancelBlockedConfigurationError(
-      `Branch ${branchId} has no linked Petpooja outlet (branch_secrets.petpoojaStoreId) — cannot cancel order ${orderId} at the POS`
+      conflict
+        ? `Branch ${branchId} has conflicting Petpooja outlet bindings (branch_secrets.petpoojaStoreId/petpoojaRestId) — cannot cancel order ${orderId} at the POS`
+        : `Branch ${branchId} has no linked Petpooja outlet (branch_secrets.petpoojaStoreId) — cannot cancel order ${orderId} at the POS`,
+      { vendorErrorCode: conflict ? "CONFLICTING_OUTLET_BINDING" : "UNLINKED_OUTLET" }
     );
   }
 
-  const config = getPetpoojaConfig();
+  let config;
+  try {
+    config = getPetpoojaConfig("cancel");
+  } catch (err: any) {
+    if (
+      err instanceof PetpoojaNotConfiguredError ||
+      err?.code === "PETPOOJA_NOT_CONFIGURED" ||
+      /PETPOOJA_NOT_CONFIGURED/.test(String(err?.message || ""))
+    ) {
+      throw new PosCancelBlockedConfigurationError(
+        String(err?.message || err).slice(0, 300),
+        { vendorErrorCode: "PETPOOJA_NOT_CONFIGURED" }
+      );
+    }
+    throw err;
+  }
+  if (!String(config.cancelUrl || "").trim()) {
+    throw new PosCancelBlockedConfigurationError(
+      `PETPOOJA_NOT_CONFIGURED: PETPOOJA_CANCEL_URL unset — cannot cancel order ${orderId}`,
+      { vendorErrorCode: "PETPOOJA_NOT_CONFIGURED" }
+    );
+  }
+  const creds = [config.appKey, config.appSecret, config.accessToken].map((v) =>
+    String(v || "").trim()
+  );
+  const anyCredential = creds.some(Boolean);
+  const allCredentials = creds.every(Boolean);
+  // Preserve hermetic test/dev semantics where all credentials are stubbed
+  // empty; a strict process (staging/production) or a PARTIALLY configured
+  // credential trio is a deterministic configuration block, never a retry burn.
+  if ((strictPetpoojaRuntime() && !allCredentials) || (anyCredential && !allCredentials)) {
+    throw new PosCancelBlockedConfigurationError(
+      `PETPOOJA_NOT_CONFIGURED: Petpooja cancel credentials incomplete (APP_KEY/APP_SECRET/ACCESS_TOKEN) — cannot cancel order ${orderId}`,
+      { vendorErrorCode: "PETPOOJA_NOT_CONFIGURED" }
+    );
+  }
+
   const response = await fetch(config.cancelUrl, {
     method: "POST",
+    // Credentials ride in headers/body: a redirect must never be followed
+    // (it could replay them at a different origin). Surface it as an error.
+    redirect: "error",
     // A hung gateway must not hold the function until the platform timeout.
     signal: AbortSignal.timeout(15_000),
     headers: {
@@ -318,7 +604,26 @@ async function postPosCancel(
   });
 
   if (!response.ok) {
-    throw new Error(`Petpooja cancel HTTP ${response.status ?? "(no status)"}`);
+    const status = Number(response.status) || 0;
+    const parsedError = await parseCancelErrorResponse(response);
+    const message = (
+      `Petpooja cancel HTTP ${response.status ?? "(no status)"}` +
+      (parsedError.vendorCode ? ` [${parsedError.vendorCode}]` : "") +
+      (parsedError.vendorMessage ? `: ${parsedError.vendorMessage}` : "")
+    ).slice(0, 300);
+    const meta: PosCancelVendorMeta = {
+      httpStatus: status > 0 ? status : undefined,
+      vendorErrorCode: parsedError.vendorCode || undefined,
+      vendorMessage: parsedError.vendorMessage || undefined,
+    };
+    // 4xx (except timeout/rate-limit shapes) and auth failures are
+    // deterministic configuration/credentials/request faults: park terminally
+    // so the 75-minute budget is not burned re-POSTing the same rejection.
+    // 5xx, 408/429 and transport errors stay retryable.
+    if (status >= 400 && status < 500 && status !== 408 && status !== 429) {
+      throw new PosCancelBlockedConfigurationError(message, meta);
+    }
+    throw new PosCancelVendorHttpError(message, meta);
   }
   let body: any;
   try {
@@ -326,13 +631,28 @@ async function postPosCancel(
   } catch (err: any) {
     // A cancel retry is safe (see the header), so an unreadable body is a
     // retryable failure rather than a reconciliation park.
-    throw new Error(
-      `Petpooja cancel answered HTTP ${response.status ?? 200} with an unreadable body (${err?.message || err})`
+    throw new PosCancelVendorHttpError(
+      `Petpooja cancel answered HTTP ${response.status ?? 200} with an unreadable body (${err?.message || err})`.slice(
+        0,
+        300
+      ),
+      { httpStatus: Number(response.status) || undefined }
     );
   }
   const ack = readPosCancelAck(body);
   if (!ack.ok) {
-    throw new Error(`Petpooja cancel refused: ${ack.message}`.slice(0, 300));
+    if (ack.contradictory) throw new PosCancelContradictoryAckError(ack);
+    throw new PosCancelVendorHttpError(
+      `Petpooja cancel refused${ack.vendorCode ? ` [${ack.vendorCode}]` : ""}: ${ack.message}`.slice(
+        0,
+        300
+      ),
+      {
+        httpStatus: Number(response.status) || undefined,
+        vendorErrorCode: ack.vendorCode,
+        vendorMessage: ack.message || undefined,
+      }
+    );
   }
   // Carry the outlet we actually addressed so the ack can be bound to it: the
   // vendor echoes `restID` without validating it.
@@ -341,6 +661,62 @@ async function postPosCancel(
 
 function cancelReasonClass(reason?: string): string {
   if (reason === "staff_cancelled" || reason === "payment_not_completed") return reason;
+  return "order_cancelled";
+}
+
+/**
+ * Resolve the REAL cancellation class from the order facts when available,
+ * rather than trusting the caller's legacy hard-coded `"order_cancelled"`:
+ *   - `payment_not_completed` — unpaid expiry stamps this exact
+ *     `cancellationReason` / `payment.failureReason`;
+ *   - `staff_cancelled` — a staff-initiated cancel (requestedBy is neither
+ *     `customer:{uid}`, nor a system/POS marker);
+ *   - `order_cancelled` — customer/system cancels and the safe default.
+ * Explicit specific classes and already-persisted specific classes are
+ * preserved; a persisted generic `"order_cancelled"` is refined by facts so a
+ * direct-claim retry reproduces the same vendor wording as the first attempt.
+ */
+function resolveCancelReasonClass(
+  order: any,
+  incomingReason?: string,
+  incomingRequestedBy?: string
+): string {
+  const requestedBy = String(
+    order?.petpoojaCancelRequestedBy || incomingRequestedBy || ""
+  )
+    .trim()
+    .toLowerCase();
+  const customerInitiated = requestedBy.startsWith("customer:");
+  const cancellationReason = String(order?.cancellationReason || "").trim().toLowerCase();
+  const paymentFailure = String(
+    order?.payment?.failureReason || order?.paymentFailureReason || ""
+  )
+    .trim()
+    .toLowerCase();
+  // A customer's free-text cancellation reason is untrusted input and must not
+  // spoof an internal class by literally typing "payment_not_completed".
+  if (
+    !customerInitiated &&
+    (cancellationReason === "payment_not_completed" ||
+      paymentFailure === "payment_not_completed")
+  ) {
+    return "payment_not_completed";
+  }
+  const explicitClass = cancelReasonClass(incomingReason);
+  if (explicitClass === "payment_not_completed" || explicitClass === "staff_cancelled") {
+    return explicitClass;
+  }
+  const storedClass = cancelReasonClass(order?.petpoojaCancelReasonClass);
+  if (storedClass === "payment_not_completed" || storedClass === "staff_cancelled") {
+    return storedClass;
+  }
+  const systemLike =
+    !requestedBy ||
+    requestedBy === "system" ||
+    requestedBy === "petpooja" ||
+    requestedBy === "pos" ||
+    requestedBy === "auto";
+  if (!customerInitiated && !systemLike) return "staff_cancelled";
   return "order_cancelled";
 }
 
@@ -392,8 +768,71 @@ function cancelledPatch(ack: PosCancelAck) {
     petpoojaCancelClaimedAt: null,
     petpoojaCancelNextRetryAtMs: null,
     lastPetpoojaCancelError: null,
+    lastPetpoojaCancelErrorCode: null,
+    lastPetpoojaCancelHttpStatus: null,
+    lastPetpoojaCancelVendorMessage: null,
     updatedAt: FieldValue.serverTimestamp(),
   };
+}
+
+/** Persist parsed vendor error metadata alongside the human-readable error. */
+function cancelErrorAuditFields(err: any): Record<string, any> {
+  const codeRaw = err?.vendorErrorCode ?? err?.vendorCode;
+  const httpRaw = Number(err?.httpStatus);
+  const vendorMessage = err?.vendorMessage;
+  return {
+    lastPetpoojaCancelErrorCode:
+      codeRaw !== undefined && codeRaw !== null && String(codeRaw).trim()
+        ? sanitizeCancelAuditToken(codeRaw, 64)
+        : null,
+    lastPetpoojaCancelHttpStatus:
+      Number.isFinite(httpRaw) && httpRaw > 0 ? Math.floor(httpRaw) : null,
+    lastPetpoojaCancelVendorMessage:
+      vendorMessage !== undefined && vendorMessage !== null && String(vendorMessage).trim()
+        ? sanitizeCancelAuditToken(vendorMessage, 200)
+        : null,
+  };
+}
+
+/**
+ * Pure retirement patch for a POS-originated cancellation. Exported so the
+ * inbound POS-cancel transaction (item86ingSync.ts, outside this lane) can
+ * retire any pending outbound cancel intent in the SAME transaction that
+ * writes the POS cancel; the claim/worker path also self-heals by reading the
+ * durable `petpoojaCancelSideEffectObligations/pcs_{orderId}` marker.
+ */
+export const POS_ORIGINATED_CANCEL_STATUS = "pos_originated";
+export function posOriginatedCancelRetirementPatch(reason?: string): Record<string, any> {
+  return {
+    petpoojaCancelStatus: POS_ORIGINATED_CANCEL_STATUS,
+    petpoojaCancelSkippedReason: (
+      reason ||
+      "Order was cancelled at the Petpooja POS (POS-originated) — no outbound cancel is needed"
+    ).slice(0, 300),
+    petpoojaCancelClaimedAt: null,
+    petpoojaCancelNextRetryAtMs: null,
+    // Clear any durable branch-alert retry marker: the POS already closed
+    // this ticket, so a leftover `petpoojaCancelAlertPending: true` would
+    // leave the alert-retry lane paging the branch to hand-cancel an order
+    // that no longer needs hand-cancelling.
+    petpoojaCancelAlertPending: false,
+    petpoojaCancelAlertMessage: null,
+    petpoojaCancelAlertLastError: null,
+    petpoojaCancelAlertLastAttemptAtMs: null,
+    petpoojaCancelAlertAttempts: 0,
+    updatedAt: FieldValue.serverTimestamp(),
+  };
+}
+
+function isPosOriginatedCancelObligation(data: any): boolean {
+  if (!data || typeof data !== "object") return false;
+  if (String(data.type || "") === "pos_originated_cancel") return true;
+  const status = String(data.status || "");
+  return (
+    typeof data.orderId === "string" &&
+    data.orderId.length > 0 &&
+    (status === "pending" || status === "processing" || status === "done")
+  );
 }
 
 /**
@@ -409,10 +848,23 @@ function manualRequiredPatch(ack: PosCancelAck, reason?: string) {
   const detail = reason
     ? `POS acknowledged the cancel but ${reason} — cancel this ticket in Petpooja by hand`
     : "POS acknowledged the cancel without an order id — cancel this ticket in Petpooja by hand; the ack cannot prove which ticket closed";
+  // Explicit safe patch — deliberately NOT built from cancelledPatch(): a
+  // manual_required row was NOT completed at the POS, so it must not gain
+  // petpoojaCancelCompletedAt, and the ack's POS id must not be recorded as
+  // this ticket's cancel id (it may name another ticket). Those two fields
+  // are nulled EXPLICITLY (not merely omitted): under the caller's merge
+  // write an omitted field would let a stale legacy completion stamp / POS
+  // id from an earlier lifecycle survive on a row that was never completed.
+  // petpoojaOrderId / lastPetpoojaCancelError are still left untouched.
   return {
-    ...cancelledPatch(ack),
     petpoojaCancelStatus: "manual_required",
+    petpoojaCancelAckMessage: ack.message.slice(0, 200),
     petpoojaCancelSkippedReason: detail.slice(0, 300),
+    petpoojaCancelCompletedAt: null,
+    petpoojaCancelPosOrderId: null,
+    petpoojaCancelClaimedAt: null,
+    petpoojaCancelNextRetryAtMs: null,
+    updatedAt: FieldValue.serverTimestamp(),
   };
 }
 
@@ -432,11 +884,12 @@ export async function recordPosCancelSuccessIfOwned(
   ack: PosCancelAck,
   claimedAtMs: number,
   sentRestId: string = ""
-): Promise<"recorded" | "manual_required" | "skipped"> {
+): Promise<"recorded" | "manual_required" | "skipped" | "write_error"> {
   const ref = db.collection("orders").doc(orderId);
   if (!db || typeof (db as any).runTransaction !== "function") {
-    // Fail closed: a plain write could overwrite a newer claim.
-    return "skipped";
+    // Fail closed: a plain write could overwrite a newer claim. Distinct from
+    // a lost lease ("skipped"): the caller must report a write error honestly.
+    return "write_error";
   }
   try {
     return await (db as any).runTransaction(async (tx: any) => {
@@ -489,12 +942,53 @@ export async function recordPosCancelSuccessIfOwned(
       `[Petpooja Cancel] acknowledged write failed for order ${orderId}:`,
       err?.message || err
     );
-    return "skipped";
+    return "write_error";
+  }
+}
+
+/**
+ * Lease-fenced `manual_required` write for a contradicted acknowledgement
+ * (see PosCancelContradictoryAckError). Mirrors recordPosCancelSuccessIfOwned:
+ * only the instance still holding the claim it sent under may park the row;
+ * a lost lease leaves the newer owner's state untouched ("skipped").
+ */
+async function recordPosCancelContradictoryAckIfOwned(
+  orderId: string,
+  ack: PosCancelAck,
+  claimedAtMs: number
+): Promise<"manual_required" | "skipped" | "write_error"> {
+  const ref = db.collection("orders").doc(orderId);
+  if (!db || typeof (db as any).runTransaction !== "function") {
+    return "write_error";
+  }
+  try {
+    return await (db as any).runTransaction(async (tx: any) => {
+      const snap = await tx.get(ref);
+      const order = (snap.exists ? snap.data() : undefined) as any;
+      if (!order) return "skipped" as const;
+      if (String(order.petpoojaCancelStatus || "") !== "processing") return "skipped" as const;
+      if (numberField(order.petpoojaCancelClaimedAt) !== claimedAtMs) return "skipped" as const;
+      tx.set(
+        ref,
+        manualRequiredPatch(
+          ack,
+          "its acknowledgement contradicts itself and cannot prove the ticket closed"
+        ),
+        { merge: true }
+      );
+      return "manual_required" as const;
+    });
+  } catch (err: any) {
+    logger.warn(
+      `[Petpooja Cancel] contradictory-ack write failed for order ${orderId}:`,
+      err?.message || err
+    );
+    return "write_error";
   }
 }
 
 type ClaimResult =
-  | { state: "claimed"; order: any; claimedAtMs: number }
+  | { state: "claimed"; order: any; claimedAtMs: number; reasonClass: string }
   | { state: "not_cancelled" }
   | { state: "already"; outcome: PosCancelOutcome }
   | { state: "not_pushed"; reason: string }
@@ -543,8 +1037,40 @@ async function claimCancelAttempt(
       if (status === "manual_required") {
         return { state: "already", outcome: "manual_required" };
       }
+      if (status === POS_ORIGINATED_CANCEL_STATUS) {
+        return { state: "already", outcome: "skipped_pos_originated" };
+      }
 
       const nowMs = Date.now();
+      const resolvedReasonClass = resolveCancelReasonClass(order, reason, requestedBy);
+
+      // POS-originated cancellation: the POS already cancelled this ticket.
+      // Retire any pending outbound intent BEFORE the due/lead checks so the
+      // worker never POSTs a redundant cancel for a ticket the POS closed
+      // (id-less POS orders would otherwise end manual_required with a false
+      // staff page). The durable obligation is written in the same webhook
+      // transaction as the POS cancel, so its existence is the proof.
+      let posOriginated = false;
+      try {
+        const obligationRef = db
+          .collection("petpoojaCancelSideEffectObligations")
+          .doc(`pcs_${orderId}`);
+        const obligationSnap = await tx.get(obligationRef);
+        posOriginated =
+          obligationSnap?.exists === true &&
+          isPosOriginatedCancelObligation(
+            typeof obligationSnap.data === "function" ? obligationSnap.data() : undefined
+          );
+      } catch (obligationErr: any) {
+        // The obligation read is part of the pre-send transaction; a read
+        // failure lets the transaction abort (no POST) and the worker retries.
+        throw obligationErr;
+      }
+      if (posOriginated) {
+        tx.set(ref, posOriginatedCancelRetirementPatch(), { merge: true });
+        return { state: "already", outcome: "skipped_pos_originated" };
+      }
+
       // A retry already on the shared backoff is the WORKER's to send: a client
       // that retries the cancel endpoint must not burn the budget in seconds.
       if (status === "pending_retry") {
@@ -567,15 +1093,32 @@ async function claimCancelAttempt(
       if (decision.kind === "defer") {
         // Park the intent; the worker re-decides once the push has settled.
         if (status !== "pending" && status !== "pending_retry") {
-          tx.set(ref, intentPatch(reason, requestedBy, nowMs), { merge: true });
+          tx.set(ref, intentPatch(resolvedReasonClass, requestedBy, nowMs), { merge: true });
         }
         return { state: "deferred", reason: decision.reason };
       }
 
+      // Consume ONE attempt atomically AT CLAIM TIME (including stale-lease
+      // takeover). The budget used to increment only when the failure result
+      // write landed, so a process that died — or whose result transaction
+      // failed — after claiming left the count untouched: the worker could
+      // reclaim and re-POST forever and dead-lettering stayed unreachable.
+      // Consuming here makes every claim (POST or crash) spend budget
+      // exactly once; recordCancelFailure below must therefore NOT increment
+      // again, it only reads the count this claim already spent.
+      const prevAttemptsRaw = Number(order.petpoojaCancelAttemptCount || 0);
+      const prevAttempts =
+        Number.isFinite(prevAttemptsRaw) && prevAttemptsRaw > 0
+          ? Math.floor(prevAttemptsRaw)
+          : 0;
       const patch: Record<string, any> = {
         petpoojaCancelStatus: "processing",
         petpoojaCancelClaimedAt: nowMs,
-        petpoojaCancelReason: posCancelReasonText(reason),
+        petpoojaCancelAttemptCount: prevAttempts + 1,
+        petpoojaCancelReason: posCancelReasonText(resolvedReasonClass),
+        // Persist the resolved class on EVERY claim (direct-claim retries used
+        // to lose it, so a retry degraded to the generic vendor wording).
+        petpoojaCancelReasonClass: resolvedReasonClass,
         updatedAt: FieldValue.serverTimestamp(),
       };
       // A first attempt records the intent; a retry keeps its budget.
@@ -585,7 +1128,7 @@ async function claimCancelAttempt(
         patch.petpoojaCancelRequestedAt = FieldValue.serverTimestamp();
       }
       tx.set(ref, patch, { merge: true });
-      return { state: "claimed", order, claimedAtMs: nowMs };
+      return { state: "claimed", order, claimedAtMs: nowMs, reasonClass: resolvedReasonClass };
     });
   } catch (err: any) {
     logger.warn(
@@ -601,17 +1144,18 @@ async function recordCancelFailure(
   orderId: string,
   err: any,
   claimedAtMs: number
-): Promise<"retry" | "failed" | "blocked_configuration" | "skipped"> {
+): Promise<"retry" | "failed" | "blocked_configuration" | "skipped" | "write_error"> {
   const ref = db.collection("orders").doc(orderId);
   const blocked = err?.petpoojaCancelBlockedConfiguration === true;
   if (!db || typeof (db as any).runTransaction !== "function") {
     // Fail closed: a plain write could clobber a newer state (another instance
     // finished the cancel, an operator resolved it). The lease expires on its
-    // own and the worker retries.
+    // own and the worker retries; distinguish this from a lost lease so the
+    // caller reports honestly.
     logger.warn(
       `[Petpooja Cancel] no transaction support — leaving order ${orderId} on its expired lease`
     );
-    return "skipped";
+    return "write_error";
   }
   try {
     return await (db as any).runTransaction(async (tx: any) => {
@@ -621,8 +1165,14 @@ async function recordCancelFailure(
       if (String(order.petpoojaCancelStatus || "") !== "processing") return "skipped" as const;
       if (numberField(order.petpoojaCancelClaimedAt) !== claimedAtMs) return "skipped" as const;
 
-      const attempts = Number(order.petpoojaCancelAttemptCount || 0) + 1;
+      // The attempt was already consumed atomically at claim time
+      // (claimCancelAttempt) — do NOT increment again here, or a normal
+      // claim→failure cycle would double-spend the budget. Math.max(..., 1)
+      // only covers a legacy in-flight claim from before claim-time
+      // consumption, so even that path always makes progress.
+      const attempts = Math.max(1, Number(order.petpoojaCancelAttemptCount || 0) || 0);
       const lastError = String(err?.message || err).slice(0, 300);
+      const auditFields = cancelErrorAuditFields(err);
 
       if (blocked) {
         tx.set(
@@ -631,6 +1181,7 @@ async function recordCancelFailure(
             petpoojaCancelStatus: "blocked_configuration",
             petpoojaCancelAttemptCount: attempts,
             lastPetpoojaCancelError: lastError,
+            ...auditFields,
             petpoojaCancelClaimedAt: null,
             petpoojaCancelNextRetryAtMs: null,
             updatedAt: FieldValue.serverTimestamp(),
@@ -649,6 +1200,7 @@ async function recordCancelFailure(
             kotCancelFailed: true,
             petpoojaCancelAttemptCount: attempts,
             lastPetpoojaCancelError: lastError,
+            ...auditFields,
             petpoojaCancelClaimedAt: null,
             petpoojaCancelNextRetryAtMs: null,
             updatedAt: FieldValue.serverTimestamp(),
@@ -666,6 +1218,7 @@ async function recordCancelFailure(
           // Same 5/10/20/40-minute curve as the KOT push.
           petpoojaCancelNextRetryAtMs: petpoojaRetryScheduledAtMs(attempts),
           lastPetpoojaCancelError: lastError,
+          ...auditFields,
           petpoojaCancelClaimedAt: null,
           updatedAt: FieldValue.serverTimestamp(),
         },
@@ -678,8 +1231,44 @@ async function recordCancelFailure(
       `[Petpooja Cancel] failure write failed for order ${orderId}:`,
       txErr?.message || txErr
     );
-    return "skipped";
+    return "write_error";
   }
+}
+
+/**
+ * Persist a durable alert-delivery marker on the order. Marker writes are
+ * diagnostic only (the snapshot remains the hard trail), so they never throw;
+ * update() is used after an existence read to avoid inventing an order doc.
+ */
+async function patchCancelAlertMarker(
+  orderId: string,
+  patch: Record<string, any>
+): Promise<void> {
+  try {
+    if (!db || typeof (db as any).collection !== "function") return;
+    const ref = db.collection("orders").doc(orderId);
+    const snap = await ref.get();
+    if (!snap?.exists) return;
+    const payload = { ...patch, updatedAt: FieldValue.serverTimestamp() };
+    if (typeof ref.update === "function") await ref.update(payload);
+    else await ref.set(payload, { merge: true });
+  } catch (err: any) {
+    logger.warn(
+      `[Petpooja Cancel] alert marker update failed for order ${orderId}:`,
+      err?.message || err
+    );
+  }
+}
+
+function cancelAlertPayload(orderId: string, branchId: string) {
+  return {
+    topic: `branch_${branchId}_orders`,
+    title: "Cancel this order in Petpooja",
+    body: `Order #${orderId.substring(0, 6)} was cancelled but the POS cancel failed. Remove it at the till so the kitchen stops cooking it.`,
+    data: { type: "kot_cancel_failed", orderId },
+    purpose: "operational" as const,
+    actor: { trusted: true },
+  };
 }
 
 /**
@@ -688,28 +1277,21 @@ async function recordCancelFailure(
  * "do not discard the dispatch result" contract under test.
  */
 export async function alertCancelUndelivered(orderId: string, branchId: string, detail: string) {
-  try {
-    const { captureErrorSnapshot } = await import("../../core/errors");
-    await captureErrorSnapshot({
-      source: "petpooja",
-      severity: "high",
-      message: `POS cancel could not be delivered for order ${orderId} — cancel it at the till by hand (${detail})`,
-      orderId,
-      branchId,
-    });
-  } catch {
-    // Snapshotting is best-effort; the branch alert below is the loud one.
+  await capturePosCancelSnapshot({
+    source: "petpooja",
+    severity: "high",
+    message: `POS cancel could not be delivered for order ${orderId} — cancel it at the till by hand (${detail})`,
+    orderId,
+    branchId,
+  });
+  if (!branchId) {
+    logger.warn(
+      `[Petpooja Cancel] branch alert skipped for order ${orderId}: missing branchId (${detail})`
+    );
+    return;
   }
-  if (!branchId) return;
   try {
-    const delivered = await dispatchFCM({
-      topic: `branch_${branchId}_orders`,
-      title: "Cancel this order in Petpooja",
-      body: `Order #${orderId.substring(0, 6)} was cancelled but the POS cancel failed. Remove it at the till so the kitchen stops cooking it.`,
-      data: { type: "kot_cancel_failed", orderId },
-      purpose: "operational",
-      actor: { trusted: true },
-    });
+    const delivered = await dispatchFCM(cancelAlertPayload(orderId, branchId));
     if (delivered === false) {
       // The snapshot above proves the POS cancel was missed; this one records
       // that the branch was ALSO never told. Both are operator-visible because
@@ -717,18 +1299,117 @@ export async function alertCancelUndelivered(orderId: string, branchId: string, 
       logger.warn(
         `[Petpooja Cancel] branch alert for order ${orderId} reported no delivery — staff may not know the POS still holds it`
       );
-      const { captureErrorSnapshot } = await import("../../core/errors");
-      await captureErrorSnapshot({
+      await capturePosCancelSnapshot({
         source: "petpooja",
         severity: "high",
         message: `POS cancel alert for order ${orderId} reached no device — the till still holds the order and nobody was notified`,
         orderId,
         branchId,
-      }).catch(() => undefined);
+      });
+      await patchCancelAlertMarker(orderId, {
+        petpoojaCancelAlertPending: true,
+        petpoojaCancelAlertMessage: String(detail || "").slice(0, 300),
+        petpoojaCancelAlertLastError: "fcm_delivery_false",
+        petpoojaCancelAlertLastAttemptAtMs: Date.now(),
+        petpoojaCancelAlertAttempts: FieldValue.increment(1),
+      });
+    } else {
+      await patchCancelAlertMarker(orderId, {
+        petpoojaCancelAlertPending: false,
+        petpoojaCancelAlertDeliveredAtMs: Date.now(),
+        petpoojaCancelAlertLastError: null,
+      });
     }
   } catch (err: any) {
     logger.warn("[Petpooja Cancel] branch alert failed:", err?.message || err);
+    await capturePosCancelSnapshot({
+      source: "petpooja",
+      severity: "high",
+      message: `POS cancel alert for order ${orderId} could not be sent (${String(err?.message || err).slice(0, 160)}) — the till still holds the order and nobody was notified`,
+      orderId,
+      branchId,
+      context: { reason: "cancel_alert_dispatch_threw" },
+      errorStack: err?.stack,
+    });
+    await patchCancelAlertMarker(orderId, {
+      petpoojaCancelAlertPending: true,
+      petpoojaCancelAlertMessage: String(detail || "").slice(0, 300),
+      petpoojaCancelAlertLastError: String(err?.message || err).slice(0, 200),
+      petpoojaCancelAlertLastAttemptAtMs: Date.now(),
+      petpoojaCancelAlertAttempts: FieldValue.increment(1),
+    });
   }
+}
+
+/**
+ * Retry durable cancel-alert markers left by an undelivered/failed branch
+ * page. Runs under the same tick deadline as the cancel lanes; a successful
+ * dispatch clears the marker, a failure keeps it for the next tick.
+ */
+async function retryPendingCancelAlertDeliveries(
+  pastDeadline: () => boolean,
+  tickStartedAtMs: number
+): Promise<number> {
+  if (!db || typeof (db as any).collection !== "function") return 0;
+  let snap: any;
+  try {
+    let query: any = db
+      .collection("orders")
+      .where("petpoojaCancelAlertPending", "==", true);
+    if (typeof query.limit === "function") {
+      query = query.limit(CANCEL_ALERT_RETRY_LIMIT);
+    }
+    snap = await query.get();
+  } catch (err: any) {
+    logger.warn(
+      "[Petpooja Cancel Worker] pending cancel-alert scan failed:",
+      err?.message || err
+    );
+    return 0;
+  }
+  let deliveredCount = 0;
+  for (const doc of (snap?.docs || []) as any[]) {
+    if (pastDeadline()) break;
+    const data = (typeof doc.data === "function" ? doc.data() : {}) || {};
+    const orderId = String(doc.id || "");
+    const branchId = typeof data.branchId === "string" ? data.branchId : "";
+    if (!orderId || !branchId) continue;
+    const lastAttemptAtMs = Number(data.petpoojaCancelAlertLastAttemptAtMs || 0);
+    // Already attempted in THIS tick (e.g. alertCancelUndelivered just marked
+    // it): wait for the next tick instead of hammering FCM.
+    if (Number.isFinite(lastAttemptAtMs) && lastAttemptAtMs > tickStartedAtMs) continue;
+    try {
+      const delivered = await dispatchFCM(cancelAlertPayload(orderId, branchId));
+      if (delivered === false) {
+        logger.warn(
+          `[Petpooja Cancel Worker] retry branch alert for order ${orderId} reported no delivery — keeping retry marker`
+        );
+        await patchCancelAlertMarker(orderId, {
+          petpoojaCancelAlertLastError: "fcm_delivery_false",
+          petpoojaCancelAlertLastAttemptAtMs: Date.now(),
+          petpoojaCancelAlertAttempts: FieldValue.increment(1),
+        });
+      } else {
+        deliveredCount++;
+        await patchCancelAlertMarker(orderId, {
+          petpoojaCancelAlertPending: false,
+          petpoojaCancelAlertDeliveredAtMs: Date.now(),
+          petpoojaCancelAlertLastError: null,
+        });
+      }
+    } catch (err: any) {
+      logger.warn(
+        `[Petpooja Cancel Worker] retry branch alert for order ${orderId} failed:`,
+        err?.message || err
+      );
+      await patchCancelAlertMarker(orderId, {
+        petpoojaCancelAlertLastError: String(err?.message || err).slice(0, 200),
+        petpoojaCancelAlertLastAttemptAtMs: Date.now(),
+        petpoojaCancelAlertAttempts: FieldValue.increment(1),
+      });
+    }
+  }
+  return deliveredCount;
 }
 
 export interface RequestPosCancelInput {
@@ -770,6 +1451,26 @@ export async function requestPetpoojaOrderCancel(
           if (!order || orderStatusCode(order) !== "CANCELLED") return;
           const status = String(order.petpoojaCancelStatus || "");
           if (TERMINAL_STATUSES.has(status)) return;
+          // POS-originated cancel: retire any pending outbound intent instead
+          // of queueing a redundant vendor call.
+          let posOriginated = false;
+          try {
+            const obligationRef = db
+              .collection("petpoojaCancelSideEffectObligations")
+              .doc(`pcs_${orderId}`);
+            const obligationSnap = await tx.get(obligationRef);
+            posOriginated =
+              obligationSnap?.exists === true &&
+              isPosOriginatedCancelObligation(
+                typeof obligationSnap.data === "function" ? obligationSnap.data() : undefined
+              );
+          } catch {
+            posOriginated = false;
+          }
+          if (posOriginated) {
+            tx.set(ref, posOriginatedCancelRetirementPatch(), { merge: true });
+            return;
+          }
           // Intent already durable: preserve the recorded reason class and,
           // for pending_retry, the backoff schedule it carries.
           if (status === "pending" || status === "pending_retry") return;
@@ -777,7 +1478,15 @@ export async function requestPetpoojaOrderCancel(
             const claimedAt = numberField(order.petpoojaCancelClaimedAt);
             if (claimedAt > 0 && Date.now() - claimedAt < PETPOOJA_CANCEL_CLAIM_TTL_MS) return;
           }
-          tx.set(ref, intentPatch(reason, requestedBy, Date.now()), { merge: true });
+          tx.set(
+            ref,
+            intentPatch(
+              resolveCancelReasonClass(order, reason, requestedBy),
+              requestedBy,
+              Date.now()
+            ),
+            { merge: true }
+          );
         });
       }
     } catch (err: any) {
@@ -802,7 +1511,11 @@ export async function requestPetpoojaOrderCancel(
 
     const branchId = typeof claim.order?.branchId === "string" ? claim.order.branchId : "";
     try {
-      const { ack, sentRestId } = await postPosCancel(orderId, claim.order, reason);
+      const { ack, sentRestId } = await postPosCancel(
+        orderId,
+        claim.order,
+        claim.reasonClass
+      );
       // P1: write the result only if we STILL own the lease we claimed. The
       // vendor cancel is idempotent, so another instance taking over is safe;
       // clobbering its newer state with our late ack is not.
@@ -823,6 +1536,16 @@ export async function requestPetpoojaOrderCancel(
         );
         return "manual_required";
       }
+      if (recorded === "write_error") {
+        // The vendor accepted the cancel but the state write failed. The
+        // attempt was already spent at claim time, so the row cannot loop
+        // without progress: its lease expires, the next claim spends the next
+        // attempt, and the spent budget dead-letters it. Report honestly.
+        logger.warn(
+          `[Petpooja Cancel] ack for ${orderId} succeeded at the vendor but could not be persisted (write error) — attempt already consumed; row stays processing until lease expiry`
+        );
+        return "pending_retry";
+      }
       if (recorded !== "recorded") {
         logger.warn(
           `[Petpooja Cancel] ack for ${orderId} was not recorded — the lease moved on; no state overwritten`
@@ -834,6 +1557,39 @@ export async function requestPetpoojaOrderCancel(
       );
       return "cancelled";
     } catch (err: any) {
+      // Deterministic contradiction: park for a human NOW (manual_required,
+      // lease-fenced) and page the branch immediately, instead of silently
+      // retrying the same contradictory ack across the whole backoff budget.
+      // Transport 5xx / unreadable bodies never reach this branch — they stay
+      // generic errors below and remain retryable.
+      if (err?.petpoojaCancelContradictoryAck === true) {
+        const recorded = await recordPosCancelContradictoryAckIfOwned(
+          orderId,
+          err.ack as PosCancelAck,
+          claim.claimedAtMs
+        );
+        if (recorded === "manual_required") {
+          logger.warn(
+            `[Petpooja Cancel] Order ${orderId}: the POS acknowledgement contradicts itself — staff must verify/cancel it in Petpooja by hand`
+          );
+          await alertCancelUndelivered(
+            orderId,
+            branchId,
+            "Petpooja returned a contradictory cancel acknowledgement that cannot prove the ticket closed. Verify and cancel this ticket in the Petpooja dashboard by hand."
+          );
+          return "manual_required";
+        }
+        if (recorded === "write_error") {
+          logger.warn(
+            `[Petpooja Cancel] contradictory ack for ${orderId} could not be persisted (write error) — attempt already consumed; row stays processing until lease expiry`
+          );
+          return "pending_retry";
+        }
+        logger.warn(
+          `[Petpooja Cancel] contradictory ack for ${orderId} was not recorded — the lease moved on; no state overwritten`
+        );
+        return "busy";
+      }
       const recorded = await recordCancelFailure(orderId, err, claim.claimedAtMs);
       if (recorded === "failed" || recorded === "blocked_configuration") {
         await alertCancelUndelivered(orderId, branchId, err?.message || String(err));
@@ -846,7 +1602,16 @@ export async function requestPetpoojaOrderCancel(
         );
         return "pending_retry";
       }
-      return "pending_retry";
+      if (recorded === "write_error") {
+        logger.warn(
+          `[Petpooja Cancel] failure state for ${orderId} could not be persisted (write error) — attempt was consumed at claim; row stays processing until lease expiry`
+        );
+        return "pending_retry";
+      }
+      logger.warn(
+        `[Petpooja Cancel] failure result for ${orderId} was not recorded — the lease moved on; no state overwritten`
+      );
+      return "busy";
     }
   } catch (err: any) {
     logger.warn(
@@ -925,13 +1690,53 @@ async function deadLetterExhaustedCancel(doc: any): Promise<boolean> {
   return wrote;
 }
 
+async function readCancelScanCursor(lane: string): Promise<string> {
+  try {
+    if (!db || typeof (db as any).collection !== "function") return "";
+    const snap = await db
+      .collection(CANCEL_SCAN_CURSOR_COLLECTION)
+      .doc(`${CANCEL_SCAN_CURSOR_PREFIX}${lane}`)
+      .get();
+    const value = snap?.exists ? (snap.data() || {})?.cursorId : "";
+    return typeof value === "string" && value.length > 0 ? value : "";
+  } catch {
+    return "";
+  }
+}
+
+async function writeCancelScanCursor(lane: string, cursorId: string): Promise<void> {
+  try {
+    if (!db || typeof (db as any).collection !== "function") return;
+    await db
+      .collection(CANCEL_SCAN_CURSOR_COLLECTION)
+      .doc(`${CANCEL_SCAN_CURSOR_PREFIX}${lane}`)
+      .set({ cursorId: cursorId || "", updatedAt: Date.now() }, { merge: true });
+  } catch (err: any) {
+    // Never fatal: a lost cursor only re-scans the lane from its head.
+    logger.warn(
+      `[Petpooja Cancel Worker] ${lane} cursor write failed (non-blocking):`,
+      err?.message || err
+    );
+  }
+}
+
+export interface RetryPendingPetpoojaOrderCancelsOptions {
+  tickBudgetMs?: number;
+  now?: () => number;
+  maxScanPages?: number;
+}
+
 /**
- * 5-minute worker: drain `pending` / `pending_retry` cancel intents.
+ * 5-minute worker: drain `pending` / `pending_retry` / `processing` cancel
+ * intents with persistent keyset cursors, interleaved processing and a tick
+ * deadline guard.
  *
  * DISABLED BRIDGE: no scan, no lease, no POST, no alert — the queued intents
  * survive a disabled window exactly as the KOT queue does.
  */
-export async function retryPendingPetpoojaOrderCancelsWorker(): Promise<{
+export async function retryPendingPetpoojaOrderCancelsWorker(
+  opts?: RetryPendingPetpoojaOrderCancelsOptions
+): Promise<{
   cancelledCount: number;
   manualRequiredCount: number;
   failedCount: number;
@@ -941,12 +1746,33 @@ export async function retryPendingPetpoojaOrderCancelsWorker(): Promise<{
   let manualRequiredCount = 0;
   let failedCount = 0;
   let deferredCount = 0;
+  const nowFn = opts?.now ?? (() => Date.now());
+  const tickStartedAtMs = Date.now();
+  const tickDeadlineMs =
+    nowFn() + (opts?.tickBudgetMs ?? PETPOOJA_CANCEL_TICK_BUDGET_MS);
+  const pastDeadline = () => nowFn() > tickDeadlineMs;
+  const maxScanPages = Math.max(
+    1,
+    Math.min(
+      CANCEL_SCAN_MAX_PAGES,
+      Math.floor(Number(opts?.maxScanPages ?? CANCEL_SCAN_MAX_PAGES) || CANCEL_SCAN_MAX_PAGES)
+    )
+  );
 
   // P3/r2: drain persisted POS-originated cleanups FIRST and unconditionally —
   // these obligations never call the vendor, so a disabled outbound bridge must
   // not strand a coupon release or courier cleanup. Reuses this 5-minute tick.
   try {
-    await processPendingPosCancelSideEffects();
+    const sideEffects = await processPendingPosCancelSideEffects();
+    // Surface what the drain actually did. The old call discarded {ran,failed},
+    // so a cleanup that kept failing (or dead-lettered) was invisible in the
+    // logs of the tick that ran it.
+    if (sideEffects.ran > 0 || sideEffects.failed > 0 || sideEffects.retried > 0) {
+      logger.info(
+        `[Petpooja Cancel Worker] POS cancel side effects: ${sideEffects.ran} completed, ` +
+          `${sideEffects.retried} retrying, ${sideEffects.failed} dead-lettered`
+      );
+    }
   } catch (err: any) {
     logger.warn(
       "[Petpooja Cancel Worker] POS cancel side-effect drain failed:",
@@ -961,50 +1787,142 @@ export async function retryPendingPetpoojaOrderCancelsWorker(): Promise<{
     return { cancelledCount, manualRequiredCount, failedCount, deferredCount };
   }
 
+  let deadlineHit = false;
   for (const lane of PETPOOJA_CANCEL_OPEN_STATUSES) {
-    let docs: any[] = [];
+    if (pastDeadline()) {
+      deadlineHit = true;
+      break;
+    }
+    // Persistent keyset cursor per lane: a lane bigger than one tick's page
+    // cap resumes AFTER the last handled document next tick instead of
+    // re-reading the same head forever and starving due rows behind it.
+    let cursorId = await readCancelScanCursor(lane);
+    const initialCursor = cursorId;
+    let nextCursor = cursorId;
+    let pagingSupported = false;
+    let handledActionable = 0;
     try {
-      // Equality on one field only: Firestore's automatic single-field index
-      // serves this, so the lane needs no composite index in
-      // firestore.indexes.json.
-      const snap = await db
-        .collection("orders")
-        .where("petpoojaCancelStatus", "==", lane)
-        .limit(CANCEL_SCAN_LIMIT)
-        .get();
-      docs = (snap.docs || []) as any[];
+      for (let page = 0; page < maxScanPages; page++) {
+        if (pastDeadline()) {
+          deadlineHit = true;
+          break;
+        }
+        let query: any = db
+          .collection("orders")
+          .where("petpoojaCancelStatus", "==", lane);
+        if (typeof query.orderBy === "function") {
+          query = query.orderBy("__name__", "asc");
+        }
+        const canPage =
+          typeof query.orderBy === "function" && typeof query.startAfter === "function";
+        if (canPage) pagingSupported = true;
+        if (canPage && cursorId) query = query.startAfter(cursorId);
+        const snap = await query.limit(CANCEL_SCAN_LIMIT).get();
+        const docs = (snap.docs || []) as any[];
+        if (docs.length === 0) {
+          if (pagingSupported) {
+            cursorId = "";
+            nextCursor = "";
+          }
+          break;
+        }
+
+        let stopped = false;
+        for (const doc of docs) {
+          if (pastDeadline()) {
+            deadlineHit = true;
+            stopped = true;
+            break;
+          }
+          if (handledActionable >= CANCEL_SCAN_LIMIT) {
+            stopped = true;
+            break;
+          }
+          const data = (typeof doc.data === "function" ? doc.data() : {}) || {};
+          const exhausted =
+            Number(data.petpoojaCancelAttemptCount || 0) > PETPOOJA_MAX_RETRY_ATTEMPTS;
+          // Exhausted rows are actionable regardless of schedule (dead-
+          // lettering never POSTs); everything else must be due.
+          const due = exhausted || cancelRetryDue(data, nowFn());
+          if (due) {
+            if (exhausted) {
+              if (await deadLetterExhaustedCancel(doc)) failedCount++;
+            } else {
+              handledActionable++;
+              try {
+                const outcome = await requestPetpoojaOrderCancel({
+                  orderId: doc.id,
+                  reason:
+                    typeof data.petpoojaCancelReasonClass === "string"
+                      ? data.petpoojaCancelReasonClass
+                      : undefined,
+                  requestedBy:
+                    typeof data.petpoojaCancelRequestedBy === "string"
+                      ? data.petpoojaCancelRequestedBy
+                      : "system",
+                });
+                if (outcome === "cancelled" || outcome === "already_cancelled")
+                  cancelledCount++;
+                else if (outcome === "manual_required") manualRequiredCount++;
+                else if (outcome === "failed" || outcome === "blocked_configuration")
+                  failedCount++;
+                else if (outcome === "deferred" || outcome === "busy") deferredCount++;
+              } catch (rowErr: any) {
+                // One row's unexpected fault must not abort the rest of the tick.
+                logger.warn(
+                  `[Petpooja Cancel Worker] order ${doc.id} failed and was skipped:`,
+                  rowErr?.message || rowErr
+                );
+              }
+            }
+          }
+          if (pagingSupported && typeof doc.id === "string" && doc.id) {
+            cursorId = doc.id;
+            nextCursor = doc.id;
+          }
+        }
+        if (stopped) break;
+        if (!pagingSupported) break;
+        if (docs.length < CANCEL_SCAN_LIMIT) {
+          cursorId = "";
+          nextCursor = "";
+          break;
+        }
+        if (handledActionable >= CANCEL_SCAN_LIMIT) break;
+        // Full page handled: continue with cursorId = last handled doc id.
+      }
     } catch (err: any) {
       logger.warn(
         `[Petpooja Cancel Worker] ${lane} scan failed, skipping lane:`,
         err?.message || err
       );
-      continue;
     }
+    if (pagingSupported && nextCursor !== initialCursor) {
+      await writeCancelScanCursor(lane, nextCursor);
+    }
+    if (deadlineHit) break;
+  }
 
-    const nowMs = Date.now();
-    for (const doc of docs) {
-      const data = doc.data() || {};
-      if (Number(data.petpoojaCancelAttemptCount || 0) > PETPOOJA_MAX_RETRY_ATTEMPTS) {
-        if (await deadLetterExhaustedCancel(doc)) failedCount++;
-        continue;
+  if (deadlineHit) {
+    logger.warn(
+      "[Petpooja Cancel Worker] tick deadline reached — stopping gracefully; remaining cancels are picked up next tick"
+    );
+  } else if (!pastDeadline()) {
+    try {
+      const deliveredAlerts = await retryPendingCancelAlertDeliveries(
+        pastDeadline,
+        tickStartedAtMs
+      );
+      if (deliveredAlerts > 0) {
+        logger.info(
+          `[Petpooja Cancel Worker] delivered ${deliveredAlerts} pending cancel alert(s)`
+        );
       }
-      if (!cancelRetryDue(data, nowMs)) continue;
-
-      const outcome = await requestPetpoojaOrderCancel({
-        orderId: doc.id,
-        reason:
-          typeof data.petpoojaCancelReasonClass === "string"
-            ? data.petpoojaCancelReasonClass
-            : undefined,
-        requestedBy:
-          typeof data.petpoojaCancelRequestedBy === "string"
-            ? data.petpoojaCancelRequestedBy
-            : "system",
-      });
-      if (outcome === "cancelled" || outcome === "already_cancelled") cancelledCount++;
-      else if (outcome === "manual_required") manualRequiredCount++;
-      else if (outcome === "failed" || outcome === "blocked_configuration") failedCount++;
-      else if (outcome === "deferred" || outcome === "busy") deferredCount++;
+    } catch (err: any) {
+      logger.warn(
+        "[Petpooja Cancel Worker] pending cancel-alert retry failed:",
+        err?.message || err
+      );
     }
   }
 

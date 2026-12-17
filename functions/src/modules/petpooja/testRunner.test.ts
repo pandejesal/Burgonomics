@@ -92,6 +92,7 @@ import {
   assertPetpoojaRelayAccess,
   evaluatePetpoojaTestOrderSendability,
   formatPetpoojaV21Payload,
+  resolveSandboxTaxRows,
   PETPOOJA_TEST_SCENARIOS,
 } from "./testRunner";
 import { config } from "../../config/env";
@@ -187,7 +188,13 @@ describe("runPetpoojaTestScenario (MT-01 sandbox relay)", () => {
     ]);
   });
 
-  for (const scenarioId of CANONICAL_SCENARIOS) {
+  // `cancel-refund-sync` is excluded from the success loops: it is refused
+  // 409 before any POST (no safe cancel relay) — see its dedicated tests below.
+  const RUNNABLE_SCENARIOS = CANONICAL_SCENARIOS.filter(
+    (id) => id !== "cancel-refund-sync"
+  );
+
+  for (const scenarioId of RUNNABLE_SCENARIOS) {
     it(`runs ${scenarioId} with success, matching scenarioId and order id`, async () => {
       const result = await runPetpoojaTestScenario({
         scenarioId,
@@ -196,9 +203,11 @@ describe("runPetpoojaTestScenario (MT-01 sandbox relay)", () => {
 
       expect(result.success).toBe(true);
       expect(result.scenarioId).toBe(scenarioId);
-      expect(typeof result.petpoojaOrderId).toBe("string");
-      expect(result.petpoojaOrderId.length).toBeGreaterThan(0);
-      expect(result.petpoojaOrderId).toMatch(/^pp_test_/);
+      // Mock path must NOT claim the POS returned a real id.
+      expect(result.petpoojaOrderId).toBeNull();
+      expect(result.petpoojaOrderIdReturned).toBe(false);
+      expect(result.simulated).toBe(true);
+      expect(result.clientOrderID).toMatch(/^pp_test_/);
     });
 
     it(`echoes ${scenarioId}'s client reference for support reconciliation`, async () => {
@@ -213,21 +222,49 @@ describe("runPetpoojaTestScenario (MT-01 sandbox relay)", () => {
       expect(result.clientOrderID).toMatch(
         new RegExp(`^pp_test_${scenarioId}_\\d+$`)
       );
-      expect(result.petpoojaOrderIdReturned).toBe(true);
-      // The echo and the id are the same value in mock mode; in the live
-      // sandbox the id is empty while the echo is real — the field must be
-      // carried independently, not derived from petpoojaOrderId.
+      expect(result.petpoojaOrderIdReturned).toBe(false);
+      expect(result.simulated).toBe(true);
+      // The echo is our reference, carried independently of petpoojaOrderId —
+      // in mock mode the id is null while the echo is real.
     });
   }
 
+  it("refuses cancel-refund-sync with 409 in mock mode — cancelled orders are never relayed as placed tickets", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const caught: any = await runPetpoojaTestScenario({
+        scenarioId: "cancel-refund-sync",
+        branchId: "branch_test_1",
+      }).catch((e) => e);
+      expect(caught?.statusCode).toBe(409);
+      expect(String(caught?.message)).toMatch(/no safe cancel relay/i);
+      expect(String(caught?.message)).toMatch(/live COD kitchen ticket/i);
+      expect(String(caught?.message)).toMatch(/real cancel path/i);
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   for (const [alias, canonical] of Object.entries(ALIASES)) {
     it(`resolves alias "${alias}" to ${canonical} and echoes the caller's scenarioId`, async () => {
+      expect(resolvePetpoojaTestScenario(alias)?.id).toBe(canonical);
+      if (canonical === "cancel-refund-sync") {
+        // The discounts alias resolves to the cancelled scenario, which the
+        // runner now refuses (409) instead of relaying as a placed ticket.
+        const caught: any = await runPetpoojaTestScenario({ scenarioId: alias }).catch((e) => e);
+        expect(caught?.statusCode).toBe(409);
+        expect(String(caught?.message)).toMatch(/no safe cancel relay/i);
+        return;
+      }
       const result = await runPetpoojaTestScenario({ scenarioId: alias });
 
       expect(result.success).toBe(true);
       expect(result.scenarioId).toBe(alias);
-      expect(result.petpoojaOrderId.length).toBeGreaterThan(0);
-      expect(resolvePetpoojaTestScenario(alias)?.id).toBe(canonical);
+      expect(result.petpoojaOrderId).toBeNull();
+      expect(result.petpoojaOrderIdReturned).toBe(false);
+      expect(result.simulated).toBe(true);
     });
   }
 
@@ -240,7 +277,10 @@ describe("runPetpoojaTestScenario (MT-01 sandbox relay)", () => {
   it("works without a branchId (relay-less sandbox path)", async () => {
     const result = await runPetpoojaTestScenario({ scenarioId: "dinein-basic-kot" });
     expect(result.success).toBe(true);
-    expect(result.petpoojaOrderId.length).toBeGreaterThan(0);
+    expect(result.petpoojaOrderId).toBeNull();
+    expect(result.petpoojaOrderIdReturned).toBe(false);
+    expect(result.simulated).toBe(true);
+    expect(result.clientOrderID).toMatch(/^pp_test_dinein-basic-kot_\d+$/);
   });
 
   describe("live relay — the client reference echo is independent of the POS id", () => {
@@ -310,6 +350,29 @@ describe("runPetpoojaTestScenario (MT-01 sandbox relay)", () => {
       const sentRef = body?.orderinfo?.OrderInfo?.Order?.details?.orderID;
       expect(typeof sentRef).toBe("string");
       expect(result.clientOrderID).toBe(sentRef);
+      expect(result.simulated).toBe(false);
+      // Credentials ride on the POST: a redirect must never be followed.
+      expect(fetchMock.mock.calls[0][1].redirect).toBe("error");
+    });
+
+    it("cancel-refund-sync fails closed 409 in live mode and NEVER calls fetch (no live ticket)", async () => {
+      const caught: any = await runPetpoojaTestScenario({
+        scenarioId: "cancel-refund-sync",
+        branchId: "branch_test_1",
+      }).catch((e) => e);
+      expect(caught?.statusCode).toBe(409);
+      expect(String(caught?.message)).toMatch(/no safe cancel relay/i);
+      expect(String(caught?.message)).toMatch(/live COD kitchen ticket/i);
+      expect(String(caught?.message)).toMatch(/real cancel path/i);
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      // The legacy alias resolves to the same cancelled scenario — same refusal.
+      const aliasCaught: any = await runPetpoojaTestScenario({
+        scenarioId: "discounts",
+        branchId: "branch_test_1",
+      }).catch((e) => e);
+      expect(aliasCaught?.statusCode).toBe(409);
+      expect(fetchMock).not.toHaveBeenCalled();
     });
   });
 
@@ -330,27 +393,39 @@ describe("runPetpoojaTestScenario (MT-01 sandbox relay)", () => {
       expect(modifiers.map((m) => m.name)).toEqual(
         ["Coke"]
       );
-      // 310 base + 10 Coke = 320, + unchanged 20 packaging + 5% GST.
-      expect(order.pricing.itemTotal).toBe(320);
-      expect(order.pricing.gst).toBe(16);
-      expect(order.pricing.grandTotal).toBe(356);
+      // Exclusive model: 310 base + 10 Coke = 320; food GST 5% = 16;
+      // packaging 20 + 5% packaging GST 1; grand total 357.
+      expect(order.pricing).toMatchObject({
+        taxModel: "exclusive",
+        taxInclusive: false,
+        itemTotal: 320,
+        foodGst: 16,
+        packagingGst: 1,
+        gst: 17,
+        packagingFee: 20,
+        grandTotal: 357,
+      });
     });
 
     it("delivery: 5% GST and delivery fee math", () => {
       const order = buildPetpoojaTestOrder("delivery-gst-fee");
-      const { itemTotal, gst, deliveryFee, grandTotal } = order.pricing;
+      const { itemTotal, foodGst, packagingGst, gst, deliveryFee, grandTotal } = order.pricing;
       expect(itemTotal).toBe(580); // real 290 variation x 2
-      expect(gst).toBe(29); // 5% of 580
+      expect(foodGst).toBe(29); // 5% of 580
+      expect(packagingGst).toBe(0);
+      expect(gst).toBe(29);
       expect(deliveryFee).toBe(49);
       expect(grandTotal).toBe(658); // 580 + 29 + unchanged 49 delivery
     });
 
     it("cancel/refund: discount is applied before GST", () => {
       const order = buildPetpoojaTestOrder("cancel-refund-sync");
-      const { itemTotal, discount, gst, grandTotal } = order.pricing;
+      const { itemTotal, discount, foodGst, packagingGst, gst, grandTotal } = order.pricing;
       expect(itemTotal).toBe(290);
       expect(discount).toBe(50);
-      expect(gst).toBe(12); // 5% of (290 - 50)
+      expect(foodGst).toBe(12); // 5% of (290 - 50)
+      expect(packagingGst).toBe(0);
+      expect(gst).toBe(12);
       expect(grandTotal).toBe(252); // 240 + 12
     });
 
@@ -359,7 +434,62 @@ describe("runPetpoojaTestScenario (MT-01 sandbox relay)", () => {
       expect(order.items).toHaveLength(1);
       expect(order.items[0].variation?.itemId).toBe("10657617");
       expect(order.items[0].modifiers?.[0].id).toBe("93021");
-      expect(order.pricing.grandTotal).toBe(334);
+      // 270 + 10 = 280; foodGst 14; packaging 40 + packagingGst 2; total 336.
+      expect(order.pricing).toMatchObject({
+        taxModel: "exclusive",
+        taxInclusive: false,
+        itemTotal: 280,
+        foodGst: 14,
+        packagingGst: 2,
+        gst: 16,
+        grandTotal: 336,
+      });
+    });
+
+    it("exclusive sandbox KOT adds 5% packaging GST and keeps Tax rows food-only", () => {
+      const order = buildPetpoojaTestOrder("takeaway-with-modifiers");
+      const payload: any = formatPetpoojaV21Payload(
+        order,
+        "31z58ciw0h",
+        "pp_test_packaging_gst",
+        "https://example.test/callback",
+        new Date(),
+        [
+          { id: "3928", name: "CGST", rate: 2.5 },
+          { id: "3929", name: "SGST", rate: 2.5 },
+        ]
+      );
+      const info = payload.orderinfo.OrderInfo;
+      expect(info.OrderItem.details[0].tax_inclusive).toBe(false);
+      expect(info.Order.details).toMatchObject({
+        packing_charges: "20.00",
+        pc_tax_amount: "1.00",
+        pc_tax_percentage: "5",
+        dc_tax_amount: "0.00",
+        dc_tax_percentage: "0",
+        tax_total: "17.00",
+        total: "357.00",
+        collect_cash: "357.00",
+      });
+      expect(info.Order.details.pc_gst_details).toEqual([
+        { gst_liable: "restaurant", amount: "1.00" },
+      ]);
+      const lineTaxPaise = info.OrderItem.details.reduce(
+        (sum: number, line: any) =>
+          sum +
+          (line.item_tax || []).reduce(
+            (n: number, row: any) => n + Math.round(Number(row.amount) * 100),
+            0
+          ),
+        0
+      );
+      const summaryTaxPaise = info.Tax.details.reduce(
+        (sum: number, row: any) => sum + Math.round(Number(row.tax) * 100),
+        0
+      );
+      // Packaging GST (₹1) is NOT allocated into item_tax / Tax rows.
+      expect(lineTaxPaise).toBe(1600);
+      expect(summaryTaxPaise).toBe(1600);
     });
   });
 
@@ -375,6 +505,20 @@ describe("runPetpoojaTestScenario (MT-01 sandbox relay)", () => {
     ).toBe(true);
     expect(petpoojaTestRunnerSchema.safeParse({}).success).toBe(false);
     expect(petpoojaTestRunnerSchema.safeParse({ scenarioId: "" }).success).toBe(false);
+  });
+
+  it("route wiring: /petpooja/testRunner does NOT admit branch_staff (F2)", () => {
+    // Source-pin (same pattern as cod.cash-return route tests): the relay can
+    // print a live ticket, so branch_staff must stay out of the role list.
+    const src = readFileSync(resolve(__dirname, "../../index.ts"), "utf8").replace(/\r\n/g, "\n");
+    const start = src.indexOf('"/petpooja/testRunner"');
+    expect(start).toBeGreaterThan(-1);
+    const block = src.slice(start, start + 700);
+    expect(block).toContain("requireAuth");
+    expect(block).toContain('"brand_owner"');
+    expect(block).toContain('"developer"');
+    expect(block).toContain('"branch_owner"');
+    expect(block).not.toContain('"branch_staff"');
   });
 });
 
@@ -403,7 +547,18 @@ describe("formatPetpoojaV21Payload — vendor-locked structure (sample 2026-10-2
           ],
         },
       ],
-      pricing: { itemTotal: 300, discount: 0, gst: 15, deliveryFee: 50, packagingFee: 20, grandTotal: 385 },
+      pricing: {
+        taxModel: "exclusive",
+        taxInclusive: false,
+        itemTotal: 300,
+        discount: 0,
+        gst: 16,
+        foodGst: 15,
+        packagingGst: 1,
+        deliveryFee: 50,
+        packagingFee: 20,
+        grandTotal: 386,
+      },
     };
   }
 
@@ -454,10 +609,11 @@ describe("formatPetpoojaV21Payload — vendor-locked structure (sample 2026-10-2
     expect(order.orderID).toBe("bgx_fixture_2");
     expect(order.callback_url).toBe("https://callback.example.test/petpooja/webhook");
     expect(order.payment_type).toBe("COD");
-    // Ruling 2026-11-02: total includes the courier fee; COD cash equals it.
-    expect(order.collect_cash).toBe("385.00");
-    expect(order.total).toBe("385.00");
-    expect(order.tax_total).toBe("15.00");
+    // Ruling 2026-11-02 + exclusive model: total includes courier fee +
+    // packaging GST; COD cash equals it.
+    expect(order.collect_cash).toBe("386.00");
+    expect(order.total).toBe("386.00");
+    expect(order.tax_total).toBe("16.00");
     expect(order).not.toHaveProperty("tax");
     // enable_delivery is a NUMBER (0 = third-party riders, always correct here;
     // the sample's `1` is a restaurant-rider example).
@@ -470,8 +626,10 @@ describe("formatPetpoojaV21Payload — vendor-locked structure (sample 2026-10-2
     expect(order.dc_gst_details).toEqual([
       { gst_liable: "restaurant", amount: "0.00" },
     ]);
+    expect(order.pc_tax_amount).toBe("1.00");
+    expect(order.pc_tax_percentage).toBe("5");
     expect(order.pc_gst_details).toEqual([
-      { gst_liable: "restaurant", amount: "0.00" },
+      { gst_liable: "restaurant", amount: "1.00" },
     ]);
     expect(order.otp).toBe("");
     expect(order.ondc_bap).toBe("");
@@ -672,5 +830,45 @@ describe("Petpooja QA relay branch scope", () => {
       /outside your assigned branches/
     );
     expect(() => assertPetpoojaRelayAccess(staffA, "branch_a")).not.toThrow();
+  });
+});
+
+/**
+ * The relay and the production KOT builder share ONE subset search
+ * (`resolveFoodGstTaxRows` in financials.ts). These pin its contract where it
+ * is visible from the runner, so the two paths cannot drift apart.
+ */
+describe("captured tax-row selection (shared with the production KOT builder)", () => {
+  const MIXED = [
+    { id: "3928", name: "CGST", rate: 2.5 },
+    { id: "3929", name: "SGST", rate: 2.5 },
+    { id: "4001", name: "Packing GST", rate: 18 },
+  ];
+
+  it("selects the 2.5/2.5 pair and excludes the 18% packing row", () => {
+    const { rows, gap } = resolveSandboxTaxRows(MIXED, 5);
+    expect(gap).toBeNull();
+    expect(rows.map((row) => row.id)).toEqual(["3928", "3929"]);
+    expect(rows.map((row) => row.rate)).toEqual(["2.5", "2.5"]);
+  });
+
+  it("prefers a single 5% row over a 2.5 pair when the outlet publishes both", () => {
+    const { rows } = resolveSandboxTaxRows(
+      [...MIXED, { id: "4002", name: "GST 5%", rate: 5 }],
+      5
+    );
+    expect(rows.map((row) => row.id)).toEqual(["4002"]);
+  });
+
+  it("reports a gap when no row/subset composes the rate", () => {
+    const { rows, gap } = resolveSandboxTaxRows([{ id: "4001", name: "Packing GST", rate: 18 }], 5);
+    expect(rows).toEqual([]);
+    expect(gap).toMatch(/cannot represent the 5%/);
+  });
+
+  it("reports a gap when the outlet captured no catalogue at all", () => {
+    const { rows, gap } = resolveSandboxTaxRows([], 5);
+    expect(rows).toEqual([]);
+    expect(gap).toMatch(/no captured Petpooja tax catalogue/);
   });
 });

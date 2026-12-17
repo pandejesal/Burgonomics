@@ -397,3 +397,105 @@ describe("cash courier recovery (2026-12-06)", () => {
     expect(summary.cashCourierFeePaise).toBe(13_500); // 3 x 4,500, rounded once
   });
 });
+
+/**
+ * Exclusive-GST model (2026-12-16): an order stamped
+ * `pricing.taxModel === "exclusive"` stores pre-GST net food, so the commission
+ * base is used DIRECTLY. An unstamped legacy order stores GST-inclusive net
+ * food and keeps the `/ (1 + GST_RATE)` extraction. All three accumulation
+ * sites (online, completed cash, branch-UPI counter) must agree.
+ */
+describe("exclusive vs legacy GST commission base (2026-12-16)", () => {
+  function exclusiveOnlineOrder(overrides: Record<string, any> = {}) {
+    return order({
+      payment: { capturedAmountPaise: 26_075 },
+      pricing: {
+        taxModel: "exclusive",
+        taxInclusive: false,
+        foodSubtotal: 200,
+        discount: 0,
+        loyaltyDiscount: 0,
+        packagingFee: 15,
+        deliveryFee: 35,
+        gst: 10.75,
+        grandTotal: 260.75,
+        split: { courierFeePaise: 3_500, deliverySubsidyPaise: 0 },
+      },
+      ...overrides,
+    });
+  }
+
+  it("online exclusive: base is the stored pre-GST net food, no /1.05", () => {
+    const summary = summarizeSettlementOrders([exclusiveOnlineOrder()], scope);
+    // Base 20,000 exactly → 5% = 1,000, GST 18% = 180.
+    expect(summary.brandCommissionPaise).toBe(1_000);
+    expect(summary.brandCommissionGstPaise).toBe(180);
+    expect(summary.brandCommissionTotalPaise).toBe(1_180);
+    // The legacy unstamped twin keeps the extraction (952 + 171 = 1,123).
+    const legacy = summarizeSettlementOrders([order()], scope);
+    expect(legacy.brandCommissionTotalPaise).toBe(1_123);
+  });
+
+  it("mixed month: legacy and exclusive bases sum exactly, rounded once", () => {
+    const summary = summarizeSettlementOrders(
+      [order({ id: "ord_legacy" }), exclusiveOnlineOrder({ id: "ord_excl" })],
+      scope
+    );
+    // Exact base = 20,000/1.05 (legacy) + 20,000 (exclusive) = 39,047.619…
+    const baseExact = 20_000 / (1 + GST_RATE) + 20_000;
+    const commissionPaise = Math.round(baseExact * BRAND_COMMISSION_RATE);
+    const gstPaise = Math.round(commissionPaise * COMMISSION_GST_RATE);
+    expect(summary.brandCommissionPaise).toBe(commissionPaise);
+    expect(summary.brandCommissionGstPaise).toBe(gstPaise);
+  });
+
+  it("online exclusive partial refund scales the direct base", () => {
+    const summary = summarizeSettlementOrders(
+      [
+        exclusiveOnlineOrder({
+          settlementProcessedRefunds: { rf_1: 5_215 },
+          refundedTotalPaise: 5_215,
+          refundStatus: "partially_refunded",
+        }),
+      ],
+      scope
+    );
+    // Kept ratio = (26,075 - 5,215) / 26,075 = 0.8 → base 16,000 exactly.
+    expect(summary.brandCommissionPaise).toBe(800);
+    expect(summary.brandCommissionGstPaise).toBe(144);
+    expect(summary.brandCommissionTotalPaise).toBe(944);
+  });
+
+  it("cash + branch-UPI exclusive: direct base on both counter sites", () => {
+    const cash = {
+      id: "ord_cash_excl",
+      branchId: "br_a",
+      status: { code: "DELIVERED" },
+      paymentMethod: "cod",
+      settlementEffectiveAtMs: NOV.startMs + 120_000,
+      pricing: {
+        taxModel: "exclusive",
+        taxInclusive: false,
+        foodSubtotal: 200,
+        discount: 0,
+        loyaltyDiscount: 0,
+        deliveryFee: 45,
+        grandTotal: 260.75,
+        split: { courierFeePaise: 4_500, deliverySubsidyPaise: 0 },
+      },
+    };
+    const codSummary = summarizeSettlementOrders([cash], scope);
+    expect(codSummary.cashCommissionBasePaise).toBe(20_000);
+    expect(codSummary.cashCommissionPaise).toBe(1_000);
+    expect(codSummary.cashCommissionGstPaise).toBe(180);
+    expect(codSummary.cashCommissionTotalPaise).toBe(1_180);
+
+    const upiSummary = summarizeSettlementOrders(
+      [{ ...cash, id: "ord_upi_excl", paymentMethod: "upi", customerId: "cust_walkin" }],
+      scope
+    );
+    expect(upiSummary.branchUpiOrders).toBe(1);
+    expect(upiSummary.cashCommissionBasePaise).toBe(20_000);
+    expect(upiSummary.cashCommissionTotalPaise).toBe(1_180);
+  });
+});

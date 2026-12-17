@@ -53,6 +53,7 @@ import { bindDeliveryQuote, deliveryQuoteError, type BoundDeliveryQuote } from "
 import { assertServerOnlineDraft } from "../orders/createOnlineDraft";
 import { getRazorpayClient, getRazorpayKeyId } from "./razorpayClient";
 import { isOrderTerminalForRouteTransfer } from "./routeTransfers";
+import { posSyncQueueFields } from "./posSyncQueue";
 
 export { getOtpHmacSecret };
 import { isDeliveryOtpEligible, hasDeliveryOtpHash, mintDeliveryOtp } from "../orders/deliveryOtp";
@@ -2948,9 +2949,18 @@ export async function completeRecoveredCapture(args: {
       orderData?.paymentStatus === "completed" ||
       lifecycleCode === "CONFIRMED";
     if (alreadyConfirmed) {
+      const terminal = isTerminalOrderStatus(orderData);
+      // Durable POS queue + push, exactly like the fresh-confirm lane below:
+      // an already-confirmed order whose confirm died before any queue stamp
+      // (or whose inline push never ran) must still reach the kitchen. The
+      // guarded helper is `{}` when acceptance/park/processing already owns
+      // the row, and the push dedupes on recorded acceptance — a terminal
+      // order is never queued or pushed.
+      const recoveryQueueFields = terminal ? {} : posSyncQueueFields(orderData);
       await orderRef.set(
         {
           captureFulfillmentState: "confirmed",
+          ...recoveryQueueFields,
           updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
@@ -2959,7 +2969,10 @@ export async function completeRecoveredCapture(args: {
       // commit; every later capture is `already_confirmed`, so THIS is the last
       // automatic chance to close the obligation. A terminal order is settled
       // instead — it must never be committed (the money is going back).
-      await settleRecoveredCoupon(isTerminalOrderStatus(orderData));
+      await settleRecoveredCoupon(terminal);
+      if (!terminal) {
+        await pushConfirmedOrderToPos(orderId);
+      }
       return true;
     }
 
@@ -3481,6 +3494,16 @@ async function finishVerifiedPayment(args: {
         // "payment not confirmed yet — do not pay again". `null` rather than a
         // field delete so every datastore/mock agrees the marker is gone.
         reconciliation: null,
+        // KOT DURABILITY (webhook parity): queue the POS sync in THIS
+        // transaction, from the fresh snapshot, exactly as the webhook
+        // confirm does. The inline `pushConfirmedOrderToPos` fast path after
+        // this commit may still fail before writing anything — a disabled
+        // bridge (`PetpoojaDisabledError` is thrown before any write), a
+        // crash, or a failed push-claim transaction — and without the queue
+        // stamp the retry worker would never see this paid order. The helper
+        // is `{}` for a row already owned by acceptance/park/processing
+        // state, so a synced or parked order is never dragged back.
+        ...posSyncQueueFields(fresh),
         updatedAt: FieldValue.serverTimestamp(),
       };
       if (mintedOtp) {
@@ -3511,6 +3534,14 @@ async function finishVerifiedPayment(args: {
       !hasHash &&
       !terminalCanceledOrRefunded &&
       (normalized === "CONFIRMED" || laterStatus === false);
+    // Already-confirmed durability: a replayed verify whose confirm tx died
+    // before stamping the POS queue must still leave the order visible to
+    // the retry worker. The guarded helper returns `{}` for rows owned by
+    // acceptance/park/processing state, so this can never drag a synced or
+    // parked order back — and a terminal order is never queued.
+    const alreadyConfirmedQueueFields = terminalCanceledOrRefunded
+      ? {}
+      : posSyncQueueFields(fresh);
     if (backfillEligible) {
       const minted = mintDeliveryOtp(fresh, orderRef.id);
       if (minted) {
@@ -3523,11 +3554,32 @@ async function finishVerifiedPayment(args: {
             // B5: this path only runs for an ALREADY-confirmed order, so it is
             // also the natural place to retire a stale reconciliation marker.
             reconciliation: null,
+            ...alreadyConfirmedQueueFields,
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+      } else if (Object.keys(alreadyConfirmedQueueFields).length > 0) {
+        tx.set(
+          orderRef,
+          {
+            ...alreadyConfirmedQueueFields,
             updatedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
       }
+    } else if (Object.keys(alreadyConfirmedQueueFields).length > 0) {
+      // No-op replay (hash present / not OTP-eligible): the queue stamp is
+      // the only write this replay owes.
+      tx.set(
+        orderRef,
+        {
+          ...alreadyConfirmedQueueFields,
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
     }
 
     return {
@@ -3638,32 +3690,72 @@ async function finishVerifiedPayment(args: {
  * Post-confirm KOT dispatch for the client verify channel (webhook parity).
  *
  * Deliberately never throws. The payment is already captured, so a POS problem
- * is a kitchen-sync problem, not a payment problem: `pushOrderToPetpooja`
- * writes the authoritative failure state itself (`pending_retry`, or
+ * is a kitchen-sync problem, not a payment problem: the confirm transaction
+ * has already durably queued `pending_retry`, `pushOrderToPetpooja` writes
+ * the authoritative failure state itself (`pending_retry`, or
  * `reconciliation_required` for a transport-ambiguous POST) and releases its
- * claim, and swallowing here keeps that state from being masked by a 500 to
- * the payer.
+ * claim — and when a push wrote NOTHING (disabled bridge thrown before any
+ * write, failed claim transaction) this helper re-queues idempotently
+ * before swallowing, so the failure state is never masked by a 500 to the
+ * payer nor lost between the lanes.
  */
-async function pushConfirmedOrderToPos(orderId: string): Promise<void> {
+export async function pushConfirmedOrderToPos(orderId: string): Promise<void> {
+  // Best-effort durable queue for a push that wrote nothing (disabled
+  // bridge, failed push-claim transaction). `queueOrderForPetpoojaRetry`
+  // re-reads the order transactionally and only stamps `pending_retry`
+  // when no acceptance/park/processing/terminal state already owns the row,
+  // so this is a no-op in exactly the states the retry machinery already
+  // owns. Guarded: a partial POS-barrel double without the helper simply
+  // reports "not queued" instead of throwing on the payment path.
+  const queueForRetry = async (petpooja: any): Promise<boolean> => {
+    try {
+      const fn = petpooja?.queueOrderForPetpoojaRetry;
+      return typeof fn === "function" ? !!(await fn(orderId)) : false;
+    } catch {
+      return false;
+    }
+  };
+  let petpooja: any = null;
   try {
     // Lazy: the POS barrel is not on the payment path's import cost, and tests
     // that never confirm never load it.
-    const { pushOrderToPetpooja } = await import("../petpooja");
-    const pushed = await pushOrderToPetpooja(orderId);
+    petpooja = await import("../petpooja");
+    const pushed = await petpooja.pushOrderToPetpooja(orderId);
     if (!pushed) {
+      // `false` covers busy (a concurrent sender owns the claim), parked,
+      // terminal and gone — none of which this attempt queued. Only claim
+      // the retry worker owns the sync when a queue stamp is actually on
+      // the order after an idempotent queue attempt.
+      const queued = await queueForRetry(petpooja);
       console.warn(
-        `[Payments] KOT push deferred for order ${orderId} — POS sync outstanding, existing retry/reconciliation state owns it`
+        queued
+          ? `[Payments] KOT push deferred for order ${orderId} — durably queued pending_retry, retry worker owns the POS sync`
+          : `[Payments] KOT push did not confirm for order ${orderId} — no pending_retry queue written by this attempt (in-flight, parked or terminal state, if any, is already on the order)`
       );
     }
   } catch (err: any) {
+    // A claim-transaction failure throws a typed retryable error carrying
+    // whether the push already queued the order durably; a disabled bridge
+    // throws before any write, so the queue attempt below is what leaves
+    // the row visible to the retry worker (the confirm transaction above
+    // normally stamped it already, making this idempotent).
+    const queued =
+      err?.queuedForRetry === true ||
+      (await queueForRetry(petpooja).catch(() => false));
     console.warn(
-      `[Payments] KOT push failed for order ${orderId}:`,
+      `[Payments] KOT push failed for order ${orderId} (${err?.code || "error"}) — ${
+        queued
+          ? "durably queued pending_retry, retry worker owns the POS sync"
+          : "NOT queued by this attempt — no retry worker will see this order until the queue is repaired"
+      }:`,
       err?.message || err
     );
     await captureErrorSnapshot({
       source: "payments",
       severity: "high",
-      message: `Post-confirm KOT push threw for order ${orderId} — paid order stays confirmed, POS retry/reconciliation owns the sync`,
+      message: queued
+        ? `Post-confirm KOT push failed for order ${orderId} — paid order stays confirmed and is durably queued pending_retry for the POS retry worker`
+        : `Post-confirm KOT push failed for order ${orderId} — paid order stays confirmed but was NOT queued pending_retry by this attempt; POS sync needs operator attention`,
       orderId,
       errorStack: err?.stack,
     }).catch(() => undefined);

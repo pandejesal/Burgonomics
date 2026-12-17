@@ -1,0 +1,606 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Server } from "node:http";
+import type { AddressInfo } from "node:net";
+
+/**
+ * STAFF REVIEW SURFACE FOR PARKED PETPOOJA EVENTS (v1).
+ *
+ * `unmatched_petpooja_orders` (parked order-status callbacks) and
+ * `unmatched_petpooja_stock` (parked Item On/Off toggles) were written by the
+ * webhook handlers with no staff reader. This suite pins the new v1 contract:
+ *
+ *   1. both queues have a BOUNDED, newest-first list helper (no composite
+ *      index, legacy rows without `receivedAt` still listed);
+ *   2. reviewing is a TRANSACTION: typed 404 when missing, idempotent when the
+ *      row already carries a terminal verdict (the first reviewer is never
+ *      clobbered), evidence (`history`, refs, `reason`, `trusted`) preserved;
+ *   3. a review NEVER re-applies the parked callback: no write touches
+ *      `orders/*` or `products/*`;
+ *   4. GET /petpooja/unmatched and the two POST review routes enforce
+ *      requireAuth + the brand/developer/support role gate, validate the body,
+ *      and answer the documented shapes (opaque 500 on unexpected faults).
+ */
+
+vi.hoisted(() => {
+  process.env.BURGONOMICS_ENV = "dev";
+  process.env.APP_CHECK_ENFORCEMENT = "";
+  process.env.ALLOW_LEGACY_CLAIM_ADMIN = "";
+});
+
+const h = vi.hoisted(() => {
+  const docs: Record<string, any> = {};
+  /** Every persisted write, so the suite can prove no business state moved. */
+  const writes: Array<{ path: string; data: any }> = [];
+  const queries: Array<{ collection: string; limit: number | null }> = [];
+  const snapshots: any[] = [];
+  const verifyIdToken = vi.fn();
+
+  const applyPatch = (path: string, data: any, merge: boolean) => {
+    const next = merge && docs[path] ? { ...docs[path] } : {};
+    for (const [key, value] of Object.entries(data)) {
+      if (value === "MOCK_DELETE") delete next[key];
+      else next[key] = value;
+    }
+    docs[path] = next;
+  };
+
+  const makeDoc = (collectionName: string, docId: string): any => {
+    const path = `${collectionName}/${docId}`;
+    return {
+      id: docId,
+      path,
+      async get() {
+        return {
+          id: docId,
+          exists: docs[path] !== undefined,
+          data: () => (docs[path] === undefined ? undefined : { ...docs[path] }),
+          updateTime: undefined,
+        };
+      },
+      async set(data: any, options?: any) {
+        writes.push({ path, data });
+        applyPatch(path, data, options?.merge === true);
+      },
+      async update(data: any) {
+        if (docs[path] === undefined) throw new Error(`No document to update: ${path}`);
+        writes.push({ path, data });
+        applyPatch(path, data, true);
+      },
+      async delete() {
+        writes.push({ path, data: "MOCK_DELETE" });
+        delete docs[path];
+      },
+    };
+  };
+
+  const makeQuery = (name: string): any => {
+    let lim: number | null = null;
+    const q: any = {
+      where: () => q,
+      orderBy: () => q,
+      startAfter: () => q,
+      limit: (n: number) => {
+        lim = n;
+        return q;
+      },
+      async get() {
+        queries.push({ collection: name, limit: lim });
+        const ids = Object.keys(docs)
+          .filter((p) => {
+            const rest = p.slice(name.length + 1);
+            return p.startsWith(`${name}/`) && !rest.includes("/");
+          })
+          .sort()
+          .map((p) => p.slice(name.length + 1))
+          .slice(0, lim === null ? undefined : lim);
+        return {
+          docs: ids.map((id) => ({
+            id,
+            exists: true,
+            ref: makeDoc(name, id),
+            data: () => docs[`${name}/${id}`],
+          })),
+          empty: ids.length === 0,
+        };
+      },
+    };
+    return q;
+  };
+
+  const collection = (name: string): any => ({
+    doc: (id: string) => makeDoc(name, id),
+    limit: (n: number) => makeQuery(name).limit(n),
+    where: () => makeQuery(name),
+    get: () => makeQuery(name).get(),
+  });
+
+  const db: any = {
+    collection,
+    async runTransaction(fn: any) {
+      return fn({
+        get: (ref: any) => ref.get(),
+        set: (ref: any, data: any, opts?: any) => ref.set(data, opts),
+        update: (ref: any, data: any, opts?: any) =>
+          typeof ref.update === "function" ? ref.update(data, opts) : ref.set(data, opts),
+        delete: (ref: any) => ref.delete(),
+      });
+    },
+  };
+
+  return { docs, writes, queries, snapshots, verifyIdToken, db };
+});
+
+vi.mock("firebase-admin", () => {
+  const FieldValue = {
+    serverTimestamp: () => "MOCK_TIMESTAMP",
+    delete: () => "MOCK_DELETE",
+    increment: (n: number) => n,
+    arrayUnion: (v: unknown) => v,
+    arrayRemove: (...v: unknown[]) => v,
+  };
+  const firestoreFn: any = vi.fn(() => h.db);
+  firestoreFn.FieldValue = FieldValue;
+  const authFn: any = vi.fn(() => ({ verifyIdToken: h.verifyIdToken }));
+  return {
+    default: {
+      firestore: firestoreFn,
+      auth: authFn,
+      messaging: vi.fn(() => ({ send: vi.fn() })),
+      appCheck: vi.fn(() => ({ verifyToken: vi.fn() })),
+      initializeApp: vi.fn(),
+      apps: [{ name: "mock" }],
+      credential: { cert: vi.fn() },
+    },
+    firestore: firestoreFn,
+    auth: authFn,
+    messaging: vi.fn(() => ({ send: vi.fn() })),
+    appCheck: vi.fn(() => ({ verifyToken: vi.fn() })),
+    initializeApp: vi.fn(),
+    apps: [{ name: "mock" }],
+    credential: { cert: vi.fn() },
+  };
+});
+
+async function __adminModules() {
+  const { moduleMocks } = await import("./helpers/firebaseAdminMock");
+  return moduleMocks(await import("firebase-admin"));
+}
+vi.mock("firebase-admin/app", async () => (await __adminModules()).app);
+vi.mock("firebase-admin/firestore", async () => (await __adminModules()).firestore);
+vi.mock("firebase-admin/auth", async () => (await __adminModules()).auth);
+vi.mock("firebase-admin/messaging", async () => (await __adminModules()).messaging);
+vi.mock("firebase-admin/storage", async () => (await __adminModules()).storage);
+vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appCheck);
+vi.mock("../src/core/errors", async (importOriginal) => {
+  const actual: any = await importOriginal();
+  return {
+    ...actual,
+    captureErrorSnapshot: vi.fn(async (snapshot: any) => {
+      h.snapshots.push(snapshot);
+      return "err_test";
+    }),
+  };
+});
+
+import { app } from "../src/index";
+import {
+  listUnmatchedPetpoojaOrders,
+  listUnmatchedPetpoojaStock,
+  reviewUnmatchedPetpoojaOrder,
+  reviewUnmatchedPetpoojaStock,
+  PetpoojaUnmatchedReviewError,
+} from "../src/modules/petpooja/item86ingSync";
+
+const ORDER_DOC = "unmatched_petpooja_orders";
+const STOCK_DOC = "unmatched_petpooja_stock";
+
+let server: Server;
+let baseUrl: string;
+
+const ORDER_PARK = {
+  orderId: "ord_r1",
+  callbackOrderId: "cb_r1",
+  rawStatus: "5",
+  restId: "REST1",
+  branchId: "branch_1",
+  status: "needs_review",
+  trusted: true,
+  reason: "no order matched callback",
+  history: [{ type: "parked", eventHash: "abc", receivedAtMs: 100 }],
+  receivedAt: "MOCK_TIMESTAMP",
+};
+
+const STOCK_PARK = {
+  restId: "REST1",
+  branchId: "branch_1",
+  itemId: "101",
+  inStock: false,
+  status: "needs_review",
+  reason: "product does not exist",
+  receivedAt: "MOCK_TIMESTAMP",
+};
+
+/** Writes that would mean a review re-applied parked evidence. */
+const businessWrites = () =>
+  h.writes.filter(
+    (w) => w.path.startsWith("orders/") || w.path.startsWith("products/"),
+  );
+const writesFor = (path: string) => h.writes.filter((w) => w.path === path);
+
+beforeAll(async () => {
+  server = app.listen(0, "127.0.0.1");
+  await new Promise<void>((resolve, reject) => {
+    server.once("listening", () => resolve());
+    server.once("error", reject);
+  });
+  baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+});
+
+afterAll(async () => {
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+});
+
+beforeEach(() => {
+  for (const key of Object.keys(h.docs)) delete h.docs[key];
+  h.writes.length = 0;
+  h.queries.length = 0;
+  h.snapshots.length = 0;
+  h.verifyIdToken.mockReset();
+  h.verifyIdToken.mockResolvedValue({
+    uid: "uid_brand",
+    auth_time: Math.floor(Date.now() / 1000),
+  });
+  h.docs["users/uid_brand"] = { active: true };
+  h.docs["admins/uid_brand"] = { role: "brand_owner", branchIds: [] };
+});
+
+function seeded(extra: { role?: string } = {}) {
+  h.docs["users/uid_branch"] = { active: true };
+  h.docs["admins/uid_branch"] = { role: extra.role ?? "branch_owner", branchIds: ["branch_1"] };
+}
+
+const get = (path: string, token = "staff-token") =>
+  fetch(`${baseUrl}${path}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+
+const post = (path: string, body: unknown = {}, token: string | null = "staff-token") =>
+  fetch(`${baseUrl}${path}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...(token === null ? {} : { Authorization: `Bearer ${token}` }),
+    },
+    body: JSON.stringify(body),
+  });
+
+describe("list helpers (bounded, newest-first, legacy-safe)", () => {
+  it("lists bounded order rows newest-first, with legacy rows (no receivedAt) kept", async () => {
+    h.docs[`${ORDER_DOC}/upo_old`] = { status: "needs_review", receivedAtMs: 100 };
+    h.docs[`${ORDER_DOC}/upo_mid`] = { status: "needs_review", receivedAtMs: 200 };
+    h.docs[`${ORDER_DOC}/upo_new`] = { status: "reviewed", receivedAt: 300 };
+    h.docs[`${ORDER_DOC}/upo_legacy`] = { orderId: "legacy" };
+
+    const rows = await listUnmatchedPetpoojaOrders(50);
+
+    expect(rows.map((r) => r.id)).toEqual(["upo_new", "upo_mid", "upo_old", "upo_legacy"]);
+    // The legacy row is listed with its (missing-field) data, never dropped.
+    expect(rows.at(-1)?.data).toMatchObject({ orderId: "legacy" });
+    expect(rows.at(-1)?.data.status).toBeUndefined();
+    const orderQuery = h.queries.find((q) => q.collection === ORDER_DOC);
+    expect(orderQuery?.limit).toBe(50);
+  });
+
+  it("clamps the requested window to 1..200", async () => {
+    await listUnmatchedPetpoojaOrders(9999);
+    expect(h.queries.find((q) => q.collection === ORDER_DOC)?.limit).toBe(200);
+
+    await listUnmatchedPetpoojaStock(0);
+    expect(h.queries.find((q) => q.collection === STOCK_DOC)?.limit).toBe(1);
+  });
+
+  it("lists stock rows newest-first from the server-only queue", async () => {
+    h.docs[`${STOCK_DOC}/ups_a`] = { ...STOCK_PARK, receivedAtMs: 10 };
+    h.docs[`${STOCK_DOC}/ups_b`] = { ...STOCK_PARK, receivedAtMs: 20 };
+    h.docs[`${STOCK_DOC}/ups_legacy`] = { itemId: "9" };
+
+    const rows = await listUnmatchedPetpoojaStock(200);
+
+    expect(rows.map((r) => r.id)).toEqual(["ups_b", "ups_a", "ups_legacy"]);
+    expect(rows.at(-1)?.data).toEqual({ itemId: "9" });
+    expect(h.queries.find((q) => q.collection === STOCK_DOC)?.limit).toBe(200);
+  });
+});
+
+describe("reviewUnmatchedPetpoojaOrder — transactional ACK", () => {
+  it("records a reviewed decision, preserves evidence and never touches order state", async () => {
+    h.docs[`${ORDER_DOC}/upo_r1`] = { ...ORDER_PARK };
+    h.docs["orders/ord_r1"] = { id: "ord_r1", status: "CONFIRMED", totalPaise: 1234 };
+    const beforeOrder = { ...h.docs["orders/ord_r1"] };
+
+    const result = await reviewUnmatchedPetpoojaOrder("upo_r1", "uid_reviewer", {
+      status: "reviewed",
+      note: "  looked at POS, no matching order  ",
+    });
+
+    expect(result).toMatchObject({
+      kind: "order",
+      id: "upo_r1",
+      status: "reviewed",
+      reviewedBy: "uid_reviewer",
+      reviewNote: "looked at POS, no matching order",
+      alreadyReviewed: false,
+    });
+    expect(result.reviewedAt).toBeNull();
+    expect(typeof result.reviewedAtMs).toBe("number");
+
+    const stored = h.docs[`${ORDER_DOC}/upo_r1`];
+    expect(stored).toMatchObject({
+      status: "reviewed",
+      reviewedBy: "uid_reviewer",
+      reviewedAt: "MOCK_TIMESTAMP",
+      reviewNote: "looked at POS, no matching order",
+    });
+    // Evidence is untouched by the merge.
+    expect(stored.orderId).toBe("ord_r1");
+    expect(stored.reason).toBe(ORDER_PARK.reason);
+    expect(stored.trusted).toBe(true);
+    expect(stored.history).toEqual(ORDER_PARK.history);
+
+    // Exactly one write, to the park doc; business state is untouched.
+    expect(h.writes.map((w) => w.path)).toEqual([`${ORDER_DOC}/upo_r1`]);
+    expect(businessWrites()).toEqual([]);
+    expect(h.docs["orders/ord_r1"]).toEqual(beforeOrder);
+  });
+
+  it("is idempotent: an already reviewed row keeps its first reviewer and verdict", async () => {
+    h.docs[`${ORDER_DOC}/upo_r2`] = {
+      ...ORDER_PARK,
+      status: "reviewed",
+      reviewedBy: "uid_first",
+      reviewedAt: "MOCK_TIMESTAMP",
+      reviewedAtMs: 111,
+      reviewNote: "first note",
+    };
+
+    const result = await reviewUnmatchedPetpoojaOrder("upo_r2", "uid_second", {
+      status: "ignored",
+      note: "second note",
+    });
+
+    expect(result).toMatchObject({
+      kind: "order",
+      id: "upo_r2",
+      status: "reviewed",
+      reviewedBy: "uid_first",
+      reviewNote: "first note",
+      alreadyReviewed: true,
+    });
+    expect(result.reviewedAt).toBe("MOCK_TIMESTAMP");
+    expect(result.reviewedAtMs).toBe(111);
+    // No second write: the later reviewer cannot clobber the decision.
+    expect(h.writes).toEqual([]);
+    expect(h.docs[`${ORDER_DOC}/upo_r2`].reviewedBy).toBe("uid_first");
+    expect(h.docs[`${ORDER_DOC}/upo_r2`].reviewNote).toBe("first note");
+  });
+
+  it("answers a typed 404 for a missing row", async () => {
+    await expect(
+      reviewUnmatchedPetpoojaOrder("upo_missing", "uid_reviewer", {}),
+    ).rejects.toMatchObject({
+      name: "PetpoojaUnmatchedReviewError",
+      statusCode: 404,
+      code: "PETPOOJA_UNMATCHED_NOT_FOUND",
+    });
+    expect(h.writes).toEqual([]);
+  });
+
+  it("rejects invalid ids, statuses, reviewers and oversized notes", async () => {
+    const cases: Array<() => Promise<unknown>> = [
+      () => reviewUnmatchedPetpoojaOrder("", "uid_reviewer", {}),
+      () => reviewUnmatchedPetpoojaOrder("upo/one", "uid_reviewer", {}),
+      () => reviewUnmatchedPetpoojaOrder("x".repeat(205), "uid_reviewer", {}),
+      () => reviewUnmatchedPetpoojaOrder("upo_r1", "", {}),
+      () => reviewUnmatchedPetpoojaOrder("upo_r1", "uid_reviewer", { status: "approved" as any }),
+      () => reviewUnmatchedPetpoojaOrder("upo_r1", "uid_reviewer", { note: "n".repeat(501) }),
+    ];
+    for (const run of cases) {
+      await expect(run()).rejects.toBeInstanceOf(PetpoojaUnmatchedReviewError);
+    }
+    expect(h.writes).toEqual([]);
+  });
+
+  it("defaults the status to reviewed when the body carries none", async () => {
+    h.docs[`${ORDER_DOC}/upo_r3`] = { ...ORDER_PARK };
+    const result = await reviewUnmatchedPetpoojaOrder("upo_r3", "uid_reviewer", {});
+    expect(result.status).toBe("reviewed");
+    expect(result.reviewNote).toBeNull();
+    expect(h.docs[`${ORDER_DOC}/upo_r3`]).toMatchObject({
+      status: "reviewed",
+      reviewedBy: "uid_reviewer",
+    });
+  });
+});
+
+describe("reviewUnmatchedPetpoojaStock — transactional ACK", () => {
+  it("records an ignored decision and never re-applies the toggle", async () => {
+    h.docs[`${STOCK_DOC}/ups_r1`] = { ...STOCK_PARK };
+    h.docs["products/prod_101"] = { id: "prod_101", branchId: "branch_1", inStock: true };
+    const beforeProduct = { ...h.docs["products/prod_101"] };
+
+    const result = await reviewUnmatchedPetpoojaStock("ups_r1", "uid_reviewer", {
+      status: "ignored",
+      note: "stale toggle from a delisted SKU",
+    });
+
+    expect(result).toMatchObject({
+      kind: "stock",
+      id: "ups_r1",
+      status: "ignored",
+      alreadyReviewed: false,
+    });
+    expect(h.docs[`${STOCK_DOC}/ups_r1`]).toMatchObject({
+      status: "ignored",
+      reviewedBy: "uid_reviewer",
+      reviewNote: "stale toggle from a delisted SKU",
+      reviewedAt: "MOCK_TIMESTAMP",
+    });
+    // The parked `inStock` evidence stays evidence; the product is untouched.
+    expect(h.docs[`${STOCK_DOC}/ups_r1`].inStock).toBe(false);
+    expect(h.docs["products/prod_101"]).toEqual(beforeProduct);
+    expect(h.writes.map((w) => w.path)).toEqual([`${STOCK_DOC}/ups_r1`]);
+    expect(businessWrites()).toEqual([]);
+  });
+
+  it("is idempotent and typed 404s a missing stock row", async () => {
+    h.docs[`${STOCK_DOC}/ups_r2`] = {
+      ...STOCK_PARK,
+      status: "ignored",
+      reviewedBy: "uid_first",
+      reviewedAtMs: 5,
+    };
+    const again = await reviewUnmatchedPetpoojaStock("ups_r2", "uid_second", {
+      status: "reviewed",
+    });
+    expect(again).toMatchObject({
+      status: "ignored",
+      reviewedBy: "uid_first",
+      alreadyReviewed: true,
+    });
+    expect(h.writes).toEqual([]);
+
+    await expect(
+      reviewUnmatchedPetpoojaStock("ups_missing", "uid_reviewer", {}),
+    ).rejects.toMatchObject({
+      statusCode: 404,
+      code: "PETPOOJA_UNMATCHED_NOT_FOUND",
+    });
+  });
+});
+
+describe("route: GET /petpooja/unmatched", () => {
+  it("requires authentication", async () => {
+    const res = await fetch(`${baseUrl}/petpooja/unmatched`);
+    expect(res.status).toBe(401);
+  });
+
+  it("denies a role outside brand_owner/developer/support", async () => {
+    seeded();
+    h.verifyIdToken.mockResolvedValue({ uid: "uid_branch", auth_time: 1 });
+    const res = await get("/petpooja/unmatched", "branch-token");
+    expect(res.status).toBe(403);
+  });
+
+  it("returns open rows by default and all rows with ?status=all", async () => {
+    h.docs[`${ORDER_DOC}/upo_open`] = { ...ORDER_PARK };
+    h.docs[`${ORDER_DOC}/upo_done`] = { ...ORDER_PARK, status: "reviewed", reviewedBy: "x" };
+    h.docs[`${STOCK_DOC}/ups_open`] = { ...STOCK_PARK };
+    h.docs[`${STOCK_DOC}/ups_done`] = { ...STOCK_PARK, status: "ignored", reviewedBy: "x" };
+
+    const openRes = await get("/petpooja/unmatched");
+    expect(openRes.status).toBe(200);
+    const open = await openRes.json();
+    expect(Object.keys(open).sort()).toEqual(["orders", "stock"]);
+    expect(open.orders.map((r: any) => r.id)).toEqual(["upo_open"]);
+    expect(open.stock.map((r: any) => r.id)).toEqual(["ups_open"]);
+
+    const allRes = await get("/petpooja/unmatched?status=all");
+    expect(allRes.status).toBe(200);
+    const all = await allRes.json();
+    expect(all.orders.map((r: any) => r.id).sort()).toEqual(["upo_done", "upo_open"]);
+    expect(all.stock.map((r: any) => r.id).sort()).toEqual(["ups_done", "ups_open"]);
+  });
+
+  it("rejects an unknown/duplicated status filter", async () => {
+    expect((await get("/petpooja/unmatched?status=bogus")).status).toBe(400);
+    expect((await get("/petpooja/unmatched?status=open&status=all")).status).toBe(400);
+  });
+});
+
+describe("route: POST review decisions", () => {
+  it("requires authentication and the same role gate", async () => {
+    const unauth = await post("/petpooja/unmatched/orders/upo_r1/review", {}, null);
+    expect(unauth.status).toBe(401);
+
+    seeded();
+    h.verifyIdToken.mockResolvedValue({ uid: "uid_branch", auth_time: 1 });
+    expect(
+      (await post("/petpooja/unmatched/orders/upo_r1/review", {}, "branch-token")).status,
+    ).toBe(403);
+    expect(
+      (await post("/petpooja/unmatched/stock/ups_r1/review", {}, "branch-token")).status,
+    ).toBe(403);
+  });
+
+  it("reviews an order park and answers the result body", async () => {
+    h.docs[`${ORDER_DOC}/upo_r1`] = { ...ORDER_PARK };
+    h.docs["orders/ord_r1"] = { id: "ord_r1", status: "CONFIRMED" };
+
+    const res = await post("/petpooja/unmatched/orders/upo_r1/review", {
+      status: "ignored",
+      note: "duplicate callback",
+    });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body).toMatchObject({
+      kind: "order",
+      id: "upo_r1",
+      status: "ignored",
+      reviewedBy: "uid_brand",
+      reviewNote: "duplicate callback",
+      alreadyReviewed: false,
+    });
+    expect(h.docs[`${ORDER_DOC}/upo_r1`].status).toBe("ignored");
+    expect(businessWrites()).toEqual([]);
+  });
+
+  it("reviews a stock park and is idempotent on a second press", async () => {
+    h.docs[`${STOCK_DOC}/ups_r1`] = { ...STOCK_PARK };
+
+    const first = await post("/petpooja/unmatched/stock/ups_r1/review", {});
+    expect(first.status).toBe(200);
+    expect((await first.json()).status).toBe("reviewed");
+
+    const second = await post("/petpooja/unmatched/stock/ups_r1/review", {
+      status: "ignored",
+      note: "second opinion",
+    });
+    expect(second.status).toBe(200);
+    const again = await second.json();
+    expect(again).toMatchObject({
+      status: "reviewed",
+      reviewedBy: "uid_brand",
+      alreadyReviewed: true,
+    });
+    expect(writesFor(`${STOCK_DOC}/ups_r1`)).toHaveLength(1);
+  });
+
+  it("answers 404 for a missing park row", async () => {
+    const res = await post("/petpooja/unmatched/orders/upo_missing/review", {});
+    expect(res.status).toBe(404);
+    expect(await res.json()).toEqual({ error: "Review item not found" });
+    expect(h.writes).toEqual([]);
+  });
+
+  it("validates the body: unknown status, unknown keys and oversized notes are 400", async () => {
+    h.docs[`${ORDER_DOC}/upo_r1`] = { ...ORDER_PARK };
+    expect(
+      (await post("/petpooja/unmatched/orders/upo_r1/review", { status: "approved" })).status,
+    ).toBe(400);
+    expect(
+      (await post("/petpooja/unmatched/orders/upo_r1/review", { bogus: true })).status,
+    ).toBe(400);
+    expect(
+      (await post("/petpooja/unmatched/orders/upo_r1/review", { note: "n".repeat(501) })).status,
+    ).toBe(400);
+    // Nothing was written for any rejected body.
+    expect(h.writes).toEqual([]);
+  });
+
+  it("accepts an empty body as an acknowledge", async () => {
+    h.docs[`${ORDER_DOC}/upo_r1`] = { ...ORDER_PARK };
+    const res = await post("/petpooja/unmatched/orders/upo_r1/review", {});
+    expect(res.status).toBe(200);
+    expect((await res.json()).status).toBe("reviewed");
+  });
+});

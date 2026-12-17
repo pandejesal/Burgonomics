@@ -13,9 +13,8 @@
     "noEmit": true,
     "declaration": true,
     "declarationMap": true,
-    "baseUrl": ".",
     "paths": {
-      "@burgonomics/shared/*": ["src/*"]
+      "@burgonomics/shared/*": ["./src/*"]
     }
   },
   "include": ["src/**/*"],

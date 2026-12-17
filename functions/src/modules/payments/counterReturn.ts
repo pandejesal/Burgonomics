@@ -59,6 +59,28 @@ interface TransactionOutcome {
   branchId: string | null;
 }
 
+/**
+ * The outstanding-after amount to report for a REPLAY.
+ *
+ * Entries written by the current code carry `outstandingPaise`; a legacy row
+ * written before that field existed does not, and `Number(undefined)` is NaN.
+ * A NaN must never travel back to a client as a money amount, so fall back to
+ * the in-transaction evidence the forward path itself uses:
+ * `max(0, capturedPaise - refunds now recorded)`. At replay time the recorded
+ * refunds already include this return, so the result is exactly the
+ * outstanding-after of the replayed segment — derived, never guessed from the
+ * client's claim.
+ */
+function replayOutstandingPaise(
+  entry: any,
+  capturedPaise: number,
+  newRefundedPaise: number
+): number {
+  const recorded = Number(entry?.outstandingPaise);
+  if (Number.isFinite(recorded) && recorded >= 0) return Math.round(recorded);
+  return Math.max(0, Math.round(capturedPaise) - Math.round(newRefundedPaise));
+}
+
 function fail(code: string, message: string, status: number): never {
   throw serviceError(code, message, status);
 }
@@ -246,7 +268,7 @@ export async function markCounterUpiReturn(
             ? replayed.returnMethod
             : params.method,
           outstandingBeforePaise: replayState,
-          outstandingPaise: Number(replayed.outstandingPaise),
+          outstandingPaise: replayOutstandingPaise(replayed, capturedPaise, priorRefunded),
           fullyReturned: replayed.fullyReturned === true,
         },
         audit: false,
@@ -296,7 +318,7 @@ export async function markCounterUpiReturn(
             ? legacyReplayed.returnMethod
             : params.method,
           outstandingBeforePaise: replayState,
-          outstandingPaise: Number(legacyReplayed.outstandingPaise),
+          outstandingPaise: replayOutstandingPaise(legacyReplayed, capturedPaise, priorRefunded),
           fullyReturned: legacyReplayed.fullyReturned === true,
         },
         audit: false,
@@ -354,7 +376,7 @@ export async function markCounterUpiReturn(
                 ? recorded.returnMethod
                 : params.method,
               outstandingBeforePaise: recordedState,
-              outstandingPaise: Number(recorded.outstandingPaise),
+              outstandingPaise: replayOutstandingPaise(recorded, capturedPaise, priorRefunded),
               fullyReturned: recorded.fullyReturned === true,
             },
             audit: false,

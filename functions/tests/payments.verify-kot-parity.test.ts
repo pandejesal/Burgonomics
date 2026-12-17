@@ -327,7 +327,9 @@ describe("verify-path KOT parity", () => {
 
   it("a failed POS push never un-confirms the captured payment", async () => {
     // Live POS path, but the branch has no petpoojaStoreId: orderPush fails
-    // closed BEFORE any fetch and parks the order in the retry lane.
+    // closed BEFORE any fetch with a deterministic structural refusal
+    // (unlinked outlet) and parks the order as blocked_configuration (never
+    // burning retries on a configuration error that cannot self-heal).
     config.mock.petpoojaPos = false;
     seedConfirmableOrder("order_kot_fail", "branch_without_pos");
     writeLog.length = 0;
@@ -340,8 +342,9 @@ describe("verify-path KOT parity", () => {
     const order = docs.get("orders/order_kot_fail")!.data;
     expect(order.paymentStatus).toBe("completed");
     expect(order.status).toMatchObject({ code: "CONFIRMED" });
-    // The POS sync is outstanding in its EXISTING retry state, not silently lost.
-    expect(order.petpoojaStatus).toBe("pending_retry");
+    // The POS sync is visibly outstanding in its blocked-configuration state,
+    // not silently lost and not left claiming a pending retry.
+    expect(order.petpoojaStatus).toBe("blocked_configuration");
     expect(order.petpoojaOrderId).toBeUndefined();
     expect(kotMarkerWrites("order_kot_fail")).toHaveLength(0);
     expect(fetchStub).not.toHaveBeenCalled();

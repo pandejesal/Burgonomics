@@ -95,6 +95,10 @@ describe("review sweep: revocation-checked optional auth on money routes", () =>
       "/payments/createPaymentOrder",
       "/payments/verifyPayment",
       "/coupons/quote",
+      // R5-F6: the available-coupon list is identity-scoped (per-customer
+      // eligibility), so a revoked token must be refused here too. A request
+      // with NO Authorization header remains a guest — the middleware allows it.
+      "/coupons/available",
       "/porter/quote",
       "/dispatch/quote",
     ]) {
@@ -105,8 +109,5 @@ describe("review sweep: revocation-checked optional auth on money routes", () =>
       const window = source.slice(at, at + 220);
       expect(window).toContain("optionalAuthWithRevocationCheck");
     }
-    // The genuinely public catalogue stays guest-friendly.
-    const available = source.indexOf('"/coupons/available"');
-    expect(source.slice(available, available + 120)).toContain("optionalAuth,");
   });
 });

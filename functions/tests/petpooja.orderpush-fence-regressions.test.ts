@@ -99,6 +99,7 @@ describe("Petpooja KOT push — fence / acceptance-generation regressions", () =
     savedDocs["products/prod_branch_k1_7765862"] = {
       id: "prod_branch_k1_7765862",
       branchId: "branch_k1",
+      name: "Burger",
       petpoojaItemId: "7765862",
       price: 199,
       inStock: true,
@@ -121,7 +122,9 @@ describe("Petpooja KOT push — fence / acceptance-generation regressions", () =
           quantity: 1,
         },
       ],
-      pricing: { grandTotal: 208.95, gst: 9.95 },
+      // New-model (ex-GST) order: carries the pricing engine's exclusive stamp
+      // (a legacy row without taxModel is GST-inclusive by definition).
+      pricing: { taxModel: "exclusive", taxInclusive: false, grandTotal: 208.95, gst: 9.95 },
       status: "pending",
     };
   });

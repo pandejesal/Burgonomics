@@ -1489,11 +1489,13 @@ service cloud.firestore {
       // (core supportService.ts:328; partner useTickets -> partnerFunctionsApi),
       // and the server writes with the Admin SDK, which bypasses these rules.
       allow create: if false;
-      // Loop 7: staff update field mask â€” direct client writes may advance
-      // workflow (status/resolution/assignedTo/timeline) but money-action and
-      // identity fields resolve server-side only (POST /tickets/resolve).
-      // Brand authority now shares the exact same workflow as branch staff â€”
-      // one helper, two arms; only the mask can differ, and it cannot.
+      // Loop 7: staff update field mask. The ENFORCED allowlist is
+      // status/lastActivityAt/updatedAt only (see ticketWorkflowUpdateOnly);
+      // resolution, assignedTo and timeline are SERVER-ONLY (POST
+      // /tickets/resolve and the ticket service write them). Money-action and
+      // identity fields resolve server-side only as well. Brand authority now
+      // shares the exact same workflow as branch staff: one helper, two arms;
+      // only the mask can differ, and it cannot.
       allow update: if (isBrandOwner() && ticketWorkflowUpdateOnly()) || (
         isBranchOwner() && ownsBranch(resource.data.branchId) &&
         ticketWorkflowUpdateOnly()
@@ -2322,6 +2324,26 @@ service cloud.firestore {
 
     // Staff issue trail ("coupon issued to this customer").
     match /coupon_issues/{issueId} {
+      allow read: if isBrandOwner();
+      allow write: if false;
+    }
+
+    // Coupon reconciliation evidence. The server writes these rows as the
+    // human-readable record of a coupon commit that contradicted its binding or
+    // obligation, and `coupon_conflicts` is the operator's review queue. The
+    // default deny gave brand owners no read at all; they are read-only here and
+    // client writes stay denied (Admin SDK bypasses these rules).
+    match /coupon_conflicts/{docId} {
+      allow read: if isBrandOwner();
+      allow write: if false;
+    }
+
+    match /coupon_obligations/{docId} {
+      allow read: if isBrandOwner();
+      allow write: if false;
+    }
+
+    match /coupon_gateway_bindings/{docId} {
       allow read: if isBrandOwner();
       allow write: if false;
     }

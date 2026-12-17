@@ -1,15 +1,20 @@
 /**
- * Tax and brand-commercial constants (owner decision 2026-11-30).
+ * Tax and brand-commercial constants (owner decision 2026-12-16).
  *
- * Menu prices are GST-inclusive at 5% (`GST_RATE`). The brand commission is 5%
- * of the PRE-GST net food value, plus 18% GST on the commission itself. Delivery
- * is free for the customer when the GROSS food subtotal (before discounts, GST
- * inclusive) is at least Rs.300; the brand pays the courier quote on those
- * orders. This is the owner decision of 2026-11-30: the gross threshold is
- * deliberate, including on a heavily discounted basket.
+ * Menu prices are now EXCLUDING GST at 5% (`GST_RATE`): catalog prices are
+ * pre-GST, GST is added at checkout on BOTH the (discounted) net food and the
+ * packaging fee, and delivery stays untaxed. The brand commission is 5% of the
+ * pre-GST net food value, plus 18% GST on the commission itself. Delivery is
+ * free for the customer when the GROSS food subtotal (before discounts, still
+ * measured on the pre-tax menu subtotal — the same Rs.300 rule as before) is at
+ * least Rs.300; the brand pays the courier quote on those orders.
+ *
+ * Orders priced under the previous GST-INCLUSIVE menu model carry no
+ * `pricing.taxModel` stamp; settlements and reprice-verification keep the old
+ * `/ (1 + GST_RATE)` extraction for those legacy rows only.
  */
 
-/** Menu prices are GST-inclusive at 5%. */
+/** GST added at checkout on net food and on the packaging fee: 5%. */
 export const GST_RATE = 0.05;
 
 /** Brand commission on the pre-GST net food value. */
@@ -29,5 +34,9 @@ export const COMMISSION_GST_RATE = 0.18;
  */
 export const RAZORPAY_GATEWAY_FEE_RATE = 0.0236;
 
-/** Free delivery threshold, in paise: Rs.300 gross food (before discounts). */
+/**
+ * Free delivery threshold, in paise: Rs.300 on the pre-discount menu subtotal
+ * (pre-GST catalog prices). The rule itself is unchanged by the exclusive-GST
+ * model — only what the catalog numbers mean has flipped.
+ */
 export const FREE_DELIVERY_THRESHOLD_PAISE = 30_000;

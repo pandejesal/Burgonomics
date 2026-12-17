@@ -642,6 +642,54 @@ describe("POST /refunds/markCounterReturn — service contract", () => {
     expect(h.audits).toHaveLength(0);
   });
 
+  it("reports a finite outstanding when replaying a legacy entry with no recorded outstandingPaise", async () => {
+    // R5-F7: rows written before `outstandingPaise` existed used to make
+    // `Number(undefined)` -> NaN travel back as the outstanding amount.
+    const replayLegacyMarker = async () => {
+      seed({
+        status: "COMPLETED",
+        amountPaise: 2_500,
+        counterReturn: {
+          outstandingBeforePaise: 10_900,
+          returnedPaise: 2_500,
+          returnMethod: "upi",
+          fullyReturned: false,
+        },
+      });
+      h.orders.get(ORDER_ID).refundedTotalPaise = 2_500;
+      h.orders.get(ORDER_ID).refundLedger = { [REFUND_ID]: 2_500 };
+      return markCounterUpiReturn({
+        refundId: REFUND_ID,
+        returnedPaise: 2_500,
+        method: "upi",
+        caller: staff,
+      });
+    };
+
+    const fromMarker = await replayLegacyMarker();
+    expect(Number.isFinite(fromMarker.outstandingPaise)).toBe(true);
+    // 10,900 captured - 2,500 now refunded = 8,400 still outstanding.
+    expect(fromMarker.outstandingPaise).toBe(8_400);
+
+    seed({
+      status: "COMPLETED",
+      amountPaise: 2_500,
+      counterReturns: {
+        "10900:2500:upi": { returnedPaise: 2_500, returnMethod: "upi" },
+      },
+    });
+    h.orders.get(ORDER_ID).refundedTotalPaise = 2_500;
+    h.orders.get(ORDER_ID).refundLedger = { [REFUND_ID]: 2_500 };
+    const fromHistory = await markCounterUpiReturn({
+      refundId: REFUND_ID,
+      returnedPaise: 2_500,
+      method: "upi",
+      caller: staff,
+    });
+    expect(Number.isFinite(fromHistory.outstandingPaise)).toBe(true);
+    expect(fromHistory.outstandingPaise).toBe(8_400);
+  });
+
   it("enforces branch scope on the linked order", async () => {
     seed();
     await expect(

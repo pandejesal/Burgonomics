@@ -74,7 +74,15 @@ vi.mock("../src/modules/payments/reconciliation", () => ({
   buildTerminalCaptureParkPayload: (a: any) => ({ ...a }),
 }));
 vi.mock("../src/modules/payments/outletStatus", () => ({
-  assertOutletOpenForOnlineOrders: async () => undefined,
+  assertOutletOpenForOnlineOrders: async () => {
+    if (control.forceStoreNotLinked) {
+      const err: any = new Error("store not linked");
+      err.code = "STORE_NOT_LINKED";
+      err.statusCode = 409;
+      throw err;
+    }
+    return undefined;
+  },
   isStorefrontOpen: () => true,
   STORE_CLOSED: "STORE_CLOSED",
 }));
@@ -125,6 +133,7 @@ beforeEach(() => {
   refundSpy.mockClear();
   control.txCount = 0;
   control.beforeTx = new Map();
+  control.forceStoreNotLinked = false;
 });
 
 describe("capture gate lease/fencing regressions", () => {
@@ -162,6 +171,58 @@ describe("capture gate lease/fencing regressions", () => {
       state: "fulfillable",
       paymentId: PAY,
       capturedClaimToken: "tok_sibling",
+    });
+  });
+
+  it("a legacy POS-sourced branch marker does not compensate a good order as branch_closed", async () => {
+    // Stale `checking` lease so this caller owns the decision; the canonical
+    // gate cannot resolve a storefront (forced STORE_NOT_LINKED), so only the
+    // branch FALLBACK in `outletProvenClosed` could prove a close — and a
+    // `petpooja`-sourced marker is POS-owned, not a staff close.
+    seedGate({
+      state: "checking",
+      paymentId: PAY,
+      atMs: Date.now() - CAPTURE_GATE_LEASE_MS - 60_000,
+    });
+    docs.set(ORDER, { ...docs.get(ORDER), branchId: "branch_pos_marker" });
+    docs.set("branches/branch_pos_marker", {
+      storeStatusOverride: true,
+      storeStatusSource: "petpooja",
+      acceptingOrdersStatus: "open",
+    });
+    control.forceStoreNotLinked = true;
+
+    const outcome = await guard();
+
+    expect(outcome).toEqual({ outcome: "fulfillable" });
+    expect(refundSpy).not.toHaveBeenCalled();
+  });
+
+  it("control: a staff-sourced branch marker still compensates as branch_closed", async () => {
+    seedGate({
+      state: "checking",
+      paymentId: PAY,
+      atMs: Date.now() - CAPTURE_GATE_LEASE_MS - 60_000,
+    });
+    docs.set(ORDER, { ...docs.get(ORDER), branchId: "branch_staff_marker" });
+    docs.set("branches/branch_staff_marker", {
+      storeStatusOverride: true,
+      storeStatusSource: "manual",
+      acceptingOrdersStatus: "closed",
+    });
+    control.forceStoreNotLinked = true;
+
+    const outcome = await guard();
+
+    expect(outcome).toEqual({
+      outcome: "refunded",
+      refundId: "rfnd_should_not_post",
+      reused: false,
+    });
+    expect(refundSpy).toHaveBeenCalledTimes(1);
+    expect(docs.get(ORDER).captureFulfillment).toMatchObject({
+      state: "refunded",
+      reason: "branch_closed",
     });
   });
 

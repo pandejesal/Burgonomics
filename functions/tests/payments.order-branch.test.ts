@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { brandCommissionForNetFood } from "../src/modules/payments/brandCommission";
+import { brandCommissionForPreGstNetFood } from "../src/modules/payments/brandCommission";
 
 /**
  * PAY-15: the BRANCH is order data, not request data.
@@ -178,12 +178,13 @@ describe("PAY-15 the branch comes from the order document", () => {
 
     // Branch A packaging (22), not the request's B (15).
     expect(res.pricing.packagingFee).toBe(22);
-    expect(res.pricing.grandTotal).toBe(522);
+    // 500 + 25 food GST + 22 packaging + 1.10 packaging GST (exclusive).
+    expect(res.pricing.grandTotal).toBe(548.1);
     // No per-order royalty; the branch share is net of the 5% + GST commission.
     expect(res.pricing.split).not.toHaveProperty("royaltyPercentage");
     expect(res.pricing.split).not.toHaveProperty("brandRoyaltyPaise");
-    const commission = brandCommissionForNetFood(50_000);
-    expect(res.pricing.split.branchTransferPaise).toBe(52_200 - commission.totalPaise);
+    const commission = brandCommissionForPreGstNetFood(50_000);
+    expect(res.pricing.split.branchTransferPaise).toBe(54_810 - commission.totalPaise);
     // The stamped order and the intent (the Route transfer target) carry A.
     expect(savedDocs["orders/ord_branch"].pricing.packagingFee).toBe(22);
   });

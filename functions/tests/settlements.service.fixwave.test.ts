@@ -565,3 +565,98 @@ describe("scan bounds are config, and a completed scan is payable", () => {
     }
   });
 });
+
+describe("R5-F1 un-stamped legacy orders can never be silently omitted", () => {
+  const generate = (extra: Record<string, any> = {}) =>
+    generateSettlementStatement({
+      branchId: BRANCH,
+      monthKey: "2026-11",
+      caller: OWNER,
+      source: "on_demand",
+      now: DEC_END,
+      ...extra,
+    });
+  const pay = (statementId: string) =>
+    markSettlementPaid({
+      statementId,
+      reference: "LEGACY-UTR",
+      paidOn: "2026-12-03",
+      caller: OWNER,
+      now: DEC_END,
+    });
+
+  /** A money-bearing online order with NO settlement month stamp. */
+  function seedUnstamped(id: string, atMs: number, extra: Record<string, any> = {}) {
+    savedDocs[`orders/${id}`] = {
+      id,
+      branchId: BRANCH,
+      createdAt: { toMillis: () => atMs },
+      paymentChannel: "razorpay",
+      payment: { capturedAmountPaise: 70000 },
+      status: { code: "DELIVERED" },
+      ...extra,
+    };
+  }
+
+  it("blocks the month and names the backfill until the row is stamped", async () => {
+    seedOnline("stamped_sale", NOV.startMs + 1000);
+    seedUnstamped("legacy_unstamped", NOV.startMs + 2000);
+
+    const blocked = (await generate())!;
+    expect(blocked.legacyUnstampedOrders).toBe(1);
+    // The canonical query still cannot see it, so its money is not counted...
+    expect(blocked.onlineOrders).toBe(1);
+    // ...but the statement can never claim to be complete without it.
+    expect(blocked.complete).toBe(false);
+    expect(blocked.paidStatus).toBe("unpaid");
+    expect(blocked.notes.join(" ")).toMatch(/backfill/i);
+    await expect(pay(blocked.id)).rejects.toMatchObject({ code: "SETTLEMENT_INCOMPLETE" });
+
+    // The documented staging backfill stamps it; the next version is complete
+    // and the order's money is counted.
+    savedDocs["orders/legacy_unstamped"].settlementEffectiveAtMs = NOV.startMs + 2000;
+    const fixed = (await generate())!;
+    expect(fixed.legacyUnstampedOrders).toBeUndefined();
+    expect(fixed.onlineOrders).toBe(2);
+    expect(fixed.complete).toBe(true);
+    await expect(pay(fixed.id)).resolves.toMatchObject({ reused: false });
+  });
+
+  it("counts only money-bearing rows: a cancelled un-stamped order does not block", async () => {
+    seedOnline("stamped_ok", NOV.startMs + 1000);
+    seedUnstamped("legacy_cancelled", NOV.startMs + 2000, { status: { code: "CANCELLED" } });
+
+    const statement = (await generate())!;
+    expect(statement.legacyUnstampedOrders).toBeUndefined();
+    expect(statement.complete).toBe(true);
+  });
+
+  it("still publishes an omitWhenEmpty statement when the only order is un-stamped", async () => {
+    seedUnstamped("legacy_only", NOV.startMs + 2000);
+
+    const statement = await generate({ omitWhenEmpty: true });
+    expect(statement).not.toBeNull();
+    expect(statement!.legacyUnstampedOrders).toBe(1);
+    expect(statement!.complete).toBe(false);
+  });
+
+  it("probes createdAt inside the month for the branch (both timestamp and string shapes)", async () => {
+    seedOnline("stamped_ok2", NOV.startMs + 1000);
+    await generate();
+
+    const probes = queries.filter(
+      (q) =>
+        q.col === "orders" &&
+        q.filters.some((f: any) => f.field === "createdAt" && f.op === ">=") &&
+        q.filters.some((f: any) => f.field === "createdAt" && f.op === "<")
+    );
+    // One pass for Timestamp createdAt, one for the legacy ISO-string shape.
+    expect(probes.length).toBeGreaterThanOrEqual(2);
+    expect(probes[0].filters).toEqual(
+      expect.arrayContaining([
+        { field: "branchId", op: "==", value: BRANCH },
+      ])
+    );
+    expect(probes.some((q) => typeof q.filters.find((f: any) => f.field === "createdAt" && f.op === ">=").value === "string")).toBe(true);
+  });
+});

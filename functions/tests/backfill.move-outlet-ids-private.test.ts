@@ -31,7 +31,11 @@ const harness = vi.hoisted(() => {
             path: key, data, options,
             receiptReady: receiptPath ? fs.existsSync(receiptPath) : undefined,
           });
-          docs[key] = { ...(docs[key] || {}), ...data };
+          const next = { ...(docs[key] || {}) };
+          for (const [field, value] of Object.entries(data || {})) {
+            if (value === DELETE) delete next[field]; else next[field] = value;
+          }
+          docs[key] = next;
         },
         update: async (patch: any) => {
           const key = `${collection}/${id}`;
@@ -128,6 +132,50 @@ function seed(storeId: string, collection: "stores" | "admin_stores", data: any)
   harness.docs[`${collection}/${storeId}`] = data;
 }
 
+/**
+ * Simulates an external rotation landing AFTER apply's snapshot captured the
+ * source doc but BEFORE its apply-time re-read: the first snapshot `data()`
+ * still returns the copied before-image, then `mutate()` runs.
+ */
+function rotateAfterSnapshot(
+  collection: string,
+  storeId: string,
+  mutate: () => void
+): () => void {
+  const original = harness.db.collection;
+  let captures = 0;
+  harness.db.collection = (col: string) => {
+    const base = original(col);
+    if (col !== collection) return base;
+    const origDoc = base.doc;
+    return {
+      ...base,
+      doc: (id: string) => {
+        const ref = origDoc(id);
+        if (id !== storeId) return ref;
+        return {
+          ...ref,
+          get: async () => {
+            const snap = await ref.get();
+            return {
+              ...snap,
+              data: () => {
+                const data = snap.data();
+                captures += 1;
+                if (captures === 1) mutate();
+                return data;
+              },
+            };
+          },
+        };
+      },
+    };
+  };
+  return () => {
+    harness.db.collection = original;
+  };
+}
+
 describe("plan", () => {
   it("records field NAMES only — never the moved values", () => {
     expect(
@@ -136,13 +184,25 @@ describe("plan", () => {
     expect(JSON.stringify(planOutletIdMove("stores", "s1", { petpoojaRestId: "x" }))).not.toContain("x");
   });
 
-  it("does not plan empty or non-string values that apply would not copy", () => {
+  it("does not plan empty or non-numeric values that apply would not copy", () => {
     expect(
       planOutletIdMove("stores", "blank", { partnerBranchId: "", petpoojaRestId: " " }).fields
     ).toEqual([]);
     expect(
-      planOutletIdMove("stores", "wrong-type", { partnerBranchId: 42 }).fields
+      planOutletIdMove("stores", "wrong-type", { partnerBranchId: true }).fields
     ).toEqual([]);
+    expect(
+      planOutletIdMove("stores", "wrong-type", { partnerBranchId: { id: "b1" } }).fields
+    ).toEqual([]);
+    expect(
+      planOutletIdMove("stores", "non-finite", { petpoojaRestId: Number.POSITIVE_INFINITY }).fields
+    ).toEqual([]);
+  });
+
+  it("plans finite numeric ids (stringified by the shared normalisation)", () => {
+    expect(
+      planOutletIdMove("stores", "numeric", { petpoojaRestId: 135148, partnerBranchId: 998877 }).fields
+    ).toEqual(["petpoojaRestId", "partnerBranchId"]);
   });
 
   it("scans BOTH collections and skips already-clean docs", async () => {
@@ -175,7 +235,11 @@ describe("apply", () => {
     expect(harness.docs["admin_stores_private/s1"]).toEqual({
       petpoojaRestId: "SECRET_REST", partnerBranchId: "SECRET_BRANCH",
     });
-    expect(harness.docs["branch_secrets/SECRET_BRANCH"]).toEqual({ petpoojaRestId: "SECRET_REST" });
+    // Both outlet fields (#4a): outbound needs `petpoojaStoreId`, inbound
+    // reverse lookup matches `petpoojaRestId` — one canonical binding.
+    expect(harness.docs["branch_secrets/SECRET_BRANCH"]).toEqual({
+      petpoojaRestId: "SECRET_REST", petpoojaStoreId: "SECRET_REST",
+    });
 
     const privateWrite = harness.writes.find((w) => w.path === "admin_stores_private/s1");
     const secretWrite = harness.writes.find((w) => w.path === "branch_secrets/SECRET_BRANCH");
@@ -203,6 +267,89 @@ describe("apply", () => {
     const planned = await planMoveOutletIdsPrivate(harness.db);
     await expect(applyMoveOutletIdsPrivate(harness.db, planned.entries, "")).rejects.toThrow(/receipt/);
   });
+
+  it("copies finite numeric ids as strings and strips them", async () => {
+    seed("s_num", "stores", { petpoojaRestId: 135148, partnerBranchId: 998877 });
+    const planned = await planMoveOutletIdsPrivate(harness.db);
+    const applied = await applyMoveOutletIdsPrivate(harness.db, planned.entries, receiptPath);
+    expect(applied.written).toBe(1);
+    expect(harness.docs["stores/s_num"]).toEqual({});
+    expect(harness.docs["admin_stores_private/s_num"]).toEqual({
+      petpoojaRestId: "135148", partnerBranchId: "998877",
+    });
+    expect(harness.docs["branch_secrets/998877"]).toEqual({
+      petpoojaRestId: "135148", petpoojaStoreId: "135148",
+    });
+  });
+
+  it("skips a doc whose moved field rotated after the snapshot (staleness)", async () => {
+    seed("s1", "stores", { petpoojaRestId: "OLD_REST", partnerBranchId: "b1" });
+    const planned = await planMoveOutletIdsPrivate(harness.db);
+    const restore = rotateAfterSnapshot("stores", "s1", () => {
+      harness.docs["stores/s1"].petpoojaRestId = "NEW_REST";
+    });
+    let applied: Awaited<ReturnType<typeof applyMoveOutletIdsPrivate>>;
+    try {
+      applied = await applyMoveOutletIdsPrivate(harness.db, planned.entries, receiptPath);
+    } finally {
+      restore();
+    }
+    expect(applied!.written).toBe(0);
+    expect(applied!.skipped).toBe(1);
+    expect(applied!.census).toEqual({ stale_source: 1 });
+    // The rotated (fresh) value is left exactly as the external writer put it.
+    expect(harness.docs["stores/s1"]).toEqual({ petpoojaRestId: "NEW_REST", partnerBranchId: "b1" });
+    expect(harness.docs["admin_stores_private/s1"]).toBeUndefined();
+    expect(harness.docs["branch_secrets/b1"]).toBeUndefined();
+    const receipt = JSON.parse(fs.readFileSync(receiptPath, "utf8"));
+    expect(receipt.receipt[0].skippedReason).toBe("stale_source");
+    expect(receipt.receipt[0].applied).toBeUndefined();
+    expect(receipt.receipt[0].branchSecretBefore).toBeNull();
+  });
+
+  it("refuses to overwrite a foreign same-branch binding", async () => {
+    seed("s1", "stores", { petpoojaRestId: "R1", partnerBranchId: "B1" });
+    harness.docs["branch_secrets/B1"] = { petpoojaRestId: "OTHER_REST", petpoojaStoreId: "OTHER_REST" };
+    const planned = await planMoveOutletIdsPrivate(harness.db);
+    const applied = await applyMoveOutletIdsPrivate(harness.db, planned.entries, receiptPath);
+    expect(applied.written).toBe(0);
+    expect(applied.census).toEqual({ branch_secret_foreign_binding: 1 });
+    expect(harness.docs["stores/s1"]).toEqual({ petpoojaRestId: "R1", partnerBranchId: "B1" });
+    expect(harness.docs["admin_stores_private/s1"]).toBeUndefined();
+    expect(harness.docs["branch_secrets/B1"]).toEqual({
+      petpoojaRestId: "OTHER_REST", petpoojaStoreId: "OTHER_REST",
+    });
+    const receipt = JSON.parse(fs.readFileSync(receiptPath, "utf8"));
+    expect(receipt.receipt[0].branchSecretBefore).toEqual({
+      petpoojaRestId: "OTHER_REST", petpoojaStoreId: "OTHER_REST",
+    });
+  });
+
+  it("refuses when another branch already carries the restId in either field", async () => {
+    seed("s1", "stores", { petpoojaRestId: "R1", partnerBranchId: "B1" });
+    harness.docs["branch_secrets/B_OTHER"] = { petpoojaStoreId: "R1" };
+    const planned = await planMoveOutletIdsPrivate(harness.db);
+    const applied = await applyMoveOutletIdsPrivate(harness.db, planned.entries, receiptPath);
+    expect(applied.written).toBe(0);
+    expect(applied.census).toEqual({ branch_secret_uniqueness_conflict: 1 });
+    expect(harness.docs["stores/s1"]).toEqual({ petpoojaRestId: "R1", partnerBranchId: "B1" });
+    expect(harness.docs["admin_stores_private/s1"]).toBeUndefined();
+    expect(harness.docs["branch_secrets/B1"]).toBeUndefined();
+  });
+
+  it("detects divergent values for one storeId across stores/admin_stores (no last-wins)", async () => {
+    seed("same", "stores", { petpoojaRestId: "R1", partnerBranchId: "B1" });
+    seed("same", "admin_stores", { petpoojaRestId: "R2", partnerBranchId: "B1" });
+    const planned = await planMoveOutletIdsPrivate(harness.db);
+    const applied = await applyMoveOutletIdsPrivate(harness.db, planned.entries, receiptPath);
+    expect(applied.written).toBe(0);
+    expect(applied.skipped).toBe(2);
+    expect(applied.census).toEqual({ divergent_store_id: 2 });
+    expect(harness.docs["stores/same"]).toEqual({ petpoojaRestId: "R1", partnerBranchId: "B1" });
+    expect(harness.docs["admin_stores/same"]).toEqual({ petpoojaRestId: "R2", partnerBranchId: "B1" });
+    expect(harness.docs["admin_stores_private/same"]).toBeUndefined();
+    expect(harness.docs["branch_secrets/B1"]).toBeUndefined();
+  });
 });
 
 describe("rollback", () => {
@@ -221,6 +368,33 @@ describe("rollback", () => {
     expect(harness.docs["stores/s1"]).toEqual({
       name: "Kitchen", petpoojaRestId: "SECRET_REST", partnerBranchId: "SECRET_BRANCH", isOpen: false,
     });
+  });
+
+  it("restores the branch_secrets before-image, clearing fields the run created", async () => {
+    seed("s1", "stores", { petpoojaRestId: "R1", partnerBranchId: "B1" });
+    // Only one outlet field existed before the run; apply adds the canonical twin.
+    harness.docs["branch_secrets/B1"] = { petpoojaRestId: "R1" };
+    const planned = await planMoveOutletIdsPrivate(harness.db);
+    await applyMoveOutletIdsPrivate(harness.db, planned.entries, receiptPath);
+    expect(harness.docs["branch_secrets/B1"]).toEqual({ petpoojaRestId: "R1", petpoojaStoreId: "R1" });
+
+    const receipt = JSON.parse(fs.readFileSync(receiptPath, "utf8"));
+    expect(receipt.receipt[0].branchSecretBefore).toEqual({ petpoojaRestId: "R1" });
+    expect(await rollbackMoveOutletIdsPrivate(harness.db, receipt)).toBe(1);
+    expect(harness.docs["branch_secrets/B1"]).toEqual({ petpoojaRestId: "R1" });
+    expect(harness.docs["stores/s1"]).toEqual({ petpoojaRestId: "R1", partnerBranchId: "B1" });
+  });
+
+  it("clears both branch_secrets fields on rollback when none existed before", async () => {
+    seed("s1", "stores", { petpoojaRestId: "R1", partnerBranchId: "B1" });
+    const planned = await planMoveOutletIdsPrivate(harness.db);
+    await applyMoveOutletIdsPrivate(harness.db, planned.entries, receiptPath);
+    expect(harness.docs["branch_secrets/B1"]).toEqual({ petpoojaRestId: "R1", petpoojaStoreId: "R1" });
+
+    const receipt = JSON.parse(fs.readFileSync(receiptPath, "utf8"));
+    expect(receipt.receipt[0].branchSecretBefore).toBeNull();
+    expect(await rollbackMoveOutletIdsPrivate(harness.db, receipt)).toBe(1);
+    expect(harness.docs["branch_secrets/B1"]).toEqual({});
   });
 });
 

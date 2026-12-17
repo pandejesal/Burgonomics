@@ -462,7 +462,8 @@ describe("regression: every admin_audit_logs writer stamps expiresAt ~730 days a
       orderType: "dinein",
       tender: "cash",
       items: [{ productId: "p1", quantity: 1 }],
-      expectedTotalPaise: 10000,
+      // Dine-in carries no packaging: ₹100 pre-GST food + 5% GST ₹5 = ₹105.
+      expectedTotalPaise: 10500,
     });
     const after = Date.now();
 

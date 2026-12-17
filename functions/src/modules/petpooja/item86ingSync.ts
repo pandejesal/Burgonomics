@@ -3,6 +3,7 @@ import { captureErrorSnapshot } from "../../core/errors";
 import { config, assertLivePetpoojaContext } from "../../config/env";
 import { getPetpoojaConfig, assertPetpoojaEnabled } from "./client";
 import { FieldValue } from "firebase-admin/firestore";
+import { z } from "zod";
 import { assertBranchAccess, type StaffCaller } from "../../core/middleware";
 import { isSafeDocId } from "../../core/security";
 import {
@@ -15,8 +16,10 @@ import { createHash } from "crypto";
 import {
   resolveStorefrontForBranch,
   staffCloseOverrideInForce,
+  storefrontStillLinkedToBranchOrRest,
   type StorefrontMatch,
 } from "../stores/storeStatus";
+import { isStorefrontOpen } from "../payments/outletStatus";
 import { mirrorStoreOutletIds } from "../stores/privateOutletIds";
 import {
   enqueuePosCancelSideEffectsTx,
@@ -26,6 +29,13 @@ import {
 import {
   loadBranchSecrets,
   findBranchIdByPetpoojaStoreId,
+  findBranchIdByPetpoojaStoreIdOutcome,
+  BranchLookupUnavailableError,
+  type BranchIdLookupOutcome,
+  isBranchSecretsStrict,
+  normalizeOutletBindingValue,
+  outletBindingQueryValues,
+  outletBindingValueMatches,
 } from "../branches/branchSecrets";
 import { COMPLETED_STATUS_CODES } from "../orders/orderStatus";
 import { applyProviderDeliveredCashSettlementInTx } from "../orders/settlements/providerDeliveredCash";
@@ -34,6 +44,9 @@ import {
   stockTripletPatch,
   stockTripletMatches,
 } from "../products/stockVersionTrigger";
+import { normalizePetpoojaRestId } from "./webhookAudit";
+import { posOriginatedCancelRetirementPatch } from "./orderCancel";
+import { clearPosSyncDivergenceServer } from "./posSyncDivergence";
 
 /** P2/r2: how long a stock-push claim blocks an overlapping vendor send. */
 const STOCK_PUSH_CLAIM_TTL_MS = 10 * 60 * 1000;
@@ -187,7 +200,41 @@ export function petpoojaReplayKey(params: {
 }
 
 /**
+ * Exact named status tokens (after normalization) mapped to canonical
+ * statuses. This is an ALLOWLIST, not a substring heuristic: the documented
+ * Petpooja wire codes are numeric (see below), and these string tokens are
+ * only the whole-word forms legacy callers/tests already rely on
+ * (`Accept`/`ACCEPTED`, `Cancel`, …). Anything not listed here — negations
+ * (`NOT_ACCEPTED`, `NOT_DELIVERED`, `UNDELIVERED`), waiting/pending prose
+ * (`Waiting For Acceptance`, `DELIVERY_PENDING`), or any other
+ * ambiguous/unknown string — falls through to `unknown`, so it can never
+ * reach a terminal/delivered state (e.g. COD cash settlement).
+ */
+const PETPOOJA_STATUS_TOKEN_MAP: Record<string, string> = {
+  // cancelled
+  CANCEL: "cancelled",
+  CANCELLED: "cancelled",
+  CANCELED: "cancelled",
+  // accepted
+  ACCEPT: "accepted",
+  ACCEPTED: "accepted",
+  KITCHEN_ACCEPTED: "accepted",
+  KITCHEN: "accepted",
+  // ready
+  READY: "ready",
+  FOOD_READY: "ready",
+  // out_for_delivery
+  DISPATCH: "out_for_delivery",
+  DISPATCHED: "out_for_delivery",
+  OUT_FOR_DELIVERY: "out_for_delivery",
+  // delivered
+  DELIVERED: "delivered",
+};
+
+/**
  * Normalizes Petpooja order status codes into canonical Burgonomics order statuses.
+ * Documented wire codes are numeric; named statuses use the exact-token
+ * allowlist above and everything else is `unknown` (fail-closed).
  */
 export function normalizePetpoojaStatus(rawStatus: any): string {
   if (rawStatus === null || rawStatus === undefined) {
@@ -196,7 +243,9 @@ export function normalizePetpoojaStatus(rawStatus: any): string {
 
   const statusStr = String(rawStatus).toUpperCase().trim();
 
-  // Numeric codes
+  // Numeric codes — checked on the raw trimmed string BEFORE separator
+  // normalization, so "-1" is not mangled (its "-" would otherwise be
+  // stripped and "1" would read as accepted) and "-5" can never become "5".
   if (statusStr === "-1") return "cancelled";
   if (statusStr === "1" || statusStr === "2" || statusStr === "3")
     return "accepted";
@@ -204,16 +253,13 @@ export function normalizePetpoojaStatus(rawStatus: any): string {
   if (statusStr === "5") return "ready";
   if (statusStr === "10") return "delivered";
 
-  // Named constants
-  if (statusStr.includes("CANCEL")) return "cancelled";
-  if (statusStr.includes("ACCEPT") || statusStr.includes("KITCHEN"))
-    return "accepted";
-  if (statusStr.includes("READY")) return "ready";
-  if (statusStr.includes("DISPATCH") || statusStr.includes("OUT_FOR_DELIVERY"))
-    return "out_for_delivery";
-  if (statusStr.includes("DELIVER")) return "delivered";
-
-  return "unknown";
+  // Named statuses: normalize to a single token (case/whitespace/separator
+  // insensitive, e.g. "out for delivery" / "FOOD-READY" -> token), then
+  // EXACT-match against the allowlist. No substring/`includes` matching.
+  const token = statusStr
+    .replace(/[^A-Z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  return PETPOOJA_STATUS_TOKEN_MAP[token] ?? "unknown";
 }
 
 /**
@@ -257,8 +303,13 @@ export interface PetpoojaStockWebhookResult {
    * permanently. It is NOT a success: the reply is the documented failure body
    * and the audit row records `partial` with the n/m count, because a caller
    * told "success" would never learn that part of the batch was dropped.
+   *
+   * `refused` is a BATCH-LEVEL refusal the caller can fix (today: more ids than
+   * one payload may carry). Nothing was applied and nothing will retry itself,
+   * so it answers the documented failure body with HTTP 400 — an HTTP 200 whose
+   * body says `code: 400` told the vendor two different things.
    */
-  outcome: "applied" | "ignored" | "retry" | "partial";
+  outcome: "applied" | "ignored" | "retry" | "partial" | "refused";
   retryable: boolean;
   reason?: string;
 }
@@ -267,6 +318,12 @@ const stockIgnored = (reason?: string): PetpoojaStockWebhookResult => ({
   outcome: "ignored",
   retryable: false,
   ...(reason ? { reason } : {}),
+});
+
+const stockRefused = (reason: string): PetpoojaStockWebhookResult => ({
+  outcome: "refused",
+  retryable: false,
+  reason,
 });
 
 const stockRetry = (reason: string): PetpoojaStockWebhookResult => ({
@@ -296,6 +353,12 @@ export const PETPOOJA_STOCK_FAILED = {
  * Maps a handler outcome onto the documented reply. A redelivery request keeps
  * the fail-closed non-2XX (503) it has always had — the vendor must resend —
  * but the body is the documented failure body rather than an internal marker.
+ *
+ * A batch-level refusal (`refused`) answers HTTP 400 with the same documented
+ * failure body: the vendor's own example pairs that body with 400, so an HTTP
+ * 200 carrying `code: 400` was a contradiction (and read as success by any
+ * status-only caller). No retry semantics are invented for it — see the
+ * over-cap branch below.
  */
 export function stockWebhookReply(result: PetpoojaStockWebhookResult): {
   httpStatus: number;
@@ -306,6 +369,9 @@ export function stockWebhookReply(result: PetpoojaStockWebhookResult): {
   }
   if (result?.outcome === "applied") {
     return { httpStatus: 200, body: PETPOOJA_STOCK_OK };
+  }
+  if (result?.outcome === "refused") {
+    return { httpStatus: 400, body: PETPOOJA_STOCK_FAILED };
   }
   return { httpStatus: 200, body: PETPOOJA_STOCK_FAILED };
 }
@@ -467,7 +533,9 @@ export async function handlePetpoojaStockWebhook(
   // rest_id -> restId -> restID -> restaurantid. A different order let a body
   // name outlet A in one spelling and outlet B in another, so the token was
   // validated for B while the write landed on A.
-  const rest_id = p.rest_id ?? p.restId ?? p.restID ?? p.restaurantid;
+  const rest_id = normalizePetpoojaRestId(
+    p.rest_id ?? p.restId ?? p.restID ?? p.restaurantid,
+  );
   const rawItemRef = p.item_id ?? p.itemID ?? p.itemId;
   const in_stock = p.in_stock ?? p.inStock;
 
@@ -493,7 +561,7 @@ export async function handlePetpoojaStockWebhook(
           .set(
             {
               restId: boundedParkedString(
-                rest_id ?? null,
+                rest_id || null,
                 PARKED_REF_MAX_CHARS,
               ),
               itemId: boundedParkedString(hintItemId, PARKED_REF_MAX_CHARS),
@@ -552,18 +620,24 @@ export async function handlePetpoojaStockWebhook(
     // NEVER answer success for a batch we did not fully process. Applying the
     // first MAX_STOCK_BATCH ids and replying `success` would leave the rest of
     // the kitchen's update silently unapplied — the exact "mock-as-live" class
-    // of lie this integration is supposed to avoid. Refuse the whole batch
-    // with the documented failure body; the vendor splits it, and nothing is
-    // half-applied.
+    // of lie this integration is supposed to avoid. Refuse the whole batch with
+    // the documented failure body (HTTP 400 + `code: 400`) and record an ops
+    // snapshot, so nothing is half-applied and the refusal is visible.
+    //
+    // HONESTY: the earlier comment here claimed "the vendor splits it". That
+    // split behaviour is NOT documented in the vendor reference we hold and is
+    // therefore not relied on: this refusal asserts nothing about what Petpooja
+    // will do next. `refused` is a client-fixable error, not a retryable one —
+    // redelivering the identical oversized payload would fail identically.
     console.error(
       `[Petpooja 86ing] REFUSED a ${batch.total}-id batch (cap ${MAX_STOCK_BATCH}) — no id applied, documented failure answered`,
     );
     await captureErrorSnapshot({
       source: "petpooja",
       severity: "medium",
-      message: `Petpooja 86ing webhook carried ${batch.total} item ids, over the ${MAX_STOCK_BATCH} cap — batch refused, nothing applied`,
+      message: `Petpooja 86ing webhook carried ${batch.total} item ids, over the ${MAX_STOCK_BATCH} cap — batch refused (HTTP 400), nothing applied`,
     });
-    return stockIgnored(
+    return stockRefused(
       `batch of ${batch.total} item ids exceeds the ${MAX_STOCK_BATCH} cap — nothing applied`,
     );
   }
@@ -1066,6 +1140,22 @@ async function applyStockToggleForItem(
       }
     } catch (updateErr: any) {
       conflictReason = updateErr?.message || "update_failed";
+    }
+  }
+
+  // #16 divergence reconciliation: the POS just told us the stock state and
+  // it is now LANDED locally (committed) or already held (unchanged) — either
+  // way the POS and the app agree, so any pending divergence row for this
+  // item is obsolete and is cleared. Best-effort by design: a ledger fault
+  // must never turn an applied POS toggle into a redelivery request.
+  if (committed || unchangedOnCommit) {
+    try {
+      await clearPosSyncDivergenceServer(branchId, String(item_id));
+    } catch (reconcileErr: any) {
+      console.warn(
+        `[Petpooja 86ing] POS stock toggle applied for ${productId}, but divergence reconciliation failed (non-blocking):`,
+        reconcileErr?.message || reconcileErr,
+      );
     }
   }
 
@@ -1779,9 +1869,10 @@ export async function pushItemStockToPetpooja(
     }
 
     const requestInitiatedAt = Date.now();
-    const petpoojaConfig = getPetpoojaConfig();
+    const petpoojaConfig = getPetpoojaConfig("stock");
     const response = await fetch(petpoojaConfig.stockUrl, {
       method: "POST",
+      redirect: "error",
       // Loop: hung gateway held the function until platform timeout.
       signal: AbortSignal.timeout(15_000),
       headers: {
@@ -2115,13 +2206,32 @@ export async function pushItemStockToPetpooja(
  * no branch-scoped view can ever find.
  */
 export async function resolveBranchIdForRestId(
-  restId: string,
+  restId: unknown,
 ): Promise<string | null> {
-  if (!restId) return null;
+  const normalized = normalizePetpoojaRestId(restId);
+  if (!normalized) return null;
   // SEC-11: canonical source is `branch_secrets.petpoojaStoreId` (brand-only);
   // the helper falls back to the legacy `branches` field until the migration
   // lands. Both are single-field equality queries (limit 1), never a scan.
-  return findBranchIdByPetpoojaStoreId(restId);
+  // Normalised first: a finite numeric restID must resolve exactly like its
+  // string form (the branch lookup itself only accepts strings).
+  return findBranchIdByPetpoojaStoreId(normalized);
+}
+
+/**
+ * Typed-outcome variant of {@link resolveBranchIdForRestId} for the inbound
+ * ORDER webhook (#18): a transient Firestore read failure must be
+ * distinguishable from a definitive "unlinked outlet" so the handler can
+ * answer retryable (503, vendor redelivers) instead of parking as
+ * not-found during an outage. Legacy callers keep the `null`-collapsing
+ * signature above.
+ */
+export async function resolveBranchIdForRestIdOutcome(
+  restId: unknown,
+): Promise<BranchIdLookupOutcome> {
+  const normalized = normalizePetpoojaRestId(restId);
+  if (!normalized) return { status: "not_found" };
+  return findBranchIdByPetpoojaStoreIdOutcome(normalized);
 }
 
 /** Documented 200 body for Get Store Status (vendor 200 OK section). */
@@ -2179,6 +2289,12 @@ export {
  * as open — a wrong "1" invites orders we would then have to reject.
  */
 function storeStatusFromState(storefront: any, branch: any): "1" | "0" {
+  // A staff close in force (on either document) is served closed even when
+  // the gate flag still reads open — the same predicate the UPDATE path
+  // refuses a POS "open" on, so GET can never advertise an outlet checkout
+  // would refuse.
+  if (staffCloseOverrideInForce(storefront, branch)) return "0";
+
   if (branch && typeof branch === "object") {
     if (branch.active === false) return "0";
     const lifecycle =
@@ -2193,7 +2309,11 @@ function storeStatusFromState(storefront: any, branch: any): "1" | "0" {
     if (accepting === "closed") return "0";
   }
 
-  // The storefront doc is the gate the customer app actually reads.
+  // The storefront doc is the gate the customer app actually reads. The
+  // canonical predicate folds in the (staff-sourced) override and the
+  // configured hours: a schedule the customer app would refuse is served
+  // closed here too, while a legacy POS-sourced marker is not a staff close.
+  if (isStorefrontOpen(storefront) === false) return "0";
   if (
     storefront &&
     typeof storefront === "object" &&
@@ -2238,6 +2358,92 @@ export function normalizeTurnOnTime(raw: unknown): string | null {
 }
 
 /**
+ * Typed branch lookup for the store-status GET/UPDATE paths.
+ *
+ * `findBranchIdByPetpoojaStoreId` (branchSecrets — not modified here)
+ * collapses three distinct outcomes into `null`: genuinely unlinked,
+ * ambiguous (more than one branch carries the outlet code), and failed
+ * reads (it alerts and continues). Answering the plain "is not linked to a
+ * branch" failure for an ambiguity/outage sends ops hunting a link that
+ * exists twice (or a datastore blip) as if the outlet were never linked.
+ * So when the canonical lookup returns null, this wrapper probes the same
+ * collections/fields once (bounded, `limit(2)`) purely to CLASSIFY the
+ * null: a throw is `failed`, more than one distinct branch carrying the
+ * code is `ambiguous`, zero carriers is the genuine `unlinked`. The probe
+ * never supplies a branchId the canonical lookup refused — it only changes
+ * the failure message and earns an error snapshot.
+ */
+type StoreStatusBranchLookup =
+  | { status: "found"; branchId: string }
+  | { status: "unlinked" }
+  | { status: "ambiguous" }
+  | { status: "failed" };
+
+async function probeBranchLookupProblem(
+  restIdText: string
+): Promise<"ambiguous" | "failed" | "none"> {
+  const wanted = normalizeOutletBindingValue(restIdText);
+  if (!wanted) return "none";
+  const collections: readonly string[] = isBranchSecretsStrict()
+    ? ["branch_secrets"]
+    : ["branch_secrets", "branches"];
+  const found = new Set<string>();
+  try {
+    for (const collection of collections) {
+      const col = db.collection(collection) as any;
+      if (!col || typeof col.where !== "function") continue;
+      for (const field of ["petpoojaStoreId", "petpoojaRestId"] as const) {
+        for (const queryValue of outletBindingQueryValues(wanted)) {
+          let query: any = col.where(field, "==", queryValue);
+          if (query && typeof query.limit === "function") query = query.limit(2);
+          if (!query || typeof query.get !== "function") continue;
+          const snap = await query.get();
+          for (const doc of snap?.docs || []) {
+            let data: any = null;
+            try {
+              data = typeof doc?.data === "function" ? doc.data() : null;
+            } catch {
+              data = null;
+            }
+            // Same re-check as the canonical lookup: a filter-ignoring
+            // double must not invent a second claimant.
+            const stored = data ? normalizeOutletBindingValue(data[field]) : "";
+            if (stored && !outletBindingValueMatches(stored, wanted)) continue;
+            const id =
+              typeof doc?.id === "string" && doc.id
+                ? doc.id
+                : typeof data?.branchId === "string"
+                  ? data.branchId
+                  : "";
+            if (id) found.add(id);
+            if (found.size > 1) return "ambiguous";
+          }
+        }
+      }
+    }
+  } catch {
+    return "failed";
+  }
+  return "none";
+}
+
+async function lookupBranchIdForStoreStatus(
+  restIdText: string
+): Promise<StoreStatusBranchLookup> {
+  let branchId: string | null;
+  try {
+    branchId = await resolveBranchIdForRestId(restIdText);
+  } catch {
+    return { status: "failed" };
+  }
+  if (branchId) return { status: "found", branchId };
+  const problem = await probeBranchLookupProblem(restIdText);
+  if (problem === "ambiguous") return { status: "ambiguous" };
+  if (problem === "failed") return { status: "failed" };
+  return { status: "unlinked" };
+}
+
+/**
  * Get / Update Store Status callbacks (vendor documents them as
  * `{ restID }` and `{ restID, store_status, turn_on_time, reason }`).
  *
@@ -2271,7 +2477,7 @@ export async function handlePetpoojaStoreStatus(
   const restIdClaim =
     payload.restID ?? payload.rest_id ?? payload.restId ?? payload.restaurantid;
   if (restIdClaim === undefined || restIdClaim === null) return null;
-  const restIdText = String(restIdClaim).trim();
+  const restIdText = normalizePetpoojaRestId(restIdClaim);
   if (!restIdText) return null;
 
   const hasStoreStatus =
@@ -2293,8 +2499,34 @@ export async function handlePetpoojaStoreStatus(
     // the documented request arrives without a credential, so a hardcoded
     // `true` would forge trust in the evidence row.
     const trustedRead = isTrustedPetpoojaAuth(auth);
-    const branchId = await resolveBranchIdForRestId(restIdText);
-    if (!branchId) {
+    const branchLookup = await lookupBranchIdForStoreStatus(restIdText);
+    if (branchLookup.status === "failed" || branchLookup.status === "ambiguous") {
+      // A lookup OUTAGE or a duplicate binding must not be reported as the
+      // plain "not linked" failure: snapshot it (ops-visible) and answer the
+      // could-not-read failure so the vendor/ops do not chase a missing link.
+      console.error(
+        `[Petpooja Store Status] GET branch lookup ${branchLookup.status} for outlet ${boundedParkedString(
+          restIdText,
+          PARKED_REF_MAX_CHARS,
+        )} — answering the failure body, no state claimed`,
+      );
+      await captureErrorSnapshot({
+        source: "petpooja",
+        severity: "high",
+        message:
+          branchLookup.status === "ambiguous"
+            ? `Petpooja store-status GET refused: more than one branch claims rest ${restIdText}`
+            : `Petpooja store-status GET could not resolve the branch for rest ${restIdText}: branch lookup failed`,
+      });
+      await recordStoreStatusEvent(restIdText, null, null, trustedRead);
+      return storeStatusFailure(
+        branchLookup.status === "ambiguous"
+          ? `Store ${boundedParkedString(restIdText, PARKED_REF_MAX_CHARS)} resolves to more than one branch`
+          : "Store status could not be read",
+        "get",
+      );
+    }
+    if (branchLookup.status === "unlinked") {
       console.warn(
         `[Petpooja Store Status] GET for unlinked outlet ${boundedParkedString(
           restIdText,
@@ -2307,30 +2539,114 @@ export async function handlePetpoojaStoreStatus(
         "get",
       );
     }
+    const branchId = branchLookup.branchId;
     let branchData: any = null;
+    let branchExists = false;
     try {
       const snap = await db.collection("branches").doc(branchId).get();
+      branchExists = snap?.exists === true;
       branchData = snap?.exists ? snap.data() : null;
     } catch (err: any) {
       console.warn(
         `[Petpooja Store Status] GET could not read branch ${branchId}:`,
         err?.message || err,
       );
+      await captureErrorSnapshot({
+        source: "petpooja",
+        severity: "high",
+        message: `Petpooja store-status GET for branch ${branchId} could not be read: branch read failed`,
+        branchId,
+      });
       await recordStoreStatusEvent(restIdText, branchId, null, trustedRead);
       return storeStatusFailure("Store status could not be read", "get");
     }
-    // Report the state the CUSTOMER is actually served: the storefront gate
-    // first, the branch flags only as a fallback when no storefront is linked.
+    if (!branchExists) {
+      // The binding resolved to a branch whose document is gone (deleted,
+      // or a secret-only binding with no branch row): answering from an
+      // orphaned storefront would claim a live state for an outlet that no
+      // longer exists. Fail closed with the documented failure body.
+      console.error(
+        `[Petpooja Store Status] GET branch ${branchId} no longer exists (rest ${boundedParkedString(
+          restIdText,
+          PARKED_REF_MAX_CHARS,
+        )}) — answering the failure body, no state claimed`,
+      );
+      await captureErrorSnapshot({
+        source: "petpooja",
+        severity: "high",
+        message: `Petpooja store-status GET refused: branch ${branchId} for rest ${restIdText} no longer exists`,
+        branchId,
+      });
+      await recordStoreStatusEvent(restIdText, branchId, null, trustedRead);
+      return storeStatusFailure(
+        `Store status could not be read — branch no longer exists for store ${boundedParkedString(restIdText, PARKED_REF_MAX_CHARS)}`,
+        "get",
+      );
+    }
+    // Report the state the CUSTOMER is actually served, with the same
+    // fail-closed discipline UPDATE applies: an ambiguous storefront claim, a
+    // linked branch with NO storefront, or a failed lookup must never be
+    // answered from the branch flags alone (that answered "1"/open for
+    // outlets checkout and UPDATE refuse). Failure here is the documented
+    // failure body — never a claimed state.
     let storefrontData: any = null;
+    let resolvedStorefront: StorefrontMatch | null = null;
+    let ambiguousStorefront = false;
     try {
       const resolved = await resolveStorefrontForBranch(branchId, restIdText);
+      resolvedStorefront = resolved.match;
+      ambiguousStorefront = resolved.ambiguous;
       storefrontData = resolved.match?.data ?? null;
     } catch (err: any) {
-      // A lookup failure must not be reported as "closed" — fall through to the
-      // branch flags, which are readable state, and let the branch answer.
       console.warn(
         `[Petpooja Store Status] GET storefront lookup failed for branch ${branchId}:`,
         err?.message || err,
+      );
+      await captureErrorSnapshot({
+        source: "petpooja",
+        severity: "high",
+        message: `Petpooja store-status GET for branch ${branchId} could not be read: storefront lookup failed`,
+        branchId,
+      });
+      await recordStoreStatusEvent(restIdText, branchId, null, trustedRead);
+      return storeStatusFailure("Store status could not be read", "get");
+    }
+    if (ambiguousStorefront) {
+      console.error(
+        `[Petpooja Store Status] GET AMBIGUOUS storefront for branch ${branchId} / rest ${boundedParkedString(
+          restIdText,
+          PARKED_REF_MAX_CHARS,
+        )} — answering the failure body, no state claimed`,
+      );
+      await captureErrorSnapshot({
+        source: "petpooja",
+        severity: "high",
+        message: `Petpooja store-status GET refused: more than one store doc claims branch ${branchId} / rest ${restIdText}`,
+        branchId,
+      });
+      await recordStoreStatusEvent(restIdText, branchId, null, trustedRead);
+      return storeStatusFailure(
+        `Store ${boundedParkedString(restIdText, PARKED_REF_MAX_CHARS)} resolves to more than one storefront`,
+        "get",
+      );
+    }
+    if (!resolvedStorefront) {
+      console.error(
+        `[Petpooja Store Status] GET no storefront linked to branch ${branchId} (rest ${boundedParkedString(
+          restIdText,
+          PARKED_REF_MAX_CHARS,
+        )}) — answering the failure body, no state claimed`,
+      );
+      await captureErrorSnapshot({
+        source: "petpooja",
+        severity: "high",
+        message: `Petpooja store-status GET refused: no stores/* doc carries branch ${branchId} or rest ${restIdText}; customers would not be served from this outlet`,
+        branchId,
+      });
+      await recordStoreStatusEvent(restIdText, branchId, null, trustedRead);
+      return storeStatusFailure(
+        `Store ${boundedParkedString(restIdText, PARKED_REF_MAX_CHARS)} is not linked to a storefront`,
+        "get",
       );
     }
     const storeStatus = storeStatusFromState(storefrontData, branchData);
@@ -2371,14 +2687,41 @@ export async function handlePetpoojaStoreStatus(
     );
   }
 
-  const branchId = await resolveBranchIdForRestId(restIdText);
-  if (!branchId) {
+  const branchLookup = await lookupBranchIdForStoreStatus(restIdText);
+  if (branchLookup.status === "failed" || branchLookup.status === "ambiguous") {
+    // Same classification discipline as GET: an outage/duplicate binding is
+    // snapshotted and answered could-not-update, never plain "not linked"
+    // (and never applied — there is no verified branch to write).
+    console.error(
+      `[Petpooja Store Status] UPDATE branch lookup ${branchLookup.status} for outlet ${boundedParkedString(
+        restIdText,
+        PARKED_REF_MAX_CHARS,
+      )} — update refused, nothing written`,
+    );
+    await captureErrorSnapshot({
+      source: "petpooja",
+      severity: "high",
+      message:
+        branchLookup.status === "ambiguous"
+          ? `Petpooja store-status update refused: more than one branch claims rest ${restIdText}`
+          : `Petpooja store-status update could not resolve the branch for rest ${restIdText}: branch lookup failed`,
+    });
+    await recordStoreStatusEvent(restIdText, null, requested, trusted);
+    return storeStatusFailure(
+      branchLookup.status === "ambiguous"
+        ? `Store ${boundedParkedString(restIdText, PARKED_REF_MAX_CHARS)} resolves to more than one branch — update refused`
+        : "Store status could not be updated",
+      "update",
+    );
+  }
+  if (branchLookup.status === "unlinked") {
     await recordStoreStatusEvent(restIdText, null, requested, trusted);
     return storeStatusFailure(
       `Store ${boundedParkedString(restIdText, PARKED_REF_MAX_CHARS)} is not linked to a branch`,
       "update",
     );
   }
+  const branchId = branchLookup.branchId;
 
   if (!trusted) {
     // Recorded, not applied: closing a live outlet is a canonical write and
@@ -2407,8 +2750,10 @@ export async function handlePetpoojaStoreStatus(
   // Resolve it BEFORE any write so an unlinked or ambiguous outlet fails cleanly
   // instead of half-applying the branch flag.
   let branchData: Record<string, any> = {};
+  let branchExists = false;
   try {
     const branchSnap = await db.collection("branches").doc(branchId).get();
+    branchExists = branchSnap?.exists === true;
     branchData = branchSnap?.exists ? branchSnap.data() || {} : {};
   } catch (err: any) {
     // The branch read is only needed for the staff-override check below. A
@@ -2418,8 +2763,37 @@ export async function handlePetpoojaStoreStatus(
       `[Petpooja Store Status] could not read branch ${branchId}:`,
       err?.message || err,
     );
+    await captureErrorSnapshot({
+      source: "petpooja",
+      severity: "high",
+      message: `Petpooja store-status update for branch ${branchId} could not be applied: branch read failed`,
+      branchId,
+    });
     await recordStoreStatusEvent(restIdText, branchId, requested, true);
     return storeStatusFailure("Store status could not be updated", "update");
+  }
+  if (!branchExists) {
+    // Mirror the staff path: a deleted branch must fail closed BEFORE any
+    // write. The merge `tx.set(branchRef, ...)` below would otherwise
+    // resurrect it as a partial document carrying only the status patch.
+    // (The in-transaction re-check covers a deletion after this read.)
+    console.error(
+      `[Petpooja Store Status] UPDATE branch ${branchId} no longer exists (rest ${boundedParkedString(
+        restIdText,
+        PARKED_REF_MAX_CHARS,
+      )}) — update refused, nothing written`,
+    );
+    await captureErrorSnapshot({
+      source: "petpooja",
+      severity: "high",
+      message: `Petpooja store-status update refused: branch ${branchId} for rest ${restIdText} no longer exists`,
+      branchId,
+    });
+    await recordStoreStatusEvent(restIdText, branchId, requested, true);
+    return storeStatusFailure(
+      `Store status could not be updated — branch no longer exists for store ${boundedParkedString(restIdText, PARKED_REF_MAX_CHARS)}`,
+      "update",
+    );
   }
 
   let storefront: StorefrontMatch | null = null;
@@ -2433,6 +2807,12 @@ export async function handlePetpoojaStoreStatus(
       `[Petpooja Store Status] storefront lookup failed for branch ${branchId}:`,
       err?.message || err,
     );
+    await captureErrorSnapshot({
+      source: "petpooja",
+      severity: "high",
+      message: `Petpooja store-status update for branch ${branchId} could not be applied: storefront lookup failed`,
+      branchId,
+    });
     await recordStoreStatusEvent(restIdText, branchId, requested, true);
     return storeStatusFailure("Store status could not be updated", "update");
   }
@@ -2557,6 +2937,14 @@ export async function handlePetpoojaStoreStatus(
       const freshStore = storeSnap?.exists ? storeSnap.data() || {} : null;
       const freshBranch = branchSnap?.exists ? branchSnap.data() || {} : {};
 
+      // Deleted since resolution (mirror of the staff path): throw BEFORE
+      // any write — including the staff-closed no-op returns below — so the
+      // merge `tx.set(branchRef, ...)` cannot resurrect a partial branch
+      // document, and a deleted branch is never answered as a success.
+      if (!branchSnap?.exists) {
+        throw new Error(`branch ${branchId} no longer exists`);
+      }
+
       const staffClosed = staffCloseOverrideInForce(freshStore, freshBranch);
       if (staffClosed && desiredOpen) {
         lateCloseRefusal = true;
@@ -2569,6 +2957,24 @@ export async function handlePetpoojaStoreStatus(
         throw new Error(`storefront ${storefront.storeId} no longer linked`);
       }
 
+      // Re-validate the linkage against the FRESH storefront before any write
+      // (and before the private mirror below): a relink that landed between
+      // resolution and this transaction must refuse here — writing would hit
+      // a storefront that no longer belongs to this branch/rest, and the
+      // mirror could plant another outlet's restId on this branch's secret.
+      const stillLinked = await storefrontStillLinkedToBranchOrRest(
+        storefront.storeId,
+        freshStore,
+        branchId,
+        restIdText,
+        tx,
+      );
+      if (!stillLinked) {
+        throw new Error(
+          `storefront ${storefront.storeId} no longer linked to branch ${branchId} / rest ${restIdText}`,
+        );
+      }
+
       // Keep the private copies in step with this write (same transaction), so
       // a POS status change can never leave an older outlet binding behind.
       await mirrorStoreOutletIds(storefront.storeId, freshStore, {
@@ -2579,9 +2985,16 @@ export async function handlePetpoojaStoreStatus(
 
       // (1) The customer gate. `isOpen` is the single field the customer app
       //     reads, written to the SAME collection the storefront resolved from.
+      // `storeStatusOverride: false` is explicit on every applied POS update:
+      // a legacy POS-sourced marker (`{override:true, source:"petpooja"}` from
+      // an older close) would otherwise survive a successful POS reopen and
+      // hold the outlet closed to customers forever. Requiring it in the
+      // unchanged predicate makes the first replay after the marker landed
+      // clear it exactly once.
       const storeUnchanged =
         freshStore.isOpen === desiredOpen &&
         freshStore.storeStatusSource === "petpooja" &&
+        freshStore.storeStatusOverride === false &&
         (turnOnAt === null
           ? true
           : (freshStore.storeTurnOnAt ?? null) === turnOnAt) &&
@@ -2594,6 +3007,7 @@ export async function handlePetpoojaStoreStatus(
           {
             isOpen: desiredOpen,
             storeStatusSource: "petpooja",
+            storeStatusOverride: false,
             storeStatusReason: reason,
             storeTurnOnAt: turnOnAt,
             storeStatusUpdatedAt: FieldValue.serverTimestamp(),
@@ -2606,6 +3020,7 @@ export async function handlePetpoojaStoreStatus(
       //     what a human trusts over the real gate. Idempotent by design.
       const unchanged =
         freshBranch.acceptingOrdersStatus === acceptingOrdersStatus &&
+        freshBranch.storeStatusOverride === false &&
         (turnOnAt === null
           ? true
           : (freshBranch.turnOnAt ?? null) === turnOnAt) &&
@@ -2620,6 +3035,7 @@ export async function handlePetpoojaStoreStatus(
             turnOnAt,
             storeStatusReason: reason,
             storeStatusSource: "petpooja",
+            storeStatusOverride: false,
             storeStatusUpdatedAt: FieldValue.serverTimestamp(),
           },
           { merge: true },
@@ -2629,13 +3045,15 @@ export async function handlePetpoojaStoreStatus(
         const adminCurrent = adminSnap.data() || {};
         if (
           adminCurrent.isOpen !== desiredOpen ||
-          adminCurrent.storeStatusSource !== "petpooja"
+          adminCurrent.storeStatusSource !== "petpooja" ||
+          adminCurrent.storeStatusOverride !== false
         ) {
           tx.set(
             adminRef,
             {
               isOpen: desiredOpen,
               storeStatusSource: "petpooja",
+              storeStatusOverride: false,
               storeStatusUpdatedAt: FieldValue.serverTimestamp(),
             },
             { merge: true },
@@ -2729,12 +3147,217 @@ async function recordStoreStatusEvent(
  */
 function isStoreStatusPayload(payload: any): boolean {
   if (!payload || typeof payload !== "object") return false;
-  const restId =
-    payload.rest_id ?? payload.restId ?? payload.restID ?? payload.restaurantid;
+  const restId = normalizePetpoojaRestId(
+    payload.rest_id ?? payload.restId ?? payload.restID ?? payload.restaurantid,
+  );
   const status = payload.status ?? payload.store_status ?? payload.storeStatus;
   return (
     Boolean(restId) && status !== undefined && status !== null && status !== ""
   );
+}
+
+/**
+ * Retryable inbound order-webhook failure (#18). Thrown when a transient
+ * lookup/park-write failure means the callback was NOT applied and NOT
+ * durably parked: the route answers 503 so the vendor redelivers (and the
+ * replay guard releases its claim on >=500). A definitive not-found never
+ * throws this — it parks with a 200.
+ */
+export class PetpoojaWebhookRetryableError extends Error {
+  readonly httpStatus = 503 as const;
+  readonly retryable = true as const;
+  readonly kind: "lookup_unavailable" | "park_failed";
+  readonly code: string;
+  constructor(kind: "lookup_unavailable" | "park_failed", message: string, code?: string) {
+    super(message);
+    this.name = "PetpoojaWebhookRetryableError";
+    this.kind = kind;
+    this.code = code || (kind === "park_failed" ? "PETPOOJA_PARK_FAILED" : "PETPOOJA_LOOKUP_UNAVAILABLE");
+  }
+}
+
+export function isPetpoojaWebhookRetryableError(err: unknown): err is PetpoojaWebhookRetryableError {
+  return (
+    err instanceof PetpoojaWebhookRetryableError ||
+    (!!err &&
+      typeof err === "object" &&
+      (err as any).retryable === true &&
+      ((err as any).code === "PETPOOJA_LOOKUP_UNAVAILABLE" ||
+        (err as any).code === "PETPOOJA_PARK_FAILED"))
+  );
+}
+
+/**
+ * Detailed outcome of the inbound ORDER-status webhook (#18). The legacy
+ * `handlePetpoojaWebhook` contract (store-status reply or void) is preserved
+ * by a thin wrapper; the route consumes this typed result to audit honestly
+ * instead of always recording `ok`, and direct callers/tests can assert the
+ * precise verdict.
+ */
+export type PetpoojaOrderWebhookOutcome =
+  | "applied"
+  | "parked"
+  | "replay_ignored"
+  | "untrusted_parked"
+  | "terminal_conflict"
+  | "ignored"
+  | "store_status"
+  | "not_found";
+
+export interface PetpoojaOrderWebhookDetailedResult {
+  outcome: PetpoojaOrderWebhookOutcome;
+  /** Legacy reply: the documented store-status body, or void for order events. */
+  reply?: PetpoojaStoreStatusReply | void;
+  /** Resolved Burgonomics order id when known, else the best bounded ref. */
+  orderId: string | null;
+  /** Client reference aliases carried by the callback (bounded). */
+  clientOrderID: string | null;
+  callbackOrderId: string | null;
+  /** Proven/explicit POS id only — a client ref is never labelled a POS id. */
+  petpoojaOrderId: string | null;
+  restId: string | null;
+  branchId: string | null;
+  reason: string | null;
+  parkDocId: string | null;
+}
+
+/** Maps a detailed order outcome onto the `pos_webhook_audits.outcome` verdict. */
+export function orderWebhookAuditOutcome(
+  result: PetpoojaOrderWebhookDetailedResult,
+): "ok" | "error" | "parked" | "replay_ignored" | "untrusted_parked" | "terminal_conflict" | "ignored" {
+  switch (result?.outcome) {
+    case "applied":
+    case "store_status":
+      return "ok";
+    case "parked":
+    case "not_found":
+      return "parked";
+    case "replay_ignored":
+      return "replay_ignored";
+    case "untrusted_parked":
+      return "untrusted_parked";
+    case "terminal_conflict":
+      return "terminal_conflict";
+    case "ignored":
+      return "ignored";
+    default:
+      return "error";
+  }
+}
+
+/** Bounded history retained on a park doc: earlier evidence is never overwritten. */
+const PARK_HISTORY_MAX = 10;
+
+function petpoojaEventHash(material: unknown): string {
+  return createHash("sha256").update(stableStringify(material)).digest("hex").slice(0, 32);
+}
+
+/**
+ * Writes (or merges into) one `unmatched_petpooja_orders` review record.
+ *
+ * The primary doc id is UNCHANGED per call site (`upo_<ref>`), preserving
+ * existing dedupe/tests. What changes (#18): each event is also appended to a
+ * bounded `history` array (last 10, capped fields incl. event hash + ms
+ * timestamp) so a later event for the same ref cannot overwrite earlier
+ * evidence, and a FAILED park write is no longer swallowed — the error
+ * snapshot is captured OUTSIDE the write's try, then a typed retryable
+ * error (503) is thrown so the vendor redelivers instead of the callback
+ * vanishing behind a 200.
+ */
+async function parkUnmatchedPetpoojaOrder(params: {
+  docId: string;
+  orderId?: unknown;
+  clientOrderId?: unknown;
+  callbackOrderId?: unknown;
+  posOrderId?: unknown;
+  restId?: unknown;
+  branchId?: string | null;
+  rawStatus?: unknown;
+  canonicalStatus?: string | null;
+  trusted: boolean;
+  reason: string | null;
+  type: string;
+  detail?: string | null;
+  eventHash?: string | null;
+}): Promise<string> {
+  const ref = db.collection("unmatched_petpooja_orders").doc(params.docId);
+  // 300 (not 200): a park reason embeds an already-200-bounded ref plus its
+  // verdict suffix, and truncating the WHOLE reason at 200 would cut that
+  // suffix — the human-readable verdict ops/tests key on.
+  const boundedReason = boundedParkedString(params.reason, 300);
+  const boundedRawStatus = boundedParkedString(params.rawStatus ?? null, PARKED_STATUS_MAX_CHARS);
+  const historyEvent = {
+    type: String(params.type).slice(0, 64),
+    reason: boundedReason,
+    rawStatus: boundedRawStatus,
+    canonicalStatus: params.canonicalStatus ? String(params.canonicalStatus).slice(0, 64) : null,
+    trusted: params.trusted === true,
+    eventHash: params.eventHash ? String(params.eventHash).slice(0, 64) : null,
+    receivedAtMs: Date.now(),
+  };
+  let priorHistory: any[] = [];
+  try {
+    if (typeof (ref as any).get === "function") {
+      const snap = await (ref as any).get();
+      const data = snap?.exists ? snap.data() : null;
+      if (Array.isArray(data?.history)) priorHistory = data.history;
+    }
+  } catch {
+    priorHistory = [];
+  }
+  const history = [...priorHistory, historyEvent].slice(-PARK_HISTORY_MAX);
+  const provenPosId = boundedParkedString(params.posOrderId ?? null, PARKED_REF_MAX_CHARS);
+  const fields: Record<string, any> = {
+    orderId: boundedParkedString(params.orderId ?? null, PARKED_REF_MAX_CHARS),
+    clientOrderID: boundedParkedString(params.clientOrderId ?? null, PARKED_REF_MAX_CHARS),
+    callbackOrderId: boundedParkedString(params.callbackOrderId ?? null, PARKED_REF_MAX_CHARS),
+    posOrderId: provenPosId,
+    petpoojaOrderId: provenPosId,
+    rawStatus: boundedRawStatus,
+    canonicalStatus: historyEvent.canonicalStatus,
+    restId: boundedParkedString(params.restId ?? null, PARKED_REF_MAX_CHARS),
+    branchId: params.branchId ?? null,
+    status: "needs_review",
+    type: historyEvent.type,
+    trusted: params.trusted === true,
+    reason: boundedReason,
+    ...(params.detail ? { detail: String(params.detail).slice(0, 500) } : {}),
+    eventHash: historyEvent.eventHash,
+    history,
+    receivedAt: FieldValue.serverTimestamp(),
+  };
+  let parkError: any = null;
+  try {
+    await ref.set(fields, { merge: true });
+  } catch (err: any) {
+    parkError = err;
+  }
+  if (parkError) {
+    // Snapshot OUTSIDE the failing write's try (previously the snapshot sat
+    // inside it and never ran), then fail retryable: a silent 200 here would
+    // lose the callback with no evidence anywhere.
+    try {
+      await captureErrorSnapshot({
+        source: "petpooja",
+        severity: "high",
+        message: `Petpooja webhook park write failed for order ${boundedParkedString(
+          params.orderId ?? params.callbackOrderId ?? params.clientOrderId ?? "unknown",
+          PARKED_REF_MAX_CHARS,
+        )} (${params.type}) — answered retryable for redelivery`,
+        orderId: boundedParkedString(
+          params.orderId ?? params.callbackOrderId ?? params.clientOrderId ?? undefined,
+          PARKED_REF_MAX_CHARS,
+        ) || undefined,
+      });
+    } catch {
+      // The typed retryable below is the contract; a snapshot failure must not mask it.
+    }
+    throw new PetpoojaWebhookRetryableError(
+      "park_failed",
+      `Failed to park unmatched Petpooja order under review (${params.type}) — retryable`,
+    );
+  }
+  return params.docId;
 }
 
 /**
@@ -2750,20 +3373,33 @@ function isStoreStatusPayload(payload: any): boolean {
  * refused rather than applied, so a POS id cannot be used to move another
  * outlet's order.
  */
-async function resolveOrderByPosOrderId(
+type PosOrderLookupOutcome =
+  | { status: "found"; doc: any }
+  | { status: "not_found"; reason: string }
+  | { status: "unavailable"; error: unknown };
+
+/**
+ * Typed-outcome POS-id lookup (#18): a thrown Firestore read is
+ * `unavailable` (transient — the handler answers 503 so the vendor
+ * redelivers), while zero matches / out-of-branch / ambiguous matches are
+ * definitive `not_found` (park, 200). Previously every failure collapsed
+ * to `null` and parked during outages.
+ */
+async function resolveOrderByPosOrderIdOutcome(
   posOrderId: string,
   branchId: string | null,
-): Promise<any> {
-  if (!posOrderId) return null;
+): Promise<PosOrderLookupOutcome> {
+  if (!posOrderId) return { status: "not_found", reason: "missing_pos_order_id" };
   try {
     const col = db.collection("orders") as any;
-    if (typeof col.where !== "function") return null;
+    if (typeof col.where !== "function")
+      return { status: "not_found", reason: "pos_lookup_unsupported" };
     const snap = await col
       .where("petpoojaOrderId", "==", posOrderId)
       .limit(5)
       .get();
     const docs = snap.docs || [];
-    if (!docs.length) return null;
+    if (!docs.length) return { status: "not_found", reason: "no_match" };
     // Fail CLOSED when the branch cannot be resolved: a bare `orderID` with no
     // usable `restID` must not be able to reach an arbitrary outlet's order.
     // Genuine callbacks always carry restID — the middleware gate requires it.
@@ -2771,7 +3407,7 @@ async function resolveOrderByPosOrderId(
       console.warn(
         `[Petpooja Webhook] POS id ${posOrderId} refused: restID unresolved, cannot scope to an outlet`,
       );
-      return null;
+      return { status: "not_found", reason: "unresolved_outlet_scope" };
     }
     const matches = docs.filter(
       (d: any) => ((d.data() || {}) as any).branchId === branchId,
@@ -2780,7 +3416,7 @@ async function resolveOrderByPosOrderId(
       console.warn(
         `[Petpooja Webhook] POS id ${posOrderId} matched only orders outside branch ${branchId} — refused`,
       );
-      return null;
+      return { status: "not_found", reason: "outside_branch" };
     }
     // TWO orders in one branch can carry the same POS id (an
     // `accepted_unconfirmed` order stamped from a callback, plus a retry that
@@ -2790,16 +3426,24 @@ async function resolveOrderByPosOrderId(
       console.warn(
         `[Petpooja Webhook] POS id ${posOrderId} is ambiguous inside branch ${branchId} (${matches.length} orders) — refused`,
       );
-      return null;
+      return { status: "not_found", reason: "ambiguous" };
     }
-    return matches[0];
+    return { status: "found", doc: matches[0] };
   } catch (err) {
     console.warn(
       `[Petpooja Webhook] POS-id lookup failed for ${posOrderId}:`,
       (err as any)?.message || err,
     );
-    return null;
+    return { status: "unavailable", error: err };
   }
+}
+
+export async function resolveOrderByPosOrderId(
+  posOrderId: string,
+  branchId: string | null,
+): Promise<any> {
+  const outcome = await resolveOrderByPosOrderIdOutcome(posOrderId, branchId);
+  return outcome.status === "found" ? outcome.doc : null;
 }
 
 /**
@@ -2821,10 +3465,10 @@ export interface PetpoojaWebhookAuth {
   authenticated?: boolean;
 }
 
-export async function handlePetpoojaWebhook(
+export async function handlePetpoojaWebhookDetailed(
   payload: any,
   auth: unknown = {},
-): Promise<PetpoojaStoreStatusReply | void> {
+): Promise<PetpoojaOrderWebhookDetailedResult> {
   // Default-deny. This used to read `auth.authenticated === false`, so an
   // omitted/empty/malformed auth context fell through to the trusted path and
   // could rewrite canonical order status, POS acceptance, refunds and payment
@@ -2835,7 +3479,29 @@ export async function handlePetpoojaWebhook(
   // handler returns their documented reply (or null when the payload is not
   // one of those shapes), so the route can answer with the vendor's body.
   const storeStatusReply = await handlePetpoojaStoreStatus(payload, auth);
-  if (storeStatusReply) return storeStatusReply;
+  if (storeStatusReply) {
+    return {
+      outcome: "store_status",
+      reply: storeStatusReply,
+      orderId: boundedParkedString(
+        payload?.order_id ?? payload?.clientOrderID ?? payload?.client_order_id ?? payload?.orderID ?? payload?.petpooja_order_id ?? null,
+        PARKED_REF_MAX_CHARS,
+      ),
+      clientOrderID: boundedParkedString(
+        payload?.clientOrderID ?? payload?.order_id ?? payload?.client_order_id ?? null,
+        PARKED_REF_MAX_CHARS,
+      ),
+      callbackOrderId: boundedParkedString(payload?.orderID ?? null, PARKED_REF_MAX_CHARS),
+      petpoojaOrderId: boundedParkedString(payload?.petpooja_order_id ?? null, PARKED_REF_MAX_CHARS),
+      restId: boundedParkedString(
+        normalizePetpoojaRestId(payload?.rest_id ?? payload?.restId ?? payload?.restID ?? payload?.restaurantid) || null,
+        PARKED_REF_MAX_CHARS,
+      ),
+      branchId: null,
+      reason: `store_status_${storeStatusReply.kind}`,
+      parkDocId: null,
+    };
+  }
   // Our own order references. `order_id` / `clientOrderID` are the legacy
   // client fields. The documented order-status callback instead carries
   // `orderID` = "Unique client order id which is used to update order status at
@@ -2858,18 +3524,55 @@ export async function handlePetpoojaWebhook(
   const posOrderId = callbackOrderId || explicitPosOrderId;
   let orderId = legacyClientRef;
 
+  // Detailed-outcome factory (#18): refs default to the callback's own aliases
+  // (bounded); exits override with the resolved id / proven POS id / branch.
+  const makeDetailed = (
+    outcome: PetpoojaOrderWebhookOutcome,
+    extra: Partial<PetpoojaOrderWebhookDetailedResult> = {},
+  ): PetpoojaOrderWebhookDetailedResult => ({
+    outcome,
+    reply: extra.reply,
+    orderId: boundedParkedString(
+      extra.orderId ?? orderId ?? callbackOrderId ?? posOrderId ?? null,
+      PARKED_REF_MAX_CHARS,
+    ),
+    clientOrderID: boundedParkedString(
+      extra.clientOrderID ?? legacyClientRef ?? null,
+      PARKED_REF_MAX_CHARS,
+    ),
+    callbackOrderId: boundedParkedString(
+      extra.callbackOrderId ?? callbackOrderId ?? null,
+      PARKED_REF_MAX_CHARS,
+    ),
+    petpoojaOrderId: boundedParkedString(
+      extra.petpoojaOrderId ?? explicitPosOrderId ?? null,
+      PARKED_REF_MAX_CHARS,
+    ),
+    restId: boundedParkedString(
+      extra.restId ??
+        normalizePetpoojaRestId(
+          payload.rest_id ?? payload.restId ?? payload.restID ?? payload.restaurantid,
+        ) ??
+        null,
+      PARKED_REF_MAX_CHARS,
+    ),
+    branchId: extra.branchId ?? null,
+    reason: extra.reason ?? null,
+    parkDocId: extra.parkDocId ?? null,
+  });
+
   // A payload carrying a POS order id is an ORDER event, never a store-status
   // ping, so it must not be swallowed by the store-status branch below. (A real
   // order event also carries restID + status, which is that branch's shape.)
   if (!orderId && !posOrderId && isStoreStatusPayload(payload)) {
-    const restIdClaim = String(
+    const restIdClaim = normalizePetpoojaRestId(
       payload.rest_id ??
         payload.restId ??
         payload.restID ??
         payload.restaurantid,
     );
-    // Caller-controlled: look up with the exact claim (a padded id must not
-    // collide with a real outlet) but store a bounded copy and doc id.
+    // Caller-controlled: look up with the normalised claim but store a
+    // bounded copy and doc id.
     const restId =
       boundedParkedString(restIdClaim, PARKED_REF_MAX_CHARS) || "(absent)";
     const rawStatus =
@@ -2908,7 +3611,15 @@ export async function handlePetpoojaWebhook(
         (err as any)?.message || err,
       );
     }
-    return;
+    return makeDetailed("ignored", {
+      orderId: null,
+      clientOrderID: null,
+      callbackOrderId: null,
+      petpoojaOrderId: null,
+      restId,
+      branchId: branchId ?? null,
+      reason: "store_status_ping_recorded",
+    });
   }
 
   if (!orderId && !posOrderId) {
@@ -2917,7 +3628,7 @@ export async function handlePetpoojaWebhook(
     );
   }
 
-  const restIdRaw = String(
+  const restIdRaw = normalizePetpoojaRestId(
     payload.rest_id ??
       payload.restId ??
       payload.restID ??
@@ -2933,15 +3644,33 @@ export async function handlePetpoojaWebhook(
   let orderDoc: any = null;
   let resolvedBy: "client-callback" | "client-legacy" | "pos" | null = null;
   let parkReason: string | null = null;
-  const scopedBranchId = restIdRaw
-    ? await resolveBranchIdForRestId(restIdRaw)
-    : null;
+  // #18: a TRANSIENT branch-lookup failure throws retryable (503) — parking it
+  // as "unlinked outlet" during an outage would answer 200 and lose/late-apply
+  // the callback. Definitive not-found/ambiguous below still parks.
+  let scopedBranchId: string | null = null;
+  if (restIdRaw) {
+    const branchOutcome = await resolveBranchIdForRestIdOutcome(restIdRaw);
+    if (branchOutcome.status === "found") {
+      scopedBranchId = branchOutcome.branchId;
+    } else if (branchOutcome.status === "unavailable") {
+      throw new PetpoojaWebhookRetryableError(
+        "lookup_unavailable",
+        `Branch lookup unavailable for Petpooja outlet (${branchOutcome.collection}, code ${branchOutcome.code}) — transient read failure, redelivery required`,
+      );
+    } else if (branchOutcome.status === "ambiguous") {
+      parkReason = `restID ${boundedParkedString(
+        restIdRaw,
+        PARKED_REF_MAX_CHARS,
+      )} resolves to more than one branch — ambiguous outlet binding`;
+    }
+  }
 
   // A callback that CLAIMS an outlet we cannot resolve must not fall back to an
-  // unscoped client lookup: the claim cannot be verified, so park it. (A payload
-  // with no restID at all keeps the legacy behaviour below; the store-status
-  // shape was already handled above.)
-  if (restIdRaw && !scopedBranchId) {
+  // unscoped client lookup: the claim cannot be verified, so park it. A
+  // payload with NO restID at all is likewise unscoped — the legacy candidate
+  // below is refused for the same reason (the store-status shape was already
+  // handled above).
+  if (restIdRaw && !scopedBranchId && !parkReason) {
     parkReason = `restID ${boundedParkedString(
       restIdRaw,
       PARKED_REF_MAX_CHARS,
@@ -2952,11 +3681,24 @@ export async function handlePetpoojaWebhook(
     ref: string;
     kind: "client-callback" | "client-legacy";
   }> = [];
+  // Legacy client refs (`order_id` / `clientOrderID` / `client_order_id`)
+  // require a scoped branch exactly like the documented/POS paths: without
+  // one the callback names no verifiable outlet, so the ref must never
+  // resolve unscoped (that let a global-token holder cancel/refund or mark
+  // delivered + COD-collected any branch's order). Park for review instead
+  // of applying — no order mutation, refund or settlement.
   if (legacyClientRef != null && legacyClientRef !== "") {
-    clientCandidates.push({
-      ref: String(legacyClientRef),
-      kind: "client-legacy",
-    });
+    if (scopedBranchId) {
+      clientCandidates.push({
+        ref: String(legacyClientRef),
+        kind: "client-legacy",
+      });
+    } else if (!parkReason) {
+      parkReason = `legacy client ref ${boundedParkedString(
+        String(legacyClientRef),
+        PARKED_REF_MAX_CHARS,
+      )} arrived with no resolvable outlet scope — unscoped apply refused`;
+    }
   }
   // The documented `orderID` client ref is only resolvable when the callback
   // names an outlet we can scope it to; a bare id must never reach an order.
@@ -3017,14 +3759,29 @@ export async function handlePetpoojaWebhook(
   }
 
   if (!orderDoc && !parkReason && posOrderId) {
-    orderDoc = await resolveOrderByPosOrderId(posOrderId, scopedBranchId);
-    if (orderDoc) {
+    const posOutcome = await resolveOrderByPosOrderIdOutcome(posOrderId, scopedBranchId);
+    if (posOutcome.status === "unavailable") {
+      // #18: transient POS-id read failure — never a definitive miss. Throw
+      // retryable so the route answers 503 and the vendor redelivers.
+      throw new PetpoojaWebhookRetryableError(
+        "lookup_unavailable",
+        "POS order-id lookup unavailable — transient read failure, redelivery required",
+      );
+    }
+    if (posOutcome.status === "found") {
+      orderDoc = posOutcome.doc;
       resolvedBy = "pos";
     } else {
+      if (posOutcome.reason === "ambiguous") {
+        parkReason = `POS id ${boundedParkedString(
+          posOrderId,
+          PARKED_REF_MAX_CHARS,
+        )} is ambiguous inside branch ${scopedBranchId || "UNLINKED"}`;
+      }
       console.warn(
         `[Petpooja Webhook] POS id ${posOrderId} did not match a tracked order (restID ${
           restIdRaw || "absent"
-        }, ${scopedBranchId ? `branch ${scopedBranchId}` : "UNLINKED"})`,
+        }, ${scopedBranchId ? `branch ${scopedBranchId}` : "UNLINKED"}, reason ${posOutcome.reason})`,
       );
     }
   }
@@ -3040,52 +3797,47 @@ export async function handlePetpoojaWebhook(
         parkReason ? ` (${parkReason})` : ""
       }.`,
     );
-    try {
-      await db
-        .collection("unmatched_petpooja_orders")
-        .doc(parkedDocId("upo_", refKeyRaw))
-        .set(
-          {
-            orderId: boundedParkedString(orderId ?? null, PARKED_REF_MAX_CHARS),
-            // Never label a client ref as a POS id in the review queue.
-            posOrderId: boundedParkedString(
-              (resolvedBy === "pos" ? posOrderId : explicitPosOrderId) || null,
-              PARKED_REF_MAX_CHARS,
-            ),
-            callbackOrderId: boundedParkedString(
-              callbackOrderId || null,
-              PARKED_REF_MAX_CHARS,
-            ),
-            rawStatus: boundedParkedString(
-              payload.status || payload.order_status || null,
-              PARKED_STATUS_MAX_CHARS,
-            ),
-            restId: boundedParkedString(
-              restIdRaw || null,
-              PARKED_REF_MAX_CHARS,
-            ),
-            status: "needs_review",
-            trusted,
-            reason: parkReason,
-            receivedAt: FieldValue.serverTimestamp(),
-          },
-          { merge: true },
-        );
-      await captureErrorSnapshot({
-        source: "petpooja",
-        severity: "medium",
-        message: `Petpooja webhook for ${
-          parkReason ? "conflicting/unknown" : "unknown"
-        } order ${refKey} parked for review${parkReason ? `: ${parkReason}` : ""}`,
-        orderId: refKey,
-      });
-    } catch (err) {
-      console.warn(
-        `[Petpooja Webhook] Failed to park unknown order ${refKey}:`,
-        (err as any)?.message || err,
-      );
-    }
-    return;
+    // #18: park via the shared helper — a failed park write snapshots and
+    // throws retryable (503) instead of vanishing behind a warn + 200. The
+    // success snapshot stays here, outside the (now-removed) write try.
+    const parkDocId = await parkUnmatchedPetpoojaOrder({
+      docId: parkedDocId("upo_", refKeyRaw),
+      orderId: orderId ?? null,
+      clientOrderId: legacyClientRef || callbackOrderId || null,
+      callbackOrderId: callbackOrderId || null,
+      // Never label a client ref as a POS id in the review queue.
+      posOrderId: (resolvedBy === "pos" ? posOrderId : explicitPosOrderId) || null,
+      restId: restIdRaw || null,
+      branchId: scopedBranchId,
+      rawStatus: payload.status || payload.order_status || null,
+      canonicalStatus: normalizePetpoojaStatus(payload.status || payload.order_status),
+      trusted,
+      reason: parkReason,
+      type: trusted ? "parked" : "untrusted_parked",
+      eventHash: petpoojaEventHash({
+        orderId: orderId ?? null,
+        callbackOrderId: callbackOrderId || null,
+        posOrderId: posOrderId || null,
+        restId: restIdRaw || null,
+        rawStatus: payload.status || payload.order_status || null,
+      }),
+    });
+    await captureErrorSnapshot({
+      source: "petpooja",
+      severity: "medium",
+      message: `Petpooja webhook for ${
+        parkReason ? "conflicting/unknown" : "unknown"
+      } order ${refKey} parked for review${parkReason ? `: ${parkReason}` : ""}`,
+      orderId: refKey,
+    });
+    return makeDetailed(trusted ? "parked" : "untrusted_parked", {
+      orderId: refKey,
+      branchId: scopedBranchId,
+      reason: parkReason || "order_not_found",
+      parkDocId,
+      petpoojaOrderId:
+        (resolvedBy === "pos" ? posOrderId : explicitPosOrderId) || null,
+    });
   }
 
   // Everything downstream keys on OUR order id (refund lookups, doc writes), so
@@ -3118,58 +3870,51 @@ export async function handlePetpoojaWebhook(
         PARKED_REF_MAX_CHARS,
       )} — hint recorded, canonical state unchanged`,
     );
-    try {
-      await db
-        .collection("unmatched_petpooja_orders")
-        .doc(`upo_${resolvedOrderId}`)
-        .set(
-          {
-            orderId: boundedParkedString(resolvedOrderId, PARKED_REF_MAX_CHARS),
-            // Same rule as the primary park: a client ref is never labelled a
-            // POS id in the review queue.
-            posOrderId: boundedParkedString(
-              (resolvedBy === "pos" ? posOrderId : explicitPosOrderId) || null,
-              PARKED_REF_MAX_CHARS,
-            ),
-            callbackOrderId: boundedParkedString(
-              callbackOrderId || null,
-              PARKED_REF_MAX_CHARS,
-            ),
-            rawStatus: boundedParkedString(
-              payload.status || payload.order_status || null,
+    const untrustedReason = terminalIntent
+      ? "untrusted_terminal_status"
+      : "unauthenticated_callback";
+    const parkDocId = await parkUnmatchedPetpoojaOrder({
+      docId: `upo_${resolvedOrderId}`,
+      orderId: resolvedOrderId,
+      clientOrderId: legacyClientRef || callbackOrderId || null,
+      callbackOrderId: callbackOrderId || null,
+      // Same rule as the primary park: a client ref is never labelled a
+      // POS id in the review queue.
+      posOrderId: (resolvedBy === "pos" ? posOrderId : explicitPosOrderId) || null,
+      restId: restIdRaw || null,
+      branchId: scopedBranchId,
+      rawStatus: payload.status || payload.order_status || null,
+      canonicalStatus: normalizePetpoojaStatus(payload.status || payload.order_status),
+      trusted: false,
+      // POS-03's machine-readable label is kept for terminal intents
+      // (operators/tests key on it); every other unverified event gets
+      // the neutral label. Either way NOTHING canonical is written.
+      reason: untrustedReason,
+      type: "untrusted_parked",
+      detail: terminalIntent
+        ? `unauthenticated terminal status "${String(
+            boundedParkedString(
+              payload.status || payload.order_status,
               PARKED_STATUS_MAX_CHARS,
             ),
-            restId: boundedParkedString(
-              restIdRaw || null,
-              PARKED_REF_MAX_CHARS,
-            ),
-            status: "needs_review",
-            trusted: false,
-            // POS-03's machine-readable label is kept for terminal intents
-            // (operators/tests key on it); every other unverified event gets
-            // the neutral label. Either way NOTHING canonical is written.
-            reason: terminalIntent
-              ? "untrusted_terminal_status"
-              : "unauthenticated_callback",
-            detail: terminalIntent
-              ? `unauthenticated terminal status "${String(
-                  boundedParkedString(
-                    payload.status || payload.order_status,
-                    PARKED_STATUS_MAX_CHARS,
-                  ),
-                )}" refused — a credential is required to complete or cancel an order`
-              : "unauthenticated Petpooja callback — canonical state not applied",
-            receivedAt: FieldValue.serverTimestamp(),
-          },
-          { merge: true },
-        );
-    } catch (err) {
-      console.warn(
-        `[Petpooja Webhook] Failed to park untrusted order ${resolvedOrderId}:`,
-        (err as any)?.message || err,
-      );
-    }
-    return;
+          )}" refused — a credential is required to complete or cancel an order`
+        : "unauthenticated Petpooja callback — canonical state not applied",
+      eventHash: petpoojaEventHash({
+        orderId: resolvedOrderId,
+        callbackOrderId: callbackOrderId || null,
+        rawStatus: payload.status || payload.order_status || null,
+        restId: restIdRaw || null,
+        reason: untrustedReason,
+      }),
+    });
+    return makeDetailed("untrusted_parked", {
+      orderId: resolvedOrderId,
+      branchId: scopedBranchId,
+      reason: untrustedReason,
+      parkDocId,
+      petpoojaOrderId:
+        (resolvedBy === "pos" ? posOrderId : explicitPosOrderId) || null,
+    });
   }
 
   // First PRESENT status wins. `||` dropped a real `0` (a vendor code, not
@@ -3219,48 +3964,32 @@ export async function handlePetpoojaWebhook(
         boundedParkedString(rawStatus, PARKED_STATUS_MAX_CHARS),
       )}" (${canonicalStatus}) — parked, order untouched`,
     );
-    try {
-      await db
-        .collection("unmatched_petpooja_orders")
-        .doc(`upo_${resolvedOrderId}`)
-        .set(
-          {
-            orderId: boundedParkedString(resolvedOrderId, PARKED_REF_MAX_CHARS),
-            posOrderId: boundedParkedString(
-              (resolvedBy === "pos" ? posOrderId : explicitPosOrderId) || null,
-              PARKED_REF_MAX_CHARS,
-            ),
-            callbackOrderId: boundedParkedString(
-              callbackOrderId || null,
-              PARKED_REF_MAX_CHARS,
-            ),
-            rawStatus: boundedParkedString(
-              rawStatus ?? null,
-              PARKED_STATUS_MAX_CHARS,
-            ),
-            restId: boundedParkedString(
-              restIdRaw || null,
-              PARKED_REF_MAX_CHARS,
-            ),
-            status: "needs_review",
-            reason: "untrusted_terminal_status",
-            detail: `unauthenticated terminal status "${String(
-              boundedParkedString(rawStatus, PARKED_STATUS_MAX_CHARS),
-            )}" refused — a credential is required to complete or cancel an order`,
-            receivedAt: FieldValue.serverTimestamp(),
-          },
-          { merge: true },
-        );
-    } catch (err) {
-      console.warn(
-        `[Petpooja Webhook] Failed to park untrusted terminal event for order ${boundedParkedString(
-          resolvedOrderId,
-          PARKED_REF_MAX_CHARS,
-        )}:`,
-        (err as any)?.message || err,
-      );
-    }
-    return;
+    const parkDocId = await parkUnmatchedPetpoojaOrder({
+      docId: `upo_${resolvedOrderId}`,
+      orderId: resolvedOrderId,
+      clientOrderId: legacyClientRef || callbackOrderId || null,
+      callbackOrderId: callbackOrderId || null,
+      posOrderId: (resolvedBy === "pos" ? posOrderId : explicitPosOrderId) || null,
+      restId: restIdRaw || null,
+      branchId: scopedBranchId,
+      rawStatus: rawStatus ?? null,
+      canonicalStatus,
+      trusted: false,
+      reason: "untrusted_terminal_status",
+      type: "untrusted_parked",
+      detail: `unauthenticated terminal status "${String(
+        boundedParkedString(rawStatus, PARKED_STATUS_MAX_CHARS),
+      )}" refused — a credential is required to complete or cancel an order`,
+      eventHash: replayKey,
+    });
+    return makeDetailed("untrusted_parked", {
+      orderId: resolvedOrderId,
+      branchId: scopedBranchId,
+      reason: "untrusted_terminal_status",
+      parkDocId,
+      petpoojaOrderId:
+        (resolvedBy === "pos" ? posOrderId : explicitPosOrderId) || null,
+    });
   }
 
   // ---- Replay defense (finding: duplicate POS redeliveries) ----
@@ -3385,9 +4114,22 @@ export async function handlePetpoojaWebhook(
       statusMeta,
     } = params;
 
-    // 1. Untrusted branch re-check on fresh snapshot:
-    // An unauthenticated callback must not steer an order re-linked concurrently to another branch
-    if (untrusted) {
+    // 1. Branch re-check on fresh snapshot: an untrusted callback — and any
+    //    trusted callback resolved under a claimed outlet scope, whether by
+    //    a client ref OR by POS id — must not steer an order transferred /
+    //    re-linked concurrently to another branch after the pre-transaction
+    //    resolution read. A POS-resolved callback trusted the pre-read
+    //    branch scoping of the POS-id lookup; without this arm an order
+    //    moved between that lookup and this transaction was applied from
+    //    the old outlet. (POS binding itself is re-checked separately in
+    //    step 3 — branch and POS-id linkage can each move independently.)
+    const requiresBranchRecheck =
+      untrusted ||
+      ((resolvedBy === "client-legacy" ||
+        resolvedBy === "client-callback" ||
+        resolvedBy === "pos") &&
+        Boolean(claimedBranch));
+    if (requiresBranchRecheck) {
       const freshOrderBranch = String(freshOrderData.branchId ?? "");
       if (
         !claimedBranch ||
@@ -3552,16 +4294,58 @@ export async function handlePetpoojaWebhook(
           ? explicitPosOrderId
           : "";
 
+    // Callback-proved acceptance convergence (#29): a TRUSTED status callback
+    // that proves this order is at the POS (either branch below stamps
+    // `synced`) settles any ambiguity park in the SAME write. Without this the
+    // park flags stayed live on a synced row, Partner kept offering the staff
+    // resolver ("send again"), and a staff retry could POST a second KOT.
+    // The covered resolution mirrors orderPush's `printed` lane — resolution
+    // `printed` bound to the current acceptance generation, terminal coverage
+    // for `retryAlreadyCovered`/`resolvable()` — but attributed to the POS
+    // callback, and it deliberately does NOT manufacture `kotPrinted` printer
+    // evidence: the callback proves POS acceptance, not a physical print.
+    const callbackGenerationRaw = Number(freshOrderData.petpoojaAcceptanceGeneration);
+    const callbackGeneration =
+      Number.isFinite(callbackGenerationRaw) && callbackGenerationRaw > 0
+        ? callbackGenerationRaw
+        : 0;
+    const callbackAcceptanceCoverage: Record<string, any> = {
+      petpoojaAmbiguousProcessing: false,
+      kotSyncFailed: false,
+      petpoojaAcceptedUnrecorded: false,
+      petpoojaNextRetryAtMs: null,
+      lastPetpoojaError: null,
+      petpoojaResolution: "printed",
+      petpoojaResolutionSource: "petpooja_status_callback",
+      petpoojaResolvedBy: "petpooja_status_callback",
+      petpoojaResolvedAt: FieldValue.serverTimestamp(),
+      petpoojaAcceptanceGeneration: callbackGeneration,
+      petpoojaResolvedGeneration: callbackGeneration,
+      petpoojaRetryCoversNextAcceptance: false,
+    };
+
+    // Same-POS-id park: `parkAcceptedUnrecorded` (orderPush) records the POS
+    // id AND the ambiguity flags when the acceptance write fails. A trusted
+    // callback proving that same stored id must still settle the park —
+    // requiring a different id (or accepted_unconfirmed) left the flags live
+    // on a synced row forever, with the staff resolver still offering a
+    // duplicate-printing retry.
+    const parkFlagsLive =
+      freshOrderData.petpoojaAmbiguousProcessing === true ||
+      freshOrderData.kotSyncFailed === true ||
+      freshOrderData.petpoojaAcceptedUnrecorded === true;
     if (
       !untrusted &&
       posDerivedId &&
       (freshOrderData.petpoojaOrderId !== posDerivedId ||
-        acceptedUnconfirmed) &&
+        acceptedUnconfirmed ||
+        parkFlagsLive) &&
       accepting
     ) {
       updateData.petpoojaOrderId = posDerivedId;
       updateData.petpoojaStatus = "synced";
       updateData.petpoojaSyncStatus = "synced";
+      Object.assign(updateData, callbackAcceptanceCoverage);
     } else if (
       !untrusted &&
       accepting &&
@@ -3578,6 +4362,7 @@ export async function handlePetpoojaWebhook(
           : "callback_unproven_id";
       updateData.petpoojaStatus = "synced";
       updateData.petpoojaSyncStatus = "synced";
+      Object.assign(updateData, callbackAcceptanceCoverage);
       if (resolvedBy === "client-callback") {
         updateData.petpoojaCallbackClientRef = callbackOrderId;
         if (explicitPosOrderId) {
@@ -3723,49 +4508,26 @@ export async function handlePetpoojaWebhook(
         boundedParkedString(refusedStatus, PARKED_STATUS_MAX_CHARS),
       )}" requires an authenticated caller — no status change applied`,
     );
-    try {
-      await db
-        .collection("unmatched_petpooja_orders")
-        .doc(`upo_${resolvedOrderId}`)
-        .set(
-          {
-            orderId: boundedParkedString(resolvedOrderId, PARKED_REF_MAX_CHARS),
-            posOrderId: boundedParkedString(
-              (resolvedBy === "pos" ? posOrderId : explicitPosOrderId) || null,
-              PARKED_REF_MAX_CHARS,
-            ),
-            callbackOrderId: boundedParkedString(
-              callbackOrderId || null,
-              PARKED_REF_MAX_CHARS,
-            ),
-            rawStatus: boundedParkedString(
-              payload.status || payload.order_status || null,
-              PARKED_STATUS_MAX_CHARS,
-            ),
-            restId: boundedParkedString(
-              restIdRaw || null,
-              PARKED_REF_MAX_CHARS,
-            ),
-            status: "needs_review",
-            // POS-03: the review queue's terminal-refusal label (unchanged for
-            // operators/tests); the human detail rides alongside it.
-            reason: "untrusted_terminal_status",
-            detail: `unauthenticated terminal status "${String(
-              boundedParkedString(refusedStatus, PARKED_STATUS_MAX_CHARS),
-            )}" refused — a credential is required to complete or cancel an order`,
-            receivedAt: FieldValue.serverTimestamp(),
-          },
-          { merge: true },
-        );
-    } catch (err) {
-      console.warn(
-        `[Petpooja Webhook] Failed to park refused unauthenticated terminal status for ${boundedParkedString(
-          resolvedOrderId,
-          PARKED_REF_MAX_CHARS,
-        )}:`,
-        (err as any)?.message || err,
-      );
-    }
+    await parkUnmatchedPetpoojaOrder({
+      docId: `upo_${resolvedOrderId}`,
+      orderId: resolvedOrderId,
+      clientOrderId: legacyClientRef || callbackOrderId || null,
+      callbackOrderId: callbackOrderId || null,
+      posOrderId: (resolvedBy === "pos" ? posOrderId : explicitPosOrderId) || null,
+      restId: restIdRaw || null,
+      branchId: scopedBranchId,
+      rawStatus: payload.status || payload.order_status || null,
+      canonicalStatus: refusedStatus,
+      trusted: false,
+      // POS-03: the review queue's terminal-refusal label (unchanged for
+      // operators/tests); the human detail rides alongside it.
+      reason: "untrusted_terminal_status",
+      type: "untrusted_parked",
+      detail: `unauthenticated terminal status "${String(
+        boundedParkedString(refusedStatus, PARKED_STATUS_MAX_CHARS),
+      )}" refused — a credential is required to complete or cancel an order`,
+      eventHash: replayKey,
+    });
     await captureErrorSnapshot({
       source: "petpooja",
       severity: "high",
@@ -3850,6 +4612,10 @@ export async function handlePetpoojaWebhook(
             ? freshOrderData.branchId
             : claimedBranch || null;
         await enqueuePosCancelSideEffectsTx(tx, resolvedOrderId, branch);
+        // #18/#4: retire any pending OUTBOUND cancel intent in the SAME
+        // transaction that applies the POS-originated cancel — the worker
+        // self-heal is the fallback, not the mechanism.
+        Object.assign(plan.updateData, posOriginatedCancelRetirementPatch());
       }
 
       // COD cash: settle a POS DELIVERED in THIS transaction, before writes.
@@ -3871,11 +4637,22 @@ export async function handlePetpoojaWebhook(
 
     // Logging & side-effects outside retryable transaction
     if (txOutcome.action === "not_found") {
-      return;
+      return makeDetailed("not_found", {
+        orderId: resolvedOrderId,
+        branchId: scopedBranchId,
+        reason: "order_not_found_in_transaction",
+      });
     }
     if (txOutcome.action === "untrusted_terminal_refused") {
       await parkUntrustedTerminal(txOutcome.canonicalStatus);
-      return;
+      return makeDetailed("untrusted_parked", {
+        orderId: resolvedOrderId,
+        branchId: scopedBranchId,
+        reason: "untrusted_terminal_status",
+        parkDocId: `upo_${resolvedOrderId}`,
+        petpoojaOrderId:
+          (resolvedBy === "pos" ? posOrderId : explicitPosOrderId) || null,
+      });
     }
     if (txOutcome.action === "untrusted_branch_mismatch") {
       console.warn(
@@ -3883,32 +4660,30 @@ export async function handlePetpoojaWebhook(
           txOutcome.claimedBranch || "UNLINKED"
         }, order belongs to ${txOutcome.orderBranch || "none"}`,
       );
-      try {
-        await db
-          .collection("unmatched_petpooja_orders")
-          .doc(`upo_${resolvedOrderId}`)
-          .set(
-            {
-              orderId: resolvedOrderId,
-              posOrderId:
-                (resolvedBy === "pos" ? posOrderId : explicitPosOrderId) ||
-                null,
-              callbackOrderId: callbackOrderId || null,
-              rawStatus: payload.status || payload.order_status || null,
-              restId: restIdRaw || null,
-              status: "needs_review",
-              reason: `order belongs to branch ${txOutcome.orderBranch || "none"}, outside callback outlet ${txOutcome.claimedBranch || "UNLINKED"}`,
-              receivedAt: FieldValue.serverTimestamp(),
-            },
-            { merge: true },
-          );
-      } catch (err) {
-        console.warn(
-          `[Petpooja Webhook] Failed to park refused untrusted order ${resolvedOrderId}:`,
-          (err as any)?.message || err,
-        );
-      }
-      return;
+      const mismatchReason = `order belongs to branch ${txOutcome.orderBranch || "none"}, outside callback outlet ${txOutcome.claimedBranch || "UNLINKED"}`;
+      const parkDocId = await parkUnmatchedPetpoojaOrder({
+        docId: `upo_${resolvedOrderId}`,
+        orderId: resolvedOrderId,
+        clientOrderId: legacyClientRef || callbackOrderId || null,
+        callbackOrderId: callbackOrderId || null,
+        posOrderId: (resolvedBy === "pos" ? posOrderId : explicitPosOrderId) || null,
+        restId: restIdRaw || null,
+        branchId: txOutcome.orderBranch || scopedBranchId,
+        rawStatus: payload.status || payload.order_status || null,
+        canonicalStatus,
+        trusted,
+        reason: mismatchReason,
+        type: "untrusted_parked",
+        eventHash: replayKey,
+      });
+      return makeDetailed("untrusted_parked", {
+        orderId: resolvedOrderId,
+        branchId: txOutcome.orderBranch || scopedBranchId,
+        reason: mismatchReason,
+        parkDocId,
+        petpoojaOrderId:
+          (resolvedBy === "pos" ? posOrderId : explicitPosOrderId) || null,
+      });
     }
     if (txOutcome.action === "pos_binding_mismatch") {
       console.warn(
@@ -3916,43 +4691,82 @@ export async function handlePetpoojaWebhook(
           txOutcome.currentPosOrderId || "none"
         }) — ignored`,
       );
-      try {
-        await db
-          .collection("unmatched_petpooja_orders")
-          .doc(`upo_${txOutcome.posOrderId || resolvedOrderId}`)
-          .set(
-            {
-              orderId: resolvedOrderId,
-              posOrderId: txOutcome.posOrderId || null,
-              callbackOrderId: callbackOrderId || null,
-              rawStatus: payload.status || payload.order_status || null,
-              restId: restIdRaw || null,
-              status: "needs_review",
-              reason: `POS id ${txOutcome.posOrderId} binding mismatch in transaction (current: ${txOutcome.currentPosOrderId || "none"})`,
-              receivedAt: FieldValue.serverTimestamp(),
-            },
-            { merge: true },
-          );
-      } catch (err) {
-        console.warn(
-          `[Petpooja Webhook] Failed to park POS binding mismatch order ${resolvedOrderId}:`,
-          (err as any)?.message || err,
-        );
-      }
-      return;
+      const bindReason = `POS id ${txOutcome.posOrderId} binding mismatch in transaction (current: ${txOutcome.currentPosOrderId || "none"})`;
+      const parkDocId = await parkUnmatchedPetpoojaOrder({
+        docId: `upo_${txOutcome.posOrderId || resolvedOrderId}`,
+        orderId: resolvedOrderId,
+        clientOrderId: legacyClientRef || callbackOrderId || null,
+        callbackOrderId: callbackOrderId || null,
+        posOrderId: txOutcome.posOrderId || null,
+        restId: restIdRaw || null,
+        branchId: scopedBranchId,
+        rawStatus: payload.status || payload.order_status || null,
+        canonicalStatus,
+        trusted,
+        reason: bindReason,
+        type: "parked",
+        eventHash: replayKey,
+      });
+      return makeDetailed("parked", {
+        orderId: resolvedOrderId,
+        branchId: scopedBranchId,
+        reason: bindReason,
+        parkDocId,
+        petpoojaOrderId: txOutcome.posOrderId || null,
+      });
     }
     if (txOutcome.action === "replay_ignored") {
       console.warn(
         `[Petpooja Webhook] Replay of callback ${txOutcome.eventId} for order ${resolvedOrderId} inside freshness window — suppressed`,
       );
-      return;
+      return makeDetailed("replay_ignored", {
+        orderId: resolvedOrderId,
+        branchId: scopedBranchId,
+        reason: "replay_suppressed",
+        petpoojaOrderId:
+          (resolvedBy === "pos" ? posOrderId : explicitPosOrderId) || null,
+      });
     }
     if (txOutcome.action === "terminal_ignored") {
       console.warn(
         `[Petpooja Webhook] Ignoring kitchen status "${String(rawStatus)}" for TERMINAL order ${resolvedOrderId} ` +
           `(current: ${txOutcome.currentCode || txOutcome.currentKind || "unknown"}) — no rewind, no refund side effects`,
       );
-      return;
+      // #18: park terminal-state conflicts (e.g. POS Delivered after our
+      // CANCELLED) with reviewable evidence instead of silently ignoring.
+      const conflictReason = `terminal_conflict: incoming "${String(
+        boundedParkedString(rawStatus, PARKED_STATUS_MAX_CHARS),
+      )}" (${canonicalStatus}) refused for terminal order (current: ${
+        txOutcome.currentCode || txOutcome.currentKind || "unknown"
+      })`;
+      const parkDocId = await parkUnmatchedPetpoojaOrder({
+        docId: `upo_${resolvedOrderId}`,
+        orderId: resolvedOrderId,
+        clientOrderId: legacyClientRef || callbackOrderId || null,
+        callbackOrderId: callbackOrderId || null,
+        posOrderId: (resolvedBy === "pos" ? posOrderId : explicitPosOrderId) || null,
+        restId: restIdRaw || null,
+        branchId: scopedBranchId,
+        rawStatus: rawStatus ?? null,
+        canonicalStatus,
+        trusted,
+        reason: conflictReason,
+        type: "terminal_conflict",
+        detail: `POS status "${String(
+          boundedParkedString(rawStatus, PARKED_STATUS_MAX_CHARS),
+        )}" (${canonicalStatus}) arrived after the order reached a terminal state (${
+          txOutcome.currentCode || txOutcome.currentKind || "unknown"
+        }) — refused, order untouched`,
+        eventHash: replayKey,
+      });
+      return makeDetailed("terminal_conflict", {
+        orderId: resolvedOrderId,
+        branchId: scopedBranchId,
+        reason: conflictReason,
+        parkDocId,
+        petpoojaOrderId:
+          (resolvedBy === "pos" ? posOrderId : explicitPosOrderId) || null,
+      });
     }
     if (txOutcome.action === "apply") {
       if ((txOutcome as any).statementFlag) logCashCompletionAfterStatement((txOutcome as any).statementFlag);
@@ -3973,11 +4787,20 @@ export async function handlePetpoojaWebhook(
           },
         );
       }
-      return;
+      return makeDetailed("applied", {
+        orderId: resolvedOrderId,
+        branchId: scopedBranchId,
+        petpoojaOrderId:
+          (resolvedBy === "pos" ? posOrderId : explicitPosOrderId) || null,
+      });
     }
 
     // CRITICAL: UNCONDITIONAL RETURN — NEVER FALL THROUGH TO PLAIN WRITE
-    return;
+    return makeDetailed("ignored", {
+      orderId: resolvedOrderId,
+      branchId: scopedBranchId,
+      reason: "unhandled_transaction_outcome",
+    });
   } else {
     // Shim/no-tx fallback ONLY for datastores without runTransaction
     const freshSnap =
@@ -3988,7 +4811,11 @@ export async function handlePetpoojaWebhook(
           : orderDoc;
 
     if (!freshSnap?.exists) {
-      return;
+      return makeDetailed("not_found", {
+        orderId: resolvedOrderId,
+        branchId: scopedBranchId,
+        reason: "order_not_found_in_fallback",
+      });
     }
     const freshOrderData = (freshSnap.data() || {}) as Record<string, any>;
 
@@ -4060,6 +4887,10 @@ export async function handlePetpoojaWebhook(
         if (cashSettlement.statementFlag) logCashCompletionAfterStatement(cashSettlement.statementFlag);
         Object.assign(plan.updateData, cashSettlement.patch);
       }
+      if (posOriginatedCancellation) {
+        // #18/#4: same immediate outbound-cancel retirement as the tx path.
+        Object.assign(plan.updateData, posOriginatedCancelRetirementPatch());
+      }
       if (plan.refundData) {
         await refundDocRef.set(plan.refundData);
       }
@@ -4086,85 +4917,488 @@ export async function handlePetpoojaWebhook(
           () => undefined,
         );
       }
-      return;
+      return makeDetailed("applied", {
+        orderId: resolvedOrderId,
+        branchId: scopedBranchId,
+        petpoojaOrderId:
+          (resolvedBy === "pos" ? posOrderId : explicitPosOrderId) || null,
+      });
     } else if (plan.action === "untrusted_terminal_refused") {
       await parkUntrustedTerminal(plan.canonicalStatus);
-      return;
+      return makeDetailed("untrusted_parked", {
+        orderId: resolvedOrderId,
+        branchId: scopedBranchId,
+        reason: "untrusted_terminal_status",
+        parkDocId: `upo_${resolvedOrderId}`,
+        petpoojaOrderId:
+          (resolvedBy === "pos" ? posOrderId : explicitPosOrderId) || null,
+      });
     } else if (plan.action === "untrusted_branch_mismatch") {
       console.warn(
         `[Petpooja Webhook] untrusted callback for order ${resolvedOrderId} refused: restID ${restIdRaw || "absent"} resolves to ${
           plan.claimedBranch || "UNLINKED"
         }, order belongs to ${plan.orderBranch || "none"}`,
       );
-      try {
-        await db
-          .collection("unmatched_petpooja_orders")
-          .doc(`upo_${resolvedOrderId}`)
-          .set(
-            {
-              orderId: resolvedOrderId,
-              posOrderId:
-                (resolvedBy === "pos" ? posOrderId : explicitPosOrderId) ||
-                null,
-              callbackOrderId: callbackOrderId || null,
-              rawStatus: payload.status || payload.order_status || null,
-              restId: restIdRaw || null,
-              status: "needs_review",
-              reason: `order belongs to branch ${plan.orderBranch || "none"}, outside callback outlet ${plan.claimedBranch || "UNLINKED"}`,
-              receivedAt: FieldValue.serverTimestamp(),
-            },
-            { merge: true },
-          );
-      } catch (err) {
-        console.warn(
-          `[Petpooja Webhook] Failed to park refused untrusted order ${resolvedOrderId}:`,
-          (err as any)?.message || err,
-        );
-      }
-      return;
+      const mismatchReason = `order belongs to branch ${plan.orderBranch || "none"}, outside callback outlet ${plan.claimedBranch || "UNLINKED"}`;
+      const parkDocId = await parkUnmatchedPetpoojaOrder({
+        docId: `upo_${resolvedOrderId}`,
+        orderId: resolvedOrderId,
+        clientOrderId: legacyClientRef || callbackOrderId || null,
+        callbackOrderId: callbackOrderId || null,
+        posOrderId: (resolvedBy === "pos" ? posOrderId : explicitPosOrderId) || null,
+        restId: restIdRaw || null,
+        branchId: plan.orderBranch || scopedBranchId,
+        rawStatus: payload.status || payload.order_status || null,
+        canonicalStatus,
+        trusted,
+        reason: mismatchReason,
+        type: "untrusted_parked",
+        eventHash: replayKey,
+      });
+      return makeDetailed("untrusted_parked", {
+        orderId: resolvedOrderId,
+        branchId: plan.orderBranch || scopedBranchId,
+        reason: mismatchReason,
+        parkDocId,
+        petpoojaOrderId:
+          (resolvedBy === "pos" ? posOrderId : explicitPosOrderId) || null,
+      });
     } else if (plan.action === "pos_binding_mismatch") {
       console.warn(
         `[Petpooja Webhook] POS id ${plan.posOrderId} no longer bound to order ${resolvedOrderId} (current: ${
           plan.currentPosOrderId || "none"
         }) — ignored`,
       );
-      try {
-        await db
-          .collection("unmatched_petpooja_orders")
-          .doc(`upo_${plan.posOrderId || resolvedOrderId}`)
-          .set(
-            {
-              orderId: resolvedOrderId,
-              posOrderId: plan.posOrderId || null,
-              callbackOrderId: callbackOrderId || null,
-              rawStatus: payload.status || payload.order_status || null,
-              restId: restIdRaw || null,
-              status: "needs_review",
-              reason: `POS id ${plan.posOrderId} binding mismatch in fallback (current: ${plan.currentPosOrderId || "none"})`,
-              receivedAt: FieldValue.serverTimestamp(),
-            },
-            { merge: true },
-          );
-      } catch (err) {
-        console.warn(
-          `[Petpooja Webhook] Failed to park POS binding mismatch order ${resolvedOrderId}:`,
-          (err as any)?.message || err,
-        );
-      }
-      return;
+      const bindReason = `POS id ${plan.posOrderId} binding mismatch in fallback (current: ${plan.currentPosOrderId || "none"})`;
+      const parkDocId = await parkUnmatchedPetpoojaOrder({
+        docId: `upo_${plan.posOrderId || resolvedOrderId}`,
+        orderId: resolvedOrderId,
+        clientOrderId: legacyClientRef || callbackOrderId || null,
+        callbackOrderId: callbackOrderId || null,
+        posOrderId: plan.posOrderId || null,
+        restId: restIdRaw || null,
+        branchId: scopedBranchId,
+        rawStatus: payload.status || payload.order_status || null,
+        canonicalStatus,
+        trusted,
+        reason: bindReason,
+        type: "parked",
+        eventHash: replayKey,
+      });
+      return makeDetailed("parked", {
+        orderId: resolvedOrderId,
+        branchId: scopedBranchId,
+        reason: bindReason,
+        parkDocId,
+        petpoojaOrderId: plan.posOrderId || null,
+      });
     } else if (plan.action === "replay_ignored") {
       console.warn(
         `[Petpooja Webhook] Replay of event ${plan.eventId} for order ${resolvedOrderId} inside freshness window — ignored`,
       );
-      return;
+      return makeDetailed("replay_ignored", {
+        orderId: resolvedOrderId,
+        branchId: scopedBranchId,
+        reason: "replay_suppressed",
+        petpoojaOrderId:
+          (resolvedBy === "pos" ? posOrderId : explicitPosOrderId) || null,
+      });
     } else if (plan.action === "terminal_ignored") {
       console.warn(
         `[Petpooja Webhook] Ignoring kitchen status "${String(rawStatus)}" for TERMINAL order ${resolvedOrderId} ` +
           `(current: ${plan.currentCode || plan.currentKind || "unknown"}) — no rewind, no refund side effects`,
       );
-      return;
+      const conflictReason = `terminal_conflict: incoming "${String(
+        boundedParkedString(rawStatus, PARKED_STATUS_MAX_CHARS),
+      )}" (${canonicalStatus}) refused for terminal order (current: ${
+        plan.currentCode || plan.currentKind || "unknown"
+      })`;
+      const parkDocId = await parkUnmatchedPetpoojaOrder({
+        docId: `upo_${resolvedOrderId}`,
+        orderId: resolvedOrderId,
+        clientOrderId: legacyClientRef || callbackOrderId || null,
+        callbackOrderId: callbackOrderId || null,
+        posOrderId: (resolvedBy === "pos" ? posOrderId : explicitPosOrderId) || null,
+        restId: restIdRaw || null,
+        branchId: scopedBranchId,
+        rawStatus: rawStatus ?? null,
+        canonicalStatus,
+        trusted,
+        reason: conflictReason,
+        type: "terminal_conflict",
+        detail: `POS status "${String(
+          boundedParkedString(rawStatus, PARKED_STATUS_MAX_CHARS),
+        )}" (${canonicalStatus}) arrived after the order reached a terminal state (${
+          plan.currentCode || plan.currentKind || "unknown"
+        }) — refused, order untouched`,
+        eventHash: replayKey,
+      });
+      return makeDetailed("terminal_conflict", {
+        orderId: resolvedOrderId,
+        branchId: scopedBranchId,
+        reason: conflictReason,
+        parkDocId,
+        petpoojaOrderId:
+          (resolvedBy === "pos" ? posOrderId : explicitPosOrderId) || null,
+      });
     }
 
-    return;
+    return makeDetailed("ignored", {
+      orderId: resolvedOrderId,
+      branchId: scopedBranchId,
+      reason: "unhandled_fallback_outcome",
+    });
   }
+}
+
+/**
+ * Legacy-compatible wrapper (#18): preserves the historical contract —
+ * store-status reply or void — for the 100+ direct callers/tests, while
+ * {@link handlePetpoojaWebhookDetailed} exposes the typed outcome. Typed
+ * retryable failures (lookup unavailable / park write failed) PROPAGATE
+ * exactly as they do from the detailed handler: the route answers 503.
+ */
+export async function handlePetpoojaWebhook(
+  payload: any,
+  auth: unknown = {},
+): Promise<PetpoojaStoreStatusReply | void> {
+  const detailed = await handlePetpoojaWebhookDetailed(payload, auth);
+  return detailed.reply;
+}
+
+/** Collections that hold parked inbound events (written by the webhook handlers). */
+const UNMATCHED_ORDER_COLLECTION = "unmatched_petpooja_orders";
+const UNMATCHED_STOCK_COLLECTION = "unmatched_petpooja_stock";
+
+/**
+ * Brand review/drainer surface (#18, server helper): lists bounded
+ * `unmatched_petpooja_orders` review rows so ops can drain the queue.
+ * Read-only; replaying a row means re-delivering the vendor callback (or a
+ * future staff action), never applying parked evidence blindly.
+ *
+ * The read is a single collection query + `limit` with NO `orderBy`: ordering
+ * by `receivedAt` alone would make Firestore skip legacy rows that never wrote
+ * that field, and a second `orderBy` would demand a composite index. Rows are
+ * therefore sorted newest-first in JS. Because the window is bounded BEFORE the
+ * sort, a queue larger than `limit` yields a bounded id-ordered slice rather
+ * than a global newest-first page — documented residual until cursor paging.
+ */
+export async function listUnmatchedPetpoojaOrders(
+  limit: number = 50,
+): Promise<Array<{ id: string; data: Record<string, any> }>> {
+  return readUnmatchedRows(UNMATCHED_ORDER_COLLECTION, limit);
+}
+
+/**
+ * The stock counterpart of {@link listUnmatchedPetpoojaOrders}: bounded,
+ * newest-first rows from the server-only `unmatched_petpooja_stock` queue. It
+ * had no reader at all, so a parked Item On/Off toggle was invisible to staff.
+ * Same single-collection read + JS sort (no composite index, legacy-safe).
+ */
+export async function listUnmatchedPetpoojaStock(
+  limit: number = 50,
+): Promise<Array<{ id: string; data: Record<string, any> }>> {
+  return readUnmatchedRows(UNMATCHED_STOCK_COLLECTION, limit);
+}
+
+/** Bounded review window: one request can never pull an unbounded queue. */
+function boundedUnmatchedLimit(limit: number): number {
+  return Number.isFinite(limit) ? Math.min(Math.max(Math.floor(limit), 1), 200) : 50;
+}
+
+/**
+ * Newest-first ordering key, tolerant of every shape this field has taken:
+ * a number (ms), a server timestamp sentinel (0 until resolved), a Firestore
+ * Timestamp (toMillis/seconds), a Date, or a parseable string. Missing/legacy
+ * values sort last instead of dropping the row.
+ */
+function unmatchedReceivedAtMs(data: any): number {
+  const raw = data?.receivedAtMs ?? data?.receivedAt;
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  if (raw && typeof raw.toMillis === "function") {
+    const ms = Number(raw.toMillis());
+    return Number.isFinite(ms) ? ms : 0;
+  }
+  if (raw && typeof raw.seconds === "number" && Number.isFinite(raw.seconds)) {
+    const extra = raw.nanoseconds;
+    return raw.seconds * 1000 + (Number.isFinite(extra) ? Math.floor(extra / 1e6) : 0);
+  }
+  if (raw instanceof Date) {
+    const ms = raw.getTime();
+    return Number.isFinite(ms) ? ms : 0;
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    const text = raw.trim();
+    if (/^\d{8,}$/.test(text)) return Number(text);
+    const parsed = Date.parse(text);
+    return Number.isNaN(parsed) ? 0 : parsed;
+  }
+  return 0;
+}
+
+async function readUnmatchedRows(
+  collectionName: string,
+  limit: number,
+): Promise<Array<{ id: string; data: Record<string, any> }>> {
+  const bounded = boundedUnmatchedLimit(limit);
+  let query: any = db.collection(collectionName);
+  if (typeof query.limit === "function") query = query.limit(bounded);
+  if (!query || typeof query.get !== "function") return [];
+  const snap = await query.get();
+  const rows = (snap?.docs || []).slice(0, bounded).map((doc: any) => ({
+    id: String(doc?.id ?? ""),
+    data: (typeof doc?.data === "function" ? doc.data() : undefined) || {},
+  }));
+  return rows.sort(
+    (
+      a: { id: string; data: Record<string, any> },
+      b: { id: string; data: Record<string, any> },
+    ) =>
+      unmatchedReceivedAtMs(b.data) - unmatchedReceivedAtMs(a.data) ||
+      a.id.localeCompare(b.id),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Staff ACK/review surface for parked Petpooja inbound events.
+//
+// v1 is ACKNOWLEDGE-ONLY by design: a decision ("reviewed"/"ignored") is
+// recorded ON the park document, never re-applied to an order, product or
+// stock field. A true replay needs the raw vendor callback body (or a vendor
+// redelivery), which the park documents deliberately do not store as an
+// executable action; faking one here could resurrect a stale callback over
+// newer order state. The review write preserves every evidence field
+// (payload refs, `history`, `rawStatus`, `reason`, `trusted`) via `merge`.
+// ---------------------------------------------------------------------------
+
+export type PetpoojaUnmatchedKind = "order" | "stock";
+export type PetpoojaUnmatchedReviewStatus = "reviewed" | "ignored";
+
+const UNMATCHED_REVIEW_COLLECTIONS: Record<PetpoojaUnmatchedKind, string> = {
+  order: UNMATCHED_ORDER_COLLECTION,
+  stock: UNMATCHED_STOCK_COLLECTION,
+};
+
+/** Park doc ids are bounded to 204 chars by `parkedDocId`; a path is never valid. */
+const UNMATCHED_DOC_ID_MAX = 204;
+/** Review note cap, mirrored by `reviewUnmatchedPetpoojaSchema`. */
+const UNMATCHED_REVIEW_NOTE_MAX = 500;
+/** Reviewer uid cap, mirroring the other uid fields in this module. */
+const UNMATCHED_REVIEWER_MAX = 128;
+
+/** A deliberate refusal from the review helpers (400 malformed, 404 missing). */
+export class PetpoojaUnmatchedReviewError extends Error {
+  constructor(
+    readonly statusCode: 400 | 404,
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "PetpoojaUnmatchedReviewError";
+  }
+}
+
+/**
+ * POST body for both review routes. `status` is optional so a plain
+ * acknowledge is `{}`; `.strict()` rejects unknown keys rather than silently
+ * dropping a misspelt decision.
+ */
+export const reviewUnmatchedPetpoojaSchema = z
+  .object({
+    status: z.enum(["reviewed", "ignored"]).optional(),
+    note: z.string().trim().max(UNMATCHED_REVIEW_NOTE_MAX).optional(),
+  })
+  .strict();
+
+export interface PetpoojaUnmatchedReviewResult {
+  kind: PetpoojaUnmatchedKind;
+  id: string;
+  status: PetpoojaUnmatchedReviewStatus;
+  reviewedBy: string | null;
+  reviewNote: string | null;
+  /**
+   * Stored server timestamp. `null` for a decision this call just wrote — the
+   * sentinel is resolved by Firestore, never fabricated here.
+   */
+  reviewedAt: unknown;
+  /** Epoch ms of the decision (deterministic evidence alongside the sentinel). */
+  reviewedAtMs: number | null;
+  /**
+   * True when the row already carried a terminal verdict: the prior decision
+   * (reviewer, note, timestamp, history) is returned untouched.
+   */
+  alreadyReviewed: boolean;
+}
+
+function assertReviewKind(kind: unknown): asserts kind is PetpoojaUnmatchedKind {
+  if (kind !== "order" && kind !== "stock") {
+    throw new PetpoojaUnmatchedReviewError(
+      400,
+      "PETPOOJA_UNMATCHED_INVALID_KIND",
+      "Invalid review kind — expected order or stock",
+    );
+  }
+}
+
+function assertReviewDocId(docId: unknown): string {
+  if (
+    typeof docId !== "string" ||
+    docId.length < 1 ||
+    docId.length > UNMATCHED_DOC_ID_MAX ||
+    docId.includes("/") ||
+    docId === "." ||
+    docId === ".."
+  ) {
+    throw new PetpoojaUnmatchedReviewError(
+      400,
+      "PETPOOJA_UNMATCHED_INVALID_ID",
+      "Invalid review item id",
+    );
+  }
+  return docId;
+}
+
+function normalizeReviewerUid(reviewerUid: unknown): string {
+  const uid = typeof reviewerUid === "string" ? reviewerUid.trim() : "";
+  if (!uid || uid.length > UNMATCHED_REVIEWER_MAX) {
+    throw new PetpoojaUnmatchedReviewError(
+      400,
+      "PETPOOJA_UNMATCHED_INVALID_REVIEWER",
+      "Invalid reviewer identity",
+    );
+  }
+  return uid;
+}
+
+function normalizeReviewStatus(status: unknown): PetpoojaUnmatchedReviewStatus {
+  if (status === undefined || status === null) return "reviewed";
+  if (status === "reviewed" || status === "ignored") return status;
+  throw new PetpoojaUnmatchedReviewError(
+    400,
+    "PETPOOJA_UNMATCHED_INVALID_STATUS",
+    "Invalid review status — expected reviewed or ignored",
+  );
+}
+
+function normalizeReviewNote(note: unknown): string | null {
+  if (note === undefined || note === null) return null;
+  if (typeof note !== "string") {
+    throw new PetpoojaUnmatchedReviewError(
+      400,
+      "PETPOOJA_UNMATCHED_INVALID_NOTE",
+      "Invalid review note",
+    );
+  }
+  const trimmed = note.trim();
+  if (trimmed.length > UNMATCHED_REVIEW_NOTE_MAX) {
+    throw new PetpoojaUnmatchedReviewError(
+      400,
+      "PETPOOJA_UNMATCHED_INVALID_NOTE",
+      "Review note must be 500 characters or fewer",
+    );
+  }
+  return trimmed || null;
+}
+
+/**
+ * Transactional decision recorder shared by both queues.
+ *
+ * - missing doc -> typed 404 (`PETPOOJA_UNMATCHED_NOT_FOUND`);
+ * - a row already carrying `reviewed`/`ignored` is IDEMPOTENT: the existing
+ *   decision is returned with `alreadyReviewed: true` and is never rewritten,
+ *   so a double tap (or a different verdict) cannot clobber the first reviewer;
+ * - otherwise only the review fields are merged in. Order/product/stock state
+ *   is never read for write-back and never touched.
+ */
+async function reviewUnmatchedParkedEvent(
+  kind: PetpoojaUnmatchedKind,
+  docId: unknown,
+  reviewerUid: unknown,
+  input: { status?: PetpoojaUnmatchedReviewStatus; note?: string } = {},
+): Promise<PetpoojaUnmatchedReviewResult> {
+  assertReviewKind(kind);
+  const id = assertReviewDocId(docId);
+  const reviewer = normalizeReviewerUid(reviewerUid);
+  const status = normalizeReviewStatus(input.status);
+  const note = normalizeReviewNote(input.note);
+  const collection = UNMATCHED_REVIEW_COLLECTIONS[kind];
+  const ref = db.collection(collection).doc(id);
+  if (!db || typeof (db as any).runTransaction !== "function") {
+    throw new Error("Petpooja unmatched review requires a transactional datastore");
+  }
+  return await (db as any).runTransaction(async (tx: any) => {
+    const snap = await tx.get(ref);
+    if (snap?.exists !== true) {
+      throw new PetpoojaUnmatchedReviewError(
+        404,
+        "PETPOOJA_UNMATCHED_NOT_FOUND",
+        "Review item not found",
+      );
+    }
+    const data =
+      (typeof snap.data === "function" ? snap.data() : undefined) || {};
+    const currentStatus = typeof data.status === "string" ? data.status : null;
+    if (currentStatus === "reviewed" || currentStatus === "ignored") {
+      return {
+        kind,
+        id,
+        status: currentStatus,
+        reviewedBy:
+          typeof data.reviewedBy === "string" && data.reviewedBy
+            ? data.reviewedBy
+            : null,
+        reviewNote:
+          typeof data.reviewNote === "string" && data.reviewNote
+            ? data.reviewNote
+            : null,
+        reviewedAt: data.reviewedAt ?? null,
+        reviewedAtMs:
+          typeof data.reviewedAtMs === "number" &&
+          Number.isFinite(data.reviewedAtMs)
+            ? data.reviewedAtMs
+            : null,
+        alreadyReviewed: true,
+      } satisfies PetpoojaUnmatchedReviewResult;
+    }
+    const reviewedAtMs = Date.now();
+    tx.set(
+      ref,
+      {
+        status,
+        reviewedBy: reviewer,
+        reviewedAt: FieldValue.serverTimestamp(),
+        reviewedAtMs,
+        ...(note ? { reviewNote: note } : {}),
+      },
+      { merge: true },
+    );
+    return {
+      kind,
+      id,
+      status,
+      reviewedBy: reviewer,
+      reviewNote: note,
+      reviewedAt: null,
+      reviewedAtMs,
+      alreadyReviewed: false,
+    } satisfies PetpoojaUnmatchedReviewResult;
+  });
+}
+
+/** Ack/inspect one parked order-status callback. Never re-applies the callback. */
+export async function reviewUnmatchedPetpoojaOrder(
+  docId: string,
+  reviewerUid: string,
+  input: { status?: PetpoojaUnmatchedReviewStatus; note?: string } = {},
+): Promise<PetpoojaUnmatchedReviewResult> {
+  return reviewUnmatchedParkedEvent("order", docId, reviewerUid, input);
+}
+
+/** Ack/inspect one parked Item On/Off toggle. Never re-applies the toggle. */
+export async function reviewUnmatchedPetpoojaStock(
+  docId: string,
+  reviewerUid: string,
+  input: { status?: PetpoojaUnmatchedReviewStatus; note?: string } = {},
+): Promise<PetpoojaUnmatchedReviewResult> {
+  return reviewUnmatchedParkedEvent("stock", docId, reviewerUid, input);
 }

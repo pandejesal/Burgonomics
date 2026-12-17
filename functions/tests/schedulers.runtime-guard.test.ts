@@ -32,6 +32,7 @@ const ENV_KEYS = [
   "PORTER_ENABLED",
   "ALLOW_STAGING_MOCKS",
   "BRANCH_SECRETS_STRICT",
+  "GCLOUD_PROJECT",
 ];
 
 let saved: Record<string, string | undefined> = {};
@@ -85,6 +86,8 @@ describe("shared scheduler runtime guard", () => {
     process.env.PORTER_ENABLED = "false";
     // SEC-11: production must have retired the legacy branches credential read.
     process.env.BRANCH_SECRETS_STRICT = "true";
+    // Declared production now also refuses an undeterminable project identity.
+    process.env.GCLOUD_PROJECT = "unit-project";
     const { assertScheduledRuntime } = await loadGuard();
     expect(() => assertScheduledRuntime()).not.toThrow();
   });
@@ -99,6 +102,7 @@ describe("shared scheduler runtime guard", () => {
     process.env.BORZO_ENABLED = "false";
     process.env.SHADOWFAX_ENABLED = "false";
     process.env.PORTER_ENABLED = "false";
+    process.env.GCLOUD_PROJECT = "unit-project";
     const { assertScheduledRuntime } = await loadGuard();
     expect(() => assertScheduledRuntime()).toThrow(/BRANCH_SECRETS_STRICT/);
   });

@@ -117,6 +117,8 @@ export interface CustomerOrderPayload {
   refundAwaitingReview?: boolean;
   /** Paise already returned on this order (partial refund). */
   partiallyRefundedPaise?: number;
+  /** Owning branch, when the caller knows it — rides in data for tap routing. */
+  branchId?: string;
 }
 
 /**
@@ -170,6 +172,9 @@ export function buildKotAlertMessage(
     data: {
       orderId: String(order.id),
       orderNumber: String(order.orderNumber),
+      // Tap scoping: the partner app must open THIS branch's KDS/order, never
+      // whichever branch the device last had open. branchId is known here.
+      branchId: String(branchId),
       fulfillmentType: String(order.fulfillmentType),
       totalAmount: String(order.totalAmount),
       type: "NEW_KOT",
@@ -336,6 +341,8 @@ export function buildCustomerOrderUpdateMessage(
       orderNumber: String(order.orderNumber),
       status: String(status),
       type: "ORDER_STATUS_UPDATE",
+      // Only when the caller proved the owning branch — never invented here.
+      ...(order.branchId ? { branchId: String(order.branchId) } : {}),
     },
     android: {
       priority: "high",
@@ -371,6 +378,8 @@ export function buildTicketAlertMessage(
     data: {
       ticketId: String(ticket.id),
       ticketNumber: String(ticket.ticketNumber),
+      // Tap scoping: open this ticket in THIS branch's context.
+      branchId: String(branchId),
       priority: String(ticket.priority),
       type: "TICKET_ESCALATION",
     },
@@ -411,6 +420,8 @@ export function buildRefundReviewAlertMessage(
     data: {
       orderId: String(refund.orderId),
       orderNumber: String(refund.orderNumber),
+      // Tap scoping: open this order's refund queue in THIS branch.
+      branchId: String(branchId),
       amountPaise: String(refund.amountPaise),
       type: "REFUND_REVIEW_REQUIRED",
     },

@@ -35,6 +35,18 @@ const { mockDb, savedDocs, batchLog, hooks } = vi.hoisted(() => {
   /** Every committed batch, so a test can assert the 500-write limit. */
   const batchLog: Array<{ ops: number }> = [];
   const hooks = {
+    /** Throw on a delisting write once more than this many have succeeded. */
+    failDelistAfterWrites: 0,
+    delistWritesSeen: 0,
+    /** Throw when the branch stamp (branches/{id}.set) is attempted. */
+    failBranchStamp: false,
+    /** Throw on the NEXT branch stamp only (a dedicated retry then succeeds). */
+    failBranchStampOnce: false,
+    /** Throw on a guarded menu-merge tx write once more than this many succeeded (-1 = off). */
+    failMenuGuardedTxAfterWrites: -1,
+    menuGuardedTxWritesSeen: 0,
+    /** Product paths an 86 webhook "lands" on (each once) before a tx reads it. */
+    simulate86Paths: new Set<string>(),
     /** Throw on the first batch commit that carries a delisting write. */
     failDelistCommit: false,
     /** Throw on the first batch commit that carries a restore write. */
@@ -69,6 +81,13 @@ const { mockDb, savedDocs, batchLog, hooks } = vi.hoisted(() => {
         ref: docRef(col, id),
       })),
       set: vi.fn(async (data: any, opts?: any) => {
+        if (hooks.failBranchStampOnce && col === "branches") {
+          hooks.failBranchStampOnce = false;
+          throw new Error("simulated branch stamp failure");
+        }
+        if (hooks.failBranchStamp && col === "branches") {
+          throw new Error("simulated branch stamp failure");
+        }
         savedDocs[path] =
           opts?.merge && savedDocs[path] ? { ...savedDocs[path], ...data } : { ...data };
       }),
@@ -152,6 +171,15 @@ const { mockDb, savedDocs, batchLog, hooks } = vi.hoisted(() => {
               stockVersion: Number(cur.stockVersion || 0) + 1,
             };
           }
+          if (hooks.simulate86Paths.has(ref.path)) {
+            hooks.simulate86Paths.delete(ref.path);
+            const cur = savedDocs[ref.path] || {};
+            savedDocs[ref.path] = {
+              ...cur,
+              inStock: false,
+              stockVersion: Number(cur.stockVersion || 0) + 1,
+            };
+          }
           if (
             hooks.simulate86NoVersionBumpPath &&
             ref.path === hooks.simulate86NoVersionBumpPath
@@ -186,11 +214,25 @@ const { mockDb, savedDocs, batchLog, hooks } = vi.hoisted(() => {
           // The delist/restore pass now writes inside its recheck transaction;
           // the failure hooks apply to those writes (the merge never carries a
           // delist marker). Thrown synchronously, like a real tx.set failure.
-          if (hooks.failDelistCommit && data?.delistedFromPos === true) {
-            throw new Error("simulated batch commit failure");
+          if (data?.delistedFromPos === true) {
+            hooks.delistWritesSeen++;
+            if (hooks.failDelistCommit && hooks.delistWritesSeen > hooks.failDelistAfterWrites) {
+              throw new Error("simulated batch commit failure");
+            }
           }
           if (hooks.failRestoreCommit && data?.delistedFromPos === false) {
             throw new Error("simulated batch commit failure");
+          }
+          // Guarded menu-merge writes carry a petpoojaItemId and no delist
+          // marker (unlike the delist/restore patches above).
+          if (data?.petpoojaItemId && !("delistedFromPos" in Object(data))) {
+            hooks.menuGuardedTxWritesSeen++;
+            if (
+              hooks.failMenuGuardedTxAfterWrites >= 0 &&
+              hooks.menuGuardedTxWritesSeen > hooks.failMenuGuardedTxAfterWrites
+            ) {
+              throw new Error("simulated guarded tx failure");
+            }
           }
           return ref.set(data, opts);
         },
@@ -314,6 +356,13 @@ beforeEach(() => {
   for (const key of Object.keys(savedDocs)) delete savedDocs[key];
   batchLog.length = 0;
   hooks.failDelistCommit = false;
+  hooks.failDelistAfterWrites = 0;
+  hooks.delistWritesSeen = 0;
+  hooks.failBranchStamp = false;
+  hooks.failBranchStampOnce = false;
+  hooks.failMenuGuardedTxAfterWrites = -1;
+  hooks.menuGuardedTxWritesSeen = 0;
+  hooks.simulate86Paths = new Set<string>();
   hooks.failRestoreCommit = false;
   hooks.failProductCommit = false;
   hooks.simulate86Path = "";
@@ -620,8 +669,20 @@ describe("POS delisting — an item removed on the POS stops being orderable", (
 
     const result = await push(feed);
 
-    // The main sync still succeeded and still merged its items.
-    expect(result).toEqual({ itemCount: 19, categoriesCount: 1 });
+    // The main sync still merged its items, but the additive readiness fields
+    // report the refused/failed prune as degraded.
+    expect(result).toEqual({
+      itemCount: 19,
+      categoriesCount: 1,
+      catalogueReady: true,
+      availabilityWarning: null,
+      syncState: "degraded",
+      degradedReasons: ["prune_skipped:prune_failed"],
+      prunedCount: 0,
+      skippedPruneReason: "prune_failed",
+      simulated: false,
+      error: null,
+    });
     expect(savedDocs["products/prod_demo_keep00"].inStock).toBe(true);
     expect(savedDocs["products/prod_demo_keep18"].inStock).toBe(true);
     // The failed prune is NOT reported as a clean run.
@@ -976,6 +1037,117 @@ describe("POS delisting — operator-confirmed baseline reset (bounded escape)",
     expect(savedDocs["branches/demo"].petpoojaDelistRefusalCount).toBe(1);
   });
 
+  it("re-pushes the acked 60-item feed cleanly (ghost docs do not re-truncate it)", async () => {
+    const ids = seedShrunkMenu(60);
+    const feed = ids.slice(0, 60).map(feedItem);
+    for (let i = 0; i < 3; i++) await push(feed);
+    savedDocs["branches/demo"] = {
+      ...savedDocs["branches/demo"],
+      petpoojaDelistBaselineAckCount: 3,
+      petpoojaDelistBaselineAckAt: "2026-12-13T01:00:00Z",
+    };
+    await push(feed);
+    expect(delistedNow()).toHaveLength(40);
+    expect(savedDocs["branches/demo"].petpoojaItemCount).toBe(60);
+
+    // The 40 delisted-dark docs are now ghosts in the snapshot. Counting them
+    // in the denominator (60 active + 40 ghosts = 100) made every later
+    // stable 60-feed read as truncated; the ACTIVE denominator stays 60.
+    const result = await push(feed);
+    expect(result.skippedPruneReason).toBeNull();
+    expect(result.prunedCount).toBe(0);
+    expect(delistedNow()).toHaveLength(40);
+    expect(savedDocs["branches/demo"]).toMatchObject({
+      petpoojaItemCount: 60,
+      petpoojaDelistRefusalCount: 0,
+    });
+    expect(lastSyncLog()).toMatchObject({
+      prunedCount: 0,
+      skippedPruneReason: null,
+      delistRefusalCount: 0,
+      delistKnownItems: 60,
+    });
+  });
+
+  it("does not honour an ack minted for a 60-shrink against a changed 10-item feed, and does not consume it", async () => {
+    const ids = seedShrunkMenu(60);
+    const feed60 = ids.slice(0, 60).map(feedItem);
+    for (let i = 0; i < 3; i++) await push(feed60);
+
+    // Escalation persisted the exact shrink shape on the branch.
+    expect(savedDocs["branches/demo"]).toMatchObject({
+      petpoojaDelistBaselineAckFeedPresentCount: 60,
+      petpoojaDelistBaselineAckCandidateCount: 40,
+      petpoojaDelistBaselineAckBaselineCount: 100,
+    });
+
+    savedDocs["branches/demo"] = {
+      ...savedDocs["branches/demo"],
+      petpoojaDelistBaselineAckCount: 3,
+      petpoojaDelistBaselineAckAt: "2026-12-13T02:00:00Z",
+    };
+
+    // A materially different feed: fresh refusal, ack left unconsumed.
+    const result = await push(ids.slice(0, 10).map(feedItem));
+    expect(result.skippedPruneReason).toBe("feed_below_threshold");
+    expect(delistedNow()).toHaveLength(0);
+    expect(savedDocs["branches/demo"]).toMatchObject({
+      petpoojaItemCount: 100,
+      petpoojaDelistRefusalCount: 4,
+      petpoojaDelistBaselineAckCount: 3,
+      petpoojaDelistBaselineAckAt: "2026-12-13T02:00:00Z",
+    });
+    expect(savedDocs["branches/demo"].petpoojaDelistBaselineLastAckCount).toBeUndefined();
+    expect(lastSyncLog()).toMatchObject({
+      prunedCount: 0,
+      skippedPruneReason: "feed_below_threshold",
+      delistBaselineReset: false,
+      delistBaselineAckCount: 0,
+    });
+  });
+
+  it("consumes the ack with a dedicated write when the branch stamp fails after an ack-honoured delist", async () => {
+    const ids = seedShrunkMenu(60);
+    const feed = ids.slice(0, 60).map(feedItem);
+    for (let i = 0; i < 3; i++) await push(feed);
+    savedDocs["branches/demo"] = {
+      ...savedDocs["branches/demo"],
+      petpoojaDelistBaselineAckCount: 3,
+      petpoojaDelistBaselineAckAt: "2026-12-13T03:00:00Z",
+    };
+    // Main stamp fails once; the dedicated ack-consume retry must land.
+    hooks.failBranchStampOnce = true;
+
+    await expect(push(feed)).rejects.toThrow("simulated branch stamp failure");
+
+    // The ack-honoured delist committed, and the ack cannot be replayed.
+    expect(delistedNow()).toHaveLength(40);
+    expect(savedDocs["branches/demo"]).toMatchObject({
+      petpoojaItemCount: 60,
+      petpoojaItemCountHighWater: 60,
+      petpoojaDelistRefusalCount: 0,
+      petpoojaDelistBaselineAckCount: 0,
+      petpoojaDelistBaselineAckAt: null,
+      petpoojaDelistBaselineAckFeedPresentCount: null,
+      petpoojaDelistBaselineAckCandidateCount: null,
+      petpoojaDelistBaselineAckBaselineCount: null,
+      petpoojaDelistBaselineAckContext: null,
+      petpoojaDelistBaselineLastAckCount: 3,
+      petpoojaDelistBaselineLastAckAt: "2026-12-13T03:00:00Z",
+      petpoojaDelistBaselineResetFeedSize: 60,
+    });
+    const failed = syncLogRows()
+      .map((k) => savedDocs[k])
+      .find((r) => r?.status === "FAILED");
+    expect(failed).toBeDefined();
+
+    // A different shrink afterwards is refused, not replayed under the ack.
+    await push(ids.slice(0, 30).map(feedItem));
+    expect(delistedNow()).toHaveLength(40);
+    expect(savedDocs["branches/demo"].petpoojaItemCount).toBe(60);
+    expect(lastSyncLog()).toMatchObject({ skippedPruneReason: "feed_below_threshold" });
+  });
+
   it("a healthy full feed resets the consecutive-refusal count", async () => {
     const ids = seedShrunkMenu(100);
     await push(ids.slice(0, 60).map(feedItem));
@@ -984,5 +1156,390 @@ describe("POS delisting — operator-confirmed baseline reset (bounded escape)",
     await push(ids.map(feedItem));
     expect(savedDocs["branches/demo"].petpoojaDelistRefusalCount).toBe(0);
     expect(delistedNow()).toHaveLength(0);
+  });
+});
+
+describe("menu-sync integrity — delist denominator, dedupe, truthful counters, partials", () => {
+  const delistedNow = () =>
+    Object.keys(savedDocs).filter(
+      (p) => p.startsWith("products/") && savedDocs[p].delistedFromPos === true
+    );
+
+  it("refuses a mass delist smuggled behind 490 invented SKUs (100 owned / 10 present / 490 new)", async () => {
+    seedBranch("demo", 100);
+    const ids: string[] = [];
+    for (let i = 0; i < 100; i++) {
+      const id = `sku${String(i).padStart(3, "0")}`;
+      ids.push(id);
+      seedOwnedProduct(id);
+    }
+    const feed = [
+      ...ids.slice(0, 10).map(feedItem),
+      ...Array.from({ length: 490 }, (_v, i) => feedItem(`new${String(i).padStart(3, "0")}`)),
+    ];
+
+    const result = await push(feed);
+
+    expect(result.itemCount).toBe(500);
+    expect(delistedNow()).toHaveLength(0);
+    for (const id of ids.slice(10)) {
+      expect(savedDocs[`products/prod_demo_${id}`].inStock).toBe(true);
+      expect(savedDocs[`products/prod_demo_${id}`].delistedFromPos).toBeUndefined();
+    }
+    expect(lastSyncLog()).toMatchObject({
+      prunedCount: 0,
+      skippedPruneReason: "feed_below_threshold",
+    });
+    // A refused run must not raise the baseline with its inflated feed.
+    expect(savedDocs["branches/demo"].petpoojaItemCount).toBe(100);
+  });
+
+  it("dedupes a repeated itemid first-wins and does not inflate counts or baseline", async () => {
+    seedBranch("demo", 2);
+    seedOwnedProduct("a");
+    seedOwnedProduct("b");
+
+    const result = await push([
+      { ...feedItem("a"), itemname: "First A", price: 111 },
+      { ...feedItem("a"), itemname: "Second A", price: 999 },
+      feedItem("b"),
+    ]);
+
+    expect(result.itemCount).toBe(2);
+    expect(savedDocs["products/prod_demo_a"]).toMatchObject({ name: "First A", price: 111 });
+    expect(savedDocs["branches/demo"].petpoojaItemCount).toBe(2);
+    expect(lastSyncLog()).toMatchObject({ created: 0, updated: 2, deleted: 0 });
+    expect(lastSyncLog().anomalyCensus).toMatchObject({ duplicate_itemid: 1 });
+  });
+
+  it("reports truthful created/updated/deleted against the pre-run snapshot", async () => {
+    seedBranch("demo", 20);
+    for (let i = 0; i < 20; i++) seedOwnedProduct(`keep${String(i).padStart(2, "0")}`);
+    const feed = [
+      ...Array.from({ length: 19 }, (_v, i) => feedItem(`keep${String(i).padStart(2, "0")}`)),
+      feedItem("brandnew"),
+    ];
+
+    const result = await push(feed);
+
+    expect(result.itemCount).toBe(20);
+    expect(result.prunedCount).toBe(1);
+    expect(lastSyncLog()).toMatchObject({
+      created: 1,
+      updated: 19,
+      deleted: 1,
+      prunedCount: 1,
+    });
+  });
+
+  it("restores a returning SKU even while the delist pass is refused", async () => {
+    seedBranch("demo", 100);
+    const ids: string[] = [];
+    for (let i = 0; i < 100; i++) {
+      const id = `sku${String(i).padStart(3, "0")}`;
+      ids.push(id);
+      seedOwnedProduct(
+        id,
+        i === 0 ? { inStock: false, delistedFromPos: true, delistedAt: "OLD_DELIST" } : {}
+      );
+    }
+
+    await push(ids.slice(0, 10).map(feedItem));
+
+    const back = savedDocs["products/prod_demo_sku000"];
+    expect(back.delistedFromPos).toBe(false);
+    expect(back.delistedAt).toBeNull();
+    expect(back.inStock).toBe(true);
+    expect(lastSyncLog()).toMatchObject({
+      restoredCount: 1,
+      prunedCount: 0,
+      skippedPruneReason: "feed_below_threshold",
+    });
+    expect(delistedNow()).toHaveLength(0);
+  });
+
+  it("does not consume an ack or reset the baseline when every delist candidate moved", async () => {
+    seedBranch("demo", 100);
+    const ids: string[] = [];
+    for (let i = 0; i < 100; i++) {
+      const id = `sku${String(i).padStart(3, "0")}`;
+      ids.push(id);
+      seedOwnedProduct(id);
+    }
+    const feed = ids.slice(0, 60).map(feedItem);
+    for (let i = 0; i < 3; i++) await push(feed);
+    expect(savedDocs["branches/demo"].petpoojaDelistRefusalCount).toBe(3);
+
+    savedDocs["branches/demo"] = {
+      ...savedDocs["branches/demo"],
+      petpoojaDelistBaselineAckCount: 3,
+      petpoojaDelistBaselineAckAt: "2026-12-13T01:00:00Z",
+    };
+    for (const id of ids.slice(60)) hooks.simulate86Paths.add(`products/prod_demo_${id}`);
+
+    await push(feed);
+
+    expect(delistedNow()).toHaveLength(0);
+    expect(savedDocs["branches/demo"]).toMatchObject({
+      petpoojaItemCount: 100,
+      petpoojaDelistRefusalCount: 3,
+      petpoojaDelistBaselineAckCount: 3,
+      petpoojaDelistBaselineAckAt: "2026-12-13T01:00:00Z",
+    });
+    expect(savedDocs["branches/demo"].petpoojaDelistBaselineLastAckCount).toBeUndefined();
+    expect(lastSyncLog()).toMatchObject({
+      prunedCount: 0,
+      delistSkippedMovedCount: 40,
+      delistBaselineReset: false,
+      delistBaselineAckCount: 0,
+      skippedPruneReason: "delist_skipped_moved",
+    });
+  });
+
+  it("preserves committed counts when a later delist chunk fails (partial prune)", async () => {
+    // 750 owned: 600 present (80%) + 150 absent — two delist tx chunks.
+    seedBranch("demo", 750);
+    const goneIds: string[] = [];
+    for (let i = 0; i < 150; i++) {
+      const id = `gone${String(i).padStart(3, "0")}`;
+      goneIds.push(id);
+      seedOwnedProduct(id);
+    }
+    const feed = [];
+    for (let i = 0; i < 600; i++) {
+      seedOwnedProduct(`keep${String(i).padStart(3, "0")}`);
+      feed.push(feedItem(`keep${String(i).padStart(3, "0")}`));
+    }
+    hooks.failDelistCommit = true;
+    hooks.failDelistAfterWrites = 100; // first 100-write chunk commits, second fails
+
+    const result = await push(feed);
+
+    expect(result.prunedCount).toBe(100);
+    expect(result.skippedPruneReason).toBe("prune_failed");
+    expect(delistedNow()).toHaveLength(100);
+    expect(lastSyncLog()).toMatchObject({
+      prunedCount: 100,
+      deleted: 100,
+      partialPrune: true,
+      skippedPruneReason: "prune_failed",
+    });
+  });
+
+  it("skips a missing-itemname row without aborting the chunk and preserves its previous doc", async () => {
+    seedBranch("demo", 20);
+    const badPath = seedOwnedProduct("bad", {
+      name: "Original Bad",
+      price: 321,
+      inStock: true,
+    });
+    const feed: any[] = [
+      { itemid: "bad", price: 100, itemcategoryid: "cat_1", in_stock: 1, item_attributeid: "1" },
+      { itemid: "badnew", price: 100, itemcategoryid: "cat_1", in_stock: 1, item_attributeid: "1" },
+    ];
+    for (let i = 0; i < 19; i++) {
+      seedOwnedProduct(`keep${String(i).padStart(2, "0")}`);
+      feed.push(feedItem(`keep${String(i).padStart(2, "0")}`));
+    }
+
+    const result = await push(feed);
+
+    expect(result.itemCount).toBe(19);
+    expect(savedDocs[badPath]).toMatchObject({
+      name: "Original Bad",
+      price: 321,
+      inStock: true,
+    });
+    expect(savedDocs[badPath].delistedFromPos).toBeUndefined();
+    expect(savedDocs["products/prod_demo_badnew"]).toBeUndefined();
+    expect(savedDocs["products/prod_demo_keep00"].inStock).toBe(true);
+    expect(lastSyncLog()).toMatchObject({ malformedItemCount: 2, created: 0, updated: 19 });
+    expect(lastSyncLog().anomalyCensus).toMatchObject({ missing_itemname: 2 });
+  });
+
+  it("refuses the padded mass delist on a STAMP-LESS branch (prev=0, 100 owned / 10 present / 490 new)", async () => {
+    seedBranch("demo", 0); // no petpoojaItemCount stamp at all
+    const ids: string[] = [];
+    for (let i = 0; i < 100; i++) {
+      const id = `sku${String(i).padStart(3, "0")}`;
+      ids.push(id);
+      seedOwnedProduct(id);
+    }
+    const feed = [
+      ...ids.slice(0, 10).map(feedItem),
+      ...Array.from({ length: 490 }, (_v, i) => feedItem(`new${String(i).padStart(3, "0")}`)),
+    ];
+
+    const result = await push(feed);
+
+    expect(result.itemCount).toBe(500);
+    expect(delistedNow()).toHaveLength(0);
+    for (const id of ids.slice(10)) {
+      expect(savedDocs[`products/prod_demo_${id}`].inStock).toBe(true);
+      expect(savedDocs[`products/prod_demo_${id}`].delistedFromPos).toBeUndefined();
+    }
+    expect(lastSyncLog()).toMatchObject({
+      prunedCount: 0,
+      skippedPruneReason: "feed_below_threshold",
+      delistKnownItems: 100,
+    });
+    // Refused stamp uses the ACTIVE denominator (100), not the padded
+    // observed/valid counts (590/500).
+    expect(savedDocs["branches/demo"].petpoojaItemCount).toBe(100);
+    expect(savedDocs["branches/demo"].petpoojaItemCountHighWater).toBe(100);
+  });
+
+  it("does not count absent delisted-dark ghost docs in the denominator", async () => {
+    // 60 active + 40 ghosts, baseline already stamped at the acked 60.
+    seedBranch("demo", 60);
+    const feed = [];
+    for (let i = 0; i < 60; i++) {
+      seedOwnedProduct(`sku${String(i).padStart(3, "0")}`);
+      feed.push(feedItem(`sku${String(i).padStart(3, "0")}`));
+    }
+    for (let i = 60; i < 100; i++) {
+      seedOwnedProduct(`sku${String(i).padStart(3, "0")}`, {
+        inStock: false,
+        delistedFromPos: true,
+        delistedAt: "OLD_DELIST",
+      });
+    }
+
+    const result = await push(feed);
+
+    expect(result.skippedPruneReason).toBeNull();
+    expect(result.prunedCount).toBe(0);
+    expect(savedDocs["branches/demo"]).toMatchObject({
+      petpoojaItemCount: 60,
+      petpoojaDelistRefusalCount: 0,
+    });
+    expect(lastSyncLog()).toMatchObject({
+      prunedCount: 0,
+      skippedPruneReason: null,
+      delistKnownItems: 60,
+    });
+  });
+
+  it("degrades (but stays catalogueReady) when 99 of 100 feed rows carry no usable name", async () => {
+    seedBranch("demo", 100);
+    const ids: string[] = [];
+    for (let i = 0; i < 100; i++) {
+      const id = `sku${String(i).padStart(3, "0")}`;
+      ids.push(id);
+      seedOwnedProduct(id, { name: `Original ${id}` });
+    }
+    const feed: any[] = [
+      feedItem("sku000"),
+      ...ids.slice(1).map((id) => ({
+        itemid: id,
+        price: 100,
+        itemcategoryid: "cat_1",
+        in_stock: 1,
+        item_attributeid: "1",
+      })),
+    ];
+
+    const result = await push(feed);
+
+    expect(result.itemCount).toBe(1);
+    expect(result.catalogueReady).toBe(true);
+    expect(result.syncState).toBe("degraded");
+    expect(result.degradedReasons).toContain("malformed_items:99");
+    expect(delistedNow()).toHaveLength(0);
+    // Malformed rows preserve their previous docs untouched.
+    expect(savedDocs["products/prod_demo_sku001"]).toMatchObject({
+      name: "Original sku001",
+      inStock: true,
+    });
+    expect(lastSyncLog()).toMatchObject({
+      malformedItemCount: 99,
+      catalogueReady: true,
+      skippedPruneReason: null,
+    });
+  });
+
+  it("skips numeric / object / whitespace itemname variants (not just absent) without poisoning the chunk", async () => {
+    seedBranch("demo", 24);
+    const badIds = ["badnum", "badobj", "badws", "badabsent"];
+    for (const id of badIds) seedOwnedProduct(id, { name: `Original ${id}`, price: 321 });
+    const feed: any[] = [
+      { ...feedItem("badnum"), itemname: 123 },
+      { ...feedItem("badobj"), itemname: { en: "Object Name" } },
+      { ...feedItem("badws"), itemname: "   " },
+      { itemid: "badabsent", price: 100, itemcategoryid: "cat_1", in_stock: 1, item_attributeid: "1" },
+      { ...feedItem("badnew"), itemname: 42 },
+    ];
+    for (let i = 0; i < 19; i++) {
+      seedOwnedProduct(`keep${String(i).padStart(2, "0")}`);
+      feed.push(feedItem(`keep${String(i).padStart(2, "0")}`));
+    }
+
+    const result = await push(feed);
+
+    expect(result.itemCount).toBe(19);
+    expect(result.catalogueReady).toBe(true);
+    expect(result.syncState).toBe("degraded");
+    expect(result.degradedReasons).toContain("malformed_items:5");
+    for (const id of badIds) {
+      expect(savedDocs[`products/prod_demo_${id}`]).toMatchObject({
+        name: `Original ${id}`,
+        price: 321,
+        inStock: true,
+      });
+      expect(savedDocs[`products/prod_demo_${id}`].delistedFromPos).toBeUndefined();
+    }
+    expect(savedDocs["products/prod_demo_badnew"]).toBeUndefined();
+    expect(savedDocs["products/prod_demo_keep00"].inStock).toBe(true);
+    expect(lastSyncLog()).toMatchObject({ malformedItemCount: 5, created: 0, updated: 19 });
+    expect(lastSyncLog().anomalyCensus).toMatchObject({ missing_itemname: 5 });
+  });
+
+  it("reports guarded-tx commits made before a chunk failure on the FAILED row (created/updated split)", async () => {
+    seedBranch("demo", 20);
+    for (let i = 0; i < 20; i++) seedOwnedProduct(`keep${String(i).padStart(2, "0")}`);
+    // First guarded tx (an existing doc) commits; the next guarded tx throws.
+    // The new SKU in between is batch-buffered and never commits.
+    hooks.failMenuGuardedTxAfterWrites = 1;
+    const feed = [feedItem("keep00"), feedItem("brandnew"), feedItem("keep01")];
+
+    await expect(push(feed)).rejects.toThrow("simulated guarded tx failure");
+
+    const failed = syncLogRows()
+      .map((k) => savedDocs[k])
+      .find((r) => r?.status === "FAILED");
+    expect(failed).toBeDefined();
+    expect(failed).toMatchObject({
+      status: "FAILED",
+      partialWrite: true,
+      chunksCommitted: 0,
+      itemsCommitted: 1,
+      created: 0,
+      updated: 1,
+    });
+    // The first guarded write really landed; the failed and buffered ones did not.
+    expect(savedDocs["products/prod_demo_keep00"].inStock).toBe(true);
+    expect(savedDocs["products/prod_demo_brandnew"]).toBeUndefined();
+    expect(savedDocs["branches/demo"].petpoojaItemCount).toBe(20);
+  });
+
+  it("writes a FAILED partial sync-log row when the branch stamp fails after ingest", async () => {
+    seedBranch("demo", 0);
+    hooks.failBranchStamp = true;
+
+    await expect(push([feedItem("new1"), feedItem("new2")])).rejects.toThrow(
+      "simulated branch stamp failure"
+    );
+
+    expect(savedDocs["products/prod_demo_new1"]).toMatchObject({ inStock: true });
+    const failed = syncLogRows()
+      .map((k) => savedDocs[k])
+      .find((r) => r?.status === "FAILED");
+    expect(failed).toBeDefined();
+    expect(failed).toMatchObject({
+      status: "FAILED",
+      partialWrite: true,
+      itemsCommitted: 2,
+    });
+    expect(String(failed.error)).toContain("simulated branch stamp failure");
   });
 });

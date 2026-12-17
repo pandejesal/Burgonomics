@@ -267,8 +267,9 @@ describe("launch: a discounted checkout is refused, no coins are held", () => {
     const res: any = await createFor("ord_c", 0);
     expect(res.razorpayOrderId).toBeTruthy();
     expect(res.pricing.loyaltyDiscount).toBe(0);
-    // 500 food + 15 default packaging (no branch packagingFee configured).
-    expect(res.amountPaise).toBe(51500);
+    // ₹500 pre-GST food + 5% GST ₹25 + ₹15 default packaging + 5% GST ₹0.75
+    // (no branch packagingFee configured) = ₹540.75.
+    expect(res.amountPaise).toBe(54075);
     // Still no coin state anywhere on the payment path.
     expect([...docs.keys()].filter((k) => k.startsWith("coin_reservations/"))).toEqual([]);
     expect(docs.get("customers/cust_1").loyaltyPoints).toBe(100);

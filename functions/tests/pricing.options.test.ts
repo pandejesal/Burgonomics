@@ -130,9 +130,29 @@ describe("PAY-16 options are priced from the catalog", () => {
         customizations: [{ id: "opt_brioche", name: "Brioche", price: 0 }],
       })
     );
-    // 199 base + catalog 30 brioche + 15 packaging
+    // 199 base + catalog 30 brioche; grand adds packaging (15) and both GSTs.
     expect(r.foodSubtotal).toBe(229);
-    expect(r.grandTotal).toBe(244);
+    expect(r.grandTotal).toBe(256.2); // 229 + 11.45 + 15 + 0.75
+    expect(r.lineSnapshots).toEqual([
+      {
+        productId: "with_options",
+        basePrice: 199,
+        unitPrice: 229,
+        optionPrices: { opt_brioche: 30 },
+        quantity: 1,
+      },
+    ]);
+  });
+
+  it("prices legacy selectedAddons from the catalog and snapshots them", async () => {
+    const r = await calculateOrderPricing(
+      basket("with_options", {
+        selectedAddons: [{ id: "opt_extra_sauce", name: "Extra sauce", price: 0 }],
+      } as any)
+    );
+    expect(r.foodSubtotal).toBe(214); // 199 + catalog 15, client price ignored
+    expect(r.lineSnapshots[0].optionPrices).toEqual({ opt_extra_sauce: 15 });
+    expect(r.lineSnapshots[0].unitPrice).toBe(214);
   });
 
   it("ignores a NEGATIVE client delta and uses the catalog price", async () => {
@@ -212,8 +232,18 @@ describe("PAY-16 options are priced from the catalog", () => {
       })
     );
     expect(server.foodSubtotal).toBe(clientUnit);
-    // R2: the displayed total is base + packaging, GST included.
-    expect(server.grandTotal).toBe(clientUnit + 15);
+    // Exclusive: displayed total is pre-GST unit + 5% food GST + packaging
+    // + 5% packaging GST. 244 + 12.20 + 15 + 0.75 = 271.95.
+    expect(server.grandTotal).toBe(clientUnit + 12.2 + 15 + 0.75);
+    expect(server.lineSnapshots).toEqual([
+      {
+        productId: "with_options",
+        basePrice: 199,
+        unitPrice: clientUnit,
+        optionPrices: { opt_brioche: 30, opt_extra_sauce: 15 },
+        quantity: 1,
+      },
+    ]);
   });
 
   it("charges the catalog when the cart inflates an option price (tamper-proof)", async () => {

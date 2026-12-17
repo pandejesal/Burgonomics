@@ -49,6 +49,7 @@ const h = vi.hoisted(() => {
   const docs = new Map<string, any>();
   const verifyIdToken = vi.fn(async (token: string) => {
     if (token === "brand-token") return { uid: "u_brand", role: "brand_owner" };
+    if (token === "staff-token") return { uid: "u_staff", role: "branch_staff" };
     throw new Error("invalid token");
   });
 
@@ -277,6 +278,24 @@ describe("each stack is fetched on demand by its own route", () => {
     expect(response.status).toBe(503);
     expect(await response.json()).toMatchObject({ code: "NO_SERVICEABLE_PROVIDER" });
     expect(h.loaded).toContain("dispatch");
+  });
+
+  it("/petpooja/testRunner refuses branch_staff before loading the relay (F2)", async () => {
+    // ORDER MATTERS: this runs before the brand-owner test below, so the
+    // relay module has not been fetched yet — a role refusal must leave it
+    // unloaded (the handler, and its lazy import, are never reached).
+    h.db.collection("users").doc("u_staff").set({ active: true });
+    h.db.collection("admins").doc("u_staff").set({ role: "branch_staff", active: true });
+
+    const loadedBefore = [...h.loaded];
+    const response = await post(
+      "/petpooja/testRunner",
+      { scenarioId: "dinein-basic-kot" },
+      "staff-token"
+    );
+    expect(response.status).toBe(403);
+    expect(h.loaded).toEqual(loadedBefore);
+    expect(h.loaded).not.toContain("petpooja.testRunner");
   });
 
   it("/petpooja/testRunner loads the sandbox relay", async () => {

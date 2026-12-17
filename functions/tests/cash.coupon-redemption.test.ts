@@ -180,7 +180,7 @@ describe("checkout JSON across the HTTP boundary", () => {
     const fixtureDir = process.env.CHECKOUT_WIRE_FIXTURES;
     const orderFields = { orderId: ORDER, attemptId: "checkout_attempt_01", storeId: "str_fulfill",
       orderType: "takeaway", items: [{ productId: "burger_1", quantity: 1, notes: "Toast both sides" }],
-      ...(lane === "online" ? {} : { expectedTotalPaise: lane === "zero" ? 0 : 10900 }),
+      ...(lane === "online" ? {} : { expectedTotalPaise: lane === "zero" ? 0 : 11445 }),
       ...(lane === "zero" ? { zeroDueOnly: true, couponCode: "FREE" } : {}),
     };
     const wire = fixtureDir
@@ -206,7 +206,7 @@ describe("checkout JSON across the HTTP boundary", () => {
       expect({ status: res.status, response }).toMatchObject({ status: 201, response: { orderId } });
       expect(h.docs.get(`orders/${orderId}`)).toMatchObject({
         orderType: "takeaway",
-        ...(lane === "online" ? { paymentMethod: "online" } : { cashDuePaise: lane === "zero" ? 0 : 10900 }),
+        ...(lane === "online" ? { paymentMethod: "online" } : { cashDuePaise: lane === "zero" ? 0 : 11445 }),
       });
     } finally {
       await new Promise<void>((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
@@ -220,7 +220,8 @@ function input(extra: Record<string, any> = {}) {
     storeId: "s1",
     orderType: "takeaway" as const,
     items: [{ productId: "p1", quantity: 1 }],
-    expectedTotalPaise: 9500,
+    // Exclusive: net food 80 (100 − 20% coupon) + 4.00 GST + 15 + 0.75 = 99.75.
+    expectedTotalPaise: 9975,
     couponCode: CODE,
     promo: { code: CODE, discount: 20 },
     ...extra,
@@ -234,7 +235,7 @@ function deliveryInput(extra: Record<string, any> = {}) {
     address: deliveryAddress,
     deliveryAddress,
     deliveryQuoteId: "dfq_coupon_1",
-    expectedTotalPaise: 14500,
+    expectedTotalPaise: 14975,
     ...extra,
   });
 }
@@ -283,7 +284,7 @@ describe("Customer cash checkout → staff kitchen admission", () => {
         storeId: "s1",
         orderType: "takeaway",
         items: [{ productId: "p1", quantity: 1 }],
-        expectedTotalPaise: 11500,
+        expectedTotalPaise: 12075,
       });
       const status = vi.fn().mockReturnThis();
       const json = vi.fn();
@@ -292,7 +293,7 @@ describe("Customer cash checkout → staff kitchen admission", () => {
       const path = `orders/${ORDER}`;
       expect(h.docs.get(path)).toMatchObject({
         orderType: "takeaway", paymentChannel: "cash", paymentStatus: "pending",
-        payment: { method: "cod", status: "pending" }, cashDuePaise: 11500,
+        payment: { method: "cod", status: "pending" }, cashDuePaise: 12075,
       });
       await bumpOrderStatus({ orderId: ORDER, status: target, expectedStatus: "pending", caller: staff });
       expect(h.docs.get(path)).toMatchObject({ status: { code }, paymentStatus: "pending" });
@@ -342,7 +343,7 @@ describe("zero-due online checkout via the cash order handler", () => {
     expect(statsDoc().committed).toBe(1);
   });
 
-  it.each([0, 14500])("never writes a newly positive zero-due order even with expected total %i", async (expectedTotalPaise) => {
+  it.each([0, 14975])("never writes a newly positive zero-due order even with expected total %i", async (expectedTotalPaise) => {
     // Coupon/menu changes now give this delivery a positive bill. In the
     // second case the client has already recalculated the new positive price.
     h.docs.set(`users/${CUSTOMER}/addresses/saved_home`, deliveryAddress);
@@ -352,11 +353,11 @@ describe("zero-due online checkout via the cash order handler", () => {
     // No order, attempt, redemption, counter or quote claim.
     expect(h.docs).toEqual(before);
     expect(result).toMatchObject({
-      status: 409, body: { code: "PRICE_CHANGED", totals: { split: { totalAmountPaise: 14500 } } },
+      status: 409, body: { code: "PRICE_CHANGED", totals: { split: { totalAmountPaise: 14975 } } },
     });
     // A PAYABLE delivery is never a cash order at launch, even with a ready
     // courier flag; the zero-only lane must not become a fake capture either.
-    expect(await submit({ ...checkout, expectedTotalPaise: 14500 })).toMatchObject({
+    expect(await submit({ ...checkout, expectedTotalPaise: 14975 })).toMatchObject({
       status: 409, body: { code: "COURIER_COD_DISABLED" },
     });
     expect(h.docs.has(`orders/${ORDER}`)).toBe(false);
@@ -368,8 +369,16 @@ describe("cooking notes on cash kitchen tickets", () => {
   function assertNote(orderId: string, unitPrice: number) {
     const order = h.docs.get(`orders/${orderId}`);
     expect(order.items[0].notes).toBe(note);
-    const payload = formatPetpoojaOrderPayload(order, { name: "Surat" }, "PP_B1", "branch_a", orderId,
-      undefined, [{ posItemId: "PP-1", unitPrice, addons: [] }]);
+    const payload = formatPetpoojaOrderPayload(order, {
+      name: "Surat",
+      // Captured outlet tax rows: new exclusive-model orders carry food GST
+      // and require matched tax rows (owner decision 2026-12-16).
+      petpoojaTaxes: [
+        { id: "3928", name: "CGST", rate: 2.5 },
+        { id: "3929", name: "SGST", rate: 2.5 },
+      ],
+    }, "PP_B1", "branch_a", orderId,
+      undefined, [{ posItemId: "PP-1", unitPrice, name: order.items[0].name, addons: [] }]);
     expect(payload.orderinfo.OrderInfo.OrderItem.details[0].description).toBe(note);
   }
 
@@ -385,7 +394,7 @@ describe("cooking notes on cash kitchen tickets", () => {
       orderId: ORDER, attemptId: "cash_note_attempt", storeId: "str_fulfill",
       orderType: mode === "dinein" || mode === "delivery" ? mode : "takeaway",
       items: [{ productId: "burger_1", quantity: 1, notes: note }],
-      expectedTotalPaise: zeroDueOnly ? 0 : mode === "delivery" ? 15900 : 10900,
+      expectedTotalPaise: zeroDueOnly ? 0 : mode === "delivery" ? 16445 : 11445,
       ...(zeroDueOnly ? { zeroDueOnly: true, couponCode: "FREE" } : {}),
       ...(mode === "dinein" ? { tableNumber: "5" } : {}),
       ...(mode === "delivery" ? { addressId: "saved_home", deliveryQuoteId: "dfq_coupon_1" } : {}),
@@ -409,7 +418,7 @@ describe("cooking notes on cash kitchen tickets", () => {
     const body = {
       orderId: ORDER, attemptId: "cash_note_delivery", storeId: "s1",
       orderType: "delivery", items: [{ productId: "burger_1", quantity: 1, notes: note }],
-      expectedTotalPaise: 15900, addressId: "saved_home", deliveryQuoteId: "dfq_coupon_1",
+      expectedTotalPaise: 16445, addressId: "saved_home", deliveryQuoteId: "dfq_coupon_1",
     };
     const status = vi.fn().mockReturnThis();
     const json = vi.fn();
@@ -424,7 +433,7 @@ describe("cooking notes on cash kitchen tickets", () => {
     const json = vi.fn();
     await handleCreateWalkIn({ user: { uid: "staff_1" }, body: {
       requestId: "walkin_note_request", branchId: "branch_a", orderType: "takeaway", tender: "cash",
-      items: [{ productId: "p1", quantity: 1, notes: note }], expectedTotalPaise: 11500,
+      items: [{ productId: "p1", quantity: 1, notes: note }], expectedTotalPaise: 12075,
       notes: "Counter order note",
     } } as any, { status, json } as any);
     expect(status).toHaveBeenCalledWith(201);
@@ -451,8 +460,8 @@ describe("F9 — coupon redemption on cash orders", () => {
 
   it("prices a takeaway cash coupon without a courier quote", async () => {
     const receipt = await createCashOrder(CUSTOMER, input());
-    expect(receipt.cashDuePaise).toBe(9500);
-    expect(receipt.totals.grandTotal).toBe(95);
+    expect(receipt.cashDuePaise).toBe(9975);
+    expect(receipt.totals.grandTotal).toBe(99.75);
     expect(h.docs.get(`orders/${ORDER}`).totals.promoDiscount).toBe(20);
     expect(redemptionDoc().status).toBe("committed");
   });
@@ -523,8 +532,8 @@ describe("F9 — coupon redemption on cash orders", () => {
 
   it("regresses: a cash order without a coupon is unchanged", async () => {
     const { couponCode: _unused, ...noCoupon } = input();
-    const receipt = await createCashOrder(CUSTOMER, { ...noCoupon, expectedTotalPaise: 11500 });
-    expect(receipt.cashDuePaise).toBe(11500);
+    const receipt = await createCashOrder(CUSTOMER, { ...noCoupon, expectedTotalPaise: 12075 });
+    expect(receipt.cashDuePaise).toBe(12075);
     expect(receipt.totals.discount).toBe(0);
     expect(h.docs.get(`orders/${ORDER}`).totals.promoDiscount).toBe(0);
     expect(h.docs.has(`coupon_redemptions/${redemptionId}`)).toBe(false);
@@ -538,7 +547,7 @@ describe("F9 — coupon redemption on cash orders", () => {
         orderType: "takeaway",
         tender: "cash",
         items: [{ productId: "p1", quantity: 1 }],
-        expectedTotalPaise: 11500,
+        expectedTotalPaise: 12075,
         couponCode: CODE,
       })
     ).rejects.toMatchObject({
@@ -559,7 +568,7 @@ describe("the client promo snapshot is display-only (F1)", () => {
    * 115.00 order. The stored snapshot must be the server's, or absent.
    */
   it("drops a forged promo when no coupon priced the order", async () => {
-    const noCoupon = input({ couponCode: undefined, expectedTotalPaise: 11500 });
+    const noCoupon = input({ couponCode: undefined, expectedTotalPaise: 12075 });
     const receipt = await createCashOrder(CUSTOMER, {
       ...noCoupon,
       promo: { code: "ATTACKER", discount: 999999 },

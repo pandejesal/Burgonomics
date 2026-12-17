@@ -138,6 +138,7 @@ function seedOrder(): void {
   savedDocs[`products/prod_${BRANCH}_7765862`] = {
     id: `prod_${BRANCH}_7765862`,
     branchId: BRANCH,
+    name: "Burger",
     petpoojaItemId: "7765862",
     price: 199,
     inStock: true,
@@ -163,7 +164,11 @@ function seedOrder(): void {
         quantity: 1,
       },
     ],
-    pricing: { grandTotal: 208.95, gst: 9.95 },
+    // Owner decision 2026-12-16: this fixture is a new-model (ex-GST) order, so
+    // it carries the exclusive stamp the pricing engine writes. A legacy row
+    // (no taxModel) would be GST-inclusive by definition and could not
+    // reconcile to a total that includes added GST.
+    pricing: { taxModel: "exclusive", taxInclusive: false, grandTotal: 208.95, gst: 9.95 },
     status: "pending",
   };
   // The BRANCH document carries only display data (what every operator role
@@ -195,6 +200,7 @@ describe("the KOT push reads restID from branch_secrets", () => {
   afterEach(() => {
     config.mock.petpoojaPos = prevMock;
     vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
   });
 
   const posAck = () => ({
@@ -239,6 +245,44 @@ describe("the KOT push reads restID from branch_secrets", () => {
     const pushed = await pushOrderToPetpooja("kot_sec11");
     expect(pushed).toBe(true);
     expect(sentRestId()).toBe("PP_LEGACY_01");
+  });
+
+  it("POSTs a store-only link whose canonical doc carries only petpoojaRestId (#4a)", async () => {
+    savedDocs[`branch_secrets/${BRANCH}`] = {
+      branchId: BRANCH,
+      petpoojaRestId: OUTLET,
+      petpooja: { appKey: "k", appSecret: "s", accessToken: "t" },
+    };
+    fetchMock.mockResolvedValueOnce(posAck());
+
+    const pushed = await pushOrderToPetpooja("kot_sec11");
+    expect(pushed).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(sentRestId()).toBe(OUTLET);
+  });
+
+  it("in strict mode a legacy-only branches field performs NO fetch (#2)", async () => {
+    vi.stubEnv("BRANCH_SECRETS_STRICT", "true");
+    savedDocs[`branches/${BRANCH}`].petpoojaStoreId = "PP_LEGACY_01";
+
+    const pushed = await pushOrderToPetpooja("kot_sec11");
+    expect(pushed).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(savedDocs["orders/kot_sec11"].petpoojaOrderId).toBeUndefined();
+  });
+
+  it("in strict mode a restId-only canonical doc still pushes (#4a before #2)", async () => {
+    vi.stubEnv("BRANCH_SECRETS_STRICT", "true");
+    savedDocs[`branch_secrets/${BRANCH}`] = {
+      branchId: BRANCH,
+      petpoojaRestId: OUTLET,
+      petpooja: { appKey: "k", appSecret: "s", accessToken: "t" },
+    };
+    fetchMock.mockResolvedValueOnce(posAck());
+
+    const pushed = await pushOrderToPetpooja("kot_sec11");
+    expect(pushed).toBe(true);
+    expect(sentRestId()).toBe(OUTLET);
   });
 });
 

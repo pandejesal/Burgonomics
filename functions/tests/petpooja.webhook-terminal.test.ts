@@ -105,6 +105,7 @@ vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appChec
 
 import {
   handlePetpoojaWebhook as handlePetpoojaWebhookVerified,
+  resolveBranchIdForRestId,
 } from "../src/modules/petpooja/item86ingSync";
 
 // Default-deny (2026-10-28): the production handler writes canonical order
@@ -119,6 +120,7 @@ const handlePetpoojaWebhook = (
 ) => handlePetpoojaWebhookVerified(payload, auth ?? { authenticated: true });
 
 const seedDelivered = (id: string, extra: Record<string, any> = {}) => {
+  savedDocs["branches/branch_t1"] = { petpoojaStoreId: "31z58ciw0h", name: "HL Road" };
   savedDocs[`orders/${id}`] = {
     id,
     branchId: "branch_t1",
@@ -129,6 +131,7 @@ const seedDelivered = (id: string, extra: Record<string, any> = {}) => {
 };
 
 const seedInProgress = (id: string, extra: Record<string, any> = {}) => {
+  savedDocs["branches/branch_t1"] = { petpoojaStoreId: "31z58ciw0h", name: "HL Road" };
   savedDocs[`orders/${id}`] = {
     id,
     branchId: "branch_t1",
@@ -155,7 +158,7 @@ describe("Petpooja status webhook — terminal-state guard (finding 5)", () => {
       cashDuePaise: 10900,
       settlementEffectiveAtMs: Date.now() - 86_400_000,
     });
-    await handlePetpoojaWebhook({ order_id: "ord_cod_pos", status: 10 });
+    await handlePetpoojaWebhook({ restID: "31z58ciw0h", order_id: "ord_cod_pos", status: 10 });
     const doc = savedDocs["orders/ord_cod_pos"];
     expect(doc.status).toMatchObject({ code: "DELIVERED", terminal: true });
     expect(doc.cashCollectedPaise).toBe(10900);
@@ -167,7 +170,7 @@ describe("Petpooja status webhook — terminal-state guard (finding 5)", () => {
 
   it("ignores a late 'accepted' after DELIVERED — no rewind", async () => {
     seedDelivered("ord_1");
-    await handlePetpoojaWebhook({ order_id: "ord_1", status: 2 });
+    await handlePetpoojaWebhook({ restID: "31z58ciw0h", order_id: "ord_1", status: 2 });
     expect(savedDocs["orders/ord_1"].status).toMatchObject({ code: "DELIVERED", terminal: true });
     // No side-channel rewrite either: kitchen status marker stays absent.
     expect(savedDocs["orders/ord_1"].petpoojaKitchenStatus).toBeUndefined();
@@ -175,7 +178,7 @@ describe("Petpooja status webhook — terminal-state guard (finding 5)", () => {
 
   it("ignores a late CANCELLED after DELIVERED — no refund parked, no money movement", async () => {
     seedDelivered("ord_2");
-    await handlePetpoojaWebhook({ order_id: "ord_2", status: -1, cancel_reason: "late replay" });
+    await handlePetpoojaWebhook({ restID: "31z58ciw0h", order_id: "ord_2", status: -1, cancel_reason: "late replay" });
     expect(savedDocs["orders/ord_2"].status).toMatchObject({ code: "DELIVERED" });
     expect(refundDocs()).toEqual([]);
     expect(savedDocs["orders/ord_2"].payment?.refundStatus).toBeUndefined();
@@ -188,14 +191,14 @@ describe("Petpooja status webhook — terminal-state guard (finding 5)", () => {
       status: "DELIVERED",
       payment: { razorpayPaymentId: "pay_t3" },
     };
-    await handlePetpoojaWebhook({ order_id: "ord_3", status: -1 });
+    await handlePetpoojaWebhook({ restID: "31z58ciw0h", order_id: "ord_3", status: -1 });
     expect(savedDocs["orders/ord_3"].status).toBe("DELIVERED");
     expect(refundDocs()).toEqual([]);
   });
 
   it("still parks a refund request for a LEGITIMATE kitchen cancel (non-terminal order)", async () => {
     seedInProgress("ord_4");
-    await handlePetpoojaWebhook({ order_id: "ord_4", status: -1, cancel_reason: "item 86ed" });
+    await handlePetpoojaWebhook({ restID: "31z58ciw0h", order_id: "ord_4", status: -1, cancel_reason: "item 86ed" });
     expect(savedDocs["orders/ord_4"].status).toMatchObject({ code: "CANCELLED", terminal: true });
     expect(refundDocs()).toEqual(["refunds/refund_pos_cancel_ord_4"]);
     expect(savedDocs["refunds/refund_pos_cancel_ord_4"]).toMatchObject({
@@ -209,8 +212,8 @@ describe("Petpooja status webhook — terminal-state guard (finding 5)", () => {
   it("parks exactly ONE refund doc under CONCURRENT replayed cancels", async () => {
     seedInProgress("ord_5");
     await Promise.all([
-      handlePetpoojaWebhook({ order_id: "ord_5", status: -1 }),
-      handlePetpoojaWebhook({ order_id: "ord_5", status: -1 }),
+      handlePetpoojaWebhook({ restID: "31z58ciw0h", order_id: "ord_5", status: -1 }),
+      handlePetpoojaWebhook({ restID: "31z58ciw0h", order_id: "ord_5", status: -1 }),
     ]);
     expect(refundDocs()).toEqual(["refunds/refund_pos_cancel_ord_5"]);
   });
@@ -223,13 +226,13 @@ describe("Petpooja status webhook — event-id replay defense (finding 5)", () =
 
   it("dedupes a redelivered event id inside the 15-min freshness window", async () => {
     seedInProgress("ord_r1");
-    await handlePetpoojaWebhook({ order_id: "ord_r1", status: 5, id: "evt_100" });
+    await handlePetpoojaWebhook({ restID: "31z58ciw0h", order_id: "ord_r1", status: 5, id: "evt_100" });
     expect(savedDocs["orders/ord_r1"].status).toMatchObject({ code: "READY_FOR_PICKUP" });
     expect(savedDocs["orders/ord_r1"].petpoojaKitchenStatus).toBe(5);
 
     // Redelivery of the SAME event: no re-apply (status/kitchen marker frozen).
     savedDocs["orders/ord_r1"].petpoojaKitchenStatus = "tampered";
-    await handlePetpoojaWebhook({ order_id: "ord_r1", status: 2, id: "evt_100" });
+    await handlePetpoojaWebhook({ restID: "31z58ciw0h", order_id: "ord_r1", status: 2, id: "evt_100" });
     expect(savedDocs["orders/ord_r1"].petpoojaKitchenStatus).toBe("tampered");
     expect(savedDocs["orders/ord_r1"].status).toMatchObject({ code: "READY_FOR_PICKUP" });
   });
@@ -238,14 +241,14 @@ describe("Petpooja status webhook — event-id replay defense (finding 5)", () =
     seedInProgress("ord_r2");
     savedDocs["orders/ord_r2"].petpoojaWebhookEventId = "evt_200";
     savedDocs["orders/ord_r2"].petpoojaWebhookReceivedAtMs = Date.now() - 16 * 60 * 1000;
-    await handlePetpoojaWebhook({ order_id: "ord_r2", status: 5, id: "evt_200" });
+    await handlePetpoojaWebhook({ restID: "31z58ciw0h", order_id: "ord_r2", status: 5, id: "evt_200" });
     expect(savedDocs["orders/ord_r2"].status).toMatchObject({ code: "READY_FOR_PICKUP" });
   });
 
   it("applies distinct event ids in sequence (no false dedupe)", async () => {
     seedInProgress("ord_r3");
-    await handlePetpoojaWebhook({ order_id: "ord_r3", status: 5, id: "evt_a" });
-    await handlePetpoojaWebhook({ order_id: "ord_r3", status: 10, id: "evt_b" });
+    await handlePetpoojaWebhook({ restID: "31z58ciw0h", order_id: "ord_r3", status: 5, id: "evt_a" });
+    await handlePetpoojaWebhook({ restID: "31z58ciw0h", order_id: "ord_r3", status: 10, id: "evt_b" });
     expect(savedDocs["orders/ord_r3"].status).toMatchObject({ code: "DELIVERED", terminal: true });
     expect(savedDocs["orders/ord_r3"].petpoojaWebhookEventId).toBe("evt_b");
   });
@@ -257,6 +260,10 @@ describe("Petpooja status webhook — event-id replay defense (finding 5)", () =
 // endpoint answered HTTP 500 — which Petpooja reads as a broken webhook and
 // retries or disables. Store-status pings must be recognised, not error.
 describe("handlePetpoojaWebhook — store-status pings", () => {
+  beforeEach(() => {
+    for (const key of Object.keys(savedDocs)) delete savedDocs[key];
+  });
+
   it("accepts a store-status payload instead of throwing", async () => {
     // The exact shape Petpooja's Configuration page sends. Used to be HTTP 500
     // {"error":"Missing order_id in Petpooja status webhook payload"}.
@@ -923,7 +930,11 @@ describe("handlePetpoojaWebhook — untrusted terminal status (POS-03)", () => {
 
   it("bounds every caller-controlled string in the parked record (POS-03b)", async () => {
     seedLive("ord_pos3_long");
-    const longStatus = `CANCELLED${"x".repeat(5000)}`;
+    // Padding is whitespace, not "x": status matching is now exact-token
+    // (no substring heuristic), so "CANCELLEDxxxx…" would correctly map to
+    // `unknown`. Trailing spaces are trimmed by normalization, keeping this
+    // a legitimate CANCELLED terminal token with an over-long raw value.
+    const longStatus = `CANCELLED${" ".repeat(5000)}`;
     const longOrderID = `PP-${"y".repeat(5000)}`;
     await handlePetpoojaWebhook(
       {
@@ -943,5 +954,103 @@ describe("handlePetpoojaWebhook — untrusted terminal status (POS-03)", () => {
     expect(park.orderId.length).toBeLessThanOrEqual(200);
     // The order itself still gets no terminal write.
     expect(savedDocs["orders/ord_pos3_long"].status).toMatchObject({ code: "CONFIRMED" });
+  });
+});
+
+// Tenant-scope (#3): a legacy client ref (`order_id`) with NO resolvable
+// outlet scope must park for review — even on a direct trusted call — rather
+// than resolving and applying unscoped. That unscoped path let a global-token
+// holder cancel/refund or mark delivered + COD cash-collected any branch's
+// order. The documented `orderID`/POS paths already failed closed.
+describe("handlePetpoojaWebhook — unscoped legacy client refs park (tenant scope)", () => {
+  beforeEach(() => {
+    for (const key of Object.keys(savedDocs)) delete savedDocs[key];
+    savedDocs["branches/branch_t1"] = { petpoojaStoreId: "31z58ciw0h", name: "HL Road" };
+  });
+
+  it("parks an unscoped legacy CANCEL — no order mutation, no refund row", async () => {
+    savedDocs["orders/ord_unscoped_cancel"] = {
+      id: "ord_unscoped_cancel",
+      branchId: "branch_t1",
+      payment: { razorpayPaymentId: "pay_unscoped", amount: 10000 },
+      status: { code: "CONFIRMED", label: "Order confirmed", kind: "upcoming", terminal: false },
+    };
+    await handlePetpoojaWebhook({ order_id: "ord_unscoped_cancel", status: -1, cancel_reason: "forged" });
+    const doc = savedDocs["orders/ord_unscoped_cancel"];
+    expect(doc.status).toMatchObject({ code: "CONFIRMED", terminal: false });
+    expect(doc.petpoojaKitchenStatus).toBeUndefined();
+    expect(doc.cancelledAt).toBeUndefined();
+    expect(refundDocs()).toEqual([]);
+    expect(savedDocs["unmatched_petpooja_orders/upo_ord_unscoped_cancel"]).toMatchObject({
+      status: "needs_review",
+    });
+    expect(savedDocs["unmatched_petpooja_orders/upo_ord_unscoped_cancel"].reason).toMatch(
+      /no resolvable outlet scope/
+    );
+  });
+
+  it("parks an unscoped legacy DELIVERED — no COD cash settlement", async () => {
+    savedDocs["orders/ord_unscoped_cod"] = {
+      id: "ord_unscoped_cod",
+      branchId: "branch_t1",
+      paymentChannel: "cash",
+      paymentMethod: "cod",
+      paymentStatus: "pending",
+      payment: { method: "cod", status: "pending" },
+      cashDuePaise: 10900,
+      status: { code: "CONFIRMED", label: "Order confirmed", kind: "upcoming", terminal: false },
+    };
+    await handlePetpoojaWebhook({ order_id: "ord_unscoped_cod", status: 10 });
+    const doc = savedDocs["orders/ord_unscoped_cod"];
+    expect(doc.status).toMatchObject({ code: "CONFIRMED", terminal: false });
+    expect(doc.cashCollectedPaise).toBeUndefined();
+    expect(doc.paymentStatus).toBe("pending");
+    expect(savedDocs["unmatched_petpooja_orders/upo_ord_unscoped_cod"]).toMatchObject({
+      status: "needs_review",
+    });
+    expect(savedDocs["unmatched_petpooja_orders/upo_ord_unscoped_cod"].reason).toMatch(
+      /no resolvable outlet scope/
+    );
+  });
+
+  it("parks an unscoped legacy clientOrderID ref as well", async () => {
+    savedDocs["orders/ord_unscoped_alias"] = {
+      id: "ord_unscoped_alias",
+      branchId: "branch_t1",
+      status: { code: "PENDING", label: "Pending", kind: "upcoming", terminal: false },
+    };
+    await handlePetpoojaWebhook({ clientOrderID: "ord_unscoped_alias", status: "Accept" });
+    expect(savedDocs["orders/ord_unscoped_alias"].status).toMatchObject({ code: "PENDING" });
+    expect(savedDocs["orders/ord_unscoped_alias"].petpoojaKitchenStatus).toBeUndefined();
+    expect(savedDocs["unmatched_petpooja_orders/upo_ord_unscoped_alias"]).toBeDefined();
+  });
+});
+
+// Numeric restID (#4d): a finite numeric restID must resolve exactly like its
+// string form in the order handler and in resolveBranchIdForRestId (the
+// branch lookup only accepts strings).
+describe("numeric restID resolves like its string form", () => {
+  beforeEach(() => {
+    for (const key of Object.keys(savedDocs)) delete savedDocs[key];
+    savedDocs["branches/branch_num"] = { petpoojaStoreId: "12345", name: "Numeric Outlet" };
+    savedDocs["orders/ord_num"] = {
+      id: "ord_num",
+      branchId: "branch_num",
+      status: { code: "PENDING", label: "Pending", kind: "upcoming", terminal: false },
+    };
+  });
+
+  it("resolveBranchIdForRestId(12345) === resolveBranchIdForRestId('12345')", async () => {
+    expect(await resolveBranchIdForRestId(12345 as any)).toBe("branch_num");
+    expect(await resolveBranchIdForRestId("12345")).toBe("branch_num");
+    expect(await resolveBranchIdForRestId(" 12345 ")).toBe("branch_num");
+  });
+
+  it("applies a legacy order callback carrying a numeric restID", async () => {
+    await handlePetpoojaWebhook({ restID: 12345, order_id: "ord_num", status: "Accept" });
+    const doc = savedDocs["orders/ord_num"];
+    expect(doc.status).toMatchObject({ code: "CONFIRMED" });
+    expect(doc.petpoojaKitchenStatus).toBe("Accept");
+    expect(savedDocs["unmatched_petpooja_orders/upo_ord_num"]).toBeUndefined();
   });
 });

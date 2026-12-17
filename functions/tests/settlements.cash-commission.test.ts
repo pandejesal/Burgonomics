@@ -453,8 +453,8 @@ describe("Razorpay gateway fee charged to the branch (2026-12-06, r3)", () => {
 describe("statement contract for the 2026-12-06 decision", () => {
   it("stamps the new assumptions version and spells out every fee", () => {
     const statement = statementOf(summaryOf());
-    expect(SETTLEMENT_ASSUMPTIONS_VERSION).toBe("2026-12-06-r3");
-    expect(statement.assumptionsVersion).toBe("2026-12-06-r3");
+    expect(SETTLEMENT_ASSUMPTIONS_VERSION).toBe("2026-12-16-exclusive-gst");
+    expect(statement.assumptionsVersion).toBe("2026-12-16-exclusive-gst");
     expect(SETTLEMENT_FEE_NOTE).toMatch(/online/i);
     expect(SETTLEMENT_FEE_NOTE).toMatch(/cash/i);
     expect(SETTLEMENT_FEE_NOTE).toContain("5%");

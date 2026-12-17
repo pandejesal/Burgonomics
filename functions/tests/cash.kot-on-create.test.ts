@@ -140,6 +140,7 @@ describe("KOT on create for a server cash order", () => {
     };
     savedDocs["products/itm_1"] = {
       id: "itm_1",
+      name: "Burger",
       branchId: "branch_a",
       price: 199,
       inStock: true,

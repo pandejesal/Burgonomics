@@ -113,6 +113,9 @@ vi.mock("../src/modules/petpooja/item86ingSync", async () => {
     handlePetpoojaWebhook: async () => {
       throw new Error("7 PERMISSION_DENIED: Missing or insufficient permissions");
     },
+    handlePetpoojaWebhookDetailed: async () => {
+      throw new Error("7 PERMISSION_DENIED: Missing or insufficient permissions");
+    },
   };
 });
 

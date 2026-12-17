@@ -168,7 +168,8 @@ const cashInput = (orderId: string, over: Record<string, any> = {}) => ({
   storeId: STORE,
   orderType: "takeaway" as const,
   items: [{ productId: "p1", quantity: 1 }],
-  expectedTotalPaise: 10900,
+  // ₹109 pre-GST food + 5% GST ₹5.45 (branch packaging is ₹0) = ₹114.45.
+  expectedTotalPaise: 11445,
   ...over,
 });
 
@@ -197,7 +198,7 @@ it("a suspended held staff session can neither quote nor create", async () => {
   h.docs.set("users/staff_demo", { active: false });
   const cart = { branchId: BRANCH, orderType: "takeaway", items: [{productId:"p1", quantity:1}] };
   await expect(quoteWalkIn("staff_demo", cart)).rejects.toMatchObject({statusCode:403});
-  await expect(createWalkIn("staff_demo", {...cart, tender:"cash", expectedTotalPaise:10900, requestId:"deny"})).rejects.toMatchObject({statusCode:403});
+  await expect(createWalkIn("staff_demo", {...cart, tender:"cash", expectedTotalPaise:11445, requestId:"deny"})).rejects.toMatchObject({statusCode:403});
   expect([...h.docs.keys()].some(k=>k.startsWith("orders/"))).toBe(false);
 });
 
@@ -233,7 +234,8 @@ it("prices a paid modifier identically on coupon quote, cash and online", async 
   const res = {status:vi.fn().mockReturnThis(),json:vi.fn()};
   await handleCouponQuote({user:{uid:CUSTOMER},body:couponQuoteSchema.parse({code:"PARITY",storeId:STORE,items:quoteItems})} as never,res as never);
   expect(res.json).toHaveBeenCalledWith(expect.objectContaining({subtotal:120,discount:12}));
-  const cash = await createCashOrder(CUSTOMER,cashInput("cash_parity",{items:cashItems,couponCode:"PARITY",expectedTotalPaise:10800}));
+  // ₹120 pre-GST food - ₹12 coupon = ₹108 net + 5% GST ₹5.40, packaging ₹0 = ₹113.40.
+  const cash = await createCashOrder(CUSTOMER,cashInput("cash_parity",{items:cashItems,couponCode:"PARITY",expectedTotalPaise:11340}));
   expect(cash.totals).toMatchObject({foodSubtotal:120,discount:12});
   seedOrderForPayment("online_parity", { items: cashItems, couponCode: "PARITY" });
   const paid= await createPaymentOrder({orderId:"online_parity",orderType:"takeaway",customerId:CUSTOMER} as never);
@@ -278,7 +280,7 @@ describe("F2 — a closed outlet refuses new ONLINE customer orders", () => {
 
   it("createCashOrder still works while the outlet is open", async () => {
     const receipt = await createCashOrder(CUSTOMER, cashInput("qa_f2_cash_open"));
-    expect(receipt).toMatchObject({ paymentChannel: "cash", cashDuePaise: 10900 });
+    expect(receipt).toMatchObject({ paymentChannel: "cash", cashDuePaise: 11445 });
   });
 
   it("createPaymentOrder never mints a gateway order for a closed outlet", async () => {
@@ -334,7 +336,7 @@ describe("F2 — a closed outlet refuses new ONLINE customer orders", () => {
       idempotencyKey: "qa_f2_open_pay",
     } as any);
     expect(res.razorpayOrderId).toBeTruthy();
-    expect(res.amountPaise).toBe(10900);
+    expect(res.amountPaise).toBe(11445);
   });
 
   it("staff walk-in counter sales stay allowed while the outlet is closed", async () => {
@@ -345,7 +347,7 @@ describe("F2 — a closed outlet refuses new ONLINE customer orders", () => {
       orderType: "takeaway",
       tender: "cash",
       items: [{ productId: "p1", quantity: 1 }],
-      expectedTotalPaise: 10900,
+      expectedTotalPaise: 11445,
     });
     expect(receipt).toMatchObject({ status: { code: "PLACED" }, branchId: BRANCH });
   });

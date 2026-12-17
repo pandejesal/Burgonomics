@@ -1,14 +1,23 @@
-/** Allocate an already-authoritative GST total; never recalculate its rate/base. */
+import { BlockedConfigurationError } from "./blockedConfiguration";
+
+export { BlockedConfigurationError };
+
+/**
+ * Allocate an already-authoritative GST total; never recalculate its rate/base.
+ *
+ * Refusals are typed `BlockedConfigurationError` (pre-POST, deterministic):
+ * orderPush parks them `blocked_configuration` without burning a retry.
+ */
 export function allocatePetpoojaTax(amount: number, weights: number[]): number[] {
   const total = Math.round(amount * 100);
   if (!Number.isFinite(amount) || amount < 0 || !Number.isSafeInteger(total) ||
       weights.some((weight) => !Number.isFinite(weight) || weight < 0)) {
-    throw new Error("Invalid Petpooja tax allocation input");
+    throw new BlockedConfigurationError("Invalid Petpooja tax allocation input");
   }
   if (total === 0) return weights.map(() => 0);
   const weightTotal = weights.reduce((sum, weight) => sum + weight, 0);
   if (!Number.isFinite(weightTotal) || weightTotal <= 0) {
-    throw new Error("Positive Petpooja GST requires representable item/tax weights");
+    throw new BlockedConfigurationError("Positive Petpooja GST requires representable item/tax weights");
   }
   const exact = weights.map((weight) => (total * (weight / weightTotal)));
   const minor = exact.map(Math.floor);
@@ -19,8 +28,13 @@ export function allocatePetpoojaTax(amount: number, weights: number[]): number[]
   return minor.map((value) => value / 100);
 }
 
-/** A serialized Petpooja tax amount was missing, non-numeric, negative or non-finite. */
-export class InvalidPetpoojaTaxAmountError extends Error {
+/**
+ * A serialized Petpooja tax amount was missing, non-numeric, negative or
+ * non-finite. Keeps its own `code` for existing callers, but is a
+ * `BlockedConfigurationError` subtype so the orderPush structural predicate
+ * recognises it structurally (instanceof/code/flag), never by message text.
+ */
+export class InvalidPetpoojaTaxAmountError extends BlockedConfigurationError {
   readonly code = "INVALID_PETPOOJA_TAX_AMOUNT";
   constructor(amount: unknown) {
     super(`Invalid Petpooja tax amount: ${typeof amount === "string" ? JSON.stringify(amount) : String(amount)}`);

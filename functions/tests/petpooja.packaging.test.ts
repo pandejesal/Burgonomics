@@ -105,6 +105,12 @@ vi.mock("firebase-admin/storage", async () => (await __adminModules()).storage);
 vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appCheck);
 
 import { syncPetpoojaMenu } from "../src/modules/petpooja/menuSyncWebhook";
+import {
+  interpretPackaging,
+  selectRestaurantDetails,
+  itemPackingCharge,
+  MAX_PACKAGING_CHARGE_RUPEES,
+} from "../src/modules/petpooja/packaging";
 
 const fixture = JSON.parse(
   readFileSync(resolve(__dirname, "fixtures/petpooja-push-docsample.json"), "utf8")
@@ -222,6 +228,137 @@ describe("P1 packaging capture", () => {
     expect(lastLog().packagingUnderstood).toBeNull();
   });
 
+  it("#24: a tax-only push merges the tax fields into the stored contract without clobbering the charge", async () => {
+    await syncPetpoojaMenu(BRANCH, undefined, fixture);
+    expect(savedDocs[`branches/${BRANCH}`].packaging).toMatchObject({ charge: 20, pcTaxIds: "11213,20375" });
+
+    const taxOnly = JSON.parse(JSON.stringify(fixture));
+    delete taxOnly.restaurants[0].details.packaging_applicable_on;
+    delete taxOnly.restaurants[0].details.packaging_charge;
+    delete taxOnly.restaurants[0].details.packaging_charge_type;
+    taxOnly.restaurants[0].details.calculatetaxonpacking = 0;
+    taxOnly.restaurants[0].details.pc_taxes_id = "999";
+    await syncPetpoojaMenu(BRANCH, undefined, taxOnly);
+
+    const packing = savedDocs[`branches/${BRANCH}`].packaging;
+    expect(packing).toMatchObject({
+      applicableOn: "ORDER",
+      charge: 20,
+      chargeType: "",
+      understood: true,
+      taxOnPacking: 0,
+      pcTaxIds: "999",
+    });
+    expect(lastLog()).toMatchObject({ packagingMoneyPresent: false, packagingTaxPresent: true });
+  });
+
+  it("#4: a partial money push (applicable_on, no charge) merges and preserves the stored charge/understood", async () => {
+    await syncPetpoojaMenu(BRANCH, undefined, fixture);
+    expect(savedDocs[`branches/${BRANCH}`].packaging).toMatchObject({ charge: 20, understood: true });
+
+    const partial = JSON.parse(JSON.stringify(fixture));
+    delete partial.restaurants[0].details.packaging_charge;
+    delete partial.restaurants[0].details.packaging_charge_type;
+    delete partial.restaurants[0].details.calculatetaxonpacking;
+    delete partial.restaurants[0].details.pc_taxes_id;
+    partial.restaurants[0].details.packaging_applicable_on = "NONE";
+    await syncPetpoojaMenu(BRANCH, undefined, partial);
+
+    const packing = savedDocs[`branches/${BRANCH}`].packaging;
+    // Present field merged; absent charge key must NOT clobber the stored
+    // contract with charge:null / understood:false.
+    expect(packing).toMatchObject({
+      applicableOn: "NONE",
+      charge: 20,
+      understood: true,
+      taxOnPacking: 1,
+      pcTaxIds: "11213,20375",
+    });
+    expect(lastLog()).toMatchObject({ packagingChargePresent: false, packagingPartialMerged: true });
+  });
+
+  it("#4: a partial push with NO stored contract writes nothing (no null-charge contract)", async () => {
+    const partial = JSON.parse(JSON.stringify(fixture));
+    delete partial.restaurants[0].details.packaging_charge;
+    delete partial.restaurants[0].details.packaging_charge_type;
+    delete partial.restaurants[0].details.calculatetaxonpacking;
+    delete partial.restaurants[0].details.pc_taxes_id;
+    await syncPetpoojaMenu(BRANCH, undefined, partial);
+    expect(savedDocs[`branches/${BRANCH}`].packaging).toBeUndefined();
+    expect(lastLog()).toMatchObject({ packagingChargePresent: false, packagingPartialMerged: false });
+  });
+
+  it("#4: tax-only merge overwrites ONLY the tax fields actually present", async () => {
+    await syncPetpoojaMenu(BRANCH, undefined, fixture);
+
+    // pc_taxes_id alone must not null taxOnPacking.
+    const pcOnly = JSON.parse(JSON.stringify(fixture));
+    delete pcOnly.restaurants[0].details.packaging_applicable_on;
+    delete pcOnly.restaurants[0].details.packaging_charge;
+    delete pcOnly.restaurants[0].details.packaging_charge_type;
+    delete pcOnly.restaurants[0].details.calculatetaxonpacking;
+    pcOnly.restaurants[0].details.pc_taxes_id = "555";
+    await syncPetpoojaMenu(BRANCH, undefined, pcOnly);
+    expect(savedDocs[`branches/${BRANCH}`].packaging).toMatchObject({
+      charge: 20, taxOnPacking: 1, pcTaxIds: "555",
+    });
+
+    // calculatetaxonpacking alone must not null pcTaxIds.
+    const flagOnly = JSON.parse(JSON.stringify(fixture));
+    delete flagOnly.restaurants[0].details.packaging_applicable_on;
+    delete flagOnly.restaurants[0].details.packaging_charge;
+    delete flagOnly.restaurants[0].details.packaging_charge_type;
+    delete flagOnly.restaurants[0].details.pc_taxes_id;
+    flagOnly.restaurants[0].details.calculatetaxonpacking = 0;
+    await syncPetpoojaMenu(BRANCH, undefined, flagOnly);
+    expect(savedDocs[`branches/${BRANCH}`].packaging).toMatchObject({
+      charge: 20, taxOnPacking: 0, pcTaxIds: "555",
+    });
+    expect(lastLog()).toMatchObject({ packagingTaxOnlyMerged: true, packagingPartialMerged: true });
+  });
+
+  it("#4: full replace happens only when the charge key is present", async () => {
+    await syncPetpoojaMenu(BRANCH, undefined, fixture);
+    const chargeOnly = JSON.parse(JSON.stringify(fixture));
+    delete chargeOnly.restaurants[0].details.packaging_applicable_on;
+    delete chargeOnly.restaurants[0].details.packaging_charge_type;
+    delete chargeOnly.restaurants[0].details.calculatetaxonpacking;
+    delete chargeOnly.restaurants[0].details.pc_taxes_id;
+    chargeOnly.restaurants[0].details.packaging_charge = "33";
+    await syncPetpoojaMenu(BRANCH, undefined, chargeOnly);
+    // Charge-present push replaces wholesale (applicableOn absent -> "").
+    expect(savedDocs[`branches/${BRANCH}`].packaging).toMatchObject({
+      charge: 33, applicableOn: "", understood: false,
+    });
+    expect(lastLog()).toMatchObject({ packagingChargePresent: true, packagingPartialMerged: false });
+  });
+
+  it("#24: reads the MATCHED restaurant entry, not restaurants[0], on a multi-entry push", async () => {
+    const body = JSON.parse(JSON.stringify(fixture));
+    body.restaurants = [
+      {
+        details: {
+          menusharingcode: "some_other_outlet",
+          packaging_applicable_on: "ORDER",
+          packaging_charge: "777",
+          packaging_charge_type: "",
+        },
+      },
+      body.restaurants[0],
+    ];
+    await syncPetpoojaMenu(BRANCH, undefined, body);
+    // The matched entry (menusharingcode "xxxxxx") is this outlet; the other
+    // outlet's 777 charge must not land on this branch.
+    expect(savedDocs[`branches/${BRANCH}`].packaging).toMatchObject({ charge: 20 });
+  });
+
+  it("#24: census counts items carrying an item-level packing charge", async () => {
+    const body = JSON.parse(JSON.stringify(fixture));
+    body.items[0].item_packingcharges = "15";
+    await syncPetpoojaMenu(BRANCH, undefined, body);
+    expect(lastLog().itemsWithItemPackingCharge).toBeGreaterThanOrEqual(1);
+  });
+
   it("28: a failed menu fetch leaves the stored value untouched", async () => {
     await syncPetpoojaMenu(BRANCH, undefined, fixture);
     const before = savedDocs[`branches/${BRANCH}`].packaging;
@@ -256,5 +393,142 @@ describe("P4 sync log census", () => {
     scoped.items[1].variation[0].addon = [{ addon_group_id: "135699" }];
     await syncPetpoojaMenu(BRANCH, undefined, scoped);
     expect(lastLog().itemsWithVariationScopedAddons).toBe(1);
+  });
+});
+
+describe("#24 packaging honesty — interpretPackaging units", () => {
+  const base = {
+    packaging_applicable_on: "ORDER",
+    packaging_charge: "20",
+    packaging_charge_type: "",
+  };
+
+  it("NONE with blank, \"0\", 0 or whitespace charge is understood zero", () => {
+    for (const charge of ["", "0", 0, "   "]) {
+      const out = interpretPackaging({
+        packaging_applicable_on: "NONE",
+        packaging_charge: charge,
+        packaging_charge_type: "",
+      });
+      expect(out.moneyPresent).toBe(true);
+      expect(out.packaging).toMatchObject({ applicableOn: "NONE", charge: 0, understood: true });
+    }
+  });
+
+  it("NONE with a positive charge is NOT understood zero (never charges it)", () => {
+    const out = interpretPackaging({
+      packaging_applicable_on: "NONE",
+      packaging_charge: "25",
+      packaging_charge_type: "",
+    });
+    expect(out.packaging?.understood).toBe(false);
+  });
+
+  it("whitespace-padded ORDER/charge spellings are trimmed and understood", () => {
+    const out = interpretPackaging({
+      packaging_applicable_on: "  ORDER ",
+      packaging_charge: " 20 ",
+      packaging_charge_type: "  ",
+    });
+    expect(out.packaging).toMatchObject({ applicableOn: "ORDER", charge: 20, understood: true });
+  });
+
+  it("caps an absurd charge: charge null, understood false, chargeCapped flagged", () => {
+    const out = interpretPackaging({
+      ...base,
+      packaging_charge: String(MAX_PACKAGING_CHARGE_RUPEES + 1),
+    });
+    expect(out.chargeCapped).toBe(true);
+    expect(out.packaging?.charge).toBeNull();
+    expect(out.packaging?.understood).toBe(false);
+  });
+
+  it("a negative or garbage charge is never a fee", () => {
+    for (const charge of ["-5", "abc", true]) {
+      const out = interpretPackaging({ ...base, packaging_charge: charge });
+      expect(out.packaging?.charge).toBeNull();
+      expect(out.packaging?.understood).toBe(false);
+    }
+  });
+
+  it("tax-on-packing is flagged unsupported WITHOUT changing the understood charge", () => {
+    const out = interpretPackaging({ ...base, calculatetaxonpacking: 1, pc_taxes_id: "1,2" });
+    expect(out.taxOnPackingUnsupported).toBe(true);
+    expect(out.packaging).toMatchObject({ charge: 20, understood: true, taxOnPacking: 1 });
+  });
+
+  it("sanitises raw scalars: objects/arrays become markers, long strings are capped", () => {
+    const out = interpretPackaging({
+      ...base,
+      packaging_charge: { nested: "x".repeat(500) },
+      pc_taxes_id: ["a"],
+    });
+    expect(out.raw?.packaging_charge).toBe("<object>");
+    expect(out.raw?.pc_taxes_id).toBe("<array>");
+    // The stored contract never carries the untrusted subtree either.
+    expect(out.packaging?.pcTaxIds).toBeNull();
+    const long = interpretPackaging({ ...base, pc_taxes_id: "9".repeat(500) });
+    expect(String(long.raw?.pc_taxes_id)).toHaveLength(128);
+  });
+
+  it("distinguishes money-only, tax-only and absent pushes", () => {
+    expect(interpretPackaging(base)).toMatchObject({ present: true, moneyPresent: true, taxPresent: false });
+    expect(interpretPackaging({ calculatetaxonpacking: 1 })).toMatchObject({
+      present: true,
+      moneyPresent: false,
+      taxPresent: true,
+    });
+    expect(interpretPackaging({})).toMatchObject({ present: false, moneyPresent: false, taxPresent: false, packaging: null });
+    expect(interpretPackaging(undefined)).toMatchObject({ present: false, packaging: null });
+  });
+
+  it("itemPackingCharge: whitespace/garbage/over-cap are null, never coerced", () => {
+    expect(itemPackingCharge("20")).toBe(20);
+    expect(itemPackingCharge(15)).toBe(15);
+    expect(itemPackingCharge("0")).toBe(0);
+    expect(itemPackingCharge(" ")).toBeNull();
+    expect(itemPackingCharge("")).toBeNull();
+    expect(itemPackingCharge(undefined)).toBeNull();
+    expect(itemPackingCharge(true)).toBeNull();
+    expect(itemPackingCharge("-1")).toBeNull();
+    expect(itemPackingCharge(String(MAX_PACKAGING_CHARGE_RUPEES + 1))).toBeNull();
+    expect(itemPackingCharge("junk")).toBeNull();
+    // Strict scalars (#23): Number([20]) === 20 must never mint a charge.
+    expect(itemPackingCharge([20])).toBeNull();
+    expect(itemPackingCharge({ amount: 20 })).toBeNull();
+    expect(itemPackingCharge(Number.NaN)).toBeNull();
+  });
+
+  it("#4 interpretation exposes per-key presence for charge-gated merges", () => {
+    const partialMoney = interpretPackaging({ packaging_applicable_on: "ORDER" });
+    expect(partialMoney).toMatchObject({
+      moneyPresent: true, chargePresent: false, applicableOnPresent: true,
+      chargeTypePresent: false, taxOnPackingPresent: false, pcTaxIdsPresent: false,
+    });
+    const pcOnly = interpretPackaging({ pc_taxes_id: "999" });
+    expect(pcOnly).toMatchObject({
+      taxPresent: true, chargePresent: false, pcTaxIdsPresent: true, taxOnPackingPresent: false,
+    });
+    const taxFlagOnly = interpretPackaging({ calculatetaxonpacking: 1 });
+    expect(taxFlagOnly).toMatchObject({ taxOnPackingPresent: true, pcTaxIdsPresent: false });
+    expect(interpretPackaging({})).toMatchObject({
+      chargePresent: false, applicableOnPresent: false, chargeTypePresent: false,
+      taxOnPackingPresent: false, pcTaxIdsPresent: false,
+    });
+  });
+
+  it("selectRestaurantDetails matches the outlet entry and never guesses [0] on multi-entry no-match", () => {
+    const restaurants = [
+      { details: { rest_id: "other", packaging_charge: "1" } },
+      { details: { menusharingcode: "mine", packaging_charge: "2" } },
+      { details: { restID: 5439, packaging_charge: "3" } },
+    ];
+    expect(selectRestaurantDetails(restaurants, "mine")).toMatchObject({ packaging_charge: "2" });
+    expect(selectRestaurantDetails(restaurants, "5439")).toMatchObject({ packaging_charge: "3" });
+    expect(selectRestaurantDetails(restaurants, "absent")).toBeUndefined();
+    // A single entry is this outlet by construction.
+    expect(selectRestaurantDetails([restaurants[0]], "absent")).toMatchObject({ packaging_charge: "1" });
+    expect(selectRestaurantDetails([], "mine")).toBeUndefined();
+    expect(selectRestaurantDetails(undefined, "mine")).toBeUndefined();
   });
 });

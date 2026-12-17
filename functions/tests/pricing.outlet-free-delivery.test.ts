@@ -127,10 +127,13 @@ describe("computeSnapshotPricing honours the outlet threshold", () => {
     }
   );
 
-  it("does not change GST-inclusive semantics when the waiver applies", () => {
+  it("does not change exclusive-GST semantics when the waiver applies", () => {
     const free = bill(500, 49_900);
-    // GST stays the inclusive share of the food price, reported not added.
-    expect(free.gst).toBe(23.81);
-    expect(free.grandTotal).toBe(500);
+    // GST is added on the pre-GST food (500 x 5% = 25.00); packaging here is
+    // Rs.0, so no packaging GST. Delivery waived, but GST is not.
+    expect(free.foodGst).toBe(25);
+    expect(free.packagingGst).toBe(0);
+    expect(free.gst).toBe(25);
+    expect(free.grandTotal).toBe(525);
   });
 });

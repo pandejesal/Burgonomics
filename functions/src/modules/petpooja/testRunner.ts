@@ -3,7 +3,13 @@ import { getPetpoojaConfig, assertPetpoojaEnabled } from "./client";
 import { db } from "../../core/firebase";
 import { assertBranchAccess } from "../../core/middleware";
 import { allocatePetpoojaTax, sumPetpoojaItemTax } from "./taxAmounts";
-import { petpoojaFinancials, petpoojaGstLiability, restaurantLiableItemTax } from "./financials";
+import {
+  petpoojaFinancials,
+  petpoojaGstLiability,
+  restaurantLiableItemTax,
+  resolveFoodGstTaxRows,
+} from "./financials";
+import { GST_RATE } from "../payments/taxRates";
 import { loadBranchSecrets, findBranchIdByPetpoojaStoreId } from "../branches/branchSecrets";
 import {
   findStoreIdsByPrivateOutletId,
@@ -62,7 +68,14 @@ export function assertPetpoojaRelayAccess(
  * ONLY when mock mode is off AND credentials are configured AND a branchId is
  * supplied (the branchId doubles as the sandbox resID — no fabricated resID
  * fallback chain). When mock mode is off and any of those is missing the relay
- * THROWS; only mock mode may hand back a synthetic `pp_test_*` id.
+ * THROWS. Mock mode NEVER claims the POS returned an id: it returns
+ * `petpoojaOrderId: null` / `petpoojaOrderIdReturned: false` /
+ * `simulated: true` (the `pp_test_*` value survives only as `clientOrderID`).
+ *
+ * The `cancel-refund-sync` scenario is REFUSED (409) before any POST in both
+ * modes: it carries status "cancelled" but this runner has no cancel relay —
+ * sending it via save_order would create a live COD kitchen ticket instead of
+ * cancelling/refunding. Operators must use the real cancel path.
  *
  * Live relay metadata is read from the mapped branch's captured catalog.
  * Synthetic scenario records are not authority for current GST ownership.
@@ -84,6 +97,14 @@ export interface PetpoojaTestRunnerResult {
   petpoojaOrderId: string | null;
   /** Whether the POS response actually carried an order id. */
   petpoojaOrderIdReturned: boolean;
+  /**
+   * `true` ONLY for the local mock path — no POS was contacted, so
+   * `petpoojaOrderId` is null and `petpoojaOrderIdReturned` is false (the
+   * `pp_test_*` client reference is ours, not a POS id). `false` on a live
+   * relay. Lets callers distinguish a simulated result from a live
+   * accepted-without-id result instead of treating a fabricated id as real.
+   */
+  simulated?: boolean;
   /**
    * OUR client reference (`pp_test_<scenario>_<ts>`), sent as Order.orderID.
    * The vendor's Order List displays it in the Order No. column and no POS id
@@ -128,9 +149,17 @@ export interface ScenarioItem {
 }
 
 export interface ScenarioPricing {
+  /** Mirror of the new order pricing stamp (owner decision 2026-12-16). */
+  taxModel: "exclusive";
+  taxInclusive: false;
   itemTotal: number;
   discount: number;
+  /** Total GST added at checkout: `foodGst + packagingGst`. */
   gst: number;
+  /** 5% GST on the discounted net food. */
+  foodGst: number;
+  /** 5% GST on the packaging fee. */
+  packagingGst: number;
   deliveryFee: number;
   packagingFee: number;
   grandTotal: number;
@@ -284,18 +313,39 @@ function computePricing(scenario: PetpoojaTestScenario): ScenarioPricing {
   );
   // Discount applies to items only; GST is charged on the discounted base.
   const discount = round2(Math.min(scenario.discount, itemTotal));
-  const gst = round2((itemTotal - discount) * scenario.gstRate);
+  const netFood = round2(itemTotal - discount);
+  // Exclusive model: food GST is added on top; packaging carries 5% GST too
+  // (owner decision 2026-12-16, delivery stays untaxed).
+  const foodGst = round2(netFood * scenario.gstRate);
+  const packagingGst = round2(scenario.packagingFee * GST_RATE);
+  const gst = round2(foodGst + packagingGst);
   const grandTotal = round2(
-    itemTotal - discount + gst + scenario.deliveryFee + scenario.packagingFee
+    netFood + foodGst + scenario.packagingFee + packagingGst + scenario.deliveryFee
   );
   return {
+    taxModel: "exclusive",
+    taxInclusive: false,
     itemTotal,
     discount,
     gst,
+    foodGst,
+    packagingGst,
     deliveryFee: scenario.deliveryFee,
     packagingFee: scenario.packagingFee,
     grandTotal,
   };
+}
+
+/** Food-GST share of a scenario pricing object (legacy hand-built fixtures fall back to `gst`). */
+function scenarioFoodGst(pricing: ScenarioPricing): number {
+  const raw = (pricing as any)?.foodGst;
+  return typeof raw === "number" && Number.isFinite(raw) ? raw : Number(pricing?.gst) || 0;
+}
+
+/** Packaging-GST share of a scenario pricing object (absent on old fixtures => 0). */
+function scenarioPackagingGst(pricing: ScenarioPricing): number {
+  const raw = (pricing as any)?.packagingGst;
+  return typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? raw : 0;
 }
 
 /** Builds the synthetic sandbox order for a scenario (canonical id or alias). */
@@ -360,6 +410,12 @@ function petpoojaTimestamp(at: Date): string {
  * 3928/3929 pair used before silently invented configuration for an arbitrary
  * outlet. A subset of the captured rows must represent the scenario's GST
  * rate; otherwise the relay blocks (BLOCKED_CONFIGURATION).
+ *
+ * The subset search itself is SHARED with the production KOT builder
+ * (`resolveFoodGstTaxRows` in `financials.ts`) so a mixed-rate outlet catalogue
+ * (e.g. CGST 2.5 + SGST 2.5 + an 18% packing row) is read identically on both
+ * paths; this wrapper only re-shapes the rows to the string-rate form the
+ * vendor payload wants.
  */
 export interface OutletTaxRow {
   id: string;
@@ -372,40 +428,14 @@ export function resolveSandboxTaxRows(
   catalogue: unknown,
   gstRatePct: number
 ): { rows: OutletTaxRow[]; gap: string | null } {
-  const valid = (Array.isArray(catalogue) ? catalogue : []).filter(
-    (t: any) =>
-      t &&
-      typeof t === "object" &&
-      String(t.id ?? "").trim() !== "" &&
-      Number.isFinite(Number(t.rate)) &&
-      Number(t.rate) > 0
-  );
-  if (valid.length === 0) {
-    return {
-      rows: [],
-      gap: "no captured Petpooja tax catalogue for this branch (menu push pending/invalid) — re-run the branch's menu sync",
-    };
-  }
-  const rows: OutletTaxRow[] = valid.map((t: any) => ({
-    id: String(t.id).trim(),
-    name: String(t.name ?? ""),
-    rate: String(Number(t.rate)),
-  }));
-  // Exhaustive subset search over the captured rows (catalogues are tiny —
-  // mathematical, not heuristic): any exact representation of the rate works.
-  const eps = 1e-9;
-  for (let mask = 1; mask < 1 << rows.length; mask++) {
-    const subset = rows.filter((_, i) => mask & (1 << i));
-    const sum = subset.reduce((s, r) => s + Number(r.rate), 0);
-    if (Math.abs(sum - gstRatePct) <= 0.05 + eps) {
-      return { rows: subset, gap: null };
-    }
-  }
+  const { rows, gap } = resolveFoodGstTaxRows(catalogue, gstRatePct);
   return {
-    rows: [],
-    gap: `captured tax catalogue ${rows
-      .map((r) => `${r.id}@${r.rate}%`)
-      .join(", ")} cannot represent the scenario's ${gstRatePct}% GST — vendor decision needed`,
+    rows: rows.map((row) => ({
+      id: row.id,
+      name: row.name,
+      rate: String(row.rate),
+    })),
+    gap,
   };
 }
 
@@ -441,7 +471,8 @@ export function formatPetpoojaV21Payload(
   // resolveSandboxTaxRows); no universal default exists.
   taxCatalogue?: unknown
 ): Record<string, unknown> {
-  const gst = order.pricing.gst;
+  const foodGst = scenarioFoodGst(order.pricing);
+  const packagingGst = scenarioPackagingGst(order.pricing);
   const itemTotal = order.pricing.itemTotal;
   const discount = order.pricing.discount;
   const stamp = petpoojaTimestamp(at);
@@ -449,11 +480,11 @@ export function formatPetpoojaV21Payload(
   const isDelivery = order.orderType === "delivery";
 
   // Resolve the tax rows from the CAPTURED catalogue: a subset summing to the
-  // scenario's actual effective GST rate. Unrepresentable → this builder
-  // throws (the relay gates BEFORE calling it; pure-format callers see the
-  // honest error).
+  // scenario's actual effective FOOD-GST rate. Packaging GST is never spread
+  // across item_tax rows. Unrepresentable → this builder throws (the relay
+  // gates BEFORE calling it; pure-format callers see the honest error).
   const gstBase = itemTotal - discount;
-  const effectiveRatePct = gstBase > 0 ? round2((gst / gstBase) * 100) : 0;
+  const effectiveRatePct = gstBase > 0 ? round2((foodGst / gstBase) * 100) : 0;
   const taxResolution = resolveSandboxTaxRows(taxCatalogue, effectiveRatePct);
   if (taxResolution.gap || taxResolution.rows.length === 0) {
     throw new Error(
@@ -461,7 +492,7 @@ export function formatPetpoojaV21Payload(
     );
   }
   const taxRows = taxResolution.rows;
-  const itemGstAmounts = allocatePetpoojaTax(gst, order.items.map(itemLineTotal));
+  const itemGstAmounts = allocatePetpoojaTax(foodGst, order.items.map(itemLineTotal));
 
   const orderItems = order.items.map((item, itemIndex) => {
     const liability = petpoojaGstLiability(item.gstType);
@@ -531,13 +562,16 @@ export function formatPetpoojaV21Payload(
     items: orderItems, discount, packagingFee: order.pricing.packagingFee,
     deliveryFee: order.pricing.deliveryFee, customerTotal: order.pricing.grandTotal,
     isDelivery, restaurantDelivery: false, paymentType: "COD",
-    // The sandbox builder emits tax-INCLUSIVE=false (it adds GST on top), so
-    // the kept tax must be added explicitly — the production builder is the
-    // one that runs with GST-inclusive menu prices (R1/R4).
+    // The sandbox builder is EXCLUSIVE (tax_inclusive:false, GST added on top):
+    // food GST from line item_tax + 5% packaging GST threaded as chargeTax.
     taxIncluded: false,
-    // This runner charges no GST on delivery/packing (dc/pc percentages are 0).
-    chargeTax: 0,
+    chargeTax: packagingGst,
   });
+  const packagingFee = order.pricing.packagingFee;
+  const packagingGstPercentage =
+    packagingFee > 0 && packagingGst > 0
+      ? String(round2((packagingGst / packagingFee) * 100))
+      : "0";
 
   // Clearly-synthetic test contacts (test-only, sandbox dry-run fixture):
   // the relay fabricates an order BY DESIGN and must keep the sample's
@@ -594,19 +628,19 @@ export function formatPetpoojaV21Payload(
             service_charge: money(0),
             sc_tax_amount: money(0),
             delivery_charges: money(order.pricing.deliveryFee),
-            // Delivery/packing charges carry no separate tax in our pricing
-            // model. The sample's dc/pc tax figures are ITS OWN arithmetic —
-            // illustrative, never a totals oracle for our engine.
+            // Exclusive model: delivery stays untaxed; packaging carries 5% GST
+            // (owner decision 2026-12-16). Legacy hand-built fixtures without
+            // packagingGst default it to 0 (old expectations stay intact).
             dc_tax_percentage: "0",
             dc_tax_amount: money(0),
             dc_gst_details: [
               { gst_liable: "restaurant", amount: money(0) },
             ],
             packing_charges: money(order.pricing.packagingFee),
-            pc_tax_amount: money(0),
-            pc_tax_percentage: "0",
+            pc_tax_amount: money(packagingGst),
+            pc_tax_percentage: packagingGstPercentage,
             pc_gst_details: [
-              { gst_liable: "restaurant", amount: money(0) },
+              { gst_liable: "restaurant", amount: money(packagingGst) },
             ],
             order_type: orderTypeCode,
             ondc_bap: "",
@@ -617,7 +651,8 @@ export function formatPetpoojaV21Payload(
             table_no: order.tableNumber || "",
             no_of_persons: "0",
             discount_total: financials.discountTotal,
-            tax_total: money(gst),
+            // Food GST (sum of item_tax) + packaging GST, via financials.
+            tax_total: financials.taxTotal,
             discount_type: "F",
             total: financials.total,
             description: `MT-01 sandbox relay — ${order.scenarioId}`,
@@ -784,10 +819,11 @@ async function relayScenarioToPetpooja(
   // never POSTed. Reported BLOCKED_CONFIGURATION is the honest product of the
   // relay — never a fabricated id reaching the vendor.
   const sendability = evaluatePetpoojaTestOrderSendability(order);
+  const taxGateBase = order.pricing.itemTotal - order.pricing.discount;
   const taxGate = resolveSandboxTaxRows(
     taxCatalogue,
-    order.pricing.itemTotal - order.pricing.discount > 0
-      ? round2((order.pricing.gst / (order.pricing.itemTotal - order.pricing.discount)) * 100)
+    taxGateBase > 0
+      ? round2((scenarioFoodGst(order.pricing) / taxGateBase) * 100)
       : 0
   );
   if (taxGate.gap) {
@@ -800,7 +836,7 @@ async function relayScenarioToPetpooja(
       detail: sendability,
     };
   }
-  const petpoojaConfig = getPetpoojaConfig();
+  const petpoojaConfig = getPetpoojaConfig("order");
   let body: Record<string, unknown>;
   try {
     body = formatPetpoojaV21Payload(
@@ -824,6 +860,8 @@ async function relayScenarioToPetpooja(
     const response = await fetch(petpoojaConfig.orderUrl, {
       method: "POST",
       signal: AbortSignal.timeout(10_000),
+      // #23: credentials ride in headers/body — never follow a redirect.
+      redirect: "error",
       headers: {
         "Content-Type": "application/json",
         // Headers the tested sandbox relay used (all five scenarios returned
@@ -882,7 +920,11 @@ async function relayScenarioToPetpooja(
  * Runs one sandbox scenario and returns the POS-issued order id.
  *
  * Honesty contract (deliberately NOT "never hard-fails"):
- *  - mock mode ON  → deterministic `pp_test_*` id (unit tests / emulator).
+ *  - mock mode ON  → simulated result: `petpoojaOrderId: null`,
+ *    `petpoojaOrderIdReturned: false`, `simulated: true` (unit tests /
+ *    emulator). The `pp_test_*` value is carried only as `clientOrderID`.
+ *  - a cancelled scenario (`cancel-refund-sync`) → 409 before any POST in
+ *    both modes; there is no safe cancel relay here (see runPetpoojaTestScenario).
  *  - mock mode OFF + credentials + branch mapping → the relay is LIVE. Any POS
  *    rejection or transport failure THROWS with the POS response attached, so a
  *    QA relay can never report a "fulfilled" scenario that Petpooja never
@@ -1015,9 +1057,25 @@ export async function runPetpoojaTestScenario(
   // a scenario is built or a synthetic `pp_test_*` id can be reported.
   assertPetpoojaEnabled(`QA relay scenario "${params.scenarioId}"`);
   const order = buildPetpoojaTestOrder(params.scenarioId);
+  // CANCELLED SCENARIO — FAIL CLOSED BEFORE ANY FETCH/POST (F2 fix).
+  // `cancel-refund-sync` carries status "cancelled", but this runner only
+  // knows how to send save_order: relaying it would create a LIVE COD
+  // kitchen ticket instead of cancelling/refunding, and in mock mode it
+  // would mint a fake success for a cancel that never happened. There is no
+  // explicit safe cancel relay here, so refuse (409) rather than silently
+  // converting it to a placed order. Operators use the real cancel path
+  // (orderCancel / POS cancel) for cancel + refund reconciliation.
+  if (order.status === "cancelled") {
+    const err: any = new Error(
+      `Petpooja test scenario "${order.scenarioId}" is cancelled but this runner has no safe cancel relay — refusing to send save_order, which would create a live COD kitchen ticket instead of cancelling/refunding. Use the real cancel path (orderCancel / POS cancel) for cancel + refund reconciliation.`
+    );
+    err.statusCode = 409;
+    err.code = "CANCELLED_SCENARIO_NOT_RELAYABLE";
+    throw err;
+  }
   const clientOrderID = `pp_test_${order.scenarioId}_${Date.now()}`;
 
-  const petpoojaConfig = getPetpoojaConfig();
+  const petpoojaConfig = getPetpoojaConfig("order");
   const relayEligible =
     !config.mock.petpoojaPos &&
     !!params.branchId &&
@@ -1043,11 +1101,15 @@ export async function runPetpoojaTestScenario(
       err.statusCode = 400;
       throw err;
     }
+    // Mock path: the POS was never contacted, so it returned NO id. Report
+    // null/false + simulated:true — the pp_test_* value is our client
+    // reference only, never a POS-issued id other callers can mistake for real.
     return {
       success: true,
       scenarioId: params.scenarioId,
-      petpoojaOrderId: clientOrderID,
-      petpoojaOrderIdReturned: true,
+      petpoojaOrderId: null,
+      petpoojaOrderIdReturned: false,
+      simulated: true,
       clientOrderID,
     };
   }
@@ -1085,6 +1147,7 @@ export async function runPetpoojaTestScenario(
     scenarioId: params.scenarioId,
     petpoojaOrderId: outcome.petpoojaOrderId ?? null,
     petpoojaOrderIdReturned: !!outcome.petpoojaOrderId,
+    simulated: false,
     clientOrderID,
   };
 }

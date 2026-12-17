@@ -62,10 +62,16 @@ const cases = [
 function orderFor(entry: typeof cases[number]): PetpoojaTestOrder {
   const itemTotal = round(entry.items.reduce((sum, item) => sum +
     (item.price + (item.modifiers ?? []).reduce((n, mod) => n + mod.price, 0)) * item.quantity, 0));
-  const gst = round((itemTotal - entry.discount) * .05);
+  const foodGst = round((itemTotal - entry.discount) * .05);
+  const packagingGst = round(entry.packaging * .05);
+  const gst = round(foodGst + packagingGst);
   return { scenarioId: entry.id, orderType: "takeaway", status: "placed", items: entry.items,
-    pricing: { itemTotal, discount: entry.discount, gst, deliveryFee: 0, packagingFee: entry.packaging,
-      grandTotal: round(itemTotal - entry.discount + gst + entry.packaging) } };
+    pricing: {
+      taxModel: "exclusive", taxInclusive: false,
+      itemTotal, discount: entry.discount, gst, foodGst, packagingGst,
+      deliveryFee: 0, packagingFee: entry.packaging,
+      grandTotal: round(itemTotal - entry.discount + foodGst + entry.packaging + packagingGst),
+    } };
 }
 
 function appPayload(order: PetpoojaTestOrder, taxIds = ["3928", "3929"], options?: { taxInclusive?: boolean }): any {
@@ -99,22 +105,25 @@ for (const [name, build] of [["production", appPayload], ["sandbox", sandboxPayl
         }
       });
     }
-    it("conserves odd-paise GST across item rows, summary rows and tax_total", () => {
-      // The production builder runs our INCLUSIVE menu: it asserts no per-line
-      // tax and no bottom food-GST rows, so the conserved figure is 0 and the
-      // total is what the customer pays. The sandbox runner is EXCLUSIVE and
-      // carries the rupee 13.95 food GST this case was written around.
+    it("conserves odd-paise food GST across item rows and summary rows; tax_total adds packaging GST", () => {
+      // Both builders now emit the EXCLUSIVE model: item_tax rows and the
+      // bottom FOOD-GST Tax block carry the rupee 13.95 food GST; packaging
+      // carries its own 5% GST (₹1.00 on the ₹20 packaging) in pc_tax_amount
+      // and tax_total, never in item_tax/Tax rows.
       const info = name === "production"
         ? build(orderFor(cases[4]), undefined, { taxInclusive: false }).orderinfo.OrderInfo
         : build(orderFor(cases[4])).orderinfo.OrderInfo;
       const declared = cents(info.Order.details.tax_total);
       const taxableLines = info.OrderItem.details.filter((item: any) => item.tax_inclusive === false);
+      expect(taxableLines).toHaveLength(info.OrderItem.details.length);
       const lineTotal = taxableLines.reduce((sum: number, item: any) =>
         sum + (item.item_tax || []).reduce((n: number, row: any) => n + cents(row.amount), 0), 0);
       const summaryTotal = info.Tax.details.reduce((sum: number, row: any) => sum + cents(row.tax), 0);
-      expect(declared).toBe(1395);
-      expect(lineTotal).toBe(declared);
-      expect(summaryTotal).toBe(declared);
+      const packagingTax = cents(info.Order.details.pc_tax_amount);
+      expect(lineTotal).toBe(1395);
+      expect(summaryTotal).toBe(1395);
+      expect(packagingTax).toBe(100);
+      expect(declared).toBe(lineTotal + packagingTax);
       for (const tax of info.Tax.details) {
         const acrossItems = taxableLines.reduce((sum: number, item: any) => sum +
           (item.item_tax || []).filter((row: any) => row.id === tax.id).reduce((n: number, row: any) => n + cents(row.amount), 0), 0);

@@ -145,7 +145,9 @@ describe("P2-L scan starvation", () => {
     });
 
     const result = await posPendingAlertsWorker();
-    expect(result).toEqual({ alerts2m: 0, escalations5m: 0 });
+    // No alert — but the crossing is EXPLICIT: counted once in the return
+    // value (and raised as a deduped horizon snapshot), never silently dropped.
+    expect(result).toEqual({ alerts2m: 0, escalations5m: 0, expiredCount: 1 });
     expect(dispatchFCM).not.toHaveBeenCalled();
     expect(savedDocs["orders/ord_ancient"].posPendingAlert2mAt).toBeUndefined();
   });

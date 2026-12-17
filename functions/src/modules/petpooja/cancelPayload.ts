@@ -76,12 +76,55 @@ export interface PosCancelAck {
   clientOrderId: string;
   /** Echoed outlet code, "" when the vendor omits it. */
   restId: string;
+  /**
+   * Vendor error/refusal code preserved for audit when the body carried one
+   * (`errorCode` preferred over `code`), sanitized and bounded. Never a
+   * credentials value; kept so a refusal/non-OK answer is not discarded.
+   */
+  vendorCode?: string;
+  /**
+   * True when the body contradicts ITSELF deterministically (a success claim
+   * vetoed by a failure code/status, or a refusal carrying a success status).
+   * The caller routes these to `manual_required` + an immediate alert instead
+   * of burning the retry budget re-POSTing into the same contradiction.
+   */
+  contradictory?: boolean;
 }
 
 /** A non-empty string form of an echoed vendor field, or "" when absent. */
 function echoedField(value: any): string {
   if (value === null || value === undefined) return "";
   return String(value).trim();
+}
+
+/**
+ * A vendor token safe to interpolate into an audit message: control chars
+ * (CR/LF included) stripped, bounded to ~32 chars. Vendor echoes are
+ * untrusted text — they must not forge log lines or bloat the order doc.
+ */
+function sanitizedAckToken(value: any): string {
+  return String(value ?? "")
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, "")
+    .trim()
+    .slice(0, 32);
+}
+
+/**
+ * Leading-integer form of a vendor `code` field, or NaN when absent/non-numeric:
+ * `500`, `"500"`, `" 500 "` and `"409 Conflict"` all parse; `"GN_105"` does not.
+ */
+function leadingIntAckCode(value: any): number {
+  if (typeof value === "number") return Number.isFinite(value) ? value : Number.NaN;
+  if (typeof value === "string") {
+    const match = value.trim().match(/^-?\d+/);
+    return match ? Number.parseInt(match[0], 10) : Number.NaN;
+  }
+  return Number.NaN;
+}
+
+/** True when a vendor field is present (neither absent nor null). */
+function ackFieldPresent(value: any): boolean {
+  return value !== undefined && value !== null;
 }
 
 /**
@@ -94,6 +137,22 @@ function echoedField(value: any): string {
  * The echoed ids are carried out verbatim (empty when absent) so the caller can
  * bind the acknowledgement to the ticket it actually sent: the vendor echoes ids
  * without validating them, so `success:"1"` alone proves nothing.
+ *
+ * A success-claimed ack is still VETOED when it carries failure indicators —
+ * the same veto the KOT ack applies (`kotAckIdentityProblem` in orderPush.ts):
+ *   - ANY present `errorCode` whose trimmed value is not "", "0" or 0 — the
+ *     vendor's real codes are non-numeric (`"GN_105"`), so a numeric-only
+ *     check (`Number(...) >= 400`) silently let them through;
+ *   - a `code` that parses (numeric, numeric-string, or leading-integer
+ *     forms like `"409 Conflict"`) to >= 400;
+ *   - an ALLOWLIST on `status`: the documented cancel echo is `"-1"` (or no
+ *     status at all). Any other non-empty status — "success", "5", "0",
+ *     "rejected", "failure", … — contradicts the success claim.
+ * Vetoes (and the refusal-with-success-status case) are flagged
+ * `contradictory: true` so the caller parks them for a human immediately
+ * instead of retrying a deterministic contradiction. This reader neither
+ * requires nor trusts an echoed `clientOrderID` — identity proof stays with
+ * the caller, which never accepts the client echo as proof a ticket closed.
  */
 export function readPosCancelAck(body: any): PosCancelAck {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
@@ -110,6 +169,22 @@ export function readPosCancelAck(body: any): PosCancelAck {
   const posOrderId = echoedField(body.orderID);
   const clientOrderId = echoedField(body.clientOrderID);
   const restId = echoedField(body.restID);
+  // Preserve the vendor's refusal code in the ack rather than discarding it
+  // after building the message: `errorCode` is the real refusal channel (its
+  // codes are often non-numeric like "GN_105"), `code` is the fallback.
+  let vendorCode = "";
+  if (ackFieldPresent(body.errorCode)) {
+    const token = String(body.errorCode).trim();
+    if (token !== "" && token !== "0") vendorCode = sanitizedAckToken(body.errorCode);
+  }
+  if (!vendorCode && ackFieldPresent(body.code)) {
+    const token = String(body.code).trim();
+    if (token !== "" && token !== "0" && token !== "200") {
+      vendorCode = sanitizedAckToken(body.code);
+    }
+  }
+  const vendorCodeField = vendorCode ? { vendorCode } : {};
+  const statusKey = echoedField(body.status).toLowerCase();
   const negative =
     body.success === "0" || body.success === 0 || body.success === false;
   // Official update_order_status response signals success as success:"1"/1/true.
@@ -119,13 +194,15 @@ export function readPosCancelAck(body: any): PosCancelAck {
   // unacknowledged so the caller retries or parks instead of losing the ticket.
   const positive =
     body.success === "1" || body.success === 1 || body.success === true;
-  if (negative && body.status === "success") {
+  if (negative && statusKey === "success") {
     return {
       ok: false,
       message: "contradictory acknowledgement (refusal with a success status)",
       posOrderId,
       clientOrderId,
       restId,
+      ...vendorCodeField,
+      contradictory: true,
     };
   }
   if (negative)
@@ -135,6 +212,7 @@ export function readPosCancelAck(body: any): PosCancelAck {
       posOrderId,
       clientOrderId,
       restId,
+      ...vendorCodeField,
     };
   if (!positive) {
     return {
@@ -143,7 +221,59 @@ export function readPosCancelAck(body: any): PosCancelAck {
       posOrderId,
       clientOrderId,
       restId,
+      ...vendorCodeField,
     };
   }
-  return { ok: true, message, posOrderId, clientOrderId, restId };
+  // Failure-indicator veto (only a success-claimed ack is vetoed; a refusal
+  // keeps the handling above): a failure code or a contradictory status
+  // alongside the success flag proves nothing about this ticket.
+  //
+  // `errorCode` first, and as a PRESENCE check rather than a numeric one:
+  // the vendor's real error codes are strings like "GN_105", for which
+  // Number(...) is NaN and a >= 400 test silently passes. Only an absent /
+  // empty / zero errorCode is compatible with a success claim.
+  if (ackFieldPresent(body.errorCode)) {
+    const errorCodeToken = String(body.errorCode).trim();
+    if (errorCodeToken !== "" && errorCodeToken !== "0") {
+      return {
+        ok: false,
+        message: `contradictory acknowledgement (success flag with errorCode ${sanitizedAckToken(body.errorCode)})`,
+        posOrderId,
+        clientOrderId,
+        restId,
+        contradictory: true,
+      };
+    }
+  }
+  // `code` keeps the numeric threshold, extended to leading-integer forms
+  // ("409 Conflict") that a plain Number(...) also reads as NaN.
+  const numericCode = leadingIntAckCode(body.code);
+  if (Number.isFinite(numericCode) && numericCode >= 400) {
+    return {
+      ok: false,
+      message: `contradictory acknowledgement (success flag with code ${numericCode})`,
+      posOrderId,
+      clientOrderId,
+      restId,
+      ...vendorCodeField,
+      contradictory: true,
+    };
+  }
+  // Status ALLOWLIST: only the documented cancel echo ("-1", or no status)
+  // may accompany a success claim. Every other non-empty status — alphabetic
+  // ("success"/"error"/"failed"/"rejected"/"failure") or numeric ("5", "0")
+  // — is a contradiction, not an acceptance.
+  const statusToken = echoedField(body.status);
+  if (statusToken !== "" && statusToken !== "-1") {
+    return {
+      ok: false,
+      message: `contradictory acknowledgement (success flag with status "${sanitizedAckToken(body.status)}")`,
+      posOrderId,
+      clientOrderId,
+      restId,
+      ...vendorCodeField,
+      contradictory: true,
+    };
+  }
+  return { ok: true, message, posOrderId, clientOrderId, restId, ...vendorCodeField };
 }

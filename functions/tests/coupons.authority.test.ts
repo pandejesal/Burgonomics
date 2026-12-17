@@ -354,7 +354,10 @@ describe("calculateOrderPricing uses the authority", () => {
     });
     expect(pricing.foodSubtotal).toBe(400);
     expect(pricing.discount).toBe(40);
-    expect(pricing.grandTotal).toBe(400 - 40 + pricing.packagingFee);
+    // Exclusive: net food 360 (pre-GST) + 18.00 food GST + packaging + 0.75.
+    expect(pricing.foodGst).toBe(18);
+    expect(pricing.packagingGst).toBe(0.75);
+    expect(pricing.grandTotal).toBe(360 + 18 + pricing.packagingFee + 0.75);
   });
 
   it("applies NO discount for an expired coupon", async () => {

@@ -171,19 +171,24 @@ function vendorSnapshotInStock() {
 }
 
 let prevMock: boolean;
+let prevStockPushEnabled: boolean;
 
 beforeEach(() => {
   for (const key of Object.keys(savedDocs)) delete savedDocs[key];
   writeLog.length = 0;
   prevMock = config.mock.petpoojaPos;
+  prevStockPushEnabled = config.petpooja.stockPushEnabled;
   // Mock mode keeps the POS delisting pass out of this file: this test is
   // about the pending-divergence stock fence only.
   config.mock.petpoojaPos = true;
+  // #16: the divergence fence only exists with outbound stock push enabled.
+  config.petpooja.stockPushEnabled = true;
   savedDocs[`branches/${BRANCH}`] = { petpoojaStoreId: "31z58ciw0h" };
 });
 
 afterEach(() => {
   config.mock.petpoojaPos = prevMock;
+  config.petpooja.stockPushEnabled = prevStockPushEnabled;
 });
 
 describe("regression — staff 86 vs pending POS divergence", () => {

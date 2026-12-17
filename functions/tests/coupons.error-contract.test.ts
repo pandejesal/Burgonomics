@@ -327,3 +327,96 @@ describe("coupon error contract — every failure carries a client-understood co
     expect(body.error).toBe("denied");
   });
 });
+
+// Quote branch resolution is store-first: when the client sends a storeId,
+// the store's linked branch is authoritative and a disagreeing claimed
+// branchId is ignored — no wrong-outlet discount preview. The explicit
+// branchId is only a fallback when NO storeId was sent, and an unlinked
+// store degrades to brand-wide (branch-scoped codes refuse, global codes
+// still quote).
+describe("coupon quote — storeId wins over a disagreeing branchId", () => {
+  const couponDoc = (code: string, branchScope: "all" | string[]) => ({
+    code,
+    title: code,
+    discountType: "percent",
+    value: 10,
+    maxDiscount: null,
+    minOrder: 0,
+    validFromMs: null,
+    validToMs: null,
+    perCustomerLimit: null,
+    totalCap: null,
+    branchScope,
+    customerScope: null,
+    active: true,
+    createdBy: "brand_uid",
+    createdAtMs: 1_700_000_000_000,
+  });
+
+  function seedQuoteFixtures() {
+    store.set("stores/store_a", { partnerBranchId: "branch_a" });
+    store.set("coupons/ONLY_A", couponDoc("ONLY_A", ["branch_a"]));
+    store.set("coupons/ONLY_B", couponDoc("ONLY_B", ["branch_b"]));
+    store.set("coupons/GLOBAL_ALL", couponDoc("GLOBAL_ALL", "all"));
+  }
+
+  async function quote(body: Record<string, unknown>) {
+    const { res, read } = fakeResponse();
+    await handleCouponQuote(
+      { body: { items: [{ productId: "p1", quantity: 1 }], ...body }, user: { uid: "cust_1" } } as any,
+      res
+    );
+    return read();
+  }
+
+  it("refuses another outlet's scoped code when storeId+branchId disagree (store wins)", async () => {
+    seedQuoteFixtures();
+    const { status, body } = await quote({
+      code: "ONLY_B",
+      branchId: "branch_b",
+      storeId: "store_a",
+    });
+    expect(status).toBe(200);
+    expect(body.valid).toBe(false);
+    expect(body.reason).toBe("COUPON_BRANCH_MISMATCH");
+  });
+
+  it("quotes the store's own scoped code despite the disagreeing branchId", async () => {
+    seedQuoteFixtures();
+    const { status, body } = await quote({
+      code: "ONLY_A",
+      branchId: "branch_b",
+      storeId: "store_a",
+    });
+    expect(status).toBe(200);
+    expect(body.valid).toBe(true);
+    expect(body.discount).toBe(50);
+  });
+
+  it("falls back to the explicit branchId only when no storeId was sent", async () => {
+    seedQuoteFixtures();
+    const { status, body } = await quote({ code: "ONLY_B", branchId: "branch_b" });
+    expect(status).toBe(200);
+    expect(body.valid).toBe(true);
+    expect(body.discount).toBe(50);
+  });
+
+  it("an unlinked store degrades to brand-wide and never falls back to the claimed branch", async () => {
+    seedQuoteFixtures();
+    const scoped = await quote({
+      code: "ONLY_B",
+      branchId: "branch_b",
+      storeId: "store_never_linked",
+    });
+    expect(scoped.body.valid).toBe(false);
+    expect(scoped.body.reason).toBe("COUPON_BRANCH_MISMATCH");
+
+    const global = await quote({
+      code: "GLOBAL_ALL",
+      branchId: "branch_b",
+      storeId: "store_never_linked",
+    });
+    expect(global.body.valid).toBe(true);
+    expect(global.body.discount).toBe(50);
+  });
+});

@@ -15,7 +15,19 @@ export interface PetpoojaWebhookAuditEntry {
    * Recording it as `error` would lose the distinction between "nothing worked"
    * and "some SKUs are now wrong", which is the row ops actually has to act on.
    */
-  outcome: "ok" | "error" | "partial";
+  outcome:
+    | "ok"
+    | "error"
+    | "partial"
+    // Order-webhook detailed outcomes (#18): recorded verbatim so a parked,
+    // replay-suppressed or terminal-conflicting callback never reads as a
+    // plain success in the audit trail. `applied` maps to `ok` at the route;
+    // these carry the honest non-applied verdicts.
+    | "parked"
+    | "replay_ignored"
+    | "untrusted_parked"
+    | "terminal_conflict"
+    | "ignored";
   /** Petpooja's outlet id (rest_id) — never a customer field. */
   restId?: string | null;
   /**
@@ -38,6 +50,12 @@ export interface PetpoojaWebhookAuditEntry {
   partial?: string | null;
   /** Handler error text (already a system message, capped defensively). */
   detail?: string;
+  /**
+   * Detailed handler event for the order webhook (e.g. `applied`, `parked`,
+   * `lookup_unavailable`, `park_failed`). Persisted alongside `outcome` when
+   * supplied so ops can group rows by the precise verdict; capped defensively.
+   */
+  event?: string | null;
 }
 
 /**
@@ -54,6 +72,20 @@ export interface PetpoojaWebhookAuditEntry {
  * `restId: "31z58ciw0h"` — leaving inbound calls unattributable to an outlet.
  * Returns null for a malformed body or an absent/unusable id; never throws.
  */
+/**
+ * Shared restID normalisation: a finite number stringifies, a string trims,
+ * anything else (absent, nullish, non-finite, boolean/object) is empty.
+ * Middleware extraction, the order/stock handlers and
+ * `resolveBranchIdForRestId` must all agree on this, otherwise a numeric
+ * restID authenticates at the gate and then parks as "unlinked outlet" in
+ * the handler (the branch lookup only accepts strings).
+ */
+export function normalizePetpoojaRestId(value: unknown): string {
+  if (typeof value === "number") return Number.isFinite(value) ? String(value).trim() : "";
+  if (typeof value === "string") return value.trim();
+  return "";
+}
+
 export type PetpoojaRestIdExtraction = {
   /** Canonical outlet id, or null when the payload names none. */
   restId: string | null;
@@ -89,15 +121,7 @@ export function extractPetpoojaRestIdDetailed(payload: unknown): PetpoojaRestIdE
   ] as const;
   const seen: string[] = [];
   for (const key of keys) {
-    const value = p[key];
-    const text =
-      typeof value === "number"
-        ? Number.isFinite(value)
-          ? String(value)
-          : ""
-        : typeof value === "string"
-          ? value.trim()
-          : "";
+    const text = normalizePetpoojaRestId(p[key]);
     if (text) seen.push(text);
   }
   const unique = [...new Set(seen)];
@@ -107,6 +131,47 @@ export function extractPetpoojaRestIdDetailed(payload: unknown): PetpoojaRestIdE
 
 export function extractPetpoojaWebhookRestId(payload: unknown): string | null {
   return extractPetpoojaRestIdDetailed(payload).restId;
+}
+
+/**
+ * Shape test for the ONE documented credential-less request: Get Store Status,
+ * a bare `{"restID":"xxxx"}` with no status key and no order reference.
+ *
+ * Shared by the auth gate (`verifyPetpoojaAuth`) and the replay guard: the
+ * auth gate admits it credential-less, and the replay guard must skip it by
+ * SHAPE regardless of the authenticated flag — an authenticated bare poll is
+ * the same read-only request and must not be deduped into a 409 on repeat.
+ * Lives in this leaf module so neither consumer needs a circular import.
+ *
+ * Deliberately EXCLUDES anything carrying an order reference or a status key:
+ * an order callback with no status key is still an order event. Stock-toggle
+ * keys (`item_id`/`in_stock`/…) also disqualify: a stock body carries no
+ * status/order key, and treating it as this read-only poll would exempt a
+ * mutating 86 toggle from replay dedup on the stock route.
+ */
+export function looksLikePetpoojaStoreStatusRead(body: any): boolean {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return false;
+  const restId = normalizePetpoojaRestId(
+    body.rest_id ?? body.restId ?? body.restID ?? body.restaurantid
+  );
+  if (!restId) return false;
+  const hasStatusKey =
+    body.status !== undefined ||
+    body.store_status !== undefined ||
+    body.storeStatus !== undefined ||
+    body.order_status !== undefined ||
+    body.orderStatus !== undefined;
+  if (hasStatusKey) return false;
+  const hasStockKey =
+    body.item_id !== undefined ||
+    body.itemID !== undefined ||
+    body.itemId !== undefined ||
+    body.in_stock !== undefined ||
+    body.inStock !== undefined;
+  if (hasStockKey) return false;
+  const orderRef =
+    body.orderID ?? body.order_id ?? body.clientOrderID ?? body.client_order_id ?? body.petpooja_order_id;
+  return orderRef === undefined || orderRef === null || orderRef === "";
 }
 
 /**
@@ -142,6 +207,7 @@ export async function auditPetpoojaWebhook(entry: PetpoojaWebhookAuditEntry): Pr
       itemId: entry.itemId ?? null,
       ...(entry.itemCount !== undefined ? { itemCount: entry.itemCount } : {}),
       ...(entry.partial ? { partial: String(entry.partial).slice(0, 32) } : {}),
+      ...(entry.event ? { event: String(entry.event).slice(0, 64) } : {}),
       detail: entry.detail ? String(entry.detail).slice(0, 500) : null,
       receivedAt: FieldValue.serverTimestamp(),
     });

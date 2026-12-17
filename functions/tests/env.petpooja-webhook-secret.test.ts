@@ -21,6 +21,10 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 
 /** Core-path secrets with no off switch (payments + delivery OTP). */
 const CORE: Record<string, string> = {
+  // A determinable, non-sentinel project: declared staging/production boots
+  // now refuse an undeterminable project identity, and these cases mean
+  // "secrets only" — every pass below would otherwise die on the identity lock.
+  GCLOUD_PROJECT: "unit-project",
   RAZORPAY_KEY_ID: "rzp_live_unit_only",
   RAZORPAY_KEY_SECRET: "unit-only",
   RAZORPAY_WEBHOOK_SECRET: "unit-only",
@@ -124,6 +128,38 @@ describe("petpooja inbound secret: enabled production boot needs PETPOOJA_WEBHOO
       { BURGONOMICS_ENV: "production", PETPOOJA_WEBHOOK_SECRET: "   " },
       (env) => {
         expect(() => env.assertProductionKeys()).toThrow(/PETPOOJA_WEBHOOK_SECRET/);
+      }
+    );
+  });
+
+  it("a whitespace-only outbound credential is unset, not a secret", async () => {
+    await inFreshEnv(
+      { BURGONOMICS_ENV: "production", PETPOOJA_APP_KEY: "   " },
+      (env) => {
+        expect(env.config.petpooja.appKey).toBe("");
+        expect(() => env.assertProductionKeys()).toThrow(/PETPOOJA_APP_KEY/);
+      }
+    );
+  });
+
+  it("padded outbound credentials are trimmed at parse time and boot clean", async () => {
+    await inFreshEnv(
+      {
+        BURGONOMICS_ENV: "production",
+        PETPOOJA_WEBHOOK_SECRET: "unit_pp_inbound_token",
+        PETPOOJA_APP_KEY: "  unit-only  ",
+        PETPOOJA_APP_SECRET: "  unit-only  ",
+        PETPOOJA_ACCESS_TOKEN: "  unit-only  ",
+        PETPOOJA_MENU_URL: "https://pos.example.test/V1/menu",
+        PETPOOJA_ORDER_URL: "https://pos.example.test/V1/order",
+        PETPOOJA_CANCEL_URL: "https://pos.example.test/V1/cancel",
+        PETPOOJA_CALLBACK_URL: "https://api.example.test/petpooja/webhook",
+      },
+      (env) => {
+        expect(env.config.petpooja.appKey).toBe("unit-only");
+        expect(env.config.petpooja.appSecret).toBe("unit-only");
+        expect(env.config.petpooja.accessToken).toBe("unit-only");
+        expect(() => env.assertProductionKeys()).not.toThrow();
       }
     );
   });

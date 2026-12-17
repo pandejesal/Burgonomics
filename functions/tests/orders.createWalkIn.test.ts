@@ -56,7 +56,9 @@ vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appChec
 
 import { createWalkIn, createWalkInSchema } from "../src/modules/orders/createWalkIn";
 
-const input = () => ({ requestId: "request-123", branchId: "b1", orderType: "dinein" as const, tender: "cash" as const, items: [{ productId: "p1", quantity: 1 }], expectedTotalPaise: 10000 });
+// Exclusive GST (owner decision 2026-12-16): the ₹100 menu price is PRE-GST,
+// so a dine-in counter bill (no packaging) is ₹100 + 5% GST = ₹105 (10500p).
+const input = () => ({ requestId: "request-123", branchId: "b1", orderType: "dinein" as const, tender: "cash" as const, items: [{ productId: "p1", quantity: 1 }], expectedTotalPaise: 10500 });
 const orders = () => Object.entries(state.docs).filter(([path]) => path.startsWith("orders/"));
 const create = (body = input()) => createWalkIn("staff", body);
 
@@ -114,7 +116,8 @@ describe("walk-in creation", () => {
     }
   });
   it("returns price changed with authoritative totals without writing", async () => {
-    await expect(create({ ...input(), expectedTotalPaise: 1 })).rejects.toMatchObject({ statusCode: 409, code: "PRICE_CHANGED", totals: { grandTotal: 100 } });
+    // Exclusive GST: ₹100 pre-GST food + ₹5 GST = ₹105.
+    await expect(create({ ...input(), expectedTotalPaise: 1 })).rejects.toMatchObject({ statusCode: 409, code: "PRICE_CHANGED", totals: { grandTotal: 105, foodGst: 5, gst: 5, taxModel: "exclusive" } });
     expect(orders()).toHaveLength(0);
   });
   it("replays the original receipt without repricing and rejects changed payload", async () => {
@@ -184,9 +187,9 @@ describe("walk-in creation", () => {
     expect(order.paymentMethod).toBe("upi");
     expect(order.customerId).toBe("cust_walkin");
     expect(order.walkInActorUid).toBe("staff");
-    expect(order.counterUpiCollectedPaise).toBe(10_000);
+    expect(order.counterUpiCollectedPaise).toBe(10_500);
     expect(order.receiptEvidence).toMatchObject({
-      kind: "counter_upi", paise: 10_000, by: "server",
+      kind: "counter_upi", paise: 10_500, by: "server",
     });
     expect(order.receiptEvidence.stampedAtMs).toBeGreaterThanOrEqual(before);
     expect(order.settlementEffectiveAtMs).toBeGreaterThanOrEqual(before);

@@ -171,6 +171,7 @@ import { handlePetpoojaWebhook } from "../src/modules/petpooja/item86ingSync";
 const trusted = { authenticated: true };
 
 const seedOrder = (id: string, extra: Record<string, any> = {}) => {
+  savedDocs["branches/branch_t1"] = { petpoojaStoreId: "31z58ciw0h", name: "HL Road" };
   savedDocs["orders/" + id] = {
     id,
     branchId: "branch_t1",
@@ -199,7 +200,7 @@ describe("Petpooja status webhook - a callback with no status field", () => {
 
   it("does not write undefined when the payload omits both status fields", async () => {
     seedOrder("ord_null_status");
-    await handlePetpoojaWebhook({ order_id: "ord_null_status" }, trusted);
+    await handlePetpoojaWebhook({ restID: "31z58ciw0h", order_id: "ord_null_status" }, trusted);
 
     const write = lastOrderWrite("ord_null_status");
     expect(write).toBeDefined();
@@ -212,7 +213,7 @@ describe("Petpooja status webhook - a callback with no status field", () => {
   it("does not write undefined when both status fields are empty strings", async () => {
     seedOrder("ord_empty_status");
     await handlePetpoojaWebhook(
-      { order_id: "ord_empty_status", order_status: "" },
+      { restID: "31z58ciw0h", order_id: "ord_empty_status", order_status: "" },
       trusted
     );
 
@@ -224,7 +225,7 @@ describe("Petpooja status webhook - a callback with no status field", () => {
   it("records the event id so a redelivery converges instead of 500-looping", async () => {
     seedOrder("ord_null_status_evt");
     await handlePetpoojaWebhook(
-      { order_id: "ord_null_status_evt", id: "evt_missing_status" },
+      { restID: "31z58ciw0h", order_id: "ord_null_status_evt", id: "evt_missing_status" },
       trusted
     );
 
@@ -235,19 +236,19 @@ describe("Petpooja status webhook - a callback with no status field", () => {
 
   it("preserves the raw status verbatim when one IS supplied (number)", async () => {
     seedOrder("ord_num_status");
-    await handlePetpoojaWebhook({ order_id: "ord_num_status", status: 5 }, trusted);
+    await handlePetpoojaWebhook({ restID: "31z58ciw0h", order_id: "ord_num_status", status: 5 }, trusted);
     expect(savedDocs["orders/ord_num_status"].petpoojaKitchenStatus).toBe(5);
   });
 
   it("preserves the raw status verbatim when one IS supplied (string)", async () => {
     seedOrder("ord_str_status");
-    await handlePetpoojaWebhook({ order_id: "ord_str_status", status: "ready" }, trusted);
+    await handlePetpoojaWebhook({ restID: "31z58ciw0h", order_id: "ord_str_status", status: "ready" }, trusted);
     expect(savedDocs["orders/ord_str_status"].petpoojaKitchenStatus).toBe("ready");
   });
 
   it("keeps a 0 status (falsy but real) instead of collapsing it to null", async () => {
     seedOrder("ord_zero_status");
-    await handlePetpoojaWebhook({ order_id: "ord_zero_status", status: 0 }, trusted);
+    await handlePetpoojaWebhook({ restID: "31z58ciw0h", order_id: "ord_zero_status", status: 0 }, trusted);
     const write = lastOrderWrite("ord_zero_status");
     expect(write).toBeDefined();
     expect(write.data.petpoojaKitchenStatus).toBe(0);
@@ -256,7 +257,7 @@ describe("Petpooja status webhook - a callback with no status field", () => {
   it("never writes a nested undefined anywhere in the merged order payload", async () => {
     seedOrder("ord_deep_scan");
     await handlePetpoojaWebhook(
-      { order_id: "ord_deep_scan", orderID: "ord_deep_scan", cancel_reason: undefined },
+      { restID: "31z58ciw0h", order_id: "ord_deep_scan", orderID: "ord_deep_scan", cancel_reason: undefined },
       trusted
     );
     const write = lastOrderWrite("ord_deep_scan");

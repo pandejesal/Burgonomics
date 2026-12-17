@@ -71,6 +71,7 @@ beforeEach(() => {
 
 describe("walk-in split duplicate lines", () => {
   it("merges identical product+notes lines into one priced kitchen line", async () => {
+    // Exclusive GST: 3 × ₹100 pre-GST = ₹300 food + 5% GST (₹15) = ₹315.
     const receipt = await createWalkIn("staff", {
       requestId: "req-merge",
       branchId: "b1",
@@ -80,12 +81,14 @@ describe("walk-in split duplicate lines", () => {
         { productId: "p1", quantity: 1 },
         { productId: "p1", quantity: 2 },
       ],
-      expectedTotalPaise: 30000,
+      expectedTotalPaise: 31500,
     });
     const order = state.docs[`orders/${receipt.orderId}`];
     expect(order.items).toHaveLength(1);
     expect(order.items[0]).toMatchObject({ productId: "p1", quantity: 3 });
-    expect(receipt.totals.split.totalAmountPaise).toBe(30000);
+    expect(receipt.totals.split.totalAmountPaise).toBe(31500);
+    expect(receipt.totals.foodSubtotal).toBe(300);
+    expect(receipt.totals.foodGst).toBe(15);
   });
 
   it("keeps same-product lines with different notes as separate lines", async () => {
@@ -98,7 +101,7 @@ describe("walk-in split duplicate lines", () => {
         { productId: "p1", quantity: 1, notes: "no onion" },
         { productId: "p1", quantity: 2 },
       ],
-      expectedTotalPaise: 30000,
+      expectedTotalPaise: 31500,
     });
     const order = state.docs[`orders/${receipt.orderId}`];
     expect(order.items).toHaveLength(2);
@@ -115,7 +118,9 @@ describe("walk-in split duplicate lines", () => {
           { productId: "p1", quantity: 60 },
           { productId: "p1", quantity: 60 },
         ],
-        expectedTotalPaise: 1200000,
+        // Irrelevant: the merged 120 exceeds the 1–99 cap and is refused BEFORE
+        // pricing. Kept as the pre-GST ×5% figure the bill would have been.
+        expectedTotalPaise: 1260000,
       })
     ).rejects.toMatchObject({ statusCode: 400, code: "INVALID_INPUT" });
     expect(orders()).toHaveLength(0);
@@ -130,7 +135,7 @@ describe("walk-in replay vs branch doc", () => {
       orderType: "dinein" as const,
       tender: "cash" as const,
       items: [{ productId: "p1", quantity: 1 }],
-      expectedTotalPaise: 10000,
+      expectedTotalPaise: 10500,
     };
     const first = await createWalkIn("staff", body);
     delete state.docs["branches/b1"];
@@ -148,7 +153,7 @@ describe("walk-in replay vs branch doc", () => {
         orderType: "dinein" as const,
         tender: "cash" as const,
         items: [{ productId: "p1", quantity: 1 }],
-        expectedTotalPaise: 10000,
+        expectedTotalPaise: 10500,
       })
     ).rejects.toMatchObject({ statusCode: 503, code: "BRANCH_UNAVAILABLE" });
     expect(orders()).toHaveLength(0);

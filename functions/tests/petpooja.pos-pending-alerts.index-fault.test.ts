@@ -118,8 +118,11 @@ describe("POS pending alerts — index-fault visibility", () => {
     // The healthy status still alerted staff while `processing` was broken.
     expect(result).toEqual({ alerts2m: 0, escalations5m: 1 });
     expect(vi.mocked(dispatchFCM)).toHaveBeenCalled();
-    // All five statuses were attempted — the fault never escaped the loop.
-    expect(state.scanned).toEqual(STATUSES);
+    // Every status was attempted — the fault never escaped the loop. (Each
+    // healthy status reads twice: newest-first page + missing-`createdAt` sweep,
+    // so the set of scanned statuses is what proves coverage.)
+    expect(new Set(state.scanned)).toEqual(new Set(STATUSES));
+    expect(state.scanned[0]).toBe("pending_retry");
 
     const snapshotCalls = vi.mocked(captureErrorSnapshot).mock.calls;
     expect(snapshotCalls).toHaveLength(1);
@@ -152,7 +155,7 @@ describe("POS pending alerts — index-fault visibility", () => {
     const result = await posPendingAlertsWorker();
 
     expect(result).toEqual({ alerts2m: 0, escalations5m: 1 });
-    expect(state.scanned).toEqual(STATUSES);
+    expect(new Set(state.scanned)).toEqual(new Set(STATUSES));
     expect(captureErrorSnapshot).not.toHaveBeenCalled();
     const errorLog = vi
       .mocked(logger.error)

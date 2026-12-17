@@ -99,13 +99,16 @@ function seed(productExtra: Record<string, any> = {}) {
   h.docs.set("stores/s1", { partnerBranchId: "branch_a" });
 }
 
-/** 100 food + 15 packaging, no discount. */
+/**
+ * Exclusive GST (owner decision 2026-12-16): ₹100 pre-GST food + ₹15 packaging
+ * + 5% GST on each leg (₹5 + ₹0.75) = ₹120.75 (12075 paise), no discount.
+ */
 const baseInput = (extra: Record<string, any> = {}) => ({
   orderId: ORDER,
   storeId: "s1",
   orderType: "takeaway" as const,
   items: [{ productId: "p1", quantity: 1 }],
-  expectedTotalPaise: 11500,
+  expectedTotalPaise: 12075,
   ...extra,
 });
 

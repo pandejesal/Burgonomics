@@ -125,13 +125,13 @@ function seed(overrides: Record<string, any> = {}) {
   h.docs.set("stores/s1", { partnerBranchId: "branch_a" });
 }
 
-/** 100 food + 15 packaging; GST is included in the menu price. */
+/** 100 food (pre-GST) + 5 food GST + 15 packaging + 0.75 packaging GST = 120.75. */
 const baseInput = (extra: Record<string, any> = {}) => ({
   orderId: ORDER,
   storeId: "s1",
   orderType: "takeaway" as const,
   items: [{ productId: "p1", quantity: 1 }],
-  expectedTotalPaise: 11500,
+  expectedTotalPaise: 12075,
   ...extra,
 });
 
@@ -284,12 +284,13 @@ function expectFullCustomerCashShape(
     loyaltyDiscount: 0,
     split: { totalAmountPaise: Math.round(expected.grandTotal * 100) },
   });
-  // Customer's price summary is subtotal - discounts + packing + delivery.
-  // GST is inclusive (informational only), so it must not be added again.
+  // Customer's price summary (exclusive GST): subtotal - discounts + taxes
+  // (added at checkout on food + packing) + packing + delivery.
   expect(
     doc.totals.subtotal -
       doc.totals.itemDiscount -
       doc.totals.promoDiscount +
+      doc.totals.taxes +
       doc.totals.packingFee +
       doc.totals.deliveryFee,
   ).toBeCloseTo(doc.totals.grandTotal, 2);
@@ -306,8 +307,8 @@ describe("COD order creation — the server owns the money", () => {
       replayed: false,
       paymentMethod: "cod",
       paymentChannel: "cash",
-      cashDuePaise: 11500,
-      totals: { foodSubtotal: 100, packagingFee: 15, grandTotal: 115 },
+      cashDuePaise: 12075,
+      totals: { foodSubtotal: 100, packagingFee: 15, grandTotal: 120.75 },
     });
     expect(doc).toMatchObject({
       customerId: CUSTOMER,
@@ -320,14 +321,20 @@ describe("COD order creation — the server owns the money", () => {
       payment: { method: "cod", status: "pending" },
       // THE marker every cash-aware reader keys on.
       paymentChannel: "cash",
-      cashDuePaise: 11500,
+      // KOT durability: the pending_retry queue is stamped in the SAME
+      // commit as the create, so the retry worker sees this order even if
+      // the on-create inline push is refused (disabled bridge), crashes,
+      // or fails its claim.
+      petpoojaStatus: "pending_retry",
+      petpoojaSyncStatus: "pending_retry",
+      cashDuePaise: 12075,
       // Flat mirrors the Partner lists/reports read without normalising.
       subtotal: 100,
-      tax: 4.76,
+      tax: 5.75,
       deliveryFee: 0,
-      total: 115,
-      pricing: { grandTotal: 115 },
-      totals: { grandTotal: 115 },
+      total: 120.75,
+      pricing: { grandTotal: 120.75 },
+      totals: { grandTotal: 120.75 },
       items: [expect.objectContaining({ productId: "p1", price: 100, quantity: 1 })],
     });
     // No gateway shape may ever appear on a cash order.
@@ -342,7 +349,7 @@ describe("COD order creation — the server owns the money", () => {
     ).rejects.toMatchObject({
       statusCode: 409,
       code: "PRICE_CHANGED",
-      totals: { grandTotal: 115 },
+      totals: { grandTotal: 120.75 },
     });
     expect(h.docs.has(`orders/${ORDER}`)).toBe(false);
   });
@@ -362,9 +369,9 @@ describe("COD order creation — the server owns the money", () => {
     h.docs.set("products/p1", { ...h.docs.get("products/p1"), price: 250 });
     await expect(createCashOrder(CUSTOMER, baseInput())).rejects.toMatchObject({
       code: "PRICE_CHANGED",
-      totals: { grandTotal: 265 },
+      totals: { grandTotal: 278.25 },
     });
-    const receipt = await createCashOrder(CUSTOMER, baseInput({ expectedTotalPaise: 26500 }));
+    const receipt = await createCashOrder(CUSTOMER, baseInput({ expectedTotalPaise: 27825 }));
     expect(receipt.totals.foodSubtotal).toBe(250);
   });
 
@@ -423,7 +430,7 @@ describe("customer-readable document shape for server-created cash orders", () =
       status: { code: "PLACED", label: "Order placed", kind: "upcoming", terminal: false },
       payment: { method: "cod", label: "Pay at Store", status: "pending" },
       items: [expect.objectContaining({ productId: "p1", price: 100, quantity: 1 })],
-      totals: expect.objectContaining({ grandTotal: 115 }),
+      totals: expect.objectContaining({ grandTotal: 120.75 }),
     });
     // A Firestore serverTimestamp becomes a Timestamp object on read; the
     // customer history filter only accepts an ISO string. The paid path writes
@@ -469,8 +476,8 @@ describe("F8 — full Customer-read field parity for server-created cash orders"
     expectFullCustomerCashShape(doc, {
       deliveryFee: 0,
       promoDiscount: 0,
-      taxes: 4.76,
-      grandTotal: 115,
+      taxes: 5.75,
+      grandTotal: 120.75,
     });
     expect(doc.store).toMatchObject({ id: "s1", name: "Surat Adajan" });
     expect(typeof doc.placedAt).toBe("string");
@@ -486,8 +493,10 @@ describe("F8 — full Customer-read field parity for server-created cash orders"
     const deliveryTotals = {
       ...placed.totals,
       deliveryFee: 50,
-      grandTotal: 165,
-      split: { ...placed.totals.split, totalAmountPaise: 16500 },
+      // Exclusive re-stamp of the placed takeaway bill as a delivery: the
+      // placed taxes (5.75 on food+packing) carry over, delivery adds 50.
+      grandTotal: 170.75,
+      split: { ...placed.totals.split, totalAmountPaise: 17075 },
     };
     h.docs.set(`orders/${ORDER}`, {
       ...placed,
@@ -498,8 +507,8 @@ describe("F8 — full Customer-read field parity for server-created cash orders"
       deliveryAddress: address,
       deliveryQuoteId: "dfq_cash_1",
       deliveryFee: 50,
-      total: 165,
-      cashDuePaise: 16500,
+      total: 170.75,
+      cashDuePaise: 17075,
       totals: deliveryTotals,
       pricing: { ...placed.pricing, ...deliveryTotals },
     });
@@ -507,8 +516,8 @@ describe("F8 — full Customer-read field parity for server-created cash orders"
     expectFullCustomerCashShape(doc, {
       deliveryFee: 50,
       promoDiscount: 0,
-      taxes: 4.76,
-      grandTotal: 165,
+      taxes: 5.75,
+      grandTotal: 170.75,
     });
     expect(doc.address).toMatchObject(address);
     expect(doc.deliveryAddress).toMatchObject(address);
@@ -536,15 +545,16 @@ describe("F8 — full Customer-read field parity for server-created cash orders"
         store: STORE_SNAPSHOT,
         couponCode: "SAVE10",
         promo: { code: "SAVE10", discount: 10 },
-        expectedTotalPaise: 10500,
+        expectedTotalPaise: 11025,
       }),
     );
     const doc = h.docs.get(`orders/${ORDER}`);
     expectFullCustomerCashShape(doc, {
       deliveryFee: 0,
       promoDiscount: 10,
-      taxes: 4.29,
-      grandTotal: 105,
+      // Net food 90 (pre-GST): taxes = 4.50 food GST + 0.75 packaging GST.
+      taxes: 5.25,
+      grandTotal: 110.25,
     });
     expect(doc.promo).toMatchObject({ code: "SAVE10", discount: 10 });
   });
@@ -564,7 +574,7 @@ describe("per-branch COD switch and ceiling", () => {
   it("keeps an explicitly enabled branch working", async () => {
     seed({ cashOnDelivery: { enabled: true, maxOrderValuePaise: 500000 } });
     const receipt = await createCashOrder(CUSTOMER, baseInput());
-    expect(receipt).toMatchObject({ orderId: ORDER, paymentChannel: "cash", cashDuePaise: 11500 });
+    expect(receipt).toMatchObject({ orderId: ORDER, paymentChannel: "cash", cashDuePaise: 12075 });
   });
 
   it("refuses when the branch has switched COD off", async () => {
@@ -606,7 +616,7 @@ describe("idempotency and ownership", () => {
   it("refuses the same order id for a different basket", async () => {
     await createCashOrder(CUSTOMER, baseInput());
     await expect(
-      createCashOrder(CUSTOMER, baseInput({ items: [{ productId: "p1", quantity: 2 }], expectedTotalPaise: 23000 }))
+      createCashOrder(CUSTOMER, baseInput({ items: [{ productId: "p1", quantity: 2 }], expectedTotalPaise: 22575 }))
     ).rejects.toMatchObject({ statusCode: 409, code: "IDEMPOTENCY_CONFLICT" });
   });
 
@@ -622,11 +632,11 @@ describe("idempotency and ownership", () => {
 
   it("rejects a non-zero tip explicitly instead of persisting it unpriced", async () => {
     await expect(
-      createCashOrder(CUSTOMER, baseInput({ tipAmount: 10, expectedTotalPaise: 12500 }))
+      createCashOrder(CUSTOMER, baseInput({ tipAmount: 10, expectedTotalPaise: 13075 }))
     ).rejects.toMatchObject({ statusCode: 422, code: "TIP_UNSUPPORTED" });
     expect(h.docs.has(`orders/${ORDER}`)).toBe(false);
     const receipt = await createCashOrder(CUSTOMER, baseInput({ tipAmount: 0 }));
-    expect(receipt.cashDuePaise).toBe(11500);
+    expect(receipt.cashDuePaise).toBe(12075);
     expect(h.docs.get(`orders/${ORDER}`).tipAmount).toBe(0);
   });
 
@@ -652,7 +662,7 @@ describe("delivery COD is refused at launch even with a legacy-ready branch", ()
       address: { lat: 21.2, lng: 72.8, city: "Surat" },
       deliveryAddress: { lat: 21.2, lng: 72.8, city: "Surat" },
       deliveryQuoteId: "dfq_cash_1",
-      expectedTotalPaise: 16500,
+      expectedTotalPaise: 17075,
       ...extra,
     });
 
@@ -728,7 +738,7 @@ describe("delivery cash address authority", () => {
         baseInput({
           orderType: "delivery",
           deliveryQuoteId: "dfq_no_address",
-          expectedTotalPaise: 16500,
+          expectedTotalPaise: 17075,
           address: { lat: 21.2, lng: 72.8 },
         })
       )
@@ -750,7 +760,7 @@ describe("delivery cash address authority", () => {
           address: { lat: 23.0338, lng: 72.5262, city: "Ahmedabad" },
           deliveryAddress: { lat: 23.0338, lng: 72.5262, city: "Ahmedabad" },
           deliveryQuoteId: "dfq_mismatch",
-          expectedTotalPaise: 16500,
+          expectedTotalPaise: 17075,
         })
       )
     ).rejects.toMatchObject({

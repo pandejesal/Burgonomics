@@ -75,7 +75,7 @@ const PETPOOJA_URL_KEYS = [
   "PETPOOJA_CALLBACK_URL",
 ];
 
-const ISOLATED_KEYS = [...SECRET_KEYS, ...PETPOOJA_URL_KEYS];
+const ISOLATED_KEYS = [...SECRET_KEYS, ...PETPOOJA_URL_KEYS, "GCLOUD_PROJECT"];
 
 let savedEnv: Record<string, string | undefined> = {};
 let savedNodeEnv: string | undefined;
@@ -152,6 +152,12 @@ describe("fail-closed boot on empty env", () => {
     process.env.PETPOOJA_ORDER_URL = "https://pos.example.test/V1/order";
     process.env.PETPOOJA_CANCEL_URL = "https://pos.example.test/V1/cancel";
     process.env.PETPOOJA_CALLBACK_URL = "https://api.example.test/petpooja/webhook";
+    // The loop above stamps a placeholder into PETPOOJA_ENABLED too; an
+    // unrecognized flag value is now refused in production (fail closed), so
+    // this case — which means "enabled" — must say so explicitly.
+    process.env.PETPOOJA_ENABLED = "true";
+    // Declared production now also refuses an undeterminable project identity.
+    process.env.GCLOUD_PROJECT = "unit-project";
     vi.resetModules();
     mod = await import("../src/config/env");
     expect(() => mod.assertProductionKeys()).not.toThrow();
@@ -174,6 +180,7 @@ describe("fail-closed boot on empty env", () => {
     ]) {
       process.env[k] = `live_value_for_${k}`;
     }
+    process.env.GCLOUD_PROJECT = "unit-project";
     vi.resetModules();
     let mod = await import("../src/config/env");
     expect(() => mod.assertProductionKeys()).not.toThrow();

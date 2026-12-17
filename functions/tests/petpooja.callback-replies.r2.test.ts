@@ -186,6 +186,7 @@ import {
   MAX_TURN_ON_TIME_CHARS,
 } from "../src/modules/petpooja/item86ingSync";
 import { config } from "../src/config/env";
+import { isStorefrontOpen } from "../src/modules/payments/outletStatus";
 
 const DOCUMENTED_STOCK_FAILED = {
   code: 400,
@@ -348,8 +349,168 @@ describe("1 — the read-only GET answer itself", () => {
     expect(reply!.body.store_status).toBe("0");
   });
 
-  it("falls back to the branch flags when no storefront doc is linked", async () => {
+  it("fails closed (documented failure body) when no storefront doc is linked", async () => {
+    // #15: GET mirrors UPDATE's linkage discipline — a linked branch with no
+    // storefront must never be answered "1" from the branch flags, because
+    // checkout/UPDATE refuse that outlet.
     delete savedDocs[`stores/${STORE}`];
+    const reply = await handlePetpoojaStoreStatus({ restID: REST }, {});
+    expect(reply!.kind).toBe("get");
+    expect(reply!.body).toMatchObject({
+      http_code: 400,
+      status: "failed",
+      store_status: "",
+    });
+  });
+
+  it("fails closed when two storefronts claim the outlet (ambiguous)", async () => {
+    setMockDoc("stores/store_second_claimant", {
+      id: "store_second_claimant",
+      partnerBranchId: BRANCH,
+      petpoojaRestId: REST,
+      isOpen: true,
+    });
+    const reply = await handlePetpoojaStoreStatus({ restID: REST }, {});
+    expect(reply!.kind).toBe("get");
+    expect(reply!.body).toMatchObject({
+      http_code: 400,
+      status: "failed",
+      store_status: "",
+    });
+  });
+
+  it("fails closed when the storefront lookup throws", async () => {
+    const original = mockDb.collection;
+    mockDb.collection = (col: string) => {
+      if (col === "stores") {
+        return {
+          doc: original(col).doc,
+          where: () => {
+            throw new Error("UNAVAILABLE: storefront query failed");
+          },
+        };
+      }
+      return original(col);
+    };
+    try {
+      const reply = await handlePetpoojaStoreStatus({ restID: REST }, {});
+      expect(reply!.kind).toBe("get");
+      expect(reply!.body).toMatchObject({
+        http_code: 400,
+        status: "failed",
+        store_status: "",
+      });
+    } finally {
+      mockDb.collection = original;
+    }
+  });
+
+  it("fails closed (never a claimed state) when the resolved branch document is missing", async () => {
+    // The binding resolves (branch_secrets) to a branch whose `branches/*`
+    // document is gone: answering from the orphaned storefront would claim
+    // a live state for a deleted outlet.
+    delete savedDocs[`branches/${BRANCH}`];
+    setMockDoc(`branch_secrets/${BRANCH}`, { petpoojaStoreId: REST });
+    const reply = await handlePetpoojaStoreStatus({ restID: REST }, {});
+    expect(reply!.kind).toBe("get");
+    expect(reply!.body).toMatchObject({
+      http_code: 400,
+      status: "failed",
+      store_status: "",
+    });
+    expect(reply!.body.message).toMatch(/no longer exists|could not be read/);
+  });
+
+  it("reports a duplicate branch binding as ambiguous, not plain 'not linked'", async () => {
+    setMockDoc(`branch_secrets/${BRANCH}`, { petpoojaStoreId: REST });
+    setMockDoc("branch_secrets/branch_other", { petpoojaStoreId: REST });
+    const reply = await handlePetpoojaStoreStatus({ restID: REST }, {});
+    expect(reply!.kind).toBe("get");
+    expect(reply!.body).toMatchObject({
+      http_code: 400,
+      status: "failed",
+      store_status: "",
+    });
+    expect(reply!.body.message).toMatch(/more than one branch/);
+    expect(reply!.body.message).not.toMatch(/is not linked to a branch$/);
+  });
+
+  it("reports a throwing branch lookup as could-not-read, not plain 'not linked'", async () => {
+    const original = mockDb.collection;
+    mockDb.collection = (col: string) => {
+      if (col === "branch_secrets" || col === "branches") {
+        return {
+          doc: original(col).doc,
+          where: () => {
+            throw new Error("UNAVAILABLE: branch lookup failed");
+          },
+        };
+      }
+      return original(col);
+    };
+    try {
+      const reply = await handlePetpoojaStoreStatus({ restID: REST }, {});
+      expect(reply!.kind).toBe("get");
+      expect(reply!.body).toMatchObject({
+        http_code: 400,
+        status: "failed",
+        store_status: "",
+        message: "Store status could not be read",
+      });
+    } finally {
+      mockDb.collection = original;
+    }
+  });
+
+  it("fails closed when the private outlet collection throws", async () => {
+    const original = mockDb.collection;
+    mockDb.collection = (col: string) => {
+      if (col === "admin_stores_private") {
+        return {
+          doc: original(col).doc,
+          where: () => {
+            throw new Error("UNAVAILABLE: private lookup failed");
+          },
+        };
+      }
+      return original(col);
+    };
+    try {
+      const reply = await handlePetpoojaStoreStatus({ restID: REST }, {});
+      expect(reply!.kind).toBe("get");
+      expect(reply!.body).toMatchObject({
+        http_code: 400,
+        status: "failed",
+        store_status: "",
+      });
+    } finally {
+      mockDb.collection = original;
+    }
+  });
+
+  it("serves \"0\" for a staff override even when the gate flag reads open", async () => {
+    setMockDoc(`stores/${STORE}`, {
+      id: STORE,
+      partnerBranchId: BRANCH,
+      petpoojaRestId: REST,
+      isOpen: true,
+      storeStatusOverride: true,
+      storeStatusSource: "manual",
+    });
+    const reply = await handlePetpoojaStoreStatus({ restID: REST }, {});
+    expect(reply!.body.status).toBe("success");
+    expect(reply!.body.store_status).toBe("0");
+  });
+
+  it("serves \"1\" for a legacy POS-sourced marker once the gate reads open", async () => {
+    setMockDoc(`stores/${STORE}`, {
+      id: STORE,
+      partnerBranchId: BRANCH,
+      petpoojaRestId: REST,
+      isOpen: true,
+      storeStatusOverride: true,
+      storeStatusSource: "petpooja",
+    });
     const reply = await handlePetpoojaStoreStatus({ restID: REST }, {});
     expect(reply!.body.store_status).toBe("1");
   });
@@ -434,6 +595,115 @@ describe("2 — Update Store Status gates the live storefront", () => {
       { authenticated: true },
     );
     expect(reply!.body.status).toBe("success");
+    expect(savedDocs[`stores/${STORE}`].isOpen).toBe(true);
+  });
+
+  it("clears a legacy POS-sourced override on a POS reopen so customers can order", async () => {
+    // Legacy state an older POS close left behind: gate shut, marker stamped
+    // with the POS as its source. The handler already ignored that marker as
+    // a staff close, but the applied update must now CLEAR it explicitly —
+    // otherwise the customer gate (any override true = closed) holds the
+    // reopened outlet shut forever.
+    setMockDoc(`stores/${STORE}`, {
+      id: STORE,
+      partnerBranchId: BRANCH,
+      petpoojaRestId: REST,
+      isOpen: false,
+      storeStatusOverride: true,
+      storeStatusSource: "petpooja",
+    });
+    setMockDoc(`branches/${BRANCH}`, {
+      id: BRANCH,
+      petpoojaStoreId: REST,
+      active: true,
+      acceptingOrdersStatus: "closed",
+      storeStatusOverride: true,
+      storeStatusSource: "petpooja",
+    });
+    const reply = await handlePetpoojaStoreStatus(
+      { restID: REST, store_status: 1 },
+      { authenticated: true },
+    );
+    expect(reply!.body.status).toBe("success");
+    expect(savedDocs[`stores/${STORE}`].isOpen).toBe(true);
+    expect(savedDocs[`stores/${STORE}`].storeStatusOverride).toBe(false);
+    expect(savedDocs[`branches/${BRANCH}`].storeStatusOverride).toBe(false);
+    expect(isStorefrontOpen(savedDocs[`stores/${STORE}`])).toBe(true);
+
+    // Idempotent after the clear: a replay writes no storefront again.
+    const writes = writeLog.filter((w) => w.includes(`stores/${STORE}`)).length;
+    await handlePetpoojaStoreStatus(
+      { restID: REST, store_status: 1 },
+      { authenticated: true },
+    );
+    expect(writeLog.filter((w) => w.includes(`stores/${STORE}`)).length).toBe(writes);
+  });
+
+  it("refuses a POS update when the storefront is relinked mid-transaction", async () => {
+    const original = mockDb.runTransaction;
+    mockDb.runTransaction = vi.fn(async (fn: any) => {
+      savedDocs[`stores/${STORE}`] = {
+        ...savedDocs[`stores/${STORE}`],
+        partnerBranchId: "branch_someone_else",
+      };
+      return original(fn);
+    });
+    try {
+      const reply = await handlePetpoojaStoreStatus(
+        { restID: REST, store_status: 0 },
+        { authenticated: true },
+      );
+      expect(reply!.body.status).toBe("failed");
+      // Nothing landed on the (now foreign) storefront or the branch.
+      expect(savedDocs[`stores/${STORE}`].isOpen).toBe(true);
+      expect(savedDocs[`branches/${BRANCH}`].acceptingOrdersStatus).toBe("open");
+    } finally {
+      mockDb.runTransaction = original;
+    }
+  });
+
+  it("refuses an update when the resolved branch document is missing (nothing written, no partial branch)", async () => {
+    delete savedDocs[`branches/${BRANCH}`];
+    setMockDoc(`branch_secrets/${BRANCH}`, { petpoojaStoreId: REST });
+    const reply = await handlePetpoojaStoreStatus(
+      { restID: REST, store_status: 0 },
+      { authenticated: true },
+    );
+    expect(reply!.body.status).toBe("failed");
+    expect(reply!.body.http_code).toBe(400);
+    // The merge write must not resurrect a partial branch document.
+    expect(savedDocs[`branches/${BRANCH}`]).toBeUndefined();
+    expect(savedDocs[`stores/${STORE}`].isOpen).toBe(true);
+  });
+
+  it("refuses an update when the branch is deleted mid-transaction (no partial branch resurrected)", async () => {
+    const original = mockDb.runTransaction;
+    mockDb.runTransaction = vi.fn(async (fn: any) => {
+      delete savedDocs[`branches/${BRANCH}`];
+      return original(fn);
+    });
+    try {
+      const reply = await handlePetpoojaStoreStatus(
+        { restID: REST, store_status: 0 },
+        { authenticated: true },
+      );
+      expect(reply!.body.status).toBe("failed");
+      expect(savedDocs[`branches/${BRANCH}`]).toBeUndefined();
+      expect(savedDocs[`stores/${STORE}`].isOpen).toBe(true);
+    } finally {
+      mockDb.runTransaction = original;
+    }
+  });
+
+  it("reports a duplicate branch binding on update as ambiguous, not plain 'not linked'", async () => {
+    setMockDoc(`branch_secrets/${BRANCH}`, { petpoojaStoreId: REST });
+    setMockDoc("branch_secrets/branch_other", { petpoojaStoreId: REST });
+    const reply = await handlePetpoojaStoreStatus(
+      { restID: REST, store_status: 0 },
+      { authenticated: true },
+    );
+    expect(reply!.body.status).toBe("failed");
+    expect(reply!.body.message).toMatch(/more than one branch/);
     expect(savedDocs[`stores/${STORE}`].isOpen).toBe(true);
   });
 
@@ -524,9 +794,17 @@ describe("3 — Item On/Off batch accounting", () => {
       { restID: REST, type: "item", inStock: false, itemID: ids },
       { authenticated: true },
     );
-    expect(result.outcome).not.toBe("applied");
+    // W1-R6-F4: batch-level refusal is its OWN outcome (client-fixable, not
+    // retryable), and the reply is internally consistent: HTTP 400 with the
+    // documented failure body (which itself says `code: 400`).
+    expect(result.outcome).toBe("refused");
+    expect(result.retryable).toBe(false);
     expect(result.reason).toContain(String(MAX_STOCK_BATCH + 1));
-    expect(stockWebhookReply(result).body).toEqual(DOCUMENTED_STOCK_FAILED);
+    const reply = stockWebhookReply(result);
+    expect(reply.httpStatus).toBe(400);
+    expect(reply.body).toEqual(DOCUMENTED_STOCK_FAILED);
+    // The audit trail records a refusal as an error, never `ok`/`partial`.
+    expect(stockAuditOutcome(result)).toBe("error");
   });
 
   it("marks a partial batch as 'partial', never 'applied'", async () => {

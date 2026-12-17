@@ -139,13 +139,14 @@ describe("Petpooja webhook — canonical terminal vocabulary", () => {
       },
     ],
   ])("ignores a late POS cancel for %s — no rewind, no refund row", async (_label, extra) => {
+    savedDocs["branches/branch_t1"] = { petpoojaStoreId: "31z58ciw0h", name: "HL Road" };
     savedDocs[`orders/ord_term`] = {
       id: "ord_term",
       branchId: "branch_t1",
       payment: { razorpayPaymentId: "pay_term", amount: 10000 },
       ...extra,
     };
-    await handlePetpoojaWebhook({ order_id: "ord_term", status: -1 });
+    await handlePetpoojaWebhook({ restID: "31z58ciw0h", order_id: "ord_term", status: -1 });
     expect(savedDocs["orders/ord_term"]).toMatchObject(extra);
     expect(savedDocs["orders/ord_term"].petpoojaKitchenStatus).toBeUndefined();
     expect(savedDocs["orders/ord_term"].cancelledAt).toBeUndefined();
@@ -159,13 +160,14 @@ describe("Petpooja webhook — POS-cancel refund row shape", () => {
   });
 
   it("stamps the canonical machine-row fields on a legitimate cancel", async () => {
+    savedDocs["branches/branch_t1"] = { petpoojaStoreId: "31z58ciw0h", name: "HL Road" };
     savedDocs["orders/ord_rf1"] = {
       id: "ord_rf1",
       branchId: "branch_t1",
       status: { code: "CONFIRMED", label: "Order confirmed", kind: "upcoming", terminal: false },
       payment: { razorpayPaymentId: "pay_rf1", amount: 49900 },
     };
-    await handlePetpoojaWebhook({ order_id: "ord_rf1", status: -1, cancel_reason: "86ed" });
+    await handlePetpoojaWebhook({ restID: "31z58ciw0h", order_id: "ord_rf1", status: -1, cancel_reason: "86ed" });
     expect(savedDocs["orders/ord_rf1"].status).toMatchObject({ code: "CANCELLED", terminal: true });
     expect(savedDocs["refunds/refund_pos_cancel_ord_rf1"]).toMatchObject({
       id: "refund_pos_cancel_ord_rf1",
@@ -186,13 +188,14 @@ describe("Petpooja webhook — POS-cancel refund row shape", () => {
   });
 
   it("marks an amount-unknown refund row awaiting_amount_reconciliation", async () => {
+    savedDocs["branches/branch_t1"] = { petpoojaStoreId: "31z58ciw0h", name: "HL Road" };
     savedDocs["orders/ord_rf2"] = {
       id: "ord_rf2",
       branchId: "branch_t1",
       status: { code: "CONFIRMED", label: "Order confirmed", kind: "upcoming", terminal: false },
       payment: { razorpayPaymentId: "pay_rf2" },
     };
-    await handlePetpoojaWebhook({ order_id: "ord_rf2", status: -1 });
+    await handlePetpoojaWebhook({ restID: "31z58ciw0h", order_id: "ord_rf2", status: -1 });
     expect(savedDocs["refunds/refund_pos_cancel_ord_rf2"]).toMatchObject({
       id: "refund_pos_cancel_ord_rf2",
       paymentId: "pay_rf2",

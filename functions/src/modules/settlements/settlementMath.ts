@@ -53,8 +53,13 @@ import { resolveCashAmount } from "./cashEvidence";
 /** The documented default flat fee per branch per active month, in rupees. */
 export const DEFAULT_SETTLEMENT_FEE_RUPEES = 2000;
 
-/** Bump when an assumption that changes amounts is added or altered. */
-export const SETTLEMENT_ASSUMPTIONS_VERSION = "2026-12-06-r3";
+/**
+ * Bump when an assumption that changes amounts is added or altered.
+ * 2026-12-16: exclusive-GST orders (`pricing.taxModel === "exclusive"`) carry
+ * pre-GST net food, so their commission base is used directly; legacy
+ * GST-inclusive orders (no stamp) keep the `/ (1 + GST_RATE)` extraction.
+ */
+export const SETTLEMENT_ASSUMPTIONS_VERSION = "2026-12-16-exclusive-gst";
 
 /**
  * M7 (GPT-6.2 Sol, 2026-11-22). The owner confirmed that ONLINE money belongs to
@@ -330,6 +335,15 @@ export interface SettlementOrderSummary {
   manuallyResolvedCaptures?: string[];
   /** The unresolved scan hit its cap; count is a floor, statement incomplete. */
   unresolvedTruncated: boolean;
+  /**
+   * Money-bearing orders created in the month whose `settlementEffectiveAtMs`
+   * stamp is missing (or unreadable). They cannot be bucketed, so the month's
+   * totals omit them; the service's completeness probe counts them here and
+   * the statement stays incomplete until the staging backfill stamps them.
+   */
+  legacyUnstampedOrders?: number;
+  /** The un-stamped probe hit its cap; the count is a floor, statement incomplete. */
+  legacyUnstampedTruncated?: boolean;
 }
 
 function toMillis(value: unknown): number {
@@ -353,21 +367,49 @@ function toMillis(value: unknown): number {
 }
 
 /**
- * M7: the month-bearing instant for one order, in priority order:
- *  1. the server-stamped `settlementEffectiveAtMs` (written at capture/creation);
- *  2. the gateway capture time (a cross-midnight capture must land in the month
- *     the customer actually paid, not the month the order was placed);
- *  3. `createdAt`, then `placedAt` for legacy rows that never carried a stamp.
+ * M7: the month-bearing instant for one order.
  *
- * The resolver is shared with the query builder so "write and query the same
- * timestamp" is literally true rather than a naming convention.
+ * There is exactly ONE source: the server-stamped `settlementEffectiveAtMs`
+ * (written at capture/creation, or by the reviewed staging backfill). It is
+ * shared with the query builder so "write and query the same timestamp" is
+ * literally true rather than a naming convention.
+ *
+ * A row without that stamp is UNKNOWN, never guessed from `createdAt`/
+ * `placedAt`: those are placement times, and a cross-midnight capture must
+ * belong to the month the customer actually paid. Returning NaN here is what
+ * keeps such a row out of a month's payable totals; the service's
+ * completeness probe (settlementService.readLegacyUnstampedOrderCount) then
+ * counts it for the branch/month and forces `complete: false`, so an
+ * un-stamped legacy order can never be silently omitted from a payable
+ * statement. The documented staging backfill is the only way to stamp one.
  */
 export function settlementEffectiveAtMsOf(order: any): number {
   const stamped = toMillis(order?.[SETTLEMENT_EFFECTIVE_AT_FIELD]);
   if (Number.isFinite(stamped) && stamped > 0) return stamped;
-  // ONE canonical numeric field. Backfilled staging rows carry it too; a
-  // row without it is unknown and must be backfilled, not guessed here.
   return NaN;
+}
+
+/**
+ * True when an order carries NO month stamp AND would move money if it did.
+ *
+ * The completeness probe uses this so a harmless un-stamped row (a cancelled
+ * order, an unpaid online order, a still-pending counter order) cannot block a
+ * branch's statement for ever, while every money-bearing legacy row does.
+ * The money tests mirror `summarizeSettlementOrders`:
+ *  - online: a capture amount exists and the row is not `not_captured`;
+ *  - cash / branch-UPI: the row is COMPLETED with a positive collected amount.
+ */
+export function isUnstampedSettlementOrder(order: any): boolean {
+  const at = settlementEffectiveAtMsOf(order);
+  if (Number.isFinite(at) && at > 0) return false;
+  if (statusCodeOf(order).toLowerCase() === "cancelled") return false;
+  if (isOnlineOrder(order)) {
+    if (order?.settlementCaptureState === "not_captured") return false;
+    return collectedPaiseOf(order) > 0;
+  }
+  if (!isCashCompleted(order)) return false;
+  const resolved = resolveBranchUpiAmount(order);
+  return Math.round(Number(resolved?.paise) || 0) > 0;
 }
 
 function statusCodeOf(order: any): string {
@@ -521,9 +563,35 @@ function settlementPricingOf(order: any): any {
 }
 
 /**
- * The GST-inclusive net food value the customer actually kept, in paise.
- * New orders carry the pricing breakdown; legacy orders are reconstructed from
- * `foodSubtotal - discounts` (or `grandTotal - packaging - delivery`).
+ * True for orders priced under the exclusive-GST model (2026-12-16): their
+ * stored net food is ALREADY pre-GST. Everything without the stamp is a legacy
+ * GST-inclusive order whose net food includes the 5% GST share.
+ */
+function isExclusiveTaxOrder(order: any): boolean {
+  return settlementPricingOf(order)?.taxModel === "exclusive";
+}
+
+/**
+ * The exact pre-GST commission base for one order's kept share of its net food:
+ * used directly for exclusive orders, extracted via `/ (1 + GST_RATE)` only
+ * for legacy inclusive orders. Unrounded — the month total rounds once.
+ */
+function preGstCommissionBasePaise(
+  netFoodPaise: number,
+  keptRatio: number,
+  order: any
+): number {
+  const kept = netFoodPaise * keptRatio;
+  return isExclusiveTaxOrder(order) ? kept : kept / (1 + GST_RATE);
+}
+
+/**
+ * The net food value the customer actually kept, in paise. Exclusive orders
+ * store it pre-GST; legacy orders store it GST-inclusive (the caller extracts
+ * the pre-GST share via `preGstCommissionBasePaise`). New orders carry the
+ * pricing breakdown (`foodSubtotal - discounts`); legacy orders without a
+ * subtotal are reconstructed from `grandTotal - packaging - delivery` (minus
+ * the added GST legs as well, for exclusive orders).
  */
 function netFoodPaiseOf(order: any): number | null {
   const p = settlementPricingOf(order);
@@ -537,7 +605,13 @@ function netFoodPaiseOf(order: any): number | null {
   if (Number.isFinite(grand) && grand >= 0) {
     const packaging = Number(p.packagingFee) || 0;
     const delivery = Number(p.deliveryFee) || 0;
-    return Math.max(0, Math.round((grand - packaging - delivery) * 100));
+    // Exclusive: grandTotal also carries food GST + packaging GST, so remove
+    // the stamped total GST too to land on the pre-GST net food.
+    const addedGst = isExclusiveTaxOrder(order) ? Number(p.gst) || 0 : 0;
+    return Math.max(
+      0,
+      Math.round((grand - packaging - delivery - addedGst) * 100)
+    );
   }
   return null;
 }
@@ -764,9 +838,14 @@ export function summarizeSettlementOrders(
       const keptRatio = collected > 0 ? netCollected / collected : 0;
       courierFeeExactPaise += courierFeePaiseOf(order) * keptRatio;
       const netFoodPaise = netFoodPaiseOf(order);
-      // Menu prices are GST-inclusive, so the commission base is pre-GST food.
+      // Exclusive orders are already pre-GST; legacy inclusive orders are
+      // extracted by the helper. Either way the base is exact pre-GST food.
       if (netFoodPaise !== null) {
-        commissionBaseExactPaise += (netFoodPaise * keptRatio) / (1 + GST_RATE);
+        commissionBaseExactPaise += preGstCommissionBasePaise(
+          netFoodPaise,
+          keptRatio,
+          order
+        );
       }
       // Brand cost on free-delivery orders; informational, never a branch debit.
       deliverySubsidyPaise += deliverySubsidyPaiseOf(order);
@@ -813,8 +892,11 @@ export function summarizeSettlementOrders(
           cashCourierFeeExactPaise += courierFeePaiseOf(order) * branchUpiKeptRatio;
           const netFoodPaise = netFoodPaiseOf(order);
           if (netFoodPaise !== null) {
-            cashCommissionBaseExactPaise +=
-              (netFoodPaise * branchUpiKeptRatio) / (1 + GST_RATE);
+            cashCommissionBaseExactPaise += preGstCommissionBasePaise(
+              netFoodPaise,
+              branchUpiKeptRatio,
+              order
+            );
           }
         }
       } else {
@@ -864,7 +946,11 @@ export function summarizeSettlementOrders(
         // a separate statement line, accumulated exactly and rounded once below.
         const netFoodPaise = netFoodPaiseOf(order);
         if (netFoodPaise !== null) {
-          cashCommissionBaseExactPaise += (netFoodPaise * cashKeptRatio) / (1 + GST_RATE);
+          cashCommissionBaseExactPaise += preGstCommissionBasePaise(
+            netFoodPaise,
+            cashKeptRatio,
+            order
+          );
         }
         cashOrders += 1;
       } else {
@@ -1041,6 +1127,14 @@ export interface SettlementStatement {
   /** Captures with no provider-confirmed time — payment is blocked. */
   unresolvedCaptures: number;
   /**
+   * Money-bearing orders created in the month with no readable
+   * `settlementEffectiveAtMs` stamp. Their month is unknown, so they are not
+   * counted in the totals; this field makes the omission visible and blocks
+   * payment until the reviewed backfill stamps them. Absent (0) on older
+   * statements.
+   */
+  legacyUnstampedOrders?: number;
+  /**
    * Online orders marked fully refunded whose processed-refund evidence was
    * missing/zero; they were netted to zero from the status. Absent (0) on older
    * statements.
@@ -1163,10 +1257,16 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
   );
   // A legacy row whose month-bearing stamp cannot be read is NOT silently
   // omitted from a payable statement: the statement stays incomplete until the
-  // documented backfill stamps it (fail-closed, same as truncation).
+  // documented backfill stamps it (fail-closed, same as truncation). The count
+  // comes from the service's per-(branch, month) completeness probe, because
+  // such a row carries no key the month query could match.
   const outOfScopeOrders = Math.max(
     0,
     Math.round(Number(input.summary.outOfScopeOrders) || 0)
+  );
+  const legacyUnstampedOrders = Math.max(
+    0,
+    Math.round(Number(input.summary.legacyUnstampedOrders) || 0)
   );
   // M6: outstanding is revised net minus the ledger's settled net. It is a
   // SIGNED delta: a late refund can leave a negative (collect-back) balance.
@@ -1174,10 +1274,12 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
   const complete =
     !input.summary.truncated &&
     !input.summary.unresolvedTruncated &&
+    !input.summary.legacyUnstampedTruncated &&
     input.summary.captureUnresolved === 0 &&
     refundEvidenceMissingOrders === 0 &&
     cashAmountAmbiguousOrders === 0 &&
-    outOfScopeOrders === 0;
+    outOfScopeOrders === 0 &&
+    legacyUnstampedOrders === 0;
   const carried = Array.isArray(input.priorPaymentRecords) ? [...input.priorPaymentRecords] : [];
   // A complete statement with nothing outstanding is settled when either a
   // payment record proves it (`carried`) or the statement never owed anything
@@ -1214,6 +1316,16 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
   }
   if (input.summary.captureUnresolved > 0) {
     notes.push(`${input.summary.captureUnresolved} online capture(s) have no known gateway time; payment is blocked.`);
+  }
+  if (input.summary.legacyUnstampedTruncated) {
+    notes.push(
+      "The un-stamped legacy-order probe hit its page cap, so its count is a floor; regenerate with a higher scan bound to complete it."
+    );
+  }
+  if (legacyUnstampedOrders > 0) {
+    notes.push(
+      `${legacyUnstampedOrders} order(s) created in this month carry no settlement month stamp; their money is not in these totals. Run the reviewed settlement backfill, then regenerate — payment is blocked until then.`
+    );
   }
   if (input.summary.truncated) {
     notes.push(
@@ -1278,6 +1390,7 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
     ordersTruncated: input.summary.truncated,
     unresolvedTruncated: input.summary.unresolvedTruncated,
     unresolvedCaptures: input.summary.captureUnresolved,
+    ...(legacyUnstampedOrders > 0 ? { legacyUnstampedOrders } : {}),
     refundEvidenceMissingOrders,
     cashAmountAmbiguousOrders,
     ...(manuallyResolvedCaptures.length ? { manuallyResolvedCaptures } : {}),

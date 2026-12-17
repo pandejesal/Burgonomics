@@ -92,6 +92,7 @@ vi.mock("../src/core/middleware", async () => {
 });
 
 import {
+  ADMIN_LIST_FIELDS,
   CHECKOUT_CONFIG_PATH,
   CHECKOUT_FEE_FIELDS,
   handleAdminStores,
@@ -181,6 +182,27 @@ describe("anonymous checkout config", () => {
     await handleCheckoutConfig(request("store_d"), res);
     expect(res.statusCode).toBe(404);
   });
+
+  it("contract: carries storeStatusSource so the source-aware parser can tell a POS marker from a staff close", async () => {
+    expect(CHECKOUT_FEE_FIELDS).toContain("storeStatusSource");
+    expect(ADMIN_LIST_FIELDS).toContain("storeStatusSource");
+    harness.docs["stores/store_src"] = {
+      partnerBranchId: "branch_src",
+      isOpen: true,
+      storeStatusOverride: true,
+      storeStatusSource: "petpooja",
+    };
+    harness.docs["admin_stores_private/store_src"] = { partnerBranchId: "branch_src" };
+    const res = reply();
+    await handleCheckoutConfig(request("store_src"), res);
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toMatchObject({
+      storeStatusOverride: true,
+      storeStatusSource: "petpooja",
+      // Source-aware: a POS-sourced marker does not hold the outlet closed.
+      acceptsOnline: true,
+    });
+  });
 });
 
 describe("staff store link", () => {
@@ -217,6 +239,7 @@ describe("staff admin store list", () => {
   beforeEach(() => {
     harness.docs["admin_stores/store_f"] = {
       title: "Own", partnerBranchId: "branch_f", isOpen: true,
+      storeStatusOverride: true, storeStatusSource: "manual",
     };
     harness.docs["admin_stores/store_g"] = {
       title: "Other", partnerBranchId: "branch_g", isOpen: true,
@@ -243,6 +266,7 @@ describe("staff admin store list", () => {
     expect(res.body.stores).toHaveLength(1);
     expect(res.body.stores[0]).toMatchObject({
       id: "store_f", partnerBranchId: "branch_f", petpoojaRestId: "PRIVATE_F", title: "Own",
+      storeStatusOverride: true, storeStatusSource: "manual",
     });
   });
 

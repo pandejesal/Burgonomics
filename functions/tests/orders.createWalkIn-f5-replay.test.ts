@@ -85,38 +85,41 @@ beforeEach(() => {
   for (const key of Object.keys(state.docs)) delete state.docs[key];
   state.docs["admins/staff"] = { role: "branch_staff", branchIds: ["hl-road"] };
   state.docs["users/staff"] = { active: true };
-  // HL Road charges ₹15 packaging, so ₹100 food bills at ₹115.
+  // HL Road charges ₹15 packaging. Exclusive GST: ₹100 pre-GST food + ₹15
+  // packaging + 5% on each leg (₹5 + ₹0.75) bills at ₹120.75. The ₹115 below is
+  // the pre-fix GST-INCLUSIVE bill a stale till would still be posting.
   state.docs["branches/hl-road"] = { name: "HL Road", city: "Ahmedabad", packagingFee: 15 };
   state.docs["products/p1"] = { name: "Burger", branchId: "hl-road", price: 100, inStock: true };
 });
 
 describe("walk-in replay after a PRICE_CHANGED retry (F5)", () => {
   it("books the corrected retry once and replays both bodies to the same receipt", async () => {
-    // 1. The till previewed ₹100 but the server prices ₹115.
-    await expect(createWalkIn("staff", bill(10000))).rejects.toMatchObject({
+    // 1. The till previewed the old GST-inclusive ₹115; the server prices
+    //    ₹120.75 (pre-GST menu + 5% GST on food and packaging).
+    await expect(createWalkIn("staff", bill(11500))).rejects.toMatchObject({
       statusCode: 409,
       code: "PRICE_CHANGED",
-      totals: { packagingFee: 15, grandTotal: 115 },
+      totals: { packagingFee: 15, grandTotal: 120.75, gst: 5.75 },
     });
     expect(orders()).toHaveLength(0);
 
     // 2. The retry at the server's total, SAME request id: booked, exactly once.
-    const created = await createWalkIn("staff", bill(11500));
+    const created = await createWalkIn("staff", bill(12075));
     expect(created.replayed).toBe(false);
-    expect(created.totals.grandTotal).toBe(115);
+    expect(created.totals.grandTotal).toBe(120.75);
     expect(created.totals.packagingFee).toBe(15);
     expect(orders()).toHaveLength(1);
 
     // 3. Replaying the accepted body returns the original receipt.
-    const acceptedReplay = await createWalkIn("staff", bill(11500));
+    const acceptedReplay = await createWalkIn("staff", bill(12075));
     expect(acceptedReplay).toEqual({ ...created, replayed: true });
 
     // 4. Replaying the ORIGINAL refused body must not conflict either: the
     //    order exists, so the honest answer is the receipt it was booked at.
-    const refusedReplay = await createWalkIn("staff", bill(10000));
+    const refusedReplay = await createWalkIn("staff", bill(11500));
     expect(refusedReplay.replayed).toBe(true);
     expect(refusedReplay.orderId).toBe(created.orderId);
-    expect(refusedReplay.totals.grandTotal).toBe(115);
+    expect(refusedReplay.totals.grandTotal).toBe(120.75);
 
     // Exactly one order and one audit row, whatever order the replays arrive in.
     expect(orders()).toHaveLength(1);
@@ -124,26 +127,26 @@ describe("walk-in replay after a PRICE_CHANGED retry (F5)", () => {
   });
 
   it("still refuses a different order under a reused request id", async () => {
-    const created = await createWalkIn("staff", bill(11500));
+    const created = await createWalkIn("staff", bill(12075));
     await expect(
-      createWalkIn("staff", { ...bill(11500), items: [{ productId: "p2", quantity: 1 }] })
+      createWalkIn("staff", { ...bill(12075), items: [{ productId: "p2", quantity: 1 }] })
     ).rejects.toMatchObject({ statusCode: 409, code: "IDEMPOTENCY_CONFLICT" });
     expect(orders()).toHaveLength(1);
     // The stored hash identifies the order, not the confirmed total.
-    expect(state.docs[`orders/${created.orderId}`].walkInRequestHash).toBe(walkInIdentityHash(bill(11500)));
+    expect(state.docs[`orders/${created.orderId}`].walkInRequestHash).toBe(walkInIdentityHash(bill(12075)));
   });
 
   it("still refuses a changed basket detail, not just a changed price", async () => {
-    await createWalkIn("staff", bill(11500));
+    await createWalkIn("staff", bill(12075));
     await expect(
-      createWalkIn("staff", { ...bill(11500), notes: "different note" })
+      createWalkIn("staff", { ...bill(12075), notes: "different note" })
     ).rejects.toMatchObject({ statusCode: 409, code: "IDEMPOTENCY_CONFLICT" });
     expect(orders()).toHaveLength(1);
   });
 
   it("keeps a pre-fix counter order replayable through its legacy hash", async () => {
     // A counter order written before this fix stores the price-included hash.
-    const acceptedBody = bill(11500);
+    const acceptedBody = bill(12075);
     expect(walkInLegacyHash(acceptedBody)).not.toBe(walkInIdentityHash(acceptedBody));
     const pre_fix = await createWalkIn("staff", acceptedBody);
     state.docs[`orders/${pre_fix.orderId}`].walkInRequestHash = walkInLegacyHash(acceptedBody);

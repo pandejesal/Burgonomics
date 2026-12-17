@@ -152,6 +152,8 @@ export async function dispatchTicketEscalationAlert(
           ticketNumber,
           // The inbox/deep-link target is the ticket itself.
           targetId: ticketId,
+          // Tap scoping when the branch is known (partner opens this branch).
+          ...(branchId ? { branchId: String(branchId) } : {}),
         }
       : {
           type: "ticket_escalated",
@@ -159,29 +161,32 @@ export async function dispatchTicketEscalationAlert(
           ticketNumber,
           escalationLevel,
           reason: reason || "",
+          ...(branchId ? { branchId: String(branchId) } : {}),
         };
 
   // Deferred jobs: nothing is sent until (and unless) the ledger claim below
   // succeeds. Eager sends would page first and dedupe afterwards.
   const jobs: Array<() => Promise<unknown>> = [];
-  const topicJob = (topic: string, withChannel: boolean) => () =>
+  // EVERY fan-out copy carries the on-device updates channel: the copies that
+  // used to send `{ priority: "high" }` alone (tickets_escalated + the L2/L3
+  // branch copy) fell back to the manifest default channel on Android, which
+  // need not be the partner app's operational channel/sound. The channel ID
+  // below is created by the partner app's pushNotifications (and matches the
+  // customer app's manifest default); the old tickets_alerts ID exists
+  // nowhere — Android silently drops it.
+  const topicJob = (topic: string) => () =>
     sendFcmMessage(
       {
         topic,
         notification: { title, body: safeBody },
         data,
-        android: withChannel
-          ? {
-              priority: "high",
-              notification: {
-                // Must match a channel created on device
-                // (burgonomics_updates_channel). The old tickets_alerts ID
-                // exists nowhere — Android silently drops it.
-                sound: "default",
-                channelId: "burgonomics_updates_channel",
-              },
-            }
-          : { priority: "high" },
+        android: {
+          priority: "high",
+          notification: {
+            sound: "default",
+            channelId: "burgonomics_updates_channel",
+          },
+        },
         // Shared iOS/Web parity (H34): same title/body, no badge on shared
         // staff topic terminals.
         ...buildParityExtras(title, safeBody),
@@ -190,7 +195,7 @@ export async function dispatchTicketEscalationAlert(
     );
 
   // 1. The precise tier topic (regional_managers / superadmins / branch).
-  jobs.push(topicJob(resolveEscalationTopic(escalationLevel, branchId), true));
+  jobs.push(topicJob(resolveEscalationTopic(escalationLevel, branchId)));
 
   // 2. Escalations also go to the shared `tickets_escalated` topic the
   //    inactivity scheduler targets, so the generic staff fan-out never
@@ -198,14 +203,14 @@ export async function dispatchTicketEscalationAlert(
   //    delivery is accepted (the scheduler makes the same trade): an extra
   //    push is cheaper than a silently unpaged team.
   if (kind === "escalation") {
-    jobs.push(topicJob("tickets_escalated", false));
+    jobs.push(topicJob("tickets_escalated"));
   }
 
   // 3. Also notify the specific branch topic for L2/L3 so local managers stay
   //    in sync. MUST be the suffixed form: bare `branch_<id>` has zero
   //    subscribers (the subscribe allowlist only permits branch_*_orders/tickets).
   if (branchId && (escalationLevel === "L2_REGIONAL" || escalationLevel === "L3_EXECUTIVE")) {
-    jobs.push(topicJob(`branch_${branchId}_tickets`, false));
+    jobs.push(topicJob(`branch_${branchId}_tickets`));
   }
 
   const deliverAll = async (): Promise<void> => {
@@ -292,8 +297,18 @@ export async function dispatchTicketReminderAlert(payload: {
           type: "ticket_reminder",
           ticketId,
           ticketNumber,
+          // Tap scoping: open this ticket in THIS branch's context.
+          branchId: String(branchId),
         },
-        android: { priority: "high" },
+        android: {
+          priority: "high",
+          notification: {
+            // Must match a channel created on device
+            // (burgonomics_updates_channel) — see topicJob above.
+            sound: "default",
+            channelId: "burgonomics_updates_channel",
+          },
+        },
         ...buildParityExtras(title, body),
       },
       { purpose: "operational", actor: TRUSTED_SERVER_ACTOR }

@@ -66,22 +66,114 @@ export function petpoojaRetryScheduledAtMs(
 }
 
 /**
+ * Upper bound on how far a lease timestamp may sit in the FUTURE and still be
+ * honoured (clamped to "just claimed now"). A slightly-ahead clock between
+ * scheduler instances must not make a fresh lease look instantly stale, but a
+ * far-future poisoned value must not block the lane forever either: past this
+ * cap the reading is treated as unreadable (see `leaseAgeMs`).
+ */
+export const LEASE_FUTURE_SKEW_CAP_MS = 2 * 60 * 1000;
+
+/**
+ * Shared lease-timestamp parser for the scheduler lanes. Handles every shape
+ * Firestore/Admin and JSON fixtures actually produce: epoch-ms numbers,
+ * `Timestamp` objects (`toMillis()`), plain `{seconds, nanoseconds?}` objects
+ * (e.g. a deserialized snapshot), `{_seconds, _nanoseconds}`, `Date`s and
+ * parseable strings. Returns 0 for absent/unreadable values — callers decide
+ * what unreadable means for their lane (the push-claim classifier treats a
+ * PRESENT-but-unreadable send claim as unresolved; a scheduler claim reading
+ * 0 is simply not a live lease).
+ */
+export function leaseTimestampMs(value: any): number {
+  if (typeof value === "number" && Number.isFinite(value)) return value > 0 ? value : 0;
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isFinite(ms) && ms > 0 ? ms : 0;
+  }
+  if (value && typeof value === "object") {
+    if (typeof value.toMillis === "function") {
+      const ms = Number(value.toMillis());
+      return Number.isFinite(ms) && ms > 0 ? ms : 0;
+    }
+    const seconds =
+      typeof value.seconds === "number"
+        ? value.seconds
+        : typeof value._seconds === "number"
+          ? value._seconds
+          : NaN;
+    if (Number.isFinite(seconds)) {
+      const nanos =
+        typeof value.nanoseconds === "number"
+          ? value.nanoseconds
+          : typeof value._nanoseconds === "number"
+            ? value._nanoseconds
+            : 0;
+      const ms = seconds * 1000 + (Number.isFinite(nanos) ? nanos / 1_000_000 : 0);
+      return Number.isFinite(ms) && ms > 0 ? ms : 0;
+    }
+    return 0;
+  }
+  if (typeof value === "string") {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  }
+  return 0;
+}
+
+/**
+ * Age of a lease in ms with the future-skew cap applied. Unreadable and
+ * far-future readings return +Infinity (never fresh); a reading within the
+ * skew cap returns 0 (claimed "now").
+ */
+export function leaseAgeMs(value: any, nowMs: number): number {
+  const claimedAt = leaseTimestampMs(value);
+  if (claimedAt <= 0) return Number.POSITIVE_INFINITY;
+  if (claimedAt > nowMs) {
+    return claimedAt - nowMs <= LEASE_FUTURE_SKEW_CAP_MS ? 0 : Number.POSITIVE_INFINITY;
+  }
+  return nowMs - claimedAt;
+}
+
+/** True when a present lease is still inside its TTL at `nowMs`. */
+export function isLeaseFresh(value: any, nowMs: number, ttlMs: number): boolean {
+  return leaseAgeMs(value, nowMs) < ttlMs;
+}
+
+/**
+ * What a previously persisted SEND claim (`petpoojaPushClaimedAt`) proves,
+ * using the shared lease parser above. orderPush's `classifyPushClaim` now
+ * delegates here too, so every lane shares one answer for the shapes Firestore
+ * actually returns: plain `{seconds, nanoseconds}` objects (deserialized snapshots)
+ * read as their real instant instead of "unresolved", and a far-future
+ * poisoned reading past the skew cap reads as unreadable instead of a live
+ * lease. Semantics match orderPush exactly:
+ *   - `none`       — `petpoojaPushClaimedAt` is null/absent: never sent;
+ *   - `busy`       — a live, interpretable lease: a sender owns it;
+ *   - `unresolved` — present but expired/unreadable: the prior outcome is
+ *                    unknown, so the row must be parked, never re-sent.
+ * Presence is tested with `!= null` on purpose: `0` and garbage strings are
+ * "a claim marker exists with no interpretable outcome", not "never claimed".
+ */
+export type PetpoojaPushClaimDecision = "none" | "busy" | "unresolved";
+
+export function classifyPetpoojaPushClaim(
+  data: any,
+  nowMs: number,
+  ttlMs: number
+): PetpoojaPushClaimDecision {
+  const raw = data?.petpoojaPushClaimedAt;
+  if (raw === null || raw === undefined) return "none";
+  if (leaseTimestampMs(raw) <= 0) return "unresolved";
+  return leaseAgeMs(raw, nowMs) < ttlMs ? "busy" : "unresolved";
+}
+
+/**
  * Numeric-first read of `petpoojaNextRetryAtMs` (the same trap the claim leases
  * already guard: a `serverTimestamp` sentinel has no toMillis and must not read
  * as 0 — 0 here means "legacy, due now", the opposite of a scheduled wait).
  */
 export function petpoojaNextRetryAtMsOf(order: any): number {
-  const raw = order?.petpoojaNextRetryAtMs;
-  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
-  if (raw && typeof raw.toMillis === "function") {
-    const ms = Number(raw.toMillis());
-    return Number.isFinite(ms) ? ms : 0;
-  }
-  if (raw && typeof raw === "object" && typeof raw.seconds === "number") {
-    const ms = Number(raw.seconds) * 1000;
-    return Number.isFinite(ms) ? ms : 0;
-  }
-  return 0;
+  return leaseTimestampMs(order?.petpoojaNextRetryAtMs);
 }
 
 /** True when this order may be attempted now (legacy rows never wait). */

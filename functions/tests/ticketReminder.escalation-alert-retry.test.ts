@@ -270,6 +270,21 @@ describe("escalation alert retry (pending marker split from timeline idempotency
     expect(savedDocs["support_tickets/tk_ok"].timeline).toHaveLength(1);
   });
 
+  it("every scheduler alert copy carries the updates channel + branchId for tap scoping", async () => {
+    seedTicket("tk_chan");
+    await checkTicketInactivityReminders();
+    // tickets_escalated copy + branch_<id>_tickets copy.
+    expect(alertState.calls.length).toBeGreaterThanOrEqual(2);
+    for (const call of alertState.calls) {
+      expect(call.android?.notification?.channelId).toBe("burgonomics_updates_channel");
+      expect(call.data?.branchId).toBe("branch_t1");
+    }
+    expect(alertState.calls.map((c) => c.topic).sort()).toEqual([
+      "branch_branch_t1_tickets",
+      "tickets_escalated",
+    ]);
+  });
+
   it("retries a pending alert on a final-tier (developer_team) ticket", async () => {
     const eventId = "auto_esc_tk_final_brand_support_developer_team";
     seedTicket("tk_final", {

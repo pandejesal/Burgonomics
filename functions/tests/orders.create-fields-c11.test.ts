@@ -153,7 +153,8 @@ const cashRequest = (over: Record<string, any> = {}) => ({
   storeId: "s1",
   orderType: "takeaway" as const,
   items: [{ productId: "p1", quantity: 1 }],
-  expectedTotalPaise: 11500,
+  // ₹100 pre-GST food + 5% GST ₹5 + ₹15 packaging + 5% GST ₹0.75 = ₹120.75.
+  expectedTotalPaise: 12075,
   ...over,
 });
 
@@ -163,7 +164,8 @@ const walkInRequest = (over: Record<string, any> = {}) => ({
   orderType: "dinein" as const,
   tender: "cash" as const,
   items: [{ productId: "p1", quantity: 1 }],
-  expectedTotalPaise: 10000,
+  // Dine-in carries no packaging: ₹100 pre-GST food + 5% GST ₹5 = ₹105.
+  expectedTotalPaise: 10500,
   ...over,
 });
 

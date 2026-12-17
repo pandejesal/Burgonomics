@@ -91,7 +91,7 @@ describe("production boot guards", () => {
     });
   });
 
-  it.each(["PETPOOJA_MENU_URL", "PETPOOJA_CANCEL_URL"])(
+  it.each(["PETPOOJA_ORDER_URL", "PETPOOJA_CANCEL_URL"])(
     "refuses an enabled Petpooja with %s unset, naming it",
     async (key) => {
       await inFreshEnv({ [key]: undefined }, (env) => {
@@ -100,6 +100,23 @@ describe("production boot guards", () => {
       });
     }
   );
+
+  it("does not require PETPOOJA_MENU_URL at boot: a dead menu pull must not gate KOT/cancel", async () => {
+    await inFreshEnv({ PETPOOJA_MENU_URL: undefined }, (env) => {
+      expect(env.config.petpooja.menuUrl).toBe("");
+      expect(() => env.assertProductionKeys()).not.toThrow();
+    });
+  });
+
+  it("still validates an explicitly configured PETPOOJA_MENU_URL at boot (http refused)", async () => {
+    await inFreshEnv(
+      { PETPOOJA_MENU_URL: "http://pos.example.test/V1/menu" },
+      (env) => {
+        expect(() => env.assertProductionKeys()).toThrow(/PETPOOJA_MENU_URL/);
+        expect(() => env.assertProductionKeys()).toThrow(/https/);
+      }
+    );
+  });
 
   it("does not require PETPOOJA_STOCK_URL: item stock push is vendor-managed", async () => {
     // Petpooja's integration consumes our stock webhook and toggles happen at
@@ -135,6 +152,32 @@ describe("production boot guards", () => {
     );
   });
 
+  it("refuses a production Petpooja URL on the DEV host spelled in upper case", async () => {
+    await inFreshEnv(
+      {
+        PETPOOJA_MENU_URL:
+          "https://QLE1YY2YDC.execute-api.ap-southeast-1.amazonaws.com/V1/mapped_restaurant_menus",
+      },
+      (env) => {
+        expect(() => env.assertProductionKeys()).toThrow(
+          /PETPOOJA_MENU_URL points at Petpooja's DEV hosts/
+        );
+      }
+    );
+  });
+
+  it.each([
+    ["PETPOOJA_MENU_URL", "http://pos.example.test/V1/menu"],
+    ["PETPOOJA_ORDER_URL", "https://user:pass@pos.example.test/V1/order"],
+    ["PETPOOJA_CANCEL_URL", "not a url"],
+    ["PETPOOJA_CALLBACK_URL", "http://api.example.test/petpooja/webhook"],
+  ])("refuses a non-https/malformed production Petpooja URL: %s=%s", async (key, value) => {
+    await inFreshEnv({ [key]: value }, (env) => {
+      expect(() => env.assertProductionKeys()).toThrow(new RegExp(key));
+      expect(() => env.assertProductionKeys()).toThrow(/https/);
+    });
+  });
+
   it("refuses burgonomics-prod declaring BURGONOMICS_ENV=staging", async () => {
     await inFreshEnv(
       { BURGONOMICS_ENV: "staging", GCLOUD_PROJECT: "burgonomics-prod" },
@@ -142,6 +185,34 @@ describe("production boot guards", () => {
         expect(() => env.assertProductionKeys()).toThrow(
           /burgonomics-prod declared BURGONOMICS_ENV=staging/
         );
+      }
+    );
+  });
+
+  it("refuses burgonomics-prod declaring BURGONOMICS_ENV=dev (dev-declaration hole)", async () => {
+    await inFreshEnv(
+      {
+        BURGONOMICS_ENV: "dev",
+        GCLOUD_PROJECT: "burgonomics-prod",
+        FIREBASE_PROJECT_ID: "burgonomics-prod",
+      },
+      (env) => {
+        expect(() => env.assertProductionKeys()).toThrow(
+          /burgonomics-prod declared BURGONOMICS_ENV=dev/
+        );
+      }
+    );
+  });
+
+  it("still allows dev on a non-production project (control)", async () => {
+    await inFreshEnv(
+      {
+        BURGONOMICS_ENV: "dev",
+        GCLOUD_PROJECT: "burgonomics-7faa8",
+        FIREBASE_PROJECT_ID: "burgonomics-7faa8",
+      },
+      (env) => {
+        expect(() => env.assertProductionKeys()).not.toThrow();
       }
     );
   });
@@ -162,6 +233,219 @@ describe("production boot guards", () => {
       expect(() => env.assertProductionKeys()).toThrow(/mock-like secrets in production/);
       expect(() => env.assertProductionKeys()).toThrow(/RAZORPAY_KEY_SECRET/);
     });
+  });
+
+  it.each([
+    ["False", false],
+    ["FALSE", false],
+    ["0", false],
+    ["no", false],
+    ["off", false],
+    [" false ", false],
+    ["true", true],
+    ["TRUE", true],
+    ["1", true],
+    ["yes", true],
+    ["on", true],
+    [undefined, true],
+  ] as Array<[string | undefined, boolean]>)(
+    "parses PETPOOJA_ENABLED=%j as enabled=%s (trim/lowercase; unset stays enabled)",
+    async (raw, expected) => {
+      await inFreshEnv({ PETPOOJA_ENABLED: raw }, (env) => {
+        expect(env.config.petpooja.enabled).toBe(expected);
+      });
+    }
+  );
+
+  it("a 'False' spelling disables the bridge at boot: no Petpooja secrets demanded", async () => {
+    await inFreshEnv(
+      {
+        PETPOOJA_ENABLED: "False",
+        PETPOOJA_APP_KEY: undefined,
+        PETPOOJA_APP_SECRET: undefined,
+        PETPOOJA_ACCESS_TOKEN: undefined,
+        PETPOOJA_WEBHOOK_SECRET: undefined,
+      },
+      (env) => {
+        expect(env.config.petpooja.enabled).toBe(false);
+        expect(() => env.assertProductionKeys()).not.toThrow();
+      }
+    );
+  });
+
+  it("refuses production on an unrecognized PETPOOJA_ENABLED value (fail closed)", async () => {
+    await inFreshEnv({ PETPOOJA_ENABLED: "garbage" }, (env) => {
+      expect(env.config.petpooja.enabled).toBe(false);
+      expect(() => env.assertProductionKeys()).toThrow(/PETPOOJA_ENABLED/);
+      expect(() => env.assertProductionKeys()).toThrow(/not a recognized boolean/);
+    });
+  });
+
+  it.each(["PETPOOJA_APP_KEY", "PETPOOJA_APP_SECRET", "PETPOOJA_ACCESS_TOKEN"])(
+    "refuses a whitespace-only Petpooja outbound credential: %s",
+    async (key) => {
+      await inFreshEnv({ [key]: "   " }, (env) => {
+        expect(() => env.assertProductionKeys()).toThrow(new RegExp(key));
+      });
+    }
+  );
+
+  it("refuses production when the outbound stock push is enabled but PETPOOJA_STOCK_URL is unset", async () => {
+    await inFreshEnv(
+      { PETPOOJA_STOCK_PUSH_ENABLED: "true", PETPOOJA_STOCK_URL: undefined },
+      (env) => {
+        expect(() => env.assertProductionKeys()).toThrow(/PETPOOJA_STOCK_URL/);
+        expect(() => env.assertProductionKeys()).toThrow(/unset/);
+      }
+    );
+  });
+
+  it("refuses production when an enabled stock push URL is not clean https", async () => {
+    await inFreshEnv(
+      {
+        PETPOOJA_STOCK_PUSH_ENABLED: "true",
+        PETPOOJA_STOCK_URL: "http://pos.example.test/V1/stock",
+      },
+      (env) => {
+        expect(() => env.assertProductionKeys()).toThrow(/PETPOOJA_STOCK_URL/);
+        expect(() => env.assertProductionKeys()).toThrow(/https/);
+      }
+    );
+  });
+
+  it("accepts a clean https stock URL when the outbound stock push is enabled (control)", async () => {
+    await inFreshEnv(
+      {
+        PETPOOJA_STOCK_PUSH_ENABLED: "true",
+        PETPOOJA_STOCK_URL: "https://pos.example.test/V1/stock",
+      },
+      (env) => {
+        expect(() => env.assertProductionKeys()).not.toThrow();
+      }
+    );
+  });
+
+  const NO_PROJECT_SOURCES: Record<string, string | undefined> = {
+    GCLOUD_PROJECT: undefined,
+    GOOGLE_CLOUD_PROJECT: undefined,
+    FIREBASE_PROJECT_ID: undefined,
+    FIREBASE_CONFIG: undefined,
+    FIREBASE_SERVICE_ACCOUNT: undefined,
+  };
+
+  it("refuses burgonomics-prod declaring staging when identity comes only from the service account", async () => {
+    await inFreshEnv(
+      {
+        ...NO_PROJECT_SOURCES,
+        BURGONOMICS_ENV: "staging",
+        FIREBASE_SERVICE_ACCOUNT: JSON.stringify({
+          project_id: "burgonomics-prod",
+          client_email: "svc@burgonomics-prod.iam.gserviceaccount.com",
+        }),
+      },
+      (env) => {
+        expect(() => env.assertProductionKeys()).toThrow(
+          /burgonomics-prod declared BURGONOMICS_ENV=staging/
+        );
+      }
+    );
+  });
+
+  it("closes the dev-declaration hole for a service-account-only production identity", async () => {
+    await inFreshEnv(
+      {
+        ...NO_PROJECT_SOURCES,
+        BURGONOMICS_ENV: "dev",
+        FIREBASE_SERVICE_ACCOUNT: JSON.stringify({ project_id: "burgonomics-prod" }),
+      },
+      (env) => {
+        expect(() => env.assertProductionKeys()).toThrow(
+          /burgonomics-prod declared BURGONOMICS_ENV=dev/
+        );
+      }
+    );
+  });
+
+  it("refuses burgonomics-prod declaring staging via GOOGLE_CLOUD_PROJECT alone", async () => {
+    await inFreshEnv(
+      {
+        ...NO_PROJECT_SOURCES,
+        BURGONOMICS_ENV: "staging",
+        GOOGLE_CLOUD_PROJECT: "burgonomics-prod",
+      },
+      (env) => {
+        expect(() => env.assertProductionKeys()).toThrow(
+          /burgonomics-prod declared BURGONOMICS_ENV=staging/
+        );
+      }
+    );
+  });
+
+  it("refuses the staging project declaring production when identity comes only from FIREBASE_CONFIG", async () => {
+    await inFreshEnv(
+      {
+        ...NO_PROJECT_SOURCES,
+        FIREBASE_CONFIG: JSON.stringify({ projectId: "burgonomics-7faa8" }),
+      },
+      (env) => {
+        expect(() => env.assertProductionKeys()).toThrow(
+          /staging project burgonomics-7faa8 declared production/
+        );
+      }
+    );
+  });
+
+  it.each(["production", "staging"])(
+    "refuses a declared-%s boot when no project identity source is set",
+    async (declared) => {
+      await inFreshEnv(
+        { ...NO_PROJECT_SOURCES, BURGONOMICS_ENV: declared },
+        (env) => {
+          expect(() => env.assertProductionKeys()).toThrow(
+            /cannot determine the Firebase project id/
+          );
+        }
+      );
+    }
+  );
+
+  it("ignores a malformed FIREBASE_SERVICE_ACCOUNT without leaking its contents, other sources still lock", async () => {
+    const leakMarker = "do-not-leak-this-value";
+    let message = "";
+    await inFreshEnv(
+      {
+        ...NO_PROJECT_SOURCES,
+        GOOGLE_CLOUD_PROJECT: "unit-project",
+        FIREBASE_SERVICE_ACCOUNT: `{"project_id":"${leakMarker}" trailing-garbage`,
+      },
+      (env) => {
+        try {
+          env.assertProductionKeys();
+        } catch (e: any) {
+          message = String(e?.message || e);
+        }
+        expect(env.config.firebase.projectId).toBe("unit-project");
+      }
+    );
+    expect(message).not.toContain(leakMarker);
+  });
+
+  it("trims padded Petpooja outbound credentials at parse time", async () => {
+    await inFreshEnv(
+      {
+        PETPOOJA_APP_KEY: "  live_pp_app_key  ",
+        PETPOOJA_APP_SECRET: "  live_pp_app_secret  ",
+        PETPOOJA_ACCESS_TOKEN: "  live_pp_access_token  ",
+        PETPOOJA_WEBHOOK_SECRET: "  live_pp_inbound  ",
+      },
+      (env) => {
+        expect(env.config.petpooja.appKey).toBe("live_pp_app_key");
+        expect(env.config.petpooja.appSecret).toBe("live_pp_app_secret");
+        expect(env.config.petpooja.accessToken).toBe("live_pp_access_token");
+        expect(env.config.petpooja.webhookSecret).toBe("live_pp_inbound");
+        expect(() => env.assertProductionKeys()).not.toThrow();
+      }
+    );
   });
 });
 

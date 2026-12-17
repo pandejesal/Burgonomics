@@ -120,6 +120,7 @@ describe("KOT Truth & Relay Semantics (Review Finding 5 & Limitations)", () => {
     savedDocs["products/prod_branch_truth_1_7765862"] = {
       id: "prod_branch_truth_1_7765862",
       branchId: "branch_truth_1",
+      name: "Smash Burger",
       petpoojaItemId: "7765862",
       price: 200,
       inStock: true,
@@ -147,7 +148,9 @@ describe("KOT Truth & Relay Semantics (Review Finding 5 & Limitations)", () => {
           quantity: 1,
         },
       ],
-      pricing: { grandTotal: 210, gst: 10 },
+      // New-model (ex-GST) order: carries the pricing engine's exclusive stamp
+      // (a legacy row without taxModel is GST-inclusive by definition).
+      pricing: { taxModel: "exclusive", taxInclusive: false, grandTotal: 210, gst: 10 },
       status: "pending",
     };
   });

@@ -21,6 +21,93 @@ function explicitMock(flag: string | undefined): boolean {
 }
 
 /**
+ * PETPOOJA_ENABLED parsing (hardened): values are trimmed and lowercased, so
+ * `False`, `FALSE`, `0`, `no` and `off` all disable the bridge (the old
+ * `!== "false"` check silently ENABLED it for every other spelling), while
+ * `true`, `1`, `yes` and `on` enable it. Unset (undefined) — and a
+ * whitespace-only value, which trims to unset — stays ENABLED to preserve the
+ * test-double semantics later code relies on (`isPetpoojaEnabled` only blocks
+ * a deliberate disable). An unrecognized non-empty value is `invalid` and
+ * fail-closed (disabled): `assertProductionKeys` refuses to boot on it in
+ * staging/production rather than guessing the operator's intent.
+ */
+function parsePetpoojaEnabled(raw: string | undefined): {
+  enabled: boolean;
+  invalid: boolean;
+  normalized: string;
+} {
+  if (raw === undefined) return { enabled: true, invalid: false, normalized: "" };
+  const normalized = String(raw).trim().toLowerCase();
+  if (normalized === "") return { enabled: true, invalid: false, normalized };
+  if (normalized === "true" || normalized === "1" || normalized === "yes" || normalized === "on") {
+    return { enabled: true, invalid: false, normalized };
+  }
+  if (
+    normalized === "false" ||
+    normalized === "0" ||
+    normalized === "no" ||
+    normalized === "off"
+  ) {
+    return { enabled: false, invalid: false, normalized };
+  }
+  return { enabled: false, invalid: true, normalized };
+}
+
+/** One project-identity candidate, trimmed/lowercased, or "" when unusable. */
+function normalizeProjectId(value: unknown): string {
+  return typeof value === "string" ? value.trim().toLowerCase() : "";
+}
+
+/**
+ * Project id from a JSON env source (`FIREBASE_CONFIG.projectId` or the
+ * service-account `project_id`). Parse failures are SILENTLY ignored — the
+ * raw JSON carries credentials and must never be logged; a malformed source
+ * simply contributes no identity and other sources (or the fail-closed
+ * undetermined-project guard) decide.
+ */
+function projectIdFromJson(raw: string | undefined, field: string): string {
+  if (!raw || !raw.trim()) return "";
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return "";
+    return normalizeProjectId((parsed as Record<string, unknown>)[field]);
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Every project-identity source the Admin SDK / Functions runtime can carry,
+ * in priority order: the plain env spellings first, then the runtime-injected
+ * `FIREBASE_CONFIG`, then the service-account JSON the Admin SDK actually
+ * initializes with (`cert()` binds that project). The old lock read only
+ * GCLOUD_PROJECT/FIREBASE_PROJECT_ID, so a process whose identity arrived
+ * solely via the service account (or GOOGLE_CLOUD_PROJECT) slipped the
+ * prod/staging mirror checks entirely.
+ */
+function resolvedProjectIds(): string[] {
+  const ids = [
+    normalizeProjectId(process.env.GCLOUD_PROJECT),
+    normalizeProjectId(process.env.GOOGLE_CLOUD_PROJECT),
+    normalizeProjectId(process.env.FIREBASE_PROJECT_ID),
+    projectIdFromJson(process.env.FIREBASE_CONFIG, "projectId"),
+    projectIdFromJson(process.env.FIREBASE_SERVICE_ACCOUNT, "project_id"),
+  ].filter(Boolean);
+  return [...new Set(ids)];
+}
+
+/**
+ * The Firebase/GCP project this process resolves to (highest-priority source),
+ * normalized for the prod/staging mirror checks. Deliberately NO fallback to
+ * `config.firebase.projectId` (which defaults to the staging project): that
+ * would mask the undetermined-project case the staging/production boot guard
+ * refuses.
+ */
+function resolvedFirebaseProjectId(): string {
+  return resolvedProjectIds()[0] ?? "";
+}
+
+/**
  * A positive finite number from an env string, else the default. `Number("6s")`
  * is NaN and `setTimeout(fn, NaN)` fires IMMEDIATELY, which would time out every
  * dispatch quote at once (audit finding 13); a NaN rupee threshold silently
@@ -108,8 +195,7 @@ function petpoojaDefaultUrl(value: string | undefined, devDefault: string): stri
 function petpoojaCallbackUrl(): string {
   const explicit = String(process.env.PETPOOJA_CALLBACK_URL || "").trim();
   if (explicit) return explicit;
-  const project =
-    process.env.GCLOUD_PROJECT || process.env.FIREBASE_PROJECT_ID || "";
+  const project = resolvedFirebaseProjectId();
   if (project) {
     return `https://asia-south1-${project}.cloudfunctions.net/api/petpooja/webhook`;
   }
@@ -121,10 +207,7 @@ function petpoojaCallbackUrl(): string {
 
 export const config = {
   firebase: {
-    projectId:
-      process.env.GCLOUD_PROJECT ||
-      process.env.FIREBASE_PROJECT_ID ||
-      "burgonomics-7faa8",
+    projectId: resolvedFirebaseProjectId() || "burgonomics-7faa8",
     region:
       process.env.FUNCTION_REGION || process.env.FIREBASE_REGION || "asia-south1",
   },
@@ -166,7 +249,7 @@ export const config = {
     scheduleCron: (process.env.RAZORPAYX_PAYOUT_CRON || "").trim() || "0 9 2 * *",
   },
   petpooja: {
-    enabled: process.env.PETPOOJA_ENABLED !== "false",
+    enabled: parsePetpoojaEnabled(process.env.PETPOOJA_ENABLED).enabled,
     /**
      * Outbound item on/off stock push. VENDOR-MANAGED and disabled by default
      * (Petpooja instruction, 2026-12): the vendor's integration consumes OUR
@@ -175,15 +258,22 @@ export const config = {
      * future endpoint the vendor explicitly approves.
      */
     stockPushEnabled: process.env.PETPOOJA_STOCK_PUSH_ENABLED === "true",
-    appKey: process.env.PETPOOJA_APP_KEY || "",
-    appSecret: process.env.PETPOOJA_APP_SECRET || "",
-    accessToken: process.env.PETPOOJA_ACCESS_TOKEN || "",
-    // Inbound HMAC secret, NEVER sent outbound. Starts as a copy of
-    // APP_SECRET (Petpooja signs with the issued secret today) — set it
-    // independently to rotate inbound trust without touching outbound auth.
-    webhookSecret: process.env.PETPOOJA_WEBHOOK_SECRET || "",
-    // Per-outlet tokens take precedence when the payload's restID maps here;
-    // `webhookSecret` remains the fallback for unmapped outlets (migration-safe).
+    // Outbound credentials are trimmed at parse time so a whitespace-only
+    // value is simply unset: REQUIRED_SECRETS/assertWebhookSecrets then fail
+    // the boot closed instead of treating "   " as a real key/token, and a
+    // padded real value reaches the vendor unpadded.
+    appKey: String(process.env.PETPOOJA_APP_KEY || "").trim(),
+    appSecret: String(process.env.PETPOOJA_APP_SECRET || "").trim(),
+    accessToken: String(process.env.PETPOOJA_ACCESS_TOKEN || "").trim(),
+    // Inbound static Bearer token, NEVER sent outbound and NEVER a copy of
+    // APP_SECRET: the vendor sends unsigned bearer callbacks (Bearer or the
+    // `x-petpooja-token` header), there is no inbound HMAC. Accepted only
+    // while the per-outlet map below is unconfigured; outbound credentials
+    // (APP_KEY/APP_SECRET/ACCESS_TOKEN) are never inbound credentials.
+    webhookSecret: String(process.env.PETPOOJA_WEBHOOK_SECRET || "").trim(),
+    // Per-outlet tokens are EXCLUSIVE when this map has entries: the payload's
+    // restID must map here. `webhookSecret` authenticates only while the map
+    // is empty/unconfigured (single-secret backward compatibility).
     webhookTokens: petpoojaWebhookTokens.tokens,
     webhookTokensError: petpoojaWebhookTokens.error,
     menuUrl: petpoojaDefaultUrl(
@@ -358,9 +448,9 @@ const REQUIRED_SECRETS: Array<[envName: string, value: () => string]> = [
   ["RAZORPAY_KEY_ID", () => config.razorpay.keyId],
   ["RAZORPAY_KEY_SECRET", () => config.razorpay.keySecret],
   ["RAZORPAY_WEBHOOK_SECRET", () => config.razorpay.webhookSecret],
-  ["PETPOOJA_APP_KEY", () => config.petpooja.appKey],
-  ["PETPOOJA_APP_SECRET", () => config.petpooja.appSecret],
-  ["PETPOOJA_ACCESS_TOKEN", () => config.petpooja.accessToken],
+  ["PETPOOJA_APP_KEY", () => (config.petpooja.appKey || "").trim()],
+  ["PETPOOJA_APP_SECRET", () => (config.petpooja.appSecret || "").trim()],
+  ["PETPOOJA_ACCESS_TOKEN", () => (config.petpooja.accessToken || "").trim()],
   // Inbound callback bearer (verifyPetpoojaAuth 401s every callback while it
   // is empty). A live boot that can push KOTs but can never hear back would
   // freeze orders mid-flight — fail closed here, like the dispatch callback
@@ -477,16 +567,17 @@ export function assertPayoutsConfigured(): void {
 export function assertWebhookSecrets(
   options: { perEnabledIntegrations?: boolean } = {}
 ): void {
+  // Whitespace-only is missing, not a secret (trimmed read, so a config
+  // mutated back to padding after boot cannot smuggle a blank past the gate).
+  const isMissing = (read: () => string) => !String(read() || "").trim();
   const missing = REQUIRED_SECRETS.filter(([name, read]) =>
-    options.perEnabledIntegrations
-      ? integrationEnabledForSecret(name) && !read()
-      : !read()
+    options.perEnabledIntegrations ? integrationEnabledForSecret(name) && isMissing(read) : isMissing(read)
   ).map(([name]) => name);
 
   // Retired Porter: only a deliberate re-enable makes its secrets mandatory.
   if (config.porter.enabled) {
     for (const [name, read] of RETIRED_PORTER_SECRETS) {
-      if (!read()) missing.push(name);
+      if (isMissing(read)) missing.push(name);
     }
   }
 
@@ -597,15 +688,9 @@ function activeMockFlags(): string[] {
  */
 function stagingMocksAllowed(): boolean {
   if (process.env.ALLOW_STAGING_MOCKS !== "true") return false;
-  const projectId = String(
-    process.env.GCLOUD_PROJECT ||
-      process.env.FIREBASE_PROJECT_ID ||
-      config.firebase.projectId ||
-      ""
-  )
-    .trim()
-    .toLowerCase();
-  return projectId !== "burgonomics-prod";
+  // Every identity source counts: a service-account-only production identity
+  // must not unlock staging mocks through the env spellings reading otherwise.
+  return resolvedFirebaseProjectId() !== "burgonomics-prod";
 }
 
 /** Razorpay test-mode key ids are always `rzp_test_*` (live: `rzp_live_*`). */
@@ -679,6 +764,20 @@ export function assertProductionKeys(): void {
   // Using deploymentEnv() directly ensures Cloud Run containers (which always set
   // NODE_ENV=production) honor BURGONOMICS_ENV="dev" or "staging".
   const declared = deploymentEnv();
+  // An unrecognized PETPOOJA_ENABLED (e.g. "garbage", "2") parses fail-closed
+  // to disabled, but a staging/production boot must refuse outright rather
+  // than silently run with the bridge off: the operator's typo is exactly the
+  // ambiguity this assert exists to reject. Dev keeps the fail-closed parse
+  // without the boot refusal.
+  if (declared !== "dev") {
+    const parsedPetpoojaEnabled = parsePetpoojaEnabled(process.env.PETPOOJA_ENABLED);
+    if (parsedPetpoojaEnabled.invalid) {
+      throw new Error(
+        `FATAL: PETPOOJA_ENABLED=${JSON.stringify(parsedPetpoojaEnabled.normalized)} is not a recognized boolean ` +
+          `in ${declared} — set it to true/1/yes/on or false/0/no/off. Refusing to boot on an ambiguous POS bridge flag.`
+      );
+    }
+  }
   // A Petpooja-only process with Petpooja disabled would boot with no usable
   // feature at all. Refuse that ambiguity rather than silently serving 503s.
   if (config.petpoojaOnly && !config.petpooja.enabled) {
@@ -702,17 +801,41 @@ export function assertProductionKeys(): void {
     }
     // The live project may never run in a non-production lane: declaring
     // staging would accept test keys and vendor test hosts on prod traffic.
-    const projectId =
-      process.env.GCLOUD_PROJECT || process.env.FIREBASE_PROJECT_ID || "";
-    if (projectId === "burgonomics-prod") {
+    // resolvedFirebaseProjectId() covers every Admin-SDK identity source
+    // (env spellings, FIREBASE_CONFIG, service-account JSON), not just the
+    // two plain env vars.
+    if (resolvedFirebaseProjectId() === "burgonomics-prod") {
       throw new Error(
         "FATAL: project burgonomics-prod declared BURGONOMICS_ENV=staging — " +
           "production MUST declare BURGONOMICS_ENV=production."
       );
     }
+    // Fail closed when NO source names a project: an identity-less staging
+    // boot could be the live tenant wearing no discoverable name, and the
+    // mirror checks above would silently never fire.
+    if (resolvedFirebaseProjectId() === "") {
+      throw new Error(
+        "FATAL: cannot determine the Firebase project id in staging — set " +
+          "GCLOUD_PROJECT (or GOOGLE_CLOUD_PROJECT / FIREBASE_PROJECT_ID / " +
+          "FIREBASE_CONFIG projectId / FIREBASE_SERVICE_ACCOUNT project_id). " +
+          "Refusing to boot with an ambiguous project identity."
+      );
+    }
     return;
   }
-  if (declared !== "production") return;
+  if (declared !== "production") {
+    // Close the dev-declaration hole: staging on burgonomics-prod is refused
+    // in the branch above, but `dev` used to early-return here — so the live
+    // project could boot with every production guard asleep by declaring
+    // BURGONOMICS_ENV=dev. The live tenant must declare production, full stop.
+    if (resolvedFirebaseProjectId() === "burgonomics-prod") {
+      throw new Error(
+        `FATAL: project burgonomics-prod declared BURGONOMICS_ENV=${declared} — ` +
+          "production MUST declare BURGONOMICS_ENV=production."
+      );
+    }
+    return;
+  }
   // Declared production (or explicit production NODE_ENV): enforce credentials
   // for every ENABLED integration. Razorpay and the delivery OTP are core and
   // always required; a capability that is explicitly switched off (for example
@@ -769,10 +892,18 @@ export function assertProductionKeys(): void {
     );
   }
   // The staging project may never declare production: that would enable the
-  // live-only guards and accept live keys on staging data.
-  const declaredProject =
-    process.env.GCLOUD_PROJECT || process.env.FIREBASE_PROJECT_ID || "";
-  if (declaredProject === "burgonomics-7faa8") {
+  // live-only guards and accept live keys on staging data. An undeterminable
+  // project identity refuses here too — without a name, neither mirror check
+  // can prove this is not the staging tenant.
+  if (resolvedFirebaseProjectId() === "") {
+    throw new Error(
+      "FATAL: cannot determine the Firebase project id in production — set " +
+        "GCLOUD_PROJECT (or GOOGLE_CLOUD_PROJECT / FIREBASE_PROJECT_ID / " +
+        "FIREBASE_CONFIG projectId / FIREBASE_SERVICE_ACCOUNT project_id). " +
+        "Refusing to boot with an ambiguous project identity."
+    );
+  }
+  if (resolvedFirebaseProjectId() === "burgonomics-7faa8") {
     throw new Error(
       "FATAL: the staging project burgonomics-7faa8 declared production — " +
         "refusing to enable live-only guards on staging."
@@ -781,17 +912,25 @@ export function assertProductionKeys(): void {
   // An enabled POS bridge must point at real endpoints. The old defaults were
   // the vendor's DEV hosts and were used verbatim in production, so a missing
   // override silently pushed live KOTs, 86ing and cancels at a dev gateway.
-  // PETPOOJA_STOCK_URL is deliberately NOT required: item on/off stock push is
-  // vendor-managed (PETPOOJA_STOCK_PUSH_ENABLED, default false) and the vendor
-  // asked us not to call it. It stays parsed for a future approved endpoint.
+  // PETPOOJA_MENU_URL is NOT required at boot: a dead menu pull must not gate
+  // KOT/cancel. If it IS configured (non-empty) it joins the dev-host/https
+  // validation below. PETPOOJA_STOCK_URL is required ONLY when the outbound
+  // stock push is explicitly enabled (PETPOOJA_STOCK_PUSH_ENABLED=true): by
+  // default item on/off stock push is vendor-managed and the vendor asked us
+  // not to call it, so an empty stock URL is a valid configuration then. When
+  // enabled, the stock URL joins the same missing/dev-host/https checks below —
+  // an enabled push at an empty, dev-host, http or credentialed URL must refuse
+  // the boot rather than fail per-toggle.
   if (config.petpooja.enabled) {
-    const petpoojaUrls: Array<[string, string]> = [
-      ["PETPOOJA_MENU_URL", config.petpooja.menuUrl],
+    const requiredUrls: Array<[string, string]> = [
       ["PETPOOJA_ORDER_URL", config.petpooja.orderUrl],
       ["PETPOOJA_CANCEL_URL", config.petpooja.cancelUrl],
       ["PETPOOJA_CALLBACK_URL", config.petpooja.callbackUrl],
     ];
-    const missingUrls = petpoojaUrls
+    if (config.petpooja.stockPushEnabled) {
+      requiredUrls.push(["PETPOOJA_STOCK_URL", config.petpooja.stockUrl]);
+    }
+    const missingUrls = requiredUrls
       .filter(([, value]) => !String(value || "").trim())
       .map(([name]) => name);
     if (missingUrls.length > 0) {
@@ -799,6 +938,12 @@ export function assertProductionKeys(): void {
         `FATAL: Petpooja is enabled in production but ${missingUrls.join(", ")} ` +
           `${missingUrls.length === 1 ? "is" : "are"} unset — the vendor's dev hosts are never used in production.`
       );
+    }
+    // Required URLs plus any configured non-empty optional URL (menu) are
+    // validated for dev-hosts/https; an unset optional URL is simply skipped.
+    const petpoojaUrls: Array<[string, string]> = [...requiredUrls];
+    if (String(config.petpooja.menuUrl || "").trim()) {
+      petpoojaUrls.push(["PETPOOJA_MENU_URL", config.petpooja.menuUrl]);
     }
     const devHosted = petpoojaUrls
       .filter(([, value]) =>
@@ -811,6 +956,33 @@ export function assertProductionKeys(): void {
     if (devHosted.length > 0) {
       throw new Error(
         `FATAL: ${devHosted.join(", ")} points at Petpooja's DEV hosts in production — ` +
+          `set the live endpoints issued for this merchant.`
+      );
+    }
+    // Live endpoints must be real https URLs: an http:// override would put
+    // KOT payloads (and credentials) on the wire in cleartext, embedded
+    // userinfo is a credential-in-URL smell, and a malformed value would only
+    // fail later as a lost order. No host allowlist — the vendor issues these
+    // hosts per merchant, so any well-formed https endpoint is accepted.
+    const invalidUrls = petpoojaUrls
+      .filter(([, value]) => {
+        try {
+          const parsed = new URL(String(value).trim());
+          return (
+            parsed.protocol !== "https:" ||
+            !!parsed.username ||
+            !!parsed.password ||
+            !parsed.hostname
+          );
+        } catch {
+          return true;
+        }
+      })
+      .map(([name]) => name);
+    if (invalidUrls.length > 0) {
+      throw new Error(
+        `FATAL: ${invalidUrls.join(", ")} must be valid https URL(s) in production ` +
+          `(https scheme via URL parsing, no http, no credentials, not malformed) — ` +
           `set the live endpoints issued for this merchant.`
       );
     }

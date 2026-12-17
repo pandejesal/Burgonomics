@@ -147,6 +147,8 @@ import { pushOrderToPetpooja } from "../src/modules/petpooja/orderPush";
 function seedDueOrder(id: string, createdAt: number) {
   savedDocs[`orders/${id}`] = {
     id,
+    // Server-cash marker: admitted, so the caller-less claim may take it.
+    paymentChannel: "cash",
     branchId: "branch_ahmedabad_1",
     fulfillment: "takeaway",
     payment: { method: "cod" },

@@ -1,9 +1,11 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import {
+  authorizeHttpTopicPublish,
   filterReleasableTopics,
   filterSubscribableTopics,
   normalizeBranchScope,
   topicCallerFromClaims,
+  topicsForStaffScope,
 } from "../src/modules/notifications/topics";
 
 const { docs, control } = vi.hoisted(() => ({
@@ -95,11 +97,39 @@ describe("filterSubscribableTopics", () => {
     expect(out.every((t) => /^branch_b\d+_orders$/.test(t))).toBe(true);
   });
 
-  it("tickets_escalated stays staff-only (unchanged by SEC-01)", () => {
+  it("tickets_escalated is brand/support/regional-only (cross-branch fan-out)", () => {
     expect(filterSubscribableTopics(["tickets_escalated"], { role: "customer" })).toEqual([]);
+    // Branch-scoped staff no longer receive EVERY branch's escalations: they
+    // are paged on their own branch_<id>_tickets topic instead.
     expect(
-      filterSubscribableTopics(["tickets_escalated"], { role: "branch_staff", branchIds: [] })
+      filterSubscribableTopics(["tickets_escalated"], { role: "branch_staff", branchIds: ["b1"] })
+    ).toEqual([]);
+    expect(
+      filterSubscribableTopics(["tickets_escalated"], { role: "branch_owner", branchIds: ["b1"] })
+    ).toEqual([]);
+    expect(
+      filterSubscribableTopics(["tickets_escalated"], { role: "regional_manager" })
     ).toEqual(["tickets_escalated"]);
+    expect(filterSubscribableTopics(["tickets_escalated"], { role: "support" })).toEqual([
+      "tickets_escalated",
+    ]);
+    expect(
+      filterSubscribableTopics(["tickets_escalated"], { role: "brand_owner", isBrandAdmin: true })
+    ).toEqual(["tickets_escalated"]);
+  });
+
+  it("topicsForStaffScope mirrors the subscribe gate (no tickets_escalated for branch roles)", () => {
+    const branchStaff = topicsForStaffScope({ role: "branch_staff", branchIds: ["b1"] });
+    expect(branchStaff).toEqual(["branch_b1_orders", "branch_b1_tickets"]);
+    expect(branchStaff).not.toContain("tickets_escalated");
+
+    const regional = topicsForStaffScope({ role: "regional_manager", branchIds: ["b1"] });
+    expect(regional).toContain("tickets_escalated");
+    expect(regional).toContain("regional_managers");
+
+    const brand = topicsForStaffScope({ role: "brand_owner", isBrandAdmin: true, branchIds: [] });
+    expect(brand).toEqual(expect.arrayContaining(["superadmins", "tickets_escalated"]));
+    expect(brand).not.toContain("branch_b1_orders");
   });
 
   it("builds the caller from existing claims only (SEC-01)", () => {
@@ -215,5 +245,83 @@ describe("legacy scope shapes and doc fallback (SEC-01b)", () => {  const topics
       branchIds: ["branch_B"],
     });
     expect(scoped.branchIds).toEqual(["branch_B"]);
+  });
+});
+
+// HTTP PUBLISH (POST /notifications/dispatch topic path) is a stricter
+// authority than subscribe: receiving a topic never implied sending to it.
+describe("authorizeHttpTopicPublish", () => {
+  const support = { role: "support" };
+  const brand = { role: "brand_owner", isBrandAdmin: true };
+  const regional = { role: "regional_manager", branchIds: ["b1"] };
+  const branchStaff = { role: "branch_staff", branchIds: ["b1"] };
+  const branchOwner = { role: "branch_owner", branchIds: ["b1"] };
+  const customer = { role: "customer", branchIds: ["b1"] };
+
+  it("global fan-out topics publish ONLY as brand/support", () => {
+    for (const topic of ["tickets_escalated", "regional_managers", "superadmins"]) {
+      expect(authorizeHttpTopicPublish(support, topic).allowed).toBe(true);
+      expect(authorizeHttpTopicPublish(brand, topic).allowed).toBe(true);
+      // Low-privilege roles are removed from global escalation publishing
+      // even when the topic is inside their subscribe scope (regional).
+      expect(authorizeHttpTopicPublish(branchStaff, topic).allowed).toBe(false);
+      expect(authorizeHttpTopicPublish(branchOwner, topic).allowed).toBe(false);
+      expect(authorizeHttpTopicPublish(regional, topic).allowed).toBe(false);
+      expect(authorizeHttpTopicPublish(customer, topic).allowed).toBe(false);
+    }
+  });
+
+  it("branch topics publish as brand/support anywhere, else own-branch only", () => {
+    expect(authorizeHttpTopicPublish(support, "branch_b2_orders")).toMatchObject({
+      allowed: true,
+      branchId: "b2",
+    });
+    expect(authorizeHttpTopicPublish(brand, "branch_b2_tickets").allowed).toBe(true);
+    expect(authorizeHttpTopicPublish(branchStaff, "branch_b1_orders")).toMatchObject({
+      allowed: true,
+      branchId: "b1",
+    });
+    expect(authorizeHttpTopicPublish(branchStaff, "branch_b2_orders")).toMatchObject({
+      allowed: false,
+      reason: "branch_outside_scope",
+    });
+    expect(authorizeHttpTopicPublish(branchStaff, "branch_b1_orders")!.allowed).toBe(true);
+    expect(
+      authorizeHttpTopicPublish({ role: "branch_staff", branchIds: [] }, "branch_b1_orders")
+        .allowed
+    ).toBe(false);
+  });
+
+  it("confines HTTP data to the server-template key vocabulary", () => {
+    const ok = { type: "NEW_KOT", orderId: "o1", orderNumber: "BG-1", branchId: "b1" };
+    expect(authorizeHttpTopicPublish(branchStaff, "branch_b1_orders", ok).allowed).toBe(true);
+    expect(authorizeHttpTopicPublish(support, "branch_b1_orders", ok).allowed).toBe(true);
+    // No data at all is fine (copy-only brand announcements).
+    expect(authorizeHttpTopicPublish(support, "branch_b1_orders").allowed).toBe(true);
+    // Rogue keys (click_action smuggling, arbitrary payloads) refuse for
+    // EVERY HTTP caller, brand included; trusted server sends bypass HTTP.
+    for (const rogue of [
+      { click_action: "https://evil.example" },
+      { url: "https://evil.example" },
+      { type: "NEW_KOT", secret: "x" },
+    ]) {
+      expect(authorizeHttpTopicPublish(branchStaff, "branch_b1_orders", rogue)).toMatchObject({
+        allowed: false,
+        reason: "data_keys_forbidden",
+      });
+      expect(authorizeHttpTopicPublish(brand, "branch_b1_orders", rogue).allowed).toBe(false);
+    }
+    // A branchId naming a DIFFERENT branch than the topic is smuggling.
+    expect(
+      authorizeHttpTopicPublish(branchStaff, "branch_b1_orders", { branchId: "b2" })
+    ).toMatchObject({ allowed: false, reason: "data_keys_forbidden" });
+  });
+
+  it("refuses unknown topic shapes and non-staff callers fail-closed", () => {
+    for (const topic of ["upcoming_b1", "all_devices", "branch_b1", "B1", "", 42]) {
+      expect(authorizeHttpTopicPublish(brand, topic as any).allowed).toBe(false);
+    }
+    expect(authorizeHttpTopicPublish({} as any, "branch_b1_orders").allowed).toBe(false);
+    expect(authorizeHttpTopicPublish(customer, "branch_b1_orders").allowed).toBe(false);
   });
 });

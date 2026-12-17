@@ -7,6 +7,7 @@ import type { StaffCaller } from "../../core/middleware";
 import {
   buildSettlementStatement,
   isBranchFeeApplicable,
+  isUnstampedSettlementOrder,
   previousSettlementMonthKey,
   settlementCsv,
   settlementMonthBounds,
@@ -251,8 +252,9 @@ function millisOf(value: unknown, fallback: number): number {
 
 /**
  * ONE query key: the server-normalised numeric `settlementEffectiveAtMs`.
- * Legacy rows are backfilled by the reviewed staging step; no guessed fallback
- * field is queried. Both bounds are numeric, and the composite index covers
+ * Rows without it are NOT guessed at; the completeness probe below counts them
+ * for the month and keeps the statement incomplete until the reviewed staging
+ * backfill stamps them. Both bounds are numeric, and the composite index covers
  * (branchId, settlementEffectiveAtMs).
  */
 const SETTLEMENT_TIME_FIELD = SETTLEMENT_EFFECTIVE_AT_FIELD;
@@ -301,6 +303,62 @@ async function readBranchMonthOrders(
     // rows themselves overflow the cap. Both mean "a floor, not the month".
     truncated: !exhausted || eligible.length > orderCap,
   };
+}
+
+/**
+ * M7/R5-F1: the completeness probe for un-stamped legacy orders.
+ *
+ * The canonical month query can only see rows that carry `settlementEffectiveAtMs`.
+ * A legacy row without the stamp is therefore invisible to it — and a statement
+ * built only from that query would report `complete: true` while quietly
+ * omitting real money. Firestore cannot query "field is missing", so this probe
+ * scans the branch's rows whose `createdAt` falls inside the month and counts
+ * the money-bearing ones that have no readable stamp. The count is injected into
+ * the statement summary and forces `complete: false` with an explicit note.
+ *
+ * Two passes: `createdAt` is a Firestore Timestamp on server-written rows, but
+ * older/migrated rows can carry an ISO string. A single range query can only
+ * match one of those types, so both are scanned and de-duplicated by doc id.
+ * The same page bound as the unresolved-capture scan applies; hitting it means
+ * the count is a floor and the statement stays incomplete.
+ */
+export async function readLegacyUnstampedOrderCount(
+  branchId: string,
+  month: SettlementMonthBounds,
+  limits: SettlementScanLimits
+): Promise<{ count: number; truncated: boolean }> {
+  const ids = new Set<string>();
+
+  const probe = async (lower: string | Date, upper: string | Date): Promise<boolean> =>
+    forEachSettlementPage(
+      (limit) => {
+        const query: any = db
+          .collection("orders")
+          .where("branchId", "==", branchId)
+          .where("createdAt", ">=", lower)
+          .where("createdAt", "<", upper);
+        // Firestore requires the FIRST orderBy to be the range field; the
+        // implicit document-id tiebreaker keeps the keyset cursor exact across
+        // rows that share a millisecond.
+        return query.orderBy("createdAt", "asc").limit(limit);
+      },
+      limits.pageSize,
+      limits.maxUnresolvedPages,
+      (docs) => {
+        for (const doc of docs) {
+          const data = typeof doc.data === "function" ? doc.data() : null;
+          if (!data) continue;
+          if (isUnstampedSettlementOrder({ id: doc.id, ...data })) ids.add(doc.id);
+        }
+      }
+    );
+
+  const timestampsExhausted = await probe(new Date(month.startMs), new Date(month.endMs));
+  const stringsExhausted = await probe(
+    new Date(month.startMs).toISOString(),
+    new Date(month.endMs).toISOString()
+  );
+  return { count: ids.size, truncated: !(timestampsExhausted && stringsExhausted) };
 }
 
 /**
@@ -589,6 +647,12 @@ async function generateSettlementStatementAttempt(
   const unresolved = await readUnresolvedCaptureCount(branchId, month, scanLimits);
   summary.captureUnresolved = unresolved.count;
   summary.unresolvedTruncated = unresolved.truncated;
+  // R5-F1: un-stamped legacy rows are invisible to the canonical month query.
+  // Count them for this branch/month so the statement can never claim to be
+  // complete while their money is missing.
+  const legacyUnstamped = await readLegacyUnstampedOrderCount(branchId, month, scanLimits);
+  summary.legacyUnstampedOrders = legacyUnstamped.count;
+  summary.legacyUnstampedTruncated = legacyUnstamped.truncated;
 
   // STEP 1 dual-read: `branch_secrets/{branchId}` wins when it carries a
   // commercial field, otherwise the branch document value stands. With no
@@ -625,8 +689,19 @@ async function generateSettlementStatementAttempt(
   }
 
   // A truncated scan is a floor, never proof of an empty month: trades beyond
-  // the cap are unseen, so omitting here would silently skip the branch.
-  if (input.omitWhenEmpty && !truncated && !feeApplicable.applicable && !traded && !unresolved.count && !unresolved.truncated) {
+  // the cap are unseen, so omitting here would silently skip the branch. An
+  // un-stamped legacy row (or a truncated probe) is the same hazard: the branch
+  // has money in the month even though the canonical query saw no order.
+  if (
+    input.omitWhenEmpty &&
+    !truncated &&
+    !feeApplicable.applicable &&
+    !traded &&
+    !unresolved.count &&
+    !unresolved.truncated &&
+    !legacyUnstamped.count &&
+    !legacyUnstamped.truncated
+  ) {
     return null;
   }
 

@@ -55,6 +55,9 @@ const h = vi.hoisted(() => {
       if (savedDocs[path] === undefined) throw new Error(`No document to update: ${path}`);
       savedDocs[path] = { ...savedDocs[path], ...data };
     }),
+    delete: vi.fn(async () => {
+      delete savedDocs[path];
+    }),
   });
 
   const mockDb: any = {
@@ -92,6 +95,7 @@ const h = vi.hoisted(() => {
         get: (ref: any) => ref.get(),
         set: (ref: any, data: any, opts?: any) => ref.set(data, opts),
         update: (ref: any, data: any) => ref.update(data),
+        delete: (ref: any) => ref.delete(),
       }),
   };
 
@@ -299,6 +303,60 @@ describe("sold-out timer", () => {
     });
     expect(posPushes).toHaveLength(0);
     expect(snapshots).toHaveLength(0);
+  });
+
+  it("#16: a failed restore POS push records a pending divergence with the restored want", async () => {
+    seedSoldOut("prod_b1_30791", Date.now() - 1_000);
+    state.posPushResult = false;
+
+    const result = await restoreDueSoldOutItems();
+
+    expect(result.posFailed).toBe(1);
+    expect(savedDocs["pos_sync_divergences/b1_30791"]).toMatchObject({
+      branchId: "b1",
+      itemId: "30791",
+      productId: "prod_b1_30791",
+      wantInStock: true,
+    });
+  });
+
+  it("#16: a synced restore POS push clears any stale divergence row", async () => {
+    seedSoldOut("prod_b1_30791", Date.now() - 1_000);
+    savedDocs["pos_sync_divergences/b1_30791"] = {
+      branchId: "b1",
+      itemId: "30791",
+      productId: "prod_b1_30791",
+      wantInStock: true,
+      attempts: 1,
+      generation: 1,
+    };
+
+    const result = await restoreDueSoldOutItems();
+
+    expect(result.posSynced).toBe(1);
+    expect(savedDocs["pos_sync_divergences/b1_30791"]).toBeUndefined();
+  });
+
+  it("#16: a restore that loses to a staff re-86 (conflict) leaves the divergence row untouched", async () => {
+    seedSoldOut("prod_b1_30791", Date.now() - 1_000);
+    savedDocs["pos_sync_divergences/b1_30791"] = {
+      branchId: "b1",
+      itemId: "30791",
+      productId: "prod_b1_30791",
+      wantInStock: false,
+      attempts: 1,
+      generation: 1,
+    };
+    state.afterScan = () => {
+      productOf("prod_b1_30791").disabledUntil = {
+        toMillis: () => Date.now() + 2 * 60 * 60 * 1000,
+      };
+    };
+
+    const result = await restoreDueSoldOutItems();
+
+    expect(result.restoredCount).toBe(0);
+    expect(savedDocs["pos_sync_divergences/b1_30791"]).toMatchObject({ wantInStock: false });
   });
 
   it("a POS-originated 86 clears the timer, so the worker can never resurrect it", async () => {

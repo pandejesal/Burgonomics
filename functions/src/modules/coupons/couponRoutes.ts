@@ -106,6 +106,32 @@ function couponActor(req: AuthenticatedRequest): CouponActor {
 }
 
 /**
+ * The authoritative branch for a CUSTOMER coupon surface (quote preview and
+ * the offers list). When the client sends a `storeId`, the store→branch
+ * resolution is authoritative and runs FIRST: the store's linked branch
+ * wins and a disagreeing client-claimed `branchId` is ignored (mirroring
+ * `createOnlineDraft`, where the store's linked branch decides and a
+ * mismatched branchId is refused). Trusting the claimed branchId first
+ * would preview/list another outlet's coupons. An unlinked or unreadable
+ * store degrades to null (brand-wide) — the explicit branchId is NOT a
+ * fallback once a storeId was sent. Only when NO storeId was sent does the
+ * explicit branchId apply.
+ */
+async function resolveCouponBranchId(
+  storeId: string | null | undefined,
+  explicitBranchId: string | null | undefined
+): Promise<string | null> {
+  if (storeId) {
+    try {
+      return await resolveBranchId({ storeId });
+    } catch {
+      return null;
+    }
+  }
+  return explicitBranchId || null;
+}
+
+/**
  * POST /coupons/quote
  *
  * The cart is priced by the SAME engine that charges it (catalogue prices, not
@@ -115,18 +141,14 @@ function couponActor(req: AuthenticatedRequest): CouponActor {
 export async function handleCouponQuote(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
     const body = req.body as z.infer<typeof couponQuoteSchema>;
-    // Resolve the branch the same way the payment does (store → linked branch).
-    // A store that is not linked yet cannot honour a branch-scoped coupon, so
+    // Branch resolution is store-first (see resolveCouponBranchId): a sent
+    // storeId decides the outlet and a disagreeing claimed branchId is
+    // ignored, so a preview can never quote another outlet's coupon. A
+    // store that is not linked yet cannot honour a branch-scoped coupon, so
     // the resolution failure is not fatal for a preview: brand-wide codes still
     // quote, and a branch-scoped one refuses with its own honest message.
-    let branchId = body.branchId ?? "";
-    if (!branchId && body.storeId) {
-      try {
-        branchId = await resolveBranchId({ storeId: body.storeId });
-      } catch {
-        branchId = "";
-      }
-    }
+    const branchId =
+      (await resolveCouponBranchId(body.storeId ?? null, body.branchId ?? null)) ?? "";
     // Food subtotal comes from the server catalogue. "takeaway" is used only to
     // obtain the subtotal — packaging and delivery are the fees route's job, so
     // no delivery quote is needed for a discount preview.
@@ -202,10 +224,23 @@ export async function handleListAvailableCoupons(
   res: Response
 ): Promise<void> {
   try {
-    const branchId =
+    // The customer app addresses its outlet as a STORE (same as the quote
+    // route's `storeId`): resolve store → branch FIRST exactly like
+    // handleCouponQuote does, so a branch-scoped coupon is LISTED for the
+    // outlet that can honour it instead of being filtered out by a null
+    // branch. The store's linked branch wins over a disagreeing claimed
+    // `branchId`; an unlinked/unreadable store degrades to brand-wide
+    // listing (never invents a branch, never falls back to the claimed
+    // branch), matching the quote preview's contract.
+    const explicitBranchId =
       typeof req.query.branchId === "string" && req.query.branchId.trim()
         ? req.query.branchId.trim()
         : null;
+    const storeId =
+      typeof req.query.storeId === "string" && req.query.storeId.trim()
+        ? req.query.storeId.trim()
+        : null;
+    const branchId = await resolveCouponBranchId(storeId, explicitBranchId);
     const coupons = await listAvailableCoupons({
       branchId,
       customerId: req.user?.uid ?? null,

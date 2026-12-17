@@ -1039,7 +1039,11 @@ describe("Razorpay webhook idempotency (real handler)", () => {
     expect(savedDocs["orders/order_replay_1"]["payment.gatewayCreatedAtMs"]).toBe(1706745600000);
   });
 
-  it("later payment.captured corrects an over-stated order.paid capture without regressing later status", async () => {
+  it("later payment.captured for an UNDERPAID correction parks for review (no silent capture-truth rewrite)", async () => {
+    // W1-R6-F3: "isCaptureCorrection" only says WHERE the number came from. An
+    // order priced at 25000 paise whose corrected capture is 10000 paise is
+    // underpaid; the old behaviour skipped the amount gate, rewrote the recorded
+    // capture and left the order confirmed — a silent ₹150 shortfall.
     savedDocs["orders/order_partial_corr_1"] = {
       id: "order_partial_corr_1",
       branchId: "branch_surat_01",
@@ -1073,13 +1077,23 @@ describe("Razorpay webhook idempotency (real handler)", () => {
     };
     const call = mockReqRes(payload);
     await handleRazorpayWebhook(call.req, call.res);
+    // Money is real: acknowledged so Razorpay does not retry a capture it took.
     expect(call.out().statusCode).toBe(200);
     const order = savedDocs["orders/order_partial_corr_1"];
+    // A later status is never regressed and the sale is never re-confirmed …
     expect(order.status).toMatchObject({ code: "PREPARING" });
-    expect(order.payment.capturedAmountPaise).toBe(10000);
-    expect(order["payment.capturedAmountPaise"]).toBe(10000);
-    expect(order.payment.gatewayCreatedAtMs).toBe(1706745600000);
-    expect(order["payment.gatewayCreatedAtMs"]).toBe(1706745600000);
-    expect(savedDocs["unmatched_payments/ump_evt_corr_cap_1"]).toBeUndefined();
+    // … and the underpaid amount is NOT silently written over the recorded
+    // capture truth: an operator decides from the park row below.
+    expect(order.payment.capturedAmountPaise).toBe(25000);
+    expect(order["payment.capturedAmountPaise"]).toBe(25000);
+    const park = savedDocs["unmatched_payments/ump_evt_corr_cap_1"];
+    expect(park).toMatchObject({
+      status: "needs_review",
+      reason: "confirm_amount_correction_mismatch",
+      captureCorrection: true,
+      amount: 100, // 10000 paise — what the gateway says it captured
+      expectedAmount: 250, // 25000 paise — what the order is owed
+      claimedOrderId: "order_partial_corr_1",
+    });
   });
 });

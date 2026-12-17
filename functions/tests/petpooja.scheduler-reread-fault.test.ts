@@ -102,6 +102,8 @@ describe("petpooja.scheduler busy-deferral re-read fault visibility", () => {
   it("re-read rejection with code 9 logs at error level with code and is not counted as push failure", async () => {
     savedDocs.set("orders/ord_reread_9", {
       id: "ord_reread_9",
+      // Server-cash marker: admitted, so the caller-less claim may take it.
+      paymentChannel: "cash",
       petpoojaStatus: "pending_retry",
       petpoojaRetryCount: 0,
       petpoojaNextRetryAtMs: Date.now() - 60_000,

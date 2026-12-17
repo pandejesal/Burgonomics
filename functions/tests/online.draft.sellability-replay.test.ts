@@ -131,8 +131,9 @@ describe("online draft sellability triplet", () => {
   });
 
   it("still sells an in-stock item whose sibling flags are absent", async () => {
+    // Pre-GST food ₹100 + 5% GST ₹5 + ₹15 packaging + 5% GST ₹0.75 = ₹120.75.
     await expect(createOnlineDraft(CUSTOMER, request())).resolves.toMatchObject({
-      orderId: ORDER, replayed: false, amountPaise: 11500,
+      orderId: ORDER, replayed: false, amountPaise: 12075,
     });
   });
 });
@@ -142,7 +143,7 @@ describe("online draft replay fingerprint normalisation", () => {
     const first = await createOnlineDraft(CUSTOMER, request({ tipAmount: 0 }));
     expect(first.replayed).toBe(false);
     const retry = await createOnlineDraft(CUSTOMER, request());
-    expect(retry).toMatchObject({ orderId: ORDER, replayed: true, amountPaise: 11500 });
+    expect(retry).toMatchObject({ orderId: ORDER, replayed: true, amountPaise: 12075 });
     expect([...h.docs.keys()].filter((path) => path.startsWith("orders/"))).toHaveLength(1);
   });
 
@@ -164,14 +165,14 @@ describe("online draft replay fingerprint normalisation", () => {
       orderType: "takeaway", items: [{ productId: "p1", quantity: 1 }], tipAmount: 0,
     }))).digest("hex");
     const placedStatus = { code: "PLACED", label: "Order placed", kind: "upcoming", terminal: false };
-    const receipt = { orderId: ORDER, attemptId: "attempt_online_1", replayed: false, amountPaise: 11500, totals: { grandTotal: 115 }, status: placedStatus };
+    const receipt = { orderId: ORDER, attemptId: "attempt_online_1", replayed: false, amountPaise: 12075, totals: { grandTotal: 120.75 }, status: placedStatus };
     const legacy: Record<string, any> = {
       id: ORDER, orderId: ORDER, customerId: CUSTOMER, userId: CUSTOMER, branchId: "branch_a", storeId: "s1",
       orderType: "takeaway", fulfillment: "takeaway", fulfillmentType: "takeaway",
       status: placedStatus, paymentMethod: "online", paymentStatus: "pending",
       payment: { method: "online", label: "Pay Online", status: "pending" },
       items: [{ lineId: `line_online_${ORDER}_1`, id: "p1", productId: "p1", storeId: "s1", name: "Burger", unitPrice: 100, price: 100, quantity: 1, modifiers: [], availability: "available" }],
-      tipAmount: 0, pricing: { grandTotal: 115 }, totals: { grandTotal: 115 },
+      tipAmount: 0, pricing: { grandTotal: 120.75 }, totals: { grandTotal: 120.75 },
       checkoutFingerprint: fingerprint, onlineDraftReceipt: receipt,
     };
     legacy.onlineDraft = {

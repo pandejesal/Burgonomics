@@ -9,8 +9,9 @@ import {
   isCancelledOrTerminal,
   terminalOrderRetirementPatch,
   hasRecordedPosAcceptance,
-  classifyPushClaim,
+  isKitchenAdmittedForKotQueue,
   unresolvedPriorSendParkPatch,
+  isProvenPrePostRefusal,
   PETPOOJA_PUSH_CLAIM_TTL_MS,
 } from "./orderPush";
 import { isPetpoojaEnabled } from "./client";
@@ -19,11 +20,160 @@ import {
   PETPOOJA_MAX_RETRY_ATTEMPTS,
   isPetpoojaRetryDue,
   petpoojaRetryScheduledAtMs,
+  leaseTimestampMs,
+  leaseAgeMs,
+  isLeaseFresh,
+  classifyPetpoojaPushClaim,
 } from "./retryBackoff";
 
 /**
- * Hourly Cron job to sync menus from Petpooja for all active branches in parallel chunks.
+ * Tick budget for the retry worker. The `retryPetpoojaOrders` schedule allows
+ * 540s (see index.ts); the worker stops starting new chunks/dead-letters after
+ * this much wall time so a tick always RETURNS gracefully instead of being
+ * killed mid-chunk. Orders already claimed but not yet pushed are left in
+ * `processing` with NO push claim, and the crash lane below returns exactly
+ * those rows to `pending_retry` on a later tick — never parks them.
+ */
+export const PETPOOJA_RETRY_TICK_BUDGET_MS = 8 * 60 * 1000;
+
+const FIRESTORE_FAILED_PRECONDITION = 9;
+
+/**
+ * A scan failure a retry can never fix: missing composite index (code 9
+ * FAILED_PRECONDITION) or a permanent permission/config refusal (code 7).
+ * Transient faults (14 UNAVAILABLE, 4 DEADLINE_EXCEEDED, …) stay log-only.
+ */
+function isPermanentScanError(err: any): boolean {
+  const code = Number(err?.code);
+  if (code === FIRESTORE_FAILED_PRECONDITION || code === 7) return true;
+  const message = String(err?.message ?? "");
+  return /FAILED_PRECONDITION|PERMISSION_DENIED|requires an index/i.test(message);
+}
+
+/** Deduped snapshot for a permanent scan fault (deterministic id per lane). */
+async function captureScanFaultSnapshot(lane: string, err: any): Promise<void> {
+  try {
+    const { captureErrorSnapshot } = await import("../../core/errors");
+    const code = Number(err?.code) || FIRESTORE_FAILED_PRECONDITION;
+    await captureErrorSnapshot(
+      {
+        source: "petpooja",
+        severity: "high",
+        message:
+          `Petpooja retry worker ${lane} scan failed permanently (code ${code}) — ` +
+          `no pending_retry order can be retried from this lane until the fault is fixed`,
+        context: { lane, errorCode: code, reason: "permanent scan failure" },
+      },
+      { snapshotId: `petpooja_retry_scan_perm_${lane}` }
+    );
+  } catch {
+    // A failed snapshot write must never mask the original scan fault.
+  }
+}
+
+/**
+ * MISSING-TIMESTAMP LANE — the retry worker's main scan is
+ * `where(petpoojaStatus == "pending_retry").orderBy("createdAt")`, and Firestore
+ * silently OMITS every document that does not carry `createdAt`. Legacy rows
+ * (and any hand-written queue row) were therefore unreachable: the old comment
+ * claimed they were "the oldest by construction" and always inside the first
+ * pages, which is impossible for a doc the index cannot return at all.
  *
+ * One bounded page per tick scans the lane in `__name__` order (no field
+ * requirement) with a persisted keyset cursor, so the whole lane is visited
+ * every few ticks even when only a handful of rows are timestamp-less. Rows
+ * WITH `createdAt` are returned by both scans; the caller's `seen` set drops
+ * the duplicate, so the sweep only ADDS reachable rows.
+ */
+const MISSING_CREATED_AT_SCAN_LIMIT = 100;
+const RETRY_SCAN_CURSOR_COLLECTION = "scheduler_locks";
+const RETRY_SCAN_CURSOR_PREFIX = "petpooja-retry-missing-createdAt-";
+
+async function readRetrySweepCursor(): Promise<string> {
+  try {
+    if (!db || typeof (db as any).collection !== "function") return "";
+    const collection = db.collection(RETRY_SCAN_CURSOR_COLLECTION) as any;
+    if (typeof collection?.doc !== "function") return "";
+    const snap = await collection
+      .doc(`${RETRY_SCAN_CURSOR_PREFIX}pending_retry`)
+      .get();
+    const value = snap?.exists ? (snap.data() || {})?.cursorId : "";
+    return typeof value === "string" && value.length > 0 ? value : "";
+  } catch {
+    return "";
+  }
+}
+
+async function writeRetrySweepCursor(cursorId: string): Promise<void> {
+  try {
+    if (!db || typeof (db as any).collection !== "function") return;
+    const collection = db.collection(RETRY_SCAN_CURSOR_COLLECTION) as any;
+    if (typeof collection?.doc !== "function") return;
+    await collection
+      .doc(`${RETRY_SCAN_CURSOR_PREFIX}pending_retry`)
+      .set({ cursorId: cursorId || "", updatedAt: Date.now() }, { merge: true });
+  } catch (err: any) {
+    logger.warn(
+      "[Petpooja Retry Worker] missing-createdAt sweep cursor write failed (non-blocking):",
+      err?.message || err
+    );
+  }
+}
+
+/**
+ * Read ONE page of the `pending_retry` lane in document-id order, skipping the
+ * rows the caller already saw. Returns the docs that still need classification
+ * plus counters for the tick log. Never throws on a lane that cannot page: it
+ * degrades to a single unordered page (`where(status).limit`) rather than
+ * dropping the sweep entirely.
+ */
+async function scanPendingRetryDocsWithoutCreatedAt(
+  pastDeadline: () => boolean,
+  seen: Set<string>
+): Promise<{ docs: any[]; withTimestamp: number }> {
+  const docs: any[] = [];
+  let withTimestamp = 0;
+  if (pastDeadline()) return { docs, withTimestamp };
+  const cursorId = await readRetrySweepCursor();
+  let query: any = db
+    .collection("orders")
+    .where("petpoojaStatus", "==", "pending_retry");
+  if (typeof query?.orderBy === "function") {
+    query = query.orderBy("__name__", "asc");
+  }
+  const canPage =
+    typeof query?.orderBy === "function" && typeof query?.startAfter === "function";
+  if (canPage && cursorId) query = query.startAfter(cursorId);
+  if (typeof query?.limit === "function") query = query.limit(MISSING_CREATED_AT_SCAN_LIMIT);
+  const snap = await query.get();
+  const pageDocs = (snap?.docs || []) as any[];
+  if (pageDocs.length === 0) {
+    if (canPage && cursorId) await writeRetrySweepCursor("");
+    return { docs, withTimestamp };
+  }
+  let lastId = cursorId;
+  for (const doc of pageDocs) {
+    if (typeof doc?.id === "string" && doc.id) lastId = doc.id;
+    if (seen.has(doc?.id)) continue;
+    const data = (typeof doc.data === "function" ? doc.data() : undefined) || {};
+    // A timestamped row is the ordered scan's job — it is in the page only
+    // because both scans read the same lane.
+    if (data.createdAt !== null && data.createdAt !== undefined) {
+      withTimestamp++;
+      continue;
+    }
+    docs.push(doc);
+  }
+  if (canPage) {
+    await writeRetrySweepCursor(
+      pageDocs.length < MISSING_CREATED_AT_SCAN_LIMIT ? "" : lastId
+    );
+  }
+  return { docs, withTimestamp };
+}
+
+/**
+ * Hourly Cron job to sync menus from Petpooja for all active branches in parallel chunks.
  * Paginated (B4-S1, H10/M30): the old unbounded `branches` scan loaded every
  * outlet into memory each tick. Pages of 100 via startAfter when the
  * datastore supports it, else one bounded page of 100. Empty ticks return
@@ -116,7 +266,10 @@ export async function syncAllBranchesPetpoojaMenu(): Promise<{
  * are not due yet are skipped before any claim transaction, so they hold no
  * lease and cost no provider call.
  */
-export async function retryPendingPetpoojaOrdersWorker(): Promise<{
+export async function retryPendingPetpoojaOrdersWorker(opts?: {
+  tickBudgetMs?: number;
+  now?: () => number;
+}): Promise<{
   retriedCount: number;
   failedCount: number;
   rereadFailedCount?: number;
@@ -125,6 +278,10 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
   let failedCount = 0;
   let rereadFailedCount = 0;
   const CLAIM_TTL_MS = 10 * 60 * 1000;
+  const nowFn = opts?.now ?? (() => Date.now());
+  const tickDeadlineMs =
+    nowFn() + (opts?.tickBudgetMs ?? PETPOOJA_RETRY_TICK_BUDGET_MS);
+  const pastDeadline = () => nowFn() > tickDeadlineMs;
 
   // DISABLED BRIDGE: PETPOOJA_ENABLED=false must not touch the queue at all.
   // Returning before the crash scan / pending_retry scan is what guarantees no
@@ -141,8 +298,23 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
 
   // 1. Crash visibility scan (Finding 6): detect stale 'processing' orders where
   // a pusher may have crashed mid-flight or timed out during vendor POST.
-  // Ambiguous POST outcomes are parked clearly for manual reconciliation with
-  // kotSyncFailed: true, with NO new provider POST.
+  //
+  // MASS-PARKING FIX: this worker claims up to 100 rows into `processing`
+  // BEFORE pushing them in chunks, so a crash/kill/deadline mid-tick leaves
+  // most claimed rows NEVER SENT (no `petpoojaPushClaimedAt` — the dedicated
+  // send lease is only taken inside pushOrderToPetpooja, immediately before
+  // the POST). Parking those rows `reconciliation_required` would strand a
+  // whole batch of cookable orders behind manual reconciliation. The crash
+  // lane therefore keys on the SEND claim, with push-claim classify parity
+  // (via the shared lease parser in retryBackoff.ts):
+  //   - push claim absent ("none")  → provably never sent: RETURN the row to
+  //     `pending_retry` (scheduler claim cleared, no retry budget burned, no
+  //     failure flag) so a later tick sends it for real;
+  //   - push claim live ("busy")    → a sender owns it: leave untouched;
+  //   - push claim expired/unreadable ("unresolved") → the POS may already
+  //     hold the ticket: PARK for manual reconciliation, NO new POST.
+  // Terminal rows follow the same classify split (retire when never sent,
+  // park when a send is unresolved) exactly like the claim/dead-letter lanes.
   try {
     const processingSnap = await db
       .collection("orders")
@@ -152,22 +324,22 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
 
     const processingDocs = processingSnap.docs || [];
     for (const procDoc of processingDocs) {
+      if (pastDeadline()) {
+        logger.warn(
+          "[Petpooja Retry Worker] tick deadline reached during crash scan — stopping gracefully; remaining stale rows are handled next tick"
+        );
+        break;
+      }
       const data = procDoc.data() || {};
-      const claimedRaw = data.petpoojaClaimedAt;
-      const claimedAt =
-        typeof claimedRaw === "number" && Number.isFinite(claimedRaw)
-          ? claimedRaw
-          : claimedRaw && typeof claimedRaw.toMillis === "function"
-            ? claimedRaw.toMillis()
-            : 0;
-      const isStale = !claimedAt || (Date.now() - claimedAt >= CLAIM_TTL_MS);
+      const claimedAt = leaseTimestampMs(data.petpoojaClaimedAt);
+      const isStale = !claimedAt || leaseAgeMs(data.petpoojaClaimedAt, nowFn()) >= CLAIM_TTL_MS;
       if (!isStale) {
         // Active in-flight push or live competitor — do not touch
         continue;
       }
 
-      // Fresh transaction recheck before parking for manual reconciliation
-      let parkResult: "parked" | "skipped" = "skipped";
+      // Fresh transaction recheck before parking/returning any row.
+      let parkResult: "parked" | "returned" | "retired" | "skipped" = "skipped";
       if (db && typeof (db as any).runTransaction === "function") {
         try {
           parkResult = await (db as any).runTransaction(async (tx: any) => {
@@ -176,11 +348,7 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
             if (!freshData) return "skipped";
 
             // If an accepted racer won, never overwrite success!
-            if (
-              freshData.petpoojaOrderId ||
-              freshData.petpoojaAcceptedNoId ||
-              freshData.petpoojaStatus === "synced"
-            ) {
+            if (hasRecordedPosAcceptance(freshData) || freshData.petpoojaStatus === "synced") {
               return "skipped";
             }
 
@@ -189,45 +357,54 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
               return "skipped";
             }
 
-            // Check if competitor renewed lease
-            const freshClaimedRaw = freshData.petpoojaClaimedAt;
-            const freshClaimedAt =
-              typeof freshClaimedRaw === "number" && Number.isFinite(freshClaimedRaw)
-                ? freshClaimedRaw
-                : freshClaimedRaw && typeof freshClaimedRaw.toMillis === "function"
-                  ? freshClaimedRaw.toMillis()
-                  : 0;
-            const freshPushClaimedRaw = freshData.petpoojaPushClaimedAt;
-            const freshPushClaimedAt =
-              typeof freshPushClaimedRaw === "number" && Number.isFinite(freshPushClaimedRaw)
-                ? freshPushClaimedRaw
-                : freshPushClaimedRaw && typeof freshPushClaimedRaw.toMillis === "function"
-                  ? freshPushClaimedRaw.toMillis()
-                  : 0;
+            // Check if a competitor renewed either lease (shared parser:
+            // handles {seconds} shapes and caps future-skewed readings).
+            const now = nowFn();
             if (
-              (freshData.petpoojaClaimedAt && Date.now() - freshClaimedAt < CLAIM_TTL_MS) ||
-              (freshData.petpoojaPushClaimedAt && Date.now() - freshPushClaimedAt < CLAIM_TTL_MS)
+              (freshData.petpoojaClaimedAt &&
+                isLeaseFresh(freshData.petpoojaClaimedAt, now, CLAIM_TTL_MS)) ||
+              (freshData.petpoojaPushClaimedAt &&
+                isLeaseFresh(freshData.petpoojaPushClaimedAt, now, PETPOOJA_PUSH_CLAIM_TTL_MS))
             ) {
               return "skipped";
             }
 
-            // Ambiguous post-crash state: park for manual reconciliation, NO new provider POST!
+            // Classify the SEND claim exactly like the claim/dead-letter lanes.
+            const decision = classifyPetpoojaPushClaim(
+              freshData,
+              now,
+              PETPOOJA_PUSH_CLAIM_TTL_MS
+            );
+            if (decision === "busy") return "skipped";
+            if (decision === "unresolved") {
+              // A send may already be at the POS: park, NO new provider POST.
+              tx.set(procDoc.ref, unresolvedPriorSendParkPatch(), { merge: true });
+              return "parked";
+            }
+            // decision === "none": no send claim was ever taken, so nothing
+            // was POSTed for this row — it cannot be ambiguous.
+            if (isCancelledOrTerminal(freshData)) {
+              tx.set(procDoc.ref, terminalOrderRetirementPatch(), { merge: true });
+              return "retired";
+            }
+            // Never-sent stale row (e.g. claimed by a crashed scheduler tick
+            // before its chunk ran): hand it back to the retry lane WITHOUT
+            // burning retry budget — this tick never attempted it.
             tx.set(
               procDoc.ref,
               {
-                petpoojaStatus: "reconciliation_required",
-                petpoojaSyncStatus: "reconciliation_required",
-                kotSyncFailed: true,
-                petpoojaAmbiguousProcessing: true,
+                petpoojaStatus: "pending_retry",
+                petpoojaSyncStatus: "pending_retry",
                 petpoojaClaimedAt: null,
                 petpoojaPushClaimedAt: null,
+                petpoojaNextRetryAtMs: null,
                 lastPetpoojaError:
-                  "Processing claim expired (potential crash during vendor POST) — parked for manual reconciliation to prevent duplicate KOT",
+                  "Scheduler claim expired before any Petpooja send claim — returned to pending_retry without burning retry budget",
                 updatedAt: FieldValue.serverTimestamp(),
               },
               { merge: true }
             );
-            return "parked";
+            return "returned";
           });
         } catch (txErr: any) {
           logger.warn(
@@ -268,10 +445,21 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
             orderId: procDoc.id,
           });
         } catch {}
+      } else if (parkResult === "returned") {
+        logger.info(
+          `[Petpooja Retry Worker] order ${procDoc.id} had a stale scheduler claim but no send claim — returned to pending_retry (never sent, no budget burned)`
+        );
+      } else if (parkResult === "retired") {
+        logger.info(
+          `[Petpooja Retry Worker] order ${procDoc.id} was stale-processing, terminal and never sent — retired as not_applicable`
+        );
       }
     }
   } catch (procScanErr: any) {
     logger.warn("[Petpooja Retry Worker] stale processing scan failed:", procScanErr?.message || procScanErr);
+    if (isPermanentScanError(procScanErr)) {
+      await captureScanFaultSnapshot("crash", procScanErr);
+    }
   }
 
   // 2. Scan pending_retry orders.
@@ -287,8 +475,12 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
   // when it has a full set of workable candidates or has exhausted a bounded
   // number of pages. Each tick makes progress: a due row is either pushed
   // (leaves the lane) or rescheduled into the future, so the next tick's first
-  // page has moved on. Legacy rows (no timestamp) are due immediately and are
-  // the oldest rows by construction — they are always inside the first pages.
+  // page has moved on.
+  //
+  // What this query CANNOT see: a row without `createdAt` (Firestore omits
+  // docs lacking the ordered field). Those are collected by the dedicated
+  // missing-timestamp sweep after this loop — never assumed to be "inside the
+  // first pages".
   //
   // Requires the (petpoojaStatus, createdAt) composite in
   // firestore.indexes.json.
@@ -313,10 +505,58 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
   const exhaustedDocs: any[] = [];
   /** Astra F3: pending_retry rows whose order is already terminal. */
   const terminalRetireDocs: any[] = [];
+  /** Docs already collected this tick (ordered scan + missing-timestamp sweep). */
+  const seenScanDocIds = new Set<string>();
+
+  /**
+   * Classify ONE scanned `pending_retry` doc into this tick's lanes. Shared by
+   * the createdAt-ordered scan and the missing-`createdAt` sweep below so the
+   * two paths can never disagree about due/budget/terminal handling.
+   */
+  const collectPendingRetryCandidate = (doc: any): void => {
+    if (!doc || seenScanDocIds.has(doc.id)) return;
+    seenScanDocIds.add(doc.id);
+    const data = (typeof doc.data === "function" ? doc.data() : undefined) || {};
+    // Astra F3: a terminal row must be retired regardless of its retry
+    // budget or schedule — a closed order is never sent and never
+    // dead-lettered, so it is collected BEFORE the due/budget filters.
+    // A recorded acceptance is left alone. A prior SEND claim is NOT skipped
+    // here: its outcome may be unknown, so it must reach the atomic F2
+    // quarantine rather than being silently drained or stranded.
+    if (isCancelledOrTerminal(data)) {
+      if (!hasRecordedPosAcceptance(data)) {
+        if (terminalRetireDocs.length < DEAD_LETTER_BATCH_LIMIT) {
+          terminalRetireDocs.push(doc);
+        }
+      }
+      return;
+    }
+    const retryCount = Number(data.petpoojaRetryCount || 0);
+    if (retryCount > PETPOOJA_MAX_RETRY_ATTEMPTS) {
+      // Spent budget: dead-lettered regardless of its timestamp — that
+      // pass never POSTs, it only flips the row and alerts the branch.
+      if (exhaustedDocs.length < DEAD_LETTER_BATCH_LIMIT) {
+        exhaustedDocs.push(doc);
+      }
+      return;
+    }
+    // Not due yet: skipped here, BEFORE any claim, so it holds no lease
+    // and costs no provider call.
+    if (!isPetpoojaRetryDue(data, nowFn())) return;
+    if (retryableDocs.length < PETPOOJA_SCAN_CLAIM_LIMIT) {
+      retryableDocs.push(doc);
+    }
+  };
 
   try {
     let cursor: any = null;
     for (let page = 0; page < MAX_SCAN_PAGES; page++) {
+      if (pastDeadline()) {
+        logger.warn(
+          "[Petpooja Retry Worker] tick deadline reached during pending_retry scan — stopping gracefully with the candidates collected so far"
+        );
+        break;
+      }
       let query: any = db
         .collection("orders")
         .where("petpoojaStatus", "==", "pending_retry")
@@ -329,38 +569,8 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
       const docs = snap.docs || [];
       if (docs.length === 0) break;
 
-      const now = Date.now();
       for (const doc of docs) {
-        const data = doc.data() || {};
-        // Astra F3: a terminal row must be retired regardless of its retry
-        // budget or schedule — a closed order is never sent and never
-        // dead-lettered, so it is collected BEFORE the due/budget filters.
-        // A recorded acceptance is left alone. A prior SEND claim is NOT skipped
-        // here: its outcome may be unknown, so it must reach the atomic F2
-        // quarantine rather than being silently drained or stranded.
-        if (isCancelledOrTerminal(data)) {
-          if (!hasRecordedPosAcceptance(data)) {
-            if (terminalRetireDocs.length < DEAD_LETTER_BATCH_LIMIT) {
-              terminalRetireDocs.push(doc);
-            }
-          }
-          continue;
-        }
-        const retryCount = Number(data.petpoojaRetryCount || 0);
-        if (retryCount > PETPOOJA_MAX_RETRY_ATTEMPTS) {
-          // Spent budget: dead-lettered regardless of its timestamp — that
-          // pass never POSTs, it only flips the row and alerts the branch.
-          if (exhaustedDocs.length < DEAD_LETTER_BATCH_LIMIT) {
-            exhaustedDocs.push(doc);
-          }
-          continue;
-        }
-        // Not due yet: skipped here, BEFORE any claim, so it holds no lease
-        // and costs no provider call.
-        if (!isPetpoojaRetryDue(data, now)) continue;
-        if (retryableDocs.length < PETPOOJA_SCAN_CLAIM_LIMIT) {
-          retryableDocs.push(doc);
-        }
+        collectPendingRetryCandidate(doc);
       }
 
       // Enough due work for this tick, or this was the last page.
@@ -374,7 +584,47 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
       "[Petpooja Retry Worker] pending_retry scan failed, skipping tick:",
       scanErr?.message || scanErr
     );
+    // A permanent fault (missing index / permission) will fail identically
+    // every tick: raise ONE deduped snapshot instead of a warn line nobody
+    // reads. Transient faults stay log-only and simply skip this tick.
+    if (isPermanentScanError(scanErr)) {
+      await captureScanFaultSnapshot("pending_retry", scanErr);
+    }
     return { retriedCount, failedCount };
+  }
+
+  // MISSING-TIMESTAMP SWEEP.
+  //
+  // Firestore OMITS documents that do not carry the ordered field, so
+  // `where(petpoojaStatus == "pending_retry").orderBy("createdAt")` can never
+  // return a legacy/hand-written row with no `createdAt` — the old comment
+  // claimed those rows "are always inside the first pages", which was simply
+  // false: they were invisible to this worker forever. One bounded page per
+  // tick, walked with a persisted `__name__` cursor, visits every row in the
+  // lane over successive ticks and collects the timestamp-less ones into the
+  // SAME due/budget/terminal lanes as the ordered scan.
+  try {
+    const sweep = await scanPendingRetryDocsWithoutCreatedAt(
+      pastDeadline,
+      seenScanDocIds
+    );
+    for (const doc of sweep.docs) collectPendingRetryCandidate(doc);
+    if (sweep.docs.length > 0) {
+      // Honest correction of the old "legacy rows are the oldest, so the first
+      // ordered page contains them" claim: the ordered scan above cannot see a
+      // row without `createdAt` at all.
+      logger.info(
+        `[Petpooja Retry Worker] missing-createdAt sweep collected ${sweep.docs.length} row(s) the ordered scan cannot return (${sweep.withTimestamp} timestamped row(s) skipped as already-covered)`
+      );
+    }
+  } catch (sweepErr: any) {
+    logger.warn(
+      "[Petpooja Retry Worker] missing-createdAt sweep failed (ordered scan results are kept):",
+      sweepErr?.message || sweepErr
+    );
+    if (isPermanentScanError(sweepErr)) {
+      await captureScanFaultSnapshot("pending_retry_missing_createdAt", sweepErr);
+    }
   }
 
   // Skip empty ticks: nothing pending → no claim transaction, no writes.
@@ -388,7 +638,8 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
   // worker) are take-over-able. pushOrderToPetpooja releases the claim by
   // writing synced/pending_retry itself.
   const pendingDocs = retryableDocs;
-  const claimedDocs: any[] = [];
+  /** Docs THIS tick claimed, with the claim timestamp we wrote (ownership proof for release-on-false). */
+  const claimedEntries: Array<{ doc: any; claimedAt: number }> = [];
   /** Astra F3 retirements committed in the claim transaction (no POST). */
   const retiredDocs: any[] = [];
   if (pendingDocs.length > 0 && db && typeof (db as any).runTransaction === "function") {
@@ -409,8 +660,8 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
         );
 
         // Phase 2: Evaluate snapshots and execute claim writes.
-        const won: any[] = [];
-        const now = Date.now();
+        const won: Array<{ doc: any; claimedAt: number }> = [];
+        const now = nowFn();
         for (const { doc, freshSnap } of readEntries) {
           const data = (freshSnap.exists ? freshSnap.data() : undefined) as any;
           if (!data || data.petpoojaStatus !== "pending_retry") continue;
@@ -423,7 +674,7 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
           // stranded in pending_retry forever.
           if (isCancelledOrTerminal(data)) {
             if (hasRecordedPosAcceptance(data)) continue;
-            const decision = classifyPushClaim(data, now, PETPOOJA_PUSH_CLAIM_TTL_MS);
+            const decision = classifyPetpoojaPushClaim(data, now, PETPOOJA_PUSH_CLAIM_TTL_MS);
             if (decision === "busy") continue;
             if (decision === "unresolved") {
               tx.set(doc.ref, unresolvedPriorSendParkPatch(), { merge: true });
@@ -433,28 +684,33 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
             retiredDocs.push(doc);
             continue;
           }
+          // Defense in depth (caller-less lane): re-verify kitchen admission
+          // on the FRESH snapshot before claiming. Queued rows are admitted
+          // at queue time (`queueOrderForPetpoojaRetry`), but a legacy or
+          // hand-written `pending_retry` row must never be pushed by this
+          // worker without server payment / staff-acceptance proof (legacy
+          // captures pass via the queue predicate's carve-out). A refused row
+          // is simply left queued — no claim, no POST, no budget burn.
+          if (!isKitchenAdmittedForKotQueue(data)) continue;
           // Fresh claim owned elsewhere — skip. Stale (>TTL, crashed worker)
-          // or never-claimed docs are take-over-able. Numeric-first lease
-          // read: serverTimestamp sentinels have no toMillis and read as 0
+          // or never-claimed docs are take-over-able. Shared lease parser:
+          // handles {seconds} shapes and caps future skew, where the old
+          // numeric/toMillis read took serverTimestamp sentinels as 0
           // (instant false takeover → double KOT POST).
-          const claimedRaw = data.petpoojaClaimedAt;
-          const claimedAt =
-            typeof claimedRaw === "number" && Number.isFinite(claimedRaw)
-              ? claimedRaw
-              : claimedRaw && typeof claimedRaw.toMillis === "function"
-                ? claimedRaw.toMillis()
-                : 0;
-          if (data.petpoojaClaimedAt && now - claimedAt < CLAIM_TTL_MS) continue;
+          if (
+            data.petpoojaClaimedAt &&
+            isLeaseFresh(data.petpoojaClaimedAt, now, CLAIM_TTL_MS)
+          ) {
+            continue;
+          }
 
           // Also respect active in-flight pusher lease so we never race or clobber an active competitor
-          const pushClaimedRaw = data.petpoojaPushClaimedAt;
-          const pushClaimedAt =
-            typeof pushClaimedRaw === "number" && Number.isFinite(pushClaimedRaw)
-              ? pushClaimedRaw
-              : pushClaimedRaw && typeof pushClaimedRaw.toMillis === "function"
-                ? pushClaimedRaw.toMillis()
-                : 0;
-          if (data.petpoojaPushClaimedAt && now - pushClaimedAt < CLAIM_TTL_MS) continue;
+          if (
+            data.petpoojaPushClaimedAt &&
+            isLeaseFresh(data.petpoojaPushClaimedAt, now, CLAIM_TTL_MS)
+          ) {
+            continue;
+          }
 
           tx.set(
             doc.ref,
@@ -464,17 +720,29 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
             },
             { merge: true }
           );
-          won.push(doc);
+          won.push({ doc, claimedAt: now });
         }
         return won;
       });
-      claimedDocs.push(...claimed);
+      claimedEntries.push(...claimed);
     } catch (err: any) {
-      logger.warn("[Petpooja Retry Worker] claim transaction failed, skipping tick:", err?.message || err);
-      return { retriedCount, failedCount };
+      // A failed claim transaction pushes NOTHING this tick (the tx is
+      // atomic, so no half-claims exist), but it must not abort the tick:
+      // the terminal-retirement and dead-letter lanes below are independent
+      // and still owe their rows progress.
+      logger.warn(
+        "[Petpooja Retry Worker] claim transaction failed — skipping pushes this tick, continuing with terminal/dead-letter lanes:",
+        err?.message || err
+      );
     }
-  } else {
-    claimedDocs.push(...pendingDocs);
+  } else if (pendingDocs.length > 0) {
+    // NO TRANSACTION CAPABILITY MEANS NO CLAIM AND NO PUSH (fail closed,
+    // like the crash/dead-letter lanes): pushing unclaimed rows would race
+    // overlapping ticks into duplicate KOTs with no lease to release. The
+    // rows simply stay pending_retry for a transactional tick / an operator.
+    logger.warn(
+      "[Petpooja Retry Worker] no transaction support — refusing to push retry rows without an atomic claim; leaving them queued"
+    );
   }
 
   // Astra F3: retire pending_retry rows whose order is already terminal. They
@@ -484,6 +752,12 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
   // manual KOT entry.
   if (terminalRetireDocs.length > 0) {
     for (const doc of terminalRetireDocs) {
+      if (pastDeadline()) {
+        logger.warn(
+          "[Petpooja Retry Worker] tick deadline reached during terminal retirement — remaining rows are handled next tick"
+        );
+        break;
+      }
       if (db && typeof (db as any).runTransaction === "function") {
         try {
           const outcome = await (db as any).runTransaction(async (tx: any) => {
@@ -493,9 +767,9 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
             // Recorded acceptance outranks retirement: preserve it exactly.
             if (hasRecordedPosAcceptance(freshData)) return "skipped";
             if (!isCancelledOrTerminal(freshData)) return "skipped";
-            const decision = classifyPushClaim(
+            const decision = classifyPetpoojaPushClaim(
               freshData,
-              Date.now(),
+              nowFn(),
               PETPOOJA_PUSH_CLAIM_TTL_MS
             );
             // A live lease belongs to a sender: leave the row untouched.
@@ -532,12 +806,115 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
   // scheduler ~10-60s exactly when the POS is down and the queue is fullest.
   // One bad order still never aborts rest.
   const CHUNK_SIZE = 4;
-  for (let i = 0; i < claimedDocs.length; i += CHUNK_SIZE) {
-    const chunk = claimedDocs.slice(i, i + CHUNK_SIZE);
-    const results = await Promise.allSettled(chunk.map((doc: any) => pushOrderToPetpooja(doc.id)));
+
+  /**
+   * Release THIS tick's scheduler claim when a push attempt ended without
+   * orderPush writing its own terminal/retry state (a thrown push, or a
+   * fulfilled-`false` that never reached a send claim). Guards, all checked
+   * on a FRESH transactional read: still `processing`, still OUR claim
+   * timestamp, no recorded acceptance, and no live/unknown send claim the
+   * release would blindly retry over.
+   *
+   * ATTEMPT ACCOUNTING (two classes, and the difference is the whole point):
+   *   - a GENUINE failure — the send claim exists/existed, or the throw is not
+   *     one of our typed pre-POST refusals — is a spent attempt: the count is
+   *     incremented and backoff is scheduled on the incremented count (as
+   *     orderPush's own failure write does), so a pre-claim throw loop can
+   *     never pin the delay at step one forever;
+   *   - a PROVEN PRE-POST refusal (`isProvenPrePostRefusal`: failed claim
+   *     transaction, disabled/unconfigured bridge, structural refusal) sent
+   *     NOTHING. Burning the budget for it dead-lettered a paid order and paged
+   *     the branch to "enter the KOT manually" when no KOT had ever been
+   *     attempted. Those rows go back to `pending_retry` with the count
+   *     UNTOUCHED and no schedule (due on the next tick) — the same "never
+   *     sent, no budget burned" contract the crash lane uses. The POS-pending
+   *     alert lane still watches `pending_retry`, so a bridge that stays down
+   *     is visible to staff without a false "POS sync failed" page.
+   * When orderPush DID write `pending_retry` itself the status check makes this
+   * a no-op.
+   */
+  const releaseOwnedClaim = async (
+    entry: { doc: any; claimedAt: number },
+    requireNoPushClaim: boolean,
+    pushError?: unknown
+  ): Promise<void> => {
+    try {
+      if (!db || typeof (db as any).runTransaction !== "function") return;
+      const prePostRefusal = isProvenPrePostRefusal(pushError);
+      await (db as any).runTransaction(async (tx: any) => {
+        const fresh = await tx.get(entry.doc.ref);
+        const data = (fresh.exists ? fresh.data() : undefined) as any;
+        if (!data) return;
+        if (hasRecordedPosAcceptance(data) || data.petpoojaStatus === "synced") return;
+        if (data.petpoojaStatus !== "processing") return;
+        // Still ours? A competitor takeover (newer claim) owns the row now.
+        if (leaseTimestampMs(data.petpoojaClaimedAt) !== entry.claimedAt) return;
+        const now = nowFn();
+        if (
+          data.petpoojaPushClaimedAt &&
+          isLeaseFresh(data.petpoojaPushClaimedAt, now, CLAIM_TTL_MS)
+        ) {
+          return;
+        }
+        if (
+          requireNoPushClaim &&
+          classifyPetpoojaPushClaim(data, now, PETPOOJA_PUSH_CLAIM_TTL_MS) !== "none"
+        ) {
+          // A send claim exists/existed: a fulfilled-false here did NOT
+          // provably skip the POST, so releasing to pending_retry could
+          // duplicate the KOT. Leave the row for the crash lane, which
+          // parks unresolved send claims for reconciliation.
+          return;
+        }
+        const currentRetryCount = Number(data.petpoojaRetryCount) || 0;
+        const releasedRetryCount = prePostRefusal ? currentRetryCount : currentRetryCount + 1;
+        tx.set(
+          entry.doc.ref,
+          {
+            petpoojaStatus: "pending_retry",
+            petpoojaSyncStatus: "pending_retry",
+            petpoojaClaimedAt: null,
+            petpoojaRetryCount: releasedRetryCount,
+            petpoojaNextRetryAtMs: prePostRefusal
+              ? null
+              : petpoojaRetryScheduledAtMs(releasedRetryCount, now),
+            ...(prePostRefusal
+              ? {
+                  lastPetpoojaError:
+                    "Push refused before any Petpooja send (claim unavailable / bridge disabled / blocked configuration) — returned to pending_retry without burning retry budget",
+                }
+              : {}),
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+      });
+    } catch (relErr: any) {
+      logger.warn(
+        `[Petpooja Retry Worker] Failed to release claim for order ${entry.doc.id}:`,
+        relErr?.message || relErr
+      );
+    }
+  };
+
+  for (let i = 0; i < claimedEntries.length; i += CHUNK_SIZE) {
+    if (pastDeadline()) {
+      // Graceful stop: chunks not yet started stay `processing` with NO send
+      // claim, so the crash lane returns them to pending_retry next tick
+      // instead of parking a never-sent batch.
+      logger.warn(
+        "[Petpooja Retry Worker] tick deadline reached — stopping pushes gracefully; unpushed claimed rows carry no send claim and return via the crash lane next tick"
+      );
+      break;
+    }
+    const chunk = claimedEntries.slice(i, i + CHUNK_SIZE);
+    const results = await Promise.allSettled(
+      chunk.map((entry: any) => pushOrderToPetpooja(entry.doc.id))
+    );
     for (let j = 0; j < results.length; j++) {
       const res = results[j];
-      const doc = chunk[j];
+      const entry = chunk[j];
+      const doc = entry.doc;
       if (res.status === "fulfilled" && res.value) {
         retriedCount++;
       } else {
@@ -550,14 +927,10 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
             try {
               const freshSnap = await doc.ref.get();
               const freshData = freshSnap?.data() || {};
-              const pushClaimedRaw = freshData.petpoojaPushClaimedAt;
-              const pushClaimedAt =
-                typeof pushClaimedRaw === "number" && Number.isFinite(pushClaimedRaw)
-                  ? pushClaimedRaw
-                  : pushClaimedRaw && typeof pushClaimedRaw.toMillis === "function"
-                    ? pushClaimedRaw.toMillis()
-                    : 0;
-              if (freshData.petpoojaPushClaimedAt && Date.now() - pushClaimedAt < CLAIM_TTL_MS) {
+              if (
+                freshData.petpoojaPushClaimedAt &&
+                isLeaseFresh(freshData.petpoojaPushClaimedAt, nowFn(), CLAIM_TTL_MS)
+              ) {
                 isBusyDeferred = true;
               }
             } catch (rereadErr: any) {
@@ -579,57 +952,26 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
           failedCount++;
           if (res.status === "rejected") {
             logger.warn(
-              `[Petpooja Retry Worker] Order ${chunk[j].id} threw, continuing batch:`,
+              `[Petpooja Retry Worker] Order ${doc.id} threw, continuing batch:`,
               res.reason?.message || res.reason
             );
-          // Release owned scheduler claim on unexpected thrown errors so the doc is not stranded
-          // in "processing", without clobbering another owner's current push, accepted ID,
-          // successful state, retry counts or active lease.
-          try {
-            if (db && typeof (db as any).runTransaction === "function") {
-              await (db as any).runTransaction(async (tx: any) => {
-                const fresh = await tx.get(doc.ref);
-                const data = (fresh.exists ? fresh.data() : undefined) as any;
-                if (!data) return;
-                if (data.petpoojaOrderId || data.petpoojaAcceptedNoId || data.petpoojaStatus === "synced") return;
-                const activePushRaw = data.petpoojaPushClaimedAt;
-                const activePushAt =
-                  typeof activePushRaw === "number" && Number.isFinite(activePushRaw)
-                    ? activePushRaw
-                    : activePushRaw && typeof activePushRaw.toMillis === "function"
-                      ? activePushRaw.toMillis()
-                      : 0;
-                if (data.petpoojaPushClaimedAt && Date.now() - activePushAt < CLAIM_TTL_MS) return;
-                if (data.petpoojaStatus === "processing") {
-                  // A thrown attempt is still a spent attempt: count it (as
-                  // orderPush's failure write does) and schedule the next one
-                  // on the same backoff curve. Scheduling on the OLD count
-                  // without incrementing it left the delay pinned at the
-                  // first step and the budget unspent, so a pre-claim throw
-                  // looped every 5 minutes forever and never dead-lettered.
-                  const releasedRetryCount = (Number(data.petpoojaRetryCount) || 0) + 1;
-                  tx.set(
-                    doc.ref,
-                    {
-                      petpoojaStatus: "pending_retry",
-                      petpoojaSyncStatus: "pending_retry",
-                      petpoojaClaimedAt: null,
-                      petpoojaRetryCount: releasedRetryCount,
-                      petpoojaNextRetryAtMs: petpoojaRetryScheduledAtMs(releasedRetryCount),
-                      updatedAt: FieldValue.serverTimestamp(),
-                    },
-                    { merge: true }
-                  );
-                }
-              });
-            }
-          } catch (relErr: any) {
-            logger.warn(`[Petpooja Retry Worker] Failed to release claim for threw order ${chunk[j].id}:`, relErr);
+            // Release our scheduler claim so the doc is not stranded in
+            // "processing". A typed pre-POST refusal (claim tx failed, bridge
+            // disabled, blocked configuration) proves nothing was sent, so it
+            // does NOT spend the retry budget; any other throw still does.
+            await releaseOwnedClaim(entry, false, res.reason);
+          } else {
+            // Fulfilled `false` that is neither busy-deferred nor a
+            // re-read fault: orderPush normally writes pending_retry
+            // itself (then releaseOwnedClaim's status check no-ops). If it
+            // returned false WITHOUT writing and the row is still ours with
+            // no send claim, release the claim here instead of stranding
+            // the row in `processing` until the crash lane.
+            await releaseOwnedClaim(entry, true);
           }
         }
       }
     }
-  }
   }
 
   // Dead-letter: an order whose `petpoojaRetryCount` exceeded
@@ -640,6 +982,12 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
     try {
       const { captureErrorSnapshot } = await import("../../core/errors");
       for (const doc of exhaustedDocs) {
+        if (pastDeadline()) {
+          logger.warn(
+            "[Petpooja Retry Worker] tick deadline reached during dead-letter pass — remaining rows stay pending_retry for the next tick"
+          );
+          break;
+        }
         // K2 stress sweep: re-read INSIDE a transaction before the dead-letter
         // write. The scan snapshot is minutes old — a direct push or an
         // in-flight worker may have synced this order meanwhile, and a plain
@@ -654,7 +1002,7 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
               // A vanished doc must never be resurrected as `failed`, and a
               // row that left pending_retry (e.g. a live claim flipped it to
               // `processing` after the scan, before its push claim exists for
-              // classifyPushClaim to see) must not be dead-lettered mid-attempt.
+              // the push-claim classifier to see) must not be dead-lettered mid-attempt.
               if (!freshData || freshData.petpoojaStatus !== "pending_retry") {
                 return "skipped" as const;
               }
@@ -667,7 +1015,7 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
               // count, no alert. Expired/unreadable — the POS may already hold
               // the ticket, so quarantine atomically; never claim it failed and
               // never ask a human to type a KOT that might already be printed.
-              const decision = classifyPushClaim(freshData, Date.now(), PETPOOJA_PUSH_CLAIM_TTL_MS);
+              const decision = classifyPetpoojaPushClaim(freshData, nowFn(), PETPOOJA_PUSH_CLAIM_TTL_MS);
               if (decision === "busy") return "skipped" as const;
               if (decision === "unresolved") {
                 tx.set(doc.ref, unresolvedPriorSendParkPatch(), { merge: true });
@@ -679,6 +1027,11 @@ export async function retryPendingPetpoojaOrdersWorker(): Promise<{
               if (isCancelledOrTerminal(freshData)) {
                 tx.set(doc.ref, terminalOrderRetirementPatch(), { merge: true });
                 return "retired" as const;
+              }
+              // An unadmitted row owes no manual-entry page: leave it queued
+              // rather than dead-lettering a ticket that must never print.
+              if (!isKitchenAdmittedForKotQueue(freshData)) {
+                return "skipped" as const;
               }
               // The scan snapshot is stale: if the budget was replenished
               // (count back within the limit) the row is retryable again and

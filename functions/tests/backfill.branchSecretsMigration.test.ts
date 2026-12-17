@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 
 /**
  * SEC-11 migration (A3 finding 1): the one-off move of the branch POS/payment
@@ -132,6 +133,10 @@ beforeEach(() => {
   writes.length = 0;
 });
 
+function tempReceiptPath(): string {
+  return join(mkdtempSync(join(tmpdir(), "bs-receipt-")), "receipt.json");
+}
+
 function seedBranching(): void {
   savedDocs["branches/b_linked"] = {
     name: "Surat Adajan",
@@ -242,6 +247,131 @@ describe("APPLY mode", () => {
     await applyBranchSecretsMigration(mockDb, first.entries);
     const second = await planBranchSecretsMigration(mockDb);
     expect(second.planned).toBe(0);
+  });
+
+  it("copies finite numeric outlet ids as strings and strips them", async () => {
+    const pure = planBranchMigration("b_num", { petpoojaStoreId: 135148, petpoojaRestId: 246810 });
+    expect(pure.secret).toEqual({ branchId: "b_num", petpoojaStoreId: "135148", petpoojaRestId: "246810" });
+
+    savedDocs["branches/b_num"] = { name: "Numeric", petpoojaStoreId: 135148, petpoojaRestId: 246810 };
+    const planned = await planBranchSecretsMigration(mockDb);
+    const applied = await applyBranchSecretsMigration(mockDb, planned.entries);
+    expect(applied.written).toBe(1);
+    expect(savedDocs["branch_secrets/b_num"].petpoojaStoreId).toBe("135148");
+    expect(savedDocs["branch_secrets/b_num"].petpoojaRestId).toBe("246810");
+    expect(savedDocs["branches/b_num"].petpoojaStoreId).toBeUndefined();
+    expect(savedDocs["branches/b_num"].petpoojaRestId).toBeUndefined();
+  });
+
+  it("derives the secret from FRESH branch data, not the plan-time secret (rotation)", async () => {
+    savedDocs["branches/b_rot"] = {
+      name: "Rotating",
+      petpoojaStoreId: "OLD_STORE",
+      petpooja: { accessToken: "OLD_TOK" },
+    };
+    const planned = await planBranchSecretsMigration(mockDb);
+    expect(planned.entries[0].secret.petpoojaStoreId).toBe("OLD_STORE");
+
+    // The outlet rotates its credential between PLAN and APPLY.
+    savedDocs["branches/b_rot"] = {
+      name: "Rotating",
+      petpoojaStoreId: "NEW_STORE",
+      petpooja: { accessToken: "NEW_TOK" },
+    };
+    const applied = await applyBranchSecretsMigration(mockDb, planned.entries);
+    expect(applied.written).toBe(1);
+    expect(savedDocs["branch_secrets/b_rot"].petpoojaStoreId).toBe("NEW_STORE");
+    expect(savedDocs["branch_secrets/b_rot"].petpooja).toEqual({ accessToken: "NEW_TOK" });
+    expect(savedDocs["branches/b_rot"].petpoojaStoreId).toBeUndefined();
+    const receipt = applied.receipt.find((r) => r.branchId === "b_rot")!;
+    expect(receipt.removed.petpoojaStoreId).toBe("NEW_STORE");
+    expect(receipt.secret.petpoojaStoreId).toBe("NEW_STORE");
+    expect(receipt.secretBefore).toBeNull();
+  });
+
+  it("refuses a branch whose existing secret field conflicts (skip + census, no strip)", async () => {
+    const receiptPath = tempReceiptPath();
+    savedDocs["branches/b_conf"] = { name: "Conflicting", petpoojaStoreId: "NEW_STORE" };
+    savedDocs["branch_secrets/b_conf"] = { petpoojaStoreId: "EXISTING_STORE" };
+    const planned = await planBranchSecretsMigration(mockDb);
+    const applied = await applyBranchSecretsMigration(mockDb, planned.entries, receiptPath);
+    expect(applied.written).toBe(0);
+    expect(applied.skipped).toBe(1);
+    expect(applied.census).toEqual({ conflicting_existing_secret: 1 });
+    expect(savedDocs["branches/b_conf"].petpoojaStoreId).toBe("NEW_STORE");
+    expect(savedDocs["branch_secrets/b_conf"].petpoojaStoreId).toBe("EXISTING_STORE");
+    // The receipt was flushed before any mutation and holds no entry for the
+    // refused branch, so a rollback cannot clobber the existing binding.
+    expect(existsSync(receiptPath)).toBe(true);
+    const receiptFile = JSON.parse(readFileSync(receiptPath, "utf8"));
+    expect(receiptFile.receipt).toEqual([]);
+    expect(receiptFile.census).toEqual({ conflicting_existing_secret: 1 });
+    rmSync(receiptPath, { force: true });
+  });
+
+  it("flushes the receipt before the first mutation and rolls back after a mid-loop failure", async () => {
+    const receiptPath = tempReceiptPath();
+    savedDocs["branches/b_ok"] = { name: "Ok", petpoojaStoreId: "OK1" };
+    savedDocs["branches/b_fail"] = {
+      name: "Fail",
+      petpoojaStoreId: "FAIL1",
+      petpooja: { accessToken: "tok_fail" },
+    };
+    const planned = await planBranchSecretsMigration(mockDb);
+
+    // Inject a failure on b_fail's strip, recording whether the receipt was
+    // already on disk at the moment of the first failing mutation.
+    const originalCollection = mockDb.collection;
+    let receiptReadyAtFailure: boolean | undefined;
+    mockDb.collection = (col: string) => {
+      const base = originalCollection(col);
+      if (col !== "branches") return base;
+      const origDoc = base.doc;
+      return {
+        ...base,
+        doc: (id: string) => {
+          const ref = origDoc(id);
+          if (id !== "b_fail") return ref;
+          return {
+            ...ref,
+            update: async () => {
+              receiptReadyAtFailure = existsSync(receiptPath);
+              throw new Error("injected branch update failure");
+            },
+          };
+        },
+      };
+    };
+    try {
+      await expect(
+        applyBranchSecretsMigration(mockDb, planned.entries, receiptPath)
+      ).rejects.toThrow("injected branch update failure");
+    } finally {
+      mockDb.collection = originalCollection;
+    }
+    expect(receiptReadyAtFailure).toBe(true);
+
+    // Partial state: b_ok fully applied; b_fail's secret written, branch not stripped.
+    expect(savedDocs["branches/b_ok"].petpoojaStoreId).toBeUndefined();
+    expect(savedDocs["branch_secrets/b_ok"].petpoojaStoreId).toBe("OK1");
+    expect(savedDocs["branches/b_fail"].petpoojaStoreId).toBe("FAIL1");
+    expect(savedDocs["branch_secrets/b_fail"].petpoojaStoreId).toBe("FAIL1");
+
+    // The flushed receipt already carries BOTH branches — including the
+    // failed one's removed VALUES — so rollback is possible.
+    const receiptFile = JSON.parse(readFileSync(receiptPath, "utf8"));
+    expect(receiptFile.receipt.map((r: any) => r.branchId)).toEqual(["b_ok", "b_fail"]);
+    const failEntry = receiptFile.receipt.find((r: any) => r.branchId === "b_fail");
+    expect(failEntry.removed.petpoojaStoreId).toBe("FAIL1");
+    expect(failEntry.secretBefore).toBeNull();
+    expect(failEntry.applied).toBeUndefined();
+    expect(receiptFile.receipt.find((r: any) => r.branchId === "b_ok").applied).toBe(true);
+
+    const reverted = await rollbackBranchSecretsMigration(mockDb, receiptFile);
+    expect(reverted).toBe(2);
+    expect(savedDocs["branch_secrets/b_fail"].petpoojaStoreId).toBe("FAIL1");
+    expect(savedDocs["branch_secrets/b_fail"].petpooja).toEqual({ accessToken: "tok_fail" });
+    rmSync(receiptPath, { force: true });
   });
 });
 
@@ -438,8 +568,12 @@ describe("npm entry point", () => {
     const pkg = JSON.parse(readFileSync(resolve(__dirname, "../package.json"), "utf8"));
     const script = String(pkg.scripts?.["backfill:branch-secrets"] || "");
     expect(script).toContain("tsc -p ../scripts/backfill/tsconfig.json");
-    expect(script).toContain("set \"NODE_PATH=node_modules\"");
-    expect(script).toContain("node ../scripts/backfill/dist/branchSecretsMigration.js");
+    // Cross-platform: the old `set "NODE_PATH=node_modules" && ...` was
+    // cmd.exe-only and broke on macOS/Linux/Git Bash. The portable launcher
+    // (scripts/backfill/run.mjs) sets NODE_PATH with path.delimiter.
+    expect(script).toContain("node ../scripts/backfill/run.mjs branchSecretsMigration.js");
+    expect(script).not.toContain('set "NODE_PATH');
+    expect(script).not.toContain("scripts/backfill/dist/");
     expect(
       existsSync(resolve(__dirname, "../../scripts/backfill/branchSecretsMigration.ts"))
     ).toBe(true);

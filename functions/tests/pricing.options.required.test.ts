@@ -215,6 +215,7 @@ beforeEach(() => {
   };
   savedDocs[`products/${PRODUCT}`] = {
     id: PRODUCT,
+    name: "Garlic Bread",
     // P1-J: the POS identity comes from the catalog document. The variation
     // options still supply the line identity when one is selected.
     branchId: BRANCH,

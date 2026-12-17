@@ -172,10 +172,13 @@ describe("POS pending alert scan — read cost", () => {
 
     expect(result).toEqual({ alerts2m: 0, escalations5m: 0 });
     expect(dispatchFCM).not.toHaveBeenCalled();
-    // Before the fix this was 5 statuses x 5 pages = 25 reads.
-    expect(queryReads.length).toBe(STATUSES.length);
+    // Before the fix this was 6 statuses x 5 pages = 30 reads. Now each status
+    // costs exactly TWO reads: one newest-first page, plus the bounded
+    // missing-`createdAt` sweep page added by W1-R6-F5 (an ordered scan can
+    // never return a row without the ordered field).
+    expect(queryReads.length).toBe(STATUSES.length * 2);
     for (const status of STATUSES) {
-      expect(queryReads.filter((read) => read.status === status).length).toBe(1);
+      expect(queryReads.filter((read) => read.status === status).length).toBe(2);
     }
   });
 
@@ -211,8 +214,9 @@ describe("POS pending alert scan — read cost", () => {
     expect(savedDocs["orders/ord_due_page2"].posPendingEscalated5mAt).toBeTypeOf("number");
     // The not-yet-due order must NOT be alerted.
     expect(savedDocs["orders/ord_just_paid"].posPendingAlert2mAt).toBeUndefined();
-    // Two pages for pending_retry (page 1 kept it alive), one for the rest.
-    expect(queryReads.filter((read) => read.status === "pending_retry").length).toBe(2);
+    // Two pages for pending_retry (page 1 kept it alive), one for the rest, plus
+    // the bounded missing-`createdAt` sweep page per status (W1-R6-F5).
+    expect(queryReads.filter((read) => read.status === "pending_retry").length).toBe(3);
 
     // A second tick re-reads once and alerts nobody again.
     queryReads.length = 0;
@@ -221,8 +225,9 @@ describe("POS pending alert scan — read cost", () => {
     expect(dispatchFCM).not.toHaveBeenCalled();
     // Page 2 is re-read ONLY because page 1 still carries the not-yet-due order
     // (proof the deeper page is not skipped while it could still owe work); the
-    // already-alerted rows themselves add no depth.
-    expect(queryReads.filter((read) => read.status === "pending_retry").length).toBe(2);
+    // already-alerted rows themselves add no depth. The third read is the
+    // missing-`createdAt` sweep page.
+    expect(queryReads.filter((read) => read.status === "pending_retry").length).toBe(3);
   });
 
   it("stops at the horizon instead of walking pages of dead orders", async () => {
@@ -234,8 +239,15 @@ describe("POS pending alert scan — read cost", () => {
       });
     }
 
-    expect(await posPendingAlertsWorker()).toEqual({ alerts2m: 0, escalations5m: 0 });
+    // One page is read; the 100 stale rows on it are counted EXPLICITLY as
+    // horizon crossings (expiredCount) instead of being silently skipped.
+    expect(await posPendingAlertsWorker()).toEqual({
+      alerts2m: 0,
+      escalations5m: 0,
+      expiredCount: SCAN_LIMIT,
+    });
     expect(dispatchFCM).not.toHaveBeenCalled();
-    expect(queryReads.filter((read) => read.status === "blocked_configuration").length).toBe(1);
+    // One newest-first page + one bounded missing-`createdAt` sweep page.
+    expect(queryReads.filter((read) => read.status === "blocked_configuration").length).toBe(2);
   });
 });

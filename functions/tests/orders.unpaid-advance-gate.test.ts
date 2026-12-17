@@ -1,11 +1,16 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
 /**
- * CUS-16 server gate: an online order that has no SERVER paymentChannel
- * ("razorpay") may not advance past PLACED. The partner KDS used to show an
- * abandoned, unpaid order as "Pending" and staff could accept/prepare it,
- * ringing a kitchen for food nobody paid for. Cash, COD and walk-in orders are
- * unaffected, and cancelling stays allowed.
+ * CUS-16 server gate: an online order without server-confirmed payment
+ * (the `paymentChannel: "razorpay"` marker OR legacy capture evidence —
+ * see hasServerConfirmedPayment in paymentGate.ts) may not advance past
+ * PLACED. The partner KDS used to show an abandoned, unpaid order as
+ * "Pending" and staff could accept/prepare it, ringing a kitchen for food
+ * nobody paid for. Cash, COD and walk-in orders are unaffected, and
+ * cancelling stays allowed. Legacy captures (paid status / positive
+ * captured amount persisted before the channel marker existed) advance
+ * exactly like dispatch booking admits them — the lanes share one
+ * predicate since the legacy-alignment fix.
  */
 const { mockDb, savedDocs } = vi.hoisted(() => {
   const savedDocs: Record<string, any> = {};
@@ -286,19 +291,26 @@ describe("F04 — kitchen admission needs the server capture marker, not the met
     ).rejects.toMatchObject({ statusCode: 409, code: "ORDER_NOT_PAID" });
   });
 
-  it("refuses a client 'paid' label that has NO server marker", async () => {
+  it("advances a legacy captured shape (paid status + captured amount, NO channel marker)", async () => {
+    // Legacy-alignment contract (supersedes the old marker-only refusal):
+    // a persisted completed/capturedAmount capture recorded before the
+    // paymentChannel marker existed is server-confirmed payment. Dispatch
+    // booking already admitted this shape via hasCapturedPayment; the
+    // kitchen gate now admits it through the same shared predicate
+    // instead of stranding a paid order at PLACED. The pending/failed/
+    // no-evidence refusals above are unchanged.
     savedDocs["orders/ord_f04_clientpaid"] = abandonedOnlineOrder({
       customerId: "cust_f04",
       userId: "cust_f04",
-      // The client writes these; none of them is server capture proof.
       payment: { method: "upi", status: "paid", capturedAmountPaise: 25000 },
       paymentStatus: "completed",
     });
-    const before = JSON.stringify(savedDocs["orders/ord_f04_clientpaid"]);
-    await expect(
-      bumpOrderStatus({ orderId: "ord_f04_clientpaid", status: "preparing", caller })
-    ).rejects.toMatchObject({ statusCode: 409, code: "ORDER_NOT_PAID" });
-    expect(JSON.stringify(savedDocs["orders/ord_f04_clientpaid"])).toBe(before);
+    const res: any = await bumpOrderStatus({
+      orderId: "ord_f04_clientpaid",
+      status: "preparing",
+      caller,
+    });
+    expect(res.status).toMatchObject({ code: "PREPARING" });
   });
 
   it("advances the SAME shape once the server marker is present", async () => {

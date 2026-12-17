@@ -266,6 +266,8 @@ async function deliverCustomerConfirmation(
       {
         id: orderId,
         orderNumber: orderLabelOf(order, orderId),
+        // Tap scoping: the customer app opens this order in its own branch.
+        branchId: branchId || order.branchId || undefined,
         fulfillmentType: order.fulfillment || order.fulfillmentType || "delivery",
         storeName: order.store?.name || "Burgonomics",
         etaMinutes: order.etaMinutes,
@@ -336,6 +338,25 @@ async function deliverCustomerConfirmation(
 }
 
 /**
+ * Fresh POS status for truthful KOT-deferral logging: `pending_retry` means
+ * the retry worker will see the order, `processing` means another sender
+ * owns the claim. Total (null on any read fault or a partial datastore
+ * double) — a log line must never fail the trigger it describes.
+ */
+async function freshPetpoojaStatus(orderId: string): Promise<string | null> {
+  try {
+    if (!db || typeof (db as any).collection !== "function") return null;
+    const snap = await db.collection("orders").doc(orderId).get();
+    const data = (snap?.exists ? snap.data() : undefined) as any;
+    if (!data) return null;
+    const status = String(data.petpoojaStatus || data.petpoojaSyncStatus || "").trim();
+    return status || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Trigger: Fires when an order is first created in Firestore.
  *
  * A2 #1 (preprod audit cycle 11): NOT every order is announced here. The online
@@ -368,26 +389,51 @@ export const onOrderCreatedNotificationTrigger = onDocumentCreated(
     try {
       const pushed = await pushKotForServerCashOrderOnCreate(orderId, order);
       if (pushed === false) {
-        await captureErrorSnapshot({
-          source: "petpooja",
-          severity: "high",
-          message: `COD order ${orderId} was not accepted by the POS — kitchen may not have the ticket`,
-          orderId,
-          branchId,
-        });
+        // `false` is not one outcome: busy means a concurrent sender owns
+        // the claim, and the create stamp already queued `pending_retry`.
+        // Only page when no queue/in-flight state is actually on the order.
+        const freshStatus = (await freshPetpoojaStatus(orderId)) || order.petpoojaStatus || null;
+        if (freshStatus === "pending_retry" || freshStatus === "processing") {
+          console.warn(
+            `[onOrderCreatedTrigger] COD KOT for ${orderId} deferred by this attempt — order is ${freshStatus}, retry worker/in-flight sender owns the POS sync`
+          );
+        } else {
+          await captureErrorSnapshot({
+            source: "petpooja",
+            severity: "high",
+            message: `COD order ${orderId} was not accepted by the POS and is not queued pending_retry (petpoojaStatus: ${freshStatus || "none"}) — kitchen may not have the ticket`,
+            orderId,
+            branchId,
+          });
+        }
       }
     } catch (err: any) {
       // An intentionally disabled POS bridge is not a kitchen failure: the
       // order still reached the KDS, and the bridge resumes when re-enabled.
-      // Every OTHER fault is a real "the kitchen may be blind" alert.
+      // Every OTHER fault is a real "the kitchen may be blind" alert —
+      // except a claim-transaction failure that durably queued the order,
+      // which the retry worker owns.
       if (err instanceof PetpoojaDisabledError) {
-        console.log(`[onOrderCreatedTrigger] COD KOT deferred — POS bridge disabled for ${orderId}`);
+        console.log(
+          `[onOrderCreatedTrigger] COD KOT deferred — POS bridge disabled for ${orderId} (${
+            order.petpoojaStatus === "pending_retry"
+              ? "queued pending_retry at create; retry worker resumes when re-enabled"
+              : "no pending_retry stamp on the create snapshot"
+          })`
+        );
+      } else if (err?.code === "PETPOOJA_CLAIM_UNAVAILABLE" && err?.queuedForRetry === true) {
+        console.warn(
+          `[onOrderCreatedTrigger] COD KOT claim unavailable for ${orderId} — durably queued pending_retry, retry worker owns the POS sync`
+        );
       } else {
         console.error("[onOrderCreatedTrigger] COD KOT push failed:", err?.message || err);
         await captureErrorSnapshot({
           source: "petpooja",
           severity: "high",
-          message: `COD KOT push failed for order ${orderId} — kitchen may be blind`,
+          message:
+            err?.code === "PETPOOJA_CLAIM_UNAVAILABLE"
+              ? `COD KOT push claim unavailable for order ${orderId} — order was NOT queued pending_retry by this attempt; kitchen may be blind`
+              : `COD KOT push failed for order ${orderId} — kitchen may be blind`,
           orderId,
           branchId,
           errorStack: err?.stack,
@@ -578,6 +624,8 @@ export async function handleOrderStatusChanged(
             id: orderId,
             orderNumber:
               after.shortCode || after.orderNumber || orderId.substring(0, 6).toUpperCase(),
+            // Tap scoping: the customer app opens this order in its own branch.
+            branchId: after.branchId || undefined,
             fulfillmentType: after.fulfillment || after.fulfillmentType || "delivery",
             storeName: after.store?.name || "Burgonomics",
             etaMinutes: after.etaMinutes || after.deliveryPartner?.etaMinutes,
@@ -638,15 +686,42 @@ export async function handleOrderStatusChanged(
   try {
     const pushed = await pushKotForCashOrderOnAccept(orderId, before, after);
     if (pushed === false) {
+      // The accept transaction durably queued `pending_retry` when this
+      // transition applies; a `false` here (busy/parked/terminal) must not
+      // be mislogged as queued. Read the fresh state and say which it is.
+      const freshStatus = (await freshPetpoojaStatus(orderId)) || after.petpoojaStatus || null;
       console.warn(
-        `[onOrderStatusChangedTrigger] Cash-order KOT for ${orderId} is pending_retry — POS sync outstanding, retry worker owns it`
+        freshStatus === "pending_retry"
+          ? `[onOrderStatusChangedTrigger] Cash-order KOT for ${orderId} deferred by this attempt — durably queued pending_retry, retry worker owns the POS sync`
+          : freshStatus === "processing"
+            ? `[onOrderStatusChangedTrigger] Cash-order KOT for ${orderId} deferred by this attempt — a push is already in flight (processing), that sender owns the POS sync`
+            : `[onOrderStatusChangedTrigger] Cash-order KOT for ${orderId} was not confirmed by this attempt and is not queued pending_retry (petpoojaStatus: ${freshStatus || "none"})`
       );
     }
   } catch (err: any) {
-    console.warn(
-      `[onOrderStatusChangedTrigger] Cash-order KOT push failed for ${orderId}:`,
-      err?.message || err
-    );
+    if (err instanceof PetpoojaDisabledError) {
+      console.warn(
+        `[onOrderStatusChangedTrigger] Cash-order KOT deferred for ${orderId} — POS bridge disabled (${
+          after.petpoojaStatus === "pending_retry"
+            ? "accept transaction queued pending_retry; retry worker resumes when re-enabled"
+            : "no pending_retry stamp on the accept snapshot"
+        })`
+      );
+    } else if (err?.code === "PETPOOJA_CLAIM_UNAVAILABLE") {
+      console.warn(
+        `[onOrderStatusChangedTrigger] Cash-order KOT claim unavailable for ${orderId} — ${
+          err?.queuedForRetry === true
+            ? "durably queued pending_retry, retry worker owns the POS sync"
+            : "NOT queued by this attempt — no queue stamp written"
+        }:`,
+        err?.message || err
+      );
+    } else {
+      console.warn(
+        `[onOrderStatusChangedTrigger] Cash-order KOT push failed for ${orderId}:`,
+        err?.message || err
+      );
+    }
   }
 }
 

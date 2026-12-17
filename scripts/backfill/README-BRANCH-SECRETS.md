@@ -34,10 +34,10 @@ npm run backfill:branch-secrets
 ```
 
 That is `tsc -p ../scripts/backfill/tsconfig.json` followed by
-`node ../scripts/backfill/dist/branchSecretsMigration.js` with `NODE_PATH`
-pointed at `functions/node_modules`. The raw commands further down are the
-equivalent manual form. **Nothing runs automatically** — importing the module
-has no side effects, and the CLI refuses any project other than staging or the
+`node ../scripts/backfill/run.mjs branchSecretsMigration.js`, which points
+`NODE_PATH` at `functions/node_modules` portably. The raw commands further down
+are the equivalent manual form. **Nothing runs automatically** — importing the
+module has no side effects, and the CLI refuses any project other than staging or the
 explicitly confirmed production target.
 
 ## PLAN (read-only — safe first step, writes nothing)
@@ -46,7 +46,7 @@ explicitly confirmed production target.
 cd functions
 ./node_modules/.bin/tsc -p ../scripts/backfill/tsconfig.json
 STAGING_BACKFILL_CONFIRM=yes BACKFIRE_PROJECT=burgonomics-7faa8 BACKFILL_MODE=plan \
-  NODE_PATH=node_modules node ../scripts/backfill/dist/branchSecretsMigration.js
+  node ../scripts/backfill/run.mjs branchSecretsMigration.js
 ```
 
 Prints `{mode:"plan", scanned, planned, skipped, entries[], writes:0}`. Review
@@ -59,7 +59,7 @@ to `plan`, so omitting it is still read-only):
 cd functions
 ./node_modules/.bin/tsc -p ../scripts/backfill/tsconfig.json
 BACKFIRE_PROJECT=burgonomics-prod BACKFILL_PROD_CONFIRM=yes BACKFILL_MODE=plan \
-  NODE_PATH=node_modules node ../scripts/backfill/dist/branchSecretsMigration.js
+  node ../scripts/backfill/run.mjs branchSecretsMigration.js
 ```
 
 Windows (cmd, the same three env vars; for production replace
@@ -72,8 +72,7 @@ node_modules\.bin\tsc -p ..\scripts\backfill\tsconfig.json
 set STAGING_BACKFILL_CONFIRM=yes
 set BACKFIRE_PROJECT=burgonomics-7faa8
 set BACKFILL_MODE=plan
-set NODE_PATH=node_modules
-node ..\scripts\backfill\dist\branchSecretsMigration.js
+node ..\scripts\backfill\run.mjs branchSecretsMigration.js
 ```
 
 ## APPLY (writes; refuses without a receipt path)
@@ -81,7 +80,7 @@ node ..\scripts\backfill\dist\branchSecretsMigration.js
 ```bash
 STAGING_BACKFILL_CONFIRM=yes BACKFIRE_PROJECT=burgonomics-7faa8 \
   BACKFILL_MODE=apply BACKFILL_RECEIPT_PATH=./branch-secrets-receipt.json \
-  NODE_PATH=node_modules node ../scripts/backfill/dist/branchSecretsMigration.js
+  node ../scripts/backfill/run.mjs branchSecretsMigration.js
 ```
 
 Production APPLY requires the extra confirm as well as the receipt:
@@ -89,7 +88,7 @@ Production APPLY requires the extra confirm as well as the receipt:
 ```bash
 BACKFIRE_PROJECT=burgonomics-prod BACKFILL_PROD_CONFIRM=yes \
   BACKFILL_MODE=apply BACKFILL_RECEIPT_PATH=./branch-secrets-receipt.json \
-  NODE_PATH=node_modules node ../scripts/backfill/dist/branchSecretsMigration.js
+  node ../scripts/backfill/run.mjs branchSecretsMigration.js
 ```
 
 Per branch it: writes `branch_secrets/{id}` with the moved values (merge), then
@@ -103,7 +102,7 @@ Re-running is safe: once the fields are gone the branch plans as `skip`.
 ```bash
 STAGING_BACKFILL_CONFIRM=yes BACKFIRE_PROJECT=burgonomics-7faa8 \
   BACKFILL_MODE=rollback BACKFILL_ROLLBACK=./branch-secrets-receipt.json \
-  NODE_PATH=node_modules node ../scripts/backfill/dist/branchSecretsMigration.js
+  node ../scripts/backfill/run.mjs branchSecretsMigration.js
 ```
 
 The same target guard applies: for a production rollback set

@@ -70,7 +70,9 @@ const input = (branchId: string, requestId: string) => ({
   orderType: "takeaway" as const,
   tender: "cash" as const,
   items: [{ productId: "p1", quantity: 1 }],
-  expectedTotalPaise: 11500,
+  // Exclusive GST: ₹100 pre-GST food + ₹15 packaging + 5% on each leg
+  // (₹5 + ₹0.75) = ₹120.75.
+  expectedTotalPaise: 12075,
 });
 
 beforeEach(() => {
@@ -119,12 +121,18 @@ describe("walk-in counter cash is recorded against the real outlet", () => {
     expect(order.paymentMethod).toBe("cod");
     expect(order.payment).toMatchObject({ method: "cod", status: "pending" });
     expect(order.paymentStatus).toBe("pending");
-    // Flat mirrors for the Partner list/report readers.
+    // Flat mirrors for the Partner list/report readers. Under exclusive GST the
+    // subtotal stays the pre-GST menu value, `tax` is the GST ADDED (5% on food
+    // plus 5% on packaging), and the total is their sum plus packaging.
     expect(order.subtotal).toBe(100);
-    expect(order.tax).toBe(4.76);
+    expect(order.tax).toBe(5.75);
     expect(order.deliveryFee).toBe(0);
-    expect(order.total).toBe(115);
-    expect(order.totals.grandTotal).toBe(115);
+    expect(order.total).toBe(120.75);
+    expect(order.totals.grandTotal).toBe(120.75);
+    expect(order.totals.foodGst).toBe(5);
+    expect(order.totals.packagingGst).toBe(0.75);
+    expect(order.totals.packagingFee).toBe(15);
+    expect(order.totals.taxModel).toBe("exclusive");
     // Counter cash never carries a gateway marker.
     expect(order.paymentChannel).toBeUndefined();
   });

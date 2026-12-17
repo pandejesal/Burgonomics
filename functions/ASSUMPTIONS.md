@@ -9,18 +9,31 @@ Items 10 and 11 were added on 2026-12-06 and revised the same day (r3): the
 gateway fee is now charged on the net after refunds, and the counter commission
 covers completed branch-UPI sales as well as cash.
 
+Revised 2026-12-16 (`2026-12-16-exclusive-gst`): the customer menu moved to
+EX-GST pricing. Item 1's commission base is now the pre-GST net food directly,
+item 3's free-delivery threshold is measured on that same pre-GST menu subtotal,
+and items 2/9/10/11 are arithmetically unchanged. Orders persisted before the
+change carry no `pricing.taxModel` and keep the old GST-inclusive treatment.
+
 1. **Brand commission** — 5% of the **pre-GST net food value**
-   (`netFoodPaise / 1.05`, where `netFood = foodSubtotal - discount -
-   loyaltyDiscount`), not the GST-inclusive total and not packaging/delivery.
+   (`foodSubtotal - discount - loyaltyDiscount`; since 2026-12-16 menu prices
+   are ex-GST, so that net food is already the pre-GST base directly — legacy
+   GST-inclusive orders still extract `/ 1.05`), not the GST-inclusive total
+   and not packaging/delivery. GST at 5% is added at checkout on net food and
+   on packaging; delivery is untaxed.
 2. **GST on the commission** — 18% of the 5% commission, retained by the brand.
    `brandCommissionPaise` and `brandCommissionGstPaise` are stored per order.
-3. **Free delivery** — the customer pays Rs.0 delivery when the **gross food
-   subtotal** is at least Rs.300 (30,000 paise). The server courier quote is
-   still required; the brand absorbs it as `deliverySubsidyPaise` and the branch
-   is not charged. Below Rs.300 the customer pays the quote and the brand keeps
-   it to pay the courier. The gross base is deliberate: a heavily discounted
-   basket above Rs.300 still gets free delivery, and the brand absorbs that
-   courier cost.
+3. **Free delivery** — the customer pays Rs.0 delivery when the **pre-GST
+   menu food subtotal** (before discounts, exactly as priced from the catalog
+   under the 2026-12-16 exclusive model) is at least Rs.300 (30,000 paise).
+   The server courier quote is still required; the brand absorbs it as
+   `deliverySubsidyPaise` and the branch is not charged. Below Rs.300 the
+   customer pays the quote and the brand keeps it to pay the courier. The
+   pre-discount base is deliberate: a heavily discounted basket above Rs.300
+   still gets free delivery, and the brand absorbs that courier cost. What the
+   threshold is measured ON flipped with the tax model — legacy GST-inclusive
+   orders measured the same pre-tax menu subtotal, so the Rs.300 rule itself
+   is unchanged; only what the catalog numbers mean is now ex-GST.
 4. **Branch share** — `total - customer-paid courier fee - commission - GST on
    commission - Razorpay gateway fee - cash commission`. The branch never
    receives the online customer-paid courier fee and is never charged the
@@ -61,7 +74,7 @@ covers completed branch-UPI sales as well as cash.
    rounded for the customer receipt and is never added up into a statement.
    The cash commission follows the same rule on its own exact cash base, and the
    gateway fee is rounded once on the month's online net after refunds.
-   Statement `assumptionsVersion`: `2026-12-06-r3`.
+   Statement `assumptionsVersion`: `2026-12-16-exclusive-gst`.
 10. **Razorpay gateway fee** — 2% + 18% GST on that 2% = **2.36%** of the online
     **net after refunds** (`onlineNetPaise`), charged to the **branch** (owner
     decision 2026-12-06, revised same day, confirmed by Aditya Dave 2026-12-07;
@@ -80,9 +93,25 @@ covers completed branch-UPI sales as well as cash.
     balance (`branchOwes`). Pending and cancelled orders are not commissioned.
     Confirmed by Aditya Dave 2026-12-07: the cash and counter-UPI commission is
     charged at month end.
+12. **Settlement month completeness (2026-12-17)** — a statement buckets an
+    order ONLY by its server-stamped `settlementEffectiveAtMs`. A row without
+    that stamp (legacy/migrated data) is never guessed into a month from
+    `createdAt`/`placedAt`: a cross-midnight capture must belong to the month the
+    customer paid. `readLegacyUnstampedOrderCount` therefore probes the branch's
+    rows created inside the month and counts the MONEY-BEARING ones that carry no
+    stamp; any such row (or a truncated probe) makes the statement
+    `complete: false` with a note and blocks "mark as paid". The reviewed staging
+    backfill (`scripts/backfill/settlementEffectiveAt.ts`) is the only way to
+    stamp such rows; a month is never silently under-reported in the meantime.
 
-Both confirmations were received 2026-12-07; the math is unchanged and the
-assumptions version stays `2026-12-06-r3`.
+Both 2026-12-07 confirmations stand. The current version is
+`2026-12-16-exclusive-gst` (owner decision 2026-12-16): menu prices are ex-GST,
+GST at 5% is added at checkout on the net food and on the packaging fee (delivery
+stays untaxed), the commission base became the pre-GST net food directly, the
+free-delivery threshold is measured on the pre-GST menu subtotal, and legacy
+GST-inclusive orders (no `pricing.taxModel`) keep the old `/ (1 + 5%)`
+extraction. `SETTLEMENT_ASSUMPTIONS_VERSION` in
+`settlements/settlementMath.ts` is the code authority.
 
 ---
 

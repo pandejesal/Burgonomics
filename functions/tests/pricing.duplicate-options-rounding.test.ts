@@ -96,7 +96,17 @@ describe("duplicate option selections are charged once", () => {
       product
     );
     expect(r.foodSubtotal).toBe(229); // 199 + 30 once, not three times
-    expect(r.grandTotal).toBe(244); // + 15 packaging
+    // + 15 packaging, + 11.45 food GST (5% of 229), + 0.75 packaging GST.
+    expect(r.grandTotal).toBe(256.2);
+    expect(r.lineSnapshots).toEqual([
+      {
+        productId: "burger",
+        basePrice: 199,
+        unitPrice: 229,
+        optionPrices: { opt_cheese: 30 },
+        quantity: 1,
+      },
+    ]);
   });
 
   it("still charges each distinct option", () => {
@@ -156,7 +166,8 @@ describe("paise-exact rounding", () => {
       }
     );
     expect(r.foodSubtotal).toBe(9.9); // 3.30 x 3, no float drift
-    expect(r.grandTotal).toBe(24.9); // 9.90 + 15 packaging
+    // 9.90 + 15 packaging + 0.50 food GST (5% of 9.90 = 49.5p → 50p) + 0.75.
+    expect(r.grandTotal).toBe(26.15);
     expect(r.discount + r.loyaltyDiscount + 9.9).toBe(r.foodSubtotal);
   });
 });

@@ -299,9 +299,11 @@ describe("rule C — a staff close is the authority until staff reopen", () => {
   });
 
   it("mirrors outlet ids from the fresh in-transaction storefront, not the stale pre-transaction snapshot", async () => {
+    // Same-branch rotation: the fresh doc still belongs to BRANCH, only its
+    // outlet code moved. The mirror must carry the FRESH code, not the
+    // pre-transaction one.
     const original = mockDb.runTransaction;
     mockDb.runTransaction = vi.fn(async (fn: any) => {
-      savedDocs[`stores/${STORE}`].partnerBranchId = "branch_fresh";
       savedDocs[`stores/${STORE}`].petpoojaRestId = "res_fresh";
       return original(fn);
     });
@@ -311,13 +313,37 @@ describe("rule C — a staff close is the authority until staff reopen", () => {
       mockDb.runTransaction = original;
     }
     expect(savedDocs[`admin_stores_private/${STORE}`]).toMatchObject({
-      partnerBranchId: "branch_fresh",
+      partnerBranchId: BRANCH,
       petpoojaRestId: "res_fresh",
     });
-    expect(savedDocs[`branch_secrets/branch_fresh`]).toMatchObject({
+    expect(savedDocs[`branch_secrets/${BRANCH}`]).toMatchObject({
       petpoojaRestId: "res_fresh",
     });
     expect(savedDocs[`stores/${STORE}`].isOpen).toBe(false);
+  });
+
+  it("refuses a relink away mid-transaction — nothing written, no mirror planted (#15)", async () => {
+    // The storefront moved to ANOTHER branch between resolution and the
+    // transaction. Stamping this branch's close (and mirroring the fresh
+    // ids) would write the wrong storefront, so the tx re-validation refuses.
+    const original = mockDb.runTransaction;
+    mockDb.runTransaction = vi.fn(async (fn: any) => {
+      savedDocs[`stores/${STORE}`].partnerBranchId = "branch_fresh";
+      savedDocs[`stores/${STORE}`].petpoojaRestId = "res_fresh";
+      return original(fn);
+    });
+    writeLog.length = 0;
+    try {
+      await expect(
+        setStaffStoreStatus({ branchId: BRANCH, status: "closed", caller: brandCaller() })
+      ).rejects.toThrow(/no longer linked/);
+    } finally {
+      mockDb.runTransaction = original;
+    }
+    expect(savedDocs[`stores/${STORE}`].isOpen).toBe(true);
+    expect(savedDocs[`admin_stores_private/${STORE}`]).toBeUndefined();
+    expect(savedDocs[`branch_secrets/branch_fresh`]).toBeUndefined();
+    expect(writeLog).toEqual([]);
   });
 });
 

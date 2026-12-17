@@ -350,10 +350,11 @@ describe("F06 setStaffActive — authoritative, atomic, audited", () => {
     expect(res.notificationCleanup.removedTokens).toBe(1);
     expect(savedDocs["device_tokens/tok_1"]).toBeUndefined();
     expect(savedDocs[`users/${TARGET}`].fcmTokens).toEqual([]);
+    // branch_staff never held the cross-branch tickets_escalated audience
+    // (brand/support/regional only) — only its branch topics are released.
     expect(topicCalls.map((c) => c.topic).sort()).toEqual([
       "branch_b1_orders",
       "branch_b1_tickets",
-      "tickets_escalated",
     ]);
   });
 

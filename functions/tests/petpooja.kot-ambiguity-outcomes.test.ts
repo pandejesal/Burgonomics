@@ -144,6 +144,7 @@ vi.mock("../src/modules/notifications/fcm.service", () => ({
 }));
 
 import {
+  classifyPushClaim,
   pushOrderToPetpooja,
   resolvePetpoojaKotAmbiguity,
 } from "../src/modules/petpooja/orderPush";
@@ -151,7 +152,10 @@ import { retryPendingPetpoojaOrdersWorker } from "../src/modules/petpooja/petpoo
 import { posPendingAlertsWorker } from "../src/modules/petpooja/posPendingAlerts";
 import { dispatchFCM } from "../src/modules/notifications/fcm.service";
 import { config } from "../src/config/env";
-import { PETPOOJA_MAX_RETRY_ATTEMPTS } from "../src/modules/petpooja/retryBackoff";
+import {
+  classifyPetpoojaPushClaim,
+  PETPOOJA_MAX_RETRY_ATTEMPTS,
+} from "../src/modules/petpooja/retryBackoff";
 
 const BRANCH = "branch_k1x";
 const MINUTE = 60_000;
@@ -186,6 +190,9 @@ function seedOrder(id: string, extra: Record<string, any> = {}) {
     userId: "cust_k1x",
     fulfillment: "takeaway",
     paymentMethod: "cod",
+    // Server-marked cash/COD order: bare paymentStatus is no longer admission
+    // proof; production cash orders carry the server channel marker.
+    paymentChannel: "cash",
     customerName: "K1 Customer",
     customerPhone: "+919825000222",
     items: [
@@ -467,6 +474,9 @@ describe("P1-K staff resolve path for an ambiguous KOT", () => {
     vi.setSystemTime(Date.now());
     seedOrder("ord_resolve_retry_budget", {
       paymentStatus: "completed",
+      // Staff-accepted cash order (#7 admission): the inline staff-retry push
+      // is a caller-present push and requires acceptance/payment proof.
+      status: "accepted",
       petpoojaStatus: "reconciliation_required",
       petpoojaSyncStatus: "reconciliation_required",
       petpoojaAmbiguousProcessing: true,
@@ -696,7 +706,9 @@ describe("Astra F1 — only an in-band vendor refusal is auto-retryable", () => 
   it("CONTROL: the documented HTTP 200 {success:'0'} refusal IS retryable", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(Date.now());
-    seedOrder("ord_ctrl_200_refusal");
+    // Legacy-capture shape (paid status, no channel marker): admitted for
+    // the caller-less scheduler via the queue predicate's carve-out.
+    seedOrder("ord_ctrl_200_refusal", { paymentStatus: "completed" });
     fetchMock.mockResolvedValueOnce(vendorRefusal());
 
     expect(await pushOrderToPetpooja("ord_ctrl_200_refusal")).toBe(false);
@@ -1046,6 +1058,8 @@ describe("Astra F1 — a contradictory HTTP 200 ack is never an acceptance", () 
 
     expect(await pushOrderToPetpooja("ord_200_clean_ack")).toBe(true);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+    // Credentials ride on the POST: a redirect must never be followed.
+    expect(fetchMock.mock.calls[0][1].redirect).toBe("error");
     const doc = savedDocs["orders/ord_200_clean_ack"];
     expect(doc.petpoojaStatus).toBe("synced");
     expect(doc.petpoojaOrderId).toBe("pp_clean_1");
@@ -1319,6 +1333,64 @@ describe("Astra F2 — an expired unresolved push claim parks instead of re-POST
     expect(doc.petpoojaPushClaimedAt).toBeNull();
   });
 
+  it("a fresh {seconds} claim (deserialized snapshot shape) is busy, not unresolved", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.now());
+    const now = Date.now();
+    seedOrder("ord_f2_seconds_fresh", {
+      petpoojaStatus: "processing",
+      petpoojaPushClaimedAt: { seconds: (now - 1 * MINUTE_MS) / 1000 },
+    });
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ success: "1", orderID: "pp_f2_seconds_should_not_exist" }),
+    });
+
+    expect(await pushOrderToPetpooja("ord_f2_seconds_fresh")).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
+    const doc = savedDocs["orders/ord_f2_seconds_fresh"];
+    expect(doc.petpoojaStatus).toBe("processing");
+    expect(doc.petpoojaAmbiguousProcessing).toBeUndefined();
+    expect(doc.kotSyncFailed).toBeUndefined();
+    expect(doc.petpoojaPushClaimedAt).toEqual({
+      seconds: (now - 1 * MINUTE_MS) / 1000,
+    });
+  });
+
+  it("an expired {seconds} claim parks before any POST", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.now());
+    const now = Date.now();
+    seedOrder("ord_f2_seconds_expired", {
+      petpoojaStatus: "processing",
+      petpoojaPushClaimedAt: { seconds: (now - 11 * MINUTE_MS) / 1000 },
+    });
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ success: "1", orderID: "pp_f2_seconds_expired" }),
+    });
+
+    await expectParkedWithoutAnyPost("ord_f2_seconds_expired");
+  });
+
+  it("a far-future poisoned claim is unresolved and parks before any POST", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.now());
+    seedOrder("ord_f2_far_future", {
+      petpoojaStatus: "processing",
+      petpoojaPushClaimedAt: Date.now() + 60 * MINUTE_MS,
+    });
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ success: "1", orderID: "pp_f2_far_future" }),
+    });
+
+    await expectParkedWithoutAnyPost("ord_f2_far_future");
+  });
+
   it("a datastore without runTransaction refuses the prior-push fence without mutating", async () => {
     // CONTRACT CORRECTION (approved): the capability gap still cannot become a
     // duplicate-KOT bypass — zero POST, returns false — but it also cannot
@@ -1363,6 +1435,30 @@ describe("Astra F2 — an expired unresolved push claim parks instead of re-POST
     expect(doc.petpoojaOrderId).toBeUndefined();
     expect(doc.petpoojaAcceptedNoId).toBeUndefined();
     expect(doc.kotPrinted).toBeUndefined();
+  });
+});
+
+describe("orderPush classifyPushClaim — shared-parser parity", () => {
+  const MINUTE_MS = 60_000;
+  const TTL = 10 * MINUTE_MS;
+  const NOW = 1_800_000_000_000;
+
+  it("matches classifyPetpoojaPushClaim on {seconds} and far-future claim shapes", () => {
+    const cases: Array<[Record<string, any>, string]> = [
+      [{ petpoojaPushClaimedAt: { seconds: (NOW - MINUTE_MS) / 1000 } }, "busy"],
+      [
+        { petpoojaPushClaimedAt: { seconds: (NOW - 11 * MINUTE_MS) / 1000 } },
+        "unresolved",
+      ],
+      [{ petpoojaPushClaimedAt: NOW + 60 * MINUTE_MS }, "unresolved"],
+      [{ petpoojaPushClaimedAt: NOW + MINUTE_MS }, "busy"],
+    ];
+    for (const [data, expected] of cases) {
+      expect(classifyPushClaim(data, NOW, TTL)).toBe(expected);
+      expect(classifyPushClaim(data, NOW, TTL)).toBe(
+        classifyPetpoojaPushClaim(data, NOW, TTL)
+      );
+    }
   });
 });
 

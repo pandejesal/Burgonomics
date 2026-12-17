@@ -235,6 +235,7 @@ const seedPending = (id: string, retryCount = 0, createdAt = 1700000000000 - 600
     savedDocs["products/prod_branch_ahmedabad_1_7765862"] = {
       id: "prod_branch_ahmedabad_1_7765862",
       branchId: "branch_ahmedabad_1",
+      name: "Burger",
       petpoojaItemId: "7765862",
       price: 250,
       inStock: true,
@@ -251,7 +252,9 @@ const seedPending = (id: string, retryCount = 0, createdAt = 1700000000000 - 600
     customerName: "Ambiguous Case",
     customerPhone: "+919825000001",
     items: [{ id: "itm_1", productId: "prod_branch_ahmedabad_1_7765862", petpoojaItemId: "7765862", name: "Smash Burger", price: 250, quantity: 1 }],
-    pricing: { grandTotal: 262.5, gst: 12.5 },
+    // New-model (ex-GST) order: carries the pricing engine's exclusive stamp
+    // (a legacy row without taxModel is GST-inclusive by definition).
+    pricing: { taxModel: "exclusive", taxInclusive: false, grandTotal: 262.5, gst: 12.5 },
     status: "pending",
     paymentStatus: "completed",
     petpoojaStatus: "pending_retry",

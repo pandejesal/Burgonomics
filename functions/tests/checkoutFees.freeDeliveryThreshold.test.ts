@@ -102,6 +102,68 @@ describe("resolveFreeDeliveryThresholdPaise", () => {
     expect(resolveFreeDeliveryThresholdPaise({ pricing: { freeDeliveryThreshold: "499" } }, {})).toBe(30_000);
     expect(resolveFreeDeliveryThresholdPaise(null, undefined)).toBe(30_000);
   });
+
+  it("R5-F4: accepts either spelling alone, including the branch scope", () => {
+    // Rupee spelling (store), paise spelling (store), and branch fallbacks.
+    expect(resolveFreeDeliveryThresholdPaise({ pricing: { freeDeliveryThreshold: 300 } }, {})).toBe(30_000);
+    expect(resolveFreeDeliveryThresholdPaise({ pricing: { freeDeliveryThresholdPaise: 30_000 } }, {})).toBe(30_000);
+    expect(resolveFreeDeliveryThresholdPaise({}, { pricing: { freeDeliveryThresholdPaise: 45_000 } })).toBe(45_000);
+    expect(resolveFreeDeliveryThresholdPaise({}, { freeDeliveryThresholdPaise: 35_000 })).toBe(35_000);
+  });
+
+  it("R5-F4: two agreeing spellings are the same rule, not a conflict", () => {
+    expect(
+      resolveFreeDeliveryThresholdPaise(
+        { pricing: { freeDeliveryThreshold: 300, freeDeliveryThresholdPaise: 30_000 } },
+        {}
+      )
+    ).toBe(30_000);
+  });
+
+  it("R5-F4: conflicting spellings fail closed to the documented default and warn", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      // 300 rupees (30,000 paise) vs 45,000 paise: ambiguous, never "bigger wins".
+      expect(
+        resolveFreeDeliveryThresholdPaise(
+          { pricing: { freeDeliveryThreshold: 300, freeDeliveryThresholdPaise: 45_000 } },
+          {}
+        )
+      ).toBe(30_000);
+      expect(warn).toHaveBeenCalled();
+
+      warn.mockClear();
+      expect(
+        resolveFreeDeliveryThresholdPaise(
+          {},
+          { pricing: { freeDeliveryThreshold: 250, freeDeliveryThresholdPaise: 29_000 } }
+        )
+      ).toBe(30_000);
+      expect(warn).toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("R5-F4: rejects an implausible (> Rs.2,000) threshold instead of waiving all delivery", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      // The reported bug: a paise value typed into the RUPEES field became
+      // 30000 x 100 = 3,000,000 paise, so every delivery was free.
+      expect(resolveFreeDeliveryThresholdPaise({ pricing: { freeDeliveryThreshold: 30_000 } }, {})).toBe(30_000);
+      expect(warn).toHaveBeenCalled();
+      warn.mockClear();
+      // The same implausible number in the paise field is refused too.
+      expect(resolveFreeDeliveryThresholdPaise({ pricing: { freeDeliveryThresholdPaise: 3_000_000 } }, {})).toBe(30_000);
+      expect(warn).toHaveBeenCalled();
+      warn.mockClear();
+      // The boundary itself is accepted.
+      expect(resolveFreeDeliveryThresholdPaise({ pricing: { freeDeliveryThresholdPaise: 200_000 } }, {})).toBe(200_000);
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
 });
 
 describe("checkout fees threshold + single branch read", () => {

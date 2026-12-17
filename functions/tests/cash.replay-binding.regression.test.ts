@@ -114,13 +114,16 @@ function seed() {
   });
 }
 
-/** 100 food + 15 packaging, no discount. */
+/**
+ * Exclusive GST (owner decision 2026-12-16): ₹100 pre-GST food + ₹15 packaging
+ * + 5% GST on each leg (₹5 + ₹0.75) = ₹120.75 (12075 paise), no discount.
+ */
 const baseInput = (extra: Record<string, any> = {}) => ({
   orderId: ORDER,
   storeId: "s1",
   orderType: "takeaway" as const,
   items: [{ productId: "p1", quantity: 1 }],
-  expectedTotalPaise: 11500,
+  expectedTotalPaise: 12075,
   ...extra,
 });
 
@@ -131,15 +134,17 @@ beforeEach(() => {
 
 describe("cash replay identity binds semantics, not wire spelling", () => {
   it("replays when a retry upper-cases the coupon code the first send spelled lower-case", async () => {
+    // ₹10 flat coupon on ₹100 pre-GST food → ₹90 net food + ₹4.50 food GST
+    // + ₹15 packaging + ₹0.75 packaging GST = ₹110.25 (11025 paise).
     const first = await createCashOrder(
       CUSTOMER,
-      baseInput({ couponCode: "save10", expectedTotalPaise: 10500 })
+      baseInput({ couponCode: "save10", expectedTotalPaise: 11025 })
     );
-    expect(first).toMatchObject({ orderId: ORDER, cashDuePaise: 10500, replayed: false });
+    expect(first).toMatchObject({ orderId: ORDER, cashDuePaise: 11025, replayed: false });
 
     const replay = await createCashOrder(
       CUSTOMER,
-      baseInput({ couponCode: "SAVE10", expectedTotalPaise: 10500 })
+      baseInput({ couponCode: "SAVE10", expectedTotalPaise: 11025 })
     );
     expect(replay).toEqual({ ...first, replayed: true });
     expect([...h.docs.keys()].filter((path) => path.startsWith("orders/"))).toHaveLength(1);

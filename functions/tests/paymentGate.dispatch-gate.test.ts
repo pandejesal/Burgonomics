@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  assertKitchenAdmissionPaid,
   assertOnlineOrderPaid,
   assertWalkInTenderSettled,
+  hasServerConfirmedPayment,
   requiresServerCaptureForKitchen,
 } from "../src/modules/orders/paymentGate";
 
@@ -107,5 +109,66 @@ describe("dispatch/Porter payment gate", () => {
     const captured = order({ paymentChannel: "razorpay" });
     expect(requiresServerCaptureForKitchen(captured)).toBe(true);
     expect(() => assertOnlineOrderPaid(captured)).not.toThrow();
+  });
+});
+
+/**
+ * Legacy-capture alignment: dispatch admitted orders whose persisted doc
+ * carries legacy capture evidence (completed status / positive captured
+ * amount, no `paymentChannel` marker) while the kitchen refused them —
+ * a paid order could be booked but never cooked, and the partner app
+ * read the same shape as unpaid. Both lanes now share
+ * `hasServerConfirmedPayment`.
+ */
+describe("legacy captured orders — kitchen and dispatch agree", () => {
+  const order = (extra: Record<string, unknown>) => ({
+    id: "ord_legacy",
+    customerId: "cust_legacy",
+    status: { code: "PLACED" },
+    payment: { method: "online", status: "pending" },
+    ...extra,
+  });
+
+  const legacyPaidShapes: Array<[string, Record<string, unknown>]> = [
+    ["nested payment.status captured, no channel", { payment: { method: "online", status: "captured" } }],
+    ["dotted payment.status paid, no channel", { "payment.status": "paid" }],
+    ["top-level capturedAmountPaise > 0, no channel", { capturedAmountPaise: 49900 }],
+    ["nested capturedAmountPaise > 0, no channel", { payment: { method: "online", status: "pending", capturedAmountPaise: 49900 } }],
+    ["channel marker razorpay", { paymentChannel: "razorpay" }],
+  ];
+
+  it.each(legacyPaidShapes)("admits %s at BOTH gates", (_label, extra) => {
+    const doc = order(extra);
+    expect(hasServerConfirmedPayment(doc)).toBe(true);
+    expect(() => assertKitchenAdmissionPaid(doc)).not.toThrow();
+    expect(() => assertOnlineOrderPaid(doc)).not.toThrow();
+  });
+
+  const unpaidShapes: Array<[string, Record<string, unknown>]> = [
+    ["no payment evidence at all", {}],
+    // The bare top-level `paymentStatus` is not create-value-constrained:
+    // a "completed"/"paid" planted at create is a client label, never proof.
+    // (The KOT queue lane shares this predicate via `hasCapturedPayment` in
+    // orderPush.isKitchenAdmittedForKotQueue, so it refuses there too.)
+    ["bare top-level paymentStatus completed alone", { paymentStatus: "completed" }],
+    ["bare top-level paymentStatus paid alone", { paymentStatus: "paid" }],
+    ["pending everywhere", { paymentStatus: "pending" }],
+    ["failed payment", { payment: { method: "online", status: "failed" }, paymentStatus: "failed" }],
+    ["zero captured amount", { capturedAmountPaise: 0, paymentStatus: "pending" }],
+    ["client cod label only (no server cash marker)", { payment: { method: "cod", status: "pending" }, paymentMethod: "cod" }],
+    ["authorized hold is not a capture", { paymentStatus: "authorized" }],
+  ];
+
+  it.each(unpaidShapes)("refuses %s at BOTH gates (fail closed)", (_label, extra) => {
+    const doc = order(extra);
+    expect(hasServerConfirmedPayment(doc)).toBe(false);
+    expect(() => assertKitchenAdmissionPaid(doc)).toThrow(/server-confirmed payment/i);
+    expect(() => assertOnlineOrderPaid(doc)).toThrow(/server-confirmed payment/i);
+  });
+
+  it("server-marked cash still exempts both lanes without capture proof", () => {
+    const cash = order({ paymentChannel: "cash", paymentMethod: "cod" });
+    expect(() => assertKitchenAdmissionPaid(cash)).not.toThrow();
+    expect(() => assertOnlineOrderPaid(cash)).not.toThrow();
   });
 });

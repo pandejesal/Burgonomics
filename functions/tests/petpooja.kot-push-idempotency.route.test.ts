@@ -198,6 +198,9 @@ function seedOrder(orderId: string) {
     userId: "cust_idem_1",
     fulfillment: "takeaway",
     paymentMethod: "cod",
+    // Server cash marker: a manual push is admitted only for server-confirmed
+    // payment (#7) — this fixture is a legitimately admitted cash order.
+    paymentChannel: "cash",
     paymentStatus: "completed",
     customerName: "Idempotency Customer",
     customerPhone: "+919825000333",
@@ -359,6 +362,45 @@ describe("POST /petpooja/pushOrder honours the client idempotency key", () => {
     expect(await replay.json()).toEqual({ success: true });
     expect(posCalls()).toBe(2);
     expect(h.savedDocs["orders/ord_idem_samekey_retry"].petpoojaKotIdempotencyResult).toBe(true);
+  });
+
+  it("disabled bridge: an UNPAID manual push answers 503 and writes NO pending_retry", async () => {
+    seedOrder("ord_idem_disabled_unpaid");
+    const doc = h.savedDocs["orders/ord_idem_disabled_unpaid"];
+    delete doc.paymentChannel;
+    doc.paymentStatus = "pending";
+    doc.paymentMethod = "online";
+    doc.payment = { method: "online", status: "pending" };
+
+    const prevEnabled = config.petpooja.enabled;
+    config.petpooja.enabled = false;
+    try {
+      const res = await postPush("ord_idem_disabled_unpaid");
+      expect(res.status).toBe(503);
+      expect(posCalls()).toBe(0);
+      // The route-catch queue is admission-gated: no durable stamp, so the
+      // caller-less scheduler can never inherit this unadmitted ticket.
+      expect(h.savedDocs["orders/ord_idem_disabled_unpaid"].petpoojaStatus).toBeUndefined();
+    } finally {
+      config.petpooja.enabled = prevEnabled;
+    }
+  });
+
+  it("disabled bridge: an ADMITTED manual push still queues pending_retry durably", async () => {
+    seedOrder("ord_idem_disabled_admitted");
+
+    const prevEnabled = config.petpooja.enabled;
+    config.petpooja.enabled = false;
+    try {
+      const res = await postPush("ord_idem_disabled_admitted");
+      expect(res.status).toBe(503);
+      expect(posCalls()).toBe(0);
+      expect(h.savedDocs["orders/ord_idem_disabled_admitted"].petpoojaStatus).toBe(
+        "pending_retry"
+      );
+    } finally {
+      config.petpooja.enabled = prevEnabled;
+    }
   });
 
   it("a present but unusable key is refused with 400 before any vendor call", async () => {

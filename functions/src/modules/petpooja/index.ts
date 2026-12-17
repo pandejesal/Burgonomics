@@ -11,13 +11,28 @@ export {
   extractMenuRestId,
   menuApiFailureReason,
 } from "./menuSyncWebhook";
-export { pushOrderToPetpooja, formatPetpoojaOrderPayload, wasPushDeferredBusy } from "./orderPush";
+export {
+  pushOrderToPetpooja,
+  formatPetpoojaOrderPayload,
+  wasPushDeferredBusy,
+  queueOrderForPetpoojaRetry,
+  PetpoojaClaimUnavailableError,
+} from "./orderPush";
 export {
   handlePetpoojaStockWebhook,
   pushItemStockToPetpooja,
   handlePetpoojaWebhook,
   normalizePetpoojaStatus,
   resolveBranchIdForRestId,
+  // Staff review surface for the two parked inbound-event queues. Read + ACK
+  // only: a review records the decision on the park document and never
+  // re-applies the parked callback to an order or product.
+  listUnmatchedPetpoojaOrders,
+  listUnmatchedPetpoojaStock,
+  reviewUnmatchedPetpoojaOrder,
+  reviewUnmatchedPetpoojaStock,
+  reviewUnmatchedPetpoojaSchema,
+  PetpoojaUnmatchedReviewError,
 } from "./item86ingSync";
 export { getPetpoojaConfig } from "./client";
 export { runPetpoojaTestScenario } from "./testRunner";

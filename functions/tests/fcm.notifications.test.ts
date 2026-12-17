@@ -9,6 +9,7 @@ import { describe, it, expect } from 'vitest';
 import {
   buildKotAlertMessage,
   buildCustomerOrderUpdateMessage,
+  buildRefundReviewAlertMessage,
   buildTicketAlertMessage,
 } from '../src/modules/notifications/templates';
 
@@ -29,6 +30,9 @@ describe('Backend Cloud Functions — FCM HTTP v1 Notification Payloads Suite (r
     expect(msg.android.notification.channelId).toBe('burgonomics_orders_channel');
     expect(msg.android.notification.sound).toBe('new_order');
     expect(msg.data.type).toBe('NEW_KOT');
+    // Tap scoping: branchId rides in data so the partner tap opens THIS
+    // branch's KDS/order, never a stale branch context.
+    expect(msg.data.branchId).toBe('branch_ahmedabad_1');
     // Shared iOS/Web parity: same copy, kitchen-critical APNs priority.
     expect(msg.apns?.headers?.['apns-priority']).toBe('10');
     expect(msg.webpush?.notification?.title).toBe('New KOT received');
@@ -92,6 +96,39 @@ describe('Backend Cloud Functions — FCM HTTP v1 Notification Payloads Suite (r
     expect(msg.notification?.body).not.toContain('9876543210');
     expect(msg.data?.ticketId).toBe('tk_1');
     expect(msg.data?.type).toBe('TICKET_ESCALATION');
+    // Tap scoping + on-device updates channel (partner creates it).
+    expect(msg.data?.branchId).toBe('cg_road');
+    expect(msg.android.notification.channelId).toBe('burgonomics_updates_channel');
     expect(msg.data?.subject).toBeUndefined();
+  });
+
+  it('routes refund-review alerts with branchId in data on the updates channel', () => {
+    const msg: any = buildRefundReviewAlertMessage('cg_road', {
+      orderId: 'ord_77',
+      orderNumber: 'BUR-77',
+      amountPaise: 49900,
+    });
+
+    expect(msg.topic).toBe('branch_cg_road_orders');
+    expect(msg.data?.type).toBe('REFUND_REVIEW_REQUIRED');
+    expect(msg.data?.branchId).toBe('cg_road');
+    expect(msg.data?.orderId).toBe('ord_77');
+    expect(msg.android.notification.channelId).toBe('burgonomics_updates_channel');
+  });
+
+  it('customer order updates carry branchId only when the caller proved it', () => {
+    const withBranch: any = buildCustomerOrderUpdateMessage(
+      'device_token_xyz_123',
+      { id: 'ord_9', orderNumber: 'BUR-9', fulfillmentType: 'delivery', branchId: 'branch_9' },
+      'PREPARING'
+    );
+    expect(withBranch.data.branchId).toBe('branch_9');
+
+    const without: any = buildCustomerOrderUpdateMessage(
+      'device_token_xyz_123',
+      { id: 'ord_9', orderNumber: 'BUR-9', fulfillmentType: 'delivery' },
+      'PREPARING'
+    );
+    expect(without.data.branchId).toBeUndefined();
   });
 });

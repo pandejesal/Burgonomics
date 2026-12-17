@@ -223,6 +223,30 @@ describe("BRANCH_SECRETS_STRICT", () => {
     expect(linesWith("LEGACY_SOURCE ")).toHaveLength(0);
   });
 
+  it("still resolves a restId-only canonical doc in strict mode (#4a store-only link)", async () => {
+    vi.stubEnv("BRANCH_SECRETS_STRICT", "true");
+    store.set("branch_secrets/b_rest_strict", { petpoojaRestId: "PP_REST_ONLY_01" });
+
+    const secrets = await loadBranchSecrets("b_rest_strict");
+    expect(secrets.petpoojaStoreId).toBe("PP_REST_ONLY_01");
+    expect(secrets.petpoojaRestId).toBe("PP_REST_ONLY_01");
+    expect(secrets.source).toBe("branch_secrets");
+    expect(errors).not.toHaveBeenCalled();
+  });
+
+  it("refuses a conflicting canonical binding and alerts without values", async () => {
+    store.set("branch_secrets/b_conflict", {
+      petpoojaStoreId: "PP_CONFLICT_A",
+      petpoojaRestId: "PP_CONFLICT_B",
+    });
+    store.set("branches/b_conflict", { petpoojaStoreId: "PP_LEGACY_01" });
+
+    expect(await loadBranchSecrets("b_conflict")).toEqual(EMPTY);
+    expect(linesWith("conflicting-outlet-binding")).toHaveLength(1);
+    expect(loggedText()).not.toContain("PP_CONFLICT_A");
+    expect(loggedText()).not.toContain("PP_CONFLICT_B");
+  });
+
   it("logs canonical read failure as {branchId, code} only and does not fall through in strict mode", async () => {
     const failure = Object.assign(
       new Error("appSecret=APPSECRET_NEVER_LOG was in the document"),

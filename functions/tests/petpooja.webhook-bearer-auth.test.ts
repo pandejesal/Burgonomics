@@ -198,6 +198,14 @@ async function invokeWebhook(
 
 const seedLinkedOrder = (id = ORDER_ID, extra: Record<string, any> = {}) => {
   savedDocs[`branches/${BRANCH}`] = { petpoojaStoreId: REST, name: "HL Road" };
+  // #15: Get Store Status fails closed without a linked storefront, so the
+  // credential-less-read tests seed the gate doc they read back.
+  savedDocs[`stores/store_t1`] = {
+    id: "store_t1",
+    partnerBranchId: BRANCH,
+    petpoojaRestId: REST,
+    isOpen: true,
+  };
   savedDocs[`orders/${id}`] = {
     id,
     branchId: BRANCH,
@@ -548,12 +556,14 @@ const indexSource = readFileSync(resolve(__dirname, "../src/index.ts"), "utf8");
 
 describe("Petpooja inbound routes are bearer-gated", () => {
   it.each(["/petpooja/webhook", "/petpooja/stockWebhook", "/petpooja/menu-sync"])(
-    "%s is registered with verifyPetpoojaAuth",
+    "%s is registered with verifyPetpoojaAuth, guardPetpoojaReplay",
     (route) => {
       const match = indexSource.match(
-        new RegExp(`app\\.post\\(\\s*"${route}"\\s*,\\s*verifyPetpoojaAuth\\s*,`)
+        new RegExp(
+          `app\\.post\\(\\s*"${route}"\\s*,\\s*verifyPetpoojaAuth\\s*,\\s*guardPetpoojaReplay\\s*,`
+        )
       );
-      expect(match, `${route} must use verifyPetpoojaAuth`).not.toBeNull();
+      expect(match, `${route} must use verifyPetpoojaAuth, guardPetpoojaReplay`).not.toBeNull();
     }
   );
 });

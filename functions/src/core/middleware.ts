@@ -2,7 +2,11 @@ import { Request, Response, NextFunction } from "express";
 import { auth, db } from "./firebase";
 import { config } from "../config/env";
 import { timingSafeEqual } from "./security";
-import { extractPetpoojaRestIdDetailed } from "../modules/petpooja/webhookAudit";
+import {
+  extractPetpoojaRestIdDetailed,
+  looksLikePetpoojaStoreStatusRead,
+  normalizePetpoojaRestId,
+} from "../modules/petpooja/webhookAudit";
 import { extractMenuRestId } from "../modules/petpooja/menuSyncWebhook";
 import type { Transaction } from "firebase-admin/firestore";
 import type { DecodedIdToken } from "firebase-admin/auth";
@@ -710,35 +714,12 @@ export async function requireAppCheck(
 }
 
 /**
- * Shape test for the ONE documented credential-less request: Get Store Status,
- * a bare `{"restID":"xxxx"}` with no status key and no order reference.
- *
- * The handler answers it read-only (outlet open/closed, which is already public:
- * `stores/*` is world-readable and the customer app renders the same flag) and
- * writes nothing. It is the only callback that stays credential-less by design.
- *
- * Deliberately EXCLUDES anything carrying an order reference: an order callback
- * with no status key is still an order event, and it must present the token.
+ * `looksLikePetpoojaStoreStatusRead` now lives in `webhookAudit.ts` (shared
+ * with the replay guard, which must skip the same read-only shape by shape
+ * rather than by the authenticated flag). The handler answers that shape
+ * read-only (outlet open/closed, already public) and writes nothing; it is
+ * the only callback that stays credential-less by design.
  */
-function looksLikePetpoojaStoreStatusRead(body: any): boolean {
-  if (!body || typeof body !== "object" || Array.isArray(body)) return false;
-  const restId = body.rest_id ?? body.restId ?? body.restID ?? body.restaurantid;
-  if (!restId) return false;
-  // ANY status-ish key disqualifies it. `order_status` is included on purpose:
-  // it is an ORDER event key, and admitting it as a store read would let an
-  // uncredentialed order callback take the read path (where its order id is
-  // never processed) instead of the order path that owns it.
-  const hasStatusKey =
-    body.status !== undefined ||
-    body.store_status !== undefined ||
-    body.storeStatus !== undefined ||
-    body.order_status !== undefined ||
-    body.orderStatus !== undefined;
-  if (hasStatusKey) return false;
-  const orderRef =
-    body.orderID ?? body.order_id ?? body.clientOrderID ?? body.client_order_id ?? body.petpooja_order_id;
-  return orderRef === undefined || orderRef === null || orderRef === "";
-}
 
 /**
  * Extracts the token from an `Authorization: Bearer <token>` header.
@@ -765,14 +746,7 @@ function handlerVisiblePetpoojaRestId(body: unknown): string | null {
   for (const key of ["rest_id", "restId", "restID", "restaurantid"] as const) {
     const value = p[key];
     if (value === undefined || value === null) continue;
-    const text =
-      typeof value === "number"
-        ? Number.isFinite(value)
-          ? String(value)
-          : ""
-        : typeof value === "string"
-          ? value.trim()
-          : "";
+    const text = normalizePetpoojaRestId(value);
     return text || null;
   }
   return null;
@@ -784,12 +758,17 @@ function handlerVisiblePetpoojaRestId(body: unknown): string | null {
  *
  * Vendor-confirmed contract: Petpooja POSTs `Authorization: Bearer <token>` on
  * every callback. `PETPOOJA_WEBHOOK_TOKENS` (a restID -> token JSON map) lets
- * outlets rotate independently; the global `PETPOOJA_WEBHOOK_SECRET` remains the
- * fallback for unmapped outlets so adding one outlet never breaks the others.
- * A token issued to outlet A cannot authenticate a payload naming outlet B:
- * the expected token is resolved from THAT payload's restID and compared
- * timing-safely. Missing, malformed, wrong-scheme or non-matching credentials
- * are answered 401 BEFORE the route handler runs.
+ * outlets rotate independently. When that map has entries it is EXCLUSIVE:
+ * a payload must name a mapped outlet (the one this route's handler scopes by)
+ * and present that outlet's token — the global secret never authenticates an
+ * unmapped outlet or a restID-less payload. Only when the map is empty /
+ * unconfigured does the global `PETPOOJA_WEBHOOK_SECRET` authenticate
+ * callbacks (backward-compatible single-secret deployments). A token issued
+ * to outlet A cannot authenticate a payload naming outlet B: the expected
+ * token is resolved from THAT payload's restID and compared timing-safely.
+ * Missing, malformed, wrong-scheme or non-matching credentials are answered
+ * 401 BEFORE the route handler runs. The sole exception is the documented
+ * credential-less bare Get Store Status read below.
  *
  * Fail closed: an unset/empty secret denies EVERY callback with 401 — never an
  * open door, never a 500, never a mock bypass. A malformed token map denies as
@@ -816,6 +795,9 @@ function normalizeRoutePath(raw: unknown): string {
     .toLowerCase()
     .replace(/\/+$/, "");
 }
+
+/** One-time-per-instance warning when the legacy global-secret scope admits. */
+let warnedGlobalWebhookScope = false;
 
 export function verifyPetpoojaAuth(req: Request, res: Response, next: NextFunction): void {
   const routePath = normalizeRoutePath(req.path || req.originalUrl || "");
@@ -881,18 +863,46 @@ export function verifyPetpoojaAuth(req: Request, res: Response, next: NextFuncti
       ? extractMenuRestId(req.body)
       : extraction.restId ?? extractMenuRestId(req.body);
   }
-  const outletToken = restId ? config.petpooja.webhookTokens[restId] : undefined;
-  const expectedToken = outletToken || config.petpooja.webhookSecret;
+  const webhookTokens = (config.petpooja.webhookTokens || {}) as Record<string, unknown>;
+  const hasPerOutletMap = Object.values(webhookTokens).some(
+    (token): token is string => typeof token === "string" && token.trim().length > 0
+  );
+  const outletToken = restId ? webhookTokens[restId] : undefined;
+  // Tenant-scope policy: a configured per-outlet map is exclusive (no global
+  // fallback for unmapped or restID-less payloads); an empty map preserves
+  // the legacy global-secret behaviour for backward compatibility. That
+  // fallback authenticates ANY outlet with one shared secret, so admission
+  // under it warns once per instance (below) — configure
+  // PETPOOJA_WEBHOOK_TOKENS for per-outlet rotation and tenant binding.
+  const expectedToken: string | undefined = hasPerOutletMap
+    ? typeof outletToken === "string" && outletToken
+      ? outletToken
+      : undefined
+    : config.petpooja.webhookSecret || undefined;
+  const tokenScope: "outlet" | "global" | undefined = !expectedToken
+    ? undefined
+    : hasPerOutletMap
+      ? "outlet"
+      : "global";
 
-  // 1. Verified caller: the outlet's token (or the global fallback), compared
-  //    timing-safely. Nothing else is accepted on a canonical write path.
+  // 1. Verified caller: the outlet's token when a per-outlet map is
+  //    configured, otherwise the global secret — compared timing-safely.
+  //    Nothing else is accepted on a canonical write path.
   if (presentedToken && expectedToken && timingSafeEqual(presentedToken, expectedToken)) {
     (req as any).petpoojaAuthenticated = true;
-    (req as any).petpoojaTokenScope = outletToken ? "outlet" : "global";
+    (req as any).petpoojaTokenScope = tokenScope;
+    if (tokenScope === "global" && !warnedGlobalWebhookScope) {
+      warnedGlobalWebhookScope = true;
+      console.warn(
+        "[Petpooja Auth] WARNING: global PETPOOJA_WEBHOOK_SECRET admitted this callback (scope=global) — " +
+          "one shared secret authenticates every outlet. Configure PETPOOJA_WEBHOOK_TOKENS (restID -> token) " +
+          "for per-outlet tokens; once configured the map is exclusive and the global secret no longer applies."
+      );
+    }
     // Every admitted callback is logged with its receipt time; the route audit
     // row records the same instant. Never log the token itself.
     console.log(
-      `[Petpooja Auth] admitted authenticated callback route=${routePath || "(unknown)"} scope=${outletToken ? "outlet" : "global"} receivedAt=${new Date().toISOString()}`
+      `[Petpooja Auth] admitted authenticated callback route=${routePath || "(unknown)"} scope=${tokenScope} receivedAt=${new Date().toISOString()}`
     );
     next();
     return;
@@ -913,6 +923,15 @@ export function verifyPetpoojaAuth(req: Request, res: Response, next: NextFuncti
 
   // 3. Everything else fails closed.
   if (!expectedToken) {
+    if (hasPerOutletMap) {
+      console.warn(
+        "[Petpooja Auth] denied: per-outlet token map configured but payload outlet is unmapped or absent — fail-closed 401 (no global fallback)"
+      );
+      res.status(401).json({
+        error: "Unauthorized: Petpooja webhook token not configured for this outlet",
+      });
+      return;
+    }
     console.warn(
       "[Petpooja Auth] denied: PETPOOJA_WEBHOOK_SECRET unset — fail-closed 401 (no callback may run open)"
     );
@@ -926,6 +945,6 @@ export function verifyPetpoojaAuth(req: Request, res: Response, next: NextFuncti
     res.status(401).json({ error: "Unauthorized: Missing or malformed Petpooja bearer token" });
     return;
   }
-  console.warn("[Petpooja Auth] denied: bearer token did not match PETPOOJA_WEBHOOK_SECRET");
+  console.warn("[Petpooja Auth] denied: bearer token did not match the expected Petpooja token");
   res.status(401).json({ error: "Unauthorized: Invalid Petpooja bearer token" });
 }

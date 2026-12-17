@@ -39,6 +39,7 @@ import {
   normalizeCoupon,
   reserveCouponInTx,
 } from "../coupons/couponAuthority";
+import { posSyncQueueFields } from "../payments/posSyncQueue";
 
 /**
  * COD / pay-at-counter order creation (owner decision 2026-11-20: cash on
@@ -761,6 +762,20 @@ export async function createCashOrder(
       // the commit leaks one candidate (never a wrong code); the retry finds its
       // own reservation and reuses it.
       shortCodePlan.reserve();
+      // KOT DURABILITY: this doc is born server-authorised for an immediate
+      // KOT (below it writes `paymentChannel: "cash"` + `payment.method:
+      // "cod"` + PLACED — exactly `orderPush.isServerAuthorisedCashOrder`),
+      // so stamp the durable `pending_retry` queue in the SAME commit. The
+      // on-create trigger's inline push stays the fast path; if the bridge
+      // is disabled (thrown before any write), the process dies, or the push
+      // claim fails, the retry worker still sees this order. Walk-ins are
+      // NOT stamped here — `createWalkIn` is a different module and a
+      // walk-in/cash KOT must not print (or queue) before staff acceptance.
+      const kotQueueFields = posSyncQueueFields({
+        paymentChannel: "cash",
+        payment: { method: "cod" },
+        status: placed,
+      });
       tx.create(orderRef, {
         // Ownership — both fields, exactly as the customer create rule requires.
         customerId: actorUid,
@@ -814,6 +829,9 @@ export async function createCashOrder(
         // THE marker. Only this module writes it, and every cash-aware reader
         // (KOT-on-create, delivery OTP, Partner cash stream) keys on it.
         paymentChannel: "cash",
+        // Durable KOT queue (see kotQueueFields above): visible to the
+        // retry worker from the first commit, before any inline push.
+        ...kotQueueFields,
         // cycle 9c: the canonical settlement key belongs on the ORDER DOC,
         // not only inside `cashReceipt` (settlementMath queries this field).
         settlementEffectiveAtMs: placedAtMs,

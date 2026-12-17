@@ -234,6 +234,10 @@ function seedOrder(id: string, extra: Record<string, any> = {}) {
     fulfillment: "takeaway",
     paymentMethod: "cod",
     paymentStatus: "completed",
+    // Server-marked cash/COD order: the bare client-shaped paymentStatus is no
+    // longer admission proof; the server cash marker is what admitted these
+    // seeded retry rows (matches production COD writers).
+    paymentChannel: "cash",
     customerName: "Backoff Customer",
     customerPhone: "+919825000333",
     items: [

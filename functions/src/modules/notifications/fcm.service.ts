@@ -185,10 +185,28 @@ export async function dispatchFCMWithReport(
 
   const safeBody = truncatePushText(body);
 
-  const isBranchAlert = topic && topic.startsWith("branch_");
+  // Branch-topic sends are tap-scoped by construction: parse the owning
+  // branch out of `branch_<id>_(orders|tickets)` and stamp it into data when
+  // the caller did not (server templates already set it; this backstops
+  // raw dispatchFCM callers such as the POS-pending alerts and HTTP topic
+  // publishes, whose taps must open THIS branch, never a stale one).
+  const topicBranchId = topic
+    ? /^branch_([A-Za-z0-9_-]+)_(orders|tickets)$/.exec(topic)?.[1]
+    : undefined;
+  const sendData: Record<string, string> =
+    topicBranchId && !(data && typeof data.branchId === "string" && data.branchId)
+      ? { ...(data || {}), branchId: topicBranchId }
+      : data || {};
+
+  // Only branch ORDER topics are kitchen-acoustic (orders channel +
+  // new_order sound — both created/bundled by the partner app). Branch
+  // TICKET topics and every other staff topic use the updates channel with
+  // the default sound; routing tickets to the orders channel (the old
+  // `startsWith("branch_")` test) made a ticket escalation chime like a KOT.
+  const isBranchOrdersAlert = !!topic && /^branch_[A-Za-z0-9_-]+_orders$/.test(topic);
   // Android res/raw sounds are referenced WITHOUT extension — "new_order.wav"
   // 404-silences the custom sound. The bundled asset is res/raw/new_order.
-  const effectiveSound = sound || (isBranchAlert ? "new_order" : "default");
+  const effectiveSound = sound || (isBranchOrdersAlert ? "new_order" : "default");
 
   // Badge = unread count at send: explicit param wins (callers that already
   // counted), else count the recipient inbox now, else legacy 1. System sends
@@ -207,12 +225,14 @@ export async function dispatchFCMWithReport(
       title,
       body: safeBody,
     },
-    data: data || {},
+    data: sendData,
     android: {
       priority: "high" as const,
       notification: {
         sound: effectiveSound,
-        channelId: isBranchAlert ? "burgonomics_orders_channel" : "burgonomics_updates_channel",
+        channelId: isBranchOrdersAlert
+          ? "burgonomics_orders_channel"
+          : "burgonomics_updates_channel",
       },
     },
     // Shared iOS/Web parity (H34): same title/body + server-computed badge.
@@ -247,7 +267,7 @@ export async function dispatchFCMWithReport(
     if (!approved.recipientUid) return emptyDispatchReport();
     const result = await sendMulticastFcm(
       token ? [token] : approved.tokens,
-      { ...basePayload, data: { ...(data || {}), type: "badge_clear", badge: "0" } },
+      { ...basePayload, data: { ...sendData, type: "badge_clear", badge: "0" } },
       approved.recipientUid,
       { purpose: SYSTEM_PURPOSE }
     );
@@ -303,7 +323,7 @@ export async function dispatchFCMWithReport(
             title,
             body: safeBody,
             purpose: STAFF_PURPOSE,
-            data: data ?? {},
+            data: sendData,
           })
         : null;
 

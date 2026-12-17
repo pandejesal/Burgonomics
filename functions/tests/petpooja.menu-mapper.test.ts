@@ -100,7 +100,19 @@ vi.mock("firebase-admin/messaging", async () => (await __adminModules()).messagi
 vi.mock("firebase-admin/storage", async () => (await __adminModules()).storage);
 vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appCheck);
 
-import { syncPetpoojaMenu } from "../src/modules/petpooja/menuSyncWebhook";
+import {
+  syncPetpoojaMenu,
+  resolvePetpoojaIsVeg,
+  captureItemOrderType,
+} from "../src/modules/petpooja/menuSyncWebhook";
+import {
+  buildItemCustomizationsDetailed,
+  effectiveItemPrice,
+  hasPricedVariation,
+  scalarId,
+  parseStrictFiniteNumber,
+  variationAddonContract,
+} from "../src/modules/petpooja/menuMapper";
 import { calculateOrderPricing } from "../src/modules/payments/pricing.engine";
 
 const fixture = JSON.parse(
@@ -134,6 +146,9 @@ describe("M2 mapper", () => {
     }
     expect(product("30672").customizations[1]).toEqual(product("30674").customizations[0]);
     expect(savedDocs[`branches/${BRANCH}`].petpoojaTaxes).toEqual([{ id: "3928", name: "CGST", rate: 2.5 }, { id: "3929", name: "SGST", rate: 2.5 }]);
+    // Owner decision 2026-12-16: menu prices are EX-GST, so ex-GST
+    // (tax_inclusive:false) with resolvable captured rows is the SUPPORTED
+    // shape and is NOT flagged unsupported.
     expect(product("30791")).toMatchObject({ price: 350, priceAvailable: true, packingCharge: 0, petpoojaItemTaxIds: ["3928","3929"], petpoojaTaxInclusive: false, petpoojaTaxUnsupported: false });
     expect(product("30791").customizations).toBeUndefined();
     expect(product("30768")).toMatchObject({ price: 0, priceAvailable: false, inStock: false });
@@ -415,5 +430,378 @@ describe("M2 mapper", () => {
     expect(item.price).toBe(140);
     expect(item.priceAvailable).toBe(true);
     expect(item.inStock).toBe(true);
+  });
+});
+
+describe("#23 mapper hazards — strict scalars, dedupe, limits", () => {
+  const addonIndex = (groups: any[]) =>
+    new Map(groups.map((g) => [String(g.addongroupid), g]));
+
+  it("strict scalar helpers reject corrupt shapes without 0-coercion", () => {
+    expect(scalarId(" 12 ")).toBe("12");
+    expect(scalarId(12)).toBe("12");
+    expect(scalarId("")).toBeNull();
+    expect(scalarId("  ")).toBeNull();
+    expect(scalarId({ id: 1 })).toBeNull();
+    expect(scalarId([1])).toBeNull();
+    expect(scalarId(true)).toBeNull();
+    expect(parseStrictFiniteNumber("")).toBeNull();
+    expect(parseStrictFiniteNumber("  ")).toBeNull();
+    expect(parseStrictFiniteNumber(true)).toBeNull();
+    expect(parseStrictFiniteNumber([5])).toBeNull();
+    expect(parseStrictFiniteNumber({ v: 5 })).toBeNull();
+    expect(parseStrictFiniteNumber(Number.NaN)).toBeNull();
+    expect(parseStrictFiniteNumber(Number.POSITIVE_INFINITY)).toBeNull();
+    expect(parseStrictFiniteNumber(" 12.5 ")).toBe(12.5);
+    expect(parseStrictFiniteNumber(0)).toBe(0);
+  });
+
+  it("variation rows filter to usable active priced rows; duplicate ids first-wins", () => {
+    const item = {
+      price: "999",
+      variation: [
+        { id: "1", variationid: "11", name: "Small", price: "100", active: "1" },
+        { id: "2", variationid: "12", name: "Inactive", price: "50", active: "0" },
+        { id: { bad: true }, variationid: "13", name: "ObjectId", price: "10", active: "1" },
+        { id: "3", variationid: "14", name: "BlankPrice", price: "", active: "1" },
+        { id: "4", variationid: "15", name: "BoolPrice", price: true, active: "1" },
+        { id: "5", variationid: "16", name: "NegPrice", price: "-5", active: "1" },
+        { id: "1", variationid: "99", name: "Duplicate", price: "999", active: "1" },
+        { id: 6, variationid: 17, name: "  Large  ", price: " 120 ", active: "1" },
+      ],
+    };
+    const { groups, census } = buildItemCustomizationsDetailed(item, new Map());
+    expect(groups).toHaveLength(1);
+    expect(groups![0].options.map((o: any) => [o.id, o.name, o.price, o.absolutePrice])).toEqual([
+      ["1", "Small", 0, 100],
+      ["6", "Large", 20, 120],
+    ]);
+    expect(census).toMatchObject({
+      variationDeclaredRows: 8,
+      variationUsableOptions: 2,
+      variationDroppedInactive: 1,
+      variationDroppedInvalidId: 1,
+      variationDroppedInvalidPrice: 3,
+      variationDuplicateOptionIdsDropped: 1,
+      variationDeclaredButUnusable: false,
+      forceItemUnsellable: false,
+    });
+    expect(effectiveItemPrice(item)).toBe(100);
+    expect(hasPricedVariation(item)).toBe(true);
+  });
+
+  it("declared-but-unusable variations emit no group and price at 0, never the raw base", () => {
+    const item = {
+      price: "100",
+      variation: [
+        { id: "1", name: "Off", price: "80", active: "0" },
+        { id: ["2"], name: "ArrayId", price: "90", active: "1" },
+        { id: "3", name: "GarbagePrice", price: "abc", active: "1" },
+      ],
+    };
+    const { groups, census } = buildItemCustomizationsDetailed(item, new Map());
+    expect(groups).toBeNull();
+    expect(census.variationDeclaredButUnusable).toBe(true);
+    expect(census.forceItemUnsellable).toBe(true);
+    expect(effectiveItemPrice(item)).toBe(0);
+    expect(hasPricedVariation(item)).toBe(false);
+  });
+
+  it("the variation minimum is a loop (huge row sets cannot RangeError)", () => {
+    const rows: any[] = Array.from({ length: 20000 }, (_, i) => ({
+      id: `r${i}`, name: "x", price: "999", active: "1",
+    }));
+    rows[0] = { id: "cheap", name: "Cheap", price: "42", active: "1" };
+    expect(effectiveItemPrice({ price: "0", variation: rows })).toBe(42);
+  });
+
+  it("addon group active flag is honoured; absent flag asserts nothing", () => {
+    const option = { addonitemid: "a1", addonitem_name: "Extra", addonitem_price: "5", active: "1" };
+    const item = { price: "100", variation: [], addon: [{ addon_group_id: "12345", addon_item_selection_min: "1", addon_item_selection_max: "1" }] };
+
+    const inactive = buildItemCustomizationsDetailed(
+      item,
+      addonIndex([{ addongroupid: "12345", active: "0", addongroup_name: "G", addongroupitems: [option] }])
+    );
+    expect(inactive.groups).toBeNull();
+    expect(inactive.census.addonGroupsSkippedInactive).toBe(1);
+    expect(inactive.census.forceItemUnsellable).toBe(false);
+    expect(inactive.census.addonAttachmentsUnresolved).toBe(0);
+
+    const absent = buildItemCustomizationsDetailed(
+      item,
+      addonIndex([{ addongroupid: "12345", addongroup_name: "G", addongroupitems: [option] }])
+    );
+    expect(absent.groups).toHaveLength(1);
+    expect(absent.census.addonGroupsEmitted).toBe(1);
+  });
+
+  it("addon options dedupe first-wins and drop corrupt ids/prices (never free)", () => {
+    const item = { price: "100", variation: [], addon: [{ addon_group_id: "12345", addon_item_selection_min: "0", addon_item_selection_max: "9" }] };
+    const { groups, census } = buildItemCustomizationsDetailed(item, addonIndex([{
+      addongroupid: "12345", active: "1", addongroup_name: "G",
+      addongroupitems: [
+        { addonitemid: "a1", addonitem_name: "First", addonitem_price: "10", active: "1" },
+        { addonitemid: "a1", addonitem_name: "Second", addonitem_price: "99", active: "1" },
+        { addonitemid: { bad: 1 }, addonitem_name: "ObjectId", addonitem_price: "1", active: "1" },
+        { addonitemid: "a2", addonitem_name: "BlankPrice", addonitem_price: "", active: "1" },
+        { addonitemid: "a3", addonitem_name: "ArrayPrice", addonitem_price: [5], active: "1" },
+        { addonitemid: "a4", addonitem_name: "NegPrice", addonitem_price: "-1", active: "1" },
+        { addonitemid: "a5", addonitem_name: "Off", addonitem_price: "7", active: "0" },
+      ],
+    }]));
+    expect(groups![0].options).toEqual([
+      { id: "a1", name: "First", price: 10, isAvailable: true },
+      { id: "a5", name: "Off", price: 7, isAvailable: false },
+    ]);
+    expect(census).toMatchObject({
+      addonDuplicateOptionIdsDropped: 1,
+      addonOptionsDroppedInvalidId: 1,
+      addonOptionsDroppedInvalidPrice: 3,
+    });
+  });
+
+  const twoOptionGroup = {
+    addongroupid: "12345", active: "1", addongroup_name: "G",
+    addongroupitems: [
+      { addonitemid: "a1", addonitem_name: "On", addonitem_price: "5", active: "1" },
+      { addonitemid: "a2", addonitem_name: "Off", addonitem_price: "5", active: "0" },
+    ],
+  };
+  const withLimits = (min: any, max: any) => ({
+    price: "100", variation: [],
+    addon: [{ addon_group_id: "12345", addon_item_selection_min: min, addon_item_selection_max: max }],
+  });
+
+  it.each([
+    ["negative min", withLimits("-1", "1")],
+    ["fractional min", withLimits("1.5", "2")],
+    ["boolean min", withLimits(true, "2")],
+    ["blank max", withLimits("0", "")],
+    ["zero max", withLimits("0", "0")],
+    ["max below min", withLimits("1", "0")],
+  ])("invalid limits (%s) discard the group fail-closed and force unsellable", (_label, item) => {
+    const { groups, census } = buildItemCustomizationsDetailed(item as any, addonIndex([twoOptionGroup]));
+    expect(groups).toBeNull();
+    expect(census.addonGroupsDroppedInvalidLimits).toBe(1);
+    expect(census.forceItemUnsellable).toBe(true);
+    expect(census.addonAttachmentsUnresolved).toBe(1);
+  });
+
+  it("min above AVAILABLE options is unsatisfiable; max above the count clamps", () => {
+    // Only ONE of the two options is available: min 2 can never be met.
+    const unsat = buildItemCustomizationsDetailed(withLimits("2", "2"), addonIndex([twoOptionGroup]));
+    expect(unsat.groups).toBeNull();
+    expect(unsat.census.requiredAddonUnsatisfiableGroups).toBe(1);
+    expect(unsat.census.addonGroupsDroppedInvalidLimits).toBe(0);
+    expect(unsat.census.forceItemUnsellable).toBe(true);
+
+    const clamped = buildItemCustomizationsDetailed(withLimits("1", "99"), addonIndex([twoOptionGroup]));
+    expect(clamped.groups![0]).toMatchObject({ minSelections: 1, maxSelections: 2 });
+    expect(clamped.census.addonLimitValuesClamped).toBe(1);
+    expect(clamped.census.forceItemUnsellable).toBe(false);
+
+    const absent = buildItemCustomizationsDetailed(
+      { price: "100", variation: [], addon: [{ addon_group_id: "12345" }] },
+      addonIndex([twoOptionGroup])
+    );
+    expect(absent.groups![0]).toMatchObject({ minSelections: 0, maxSelections: 2 });
+  });
+
+  it("variation-addon contract: absent min == explicit 0; corrupt agreement stays comparable", () => {
+    const mk = (addon: any[]) => ({
+      variation: [
+        { id: "1", price: "100", active: "1", addon },
+        { id: "2", price: "110", active: "1", addon: structuredClone(addon) },
+      ],
+    });
+    const absentMin = variationAddonContract(mk([{ addon_group_id: "12345", addon_item_selection_max: "1" }]) as any);
+    expect(absentMin.unsupported).toBe(false);
+    expect(absentMin.attachments[0].addon_item_selection_min).toBe(0);
+
+    const item = mk([{ addon_group_id: "12345", addon_item_selection_min: "0", addon_item_selection_max: "1" }]);
+    (item.variation[1].addon as any[])[0] = { addon_group_id: "12345", addon_item_selection_max: "1" };
+    expect(variationAddonContract(item as any).unsupported).toBe(false);
+
+    const corrupt = variationAddonContract(mk([{ addon_group_id: "12345", addon_item_selection_min: "abc", addon_item_selection_max: "1" }]) as any);
+    expect(corrupt.unsupported).toBe(false); // agreed corrupt limit: discarded strictly downstream
+    const { census } = buildItemCustomizationsDetailed(
+      { price: "100", variation: [{ id: "1", price: "100", active: "1", addon: [{ addon_group_id: "12345", addon_item_selection_min: "abc", addon_item_selection_max: "1" }] }], addon: [] },
+      addonIndex([twoOptionGroup])
+    );
+    expect(census.addonGroupsDroppedInvalidLimits).toBe(1);
+    expect(census.forceItemUnsellable).toBe(true);
+  });
+
+  it("names are trimmed/capped and non-scalars never stringify into the doc", () => {
+    const item = {
+      price: "100",
+      variation: [{ id: "1", name: { bad: 1 }, price: "100", active: "1" }],
+      addon: [],
+    };
+    const { groups } = buildItemCustomizationsDetailed(item, new Map());
+    expect(groups![0].options[0].name).toBe("");
+
+    const longName = "x".repeat(400);
+    const item2 = {
+      price: "100",
+      variation: [{ id: "1", name: longName, price: "100", active: "1" }],
+      addon: [],
+    };
+    const out2 = buildItemCustomizationsDetailed(item2, new Map());
+    expect(out2.groups![0].options[0].name).toHaveLength(256);
+  });
+});
+
+describe("#23 sync-level hazards — veg, ordertype, tax flag, unsellable", () => {
+  const bodyWith = (items: any[], extra: any = {}) => ({
+    success: "1",
+    restaurants: [{ details: { menusharingcode: "xxxxxx" } }],
+    categories: [{ categoryid: "cat_1", categoryname: "Mains" }],
+    ...extra,
+    items,
+  });
+  const plain = (itemid: string, extra: any = {}) => ({
+    itemid, itemname: `Item ${itemid}`, item_categoryid: "cat_1",
+    price: "100", in_stock: "1", ...extra,
+  });
+
+  it("resolvePetpoojaIsVeg: absent == empty == unknown; only evidenced codes claim", () => {
+    expect(resolvePetpoojaIsVeg(undefined)).toBeNull();
+    expect(resolvePetpoojaIsVeg(null)).toBeNull();
+    expect(resolvePetpoojaIsVeg("")).toBeNull();
+    expect(resolvePetpoojaIsVeg("   ")).toBeNull();
+    expect(resolvePetpoojaIsVeg("1")).toBe(true);
+    expect(resolvePetpoojaIsVeg(1)).toBe(true);
+    expect(resolvePetpoojaIsVeg("2")).toBe(false);
+    expect(resolvePetpoojaIsVeg("0")).toBe(false);
+    expect(resolvePetpoojaIsVeg("7")).toBeNull();
+    expect(resolvePetpoojaIsVeg(true)).toBeNull();
+    expect(resolvePetpoojaIsVeg({ v: 1 })).toBeNull();
+  });
+
+  it("isVeg unknown stays null (never veg) and is censused", async () => {
+    await syncPetpoojaMenu(BRANCH, undefined, bodyWith([
+      plain("veg_absent"),
+      plain("veg_empty", { item_attributeid: "" }),
+      plain("veg_yes", { item_attributeid: "1" }),
+      plain("veg_no", { item_attributeid: "2" }),
+      plain("veg_mystery", { item_attributeid: "7" }),
+    ]));
+    expect(product("veg_absent").isVeg).toBeNull();
+    expect(product("veg_empty").isVeg).toBeNull();
+    expect(product("veg_yes").isVeg).toBe(true);
+    expect(product("veg_no").isVeg).toBe(false);
+    expect(product("veg_mystery").isVeg).toBeNull();
+    expect(lastLog().itemsVegUnknownCount).toBe(3);
+  });
+
+  it("item_ordertype is captured as metadata + census, and never gates stock", () => {
+    expect(captureItemOrderType("1,2,3")).toBe("1,2,3");
+    expect(captureItemOrderType(2)).toBe("2");
+    expect(captureItemOrderType({ bad: 1 })).toBeNull();
+    expect(captureItemOrderType([1])).toBeNull();
+    expect(captureItemOrderType(true)).toBeNull();
+    expect(captureItemOrderType("  ")).toBeNull();
+  });
+
+  it("petpoojaItemOrderType lands on the doc, censused, item stays sellable", async () => {
+    await syncPetpoojaMenu(BRANCH, undefined, bodyWith([
+      plain("ot1", { item_ordertype: "1,2,3" }),
+      plain("ot2", { item_ordertype: 2 }),
+      plain("ot3", { item_ordertype: { bad: 1 } }),
+      plain("ot4"),
+    ]));
+    expect(product("ot1").petpoojaItemOrderType).toBe("1,2,3");
+    expect(product("ot1").inStock).toBe(true);
+    expect(product("ot2").petpoojaItemOrderType).toBe("2");
+    expect(product("ot3").petpoojaItemOrderType).toBeNull();
+    expect(product("ot4").petpoojaItemOrderType).toBeNull();
+    expect(lastLog()).toMatchObject({
+      itemsWithPetpoojaItemOrderType: 2,
+      petpoojaItemOrderTypeValues: { "1,2,3": 1, "2": 1 },
+    });
+  });
+
+  it("petpoojaTaxUnsupported: ex-GST=false supported; inclusive=true/null/unresolved flagged", async () => {
+    await syncPetpoojaMenu(BRANCH, undefined, bodyWith([
+      plain("tax_incl", { tax_inclusive: true, item_tax: "T1" }),
+      plain("tax_excl", { tax_inclusive: false, item_tax: "T1" }),
+      plain("tax_excl_unresolved", { tax_inclusive: false, item_tax: "T9" }),
+      plain("tax_undecodable", { tax_inclusive: "yes", item_tax: "T1" }),
+      plain("tax_unresolved", { tax_inclusive: true, item_tax: "T9" }),
+      plain("tax_none"),
+    ], { taxes: [{ id: "T1", taxname: "CGST", tax: "2.5" }] }));
+    expect(product("tax_incl")).toMatchObject({ petpoojaTaxInclusive: true, petpoojaTaxUnsupported: true });
+    expect(product("tax_excl")).toMatchObject({ petpoojaTaxInclusive: false, petpoojaTaxUnsupported: false });
+    expect(product("tax_excl_unresolved")).toMatchObject({ petpoojaTaxInclusive: false, petpoojaTaxUnsupported: true });
+    expect(product("tax_undecodable")).toMatchObject({ petpoojaTaxInclusive: null, petpoojaTaxUnsupported: true });
+    expect(product("tax_unresolved")).toMatchObject({ petpoojaTaxInclusive: true, petpoojaTaxUnsupported: true });
+    expect(product("tax_none").petpoojaTaxUnsupported).toBe(true);
+    expect(lastLog()).toMatchObject({
+      itemsTaxInclusiveTrueCount: 2,
+      itemsTaxInclusiveFalseCount: 2,
+      itemsTaxInclusiveUnknownCount: 2,
+      itemsTaxUnsupportedCount: 5,
+      itemTaxIdsUnresolvableCount: 2,
+    });
+  });
+
+  it("ex-GST item with an unresolved item_tax id is not flagged when no tax catalogue was captured", async () => {
+    await syncPetpoojaMenu(BRANCH, undefined, bodyWith([
+      plain("tax_excl_nocat", { tax_inclusive: false, item_tax: "T9" }),
+    ]));
+    expect(product("tax_excl_nocat")).toMatchObject({
+      petpoojaTaxInclusive: false,
+      petpoojaTaxUnsupported: false,
+      petpoojaItemTaxIds: ["T9"],
+    });
+    expect(lastLog()).toMatchObject({
+      itemsTaxInclusiveFalseCount: 1,
+      itemsTaxUnsupportedCount: 0,
+      itemTaxIdsUnresolvableCount: 1,
+    });
+  });
+
+  it("declared-but-unusable variations sync unpriced + unsellable with census", async () => {
+    await syncPetpoojaMenu(BRANCH, undefined, bodyWith([
+      plain("var_dead", {
+        price: "100",
+        variation: [{ id: "1", variationid: "11", name: "Off", price: "80", active: "0" }],
+      }),
+    ]));
+    const item = product("var_dead");
+    expect(item.price).toBe(0);
+    expect(item.priceAvailable).toBe(false);
+    expect(item.inStock).toBe(false);
+    expect(item.customizations).toBeUndefined();
+    expect(lastLog()).toMatchObject({
+      variationDeclaredButUnusableCount: 1,
+      itemsForcedUnsellableByCustomizationHazards: 1,
+    });
+  });
+
+  it("a required addon group nobody can satisfy syncs unsellable with census", async () => {
+    await syncPetpoojaMenu(BRANCH, undefined, bodyWith([
+      plain("addon_unsat", {
+        addon: [{ addon_group_id: "12345", addon_item_selection_min: "2", addon_item_selection_max: "2" }],
+      }),
+    ], {
+      addongroups: [{
+        addongroupid: "12345", active: "1", addongroup_name: "G",
+        addongroupitems: [
+          { addonitemid: "a1", addonitem_name: "On", addonitem_price: "5", active: "1" },
+          { addonitemid: "a2", addonitem_name: "Off", addonitem_price: "5", active: "0" },
+        ],
+      }],
+    }));
+    const item = product("addon_unsat");
+    expect(item.inStock).toBe(false);
+    expect(item.priceAvailable).toBe(true);
+    expect(item.customizations).toBeUndefined();
+    expect(lastLog()).toMatchObject({
+      requiredAddonUnsatisfiableGroupCount: 1,
+      itemsForcedUnsellableByCustomizationHazards: 1,
+    });
   });
 });

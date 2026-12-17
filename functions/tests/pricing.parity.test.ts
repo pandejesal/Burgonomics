@@ -1,5 +1,12 @@
 import { describe, it, expect, vi } from "vitest";
 
+// This suite tests the redemption MATHS behind the launch switch: enable the
+// switch explicitly so the seam applies the discount it asserts on.
+// Production leaves it unset (disabled) — see loyalty.redeem.test.ts.
+vi.hoisted(() => {
+  process.env.GRILL_COINS_REDEMPTION_ENABLED = "true";
+});
+
 /**
  * 20-basket pricing parity suite: every basket must satisfy the engine's
  * money invariants, on BOTH the batched (getAll) and sequential read paths.
@@ -110,7 +117,7 @@ vi.mock("firebase-admin/storage", async () => (await __adminModules()).storage);
 vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appCheck);
 
 import { calculateOrderPricing } from "../src/modules/payments/pricing.engine";
-import { brandCommissionForNetFood } from "../src/modules/payments/brandCommission";
+import { brandCommissionForPreGstNetFood } from "../src/modules/payments/brandCommission";
 
 interface Basket {
   name: string;
@@ -152,21 +159,40 @@ describe("pricing parity — 20 baskets", () => {
       packagingFee: 15,
     });
 
-    // Recomputed books must match reported books (R1/R2): menu prices are
-    // GST-INCLUSIVE, so the reported share is netFood·5/105 and the total is
-    // netFood + packaging + delivery — no tax is ever added.
+    // Recomputed books must match reported books: menu prices are PRE-GST
+    // (exclusive model), so 5% is ADDED on the net food and on the packaging
+    // fee; delivery is untaxed. Everything is summed in paise integers.
+    expect(r.taxModel).toBe("exclusive");
+    expect(r.taxInclusive).toBe(false);
     const netFood = Math.max(0, r.foodSubtotal - r.discount - r.loyaltyDiscount);
-    expect(r.gst).toBeCloseTo(Math.round(((netFood * 0.05) / 1.05) * 100) / 100, 2);
     const packing = b.orderType === "dinein" ? 0 : 15;
-    // Free delivery is measured on the GROSS food subtotal (owner decision
-    // 2026-11-30): Rs.300 or more pays no courier fee.
+    // Free delivery is measured on the GROSS (pre-discount, pre-GST catalog)
+    // food subtotal (owner decision 2026-11-30): Rs.300+ pays no courier fee.
     const delivery =
       b.orderType === "delivery" && r.foodSubtotal < 300 ? 35 : 0;
+    const netFoodPaise = Math.round(netFood * 100);
+    const foodGstPaise = Math.round(netFoodPaise * 0.05);
+    const packagingGstPaise = Math.round(Math.round(packing * 100) * 0.05);
+    expect(r.foodGst).toBe(foodGstPaise / 100);
+    expect(r.packagingGst).toBe(packagingGstPaise / 100);
+    expect(r.gst).toBe((foodGstPaise + packagingGstPaise) / 100);
     expect(r.packagingFee).toBe(packing);
     expect(r.deliveryFee).toBe(delivery);
     expect(r.grandTotal).toBe(
-      Math.round(Math.max(0, netFood + packing + delivery) * 100) / 100
+      (netFoodPaise +
+        foodGstPaise +
+        Math.round(packing * 100) +
+        packagingGstPaise +
+        Math.round(delivery * 100)) /
+        100
     );
+    // lineSnapshots: one per input line, in order, pre-GST prices.
+    expect(r.lineSnapshots).toHaveLength(b.items.length);
+    expect(
+      Math.round(
+        r.lineSnapshots.reduce((s, l) => s + l.unitPrice * l.quantity, 0) * 100
+      )
+    ).toBe(Math.round(r.foodSubtotal * 100));
 
     // Caps hold
     expect(r.discount).toBeLessThanOrEqual(r.foodSubtotal);
@@ -177,7 +203,7 @@ describe("pricing parity — 20 baskets", () => {
 
     // 2026-11-30: branch earnings are the charged total minus the customer-paid
     // courier fee minus the 5% + GST brand commission; the four parts sum exactly.
-    const commission = brandCommissionForNetFood(Math.round(netFood * 100));
+    const commission = brandCommissionForPreGstNetFood(Math.round(netFood * 100));
     const courierPaise = Math.round(delivery * 100);
     expect(r.split.courierFeePaise).toBe(courierPaise);
     expect(r.split.brandCommissionPaise).toBe(commission.commissionPaise);
@@ -224,8 +250,8 @@ describe("pricing parity — 20 baskets", () => {
       couponCode: "NEG50",
     });
     expect(r.discount).toBe(0);
-    // Full inclusive price (₹99) + packaging; GST is already inside the ₹99.
-    expect(r.grandTotal).toBe(114);
+    // Full pre-GST price (₹99) + 5% food GST (4.95) + packaging (15 + 0.75).
+    expect(r.grandTotal).toBe(119.7);
   });
 
   it("flat coupon larger than the subtotal is clamped to the subtotal", async () => {
@@ -258,8 +284,9 @@ describe("pricing parity — 20 baskets", () => {
   });
 
   it("golden basket: percent coupon capped at 80", async () => {
-    // 4 x 249 = 996; 10% = 99.6 → capped 80; net food 916; included GST 43.62;
-    // gross 996 is above Rs.300, so delivery is free: 916 + 15 = 931.
+    // 4 x 249 = 996; 10% = 99.6 → capped 80; net food (pre-GST) 916;
+    // food GST 45.80 + packaging GST 0.75 = 46.55 added; gross 996 is above
+    // Rs.300, so delivery is free: 916 + 46.55 + 15 = 977.55.
     const r = await calculateOrderPricing({
       items: [{ id: "l1", productId: "prod_bigbang", name: "BB", price: 249, quantity: 4 }],
       branchId: "b1",
@@ -269,7 +296,9 @@ describe("pricing parity — 20 baskets", () => {
       couponCode: "PERC10",
     });
     expect(r.discount).toBe(80);
-    expect(r.gst).toBe(43.62);
-    expect(r.grandTotal).toBe(931);
+    expect(r.foodGst).toBe(45.8);
+    expect(r.packagingGst).toBe(0.75);
+    expect(r.gst).toBe(46.55);
+    expect(r.grandTotal).toBe(977.55);
   });
 });

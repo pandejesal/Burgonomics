@@ -207,6 +207,8 @@ describe("PII-free push contract (H17)", () => {
     expect(msg.notification.body).not.toContain("Shivalik");
     expect(msg.notification.body.length).toBeLessThanOrEqual(120);
     expect(msg.data.ticketId).toBe("tk_1");
+    expect(msg.data.branchId).toBe("b1");
+    expect(msg.android?.notification?.channelId).toBe("burgonomics_updates_channel");
     // Parity on every ticket push
     expect(msg.apns?.payload?.aps?.sound).toBe("default");
     expect(msg.webpush?.notification?.body).toBe(msg.notification.body);
@@ -237,6 +239,11 @@ describe("PII-free push contract (H17)", () => {
       expect(m.notification.body.length).toBeLessThanOrEqual(120);
       expect(m.apns).toBeDefined();
       expect(m.webpush?.notification?.body).toBe(m.notification.body);
+      // Every fan-out copy (tier topic, tickets_escalated, L2/L3 branch
+      // copy, reminder) targets the on-device updates channel and carries
+      // the owning branch for tap scoping — no priority-only fallbacks.
+      expect(m.android?.notification?.channelId).toBe("burgonomics_updates_channel");
+      expect(m.data?.branchId).toBe("b1");
     }
   });
 

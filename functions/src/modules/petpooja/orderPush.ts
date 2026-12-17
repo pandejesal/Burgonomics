@@ -1,17 +1,41 @@
 import { db } from "../../core/firebase";
 import { findDeliveryFeeQuoteForOrder, bindDeliveryQuote, deliveryQuoteFreeDeliveryThresholdPaise } from "../payments/deliveryQuotes";
 import { allocatePetpoojaTax, sumPetpoojaItemTax } from "./taxAmounts";
-import { petpoojaFinancials } from "./financials";
+import {
+  petpoojaFinancials,
+  resolveFoodGstTaxRows,
+  foodGstRowWeights,
+  PETPOOJA_FOOD_GST_RATE_PCT,
+} from "./financials";
+import { BlockedConfigurationError, isBlockedConfigurationError } from "./blockedConfiguration";
+
+export { BlockedConfigurationError, isBlockedConfigurationError };
 import { config, assertLivePetpoojaContext } from "../../config/env";
-import { captureErrorSnapshot } from "../../core/errors";
+import { captureErrorSnapshot, serviceError } from "../../core/errors";
+import {
+  hasCapturedPayment,
+  hasServerCashChannel,
+  hasServerPaymentChannel,
+  requiresServerCaptureForKitchen,
+} from "../orders/paymentGate";
 import { getPetpoojaConfig, assertPetpoojaEnabled } from "./client";
 import { calculateOrderPricing, applyCatalogBasePrice, validateOptionSelections } from "../payments/pricing.engine";
 import { resolveKotCustomerPhone } from "../../core/dropContact";
 import { loadBranchSecrets } from "../branches/branchSecrets";
-import { petpoojaRetryScheduledAtMs } from "./retryBackoff";
+import {
+  classifyPetpoojaPushClaim,
+  petpoojaRetryScheduledAtMs,
+} from "./retryBackoff";
 import { FieldValue } from "firebase-admin/firestore";
 import { assertOrderBranchAccess, type StaffCaller } from "../../core/middleware";
 import { COMPLETED_STATUS_CODES } from "../orders/orderStatus";
+import {
+  isCashOrPayAtStoreOrder,
+  isPaidCounterUpiWalkIn,
+  posSyncQueueFields,
+} from "../payments/posSyncQueue";
+
+export { isCashOrPayAtStoreOrder };
 
 function getCallbackUrl(): string {
   return (
@@ -33,6 +57,92 @@ const DUMMY_PHONES = new Set(["1234567890", "9876543210", "0000000000", "1111111
 /** Petpooja's save_order payload prices are strings with 2 decimals. */
 const money = (n: number): string => (Number.isFinite(n) ? Number(n).toFixed(2) : "0.00");
 
+/** Paise-exact rounding for percentages/snapshot arithmetic. */
+const round2 = (n: number): number => Math.round(n * 100) / 100;
+
+/**
+ * Printed-field hygiene for the KOT (#19): free-text that lands on a kitchen
+ * ticket / in a log line must never carry CR/LF/control characters (line
+ * injection into ticket or log parsing) and is capped to a sane ticket width.
+ * This changes no vendor structural contract — same keys, same types.
+ */
+const PRINTED_NAME_MAX = 120;
+const PRINTED_GROUP_MAX = 80;
+const PRINTED_TEXT_MAX = 500;
+const PRINTED_TABLE_MAX = 32;
+const PRINTED_ADDRESS_MAX = 500;
+const PRINTED_CONTACT_MAX = 254;
+
+function sanitizePrintedText(raw: unknown, maxLen: number): string {
+  const text =
+    typeof raw === "string"
+      ? raw
+      : typeof raw === "number" || typeof raw === "boolean"
+        ? String(raw)
+        : "";
+  // C0/C1 controls plus bidi/format controls (LRM/RLM, embeddings/overrides,
+  // isolates, word joiner, BOM) can spoof ticket/log rendering. ZWJ (U+200D)
+  // and ZWNJ (U+200C) are deliberately PRESERVED: Indic conjuncts and emoji
+  // sequences need them to print correctly.
+  const collapsed = text
+    .replace(
+      /[\u0000-\u001F\u007F-\u009F\u200E\u200F\u202A-\u202E\u2066-\u2069\u2060\uFEFF]/g,
+      " "
+    )
+    .replace(/\s+/g, " ")
+    .trim();
+  // Code-point safe cap: `slice` on UTF-16 units can split a surrogate pair.
+  return [...collapsed].slice(0, maxLen).join("").trimEnd();
+}
+
+/** First candidate that prints non-empty (whitespace-only counts as empty). */
+function pickPrintedText(...candidates: unknown[]): string {
+  for (const candidate of candidates) {
+    const text = sanitizePrintedText(candidate, Number.POSITIVE_INFINITY);
+    if (text !== "") return text;
+  }
+  return "";
+}
+
+/**
+ * Join DISTINCT non-empty instruction texts (order-level fulfillment
+ * instructions plus the cooking/allergy `notes` and legacy
+ * `specialInstructions`). Picking only the first silently dropped the
+ * allergy/cooking note whenever fulfillmentInstructions was also present.
+ */
+function joinPrintedInstructions(...candidates: unknown[]): string {
+  const seen = new Set<string>();
+  const parts: string[] = [];
+  for (const candidate of candidates) {
+    const text = sanitizePrintedText(candidate, PRINTED_TEXT_MAX);
+    if (text === "") continue;
+    const key = text.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    parts.push(text);
+  }
+  return sanitizePrintedText(parts.join("; "), PRINTED_TEXT_MAX);
+}
+
+/**
+ * Compose the delivery address the rider reads. A stored `full` wins verbatim
+ * (sanitized); otherwise the components the apps actually write
+ * (line1/line2/landmark/city/state/pincode — no `full` on real orders) are
+ * joined in address order so flat/landmark/city/PIN are never dropped. Legacy
+ * `street` shapes fall through last. Never invents a component.
+ */
+function composeCustomerAddress(addr: any): string {
+  if (!addr || typeof addr !== "object") return "";
+  const full = sanitizePrintedText(addr.full, PRINTED_ADDRESS_MAX);
+  if (full !== "") return full;
+  const pin = addr.pincode ?? addr.pin ?? addr.postalCode ?? addr.postcode ?? addr.zip;
+  const parts = [addr.line1, addr.flat ?? addr.apartment, addr.line2, addr.landmark, addr.city, addr.state, pin]
+    .map((part) => sanitizePrintedText(part, PRINTED_ADDRESS_MAX))
+    .filter((part) => part !== "");
+  if (parts.length > 0) return sanitizePrintedText(parts.join(", "), PRINTED_ADDRESS_MAX);
+  return sanitizePrintedText(addr.street ?? addr.line ?? addr.address, PRINTED_ADDRESS_MAX);
+}
+
 /**
  * A payload that cannot be built truthfully (R4b): a line/add-on/variation has
  * no VERIFIED POS id, so relaying would hand the POS a fabricated or empty id
@@ -49,15 +159,23 @@ export class PetpoojaStructuralError extends Error {
   readonly gaps: PetpoojaStructuralGap[];
 
   constructor(gaps: PetpoojaStructuralGap[]) {
+    // Every free-text interpolation in a gap (item/selection/add-on names,
+    // product ids) is client/catalog-controlled: sanitize centrally here so
+    // no CR/LF/control/bidi character can ever land in a ticket, log line or
+    // error snapshot via a gap message, whichever call site built it.
+    const cleanGaps = gaps.map((g) => ({
+      field: sanitizePrintedText(g.field, PRINTED_NAME_MAX),
+      reason: sanitizePrintedText(g.reason, PRINTED_TEXT_MAX),
+    }));
     super(
       // "BLOCKED_CONFIGURATION" is the operator-facing class name the vendor
       // tooling and both test families grep for; it is not a generic failure.
-      `BLOCKED_CONFIGURATION: KOT blocked: ${gaps.length} unverified POS mapping${
-        gaps.length === 1 ? "" : "s"
-      }. ${gaps.map((g) => `${g.field}: ${g.reason}`).join("; ")}`
+      `BLOCKED_CONFIGURATION: KOT blocked: ${cleanGaps.length} unverified POS mapping${
+        cleanGaps.length === 1 ? "" : "s"
+      }. ${cleanGaps.map((g) => `${g.field}: ${g.reason}`).join("; ")}`
     );
     this.name = "PetpoojaStructuralError";
-    this.gaps = gaps;
+    this.gaps = cleanGaps;
   }
 }
 
@@ -70,10 +188,49 @@ export class PetpoojaStructuralError extends Error {
  * classifies it without a second code path.
  */
 export class PetpoojaKotBlockedError extends PetpoojaStructuralError {
-  constructor(field: string, reason: string) {
+  /** Preserved for direct (non-push) callers that map this refusal to HTTP. */
+  readonly statusCode?: number;
+
+  constructor(field: string, reason: string, statusCode?: number) {
     super([{ field, reason }]);
-    this.message = `BLOCKED_CONFIGURATION: KOT blocked: ${field}: ${reason}`;
+    const cleanField = sanitizePrintedText(field, PRINTED_NAME_MAX);
+    const cleanReason = sanitizePrintedText(reason, PRINTED_TEXT_MAX);
+    this.message = `BLOCKED_CONFIGURATION: KOT blocked: ${cleanField}: ${cleanReason}`;
     this.name = "PetpoojaKotBlockedError";
+    if (statusCode !== undefined) this.statusCode = statusCode;
+  }
+}
+
+/**
+ * The push-claim transaction failed BEFORE anything was sent or written:
+ * no lease, no POST, no consumption. This used to be a silent `return
+ * false`, which callers then logged as "the retry worker owns it" — a lie
+ * for an order that was never queued (no `petpoojaStatus` for the worker's
+ * `pending_retry` scan to find). Throwing this typed, retryable error
+ * (503, `PETPOOJA_CLAIM_UNAVAILABLE`) makes the outcome honest at every
+ * caller, and `queuedForRetry` records whether the best-effort durable
+ * queue write (`queueOrderForPetpoojaRetry`, attempted before the throw)
+ * actually stamped `pending_retry`.
+ */
+export class PetpoojaClaimUnavailableError extends Error {
+  readonly code = "PETPOOJA_CLAIM_UNAVAILABLE";
+  readonly statusCode = 503;
+  readonly queuedForRetry: boolean;
+  readonly cause: unknown;
+
+  constructor(orderId: string, cause: unknown, queuedForRetry: boolean) {
+    super(
+      `Petpooja KOT push claim unavailable for order ${orderId} — claim transaction failed (${
+        (cause as any)?.message || cause
+      }); nothing was sent${
+        queuedForRetry
+          ? "; order durably queued pending_retry for the retry worker"
+          : "; order was NOT queued by this attempt"
+      }`
+    );
+    this.name = "PetpoojaClaimUnavailableError";
+    this.cause = cause;
+    this.queuedForRetry = queuedForRetry;
   }
 }
 
@@ -243,6 +400,38 @@ function lineUnitPrice(item: any): number {
  */
 export type KotFailureClass = "rejected" | "never_sent" | "ambiguous";
 
+/**
+ * PROVEN PRE-POST refusals — a failure that provably happened before a single
+ * byte could reach the POS:
+ *
+ *   - a failed push-claim transaction (`PetpoojaClaimUnavailableError`,
+ *     `code: "PETPOOJA_CLAIM_UNAVAILABLE"`): no lease, no POST, no consumption;
+ *   - the bridge being switched off / not configured (`PETPOOJA_DISABLED`,
+ *     `PETPOOJA_NOT_CONFIGURED`), both thrown before any outbound call;
+ *   - our own typed structural / blocked-configuration refusals (unverified POS
+ *     ids, unpriced line, tax row missing) — every one runs strictly pre-POST.
+ *
+ * Recognition is structural (class, `code`, `blockedConfiguration` flag, class
+ * NAME), never message text. This is the narrower sibling of
+ * `classifyKotFailure`'s `never_sent` verdict: it must stay restricted to TYPED
+ * refusals, because an untyped throw is not proof nothing was sent and must
+ * keep burning the retry budget (see `releaseOwnedClaim` in the scheduler).
+ */
+export function isProvenPrePostRefusal(err: any): boolean {
+  if (!err || typeof err !== "object") return false;
+  if (err instanceof PetpoojaStructuralError || isBlockedConfigurationError(err)) return true;
+  const code = String((err as any).code || "");
+  if (
+    code === "PETPOOJA_CLAIM_UNAVAILABLE" ||
+    code === "PETPOOJA_DISABLED" ||
+    code === "PETPOOJA_NOT_CONFIGURED"
+  ) {
+    return true;
+  }
+  const name = String((err as any).name || "");
+  return name === "PetpoojaStructuralError" || name === "PetpoojaKotBlockedError";
+}
+
 /** Connect-phase codes: the handshake never completed, so nothing was sent. */
 const PRE_SEND_ERROR_CODES = new Set([
   "ECONNREFUSED",
@@ -279,6 +468,10 @@ export function markKotAmbiguous(err: any, detail: string): any {
 export function classifyKotFailure(err: any): KotFailureClass {
   if (err?.petpoojaKotAmbiguous === true) return "ambiguous";
   if (err?.petpoojaKotProvenRejection === true) return "rejected";
+  // #2: our own typed structural/blocked-configuration refusals are thrown
+  // strictly pre-POST. Their `code` must not be mistaken for a transport code
+  // by the lookup below (which would class them `ambiguous`).
+  if (isProvenPrePostRefusal(err)) return "never_sent";
   const name = String(err?.name || "");
   // AbortSignal.timeout → TimeoutError; an explicit abort → AbortError. Both
   // happen AFTER the request was written.
@@ -404,6 +597,10 @@ function kotAckIdentityProblem(
  * The scheduler's `petpoojaClaimedAt` lease is deliberately NOT consulted here:
  * it is taken BEFORE this function is called, so treating it as a send fence
  * would deadlock every legitimate retry.
+ *
+ * Delegates to the shared `classifyPetpoojaPushClaim` (retryBackoff.ts) so the
+ * direct-push and scheduler lanes agree on every Firestore timestamp shape —
+ * including plain `{seconds, nanoseconds}` readings and the far-future skew cap.
  */
 export type PushClaimDecision = "none" | "busy" | "unresolved";
 
@@ -414,19 +611,7 @@ export function classifyPushClaim(
   nowMs: number,
   ttlMs: number = PETPOOJA_PUSH_CLAIM_TTL_MS
 ): PushClaimDecision {
-  const raw = data?.petpoojaPushClaimedAt;
-  if (raw === null || raw === undefined) return "none";
-  let claimedAt: number | null = null;
-  if (typeof raw === "number") {
-    claimedAt = Number.isFinite(raw) ? raw : null;
-  } else if (raw && typeof raw.toMillis === "function") {
-    const millis = Number(raw.toMillis());
-    claimedAt = Number.isFinite(millis) ? millis : null;
-  }
-  if (claimedAt === null || claimedAt <= 0) return "unresolved";
-  const ageMs = nowMs - claimedAt;
-  if (!Number.isFinite(ageMs)) return "unresolved";
-  return ageMs < ttlMs ? "busy" : "unresolved";
+  return classifyPetpoojaPushClaim(data, nowMs, ttlMs);
 }
 
 /** Static operator-facing reason for an unresolved prior send claim. */
@@ -493,6 +678,13 @@ export interface PosCatalogLine {
   /** The unit price the POS line must carry (catalog-derived). */
   unitPrice: number;
   /**
+   * #19: the printed line name, taken from the CATALOG document
+   * (`products/{id}.name`) — never the client/staff-written order line name,
+   * which could put a premium label on a cheap POS item. Absent only on an
+   * unresolvable line, which parks the order instead of printing `undefined`.
+   */
+  name?: string;
+  /**
    * P1-J: the BASE POS identity of the priced catalog document. Absent when the
    * line selects a variation (the variation child item id is the line id then).
    */
@@ -504,8 +696,15 @@ export interface PosCatalogLine {
    * Vendor ruling 2026-11-02: menu-sync captured whether this item's price is
    * TAX INCLUSIVE (`products.petpoojaTaxInclusive`, from Push Menu's
    * `tax_inclusive` / backward-tax setting). `undefined` means the outlet's
-   * capture did not say, in which case the internal rule applies — our menu
-   * prices are GST-inclusive — so the line is treated as inclusive.
+   * capture did not say.
+   *
+   * NOT a classification input (owner decision 2026-12-16): a new exclusive
+   * order (`pricing.taxModel === "exclusive"`) always sends ex-GST lines, and a
+   * legacy order's tax model comes from its OWN persisted pricing stamp, never
+   * from today's catalog flag — a catalog setting flipped after the customer
+   * paid must not restate a paid ticket. The flag survives only as a
+   * data-quality signal: a present-but-undecodable value parks the order
+   * instead of silently assuming inclusive pricing.
    */
   taxInclusive?: boolean;
 }
@@ -530,6 +729,23 @@ async function resolveCatalogLines(order: any): Promise<PosCatalogLine[]> {
   const items = Array.isArray(order?.items) ? order.items : [];
   if (items.length === 0) return [];
 
+  // Owner decision 2026-12-16: new orders carry `pricing.taxModel ===
+  // "exclusive"`. Their per-item captured catalog tax flag is irrelevant (every
+  // menu price is ex-GST and GST was added on all of them), and a legacy order
+  // no longer reads the flag to decide its tax model either (its persisted
+  // `pricing` stamp does, so a later catalog change cannot restate a paid
+  // ticket). The captured flag is still validated: a present-but-undecodable
+  // value parks the order as broken outlet data.
+  const exclusiveTaxModel = order?.pricing?.taxModel === "exclusive";
+  // Paid-price snapshot (#14): the pricing engine freezes one line snapshot per
+  // input item index onto `pricing.lineSnapshots`. When the array exists it is
+  // authoritative: a missing/mismatched/incomplete entry is a structural gap,
+  // never a silent fall-back to a drifted current catalog price. Orders from
+  // before this field keep the legacy current-catalog pricing path.
+  const rawLineSnapshots = order?.pricing?.lineSnapshots;
+  const hasLineSnapshots = Array.isArray(rawLineSnapshots);
+  const lineSnapshots: any[] = hasLineSnapshots ? (rawLineSnapshots as any[]) : [];
+
   const firestoreBranchId =
     typeof order?.branchId === "string" && order.branchId.trim()
       ? order.branchId.trim()
@@ -542,9 +758,29 @@ async function resolveCatalogLines(order: any): Promise<PosCatalogLine[]> {
   const priceByKey = new Map<string, number>();
   // Vendor ruling 2026-11-02: the captured per-item inclusive/exclusive flag.
   const taxInclusiveByKey = new Map<string, boolean | undefined>();
+  // #4 (financial/blocker follow-up): a product whose captured flag is PRESENT
+  // but null/undecodable (`petpoojaTaxInclusive: null` is exactly what menu
+  // sync records for an undecodable `tax_inclusive`) must park structurally —
+  // collapsing it to `undefined` silently assumed inclusive pricing and
+  // under-collected. An ABSENT field stays legacy-allowed (`undefined`).
+  const taxInclusiveInvalidByKey = new Map<string, string>();
   // PAY-16: the product's own option data, so selected options are priced from
   // the catalog rather than the order document.
   const optionsByKey = new Map<string, any[] | undefined>();
+
+  const recordTaxInclusive = (id: string, data: any): void => {
+    const raw = data?.petpoojaTaxInclusive;
+    if (typeof raw === "boolean") {
+      taxInclusiveByKey.set(id, raw);
+      return;
+    }
+    taxInclusiveByKey.set(id, undefined);
+    // Present-but-undecodable (null included): remember the shape's kind for
+    // the structural gap below. Absent (`undefined`) is the legacy shape.
+    if (raw !== undefined) {
+      taxInclusiveInvalidByKey.set(id, raw === null ? "null" : typeof raw);
+    }
+  };
 
   if (wanted.length > 0 && db && typeof db.collection === "function") {
     try {
@@ -558,15 +794,13 @@ async function resolveCatalogLines(order: any): Promise<PosCatalogLine[]> {
           const data = snap?.data?.();
           if (snap?.exists && data) {
             docByKey.set(id, data);
+            // Option data is catalog identity/price/inventory metadata; read it
+            // even when the catalog price field is missing so a paid-price
+            // snapshot can still resolve POS option ids/names.
+            optionsByKey.set(id, data?.customizations);
             if (typeof data.price === "number") {
               priceByKey.set(id, data.price);
-              optionsByKey.set(id, data?.customizations);
-              taxInclusiveByKey.set(
-                id,
-                typeof data.petpoojaTaxInclusive === "boolean"
-                  ? data.petpoojaTaxInclusive
-                  : undefined
-              );
+              recordTaxInclusive(id, data);
             }
           }
         });
@@ -576,15 +810,10 @@ async function resolveCatalogLines(order: any): Promise<PosCatalogLine[]> {
           const data = snap?.data?.();
           if (snap?.exists && data) {
             docByKey.set(id, data);
+            optionsByKey.set(id, data?.customizations);
             if (typeof data.price === "number") {
               priceByKey.set(id, data.price);
-              optionsByKey.set(id, data?.customizations);
-              taxInclusiveByKey.set(
-                id,
-                typeof data.petpoojaTaxInclusive === "boolean"
-                  ? data.petpoojaTaxInclusive
-                  : undefined
-              );
+              recordTaxInclusive(id, data);
             }
           }
         }
@@ -602,16 +831,92 @@ async function resolveCatalogLines(order: any): Promise<PosCatalogLine[]> {
   const gaps: PetpoojaStructuralGap[] = [];
   const lines = items.map((item: any, index: number): PosCatalogLine => {
     const key = keyOf(item);
-    const catalogPrice = priceByKey.get(key);
-    if (catalogPrice === undefined) {
-      gaps.push({
-        field: `OrderItem.details[${index}].price`,
-        reason: `item "${item?.name ?? "(unnamed)"}" has no catalog price (product "${key || "(no id)"}") — refusing to relay the order document's price`,
-      });
-      return { unitPrice: 0, addons: [] };
-    }
-
     const catalogDoc = docByKey.get(key);
+    // #19: the printed name is a property of the CATALOG document (menu-sync
+    // writes `products.name` = the vendor item name), never of the
+    // client-written order line.
+    const catalogName = sanitizePrintedText(
+      catalogDoc?.name ?? catalogDoc?.title ?? catalogDoc?.itemName ?? catalogDoc?.itemname,
+      PRINTED_NAME_MAX
+    );
+    const catalogPrice = priceByKey.get(key);
+    // #3 (before the no-price early return, so the token always lands): an
+    // explicit 86 is POS truth at push time — never POST a KOT for it on a
+    // retry. Absent `inStock` is legacy/partner shape and stays allowed.
+    if (catalogDoc?.inStock === false) {
+      gaps.push({
+        field: `OrderItem.details[${index}].inStock`,
+        reason: `item_now_out_of_stock: catalog product "${key || "(no id)"}" (${item?.name ?? "(unnamed)"}) is explicitly out of stock (inStock:false) — refusing to POST a KOT for an 86'd item`,
+      });
+    }
+    // Paid-price snapshot (#14): when the order carries `pricing.lineSnapshots`
+    // the customer's paid line price (basePrice + captured option deltas) is
+    // authoritative, even if the catalog price/option prices drifted after
+    // payment. The current catalog is still consulted for POS identity, names,
+    // option/group/variation ids and the 86'd check above.
+    let usingSnapshot = false;
+    let snapshot: any = undefined;
+    let snapshotBasePrice = 0;
+    if (hasLineSnapshots) {
+      snapshot = lineSnapshots[index];
+      if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) {
+        gaps.push({
+          field: `OrderItem.details[${index}].pricing`,
+          reason: `item "${item?.name ?? "(unnamed)"}" has no line price snapshot at pricing.lineSnapshots[${index}] — refusing to fall back to the current catalog price`,
+        });
+        return { unitPrice: 0, addons: [], ...(catalogName ? { name: catalogName } : {}) };
+      }
+      const snapshotProductId = String((snapshot as any).productId ?? "");
+      if (snapshotProductId !== key) {
+        gaps.push({
+          field: `OrderItem.details[${index}].pricing`,
+          reason: `line price snapshot product "${snapshotProductId || "(missing)"}" does not match item product "${key || "(no id)"}" — refusing to fall back to the current catalog price`,
+        });
+        return { unitPrice: 0, addons: [], ...(catalogName ? { name: catalogName } : {}) };
+      }
+      const rawBase = (snapshot as any).basePrice;
+      const base = typeof rawBase === "number" ? rawBase : Number.NaN;
+      if (!Number.isFinite(base) || base < 0) {
+        gaps.push({
+          field: `OrderItem.details[${index}].pricing`,
+          reason: `line price snapshot for product "${key || "(no id)"}" has an invalid basePrice — refusing to fall back to the current catalog price`,
+        });
+        return { unitPrice: 0, addons: [], ...(catalogName ? { name: catalogName } : {}) };
+      }
+      usingSnapshot = true;
+      snapshotBasePrice = base;
+    } else {
+      // Legacy orders (created before paid-price snapshots): current-catalog
+      // pricing exactly as before.
+      if (catalogPrice === undefined) {
+        gaps.push({
+          field: `OrderItem.details[${index}].price`,
+          reason: `item "${item?.name ?? "(unnamed)"}" has no catalog price (product "${key || "(no id)"}") — refusing to relay the order document's price`,
+        });
+        return { unitPrice: 0, addons: [], ...(catalogName ? { name: catalogName } : {}) };
+      }
+      if (!Number.isFinite(catalogPrice) || catalogPrice < 0) {
+        gaps.push({
+          field: `OrderItem.details[${index}].price`,
+          reason: `catalog product "${key || "(no id)"}" has an invalid catalog price — refusing to relay a clamped or fabricated line price`,
+        });
+      }
+    }
+    // #4: present-but-undecodable `petpoojaTaxInclusive` (null included) parks
+    // instead of silently assuming inclusive pricing. See
+    // `taxInclusiveInvalidByKey` above; absent stays legacy-allowed. This is
+    // an outlet-DATA-QUALITY gate only — the flag is no longer a tax-model
+    // source (the order's persisted pricing decides, so a catalog flag flipped
+    // after payment can never restate a paid ticket). New exclusive-model
+    // orders ignore the per-item captured flag entirely (the customer was
+    // charged added GST on all menu prices).
+    const taxInclusiveInvalidKind = taxInclusiveInvalidByKey.get(key);
+    if (!exclusiveTaxModel && taxInclusiveInvalidKind !== undefined) {
+      gaps.push({
+        field: `OrderItem.details[${index}].tax_inclusive`,
+        reason: `tax_inclusive_undecodable: catalog product "${key || "(no id)"}" carries an invalid petpoojaTaxInclusive flag (${taxInclusiveInvalidKind}) — refusing to assume tax-inclusive pricing`,
+      });
+    }
     // P1-J: the branch that owns the priced document must be this order's
     // branch. A catalog doc from another outlet carries another outlet's POS id
     // (and another outlet's price); relaying it would print a dish this
@@ -631,12 +936,32 @@ async function resolveCatalogLines(order: any): Promise<PosCatalogLine[]> {
         reason: `item "${item?.name ?? "(unnamed)"}" has no verified Petpooja item id (no menu-sync mapping on product "${key || "(no id)"}")`,
       });
     }
+    if (catalogName === "") {
+      gaps.push({
+        field: `OrderItem.details[${index}].name`,
+        reason: `catalog product "${key || "(no id)"}" has no catalog name — refusing to print the order document's name on the KOT`,
+      });
+    }
 
     const customizations = optionsByKey.get(key);
     // M2a: the same server-side selection rules as the pricing engine, so a
     // cash order with a skipped required option / over-limit group /
     // unavailable option parks instead of printing a wrong KOT.
-    validateOptionSelections(item, customizations);
+    // #19: legacy orders carry their add-ons as `selectedAddons`, which the
+    // pricing path reads as modifiers (`item.modifiers || item.selectedAddons`);
+    // validate against the merged selection set so a required group satisfied
+    // only via selectedAddons is not falsely refused (and one satisfied by
+    // neither still parks).
+    const mergedModifierSelections = [
+      ...(Array.isArray(item?.modifiers) ? item.modifiers : []),
+      ...(Array.isArray(item?.selectedAddons) ? item.selectedAddons : []),
+    ];
+    validateOptionSelections(
+      mergedModifierSelections.length > 0 || Array.isArray(item?.modifiers)
+        ? { ...item, modifiers: mergedModifierSelections }
+        : item,
+      customizations
+    );
     // option id -> { option, group } across every group on the product.
     const optionIndex = new Map<string, { option: any; group: any }>();
     if (Array.isArray(customizations)) {
@@ -667,6 +992,21 @@ async function resolveCatalogLines(order: any): Promise<PosCatalogLine[]> {
         });
       }
     }
+    // #19: legacy `selectedAddons` were priced (push-time repricing reads
+    // `item.modifiers || item.selectedAddons`) but never became catalog
+    // selections, so a legacy order omitted its add-ons from the KOT or failed
+    // a required group. They are modifiers by another (older) name: include
+    // them here — the seen-id dedupe below charges/prints each id once when
+    // the same add-on appears in both lists.
+    if (Array.isArray(item?.selectedAddons)) {
+      for (const m of item.selectedAddons) {
+        selections.push({
+          id: String((m as any)?.id ?? (m as any)?.optionId ?? "").trim(),
+          name: String((m as any)?.name ?? ""),
+          kind: "modifier",
+        });
+      }
+    }
 
     let variation: PosCatalogLine["variation"];
     const addons: PosAddonRow[] = [];
@@ -675,6 +1015,28 @@ async function resolveCatalogLines(order: any): Promise<PosCatalogLine[]> {
     // regardless of selection order (a variation must never discard them).
     let variationAbsolute: number | undefined;
     let addonPriceTotal = 0;
+    // Paid-price snapshot option deltas (`optionId -> option.price delta`).
+    // A selected option id absent here is an INCOMPLETE snapshot and parks —
+    // never falls back to the current catalog option price.
+    const snapshotOptionPrices: Record<string, unknown> | undefined =
+      usingSnapshot &&
+      snapshot &&
+      (snapshot as any).optionPrices &&
+      typeof (snapshot as any).optionPrices === "object" &&
+      !Array.isArray((snapshot as any).optionPrices)
+        ? ((snapshot as any).optionPrices as Record<string, unknown>)
+        : undefined;
+    const readSnapshotOptionPrice = (optionId: string): number | null => {
+      if (
+        !snapshotOptionPrices ||
+        !Object.prototype.hasOwnProperty.call(snapshotOptionPrices, optionId)
+      ) {
+        return null;
+      }
+      const raw = snapshotOptionPrices[optionId];
+      if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) return null;
+      return raw;
+    };
     // Pricing charges each distinct option id once (applyCatalogBasePrice);
     // a duplicated selection — or the same id in both customizations and
     // modifiers — must not add its price (or a second add-on row) again here.
@@ -704,14 +1066,61 @@ async function resolveCatalogLines(order: any): Promise<PosCatalogLine[]> {
           });
           continue;
         }
-        const absolute = Number(option?.absolutePrice);
-        variation = {
-          posItemId,
-          posVariationId,
-          name: String(option?.name ?? selection.name ?? ""),
-        };
-        // The variation's absolute price is the line base (not base + delta).
-        if (Number.isFinite(absolute) && absolute >= 0) variationAbsolute = absolute;
+        const catalogOptionName = sanitizePrintedText(option?.name, PRINTED_NAME_MAX);
+        if (catalogOptionName === "") {
+          // A nameless catalog variation must NOT borrow the client-written
+          // selection name: that name is not a catalog truth and could dress
+          // the line in a label the POS never priced. Park it structurally.
+          gaps.push({
+            field: `OrderItem.details[${index}].variation_name`,
+            reason: `variation "${selection.name || selection.id || "(unnamed)"}" has no catalog option name in the product's option data — refusing to print the selection's name`,
+          });
+          continue;
+        }
+        if (usingSnapshot) {
+          const snapshotDelta = readSnapshotOptionPrice(selection.id);
+          if (snapshotDelta === null) {
+            gaps.push({
+              field: `OrderItem.details[${index}].options`,
+              reason: `line price snapshot is incomplete: variation "${catalogOptionName}" (${selection.id}) has no valid paid option price at pricing.lineSnapshots[${index}].optionPrices — refusing to fall back to the current catalog price`,
+            });
+            continue;
+          }
+          variation = {
+            posItemId,
+            posVariationId,
+            name: catalogOptionName,
+          };
+          // The pricing engine captures the option's delta over the paid base;
+          // the effective variation absolute is paid base + captured delta.
+          variationAbsolute = round2(snapshotBasePrice + snapshotDelta);
+        } else {
+          // #3: a missing/invalid absolutePrice must park, never silently fall
+          // back to the base price — that misprices the line (and the COD cash
+          // collected against it) while looking like a valid variation.
+          const rawAbsolute = option?.absolutePrice;
+          const absolute =
+            rawAbsolute === undefined ||
+            rawAbsolute === null ||
+            typeof rawAbsolute === "boolean" ||
+            (typeof rawAbsolute === "string" && rawAbsolute.trim() === "")
+              ? Number.NaN
+              : Number(rawAbsolute);
+          if (!Number.isFinite(absolute) || absolute < 0) {
+            gaps.push({
+              field: `OrderItem.details[${index}].variation_price`,
+              reason: `variation "${catalogOptionName}" has no valid absolutePrice in the catalog — refusing to fall back to the base price`,
+            });
+            continue;
+          }
+          variation = {
+            posItemId,
+            posVariationId,
+            name: catalogOptionName,
+          };
+          // The variation's absolute price is the line base (not base + delta).
+          variationAbsolute = absolute;
+        }
       } else {
         const posGroupId = Number(group?.posGroupId);
         const posId = String(option?.id ?? "").trim();
@@ -722,26 +1131,86 @@ async function resolveCatalogLines(order: any): Promise<PosCatalogLine[]> {
           });
           continue;
         }
-        const price = Number(option?.price);
-        const addonPrice = Number.isFinite(price) && price >= 0 ? price : 0;
+        const catalogOptionName = sanitizePrintedText(option?.name, PRINTED_NAME_MAX);
+        if (catalogOptionName === "") {
+          // Same rule as variations: never fall back to the client-written
+          // selection name for a nameless catalog add-on — park it.
+          gaps.push({
+            field: `OrderItem.details[${index}].AddonItem.details[].name`,
+            reason: `add-on "${selection.name || selection.id || "(unnamed)"}" has no catalog option name in the product's option data — refusing to print the selection's name`,
+          });
+          continue;
+        }
+        let addonPrice: number;
+        if (usingSnapshot) {
+          const snapshotDelta = readSnapshotOptionPrice(selection.id);
+          if (snapshotDelta === null) {
+            gaps.push({
+              field: `OrderItem.details[${index}].AddonItem.details[].price`,
+              reason: `line price snapshot is incomplete: add-on "${catalogOptionName}" (${selection.id}) has no valid paid option price at pricing.lineSnapshots[${index}].optionPrices — refusing to fall back to the current catalog price`,
+            });
+            continue;
+          }
+          addonPrice = snapshotDelta;
+        } else {
+          // #3: a negative/NaN/missing catalog add-on price must park, never
+          // silently coerce to 0 — a coerced 0 under-collects on COD.
+          const rawPrice = option?.price;
+          const price =
+            rawPrice === undefined ||
+            rawPrice === null ||
+            typeof rawPrice === "boolean" ||
+            (typeof rawPrice === "string" && rawPrice.trim() === "")
+              ? Number.NaN
+              : Number(rawPrice);
+          if (!Number.isFinite(price) || price < 0) {
+            gaps.push({
+              field: `OrderItem.details[${index}].AddonItem.details[].price`,
+              reason: `add-on "${catalogOptionName}" has an invalid catalog price — refusing to coerce it to 0`,
+            });
+            continue;
+          }
+          addonPrice = price;
+        }
         addons.push({
           posId,
           posGroupId,
-          groupName: String(group?.name ?? "Addons"),
-          name: String(option?.name ?? selection.name ?? ""),
+          groupName: sanitizePrintedText(group?.name, PRINTED_GROUP_MAX) || "Addons",
+          name: catalogOptionName,
           price: addonPrice,
         });
         addonPriceTotal += addonPrice;
       }
     }
 
-    const unitPrice = (variationAbsolute ?? catalogPrice) + addonPriceTotal;
+    const lineBasePrice = usingSnapshot ? snapshotBasePrice : (catalogPrice as number);
+    const unitPrice = Math.round(
+      Math.max(0, (variationAbsolute ?? lineBasePrice) + addonPriceTotal) * 100
+    ) / 100;
+    if (usingSnapshot) {
+      const rawSnapshotUnit = (snapshot as any).unitPrice;
+      // `unitPrice` is optional evidence: when finite >= 0 it must agree with
+      // basePrice + selected option deltas (the engine's own arithmetic) or the
+      // snapshot contradicts itself and parks instead of sending a wrong price.
+      if (
+        typeof rawSnapshotUnit === "number" &&
+        Number.isFinite(rawSnapshotUnit) &&
+        rawSnapshotUnit >= 0 &&
+        Math.round(rawSnapshotUnit * 100) !== Math.round(unitPrice * 100)
+      ) {
+        gaps.push({
+          field: `OrderItem.details[${index}].price`,
+          reason: `line price snapshot unitPrice ${rawSnapshotUnit} does not match basePrice plus selected option deltas (${unitPrice}) for product "${key || "(no id)"}" — refusing to relay an inconsistent paid price`,
+        });
+      }
+    }
     return {
-      unitPrice: Math.round(Math.max(0, unitPrice) * 100) / 100,
+      unitPrice,
+      ...(catalogName ? { name: catalogName } : {}),
       ...(posItemId ? { posItemId } : {}),
       ...(variation ? { variation } : {}),
       addons,
-      ...(taxInclusiveByKey.get(key) !== undefined
+      ...(!exclusiveTaxModel && taxInclusiveByKey.get(key) !== undefined
         ? { taxInclusive: taxInclusiveByKey.get(key) }
         : {}),
     };
@@ -921,11 +1390,28 @@ async function ensureAuthoritativeOrderPricing(
 
   const items = Array.isArray(order?.items) ? order.items : [];
   if (items.length === 0) {
-    const err: any = new Error(
-      `Order ${orderId} has no items — refusing KOT without authoritative pricing`
+    // #1/#2: item-less is a deterministic structural block, not a retryable
+    // pricing failure — park `blocked_configuration` with no retry burn.
+    throw new PetpoojaKotBlockedError(
+      "OrderItem.details",
+      `Order ${orderId} has no items — refusing KOT without authoritative pricing`,
+      422
     );
-    err.statusCode = 422;
-    throw err;
+  }
+  // #2: a present-but-invalid quantity (fractional/zero/negative/non-numeric)
+  // is likewise structural. Absent stays the legacy default of 1 (validated
+  // identically by the formatter/financials on the pre-stamped path).
+  for (const [itemIndex, item] of items.entries()) {
+    const rawQuantity = (item as any)?.quantity;
+    if (rawQuantity === undefined || rawQuantity === null) continue;
+    const quantity = Number(rawQuantity);
+    if (!Number.isSafeInteger(quantity) || quantity < 1) {
+      throw new PetpoojaKotBlockedError(
+        `OrderItem.details[${itemIndex}].quantity`,
+        `item "${(item as any)?.name ?? "(unnamed)"}" has an invalid item quantity — refusing KOT`,
+        422
+      );
+    }
   }
 
   const orderType = kotOrderType(order);
@@ -949,7 +1435,13 @@ async function ensureAuthoritativeOrderPricing(
       price: lineUnitPrice(item),
       quantity: Number(item?.quantity) || 1,
       customizations: item?.customizations,
-      modifiers: item?.modifiers || item?.selectedAddons,
+      // #19: mirror the catalog-selection merge above — legacy selectedAddons
+      // are priced/deduped (by id, in the engine) alongside modifiers so the
+      // repriced total and the resolved KOT lines reconcile.
+      modifiers: [
+        ...(Array.isArray(item?.modifiers) ? item.modifiers : []),
+        ...(Array.isArray(item?.selectedAddons) ? item.selectedAddons : []),
+      ],
     })),
     branchId,
     orderType,
@@ -966,6 +1458,16 @@ async function ensureAuthoritativeOrderPricing(
       ? { freeDeliveryThresholdPaise: courierQuote.freeDeliveryThresholdPaise }
       : {}),
     couponCode: order?.couponCode,
+    // Customer-scoped coupons (per-customer limits / customerScope) must be
+    // evaluated against the ORDER's customer when an unpriced legacy/COD
+    // order is repriced here; dropping it silently lost the discount and
+    // inflated the KOT total above what the customer was charged.
+    customerId:
+      typeof order?.customerId === "string" && order.customerId.trim()
+        ? order.customerId
+        : typeof order?.userId === "string" && order.userId.trim()
+          ? order.userId
+          : null,
     // The client always sends zero points after D31–D33; never let a legacy
     // client payload re-introduce a redemption into a POS total.
     loyaltyPointsToRedeem: 0,
@@ -1007,19 +1509,37 @@ export function formatPetpoojaOrderPayload(
    */
   customerContact?: { phone: string; name?: string },
   /**
-   * Vendor ruling 2026-11-02. `taxInclusive` decides the ITEM TAX SHAPE:
-   *   - `true` (default, our menu): a line declares `tax_inclusive: true` and
-   *     carries NO `item_tax` key; the bottom Tax block reports no food GST and
-   *     `tax_total` counts only GST on delivery/packing.
-   *   - `false` (an ex-GST menu, e.g. the approved sandbox DEMO runs): lines
-   *     carry `item_tax`, the Tax block carries FOOD GST, and GST is added on
-   *     top of the line prices.
-   * When omitted, the per-item capture (`catalogLine.taxInclusive`) wins, then
-   * `pricing.taxInclusive`, and finally the internal rule (inclusive).
+   * Vendor ruling 2026-11-02, used ONLY for LEGACY orders (no
+   * `pricing.taxModel`) by DIRECT/FIXTURE callers — the push path passes
+   * nothing. New exclusive-model orders (`taxModel: "exclusive"`, owner
+   * decision 2026-12-16) always emit `tax_inclusive: false` with food GST
+   * item_tax rows and 5% packaging GST, ignoring this option and the per-item
+   * captured catalog flag. For legacy orders `taxInclusive` decides:
+   *   - `true` (default, old inclusive menu): a line declares
+   *     `tax_inclusive: true` and carries NO `item_tax` key; the bottom Tax
+   *     block reports no food GST and `tax_total` counts only packaging GST.
+   *   - `false` (legacy ex-GST order/fixture): lines carry `item_tax`, the Tax
+   *     block carries FOOD GST, and GST is added on top of the line prices.
+   * When omitted, the order's OWN persisted `pricing.taxInclusive` decides —
+   * an explicit `false` means ex-GST, anything else (including absence) means
+   * inclusive. The per-item catalog capture (`catalogLine.taxInclusive`) is
+   * NEVER a source: a catalog flag flipped after payment must not restate a
+   * paid ticket's tax model.
    */
   options?: { taxInclusive?: boolean }
 ) {
   const { orderType: fulfillment, paymentType } = resolveKotType(order);
+  // #1: an item-less order can never be a KOT — including the reconciled
+  // zero-total case below, where an empty order at ₹0 would otherwise look
+  // "reconciled" and POST an empty ticket. Structural block, here and in
+  // `ensureAuthoritativeOrderPricing` (the unpriced lane).
+  if (!Array.isArray(order?.items) || order.items.length === 0) {
+    throw new PetpoojaKotBlockedError(
+      "OrderItem.details",
+      `Order ${orderDocId || order?.id || "(unknown)"} has no items — refusing KOT without authoritative pricing`,
+      422
+    );
+  }
   // Official V2.1.0 order_type is a letter code: H (home delivery),
   // P (parcel/takeaway), D (dine-in). The numeric 1/2/3 form the old code sent
   // is not part of the documented contract — both are emitted so the POS
@@ -1048,26 +1568,145 @@ export function formatPetpoojaOrderPayload(
     return resolved;
   };
   const preItems = order.items || [];
-  const preGst = Number(order?.pricing?.gst) || 0;
+  // Present quantities pass through verbatim (fractional/zero/negative/NaN
+  // are then refused by `petpoojaFinancials`/`allocatePetpoojaTax` as typed
+  // structural blocks); only an absent quantity keeps the legacy default 1.
+  const lineQuantity = (item: any): number => {
+    const raw = item?.quantity;
+    return raw === undefined || raw === null ? 1 : Number(raw);
+  };
+  // Uniform typed refusal for every present-but-invalid quantity, before the
+  // tax allocation reads weights (a negative weight would otherwise surface
+  // as an allocation-input error instead of the quantity truth).
+  for (const item of preItems) {
+    const quantity = lineQuantity(item);
+    if (!Number.isSafeInteger(quantity) || quantity < 1) {
+      throw new BlockedConfigurationError("BLOCKED_CONFIGURATION: invalid item quantity");
+    }
+  }
+  const pricing = order?.pricing;
+  // Owner decision 2026-12-16: new orders carry `pricing.taxModel ===
+  // "exclusive"` — catalog prices are EX-GST, GST is added on food and on the
+  // packaging fee, and every line declares tax_inclusive:false. Legacy orders
+  // without the stamp (GST-inclusive menu) keep the old behaviour exactly.
+  const exclusiveTaxModel = pricing?.taxModel === "exclusive";
+  const preGst = Number(pricing?.gst) || 0;
+  const packagingGst = exclusiveTaxModel ? Number(pricing?.packagingGst) || 0 : 0;
+  const rawFoodGst = pricing?.foodGst;
+  // Food GST is allocated across item_tax rows; packaging GST is NEVER spread
+  // across lines (it is reported only in the Order pc_tax fields + tax_total).
+  // Exclusive fallback when foodGst is absent: total GST - packagingGst.
+  const foodGst = exclusiveTaxModel
+    ? rawFoodGst !== undefined &&
+      rawFoodGst !== null &&
+      rawFoodGst !== "" &&
+      Number.isFinite(Number(rawFoodGst))
+      ? Number(rawFoodGst)
+      : Math.max(0, preGst - packagingGst)
+    : preGst;
   const branchTaxes = outletTaxes(branch);
-  // Vendor ruling 2026-11-02: is THIS order priced ex-GST? Real sources, in
-  // order of authority: the caller's explicit answer, the per-item capture from
-  // menu sync, the order's own pricing stamp, and finally the internal rule
-  // (our prices are GST-inclusive). A per-item capture wins per line below.
-  const orderTaxInclusive = (index?: number): boolean => {
+  // Owner decision 2026-12-16 + audit finding (legacy/mixed classification): a
+  // legacy order is GST-INCLUSIVE BY DEFINITION. Its tax model comes from the
+  // order's OWN persisted stamp, never from the catalog flag captured today:
+  // menu sync may have flipped `products.petpoojaTaxInclusive` after the
+  // customer paid, and re-deriving a paid ticket from current catalog state
+  // restated the same order as ex-GST (adding GST the customer was never
+  // charged). So the classification, in order of authority:
+  //   - a new exclusive-model order (pricing.taxModel === "exclusive") is
+  //     always ex-GST for every line — the customer paid added GST;
+  //   - a legacy order is ex-GST only when its persisted pricing EXPLICITLY
+  //     says `pricing.taxInclusive === false` (the pre-stamp ex-GST fixture
+  //     shape) or a direct caller passes an explicit answer (fixture/testing
+  //     override, never the push path);
+  //   - otherwise the legacy default holds: prices already contain GST and the
+  //     lines assert no item_tax at all.
+  // The per-line catalog `taxInclusive` flag is deliberately NOT a source.
+  const orderTaxInclusive = (_index?: number): boolean => {
+    if (exclusiveTaxModel) return false;
     if (typeof options?.taxInclusive === "boolean") return options.taxInclusive;
-    const line = index !== undefined && catalogLines ? catalogLines[index] : undefined;
-    if (line && typeof line.taxInclusive === "boolean") return line.taxInclusive;
     if (typeof order?.pricing?.taxInclusive === "boolean") return order.pricing.taxInclusive;
     return true;
   };
-  // R4b: the included GST is divided across lines in EXACT integer paise
-  // (largest remainder), so the Tax rows can be the literal sum of the
-  // serialized item_tax amounts instead of an independently rounded figure.
-  const itemGstAmounts = allocatePetpoojaTax(
-    preGst,
-    preItems.map((it: any, index: number) => lineUnit(it, index) * (Number(it.quantity) || 1))
+  // Computed once so the mixed-basket guard, the line rows and the bottom Tax
+  // block all read the SAME per-line answer.
+  const lineTaxInclusiveByIndex: boolean[] = preItems.map((_item: any, index: number) =>
+    orderTaxInclusive(index)
   );
+  const anyExclusiveLine = lineTaxInclusiveByIndex.some((inclusive: boolean) => !inclusive);
+  const anyInclusiveLine = lineTaxInclusiveByIndex.some((inclusive: boolean) => inclusive);
+  // Mixed legacy basket guard: half the lines asserting an inclusive price and
+  // half adding GST on top would make the food-GST allocation — and therefore
+  // the KOT total — unprovable. Classification is order-wide today, so this
+  // cannot fire; it stays as a hard structural fence so a future per-line
+  // source (or a caller-built `catalogLines` mix) blocks with a clear reason
+  // instead of silently mis-allocating GST across an inconsistent basket.
+  if (anyExclusiveLine && anyInclusiveLine) {
+    throw new PetpoojaStructuralError([
+      {
+        field: "OrderItem.details.tax_inclusive",
+        reason:
+          "mixed_tax_inclusive: this basket would send both GST-inclusive and ex-GST lines, so no single food-GST allocation can be true for every line — confirm the order's persisted pricing before relaying",
+      },
+    ]);
+  }
+  // Which captured outlet rows the FOOD GST may be split across. New
+  // exclusive-model orders carry GST ADDED on top at a known 5% rate, so only
+  // the captured rows that COMPOSE that rate may carry item_tax: an outlet
+  // catalogue with CGST 2.5 + SGST 2.5 + a packing/service row at 18% must send
+  // the 2.5/2.5 pair (or the single 5% row), never an even split across all
+  // three (that asserted 6% of rate against a 5% amount, and put packing tax on
+  // the food lines).
+  //
+  // Legacy ex-GST rows (explicitly stamped `pricing.taxInclusive: false`) try
+  // the same selection against the rate their OWN GST computes to; a row set
+  // that cannot compose it falls back to the historical even split instead of
+  // blocking (a pre-stamp fixture's extracted GST is not a declared add-on
+  // rate). New exclusive-model orders BLOCK instead — see the gap check below.
+  const foodBaseWeights: number[] = preItems.map(
+    (it: any, index: number) => lineUnit(it, index) * lineQuantity(it)
+  );
+  const taxableFoodBase = foodBaseWeights.reduce(
+    (sum: number, weight: number) => sum + weight,
+    0
+  );
+  let foodTaxRows = branchTaxes;
+  let foodTaxWeights = branchTaxes.map(() => 1);
+  let foodTaxRowGap: string | null = null;
+  if (!anyExclusiveLine) {
+    // No food GST is asserted at all (all-inclusive basket): no rows.
+    foodTaxRows = [];
+    foodTaxWeights = [];
+  } else if (foodGst > 0 && branchTaxes.length > 0) {
+    // Reuses the SAME subset search the sandbox runner gates on
+    // (`resolveFoodGstTaxRows`), so an outlet catalogue is read identically on
+    // the relay and production paths.
+    const targetRatePct = exclusiveTaxModel
+      ? PETPOOJA_FOOD_GST_RATE_PCT
+      : taxableFoodBase > 0
+        ? Math.round((foodGst / taxableFoodBase) * 100 * 100) / 100
+        : 0;
+    const resolved = resolveFoodGstTaxRows(branchTaxes, targetRatePct);
+    if (resolved.gap === null) {
+      foodTaxRows = resolved.rows;
+      foodTaxWeights = foodGstRowWeights(resolved.rows);
+    } else if (exclusiveTaxModel) {
+      // A new-model ticket has no honest alternative: park instead of asserting
+      // a rate the outlet cannot represent.
+      foodTaxRows = resolved.rows;
+      foodTaxWeights = foodGstRowWeights(resolved.rows);
+      foodTaxRowGap = resolved.gap;
+    }
+  } else {
+    // No food GST added (a zero-rated basket) or no captured catalogue at all
+    // (the positive-GST guard below owns that refusal): no food rows.
+    foodTaxRows = [];
+    foodTaxWeights = [];
+  }
+  // R4b: the FOOD GST is divided across lines in EXACT integer paise (largest
+  // remainder), so the Tax rows can be the literal sum of the serialized
+  // item_tax amounts instead of an independently rounded figure. Packaging GST
+  // is excluded from item_tax allocation.
+  const itemGstAmounts = allocatePetpoojaTax(foodGst, foodBaseWeights);
   // Structural gaps (unverified POS ids) are collected for the WHOLE order and
   // thrown once, so an operator sees every problem in one refusal.
   const structuralGaps: PetpoojaStructuralGap[] = [];
@@ -1075,12 +1714,31 @@ export function formatPetpoojaOrderPayload(
   const orderItems = (order.items || []).map((item: any, itemIndex: number) => {
     // POS-11: catalog-derived unit price, not the order document's price.
     const unit = lineUnit(item, itemIndex);
-    const qty = Number(item.quantity) || 1;
+    const qty = lineQuantity(item);
     // M3 + P1-J: when the caller resolved catalog lines (the push path ALWAYS
     // does), the POS ids, variation and add-on rows come from the CATALOG —
     // never from the line's own ids, which are client-written. An injected
     // `petpoojaItemId` / `meta.petpoojaItemId` / `itemId` is ignored outright.
     const catalogLine = catalogLines ? (catalogLines[itemIndex] as PosCatalogLine) : undefined;
+    // #4 (formatter defence): a resolved line whose tax flag is PRESENT but
+    // not a boolean (null/undecodable, cast through by a caller) parks
+    // structurally. The flag is not a classification source any more (the
+    // order's persisted pricing decides), but an undecodable capture is still
+    // an outlet-data fault an operator has to fix — silently ignoring it hid
+    // a broken menu sync. The push path's resolver already gaps this at the
+    // catalog doc; this keeps direct formatter callers honest too.
+    if (
+      !exclusiveTaxModel &&
+      catalogLine &&
+      "taxInclusive" in catalogLine &&
+      (catalogLine as any).taxInclusive !== undefined &&
+      typeof (catalogLine as any).taxInclusive !== "boolean"
+    ) {
+      structuralGaps.push({
+        field: `OrderItem.details[${itemIndex}].tax_inclusive`,
+        reason: `tax_inclusive_undecodable: item "${item?.name ?? "(unnamed)"}" carries an invalid taxInclusive flag on its resolved POS line — refusing to assume tax-inclusive pricing`,
+      });
+    }
     const itemPosId = catalogLine
       ? catalogLine.variation?.posItemId || catalogLine.posItemId || ""
       : legacyLinePosItemId(item, firestoreBranchId);
@@ -1096,12 +1754,30 @@ export function formatPetpoojaOrderPayload(
     // `Number(...) || 0` fallbacks invented both.
     // M3: with a resolved catalog line, the ids/group/price ADD come from the
     // catalog option; the client's modifier is only the selection key.
-    const rawAddons = item.modifiers || item.selectedAddons || [];
+    // Legacy fixture path only (the push path always supplies catalog lines):
+    // modifiers and legacy selectedAddons merged, deduped by POS/local id.
+    const rawAddons: any[] = [];
+    {
+      const seenLegacyAddonKeys = new Set<string>();
+      for (const mod of [
+        ...(Array.isArray(item.modifiers) ? item.modifiers : []),
+        ...(Array.isArray(item.selectedAddons) ? item.selectedAddons : []),
+      ]) {
+        const key = String(
+          mod?.petpoojaItemId ?? mod?.petpoojaAddonId ?? mod?.petpoojaOptionId ?? mod?.id ?? mod?.optionId ?? mod?.name ?? ""
+        ).trim();
+        if (key !== "") {
+          if (seenLegacyAddonKeys.has(key)) continue;
+          seenLegacyAddonKeys.add(key);
+        }
+        rawAddons.push(mod);
+      }
+    }
     const addons = catalogLine
       ? catalogLine.addons.map((addon) => ({
           id: addon.posId,
-          name: addon.name,
-          group_name: addon.groupName,
+          name: sanitizePrintedText(addon.name, PRINTED_NAME_MAX),
+          group_name: sanitizePrintedText(addon.groupName, PRINTED_GROUP_MAX) || "Addons",
           price: money(addon.price),
           // The vendor sample types group_id as an integer, not a string.
           group_id: addon.posGroupId,
@@ -1131,8 +1807,8 @@ export function formatPetpoojaOrderPayload(
           }
           return {
             id: addonId,
-            name: mod.name,
-            group_name: mod.groupName || "Addons",
+            name: sanitizePrintedText(mod.name, PRINTED_NAME_MAX),
+            group_name: sanitizePrintedText(mod.groupName || mod.group_name, PRINTED_GROUP_MAX) || "Addons",
             // CartModifier carries `priceDelta`; `price` is the legacy spelling.
             price: money(mod.price ?? mod.priceDelta ?? 0),
             // The vendor sample types group_id as an integer, not a string.
@@ -1148,35 +1824,60 @@ export function formatPetpoojaOrderPayload(
     let lineName: string;
     if (catalogLine) {
       variationId = catalogLine.variation?.posVariationId || "";
-      variationName = catalogLine.variation?.name || "";
-      lineName = catalogLine.variation
-        ? `${item.name} (${catalogLine.variation.name})`
-        : item.name;
+      variationName = sanitizePrintedText(catalogLine.variation?.name, PRINTED_NAME_MAX);
+      // #19: the printed name is the CATALOG name (plus the catalog variation
+      // label where available) — never the client-written item name, which
+      // could dress a cheap catalog item in a premium label. A catalog line
+      // with no name parks the order rather than printing `undefined (...)`.
+      const catalogLineName = sanitizePrintedText(catalogLine.name, PRINTED_NAME_MAX);
+      if (catalogLineName === "") {
+        structuralGaps.push({
+          field: `OrderItem.details[${itemIndex}].name`,
+          reason: `item "${item?.name ?? "(unnamed)"}" has no catalog name on its resolved POS line — refusing to print the order document's name`,
+        });
+        lineName = "";
+      } else {
+        // Re-cap the COMPOSED line: catalog name and variation label are each
+        // capped individually, so their sum could exceed the ticket width.
+        lineName =
+          catalogLine.variation && variationName !== ""
+            ? sanitizePrintedText(`${catalogLineName} (${variationName})`, PRINTED_NAME_MAX)
+            : catalogLineName;
+      }
     } else {
       // R4b: a variation without a verified POS id cannot be matched by the POS;
       // sending the local name/id would print the wrong dish.
       variationId = firstPosId([item.petpoojaVariationId, item.posVariationId]);
-      variationName = item.petpoojaVariationName || item.variationName || "";
+      variationName = sanitizePrintedText(item.petpoojaVariationName || item.variationName || "", PRINTED_NAME_MAX);
       if (variationName && !variationId) {
         structuralGaps.push({
           field: `OrderItem.details[${itemIndex}].variation_id`,
           reason: `item "${item?.name ?? "(unnamed)"}" carries variation "${variationName}" without a verified Petpooja variation id`,
         });
       }
-      lineName = item.name;
+      lineName = sanitizePrintedText(item.name, PRINTED_NAME_MAX);
+      if (lineName === "") {
+        structuralGaps.push({
+          field: `OrderItem.details[${itemIndex}].name`,
+          reason: `item at index ${itemIndex} has no name to print — the vendor requires a line name`,
+        });
+      }
     }
 
-    // Each line's included GST, split evenly (exactly, in paise) across the
-    // outlet's tax rows.
+    // Each line's share of FOOD GST (packaging GST is never allocated across
+    // lines), split across the SELECTED food rows — rate-weighted (a 2.5/2.5
+    // pair is 50/50, a single 5 row takes all) and exact in integer paise, so
+    // no unrelated 18% packing row can ever carry food tax. Legacy rows keep
+    // their historical even split.
     const lineGst = itemGstAmounts[itemIndex] ?? 0;
-    const lineTaxSplit = branchTaxes.length
-      ? allocatePetpoojaTax(lineGst, branchTaxes.map(() => 1))
+    const lineTaxSplit = foodTaxRows.length
+      ? allocatePetpoojaTax(lineGst, foodTaxWeights)
       : [];
     // Vendor ruling 2026-11-02: for a tax-INCLUSIVE line "item_tax should not be
     // calculated and avoided in the orderitem object for such items" — the key
     // is OMITTED (not an empty array), so no food GST is asserted for a price
     // that already contains it. An EXCLUSIVE line keeps its item_tax rows.
-    const lineTaxInclusive = orderTaxInclusive(itemIndex);
+    const lineTaxInclusive = lineTaxInclusiveByIndex[itemIndex];
 
     return {
       id: itemPosId,
@@ -1188,9 +1889,9 @@ export function formatPetpoojaOrderPayload(
       ...(lineTaxInclusive
         ? {}
         : {
-            item_tax: branchTaxes.map((t, taxIndex) => ({
+            item_tax: foodTaxRows.map((t, taxIndex) => ({
               id: t.id,
-              name: t.name,
+              name: sanitizePrintedText(t.name, PRINTED_GROUP_MAX),
               tax_percentage: String(t.rate),
               amount: money(lineTaxSplit[taxIndex] ?? 0),
             })),
@@ -1203,7 +1904,11 @@ export function formatPetpoojaOrderPayload(
       price: money(unit),
       final_price: money(unit),
       quantity: String(qty),
-      description: item.notes || item.specialInstructions || "",
+      description: joinPrintedInstructions(
+        item.fulfillmentInstructions,
+        item.notes,
+        item.specialInstructions
+      ),
       variation_name: variationId ? variationName : "",
       variation_id: variationId,
       AddonItem: { details: addons },
@@ -1214,31 +1919,42 @@ export function formatPetpoojaOrderPayload(
     throw new PetpoojaStructuralError(structuralGaps);
   }
 
-  const pricing = order?.pricing;
   if (!pricing || !Number.isFinite(Number(pricing.grandTotal))) {
-    const err: any = new Error(
-      `Order ${orderDocId || order?.id || "(unknown)"} has no server-authoritative pricing — refusing KOT instead of using client totals`
+    // #2: deterministic pre-POST refusal — typed structural block (422 kept
+    // for direct callers), so orderPush parks it without a retry burn.
+    throw new PetpoojaKotBlockedError(
+      "Order.details.total",
+      `Order ${orderDocId || order?.id || "(unknown)"} has no server-authoritative pricing — refusing KOT instead of using client totals`,
+      422
     );
-    err.statusCode = 422;
-    throw err;
   }
   // Every money field comes from the server-stamped pricing object. Legacy
   // `order.taxAmount` / `order.totalAmount` / `order.total` are client-writable
   // and must never decide a KOT total or COD cash amount.
-  const gstAmount = Number(pricing.gst) || 0;
-  // POS-11/R4b: a positive GST with NO captured tax rows would print a
+  // POS-11/R4b: a positive FOOD GST with NO captured tax rows would print a
   // tax_total the Tax[] section cannot explain — the vendor's own consistency
   // rule. Block instead of emitting an empty tax split. Only meaningful for an
-  // EXCLUSIVE menu: an inclusive line carries no item_tax at all.
-  const anyExclusiveLine = (order.items || []).some(
-    (_item: any, index: number) => !orderTaxInclusive(index)
-  );
-  if (anyExclusiveLine && gstAmount > 0 && branchTaxes.length === 0) {
+  // EXCLUSIVE menu: an inclusive line carries no item_tax at all. Packaging GST
+  // is reported on the Order (pc_tax) and never needs item-tax rows.
+  if (anyExclusiveLine && foodGst > 0 && branchTaxes.length === 0) {
     throw new PetpoojaStructuralError([
       {
         field: "Tax.details",
         reason:
           "positive order GST has no matched tax rows — capture the outlet's tax catalogue before relaying",
+      },
+    ]);
+  }
+  // An exclusive order whose captured catalogue cannot compose the 5% food
+  // rate (no row, or no subset, summing to it) is a STRUCTURAL gap: the only
+  // alternatives would be an even split across unrelated rates (asserting a
+  // percentage the amounts do not follow) or dropping food GST from the ticket.
+  // Both print a wrong tax block, so the order parks for the vendor/operator.
+  if (foodTaxRowGap) {
+    throw new PetpoojaStructuralError([
+      {
+        field: "Tax.details",
+        reason: `food_gst_rows_unrepresentable: ${foodTaxRowGap}`,
       },
     ]);
   }
@@ -1254,6 +1970,10 @@ export function formatPetpoojaOrderPayload(
       ? Math.round(Number(kotDeliveryFee) * 100) / 100
       : Number(pricing.deliveryFee) || 0;
   const packagingFee = Number(pricing.packagingFee) || 0;
+  const packagingGstPercentage =
+    packagingFee > 0 && packagingGst > 0
+      ? String(round2((packagingGst / packagingFee) * 100))
+      : "0";
   const discountAmount = Number(pricing.discount) || 0;
   const loyaltyDiscount = Number(pricing.loyaltyDiscount) || 0;
   const grandTotal = Number(pricing.grandTotal);
@@ -1261,16 +1981,15 @@ export function formatPetpoojaOrderPayload(
   // Petpooja's binding 2 November 2026 ruling: `total` is what the CUSTOMER
   // pays for this order — delivery_charges and packing_charges (and any GST on
   // them) ARE included. `enable_delivery` still says who delivers (0 for a
-  // third-party courier, 1 for our own rider). GST is only ADDED on top when
-  // the menu prices are ex-GST (the sanctioned sandbox DEMO shape); our
-  // inclusive prices already contain it.
+  // third-party courier, 1 for our own rider). GST is ADDED on top for new
+  // exclusive-model orders (food GST + packaging GST); legacy inclusive prices
+  // already contain food GST.
   const restaurantDelivery =
     isDelivery && String(order?.dispatchType || "") === "manual_branch_terminal";
-  // Delivery/packing GST: our pricing engine charges none today
-  // (`dc_tax_percentage` / `pc_tax_percentage` are "0"), so the amounts stay
-  // "0.00" and tax_total stays food-only. Threaded as one number so total,
-  // tax_total and the dc/pc detail rows cannot drift apart.
-  const chargeTax = 0;
+  // Charge GST = packaging GST (owner decision 2026-12-16: 5% on the packaging
+  // fee). Delivery stays untaxed (`dc_tax_percentage` is always "0"). Threaded
+  // as one number so total, tax_total and the pc detail rows cannot drift.
+  const chargeTax = packagingGst;
   const financials = petpoojaFinancials({
     items: orderItems,
     // Both the coupon discount and the coin (loyalty) discount reduce the amount
@@ -1328,7 +2047,7 @@ export function formatPetpoojaOrderPayload(
           order.deliveryAddress?.contactPhone
       );
   const { preorderDate, preorderTime, createdOn } = petpoojaClock();
-  const tableNo = order.tableNumber ? String(order.tableNumber).trim() : "";
+  const tableNo = sanitizePrintedText(order.tableNumber, PRINTED_TABLE_MAX);
 
   // ---------------------------------------------------------------------------
   // STRUCTURE IS LOCKED TO THE VENDOR'S OWN SAMPLE (2026-10-26).
@@ -1364,42 +2083,63 @@ export function formatPetpoojaOrderPayload(
     // The authoritative restaurant identifier in this contract. Fail-closed:
     // this is the verified branch.petpoojaStoreId, never a guess.
     restID: resId,
-    res_name: branch?.name || "Burgonomics",
-    address: branch?.address || "",
-    contact_information: branch?.phone || "",
+    res_name: sanitizePrintedText(branch?.name, PRINTED_NAME_MAX) || "Burgonomics",
+    address: sanitizePrintedText(branch?.address, PRINTED_ADDRESS_MAX),
+    contact_information: sanitizePrintedText(branch?.phone, PRINTED_TABLE_MAX),
   };
 
-  // The delivery app saves the address at `deliveryAddress` (full/line1);
-  // counter/legacy orders at `address.street`. Read both so the rider never
-  // gets a KOT with an empty address. Never invent one.
+  // The delivery app saves the address at `deliveryAddress` (line1/line2/
+  // landmark/city/state/pincode, usually WITHOUT a `full`); counter/legacy
+  // orders at `address.street`. Compose from the present components (full
+  // wins when stored) so the rider never gets a KOT with a truncated address.
+  // Never invent a component. Delivery-only: a takeaway/dine-in ticket
+  // carries no customer address at all.
+  const isDeliveryOrder = fulfillment === "delivery";
   const customerAddress =
     orderTypeLegacy === "1"
-      ? order.deliveryAddress?.full ||
-        order.deliveryAddress?.line1 ||
-        order.address?.street ||
-        order.customerAddress ||
-        order.address?.line1 ||
-        ""
+      ? composeCustomerAddress(order.deliveryAddress) ||
+        composeCustomerAddress(order.address) ||
+        sanitizePrintedText(order.customerAddress, PRINTED_ADDRESS_MAX)
       : "";
 
   const customerLat = order.deliveryAddress?.lat ?? order.address?.lat;
   const customerLng = order.deliveryAddress?.lng ?? order.address?.lng;
   const customerDetails = {
-    name:
-      order.customerName ||
-      customerContact?.name ||
-      order.customer?.name ||
-      order.address?.contactName ||
-      order.deliveryAddress?.contactName ||
-      "Customer",
+    name: sanitizePrintedText(
+      pickPrintedText(
+        order.customerName,
+        customerContact?.name,
+        order.customer?.name,
+        order.address?.contactName,
+        order.deliveryAddress?.contactName
+      ) || "Customer",
+      PRINTED_NAME_MAX
+    ),
     phone: customerPhone,
     address: customerAddress,
-    email: order.customerEmail || order.customer?.email || "",
-    latitude: customerLat !== undefined && customerLat !== null ? String(customerLat) : "",
-    longitude: customerLng !== undefined && customerLng !== null ? String(customerLng) : "",
+    // #19 PII minimization: email + coordinates are delivery-only data, like
+    // the address above. A takeaway/dine-in ticket must not over-send them to
+    // the POS. Name/phone stay (the kitchen/counter still needs to call back).
+    email: isDeliveryOrder
+      ? sanitizePrintedText(order.customerEmail || order.customer?.email || "", PRINTED_CONTACT_MAX)
+      : "",
+    latitude:
+      isDeliveryOrder && customerLat !== undefined && customerLat !== null
+        ? sanitizePrintedText(customerLat, PRINTED_TABLE_MAX)
+        : "",
+    longitude:
+      isDeliveryOrder && customerLng !== undefined && customerLng !== null
+        ? sanitizePrintedText(customerLng, PRINTED_TABLE_MAX)
+        : "",
   };
 
-  const noOfPersons = order.guestCount ?? order.noOfPersons ?? 0;
+  // `no_of_persons` is a documented STRING of digits on the wire. Coerce any
+  // client-written shape (text, negatives, fractions, huge numbers) to a
+  // clamped non-negative integer instead of relaying it verbatim.
+  const rawNoOfPersons = Number(order.guestCount ?? order.noOfPersons ?? 0);
+  const noOfPersons = Number.isFinite(rawNoOfPersons)
+    ? Math.min(99, Math.max(0, Math.trunc(rawNoOfPersons)))
+    : 0;
   const prepTimeMinutes = Number(
     order.prepTimeMinutes ?? branch?.defaultPrepTimeMinutes ?? 0
   );
@@ -1414,17 +2154,18 @@ export function formatPetpoojaOrderPayload(
     service_charge: money(0),
     sc_tax_amount: money(0),
     delivery_charges: money(deliveryFee),
-    // Delivery/packing charges carry no separate tax in our pricing engine.
+    // Delivery stays untaxed (owner decision 2026-12-16: GST on packaging only).
     dc_tax_percentage: "0",
     dc_tax_amount: money(0),
     dc_gst_details: [
       { gst_liable: "restaurant", amount: money(0) },
     ],
     packing_charges: money(packagingFee),
-    pc_tax_amount: money(0),
-    pc_tax_percentage: "0",
+    // Packaging carries 5% GST in the new exclusive model (legacy rows keep 0).
+    pc_tax_amount: money(packagingGst),
+    pc_tax_percentage: packagingGstPercentage,
     pc_gst_details: [
-      { gst_liable: "restaurant", amount: money(0) },
+      { gst_liable: "restaurant", amount: money(packagingGst) },
     ],
     // Documented letter code: H (home delivery), P (parcel/takeaway), D (dine-in).
     order_type: orderTypeCode,
@@ -1446,9 +2187,10 @@ export function formatPetpoojaOrderPayload(
     // and broke the till/settlement reconciliation on every coin order.
     discount_total: financials.discountTotal,
     // Petpooja 2 Nov 2026: `total_tax` carries only tax that was actually
-    // ADDED — food GST for an exclusive menu, plus any GST on delivery/packing.
-    // An inclusive line asserts no item_tax, so its included tax is not
-    // repeated here.
+    // ADDED — food GST for an exclusive menu PLUS the 5% packaging GST
+    // (`pricing.packagingGst`; delivery untaxed). An inclusive line asserts no
+    // item_tax, so its included tax is not repeated here. Bottom Tax rows stay
+    // FOOD GST only (the exact sum of item_tax), as the vendor ruling requires.
     tax_total: financials.taxTotal,
     // Discounts are sent as discount_type + discount_total (spec §8).
     discount_type: "F",
@@ -1456,7 +2198,15 @@ export function formatPetpoojaOrderPayload(
     // order — item amounts less discount, plus packing, plus delivery, plus
     // any GST on those charges. `collect_cash` equals it on COD.
     total: financials.total,
-    description: order.notes || order.specialInstructions || "",
+    // #19: both server order writers persist the customer's instructions as
+    // `fulfillmentInstructions`, but cooking/allergy `notes` can coexist with
+    // it — join every distinct non-empty source instead of dropping all but
+    // the first.
+    description: joinPrintedInstructions(
+      order.fulfillmentInstructions,
+      order.notes,
+      order.specialInstructions
+    ),
     created_on: createdOn,
     // Documented contract: 1 only when the restaurant's own rider delivers
     // (0 for a third-party courier, so it cannot touch delivery statuses).
@@ -1481,14 +2231,16 @@ export function formatPetpoojaOrderPayload(
   // include the FOOD GST." For a tax-INCLUSIVE order no food GST is added at
   // all (the lines omit item_tax), so the block is emitted with an EMPTY
   // `details: []` — the key the vendor's schema requires stays present and
-  // valid while asserting no food tax. An EXCLUSIVE order keeps the rows, each
-  // the EXACT sum of its serialized item_tax amounts (R4b).
+  // valid while asserting no food tax. An EXCLUSIVE order keeps the rows that
+  // actually carry food GST (`foodTaxRows` — the selected 5% subset, never an
+  // unrelated packing/service row), each the EXACT sum of its serialized
+  // item_tax amounts (R4b). A zero-food-GST basket therefore reports no rows.
   const taxDetails = anyExclusiveLine
-    ? branchTaxes.map((t) => {
+    ? foodTaxRows.map((t) => {
         const rowTotal = sumPetpoojaItemTax(orderItems, t.id);
         return {
           id: t.id,
-          title: t.name,
+          title: sanitizePrintedText(t.name, PRINTED_GROUP_MAX),
           type: "P",
           price: String(t.rate),
           tax: money(rowTotal),
@@ -1527,50 +2279,12 @@ export function wasPushDeferredBusy(orderId: string): boolean {
   return true;
 }
 
-/**
- * CASH-KOT: is this an order the kitchen must see without any gateway capture?
- *
- * The customer app writes `payment.method: "cod"` for both cash-on-delivery
- * and pay-at-store/counter orders (OrderRepository maps `cash` → `cod`), and
- * legacy/caller payloads may still say `cash` directly. Online methods
- * (online/upi/card/netbanking/wallet) get their KOT from the Razorpay capture
- * webhook, so this gate must stay false for them.
- *
- * NOTE: `payment.method` is client-written, so this predicate is a ROUTING
- * hint, never proof of payment. It must only decide whether a STAFF-accepted
- * order (see below) gets a KOT — never whether an unpaid order is printed at
- * creation.
- */
-export function isCashOrPayAtStoreOrder(order: any): boolean {
-  const method = String(order?.payment?.method ?? order?.paymentMethod ?? "").toLowerCase();
-  return method === "cod" || method === "cash";
-}
-
-/**
- * Counter UPI is collected AT TILL ENTRY, so a paid walk-in UPI order needs
- * the same staff-acceptance KOT lane as cash: it never reaches the Razorpay
- * capture webhook. The wire mapping is ALREADY handled by `resolveKotType` —
- * this exact shape (cust_walkin + a real walk-in actor + `paymentStatus:
- * "completed"` + upi/card/razorpay tender) resolves to `payment_type: CARD`
- * with `collect_cash` 0.00. No new payment type or financial change belongs
- * here. A bare `payment.method: "upi"` label is not enough: a pending walk-in
- * still waits for money and prints no ticket.
- */
-function isPaidCounterUpiWalkIn(order: any): boolean {
-  if (order?.customerId !== "cust_walkin") return false;
-  if (String(order?.paymentStatus ?? "").trim().toLowerCase() !== "completed") return false;
-  const tender = String(order?.paymentMethod ?? order?.payment?.method ?? "").trim().toLowerCase();
-  if (!["upi", "card", "razorpay"].includes(tender)) return false;
-  const actor =
-    typeof order?.walkInActorUid === "string" && order.walkInActorUid.trim()
-      ? order.walkInActorUid.trim()
-      : typeof order?.userId === "string" &&
-          order.userId.trim() &&
-          order.userId !== "cust_walkin"
-        ? order.userId.trim()
-        : "";
-  return actor !== "";
-}
+// The cash / paid-counter-UPI classification predicates live in
+// `payments/posSyncQueue` (imported above, `isCashOrPayAtStoreOrder`
+// re-exported): `orders/orderStatus` needs the identical classification to
+// durably queue the accept transition in its own transaction, and it cannot
+// import this module (this module imports the completed-status family from
+// orderStatus).
 
 /** Statuses that never warrant a KOT even as a first departure from PLACED. */
 function statusCodeOf(order: any): string {
@@ -1579,6 +2293,78 @@ function statusCodeOf(order: any): string {
   )
     .trim()
     .toUpperCase();
+}
+
+/**
+ * Manual-push kitchen admission (#7): may a STAFF caller (the caller-present
+ * `POST /petpooja/pushOrder` lane, and the staff-retry inline push) print this
+ * order's KOT right now?
+ *
+ * The server lanes are admitted upstream — the capture confirm writes the
+ * `paymentChannel: "razorpay"` marker and the durable queue stamp atomically,
+ * server cash is born with `paymentChannel: "cash"`, the accept trigger only
+ * fires after the KDS bump's own admission gate, and the scheduler only retries
+ * rows already queued by one of those lanes. A manual caller, by contrast, can
+ * name ANY order by id at ANY lifecycle point, so the fresh claim snapshot must
+ * re-verify admission before anything is claimed or written:
+ *
+ *   - a server payment marker (`razorpay` capture, or server `cash`) admits at
+ *     any status — those orders are born admitted;
+ *   - the walk-in counter stream (`requiresServerCaptureForKitchen` false, no
+ *     server cash marker) admits only AFTER staff acceptance (first departure
+ *     from PLACED) with a settled tender: a paid counter-UPI walk-in
+ *     (`isPaidCounterUpiWalkIn`) or a cash tender rung up at the counter;
+ *   - the gateway-required lane admits only the same staff-accepted cash tender
+ *     (the `isCashKotAcceptTransition` lane): a PLACED online draft or a PLACED
+ *     cash order that staff have not accepted yet prints NO ticket — a later
+ *     payment confirm or staff acceptance queues it normally, because this
+ *     refusal writes nothing.
+ */
+export function isKitchenAdmittedForManualKotPush(order: any): boolean {
+  if (!order || typeof order !== "object") return false;
+  if (hasServerPaymentChannel(order)) return true;
+  const code = statusCodeOf(order);
+  const accepted = code !== "" && code !== "PLACED" && code !== "PENDING";
+  if (!requiresServerCaptureForKitchen(order)) {
+    if (hasServerCashChannel(order)) return true;
+    return (
+      accepted &&
+      (isPaidCounterUpiWalkIn(order) || isCashOrPayAtStoreOrder(order))
+    );
+  }
+  return accepted && isCashOrPayAtStoreOrder(order);
+}
+
+/**
+ * Kitchen admission for the DURABLE QUEUE and the caller-less scheduler lane
+ * (`queueOrderForPetpoojaRetry` / `retryPendingPetpoojaOrdersWorker`).
+ *
+ * The manual predicate above is the baseline (server `razorpay`/`cash`
+ * markers, staff-accepted cash, paid accepted walk-ins). One legacy
+ * carve-out is added for pre-marker captures: a non-walk-in order carrying a
+ * captured/paid payment status (`hasCapturedPayment`, whose status fields are
+ * server-owned in firestore.rules) was admitted by a trusted confirm lane
+ * before the `paymentChannel` marker existed, and queueing/retrying it must
+ * not strand a paid ticket. The walk-in stream gets NO carve-out: its
+ * admission is acceptance-based and the manual predicate already judged it.
+ * A PLACED unpaid draft (pending status, no marker, no capture) fails both
+ * arms, so it can never enter `pending_retry` and be pushed caller-less.
+ */
+export function isKitchenAdmittedForKotQueue(order: any): boolean {
+  if (!order || typeof order !== "object") return false;
+  if (isKitchenAdmittedForManualKotPush(order)) return true;
+  if (order?.customerId === "cust_walkin") return false;
+  return hasCapturedPayment(order);
+}
+
+/** Typed 409 refusal for {@link isKitchenAdmittedForManualKotPush} failures. */
+export function assertKitchenAdmittedForManualKotPush(order: any): void {
+  if (isKitchenAdmittedForManualKotPush(order)) return;
+  throw serviceError(
+    "ORDER_NOT_PAID",
+    "This order has no server-confirmed payment or staff acceptance, so a manual KOT push cannot print it. Confirm the payment or accept the order first.",
+    409
+  );
 }
 
 /**
@@ -1843,6 +2629,13 @@ export interface ResolveKotResult {
   pushed?: boolean;
   /** True when another press/instance already handled this resolution. */
   reused?: boolean;
+  /**
+   * True when a POS acceptance (with or without an id) is recorded on the
+   * order after this press. Explicit counterpart to `pushed`: a failed or
+   * busy inline push is `pushed: false, recorded: false, reused: false` —
+   * never dressed up as a reuse.
+   */
+  recorded?: boolean;
   /** The acceptance generation this decision is bound to (client-readable). */
   acceptanceGeneration?: number;
   /** Echo of the client's optional decision token, when one was supplied. */
@@ -1898,6 +2691,15 @@ async function resolvePetpoojaKotAmbiguityInternal(
    * deliberate push below. The direct-push guard in `pushOrderToPetpooja`
    * still refuses to blindly re-POST it until this staff decision clears the
    * marker — admission here is the ONLY exit from the dead-letter state.
+   *
+   * A `blocked_configuration` park (same `kotSyncFailed` companion) is
+   * resolvable for the same reason (#2): it was never POSTed, so there is no
+   * acceptance to duplicate — after the mapping/config fix lands, staff
+   * `retry` re-queues exactly one deliberate attempt below (fresh budget,
+   * worker/inline idempotency guards intact), while `posSyncQueueFields`
+   * still refuses to auto-requeue a blocked row from a duplicate confirm.
+   * Nothing auto-retries: the scheduler only scans `pending_retry`, which
+   * only this staff decision writes.
    */
   const resolvable = (d: any): boolean =>
     d?.petpoojaStatus === "reconciliation_required" ||
@@ -1908,7 +2710,10 @@ async function resolvePetpoojaKotAmbiguityInternal(
     d?.petpoojaStatus === "accepted_unconfirmed" ||
     d?.petpoojaSyncStatus === "accepted_unconfirmed" ||
     (d?.kotSyncFailed === true &&
-      (d?.petpoojaStatus === "failed" || d?.petpoojaSyncStatus === "failed"));
+      (d?.petpoojaStatus === "failed" ||
+        d?.petpoojaSyncStatus === "failed" ||
+        d?.petpoojaStatus === "blocked_configuration" ||
+        d?.petpoojaSyncStatus === "blocked_configuration"));
 
   // A press that lands while THIS resolution is still running is a double tap:
   // answer it with the in-flight outcome instead of a second push (or a
@@ -1980,6 +2785,13 @@ async function resolvePetpoojaKotAmbiguityInternal(
     if (recorded === "printed" && printedAlreadyCovered(d)) return recorded;
     if (recorded === "retry" && retryGenerationCovered(d)) return recorded;
     if (recorded === "retry" && resolution === "printed") {
+      // An authorised retry whose push has not been recorded yet is a live
+      // claim on this acceptance episode: `petpoojaRetryCoversNextAcceptance`
+      // marks exactly that (the ambiguous lane writes it with the retry), so
+      // a racing `printed` must not overwrite the authorised retry — even
+      // after the short inline-claim TTL ages out, because the worker push
+      // this decision authorised may still be outstanding.
+      if (d?.petpoojaRetryCoversNextAcceptance === true) return recorded;
       const claimedAt = Number(d?.petpoojaResolveRetryAt);
       if (
         Number.isFinite(claimedAt) &&
@@ -2177,39 +2989,107 @@ async function resolvePetpoojaKotAmbiguityInternal(
     // decision is recorded against the CURRENT generation but `hasPosAcceptance`
     // stays false, which is exactly what makes a genuinely new failure
     // resolvable again (the next decision is allowed to send).
-    await orderDoc.ref.set(
-      {
-        ...evidence,
-        petpoojaStatus: "pending_retry",
-        petpoojaSyncStatus: "pending_retry",
-        petpoojaRetryCount: 0,
-        kotSyncFailed: false,
-        // STAFF DECISION, not an automatic retry: a human is asking for the one
-        // attempt the worker will now make, so it must NOT wait out the
-        // exponential backoff. Due immediately (the lease above is what keeps
-        // it single-push). The worker's own next failure reschedules normally.
-        petpoojaNextRetryAtMs: null,
-        // Nothing is accepted yet, so the baseline generation is 0 (defined,
-        // never `undefined`, so a read-back always compares numbers).
-        petpoojaAcceptanceGeneration: acceptanceGenerationOf(order),
-        petpoojaResolvedGeneration: acceptanceGenerationOf(order),
-        // The push this decision authorises has NOT been recorded yet (the
-        // worker performs it). The first acceptance written afterwards belongs
-        // to this decision and is covered by it.
-        petpoojaRetryCoversNextAcceptance: true,
-        ...(idempotencyToken ? { petpoojaResolveToken: idempotencyToken } : {}),
-        petpoojaPushClaimedAt: null,
-        petpoojaClaimedAt: null,
-      },
-      { merge: true }
-    );
+    //
+    // TRANSACTIONAL (#29): this lane used to write with a plain `set` from the
+    // stale pre-read, so a concurrent `printed` (or a POS acceptance, or a POS
+    // status-callback convergence) landing between the pre-read and this write
+    // was silently overwritten back to `pending_retry` — and the worker then
+    // POSTed a second KOT for a ticket that already existed. Mirror the printed
+    // and clears-acceptance lanes: re-read inside the transaction, and refuse
+    // (conflict) when the fresh row is already accepted or already carries a
+    // conflicting resolution. Without transactional storage there is no
+    // race-safe re-read, so this lane refuses outright (503) like the
+    // clears-acceptance lane below.
+    const retryFields = (d: any): Record<string, any> => ({
+      ...evidence,
+      petpoojaStatus: "pending_retry",
+      petpoojaSyncStatus: "pending_retry",
+      petpoojaRetryCount: 0,
+      kotSyncFailed: false,
+      // STAFF DECISION, not an automatic retry: a human is asking for the one
+      // attempt the worker will now make, so it must NOT wait out the
+      // exponential backoff. Due immediately (the lease above is what keeps
+      // it single-push). The worker's own next failure reschedules normally.
+      petpoojaNextRetryAtMs: null,
+      // Nothing is accepted yet, so the baseline generation is 0 (defined,
+      // never `undefined`, so a read-back always compares numbers).
+      petpoojaAcceptanceGeneration: acceptanceGenerationOf(d),
+      petpoojaResolvedGeneration: acceptanceGenerationOf(d),
+      // The push this decision authorises has NOT been recorded yet (the
+      // worker performs it). The first acceptance written afterwards belongs
+      // to this decision and is covered by it.
+      petpoojaRetryCoversNextAcceptance: true,
+      // Claim marker for the authorised push (mirrors the inline lane): a
+      // racing `printed` sees this recorded retry as a conflict instead of
+      // overwriting the pending_retry the worker is about to send.
+      petpoojaResolveRetryAt: Date.now(),
+      petpoojaResolveRetryBy: resolvedBy,
+      ...(idempotencyToken ? { petpoojaResolveToken: idempotencyToken } : {}),
+      petpoojaPushClaimedAt: null,
+      petpoojaClaimedAt: null,
+    });
+
+    if (!(db && typeof (db as any).runTransaction === "function")) {
+      const err: any = new Error(
+        "KOT reconciliation requires transactional storage — refusing to re-queue an ambiguous KOT without a race-safe re-read."
+      );
+      err.statusCode = 503;
+      err.code = "TRANSACTION_UNAVAILABLE";
+      throw err;
+    }
+
+    const outcome: any = await (db as any).runTransaction(async (tx: any) => {
+      const fresh = await tx.get(orderDoc.ref);
+      const d = (fresh.exists ? fresh.data() : undefined) as any;
+      if (!d) return { missing: true as const };
+      await assertOrderBranchAccess(caller, d);
+      // A concurrent `printed` that landed first is a conflicting terminal
+      // decision — refuse rather than overwriting it back to pending_retry.
+      const txConflict = conflictingResolution(d);
+      if (txConflict) return { conflictRecorded: txConflict };
+      // A concurrent acceptance that landed first is POS truth: the ticket
+      // exists, so re-queueing would let the worker POST a second KOT.
+      if (d.petpoojaOrderId) return { alreadyRegistered: true as const };
+      if (d.petpoojaAcceptedNoId === true) return { alreadyAcceptedNoId: true as const };
+      if (!resolvable(d)) return { notParked: true as const, recorded: d.petpoojaResolution };
+      tx.set(orderDoc.ref, retryFields(d), { merge: true });
+      return { claimed: true as const, generation: acceptanceGenerationOf(d) };
+    });
+
+    if (outcome?.missing) throw new Error(`Order ${orderId} does not exist`);
+    if (outcome?.conflictRecorded) throw conflictError(outcome.conflictRecorded);
+    if (outcome?.alreadyRegistered) {
+      throw new Error(
+        `Order ${orderId} carries a POS order id — the ticket is already registered; confirm it as printed instead of retrying`
+      );
+    }
+    if (outcome?.alreadyAcceptedNoId) {
+      throw new Error(
+        `Order ${orderId} was already accepted by the POS without an id — it cannot now be resolved as "retry"; confirm it as printed instead`
+      );
+    }
+    if (outcome?.notParked) {
+      // The same decision landing first is an idempotent replay, not a write.
+      if (outcome.recorded === resolution) {
+        return {
+          resolved: "retry",
+          orderId,
+          pushed: false,
+          reused: true,
+          acceptanceGeneration: acceptanceGenerationOf(order),
+          ...(idempotencyToken ? { idempotencyToken } : {}),
+        };
+      }
+      if (outcome.recorded) throw conflictError(outcome.recorded);
+      throw new Error(`Order ${orderId} is not parked for reconciliation — nothing to resolve`);
+    }
     return {
       resolved: "retry",
       orderId,
       // The deliberate push is handed to the single-push worker lane, so this
       // call itself sent nothing.
       pushed: false,
-      acceptanceGeneration: acceptanceGenerationOf(order),
+      acceptanceGeneration: outcome?.generation ?? acceptanceGenerationOf(order),
       ...(idempotencyToken ? { idempotencyToken } : {}),
     };
   }
@@ -2310,7 +3190,7 @@ async function resolvePetpoojaKotAmbiguityInternal(
               },
               { merge: true }
             );
-            return { claimed: true as const };
+            return { claimed: true as const, generation: acceptanceGenerationOf(d) };
           })
         : { noTransaction: true as const };
 
@@ -2363,9 +3243,22 @@ async function resolvePetpoojaKotAmbiguityInternal(
     // `accepted_unconfirmed` once more. Read-back only; nothing is written when
     // the push did not produce a new acceptance (a genuinely new failure).
     let covered = resolvedGenerationOf(order);
+    // Explicit outcome for the caller (#29): `pushed` alone cannot distinguish
+    // "our POST was accepted" from a dedupe/busy/failure answer, so `reused`
+    // must not be derived as `!pushed` (a failed push reported as a reuse —
+    // Partner then tells staff "already settled" for a ticket that never
+    // landed). Record whether an acceptance is on the row after the push, and
+    // report `reused` only when the push was answered from an acceptance that
+    // already existed at claim time (no new acceptance generation).
+    const consumedGeneration =
+      outcome?.generation ?? acceptanceGenerationOf(order);
+    let recordedAcceptance = false;
+    let acceptedGenerationAfter = -1;
     try {
       const fresh = await orderDoc.ref.get();
       const after = (fresh.exists ? fresh.data() : undefined) as any;
+      recordedAcceptance = hasPosAcceptance(after);
+      acceptedGenerationAfter = acceptanceGenerationOf(after);
       const committed = resolvedGenerationOf(after);
       if (committed > covered) covered = committed;
       const currentAccepted = acceptanceGenerationOf(after);
@@ -2395,7 +3288,12 @@ async function resolvePetpoojaKotAmbiguityInternal(
       resolved: "retry",
       orderId,
       pushed,
-      reused: !pushed,
+      recorded: recordedAcceptance,
+      reused:
+        !!pushed &&
+        recordedAcceptance &&
+        acceptedGenerationAfter >= 0 &&
+        acceptedGenerationAfter <= consumedGeneration,
       acceptanceGeneration: covered,
       ...(idempotencyToken ? { idempotencyToken } : {}),
     };
@@ -2534,6 +3432,61 @@ function kotIdempotencyAcceptanceFields(key: string | null): Record<string, any>
   };
 }
 
+/**
+ * Durably queue an order for the POS retry worker when a push attempt wrote
+ * nothing (failed claim transaction, disabled bridge thrown before the
+ * claim, a caller catching the throw). Transactional when the datastore
+ * supports it: the fresh snapshot decides via the ONE shared guarded helper
+ * (`posSyncQueueFields`), so a row already owned by a recorded acceptance,
+ * a reconciliation park, an in-flight `processing` claim, or a dead-letter
+ * is never overwritten — and a terminal order is never queued. Returns
+ * whether a `pending_retry` stamp is on the order afterwards (an order
+ * already `pending_retry` counts: the stamp is re-written idempotently).
+ * Total by design: it never throws into a payment/status path that has
+ * already succeeded, it just reports `false`.
+ */
+export async function queueOrderForPetpoojaRetry(
+  orderId: string,
+  caller?: StaffCaller
+): Promise<boolean> {
+  try {
+    if (!db || typeof db.collection !== "function") return false;
+    const orderRef = db.collection("orders").doc(orderId);
+    // Kitchen admission is enforced HERE, on the fresh snapshot, for every
+    // caller: a row that enters `pending_retry` will be pushed by the
+    // caller-less scheduler, so an unpaid order queued during a disabled
+    // bridge / failed claim must never acquire the stamp. Caller-present
+    // (manual staff) queues use the strict manual predicate; server lanes
+    // (no caller) use the queue predicate (manual + legacy-capture carve-out).
+    const admitted = (data: any): boolean =>
+      caller
+        ? isKitchenAdmittedForManualKotPush(data)
+        : isKitchenAdmittedForKotQueue(data);
+    if (typeof (db as any).runTransaction === "function") {
+      return await (db as any).runTransaction(async (tx: any) => {
+        const fresh = await tx.get(orderRef);
+        const data = (fresh.exists ? fresh.data() : undefined) as any;
+        if (!data || isCancelledOrTerminal(data)) return false;
+        if (!admitted(data)) return false;
+        const fields = posSyncQueueFields(data);
+        if (Object.keys(fields).length === 0) return false;
+        tx.set(orderRef, fields, { merge: true });
+        return true;
+      });
+    }
+    const snap = await orderRef.get();
+    const data = (snap?.exists ? snap.data() : undefined) as any;
+    if (!data || isCancelledOrTerminal(data)) return false;
+    if (!admitted(data)) return false;
+    const fields = posSyncQueueFields(data);
+    if (Object.keys(fields).length === 0) return false;
+    await orderRef.set(fields, { merge: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function pushOrderToPetpooja(
   orderId: string,
   caller?: StaffCaller,
@@ -2668,7 +3621,16 @@ export async function pushOrderToPetpooja(
   };
 
   if (db && typeof (db as any).runTransaction === "function") {
-    let claim: "claimed" | "dup" | "busy" | "gone" | "blocked" | "parked" | "retired" | "terminal";
+    let claim:
+      | "claimed"
+      | "dup"
+      | "busy"
+      | "gone"
+      | "blocked"
+      | "parked"
+      | "retired"
+      | "terminal"
+      | "notAdmitted";
     try {
       claim = await (db as any).runTransaction(async (tx: any) => {
         const fresh = await tx.get(orderDoc.ref);
@@ -2683,6 +3645,17 @@ export async function pushOrderToPetpooja(
         // its outcome, never POST a second KOT. Both accepted shapes count.
         // Acceptance is PROVEN, so it outranks any stale send claim below.
         if (data.petpoojaOrderId || data.petpoojaAcceptedNoId) return "dup";
+        // Manual-push kitchen admission (#7) BEFORE any write-producing
+        // branch below (unresolved-claim park, terminal retirement): a staff
+        // caller must not cause ANY state write on an order with no
+        // server-confirmed payment or staff acceptance. A lazy-loaded unpaid
+        // order carrying a stale claim must not be parked by this call — it
+        // stays untouched so a later payment confirm queues normally. Refused
+        // with NO write at all. Server lanes (no caller) were admitted
+        // upstream; see `isKitchenAdmittedForManualKotPush`.
+        if (caller && !isKitchenAdmittedForManualKotPush(data)) {
+          return "notAdmitted";
+        }
         // Astra F2: a prior send claim can only be honoured or parked — never
         // silently renewed.
         const decision = classifyPushClaim(data, Date.now(), PUSH_CLAIM_TTL_MS);
@@ -2730,10 +3703,31 @@ export async function pushOrderToPetpooja(
         return "claimed";
       });
     } catch (err: any) {
+      // Nothing was claimed, sent or written by the failed transaction.
+      // Attempt the durable queue once (a contention-aborted claim often
+      // lets this fresh transaction through), then surface a typed
+      // retryable error instead of a silent `false` callers mislogged as
+      // "the retry worker owns it". `queuedForRetry` makes the outcome
+      // honest: `true` only when a guarded `pending_retry` stamp is on the
+      // order; `false` when acceptance/park/processing/terminal state (or a
+      // vanished order) already owns the row — the scheduler's thrown-push
+      // release is the existing failure path for its `processing` claim.
+      const queuedForRetry = await queueOrderForPetpoojaRetry(orderId, caller);
       console.warn(
-        `[Petpooja KOT Push] claim transaction failed for order ${orderId} — skipping push:`,
+        `[Petpooja KOT Push] claim transaction failed for order ${orderId} — ${
+          queuedForRetry
+            ? "order durably queued pending_retry for the retry worker"
+            : "order NOT queued by this attempt (no retry state written)"
+        }:`,
         err?.message || err
       );
+      throw new PetpoojaClaimUnavailableError(orderId, err, queuedForRetry);
+    }
+    if (claim === "notAdmitted") {
+      // Typed 409, and still no write: `acceptanceBaseOrder` is the fresh
+      // snapshot the claim transaction just read, so the refusal is decided
+      // on exactly the state that refused the claim.
+      assertKitchenAdmittedForManualKotPush(acceptanceBaseOrder);
       return false;
     }
     if (claim === "blocked") {
@@ -2812,6 +3806,9 @@ export async function pushOrderToPetpooja(
       );
       return false;
     }
+    // Same manual-push admission as the transactional claim, on the fresh
+    // read: refused without mutation (typed 409 from the assert).
+    if (caller) assertKitchenAdmittedForManualKotPush(freshData);
     const decision = classifyPushClaim(freshData, Date.now(), PUSH_CLAIM_TTL_MS);
     if (decision === "unresolved") {
       console.warn(
@@ -2858,16 +3855,31 @@ export async function pushOrderToPetpooja(
       }
     }
 
-    const petpoojaConfig = getPetpoojaConfig();
+    // #2: missing vendor URL configuration is deterministic and pre-POST.
+    // Wrap the client's plain refusal (its file is out of this lane) into the
+    // typed structural block so the catch parks `blocked_configuration`
+    // without a retry burn or message-text matching.
+    let petpoojaConfig: ReturnType<typeof getPetpoojaConfig>;
+    try {
+      petpoojaConfig = getPetpoojaConfig("order");
+    } catch (configErr: any) {
+      throw new PetpoojaKotBlockedError(
+        "petpoojaConfig",
+        `Petpooja client configuration unavailable — ${String(configErr?.message || configErr)}`,
+        503
+      );
+    }
 
     // SEC-11: resID lives in `branch_secrets/{branchId}` (brand-only) since the
-    // branch document is readable by every operator role. `branches` is still
-    // consulted as the legacy fallback until the migration is applied.
+    // branch document is readable by every operator role. The ONLY legacy
+    // read is inside `loadBranchSecrets` itself (non-strict mode, alerted);
+    // in strict mode a `branches.petpoojaStoreId`-only outlet refuses here
+    // instead of silently binding through the staff-readable field.
     // Fail-closed: resID must come from the linked outlet only.
     // Fallback chains (branch.id, order.branchId, order.store.*) could send
     // KOT to the wrong outlet — fail instead of guessing.
     const secrets = branchId ? await loadBranchSecrets(branchId) : null;
-    const resId = secrets?.petpoojaStoreId || branchData?.petpoojaStoreId;
+    const resId = secrets?.petpoojaStoreId || "";
     if (!resId) {
       await captureErrorSnapshot({
         source: "petpooja",
@@ -2876,9 +3888,14 @@ export async function pushOrderToPetpooja(
         orderId,
         branchId,
       });
-      const err: any = new Error("Branch Petpooja Store ID not configured — cannot push KOT");
-      err.statusCode = 503;
-      throw err;
+      // #2: an unlinked outlet is deterministic pre-POST configuration —
+      // typed structural block (503 kept for direct callers), parked
+      // `blocked_configuration` with no retry burn, no POST to a guessed outlet.
+      throw new PetpoojaKotBlockedError(
+        "Restaurant.details.restID",
+        "Branch Petpooja Store ID not configured — cannot push KOT to an unlinked outlet",
+        503
+      );
     }
 
     // B02: never build a KOT/COD payload from client-authored totals. Resolve
@@ -2952,7 +3969,9 @@ export async function pushOrderToPetpooja(
     // The KOT total may legitimately differ from the customer grandTotal by
     // the delivery fee this push re-binds (R6b): a COD order prices the quote
     // at push time, and a takeaway relays no delivery charge even if one was
-    // stored. Anything ELSE is a real mismatch. Charge GST is 0 in our engine.
+    // stored. Anything ELSE is a real mismatch. The exclusive-GST model
+    // (foodGst + packagingGst) is included in both the KOT total and the
+    // stamped grandTotal, so it reconciles here without adjustment.
     const relayedDeliveryFeePaise = Math.round(
       Number(payloadOrderInfo?.Order?.details?.delivery_charges) * 100
     );
@@ -2960,20 +3979,25 @@ export async function pushOrderToPetpooja(
       Math.round(Number(pricedOrder?.pricing?.deliveryFee) * 100) || 0;
     const expectedKotTotalPaise =
       customerTotalPaise - pricedDeliveryFeePaise + relayedDeliveryFeePaise;
+    // #1: a reconciled ₹0 order is REAL (100% coupon): resolved == expected
+    // == 0 pushes with total/collect_cash 0.00. Zero alone is not broken —
+    // only a non-finite, negative, or MISMATCHED total is. (An item-less ₹0
+    // order never reaches here: the formatter/ensure path blocks it above.)
     if (
-      Number.isFinite(resolvedTotalPaise) &&
-      Number.isFinite(expectedKotTotalPaise) &&
-      resolvedTotalPaise !== expectedKotTotalPaise
+      !Number.isFinite(resolvedTotalPaise) ||
+      !Number.isFinite(expectedKotTotalPaise) ||
+      resolvedTotalPaise < 0 ||
+      expectedKotTotalPaise < 0
     ) {
       throw new PetpoojaKotBlockedError(
         "Order.details.total",
-        `KOT total ${(resolvedTotalPaise / 100).toFixed(2)} does not reconcile to the customer grandTotal ${(customerTotalPaise / 100).toFixed(2)} (expected ${(expectedKotTotalPaise / 100).toFixed(2)} after the ${(relayedDeliveryFeePaise / 100).toFixed(2)} relayed delivery charge vs ${(pricedDeliveryFeePaise / 100).toFixed(2)} already priced) — on COD the printed collect_cash would be wrong`
+        `resolved KOT total is ${Number.isFinite(resolvedTotalPaise) ? (resolvedTotalPaise / 100).toFixed(2) : String(payloadOrderInfo?.Order?.details?.total)} (expected ${Number.isFinite(expectedKotTotalPaise) ? (expectedKotTotalPaise / 100).toFixed(2) : "non-finite"}) — pricing data missing or invalid upstream`
       );
     }
-    if (!(resolvedTotalPaise > 0)) {
+    if (resolvedTotalPaise !== expectedKotTotalPaise) {
       throw new PetpoojaKotBlockedError(
         "Order.details.total",
-        `resolved KOT total is ${Number.isFinite(resolvedTotalPaise) ? (resolvedTotalPaise / 100).toFixed(2) : String(payloadOrderInfo?.Order?.details?.total)} — pricing data missing upstream`
+        `KOT total ${(resolvedTotalPaise / 100).toFixed(2)} does not reconcile to the customer grandTotal ${(customerTotalPaise / 100).toFixed(2)} (expected ${(expectedKotTotalPaise / 100).toFixed(2)} after the ${(relayedDeliveryFeePaise / 100).toFixed(2)} relayed delivery charge vs ${(pricedDeliveryFeePaise / 100).toFixed(2)} already priced) — on COD the printed collect_cash would be wrong`
       );
     }
     if (
@@ -3002,6 +4026,9 @@ export async function pushOrderToPetpooja(
             method: "POST",
             // Loop: hung gateway held the function until platform timeout.
             signal: AbortSignal.timeout(15_000),
+            // #23: credentials ride in headers/body — never follow a redirect
+            // (fetch would replay them to the redirect target).
+            redirect: "error",
       headers: {
         "Content-Type": "application/json",
         // Headers used by the tested sandbox relay (all five scenarios
@@ -3251,8 +4278,17 @@ export async function pushOrderToPetpooja(
     // mapping will not fix itself. Park it for an operator instead of feeding
     // the retry worker a guaranteed failure. PAY-16: an option that is not on
     // the menu is the same class (the kitchen cannot cook an unknown add-on).
+    //
+    // #2: the same class covers every deterministic PRE-POST refusal, recognised
+    // structurally — never by message text: `PetpoojaStructuralError` (incl.
+    // `PetpoojaKotBlockedError`), the typed `BlockedConfigurationError` family
+    // from financials/taxAmounts, and the pricing engine's deterministic
+    // input/config codes thrown while repricing in `ensure…Pricing` (its 503
+    // outage codes stay retryable and are deliberately NOT in this set).
+    // All of these park `blocked_configuration` below with the retry count
+    // untouched (`classifyKotFailure` also classes them `never_sent`).
     const structural =
-      err instanceof PetpoojaStructuralError
+      err instanceof PetpoojaStructuralError || isBlockedConfigurationError(err)
         ? err
         : ["ITEM_OPTION_UNVERIFIED", "ITEM_OPTION_REQUIRED", "ITEM_OPTION_LIMIT", "ITEM_OPTION_UNAVAILABLE"].includes(
               String(err?.code || "")
@@ -3263,7 +4299,23 @@ export async function pushOrderToPetpooja(
                 reason: String(err?.message || "order option could not be verified"),
               },
             ])
-          : null;
+          : [
+              "ITEM_PRICE_UNVERIFIED",
+              "ITEM_UNAVAILABLE",
+              "ORDER_TYPE_UNSUPPORTED",
+              "BRANCH_CONFIG_REQUIRED",
+              "BRANCH_CONFIG_INVALID",
+              "PACKAGING_FEE_INVALID",
+              "DELIVERY_FEE_REQUIRED",
+              "UNPRICEABLE",
+            ].includes(String(err?.code || ""))
+            ? new PetpoojaStructuralError([
+                {
+                  field: "OrderItem.details[].price",
+                  reason: String(err?.message || "order could not be priced from the catalog"),
+                },
+              ])
+            : null;
     const parkedStatus = structural ? "blocked_configuration" : "pending_retry";
     const fallbackRetry = structural ? (order.petpoojaRetryCount || 0) : (order.petpoojaRetryCount || 0) + 1;
     let retryForSnapshot = fallbackRetry;

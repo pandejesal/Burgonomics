@@ -130,16 +130,148 @@ function alertReadFailed(marker: string, key: string, payload: Record<string, un
   console.error(`[BranchSecrets] ${marker} ${JSON.stringify(payload)}`);
 }
 
+/**
+ * One stored-binding normalisation rule, mirroring the canonical rest-id
+ * normaliser (`normalizePetpoojaRestId`): a finite number stringifies
+ * (ops have stored numeric restaurant ids), a string trims, anything else
+ * is empty. Every reader of the binding (loader, status badge) must agree
+ * on this or a numeric-stored outlet resolves in one path and not another.
+ */
+export function normalizeOutletBindingValue(value: unknown): string {
+  if (typeof value === "number") return Number.isFinite(value) ? String(value).trim() : "";
+  if (typeof value === "string") return value.trim();
+  return "";
+}
+
+/**
+ * A transaction (or plain Firestore-like) reader: `get` accepts both a
+ * document reference and a query. Threading one through the uniqueness
+ * checks lets tx callers (store-status / resolve-store-write mirrors)
+ * verify a binding inside their transaction, so a concurrent bind makes
+ * Firestore retry instead of both writes passing the check.
+ */
+export interface OutletBindingReader {
+  get(reference: any): Promise<any>;
+}
+
+/**
+ * ALIAS SEMANTICS (explicit, shared by loader, status badge, reverse
+ * lookup and both mirrors — never re-derive this locally):
+ *
+ * The vendor addresses one outlet by TWO legitimately different forms:
+ * a purely numeric restaurant id (`135148`) and a letter-bearing
+ * alphanumeric sharing code (`dzk8i3gy`, `31z58ciw0h`). A pair holding
+ * one value of each form is therefore a legitimate ALIAS pair for the
+ * same outlet: outbound coalesces `petpoojaStoreId || petpoojaRestId`
+ * (store id wins), and reverse lookup matches either value.
+ *
+ * Two different values of the SAME form (both numeric, or both
+ * letter-bearing codes) can equally be a stale rotation survivor, so
+ * they remain a split-brain CONFLICT and fail closed. A letter-bearing
+ * pair such as `PP_SURAT_01` + `rest_surat_01` is same-form under this
+ * rule and is refused until ops reconcile it to one binding or a
+ * numeric/alphanumeric alias pair — widening the rule needs vendor
+ * evidence that letter-bearing codes come in two namespaces.
+ */
+export type OutletBindingForm = "numeric" | "alphanumeric" | "other" | "";
+
+export function outletBindingForm(value: unknown): OutletBindingForm {
+  const normalized = normalizeOutletBindingValue(value);
+  if (!normalized) return "";
+  if (/^\d+$/.test(normalized)) return "numeric";
+  if (/[A-Za-z]/.test(normalized)) return "alphanumeric";
+  return "other";
+}
+
+/** True when the two values are one numeric id + one sharing code. */
+export function isLegitimateOutletAliasPair(
+  storeIdValue: unknown,
+  restIdValue: unknown
+): boolean {
+  const storeId = normalizeOutletBindingValue(storeIdValue);
+  const restId = normalizeOutletBindingValue(restIdValue);
+  if (!storeId || !restId || storeId === restId) return false;
+  const forms = new Set([outletBindingForm(storeId), outletBindingForm(restId)]);
+  return forms.size === 2 && forms.has("numeric") && forms.has("alphanumeric");
+}
+
+/** Pair-level conflict: both present, different, and not an alias pair. */
+export function isConflictingOutletBindingPair(
+  storeIdValue: unknown,
+  restIdValue: unknown
+): boolean {
+  const storeId = normalizeOutletBindingValue(storeIdValue);
+  const restId = normalizeOutletBindingValue(restIdValue);
+  return Boolean(
+    storeId && restId && storeId !== restId && !isLegitimateOutletAliasPair(storeId, restId)
+  );
+}
+
+/**
+ * True when a document carries BOTH outlet fields with conflicting
+ * values (see the alias rule above). That is the split-brain shape the
+ * canonicalisation must refuse rather than guess at: either field could
+ * be the stale binding left behind by a rotation, and picking one
+ * silently routes KOT/cancel/menu traffic to whichever outlet that
+ * field names.
+ */
+export function hasConflictingOutletBinding(data: any): boolean {
+  if (!data || typeof data !== "object") return false;
+  return isConflictingOutletBindingPair(data.petpoojaStoreId, data.petpoojaRestId);
+}
+
+/**
+ * Query values for one normalised binding. Firestore equality is
+ * type-sensitive and ops have stored numeric outlet ids, so an
+ * integer-like wanted value must be queried as BOTH the string and the
+ * number or numeric-stored bindings stay invisible to reverse lookup
+ * and to the cross-branch uniqueness guard.
+ */
+export function outletBindingQueryValues(wanted: string): Array<string | number> {
+  const normalized = normalizeOutletBindingValue(wanted);
+  if (/^-?\d+$/.test(normalized)) {
+    const numeric = Number(normalized);
+    if (Number.isSafeInteger(numeric)) return [normalized, numeric];
+  }
+  return [normalized];
+}
+
+function canonicalNumericString(value: string): string {
+  try {
+    return String(BigInt(value));
+  } catch {
+    return value;
+  }
+}
+
+/** Stored-value match tolerant of string-vs-numeric storage of one id. */
+export function outletBindingValueMatches(stored: string, wanted: string): boolean {
+  if (!stored || !wanted) return false;
+  if (stored === wanted) return true;
+  return (
+    /^-?\d+$/.test(stored) &&
+    /^-?\d+$/.test(wanted) &&
+    canonicalNumericString(stored) === canonicalNumericString(wanted)
+  );
+}
+
 function normalise(data: any): BranchSecrets {
   if (!data || typeof data !== "object") return { ...EMPTY };
-  const storeId =
-    typeof data.petpoojaStoreId === "string" ? data.petpoojaStoreId.trim() : "";
+  const storeId = normalizeOutletBindingValue(data.petpoojaStoreId);
+  const restId = normalizeOutletBindingValue(data.petpoojaRestId);
+  // Canonicalisation (#4a): the store mirror historically wrote ONLY
+  // `petpoojaRestId` onto `branch_secrets`, while every outbound reader
+  // requires `petpoojaStoreId` — a storefront-linked outlet then resolved
+  // inbound but failed outbound as "no linked outlet". Coalesce
+  // `petpoojaStoreId || petpoojaRestId` (store id wins for an alias pair)
+  // so a restId-only canonical doc is a valid binding. When BOTH fields
+  // are present, differ, and are NOT a numeric/alphanumeric alias pair,
+  // refuse: the coalesced store id stays empty and the loader alerts +
+  // fails closed instead of guessing which outlet is current.
+  const conflicting = isConflictingOutletBindingPair(storeId, restId);
   return {
-    petpoojaStoreId: storeId,
-    petpoojaRestId:
-      typeof data.petpoojaRestId === "string" && data.petpoojaRestId
-        ? data.petpoojaRestId
-        : null,
+    petpoojaStoreId: conflicting ? "" : storeId || restId,
+    petpoojaRestId: restId ? restId : null,
     petpooja:
       data.petpooja && typeof data.petpooja === "object" ? (data.petpooja as any) : null,
     restIDs: Array.isArray(data.restIDs) ? (data.restIDs as unknown[]) : null,
@@ -150,6 +282,123 @@ function normalise(data: any): BranchSecrets {
 function hasAnySecret(data: any): boolean {
   if (!data || typeof data !== "object") return false;
   return BRANCH_SECRET_FIELDS.some((key) => key in data);
+}
+
+/** A loader read that FAILED (as opposed to a definitive missing/empty doc). */
+export interface BranchSecretsReadFailure {
+  kind: "canonical_read_failed" | "legacy_read_failed";
+  collection: "branch_secrets" | "branches";
+  /** Safe Firestore error code only — never a raw error message/doc value. */
+  code: string;
+}
+
+/**
+ * Typed loader outcome for callers that MUST distinguish a transient read
+ * failure from a definitive "not linked" answer. The legacy `loadBranchSecrets`
+ * API keeps its historical fail-safe shape (empty/legacy fallback) for every
+ * existing caller; this outcome wrapper is additive and exposes the read
+ * failure instead of swallowing it as an unlinked outlet.
+ *
+ * `ok: true` means the read(s) completed: either a binding was found, or the
+ * documents definitively carry no binding / a conflicting binding was refused
+ * (`conflictingBinding: true`). `ok: false` means at least one read threw
+ * transiently and the answer is unknown — callers should retry, not record a
+ * terminal configuration block.
+ */
+export type BranchSecretsLoadOutcome =
+  | {
+      ok: true;
+      secrets: BranchSecrets;
+      source: BranchSecrets["source"];
+      conflictingBinding: boolean;
+    }
+  | {
+      ok: false;
+      reason: "read_failed";
+      failures: BranchSecretsReadFailure[];
+      code: string;
+      collection: "branch_secrets" | "branches";
+    };
+
+interface BranchSecretsDetailedRead {
+  secrets: BranchSecrets;
+  failures: BranchSecretsReadFailure[];
+  conflictingBinding: boolean;
+}
+
+async function readBranchSecretsDetailed(branchId: string): Promise<BranchSecretsDetailedRead> {
+  if (!branchId || typeof branchId !== "string") {
+    return { secrets: { ...EMPTY }, failures: [], conflictingBinding: false };
+  }
+  const strict = isBranchSecretsStrict();
+  const failures: BranchSecretsReadFailure[] = [];
+
+  try {
+    const snap = await db.collection(BRANCH_SECRETS).doc(branchId).get();
+    if (snap?.exists) {
+      const data = snap.data();
+      const parsed = normalise(data);
+      if (parsed.petpoojaStoreId) {
+        return {
+          secrets: { ...parsed, source: "branch_secrets" },
+          failures: [],
+          conflictingBinding: false,
+        };
+      }
+      if (hasConflictingOutletBinding(data)) {
+        // Split-brain canonical doc: both fields present with conflicting
+        // (same-form differing) values. Refuse outright — falling through to the legacy copy (the likely
+        // source of one of the two values) could still pick the stale
+        // outlet. No identifier value is ever logged.
+        alertReadFailed("conflicting-outlet-binding", branchId, { branchId });
+        return { secrets: { ...EMPTY }, failures: [], conflictingBinding: true };
+      }
+      // Present but empty: still the canonical doc; fall through to legacy so a
+      // half-written mirror cannot unlink a live outlet (strict mode excepted).
+    }
+  } catch (err: unknown) {
+    const code = errorCode(err);
+    alertReadFailed("canonical-read-failed", branchId, { branchId, code });
+    failures.push({ kind: "canonical_read_failed", collection: "branch_secrets", code });
+  }
+
+  if (strict) {
+    // Canonical only: no legacy read, and an empty canonical doc is NOT a hit.
+    alertLegacy(branchId, true);
+    return { secrets: { ...EMPTY }, failures, conflictingBinding: false };
+  }
+
+  try {
+    const snap = await db.collection("branches").doc(branchId).get();
+    const data = snap?.exists ? snap.data() : null;
+    if (!hasAnySecret(data)) {
+      return { secrets: { ...EMPTY }, failures, conflictingBinding: false };
+    }
+    alertLegacy(branchId, false);
+    if (hasConflictingOutletBinding(data)) {
+      // Same split-brain refusal on the legacy copy: never guess which of
+      // the two conflicting fields is the live outlet.
+      alertReadFailed("conflicting-outlet-binding", branchId, { branchId });
+      return { secrets: { ...EMPTY }, failures, conflictingBinding: true };
+    }
+    const parsed = normalise(data);
+    return {
+      secrets: parsed.petpoojaStoreId ? { ...parsed, source: "branches_legacy" } : { ...EMPTY },
+      // Review #2: a USABLE legacy binding is a completed lookup, not a
+      // failure. The canonical read may have thrown transiently, but the
+      // legacy fallback answered definitively — keeping that failure would
+      // make `loadBranchSecretsOutcome` discard a perfectly usable binding
+      // as `ok:false`. Failures are retained only when no usable binding
+      // was found anywhere (the answer really is unknown).
+      failures: parsed.petpoojaStoreId ? [] : failures,
+      conflictingBinding: false,
+    };
+  } catch (err: unknown) {
+    const code = errorCode(err);
+    alertReadFailed("legacy-read-failed", branchId, { branchId, code });
+    failures.push({ kind: "legacy_read_failed", collection: "branches", code });
+    return { secrets: { ...EMPTY }, failures, conflictingBinding: false };
+  }
 }
 
 /**
@@ -163,38 +412,44 @@ function hasAnySecret(data: any): boolean {
  * a missing, empty or failed canonical read stays `source: "none"`.
  */
 export async function loadBranchSecrets(branchId: string): Promise<BranchSecrets> {
-  if (!branchId || typeof branchId !== "string") return { ...EMPTY };
-  const strict = isBranchSecretsStrict();
+  return (await readBranchSecretsDetailed(branchId)).secrets;
+}
 
-  try {
-    const snap = await db.collection(BRANCH_SECRETS).doc(branchId).get();
-    if (snap?.exists) {
-      const parsed = normalise(snap.data());
-      if (parsed.petpoojaStoreId) return { ...parsed, source: "branch_secrets" };
-      // Present but empty: still the canonical doc; fall through to legacy so a
-      // half-written mirror cannot unlink a live outlet (strict mode excepted).
-    }
-  } catch (err: unknown) {
-    alertReadFailed("canonical-read-failed", branchId, { branchId, code: errorCode(err) });
+/**
+ * Typed-outcome variant of {@link loadBranchSecrets}. Preserves the exact
+ * read order, conflict refusal and throttled alerts, but returns `ok: false`
+ * when a Firestore read failed instead of collapsing that failure into an
+ * "unlinked outlet" answer. Any completed read — including definitive missing
+ * or conflicting binding — returns `ok: true`.
+ */
+export async function loadBranchSecretsOutcome(
+  branchId: string
+): Promise<BranchSecretsLoadOutcome> {
+  if (!branchId || typeof branchId !== "string") {
+    return {
+      ok: true,
+      secrets: { ...EMPTY },
+      source: "none",
+      conflictingBinding: false,
+    };
   }
-
-  if (strict) {
-    // Canonical only: no legacy read, and an empty canonical doc is NOT a hit.
-    alertLegacy(branchId, true);
-    return { ...EMPTY };
+  const detailed = await readBranchSecretsDetailed(branchId);
+  if (detailed.failures.length > 0) {
+    const first = detailed.failures[0];
+    return {
+      ok: false,
+      reason: "read_failed",
+      failures: detailed.failures,
+      code: first.code,
+      collection: first.collection,
+    };
   }
-
-  try {
-    const snap = await db.collection("branches").doc(branchId).get();
-    const data = snap?.exists ? snap.data() : null;
-    if (!hasAnySecret(data)) return { ...EMPTY };
-    alertLegacy(branchId, false);
-    const parsed = normalise(data);
-    return parsed.petpoojaStoreId ? { ...parsed, source: "branches_legacy" } : { ...EMPTY };
-  } catch (err: unknown) {
-    alertReadFailed("legacy-read-failed", branchId, { branchId, code: errorCode(err) });
-    return { ...EMPTY };
-  }
+  return {
+    ok: true,
+    secrets: detailed.secrets,
+    source: detailed.secrets.source,
+    conflictingBinding: detailed.conflictingBinding,
+  };
 }
 
 /** Just the outlet binding every KOT/cancel/menu path needs. */
@@ -203,22 +458,36 @@ export async function loadPetpoojaStoreId(branchId: string): Promise<string> {
 }
 
 /**
- * Distinct branch ids carrying `wanted` in one collection, ordered by
- * `branchId` and capped at 2. Callers only need none / exactly one /
- * ambiguous, and the cap makes ambiguity detectable without a collection
- * scan. Ordering plus the ambiguity refusal replaces the old arbitrary
- * `limit(1)` pick, whose winner depended on Firestore's return order.
+ * Distinct branch ids carrying `wanted` in one collection, capped at 2 per
+ * query shape. Callers only need none / exactly one / ambiguous, and the cap
+ * makes ambiguity detectable without a collection scan. The ambiguity
+ * refusal replaces the old arbitrary `limit(1)` pick, whose winner depended
+ * on Firestore's return order.
  *
  * `orderBy("branchId")` silently excludes documents that lack the field
  * (legacy `branches` docs, hand-created secret docs) and needs a composite
- * index in production, so an empty or failed ordered read falls back to the
- * unordered query. The outcome stays deterministic either way: one distinct
- * id resolves, more than one refuses, zero resolves to nothing.
+ * index in production — so the ordered result ALONE can hide a duplicate
+ * binding behind a branchId-less document and resolve to an arbitrary
+ * branch. Both shapes are therefore always run and UNIONED: a duplicate in
+ * either shape is seen, deduped by branch id, and refused as ambiguous.
+ * One distinct id resolves, more than one refuses, zero resolves to
+ * nothing. A failed shape falls back to the other shape's result; both
+ * failing propagates the error so callers fail closed.
+ *
+ * An integer-like wanted value is queried in BOTH string and numeric
+ * form (`outletBindingQueryValues`) because Firestore equality is
+ * type-sensitive and numeric-stored bindings exist. When `reader` is
+ * supplied (a transaction), every query runs through it so the check
+ * is part of the caller's transaction.
  */
 async function branchIdsByPetpoojaStoreId(
   collection: string,
-  wanted: string
+  wantedInput: unknown,
+  reader?: OutletBindingReader
 ): Promise<string[]> {
+  const wanted = normalizeOutletBindingValue(wantedInput);
+  if (!wanted) return [];
+  const queryValues = outletBindingQueryValues(wanted);
   const col = db.collection(collection) as any;
   if (typeof col?.where !== "function") return [];
 
@@ -227,18 +496,18 @@ async function branchIdsByPetpoojaStoreId(
   // `restID`. Match both fields so the same outlet resolves regardless of
   // which form the vendor sends; the uniqueness guard below must see both.
   const runField = async (field: "petpoojaStoreId" | "petpoojaRestId"): Promise<string[]> => {
-    const run = async (ordered: boolean): Promise<string[]> => {
+    const run = async (ordered: boolean, queryValue: string | number): Promise<string[]> => {
       // The two field queries are spelled out literally, one per field: the
       // deploy preflight (scripts/verify-firestore-indexes.mjs) reads literal
       // `.where(...).orderBy(...)` pairs, and a variable field hides both
       // shapes from it. Behaviour is identical to the former loop.
       let query: any =
         field === "petpoojaStoreId"
-          ? col.where("petpoojaStoreId", "==", wanted)
-          : col.where("petpoojaRestId", "==", wanted);
+          ? col.where("petpoojaStoreId", "==", queryValue)
+          : col.where("petpoojaRestId", "==", queryValue);
       if (ordered && typeof query?.orderBy === "function") query = query.orderBy("branchId");
       if (typeof query?.limit === "function") query = query.limit(2);
-      const snap = await query.get();
+      const snap = reader ? await reader.get(query) : await query.get();
       const found = new Set<string>();
       for (const doc of snap?.docs || []) {
         let data: any = null;
@@ -249,7 +518,10 @@ async function branchIdsByPetpoojaStoreId(
         }
         // Trust the where clause, but re-check when the doc carries the field:
         // a snapshot double that ignores the filter must not invent a match.
-        if (data && typeof data[field] === "string" && data[field].trim() !== wanted) {
+        // The re-check normalises first, so a numeric-stored id matches the
+        // string wanted form (and vice versa) instead of being discarded.
+        const storedValue = data ? normalizeOutletBindingValue(data[field]) : "";
+        if (storedValue && !outletBindingValueMatches(storedValue, wanted)) {
           continue;
         }
         const id =
@@ -262,14 +534,35 @@ async function branchIdsByPetpoojaStoreId(
       }
       return [...found].sort((a, b) => a.localeCompare(b));
     };
-    let orderedIds: string[];
+    // Union ordered + unordered (see the docblock): the ordered shape
+    // excludes branchId-less docs, so stopping at a non-empty ordered
+    // result would hide a duplicate binding carried by such a doc. Each
+    // shape also unions the string and numeric query forms, so a
+    // duplicate split across storage types is still seen as ambiguous.
+    const runShape = async (ordered: boolean): Promise<string[]> => {
+      const shapeIds = new Set<string>();
+      for (const queryValue of queryValues) {
+        for (const id of await run(ordered, queryValue)) shapeIds.add(id);
+      }
+      return [...shapeIds].sort((a, b) => a.localeCompare(b));
+    };
+    let orderedIds: string[] = [];
+    let orderedFailed = false;
     try {
-      orderedIds = await run(true);
+      orderedIds = await runShape(true);
     } catch {
-      return run(false);
+      orderedFailed = true;
     }
-    if (orderedIds.length > 0) return orderedIds;
-    return run(false);
+    let unorderedIds: string[];
+    try {
+      unorderedIds = await runShape(false);
+    } catch (err) {
+      if (orderedFailed) throw err;
+      return [...new Set(orderedIds)].sort((a, b) => a.localeCompare(b));
+    }
+    return [...new Set([...orderedIds, ...unorderedIds])].sort((a, b) =>
+      a.localeCompare(b)
+    );
   };
 
   const ids = new Set<string>();
@@ -292,13 +585,17 @@ async function branchIdsByPetpoojaStoreId(
  */
 export async function assertPetpoojaStoreIdAvailableForBranch(
   branchId: string,
-  petpoojaStoreId: unknown
+  petpoojaStoreId: unknown,
+  reader?: OutletBindingReader
 ): Promise<void> {
-  const wanted = typeof petpoojaStoreId === "string" ? petpoojaStoreId.trim() : "";
+  // Shared normalisation: a numeric outlet id is a real binding to check,
+  // never an early-return skip (string-only handling made numeric-stored
+  // duplicates invisible to this guard).
+  const wanted = normalizeOutletBindingValue(petpoojaStoreId);
   if (!wanted) return;
   let ids: string[];
   try {
-    ids = await branchIdsByPetpoojaStoreId(BRANCH_SECRETS, wanted);
+    ids = await branchIdsByPetpoojaStoreId(BRANCH_SECRETS, wanted, reader);
   } catch (err: unknown) {
     throw new Error(
       `Cannot verify Petpooja store ID uniqueness for branch ${branchId} (${errorCode(err)}) — refusing to write branch_secrets until the check succeeds.`
@@ -319,25 +616,78 @@ export async function assertPetpoojaStoreIdAvailableForBranch(
  * migration is unapplied. Strict mode queries `branch_secrets` only — the
  * restID itself is a credential and is never written to a log.
  *
- * Deterministic: ordered by `branchId`, capped at 2, and REFUSED (null) when
- * more than one branch carries the id instead of returning an arbitrary
- * first match. A canonical ambiguity does not fall through to legacy either:
- * the binding is corrupt and guessing is the failure this lookup must avoid.
+ * Deterministic: ordered and unordered shapes are unioned (see
+ * `branchIdsByPetpoojaStoreId`), capped at 2 per shape, and REFUSED (null)
+ * when more than one branch carries the id instead of returning an
+ * arbitrary first match. A canonical ambiguity does not fall through to
+ * legacy either: the binding is corrupt and guessing is the failure this
+ * lookup must avoid.
  */
-export async function findBranchIdByPetpoojaStoreId(restId: string): Promise<string | null> {
-  const wanted = typeof restId === "string" ? restId.trim() : "";
-  if (!wanted) return null;
+/**
+ * Typed reverse-lookup outcome. The legacy `findBranchIdByPetpoojaStoreId`
+ * collapses not-found, ambiguous and transient-read-failure into `null`,
+ * which made inbound handlers park (200) callbacks during a datastore
+ * outage as if the outlet were definitively unlinked. Callers that must
+ * distinguish "no such outlet" from "could not look" use this outcome (or
+ * {@link BranchLookupUnavailableError}) and answer retryable instead.
+ *
+ * A usable hit in ANY searched collection is `found` — including a legacy
+ * hit after a canonical read failure (the same rule as the loader's
+ * legacy-outcome fix): failures are reported only when NO collection
+ * produced a usable answer.
+ */
+export type BranchIdLookupOutcome =
+  | { status: "found"; branchId: string }
+  | { status: "not_found" }
+  | { status: "ambiguous"; branchIds: string[] }
+  | {
+      status: "unavailable";
+      failures: BranchSecretsReadFailure[];
+      code: string;
+      collection: "branch_secrets" | "branches";
+    };
+
+/** Typed transient reverse-lookup failure (retryable, never a definitive miss). */
+export class BranchLookupUnavailableError extends Error {
+  readonly code = "BRANCH_LOOKUP_UNAVAILABLE" as const;
+  readonly failures: BranchSecretsReadFailure[];
+  readonly lookupCode: string;
+  readonly collection: "branch_secrets" | "branches";
+  constructor(outcome: Extract<BranchIdLookupOutcome, { status: "unavailable" }>) {
+    super(
+      `Branch lookup unavailable (${outcome.collection}, code ${outcome.code}) — transient read failure, retry required`
+    );
+    this.name = "BranchLookupUnavailableError";
+    this.failures = outcome.failures;
+    this.lookupCode = outcome.code;
+    this.collection = outcome.collection;
+  }
+}
+
+export async function findBranchIdByPetpoojaStoreIdOutcome(
+  restId: string | number,
+  reader?: OutletBindingReader
+): Promise<BranchIdLookupOutcome> {
+  const wanted = normalizeOutletBindingValue(restId);
+  if (!wanted) return { status: "not_found" };
 
   const collections: readonly string[] = isBranchSecretsStrict()
     ? [BRANCH_SECRETS]
     : [BRANCH_SECRETS, "branches"];
+  const failures: BranchSecretsReadFailure[] = [];
   for (const collection of collections) {
     let ids: string[];
     try {
-      ids = await branchIdsByPetpoojaStoreId(collection, wanted);
+      ids = await branchIdsByPetpoojaStoreId(collection, wanted, reader);
     } catch (err: unknown) {
       // No restID here: it is the outlet credential this module protects.
-      alertReadFailed("reverse-lookup-failed", collection, { collection, code: errorCode(err) });
+      const code = errorCode(err);
+      alertReadFailed("reverse-lookup-failed", collection, { collection, code });
+      failures.push({
+        kind: collection === BRANCH_SECRETS ? "canonical_read_failed" : "legacy_read_failed",
+        collection: collection as "branch_secrets" | "branches",
+        code,
+      });
       continue;
     }
     if (ids.length > 1) {
@@ -345,18 +695,30 @@ export async function findBranchIdByPetpoojaStoreId(restId: string): Promise<str
         collection,
         branchIds: ids,
       });
-      return null;
+      return { status: "ambiguous", branchIds: ids };
     }
     if (ids.length === 1) {
       const matchedBranchId = ids[0];
-      if (collection === BRANCH_SECRETS) return matchedBranchId;
+      if (collection === BRANCH_SECRETS) return { status: "found", branchId: matchedBranchId };
       // A match on a staff-readable document: report the branchId (never the
       // restID or any credential value) and throttle per branch.
       alertLegacy(matchedBranchId, false);
-      return matchedBranchId;
+      return { status: "found", branchId: matchedBranchId };
     }
   }
-  return null;
+  if (failures.length > 0) {
+    const first = failures[0];
+    return { status: "unavailable", failures, code: first.code, collection: first.collection };
+  }
+  return { status: "not_found" };
+}
+
+export async function findBranchIdByPetpoojaStoreId(
+  restId: string | number,
+  reader?: OutletBindingReader
+): Promise<string | null> {
+  const outcome = await findBranchIdByPetpoojaStoreIdOutcome(restId, reader);
+  return outcome.status === "found" ? outcome.branchId : null;
 }
 
 /** The secret half of a branch document, for the mirror trigger and migration. */
@@ -380,6 +742,78 @@ export function branchSecretStripPatch(data: any): Record<string, unknown> {
 }
 
 /**
+ * Canonical outlet-pair patch for ONE mirror write. Pure (values in,
+ * patch or throw out) so the refusal cases are unit-testable without
+ * Firestore. Rules, per the alias semantics above:
+ *
+ *  - Both fields carried: equal or a legitimate numeric/alphanumeric
+ *    alias pair is written verbatim (normalised to strings); a
+ *    same-form differing pair THROWS — copying it would write a pair
+ *    the loader refuses.
+ *  - One field carried: the branch write is the freshest word for that
+ *    field. An absent/equal sibling — or a sibling that merely
+ *    duplicates the value being superseded in the carried field —
+ *    resets to BOTH fields carrying the single value (one canonical
+ *    binding, e.g. a rotation). An alias-form sibling is preserved
+ *    (only the carried field is patched, so the merged pair is the
+ *    legitimate alias pair). A same-form DIFFERENT sibling that
+ *    carries its own existing binding (the carried field overwrote
+ *    nothing; the sibling still names another outlet) would leave a
+ *    mixed stale pair behind — that THROWS so the caller refuses
+ *    before stripping anything; the branch copy is not lost and ops
+ *    can reconcile the pair explicitly.
+ *  - Neither carried (or only unusable values): no outlet patch; any
+ *    other carried secret fields still mirror on their own.
+ *
+ * Throws an Error naming no outlet value (callers log it).
+ */
+export function canonicalOutletBindingPatch(
+  carriedStoreId: unknown,
+  carriedRestId: unknown,
+  existingStoreId: unknown,
+  existingRestId: unknown
+): Record<string, string> {
+  const carriedStore = normalizeOutletBindingValue(carriedStoreId);
+  const carriedRest = normalizeOutletBindingValue(carriedRestId);
+  const existingStore = normalizeOutletBindingValue(existingStoreId);
+  const existingRest = normalizeOutletBindingValue(existingRestId);
+
+  if (carriedStore && carriedRest) {
+    if (isConflictingOutletBindingPair(carriedStore, carriedRest)) {
+      throw new Error(
+        "Conflicting Petpooja outlet binding: petpoojaStoreId and petpoojaRestId differ in the same form — refusing to mirror a pair the loader would reject. Reconcile the two fields to one binding (or a numeric/alphanumeric alias pair) and retry."
+      );
+    }
+    return { petpoojaStoreId: carriedStore, petpoojaRestId: carriedRest };
+  }
+
+  const single = carriedStore || carriedRest;
+  if (!single) return {};
+  const siblingExisting = carriedStore ? existingRest : existingStore;
+  const sameFieldExisting = carriedStore ? existingStore : existingRest;
+  if (!siblingExisting || siblingExisting === single) {
+    // No stale sibling to strand: write one consistent binding to both.
+    return { petpoojaStoreId: single, petpoojaRestId: single };
+  }
+  if (isLegitimateOutletAliasPair(single, siblingExisting)) {
+    // Merged pair is a legitimate alias pair; patch only the carried
+    // field and preserve the sibling alias value untouched.
+    return carriedStore
+      ? { petpoojaStoreId: carriedStore }
+      : { petpoojaRestId: carriedRest };
+  }
+  if (sameFieldExisting && siblingExisting === sameFieldExisting) {
+    // The sibling only duplicates the value this carried field just
+    // superseded (an equal pair): a plain rotation — reset BOTH fields
+    // to the single new binding instead of stranding the duplicate.
+    return { petpoojaStoreId: single, petpoojaRestId: single };
+  }
+  throw new Error(
+    "Conflicting Petpooja outlet binding: the carried outlet value conflicts in the same form with the sibling field already on branch_secrets — refusing to merge into a mixed stale pair. Reconcile branch_secrets (or send both fields) and retry."
+  );
+}
+
+/**
  * MIRROR + STRIP, run on every `branches/{branchId}` write.
  *
  * A legacy client (an older Partner build, an ops script, a console paste)
@@ -393,25 +827,90 @@ export function branchSecretStripPatch(data: any): Record<string, unknown> {
  * detail keys are stripped and NOT copied either: a legitimate write goes
  * through the brand-only validated/audited endpoint, never through a branch
  * document, so a legacy client cannot smuggle in an unvalidated account.
+ *
+ * `options.reader`, when supplied, makes the canonical-pair read and the
+ * cross-branch uniqueness queries run through that reader (transaction-aware
+ * for tx callers). The mirror/strip writes themselves stay direct: this
+ * trigger path has no surrounding transaction to join (the fully
+ * transactional bind path is `mirrorStoreOutletIds`).
  */
 export async function mirrorAndStripBranchSecrets(
   branchId: string,
   before: any,
-  after: any
+  after: any,
+  options?: { reader?: OutletBindingReader }
 ): Promise<{ mirrored: string[]; stripped: string[] }> {
   const carried = extractBranchSecrets(after);
-  const mirrored = Object.keys(carried);
-  if (mirrored.length > 0) {
-    // Refuse BEFORE any write (mirror or strip): a store ID another branch
-    // already carries would make the reverse lookup ambiguous, and stripping
-    // without mirroring would silently unlink this outlet instead.
-    await assertPetpoojaStoreIdAvailableForBranch(branchId, carried.petpoojaStoreId);
+  const carriedStore = normalizeOutletBindingValue(carried.petpoojaStoreId);
+  const carriedRest = normalizeOutletBindingValue(carried.petpoojaRestId);
+  const hasUsableOutlet = Boolean(carriedStore || carriedRest);
+
+  // Canonicalise BEFORE any write (mirror or strip). A plain merge of a
+  // single carried field over a stale sibling could produce a pair the
+  // loader refuses; `canonicalOutletBindingPatch` either yields a pair
+  // the loader accepts or throws, and a throw here leaves BOTH documents
+  // untouched — the branch copy is not stripped and cannot be lost.
+  let outletPatch: Record<string, string> = {};
+  if (hasUsableOutlet) {
+    const secretRef = db.collection(BRANCH_SECRETS).doc(branchId);
+    let existingStore = "";
+    let existingRest = "";
+    try {
+      const snap = options?.reader ? await options.reader.get(secretRef) : await secretRef.get();
+      const existing = snap?.exists ? snap.data() : null;
+      existingStore = normalizeOutletBindingValue(existing?.petpoojaStoreId);
+      existingRest = normalizeOutletBindingValue(existing?.petpoojaRestId);
+    } catch (err: unknown) {
+      alertReadFailed("mirror-canonical-read-failed", branchId, {
+        branchId,
+        code: errorCode(err),
+      });
+      throw new Error(
+        `Cannot verify the existing Petpooja outlet binding for branch ${branchId} (${errorCode(err)}) — refusing to mirror or strip branch_secrets until the read succeeds.`
+      );
+    }
+    try {
+      outletPatch = canonicalOutletBindingPatch(
+        carriedStore,
+        carriedRest,
+        existingStore,
+        existingRest
+      );
+    } catch (err: unknown) {
+      alertReadFailed("mirror-conflicting-outlet-binding", branchId, { branchId });
+      const detail = err instanceof Error ? err.message : "Conflicting Petpooja outlet binding.";
+      throw new Error(`${detail} (branch ${branchId}) — nothing was mirrored or stripped.`);
+    }
+  }
+
+  const mirrored: string[] = [];
+  if (Object.keys(carried).length > 0 || Object.keys(outletPatch).length > 0) {
+    // Refuse BEFORE any write (mirror or strip): an outlet value another
+    // branch already carries would make the reverse lookup ambiguous, and
+    // stripping without mirroring would silently unlink this outlet.
+    // Cross-field by construction: every distinct canonical value is
+    // checked against both fields on every other branch, through the
+    // caller's reader when one is supplied (transaction-aware).
+    for (const value of new Set(Object.values(outletPatch))) {
+      await assertPetpoojaStoreIdAvailableForBranch(branchId, value, options?.reader);
+    }
+    // Non-outlet secret fields (credential map, restIDs) mirror verbatim;
+    // the outlet pair is written ONLY as the canonical patch above, with
+    // numeric values coerced to their normalised string form.
+    const nonOutletCarried: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(carried)) {
+      if (key !== "petpoojaStoreId" && key !== "petpoojaRestId") {
+        nonOutletCarried[key] = value;
+      }
+    }
+    mirrored.push(...Object.keys(nonOutletCarried), ...Object.keys(outletPatch));
     await db
       .collection(BRANCH_SECRETS)
       .doc(branchId)
       .set(
         {
-          ...carried,
+          ...nonOutletCarried,
+          ...outletPatch,
           branchId,
           mirroredAt: FieldValue.serverTimestamp(),
           updatedAt: FieldValue.serverTimestamp(),
