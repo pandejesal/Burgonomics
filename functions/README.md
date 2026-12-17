@@ -52,20 +52,20 @@ restaurant in-house riders are the live delivery paths.
 4. **Token Invalidation on Role Changes**:
    - `setUserCustomClaims` automatically executes `auth.revokeRefreshTokens(uid)` upon role assignment.
 5. **Strict CORS Whitelist**:
-   - Replaced wildcard CORS with strict origin validation (`burgonomics.com`, `partner.burgonomics.com`, `burgonomics.netlify.app`, `capacitor://localhost`, localhost dev).
+   - Exact-origin allowlist in `core/cors.ts` (`APP_ALLOWED_ORIGINS`): the production hosting sites `burgonomics.web.app` / `burgonomics.firebaseapp.com` and `burgonomics-partner-prod.web.app` / `.firebaseapp.com`, the brand domains `burgonomics.com`, `www.burgonomics.com` and `partner.burgonomics.com`, the legacy staging hosts `burgonomics-7faa8.web.app` / `.firebaseapp.com` / `burgonomics-partner.web.app` / `.firebaseapp.com`, `burgonomics.netlify.app`, and the Capacitor shells `capacitor://localhost` / `https://localhost`. Plain-http localhost dev origins are allowed only outside production. No wildcard and no regex.
 6. **DPDP Act 2023 PII Masking**:
    - Automated masking for customer phone numbers and IDs in error alerts.
 
 ---
 
-## 3. 🔌 HTTP Route Table (Express `api`, `asia-south1`)
+## 3. 🔌 HTTP Endpoint Table (Express `api`, `asia-south1`)
 
-Implementation-module names are NOT routes — curl these paths (all POST except `/health`):
+Implementation-module names are NOT endpoints — curl these paths (all POST except `/health`):
 
-| Route | Auth | Purpose |
+| Endpoint | Auth | Purpose |
 |---|---|---|
 | `GET /health` | public | `{status:"healthy", timestamp, service}` — assert `.status`, not the exact body |
-| `/payments/createPaymentOrder` | optional + schema | server-priced order (MRP from `products`, 5% GST, packaging, coupons, loyalty ≤20%), idempotent retries |
+| `/payments/createPaymentOrder` | optional + schema | server-priced order (MRP from `products`, 5% GST, packaging, coupons); coin/loyalty redemption is retired and answers `409 COIN_REDEMPTION_DISABLED`, idempotent retries |
 | `/payments/verifyPayment` | optional + schema | HMAC verify + idempotent fulfilment (Route per-order splits are retired; franchise payouts run through the month-end statement) |
 | `/payments/refund` | staff | full/partial refund (no Route reversal — Route is retired) |
 | `/payments/webhook` | Razorpay HMAC | capture/fail/refund events; claim-first idempotency |
@@ -73,22 +73,23 @@ Implementation-module names are NOT routes — curl these paths (all POST except
 | `/petpooja/pushOrder` | staff | push one KOT now |
 | `/petpooja/pushStock` | staff | single-item 86-ing push |
 | `/petpooja/stockWebhook` | Petpooja token | POS → us stock updates |
+| `/petpooja/menu-sync` | Petpooja token | menu-push webhook: the outlet's Petpooja POS notifies us of a catalog change and we re-pull that outlet's authoritative menu (valid but unlinked outlet answers 200 with `success:false`; vendor lookup refusal answers 503 so Petpooja retries) |
 | `/petpooja/webhook` | Petpooja token | KOT status callbacks |
 | `/porter/quote` | optional + schema | retired adapter: **400 `PORTER_QUOTE_GPS_MISSING`** unless both pickup and drop GPS are real; otherwise fails with `409 PORTER_RETIRED` unless `PORTER_ENABLED="true"` re-arms it |
 | `/porter/book`, `/porter/rebook` | staff + branch scope | retired adapter (same `409 PORTER_RETIRED` gate); live dispatch is Borzo / Shadowfax / in-house |
-| `/porter/webhook` | Porter HMAC | historical Porter callbacks only; live rider lifecycle arrives from Borzo / Shadowfax |
+| `/porter/webhook` | Porter HMAC | historical callbacks from the retired Porter adapter only; live rider lifecycle arrives from Borzo / Shadowfax |
 | `/orders/verifyDeliveryOtp` | staff + branch scope | 4-digit handover OTP (3 attempts, 15-min lockout) |
 | `/orders/manualDispatch` | staff + branch scope | in-house rider fallback |
 | `/tickets/create`, `/tickets/message` | auth | customer tickets + replies |
 | `/tickets/resolve`, `/tickets/escalate` | staff | resolve (refund actions fail LOUD without a captured payment) / escalate |
 | `/notifications/dispatch` | brand roles | FCM dispatch |
 | `/notifications/subscribe` | auth + ownership-checked | device → branch topic subscription |
-| `/customers/adjustCoins` | staff + branch scope | Grill-Coins compensation with ledger row |
+| `/customers/adjustCoins` | staff + branch scope | legacy Grill-Coins ledger compensation (the loyalty programme is retired; redemption itself answers `409 COIN_REDEMPTION_DISABLED`) |
 | `/auth/setClaims`, `/auth/assignRole`, `/auth/revokeRole` | brand | RBAC (revocation deletes the `admins/` fallback doc) |
 | `/auth/migrateGuest` | auth | guest→permanent migration (anonymous-source proof required) |
 | `/auth/verifyBonusEligibility` | auth | welcome-bonus check (advisory; grant is atomic) |
 
-Schedulers: hourly menu sync, 5-min KOT + cancel retries, 1-min pending-order alerts, sold-out restore, 15-min ticket reminders, Borzo/Shadowfax delivery polls (plus a Porter poll only while Porter is re-armed), dispatch claim sweeps, monthly branch statements + payouts, and retention/erasure maintenance. Auth user-deletion cleanup trigger included.
+Schedulers: hourly menu sync, 5-min KOT + cancel retries, 1-min pending-order alerts, sold-out restore, 15-min ticket reminders, Borzo/Shadowfax delivery polls (the Porter poll only runs while the retired adapter is explicitly re-armed), dispatch claim sweeps, monthly branch statements + payouts, and retention/erasure maintenance. Auth user-deletion cleanup trigger included.
 
 ---
 
@@ -118,7 +119,7 @@ PORTER_CUSTOMER_ID=cust_xxxxxxxx
 PORTER_WEBHOOK_SECRET=prt_whsec_xxxxxxxx
 ```
 
-Production boot **refuses** a missing Razorpay, Petpooja or `OTP_HMAC_SECRET` value (`assertProductionKeys`), and refuses a keyed Borzo/Shadowfax provider without its webhook secret. Porter is retired and is never required.
+Production boot **refuses** a missing Razorpay, Petpooja or `OTP_HMAC_SECRET` value (`assertProductionKeys`), and refuses a keyed Borzo/Shadowfax provider without its webhook secret. Two carve-outs are deliberate: Petpooja secrets are demanded only while the bridge is enabled (`PETPOOJA_ENABLED=false` is a valid, explicit "off"), and the `PETPOOJA_ONLY=true` profile (`petpooja_only` in the deploy lanes) intentionally ships without Razorpay and the delivery OTP, so those are not required in that profile. Porter is retired and is never required.
 
 `BURGONOMICS_ENV` must be `production`, `staging`, or `dev` (ambiguous values are fatal on
 the first request/scheduler tick). **Staging also bans every `MOCK_*` flag by default** —

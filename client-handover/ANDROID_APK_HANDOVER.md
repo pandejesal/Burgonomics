@@ -1,6 +1,16 @@
-# Android APK handover — send to the Burgonomics tester
+# Android APK handover — historical 29 Nov 2026 test build
 
-## Send THIS file (tested on an Android 14 emulator)
+> **HISTORICAL / SUPERSEDED — do not send these files as the current build.**
+> This page records the 29 November 2026 emulator test run only. The current
+> partner production artifact is
+> `client-handover/release-builds/2026-12-17/burgonomics-partner-ANDROID-PRODUCTION-v1.0.1-code3.aab`
+> (and its `.apk`), built 17 December 2026. There is still **no production
+> customer build**: the newest customer artifact is the 2026-12-16
+> `STAGING TEST ONLY` build in `release-builds/2026-12-16/`, which must NOT be
+> uploaded to Google Play. See `STORE_SUBMISSION_CHECKLIST.md` for the current
+> upload path and `release-builds/2026-12-17/README.md` for the hashes.
+
+## Superseded test artifacts (29 Nov 2026, Android 14 emulator)
 
 | App | File | SHA-256 |
 |---|---|---|
@@ -23,10 +33,15 @@ Do NOT send the files named `burgonomics-*-release.apk` (15 Nov build) — they 
 - Screenshots: `client-handover/screens/apk-test-*.png`.
 - Not tested: OTP login, checkout/payment, order placement, KOT — these need live credentials.
 
-## Message to send with the APK
+## Historical message that was sent with the 29 Nov APK
+
+> Kept for the record only. Do not resend: today's partner build is the
+> 2026-12-17 `code3` production artifact, and the customer app has no
+> production build yet (only the 2026-12-16 staging test build, which must not
+> be uploaded).
 
 ```
-Burgonomics final Android build for your phone 👇
+Burgonomics test Android build (historical, 29 Nov 2026) 👇
 
 File: burgonomics-customer-release-TESTED-20261129.apk
 

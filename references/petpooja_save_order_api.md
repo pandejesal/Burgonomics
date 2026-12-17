@@ -378,9 +378,17 @@ fields were written in the runtime's local zone (UTC) rather than IST;
 `"0"`; `enable_delivery` was inverted; a `Discount` object was emitted although
 the contract defines only `discount_type` + `discount_total`; and
 `tax_inclusive` was declared inconsistently with the prices each builder actually
-sends. The sandbox runner computes GST *on top of* its item prices, so it
-declares `false`; the production relay sends the app's GST-inclusive
-`CartTotals.subtotal`, so it declares `true` (`6ef7807`).
+sends. **Historical (at commit `6ef7807`):** the sandbox runner computed GST
+*on top of* its item prices, so it declared `false`, while the production relay
+sent the app's GST-inclusive `CartTotals.subtotal` and declared `true` (historical, superseded by the exclusive model). That
+inclusive relay is history only — it describes the pre-2026-12-16 pricing model
+and must not be quoted as current. **Current model (owner decision
+2026-12-16, exclusive GST):** every new order (`pricing.taxModel: "exclusive"`)
+emits `tax_inclusive: false` with per-line `item_tax` / `tax_percentage` rows
+and 5% GST on the packaging fee; GST is added at checkout, never baked into
+menu prices. Only legacy orders (no persisted `pricing.taxModel`) may still
+relay `tax_inclusive: true` with no `item_tax`, decided by the order's own
+persisted `pricing.taxInclusive`.
 
 ### 14.2 Fabricated identifiers (fixed)
 
@@ -1600,7 +1608,7 @@ Shape chosen and shipped:
   exclusive menu, plus any delivery/packing GST. For our inclusive menu with
   untaxed charges that is `"0.00"`.
 - **Historical rule (2026-11-02, superseded 2026-12-17):** menu prices were
-  GST-INCLUSIVE and GST was never added on top of food.
+  GST-INCLUSIVE (historical — no longer current) and GST was never added on top of food.
 - **Current shipped shape (owner decision 2026-12-16):** menu prices are
   **ex-GST**; new orders are stamped `pricing.taxModel = "exclusive"` with
   `foodGst`/`packagingGst`, and 5% GST is added at checkout on the discounted

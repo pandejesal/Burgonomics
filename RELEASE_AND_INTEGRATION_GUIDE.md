@@ -60,11 +60,11 @@ Gateway behaviour is **fail-closed**, not fail-open:
 
 ### Implementation Overview
 - **Service Files**:
-  - Client & Config: [`functions/src/modules/petpooja/client.ts`](file:///c:/Users/DELL/Desktop/Burgonomics/functions/src/modules/petpooja/client.ts)
-  - Order Push: [`functions/src/modules/petpooja/orderPush.ts`](file:///c:/Users/DELL/Desktop/Burgonomics/functions/src/modules/petpooja/orderPush.ts)
-  - Menu Ingestion: [`functions/src/modules/petpooja/menuSyncWebhook.ts`](file:///c:/Users/DELL/Desktop/Burgonomics/functions/src/modules/petpooja/menuSyncWebhook.ts)
-  - Stock 86ing & Webhooks: [`functions/src/modules/petpooja/item86ingSync.ts`](file:///c:/Users/DELL/Desktop/Burgonomics/functions/src/modules/petpooja/item86ingSync.ts)
-  - Schedulers: [`functions/src/modules/petpooja/petpooja.scheduler.ts`](file:///c:/Users/DELL/Desktop/Burgonomics/functions/src/modules/petpooja/petpooja.scheduler.ts)
+  - Client & Config: [`functions/src/modules/petpooja/client.ts`](functions/src/modules/petpooja/client.ts)
+  - Order Push: [`functions/src/modules/petpooja/orderPush.ts`](functions/src/modules/petpooja/orderPush.ts)
+  - Menu Ingestion: [`functions/src/modules/petpooja/menuSyncWebhook.ts`](functions/src/modules/petpooja/menuSyncWebhook.ts)
+  - Stock 86ing & Webhooks: [`functions/src/modules/petpooja/item86ingSync.ts`](functions/src/modules/petpooja/item86ingSync.ts)
+  - Schedulers: [`functions/src/modules/petpooja/petpooja.scheduler.ts`](functions/src/modules/petpooja/petpooja.scheduler.ts)
 
 ### How Each Operation Works
 

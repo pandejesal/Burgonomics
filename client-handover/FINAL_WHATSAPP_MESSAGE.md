@@ -1,22 +1,39 @@
 # Burgonomics — FINAL WhatsApp message (ready to paste)
 
 > Paste the block below into the Burgonomics group. Client-facing only.
+> Status as of 2026-12-18. The partner production build is ready; the customer
+> production build is still blocked on the live Razorpay publishable key and the
+> per-outlet FSSAI licences, so no production customer artifact exists yet.
 
 ---
 
 BURGONOMICS — FINAL iOS + ANDROID BUILD REQUIREMENTS
 
-Both apps are code-complete. The Android builds are ready; the iOS builds need your Apple signing and store access to become final signed IPAs. Please share the items below so we can publish both apps.
+Status: the partner (POS/KDS) production Android build is ready — version 1.0.1,
+versionCode 3, built 17 December 2026. The customer app's production Android
+build is NOT ready yet: it needs the live Razorpay publishable key and your
+per-outlet FSSAI licence numbers before we can produce and upload a production
+customer build. The customer build we can show you today is a staging test
+build only and must not be uploaded to Google Play.
+
+Please share the items below so we can publish both apps.
 
 1. Razorpay (live)
-• Live key ID
+• Live key ID (publishable key — required to build the production customer app)
 • Live key secret
-• Razorpay Route linked-account ID (acc_...) for each outlet
+• Live webhook secret
+
+Settlement note: Razorpay Route per-order splits are retired (Route is not used). Online money is
+collected centrally and each outlet is paid through the month-end statement
+(the outlet's 5% brand commission + 18% GST on that commission and courier
+charges are itemised there). No Route linked account is needed — Route is retired.
 
 2. Petpooja
 • App key, app secret and access token (live)
 • restID for each outlet
-• Petpooja numeric item IDs for your menu items
+• Outlet menu confirmation. We push your menu from our catalogue into the
+  outlet's Petpooja menu (menu sync); you do not need to send a list of
+  Petpooja numeric item IDs for your menu items.
 
 3. Apple (customer app + partner app)
 • Apple Developer Program account access and Team ID
@@ -42,4 +59,6 @@ Both apps are code-complete. The Android builds are ready; the iOS builds need y
 7. Store listing
 • FSSAI licence number for each live outlet
 
-Once these are shared, we will deliver the final signed iOS IPAs, TestFlight builds and the Play Store uploads for both apps.
+Once these are shared, we will deliver the final signed iOS IPAs, TestFlight
+builds, the production customer Android build and the Play Store uploads for
+both apps.

@@ -1,6 +1,6 @@
 # BURGONOMICS — Multi-Provider Delivery Dispatch Routing (Layer 3 Constraint)
 
-> **Reference Specification**: Cheapest-serviceable-wins routing across Borzo and Shadowfax, with the branch's own in-house rider as the restaurant-chosen path — parallel quote fan-out, booking failover, normalized provider webhooks. Extends (does not replace) [delivery_porter.md](file:///c:/Users/DELL/Desktop/Burgonomics/references/delivery_porter.md).
+> **Reference Specification**: Cheapest-serviceable-wins routing across Borzo and Shadowfax, with the branch's own in-house rider as the restaurant-chosen path — parallel quote fan-out, booking failover, normalized provider webhooks. Extends (does not replace) [delivery_porter.md](delivery_porter.md).
 
 > **Provider status (2026-10-22, business decision):** **Porter is retired** — the
 > contract was cancelled. Live dispatch partners are **Borzo** and **Shadowfax**;
@@ -174,7 +174,7 @@ PORTER_ENABLED=false (retired 2026-10-22; `"true"` re-arms FULL dispatch includi
   while false, PORTER_* are NOT required at boot)
 ```
 
-Fail-closed conventions unchanged (§env.ts): secrets default `""`, mocks exact `"true"`, empty webhook secret denies, production boot bans mocks. Key requests append Borzo/Shadowfax to [KEYS_REQUEST_FOR_BURGONOMICS.md](file:///c:/Users/DELL/Desktop/Burgonomics/KEYS_REQUEST_FOR_BURGONOMICS.md).
+Fail-closed conventions unchanged (§env.ts): secrets default `""`, mocks exact `"true"`, empty webhook secret denies, production boot bans mocks. Key requests append Borzo/Shadowfax to [KEYS_REQUEST_FOR_BURGONOMICS.md](../KEYS_REQUEST_FOR_BURGONOMICS.md).
 
 ---
 

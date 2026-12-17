@@ -6,7 +6,7 @@
 
 ## 1. Selective Loading Protocol
 Antigravity must never load the entire documentation base into context upfront. Always:
-1. Start at **Layer 1: [CONTEXT.md](file:///c:/Users/DELL/Desktop/Burgonomics/CONTEXT.md)**.
+1. Start at **Layer 1: [CONTEXT.md](../CONTEXT.md)**.
 2. Identify the active stage and load only that stage's **Layer 2 Stage Contract** (`stages/XX/CONTEXT.md`).
 3. Load only the specific **Layer 3 References** declared in the stage contract's `Inputs` table.
 

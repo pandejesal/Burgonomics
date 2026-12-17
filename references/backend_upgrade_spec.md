@@ -22,7 +22,7 @@ flowchart TD
             F_PR["porter (RETIRED, opt-in): getQuote / bookRider / porterWebhook / rebookRider — cold unless PORTER_ENABLED='true'"]
             F_TICKETS["tickets: createTicket / resolveTicket / escalateTicket / reminderCron"]
             F_FCM["notifications: dispatchFCM / audioAlarmTrigger"]
-            F_AUTH["auth: setCustomClaims / verifyPhoneOtp"]
+            F_AUTH["auth: setClaims / assignRole / revokeRole / migrateGuest / verifyBonusEligibility"]
         end
 
         subgraph DB["Cloud Firestore (Real-time NoSQL)"]

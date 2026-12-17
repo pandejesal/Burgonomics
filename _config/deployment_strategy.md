@@ -24,7 +24,10 @@ npx cap sync
 - `@capacitor/push-notifications`: FCM native push token registration.
 - `@capacitor/geolocation`: Accurate GPS coordinates for delivery address verification.
 - `@capacitor/haptics`: Tactile feedback on button presses and cart additions.
-- `@capacitor/camera`: Camera access for customer support-ticket photo attachments (issue evidence).
+- Support-ticket photo evidence uses a plain web `<input type="file" accept="image/*" multiple>`
+  in the customer ticket form (max 3 images), uploaded to Storage under
+  `support-evidence/<uid>/`. Neither app depends on `@capacitor/camera`, so there
+  is no native camera-permission surface for tickets.
 
 ---
 

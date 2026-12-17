@@ -2,11 +2,11 @@
 
 This workspace follows the **Interpretable Context Methodology (ICM)** (arXiv:2603.16021v2).
 
-- **Global Agent Identity & Rules**: See [GEMINI.md](file:///c:/Users/DELL/Desktop/Burgonomics/GEMINI.md)
-- **Task Router & Stage Index (Layer 1)**: See [CONTEXT.md](file:///c:/Users/DELL/Desktop/Burgonomics/CONTEXT.md)
-- **Global Factory Configuration (Layer 3)**: See [_config/](file:///c:/Users/DELL/Desktop/Burgonomics/_config)
-- **Domain Reference Specs (Layer 3)**: See [references/](file:///c:/Users/DELL/Desktop/Burgonomics/references)
-- **Stages & Working Artifacts (Layer 2 & 4)**: See [stages/](file:///c:/Users/DELL/Desktop/Burgonomics/stages)
+- **Global Agent Identity & Rules**: See [GEMINI.md](GEMINI.md)
+- **Task Router & Stage Index (Layer 1)**: See [CONTEXT.md](CONTEXT.md)
+- **Global Factory Configuration (Layer 3)**: See [_config/](_config)
+- **Domain Reference Specs (Layer 3)**: See [references/](references)
+- **Stages & Working Artifacts (Layer 2 & 4)**: See [stages/](stages)
 
 ---
 
@@ -24,7 +24,7 @@ Burgonomics/
 │   ├── src/                       # Components, screens, navigation, state hooks
 │   └── package.json
 ├── burgonomics-partner/           # Restaurant partner / POS / franchise ops app (React Native / Web)
-│   ├── src/                       # Live KOT stream, Porter/Borzo dispatch, ticketing
+│   ├── src/                       # Live KOT stream, Borzo/Shadowfax/in-house dispatch, ticketing
 │   └── package.json
 ├── functions/                     # Firebase Cloud Functions v2 backend (Node.js / TypeScript)
 │   ├── src/                       # Webhooks (Petpooja, Razorpay, Borzo/Shadowfax), triggers
