@@ -213,10 +213,10 @@ service cloud.firestore {
     // absent from it, so a branch_owner/branch_staff token could PATCH
     // `{active: true}` and reopen an outlet without going through
     // POST /stores/setOperatingStatus. The shipped client already strips both
-    // keys before writing (partner useBranches.ts:373-379), and the backend
+    // keys before writing (partner `useBranches`), and the backend
     // CONSUMES them: `active` decides franchise-fee applicability
-    // (settlementMath.ts:191-194), store closure (resolveStoreWrite.ts:348-352)
-    // and POS sync membership.
+    // (`settlementMath.isBranchFeeApplicable`), store closure
+    // (`resolveStoreWrite`) and POS sync membership.
     //
     // `active` therefore never changes on a client write. `status` is writable
     // for its LIFECYCLE values (coming_soon/paused - a launch state an operator
@@ -225,9 +225,9 @@ service cloud.firestore {
     //
     // Why the allowlist: the previous check only rejected the exact strings
     // 'active'/'inactive'. The backend consumers normalise with
-    // `.trim().toLowerCase()` - settlementMath.ts:189-194 treats 'inactive'
-    // AND 'closed' (and any case/space variant) as fee-inapplicable, and
-    // item86ingSync.ts:1554-1560 reports the POS as closed on 'paused'/
+    // `.trim().toLowerCase()` - `settlementMath.isBranchFeeApplicable` treats
+    // 'inactive' AND 'closed' (and any case/space variant) as fee-inapplicable,
+    // and `item86ingSync` reports the POS as closed on 'paused'/
     // 'inactive' - so a branch client writing 'INACTIVE', ' closed ', 'ACTIVE'
     // or 'open' moved the fee and POS-gate logic while the literal comparison
     // saw an innocent string. Enumerating dangerous variants is the same race
@@ -559,9 +559,9 @@ service cloud.firestore {
     // =========================================================================
 
     // Escalation denylist aligned with users/{userId} (below). Grep of
-    // both app sources found NO client writer to customers/* (core
-    // loyaltyStore.ts:79 only reads; partner useCustomers/useCustomer only
-    // read; grill-coin adjustments go through POST /customers/adjustCoins),
+    // both app sources found NO client writer to customers/* (the retired
+    // loyalty store only read it; partner useCustomers/useCustomer only
+    // read; coin adjustments go through POST /customers/adjustCoins),
     // so blocking claim-like/PII/projection/money fields breaks no flow -
     // server writes bypass rules via the Admin SDK.
     //
@@ -795,8 +795,8 @@ service cloud.firestore {
     //
     // The read grant therefore stays `isStaff()`: the Partner app queries the
     // whole collection for the outlet picker, city-scoped tickets/analytics and
-    // the dispatch pickup pin (useBranches.ts:59, useTickets.ts:71,
-    // useAnalytics.ts:252/292), and a per-branch arm would break those
+    // the dispatch pickup pin (partner `useBranches`, `useTickets` and
+    // `useAnalytics`), and a per-branch arm would break those
     // collection queries. What those reads can reach is no longer sensitive.
     // The keys themselves are refused on client writes below and stripped by
     // the `branches` onWrite mirror trigger if a legacy caller still sends one.
@@ -876,8 +876,8 @@ service cloud.firestore {
       allow read: if true;
       // Branch-owner create keeps price/name/description/category fields
       // writable: the partner combo builder legitimately creates products
-      // client-side (useBranchMenu.createComboMeal, src/features/menu/
-      // hooks/useBranchMenu.ts:259-282 — price/originalPrice/name/
+      // client-side (partner `useBranchMenu.createComboMeal` —
+      // price/originalPrice/name/
       // description/categoryId/categoryName/branchId/restId are its payload).
       // What a branch operator may NOT plant at birth: margin data
       // (costPrice), discount-manipulation fields (compareAtPrice,
@@ -1321,9 +1321,9 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
-    // Branch launch announcements (partner useBranches broadcastLaunchAlert
-    // addDoc — src/hooks/useBranches.ts:156-186). The companion call posts
-    // /notifications/dispatch (partnerFunctionsApi.ts:809), and `upcoming_*`
+    // Branch launch announcements (partner `useBranches.broadcastLaunchAlert`
+    // addDoc). The companion call posts
+    // /notifications/dispatch (partner `partnerFunctionsApi`), and `upcoming_*`
     // topics are NOT in the server's subscribable allowlist
     // (notifications/topics.ts), so today the fan-out 403s for every role —
     // the doc write is the public-read audit record, and defacement/attribution
@@ -1353,7 +1353,8 @@ service cloud.firestore {
     }
 
     // `fanoutStatus` exists because the app records the audit row ONLY after the
-    // push server accepted the fan-out, and the row says so (useBranches.ts:278).
+    // push server accepted the fan-out, and the row says so (partner
+    // `useBranches`).
     // It was missing from the allowlist, so the shipped payload could never be
     // written once the flow became reachable. It is now allowed but VALUE-BOUND:
     // the single outcome a client may claim is 'sent'; a row asserting a fan-out
@@ -1421,8 +1422,8 @@ service cloud.firestore {
     // or replace a duplicate while every stored value survived. `hasAll` could
     // never express "append at the end only", so the weaker path is gone rather
     // than tightened. Both ticket routes write `timeline` with
-    // FieldValue.arrayUnion through the Admin SDK (tickets.service.ts:385/605/
-    // 958/1094, ticketReminder.scheduler.ts:214), which bypasses rules and is
+    // FieldValue.arrayUnion through the Admin SDK (`tickets.service` and
+    // `ticketReminder.scheduler`), which bypasses rules and is
     // unaffected.
     // The allowlist also denies resolutionClaim as defence in depth; a
     // resolution lease is not present in that committed backend revision.
@@ -1462,7 +1463,7 @@ service cloud.firestore {
     // READ arms (both collections): brand, own-branch, customer-own, PLUS the
     // two operator roles the Partner Tickets pages admit — `/tickets` and
     // `/tickets/:id` are reachable by `support` and `regional_manager`
-    // (partner useTickets.ts:46 GLOBAL_ROLES includes support; the regional
+    // (partner `useTickets` GLOBAL_ROLES includes support; the regional
     // arm scopes the list to its assigned cities). Without these arms both
     // roles were denied: support got an empty queue (the list query itself is
     // refused, not just the rows) and regional got 403 on every ticket.
@@ -1486,7 +1487,7 @@ service cloud.firestore {
       // order binding (`assertCreateOrderBinding`), the caller-bound evidence
       // URL check, and the per-customer spam guards that POST /tickets/create
       // enforces. Both shipped clients already create through that route
-      // (core supportService.ts:328; partner useTickets -> partnerFunctionsApi),
+      // (core `supportService`; partner useTickets -> partnerFunctionsApi),
       // and the server writes with the Admin SDK, which bypasses these rules.
       allow create: if false;
       // Loop 7: staff update field mask. The ENFORCED allowlist is
@@ -1941,14 +1942,14 @@ service cloud.firestore {
       // Field mask (audit): thread metadata is NOT freely updatable —
       // participantIds/participantNames (membership) and identity fields
       // may not be REWRITTEN by a participant. The only legit client update
-      // is the reply metadata written by partner chatService.sendMessage
-      // (src/services/chatService.ts:156-160). The ensure-thread merge
-      // (chatService.ts:139-154 / useChats.ts:87-96) writes membership fields
+      // is the reply metadata written by partner `chatService.sendMessage`.
+      // The ensure-thread merge
+      // (`chatService` / `useChats`) writes membership fields
       // back with values read from the SAME doc, so they are unchanged and
       // do not appear in diff().affectedKeys(); only an actual membership
       // rewrite trips the mask. getOrCreateBranchChannel's background
       // membership refresh on an EXISTING channel is denied and degrades
-      // gracefully (useChats.ts:104-109 catches and warns; the channel
+      // gracefully (partner `useChats` catches and warns; the channel
       // still opens).
       // Every arm (brand, participant, support, branch) pins a freshly written
       // lastMessageSender to the caller's own stored name. Reply metadata that
@@ -2291,7 +2292,7 @@ service cloud.firestore {
     }
 
     // sec/rules-branch-customer-gate tripwire: the settlement PAYMENT ledger
-    // (settlement_payments, one doc per branch+month - settlementService.ts:43).
+    // (settlement_payments, one doc per branch+month — `settlementService`).
     // It carries the money a branch was actually paid from, so it gets the
     // strictest shape in this file: no client read at ANY role, brand included
     // (the Partner settlement screens read the projected statements above
