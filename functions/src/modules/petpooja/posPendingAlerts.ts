@@ -429,10 +429,34 @@ async function writeAlertSweepCursor(status: AlertStatus, cursorId: string): Pro
   }
 }
 
+/**
+ * One bounded sweep page plus the ONLY safe way to persist its cursor.
+ *
+ * W3-R6-F2: the cursor may only move past rows this tick actually DISPATCHED.
+ * It used to be written here, before the caller dispatched the page, so a tick
+ * that hit its deadline mid-dispatch left the cursor on the page TAIL while the
+ * undispatched tail of that page was already marked `seen` — those rows then
+ * waited for the whole cursor to wrap before they could alert. The caller now
+ * commits AFTER dispatch, from the last dispatched id (the same
+ * `lastAcceptedId` rule `petpooja.scheduler.ts` follows for its own sweep).
+ */
+interface MissingCreatedAtSweep {
+  docs: any[];
+  /**
+   * Persist the sweep cursor after the dispatch loop.
+   *   - `null`: the whole page was processed — advance to the page tail (or
+   *     reset the walk when the page was short).
+   *   - `""`: dispatch stopped before the first chunk — write nothing, so the
+   *     next tick re-reads this exact page.
+   *   - an id: dispatch stopped at that doc — resume after it next tick.
+   */
+  commitCursor: (lastDispatchedId: string | null) => Promise<void>;
+}
+
 async function scanStatusWithoutCreatedAt(
   status: AlertStatus,
   seen: Set<string>
-): Promise<any[]> {
+): Promise<MissingCreatedAtSweep> {
   const cursorId = await readAlertSweepCursor(status);
   let query: any = db.collection("orders").where("petpoojaStatus", "==", status);
   if (typeof query.orderBy === "function") {
@@ -446,12 +470,10 @@ async function scanStatusWithoutCreatedAt(
   const pageDocs = (snap?.docs || []) as any[];
   if (pageDocs.length === 0) {
     if (canPage && cursorId) await writeAlertSweepCursor(status, "");
-    return [];
+    return { docs: [], commitCursor: async () => undefined };
   }
   const out: any[] = [];
-  let lastId = cursorId;
   for (const doc of pageDocs) {
-    if (typeof doc?.id === "string" && doc.id) lastId = doc.id;
     if (seen.has(doc?.id)) continue;
     const data = typeof doc?.data === "function" ? doc.data() : undefined;
     if (!data) continue;
@@ -459,13 +481,26 @@ async function scanStatusWithoutCreatedAt(
     seen.add(doc.id);
     out.push(doc);
   }
-  if (canPage) {
-    await writeAlertSweepCursor(
-      status,
-      pageDocs.length < MISSING_CREATED_AT_SCAN_LIMIT ? "" : lastId
-    );
-  }
-  return out;
+  if (!canPage) return { docs: out, commitCursor: async () => undefined };
+  // Page tail computed BEFORE dispatch: a full page continues at its last id, a
+  // short page ends the walk.
+  const tailId =
+    pageDocs.length < MISSING_CREATED_AT_SCAN_LIMIT
+      ? ""
+      : String(pageDocs[pageDocs.length - 1]?.id ?? "");
+  return {
+    docs: out,
+    commitCursor: async (lastDispatchedId: string | null) => {
+      if (lastDispatchedId === null) {
+        await writeAlertSweepCursor(status, tailId);
+        return;
+      }
+      // Nothing was dispatched: leave the cursor where it is so this page (and
+      // its alerts) is re-read next tick instead of being skipped.
+      if (!lastDispatchedId) return;
+      await writeAlertSweepCursor(status, lastDispatchedId);
+    },
+  };
 }
 
 /** True when this doc still owes the given stage to its staff. */
@@ -1192,7 +1227,11 @@ export async function posPendingAlertsWorker(opts?: {
       // Rows the newest-first scan can never return: no `createdAt` at all.
       // Same candidacy bookkeeping, same dispatch path, one bounded page.
       if (!deadlineHit && !pastDeadline()) {
-        const untimed = await scanStatusWithoutCreatedAt(status, seen);
+        const sweep = await scanStatusWithoutCreatedAt(status, seen);
+        const untimed = sweep.docs;
+        // CURSOR AFTER DISPATCH (W3-R6-F2): only what this tick actually
+        // dispatched may end up behind the persisted cursor.
+        let lastDispatchedId = "";
         if (untimed.length > 0) {
           for (const doc of untimed) {
             const data = typeof doc?.data === "function" ? doc.data() : undefined;
@@ -1210,8 +1249,14 @@ export async function posPendingAlertsWorker(opts?: {
             }
             const chunk = untimed.slice(i, i + DISPATCH_CHUNK_SIZE);
             await Promise.allSettled(chunk.map((doc: any) => processCandidate(doc)));
+            const last = chunk[chunk.length - 1];
+            if (typeof last?.id === "string" && last.id) lastDispatchedId = last.id;
           }
         }
+        // A deadline break persists only the last DISPATCHED id, so the
+        // undispatched tail of this page is re-read next tick instead of
+        // waiting for the cursor to wrap around the whole lane.
+        await sweep.commitCursor(deadlineHit ? lastDispatchedId : null);
       }
     } catch (err: any) {
       // A code-9 FAILED_PRECONDITION is a permanent deployment fault (missing

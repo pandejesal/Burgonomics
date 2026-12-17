@@ -136,6 +136,47 @@ describe("settlementEffectiveAt backfill", () => {
     expect(plan.patch.settlementCaptureUnresolved).toBe(false);
   });
 
+  it("stamps completed cash at the recorded HAND-OVER instant, not placement (W3-R5-F2)", async () => {
+    const m = await mod();
+    // Placed 30 Nov, handed over 1 Dec: the money belongs to December.
+    const handoverMs = Date.parse("2026-12-01T02:00:00.000Z");
+    const plan = m.planSettlementPatch({
+      paymentChannel: "cash",
+      status: { code: "DELIVERED" },
+      createdAt: "2026-11-30T20:00:00.000Z",
+      cashCollectedAtMs: handoverMs,
+    });
+    expect(plan.patch.settlementEffectiveAtMs).toBe(handoverMs);
+    expect(plan.patch.settlementCaptureState).toBe("confirmed");
+    expect(plan.patch.settlementCaptureUnresolved).toBe(false);
+  });
+
+  it("prefers a Firestore-Timestamp cashCompletedAtMs over createdAt", async () => {
+    const m = await mod();
+    const handoverMs = Date.parse("2026-12-02T05:30:00.000Z");
+    const plan = m.planSettlementPatch({
+      paymentChannel: "cash",
+      status: { code: "COMPLETED" },
+      createdAt: "2026-11-29T10:00:00.000Z",
+      cashCompletedAtMs: { toMillis: () => handoverMs },
+    });
+    expect(plan.patch.settlementEffectiveAtMs).toBe(handoverMs);
+    expect(plan.patch.settlementCaptureUnresolved).toBe(false);
+  });
+
+  it("leaves a completed cash row with no readable hand-over instant unresolved", async () => {
+    const m = await mod();
+    const plan = m.planSettlementPatch({
+      paymentChannel: "cash",
+      status: { code: "COMPLETED" },
+      createdAt: "2026-11-30T20:00:00.000Z",
+    });
+    // Guessing the placement month here is exactly the bug: never stamp it.
+    expect(plan.patch.settlementEffectiveAtMs).toBeUndefined();
+    expect(plan.patch.settlementCaptureState).toBe("unknown");
+    expect(plan.patch.settlementCaptureUnresolved).toBe(true);
+  });
+
   it("re-running writes zero documents", async () => {
     const m = await mod();
     savedDocs["orders/a"] = { paymentChannel: "cash", createdAt: "2026-11-20T10:00:00.000Z" };

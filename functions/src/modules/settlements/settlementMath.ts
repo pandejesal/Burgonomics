@@ -188,7 +188,8 @@ function readRupees(raw: unknown): { value: number; present: boolean; invalid: b
  *
  * Order of precedence: `branches/{id}.settlementFee` (the settlement-specific
  * knob), then `branches/{id}.monthlyFee` (the existing branch fee the Route
- * hold already reads), then the documented ₹2,000 default. ₹0 is a REAL value
+ * hold already reads), then `DEFAULT_SETTLEMENT_FEE_RUPEES` (₹2,500) as the
+ * documented default. ₹0 is a REAL value
  * (no fee) and is never replaced by the default. A negative or non-numeric
  * configured value is refused loudly and flagged, never silently charged.
  */
@@ -411,7 +412,9 @@ export function settlementEffectiveAtMsOf(order: any): number {
  * order, an unpaid online order, a still-pending counter order) cannot block a
  * branch's statement for ever, while every money-bearing legacy row does.
  * The money tests mirror `summarizeSettlementOrders`:
- *  - online: a capture amount exists and the row is not `not_captured`;
+ *  - online: real capture EVIDENCE (channel marker, explicit capture amount or a
+ *    paid payment state) and a positive amount, and not `not_captured` — a
+ *    merely priced draft is not money (W3-R5-F1);
  *  - cash / branch-UPI: the row is COMPLETED with a positive collected amount.
  */
 export function isUnstampedSettlementOrder(order: any): boolean {
@@ -424,6 +427,12 @@ export function isUnstampedSettlementOrder(order: any): boolean {
   if (lane === "ambiguous") return true;
   if (lane === "online") {
     if (order?.settlementCaptureState === "not_captured") return false;
+    // W3-R5-F1: the lane is now evidence-based (see classifyOnlineLane), so a
+    // merely PRICED online draft — `createOnlineDraft` writes `pricing.split`
+    // and a pending payment before any money moves — is no longer "online".
+    // The explicit guard stays: a row that reaches here through split-only
+    // pricing without any capture/paid evidence is still not money.
+    if (!hasOnlineCaptureEvidence(order)) return false;
     return collectedPaiseOf(order) > 0;
   }
   if (!isCashCompleted(order)) return false;
@@ -464,6 +473,34 @@ function gatewayCapturePaiseOf(order: any): number {
   return 0;
 }
 
+/**
+ * W3-R5-F1: proof that an online row actually took money, as opposed to merely
+ * being PRICED.
+ *
+ * `createOnlineDraft` writes `pricing` (including `split.totalAmountPaise`) and
+ * `paymentStatus: "pending"` in the same create — before Razorpay has been
+ * touched. Reading that priced total as a collection made an abandoned,
+ * never-swept draft a "money-bearing un-stamped order", so the month's
+ * completeness probe (`legacyUnstampedOrders`) reported > 0 for ever and the
+ * statement could never be marked paid.
+ *
+ * Evidence, in order:
+ *  - the server channel marker `paymentChannel === "razorpay"` (every live
+ *    capture/recovery writer stamps it);
+ *  - an explicit gateway capture amount (`payment.capturedAmountPaise`) — the
+ *    legacy shape that carries real money with no marker;
+ *  - a paid payment state (`payment.status` / `paymentStatus` =
+ *    completed|captured|paid), which legacy captures wrote without either.
+ * `pricing.split` is deliberately NOT evidence: every walk-in order stores it.
+ */
+function hasOnlineCaptureEvidence(order: any): boolean {
+  if (String(order?.paymentChannel ?? "").trim().toLowerCase() === "razorpay") return true;
+  if (explicitGatewayCapturePaiseOf(order) > 0) return true;
+  return [order?.payment?.status, order?.["payment.status"], order?.paymentStatus]
+    .map((status) => String(status ?? "").trim().toLowerCase())
+    .some((status) => status === "completed" || status === "captured" || status === "paid");
+}
+
 /** A row that identifies as cash / counter-UPI by tender, never as gateway. */
 function isCounterTender(order: any): boolean {
   const tender = tenderMethod(order);
@@ -484,9 +521,12 @@ function classifyOnlineLane(order: any): OnlineLane {
   if (isCounterTender(order)) {
     return explicitGatewayCapturePaiseOf(order) > 0 ? "ambiguous" : "not_online";
   }
-  // No marker and not a counter tender: explicit gateway money claims the
-  // online lane (never the grandTotal fallback, which cash orders share too).
-  return gatewayCapturePaiseOf(order) > 0 ? "online" : "not_online";
+  // No marker and not a counter tender: the row claims the online lane only
+  // when something proves a gateway capture happened — the explicit capture
+  // amount or a paid payment state. `pricing.split.totalAmountPaise` alone is
+  // just the price it billed: `createOnlineDraft` stores it with
+  // `paymentStatus: "pending"` before any money moves (W3-R5-F1).
+  return hasOnlineCaptureEvidence(order) ? "online" : "not_online";
 }
 
 function tenderMethod(order: any): string {
@@ -1279,8 +1319,10 @@ export function settlementStatementId(branchId: string, monthKey: string, versio
 }
 
 /**
- * The statement document. Amounts are computed here, once, from the summary
- * and the fee — never re-derived by a client.
+ * The statement document. Amounts are computed here, once, from the summary —
+ * never re-derived by a client. The legacy `fee` input is still accepted so old
+ * callers keep compiling, but no fee line is applied (see the owner decisions
+ * below).
  */
 export function buildSettlementStatement(input: BuildSettlementStatementInput): SettlementStatement {
   // Owner decision 2026-11-30: the branch pays the 5% + GST brand commission

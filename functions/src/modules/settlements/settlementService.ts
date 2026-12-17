@@ -22,6 +22,7 @@ import {
   type SettlementPaymentRecord,
 } from "./settlementMath";
 import { adminAuditLogExpiresAt } from "../audit/auditLog";
+import { captureOpsFailure, opsFailureSnapshotId } from "../ops/opsAlerts";
 
 /**
  * Franchise settlement service (owner decision 2026-11-30, cash courier
@@ -60,6 +61,21 @@ export const SETTLEMENT_AUDIT = "admin_audit_logs";
 /** M6: one payment ledger per branch and month, independent of statement versions. */
 export const SETTLEMENT_PAYMENTS = "settlement_payments";
 export const CAPTURE_REGENERATION = "settlement_capture_regeneration";
+
+/**
+ * W3-R5-F3: how long a pending counter hand-over may keep blocking its
+ * branch/month before it is dropped with an ops alert.
+ *
+ * Every generation already rescans, and a published statement clears the
+ * entries it counted. An entry that never becomes countable (its order was
+ * deleted, or its stored stamp can no longer be matched) would otherwise block
+ * the month for ever. The window is measured from the entry's OWN hand-over
+ * instant when readable — never from the month close alone — so a hand-over
+ * that legitimately lands mid-generation stays blocking and gets rescanned.
+ */
+export const SETTLEMENT_PENDING_CORRECTION_STALE_DAYS = 45;
+
+const PENDING_CORRECTION_STALE_MS = SETTLEMENT_PENDING_CORRECTION_STALE_DAYS * 24 * 60 * 60 * 1000;
 
 /**
  * Scan limits are CONFIG, never a buried query literal (2026-12-02). A branch
@@ -587,6 +603,79 @@ export function classifySettlementPendingCorrections(
   return { includedOrderIds, blockingOrderIds };
 }
 
+/** Outcome of classifying pending hand-overs against one scan, with expiry. */
+export interface SettlementPendingResolution {
+  /** Entries the scan already counted — discharged by this publication. */
+  includedOrderIds: string[];
+  /** Entries still blocking: the publication must abort and rescan. */
+  blockingOrderIds: string[];
+  /** Entries that can never be discharged; cleared with an ops alert. */
+  droppedOrderIds: string[];
+}
+
+/** The instant a pending entry was recorded, if it carries a readable one. */
+function pendingCorrectionRecordedAtMs(entry: any): number {
+  const raw = entry?.completedAtMs ?? entry?.createdAtMs;
+  const value = typeof raw === "number" ? raw : Number(raw);
+  return Number.isFinite(value) && value > 0 ? value : NaN;
+}
+
+/**
+ * W3-R5-F3: `classifySettlementPendingCorrections` plus expiry, so a stale
+ * entry cannot block a branch/month for ever.
+ *
+ * An entry is DROPPED (and the caller alerts ops) when:
+ *  - its order document no longer exists — no rescan can ever produce it, and a
+ *    deleted order carries no money to settle; or
+ *  - it is older than `SETTLEMENT_PENDING_CORRECTION_STALE_DAYS`, measured from
+ *    its own hand-over stamp (from the month close only when the stamp is
+ *    unreadable). A hand-over landing mid-generation has a fresh stamp and
+ *    therefore keeps blocking until a rescan counts it.
+ *
+ * `expireStale: false` (a truncated scan) keeps every existing order's entry:
+ * the bounded scan is already flagged incomplete and a wider rescan may still
+ * count it. A deleted order is always dropped — it cannot be rescanned.
+ */
+export async function resolveSettlementPendingCorrections(
+  pending: unknown,
+  scannedOrders: readonly any[],
+  month: { endMs: number },
+  now: number,
+  orderExists: (orderId: string) => Promise<boolean>,
+  opts?: { expireStale?: boolean }
+): Promise<SettlementPendingResolution> {
+  const { includedOrderIds, blockingOrderIds } =
+    classifySettlementPendingCorrections(pending, scannedOrders);
+  const resolution: SettlementPendingResolution = {
+    includedOrderIds,
+    blockingOrderIds: [],
+    droppedOrderIds: [],
+  };
+  if (!pending || typeof pending !== "object" || Array.isArray(pending)) return resolution;
+  const expireStale = opts?.expireStale !== false;
+  const entriesByOrderId = new Map<string, any>();
+  for (const [key, raw] of Object.entries(pending as Record<string, any>)) {
+    const orderId = String((raw as any)?.orderId || key || "");
+    if (orderId && !entriesByOrderId.has(orderId)) entriesByOrderId.set(orderId, raw);
+  }
+  for (const orderId of blockingOrderIds) {
+    if (!(await orderExists(orderId))) {
+      resolution.droppedOrderIds.push(orderId);
+      continue;
+    }
+    if (expireStale && Number.isFinite(now)) {
+      const recordedAt = pendingCorrectionRecordedAtMs(entriesByOrderId.get(orderId));
+      const windowStart = Number.isFinite(recordedAt) ? recordedAt : Number(month?.endMs) || 0;
+      if (windowStart > 0 && now - windowStart > PENDING_CORRECTION_STALE_MS) {
+        resolution.droppedOrderIds.push(orderId);
+        continue;
+      }
+    }
+    resolution.blockingOrderIds.push(orderId);
+  }
+  return resolution;
+}
+
 // Serialize all publications for the same branch/month, including retries.
 // An older scan which began before a capture move must finish before its
 // compensating publication; it must not supersede the repaired statement.
@@ -691,7 +780,18 @@ async function generateSettlementStatementAttempt(
   const pendingPeekRef = db.collection(SETTLEMENT_VERSIONS).doc(`${branchId}_${monthKey}`);
   const pendingPeekSnap: any = await pendingPeekRef.get();
   const pendingPeekData = pendingPeekSnap?.exists ? (pendingPeekSnap.data() as any) : null;
-  const peekClass = classifySettlementPendingCorrections(pendingPeekData?.pendingCorrections, orders);
+  const readPeekOrderExists = async (orderId: string): Promise<boolean> => {
+    const snap: any = await db.collection("orders").doc(orderId).get();
+    return !!(snap && snap.exists);
+  };
+  const peekClass = await resolveSettlementPendingCorrections(
+    pendingPeekData?.pendingCorrections,
+    orders,
+    month,
+    now,
+    readPeekOrderExists,
+    { expireStale: !truncated }
+  );
   // A truncated scan cannot be fixed by rescanning with the same bounds: the
   // blocking hand-over may sit beyond the cap forever. Publish the honest
   // incomplete floor instead (truncation already blocks payment) and retain
@@ -726,6 +826,8 @@ async function generateSettlementStatementAttempt(
   const ledgerRef = db.collection(SETTLEMENT_PAYMENTS).doc(`${branchId}_${monthKey}`);
   const versionsRef = db.collection(SETTLEMENT_VERSIONS).doc(`${branchId}_${monthKey}`);
   let statement: SettlementStatement | undefined;
+  // Stale entries cleared by this publication (the transaction cannot alert).
+  let droppedPendingOrderIds: string[] = [];
   await (db as any).runTransaction(async (tx: any) => {
     const [ledgerSnap, versionsSnap]: any[] = await Promise.all([
       tx.get(ledgerRef),
@@ -738,7 +840,17 @@ async function generateSettlementStatementAttempt(
     // Firestore retries this callback onto the fresh snapshot — which then
     // aborts here (before any write) and the wrapper rescans with the sale
     // counted. Included entries are cleared below in the same publish write.
-    const pendingClass = classifySettlementPendingCorrections(versionsData?.pendingCorrections, orders);
+    const pendingClass = await resolveSettlementPendingCorrections(
+      versionsData?.pendingCorrections,
+      orders,
+      month,
+      now,
+      async (orderId: string) => {
+        const snap: any = await tx.get(db.collection("orders").doc(orderId));
+        return !!(snap && snap.exists);
+      },
+      { expireStale: !truncated }
+    );
     // Same truncation rule as the peek above: on a truncated scan, publish the
     // flagged incomplete floor and retain the entry (remainingPending) rather
     // than aborting every rescan with the same bounds.
@@ -749,10 +861,19 @@ async function generateSettlementStatementAttempt(
         409
       );
     }
+    const dischargedOrderIds = new Set(pendingClass.includedOrderIds);
+    const droppedOrderIds = new Set(pendingClass.droppedOrderIds);
+    droppedPendingOrderIds = pendingClass.droppedOrderIds;
     const remainingPending: Record<string, unknown> = {};
     if (versionsData?.pendingCorrections && typeof versionsData.pendingCorrections === "object") {
       for (const [pendingId, pendingEntry] of Object.entries(versionsData.pendingCorrections)) {
-        if (!pendingClass.includedOrderIds.includes(pendingId)) remainingPending[pendingId] = pendingEntry;
+        // W3-R5-F3: match on the ENTRY's orderId (what the classifier reports),
+        // never on the map key alone — a legacy entry keyed by a different id
+        // was never cleared and blocked its month for ever.
+        const entryOrderId = String((pendingEntry as any)?.orderId || pendingId || "");
+        if (dischargedOrderIds.has(entryOrderId)) continue;
+        if (droppedOrderIds.has(entryOrderId)) continue;
+        remainingPending[pendingId] = pendingEntry;
       }
     }
     const version =
@@ -772,6 +893,13 @@ async function generateSettlementStatementAttempt(
       priorSettledNetPaise: Number(ledgerData?.settledNetPaise) || 0,
       priorPaymentRecords: Array.isArray(ledgerData?.payments) ? ledgerData.payments : [],
     });
+    if (pendingClass.droppedOrderIds.length > 0) {
+      // W3-R5-F3: the entry was cleared rather than left blocking for ever.
+      // The statement still publishes; the dropped ids go to ops (below).
+      statement.notes.push(
+        `${pendingClass.droppedOrderIds.length} pending counter hand-over(s) could not be matched to a scanned order and were cleared from this month's pending list; reconcile the affected orders manually.`
+      );
+    }
     // ALL reads first: Firestore rejects any tx.get() after a tx.set().
     // The cycle-9 500 was exactly this error when a month had prior versions.
     // Prior versions are retired by known document id in ONE batched read,
@@ -816,6 +944,26 @@ async function generateSettlementStatementAttempt(
     outstandingPaise: statement!.outstandingPaise,
     source,
   });
+  if (droppedPendingOrderIds.length > 0) {
+    // Best effort and never throws: the statement is already published, and a
+    // failed alert must not turn a completed settlement into an error.
+    await captureOpsFailure({
+      snapshotId: opsFailureSnapshotId(
+        "settlement_pending_correction_dropped",
+        `${branchId}_${monthKey}`
+      ),
+      message:
+        `${droppedPendingOrderIds.length} pending counter hand-over(s) for ${branchId} ${monthKey} ` +
+        "could not be matched to a scanned order and were cleared; reconcile the orders manually",
+      context: {
+        branchId,
+        monthKey,
+        orderIds: droppedPendingOrderIds.slice(0, 20),
+        staleAfterDays: SETTLEMENT_PENDING_CORRECTION_STALE_DAYS,
+      },
+      severity: "high",
+    });
+  }
   return statement!;
 }
 

@@ -778,6 +778,43 @@ describe("mid-flight counter hand-over (pending corrections)", () => {
     expect(Object.keys(savedDocs).filter((p) => p.startsWith("branch_settlements/"))).toEqual([]);
   });
 
+  it("clears an entry by its orderId even when the map KEY differs (W3-R5-F3)", async () => {
+    seedCash("mid_keyed", BRANCH, NOV.startMs + 2000, 1200);
+    savedDocs["orders/mid_keyed"].cashCompletedAtMs = HANDOVER_AT;
+    // Legacy shape: the map key is NOT the orderId. The old clearer matched on
+    // the key only, so this entry survived every publication for ever.
+    savedDocs[`settlement_versions/${BRANCH}_2026-11`] = {
+      branchId: BRANCH,
+      monthKey: "2026-11",
+      latestVersion: 0,
+      pendingCorrections: {
+        legacy_key_xyz: {
+          orderId: "mid_keyed", tender: "cash", completedAtMs: HANDOVER_AT, monthKey: "2026-11",
+        },
+      },
+    };
+    const statement = await generateSettlementStatement({
+      branchId: BRANCH, monthKey: "2026-11", caller: OWNER, source: "on_demand", now: DEC_1ST,
+    });
+    expect(statement!.cashOrders).toBe(1);
+    expect(savedDocs[`settlement_versions/${BRANCH}_2026-11`].pendingCorrections).toEqual({});
+  });
+
+  it("drops an entry whose order was deleted instead of blocking the month for ever (W3-R5-F3)", async () => {
+    seedOnline("alive_sale", BRANCH, NOV.startMs + 1000, 50000);
+    // The order is gone: no rescan can ever carry its completion stamp, so the
+    // entry could never be discharged and every generation aborted 409.
+    seedPending("deleted_order", "cash", HANDOVER_AT);
+    const statement = await generateSettlementStatement({
+      branchId: BRANCH, monthKey: "2026-11", caller: OWNER, source: "on_demand", now: DEC_1ST,
+    });
+    expect(statement).not.toBeNull();
+    expect(statement!.onlineOrders).toBe(1);
+    expect(savedDocs[`settlement_versions/${BRANCH}_2026-11`].pendingCorrections).toEqual({});
+    // The drop is surfaced, never silent.
+    expect((statement!.notes || []).join(" ")).toMatch(/pending counter hand-over/i);
+  });
+
   it("aborts the pre-hand-over scan, rescans, and publishes WITH the mid-flight hand-over", async () => {
     seedCash("mid_race", BRANCH, NOV.startMs + 2000, 1200, "READY_FOR_PICKUP");
     const originalCollection = mockDb.collection;

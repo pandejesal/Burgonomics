@@ -19,9 +19,19 @@
  *    payment.capturedAtMs). No capture -> no key, state "unknown",
  *    unresolved true (rationpay.service.ts verify/recovery and
  *    webhookHandler.ts payment.captured write exactly this).
- *  - cash and every other non-online row: settlementEffectiveAtMs = placedAt
- *    (the doc's createdAt), state "confirmed", unresolved false, exactly as
- *    createCashOrder.ts:557-560 writes it. Legacy cash is NEVER unresolved.
+ *  - cash and every other non-online row: the recorded HAND-OVER instant wins
+ *    (`cashCompletedAtMs`, else `cashCollectedAtMs` — cashCompletion.ts:41-51
+ *    moves the month exactly there), so a sale handed over after IST midnight
+ *    is stamped in the month it was actually collected. A terminal-completed
+ *    cash row with NO readable hand-over instant is stamped nothing: it is
+ *    left unresolved (state "unknown", unresolved true) instead of guessing
+ *    `createdAt`, which would book the money in the placement month.
+ *  - a non-online row that is not terminal-completed (a still-pending COD sale)
+ *    keeps the placement fallback (`createdAt`, else `placedAt`), exactly as
+ *    createCashOrder.ts writes it: no money has been handed over yet.
+ *  - counter-UPI rows keep the placement fallback even when completed: their
+ *    live writer (`createWalkIn`) stamps placement and `counterUpiCompletion`
+ *    deliberately never moves the month.
  *  - cancelled razorpay rows are EXCLUDED: on an update that changes only
  *    settlement fields, onOrderStatusChangedNotificationTrigger reaches the
  *    refund reconcile BEFORE its status-delta gate, and
@@ -69,6 +79,49 @@ export function providerCapturedAtMs(_order: any): number | undefined {
   return undefined;
 }
 
+/**
+ * Statuses where a cash order's money is really in the branch's hands. Mirrors
+ * `CASH_COMPLETED_STATUSES` in settlementMath (kept as a local copy because the
+ * backfill must not import the settlement service or Firestore-adjacent code).
+ */
+const CASH_COMPLETED_STATUSES = new Set([
+  "delivered",
+  "completed",
+  "complete",
+  "picked_up",
+  "pickedup",
+  "handed_over",
+  "closed",
+]);
+
+function statusCodeOf(order: any): string {
+  const raw = order?.status;
+  const code = typeof raw === "string" ? raw : raw?.code;
+  return String(code || "").trim().toUpperCase();
+}
+
+/**
+ * The recorded cash hand-over instant, when the row carries a readable one.
+ * `cashCompletedAtMs` is written by both completion lanes; `cashCollectedAtMs`
+ * is the counter/COD hand-over stamp. Numbers, Firestore Timestamps and ISO
+ * strings are all read by the shared `ms()` normaliser.
+ */
+export function recordedCashHandoverMs(order: any): number | undefined {
+  return ms(order?.cashCompletedAtMs) ?? ms(order?.cashCollectedAtMs);
+}
+
+/**
+ * Counter-UPI ticked at the till: its live writer stamps the entry (placement)
+ * instant and the completion path never moves the month, so the placement
+ * fallback below IS its live semantics — not a completed-cash hand-over.
+ */
+function isCounterUpiRow(order: any): boolean {
+  if (ms(order?.counterUpiCompletedAtMs) !== undefined) return true;
+  const raw = order?.counterUpiCollectedPaise;
+  if (typeof raw === "number" && Number.isFinite(raw)) return true;
+  return typeof raw === "string" && raw.trim() !== "" && Number.isFinite(Number(raw));
+}
+
 export function planSettlementPatch(order: any): { skip?: string; patch: Patch } {
   if (typeof order?.settlementEffectiveAtMs === "number") {
     return { skip: "already_backfilled", patch: {} };
@@ -91,11 +144,17 @@ export function planSettlementPatch(order: any): { skip?: string; patch: Patch }
         }
       : { settlementCaptureState: "unknown", settlementCaptureUnresolved: true };
   } else {
-    // createCashOrder.ts:557-560 — placedAt is the doc's server-placed time.
+    // W3-R5-F2: a cash sale is earned at HAND-OVER, not at placement. The
+    // recorded hand-over instant therefore decides the month; `createdAt` is
+    // only the fallback for a row that has not completed yet (and for the
+    // counter-UPI lane, whose live writer stamps placement on purpose).
+    const handover = recordedCashHandoverMs(order);
+    const completed = CASH_COMPLETED_STATUSES.has(statusCodeOf(order).toLowerCase());
     const placed = ms(order?.createdAt) ?? ms(order?.placedAt);
-    patch = placed
+    const stamped = handover ?? (completed && !isCounterUpiRow(order) ? undefined : placed);
+    patch = stamped
       ? {
-          settlementEffectiveAtMs: placed,
+          settlementEffectiveAtMs: stamped,
           settlementCaptureState: "confirmed",
           settlementCaptureUnresolved: false,
         }

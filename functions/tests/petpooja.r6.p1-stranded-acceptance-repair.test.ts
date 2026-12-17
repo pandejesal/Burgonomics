@@ -185,7 +185,10 @@ vi.mock("../src/core/errors", async (importOriginal) => {
 });
 
 import { retryPendingPetpoojaOrdersWorker } from "../src/modules/petpooja/petpooja.scheduler";
-import { pushOrderToPetpooja } from "../src/modules/petpooja/orderPush";
+import {
+  pushOrderToPetpooja,
+  strandedAcceptanceRepairPatch,
+} from "../src/modules/petpooja/orderPush";
 import { dispatchFCM } from "../src/modules/notifications/fcm.service";
 import { config } from "../src/config/env";
 
@@ -326,6 +329,97 @@ describe("W2-R6-F1 - acceptance dedupe is self-healing (no stranded processing r
     expect(doc.petpoojaStatus).toBe("reconciliation_required");
     expect(doc.petpoojaAmbiguousProcessing).toBe(true);
     expect(doc.kotSyncFailed).toBe(true);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("W3-R6-F1 - the acceptance repair consults BOTH status spellings", () => {
+  let fetchMock: any;
+
+  beforeEach(() => {
+    for (const key of Object.keys(savedDocs)) delete savedDocs[key];
+    errorSnapshots.length = 0;
+    vi.mocked(dispatchFCM).mockClear();
+    vi.mocked(dispatchFCM).mockResolvedValue(true as never);
+    fetchMock = vi.fn(async () => {
+      throw new Error("the POS must never be contacted for an accepted row");
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    config.mock.petpoojaPos = false;
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("returns null for an id-less acceptance whose manual park lives on petpoojaSyncStatus alone", () => {
+    // `petpoojaStatus` is absent entirely; the operator-visible park is on the
+    // sibling spelling. Repairing from `petpoojaStatus` only used to overwrite
+    // it with `accepted_unconfirmed` and null every claim.
+    expect(
+      strandedAcceptanceRepairPatch({
+        petpoojaAcceptedNoId: true,
+        petpoojaSyncStatus: "reconciliation_required",
+      })
+    ).toBeNull();
+  });
+
+  it("returns null for a dead-lettered row (syncStatus failed + kotSyncFailed)", () => {
+    expect(
+      strandedAcceptanceRepairPatch({
+        petpoojaOrderId: "pp_1",
+        petpoojaSyncStatus: "failed",
+        kotSyncFailed: true,
+      })
+    ).toBeNull();
+  });
+
+  it("returns null when the ambiguous-processing flag stands alone (neither status set)", () => {
+    expect(
+      strandedAcceptanceRepairPatch({
+        petpoojaOrderId: "pp_2",
+        petpoojaAmbiguousProcessing: true,
+      })
+    ).toBeNull();
+  });
+
+  it("still repairs a processing row whose only acceptance fact is the marker", () => {
+    const patch = strandedAcceptanceRepairPatch({
+      petpoojaAcceptedNoId: true,
+      petpoojaStatus: "processing",
+    });
+    expect(patch).not.toBeNull();
+    expect(patch).toMatchObject({
+      petpoojaStatus: "accepted_unconfirmed",
+      petpoojaSyncStatus: "accepted_unconfirmed",
+      petpoojaClaimedAt: null,
+      petpoojaPushClaimedAt: null,
+      petpoojaNextRetryAtMs: null,
+      petpoojaAcceptanceRepairedAt: "MOCK_TIMESTAMP",
+    });
+  });
+
+  it("the crash lane leaves a syncStatus-only park intact (no status rewrite, no claim nulling)", async () => {
+    const now = Date.now();
+    // Reachable by the crash lane (stale `processing` claim) while the park is
+    // recorded on `petpoojaSyncStatus` only — the shape the old repair mangled.
+    seedAcceptedOrder("ord_sync_only_park", {
+      petpoojaStatus: "processing",
+      petpoojaSyncStatus: "reconciliation_required",
+      petpoojaOrderId: "pp_sync_only",
+      petpoojaClaimedAt: now - 15 * MINUTE,
+      petpoojaPushClaimedAt: now - 15 * MINUTE,
+    });
+
+    const tick = await retryPendingPetpoojaOrdersWorker();
+    expect(tick.failedCount).toBe(0);
+
+    const doc = savedDocs["orders/ord_sync_only_park"];
+    expect(doc.petpoojaStatus).toBe("processing");
+    expect(doc.petpoojaSyncStatus).toBe("reconciliation_required");
+    expect(doc.petpoojaAcceptanceRepairedAt).toBeUndefined();
+    expect(doc.petpoojaClaimedAt).toBe(now - 15 * MINUTE);
+    expect(doc.petpoojaPushClaimedAt).toBe(now - 15 * MINUTE);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });

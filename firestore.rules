@@ -2300,7 +2300,7 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
-    // COUPON AUTHORITY (audit 2026-11-20 Â§1.6). The server is the ONLY writer,
+    // COUPON AUTHORITY (audit 2026-11-20 sec 1.6). The server is the ONLY writer,
     // and — after this wave — the only READER too: the customer app asks
     // POST /coupons/quote and GET /coupons/available, so no client needs the raw
     // documents. The previous `allow read: if true` let any scraper enumerate

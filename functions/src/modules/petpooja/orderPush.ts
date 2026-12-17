@@ -2482,15 +2482,31 @@ const ACCEPTANCE_SETTLED_STATUSES: ReadonlySet<string> = new Set([
  * `null` when it is already settled. The repair never POSTs and never changes
  * WHAT the POS knows — it only records the acceptance that already exists and
  * releases the stale claims that kept the row out of every lane.
+ *
+ * W3-R6-F1: BOTH status spellings are consulted, because the sibling predicates
+ * that already guard this row (`isPetpoojaManualReconciliationParked`,
+ * `hasRecordedPosAcceptance`) treat either one as authoritative. A row can
+ * carry the acceptance marker while the operator-visible outcome lives on
+ * `petpoojaSyncStatus` alone (`reconciliation_required` / `failed` / `synced`
+ * with `petpoojaStatus` absent or stale) — repairing from `petpoojaStatus`
+ * only would overwrite that outcome and null its claims, silently dropping a
+ * manual-reconciliation park the operator still owes.
  */
 export function strandedAcceptanceRepairPatch(order: any): Record<string, any> | null {
   const posOrderId =
     typeof order?.petpoojaOrderId === "string" ? order.petpoojaOrderId.trim() : "";
   const acceptedNoId = order?.petpoojaAcceptedNoId === true || !!order?.petpoojaAcceptedNoId;
   if (!posOrderId && !acceptedNoId) return null;
-  const currentStatus =
-    typeof order?.petpoojaStatus === "string" ? order.petpoojaStatus.trim() : "";
+  const statusOf = (value: any) => (typeof value === "string" ? value.trim() : "");
+  const currentStatus = statusOf(order?.petpoojaStatus);
+  const syncStatus = statusOf(order?.petpoojaSyncStatus);
+  // Operator-visible decisions are not bookkeeping gaps. The manual-
+  // reconciliation / dead-letter fence reads BOTH spellings (and the
+  // ambiguous-processing flag, which stands alone because a partially written
+  // row can carry it with neither status set).
+  if (isPetpoojaManualReconciliationParked(order)) return null;
   if (ACCEPTANCE_SETTLED_STATUSES.has(currentStatus)) return null;
+  if (ACCEPTANCE_SETTLED_STATUSES.has(syncStatus)) return null;
   // Canonical acceptance state: a POS id means the ticket is traceable at the
   // outlet (`synced`); an id-less ack is `accepted_unconfirmed` — never
   // `synced`, which would assert a reconciliation handle we do not have.

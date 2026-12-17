@@ -549,6 +549,40 @@ describe("Deploy workflow contracts (production + staging)", () => {
   });
 
   /**
+   * Round-7 finding W3-R7-F4: production's petpooja_only guard refused only
+   * `firestore`, so `deploy_scope=storage` + `petpooja_only` passed a check that
+   * exists to stop a Petpooja-only run from going anywhere but the functions
+   * lane. Staging already refused both. The guard is enumerated from each
+   * workflow's own deploy_scope choice list, so a newly offered scope cannot
+   * slip past the refusal.
+   */
+  it("both lanes refuse petpooja_only for every scope that is not functions/both", () => {
+    for (const name of deployWorkflows) {
+      const yml = readDeployWorkflow(name);
+      const scopeBlock = yml.slice(
+        yml.indexOf("\n      deploy_scope:\n"),
+        yml.indexOf("\n      petpooja_only:\n"),
+      );
+      const options = [...scopeBlock.matchAll(/^\s{10}- (\w+)$/gm)].map((m) => m[1]);
+      expect(options, `${name}: deploy_scope options`).toContain("functions");
+      expect(options, `${name}: deploy_scope options`).toContain("both");
+      expect(options, `${name}: deploy_scope options`).toContain("storage");
+
+      const guardAt = yml.indexOf('\n          if [ "$petpooja_only" = "true" ] &&');
+      expect(guardAt, `${name}: petpooja_only scope guard`).toBeGreaterThan(-1);
+      const guardEnd = yml.indexOf("\n          fi", guardAt);
+      expect(guardEnd, `${name}: petpooja_only scope guard end`).toBeGreaterThan(guardAt);
+      const guard = yml.slice(guardAt, guardEnd);
+
+      for (const scope of options.filter((option) => option !== "functions" && option !== "both")) {
+        expect(guard, `${name}: petpooja_only accepts deploy_scope=${scope}`).toContain(
+          `"${scope}"`,
+        );
+      }
+    }
+  });
+
+  /**
    * Round-7 finding W1-R7-F8: the staging writer accepted
    * PETPOOJA_ENABLED=true with no endpoint URLs, while production failed closed.
    * An enabled bridge with no menu/order/cancel URL only fails later, per call.

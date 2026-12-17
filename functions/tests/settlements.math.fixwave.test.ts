@@ -212,6 +212,56 @@ describe("W2-R5-F1 — the online lane keys on evidence, not only the channel ma
   });
 });
 
+describe("W3-R5-F1 — a merely PRICED online draft is not money", () => {
+  // Exact shape createOnlineDraft writes in the create (createOnlineDraft.ts:
+  // 516-571): pricing totals (including `split`) and paymentStatus "pending" are
+  // stored before Razorpay is ever touched, and no settlement stamp exists.
+  const draft = {
+    id: "ord_online_draft",
+    branchId: "br_a",
+    createdAt: { toMillis: () => NOV.startMs + 2000 },
+    paymentMethod: "online",
+    paymentStatus: "pending",
+    payment: { method: "online", label: "Pay Online", status: "pending" },
+    status: { code: "PLACED" },
+    pricing: { grandTotal: 500, split: { totalAmountPaise: 50000 } },
+    onlineDraft: { version: 1, paymentStarted: false },
+  };
+
+  it("does not count an abandoned, never-paid draft as a money-bearing un-stamped order", () => {
+    expect(isUnstampedSettlementOrder(draft)).toBe(false);
+    expect(summarizeSettlementOrders([draft], scope(NOV)).onlineOrders).toBe(0);
+  });
+
+  it("still counts a legacy CAPTURED row with no channel marker (paid evidence)", () => {
+    const captured = {
+      ...draft,
+      paymentMethod: undefined,
+      paymentStatus: "completed",
+      payment: { capturedAmountPaise: 42000, status: "completed" },
+      status: { code: "DELIVERED" },
+      pricing: { grandTotal: 420, split: { totalAmountPaise: 42000 } },
+    };
+    expect(isUnstampedSettlementOrder(captured)).toBe(true);
+    // Same money, stamped: it is counted as an online collection.
+    const summary = summarizeSettlementOrders(
+      [{ ...captured, settlementEffectiveAtMs: NOV.startMs + 2000 }],
+      scope(NOV)
+    );
+    expect(summary.onlineOrders).toBe(1);
+    expect(summary.onlineCollectedPaise).toBe(42000);
+  });
+
+  it("still counts a legacy captured row that carries the razorpay channel marker", () => {
+    const channelOnly = {
+      ...draft,
+      paymentChannel: "razorpay",
+      pricing: { grandTotal: 500, split: { totalAmountPaise: 50000 } },
+    };
+    expect(isUnstampedSettlementOrder(channelOnly)).toBe(true);
+  });
+});
+
 describe("W2-R5-F4 — full-refund detection reads both refundStatus spellings", () => {
   it("produces the same refundEvidenceMissingOrders from the top-level and nested spellings", () => {
     const topLevel = online("ord_refund_top", {

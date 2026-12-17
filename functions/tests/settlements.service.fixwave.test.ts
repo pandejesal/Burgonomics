@@ -631,6 +631,53 @@ describe("R5-F1 un-stamped legacy orders can never be silently omitted", () => {
     expect(statement.complete).toBe(true);
   });
 
+  it("does not treat an abandoned, never-paid online draft as money (W3-R5-F1)", async () => {
+    seedOnline("stamped_ok_draft", NOV.startMs + 1000);
+    // Exact createOnlineDraft shape: priced split + pending payment + no stamp.
+    savedDocs["orders/draft_abandoned"] = {
+      id: "draft_abandoned",
+      branchId: BRANCH,
+      createdAt: { toMillis: () => NOV.startMs + 2000 },
+      paymentMethod: "online",
+      paymentStatus: "pending",
+      payment: { method: "online", label: "Pay Online", status: "pending" },
+      status: { code: "PLACED" },
+      pricing: { grandTotal: 500, split: { totalAmountPaise: 50000 } },
+      onlineDraft: { version: 1, paymentStarted: false },
+    };
+
+    const statement = (await generate())!;
+    // The draft has no stamp, so it is invisible to the month query — and it is
+    // not money, so the completeness probe must not block the month for ever.
+    expect(statement.legacyUnstampedOrders).toBeUndefined();
+    expect(statement.complete).toBe(true);
+    expect(statement.paidStatus).toBe("unpaid");
+    await expect(pay(statement.id)).resolves.toMatchObject({ reused: false });
+  });
+
+  it("still counts a legacy CAPTURED un-stamped row beside the draft", async () => {
+    seedOnline("stamped_ok_draft2", NOV.startMs + 1000);
+    savedDocs["orders/draft_abandoned_2"] = {
+      id: "draft_abandoned_2",
+      branchId: BRANCH,
+      createdAt: { toMillis: () => NOV.startMs + 2000 },
+      paymentMethod: "online",
+      paymentStatus: "pending",
+      payment: { method: "online", status: "pending" },
+      status: { code: "PLACED" },
+      pricing: { grandTotal: 500, split: { totalAmountPaise: 50000 } },
+    };
+    seedUnstamped("legacy_paid_no_marker", NOV.startMs + 3000, {
+      paymentChannel: undefined,
+      paymentStatus: "completed",
+      payment: { capturedAmountPaise: 42000, status: "completed" },
+    });
+
+    const statement = (await generate())!;
+    expect(statement.legacyUnstampedOrders).toBe(1);
+    expect(statement.complete).toBe(false);
+  });
+
   it("still publishes an omitWhenEmpty statement when the only order is un-stamped", async () => {
     seedUnstamped("legacy_only", NOV.startMs + 2000);
 
