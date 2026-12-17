@@ -46,9 +46,20 @@ import { captureOpsFailure, opsFailureSnapshotId } from "../ops/opsAlerts";
  * Cash food money is reported for information: the branch already holds it. Its
  * completed sales carry the separate commission above, which now also covers
  * completed branch-UPI counter sales (the `cashCommission*` names are kept).
- * A regeneration never rewrites history: it creates the
- * next version. "Mark as paid" records a reference + date and moves no money —
- * this app has no payout rail.
+ * A regeneration never rewrites history: it creates the next version.
+ *
+ * Two distinct money paths, and this module only owns the first:
+ *  - "Mark as paid" (`markSettlementPaid`) records a reference + date against
+ *    the statement's payment history. It MOVES NO MONEY — it is the manual
+ *    record for a transfer made outside the app (bank UTR, cheque, cash
+ *    voucher).
+ *  - Actual payouts are made through the RazorpayX rail:
+ *    `payoutService.initiateSettlementPayout` (`POST /settlements/payout`),
+ *    which claims the branch-month ledger via `activePayoutId` before it calls
+ *    RazorpayX and refuses while a claim is live, while `payoutBlocked` is set,
+ *    or while the statement is incomplete/stale. That claim must therefore be
+ *    resolved (settled, released, or its stale claim cleared) before a manual
+ *    mark-paid is accepted.
  *
  * Reads are scoped here, in the service, because Firestore rules can only see a
  * document's own fields: a brand role reads every branch, a branch owner only
@@ -808,10 +819,22 @@ async function generateSettlementStatementAttempt(
   // the cap are unseen, so omitting here would silently skip the branch. An
   // un-stamped legacy row (or a truncated probe) is the same hazard: the branch
   // has money in the month even though the canonical query saw no order.
+  //
+  // W4-R5-F1: an ambiguous row is a blocker that contributes to NO trade
+  // counter (an unplaceable online lane increments neither `onlineOrders` nor
+  // `cashOrders`/`branchUpiOrders`; an unreadable cash total is excluded from
+  // the totals). If the month's only row is ambiguous, `traded` is false and
+  // omitting would file nothing at all — the scheduler would record `null` as
+  // "no blocker" and the money would never reach a statement or ops. Both
+  // ambiguity counts therefore force the (incomplete) statement to publish.
+  const ambiguousBlocker =
+    Math.max(0, Number(summary.onlineLaneAmbiguousOrders) || 0) > 0 ||
+    Math.max(0, Number(summary.cashAmountAmbiguousOrders) || 0) > 0;
   if (
     input.omitWhenEmpty &&
     !truncated &&
     !traded &&
+    !ambiguousBlocker &&
     !unresolved.count &&
     !unresolved.truncated &&
     !legacyUnstamped.count &&

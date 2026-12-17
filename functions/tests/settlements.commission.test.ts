@@ -332,6 +332,12 @@ describe("cash courier recovery (2026-12-06)", () => {
     expect(statement.netPayablePaise).toBe(0);
     expect(statement.notes.join(" ")).toMatch(/not yet completed/i);
     expect(statement.notes.join(" ")).toMatch(/courier/i);
+    // W4-R5-F4: a cash sale is booked at HAND-OVER (cashCompletion moves
+    // settlementEffectiveAtMs), so a later hand-over belongs to that month's
+    // statement — the note must not tell ops to regenerate this month.
+    expect(statement.notes.join(" ")).toMatch(/hand-over/i);
+    expect(statement.notes.join(" ")).toMatch(/regenerate that month/i);
+    expect(statement.notes.join(" ")).not.toMatch(/picked up when the month is regenerated/i);
   });
 
   it("says nothing about pending cash when there are none", () => {

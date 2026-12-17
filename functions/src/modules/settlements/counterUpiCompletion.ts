@@ -38,6 +38,23 @@ import { SETTLEMENT_STATEMENTS, SETTLEMENT_VERSIONS } from "./settlementService"
 const WALK_IN_CUSTOMER_ID = "cust_walkin";
 
 /**
+ * W4-R5-F2: the CURRENT statement version for a branch/month.
+ *
+ * A regenerated month's live statement is the latest version, not v001 — v001
+ * stays as immutable history and may be a superseded, incomplete or unpaid
+ * draft. Mirrors `cashCompletion.cashCompletionAfterStatementInTx`: read
+ * `settlement_versions.latestVersion` and fall back to 1 for pre-ledger months
+ * (and for a missing/unusable doc).
+ */
+async function currentSettlementVersionInTx(tx: any, branchId: string, monthKey: string): Promise<number> {
+  const versionsSnap = await tx.get(db.collection(SETTLEMENT_VERSIONS).doc(`${branchId}_${monthKey}`));
+  const versionsData =
+    versionsSnap?.exists && typeof versionsSnap.data === "function" ? versionsSnap.data() : null;
+  const rawLatestVersion = Number(versionsData?.latestVersion);
+  return Number.isSafeInteger(rawLatestVersion) && rawLatestVersion >= 1 ? rawLatestVersion : 1;
+}
+
+/**
  * Same ops list as cash late completions: one queue for "statement exists,
  * commission not in it, regeneration needed". Deterministic doc ids below
  * keep a retry from duplicating the row.
@@ -78,10 +95,13 @@ export interface CounterUpiCompletionAfterStatement {
 }
 
 /**
- * Read inside the hand-over transaction: v001 exists for every generated
- * statement. The statement that matters is the one for the order's
- * settlement (till-entry) month; the hand-over month is checked second so a
- * statement generated for that month before this hand-over is flagged too.
+ * Read inside the hand-over transaction: probe the CURRENT statement version
+ * (`settlement_versions.latestVersion`), never hard-coded v001 (W4-R5-F2).
+ * The statement that matters is the one for the order's settlement (till-entry)
+ * month; the hand-over month is checked second so a statement generated for
+ * that month before this hand-over is flagged too. A month's live statement
+ * lives on its latest version — v001 may be a superseded draft whose paid state
+ * says nothing about the version the branch actually sees.
  * `orderId` is the Firestore DOC id, which `data()` never contains.
  */
 export async function counterUpiCompletionAfterStatementInTx(
@@ -102,7 +122,10 @@ export async function counterUpiCompletionAfterStatementInTx(
     ? [settlementMonthKey, handedOverMonthKey]
     : [settlementMonthKey];
   for (const monthKey of candidateMonths) {
-    const statementId = settlementStatementId(branchId, monthKey, 1);
+    // Each candidate month carries its OWN latest version: two different months
+    // rarely share a version counter.
+    const latestVersion = await currentSettlementVersionInTx(tx, branchId, monthKey);
+    const statementId = settlementStatementId(branchId, monthKey, latestVersion);
     const snapshot = await tx.get(db.collection(SETTLEMENT_STATEMENTS).doc(statementId));
     if (!snapshot?.exists) continue;
     const data = typeof snapshot.data === "function" ? snapshot.data() : null;

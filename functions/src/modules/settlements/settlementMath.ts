@@ -1481,8 +1481,14 @@ export function buildSettlementStatement(input: BuildSettlementStatementInput): 
     );
   }
   if (input.summary.cashPendingOrders > 0) {
+    // W4-R5-F4: a counter cash sale is earned at HAND-OVER, and
+    // `cashCompletion` moves `settlementEffectiveAtMs` to the completion instant
+    // so the sale is bucketed into the hand-over month. A pending row therefore
+    // does NOT back-fill this statement's month when it completes: if it is
+    // handed over in a later month, the sale (fee + commission) is reported on
+    // THAT month's statement. Regenerating this one cannot pick it up.
     notes.push(
-      `${input.summary.cashPendingOrders} cash order(s) are not yet completed: their courier fees and commission are not charged in this statement and are picked up when the month is regenerated after completion.`
+      `${input.summary.cashPendingOrders} cash order(s) are not yet completed and are excluded from this statement: their cash, courier fee and commission are reported in the month the outlet actually hands them over (a cash sale is booked at hand-over), so a later hand-over lands on that month's statement — regenerate that month, not this one.`
     );
   }
   if (priorSettledNetPaise !== 0) {

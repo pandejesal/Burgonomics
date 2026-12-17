@@ -58,10 +58,23 @@ vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appChec
 import { SETTLEMENT_CSV_HEADERS, settlementCsv, settlementCsvRow } from "../src/modules/settlements/settlementMath";
 import { asStatement } from "../src/modules/settlements/settlementService";
 import { cashCompletionAfterStatementInTx } from "../src/modules/settlements/cashCompletion";
+import { counterUpiCompletionAfterStatementInTx } from "../src/modules/settlements/counterUpiCompletion";
 
 const SEP_1_0010_IST = Date.UTC(2026, 7, 31, 18, 40, 0); // 2026-09-01 00:10 IST
 const fakeTx = { get: async (reference: any) => reference.get() };
 const order = () => ({ branchId: "b1", settlementEffectiveAtMs: Date.UTC(2026, 7, 31, 18, 20, 0) });
+/** Paid counter-UPI walk-in: the shape `isPaidCounterUpiOrder` accepts. */
+const counterUpiOrder = () => ({
+  branchId: "b1",
+  customerId: "cust_walkin",
+  paymentMethod: "upi",
+  paymentStatus: "completed",
+  payment: { method: "upi", status: "completed" },
+  // 2026-09-01 00:09 IST: till entry and hand-over are the SAME settlement
+  // month, so exactly one candidate month is probed (counter UPI never moves
+  // the month key).
+  settlementEffectiveAtMs: Date.UTC(2026, 7, 31, 18, 39, 0),
+});
 
 beforeEach(() => h.reset());
 
@@ -122,5 +135,53 @@ describe("cash completion after-statement probes the current version", () => {
     h.docs.set("settlement_versions/b1_2026-09", { latestVersion: 3 });
     h.docs.set("branch_settlements/b1_2026-09_v001", { id: "b1_2026-09_v001", paidAtMs: 111 });
     expect(await cashCompletionAfterStatementInTx(fakeTx, order(), SEP_1_0010_IST, "ord_1")).toBeNull();
+  });
+});
+
+/**
+ * W4-R5-F2: `counterUpiCompletionAfterStatementInTx` hard-coded v001, so a
+ * regenerated month flagged against a superseded draft (and reported the wrong
+ * paid state). It must mirror the cash twin and probe the CURRENT version.
+ */
+describe("counter-UPI completion after-statement probes the current version", () => {
+  it("reads latestVersion (2) and flags the paid v002, not the v001 draft", async () => {
+    h.docs.set("settlement_versions/b1_2026-09", { latestVersion: 2 });
+    // v001 is history: still unpaid, and it must NOT be the probed statement.
+    h.docs.set("branch_settlements/b1_2026-09_v001", { id: "b1_2026-09_v001", paidAtMs: 111 });
+    h.docs.set("branch_settlements/b1_2026-09_v002", { id: "b1_2026-09_v002", paidAtMs: 222 });
+
+    const flag = await counterUpiCompletionAfterStatementInTx(
+      fakeTx,
+      counterUpiOrder(),
+      SEP_1_0010_IST,
+      "ord_upi_1"
+    );
+
+    expect(flag?.statementId).toBe("b1_2026-09_v002");
+    expect(flag?.statementPaidAtMs).toBe(222);
+    expect(flag?.settlementMonthKey).toBe("2026-09");
+  });
+
+  it("falls back to v001 when no settlement_versions doc exists", async () => {
+    h.docs.set("branch_settlements/b1_2026-09_v001", { id: "b1_2026-09_v001", paidAtMs: 111 });
+
+    const flag = await counterUpiCompletionAfterStatementInTx(
+      fakeTx,
+      counterUpiOrder(),
+      SEP_1_0010_IST,
+      "ord_upi_1"
+    );
+
+    expect(flag?.statementId).toBe("b1_2026-09_v001");
+    expect(flag?.statementPaidAtMs).toBe(111);
+  });
+
+  it("returns null when the current version doc is missing (does not resurrect v001)", async () => {
+    h.docs.set("settlement_versions/b1_2026-09", { latestVersion: 2 });
+    h.docs.set("branch_settlements/b1_2026-09_v001", { id: "b1_2026-09_v001", paidAtMs: 111 });
+
+    expect(
+      await counterUpiCompletionAfterStatementInTx(fakeTx, counterUpiOrder(), SEP_1_0010_IST, "ord_upi_1")
+    ).toBeNull();
   });
 });

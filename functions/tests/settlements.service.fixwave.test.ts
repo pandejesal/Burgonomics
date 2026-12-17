@@ -141,6 +141,7 @@ import {
   generateSettlementStatement,
   markSettlementPaid,
   resolveSettlementScanLimits,
+  runMonthlySettlementScheduler,
   SettlementError,
   type SettlementScanLimits,
 } from "../src/modules/settlements/settlementService";
@@ -726,5 +727,99 @@ describe("R5-F1 un-stamped legacy orders can never be silently omitted", () => {
     expect(statement.complete).toBe(false);
     expect(statement.paidStatus).toBe("unpaid");
     expect(statement.notes.join(" ")).toMatch(/backfill/i);
+  });
+});
+
+/**
+ * W4-R5-F1: an ambiguous row is a BLOCKER, never "no trade".
+ *
+ * `summarizeSettlementOrders` excludes an ambiguous row from every trade
+ * counter (the unplaceable online lane increments neither `onlineOrders` nor
+ * the cash/branch-UPI counters), so `traded` stays false. The scheduler's
+ * `omitWhenEmpty` path therefore returned null — filing no statement at all —
+ * and `runMonthlySettlementScheduler` recorded the branch as "skipped", i.e.
+ * as having no blocker. A branch-month whose ONLY row is ambiguous (gateway
+ * money plus a cash tender) silently disappeared from settlement.
+ */
+describe("W4-R5-F1 ambiguous-only months still produce an incomplete statement", () => {
+  const AMBIGUOUS_AT = NOV.startMs + 3000;
+
+  /**
+   * Gateway money + a cash tender and NO channel marker: `classifyOnlineLane`
+   * returns "ambiguous", so the row belongs to neither lane.
+   */
+  function seedAmbiguousOnly(id: string) {
+    savedDocs[`orders/${id}`] = {
+      id,
+      branchId: BRANCH,
+      createdAt: { toMillis: () => AMBIGUOUS_AT },
+      settlementEffectiveAtMs: AMBIGUOUS_AT,
+      customerId: "cust_walkin",
+      paymentMethod: "cod",
+      paymentStatus: "completed",
+      // The contradictory evidence: a REAL gateway capture on a cash tender.
+      payment: { method: "cod", status: "completed", capturedAmountPaise: 31_000 },
+      status: { code: "COMPLETED" },
+      pricing: { grandTotal: 310, split: { totalAmountPaise: 31_000 } },
+      cashCollectedPaise: 31_000,
+      cashCompletedAtMs: AMBIGUOUS_AT,
+    };
+  }
+
+  it("omitWhenEmpty publishes complete:false with the ambiguous-lane note", async () => {
+    seedAmbiguousOnly("ambiguous_only");
+
+    const statement = await generateSettlementStatement({
+      branchId: BRANCH,
+      monthKey: "2026-11",
+      caller: OWNER,
+      source: "on_demand",
+      now: DEC_END,
+      omitWhenEmpty: true,
+    });
+
+    expect(statement).not.toBeNull();
+    expect(statement!.onlineLaneAmbiguousOrders).toBe(1);
+    // Nothing is countable, so the statement owes nothing — but it must STILL
+    // exist so the ambiguity is visible and payment stays blocked.
+    expect(statement!.onlineOrders).toBe(0);
+    expect(statement!.cashOrders).toBe(0);
+    expect(statement!.branchUpiOrders).toBe(0);
+    expect(statement!.complete).toBe(false);
+    expect(statement!.paidStatus).toBe("unpaid");
+    expect(statement!.notes.join(" ")).toMatch(/gateway money but also declare a cash tender/i);
+    expect(statement!.notes.join(" ")).toMatch(/reconcile/i);
+    expect(savedDocs[`branch_settlements/${statement!.id}`]).toBeTruthy();
+  });
+
+  it("the scheduler files that statement instead of recording the branch as skipped", async () => {
+    seedAmbiguousOnly("ambiguous_only_scheduler");
+
+    const run = await runMonthlySettlementScheduler({
+      monthKey: "2026-11",
+      branchIds: [BRANCH],
+      caller: { uid: "scheduler" },
+      now: DEC_END,
+    });
+
+    expect(run.skipped).not.toContain(BRANCH);
+    expect(run.failed).toEqual([]);
+    expect(run.generated.map((s) => s.branchId)).toEqual([BRANCH]);
+    expect(run.generated[0].complete).toBe(false);
+    expect(run.generated[0].onlineLaneAmbiguousOrders).toBe(1);
+    expect(savedDocs[`branch_settlements/${run.generated[0].id}`]).toBeTruthy();
+  });
+
+  it("an empty month is still omitted (the gate only yields to blockers)", async () => {
+    expect(
+      await generateSettlementStatement({
+        branchId: BRANCH,
+        monthKey: "2026-11",
+        caller: OWNER,
+        source: "on_demand",
+        now: DEC_END,
+        omitWhenEmpty: true,
+      })
+    ).toBeNull();
   });
 });
