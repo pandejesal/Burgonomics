@@ -45,21 +45,28 @@ export interface AuthenticatedRequest extends Request {
 
 /**
  * Enforces Firebase ID token authentication with checkRevoked enabled.
+ *
+ * The bearer SCHEME is matched case-insensitively (`parseBearerToken`, the one
+ * canonical parser shared with the other auth lanes): RFC 7235 §2.1 makes
+ * auth-scheme case-insensitive, and before this a `bearer <token>` caller was
+ * 401'd here while the very same header authenticated on
+ * `optionalAuthWithRevocationCheck` routes. Refusals are unchanged: a missing
+ * header, another scheme or an unreadable header is still 401 "Missing or
+ * invalid", a bearer with no token after it is still 401 "Empty token", and a
+ * token that fails verification is still 401 "Token verification failed".
  */
 export async function requireAuth(
   req: AuthenticatedRequest,
   res: Response,
   next: NextFunction
 ): Promise<void> {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith("Bearer ")) {
-    res.status(401).json({ error: "Unauthorized: Missing or invalid Bearer token" });
-    return;
-  }
-
-  const token = authHeader.split("Bearer ")[1].trim();
+  const token = parseBearerToken(req.headers.authorization);
   if (!token) {
-    res.status(401).json({ error: "Unauthorized: Empty token provided" });
+    if (isBareBearerScheme(req.headers.authorization)) {
+      res.status(401).json({ error: "Unauthorized: Empty token provided" });
+      return;
+    }
+    res.status(401).json({ error: "Unauthorized: Missing or invalid Bearer token" });
     return;
   }
 
@@ -73,23 +80,23 @@ export async function requireAuth(
 }
 
 /**
- * Optional authentication middleware: populates req.user if valid token provided, but doesn't block guests.
+ * Optional authentication middleware: populates req.user if a valid token is
+ * provided, but doesn't block guests. The scheme is parsed by the same
+ * case-insensitive helper as `requireAuth`, so "optional" means "no usable
+ * token" — never "a spelling this lane happened not to recognise".
  */
 export async function optionalAuth(
   req: AuthenticatedRequest,
   res: Response,
   next: NextFunction
 ): Promise<void> {
-  const authHeader = req.headers.authorization;
-  if (authHeader && authHeader.startsWith("Bearer ")) {
-    const token = authHeader.split("Bearer ")[1].trim();
-    if (token) {
-      try {
-        const decoded = await auth.verifyIdToken(token, false);
-        req.user = decoded;
-      } catch {
-        // Continue unauthenticated
-      }
+  const token = parseBearerToken(req.headers.authorization);
+  if (token) {
+    try {
+      const decoded = await auth.verifyIdToken(token, false);
+      req.user = decoded;
+    } catch {
+      // Continue unauthenticated
     }
   }
   next();
@@ -725,12 +732,31 @@ export async function requireAppCheck(
  * Extracts the token from an `Authorization: Bearer <token>` header.
  * Returns null for any other scheme, an empty token, or extra fields — a
  * malformed header is a 401, never a "close enough" match.
+ *
+ * The scheme is matched case-insensitively (RFC 7235 §2.1) and this is the ONE
+ * parser every auth lane and the rate-limit identity use, so one spelling of a
+ * header can never be accepted on one lane and refused on another.
  */
 export function parseBearerToken(header: unknown): string | null {
   const value = Array.isArray(header) ? header[0] : header;
   if (typeof value !== "string") return null;
   const match = /^Bearer\s+(\S+)\s*$/i.exec(value);
   return match ? match[1] : null;
+}
+
+/**
+ * True when the header is the bearer scheme followed only by whitespace
+ * (`Bearer `, any case). Only used to keep the historical "Empty token
+ * provided" 401 distinct from "Missing or invalid"; it never admits anything.
+ *
+ * Deliberately anchored on trailing whitespace rather than trimming: that is
+ * exactly the shape the old exact-case `split("Bearer ")` treated as empty.
+ * HTTP parsers strip trailing OWS, so on the wire such a header arrives as a
+ * bare `Bearer`, which was — and still is — refused as "Missing or invalid".
+ */
+function isBareBearerScheme(header: unknown): boolean {
+  const value = Array.isArray(header) ? header[0] : header;
+  return typeof value === "string" && /^bearer\s+$/i.test(value);
 }
 
 /**

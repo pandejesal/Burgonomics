@@ -48,6 +48,21 @@ export function coinAdjustmentLedgerId(customerId: string, requestId: string): s
  * is never consulted, and a caller's single branch is not by itself a link to
  * the customer: the order is the proof. Runs BEFORE any replay return so a
  * retry cannot reuse a key with a different order or a different authority.
+ *
+ * Ownership is PROVEN, never matched against whichever alias happens to agree
+ * (W6-R5-F6). The old test accepted `order.customerId === customerId ||
+ * order.userId === customerId`, so an order carrying two different aliases
+ * (customerId=A, userId=B) authorised a correction against EITHER account — a
+ * branch-scoped staffer with a link to A's order could also debit B. Canonical
+ * identity is now resolved the way `deliveryHandover.service.ts` resolves it:
+ * `customerId` wins, `userId` is the fallback only when `customerId` is ABSENT
+ * (legacy orders), and a present-but-disagreeing second alias is refused.
+ *
+ * The one documented exception is a GUEST-MIGRATED order: the migration rewrites
+ * `orders.customerId` to the permanent uid while leaving `userId` on the
+ * anonymous uid it came from, and stamps that uid in `originalCustomerId`
+ * (auth/guestMigration.ts). Only that exact stamped pairing is accepted;
+ * an unstamped disagreement stays a conflict and is never used as a fallback.
  */
 async function assertAdjustmentScope(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -71,7 +86,21 @@ async function assertAdjustmentScope(
   if (!order) {
     throw coinAdjustmentError(404, "COINS_ORDER_MISSING", "The adjustment order was not found.");
   }
-  if (order.customerId !== input.customerId && order.userId !== input.customerId) {
+  const canonicalCustomerId =
+    order.customerId === undefined ? order.userId : order.customerId;
+  const disagreeingAlias =
+    order.userId !== undefined && order.userId !== canonicalCustomerId;
+  const documentedGuestMigrationAlias =
+    disagreeingAlias &&
+    typeof order.originalCustomerId === "string" &&
+    order.originalCustomerId !== "" &&
+    order.originalCustomerId === order.userId;
+  if (
+    typeof canonicalCustomerId !== "string" ||
+    !canonicalCustomerId ||
+    canonicalCustomerId !== input.customerId ||
+    (disagreeingAlias && !documentedGuestMigrationAlias)
+  ) {
     throw coinAdjustmentError(403, "COINS_ORDER_NOT_OWNED", "That order belongs to another customer.");
   }
   const branchId = typeof order.branchId === "string" && order.branchId ? order.branchId : null;

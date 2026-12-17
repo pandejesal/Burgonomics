@@ -19,6 +19,7 @@ import {
   requireRole,
   requireAppCheck,
   verifyPetpoojaAuth,
+  parseBearerToken,
   staffErrorStatus,
   AuthenticatedRequest,
 } from "./core/middleware";
@@ -519,22 +520,25 @@ async function resolveRateLimitIdentity(
     next();
     return;
   }
-  const header = req.headers.authorization;
-  if (header && header.startsWith("Bearer ")) {
-    const token = header.slice("Bearer ".length).trim();
-    if (token) {
-      try {
-        // Deferred import: `core/firebase` is already in the graph through
-        // core/middleware, so this costs a resolved promise after the first call.
-        const { auth } = await import("./core/firebase");
-        const decoded = await auth.verifyIdToken(token, false);
-        if (decoded?.uid) {
-          (req as AuthenticatedRequest & { rateLimitUid?: string }).rateLimitUid = decoded.uid;
-        }
-      } catch {
-        // Unverifiable token: anonymous for budgeting purposes. Auth still
-        // decides, and still answers 401 exactly as before.
+  // W6-R5-F4: parse the bearer with the SAME helper the auth middlewares use
+  // (`parseBearerToken`, `/^Bearer\s+(\S+)\s*$/i`). The old exact-case
+  // `header.startsWith("Bearer ")` silently ignored `bearer <token>` — a form
+  // `optionalAuthWithRevocationCheck` accepts — so that caller was budgeted as
+  // anonymous on the IP key while auth served them as themselves. Case and
+  // surrounding whitespace can never move one caller into a different bucket.
+  const token = parseBearerToken(req.headers.authorization);
+  if (token) {
+    try {
+      // Deferred import: `core/firebase` is already in the graph through
+      // core/middleware, so this costs a resolved promise after the first call.
+      const { auth } = await import("./core/firebase");
+      const decoded = await auth.verifyIdToken(token, false);
+      if (decoded?.uid) {
+        (req as AuthenticatedRequest & { rateLimitUid?: string }).rateLimitUid = decoded.uid;
       }
+    } catch {
+      // Unverifiable token: anonymous for budgeting purposes. Auth still
+      // decides, and still answers 401 exactly as before.
     }
   }
   next();
@@ -857,23 +861,6 @@ const globalQuoteGate = globalStrictRateLimit("quote");
 export const app = express();
 app.set("trust proxy", 1);
 
-// Petpooja-only production profile: serve the vendor bridge and health, and
-// refuse every payment/order/customer route. This is what lets the POS bridge
-// go live before Razorpay KYC without exposing half-configured payments.
-if (process.env.PETPOOJA_ONLY === "true") {
-  app.use((req, res, next) => {
-    const path = normalizedPath(req.path);
-    if (path === "/health" || path.startsWith("/petpooja/")) {
-      next();
-      return;
-    }
-    res.status(503).json({
-      error: "This deployment serves only the Petpooja bridge.",
-      code: "PETPOOJA_ONLY",
-    });
-  });
-}
-
 // S7 — baseline transport hardening, first in the chain so EVERY outcome
 // (including a 503 fail-closed, a 404 and an error) carries it:
 //   • `x-powered-by` advertises the runtime and version for no benefit;
@@ -915,7 +902,10 @@ app.use((req, res, next) => {
 // Fail-closed production-key guard (see enforceProductionKeysOnce above): the
 // first request through this process boots the assert, so a misconfigured
 // production deploy refuses to serve instead of silently running in mock mode.
-app.use((req, res, next) => {
+// Moved below the CORS layer and the Petpooja-only gate (W6-R5-F3): its 503 is
+// then readable by a browser caller too, and the Petpooja-only profile keeps
+// answering with its own typed refusal instead of this generic one.
+const productionKeyGuard = (req: Request, res: Response, next: NextFunction): void => {
   try {
     enforceProductionKeysOnce();
     next();
@@ -924,7 +914,7 @@ app.use((req, res, next) => {
     // config posture, which an unauthenticated caller must never learn.
     res.status(503).json({ error: "Service unavailable" });
   }
-});
+};
 
 // CORS allowlist and origin decision live in core/cors.ts (exact-match only;
 // no wildcard, no regex, no plain-http dev origin in production) so the policy
@@ -945,6 +935,43 @@ app.use(
     exposedHeaders: ["Retry-After"],
   })
 );
+
+/**
+ * Petpooja-only production profile: serve the vendor bridge and health, and
+ * refuse every payment/order/customer route. This is what lets the POS bridge
+ * go live before Razorpay KYC without exposing half-configured payments.
+ *
+ * W6-R5-F3 — mounted AFTER the security-header and CORS middlewares, not before
+ * them. The refusal is the outcome a BROWSER caller most needs to be able to
+ * read: ahead of those middlewares the 503 carried neither `nosniff` nor
+ * `Access-Control-Allow-Origin`, so the web/partner apps saw an opaque
+ * CORS/network failure instead of the typed `PETPOOJA_ONLY` body, and the S7
+ * "every outcome carries the headers" claim was false for exactly this
+ * response. Preflights are now answered by the CORS layer instead of being
+ * refused as if they were API calls.
+ *
+ * What has NOT changed: every path other than `/health` and `/petpooja/*` is
+ * still refused here, before App Check, the rate limits, auth and every route
+ * handler, so this profile still exposes only the vendor bridge. The allowed
+ * paths keep flowing through the identical downstream chain as before.
+ */
+if (process.env.PETPOOJA_ONLY === "true") {
+  app.use((req, res, next) => {
+    const path = normalizedPath(req.path);
+    if (path === "/health" || path.startsWith("/petpooja/")) {
+      next();
+      return;
+    }
+    res.status(503).json({
+      error: "This deployment serves only the Petpooja bridge.",
+      code: "PETPOOJA_ONLY",
+    });
+  });
+}
+
+// The boot guard itself runs here, after the gates whose responses must stay
+// readable/typed (see its declaration above).
+app.use(productionKeyGuard);
 
 // App Check attestation on app-originated routes only (monitor by default,
 // enforced with APP_CHECK_ENFORCEMENT=true). Webhooks and /health are

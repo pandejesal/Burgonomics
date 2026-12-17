@@ -212,6 +212,26 @@ function posSyncStatuses(order: any): string[] {
 }
 
 /**
+ * The same POS facts as `petpoojaStatus=…` / `petpoojaSyncStatus=…` tokens, so
+ * audit copy names the FIELD that carries the status. A mirror-only
+ * `processing` row used to be reported as `(petpoojaStatus=processing)` — a
+ * label on the field that was empty (W6-R6-F2).
+ */
+function posStatusSpellings(order: any): string[] {
+  const spellings: string[] = [];
+  for (const [field, raw] of [
+    ["petpoojaStatus", order?.petpoojaStatus],
+    ["petpoojaSyncStatus", order?.petpoojaSyncStatus],
+  ] as const) {
+    const status = typeof raw === "string" ? raw.trim() : "";
+    if (!status) continue;
+    const token = `${field}=${status}`;
+    if (!spellings.includes(token)) spellings.push(token);
+  }
+  return spellings;
+}
+
+/**
  * True when this order can be shown to exist at the POS. This is the ONLY gate
  * that permits a vendor call, so it is deliberately narrow: an acceptance
  * marker, an id-less acceptance, or a parked ambiguity (the POS may hold it).
@@ -249,9 +269,11 @@ export function posCancelIneligibilityReason(order: any): string {
     // the specific cause after it.
     return "no recorded POS acceptance — order was retired as never-sent (not_applicable)";
   }
-  // Report BOTH spellings: a mirror-only status is the truth this audit must
-  // show, not a misleading "(none)" from the canonical field alone.
-  return `no recorded POS acceptance (petpoojaStatus=${statuses.length ? statuses.join("+") : "(none)"})`;
+  // Report BOTH spellings with the field that actually carries each one: a
+  // mirror-only status is the truth this audit must show, not a misleading
+  // "petpoojaStatus=..." label over an empty canonical field.
+  const spellings = posStatusSpellings(order);
+  return `no recorded POS acceptance (${spellings.length ? spellings.join(", ") : "(none)"})`;
 }
 
 /** True while another sender holds the KOT push lease. */
@@ -289,7 +311,20 @@ export function planPetpoojaOrderCancel(
   // written its POS fact yet, so this snapshot cannot prove the order is
   // absent from the POS — judging it ineligible here would record `not_pushed`
   // and race the acceptance write, leaving a live order in the kitchen.
-  const processing = String(order?.petpoojaStatus || "") === "processing";
+  //
+  // W6-R6-F2 (P3): `processing` is written to BOTH spellings by the push claim,
+  // but a legacy/partial row can carry it in the MIRROR alone. Deciding from
+  // `petpoojaStatus` only made such a row look never-pushed: it was recorded
+  // `not_pushed` (terminal) while the POS may have held the ticket, and no
+  // scheduler lane repairs it — `petpooja.scheduler.ts` crash-scans
+  // `petpoojaStatus == "processing"` exclusively. Both spellings are read
+  // below; a NON-EMPTY canonical field still wins over the mirror.
+  const canonicalPosStatus =
+    typeof order?.petpoojaStatus === "string" ? order.petpoojaStatus.trim() : "";
+  const mirrorPosStatus =
+    typeof order?.petpoojaSyncStatus === "string" ? order.petpoojaSyncStatus.trim() : "";
+  const processing = canonicalPosStatus === "processing";
+  const mirrorOnlyProcessing = !canonicalPosStatus && mirrorPosStatus === "processing";
   const livePushClaim = pushClaimIsLive(order, nowMs);
   if (processing) {
     // Marker-bearing stale processing row: the POS already has the ticket and
@@ -301,7 +336,19 @@ export function planPetpoojaOrderCancel(
     }
   }
   if (livePushClaim && !(processing && hasAcceptanceMarker)) {
+    // A live lease defers whichever spelling reports `processing`; it is never
+    // live for ever (PETPOOJA_CANCEL_CLAIM_TTL_MS), so the row terminates as
+    // soon as the push settles or its claim expires.
     return { kind: "defer", reason: "KOT push lease is live" };
+  }
+  if (mirrorOnlyProcessing) {
+    // The push lease is NOT live (checked above), so the POST is settled. A
+    // deferred mirror-only row would be re-decided as `pending` on every tick
+    // with nothing to repair it, and a terminal `not_pushed` would be a lie
+    // whenever the POS did receive the KOT. Send the idempotent vendor cancel
+    // instead: the POS re-cancels harmlessly, and an ack that cannot be bound
+    // to a stored POS id parks `manual_required` with a staff page.
+    return { kind: "send", posOrderId: "" };
   }
   if (!isPosCancelEligible(order)) {
     return { kind: "skip", reason: posCancelIneligibilityReason(order) };

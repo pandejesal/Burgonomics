@@ -21,7 +21,10 @@ export const CONSENT_NOTICE_VERSION = "2026-12-14";
 
 /**
  * Purpose list. `essential` covers account, order, payment, delivery, support
- * and security processing. The other four are optional and default OFF.
+ * and security processing: it rests on the CONTRACT with the customer (and on
+ * legal obligation for payment/tax records), not on consent, so it is granted by
+ * using the service and can never be withdrawn while an account is open. The
+ * other four are optional, default OFF, and freely withdrawable.
  */
 export const CONSENT_PURPOSES = [
   "essential",
@@ -133,6 +136,13 @@ function isStateRow(value: Record<string, unknown> | undefined): value is Record
  * The event id is deterministic (purpose + instant + decision), which makes a
  * retry idempotent while a later decision - even in the same millisecond -
  * still appends a distinct row and never overwrites earlier evidence.
+ *
+ * W6-R5-F5: WITHDRAWING `essential` is refused (409
+ * ESSENTIAL_NOT_WITHDRAWABLE). Order fulfilment, payment records, delivery and
+ * support are contractual processing that continues regardless of a toggle, so
+ * recording "essential: false" would manufacture evidence of a state the server
+ * does not honour. Granting it (the banner, or the settings echo) still records
+ * normally, and the four optional purposes remain fully withdrawable.
  */
 export async function recordConsent(
   input: RecordConsentInput,
@@ -146,6 +156,13 @@ export async function recordConsent(
   }
   if (typeof input.granted !== "boolean") {
     throw new ConsentError("Consent must be an explicit true or false.", 400, "INVALID_DECISION");
+  }
+  if (input.purpose === "essential" && input.granted === false) {
+    throw new ConsentError(
+      "Essential processing cannot be withdrawn: account, order, payment, delivery and support records are required to run your account. To stop using the service, close your account instead.",
+      409,
+      "ESSENTIAL_NOT_WITHDRAWABLE"
+    );
   }
 
   const nowMs = Number.isFinite(input.nowMs) ? (input.nowMs as number) : Date.now();

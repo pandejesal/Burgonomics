@@ -259,13 +259,16 @@ beforeEach(() => {
 });
 
 describe("refunded gate is terminal before the attempt budget", () => {
-  it("scanned settled lane with attempts >= budget is NOT refund_exhausted", async () => {
+  it("scanned settled lane is retired as refunded — never refund_exhausted", async () => {
     const paymentId = seedOrder("ord_settled", "refunded", 3);
 
     const stats = await recoverStuckCaptureFulfilments(Date.now());
 
     expect(orderOf("ord_settled").captureFulfillment.state).toBe("refunded");
-    expect(orderOf("ord_settled").captureFulfillmentState).toBe("refund_failed");
+    // W6-R6-F1: the stale lane mirror is RETIRED to the truthful terminal state
+    // so the next sweep no longer re-scans this settled row. It must never be
+    // relabelled `refund_exhausted` (that would page a manual double refund).
+    expect(orderOf("ord_settled").captureFulfillmentState).toBe("refunded");
     expect(docs.has(`unmatched_payments/ump_gate_${paymentId}`)).toBe(false);
     expect(conflictDocs()).toEqual([]);
     expect(

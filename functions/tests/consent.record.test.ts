@@ -229,6 +229,48 @@ describe("DPDP consent records", () => {
     ).rejects.toMatchObject({ statusCode: 401, code: "UNAUTHORIZED" });
   });
 
+  it("refuses WITHDRAWING essential (contractual) but still records a grant (W6-R5-F5)", async () => {
+    const { db, docs } = createFakeDb();
+
+    await expect(
+      recordConsent(
+        { uid: "cust_a", purpose: "essential", granted: false, nowMs: NOW },
+        { db }
+      )
+    ).rejects.toMatchObject({
+      statusCode: 409,
+      code: "ESSENTIAL_NOT_WITHDRAWABLE",
+    });
+    // Nothing is written: no state row that the server would ignore, and no
+    // event claiming a withdrawal that never took effect.
+    expect(docs.size).toBe(0);
+
+    // The banner's grant still works, and the row is normal.
+    const granted = await recordConsent(
+      { uid: "cust_a", purpose: "essential", granted: true, method: "banner", nowMs: NOW },
+      { db }
+    );
+    expect(granted).toMatchObject({ purpose: "essential", granted: true, method: "banner" });
+    expect(docs.get("users/cust_a/consent_state/essential")).toMatchObject({
+      granted: true,
+    });
+  });
+
+  it("still lets every OPTIONAL purpose be withdrawn", async () => {
+    const { db, docs } = createFakeDb();
+    for (const purpose of ["analytics", "personalized_ads", "whatsapp_updates", "marketing"] as const) {
+      await recordConsent({ uid: "cust_a", purpose, granted: true, nowMs: NOW }, { db });
+      const row = await recordConsent(
+        { uid: "cust_a", purpose, granted: false, nowMs: NOW + 1 },
+        { db }
+      );
+      expect(row).toMatchObject({ purpose, granted: false });
+      expect(docs.get(`users/cust_a/consent_state/${purpose}`)).toMatchObject({
+        granted: false,
+      });
+    }
+  });
+
   it("returns the latest state sorted by purpose and ignores malformed rows", async () => {
     const { db, docs } = createFakeDb();
     await recordConsent(

@@ -345,6 +345,63 @@ async function settleRecoveredCaptureCoupon(
 }
 
 /**
+ * W6-R6-F1 (P3): retire the SCAN-LANE marker of a row whose nested gate is
+ * `refunded`.
+ *
+ * The refunded branch below settles the coupon and `continue`s, but the mirror
+ * that got the row scanned (`refund_failed` / `refund_pending` /
+ * `refund_exhausted` / `checking` / `fulfillable`) was left in place. Nothing
+ * else rewrites it — the money decision is terminal and no channel runs again —
+ * so the row was re-read and re-settled on EVERY tick for ever. Writing the
+ * truthful terminal mirror is what removes it from the lane on the next sweep.
+ *
+ * The NESTED record stays the authority: the write lands only when a FRESH read
+ * still reports `refunded` (a concurrent transition owns its own marker), and
+ * only for a document that still exists (a merge `set` on a deleted order would
+ * resurrect it as a marker-only ghost). Idempotent by construction: once the
+ * mirror is `refunded` the row is no longer scanned.
+ */
+async function retireRefundedCaptureMirror(
+  orderId: string,
+  paymentId: string
+): Promise<void> {
+  const orderRef = db.collection("orders").doc(orderId);
+  const patch = {
+    captureFulfillmentState: "refunded",
+    updatedAt: FieldValue.serverTimestamp(),
+  };
+  const stillRefunded = (freshOrder: any): boolean => {
+    const freshGate = gateOf(freshOrder);
+    if (!freshGate || freshGate.state !== "refunded") return false;
+    return String(freshOrder?.captureFulfillmentState || "") !== "refunded";
+  };
+  try {
+    if (db && typeof (db as any).runTransaction === "function") {
+      await (db as any).runTransaction(async (tx: any) => {
+        const fresh = await tx.get(orderRef);
+        if (!fresh?.exists) return;
+        const freshOrder =
+          (typeof fresh.data === "function" ? fresh.data() : fresh) || {};
+        if (!stillRefunded(freshOrder)) return;
+        tx.set(orderRef, patch, { merge: true });
+      });
+      return;
+    }
+    const snap = await orderRef.get();
+    if (!snap?.exists) return;
+    const freshOrder = (typeof snap.data === "function" ? snap.data() : snap) || {};
+    if (!stillRefunded(freshOrder)) return;
+    await orderRef.set(patch, { merge: true });
+  } catch (err: any) {
+    // Fail soft: the nested record is still truthful and the next tick retries.
+    console.warn(
+      `[Capture Recovery] could not retire the refunded marker for ${orderId} (payment ${paymentId}) — retried next tick:`,
+      err?.message || err
+    );
+  }
+}
+
+/**
  * Record the coupon contradiction of a compensation a HUMAN now owns
  * (`refund_exhausted`). The slot must not sit silently `reserved`: releasing it
  * would hand the coupon back while the money is still held, and committing it
@@ -1895,6 +1952,11 @@ export async function recoverStuckCaptureFulfilments(
         stats.refunded += 1;
         stats.completed += 1;
         await settleRecoveredCaptureCoupon(orderId, paymentId, order, true);
+        // W6-R6-F1: the nested record is terminal, so persist the truthful
+        // lane mirror too. Without it the stale lane that got this row scanned
+        // (`refund_pending` / `checking` / ...) survived and the sweep
+        // re-settled the same refunded row every tick, for ever.
+        await retireRefundedCaptureMirror(orderId, paymentId);
         continue;
       }
 

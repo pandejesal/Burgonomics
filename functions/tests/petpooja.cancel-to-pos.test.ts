@@ -931,17 +931,26 @@ describe("POS cancel — mirror-only POS status snapshots", () => {
     expect(posCancelIneligibilityReason({ petpoojaSyncStatus: "failed" })).toMatch(
       /dead-lettered/
     );
-    // A mirror-only status that grants no eligibility is still reported truthfully.
+    // W6-R6-F2: the audit copy names the FIELD that carries the status. A
+    // mirror-only row must not be reported under an empty canonical label.
     expect(posCancelIneligibilityReason({ petpoojaSyncStatus: "processing" })).toBe(
-      "no recorded POS acceptance (petpoojaStatus=processing)"
+      "no recorded POS acceptance (petpoojaSyncStatus=processing)"
     );
-    // Canonical + mirror disagreement is shown as one joined token, deduped.
+    expect(posCancelIneligibilityReason({ petpoojaStatus: "unknown_state" })).toBe(
+      "no recorded POS acceptance (petpoojaStatus=unknown_state)"
+    );
+    // Canonical + mirror disagreement is shown as one token per field.
     expect(
       posCancelIneligibilityReason({
         petpoojaStatus: "processing",
         petpoojaSyncStatus: "processing",
       })
-    ).toBe("no recorded POS acceptance (petpoojaStatus=processing)");
+    ).toBe(
+      "no recorded POS acceptance (petpoojaStatus=processing, petpoojaSyncStatus=processing)"
+    );
+    expect(posCancelIneligibilityReason({})).toBe(
+      "no recorded POS acceptance ((none))"
+    );
   });
 
   it("POSTs the cancel for a mirror-only synced row end to end", async () => {
@@ -967,5 +976,126 @@ describe("POS cancel — mirror-only POS status snapshots", () => {
     expect(orderOf("ord_mirror_queued").petpoojaCancelSkippedReason).toMatch(
       /pending_retry/
     );
+  });
+
+  // ── W6-R6-F2: mirror-only `processing` is not a not_pushed dead end ────────
+  // The push claim writes `processing` to BOTH spellings, but a legacy/partial
+  // row can carry it in the mirror alone. Reading the canonical field only
+  // judged such a row never-pushed: it was recorded `not_pushed` (terminal)
+  // while the POS may have held the ticket — and no scheduler lane repairs a
+  // mirror-only row (the crash lane scans `petpoojaStatus == "processing"`).
+  it("sends the idempotent cancel for a mirror-only processing row with a dead push lease", async () => {
+    seedOrder("ord_mirror_processing", {
+      petpoojaSyncStatus: "processing",
+      petpoojaPushClaimedAt: Date.now() - (PETPOOJA_CANCEL_CLAIM_TTL_MS + 60_000),
+    });
+
+    // The expired lease means the POST is settled: the obligation is REACHABLE
+    // by a send instead of being dead-ended as `not_pushed`.
+    expect(planPetpoojaOrderCancel(orderOf("ord_mirror_processing"))).toEqual({
+      kind: "send",
+      posOrderId: "",
+    });
+
+    const outcome = await requestPetpoojaOrderCancel({ orderId: "ord_mirror_processing" });
+
+    // The POST goes out. No stored POS id means the ack cannot be bound to a
+    // ticket, so the honest terminal answer is manual_required + a staff page.
+    expect(fetchCalls).toHaveLength(1);
+    expect(fetchCalls[0].body).toMatchObject({
+      orderID: "",
+      clientorderID: "ord_mirror_processing",
+      status: "-1",
+    });
+    expect(outcome).toBe("manual_required");
+    const order = orderOf("ord_mirror_processing");
+    expect(order.petpoojaCancelStatus).toBe("manual_required");
+    expect(order.petpoojaCancelStatus).not.toBe("not_pushed");
+    // The recorded reason is the identity handoff, never a "never pushed" skip.
+    expect(String(order.petpoojaCancelSkippedReason)).toMatch(/by hand/i);
+    expect(String(order.petpoojaCancelSkippedReason)).not.toMatch(/no recorded POS acceptance/);
+  });
+
+  it("sends for a mirror-only processing row that carries no claim field at all", async () => {
+    seedOrder("ord_mirror_processing_bare", { petpoojaSyncStatus: "processing" });
+
+    expect(planPetpoojaOrderCancel(orderOf("ord_mirror_processing_bare"))).toEqual({
+      kind: "send",
+      posOrderId: "",
+    });
+    await requestPetpoojaOrderCancel({ orderId: "ord_mirror_processing_bare" });
+
+    expect(fetchCalls).toHaveLength(1);
+    expect(orderOf("ord_mirror_processing_bare").petpoojaCancelStatus).not.toBe(
+      "not_pushed"
+    );
+  });
+
+  it("defers a mirror-only processing row while the push lease is LIVE, then sends once it expires", async () => {
+    seedOrder("ord_mirror_processing_live", {
+      petpoojaSyncStatus: "processing",
+      petpoojaPushClaimedAt: Date.now(),
+    });
+
+    expect(planPetpoojaOrderCancel(orderOf("ord_mirror_processing_live"))).toEqual({
+      kind: "defer",
+      reason: "KOT push lease is live",
+    });
+
+    const outcome = await requestPetpoojaOrderCancel({
+      orderId: "ord_mirror_processing_live",
+    });
+    expect(outcome).toBe("deferred");
+    expect(fetchCalls).toHaveLength(0);
+    const deferred = orderOf("ord_mirror_processing_live");
+    expect(deferred.petpoojaCancelStatus).toBe("pending");
+    // The defer writes the INTENT, never `not_pushed`.
+    expect(deferred.petpoojaCancelSkippedReason).toBeUndefined();
+
+    // Bounded defer: once the lease expires the worker sends exactly one cancel
+    // (the defer is never permanent, so the row terminates).
+    deferred.petpoojaPushClaimedAt = Date.now() - (PETPOOJA_CANCEL_CLAIM_TTL_MS + 60_000);
+    const tick = await retryPendingPetpoojaOrderCancelsWorker();
+    expect(fetchCalls).toHaveLength(1);
+    expect(tick.manualRequiredCount).toBe(1);
+    expect(orderOf("ord_mirror_processing_live").petpoojaCancelStatus).not.toBe(
+      "not_pushed"
+    );
+  });
+
+  it("leaves CANONICAL processing behaviour unchanged (defer; the crash lane owns it)", () => {
+    // No marker, no lease: the scheduler's crash lane repairs a canonical row,
+    // so the cancel keeps deferring exactly as before.
+    expect(
+      planPetpoojaOrderCancel({ status: { code: "CANCELLED" }, petpoojaStatus: "processing" })
+    ).toEqual({
+      kind: "defer",
+      reason: "KOT push in flight (petpoojaStatus=processing)",
+    });
+    // A concurrent mirror value does not override a NON-EMPTY canonical field.
+    expect(
+      planPetpoojaOrderCancel({
+        status: { code: "CANCELLED" },
+        petpoojaStatus: "pending_retry",
+        petpoojaSyncStatus: "processing",
+      }).kind
+    ).toBe("skip");
+    // Marker + live lease still defers; marker + dead lease proceeds.
+    expect(
+      planPetpoojaOrderCancel({
+        status: { code: "CANCELLED" },
+        petpoojaStatus: "processing",
+        petpoojaAcceptedNoId: true,
+        petpoojaPushClaimedAt: Date.now(),
+      }).kind
+    ).toBe("defer");
+    expect(
+      planPetpoojaOrderCancel({
+        status: { code: "CANCELLED" },
+        petpoojaStatus: "processing",
+        petpoojaAcceptedNoId: true,
+        petpoojaPushClaimedAt: Date.now() - (PETPOOJA_CANCEL_CLAIM_TTL_MS + 60_000),
+      })
+    ).toEqual({ kind: "send", posOrderId: "" });
   });
 });
