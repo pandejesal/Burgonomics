@@ -216,6 +216,14 @@ test("toolchain: Node 22 + JDK21 + exact pinned tools; no legacy-peer-deps", () 
   assert.doesNotMatch(CODE, /--legacy-peer-deps/);
 });
 
+test("installs never execute dependency lifecycle scripts (W4-R2-F4)", () => {
+  // The customer harness and the ephemeral tool prefix are installed on a
+  // runner that also holds no secrets, but the app repos enforce
+  // --ignore-scripts; the gate's own installs must match.
+  assert.match(CODE, /run: npm ci --ignore-scripts/);
+  assert.match(CODE, /npm install --prefix[^\n]*--ignore-scripts/);
+});
+
 test("the customer SHA cannot be invented here (no 40-hex constant in the workflow)", () => {
   const hexConstants = [...CODE.matchAll(/[^@]([0-9a-f]{40})[^0-9a-f]/g)].map((m) => m[1]);
   assert.deepEqual(hexConstants, [], "workflow must not embed a customer commit sha (parent publishes it)");

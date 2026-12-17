@@ -1,9 +1,13 @@
 "use strict";
-// Static pins for the ROOT signed-AAB lane + hosting lane (2026-12-16).
-// Text-order assertions only (no YAML dependency at the root): the
+// Static pins for the ROOT signed-AAB lane + hosting lane (2026-12-16), the
+// root workflows that install app-repo dependencies, and the ticketing/claims
+// docs those lanes describe.
+// Text and pattern assertions only (no YAML dependency at the root): the
 // prepare-native-config injection must precede cap:sync, the version bump
-// and cert verification must bracket signing/upload, and the hosting lane
-// must set TEAM_ID and run the AASA validator before deploying.
+// and cert verification must bracket signing/upload, the hosting lane must
+// set TEAM_ID and run the AASA validator before deploying, app-repo installs
+// must not execute dependency lifecycle scripts, and the ticketing/claims
+// reference docs must name the shipped schema.
 const { test } = require("node:test");
 const assert = require("node:assert");
 const fs = require("node:fs");
@@ -81,6 +85,29 @@ test("hosting lane gates on a credential-free test job and takes per-app refs", 
     testJob.includes("node --test") && testJob.includes("scripts/validate-mobile-hosting.test.cjs"),
     "test job must run the hosting validator suite",
   );
+
+  // W4-R7-F1: firebase-deploy-config.test.mjs proves the customer shell's meta
+  // CSP is a subset of the hosting CSP by reading the checked-out customer
+  // index.html. A root-only checkout made this job deterministically red, so
+  // both app repos must be checked out at main into the sibling paths.
+  for (const [repository, dir] of [
+    ["pandejesal/Burgonomics-App", "burgonomics-foundation-core"],
+    ["pandejesal/Burgonomics-Partner", "burgonomics-partner"],
+  ]) {
+    const at = testJob.indexOf(`repository: ${repository}`);
+    assert.ok(at !== -1, `test job must check out ${repository} for the CSP-parity suite`);
+    const block = testJob.slice(at, at + 400);
+    assert.ok(block.includes("ref: main"), `${repository} test-job ref must be main`);
+    assert.ok(block.includes(`path: ${dir}`), `${repository} test-job path must be ${dir}`);
+    assert.ok(
+      block.includes("persist-credentials: false"),
+      `${repository} test-job checkout must not persist credentials`,
+    );
+  }
+  assert.ok(
+    testJob.includes("scripts/firebase-deploy-config.test.mjs"),
+    "the deploy-config contract (which reads the customer checkout) must stay in the test job",
+  );
   assert.ok(
     yml.slice(deployJobAt).includes("needs: test"),
     "deploy job must need the test job",
@@ -103,5 +130,122 @@ test("hosting lane gates on a credential-free test job and takes per-app refs", 
     yml.includes("rev-parse HEAD") && yml.includes("GITHUB_STEP_SUMMARY"),
     "the resolved commit ids must be recorded in the job summary",
   );
+});
+
+/**
+ * W4-R2-F4: the customer app repo enforces `npm ci --ignore-scripts` in its own
+ * CI, but the root lanes that install the app repos (web E2E, the pinned
+ * customer-harness gate, the signed-AAB lane) ran plain `npm ci` / `npm install`
+ * — so a dependency postinstall executed on a runner that holds release secrets.
+ * Every project install in those lanes must pass --ignore-scripts. A global CLI
+ * install is not a project install and is exempt (it is pinned separately).
+ */
+const APP_INSTALL_WORKFLOWS = [
+  ".github/workflows/web-e2e.yml",
+  ".github/workflows/customer-emulator-harness-gate.yml",
+  ".github/workflows/android-release-aab.yml",
+];
+
+function bareNpmInstallProblems(name, text) {
+  const problems = [];
+  text.split(/\r?\n/).forEach((line, index) => {
+    if (/^\s*#/.test(line)) return;
+    for (const match of line.matchAll(/\bnpm\s+(ci|install|i)\b([^\n]*)/g)) {
+      const rest = match[2] ?? "";
+      if (/--ignore-scripts\b/.test(rest)) continue;
+      if (/--global\b|(?:^|\s)-g(?:\s|$)/.test(rest)) continue;
+      problems.push(
+        `${name}:${index + 1} bare npm ${match[1]} runs dependency lifecycle scripts: ${line.trim().slice(0, 160)}`,
+      );
+    }
+  });
+  return problems;
+}
+
+test("app-repo installs in root lanes never execute dependency lifecycle scripts", () => {
+  const problems = APP_INSTALL_WORKFLOWS.flatMap((rel) => bareNpmInstallProblems(rel, read(rel)));
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+test("REGRESSION: a bare npm ci / npm install in an app-install lane is rejected", () => {
+  const doc = [
+    "      - name: Install customer app dependencies",
+    "        run: npm ci",
+    "        working-directory: burgonomics-foundation-core",
+    "      - run: npm install --prefix \"$RUNNER_TEMP/ci-tool\" firebase-tools@15.34.2",
+  ].join("\n");
+  assert.equal(bareNpmInstallProblems("fixture.yml", doc).length, 2);
+  // The global CLI install is exempt; the project install is not.
+  assert.deepEqual(
+    bareNpmInstallProblems("fixture.yml", "        run: npm install --global firebase-tools@15.34.2"),
+    [],
+  );
+  assert.deepEqual(
+    bareNpmInstallProblems("fixture.yml", "        run: npm ci --ignore-scripts"),
+    [],
+  );
+});
+
+/**
+ * W4-R7-F2 / F4: the reference docs must describe the shipped support-ticket
+ * schema (`assignedTo.tier` on the branch -> brand_support -> developer_team
+ * ladder, `attachments`) and the canonical custom-claim roles. The old text
+ * invented `currentAssignee.tier`, `under_review`, `photoUrls`,
+ * `escalationHistory` and roles (`branch_manager`, `kitchen_staff`, `cashier`)
+ * that the backend never writes as claims.
+ */
+const CANONICAL_CLAIM_ROLES = [
+  "brand_owner",
+  "developer",
+  "support",
+  "regional_manager",
+  "branch_owner",
+  "branch_staff",
+  "driver",
+  "customer",
+];
+const TICKET_FICTIONS = [
+  "currentAssignee",
+  "under_review",
+  "photoUrls",
+  "escalationHistory",
+  "support_team",
+  "branch_manager",
+];
+
+test("ticketing docs describe the real support_tickets schema and tier ladder", () => {
+  const firestoreSchema = read("references/firestore_schema.md");
+  const blockAt = firestoreSchema.indexOf("### `support_tickets/{ticketId}`");
+  assert.ok(blockAt !== -1, "firestore_schema.md must document support_tickets");
+  const block = firestoreSchema.slice(blockAt, firestoreSchema.indexOf("\n### ", blockAt + 10));
+  for (const field of ["assignedTo", "tier:", "attachments", "brand_support", "developer_team", "timeline"]) {
+    assert.ok(block.includes(field), `support_tickets schema must include ${field}`);
+  }
+  for (const fiction of TICKET_FICTIONS) {
+    assert.ok(!block.includes(fiction), `support_tickets schema still names ${fiction}`);
+  }
+
+  const ticketing = read("references/ticketing.md");
+  for (const token of ["assignedTo.tier", "brand_support", "developer_team", "ticketInactivityReminder"]) {
+    assert.ok(ticketing.includes(token), `ticketing.md must name ${token}`);
+  }
+  for (const fiction of TICKET_FICTIONS) {
+    assert.ok(!ticketing.includes(fiction), `ticketing.md still names ${fiction}`);
+  }
+});
+
+test("backend upgrade spec names the canonical claim roles, aliases only as aliases", () => {
+  const doc = read("references/backend_upgrade_spec.md");
+  for (const role of CANONICAL_CLAIM_ROLES) {
+    assert.ok(doc.includes(role), `backend_upgrade_spec.md must name canonical role ${role}`);
+  }
+  for (const line of doc.split(/\r?\n/)) {
+    if (!/\b(branch_manager|kitchen_staff|cashier)\b/.test(line)) continue;
+    assert.match(
+      line,
+      /alias|normaliz|never stored/i,
+      `a stale claim name is presented as current: ${line.trim().slice(0, 160)}`,
+    );
+  }
 });
 

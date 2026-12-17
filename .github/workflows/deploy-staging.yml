@@ -170,10 +170,12 @@ jobs:
               fi ;;
             *) echo "::error::PETPOOJA_ENABLED must be a runtime-recognized boolean (true/1/yes/on or false/0/no/off)"; exit 1 ;;
           esac
-          # Outbound stock push is opt-in (runtime: exact "true" only).
+          # Outbound stock push is opt-in (runtime: exact "true" only). Accepts
+          # the same trimmed/lowercased spellings as PETPOOJA_ENABLED and writes
+          # the canonical value.
           stock_push_enabled=false
           case "$(printf '%s' "${PETPOOJA_STOCK_PUSH_ENABLED:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')" in
-            true) stock_push_enabled=true ;;
+            true|1|yes|on) stock_push_enabled=true ;;
             false|0|no|off|"") ;;
             *) echo "::error::PETPOOJA_STOCK_PUSH_ENABLED must be a recognized boolean (true/1/yes/on or false/0/no/off)"; exit 1 ;;
           esac

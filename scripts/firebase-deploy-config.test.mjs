@@ -420,13 +420,17 @@ test("REGRESSION: an /assets/** rule placed before \"**\" fails the ordering gua
  * every root *.md plus client-handover/**, and two command shapes are read:
  *
  *   1. fenced code-block commands, joined across `\` continuations;
- *   2. imperative prose instructions ("0. Deploy … (`firebase deploy …`)").
+ *   2. imperative prose instructions ("0. Deploy … (`firebase deploy …`)",
+ *      including sequencing lead-ins such as "Then", "Next" or "To deploy").
  *
  * A mention inside a description or a warning ("a bare `firebase deploy` ships
  * production work to staging") is prose, not a command, and must not fail.
  */
 const DEPLOY_CALL = /\bfirebase\s+deploy\b/;
 const hasConfigAndProject = (text) => /--config\s+\S+/.test(text) && /--project\s+\S+/.test(text);
+/** Imperative/sequencing lead-ins that introduce a copy-paste command. */
+const PROSE_DEPLOY_LEAD =
+  /^(?:Deploy|Redeploy|Run|Re-run|Execute|Then|Next|Finally|Afterwards|After that|To deploy)(?:\s|:|,|$)/i;
 
 /** Root-level *.md plus client-handover/**.md — the docs an operator copies from. */
 function markdownFiles(root) {
@@ -475,7 +479,7 @@ function bareDeployProblems(name, text) {
       .replace(/^\s*(?:[-*>]\s+|\d+[.)]\s+)+/, "")
       .replace(/^[*_]{1,3}/, "")
       .trim();
-    if (!/^(?:Deploy|Redeploy|Run|Re-run|Execute)(?:\s|:|$)/i.test(lead)) continue;
+    if (!PROSE_DEPLOY_LEAD.test(lead)) continue;
     if (!DEPLOY_CALL.test(line)) continue;
     let statement = line.trim();
     let next = i;
@@ -509,9 +513,12 @@ test("REGRESSION: a bare deploy in a fenced block or an imperative sentence fail
     "",
     "0. Deploy `firestore.rules` (`firebase deploy --only",
     "   firestore`) before the next order arrives.",
+    "",
+    "Then run `firebase deploy --only hosting` from the repo root.",
+    "To deploy, run `firebase deploy --only functions`.",
   ].join("\n");
   const problems = bareDeployProblems("fixture.md", doc);
-  assert.equal(problems.length, 2, problems.join("\n"));
+  assert.equal(problems.length, 4, problems.join("\n"));
 });
 
 test("an explanatory mention of a bare firebase deploy is prose, not a command", () => {
@@ -572,6 +579,57 @@ test("server secrets are documented as dotenv-injected, never as Secret Manager"
   const doc = readFileSync(path.join(ROOT, "_config/deployment_strategy.md"), "utf8");
   const problems = secretTargetProblems(doc);
   assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+/**
+ * W4-R7-F3: the runtime is dotenv-only (no `defineSecret`, no
+ * `runWith({ secrets })`, no Secret Manager binding). The operator docs below
+ * used to send an operator to Secret Manager for the production keys, i.e. to a
+ * vault the code never reads. A vault mention may survive only beside an
+ * explicit negation/retirement note.
+ */
+const SECRET_VAULT_DOCS = [
+  "PRODUCTION_HANDOFF.md",
+  "references/backend_upgrade_spec.md",
+  "RELEASE_AND_INTEGRATION_GUIDE.md",
+];
+const VAULT_WORD = /secret\s+manager|definesecret|runwith\(\s*\{\s*secrets/i;
+const VAULT_NEGATION =
+  /\b(?:no|not|never|without|retired|removed|absent|unbound|none)\b|does\s+not|doesn't|isn't|aren't/i;
+
+function secretVaultProblems(name, text) {
+  const problems = [];
+  text.split(/\r?\n/).forEach((line, index) => {
+    if (!VAULT_WORD.test(line)) return;
+    if (VAULT_NEGATION.test(line)) return;
+    problems.push(
+      `${name}:${index + 1} prescribes Secret Manager/defineSecret for runtime secrets: ${line.trim().slice(0, 160)}`,
+    );
+  });
+  return problems;
+}
+
+test("operator docs name dotenv injection, not a Secret Manager vault", () => {
+  const problems = SECRET_VAULT_DOCS.flatMap((doc) =>
+    secretVaultProblems(doc, readFileSync(path.join(ROOT, doc), "utf8")),
+  );
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+test("REGRESSION: a doc that stores production keys in Secret Manager fails the vault guard", () => {
+  const problems = secretVaultProblems(
+    "fixture.md",
+    "2. **Secret Provisioning**: Store production keys in Secret Manager (`defineSecret`).",
+  );
+  assert.equal(problems.length, 1, problems.join("\n"));
+  // A negation/retirement note keeps the explanatory mention legal.
+  assert.deepEqual(
+    secretVaultProblems(
+      "fixture.md",
+      "The bundle has no `defineSecret` and no Secret Manager binding; values come from `functions/.env`.",
+    ),
+    [],
+  );
 });
 
 test("REGRESSION: a Secret Manager target for a server key fails the secret-target guard", () => {

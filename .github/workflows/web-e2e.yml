@@ -69,14 +69,14 @@ jobs:
             burgonomics-partner/package-lock.json
 
       - name: Install Playwright dependencies (root)
-        run: npm ci
+        run: npm ci --ignore-scripts
 
       - name: Install customer app dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
         working-directory: burgonomics-foundation-core
 
       - name: Install partner app dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
         working-directory: burgonomics-partner
 
       # No developer .env exists on the runner, and both apps fail closed at

@@ -75,8 +75,8 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Install harness workspace dependencies (clean, lockfile-pinned)
-        run: npm ci
+      - name: Install harness workspace dependencies (clean, lockfile-pinned, no lifecycle scripts)
+        run: npm ci --ignore-scripts
         working-directory: customer-harness
 
       - name: Install exact pinned lane tooling into an ephemeral prefix
@@ -84,7 +84,7 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/ci-tool"
           printf '%s\n' '{"name":"burgonomics-root-gate-tool","private":true,"version":"0.0.0"}' > "$RUNNER_TEMP/ci-tool/package.json"
-          npm install --prefix "$RUNNER_TEMP/ci-tool" --no-fund --no-audit \
+          npm install --prefix "$RUNNER_TEMP/ci-tool" --no-fund --no-audit --ignore-scripts \
             firebase-tools@15.34.2 @playwright/test@1.63.0
           "$RUNNER_TEMP/ci-tool/node_modules/.bin/playwright" install --with-deps chromium
 

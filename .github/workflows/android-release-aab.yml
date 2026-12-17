@@ -85,7 +85,7 @@ jobs:
           REQUESTED_APP: ${{ inputs.app }}
         run: |
           set -euo pipefail
-          all_apps='{"include":[{"app":"customer","repository":"pandejesal/Burgonomics-App","path":"burgonomics-foundation-core","environment":"android-release-customer","artifact":"customer-release-aab","npm_ci":"npm ci --legacy-peer-deps"},{"app":"partner","repository":"pandejesal/Burgonomics-Partner","path":"burgonomics-partner","environment":"android-release-partner","artifact":"partner-release-aab","npm_ci":"npm ci"}]}'
+          all_apps='{"include":[{"app":"customer","repository":"pandejesal/Burgonomics-App","path":"burgonomics-foundation-core","environment":"android-release-customer","artifact":"customer-release-aab","npm_ci":"npm ci --legacy-peer-deps --ignore-scripts"},{"app":"partner","repository":"pandejesal/Burgonomics-Partner","path":"burgonomics-partner","environment":"android-release-partner","artifact":"partner-release-aab","npm_ci":"npm ci --ignore-scripts"}]}'
           matrix="$(jq -c --arg app "$REQUESTED_APP" '{include: [.include[] | select($app == "both" or .app == $app)]}' <<< "$all_apps")"
           test "$(jq -r '.include | length' <<< "$matrix")" -ge 1
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
@@ -152,6 +152,9 @@ jobs:
       - name: Remove Windows-only JAVA_HOME pin if present
         run: sed -i '/org\.gradle\.java\.home/d' "${{ matrix.path }}/android/gradle.properties"
 
+      # --ignore-scripts on every app install: both app repos enforce no
+      # lifecycle scripts in their own CI, so a dependency postinstall must not
+      # execute on the signing runner. The build steps below run explicitly.
       - name: Install app dependencies
         run: ${{ matrix.npm_ci }}
         working-directory: ${{ matrix.path }}

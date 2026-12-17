@@ -505,6 +505,24 @@ describe("Deploy workflow contracts (production + staging)", () => {
       expect(yml).toContain("false|0|no|off");
     });
 
+    /**
+     * Round-7 finding W4-R7-F7: the stock-push gate accepted only the literal
+     * `true` while its own refusal message advertised true/1/yes/on — so an
+     * operator who set PETPOOJA_STOCK_PUSH_ENABLED=1 got a deploy failure that
+     * contradicted the message. The gate now mirrors the normalized spellings.
+     */
+    it(`${name} accepts true|1|yes|on for PETPOOJA_STOCK_PUSH_ENABLED`, () => {
+      const start = yml.indexOf("stock_push_enabled=false");
+      expect(start, `${name}: stock-push gate`).toBeGreaterThan(-1);
+      const end = yml.indexOf("esac", start);
+      expect(end, `${name}: stock-push gate end`).toBeGreaterThan(start);
+      const gate = yml.slice(start, end);
+      expect(gate).toContain("true|1|yes|on) stock_push_enabled=true");
+      expect(gate).toContain("false|0|no|off");
+      // Non-vacuity: the old literal-only arm must not return.
+      expect(gate).not.toMatch(/^\s{12}true\) stock_push_enabled=true$/m);
+    });
+
     it(`${name} petpooja_only deploy ships the explicit Petpooja function list only`, () => {
       for (const fn of [
         "functions:api",
