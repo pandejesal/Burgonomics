@@ -20,7 +20,7 @@
 The Burgonomics codebase is at **release-candidate grade** (404 passing tests, 0 type errors, hardened Firestore rules, strict CORS, HMAC on payments). The primary leverage for production reliability and developer velocity is **de-duplication, security hardening, and boundary validation**:
 
 1. **De-duplication & Consolidation**: 3 pricing engines, 3 Porter clients, 2 identical crypto/date utilities, a 1,102-line legacy Netlify payment handler, and 2 duplicate Petpooja service/scheduler exports inflate maintenance overhead and cause drift risk.
-2. **Security & Cryptographic Integrity**: Eliminating a critical `"1234"` plaintext OTP fallback in [bookingService.ts](functions/src/modules/porter/bookingService.ts#L151), isolating webhook mock flags, and establishing dedicated secret keys (`DELIVERY_OTP_SECRET`).
+2. **Security & Cryptographic Integrity**: Eliminating a critical `"1234"` plaintext OTP fallback in `functions/src/modules/porter/bookingService.ts` (deleted at Porter retirement; the path no longer exists — see `functions/src/modules/porter/porter.service.ts`), isolating webhook mock flags, and establishing dedicated secret keys (`DELIVERY_OTP_SECRET`).
 3. **Performance & Data Boundary**: Converting N+1 sequential Firestore product lookups in the pricing engine into batched requests (<35ms latency) and creating missing composite indexes for active Porter/Route transfers.
 4. **Dependency & Tooling Alignment**: Resolving major version skews across Zod, `firebase-admin`, TypeScript, and Vitest across workspace manifests.
 
@@ -70,7 +70,7 @@ flowchart TD
 ### 1.2 Porter integration is copy-pasted 3 ways — `P1 / M`
 - **Locations:**
   - [functions/src/modules/porter/porter.service.ts](functions/src/modules/porter/porter.service.ts) (574 lines, canonical v2)
-  - [functions/src/modules/porter/client.ts](functions/src/modules/porter/client.ts) (174 lines, class wrapper) + [bookingService.ts](functions/src/modules/porter/bookingService.ts) (190 lines, second booking path)
+  - [functions/src/modules/porter/client.ts](functions/src/modules/porter/client.ts) (174 lines, class wrapper) + `functions/src/modules/porter/bookingService.ts` (190 lines, second booking path — deleted at Porter retirement; the path no longer exists)
   - Netlify copies: `burgonomics-foundation-core/netlify/functions/create-porter-order.ts`, `porter-webhook.ts`, plus `burgonomics-partner/netlify/functions/porter-delivery.ts` (8,722 lines), `dispatch-delivery.ts`.
 - **Risk:** Three fare formulas (`calculatePorterFare` duplicated), three webhook normalizers (`normalizePorterEvent`), tracking URL shapes diverge (`tracking.porter.in/track` vs `porter.in/track`).
 - **Fix:** Keep only `functions/src/modules/porter/*` as canonical. Make `client.ts` the low-level HTTP client, `porter.service.ts` the business service, delete `bookingService.ts` (or make it delegate). Archive all Netlify Porter copies.
@@ -79,11 +79,11 @@ flowchart TD
 - **Locations:**
   - [burgonomics-foundation-core/src/shared/utils/cryptoUtils.ts](burgonomics-foundation-core/src/shared/utils/cryptoUtils.ts) === [burgonomics-partner/src/shared/utils/cryptoUtils.ts](burgonomics-partner/src/shared/utils/cryptoUtils.ts) (33 lines identical)
   - [burgonomics-foundation-core/src/shared/utils/dateUtils.ts](burgonomics-foundation-core/src/shared/utils/dateUtils.ts) === [burgonomics-partner/src/shared/utils/dateUtils.ts](burgonomics-partner/src/shared/utils/dateUtils.ts) (52 lines identical)
-  - [burgonomics-foundation-core/src/utils/deviceInfo.ts](burgonomics-foundation-core/src/utils/deviceInfo.ts) ~= [burgonomics-partner/src/utils/deviceInfo.ts](burgonomics-partner/src/utils/deviceInfo.ts)
+  - [burgonomics-partner/src/utils/deviceInfo.ts](burgonomics-partner/src/utils/deviceInfo.ts) (the customer-app `src/utils/deviceInfo.ts` copy this report compared against has since been deleted)
 - **Fix:** Move to `@burgonomics/shared/utils/*`. Retain the safer `typeof window !== "undefined"` guards from the partner app.
 
 ### 1.4 Redundant Petpooja scheduler & service re-exports — `P2 / XS`
-- **Locations:** [functions/src/modules/petpooja/petpooja.service.ts](functions/src/modules/petpooja/petpooja.service.ts) and [functions/src/modules/petpooja/index.ts](functions/src/modules/petpooja/index.ts) are byte-for-byte identical barrel files that create circular re-export chains with `petpooja.scheduler.ts`.
+- **Locations:** `functions/src/modules/petpooja/petpooja.service.ts` (deleted — the path no longer exists) and [functions/src/modules/petpooja/index.ts](functions/src/modules/petpooja/index.ts) were byte-for-byte identical barrel files that create circular re-export chains with `petpooja.scheduler.ts`.
 - **Fix:** Consolidate exports into `index.ts` and remove the redundant barrel file.
 
 ### 1.5 Legacy Netlify functions duplicate Cloud Functions v2 — `P0 / L`
@@ -99,7 +99,7 @@ flowchart TD
 
 ### 2.1 Delivery OTP plaintext fallback & secret reuse — `P0 / S`
 - **Locations:**
-  - [functions/src/modules/porter/bookingService.ts:137-167](functions/src/modules/porter/bookingService.ts#L137-L167) — Critical: `verifyDeliveryOtp` compares against plaintext `"1234"` fallback (`expectedOtp = String(data.deliveryOtp || "1234")`). `generateDeliveryOtp` uses predictable `Date.now()` without crypto randomness.
+  - `functions/src/modules/porter/bookingService.ts:137-167` (deleted — the path no longer exists) — Critical: `verifyDeliveryOtp` compared against a plaintext `"1234"` fallback (`expectedOtp = String(data.deliveryOtp || "1234")`). `generateDeliveryOtp` used predictable `Date.now()` without crypto randomness.
   - [functions/src/modules/porter/porter.service.ts:365-440](functions/src/modules/porter/porter.service.ts#L365-L440) — Strong `crypto.randomInt(1000, 10000)` and `timingSafeEqual`, but reuses `config.razorpay.webhookSecret` as HMAC salt.
 - **Fix:**
   1. Delete `bookingService.ts` OTP functions.

@@ -1,5 +1,13 @@
 # Quality Loop — 10 × 3 parallel find-and-fix sweeps
 
+> [!WARNING]
+> **Historical — superseded (archived campaign log, loops 1-60 + UI sweep ban log).**
+> Kept for history only: the "done" rows record what that campaign verified at the
+> time, not today's state, and several behaviours it lists (loyalty caps, Porter
+> dispatch, `#CC5200` accents) are retired. Current truth lives in
+> `references/known_issues.md` and `references/accepted-residuals.md`. This file is
+> linked from `README.md` as the closed-campaign record, so it stays in place.
+
 > Each loop: 3 parallel finder lanes (functions / partner / core) return top
 > findings with file:line + evidence → architect verifies → fixes → gates.
 > Status: `pending` | `running` | `done`. Lanes are READ-ONLY; fixes by architect.

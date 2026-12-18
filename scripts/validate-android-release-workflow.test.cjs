@@ -11,6 +11,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert");
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 
 const ROOT = path.resolve(__dirname, "..");
@@ -514,6 +515,83 @@ test("firestore schema names the real collections, the legacy vendor map and eve
   assert.match(usersBlock, /role:[^\n]*'driver'/, "users.role union must include driver");
   for (const role of CANONICAL_CLAIM_ROLES) {
     assert.ok(usersBlock.includes(`'${role}'`), `users.role union must include ${role}`);
+  }
+});
+
+/**
+ * W9-R2-O1: the two root checkouts in `deploy-hosting.yml` (the guard job and
+ * the deploy job) were the only `actions/checkout` steps in the root workflows
+ * without `with: persist-credentials: false`, unlike every app checkout — the
+ * GitHub token stayed in the runner's git config for the whole secret-bearing
+ * job. Root jobs get the same treatment: a job that only reads the repository
+ * never needs a persisted credential.
+ */
+function checkoutStepBlocks(text) {
+  const blocks = [];
+  let current = null;
+  let indent = -1;
+  for (const line of text.split("\n")) {
+    const item = /^(\s*)-\s/.exec(line);
+    if (item) {
+      const itemIndent = item[1].length;
+      if (current && itemIndent > indent) {
+        current.push(line);
+        continue;
+      }
+      if (current) blocks.push(current.join("\n"));
+      current = [line];
+      indent = itemIndent;
+      continue;
+    }
+    if (current) current.push(line);
+  }
+  if (current) blocks.push(current.join("\n"));
+  return blocks;
+}
+
+function workflowsMissingPersistCredentials(root) {
+  const dir = path.join(root, ".github", "workflows");
+  const workflows = fs.readdirSync(dir).filter((name) => name.endsWith(".yml"));
+  const problems = [];
+  let checkouts = 0;
+  for (const name of workflows) {
+    const text = fs.readFileSync(path.join(dir, name), "utf8").replace(/\r\n?/g, "\n");
+    for (const block of checkoutStepBlocks(text)) {
+      if (!/uses:\s*actions\/checkout@/.test(block)) continue;
+      checkouts += 1;
+      if (!/persist-credentials:\s*false/.test(block)) {
+        problems.push(`${name}: an actions/checkout step does not set persist-credentials: false`);
+      }
+    }
+  }
+  return { problems, checkouts };
+}
+
+test("every actions/checkout in the root workflows refuses to persist credentials", () => {
+  const { problems, checkouts } = workflowsMissingPersistCredentials(ROOT);
+  assert.ok(checkouts >= 20, `expected the root workflow checkouts, found ${checkouts}`);
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+test("REGRESSION: a root checkout without persist-credentials: false is rejected", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "root-checkout-"));
+  try {
+    fs.mkdirSync(path.join(dir, ".github", "workflows"), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, ".github", "workflows", "fixture.yml"),
+      [
+        "jobs:",
+        "  test:",
+        "    steps:",
+        "      - name: Checkout",
+        "        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4",
+        "",
+      ].join("\n"),
+    );
+    const { problems } = workflowsMissingPersistCredentials(dir);
+    assert.equal(problems.length, 1, problems.join("\n"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 

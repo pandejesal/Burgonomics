@@ -7,9 +7,9 @@
 
 | Part | Path | Deploy target | Gate |
 |---|---|---|---|
-| Delivery / Customer app | `burgonomics-foundation-core/` | Firebase Hosting `burgonomics-app` → `dist/mobile` | `npx tsc --noEmit && npm run build` |
-| Partner / POS Ops app | `burgonomics-partner/` | Firebase Hosting `burgonomics-partner` → `dist` | `npm run typecheck && npm run build` |
-| Backend API + schedulers | `functions/` | Cloud Functions `asia-south1`, `api` entrypoint | `npm test && npm run build` |
+| Delivery / Customer app | `burgonomics-foundation-core/` | Firebase Hosting `burgonomics-app` → `dist/mobile` | `npm test --prefix burgonomics-foundation-core`, then `npm run build:mobile --prefix burgonomics-foundation-core` (one command per line; no `&&`) |
+| Partner / POS Ops app | `burgonomics-partner/` | Firebase Hosting `burgonomics-partner` → `dist` | Full `web` job of the partner repo's `.github/workflows/ci.yml`: `typecheck`, `typecheck:config`, `typecheck:test-harness`, `typecheck:new-tests`, `lint`, `test`, `build`, each as `npm run <script> --prefix burgonomics-partner`. `typecheck && build` alone is **not** the gate. |
+| Backend API + schedulers | `functions/` | Cloud Functions `asia-south1`, `api` entrypoint | `npm test --prefix functions`, then `npm run build --prefix functions` |
 | DB + rules | `firestore.rules`, `firestore.indexes.json` | `firebase deploy --config firebase.json --project burgonomics-prod --only firestore` | — |
 | Hosting assets (both apps) | app repos `dist/mobile` + `dist` | `.github/workflows/deploy-hosting.yml` (`--only hosting`) | AASA/assetlinks validator (fail closed) |
 | Legacy (do not deploy) | `_archive/`, `*/netlify/functions` | — | reference only |

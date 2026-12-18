@@ -1,5 +1,11 @@
 # BURGONOMICS — Master Page-by-Page Audit & Code Improvement Guide
 
+> [!WARNING]
+> **Historical — superseded (archived guide, 2026-09).** Kept for history only; it
+> is not an active instruction. Its absolute workspace path and the audit items it
+> lists do not describe the current tree. Current truth lives in
+> `references/known_issues.md` and `references/accepted-residuals.md`.
+
 > **Target Workspace**: `C:\Users\DELL\Desktop\Burgonomics`  
 > **Apps Covered**:  
 > 1. **Delivery / Customer App**: `burgonomics-foundation-core/` (React, TanStack Router, Tailwind CSS, Capacitor)  

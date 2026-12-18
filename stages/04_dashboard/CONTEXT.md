@@ -39,8 +39,27 @@
 ---
 
 ## 4. Verify
+Run the gate for every package you touched. The root has no `tsconfig.json` and no
+build, so each package owns its commands: one command per line, never joined with
+`&&` (PowerShell 5.1 cannot chain them) — stop on the first non-zero exit.
 ```bash
-npx tsc --noEmit && npm run build
+# Root: credential-free guard suites only
+npm test
+npm test --prefix shared
+# Firebase Cloud Functions backend
+npm test --prefix functions
+npm run build --prefix functions
+# Customer app (sibling checkout)
+npm test --prefix burgonomics-foundation-core
+npm run build:mobile --prefix burgonomics-foundation-core
+# Partner app (sibling checkout): the full web-job gate
+npm run typecheck --prefix burgonomics-partner
+npm run typecheck:config --prefix burgonomics-partner
+npm run typecheck:test-harness --prefix burgonomics-partner
+npm run typecheck:new-tests --prefix burgonomics-partner
+npm run lint --prefix burgonomics-partner
+npm test --prefix burgonomics-partner
+npm run build --prefix burgonomics-partner
 ```
 - Assert no hardcoded color tokens; verify contrast compliance.
 - Confirm dashboard renders cleanly across desktop and mobile viewports.

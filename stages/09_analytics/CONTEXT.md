@@ -2,8 +2,8 @@
 
 > **Layer 2 Stage Contract**: Sales trends, top-selling items velocity, peak order hours,
 > month-end settlement statements (`settlement_payments`) with delivery-provider margin
-> tracking, and 3-way fulfillment breakdowns. The Razorpay Route royalty-split ledger and
-> Porter are retired (2026-11-30) and are not current reporting sources.
+> tracking, and 3-way fulfillment breakdowns. The Razorpay Route royalty-split ledger
+> (retired 2026-11-30) and Porter (retired 2026-10-22) are not current reporting sources.
 
 ---
 
@@ -40,7 +40,26 @@
 ---
 
 ## 4. Verify
+Run the gate for every package you touched. The root has no `tsconfig.json` and no
+build, so each package owns its commands: one command per line, never joined with
+`&&` (PowerShell 5.1 cannot chain them) — stop on the first non-zero exit.
 ```bash
-npx tsc --noEmit && npx vitest run
+# Root: credential-free guard suites only
+npm test
+npm test --prefix shared
+# Firebase Cloud Functions backend
+npm test --prefix functions
+npm run build --prefix functions
+# Customer app (sibling checkout)
+npm test --prefix burgonomics-foundation-core
+npm run build:mobile --prefix burgonomics-foundation-core
+# Partner app (sibling checkout): the full web-job gate
+npm run typecheck --prefix burgonomics-partner
+npm run typecheck:config --prefix burgonomics-partner
+npm run typecheck:test-harness --prefix burgonomics-partner
+npm run typecheck:new-tests --prefix burgonomics-partner
+npm run lint --prefix burgonomics-partner
+npm test --prefix burgonomics-partner
+npm run build --prefix burgonomics-partner
 ```
 - Assert chart components follow the 60-30-10 palette tokens and render smoothly without layout shifts.

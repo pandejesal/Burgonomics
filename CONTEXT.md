@@ -46,7 +46,7 @@ Identify your current goal and open the designated Stage Contract:
 - [firestore_schema.md](references/firestore_schema.md) — Complete collection data model and TypeScript interfaces.
 - [order_flow.md](references/order_flow.md) — Delivery, Takeaway, and Dine-In lifecycle states.
 - [petpooja_pos.md](references/petpooja_pos.md) — Petpooja POS bridge, hourly sync, and instant 86ing.
-- [delivery_porter.md](references/delivery_porter.md) — Retired Porter adapter history (Porter was retired 2026-11-30; live dispatch is Borzo/Shadowfax/in-house).
+- [delivery_porter.md](references/delivery_porter.md) - Retired Porter adapter history (Porter was retired 2026-10-22; the Razorpay Route/flat-fee settlement model it fed was retired later, on 2026-11-30. Live dispatch is Borzo/Shadowfax/in-house).
 - [delivery_routing.md](references/delivery_routing.md) — Multi-provider dispatch routing (Borzo/Shadowfax/in-house, cheapest-serviceable-wins).
 - [ticketing.md](references/ticketing.md) — 3-tier support ticket escalator and 60-min reminder.
 - [push_notifications.md](references/push_notifications.md) — FCM subscription topics and loud audio alarms.

@@ -62,6 +62,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Set up Node.js 22
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -97,6 +99,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       # Fail loud on any mismatch; burgonomics-prod is refused outright here.
       - name: Assert typed target is burgonomics-7faa8 (staging, never burgonomics-prod)
@@ -312,10 +316,28 @@ jobs:
         env:
           PETPOOJA_ONLY_INPUT: ${{ inputs.petpooja_only }}
 
-      - name: Post-deploy health check (staging)
+      # W9-R7-F7: same scoping as production — /api/health is functions
+      # evidence only, and a staging rules-only run must not be judged by it.
+      - name: Post-deploy health check (staging, functions scope only)
+        if: ${{ inputs.deploy_scope == 'functions' || inputs.deploy_scope == 'both' }}
         run: |
           set -euo pipefail
           curl -fsS --retry 6 --retry-delay 10 --retry-all-errors \
             https://asia-south1-burgonomics-7faa8.cloudfunctions.net/api/health
           echo
           echo "staging health check OK"
+
+      - name: Record rules-scope verification note (firestore/storage scope only)
+        if: ${{ inputs.deploy_scope != 'functions' && inputs.deploy_scope != 'both' }}
+        env:
+          DEPLOY_SCOPE: ${{ inputs.deploy_scope }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Rules-scope deploy evidence (staging)"
+            echo ""
+            echo "| Scope | Deployed by | Verification |"
+            echo "| --- | --- | --- |"
+            echo "| \`${DEPLOY_SCOPE}\` | \`firebase deploy --only ${DEPLOY_SCOPE}\` (step above) | No \`/api/health\` probe: a rules-only release does not touch functions. Evidence is the ruleset release name in this job's deploy log. |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "staging rules-scope deploy recorded; /api/health is deliberately not probed"

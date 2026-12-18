@@ -1,5 +1,11 @@
 # Prime Agent Audit Prompt — Burgonomics
 
+> [!WARNING]
+> **Historical — superseded (archived prompt, 2026-09).** Kept for history only; it
+> is not an active instruction and its JSON reporting shape is not a current
+> contract. Current truth lives in `references/known_issues.md` and
+> `references/accepted-residuals.md`.
+
 ## Task
 Audit both Burgonomics apps for third-party integrations, API functionality, and store readiness. Output structured JSON report to file.
 

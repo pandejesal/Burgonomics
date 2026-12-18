@@ -23,7 +23,7 @@ You are **Antigravity**, the primary software engineering agent for Burgonomics.
    - `burgonomics-foundation-core/`: Customer ordering mobile/web app (La Pino'z inspired 3-way fulfillment, 1-tap add, floating cart bar).
    - `burgonomics-partner/`: Partner/Franchise POS & operations app (live KOT stream, Borzo/Shadowfax/in-house dispatch, 3-tier ticketing, combo builder).
 4. **Mandatory Verification Gates**:
-   Before marking any stage or task complete, run the gate for each package you touched (the root has no `tsconfig.json` and no build):
+   Before marking any stage or task complete, run the gate for each package you touched (the root has no `tsconfig.json` and no build). One command per line, never joined with `&&` (PowerShell 5.1 cannot chain them); stop on the first non-zero exit.
    ```bash
    # Root guard suites (credential-free)
    npm test
@@ -34,8 +34,12 @@ You are **Antigravity**, the primary software engineering agent for Burgonomics.
    # Customer app
    npm test --prefix burgonomics-foundation-core
    npm run build:mobile --prefix burgonomics-foundation-core
-   # Partner app
+   # Partner app (full web job: all seven scripts, not typecheck+build alone)
    npm run typecheck --prefix burgonomics-partner
+   npm run typecheck:config --prefix burgonomics-partner
+   npm run typecheck:test-harness --prefix burgonomics-partner
+   npm run typecheck:new-tests --prefix burgonomics-partner
+   npm run lint --prefix burgonomics-partner
    npm test --prefix burgonomics-partner
    npm run build --prefix burgonomics-partner
    ```

@@ -1,5 +1,11 @@
 # WHITEBOX-FUNC — White-Box Security Review: functions + rules (findings only)
 
+> [!WARNING]
+> **Historical — superseded (archived white-box review, 2026-10).** Kept for history
+> only: its findings are not a current risk verdict, and anything it reports as
+> exploitable has since been triaged or fixed. Current truth lives in
+> `references/known_issues.md` and `references/accepted-residuals.md`.
+
 Model: opencode/muse-spark-1.3-contributor-free (all lanes same model). Scope: `functions/`, `firestore.rules`, `firestore.indexes.json`, `firebase.json`. Read-only, no commits/builds. Three parallel lanes: (a) authz+rules, (b) injection/forgery, (c) secrets/crypto/storage+headers.
 
 ## EXPLOITABLE (ranked)

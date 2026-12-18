@@ -878,10 +878,21 @@ function entrypointDocs(root) {
   return docs;
 }
 
+/**
+ * Inline code spans are not links. `references/verification/8.1-ios.md` records a
+ * PowerShell cast as `` `[xml](Get-Content -Raw …Info.plist)` ``, which the link
+ * regex would otherwise read as a markdown link to a file called `Get-Content`.
+ */
+function withoutInlineCode(text) {
+  return text.replace(/`[^`\n]*`/g, (span) => " ".repeat(span.length));
+}
+
 function docLinkProblems(doc, text, root) {
   const problems = [];
   if (/file:\/\/\//i.test(text)) problems.push(`${doc}: absolute file:/// link is back`);
-  const targets = [...text.matchAll(/\[[^\]]*\]\(([^)]+)\)/g)].map((match) => match[1].trim());
+  const targets = [...withoutInlineCode(text).matchAll(/\[[^\]]*\]\(([^)]+)\)/g)].map((match) =>
+    match[1].trim(),
+  );
   for (const raw of targets) {
     if (/^(?:https?:|mailto:|#)/i.test(raw)) continue;
     const target = decodeURI(raw.split("#")[0]);
@@ -940,52 +951,126 @@ test("app-repo entrypoints resolve links from their own repo root, never file://
 });
 
 /**
- * W8-R7-F5: root `AGENTS.md` and `GEMINI.md` both prescribed
- * `npx tsc --noEmit ; npx vitest run ; npm run build` as a *root* gate. The root
- * package has no tsconfig and no build script, so the documented gate could
- * never pass where it was written. Each package owns its commands now; this
- * guard extracts every fenced npm command from the two entrypoints and proves
- * the script exists in the package it names (root or `--prefix <dir>`).
+ * W9-R7-F4: `CODEBASE_IMPROVEMENT_REPORT.md` linked four deleted targets
+ * (`functions/src/modules/porter/bookingService.ts`,
+ * `functions/src/modules/petpooja/petpooja.service.ts`, the customer app's
+ * `src/utils/deviceInfo.ts`). A dead relative link is a broken instruction, so
+ * every relative markdown link in the shipped root/docs/references set must
+ * resolve. The tracked archive is exempt here (its paths are historical plain
+ * text, held only to the file:/// ban above).
+ */
+test("every relative markdown link in the shipped markdown set resolves", () => {
+  const files = shippedMarkdown(ROOT).filter((rel) => !rel.startsWith("_archive/"));
+  assert.ok(files.length >= 20, `expected the shipped markdown set, found ${files.length}`);
+  const problems = files.flatMap((rel) =>
+    docLinkProblems(rel, readFileSync(path.join(ROOT, rel), "utf8"), ROOT),
+  );
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+test("REGRESSION: a markdown link to a deleted file fails, an inline code span does not", () => {
+  const stale = [
+    "- [bookingService.ts](functions/src/modules/porter/bookingService.ts) (deleted)",
+    "| Info.plist well-formed | `[xml](Get-Content -Raw …Info.plist)` | OK |",
+  ].join("\n");
+  const problems = docLinkProblems("CODEBASE_IMPROVEMENT_REPORT.md", stale, ROOT);
+  assert.ok(
+    problems.some((p) => /does not exist: functions\/src\/modules\/porter\/bookingService\.ts/.test(p)),
+    problems.join("\n"),
+  );
+  assert.deepEqual(
+    problems.filter((p) => /Get-Content/.test(p)),
+    [],
+    "a PowerShell cast inside an inline code span is not a link",
+  );
+});
+
+/**
+ * W8-R7-F5 (extended by W9-R7-F1): root `AGENTS.md` and `GEMINI.md` both
+ * prescribed `npx tsc --noEmit ; npx vitest run ; npm run build` as a *root*
+ * gate. The root package has no tsconfig and no build script, so the documented
+ * gate could never pass where it was written. Each package owns its commands
+ * now; this guard extracts every fenced npm command and proves the script
+ * exists in the package it names (root or `--prefix <dir>`).
+ *
+ * W9-R7-F1 also covers `stages/**\/CONTEXT.md`: all twelve build contracts
+ * carried the same impossible `&&` gate (and `&&` does not even run on
+ * PowerShell 5.1). Each stage's `## N. Verify` section must list one
+ * package-prefixed command per line, name the functions and partner lanes, and
+ * carry both a test and a build lane.
  */
 const GATE_DOCS = ["AGENTS.md", "GEMINI.md"];
 
-function gateCommandProblems(doc, text, root) {
-  const problems = [];
-  const blockLines = [...text.matchAll(/```(?:bash|sh)?\r?\n([\s\S]*?)```/g)].flatMap((match) =>
-    match[1].split(/\r?\n/),
-  );
-  const commands = blockLines
+/** Every command line inside every fenced block, comments removed. */
+function fencedCommandLines(text) {
+  return [...text.matchAll(/```(?:bash|sh|powershell)?\r?\n([\s\S]*?)```/g)]
+    .flatMap((match) => match[1].split(/\r?\n/))
     .map((line) => line.trim())
     .filter((line) => line && !line.startsWith("#"))
-    .map((line) => line.replace(/\s+#.*$/, "").trim())
-    .filter((line) => /^npm\s/.test(line));
+    .map((line) => line.replace(/\s+#.*$/, "").trim());
+}
 
-  assert.ok(commands.length >= 4, `${doc}: expected the per-package npm gate commands, found ${commands.length}`);
+/** Problems for one npm gate command: the script must exist where it is run. */
+function gateLineProblems(doc, line, root) {
+  if (/\bnpx\s+(?:tsc|vitest)\b/.test(line)) {
+    return [`${doc}: a root npx tsc/vitest gate cannot resolve a project: ${line}`];
+  }
+  const prefix = /--prefix\s+["']?([^\s"']+)["']?/.exec(line)?.[1];
+  const directory = prefix ?? ".";
+  const script = /^npm\s+(?:--prefix\s+\S+\s+)?(test|run\s+([A-Za-z0-9:_-]+))/.exec(line);
+  if (!script) return [`${doc}: unparseable npm gate command: ${line}`];
+  const scriptName = script[1] === "test" ? "test" : script[2];
+  const packagePath = path.join(root, directory, "package.json");
+  if (!existsSync(packagePath)) {
+    return [`${doc}: ${line} names package ${directory}, which has no package.json`];
+  }
+  const pkg = JSON.parse(readFileSync(packagePath, "utf8"));
+  if (!pkg.scripts?.[scriptName]) {
+    return [`${doc}: ${line} names script '${scriptName}' missing from ${directory}/package.json`];
+  }
+  return [];
+}
 
-  for (const line of commands) {
-    if (/\bnpx\s+(?:tsc|vitest)\b/.test(line)) {
-      problems.push(`${doc}: a root npx tsc/vitest gate cannot resolve a project: ${line}`);
-      continue;
-    }
-    const prefix = /--prefix\s+["']?([^\s"']+)["']?/.exec(line)?.[1];
-    const directory = prefix ?? ".";
-    const script = /^npm\s+(?:--prefix\s+\S+\s+)?(test|run\s+([A-Za-z0-9:_-]+))/.exec(line);
-    if (!script) {
-      problems.push(`${doc}: unparseable npm gate command: ${line}`);
-      continue;
-    }
-    const scriptName = script[1] === "test" ? "test" : script[2];
-    const packagePath = path.join(root, directory, "package.json");
-    if (!existsSync(packagePath)) {
-      problems.push(`${doc}: ${line} names package ${directory}, which has no package.json`);
-      continue;
-    }
-    const pkg = JSON.parse(readFileSync(packagePath, "utf8"));
-    if (!pkg.scripts?.[scriptName]) {
-      problems.push(`${doc}: ${line} names script '${scriptName}' missing from ${directory}/package.json`);
+/** `&&` inside a fenced gate block never runs on PowerShell 5.1. */
+function chainedGateProblems(doc, text) {
+  const problems = [];
+  for (const match of text.matchAll(/```(?:bash|sh|powershell)?\r?\n([\s\S]*?)```/g)) {
+    for (const line of match[1].split(/\r?\n/)) {
+      if (!line.trim() || line.trim().startsWith("#")) continue;
+      if (line.includes("&&")) {
+        problems.push(`${doc}: a gate line chains commands with && (PowerShell 5.1 cannot run it): ${line.trim()}`);
+      }
     }
   }
   return problems;
+}
+
+function gateCommandProblems(doc, text, root, minimum = 4) {
+  const problems = chainedGateProblems(doc, text);
+  const commands = fencedCommandLines(text).filter((line) => /^npm\s/.test(line));
+
+  assert.ok(
+    commands.length >= minimum,
+    `${doc}: expected the per-package npm gate commands, found ${commands.length}`,
+  );
+
+  for (const line of commands) problems.push(...gateLineProblems(doc, line, root));
+  return problems;
+}
+
+/** The `## N. Verify` section of a stage contract, or null when it has none. */
+function stageVerifySection(text) {
+  const lines = text.split(/\r?\n/);
+  const start = lines.findIndex((line) => /^##\s+\d+\.\s*Verify\s*$/.test(line));
+  if (start === -1) return null;
+  let end = lines.length;
+  for (let index = start + 1; index < lines.length; index += 1) {
+    if (/^##\s/.test(lines[index])) {
+      end = index;
+      break;
+    }
+  }
+  return lines.slice(start, end).join("\n");
 }
 
 test("the documented verification gates run only commands their package defines", () => {
@@ -996,7 +1081,82 @@ test("the documented verification gates run only commands their package defines"
   for (const doc of GATE_DOCS) {
     const text = readFileSync(path.join(ROOT, doc), "utf8");
     assert.match(text, /npm test --prefix functions/, `${doc}: functions test gate missing`);
+    // W9-R7-F7: the partner lane is the partner repo's full `web` job, not the
+    // two-command `typecheck && build` summary that skipped lint and the suite.
+    for (const script of ["typecheck:config", "typecheck:test-harness", "typecheck:new-tests", "lint"]) {
+      assert.match(text, new RegExp(`npm run ${script} --prefix burgonomics-partner`), `${doc}: partner ${script} lane missing`);
+    }
   }
+});
+
+function stageGateProblems(doc, text) {
+  const problems = [];
+  const section = stageVerifySection(text);
+  if (!section) {
+    // A historical rehearsal stage has no §Verify block; it must still point at
+    // the owning package's gate rather than a root command.
+    if (!/npm test --prefix functions/.test(text)) {
+      problems.push(`${doc}: no "## N. Verify" section and no package-prefix gate command`);
+    }
+    return problems;
+  }
+  problems.push(...chainedGateProblems(doc, section));
+  const commands = fencedCommandLines(section).filter((line) => /^npm\s/.test(line));
+  if (commands.length < 2) problems.push(`${doc}: the Verify gate lists ${commands.length} npm command(s)`);
+  for (const line of commands) problems.push(...gateLineProblems(doc, line, ROOT));
+  if (/\bnpx\s+(?:tsc|vitest)\b/.test(section)) {
+    problems.push(`${doc}: the Verify section still prescribes a root npx tsc/vitest run`);
+  }
+  if (!commands.some((line) => /^npm\s+(?:--prefix\s+\S+\s+)?test\b/.test(line))) {
+    problems.push(`${doc}: the Verify gate has no npm test lane`);
+  }
+  if (!commands.some((line) => /^npm\s+run\s+build(?::mobile)?\s/.test(line))) {
+    problems.push(`${doc}: the Verify gate has no build lane`);
+  }
+  for (const prefix of ["functions", "burgonomics-partner"]) {
+    if (!new RegExp(`--prefix\\s+${prefix}\\b`).test(section)) {
+      problems.push(`${doc}: the Verify gate does not name the ${prefix} package lane`);
+    }
+  }
+  return problems;
+}
+
+test("stage contracts verify with package-prefixed commands, never a root or && gate", () => {
+  const docs = stageContextDocs(ROOT);
+  assert.ok(docs.length >= 13, `expected every stage CONTEXT.md, found ${docs.length}`);
+  const problems = docs.flatMap((doc) => stageGateProblems(doc, readFileSync(path.join(ROOT, doc), "utf8")));
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+test("REGRESSION: a stage contract's && gate or root npx gate is rejected", () => {
+  const chained = [
+    "# Stage 07: x",
+    "## 4. Verify",
+    "```bash",
+    "npx tsc --noEmit && npx vitest run",
+    "```",
+  ].join("\n");
+  const problems = stageGateProblems("stages/fixture/CONTEXT.md", chained);
+  assert.ok(problems.some((p) => /chains commands with &&/.test(p)), problems.join("\n"));
+  assert.ok(
+    problems.some((p) => /still prescribes a root npx tsc\/vitest run/.test(p)),
+    problems.join("\n"),
+  );
+  assert.ok(problems.some((p) => /does not name the functions package lane/.test(p)), problems.join("\n"));
+
+  // The shipped shape of the twelve gates is clean.
+  const shipped = [
+    "## 4. Verify",
+    "```bash",
+    "npm test",
+    "npm test --prefix functions",
+    "npm run build --prefix functions",
+    "npm run typecheck --prefix burgonomics-partner",
+    "npm test --prefix burgonomics-partner",
+    "npm run build --prefix burgonomics-partner",
+    "```",
+  ].join("\n");
+  assert.deepEqual(stageGateProblems("stages/fixture/CONTEXT.md", shipped), []);
 });
 
 test("REGRESSION: an impossible root gate command is rejected", () => {
@@ -1022,18 +1182,31 @@ test("REGRESSION: an impossible root gate command is rejected", () => {
   assert.ok(problems.some((p) => /no-such-package/.test(p)), problems.join("\n"));
 });
 
+
 /**
  * W8-R7-F7: `CODEBASE_IMPROVEMENT_REPORT.md` (2026-09-02) was a stale
  * "Verified & Approved" report with 21 absolute `file:///c:/Users/DELL/...`
  * links and retired Porter/Route claims. It is now a banner-marked historical
  * record with repo-relative links. The file:/// ban covers every root `*.md`,
- * `docs/**` and `references/**` file (gitignored local-only files and
- * `_archive/` are out of the shipped set), and every documented historical
+ * `docs/**`, `references/**` and tracked `_archive/**` file (gitignored
+ * local-only files are out of the shipped set), and every documented historical
  * record must carry a superseded banner.
  */
 const HISTORICAL_DOCS = {
   "CODEBASE_IMPROVEMENT_REPORT.md": /Historical\s*[—-]\s*superseded/i,
 };
+const ARCHIVE_BANNER = /Historical\s*[—-]\s*superseded/i;
+const ARCHIVE_BANNER_POINTERS = ["references/known_issues.md", "references/accepted-residuals.md"];
+
+/**
+ * Archive subtrees the root `.gitignore` excludes (archived third-party source
+ * and screenshots, not records): they never ship, so they are not policed.
+ */
+const IGNORED_ARCHIVE_DIRS = ["_archive/netlify-legacy/", "_archive/screenshots/"];
+
+function isIgnoredArchive(rel) {
+  return IGNORED_ARCHIVE_DIRS.some((dir) => rel.startsWith(dir));
+}
 
 function shippedMarkdown(root) {
   const files = new Set();
@@ -1046,22 +1219,71 @@ function shippedMarkdown(root) {
     if (!existsSync(path.join(root, dir))) return;
     for (const entry of readdirSync(path.join(root, dir), { withFileTypes: true })) {
       const rel = path.posix.join(dir, entry.name);
+      if (isIgnoredArchive(rel)) continue;
       if (entry.isDirectory()) walk(rel);
       else if (entry.name.endsWith(".md") && !LOCAL_ONLY_DOCS.has(entry.name)) files.add(rel);
     }
   };
   walk("docs");
   walk("references");
+  // W9-R7-F6: the tracked archive is shipped with the repository, so its own
+  // records are held to the same file:/// ban and banner rule. The archive
+  // content is history and stays in place — `README.md` links
+  // `_archive/QUALITY_LOOP.md` as the closed-campaign record.
+  walk("_archive");
   return [...files].sort();
 }
 
-test("root/docs/references markdown carries no file:/// links", () => {
+/** The tracked `_archive/**\/*.md` records (gitignored subtrees excluded). */
+function archivedMarkdown(root) {
+  const found = [];
+  const walk = (dir) => {
+    const full = path.join(root, dir);
+    if (!existsSync(full)) return;
+    for (const entry of readdirSync(full, { withFileTypes: true })) {
+      const rel = path.posix.join(dir, entry.name);
+      if (isIgnoredArchive(rel)) continue;
+      if (entry.isDirectory()) walk(rel);
+      else if (entry.name.endsWith(".md")) found.push(rel);
+    }
+  };
+  walk("_archive");
+  return found.sort();
+}
+
+test("root/docs/references/archive markdown carries no file:/// links", () => {
   const files = shippedMarkdown(ROOT);
   assert.ok(files.length >= 10, `expected the shipped markdown set, found ${files.length}`);
+  assert.ok(files.some((rel) => rel.startsWith("_archive/")), "the tracked archive must be in the shipped set");
   const problems = files
     .filter((rel) => /file:\/\/\//i.test(readFileSync(path.join(ROOT, rel), "utf8")))
     .map((rel) => `${rel}: absolute file:/// link is back`);
   assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+test("every archived markdown record carries a dated superseded banner", () => {
+  const docs = archivedMarkdown(ROOT);
+  assert.ok(docs.length >= 8, `expected the tracked archive records, found ${docs.length}`);
+  const problems = [];
+  for (const rel of docs) {
+    const head = readFileSync(path.join(ROOT, rel), "utf8").slice(0, 1200);
+    if (!ARCHIVE_BANNER.test(head)) {
+      problems.push(`${rel}: missing a prominent 'Historical — superseded' banner`);
+    }
+    for (const pointer of ARCHIVE_BANNER_POINTERS) {
+      if (!head.includes(pointer)) problems.push(`${rel}: banner does not point at ${pointer} as current truth`);
+    }
+  }
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+test("REGRESSION: an unbannered archive record fails the banner guard", () => {
+  const stale = "# Old audit report\n\n## Executive Summary\n\n0 P0 findings, Verified & Approved.";
+  assert.ok(!ARCHIVE_BANNER.test(stale.slice(0, 1200)), "a plain approval must not satisfy the banner");
+  assert.ok(
+    ARCHIVE_BANNER.test("> **Historical — superseded (archived audit record, 2026-09-03).**"),
+    "the shipped banner shape must satisfy the detector",
+  );
 });
 
 test("historical root docs are banner-marked as superseded", () => {
@@ -1522,6 +1744,115 @@ test("REGRESSION: a stage contract prescribing Route linked accounts fails", () 
   );
 });
 
+// --- stage contracts name real backend files (W9-R7-F2) ----------------------
+
+/**
+ * W9-R7-F2: `stages/07_tickets/CONTEXT.md` declared four phantom outputs under
+ * `functions/src/tickets/` (createTicket/resolveTicket/escalateTicket/
+ * reminderCron) — the real surface is one service plus a scheduler under
+ * `functions/src/modules/tickets/` — and its Process named an `under_review`
+ * filter lane that no server writer emits (`TicketStatus` is
+ * open|in_progress|escalated|resolved|closed). Stage 08 and 12 carried the same
+ * class of phantom (`functions/src/petpooja/*`, `functions/src/notifications/*`).
+ * A stage contract is a build instruction, so every backend .ts token it names
+ * must exist on disk.
+ */
+const STAGE_STATUS_FICTION = /\bunder_review\b/i;
+const STAGE_STATUS_CORRECTION =
+  /\bnot a status|never written|no server writer|retired|superseded|fictional|does not exist\b/i;
+const TICKET_STATUSES = ["open", "in_progress", "escalated", "resolved", "closed"];
+
+function stageBackendPathProblems(doc, text, root) {
+  const problems = [];
+  for (const match of text.matchAll(/functions\/src\/[A-Za-z0-9_./-]+\.[cm]?ts/g)) {
+    if (!existsSync(path.join(root, match[0]))) {
+      problems.push(`${doc}: names ${match[0]}, which does not exist`);
+    }
+  }
+  text.split(/\r?\n/).forEach((line, index) => {
+    if (!STAGE_STATUS_FICTION.test(line)) return;
+    if (STAGE_STATUS_CORRECTION.test(line)) return;
+    problems.push(`${doc}:${index + 1} uses the fictional ticket status under_review: ${line.trim().slice(0, 140)}`);
+  });
+  return problems;
+}
+
+test("every functions/src token in a stage contract exists and no fictional status survives", () => {
+  const docs = stageContextDocs(ROOT);
+  const problems = docs.flatMap((doc) =>
+    stageBackendPathProblems(doc, readFileSync(path.join(ROOT, doc), "utf8"), ROOT),
+  );
+  assert.deepEqual(problems, [], problems.join("\n"));
+
+  const tickets = readFileSync(path.join(ROOT, "stages/07_tickets/CONTEXT.md"), "utf8");
+  for (const status of TICKET_STATUSES) {
+    assert.ok(tickets.includes(`\`${status}\``), `stage 07 must name the real ticket status ${status}`);
+  }
+  for (const real of [
+    "functions/src/modules/tickets/tickets.service.ts",
+    "functions/src/modules/tickets/ticketReminder.scheduler.ts",
+  ]) {
+    assert.ok(tickets.includes(real), `stage 07 must name the real backend file ${real}`);
+  }
+});
+
+test("REGRESSION: a phantom functions/src path or under_review lane fails the stage guard", () => {
+  const stale = [
+    "- `functions/src/tickets/createTicket.ts`",
+    "1. Build the queue with filter lanes (`open`, `under_review`, `resolved`).",
+  ].join("\n");
+  const problems = stageBackendPathProblems("stages/07_tickets/CONTEXT.md", stale, ROOT);
+  assert.ok(problems.some((p) => /does not exist: functions\/src\/tickets\/createTicket\.ts|names functions\/src\/tickets\/createTicket\.ts/.test(p)), problems.join("\n"));
+  assert.ok(problems.some((p) => /under_review/.test(p)), problems.join("\n"));
+  // The shipped correction reads as a correction, not as a lane.
+  assert.deepEqual(
+    stageBackendPathProblems(
+      "stages/07_tickets/CONTEXT.md",
+      "`under_review` is not a status: no server writer emits it.",
+      ROOT,
+    ),
+    [],
+  );
+});
+
+// --- historical Porter retirement date (W9-R7-F8) ----------------------------
+
+/**
+ * W9-R7-F8: root `CONTEXT.md` dated Porter's retirement to 2026-11-30, which is
+ * the Razorpay Route / flat monthly fee settlement date. Porter itself was
+ * retired 2026-10-22 (`086b60d`). Two stage contracts repeated the wrong date.
+ */
+const PORTER_WRONG_DATE = /\bPorter\b[^\n.]{0,40}?\bretired\b[^\n.]{0,12}2026-11-30/i;
+
+function porterDateProblems(name, text) {
+  const problems = [];
+  text.split(/\r?\n/).forEach((line, index) => {
+    if (PORTER_WRONG_DATE.test(line)) {
+      problems.push(`${name}:${index + 1} dates Porter's retirement to the Route settlement date: ${line.trim().slice(0, 140)}`);
+    }
+  });
+  return problems;
+}
+
+test("no operator doc dates Porter's retirement to the Route settlement date", () => {
+  const files = [...new Set([...shippedMarkdown(ROOT), ...stageContextDocs(ROOT), ...archivedMarkdown(ROOT)])];
+  const problems = files.flatMap((rel) =>
+    porterDateProblems(rel, readFileSync(path.join(ROOT, rel), "utf8")),
+  );
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+test("REGRESSION: 'Porter is retired (2026-11-30)' fails the date guard", () => {
+  assert.equal(porterDateProblems("CONTEXT.md", "- Porter was retired 2026-11-30; dispatch is Borzo.").length, 1);
+  assert.deepEqual(
+    porterDateProblems(
+      "CONTEXT.md",
+      "- Porter was retired 2026-10-22; the Route/flat-fee settlement model it fed was retired on 2026-11-30.",
+    ),
+    [],
+  );
+});
+
 // --- README role count (W7-R7-F12) ------------------------------------------
 
 /**
@@ -1594,6 +1925,56 @@ test("every path token in the AGENTS.md directory tree exists", () => {
   const doc = readFileSync(path.join(ROOT, "AGENTS.md"), "utf8");
   const problems = agentsTreeProblems(doc, ROOT);
   assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+/**
+ * W9-R7-F3: `AGENTS.md` §3 named three backend services that do not exist
+ * (`orderPush.service.ts`, `petpooja.service.ts`, `item86ingSync.service.ts`) —
+ * the real files live under `functions/src/modules/petpooja/`. A named path is a
+ * routing instruction for the next agent, so every backticked `.ts` path it
+ * carries must resolve. Bare filenames and illustrative snippets are not paths.
+ */
+const ILLUSTRATIVE_TS_TOKENS = new Set([
+  "if (import.meta.env.DEV) { ... }",
+]);
+
+function agentsTsPathProblems(doc, text, root) {
+  const problems = [];
+  const tokens = [...new Set([...text.matchAll(/`([^`\n]*\.ts)`/g)].map((match) => match[1].trim()))]
+    .filter((token) => token.includes("/"))
+    .filter((token) => !ILLUSTRATIVE_TS_TOKENS.has(token));
+  for (const token of tokens) {
+    const clean = token.replace(/[#:].*$/, "");
+    if (!existsSync(path.join(root, clean))) {
+      problems.push(`${doc}: names ${token}, which does not exist`);
+    }
+  }
+  return { problems, tokens };
+}
+
+test("every backend .ts path AGENTS.md names resolves on disk", () => {
+  const doc = readFileSync(path.join(ROOT, "AGENTS.md"), "utf8");
+  const { problems, tokens } = agentsTsPathProblems("AGENTS.md", doc, ROOT);
+  assert.ok(tokens.length >= 3, `expected the named backend paths, found ${tokens.length}`);
+  assert.deepEqual(problems, [], problems.join("\n"));
+  for (const real of [
+    "functions/src/modules/petpooja/orderPush.ts",
+    "functions/src/modules/petpooja/item86ingSync.ts",
+    "functions/src/modules/petpooja/petpooja.scheduler.ts",
+  ]) {
+    assert.ok(tokens.includes(real), `AGENTS.md must name the real path ${real}`);
+  }
+});
+
+test("REGRESSION: a phantom .ts path in AGENTS.md fails the path guard", () => {
+  const stale = "- Order Push to POS (`orderPush.service.ts` / `functions/src/modules/petpooja/petpooja.service.ts`)";
+  const { problems } = agentsTsPathProblems("AGENTS.md", stale, ROOT);
+  assert.ok(
+    problems.some((p) => /does not exist: functions\/src\/modules\/petpooja\/petpooja\.service\.ts|names functions\/src\/modules\/petpooja\/petpooja\.service\.ts/.test(p)),
+    problems.join("\n"),
+  );
+  // A bare filename is not a path and is not policed here.
+  assert.deepEqual(agentsTsPathProblems("AGENTS.md", "(`item86ingSync.service.ts`)", ROOT).problems, []);
 });
 
 test("REGRESSION: a phantom packages/ entry in the AGENTS.md tree fails", () => {

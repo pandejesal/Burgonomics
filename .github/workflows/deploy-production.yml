@@ -89,6 +89,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Set up Node.js 22
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -127,6 +129,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Assert typed target is burgonomics-prod
         run: node scripts/release/assert-project.mjs burgonomics-prod "${{ inputs.confirm_project }}"
@@ -360,10 +364,36 @@ jobs:
         env:
           PETPOOJA_ONLY_INPUT: ${{ inputs.petpooja_only }}
 
-      - name: Post-deploy health check
+      # W9-R7-F7: /api/health only proves something a functions deploy touched.
+      # A firestore-only or storage-only run used to probe the (unchanged)
+      # functions endpoint, so a rules deploy that had no functions evidence
+      # could still go red — or go green — for a reason that was not its own.
+      # The probe is functions-scoped; the rules scopes get their own evidence
+      # step below instead.
+      - name: Post-deploy health check (functions scope only)
+        if: ${{ inputs.deploy_scope == 'functions' || inputs.deploy_scope == 'both' }}
         run: |
           set -euo pipefail
           curl -fsS --retry 6 --retry-delay 10 --retry-all-errors \
             https://asia-south1-burgonomics-prod.cloudfunctions.net/api/health
           echo
           echo "health check OK"
+
+      # A rules-only deploy has no HTTP surface to probe: the evidence is the
+      # release name firebase prints for the ruleset it activated. Record it in
+      # the job summary so a reviewer reads the deploy's own output instead of
+      # trusting an unrelated /api/health ping.
+      - name: Record rules-scope verification note (firestore/storage scope only)
+        if: ${{ inputs.deploy_scope != 'functions' && inputs.deploy_scope != 'both' }}
+        env:
+          DEPLOY_SCOPE: ${{ inputs.deploy_scope }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Rules-scope deploy evidence"
+            echo ""
+            echo "| Scope | Deployed by | Verification |"
+            echo "| --- | --- | --- |"
+            echo "| \`${DEPLOY_SCOPE}\` | \`firebase deploy --only ${DEPLOY_SCOPE}\` (step above) | No \`/api/health\` probe: a rules-only release does not touch functions. Evidence is the ruleset release name in this job's deploy log. |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "rules-scope deploy recorded; /api/health is deliberately not probed"

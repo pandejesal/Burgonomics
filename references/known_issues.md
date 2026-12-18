@@ -34,10 +34,10 @@
 | Sequential branch menu sync timeout | Parallelized branch menu sync in `petpooja.scheduler.ts` with chunked `Promise.allSettled` | Integrations / Scalability |
 | Razorpay client adapter stub | Implemented production `RazorpayAdapter` in `burgonomics-foundation-core/src/core/integrations/razorpay` | Customer App / Payments |
 | Missing E2E integration test suite | Added comprehensive `e2e.flow.test.ts` covering price → Razorpay Route → Petpooja KOT → Porter delivery | Quality / Testing |
-| Pricing asymmetry (client vs server) | Authoritative server `pricing.engine.ts` with 5% GST, catalog price validation & loyalty cap | Backend / Functions |
+| Pricing asymmetry (client vs server) | Authoritative server `pricing.engine.ts` with 5% GST and catalog price validation · **loyalty cap retired 2026-11-20** (the programme is gone; no earn/redeem cap exists to enforce) | Backend / Functions |
 | Missing endpoint authentication | Enforced `requireAuth` Bearer token verification with `checkRevoked: true` on all routes | Security / Cloud Functions |
-| Missing server-side authorization (RBAC) | Implemented `requireRole` supporting 6-tier roles (`brand_owner` to `branch_staff`) | Security / RBAC |
-| User doc mass assignment | Added key-diff constraints in `firestore.rules` preventing self-assigning roles or coins | Security / Firestore |
+| Missing server-side authorization (RBAC) | Implemented `requireRole` over the canonical 8 custom-claim roles (`brand_owner`, `developer`, `support`, `regional_manager`, `branch_owner`, `branch_staff`, `driver`, `customer`); the old "6-tier" count is superseded — roles are exact strings, not tiers | Security / RBAC |
+| User doc mass assignment | Added key-diff constraints in `firestore.rules` preventing self-assigning roles or coins (**coins retired 2026-11-20**; the role constraint is what still guards writes) | Security / Firestore |
 | Catalog manipulation risk | Restricted `products` collection write permissions strictly to `isBrandOwner()` | Security / Firestore |
 | Stale JWT tokens after role change | `setUserCustomClaims` invokes `auth.revokeRefreshTokens(uid)` immediately | Security / Auth |
 | Overly permissive CORS | Replaced wildcard CORS with strict domain whitelist in `functions/src/index.ts` | Security / Networking |
@@ -48,7 +48,7 @@
 | Cloud Function concurrency runaway | Configured `maxInstances: 20`, `timeoutSeconds: 60`, `concurrency: 80` in v2 entrypoints | Infrastructure |
 | Firestore `admin_stores` public read | Restricted write access via custom claims in `firestore.rules` | Security |
 | Menu chip overflow defect | Added `overflow-hidden` + `rounded-full` to motion container in `CategoryTabs.tsx` | Customer App UI |
-| Dark mode contrast drift | Enforced strict 60-30-10 tokens (`#0A0A0A` / `#0E4825` / `#4ADE80` / `#CC5200`) | Design System |
+| Dark mode contrast drift | Enforced strict 60-30-10 tokens (`#0A0A0A` / `#0E4825` / `#4ADE80` / `#C2410C`). **`#CC5200` (and `#FF6600`) are superseded:** the shipped accent token is `#C2410C`, the only orange a white CTA label can sit on; the legacy hexes survive only as ring/gradient/graphics-only values | Design System |
 | Horizontal rail touch latch | Implemented dual-axis delegate scroll hook `useDirectionalScroll.ts` | Mobile UX |
 | Monorepo documentation drift | Consolidated all docs to ICM Layers 0-4 with single root source | Repository |
 | Partner POS client mock bypasses | Eliminated client-side random IDs & sample riders in `useOrder.ts` and `porterDelivery.ts` by bridging to `partnerFunctionsApi.ts` calling Cloud Functions `/petpooja/pushOrder`, `/porter/book`, `/orders/verifyDeliveryOtp`, and `/orders/manualDispatch` | Partner POS / Backend Bridge |
@@ -95,7 +95,12 @@ Added by the full review; earlier entries are left as written. Each statement be
 - GST: the client treats menu prices as inclusive, the server adds 5%, and the POS payload says `tax_inclusive:false`. Checkout shows a price-change prompt as a result. Needs an owner and accountant decision.
 - Delivery: the real charge is a flat 35. The 499 and 40 rule survives only in a cart fallback and the terms copy.
 - Cash order totals are client-written. A server order endpoint is the proper fix.
-- Firestore has no backups, no PITR, and no delete protection.
+- ~~Firestore has no backups, no PITR, and no delete protection.~~ **Superseded
+  2026-12-04:** both projects now run 7-day PITR, a daily backup schedule (7 READY
+  snapshots, 7-day retention) and delete protection — see `docs/BACKUP_AND_RESTORE.md`
+  and `references/accepted-residuals.md` §18 "DR posture — 7-day PITR/backups only
+  (Open 2026-12-04)". What is still open is longer retention, off-site/cross-region
+  exports, TTL policies and a console-verified budget — not the absence of backups.
 - App Check and Firebase Storage are not enabled. Support photo upload fails honestly.
 
 **Changed behaviour worth knowing**

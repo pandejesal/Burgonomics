@@ -1,6 +1,16 @@
 # Burgonomics Dual-App Audit Report (Antigravity)
 Date: 2026-09-03
 
+> [!WARNING]
+> **Historical — superseded (archived audit record, 2026-09-03).** Kept for history
+> only: it is not a current verdict, a current risk count, or an active instruction.
+> Its P0/security findings — including the "self-elevation" and
+> `assertProductionKeys()` claims — were superseded by later work (see
+> `references/known_issues.md` and `references/accepted-residuals.md`, the current
+> truth), and its retired-provider sections describe Porter/Route as live. Date
+> cover, file counts and line numbers describe that September checkout, not today's
+> tree. Paths quoted below are repo-relative plain text, never clickable local URLs.
+
 ## Executive Summary
 
 A comprehensive architectural, integration, security, build configuration, and store-readiness audit was conducted across the Burgonomics ecosystem:
@@ -24,75 +34,75 @@ A comprehensive architectural, integration, security, build configuration, and s
 - **Framework**: React 19.2.0, Vite 8.0.16, Tailwind CSS v4.2.1, TanStack Router with `@tanstack/router-plugin/vite` file-based routing, TanStack Query v5.101.1, Zustand v5.0.14.
 - **Dual-Packaging Architecture**:
   - Web uses TanStack Start SSR / Nitro.
-  - Mobile packaging uses a dedicated Vite configuration ([`vite.mobile.config.ts:1-58`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-foundation-core/vite.mobile.config.ts#L1-L58)) outputting a static SPA to `dist/mobile` (target `es2020`, hashed assets, `assetsInlineLimit: 4096`).
-  - [`capacitor.config.ts:14`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-foundation-core/capacitor.config.ts#L14) correctly maps `webDir: "dist/mobile"`.
+  - Mobile packaging uses a dedicated Vite configuration (`burgonomics-foundation-core/vite.mobile.config.ts#L1-L58`) outputting a static SPA to `dist/mobile` (target `es2020`, hashed assets, `assetsInlineLimit: 4096`).
+  - `burgonomics-foundation-core/capacitor.config.ts#L14` correctly maps `webDir: "dist/mobile"`.
 - **Code Health**: Clean type check (`npx tsc --noEmit` exited 0), test suite passed with 200 unit tests across 33 files.
 
 ### Third-Party Integrations
 
 #### Firebase (Auth/Firestore/Functions/Storage)
 - **Configuration**:
-  - In [`src/core/config/firebase.ts:5-13`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-foundation-core/src/core/config/firebase.ts#L5-L13), Firebase web credentials are hardcoded as static string literals (`apiKey: "AIza...(redacted)"`, `projectId: "burgonomics-7faa8"`) rather than read from `import.meta.env.VITE_FIREBASE_*`.
+  - In `burgonomics-foundation-core/src/core/config/firebase.ts#L5-L13`, Firebase web credentials are hardcoded as static string literals (`apiKey: "AIza...(redacted)"`, `projectId: "burgonomics-7faa8"`) rather than read from `import.meta.env.VITE_FIREBASE_*`.
 - **Adapter Layer**:
-  - [`src/core/integrations/firebase/index.ts:26-40`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-foundation-core/src/core/integrations/firebase/index.ts#L26-L40) implements an empty stub contract (`firebaseAdapter` returning mock `prompt` permissions and `null` push token). The actual operational logic resides in [`src/shared/platform/pushNotifications.ts`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-foundation-core/src/shared/platform/pushNotifications.ts).
+  - `burgonomics-foundation-core/src/core/integrations/firebase/index.ts#L26-L40` implements an empty stub contract (`firebaseAdapter` returning mock `prompt` permissions and `null` push token). The actual operational logic resides in `burgonomics-foundation-core/src/shared/platform/pushNotifications.ts`.
 
 #### Razorpay Payments
 - **Client Implementation**:
-  - [`src/core/integrations/razorpay/index.ts:72`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-foundation-core/src/core/integrations/razorpay/index.ts#L72) hardcodes `keyId: "rzp_test_mock"`.
-  - [`src/features/payments/services/paymentsService.ts:34-39`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-foundation-core/src/features/payments/services/paymentsService.ts#L34-L39) defaults to `/.netlify/functions/payments` instead of the Firebase Cloud Functions backend.
-  - In [`.env:1`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-foundation-core/.env#L1), `VITE_PAYMENTS_API_BASE_URL` points to `https://burgonomics.netlify.app/.netlify/functions/payments`, diverging from the shared backend engine in `functions/`.
+  - `burgonomics-foundation-core/src/core/integrations/razorpay/index.ts#L72` hardcodes `keyId: "rzp_test_mock"`.
+  - `burgonomics-foundation-core/src/features/payments/services/paymentsService.ts#L34-L39` defaults to `/.netlify/functions/payments` instead of the Firebase Cloud Functions backend.
+  - In `burgonomics-foundation-core/.env#L1`, `VITE_PAYMENTS_API_BASE_URL` points to `https://burgonomics.netlify.app/.netlify/functions/payments`, diverging from the shared backend engine in `functions/`.
 
 #### Petpooja POS
 - **Client Implementation**:
-  - Uses [`src/core/integrations/petpooja/mockGateway.ts`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-foundation-core/src/core/integrations/petpooja/mockGateway.ts) and [`src/core/integrations/petpooja/mapper.ts`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-foundation-core/src/core/integrations/petpooja/mapper.ts).
+  - Uses `burgonomics-foundation-core/src/core/integrations/petpooja/mockGateway.ts` and `burgonomics-foundation-core/src/core/integrations/petpooja/mapper.ts`.
   - Direct POS interaction from the customer app is disabled; order syncing is deferred to server webhooks upon payment capture.
 
 #### FCM Push Notifications
 - **Implementation**:
-  - [`src/shared/platform/pushNotifications.ts:40-125`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-foundation-core/src/shared/platform/pushNotifications.ts#L40-L125) properly binds `@capacitor/push-notifications` dynamically.
+  - `burgonomics-foundation-core/src/shared/platform/pushNotifications.ts#L40-L125` properly binds `@capacitor/push-notifications` dynamically.
   - Registers device token to Firestore via `notificationsService.registerDeviceToken(token.value)`.
   - Listens to foreground push messages and triggers in-app toast (`toast()`) and Zustand notification store append.
 - **Routing Issue**:
-  - In [`src/shared/platform/pushNotifications.ts:95,112`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-foundation-core/src/shared/platform/pushNotifications.ts#L95), deeplink handling uses `window.location.href = deeplink;` which causes a full-page reload within the Capacitor WebView instead of client-side routing via TanStack Router.
+  - In `burgonomics-foundation-core/src/shared/platform/pushNotifications.ts#L95`, deeplink handling uses `window.location.href = deeplink;` which causes a full-page reload within the Capacitor WebView instead of client-side routing via TanStack Router.
 
 ### API Layer (via Functions)
 - In the customer app, API requests currently target Netlify serverless functions (`/.netlify/functions/payments`) instead of the unified Firebase Cloud Functions v2 backend.
-- Token handling attaches `Authorization: Bearer <token>` retrieved from [`@aparajita/capacitor-secure-storage`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-foundation-core/package.json#L26).
+- Token handling attaches `Authorization: Bearer <token>` retrieved from `burgonomics-foundation-core/package.json#L26`.
 
 ### Security
 - **Local Firestore Rules**:
-  - [`burgonomics-foundation-core/firestore.rules:282-285`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-foundation-core/firestore.rules#L282-L285) restricts `/admins/{uid}` write strictly to `isBrandOwner()`. (However, see the root `firestore.rules` vulnerability in Cross-Cutting Issues).
+  - `burgonomics-foundation-core/firestore.rules#L282-L285` restricts `/admins/{uid}` write strictly to `isBrandOwner()`. (However, see the root `firestore.rules` vulnerability in Cross-Cutting Issues).
 - **Hardcoded Keys**:
   - Firebase config hardcoded in `src/core/config/firebase.ts`.
   - Razorpay mock key `rzp_test_mock` hardcoded in `src/core/integrations/razorpay/index.ts`.
 
 ### Build Configurations
-- **Capacitor** ([`capacitor.config.ts`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-foundation-core/capacitor.config.ts)):
+- **Capacitor** (`burgonomics-foundation-core/capacitor.config.ts`):
   - Line 22: `webContentsDebuggingEnabled: true` is hardcoded. Must be set to `false` or conditioned on build mode.
   - Line 18: `limitsNavigationsToAppBoundDomains: true` is active for iOS WKWebView security.
-- **Android Gradle** ([`android/app/build.gradle`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-foundation-core/android/app/build.gradle)):
-  - Version management uses [`version.properties`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-foundation-core/android/app/build.gradle#L6-L14).
+- **Android Gradle** (`burgonomics-foundation-core/android/app/build.gradle`):
+  - Version management uses `burgonomics-foundation-core/android/app/build.gradle#L6-L14`.
   - Lines 53-54: `minifyEnabled false` and `shrinkResources false` in release block.
   - Release signing falls back to `signingConfigs.debug` if environment variables are missing.
-- **Android Manifest** ([`android/app/src/main/AndroidManifest.xml`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-foundation-core/android/app/src/main/AndroidManifest.xml)):
+- **Android Manifest** (`burgonomics-foundation-core/android/app/src/main/AndroidManifest.xml`):
   - Line 4: `android:allowBackup="false"` is correctly set.
   - Deep link configured with custom scheme `<data android:scheme="burgonomics" />`. Lacks Android App Links (`https://burgonomics.com` with `autoVerify="true"`).
-- **iOS Xcode** ([`ios/App/App/Info.plist`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-foundation-core/ios/App/App/Info.plist)):
+- **iOS Xcode** (`burgonomics-foundation-core/ios/App/App/Info.plist`):
   - Privacy permission descriptions present: `NSLocationWhenInUseUsageDescription`, `NSCameraUsageDescription`, `NSPhotoLibraryUsageDescription`.
   - App-bound domains declared: `burgonomics.com`, `partner.burgonomics.com`, `burgonomics.netlify.app`.
 
 ### Store Readiness
 - **Google Play Store**:
-  - Target SDK: 36, Compile SDK: 36, Min SDK: 24 ([`android/variables.gradle:2-4`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-foundation-core/android/variables.gradle#L2-L4)). Meets Google Play minimum API level requirements.
+  - Target SDK: 36, Compile SDK: 36, Min SDK: 24 (`burgonomics-foundation-core/android/variables.gradle#L2-L4`). Meets Google Play minimum API level requirements.
   - App Bundle: Build commands emit standard Capacitor outputs.
 - **Apple App Store**:
-  - `PrivacyInfo.xcprivacy` ([`ios/App/App/PrivacyInfo.xcprivacy`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-foundation-core/ios/App/App/PrivacyInfo.xcprivacy)): Required reason APIs (`UserDefaults`, `FileTimestamp`, `DiskSpace`, `SystemBootTime`) are declared. However, `NSPrivacyCollectedDataTypes` is empty `[]`, which conflicts with the customer data collected (Name, Phone, Location, Orders).
+  - `PrivacyInfo.xcprivacy` (`burgonomics-foundation-core/ios/App/App/PrivacyInfo.xcprivacy`): Required reason APIs (`UserDefaults`, `FileTimestamp`, `DiskSpace`, `SystemBootTime`) are declared. However, `NSPrivacyCollectedDataTypes` is empty `[]`, which conflicts with the customer data collected (Name, Phone, Location, Orders).
   - `project.pbxproj`: `DEVELOPMENT_TEAM` is empty, requiring signing configuration in CI/Xcode before archive.
 
 ### Testing & CI/CD
 - **Workflows**:
-  - [`.github/workflows/ci.yml`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-foundation-core/.github/workflows/ci.yml): Runs web build, typecheck, lint, dashboard verify, vitest unit suite, gitleaks secret scanning, and Android debug build (`./gradlew assembleDebug`).
-  - [`.github/workflows/android-build.yml`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-foundation-core/.github/workflows/android-build.yml) & [`ios-build.yml`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-foundation-core/.github/workflows/ios-build.yml) available for automated release artifact packaging.
+  - `burgonomics-foundation-core/.github/workflows/ci.yml`: Runs web build, typecheck, lint, dashboard verify, vitest unit suite, gitleaks secret scanning, and Android debug build (`./gradlew assembleDebug`).
+  - `burgonomics-foundation-core/.github/workflows/android-build.yml` & `burgonomics-foundation-core/.github/workflows/ios-build.yml` available for automated release artifact packaging.
 
 ### Issues Found
 | Category | Severity | File | Line | Description | Remediation |
@@ -110,37 +120,37 @@ A comprehensive architectural, integration, security, build configuration, and s
 
 ### Architecture & Code Quality
 - **Framework**: React 19.2.8, Vite 8.2.0, React Router DOM 7.18.2, TanStack Query v5.102.0, Tailwind CSS v4.3.3, Zustand v5.0.15.
-- **Build Output**: Static SPA emitted to `dist/` with manual chunk splitting configured in [`vite.config.ts:18-92`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-partner/vite.config.ts#L18-L92) for vendor modules, admin modules, charts, icons, and analytics.
+- **Build Output**: Static SPA emitted to `dist/` with manual chunk splitting configured in `burgonomics-partner/vite.config.ts#L18-L92` for vendor modules, admin modules, charts, icons, and analytics.
 - **Code Health**: Clean typecheck (`tsc --noEmit` exited 0), test suite passed (22 test files, 118 tests). Production build completed in 29.43s.
 
 ### Third-Party Integrations
 
 #### Firebase (Auth/Firestore/Functions/Storage)
 - **Configuration**:
-  - [`src/config/firebase.ts:7-13`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-partner/src/config/firebase.ts#L7-L13) correctly sources credentials from `import.meta.env.VITE_FIREBASE_*`.
+  - `burgonomics-partner/src/config/firebase.ts#L7-L13` correctly sources credentials from `import.meta.env.VITE_FIREBASE_*`.
 
 #### Razorpay Payments
 - **Client Implementation**:
   - The partner app does not collect customer credit card/UPI transactions directly.
-  - Payment management (refunds, transaction lookups, discrepancies) is executed server-side via [`src/services/partnerFunctionsApi.ts`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-partner/src/services/partnerFunctionsApi.ts) calling `/payments/refund`.
+  - Payment management (refunds, transaction lookups, discrepancies) is executed server-side via `burgonomics-partner/src/services/partnerFunctionsApi.ts` calling `/payments/refund`.
 
 #### Petpooja POS
 - **Client Implementation**:
-  - Implemented in [`src/services/petpoojaSync.ts`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-partner/src/services/petpoojaSync.ts) and [`src/services/partnerFunctionsApi.ts:61`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-partner/src/services/partnerFunctionsApi.ts#L61).
+  - Implemented in `burgonomics-partner/src/services/petpoojaSync.ts` and `burgonomics-partner/src/services/partnerFunctionsApi.ts#L61`.
   - Triggers `/petpooja/pushOrder` and `/petpooja/syncMenu` against Cloud Functions v2.
 
 #### FCM Push Notifications (CRITICAL DEFECT)
 - **Problem**:
-  - `@capacitor/push-notifications` is declared in `package.json` ([`package.json:33`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-partner/package.json#L33)), configured in `capacitor.config.ts` ([`capacitor.config.ts:40-42`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-partner/capacitor.config.ts#L40-L42)), and permissioned in `AndroidManifest.xml` ([`android/app/src/main/AndroidManifest.xml:44`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-partner/android/app/src/main/AndroidManifest.xml#L44)).
+  - `@capacitor/push-notifications` is declared in `package.json` (`burgonomics-partner/package.json#L33`), configured in `capacitor.config.ts` (`burgonomics-partner/capacitor.config.ts#L40-L42`), and permissioned in `AndroidManifest.xml` (`burgonomics-partner/android/app/src/main/AndroidManifest.xml#L44`).
   - **However, `@capacitor/push-notifications` is NEVER imported or initialized anywhere in `burgonomics-partner/src`**.
-  - In [`src/hooks/useNotifications.ts:27-34`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-partner/src/hooks/useNotifications.ts#L27-L34), notifications are only fetched via Firestore polling (`db.collection('notifications')`).
+  - In `burgonomics-partner/src/hooks/useNotifications.ts#L27-L34`, notifications are only fetched via Firestore polling (`db.collection('notifications')`).
   - **Consequence**: The partner device NEVER registers a native device token, never receives APNs/FCM push notifications, and never subscribes to `branch_${branchId}` topic alerts. When a customer places an order, branch staff will never receive a native system tray notification or sound alert.
 - **Missing Audio Resource**:
-  - Backend notification dispatcher requests `sound: "new_order.wav"` ([`functions/src/modules/notifications/fcm.service.ts:22`](file:///C:/Users/DELL/Desktop/Burgonomics/functions/src/modules/notifications/fcm.service.ts#L22)).
+  - Backend notification dispatcher requests `sound: "new_order.wav"` (`functions/src/modules/notifications/fcm.service.ts#L22`).
   - `new_order.wav` is completely missing from `burgonomics-partner/android/app/src/main/res/raw/` and `burgonomics-partner/ios/App/App/`. As a result, native platforms fallback to silent or default system chimes.
 
 ### API Layer (via Functions)
-- Authoritative gateway implemented in [`src/services/partnerFunctionsApi.ts`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-partner/src/services/partnerFunctionsApi.ts).
+- Authoritative gateway implemented in `burgonomics-partner/src/services/partnerFunctionsApi.ts`.
 - Dynamically resolves Cloud Functions v2 URL (`https://asia-south1-${projectId}.cloudfunctions.net/api`), injects Firebase Auth Bearer tokens, and communicates with `/petpooja/*`, `/porter/*`, `/orders/*`, and `/auth/*`.
 
 ### Security
@@ -148,13 +158,13 @@ A comprehensive architectural, integration, security, build configuration, and s
 - No hardcoded secrets in source files (all environment-driven via `.env`).
 
 ### Build Configurations
-- **Capacitor** ([`capacitor.config.ts`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-partner/capacitor.config.ts)):
+- **Capacitor** (`burgonomics-partner/capacitor.config.ts`):
   - Line 13: `webContentsDebuggingEnabled: true` is hardcoded.
   - Line 6: `webDir: 'dist'` matches Vite build output.
-- **Android Gradle** ([`android/app/build.gradle`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-partner/android/app/build.gradle)):
+- **Android Gradle** (`burgonomics-partner/android/app/build.gradle`):
   - Lines 10-11: `versionCode 1` and `versionName "1.0"` are hardcoded in `build.gradle` rather than pulled from a version properties file or CI variable.
   - Release signing falls back to debug keystore.
-- **iOS Xcode** ([`ios/App/App/Info.plist`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-partner/ios/App/App/Info.plist)):
+- **iOS Xcode** (`burgonomics-partner/ios/App/App/Info.plist`):
   - Line 77: `NSLocationAlwaysAndWhenInUseUsageDescription` declared without `UIBackgroundModes: location` entitlement, creating an App Store review rejection risk.
   - Line 83: `NSUserNotificationUsageDescription` declared, which is an invalid key for iOS (Apple uses `UNUserNotificationCenter` runtime prompts).
 
@@ -167,7 +177,7 @@ A comprehensive architectural, integration, security, build configuration, and s
   - `DEVELOPMENT_TEAM` missing in `project.pbxproj`.
 
 ### Testing & CI/CD
-- [`.github/workflows/ci.yml`](file:///C:/Users/DELL/Desktop/Burgonomics/burgonomics-partner/.github/workflows/ci.yml): Steps run `npm run build`, `npm run typecheck`, `npm run lint`, `npm run test`, `gitleaks`, `./gradlew assembleDebug`, and iOS simulator xcodebuild.
+- `burgonomics-partner/.github/workflows/ci.yml`: Steps run `npm run build`, `npm run typecheck`, `npm run lint`, `npm run test`, `gitleaks`, `./gradlew assembleDebug`, and iOS simulator xcodebuild.
 
 ### Issues Found
 | Category | Severity | File | Line | Description | Remediation |
@@ -184,7 +194,7 @@ A comprehensive architectural, integration, security, build configuration, and s
 ## Functions Backend
 
 ### Architecture & Runtime
-- **Platform**: Firebase Cloud Functions v2 ([`functions/src/index.ts`](file:///C:/Users/DELL/Desktop/Burgonomics/functions/src/index.ts)), deployed to region `asia-south1` with `512MiB` memory, concurrency 80, maxInstances 20.
+- **Platform**: Firebase Cloud Functions v2 (`functions/src/index.ts`), deployed to region `asia-south1` with `512MiB` memory, concurrency 80, maxInstances 20.
 - **Server Framework**: Express 4.19.2, CORS with origin whitelist, `express-rate-limit` (100 req / 15 min per IP), `rawBody` buffer capture for HMAC webhook validation.
 - **Code Health**: 13 test files (86 tests) passed; typecheck passed clean; build emitted to `dist/index.js`.
 
@@ -222,7 +232,7 @@ A comprehensive architectural, integration, security, build configuration, and s
 - **Webhook HMAC Timing Attack Prevention**:
   - Uses `crypto.timingSafeEqual` in `functions/src/core/security.ts`.
 - **CRITICAL DEFECT: Petpooja Signature Length Exception**:
-  - In [`functions/src/modules/petpooja/client.ts:43-46`](file:///C:/Users/DELL/Desktop/Burgonomics/functions/src/modules/petpooja/client.ts#L43-L46):
+  - In `functions/src/modules/petpooja/client.ts#L43-L46`:
     ```typescript
     return crypto.timingSafeEqual(
       Buffer.from(signature),
@@ -231,7 +241,7 @@ A comprehensive architectural, integration, security, build configuration, and s
     ```
   - If an incoming request passes an invalid signature whose character length is not equal to `expectedSignature` (e.g. non-64 hex string), Node.js throws `RangeError: Input buffers must have the same length`, causing an unhandled 500 error instead of a clean rejection.
 - **CRITICAL DEFECT: Production Key Guard Not Executed**:
-  - [`functions/src/config/env.ts:54-60`](file:///C:/Users/DELL/Desktop/Burgonomics/functions/src/config/env.ts#L54-L60) provides `assertProductionKeys()`, but it is **never called anywhere in `functions/src/`**.
+  - `functions/src/config/env.ts#L54-L60` provides `assertProductionKeys()`, but it is **never called anywhere in `functions/src/`**.
   - If deployed without live keys, the server will silently run in mock mode, accepting any signature except `"force_fail"` as valid payments!
 
 ---
@@ -241,7 +251,7 @@ A comprehensive architectural, integration, security, build configuration, and s
 ### P0 — Critical (Immediate Blocker)
 
 #### 1. Privilege Escalation via `/admins/{uid}` in Root `firestore.rules`
-- **Location**: [`firestore.rules:316-319`](file:///C:/Users/DELL/Desktop/Burgonomics/firestore.rules#L316-L319)
+- **Location**: `firestore.rules#L316-L319`
 - **Vulnerability**:
   ```firestore-security-rules
   match /admins/{uid} {
@@ -251,11 +261,11 @@ A comprehensive architectural, integration, security, build configuration, and s
   ```
 - **Exploitation Mechanism**:
   Any authenticated user `uid` can execute `setDoc(doc(db, "admins", user.uid), { role: "brand_owner" })`.
-  Immediately, [`firestore.rules:22-27`](file:///C:/Users/DELL/Desktop/Burgonomics/firestore.rules#L22-L27) (`isAdmin()`) and [`firestore.rules:29-34`](file:///C:/Users/DELL/Desktop/Burgonomics/firestore.rules#L29-L34) (`isBrandOwner()`) evaluate to `true` because they check `exists(/databases/$(database)/documents/admins/$(request.auth.uid))` and `getAdminDoc().data.role == 'brand_owner'`.
-  Furthermore, [`functions/src/core/middleware.ts:92-105`](file:///C:/Users/DELL/Desktop/Burgonomics/functions/src/core/middleware.ts#L92-L105) includes a fallback to read `db.collection("admins").doc(req.user.uid)`.
+  Immediately, `firestore.rules#L22-L27` (`isAdmin()`) and `firestore.rules#L29-L34` (`isBrandOwner()`) evaluate to `true` because they check `exists(/databases/$(database)/documents/admins/$(request.auth.uid))` and `getAdminDoc().data.role == 'brand_owner'`.
+  Furthermore, `functions/src/core/middleware.ts#L92-L105` includes a fallback to read `db.collection("admins").doc(req.user.uid)`.
   **Impact**: Any customer or anonymous user can elevate their account to full Brand Owner across both Firestore and the Cloud Functions backend.
 - **Remediation**:
-  Modify [`firestore.rules:318`](file:///C:/Users/DELL/Desktop/Burgonomics/firestore.rules#L318) to allow write ONLY if `isBrandOwner()`:
+  Modify `firestore.rules#L318` to allow write ONLY if `isBrandOwner()`:
   ```firestore-security-rules
   match /admins/{uid} {
     allow read: if isUser(uid) || isBrandOwner();
@@ -264,8 +274,8 @@ A comprehensive architectural, integration, security, build configuration, and s
   ```
 
 #### 2. Non-Enforced Production Keys & Silent Mock Payment Gateway
-- **Location**: [`functions/src/config/env.ts:54`](file:///C:/Users/DELL/Desktop/Burgonomics/functions/src/config/env.ts#L54), [`functions/src/index.ts`](file:///C:/Users/DELL/Desktop/Burgonomics/functions/src/index.ts)
-- **Vulnerability**: `assertProductionKeys()` is never invoked at runtime. If `RAZORPAY_KEY_ID` contains "mock" or is unset, `config.mock.paymentGateway` is `true`, causing [`functions/src/modules/payments/razorpay.service.ts:110`](file:///C:/Users/DELL/Desktop/Burgonomics/functions/src/modules/payments/razorpay.service.ts#L110) to accept ANY payment signature other than `"force_fail"`.
+- **Location**: `functions/src/config/env.ts#L54`, `functions/src/index.ts`
+- **Vulnerability**: `assertProductionKeys()` is never invoked at runtime. If `RAZORPAY_KEY_ID` contains "mock" or is unset, `config.mock.paymentGateway` is `true`, causing `functions/src/modules/payments/razorpay.service.ts#L110` to accept ANY payment signature other than `"force_fail"`.
 - **Remediation**: Call `assertProductionKeys()` at top-level initialization in `functions/src/index.ts`.
 
 #### 3. Partner App Lacks Native FCM Push Integration

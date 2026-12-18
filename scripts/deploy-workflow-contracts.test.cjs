@@ -170,6 +170,57 @@ test("the firestore-only deploy path never needs a Razorpay key", () => {
   assert.doesNotMatch(firestoreCase, /OTP_HMAC/i, "the rules-only case must not require OTP_HMAC_SECRET");
 });
 
+/**
+ * W9-R7-F7: both deploy lanes ended with an unconditional `curl /api/health`.
+ * A `firestore`- or `storage`-only run therefore probed a functions endpoint it
+ * never touched: the step could go red (false red, no evidence about the rules)
+ * or green (a green that proves nothing about the ruleset). The probe is
+ * functions-scoped, and the rules scopes record their own deploy evidence.
+ */
+const RULES_SCOPE_ONLY =
+  /inputs\.deploy_scope\s*!=\s*'functions'\s*&&\s*inputs\.deploy_scope\s*!=\s*'both'/;
+
+test("the post-deploy health probe runs only for functions/both scopes", () => {
+  for (const [name, text, host] of [
+    ["deploy-production.yml", CODE.deployProduction, "asia-south1-burgonomics-prod.cloudfunctions.net"],
+    ["deploy-staging.yml", CODE.deployStaging, "asia-south1-burgonomics-7faa8.cloudfunctions.net"],
+  ]) {
+    const probe = stepBlocks(text).find(
+      (block) => /- name: Post-deploy health check/.test(block) && block.includes(host),
+    );
+    assert.ok(probe, `${name}: health probe step missing`);
+    const condition = /if:\s*(\$\{\{[^\n]+\}\})/.exec(probe)?.[1] ?? "";
+    assert.match(condition, FUNCTIONS_SCOPE, `${name}: the health probe must be functions/both-scoped`);
+
+    const note = stepBlocks(text).find((block) =>
+      /- name: Record rules-scope verification note/.test(block),
+    );
+    assert.ok(note, `${name}: the rules-scope evidence step is missing`);
+    assert.match(
+      /if:\s*(\$\{\{[^\n]+\}\})/.exec(note)?.[1] ?? "",
+      RULES_SCOPE_ONLY,
+      `${name}: the rules-scope note must run only when functions are out of scope`,
+    );
+    assert.doesNotMatch(note, /curl\s+-/, `${name}: a rules-scope step must not probe HTTP`);
+    assert.match(note, /GITHUB_STEP_SUMMARY/, `${name}: the rules-scope evidence must be recorded`);
+    assert.ok(
+      text.indexOf(note) > text.indexOf(probe ?? ""),
+      `${name}: the rules-scope note must follow the deploy`,
+    );
+  }
+});
+
+test("REGRESSION: an unconditional post-deploy health probe is rejected", () => {
+  const fixture = [
+    "      - name: Post-deploy health check",
+    "        run: |",
+    "          curl -fsS https://asia-south1-burgonomics-prod.cloudfunctions.net/api/health",
+  ].join("\n");
+  const block = stepBlocks(fixture)[0];
+  const condition = /if:\s*(\$\{\{[^\n]+\}\})/.exec(block)?.[1] ?? "";
+  assert.doesNotMatch(condition, FUNCTIONS_SCOPE, "fixture must model the pre-fix unconditional probe");
+});
+
 test("REGRESSION: an unconditional live-key gate would be rejected", () => {
   const fixture = [
     "      - name: Live-key gate (RZP_LIVE / RAZORPAY_* must be live, never mock)",

@@ -21,7 +21,7 @@
    - Customer App: `com.burgonomics.app`
    - Partner App: `com.burgonomics.partner`
 5. Establish environment variable templates (`.env.example`) for Firebase, Razorpay,
-   Petpooja, Borzo/Shadowfax and in-house dispatch. Porter is retired (2026-11-30) — its
+   Petpooja, Borzo/Shadowfax and in-house dispatch. Porter is retired (2026-10-22) — its
    variables stay unset and are not part of a new environment template.
 6. Configure design token imports linked to `_config/design_system.md`.
 
@@ -36,9 +36,28 @@
 ---
 
 ## 4. Verify
-Run the following verification gate:
+Run the gate for every package you touched. The root has no `tsconfig.json` and no
+build, so each package owns its commands: one command per line, never joined with
+`&&` (PowerShell 5.1 cannot chain them) — stop on the first non-zero exit.
 ```bash
-npx tsc --noEmit && npm run build
+# Root: credential-free guard suites only
+npm test
+npm test --prefix shared
+# Firebase Cloud Functions backend
+npm test --prefix functions
+npm run build --prefix functions
+# Customer app (sibling checkout)
+npm test --prefix burgonomics-foundation-core
+npm run build:mobile --prefix burgonomics-foundation-core
+# Partner app (sibling checkout): the full web-job gate
+npm run typecheck --prefix burgonomics-partner
+npm run typecheck:config --prefix burgonomics-partner
+npm run typecheck:test-harness --prefix burgonomics-partner
+npm run typecheck:new-tests --prefix burgonomics-partner
+npm run lint --prefix burgonomics-partner
+npm test --prefix burgonomics-partner
+npm run build --prefix burgonomics-partner
 ```
-- Assert zero TypeScript compiler errors.
-- Assert successful production bundle generation in `dist/`.
+- Assert zero TypeScript compiler errors in the packages you touched.
+- Assert a successful production bundle for the app lane that changed
+  (`dist/mobile` for the customer app, `dist` for the partner app).

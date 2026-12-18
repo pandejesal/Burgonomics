@@ -37,14 +37,23 @@ Before any rollout, operators must coordinate these dependencies:
   in the root manifest; its deployed readiness is unverified. Restore server-side
   ordering and check that index before rollout. The query repair is pending;
   no index rollout was performed in this sweep.
-- **KDS merge order:** commit the existing `ui-sweep` delta in
+- **KDS merge order (CLOSED — historical):** commit the existing `ui-sweep` delta in
   `useKDSRealtimeStream.ts` before merging the partner stress branch, which
   deliberately carries that delta. The original dirty worktree remains untouched.
-- **Provider trust:** uncredentialed Petpooja order callbacks retain a known
-  non-terminal status-spoofing exposure. See `references/petpooja_pos.md` section 5.
-  Borzo/Shadowfax pending-binding recovery is tested against fixtures, not a live
+  *Superseded 2026-12-18:* `ui-sweep` is a retired branch — the root lanes listen to
+  `main` only (`functions-ci.yml`, pinned by `scripts/deploy-workflow-contracts.test.cjs`),
+  so there is no live branch merge left to order. Current blockers are tracked in
+  `references/accepted-residuals.md`.
+- **Provider trust (SUPERSEDED — closed):** the uncredentialed-Petpooja-callback
+  non-terminal status-spoofing exposure recorded here is closed. The vendor-confirmed
+  static bearer-token contract (`verifyPetpoojaAuth`, timing-safe) gates
+  `/petpooja/webhook`, `/petpooja/stockWebhook` and `/petpooja/menu-sync`, and an
+  unauthenticated order callback can no longer apply a terminal status — it is
+  parked (`references/petpooja_pos.md` §5; `references/known_issues.md` 2026-10-31
+  update). Borzo/Shadowfax pending-binding recovery is tested against fixtures, not a live
   vendor callback contract. Porter cannot echo the token and remains fail-closed
-  pending operator reconciliation.
+  pending operator reconciliation. Read `references/accepted-residuals.md` for what
+  is actually still open.
 
 No live money, courier booking, POS order, index/rules rollout, hosting deployment,
 or autonomous merge was performed by the stress sweep.

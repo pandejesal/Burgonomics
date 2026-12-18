@@ -20,28 +20,48 @@
 
 ## 2. Process
 1. Build Menu Management UI with category filtering (Smash Burgers, Loaded Combos, Sides, Drinks, Desserts).
-2. Connect hourly Petpooja menu ingestion Cloud Function (`functions/src/petpooja/syncMenu.ts`).
+2. Connect hourly Petpooja menu ingestion Cloud Function (`functions/src/modules/petpooja/petpooja.scheduler.ts`, which calls `syncPetpoojaMenu` in `functions/src/modules/petpooja/menuSyncWebhook.ts`).
 3. Implement **Combo & Offer Creation Tool** in Partner POS:
    - **Branch Manager**: Creates branch-specific value combos (`branchSpecificId = branchId`).
    - **Brand Owner & Developers**: Creates brand-wide promotional combos available at all branches.
-4. Support instant 86ing stock webhook (`functions/src/petpooja/stockWebhook.ts`) to disable out-of-stock items in real-time.
+4. Support instant 86ing stock webhook (`functions/src/modules/petpooja/item86ingSync.ts`) to disable out-of-stock items in real-time.
 5. In Customer App, ensure 1-tap `ADD +` adds pre-configured products and combos immediately to cart without modifier modals.
 
 ---
 
 ## 3. Outputs
-- `src/features/menu/components/MenuItemCard.tsx`
-- `src/features/menu/components/CreateComboModal.tsx`
-- `src/features/menu/components/SyncMenuButton.tsx`
-- `functions/src/petpooja/syncMenu.ts`
-- `functions/src/petpooja/stockWebhook.ts`
+- `burgonomics-partner/src/features/menu/components/MenuItemToggleRow.tsx`
+- `burgonomics-partner/src/features/menu/components/ComboBuilderDrawer.tsx`
+- `burgonomics-partner/src/features/menu/components/Instant86ingModal.tsx`
+- `burgonomics-partner/src/features/menu/hooks/useBranchMenu.ts`
+- `functions/src/modules/petpooja/menuSyncWebhook.ts` (menu push / sync)
+- `functions/src/modules/petpooja/item86ingSync.ts` (item On/Off 86ing)
 - `output/stage_summary.md` -> Stage verification summary
 
 ---
 
 ## 4. Verify
+Run the gate for every package you touched. The root has no `tsconfig.json` and no
+build, so each package owns its commands: one command per line, never joined with
+`&&` (PowerShell 5.1 cannot chain them) — stop on the first non-zero exit.
 ```bash
-npx tsc --noEmit && npx vitest run
+# Root: credential-free guard suites only
+npm test
+npm test --prefix shared
+# Firebase Cloud Functions backend
+npm test --prefix functions
+npm run build --prefix functions
+# Customer app (sibling checkout)
+npm test --prefix burgonomics-foundation-core
+npm run build:mobile --prefix burgonomics-foundation-core
+# Partner app (sibling checkout): the full web-job gate
+npm run typecheck --prefix burgonomics-partner
+npm run typecheck:config --prefix burgonomics-partner
+npm run typecheck:test-harness --prefix burgonomics-partner
+npm run typecheck:new-tests --prefix burgonomics-partner
+npm run lint --prefix burgonomics-partner
+npm test --prefix burgonomics-partner
+npm run build --prefix burgonomics-partner
 ```
 - Verify menu schema compatibility between Petpooja ingestion, Firestore, and client 1-tap cart additions.
 
@@ -73,12 +93,12 @@ local photography rather than an invented URL. Evidence and transcription:
 
 Read the packet's [decision record](output/launch-handoff-20261028/01-APPROVED-DECISIONS.md)
 and [source/evidence caveats](output/launch-handoff-20261028/07-EVIDENCE-AND-WORKSPACE.md).
-Keep the verification obligations above, not literal Bash shell syntax: on this
-PowerShell 5.1 host run `npx tsc --noEmit` and `npx vitest run` separately, inspect
-each exit code and stop on failure; do not paste the historical `&&` expression.
-The historical backend paths in Process/Outputs are not current file-location
-proof. Historical PASS summaries likewise do not prove the current dirty source
-or a newly built native artifact works.
+Keep the verification obligations in section 4, which list one package-prefixed
+command per line for Windows PowerShell 5.1: inspect each exit code and stop on
+failure; no `&&`-joined gate exists any more. The historical backend paths in
+Process/Outputs are not current file-location proof. Historical PASS summaries
+likewise do not prove the current dirty source or a newly built native artifact
+works.
 
 ## 6. Proposed cross-stage launch plan — 2026-10-28
 

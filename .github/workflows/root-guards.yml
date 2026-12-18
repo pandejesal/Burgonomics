@@ -39,6 +39,8 @@ jobs:
     steps:
       - name: Checkout (root repo)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       # The parity suites read the shipped clients, not a frozen copy. A client
       # drift therefore turns this lane red without any root push, exactly like

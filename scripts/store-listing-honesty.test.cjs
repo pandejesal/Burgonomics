@@ -83,6 +83,11 @@ const REFERENCE_CLAIM_DOCS = [
   "references/ui_ux_spec.md",
   "references/rbac.md",
   "references/petpooja_pos.md",
+  // W9-R7-F9: the resolved-items table still sold a "loyalty cap", self-assigning
+  // "coins", a 6-tier role count and an enforced `#CC5200` accent months after
+  // each was retired. `known_issues.md` is the doc operators read as current
+  // truth, so it is held to the same retirement rule.
+  "references/known_issues.md",
 ];
 const CLAIM_RETIREMENT_NOTE =
   /\b(retired|retirement|decommission\w*|no longer|legacy|historical|not part of|replaced by|sunset)\b/i;
@@ -124,6 +129,62 @@ test("REGRESSION: a current loyalty claim in a reference spec is rejected", () =
     ),
     [],
   );
+});
+
+/**
+ * W9-R7-F9: the resolved-items table in `references/known_issues.md` still said
+ * `requireRole` supported "6-tier roles" (the canonical custom-claim set is 8
+ * exact role strings), still enforced a "loyalty cap" and "coins", and still
+ * named `#CC5200` as the enforced 60-30-10 accent (the shipped token is
+ * `#C2410C`; `#CC5200` survives only as a ring/gradient value). The doc is the
+ * current-truth reference, so those statements must be corrected, not just
+ * annotated elsewhere.
+ */
+const KNOWN_ISSUES_ROLES = [
+  "brand_owner",
+  "developer",
+  "support",
+  "regional_manager",
+  "branch_owner",
+  "branch_staff",
+  "driver",
+  "customer",
+];
+
+test("known_issues states the canonical 8 roles and the shipped accent, not the retired counts", () => {
+  const doc = read("references/known_issues.md");
+  for (const role of KNOWN_ISSUES_ROLES) {
+    assert.ok(doc.includes(`\`${role}\``), `known_issues.md must name canonical role ${role}`);
+  }
+  assert.ok(/\b8\b[^\n]{0,40}roles/i.test(doc), "known_issues.md must state the 8-role count");
+  const tierClaims = doc
+    .split(/\r?\n/)
+    .filter((line) => /\b6[- ]tier\b|\bsix[- ]tier\b/i.test(line))
+    .filter((line) => !/superseded|retired|no longer|not tiers|historical/i.test(line));
+  assert.deepEqual(tierClaims, [], `known_issues.md still states the superseded 6-tier role count: ${tierClaims.join("\n")}`);
+
+  for (const line of doc.split(/\r?\n/)) {
+    if (!/#CC5200|#FF6600/i.test(line)) continue;
+    assert.match(
+      line,
+      /superseded|retired|ring|gradient|graphics-only|never text/i,
+      `a legacy accent hex is presented as current: ${line.trim().slice(0, 160)}`,
+    );
+  }
+  assert.ok(doc.includes("#C2410C"), "known_issues.md must name the shipped #C2410C accent");
+});
+
+test("REGRESSION: a current 6-tier / CC5200 claim in known_issues is rejected", () => {
+  const stale = [
+    "| Missing server-side authorization (RBAC) | Implemented `requireRole` supporting 6-tier roles |",
+    "| Dark mode contrast drift | Enforced strict tokens (`#0A0A0A` / `#CC5200`) |",
+  ].join("\n");
+  assert.ok(/\b6[- ]tier\b|\bsix[- ]tier\b/i.test(stale), "the detector must see the tier count");
+  const offenders = stale
+    .split("\n")
+    .filter((line) => /#CC5200/i.test(line))
+    .filter((line) => !/superseded|retired|ring|gradient|graphics-only|never text/i.test(line));
+  assert.equal(offenders.length, 1);
 });
 
 test("both console forms point at legal URLs the app publishes, never burgonomics.com", () => {

@@ -72,6 +72,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       # W6-R7-F10: the test job must build the SAME revisions the deploy job
       # deploys, or the CSP-parity contract checks a different commit than the
@@ -115,6 +117,8 @@ jobs:
     steps:
       - name: Checkout (validator + firebase.json)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Assert typed target is burgonomics-prod
         run: node scripts/release/assert-project.mjs burgonomics-prod "${{ inputs.confirm_project }}"

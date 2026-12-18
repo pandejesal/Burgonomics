@@ -1,5 +1,11 @@
 # Antigravity Audit Prompt — Burgonomics
 
+> [!WARNING]
+> **Historical — superseded (archived prompt, 2026-09).** Kept for history only; it
+> is not an active instruction and its findings list is not a current verdict.
+> Current truth lives in `references/known_issues.md` and
+> `references/accepted-residuals.md`.
+
 ## Task
 Perform deep codebase audit of both Burgonomics apps focusing on:
 1. Third-party integration implementations (Firebase, Razorpay, Petpooja, Porter, FCM)

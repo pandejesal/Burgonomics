@@ -19,7 +19,7 @@
    - Host 1:1 communication between Branch Managers and Brand Owners (Yash and Nehh).
    - Maximum 2 chat rooms per branch (`${branchId}_Yash` and `${branchId}_Nehh`).
    - Listen to `chats/{pairId}/messages` via Firestore `onSnapshot`.
-   - Dispatch background FCM push to `chat_{pairId}` topic on message send via `functions/src/notifications/dispatchFCM.ts`.
+   - Dispatch background FCM push to `chat_{pairId}` topic on message send via `functions/src/modules/notifications/fcm.service.ts`.
    - Support optional reference chips for linking specific `orderId` or `ticketId`.
    - Lean invariant: Zero typing indicators, zero presence tracking, zero read receipts.
 2. **Settings & Preferences**:
@@ -30,17 +30,36 @@
 ---
 
 ## 3. Outputs
-- `src/features/chat/components/ChatInbox.tsx`
-- `src/features/chat/components/ChatThread.tsx`
-- `src/features/settings/components/NotificationSettings.tsx`
-- `functions/src/notifications/dispatchFCM.ts`
+- `burgonomics-partner/src/pages/ChatPage.tsx`
+- `burgonomics-partner/src/hooks/useChats.ts`
+- `burgonomics-partner/src/features/settings/components/AudioNotificationTester.tsx`
+- `functions/src/modules/notifications/fcm.service.ts` (FCM dispatch)
 - `output/stage_summary.md` -> Stage verification summary
 
 ---
 
 ## 4. Verify
+Run the gate for every package you touched. The root has no `tsconfig.json` and no
+build, so each package owns its commands: one command per line, never joined with
+`&&` (PowerShell 5.1 cannot chain them) — stop on the first non-zero exit.
 ```bash
-npx tsc --noEmit && npx vitest run
+# Root: credential-free guard suites only
+npm test
+npm test --prefix shared
+# Firebase Cloud Functions backend
+npm test --prefix functions
+npm run build --prefix functions
+# Customer app (sibling checkout)
+npm test --prefix burgonomics-foundation-core
+npm run build:mobile --prefix burgonomics-foundation-core
+# Partner app (sibling checkout): the full web-job gate
+npm run typecheck --prefix burgonomics-partner
+npm run typecheck:config --prefix burgonomics-partner
+npm run typecheck:test-harness --prefix burgonomics-partner
+npm run typecheck:new-tests --prefix burgonomics-partner
+npm run lint --prefix burgonomics-partner
+npm test --prefix burgonomics-partner
+npm run build --prefix burgonomics-partner
 ```
 - Verify chat queries restrict access strictly to participants of `pairId`.
 - Assert no external WebSocket or presence dependencies are introduced.
