@@ -1,6 +1,6 @@
 # Android signed artifacts — 17 December 2026
 
-Partner production rebuild (versionCode `3`) from partner HEAD `24eb165` with the
+Partner production rebuild (versionCode `3`) from partner HEAD `84b8b33` with the
 production web/native config. Signed with the repository release keystore; the
 APK signing certificate SHA-256 matches the `assetlinks.json` fingerprint
 (`25:C9:63:BC:E4:6F:15:A4:0B:2D:D6:34:88:6F:83:25:BA:D4:34:32:8F:8C:CC:A7:83:68:73:62:8E:C3:CF:D7`).
@@ -8,16 +8,16 @@ APK signing certificate SHA-256 matches the `assetlinks.json` fingerprint
 ## Partner app — production build
 
 - `burgonomics-partner-ANDROID-PRODUCTION-v1.0.1-code3.aab`
-  - SHA-256: `3559c68e5eea56215c2cdf96d6e0a9ca0e2f075918d454e95fbc0a58396a28cd`
-  - Size: 27,946,757 bytes
+  - SHA-256: `0081ac9040a465575092541d65e4233d4605116392dd25131c7f4986c72034a7`
+  - Size: 27,951,175 bytes
 - `burgonomics-partner-ANDROID-PRODUCTION-v1.0.1-code3.apk`
-  - SHA-256: `b64e2abffd3b27c588a74acaca1b4292724e0799d73af6cea76f02e2774e6ef0`
-  - Size: 28,394,595 bytes
+  - SHA-256: `a8a6eae7a9bc16b568c70878182ecbd056a2a1751a0f551f0cf5adb897d8cbe4`
+  - Size: 28,398,783 bytes
 - Version: `1.0.1` (versionCode `3`), application ID `com.burgonomics.partner`.
 - Web/JS config: production (`VITE_APP_ENV=production`,
   `VITE_FIREBASE_PROJECT_ID=burgonomics-prod`).
 - Native Firebase config: production `google-services.json` (`burgonomics-prod`).
-- Source: partner HEAD `24eb165`, built through the signed Android release lane.
+- Source: partner HEAD `84b8b33`, built through the signed Android release lane.
 - Signing certificate SHA-256:
   `25C963BCE46F15A40B2DD634886F8325BAD434328F8CCCA7836873628EC3CFD7`
   (matches the `assetlinks.json` fingerprint in both hosting targets).
