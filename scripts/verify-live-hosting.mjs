@@ -107,6 +107,22 @@ function normaliseBase(baseUrl) {
   return String(baseUrl).replace(/\/+$/, "");
 }
 
+/**
+ * W7-R7-F9: `burgonomics.com` is not attached to Firebase Hosting, so a
+ * canonical/og:url pointing there is a specific, actionable defect. The generic
+ * "expected <base>" branch used to run first (`!canonical.startsWith(base)` is
+ * true for that case), so the specific diagnosis was unreachable. Check the
+ * unattached domain first — but only when the audited site is NOT itself
+ * burgonomics.com, otherwise a correct custom-domain canonical would be flagged.
+ */
+function isBurgonomicsComHost(baseUrl) {
+  try {
+    return /(^|\.)burgonomics\.com$/i.test(new URL(baseUrl).hostname);
+  } catch {
+    return /burgonomics\.com/i.test(String(baseUrl));
+  }
+}
+
 /** Problems for one page that must be HTTP 200 and non-empty. */
 function statusProblems(site, path) {
   const page = site.pages?.[path];
@@ -229,19 +245,22 @@ function auditCustomer(site, problems) {
   auditAssociation(site, ASSETLINKS, { packageName: "com.burgonomics" }, problems);
 
   const base = normaliseBase(site.baseUrl);
+  const unattachedDomainCheck = !isBurgonomicsComHost(base);
   const home = site.pages?.["/"];
   if (home && !home.error && home.status === 200) {
     const canonical = canonicalHref(home.body);
     const og = ogUrl(home.body);
     if (!canonical) {
       problems.push(`${site.baseUrl}/: no canonical link`);
+    } else if (unattachedDomainCheck && /burgonomics\.com(?:[/:?#]|$)/i.test(canonical) && !canonical.startsWith(base)) {
+      problems.push(`${site.baseUrl}/: canonical still points at the unattached burgonomics.com`);
     } else if (!canonical.startsWith(base)) {
       problems.push(`${site.baseUrl}/: canonical points at ${canonical}, expected ${base}`);
-    } else if (/burgonomics\.com/i.test(canonical)) {
-      problems.push(`${site.baseUrl}/: canonical still points at the unattached burgonomics.com`);
     }
     if (!og) {
       problems.push(`${site.baseUrl}/: no og:url`);
+    } else if (unattachedDomainCheck && /burgonomics\.com(?:[/:?#]|$)/i.test(og) && !og.startsWith(base)) {
+      problems.push(`${site.baseUrl}/: og:url still points at the unattached burgonomics.com`);
     } else if (!og.startsWith(base)) {
       problems.push(`${site.baseUrl}/: og:url points at ${og}, expected ${base}`);
     }

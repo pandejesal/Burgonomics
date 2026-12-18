@@ -205,8 +205,42 @@ test("canonical/og pointing away from the web.app site fails", () => {
     { headers: { "content-security-policy": CUSTOMER_CSP } },
   );
   const problems = auditLiveHosting(snapshot);
-  assert.ok(problems.some((p) => p.includes("canonical points at https://burgonomics.com/")), problems.join("\n"));
-  assert.ok(problems.some((p) => p.includes("og:url points at")), problems.join("\n"));
+  // W7-R7-F9: the unattached-domain diagnosis used to be unreachable behind the
+  // generic "expected <base>" branch; burgonomics.com must get its own message.
+  assert.ok(
+    problems.some((p) => p.includes("canonical still points at the unattached burgonomics.com")),
+    problems.join("\n"),
+  );
+  assert.ok(
+    problems.some((p) => p.includes("og:url still points at the unattached burgonomics.com")),
+    problems.join("\n"),
+  );
+  // A canonical that points at some OTHER host keeps the generic message.
+  const otherHost = goodSnapshot();
+  otherHost.customer.pages["/"] = page(
+    '<link rel="canonical" href="https://example.invalid/" /><meta property="og:url" content="https://example.invalid/" />',
+    { headers: { "content-security-policy": CUSTOMER_CSP } },
+  );
+  const otherProblems = auditLiveHosting(otherHost);
+  assert.ok(
+    otherProblems.some((p) => p.includes("canonical points at https://example.invalid/")),
+    otherProblems.join("\n"),
+  );
+  assert.ok(
+    !otherProblems.some((p) => /unattached burgonomics\.com/.test(p)),
+    otherProblems.join("\n"),
+  );
+});
+
+test("burgonomics.com is not flagged when it IS the audited custom domain", () => {
+  const snapshot = goodSnapshot();
+  snapshot.customer.baseUrl = "https://burgonomics.com";
+  snapshot.customer.pages["/"] = page(
+    '<link rel="canonical" href="https://burgonomics.com/" /><meta property="og:url" content="https://burgonomics.com/" />',
+    { headers: { "content-security-policy": CUSTOMER_CSP } },
+  );
+  const problems = auditLiveHosting(snapshot).filter((p) => /burgonomics\.com/.test(p));
+  assert.deepEqual(problems, [], problems.join("\n"));
 });
 
 test("a non-200 legal route fails", () => {

@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   AuditInputError,
+  STAFF_ROLES,
   buildReport,
   classify,
   parseArgs,
@@ -78,4 +82,40 @@ test("hashed uid hides the raw value but is deterministic", () => {
   assert.match(hash, /^[0-9a-f]{8}$/);
   assert.equal(hash, shortUidHash("some-uid"));
   assert.notEqual(hash, shortUidHash("some-uid-2"));
+});
+
+/**
+ * W7-R7-F11: the audit script hard-codes the staff role list ("keep in sync with
+ * staffRoles()/brandRoles() in firestore.rules") and nothing proved it stayed in
+ * sync. A role added to the rules but not here would silently mis-classify a real
+ * operator as ROLE_MISMATCH, and a role dropped here would hide a denial.
+ */
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+function rolesFromRules(text, name) {
+  const match = new RegExp(`function\\s+${name}\\(\\)\\s*\\{([\\s\\S]*?)\\}`).exec(text);
+  assert.ok(match, `${name}() not found in firestore.rules`);
+  return [...match[1].matchAll(/'([A-Za-z0-9_]+)'/g)].map((role) => role[1]);
+}
+
+test("STAFF_ROLES is exactly staffRoles() in firestore.rules", () => {
+  const rules = readFileSync(path.join(ROOT, "firestore.rules"), "utf8");
+  assert.deepEqual([...STAFF_ROLES], rolesFromRules(rules, "staffRoles"));
+  assert.deepEqual(rolesFromRules(rules, "brandRoles"), ["brand_owner", "developer"]);
+  for (const role of rolesFromRules(rules, "brandRoles")) {
+    assert.ok(STAFF_ROLES.includes(role), `${role} must be a staff role`);
+  }
+});
+
+test("REGRESSION: editing either side of the staff role list fails parity", () => {
+  const rules = readFileSync(path.join(ROOT, "firestore.rules"), "utf8");
+  // A role added to the rules only.
+  const extraRole = rules.replace(
+    /function\s+staffRoles\(\)\s*\{[\s\S]*?\}/,
+    "function staffRoles() { return ['brand_owner', 'developer', 'support', 'regional_manager', 'branch_owner', 'branch_staff', 'auditor']; }",
+  );
+  assert.notDeepEqual([...STAFF_ROLES], rolesFromRules(extraRole, "staffRoles"));
+  // A role removed from the script only.
+  const narrowed = STAFF_ROLES.filter((role) => role !== "branch_staff");
+  assert.notDeepEqual([...narrowed], rolesFromRules(rules, "staffRoles"));
 });

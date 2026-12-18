@@ -22,6 +22,8 @@ const BASE_ENV = {
   RELEASE_STORE_PASSWORD: "store-password-placeholder",
   RELEASE_KEY_PASSWORD: "key-password-placeholder",
   RELEASE_KEY_ALIAS: "release",
+  // Synthetic 64-hex pin (never a real certificate digest).
+  RELEASE_CERT_SHA256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 };
 
 test("a PKCS#12-shaped keystore passes alongside the other required secrets", () => {
@@ -69,7 +71,42 @@ test("every absent secret is named (names only, no values)", () => {
     "RELEASE_STORE_PASSWORD",
     "RELEASE_KEY_PASSWORD",
     "RELEASE_KEY_ALIAS",
+    "RELEASE_CERT_SHA256",
   ]) {
     assert.ok(problems.some((p) => p.startsWith(`${name} is absent`)), `missing ${name}`);
   }
+});
+
+/**
+ * W7-R7-F5: `bundleRelease` and `scripts/verify-release-cert.sh` both require
+ * RELEASE_CERT_SHA256, but the pre-build gate never checked it — so a missing
+ * pin was discovered only after a 60-minute build (or on the verify step, after
+ * signing). The gate owns it now, in the same normalised form the shell script
+ * compares: separators stripped, 64 hex chars.
+ */
+test("the cert pin is required and must be a 64-hex SHA-256", () => {
+  const pinned = BASE_ENV.RELEASE_CERT_SHA256;
+  // Absent.
+  const missing = validateReleaseSecrets({ ...BASE_ENV, RELEASE_CERT_SHA256: "" });
+  assert.ok(missing.some((p) => p.startsWith("RELEASE_CERT_SHA256 is absent")), missing.join("\n"));
+  // Present but not a digest.
+  for (const bad of ["deadbeef", "not-a-digest", pinned.slice(0, 63), `${pinned}00`]) {
+    const problems = validateReleaseSecrets({ ...BASE_ENV, RELEASE_CERT_SHA256: bad });
+    assert.ok(
+      problems.some((p) => /RELEASE_CERT_SHA256 is not a 64-hex SHA-256 pin/.test(p)),
+      `expected a pin rejection for ${bad.length} chars: ${problems.join("\n")}`,
+    );
+    // Never echo the value itself.
+    assert.ok(!problems.some((p) => p.includes(bad)), "the pin value must not be printed");
+  }
+  // Colon/dash-separated and upper-case forms normalise to the same pin.
+  const separated = pinned.toUpperCase().match(/.{2}/g).join(":");
+  assert.deepEqual(
+    validateReleaseSecrets({
+      ...BASE_ENV,
+      RELEASE_KEYSTORE_BASE64: PKCS12_BYTES.toString("base64"),
+      RELEASE_CERT_SHA256: separated,
+    }),
+    [],
+  );
 });

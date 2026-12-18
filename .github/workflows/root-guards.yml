@@ -3,9 +3,11 @@
 # WHY THIS EXISTS (round-7 finding W1-R7-F4): the root guard suites
 # (deploy-config contract, production-rollout preflight, web-CI env generator,
 # hosting/AASA validator, Android release-lane pins, store-listing honesty,
-# store/privacy parity, staff-rule audit, rules-drift comparator and the shared
-# pricing parity) only ran when a human remembered them. None of them was in
-# CI, so a regression in a deploy lane or in the store copy could ship green.
+# store/privacy parity, staff-rule audit, rules-drift comparator, the live
+# hosting auditor, the three customer-harness gate suites under
+# .github/workflows/scripts/test, and the shared pricing parity) only ran when a
+# human remembered them. None of them was in CI, so a regression in a deploy
+# lane or in the store copy could ship green.
 #
 # Scope: read-only, zero secrets, zero deploys, zero network beyond the public
 # app-repo checkouts. The two app repositories are checked out at `main`

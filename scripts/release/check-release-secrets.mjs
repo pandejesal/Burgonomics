@@ -1,14 +1,32 @@
 // Signed-Android release gate. FAIL LOUD (exit 1) when any existing keystore
 // secret is absent. Secret names are the long-standing ones both app repos'
 // gradle configs read (STORE_SUBMISSION_GUIDE.md §295): RELEASE_KEYSTORE_BASE64,
-// RELEASE_STORE_PASSWORD, RELEASE_KEY_PASSWORD, RELEASE_KEY_ALIAS.
+// RELEASE_STORE_PASSWORD, RELEASE_KEY_PASSWORD, RELEASE_KEY_ALIAS, plus
+// RELEASE_CERT_SHA256 — the upload-certificate pin both `bundleRelease` and
+// `scripts/verify-release-cert.sh` verify against. The pin is gated HERE as well
+// so a missing/malformed pin fails before a 60-minute build, not after it.
 // Values are never printed — only missing variable NAMEs are reported.
 const REQUIRED = [
   "RELEASE_KEYSTORE_BASE64",
   "RELEASE_STORE_PASSWORD",
   "RELEASE_KEY_PASSWORD",
   "RELEASE_KEY_ALIAS",
+  "RELEASE_CERT_SHA256",
 ];
+
+/** The pin is a SHA-256 digest: exactly 32 bytes = 64 hex chars. */
+const CERT_SHA256_HEX = /^[0-9a-f]{64}$/;
+
+/**
+ * `verify-release-cert.sh` normalises the pin before comparing it (strip every
+ * non-hex character, lower-case), so `AB:CD:…` and `abcd…` are the same pin.
+ * Judge the pin the same way here; anything else is a pin that can never match.
+ */
+export function normaliseCertPin(raw) {
+  return String(raw ?? "")
+    .replace(/[^0-9a-fA-F]/g, "")
+    .toLowerCase();
+}
 
 /**
  * A keystore is a binary container, not arbitrary bytes:
@@ -45,6 +63,12 @@ export function validateReleaseSecrets(env = process.env) {
       );
     }
   }
+  const certPin = normaliseCertPin(env.RELEASE_CERT_SHA256);
+  if (certPin && !CERT_SHA256_HEX.test(certPin)) {
+    problems.push(
+      `RELEASE_CERT_SHA256 is not a 64-hex SHA-256 pin (${certPin.length} hex chars after stripping separators) — it can never match the upload certificate, so verify-release-cert.sh would fail after the build`,
+    );
+  }
   return problems;
 }
 
@@ -58,5 +82,5 @@ if (isMain) {
     console.error(`::error::Signed AAB build aborted for ${appLabel}: provision the RELEASE_* secrets in its android-release environment and re-run. No unsigned/debug fallback.`);
     process.exit(1);
   }
-  console.log(`release-secrets gate OK (${appLabel}): keystore + passwords + alias present (values not printed)`);
+  console.log(`release-secrets gate OK (${appLabel}): keystore + passwords + alias + cert pin present (values not printed)`);
 }

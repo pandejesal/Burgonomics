@@ -56,6 +56,63 @@ test("root AAB lane passes RELEASE_CERT_SHA256 to Gradle and verifies before upl
   assert.ok(yml.includes("timeout-minutes: 60"), "bounded 60m job timeout missing");
 });
 
+/**
+ * W7-R7-F5: `check-release-secrets.mjs` required the keystore + passwords + alias
+ * but not RELEASE_CERT_SHA256, so a missing pin was discovered only after the
+ * 60-minute signed build. The gate owns it now, and the step must actually
+ * receive it.
+ */
+test("the release-secrets gate receives the cert pin before the build", () => {
+  const yml = read(".github/workflows/android-release-aab.yml");
+  const gateAt = yml.indexOf("node scripts/release/check-release-secrets.mjs");
+  assert.ok(gateAt !== -1, "release-secrets gate step missing");
+  const nextStepAt = yml.indexOf("- name:", gateAt);
+  const gateBlock = yml.slice(gateAt, nextStepAt === -1 ? gateAt + 800 : nextStepAt);
+  for (const secret of [
+    "RELEASE_KEYSTORE_BASE64",
+    "RELEASE_STORE_PASSWORD",
+    "RELEASE_KEY_PASSWORD",
+    "RELEASE_KEY_ALIAS",
+    "RELEASE_CERT_SHA256",
+  ]) {
+    assert.ok(
+      gateBlock.includes(`${secret}: \${{ secrets.${secret} }}`),
+      `the gate must receive ${secret}`,
+    );
+  }
+  const gradleAt = yml.indexOf("./gradlew bundleRelease");
+  assert.ok(gateAt < gradleAt, "the gate must run before signing");
+});
+
+/**
+ * W7-R7-F6: an empty or shell-unsafe dispatch ref reached the app checkout
+ * unchecked, and nothing recorded which commit was actually signed. Mirror the
+ * hosting lane: validate the ref first, then write app/ref/resolved-commit into
+ * the job summary.
+ */
+test("root AAB lane validates the dispatch ref and records build provenance", () => {
+  const yml = read(".github/workflows/android-release-aab.yml");
+  const validateAt = yml.indexOf("Validate app ref input");
+  const checkoutAt = yml.indexOf("Checkout app sources");
+  assert.ok(validateAt !== -1, "ref validation step missing");
+  assert.ok(validateAt < checkoutAt, "ref validation must precede the app checkout");
+  const validateBlock = yml.slice(validateAt, validateAt + 700);
+  assert.match(validateBlock, /is empty/, "an empty ref must fail with a named error");
+  assert.match(validateBlock, /unsupported characters/, "an unsafe ref must fail with a named error");
+  assert.ok(validateBlock.includes("[!A-Za-z0-9._/-]"), "ref characters must be allow-listed");
+
+  const summaryAt = yml.indexOf("GITHUB_STEP_SUMMARY");
+  assert.ok(summaryAt !== -1, "job summary missing");
+  const summaryStart = yml.lastIndexOf("- name: Record build provenance", summaryAt);
+  assert.ok(summaryStart !== -1, "provenance summary step missing");
+  const nextStepAt = yml.indexOf("- name:", summaryAt);
+  const summaryBlock = yml.slice(summaryStart, nextStepAt === -1 ? summaryAt + 400 : nextStepAt);
+  assert.match(summaryBlock, /rev-parse HEAD/, "the resolved commit must be recorded");
+  assert.match(summaryBlock, /\| App \| Input ref \| Resolved commit \|/, "summary table header missing");
+  assert.ok(summaryBlock.includes("${{ matrix.app }}"), "summary must name the app");
+  assert.ok(summaryBlock.includes("APP_REF: ${{ inputs.ref }}"), "summary must record the input ref");
+});
+
 test("hosting lane sets TEAM_ID, builds publish dirs, validates AASA, then deploys hosting only", () => {
   const yml = read(".github/workflows/deploy-hosting.yml");
   const teamAt = yml.indexOf("TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}");

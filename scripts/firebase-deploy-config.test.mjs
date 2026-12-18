@@ -809,6 +809,15 @@ function entrypointDocs(root) {
       if (entry.isFile() && entry.name.endsWith(".md")) docs.push(`_config/${entry.name}`);
     }
   }
+  // W7-R7-F7: the two app repos carry their own Layer-0 entrypoint. Their links
+  // are relative to THAT repo (`../GEMINI.md` from
+  // `burgonomics-foundation-core/AGENTS.md`), not to the shared tree root, and
+  // they used to be absolute `file:///c:/Users/DELL/...` URLs. They are checked
+  // out as siblings by root-guards.yml, so they are part of the same guard; a
+  // missing checkout skips them, an existing one is policed.
+  for (const app of ["burgonomics-foundation-core", "burgonomics-partner"]) {
+    if (existsSync(path.join(root, app, "AGENTS.md"))) docs.push(`${app}/AGENTS.md`);
+  }
   return docs;
 }
 
@@ -843,6 +852,34 @@ test("REGRESSION: an absolute or dangling entrypoint link fails the guard", () =
   const problems = docLinkProblems("AGENTS.md", doc, ROOT);
   assert.ok(problems.some((p) => /file:\/\/\//.test(p)), problems.join("\n"));
   assert.ok(problems.some((p) => /does not exist: gone\/missing\.md/.test(p)), problems.join("\n"));
+});
+
+/**
+ * W7-R7-F7: the guard now covers the two app-repo entrypoints too. Their links
+ * resolve from the app repo root (`../GEMINI.md`), not from the shared tree
+ * root, so the same file:/// and dangling-target rules apply on a different
+ * base path.
+ */
+test("app-repo entrypoints resolve links from their own repo root, never file:///", () => {
+  const appDoc = "burgonomics-foundation-core/AGENTS.md";
+  assert.deepEqual(
+    docLinkProblems(appDoc, "- **Rules**: See [GEMINI.md](../GEMINI.md)", ROOT),
+    [],
+    "a repo-relative parent link must resolve",
+  );
+  const problems = docLinkProblems(
+    appDoc,
+    "- **Rules**: See [GEMINI.md](file:///c:/Users/DELL/Desktop/Burgonomics/GEMINI.md)",
+    ROOT,
+  );
+  assert.ok(problems.some((p) => /file:\/\/\//.test(p) && p.startsWith(appDoc)), problems.join("\n"));
+  // A link that only exists at the tree root does not resolve from the app root.
+  assert.ok(
+    docLinkProblems(appDoc, "- **Router**: See [CONTEXT.md](CONTEXT.md)", ROOT).some((p) =>
+      /does not exist: CONTEXT\.md/.test(p),
+    ),
+    "a tree-root-relative link must not pass from the app root",
+  );
 });
 
 /**
@@ -972,3 +1009,332 @@ test("the functions npm deploy script names the production config and project", 
   assert.match(deploy, /--only\s+functions/, "deploy must be functions-scoped");
   assert.doesNotMatch(deploy, /firebase deploy --only/, "bare firebase deploy --only is back");
 });
+
+// --- Petpooja webhook-token semantics (W7-R7-F1) ----------------------------
+
+/**
+ * `verifyPetpoojaAuth` (functions/src/core/middleware.ts) treats a NON-EMPTY
+ * `PETPOOJA_WEBHOOK_TOKENS` map as EXCLUSIVE: the payload's restID must map to
+ * the presented token, and the global `PETPOOJA_WEBHOOK_SECRET` stops
+ * authenticating anything — not an unmapped outlet, not a restID-less payload.
+ * The global secret authenticates only while the map is empty, and a malformed
+ * map denies every callback instead of falling back.
+ *
+ * Both operator docs described the map as an optional per-outlet "entry wins
+ * for that outlet" fallback, which reads as "the global secret still works
+ * elsewhere" — the opposite of the shipped middleware contract
+ * (PRODUCTION_RUNBOOK.md §1e).
+ */
+const WEBHOOK_TOKEN_DOCS = ["functions/README.md", "PRODUCTION_LAUNCH_INPUTS.md"];
+const WEBHOOK_TOKEN_FALLBACK_WORDING = [
+  [/wins?\s+over\s+`?PETPOOJA_WEBHOOK_SECRET`?/i, "a per-outlet entry wins over the global secret"],
+  [/(?:per-outlet\s+)?entry\s+wins/i, "an entry wins for that outlet"],
+  [/or\s+a\s+JSON\s+map/i, "the map is offered as an alternative to the global secret"],
+  [/falls?\s+back\s+to\s+the\s+global/i, "the global secret is a fallback beside the map"],
+];
+const WEBHOOK_TOKEN_REQUIRED = [
+  [/exclusive/i, "the map must be documented as exclusive once configured"],
+  [/map\s+is\s+empty/i, "the global secret must be scoped to an empty map"],
+  [
+    /malformed\s+map[\s\S]{0,160}?(?:fails?\s+closed|denies\s+every\s+callback|denies\s+all\s+callbacks)/i,
+    "a malformed map must be documented as fail-closed",
+  ],
+];
+
+function webhookTokenProblems(name, text) {
+  const problems = [];
+  const flat = text.replace(/\s+/g, " ");
+  text.split(/\r?\n/).forEach((line, index) => {
+    for (const [pattern, message] of WEBHOOK_TOKEN_FALLBACK_WORDING) {
+      if (pattern.test(line)) {
+        problems.push(`${name}:${index + 1} describes the token map as a fallback (${message}): ${line.trim().slice(0, 160)}`);
+      }
+    }
+  });
+  for (const [pattern, message] of WEBHOOK_TOKEN_REQUIRED) {
+    if (!pattern.test(flat)) problems.push(`${name}: ${message}`);
+  }
+  return problems;
+}
+
+test("Petpooja webhook-token docs describe the map as exclusive, never as a per-outlet fallback", () => {
+  const problems = WEBHOOK_TOKEN_DOCS.flatMap((doc) =>
+    webhookTokenProblems(doc, readFileSync(path.join(ROOT, doc), "utf8")),
+  );
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+test("REGRESSION: the old 'entry wins for that outlet' fallback wording fails", () => {
+  const stale = [
+    "Inbound Petpooja callbacks accept `PETPOOJA_WEBHOOK_SECRET` as the global bearer, or a",
+    "JSON map `PETPOOJA_WEBHOOK_TOKENS='{\"restID\":\"per-outlet-token\"}'` whose entry wins for",
+    "that outlet.",
+  ].join("\n");
+  const problems = webhookTokenProblems("fixture.md", stale);
+  assert.ok(problems.some((p) => /fallback/.test(p)), problems.join("\n"));
+  assert.ok(problems.some((p) => /exclusive/.test(p)), problems.join("\n"));
+  // The shipped wording (both real docs) is legal.
+  for (const doc of WEBHOOK_TOKEN_DOCS) {
+    assert.deepEqual(webhookTokenProblems(doc, readFileSync(path.join(ROOT, doc), "utf8")), [], doc);
+  }
+});
+
+// --- production deploy scope (W7-R7-F2) -------------------------------------
+
+/**
+ * W7-R7-F2: the root README told an operator to "drop `--only` for a full
+ * deploy". That contradicts the lanes: hosting is its own workflow
+ * (deploy-hosting.yml, which validates AASA/assetlinks and re-verifies the live
+ * sites), and a full deploy would also re-ship rules/indexes that the scoped
+ * lanes deliberately separate. Production deploys are always `--only`-scoped.
+ */
+const FULL_DEPLOY_ADVICE = /(?:drop|omit|remove|skip)\s+(?:the\s+)?`?--only|full\s+deploy|deploy\s+every\s+scope|everything\s+at\s+once/i;
+const SCOPE_DENIAL = /\b(?:never|not|no|don't|do not|avoid)\b/i;
+
+function fullDeployAdviceProblems(name, text) {
+  const problems = [];
+  text.split(/\r?\n/).forEach((line, index) => {
+    if (!FULL_DEPLOY_ADVICE.test(line)) return;
+    // A section heading is a label, not an instruction: "Full Deployment
+    // Execution" legitimately lists every scope, each with its own --only. A
+    // heading that tells the operator to drop --only is still a problem.
+    if (/^\s*#{1,6}\s/.test(line)) {
+      if (/drop\s+`?--only/i.test(line) && !SCOPE_DENIAL.test(line)) {
+        problems.push(`${name}:${index + 1} advises an unscoped/full production deploy: ${line.trim().slice(0, 160)}`);
+      }
+      return;
+    }
+    if (SCOPE_DENIAL.test(line)) return;
+    problems.push(`${name}:${index + 1} advises an unscoped/full production deploy: ${line.trim().slice(0, 160)}`);
+  });
+  return problems;
+}
+
+test("operator docs never advise dropping --only for a full production deploy", () => {
+  const files = markdownFiles(ROOT);
+  const problems = files.flatMap((file) =>
+    fullDeployAdviceProblems(path.relative(ROOT, file).replace(/\\/g, "/"), readFileSync(file, "utf8")),
+  );
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+test("the README routes hosting through its own lane instead of a full deploy", () => {
+  const readme = readFileSync(path.join(ROOT, "README.md"), "utf8");
+  assert.match(readme, /deploy-hosting\.yml/, "README must name the hosting lane");
+  assert.match(readme, /--only hosting/, "README must scope a manual hosting deploy");
+  assert.match(readme, /validate-mobile-hosting\.cjs/, "README must require the hosting validator first");
+});
+
+test("REGRESSION: 'Drop --only ... for a full deploy' fails the scope guard", () => {
+  const stale = "Drop `--only ...` for a full deploy; the config still selects the project's\nhosting targets via `.firebaserc`.";
+  const problems = fullDeployAdviceProblems("README.md", stale);
+  assert.equal(problems.length, 1, problems.join("\n"));
+  assert.match(problems[0], /full production deploy/);
+  assert.deepEqual(
+    fullDeployAdviceProblems(
+      "README.md",
+      "**Never drop `--only` on a production deploy.** Hosting ships through deploy-hosting.yml only.",
+    ),
+    [],
+  );
+});
+
+// --- shipped veg-trust wording (W7-R7-F3) ------------------------------------
+
+/**
+ * W7-R7-F3: the UI/UX spec still prescribed a "zero cross-contamination"
+ * guarantee. The shipped `TrustSection.tsx` states only checkable facts (a
+ * dedicated pure veg kitchen; potato/paneer/veg patties; fresh buns and
+ * vegetable toppings), and the owner has not signed the stronger promise
+ * (client-handover/OWNER_INFO_NEEDED.md D2). A spec line cannot grant it.
+ */
+const CROSS_CONTAMINATION_BAN = /zero[\s-]cross[\s-]contamination/i;
+
+test("ui_ux_spec prescribes only the shipped, checkable pure-veg claims", () => {
+  const doc = readFileSync(path.join(ROOT, "references/ui_ux_spec.md"), "utf8");
+  assert.doesNotMatch(doc, CROSS_CONTAMINATION_BAN, "the absolute zero-cross-contamination claim is back");
+  assert.match(doc, /dedicated pure veg kitchen/i, "spec must name the shipped kitchen claim");
+  assert.match(doc, /potato\/paneer\/veg patties/i, "spec must name the shipped patty claim");
+  assert.match(doc, /fresh buns/i, "spec must name the shipped bun/topping claim");
+  assert.match(doc, /D2/, "spec must record that owner sign-off is pending on D2");
+  assert.match(doc, /cross-contamination[\s\S]{0,120}?(?:do not|cannot|not to|pending)/i, "any cross-contamination mention must be prohibitive");
+});
+
+test("REGRESSION: a zero-cross-contamination guarantee in the spec fails", () => {
+  const stale = "- **100% Pure Veg Trust Guarantee**: Highlighting zero cross-contamination, fresh farm buns, and chef-crafted patties.";
+  assert.match(stale, CROSS_CONTAMINATION_BAN);
+});
+
+// --- stage contracts name retired capabilities as retired (W7-R7-F4) --------
+
+/**
+ * W7-R7-F4: the stage contracts still described retired capabilities as
+ * current build instructions — Razorpay Route linked accounts/royalty splits
+ * (retired 2026-11-30), Porter dispatch (retired 2026-11-30), the Grill Coins
+ * loyalty ledger (retired 2026-11-20) and the legacy `branches.petpooja`
+ * credential map (production runs BRANCH_SECRETS_STRICT=true on
+ * branch_secrets/{branchId}). The stages are build contracts, so a stale line
+ * sends the next implementer to rebuild a retired surface.
+ *
+ * The word "route" alone stays legal here: these docs legitimately discuss HTTP
+ * route guards and TanStack routes. Only the Razorpay rail counts.
+ */
+const STAGE_RETIRED_WORDING =
+  /\bPorter\b|Razorpay\s+Route|\bRoute\b\s+(?:linked|splits?|royalt\w*|transfers?|accounts?)|linked\s+account|\bloyalty\b|Grill\s?Coins/i;
+
+function stageContextDocs(root) {
+  const found = [];
+  const walk = (dir) => {
+    const full = path.join(root, dir);
+    if (!existsSync(full)) return;
+    for (const entry of readdirSync(full, { withFileTypes: true })) {
+      const rel = path.posix.join(dir, entry.name);
+      if (entry.isDirectory()) walk(rel);
+      else if (entry.name === "CONTEXT.md") found.push(rel);
+    }
+  };
+  walk("stages");
+  return found.sort();
+}
+
+function stageRetiredProblems(name, text) {
+  // Prose wraps, so a retirement note usually lands on a neighbouring line of
+  // the same paragraph/bullet. Judge the whole block, report at the first line
+  // that names the capability.
+  const problems = [];
+  const lines = text.split(/\r?\n/);
+  let block = [];
+  let blockStart = 0;
+  const flush = () => {
+    if (!block.length) return;
+    const joined = block.join(" ");
+    if (STAGE_RETIRED_WORDING.test(joined) && !RETIREMENT_NOTE.test(joined)) {
+      const offset = block.findIndex((line) => STAGE_RETIRED_WORDING.test(line));
+      problems.push(
+        `${name}:${blockStart + Math.max(offset, 0) + 1} states a retired capability as current: ${block[Math.max(offset, 0)]
+          .trim()
+          .slice(0, 140)}`,
+      );
+    }
+    block = [];
+  };
+  lines.forEach((line, index) => {
+    if (line.trim() === "") {
+      flush();
+      return;
+    }
+    if (!block.length) blockStart = index;
+    block.push(line);
+  });
+  flush();
+  return problems;
+}
+
+test("stage contracts name retired capabilities only as retired", () => {
+  const docs = stageContextDocs(ROOT);
+  assert.ok(docs.length >= 13, `expected every stage CONTEXT.md, found ${docs.length}`);
+  const problems = docs.flatMap((doc) => stageRetiredProblems(doc, readFileSync(path.join(ROOT, doc), "utf8")));
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+test("REGRESSION: a stage contract prescribing Route linked accounts fails", () => {
+  const stale =
+    "   - **Royalty & Payments Config**: Brand Royalty % (e.g. `8.0%`) and Razorpay Route linked Account ID (`razorpayAccountId`).";
+  const problems = stageRetiredProblems("stages/10_branches/CONTEXT.md", stale);
+  assert.equal(problems.length, 1, problems.join("\n"));
+  // Generic routing/HTTP wording is not the Razorpay rail.
+  assert.deepEqual(
+    stageRetiredProblems("stages/03_auth_roles/CONTEXT.md", "3. Build route protection guards (`RoleGuard.tsx`)."),
+    [],
+  );
+  // A retirement note keeps the explanatory mention legal.
+  assert.deepEqual(
+    stageRetiredProblems("stages/10_branches/CONTEXT.md", "Razorpay Route linked accounts are retired; use month-end statements."),
+    [],
+  );
+});
+
+// --- README role count (W7-R7-F12) ------------------------------------------
+
+/**
+ * W7-R7-F12: the root README advertised "6-Tier RBAC Claims" while the
+ * canonical custom-claim role set has 8 roles (references/rbac.md,
+ * firestore.rules). A tier count was never the model: roles are exact strings.
+ */
+const README_CLAIM_ROLES = [
+  "brand_owner",
+  "developer",
+  "support",
+  "regional_manager",
+  "branch_owner",
+  "branch_staff",
+  "driver",
+  "customer",
+];
+
+test("the root README names the canonical 8 claim roles and no tier count", () => {
+  const readme = readFileSync(path.join(ROOT, "README.md"), "utf8");
+  for (const role of README_CLAIM_ROLES) {
+    assert.ok(readme.includes(role), `README must name canonical role ${role}`);
+  }
+  assert.match(readme, /\b8\b[^\n]{0,40}roles/i, "README must state the 8-role count");
+  assert.doesNotMatch(
+    readme,
+    /tier\s+(?:RBAC|role|claims)|RBAC\s+(?:claims|roles)\s*\([^)]*\btiers?\b|\d+[- ]tier\s+(?:RBAC|claims)/i,
+    "tier-count RBAC wording is back",
+  );
+});
+
+/**
+ * W7-R7-F8: the entrypoint's §1 directory tree listed `shared/ & packages/`,
+ * and there is no `packages/` directory — an agent told to "verify paths" finds
+ * a phantom. Every path token in the tree must exist relative to the repo root.
+ */
+function agentsTreeProblems(doc, root) {
+  const problems = [];
+  const lines = doc.split(/\r?\n/);
+  const start = lines.findIndex(
+    (line, index) => line.trim() === "```" && (lines[index + 1] ?? "").trim() === "Burgonomics/",
+  );
+  if (start === -1) return ["AGENTS.md: the §1 directory tree block is missing"];
+  let parent = null;
+  for (let index = start + 1; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (line.trim() === "```") break;
+    const match = /^([│ ]*)(?:├──|└──)\s+(.*)$/.exec(line);
+    if (!match) continue;
+    const depth = match[1].length >= 4 ? 1 : 0;
+    // "shared/ & packages/" lists two paths; every one of them must exist.
+    const entries = match[2]
+      .split("#")[0]
+      .split(/\s*&\s*|\s*,\s*/)
+      .map((part) => part.trim().split(/\s+/)[0])
+      .filter((token) => /^[\w.@-]+(?:\/[\w.@-]+)*\/?$/.test(token));
+    for (const entry of entries) {
+      const token = entry.replace(/\/+$/, "");
+      if (depth === 0) parent = token;
+      const rel = depth === 0 || !parent ? token : `${parent}/${token}`;
+      if (!existsSync(path.join(root, rel))) {
+        problems.push(`AGENTS.md §1 tree names ${rel}, which does not exist`);
+      }
+    }
+  }
+  return problems;
+}
+
+test("every path token in the AGENTS.md directory tree exists", () => {
+  const doc = readFileSync(path.join(ROOT, "AGENTS.md"), "utf8");
+  const problems = agentsTreeProblems(doc, ROOT);
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+test("REGRESSION: a phantom packages/ entry in the AGENTS.md tree fails", () => {
+  const stale = ["```", "Burgonomics/", "├── shared/ & packages/            # Shared Zod schemas", "└── firestore.rules"].join(
+    "\n",
+  );
+  const problems = agentsTreeProblems(stale, ROOT);
+  assert.ok(problems.some((p) => /names packages, which does not exist/.test(p)), problems.join("\n"));
+  // The current tree (shared/ only) is clean.
+  assert.deepEqual(agentsTreeProblems(readFileSync(path.join(ROOT, "AGENTS.md"), "utf8"), ROOT), []);
+});
+
