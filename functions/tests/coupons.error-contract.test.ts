@@ -28,15 +28,24 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
  * code (e.g. SESSION_EXPIRED), defaulting to COUPON_FORBIDDEN.
  */
 
-const { store, failingReads, pricingBehavior, listCouponsBehavior } = vi.hoisted(() => {
-  const store = new Map<string, any>();
-  // `collection:<name>` fails a collection `get()`; any other entry fails the
-  // doc `get()` at that exact path.
-  const failingReads = new Set<string>();
-  const pricingBehavior: { error: any } = { error: null };
-  const listCouponsBehavior: { error: any } = { error: null };
-  return { store, failingReads, pricingBehavior, listCouponsBehavior };
-});
+const { store, failingReads, pricingBehavior, listCouponsBehavior, serviceFailures } = vi.hoisted(
+  () => {
+    const store = new Map<string, any>();
+    // `collection:<name>` fails a collection `get()`; any other entry fails the
+    // doc `get()` at that exact path.
+    const failingReads = new Set<string>();
+    const pricingBehavior: { error: any } = { error: null };
+    const listCouponsBehavior: { error: any } = { error: null };
+    // Staff-route outage hook: arm one entry to make the wrapped service throw.
+    const serviceFailures: Record<string, any> = {
+      createCoupon: null,
+      setCouponActive: null,
+      issueCouponToCustomer: null,
+      listCouponUsage: null,
+    };
+    return { store, failingReads, pricingBehavior, listCouponsBehavior, serviceFailures };
+  }
+);
 
 vi.mock("firebase-admin", () => {
   const FieldValue = {
@@ -136,22 +145,35 @@ vi.mock("../src/modules/payments/pricing.engine", () => ({
 }));
 
 // Lets the list-401 tests throw service-shaped errors past couponActor:
-// the real service is untouched unless the behavior is armed.
+// the real service is untouched unless the behavior is armed. The staff
+// routes get the same treatment so their catch/log lines are testable.
 vi.mock("../src/modules/coupons/couponService", async (importOriginal) => {
   const actual: any = await importOriginal();
+  const wrapped = (name: string, fn: (...args: any[]) => any) => async (...args: any[]) => {
+    if (serviceFailures[name]) throw serviceFailures[name];
+    return fn(...args);
+  };
   return {
     ...actual,
     listCoupons: async (...args: any[]) => {
       if (listCouponsBehavior.error) throw listCouponsBehavior.error;
       return actual.listCoupons(...args);
     },
+    createCoupon: wrapped("createCoupon", actual.createCoupon),
+    setCouponActive: wrapped("setCouponActive", actual.setCouponActive),
+    issueCouponToCustomer: wrapped("issueCouponToCustomer", actual.issueCouponToCustomer),
+    listCouponUsage: wrapped("listCouponUsage", actual.listCouponUsage),
   };
 });
 
 import {
   handleCouponQuote,
+  handleCreateCoupon,
+  handleCouponUsage,
+  handleIssueCoupon,
   handleListAvailableCoupons,
   handleListCoupons,
+  handleSetCouponActive,
 } from "../src/modules/coupons/couponRoutes";
 
 const REGIONAL = { uid: "reg_uid", role: "regional_manager" };
@@ -184,6 +206,7 @@ beforeEach(() => {
   failingReads.clear();
   pricingBehavior.error = null;
   listCouponsBehavior.error = null;
+  for (const key of Object.keys(serviceFailures)) serviceFailures[key] = null;
   store.set(`admins/${REGIONAL.uid}`, { role: "regional_manager", branchIds: ["branch_a"] });
 });
 
@@ -299,14 +322,90 @@ describe("coupon error contract — every failure carries a client-understood co
   });
 
   it("GET /coupons/list outage is a 503 with the canonical code", async () => {
-    failingReads.add("collection:coupons");
-    const { res, read } = fakeResponse();
-    await handleListCoupons({ user: { ...REGIONAL } } as any, res);
-    const { status, body } = read();
-    expect(status).toBe(503);
-    expect(body.coupons).toEqual([]);
-    expect(body.truncated).toBe(false);
-    expect(body.code).toBe("COUPON_USAGE_UNAVAILABLE");
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      failingReads.add("collection:coupons");
+      const { res, read } = fakeResponse();
+      await handleListCoupons({ user: { ...REGIONAL } } as any, res);
+      const { status, body } = read();
+      expect(status).toBe(503);
+      // Response shape is unchanged by the log fix.
+      expect(body).toEqual({
+        coupons: [],
+        truncated: false,
+        error: "Coupons are temporarily unavailable — please try again.",
+        code: "COUPON_USAGE_UNAVAILABLE",
+      });
+      // W12-R5-F2: the catch used to discard `err`. Exactly ONE bounded,
+      // PII-free line now reaches the server log.
+      expect(log).toHaveBeenCalledTimes(1);
+      const line = String(log.mock.calls[0][0]);
+      expect(line).toContain("[coupons/list]");
+      expect(line).toContain("datastore unavailable");
+      expect(line.length).toBeLessThan(360);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("staff coupon routes log one bounded line per discarded error", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const outage: any = new Error("registry unavailable SENTINEL");
+    outage.code = "COUPON_UNAVAILABLE";
+    outage.statusCode = 503;
+    const cases: Array<{
+      scope: string;
+      failure: string;
+      handler: (req: any, res: any) => Promise<void>;
+      req: any;
+    }> = [
+      {
+        scope: "[coupons/create]",
+        failure: "createCoupon",
+        handler: handleCreateCoupon,
+        req: { body: { code: "SAVE10", discountType: "percent", value: 10 }, user: { ...REGIONAL } },
+      },
+      {
+        scope: "[coupons/active]",
+        failure: "setCouponActive",
+        handler: handleSetCouponActive,
+        req: { body: { code: "SAVE10", active: false }, user: { ...REGIONAL } },
+      },
+      {
+        scope: "[coupons/issue]",
+        failure: "issueCouponToCustomer",
+        handler: handleIssueCoupon,
+        req: {
+          body: { code: "SAVE10", customerId: "cust_1", discountType: "percent", value: 10 },
+          user: { ...REGIONAL },
+        },
+      },
+      {
+        scope: "[coupons/usage]",
+        failure: "listCouponUsage",
+        handler: handleCouponUsage,
+        req: { query: { code: "SAVE10" }, user: { ...REGIONAL } },
+      },
+    ];
+    try {
+      for (const c of cases) {
+        serviceFailures[c.failure] = outage;
+        const { res, read } = fakeResponse();
+        await c.handler(c.req, res);
+        // The response contract is untouched: the same 503 and code as before.
+        expect(read().status).toBe(503);
+        expect(read().body.code).toBe("COUPON_UNAVAILABLE");
+        const lines = log.mock.calls.map((call) => String(call[0]));
+        expect(lines).toHaveLength(1);
+        expect(lines[0]).toContain(c.scope);
+        expect(lines[0]).toContain("SENTINEL");
+        expect(lines[0].length).toBeLessThan(360);
+        log.mockClear();
+        serviceFailures[c.failure] = null;
+      }
+    } finally {
+      log.mockRestore();
+    }
   });
 
   it("GET /coupons/list without auth is a 401 with COUPON_FORBIDDEN", async () => {

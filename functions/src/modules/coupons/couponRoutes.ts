@@ -285,6 +285,11 @@ export async function handleCreateCoupon(
     // instead of having to diff its request against the stored scope.
     res.status(200).json({ coupon, droppedBranches: coupon.droppedBranches ?? [] });
   } catch (err: any) {
+    // Bounded, PII-free triage log (W12-R5-F2): scope + the error's own
+    // code/message only, never the request body or staff identity.
+    const code = String(err?.code ?? "unknown");
+    const message = String(err?.message ?? "").slice(0, 300);
+    console.error(`[coupons/create] create failed (${code}): ${message}`);
     res.status(statusFor(err)).json({
       error: err?.message || "Could not save the coupon.",
       code: err?.code,
@@ -311,6 +316,11 @@ export async function handleSetCouponActive(
     });
     res.status(200).json(result);
   } catch (err: any) {
+    // Bounded, PII-free triage log (W12-R5-F2): scope + the error's own
+    // code/message only, never the request body or staff identity.
+    const code = String(err?.code ?? "unknown");
+    const message = String(err?.message ?? "").slice(0, 300);
+    console.error(`[coupons/active] update failed (${code}): ${message}`);
     res.status(statusFor(err)).json({
       error: err?.message || "Could not update the coupon.",
       code: err?.code,
@@ -335,6 +345,11 @@ export async function handleIssueCoupon(
     });
     res.status(200).json({ issued: result });
   } catch (err: any) {
+    // Bounded, PII-free triage log (W12-R5-F2): scope + the error's own
+    // code/message only, never the request body or customer identity.
+    const code = String(err?.code ?? "unknown");
+    const message = String(err?.message ?? "").slice(0, 300);
+    console.error(`[coupons/issue] issue failed (${code}): ${message}`);
     res.status(statusFor(err)).json({
       error: err?.message || "Could not issue the coupon.",
       code: err?.code,
@@ -356,6 +371,11 @@ export async function handleCouponUsage(
     const usage = await listCouponUsage(code, couponActor(req), limit);
     res.status(200).json(usage);
   } catch (err: any) {
+    // Bounded, PII-free triage log (W12-R5-F2): scope + the error's own
+    // code/message only, never the query values or staff identity.
+    const code = String(err?.code ?? "unknown");
+    const message = String(err?.message ?? "").slice(0, 300);
+    console.error(`[coupons/usage] usage failed (${code}): ${message}`);
     res.status(statusFor(err)).json({
       error: err?.message || "Could not load coupon usage.",
       code: err?.code,
@@ -377,6 +397,12 @@ export async function handleListCoupons(
     // survive JSON serialization (W11-R6-F3).
     res.status(200).json({ coupons, truncated: coupons.truncated === true });
   } catch (err: any) {
+    // Bounded, PII-free triage log (W12-R5-F2): scope + the error's own
+    // code/message only, never the request or staff identity. Logged once,
+    // before the status split, so both the 401 and 503 answers are triageable.
+    const code = String(err?.code ?? "unknown");
+    const message = String(err?.message ?? "").slice(0, 300);
+    console.error(`[coupons/list] list failed (${code}): ${message}`);
     const status = Number(err?.statusCode);
     if (status === 401) {
       // Preserve a more specific code the service attached (e.g.
