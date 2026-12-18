@@ -90,6 +90,51 @@ function statusFor(err: any): number {
 }
 
 /**
+ * Authored-vs-opaque split shared by the staff catches, the same rule the
+ * quote route applies inline: only an error carrying a stable string code, or
+ * a denial the service itself worded, may speak to the client. A raw
+ * SDK/datastore throw is answered with fixed copy and a stable code; the
+ * bounded log line keeps the real text for triage.
+ */
+function isAuthoredCouponError(err: any): boolean {
+  const code = typeof err?.code === "string" && err.code ? err.code : null;
+  const message = typeof err?.message === "string" ? err.message : "";
+  return (
+    code !== null ||
+    message.startsWith("Unauthorized") ||
+    message.startsWith("Forbidden") ||
+    message.startsWith("Permission denied")
+  );
+}
+
+/**
+ * Body for a staff-route failure: an authored error keeps its own message and
+ * code (the client contract); anything else is opaque. A retryable upstream
+ * signal gets the canonical retry copy, a deterministic one gets the route's
+ * fixed message and a non-retryable code, so a bug is never advertised as
+ * "try again".
+ */
+function staffFailureBody(
+  err: any,
+  fixedMessage: string
+): { error: string; code: string | undefined } {
+  if (isAuthoredCouponError(err)) {
+    return {
+      error: (typeof err?.message === "string" && err.message) || fixedMessage,
+      code: typeof err?.code === "string" && err.code ? err.code : undefined,
+    };
+  }
+  const rawStatus = Number(err?.statusCode);
+  const retryable = rawStatus === 502 || rawStatus === 503 || rawStatus === 504;
+  return retryable
+    ? {
+        error: "Coupons are temporarily unavailable — please try again.",
+        code: "COUPON_USAGE_UNAVAILABLE",
+      }
+    : { error: fixedMessage, code: "COUPON_INTERNAL" };
+}
+
+/**
  * The staff identity handed to the service. The service RE-READS role and
  * branch scope from `admins/{uid}` (see `loadActorScope`), so this is only the
  * claim fallback for a registry row that is missing — a route can never widen a
@@ -290,10 +335,9 @@ export async function handleCreateCoupon(
     const code = String(err?.code ?? "unknown");
     const message = String(err?.message ?? "").slice(0, 300);
     console.error(`[coupons/create] create failed (${code}): ${message}`);
-    res.status(statusFor(err)).json({
-      error: err?.message || "Could not save the coupon.",
-      code: err?.code,
-    });
+    // Only an authored error speaks; a raw throw gets fixed copy (see
+    // staffFailureBody), never its own message on the wire.
+    res.status(statusFor(err)).json(staffFailureBody(err, "Could not save the coupon."));
   }
 }
 
@@ -321,10 +365,7 @@ export async function handleSetCouponActive(
     const code = String(err?.code ?? "unknown");
     const message = String(err?.message ?? "").slice(0, 300);
     console.error(`[coupons/active] update failed (${code}): ${message}`);
-    res.status(statusFor(err)).json({
-      error: err?.message || "Could not update the coupon.",
-      code: err?.code,
-    });
+    res.status(statusFor(err)).json(staffFailureBody(err, "Could not update the coupon."));
   }
 }
 
@@ -350,10 +391,7 @@ export async function handleIssueCoupon(
     const code = String(err?.code ?? "unknown");
     const message = String(err?.message ?? "").slice(0, 300);
     console.error(`[coupons/issue] issue failed (${code}): ${message}`);
-    res.status(statusFor(err)).json({
-      error: err?.message || "Could not issue the coupon.",
-      code: err?.code,
-    });
+    res.status(statusFor(err)).json(staffFailureBody(err, "Could not issue the coupon."));
   }
 }
 
@@ -376,10 +414,7 @@ export async function handleCouponUsage(
     const code = String(err?.code ?? "unknown");
     const message = String(err?.message ?? "").slice(0, 300);
     console.error(`[coupons/usage] usage failed (${code}): ${message}`);
-    res.status(statusFor(err)).json({
-      error: err?.message || "Could not load coupon usage.",
-      code: err?.code,
-    });
+    res.status(statusFor(err)).json(staffFailureBody(err, "Could not load coupon usage."));
   }
 }
 
@@ -414,6 +449,19 @@ export async function handleListCoupons(
         truncated: false,
         error: (err as any)?.message || "Staff authentication required.",
         code: (err as any)?.code ?? "COUPON_FORBIDDEN",
+      });
+      return;
+    }
+    // Upstream/registry outages (no status, or a retryable 502/503/504) keep
+    // the canonical 503 retry surface. A deterministic failure this route did
+    // not author is answered at its mapped status with fixed copy: raw SDK
+    // text never reaches the client, and a 500 is not dressed as retryable.
+    const retryable = !Number.isFinite(status) || status === 502 || status === 503 || status === 504;
+    if (!isAuthoredCouponError(err) && !retryable) {
+      res.status(statusFor(err)).json({
+        coupons: [],
+        truncated: false,
+        ...staffFailureBody(err, "Could not load coupons."),
       });
       return;
     }

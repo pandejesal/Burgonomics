@@ -408,6 +408,112 @@ describe("coupon error contract — every failure carries a client-understood co
     }
   });
 
+  it("staff coupon routes never echo a codeless raw error (fixed copy, raw text only in the log)", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const rawError = () => {
+      const err: any = new Error("raw datastore failure SENTINEL");
+      err.statusCode = 500;
+      return err;
+    };
+    const cases: Array<{
+      scope: string;
+      failure?: string;
+      handler: (req: any, res: any) => Promise<void>;
+      req: any;
+      fixed: string;
+    }> = [
+      {
+        scope: "[coupons/create]",
+        failure: "createCoupon",
+        handler: handleCreateCoupon,
+        req: { body: { code: "SAVE10", discountType: "percent", value: 10 }, user: { ...REGIONAL } },
+        fixed: "Could not save the coupon.",
+      },
+      {
+        scope: "[coupons/active]",
+        failure: "setCouponActive",
+        handler: handleSetCouponActive,
+        req: { body: { code: "SAVE10", active: false }, user: { ...REGIONAL } },
+        fixed: "Could not update the coupon.",
+      },
+      {
+        scope: "[coupons/issue]",
+        failure: "issueCouponToCustomer",
+        handler: handleIssueCoupon,
+        req: {
+          body: { code: "SAVE10", customerId: "cust_1", discountType: "percent", value: 10 },
+          user: { ...REGIONAL },
+        },
+        fixed: "Could not issue the coupon.",
+      },
+      {
+        scope: "[coupons/usage]",
+        failure: "listCouponUsage",
+        handler: handleCouponUsage,
+        req: { query: { code: "SAVE10" }, user: { ...REGIONAL } },
+        fixed: "Could not load coupon usage.",
+      },
+      {
+        scope: "[coupons/list]",
+        handler: handleListCoupons,
+        req: { user: { ...REGIONAL } },
+        fixed: "Could not load coupons.",
+      },
+    ];
+    try {
+      for (const c of cases) {
+        if (c.failure) serviceFailures[c.failure] = rawError();
+        else listCouponsBehavior.error = rawError();
+        const { res, read } = fakeResponse();
+        await c.handler(c.req, res);
+        const { status, body } = read();
+        // A codeless raw throw is an internal failure: 500 with fixed copy...
+        expect(status).toBe(500);
+        expect(body.error).toBe(c.fixed);
+        expect(body.code).toBe("COUPON_INTERNAL");
+        // ...and the raw message never reaches the client...
+        expect(JSON.stringify(body)).not.toContain("SENTINEL");
+        // ...only the one bounded triage line.
+        const lines = log.mock.calls.map((call) => String(call[0]));
+        expect(lines).toHaveLength(1);
+        expect(lines[0]).toContain(c.scope);
+        expect(lines[0]).toContain("SENTINEL");
+        expect(lines[0].length).toBeLessThan(360);
+        log.mockClear();
+        if (c.failure) serviceFailures[c.failure] = null;
+        else listCouponsBehavior.error = null;
+      }
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("staff: a codeless raw 503 keeps the canonical retry surface, not its message", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const gateway: any = new Error("upstream gateway exploded SENTINEL");
+    gateway.statusCode = 503;
+    serviceFailures.createCoupon = gateway;
+    try {
+      const { res, read } = fakeResponse();
+      await handleCreateCoupon(
+        { body: { code: "SAVE10", discountType: "percent", value: 10 }, user: { ...REGIONAL } } as any,
+        res
+      );
+      const { status, body } = read();
+      expect(status).toBe(503);
+      expect(body.error).toBe("Coupons are temporarily unavailable — please try again.");
+      expect(body.code).toBe("COUPON_USAGE_UNAVAILABLE");
+      expect(JSON.stringify(body)).not.toContain("SENTINEL");
+      const lines = log.mock.calls.map((call) => String(call[0]));
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain("[coupons/create]");
+      expect(lines[0]).toContain("SENTINEL");
+    } finally {
+      serviceFailures.createCoupon = null;
+      log.mockRestore();
+    }
+  });
+
   it("GET /coupons/list without auth is a 401 with COUPON_FORBIDDEN", async () => {
     const { res, read } = fakeResponse();
     await handleListCoupons({} as any, res);
