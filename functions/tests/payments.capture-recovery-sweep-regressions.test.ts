@@ -230,7 +230,10 @@ import {
   recoverStuckCaptureFulfilments,
   alertRetryDelayMs,
 } from "../src/modules/payments/captureRecovery";
-import { CAPTURE_RECOVERY_AFTER_MS } from "../src/modules/payments/captureFulfillment";
+import {
+  CAPTURE_RECOVERY_AFTER_MS,
+  guardCaptureFulfillment,
+} from "../src/modules/payments/captureFulfillment";
 import { config } from "../src/config/env";
 
 const BRANCH = "branch_sweep";
@@ -447,5 +450,155 @@ describe("terminal retire path: coupon released only on proven refund", () => {
     expect(refundedRedemption.status).toBe("released");
     expect(refundedRedemption.releaseReason).toBe("capture_refunded_terminal");
     expect(orderOf("ord_cancelled").captureFulfillmentState).toBe("confirmed");
+  });
+});
+
+describe("W10-R6-F1 — guard provenance separates a foreign second capture from this payment", () => {
+  const seedForeignCompensated = (orderId: string, foreignPaymentId: string) => {
+    docs.set(`orders/${orderId}`, {
+      id: orderId,
+      customerId: "cust_stall",
+      branchId: BRANCH,
+      items: ITEMS,
+      payment: {
+        method: "online",
+        status: "completed",
+        razorpayPaymentId: foreignPaymentId,
+        razorpayOrderId: `rzp_${foreignPaymentId}`,
+      },
+      pricing: { grandTotal: 100, split: { branchTransferPaise: 10000 } },
+      paymentStatus: "pending",
+      routeTransferStatus: "not_required",
+      status: { code: "PLACED", label: "Order placed", kind: "upcoming", terminal: false },
+      captureFulfillment: {
+        state: "refunded",
+        paymentId: foreignPaymentId,
+        atMs: Date.now() - 60_000,
+        attempts: 2,
+      },
+      captureFulfillmentState: "refunded",
+    });
+    return docs.get(`orders/${orderId}`);
+  };
+
+  it("reports `foreign_capture` with refundProven:false and parks the second capture", async () => {
+    const orderData = seedForeignCompensated("ord_guard_foreign", "pay_first_capture");
+
+    const outcome = await guardCaptureFulfillment({
+      orderRef: mockDb.collection("orders").doc("ord_guard_foreign"),
+      orderId: "ord_guard_foreign",
+      razorpayPaymentId: "pay_second_capture",
+      razorpayOrderId: "rzp_second_capture",
+      orderData,
+      capturedAmountPaise: 10000,
+    });
+
+    expect(outcome).toMatchObject({
+      outcome: "already_compensated",
+      state: "refunded",
+      provenance: "foreign_capture",
+      refundProven: false,
+    });
+    // The second capture is durably visible for a manual refund…
+    expect(docs.get("unmatched_payments/ump_term_pay_second_capture")).toMatchObject({
+      reason: "duplicate_capture_on_compensated_order",
+      razorpayPaymentId: "pay_second_capture",
+    });
+    // …and the FIRST capture's record is never rewritten.
+    expect(orderOf("ord_guard_foreign").captureFulfillment).toMatchObject({
+      state: "refunded",
+      paymentId: "pay_first_capture",
+    });
+  });
+
+  it("reports `payment` provenance with a proven refund for the SAME capture", async () => {
+    const orderData = seedForeignCompensated("ord_guard_own", "pay_own_capture");
+
+    const outcome = await guardCaptureFulfillment({
+      orderRef: mockDb.collection("orders").doc("ord_guard_own"),
+      orderId: "ord_guard_own",
+      razorpayPaymentId: "pay_own_capture",
+      razorpayOrderId: "rzp_pay_own_capture",
+      orderData,
+      capturedAmountPaise: 10000,
+    });
+
+    expect(outcome).toMatchObject({
+      outcome: "already_compensated",
+      state: "refunded",
+      provenance: "payment",
+      refundProven: true,
+    });
+    expect(docs.get("unmatched_payments/ump_term_pay_own_capture")).toBeUndefined();
+  });
+});
+
+describe("W10-R6-F2 — a probe-proven gateway refund retires the case AND the stall", () => {
+  it("clears `captureStall` with the case verdict and writes nothing on a replay", async () => {
+    seedOrder("ord_probe_refund", "fulfillable", {
+      captureStall: {
+        paymentId: "pay_ord_probe_refund",
+        gateState: "fulfillable",
+        failedAttempts: 13,
+        firstFailureAtMs: Date.now() - 2 * 60 * 60_000,
+        lastFailureAtMs: Date.now() - 60_000,
+        escalatedAtMs: Date.now() - 60_000,
+      },
+    });
+    docs.set("unmatched_payments/ump_gate_pay_ord_probe_refund", {
+      eventId: "gate_pay_ord_probe_refund",
+      orderId: "ord_probe_refund",
+      razorpayPaymentId: "pay_ord_probe_refund",
+      claimedOrderId: "ord_probe_refund",
+      amount: null,
+      currency: "INR",
+      status: "needs_review",
+      reason: "capture_decision_stuck",
+      gateState: "fulfillable",
+      attempts: 13,
+      staffAction: "confirm_or_refund_manually",
+      receivedAt: "MOCK_TS",
+      alertDelivery: {
+        state: "delivered",
+        attempts: 1,
+        deliveredAtMs: 12_345,
+        leaseUntilMs: 0,
+        nextAttemptAtMs: 0,
+      },
+    });
+    // The gateway says the money is already back.
+    __setPaymentsFetchForTests(async (paymentId: string) => ({
+      id: paymentId,
+      order_id: `rzp_${paymentId}`,
+      amount: 10000,
+      currency: "INR",
+      status: "captured",
+      amount_refunded: 10000,
+      notes: {},
+    }));
+
+    const stats = await recoverStuckCaptureFulfilments();
+    expect(stats.failed).toBe(0);
+
+    const caseDoc = caseOf("pay_ord_probe_refund");
+    expect(caseDoc.status).toBe("refunded_externally");
+    expect(caseDoc.staffAction).toBe("refund_already_issued_do_not_confirm");
+    // F2: the unified retirement clears the stall too — the earlier code left it
+    // live for money the gateway had already returned.
+    expect(orderOf("ord_probe_refund").captureStall).toBeNull();
+    // Never confirmed, and no second refund POST (the money is already back).
+    expect(orderOf("ord_probe_refund").status).toMatchObject({ code: "PLACED" });
+    expect(control.refundPosts).toHaveLength(0);
+
+    const caseWritesAfterFirst = writeLog.filter(
+      (w) => w.path === "unmatched_payments/ump_gate_pay_ord_probe_refund"
+    ).length;
+    const caseAfterFirst = JSON.parse(JSON.stringify(caseDoc));
+
+    await recoverStuckCaptureFulfilments();
+    expect(
+      writeLog.filter((w) => w.path === "unmatched_payments/ump_gate_pay_ord_probe_refund")
+    ).toHaveLength(caseWritesAfterFirst);
+    expect(caseOf("pay_ord_probe_refund")).toEqual(caseAfterFirst);
   });
 });

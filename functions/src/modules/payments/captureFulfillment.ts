@@ -95,6 +95,21 @@ export interface CaptureFulfillmentRecord {
   lastError?: string;
 }
 
+/**
+ * Which capture a compensation record belongs to.
+ *
+ * `payment`         — the record is for the payment that just presented itself,
+ *                     so its `refunded`/`refund_pending` state describes THIS
+ *                     capture.
+ * `foreign_capture` — the record belongs to a DIFFERENT capture of the same
+ *                     order (a second capture landed after the first one was
+ *                     compensated). The second capture is durably parked for a
+ *                     manual refund; nothing in that record proves anything
+ *                     about it, so it may never be reported as refunded and its
+ *                     coupon slot may never be released as a proven refund.
+ */
+export type CaptureCompensationProvenance = "payment" | "foreign_capture";
+
 export type CaptureFulfillmentOutcome =
   /**
    * Nothing to decide: the order is already confirmed/later/terminal, or the
@@ -105,8 +120,23 @@ export type CaptureFulfillmentOutcome =
   | { outcome: "fulfillable" }
   /** Another channel is deciding right now: DO NOT confirm; retry. */
   | { outcome: "pending" }
-  /** A compensation was recorded for this order: NEVER confirm. */
-  | { outcome: "already_compensated"; state: CaptureFulfillmentState }
+  /**
+   * A compensation was recorded for this order: NEVER confirm.
+   *
+   * `provenance` says WHICH capture it describes, and `refundProven` is the one
+   * field a caller may use to decide whether money for THIS payment actually
+   * went back. A foreign second capture is always `refundProven: false` — its
+   * own money is parked for a manual refund, not returned — so a caller must
+   * never report "this payment was refunded" nor release the coupon as a proven
+   * refund from it.
+   */
+  | {
+      outcome: "already_compensated";
+      state: CaptureFulfillmentState;
+      provenance: CaptureCompensationProvenance;
+      /** TRUE only for THIS payment's capture with a settled (`refunded`) refund. */
+      refundProven: boolean;
+    }
   | { outcome: "refunded"; refundId: string; reused: boolean }
   /**
    * The gateway ACCEPTED the compensation refund but has not settled it. The
@@ -1202,8 +1232,16 @@ export async function guardCaptureFulfillment(args: {
         // manual refund. Reporting `refund_failed` made every redelivery 500
         // and eventually disabled the whole webhook, while no retry could ever
         // succeed (the gate is keyed to the first payment).
+        //
+        // The provenance is FOREIGN and the refund is NOT proven: the record's
+        // `refunded` state (when present) describes the FIRST capture's money.
+        // Claiming it for this one would tell the customer their second charge
+        // was refunded and would release the coupon as a proven refund while
+        // this capture still has to be returned by a human.
         outcome: "already_compensated",
         state: claim.state,
+        provenance: "foreign_capture",
+        refundProven: false,
       };
     }
     // Only a PROVEN refund is "compensated". A refund that is pending or whose
@@ -1223,7 +1261,12 @@ export async function guardCaptureFulfillment(args: {
     if (claim.state !== "refunded") {
       return { outcome: "refund_failed", detail: "compensation in progress" };
     }
-    return { outcome: "already_compensated", state: claim.state };
+    return {
+      outcome: "already_compensated",
+      state: claim.state,
+      provenance: "payment",
+      refundProven: true,
+    };
   }
   if (claim.kind === "compensation_exhausted") {
     // Budget spent: automation must not retry or confirm. The owed money is

@@ -1353,6 +1353,20 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           // and must not be rung at the kitchen. 200: Razorpay must not retry
           // money that has already been returned. BOTH arms park the decision,
           // so a suppressed delivery is never a silent 200 with no record.
+          //
+          // W10-R6-F1: a FOREIGN second capture (the order was compensated for a
+          // DIFFERENT payment) is NOT money back for this capture and NOT a
+          // suppressed first capture. It is parked by the gate for a manual
+          // refund, so it is recorded as an open review row and the coupon slot
+          // is left alone — releasing it as a "proven refund" would return a
+          // coupon for a charge that is still held.
+          const foreignCapture =
+            captureFulfillment.outcome === "already_compensated" &&
+            captureFulfillment.provenance === "foreign_capture";
+          const refundProvenForThisCapture =
+            captureFulfillment.outcome === "refunded" ||
+            (captureFulfillment.outcome === "already_compensated" &&
+              captureFulfillment.refundProven === true);
           await db.collection("unmatched_payments").doc(safeEventDocId("ump_", eventId)).set(
             {
               eventId,
@@ -1362,14 +1376,23 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
               currency: paymentEntity?.currency || "INR",
               claimedOrderId: orderId,
               receivedAt: FieldValue.serverTimestamp(),
-              status:
-                captureFulfillment.outcome === "refunded"
+              status: foreignCapture
+                ? "needs_review"
+                : captureFulfillment.outcome === "refunded"
                   ? "auto_refunded"
                   : "suppressed_capture_gate",
-              reason:
-                captureFulfillment.outcome === "refunded"
+              reason: foreignCapture
+                ? "second_capture_manual_refund"
+                : captureFulfillment.outcome === "refunded"
                   ? "capture_item_unavailable_refunded"
                   : "suppressed_capture_gate",
+              ...(foreignCapture
+                ? {
+                    detail:
+                      "A second capture landed on an order already compensated for a different payment — parked by the capture gate for a manual refund",
+                    staffAction: "refund_second_capture",
+                  }
+                : {}),
               ...(captureFulfillment.outcome === "refunded"
                 ? { refundId: captureFulfillment.refundId }
                 : {}),
@@ -1378,14 +1401,14 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           );
           // The sale will not happen and the money is (or is being) returned:
           // the coupon slot must not stay `reserved` counting against the cap
-          // while a single-use coupon is neither consumed nor returned.
+          // while a single-use coupon is neither consumed nor returned. A
+          // foreign second capture has no proven refund of ITS OWN, so its slot
+          // is left for the lane that proves the money went back.
           await settleCouponForTerminalCapture(
             orderId,
             orderData,
             String(razorpayPaymentId || paymentEntity?.id || "unknown"),
-            captureFulfillment.outcome === "refunded" ||
-              (captureFulfillment.outcome === "already_compensated" &&
-                captureFulfillment.state === "refunded")
+            refundProvenForThisCapture
           );
           // W9-R6-F1: the ops side of a sweep-escalated stuck decision must go
           // with the money. Total and fresh-read guarded: it retires the parked
@@ -1401,7 +1424,9 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
           // redelivery re-acquires the claim and re-runs the park/refund-gate
           // side effects instead of acking `already_processed`.
           await completeEventClaim();
-          res.status(200).json({ status: "captured_unfulfillable" });
+          res.status(200).json({
+            status: foreignCapture ? "second_capture_refund_queued" : "captured_unfulfillable",
+          });
           return;
         }
         if (captureFulfillment.outcome === "refund_failed") {

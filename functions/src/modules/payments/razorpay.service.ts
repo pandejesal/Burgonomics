@@ -2628,10 +2628,22 @@ export async function verifyPayment(
     throw pendingErr;
   }
   if (fulfillment.outcome === "already_compensated") {
-    // Only a `refunded`-state compensation is PROVEN money back; the foreign-
-    // capture parked-manual-refund arm also reports already_compensated with
-    // a pending/failed state, which must keep the slot reserved.
-    await settleTerminalCaptureCoupon(orderId, orderData, fulfillment.state === "refunded");
+    // W10-R6-F1: the outcome now carries PROVENANCE. Only a compensation record
+    // that belongs to THIS payment can be reported as this payment's refund;
+    // a FOREIGN second capture (the order was already compensated for a
+    // different payment) is durably parked for a manual refund and has had no
+    // money returned, so its coupon slot must stay reserved and the copy must
+    // not claim a refund.
+    if (fulfillment.provenance === "foreign_capture") {
+      const secondCaptureErr: any = new Error(
+        "A second charge was detected on this order and has been queued for a manual refund — our team will return it in full. Nothing further will be charged for this order. Contact support@burgonomics.com if you need help."
+      );
+      secondCaptureErr.statusCode = 409;
+      secondCaptureErr.code = "SECOND_CAPTURE_REFUND_QUEUED";
+      throw secondCaptureErr;
+    }
+    // Only a `refunded`-state compensation of THIS payment is PROVEN money back.
+    await settleTerminalCaptureCoupon(orderId, orderData, fulfillment.refundProven === true);
     // W9-R6-F1: the compensation just settled has to stand the ops side down
     // too. Total and fresh-read guarded: it writes nothing unless the nested
     // gate really is THIS payment's proven `refunded` (a pending/failed

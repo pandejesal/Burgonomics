@@ -1118,6 +1118,11 @@ type RecoveredAlertKind = "recovered_confirmed" | "recovered_compensated";
  *    receive food; do NOT refund". Stamping the case alone is not enough —
  *    nobody re-reads a case, and a staff member holding only the first alert
  *    would otherwise refund an order that was actually fulfilled.
+ *
+ * The stall and the case are INDEPENDENT halves (W10-R6-F3): a case-only
+ * recovery stands the case down, a stall-only recovery clears the counter, and a
+ * replay writes nothing because a case that already carries `recovered` is
+ * settled and an absent stall is not rewritten.
  */
 async function clearCaptureStallOnRecovery(args: {
   orderId: string;
@@ -1140,16 +1145,28 @@ async function clearCaptureStallOnRecovery(args: {
       const caseSnap = await tx.get(caseRef);
       if (!orderSnap || !orderSnap.exists) return false;
       const fresh = (orderSnap.data() || {}) as any;
-      if (!fresh.captureStall) return false;
 
       const caseData =
         caseSnap && caseSnap.exists ? ((caseSnap.data() || {}) as any) : null;
+      // W10-R6-F3: the two halves are INDEPENDENT. The old
+      // `if (!fresh.captureStall) return false` skipped the CASE stand-down
+      // whenever the stall had already been cleared (or was never recorded), so
+      // an open `needs_review` case with a live escalation alert kept paging
+      // staff about a decision that had already resolved — a case-only recovery
+      // was never retired. A case that already carries a `recovered` record is
+      // settled: rewriting it would re-queue its follow-up alert, so that
+      // (together with an absent stall) is the idempotency fence, not a reason
+      // to skip the other half.
+      const alreadyRecovered = !!(caseData && caseData.recovered);
+      const stampCase =
+        !!caseData && caseData.status === "needs_review" && !alreadyRecovered;
+      const clearStall = !!fresh.captureStall;
+      if (!clearStall && !stampCase) return false;
+
       // NEVER reset a staff decision or its received timestamp. Nothing is
       // written for that case, but the stall record still clears: the order DID
       // recover, and a stale stall counter would page staff forever.
-      const stampCase = !!caseData && caseData.status === "needs_review";
-
-      tx.set(orderRef, { captureStall: null }, { merge: true });
+      if (clearStall) tx.set(orderRef, { captureStall: null }, { merge: true });
       if (!stampCase) return true;
       const delivery = deliveryOf(caseData);
 
@@ -2311,6 +2328,17 @@ export async function recoverStuckCaptureFulfilments(
         });
 
         if (outcome.outcome === "refunded" || outcome.outcome === "already_compensated") {
+          if (
+            outcome.outcome === "already_compensated" &&
+            outcome.provenance === "foreign_capture"
+          ) {
+            // W10-R6-F1: a foreign second capture is parked for a MANUAL refund.
+            // Its money has not come back, so it is neither a completed refund nor
+            // a proven one — counting it (and releasing the coupon from the FIRST
+            // payment's record) would claim a refund that never happened.
+            stats.skipped += 1;
+            continue;
+          }
           stats.refunded += 1;
           stats.completed += 1;
           // The sale is over and the money went back: return the coupon slot.
@@ -2318,7 +2346,7 @@ export async function recoverStuckCaptureFulfilments(
             orderId,
             paymentId,
             order,
-            outcome.outcome === "refunded" || outcome.state === "refunded"
+            outcome.outcome === "refunded" || outcome.refundProven === true
           );
           await clearCaptureStallOnRecovery({
             orderId,
@@ -2484,6 +2512,15 @@ export async function recoverStuckCaptureFulfilments(
       });
 
       if (outcome.outcome === "refunded" || outcome.outcome === "already_compensated") {
+        if (
+          outcome.outcome === "already_compensated" &&
+          outcome.provenance === "foreign_capture"
+        ) {
+          // W10-R6-F1: same rule as the owed lane — a foreign second capture is a
+          // parked MANUAL refund, never proof that this row's money came back.
+          stats.skipped += 1;
+          continue;
+        }
         stats.refunded += 1;
         stats.completed += 1;
         // Same settlement as the owed lane: a compensation completed by this
@@ -2493,7 +2530,7 @@ export async function recoverStuckCaptureFulfilments(
           orderId,
           paymentId,
           order,
-          outcome.outcome === "refunded" || outcome.state === "refunded"
+          outcome.outcome === "refunded" || outcome.refundProven === true
         );
         await clearCaptureStallOnRecovery({
           orderId,
@@ -2622,7 +2659,13 @@ export async function recoverStuckCaptureFulfilments(
             // for this tick without counting a recovery failure (an unreadable
             // gateway is not evidence the customer is stuck).
             if (probe === "refunded") {
-              await markCaseRefundedExternally({ orderId, paymentId });
+              // W10-R6-F2: `markCaseRefundedExternally` alone left the order's
+              // `captureStall` counter live (and its `escalatedAtMs` bookkeeping
+              // behind), so a refund the gateway already made still looked like a
+              // stalled decision to every other reader. The unified retirement
+              // clears BOTH halves — the case verdict and the stall — and is
+              // idempotent, exactly as the sweep's terminal `refunded` lane does.
+              await retireRefundedCaptureOpsState(orderId, paymentId);
               stats.skipped += 1;
             } else {
               await captureErrorSnapshot({

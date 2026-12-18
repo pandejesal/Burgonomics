@@ -816,3 +816,215 @@ describe("W9-R6-F2 — the refunded-externally verdict cannot overwrite a human"
     expect(snapshots).toHaveLength(snapshotCountAfterFirst);
   });
 });
+
+describe("W10-R6-F1 — a foreign second capture is never reported as this payment's refund", () => {
+  let prevPaymentMock: boolean;
+  let prevPetpoojaMock: boolean;
+
+  beforeEach(() => {
+    for (const key of [...docs.keys()]) docs.delete(key);
+    writeLog.length = 0;
+    snapshots.length = 0;
+    control.concurrentPatch.clear();
+    prevPaymentMock = config.mock.paymentGateway;
+    prevPetpoojaMock = config.mock.petpoojaPos;
+    config.mock.paymentGateway = true; // no gateway egress
+    config.mock.petpoojaPos = true;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        throw new Error("UNEXPECTED NETWORK CALL — this suite must never reach a provider");
+      })
+    );
+  });
+
+  afterEach(() => {
+    config.mock.paymentGateway = prevPaymentMock;
+    config.mock.petpoojaPos = prevPetpoojaMock;
+    vi.unstubAllGlobals();
+  });
+
+  /** The order's gate is a compensation record for a DIFFERENT capture. */
+  function seedForeignCompensation(orderId: string, foreignPaymentId: string) {
+    const paymentId = seedConfirmableOrder(orderId, `rzp_${orderId}`);
+    docOfSeed(ORDER(orderId), {
+      ...docOf(ORDER(orderId)),
+      captureFulfillment: {
+        state: "refunded",
+        paymentId: foreignPaymentId,
+        atMs: Date.now() - 6 * 60 * 60_000,
+        attempts: 2,
+      },
+      captureFulfillmentState: "refunded",
+    });
+    docOfSeed(`coupon_redemptions/${orderId}`, {
+      code: "RECF1",
+      orderId,
+      customerId: "cust_ops_channel",
+      branchId: "branch_ops_channel",
+      discount: 50,
+      status: "reserved",
+      paymentIntentId: `intent_${orderId}`,
+      version: 1,
+      reservedAtMs: Date.now(),
+      expiresAtMs: Date.now() + 60 * 60_000,
+    });
+    return paymentId;
+  }
+
+  it("verify answers SECOND_CAPTURE_REFUND_QUEUED and keeps the coupon reserved", async () => {
+    const orderId = "ord_ops_second_capture_verify";
+    seedForeignCompensation(orderId, "pay_foreign_first");
+    control.guardImpl = async () => ({
+      outcome: "already_compensated",
+      state: "refunded",
+      provenance: "foreign_capture",
+      refundProven: false,
+    });
+
+    const err: any = await verifyPayment(
+      verifyParams(orderId, `rzp_${orderId}`)
+    ).then(
+      (r) => ({ unexpectedSuccess: r }),
+      (e) => e
+    );
+
+    expect(err.unexpectedSuccess).toBeUndefined();
+    expect(err.statusCode).toBe(409);
+    expect(err.code).toBe("SECOND_CAPTURE_REFUND_QUEUED");
+    // Truthful copy: a manual refund is queued — never "this payment was refunded".
+    expect(String(err.message).toLowerCase()).toContain("manual refund");
+    expect(String(err.message).toLowerCase()).not.toContain("your payment has been refunded");
+    // The order is untouched (no confirm, payment truth unchanged) and no coupon
+    // slot was returned from the OTHER capture's refund record.
+    const order = docOf(ORDER(orderId));
+    expect(order.paymentStatus).toBe("pending");
+    expect(order.status).toMatchObject({ code: "PLACED" });
+    expect(order.captureFulfillment).toMatchObject({
+      state: "refunded",
+      paymentId: "pay_foreign_first",
+    });
+    expect(docOf(`coupon_redemptions/${orderId}`).status).toBe("reserved");
+    expect(
+      writeLog.filter((w) => w.path === `coupon_redemptions/${orderId}`)
+    ).toHaveLength(0);
+  });
+
+  it("webhook records an OPEN manual-refund row, not an auto_refunded one", async () => {
+    const orderId = "ord_ops_second_capture_webhook";
+    seedForeignCompensation(orderId, "pay_foreign_first");
+    control.guardImpl = async () => ({
+      outcome: "already_compensated",
+      state: "refunded",
+      provenance: "foreign_capture",
+      refundProven: false,
+    });
+
+    const call = mockReqRes(
+      capturedPayload(
+        "evt_ops_second_capture_webhook",
+        orderId,
+        "pay_second_capture",
+        `rzp_${orderId}`
+      )
+    );
+    await handleRazorpayWebhook(call.req, call.res);
+
+    expect(call.out().statusCode).toBe(200);
+    expect(call.out().body).toMatchObject({ status: "second_capture_refund_queued" });
+    const park = docOf("unmatched_payments/ump_evt_ops_second_capture_webhook");
+    expect(park.status).toBe("needs_review");
+    expect(park.reason).toBe("second_capture_manual_refund");
+    expect(park.staffAction).toBe("refund_second_capture");
+    expect(park.refundId).toBeUndefined();
+    expect(docOf(`coupon_redemptions/${orderId}`).status).toBe("reserved");
+  });
+
+  it("an OWN-payment compensation keeps the proven-refund contract (409 ORDER_ITEM_UNAVAILABLE_REFUNDED)", async () => {
+    const orderId = "ord_ops_own_compensation";
+    seedConfirmableOrder(orderId, `rzp_${orderId}`);
+    control.guardImpl = async () => ({
+      outcome: "already_compensated",
+      state: "refunded",
+      provenance: "payment",
+      refundProven: true,
+    });
+
+    const err: any = await verifyPayment(
+      verifyParams(orderId, `rzp_${orderId}`)
+    ).then(
+      (r) => ({ unexpectedSuccess: r }),
+      (e) => e
+    );
+
+    expect(err.unexpectedSuccess).toBeUndefined();
+    expect(err.code).toBe("ORDER_ITEM_UNAVAILABLE_REFUNDED");
+    expect(err.statusCode).toBe(409);
+    expect(String(err.message).toLowerCase()).toContain("already refunded");
+  });
+});
+
+describe("W10-R6-F3 — the CASE stand-down does not depend on a stall counter", () => {
+  beforeEach(() => {
+    for (const key of [...docs.keys()]) docs.delete(key);
+    writeLog.length = 0;
+    snapshots.length = 0;
+    control.concurrentPatch.clear();
+  });
+
+  it("a case-only recovery (NO stall counter) still stands the case down, idempotently", async () => {
+    const orderId = "ord_ops_case_only";
+    const paymentId = "pay_ops_case_only";
+    // The stall was already cleared by an earlier tick (or never recorded), and
+    // the open escalation case is the only thing left.
+    docOfSeed(ORDER(orderId), {
+      id: orderId,
+      status: { code: "PLACED", label: "Order placed", kind: "upcoming", terminal: false },
+      payment: { status: "completed", razorpayPaymentId: paymentId },
+      captureFulfillment: { state: "fulfillable", paymentId, atMs: 1, attempts: 1 },
+      captureFulfillmentState: "fulfillable",
+    });
+    docOfSeed(CASE(paymentId), {
+      orderId,
+      razorpayPaymentId: paymentId,
+      status: "needs_review",
+      alertDelivery: { ...PENDING_ALERT },
+    });
+
+    await settleCaptureOpsAfterChannelOutcome(orderId, paymentId, "confirmed");
+
+    const caseDoc = docOf(CASE(paymentId));
+    expect(caseDoc.status).toBe("needs_review");
+    expect(caseDoc.recovered).toMatchObject({ outcome: "confirmed" });
+    // The undelivered page never went out: it is superseded, not re-sent.
+    expect(caseDoc.alertDelivery.state).toBe("superseded");
+    expect(caseDoc.alertDelivery.lastError).toBe("gate_recovered");
+    // Nothing invented a stall counter just to clear it.
+    expect(writeLog.filter((w) => w.path === ORDER(orderId))).toHaveLength(0);
+
+    const caseWritesAfterFirst = caseWrites(paymentId).length;
+    const caseAfterFirst = JSON.parse(JSON.stringify(caseDoc));
+    expect(caseWritesAfterFirst).toBeGreaterThan(0);
+
+    await settleCaptureOpsAfterChannelOutcome(orderId, paymentId, "confirmed");
+    expect(caseWrites(paymentId)).toHaveLength(caseWritesAfterFirst);
+    expect(docOf(CASE(paymentId))).toEqual(caseAfterFirst);
+  });
+
+  it("still clears BOTH halves when the stall and the case are present", async () => {
+    const orderId = "ord_ops_case_and_stall";
+    const paymentId = seedConfirmableOrder(orderId, `rzp_${orderId}`);
+    seedStuckOpsSurface(orderId, paymentId, "fulfillable", { ...DELIVERED_ALERT });
+
+    await settleCaptureOpsAfterChannelOutcome(orderId, paymentId, "confirmed");
+
+    expect(docOf(ORDER(orderId)).captureStall).toBeNull();
+    const caseDoc = docOf(CASE(paymentId));
+    expect(caseDoc.recovered).toMatchObject({ outcome: "confirmed" });
+    // A delivered page is followed up (staff may already act on it).
+    expect(caseDoc.alertDelivery).toMatchObject({
+      state: "delivered",
+      alertKind: "recovered_confirmed",
+    });
+  });
+});
