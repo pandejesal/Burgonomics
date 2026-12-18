@@ -1,0 +1,2 @@
+# Declaration-only build output (`npm run build` → tsc -p tsconfig.build.json)
+dist/

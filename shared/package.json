@@ -2,12 +2,13 @@
   "name": "@burgonomics/shared",
   "version": "1.0.0",
   "description": "Shared utilities and types for Burgonomics monorepo",
+  "type": "module",
   "main": "src/index.ts",
   "types": "src/index.ts",
   "scripts": {
-    "build": "tsc",
+    "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/pricing-parity.test.mjs"
+    "test": "node --test tests/pricing-parity.test.mjs tests/dateUtils.test.mjs"
   },
   "dependencies": {},
   "devDependencies": {
