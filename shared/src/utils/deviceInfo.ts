@@ -3,11 +3,15 @@
  * Capacitor import is optional for server environments (functions).
  */
 
+declare const require: (id: string) => unknown;
+
 let Capacitor: { isNativePlatform?: () => boolean; getPlatform?: () => string } | null = null;
 try {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const cap = require("@capacitor/core");
-  Capacitor = cap.Capacitor ?? null;
+  const cap = require("@capacitor/core") as {
+    Capacitor?: { isNativePlatform?: () => boolean; getPlatform?: () => string };
+  } | null;
+  Capacitor = cap?.Capacitor ?? null;
 } catch {
   // Capacitor not available (e.g., in Cloud Functions)
   Capacitor = null;
