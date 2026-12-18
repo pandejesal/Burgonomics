@@ -1,18 +1,27 @@
 # SPEC: Deploy Cloud Functions Backend
 
+> **HISTORICAL SPEC (superseded 2026-12-18).** This was written when
+> `burgonomics-prod` had no Cloud Functions. Current state: the old
+> **Petpooja-only `api` IS deployed**; the **full API is NOT**. The full-launch
+> path is `scripts/release/production-rollout.mjs` with
+> `functions/.env.burgonomics-prod` (see `PRODUCTION_LAUNCH_INPUTS.md`). The
+> `deploy-production.yml` lane is Petpooja/rules-scoped and does not propagate
+> Borzo/Shadowfax env. Keep the commands below as historical reference, not as
+> the current rollout.
+
 ## Problem Statement
-Two Firebase projects exist and are never interchangeable: **`burgonomics-prod`** is the production project this spec deploys Functions into, and **`burgonomics-7faa8`** is the staging/rehearsal twin (the `.firebaserc` default and the project the test customer build points at). Firestore is deployed and working on both (the delivery app reads/writes orders, menus and users), but **Cloud Functions are NOT deployed to `burgonomics-prod`** (its endpoints return 404 across all regions). Every command below names `--project burgonomics-prod` and `--config firebase.json` explicitly so a staging default can never receive a production deploy.
+Two Firebase projects exist and are never interchangeable: **`burgonomics-prod`** is the production project this spec deploys Functions into, and **`burgonomics-7faa8`** is the staging/rehearsal twin (the `.firebaserc` default and the project the test customer build points at). Firestore is deployed and working on both (the delivery app reads/writes orders, menus and users), but at the time of writing **Cloud Functions were NOT deployed to `burgonomics-prod`** (its endpoints returned 404 across all regions). That is historical: today the old Petpooja-only `api` is deployed and the full API is not (see the banner above). Every command below names `--project burgonomics-prod` and `--config firebase.json` explicitly so a staging default can never receive a production deploy.
 
 ## Current State
 - ✅ Firestore: Deployed, rules active, delivery app functional
 - ✅ Firebase Auth: Deployed, users can sign in
-- ❌ Cloud Functions: NOT deployed (404 on all endpoints)
+- ❌ Cloud Functions: NOT deployed at the time of writing (historical; today the Petpooja-only `api` is deployed, the full API is not — see the banner)
 - ❓ Firebase Hosting: Not verified
 
 ## Domains Affected
 1. **Payments/Razorpay** - Payment order creation, verification, refunds, webhooks
 2. **POS/Petpooja** - Menu sync, order push, KOT webhooks, stock webhooks
-3. **Logistics/Dispatch** - Borzo and Shadowfax quote, booking, rebooking, cancellation, webhooks, plus an in-house rider fallback (Porter is retired; its adapter serves legacy orders only)
+3. **Logistics/Dispatch** - Borzo and Shadowfax quote, booking, rebooking, cancellation, webhooks, plus an in-house rider fallback (Porter is retired; it participates only when explicitly re-armed, full dispatch, no history-only mode)
 4. **Multi-provider Dispatch** - Borzo/Shadowfax routing (Porter retired), booking, webhooks
 5. **Delivery OTP** - OTP verification for delivery handover
 6. **Tickets** - Server-side ticket resolution with refund/credit handling (the loyalty ledger is retired)
@@ -47,7 +56,7 @@ curl https://asia-south1-burgonomics-prod.cloudfunctions.net/api/health
 - [ ] `GET /api/health` returns 200 with `{"status":"healthy",...}`
 - [ ] `POST /api/payments/createPaymentOrder` accepts valid payload
 - [ ] `POST /api/petpooja/syncMenu` works for staff
-- [ ] `POST /api/porter/quote` returns a quote for the legacy Porter adapter only (not a live dispatch lane)
+- [ ] `POST /api/porter/quote` fails closed with `409 PORTER_RETIRED` unless Porter is explicitly re-armed (no history-only mode; not a live dispatch lane)
 - [ ] `POST /api/dispatch/quote` returns multi-provider quotes
 - [ ] All webhook endpoints respond to provider callbacks
 - [ ] No `assertProductionKeys` errors in Functions logs

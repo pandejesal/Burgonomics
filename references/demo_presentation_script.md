@@ -40,7 +40,7 @@
 | **Dynamic Rich Menu (63 items)** | Home → Explore Menu grid | 3-col cards, veg dots, item counts |
 | **1-Tap Quick Add** | Home → BestSellers | Outlined green ADD button, haptic feedback, mini-cart slide-up |
 | **Fulfillment Mode Switcher** | Home → Header | Toggle Delivery / Takeaway / Dine-In |
-| **Animated Order Tracker** | Orders → Track Order | Preparation animation, ETA countdown, 4-digit PIN |
+| **Animated Order Tracker** | Orders → Track Order | Preparation animation, ETA countdown, real order reference (`orderNumber`/`shortCode`); the only 4-digit secret is the delivery handover OTP (delivery only) |
 | **Brand Trust Section** | Home → scroll down | Pure Veg guarantee, franchise enquiry |
 
 ---

@@ -502,7 +502,7 @@ only to `burgonomics-prod`.
 
 ### 8.3 Firebase Android registration (server-side) ✅
 - Pre-state: project `burgonomics-7faa8` had **only a WEB app** — no Android apps at all (Phase 1 files were re-keyed locally).
-- Created via CLI (logged in `pandejesal@gmail.com`): `com.burgonomics.partner` → appId `1:738930066637:android:18c3ed5fef4e83eadf9584`; `com.burgonomics` → `1:738930066637:android:0830b80479da19f3df9584`.
+- Created via CLI (logged in with an owner-controlled Google account; the address is held in the secure store and is not reproduced here): `com.burgonomics.partner` → appId `1:738930066637:android:18c3ed5fef4e83eadf9584`; `com.burgonomics` → `1:738930066637:android:0830b80479da19f3df9584`.
 - Genuine `google-services.json` downloaded (`apps:sdkconfig`) into both `android/app/`; old files backed up as `google-services.json.pre-phase2`. Both configs are now project-level (2 Android clients each, byte-identical, 48 lines); plugin matches by `package_name`.
 - No old-package (`com.glassdoors*`/`erowan*`) Firebase apps existed → nothing to delete.
 - FCM + App Check (Play Integrity) now have real server-side app records for the new IDs.

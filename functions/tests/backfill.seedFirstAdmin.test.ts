@@ -104,9 +104,9 @@ import { assertBranchAccess, isBrandAdminClaim, requireRole } from "../src/core/
 
 const db = h.db as unknown as Firestore;
 const UID = "owner_uid_1";
-const EMAIL = "pandejesal@gmail.com";
-const PHONE = "+91 9106515036";
-const NORMALIZED_PHONE = "+919106515036";
+const EMAIL = "owner@example.com";
+const PHONE = "+91 0000000000";
+const NORMALIZED_PHONE = "+910000000000";
 const tempDir = mkdtempSync(join(tmpdir(), "seed-first-admin-"));
 const outletsPath = join(tempDir, "outlets.json");
 

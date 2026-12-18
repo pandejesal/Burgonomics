@@ -17,7 +17,12 @@ APK signing certificate SHA-256 matches the `assetlinks.json` fingerprint
 - Web/JS config: production (`VITE_APP_ENV=production`,
   `VITE_FIREBASE_PROJECT_ID=burgonomics-prod`).
 - Native Firebase config: production `google-services.json` (`burgonomics-prod`).
-- Source: partner HEAD `5028711`, built through the signed Android release lane.
+- Source/provenance: partner HEAD `5028711` on a clean checkout, built **locally**
+  (not through the CI `android-release-aab.yml` lane) with the repository release
+  keystore and the production env via `gradle bundleRelease` / `assembleRelease`.
+  The committed `version.properties` was `VERSION_CODE=3`, so the artifacts are
+  code `3`; the CI lane bumps the committed version (`scripts/bump-release-version.mjs`,
+  committed + 1) and would have produced code `4`.
 - Signing certificate SHA-256:
   `25C963BCE46F15A40B2DD634886F8325BAD434328F8CCCA7836873628EC3CFD7`
   (matches the `assetlinks.json` fingerprint in both hosting targets).

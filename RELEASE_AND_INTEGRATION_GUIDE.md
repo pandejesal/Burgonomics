@@ -206,10 +206,10 @@ cd android
 > and passwords live in the team's secure store (`_secrets\` on the release workstation and the Burgonomics
 > password manager) and are typed straight into App Store Connect / Google Play Console at submission time.
 
-Live Auth config, 20 November 2026 (names and counts only): staging `burgonomics-7faa8` has **1** test phone
-number and 3 authorized domains; production `burgonomics-prod` has **0** test phone numbers and 4 authorized
-domains. The number this guide used to print is configured in neither project, so a reviewer following it
-would be refused.
+Live Auth config (test phone numbers and authorized domains): read the current, dated facts from
+`STORE_SUBMISSION_GUIDE.md` §2, the single source. This guide does not restate counts: an earlier
+20 November 2026 snapshot printed here is superseded, and any number this guide used to print must not be
+followed.
 
 ### Customer App Reviewer Login
 - **Login Method**: Phone OTP with a fixed code (no SMS reaches a test number).
@@ -235,9 +235,15 @@ would be refused.
 ### Production `.env` for Cloud Functions (`functions/.env`)
 
 `functions/.env.example` is the single source of truth for every variable and
-its comment. The block below is the boot/deploy-required set for a normal (not
-`petpooja_only`) production deploy, as enforced by `assertProductionKeys` and
-`deploy-production.yml`; values are placeholders, never real secrets.
+its comment. The block below is the boot-required profile for a **full** production
+runtime, as enforced by `assertProductionKeys`; values are placeholders, never real
+secrets. It is **not** what the CI deploy lanes write: `deploy-production.yml` /
+`deploy-staging.yml` gate and write only the Razorpay/OTP/Petpooja set (plus alert
+webhooks), and they do **not** propagate Borzo/Shadowfax env. The authoritative
+full-launch path is therefore `node scripts/release/production-rollout.mjs` with
+`functions/.env.burgonomics-prod` as the complete profile. Without provider keys
+the dispatch routes stay unconfigured and fail closed; use the CI lanes for
+Petpooja/rules-scoped deploys, not for enabling dispatch.
 
 ```ini
 # Firebase Cloud Functions (asia-south1)
@@ -273,7 +279,9 @@ PETPOOJA_STOCK_PUSH_ENABLED=false
 # PETPOOJA_STOCK_URL=<live stock endpoint>
 # PETPOOJA_CALLBACK_URL=https://asia-south1-burgonomics-prod.cloudfunctions.net/api/petpooja/webhook
 
-# Delivery providers (Live / Production) - a provider with an empty key is simply excluded
+# Delivery providers (Live / Production) - a provider with an empty key is simply excluded.
+# NOT written by deploy-production.yml: these live in functions/.env.burgonomics-prod
+# and ship through scripts/release/production-rollout.mjs (the full-launch path).
 BORZO_ENABLED=true
 BORZO_API_KEY=xxxxxxxxxxxxxxxx
 BORZO_CUSTOMER_ID=xxxxxxxxxxxxxxxx

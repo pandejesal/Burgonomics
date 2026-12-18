@@ -40,9 +40,8 @@ Canonical `firestore.rules` SHA-256 (identical in all three):
 
 - **0 functions deployed** — the first deploy will use current code.
 - 28 branches, 28 `branch_secrets`, 1 admin (the owner), 1 user, 0 orders.
-- Owner seeded: uid `IcgbxVsEYvUD6a2EpH3kTXUasC52`, `brand_owner`, 28 outlets,
-  active. Auth user was phone-only `+91 9106515036`; email
-  `pandejesal@gmail.com` attached.
+- Owner seeded: 1 brand-owner account (uid, email and phone are held in the
+  owner-controlled secure store and are not reproduced here), 28 outlets, active.
 - Branch-secrets cleanup APPLIED earlier (28/28); public store IDs still present
   and intentionally NOT removed until the launch deploy.
 - Receipts: `branch-secrets-prod.json`, `branch-secrets-staging.json`.

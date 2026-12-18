@@ -162,7 +162,9 @@ interface Order {
   fulfillment: {
     mode: 'delivery' | 'takeaway' | 'dinein';
     deliveryAddress?: Address;
-    pickupPin?: string;                 // 4-digit code (e.g. "7419") for takeaway/dinein
+    // pickupPin: RETIRED — no pickup PIN is generated or displayed. Counter
+    // collection uses orderNumber/shortCode; the only 4-digit secret is the
+    // delivery handover OTP (delivery orders only, deliveryOtp* fields).
   };
   items: Array<{
     productId: string;

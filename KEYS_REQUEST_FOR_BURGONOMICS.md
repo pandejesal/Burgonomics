@@ -166,7 +166,8 @@ What to ask Shadowfax for:
 - Borzo cabinet items on our test login: Callback Secret Key, callback URL, callback types
 - `RAZORPAY_WEBHOOK_SECRET` (I choose the value when registering the webhook)
 - Reviewer logins for Apple/Google: **not in this document** — they are held in the secure store and entered
-  straight into App Store Connect / Play Console. Staging has one test phone number; production has none yet.
+  straight into App Store Connect / Play Console. Live test-phone-number counts are not restated here:
+  `STORE_SUBMISSION_GUIDE.md` §2 is the single source for them.
 - Smoke test: test order → KOT print → menu sync → Borzo/Shadowfax dispatch → delivery OTP
 
 ## Where to send

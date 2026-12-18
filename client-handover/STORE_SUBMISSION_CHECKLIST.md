@@ -2,7 +2,7 @@
 
 **Target**: Google Play Store & Apple App Store Launch  
 **Live Firebase Backend**: `https://asia-south1-burgonomics-prod.cloudfunctions.net/api` (`asia-south1`, project `burgonomics-prod`)  
-**Artifacts reviewed**: 2026-12-17 signed lane build (partner code3); checklist last reviewed 2026-12-17
+**Artifacts reviewed**: 2026-12-17 signed local build (partner code3, not a CI lane version bump); checklist last reviewed 2026-12-17
 
 ---
 
@@ -139,7 +139,7 @@ superseded and must not be uploaded):
 ```
 client-handover/
 ├── release-builds/
-│   ├── 2026-12-17/                                             (current signed partner lane output)
+│   ├── 2026-12-17/                                             (current signed partner local build)
 │   │   ├── burgonomics-partner-ANDROID-PRODUCTION-v1.0.1-code3.aab  -> Partner Play upload (production config)
 │   │   ├── burgonomics-partner-ANDROID-PRODUCTION-v1.0.1-code3.apk  -> internal POS device testing
 │   │   └── README.md                                            (SHA-256 + config of each artifact)
@@ -166,8 +166,9 @@ client-handover/
 > no live `VITE_RAZORPAY_KEY_ID` was available; it is for rehearsal only. Build
 > the production Customer AAB through `.github/workflows/android-release-aab.yml`
 > (`customer-release-aab` artifact) after the live Razorpay key exists, then
-> upload that artifact. Partner's 2026-12-17 `code3` artifact is already a
-> production build and supersedes the 2026-12-16 `code2` build.
+> upload that artifact. Partner's 2026-12-17 `code3` artifact (locally built from
+> HEAD `5028711`; not a CI lane version bump) is already a production build and
+> supersedes the 2026-12-16 `code2` build.
 
 ---
 

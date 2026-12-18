@@ -28,7 +28,7 @@ Burgonomics is a 100% Pure Vegetarian QSR (Quick Service Restaurant) mobile appl
 
 The application serves three distinct fulfillment modes:
 1. **🛵 Delivery**: Real-time address validation, nearest outlet auto-routing, dynamic server courier quote with free delivery at a gross food subtotal of Rs.300 or more, multi-provider dispatch router (Borzo / Shadowfax live; restaurant in-house riders via `POST /orders/manualDispatch` only where a branch actually has them; Porter retired, dormant behind `PORTER_ENABLED="true"`), live driver status tracking.
-2. **🛍️ Takeaway**: Store pickup with dynamic counter ETA, outlet directions, 4-digit pickup security PIN, and ready-for-pickup notifications.
+2. **🛍️ Takeaway**: Store pickup with dynamic counter ETA, outlet directions, the real order reference (`orderNumber` / `shortCode`) for counter collection, and ready-for-pickup notifications. The old 4-digit pickup security PIN is **retired** — no pickup PIN is generated or displayed; the only 4-digit secret is the **delivery** handover OTP (delivery orders only).
 3. **🍽️ Dine-In**: Frictionless in-store ordering with zero table selection complexity, routing orders directly to the store POS/KOT with an in-store order token.
 
 ### 🔒 Core Architectural & Backend Principles

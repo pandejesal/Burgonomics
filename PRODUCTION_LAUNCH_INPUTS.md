@@ -4,6 +4,17 @@ This file is the precise hand-off for the remaining owner actions. Do **not**
 paste secret values into chat; put them in the paths below and tell me the file
 is ready. I will deploy/read them through the tooling without printing values.
 
+> **Current state, 2026-12-18 (read first; the dated sections below are snapshots):**
+> On `burgonomics-prod` the old **Petpooja-only `api` is deployed**; the **full API is
+> NOT**. The full-launch deploy path is `scripts/release/production-rollout.mjs` with
+> `functions/.env.burgonomics-prod` (see "Blocking: put these in
+> `functions/.env.burgonomics-prod`"). The `deploy-production.yml` /
+> `deploy-staging.yml` lanes are Petpooja/rules-scoped: they do **not** propagate
+> Borzo/Shadowfax env, so dispatch stays unconfigured and fails closed there.
+> Firestore index counts and "Functions not deployed" statements in the dated
+> sections below are historical and superseded: `firestore.indexes.json` plus
+> `node scripts/verify-firestore-indexes.mjs --project <projectId>` are authoritative.
+
 ## Review-5 launch-critical behavior (2026-12-07)
 
 Addendum; the earlier sections below are unchanged. These are launch gates, not
@@ -193,14 +204,13 @@ Only the facts listed here were re-verified this evening.
 
 **Firestore / data**
 
-- **Prod composite indexes: 30 declared, 30 deployed, all 30 READY** (rechecked after the three builds finished; earlier snapshot showed 27 READY + 3 CREATING). Verify with:
-  `gcloud firestore indexes composite list --project burgonomics-prod`.
+- **Prod composite indexes (historical snapshot, 2026-12-03):** the then-deployed set was rechecked after the three builds finished. Do not quote a count from this snapshot: `firestore.indexes.json` is the source of truth for the expected set and `node scripts/verify-firestore-indexes.mjs --project burgonomics-prod` is the check (`gcloud firestore indexes composite list --project burgonomics-prod` for raw state).
 - **Commercial-fee migration COMPLETE:** secrets backfilled for 28 branches (`toCopy 0`), fields removed from every branch doc (`toRemove 0`), partner UI brand-only.
 - **Firestore + Storage rules deployed from repo** (CLI reported `released rules`); a read-only dry-run proves compilation but cannot diff the live release — a deploy by an authorised operator is the closure.
 
 ### GAPS (owner inputs, unchanged)
 
-- **Production Functions still NOT deployed:** `cloudfunctions.googleapis.com` / `run.googleapis.com` disabled on `burgonomics-prod`; API 404 is platform-level. Blocked on live Razorpay keys.
+- **Production Functions (superseded historical snapshot, 2026-12-03):** at that date Functions were NOT deployed (`cloudfunctions.googleapis.com` / `run.googleapis.com` disabled; API 404 was platform-level). Current state is the 2026-12-18 statement at the top of this file: the old Petpooja-only `api` is deployed; the full API is not. The full rollout is still blocked on live Razorpay keys.
 - **Legal pages (superseded by later legal-facts update — see `client-handover/STORE_SUBMISSION_CHECKLIST.md` §0):** generated `LEGAL-FACTS-NEEDED.md` reports **0 facts missing, 2 facts unverified (1 release-blocking)** — per-outlet FSSAI licence (masked constant omitted; **blocks store submission**) and operational monitoring of the temporary `support@burgonomics.com` contact (owner decision 2026-12-16; dedicated privacy/nodal mailboxes are not printed and remain a follow-up). CIN resolved (partnership firm, no CIN applies); named Grievance Officer/phone not required (owner decision 2026-12-10). Partner Terms/EULA are now drafted in the Partner app `/terms` route (legal review recommended).
 - **iOS Universal Links:** `burgonomics.web.app/.well-known/apple-app-site-association` is an empty 37-byte placeholder and `partner.burgonomics.com/.well-known/apple-app-site-association` is missing. Android assetlinks are present. AASA must be generated with the real TEAM_ID and published per host before store submission; otherwise links fall back to the browser.
 - **Petpooja production token delivery + numeric outlet IDs still pending;** static egress IP `34.180.60.7` verified IN_USE.
@@ -217,10 +227,11 @@ assumed.
   `latest version already up to date` and then `released rules
   firestore.rules` (hash `4230F4BE…`); Storage rules behaved the same
   (`already up to date` → released). Deployed content equals repo content.
-- **Composite indexes: 29 in the manifest, 29 READY on prod and staging.**
-  Down from 47/45 after 18 dead entries were dropped. (The changelog line
-  saying `all 45 indexes` describes the older deploy — 29 is the current
-  count.)
+- **Composite indexes (historical snapshot, 2026-12-03):** prod and staging
+  were READY for the then-current manifest. This snapshot is superseded and its
+  count must not be quoted: the manifest is `firestore.indexes.json`, and a
+  project's deployed set is checked with
+  `node scripts/verify-firestore-indexes.mjs --project <projectId>`.
 - **Static egress:** connector `burgonomics-conn` READY, NAT
   `burgonomics-nat` MANUAL_ONLY on router `burgonomics-router`, reserved IP
   `34.180.60.7` IN_USE.
@@ -233,11 +244,13 @@ assumed.
 
 ### BLOCKED
 
-- **Production Cloud Functions are NOT deployed.** `gcloud functions list
-  --project burgonomics-prod` reports the Cloud Functions API has never been
-  used on the project; prod `/api` returns the platform 404 page (272 bytes,
-  HTML) while staging `/api/health` returns 200. Blocker: live Razorpay keys
-  still absent (owner item 3 below).
+- **Production Cloud Functions (historical snapshot, 2026-12-03; superseded).**
+  At that date `gcloud functions list --project burgonomics-prod` reported the
+  Cloud Functions API had never been used and prod `/api` returned the platform
+  404 page, while staging `/api/health` returned 200. Current state (2026-12-18,
+  top of this file): the old Petpooja-only `api` is deployed; the full API is
+  not. Blocker for the full rollout: live Razorpay keys still absent (owner
+  item 3 below).
 - **Legal pages (current state supersedes this 2026-12-03 snapshot):** 0
   `[TO BE SUPPLIED]` marks; still blocking on 2 unverified facts — mailbox
   confirmation and per-outlet FSSAI (see checklist §0). Owner items 1–2 below
@@ -258,8 +271,10 @@ assumed.
 ## Already done
 
 - Production Firebase project `burgonomics-prod` is active on Blaze.
-- Production Firestore rules, Storage rules and all 29 composite indexes
-  deployed (content equals repo — see verified state 2026-12-03).
+- Production Firestore rules, Storage rules and the composite-index set of the
+  2026-12-03 snapshot were deployed. Do not quote that index count: the current
+  expected set is `firestore.indexes.json`, checked with
+  `node scripts/verify-firestore-indexes.mjs --project burgonomics-prod`.
   Production Cloud Functions: only the **old Petpooja-only `api`** is deployed.
   The coordinated full rollout (new exclusive-GST API + rules/functions,
   `PETPOOJA_ONLY` off) is prepared in
@@ -350,8 +365,6 @@ variables each app reads — they are not interchangeable:
   the matching web `VITE_FIREBASE_APP_ID`
 - `VITE_APP_ENV=production`
 - `VITE_RAZORPAY_KEY_ID=rzp_live_...` (publishable; Customer only — required live)
-- `VITE_PUSH_ENABLED=true`
-- `VITE_PUSH_VAPID_PUBLIC_KEY=BAZJogEgFFY0L_daBRUHjn7kkHBepQbqmA2e6b_IYfo1d8F-7M6P2kAjwL7VpborZ7qeXcfDjnnQNVx38wnqGeI`
 - `VITE_MAPS_API_KEY=...` (Google Maps; address picker)
 - `VITE_PETPOOJA_ENABLED=false` until the vendor endpoint persists orders
 
@@ -360,6 +373,12 @@ variables each app reads — they are not interchangeable:
 
 - `VITE_API_BASE_URL=https://asia-south1-burgonomics-prod.cloudfunctions.net/api`
 - `VITE_PAYMENTS_API_BASE_URL=https://asia-south1-burgonomics-prod.cloudfunctions.net/api/payments`
+- `VITE_PUSH_ENABLED=true` (the Customer push kill-switch; the Partner app has
+  no src reader for it)
+- `VITE_PUSH_VAPID_PUBLIC_KEY=BAZJogEgFFY0L_daBRUHjn7kkHBepQbqmA2e6b_IYfo1d8F-7M6P2kAjwL7VpborZ7qeXcfDjnnQNVx38wnqGeI`
+  (web push; the Customer app reads this name. Its `pushNotifications.ts` also
+  accepts the legacy `VITE_FCM_VAPID_KEY` fallback, but the Partner name below is
+  not the Customer's documented variable)
 
 **Partner only** — the Partner app reads `VITE_FUNCTIONS_API_URL`
 (`src/services/partnerFunctionsApi.ts`) and `VITE_API_BASE`
@@ -368,6 +387,8 @@ does NOT read `VITE_API_BASE_URL` / `VITE_PAYMENTS_API_BASE_URL`:
 
 - `VITE_FUNCTIONS_API_URL=https://asia-south1-burgonomics-prod.cloudfunctions.net/api`
 - `VITE_API_BASE=https://asia-south1-burgonomics-prod.cloudfunctions.net/api`
+- `VITE_FCM_VAPID_KEY=<the Firebase project's Web Push public key>` (web push;
+  the Partner app reads this name, NOT `VITE_PUSH_VAPID_PUBLIC_KEY`)
 
 Without the live Razorpay key the production Customer build intentionally fails
 closed; I will not bypass that guard.

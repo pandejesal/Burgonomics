@@ -8,7 +8,7 @@
 - **Brand**: Burgonomics — 100% Pure Vegetarian QSR Gourmet Burger Chain.
 - **Outlets**: 16+ active and upcoming franchise outlets across Gujarat (Ahmedabad, Surat, Vadodara, Rajkot, etc.).
 - **Fulfillment Modes**:
-  1. **🛵 Delivery**: Doorstep delivery dispatched through Borzo or Shadowfax (or an in-house rider), with order-status tracking. Porter is retired; its adapter serves legacy orders only.
+  1. **🛵 Delivery**: Doorstep delivery dispatched through Borzo or Shadowfax (or an in-house rider), with order-status tracking. Porter is retired; it participates only when explicitly re-armed (`PORTER_ENABLED="true"` restores full dispatch, with no history-only mode).
   2. **🛍️ Takeaway**: Store pickup with counter ETA, pickup notifications, and the real order reference (`orderNumber` / `shortCode`) for counter collection. No pickup PIN is generated or displayed.
   3. **🍽️ Dine-In**: Seamless in-store dining order routed to kitchen POS without table selection friction.
 
@@ -32,5 +32,5 @@
 - **Serverless Backend**: Firebase Cloud Functions v2 (TypeScript in `/functions`).
 - **POS Bridge**: Petpooja API (Hourly menu ingestion & payment-confirmed KOT push).
 - **Payment Gateway**: Razorpay PG with server-verified webhooks and auto-refunds. Razorpay Route, linked accounts and per-order royalty splits are retired (owner decision 2026-11-30); franchise settlement is a month-end manual statement.
-- **Logistics**: Borzo and Shadowfax APIs (courier quotes & dispatch) plus in-house riders. Porter is retired (legacy adapter only).
+- **Logistics**: Borzo and Shadowfax APIs (courier quotes & dispatch) plus in-house riders. Porter is retired; it participates only when explicitly re-armed (`PORTER_ENABLED="true"` restores full dispatch, with no history-only mode).
 - **Push Notifications**: Firebase Cloud Messaging (FCM) + Loud POS Audio alarms.

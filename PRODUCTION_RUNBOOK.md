@@ -451,6 +451,14 @@ make private via `gh repo edit <name> --visibility private` if desired.
 Every lane runs a credential-free guard job before any secret-bearing step.
 None of them relies on the `.firebaserc` default.
 
+**Env scope of the functions lanes:** they write only the Razorpay/OTP/Petpooja set
+(plus alert webhooks) into `functions/.env`; they do **not** propagate
+Borzo/Shadowfax env, so dispatch stays unconfigured and fails closed there. The
+full dispatch-enabled launch path is
+`node scripts/release/production-rollout.mjs` with
+`functions/.env.burgonomics-prod` as the complete profile (see
+`PRODUCTION_LAUNCH_INPUTS.md`).
+
 ## 8. Debugging rules (why fallbacks were removed)
 
 - Production never shows fake data: seed catalogs/orders/tickets/stats are dev-only.
@@ -606,7 +614,9 @@ Production lane notes: a CI checkout has no `functions/.env` (§2a), so the lane
 writes one from the gated secrets (`BURGONOMICS_ENV=production`,
 `FIREBASE_PROJECT_ID=burgonomics-prod`, the Razorpay trio) before deploying —
 extend that block with further production-environment secrets as needed, never
-with fixture/mock values. The lane ends with `GET /api/health` on
+with fixture/mock values. Borzo/Shadowfax are deliberately not propagated by
+these lanes: the full dispatch-enabled launch uses
+`scripts/release/production-rollout.mjs` with `functions/.env.burgonomics-prod`. The lane ends with `GET /api/health` on
 `asia-south1-burgonomics-prod`. Staging ends with the same check on
 `burgonomics-7faa8`. The config split is unchanged: `firebase.json` is
 production-only (VPC connector), `firebase.staging.json` is staging-only.

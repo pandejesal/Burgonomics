@@ -12,8 +12,8 @@
  *
  *   PLAN (read-only, DEFAULT):
  *     node scripts/backfill/dist/seedFirstAdmin.js \
- *       --uid <firebaseAuthUid> --email pandejesal@gmail.com \
- *       --phone "+91 9106515036" --outlets ./outlets.json [--project burgonomics-prod]
+ *       --uid <firebaseAuthUid> --email <owner email from secure store> \
+ *       --phone "<E.164 owner phone from secure store>" --outlets ./outlets.json [--project burgonomics-prod]
  *
  *   APPLY (writes; both switches required):
  *     SEED_ADMIN_CONFIRM=yes node scripts/backfill/dist/seedFirstAdmin.js \
@@ -148,7 +148,7 @@ export function normalizePhone(raw: string): string {
   const compact = raw.trim().replace(/[\s()-]/g, "");
   if (!/^\+[1-9]\d{7,14}$/.test(compact)) {
     throw new SeedAdminError(
-      "Refusing: --phone must be E.164 (+country code, digits only), e.g. '+91 9106515036'",
+      "Refusing: --phone must be E.164 (+country code, digits only), e.g. '+91 0000000000'",
       "INVALID_PHONE"
     );
   }

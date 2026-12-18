@@ -14,7 +14,8 @@ credential, and never overwrites an existing admin or staff profile.
 The brand owner must sign in to the app once so a Firebase Auth account exists:
 
 1. Firebase console → **Authentication → Users**.
-2. Find `pandejesal@gmail.com` (phone `+91 9106515036`).
+2. Find the owner's account (email and phone are held in the owner-controlled
+   secure store and are not reproduced here).
 3. Copy the **UID** column value. That string is `--uid`; it is not the email.
 
 Do not paste the UID into a ticket, a commit or a log file. If the account is
@@ -77,8 +78,8 @@ Inputs may also come from the environment (CLI wins):
 
 ```bash
 SEED_ADMIN_CONFIRM=yes npm --prefix functions run backfill:seed-admin -- \
-  --uid "<firebaseAuthUid>" --email pandejesal@gmail.com \
-  --phone "+91 9106515036" --outlets ./outlets.json \
+  --uid "<firebaseAuthUid>" --email "<owner email from secure store>" \
+  --phone "<E.164 owner phone from secure store>" --outlets ./outlets.json \
   --project burgonomics-prod --apply
 ```
 
@@ -105,7 +106,7 @@ Delete `scripts/backfill/dist/` when done.
 | `users/{uid}` | `active: true` | `isAccountActive` (`requireRole`) and `staffActive()` in `firestore.rules`; missing means suspended |
 | | `role`, `branchIds` | `setUserCustomClaims` mirrors the same scope into the staff profile |
 | | `isStaff`, `isBrandAdmin` | same canonical profile shape written by `setUserCustomClaims` for every invited operator |
-| | `email`, `phone` | operator profile; phone normalised to E.164 (`+919106515036`) |
+| | `email`, `phone` | operator profile; phone normalised to E.164 (e.g. `+910000000000`) |
 | | `createdAt`, `updatedAt` | provisioning timestamps |
 
 Deliberately omitted: `cityIds` (only `regional_manager` scope), `branchId` /

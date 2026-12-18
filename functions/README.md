@@ -112,8 +112,9 @@ OTP_HMAC_SECRET=<openssl rand -hex 32>   # set BEFORE first deploy; rotating the
 PETPOOJA_APP_KEY=xxxxxxxx
 PETPOOJA_APP_SECRET=xxxxxxxx
 PETPOOJA_ACCESS_TOKEN=xxxxxxxx
-# Porter is retired (2026-10-22): leave these unset; the adapter only serves
-# legacy orders and direct quote/book calls fail closed with 409 PORTER_RETIRED.
+# Porter is retired (2026-10-22): leave these unset. It participates only when
+# explicitly re-armed (PORTER_ENABLED="true" restores full dispatch; there is no
+# history-only mode); otherwise quote/book calls fail closed with 409 PORTER_RETIRED.
 PORTER_API_KEY=prt_live_xxxxxxxx
 PORTER_CUSTOMER_ID=cust_xxxxxxxx
 PORTER_WEBHOOK_SECRET=prt_whsec_xxxxxxxx
@@ -204,6 +205,12 @@ npx firebase-tools deploy --config firebase.staging.json --project burgonomics-7
 ```
 
 The approval-gated lanes (`deploy-production.yml` / `deploy-staging.yml`) are the normal
-path. See [RELEASE_AND_INTEGRATION_GUIDE.md](../RELEASE_AND_INTEGRATION_GUIDE.md) and
+path for Petpooja/rules-scoped deploys: they gate and write only the
+Razorpay/OTP/Petpooja set (plus alert webhooks) into `functions/.env` and do **not**
+propagate Borzo/Shadowfax env, so dispatch stays unconfigured and fails closed there.
+For a full dispatch-enabled launch, use
+`node scripts/release/production-rollout.mjs` with `functions/.env.burgonomics-prod`
+as the complete profile (see [PRODUCTION_LAUNCH_INPUTS.md](../PRODUCTION_LAUNCH_INPUTS.md)).
+See [RELEASE_AND_INTEGRATION_GUIDE.md](../RELEASE_AND_INTEGRATION_GUIDE.md) and
 [PRODUCTION_RUNBOOK.md](../PRODUCTION_RUNBOOK.md) §7a.
 

@@ -6,7 +6,7 @@ Reference session: openCode `ses_dda52fb68ffe8q5bA4Z4vU1f7z` "Triple-verify rele
 diff on `main` (see §3). Live integrations remain gated on vendor/owner inputs by design
 (fail-closed in production code) — nothing below claims a live proof that does not exist.
 
-Mail was read in Brave via the browse MCP, account `pandejesal@gmail.com`, 2026-12-10.
+Mail was read in Brave via the browse MCP, from the owner-controlled Google account (address held in the secure store, not reproduced here), 2026-12-10.
 **Nothing was sent.** Five drafts were created in Gmail Drafts (see §2) for human review.
 Note: two vendor emails contain passwords in their bodies (Petpooja sandbox invite,
 Borzo confirmations). Values are deliberately **not reproduced** here.
@@ -62,8 +62,9 @@ owner input — that is the one remaining Petpooja blocker besides the productio
 
 ### Razorpay — no mail at all
 - Zero matches for `Razorpay` / `from:razorpay.com` in this Gmail. TEST mode is
-  verified in staging (payment → order, `RELEASE_STATUS_2026-12-09.md`); LIVE keys,
-  KYC, Route linked accounts are company-owned inputs.
+  verified in staging (payment → order, `RELEASE_STATUS_2026-12-09.md`); LIVE keys
+  and KYC are company-owned inputs. Razorpay Route / linked accounts are retired
+  (owner decision 2026-11-30) and must not be requested.
 
 ### Porter — no mail; integration retired in code
 - Zero matches. Per CEO timeline, Porter is dormant/retired unless re-armed.
@@ -81,7 +82,7 @@ Drafts folder shows **5 drafts**, all created this session:
 | 1 | malvi.vaghela@petpooja.com (Cc Ajay, Shivam, Jatan) | Re: Burgonomics [135148] … production setup: static IP 34.180.60.7 | Acknowledges 2 Dec answers (Bearer/all outlets, no callback IDs, sandbox approved); supplies the now-verified static IP for whitelisting; restates planned production endpoints; flags numeric outlet IDs still pending owner. **Before sending: confirm owner agrees to share the IP now; numeric IDs follow separately.** |
 | 2 | api.in@borzodelivery.com | Fourth follow-up: Production API access for Burgonomics | 4th chase after 1/7/26 Nov silence: production enablement on company cabinet, Callback Secret Key + callback types, Rajkot/Ayodhya coverage, prepaid billing, secure credential channel. |
 | 3 | hello@shadowfax.in (Cc website.queries@shadowfax.in) | Re: #VJSF-1005282 — business details for Hyperlocal onboarding | Supplies the details their ticket asked for (Panchtatva Foods, Ahmedabad 380015, city list, prepaid/no-cash model); asks for onboarding contact, staging token + client_code process, callback auth contract, IP-whitelist handling for GCP, rate card. **Verify `hello@` address before sending (thread shows display name "hello").** |
-| 4 | support@razorpay.com | Burgonomics … live KYC, Route and production readiness | Asks for live-activation checklist/timeline, Route linked-account process, webhook event set, confirmation of the 2.36% blended-rate record, RazorpayX prerequisites. **Verify address/dashboard route before sending; KYC itself is a company action.** |
+| 4 | support@razorpay.com | Burgonomics … live KYC and production readiness | Asks for live-activation checklist/timeline, webhook event set, confirmation of the 2.36% blended-rate record, RazorpayX prerequisites. **Drop any Route linked-account ask before sending: Route is retired (2026-11-30). Verify address/dashboard route before sending; KYC itself is a company action.** |
 | 5 | help@porter.in | Burgonomics — Enterprise API onboarding enquiry | **Conditional** — draft body is marked "send only if Porter is re-armed" (currently retired in code). Delete the marker only on a CEO decision. |
 
 Full draft bodies are in Gmail Drafts (and summarised above); they deliberately ask
@@ -117,7 +118,8 @@ six functions files + changelog line on a `fix/…` branch per repo git policy).
 1. **Petpooja:** numeric production restaurant IDs per outlet (owner) → then send
    with draft #1 follow-up; production deploy; whitelisting of `34.180.60.7`
    confirmation; one-time-link token exchange after header format confirmed.
-2. **Razorpay:** company KYC → live keys; Route linked accounts per outlet.
+2. **Razorpay:** company KYC → live keys. Route linked accounts are retired
+   (2026-11-30) and are not an input.
 3. **Borzo:** company cabinet + production enablement reply (draft #2); Callback
    Secret Key + callback URL registration **after** production deploy.
 4. **Shadowfax:** human onboarding reply with token/`client_code`/callback contract

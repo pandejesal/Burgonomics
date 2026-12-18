@@ -132,6 +132,49 @@ test("REGRESSION: a current loyalty claim in a reference spec is rejected", () =
 });
 
 /**
+ * W12-R7-F2: the pickup PIN is retired. Takeaway/dine-in counter collection
+ * uses the real order reference (`orderNumber` / `shortCode`); the only
+ * 4-digit secret is the DELIVERY handover OTP. A spec, factory-config or
+ * stage-contract line may name the pickup PIN only beside a retirement note.
+ */
+const PICKUP_PIN_DOCS = [
+  "references/ui_ux_spec.md",
+  "references/firestore_schema.md",
+  "references/demo_presentation_script.md",
+  "_config/project_context.md",
+  "_config/design_system.md",
+  "stages/05_orders/CONTEXT.md",
+  "stages/08_menu/output/launch-handoff-20261028/07-EVIDENCE-AND-WORKSPACE.md",
+];
+const PICKUP_PIN_RETIREMENT =
+  /\b(retired|retirement|obsolete|superseded|no longer|legacy|historical|do not|never|no|not)\b|PIN-free/i;
+
+function pickupPinProblems(name, text) {
+  const problems = [];
+  text.split(/\r?\n/).forEach((line, index) => {
+    if (!/pickup[\s-]*(?:security\s*)?PIN|pickupPin/i.test(line)) return;
+    if (PICKUP_PIN_RETIREMENT.test(line)) return;
+    problems.push(`${name}:${index + 1} prescribes a pickup PIN: ${line.trim().slice(0, 140)}`);
+  });
+  return problems;
+}
+
+test("the retired pickup PIN is never prescribed as current", () => {
+  const problems = PICKUP_PIN_DOCS.flatMap((doc) => pickupPinProblems(doc, read(doc)));
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+test("REGRESSION: a current pickup-PIN requirement is rejected", () => {
+  const stale =
+    "2. **Takeaway**: Store pickup with 4-digit pickup security PIN and ready-for-pickup notifications.";
+  assert.equal(pickupPinProblems("references/fixture.md", stale).length, 1);
+  assert.deepEqual(
+    pickupPinProblems("references/fixture.md", "- No pickup PIN is generated or displayed."),
+    [],
+  );
+});
+
+/**
  * W9-R7-F9: the resolved-items table in `references/known_issues.md` still said
  * `requireRole` supported "6-tier roles" (the canonical custom-claim set is 8
  * exact role strings), still enforced a "loyalty cap" and "coins", and still

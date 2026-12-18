@@ -47,9 +47,10 @@ npm test --prefix shared
 # Firebase Cloud Functions backend
 npm test --prefix functions
 npm run build --prefix functions
-# Customer app (sibling checkout)
+# Customer app (sibling checkout): the local gate is the staging build + boot budget
 npm test --prefix burgonomics-foundation-core
-npm run build:mobile --prefix burgonomics-foundation-core
+npm run build:mobile:staging --prefix burgonomics-foundation-core
+npm run test:budget:mobile --prefix burgonomics-foundation-core
 # Partner app (sibling checkout): the full web-job gate
 npm run typecheck --prefix burgonomics-partner
 npm run typecheck:config --prefix burgonomics-partner
@@ -57,7 +58,8 @@ npm run typecheck:test-harness --prefix burgonomics-partner
 npm run typecheck:new-tests --prefix burgonomics-partner
 npm run lint --prefix burgonomics-partner
 npm test --prefix burgonomics-partner
-npm run build --prefix burgonomics-partner
+npm run build:staging --prefix burgonomics-partner
+npm run check:budget --prefix burgonomics-partner
 ```
 - Assert status transitions strictly follow `references/order_flow.md`.
 - Verify Petpooja payload mappings and idempotency keys; there is no Porter fallback

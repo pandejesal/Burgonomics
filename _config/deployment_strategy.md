@@ -68,7 +68,7 @@ The config split is pinned by `npm run test:deploy-config` (`scripts/firebase-de
 | `RAZORPAY_KEY_SECRET` | `functions/.env` | Razorpay Secret Key for HMAC verification |
 | `PETPOOJA_APP_KEY` | `functions/.env` | Petpooja API Key |
 | `PETPOOJA_APP_SECRET` | `functions/.env` | Petpooja API Secret |
-| `PORTER_API_KEY` | `functions/.env` | Porter Logistics API Key (retired lane; the adapter is kept for legacy orders only) |
+| `PORTER_API_KEY` | `functions/.env` | Porter Logistics API Key (retired; participates only when explicitly re-armed with `PORTER_ENABLED="true"` — full dispatch, no history-only mode) |
 | `BORZO_API_KEY` | `functions/.env` | Borzo dispatch API key |
 | `BORZO_WEBHOOK_SECRET` | `functions/.env` | Borzo webhook signature secret |
 | `SHADOWFAX_API_KEY` | `functions/.env` | Shadowfax dispatch API key |
