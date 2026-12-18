@@ -76,6 +76,58 @@ const RECOVERABLE_STATES: ReadonlySet<CaptureFulfillmentState> = new Set([
 const SCAN_CURSOR_DOC = "capture-recovery-cursors";
 
 /**
+ * W8-R6-F2 (P2) — a scan read failure used to call `captureErrorSnapshot` with
+ * `severity: "high"` and NO snapshot id. Every tick therefore minted a fresh
+ * random `err_<ts>_<rand>` doc and paged the developer channel: five lanes every
+ * five minutes, for ever, for one persistent index/rules fault.
+ *
+ * The classification mirrors `petpooja.scheduler.captureScanFaultSnapshot`:
+ *  - PERMANENT (`PERMANENT_GUARD_READ_CODES`: INVALID_ARGUMENT / PERMISSION_DENIED
+ *    / FAILED_PRECONDITION / UNAUTHENTICATED) — no retry can fix it, so it is
+ *    raised at HIGH with a DETERMINISTIC id per lane. One fault = one document,
+ *    however many ticks it lasts.
+ *  - TRANSIENT / unknown — log-only. A blip must not page, and a doc per tick
+ *    would be noise rather than signal; the lane resumes from its untouched
+ *    cursor on the next tick.
+ */
+async function reportScanFault(args: {
+  lane: string;
+  subject: string;
+  err: any;
+}): Promise<void> {
+  const fault = guardReadFaultOf(args.err);
+  if (fault.kind !== "permanent") {
+    console.warn(
+      `[Capture Recovery] ${args.subject} failed transiently for lane ${args.lane} ` +
+        `(code ${fault.code ?? "unknown"}) — lane skipped this tick, cursor untouched, ` +
+        `retried next tick (no snapshot for a transient fault):`,
+      args.err?.message || args.err
+    );
+    return;
+  }
+  await captureErrorSnapshot(
+    {
+      source: "payments",
+      severity: "high",
+      message:
+        `Capture-fulfilment recovery scan failed PERMANENTLY for lane ${args.lane} ` +
+        `(Firestore code ${fault.code ?? "unknown"}) — that lane cannot be scanned until ` +
+        `the deployment fault (index/rules/credentials) is fixed`,
+      errorStack: args.err?.stack,
+      context: {
+        errorCode: fault.code,
+        errorClass: fault.kind,
+        lane: args.lane,
+        unreadable: args.subject,
+      },
+    },
+    // One deterministic document per lane: the same broken index on every tick
+    // must not page again (and again).
+    { snapshotId: `capture_recovery_scan_perm_${args.lane}` }
+  ).catch(() => undefined);
+}
+
+/**
  * Reads ONE keyset page for a lane, and persists the new cursor.
  *
  * The cursor is the last document ID seen (a STRING), paged with
@@ -88,8 +140,8 @@ const SCAN_CURSOR_DOC = "capture-recovery-cursors";
  * RESET, never coerced into a document id: coercing it would page from a bogus
  * boundary and silently skip real rows.
  *
- * Returns null when the lane could not be read (already alarmed); the caller
- * skips only that lane.
+ * Returns null when the lane could not be read (a permanent fault is alarmed
+ * once per lane, a transient one is log-only); the caller skips only that lane.
  */
 async function readScanPage(state: string, _nowMs: number): Promise<any[] | null> {
   const lastId = await readScanCursor(state);
@@ -116,12 +168,11 @@ async function readScanPage(state: string, _nowMs: number): Promise<any[] | null
     // forever and hide the starvation this paging exists to prevent. Alarm and
     // skip the lane for this tick; the cursor is untouched so the next tick
     // resumes exactly where this one would have.
-    await captureErrorSnapshot({
-      source: "payments",
-      severity: "high",
-      message: `Capture-fulfilment recovery scan failed for state ${state} — that lane is skipped this tick`,
-      errorStack: err?.stack,
-    }).catch(() => undefined);
+    await reportScanFault({
+      lane: state,
+      subject: `the capture recovery scan for state ${state}`,
+      err,
+    });
     return null;
   }
 }
@@ -138,7 +189,8 @@ const PENDING_FOLLOWUP_LANE = "pending_followups";
  * re-read every tick, so a page full of permanently pending cases (backing off,
  * or a broken channel) starved every later follow-up forever. Keyset paging
  * advances past them; a short page resets the cursor for the next tick.
- * Returns null on a read failure (already alarmed); the caller skips this tick.
+ * Returns null on a read failure (permanent faults are alarmed once per lane,
+ * transient ones are log-only); the caller skips this tick.
  */
 async function readPendingFollowUpPage(): Promise<any[] | null> {
   const lastId = await readScanCursor(PENDING_FOLLOWUP_LANE);
@@ -161,12 +213,11 @@ async function readPendingFollowUpPage(): Promise<any[] | null> {
 
     return found;
   } catch (err: any) {
-    await captureErrorSnapshot({
-      source: "payments",
-      severity: "high",
-      message: `Capture-fulfilment recovery pending follow-up scan failed — that lane is skipped this tick`,
-      errorStack: err?.stack,
-    }).catch(() => undefined);
+    await reportScanFault({
+      lane: PENDING_FOLLOWUP_LANE,
+      subject: "the capture recovery pending follow-up scan",
+      err,
+    });
     return null;
   }
 }
@@ -469,6 +520,39 @@ async function clearRefundedCaptureStall(orderId: string): Promise<void> {
       err?.message || err
     );
   }
+}
+
+/**
+ * W8-R6-F1 (P3) — the REUSABLE retirement of the OPS side of a capture whose
+ * nested gate is already `refunded`.
+ *
+ * W7-R6-F3 taught the SWEEP's refunded branch to stand this down, but the lane
+ * that CREATES most of these rows — the automatic late-capture refund — writes
+ * its terminal `refunded` gate itself (`lateCaptureRefund.clearLateCaptureRefundRetryLane`)
+ * and never goes through the sweep. The sweep only scans the recoverable lanes
+ * (`refund_failed`/`refund_pending`/`refund_exhausted`/`checking`/`fulfillable`),
+ * so a mirror already at `refunded` is never re-read: the parked
+ * `ump_gate_*` case kept `status: needs_review` with a live escalation alert and
+ * the order kept its `captureStall` counter for money that had already gone
+ * back. Both producer and consumer now call THIS helper, so a retirement rule
+ * cannot drift between them.
+ *
+ * Both halves are best-effort and idempotent (never throw):
+ *  - the CASE is settled through `markCaseRefundedExternally`, only while it is
+ *    an OPEN `needs_review` case (a staff verdict stands; a delivered alert is
+ *    left in place, a pending one is superseded);
+ *  - the STALL counter is nulled from a fresh transactional read (a blind merge
+ *    could erase a newer stall recorded by a concurrent channel).
+ * A replay writes nothing new: a settled case is not `needs_review` and an
+ * absent stall is not rewritten.
+ */
+export async function retireRefundedCaptureOpsState(
+  orderId: string,
+  paymentId: string
+): Promise<void> {
+  if (!orderId || !paymentId) return;
+  await retireRefundedOpCase(orderId, paymentId);
+  await clearRefundedCaptureStall(orderId);
 }
 
 /**
@@ -2034,8 +2118,11 @@ export async function recoverStuckCaptureFulfilments(
         // that had already been returned. A delivered alert is left in place;
         // a pending one is superseded. Both calls are best-effort and idempotent
         // — a replay writes nothing new.
-        await retireRefundedOpCase(orderId, paymentId);
-        await clearRefundedCaptureStall(orderId);
+        //
+        // W8-R6-F1: the same retirement is now EXPORTED and called by the
+        // late-capture refund producer itself, because it writes its terminal
+        // `refunded` mirror directly and such a row never re-enters this scan.
+        await retireRefundedCaptureOpsState(orderId, paymentId);
         continue;
       }
 

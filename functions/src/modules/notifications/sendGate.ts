@@ -15,6 +15,7 @@ import {
 } from "./registry";
 import {
   MARKETING_CONSENT_PURPOSE,
+  blocksSend,
   readConsentDecision,
 } from "../consent/consentGate";
 
@@ -308,7 +309,9 @@ export async function resolveSend(request: SendRequest): Promise<ApprovedSend> {
     (purpose === "offers" || purpose === "announcements")
   ) {
     const decision = await readConsentDecision(recipientUid, MARKETING_CONSENT_PURPOSE);
-    if (decision === "withdrawn") {
+    // W8-R5-F3: ONE rule (`blocksSend`) decides what a recorded decision means;
+    // this call site must never re-implement it inline.
+    if (blocksSend(decision)) {
       const message =
         "notification send blocked: the recipient withdrew marketing consent (consent_state)";
       await quarantineSendFailure({

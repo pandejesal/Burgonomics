@@ -5113,8 +5113,15 @@ export interface PetpoojaUnmatchedReadOptions {
  * permanently invisible. Every park now stamps a top-level `receivedAtMs`, so
  * the read orders by `receivedAtMs` DESC and walks bounded keyset pages until
  * the requested window is full. Legacy rows (parked before the field existed)
- * are EXCLUDED by that ordered query, so one bounded unordered sweep still
- * returns them, sorted last rather than dropped.
+ * are EXCLUDED by that ordered query, so a separate sweep returns them, sorted
+ * last rather than dropped.
+ *
+ * W8-R6-F4 (P3): that legacy sweep is ALSO keyset-paged now, over document-id
+ * order with a persisted cursor (see `readUnmatchedLegacyCursor`). A single
+ * bounded unordered read could only ever see an arbitrary id-ordered head, so
+ * once enough newer-by-id documents existed every legacy row beyond ~200 was
+ * unreachable for ever. The cursor walks the whole collection across ticks and
+ * resets on a short page.
  */
 export async function listUnmatchedPetpoojaOrders(
   limit: number = 50,
@@ -5158,6 +5165,62 @@ const UNMATCHED_READ_MAX_PAGES = 5;
 
 /** Bounded sweep window for rows parked before `receivedAtMs` existed. */
 const UNMATCHED_LEGACY_SCAN_MAX = 200;
+
+/**
+ * Persisted keyset cursor for the LEGACY sweep, one per collection.
+ *
+ * W8-R6-F4 (P3): the legacy sweep was a single unordered `.limit(200)`. Park doc
+ * ids are deterministic hashes, so that window was an ARBITRARY id-ordered
+ * slice: once ~200 newer-by-id documents existed, every legacy row (no
+ * `receivedAtMs`, hence invisible to the ordered query) beyond that head was
+ * unreachable — permanently, no matter how many ticks ran. The cursor walks the
+ * collection in document-id order across ticks: a full page advances the
+ * cursor, a short page means the whole collection was visited and the cursor
+ * RESETS for the next tick. One fault can therefore never pin the sweep to the
+ * same head: every document — legacy or not — is reachable within a bounded
+ * number of ticks, and the `receivedAtMs` filter still decides which rows this
+ * sweep contributes.
+ */
+const UNMATCHED_LEGACY_CURSOR_LOCK_COLLECTION = "scheduler_locks";
+const UNMATCHED_LEGACY_CURSOR_PREFIX = "petpooja-86ing-legacy-cursor-";
+
+async function readUnmatchedLegacyCursor(collectionName: string): Promise<string> {
+  try {
+    const snap = await db
+      .collection(UNMATCHED_LEGACY_CURSOR_LOCK_COLLECTION)
+      .doc(`${UNMATCHED_LEGACY_CURSOR_PREFIX}${collectionName}`)
+      .get();
+    const value = snap?.exists ? (snap.data() as any)?.cursorId : undefined;
+    return typeof value === "string" && value.length > 0 ? value : "";
+  } catch {
+    // A missing/corrupt cursor only means "start from the beginning": the read
+    // is idempotent and a replay can never skip a row.
+    return "";
+  }
+}
+
+async function writeUnmatchedLegacyCursor(
+  collectionName: string,
+  cursorId: string,
+): Promise<void> {
+  try {
+    await db
+      .collection(UNMATCHED_LEGACY_CURSOR_LOCK_COLLECTION)
+      .doc(`${UNMATCHED_LEGACY_CURSOR_PREFIX}${collectionName}`)
+      .set(
+        {
+          cursorId: typeof cursorId === "string" ? cursorId : "",
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true },
+      );
+  } catch (err: any) {
+    console.warn(
+      `[Petpooja 86ing] legacy review cursor write failed for ${collectionName}:`,
+      err?.message || err,
+    );
+  }
+}
 
 function boundedUnmatchedLimit(limit: number): number {
   return Number.isFinite(limit)
@@ -5274,29 +5337,72 @@ async function readUnmatchedRows(
 
   // ── LEGACY SWEEP ──────────────────────────────────────────────────────────
   // Firestore EXCLUDES documents missing the `orderBy` field, so rows parked
-  // before `receivedAtMs` existed would vanish entirely. One bounded unordered
-  // scan keeps them visible; they carry no ordering key and sort last.
+  // before `receivedAtMs` existed would vanish entirely. This sweep reads the
+  // collection in DOCUMENT-ID order (the default order, no field required) with
+  // a PERSISTED keyset cursor, so every legacy row is reachable across ticks
+  // rather than only those that happen to sort inside an arbitrary id-ordered
+  // head (see `readUnmatchedLegacyCursor`). Rows that already carry
+  // `receivedAtMs` are skipped here; they arrive through the ordered read.
   if (!windowFull()) {
+    const scanSize = Math.min(Math.max(bounded, 50), UNMATCHED_LEGACY_SCAN_MAX);
+    const legacyRows = (docs: any[]): void =>
+      remember(
+        docs.filter((doc: any) => {
+          const data = (typeof doc?.data === "function" ? doc.data() : undefined) || {};
+          const raw = data?.receivedAtMs;
+          return !(typeof raw === "number" && Number.isFinite(raw));
+        }),
+      );
+    let keysetServed = false;
     try {
-      let query: any = db.collection(collectionName);
-      const scanSize = Math.min(Math.max(bounded, 50), UNMATCHED_LEGACY_SCAN_MAX);
-      if (typeof query.limit === "function") query = query.limit(scanSize);
-      if (query && typeof query.get === "function") {
+      const collection: any = db.collection(collectionName);
+      const cursorSurface =
+        typeof collection?.get === "function" &&
+        typeof collection?.limit === "function" &&
+        typeof collection?.startAfter === "function";
+      if (cursorSurface) {
+        const lastId = await readUnmatchedLegacyCursor(collectionName);
+        let query: any = collection;
+        if (lastId) {
+          // Default document-id order: the cursor is the document NAME, so a
+          // reference (or its id on a double without `doc()`) positions it.
+          query =
+            typeof collection.doc === "function"
+              ? query.startAfter(collection.doc(lastId))
+              : query.startAfter(lastId);
+        }
+        query = query.limit(scanSize);
         const snap = await query.get();
+        keysetServed = true;
         const docs = Array.isArray(snap?.docs) ? snap.docs : [];
-        remember(
-          docs.filter((doc: any) => {
-            const data = (typeof doc?.data === "function" ? doc.data() : undefined) || {};
-            const raw = data?.receivedAtMs;
-            return !(typeof raw === "number" && Number.isFinite(raw));
-          }),
-        );
+        legacyRows(docs);
+        // A short page reached the end: wrap to the beginning next tick. A full
+        // page persists the last id so the next tick continues PAST it.
+        const nextId = docs.length < scanSize ? "" : String(docs[docs.length - 1]?.id ?? "");
+        await writeUnmatchedLegacyCursor(collectionName, nextId);
       }
     } catch (err: any) {
       console.warn(
         `[Petpooja 86ing] legacy review sweep failed for ${collectionName}:`,
         err?.message || err,
       );
+    }
+    if (!keysetServed) {
+      // Backend/test double without the cursor surface: the historical bounded
+      // read, still filtered to rows the ordered query cannot return.
+      try {
+        let query: any = db.collection(collectionName);
+        if (typeof query.limit === "function") query = query.limit(scanSize);
+        if (query && typeof query.get === "function") {
+          const snap = await query.get();
+          legacyRows(Array.isArray(snap?.docs) ? snap.docs : []);
+        }
+      } catch (err: any) {
+        console.warn(
+          `[Petpooja 86ing] legacy review sweep failed for ${collectionName}:`,
+          err?.message || err,
+        );
+      }
     }
   }
 

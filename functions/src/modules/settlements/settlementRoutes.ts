@@ -48,7 +48,21 @@ export async function settlementCaller(user: AuthenticatedRequest["user"]): Prom
   // inactive profile grants nothing, whatever the token claims say.
   if (!(await isAccountActive(user.uid))) return null;
   const token = user as any;
-  const staff = (await db.collection("admins").doc(user.uid).get()).data();
+  // W8-R5-F4: an unreadable registry is NOT "no role" only by accident — it
+  // used to throw out of the route as a 500, i.e. an unauthenticated-looking
+  // server fault instead of a denial. Read it defensively: a datastore fault
+  // denies the role (the caller below carries no role → 403), exactly like a
+  // missing registry row.
+  let staff: any = null;
+  try {
+    const snap = await db.collection("admins").doc(user.uid).get();
+    staff = typeof snap?.data === "function" ? snap.data() : null;
+  } catch {
+    console.warn(
+      "[settlements] admin registry read failed — refusing the settlement role (fail closed)"
+    );
+    staff = null;
+  }
   // §9: the registry is the AUTHORITY for role/scope, the token is only an
   // identity. A demoted owner loses generate/mark-paid/resolve immediately
   // instead of when its token refreshes, and a stale brand claim cannot grant a

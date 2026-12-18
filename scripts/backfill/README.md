@@ -143,3 +143,42 @@ AND `BACKFILL_PROD_CONFIRM=yes`; any other project id is refused before a
 Firebase app or client is created. The CLI uses the named app
 `admin-stores-pii-backfill-<project>`, never the default app. Do NOT run this
 against production without reviewing the plan output first.
+
+## Retired capture refunds: ops side (`retireRefundedCaptureOps.ts`)
+
+One-off, reviewed pass for captured refunds made BEFORE W8-R6-F1. The live
+`captureRecovery.retireRefundedCaptureOpsState` helper (called by the recovery
+sweep AND by the automatic late-capture refund producer) settles a parked
+`unmatched_payments/ump_gate_<payment>` case as `refunded_externally` (a
+delivered alert is kept, a pending one is superseded) and clears the order's
+`captureStall` counter. Rows written before that fix keep an open `needs_review`
+case and/or a stall counter for money that is already back with the customer;
+the sweep never re-reads them because their mirror is already `refunded`.
+
+The tool scans `orders` where `captureFulfillmentState == "refunded"`, re-checks
+that the NESTED gate is `refunded` (the live helper's fresh-read guard), and
+performs exactly the same two writes. A case a human already settled
+(`resolved`/`ignored`/...) is never rewritten, and nothing touches money, the
+order lifecycle or the gateway.
+
+Compile once from `functions/` (as above for the other TypeScript backfills),
+then:
+
+```bash
+# Dry run (default): per-row receipt printed, zero writes.
+STAGING_BACKFILL_CONFIRM=yes BACKFIRE_PROJECT=burgonomics-7faa8 \
+  BACKFILL_MODE=plan npm --prefix functions run backfill:capture-ops
+
+# Reviewed apply (writes the receipt - the rollback source - after the run).
+STAGING_BACKFILL_CONFIRM=yes BACKFIRE_PROJECT=burgonomics-7faa8 \
+  BACKFILL_MODE=apply BACKFILL_RECEIPT_PATH=./capture-ops-receipt.json \
+  npm --prefix functions run backfill:capture-ops -- --apply
+
+# Rollback: restores ONLY captureStall / the case fields from the receipt.
+STAGING_BACKFILL_CONFIRM=yes BACKFIRE_PROJECT=burgonomics-7faa8 \
+  BACKFILL_MODE=rollback BACKFILL_ROLLBACK=./capture-ops-receipt.json \
+  npm --prefix functions run backfill:capture-ops
+```
+
+Review the dry-run `skipped` counts before an apply: a large `case_unreadable`
+count means a permissions/rules problem, not an empty backlog.

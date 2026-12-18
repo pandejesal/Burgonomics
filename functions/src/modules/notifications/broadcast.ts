@@ -19,6 +19,7 @@ import {
 import { TRUSTED_SERVER_ACTOR } from "./sendGate";
 import {
   MARKETING_CONSENT_PURPOSE,
+  blocksSend,
   loadConsentDecisions,
   type ConsentDecision,
 } from "../consent/consentGate";
@@ -284,7 +285,7 @@ export async function broadcastToDevices(
     );
     if (!resolved.canonical) legacyUnresolved += 1;
     const consentWithdrawn =
-      !!device.uid && consentByUid.get(device.uid) === "withdrawn";
+      !!device.uid && blocksSend(consentByUid.get(device.uid) ?? "absent");
     if (consentWithdrawn) {
       consentSuppressedCount += 1;
       suppressedCount += 1;

@@ -1152,6 +1152,24 @@ export interface MarkSettlementPaidInput {
   now?: number;
 }
 
+/**
+ * W8-R5-F2: a bank reference is typed by a human and echoed by the bank, so
+ * case, inner spacing and surrounding padding do not make it a DIFFERENT
+ * payment. Two rows that normalise to the same key are the same money.
+ */
+export function normalisePaymentReference(value: unknown): string {
+  return String(value ?? "")
+    .trim()
+    .replace(/\s+/g, " ")
+    .toUpperCase();
+}
+
+/** `ms` → `YYYY-MM-DD` at Asia/Kolkata, used in operator-facing refusals. */
+export function istDateKey(ms: number): string {
+  if (!Number.isFinite(ms)) return "an unknown date";
+  return new Date(ms + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
+
 /** `YYYY-MM-DD` in Asia/Kolkata → epoch ms at 00:00 IST, or NaN. */
 export function istDateToMs(value: string): number {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value || "").trim());
@@ -1316,14 +1334,42 @@ export async function markSettlementPaid(
         ? ledgerData.payments
         : [];
       const payments = Array.isArray(current.payments) ? [...current.payments] : [];
+      // Replay identity is (normalised reference, paid date): a retyped
+      // reference in a different case or with different spacing is the SAME
+      // payment, and re-posting it must not add a second row.
+      const referenceKey = normalisePaymentReference(reference);
       const already = ledgerPayments.find(
-        (p) => p.reference === reference && Number(p.paidAtMs) === paidAtMs
+        (p) =>
+          normalisePaymentReference(p.reference) === referenceKey &&
+          Number(p.paidAtMs) === paidAtMs
       );
       if (already) {
         if (input.settledNetPaise !== undefined && input.settledNetPaise !== already.settledNetPaise) {
           throw new SettlementError("SETTLEMENT_REFERENCE_CONFLICT", "This reference and date were recorded with a different amount", 409);
         }
         return { statement: current, reused: true };
+      }
+      // W8-R5-F2: ONE bank UTR is ONE payment. Keying the replay on
+      // (reference, date) let the same UTR be re-entered with a different
+      // `paidOn` — on a partially paid statement that credited the branch for
+      // money the bank never sent. Any existing row carrying this reference on
+      // another date is therefore a CONFLICT, not a new payment. No override
+      // exists for it: a genuinely distinct transfer has its own UTR.
+      const sameReferenceOtherDate = ledgerPayments.find(
+        (p) =>
+          normalisePaymentReference(p.reference) === referenceKey &&
+          Number(p.paidAtMs) !== paidAtMs
+      );
+      if (sameReferenceOtherDate) {
+        throw new SettlementError(
+          "SETTLEMENT_REFERENCE_CONFLICT",
+          `Bank reference ${reference} was already recorded for this branch-month on ${istDateKey(
+            Number(sameReferenceOtherDate.paidAtMs)
+          )}; this entry names ${istDateKey(
+            paidAtMs
+          )}. The same reference can only be recorded once — a second date would credit this statement twice. Use the transfer's own reference for a separate payment.`,
+          409
+        );
       }
       const residual = current.netPayablePaise - ledgerNet;
       // Two distinct "nothing left" cases:

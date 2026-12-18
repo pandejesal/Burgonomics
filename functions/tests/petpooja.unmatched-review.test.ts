@@ -156,13 +156,20 @@ const h = vi.hoisted(() => {
     return q;
   };
 
-  const collection = (name: string): any => ({
-    doc: (id: string) => makeDoc(name, id),
-    orderBy: (field: string, dir?: string) => makeQuery(name).orderBy(field, dir),
-    limit: (n: number) => makeQuery(name).limit(n),
-    where: () => makeQuery(name),
-    get: () => makeQuery(name).get(),
-  });
+  const collection = (name: string): any => {
+    const query = () => makeQuery(name);
+    return {
+      doc: (id: string) => makeDoc(name, id),
+      orderBy: (field: string, dir?: string) => query().orderBy(field, dir),
+      limit: (n: number) => query().limit(n),
+      where: () => query(),
+      // W8-R6-F4: the legacy sweep walks the collection in document-id order
+      // with a persisted keyset cursor, so a collection must be able to position
+      // itself before `.limit()`.
+      startAfter: (cursor: any) => query().startAfter(cursor),
+      get: () => query().get(),
+    };
+  };
 
   const db: any = {
     collection,
@@ -394,6 +401,46 @@ describe("list helpers (bounded, newest-first, legacy-safe)", () => {
     const reads = h.queries.filter((q) => q.collection === ORDER_DOC);
     expect(reads[0].orderBy).toBe("receivedAtMs");
     expect(reads.some((q) => q.orderBy === null)).toBe(true);
+  });
+
+  it("W8-R6-F4: 300 legacy rows stay reachable across ticks behind a full id-ordered head", async () => {
+    // The pre-fix sweep was ONE unordered `.limit()`. Park ids are deterministic
+    // hashes, so a 300-row legacy backlog far outnumbered any bounded head and
+    // the rows after it were unreachable for ever.
+    for (let i = 0; i < 300; i += 1) {
+      const id = `${ORDER_DOC}/upo_legacy_${String(i).padStart(3, "0")}`;
+      h.docs[id] = { orderId: `legacy_${i}`, status: "needs_review" };
+    }
+    const freshIds: string[] = [];
+    for (let i = 0; i < 10; i += 1) {
+      const id = `upo_new_${i}`;
+      h.docs[`${ORDER_DOC}/${id}`] = { status: "needs_review", receivedAtMs: 10_000 + i };
+      freshIds.push(id);
+    }
+
+    const seenLegacy = new Set<string>();
+    const perTickFresh: string[][] = [];
+    // 7 ticks: six full 50-doc pages (300 docs) plus the 10-doc final page.
+    for (let tick = 0; tick < 7; tick += 1) {
+      const rows = await listUnmatchedPetpoojaOrders(50);
+      perTickFresh.push(rows.filter((r) => freshIds.includes(r.id)).map((r) => r.id).sort());
+      for (const row of rows) if (row.id.startsWith("upo_legacy_")) seenLegacy.add(row.id);
+    }
+
+    // Every legacy row was reached, and every tick still sees the newest parks.
+    expect(seenLegacy.size).toBe(300);
+    for (const tickFresh of perTickFresh) expect(tickFresh).toEqual([...freshIds].sort());
+
+    // The cursor walked the collection in document order and reset on the final
+    // short page, so the next tick starts over rather than pinning the head.
+    const cursor =
+      h.docs[`scheduler_locks/petpooja-86ing-legacy-cursor-${ORDER_DOC}`]?.cursorId;
+    expect(cursor).toBe("");
+    // And the sweep was a keyset read, not one arbitrary id-ordered slice.
+    const legacyReads = h.queries.filter(
+      (q) => q.collection === ORDER_DOC && q.orderBy === null,
+    );
+    expect(legacyReads.some((q) => q.startAfter !== null && q.startAfter !== undefined)).toBe(true);
   });
 });
 

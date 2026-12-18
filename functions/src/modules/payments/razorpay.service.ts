@@ -2864,14 +2864,21 @@ async function resolveCapturedGatewayOrderId(
  * the recovery lane.
  *
  * Without `runTransaction` the stamp FAILS CLOSED: only the idempotent marker is
- * written, and the skipped stamp is logged + snapshotted instead of guessed.
+ * written, and the skipped stamp is reported to the caller instead of guessed.
  * A transaction fault likewise writes nothing — the sweep retries next tick.
+ *
+ * W8-R6-F3 (P3): returns `"stamped" | "failed"` for exactly that reason. The
+ * fault used to be a `console.warn` only, while `completeRecoveredCapture`
+ * still answered `true`: the sweep treated the row as recovered, cleared its
+ * case/stall and re-scanned it for ever, with NO durable marker that the POS
+ * stamp was ever missed. The caller now emits one deterministic, deduped
+ * `err_capture_stamp_<orderId>` snapshot on failure.
  */
 async function stampRecoveredConfirmation(args: {
   orderRef: any;
   orderId: string;
   razorpayPaymentId: string;
-}): Promise<void> {
+}): Promise<"stamped" | "failed"> {
   const markerFields = {
     captureFulfillmentState: "confirmed",
     updatedAt: FieldValue.serverTimestamp(),
@@ -2882,16 +2889,6 @@ async function stampRecoveredConfirmation(args: {
       `[Capture Recovery] no transaction support — retiring order ${args.orderId} ` +
         `(payment ${args.razorpayPaymentId}) without a POS queue stamp (fail closed)`
     );
-    await captureErrorSnapshot({
-      source: "payments",
-      severity: "medium",
-      message:
-        `Capture recovery could not queue order ${args.orderId} for POS retry: no ` +
-        `runTransaction support, so no pending_retry stamp was written (fail closed) — ` +
-        `the order is confirmed and needs operator attention for the KOT`,
-      orderId: args.orderId,
-      razorpayPaymentId: args.razorpayPaymentId || undefined,
-    }).catch(() => undefined);
     try {
       await args.orderRef.set(markerFields, { merge: true });
     } catch (err: any) {
@@ -2900,7 +2897,8 @@ async function stampRecoveredConfirmation(args: {
         err?.message || err
       );
     }
-    return;
+    // No POS queue stamp was written: the caller owns the durable report.
+    return "failed";
   }
 
   try {
@@ -2916,14 +2914,17 @@ async function stampRecoveredConfirmation(args: {
         : posSyncQueueFields(freshOrder);
       tx.set(args.orderRef, { ...markerFields, ...queueFields }, { merge: true });
     });
+    return "stamped";
   } catch (err: any) {
     // Fail closed: no queue stamp is GUESSED from the stale pre-read. The row
-    // keeps its previous marker and the next sweep retries this lane.
+    // keeps its previous marker and the caller reports the gap (deterministic
+    // snapshot); the next sweep retries this lane.
     console.warn(
       `[Capture Recovery] could not retire the confirmed marker for ${args.orderId} ` +
         `(payment ${args.razorpayPaymentId}) — retried next tick:`,
       err?.message || err
     );
+    return "failed";
   }
 }
 
@@ -3048,7 +3049,28 @@ export async function completeRecoveredCapture(args: {
       // inside `runTransaction` and recomputes terminality + the guarded queue
       // fields from THAT read, and fails closed (no queue stamp) without
       // `runTransaction`, mirroring `captureRecovery.retireConfirmedMarker`.
-      await stampRecoveredConfirmation({ orderRef, orderId, razorpayPaymentId });
+      //
+      // W8-R6-F3 (P3): a FAILED stamp is reported here, deterministically, so
+      // "the sweep cleared the case/stall while the POS marker is absent" can
+      // never loop silently. One deduped snapshot per order, however many ticks
+      // the fault lasts; the confirmation itself still succeeds (the money and
+      // fulfilment decision are already made).
+      const stamp = await stampRecoveredConfirmation({ orderRef, orderId, razorpayPaymentId });
+      if (stamp === "failed") {
+        await captureErrorSnapshot(
+          {
+            source: "payments",
+            severity: "medium",
+            message:
+              `Capture recovery confirmed order ${orderId} but could NOT write its POS ` +
+              `pending_retry stamp (no runTransaction support, or a transaction fault) — ` +
+              `the order is CONFIRMED and the kitchen still needs a KOT; operator attention required`,
+            orderId,
+            razorpayPaymentId,
+          },
+          { snapshotId: `err_capture_stamp_${orderId}` }
+        ).catch(() => undefined);
+      }
       // A confirmation can write CONFIRMED and then die before its coupon
       // commit; every later capture is `already_confirmed`, so THIS is the last
       // automatic chance to close the obligation. A terminal order is settled

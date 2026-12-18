@@ -729,6 +729,45 @@ async function clearLateCaptureRefundRetryLane(args: {
   );
 }
 
+/**
+ * W8-R6-F1 (P3) — stand the OPS side down after a late-capture refund landed.
+ *
+ * `clearLateCaptureRefundRetryLane` writes the terminal `refunded` gate itself,
+ * and this producer never goes through the recovery sweep. The sweep only scans
+ * the recoverable lanes, so a mirror already at `refunded` is never re-read:
+ * the parked `ump_gate_*` case stayed `needs_review` with a live escalation
+ * alert and the order kept its `captureStall` counter — for money that had
+ * already been returned. The producer therefore calls the SAME exported
+ * retirement helper the sweep uses (`captureRecovery.retireRefundedCaptureOpsState`),
+ * after re-proving from a FRESH read that the nested gate is this payment's
+ * `refunded`. Best effort: a failed retirement can never fail (or re-refund)
+ * a landed refund.
+ */
+async function retireLateCaptureOpsState(args: {
+  orderRef: any;
+  orderId: string;
+  razorpayPaymentId: string;
+}): Promise<void> {
+  try {
+    const snap = await args.orderRef.get();
+    if (!snap?.exists) return;
+    const fresh = ((snap.data() || {}) as Record<string, any>) || {};
+    // Fresh-read proof, not the pre-refund snapshot: a concurrent channel may
+    // have moved the gate since. Only the terminal refunded state retires the
+    // case/stall, and only when it is keyed to THIS payment.
+    const gate = captureGateOf(fresh, args.razorpayPaymentId);
+    if (!gate || gate.state !== "refunded") return;
+    const { retireRefundedCaptureOpsState } = await import("./captureRecovery");
+    await retireRefundedCaptureOpsState(args.orderId, args.razorpayPaymentId);
+  } catch (err: any) {
+    console.warn(
+      `[LateCapture] ops retirement failed for ${args.razorpayPaymentId} on order ` +
+        `${args.orderId} (the refund itself is landed; retried by the sweep):`,
+      err?.message || err
+    );
+  }
+}
+
 export async function refundLateCaptureOnCancelledOrder(
   input: LateCaptureRefundInput
 ): Promise<LateCaptureRefundOutcome> {
@@ -1034,6 +1073,9 @@ export async function refundLateCaptureOnCancelledOrder(
         clearErr?.message || clearErr
       )
     );
+    // W8-R6-F1: the terminal `refunded` gate this lane just wrote also retires
+    // the parked ops case and the stall counter (fresh-read guarded inside).
+    await retireLateCaptureOpsState({ orderRef, orderId, razorpayPaymentId });
     await recordParkedCaptureOutcome(input, {
       status: "auto_refunded",
       reason: plan.kind === "expiry"

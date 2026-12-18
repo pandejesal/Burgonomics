@@ -11,6 +11,7 @@ import {
 import { sendFcmMessage, sendMulticastFcm } from "./fcmClient";
 import { TRUSTED_SERVER_ACTOR } from "./sendGate";
 import { captureErrorSnapshot } from "../../core/errors";
+import { resolveStoreBranchId } from "../../core/middleware";
 import { pushKotForCashOrderOnAccept, pushKotForServerCashOrderOnCreate } from "../petpooja/orderPush";
 import { PetpoojaDisabledError } from "../petpooja/client";
 import {
@@ -110,6 +111,49 @@ function orderLabelOf(order: any, orderId: string): string {
 }
 
 /**
+ * W8-R5-F1: the branch a notification TOPIC is keyed by.
+ *
+ * `order.branchId` is the only value safe to use directly. The nested
+ * `order.store.id` snapshot is a STORE id, and `branch_${storeId}_orders` /
+ * `branch_${storeId}_tickets` is a topic no device can subscribe to. FCM
+ * ACCEPTS a publish to a topic with zero subscribers and reports success, so
+ * the old `order.branchId || order.store?.id` fallback recorded a DELIVERED
+ * receipt for a notice that reached nobody (kitchen chime, customer
+ * confirmation, refund page). A store-only order is resolved through the ONE
+ * shared store→branch mapping the staff gates use.
+ *
+ * Unresolved — no branch claim, no store reference, a store with no linked
+ * outlet, or a lookup fault — returns null AFTER a warn + high snapshot. The
+ * caller must then withhold the notice rather than claim a receipt it cannot
+ * honour.
+ */
+async function notificationBranchId(
+  order: any,
+  orderId: string,
+  lane: string
+): Promise<string | null> {
+  const claimed = typeof order?.branchId === "string" ? order.branchId.trim() : "";
+  if (claimed) return claimed;
+  const storeId = typeof order?.store?.id === "string" ? order.store.id.trim() : "";
+  const resolved = storeId ? await resolveStoreBranchId(storeId) : null;
+  if (resolved) return resolved;
+  console.warn(
+    `[notifications] ${lane} for order ${orderId} has no resolvable branch (store reference ${
+      storeId ? "present but unlinked" : "absent"
+    }) — withholding the notice instead of addressing a non-existent branch topic`
+  );
+  await captureErrorSnapshot({
+    source: "notifications",
+    severity: "high",
+    message: `${lane} for order ${orderId} cannot be addressed: no resolvable branch (store reference ${
+      storeId ? "present but unlinked" : "absent"
+    }) — notice withheld and NO delivery receipt claimed`,
+    orderId,
+  }).catch(() => undefined);
+  return null;
+}
+
+/**
  * A2 #1 (preprod audit cycle 11): the ONLY place an order is announced — the
  * kitchen chime and the customer's "Order Confirmed!" — behind the same
  * admission predicate that gates the kitchen everywhere else, and behind an
@@ -128,11 +172,12 @@ async function announceAdmittedOrder(
 ): Promise<void> {
   if (!kitchenAdmitted(order)) return;
 
-  const branchId = order.branchId || order.store?.id;
-  if (!branchId) {
-    console.warn(`[onOrderAdmission] Order ${orderId} has no branchId`);
-    return;
-  }
+  // W8-R5-F1: a store id is NEVER a branch. Resolve it through the shared
+  // mapping; an unresolved branch withholds the notice without claiming either
+  // receipt (a claim here would "deliver" to an empty topic and permanently
+  // silence the order).
+  const branchId = await notificationBranchId(order, orderId, "admission notice");
+  if (!branchId) return;
 
   // --- Kitchen acoustic KOT chime -------------------------------------------
   if (await claimAdmissionNotice(orderId, "kitchen_kot", { branchId, source })) {
@@ -378,7 +423,9 @@ export const onOrderCreatedNotificationTrigger = onDocumentCreated(
 
     const order = snap.data();
     const orderId = event.params.orderId;
-    const branchId = order.branchId || order.store?.id;
+    // W8-R5-F1: context for the snapshots below ONLY — never a topic. A store
+    // id here used to name `branch_${storeId}_*`, a topic with no subscribers.
+    const branchId = typeof order.branchId === "string" && order.branchId ? order.branchId : undefined;
 
     await announceAdmittedOrder(orderId, order, "create");
 
@@ -524,7 +571,15 @@ export async function handleOrderStatusChanged(
     // Claim on the REFUND ROW, not the immutable event. Acknowledged delivery
     // dedupes ordinary replay; bounded retries after an ambiguous send or failed
     // settlement can still duplicate the alert. No exactly-once guarantee.
-    const branchId = after.branchId || after.store?.id;
+    //
+    // W8-R5-F1: the ticket topic is `branch_${branchId}_tickets`. A store id
+    // here addressed a topic nobody subscribes to: FCM reported success, the
+    // claim was settled, and staff were never paged. Resolve the branch (never
+    // the store id) and leave the row unclaimed when it cannot be resolved, so
+    // a later genuine update retries instead of the alert dying silently.
+    const branchId = refundReview.pendingRefundId
+      ? await notificationBranchId(after, orderId, "refund review alert")
+      : null;
     if (refundReview.pendingRefundId && branchId) {
       const claim = await claimRefundReviewAlert({ refundId: refundReview.pendingRefundId });
       if (!claim.claimed && claim.reason === "transient") {
@@ -866,8 +921,11 @@ export async function sweepStaleAdmissionReceipts(
         continue;
       }
       const order = typeof orderSnap.data === "function" ? orderSnap.data() ?? {} : {};
-      const branchId = order.branchId || order.store?.id;
 
+      // W8-R5-F1: `branch_${storeId}_orders` is a topic no device subscribes to
+      // (FCM still reports success), so the store-id fallback used to burn the
+      // one retry on a chime nobody heard. The kitchen lane resolves the real
+      // branch through the shared mapping and fails loudly when it cannot.
       if (kind === "kitchen_kot") {
         // A retried admission receipt must never chime for an order that can
         // no longer be cooked (the POS retry path retires terminal orders for
@@ -882,6 +940,11 @@ export async function sweepStaleAdmissionReceipts(
           result.recovered++;
           continue;
         }
+        const branchId = await notificationBranchId(
+          order,
+          orderId,
+          "kitchen KOT lease retry"
+        );
         if (!branchId) {
           result.failed++;
           continue;
@@ -924,12 +987,22 @@ export async function sweepStaleAdmissionReceipts(
       const statusCode = String(
         typeof order.status === "object" ? order.status?.code : order.status
       ).toUpperCase();
+      // Deep-link scoping only: a confirmation does not depend on a branch, so
+      // an unresolved store must not withhold it. The store id is still never
+      // passed as a branch.
+      const claimedScope =
+        typeof order.branchId === "string" && order.branchId ? order.branchId : "";
+      const branchScope =
+        claimedScope ||
+        (typeof order.store?.id === "string" && order.store.id
+          ? (await resolveStoreBranchId(order.store.id)) ?? undefined
+          : undefined);
       const outcome = await deliverCustomerConfirmation(
         orderId,
         order,
         customerId,
         statusCode,
-        branchId
+        branchScope
       );
       if (outcome.delivered) {
         await markAdmissionNoticeSent(orderId, kind, { deliveredVia: "lease_retry" });
