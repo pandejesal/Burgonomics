@@ -185,7 +185,7 @@ Multiple subagents may perform read-only configuration/source checks and bounded
 hermetic provider tests. Environment presence, mocked tests and public provider
 docs are not live payment/POS/courier/Firebase acceptance. No payment operations,
 POS tickets, courier bookings/cancellations, SMS/push or production writes.
-Keep Grill Coins balances/history and Reelo exports untouched. Current evidence:
+Keep the retired Grill Coins balances/history and Reelo exports untouched. Current evidence:
 [approved-small-ui-20261029](output/approved-small-ui-20261029/README.md).
 
 ## 12. Owner follow-up — restore large Home and truthful store discovery

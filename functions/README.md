@@ -130,9 +130,15 @@ flag is ignored outright on `burgonomics-prod`, and it never weakens a declared
 production boot. Schedulers call the same boot guard as HTTP requests, so a scheduler
 cannot bypass a misconfigured environment.
 
-Inbound Petpooja callbacks accept `PETPOOJA_WEBHOOK_SECRET` as the global bearer, or a
-JSON map `PETPOOJA_WEBHOOK_TOKENS='{"restID":"per-outlet-token"}'` whose entry wins for
-that outlet. Add a Firestore TTL policy on `petpooja_webhook_replays.expiresAt`: exact
+Inbound Petpooja callbacks are authenticated by a bearer token. `PETPOOJA_WEBHOOK_TOKENS`
+is an optional JSON map `'{"restID":"per-outlet-token"}'` and it is **exclusive once
+non-empty**: the payload's `restID` must map to the presented token, and
+`PETPOOJA_WEBHOOK_SECRET` no longer authenticates anything — not an unmapped outlet and
+not a restID-less payload. The global `PETPOOJA_WEBHOOK_SECRET` authenticates callbacks
+**only while that map is empty**, which is the legacy single-secret deployment.
+A malformed map fails closed: it denies every callback (401) rather than falling back to
+the global secret (`middleware.ts` `verifyPetpoojaAuth`). Add a Firestore TTL policy on
+`petpooja_webhook_replays.expiresAt`: exact
 duplicate deliveries (raw body + event/timestamp headers) are refused for the dedup
 window. A `x-petpooja-timestamp` header (epoch seconds/ms or ISO) outside ±5 minutes
 is rejected; header-less live callbacks are deduped by body hash and marked

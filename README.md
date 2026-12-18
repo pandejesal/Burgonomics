@@ -51,7 +51,7 @@ Burgonomics is architected as two dedicated applications backed by a single auth
                                        │        `asia-south1`        │
                                        │ ─────────────────────────── │
                                        │ • Single Source of Truth    │
-                                       │ • 6-Tier RBAC Claims        │
+                                       │ • RBAC Claims (8 Roles)     │
                                        │ • DPDP Act 2023 Compliant   │
                                        └─────────────────────────────┘
 ```
@@ -76,6 +76,12 @@ Burgonomics is architected as two dedicated applications backed by a single auth
 > The client handover/API-key worksheet is kept **outside git** on the release
 > workstation (`_secrets/`) by design; this repository never links to it and no
 > credential lives in a tracked file.
+
+Access control is RBAC on custom claims, and there are exactly **8 canonical roles**:
+`brand_owner`, `developer`, `support`, `regional_manager`, `branch_owner`,
+`branch_staff`, `driver`, `customer`. The canonical list lives in `references/rbac.md`
+and in `firestore.rules` (`brandRoles()` / `staffRoles()`); legacy names are aliases,
+never stored roles.
 
 ---
 
@@ -152,8 +158,12 @@ npx firebase-tools deploy --config firebase.staging.json --project burgonomics-7
 npx firebase-tools deploy --config firebase.staging.json --project burgonomics-7faa8 --only hosting:burgonomics-app,hosting:burgonomics-partner
 ```
 
-Drop `--only ...` for a full deploy; the config still selects the project's
-hosting targets via `.firebaserc`. **Rule: a staging deploy must never reference
+**Never drop `--only` on a production deploy.** Each scope is deployed by its own
+lane, and hosting is never part of a functions/rules deploy: ship hosting only through
+`.github/workflows/deploy-hosting.yml`, or by hand with `--only hosting` **after**
+`node scripts/validate-mobile-hosting.cjs` passes (AASA + assetlinks + ignore globs) —
+the lane also runs `scripts/verify-live-hosting.mjs` against the live sites afterwards.
+**Rule: a staging deploy must never reference
 a `burgonomics-prod` resource** — no connector, NAT, IP, or hardcoded project id.
 Guard it with `npm run test:deploy-config` (`node --test scripts/firebase-deploy-config.test.mjs`).
 

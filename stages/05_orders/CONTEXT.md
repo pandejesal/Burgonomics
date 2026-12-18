@@ -1,6 +1,6 @@
 # Stage 05: Orders Pipeline, POS Push & Delivery Dispatch
 
-> **Layer 2 Stage Contract**: Order lifecycle management, 3-way fulfillment (Delivery, Takeaway, Dine-In), Petpooja POS bridge push, Porter rider dispatch screen, and manual delivery fallback.
+> **Layer 2 Stage Contract**: Order lifecycle management, 3-way fulfillment (Delivery, Takeaway, Dine-In), Petpooja POS bridge push, Borzo/Shadowfax/in-house rider dispatch (the Porter dispatch screen is retired), and manual delivery fallback.
 
 ---
 
@@ -41,13 +41,14 @@
 npx tsc --noEmit && npx vitest run
 ```
 - Assert status transitions strictly follow `references/order_flow.md`.
-- Verify Petpooja payload mappings, idempotency keys, and Porter fallback logic.
+- Verify Petpooja payload mappings and idempotency keys; there is no Porter fallback
+  logic to verify — Porter is retired and dispatch runs through Borzo/Shadowfax/in-house.
 
 ## 5. Launch/provider-contract overlay — 29 October 2026
 
 The Process/Outputs above are historical path/workflow guidance, not proof that
-those paths or Porter remain the current launch contract. Verify actual files;
-the settled delivery-provider direction is Borzo/Shadowfax, not revival of Porter.
+those paths remain the current launch contract. Verify actual files; Porter is
+retired, and the settled delivery-provider direction is Borzo/Shadowfax/in-house.
 
 For Petpooja, the supplied vendor email of **28 October, 16:01**
 (`ALL PETPOOJA EMAILS.txt`, lines 276–278) requires the order `total` to include

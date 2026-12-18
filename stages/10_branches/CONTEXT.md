@@ -1,6 +1,6 @@
 # Stage 10: Dynamic Branch Provisioning, Franchise Leads & Upcoming Branches
 
-> **Layer 2 Stage Contract**: Branch creation wizard, Razorpay Route linked account configuration, Brand Royalty %, Upcoming branch lifecycle (`active` | `upcoming` | `paused`), FCM topic subscriptions, and Franchise Lead tracking.
+> **Layer 2 Stage Contract**: Branch creation wizard, Brand Royalty %, Upcoming branch lifecycle (`active` | `upcoming` | `paused`), the canonical `branch_secrets/{branchId}` Petpooja outlet binding, FCM topic subscriptions, and Franchise Lead tracking. Razorpay Route linked accounts are retired (2026-11-30): there is no linked-account field or split rail, and franchise payouts are month-end settlement statements.
 
 ---
 
@@ -18,11 +18,18 @@
 1. Build Branch Management directory (visible to Brand Owner).
 2. Create "Add New Branch" modal wizard with Brand Owner authorization guard (`isBrandOwner()`):
    - Branch Name, City, Address, Phone, Geocoordinates, Operating Hours.
-   - **Royalty & Payments Config**: Brand Royalty % (e.g. `8.0%`) and Razorpay Route linked Account ID (`razorpayAccountId`).
+   - **Royalty & Payments Config**: Brand Royalty % (e.g. `8.0%`). The Razorpay Route
+     linked Account ID (`razorpayAccountId`) is retired — do not collect or write it;
+     royalty is settled by the month-end statement flow (`POST /settlements/generate`,
+     `settlement_payments`) from a manual bank transfer.
    - **Branch Status Selector**: `active` | `upcoming` | `paused`.
    - **Expected Opening Date**: e.g. `2026-09-15` (for `upcoming` status).
-   - **Logistics Feature Toggle (Historical)**: `features.porterEnabled` (retained for schema compatibility; live dispatch routing runs via backend multi-provider router).
-   - **Petpooja POS Credentials**: `appKey`, `appSecret`, `accessToken`, `restId`.
+   - **Logistics Feature Toggle (Historical)**: `features.porterEnabled` (retained for schema compatibility only; the Porter dispatch path is retired and live routing runs through Borzo/Shadowfax/in-house).
+   - **Petpooja POS Credentials**: the canonical binding is `branch_secrets/{branchId}`
+     (`petpoojaStoreId` + `petpoojaRestId`), brand-role write only. The legacy
+     `branches.petpooja` credential map (`appKey`, `appSecret`, `accessToken`, `restId`)
+     is not a current build instruction: production runs `BRANCH_SECRETS_STRICT=true`,
+     which suppresses that read. Backfill with `npm run backfill:branch-secrets`.
 3. Implement Customer App "Notify Me" flow for upcoming branches (subscribing to `upcoming_{branchId}`).
 4. Build **Franchise Leads Pipeline** in Partner POS for Brand Owners to review customer franchise inquiries.
 

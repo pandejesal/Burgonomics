@@ -18,8 +18,11 @@ credentials — no secret values belong here.
   shape but refuses `burgonomics-prod` (staging-only). `ALLOW_LEGACY_CLAIM_ADMIN`
   is a one-time bootstrap fallback, default `false` — unset it after seeding.
 - **Petpooja replay auth:** inbound auth accepts the optional
-  `PETPOOJA_WEBHOOK_TOKENS` `restID`→token map (a per-outlet entry wins over
-  `PETPOOJA_WEBHOOK_SECRET`). Replay keys hash the raw body plus event/timestamp
+  `PETPOOJA_WEBHOOK_TOKENS` `restID`→token map, and that map is **exclusive once
+  configured**: the payload's restID must map to the presented token, and
+  `PETPOOJA_WEBHOOK_SECRET` authenticates only while the map is empty (not as a
+  per-outlet fallback). A malformed map denies every callback and fails closed.
+  Replay keys hash the raw body plus event/timestamp
   headers into `petpooja_webhook_replays`; create a Firestore TTL policy on
   `petpooja_webhook_replays.expiresAt`. Vendor callbacks are header-less today:
   they still get body-hash dedup and are marked `replayGuard: "timestamp_absent"`.

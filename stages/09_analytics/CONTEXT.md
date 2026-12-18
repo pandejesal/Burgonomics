@@ -1,6 +1,9 @@
 # Stage 09: Revenue Analytics & Operational Reporting
 
-> **Layer 2 Stage Contract**: Sales trends, top-selling items velocity, peak order hours, Razorpay Route royalty reconciliation, Porter margin tracking, and 3-way fulfillment breakdowns.
+> **Layer 2 Stage Contract**: Sales trends, top-selling items velocity, peak order hours,
+> month-end settlement statements (`settlement_payments`) with delivery-provider margin
+> tracking, and 3-way fulfillment breakdowns. The Razorpay Route royalty-split ledger and
+> Porter are retired (2026-11-30) and are not current reporting sources.
 
 ---
 
@@ -19,8 +22,11 @@
    - Revenue & Order Volume chart over time
    - Top Selling Items velocity ranking
    - 3-Way Fulfillment breakdown (Delivery vs Takeaway vs Dine-In)
-   - Razorpay Route Royalty Ledger (Brand Royalty retained vs Net Branch revenue transferred)
-   - Porter margin reconciliation (Porter courier cost vs customer delivery fee)
+   - Settlement statement reconciliation (month-end `settlement_payments` ledger:
+     brand royalty retained vs net branch revenue transferred, recorded from a manual
+     bank transfer — not a Route split, which is retired)
+   - Delivery-provider margin reconciliation (Borzo/Shadowfax/in-house courier cost vs
+     customer delivery fee; Porter margin tracking is retired)
 3. Ensure Brand Owners can compare metrics across all 16+ branches side-by-side with progressive loading skeletons.
 
 ---

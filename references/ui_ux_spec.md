@@ -209,7 +209,11 @@ Focus visibility is un-gated: `*:focus-visible` renders a 2px outline + 2px offs
   - Tapping `"ADD +"` instantly adds item to cart with haptic feedback, updates floating cart bar, and renders a `+ 1 -` quantity stepper.
 
 #### F. Brand Trust & Franchise Banner (`FranchiseBanner.tsx` + `TrustSection.tsx`)
-- **100% Pure Veg Trust Guarantee**: Highlighting zero cross-contamination, fresh farm buns, and chef-crafted patties.
+- **100% Pure Veg Promise**: only the checkable claims the shipped `TrustSection.tsx`
+  renders — a dedicated pure veg kitchen, potato/paneer/veg patties, and fresh buns and
+  vegetable toppings. Do not add a certification, sourcing or absolute
+  cross-contamination guarantee: the owner's sign-off on that wording is still pending
+  (OWNER_INFO_NEEDED D2).
 - **Franchise Opportunity Banner**:
   - Forest green card: `"Own a Burgonomics Outlet — 16+ Outlets Across Gujarat & Growing"`.
   - Action button: White pill `"Enquire Now"` opening the in-app franchise inquiry modal.

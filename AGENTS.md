@@ -29,7 +29,9 @@ Burgonomics/
 ├── functions/                     # Firebase Cloud Functions v2 backend (Node.js / TypeScript)
 │   ├── src/                       # Webhooks (Petpooja, Razorpay, Borzo/Shadowfax), triggers
 │   └── package.json
-├── shared/ & packages/            # Shared Zod validation schemas, types, and contracts
+├── shared/                        # Shared Zod schemas, TS types and pricing contracts (workspace package)
+│   ├── src/                       # Schemas consumed by functions + both apps
+│   └── package.json
 ├── firestore.rules                # Single Firestore backend security rules (asia-south1)
 ├── firestore.indexes.json         # Composite indexes
 └── playwright.config.ts           # End-to-end integration and UI sweep tests

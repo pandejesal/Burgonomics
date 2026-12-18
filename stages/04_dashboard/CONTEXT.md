@@ -16,8 +16,14 @@
 ## 2. Process
 1. Build executive stat cards (Total Gross Revenue, Net Branch Revenue, Active Orders, SLA Breaches, Average Prep Time).
 2. Create role-adaptive views:
-   - **Brand Owner**: Aggregated multi-city performance + branch comparison list + Royalty split ledger.
-   - **Branch Manager**: Single branch real-time order queue + pending alerts + "Book Porter Rider" shortcut.
+   - **Brand Owner**: Aggregated multi-city performance + branch comparison list + the
+     month-end settlement statement view (`settlement_payments` ledger). The Razorpay
+     Route royalty split is retired (2026-11-30): there is no live royalty-split rail, the
+     ledger records a manual bank payout and moves no money.
+   - **Branch Manager**: Single branch real-time order queue + pending alerts + manual
+     rider assignment (`POST /orders/manualDispatch`; dispatch runs through
+     Borzo/Shadowfax/in-house, and the old "Book Porter Rider" action is retired with
+     Porter).
    - **Kitchen Staff**: Fullscreen live KOT prep cards with state advance buttons.
 3. Integrate live order counter badges, looping loud audio alarms (`new_order_chime.mp3`), and ticket inactivity indicators.
 4. Style strictly according to 60-30-10 Dark Mode tokens (`#0A0A0A` canvas, `#1A1A1A` cards, `#0E4825` green, `#4ADE80` WCAG AAA text).

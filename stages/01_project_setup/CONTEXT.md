@@ -20,7 +20,9 @@
 4. Set up Capacitor core (`@capacitor/core`, `@capacitor/android`, `@capacitor/ios`, `@capacitor/push-notifications`, `@capacitor/geolocation`, `@capacitor/haptics`) with unique app IDs:
    - Customer App: `com.burgonomics.app`
    - Partner App: `com.burgonomics.partner`
-5. Establish environment variable templates (`.env.example`) for Firebase, Razorpay, Petpooja, and Porter.
+5. Establish environment variable templates (`.env.example`) for Firebase, Razorpay,
+   Petpooja, Borzo/Shadowfax and in-house dispatch. Porter is retired (2026-11-30) — its
+   variables stay unset and are not part of a new environment template.
 6. Configure design token imports linked to `_config/design_system.md`.
 
 ---
