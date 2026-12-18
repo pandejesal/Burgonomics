@@ -571,10 +571,24 @@ const COUPON_MAX_SCAN_PAGES = 100;
  * `"all"` or an arbitrary branch list, and visibility needs a subset test),
  * so paging is the honest equivalent. `truncated` is set only when an
  * accepted coupon exists beyond the returned page or the scan stopped early.
+ *
+ * W10-R5-F3: `activeOnly` pushes the one filter that IS exact into the query
+ * (`active == true`, a single-field equality served by the automatic index, so
+ * no composite index/firestore.indexes.json change). The public
+ * `GET /coupons/available` route used to walk up to COUPON_MAX_SCAN_PAGES ×
+ * COUPON_SCAN_PAGE_SIZE = 20k documents per anonymous call just to discard the
+ * disabled ones in memory. Every coupon writer stamps `active`
+ * (createCoupon/issueCouponToCustomer), so the query is equivalent for stored
+ * rows; a legacy document with the field absent fails the equality and is
+ * simply not listed — the same fail-closed outcome as `!coupon.active` below,
+ * never a promise the authority cannot honour. A datastore double without
+ * `where` keeps the previous full-scan behaviour (the in-memory `active` test
+ * still runs), so no caller loses correctness.
  */
 async function collectCoupons<T>(
   maxResults: number,
-  tryCollect: (coupon: Coupon) => Promise<T | null>
+  tryCollect: (coupon: Coupon) => Promise<T | null>,
+  options: { activeOnly?: boolean } = {}
 ): Promise<TruncatedList<T>> {
   const out: T[] = [];
   const seenDocIds = new Set<string>();
@@ -583,7 +597,13 @@ async function collectCoupons<T>(
   let pages = 0;
   while (pages < COUPON_MAX_SCAN_PAGES) {
     pages += 1;
-    let query: any = db.collection(COUPONS).limit(COUPON_SCAN_PAGE_SIZE);
+    let query: any = db.collection(COUPONS);
+    if (options.activeOnly && typeof query?.where === "function") {
+      query = query.where("active", "==", true);
+    }
+    if (typeof query?.limit === "function") {
+      query = query.limit(COUPON_SCAN_PAGE_SIZE);
+    }
     if (cursorDoc && typeof query?.startAfter === "function") {
       query = query.startAfter(cursorDoc);
     }
@@ -807,7 +827,7 @@ export async function listAvailableCoupons(params: {
       minOrder: coupon.minOrder,
       validToMs: coupon.validToMs,
     };
-  });
+  }, { activeOnly: true });
 }
 
 export { COUPON_MESSAGES, couponMessage, couponRedemptionId, couponUsageRef, liveUsage };

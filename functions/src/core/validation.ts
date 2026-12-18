@@ -653,9 +653,12 @@ export const ticketMessageSchema = z.object({
   senderId: z.string().min(1).max(128).optional(),
   senderName: z.string().trim().min(1).max(120).optional(),
   text: z.string().trim().min(1).max(2000),
-  // "internal" is a staff-only note: stored on the ticket timeline but never
-  // rendered to the customer and never push-notified. Absent = "customer"
-  // (backward compatible: every existing client sends no visibility).
+  // "internal" is a staff-only note: the NOTE TEXT is stored in
+  // `support_tickets/{ticketId}/staff_notes/{noteId}` and never on the parent
+  // ticket (which the customer can read as a whole document — the parent only
+  // keeps a text-free timeline marker), and it is never push-notified.
+  // Absent = "customer" (backward compatible: every existing client sends no
+  // visibility).
   visibility: z.enum(["customer", "internal"]).optional(),
   // Optional retry key: same key -> same stored message (never a duplicate
   // reply, and the customer/staff push is not re-sent).

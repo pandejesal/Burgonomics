@@ -456,3 +456,60 @@ describe("route-scoped budgets (finding 2)", () => {
     expect(singleStatuses[ROUTE_BUDGET]).toBe(429);
   });
 });
+
+/**
+ * W10-R5-F3 — the public offers list (`GET /coupons/available`) is anonymously
+ * callable and every accepted call reads a page of the `coupons` collection
+ * (plus per-coupon usage counters), so the general 100/15min budget alone still
+ * allowed one address to buy a very large number of document reads. It now has
+ * its own small budget, keyed exactly like the other route budgets.
+ */
+describe("public offers-list budget (W10-R5-F3)", () => {
+  /** Must match COUPON_AVAILABLE_MAX in src/index.ts. */
+  const OFFERS_BUDGET = 30;
+
+  const listOffers = (ip: string, token?: string) =>
+    fetch(`${baseUrl}/coupons/available`, {
+      headers: {
+        "x-forwarded-for": ip,
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+      },
+    });
+
+  it("429s past the per-caller budget with the retryable RATE_LIMITED code", async () => {
+    const ip = "203.0.113.201";
+    const statuses: number[] = [];
+    for (let i = 0; i < OFFERS_BUDGET; i += 1) {
+      const res = await listOffers(ip);
+      statuses.push(res.status);
+      const body: any = await res.json();
+      // The empty datastore fixture still produces the documented 200 shape, so
+      // the limiter is proven to sit in front of the handler, not to replace it.
+      expect(body).toEqual({ coupons: [] });
+    }
+    expect(statuses).toEqual(Array(OFFERS_BUDGET).fill(200));
+
+    const refused = await listOffers(ip);
+    expect(refused.status).toBe(429);
+    // The customer app (offersService.list) reads payload.code and treats 429
+    // as retryable — the refusal must carry both.
+    expect(await refused.json()).toMatchObject({ code: "RATE_LIMITED" });
+  });
+
+  it("gives a DIFFERENT caller behind the same address its own budget", async () => {
+    const sharedIp = "203.0.113.202";
+    for (let i = 0; i < OFFERS_BUDGET; i += 1) {
+      const res = await listOffers(sharedIp, "rl-user-a");
+      expect(res.status).toBe(200);
+      await res.text();
+    }
+    const exhausted = await listOffers(sharedIp, "rl-user-a");
+    expect(exhausted.status).toBe(429);
+    await exhausted.text();
+    // Authenticated callers are keyed by uid (rateLimitClientKey), so a second
+    // account on the same NAT is not starved by the first.
+    const otherAccount = await listOffers(sharedIp, "rl-user-b");
+    expect(otherAccount.status).toBe(200);
+    await otherAccount.text();
+  });
+});

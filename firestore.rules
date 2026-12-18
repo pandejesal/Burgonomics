@@ -1514,8 +1514,9 @@ service cloud.firestore {
       // The note now records `branchId` + `customerId` (tickets.service), so the
       // arms below mirror the parent ticket's scope:
       //   - brand_owner/developer: whole estate (they run the brand);
-      //   - branch_owner: only notes stamped with a branch it owns. branch_staff
-      //     keeps NO arm — reading internal notes is an owner decision;
+      //   - branch_owner: only notes stamped with a branch it owns, through the
+      //     owner-only scope helper (`ownsBranchAsOwner` — `ownsBranch` also
+      //     admits branch_staff, which must never see note text);
       //   - support: brand-wide triage (same as the parent ticket arm);
       //   - regional_manager: only through `regionalOrderRead(branchId)`, the
       //     single registry-derived city scope.
@@ -1523,9 +1524,19 @@ service cloud.firestore {
       // brand/support arms can match it: it cannot be attributed to a branch,
       // and an unattributable note must not be readable by a branch role.
       // No client ever writes - the Admin SDK bypasses these rules.
+      //
+      // W10-R5-F1 — LIST QUERIES (rules are not filters): every branch-scoped
+      // arm below is a `resource.data.branchId` predicate, so Firestore can only
+      // prove a LIST when the query itself carries the matching constraint. The
+      // Partner thread reader therefore lists this subcollection with
+      // `where('branchId', '==', <the ticket's branch>)` (partner useTicket.ts);
+      // an unfiltered list is refused for branch_owner/regional on purpose,
+      // because allowing it would return OTHER outlets' notes. Brand/support
+      // arms need no constraint, so their unfiltered list still works. Proof
+      // matrix: functions/tests/rules.ticket-staff-reads.emulator.test.ts.
       match /staff_notes/{noteId} {
         allow read: if isBrandOwner()
-          || (hasRole(['branch_owner']) && ownsBranch(resource.data.branchId))
+          || ownsBranchAsOwner(resource.data.branchId)
           || hasRole(['support'])
           || regionalOrderRead(resource.data.branchId);
         allow create, update, delete: if false;

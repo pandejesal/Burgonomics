@@ -87,7 +87,12 @@ describe("Functions Backend — 3-Tier SLA Auto-Escalation Engine (real code)", 
   describe("2. Escalation FCM topic routing (real router)", () => {
     it("routes L1 alerts to branch staff topic", () => {
       expect(resolveEscalationTopic("L1_STORE", "cg_road")).toBe("branch_cg_road_tickets");
-      expect(resolveEscalationTopic("L1_STORE")).toBe("branch_general_tickets");
+      // W10-R5-F2: a branchless ticket has no outlet topic. The old
+      // `branch_general_tickets` fallback is in NO subscriber allowlist
+      // (notifications/topics.ts), so FCM ACKed a page nobody could receive and
+      // the customer-reply retry marker was cleared for a silent drop.
+      expect(resolveEscalationTopic("L1_STORE")).toBe("tickets_escalated");
+      expect(resolveEscalationTopic("L1_STORE", "")).toBe("tickets_escalated");
     });
 
     it("routes L2 SLA breach alerts to regional operations topic", () => {

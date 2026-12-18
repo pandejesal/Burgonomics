@@ -65,13 +65,25 @@ export function escalationLevelForTier(tier: unknown): EscalationLevelCode {
 /**
  * Pure topic routing for escalation levels — exported so tests pin the exact
  * topics production pages (a drift here pages the wrong humans silently).
+ *
+ * W10-R5-F2: the branchless L1 fallback used to be `branch_general_tickets`,
+ * which is NOT part of the subscriber vocabulary at all
+ * (`notifications/topics.ts` `filterSubscribableTopics` admits only
+ * `branch_<id>_orders`/`branch_<id>_tickets`, `regional_managers`,
+ * `superadmins` and `tickets_escalated`). FCM still ACKed the publish, so the
+ * dispatcher reported `sent`, the customer-reply retry marker was cleared, and
+ * the page went to a topic no device could ever hold — a silently dropped
+ * alert for exactly the tickets with no branch staff to notice it. A branchless
+ * alert now rides the same cross-branch fan-out the reminder scheduler's
+ * `publishTicketAlert` already uses for every ticket, which brand/support/
+ * regional devices DO subscribe to.
  */
 export function resolveEscalationTopic(
   escalationLevel: EscalationLevelCode,
   branchId?: string
 ): string {
   if (escalationLevel === "L1_STORE") {
-    return branchId ? `branch_${branchId}_tickets` : "branch_general_tickets";
+    return branchId ? `branch_${branchId}_tickets` : "tickets_escalated";
   }
   if (escalationLevel === "L2_REGIONAL") {
     return "regional_managers";
@@ -195,7 +207,12 @@ export async function dispatchTicketEscalationAlert(
     );
 
   // 1. The precise tier topic (regional_managers / superadmins / branch).
-  jobs.push(topicJob(resolveEscalationTopic(escalationLevel, branchId)));
+  // W10-R5-F2: the fan-out is a SET of topics, not an ordered list. A
+  // branchless L1 alert now resolves to `tickets_escalated`, which step 2 also
+  // targets, and publishing the same message twice to one topic would
+  // double-page every subscriber of it.
+  const topics = new Set<string>();
+  topics.add(resolveEscalationTopic(escalationLevel, branchId));
 
   // 2. Escalations also go to the shared `tickets_escalated` topic the
   //    inactivity scheduler targets, so the generic staff fan-out never
@@ -203,15 +220,17 @@ export async function dispatchTicketEscalationAlert(
   //    delivery is accepted (the scheduler makes the same trade): an extra
   //    push is cheaper than a silently unpaged team.
   if (kind === "escalation") {
-    jobs.push(topicJob("tickets_escalated"));
+    topics.add("tickets_escalated");
   }
 
   // 3. Also notify the specific branch topic for L2/L3 so local managers stay
   //    in sync. MUST be the suffixed form: bare `branch_<id>` has zero
   //    subscribers (the subscribe allowlist only permits branch_*_orders/tickets).
   if (branchId && (escalationLevel === "L2_REGIONAL" || escalationLevel === "L3_EXECUTIVE")) {
-    jobs.push(topicJob(`branch_${branchId}_tickets`));
+    topics.add(`branch_${branchId}_tickets`);
   }
+
+  for (const topic of topics) jobs.push(topicJob(topic));
 
   const deliverAll = async (): Promise<void> => {
     const results = await Promise.allSettled(jobs.map((job) => job()));

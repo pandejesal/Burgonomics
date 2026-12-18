@@ -33,13 +33,29 @@ describe("W9-R5-F1 staff_notes read scope", () => {
     // Brand: whole estate (they run the brand).
     expect(block).toContain("isBrandOwner()");
     // Branch: OWNER-only, and only for a note stamped with a branch it owns.
-    expect(block).toContain("hasRole(['branch_owner'])");
-    expect(block).toContain("ownsBranch(resource.data.branchId)");
+    // W10-R5-F1: expressed through the dedicated owner-only scope helper —
+    // `ownsBranch()` ALSO admits branch_staff, so it was the wrong vocabulary
+    // for a note whose text must never reach a non-owner.
+    expect(block).toContain("ownsBranchAsOwner(resource.data.branchId)");
+    expect(block).not.toContain("ownsBranch(resource.data.branchId)");
     // The roles that already read every parent ticket regardless of branch.
     expect(block).toContain("hasRole(['support'])");
     expect(block).toContain("regionalOrderRead(resource.data.branchId)");
     // branch_staff keeps NO arm: reading internal notes is an owner decision.
     expect(block).not.toContain("isBranchOwner()");
+  });
+
+  it("documents the constrained-LIST contract the Partner thread reader uses", () => {
+    // W10-R5-F1: rules are not filters. Every branch-scoped arm reads
+    // `resource.data.branchId`, so a branch_owner/regional LIST is only provable
+    // when the query constrains branchId; the comment above the match must state
+    // that contract and point at the emulator proof matrix.
+    const at = source.indexOf("match /staff_notes/{noteId}");
+    expect(at).toBeGreaterThan(-1);
+    const precedingComment = source.slice(Math.max(0, at - 2000), at);
+    expect(precedingComment).toContain("where('branchId', '==', <the ticket's branch>)");
+    expect(precedingComment).toContain("rules are not filters");
+    expect(precedingComment).toContain("rules.ticket-staff-reads.emulator.test.ts");
   });
 
   it("keeps every client write denied (the Admin SDK writes the note)", () => {

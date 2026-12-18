@@ -467,3 +467,155 @@ describe("support_tickets staff_notes subcollection", () => {
     expect(await clientGet(NOTE, TOKENS.support)).toBe(200);
   });
 });
+
+/**
+ * W10-R5-F1 — the LIST contract for staff notes.
+ *
+ * Rules are not filters: every branch-scoped read arm is a
+ * `resource.data.branchId` predicate, so a branch_owner/regional LIST is only
+ * provable when the QUERY carries the matching constraint (the Partner thread
+ * reader now sends `where('branchId', '==', <the ticket's branch>)`,
+ * partner useTicket.ts). This block pins the whole matrix on a real emulator:
+ *  - own-branch constrained query: served, and only that branch's notes;
+ *  - another branch's constrained query: refused (no cross-branch leakage);
+ *  - the UNFILTERED query: still refused for branch-scoped roles (that is the
+ *    defect the client-side constraint fixes, and it must never be "fixed" by
+ *    widening the rules);
+ *  - brand/support: brand-wide, unfiltered, no constraint required;
+ *  - branch_staff: no arm at all, constrained or not.
+ */
+async function runStaffNotesQuery(
+  ticketId: string,
+  token: string | null,
+  branchId?: string | string[]
+): Promise<{ status: number; paths: string[] }> {
+  const structuredQuery: Record<string, any> = {
+    from: [{ collectionId: "staff_notes" }],
+  };
+  if (branchId !== undefined) {
+    structuredQuery.where = {
+      fieldFilter: {
+        field: { fieldPath: "branchId" },
+        // The Partner thread reader chunks its scope into `in` queries; the
+        // single-branch shape uses `==`. Both must be provable.
+        op: Array.isArray(branchId) ? "IN" : "EQUAL",
+        value: Array.isArray(branchId) ? arr(branchId.map((b) => str(b))) : str(branchId),
+      },
+    };
+  }
+  const res = await fetch(
+    `${ROOT}/support_tickets/${ticketId}:runQuery`,
+    {
+      method: "POST",
+      headers: {
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ structuredQuery }),
+    }
+  );
+  const frames: any[] = res.ok ? ((await res.json()) as any[]) : [];
+  const paths = (Array.isArray(frames) ? frames : [])
+    .map((frame) => frame?.document?.name)
+    .filter((name: unknown): name is string => typeof name === "string")
+    .map((name) => {
+      const marker = "/documents/";
+      const at = name.lastIndexOf(marker);
+      return at >= 0 ? name.slice(at + marker.length) : name;
+    });
+  return { status: res.status, paths };
+}
+
+describe("staff_notes LIST queries (branch constraints)", () => {
+  const NOTE_ONE = "support_tickets/ticket_branch_one/staff_notes/note_one";
+  const NOTE_LEGACY = "support_tickets/ticket_branch_one/staff_notes/note_legacy";
+  const NOTE_TWO = "support_tickets/ticket_branch_two/staff_notes/note_two";
+  const NOTE_THREE = "support_tickets/ticket_branch_three/staff_notes/note_three";
+
+  it("serves a branch_owner's OWN-branch constrained list, and only that branch", async () => {
+    const own = await runStaffNotesQuery("ticket_branch_one", TOKENS.branchOwner, BRANCH_IN);
+    expect(own.status).toBe(200);
+    expect(own.paths).toEqual(expect.arrayContaining([NOTE_ONE]));
+    // The untagged legacy note is in the same subcollection but carries no
+    // branchId, so an equality constraint can never return it.
+    expect(own.paths).not.toContain(NOTE_LEGACY);
+
+    // Constraining the SAME query at another outlet is not provable.
+    expect(
+      (await runStaffNotesQuery("ticket_branch_two", TOKENS.branchOwner, BRANCH_IN_2)).status
+    ).toBe(403);
+  });
+
+  it("refuses the UNFILTERED branch_owner list (rules are not filters)", async () => {
+    const unfiltered = await runStaffNotesQuery("ticket_branch_one", TOKENS.branchOwner);
+    expect(unfiltered.status).toBe(403);
+    expect(unfiltered.paths).toEqual([]);
+  });
+
+  it("serves a regional operator's assigned-branch list and refuses unassigned ones", async () => {
+    const assigned = await runStaffNotesQuery("ticket_branch_one", TOKENS.regional, BRANCH_IN);
+    expect(assigned.status).toBe(200);
+    expect(assigned.paths).toEqual(expect.arrayContaining([NOTE_ONE]));
+
+    // branch_three is outside the regional operator's registry scope.
+    expect(
+      (await runStaffNotesQuery("ticket_branch_three", TOKENS.regional, BRANCH_OUT)).status
+    ).toBe(403);
+    // Its unfiltered list is not provable either.
+    expect((await runStaffNotesQuery("ticket_branch_one", TOKENS.regional)).status).toBe(403);
+  });
+
+  it("lets brand and support list a whole subcollection with NO constraint", async () => {
+    const brand = await runStaffNotesQuery("ticket_branch_one", TOKENS.brand);
+    expect(brand.status).toBe(200);
+    expect(brand.paths).toEqual(expect.arrayContaining([NOTE_ONE, NOTE_LEGACY]));
+
+    const support = await runStaffNotesQuery("ticket_branch_one", TOKENS.support);
+    expect(support.status).toBe(200);
+    expect(support.paths).toEqual(expect.arrayContaining([NOTE_ONE, NOTE_LEGACY]));
+
+    // A brand operator's constrained list still works: no arm depends on the
+    // constraint for brand authority.
+    const brandScoped = await runStaffNotesQuery("ticket_branch_two", TOKENS.brand, BRANCH_IN_2);
+    expect(brandScoped.status).toBe(200);
+    expect(brandScoped.paths).toEqual(expect.arrayContaining([NOTE_TWO]));
+  });
+
+  it("serves an IN-shaped multi-branch list (the Partner chunk query) and never leaks a foreign branch", async () => {
+    // The reader chunks its scope: `where('branchId', 'in', [...heldBranchIds])`.
+    const own = await runStaffNotesQuery("ticket_branch_one", TOKENS.regional, [
+      BRANCH_IN,
+      BRANCH_IN_2,
+    ]);
+    expect(own.status).toBe(200);
+    expect(own.paths).toEqual(expect.arrayContaining([NOTE_ONE]));
+
+    // A chunk mixing an UNASSIGNED branch must not become a cross-branch read:
+    // either the whole query is refused (unprovable) or the foreign rows are
+    // absent. It must never return branch_three's note.
+    const mixed = await runStaffNotesQuery("ticket_branch_three", TOKENS.regional, [
+      BRANCH_IN,
+      BRANCH_OUT,
+    ]);
+    if (mixed.status === 200) {
+      expect(mixed.paths).not.toContain(NOTE_THREE);
+    } else {
+      expect(mixed.status).toBe(403);
+    }
+  });
+
+  it("keeps branch_staff and anonymous readers out of every note list", async () => {
+    // branch_staff holds no staff_notes arm at all — the constraint does not
+    // create one.
+    expect(
+      (await runStaffNotesQuery("ticket_branch_one", TOKENS.branchStaff, BRANCH_IN)).status
+    ).toBe(403);
+    expect((await runStaffNotesQuery("ticket_branch_one", TOKENS.branchStaff)).status).toBe(403);
+    // Suspended support fails closed, constrained or not.
+    expect(
+      (await runStaffNotesQuery("ticket_branch_one", TOKENS.inactiveSupport, BRANCH_IN)).status
+    ).toBe(403);
+    // Unauthenticated readers get nothing.
+    expect((await runStaffNotesQuery("ticket_branch_one", null, BRANCH_IN)).status).toBe(403);
+  });
+});

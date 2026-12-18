@@ -189,7 +189,11 @@ import {
   SUPPORT_REPLY_BODY,
   SUPPORT_REPLY_TITLE,
 } from "../src/modules/tickets/supportNotifications";
-import { dispatchTicketEscalationAlert } from "../src/modules/tickets/notificationDispatcher";
+import {
+  dispatchTicketEscalationAlert,
+  resolveEscalationTopic,
+} from "../src/modules/tickets/notificationDispatcher";
+import { filterSubscribableTopics } from "../src/modules/notifications/topics";
 import { sendFcmMessage } from "../src/modules/notifications/fcmClient";
 
 const { store, pushToCustomer, coreCalls } = hoisted;
@@ -737,6 +741,153 @@ describe("staff alerts for customer replies (branch/tier topics)", () => {
     // Staff-authored replies still notify the CUSTOMER only.
     expect(sendMock()).not.toHaveBeenCalled();
     expect(pushToCustomer).toHaveBeenCalledTimes(1);
+  });
+});
+
+/**
+ * W10-R5-F2 — BRANCHLESS tickets.
+ *
+ * A ticket filed without an outlet (an app-level complaint, a brand-wide issue)
+ * used to page `branch_general_tickets`, a topic that exists in NO subscriber
+ * allowlist (`notifications/topics.ts`). FCM ACKs a publish to an unsubscribed
+ * topic, so the dispatcher answered `sent`, the customer-reply retry marker was
+ * cleared, and the staff page was silently dropped with no record that it was
+ * owed. Branchless alerts now ride the `tickets_escalated` fan-out the reminder
+ * scheduler already uses for every ticket.
+ */
+describe("branchless staff alerts (W10-R5-F2)", () => {
+  const sendMock = () => vi.mocked(sendFcmMessage as any) as any;
+
+  function seedBranchlessTicket(id: string, overrides: Record<string, any> = {}) {
+    store[`support_tickets/${id}`] = {
+      id,
+      ticketNumber: "TICK-2026-9001",
+      customerId: "cust_1",
+      branchId: null,
+      status: "open",
+      timeline: [],
+      ...overrides,
+    };
+  }
+
+  it("publishes a branchless customer reply to tickets_escalated and retires the marker", async () => {
+    seedBranchlessTicket("tk_branchless");
+
+    const event: any = await addTicketMessage({
+      ticketId: "tk_branchless",
+      senderId: "cust_1",
+      senderName: "Customer",
+      senderRole: "customer",
+      text: "Nobody has answered me",
+      caller: { uid: "cust_1", role: "customer" },
+    });
+
+    // Exactly one page, on the topic brand/support/regional devices subscribe
+    // to — never the dead `branch_general_tickets` name.
+    expect(sendMock()).toHaveBeenCalledTimes(1);
+    const message = sendMock().mock.calls[0][0];
+    expect(message.topic).toBe("tickets_escalated");
+    expect(sendMock().mock.calls.map((c: any[]) => c[0].topic)).not.toContain(
+      "branch_general_tickets"
+    );
+    // Deep link + copy stay PII-free and the payload claims no branch.
+    expect(message.data).toMatchObject({
+      type: "ticket_customer_reply",
+      ticketId: "tk_branchless",
+      targetId: "tk_branchless",
+    });
+    expect(message.data.branchId).toBeUndefined();
+    expect(message.notification.body).not.toContain("Nobody has answered me");
+
+    // The page is PROVEN delivered to a subscribed audience, so the durable
+    // retry marker is retired in the same request.
+    expect(store["support_tickets/tk_branchless"].pendingCustomerReplyAlertId).toBeNull();
+    expect(
+      store[`notification_dispatch/${notificationAttemptId("staffAlerts", event.id)}`]
+    ).toMatchObject({ purpose: "staffAlerts", targetId: "tk_branchless", outcome: "sent" });
+  });
+
+  it("keeps the branchless retry marker when the fan-out publish fails", async () => {
+    seedBranchlessTicket("tk_branchless_fail");
+    sendMock().mockRejectedValueOnce(new Error("messaging/internal-error"));
+
+    const event: any = await addTicketMessage({
+      ticketId: "tk_branchless_fail",
+      senderId: "cust_1",
+      senderName: "Customer",
+      senderRole: "customer",
+      text: "Still nothing",
+      caller: { uid: "cust_1", role: "customer" },
+    });
+
+    // Message persisted, marker still owed, ledger records the failure so the
+    // scheduler's retry (same stable id) may re-open exactly one fan-out.
+    expect(store["support_tickets/tk_branchless_fail"].timeline).toHaveLength(1);
+    expect(store["support_tickets/tk_branchless_fail"].pendingCustomerReplyAlertId).toBe(
+      event.id
+    );
+    expect(
+      store[`notification_dispatch/${notificationAttemptId("staffAlerts", event.id)}`]
+    ).toMatchObject({ outcome: "failed", detail: "topic_delivery_incomplete" });
+  });
+
+  it("dedupes a branchless L1 escalation to ONE publish, not two", async () => {
+    seedBranchlessTicket("tk_branchless_esc");
+
+    await escalateTicket({
+      ticketId: "tk_branchless_esc",
+      targetTier: "brand_support",
+      reason: "no outlet",
+      escalatedBy: "staff_1",
+      escalatedByName: "Staff One",
+      caller: { uid: "staff_1", role: "support" },
+    });
+
+    // brand_support is L2: regional_managers + tickets_escalated, and NO branch
+    // copy because the ticket names no branch.
+    const topics = sendMock()
+      .mock.calls.map((c: any[]) => c[0].topic)
+      .sort();
+    expect(topics).toEqual(["regional_managers", "tickets_escalated"]);
+
+    // A branchless L1 alert resolves to tickets_escalated, which the escalation
+    // half also targets: the fan-out is a SET, so it must page once.
+    sendMock().mockClear();
+    await dispatchTicketEscalationAlert({
+      ticketId: "tk_branchless_esc",
+      ticketNumber: "TICK-2026-9001",
+      escalationLevel: "L1_STORE",
+      kind: "escalation",
+      stableId: "esc_branchless_l1",
+    });
+    expect(sendMock()).toHaveBeenCalledTimes(1);
+    expect(sendMock().mock.calls[0][0].topic).toBe("tickets_escalated");
+  });
+
+  it("only ever routes to topics a real staff device can subscribe to", () => {
+    // Drift guard for the vocabulary split: topics.ts is the ONLY subscriber
+    // allowlist, so a resolver output it cannot admit is a page nobody receives.
+    const topics = [
+      resolveEscalationTopic("L1_STORE"),
+      resolveEscalationTopic("L1_STORE", "b1"),
+      resolveEscalationTopic("L2_REGIONAL"),
+      resolveEscalationTopic("L2_REGIONAL", "b1"),
+      resolveEscalationTopic("L3_EXECUTIVE"),
+      resolveEscalationTopic("L3_EXECUTIVE", "b1"),
+    ];
+    const audiences = [
+      { role: "brand_owner", isBrandAdmin: true },
+      { role: "support" },
+      { role: "regional_manager", branchIds: ["b1"] },
+      { role: "branch_staff", branchIds: ["b1"] },
+      { role: "branch_owner", branchIds: ["b1"] },
+    ];
+    for (const topic of topics) {
+      const reachable = audiences.some((caller) =>
+        filterSubscribableTopics([topic], caller).includes(topic)
+      );
+      expect(reachable, `${topic} has no subscribable audience`).toBe(true);
+    }
   });
 });
 

@@ -287,7 +287,7 @@ describe("webhook-scoped rate limit", () => {
       // 4. The flood consumed the WEBHOOK budget only: a normal app route from
       //    the same address still answers (the general 100/15-min budget was
       //    untouched), and /health remains exempt from both.
-      const appRoute = await fetch(`${baseUrl}/coupons/available`, {
+      const appRoute = await fetch(`${baseUrl}/config/app`, {
         headers: { "x-forwarded-for": FLOOD_IP },
       });
       expect(appRoute.status).toBe(200);
@@ -332,7 +332,7 @@ describe("webhook-scoped rate limit", () => {
       expect(trailingSlash).not.toContain(429);
 
       // 2) The general budget is untouched by those 101 webhook-shaped calls.
-      const appRoute = await fetch(`${baseUrl}/coupons/available`, {
+      const appRoute = await fetch(`${baseUrl}/config/app`, {
         headers: { "x-forwarded-for": variantIp },
       });
       expect(appRoute.status).toBe(200);
@@ -365,7 +365,7 @@ describe("webhook-scoped rate limit", () => {
 
       // 5) 606 webhook-shaped deliveries, and the general budget is still
       //    intact (a single app call is served).
-      const stillServed = await fetch(`${baseUrl}/coupons/available`, {
+      const stillServed = await fetch(`${baseUrl}/config/app`, {
         headers: { "x-forwarded-for": variantIp },
       });
       expect(stillServed.status).toBe(200);
@@ -425,7 +425,7 @@ describe("webhook-scoped rate limit", () => {
     // The general budget was charged for the five bare 404s and this probe —
     // and nothing else. Any webhook-path request above leaking into the general
     // counter would read lower than 100 - 5 - 1.
-    const general = await fetch(`${baseUrl}/coupons/available`, {
+    const general = await fetch(`${baseUrl}/config/app`, {
       headers: { "x-forwarded-for": dispatchIp },
     });
     expect(general.status).toBe(200);

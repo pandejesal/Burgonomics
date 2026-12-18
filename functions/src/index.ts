@@ -700,6 +700,33 @@ const quoteRateLimiter = rateLimit({
 });
 
 /**
+ * Public offers list (`GET /coupons/available`): 30 per minute per caller
+ * identity, on top of the app-wide general budget.
+ *
+ * W10-R5-F3: this route is anonymously callable and each accepted call reads a
+ * page of the `coupons` collection (plus per-coupon usage counters), so the
+ * general 100/15min budget alone allowed one address to ask for a very large
+ * number of document reads. 30/minute is far above a real offers screen (it
+ * refreshes on open, not on a timer) and throttles a scrape loop; the caller is
+ * answered 429 with `RATE_LIMITED`, which the customer app treats as retryable
+ * (`offersService.list`). Keyed exactly like the other route budgets
+ * (`rateLimitClientKey`: uid when authenticated, else the trusted client
+ * address), so a shared-NAT customer cannot be starved by one abuser and an
+ * attacker cannot rotate accounts to escape the per-address bucket.
+ */
+const COUPON_AVAILABLE_WINDOW_MS = 60_000;
+const COUPON_AVAILABLE_MAX = 30;
+const couponAvailableLimiter = rateLimit({
+  windowMs: COUPON_AVAILABLE_WINDOW_MS,
+  max: COUPON_AVAILABLE_MAX,
+  message: { error: "Too many coupon requests, please try again later", code: "RATE_LIMITED" },
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req: Request) => `coupons-available:${rateLimitClientKey(req)}`,
+  validate: { forwardedHeader: false },
+});
+
+/**
  * Global second gate for the strict lanes. Runs AFTER the in-memory limiter
  * admitted the request (it is mounted after `otpAttemptLimiter` /
  * `quoteRateLimiter` in the route chain), so the per-instance damper still
@@ -1289,7 +1316,12 @@ app.post(
   validateBody(couponQuoteSchema),
   handleCouponQuote
 );
-app.get("/coupons/available", optionalAuthWithRevocationCheck, handleListAvailableCoupons);
+app.get(
+  "/coupons/available",
+  optionalAuthWithRevocationCheck,
+  couponAvailableLimiter,
+  handleListAvailableCoupons
+);
 
 // Staff management: owner / brand roles only. Branch staff cannot create or
 // disable a brand-wide promotion.
