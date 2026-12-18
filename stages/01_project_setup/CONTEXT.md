@@ -17,9 +17,18 @@
 1. Initialize/verify Vite + React + TypeScript configuration in both `burgonomics-foundation-core/` and `burgonomics-partner/`.
 2. Configure path aliases (`@/*` -> `src/*`) in `tsconfig.json` and `vite.config.ts`.
 3. Set up root `/functions` Firebase Cloud Functions v2 package (TypeScript, `firebase-admin`, `firebase-functions/v2`).
-4. Set up Capacitor core (`@capacitor/core`, `@capacitor/android`, `@capacitor/ios`, `@capacitor/push-notifications`, `@capacitor/geolocation`, `@capacitor/haptics`) with unique app IDs:
-   - Customer App: `com.burgonomics.app`
+4. Set up Capacitor core (`@capacitor/core`, `@capacitor/android`, `@capacitor/ios`, `@capacitor/push-notifications`, `@capacitor/geolocation`, `@capacitor/haptics`) with the shipped, verified app IDs:
+   - Customer App: `com.burgonomics`
    - Partner App: `com.burgonomics.partner`
+
+   These are the only identifiers in use: they agree across
+   `burgonomics-foundation-core/capacitor.config.ts` (`appId`), Android
+   `applicationId` and the iOS `PRODUCT_BUNDLE_IDENTIFIER` (same for the partner
+   app). `com.burgonomics.app` and `com.glassdoorsstudio.burgonomics*` are **stale**
+   identifiers from older handover material (that is the only place they appear;
+   never treat them as the current id). A store identifier is not a cosmetic
+   rename, so do not "fix" the native configs to match that prose.
+
 5. Establish environment variable templates (`.env.example`) for Firebase, Razorpay,
    Petpooja, Borzo/Shadowfax and in-house dispatch. Porter is retired (2026-10-22) — its
    variables stay unset and are not part of a new environment template.

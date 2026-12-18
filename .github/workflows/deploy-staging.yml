@@ -103,8 +103,21 @@ jobs:
           persist-credentials: false
 
       # Fail loud on any mismatch; burgonomics-prod is refused outright here.
+      # W10-R7-F9: same safe pattern as production — the input arrives via env,
+      # must equal the allowlisted staging id exactly, and is never interpolated
+      # into the script body.
       - name: Assert typed target is burgonomics-7faa8 (staging, never burgonomics-prod)
-        run: node scripts/release/assert-project.mjs burgonomics-7faa8 "${{ inputs.confirm_project }}"
+        env:
+          CONFIRM_PROJECT: ${{ inputs.confirm_project }}
+        run: |
+          set -euo pipefail
+          expected="burgonomics-7faa8"
+          case "${CONFIRM_PROJECT:-}" in
+            "$expected") ;;
+            "") echo "::error::confirm_project is empty — type ${expected} to confirm the staging target"; exit 1 ;;
+            *) echo "::error::confirm_project is not the allowlisted staging target ${expected} — refusing to deploy"; exit 1 ;;
+          esac
+          node scripts/release/assert-project.mjs "$expected" "$CONFIRM_PROJECT"
 
       - name: Set up Node.js 22
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4

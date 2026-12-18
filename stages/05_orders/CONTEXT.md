@@ -69,13 +69,22 @@ The Process/Outputs above are historical path/workflow guidance, not proof that
 those paths remain the current launch contract. Verify actual files; Porter is
 retired, and the settled delivery-provider direction is Borzo/Shadowfax/in-house.
 
-For Petpooja, the supplied vendor email of **28 October, 16:01**
-(`ALL PETPOOJA EMAILS.txt`, lines 276–278) requires the order `total` to include
-`tax_total`, COD collection to equal that total, and restaurant GST liability
-for this merchant (including delivery/packing GST if actually charged). Use the
-API's documented `collect_cash` wire key. Preserve an authoritative grand total
-that already includes GST; do not add GST twice or silently alter an already
-charged order. Unknown tax mappings/rates/price semantics must not become guesses.
+For Petpooja, the recorded contract facts (28 October vendor email, reviewed
+through a credential/contact-redacted view) are: the pushed order `total` must
+include `tax_total`, COD collection must equal that total, and restaurant GST
+liability is this merchant's (including delivery/packing GST if actually
+charged). Use the API's documented `collect_cash` wire key. Preserve an
+authoritative grand total that already includes GST; do not add GST twice or
+silently alter an already charged order. Unknown tax mappings/rates/price
+semantics must not become guesses.
+
+The vendor-email export itself (`ALL PETPOOJA EMAILS.txt`, 282 lines) is
+**external evidence and is NOT in this repository** — it contains a sandbox
+password, so it stays read-only outside the tree and no credential, sender
+address or raw message is reproduced here. The in-repo record of those facts is
+[`../08_menu/output/implementation-checks-20261028/README.md`](../08_menu/output/implementation-checks-20261028/README.md)
+(see also the redacted intake note in
+[`../08_menu/output/launch-plan-20261028/EIGHT-DAY-RECOVERY-20261029.md`](../08_menu/output/launch-plan-20261028/EIGHT-DAY-RECOVERY-20261029.md)).
 
 The 26 October email's sample-payload attachment is not embedded in the supplied
 text. Neither a sender-reported sandbox ACK nor “Waiting For Acceptance” proves

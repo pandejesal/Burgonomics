@@ -158,12 +158,16 @@ deletes `support-evidence/<uid>/**` from that same bucket with the Admin SDK.
 ## 5. 🛠️ Development & Deployment
 
 ### Local Emulation & Testing
+
+Run from this `functions/` directory, one command per line (PowerShell 5.1 cannot
+chain commands with `&&`):
+
 ```bash
 # 1. Install dependencies
-cd functions && npm install
+npm install
 
 # 2. Type check (0 errors)
-npx tsc --noEmit
+npm run typecheck
 
 # 3. Run the test suite (counts live in CI, not in this file)
 npm test
@@ -173,7 +177,7 @@ npm run build
 
 # 5. Start Firebase Emulators
 npm run serve
-# or: firebase emulators:start --only functions,firestore
+# or, from the repository root: firebase emulators:start --only functions,firestore
 ```
 
 ### Test Suites
@@ -189,11 +193,13 @@ BOTH the config and the project; `.firebaserc` defaults to staging, so a command
 names only a project can borrow the wrong deploy surface.
 
 ```bash
-# Production (project burgonomics-prod, config firebase.json with the prod VPC connector)
-cd functions && npm run build && cd ..
+# Production (project burgonomics-prod, config firebase.json with the prod VPC connector).
+# Run from the repository root; the predeploy hook builds functions, or build it first:
+npm run build --prefix functions
 npx firebase-tools deploy --config firebase.json --project burgonomics-prod --only functions
 
 # Staging (project burgonomics-7faa8, config firebase.staging.json — never firebase.json)
+npm run build --prefix functions
 npx firebase-tools deploy --config firebase.staging.json --project burgonomics-7faa8 --only functions
 ```
 

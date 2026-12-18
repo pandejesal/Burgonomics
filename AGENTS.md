@@ -109,14 +109,17 @@ Nexus operates autonomously with the following constraints:
      # Customer app (sibling checkout with its own package)
      npm test --prefix burgonomics-foundation-core
      npm run build:mobile --prefix burgonomics-foundation-core
-     # Partner app (sibling checkout): full web job, not typecheck+build alone
+     # Partner app (sibling checkout): full web job, not typecheck+build alone.
+     # The native/release node tests and Python guards are listed in
+     # burgonomics-partner/AGENTS.md and run from that directory.
      npm run typecheck --prefix burgonomics-partner
      npm run typecheck:config --prefix burgonomics-partner
      npm run typecheck:test-harness --prefix burgonomics-partner
      npm run typecheck:new-tests --prefix burgonomics-partner
      npm run lint --prefix burgonomics-partner
      npm test --prefix burgonomics-partner
-     npm run build --prefix burgonomics-partner
+     npm run build:staging --prefix burgonomics-partner
+     npm run check:budget --prefix burgonomics-partner
      ```
    - Run only the package lanes the change touches; CI runs all of them (`functions-ci.yml`, `root-guards.yml`, and each app repo's own CI).
    - Must be approved by Reviewer (`opencode/tinsel-alpha-free`) before merge.

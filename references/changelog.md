@@ -238,7 +238,7 @@
 
 ### Fixed & Hardened
 - **Petpooja POS Integration**:
-  - Resolved `isVeg` parsing bug in `petpooja.service.ts` removing `|| true` tautology.
+  - Resolved `isVeg` parsing bug in the Petpooja service (the historical `petpooja.service.ts` is gone; the live bridge is `functions/src/modules/petpooja/`) removing the `|| true` tautology.
   - Aligned `pushOrderToPetpooja` to send `app_key`, `app_secret`, and `access_token` in the JSON request body matching the Petpooja POS API standard.
   - Added bidirectional `normalizePetpoojaStatus` mapping numeric codes (`-1`, `1..3`, `4`, `5`, `10`) and string statuses.
   - Enforced `timingSafeEqual` in `verifyPetpoojaAuth` webhook middleware.
@@ -249,7 +249,7 @@
   - Added 10-minute quote fee lock TTL (`validForSeconds: 600`, `expiresAt`) in backend and partner app.
   - Centralized Haversine distance and Porter 2W rate card logic in `functions/src/core/utils/geo.utils.ts`.
 - **Customer App Payments**:
-  - Implemented production `RazorpayAdapter` in `burgonomics-foundation-core/src/core/integrations/razorpay` delegating to `paymentsService` with simulation and live test support.
+  - Implemented production `RazorpayAdapter` in `burgonomics-foundation-core/src/features/payments/adapters/razorpayAdapter.ts` (the `src/core/integrations/razorpay` path recorded by this entry no longer exists) delegating to `paymentsService` with simulation and live test support.
 - **Testing & Verification**:
   - Added comprehensive `e2e.flow.test.ts` validating complete lifecycle: Authoritative Pricing → Razorpay Route Split → Petpooja KOT Ingestion → Kitchen State Transition → Porter Dispatch → Webhook Lifecycle → Post-Checkout Auto-Refund.
 
@@ -258,7 +258,7 @@
 ## [2.5.1] — 2026-08-25 (India Security Hardening & Zero-Vulnerability Gate)
 
 ### Security & Hardening
-- **Cloud Functions v2 RBAC & Auth Middleware**: Created `requireAuth` enforcing ID token verification with `checkRevoked: true`, `requireRole` supporting 6-tier roles, and `verifyPetpoojaAuth` webhook validation in `functions/src/core/middleware.ts`.
+- **Cloud Functions v2 RBAC & Auth Middleware**: Created `requireAuth` enforcing ID token verification with `checkRevoked: true`, `requireRole` supporting the custom-claim role set (this entry originally recorded a 6-tier list; the canonical set is now 8 roles — `brand_owner`, `developer`, `support`, `regional_manager`, `branch_owner`, `branch_staff`, `driver`, `customer`), and `verifyPetpoojaAuth` webhook validation in `functions/src/core/middleware.ts`.
 - **API Protection**: Hardened all 15 Cloud Function endpoints with Bearer token authentication and role checking.
 - **Authoritative Server-Side Pricing Engine**: Hardened `pricing.engine.ts` with real-time Firestore `products` catalog price resolution to prevent client price tampering. Capped Grill Coins loyalty burn at 20% of subtotal.
 - **Firestore Security Rules Hardening**: Blocked mass-assignment of `role`, `isStaff`, `isBrandAdmin`, `isSuperAdmin`, `grillCoins`, and `loyaltyPoints` in `users/{userId}`. Restricted global catalog writes to `isBrandOwner()`.
@@ -277,7 +277,7 @@
 - **Production Android Release Binaries**: Compiled and verified Release APKs and Google Play App Bundles (`.aab`) for both `burgonomics-foundation-core` and `burgonomics-partner`.
 - **Specialized Core Benchmarks & Stress Suite**: Sub-millisecond calculation benchmarks for Customer 3-way cart (`549,692 ops/sec`) and Partner 5% Route Brand Royalty reconciliation (`713,674 ops/sec`).
 - **Physical Device Smoke Validation**: End-to-end photo-verified live smoke test on connected Android device (`RZCX51TXRKB`) covering all 12 modules across both apps.
-- **Team & Staff RBAC System**: 6-Tier role matrix (`brand_owner`, `regional_manager`, `branch_owner`, `branch_staff`, `support`, `developer`) with granular permissions.
+- **Team & Staff RBAC System**: granular permissions by custom-claim role. The original entry counted "6 tiers"; roles are exact strings, not tiers, and the canonical set is 8: `brand_owner`, `developer`, `support`, `regional_manager`, `branch_owner`, `branch_staff`, `driver`, `customer` (see `references/rbac.md` and `firestore.rules`).
 - **Franchise CRM Pipeline**: 4-tab Store Network Hub with 1-tap **"🚀 Convert to Store"** workflow.
 - **Real-Time Staff Chat & Kitchen Audio**: Firestore-native direct DMs, branch rooms, 1-click order/ticket reference attachments, and Web Audio QSR chime synthesizer.
 
@@ -301,6 +301,6 @@
 ## [1.0.0] — 2026-08-21 (Phase 1 Baseline)
 
 ### Added
-- Firestore security rules with custom claims (`brand_owner`, `branch_manager`, `cashier`).
+- Firestore security rules with custom claims (`brand_owner`, `branch_manager`, `cashier` — the last two are the legacy alias names; they map to `branch_owner` / `branch_staff`, and the canonical stored roles are the 8 listed in `references/rbac.md`).
 - Server-side pricing engine with 5% GST and tamper-proof verification.
-- Capacitor mobile initialization (`com.burgonomics.app` and `com.burgonomics.partner`).
+- Capacitor mobile initialization (`com.burgonomics` and `com.burgonomics.partner`; `com.burgonomics.app` in older handover prose is stale).

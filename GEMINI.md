@@ -34,14 +34,16 @@ You are **Antigravity**, the primary software engineering agent for Burgonomics.
    # Customer app
    npm test --prefix burgonomics-foundation-core
    npm run build:mobile --prefix burgonomics-foundation-core
-   # Partner app (full web job: all seven scripts, not typecheck+build alone)
+   # Partner app (full web job, not typecheck+build alone). Native/release
+   # node tests and Python guards run from burgonomics-partner/ per its AGENTS.md.
    npm run typecheck --prefix burgonomics-partner
    npm run typecheck:config --prefix burgonomics-partner
    npm run typecheck:test-harness --prefix burgonomics-partner
    npm run typecheck:new-tests --prefix burgonomics-partner
    npm run lint --prefix burgonomics-partner
    npm test --prefix burgonomics-partner
-   npm run build --prefix burgonomics-partner
+   npm run build:staging --prefix burgonomics-partner
+   npm run check:budget --prefix burgonomics-partner
    ```
 5. **The Edit-Source Principle**: When output is corrected during human review, trace the issue back to the source Layer 3 rule (`_config/` or `references/`) or Layer 2 contract (`stages/XX/CONTEXT.md`) and update it so errors never repeat.
 

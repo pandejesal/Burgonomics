@@ -13,13 +13,37 @@ Antigravity must never load the entire documentation base into context upfront. 
 ---
 
 ## 2. Mandatory Verification Gates
-Before completing any task, ticket, or stage, execute:
+
+Before completing any task, ticket, or stage, run the gate for every package you
+touched. There is no root `tsconfig.json` and no root build, so each package owns
+its commands: **one command per line**, never joined with `&&` or `;`
+(PowerShell 5.1 cannot chain them) — stop on the first non-zero exit.
 
 ```bash
-npx tsc --noEmit && npx vitest run && npm run build
+# Root: credential-free guard suites only
+npm test
+npm test --prefix shared
+# Firebase Cloud Functions backend
+npm test --prefix functions
+npm run build --prefix functions
+# Customer app (sibling checkout)
+npm test --prefix burgonomics-foundation-core
+npm run build:mobile --prefix burgonomics-foundation-core
+# Partner app (sibling checkout): the full web-job gate; native/release node
+# tests and Python guards run from burgonomics-partner/ per its AGENTS.md
+npm run typecheck --prefix burgonomics-partner
+npm run typecheck:config --prefix burgonomics-partner
+npm run typecheck:test-harness --prefix burgonomics-partner
+npm run typecheck:new-tests --prefix burgonomics-partner
+npm run lint --prefix burgonomics-partner
+npm test --prefix burgonomics-partner
+npm run build:staging --prefix burgonomics-partner
+npm run check:budget --prefix burgonomics-partner
 ```
 
 Zero compiler errors and zero test failures are required before code is committed.
+The same gate is enforced by CI (`.github/workflows/root-guards.yml` and
+`functions-ci.yml`), and the app repos run their own lanes.
 
 ---
 

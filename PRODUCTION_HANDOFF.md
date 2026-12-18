@@ -192,7 +192,11 @@ Follow this strict sequential order. Do not skip steps.
 ## 7. Known Residuals & Technical Risks
 
 - **Uncommitted Design System Tokens**: `references/ui_ux_spec.md` contains uncommitted palette tokens, typography tables, and gesture delta (excluded from accepted commits).
-- **Dead Documentation**: `stages/10_branches/CONTEXT.md:24` still mentions branch-level `features.porterEnabled` toggle (no code reads it).
+- **Dead Documentation**: `stages/10_branches/CONTEXT.md` §2 (Process step 2) still
+  lists the branch-level `features.porterEnabled` toggle. It is labelled historical
+  there and retained only for schema compatibility — no current code reads it (the
+  only live Porter switch is the backend env opt-in `PORTER_ENABLED="true"`; see
+  `references/firestore_schema.md`).
 - **Untested Physical Accessibility**: Lane 03 menu/a11y improvements have only been verified in headless Vitest; physical screen reader and device touch sweeps remain unperformed.
 - **Petpooja Cloud Storage Outage**: S3 bucket error reported in prior integration logs remains unexplained by vendor; 0/5 past webhook cases had confirmed fulfillment.
 - **Shadowfax Commercial Contract**: Signature scheme, webhook verification header, and declared value zero policy remain unconfirmed.
@@ -233,12 +237,29 @@ npm run build
   - Menu & touch a11y: `npx vitest run src/features/menu/components/MenuProductCard.test.tsx src/features/menu/components/CategoryNavRail.test.tsx src/features/menu/components/QuantityStepper.test.tsx src/features/favorites/components/FavoriteHeart.test.tsx src/features/menu/utils/categorySwipe.test.ts tests/search-state-races.test.ts` (12 files, 89 passed; red: 5 files / 21 failed).
 
 ### Partner App (`C:\Users\DELL\Desktop\Burgonomics\burgonomics-partner`)
+
+The partner repo's `web` job (`.github/workflows/ci.yml`) is the authority, and
+`AGENTS.md` mirrors it. Run one command per line — PowerShell 5.1 cannot chain
+with `&&` — and stop on the first non-zero exit:
+
 ```bash
+# Native/release guards (workflow validators, AASA, native config, dependency, rules mirror)
+node --test "scripts/*.test.cjs" "scripts/*.test.mjs" "tests/rules-mirror.workflow.test.mjs"
+# Python archive/privacy guards (use `python` on Windows when `python3` is not on PATH)
+python3 -m unittest discover -s scripts -p "test_*.py"
+# Staging compile check (CI web job) + boot-weight guard over the dist/ it wrote
+npm run build -- --mode staging
+npm run check:budget
+# TypeScript programs: app, configs/scripts, harness, named new tests
 npm run typecheck
-npm test -- --maxWorkers=2
-npm run build
+npm run typecheck:config
+npm run typecheck:test-harness
+npm run typecheck:new-tests
+# Lint and unit/component suite
+npm run lint
+npm test
 ```
-- Full Gate at `7374d3e`: 649 passed, 3 skipped; build exit 0 (lane-02 baseline at `6da19bc` was 85 files / 574 passed / 1 skipped).
+- Full Gate at `7374d3e` is historical (649 passed, 3 skipped; build exit 0; lane-02 baseline at `6da19bc` was 85 files / 574 passed / 1 skipped) — re-run the commands above at the current commit instead of quoting those counts.
 - Focused suites:
   - Restaurant dispatch: `npx vitest run tests/restaurant-dispatch-choice.test.tsx` (30/30 passed; red: 22 failed / 4 passed).
   - Petpooja demo catalog refusal: `npx vitest run src/services/petpoojaSync.test.ts` (11/11 passed).

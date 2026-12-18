@@ -11,6 +11,14 @@ This service follows the **Interpretable Context Methodology (ICM)** (arXiv:2603
 ---
 
 ## 🚦 Mandatory Verification Gate
+
+Run from this `functions/` directory, one command per line (never joined with
+`&&` — PowerShell 5.1 cannot chain commands); stop on the first non-zero exit:
+
 ```bash
-npm test && npm run build
+npm test
+npm run build
 ```
+
+`npm run build` is `tsc`, so a compile error fails the gate. The functions lane of
+`functions-ci.yml` is the authority on the current suite counts.

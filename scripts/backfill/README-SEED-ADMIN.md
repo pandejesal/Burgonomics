@@ -57,8 +57,10 @@ of existing `admins` rows. It performs **zero writes**.
 Manual equivalent:
 
 ```bash
-cd functions && ./node_modules/.bin/tsc -p ../scripts/backfill/tsconfig.json && \
-  node ../scripts/backfill/run.mjs seedFirstAdmin.js \
+# Run from the repository root; one command per line (PowerShell 5.1 has no &&).
+cd functions
+./node_modules/.bin/tsc -p ../scripts/backfill/tsconfig.json
+node ../scripts/backfill/run.mjs seedFirstAdmin.js \
   --uid "<firebaseAuthUid>" --email "<operator email address>" \
   --phone "<E.164 phone number>" --outlets ./outlets.json --project burgonomics-prod
 ```

@@ -143,7 +143,7 @@ test("typed-target and service-account gates stay unconditional for every scope"
   const target = stepNamed(CODE.deployProduction, "Assert typed target is burgonomics-prod");
   assert.ok(target, "typed-target gate missing");
   assert.doesNotMatch(target, /\n\s+if:/, "typed-target assertion must run for every deploy_scope");
-  assert.match(target, /assert-project\.mjs burgonomics-prod/);
+  assert.match(target, /assert-project\.mjs "\$expected"/);
 
   const sa = stepNamed(CODE.deployProduction, "Firebase service-account gate");
   assert.ok(sa, "service-account gate missing");
@@ -282,6 +282,118 @@ test("REGRESSION: an unconditional staging .env writer is rejected", () => {
   const block = fixture;
   const condition = /if:\s*(\$\{\{[^\n]+\}\})/.exec(block)?.[1] ?? "";
   assert.doesNotMatch(condition, FUNCTIONS_SCOPE, "fixture must model the pre-fix unconditional staging writer");
+});
+
+// --- W10-R7-F9: typed target confirmation is never interpolated -------------
+
+/**
+ * W10-R7-F9: `confirm_project` is free text from `workflow_dispatch`, and all
+ * three deploy lanes pasted it straight into the shell:
+ *
+ *     run: node scripts/release/assert-project.mjs burgonomics-prod "${{ inputs.confirm_project }}"
+ *
+ * A crafted value can close the quote and append commands on an
+ * approval-gated, secret-bearing runner. The fixed shape passes the input
+ * through an env var, compares it to the lane's allowlisted id, and fails
+ * closed on blank/anything else before the checker sees it — nothing from the
+ * expression is ever interpolated into the script body.
+ */
+const CONFIRM_LANES = [
+  ["deploy-hosting.yml", CODE.deployHosting, "burgonomics-prod", "Assert typed target is burgonomics-prod"],
+  ["deploy-production.yml", CODE.deployProduction, "burgonomics-prod", "Assert typed target is burgonomics-prod"],
+  [
+    "deploy-staging.yml",
+    CODE.deployStaging,
+    "burgonomics-7faa8",
+    "Assert typed target is burgonomics-7faa8 (staging, never burgonomics-prod)",
+  ],
+];
+
+/** Every `run:` scalar body in a workflow (block scalars and one-liners). */
+function runBodies(text) {
+  const bodies = [];
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; i += 1) {
+    const match = /^(\s*)run:\s*(.*)$/.exec(lines[i]);
+    if (!match) continue;
+    const indent = match[1].length;
+    if (match[2].trim() !== "" && match[2].trim() !== "|" && match[2].trim() !== ">") {
+      bodies.push({ line: i + 1, text: match[2] });
+      continue;
+    }
+    let body = [];
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const line = lines[j];
+      if (line.trim() !== "" && line.search(/\S/) <= indent) break;
+      body.push(line);
+    }
+    bodies.push({ line: i + 1, text: body.join("\n") });
+  }
+  return bodies;
+}
+
+function confirmGateProblems(name, stepBlock, expectedId, workflowText) {
+  const problems = [];
+  if (!stepBlock) return [`${name}: typed-target confirmation step missing`];
+  if (!/CONFIRM_PROJECT:\s*\$\{\{\s*inputs\.confirm_project\s*\}\}/.test(stepBlock)) {
+    problems.push(`${name}: confirm_project must be passed through an env var`);
+  }
+  const runBody = stepBlock.slice(stepBlock.indexOf("run:"));
+  if (/\$\{\{\s*inputs\.confirm_project\s*\}\}/.test(runBody)) {
+    problems.push(`${name}: confirm_project is interpolated into the run script`);
+  }
+  if (!new RegExp(`expected="${expectedId}"`).test(stepBlock)) {
+    problems.push(`${name}: the gate does not pin the allowlisted target ${expectedId}`);
+  }
+  if (!/"\$expected"\)\s*;;/.test(stepBlock)) {
+    problems.push(`${name}: no exact-match allowlist arm ("$expected")`);
+  }
+  const emptyArm = /""\)\s*echo\s+"::error::confirm_project is empty[^\n]*exit 1/.test(stepBlock);
+  const otherArm = /\*\)\s*echo\s+"::error::confirm_project is not the allowlisted[^\n]*exit 1/.test(stepBlock);
+  if (!emptyArm) problems.push(`${name}: a blank confirm_project must fail closed`);
+  if (!otherArm) problems.push(`${name}: any non-allowlisted confirm_project must fail closed`);
+  if (!/assert-project\.mjs "\$expected" "\$CONFIRM_PROJECT"/.test(stepBlock)) {
+    problems.push(`${name}: the typed value must reach assert-project.mjs as an argument, after the allowlist`);
+  }
+  if (workflowText && /\$\{\{\s*inputs\.confirm_project\s*\}\}/.test(
+    runBodies(workflowText)
+      .map((body) => body.text)
+      .join("\n"),
+  )) {
+    problems.push(`${name}: confirm_project still appears inside a run script`);
+  }
+  return problems;
+}
+
+test("every deploy lane validates the typed project through env + allowlist, never interpolation", () => {
+  const problems = CONFIRM_LANES.flatMap(([name, text, expected, stepName]) =>
+    confirmGateProblems(name, stepNamed(text, stepName), expected, text),
+  );
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+test("REGRESSION: the old interpolated confirm_project shape is rejected", () => {
+  const stale = [
+    "      - name: Assert typed target is burgonomics-prod",
+    '        run: node scripts/release/assert-project.mjs burgonomics-prod "${{ inputs.confirm_project }}"',
+  ].join("\n");
+  const problems = confirmGateProblems("deploy-production.yml", stale, "burgonomics-prod", stale);
+  assert.ok(problems.some((p) => /passed through an env var/.test(p)), problems.join("\n"));
+  assert.ok(problems.some((p) => /interpolated into the run script/.test(p)), problems.join("\n"));
+  assert.ok(problems.some((p) => /blank confirm_project must fail closed/.test(p)), problems.join("\n"));
+  assert.ok(problems.some((p) => /non-allowlisted confirm_project must fail closed/.test(p)), problems.join("\n"));
+  assert.ok(problems.some((p) => /appears inside a run script/.test(p)), problems.join("\n"));
+
+  // A gate that trusts the input without an allowlist is rejected too.
+  const noAllowlist = [
+    "      - name: Assert typed target is burgonomics-prod",
+    "        env:",
+    "          CONFIRM_PROJECT: ${{ inputs.confirm_project }}",
+    "        run: |",
+    "          node scripts/release/assert-project.mjs burgonomics-prod \"$CONFIRM_PROJECT\"",
+  ].join("\n");
+  const noAllowlistProblems = confirmGateProblems("deploy-production.yml", noAllowlist, "burgonomics-prod", noAllowlist);
+  assert.ok(noAllowlistProblems.some((p) => /does not pin the allowlisted target/.test(p)), noAllowlistProblems.join("\n"));
 });
 
 // --- W5-R2-F1 / F3 ---------------------------------------------------------

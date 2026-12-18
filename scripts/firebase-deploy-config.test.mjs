@@ -1011,12 +1011,12 @@ function fencedCommandLines(text) {
 }
 
 /** Problems for one npm gate command: the script must exist where it is run. */
-function gateLineProblems(doc, line, root) {
+function gateLineProblems(doc, line, root, defaultDirectory = ".") {
   if (/\bnpx\s+(?:tsc|vitest)\b/.test(line)) {
     return [`${doc}: a root npx tsc/vitest gate cannot resolve a project: ${line}`];
   }
   const prefix = /--prefix\s+["']?([^\s"']+)["']?/.exec(line)?.[1];
-  const directory = prefix ?? ".";
+  const directory = prefix ?? defaultDirectory;
   const script = /^npm\s+(?:--prefix\s+\S+\s+)?(test|run\s+([A-Za-z0-9:_-]+))/.exec(line);
   if (!script) return [`${doc}: unparseable npm gate command: ${line}`];
   const scriptName = script[1] === "test" ? "test" : script[2];
@@ -1180,6 +1180,319 @@ test("REGRESSION: an impossible root gate command is rejected", () => {
   const problems = gateCommandProblems("fixture.md", npmGate, ROOT);
   assert.ok(problems.some((p) => /script 'build' missing from \.\/package\.json/.test(p)), problems.join("\n"));
   assert.ok(problems.some((p) => /no-such-package/.test(p)), problems.join("\n"));
+});
+
+// --- W10-R7-F1/F2: no documented command chains with `&&` --------------------
+
+/**
+ * W10-R7-F1/F2: `_config/agent_protocols.md` still published the impossible
+ * root gate (`npx tsc --noEmit && npx vitest run && npm run build`), and the
+ * same `a && b` shape survived in `functions/AGENTS.md`, `functions/README.md`,
+ * the root README, the RELEASE guide (including `cd app && npm run build &&
+ * cd ..`) and `scripts/backfill/README-SEED-ADMIN.md`. PowerShell 5.1 has no
+ * `&&`, and a root `npx tsc/vitest` run cannot resolve a project (there is no
+ * root tsconfig).
+ *
+ * The detector reads fenced code blocks only: a prose sentence that MENTIONS
+ * `&&` ("never join commands with `&&`") is a rule, and a JS/TypeScript snippet
+ * (`if (a && b)`) is code — neither is a copy-paste gate line.
+ */
+const DOC_COMMAND_START =
+  /^(?:\$\s+)?(?:sudo\s+)?(?:npm|npx|node|python|pip|cd|firebase|git|pwsh|powershell|bun|bunx|yarn|pnpm|gradlew|\.\/gradlew)\b/;
+/** npm sub-commands that name a package script (install/serve are not gates). */
+const NPM_SCRIPT_LINE = /^npm\s+(?:--prefix\s+\S+\s+)?(?:test\b|run\s)/;
+
+function chainedCommandProblems(name, text) {
+  const problems = [];
+  for (const match of text.matchAll(/```[A-Za-z0-9_+-]*\r?\n([\s\S]*?)```/g)) {
+    for (const raw of match[1].split(/\r?\n/)) {
+      const line = raw.trim();
+      if (!line || line.startsWith("#")) continue;
+      if (!line.includes("&&")) continue;
+      if (!DOC_COMMAND_START.test(line)) continue;
+      problems.push(
+        `${name}: fenced command chains with && (PowerShell 5.1 cannot run it): ${line.slice(0, 160)}`,
+      );
+    }
+  }
+  return problems;
+}
+
+/** Every operator/agent doc the gate instructions live in (shipped tree only). */
+function docChainingDocs(root) {
+  const found = new Set();
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    if (entry.isFile() && entry.name.endsWith(".md") && !LOCAL_ONLY_DOCS.has(entry.name)) {
+      found.add(entry.name);
+    }
+  }
+  const walk = (rel) => {
+    const full = path.join(root, rel);
+    if (!existsSync(full)) return;
+    for (const entry of readdirSync(full, { withFileTypes: true })) {
+      const childRel = path.posix.join(rel, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name === "node_modules") continue;
+        walk(childRel);
+      } else if (entry.name.endsWith(".md")) {
+        found.add(childRel);
+      }
+    }
+  };
+  for (const dir of ["_config", "stages", "references", "docs", "client-handover", "scripts"]) walk(dir);
+  for (const doc of ["functions/AGENTS.md", "functions/README.md"]) {
+    if (existsSync(path.join(root, doc))) found.add(doc);
+  }
+  return [...found].sort();
+}
+
+test("every documented command gate runs one command per line, never a && chain", () => {
+  const docs = docChainingDocs(ROOT);
+  assert.ok(docs.length >= 60, `expected the operator/agent docs, found ${docs.length}`);
+  for (const doc of ["README.md", "functions/README.md", "functions/AGENTS.md", "_config/agent_protocols.md", "RELEASE_AND_INTEGRATION_GUIDE.md"]) {
+    assert.ok(docs.includes(doc), `${doc} must be in the scanned set`);
+  }
+  const problems = docs.flatMap((rel) =>
+    chainedCommandProblems(rel, readFileSync(path.join(ROOT, rel), "utf8")),
+  );
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+test("REGRESSION: a && gate line in a fenced block fails; prose and JS snippets do not", () => {
+  const stale = "```bash\nnpx tsc --noEmit && npx vitest run && npm run build\n```";
+  assert.equal(chainedCommandProblems("fixture.md", stale).length, 1);
+  assert.equal(
+    chainedCommandProblems("fixture.md", "```bash\ncd app && npm run build && cd ..\n```").length,
+    1,
+  );
+  // The rule itself, a prose mention, and a JS expression are not commands.
+  assert.deepEqual(
+    chainedCommandProblems(
+      "fixture.md",
+      [
+        "One command per line, never joined with `&&` (PowerShell 5.1 cannot chain them).",
+        "```js",
+        "if (isBrandOwner() && ownsBranch(branchId)) { allow(); }",
+        "```",
+        "| gate | `npx tsc --noEmit && npm run build` |",
+      ].join("\n"),
+    ),
+    [],
+  );
+});
+
+/**
+ * W10-R7-F1/F2 (script existence): the canonical per-package gate must name only
+ * scripts the named package defines. The block is selected by its functions
+ * lane, so an unrelated fenced example (`npm install`) is not misread as a gate.
+ */
+function gateBlocks(text, selector = /npm\s+test\s+--prefix\s+functions/) {
+  return [...text.matchAll(/```[A-Za-z0-9_+-]*\r?\n([\s\S]*?)```/g)]
+    .map((match) => match[1])
+    .filter((body) => selector.test(body));
+}
+
+function fullGateProblems(
+  doc,
+  text,
+  root,
+  defaultDirectory = ".",
+  minimum = 2,
+  selector = /npm\s+test\s+--prefix\s+functions/,
+) {
+  const blocks = gateBlocks(text, selector);
+  if (blocks.length === 0) return [`${doc}: no fenced block carries the per-package gate`];
+  const problems = [];
+  for (const body of blocks) {
+    const commands = body
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line && !line.startsWith("#") && NPM_SCRIPT_LINE.test(line));
+    if (commands.length < minimum) {
+      problems.push(`${doc}: the gate block lists ${commands.length} npm script command(s)`);
+    }
+    for (const line of commands) problems.push(...gateLineProblems(doc, line, root, defaultDirectory));
+  }
+  return problems;
+}
+
+const PER_PACKAGE_GATE_DOCS = [
+  "AGENTS.md",
+  "GEMINI.md",
+  "README.md",
+  "_config/agent_protocols.md",
+  "RELEASE_AND_INTEGRATION_GUIDE.md",
+];
+
+test("the canonical gate docs list real, package-scoped commands (no root npx gate)", () => {
+  const problems = PER_PACKAGE_GATE_DOCS.flatMap((doc) =>
+    fullGateProblems(doc, readFileSync(path.join(ROOT, doc), "utf8"), ROOT),
+  );
+  assert.deepEqual(problems, [], problems.join("\n"));
+
+  for (const doc of ["_config/agent_protocols.md", "RELEASE_AND_INTEGRATION_GUIDE.md"]) {
+    const text = readFileSync(path.join(ROOT, doc), "utf8");
+    assert.match(text, /npm test --prefix functions/, `${doc}: functions test lane missing`);
+    assert.match(text, /npm run build --prefix functions/, `${doc}: functions build lane missing`);
+    assert.match(text, /npm run build:mobile --prefix burgonomics-foundation-core/, `${doc}: customer build lane missing`);
+    for (const script of ["typecheck:config", "typecheck:test-harness", "typecheck:new-tests", "lint"]) {
+      assert.match(
+        text,
+        new RegExp(`npm run ${script} --prefix burgonomics-partner`),
+        `${doc}: partner ${script} lane missing`,
+      );
+    }
+  }
+});
+
+test("the backend entrypoints gate with scripts functions/package.json defines", () => {
+  for (const doc of ["functions/AGENTS.md", "functions/README.md"]) {
+    const text = readFileSync(path.join(ROOT, doc), "utf8");
+    const problems = fullGateProblems(doc, text, ROOT, "functions", 2, /^npm\s+test\s*$/m);
+    assert.deepEqual(problems, [], problems.join("\n"));
+    assert.match(text, /npm test/, `${doc}: test lane missing`);
+    assert.match(text, /npm run build/, `${doc}: build lane missing`);
+  }
+});
+
+test("REGRESSION: a gate block naming a script its package lacks fails", () => {
+  const blocks = ["```bash", "npm test --prefix functions", "npm run nope --prefix functions", "```"].join("\n");
+  const problems = fullGateProblems("fixture.md", blocks, ROOT, ".", 2);
+  assert.ok(problems.some((p) => /script 'nope' missing from functions\/package\.json/.test(p)), problems.join("\n"));
+  // The functions-local shape resolves against functions/package.json.
+  const local = ["```bash", "npm test", "npm run build", "```"].join("\n");
+  assert.deepEqual(fullGateProblems("fixture.md", local, ROOT, "functions", 2, /^npm\s+test\s*$/m), []);
+});
+
+// --- W10-R7-F4/F5/F6: live docs state the real app id, status and paths ------
+
+/**
+ * W10-R7-F4: `stages/01_project_setup/CONTEXT.md` set the customer app id to
+ * `com.burgonomics.app`, which matches neither `capacitor.config.ts`
+ * (`appId`), Android `applicationId` nor iOS `PRODUCT_BUNDLE_IDENTIFIER` (all
+ * `com.burgonomics`). Dated evidence packets may quote the old prose; a live
+ * instruction doc may only mention it as stale.
+ */
+const WRONG_APP_ID = /com\.burgonomics\.app/;
+const WRONG_APP_ID_CORRECTION =
+  /\b(stale|obsolete|superseded|historical|older|legacy|retired)\b|do not|must not|no longer|never rename|not the current/i;
+
+function wrongAppIdProblems(doc, text) {
+  const problems = [];
+  text.split(/\r?\n/).forEach((line, index) => {
+    if (!WRONG_APP_ID.test(line)) return;
+    if (WRONG_APP_ID_CORRECTION.test(line)) return;
+    problems.push(
+      `${doc}:${index + 1} presents com.burgonomics.app as the customer app id (native id is com.burgonomics): ${line.trim().slice(0, 140)}`,
+    );
+  });
+  return problems;
+}
+
+test("live docs never present com.burgonomics.app as the current customer app id", () => {
+  const docs = [...new Set([...shippedMarkdown(ROOT), ...stageContextDocs(ROOT)])];
+  const problems = docs.flatMap((doc) =>
+    wrongAppIdProblems(doc, readFileSync(path.join(ROOT, doc), "utf8")),
+  );
+  assert.deepEqual(problems, [], problems.join("\n"));
+  const stage01 = readFileSync(path.join(ROOT, "stages/01_project_setup/CONTEXT.md"), "utf8");
+  assert.match(stage01, /Customer App: `com\.burgonomics`/, "stage 01 must name the real customer app id");
+});
+
+test("REGRESSION: a doc presenting com.burgonomics.app as current fails the app-id guard", () => {
+  const stale = "   - Customer App: `com.burgonomics.app`";
+  const problems = wrongAppIdProblems("stages/01_project_setup/CONTEXT.md", stale);
+  assert.equal(problems.length, 1, problems.join("\n"));
+  assert.deepEqual(
+    wrongAppIdProblems(
+      "stages/08_menu/output/x.md",
+      "`com.burgonomics.app` in older handover prose is obsolete; the native id is `com.burgonomics`.",
+    ),
+    [],
+  );
+});
+
+/**
+ * W10-R7-F5: the root README's health matrix ended with "✅ Release Ready"
+ * while §4 of `PRODUCTION_HANDOFF.md` lists live blockers (Petpooja merchant
+ * keys, Razorpay live keys, courier contracts, APNs/VAPID, store submission,
+ * legal sign-off). A status claim must be either resolved or explicitly denied.
+ */
+const RELEASE_READY_CLAIM = /release[\s-]ready/i;
+const RELEASE_READY_NEGATION =
+  /\b(?:not|never|no|until|blocked|pending|open)\b|n't/i;
+
+function releaseReadyClaimProblems(name, text) {
+  const problems = [];
+  text.split(/\r?\n/).forEach((line, index) => {
+    if (!RELEASE_READY_CLAIM.test(line)) return;
+    if (RELEASE_READY_NEGATION.test(line)) return;
+    problems.push(`${name}:${index + 1} claims release readiness: ${line.trim().slice(0, 140)}`);
+  });
+  return problems;
+}
+
+test("the README does not claim release-ready while external blockers are open", () => {
+  const readme = readFileSync(path.join(ROOT, "README.md"), "utf8");
+  const problems = releaseReadyClaimProblems("README.md", readme);
+  assert.deepEqual(problems, [], problems.join("\n"));
+  assert.match(readme, /PRODUCTION_HANDOFF\.md/, "the status must point at the blocker register");
+  assert.match(readme, /not release-ready|Not "Release Ready"/i, "the README must state the real status");
+});
+
+test("REGRESSION: an affirmative Release Ready status line fails the status guard", () => {
+  assert.equal(releaseReadyClaimProblems("README.md", "| **Total** | ✅ **Release Ready** |").length, 1);
+  assert.deepEqual(
+    releaseReadyClaimProblems("README.md", "🚧 **Not release-ready — external blockers open**"),
+    [],
+  );
+});
+
+/**
+ * W10-R7-F6: `client-handover/OWNER_INFO_NEEDED.md` pointed operators at
+ * `functions/src/scripts/seed.ts` and `functions/src/modules/pricing/`, neither
+ * of which exists (seeds live in `scripts/backfill/`, pricing in
+ * `functions/src/modules/payments/`). Every backticked repo path it carries must
+ * resolve on disk; a bare file name or an app-relative `src/...` is resolved
+ * against the customer app, not the root.
+ */
+const OWNER_INFO_DOC = "client-handover/OWNER_INFO_NEEDED.md";
+const OWNER_INFO_PATH = /`([^`\s]*\/[^`\s]*\.(?:ts|tsx|mjs|cjs|js|md|json|example))`/g;
+
+function ownerInfoPathProblems(text, root) {
+  const problems = [];
+  for (const match of text.matchAll(OWNER_INFO_PATH)) {
+    const token = match[1].replace(/[#:].*$/, "");
+    const candidates = [token, `burgonomics-foundation-core/${token}`, `functions/${token}`];
+    if (!candidates.some((candidate) => existsSync(path.join(root, candidate)))) {
+      problems.push(`${OWNER_INFO_DOC}: names ${token}, which does not exist`);
+    }
+  }
+  return problems;
+}
+
+test("every repo path the owner-info doc names resolves on disk", () => {
+  const text = readFileSync(path.join(ROOT, OWNER_INFO_DOC), "utf8");
+  const problems = ownerInfoPathProblems(text, ROOT);
+  assert.deepEqual(problems, [], problems.join("\n"));
+  assert.ok(
+    /functions\/src\/modules\/payments\/pricing\.engine\.ts/.test(text),
+    "the owner-info doc must name the real pricing engine path",
+  );
+  assert.doesNotMatch(text, /functions\/src\/scripts\/seed\.ts/, "the phantom seed path is back");
+  assert.doesNotMatch(text, /functions\/src\/modules\/pricing\//, "the phantom pricing directory is back");
+});
+
+test("REGRESSION: a phantom functions path in the owner-info doc fails", () => {
+  const stale = "`functions/src/scripts/seed.ts`, `functions/src/modules/pricing/`, `src/routes/about.tsx`";
+  const problems = ownerInfoPathProblems(stale, ROOT);
+  assert.ok(problems.some((p) => /functions\/src\/scripts\/seed\.ts/.test(p)), problems.join("\n"));
+  // The customer-app-relative form resolves against the app checkout.
+  assert.equal(
+    ownerInfoPathProblems("`src/routes/about.tsx`", ROOT).length,
+    0,
+    "an app-relative path must resolve against the customer app",
+  );
 });
 
 

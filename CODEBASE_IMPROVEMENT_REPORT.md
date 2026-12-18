@@ -235,7 +235,17 @@ flowchart TD
 - [x] Add Zod validation schemas on money/dispatch HTTP handlers (10 routes: payments ×3, petpooja ×3, porter ×2, OTP, manual dispatch). Remainder: non-critical routes.
 - [x] Establish a 20-basket pricing parity test suite in CI.
 - [ ] Enforce zero `as any` at API and Firestore boundaries.
-- [ ] Pass mandatory verification gate:
+- [ ] Pass mandatory verification gate (one command per line; there is no root
+  `tsconfig.json`, so each package owns its commands):
   ```bash
-  npx tsc --noEmit && npx vitest run && npm run build
+  npm test
+  npm test --prefix shared
+  npm test --prefix functions
+  npm run build --prefix functions
+  npm test --prefix burgonomics-foundation-core
+  npm run build:mobile --prefix burgonomics-foundation-core
+  npm run typecheck --prefix burgonomics-partner
+  npm run lint --prefix burgonomics-partner
+  npm test --prefix burgonomics-partner
+  npm run build --prefix burgonomics-partner
   ```

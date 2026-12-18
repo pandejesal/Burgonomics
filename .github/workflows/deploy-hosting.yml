@@ -120,8 +120,22 @@ jobs:
         with:
           persist-credentials: false
 
+      # W10-R7-F9: confirm_project is caller-controlled free text. It never
+      # reaches the script body by expression interpolation; it arrives as an
+      # env var, must equal the lane's allowlisted project id exactly (fail
+      # closed on blank/anything else), and only then is passed to the checker.
       - name: Assert typed target is burgonomics-prod
-        run: node scripts/release/assert-project.mjs burgonomics-prod "${{ inputs.confirm_project }}"
+        env:
+          CONFIRM_PROJECT: ${{ inputs.confirm_project }}
+        run: |
+          set -euo pipefail
+          expected="burgonomics-prod"
+          case "${CONFIRM_PROJECT:-}" in
+            "$expected") ;;
+            "") echo "::error::confirm_project is empty — type ${expected} to confirm the production target"; exit 1 ;;
+            *) echo "::error::confirm_project is not the allowlisted target ${expected} — refusing to deploy hosting"; exit 1 ;;
+          esac
+          node scripts/release/assert-project.mjs "$expected" "$CONFIRM_PROJECT"
 
       # An empty ref would resolve to the default branch silently; reject it and
       # any shell-unsafe characters before a checkout runs.

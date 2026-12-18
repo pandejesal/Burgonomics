@@ -270,21 +270,26 @@ Production and staging are not interchangeable.
 # 1. Deploy Firestore Security Rules & Indexes
 npx firebase-tools deploy --config firebase.json --project burgonomics-prod --only firestore
 
-# 2. Deploy Cloud Functions v2
-cd functions
-npm run build
-cd ..
+# 2. Build and deploy Cloud Functions v2 (one command per line; PowerShell 5.1 cannot chain with &&)
+npm run build --prefix functions
 npx firebase-tools deploy --config firebase.json --project burgonomics-prod --only functions
 
-# 3. Deploy Multi-Site Web Hosting (normally the manual deploy-hosting.yml lane,
-#    which builds both publish dirs and validates the AASA/assetlinks first)
-cd burgonomics-foundation-core && npm run build && cd ..
-cd burgonomics-partner && npm run build && cd ..
+# 3. Deploy Multi-Site Web Hosting. The publish dirs are `dist/mobile` (customer,
+#    vite.mobile.config.ts) and `dist` (partner) — a plain `npm run build` does NOT
+#    produce the customer publish dir. The manual deploy-hosting.yml lane is the
+#    normal path: it builds both publish dirs with APPLE_TEAM_ID, runs the AASA/
+#    assetlinks validator, then deploys hosting only. To do it by hand, build both
+#    publish dirs, validate, and only then deploy:
+npm run build:mobile --prefix burgonomics-foundation-core
+npm run build:mobile --prefix burgonomics-partner
+node scripts/validate-mobile-hosting.cjs
 npx firebase-tools deploy --config firebase.json --project burgonomics-prod --only hosting:burgonomics-app,hosting:burgonomics-partner
+node scripts/verify-live-hosting.mjs
 
 # Staging (project burgonomics-7faa8) — NEVER firebase.json here: it points at a
 # production VPC resource. Use the staging config and name the staging project.
 npx firebase-tools deploy --config firebase.staging.json --project burgonomics-7faa8 --only firestore
+npm run build --prefix functions
 npx firebase-tools deploy --config firebase.staging.json --project burgonomics-7faa8 --only functions
 ```
 
@@ -292,20 +297,27 @@ npx firebase-tools deploy --config firebase.staging.json --project burgonomics-7
 
 ## 8. Automated Verification & Build Commands
 
-**Historical record only — not current evidence.** The counts below were recorded in an earlier snapshot and have not been re-verified by this document. Run the commands at the current commit and record the SHA, date and actual counts instead of quoting this table:
+**Historical record only — not current evidence.** The counts below were recorded in an earlier snapshot and have not been re-verified by this document. Run the commands at the current commit and record the SHA, date and actual counts instead of quoting this table. The root has no `tsconfig.json` and no build: each package owns its commands, one per line (never joined with `&&` — PowerShell 5.1 cannot chain them).
 
 ```bash
 # 1. Backend Functions (historical count: 230)
-cd functions
-npx tsc --noEmit && npm test && npm run build
+npm test --prefix functions
+npm run build --prefix functions
 
-# 2. Partner POS App (historical count: 151)
-cd ../burgonomics-partner
-npx tsc --noEmit && npm test && npm run build
+# 2. Partner POS App (historical count: 151) — the app repo's full web-job gate.
+# Native/release node tests and Python guards run from burgonomics-partner/ per AGENTS.md.
+npm run typecheck --prefix burgonomics-partner
+npm run typecheck:config --prefix burgonomics-partner
+npm run typecheck:test-harness --prefix burgonomics-partner
+npm run typecheck:new-tests --prefix burgonomics-partner
+npm run lint --prefix burgonomics-partner
+npm test --prefix burgonomics-partner
+npm run build:staging --prefix burgonomics-partner
+npm run check:budget --prefix burgonomics-partner
 
 # 3. Customer App (historical count: 221)
-cd ../burgonomics-foundation-core
-npx tsc --noEmit && npm test && npm run build
+npm test --prefix burgonomics-foundation-core
+npm run build:mobile --prefix burgonomics-foundation-core
 ```
 
 | Package | Test Suites (historical) | Total Tests (historical) | Status |

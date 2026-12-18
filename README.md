@@ -92,46 +92,66 @@ never stored roles.
 | **Backend Functions** | `functions/` | ✅ `tsc --noEmit` (0 errors) | ✅ CI suites: Petpooja, E2E flow, Pricing, Tickets + authz + notify, Razorpay, Auth, Payments, Webhooks, Notifications, Escalator, Env fail-closed; legacy Porter adapter (retired) | ✅ `dist/index.js` |
 | **Customer App** | `burgonomics-foundation-core/` | ✅ `tsc --noEmit` (0 errors) | ✅ CI suites: Pricing, Cart 3-way, BOGO, Parity, Reconcile, Auth, Payments, Support, Benchmarks; legacy Porter (retired) | ✅ `dist/mobile/` |
 | **Partner POS App** | `burgonomics-partner/` | ✅ `tsc --noEmit` (0 errors) | ✅ CI suites: KDS, Thermal KOT, RBAC, Analytics, Tickets, Orders, Settings; legacy Porter logistics (retired) | ✅ `dist/` |
-| **Total Monorepo Suite** | **Monorepo** | ✅ **0 Type Errors** | ✅ **Each lane runs in its own CI** (counts and status live there, not in this file) | ✅ **Release Ready** |
+| **Total Monorepo Suite** | **Monorepo** | ✅ **0 Type Errors** | ✅ **Each lane runs in its own CI** (counts and status live there, not in this file) | 🚧 **Not release-ready — external blockers open** |
+
+> **Not "Release Ready".** Code gates and CI suites are green, but production
+> launch is blocked on owner/external items that no local build can close —
+> FSSAI licence numbers, live Petpooja merchant keys and vendor-side callback
+> registration, live Razorpay keys/webhooks, Borzo/Shadowfax contracts and
+> credentials, APNs/VAPID push credentials, Apple/Play signing and store
+> submission, and the support-email/legal sign-off. The current list lives in
+> [PRODUCTION_HANDOFF.md](PRODUCTION_HANDOFF.md) §4,
+> [client-handover/OWNER_INFO_NEEDED.md](client-handover/OWNER_INFO_NEEDED.md) and
+> [references/accepted-residuals.md](references/accepted-residuals.md). Do not
+> describe the platform as release-ready until those are signed off.
 
 ---
 
 ## ⚡ Quick Start & Development
 
+Every command below runs from the repository root and names its package with
+`--prefix`; run **one command per line** (PowerShell 5.1 cannot chain with `&&`).
+
 ### 1. Install Dependencies
 ```bash
 # Backend Functions
-cd functions && npm install
+npm install --prefix functions
 
 # Customer App
-cd ../burgonomics-foundation-core && npm install
+npm install --prefix burgonomics-foundation-core
 
 # Partner POS App
-cd ../burgonomics-partner && npm install
+npm install --prefix burgonomics-partner
 ```
 
 ### 2. Run Local Development Servers
 ```bash
 # Terminal 1: Customer App (Port 5173)
-cd burgonomics-foundation-core && npm run dev
+npm run dev --prefix burgonomics-foundation-core
 
 # Terminal 2: Partner POS App (Port 5174)
-cd burgonomics-partner && npm run dev
+npm run dev --prefix burgonomics-partner
 
 # Terminal 3: Firebase Functions Local Shell / Emulators
-cd functions && npm run serve
+npm run serve --prefix functions
 ```
 
 ### 3. Run Test Suites
 ```bash
+# Credential-free root guard suites (deploy configs, scripts, docs contracts)
+npm test
+
+# Shared schemas + pricing contracts
+npm test --prefix shared
+
 # Run all backend unit suites
-cd functions && npm test
+npm test --prefix functions
 
 # Run all customer app suites
-cd ../burgonomics-foundation-core && npm test
+npm test --prefix burgonomics-foundation-core
 
 # Run all partner POS suites
-cd ../burgonomics-partner && npm test
+npm test --prefix burgonomics-partner
 ```
 
 Test counts grow with every hardening lane, so this file states which suites run

@@ -124,7 +124,7 @@ Akshar Chowk: ___ | Motera: ___ | other outlets: ___
 - [ ] **F1. Real outlet list** — name, address, city/state/pincode, phone,
   lat/lng, `petpoojaRestId`, hours, fulfillment modes, ETA, delivery fee/radius,
   pricing overrides.
-  `functions/src/scripts/seed.ts`, `src/features/stores/models/Store.ts`
+  `functions/src/modules/stores/resolveStoreWrite.ts`, `scripts/backfill/store-hours.mjs`, `burgonomics-foundation-core/src/features/stores/models/Store.ts`
   Values: ___
 - [ ] **F2. Confirm the production fallback values** (Ahmedabad defaults,
   support phone, 11:00–23:00, delivery fee, radius).
@@ -134,25 +134,29 @@ Akshar Chowk: ___ | Motera: ___ | other outlets: ___
   (CGST 2.5% + SGST 2.5%) is added at checkout on food and packaging only (never
   on delivery); packaging fee, delivery fee, free-delivery threshold, rider
   payout. GST exclusive is owner decision 2026-12-16.
-  `functions/src/modules/pricing/`, `src/features/legal/content/legalContent.ts`
+  `functions/src/modules/payments/pricing.engine.ts` (with `branchPricing.ts`), `src/features/legal/content/legalContent.ts`
   Confirmed: ___
 - [ ] **F4. Per-store FSSAI field** — Terms promises per-store display but the
   Store model has no licence field. Approve adding it, then supply per A1.
   `src/features/stores/models/Store.ts`
   Approved: ___
-- [ ] **F5. Demo leftovers removal** — default `storeId str_ahmedabad_01` for
-  payments and the mock GPS-fallback toast. Confirm removal.
-  `src/core/integrations/razorpay/index.ts`, `src/routes/stores.tsx`
-  Approved: ___
+- [x] **F5. Demo leftovers removal** — verified in the current tree: no payment
+  path defaults to a demo `str_ahmedabad_01` store id (it appears nowhere under
+  `burgonomics-foundation-core/src`), and `src/routes/stores.tsx` has no
+  mock-coordinate fallback — a blocked browser location shows an honest message
+  and lets the customer browse. Nothing left to confirm; keep it that way.
+  `burgonomics-foundation-core/src/features/payments/`, `burgonomics-foundation-core/src/routes/stores.tsx`
 
 ## G. Placeholders & inconsistencies to resolve
 
 - [ ] **G1.** Confirm the synthetic profile email domain (`.in` vs `.com`).
   `src/features/profile/state/profileStore.ts`
   Decision: ___
-- [ ] **G2.** Petpooja fallback customer email + address — require real data
-  instead?
-  `src/core/integrations/petpooja/mapper.ts`
+- [ ] **G2.** Petpooja customer email + address in the pushed order — the live
+  payload sends the order's real values (empty when absent; no fabricated
+  fallback) from `functions/src/modules/petpooja/orderPush.ts`; the old
+  customer-side Petpooja mapper fallback path no longer exists.
+  Confirm empty-when-absent is acceptable to Petpooja, or require a real value.
   Decision: ___
 - [ ] **G3.** Support email guard sample (`support@burgonomics.example`) — fine
   as-is?
