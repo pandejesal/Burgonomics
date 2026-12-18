@@ -46,6 +46,24 @@ const placed: WalkInReceipt["status"] = {
   terminal: false,
 };
 
+/** Normalised status code off an order doc (object or legacy string shape). */
+function orderStatusCodeOf(order: Record<string, any> | null | undefined): string {
+  const raw = typeof order?.status === "string" ? order.status : order?.status?.code;
+  return typeof raw === "string" ? raw.trim().toUpperCase() : "";
+}
+
+/**
+ * A stored receipt is a snapshot of the CREATE, not of the order's lifecycle:
+ * replaying it for a cancelled or otherwise terminal order would answer
+ * "PLACED, paid" for an order that no longer exists in that state. Same rule as
+ * createCashOrder's replay guard (W14-R5-F1).
+ */
+function assertReplayStillPlaced(order: Record<string, any> | null | undefined): void {
+  if (!order || orderStatusCodeOf(order) !== "PLACED" || order.status?.terminal === true) {
+    throw new WalkInError(409, "ORDER_NOT_PLACED", "This order is no longer placed.");
+  }
+}
+
 /**
  * The ORDER identity of a counter request: the cashier's request id, the outlet,
  * the tender, the cart and the notes. The confirmed total is deliberately NOT
@@ -169,6 +187,11 @@ export async function createWalkIn(actorUid: string, raw: unknown): Promise<Walk
             "Original receipt is unavailable."
           );
         }
+        // Lifecycle check LAST, from the same orderSnap read: an honest replay
+        // of a still-PLACED order keeps its receipt unchanged, while a
+        // cancelled/terminal order is refused instead of answered with a stale
+        // PLACED/paid receipt.
+        assertReplayStillPlaced(existing ?? null);
         return { ...(existing.walkInReceipt as WalkInReceipt), replayed: true };
       }
       const branchSnap = await tx.get(db.collection("branches").doc(input.branchId));

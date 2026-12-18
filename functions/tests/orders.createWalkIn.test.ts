@@ -140,6 +140,25 @@ describe("walk-in creation", () => {
     state.docs["admins/staff"].branchIds = [];
     await expect(create()).rejects.toMatchObject({ statusCode: 403 });
   });
+  it("refuses to replay a receipt once the order is no longer PLACED", async () => {
+    const first = await create();
+    const orderPath = `orders/${first.orderId}`;
+    // Cancelled order: the stored receipt still says PLACED/paid, the order does not.
+    state.docs[orderPath].status = { code: "CANCELLED", label: "Cancelled", kind: "cancelled", terminal: true };
+    const cancelled = await create().catch((error) => error);
+    expect(cancelled).toMatchObject({ statusCode: 409, code: "ORDER_NOT_PLACED" });
+    expect(cancelled).not.toHaveProperty("orderId");
+    // The terminal flag alone refuses, even under a PLACED code.
+    state.docs[orderPath].status = { code: "PLACED", label: "Order placed", kind: "upcoming", terminal: true };
+    await expect(create()).rejects.toMatchObject({ statusCode: 409, code: "ORDER_NOT_PLACED" });
+    // Legacy string status shape is normalised the same way.
+    state.docs[orderPath].status = "cancelled";
+    await expect(create()).rejects.toMatchObject({ statusCode: 409, code: "ORDER_NOT_PLACED" });
+    // Still PLACED: the original receipt replays unchanged.
+    state.docs[orderPath].status = { code: "PLACED", label: "Order placed", kind: "upcoming", terminal: false };
+    expect(await create()).toEqual({ ...first, replayed: true });
+    expect(orders()).toHaveLength(1);
+  });
   it("serializes concurrent duplicates into one order and audit", async () => {
     const results = await Promise.all([create(), create()]);
     expect(results.map((result) => result.replayed).sort()).toEqual([false, true]);
