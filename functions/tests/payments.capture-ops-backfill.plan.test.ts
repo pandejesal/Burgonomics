@@ -1,15 +1,24 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
 
 /**
- * W8-R6-F1 (P3) — the ONE-OFF backfill for pre-fix rows must make EXACTLY the
- * writes the live helper (`captureRecovery.retireRefundedCaptureOpsState`)
- * makes, and nothing else.
+ * W8-R6-F1 / W11-R6-F1/F2 (P3) — the ONE-OFF backfill for pre-fix rows must
+ * make EXACTLY the writes the live helper
+ * (`captureRecovery.retireRefundedCaptureOpsState`) makes, and nothing else.
  *
  * Pre-fix rows carry `captureFulfillmentState: "refunded"` (the producer wrote
  * it itself) together with an open `ump_gate_<payment>` case and/or a
  * `captureStall` counter. The recovery sweep only scans the recoverable lanes,
  * so those rows are never revisited. `scripts/backfill/retireRefundedCaptureOps.ts`
  * performs the same retirement once, with a receipt and a rollback.
+ *
+ * W11 hardening: the page snapshot is only a candidate list. Both writes are
+ * re-decided inside ONE transaction against fresh reads, and the receipt is a
+ * journal persisted BEFORE each transaction. The fake datastore below supports
+ * `runTransaction`, and the `beforeTransaction` hook plays a concurrent writer
+ * committing between the plan and the transaction.
  *
  * The module is imported directly (its CLI is behind `require.main`), with
  * `firebase-admin/firestore` stubbed so nothing touches a project.
@@ -40,6 +49,85 @@ const openCase = (over: Record<string, any> = {}) => ({
   status: "needs_review",
   alertDelivery: { state: "pending", attempts: 2, alertKind: "stuck_decision" },
   ...over,
+});
+
+interface FakeOptions {
+  /** Runs just BEFORE the transaction callback reads: a concurrent commit. */
+  beforeTransaction?: (index: number, docs: Map<string, any>) => void;
+  /** Throw instead of running the callback (a crash / aborted transaction). */
+  failTransaction?: (index: number) => boolean;
+}
+
+/**
+ * Minimal Firestore double: paged collection query, doc refs, and
+ * `runTransaction` whose reads see the CURRENT map (so a hook can simulate a
+ * writer committing between the plan and the transaction).
+ */
+function makeFakeDb(initial: Array<[string, any]>, options: FakeOptions = {}) {
+  const docs = new Map<string, any>(initial.map(([p, d]) => [p, structuredClone(d)]));
+  const writes: Array<{ path: string; data: any }> = [];
+  let txCount = 0;
+
+  const docRef = (collection: string, id: string) => {
+    const docPath = `${collection}/${id}`;
+    return {
+      id,
+      path: docPath,
+      get: async () => ({
+        exists: docs.has(docPath),
+        data: () => docs.get(docPath),
+      }),
+      set: async (data: any) => {
+        writes.push({ path: docPath, data });
+        docs.set(docPath, { ...(docs.get(docPath) || {}), ...data });
+      },
+    };
+  };
+
+  const db: any = {
+    collection: (name: string) => {
+      const query: any = {
+        where: () => query,
+        orderBy: () => query,
+        limit: () => query,
+        startAfter: () => query,
+        doc: (id: string) => docRef(name, id),
+        get: async () => ({
+          docs: [...docs.entries()]
+            .filter(([p]) => p.startsWith(`${name}/`))
+            .map(([p, data]) => ({ id: p.slice(name.length + 1), data: () => data })),
+        }),
+      };
+      return query;
+    },
+    runTransaction: async (fn: any) => {
+      const index = txCount++;
+      options.beforeTransaction?.(index, docs);
+      if (options.failTransaction?.(index)) {
+        throw new Error(`fake transaction ${index} aborted`);
+      }
+      const tx = {
+        get: async (ref: any) => ref.get(),
+        set: (ref: any, data: any) => {
+          writes.push({ path: ref.path, data });
+          docs.set(ref.path, { ...(docs.get(ref.path) || {}), ...data });
+        },
+      };
+      return fn(tx);
+    },
+  };
+
+  return { db, docs, writes };
+}
+
+const tmpDirs: string[] = [];
+function tempReceiptPath(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "capture-ops-backfill-"));
+  tmpDirs.push(dir);
+  return path.join(dir, "receipt.json");
+}
+afterEach(() => {
+  while (tmpDirs.length) fs.rmSync(tmpDirs.pop() as string, { recursive: true, force: true });
 });
 
 describe("retireRefundedCaptureOps backfill — plan", () => {
@@ -94,61 +182,27 @@ describe("retireRefundedCaptureOps backfill — plan", () => {
   });
 });
 
-describe("retireRefundedCaptureOps backfill — run + rollback", () => {
+describe("retireRefundedCaptureOps backfill — transactional run + journal rollback", () => {
   it("dry-run writes nothing and an apply writes exactly the planned fields", async () => {
-    const docs = new Map<string, any>([
-      [
-        "orders/ord_1",
-        refundedOrder({ captureFulfillmentState: "refunded" }),
-      ],
+    const receiptPath = tempReceiptPath();
+    const { db, docs, writes } = makeFakeDb([
+      ["orders/ord_1", refundedOrder()],
       ["unmatched_payments/ump_gate_pay_1", openCase()],
     ]);
-    const writes: Array<{ path: string; data: any }> = [];
-    const db: any = {
-      collection: (name: string) => {
-        const docsFor = () => [...docs.entries()].filter(([path]) => path.startsWith(`${name}/`));
-        const query: any = {
-          where: () => query,
-          orderBy: () => query,
-          limit: () => query,
-          startAfter: () => query,
-          doc: (id: string) => ({
-            id,
-            get: async () => ({
-              exists: docs.has(`${name}/${id}`),
-              data: () => docs.get(`${name}/${id}`),
-            }),
-            set: async (data: any) => {
-              writes.push({ path: `${name}/${id}`, data });
-              docs.set(`${name}/${id}`, { ...(docs.get(`${name}/${id}`) || {}), ...data });
-            },
-          }),
-          get: async () => ({
-            docs: docsFor().map(([path, data]) => ({
-              id: path.slice(name.length + 1),
-              ref: {
-                id: path.slice(name.length + 1),
-                set: async (patch: any) => {
-                  writes.push({ path, data: patch });
-                  docs.set(path, { ...(docs.get(path) || {}), ...patch });
-                },
-              },
-              data: () => data,
-            })),
-          }),
-        };
-        return query;
-      },
-    };
 
-    const planRun = await runBackfill(db, { apply: false });
+    const planRun = await runBackfill(db, { apply: false, receiptPath });
     expect(planRun.scanned).toBe(1);
     expect(planRun.receipt).toHaveLength(1);
+    expect(planRun.ordersWritten).toBe(0);
+    expect(planRun.casesWritten).toBe(0);
     expect(writes).toHaveLength(0);
+    // A dry run never creates the rollback source.
+    expect(fs.existsSync(receiptPath)).toBe(false);
 
-    const applied = await runBackfill(db, { apply: true });
+    const applied = await runBackfill(db, { apply: true, receiptPath });
     expect(applied.ordersWritten).toBe(1);
     expect(applied.casesWritten).toBe(1);
+    expect(applied.receipt[0].status).toBe("applied");
     expect(writes.map((w) => w.path).sort()).toEqual([
       "orders/ord_1",
       "unmatched_payments/ump_gate_pay_1",
@@ -157,12 +211,214 @@ describe("retireRefundedCaptureOps backfill — run + rollback", () => {
     expect(Object.keys(writes.find((w) => w.path === "orders/ord_1")?.data || {})).toEqual([
       "captureStall",
     ]);
+    expect(docs.get("orders/ord_1").captureStall).toBeNull();
+    expect(docs.get("unmatched_payments/ump_gate_pay_1").status).toBe("refunded_externally");
+
+    // The persisted journal is the rollback source.
+    const journal = JSON.parse(fs.readFileSync(receiptPath, "utf8"));
+    expect(journal.receipt).toHaveLength(1);
+    expect(journal.receipt[0].status).toBe("applied");
 
     // Rollback restores ONLY what the receipt recorded.
-    writes.length = 0;
-    const reverted = await rollbackBackfill(db, applied.receipt);
+    const reverted = await rollbackBackfill(db, journal.receipt);
     expect(reverted).toBe(1);
     expect(docs.get("orders/ord_1").captureStall).toMatchObject({ failedAttempts: 2 });
+    expect(docs.get("unmatched_payments/ump_gate_pay_1").status).toBe("needs_review");
+  });
+
+  it("preserves a DELIVERED alert when applying", async () => {
+    const delivered = { state: "delivered", deliveredAtMs: 42, attempts: 3 };
+    const { db, docs } = makeFakeDb([
+      ["orders/ord_1", refundedOrder()],
+      ["unmatched_payments/ump_gate_pay_1", openCase({ alertDelivery: delivered })],
+    ]);
+    const result = await runBackfill(db, { apply: true, receiptPath: tempReceiptPath() });
+
+    expect(result.casesWritten).toBe(1);
+    expect(docs.get("unmatched_payments/ump_gate_pay_1").status).toBe("refunded_externally");
+    expect(docs.get("unmatched_payments/ump_gate_pay_1").alertDelivery).toEqual(delivered);
+  });
+
+  it("writes the journal entry BEFORE the transaction runs", async () => {
+    const receiptPath = tempReceiptPath();
+    let journalAtTx: any = null;
+    const { db } = makeFakeDb(
+      [
+        ["orders/ord_1", refundedOrder()],
+        ["unmatched_payments/ump_gate_pay_1", openCase()],
+      ],
+      {
+        beforeTransaction: () => {
+          journalAtTx = JSON.parse(fs.readFileSync(receiptPath, "utf8"));
+        },
+      }
+    );
+
+    await runBackfill(db, { apply: true, receiptPath });
+
+    expect(journalAtTx.receipt).toHaveLength(1);
+    expect(journalAtTx.receipt[0].status).toBe("pending");
+    expect(journalAtTx.receipt[0].orderBefore.captureStall).toMatchObject({ failedAttempts: 2 });
+  });
+
+  it("a case settled between plan and transaction is never overwritten", async () => {
+    const { db, docs, writes } = makeFakeDb(
+      [
+        ["orders/ord_1", refundedOrder()],
+        ["unmatched_payments/ump_gate_pay_1", openCase()],
+      ],
+      {
+        beforeTransaction: (_index, current) => {
+          current.set("unmatched_payments/ump_gate_pay_1", {
+            ...current.get("unmatched_payments/ump_gate_pay_1"),
+            status: "resolved",
+            staffAction: "refunded_by_staff",
+          });
+        },
+      }
+    );
+
+    const result = await runBackfill(db, { apply: true, receiptPath: tempReceiptPath() });
+
+    expect(writes).toHaveLength(0);
+    expect(result.ordersWritten).toBe(0);
+    expect(result.casesWritten).toBe(0);
+    expect(result.skipped.changed_midflight).toBe(1);
+    expect(result.receipt[0].status).toBe("skipped");
+    expect(docs.get("unmatched_payments/ump_gate_pay_1").status).toBe("resolved");
+
+    // A skipped entry is not "restored" over the staff verdict.
+    const reverted = await rollbackBackfill(db, result.receipt);
+    expect(reverted).toBe(0);
+    expect(docs.get("unmatched_payments/ump_gate_pay_1").status).toBe("resolved");
+  });
+
+  it("a newer captureStall dropped mid-flight survives", async () => {
+    const newerStall = {
+      paymentId: "pay_1",
+      failedAttempts: 5,
+      firstFailureAtMs: 99,
+      lastFailureAtMs: 100,
+    };
+    const { db, docs, writes } = makeFakeDb(
+      [
+        ["orders/ord_1", refundedOrder()],
+        ["unmatched_payments/ump_gate_pay_1", openCase()],
+      ],
+      {
+        beforeTransaction: (_index, current) => {
+          current.set("orders/ord_1", {
+            ...current.get("orders/ord_1"),
+            captureStall: newerStall,
+          });
+        },
+      }
+    );
+
+    const result = await runBackfill(db, { apply: true, receiptPath: tempReceiptPath() });
+
+    expect(writes).toHaveLength(0);
+    expect(result.skipped.changed_midflight).toBe(1);
+    expect(docs.get("orders/ord_1").captureStall).toEqual(newerStall);
+    expect(docs.get("unmatched_payments/ump_gate_pay_1").status).toBe("needs_review");
+  });
+
+  it("a gate that moved on mid-flight is skipped untouched", async () => {
+    const { db, docs, writes } = makeFakeDb(
+      [
+        ["orders/ord_1", refundedOrder()],
+        ["unmatched_payments/ump_gate_pay_1", openCase()],
+      ],
+      {
+        beforeTransaction: (_index, current) => {
+          current.set("orders/ord_1", {
+            ...current.get("orders/ord_1"),
+            captureFulfillment: { state: "refund_pending", paymentId: "pay_1" },
+          });
+        },
+      }
+    );
+
+    const result = await runBackfill(db, { apply: true, receiptPath: tempReceiptPath() });
+
+    expect(writes).toHaveLength(0);
+    expect(result.skipped.changed_midflight).toBe(1);
+    expect(docs.get("orders/ord_1").captureStall).toMatchObject({ failedAttempts: 2 });
+  });
+
+  it("a crash after the first commit leaves every entry rollback-able", async () => {
+    const receiptPath = tempReceiptPath();
+    const { db, docs } = makeFakeDb(
+      [
+        ["orders/ord_1", refundedOrder()],
+        ["unmatched_payments/ump_gate_pay_1", openCase()],
+        [
+          "orders/ord_2",
+          refundedOrder({
+            id: "ord_2",
+            captureFulfillment: { state: "refunded", paymentId: "pay_2" },
+            captureStall: { paymentId: "pay_2", failedAttempts: 3, firstFailureAtMs: 7 },
+          }),
+        ],
+        [
+          "unmatched_payments/ump_gate_pay_2",
+          openCase({ orderId: "ord_2", razorpayPaymentId: "pay_2" }),
+        ],
+      ],
+      { failTransaction: (index) => index === 1 }
+    );
+
+    const result = await runBackfill(db, { apply: true, receiptPath });
+
+    expect(result.ordersWritten).toBe(1);
+    expect(result.casesWritten).toBe(1);
+    expect(result.skipped.transaction_failed).toBe(1);
+
+    // The second entry was journalled BEFORE its transaction crashed.
+    const journal = JSON.parse(fs.readFileSync(receiptPath, "utf8"));
+    expect(journal.receipt.map((e: any) => [e.orderId, e.status])).toEqual([
+      ["ord_1", "applied"],
+      ["ord_2", "pending"],
+    ]);
+    // First commit landed, the crashed one did not.
+    expect(docs.get("orders/ord_1").captureStall).toBeNull();
+    expect(docs.get("orders/ord_2").captureStall).toMatchObject({ failedAttempts: 3 });
+
+    // Rollback restores the applied entry AND the ambiguous pending one.
+    const reverted = await rollbackBackfill(db, journal.receipt);
+    expect(reverted).toBe(2);
+    expect(docs.get("orders/ord_1").captureStall).toMatchObject({ failedAttempts: 2 });
+    expect(docs.get("unmatched_payments/ump_gate_pay_1").status).toBe("needs_review");
+  });
+
+  it("refuses an apply without a receipt path (no unreceiptable writes)", async () => {
+    const { db, writes } = makeFakeDb([
+      ["orders/ord_1", refundedOrder()],
+      ["unmatched_payments/ump_gate_pay_1", openCase()],
+    ]);
+    await expect(runBackfill(db, { apply: true })).rejects.toThrow(/receiptPath/);
+    expect(writes).toHaveLength(0);
+  });
+
+  it("rolls back only the halves the run actually wrote", async () => {
+    // The stall is already gone: only the case half is planned and written.
+    const { db, docs, writes } = makeFakeDb([
+      ["orders/ord_1", refundedOrder({ captureStall: null })],
+      ["unmatched_payments/ump_gate_pay_1", openCase()],
+    ]);
+    const applied = await runBackfill(db, { apply: true, receiptPath: tempReceiptPath() });
+    expect(applied.ordersWritten).toBe(0);
+    expect(applied.casesWritten).toBe(1);
+    expect(applied.receipt[0].orderWritten).toBe(false);
+
+    // A stall dropped AFTER the run belongs to its writer, not to our rollback.
+    const newerStall = { paymentId: "pay_1", failedAttempts: 9, firstFailureAtMs: 50 };
+    docs.set("orders/ord_1", { ...docs.get("orders/ord_1"), captureStall: newerStall });
+    writes.length = 0;
+
+    await rollbackBackfill(db, applied.receipt);
+    expect(writes.map((w) => w.path)).toEqual(["unmatched_payments/ump_gate_pay_1"]);
+    expect(docs.get("orders/ord_1").captureStall).toEqual(newerStall);
     expect(docs.get("unmatched_payments/ump_gate_pay_1").status).toBe("needs_review");
   });
 

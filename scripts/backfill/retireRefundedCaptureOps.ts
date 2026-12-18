@@ -15,18 +15,27 @@
  * need one pass of this tool. It performs EXACTLY the writes the live helper
  * performs — no money decision, no gateway call, no order lifecycle change.
  *
- * TARGET: `orders` where `captureFulfillmentState == "refunded"`. For each row
- * whose NESTED `captureFulfillment.state` is also `refunded` (the fresh-read
- * guard the live helper applies):
+ * TARGET: `orders` where `captureFulfillmentState == "refunded"`. The page
+ * snapshot is only a CANDIDATE list: each row is re-read and its two writes are
+ * re-decided inside ONE transaction (W11-R6-F1), so a nested gate that moved
+ * on, a case a human settled, or a NEWER `captureStall` committed in between is
+ * never overwritten by a stale plan:
+ *   - the nested `captureFulfillment.state` must still be `refunded`;
  *   - an OPEN (`needs_review`) gate case becomes `refunded_externally`; a
  *     DELIVERED alert is preserved, an undelivered one is superseded; a case a
  *     human already settled (`resolved`/`ignored`/...) is never rewritten;
- *   - a non-null `captureStall` is cleared.
- * Anything else is skipped with a reason.
+ *   - a `captureStall` is cleared only while it is still the exact value the
+ *     plan recorded (a newer stall belongs to the writer that dropped it).
+ * Anything else is skipped with a reason (`changed_midflight` when a target
+ * moved between the plan and the transaction).
  *
  * Dry-run is the default (`BACKFILL_MODE=plan`); `--apply` performs the writes
- * and requires a receipt path. Rollback restores ONLY the fields this tool
- * changed, from the values saved in the receipt.
+ * and REQUIRES a receipt path. The receipt is a JOURNAL (W11-R6-F2): it is
+ * rewritten before each transaction (entry `pending`) and again after it
+ * (`applied`/`skipped`), so a crash mid-apply still leaves every committed (or
+ * ambiguous) entry on disk. Rollback restores ONLY the fields this tool
+ * changed, from the values saved in the receipt, for every entry the run did
+ * not itself mark `skipped`.
  *
  *   STAGING_BACKFILL_CONFIRM=yes BACKFIRE_PROJECT=burgonomics-7faa8 \
  *     BACKFILL_MODE=plan \
@@ -43,6 +52,7 @@
  */
 import { FieldPath, getFirestore } from "firebase-admin/firestore";
 import * as fs from "fs";
+import { isDeepStrictEqual } from "util";
 
 type Patch = Record<string, unknown>;
 
@@ -72,6 +82,37 @@ function gateOf(order: any): { state: string; paymentId: string } | null {
   return { state, paymentId };
 }
 
+function deliveryOf(caseDoc: any): Record<string, any> {
+  const raw = caseDoc?.alertDelivery;
+  return raw && typeof raw === "object" && !Array.isArray(raw)
+    ? (raw as Record<string, any>)
+    : {};
+}
+
+/**
+ * The exact case patch the live helper writes for an OPEN case
+ * (`captureRecovery.markCaseRefundedExternally`): record the truthful verdict,
+ * and supersede a pending/undelivered alert while leaving a DELIVERED one
+ * exactly as staff received it.
+ */
+function openCasePatch(caseDoc: any): Patch {
+  const delivery = deliveryOf(caseDoc);
+  return {
+    status: "refunded_externally",
+    refundedExternallyAtMs: Date.now(),
+    staffAction: "refund_already_issued_do_not_confirm",
+    ...(delivery.state === "delivered"
+      ? {}
+      : {
+          alertDelivery: {
+            ...delivery,
+            state: "superseded",
+            lastError: "refunded_externally",
+          },
+        }),
+  };
+}
+
 export interface OpsRetirementPlan {
   /** Why this row was left alone, when it was. */
   skip?: string;
@@ -88,6 +129,9 @@ export interface OpsRetirementPlan {
  *  - only an OPEN case is settled — a human verdict stands;
  *  - a delivered alert is never rewritten (staff already hold the page);
  *  - a cleared/absent stall writes nothing (idempotent).
+ *
+ * Reused on FRESH data inside the apply transaction (`decideOpsRetirementTx`),
+ * so the rule cannot drift between the plan and the write.
  */
 export function planOpsRetirement(order: any, caseDoc: any): OpsRetirementPlan {
   const gate = gateOf(order);
@@ -101,26 +145,8 @@ export function planOpsRetirement(order: any, caseDoc: any): OpsRetirementPlan {
   const stall = order?.captureStall;
   if (stall !== null && stall !== undefined) orderPatch.captureStall = null;
 
-  const casePatch: Patch = {};
   const status = caseDoc && typeof caseDoc.status === "string" ? caseDoc.status : "";
-  if (caseDoc && status === "needs_review") {
-    const delivery =
-      caseDoc.alertDelivery && typeof caseDoc.alertDelivery === "object"
-        ? (caseDoc.alertDelivery as Record<string, any>)
-        : {};
-    casePatch.status = "refunded_externally";
-    casePatch.refundedExternallyAtMs = Date.now();
-    casePatch.staffAction = "refund_already_issued_do_not_confirm";
-    // A delivered alert is evidence staff already hold; a pending/absent one is
-    // superseded exactly like the live helper.
-    if (delivery.state !== "delivered") {
-      casePatch.alertDelivery = {
-        ...delivery,
-        state: "superseded",
-        lastError: "refunded_externally",
-      };
-    }
-  }
+  const casePatch: Patch = caseDoc && status === "needs_review" ? openCasePatch(caseDoc) : {};
 
   if (!Object.keys(orderPatch).length && !Object.keys(casePatch).length) {
     return { skip: "already_retired", orderPatch: {}, casePatch: {} };
@@ -138,11 +164,46 @@ function snapshotFields(doc: any, fields: readonly string[]): Record<string, unk
   return out;
 }
 
+/**
+ * Equality for the values stored in Firestore documents. `isEqual` covers
+ * Timestamp/GeoPoint/DocumentReference-style classes; deep strict equality
+ * covers the plain maps this tool snapshots.
+ */
+function sameValue(a: unknown, b: unknown): boolean {
+  if (a && b && typeof (a as any).isEqual === "function") {
+    try {
+      return !!(a as any).isEqual(b);
+    } catch {
+      return false;
+    }
+  }
+  return isDeepStrictEqual(a, b);
+}
+
+export type CaptureOpsReceiptStatus = "pending" | "applied" | "skipped";
+
 export interface CaptureOpsReceiptEntry {
   orderId: string;
+  /** Nested capture gate the entry was planned from (identity re-check). */
+  paymentId?: string;
   caseId: string | null;
   orderBefore: Record<string, unknown>;
   caseBefore: Record<string, unknown> | null;
+  /**
+   * Journal marker (W11-R6-F2). `pending` is on disk BEFORE the transaction
+   * runs, so it can mean "not committed" or "committed, then crashed before the
+   * status update" — the rollback restores it either way. `skipped` is only
+   * written after a transaction completed WITHOUT a write, so rollback can
+   * safely leave it alone. Absent (legacy receipts) means applied.
+   */
+  status?: CaptureOpsReceiptStatus;
+  /**
+   * Which halves the transaction actually wrote. Absent for plan entries and
+   * for `pending` ones (crash before the outcome was known): rollback then
+   * restores every planned half, because it cannot prove nothing landed.
+   */
+  orderWritten?: boolean;
+  caseWritten?: boolean;
 }
 
 export interface CaptureOpsResult {
@@ -153,10 +214,134 @@ export interface CaptureOpsResult {
   receipt: CaptureOpsReceiptEntry[];
 }
 
+export interface OpsRetirementTxDecision {
+  skip?: string;
+  orderPatch: Patch;
+  casePatch: Patch;
+  caseDocId?: string;
+}
+
+/**
+ * The fresh-data guard the apply transaction runs before writing (W11-R6-F1).
+ *
+ * `pending` is the journal entry persisted BEFORE the transaction: it records
+ * the exact BEFORE values the plan was built from. The transaction re-reads
+ * both documents and only writes when every target still matches:
+ *  - the nested gate is still `refunded` for the SAME payment;
+ *  - a planned case is still `needs_review` with byte-identical touched fields
+ *    (a staff verdict or an alert delivery since then is not ours to overwrite);
+ *  - a planned stall is still the exact stall value (a NEWER stall committed in
+ *    between survives: it belongs to the writer that dropped it).
+ * A mismatch writes NOTHING and reports `changed_midflight`.
+ */
+export function decideOpsRetirementTx(args: {
+  pending: CaptureOpsReceiptEntry;
+  freshOrder: any;
+  freshCase: any;
+}): OpsRetirementTxDecision {
+  const changed = (): OpsRetirementTxDecision => ({
+    skip: "changed_midflight",
+    orderPatch: {},
+    casePatch: {},
+  });
+  const { pending, freshOrder, freshCase } = args;
+
+  const gate = gateOf(freshOrder);
+  if (!gate || gate.state !== "refunded") return changed();
+  if (pending.paymentId && gate.paymentId !== pending.paymentId) return changed();
+
+  const plannedCase = pending.caseId !== null && pending.caseBefore !== null;
+  if (plannedCase) {
+    if (!freshCase || freshCase.status !== "needs_review") return changed();
+    if (caseDocId(gate.paymentId) !== pending.caseId) return changed();
+    if (
+      !sameValue(snapshotFields(freshCase, CASE_TOUCHED_FIELDS), pending.caseBefore)
+    ) {
+      return changed();
+    }
+  }
+
+  let orderPatch: Patch = {};
+  const plannedStall = pending.orderBefore?.captureStall;
+  if (plannedStall !== null && plannedStall !== undefined) {
+    const freshStall = freshOrder?.captureStall;
+    if (freshStall === null || freshStall === undefined) {
+      // Another writer already cleared it: this half is done, not changed.
+    } else if (!sameValue(freshStall, plannedStall)) {
+      return changed();
+    } else {
+      orderPatch = { captureStall: null };
+    }
+  }
+
+  const casePatch = plannedCase ? openCasePatch(freshCase) : {};
+  if (!Object.keys(orderPatch).length && !Object.keys(casePatch).length) {
+    return { skip: "already_retired", orderPatch: {}, casePatch: {} };
+  }
+  return {
+    orderPatch,
+    casePatch,
+    ...(plannedCase ? { caseDocId: pending.caseId as string } : {}),
+  };
+}
+
+interface TxOutcome {
+  skip?: string;
+  orderWritten: boolean;
+  caseWritten: boolean;
+}
+
+/** One transaction per order: both reads first, then both writes (or none). */
+async function applyPendingEntryTx(db: any, pending: CaptureOpsReceiptEntry): Promise<TxOutcome> {
+  const orderRef = db.collection(ORDER_COLLECTION).doc(pending.orderId);
+  const caseRef = pending.caseId ? db.collection(CASE_COLLECTION).doc(pending.caseId) : null;
+  return db.runTransaction(async (tx: any) => {
+    // Firestore requires EVERY read before the first write.
+    const orderSnap = await tx.get(orderRef);
+    const caseSnap = caseRef ? await tx.get(caseRef) : null;
+    const freshOrder = orderSnap?.exists ? orderSnap.data() || {} : null;
+    const freshCase = caseSnap?.exists ? caseSnap.data() || {} : null;
+    if (!freshOrder) {
+      return { skip: "changed_midflight", orderWritten: false, caseWritten: false };
+    }
+    const decision = decideOpsRetirementTx({ pending, freshOrder, freshCase });
+    if (decision.skip) {
+      return { skip: decision.skip, orderWritten: false, caseWritten: false };
+    }
+    const orderWritten = Object.keys(decision.orderPatch).length > 0;
+    const caseWritten = !!caseRef && Object.keys(decision.casePatch).length > 0;
+    if (orderWritten) tx.set(orderRef, decision.orderPatch, { merge: true });
+    if (caseWritten) tx.set(caseRef, decision.casePatch, { merge: true });
+    return { orderWritten, caseWritten };
+  });
+}
+
+/**
+ * Durable journal write: full JSON document to a sibling temp file, then an
+ * atomic rename. Rollback and the CLI read the same shape ({...result} with a
+ * `receipt` array) they always did.
+ */
+function persistReceipt(receiptPath: string, result: CaptureOpsResult): void {
+  const tmp = `${receiptPath}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(result, null, 2));
+  fs.renameSync(tmp, receiptPath);
+}
+
 export async function runBackfill(
   db: any,
   options: { apply: boolean; receiptPath?: string }
 ): Promise<CaptureOpsResult> {
+  const { apply } = options;
+  const receiptPath = options.receiptPath;
+  // The receipt is the ONLY rollback source: an apply without one is refused
+  // here, not just in the CLI, so no caller can write unreceiptable changes.
+  if (apply && !receiptPath) {
+    throw new Error("receiptPath is required for an apply run (it is the rollback source)");
+  }
+  if (apply && (!db || typeof db.runTransaction !== "function")) {
+    throw new Error("an apply run requires a transactional Firestore handle");
+  }
+
   const result: CaptureOpsResult = {
     scanned: 0,
     ordersWritten: 0,
@@ -167,6 +352,12 @@ export async function runBackfill(
   const bumpSkip = (reason: string) => {
     result.skipped[reason] = (result.skipped[reason] || 0) + 1;
   };
+  // The journal exists before the first write: even a crash on the first
+  // transaction leaves a valid (possibly empty) rollback source behind.
+  const persist = () => {
+    if (apply && receiptPath) persistReceipt(receiptPath, result);
+  };
+  persist();
 
   let cursor: any = null;
   for (;;) {
@@ -182,19 +373,54 @@ export async function runBackfill(
 
     for (const doc of docs) {
       result.scanned += 1;
-      const order = ((typeof doc.data === "function" ? doc.data() : {}) || {}) as Record<
+      const orderId = String(doc.id || "");
+      const pageOrder = ((typeof doc.data === "function" ? doc.data() : {}) || {}) as Record<
         string,
         any
       >;
-      const gate = gateOf(order);
-      if (!gate || gate.state !== "refunded") {
-        bumpSkip(!gate ? "no_capture_gate" : "gate_not_refunded");
+      const pageGate = gateOf(pageOrder);
+      if (!pageGate) {
+        bumpSkip("no_capture_gate");
         continue;
       }
-      const caseId = caseDocId(gate.paymentId);
-      let caseSnap: any = null;
+      if (pageGate.state !== "refunded") {
+        bumpSkip("gate_not_refunded");
+        continue;
+      }
+
+      // Fresh pre-read OUTSIDE the transaction: the journal entry must record
+      // the exact BEFORE values the transaction will overwrite, and it must be
+      // durable before that transaction runs. The transaction re-reads and
+      // refuses to write if anything moved since.
+      let freshOrder: Record<string, any>;
       try {
-        caseSnap = await db.collection(CASE_COLLECTION).doc(caseId).get();
+        const orderSnap = await db.collection(ORDER_COLLECTION).doc(orderId).get();
+        if (!orderSnap?.exists) {
+          bumpSkip("changed_midflight");
+          continue;
+        }
+        freshOrder = (orderSnap.data() || {}) as Record<string, any>;
+      } catch (err: any) {
+        bumpSkip("order_unreadable");
+        console.warn(`[capture-ops backfill] could not read ${ORDER_COLLECTION}/${orderId}:`, err?.message || err);
+        continue;
+      }
+
+      const gate = gateOf(freshOrder);
+      if (!gate) {
+        bumpSkip("no_capture_gate");
+        continue;
+      }
+      if (gate.state !== "refunded") {
+        bumpSkip("gate_not_refunded");
+        continue;
+      }
+
+      const caseId = caseDocId(gate.paymentId);
+      let caseDoc: any = null;
+      try {
+        const caseSnap = await db.collection(CASE_COLLECTION).doc(caseId).get();
+        caseDoc = caseSnap?.exists ? caseSnap.data() || {} : null;
       } catch (err: any) {
         // An unreadable case is NOT proof it is absent: skip and report, never
         // overwrite blind (the live helper fails soft the same way).
@@ -202,41 +428,68 @@ export async function runBackfill(
         console.warn(`[capture-ops backfill] could not read ${CASE_COLLECTION}/${caseId}:`, err?.message || err);
         continue;
       }
-      const caseDoc = caseSnap?.exists ? (caseSnap.data() || {}) : null;
-      const plan = planOpsRetirement(order, caseDoc);
+
+      const plan = planOpsRetirement(freshOrder, caseDoc);
       if (plan.skip) {
         bumpSkip(plan.skip);
         continue;
       }
 
-      const receiptEntry: CaptureOpsReceiptEntry = {
-        orderId: String(doc.id || ""),
+      const entry: CaptureOpsReceiptEntry = {
+        orderId,
+        paymentId: gate.paymentId,
         caseId: plan.caseDocId || null,
-        orderBefore: snapshotFields(order, ORDER_TOUCHED_FIELDS),
-        caseBefore: plan.caseDocId ? snapshotFields(caseDoc, CASE_TOUCHED_FIELDS) : null,
+        // Snapshot ONLY the fields the plan touches: rollback must never
+        // rewrite a field this run did not change.
+        orderBefore: Object.keys(plan.orderPatch).length
+          ? snapshotFields(freshOrder, ORDER_TOUCHED_FIELDS)
+          : {},
+        caseBefore: plan.caseDocId
+          ? snapshotFields(caseDoc, CASE_TOUCHED_FIELDS)
+          : null,
+        ...(apply ? { status: "pending" as const } : {}),
       };
-      result.receipt.push(receiptEntry);
+      result.receipt.push(entry);
 
-      if (options.apply) {
-        if (Object.keys(plan.orderPatch).length) {
-          await doc.ref.set(plan.orderPatch, { merge: true });
-          result.ordersWritten += 1;
-        }
-        if (plan.caseDocId && Object.keys(plan.casePatch).length) {
-          await db.collection(CASE_COLLECTION).doc(plan.caseDocId).set(plan.casePatch, {
-            merge: true,
-          });
-          result.casesWritten += 1;
-        }
+      if (!apply) continue;
+
+      // Journal BEFORE the write: a crash from here on leaves the entry (and
+      // its BEFORE values) on disk, so the write is always rollback-able.
+      persist();
+
+      let outcome: TxOutcome;
+      try {
+        outcome = await applyPendingEntryTx(db, entry);
+      } catch (err: any) {
+        // AMBIGUOUS: Firestore may have committed before the error surfaced.
+        // The entry stays `pending` on purpose (rollback restores it) and the
+        // run continues with the next order.
+        bumpSkip("transaction_failed");
+        console.warn(
+          `[capture-ops backfill] transaction failed for ${ORDER_COLLECTION}/${orderId}:`,
+          err?.message || err
+        );
+        persist();
+        continue;
       }
+
+      if (outcome.skip) {
+        entry.status = "skipped";
+        bumpSkip(outcome.skip);
+      } else {
+        entry.status = "applied";
+        entry.orderWritten = outcome.orderWritten;
+        entry.caseWritten = outcome.caseWritten;
+        // Counted ONLY when the transaction actually wrote them.
+        if (outcome.orderWritten) result.ordersWritten += 1;
+        if (outcome.caseWritten) result.casesWritten += 1;
+      }
+      persist();
     }
     cursor = docs[docs.length - 1];
     if (docs.length < PAGE_SIZE) break;
   }
 
-  if (options.apply && options.receiptPath) {
-    fs.writeFileSync(options.receiptPath, JSON.stringify(result, null, 2));
-  }
   return result;
 }
 
@@ -244,13 +497,19 @@ export async function runBackfill(
 export async function rollbackBackfill(db: any, receipt: CaptureOpsReceiptEntry[]): Promise<number> {
   let reverted = 0;
   for (const entry of receipt) {
-    if (entry.orderBefore && "captureStall" in entry.orderBefore) {
+    // `skipped` is the only status the run itself proved wrote nothing.
+    // `pending` IS restored: a crash between commit and the status update
+    // leaves it pending although the write may have landed (W11-R6-F2).
+    if (entry.status === "skipped") continue;
+    // A half the transaction did not write is not ours to restore. Absent
+    // (pending / legacy receipt) means unknown, so restore it.
+    if (entry.orderWritten !== false && entry.orderBefore && "captureStall" in entry.orderBefore) {
       await db
         .collection(ORDER_COLLECTION)
         .doc(entry.orderId)
         .set({ captureStall: entry.orderBefore.captureStall }, { merge: true });
     }
-    if (entry.caseId && entry.caseBefore) {
+    if (entry.caseWritten !== false && entry.caseId && entry.caseBefore) {
       const patch: Patch = {};
       for (const field of CASE_TOUCHED_FIELDS) {
         if (field in entry.caseBefore) patch[field] = entry.caseBefore[field];
