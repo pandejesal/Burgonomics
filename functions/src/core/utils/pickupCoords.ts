@@ -10,11 +10,13 @@ import { isSafeDocId } from "../security";
  * AUTHORITY: the canonical `branches/{order.branchId}.coordinates.{lat,lng}`
  * document ONLY (references/firestore_schema.md Branch.coordinates).
  *
- * WHY NOTHING ELSE. `orders.branchCoordinates` and `orders.store` are allowed
- * keys of the customer order-create allowlist (firestore.rules
- * `orderCreateAllowedKeys`), so a customer can stamp ANY pickup point at
- * placement. Trusting either dispatches a paid rider to an attacker-chosen
- * location. The order snapshot is therefore NOT a candidate: an absent or
+ * WHY NOTHING ELSE. `orders.branchCoordinates` and `orders.store` are stored
+ * from the client checkout payload (formerly allowed keys of the retired
+ * client order-create allowlist; order birth is now server-only, yet these
+ * snapshot values still originate client-side), so a hostile customer can
+ * supply ANY pickup point at placement. Trusting either dispatches a paid
+ * rider to an attacker-chosen location. The order snapshot is therefore NOT a
+ * candidate: an absent or
  * unsafe branchId, a missing branch document, and absent/invalid canonical
  * coordinates all resolve to null, and the caller fails closed with the typed
  * 422 `DISPATCH_PICKUP_GPS_MISSING` instead of routing to (0,0), a default city

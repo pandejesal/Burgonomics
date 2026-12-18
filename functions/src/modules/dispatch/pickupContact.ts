@@ -19,9 +19,10 @@ import { normalizePhone, phoneFormats } from "./dropContact";
  *
  * AUTHORITY: the canonical `branches/{order.branchId}.phone` ONLY.
  *
- * `orders.store` is CLIENT-WRITABLE — it is an allowed key of the customer
- * order-create allowlist (firestore.rules `orderCreateAllowedKeys`), so any
- * customer can stamp any `store.phone` at placement. A courier sent a
+ * `orders.store` is a client-supplied order snapshot (formerly an allowed key
+ * of the retired client order-create allowlist; order birth is now server-only,
+ * but the snapshot still originates from the client checkout payload), so a
+ * hostile customer can stamp any `store.phone` at placement. A courier sent a
  * customer-chosen number would ring a stranger to find the store, which is
  * exactly the wrong-recipient defect this module exists to prevent. The order
  * snapshot is therefore NOT an authority for a new booking: an absent branch

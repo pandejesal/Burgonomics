@@ -798,9 +798,14 @@ async function resolveCatalogLines(order: any): Promise<PosCatalogLine[]> {
             // even when the catalog price field is missing so a paid-price
             // snapshot can still resolve POS option ids/names.
             optionsByKey.set(id, data?.customizations);
+            // The captured tax flag is validated whenever the catalog doc
+            // exists, NOT only when its price is numeric (W13-R6-F3): a
+            // snapshot-priced line never reads priceByKey, so gating the flag
+            // on the price silently dropped the structural gap for a product
+            // with `petpoojaTaxInclusive: null` and an absent/nonnumeric price.
+            recordTaxInclusive(id, data);
             if (typeof data.price === "number") {
               priceByKey.set(id, data.price);
-              recordTaxInclusive(id, data);
             }
           }
         });
@@ -811,9 +816,11 @@ async function resolveCatalogLines(order: any): Promise<PosCatalogLine[]> {
           if (snap?.exists && data) {
             docByKey.set(id, data);
             optionsByKey.set(id, data?.customizations);
+            // Same as the getAll branch: validate the captured tax flag on
+            // every existing catalog doc, even without a numeric price.
+            recordTaxInclusive(id, data);
             if (typeof data.price === "number") {
               priceByKey.set(id, data.price);
-              recordTaxInclusive(id, data);
             }
           }
         }
