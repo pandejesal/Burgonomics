@@ -101,9 +101,29 @@ jobs:
           test "$(jq -r '.include | length' <<< "$matrix")" -ge 1
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
+  # Credential-free guard job (W8-R7-F6): the release lane used to go straight
+  # from matrix selection to a job where the first steps already receive
+  # RELEASE_* secrets. This job reads workflow/script SOURCE only — no secrets,
+  # no keystore, no app checkout — and must pass before any signing job starts.
+  test:
+    name: Guard tests (credential-free)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout (guard scripts)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Run release-lane guard tests (contents read, no secrets)
+        run: node --test scripts/validate-android-release-workflow.test.cjs scripts/release/check-release-secrets.test.mjs
+
   build-signed-aab:
     name: Signed AAB (${{ matrix.app }})
-    needs: prepare-matrix
+    needs: [prepare-matrix, test]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:

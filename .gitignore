@@ -34,6 +34,9 @@ scripts/backfill/dist/
 .vite/
 # Playwright run output (a11y JSON reports, traces, screenshots)
 test-results/
+# Generated HTML report + browser cache (never source)
+playwright-report/
+playwright/.cache/
 
 # Large binary media (not needed for source attribution)
 ULTRA FINAL MENU PICS/

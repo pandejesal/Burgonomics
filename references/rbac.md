@@ -32,7 +32,7 @@
 | `support` | Partner App | Global Tickets | Central dispute management, multi-branch customer support, goodwill coupon dispatch |
 | `branch_owner` | Partner App | Assigned Branches (`branchIds`) | Live KOT stream, courier dispatch (Borzo / Shadowfax provider booking or the restaurant's own in-house rider via `POST /orders/manualDispatch` [`deliveryStatus: "dispatched"`, `dispatchType: "manual_branch_terminal"` — restaurant-driven delivery, never customer pickup]; the retired Porter adapter refuses bookings unless explicitly re-armed via `PORTER_ENABLED="true"`), branch combo creation, ticket resolution |
 | `branch_staff` | Partner App | Assigned Branches (`branchIds`) | Live KOT cooking progression (`preparing` → `food_ready`), 86ing stock toggles, in-house rider assignment (`POST /orders/manualDispatch`) |
-| `customer` | Foundation Core | Self (`uid`) | Place orders, track deliveries, raise tickets, manage addresses & Grill Coins |
+| `customer` | Foundation Core | Self (`uid`) | Place orders, track deliveries, raise tickets, manage addresses (loyalty/Grill Coins retired 2026-11-20; coupons only) |
 
 **Client-read scope is narrower than the capability column.** On primary `orders`, support can read globally and regional managers can read assigned branches only, using `admins/{uid}` role and `branchIds` from the same document. This adds no write permission or other collection grants. Existing self-order, brand and branch arms remain unchanged; ticket and money/PII access is not expanded. A selection or city does not confer order authority.
 

@@ -1,5 +1,14 @@
 # Burgonomics — Codebase Improvement Report & Architectural Verification
 
+> [!WARNING]
+> **Historical — superseded (record dated 2026-09-02).** This report is a September 2026 snapshot and is
+> kept for history only. It is not current architecture: it describes Razorpay Route splits, Porter as a
+> live provider, 3 pricing engines and a Netlify deploy surface, all of which have since been retired or
+> replaced (Route retired 2026-11-30, Porter retired 2026-10-22, loyalty retired 2026-11-20). Its file
+> counts, line references and test totals describe that checkout, not today's. For current state read
+> `README.md`, `CONTEXT.md`, `_config/`, `references/` and `PRODUCTION_RUNBOOK.md`.
+> Links below are repo-relative paths, not local absolute-path URLs.
+
 > **Audit Status:** Verified & Approved by Systems Architecture  
 > **Date:** 2026-09-02 | **Scope:** Entire Monorepo (`root` + `functions` + `burgonomics-foundation-core` + `burgonomics-partner` + `_config` + `references` + `stages` + `netlify`)  
 > **Method:** Static scan of 649 source files (42 `functions/src` + 351 `foundation-core/src` + 256 `partner/src`), `firestore.rules` (377 lines), `firebase.json`, package manifests, and 8 config/reference specifications. Ground-truth verified against active AST, Firestore schemas, and deployment targets.
@@ -11,7 +20,7 @@
 The Burgonomics codebase is at **release-candidate grade** (404 passing tests, 0 type errors, hardened Firestore rules, strict CORS, HMAC on payments). The primary leverage for production reliability and developer velocity is **de-duplication, security hardening, and boundary validation**:
 
 1. **De-duplication & Consolidation**: 3 pricing engines, 3 Porter clients, 2 identical crypto/date utilities, a 1,102-line legacy Netlify payment handler, and 2 duplicate Petpooja service/scheduler exports inflate maintenance overhead and cause drift risk.
-2. **Security & Cryptographic Integrity**: Eliminating a critical `"1234"` plaintext OTP fallback in [bookingService.ts](file:///c:/Users/DELL/Desktop/Burgonomics/functions/src/modules/porter/bookingService.ts#L151), isolating webhook mock flags, and establishing dedicated secret keys (`DELIVERY_OTP_SECRET`).
+2. **Security & Cryptographic Integrity**: Eliminating a critical `"1234"` plaintext OTP fallback in [bookingService.ts](functions/src/modules/porter/bookingService.ts#L151), isolating webhook mock flags, and establishing dedicated secret keys (`DELIVERY_OTP_SECRET`).
 3. **Performance & Data Boundary**: Converting N+1 sequential Firestore product lookups in the pricing engine into batched requests (<35ms latency) and creating missing composite indexes for active Porter/Route transfers.
 4. **Dependency & Tooling Alignment**: Resolving major version skews across Zod, `firebase-admin`, TypeScript, and Vitest across workspace manifests.
 
@@ -52,29 +61,29 @@ flowchart TD
 
 ### 1.1 Pricing engine is implemented 3 times — `P1 / M`
 - **Locations:**
-  - [functions/src/modules/payments/pricing.engine.ts](file:///c:/Users/DELL/Desktop/Burgonomics/functions/src/modules/payments/pricing.engine.ts) (230 lines, authoritative server, 5% GST, Firestore coupons/loyalty)
-  - [burgonomics-foundation-core/src/shared/pricing/pricingEngine.ts](file:///c:/Users/DELL/Desktop/Burgonomics/burgonomics-foundation-core/src/shared/pricing/pricingEngine.ts) (175 lines, client preview, separate rounding/fees)
+  - [functions/src/modules/payments/pricing.engine.ts](functions/src/modules/payments/pricing.engine.ts) (230 lines, authoritative server, 5% GST, Firestore coupons/loyalty)
+  - [burgonomics-foundation-core/src/shared/pricing/pricingEngine.ts](burgonomics-foundation-core/src/shared/pricing/pricingEngine.ts) (175 lines, client preview, separate rounding/fees)
   - `burgonomics-foundation-core/netlify/functions/lib/server-price.ts` (wraps client engine + Petpooja cache) + `netlify/functions/payments.ts` (its own `computeServerPrice` call)
 - **Risk:** Rounding diverges (foundation rounds GST per-line vs functions rounds 2 decimals vs netlify adds cache), fee defaults differ (₹15 flat vs ₹5/item vs ₹40 delivery), coupon logic duplicated.
 - **Fix:** Create `packages/shared/pricing` (or `@burgonomics/shared`) with a single `calculatePricing` core + thin adapters (client preview vs server authoritative). Archive Netlify copies. Add a golden test suite asserting `grandTotal` parity across 20 representative basket configurations.
 
 ### 1.2 Porter integration is copy-pasted 3 ways — `P1 / M`
 - **Locations:**
-  - [functions/src/modules/porter/porter.service.ts](file:///c:/Users/DELL/Desktop/Burgonomics/functions/src/modules/porter/porter.service.ts) (574 lines, canonical v2)
-  - [functions/src/modules/porter/client.ts](file:///c:/Users/DELL/Desktop/Burgonomics/functions/src/modules/porter/client.ts) (174 lines, class wrapper) + [bookingService.ts](file:///c:/Users/DELL/Desktop/Burgonomics/functions/src/modules/porter/bookingService.ts) (190 lines, second booking path)
+  - [functions/src/modules/porter/porter.service.ts](functions/src/modules/porter/porter.service.ts) (574 lines, canonical v2)
+  - [functions/src/modules/porter/client.ts](functions/src/modules/porter/client.ts) (174 lines, class wrapper) + [bookingService.ts](functions/src/modules/porter/bookingService.ts) (190 lines, second booking path)
   - Netlify copies: `burgonomics-foundation-core/netlify/functions/create-porter-order.ts`, `porter-webhook.ts`, plus `burgonomics-partner/netlify/functions/porter-delivery.ts` (8,722 lines), `dispatch-delivery.ts`.
 - **Risk:** Three fare formulas (`calculatePorterFare` duplicated), three webhook normalizers (`normalizePorterEvent`), tracking URL shapes diverge (`tracking.porter.in/track` vs `porter.in/track`).
 - **Fix:** Keep only `functions/src/modules/porter/*` as canonical. Make `client.ts` the low-level HTTP client, `porter.service.ts` the business service, delete `bookingService.ts` (or make it delegate). Archive all Netlify Porter copies.
 
 ### 1.3 Exact duplicate utilities shipped twice — `P1 / XS`
 - **Locations:**
-  - [burgonomics-foundation-core/src/shared/utils/cryptoUtils.ts](file:///c:/Users/DELL/Desktop/Burgonomics/burgonomics-foundation-core/src/shared/utils/cryptoUtils.ts) === [burgonomics-partner/src/shared/utils/cryptoUtils.ts](file:///c:/Users/DELL/Desktop/Burgonomics/burgonomics-partner/src/shared/utils/cryptoUtils.ts) (33 lines identical)
-  - [burgonomics-foundation-core/src/shared/utils/dateUtils.ts](file:///c:/Users/DELL/Desktop/Burgonomics/burgonomics-foundation-core/src/shared/utils/dateUtils.ts) === [burgonomics-partner/src/shared/utils/dateUtils.ts](file:///c:/Users/DELL/Desktop/Burgonomics/burgonomics-partner/src/shared/utils/dateUtils.ts) (52 lines identical)
-  - [burgonomics-foundation-core/src/utils/deviceInfo.ts](file:///c:/Users/DELL/Desktop/Burgonomics/burgonomics-foundation-core/src/utils/deviceInfo.ts) ~= [burgonomics-partner/src/utils/deviceInfo.ts](file:///c:/Users/DELL/Desktop/Burgonomics/burgonomics-partner/src/utils/deviceInfo.ts)
+  - [burgonomics-foundation-core/src/shared/utils/cryptoUtils.ts](burgonomics-foundation-core/src/shared/utils/cryptoUtils.ts) === [burgonomics-partner/src/shared/utils/cryptoUtils.ts](burgonomics-partner/src/shared/utils/cryptoUtils.ts) (33 lines identical)
+  - [burgonomics-foundation-core/src/shared/utils/dateUtils.ts](burgonomics-foundation-core/src/shared/utils/dateUtils.ts) === [burgonomics-partner/src/shared/utils/dateUtils.ts](burgonomics-partner/src/shared/utils/dateUtils.ts) (52 lines identical)
+  - [burgonomics-foundation-core/src/utils/deviceInfo.ts](burgonomics-foundation-core/src/utils/deviceInfo.ts) ~= [burgonomics-partner/src/utils/deviceInfo.ts](burgonomics-partner/src/utils/deviceInfo.ts)
 - **Fix:** Move to `@burgonomics/shared/utils/*`. Retain the safer `typeof window !== "undefined"` guards from the partner app.
 
 ### 1.4 Redundant Petpooja scheduler & service re-exports — `P2 / XS`
-- **Locations:** [functions/src/modules/petpooja/petpooja.service.ts](file:///c:/Users/DELL/Desktop/Burgonomics/functions/src/modules/petpooja/petpooja.service.ts) and [functions/src/modules/petpooja/index.ts](file:///c:/Users/DELL/Desktop/Burgonomics/functions/src/modules/petpooja/index.ts) are byte-for-byte identical barrel files that create circular re-export chains with `petpooja.scheduler.ts`.
+- **Locations:** [functions/src/modules/petpooja/petpooja.service.ts](functions/src/modules/petpooja/petpooja.service.ts) and [functions/src/modules/petpooja/index.ts](functions/src/modules/petpooja/index.ts) are byte-for-byte identical barrel files that create circular re-export chains with `petpooja.scheduler.ts`.
 - **Fix:** Consolidate exports into `index.ts` and remove the redundant barrel file.
 
 ### 1.5 Legacy Netlify functions duplicate Cloud Functions v2 — `P0 / L`
@@ -82,7 +91,7 @@ flowchart TD
   - `burgonomics-foundation-core/netlify/functions/payments.ts` (1,102 lines) — full Razorpay order/verify/webhook/refund stack.
   - `burgonomics-foundation-core/netlify/functions/petpooja-queue.ts`, `porter-webhook.ts`, `lib/server-price.ts`, `lib/verifySignature.ts`.
   - `burgonomics-partner/netlify/functions/*` (5 files, including 8.7k `porter-delivery.ts`).
-- **Fix:** Per [backend_upgrade_spec.md](file:///c:/Users/DELL/Desktop/Burgonomics/references/backend_upgrade_spec.md), Firebase Cloud Functions v2 in `asia-south1` is the sole source of truth. Move all Netlify function folders to `_archive/netlify-legacy/` and remove from active deploy targets.
+- **Fix:** Per [backend_upgrade_spec.md](references/backend_upgrade_spec.md), Firebase Cloud Functions v2 in `asia-south1` is the sole source of truth. Move all Netlify function folders to `_archive/netlify-legacy/` and remove from active deploy targets.
 
 ---
 
@@ -90,8 +99,8 @@ flowchart TD
 
 ### 2.1 Delivery OTP plaintext fallback & secret reuse — `P0 / S`
 - **Locations:**
-  - [functions/src/modules/porter/bookingService.ts:137-167](file:///c:/Users/DELL/Desktop/Burgonomics/functions/src/modules/porter/bookingService.ts#L137-L167) — Critical: `verifyDeliveryOtp` compares against plaintext `"1234"` fallback (`expectedOtp = String(data.deliveryOtp || "1234")`). `generateDeliveryOtp` uses predictable `Date.now()` without crypto randomness.
-  - [functions/src/modules/porter/porter.service.ts:365-440](file:///c:/Users/DELL/Desktop/Burgonomics/functions/src/modules/porter/porter.service.ts#L365-L440) — Strong `crypto.randomInt(1000, 10000)` and `timingSafeEqual`, but reuses `config.razorpay.webhookSecret` as HMAC salt.
+  - [functions/src/modules/porter/bookingService.ts:137-167](functions/src/modules/porter/bookingService.ts#L137-L167) — Critical: `verifyDeliveryOtp` compares against plaintext `"1234"` fallback (`expectedOtp = String(data.deliveryOtp || "1234")`). `generateDeliveryOtp` uses predictable `Date.now()` without crypto randomness.
+  - [functions/src/modules/porter/porter.service.ts:365-440](functions/src/modules/porter/porter.service.ts#L365-L440) — Strong `crypto.randomInt(1000, 10000)` and `timingSafeEqual`, but reuses `config.razorpay.webhookSecret` as HMAC salt.
 - **Fix:**
   1. Delete `bookingService.ts` OTP functions.
   2. Route all OTP generation and verification through `porter.service.ts`.
@@ -99,7 +108,7 @@ flowchart TD
   4. Implement 3-attempt brute-force lockout with security snapshot recording.
 
 ### 2.2 Firestore rules: Staff sessions subcollection writable — `P1 / S`
-- **Location:** [firestore.rules:322-326](file:///c:/Users/DELL/Desktop/Burgonomics/firestore.rules#L322-L326)
+- **Location:** [firestore.rules:322-326](firestore.rules#L322-L326)
   ```javascript
   match /admins/{uid}/sessions/{sessionId} {
     allow read: if isUser(uid) || isBrandOwner();
@@ -111,12 +120,12 @@ flowchart TD
 - **Fix:** Make session doc writes server-only via Admin SDK (`allow write: if false`). Provide a lightweight Cloud Function endpoint (`/auth/recordSessionHeartbeat`) if the partner app requires heartbeat tracking.
 
 ### 2.3 Webhook mock bypass & coupled mock flags — `P1 / XS`
-- **Location:** [functions/src/config/env.ts:37-50](file:///c:/Users/DELL/Desktop/Burgonomics/functions/src/config/env.ts#L37-L50)
+- **Location:** [functions/src/config/env.ts:37-50](functions/src/config/env.ts#L37-L50)
   `config.mock.porterDispatch` evaluates to `true` if `RAZORPAY_KEY_ID` contains `"mock"`, transitively disabling Porter/Petpooja signature verification in development/staging.
 - **Fix:** Decouple mock flags into independent environment variables (`MOCK_PORTER_DISPATCH=true`, `MOCK_PETPOOJA_POS=true`). Enforce explicit warnings when signature verification is bypassed.
 
 ### 2.4 CORS Netlify wildcard allowlist — `P2 / XS`
-- **Location:** [functions/src/index.ts:77](file:///c:/Users/DELL/Desktop/Burgonomics/functions/src/index.ts#L77) allows `origin.endsWith(".netlify.app")`, permitting arbitrary third-party Netlify domains.
+- **Location:** [functions/src/index.ts:77](functions/src/index.ts#L77) allows `origin.endsWith(".netlify.app")`, permitting arbitrary third-party Netlify domains.
 - **Fix:** Restrict origin checking to exact production and staging hostnames (`https://burgonomics.netlify.app`, `https://partner.burgonomics.com`, `capacitor://localhost`, `http://localhost:5173`).
 
 ### 2.5 Strict `any` elimination at data boundaries — `P1 / M`
@@ -124,7 +133,7 @@ flowchart TD
 - **Fix:** Enable `@typescript-eslint/no-explicit-any` as an error. Enforce Zod schemas for all inbound Cloud Function request bodies and Firestore document reads.
 
 ### 2.6 Secrets management & production assert guard — `P3 / XS`
-- **Location:** [functions/src/config/env.ts:54-60](file:///c:/Users/DELL/Desktop/Burgonomics/functions/src/config/env.ts#L54-L60) `assertProductionKeys()` checks only Razorpay keys.
+- **Location:** [functions/src/config/env.ts:54-60](functions/src/config/env.ts#L54-L60) `assertProductionKeys()` checks only Razorpay keys.
 - **Fix:** Extend `assertProductionKeys()` to assert live Porter API keys and Petpooja app keys. Migrate sensitive secrets to Firebase Secret Manager (`defineSecret`).
 
 ---
@@ -132,7 +141,7 @@ flowchart TD
 ## 3) Type Safety & Boundary Validation
 
 ### 3.1 Zod validation middleware on Cloud Function HTTP endpoints — `P1 / M`
-- **Location:** [functions/src/index.ts](file:///c:/Users/DELL/Desktop/Burgonomics/functions/src/index.ts) routes parse `req.body` directly without schema validation for `/payments/createPaymentOrder`, `/porter/quote`, `/porter/book`, and `/tickets/create`.
+- **Location:** [functions/src/index.ts](functions/src/index.ts) routes parse `req.body` directly without schema validation for `/payments/createPaymentOrder`, `/porter/quote`, `/porter/book`, and `/tickets/create`.
 - **Fix:** Co-locate `*.schema.ts` for all route handlers. Enforce a shared validation wrapper:
   ```typescript
   export function validateBody<T>(schema: z.ZodSchema<T>, data: unknown): T {
@@ -153,14 +162,14 @@ flowchart TD
 ## 4) Performance & Firestore Indexing
 
 ### 4.1 Batch sequential N+1 reads in pricing engine — `P1 / S`
-- **Location:** [functions/src/modules/payments/pricing.engine.ts:72-101](file:///c:/Users/DELL/Desktop/Burgonomics/functions/src/modules/payments/pricing.engine.ts#L72-L101)
+- **Location:** [functions/src/modules/payments/pricing.engine.ts:72-101](functions/src/modules/payments/pricing.engine.ts#L72-L101)
   Sequential `for...of` loop calls `await db.collection("products").doc(id).get()` per cart item.
 - **Fix:** Batch using `db.getAll(...productRefs)`. Introduce a 60-second in-memory branch config cache (`Map<branchId, { data, expiresAt }>`).
 
 ### 4.2 Missing Firestore composite indexes — `P1 / S`
-- **Location:** [firestore.indexes.json](file:///c:/Users/DELL/Desktop/Burgonomics/firestore.indexes.json) lacks composite index entries for:
-  1. [porter.service.ts:493-497](file:///c:/Users/DELL/Desktop/Burgonomics/functions/src/modules/porter/porter.service.ts#L493-L497): `where("deliveryStatus", "in", ["dispatched", "in_transit"]).limit(25)`
-  2. [routeTransfers.ts:122](file:///c:/Users/DELL/Desktop/Burgonomics/functions/src/modules/payments/routeTransfers.ts#L122): `where("routeTransferStatus", "==", "pending_retry").where("routeTransferRetryCount", "<=", 3)`
+- **Location:** [firestore.indexes.json](firestore.indexes.json) lacks composite index entries for:
+  1. [porter.service.ts:493-497](functions/src/modules/porter/porter.service.ts#L493-L497): `where("deliveryStatus", "in", ["dispatched", "in_transit"]).limit(25)`
+  2. [routeTransfers.ts:122](functions/src/modules/payments/routeTransfers.ts#L122): `where("routeTransferStatus", "==", "pending_retry").where("routeTransferRetryCount", "<=", 3)`
 - **Fix:** Add composite indexes to `firestore.indexes.json`:
   ```json
   [

@@ -54,8 +54,8 @@
 
 ### Slide 5 — Design System (Strict 60-30-10)
 **Action:** Flip Light/Dark theme live in front of audience.
-- Light Mode: `#F5F5F5` Canvas (60%), `#0E4825` Forest Green (30%), `#FF6600` Vibrant Orange (10%).
-- Dark Mode: `#0A0A0A` Canvas (60%), `#0E4825` Forest Green (30%), `#4ADE80` High-Contrast Text, `#CC5200` Deep Orange (10%).
+- Light Mode: `#F5F5F5` Canvas (60%), `#0E4825` Forest Green (30%), `#C2410C` Vibrant Orange accent (10%) — the `--accent` CTA fill token.
+- Dark Mode: `#0A0A0A` Canvas (60%), `#0E4825` Forest Green (30%), `#4ADE80` High-Contrast Text, `#C2410C` accent (10%) — same `--accent`; `#CC5200` survives only as the dark `--ring` / gradient stop, and `#FF6600` is graphics-only, never text (`_config/design_system.md`).
 
 ---
 

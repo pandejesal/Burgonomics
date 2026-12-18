@@ -47,7 +47,6 @@ on:
   push:
     branches:
       - main
-      - ui-sweep
   pull_request:
   # Weekly sweep: the app checkouts below track the apps' `main`, so client
   # drift must be detected even when this backend has no pushes. Mondays 03:00

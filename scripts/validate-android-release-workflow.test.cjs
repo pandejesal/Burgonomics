@@ -113,6 +113,52 @@ test("root AAB lane validates the dispatch ref and records build provenance", ()
   assert.ok(summaryBlock.includes("APP_REF: ${{ inputs.ref }}"), "summary must record the input ref");
 });
 
+/**
+ * W8-R7-F6: the AAB lane was the only secret-bearing lane without a
+ * credential-free guard job, so `PRODUCTION_RUNBOOK.md` §7a's "every lane runs
+ * a credential-free guard job before any secret-bearing step" was false, and
+ * the §11 row listed four RELEASE_* secrets while the gate also requires
+ * RELEASE_CERT_SHA256 (normalised 64-hex). Pin both the workflow shape and the
+ * runbook rows so neither claim can silently diverge again.
+ */
+test("the AAB lane gates on a credential-free test job and the runbook matches", () => {
+  const yml = read(".github/workflows/android-release-aab.yml");
+  const testAt = yml.indexOf("\n  test:\n");
+  const buildAt = yml.indexOf("\n  build-signed-aab:\n");
+  assert.ok(testAt !== -1, "credential-free test job missing");
+  assert.ok(buildAt > testAt, "the signing job must follow the guard job");
+
+  const testJob = yml.slice(testAt, buildAt);
+  assert.ok(!testJob.includes("${{ secrets."), "the guard job must not receive secrets");
+  for (const suite of [
+    "scripts/validate-android-release-workflow.test.cjs",
+    "scripts/release/check-release-secrets.test.mjs",
+  ]) {
+    assert.ok(testJob.includes(suite), `the guard job must run ${suite}`);
+  }
+  const buildJob = yml.slice(buildAt);
+  assert.match(
+    buildJob.slice(0, 600),
+    /needs:\s*(?:\[[^\]]*\btest\b[^\]]*\]|test)/,
+    "the signing job must need the guard job",
+  );
+
+  const runbook = read("PRODUCTION_RUNBOOK.md");
+  const laneRow = runbook
+    .split(/\r?\n/)
+    .find((line) => line.startsWith("| `.github/workflows/android-release-aab.yml`"));
+  assert.ok(laneRow, "runbook §7a AAB row missing");
+  assert.match(laneRow, /credential-free `test` job/i, "§7a row must name the credential-free test job");
+
+  const ciRow = runbook
+    .split(/\r?\n/)
+    .find((line) => line.startsWith("| `android-release-aab.yml`"));
+  assert.ok(ciRow, "runbook §11 AAB row missing");
+  assert.match(ciRow, /Credential-free `test` job/i, "§11 row must name the credential-free test job");
+  assert.match(ciRow, /RELEASE_CERT_SHA256/, "§11 row must list the cert pin");
+  assert.match(ciRow, /64[-\s]?hex/i, "§11 row must state the cert-pin normalisation");
+});
+
 test("hosting lane sets TEAM_ID, builds publish dirs, validates AASA, then deploys hosting only", () => {
   const yml = read(".github/workflows/deploy-hosting.yml");
   const teamAt = yml.indexOf("TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}");
@@ -345,6 +391,68 @@ test("ticketing docs describe the real support_tickets schema and tier ladder", 
   for (const fiction of TICKET_FICTIONS) {
     assert.ok(!ticketing.includes(fiction), `ticketing.md still names ${fiction}`);
   }
+});
+
+/**
+ * W8-R7-F2: `stages/03_auth_roles/CONTEXT.md` and `stages/11_users/CONTEXT.md`
+ * presented `branch_manager` / `kitchen_staff` / `support_agent` as the claims
+ * the partner app sets, and declared phantom outputs
+ * `functions/src/auth/claims.ts` and `functions/src/auth/setCustomClaims.ts`.
+ * The backend writes canonical claims only (`functions/src/modules/auth/
+ * claimsManager.ts`). Alias words may appear only next to an alias/display/
+ * never-stored marker, and any claims file a stage declares must exist.
+ */
+const STAGE_CLAIM_ALIASES = ["branch_manager", "kitchen_staff", "support_agent", "cashier"];
+
+function stageClaimAliasProblems(name, text) {
+  const problems = [];
+  text.split(/\r?\n/).forEach((line, index) => {
+    const alias = STAGE_CLAIM_ALIASES.find((token) => new RegExp(`\\b${token}\\b`).test(line));
+    if (alias && !/\balias(?:es)?\b|display|normaliz|never stored|not a claim/i.test(line)) {
+      problems.push(`${name}:${index + 1} presents ${alias} as a claim value: ${line.trim().slice(0, 160)}`);
+    }
+    if (!/\bclaims?\b/i.test(line)) return;
+    for (const match of line.matchAll(/(?:^|[\s`(])(functions\/src\/[A-Za-z0-9_./-]+\.[cm]?ts)/g)) {
+      if (!fs.existsSync(path.join(ROOT, match[1]))) {
+        problems.push(`${name}:${index + 1} declares a claims output that does not exist: ${match[1]}`);
+      }
+    }
+  });
+  return problems;
+}
+
+test("stage contracts use canonical claim roles and only real claims outputs", () => {
+  const stages = fs
+    .readdirSync(path.join(ROOT, "stages"), { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => `stages/${entry.name}/CONTEXT.md`)
+    .filter((rel) => fs.existsSync(path.join(ROOT, rel)));
+  assert.ok(stages.length > 0, "no stage contracts found");
+
+  const problems = stages.flatMap((rel) => stageClaimAliasProblems(rel, read(rel)));
+  assert.deepEqual(problems, [], problems.join("\n"));
+
+  for (const doc of ["stages/03_auth_roles/CONTEXT.md", "stages/11_users/CONTEXT.md"]) {
+    const text = read(doc);
+    for (const role of CANONICAL_CLAIM_ROLES) {
+      assert.ok(text.includes(`\`${role}\``), `${doc} must name canonical role ${role}`);
+    }
+    assert.ok(
+      text.includes("functions/src/modules/auth/claimsManager.ts"),
+      `${doc} must point at the real claims manager`,
+    );
+    assert.ok(!/functions\/src\/auth\//.test(text), `${doc} must not point at the phantom functions/src/auth/ tree`);
+  }
+});
+
+test("REGRESSION: a stage contract storing an alias as a claim fails the guard", () => {
+  const stale = [
+    "   - Role selection dropdown (`branch_manager`, `kitchen_staff`, `support_agent`)",
+    "- `functions/src/auth/claims.ts`",
+  ].join("\n");
+  const problems = stageClaimAliasProblems("stages/fixture/CONTEXT.md", stale);
+  assert.ok(problems.some((p) => /branch_manager as a claim value/.test(p)), problems.join("\n"));
+  assert.ok(problems.some((p) => /does not exist: functions\/src\/auth\/claims\.ts/.test(p)), problems.join("\n"));
 });
 
 test("backend upgrade spec names the canonical claim roles, aliases only as aliases", () => {

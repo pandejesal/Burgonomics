@@ -180,7 +180,7 @@ the functions deploy. The credential-free guard suites run with `npm test`
 - No reviewer phone number, fixed code or password is written in this repository. They live in the team's
   secure store (`_secrets\` on the release workstation and the Burgonomics password manager) and are entered
   directly into App Store Connect / Google Play Console.
-- Current state: staging `burgonomics-7faa8` has **1** test phone number, production `burgonomics-prod` has
-  **0**. The number these docs used to print is configured in neither project. See
-  `STORE_SUBMISSION_GUIDE.md` §2.
+- Current counts, dates and OTP verification state live in ONE place: `STORE_SUBMISSION_GUIDE.md` §2.
+  This README deliberately states no test-number count — a live Firebase Auth fact copied here went
+  stale once and contradicted the guide. Read the guide before every submission.
 

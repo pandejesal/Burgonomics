@@ -1,5 +1,11 @@
 # Stage 13: Staging & Production Rehearsal Contract
 
+> [!WARNING]
+> **Historical rehearsal record — run 2026-10-23 (commit `85cb6e0`).** The branch names, commit SHAs and
+> test counts below describe the rehearsal-day checkout only. They are not current, are not verifiable
+> from today's tree, and must not be read as a live readiness claim. Current gate evidence is whatever CI
+> reports (`.github/workflows/functions-ci.yml`, `root-guards.yml`, and each app repo's CI).
+
 ## Purpose & Scope
 Final dry-run verification, environment validation, and operational sign-off before production cutover. Stage 13 local preparation may proceed; entrance to staging execution and live production deployment is STRICTLY BLOCKED.
 
@@ -9,9 +15,10 @@ Final dry-run verification, environment validation, and operational sign-off bef
 - **Remote State Unknown**: Remote Firebase, Secret Manager, third-party portals, and mobile device states are unknown until explicitly evidenced; absence cannot be inferred locally.
 - **Role Isolation**: Documentation draft only. Applied exclusively after backend author, reviewer, and final verification gates pass.
 
-## Branch & Base Alignment
-- Active worktree branch: `production-readiness-20261023`
-- Base commit: `31e82c3` + verified backend commit `4029dee`.
+## Branch & Base Alignment (at rehearsal time, 2026-10-23)
+- Worktree branch at rehearsal: `production-readiness-20261023` (historical name; not a current branch).
+- Base commits recorded at rehearsal: `31e82c3` + backend commit `4029dee` — unverifiable from this
+  checkout and kept only so the rehearsal record is complete.
 
 ## Verified Verification Gates & Commands
 Execute sequentially in Windows PowerShell 5.1 (no `&&` chaining; stop on error):
@@ -24,7 +31,7 @@ Execute sequentially in Windows PowerShell 5.1 (no `&&` chaining; stop on error)
    npm run build
    Set-Location ..
    ```
-   *Gate Status: PASSED (1017 passed, 2 skipped across 84 files, tsc 0, build 0).*
+   *Gate Status: PASSED at rehearsal (2026-10-23). Counts are CI-owned now — run `npm test --prefix functions` and `npm run build --prefix functions`, or read `.github/workflows/functions-ci.yml`; do not restate a number here.*
 
 2. **Customer App Baseline Gate (`burgonomics-foundation-core/`)**:
    ```powershell
@@ -34,7 +41,7 @@ Execute sequentially in Windows PowerShell 5.1 (no `&&` chaining; stop on error)
    npm run build:mobile
    Set-Location ..
    ```
-   *Gate Status: PASSED (763 unit tests / 100 files passing, 2875 modules built, on-device cold start 1331ms).*
+   *Gate Status: PASSED at rehearsal (2026-10-23). Current test/build counts belong to the customer repo's CI; run `npm test --prefix burgonomics-foundation-core` and `npm run build:mobile --prefix burgonomics-foundation-core`.*
 
 3. **Partner App Baseline Gate (`burgonomics-partner/`)**:
    ```powershell
@@ -44,13 +51,13 @@ Execute sequentially in Windows PowerShell 5.1 (no `&&` chaining; stop on error)
    npm run build
    Set-Location ..
    ```
-   *Gate Status: PASSED (583 unit tests / 86 files passing, build 0, on-device cold start 1300ms).*
+   *Gate Status: PASSED at rehearsal (2026-10-23). Current test/build counts belong to the partner repo's CI; run `npm run typecheck --prefix burgonomics-partner`, `npm test --prefix burgonomics-partner` and `npm run build --prefix burgonomics-partner`.*
 
 4. **Mobile Hosting & Security Validator (`scripts/validate-mobile-hosting.test.cjs`)**:
    ```powershell
    node --test scripts/validate-mobile-hosting.test.cjs
    ```
-   *Status: 22/22 unit tests passed. Strict assembled fixture: 22 PASS / 3 FAIL (Apple Team ID placeholders + partner assetlinks.json). Local override: 22 PASS / 2 WARN / 1 FAIL.*
+   *Status: PASSED at rehearsal (2026-10-23). The unit suite is re-run by `npm test` at the root; assembled-fixture results are not a standing claim.*
 
 ## Exit Criteria for Staging Entrance
 1. Zero TypeScript diagnostics and clean Vitest run across all repositories.

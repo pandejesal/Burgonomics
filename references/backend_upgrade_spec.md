@@ -222,7 +222,7 @@ refund. Razorpay Route transfer/reversal calls are not part of the live path
 - **Resolution Options**:
   1. **Instant Full Refund**: Issues 100% refund via Razorpay with Route transfer reversal (transfer reversal is historical; no transfers exist since the Route retirement, §3.1).
   2. **Instant Partial Refund**: Selects specific missing/damaged items, computes amount, executes partial Razorpay refund.
-  3. **Goodwill Coupon / Loyalty Credit**: Issues a custom promo coupon (e.g. ₹100 OFF next order) or adds loyalty points to customer account.
+  3. **Goodwill Coupon**: Issues a custom promo coupon (e.g. ₹100 OFF next order). Loyalty-point credit is retired (2026-11-20) and must not be offered.
   4. **Chat & Explanation**: Sends message to customer in-app ticket conversation.
 
 #### 3. Escalator & Inactivity Reminder

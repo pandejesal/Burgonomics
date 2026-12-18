@@ -763,13 +763,23 @@ const RETIRED_CAPABILITY_DOCS = [
   "AGENTS.md",
   "functions/README.md",
   "client-handover/FINAL_WHATSAPP_MESSAGE.md",
+  // W8-R7-F3: the reference specs implementers build from — the checkout still
+  // showed a Grill Coins row, rbac.md granted customers Grill Coins, and the
+  // retired Porter/Route rails must stay labelled wherever they appear.
+  "references/ui_ux_spec.md",
+  "references/rbac.md",
+  "references/petpooja_pos.md",
 ];
-const RETIREMENT_NOTE = /\b(retired|retirement|decommission\w*|no longer|legacy|not part of|replaced by|sunset)\b/i;
+const RETIREMENT_NOTE = /\b(retired|retirement|decommission\w*|no longer|legacy|historical|not part of|replaced by|sunset)\b/i;
 
 function retiredCapabilityProblems(name, text) {
   const problems = [];
   text.split(/\r?\n/).forEach((line, index) => {
-    if (!/\b(Porter|Route|loyalty|Grill\s?Coins)\b/i.test(line)) return;
+    // `Route` (capital, the Razorpay rail) is case-sensitive: a plain HTTP
+    // `route`/`routing` is ordinary vocabulary, not the retired split rail.
+    const mentionsRetired =
+      /\b(Porter|loyalty|Grill\s?Coins)\b/i.test(line) || /\bRoute\b/.test(line);
+    if (!mentionsRetired) return;
     if (RETIREMENT_NOTE.test(line)) return;
     problems.push(`${name}:${index + 1} states a retired capability as current: ${line.trim().slice(0, 140)}`);
   });
@@ -783,6 +793,51 @@ test("factory config names retired capabilities only as retired", () => {
   assert.deepEqual(problems, [], problems.join("\n"));
 });
 
+/**
+ * W8-R7-F4: the demo presentation script still taught `#FF6600` (light) and
+ * `#CC5200` (dark) as the 10% accent, while `_config/design_system.md` ships
+ * `--accent: #C2410C` (the only orange a white CTA label can sit on: 5.18:1).
+ * A deck that shows the old hexes teaches the next designer the
+ * contrast-failing pair. The script must quote the token, and any legacy hex
+ * may appear only for its documented ring/gradient/graphics-only role.
+ */
+test("the demo script quotes the shipped --accent token, not the retired orange pair", () => {
+  const design = readFileSync(path.join(ROOT, "_config", "design_system.md"), "utf8");
+  const accent = /`--accent`\s*\|\s*`(#[0-9A-Fa-f]{6})`/.exec(design)?.[1];
+  assert.ok(accent, "design_system.md must define the --accent token");
+  assert.equal(accent.toUpperCase(), "#C2410C", "the accent token under test moved; update this guard");
+
+  const script = readFileSync(path.join(ROOT, "references", "demo_presentation_script.md"), "utf8");
+  const slideAt = script.indexOf("Slide 5");
+  const slide = script.slice(slideAt, script.indexOf("Slide 6", slideAt));
+  assert.ok(slideAt !== -1 && slide.length > 0, "Slide 5 (design system) missing");
+  assert.ok(
+    slide.includes(`\`${accent}\``),
+    `Slide 5 must quote the shipped ${accent} accent token`,
+  );
+  for (const line of slide.split(/\r?\n/)) {
+    if (/#FF6600/i.test(line) && !/graphics-only|never text|brand mark/i.test(line)) {
+      assert.fail(`Slide 5 presents #FF6600 without its graphics-only role: ${line.trim()}`);
+    }
+    if (/#CC5200/i.test(line) && !/ring|gradient/i.test(line)) {
+      assert.fail(`Slide 5 presents #CC5200 without its ring/gradient role: ${line.trim()}`);
+    }
+  }
+});
+
+test("REGRESSION: a deck still teaching #FF6600 as the accent fails the token guard", () => {
+  const stale = "### Slide 5 — Design System\n- Light Mode: `#FF6600` Vibrant Orange (10%).\n### Slide 6";
+  const accent = "#C2410C";
+  const problems = [];
+  for (const line of stale.split("\n")) {
+    if (/#FF6600/i.test(line) && !/graphics-only|never text|brand mark/i.test(line)) {
+      problems.push("retired accent taught as current");
+    }
+  }
+  assert.ok(!stale.includes(`\`${accent}\``), "fixture must not carry the shipped token");
+  assert.deepEqual(problems, ["retired accent taught as current"]);
+});
+
 test("REGRESSION: a current Porter/Route/loyalty claim fails the retirement guard", () => {
   const doc = [
     "- **Logistics**: Porter API (real-time bike courier quotes & dispatch).",
@@ -790,8 +845,10 @@ test("REGRESSION: a current Porter/Route/loyalty claim fails the retirement guar
     "- Earn loyalty points on every order.",
   ].join("\n");
   assert.equal(retiredCapabilityProblems("fixture.md", doc).length, 3);
-  // "Router" is a package name, not the Razorpay Route rail.
+  // "Router" is a package name, not the Razorpay Route rail; a lowercase HTTP
+  // route is ordinary vocabulary.
   assert.deepEqual(retiredCapabilityProblems("fixture.md", "- Built with TanStack Router."), []);
+  assert.deepEqual(retiredCapabilityProblems("fixture.md", "- Every protected route requires a Bearer token."), []);
 });
 
 /**
@@ -880,6 +937,217 @@ test("app-repo entrypoints resolve links from their own repo root, never file://
     ),
     "a tree-root-relative link must not pass from the app root",
   );
+});
+
+/**
+ * W8-R7-F5: root `AGENTS.md` and `GEMINI.md` both prescribed
+ * `npx tsc --noEmit ; npx vitest run ; npm run build` as a *root* gate. The root
+ * package has no tsconfig and no build script, so the documented gate could
+ * never pass where it was written. Each package owns its commands now; this
+ * guard extracts every fenced npm command from the two entrypoints and proves
+ * the script exists in the package it names (root or `--prefix <dir>`).
+ */
+const GATE_DOCS = ["AGENTS.md", "GEMINI.md"];
+
+function gateCommandProblems(doc, text, root) {
+  const problems = [];
+  const blockLines = [...text.matchAll(/```(?:bash|sh)?\r?\n([\s\S]*?)```/g)].flatMap((match) =>
+    match[1].split(/\r?\n/),
+  );
+  const commands = blockLines
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith("#"))
+    .map((line) => line.replace(/\s+#.*$/, "").trim())
+    .filter((line) => /^npm\s/.test(line));
+
+  assert.ok(commands.length >= 4, `${doc}: expected the per-package npm gate commands, found ${commands.length}`);
+
+  for (const line of commands) {
+    if (/\bnpx\s+(?:tsc|vitest)\b/.test(line)) {
+      problems.push(`${doc}: a root npx tsc/vitest gate cannot resolve a project: ${line}`);
+      continue;
+    }
+    const prefix = /--prefix\s+["']?([^\s"']+)["']?/.exec(line)?.[1];
+    const directory = prefix ?? ".";
+    const script = /^npm\s+(?:--prefix\s+\S+\s+)?(test|run\s+([A-Za-z0-9:_-]+))/.exec(line);
+    if (!script) {
+      problems.push(`${doc}: unparseable npm gate command: ${line}`);
+      continue;
+    }
+    const scriptName = script[1] === "test" ? "test" : script[2];
+    const packagePath = path.join(root, directory, "package.json");
+    if (!existsSync(packagePath)) {
+      problems.push(`${doc}: ${line} names package ${directory}, which has no package.json`);
+      continue;
+    }
+    const pkg = JSON.parse(readFileSync(packagePath, "utf8"));
+    if (!pkg.scripts?.[scriptName]) {
+      problems.push(`${doc}: ${line} names script '${scriptName}' missing from ${directory}/package.json`);
+    }
+  }
+  return problems;
+}
+
+test("the documented verification gates run only commands their package defines", () => {
+  const problems = GATE_DOCS.flatMap((doc) =>
+    gateCommandProblems(doc, readFileSync(path.join(ROOT, doc), "utf8"), ROOT),
+  );
+  assert.deepEqual(problems, [], problems.join("\n"));
+  for (const doc of GATE_DOCS) {
+    const text = readFileSync(path.join(ROOT, doc), "utf8");
+    assert.match(text, /npm test --prefix functions/, `${doc}: functions test gate missing`);
+  }
+});
+
+test("REGRESSION: an impossible root gate command is rejected", () => {
+  const doc = [
+    "```bash",
+    "npx tsc --noEmit ; npx vitest run ; npm run build",
+    "```",
+  ].join("\n");
+  assert.throws(
+    () => gateCommandProblems("fixture.md", doc, ROOT),
+    /expected the per-package npm gate commands/,
+  );
+  const npmGate = [
+    "```bash",
+    "npm test",
+    "npm run build",
+    "npm test --prefix shared",
+    "npm test --prefix no-such-package",
+    "```",
+  ].join("\n");
+  const problems = gateCommandProblems("fixture.md", npmGate, ROOT);
+  assert.ok(problems.some((p) => /script 'build' missing from \.\/package\.json/.test(p)), problems.join("\n"));
+  assert.ok(problems.some((p) => /no-such-package/.test(p)), problems.join("\n"));
+});
+
+/**
+ * W8-R7-F7: `CODEBASE_IMPROVEMENT_REPORT.md` (2026-09-02) was a stale
+ * "Verified & Approved" report with 21 absolute `file:///c:/Users/DELL/...`
+ * links and retired Porter/Route claims. It is now a banner-marked historical
+ * record with repo-relative links. The file:/// ban covers every root `*.md`,
+ * `docs/**` and `references/**` file (gitignored local-only files and
+ * `_archive/` are out of the shipped set), and every documented historical
+ * record must carry a superseded banner.
+ */
+const HISTORICAL_DOCS = {
+  "CODEBASE_IMPROVEMENT_REPORT.md": /Historical\s*[—-]\s*superseded/i,
+};
+
+function shippedMarkdown(root) {
+  const files = new Set();
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    if (entry.isFile() && entry.name.endsWith(".md") && !LOCAL_ONLY_DOCS.has(entry.name)) {
+      files.add(entry.name);
+    }
+  }
+  const walk = (dir) => {
+    if (!existsSync(path.join(root, dir))) return;
+    for (const entry of readdirSync(path.join(root, dir), { withFileTypes: true })) {
+      const rel = path.posix.join(dir, entry.name);
+      if (entry.isDirectory()) walk(rel);
+      else if (entry.name.endsWith(".md") && !LOCAL_ONLY_DOCS.has(entry.name)) files.add(rel);
+    }
+  };
+  walk("docs");
+  walk("references");
+  return [...files].sort();
+}
+
+test("root/docs/references markdown carries no file:/// links", () => {
+  const files = shippedMarkdown(ROOT);
+  assert.ok(files.length >= 10, `expected the shipped markdown set, found ${files.length}`);
+  const problems = files
+    .filter((rel) => /file:\/\/\//i.test(readFileSync(path.join(ROOT, rel), "utf8")))
+    .map((rel) => `${rel}: absolute file:/// link is back`);
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+test("historical root docs are banner-marked as superseded", () => {
+  for (const [rel, banner] of Object.entries(HISTORICAL_DOCS)) {
+    const text = readFileSync(path.join(ROOT, rel), "utf8");
+    const head = text.slice(0, 1200);
+    assert.match(head, banner, `${rel}: missing a prominent 'Historical — superseded' banner`);
+  }
+  const report = readFileSync(path.join(ROOT, "CODEBASE_IMPROVEMENT_REPORT.md"), "utf8");
+  const bannerAt = report.search(HISTORICAL_DOCS["CODEBASE_IMPROVEMENT_REPORT.md"]);
+  const approvalAt = report.indexOf("Verified & Approved");
+  assert.ok(bannerAt !== -1, "the superseded banner missing");
+  assert.ok(
+    approvalAt === -1 || bannerAt < approvalAt,
+    "the 2026-09 approval claim must not precede the superseded banner",
+  );
+});
+
+test("REGRESSION: a file:/// link in a shipped doc or an unbannered historical doc fails", () => {
+  const files = shippedMarkdown(ROOT);
+  assert.ok(files.includes("CODEBASE_IMPROVEMENT_REPORT.md"), "the historical report must stay in the shipped set");
+  assert.match(
+    "[GEMINI.md](file:///c:/Users/DELL/Desktop/Burgonomics/GEMINI.md)",
+    /file:\/\/\//i,
+    "the detector must see an absolute local link",
+  );
+  assert.ok(
+    !/Historical\s*[—-]\s*superseded/i.test("# Stale report\n> **Audit Status:** Verified & Approved"),
+    "a plain approval line must not satisfy the banner",
+  );
+});
+
+/**
+ * W8-R7-F8: `stages/13_production_rehearsal/CONTEXT.md` carried undated hard
+ * totals ("1017 passed", "763 unit tests / 100 files", "583 unit tests") and a
+ * dead branch with unverifiable SHAs. A count with no run date reads as a
+ * current claim forever, so a large test count in any stage contract must carry
+ * the date it was measured (or point at CI instead).
+ */
+function undatedTestCountProblems(name, text) {
+  const problems = [];
+  text.split(/\r?\n/).forEach((line, index) => {
+    if (!/\b\d{3,}\s+(?:unit\s+)?(?:tests?|tests?\s+passed|test\s+suites?|passed)\b/i.test(line)) return;
+    if (/\b20\d\d-\d\d-\d\d\b|historical|at rehearsal|CI-owned|CI reference|\.github\/workflows/i.test(line)) return;
+    problems.push(`${name}:${index + 1} states a large test count with no run date: ${line.trim().slice(0, 140)}`);
+  });
+  return problems;
+}
+
+test("stage contracts never state an undated large test count", () => {
+  const stages = readdirSync(path.join(ROOT, "stages"), { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => `stages/${entry.name}/CONTEXT.md`)
+    .filter((rel) => existsSync(path.join(ROOT, rel)));
+  const problems = stages.flatMap((rel) =>
+    undatedTestCountProblems(rel, readFileSync(path.join(ROOT, rel), "utf8")),
+  );
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+test("REGRESSION: an undated '1017 passed' line fails the stage test-count guard", () => {
+  assert.equal(
+    undatedTestCountProblems("stages/fixture/CONTEXT.md", "*Gate Status: PASSED (1017 passed across 84 files).*").length,
+    1,
+  );
+  assert.deepEqual(
+    undatedTestCountProblems(
+      "stages/fixture/CONTEXT.md",
+      "*Gate Status: PASSED at rehearsal (2026-10-23); current counts are CI-owned.*",
+    ),
+    [],
+  );
+});
+
+/**
+ * W8-R7-F9: the root `.gitignore` ignored `test-results/` but not the generated
+ * HTML report or the browser cache, so a Playwright run left committable build
+ * output in the tree. The patterns are pinned so they cannot be dropped again.
+ */
+test("generated Playwright output stays out of the tracked tree", () => {
+  const ignored = readFileSync(path.join(ROOT, ".gitignore"), "utf8")
+    .split(/\r?\n/)
+    .map((line) => line.trim());
+  for (const pattern of ["playwright-report/", "playwright/.cache/"]) {
+    assert.ok(ignored.includes(pattern), `.gitignore must ignore ${pattern}`);
+  }
 });
 
 /**

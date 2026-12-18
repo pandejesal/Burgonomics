@@ -259,3 +259,20 @@ test("the hosting lane never installs app dependencies without --ignore-scripts"
     assert.match(line, /--ignore-scripts/, `install on the secret-bearing runner lacks --ignore-scripts: ${line.trim()}`);
   }
 });
+
+// --- W8-R7-F10 -------------------------------------------------------------
+
+test("functions CI listens only to the real branch, never the retired ui-sweep", () => {
+  const pushBlock = /^on:\n(?:[\s\S]*?)^\s{2}push:\n((?:\s{4,}.*\n)+)/m.exec(CODE.functionsCi)?.[1] ?? "";
+  assert.ok(pushBlock, "functions-ci.yml must declare an on.push block");
+  const branches = [...pushBlock.matchAll(/^\s*-\s*([A-Za-z0-9._/-]+)\s*$/gm)].map((match) => match[1]);
+  assert.deepEqual(branches, ["main"], `push branches must be exactly [main]: ${branches.join(", ")}`);
+  assert.ok(!/ui-sweep/.test(pushBlock), "the dead ui-sweep branch must not return");
+});
+
+test("REGRESSION: a ui-sweep push filter is rejected", () => {
+  const stale = ["on:", "  push:", "    branches:", "      - main", "      - ui-sweep", ""].join("\n");
+  const pushBlock = /^on:\n(?:[\s\S]*?)^\s{2}push:\n((?:\s{4,}.*\n)+)/m.exec(stale)?.[1] ?? "";
+  const branches = [...pushBlock.matchAll(/^\s*-\s*([A-Za-z0-9._/-]+)\s*$/gm)].map((m) => m[1]);
+  assert.deepEqual(branches, ["main", "ui-sweep"]);
+});

@@ -144,7 +144,7 @@ Focus visibility is un-gated: `*:focus-visible` renders a 2px outline + 2px offs
 |  [ Home Screen ] ───► [ Menu & Combos ] ───► [ Cart Screen ]            |
 |        │                     │                       │                  |
 |        ├─ Mode Switcher      └─ 1-Tap Quick Add      └─ Price Lock      |
-|        ├─ Hero Banners       (Sticky Cart Bar)       (Notes / Loyalty)  |
+|        ├─ Hero Banners       (Sticky Cart Bar)       (Notes / Offers)   |
 |        ├─ 3-Col Explore                              │                  |
 |        ├─ Bestseller Rail                            ▼                  |
 |        └─ Franchise/Awards                 [ 1-Page Checkout ]          |
@@ -164,7 +164,7 @@ Focus visibility is un-gated: `*:focus-visible` renders a 2px outline + 2px offs
 - **Top Brand Row**:
   - Left: Burgonomics Burger Logo + "100% Pure Veg" gold badge.
   - Center: Outlet Location pill (e.g., `📍 Prahlad Nagar, Ahmedabad ▼`) with tap-to-change store drawer.
-  - Right: Loyalty Points Coin Badge (`🪙 120 pts`) + Profile Avatar with notification badge.
+  - Right: Profile Avatar with notification badge.
 - **Segmented Fulfillment Mode Switcher** (Embedded inside header):
   ```
   [ 🛵 Delivery ]  [ 🛍️ Takeaway ]  [ 🍽️ Dine-In ]
@@ -266,7 +266,6 @@ Focus visibility is un-gated: `*:focus-visible` renders a 2px outline + 2px offs
   - Restaurant Packaging Charge (₹5)
   - Delivery Fee (server courier quote; `FREE` at a gross food subtotal of Rs.300 or more; ₹0 for Takeaway/Dine-In)
   - Discounts / Promo applied
-  - Loyalty Points redeemed
   - **Grand Total Payable**
 - **Bottom Fixed CTA**: `"Proceed to Checkout (₹XXX) →"`
 
@@ -287,9 +286,8 @@ Clean, structured, single-page accordion/card checkout flow:
 |    - Compact item list (x2 Smash Burger, x1 Peri Peri Fries)|
 |    - Active special notes                                   |
 +-------------------------------------------------------------+
-| 3. Coupons & Loyalty Rewards                                |
+| 3. Coupons & Offers                                         |
 |    - [ BURG50 ] [ Apply ]                                   |
-|    - Redeem Grill Coins (Available: 120 pts = ₹120 OFF)     |
 +-------------------------------------------------------------+
 | 4. Bill Summary                                             |
 |    - Item Total: ₹380 | GST (5%): ₹19 | Packing: ₹5        |
@@ -298,7 +296,7 @@ Clean, structured, single-page accordion/card checkout flow:
 +-------------------------------------------------------------+
 | 5. Payment Method Selector                                  |
 |    - 🟢 Razorpay (UPI: GPay/PhonePe/Paytm, Cards, Netbank)  |
-|    - ⚪ Cash on Delivery / Pay at Counter                   |
+|    - ⚪ Pay at Counter (takeaway / dine-in only)             |
 +-------------------------------------------------------------+
 | [ PAY ₹354 SECURELY / PLACE ORDER ]  (Sticky Bottom Button) |
 +-------------------------------------------------------------+
@@ -325,11 +323,12 @@ Clean, structured, single-page accordion/card checkout flow:
 
 ---
 
-### 3.7 👤 Screen 6: Profile, Loyalty & Support (`src/routes/profile.index.tsx`)
+### 3.7 👤 Screen 6: Profile & Support (`src/routes/profile.index.tsx`)
 
-- **Profile Card**: Customer Name, Phone, VIP Tier ("Grill Master").
-- **Grill Club Loyalty Pass**:
-  - Gold-gradient loyalty balance card showing available coins, redemption history, and benefits.
+- **Profile Card**: Customer Name, Phone.
+
+> **Retirement note:** the Grill Coins loyalty pass (balance card, tiers, redemption) is retired (owner decision 2026-11-20). Coupons and offers are the only promotional surface and must not be rebuilt as points, coins or tiers.
+
 - **Navigation Menu List**:
   - 📦 `My Orders & Reorder`
   - 📍 `Saved Addresses` (Home, Work, Other with GPS tag)

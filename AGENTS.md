@@ -98,8 +98,21 @@ Nexus operates autonomously with the following constraints:
 2. **Self-Healing Loop (Up to 400 Retries)**:
    - When a test fails during a task run, Nexus transfers error context to `deepseek-v4.1-flash` and `gemini-3.8-flash` to diagnose, edit, and re-run until green.
 3. **Mandatory Verification Gate**:
-   - Before committing any branch or merging a PR, run and verify:
+   - Before committing any branch or merging a PR, run the gate for the package(s) you touched. There is no root `tsconfig.json` and no root build, so the old single `npx tsc --noEmit ; npx vitest run ; npm run build` line could never run at the root — each package owns its gate:
      ```bash
-     npx tsc --noEmit ; npx vitest run ; npm run build
+     # Root: credential-free guard suites only (no typecheck/build at the root)
+     npm test
+     npm test --prefix shared
+     # Firebase Cloud Functions backend
+     npm test --prefix functions
+     npm run build --prefix functions
+     # Customer app (sibling checkout with its own package)
+     npm test --prefix burgonomics-foundation-core
+     npm run build:mobile --prefix burgonomics-foundation-core
+     # Partner app (sibling checkout with its own package)
+     npm run typecheck --prefix burgonomics-partner
+     npm test --prefix burgonomics-partner
+     npm run build --prefix burgonomics-partner
      ```
+   - Run only the package lanes the change touches; CI runs all of them (`functions-ci.yml`, `root-guards.yml`, and each app repo's own CI).
    - Must be approved by Reviewer (`opencode/tinsel-alpha-free`) before merge.

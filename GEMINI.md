@@ -23,9 +23,21 @@ You are **Antigravity**, the primary software engineering agent for Burgonomics.
    - `burgonomics-foundation-core/`: Customer ordering mobile/web app (La Pino'z inspired 3-way fulfillment, 1-tap add, floating cart bar).
    - `burgonomics-partner/`: Partner/Franchise POS & operations app (live KOT stream, Borzo/Shadowfax/in-house dispatch, 3-tier ticketing, combo builder).
 4. **Mandatory Verification Gates**:
-   Before marking any stage or task complete, run and pass:
+   Before marking any stage or task complete, run the gate for each package you touched (the root has no `tsconfig.json` and no build):
    ```bash
-   npx tsc --noEmit && npx vitest run && npm run build
+   # Root guard suites (credential-free)
+   npm test
+   npm test --prefix shared
+   # Firebase Cloud Functions backend
+   npm test --prefix functions
+   npm run build --prefix functions
+   # Customer app
+   npm test --prefix burgonomics-foundation-core
+   npm run build:mobile --prefix burgonomics-foundation-core
+   # Partner app
+   npm run typecheck --prefix burgonomics-partner
+   npm test --prefix burgonomics-partner
+   npm run build --prefix burgonomics-partner
    ```
 5. **The Edit-Source Principle**: When output is corrected during human review, trace the issue back to the source Layer 3 rule (`_config/` or `references/`) or Layer 2 contract (`stages/XX/CONTEXT.md`) and update it so errors never repeat.
 

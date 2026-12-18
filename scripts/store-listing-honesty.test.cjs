@@ -71,6 +71,61 @@ test("the copy that gets pasted into a console never sells loyalty", () => {
   }
 });
 
+/**
+ * W8-R7-F3: `references/ui_ux_spec.md` still sold "Coupons & Loyalty Rewards /
+ * Redeem Grill Coins (120 pts)" at checkout and `references/rbac.md` granted the
+ * customer role Grill Coins, months after the owner retired loyalty
+ * (2026-11-20). Reference specs are what implementers build from, so the store
+ * copy's loyalty ban applies here too; a line may name the programme only next
+ * to an explicit retirement/legacy note.
+ */
+const REFERENCE_CLAIM_DOCS = [
+  "references/ui_ux_spec.md",
+  "references/rbac.md",
+  "references/petpooja_pos.md",
+];
+const CLAIM_RETIREMENT_NOTE =
+  /\b(retired|retirement|decommission\w*|no longer|legacy|historical|not part of|replaced by|sunset)\b/i;
+
+function referenceLoyaltyProblems(name, text) {
+  const problems = [];
+  text.split(/\r?\n/).forEach((line, index) => {
+    if (!/Grill[-\s]?Coins|\bloyalty\b/i.test(line)) return;
+    if (CLAIM_RETIREMENT_NOTE.test(line)) return;
+    problems.push(`${name}:${index + 1} presents loyalty as current: ${line.trim().slice(0, 140)}`);
+  });
+  return problems;
+}
+
+test("reference specs never sell the retired loyalty programme as current", () => {
+  const problems = REFERENCE_CLAIM_DOCS.flatMap((doc) =>
+    referenceLoyaltyProblems(doc, read(doc)),
+  );
+  assert.deepEqual(problems, [], problems.join("\n"));
+
+  // The checkout card offers coupons only — no coins redemption row.
+  const uiSpec = read("references/ui_ux_spec.md");
+  const checkout = uiSpec.slice(uiSpec.indexOf("### 3.5"), uiSpec.indexOf("### 3.6"));
+  assert.ok(checkout.length > 0, "checkout section missing");
+  assert.match(checkout, /Coupons & Offers/, "the checkout must keep the coupons card");
+  assert.ok(
+    !/Redeem Grill Coins|Available: \d+ pts/i.test(checkout),
+    "the checkout still offers a Grill Coins redemption row",
+  );
+});
+
+test("REGRESSION: a current loyalty claim in a reference spec is rejected", () => {
+  const stale = "| 3. Coupons & Loyalty Rewards |\n| - Redeem Grill Coins (Available: 120 pts = Rs.120 OFF) |";
+  assert.equal(referenceLoyaltyProblems("references/fixture.md", stale).length, 2);
+  assert.deepEqual(
+    referenceLoyaltyProblems(
+      "references/fixture.md",
+      "> Retirement note: Grill Coins loyalty is retired; coupons only.",
+    ),
+    [],
+  );
+});
+
 test("both console forms point at legal URLs the app publishes, never burgonomics.com", () => {
   const checklist = read(CHECKLIST);
   for (const legalPath of LEGAL_PATHS) {
@@ -298,6 +353,45 @@ test("the guide documents the shipped legal paths, Play deletion gap and native-
     !/burgonomics\.com\/privacy\|.*= 404/.test(guide),
     `${GUIDE}: old burgonomics.com 404 claim must be gone`,
   );
+});
+
+/**
+ * W8-R7-F1: README.md restated the live Firebase Auth test-phone counts as
+ * "staging 1 / production 0" while STORE_SUBMISSION_GUIDE.md §2 records the
+ * 2026-12-17 refresh (staging 2 / production 1). A count copied into a second
+ * doc is a fact that rots; the guide is the single source. The README must
+ * point at §2 and state no count of its own, and the guide's table must still
+ * carry the dated counts this guard was written against.
+ */
+test("README points at the guide for test-number counts, never restating them", () => {
+  const readme = read("README.md");
+  assert.match(
+    readme,
+    /STORE_SUBMISSION_GUIDE\.md`?\s*§2/,
+    "README must point at STORE_SUBMISSION_GUIDE.md §2 for reviewer test-number facts",
+  );
+  const countClaim =
+    /\b(?:zero|one|two|three|four|0|1|2|3|4)\b[^\n]{0,40}\btest phone numbers?\b|\btest phone numbers?\b[^\n]{0,40}\b(?:zero|one|two|three|four|0|1|2|3|4)\b/i;
+  for (const line of readme.split(/\r?\n/)) {
+    if (!/test phone number/i.test(line)) continue;
+    assert.ok(
+      !countClaim.test(line),
+      `README restates a live test-phone count; the guide is the single source: ${line.trim()}`,
+    );
+  }
+
+  const guide = read(GUIDE);
+  const at = guide.indexOf("### Customer App Reviewer Login");
+  assert.ok(at !== -1, `${GUIDE}: reviewer-login section missing`);
+  const next = guide.indexOf("**All of these must be true", at);
+  const section = guide.slice(at, next === -1 ? at + 2500 : next);
+  assert.match(section, /\|\s*\*\*2\*\*\s*\|/, `${GUIDE}: staging test-number count (2) missing`);
+  assert.match(
+    section,
+    /\*\*1\*\*\s*\(configured 2026-12-17\)/,
+    `${GUIDE}: production test-number count (1, configured 2026-12-17) missing`,
+  );
+  assert.match(section, /2026-12-17/, `${GUIDE}: the refresh date must stay printed`);
 });
 
 /**
