@@ -2325,7 +2325,21 @@ export async function getPayoutStatus(input: GetPayoutStatusInput): Promise<{
       400
     );
   }
-  settlementMonthBounds(monthKey);
+  // W9-R5-F4: `settlementMonthBounds` throws a plain Error for a malformed
+  // month (`2026-13`, `july`). That escaped this service untyped, so the route's
+  // `payoutErrorResponse` answered 500 for what is purely a bad QUERY — an
+  // operator typo looked like a server fault and paged nobody useful. Re-throw
+  // as the typed 400 so the client can correct the month.
+  try {
+    settlementMonthBounds(monthKey);
+  } catch {
+    throw new PayoutError(
+      "PAYOUT_QUERY_INVALID",
+      `monthKey must be a real YYYY-MM month, got ${JSON.stringify(monthKey)}`,
+      400,
+      { field: "monthKey", value: String(monthKey) }
+    );
+  }
 
   const ledgerSnap = await firestore
     .collection(SETTLEMENT_PAYMENTS)

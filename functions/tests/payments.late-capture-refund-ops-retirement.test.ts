@@ -394,3 +394,108 @@ describe("late-capture refund retires the ops side of a landed refund", () => {
     ).toBe(false);
   });
 });
+
+/**
+ * W9-R6-F3 (P3) — the FAILURE lane writer must carry the gate claim fence too.
+ *
+ * `persistLateCaptureRefundFailure` replaced the whole `captureFulfillment` map
+ * without `capturedClaimToken`/`capturedClaimedAtMs`, while its sibling
+ * (`persistLateCaptureRefundPending`) carried them. An UNCERTAIN gateway failure
+ * (lost response / 5xx) deliberately KEEPS the original claim so the same-key
+ * retry is the safe path; writing the lane without the token made it read as
+ * unclaimed, so a sibling could claim/resume the same refund while the first
+ * owner was still in flight.
+ *
+ * The fence is read FRESH at the write and only for THIS payment's gate, and
+ * both writers now go through the one shared reader. The assertion is on the
+ * WRITE PAYLOAD, not the merged document, so a deep-merging double cannot hide a
+ * dropped field.
+ */
+describe("late-capture failure lane preserves the capture claim fence", () => {
+  const FENCE = { capturedClaimToken: "tok-owner-1", capturedClaimedAtMs: 1_234_567_890 };
+
+  it("a failed automatic refund writes the fence token into the lane record", async () => {
+    const { paymentId } = seedLateCaptureOrder("ord_late_fence", {
+      captureFulfillment: {
+        state: "refund_failed",
+        paymentId: "pay_ord_late_fence",
+        atMs: Date.now() - 60_000,
+        attempts: 3,
+        detail: "late_capture_after_expiry",
+        reason: "capture_after_expiry",
+        ...FENCE,
+      },
+    });
+    seedCase("ord_late_fence", paymentId, { state: "pending", attempts: 1 });
+
+    __setRefundPostForTests(async () => {
+      throw Object.assign(new Error("gateway 500: upstream reset"), { statusCode: 500 });
+    });
+
+    const outcome = await call("ord_late_fence", paymentId);
+
+    expect(outcome).toMatchObject({
+      refunded: false,
+      reason: "refund_refused",
+      parkReason: "late_capture_refund_failed",
+    });
+
+    const order = savedDocs[orderPath("ord_late_fence")];
+    expect(order.captureFulfillmentState).toBe("refund_failed");
+    expect(order.captureFulfillment).toMatchObject({
+      state: "refund_failed",
+      paymentId,
+      ...FENCE,
+    });
+
+    // The payload the failure writer actually sent (not just the merged doc).
+    const failureWrite = writeLog
+      .filter(
+        (w) =>
+          w.path === orderPath("ord_late_fence") &&
+          w.data?.captureFulfillment &&
+          w.data.captureFulfillment.state === "refund_failed"
+      )
+      .at(-1);
+    expect(failureWrite).toBeDefined();
+    expect(failureWrite!.data.captureFulfillment).toMatchObject({
+      paymentId,
+      capturedClaimToken: FENCE.capturedClaimToken,
+      capturedClaimedAtMs: FENCE.capturedClaimedAtMs,
+    });
+    expect(failureWrite!.data.lateCaptureRefundRetry).toMatchObject({
+      state: "refund_failed",
+    });
+  });
+
+  it("a legacy gate without a fence writes no token fields at all", async () => {
+    const { paymentId } = seedLateCaptureOrder("ord_late_no_fence", {
+      captureFulfillment: {
+        state: "refund_failed",
+        paymentId: "pay_ord_late_no_fence",
+        atMs: Date.now() - 60_000,
+        attempts: 3,
+        detail: "late_capture_after_expiry",
+        reason: "capture_after_expiry",
+      },
+    });
+
+    __setRefundPostForTests(async () => {
+      throw Object.assign(new Error("gateway 500: upstream reset"), { statusCode: 500 });
+    });
+
+    await call("ord_late_no_fence", paymentId);
+
+    const failureWrite = writeLog
+      .filter(
+        (w) =>
+          w.path === orderPath("ord_late_no_fence") &&
+          w.data?.captureFulfillment &&
+          w.data.captureFulfillment.state === "refund_failed"
+      )
+      .at(-1);
+    expect(failureWrite).toBeDefined();
+    expect(failureWrite!.data.captureFulfillment.capturedClaimToken).toBeUndefined();
+    expect(failureWrite!.data.captureFulfillment.capturedClaimedAtMs).toBeUndefined();
+  });
+});

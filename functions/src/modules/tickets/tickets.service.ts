@@ -1006,7 +1006,7 @@ export async function addTicketMessage(params: {
   // Resolved only for an internal note: a customer-visible reply must not
   // depend on a subcollection-capable harness at all.
   const staffNoteRef = isInternalNote ? ticketRef.collection("staff_notes").doc(messageId) : null;
-  const staffNote: Record<string, any> = {
+  const staffNoteBase: Record<string, any> = {
     id: messageId,
     ticketId,
     action: "message_added",
@@ -1021,6 +1021,19 @@ export async function addTicketMessage(params: {
     atMs: Date.parse(eventTimestamp),
     createdAt: FieldValue.serverTimestamp(),
   };
+  // W9-R5-F1: the note doc carries its OWN branch scope. Rules can only see a
+  // document's fields, so a note without `branchId` could only be guarded by
+  // the brand-wide `isStaff()` arm — which let a branch_owner/branch_staff of
+  // ANY outlet read every branch's internal notes. Stamping the owning branch
+  // (and customer) is what makes a branch-scoped read arm expressible; a
+  // branchless ticket keeps `null`, and those legacy/unscoped notes stay
+  // readable by brand/support (and by a regional operator whose city list
+  // cannot be proven from the note alone).
+  const staffNoteFor = (source: any): Record<string, any> => ({
+    ...staffNoteBase,
+    branchId: typeof source?.branchId === "string" ? source.branchId : null,
+    customerId: typeof source?.customerId === "string" ? source.customerId : null,
+  });
 
   const event: TicketTimelineEvent = {
     id: messageId,
@@ -1097,7 +1110,9 @@ export async function addTicketMessage(params: {
         // transaction: the marker can never point at a missing note (or the
         // note exist without the parent's audit-trail entry).
         if (staffNoteRef) {
-          tx.set(staffNoteRef, staffNote);
+          // The note's scope follows the TRANSACTION-FRESH ticket, so the
+          // stored branch can never disagree with the ticket it belongs to.
+          tx.set(staffNoteRef, staffNoteFor(liveTicket));
         }
         const txUpdate = (tx as any).update;
         if (typeof txUpdate === "function") {
@@ -1139,14 +1154,14 @@ export async function addTicketMessage(params: {
       // No transaction in this harness: a batch keeps the two writes atomic.
       const batch = typeof (db as any).batch === "function" ? (db as any).batch() : null;
       if (batch && staffNoteRef) {
-        batch.set(staffNoteRef, staffNote);
+        batch.set(staffNoteRef, staffNoteFor(ticket));
         batch.update(ticketRef, payload);
         await batch.commit();
       } else if (staffNoteRef) {
         // Neither transaction nor batch (non-Firestore shim): no atomicity is
         // available. Write the note FIRST so the parent marker can never point
         // at text that was never stored.
-        await staffNoteRef.set(staffNote);
+        await staffNoteRef.set(staffNoteFor(ticket));
         await ticketRef.update(payload);
       } else {
         await ticketRef.update(payload);

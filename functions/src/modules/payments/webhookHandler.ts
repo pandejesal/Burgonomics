@@ -474,6 +474,39 @@ async function holdEventClaimForRetry(
 }
 
 /**
+ * W9-R6-F1 — stand the OPS side of a capture down when THIS delivery settled it.
+ *
+ * The capture-recovery sweep retires the parked
+ * `unmatched_payments/ump_gate_<payment>` escalation case and the order's
+ * `captureStall` counter for the captures IT settles. When a channel settles the
+ * capture first, the gate becomes terminal, the row leaves every recoverable
+ * lane, and no sweep ever re-reads it — so the parked case stayed
+ * `needs_review` with a live alert and the stall counter kept paging about an
+ * order that is already confirmed (or already refunded).
+ *
+ * Lazily imported (the recovery module pulls the scheduler/alert graph this
+ * request path does not need) and TOTAL: it runs after the money decision, so a
+ * bookkeeping fault is logged and swallowed — it can never turn a 200 into a
+ * provider retry. The imported helper is fresh-read guarded and idempotent.
+ */
+async function settleCaptureOpsAfterChannelOutcome(
+  orderId: string,
+  paymentId: string,
+  outcome: "confirmed" | "compensated"
+): Promise<void> {
+  try {
+    const { settleCaptureOpsAfterChannelOutcome: settleOps } = await import("./captureRecovery");
+    await settleOps(orderId, paymentId, outcome);
+  } catch (err: any) {
+    console.warn(
+      `[Razorpay Webhook] ops stand-down after ${outcome} failed for order ${orderId} ` +
+        `(payment ${paymentId}) — money outcome unchanged:`,
+      err?.message || err
+    );
+  }
+}
+
+/**
  * Handles incoming webhooks from Razorpay with signature verification & idempotent execution.
  */
 export async function handleRazorpayWebhook(req: Request, res: Response): Promise<void> {
@@ -1354,6 +1387,16 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
               (captureFulfillment.outcome === "already_compensated" &&
                 captureFulfillment.state === "refunded")
           );
+          // W9-R6-F1: the ops side of a sweep-escalated stuck decision must go
+          // with the money. Total and fresh-read guarded: it retires the parked
+          // case + `captureStall` only when the nested gate proves THIS
+          // payment's refund landed (`refunded`); a pending/failed compensation
+          // keeps its case for the human who owns the owed money.
+          await settleCaptureOpsAfterChannelOutcome(
+            orderId,
+            String(razorpayPaymentId || paymentEntity?.id || ""),
+            "compensated"
+          );
           // Complete the idempotency claim BEFORE the 200: without it a
           // redelivery re-acquires the claim and re-runs the park/refund-gate
           // side effects instead of acking `already_processed`.
@@ -1830,6 +1873,28 @@ export async function handleRazorpayWebhook(req: Request, res: Response): Promis
         // - fr-settlement retired per-order Razorpay Route entirely; payout is
         //   the month-end statement. Provider capture time is stamped in
         //   `basePayload` and refunds are handled below.
+        // W9-R6-F1: stand the OPS surface down for a capture this delivery just
+        // settled. A stuck-decision sweep may already have parked a
+        // `needs_review` ops case with a live "neither confirmed nor refunded"
+        // page and a `captureStall` counter on this order; the gate is terminal
+        // now, so no sweep will ever re-read it.
+        //
+        //  - `confirmWritten`          — this delivery is the confirmation;
+        //  - already-confirmed sale    — the confirmation was written by another
+        //    channel (verify, or an earlier delivery) and this redelivery is the
+        //    last writer for the row: if that channel crashed between CONFIRMED
+        //    and its own stand-down, this is the only path left that can stop the
+        //    case paging about a finished order.
+        // Total and fresh-read guarded: it can never un-confirm this delivery.
+        const saleConfirmedByOtherChannel =
+          !confirmWritten &&
+          suppressedReason === "suppressed_later_state" &&
+          isOrderLifecycleConfirmedOrLater(freshOrder) &&
+          !isTerminalOrderStatus(freshOrder);
+        if (razorpayPaymentId && (confirmWritten || saleConfirmedByOtherChannel)) {
+          await settleCaptureOpsAfterChannelOutcome(orderId, razorpayPaymentId, "confirmed");
+        }
+
         if (confirmWritten) {
           // Confirm-time side effects are owned by the coupon commit above and
           // the settlement writer inside the transaction; no Route call here.

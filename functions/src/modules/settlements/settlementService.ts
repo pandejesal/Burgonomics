@@ -71,6 +71,21 @@ export const SETTLEMENT_VERSIONS = "settlement_versions";
 export const SETTLEMENT_AUDIT = "admin_audit_logs";
 /** M6: one payment ledger per branch and month, independent of statement versions. */
 export const SETTLEMENT_PAYMENTS = "settlement_payments";
+/**
+ * W9-R5-F2: ONE bank reference is ONE payment across the WHOLE estate.
+ *
+ * The per-branch-month ledger (`SETTLEMENT_PAYMENTS/{branchId}_{monthKey}`) could
+ * only prove a reference was unused inside that ONE ledger, so the same UTR
+ * entered against two different branches (or two months) was accepted twice and
+ * both branches were credited for money the bank sent once. This collection is
+ * the global claim: one document per normalised reference, written in the SAME
+ * transaction as the payment row, naming the branch/month/statement/date that
+ * owns it. A second attempt anywhere else is a 409.
+ *
+ * Server-only: every client read/write is denied (see firestore.rules), and a
+ * document GET needs no index.
+ */
+export const SETTLEMENT_PAYMENT_REFERENCES = "settlement_payment_references";
 export const CAPTURE_REGENERATION = "settlement_capture_regeneration";
 
 /**
@@ -1170,6 +1185,46 @@ export function istDateKey(ms: number): string {
   return new Date(ms + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
 }
 
+/**
+ * W9-R5-F2: the global claim's document id for a normalised bank reference.
+ *
+ * A Firestore document id is a PATH SEGMENT, so a reference containing `/`
+ * (NEFT/AXIS/123 is a normal operator free-text shape) would silently address a
+ * different document — or fail — instead of claiming the reference. Percent
+ * encoding keeps the key deterministic and collision-free, and the `.`/`..`
+ * guard covers the two reserved ids.
+ */
+export function settlementReferenceClaimId(referenceKey: string): string {
+  const encoded = encodeURIComponent(referenceKey);
+  return encoded === "." || encoded === ".." ? `ref${encoded}` : encoded;
+}
+
+/**
+ * The shape of one `settlement_payment_references/{referenceKey}` claim. It
+ * names the branch/month/statement/date that OWNS the bank reference, so a
+ * second entry anywhere in the estate can be refused with the recorded owner in
+ * the message. `settledNetPaise` is kept so an amount mismatch can still be
+ * proven from the claim alone when its ledger row is missing.
+ */
+function claimRecordFor(
+  payment: { reference?: string; paidAtMs: number; settledNetPaise?: number },
+  scope: { id?: string; statementId?: string; branchId: string; monthKey: string },
+  recordedBy: string,
+  referenceKey: string
+): Record<string, any> {
+  return {
+    referenceKey,
+    reference: String(payment.reference || ""),
+    branchId: scope.branchId,
+    monthKey: scope.monthKey,
+    statementId: String(scope.statementId ?? scope.id ?? ""),
+    paidAtMs: Number(payment.paidAtMs),
+    settledNetPaise: Number(payment.settledNetPaise) || 0,
+    recordedBy,
+    createdAt: FieldValue.serverTimestamp(),
+  };
+}
+
 /** `YYYY-MM-DD` in Asia/Kolkata → epoch ms at 00:00 IST, or NaN. */
 export function istDateToMs(value: string): number {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value || "").trim());
@@ -1231,8 +1286,18 @@ export async function markSettlementPaid(
   }
 
   const ref = db.collection(SETTLEMENT_STATEMENTS).doc(String(input.statementId || ""));
+  // W9-R5-F2: the estate-wide claim for this bank reference. Read FIRST in the
+  // transaction so the claim and the payment row are decided against the same
+  // snapshot; the claim is written in this same transaction, so an interleaved
+  // attempt on another branch/month either sees the claim or loses the race.
+  const referenceKey = normalisePaymentReference(reference);
+  const claimRef = db
+    .collection(SETTLEMENT_PAYMENT_REFERENCES)
+    .doc(settlementReferenceClaimId(referenceKey));
   const update = async (): Promise<{ statement: SettlementStatement; reused: boolean }> =>
     (db as any).runTransaction(async (tx: any) => {
+      const claimSnap: any = await tx.get(claimRef);
+      const claim = claimSnap && claimSnap.exists ? (claimSnap.data() as any) : null;
       const snap = await tx.get(ref);
       if (!snap.exists) {
         throw new SettlementError(
@@ -1337,7 +1402,6 @@ export async function markSettlementPaid(
       // Replay identity is (normalised reference, paid date): a retyped
       // reference in a different case or with different spacing is the SAME
       // payment, and re-posting it must not add a second row.
-      const referenceKey = normalisePaymentReference(reference);
       const already = ledgerPayments.find(
         (p) =>
           normalisePaymentReference(p.reference) === referenceKey &&
@@ -1346,6 +1410,21 @@ export async function markSettlementPaid(
       if (already) {
         if (input.settledNetPaise !== undefined && input.settledNetPaise !== already.settledNetPaise) {
           throw new SettlementError("SETTLEMENT_REFERENCE_CONFLICT", "This reference and date were recorded with a different amount", 409);
+        }
+        // W9-R5-F2: a payment recorded before this claim collection existed has
+        // its ledger row but no global claim. Backfill it here — same
+        // transaction, same idempotence — so the reference is instantly
+        // estate-wide protected instead of depending on the offline script.
+        if (!claim) {
+          tx.set(
+            claimRef,
+            claimRecordFor(
+              already,
+              current,
+              String(already.recordedBy || caller.uid),
+              referenceKey
+            )
+          );
         }
         return { statement: current, reused: true };
       }
@@ -1368,6 +1447,55 @@ export async function markSettlementPaid(
           )}; this entry names ${istDateKey(
             paidAtMs
           )}. The same reference can only be recorded once — a second date would credit this statement twice. Use the transfer's own reference for a separate payment.`,
+          409
+        );
+      }
+      // W9-R5-F2: the per-branch-month ledger above can only prove the
+      // reference is unused HERE. The global claim proves it is unused in the
+      // estate. Same branch+month+date is the replay shape and was already
+      // answered from the ledger; anything else (another branch, another month,
+      // another date) means the bank sent this money ONCE and a second
+      // statement would be credited for it.
+      if (claim) {
+        const claimedBranchId = String(claim.branchId || "");
+        const claimedMonthKey = String(claim.monthKey || "");
+        const claimedPaidAtMs = Number(claim.paidAtMs);
+        const sameTuple =
+          claimedBranchId === current.branchId &&
+          claimedMonthKey === current.monthKey &&
+          claimedPaidAtMs === paidAtMs;
+        if (!sameTuple) {
+          throw new SettlementError(
+            "SETTLEMENT_REFERENCE_CONFLICT",
+            `Bank reference ${reference} is already recorded against ${claimedBranchId} / ${claimedMonthKey} on ${istDateKey(
+              claimedPaidAtMs
+            )} (statement ${String(
+              claim.statementId || "unknown"
+            )}). One bank transfer can settle only ONE branch-month — this entry names ${current.branchId} / ${current.monthKey} on ${istDateKey(
+              paidAtMs
+            )}. Use the transfer's own reference for a separate payment.`,
+            409
+          );
+        }
+        // Identical branch/month/date but no matching ledger row: the claim and
+        // its journal disagree (the row was deleted or a write was lost). Never
+        // re-credit on that inconsistency — refuse and let a human reconcile.
+        if (
+          Number(claim.settledNetPaise) &&
+          input.settledNetPaise !== undefined &&
+          Number(claim.settledNetPaise) !== input.settledNetPaise
+        ) {
+          throw new SettlementError(
+            "SETTLEMENT_REFERENCE_CONFLICT",
+            "This reference and date were recorded with a different amount",
+            409
+          );
+        }
+        throw new SettlementError(
+          "SETTLEMENT_REFERENCE_CONFLICT",
+          `Bank reference ${reference} is already claimed for ${current.branchId} / ${current.monthKey} on ${istDateKey(
+            claimedPaidAtMs
+          )}, but its payment row is missing from this branch-month ledger. Reconcile the ledger before recording anything.`,
           409
         );
       }
@@ -1414,6 +1542,10 @@ export async function markSettlementPaid(
         },
         { merge: true }
       );
+      // W9-R5-F2: the estate-wide claim commits WITH the payment row. Either
+      // the reference is claimed by exactly this branch-month or by none, so no
+      // other branch/month can ever accept the same bank reference.
+      tx.set(claimRef, claimRecordFor(record, current, String(caller.uid), referenceKey));
       // The FIRST payment is the one that settles the statement; any further row
       // is additional history. Overwriting `paymentReference`/`paidAtMs` on a top
       // up would silently restate when the statement was settled.

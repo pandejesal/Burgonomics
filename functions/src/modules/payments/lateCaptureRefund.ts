@@ -374,6 +374,55 @@ function priorLateCaptureRefundAttempts(
 }
 
 /**
+ * The claim-fence fields of the CURRENT gate record for this payment, read
+ * FRESH at the write.
+ *
+ * Every lane writer here replaces the whole `captureFulfillment` map in a merge
+ * patch, so it must re-supply these two fields or it STRIPS the fence: the lane
+ * then reads as unclaimed, and a sibling may claim/resume the same refund while
+ * the first owner is still in flight. Reading at the write (never from a
+ * caller's earlier snapshot) and only for THIS payment's gate keeps one owner in
+ * the record.
+ *
+ * W9-R6-F3: this used to exist only in the `refund_pending` writer; the failure
+ * writer dropped the token, so a failed late-capture refund handed the lane to
+ * whoever came next. Both writers now go through this ONE reader so the rule
+ * cannot drift between them.
+ *
+ * Never throws: an unreadable order writes the lane without a fence rather than
+ * no lane at all (the token is re-derived by the next claim anyway).
+ */
+async function captureClaimFenceOf(args: {
+  orderRef: any;
+  razorpayPaymentId: string;
+}): Promise<{ capturedClaimToken?: string; capturedClaimedAtMs?: number }> {
+  const fence: { capturedClaimToken?: string; capturedClaimedAtMs?: number } = {};
+  try {
+    const snap = await args.orderRef.get?.();
+    const existing = (snap?.exists === false ? null : snap?.data?.()) as
+      | Record<string, any>
+      | null
+      | undefined;
+    const rawGate =
+      existing?.captureFulfillment &&
+      typeof existing.captureFulfillment === "object" &&
+      !Array.isArray(existing.captureFulfillment)
+        ? existing.captureFulfillment
+        : null;
+    if (rawGate?.paymentId !== args.razorpayPaymentId) return fence;
+    if (typeof rawGate.capturedClaimToken === "string" && rawGate.capturedClaimToken) {
+      fence.capturedClaimToken = rawGate.capturedClaimToken;
+    }
+    if (typeof rawGate.capturedClaimedAtMs === "number" && rawGate.capturedClaimedAtMs > 0) {
+      fence.capturedClaimedAtMs = rawGate.capturedClaimedAtMs;
+    }
+  } catch {
+    // Unreadable here: write the lane without a fence rather than no lane.
+  }
+  return fence;
+}
+
+/**
  * Persist one failed attempt: the true counter on the order (mirrored on the
  * park doc the sweep/ops already read), and — while budget remains — the
  * `refund_failed` lane record the scheduled recovery sweep scans. At the
@@ -389,7 +438,8 @@ function priorLateCaptureRefundAttempts(
  * retains the claim under THIS path's identity; `autoRefund` then refuses a
  * new-key resume until reconciliation rather than risking a second payout,
  * and the lane escalates at the bound. Same-key redelivery of this path
- * remains the safe retry for that class.
+ * remains the safe retry for that class — which is why the fence token must
+ * survive this write exactly as it survives the pending one (W9-R6-F3).
  */
 async function persistLateCaptureRefundFailure(args: {
   orderRef: any;
@@ -402,6 +452,10 @@ async function persistLateCaptureRefundFailure(args: {
   const state = exhausted ? "refund_exhausted" : "refund_failed";
   const now = Date.now();
   const lastError = args.detail.slice(0, 300);
+  const fence = await captureClaimFenceOf({
+    orderRef: args.orderRef,
+    razorpayPaymentId: args.input.razorpayPaymentId,
+  });
   await args.orderRef.set(
     {
       lateCaptureRefundRetry: {
@@ -425,6 +479,12 @@ async function persistLateCaptureRefundFailure(args: {
             : "late_capture_after_customer_cancel",
         reason: "capture_after_expiry",
         lastError,
+        ...(fence.capturedClaimToken
+          ? { capturedClaimToken: fence.capturedClaimToken }
+          : {}),
+        ...(fence.capturedClaimedAtMs
+          ? { capturedClaimedAtMs: fence.capturedClaimedAtMs }
+          : {}),
       },
       captureFulfillmentState: state,
     },
@@ -471,32 +531,12 @@ async function persistLateCaptureRefundPending(args: {
   // wholesale without it strips the current owner's token, so a pending
   // resume reads as unclaimed and a sibling can claim the same refund.
   // Read fresh at the write (not from a caller's earlier snapshot) and only
-  // for THIS payment's gate.
-  let capturedClaimToken: string | undefined;
-  let capturedClaimedAtMs: number | undefined;
-  try {
-    const snap = await args.orderRef.get?.();
-    const existing = (snap?.exists === false ? null : snap?.data?.()) as
-      | Record<string, any>
-      | null
-      | undefined;
-    const rawGate =
-      existing?.captureFulfillment &&
-      typeof existing.captureFulfillment === "object" &&
-      !Array.isArray(existing.captureFulfillment)
-        ? existing.captureFulfillment
-        : null;
-    if (rawGate?.paymentId === args.input.razorpayPaymentId) {
-      if (typeof rawGate.capturedClaimToken === "string" && rawGate.capturedClaimToken) {
-        capturedClaimToken = rawGate.capturedClaimToken;
-      }
-      if (typeof rawGate.capturedClaimedAtMs === "number" && rawGate.capturedClaimedAtMs > 0) {
-        capturedClaimedAtMs = rawGate.capturedClaimedAtMs;
-      }
-    }
-  } catch {
-    // Unreadable here: write the lane without a fence rather than no lane.
-  }
+  // for THIS payment's gate — the SAME reader the failure writer uses
+  // (W9-R6-F3), so the two lanes cannot drift.
+  const fence = await captureClaimFenceOf({
+    orderRef: args.orderRef,
+    razorpayPaymentId: args.input.razorpayPaymentId,
+  });
   await args.orderRef.set(
     {
       lateCaptureRefundRetry: {
@@ -523,8 +563,12 @@ async function persistLateCaptureRefundPending(args: {
         reason: "capture_after_expiry",
         refundId: args.refundId || null,
         lastError,
-        ...(capturedClaimToken ? { capturedClaimToken } : {}),
-        ...(capturedClaimedAtMs ? { capturedClaimedAtMs } : {}),
+        ...(fence.capturedClaimToken
+          ? { capturedClaimToken: fence.capturedClaimToken }
+          : {}),
+        ...(fence.capturedClaimedAtMs
+          ? { capturedClaimedAtMs: fence.capturedClaimedAtMs }
+          : {}),
       },
       captureFulfillmentState: "refund_pending",
     },

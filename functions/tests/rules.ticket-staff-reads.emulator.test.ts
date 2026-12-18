@@ -214,9 +214,36 @@ beforeAll(async () => {
     ),
   ]);
   // Internal note text lives in a staff-only subcollection of the ticket.
+  // W9-R5-F1: every note carries the owning branch so the read arms can be
+  // branch-scoped (a note without one falls back to brand/support only).
   await seed(`support_tickets/ticket_branch_one/staff_notes/note_one`, {
     id: str("note_one"),
     message: str("Suspected fraud — do not promise a refund."),
+    visibility: str("internal"),
+    actorRole: str("branch_staff"),
+    branchId: str(BRANCH_IN),
+    customerId: str(CUSTOMER),
+  });
+  await seed(`support_tickets/ticket_branch_two/staff_notes/note_two`, {
+    id: str("note_two"),
+    message: str("Second outlet — refund already explained."),
+    visibility: str("internal"),
+    actorRole: str("branch_staff"),
+    branchId: str(BRANCH_IN_2),
+    customerId: str(OTHER_CUSTOMER),
+  });
+  await seed(`support_tickets/ticket_branch_three/staff_notes/note_three`, {
+    id: str("note_three"),
+    message: str("Unassigned outlet — internal only."),
+    visibility: str("internal"),
+    actorRole: str("branch_staff"),
+    branchId: str(BRANCH_OUT),
+    customerId: str(OTHER_CUSTOMER),
+  });
+  // Legacy note written BEFORE the branch stamp: no branchId at all.
+  await seed(`support_tickets/ticket_branch_one/staff_notes/note_legacy`, {
+    id: str("note_legacy"),
+    message: str("Legacy note with no branch stamp."),
     visibility: str("internal"),
     actorRole: str("branch_staff"),
   });
@@ -361,14 +388,22 @@ describe.each(COLLECTIONS)("%s read arms", (collectionId) => {
 /**
  * Internal notes are stored in `support_tickets/{ticketId}/staff_notes/{noteId}`
  * precisely because the parent ticket is customer-readable as a whole document.
- * This pins the subcollection contract: staff roles read, the customer (who CAN
- * read the parent) never does, and no client writes at all.
+ * This pins the subcollection contract: staff roles read their OWN branch, the
+ * customer (who CAN read the parent) never does, and no client writes at all.
+ *
+ * W9-R5-F1: the read arm used to be brand-wide `isStaff()`, so a branch role of
+ * ANY outlet could read every branch's internal notes — notes that document
+ * customers it has no relationship with. The note doc now carries `branchId`
+ * (tickets.service) and the arms are scoped exactly like the parent ticket.
  */
 describe("support_tickets staff_notes subcollection", () => {
   const NOTE = "support_tickets/ticket_branch_one/staff_notes/note_one";
+  const NOTE_TWO = "support_tickets/ticket_branch_two/staff_notes/note_two";
+  const NOTE_THREE = "support_tickets/ticket_branch_three/staff_notes/note_three";
+  const NOTE_LEGACY = "support_tickets/ticket_branch_one/staff_notes/note_legacy";
   const PARENT = "support_tickets/ticket_branch_one";
 
-  it("lets every staff role read internal notes and denies the customer", async () => {
+  it("lets brand, support and an assigned regional read internal notes", async () => {
     // The customer owns the PARENT ticket (positive control)...
     expect(await clientGet(PARENT, TOKENS.customer)).toBe(200);
     // ...but the staff-only note text is not theirs to read.
@@ -380,9 +415,40 @@ describe("support_tickets staff_notes subcollection", () => {
 
     expect(await clientGet(NOTE, TOKENS.brand)).toBe(200);
     expect(await clientGet(NOTE, TOKENS.support)).toBe(200);
+    // Regional assignment covers branch_one and branch_two, not branch_three.
     expect(await clientGet(NOTE, TOKENS.regional)).toBe(200);
+    expect(await clientGet(NOTE_TWO, TOKENS.regional)).toBe(200);
+  });
+
+  it("scopes a branch_owner to notes stamped with its OWN branch", async () => {
+    // Own branch: allowed.
     expect(await clientGet(NOTE, TOKENS.branchOwner)).toBe(200);
-    expect(await clientGet(NOTE, TOKENS.branchStaff)).toBe(200);
+    // ANY other branch: denied, even though the role is a staff role.
+    expect(await clientGet(NOTE_TWO, TOKENS.branchOwner)).toBe(403);
+    expect(await clientGet(NOTE_THREE, TOKENS.branchOwner)).toBe(403);
+  });
+
+  it("denies branch_staff every internal note", async () => {
+    // Owner-only: a branch_staff may read the parent ticket for its branch
+    // (positive control) but never the internal note text, wherever it lives.
+    expect(await clientGet(PARENT, TOKENS.branchStaff)).toBe(200);
+    expect(await clientGet(NOTE, TOKENS.branchStaff)).toBe(403);
+    expect(await clientGet(NOTE_TWO, TOKENS.branchStaff)).toBe(403);
+    expect(await clientGet(NOTE_THREE, TOKENS.branchStaff)).toBe(403);
+  });
+
+  it("keeps a regional operator out of an unassigned outlet's notes", async () => {
+    expect(await clientGet(NOTE_THREE, TOKENS.regional)).toBe(403);
+  });
+
+  it("denies a legacy note with no branch stamp to every branch role", async () => {
+    // No branchId -> cannot be attributed to an outlet, so no branch role may
+    // read it; brand/support still triage the estate.
+    expect(await clientGet(NOTE_LEGACY, TOKENS.branchOwner)).toBe(403);
+    expect(await clientGet(NOTE_LEGACY, TOKENS.branchStaff)).toBe(403);
+    expect(await clientGet(NOTE_LEGACY, TOKENS.regional)).toBe(403);
+    expect(await clientGet(NOTE_LEGACY, TOKENS.brand)).toBe(200);
+    expect(await clientGet(NOTE_LEGACY, TOKENS.support)).toBe(200);
   });
 
   it("denies every client write to internal notes", async () => {

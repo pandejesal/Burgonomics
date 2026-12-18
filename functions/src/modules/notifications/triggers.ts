@@ -5,6 +5,7 @@ import {
   buildKotAlertMessage,
   buildCustomerOrderUpdateMessage,
   buildTicketAlertMessage,
+  buildTicketEscalationFanoutMessage,
   buildRefundReviewAlertMessage,
   truncatePushText,
 } from "./templates";
@@ -1215,6 +1216,58 @@ export const onOrderStatusChangedNotificationTrigger = onDocumentUpdated(
 );
 
 /**
+ * W9-R5-F3: publish the urgent/escalated ticket alert for ONE ticket.
+ *
+ * A ticket WITH a branch publishes on `branch_<id>_tickets` exactly as before.
+ * A ticket WITHOUT one used to fall back to `"global"`, i.e.
+ * `branch_global_tickets` — a topic zero devices can subscribe to, so the most
+ * critical alert (urgent SLA clock) was delivered to nobody and nothing
+ * recorded the silence. There is no branch to page, so this now:
+ *   1. warns (structured, greppable) and captures a HIGH error snapshot, so the
+ *      missing branch is visible in ops instead of silent;
+ *   2. still fans out on `tickets_escalated`, the cross-branch topic every
+ *      operator device can subscribe to — never the ghost `branch_global_*`.
+ */
+async function publishUrgentTicketAlert(
+  label: string,
+  ticketId: string,
+  ticket: { ticketNumber?: string; priority?: string; branchId?: string }
+): Promise<void> {
+  const alert = {
+    id: ticketId,
+    ticketNumber: ticket.ticketNumber || ticketId.substring(0, 6),
+    priority: String(ticket.priority || "urgent"),
+  };
+  const branchId = typeof ticket.branchId === "string" ? ticket.branchId.trim() : "";
+
+  if (branchId) {
+    // B5-S1 (H17): the free-text subject stays in Firestore only — the
+    // builder renders generic copy with IDs in data.
+    await sendFcmMessage(buildTicketAlertMessage(branchId, alert), {
+      purpose: "operational",
+      actor: TRUSTED_SERVER_ACTOR,
+      critical: true,
+    });
+    return;
+  }
+
+  console.warn(
+    `[${label}] ticket ${ticketId} has no branchId — branch topic unavailable; ` +
+      "routing the alert to tickets_escalated and recording a snapshot"
+  );
+  await captureErrorSnapshot({
+    source: "notifications",
+    severity: "high",
+    message: `urgent-ticket alert for ticket ${ticketId} has no branchId — sent on tickets_escalated only (no branch topic exists)`,
+  });
+  await sendFcmMessage(buildTicketEscalationFanoutMessage(alert), {
+    purpose: "operational",
+    actor: TRUSTED_SERVER_ACTOR,
+    critical: true,
+  });
+}
+
+/**
  * Trigger: Fires when a support ticket is CREATED already urgent.
  * The update trigger only catches escalation-to-urgent — without this,
  * born-urgent tickets never alert anyone.
@@ -1234,19 +1287,7 @@ export const onTicketCreatedUrgentTrigger = onDocumentCreated(
     if (ticket.priority !== "urgent") return;
 
     try {
-      const branchId = ticket.branchId || "global";
-      // B5-S1 (H17): the free-text subject stays in Firestore only — the
-      // builder renders generic copy with IDs in data.
-      const message = buildTicketAlertMessage(branchId, {
-        id: ticketId,
-        ticketNumber: ticket.ticketNumber || ticketId.substring(0, 6),
-        priority: ticket.priority,
-      });
-      await sendFcmMessage(message, {
-        purpose: "operational",
-        actor: TRUSTED_SERVER_ACTOR,
-        critical: true,
-      });
+      await publishUrgentTicketAlert("onTicketCreatedUrgentTrigger", ticketId, ticket);
     } catch (err: any) {
       console.error("[onTicketCreatedUrgentTrigger] Failed:", err?.message || err);
       await captureErrorSnapshot({
@@ -1281,18 +1322,7 @@ export const onTicketEscalatedNotificationTrigger = onDocumentUpdated(
       // throws must not blow up the Firestore trigger (retries + silent SLA
       // clock); it snapshots loudly instead.
       try {
-        const branchId = after.branchId || "global";
-        const message = buildTicketAlertMessage(branchId, {
-          id: ticketId,
-          ticketNumber: after.ticketNumber || ticketId.substring(0, 6),
-          priority: after.priority,
-        });
-
-        await sendFcmMessage(message, {
-        purpose: "operational",
-        actor: TRUSTED_SERVER_ACTOR,
-        critical: true,
-      });
+        await publishUrgentTicketAlert("onTicketEscalatedNotificationTrigger", ticketId, after);
       } catch (err: any) {
         console.error("[onTicketEscalatedNotificationTrigger] Failed:", err?.message || err);
         await captureErrorSnapshot({

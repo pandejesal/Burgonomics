@@ -1507,11 +1507,27 @@ service cloud.firestore {
       // its customer (arm above), so internal note text must never live on it:
       // tickets.service.addTicketMessage writes the text here and only a
       // text-free marker onto the parent timeline, both in one transaction.
-      // Read follows the staff role set (isStaff = brand/developer/support/
-      // regional/branch_owner/branch_staff, active account required); no
-      // client ever writes - the Admin SDK bypasses these rules.
+      // W9-R5-F1: the read arms used to be `isStaff()` — brand-wide. Rules can
+      // only see a document's own fields and the note carried no branch, so a
+      // branch_owner (or branch_staff) of ANY outlet could read every branch's
+      // internal notes, i.e. notes about customers it has no relationship with.
+      // The note now records `branchId` + `customerId` (tickets.service), so the
+      // arms below mirror the parent ticket's scope:
+      //   - brand_owner/developer: whole estate (they run the brand);
+      //   - branch_owner: only notes stamped with a branch it owns. branch_staff
+      //     keeps NO arm — reading internal notes is an owner decision;
+      //   - support: brand-wide triage (same as the parent ticket arm);
+      //   - regional_manager: only through `regionalOrderRead(branchId)`, the
+      //     single registry-derived city scope.
+      // A legacy note written before the stamp has no `branchId`, so only the
+      // brand/support arms can match it: it cannot be attributed to a branch,
+      // and an unattributable note must not be readable by a branch role.
+      // No client ever writes - the Admin SDK bypasses these rules.
       match /staff_notes/{noteId} {
-        allow read: if isStaff();
+        allow read: if isBrandOwner()
+          || (hasRole(['branch_owner']) && ownsBranch(resource.data.branchId))
+          || hasRole(['support'])
+          || regionalOrderRead(resource.data.branchId);
         allow create, update, delete: if false;
       }
     }
@@ -2298,6 +2314,17 @@ service cloud.firestore {
     // (the Partner settlement screens read the projected statements above
     // through the authenticated API). Nothing in either app reads or writes it.
     match /settlement_payments/{docId} {
+      allow read, write: if false;
+    }
+
+    // W9-R5-F2: the ESTATE-WIDE claim that a bank reference (UTR / cheque /
+    // voucher) has already settled one branch-month. Written only inside
+    // `markSettlementPaid`'s transaction, next to the payment row it protects.
+    // Strictest shape like its ledger: no client read at any role (the Partner
+    // screens use the projected statements through the authenticated API) and
+    // no client write — default deny made explicit so a future wildcard cannot
+    // quietly open it.
+    match /settlement_payment_references/{docId} {
       allow read, write: if false;
     }
 

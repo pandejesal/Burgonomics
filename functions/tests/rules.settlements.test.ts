@@ -86,4 +86,13 @@ describe("settlement rules pins", () => {
     const block = matchBlock("settlement_corrections/{docId}");
     expect(block).toContain("allow read, write: if false;");
   });
+
+  it("W9-R5-F2: the estate-wide payment-reference claim is server-only too", () => {
+    // One bank UTR may settle one branch-month in the WHOLE estate; the claim
+    // document that enforces it is written only inside markSettlementPaid's
+    // transaction, so no client role can read or write it.
+    const block = matchBlock("settlement_payment_references/{docId}");
+    expect(block).toContain("allow read, write: if false;");
+    expect(block).not.toContain("isBrandOwner()");
+  });
 });

@@ -358,6 +358,49 @@ export function buildCustomerOrderUpdateMessage(
 }
 
 /**
+ * W9-R5-F3: a born-urgent / newly-escalated ticket with NO `branchId`.
+ *
+ * The triggers used to fall back to `buildTicketAlertMessage("global", …)`,
+ * which publishes on `branch_global_tickets` — a topic nobody can ever
+ * subscribe to (the client allowlist only admits `branch_<realId>_orders` /
+ * `branch_<realId>_tickets`, and topics.ts refuses `branch_global_*`). The
+ * alert therefore paged nobody and the SLA clock ran silently.
+ *
+ * A branchless ticket has no local audience, so the only honest destination is
+ * the cross-branch `tickets_escalated` fan-out every operator device CAN
+ * subscribe to. Deliberately no `branchId` in `data`: there is no branch to
+ * scope the tap to, and inventing one would deep-link to the wrong outlet.
+ */
+export function buildTicketEscalationFanoutMessage(ticket: {
+  id: string;
+  ticketNumber: string;
+  priority: string;
+}): Message {
+  const title = `Ticket ${ticket.ticketNumber} needs attention`;
+  const body = truncatePushText(
+    `A ${String(ticket.priority).toLowerCase()} priority support ticket is awaiting action — open Tickets to view.`
+  );
+  return {
+    topic: "tickets_escalated",
+    notification: { title, body },
+    data: {
+      ticketId: String(ticket.id),
+      ticketNumber: String(ticket.ticketNumber),
+      priority: String(ticket.priority),
+      type: "TICKET_ESCALATION",
+    },
+    android: {
+      priority: "high",
+      notification: {
+        channelId: "burgonomics_updates_channel",
+        sound: "default",
+      },
+    },
+    ...buildParityExtras(title, body),
+  };
+}
+
+/**
  * Builds PII-free support ticket escalation alert (H17).
  * The free-text subject NEVER enters notification.body (reporters paste
  * phones/addresses into subjects; unbounded text also truncates mid-word on

@@ -313,6 +313,12 @@ describe("support reply publisher", () => {
       visibility: "internal",
       actorId: "staff_1",
       actorRole: "branch_staff",
+      // W9-R5-F1: the note carries its OWN branch/customer scope, taken from
+      // the ticket. Rules can only read a document's own fields, so without
+      // these the only expressible read arm was the brand-wide `isStaff()` —
+      // which let a branch role of any outlet read every branch's notes.
+      branchId: "b1",
+      customerId: "cust_1",
     });
     expect(typeof store[notePath].actorName).toBe("string");
     expect(typeof store[notePath].atMs).toBe("number");
@@ -327,6 +333,27 @@ describe("support reply publisher", () => {
     // (the reminder/escalation clock reads lastActivityAt).
     expect(stored.status).toBe("open");
     expect(stored.lastActivityAt).toBeUndefined();
+  });
+
+  it("never invents a branch for a branchless ticket's internal note", async () => {
+    // A legacy/branchless ticket has nothing to scope to. The note must not
+    // INVENT `"global"` (the old trigger fallback problem): `null` is exactly
+    // what the rules read as "brand/support only, no branch arm".
+    seedTicket("tk_branchless", { branchId: undefined });
+
+    const event: any = await addTicketMessage({
+      ticketId: "tk_branchless",
+      senderId: "staff_support",
+      senderName: "Support",
+      senderRole: "support",
+      text: "No outlet linked to this ticket.",
+      visibility: "internal",
+      caller: { uid: "staff_support", role: "support" },
+    });
+
+    const notePath = `support_tickets/tk_branchless/staff_notes/${event.id}`;
+    expect(store[notePath].branchId).toBeNull();
+    expect(store[notePath].customerId).toBe("cust_1");
   });
 
   it("keeps a customer-visible reply visible and push-notified", async () => {
@@ -357,7 +384,6 @@ describe("support reply publisher", () => {
 
   it("refuses an internal note from a customer", async () => {
     seedTicket("tk_self_internal");
-
     await expect(
       addTicketMessage({
         ticketId: "tk_self_internal",

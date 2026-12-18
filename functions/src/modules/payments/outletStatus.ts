@@ -9,8 +9,8 @@ import { resolveStoreOutletIds } from "../stores/privateOutletIds";
  * the store list from opening a menu, but the SERVER still answered
  * `POST /checkout/fees` with `serviceable: true` and a live COD offer, still
  * minted a fresh Razorpay order, and still created the cash order (and told the
- * kitchen about it). A customer who reached checkout by any other route â€” a
- * deep link, a restored cart, a retry â€” could pay a closed outlet.
+ * kitchen about it). A customer who reached checkout by any other route — a
+ * deep link, a restored cart, a retry — could pay a closed outlet.
  *
  * This module is the server-side answer to the same document the customer
  * storefront reads. It covers the three NEW ONLINE CUSTOMER order paths:
@@ -24,12 +24,12 @@ import { resolveStoreOutletIds } from "../stores/privateOutletIds";
  * billing walk-in customers while it winds the shopfront down.
  *
  * Absent or unreadable state is handled honestly:
- *   - no storefront document        â†’ STORE_NOT_LINKED for a new online
+ *   - no storefront document        → STORE_NOT_LINKED for a new online
  *                                     order: a branch with no customer
  *                                     storefront is not orderable, and the
  *                                     gate never invents an open one,
- *   - `isOpen` not a boolean        â†’ not a close signal (allowed),
- *   - a READ FAILURE                â†’ 503, fail closed (a quote/mint that
+ *   - `isOpen` not a boolean        → not a close signal (allowed),
+ *   - a READ FAILURE                → 503, fail closed (a quote/mint that
  *                                     cannot prove the outlet is open must
  *                                     not proceed on a guess).
  */
@@ -44,7 +44,7 @@ export interface OutletStatusQuery {
   storeId?: string | null;
   /** Fallback when the caller only names the branch. */
   branchId?: string | null;
-  /** Petpooja outlet id â€” the second key the canonical resolver accepts. */
+  /** Petpooja outlet id — the second key the canonical resolver accepts. */
   restId?: string | null;
 }
 
@@ -60,7 +60,7 @@ function storeClosedError(): Error & { code: string; statusCode: number } {
 
 function unavailableError(cause: unknown): Error & { code: string; statusCode: number } {
   const err = new Error(
-    "We couldn't check whether this outlet is open just now â€” please retry in a moment."
+    "We couldn't check whether this outlet is open just now — please retry in a moment."
   ) as Error & { code: string; statusCode: number };
   err.code = STORE_STATUS_UNAVAILABLE;
   err.statusCode = 503;
@@ -90,7 +90,7 @@ function storefrontMismatchError(): Error & { code: string; statusCode: number }
 /** A4: an outlet with no verified storefront link must never admit an order. */
 export function storefrontLinkError(): Error & { code: string; statusCode: number } {
   const err = new Error(
-    "This outlet isn't taking orders yet â€” please choose a live outlet."
+    "This outlet isn't taking orders yet — please choose a live outlet."
   ) as Error & { code: string; statusCode: number };
   err.code = "STORE_NOT_LINKED";
   err.statusCode = 409;
@@ -113,7 +113,7 @@ export interface CanonicalStorefront {
  * customer directory's precedence) and REJECTED when the caller's `branchId`
  * disagrees with the document's own `partnerBranchId`. When only a branch is
  * named we delegate to `storeStatus.resolveStorefrontForBranch`, the same
- * resolver the staff open/close toggle uses â€” so the gate, the cash order and
+ * resolver the staff open/close toggle uses — so the gate, the cash order and
  * the online intent all read the same document and can never disagree about
  * which close signal stops ordering.
  */
@@ -213,7 +213,7 @@ export async function readOutletOpenState(
     return isStorefrontOpen(resolved.data);
   } catch (err: any) {
     // A genuine mismatch/close/missing-link is a typed decision, not a read
-    // failure â€” pass it through so callers answer 409, not a misleading 503.
+    // failure — pass it through so callers answer 409, not a misleading 503.
     if (
       err?.code === STORE_CLOSED ||
       err?.code === "STOREFRONT_BRANCH_MISMATCH" ||

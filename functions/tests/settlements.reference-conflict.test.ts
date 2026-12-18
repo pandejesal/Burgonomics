@@ -356,3 +356,213 @@ describe("W8-R5-F2: one UTR is one payment regardless of the date typed", () => 
     expect(savedDocs[`branch_settlements/${statement.id}`].paidStatus).toBe("paid");
   });
 });
+
+/**
+ * W9-R5-F2: ONE bank reference is ONE payment for the WHOLE estate.
+ *
+ * The per-branch-month ledger could only prove a reference was unused inside
+ * that one ledger, so the same UTR entered against another month (or another
+ * branch) was accepted and BOTH statements were credited for money the bank
+ * sent once. `markSettlementPaid` now writes a global claim
+ * (`settlement_payment_references/{referenceKey}`) in the same transaction as
+ * the payment row.
+ */
+describe("W9-R5-F2: one UTR settles exactly one branch-month in the estate", () => {
+  const BRANCH_2 = "br_navsari";
+  const OCT = settlementMonthBounds("2026-10");
+
+  function seedBranchMonth(branchId: string, month: { startMs: number }, orderId: string) {
+    savedDocs[`branches/${branchId}`] = {
+      name: `Burgonomics - ${branchId}`,
+      active: true,
+      createdAt: { toMillis: () => month.startMs - 120 * 24 * 3600 * 1000 },
+    };
+    savedDocs[`orders/${orderId}`] = {
+      id: orderId,
+      branchId,
+      createdAt: { toMillis: () => month.startMs + 1000 },
+      settlementEffectiveAtMs: month.startMs + 1000,
+      paymentChannel: "razorpay",
+      payment: { capturedAmountPaise: 500000 },
+      refundedTotalPaise: 0,
+      settlementProcessedRefunds: {},
+      status: { code: "DELIVERED" },
+    };
+  }
+
+  async function statementFor(
+    branchId: string,
+    monthKey: string,
+    month: { startMs: number },
+    orderId: string
+  ) {
+    seedBranchMonth(branchId, month, orderId);
+    const statement = await generateSettlementStatement({
+      branchId,
+      monthKey,
+      caller: OWNER,
+      source: "on_demand",
+      now: DEC_10TH,
+    });
+    expect(statement).not.toBeNull();
+    return statement!;
+  }
+
+  const claimPath = (referenceKey: string) =>
+    `settlement_payment_references/${encodeURIComponent(referenceKey)}`;
+
+  it("refuses the same UTR on ANOTHER MONTH and names the recorded branch-month", async () => {
+    const october = await statementFor(BRANCH, "2026-10", OCT, "o_oct");
+    const november = await statementFor(BRANCH, "2026-11", NOV, "o_nov");
+
+    await markSettlementPaid({
+      statementId: october.id,
+      reference: "UTR-ESTATE",
+      paidOn: "2026-11-02",
+      caller: OWNER,
+      now: DEC_10TH,
+    });
+
+    const err = await markSettlementPaid({
+      statementId: november.id,
+      // Re-typed in another case: normalisation must not make it a new UTR.
+      reference: " utr-estate ",
+      paidOn: "2026-12-02",
+      caller: OWNER,
+      now: DEC_10TH,
+    }).catch((e) => e);
+
+    expect(err).toMatchObject({
+      code: "SETTLEMENT_REFERENCE_CONFLICT",
+      statusCode: 409,
+    });
+    // The refusal names the branch AND month that own the reference.
+    expect(String(err.message)).toContain(`${BRANCH} / 2026-10`);
+    // Nothing was written against November: no ledger, no payment row.
+    expect(savedDocs[ledgerPath(november)]).toBeUndefined();
+    expect(savedDocs[`branch_settlements/${november.id}`].payments).toEqual([]);
+    // The claim still names the FIRST (October) payment.
+    expect(savedDocs[claimPath("UTR-ESTATE")]).toMatchObject({
+      referenceKey: "UTR-ESTATE",
+      branchId: BRANCH,
+      monthKey: "2026-10",
+      statementId: october.id,
+      recordedBy: OWNER.uid,
+    });
+  });
+
+  it("refuses the same UTR on ANOTHER BRANCH for the same month", async () => {
+    const surat = await statementFor(BRANCH, "2026-11", NOV, "o_surat_nov");
+    const navsari = await statementFor(BRANCH_2, "2026-11", NOV, "o_navsari_nov");
+
+    await markSettlementPaid({
+      statementId: surat.id,
+      reference: "UTR-BRANCH",
+      paidOn: "2026-12-03",
+      caller: OWNER,
+      now: DEC_10TH,
+    });
+
+    const err = await markSettlementPaid({
+      statementId: navsari.id,
+      reference: "UTR-BRANCH",
+      paidOn: "2026-12-03",
+      caller: OWNER,
+      now: DEC_10TH,
+    }).catch((e) => e);
+
+    expect(err).toMatchObject({ code: "SETTLEMENT_REFERENCE_CONFLICT", statusCode: 409 });
+    expect(String(err.message)).toContain(`${BRANCH} / 2026-11`);
+    expect(savedDocs[ledgerPath(navsari)]).toBeUndefined();
+    expect(savedDocs[`branch_settlements/${navsari.id}`].paidStatus).not.toBe("paid");
+  });
+
+  it("treats an exact replay as a replay and leaves the claim untouched", async () => {
+    const statement = await statementFor(BRANCH, "2026-11", NOV, "o_replay");
+
+    await markSettlementPaid({
+      statementId: statement.id,
+      reference: "UTR-REPLAY",
+      paidOn: "2026-12-04",
+      caller: OWNER,
+      now: DEC_10TH,
+    });
+    const claimBefore = { ...savedDocs[claimPath("UTR-REPLAY")] };
+
+    const replay = await markSettlementPaid({
+      statementId: statement.id,
+      reference: "utr-replay",
+      paidOn: "2026-12-04",
+      caller: BRAND_MGR,
+      now: DEC_10TH,
+    });
+
+    expect(replay.reused).toBe(true);
+    expect(replay.statement.payments).toHaveLength(1);
+    // A replay never rewrites the claim's owner.
+    expect(savedDocs[claimPath("UTR-REPLAY")]).toMatchObject({
+      branchId: claimBefore.branchId,
+      monthKey: claimBefore.monthKey,
+      recordedBy: claimBefore.recordedBy,
+      paidAtMs: claimBefore.paidAtMs,
+    });
+  });
+
+  it("still records a genuinely distinct UTR on another branch-month", async () => {
+    const surat = await statementFor(BRANCH, "2026-11", NOV, "o_surat_d");
+    const navsari = await statementFor(BRANCH_2, "2026-11", NOV, "o_navsari_d");
+
+    await markSettlementPaid({
+      statementId: surat.id,
+      reference: "UTR-ONE",
+      paidOn: "2026-12-03",
+      caller: OWNER,
+      now: DEC_10TH,
+    });
+    const second = await markSettlementPaid({
+      statementId: navsari.id,
+      reference: "UTR-TWO",
+      paidOn: "2026-12-03",
+      caller: OWNER,
+      now: DEC_10TH,
+    });
+
+    expect(second.reused).toBe(false);
+    expect(savedDocs[ledgerPath(navsari)].payments).toHaveLength(1);
+    // Two claims, one per reference, each naming its own branch.
+    expect(savedDocs[claimPath("UTR-ONE")]).toMatchObject({ branchId: BRANCH });
+    expect(savedDocs[claimPath("UTR-TWO")]).toMatchObject({ branchId: BRANCH_2 });
+  });
+
+  it("keeps a reference containing a slash addressable (document id is a path segment)", async () => {
+    const statement = await statementFor(BRANCH, "2026-11", NOV, "o_slash");
+
+    await markSettlementPaid({
+      statementId: statement.id,
+      reference: "NEFT/AXIS/99231",
+      paidOn: "2026-12-05",
+      caller: OWNER,
+      now: DEC_10TH,
+    });
+
+    const claimId = encodeURIComponent("NEFT/AXIS/99231");
+    expect(claimId).toContain("%2F");
+    expect(savedDocs[`settlement_payment_references/${claimId}`]).toMatchObject({
+      referenceKey: "NEFT/AXIS/99231",
+      branchId: BRANCH,
+      monthKey: "2026-11",
+    });
+
+    // ...and the same reference is still refused as a second payment.
+    const other = await statementFor(BRANCH_2, "2026-11", NOV, "o_slash_2");
+    await expect(
+      markSettlementPaid({
+        statementId: other.id,
+        reference: "NEFT/AXIS/99231",
+        paidOn: "2026-12-05",
+        caller: OWNER,
+        now: DEC_10TH,
+      })
+    ).rejects.toMatchObject({ code: "SETTLEMENT_REFERENCE_CONFLICT" });
+  });
+});

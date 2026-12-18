@@ -183,6 +183,7 @@ import {
   releaseStaleSettlementPayoutClaim,
   reconcileUncertainPayouts,
   getPayoutStatus,
+  payoutErrorResponse,
   runScheduledPayoutsWorker,
   PayoutError,
 } from "../src/modules/payouts/payoutService";
@@ -820,6 +821,37 @@ describe("RazorpayX franchise payouts", () => {
       surfacedAtMs: 55555,
       reason: "negative_outstanding",
     });
+  });
+
+  it("answers a malformed monthKey with a typed 400, not a 500 (W9-R5-F4)", async () => {
+    enablePayoutsConfig();
+    seedStatement();
+    seedBankSecrets({ fundAccountId: "fa_1", razorpayxContactId: "cont_1" });
+
+    // `settlementMonthBounds` throws a PLAIN Error for `2026-13`. That used to
+    // escape the service untyped and `payoutErrorResponse` mapped it to a 500,
+    // so an operator typo on GET /settlements/payoutStatus looked like a server
+    // fault. It is a QUERY error: 400 with a machine code.
+    const err = await getPayoutStatus({
+      caller: OWNER,
+      branchId: BRANCH,
+      monthKey: "2026-13",
+    }).catch((e) => e);
+    expect(err).toBeInstanceOf(PayoutError);
+    expect(err.code).toBe("PAYOUT_QUERY_INVALID");
+    expect(err.statusCode).toBe(400);
+    expect(String(err.message)).toContain("monthKey");
+
+    // The route's mapper is what the client actually sees.
+    const mapped = payoutErrorResponse(err);
+    expect(mapped.status).toBe(400);
+    expect(mapped.body.code).toBe("PAYOUT_QUERY_INVALID");
+
+    // A valid month is unchanged: 200 through the same service, with no
+    // injected error and no Firestore failure.
+    const ok = await getPayoutStatus({ caller: OWNER, branchId: BRANCH, monthKey: MONTH });
+    expect(ok.branchId).toBe(BRANCH);
+    expect(ok.monthKey).toBe(MONTH);
   });
 
   it("verifies payout webhook signatures with its own secret and handles processed, failed, and reversed events", async () => {

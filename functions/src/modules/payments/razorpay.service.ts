@@ -933,6 +933,41 @@ async function refuseAmbiguousMint(args: {
  */
 
 /**
+ * W9-R6-F1 — stand the OPS side of a capture down after THIS channel settled it.
+ *
+ * The scheduled capture-recovery sweep retires the parked
+ * `unmatched_payments/ump_gate_<payment>` escalation case and the order's
+ * `captureStall` counter for the rows it settles. A channel that settles the
+ * same capture first (client verify, or the `payment.captured` webhook) leaves
+ * the gate terminal — so the row leaves every recoverable lane and no sweep ever
+ * re-reads it — while the ops case stays `needs_review` with a live alert and
+ * the stall counter keeps paging. Staff then read a stale page telling them to
+ * refund money that is already back, or to decide on an order that is already
+ * confirmed and cooking.
+ *
+ * Lazily imported (the recovery module pulls the scheduler/alert graph that the
+ * hot payment path does not need) and TOTAL: every fault is logged and
+ * swallowed, because this runs AFTER the money decision and must never change or
+ * fail it. The imported helper is itself fresh-read guarded and idempotent.
+ */
+async function settleCaptureOpsAfterChannelOutcome(
+  orderId: string,
+  paymentId: string,
+  outcome: "confirmed" | "compensated"
+): Promise<void> {
+  try {
+    const { settleCaptureOpsAfterChannelOutcome: settleOps } = await import("./captureRecovery");
+    await settleOps(orderId, paymentId, outcome);
+  } catch (err: any) {
+    console.warn(
+      `[Payments] ops stand-down after ${outcome} failed for order ${orderId} ` +
+        `(payment ${paymentId}) — money outcome unchanged:`,
+      err?.message || err
+    );
+  }
+}
+
+/**
  * Settle the coupon slot of a capture whose sale will not happen (refund issued,
  * refund resumed, refund already done, or money held for a cancelled order).
  *
@@ -2597,6 +2632,11 @@ export async function verifyPayment(
     // capture parked-manual-refund arm also reports already_compensated with
     // a pending/failed state, which must keep the slot reserved.
     await settleTerminalCaptureCoupon(orderId, orderData, fulfillment.state === "refunded");
+    // W9-R6-F1: the compensation just settled has to stand the ops side down
+    // too. Total and fresh-read guarded: it writes nothing unless the nested
+    // gate really is THIS payment's proven `refunded` (a pending/failed
+    // compensation keeps its case for the human who owns the owed money).
+    await settleCaptureOpsAfterChannelOutcome(orderId, razorpayPaymentId, "compensated");
     const compensatedErr: any = new Error(
       "This payment was already refunded because an item became unavailable — nothing more was charged. Contact support if you need help."
     );
@@ -2606,6 +2646,9 @@ export async function verifyPayment(
   }
   if (fulfillment.outcome === "refunded") {
     await settleTerminalCaptureCoupon(orderId, orderData, true);
+    // Same stand-down as above: this channel just proved the money went back,
+    // so a parked `needs_review` case and a live stall must not outlive it.
+    await settleCaptureOpsAfterChannelOutcome(orderId, razorpayPaymentId, "compensated");
     const refundedErr: any = new Error(
       "An item in your order is no longer available, so your payment has been refunded in full. Nothing was charged."
     );
@@ -2729,6 +2772,12 @@ export async function verifyPayment(
   // helper swallows unexpected throws. The payment result below is reported
   // truthfully either way.
   if (finished.success) {
+    // W9-R6-F1: this channel just CONFIRMED the capture, so the ops surface a
+    // stuck-decision sweep may have raised (a `needs_review` case with a live
+    // "neither confirmed nor refunded" page, plus the order's `captureStall`
+    // counter) must be stood down here. The gate is terminal now, so no sweep
+    // will ever re-read the row. Total: it can never un-confirm the payment.
+    await settleCaptureOpsAfterChannelOutcome(orderId, razorpayPaymentId, "confirmed");
     await pushConfirmedOrderToPos(orderId);
   }
 

@@ -81,7 +81,10 @@ vi.mock("firebase-admin/messaging", async () => (await __adminModules()).messagi
 vi.mock("firebase-admin/storage", async () => (await __adminModules()).storage);
 vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appCheck);
 
-import { onTicketEscalatedNotificationTrigger } from "../src/modules/notifications/triggers";
+import {
+  onTicketCreatedUrgentTrigger,
+  onTicketEscalatedNotificationTrigger,
+} from "../src/modules/notifications/triggers";
 
 /**
  * P2 (finding 14): the escalation trigger previously had no try/catch — a
@@ -159,5 +162,88 @@ describe("onTicketEscalatedNotificationTrigger (P2 finding 14)", () => {
 
     expect(fcmMocks.sendFcmMessage).not.toHaveBeenCalled();
     expect(errorMocks.captureErrorSnapshot).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * W9-R5-F3: a ticket without a branchId used to publish on
+ * `branch_global_tickets` — a topic ZERO devices can subscribe to (the client
+ * allowlist only admits `branch_<realId>_orders|_tickets`), so the most urgent
+ * alert was delivered to nobody and nothing recorded the silence.
+ */
+describe("branchless urgent ticket alerts (W9-R5-F3)", () => {
+  /** The message the trigger handed to FCM (typed as `any`: the mock has no params). */
+  function sentMessage(index = 0): any {
+    const calls = fcmMocks.sendFcmMessage.mock.calls as unknown as any[][];
+    return calls[index]?.[0];
+  }
+
+  function createdEvent(ticket: any) {
+    return {
+      data: { data: () => ticket },
+      params: { ticketId: "tkt_branchless" },
+    } as any;
+  }
+
+  it("keeps the branch topic when the ticket names a branch", async () => {
+    await onTicketCreatedUrgentTrigger(
+      createdEvent({ priority: "urgent", branchId: "b1", ticketNumber: "T-90" })
+    );
+
+    expect(fcmMocks.sendFcmMessage).toHaveBeenCalledTimes(1);
+    const message: any = sentMessage();
+    expect(message.topic).toBe("branch_b1_tickets");
+    expect(message.data.branchId).toBe("b1");
+    expect(errorMocks.captureErrorSnapshot).not.toHaveBeenCalled();
+  });
+
+  it("routes a BORN-URGENT branchless ticket to tickets_escalated and snapshots", async () => {
+    await onTicketCreatedUrgentTrigger(
+      createdEvent({ priority: "urgent", ticketNumber: "T-91" })
+    );
+
+    expect(fcmMocks.sendFcmMessage).toHaveBeenCalledTimes(1);
+    const message: any = sentMessage();
+    // Never the unreachable ghost topic.
+    expect(message.topic).toBe("tickets_escalated");
+    expect(message.topic).not.toBe("branch_global_tickets");
+    // No branch was invented for the tap scoping either.
+    expect(message.data.branchId).toBeUndefined();
+    expect(message.data.type).toBe("TICKET_ESCALATION");
+    expect(errorMocks.captureErrorSnapshot).toHaveBeenCalledTimes(1);
+    expect(errorMocks.captureErrorSnapshot).toHaveBeenCalledWith(
+      expect.objectContaining({
+        source: "notifications",
+        severity: "high",
+        message: expect.stringMatching(/tkt_branchless.*tickets_escalated/),
+      })
+    );
+  });
+
+  it("routes an ESCALATED branchless ticket to tickets_escalated and snapshots", async () => {
+    await onTicketEscalatedNotificationTrigger(
+      escalationEvent(
+        { priority: "high", ticketNumber: "T-92" },
+        { priority: "urgent", ticketNumber: "T-92" }
+      )
+    );
+
+    expect(fcmMocks.sendFcmMessage).toHaveBeenCalledTimes(1);
+    const message: any = sentMessage();
+    expect(message.topic).toBe("tickets_escalated");
+    expect(message.data.branchId).toBeUndefined();
+    expect(errorMocks.captureErrorSnapshot).toHaveBeenCalledWith(
+      expect.objectContaining({ source: "notifications", severity: "high" })
+    );
+  });
+
+  it("treats a blank branchId as branchless", async () => {
+    await onTicketCreatedUrgentTrigger(
+      createdEvent({ priority: "urgent", branchId: "   ", ticketNumber: "T-93" })
+    );
+
+    const message: any = sentMessage();
+    expect(message.topic).toBe("tickets_escalated");
+    expect(errorMocks.captureErrorSnapshot).toHaveBeenCalledTimes(1);
   });
 });

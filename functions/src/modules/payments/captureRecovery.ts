@@ -464,16 +464,12 @@ async function retireRefundedCaptureMirror(
  * hold it). A case already settled by staff is never rewritten.
  */
 async function retireRefundedOpCase(orderId: string, paymentId: string): Promise<void> {
-  const caseRef = gateCaseRef(paymentId);
   try {
-    const snap = await caseRef.get();
-    if (!snap?.exists) return;
-    const caseData =
-      (typeof snap.data === "function" ? snap.data() : snap) || ({} as any);
-    // Only an OPEN case is ours to settle. `resolved`/`ignored`/already
-    // `refunded_externally` describe a human decision (or a prior sweep) and must
-    // stand.
-    if (caseData.status !== "needs_review") return;
+    // NO pre-read gate here (W9-R6-F2): the gate and the write now live in ONE
+    // transaction inside `markCaseRefundedExternally`, so a staff verdict that
+    // commits after this caller's snapshot can no longer be overwritten by the
+    // decision taken from that stale snapshot. A separate read here would only
+    // re-introduce the very window it closes.
     await markCaseRefundedExternally({ orderId, paymentId });
   } catch (err: any) {
     // The money decision is terminal and already recorded on the order; failing
@@ -553,6 +549,79 @@ export async function retireRefundedCaptureOpsState(
   if (!orderId || !paymentId) return;
   await retireRefundedOpCase(orderId, paymentId);
   await clearRefundedCaptureStall(orderId);
+}
+
+/**
+ * W9-R6-F1 (P2) — the CHANNEL-side stand-down of the ops surface.
+ *
+ * The sweep retires the ops side of a capture it settles itself
+ * (`clearCaptureStallOnRecovery` for a confirmation/compensation,
+ * `retireRefundedCaptureOpsState` for an already-refunded row). The money
+ * channels — client `verifyPayment` and the Razorpay webhook — settle the SAME
+ * state, and they run FIRST whenever the provider reaches them before a sweep
+ * tick. Their confirmation/compensation wrote the truthful money state and then
+ * left the parked `unmatched_payments/ump_gate_<payment>` escalation case at
+ * `status: needs_review` with its alert live, plus the order's `captureStall`
+ * counter. Because the gate is now terminal the row leaves every recoverable
+ * lane, so no sweep ever re-reads it: ops keeps a stale page that says "neither
+ * confirmed nor refunded, decide manually" about an order that is already
+ * confirmed (staff told to refund a paid order) or already refunded (staff
+ * chasing money that is back with the customer).
+ *
+ * The FRESH read below is the fence, mirroring exactly what the sweep decided
+ * on before it called either helper:
+ *  - `confirmed`   — the nested gate must still be this payment's
+ *    `fulfillable`/`checking` record (the decision the channel just took). A
+ *    `refund_*`/`refunded` gate means a concurrent compensation owns the money
+ *    and this channel must not page "do NOT refund" over it; an absent or
+ *    foreign gate means there is nothing of ours to stand down.
+ *  - `compensated` — the nested gate must read `refunded` (proven money back).
+ *    `refund_pending`/`refund_failed`/`refund_exhausted` deliberately fall
+ *    through: the refund has NOT landed, so retiring the case as
+ *    "refund already issued" would be a lie a human would act on.
+ *
+ * TOTAL BY CONSTRUCTION: every failure (read fault, transaction abort, alert
+ * transport) is logged and swallowed — a captured payment must never fail to
+ * confirm, or fail to be refunded, because the ops bookkeeping could not be
+ * updated. Both delegates are themselves idempotent, so a replay writes nothing.
+ */
+export async function settleCaptureOpsAfterChannelOutcome(
+  orderId: string,
+  paymentId: string,
+  outcome: "confirmed" | "compensated"
+): Promise<void> {
+  if (!orderId || !paymentId) return;
+  try {
+    const snap = await db.collection("orders").doc(orderId).get();
+    if (!snap || !snap.exists) return;
+    const order = (snap.data() || {}) as any;
+    const gate = gateOf(order);
+    // A nested record that is not THIS payment's is another attempt's marker.
+    if (!gate || gate.paymentId !== paymentId) return;
+
+    if (outcome === "confirmed") {
+      if (gate.state !== "fulfillable" && gate.state !== "checking") return;
+      await clearCaptureStallOnRecovery({
+        orderId,
+        paymentId,
+        outcome: "confirmed",
+        nowMs: Date.now(),
+      });
+      return;
+    }
+
+    // `compensated`: only a PROVEN refund retires the case as refunded.
+    if (gate.state !== "refunded") return;
+    await retireRefundedCaptureOpsState(orderId, paymentId);
+  } catch (err: any) {
+    // Never on the money path's critical path: the money state is already
+    // durable and the sweep (or the next channel delivery) retries this.
+    console.warn(
+      `[Capture Recovery] could not settle the ops state of order ${orderId} ` +
+        `(payment ${paymentId}, ${outcome}) after the channel outcome:`,
+      err?.message || err
+    );
+  }
 }
 
 /**
@@ -1325,43 +1394,95 @@ async function deliverRecoveredConfirmedAlert(args: {
  * It records the fact on the case for staff and stands the row down from
  * automatic confirmation. It intentionally does NOT write any refund
  * accounting of its own — that is the refund webhook's job.
+ *
+ * W9-R6-F2 (P3): the read and the write are ONE transaction. The old
+ * read-then-merge pair decided from a snapshot that could already be stale, so
+ * a verdict a human committed in that window (`resolved` with
+ * `staffAction: refunded_by_staff`, or `ignored` — "this refund was reversed,
+ * keep the order") was silently overwritten by a machine `refunded_externally`.
+ * The fresh read inside the transaction makes the open-case gate authoritative,
+ * which is why `retireRefundedOpCase` no longer needs (or performs) a pre-read
+ * of its own.
+ *
+ * `alertDelivery` semantics are unchanged: a DELIVERED page is left exactly as
+ * staff received it, while a pending/undelivered one is superseded so no stale
+ * "refund this order" page goes out afterwards. Nothing is written when the case
+ * is absent or no longer `needs_review`, so a replay is a no-op by construction.
  */
 async function markCaseRefundedExternally(args: {
   orderId: string;
   paymentId: string;
 }): Promise<void> {
   const caseRef = gateCaseRef(args.paymentId);
-  try {
-    const snap = await caseRef.get();
-    const caseData = snap?.exists ? ((snap.data() || {}) as any) : null;
+  const patchOf = (caseData: any) => {
     const delivery = deliveryOf(caseData);
-    await caseRef.set(
-      {
-        status: "refunded_externally",
-        refundedExternallyAtMs: Date.now(),
-        staffAction: "refund_already_issued_do_not_confirm",
-        ...(delivery.state === "delivered"
-          ? {}
-          : { alertDelivery: { ...delivery, state: "superseded", lastError: "refunded_externally" } }),
-      },
-      { merge: true }
-    );
-    await captureErrorSnapshot({
-      source: "payments",
-      severity: "high",
-      message:
-        `Order ${args.orderId} was REFUNDED at the gateway while awaiting recovery — ` +
-        `automatic confirmation withheld so the customer is not fed AND refunded. ` +
-        `No further action unless the refund is reversed.`,
-      orderId: args.orderId,
-      razorpayPaymentId: args.paymentId,
-    }).catch(() => undefined);
+    return {
+      status: "refunded_externally",
+      refundedExternallyAtMs: Date.now(),
+      staffAction: "refund_already_issued_do_not_confirm",
+      ...(delivery.state === "delivered"
+        ? {}
+        : {
+            alertDelivery: {
+              ...delivery,
+              state: "superseded",
+              lastError: "refunded_externally",
+            },
+          }),
+    };
+  };
+  // Only an OPEN case is ours to settle. `resolved`/`ignored`/already
+  // `refunded_externally` describe a human decision (or a prior sweep) and must
+  // stand.
+  const stillOurs = (caseData: any): boolean =>
+    !!caseData && caseData.status === "needs_review";
+
+  let settled = false;
+  try {
+    if (db && typeof (db as any).runTransaction === "function") {
+      settled = await (db as any).runTransaction(async (tx: any) => {
+        const snap = await tx.get(caseRef);
+        if (!snap || !snap.exists) return false;
+        const caseData = (snap.data() || {}) as any;
+        if (!stillOurs(caseData)) return false;
+        tx.set(caseRef, patchOf(caseData), { merge: true });
+        return true;
+      });
+    } else {
+      // No transaction surface: Firestore always has one, so this arm exists
+      // only for datastore doubles. It keeps the same open-case gate (the read
+      // is merely not atomic with the write) rather than reverting to the blind
+      // overwrite this fix removes.
+      const snap = await caseRef.get();
+      if (!snap?.exists) return;
+      const caseData =
+        (typeof snap.data === "function" ? snap.data() : snap) || ({} as any);
+      if (!stillOurs(caseData)) return;
+      await caseRef.set(patchOf(caseData), { merge: true });
+      settled = true;
+    }
   } catch (err: any) {
     console.warn(
       `[Capture Recovery] could not mark order ${args.orderId} refunded-externally:`,
       err?.message || err
     );
+    return;
   }
+
+  // Evidence is written only for the transition that actually landed: a case
+  // that is already settled (or absent) is not a new fact and must not page
+  // again on every replay.
+  if (!settled) return;
+  await captureErrorSnapshot({
+    source: "payments",
+    severity: "high",
+    message:
+      `Order ${args.orderId} was REFUNDED at the gateway while awaiting recovery — ` +
+      `automatic confirmation withheld so the customer is not fed AND refunded. ` +
+      `No further action unless the refund is reversed.`,
+    orderId: args.orderId,
+    razorpayPaymentId: args.paymentId,
+  }).catch(() => undefined);
 }
 
 /**
