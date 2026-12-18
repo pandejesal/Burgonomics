@@ -189,10 +189,21 @@ function runInTransaction<T>(db: any, fn: (tx: any) => Promise<T>): Promise<T> {
   });
 }
 
+export type SettlementReceiptStatus = "pending" | "applied" | "skipped";
+
 export interface BackfillReceiptEntry {
   id: string;
   before: Record<string, unknown>;
   after: Record<string, unknown>;
+  /**
+   * Journal marker (W13-R6-F1). `pending` is on disk BEFORE the transaction
+   * runs, so it can mean "not committed" or "committed, then crashed before
+   * the status update" — rollback restores it only while the live values still
+   * equal `after`. `skipped` is written only when the transaction completed
+   * WITHOUT a write, so rollback never restores it. Absent (legacy receipts)
+   * means applied.
+   */
+  status?: SettlementReceiptStatus;
 }
 
 export interface BackfillResult {
@@ -203,8 +214,24 @@ export interface BackfillResult {
   receipt: BackfillReceiptEntry[];
 }
 
+/**
+ * Durable journal write: full JSON document to a sibling temp file, then an
+ * atomic rename. Rollback and the CLI read the same shape they always did.
+ */
+function persistReceipt(receiptPath: string, result: BackfillResult): void {
+  const tmp = `${receiptPath}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(result, null, 2));
+  fs.renameSync(tmp, receiptPath);
+}
+
 export async function runBackfill(db: any, receiptPath?: string): Promise<BackfillResult> {
   const result: BackfillResult = { scanned: 0, written: 0, unresolved: 0, excluded: [], receipt: [] };
+  // The receipt is the rollback source: when a path is given, every entry is
+  // journaled BEFORE its transaction and updated after it, so a crash
+  // mid-apply never loses a write. A run without a path writes no file.
+  const persist = () => {
+    if (receiptPath) persistReceipt(receiptPath, result);
+  };
   let cursor: any = null;
   for (;;) {
     let q: any = db.collection("orders").orderBy(FieldPath.documentId()).limit(400);
@@ -215,6 +242,30 @@ export async function runBackfill(db: any, receiptPath?: string): Promise<Backfi
     for (const doc of docs) {
       result.scanned += 1;
       const ref = doc.ref || db.collection("orders").doc(doc.id);
+      // Journal BEFORE the transaction: the entry (with the planned BEFORE
+      // values) must be durable before the write it describes. The
+      // transaction below still re-reads and re-plans, so a concurrent
+      // settlement write is refused exactly as before; its outcome then
+      // updates this entry. Skipped rows are never restored by rollback.
+      let journaled: BackfillReceiptEntry | undefined;
+      if (receiptPath) {
+        const preSnap = await ref.get();
+        if (!preSnap || !preSnap.exists) continue;
+        const preData = preSnap.data?.() || {};
+        const prePlan = planSettlementPatch(preData);
+        if (prePlan.skip) {
+          if (prePlan.skip === "cancelled_razorpay_refund_reconcile") {
+            result.excluded.push(doc.path || `orders/${doc.id}`);
+          }
+          continue;
+        }
+        const before = snapshot(preData);
+        const after: Record<string, unknown> = { ...before };
+        for (const [field, value] of Object.entries(prePlan.patch)) after[field] = value;
+        journaled = { id: doc.id, before, after, status: "pending" };
+        result.receipt.push(journaled);
+        persist();
+      }
       // Read the document FRESH inside the transaction and plan from that read
       // (W12-R6-F4): a settlement write that lands between the page snapshot
       // and our write is seen by the plan, and Firestore's transaction retry
@@ -242,15 +293,28 @@ export async function runBackfill(db: any, receiptPath?: string): Promise<Backfi
         if (outcome.skip === "cancelled_razorpay_refund_reconcile") {
           result.excluded.push(doc.path || `orders/${doc.id}`);
         }
+        if (journaled) {
+          journaled.status = "skipped";
+          persist();
+        }
         continue;
       }
-      result.receipt.push({ id: doc.id, before: outcome.before!, after: outcome.after! });
+      if (journaled) {
+        // The transaction re-planned from a fresh read; journal what it
+        // actually wrote so rollback compares against the real after-values.
+        journaled.status = "applied";
+        journaled.before = outcome.before!;
+        journaled.after = outcome.after!;
+      } else {
+        result.receipt.push({ id: doc.id, before: outcome.before!, after: outcome.after! });
+      }
       result.written += 1;
       if (outcome.unresolved) result.unresolved += 1;
+      if (journaled) persist();
     }
     cursor = docs[docs.length - 1];
   }
-  if (receiptPath) fs.writeFileSync(receiptPath, JSON.stringify(result, null, 2));
+  persist();
   return result;
 }
 
@@ -264,6 +328,12 @@ export async function runBackfill(db: any, receiptPath?: string): Promise<Backfi
 export async function rollbackBackfill(db: any, receipt: BackfillReceiptEntry[]): Promise<number> {
   let reverted = 0;
   for (const entry of receipt) {
+    // `skipped` is the only status the run itself proved wrote nothing: the
+    // transaction completed without a write, so there is nothing to restore.
+    // `pending` IS considered: a crash between commit and the status update
+    // leaves it pending although the write may have landed (W13-R6-F1) - the
+    // live after-value check below decides, not the status.
+    if (entry.status === "skipped") continue;
     const restored = await runInTransaction(db, async (tx: any) => {
       const ref = db.collection("orders").doc(entry.id);
       const snap = await tx.get(ref);

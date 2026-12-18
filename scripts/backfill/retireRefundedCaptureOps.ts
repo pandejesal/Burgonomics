@@ -194,8 +194,9 @@ export interface CaptureOpsReceiptEntry {
   /**
    * Journal marker (W11-R6-F2). `pending` is on disk BEFORE the transaction
    * runs, so it can mean "not committed" or "committed, then crashed before the
-   * status update" — the rollback restores it either way. `skipped` is only
-   * written after a transaction completed WITHOUT a write, so rollback can
+   * status update" — the rollback restores it either way. `skipped` is written
+   * after a transaction completed WITHOUT a write, and on every PLAN entry
+   * (W13-R6-F2: a plan receipt never ran a transaction at all), so rollback can
    * safely leave it alone. Absent (legacy receipts) means applied.
    */
   status?: CaptureOpsReceiptStatus;
@@ -465,7 +466,11 @@ export async function runBackfill(
         caseBefore: plan.caseDocId
           ? snapshotFields(caseDoc, CASE_TOUCHED_FIELDS)
           : null,
-        ...(apply ? { status: "pending" as const } : {}),
+        // W13-R6-F2: a PLAN entry is marked skipped explicitly. It never ran
+        // a transaction, so it carries no journalled after-values; treating it
+        // as a legacy applied entry would let rollback "restore" stale BEFORE
+        // values (e.g. resurrect a stall another writer already cleared).
+        status: apply ? ("pending" as const) : ("skipped" as const),
       };
       result.receipt.push(entry);
 
@@ -615,7 +620,8 @@ export async function rollbackBackfill(db: any, receipt: CaptureOpsReceiptEntry[
     // `skipped` is the only status the run itself proved wrote nothing.
     // `pending` IS considered: a crash between commit and the status update
     // leaves it pending although the write may have landed (W11-R6-F2) - the
-    // live after-value check decides, not the status.
+    // live after-value check decides, not the status. PLAN entries are also
+    // `skipped` (W13-R6-F2): no transaction ever ran for them.
     if (entry.status === "skipped") continue;
     if (await rollbackEntry(db, entry)) reverted += 1;
   }

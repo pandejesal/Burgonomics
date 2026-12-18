@@ -205,6 +205,9 @@ describe("retireRefundedCaptureOps backfill — transactional run + journal roll
     const planRun = await runBackfill(db, { apply: false, receiptPath });
     expect(planRun.scanned).toBe(1);
     expect(planRun.receipt).toHaveLength(1);
+    // W13-R6-F2: a plan entry is explicitly marked as never written, so a
+    // saved plan receipt can never be mistaken for a legacy applied one.
+    expect(planRun.receipt[0].status).toBe("skipped");
     expect(planRun.ordersWritten).toBe(0);
     expect(planRun.casesWritten).toBe(0);
     expect(writes).toHaveLength(0);
@@ -528,6 +531,28 @@ describe("retireRefundedCaptureOps backfill — transactional run + journal roll
     // Fields that were absent before are deleted, not written as null.
     expect("refundedExternallyAtMs" in caseDoc).toBe(false);
     expect("staffAction" in caseDoc).toBe(false);
+  });
+
+  it("a saved PLAN receipt rolls back with zero writes (never stale before-values)", async () => {
+    const { db, docs, writes } = makeFakeDb([
+      ["orders/ord_1", refundedOrder()],
+      ["unmatched_payments/ump_gate_pay_1", openCase()],
+    ]);
+    const planRun = await runBackfill(db, { apply: false });
+    expect(planRun.receipt).toHaveLength(1);
+    expect(planRun.receipt[0].status).toBe("skipped");
+    expect(writes).toHaveLength(0);
+
+    // A later writer cleared the stall after the plan was saved: the plan's
+    // BEFORE value is stale and must never be resurrected.
+    docs.set("orders/ord_1", { ...docs.get("orders/ord_1"), captureStall: null });
+
+    const reverted = await rollbackBackfill(db, planRun.receipt);
+
+    expect(reverted).toBe(0);
+    expect(writes).toHaveLength(0);
+    expect(docs.get("orders/ord_1").captureStall).toBeNull();
+    expect(docs.get("unmatched_payments/ump_gate_pay_1").status).toBe("needs_review");
   });
 
   it("resolves the mode from flags before env and defaults to plan", () => {

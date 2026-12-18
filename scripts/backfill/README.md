@@ -183,3 +183,19 @@ STAGING_BACKFILL_CONFIRM=yes BACKFIRE_PROJECT=burgonomics-7faa8 \
 
 Review the dry-run `skipped` counts before an apply: a large `case_unreadable`
 count means a permissions/rules problem, not an empty backlog.
+
+## Settlement key backfill (`settlementEffectiveAt.ts`)
+
+One-off, reviewed, STAGING-ONLY stamp of the canonical settlement fields
+(`settlementEffectiveAtMs`, `settlementCaptureState`,
+`settlementCaptureUnresolved`) from the recorded cash hand-over or
+provider-confirmed capture instant. It never guesses a month: a row it cannot
+resolve is stamped unresolved instead.
+
+When `BACKFILL_RECEIPT_PATH` is set, the receipt is a JOURNAL: every entry is
+written to disk atomically as `pending` BEFORE its transaction and updated to
+`applied`/`skipped` after it, so a crash mid-apply still leaves every committed
+write rollback-able. A run without a receipt path writes no receipt. Rollback
+(`BACKFILL_ROLLBACK`) restores an entry only while the live document still holds
+the values the run wrote, and never restores a `skipped` entry. See the source
+header for the staging confirmation variables.

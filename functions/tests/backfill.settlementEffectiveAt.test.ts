@@ -1,12 +1,19 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
 
 /** Staging backfill plan: no guessed months, receipts, rollback, safe exclusions. */
 const { savedDocs, mockDb, deleteSentinel, txState } = vi.hoisted(() => {
   const savedDocs: Record<string, any> = {};
   const deleteSentinel = "FIELD_DELETED";
   // Lets a test commit a concurrent settlement write between the page read and
-  // the backfill transaction's fresh read.
-  const txState: { beforeTx?: () => void } = {};
+  // the backfill transaction's fresh read, or abort a transaction (a crash).
+  const txState: {
+    beforeTx?: () => void;
+    failTransaction?: (index: number) => boolean;
+    txCount?: number;
+  } = {};
   const FieldValue = {
     serverTimestamp: () => "TS",
     increment: (n: number) => ({ __inc: n }),
@@ -53,7 +60,12 @@ const { savedDocs, mockDb, deleteSentinel, txState } = vi.hoisted(() => {
   const mockDb: any = {
     collection: (col: string) => ({ ...query(col), doc: (id: string) => docRef(col, id) }),
     runTransaction: async (fn: any) => {
+      const index = txState.txCount ?? 0;
+      txState.txCount = index + 1;
       txState.beforeTx?.();
+      if (txState.failTransaction?.(index)) {
+        throw new Error(`fake transaction ${index} aborted`);
+      }
       return fn({ get: (r: any) => r.get(), set: (r: any, d: any, o?: any) => r.set(d, o) });
     },
   };
@@ -97,6 +109,18 @@ vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appChec
 beforeEach(() => {
   for (const k of Object.keys(savedDocs)) delete savedDocs[k];
   txState.beforeTx = undefined;
+  txState.failTransaction = undefined;
+  txState.txCount = 0;
+});
+
+const tmpDirs: string[] = [];
+function tempDir(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "settlement-backfill-"));
+  tmpDirs.push(dir);
+  return dir;
+}
+afterEach(() => {
+  while (tmpDirs.length) fs.rmSync(tmpDirs.pop() as string, { recursive: true, force: true });
 });
 
 async function mod() {
@@ -300,6 +324,61 @@ describe("settlementEffectiveAt backfill", () => {
 
     expect(reverted).toBe(0);
     expect(savedDocs["orders/g"]).toBeUndefined();
+  });
+
+  it("journals each entry before its transaction so a crash mid-apply stays rollback-able", async () => {
+    const m = await mod();
+    const dir = tempDir();
+    const receiptPath = path.join(dir, "receipt.json");
+    savedDocs["orders/j1"] = {
+      paymentChannel: "cash",
+      createdAt: "2026-11-20T10:00:00.000Z",
+    };
+    savedDocs["orders/j2"] = {
+      paymentChannel: "cash",
+      createdAt: "2026-11-21T10:00:00.000Z",
+    };
+    // The first transaction commits, the second one crashes the run.
+    txState.failTransaction = (index) => index === 1;
+
+    await expect(m.runBackfill(mockDb, receiptPath)).rejects.toThrow(/fake transaction 1 aborted/);
+
+    // The receipt is on disk BEFORE the crash outcome is known: the committed
+    // first write is already recorded, and the crashed second attempt is
+    // pending (it may or may not have committed).
+    const journal = JSON.parse(fs.readFileSync(receiptPath, "utf8"));
+    expect(journal.receipt.map((e: any) => [e.id, e.status])).toEqual([
+      ["j1", "applied"],
+      ["j2", "pending"],
+    ]);
+    expect(savedDocs["orders/j1"].settlementEffectiveAtMs).toBe(
+      Date.parse("2026-11-20T10:00:00.000Z")
+    );
+
+    txState.failTransaction = undefined;
+    const reverted = await m.rollbackBackfill(mockDb, journal.receipt);
+
+    // Only the committed entry is restored; the pending one never committed,
+    // so its live values do not match the planned after-values.
+    expect(reverted).toBe(1);
+    expect(savedDocs["orders/j1"].settlementEffectiveAtMs).toBeUndefined();
+    expect(savedDocs["orders/j1"].settlementCaptureState).toBeUndefined();
+    expect(savedDocs["orders/j2"].settlementEffectiveAtMs).toBeUndefined();
+  });
+
+  it("writes no receipt file when no receipt path is given (plan run)", async () => {
+    const m = await mod();
+    const dir = tempDir();
+    savedDocs["orders/p1"] = {
+      paymentChannel: "cash",
+      createdAt: "2026-11-20T10:00:00.000Z",
+    };
+
+    const result = await m.runBackfill(mockDb);
+
+    expect(result.written).toBe(1);
+    expect(result.receipt).toHaveLength(1);
+    expect(fs.readdirSync(dir)).toEqual([]);
   });
 
   it("cancelled razorpay rows are excluded because refund reconcile can act on them", async () => {
