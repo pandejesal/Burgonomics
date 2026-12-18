@@ -10,7 +10,7 @@
 Audit both Burgonomics apps for third-party integrations, API functionality, and store readiness. Output structured JSON report to file.
 
 ## Context
-- Project root: C:\Users\DELL\Desktop\Burgonomics
+- Project root: the repository root
 - Two apps: burgonomics-foundation-core (customer), burgonomics-partner (partner)
 - Shared backend: functions/ (Firebase Functions v2)
 - Target: Play Store + App Store submission readiness
@@ -18,7 +18,7 @@ Audit both Burgonomics apps for third-party integrations, API functionality, and
 ## Instructions
 1. Read all relevant files in both apps (package.json, capacitor.config.ts, build.gradle, Info.plist, PrivacyInfo.xcprivacy, firestore.rules, functions/src/index.ts)
 2. Run verification commands (tests, builds, typecheck)
-3. Output JSON report to: C:\Users\DELL\Desktop\Burgonomics\AUDIT_REPORT_PRIME_YYYY-MM-DD.json
+3. Output JSON report to: AUDIT_REPORT_PRIME_YYYY-MM-DD.json (repository root)
 
 ## Report Schema
 {
@@ -61,17 +61,17 @@ Audit both Burgonomics apps for third-party integrations, API functionality, and
 
 ## Verification Commands to Run
 ```bash
-cd C:\Users\DELL\Desktop\Burgonomics\burgonomics-foundation-core
+cd burgonomics-foundation-core
 npm run test
 npx tsc --noEmit
 npm run build
 
-cd C:\Users\DELL\Desktop\Burgonomics\burgonomics-partner
+cd ../burgonomics-partner
 npm run test
 npm run typecheck
 npm run build
 
-cd C:\Users\DELL\Desktop\Burgonomics\functions
+cd ../functions
 npm run test
 npm run build
 ```

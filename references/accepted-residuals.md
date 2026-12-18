@@ -172,7 +172,10 @@ deferred, and the owner / next step. Nothing here is a secret; no tokens.
   2 missing `users/{uid}`, and 1 without `users.active`. Do not deploy the new
   rules there until they are confirmed, backfilled, or deleted;
   `scripts/audit-staff-rule-access.mjs` is the mandatory preflight. Production
-  (`burgonomics-prod`) has no staff yet, so nothing is locked out there.
+  (`burgonomics-prod`) had 0 staff on the 2026-12-04 snapshot; the 2026-12-08
+  snapshot records 1 brand owner seeded, so nothing is locked out there.
+  Re-verify read-only before acting:
+  `node scripts/audit-staff-rule-access.mjs --project burgonomics-prod`.
 - **Why deferred:** The rules are correct, but staging data is not yet
   conformant; deploying there would lock those holders out.
 - **Next step / owner:** Ops / backend — run the audit preflight, reconcile the

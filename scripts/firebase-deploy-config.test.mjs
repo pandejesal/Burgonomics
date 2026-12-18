@@ -769,6 +769,10 @@ const RETIRED_CAPABILITY_DOCS = [
   "references/ui_ux_spec.md",
   "references/rbac.md",
   "references/petpooja_pos.md",
+  // W14-R7-F08: the store-submission Data Safety/processor lists still named
+  // Porter as a live courier/processor after its 2026-10-22 retirement. The
+  // guide is paste-ready operator copy, so retired names must stay labelled.
+  "STORE_SUBMISSION_GUIDE.md",
 ];
 const RETIREMENT_NOTE = /\b(retired|retirement|decommission\w*|no longer|legacy|historical|not part of|replaced by|sunset)\b/i;
 
@@ -2320,5 +2324,359 @@ test("REGRESSION: a phantom packages/ entry in the AGENTS.md tree fails", () => 
   assert.ok(problems.some((p) => /names packages, which does not exist/.test(p)), problems.join("\n"));
   // The current tree (shared/ only) is clean.
   assert.deepEqual(agentsTreeProblems(readFileSync(path.join(ROOT, "AGENTS.md"), "utf8"), ROOT), []);
+});
+
+// --- Wave 14 root document truth ---------------------------------------------
+//
+// Guards for W14-R7-F01/F02/F04/F05/F06/F09/F11/F12/F13/F14/F15. Each one pins
+// a fact that had already rotted once in the docs, so the next edit fails the
+// root suite instead of silently re-introducing the stale claim.
+
+/**
+ * The operator markdown set for path/command truth: every shipped root doc
+ * (local-only excluded), docs/**, references/**, the tracked _archive/**,
+ * the stage contracts and the functions entrypoints. Archive records are
+ * historical, but they still ship in the repository and must not embed a
+ * developer-machine path; pasted terminal output is normalized to `<repo>`.
+ */
+function operatorMarkdown(root) {
+  const files = shippedMarkdown(root);
+  files.push(...stageContextDocs(root));
+  for (const rel of ["functions/README.md", "functions/AGENTS.md"]) {
+    if (existsSync(path.join(root, rel))) files.push(rel);
+  }
+  return [...new Set(files)].sort();
+}
+
+/**
+ * W14-R7-F09: absolute developer-machine paths (`C:\Users\DELL\...`) in a
+ * shipped doc are broken for every other operator and leak the build machine's
+ * layout. Repo-relative paths are the only accepted form.
+ */
+const ABSOLUTE_USER_PATH = /\b[A-Za-z]:[\\/](?:Users|Documents and Settings)[\\/][^\\/\s`"')]+/;
+
+test("operator markdown carries no absolute developer-machine paths", () => {
+  const files = operatorMarkdown(ROOT);
+  assert.ok(files.length >= 20, `expected the operator markdown set, found ${files.length}`);
+  const problems = [];
+  for (const rel of files) {
+    readFileSync(path.join(ROOT, rel), "utf8")
+      .split(/\r?\n/)
+      .forEach((line, index) => {
+        if (ABSOLUTE_USER_PATH.test(line)) {
+          problems.push(`${rel}:${index + 1} absolute developer path: ${line.trim().slice(0, 140)}`);
+        }
+      });
+  }
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+test("REGRESSION: an absolute C:\\Users path in an operator doc fails", () => {
+  assert.match("cd C:\\Users\\DELL\\Desktop\\Burgonomics\\functions", ABSOLUTE_USER_PATH);
+  assert.doesNotMatch("cd functions", ABSOLUTE_USER_PATH);
+});
+
+/**
+ * W14-R7-F03: the stage Verify sections prescribed a production customer build
+ * (`build:mobile`) and a partner `build` that skipped the boot budget and the
+ * native/Python lanes. Stage 05 is the canonical template: staging build +
+ * budget for the customer app, the full partner web job + budget. Stage 13 is a
+ * historical rehearsal record: its 2026-10-23 command block stays as history,
+ * but its Gate Status lines must still point at the canonical gate.
+ */
+const STAGE_GATE_MARKERS = [
+  "build:mobile:staging --prefix burgonomics-foundation-core",
+  "test:budget:mobile --prefix burgonomics-foundation-core",
+  "build:staging --prefix burgonomics-partner",
+  "check:budget --prefix burgonomics-partner",
+];
+
+function stageProductionBuildProblems(name, text) {
+  const problems = [];
+  const historicalRecord = name.includes("13_production_rehearsal");
+  text.split(/\r?\n/).forEach((line, index) => {
+    if (historicalRecord) return;
+    if (/npm run build:mobile(?!:staging)/.test(line)) {
+      problems.push(`${name}:${index + 1} prescribes a production customer build in a gate: ${line.trim().slice(0, 140)}`);
+    }
+    if (/npm run build(?!:)\b/.test(line) && /burgonomics-partner/.test(line)) {
+      problems.push(`${name}:${index + 1} prescribes a production partner build in a gate: ${line.trim().slice(0, 140)}`);
+    }
+  });
+  for (const marker of STAGE_GATE_MARKERS) {
+    if (!text.includes(marker)) problems.push(`${name}: gate is missing ${marker}`);
+  }
+  return problems;
+}
+
+test("stage contracts prescribe the staging+budget package gate, never a production build", () => {
+  const docs = stageContextDocs(ROOT);
+  assert.ok(docs.length >= 13, `expected every stage CONTEXT.md, found ${docs.length}`);
+  const problems = docs.flatMap((doc) => stageProductionBuildProblems(doc, readFileSync(path.join(ROOT, doc), "utf8")));
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+test("REGRESSION: a production build variant in a stage gate fails", () => {
+  const stale = [
+    "npm run build:mobile --prefix burgonomics-foundation-core",
+    "npm run build --prefix burgonomics-partner",
+  ].join("\n");
+  const problems = stageProductionBuildProblems("stages/01_project_setup/CONTEXT.md", stale);
+  assert.ok(problems.some((p) => /production customer build/.test(p)), problems.join("\n"));
+  assert.ok(problems.some((p) => /production partner build/.test(p)), problems.join("\n"));
+});
+
+/**
+ * W14-R7-F02: rbac.md, firebase_security.md and functions/README.md described
+ * the API as claim-first ("token-first", "always passes") with stale line
+ * numbers. The middleware is registry-first: `admins/{uid}` is the sole role
+ * and scope authority, a missing row denies unless ALLOW_LEGACY_CLAIM_ADMIN
+ * (bootstrap only) is set.
+ */
+const RBAC_API_DOCS = ["references/rbac.md", "references/firebase_security.md", "functions/README.md"];
+
+function claimFirstRbacProblems(name, text) {
+  const problems = [];
+  text.split(/\r?\n/).forEach((line, index) => {
+    if (/\btoken[- ]first\b|\balways passes\b/i.test(line)) {
+      problems.push(`${name}:${index + 1} stale claim-first RBAC wording: ${line.trim().slice(0, 140)}`);
+      return;
+    }
+    // `claim-first idempotency` on the Razorpay webhook row is a different
+    // concept (webhook replay claim), not role admission.
+    if (/\bclaim[- ]first\b/i.test(line) && !/idempoten/i.test(line)) {
+      problems.push(`${name}:${index + 1} stale claim-first RBAC wording: ${line.trim().slice(0, 140)}`);
+    }
+  });
+  return problems;
+}
+
+test("API RBAC docs describe the registry-first middleware", () => {
+  const problems = RBAC_API_DOCS.flatMap((doc) =>
+    claimFirstRbacProblems(doc, readFileSync(path.join(ROOT, doc), "utf8")),
+  );
+  assert.deepEqual(problems, [], problems.join("\n"));
+
+  const rbac = readFileSync(path.join(ROOT, "references/rbac.md"), "utf8");
+  assert.match(rbac, /admins\/\{uid\}`? is the sole role and scope authority/);
+  assert.match(rbac, /ALLOW_LEGACY_CLAIM_ADMIN/);
+
+  const security = readFileSync(path.join(ROOT, "references/firebase_security.md"), "utf8");
+  assert.match(security, /registry-first/i);
+  assert.match(security, /ALLOW_LEGACY_CLAIM_ADMIN/);
+
+  const readme = readFileSync(path.join(ROOT, "functions/README.md"), "utf8");
+  assert.match(readme, /admins\/\{uid\}`? is the sole role and scope authority/);
+  assert.match(readme, /ALLOW_LEGACY_CLAIM_ADMIN/);
+});
+
+test("REGRESSION: claim-first RBAC wording fails while webhook claim-first idempotency stays legal", () => {
+  assert.equal(claimFirstRbacProblems("fixture.md", "requireRole is claim-first admission.").length, 1);
+  assert.equal(claimFirstRbacProblems("fixture.md", "The brand claim always passes.").length, 1);
+  assert.deepEqual(claimFirstRbacProblems("fixture.md", "the webhook uses claim-first idempotency"), []);
+});
+
+/**
+ * W14-R7-F04: backend_upgrade_spec.md still documented the retired Petpooja
+ * `GET /get_menu` + `branches/{id}/menu` shape, a `capacitor-razorpay`
+ * dependency, old FCM topics, Node.js 20 and a root-wide `npx tsc --noEmit`.
+ * The current facts live in functions/src (env.ts, brandCommission.ts,
+ * topics.ts), functions/package.json and the package gates.
+ */
+const BACKEND_SPEC_DOC = "references/backend_upgrade_spec.md";
+
+function backendSpecProblems(text) {
+  const problems = [];
+  text.split(/\r?\n/).forEach((line, index) => {
+    const at = `${BACKEND_SPEC_DOC}:${index + 1}`;
+    if (/qle1yy2ydc[^\s`)]*\/V1\/get_menu|\bGET \/get_menu\b/.test(line) && !/no longer|historical|superseded/i.test(line)) {
+      problems.push(`${at} stale Petpooja menu endpoint: ${line.trim().slice(0, 140)}`);
+    }
+    if (/capacitor-razorpay/i.test(line) && !/\bnot\b|\bno\b|retired|historical/i.test(line)) {
+      problems.push(`${at} claims a capacitor-razorpay dependency: ${line.trim().slice(0, 140)}`);
+    }
+    if (/\bNode\.js 20\b/.test(line)) {
+      problems.push(`${at} stale Node.js 20 runtime: ${line.trim().slice(0, 140)}`);
+    }
+    if (/\bnpx tsc --noEmit\b/.test(line) && /burgonomics-foundation-core|burgonomics-partner/.test(line)) {
+      problems.push(`${at} prescribes a root-wide tsc gate: ${line.trim().slice(0, 140)}`);
+    }
+    if (/\border_\{id\}|\bsupport_ticket_\{ticketId\}/.test(line) && !/historical|no longer/i.test(line)) {
+      problems.push(`${at} stale FCM topic: ${line.trim().slice(0, 140)}`);
+    }
+    if (/brandCommissionForNetFood\(netFoodPaise\)/.test(line)) {
+      problems.push(`${at} uses the legacy GST-inclusive commission helper: ${line.trim().slice(0, 140)}`);
+    }
+  });
+  return problems;
+}
+
+test("the backend spec names only current Petpooja, commission, FCM, Node and gate contracts", () => {
+  const text = readFileSync(path.join(ROOT, BACKEND_SPEC_DOC), "utf8");
+  assert.deepEqual(backendSpecProblems(text), [], backendSpecProblems(text).join("\n"));
+  assert.match(text, /brandCommissionForPreGstNetFood/);
+  assert.match(text, /brandCommissionForTotalNetFood/);
+  assert.match(text, /mapped_restaurant_menus/);
+});
+
+/**
+ * W14-R7-F01: the payout docs said no automated payout rail exists. The
+ * RazorpayX worker exists behind disabled-by-default, fail-closed flags; the
+ * docs must say so (and link functions/ASSUMPTIONS.md), never claim the rail
+ * is absent.
+ */
+const PAYOUT_DOCS = ["PRODUCTION_RUNBOOK.md", "references/backend_upgrade_spec.md", "PRODUCTION_LAUNCH_INPUTS.md"];
+const PAYOUT_ABSOLUTE = /no (?:automatic )?payout rail|no money moves automatically|there is no payout rail|does not move money|move no money/i;
+const PAYOUT_QUALIFIER = /\bdefault\b|\bdisabled\b|\bunless\b|when enabled|behind/i;
+
+function payoutClaimProblems(name, text) {
+  const problems = [];
+  const lines = text.split(/\r?\n/);
+  lines.forEach((line, index) => {
+    if (!PAYOUT_ABSOLUTE.test(line)) return;
+    const context = lines.slice(Math.max(0, index - 2), index + 3).join(" ");
+    if (!PAYOUT_QUALIFIER.test(context)) {
+      problems.push(`${name}:${index + 1} claims no payout rail exists: ${line.trim().slice(0, 140)}`);
+    }
+  });
+  return problems;
+}
+
+test("payout docs say no rail is live by default instead of claiming none exists", () => {
+  for (const doc of PAYOUT_DOCS) {
+    const text = readFileSync(path.join(ROOT, doc), "utf8");
+    assert.deepEqual(payoutClaimProblems(doc, text), [], payoutClaimProblems(doc, text).join("\n"));
+    assert.match(text, /RAZORPAYX_PAYOUTS_ENABLED/, `${doc}: must name the payout flag`);
+    assert.match(text, /functions\/ASSUMPTIONS\.md/, `${doc}: must link the payout assumptions`);
+  }
+});
+
+test("REGRESSION: an unqualified 'no payout rail' claim fails the payout guard", () => {
+  assert.equal(payoutClaimProblems("fixture.md", "- There is no payout rail; markPaid only records a reference.").length, 1);
+  assert.deepEqual(
+    payoutClaimProblems("fixture.md", "- No payout rail is live by default; the RazorpayX worker is disabled unless enabled."),
+    [],
+  );
+});
+
+/**
+ * W14-R7-F06: image_storage.md advertised Storage object layouts
+ * (`products/`, `categories/`, `banners/`, `avatars/`, `tickets/`) that
+ * storage.rules denies. Only support-evidence/{uid}/{ticketRef}/{file} is
+ * allowed; catalogue imagery is served as static hosting assets.
+ */
+const HISTORICAL_OBJECT_PATH = /(?:products|categories|banners|avatars|tickets)\/\{[A-Za-z]+\}/;
+
+test("the image-storage reference matches the deployed storage rules", () => {
+  const rules = readFileSync(path.join(ROOT, "storage.rules"), "utf8");
+  assert.match(rules, /match \/support-evidence\/\{uid\}\/\{ticketRef\}\/\{file\}/);
+
+  const doc = readFileSync(path.join(ROOT, "references/image_storage.md"), "utf8");
+  assert.match(doc, /support-evidence\/\{uid\}\/\{ticketRef\}\/\{file\}/);
+  doc.split(/\r?\n/).forEach((line, index) => {
+    if (!HISTORICAL_OBJECT_PATH.test(line)) return;
+    assert.match(
+      line,
+      /historical|not in use|superseded|denied/i,
+      `references/image_storage.md:${index + 1} advertises a Storage path the rules deny: ${line.trim().slice(0, 140)}`,
+    );
+  });
+
+  const strategy = readFileSync(path.join(ROOT, "_config/deployment_strategy.md"), "utf8");
+  assert.match(strategy, /support-evidence\/\{uid\}\/\{ticketRef\}\/\{file\}/);
+  assert.doesNotMatch(strategy, /support-evidence\/<uid>\//, "the truncated ticket-evidence path is back");
+});
+
+/**
+ * W14-R7-F11: `_config/deployment_strategy.md` and `references/ui_ux_spec.md`
+ * listed bare `npm run build` / `npm run build:mobile` / `npx tsc` / `npx
+ * vitest` commands, which cannot run at the root (no root tsconfig or build).
+ * Every command must be pinned with `--prefix` and use the staging+budget mode.
+ */
+const PINNED_BUILD_DOCS = ["_config/deployment_strategy.md", "references/ui_ux_spec.md"];
+
+function unpinnedBuildProblems(name, text) {
+  const problems = [];
+  text.split(/\r?\n/).forEach((line, index) => {
+    const at = `${name}:${index + 1}`;
+    if (/npx (?:tsc|vitest)\b/.test(line)) {
+      problems.push(`${at} unpinned root tsc/vitest command: ${line.trim().slice(0, 140)}`);
+    }
+    if (/npm run build(?!:)(?:\s|$)/.test(line) && !/--prefix/.test(line)) {
+      problems.push(`${at} unpinned production build: ${line.trim().slice(0, 140)}`);
+    }
+    if (/npm run build:mobile(?!:staging)/.test(line) && !/--prefix/.test(line)) {
+      problems.push(`${at} unpinned production mobile build: ${line.trim().slice(0, 140)}`);
+    }
+  });
+  return problems;
+}
+
+test("build-command docs pin a package prefix and the staging+budget mode", () => {
+  for (const doc of PINNED_BUILD_DOCS) {
+    const text = readFileSync(path.join(ROOT, doc), "utf8");
+    assert.deepEqual(unpinnedBuildProblems(doc, text), [], unpinnedBuildProblems(doc, text).join("\n"));
+    assert.match(text, /build:staging --prefix burgonomics-partner/);
+    assert.match(text, /build:mobile:staging --prefix burgonomics-foundation-core/);
+  }
+});
+
+test("REGRESSION: a bare root build command fails the pinned-command guard", () => {
+  const problems = unpinnedBuildProblems("fixture.md", ["npx tsc --noEmit", "npm run build", "npm run build:mobile"].join("\n"));
+  assert.equal(problems.length, 3, problems.join("\n"));
+});
+
+/**
+ * W14-R7-F05/F12/F13/F14/F15: the remaining single-line truth fixes. The
+ * shared tree comment says the schemas are not runtime-imported; the backup doc
+ * marks its Admin SDK snippet illustrative; the residual snapshot is dated; the
+ * fix-status heads/counts are labelled as a dated snapshot; and the delivery
+ * webhook table states Shadowfax's static shared secret.
+ */
+test("handover snapshots stay dated and illustrative paths are not claimed as shipped", () => {
+  const fixStatus = readFileSync(path.join(ROOT, "FIX_STATUS_2026-12-08.md"), "utf8");
+  assert.match(fixStatus, /2026-12-10 snapshot/);
+  assert.match(fixStatus, /superseded/i);
+  assert.match(fixStatus, /not a standing claim/);
+
+  const residuals = readFileSync(path.join(ROOT, "references/accepted-residuals.md"), "utf8");
+  assert.doesNotMatch(residuals, /has no staff yet/i);
+  assert.match(residuals, /2026-12-04 snapshot/);
+  assert.match(residuals, /2026-12-08/);
+
+  const backup = readFileSync(path.join(ROOT, "docs/BACKUP_AND_RESTORE.md"), "utf8");
+  for (const line of backup.split(/\r?\n/)) {
+    if (!/export-auth-users\.mjs/.test(line)) continue;
+    assert.match(line, /\bcreate\b|illustrative|not\s+shipped/i, `BACKUP_AND_RESTORE claims the script ships: ${line.trim()}`);
+  }
+
+  const agents = readFileSync(path.join(ROOT, "AGENTS.md"), "utf8");
+  const sharedLine = agents.split(/\r?\n/).find((line) => line.includes("pricing-parity"));
+  assert.ok(sharedLine, "AGENTS.md §1 must comment the shared/ src line");
+  assert.match(sharedLine, /no runtime imports yet/);
+  assert.match(sharedLine, /shared\/tests\/pricing-parity/);
+
+  const routing = readFileSync(path.join(ROOT, "references/delivery_routing.md"), "utf8");
+  const shadowfaxRows = routing
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith("|") && line.includes("/dispatch/webhooks/shadowfax"));
+  assert.ok(shadowfaxRows.length >= 1, "the Shadowfax webhook table row is missing");
+  for (const row of shadowfaxRows) {
+    assert.match(row, /x-shadowfax-signature/, `Shadowfax row must name the header: ${row}`);
+    assert.match(row, /static shared secret/i, `Shadowfax row must state the static shared secret: ${row}`);
+  }
+});
+
+/**
+ * W14-R4: the root AGENTS partner gate listed the web job and the budget but
+ * omitted the native/release node tests and the Python guards that the partner
+ * repo's AGENTS.md and its CI run. They stay one command per line.
+ */
+test("the root AGENTS partner gate lists the native node tests and Python guards", () => {
+  const agents = readFileSync(path.join(ROOT, "AGENTS.md"), "utf8");
+  assert.match(agents, /node --test "scripts\/\*\.test\.cjs" "scripts\/\*\.test\.mjs" "tests\/rules-mirror\.workflow\.test\.mjs"/);
+  assert.match(agents, /python3 -m unittest discover -s scripts -p "test_\*\.py"/);
+  assert.match(agents, /npm run build:staging --prefix burgonomics-partner/);
+  assert.match(agents, /npm run check:budget --prefix burgonomics-partner/);
 });
 

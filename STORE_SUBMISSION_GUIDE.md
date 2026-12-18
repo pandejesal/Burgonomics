@@ -110,7 +110,7 @@ sandbox payment: none of those exist in the app.
 ### A. Customer App (`BURGONOMICS`)
 
 > Copy below matches `STORE_LISTINGS_DRAFT.md` §1 and the owner's 2026-11-20
-> decisions: offers yes, **no loyalty/coins/tiers/points**, prepaid online for
+> decisions: offers yes, **loyalty/coins/tiers/points retired (no)**, prepaid online for
 > delivery with cash only at the counter for takeaway/dine-in, iPhone in scope.
 > Do not reintroduce a removed claim without re-reading §7 of
 > `STORE_LISTINGS_DRAFT.md`.
@@ -200,8 +200,8 @@ sandbox payment: none of those exist in the app.
 
 | Data Type | Collected? | Shared? | Purpose | Ephemeral / Optional? |
 |---|---|---|---|---|
-| **Approximate Location** | Yes | Yes (courier: Porter/Borzo/Shadowfax) | Delivery address detection & nearest branch routing | Required |
-| **Precise Location** | Yes | Yes (courier: Porter/Borzo/Shadowfax) | Pinpoint doorstep delivery drop-off | Optional (User can enter manual address) |
+| **Approximate Location** | Yes | Yes (courier: Borzo/Shadowfax) | Delivery address detection & nearest branch routing | Required |
+| **Precise Location** | Yes | Yes (courier: Borzo/Shadowfax) | Pinpoint doorstep delivery drop-off | Optional (User can enter manual address) |
 | **Name** | Yes | Yes (Petpooja POS + couriers, in order payload only) | Account profile & order receipts | Required |
 | **Email** | Yes | No | Account profile (customer) | Optional |
 | **Phone Number** | Yes | Yes (courier rider + Petpooja order payload) | Phone OTP login & order contact | Required |
@@ -221,7 +221,7 @@ sandbox payment: none of those exist in the app.
   is `https://burgonomics-7faa8.web.app/legal/delete-account`. Confirm the production URL returns 200
   after `deploy-hosting` and enter it in the Google Play Console account-deletion web request URL field;
   do not use the staging URL in a production form.
-- **Third-party processors (privacy-page parity)**: Google/Firebase, Razorpay, Petpooja, Porter, Borzo, Shadowfax.
+- **Third-party processors (privacy-page parity)**: Google/Firebase, Razorpay, Petpooja, Borzo, Shadowfax.
 
 ### Google Play Data Safety Form Responses — Partner app (`com.burgonomics.partner`)
 
@@ -530,7 +530,7 @@ only to `burgonomics-prod`.
 ### 8.6 Carried forward (Phase 2 remainder → Phase 3)
 - **E2E proof sequence** (pending trio creds): direct-POST probe → functions+firestore+auth emulators → seed `branch_secrets/{branchId}.petpoojaStoreId` (canonical; `branches/{id}.petpoojaStoreId` is legacy) → auth-emulator ID token → `POST /petpooja/pushOrder` → then live deploy + live proof → evidence JSON at `references/verification/*-petpooja-save-order.json` (`{generatedAt, verdict, ...}` convention).
 - Android SDK: `emulator` + `system-images;android-34;google_apis;x86_64` install in progress (sdkmanager requires `JAVA_HOME=Android Studio\jbr` — system Java 8 fails with UnsupportedClassVersionError).
-- Blocked-on-user: Petpooja trio, `RAZORPAY_WEBHOOK_SECRET`, Porter triple (see §8.1) — E2E + `BURGONOMICS_ENV=production` flip wait on these.
+- Blocked-on-user: Petpooja trio, `RAZORPAY_WEBHOOK_SECRET` (the old Porter triple is retired 2026-10-22 and no longer needed) — E2E + `BURGONOMICS_ENV=production` flip wait on these.
 
 ## 🌐 9. Phase 3 Execution Log — Legal/Support URLs (2026-10-08)
 
@@ -554,7 +554,7 @@ only to `burgonomics-prod`.
 
 ### 9.2 Shipped (commits `79066c5` + `ced540f` on `main`, pushed)
 - 4 routes added to React SPA: `/privacy`, `/terms`, `/support`, `/partner/support` (`src/components/Legal/{Privacy,Terms,Support}.jsx` + CSS); footer dead `#privacy`/`#terms` anchors → router `<Link>` (+ Support link).
-- Content: Burgonomics Foods Pvt Ltd, 4 contact emails, effective Oct 7 2026, code-grounded data inventory (matches corrected §4), processors list (Google/Firebase, Razorpay, Petpooja, Porter/Borzo/Shadowfax), deletion path, rights; Terms 13-section; Support channels + FAQ. **Zero** forbidden strings (Glassdoors/erowan/Netlify/Slack/creds) — swept source + dist + live.
+- Content: Burgonomics Foods Pvt Ltd, 4 contact emails, effective Oct 7 2026, code-grounded data inventory (matches corrected §4), processors list (Google/Firebase, Razorpay, Petpooja, Porter/Borzo/Shadowfax as published then; Porter is retired since 2026-10-22), deletion path, rights; Terms 13-section; Support channels + FAQ. **Zero** forbidden strings (Glassdoors/erowan/Netlify/Slack/creds) — swept source + dist + live. This is a historical record of that publication, not the current processor list.
 - `index.html`: title `finale` → `Burgonomics | The Smart Choice` + description + theme-color.
 - New `firebase.json` (site `burgonomics-site`, SPA rewrite, cache/security headers) + `.firebaserc` in the website repo — workspace `firebase.json` untouched.
 
@@ -620,4 +620,4 @@ only to `burgonomics-prod`.
 - ✅ **Core `Android Build (Capacitor)` = SUCCESS** (run `37866985230`, 3m46s): fixed signing job decoded `RELEASE_KEYSTORE_BASE64`, sed-guard passed, AAB+APK artifacts uploaded (249/249 MB). **Downloaded CI AAB → keytool signer SHA256 `15:3F:30:0D...` = exact Phase 1 core release-keystore cert** → full secret→runner→signed-AAB chain proven.
 - Pre-existing reds (identical on `main` since Sep 20 — NOT mine, listed for orchestrator): core `CI` job (web typecheck, Firestore-rules suite, android-debug), core `iOS Build` (Xcode 15.4 vs Capacitor 8 SPM — documented in 10.1). Partner run `37866942131`: gitleaks ✅; web ❌ = **TS errors in `src/admin/*` on the remote base** (sibling domain — local ui-sweep likely has newer fixes); android-debug ❌ = `./gradlew: Permission denied` (exec bit lost in repo); iOS-sim ❌ = job runs `cap sync` without a web build. My new jobs already guard all three (chmod + build-before-sync) and correctly **SKIP on push** (dispatch-only) — they cannot run until the workflow files land on default branches (`workflow_dispatch` requires default-branch presence).
 - 🟠 **Size defect (relay)**: AAB = 249 MB uncompressed 260 MB — dominated by `base/assets/public/images/menu/*.jpg` (single photos up to **14 MB**; menu images ≈ 210 MB total). Risks Play's base-AAB upload cap (~200 MB initial) and blows past Apple's 200 MB cellular threshold. Fix = squash menu JPGs (target <500 KB each → AAB ≈ 20-30 MB). Web assets = sibling/orchestrator content lane — reported, not edited.
-- **Petpooja E2E prep (from the two PDFs, 2026-10-09)**: public IP to whitelist = **103.250.137.67** (laptop egress; dashboard + sandbox API IP-locked). Tokens trio = sandbox dashboard **Configuration** tab (email-sent dashboard login = the creds already in `functions/.env`). `restID` = `PETPOOJA_SANDBOX_MAPPING_CODE=31z58ciw0h`. **Sandbox save_order endpoint differs**: `https://qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com/V1/save_order` (guide) vs our `PETPOOJA_ORDER_URL=developerapi.petpooja.com/V1/save_order` — probe both in §8.6 step 1. ⚠️ Open question for Petpooja: are API calls IP-locked too (only laptop whitelisted)? Live calls egress from **GCP Cloud Functions**, not this laptop — need GCP egress whitelisted (or Cloud NAT static IP) before live E2E passes.
+- **Petpooja E2E prep (from the two PDFs, 2026-10-09)**: public IP to whitelist = **103.250.137.67** (laptop egress; dashboard + sandbox API IP-locked). ⚠️ Historical: that laptop IP was for sandbox dashboard access at the time, and the production server's static egress is **34.180.60.7** (Cloud NAT; whitelist that for live calls, see `client-handover/PETPOOJA_WHITELIST_EMAIL.md`). Tokens trio = sandbox dashboard **Configuration** tab (email-sent dashboard login = the creds already in `functions/.env`). `restID` = `PETPOOJA_SANDBOX_MAPPING_CODE=31z58ciw0h`. **Sandbox save_order endpoint differs**: `https://qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com/V1/save_order` (guide) vs our `PETPOOJA_ORDER_URL=developerapi.petpooja.com/V1/save_order` — probe both in §8.6 step 1. ⚠️ Open question for Petpooja: are API calls IP-locked too (only laptop whitelisted)? Live calls egress from **GCP Cloud Functions**, not this laptop — need GCP egress whitelisted (or Cloud NAT static IP) before live E2E passes.

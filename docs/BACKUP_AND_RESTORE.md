@@ -69,7 +69,9 @@ Never restore into production. Use a scratch project.
 Firestore exports do **not** include Firebase Auth identities. Export them separately with the Admin SDK:
 
 ```js
-// scripts/export-auth-users.mjs (run with GOOGLE_APPLICATION_CREDENTIALS set)
+// Create scripts/export-auth-users.mjs with this content, then run it with
+// GOOGLE_APPLICATION_CREDENTIALS set (the script is illustrative and is not
+// shipped in this repository):
 import { initializeApp, cert } from "firebase-admin/app";
 import { getAuth } from "firebase-admin/auth";
 import { writeFileSync } from "node:fs";

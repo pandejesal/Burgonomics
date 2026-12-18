@@ -46,7 +46,7 @@ restaurant in-house riders are the live delivery paths.
    - Enforces `auth.verifyIdToken(token, true)` with `checkRevoked: true` to prevent usage of revoked tokens.
 2. **Role-Based Access Control (`requireRole`)**:
    - Enforces the canonical app-user claim roles: `brand_owner`, `developer`, `support`, `regional_manager`, `branch_owner`, `branch_staff`, `driver`, `customer` (assign-time aliases such as `branch_manager`, `cashier`, `kitchen_staff` normalize to these; they are not stored as claims).
-   - Verifies claims from token or validates against the Firestore `admins` collection.
+   - Registry-first: `admins/{uid}` is the sole role and scope authority. A missing registry row denies unless the one-time `ALLOW_LEGACY_CLAIM_ADMIN` bootstrap is enabled, and every admission passes `isAccountActive` (`403 ACCOUNT_SUSPENDED`). The token claim is not a privilege grant.
 3. **Webhook Verification (`verifyPetpoojaAuth`)**:
    - Authenticates Petpooja POS webhook tokens and headers before ingesting orders or stock updates.
 4. **Token Invalidation on Role Changes**:

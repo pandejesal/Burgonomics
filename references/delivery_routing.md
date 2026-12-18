@@ -144,7 +144,7 @@ deliveryStatus: existing union (manual lane does NOT flip it — dispatchStatus 
 | `POST /dispatch/porter-manual` | staff (roles) | Paste Porter order id + tracking URL |
 | `POST /dispatch/cancel` | staff (roles) | Porter → `cancelPorterBooking`; Borzo/Shadowfax → local release (`rider_cancelled` + `needsRebook`, `dispatchProviderCancel: "manual-required"` — no documented provider cancel API) |
 | `POST /dispatch/webhooks/borzo` | HMAC | Borzo lifecycle events |
-| `POST /dispatch/webhooks/shadowfax` | HMAC | Shadowfax lifecycle events |
+| `POST /dispatch/webhooks/shadowfax` | static shared secret in `x-shadowfax-signature` (a body HMAC in the same header is also accepted) | Shadowfax lifecycle events |
 | `POST /porter/quote \| book \| rebook \| webhook` | optionalAuth (quote) · staff (book, rebook) · HMAC (webhook) | **Back-compat**: quote and webhook unchanged; `book`/`rebook` return **409 `PORTER_RETIRED`** unless `PORTER_ENABLED=true`. Existing Porter tests keep passing because they opt in explicitly. |
 
 ---

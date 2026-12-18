@@ -7,8 +7,8 @@
 
 | Part | Path | Deploy target | Gate |
 |---|---|---|---|
-| Delivery / Customer app | `burgonomics-foundation-core/` | Firebase Hosting `burgonomics-app` → `dist/mobile` | `npm test --prefix burgonomics-foundation-core`, then `npm run build:mobile --prefix burgonomics-foundation-core` (one command per line; no `&&`) |
-| Partner / POS Ops app | `burgonomics-partner/` | Firebase Hosting `burgonomics-partner` → `dist` | Full `web` job of the partner repo's `.github/workflows/ci.yml`: `typecheck`, `typecheck:config`, `typecheck:test-harness`, `typecheck:new-tests`, `lint`, `test`, `build`, each as `npm run <script> --prefix burgonomics-partner`. `typecheck && build` alone is **not** the gate. |
+| Delivery / Customer app | `burgonomics-foundation-core/` | Firebase Hosting `burgonomics-app` → `dist/mobile` | `npm test --prefix burgonomics-foundation-core`, then `npm run build:mobile:staging --prefix burgonomics-foundation-core` and `npm run test:budget:mobile --prefix burgonomics-foundation-core` (staging build + boot budget; a production build is fail-closed; one command per line, no `&&`) |
+| Partner / POS Ops app | `burgonomics-partner/` | Firebase Hosting `burgonomics-partner` → `dist` | Full `web` job of the partner repo's `.github/workflows/ci.yml`: `typecheck`, `typecheck:config`, `typecheck:test-harness`, `typecheck:new-tests`, `lint`, `test`, `build:staging`, then `check:budget`, each as `npm run <script> --prefix burgonomics-partner`; the native/release node tests and Python guards are in `burgonomics-partner/AGENTS.md` and run from that directory. `typecheck && build` alone is **not** the gate. |
 | Backend API + schedulers | `functions/` | Cloud Functions `asia-south1`, `api` entrypoint | `npm test --prefix functions`, then `npm run build --prefix functions` |
 | DB + rules | `firestore.rules`, `firestore.indexes.json` | `firebase deploy --config firebase.json --project burgonomics-prod --only firestore` | — |
 | Hosting assets (both apps) | app repos `dist/mobile` + `dist` | `.github/workflows/deploy-hosting.yml` (`--only hosting`) | AASA/assetlinks validator (fail closed) |
@@ -143,7 +143,11 @@ fee on the refunded amount). The counter commission is settled through the same
 statement; if it exceeds the online payable the branch owes the balance. Cash
 and counter-UPI food money otherwise stays at the outlet. The flat monthly fee
 was retired 2026-11-30, and
-per-order Razorpay Route transfers are retired: **no money moves automatically**.
+per-order Razorpay Route transfers are retired. **No payout rail is live by
+default**: the RazorpayX payout worker (`functions/src/modules/payouts/*`, with
+the `monthlyBranchPayouts` scheduler) exists behind `RAZORPAYX_PAYOUTS_ENABLED`
+and `RAZORPAYX_PAYOUT_SCHEDULER_ENABLED`, both default `false` and fail-closed
+(see `functions/ASSUMPTIONS.md` §"Automated RazorpayX Franchise Payouts").
 
 Month-end flow:
 
@@ -154,10 +158,15 @@ Month-end flow:
    incomplete scans and unmatched captures must be resolved first.
 3. **Record payout reference** — call `POST /settlements/markPaid` with the
    bank transfer reference and date. The `settlement_payments` ledger records
-   the payout; it does not initiate one.
-4. **Franchise paid** — the manual bank transfer to the franchise's bank
-   details is the actual payment; the ledger entry and the statement move no
-   money and there is no payout rail in the app.
+   the payout; it does not initiate one unless the RazorpayX payout worker is
+   explicitly enabled.
+4. **Franchise paid** — with the payout worker disabled (the default), the
+   manual bank transfer to the franchise's bank details is the actual payment;
+   the ledger entry and the statement move no money. `POST /settlements/payout`
+   and the `monthlyBranchPayouts` scheduler can disburse a statement only when
+   the owner enables `RAZORPAYX_PAYOUTS_ENABLED` /
+   `RAZORPAYX_PAYOUT_SCHEDULER_ENABLED` and configures the RazorpayX secrets
+   (`functions/ASSUMPTIONS.md`).
 
 The full calculation and supersession notes are in
 `references/backend_upgrade_spec.md` §3.1 and `functions/ASSUMPTIONS.md`.

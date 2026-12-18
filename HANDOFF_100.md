@@ -1,7 +1,7 @@
 # HANDOFF_100 — Burgonomics continuous edge-case loop
 
 Started 2026-09-10. Sustained audit-and-fix loop over the Burgonomics monorepo
-(`C:\Users\DELL\Desktop\Burgonomics`, Firebase `burgonomics-7faa8`, `asia-south1`).
+(the workspace root, Firebase `burgonomics-7faa8`, `asia-south1`).
 Each wakeup: re-check fresh, fix what meets the bar, append an entry below.
 
 ## Baseline (prior 12-loop campaign, all green, report pushed)

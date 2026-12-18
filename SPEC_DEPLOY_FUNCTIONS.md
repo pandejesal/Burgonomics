@@ -35,13 +35,13 @@ Two Firebase projects exist and are never interchangeable: **`burgonomics-prod`*
 
 ## Deployment Commands
 ```bash
-# 1. Prepare environment
-cd C:\Users\DELL\Desktop\Burgonomics\functions
+# 1. Prepare environment (from the repository root)
+cd functions
 cp .env.example .env
 # Edit .env with REAL keys from KEYS_REQUEST_FOR_BURGONOMICS.md
 
 # 2. Deploy Firestore rules + indexes (explicit production project/config; never rely on .firebaserc default)
-cd C:\Users\DELL\Desktop\Burgonomics
+cd ..
 firebase deploy --config firebase.json --project burgonomics-prod --only firestore
 
 # 3. Deploy Functions (requires real keys - assertProductionKeys blocks mock)

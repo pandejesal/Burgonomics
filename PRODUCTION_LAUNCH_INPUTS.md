@@ -454,8 +454,11 @@ closed; I will not bypass that guard.
     5% pre-GST food commission, 18% GST on that commission, the customer-paid
     courier fee, the 2.36% gateway fee confirmed by Aditya Dave 2026-12-07, and
     the separate 5% + GST cash commission. The flat monthly fee and per-order
-    Razorpay Route transfers were retired 2026-11-30;
-    `settlement_payments` only records a payout
+    Razorpay Route transfers were retired 2026-11-30. No payout rail is live by
+    default: the RazorpayX payout worker exists behind disabled-by-default,
+    fail-closed flags (`RAZORPAYX_PAYOUTS_ENABLED` /
+    `RAZORPAYX_PAYOUT_SCHEDULER_ENABLED`, see `functions/ASSUMPTIONS.md`), and
+    with it disabled `settlement_payments` only records a payout
     reference, it does not move money. Store the details through a secure
     owner-controlled channel, not in chat or app code.
 14. **Commercial model confirmed by Aditya Dave 2026-12-07**: the owner decided

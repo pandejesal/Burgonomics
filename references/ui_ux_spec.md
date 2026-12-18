@@ -357,18 +357,20 @@ Fixed 4-tab bar (La Pino'z style):
 
 ## 5. 🧪 Verification & Acceptance Quality Gates
 
-Before any UI/UX milestone is marked complete, all of the following commands must execute cleanly with zero errors:
+Before any UI/UX milestone is marked complete, all of the following commands must execute cleanly with zero errors. Run them from the repository root; each package owns its command (there is no root `tsconfig.json`):
 
 ```bash
-# 1. Type check
-npx tsc --noEmit
+# 1. Type check (Partner app; the Customer app typechecks inside its own gate)
+npm run typecheck --prefix burgonomics-partner
 
-# 2. Unit & Integration test suite
-npx vitest run
+# 2. Unit & integration test suites
+npm test --prefix burgonomics-foundation-core
+npm test --prefix burgonomics-partner
 
-# 3. Web build
-npm run build
+# 3. Web build in STAGING mode (a production build is fail-closed and needs live release env)
+npm run build:staging --prefix burgonomics-partner
 
-# 4. Mobile Capacitor build
-npm run build:mobile
+# 4. Mobile Capacitor build (staging) + boot budget
+npm run build:mobile:staging --prefix burgonomics-foundation-core
+npm run test:budget:mobile --prefix burgonomics-foundation-core
 ```

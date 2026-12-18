@@ -178,7 +178,7 @@ Petpooja support: use the vendor's account-manager / partner support channel (co
 - [ ] `tax_details[]` with `restaurant_liable_amt`.
 - [ ] `order_type` mapped correctly from fulfillment mode: delivery=`H`, takeaway/parcel=`P`, dine-in=`D`.
 - [ ] `payment_type` mapped from payment method: online→`ONLINE`, COD→`COD`.
-- [ ] `enable_delivery` = `1` for restaurant rider / `0` for third-party (Porter/Borzo/Shadowfax).
+- [ ] `enable_delivery` = `1` for restaurant rider / `0` for third-party (Borzo/Shadowfax; the Porter adapter is retired).
 
 ---
 

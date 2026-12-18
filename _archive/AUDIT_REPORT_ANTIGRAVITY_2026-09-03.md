@@ -322,7 +322,7 @@ A comprehensive architectural, integration, security, build configuration, and s
 > burgonomics-functions@1.0.0 test
 > vitest run
 
- RUN  v1.6.1 C:/Users/DELL/Desktop/Burgonomics/functions
+ RUN  v1.6.1 <repo>/functions
 
  ✓ tests/auth.guestMigration.test.ts  (8 tests) 46ms
  ✓ tests/porter.service.test.ts  (12 tests) 58ms
@@ -356,7 +356,7 @@ A comprehensive architectural, integration, security, build configuration, and s
 > burgonomics-partner@0.0.0 test
 > vitest run
 
- RUN  v4.1.11 C:/Users/DELL/Desktop/Burgonomics/burgonomics-partner
+ RUN  v4.1.11 <repo>/burgonomics-partner
 
  Test Files  22 passed (22)
       Tests  118 passed (118)
@@ -384,7 +384,7 @@ dist/assets/admin-analytics-DhGFbH5-.js   1,283.98 kB
 > burgonomics@1.0.0 test
 > vitest run --exclude 'tests/rules/**'
 
- RUN  v4.1.10 C:/Users/DELL/Desktop/Burgonomics/burgonomics-foundation-core
+ RUN  v4.1.10 <repo>/burgonomics-foundation-core
 
  Test Files  33 passed (33)
       Tests  200 passed (200)

@@ -65,9 +65,13 @@ change carry no `pricing.taxModel` and keep the old GST-inclusive treatment.
    customer-paid courier fee; the remainder is the net payable to the franchise.
    The month-end statement is the payout instruction. `settlement_payments`
    records a payment reference and date when “mark as paid” is used, but moves
-   no money; there is no automatic per-order Razorpay Route transfer and no
-   automatic payout. Route activation and linked-account KYC are retired. The
-   franchise's bank details are needed for the manual payout.
+   no money itself; there is no automatic per-order Razorpay Route transfer
+   (retired). The automated RazorpayX payout worker described below exists
+   behind disabled-by-default flags (`RAZORPAYX_PAYOUTS_ENABLED` /
+   `RAZORPAYX_PAYOUT_SCHEDULER_ENABLED`, fail-closed) and is NOT live unless
+   the owner explicitly configures and enables it; the default path remains the
+   manual payout using the franchise's bank details. Route activation and
+   linked-account KYC are retired.
 9. **Rounding** — each order's courier-fee share and pre-GST commission base are
    summed exactly over the month and rounded **once** at the statement total
    (round-of-sum, not sum-of-rounded). The per-order `pricing.split` stays

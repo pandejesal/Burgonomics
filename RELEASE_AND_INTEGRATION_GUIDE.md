@@ -96,7 +96,7 @@ stock-push keys live in `functions/.env.example` (single source of truth).
 Production REFUSES the dev hosts: the Petpooja URLs must be the live merchant
 endpoints issued for this account, and `PETPOOJA_CANCEL_URL` is required
 whenever the bridge is on.
-*In Firestore: set the branch's Petpooja **menu-sharing code** at `branch_secrets/{branchId}.petpoojaStoreId` (read first by KOT push, menu sync and 86ing; legacy fallback `branches/{branchId}.petpoojaStoreId`). A nested `petpooja.restId` is not read anywhere and will fail closed ("no linked Petpooja outlet").*
+*In Firestore: set the branch's Petpooja **menu-sharing code** at `branch_secrets/{branchId}.petpoojaStoreId` (read first by KOT push, menu sync and 86ing; the legacy fallback `branches/{branchId}.petpoojaStoreId` is never read under `BRANCH_SECRETS_STRICT=true` (production)). A nested `petpooja.restId` is not read anywhere and will fail closed ("no linked Petpooja outlet").*
 
 ---
 
@@ -179,15 +179,15 @@ chmod +x mac-build.sh
 
 ### Compilation Commands (Windows / macOS / Linux)
 ```powershell
-# 1. Customer App (.aab)
-cd c:\Users\DELL\Desktop\Burgonomics\burgonomics-foundation-core
+# 1. Customer App (.aab) - run from the workspace root
+cd burgonomics-foundation-core
 npm run build:mobile
 npx cap sync android
 cd android
 ./gradlew bundleRelease
 
 # 2. Partner POS App (.aab)
-cd c:\Users\DELL\Desktop\Burgonomics\burgonomics-partner
+cd ../../burgonomics-partner
 npm run build:mobile
 npx cap sync android
 cd android

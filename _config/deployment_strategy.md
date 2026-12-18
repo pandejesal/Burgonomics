@@ -8,15 +8,16 @@
 
 Both Customer (`burgonomics-foundation-core`) and Partner (`burgonomics-partner`) applications target native mobile App Store and Play Store releases via Capacitor.
 
-### Build Verification Commands
+### Build Verification Commands (run from each app repo, or pin with `--prefix <app>`)
 ```bash
-# 1. Web production build
-npm run build
+# 1. Web build in STAGING mode (a production build is fail-closed and needs live release env)
+npm run build:staging --prefix burgonomics-partner
 
-# 2. Mobile Capacitor bundle build
-npm run build:mobile
+# 2. Mobile Capacitor bundle (staging) + boot budget
+npm run build:mobile:staging --prefix burgonomics-foundation-core
+npm run test:budget:mobile --prefix burgonomics-foundation-core
 
-# 3. Sync web assets to native projects
+# 3. Sync web assets to native projects (from the app repo directory, after its build)
 npx cap sync
 ```
 
@@ -26,7 +27,8 @@ npx cap sync
 - `@capacitor/haptics`: Tactile feedback on button presses and cart additions.
 - Support-ticket photo evidence uses a plain web `<input type="file" accept="image/*" multiple>`
   in the customer ticket form (max 3 images), uploaded to Storage under
-  `support-evidence/<uid>/`. Neither app depends on `@capacitor/camera`, so there
+  `support-evidence/{uid}/{ticketRef}/{file}` — the only path `storage.rules`
+  allows. Neither app depends on `@capacitor/camera`, so there
   is no native camera-permission surface for tickets.
 
 ---

@@ -6,8 +6,8 @@
 > lists do not describe the current tree. Current truth lives in
 > `references/known_issues.md` and `references/accepted-residuals.md`.
 
-> **Target Workspace**: `C:\Users\DELL\Desktop\Burgonomics`  
-> **Apps Covered**:  
+> **Target Workspace**: the repository root
+> **Apps Covered**:
 > 1. **Delivery / Customer App**: `burgonomics-foundation-core/` (React, TanStack Router, Tailwind CSS, Capacitor)  
 > 2. **Partner / POS Ops App**: `burgonomics-partner/` (React, React Router, Tailwind CSS, Capacitor)
 
@@ -17,7 +17,7 @@
 
 ```markdown
 You are an expert full-stack engineer, UI/UX auditor, and mobile app specialist for the Burgonomics ecosystem located at:
-C:\Users\DELL\Desktop\Burgonomics
+the repository root
 
 You are conducting a strict, interactive, page-by-page audit and refactoring cycle with me across both applications:
 1. Customer / Delivery App (`burgonomics-foundation-core/` - React + TanStack Router + Tailwind CSS + Capacitor)
@@ -96,10 +96,10 @@ Before concluding changes on any page, verify there are no compilation or typing
 
 ```bash
 # Verify Customer App
-cd C:\Users\DELL\Desktop\Burgonomics\burgonomics-foundation-core
+cd burgonomics-foundation-core
 npx tsc --noEmit
 
 # Verify Partner App
-cd C:\Users\DELL\Desktop\Burgonomics\burgonomics-partner
+cd ../burgonomics-partner
 npx tsc --noEmit
 ```

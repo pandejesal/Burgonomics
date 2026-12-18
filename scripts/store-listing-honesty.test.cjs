@@ -799,12 +799,18 @@ const OUTLET_BINDING_DOCS = [
   GUIDE,
   "references/petpooja_save_order_api.md",
   "references/petpooja_pos.md",
+  // W14-R7-F16: the release guide taught the legacy fallback without saying
+  // strict mode suppresses it in production.
+  "RELEASE_AND_INTEGRATION_GUIDE.md",
 ];
 
 test("outlet-binding docs name branch_secrets as canonical and mark branches.petpooja.* legacy", () => {
   for (const doc of OUTLET_BINDING_DOCS) {
     const text = read(doc);
     assert.match(text, /branch_secrets\/\{branchId\}/, `${doc}: canonical branch_secrets binding missing`);
+    // A "legacy" label alone is not enough: production runs strict mode, which
+    // stops the fallback from being read at all.
+    assert.match(text, /BRANCH_SECRETS_STRICT=true/, `${doc}: strict-mode suppression missing`);
     text.split(/\r?\n/).forEach((line, index) => {
       if (!/branches\/\{[^}]+\}\.petpooja/i.test(line)) return;
       assert.match(
@@ -841,9 +847,26 @@ test("the WhatsApp ask describes menu pull, not a menu push, and still asks for 
 
 /**
  * W13-R7-F06: client-handover must never print a staging Cloud Run host, and
- * the old ISP IP may appear only as historical context.
+ * the old ISP IP may appear only as historical context. W14-R7-F07 extends the
+ * rule to the store-submission guide, whose 2026-10-09 log printed the old
+ * laptop IP as the whitelist address (production egress is the static
+ * 34.180.60.7).
  */
-test("client-handover never prints a Cloud Run host or an old ISP IP as current", () => {
+function hostAndIpProblems(rel, text) {
+  const problems = [];
+  if (/\.run\.app\b/.test(text)) {
+    problems.push(`${rel}: prints a Cloud Run host; production hosts are cloudfunctions.net`);
+  }
+  text.split(/\r?\n/).forEach((line, index) => {
+    if (!/103\.250\.137\.67/.test(line)) return;
+    if (!/historical|superseded|do not send|obsolete|previous/i.test(line)) {
+      problems.push(`${rel}:${index + 1} old ISP IP presented as current: ${line.trim().slice(0, 160)}`);
+    }
+  });
+  return problems;
+}
+
+test("client-handover and the submission guide never print a Cloud Run host or an old ISP IP as current", () => {
   const dir = path.join(ROOT, "client-handover");
   const markdown = [];
   const walk = (absolute) => {
@@ -855,19 +878,13 @@ test("client-handover never prints a Cloud Run host or an old ISP IP as current"
   };
   walk(dir);
   assert.ok(markdown.length >= 5, "expected the client-handover markdown set");
+  const problems = [];
   for (const file of markdown) {
-    const rel = path.relative(ROOT, file);
-    const text = fs.readFileSync(file, "utf8");
-    assert.ok(!/\.run\.app\b/.test(text), `${rel}: prints a Cloud Run host; production hosts are cloudfunctions.net`);
-    text.split(/\r?\n/).forEach((line, index) => {
-      if (!/103\.250\.137\.67/.test(line)) return;
-      assert.match(
-        line,
-        /historical|superseded|do not send|obsolete|previous/i,
-        `${rel}:${index + 1} old ISP IP presented as current: ${line.trim()}`,
-      );
-    });
+    problems.push(...hostAndIpProblems(path.relative(ROOT, file), fs.readFileSync(file, "utf8")));
   }
+  problems.push(...hostAndIpProblems(GUIDE, read(GUIDE)));
+  assert.deepEqual(problems, [], problems.join("\n"));
+  assert.match(read(GUIDE), /34\.180\.60\.7/, "the guide must point at the production static egress");
 });
 
 /**

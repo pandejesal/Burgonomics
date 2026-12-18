@@ -128,17 +128,21 @@ month-end against the franchise statement, not per order. **Cash and counter-UPI
 food money stays at the outlet**; it is not part of the online payable. Completed
 cash and counter-UPI sales carry the separate commission above. The flat monthly
 fee was **retired
-2026-11-30**. **Razorpay Route per-order transfers are retired**: there is no
-automatic payout rail. `POST /settlements/markPaid` only records a payment
-reference and date in the `settlement_payments` ledger — no money moves through
-the app. The franchise's bank details are required for the manual payout; see
+2026-11-30**. **Razorpay Route per-order transfers are retired**. No payout
+rail is live by default: the RazorpayX payout worker
+(`functions/src/modules/payouts/*`, with the `monthlyBranchPayouts` scheduler)
+exists behind `RAZORPAYX_PAYOUTS_ENABLED` / `RAZORPAYX_PAYOUT_SCHEDULER_ENABLED`,
+both default `false` and fail-closed (`functions/ASSUMPTIONS.md`). With it
+disabled, `POST /settlements/markPaid` only records a payment reference and date
+in the `settlement_payments` ledger — no money moves through the app. The
+franchise's bank details are required for the manual payout; see
 `PRODUCTION_RUNBOOK.md` §1d for the month-end flow.
 
 #### 1. Split calculation
 
 ```ts
 const netFoodPaise = Math.round((foodSubtotal - discount - loyaltyDiscount) * 100);
-const commission = brandCommissionForNetFood(netFoodPaise); // 5% of netFood/1.05 + 18% GST
+const commission = brandCommissionForPreGstNetFood(netFoodPaise); // 5% of pre-GST netFood + 18% GST
 const customerCourierPaise = Math.round(customerDeliveryFee * 100); // 0 when free
 const branchTransferPaise =
   grandTotalPaise - customerCourierPaise - commission.totalPaise; // net payable to the franchise
@@ -148,6 +152,13 @@ Free delivery applies when the **gross food subtotal** is at least Rs.300
 (30,000 paise): the customer pays Rs.0 delivery and the courier quote is stored
 as `deliverySubsidyPaise`, a brand cost. Below the threshold the customer pays
 the server quote and the brand keeps it to pay the courier.
+
+> Commission helpers (`functions/src/modules/payments/brandCommission.ts`):
+> `brandCommissionForPreGstNetFood` is the current exclusive-model helper and
+> `brandCommissionForTotalNetFood` is the exactly-summed month-statement helper.
+> `brandCommissionForNetFood` (`netFoodPaise / (1 + GST_RATE)`) is the LEGACY
+> GST-inclusive extraction kept only for legacy orders without
+> `pricing.taxModel`.
 
 #### 2. Refunds
 
@@ -242,10 +253,10 @@ refund. Razorpay Route transfer/reversal calls are not part of the live path
 
 ### 3.3. Petpooja POS Integration & Menu Sync Hardening
 
-1. **Hourly Menu Sync (`syncPetpoojaMenu`)**:
-   - Fetches menu from `GET /get_menu` (`https://qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com/V1/get_menu`).
+1. **Menu Pull (`menuSyncWebhook`)**:
+   - Petpooja notifies us of a catalog change at `POST /petpooja/menu-sync`; we then re-pull that outlet's authoritative menu from the Petpooja `/mapped_restaurant_menus` endpoint (`PETPOOJA_MENU_URL`). There is no outbound menu push.
    - Maps categories, items, variant attributes, and add-on groups.
-   - Updates `branches/{branchId}/menu` and `products` collection with `petpoojaItemId`, `inStock`, `mrpPrice`, `lastPetpoojaSync`.
+   - Updates the `products` collection with `petpoojaItemId`, `inStock`, `mrpPrice`, `lastPetpoojaSync`.
 
 2. **Instant Stock Out (86ing) Webhook (`petpoojaStockWebhook`)**:
    - Petpooja calls `POST /petpoojaStockWebhook` when kitchen turns off an item/modifier.
@@ -313,13 +324,15 @@ refund. Razorpay Route transfer/reversal calls are not part of the live path
 1. **Native Capacitor Plugins**:
    - `@capacitor/push-notifications`: Native APNS (iOS) & FCM (Android) token registration.
    - `@capacitor/geolocation`: High-accuracy GPS positioning with reverse geocoding.
-   - `capacitor-razorpay` / Razorpay Mobile SDK for native checkout.
+   - `capacitor-razorpay` / a native Razorpay SDK is **not** a dependency of either app: payments run through the server-created Razorpay order and hosted Razorpay Checkout in the web layer.
 
-2. **Notification Topics & Sounds**:
-   - `order_{orderId}`: Real-time status changes for the ordering customer.
-   - `branch_{branchId}`: New incoming orders with **custom loud ringing sound (`new_order.wav`)** looping until acknowledged by branch staff.
-   - `brand`: Global announcements and marketing promotions.
-   - `support_ticket_{ticketId}`: Real-time ticket chat and status updates.
+2. **Notification Topics & Sounds** (current allowlist, `functions/src/modules/notifications/topics.ts`):
+   - `branch_<id>_orders`: new incoming orders with **custom loud ringing sound (`new_order.wav`)** looping until acknowledged by branch staff.
+   - `branch_<id>_tickets`: ticket escalations for that outlet.
+   - `regional_managers`: regional-manager fan-out.
+   - `superadmins`: brand-admin fan-out.
+   - `tickets_escalated`: cross-branch escalation fan-out (brand/support/regional audience).
+   - Historical topic names (`order_{orderId}`, `brand`, `support_ticket_{ticketId}`) are no longer published.
 
 3. **In-App Notification Center**:
    - Backed by `users/{uid}/notifications` Firestore collection as source of truth.
@@ -371,7 +384,7 @@ MOCK_PETPOOJA_POS=false
 ## 5. Execution Roadmap & Verification Gates
 
 ### Stage 1: Firebase Project & Functions Scaffold
-- [x] Initialize `/functions` workspace with TypeScript, Node.js 20, and Firebase Functions v2 (`firebase-functions/v2`).
+- [x] Initialize `/functions` workspace with TypeScript, Node.js 22 (`functions/package.json` engines), and Firebase Functions v2 (`firebase-functions/v2`).
 - [x] Configure `firebase.json` with `asia-south1` deployment region and dotenv environment injection (`functions/.env` read by the CLI; no Secret Manager definitions in the bundle).
 - [x] Implement sandbox mock engine for all external APIs so smoke tests pass without live keys.
 
@@ -411,11 +424,11 @@ MOCK_PETPOOJA_POS=false
 - [x] Add 'Book Rider' and 'Assign In-House' UI states to Partner POS with rider cancellation auto-alerts (now targets Borzo / Shadowfax / in-house).
 
 ### Stage 6: Push Notifications & Capacitor Mobile Hardening
-- [x] Implement `dispatchFCM` Cloud Function targeting `order_{id}`, `branch_{id}`, `brand`, and `support_ticket_{id}` topics.
+- [x] Implement `dispatchFCM` Cloud Function targeting the current topic allowlist (`branch_<id>_orders`, `branch_<id>_tickets`, `regional_managers`, `superadmins`, `tickets_escalated`).
 - [x] Configure `@capacitor/push-notifications` with native sound channels on Android (`new_order.wav`) and APNS on iOS.
 - [x] Set up `@capacitor/geolocation` and native Razorpay checkout in mobile builds.
 
 ### Stage 7: Security Verification & Final Smoke Gate
-- [x] Run `npx tsc --noEmit` across `/functions`, `burgonomics-foundation-core`, and `burgonomics-partner`.
+- [x] Run each package's own gate (there is no root `tsconfig.json` and no root build): `npm test --prefix shared`, `npm test --prefix functions` then `npm run build --prefix functions`, and the app gates documented in each app repo (`AGENTS.md` / CI).
 - [x] Verify Firestore Security Rules against the canonical custom claims (`brand_owner`, `developer`, `support`, `regional_manager`, `branch_owner`, `branch_staff`, `driver`, `customer`).
 - [x] Execute end-to-end sandbox purchase flow: Cart → Realtime provider Quote → Razorpay Route Split Payment → Petpooja KOT Push → Partner Book Rider → Ticket Creation → Escalation to Dev Team (historical run while Porter was the API provider and per-order Route splits were live; today the dispatch leg runs through Borzo / Shadowfax / in-house and settlement uses the §3.1 monthly statement).

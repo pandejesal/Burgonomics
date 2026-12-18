@@ -209,7 +209,7 @@ Follow this strict sequential order. Do not skip steps.
 
 Commands must be executed from clean working trees or isolated worktrees.
 
-### Root & Functions (`C:\Users\DELL\Desktop\Burgonomics\functions`)
+### Root & Functions (`functions/`)
 ```bash
 npx tsc --noEmit
 npx vitest run
@@ -224,7 +224,7 @@ npm run build
   - Petpooja reference truth: `npx vitest run tests/petpooja.evidence-truth.test.ts` (7 passed).
   - Mobile hosting preflight: `node scripts/validate-mobile-hosting.test.cjs` (22/22 passed).
 
-### Customer App (`C:\Users\DELL\Desktop\Burgonomics\burgonomics-foundation-core`)
+### Customer App (`burgonomics-foundation-core/`)
 ```bash
 npx tsc --noEmit
 npm test
@@ -236,7 +236,7 @@ npm run build
   - Address truth: `npx vitest run tests/address-persistence-failures.test.ts src/routes/profile.addresses.test.tsx` (56 focused passed).
   - Menu & touch a11y: `npx vitest run src/features/menu/components/MenuProductCard.test.tsx src/features/menu/components/CategoryNavRail.test.tsx src/features/menu/components/QuantityStepper.test.tsx src/features/favorites/components/FavoriteHeart.test.tsx src/features/menu/utils/categorySwipe.test.ts tests/search-state-races.test.ts` (12 files, 89 passed; red: 5 files / 21 failed).
 
-### Partner App (`C:\Users\DELL\Desktop\Burgonomics\burgonomics-partner`)
+### Partner App (`burgonomics-partner/`)
 
 The partner repo's `web` job (`.github/workflows/ci.yml`) is the authority, and
 `AGENTS.md` mirrors it. Run one command per line — PowerShell 5.1 cannot chain

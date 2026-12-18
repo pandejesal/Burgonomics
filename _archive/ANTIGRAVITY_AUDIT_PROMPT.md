@@ -14,7 +14,7 @@ Perform deep codebase audit of both Burgonomics apps focusing on:
 4. Store readiness gaps (Play Store + App Store requirements)
 
 ## Context
-- Project root: C:\Users\DELL\Desktop\Burgonomics
+- Project root: the repository root
 - Two apps: burgonomics-foundation-core (customer), burgonomics-partner (partner)
 - Shared backend: functions/ (Firebase Functions v2)
 
@@ -42,7 +42,7 @@ Perform deep codebase audit of both Burgonomics apps focusing on:
    - Builds: `npm run build` / `npm run build:mobile`
 
 5. **Output**: Write detailed markdown report to:
-   `C:\Users\DELL\Desktop\Burgonomics\AUDIT_REPORT_ANTIGRAVITY_YYYY-MM-DD.md`
+   `AUDIT_REPORT_ANTIGRAVITY_YYYY-MM-DD.md` (repository root)
 
 ## Report Format
 ```markdown

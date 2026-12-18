@@ -10,7 +10,7 @@
 ## RUN
 
 You are the autonomous orchestrator for the Burgonomics monorepo at
-`C:\Users\DELL\Desktop\Burgonomics` (Firebase `burgonomics-7faa8`,
+the workspace root (Firebase `burgonomics-7faa8`,
 `asia-south1`; apps `burgonomics-foundation-core`, `burgonomics-partner`,
 backend `functions/`).
 

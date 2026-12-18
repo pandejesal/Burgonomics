@@ -30,7 +30,7 @@ Burgonomics/
 │   ├── src/                       # Webhooks (Petpooja, Razorpay, Borzo/Shadowfax), triggers
 │   └── package.json
 ├── shared/                        # Shared Zod schemas, TS types and pricing contracts (workspace package)
-│   ├── src/                       # Schemas consumed by functions + both apps
+│   ├── src/                       # Pricing constants/types pinned by shared/tests/pricing-parity; no runtime imports yet
 │   └── package.json
 ├── firestore.rules                # Single Firestore backend security rules (asia-south1)
 ├── firestore.indexes.json         # Composite indexes
@@ -113,8 +113,8 @@ Nexus operates autonomously with the following constraints:
      npm run build:mobile:staging --prefix burgonomics-foundation-core
      npm run test:budget:mobile --prefix burgonomics-foundation-core
      # Partner app (sibling checkout): full web job, not typecheck+build alone.
-     # The native/release node tests and Python guards are listed in
-     # burgonomics-partner/AGENTS.md and run from that directory.
+     # Native/release node tests and Python guards (same lanes as its AGENTS.md):
+     # run these from burgonomics-partner/ - `python` on Windows if python3 is not on PATH.
      npm run typecheck --prefix burgonomics-partner
      npm run typecheck:config --prefix burgonomics-partner
      npm run typecheck:test-harness --prefix burgonomics-partner
@@ -123,6 +123,8 @@ Nexus operates autonomously with the following constraints:
      npm test --prefix burgonomics-partner
      npm run build:staging --prefix burgonomics-partner
      npm run check:budget --prefix burgonomics-partner
+     node --test "scripts/*.test.cjs" "scripts/*.test.mjs" "tests/rules-mirror.workflow.test.mjs"
+     python3 -m unittest discover -s scripts -p "test_*.py"
      ```
    - Run only the package lanes the change touches; CI runs all of them (`functions-ci.yml`, `root-guards.yml`, and each app repo's own CI).
    - Must be approved by Reviewer (`opencode/tinsel-alpha-free`) before merge.

@@ -1,6 +1,6 @@
 # Client-vs-Firestore Rules Audit (`AUDIT-CLIENT-RULES.md`)
 
-**Worktree:** `C:\Users\DELL\Desktop\Burgonomics\.swarm-worktrees\w-agy-audit2`  
+**Worktree:** `.swarm-worktrees/w-agy-audit2` (workspace-relative worktree)
 **Canonical Rules:** `firestore.rules` (1,759 lines; mirrors in `../../burgonomics-foundation-core/firestore.rules` and `../../burgonomics-partner/firestore.rules` verified byte-identical)  
 **Client Sources Audited:** `../../burgonomics-foundation-core/src` (`core`) and `../../burgonomics-partner/src` (`partner`), non-test `.ts`/`.tsx` files
 

@@ -9,7 +9,9 @@ Gemini 4 Hydrogen (official `agy` CLI), `opencode-go/deepseek-v4.1-flash`.
 Reviews: `opencode-go/muse-spark-1.3-contributor`, read-only. No fix merged
 without its review gate.
 
-## Repo heads
+## Repo heads (2026-12-10 snapshot — superseded)
+
+Heads and CI states rot by design; the values below are the 2026-12-10 snapshot from that day's checkout. Read the current heads from each repo's `git log` and CI, not from this table.
 
 | Repo | Head | CI |
 |---|---|---|
@@ -34,7 +36,7 @@ Canonical `firestore.rules` SHA-256 (identical in all three):
   `petpoojaRestId`/`partnerBranchId` removed from the public docs.
 - Smoke: `/health` 200; `/stores/str_001/menu-scope` still returns
   `rest_navrangpura` from the private copy; staff routes correctly 401 anonymously.
-- Rollback receipt: `C:\Users\DELL\Desktop\burgonomics-ops-receipts\outlet-ids-staging.json`
+- Rollback receipt: `outlet-ids-staging.json` in the owner-controlled ops-receipts directory (outside this repo, not tracked).
 
 ### Production (`burgonomics-prod`)
 
@@ -64,8 +66,7 @@ Canonical `firestore.rules` SHA-256 (identical in all three):
 
 ## Open / next
 
-1. **App Check**: a reCAPTCHA v3 key now exists (site key in
-   `C:\Users\DELL\Desktop\burgonomics-ops-receipts\appcheck-recaptcha-key.txt`;
+1. **App Check**: a reCAPTCHA v3 key now exists (site key in the owner-controlled ops-receipts file `appcheck-recaptcha-key.txt`, outside this repo;
    secret kept out of git). The two web apps still need the provider registered
    in the Firebase console; native apps need Play Integrity / App Attest. The
    App Check REST API returns 404 from this CLI, so finish in the console, then
@@ -82,6 +83,7 @@ Canonical `firestore.rules` SHA-256 (identical in all three):
 
 ## Verification notes
 
-- Root functions suite: 4,681+ passed on recent merges; rules emulator 213 tests.
-- Customer: 3,317 tests; Partner: 3,025 tests (latest full runs per lane).
-- Web E2E: 28/28 green against the current app mains.
+- The counts below are the 2026-12-10 snapshot, not a standing claim — the CI workflows are the authority for current numbers.
+- Root functions suite: 4,681+ passed at that date; rules emulator 213 tests.
+- Customer: 3,317 tests; Partner: 3,025 tests (full runs per lane at that date).
+- Web E2E: 28/28 green against the app mains at that date.

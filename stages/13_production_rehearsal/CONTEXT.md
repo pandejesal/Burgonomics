@@ -21,6 +21,13 @@ Final dry-run verification, environment validation, and operational sign-off bef
   checkout and kept only so the rehearsal record is complete.
 
 ## Verified Verification Gates & Commands
+
+> The command blocks below are the rehearsal-day record (2026-10-23), not a
+> current gate. The current package gate is the Verify template in
+> `stages/05_orders/CONTEXT.md`: production builds are fail-closed, so a gate
+> uses the staging build + boot budget, never `build:mobile`/`build` in
+> production mode.
+
 Execute sequentially in Windows PowerShell 5.1 (no `&&` chaining; stop on error):
 
 1. **Backend Service Gate (`functions/`)**:
@@ -41,7 +48,7 @@ Execute sequentially in Windows PowerShell 5.1 (no `&&` chaining; stop on error)
    npm run build:mobile
    Set-Location ..
    ```
-   *Gate Status: PASSED at rehearsal (2026-10-23). Current test/build counts belong to the customer repo's CI; run `npm test --prefix burgonomics-foundation-core` and `npm run build:mobile --prefix burgonomics-foundation-core`.*
+   *Gate Status: PASSED at rehearsal (2026-10-23). Current test/build counts belong to the customer repo's CI; run `npm test --prefix burgonomics-foundation-core`, then `npm run build:mobile:staging --prefix burgonomics-foundation-core` and `npm run test:budget:mobile --prefix burgonomics-foundation-core`.*
 
 3. **Partner App Baseline Gate (`burgonomics-partner/`)**:
    ```powershell
@@ -51,7 +58,7 @@ Execute sequentially in Windows PowerShell 5.1 (no `&&` chaining; stop on error)
    npm run build
    Set-Location ..
    ```
-   *Gate Status: PASSED at rehearsal (2026-10-23). Current test/build counts belong to the partner repo's CI; run `npm run typecheck --prefix burgonomics-partner`, `npm test --prefix burgonomics-partner` and `npm run build --prefix burgonomics-partner`.*
+   *Gate Status: PASSED at rehearsal (2026-10-23). Current test/build counts belong to the partner repo's CI; run the full partner gate from the repository root (`npm run typecheck --prefix burgonomics-partner` through `npm test --prefix burgonomics-partner`, then `npm run build:staging --prefix burgonomics-partner` and `npm run check:budget --prefix burgonomics-partner`; native node tests and Python guards are in `burgonomics-partner/AGENTS.md`).*
 
 4. **Mobile Hosting & Security Validator (`scripts/validate-mobile-hosting.test.cjs`)**:
    ```powershell

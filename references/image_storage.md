@@ -10,15 +10,24 @@ The bucket name is resolved at runtime, never hardcoded: an explicit
 `FIREBASE_STORAGE_BUCKET` env var first, then the Firebase app's storage-bucket
 option, then `FIREBASE_CONFIG.storageBucket`
 (`functions/src/modules/tickets/evidenceUrls.ts`). In production that is the
-`burgonomics-prod` default Storage bucket. The keys below are the object layout
-inside it (no literal bucket name):
+`burgonomics-prod` default Storage bucket. The only object path the deployed rules allow is support-ticket evidence
+(`storage.rules` is default-deny for everything else):
 
 ```
-products/{productId}.webp      (Food photography, 800x800, WebP)
-categories/{categoryId}.webp   (Circular category icons, 256x256)
-banners/{bannerId}.webp        (Promotional banners, 1200x600)
-avatars/{uid}.webp            (User profile photos)
-tickets/{ticketId}/{imgId}.jpg (Customer issue proof images)
+support-evidence/{uid}/{ticketRef}/{file}   (Customer issue proof images: owner-only, images only, max 5 MB, immutable)
+```
+
+Catalogue and banner imagery is served from static app/hosting assets rather
+than Firebase Storage. The block below is a historical planning sketch of a
+proposed layout that was never deployed and is **not in use** (the current
+rules deny every one of those paths to clients):
+
+```
+products/{productId}.webp      (historical sketch - not in use)
+categories/{categoryId}.webp   (historical sketch - not in use)
+banners/{bannerId}.webp        (historical sketch - not in use)
+avatars/{uid}.webp            (historical sketch - not in use)
+tickets/{ticketId}/{imgId}.jpg (historical sketch - superseded by support-evidence/...)
 ```
 
 ---
