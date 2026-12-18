@@ -4,10 +4,11 @@ import { describe, it, expect, vi, beforeEach, afterEach, beforeAll, afterAll } 
  * P0 regression (audit 2026-12-14, finding 67): the courier pickup pin must come
  * from the CANONICAL branch document, never from client-writable order data.
  *
- * `branchCoordinates` and `store` are allowed keys of the customer order-create
- * allowlist (firestore.rules `orderCreateAllowedKeys`), so a customer can forge
- * either at placement. Before the fix `resolvePickupCoordinates` returned the
- * order snapshot FIRST and only read `branches/{branchId}.coordinates` as a
+ * `branchCoordinates` and `store` are client-supplied order fields. Direct
+ * client order create is denied in firestore.rules today, but legacy and
+ * server-written documents can still carry a forged or stale value, so neither
+ * may decide a pickup point. Before the fix `resolvePickupCoordinates` returned
+ * the order snapshot FIRST and only read `branches/{branchId}.coordinates` as a
  * fallback, so the forged pin was what a paid rider was dispatched to.
  *
  * Contract pinned here, through the PUBLIC dispatchBook entry point with the

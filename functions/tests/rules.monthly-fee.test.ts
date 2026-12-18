@@ -26,6 +26,14 @@ function matchBlock(path: string): string {
   return source.slice(start, end === -1 ? source.length : end);
 }
 
+/** The top-level orders block (the last `match /orders/{orderId}`). */
+function topLevelOrdersBlock(): string {
+  const start = source.lastIndexOf("match /orders/{orderId}");
+  expect(start).toBeGreaterThan(-1);
+  const end = source.indexOf("match /", start + 10);
+  return source.slice(start, end === -1 ? source.length : end);
+}
+
 describe("F9 rules pins", () => {
   it("19: a branch owner cannot move monthlyFee or packaging; brand owner can", () => {
     const branches = matchBlock("branches/{branchId}");
@@ -49,7 +57,6 @@ describe("F9 rules pins", () => {
   });
 
   it("20: clients can never write the payment markers on an order", () => {
-    const create = fnBody("orderCreateForbiddenKeys");
     const update = fnBody("orderServerOwnedKeys");
     for (const key of [
       "paymentChannel",
@@ -58,19 +65,20 @@ describe("F9 rules pins", () => {
       "routeTransferRetryCount",
       "routeTransferClaimedAt",
     ]) {
-      expect(create).toContain(`'${key}'`);
       expect(update).toContain(`'${key}'`);
     }
-    // 22i: refund accounting is protected at CREATE too (a later refund claim
-    // trusts it).
+    // 22i: refund accounting is protected on update too (a later refund claim
+    // trusts it). Create is a flat denial, which covers every server-owned key
+    // at birth, so the create-side masks were retired.
     for (const key of [
       "refundLedger",
       "refundedTotalPaise",
       "refundOverCapturedPaise",
       "refundNeedsReview",
     ]) {
-      expect(create).toContain(`'${key}'`);
+      expect(update).toContain(`'${key}'`);
     }
+    expect(topLevelOrdersBlock()).toContain("allow create: if false;");
   });
 
   it("21: branch_monthly_fees is server-write-only and tenant-scoped for reads", () => {

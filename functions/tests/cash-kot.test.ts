@@ -143,7 +143,8 @@ describe("CASH-KOT gate", () => {
     const createArm = rules.slice(createStart, createEnd);
     expect(createArm.match(/allow create:/g)).toHaveLength(1);
     expect(createArm).toContain("allow create: if false;");
-    expect(createArm).not.toContain("orderCreateInitialStatus()");
+    // No create-time allowlist helper may be re-wired behind the denial.
+    expect(createArm).not.toMatch(/orderCreate\w*\(/);
   });
 });
 

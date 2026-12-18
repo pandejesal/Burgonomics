@@ -25,6 +25,17 @@ function fnBody(name: string): string {
   return source.slice(start, end === -1 ? start + 800 : end);
 }
 
+/**
+ * The top-level orders collection block. `users/{uid}/orders` is matched
+ * earlier, so the LAST occurrence is the real `/orders/{orderId}` arm.
+ */
+function topLevelOrdersBlock(): string {
+  const start = source.lastIndexOf("match /orders/{orderId}");
+  expect(start).toBeGreaterThan(-1);
+  const end = source.indexOf("match /", start + 10);
+  return source.slice(start, end === -1 ? source.length : end);
+}
+
 describe("settlement rules pins", () => {
   it("branch_settlements: server-write-only, brand-only read (a branch owner uses the projected API view)", () => {
     const block = matchBlock("branch_settlements/{docId}");
@@ -68,12 +79,13 @@ describe("settlement rules pins", () => {
   });
 
   it("M7/A1: the authoritative capture stamp is a server-owned order field", () => {
-    const create = fnBody("orderCreateForbiddenKeys");
     const update = fnBody("orderServerOwnedKeys");
     for (const key of ["settlementEffectiveAtMs", "settlementCaptureUnresolved", "settlementProcessedRefunds"]) {
       expect(update).toContain(`'${key}'`);
-      expect(create).toContain(`'${key}'`);
     }
+    // Order birth is server-only (flat denial), so the create-side masks were
+    // retired: the denial covers every server-owned field at create.
+    expect(topLevelOrdersBlock()).toContain("allow create: if false;");
   });
 
   it("settlement_versions: brand read only, never client-writable", () => {

@@ -1,11 +1,13 @@
-// CANONICAL Firestore rules — the ROOT copy deployed to production by the
-// root firebase.json (firestore config). The copies in
-// burgonomics-foundation-core/firestore.rules (emulator target of the rules
-// suite, scripts/test-rules.mjs) and burgonomics-partner/firestore.rules
-// (reference mirror only — the partner app has no firebase.json deploy
-// target) are byte-identical MIRRORS. NEVER edit a mirror: change this file,
-// re-sync both mirrors, and re-run the rules suite (core:
-// node scripts/test-rules.mjs).
+// Burgonomics Firestore security rules.
+//
+// The canonical CONTENT is deployed to production by the repository-root
+// firebase.json (firestore config). The authoritative copy lives in the root
+// Burgonomics workspace; the copies in burgonomics-foundation-core/firestore.rules
+// (emulator target of the rules suite, scripts/test-rules.mjs) and
+// burgonomics-partner/firestore.rules (reference mirror only — the partner app
+// has no firebase.json deploy target) are byte-identical MIRRORS, verified by
+// scripts/firestore-rules-drift.mjs. NEVER edit a mirror: change the root copy,
+// re-sync both mirrors, and re-run the rules suite (core: node scripts/test-rules.mjs).
 rules_version = '2';
 
 service cloud.firestore {
@@ -287,91 +289,14 @@ service cloud.firestore {
         && resource.data.orderType == 'delivery';
     }
 
-    // Orders CREATE (both lanes): ALLOWLIST of exactly the keys the two real
-    // creators write. Audited against the CURRENT app sources:
-    //   - core ordersService.createOrder (persisted payload): id, shortCode,
-    //     status, fulfillment, store, address, deliveryAddress, deliveryQuoteId
-    //     (delivery only), items, totals, promo, tipAmount,
-    //     loyaltyPointsRedeemed, notes, fulfillmentInstructions, tableNumber,
-    //     whatsappOptIn, payment, placedAt, estimatedAt, userId, customerId,
-    //     createdAt, updatedAt, branchId, branchCoordinates,
-    //     checkoutFingerprint, petpoojaError. (`petpoojaStatus` is DELETED
-    //     before the write — server-owned.)
-    //   - partner ManualOrderCreateModal / walkInOrder.createOrderDocIfAbsent:
-    //     id, customerId, userId, customerName, customerPhone, branchId,
-    //     branchName, city, items, subtotal, tax, deliveryFee, total,
-    //     orderType, tableNumber, status, paymentMethod, paymentStatus,
-    //     specialInstructions, createdAt, updatedAt. (The walk-in no longer
-    //     stamps petpoojaSyncStatus — server-owned.)
-    // Everything else — forged lease state, planted refund claims, POS sync
-    // state or any literal-dotted binding — is refused by construction.
-    // CUS-06 regression guard: deliveryQuoteId is REQUIRED here (a delivery
-    // create carries it), or every real delivery checkout is denied.
-    function orderCreateAllowedKeys() {
-      return [
-        // Identity + placement (both lanes).
-        'id', 'shortCode', 'orderId', 'customerId', 'userId', 'branchId', 'branchName', 'city',
-        'branchCoordinates', 'orderType', 'fulfillment', 'tableNumber',
-        'customerName', 'customerPhone',
-        // Basket and client-authored pricing snapshot (repriced server-side at
-        // payment verification; cash-lane totals are a documented residual).
-        'items', 'subtotal', 'tax', 'deliveryFee', 'total', 'totals', 'tipAmount',
-        'promo', 'loyaltyPointsRedeemed', 'checkoutFingerprint',
-        // Delivery context, notes and fulfilment instructions. deliveryQuoteId
-        // is the R8 server courier quote a delivery order is created with.
-        'store', 'address', 'deliveryAddress', 'deliveryQuoteId', 'notes',
-        'specialInstructions', 'fulfillmentInstructions',
-        // Workflow meta.
-        'status', 'payment', 'paymentMethod', 'paymentStatus', 'whatsappOptIn',
-        'placedAt', 'estimatedAt', 'createdAt', 'updatedAt',
-        // Best-effort POS push failure surface (display only — POS STATE —
-        // petpoojaStatus/AcceptedNoId/SyncStatus/OrderId — stays server-owned).
-        'petpoojaError'
-      ];
-    }
-
-    // Allowlist over the written top-level keys ONLY (plus the nested-map
-    // allowlists beneath them). A literal field name containing a dot
-    // ("payment.razorpayPaymentId") is a member of no entry here, so planted
-    // legacy bindings are refused; nested injections under allowed maps
-    // (inside `payment`) are refused by that map's own hasOnly allowlist in
-    // orderCreatePaymentClientFieldsOnly().
-    function orderCreateKeysAllowlisted() {
-      return orderCreateAllowedKeys().hasAll(request.resource.data.keys());
-    }
-
-    // Orders CREATE (both lanes): keys a client must never plant at birth.
-    // Kept alongside the allowlist above as the readable policy statement of
-    // what is server-owned (the allowlist is the enforcing direction).
-    function orderCreateForbiddenKeys() {
-      return [
-        'deliveryOtp', 'deliveryOtpHash', 'deliveryOtpAttempts', 'deliveryOtpLockedUntil',
-        'deliveryOtpVersion', 'deliveryOtpConsumedAt',
-        'refund', 'refundStatus', 'refundId', 'refundAmount',
-        'refundLedger', 'refundedTotalPaise', 'refundOverCapturedPaise', 'refundNeedsReview',
-        'refundActiveClaim', 'refundClaimedAt', 'refundClaimedRequestId',
-        'refundClaimedPaymentId', 'refundClaimedPaise', 'refundClaimedKey',
-        'refundClaimedReason', 'refundKeyedReceipts',
-        'pricing', 'pricingSnapshot', 'petpoojaOrderId', 'dispatchStatus',
-        'routeTransferStatus', 'routeTransferNeedsManualSettlement',
-        'routeTransferRetryCount', 'routeTransferClaimedAt',
-        'routeTransferRetryAt', 'routeTransferError', 'routeTransferTerminalRefusal',
-        'paymentChannel', 'monthlyFeeHold', 'settlementEffectiveAtMs', 'settlementCaptureUnresolved', 'settlementProcessedRefunds',
-        'petpoojaAcceptedNoId', 'petpoojaAcceptedNoIdAt', 'petpoojaAcceptedNoIdAck',
-        'petpoojaAcceptedNoIdSource', 'petpoojaAcceptedUnrecorded', 'petpoojaAcceptedAck',
-        'petpoojaStatus', 'petpoojaSyncStatus', 'petpoojaRetryCount',
-        'petpoojaNextRetryAtMs',
-        'petpoojaPushClaimedAt', 'petpoojaClaimedAt', 'petpoojaAmbiguousProcessing',
-        'petpoojaCallbackAck', 'petpoojaCallbackOrderId', 'petpoojaCallbackClientRef',
-        'petpoojaKitchenStatus', 'petpoojaWebhookEventId', 'petpoojaWebhookReceivedAtMs',
-        'reconciliation', 'deliveryPartner', 'lastPetpoojaError', 'kotSyncFailed',
-        'kotPrinted', 'kotPrintedAt', 'kotPushedAt', 'dispatchProvider', 'dispatchOrderId',
-        'dispatchClaimedAt', 'dispatchError', 'dispatchAttempts', 'dispatchGeneration',
-        'dispatchPendingCorrelation', 'dispatchReleasedBindings', 'dispatchQuote',
-        'porterDispatchStatus', 'porterDispatchClaimedAt', 'needsRebook', 'rebookTrigger',
-        'borzoOrderId', 'shadowfaxOrderId', 'porterOrderId'
-      ];
-    }
+    // Orders are SERVER-ONLY at birth. Cash, online drafts and walk-ins are
+    // created by authenticated Cloud Functions with the Admin SDK
+    // (createCashOrder / createOnlineDraft / createWalkIn), which resolve
+    // ownership, storefront/branch state and server pricing. The
+    // `match /orders/{orderId}` create arm is a flat denial, so there is no
+    // client-create allowlist to keep in sync. The order UPDATE allowlist and
+    // its helpers (orderServerOwnedKeys, orderClientWritableKeys,
+    // orderReceiptEvidenceServerOwned) below remain the client contract.
 
     // Orders UPDATE: financial, identity, dispatch and OTP-proof fields are
     // server-owned for BOTH brand and branch staff. The previous brand-owner
@@ -508,50 +433,6 @@ service cloud.firestore {
           resource.data.get('cashCollectedPaise', null) &&
         request.resource.data.get('payment', {}).get('capturedAmountPaise', null) ==
           resource.data.get('payment', {}).get('capturedAmountPaise', null);
-    }
-
-    // Nested payment display marker at birth. The customer lane is
-    // pending-only: a client cannot mint a paid/completed settlement marker.
-    // Walk-in creation is server-only. Absent payment is fine for older clients.
-    //
-    // ALLOWLIST the map itself, both lanes: `payment.routeTransfer` (the Route
-    // receipt) and the capture/refund bookkeeping are server-written after
-    // gateway verification. executeRouteSplit's fast path treats ANY stored
-    // `payment.routeTransfer` as an already-executed payout and returns
-    // "done" without POSTing the transfer (razorpay.service.ts), so a
-    // client-planted receipt at order create silently suppresses the branch
-    // settlement. Only the display fields the apps write are allowed.
-    function orderCreatePaymentClientFieldsOnly() {
-      return !('payment' in request.resource.data) || (
-        request.resource.data.payment is map &&
-        request.resource.data.payment.keys().hasOnly([
-          'method', 'label', 'status', 'transactionId', 'paidAt'
-        ])
-      );
-    }
-    function orderCreatePaymentPendingOnly() {
-      return orderCreatePaymentClientFieldsOnly() && (
-        !('payment' in request.resource.data) || (
-          request.resource.data.payment is map &&
-          (
-            !('status' in request.resource.data.payment) ||
-            request.resource.data.payment.status in ['pending', 'Pending', 'PENDING', 'CASH_PENDING', 'PAY_AT_STORE']
-          )
-        )
-      );
-    }
-
-    // Orders CREATE (both lanes): the canonical initial status meta only.
-    // Core ordersService.createOrder writes resolveStatus('PLACED') =
-    // {code:'PLACED',label,kind:'upcoming',terminal:false}; partner
-    // ManualOrderCreateModal writes toDeliveryStatusMeta('pending') =
-    // the same {code:'PLACED',…} shape (utils/orderContract.ts PARTNER_TO_DELIVERY).
-    // Planted terminal/in-flight statuses at birth are denied.
-    function orderCreateInitialStatus() {
-      return request.resource.data.status is map
-        && request.resource.data.status.code == 'PLACED'
-        && request.resource.data.status.terminal != true
-        && request.resource.data.status.keys().hasOnly(['code', 'label', 'kind', 'terminal']);
     }
 
     // =========================================================================

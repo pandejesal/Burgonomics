@@ -358,11 +358,12 @@ describe("pickup contact is resolved from the CANONICAL branch before book/claim
   });
 
   it("REFUSES a valid-looking snapshot when the branch document is missing (client-writable store is not authority)", async () => {
-    // `orders.store` is an allowed key of the customer order-create allowlist
-    // (firestore.rules), so a customer can stamp ANY phone at placement. A
-    // hostile-but-valid snapshot with no canonical branch record must be a
-    // typed 422, never a booking to that number. The pickup GPS gate runs
-    // first and is equally canonical-only, so the refusal is the GPS code.
+    // `orders.store` is client-supplied order data. Direct client create is
+    // denied in firestore.rules today, but legacy or forged documents can
+    // carry ANY phone, so the snapshot is never authority. A hostile-but-valid
+    // snapshot with no canonical branch record must be a typed 422, never a
+    // booking to that number. The pickup GPS gate runs first and is equally
+    // canonical-only, so the refusal is the GPS code.
     seedDemoOrder("ord_legacy_snapshot", {
       store: { name: "Burgonomics Legacy", phone: "+91 98250 12345" },
     });
