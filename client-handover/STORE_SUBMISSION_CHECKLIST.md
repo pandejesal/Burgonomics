@@ -167,7 +167,7 @@ client-handover/
 > the production Customer AAB through `.github/workflows/android-release-aab.yml`
 > (`customer-release-aab` artifact) after the live Razorpay key exists, then
 > upload that artifact. Partner's 2026-12-17 `code3` artifact (locally built from
-> HEAD `5028711`; not a CI lane version bump) is already a production build and
+> HEAD `f263461`; not a CI lane version bump) is already a production build and
 > supersedes the 2026-12-16 `code2` build.
 
 ---
