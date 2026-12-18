@@ -474,8 +474,9 @@ describe("support_tickets staff_notes subcollection", () => {
  * Rules are not filters: every branch-scoped read arm is a
  * `resource.data.branchId` predicate, so a branch_owner/regional LIST is only
  * provable when the QUERY carries the matching constraint (the Partner thread
- * reader now sends `where('branchId', '==', <the ticket's branch>)`,
- * partner useTicket.ts). This block pins the whole matrix on a real emulator:
+ * reader sends `where('branchId', 'in', <held-branch chunk>)`,
+ * partner useTicket.ts; the single-branch `==` shape is pinned too). This block
+ * pins the whole matrix on a real emulator:
  *  - own-branch constrained query: served, and only that branch's notes;
  *  - another branch's constrained query: refused (no cross-branch leakage);
  *  - the UNFILTERED query: still refused for branch-scoped roles (that is the

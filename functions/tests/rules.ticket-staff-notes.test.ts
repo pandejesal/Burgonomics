@@ -50,10 +50,15 @@ describe("W9-R5-F1 staff_notes read scope", () => {
     // `resource.data.branchId`, so a branch_owner/regional LIST is only provable
     // when the query constrains branchId; the comment above the match must state
     // that contract and point at the emulator proof matrix.
+    // W11: the reader chunks its scope into `in` queries (a single branch is a
+    // one-element chunk); an `==` constraint on one branch is equally provable.
     const at = source.indexOf("match /staff_notes/{noteId}");
     expect(at).toBeGreaterThan(-1);
     const precedingComment = source.slice(Math.max(0, at - 2000), at);
-    expect(precedingComment).toContain("where('branchId', '==', <the ticket's branch>)");
+    expect(precedingComment).toContain("where('branchId', 'in', <held-branch chunk>)");
+    expect(precedingComment).toContain("where('branchId', '==', <branch>)");
+    // The old wording described an equality query the reader never sends.
+    expect(precedingComment).not.toContain("where('branchId', '==', <the ticket's branch>)");
     expect(precedingComment).toContain("rules are not filters");
     expect(precedingComment).toContain("rules.ticket-staff-reads.emulator.test.ts");
   });
