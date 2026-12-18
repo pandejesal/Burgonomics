@@ -127,6 +127,7 @@ import {
   // never re-applies a parked callback to an order or product).
   listUnmatchedPetpoojaOrders,
   listUnmatchedPetpoojaStock,
+  isOpenUnmatchedParkRow,
   reviewUnmatchedPetpoojaOrder,
   reviewUnmatchedPetpoojaStock,
   reviewUnmatchedPetpoojaSchema,
@@ -2214,8 +2215,9 @@ const PETPOOJA_UNMATCHED_REVIEW_ROLES = ["brand_owner", "developer", "support"] 
 
 /** A park row is still open until it carries a terminal review verdict. */
 function isOpenUnmatchedPark(data: Record<string, any>): boolean {
-  const status = typeof data?.status === "string" ? data.status.trim().toLowerCase() : "";
-  return status !== "reviewed" && status !== "ignored";
+  // Single source of truth: the same predicate drives the ordered read's open
+  // window, so the list and this filter cannot disagree.
+  return isOpenUnmatchedParkRow(data);
 }
 
 /** `open` (default) or `all`; a malformed/duplicate value is null -> 400. */
@@ -2243,16 +2245,20 @@ app.get(
     }
     try {
       // Bounded reads (limit 200 each): this surface must never pull an
-      // unbounded queue into memory. Filtering happens after the bounded read,
-      // so an over-full `open` queue is a bounded slice, not a full page
-      // (documented residual until cursor paging exists).
+      // unbounded queue into memory. W7-R6-F1: the read orders by `receivedAtMs`
+      // DESC and keeps paging while the requested window has room, so reviewed
+      // rows can no longer consume the `open` budget and hide a newly parked
+      // callback behind an id-ordered slice. `open` is pushed INTO the read (not
+      // only filtered after it) for exactly that reason; legacy rows without the
+      // field are still returned by the bounded legacy sweep.
+      const wantOpen = filter === "open";
       const [orders, stock] = await Promise.all([
-        listUnmatchedPetpoojaOrders(200),
-        listUnmatchedPetpoojaStock(200),
+        listUnmatchedPetpoojaOrders(200, { openOnly: wantOpen }),
+        listUnmatchedPetpoojaStock(200, { openOnly: wantOpen }),
       ]);
       res.status(200).json({
-        orders: filter === "all" ? orders : orders.filter((row) => isOpenUnmatchedPark(row.data)),
-        stock: filter === "all" ? stock : stock.filter((row) => isOpenUnmatchedPark(row.data)),
+        orders: wantOpen ? orders.filter((row) => isOpenUnmatchedPark(row.data)) : orders,
+        stock: wantOpen ? stock.filter((row) => isOpenUnmatchedPark(row.data)) : stock,
       });
     } catch (err: unknown) {
       respondRouteError(res, err, 500, {

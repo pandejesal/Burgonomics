@@ -107,8 +107,16 @@ export async function optionalAuth(
  * header is a guest. This strict rule is deliberate — a client that sends a
  * revoked, forged, malformed or empty bearer must not be silently downgraded
  * to a guest, or it could bind another customer's identity on checkout/quote
- * routes. The bearer scheme is matched case-insensitively; any OTHER present
- * scheme is also a 401 (fail closed), never a guest fallback.
+ * routes. The bearer scheme is matched case-insensitively by the shared
+ * `parseBearerToken` (W7-R5-F2 removed the inline copy of that regex here, so a
+ * spelling can never again be accepted on one auth lane and refused on
+ * another); any OTHER present scheme is also a 401 (fail closed), never a guest
+ * fallback.
+ *
+ * A DUPLICATED/array Authorization header is refused the same 401: two
+ * credentials in one header are not "close enough", and the old code threw a
+ * TypeError on an array (`authHeader.trim` is not a function) — a 500 on a
+ * money route for a malformed request.
  */
 export async function optionalAuthWithRevocationCheck(
   req: AuthenticatedRequest,
@@ -120,13 +128,13 @@ export async function optionalAuthWithRevocationCheck(
     next();
     return;
   }
-  const bearer = /^bearer\s+(\S+)\s*$/i.exec(authHeader.trim());
-  if (!bearer) {
+  const token = Array.isArray(authHeader) ? null : parseBearerToken(authHeader);
+  if (!token) {
     res.status(401).json({ error: "Unauthorized: Token verification failed or revoked" });
     return;
   }
   try {
-    req.user = await auth.verifyIdToken(bearer[1], true);
+    req.user = await auth.verifyIdToken(token, true);
     next();
   } catch {
     res.status(401).json({ error: "Unauthorized: Token verification failed or revoked" });
@@ -524,6 +532,39 @@ export function assertBranchAccess(
  */
 export const MAX_STORE_REFERENCE_LENGTH = 100;
 
+/**
+ * THE store -> branch resolution step, shared by every server reader (staff
+ * branch gates AND the rating writer, W7-R5-F7).
+ *
+ * The authoritative mapping is `admin_stores_private/{storeId}` first with the
+ * public `stores/{id}.partnerBranchId` as the migration fallback (see
+ * `resolveStoreOutletIds`); nothing inside the client-copyable order snapshot is
+ * ever trusted as the link. Returns null when the store has no resolvable
+ * outlet, does not exist, or the lookup fails — callers decide whether that is
+ * a deny (staff paths) or "no authoritative branch" (rating).
+ */
+export async function resolveStoreBranchId(
+  storeId: string | null | undefined,
+  transaction?: Pick<Transaction, "get">
+): Promise<string | null> {
+  if (typeof storeId !== "string" || !storeId) return null;
+  if (storeId.length > MAX_STORE_REFERENCE_LENGTH) return null;
+  try {
+    const storeRef = db.collection("stores").doc(storeId);
+    const snap = transaction ? await transaction.get(storeRef) : await storeRef.get();
+    const { branchId } = await resolveStoreOutletIds(
+      storeId,
+      snap?.exists ? snap.data() : undefined,
+      transaction
+    );
+    return branchId ?? null;
+  } catch {
+    // Unresolvable means "no authoritative branch" — every caller fails closed
+    // on its own terms (null branch / null stamp), never on a raw SDK throw.
+    return null;
+  }
+}
+
 /** Effective branch of an order doc.
  *
  * The customer app writes a NESTED store snapshot (ordersService.ts:393-398
@@ -574,24 +615,11 @@ export async function resolveOrderBranchId(
   }
 
   for (const storeId of candidates) {
-    try {
-      const storeRef = db.collection("stores").doc(storeId);
-      const snap = transaction ? await transaction.get(storeRef) : await storeRef.get();
-      // The authoritative mapping is read private-first inside the caller's
-      // transaction; the public field is a migration-only fallback. Nothing in
-      // the client-copyable order snapshot is ever trusted as the link.
-      const { branchId: linked } = await resolveStoreOutletIds(
-        storeId,
-        snap?.exists ? snap.data() : undefined,
-        transaction
-      );
-      if (linked) {
-        // Cross-check: a forged client branchId must not override the store's
-        // authoritative outlet.
-        return claimedBranchId && claimedBranchId !== linked ? null : linked;
-      }
-    } catch {
-      // Unresolvable means deny (null falls through below).
+    const linked = await resolveStoreBranchId(storeId, transaction);
+    if (linked) {
+      // Cross-check: a forged client branchId must not override the store's
+      // authoritative outlet.
+      return claimedBranchId && claimedBranchId !== linked ? null : linked;
     }
   }
   // A store reference that cannot be resolved cannot vouch for a claimed

@@ -838,6 +838,10 @@ async function applyStockToggleForItem(
           status: "needs_review",
           reason: `restID ${typeof rest_id === "string" ? rest_id.slice(0, 64) : "(empty)"} did not resolve to a linked branch`,
           receivedAt: FieldValue.serverTimestamp(),
+          // W7-R6-F1: top-level ordering key for the staff review queue. The
+          // server timestamp alone cannot be ordered (legacy rows lack it), so a
+          // deterministic epoch-ms field is what the ordered read pages on.
+          receivedAtMs: Date.now(),
         },
         { merge: true },
       );
@@ -882,6 +886,7 @@ async function applyStockToggleForItem(
           status: "needs_review",
           reason: `product ${productId} does not exist in canonical products`,
           receivedAt: FieldValue.serverTimestamp(),
+          receivedAtMs: Date.now(),
         },
         { merge: true },
       );
@@ -929,6 +934,7 @@ async function applyStockToggleForItem(
           status: "needs_review",
           reason: `product ${productId} ownership mismatch (branch: ${prodData.branchId} vs ${branchId}, item: ${prodData.petpoojaItemId || prodData.itemId} vs ${item_id})`,
           receivedAt: FieldValue.serverTimestamp(),
+          receivedAtMs: Date.now(),
         },
         { merge: true },
       );
@@ -1206,6 +1212,7 @@ async function applyStockToggleForItem(
           status: "needs_review",
           reason: "concurrent stock update",
           receivedAt: FieldValue.serverTimestamp(),
+          receivedAtMs: Date.now(),
         },
         { merge: true },
       );
@@ -1246,6 +1253,7 @@ async function applyStockToggleForItem(
           status: "needs_review",
           reason: `product ${productId} ownership mismatch on write`,
           receivedAt: FieldValue.serverTimestamp(),
+          receivedAtMs: Date.now(),
         },
         { merge: true },
       );
@@ -1437,6 +1445,8 @@ async function parkUnmatchedStockToggle(params: {
         status: "needs_review",
         reason,
         receivedAt: FieldValue.serverTimestamp(),
+        // Same top-level ordering key as the other park sites (W7-R6-F1).
+        receivedAtMs: Date.now(),
       },
       { merge: true },
     );
@@ -3325,6 +3335,10 @@ async function parkUnmatchedPetpoojaOrder(params: {
     eventHash: historyEvent.eventHash,
     history,
     receivedAt: FieldValue.serverTimestamp(),
+    // W7-R6-F1: the SAME epoch-ms instant the history event carries, promoted
+    // to the top level so the staff review queue can order (and bound) on it.
+    // Firestore refuses to order on a server-timestamp sentinel.
+    receivedAtMs: historyEvent.receivedAtMs,
   };
   let parkError: any = null;
   try {
@@ -5070,40 +5084,85 @@ export async function handlePetpoojaWebhook(
 const UNMATCHED_ORDER_COLLECTION = "unmatched_petpooja_orders";
 const UNMATCHED_STOCK_COLLECTION = "unmatched_petpooja_stock";
 
+/** One parked row as returned by the list helpers. */
+export interface PetpoojaUnmatchedRow {
+  id: string;
+  data: Record<string, any>;
+}
+
+/** Optional read behaviour for {@link readUnmatchedRows}. */
+export interface PetpoojaUnmatchedReadOptions {
+  /**
+   * Return only rows that still need a decision (`status` absent or not
+   * `reviewed`/`ignored`) and keep reading until that window is full. Reviewed
+   * rows then cannot consume the open budget of the review surface.
+   */
+  openOnly?: boolean;
+}
+
 /**
  * Brand review/drainer surface (#18, server helper): lists bounded
  * `unmatched_petpooja_orders` review rows so ops can drain the queue.
  * Read-only; replaying a row means re-delivering the vendor callback (or a
  * future staff action), never applying parked evidence blindly.
  *
- * The read is a single collection query + `limit` with NO `orderBy`: ordering
- * by `receivedAt` alone would make Firestore skip legacy rows that never wrote
- * that field, and a second `orderBy` would demand a composite index. Rows are
- * therefore sorted newest-first in JS. Because the window is bounded BEFORE the
- * sort, a queue larger than `limit` yields a bounded id-ordered slice rather
- * than a global newest-first page — documented residual until cursor paging.
+ * W7-R6-F1 (P2): the old read was `limit` with NO `orderBy`, sorted in JS
+ * afterwards. Park doc ids are deterministic hashes, so that bounded window was
+ * an ARBITRARY id-ordered subset: once roughly `limit` reviewed rows existed,
+ * every newly parked callback (highest received time, unrelated id) was
+ * permanently invisible. Every park now stamps a top-level `receivedAtMs`, so
+ * the read orders by `receivedAtMs` DESC and walks bounded keyset pages until
+ * the requested window is full. Legacy rows (parked before the field existed)
+ * are EXCLUDED by that ordered query, so one bounded unordered sweep still
+ * returns them, sorted last rather than dropped.
  */
 export async function listUnmatchedPetpoojaOrders(
   limit: number = 50,
-): Promise<Array<{ id: string; data: Record<string, any> }>> {
-  return readUnmatchedRows(UNMATCHED_ORDER_COLLECTION, limit);
+  options: PetpoojaUnmatchedReadOptions = {},
+): Promise<PetpoojaUnmatchedRow[]> {
+  return readUnmatchedRows(UNMATCHED_ORDER_COLLECTION, limit, options);
 }
 
 /**
  * The stock counterpart of {@link listUnmatchedPetpoojaOrders}: bounded,
  * newest-first rows from the server-only `unmatched_petpooja_stock` queue. It
  * had no reader at all, so a parked Item On/Off toggle was invisible to staff.
- * Same single-collection read + JS sort (no composite index, legacy-safe).
+ * Same ordered/keyset read with the legacy sweep (no composite index).
  */
 export async function listUnmatchedPetpoojaStock(
   limit: number = 50,
-): Promise<Array<{ id: string; data: Record<string, any> }>> {
-  return readUnmatchedRows(UNMATCHED_STOCK_COLLECTION, limit);
+  options: PetpoojaUnmatchedReadOptions = {},
+): Promise<PetpoojaUnmatchedRow[]> {
+  return readUnmatchedRows(UNMATCHED_STOCK_COLLECTION, limit, options);
+}
+
+/**
+ * A parked row is still OPEN until it carries a terminal review verdict. Shared
+ * by the list read and the HTTP route so the ordering window and the `open`
+ * filter can never drift apart.
+ */
+export function isOpenUnmatchedParkRow(data: Record<string, any>): boolean {
+  const status = typeof data?.status === "string" ? data.status.trim().toLowerCase() : "";
+  return status !== "reviewed" && status !== "ignored";
 }
 
 /** Bounded review window: one request can never pull an unbounded queue. */
+const UNMATCHED_PAGE_MAX = 200;
+
+/**
+ * Keyset-page ceiling for a single review read. Pages are walked only while the
+ * requested window still has room, so reviewed rows cannot starve it; the whole
+ * read stays bounded at `UNMATCHED_READ_MAX_PAGES * UNMATCHED_PAGE_MAX` docs.
+ */
+const UNMATCHED_READ_MAX_PAGES = 5;
+
+/** Bounded sweep window for rows parked before `receivedAtMs` existed. */
+const UNMATCHED_LEGACY_SCAN_MAX = 200;
+
 function boundedUnmatchedLimit(limit: number): number {
-  return Number.isFinite(limit) ? Math.min(Math.max(Math.floor(limit), 1), 200) : 50;
+  return Number.isFinite(limit)
+    ? Math.min(Math.max(Math.floor(limit), 1), UNMATCHED_PAGE_MAX)
+    : 50;
 }
 
 /**
@@ -5139,21 +5198,110 @@ function unmatchedReceivedAtMs(data: any): number {
 async function readUnmatchedRows(
   collectionName: string,
   limit: number,
-): Promise<Array<{ id: string; data: Record<string, any> }>> {
+  options: PetpoojaUnmatchedReadOptions = {},
+): Promise<PetpoojaUnmatchedRow[]> {
   const bounded = boundedUnmatchedLimit(limit);
-  let query: any = db.collection(collectionName);
-  if (typeof query.limit === "function") query = query.limit(bounded);
-  if (!query || typeof query.get !== "function") return [];
-  const snap = await query.get();
-  const rows = (snap?.docs || []).slice(0, bounded).map((doc: any) => ({
-    id: String(doc?.id ?? ""),
-    data: (typeof doc?.data === "function" ? doc.data() : undefined) || {},
-  }));
+  const openOnly = options.openOnly === true;
+  const rows: PetpoojaUnmatchedRow[] = [];
+  const seenIds = new Set<string>();
+
+  const windowFull = (): boolean => {
+    if (!openOnly) return rows.length >= bounded;
+    let open = 0;
+    for (const row of rows) if (isOpenUnmatchedParkRow(row.data)) open += 1;
+    return open >= bounded;
+  };
+
+  const remember = (docs: any[]): void => {
+    for (const doc of docs) {
+      const id = String(doc?.id ?? "");
+      if (!id || seenIds.has(id)) continue;
+      seenIds.add(id);
+      rows.push({
+        id,
+        data: (typeof doc?.data === "function" ? doc.data() : undefined) || {},
+      });
+    }
+  };
+
+  // ── NEWEST-FIRST KEYSET PAGES ─────────────────────────────────────────────
+  // Ordered on the single field every park now writes, so no composite index is
+  // required. Pages continue while the window still has room, which is what
+  // keeps reviewed rows from consuming an `open` read's budget.
+  let orderedReadServed = false;
+  try {
+    let cursor: any = null;
+    for (let page = 0; page < UNMATCHED_READ_MAX_PAGES && !windowFull(); page += 1) {
+      let query: any = db.collection(collectionName);
+      if (!query || typeof query.orderBy !== "function" || typeof query.get !== "function") break;
+      query = query.orderBy("receivedAtMs", "desc");
+      if (cursor && typeof query.startAfter === "function") query = query.startAfter(cursor);
+      if (typeof query.limit === "function") query = query.limit(bounded);
+      const snap = await query.get();
+      orderedReadServed = true;
+      const docs = Array.isArray(snap?.docs) ? snap.docs : [];
+      remember(docs);
+      // A short page is the end of the ordered result set.
+      if (docs.length < bounded) break;
+      cursor = docs[docs.length - 1];
+    }
+  } catch (err: any) {
+    // An ordering/keyset refusal is not evidence the queue is empty: fall
+    // through to the bounded unordered read below rather than hiding rows.
+    console.warn(
+      `[Petpooja 86ing] ordered review read failed for ${collectionName} — falling back to a bounded unordered read:`,
+      err?.message || err,
+    );
+  }
+
+  if (!orderedReadServed) {
+    // Backend/test double without `orderBy` (or the ordered query refused): the
+    // historical single bounded read, still newest-first after the JS sort.
+    try {
+      let query: any = db.collection(collectionName);
+      if (typeof query.limit === "function") query = query.limit(bounded);
+      if (query && typeof query.get === "function") {
+        const snap = await query.get();
+        remember(Array.isArray(snap?.docs) ? snap.docs : []);
+      }
+    } catch (err: any) {
+      console.warn(
+        `[Petpooja 86ing] bounded review read failed for ${collectionName}:`,
+        err?.message || err,
+      );
+    }
+  }
+
+  // ── LEGACY SWEEP ──────────────────────────────────────────────────────────
+  // Firestore EXCLUDES documents missing the `orderBy` field, so rows parked
+  // before `receivedAtMs` existed would vanish entirely. One bounded unordered
+  // scan keeps them visible; they carry no ordering key and sort last.
+  if (!windowFull()) {
+    try {
+      let query: any = db.collection(collectionName);
+      const scanSize = Math.min(Math.max(bounded, 50), UNMATCHED_LEGACY_SCAN_MAX);
+      if (typeof query.limit === "function") query = query.limit(scanSize);
+      if (query && typeof query.get === "function") {
+        const snap = await query.get();
+        const docs = Array.isArray(snap?.docs) ? snap.docs : [];
+        remember(
+          docs.filter((doc: any) => {
+            const data = (typeof doc?.data === "function" ? doc.data() : undefined) || {};
+            const raw = data?.receivedAtMs;
+            return !(typeof raw === "number" && Number.isFinite(raw));
+          }),
+        );
+      }
+    } catch (err: any) {
+      console.warn(
+        `[Petpooja 86ing] legacy review sweep failed for ${collectionName}:`,
+        err?.message || err,
+      );
+    }
+  }
+
   return rows.sort(
-    (
-      a: { id: string; data: Record<string, any> },
-      b: { id: string; data: Record<string, any> },
-    ) =>
+    (a: PetpoojaUnmatchedRow, b: PetpoojaUnmatchedRow) =>
       unmatchedReceivedAtMs(b.data) - unmatchedReceivedAtMs(a.data) ||
       a.id.localeCompare(b.id),
   );

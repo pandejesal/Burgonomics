@@ -369,3 +369,144 @@ describe("capture recovery — refunded rows leave the scan lane", () => {
     expect(order.petpoojaSyncStatus).toBeUndefined();
   });
 });
+
+/**
+ * W7-R6-F3 (P3) — the refunded branch must ALSO stand the OPS side down.
+ *
+ * A late capture refund (or an externally settled capture) left a permanent
+ * `captureStall` counter on the order and an open `needs_review` case in
+ * `unmatched_payments` with a live escalation alert — for money that had
+ * already been returned. The sweep now retires the case through
+ * `markCaseRefundedExternally` (superseding an undelivered alert) and nulls the
+ * stall counter in a fresh-read transaction.
+ */
+describe("capture recovery — refunded rows stand the ops case down", () => {
+  const casePath = (paymentId: string) => `unmatched_payments/ump_gate_${paymentId}`;
+  const caseOf = (paymentId: string) => docs.get(casePath(paymentId));
+
+  const STALL = {
+    sinceMs: 1,
+    lastState: "refund_pending",
+    count: 3,
+    escalatedAtMs: 0,
+  };
+
+  it("settles an open ops case and clears captureStall for an already-refunded row", async () => {
+    const paymentId = seedRefundedRowInLane("ord_refunded_case", "refund_pending", {
+      captureStall: { ...STALL },
+    });
+    docs.set(casePath(paymentId), {
+      orderId: "ord_refunded_case",
+      razorpayPaymentId: paymentId,
+      status: "needs_review",
+      alertDelivery: {
+        state: "pending",
+        attempts: 2,
+        alertKind: "stuck_decision",
+        leaseUntilMs: 0,
+        nextAttemptAtMs: 0,
+      },
+    });
+
+    const stats = await recoverStuckCaptureFulfilments();
+
+    expect(stats.refunded).toBe(1);
+    expect(stats.completed).toBe(1);
+    expect(stats.failed).toBe(0);
+
+    // The scan lane is retired AND the stall counter is gone: nothing pages
+    // staff about a decision that no longer exists.
+    const order = orderOf("ord_refunded_case");
+    expect(order.captureFulfillmentState).toBe("refunded");
+    expect(order.captureStall).toBeNull();
+
+    const caseDoc = caseOf(paymentId);
+    expect(caseDoc?.status).toBe("refunded_externally");
+    expect(caseDoc?.staffAction).toBe("refund_already_issued_do_not_confirm");
+    expect(caseDoc?.alertDelivery?.state).toBe("superseded");
+    expect(caseDoc?.alertDelivery?.lastError).toBe("refunded_externally");
+    // Money behavior is unchanged: the coupon slot is still settled as proven.
+    expect(couponCalls).toHaveLength(1);
+    expect(couponCalls[0].opts).toEqual({ refundProven: true });
+  });
+
+  it("leaves a DELIVERED alert untouched (staff may already hold the page)", async () => {
+    const paymentId = seedRefundedRowInLane("ord_refunded_delivered", "refund_failed", {
+      captureStall: { ...STALL },
+    });
+    docs.set(casePath(paymentId), {
+      orderId: "ord_refunded_delivered",
+      razorpayPaymentId: paymentId,
+      status: "needs_review",
+      alertDelivery: {
+        state: "delivered",
+        attempts: 1,
+        alertKind: "stuck_decision",
+        deliveredAtMs: 12345,
+      },
+    });
+
+    await recoverStuckCaptureFulfilments();
+
+    const caseDoc = caseOf(paymentId);
+    expect(caseDoc?.status).toBe("refunded_externally");
+    expect(caseDoc?.alertDelivery?.state).toBe("delivered");
+    expect(caseDoc?.alertDelivery?.deliveredAtMs).toBe(12345);
+    expect(orderOf("ord_refunded_delivered").captureStall).toBeNull();
+  });
+
+  it("never rewrites a case staff already settled", async () => {
+    const paymentId = seedRefundedRowInLane("ord_refunded_resolved", "refund_pending", {
+      captureStall: { ...STALL },
+    });
+    docs.set(casePath(paymentId), {
+      orderId: "ord_refunded_resolved",
+      razorpayPaymentId: paymentId,
+      status: "resolved",
+      staffAction: "refunded_by_staff",
+    });
+
+    await recoverStuckCaptureFulfilments();
+
+    const caseDoc = caseOf(paymentId);
+    expect(caseDoc?.status).toBe("resolved");
+    expect(caseDoc?.staffAction).toBe("refunded_by_staff");
+    // The stall counter still clears: the refund is terminal either way.
+    expect(orderOf("ord_refunded_resolved").captureStall).toBeNull();
+  });
+
+  it("is replay-idempotent: a second sweep writes nothing new", async () => {
+    const paymentId = seedRefundedRowInLane("ord_refunded_case_replay", "refund_pending", {
+      captureStall: { ...STALL },
+    });
+    docs.set(casePath(paymentId), {
+      orderId: "ord_refunded_case_replay",
+      razorpayPaymentId: paymentId,
+      status: "needs_review",
+      alertDelivery: { state: "pending", attempts: 1, alertKind: "stuck_decision" },
+    });
+
+    const first = await recoverStuckCaptureFulfilments();
+    expect(first.refunded).toBe(1);
+    // Scope to the money/ops documents: the sweep also touches its cursor lock
+    // doc on every tick, which is not this row's state.
+    const rowWrites = () =>
+      writeLog.filter(
+        (w) => w.path === orderPath("ord_refunded_case_replay") || w.path === casePath(paymentId)
+      );
+    const caseAfterFirst = JSON.parse(JSON.stringify(caseOf(paymentId)));
+    const writesAfterFirst = rowWrites().length;
+    expect(writesAfterFirst).toBeGreaterThan(0);
+    const couponCallsAfterFirst = couponCalls.length;
+
+    const second = await recoverStuckCaptureFulfilments();
+
+    // The retired mirror keeps the row out of every scan lane.
+    expect(second.scanned).toBe(0);
+    expect(second.refunded).toBe(0);
+    expect(rowWrites()).toHaveLength(writesAfterFirst);
+    expect(couponCalls).toHaveLength(couponCallsAfterFirst);
+    expect(caseOf(paymentId)).toEqual(caseAfterFirst);
+    expect(orderOf("ord_refunded_case_replay").captureFulfillmentState).toBe("refunded");
+  });
+});

@@ -18,7 +18,7 @@ const PRIVATE_FIRST_READERS: Array<[string, RegExp]> = [
   ["src/modules/payments/outletStatus.ts", /await resolveStoreOutletIds\(/],
   ["src/modules/orders/createOnlineDraft.ts", /await resolveStoreOutletIds\(/],
   ["src/modules/orders/createCashOrder.ts", /await resolveStoreOutletIds\(/],
-  ["src/modules/orders/orderRating.ts", /await resolveOrderBranchId\(order, tx\)/],
+  ["src/modules/orders/orderRating.ts", /await resolveStoreBranchId\(/],
   ["src/modules/stores/storeStatus.ts", /await findStoreIdsByPrivateOutletId\(/],
   ["src/modules/petpooja/testRunner.ts", /await findStoreIdsByPrivateOutletId\(/],
   ["src/modules/stores/resolveStoreWrite.ts", /await resolveStoreOutletIds\(/],

@@ -2852,6 +2852,82 @@ async function resolveCapturedGatewayOrderId(
 }
 
 /**
+ * W7-R6-F2 (P3) — retire the `already confirmed` mirror of a recovered capture
+ * from a FRESH TRANSACTIONAL READ.
+ *
+ * The pre-read snapshot cannot decide the POS queue stamp: a reconciliation
+ * park, a recorded POS acceptance, or a settle that commits between that read
+ * and this write must survive. So the queue fields are recomputed from the
+ * transaction's own read (the same contract `captureRecovery.retireConfirmedMarker`
+ * and `petpooja/orderPush.ts#queueOrderForPetpoojaRetry` honour), and the
+ * `captureFulfillmentState: "confirmed"` marker always lands so the row leaves
+ * the recovery lane.
+ *
+ * Without `runTransaction` the stamp FAILS CLOSED: only the idempotent marker is
+ * written, and the skipped stamp is logged + snapshotted instead of guessed.
+ * A transaction fault likewise writes nothing — the sweep retries next tick.
+ */
+async function stampRecoveredConfirmation(args: {
+  orderRef: any;
+  orderId: string;
+  razorpayPaymentId: string;
+}): Promise<void> {
+  const markerFields = {
+    captureFulfillmentState: "confirmed",
+    updatedAt: FieldValue.serverTimestamp(),
+  };
+
+  if (!db || typeof (db as any).runTransaction !== "function") {
+    console.warn(
+      `[Capture Recovery] no transaction support — retiring order ${args.orderId} ` +
+        `(payment ${args.razorpayPaymentId}) without a POS queue stamp (fail closed)`
+    );
+    await captureErrorSnapshot({
+      source: "payments",
+      severity: "medium",
+      message:
+        `Capture recovery could not queue order ${args.orderId} for POS retry: no ` +
+        `runTransaction support, so no pending_retry stamp was written (fail closed) — ` +
+        `the order is confirmed and needs operator attention for the KOT`,
+      orderId: args.orderId,
+      razorpayPaymentId: args.razorpayPaymentId || undefined,
+    }).catch(() => undefined);
+    try {
+      await args.orderRef.set(markerFields, { merge: true });
+    } catch (err: any) {
+      console.warn(
+        `[Capture Recovery] could not retire the confirmed marker for ${args.orderId}:`,
+        err?.message || err
+      );
+    }
+    return;
+  }
+
+  try {
+    await (db as any).runTransaction(async (tx: any) => {
+      const fresh = await tx.get(args.orderRef);
+      if (!fresh?.exists) return;
+      const freshOrder =
+        ((typeof fresh.data === "function" ? fresh.data() : fresh) || {}) as Record<string, any>;
+      // A row that is terminal NOW is never queued or pushed, whatever the
+      // pre-read said.
+      const queueFields = isTerminalOrderStatus(freshOrder)
+        ? {}
+        : posSyncQueueFields(freshOrder);
+      tx.set(args.orderRef, { ...markerFields, ...queueFields }, { merge: true });
+    });
+  } catch (err: any) {
+    // Fail closed: no queue stamp is GUESSED from the stale pre-read. The row
+    // keeps its previous marker and the next sweep retries this lane.
+    console.warn(
+      `[Capture Recovery] could not retire the confirmed marker for ${args.orderId} ` +
+        `(payment ${args.razorpayPaymentId}) — retried next tick:`,
+      err?.message || err
+    );
+  }
+}
+
+/**
  * RECOVERY-ONLY confirmation (scheduled capture-gate sweep).
  *
  * Used when a paid order's fulfilment decision is `fulfillable` but no channel
@@ -2951,6 +3027,10 @@ export async function completeRecoveredCapture(args: {
       orderData?.paymentStatus === "completed" ||
       lifecycleCode === "CONFIRMED";
     if (alreadyConfirmed) {
+      // `terminal` still comes from this pre-read: it drives ONLY the coupon
+      // settlement and whether the inline KOT push is attempted (both unchanged
+      // money/ops behavior). The POS queue stamp below is decided separately,
+      // from a fresh transactional read.
       const terminal = isTerminalOrderStatus(orderData);
       // Durable POS queue + push, exactly like the fresh-confirm lane below:
       // an already-confirmed order whose confirm died before any queue stamp
@@ -2958,15 +3038,17 @@ export async function completeRecoveredCapture(args: {
       // guarded helper is `{}` when acceptance/park/processing already owns
       // the row, and the push dedupes on recorded acceptance — a terminal
       // order is never queued or pushed.
-      const recoveryQueueFields = terminal ? {} : posSyncQueueFields(orderData);
-      await orderRef.set(
-        {
-          captureFulfillmentState: "confirmed",
-          ...recoveryQueueFields,
-          updatedAt: FieldValue.serverTimestamp(),
-        },
-        { merge: true }
-      );
+      //
+      // W7-R6-F2 (P3): this stamp used to be computed from `orderData`, the
+      // pre-read snapshot, and merged unconditionally. A park
+      // (`reconciliation_required` / `petpoojaAmbiguousProcessing`), a POS
+      // acceptance, or a settle that committed between that read and this write
+      // was overwritten with `pending_retry` — the parked row then retried and a
+      // dead-letter replay could ring the kitchen twice. The write now re-reads
+      // inside `runTransaction` and recomputes terminality + the guarded queue
+      // fields from THAT read, and fails closed (no queue stamp) without
+      // `runTransaction`, mirroring `captureRecovery.retireConfirmedMarker`.
+      await stampRecoveredConfirmation({ orderRef, orderId, razorpayPaymentId });
       // A confirmation can write CONFIRMED and then die before its coupon
       // commit; every later capture is `already_confirmed`, so THIS is the last
       // automatic chance to close the obligation. A terminal order is settled

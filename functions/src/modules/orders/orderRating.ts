@@ -1,8 +1,9 @@
 import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 import { serviceError } from "../../core/errors";
-import { MAX_STORE_REFERENCE_LENGTH, resolveOrderBranchId } from "../../core/middleware";
+import { MAX_STORE_REFERENCE_LENGTH, resolveStoreBranchId } from "../../core/middleware";
 import { MAX_RATING_COMMENT_LENGTH, ORDER_ID_PATTERN } from "../../core/validation";
+import { isOrderOwnedByCanonicalUid } from "./orderOwnership";
 import { COMPLETED_STATUS_CODES } from "./orderStatus";
 
 /**
@@ -121,13 +122,17 @@ function readStatusCode(order: Record<string, any>): string {
 }
 
 /**
- * The store the order was placed at: explicit `storeId`, else the nested
- * snapshot. Both references are client-copyable, so an order whose two
- * references DISAGREE describes two different stores — fail closed (null)
- * rather than pick whichever suits the caller. Mirrors `resolveOrderBranchId`
- * in core/middleware.ts, including the shared length cap on a lookup key.
+ * The store reference an order carries: explicit `storeId`, else the nested
+ * snapshot. Both are client-copyable, so a CONFLICT is reported separately
+ * instead of being collapsed into "no store": an order whose two references
+ * name different stores describes two different stores, and no branch may be
+ * stamped from that contradiction. Mirrors `resolveOrderBranchId` in
+ * core/middleware.ts, including the shared length cap on a lookup key.
  */
-function readStoreId(order: Record<string, any>): string | null {
+function readStoreReference(order: Record<string, any>): {
+  storeId: string | null;
+  conflicting: boolean;
+} {
   const candidates: string[] = [];
   const explicit = typeof order?.storeId === "string" ? order.storeId.trim() : "";
   if (explicit && explicit.length <= MAX_STORE_REFERENCE_LENGTH) {
@@ -140,9 +145,41 @@ function readStoreId(order: Record<string, any>): string | null {
       candidates.push(nestedId);
     }
   }
-  // Contradictory references: the order contradicts itself, store nothing.
-  if (new Set(candidates).size > 1) return null;
-  return candidates[0] ?? null;
+  if (new Set(candidates).size > 1) {
+    return { storeId: null, conflicting: true };
+  }
+  return { storeId: candidates[0] ?? null, conflicting: false };
+}
+
+/**
+ * Branch stamped on the rating (W7-R5-F7).
+ *
+ * The store->branch mapping is resolved FIRST, exactly like the store
+ * reference itself:
+ * a rating that trusted the client-written `order.branchId` could be filed
+ * against an outlet the order was never placed at. When the store resolves a
+ * branch it is authoritative, and a disagreeing order claim yields `null`
+ * (never the forged claim, never the conflicting authoritative value silently
+ * overriding a claim to another live outlet). Only an order with NO usable
+ * store reference falls back to its own `branchId`, and a self-contradictory
+ * store pair stamps nothing at all.
+ */
+async function resolveRatingBranchId(
+  order: Record<string, any>,
+  storeReference: { storeId: string | null; conflicting: boolean },
+  transaction: Pick<FirebaseFirestore.Transaction, "get"> | undefined
+): Promise<string | null> {
+  const claimedBranchId =
+    typeof order?.branchId === "string" && order.branchId.trim()
+      ? order.branchId.trim()
+      : null;
+  if (storeReference.conflicting) return null;
+  const storeBranchId = storeReference.storeId
+    ? await resolveStoreBranchId(storeReference.storeId, transaction)
+    : null;
+  if (!storeBranchId) return claimedBranchId;
+  if (claimedBranchId && claimedBranchId !== storeBranchId) return null;
+  return storeBranchId;
 }
 
 /**
@@ -285,9 +322,15 @@ export async function createOrderRating(
 
       // 2. The order must exist and belong to the caller. Absent and foreign
       // answer the SAME 403 so the endpoint is not an order-existence oracle.
+      //
+      // Ownership is CANONICAL (W7-R5-F6): `customerId` owns the order, `userId`
+      // is a legacy fallback only when `customerId` is absent, and an order
+      // whose two aliases disagree is owned by the canonical account ONLY — the
+      // stale alias can no longer rate it. Before this, `customerId === uid ||
+      // userId === uid` let {customerId:A, userId:B} be rated by either account.
       const orderSnap = await tx.get(orderRef);
       const order = (orderSnap.exists ? orderSnap.data() || {} : {}) as Record<string, any>;
-      if (!orderSnap.exists || (order.customerId !== uid && order.userId !== uid)) {
+      if (!orderSnap.exists || !isOrderOwnedByCanonicalUid(order, uid)) {
         throw serviceError(
           "ORDER_NOT_OWNED",
           "This order does not belong to the signed-in account.",
@@ -306,13 +349,11 @@ export async function createOrderRating(
 
       // 3. Branch/store are stamped from the ORDER, never from the body: a
       // client-supplied branch could park the rating against the wrong outlet.
-      // The explicit branchId is the same client-claim the staff paths read;
-      // otherwise the authoritative stores/{id}.partnerBranchId mapping resolves.
-      const explicitBranchId =
-        typeof order.branchId === "string" && order.branchId.trim()
-          ? order.branchId.trim()
-          : null;
-      const branchId = explicitBranchId ?? (await resolveOrderBranchId(order, tx));
+      // The authoritative store->branch mapping is resolved first; the order's
+      // own `branchId` is only a fallback for an order with no linked store
+      // (W7-R5-F7).
+      const storeReference = readStoreReference(order);
+      const branchId = await resolveRatingBranchId(order, storeReference, tx);
 
       const payload: Record<string, any> = {
         orderId,
@@ -322,7 +363,7 @@ export async function createOrderRating(
         // The doc id already pins the rating to the order; the field is kept so a
         // collection query/export is self-describing.
         branchId,
-        storeId: readStoreId(order),
+        storeId: storeReference.storeId,
         createdAt: FieldValue.serverTimestamp(),
         updatedAt: FieldValue.serverTimestamp(),
       };

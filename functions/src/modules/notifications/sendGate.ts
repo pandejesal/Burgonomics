@@ -13,6 +13,10 @@ import {
   classifyPurpose,
   isCustomerPurpose,
 } from "./registry";
+import {
+  MARKETING_CONSENT_PURPOSE,
+  readConsentDecision,
+} from "../consent/consentGate";
 
 /**
  * The single send gate (contract §2, §11).
@@ -33,6 +37,7 @@ export type SendGateReason =
   | "customer_recipient_missing"
   | "customer_topic_forbidden"
   | "broadcast_purpose_forbidden"
+  | "marketing_consent_withdrawn"
   | "untrusted_actor"
   | "system_recipient_missing"
   | "system_topic_forbidden"
@@ -286,6 +291,39 @@ export async function resolveSend(request: SendRequest): Promise<ApprovedSend> {
   const tokens = normalizeTokens(request);
   const recipientUid = asNonEmptyString(request.recipientUid);
   const topic = asNonEmptyString(request.topic);
+
+  // DPDP consent-state gate (W7-R5-F1) for a DIRECT promotional send.
+  //
+  // `device_prefs` is the per-installation toggle; the ACCOUNT-level decision
+  // recorded by the privacy banner/settings lives in
+  // `users/{uid}/consent_state/marketing`, and an explicit withdrawal there
+  // must win. This covers a single-recipient offers/announcements send; the
+  // `all_devices` broadcast has no per-recipient identity here and is gated by
+  // the same reader inside `broadcastToDevices` before any token is addressed.
+  // Absent or unreadable state never blocks (consentGate.ts).
+  if (
+    !broadcast &&
+    kind === "customer" &&
+    recipientUid &&
+    (purpose === "offers" || purpose === "announcements")
+  ) {
+    const decision = await readConsentDecision(recipientUid, MARKETING_CONSENT_PURPOSE);
+    if (decision === "withdrawn") {
+      const message =
+        "notification send blocked: the recipient withdrew marketing consent (consent_state)";
+      await quarantineSendFailure({
+        reason: "marketing_consent_withdrawn",
+        purpose,
+        recipientUid,
+        token: typeof request.token === "string" ? request.token : null,
+        actorUid: request.actor?.uid ?? null,
+        source: request.source,
+        payloadType: request.payloadType,
+        message,
+      });
+      throw new SendGateError("marketing_consent_withdrawn", message, purpose);
+    }
+  }
 
   if (broadcast) {
     return {

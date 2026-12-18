@@ -44,6 +44,7 @@ vi.mock("../src/core/firebase", () => ({
 
 import {
   optionalAuth,
+  optionalAuthWithRevocationCheck,
   parseBearerToken,
   requireAuth,
 } from "../src/core/middleware";
@@ -81,6 +82,17 @@ async function invokeOptionalAuth(authorization?: string) {
   const res = makeRes();
   const next = vi.fn();
   await optionalAuth(req, res, next);
+  return { req, res, next };
+}
+
+/** The money-route variant. `authorization` may be an array (duplicate header). */
+async function invokeOptionalAuthRevocation(authorization?: unknown) {
+  const req: any = {
+    headers: authorization === undefined ? {} : { authorization },
+  };
+  const res = makeRes();
+  const next = vi.fn();
+  await optionalAuthWithRevocationCheck(req, res, next);
   return { req, res, next };
 }
 
@@ -193,6 +205,66 @@ describe("optionalAuth recognises the same spellings", () => {
   it("stays a guest with no header", async () => {
     const { req, next } = await invokeOptionalAuth();
     expect(next).toHaveBeenCalledTimes(1);
+    expect(req.user).toBeUndefined();
+  });
+});
+
+describe("optionalAuthWithRevocationCheck shares the parser (W7-R5-F2)", () => {
+  it("admits a lowercase/uppercase bearer with revocation checking", async () => {
+    for (const header of ["bearer valid-token", "BEARER valid-token", "Bearer valid-token"]) {
+      const { req, res, next } = await invokeOptionalAuthRevocation(header);
+      expect(res.status).not.toHaveBeenCalled();
+      expect(next).toHaveBeenCalledTimes(1);
+      expect(req.user).toMatchObject({ uid: "uid_valid" });
+      expect(h.verifyIdToken).toHaveBeenCalledWith("valid-token", true);
+    }
+  });
+
+  it("keeps the guest lane for a truly absent header", async () => {
+    const { res, next } = await invokeOptionalAuthRevocation();
+    expect(res.status).not.toHaveBeenCalled();
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(h.verifyIdToken).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["Bearer"],
+    ["Bearer "],
+    ["bearer"],
+    ["Basic valid-token"],
+    ["Token valid-token"],
+    ["Bearer abc def"],
+    [""],
+  ])("refuses the malformed header %j with 401, never a 500", async (header) => {
+    const { req, res, next } = await invokeOptionalAuthRevocation(header);
+    expect(res.statusCode).toBe(401);
+    expect(res.body.error).toMatch(/Token verification failed or revoked/);
+    expect(next).not.toHaveBeenCalled();
+    expect(req.user).toBeUndefined();
+    expect(h.verifyIdToken).not.toHaveBeenCalled();
+  });
+
+  it("refuses a duplicated/array Authorization header with 401 instead of throwing", async () => {
+    // The old inline `authHeader.trim()` threw a TypeError here (a 500 on a
+    // money route) and two credentials in one header are never "close enough".
+    for (const value of [
+      ["bearer valid-token", "Bearer valid-token"],
+      ["bearer valid-token"],
+      ["Bearer valid-token, Bearer valid-token"],
+    ]) {
+      const { req, res, next } = await invokeOptionalAuthRevocation(value);
+      expect(res.statusCode).toBe(401);
+      expect(next).not.toHaveBeenCalled();
+      expect(req.user).toBeUndefined();
+      expect(h.verifyIdToken).not.toHaveBeenCalled();
+    }
+  });
+
+  it("refuses a lowercase bearer whose token does not verify (401, unchanged)", async () => {
+    const { req, res, next } = await invokeOptionalAuthRevocation("bearer not-a-real-token");
+    expect(res.statusCode).toBe(401);
+    expect(res.body.error).toMatch(/Token verification failed or revoked/);
+    expect(next).not.toHaveBeenCalled();
     expect(req.user).toBeUndefined();
   });
 });

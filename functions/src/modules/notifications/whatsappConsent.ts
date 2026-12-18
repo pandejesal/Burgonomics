@@ -1,4 +1,10 @@
 import { FieldValue } from "firebase-admin/firestore";
+import {
+  WHATSAPP_CONSENT_PURPOSE,
+  readConsentDecision,
+  type ConsentDecision,
+} from "../consent/consentGate";
+import { resolveOrderOwnership } from "../orders/orderOwnership";
 
 /**
  * Owner decision 2026-11-25 #3 (preprod audit cycle 11) — WhatsApp consent.
@@ -15,10 +21,20 @@ import { FieldValue } from "firebase-admin/firestore";
  *      read, so it can neither backdate nor forge consent);
  *   3. a stored `true` WITHOUT a stamp is a legacy default and is NOT consent,
  *      which is why every sender must ask `hasWhatsappConsent`, never the bare
- *      boolean.
+ *      boolean;
+ *   4. (W7-R5-F1) the ORDER flag is only half the test. The account-level
+ *      decision in `users/{uid}/consent_state/whatsapp_updates` is the durable
+ *      evidence behind the app's settings toggle, and an explicit recorded
+ *      `granted: false` wins over an older order flag: `assertWhatsappConsent` /
+ *      `hasEffectiveWhatsappConsent` refuse that account rows. The owner uid is
+ *      resolved CANONICALLY (`customerId`, legacy `userId` fallback), so an
+ *      order whose aliases disagree can never borrow the other account's
+ *      consent. An ABSENT state row does not block (fail-open by absence): the
+ *      order flag remains the customer's decision for accounts that never
+ *      opened the settings toggle.
  *
  * There is no WhatsApp sender in this repo yet; the guard exists so the first
- * one cannot be written against the bare flag.
+ * one cannot be written against the bare flag OR ignore the recorded state.
  */
 export const WHATSAPP_CONSENT_FIELD = "whatsappOptIn";
 export const WHATSAPP_CONSENT_AT_FIELD = "whatsappOptInAt";
@@ -59,7 +75,7 @@ function isConsentStamp(value: unknown): boolean {
 }
 
 /**
- * THE consent question. Every WhatsApp sender must gate on this, never on
+ * THE order-level consent question. A sender must never gate on
  * `order.whatsappOptIn` alone: a legacy document carries `true` because the old
  * default wrote it, not because anybody agreed.
  */
@@ -69,16 +85,101 @@ export function hasWhatsappConsent(order: any): boolean {
   return isConsentStamp(order[WHATSAPP_CONSENT_AT_FIELD]);
 }
 
+export interface WhatsappConsentGateOptions {
+  /** Firestore client or fake. Defaults to the lazy Admin SDK client. */
+  db?: unknown;
+}
+
+export type WhatsappConsentReason =
+  | "allowed"
+  | "order_opt_in_missing"
+  | "consent_state_withdrawn";
+
+export interface WhatsappConsentGateResult {
+  allowed: boolean;
+  reason: WhatsappConsentReason;
+  /** Canonical owner uid whose consent_state was consulted (null = none). */
+  ownerUid: string | null;
+  /**
+   * Account-level decision actually read. `absent`/`unreadable` never block;
+   * they are surfaced so a caller can tell "no recorded decision" from
+   * "withdrawn".
+   */
+  consentState: ConsentDecision;
+}
+
 /**
- * Fail-closed wrapper for a future sender. A missing consent throws instead of
- * quietly skipping, so a bug in the caller is visible rather than silent.
+ * The combined gate: order evidence AND the account's recorded state.
+ *
+ * Refuses when either layer says no, and is deliberately TOTAL (never throws
+ * for an unreadable state row — it reports `unreadable` and allows, see
+ * consentGate.ts).
  */
-export function assertWhatsappConsent(order: any, orderId: string): void {
-  if (hasWhatsappConsent(order)) return;
-  const err: any = new Error(
-    `Order ${orderId} has no recorded WhatsApp consent; refusing to send a WhatsApp message.`
+export async function checkWhatsappConsent(
+  order: any,
+  options: WhatsappConsentGateOptions = {}
+): Promise<WhatsappConsentGateResult> {
+  const ownership = resolveOrderOwnership(order);
+  const ownerUid = ownership.ownerUid;
+
+  if (!hasWhatsappConsent(order)) {
+    return {
+      allowed: false,
+      reason: "order_opt_in_missing",
+      ownerUid,
+      consentState: "absent",
+    };
+  }
+
+  const consentState = await readConsentDecision(
+    ownerUid,
+    WHATSAPP_CONSENT_PURPOSE,
+    { db: options.db }
   );
-  err.code = "WHATSAPP_CONSENT_MISSING";
+  if (consentState === "withdrawn") {
+    return {
+      allowed: false,
+      reason: "consent_state_withdrawn",
+      ownerUid,
+      consentState,
+    };
+  }
+
+  return { allowed: true, reason: "allowed", ownerUid, consentState };
+}
+
+/** Boolean form of the combined gate, for `if (...)` call sites. */
+export async function hasEffectiveWhatsappConsent(
+  order: any,
+  options: WhatsappConsentGateOptions = {}
+): Promise<boolean> {
+  return (await checkWhatsappConsent(order, options)).allowed;
+}
+
+/**
+ * Fail-closed wrapper for the first WhatsApp sender. A missing consent throws
+ * instead of quietly skipping, so a bug in the caller is visible rather than
+ * silent. ASYNC by necessity: the account-level withdrawal lives in Firestore,
+ * so a caller that does not await this guard is not gated at all.
+ *
+ * Codes: `WHATSAPP_CONSENT_MISSING` (no usable order opt-in) and
+ * `WHATSAPP_CONSENT_WITHDRAWN` (the account explicitly withdrew
+ * `whatsapp_updates` after the order flag was recorded). Both are 403.
+ */
+export async function assertWhatsappConsent(
+  order: any,
+  orderId: string,
+  options: WhatsappConsentGateOptions = {}
+): Promise<void> {
+  const gate = await checkWhatsappConsent(order, options);
+  if (gate.allowed) return;
+  const withdrawn = gate.reason === "consent_state_withdrawn";
+  const err: any = new Error(
+    withdrawn
+      ? `Account ${gate.ownerUid ?? "(unknown)"} has withdrawn WhatsApp updates; refusing to send a WhatsApp message for order ${orderId}.`
+      : `Order ${orderId} has no recorded WhatsApp consent; refusing to send a WhatsApp message.`
+  );
+  err.code = withdrawn ? "WHATSAPP_CONSENT_WITHDRAWN" : "WHATSAPP_CONSENT_MISSING";
   err.statusCode = 403;
   throw err;
 }

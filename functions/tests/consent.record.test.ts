@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
   CONSENT_NOTICE_VERSION,
   ConsentError,
+  SUPPORTED_NOTICE_VERSIONS,
   isConsentPurpose,
+  isSupportedNoticeVersion,
   readConsentState,
   recordConsent,
 } from "../src/modules/consent/consent";
@@ -16,6 +18,7 @@ function createFakeDb() {
   const docs = new Map<string, any>();
   let counter = 0;
   let failNextCommit = false;
+  let failNextRead = false;
 
   function collection(path: string): any {
     return {
@@ -38,18 +41,24 @@ function createFakeDb() {
         docs.set(`${path}/${id}`, { ...data });
         return { id };
       },
-      get: async () => ({
-        docs: [...docs.entries()]
-          .filter(
-            ([p]) =>
-              p.startsWith(`${path}/`) &&
-              !p.slice(path.length + 1).includes("/")
-          )
-          .map(([p, data]) => ({
-            id: p.slice(path.length + 1),
-            data: () => data,
-          })),
-      }),
+      get: async () => {
+        if (failNextRead) {
+          failNextRead = false;
+          throw new Error("simulated consent_state read failure");
+        }
+        return {
+          docs: [...docs.entries()]
+            .filter(
+              ([p]) =>
+                p.startsWith(`${path}/`) &&
+                !p.slice(path.length + 1).includes("/")
+            )
+            .map(([p, data]) => ({
+              id: p.slice(path.length + 1),
+              data: () => data,
+            })),
+        };
+      },
     };
   }
 
@@ -96,6 +105,9 @@ function createFakeDb() {
     docs,
     failNextCommit: () => {
       failNextCommit = true;
+    },
+    failNextRead: () => {
+      failNextRead = true;
     },
   };
 }
@@ -271,7 +283,7 @@ describe("DPDP consent records", () => {
     }
   });
 
-  it("returns the latest state sorted by purpose and ignores malformed rows", async () => {
+  it("returns the latest state sorted by purpose and reports malformed rows instead of hiding them (W7-R5-F5)", async () => {
     const { db, docs } = createFakeDb();
     await recordConsent(
       { uid: "cust_a", purpose: "essential", granted: true, nowMs: NOW },
@@ -281,40 +293,109 @@ describe("DPDP consent records", () => {
       { uid: "cust_a", purpose: "marketing", granted: false, nowMs: NOW },
       { db }
     );
-    // A malformed row must not make the whole state unreadable.
+    // A row with no usable purpose is COUNTED, never silently dropped.
     docs.set("users/cust_a/consent_state/broken", { purpose: "broken" });
+    // A usable purpose + boolean decision but no evidence fields is REPAIRED.
+    docs.set("users/cust_a/consent_state/analytics", {
+      purpose: "analytics",
+      granted: false,
+    });
 
     const state = await readConsentState("cust_a", { db });
     expect(state.uid).toBe("cust_a");
     expect(state.noticeVersion).toBe(CONSENT_NOTICE_VERSION);
-    expect(state.purposes.map((p) => p.purpose)).toEqual(["essential", "marketing"]);
-    expect(state.purposes[1].granted).toBe(false);
+    expect(state.purposes.map((p) => p.purpose)).toEqual([
+      "essential",
+      "analytics",
+      "marketing",
+    ]);
+    expect(state.purposes[2].granted).toBe(false);
+    expect(state.projection).toEqual({ repaired: 1, skipped: 1, essentialCoerced: 0 });
+    // The repaired row carries the CURRENT notice version and an honest null
+    // instant — never an invented timestamp.
+    expect(state.purposes[1]).toMatchObject({
+      purpose: "analytics",
+      granted: false,
+      noticeVersion: CONSENT_NOTICE_VERSION,
+      updatedAt: null,
+    });
   });
 
-  it("accepts a custom notice version and rejects an over-long one", async () => {
-    const { db } = createFakeDb();
-    const row = await recordConsent(
+  it("projects a legacy essential:false row back to granted with its original evidence (W7-R5-F5)", async () => {
+    const { db, docs } = createFakeDb();
+    // Written before recordConsent refused essential withdrawals.
+    docs.set("users/cust_a/consent_state/essential", {
+      purpose: "essential",
+      granted: false,
+      noticeVersion: "2026-12-14",
+      method: "settings",
+      updatedAt: "2026-12-01T08:30:00.000Z",
+    });
+
+    const state = await readConsentState("cust_a", { db });
+    expect(state.purposes).toEqual([
+      {
+        purpose: "essential",
+        granted: true,
+        noticeVersion: "2026-12-14",
+        method: "settings",
+        updatedAt: "2026-12-01T08:30:00.000Z",
+      },
+    ]);
+    expect(state.projection).toEqual({ repaired: 0, skipped: 0, essentialCoerced: 1 });
+  });
+
+  it("answers a fixed 503 CONSENT_READ_FAILED when the datastore read breaks (W7-R5-F4)", async () => {
+    const { db, failNextRead } = createFakeDb();
+    failNextRead();
+    await expect(readConsentState("cust_a", { db })).rejects.toMatchObject({
+      statusCode: 503,
+      code: "CONSENT_READ_FAILED",
+      message: "Failed to read consent state",
+    });
+  });
+
+  it("accepts the reviewed notice version and refuses a bogus or over-long one (W7-R5-F3)", async () => {
+    const { db, docs } = createFakeDb();
+    // Omitting the field stamps the current notice version.
+    const implicit = await recordConsent(
+      { uid: "cust_a", purpose: "essential", granted: true, nowMs: NOW },
+      { db }
+    );
+    expect(implicit.noticeVersion).toBe(CONSENT_NOTICE_VERSION);
+    expect(SUPPORTED_NOTICE_VERSIONS).toContain(CONSENT_NOTICE_VERSION);
+
+    // Naming the reviewed version explicitly is accepted.
+    const explicit = await recordConsent(
       {
         uid: "cust_a",
         purpose: "essential",
         granted: true,
-        noticeVersion: "2027-01-01",
+        noticeVersion: CONSENT_NOTICE_VERSION,
+        nowMs: NOW,
       },
       { db }
     );
-    expect(row.noticeVersion).toBe("2027-01-01");
+    expect(explicit.noticeVersion).toBe(CONSENT_NOTICE_VERSION);
+    expect(docs.size).toBeGreaterThan(0);
 
-    await expect(
-      recordConsent(
-        {
-          uid: "cust_a",
-          purpose: "essential",
-          granted: true,
-          noticeVersion: "x".repeat(65),
-        },
-        { db }
-      )
-    ).rejects.toMatchObject({ code: "INVALID_NOTICE_VERSION" });
+    const before = docs.size;
+    for (const noticeVersion of ["2027-01-01", "v1", "a".repeat(65)]) {
+      await expect(
+        recordConsent(
+          {
+            uid: "cust_a",
+            purpose: "marketing",
+            granted: true,
+            noticeVersion,
+            nowMs: NOW,
+          },
+          { db }
+        )
+      ).rejects.toMatchObject({ statusCode: 400, code: "INVALID_NOTICE_VERSION" });
+    }
+    // A refused notice version writes NOTHING (no state row, no event).
+    expect(docs.size).toBe(before);
   });
 
   it("recognises only the reviewed purpose list", () => {
@@ -322,5 +403,14 @@ describe("DPDP consent records", () => {
     expect(isConsentPurpose("analytics")).toBe(true);
     expect(isConsentPurpose("advertising")).toBe(false);
     expect(isConsentPurpose(null)).toBe(false);
+  });
+
+  it("recognises only notice versions this server published (W7-R5-F3)", () => {
+    expect(isSupportedNoticeVersion(CONSENT_NOTICE_VERSION)).toBe(true);
+    expect(isSupportedNoticeVersion("2027-01-01")).toBe(false);
+    expect(isSupportedNoticeVersion("")).toBe(false);
+    expect(isSupportedNoticeVersion(undefined)).toBe(false);
+    // Exactly one version has ever shipped: the current one.
+    expect([...SUPPORTED_NOTICE_VERSIONS]).toEqual([CONSENT_NOTICE_VERSION]);
   });
 });

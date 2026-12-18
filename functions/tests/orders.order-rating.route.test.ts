@@ -54,6 +54,9 @@ const h = vi.hoisted(() => {
     if (token === "guest-token") {
       return { uid: "u_guest", firebase: { sign_in_provider: "anonymous" } };
     }
+    if (token === "anon-token") {
+      return { uid: "u_guest_anon", role: "customer", firebase: { sign_in_provider: "anonymous" } };
+    }
     throw new Error("invalid token");
   });
 
@@ -439,6 +442,71 @@ describe("POST /orders/rate — ownership and identity", () => {
     expect(res.status).toBe(400);
     expect(ratingWrites()).toHaveLength(0);
   });
+
+  it("lets only the canonical customerId of a DISAGREEING order rate it (W7-R5-F6)", async () => {
+    // customerId=A, userId=B: the pre-fix OR-of-aliases let B rate A's order.
+    h.docs.set("orders/ord_alias_conflict", {
+      customerId: "u_owner",
+      userId: "u_other",
+      branchId: "branch_1",
+      status: { code: "DELIVERED", label: "Delivered", kind: "completed", terminal: true },
+    });
+
+    const byAlias = await post({ orderId: "ord_alias_conflict", stars: 5 }, "other-token");
+    expect(byAlias.status).toBe(403);
+    expect((await byAlias.json()).code).toBe("ORDER_NOT_OWNED");
+    expect(ratingWrites()).toHaveLength(0);
+
+    const byCanonical = await post({ orderId: "ord_alias_conflict", stars: 4 });
+    expect(byCanonical.status).toBe(200);
+    expect(ratingWrites()).toHaveLength(1);
+    expect(ratingWrites()[0].data.uid).toBe("u_owner");
+  });
+
+  it("keeps a STAMPED guest-migrated order rateable by the permanent account", async () => {
+    // auth/guestMigration.ts rewrites customerId to the permanent uid, leaves
+    // userId on the anonymous source and stamps it as originalCustomerId.
+    h.docs.set("orders/ord_migrated", {
+      customerId: "u_owner",
+      userId: "u_guest_anon",
+      originalCustomerId: "u_guest_anon",
+      branchId: "branch_1",
+      status: { code: "DELIVERED", label: "Delivered", kind: "completed", terminal: true },
+    });
+
+    const res = await post({ orderId: "ord_migrated", stars: 5 });
+    expect(res.status).toBe(200);
+    expect(ratingWrites()[0].data.uid).toBe("u_owner");
+    expect(ratingWrites()[0].data.orderId).toBe("ord_migrated");
+  });
+
+  it("still refuses the ANONYMOUS source alias of a stamped migration (the stamp proves the permanent owner)", async () => {
+    h.docs.set("orders/ord_migrated_alias", {
+      customerId: "u_owner",
+      userId: "u_guest_anon",
+      originalCustomerId: "u_guest_anon",
+      branchId: "branch_1",
+      status: { code: "DELIVERED", label: "Delivered", kind: "completed", terminal: true },
+    });
+    // The anonymous source of a migrated order is not its owner, whatever the
+    // stamp says: only the permanent account may rate it.
+    const res = await post({ orderId: "ord_migrated_alias", stars: 5 }, "anon-token");
+    expect(res.status).toBe(403);
+    expect(ratingWrites()).toHaveLength(0);
+  });
+
+  it("refuses a THIRD party on an order whose aliases disagree", async () => {
+    h.docs.set("orders/ord_alias_conflict_b", {
+      customerId: "u_owner",
+      userId: "u_guest_anon",
+      branchId: "branch_1",
+      status: { code: "DELIVERED", label: "Delivered", kind: "completed", terminal: true },
+    });
+    const res = await post({ orderId: "ord_alias_conflict_b", stars: 5 }, "other-token");
+    expect(res.status).toBe(403);
+    expect((await res.json()).code).toBe("ORDER_NOT_OWNED");
+    expect(ratingWrites()).toHaveLength(0);
+  });
 });
 
 describe("POST /orders/rate — rating shape", () => {
@@ -631,8 +699,70 @@ describe("POST /orders/rate — store attribution fails closed", () => {
   });
 });
 
-describe("POST /orders/rate — bounded comment in the service", () => {
-  it("caps a 5000-character comment at 1000 stored characters", async () => {
+describe("POST /orders/rate — branch is resolved from the store, not the claim (W7-R5-F7)", () => {
+  it("stamps NO branch when the order claims b2 but its store resolves to b1", async () => {
+    h.docs.set("stores/store_b1", { partnerBranchId: "branch_b1" });
+    h.docs.set("orders/ord_branch_claim_conflict", {
+      customerId: "u_owner",
+      storeId: "store_b1",
+      branchId: "branch_b2",
+      status: { code: "DELIVERED", label: "Delivered", kind: "completed", terminal: true },
+    });
+
+    const res = await post({ orderId: "ord_branch_claim_conflict", stars: 5 });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    // Never the forged claim, and never a silent override that would file the
+    // rating against another live outlet either: the contradiction stamps null.
+    expect(body.rating.branchId).toBeNull();
+    expect(body.rating.branchId).not.toBe("branch_b2");
+    expect(ratingWrites()[0].data.branchId).toBeNull();
+    expect(ratingWrites()[0].data.storeId).toBe("store_b1");
+  });
+
+  it("stamps the store's authoritative branch when the order claim agrees", async () => {
+    h.docs.set("stores/store_b1", { partnerBranchId: "branch_b1" });
+    h.docs.set("orders/ord_branch_claim_ok", {
+      customerId: "u_owner",
+      store: { id: "store_b1" },
+      branchId: "branch_b1",
+      status: { code: "DELIVERED", label: "Delivered", kind: "completed", terminal: true },
+    });
+
+    const res = await post({ orderId: "ord_branch_claim_ok", stars: 5 });
+    expect(res.status).toBe(200);
+    expect((await res.json()).rating.branchId).toBe("branch_b1");
+    expect(ratingWrites()[0].data.branchId).toBe("branch_b1");
+  });
+
+  it("stamps no branch at all when the order's two store references disagree", async () => {
+    h.docs.set("orders/ord_branch_store_conflict", {
+      customerId: "u_owner",
+      storeId: "store_b1",
+      store: { id: "store_b2" },
+      branchId: "branch_b2",
+      status: { code: "DELIVERED", label: "Delivered", kind: "completed", terminal: true },
+    });
+    h.docs.set("stores/store_b1", { partnerBranchId: "branch_b1" });
+    h.docs.set("stores/store_b2", { partnerBranchId: "branch_b2" });
+
+    const res = await post({ orderId: "ord_branch_store_conflict", stars: 5 });
+    expect(res.status).toBe(200);
+    expect((await res.json()).rating.branchId).toBeNull();
+    expect(ratingWrites()[0].data.branchId).toBeNull();
+    expect(ratingWrites()[0].data.storeId).toBeNull();
+  });
+
+  it("falls back to the order's own branchId only when no store resolves", async () => {
+    // ord_mine carries storeId store_1 with no stores/store_1 document, so no
+    // authoritative store branch exists and its server-written claim stands.
+    const res = await post({ orderId: "ord_mine", stars: 5 });
+    expect(res.status).toBe(200);
+    expect((await res.json()).rating.branchId).toBe("branch_1");
+  });
+});
+
+describe("POST /orders/rate — bounded comment in the service", () => {  it("caps a 5000-character comment at 1000 stored characters", async () => {
     const result = await createOrderRating({
       orderId: "ord_mine",
       uid: "u_owner",
@@ -784,9 +914,10 @@ describe("POST /orders/rate — concurrent posts", () => {
     expect(h.abortCount()).toBeGreaterThanOrEqual(1);
   });
 
-  it("answers two simultaneous posts by DIFFERENT uids with one 200 and one 409, storing exactly one", async () => {
-    h.setCommitBarrier(twoPartyCommitBarrier());
-    // Both accounts legitimately own this order (customerId / userId pair).
+  it("refuses the stale alias with 403 before any rating exists, then the canonical owner rates once", async () => {
+    // customerId is CANONICAL and userId here is a stale alias (W7-R5-F6), so
+    // exactly one account may rate. The alias is refused as NOT_OWNED (not as
+    // "already rated"), and the single document belongs to the canonical owner.
     h.docs.set("orders/ord_shared", {
       customerId: "u_owner",
       userId: "u_other",
@@ -794,19 +925,14 @@ describe("POST /orders/rate — concurrent posts", () => {
       status: { code: "DELIVERED", label: "Delivered", kind: "completed", terminal: true },
     });
 
-    const [mine, theirs] = await Promise.all([
-      post({ orderId: "ord_shared", stars: 5 }),
-      post({ orderId: "ord_shared", stars: 1 }, "other-token"),
-    ]);
+    const byAlias = await post({ orderId: "ord_shared", stars: 1 }, "other-token");
+    expect(byAlias.status).toBe(403);
+    expect((await byAlias.json()).code).toBe("ORDER_NOT_OWNED");
+    expect(ratingWrites()).toHaveLength(0);
 
-    const statuses = [mine.status, theirs.status].sort((a, b) => a - b);
-    expect(statuses).toEqual([200, 409]);
+    const byCanonical = await post({ orderId: "ord_shared", stars: 5 });
+    expect(byCanonical.status).toBe(200);
     expect(ratingWrites()).toHaveLength(1);
-    expect(h.abortCount()).toBeGreaterThanOrEqual(1);
-
-    const refused = mine.status === 409 ? mine : theirs;
-    expect((await refused.json()).code).toBe("ORDER_ALREADY_RATED");
-    // The one document belongs to whichever account won the race.
-    expect(["u_owner", "u_other"]).toContain(ratingWrites()[0].data.uid);
+    expect(ratingWrites()[0].data.uid).toBe("u_owner");
   });
 });

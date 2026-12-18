@@ -31,7 +31,13 @@ const h = vi.hoisted(() => {
   const docs: Record<string, any> = {};
   /** Every persisted write, so the suite can prove no business state moved. */
   const writes: Array<{ path: string; data: any }> = [];
-  const queries: Array<{ collection: string; limit: number | null }> = [];
+  const queries: Array<{
+    collection: string;
+    limit: number | null;
+    orderBy?: string | null;
+    desc?: boolean;
+    startAfter?: string | null;
+  }> = [];
   const snapshots: any[] = [];
   const verifyIdToken = vi.fn();
 
@@ -75,32 +81,75 @@ const h = vi.hoisted(() => {
 
   const makeQuery = (name: string): any => {
     let lim: number | null = null;
+    let orderField: string | null = null;
+    let orderDesc = false;
+    let cursorId: string | null = null;
+
+    /** The ordering value; `null` means the document cannot be ordered. */
+    const sortValue = (data: any): number | null => {
+      if (!orderField) return null;
+      const raw = data?.[orderField];
+      return typeof raw === "number" && Number.isFinite(raw) ? raw : null;
+    };
+
+    const entries = () =>
+      Object.keys(docs)
+        .filter((p) => {
+          const rest = p.slice(name.length + 1);
+          return p.startsWith(`${name}/`) && !rest.includes("/");
+        })
+        .map((p) => ({ id: p.slice(name.length + 1), data: docs[p] }));
+
     const q: any = {
       where: () => q,
-      orderBy: () => q,
-      startAfter: () => q,
+      orderBy: (field: string, dir?: string) => {
+        orderField = String(field);
+        orderDesc = dir === "desc";
+        return q;
+      },
+      startAfter: (cursor: any) => {
+        cursorId = String(cursor?.id ?? cursor ?? "");
+        return q;
+      },
       limit: (n: number) => {
         lim = n;
         return q;
       },
       async get() {
-        queries.push({ collection: name, limit: lim });
-        const ids = Object.keys(docs)
-          .filter((p) => {
-            const rest = p.slice(name.length + 1);
-            return p.startsWith(`${name}/`) && !rest.includes("/");
-          })
-          .sort()
-          .map((p) => p.slice(name.length + 1))
-          .slice(0, lim === null ? undefined : lim);
+        queries.push({
+          collection: name,
+          limit: lim,
+          orderBy: orderField,
+          desc: orderDesc,
+          startAfter: cursorId,
+        });
+        let rows = entries();
+        if (orderField) {
+          // Like real Firestore: documents missing the orderBy field are
+          // EXCLUDED from an ordered query (that is why a legacy sweep exists).
+          rows = rows.filter((row) => sortValue(row.data) !== null);
+          rows.sort((a, b) => {
+            const av = sortValue(a.data) as number;
+            const bv = sortValue(b.data) as number;
+            if (av !== bv) return orderDesc ? bv - av : av - bv;
+            return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+          });
+        } else {
+          rows.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+        }
+        if (cursorId !== null) {
+          const at = rows.findIndex((row) => row.id === cursorId);
+          if (at >= 0) rows = rows.slice(at + 1);
+        }
+        if (lim !== null) rows = rows.slice(0, lim);
         return {
-          docs: ids.map((id) => ({
-            id,
+          docs: rows.map((row) => ({
+            id: row.id,
             exists: true,
-            ref: makeDoc(name, id),
-            data: () => docs[`${name}/${id}`],
+            ref: makeDoc(name, row.id),
+            data: () => docs[`${name}/${row.id}`],
           })),
-          empty: ids.length === 0,
+          empty: rows.length === 0,
         };
       },
     };
@@ -109,6 +158,7 @@ const h = vi.hoisted(() => {
 
   const collection = (name: string): any => ({
     doc: (id: string) => makeDoc(name, id),
+    orderBy: (field: string, dir?: string) => makeQuery(name).orderBy(field, dir),
     limit: (n: number) => makeQuery(name).limit(n),
     where: () => makeQuery(name),
     get: () => makeQuery(name).get(),
@@ -310,6 +360,41 @@ describe("list helpers (bounded, newest-first, legacy-safe)", () => {
     expect(rows.at(-1)?.data).toEqual({ itemId: "9" });
     expect(h.queries.find((q) => q.collection === STOCK_DOC)?.limit).toBe(200);
   });
+
+  it("W7-R6-F1: reviewed rows cannot consume the open window — the newest park is returned", async () => {
+    // A full window of already-reviewed rows: ids sort FIRST (the park ids are
+    // deterministic hashes, so this is an arbitrary — and in production,
+    // permanent — ordering).
+    h.docs[`${ORDER_DOC}/upo_a`] = { status: "reviewed", receivedAtMs: 100 };
+    h.docs[`${ORDER_DOC}/upo_b`] = { status: "ignored", receivedAtMs: 200 };
+    h.docs[`${ORDER_DOC}/upo_c`] = { status: "reviewed", receivedAtMs: 300 };
+    // The callback parked just now: newest received time, id sorts LAST.
+    h.docs[`${ORDER_DOC}/upo_zzz_fresh`] = { status: "needs_review", receivedAtMs: 999 };
+
+    const rows = await listUnmatchedPetpoojaOrders(3, { openOnly: true });
+
+    // Newest first, and the fresh park is the FIRST row — never sliced away by
+    // the bounded window.
+    expect(rows.map((r) => r.id)).toEqual(["upo_zzz_fresh", "upo_c", "upo_b", "upo_a"]);
+    // The read is ordered (desc) and keyset-paged, not an id-ordered slice.
+    const reads = h.queries.filter((q) => q.collection === ORDER_DOC);
+    expect(reads[0]).toMatchObject({ orderBy: "receivedAtMs", desc: true, limit: 3 });
+    expect(reads.length).toBeGreaterThan(1);
+  });
+
+  it("W7-R6-F1: legacy rows (no receivedAtMs) stay visible via the bounded sweep, sorted last", async () => {
+    h.docs[`${ORDER_DOC}/upo_new`] = { status: "needs_review", receivedAtMs: 5000 };
+    // Parked before the ordering field existed: real Firestore EXCLUDES it from
+    // an ordered query, so the legacy sweep is what keeps it staff-visible.
+    h.docs[`${ORDER_DOC}/upo_legacy`] = { status: "needs_review", receivedAt: "MOCK_TIMESTAMP" };
+
+    const rows = await listUnmatchedPetpoojaOrders(10);
+
+    expect(rows.map((r) => r.id)).toEqual(["upo_new", "upo_legacy"]);
+    const reads = h.queries.filter((q) => q.collection === ORDER_DOC);
+    expect(reads[0].orderBy).toBe("receivedAtMs");
+    expect(reads.some((q) => q.orderBy === null)).toBe(true);
+  });
 });
 
 describe("reviewUnmatchedPetpoojaOrder — transactional ACK", () => {
@@ -509,6 +594,37 @@ describe("route: GET /petpooja/unmatched", () => {
     const all = await allRes.json();
     expect(all.orders.map((r: any) => r.id).sort()).toEqual(["upo_done", "upo_open"]);
     expect(all.stock.map((r: any) => r.id).sort()).toEqual(["ups_done", "ups_open"]);
+  });
+
+  it("W7-R6-F1: ?status=open still returns a fresh park behind a full reviewed window", async () => {
+    // 200 reviewed rows — exactly the route's bounded read — with ids that sort
+    // first. Under the old unordered read this window was consumed entirely by
+    // reviewed rows and the fresh park (id sorts last) was invisible for ever.
+    for (let i = 0; i < 200; i += 1) {
+      const id = `upo_${String(i).padStart(4, "0")}`;
+      h.docs[`${ORDER_DOC}/${id}`] = {
+        ...ORDER_PARK,
+        status: "reviewed",
+        reviewedBy: "uid_prev",
+        receivedAtMs: 1000 + i,
+      };
+    }
+    h.docs[`${ORDER_DOC}/upo_zzz_fresh`] = {
+      ...ORDER_PARK,
+      status: "needs_review",
+      receivedAtMs: 9_999_999,
+    };
+
+    const res = await get("/petpooja/unmatched");
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.orders.map((r: any) => r.id)).toEqual(["upo_zzz_fresh"]);
+
+    // `all` keeps newest-first ordering, so the fresh park leads there too.
+    const allRes = await get("/petpooja/unmatched?status=all");
+    const all = await allRes.json();
+    expect(all.orders[0].id).toBe("upo_zzz_fresh");
+    expect(all.orders).toHaveLength(200);
   });
 
   it("rejects an unknown/duplicated status filter", async () => {

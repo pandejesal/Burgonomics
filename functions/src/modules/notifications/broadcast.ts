@@ -17,6 +17,11 @@ import {
   prefsForDevice,
 } from "./devicePrefs";
 import { TRUSTED_SERVER_ACTOR } from "./sendGate";
+import {
+  MARKETING_CONSENT_PURPOSE,
+  loadConsentDecisions,
+  type ConsentDecision,
+} from "../consent/consentGate";
 
 export const BroadcastSchema = z
   .object({
@@ -90,6 +95,10 @@ export interface BroadcastResult {
   providerFailed: number;
   suppressedCount: number;
   suppressedAll: boolean;
+  /** Devices withheld because the owner RECORDED a marketing withdrawal. */
+  consentSuppressedCount: number;
+  /** Accounts whose consent_state row could not be read (never withheld for it). */
+  consentUnresolved: number;
   legacyUnresolved: number;
   /** Raw resume cursor — response-only, so the caller can start the next wave. Never persist it. */
   nextCursor: string | null;
@@ -242,8 +251,27 @@ export async function broadcastToDevices(
     waveDevices.map((device) => ({ uid: device.uid, installationId: device.installationId }))
   );
 
+  // DPDP consent-state gate (W7-R5-F1). `device_prefs` is the per-installation
+  // toggle; `users/{uid}/consent_state/marketing` is the ACCOUNT's recorded
+  // decision, which the settings/banner flow writes as durable evidence. An
+  // explicit withdrawal wins over a device default, so a customer who said no
+  // cannot keep receiving offers because another installation (or the offers
+  // default) still says yes. Absent/unreadable rows never withhold (see
+  // consentGate.ts) and are counted so the difference stays visible.
+  const consentByUid: Map<string, ConsentDecision> = new Map();
+  let consentUnresolved = 0;
+  if (purpose === "offers" || purpose === "announcements") {
+    const consent = await loadConsentDecisions(
+      waveDevices.map((device) => device.uid),
+      MARKETING_CONSENT_PURPOSE
+    );
+    for (const [uid, decision] of consent.decisions) consentByUid.set(uid, decision);
+    consentUnresolved = consent.unreadable.length;
+  }
+
   const eligible: string[] = [];
   let suppressedCount = 0;
+  let consentSuppressedCount = 0;
   let legacyUnresolved = 0;
   let customerEligible = 0;
   let staffDevices = 0;
@@ -255,6 +283,13 @@ export async function broadcastToDevices(
       byKey
     );
     if (!resolved.canonical) legacyUnresolved += 1;
+    const consentWithdrawn =
+      !!device.uid && consentByUid.get(device.uid) === "withdrawn";
+    if (consentWithdrawn) {
+      consentSuppressedCount += 1;
+      suppressedCount += 1;
+      continue;
+    }
     if (categoryEnabled(resolved.prefs, purpose)) {
       eligible.push(device.token);
       if (!device.staff) customerEligible += 1;
@@ -366,6 +401,8 @@ export async function broadcastToDevices(
     prunedCount,
     suppressedCount,
     suppressedAll: waveDevices.length > 0 && eligible.length === 0,
+    consentSuppressedCount,
+    consentUnresolved,
     legacyUnresolved,
   };
   // The resume cursor is a `device_tokens` doc id — normally the raw FCM token.

@@ -402,6 +402,76 @@ async function retireRefundedCaptureMirror(
 }
 
 /**
+ * W7-R6-F3 (P3) — retires the OPEN ops case of a capture that is already
+ * REFUNDED (`refunded` nested gate, late-capture-refund lane).
+ *
+ * The refunded branch settled the coupon and retired the mirror, then `continue`d
+ * — so a parked `unmatched_payments/ump_gate_*` case kept `status: needs_review`
+ * and its pending escalation alert stayed live for money that had already gone
+ * back. `markCaseRefundedExternally` records the truthful verdict and supersedes
+ * a pending/undelivered alert (a delivered one is left untouched: staff already
+ * hold it). A case already settled by staff is never rewritten.
+ */
+async function retireRefundedOpCase(orderId: string, paymentId: string): Promise<void> {
+  const caseRef = gateCaseRef(paymentId);
+  try {
+    const snap = await caseRef.get();
+    if (!snap?.exists) return;
+    const caseData =
+      (typeof snap.data === "function" ? snap.data() : snap) || ({} as any);
+    // Only an OPEN case is ours to settle. `resolved`/`ignored`/already
+    // `refunded_externally` describe a human decision (or a prior sweep) and must
+    // stand.
+    if (caseData.status !== "needs_review") return;
+    await markCaseRefundedExternally({ orderId, paymentId });
+  } catch (err: any) {
+    // The money decision is terminal and already recorded on the order; failing
+    // to settle the case must not fail the sweep. The next tick retries.
+    console.warn(
+      `[Capture Recovery] could not retire the ops case of refunded order ${orderId} (payment ${paymentId}):`,
+      err?.message || err
+    );
+  }
+}
+
+/**
+ * Drops the `captureStall` counter of an order whose capture is already
+ * REFUNDED. Same fresh-read transaction style as `clearCaptureStallOnRecovery`
+ * (never a blind merge), but with no case follow-up: the sale is over, so the
+ * only thing that must stop is the stall/escalation bookkeeping itself.
+ */
+async function clearRefundedCaptureStall(orderId: string): Promise<void> {
+  const orderRef = db.collection("orders").doc(orderId);
+  const stillStalled = (freshOrder: any): boolean => !!freshOrder?.captureStall;
+  try {
+    if (db && typeof (db as any).runTransaction === "function") {
+      await (db as any).runTransaction(async (tx: any) => {
+        const fresh = await tx.get(orderRef);
+        if (!fresh?.exists) return;
+        const freshOrder =
+          (typeof fresh.data === "function" ? fresh.data() : fresh) || {};
+        if (!stillStalled(freshOrder)) return;
+        tx.set(orderRef, { captureStall: null }, { merge: true });
+      });
+      return;
+    }
+    // No transaction surface: the clear is not derived state (unconditional and
+    // idempotent), so the plain guarded read/set is safe here.
+    const snap = await orderRef.get();
+    if (!snap?.exists) return;
+    const freshOrder = (typeof snap.data === "function" ? snap.data() : snap) || {};
+    if (!stillStalled(freshOrder)) return;
+    await orderRef.set({ captureStall: null }, { merge: true });
+  } catch (err: any) {
+    // Best effort: the next tick retries and the refund itself is untouched.
+    console.warn(
+      `[Capture Recovery] could not clear the stall counter of refunded order ${orderId}:`,
+      err?.message || err
+    );
+  }
+}
+
+/**
  * Record the coupon contradiction of a compensation a HUMAN now owns
  * (`refund_exhausted`). The slot must not sit silently `reserved`: releasing it
  * would hand the coupon back while the money is still held, and committing it
@@ -1957,6 +2027,15 @@ export async function recoverStuckCaptureFulfilments(
         // (`refund_pending` / `checking` / ...) survived and the sweep
         // re-settled the same refunded row every tick, for ever.
         await retireRefundedCaptureMirror(orderId, paymentId);
+        // W7-R6-F3: the refund is terminal on the money side, so the OPS side
+        // must stand down too. This lane (late capture refund / externally
+        // settled capture) previously left a permanent `captureStall` counter
+        // and an open `needs_review` case with a live escalation alert for money
+        // that had already been returned. A delivered alert is left in place;
+        // a pending one is superseded. Both calls are best-effort and idempotent
+        // — a replay writes nothing new.
+        await retireRefundedOpCase(orderId, paymentId);
+        await clearRefundedCaptureStall(orderId);
         continue;
       }
 

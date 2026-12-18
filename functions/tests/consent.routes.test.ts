@@ -14,8 +14,15 @@ import type { AddressInfo } from "node:net";
  *  - 200 + the stored row on success;
  *  - 503 CONSENT_RECORD_FAILED when the datastore write fails (and no state row
  *    is left behind — the service commits state + evidence atomically);
+ *  - 400 INVALID_NOTICE_VERSION when the client asserts a notice version this
+ *    server never published (nothing is written), and the current version is
+ *    accepted (W7-R5-F3);
  *  - a typed ConsentError keeps its own status/code: withdrawing `essential` is
  *    409 ESSENTIAL_NOT_WITHDRAWABLE (W6-R5-F5), granting it still works;
+ *  - GET answers 503 CONSENT_READ_FAILED with a fixed body on a read fault —
+ *    the same class the write path already answered 503 for (W7-R5-F4) — and
+ *    projects a legacy `essential:false` row to granted while reporting skipped
+ *    /repaired rows instead of dropping them silently (W7-R5-F5);
  *  - the uid ALWAYS comes from the verified token, never from the body: a body
  *    that names another account cannot write that account's consent rows.
  *
@@ -342,13 +349,65 @@ describe("GET /consent/state — contract", () => {
     expect(body.purposes[0]).toMatchObject({ granted: true });
   });
 
-  it("answers a fixed 500 CONSENT_READ_FAILED when the read breaks (no detail leaks)", async () => {
+  it("answers a fixed 503 CONSENT_READ_FAILED when the read breaks (no detail leaks) (W7-R5-F4)", async () => {
     h.failNextRead();
     const res = await fetch(`${baseUrl}/consent/state`, { headers: AUTH });
-    expect(res.status).toBe(500);
+    expect(res.status).toBe(503);
     const body = await res.json();
     expect(body).toMatchObject({ code: "CONSENT_READ_FAILED" });
     expect(body.error).toBe("Failed to read consent state");
     expect(JSON.stringify(body)).not.toMatch(/simulated datastore read failure/);
+  });
+
+  it("projects a legacy essential:false row to granted and reports malformed rows (W7-R5-F5)", async () => {
+    h.docs.set("users/u_consent/consent_state/essential", {
+      purpose: "essential",
+      granted: false,
+      noticeVersion: "2026-12-14",
+      method: "settings",
+      updatedAt: "2026-12-01T08:30:00.000Z",
+    });
+    h.docs.set("users/u_consent/consent_state/broken", { purpose: "broken" });
+    h.docs.set("users/u_consent/consent_state/analytics", {
+      purpose: "analytics",
+      granted: true,
+    });
+
+    const res = await fetch(`${baseUrl}/consent/state`, { headers: AUTH });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    const essential = body.purposes.find((row: any) => row.purpose === "essential");
+    // The client contract is unchanged for a normal row; the projection never
+    // lets a "withdrawn essential" leak to the app.
+    expect(essential).toMatchObject({
+      granted: true,
+      method: "settings",
+      updatedAt: "2026-12-01T08:30:00.000Z",
+    });
+    expect(body.projection).toEqual({ repaired: 1, skipped: 1, essentialCoerced: 1 });
+  });
+
+  it("refuses a client-asserted notice version with 400 INVALID_NOTICE_VERSION and writes nothing (W7-R5-F3)", async () => {
+    const res = await record({
+      purpose: "marketing",
+      granted: true,
+      noticeVersion: "2027-01-01",
+    });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ code: "INVALID_NOTICE_VERSION" });
+    expect(h.docs.size).toBe(0);
+    expect(h.commitLog).toEqual([]);
+  });
+
+  it("accepts the reviewed notice version and stamps it", async () => {
+    const res = await record({
+      purpose: "analytics",
+      granted: true,
+      noticeVersion: "2026-12-14",
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      consent: { purpose: "analytics", noticeVersion: "2026-12-14" },
+    });
   });
 });
