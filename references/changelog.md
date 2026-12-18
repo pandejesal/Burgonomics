@@ -26,7 +26,7 @@
 - **Free delivery at Rs.300**: when the gross food subtotal is at least Rs.300 the customer pays Rs.0 delivery and the brand absorbs the server courier quote (`deliverySubsidyPaise`). Below Rs.300 the customer pays the quote and the brand keeps it.
 - **Settlement lines**: monthly statements and CSV now carry the courier, 5% commission, commission GST and free-delivery subsidy; the branch screen labels the line as the brand commission.
 - **Checkout parity**: the customer pricing engine and the checkout fees request use the same gross Rs.300 threshold, so the cart total and the server charge agree.
-- **Staging** was redeployed from the current heads: 26 functions (including the three previously missing), current Firestore/Storage rules, 45 indexes and both hosting sites.
+- **Staging** was redeployed from the current heads: 26 functions (including the three previously missing), current Firestore/Storage rules, 45 indexes at that date (dated count — do not quote it; `firestore.indexes.json` is authoritative) and both hosting sites.
 
 ### Changed
 - The old flat Rs.2,000 monthly platform fee is no longer applied to statements; the 5% + GST commission replaces it.
@@ -82,8 +82,8 @@
   pages. This is an operational item, not a release blocker.
 - **Legal-facts checklist mirrors generated `LEGAL-FACTS-NEEDED.md`:** 0 facts missing, 2 facts
   unverified (**1 release-blocking**) — (C1) the temporary support-mailbox monitoring note
-  (operational, non-blocking), and (C2) per-outlet FSSAI licence (masked constant
-  `1072XXXXXXXXXX`, not printed; **blocks release**). CIN is resolved (partnership firm, no CIN
+  (operational, non-blocking), and (C2) per-outlet FSSAI licence (the source constant still
+  holds the mask `1072XXXXXXXXXX`, which is not rendered on customer pages; **blocks release**). CIN is resolved (partnership firm, no CIN
   applies) and a named Grievance Officer/phone is not required (owner decision 2026-12-10); GSTIN
   and registered address are confirmed. The "do not submit either app" gate stays in force until
   the FSSAI fact is closed.
@@ -112,13 +112,13 @@
 - **Reviewer OTP claims superseded (corrected 2026-12-16):** the test-phone entries previously here are **not verified** as reviewer access. As of 2026-12-10 the CEO release timeline reports **0 test phone numbers in production**, and `RELEASE_STATUS_2026-12-09.md` records that the app's own UI OTP sign-in on a physical Android/iOS device is **not verified** (the API-level Identity Toolkit check does not prove the app UI; the emulator hit a reCAPTCHA timeout). Reviewer phone test numbers / app UI OTP sign-in on physical Android and iOS remain a **blocking pre-submission item** (`client-handover/STORE_SUBMISSION_CHECKLIST.md` §0.4). The reviewer test number and fixed code must live **only in App Store Connect / Google Play review notes** — never in this repository, docs, chat or commits. The actual number/code values formerly recorded here have been removed.
 
 ### Fixed (2026-12-01 production-readiness round 8)
-- **Legal identity verified**: GST REG-06 confirms PANCHTATVA FOODS (partnership), GSTIN 24ABHFP6677N1ZG and the Satellite, Ahmedabad registered address. The GSTIN/address confirmations and the CIN placeholder were closed; CIN prints as “Not applicable (partnership firm)”. State at that time (superseded 2026-12-16; see above): generated `burgonomics-foundation-core/LEGAL-FACTS-NEEDED.md` reported **0 facts missing, 2 facts unverified** — the then-proposed grievance/privacy mailboxes `privacy@burgonomics.com` and `nodal@burgonomics.com` (no proof either existed or was monitored), and FSSAI licence number per outlet (masked constant `1072XXXXXXXXXX`, not printed). CIN is resolved (partnership firm, no CIN applies) and a named Grievance Officer/phone is not required (owner decision 2026-12-10); GSTIN and registered address are confirmed.
+- **Legal identity verified**: GST REG-06 confirms PANCHTATVA FOODS (partnership), GSTIN 24ABHFP6677N1ZG and the Satellite, Ahmedabad registered address. The GSTIN/address confirmations and the CIN placeholder were closed; CIN prints as “Not applicable (partnership firm)”. State at that time (superseded 2026-12-16; see above): generated `burgonomics-foundation-core/LEGAL-FACTS-NEEDED.md` reported **0 facts missing, 2 facts unverified** — the then-proposed grievance/privacy mailboxes `privacy@burgonomics.com` and `nodal@burgonomics.com` (no proof either existed or was monitored), and FSSAI licence number per outlet (the source constant holds the mask `1072XXXXXXXXXX`, which is not rendered on customer pages). CIN is resolved (partnership firm, no CIN applies) and a named Grievance Officer/phone is not required (owner decision 2026-12-10); GSTIN and registered address are confirmed.
 - **Counter cash is fail-closed**: requires a ready quote and the server's explicit `cashOnDelivery.enabled === true` within a valid ceiling. Missing fields, non-ready quotes and malformed caps can no longer open unlimited cash.
 - **Outlet hours are fail-closed**: no configured schedule means CLOSED with “Outlet hours are not configured yet.”; the old 11:00–23:00 fallback is gone.
 - **Petpooja KOT mapper is fail-closed**: missing order/store/customer/item/tax fields throw a typed error instead of fabricating a customer, phone, price or order id; `unitPrice` lines carry the real price; `preorder_date` uses IST.
 - **Production hosting CORS**: `burgonomics.web.app`, `burgonomics.firebaseapp.com`, `burgonomics-partner-prod.web.app` and its alias are allowed.
 - **Production boot**: credentials are required only for enabled integrations; Razorpay and the delivery OTP remain unconditional, so a launch with Petpooja/Borzo/Shadowfax explicitly disabled no longer demands unused keys.
-- **Production Firebase started**: rules, Storage rules and all 45 indexes deployed; Phone Auth enabled with Blaze and authorized domains; FCM V1 enabled; Web Push key pair generated; release SHA-1/SHA-256 registered for both Android apps. Production Functions/Hosting remain blocked on the live Razorpay credentials and the owner data listed in `PRODUCTION_LAUNCH_INPUTS.md`.
+- **Production Firebase started** (dated 2026-12-01 snapshot): rules, Storage rules and 45 indexes were deployed at that date (do not quote the count; `firestore.indexes.json` is authoritative); Phone Auth enabled with Blaze and authorized domains; FCM V1 enabled; Web Push key pair generated; release SHA-1/SHA-256 registered for both Android apps. Production Functions/Hosting remain blocked on the live Razorpay credentials and the owner data listed in `PRODUCTION_LAUNCH_INPUTS.md`.
 - **Design**: added the franchise-deck lime `#c2d929` as `--brand-lime` for the awards field; forest green, mascot, MonstroSolid wordmark and Montserrat headings are unchanged.
 - **Support WhatsApp**: the deck's verified +91 63576 80401 replaces the old hardcoded number.
 

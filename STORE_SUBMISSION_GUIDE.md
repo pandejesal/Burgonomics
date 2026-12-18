@@ -36,7 +36,8 @@ into a production store form.
 > `burgonomics-foundation-core/LEGAL-FACTS-NEEDED.md` lists a release-blocking fact open (currently the
 > per-outlet FSSAI licence; the file reports 2 unverified facts, **1 release-blocking**), **neither app
 > may be submitted** — see `client-handover/STORE_SUBMISSION_CHECKLIST.md` §0. The one open blocking
-> owner item is the per-outlet FSSAI licence (masked constant, not printed). The privacy/grievance/nodal contact is the temporary
+> owner item is the per-outlet FSSAI licence (the source constant still holds the
+> mask `1072XXXXXXXXXX`; it is not rendered on customer pages). The privacy/grievance/nodal contact is the temporary
 > monitored `support@burgonomics.com` address (owner decision 2026-12-16); dedicated `privacy@`/`nodal@`
 > mailboxes are not printed, and the operational note is to keep support@ monitored and create those
 > mailboxes later. CIN is resolved (partnership firm, no CIN applies) and a named Grievance Officer/phone
@@ -508,7 +509,7 @@ only to `burgonomics-prod`.
 - FCM + App Check (Play Integrity) now have real server-side app records for the new IDs.
 
 ### 8.4 SME findings shaping the E2E proof
-- **`PETPOOJA_SANDBOX_MAPPING_CODE` is dead config** — read by no code. Real branch→restID mapping = Firestore `branches/{id}.petpoojaStoreId` (fail-closed 503 if unset) mirrored at `stores/{id}.petpoojaRestId`; payload `restID` filled at `functions/src/modules/petpooja/orderPush.ts` (customer order push + partner POS converge here).
+- **`PETPOOJA_SANDBOX_MAPPING_CODE` is dead config** — read by no code. The canonical outlet binding is Firestore `branch_secrets/{branchId}.petpoojaStoreId` (the KOT/cancel outlet address; fail-closed 503 if unset) together with `branch_secrets/{branchId}.petpoojaRestId` (the branch rest code), with the same restID mirrored at `stores/{storeId}.petpoojaRestId` for the Delivery-menu join (`products.restId`). `branches/{id}.petpoojaStoreId` is the LEGACY staff-readable field and is not read under `BRANCH_SECRETS_STRICT=true` (production) — backfill it away, never trust it as a link. Payload `restID` is filled at `functions/src/modules/petpooja/orderPush.ts` (customer order push + partner POS converge here).
 - Customer order flow while Petpooja flag off: order **persists**, `petpoojaStatus:"Failed"` (`ordersService.ts:242-251`) — not an order-loss bug.
 - No script anywhere hits the real sandbox; shortest proof = direct POST (`references/petpooja_save_order_api.md:119-125`).
 - Local run: `firebase emulators:start` — functions 5001 / firestore 8085 / auth 9099 / UI 4000; `functions/.env` loads at runtime; no host gating on Petpooja client; App Check monitor mode (`APP_CHECK_ENFORCEMENT=false`) so curl/device calls aren't blocked.
@@ -527,7 +528,7 @@ only to `burgonomics-prod`.
 | QA review (Firebase registration task) | ✅ APPROVED (5/5) |
 
 ### 8.6 Carried forward (Phase 2 remainder → Phase 3)
-- **E2E proof sequence** (pending trio creds): direct-POST probe → functions+firestore+auth emulators → seed `branches/{id}.petpoojaStoreId` → auth-emulator ID token → `POST /petpooja/pushOrder` → then live deploy + live proof → evidence JSON at `references/verification/*-petpooja-save-order.json` (`{generatedAt, verdict, ...}` convention).
+- **E2E proof sequence** (pending trio creds): direct-POST probe → functions+firestore+auth emulators → seed `branch_secrets/{branchId}.petpoojaStoreId` (canonical; `branches/{id}.petpoojaStoreId` is legacy) → auth-emulator ID token → `POST /petpooja/pushOrder` → then live deploy + live proof → evidence JSON at `references/verification/*-petpooja-save-order.json` (`{generatedAt, verdict, ...}` convention).
 - Android SDK: `emulator` + `system-images;android-34;google_apis;x86_64` install in progress (sdkmanager requires `JAVA_HOME=Android Studio\jbr` — system Java 8 fails with UnsupportedClassVersionError).
 - Blocked-on-user: Petpooja trio, `RAZORPAY_WEBHOOK_SECRET`, Porter triple (see §8.1) — E2E + `BURGONOMICS_ENV=production` flip wait on these.
 

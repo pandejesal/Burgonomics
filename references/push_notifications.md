@@ -9,7 +9,7 @@
 | Topic | Target Audience | Trigger Event |
 |---|---|---|
 | `order_{orderId}` | Customer | Order status change (`accepted`, `preparing`, `ready`, `out_for_delivery`, `delivered`) |
-| `branch_{branchId}` | Branch Staff & Manager | New incoming order, Porter courier updates, new support ticket |
+| `branch_{branchId}` | Branch Staff & Manager | New incoming order, Borzo/Shadowfax courier updates (Porter is retired; its updates only if re-armed), new support ticket |
 | `brand` | Brand Owners | Daily executive sales summary, brand-wide escalation |
 | `chat_{pairId}` | 1:1 DM Participants | New direct message between Branch Owner and Brand Owner |
 | `upcoming_{branchId}` | Prospective Customers | Grand opening notifications for new franchise branches |

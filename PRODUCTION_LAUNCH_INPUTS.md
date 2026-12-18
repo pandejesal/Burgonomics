@@ -20,10 +20,15 @@ is ready. I will deploy/read them through the tooling without printing values.
 Addendum; the earlier sections below are unchanged. These are launch gates, not
 credentials — no secret values belong here.
 
-- **First production admin (blocker):** `requireRole` now reads `admins/{uid}`
-  as the sole role authority; a token claim alone admits nobody. Production has
-  **0 admins rows**, so seed the first brand owner before anyone can call
-  `/auth/assignRole`: create `admins/{uid}` + `users/{uid}` (`active: true`)
+- **First production admin (verify before seeding):** `requireRole` reads
+  `admins/{uid}` as the sole role authority; a token claim alone admits nobody.
+  Admin row counts are dated, conflicting snapshots (0 `admins` rows on
+  2026-12-04; 1 brand owner seeded per 2026-12-08) and cannot be read from this
+  repo. Run a read-only check before seeding: the `seedFirstAdmin` plan
+  (`npm --prefix functions run backfill:seed-admin -- --uid <uid> --outlets <outlets.json> --project burgonomics-prod`)
+  prints the existing admin count with zero writes, or
+  `node scripts/audit-staff-rule-access.mjs --project burgonomics-prod`.
+  If no brand-owner row exists, seed `admins/{uid}` + `users/{uid}` (`active: true`)
   and set claims via the Admin SDK. The existing
   `scripts/pilot-20261128/provision-kitchen-login.mjs` documents that document
   shape but refuses `burgonomics-prod` (staging-only). `ALLOW_LEGACY_CLAIM_ADMIN`
@@ -62,13 +67,15 @@ credentials — no secret values belong here.
 
 ### Post-fix operational gates (2026-12-07, appended)
 
-1. **Deploy gate — first admin.** Do not deploy functions or rules until a real
-   `admins/{uid}` row exists with a `role`, `users/{uid}.active: true`, and
-   matching claims. Two acceptable sequences: (a) seed via Admin SDK/console
-   before deploy; (b) deploy with `ALLOW_LEGACY_CLAIM_ADMIN=true`, call
-   `POST /auth/assignRole` for the first brand owner, then redeploy with that
-   flag unset. Verify a brand owner and a branch owner can each call a real
-   staff route after seeding. Production has 0 `admins` rows — hard blocker.
+1. **Deploy gate — first admin.** Re-check the live admin count read-only before
+   deploying (the snapshots conflict: 0 `admins` rows on 2026-12-04 vs 1 brand
+   owner seeded per 2026-12-08; see the 2026-12-07 note above). Do not deploy
+   functions or rules until a real `admins/{uid}` row exists with a `role`,
+   `users/{uid}.active: true`, and matching claims. Two acceptable sequences:
+   (a) seed via Admin SDK/console before deploy; (b) deploy with
+   `ALLOW_LEGACY_CLAIM_ADMIN=true`, call `POST /auth/assignRole` for the first
+   brand owner, then redeploy with that flag unset. Verify a brand owner and a
+   branch owner can each call a real staff route after seeding.
 2. **Shadowfax before enabling.** `SHADOWFAX_CONTRACT_VERIFIED` remains `false`
    until one live payload per status is captured and the timestamp field used by
    `eventTimestampMs` is confirmed. A mapped state change with no recognized
@@ -115,7 +122,7 @@ Only the facts listed here were verified on 2026-12-04.
 
 ### GAPS (owner)
 
-- Production Functions still undeployed (Cloud Functions/Run APIs disabled; Razorpay live keys absent).
+- **Dated snapshot 2026-12-04 (superseded 2026-12-18):** Production Functions still undeployed at that date (Cloud Functions/Run APIs disabled; Razorpay live keys absent). Current: the old Petpooja-only `api` is deployed; the full API is not (see the 2026-12-18 statement at the top).
 - Legal pages still show 5 `[TO BE SUPPLIED]`.
 - iOS AASA missing for `partner.burgonomics.com` and a 37-byte placeholder on `burgonomics.web.app`.
 - Petpooja token + numeric outlet IDs pending.

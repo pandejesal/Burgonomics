@@ -38,8 +38,8 @@ Canonical `firestore.rules` SHA-256 (identical in all three):
 
 ### Production (`burgonomics-prod`)
 
-- **0 functions deployed** — the first deploy will use current code.
-- 28 branches, 28 `branch_secrets`, 1 admin (the owner), 1 user, 0 orders.
+- **Dated snapshot 2026-12-08 (superseded 2026-12-18):** 0 functions were deployed at that date; the first deploy was to use then-current code. Current state: the old Petpooja-only `api` is deployed; the full API is not (see `PRODUCTION_LAUNCH_INPUTS.md`, 2026-12-18).
+- Dated snapshot 2026-12-08: 28 branches, 28 `branch_secrets`, 1 admin (the owner), 1 user, 0 orders. Admin counts conflict across snapshots (0 on 2026-12-04) — re-verify read-only before seeding.
 - Owner seeded: 1 brand-owner account (uid, email and phone are held in the
   owner-controlled secure store and are not reproduced here), 28 outlets, active.
 - Branch-secrets cleanup APPLIED earlier (28/28); public store IDs still present

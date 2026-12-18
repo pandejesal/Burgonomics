@@ -130,8 +130,7 @@ six functions files + changelog line on a `fix/…` branch per repo git policy).
    no email thread exists. Legal facts (FSSAI per outlet, Grievance Officer
    name/phone, monitored mailboxes) still block store submission
    (`RELEASE_STATUS_2026-12-09.md` §2, `CEO_RELEASE_TIMELINE_2026-12-10.md` §4A).
-7. **Production deploy** of functions/rules/hosting (health still 404 on prod,
-   verified in release docs) before any production webhook registration.
+7. **[Dated 2026-12-10 snapshot; superseded 2026-12-18]** Production deploy of functions/rules/hosting (health was 404 on prod at that date, verified in release docs) before any production webhook registration. Current: the old Petpooja-only `api` is deployed; the full API is not (`PRODUCTION_LAUNCH_INPUTS.md`).
 
 ## 5. Honest bottom line
 

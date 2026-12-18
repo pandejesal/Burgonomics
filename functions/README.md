@@ -75,7 +75,7 @@ Implementation-module names are NOT endpoints — curl these paths (all POST exc
 | `/petpooja/stockWebhook` | Petpooja token | POS → us stock updates |
 | `/petpooja/menu-sync` | Petpooja token | menu-push webhook: the outlet's Petpooja POS notifies us of a catalog change and we re-pull that outlet's authoritative menu (valid but unlinked outlet answers 200 with `success:false`; vendor lookup refusal answers 503 so Petpooja retries) |
 | `/petpooja/webhook` | Petpooja token | KOT status callbacks |
-| `/porter/quote` | optional + schema | retired adapter: **400 `PORTER_QUOTE_GPS_MISSING`** unless both pickup and drop GPS are real; otherwise fails with `409 PORTER_RETIRED` unless `PORTER_ENABLED="true"` re-arms it |
+| `/porter/quote` | optional + schema | retired adapter: fails `409 PORTER_RETIRED` first unless `PORTER_ENABLED="true"` re-arms it; only then is missing pickup/drop GPS a **400 `PORTER_QUOTE_GPS_MISSING`** |
 | `/porter/book`, `/porter/rebook` | staff + branch scope | retired adapter (same `409 PORTER_RETIRED` gate); live dispatch is Borzo / Shadowfax / in-house |
 | `/porter/webhook` | Porter HMAC | historical callbacks from the retired Porter adapter only; live rider lifecycle arrives from Borzo / Shadowfax |
 | `/orders/verifyDeliveryOtp` | staff + branch scope | 4-digit handover OTP (3 attempts, 15-min lockout) |

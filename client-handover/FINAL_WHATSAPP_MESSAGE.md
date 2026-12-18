@@ -31,9 +31,11 @@ charges are itemised there). No Route linked account is needed — Route is reti
 2. Petpooja
 • App key, app secret and access token (live)
 • restID for each outlet
-• Outlet menu confirmation. We push your menu from our catalogue into the
-  outlet's Petpooja menu (menu sync); you do not need to send a list of
-  Petpooja numeric item IDs for your menu items.
+• Outlet menu: Petpooja stays the menu source. When the outlet menu changes,
+  Petpooja notifies us and we re-pull your outlet menu into the app (menu sync).
+• Numeric Petpooja item IDs for each menu item. We still need them to map your POS
+  items to our catalogue for KOT (kitchen ticket) printing; without them a KOT line
+  cannot be emitted. Send them unless your team can confirm a proven mapping.
 
 3. Apple (customer app + partner app)
 • Apple Developer Program account access and Team ID

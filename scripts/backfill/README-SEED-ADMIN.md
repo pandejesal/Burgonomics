@@ -1,9 +1,12 @@
 # Seed the first brand owner (`seedFirstAdmin.ts`)
 
 One-off, reviewed ops tool. **Not deployed, not run by this change.** Production
-(`burgonomics-prod`) has 28 `branches` but zero `admins` and zero `users`:
-`requireRole` reads `admins/{uid}` as the sole role authority, so nobody can
-invite anybody until the first brand owner is seeded.
+(`burgonomics-prod`) has 28 `branches` per the dated 2026-12-01 migration
+snapshot. Admin/user row counts are dated and conflicting snapshots (0 `admins`
+rows on 2026-12-04; 1 brand owner seeded per 2026-12-08), so do not assume zero:
+`requireRole` reads `admins/{uid}` as the sole role authority, and the plan mode
+below prints the live count with zero writes. Run the plan first and stop if a
+brand-owner row already exists.
 
 The script writes **only** `admins/{uid}` and `users/{uid}` with the Admin SDK.
 It never creates an Auth user, never creates a branch, never prints a

@@ -16,14 +16,19 @@
 
 - **P1 — Align order push to the V2.1.0 nested contract**: `pushOrderToPetpooja` must send `{ app_key, app_secret, access_token, orderinfo: { OrderInfo: { Restaurant, Customer, Order, OrderItem[], Tax[], Discount[] } }, udid, device_type }`. The current FLAT body (`order_id`, `customer_name`, `items`, `tax_details`, `total` at top level) is structurally incompatible and must be refactored to the nested `orderinfo` shape.
 - **P2 — OrderItem mapping**: On the first pass, map `OrderItem.id` to the Petpooja `itemid` (`product.petpoojaItemId` from menu sync). Confirm the **exact `AddonItem.details[]` / `variation_id` / `variation_name` and `item_tax[]` / `gst_liability` required shape with Petpooja support before implementing add-on + tax mapping** — the public spec shows the fields but not their required contract. Until then, add-ons are not transmitted (known limitation; KOT shows base item + base price).
-- **P3 — restID, not the Firestore doc id**: Both menu sync and order push must use `branches/{branchId}.petpooja.restId` as the restaurant identifier. The current code passes the branch **doc id** as `rest_id`, which targets the WRONG restaurant whenever the two differ.
+- **P3 (historical design; binding location superseded) — restID, not the Firestore doc id**: Both menu sync and order push must use the outlet's real restID, never the branch **doc id**. The old proposal targeted `branches/{branchId}.petpooja.restId`, which was never implemented. Current canonical binding: `branch_secrets/{branchId}.petpoojaStoreId` (+ `petpoojaRestId` mirror), with `stores/{storeId}.petpoojaRestId` as the Delivery-menu join; `branches/{branchId}.petpooja.*` is legacy and suppressed under `BRANCH_SECRETS_STRICT=true` (production).
 - **P4 — Per-branch webhook auth + product scoping**: `verifyPetpoojaAuth` must resolve the calling branch's **stored** `appKey`/`accessToken` (by `restID` in the webhook body), not one global `config.petpooja.*` set. Unknown `restID`s are rejected. Synced menu products must be **namespaced per branch** (e.g. `products/branches/{branchId}/items/{itemid}`) so an 86 at one branch never flips another branch's item, and a branch's stock event is attributed correctly.
 - **P5 — Idempotency via `clientOrderID`**: V2.1.0 has **no explicit idempotency field**; the returned `clientOrderID` (+ Petpooja `orderID`) is the dedup hook. Populate `clientOrderID` with our order id so Petpooja can dedupe a retried push. The retry worker (`petpoojaRetryCount <= 3`) must therefore re-send the SAME `clientOrderID`, otherwise a lost-response success re-pushes and **double-prints the KOT**.
 
 ---
 
-## 1. Credentials & Configuration
-Each branch stores credentials under `branches/{branchId}.petpooja`:
+## 1. Credentials & Configuration (historical design — superseded)
+
+**Superseded:** this section proposed per-branch credentials under
+`branches/{branchId}.petpooja`; that object was never implemented. Current
+credentials are server env vars in `functions/.env` (`PRODUCTION_RUNBOOK.md`
+§2a), and the outlet binding is `branch_secrets/{branchId}` (see §0 P3). The
+shape below is kept as historical design only:
 ```json
 {
   "restId": "REST_AHMEDABAD_01",
@@ -32,7 +37,7 @@ Each branch stores credentials under `branches/{branchId}.petpooja`:
   "accessToken": "pp_token_..."
 }
 ```
-- **`restId` is the authoritative restaurant scope (P3)**: all menu/order/webhook calls must use `petpooja.restId` for a branch, never the Firestore doc id, and each branch's credentials are resolved from THIS stored object — not a single global `config.petpooja.*` set (P4).
+- **`restId` is the authoritative restaurant scope (P3, historical design)**: all menu/order/webhook calls must use the outlet's real restID for a branch, never the Firestore doc id. Current source: `branch_secrets/{branchId}` (`petpoojaStoreId` + `petpoojaRestId`) with `stores/{storeId}.petpoojaRestId` for the menu join; `branches/{branchId}.petpooja.*` is legacy/superseded. Credentials are not stored per branch.
 - **Auth differs by API surface (P1)**: Menu/restaurant calls authenticate with `app-key`/`app-secret`/`access-token` **headers**; `save_order` sends `app_key`/`app_secret`/`access_token` in the **body**.
 
 ---

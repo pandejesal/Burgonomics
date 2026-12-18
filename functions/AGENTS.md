@@ -18,7 +18,16 @@ Run from this `functions/` directory, one command per line (never joined with
 ```bash
 npm test
 npm run build
+# Rules lanes: run when firestore.rules, storage.rules or their suites change.
+# CI (functions-ci.yml) runs both emulator jobs on every push; they need JDK 21
+# and the pinned firebase-tools CLI (15.34.2), with demo project ids only.
+npm run test:firestore-rules:all
+npm run test:storage-rules
 ```
+
+CI-only: the rules-mirror drift job is scheduled/manual in `functions-ci.yml`
+(it needs network access to the two app repositories). Run it from the
+repository root when rules change: `node scripts/firestore-rules-drift.mjs`.
 
 `npm run build` is `tsc`, so a compile error fails the gate. The functions lane of
 `functions-ci.yml` is the authority on the current suite counts.

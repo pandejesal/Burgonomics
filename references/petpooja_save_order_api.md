@@ -412,32 +412,33 @@ was not eligible, including in a live process with credentials present and only
 `branchId` missing — reporting a fulfilled scenario that never reached the POS.
 It now throws and names what is missing; only mock mode may synthesise an id.
 
-### 14.4 Identifier resolution drift (RESOLVED 2026-10-17 — the code is right)
+### 14.4 Identifier resolution drift (RESOLVED 2026-10-17; binding location since moved to `branch_secrets`)
 
 `references/petpooja_pos.md` P3 and `references/known_issues.md` R13 both state
 that the authoritative restaurant identifier is the **nested**
-`branches/{branchId}.petpooja.restId`. The code does not read that location.
-Every server path reads the **flat** `petpoojaStoreId`:
+`branches/{branchId}.petpooja.restId` (historical design, never implemented).
+The code never read that location.
 
-- `orderPush.ts:463`, `menuSyncWebhook.ts:52,60,65`, `item86ingSync.ts:127,135,253`
+Current canonical binding: `branch_secrets/{branchId}` holds BOTH
+`petpoojaStoreId` (the KOT/cancel outlet address) and `petpoojaRestId` (the
+branch's rest code); `stores/{storeId}.petpoojaRestId` is the separate
+Delivery-menu join key (`products.restId`). Outbound readers resolve it through
+`functions/src/modules/branches/branchSecrets.ts` (`orderPush`, `orderCancel`,
+`menuSyncWebhook`, `item86ingSync`, `status`). The LEGACY staff-readable field `branches/{branchId}.petpoojaStoreId` is not read at all under
+`BRANCH_SECRETS_STRICT=true` (production); backfill it away
+(`npm run backfill:branch-secrets`), never trust it as a link.
 
-This was recorded as an open drift on the assumption that the runbook matched the
-nested form. It does not — the current operator-facing documents both say FLAT:
+Historical record (2026-10-17): at that time every server path read the flat
+`branches.petpoojaStoreId`, and `petpooja_pos.md` P3/P4 and `known_issues.md` R13
+described an older nested design that was never implemented. Those references
+are stale if read as current; the canonical location has since moved from
+`branches` to `branch_secrets`.
 
-- `PRODUCTION_RUNBOOK.md:100` — "write that SAME restID to both records:
-  `stores/{storeId}.petpoojaRestId` **and** `branches/{branchId}.petpoojaStoreId`".
-- `STORE_SUBMISSION_GUIDE.md:253` — "Real branch→restID mapping = Firestore
-  `branches/{id}.petpoojaStoreId` (fail-closed 503 if unset)".
-
-So the flat read is correct and `petpooja_pos.md` P3/P4 and `known_issues.md` R13
-describe an older nested design that was never implemented. Those two references
-are stale; an operator who followed them would write a field nothing reads and the
-integration would fail closed with no obvious cause.
-
-Nothing was re-plumbed. What remains is a **data** step, not code: no branch has
-ever been linked to a real outlet. All 25 branch docs hold seeded placeholders
+Nothing was re-plumbed. What remains is a **data** step, not code. Historical
+data snapshot (2026-10-17): no branch had ever been linked to a real outlet and
+all 25 branch docs held seeded placeholders
 (`petpoojaStoreId = str_001…str_016`, `petpoojaRestId = rest_<slug>`), so every
-outlet-bound path fails closed. See §16.7 for the menu-push consequence.
+outlet-bound path failed closed. See §16.7 for the menu-push consequence.
 
 ### 14.5 Order-line field mismatch (fixed)
 

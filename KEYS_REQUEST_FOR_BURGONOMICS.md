@@ -151,7 +151,7 @@ What to ask Shadowfax for:
 ## 7. Business / Legal — Required before Live payments
 
 - [ ] GSTIN + FSSAI license + current-account details
-- [ ] Live website pages on the production hosting sites: `https://burgonomics.web.app/privacy`, `/terms`, `/support` and `https://burgonomics-partner-prod.web.app/support` (whether the brand custom domain should also serve them is a separate owner decision)
+- [ ] Live legal pages on the production hosting base (base still pending confirmation): `/legal/privacy`, `/legal/terms`, `/legal/refund-policy`, `/legal/grievance`, `/legal/delete-account` (whether the brand custom domain should also serve them is a separate owner decision). The in-app `/support` route is a support screen, not a legal page.
 - [ ] Support contact stays `support@burgonomics.com` (owner-set)
 - [ ] Confirm the owner-approved branch settlement terms per branch (5% of pre-GST net food + 18% GST on the commission, month-end statement) before any payout
 

@@ -118,7 +118,7 @@ findings are collapsed below and ranked by real-world impact.
   server-write.
 - Dispatch ambiguous-create parking, COD settlement on the main paths, and
   Shadowfax/Porter pollers.
-- Rules mirrors are byte-identical; 43 indexes declared.
+- Rules mirrors are byte-identical; 43 indexes were declared in this 2026-12-14 snapshot (dated count — do not quote it; `firestore.indexes.json` is the source of truth and `node scripts/verify-firestore-indexes.mjs --project <id>` checks deployed state).
 
 ---
 

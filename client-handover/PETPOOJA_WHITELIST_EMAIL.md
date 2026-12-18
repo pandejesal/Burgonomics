@@ -1,41 +1,35 @@
-# PETPOOJA SANDBOX IP WHITELIST EMAIL
+# Petpooja IP whitelist email (production)
 
-**To:** `support@petpooja.com`  
-**Subject:** `Update Whitelisted IP for Sandbox Testing — Mapping Code: 31z58ciw0h (Burgonomics)`
+**To:** `support@petpooja.com`
+**Subject:** Whitelist production server IP 34.180.60.7 for Burgonomics (Panchtatva Foods)
 
----
+> Rewritten 2026-12-18; this supersedes the earlier sandbox-whitelist draft. Do not
+> send any staging Cloud Run host or ISP/home IP from older drafts: our production
+> callers egress from the single GCP static IP below. Sender identity is
+> company/role, not a personal account.
 
 ```text
 Hi Petpooja Support Team,
 
-We are currently testing our integration in the Petpooja Sandbox environment for:
-• Account Email: burgonomicsind@gmail.com
-• Mapping Code (restID): 31z58ciw0h
+We are integrating Burgonomics (Panchtatva Foods) with Petpooja Online Ordering.
 
-Our previously whitelisted IP was 103.250.137.67.
+Please whitelist our production server's static egress IP:
+- 34.180.60.7  (Google Cloud, asia-south1)
 
-Our local ISP has dynamically renewed our IP address, and we are currently unable to access the developer sandbox portal (https://developerapi.petpooja.com/) due to a 403 Forbidden firewall error.
+This single static IP covers ALL Burgonomics outlets for calls from our server to
+your production server (save_order, rider_information, update_order_status).
 
-Please update our whitelisted IP to our current active IPs and subnets so we can log in, access our sandbox tokens in the Configuration tab, and complete our sandbox testing:
+Our production callback endpoints (Petpooja -> us):
+- Order/status webhook: https://asia-south1-burgonomics-prod.cloudfunctions.net/api/petpooja/webhook
+- Stock (item on/off): https://asia-south1-burgonomics-prod.cloudfunctions.net/api/petpooja/stockWebhook
+- Menu push: https://asia-south1-burgonomics-prod.cloudfunctions.net/api/petpooja/menu-sync
 
-CURRENT ACTIVE PUBLIC IPs:
-• Primary (GTPL Broadband): 43.242.116.109
-• Secondary (Reliance Jio): 152.58.34.68
+The numeric production outlet IDs (restIDs) will follow separately.
 
-SUBNETS TO WHITELIST (to prevent lockouts on ISP DHCP renewal):
-• 43.242.116.0/24   (GTPL Broadband Ahmedabad)
-• 103.250.137.0/24  (GTPL Broadband Ahmedabad - our previous pool)
-• 103.249.233.0/24  (GTPL Broadband Ahmedabad)
-• 43.250.158.0/24   (GTPL Broadband Ahmedabad)
-• 152.58.34.0/23    (Reliance Jio Mobile)
-
-SANDBOX WEBHOOK URL:
-https://api-jgxunirgwq-el.a.run.app/petpooja/webhook
-
-Please confirm once the IP is updated on your firewall so we can log into https://developerapi.petpooja.com/ and execute our test orders.
+Please do not whitelist any address from our earlier sandbox emails: those
+staging/ISP addresses are historical and no longer used.
 
 Thank you,
-Jesal Pande
-Burgonomics
-burgonomicsind@gmail.com
+Burgonomics Engineering
+support@burgonomics.com
 ```

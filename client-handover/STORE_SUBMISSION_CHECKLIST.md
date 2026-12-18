@@ -132,7 +132,8 @@ launch.
 ## 📁 1. Release Files Directory (`client-handover/`)
 
 All required binaries, store graphics, and screenshots are organized (the
-current signed partner lane artifact is dated **2026-12-17**; the 2026-12-16
+current signed partner build is a locally signed production build from partner
+HEAD f263461 (not a CI lane output; versionCode 3), dated **2026-12-17**; the 2026-12-16
 customer artifact is staging-only, and older `.aab`/`.apk` files are
 superseded and must not be uploaded):
 

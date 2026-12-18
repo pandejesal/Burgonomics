@@ -88,6 +88,9 @@ const REFERENCE_CLAIM_DOCS = [
   // each was retired. `known_issues.md` is the doc operators read as current
   // truth, so it is held to the same retirement rule.
   "references/known_issues.md",
+  // W13-R7-F08: the schema reference still described Grill Coins/loyalty fields
+  // as live; the owner retired loyalty on 2026-11-20.
+  "references/firestore_schema.md",
 ];
 const CLAIM_RETIREMENT_NOTE =
   /\b(retired|retirement|decommission\w*|no longer|legacy|historical|not part of|replaced by|sunset)\b/i;
@@ -732,5 +735,152 @@ test("REGRESSION: the old unmarked 'final build' handover is rejected", () => {
   const problems = apkHandoverProblems(stale);
   assert.ok(problems.some((p) => /HISTORICAL/.test(p)), problems.join("\n"));
   assert.ok(problems.some((p) => /final Android build/.test(p)), problems.join("\n"));
+});
+
+/**
+ * W13-R7-F01: production deployment state rots. `PRODUCTION_HANDOFF.md` must
+ * state the dated current state (2026-12-18: old Petpooja-only `api` deployed,
+ * full API not), and older docs may keep historical "not deployed" wording only
+ * next to a superseded/dated marker.
+ */
+const DEPLOY_STATUS_DOCS = [
+  "PRODUCTION_HANDOFF.md",
+  "PRODUCTION_LAUNCH_INPUTS.md",
+  "RELEASE_STATUS_2026-12-09.md",
+  "FIX_STATUS_2026-12-08.md",
+  "CEO_RELEASE_TIMELINE_2026-12-10.md",
+  "THIRD_PARTY_INTEGRATION_EMAIL_REVIEW_2026-12-10.md",
+  "SESSION-REPORT-20261129.md",
+];
+const STALE_DEPLOY_CLAIM = /\bno Functions\b|\b0 functions deployed\b|Functions still undeployed/i;
+const SUPERSEDED_MARKER = /\b(superseded|historical|dated snapshot|dated \d{4}-\d{2}-\d{2})\b/i;
+
+test("stale production-deploy claims are superseded-marked and the handoff states the dated current state", () => {
+  for (const doc of DEPLOY_STATUS_DOCS) {
+    const lines = read(doc).split(/\r?\n/);
+    lines.forEach((line, index) => {
+      if (!STALE_DEPLOY_CLAIM.test(line)) return;
+      const context = lines.slice(Math.max(0, index - 2), index + 3).join("\n");
+      assert.match(
+        context,
+        SUPERSEDED_MARKER,
+        `${doc}:${index + 1} stale deploy claim without a superseded/dated marker: ${line.trim()}`,
+      );
+    });
+  }
+  const handoff = read("PRODUCTION_HANDOFF.md");
+  assert.match(handoff, /Firebase Deploy & Rules \(current state, 2026-12-18\)/);
+  assert.match(handoff, /Petpooja-only `api` is deployed/);
+  assert.match(handoff, /the full API is NOT deployed/);
+});
+
+/**
+ * W13-R7-F02: Petpooja callbacks are unsigned static bearer tokens compared
+ * timing-safely, not HMAC-signed. Razorpay (and dispatch providers) own HMAC.
+ */
+test("root agent docs never claim Petpooja webhooks are HMAC-signed", () => {
+  for (const doc of ["AGENTS.md", "GEMINI.md"]) {
+    read(doc).split(/\r?\n/).forEach((line, index) => {
+      if (!/HMAC/i.test(line) || !/Petpooja/i.test(line)) return;
+      assert.match(
+        line,
+        /\b(?:not|no|never|unsigned|bearer)\b/i,
+        `${doc}:${index + 1} unqualified HMAC claim for Petpooja: ${line.trim()}`,
+      );
+    });
+  }
+});
+
+/**
+ * W13-R7-F03: the outlet binding is `branch_secrets/{branchId}` (both fields);
+ * `branches/{id}.petpooja.*` is legacy and suppressed under strict mode.
+ */
+const OUTLET_BINDING_DOCS = [
+  GUIDE,
+  "references/petpooja_save_order_api.md",
+  "references/petpooja_pos.md",
+];
+
+test("outlet-binding docs name branch_secrets as canonical and mark branches.petpooja.* legacy", () => {
+  for (const doc of OUTLET_BINDING_DOCS) {
+    const text = read(doc);
+    assert.match(text, /branch_secrets\/\{branchId\}/, `${doc}: canonical branch_secrets binding missing`);
+    text.split(/\r?\n/).forEach((line, index) => {
+      if (!/branches\/\{[^}]+\}\.petpooja/i.test(line)) return;
+      assert.match(
+        line,
+        /legacy|superseded|historical|never implemented|strict/i,
+        `${doc}:${index + 1} branches.petpooja.* taught as current: ${line.trim().slice(0, 160)}`,
+      );
+    });
+  }
+});
+
+/**
+ * W13-R7-F04: menu sync is Petpooja notifying us to re-pull the outlet menu.
+ * There is no outbound push_menu route; numeric POS item IDs are still needed
+ * for KOT mapping while accepted residual §17 is open.
+ */
+const WHATSAPP = path.join("client-handover", "FINAL_WHATSAPP_MESSAGE.md");
+
+test("the WhatsApp ask describes menu pull, not a menu push, and still asks for item IDs", () => {
+  const text = read(WHATSAPP);
+  const petpooja = text.slice(text.indexOf("2. Petpooja"), text.indexOf("3. Apple"));
+  assert.ok(petpooja.length > 0, `${WHATSAPP}: Petpooja section missing`);
+  assert.ok(
+    !/we push (?:your|the) menu/i.test(petpooja),
+    `${WHATSAPP}: claims we push our catalogue into the Petpooja menu`,
+  );
+  assert.ok(
+    !/do(?: not|n't) need[^\n]*(?:numeric )?item ids?/i.test(petpooja),
+    `${WHATSAPP}: waives the numeric item IDs`,
+  );
+  assert.match(petpooja, /re-?pull/i, `${WHATSAPP}: must say we re-pull the outlet menu`);
+  assert.match(petpooja, /numeric Petpooja item IDs/i, `${WHATSAPP}: must still ask for numeric item IDs`);
+});
+
+/**
+ * W13-R7-F06: client-handover must never print a staging Cloud Run host, and
+ * the old ISP IP may appear only as historical context.
+ */
+test("client-handover never prints a Cloud Run host or an old ISP IP as current", () => {
+  const dir = path.join(ROOT, "client-handover");
+  const markdown = [];
+  const walk = (absolute) => {
+    for (const entry of fs.readdirSync(absolute, { withFileTypes: true })) {
+      const child = path.join(absolute, entry.name);
+      if (entry.isDirectory()) walk(child);
+      else if (entry.name.endsWith(".md")) markdown.push(child);
+    }
+  };
+  walk(dir);
+  assert.ok(markdown.length >= 5, "expected the client-handover markdown set");
+  for (const file of markdown) {
+    const rel = path.relative(ROOT, file);
+    const text = fs.readFileSync(file, "utf8");
+    assert.ok(!/\.run\.app\b/.test(text), `${rel}: prints a Cloud Run host; production hosts are cloudfunctions.net`);
+    text.split(/\r?\n/).forEach((line, index) => {
+      if (!/103\.250\.137\.67/.test(line)) return;
+      assert.match(
+        line,
+        /historical|superseded|do not send|obsolete|previous/i,
+        `${rel}:${index + 1} old ISP IP presented as current: ${line.trim()}`,
+      );
+    });
+  }
+});
+
+/**
+ * W13-R7-F14: `1072XXXXXXXXXX` IS the mask, so a doc that prints it may not
+ * also call it "not printed" — say it is not rendered on customer pages.
+ */
+test("the masked FSSAI constant is never described as 'not printed' while printed", () => {
+  for (const doc of [GUIDE, path.join("references", "changelog.md"), OWNER_INFO]) {
+    read(doc).split(/\r?\n/).forEach((line, index) => {
+      if (!/1072X{6,}/i.test(line)) return;
+      assert.ok(!/not printed/i.test(line), `${doc}:${index + 1} prints the mask while calling it 'not printed'`);
+      assert.match(line, /mask/i, `${doc}:${index + 1} must describe 1072XXXXXXXXXX as a mask`);
+    });
+  }
 });
 

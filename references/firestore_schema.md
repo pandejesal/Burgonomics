@@ -127,7 +127,7 @@ interface UserProfile {
   role: 'brand_owner' | 'developer' | 'support' | 'regional_manager' | 'branch_owner' | 'branch_staff' | 'driver' | 'customer';
   branchIds?: string[];                 // Scoped branches for branch staff/owners
   cityIds?: string[];                   // Scoped cities for regional managers
-  loyaltyPoints: number;                // Global Grill Coins balance (1 coin = ₹1, max 20% redemption)
+  loyaltyPoints: number;                // RETIRED 2026-11-20: legacy Grill Coins balance (1 coin = ₹1, max 20% redemption). No current loyalty programme; redemption answers 409 COIN_REDEMPTION_DISABLED.
   totalOrders: number;
   // NOTE: addresses live in the `users/{uid}/addresses` SUBCOLLECTION
   // (see addressService.ts) — not an inline array. Guest-migration address
@@ -181,13 +181,13 @@ interface Order {
     // Schedule: 5% GST on net · packaging = branch config else ₹15 flat
     // (client engine previews ₹5/item — converges at charge time) ·
     // delivery = caller quote, ₹0 takeaway/dinein (no server threshold) ·
-    // loyalty ≤20% subtotal · grand total rounded to whole ₹.
+    // loyalty ≤20% subtotal is RETIRED (legacy orders only) · grand total rounded to whole ₹.
     subtotal: number;
     taxGst: number;                     // 5% GST
     packingCharge: number;              // server default ₹15.00 flat
     deliveryFee: number;                // ₹0 if takeaway/dinein; else the dispatch quote (Borzo / Shadowfax router quote; historical orders may carry a Porter quote)
     couponDiscount: number;
-    loyaltyDiscount: number;            // Capped at max 20% of subtotal
+    loyaltyDiscount: number;            // LEGACY: retired 2026-11-20 Grill Coins discount (capped at 20% then); kept for historical orders
     totalPayable: number;               // whole rupees (server-rounded)
   };
   payment: {

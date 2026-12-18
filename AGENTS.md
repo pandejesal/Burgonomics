@@ -20,10 +20,10 @@ The project consists of three core codebases and supporting infrastructure:
 
 ```
 Burgonomics/
-├── burgonomics-foundation-core/   # Customer-facing delivery & ordering app (React Native / Web)
+├── burgonomics-foundation-core/   # Customer-facing delivery & ordering app (React + Vite + Capacitor; web + Android/iOS)
 │   ├── src/                       # Components, screens, navigation, state hooks
 │   └── package.json
-├── burgonomics-partner/           # Restaurant partner / POS / franchise ops app (React Native / Web)
+├── burgonomics-partner/           # Restaurant partner / POS / franchise ops app (React + Vite + Capacitor; web + Android/iOS)
 │   ├── src/                       # Live KOT stream, Borzo/Shadowfax/in-house dispatch, ticketing
 │   └── package.json
 ├── functions/                     # Firebase Cloud Functions v2 backend (Node.js / TypeScript)
@@ -46,7 +46,7 @@ OpenCode and Nexus run with a specialized multi-provider agent fleet:
 * **Main Master Orchestrator** (`openai/gpt-6.1-sol`):
   Top-level task planning, architectural contracts, final security review.
 * **Complex Backend & Mobile Coder** (`opencode-go/deepseek-v4.1-flash`):
-  Modifying Cloud Functions, Firestore transactions, React Native state hooks.
+  Modifying Cloud Functions, Firestore transactions, React state hooks.
 * **Precision Reviewer & Instruction-Follower** (`opencode/tinsel-alpha-free`, `max`):
   Exact-rule reviews, money/security diffs, and copy/authenticity checks where the brief must be followed literally.
 * **Read-Only Large-Context Scout** (`opencode/subq-savant-1.4-free`, `max`):
@@ -82,7 +82,8 @@ OpenCode and Nexus run with a specialized multi-provider agent fleet:
 1. **Gate All Mocks Behind DEV**:
    - Any fixture data, mock stores (`MOCK_STORES`), simulated riders, or fake payment signatures must be wrapped strictly inside `if (import.meta.env.DEV) { ... }` or deleted if obsolete.
 2. **Real Webhook Signatures & Auth**:
-   - Enforce timing-safe HMAC validation on all Razorpay and Petpooja webhooks (`crypto.timingSafeEqual`).
+   - Enforce timing-safe HMAC validation on every signing provider's webhook (Razorpay; dispatch providers per their contracts) with `crypto.timingSafeEqual`.
+   - Petpooja callbacks are **NOT HMAC-signed**: the vendor sends an unsigned static bearer token (`Authorization: Bearer <token>` or its `x-petpooja-token` header), compared timing-safely by `verifyPetpoojaAuth`. `PETPOOJA_WEBHOOK_TOKENS` (a `restID`→token map) is exclusive once configured; the global `PETPOOJA_WEBHOOK_SECRET` authenticates only while the map is empty. Never treat `PETPOOJA_APP_KEY`/`APP_SECRET` as inbound credentials.
    - All client writes to order states must be gated through server Cloud Functions; never trust client-asserted order totals.
 3. **Fail-Closed on Missing Credentials**:
    - If a live API key (Petpooja, Razorpay, FCM) is missing or unconfigured, the service must throw a clear, fail-closed error instead of silently falling back to mock success.
@@ -94,7 +95,7 @@ OpenCode and Nexus run with a specialized multi-provider agent fleet:
 Nexus operates autonomously with the following constraints:
 
 1. **Isolated Worktrees**:
-   - All feature fixes, refactors, and test repairs must run in `.swarm-worktrees` without creating unstaged collisions on `master`.
+   - All feature fixes, refactors, and test repairs must run in `.swarm-worktrees` without creating unstaged collisions on `main` (`master` was renamed on 2026-11-28; `main` is the only long-lived branch).
 2. **Self-Healing Loop (Up to 400 Retries)**:
    - When a test fails during a task run, Nexus transfers error context to `deepseek-v4.1-flash` and `gemini-3.8-flash` to diagnose, edit, and re-run until green.
 3. **Mandatory Verification Gate**:

@@ -37,7 +37,7 @@ on catalog-type collections).
 
 ## 3. What is NOT live yet (the real gap)
 
-1. Production backend is not deployed (health 404 verified today). Staging is live, prod is not.
+1. **[Superseded 2026-12-18]** Production backend was not fully deployed on 2026-12-10 (health 404 verified that day). Staging is live. Current: the old Petpooja-only `api` is deployed on production; the full API is not (`PRODUCTION_LAUNCH_INPUTS.md`).
 2. No live money: Razorpay live keys/KYC absent (prod env file has them empty); only TEST proven.
 3. Kitchen POS (Petpooja) not proven live: no live token/outlet IDs in prod; prod catalogue has
    0/1568 products with a Petpooja item ID, so no KOT line can be emitted in production until mapped.
@@ -92,7 +92,7 @@ A10. Outlet truth: real outlet list (name/address/coords/hours) for the live 28 
     was to send the real list. Seed `rest_*` IDs in prod are NOT live Petpooja codes.
 
 ### B. Engineering (us, no company input needed except A) — days, not weeks, once A lands
-B1. Seed/confirm first production admin (docs Dec 10 say 1 brand_owner seeded — re-verify before deploy).
+B1. Re-verify the first production admin read-only before deploy (snapshots conflict: 0 `admins` rows on 2026-12-04; 1 brand_owner seeded per 2026-12-08). Do not seed blind.
 B2. Deploy production Functions + rules/indexes after preflight checks (staff-access audit script);
     create TTL policies (replays/audit/snapshots/quotes) + confirm backups/budget alert.
 B3. Map Petpooja item IDs into prod catalogue (backfill script once A2 numbers arrive); enable
@@ -199,5 +199,5 @@ delivery at launch, or iPhone push on day 1 — until the named owner confirms e
   (prod env, webhook URLs, first-admin gate), FIX_STATUS_2026-12-08.md (Dec 10 update, open decisions),
   KEYS_REQUEST_FOR_BURGONOMICS.md (vendor asks), STORE_SUBMISSION_GUIDE.md + client-handover/
   STORE_SUBMISSION_CHECKLIST.md (listing copy, reviewer notes), LEGAL-FACTS-NEEDED.md (M1-M3 + C1).
-- Live checks 10 Dec 2026: staging /api/health 200; prod /api/health 404; legal pages contain
+- Live checks 10 Dec 2026 (dated snapshot; production backend status superseded 2026-12-18): staging /api/health 200; prod /api/health 404 at that date; legal pages contain
   [TO BE SUPPLIED]; AASA = 37-byte placeholder; assetlinks live; tsc PASS x3; staging builds PASS x2.

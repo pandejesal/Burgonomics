@@ -67,6 +67,8 @@ source is installed or accepted**. Current candidate/gate evidence is in the
 
 > **Historical token baseline:** values previously recorded from `burgonomics-foundation-core/src/styles.css` (`:root` / `.dark`). The approved launch override above takes precedence. Contrast ratios below apply only to their stated historical pairs; remeasure current candidate tokens and actual component usage.
 
+> **Canvas is per app (2026-12-18):** the live values are Customer `--background: #ffffff` / `#000000` (`burgonomics-foundation-core/src/styles.css`) and Partner `--color-bg: #0A0A0A` (`burgonomics-partner/src/index.css`). The `#F5F5F5` / `#0A0A0A` rows below are the historical baseline, not current customer values; `GEMINI.md` §2.1 points at the same sources.
+
 ### Light Mode (`:root`)
 | Role | Token | Value | Description / measured contrast |
 |---|---|---|---|

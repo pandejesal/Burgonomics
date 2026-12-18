@@ -14,11 +14,11 @@ Labels: **[VERIFIED]** = checked with a live/read-only action today. **[DOCUMENT
 
 ## 2. Hard blockers for any store submission
 
-1. **[VERIFIED] Production backend is not deployed.** `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/health` → 404 platform HTML. Staging `/api/health` → 200. `burgonomics.web.app/api/health` returns SPA HTML with 200 — a false pass.
+1. **[VERIFIED 2026-12-09; SUPERSEDED 2026-12-18]** Production backend was not fully deployed at that date. `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/health` → 404 platform HTML. Staging `/api/health` → 200. `burgonomics.web.app/api/health` returns SPA HTML with 200 — a false pass. **Current:** the old Petpooja-only `api` is deployed on production; the full API is not (`PRODUCTION_LAUNCH_INPUTS.md`, 2026-12-18).
 2. **[VERIFIED] Legal pages are not publishable.** Five `[TO BE SUPPLIED]` marks + banner live on `burgonomics.web.app/legal/{privacy,terms,grievance}` (grievance officer name/phone, per-outlet FSSAI). Store submission must wait.
 3. **[VERIFIED] No signed iOS distribution build exists.** 0 runs of `ios-distribution.yml` in either repo. Available IPAs are unsigned, staging-configured, free-signed 7-day test builds with no push.
 4. **[VERIFIED] Universal links are broken.** AASA is a 37-byte placeholder or missing/SPA HTML across the declared hosts; `partner.burgonomics.com` does not resolve from this host.
-5. **[DOCUMENTED] Production has 0 admins** — `requireRole` needs a real `admins/{uid}` before functions/rules deploy. **[DOCUMENTED] 0 of 1568 prod products have `petpoojaItemId`**, so no KOT line can be emitted in production.
+5. **[DOCUMENTED 2026-12-09; re-verify live]** Production admin counts are dated snapshots that conflict (0 `admins` rows on 2026-12-04; 1 brand owner seeded per 2026-12-08) — run a read-only check before seeding. `requireRole` needs a real `admins/{uid}` before functions/rules deploy. **[DOCUMENTED] 0 of 1568 prod products have `petpoojaItemId`**, so no KOT line can be emitted in production until mapped.
 6. **[DOCUMENTED] Owner-only inputs still open:** Razorpay live keys/KYC, Petpooja live token + real outlet IDs + numeric item IDs, Apple signing/TestFlight, Google Play access/signing key, Borzo + Shadowfax production tokens/contracts, FSSAI per outlet, franchise bank details.
 
 ## 3. Verification gaps / stale claims (why another model disagrees)
@@ -27,7 +27,7 @@ Labels: **[VERIFIED]** = checked with a live/read-only action today. **[DOCUMENT
 - **[VERIFIED] Test counts in docs contradict each other** (703 / 602 / 4460 / etc.). Cite CI run IDs, not doc numbers.
 - **[VERIFIED] Upload artifacts are stale.** Checklist names 15 Nov / 11 Oct files; the tested APKs are 29 Nov and still predate the 8 Dec fixes. Signed AABs must be rebuilt from current heads.
 - **[VERIFIED] Release docs name the wrong project** (`burgonomics-7faa8` = staging) and enable `SHADOWFAX_CONTRACT_VERIFIED=true` / `BORZO_ENABLED=true` prematurely; checklist webhook URLs use a dead Cloud Run base (404).
-- **[DOCUMENTED] Rules/indexes drift:** repo has 33 composites and newer rules; deployed prod state unknown. Run the read-only preflights before deploying.
+- **[DOCUMENTED] Rules/indexes drift (dated 2026-12-09 snapshot; superseded):** the repo had 33 composites and newer rules at that date — do not quote that count. `firestore.indexes.json` is the source of truth for the expected set and `node scripts/verify-firestore-indexes.mjs --project <id>` checks a project's deployed state. Deployed prod state was unknown at that date.
 - **[UNVERIFIED] No live Razorpay money/webhook, no live Petpooja KOT/86ing round-trip, no Borzo/Shadowfax booking/callback, no APNs/FCM delivery, no real OTP SMS, no physical-device install, no TestFlight/Play Console review.**
 
 ## 4. What to do next (no long timeline)

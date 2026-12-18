@@ -68,7 +68,9 @@ A fifth holder has no staff claim (drift warning, not a rule denial). This is
 staging data: recorded here, not modified. **Do NOT deploy the new
 registry-only rules to `burgonomics-7faa8` until those four accounts have been
 confirmed and either backfilled or their `admins` docs deleted.** Production
-(`burgonomics-prod`) had 1 user / 0 `admins` docs and passed with exit `0`.
+(`burgonomics-prod`) had 1 user / 0 `admins` docs in this 2026-12-04 snapshot and
+passed with exit `0` (a later 2026-12-08 snapshot records 1 brand owner seeded —
+re-verify read-only, §1e).
 
 ### Planned: Blaze (not started)
 Third app (rider/delivery-ops). When created: same production project
@@ -95,11 +97,19 @@ gcloud scheduler jobs list --project burgonomics-7faa8 --location asia-south1 \
   --format="table(name.basename(), schedule, state)"
 ```
 
-The first `firebase deploy --config firebase.json --project burgonomics-prod --only functions`
-to production creates all 25 jobs automatically (Cloud Functions v2 registers each
-schedule), so production starts with 25 ENABLED. The staging pause is project
-state and does not travel with a deploy. Resume that one job — using the
-function name from the table above (v2 scheduler jobs are named
+**Do not assume production scheduler state from a deploy.** A partial deploy (the
+Petpooja-only `api` profile) may already have created a subset of the jobs, so read
+the live list before reporting counts or states:
+
+```bash
+gcloud scheduler jobs list --project burgonomics-prod --location asia-south1 \
+  --format="table(name.basename(), schedule, state)"
+```
+
+A full functions deploy creates the jobs for the scheduled exports in that
+profile; the staging pause is project state and does not travel with a deploy.
+Resume the staging `monthlyBranchSettlements` job — using the function name from
+the table above (v2 scheduler jobs are named
 `firebase-schedule-<function>-asia-south1`) — only if staging should actually
 generate branch statements; do not resume it just to make the counts match:
 
@@ -159,7 +169,10 @@ Short addendum; sections above and below are unchanged. More context is in
 
 1. **Seed the first admin before any `/auth/assignRole` call.** `requireRole`
    treats `admins/{uid}` as the sole role authority — a token claim alone admits
-   nobody. Production has 0 admins rows (§1b), so create the `admins/{uid}`
+   nobody. Admin counts are dated snapshots (§1b: 0 on 2026-12-04; 1 brand owner
+   seeded per 2026-12-08), so re-check read-only first: run the `seedFirstAdmin`
+   plan or `node scripts/audit-staff-rule-access.mjs --project burgonomics-prod`.
+   If no brand-owner row exists, create the `admins/{uid}`
    registry row plus `users/{uid}.active: true` and claims through the Admin SDK
    first. `scripts/pilot-20261128/provision-kitchen-login.mjs` documents that
    shape but is staging-only (it refuses `burgonomics-prod`).
@@ -200,14 +213,15 @@ Short addendum; sections above and below are unchanged. More context is in
 
 ### Post-fix operational gates (2026-12-07, appended)
 
-1. **Deploy gate — first admin.** Do not deploy functions or rules until a real
+1. **Deploy gate — first admin.** Re-check the live count first (the snapshots
+   differ: 0 `admins` rows on 2026-12-04 vs 1 brand owner seeded per 2026-12-08;
+   §1b). Do not deploy functions or rules until a real
    `admins/{uid}` row exists with a `role`, `users/{uid}.active: true`, and
    matching claims. Two acceptable sequences: (a) seed with the Admin SDK or the
    console BEFORE deploying; (b) deploy with `ALLOW_LEGACY_CLAIM_ADMIN=true`,
    call `POST /auth/assignRole` for the first brand owner, then redeploy with
    `ALLOW_LEGACY_CLAIM_ADMIN` unset. After seeding, verify a brand owner AND a
-   branch owner can each call a real staff route. Production currently has 0
-   `admins` rows (§1b) — this is a hard blocker.
+   branch owner can each call a real staff route.
 2. **Shadowfax before enabling.** `SHADOWFAX_CONTRACT_VERIFIED` stays `false`
    until one live payload per status has been captured AND the timestamp field
    actually used by `eventTimestampMs` is confirmed. A mapped state change with

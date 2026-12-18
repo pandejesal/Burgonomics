@@ -354,7 +354,9 @@ on `6cd9bd2` and **46400483442 success** on `0c8f333`.
   `burgonomics-7faa8` now has **26 functions** (the three previously missing â€”
   `onAdminStoreDirectoryStatusGuard`, `onBranchWrittenSecretsMirror`,
   `sweepAwaitingCaptureOrdersJob` â€” were created), current Firestore/Storage
-  rules, 45 indexes, and both hosting sites. `/health` returns 200.
+  rules, 45 indexes at that date (dated count — do not quote it; `firestore.indexes.json`
+  is the source of truth and `scripts/verify-firestore-indexes.mjs` checks a project),
+  and both hosting sites. `/health` returns 200.
 - **Staging legal copy verified live:** privacy has **0** `cash on delivery`/COD
   hits, **1** `date of birth` hit, and no `dietary preference`. The
   â€œnot publishableâ€ banner remains until the owner supplies the missing FSSAI,
@@ -568,7 +570,7 @@ ran. The signed APKs and `_tools/device-install.ps1` are ready for when the phon
     monthly statement, but "Mark as paid" still records a reference and moves no money. Automatic per-order
     Razorpay Route transfers are retired and need Route activation plus a linked account/KYC per branch. If
     the owner wants instant branch payouts rather than the monthly statement, that is the next build.
-14. **Production deployment** - production still has no Functions, Hosting or data and only 33/45 indexes.
+14. **Production deployment (dated snapshot 2026-11-30; superseded 2026-12-18)** - at that date production had no Functions, Hosting or data and only 33/45 indexes (do not quote index counts; `firestore.indexes.json` + `scripts/verify-firestore-indexes.mjs` are authoritative). Current: the old Petpooja-only `api` is deployed; the full API is not.
     `.firebaserc` now carries the `production` alias and the hosting targets, but the deploy itself is an
     owner action after the live credentials and production data are ready.
 
