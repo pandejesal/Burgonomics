@@ -1,5 +1,7 @@
 # Petpooja Scout Wave — Consolidated Ranked Findings (2026-12-15)
 
+> **Historical — superseded (2026-12-16).** The owner reversed the GST decision to **GST-EXCLUSIVE**: menu prices exclude GST and 5% is added at checkout. GST-inclusive statements below record the code as scouted on 2026-12-15 (and the earlier decision), not the current pricing rule. Current truth: `references/known_issues.md` and `functions/ASSUMPTIONS.md`. This is a dated findings record, not a current status claim.
+
 **Status:** 108 / 108 read-only scouts completed — 27 focus areas × 4 independent lenses, all run on `opencode-go/muse-ember-1.1-free`.
 **Changes made:** None. No code edits, no deployment, no production write, and no Petpooja email reply.
 

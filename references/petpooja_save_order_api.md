@@ -145,7 +145,7 @@ Workflow: gather details → format payload → POST → receive confirmation & 
 > NOT the assigned sandbox. Every doc example above was probed against them and
 > the results are logged in §12 — do not treat those hosts as the sandbox.
 
-Petpooja contacts (from guide): malvi.vaghela@petpooja.com, rohan.sakhrani@petpooja.com
+Petpooja support: use the vendor's account-manager / partner support channel (contact details are shared by Petpooja directly and are deliberately not reproduced here).
 
 ---
 

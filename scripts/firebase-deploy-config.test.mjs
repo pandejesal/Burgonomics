@@ -1334,7 +1334,10 @@ test("the canonical gate docs list real, package-scoped commands (no root npx ga
     const text = readFileSync(path.join(ROOT, doc), "utf8");
     assert.match(text, /npm test --prefix functions/, `${doc}: functions test lane missing`);
     assert.match(text, /npm run build --prefix functions/, `${doc}: functions build lane missing`);
-    assert.match(text, /npm run build:mobile --prefix burgonomics-foundation-core/, `${doc}: customer build lane missing`);
+    // W11-R7-F1: the customer local gate is the staging build plus the boot
+    // budget, not a production build with no budget check.
+    assert.match(text, /npm run build:mobile:staging --prefix burgonomics-foundation-core/, `${doc}: customer staging build lane missing`);
+    assert.match(text, /npm run test:budget:mobile --prefix burgonomics-foundation-core/, `${doc}: customer boot-budget lane missing`);
     for (const script of ["typecheck:config", "typecheck:test-harness", "typecheck:new-tests", "lint"]) {
       assert.match(
         text,
@@ -2082,6 +2085,14 @@ function stageBackendPathProblems(doc, text, root) {
       problems.push(`${doc}: names ${match[0]}, which does not exist`);
     }
   }
+  // W11-R7-F1: stage 05 also declared phantom partner-app outputs. Only tokens
+  // that name their owning repo are checked: a bare `src/...` is ambiguous
+  // between the two apps.
+  for (const match of text.matchAll(/(?:burgonomics-partner|burgonomics-foundation-core)\/src\/[A-Za-z0-9_./-]+\.[cm]?tsx?/g)) {
+    if (!existsSync(path.join(root, match[0]))) {
+      problems.push(`${doc}: names ${match[0]}, which does not exist`);
+    }
+  }
   text.split(/\r?\n/).forEach((line, index) => {
     if (!STAGE_STATUS_FICTION.test(line)) return;
     if (STAGE_STATUS_CORRECTION.test(line)) return;
@@ -2112,10 +2123,12 @@ test("every functions/src token in a stage contract exists and no fictional stat
 test("REGRESSION: a phantom functions/src path or under_review lane fails the stage guard", () => {
   const stale = [
     "- `functions/src/tickets/createTicket.ts`",
+    "- `burgonomics-partner/src/features/ghost/GhostOrderCard.tsx`",
     "1. Build the queue with filter lanes (`open`, `under_review`, `resolved`).",
   ].join("\n");
   const problems = stageBackendPathProblems("stages/07_tickets/CONTEXT.md", stale, ROOT);
   assert.ok(problems.some((p) => /does not exist: functions\/src\/tickets\/createTicket\.ts|names functions\/src\/tickets\/createTicket\.ts/.test(p)), problems.join("\n"));
+  assert.ok(problems.some((p) => /names burgonomics-partner\/src\/features\/ghost\/GhostOrderCard\.tsx, which does not exist/.test(p)), problems.join("\n"));
   assert.ok(problems.some((p) => /under_review/.test(p)), problems.join("\n"));
   // The shipped correction reads as a correction, not as a lane.
   assert.deepEqual(
@@ -2148,7 +2161,12 @@ function porterDateProblems(name, text) {
 }
 
 test("no operator doc dates Porter's retirement to the Route settlement date", () => {
-  const files = [...new Set([...shippedMarkdown(ROOT), ...stageContextDocs(ROOT), ...archivedMarkdown(ROOT)])];
+  // W11-R7-F1: the backend README is outside the root markdown walk and carried
+  // the wrong date, so the entrypoint docs are checked explicitly too.
+  const entrypointDocs = ["functions/README.md", "functions/AGENTS.md"].filter((rel) =>
+    existsSync(path.join(ROOT, rel)),
+  );
+  const files = [...new Set([...shippedMarkdown(ROOT), ...stageContextDocs(ROOT), ...archivedMarkdown(ROOT), ...entrypointDocs])];
   const problems = files.flatMap((rel) =>
     porterDateProblems(rel, readFileSync(path.join(ROOT, rel), "utf8")),
   );
@@ -2184,10 +2202,14 @@ const README_CLAIM_ROLES = [
   "customer",
 ];
 
-test("the root README names the canonical 8 claim roles and no tier count", () => {
+test("the root README and rbac reference name the canonical 8 claim roles and no tier count", () => {
   const readme = readFileSync(path.join(ROOT, "README.md"), "utf8");
+  const rbac = readFileSync(path.join(ROOT, "references/rbac.md"), "utf8");
   for (const role of README_CLAIM_ROLES) {
     assert.ok(readme.includes(role), `README must name canonical role ${role}`);
+    // W11-R7-F1: rbac.md is the canonical list the README points at; a role
+    // missing there (driver was) is exactly the drift this guard exists for.
+    assert.ok(rbac.includes(role), `references/rbac.md must name canonical role ${role}`);
   }
   assert.match(readme, /\b8\b[^\n]{0,40}roles/i, "README must state the 8-role count");
   assert.doesNotMatch(

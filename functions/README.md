@@ -112,7 +112,7 @@ OTP_HMAC_SECRET=<openssl rand -hex 32>   # set BEFORE first deploy; rotating the
 PETPOOJA_APP_KEY=xxxxxxxx
 PETPOOJA_APP_SECRET=xxxxxxxx
 PETPOOJA_ACCESS_TOKEN=xxxxxxxx
-# Porter is retired (2026-11-30): leave these unset; the adapter only serves
+# Porter is retired (2026-10-22): leave these unset; the adapter only serves
 # legacy orders and direct quote/book calls fail closed with 409 PORTER_RETIRED.
 PORTER_API_KEY=prt_live_xxxxxxxx
 PORTER_CUSTOMER_ID=cust_xxxxxxxx

@@ -131,7 +131,7 @@ source is installed or accepted**. Current candidate/gate evidence is in the
 5. **Single-Page Structured Checkout (`src/routes/checkout.tsx`)**:
    - Top-to-bottom card architecture: Fulfillment details → Review with notes → Coupons & Offers → Itemized bill with 5% GST (exclusive, added at checkout) → Razorpay / Cash → Sticky Place Order CTA.
 6. **Animated Live Order Tracker (`VisualOrderTracker.tsx`)**:
-   - Preparation milestone animation, dynamic ETA countdown, 4-digit Pickup PIN, live rider card (Borzo/Shadowfax/in-house dispatch; Porter retired), and 1-tap Call Restaurant button.
+   - Preparation milestone animation, dynamic ETA countdown, real order reference / short code (no pickup PIN), live rider card (Borzo/Shadowfax/in-house dispatch; Porter retired), and 1-tap Call Restaurant button.
 
 ---
 

@@ -9,7 +9,7 @@
 - **Outlets**: 16+ active and upcoming franchise outlets across Gujarat (Ahmedabad, Surat, Vadodara, Rajkot, etc.).
 - **Fulfillment Modes**:
   1. **🛵 Delivery**: Doorstep delivery dispatched through Borzo or Shadowfax (or an in-house rider), with order-status tracking. Porter is retired; its adapter serves legacy orders only.
-  2. **🛍️ Takeaway**: Store pickup with counter ETA, pickup notifications, and 4-digit security PIN.
+  2. **🛍️ Takeaway**: Store pickup with counter ETA, pickup notifications, and the real order reference (`orderNumber` / `shortCode`) for counter collection. No pickup PIN is generated or displayed.
   3. **🍽️ Dine-In**: Seamless in-store dining order routed to kitchen POS without table selection friction.
 
 ---

@@ -312,7 +312,7 @@ Clean, structured, single-page accordion/card checkout flow:
   - Step 2: `Grilling in Kitchen` (Animated burger flame illustration)
   - Step 3:
     - *For Delivery*: `Out for Delivery` (Rider name, phone icon, vehicle number — Borzo / Shadowfax / in-house rider; historical Porter wording)
-    - *For Takeaway*: `Ready for Pickup at Counter` (Prominent 4-Digit Pickup PIN: `7 4 1 9`)
+    - *For Takeaway*: `Ready for Pickup at Counter` (prominent real order reference / short code — no pickup PIN; the only 4-digit secret is the delivery handover OTP)
     - *For Dine-In*: `Order Ready at Counter / Dine-In Table`
   - Step 4: `Delivered / Order Enjoyed`
 - **Dynamic ETA Countdown**: Large prominent circular countdown timer (`14 Mins Remaining`).

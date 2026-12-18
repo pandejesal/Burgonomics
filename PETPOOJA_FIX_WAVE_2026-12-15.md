@@ -1,5 +1,7 @@
 # Petpooja Fix Wave — Muse Ember 1.1 Free (2026-12-15)
 
+> **Historical — superseded (2026-12-16).** The owner reversed the GST decision to **GST-EXCLUSIVE**: menu prices exclude GST and 5% is added at checkout. Any GST-inclusive statement below records the earlier decision and is not current. Current truth: `references/known_issues.md` and `functions/ASSUMPTIONS.md`. This is a dated work record, not a current status claim.
+
 **Implementation model:** `opencode-go/muse-ember-1.1-free` subagents (nine focused implementation tasks across five waves), read/write in the working tree, targeted tests run per task.
 **Final verification:** run by the orchestrator after all tasks.
 **Status:** implemented in working tree; **not committed, not deployed**, no Petpooja email sent.
@@ -29,7 +31,7 @@
 
 ## Remaining open items (not implemented in this wave)
 
-1. **#1 Exclusive-GST money model** — needs owner/vendor decision because honoring `petpoojaTaxInclusive:false` end-to-end changes customer-facing prices (~5% added) or requires converting POS menu prices/flag at sync. Current pricing engine remains GST-inclusive as owner decision 2026-10-31; the KOT fence still blocks ex-GST orders. Also `tax_inclusive:null` treated inclusive and `petpoojaTaxUnsupported` has no production consumer.
+1. **#1 Exclusive-GST money model** — needs owner/vendor decision because honoring `petpoojaTaxInclusive:false` end-to-end changes customer-facing prices (~5% added) or requires converting POS menu prices/flag at sync. Current pricing engine remains GST-inclusive as owner decision 2026-10-31 **(superseded 2026-12-16: GST is exclusive; see the banner above)**; the KOT fence still blocks ex-GST orders. Also `tax_inclusive:null` treated inclusive and `petpoojaTaxUnsupported` has no production consumer.
 2. **#12 `autoTurnOnTime`/`customTurnOnTime`** — ignored; do not parse/set `disabledUntil` until vendor timestamp format/timezone is captured (misparse can relist 86’d item).
 3. **#10 per-branch menu-sync lease lock** — not added (along with push-busy 503/409 vendor retry behavior needing vendor confirmation; partner sync `retries:0`/longer timeout not yet changed).
 4. **#14 catalog repricing drift / 86-on-retry** — push still re-prices from current catalog and lacks in-stock gate at relay.

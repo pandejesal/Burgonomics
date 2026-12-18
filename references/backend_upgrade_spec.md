@@ -382,7 +382,7 @@ MOCK_PETPOOJA_POS=false
 > settlement model is §3.1 (central collections, 5% + GST commission, monthly
 > statement payouts). Keep the row as evidence, not as a current requirement.
 
-- [x] Build `pricing.engine.ts` supporting Petpooja MRP, 5% GST, loyalty points, coupons, and the delivery fee (from the multi-provider dispatch quote; historical: Porter's rate card).
+- [x] Build `pricing.engine.ts` supporting Petpooja MRP, 5% GST, loyalty points, coupons, and the delivery fee (from the multi-provider dispatch quote; historical: Porter's rate card). *Loyalty points / Grill Coins were retired on 2026-11-20 (redemption now answers `409 COIN_REDEMPTION_DISABLED`); the row records the work done at the time, not a current capability.*
 - [x] Implement `createRazorpayOrder` and `verifyRazorpayPayment` with timing-safe HMAC validation.
 - [x] Implement **Razorpay Route** marketplace transfers splitting Brand Royalty % vs Branch net earnings.
 - [x] Implement `razorpayWebhook` idempotent receiver and auto-refund / split reversal triggers.

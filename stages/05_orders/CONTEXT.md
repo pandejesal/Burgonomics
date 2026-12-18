@@ -27,9 +27,9 @@
 ---
 
 ## 3. Outputs
-- `src/features/orders/components/OrderCard.tsx`
-- `src/features/orders/components/OrderDetailModal.tsx`
-- `src/features/delivery/components/RiderAssignmentModal.tsx`
+- `burgonomics-partner/src/pages/OrderDetailPage.tsx`
+- `burgonomics-partner/src/features/kds/components/KDSOrderCard.tsx`
+- `burgonomics-partner/src/features/delivery/components/RiderAssignmentModal.tsx`
 - `functions/src/modules/petpooja/orderPush.ts`
 - `functions/src/modules/dispatch/dispatch.router.ts`
 - `output/stage_summary.md` -> Stage verification summary

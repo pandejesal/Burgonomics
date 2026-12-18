@@ -2,7 +2,7 @@
 
 > **Release, Integration & Store Publication Guide - Petpooja POS, Borzo/Shadowfax delivery, production deployment, and App Store / Google Play publishing.**
 > **Scope (current):** the Borzo and Shadowfax dispatch adapters and their callback routes ship in `functions/` but are **outside this guide** and remain contract-gated — see §9.
-> **Target Project ID**: `burgonomics-7faa8` (or Client GCP Project) | **Region**: `asia-south1` (Mumbai)  
+> **Target Project ID**: `burgonomics-prod` (production) | **Staging rehearsal twin**: `burgonomics-7faa8` | **Region**: `asia-south1` (Mumbai)
 > **System verification (historical snapshot; the original record carries no date)**: 602 tests reported passing (230 Functions, 151 Partner POS, 221 Customer App). This is **not current evidence** — the suite inventory has grown since; run §8 at the current commit and record the SHA, date and actual counts.
 
 ---
@@ -41,13 +41,16 @@ Burgonomics operates as a modern dual-app QSR platform powered by Firebase Cloud
                      ┌────────────────────────┘              └────────────────────────┐
                      ▼                                                                ▼
    ┌───────────────────────────────────┐                            ┌───────────────────────────────────┐
-   │        PETPOOJA POS BRIDGE        │                            │       PORTER LOGISTICS 3PL        │
-   ├───────────────────────────────────┤                            ├───────────────────────────────────┤
-   │ • Menu Sync: /mapped_restaurant   │                            │ • Live Fare Quote: /orders/quote  │
-   │ • Live KOT Push: /save_order      │                            │ • 2-Wheeler Dispatch: /orders/cr. │
-   │ • Instant 86ing: /item_stock_up.  │                            │ • HMAC Webhooks: Milestone Sync   │
-   │ • Webhooks: Status & Auto-Refund  │                            │ • Handover OTP: 4-digit security  │
-   └───────────────────────────────────┘                            └───────────────────────────────────┘
+   │        PETPOOJA POS BRIDGE        │                            │   DELIVERY PROVIDERS              │
+   ├───────────────────────────────────┤                            │   Borzo / Shadowfax / in-house    │
+   │ • Menu Sync: /mapped_restaurant   │                            │   rider (Porter retired)          │
+   │ • Live KOT Push: /save_order      │                            ├───────────────────────────────────┤
+   │ • Instant 86ing: /item_stock_up.  │                            │ • Live Quote: multi-provider fan  │
+   │ • Webhooks: Status & Refund Park  │                            │ • Dispatch: Borzo / Shadowfax /   │
+   └───────────────────────────────────┘                            │   manual in-house rider           │
+                                                                    │ • Signed Webhooks: Milestones     │
+                                                                    │ • Handover OTP: 4-digit delivery  │
+                                                                    └───────────────────────────────────┘
 ```
 
 Gateway behaviour is **fail-closed**, not fail-open:
@@ -83,9 +86,16 @@ MOCK_PETPOOJA_POS=false
 PETPOOJA_APP_KEY=your_live_app_key
 PETPOOJA_APP_SECRET=your_live_app_secret
 PETPOOJA_ACCESS_TOKEN=your_live_access_token
-PETPOOJA_MENU_URL=https://qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com/V1
-PETPOOJA_ORDER_URL=https://47pfzh5sf2.execute-api.ap-southeast-1.amazonaws.com/V1
+PETPOOJA_WEBHOOK_SECRET=your_inbound_webhook_token
+PETPOOJA_MENU_URL=https://<live-menu-host>/V1/mapped_restaurant_menus
+PETPOOJA_ORDER_URL=https://<live-order-host>/V1/save_order
+PETPOOJA_CANCEL_URL=https://<live-order-host>/V1/update_order_status
 ```
+The full variable set, the documented dev gateway endpoint paths and the optional
+stock-push keys live in `functions/.env.example` (single source of truth).
+Production REFUSES the dev hosts: the Petpooja URLs must be the live merchant
+endpoints issued for this account, and `PETPOOJA_CANCEL_URL` is required
+whenever the bridge is on.
 *In Firestore: set the branch's Petpooja **menu-sharing code** at `branch_secrets/{branchId}.petpoojaStoreId` (read first by KOT push, menu sync and 86ing; legacy fallback `branches/{branchId}.petpoojaStoreId`). A nested `petpooja.restId` is not read anywhere and will fail closed ("no linked Petpooja outlet").*
 
 ---
@@ -96,11 +106,11 @@ Porter is retired in the live code. `PORTER_ENABLED` defaults false and the
 direct quote/book paths return `409 PORTER_RETIRED`; do not configure it for
 launch. Active providers are Borzo and Shadowfax.
 
-- **Borzo** (`functions/src/modules/dispatch/borzo.adapter.ts`):
+- **Borzo** (`functions/src/modules/dispatch/providers/borzo.adapter.ts`):
   `BORZO_ENABLED`, `BORZO_API_KEY`, `BORZO_CUSTOMER_ID`, `BORZO_WEBHOOK_SECRET`,
   `BORZO_BASE_URL`. Staging uses the test host, but a booking can still be a
   real rider unless the provider confirms a sandbox.
-- **Shadowfax** (`functions/src/modules/dispatch/shadowfax.adapter.ts`):
+- **Shadowfax** (`functions/src/modules/dispatch/providers/shadowfax.adapter.ts`):
   contract-gated by `SHADOWFAX_CONTRACT_VERIFIED`; also
   `SHADOWFAX_ENABLED`, `SHADOWFAX_API_KEY`, `SHADOWFAX_CLIENT_CODE`,
   `SHADOWFAX_WEBHOOK_SECRET`, `SHADOWFAX_BASE_URL`.
@@ -136,13 +146,21 @@ chmod +x mac-build.sh
 ```
 
 ### Xcode Archive & Distribution
-1. Open the project in Xcode:
-   - Customer: `burgonomics-foundation-core/ios/App/App.xcworkspace`
-   - Partner: `burgonomics-partner/ios/App/App.xcworkspace`
-2. Select **Any iOS Device (arm64)** as build target.
+1. Open the project in Xcode. There is no CocoaPods workspace and no `Podfile`:
+   both apps use Swift Package Manager (`CapApp-SPM` + `LocalPackages` sit in the
+   project), so open the `.xcodeproj`, never an `.xcworkspace`:
+   - Customer: `burgonomics-foundation-core/ios/App/App.xcodeproj`
+   - Partner: `burgonomics-partner/ios/App/App.xcodeproj`
+2. Select the `App` scheme and **Any iOS Device (arm64)** as build target.
 3. In the top menu, click **Product → Archive**.
 4. Once the Organizer opens, click **Distribute App → App Store Connect / TestFlight**.
 5. Select automatic signing and click **Upload**.
+
+> No local Mac is required: both app repos carry a manual `ios-distribution.yml`
+> lane that runs on GitHub's hosted macOS runner. It is blocked only on the
+> Apple Developer signing secrets and `IOS_DISTRIBUTION_ENABLED=true` (see
+> `client-handover/STORE_SUBMISSION_CHECKLIST.md`). These Xcode steps are the
+> local-Mac alternative.
 
 ---
 
@@ -215,30 +233,52 @@ would be refused.
 ## 7. Environment Secrets & Production Deployment Checklist
 
 ### Production `.env` for Cloud Functions (`functions/.env`)
+
+`functions/.env.example` is the single source of truth for every variable and
+its comment. The block below is the boot/deploy-required set for a normal (not
+`petpooja_only`) production deploy, as enforced by `assertProductionKeys` and
+`deploy-production.yml`; values are placeholders, never real secrets.
+
 ```ini
 # Firebase Cloud Functions (asia-south1)
+BURGONOMICS_ENV=production
 FIREBASE_PROJECT_ID=burgonomics-prod
 FIREBASE_REGION=asia-south1
+# Production boot refuses without this (run backfill:branch-secrets, confirm zero planned, then set true).
+BRANCH_SECRETS_STRICT=true
 
 # Razorpay (Live / Production)
 RAZORPAY_KEY_ID=rzp_live_xxxxxxxxxxxxxx
 RAZORPAY_KEY_SECRET=xxxxxxxxxxxxxxxxxxxxxxxx
 RAZORPAY_WEBHOOK_SECRET=whsec_xxxxxxxxxxxxxxxxxxxx
 
-# Petpooja POS (Live / Production)
+# Delivery OTP HMAC (REQUIRED; dedicated, never reuse the Razorpay webhook secret)
+OTP_HMAC_SECRET=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+
+# Petpooja POS (Live / Production) - FULL endpoint URLs, never gateway bases
 PETPOOJA_ENABLED=true
 PETPOOJA_APP_KEY=xxxxxxxxxxxxxxxxxxxxxxxx
 PETPOOJA_APP_SECRET=xxxxxxxxxxxxxxxxxxxxxxxx
 PETPOOJA_ACCESS_TOKEN=xxxxxxxxxxxxxxxxxxxxxxxx
-PETPOOJA_MENU_URL=https://qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com/V1
-PETPOOJA_ORDER_URL=https://47pfzh5sf2.execute-api.ap-southeast-1.amazonaws.com/V1
+PETPOOJA_WEBHOOK_SECRET=xxxxxxxxxxxxxxxxxxxxxxxx
+# Optional per-outlet token map; EXCLUSIVE once set (the global secret then authenticates nothing)
+# PETPOOJA_WEBHOOK_TOKENS={"<restID>":"<per-outlet token>"}
+# The hosts/paths below are the documented DEV gateway defaults; production REFUSES them
+# and requires the live merchant endpoints issued for this account.
+PETPOOJA_MENU_URL=https://qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com/V1/mapped_restaurant_menus
+PETPOOJA_ORDER_URL=https://47pfzh5sf2.execute-api.ap-southeast-1.amazonaws.com/V1/save_order
+PETPOOJA_CANCEL_URL=https://qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com/V1/update_order_status
+# Stock push is vendor-managed by default; enabling it makes PETPOOJA_STOCK_URL required.
+PETPOOJA_STOCK_PUSH_ENABLED=false
+# PETPOOJA_STOCK_URL=<live stock endpoint>
+# PETPOOJA_CALLBACK_URL=https://asia-south1-burgonomics-prod.cloudfunctions.net/api/petpooja/webhook
 
-# Delivery providers (Live / Production)
+# Delivery providers (Live / Production) - a provider with an empty key is simply excluded
 BORZO_ENABLED=true
 BORZO_API_KEY=xxxxxxxxxxxxxxxx
 BORZO_CUSTOMER_ID=xxxxxxxxxxxxxxxx
 BORZO_WEBHOOK_SECRET=xxxxxxxxxxxxxxxx
-BORZO_BASE_URL=https://api.borzo.in
+BORZO_BASE_URL=https://robot-in.borzodelivery.com
 
 SHADOWFAX_ENABLED=true
 SHADOWFAX_API_KEY=xxxxxxxxxxxxxxxx
@@ -247,10 +287,10 @@ SHADOWFAX_WEBHOOK_SECRET=xxxxxxxxxxxxxxxx
 SHADOWFAX_BASE_URL=https://api.shadowfax.in
 SHADOWFAX_CONTRACT_VERIFIED=true
 
-# Porter is retired; keep false.
+# Porter is retired (2026-10-22); keep false.
 PORTER_ENABLED=false
 
-# Feature Flags (Set false for live gateways)
+# Sandbox mocks - all false in production (boot refuses any active mock)
 MOCK_PAYMENT_GATEWAY=false
 MOCK_PORTER_DISPATCH=false
 MOCK_BORZO_DISPATCH=false
@@ -315,9 +355,10 @@ npm test --prefix burgonomics-partner
 npm run build:staging --prefix burgonomics-partner
 npm run check:budget --prefix burgonomics-partner
 
-# 3. Customer App (historical count: 221)
+# 3. Customer App (historical count: 221) - local gate is the staging build + boot budget
 npm test --prefix burgonomics-foundation-core
-npm run build:mobile --prefix burgonomics-foundation-core
+npm run build:mobile:staging --prefix burgonomics-foundation-core
+npm run test:budget:mobile --prefix burgonomics-foundation-core
 ```
 
 | Package | Test Suites (historical) | Total Tests (historical) | Status |

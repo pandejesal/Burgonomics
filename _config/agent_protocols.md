@@ -26,9 +26,10 @@ npm test --prefix shared
 # Firebase Cloud Functions backend
 npm test --prefix functions
 npm run build --prefix functions
-# Customer app (sibling checkout)
+# Customer app (sibling checkout): local gate = staging build + boot budget
 npm test --prefix burgonomics-foundation-core
-npm run build:mobile --prefix burgonomics-foundation-core
+npm run build:mobile:staging --prefix burgonomics-foundation-core
+npm run test:budget:mobile --prefix burgonomics-foundation-core
 # Partner app (sibling checkout): the full web-job gate; native/release node
 # tests and Python guards run from burgonomics-partner/ per its AGENTS.md
 npm run typecheck --prefix burgonomics-partner

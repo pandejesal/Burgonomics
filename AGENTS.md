@@ -106,9 +106,11 @@ Nexus operates autonomously with the following constraints:
      # Firebase Cloud Functions backend
      npm test --prefix functions
      npm run build --prefix functions
-     # Customer app (sibling checkout with its own package)
+     # Customer app (sibling checkout with its own package) - local gate is the
+     # staging build + boot budget, not a production build
      npm test --prefix burgonomics-foundation-core
-     npm run build:mobile --prefix burgonomics-foundation-core
+     npm run build:mobile:staging --prefix burgonomics-foundation-core
+     npm run test:budget:mobile --prefix burgonomics-foundation-core
      # Partner app (sibling checkout): full web job, not typecheck+build alone.
      # The native/release node tests and Python guards are listed in
      # burgonomics-partner/AGENTS.md and run from that directory.
