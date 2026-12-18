@@ -37,6 +37,13 @@ const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const read = (rel) => readFileSync(join(repoRoot, rel), "utf8");
 /** Collapses whitespace so multi-line formulas pin without layout brittleness. */
 const squash = (source) => source.replace(/\s+/g, " ");
+/**
+ * Drops `//` and block comments so a code pin can never be satisfied by the
+ * prose that DESCRIBES a formula. A comment explaining a retired expression
+ * must not keep its guard green after the code changes.
+ */
+const stripComments = (source) =>
+  source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
 
 /** Every source this parity pin needs, by readable name. */
 const REQUIRED_SOURCES = {
@@ -262,8 +269,20 @@ function registerParityTests() {
   });
 
   test("DIVERGENCE (legitimate): loyalty redemption exists only server-side", () => {
-    // Functions: 1pt = Rs.1, capped at 20% of the food subtotal.
-    assert.match(functionsEngine, /Math\.round\(foodSubtotal \* 0\.2\)/);
+    // Functions: 1pt = Rs.1, capped at 20% of the food subtotal, in PAISE.
+    // Pinned on comment-stripped code: the engine's comment still names the
+    // pre-fix rupee expression, and prose must not satisfy the guard.
+    const functionsCode = stripComments(functionsEngine);
+    assert.match(functionsCode, /const capPaise = Math\.round\(foodSubtotalPaise \* 0\.2\);/);
+    assert.doesNotMatch(functionsCode, /Math\.round\(foodSubtotal \* 0\.2\)/);
+    // Negative control for the stripper itself: both comment forms really are
+    // removed, so the assertion above cannot be kept alive by a comment.
+    assert.equal(
+      stripComments(
+        "const keep = 1; // Math.round(foodSubtotal * 0.2)\n/* Math.round(foodSubtotal * 0.2) */"
+      ),
+      "const keep = 1; \n"
+    );
     // Customer engine has no loyalty parameter at all (handled outside it).
     assert.doesNotMatch(customer, /loyalty/i);
   });

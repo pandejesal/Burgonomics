@@ -130,7 +130,7 @@ vi.mock("../src/core/firebase", () => {
   return { db, auth: { verifyIdToken: vi.fn() }, messaging: {}, admin: {} };
 });
 
-import { listAvailableCoupons } from "../src/modules/coupons";
+import { listAvailableCoupons, listCoupons, quoteCoupon } from "../src/modules/coupons";
 
 const BRANCH_A = "branch_a";
 const NOW = 1_700_100_000_000;
@@ -226,5 +226,41 @@ describe("listAvailableCoupons — active-only scan (W10-R5-F3)", () => {
     expect(coupons.map((c) => c.code)).not.toContain("OFF_BRANCH_A");
     // The fallback read the whole fixture exactly as it did before the fix.
     expect(control.docsServed).toBe(6);
+  });
+
+  it("reads a legacy document with NO active field as INACTIVE everywhere (fail-closed)", async () => {
+    // W11-R5-F2: normalizeCoupon used `raw.active !== false`, so an absent
+    // field was ACTIVE to quote/staff while the `active == true` scan skipped
+    // it. One document, one disposition now: inactive.
+    const legacy = couponDoc("LEGACY_NO_ACTIVE");
+    delete (legacy as any).active;
+    store.set("coupons/LEGACY_NO_ACTIVE", legacy);
+
+    // 1. Never listed by the public offers scan...
+    control.noWhere = true; // ...even without the query push-down (in-memory guard).
+    const available = await listAvailableCoupons({
+      branchId: BRANCH_A,
+      customerId: "cust_1",
+      nowMs: NOW,
+    });
+    expect(available.map((c) => c.code)).not.toContain("LEGACY_NO_ACTIVE");
+
+    // 2. ...and unredeemable: the quote authority refuses it as inactive.
+    const quote = await quoteCoupon({
+      code: "LEGACY_NO_ACTIVE",
+      foodSubtotal: 500,
+      branchId: BRANCH_A,
+      customerId: "cust_1",
+      nowMs: NOW,
+    });
+    expect(quote.eligible).toBe(false);
+    expect(quote.reason).toBe("COUPON_INACTIVE");
+
+    // 3. Staff still SEE the row (it is not hidden from management), marked
+    //    inactive so the kill switch can be flipped deliberately.
+    const staffRows = await listCoupons({ uid: "brand_uid", role: "brand_owner" });
+    const row = staffRows.find((c) => c.code === "LEGACY_NO_ACTIVE");
+    expect(row).toBeDefined();
+    expect(row?.active).toBe(false);
   });
 });

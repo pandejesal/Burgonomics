@@ -578,12 +578,14 @@ const COUPON_MAX_SCAN_PAGES = 100;
  * `GET /coupons/available` route used to walk up to COUPON_MAX_SCAN_PAGES ×
  * COUPON_SCAN_PAGE_SIZE = 20k documents per anonymous call just to discard the
  * disabled ones in memory. Every coupon writer stamps `active`
- * (createCoupon/issueCouponToCustomer), so the query is equivalent for stored
- * rows; a legacy document with the field absent fails the equality and is
- * simply not listed — the same fail-closed outcome as `!coupon.active` below,
- * never a promise the authority cannot honour. A datastore double without
- * `where` keeps the previous full-scan behaviour (the in-memory `active` test
- * still runs), so no caller loses correctness.
+ * (createCoupon/issueCouponToCustomer), and a legacy document with the field
+ * absent fails the equality and is simply not listed. That is the SAME
+ * fail-closed disposition as the in-memory guard below: `normalizeCoupon` reads
+ * `active` as `raw.active === true`, so an absent field is inactive for the
+ * scan, for `evaluateCoupon` (quote/reserve) and in the staff list (shown,
+ * marked inactive) — never a promise the authority cannot honour. A datastore
+ * double without `where` keeps the previous full-scan behaviour (the in-memory
+ * `active` test still runs), so no caller loses correctness.
  */
 async function collectCoupons<T>(
   maxResults: number,

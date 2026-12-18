@@ -485,7 +485,8 @@ describe("public offers-list budget (W10-R5-F3)", () => {
       const body: any = await res.json();
       // The empty datastore fixture still produces the documented 200 shape, so
       // the limiter is proven to sit in front of the handler, not to replace it.
-      expect(body).toEqual({ coupons: [] });
+      // W11-R6-F3: the body states truncation explicitly (false here).
+      expect(body).toEqual({ coupons: [], truncated: false });
     }
     expect(statuses).toEqual(Array(OFFERS_BUDGET).fill(200));
 

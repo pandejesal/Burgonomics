@@ -272,13 +272,30 @@ describe("coupon error contract — every failure carries a client-understood co
   });
 
   it("GET /coupons/available outage is a 503 with the canonical code", async () => {
-    failingReads.add("collection:coupons");
-    const { res, read } = fakeResponse();
-    await handleListAvailableCoupons({ query: {}, user: { uid: "cust_1" } } as any, res);
-    const { status, body } = read();
-    expect(status).toBe(503);
-    expect(body.coupons).toEqual([]);
-    expect(body.code).toBe("COUPON_USAGE_UNAVAILABLE");
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      failingReads.add("collection:coupons");
+      const { res, read } = fakeResponse();
+      await handleListAvailableCoupons({ query: {}, user: { uid: "cust_1" } } as any, res);
+      const { status, body } = read();
+      expect(status).toBe(503);
+      // Response shape is unchanged by the log fix (plus the explicit flag).
+      expect(body).toEqual({
+        coupons: [],
+        truncated: false,
+        error: "Coupons are temporarily unavailable — please try again.",
+        code: "COUPON_USAGE_UNAVAILABLE",
+      });
+      // W11-R5-F3: the catch used to discard `err`. Exactly ONE bounded,
+      // PII-free line now reaches the server log: scope + code/message only.
+      expect(log).toHaveBeenCalledTimes(1);
+      const line = String(log.mock.calls[0][0]);
+      expect(line).toContain("[coupons/available]");
+      expect(line).toContain("datastore unavailable");
+      expect(line.length).toBeLessThan(360);
+    } finally {
+      log.mockRestore();
+    }
   });
 
   it("GET /coupons/list outage is a 503 with the canonical code", async () => {
@@ -288,6 +305,7 @@ describe("coupon error contract — every failure carries a client-understood co
     const { status, body } = read();
     expect(status).toBe(503);
     expect(body.coupons).toEqual([]);
+    expect(body.truncated).toBe(false);
     expect(body.code).toBe("COUPON_USAGE_UNAVAILABLE");
   });
 
@@ -297,6 +315,7 @@ describe("coupon error contract — every failure carries a client-understood co
     const { status, body } = read();
     expect(status).toBe(401);
     expect(body.coupons).toEqual([]);
+    expect(body.truncated).toBe(false);
     expect(body.code).toBe("COUPON_FORBIDDEN");
   });
 

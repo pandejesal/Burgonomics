@@ -245,10 +245,20 @@ export async function handleListAvailableCoupons(
       branchId,
       customerId: req.user?.uid ?? null,
     });
-    res.status(200).json({ coupons });
+    // `truncated` rides on the array; JSON.stringify of an array drops it, so
+    // the body states it explicitly (W11-R6-F3): a partial offers page must
+    // never be presented as the complete one.
+    res.status(200).json({ coupons, truncated: coupons.truncated === true });
   } catch (err: any) {
+    // Bounded, PII-free triage log (W11-R5-F3): the scope and the error's own
+    // code/message only — never the request, query values or customer identity
+    // — truncated so a hostile long message cannot flood the log.
+    const code = String(err?.code ?? "unknown");
+    const message = String(err?.message ?? "").slice(0, 300);
+    console.error(`[coupons/available] list failed (${code}): ${message}`);
     res.status(503).json({
       coupons: [],
+      truncated: false,
       error: "Coupons are temporarily unavailable — please try again.",
       code: "COUPON_USAGE_UNAVAILABLE",
     });
@@ -363,7 +373,9 @@ export async function handleListCoupons(
     // clamp): a regional account sees its own branches' coupons and NEVER a
     // brand-wide row — hidden, not an error.
     const coupons = await listCoupons(couponActor(req));
-    res.status(200).json({ coupons });
+    // Same explicit flag as /coupons/available: the array property does not
+    // survive JSON serialization (W11-R6-F3).
+    res.status(200).json({ coupons, truncated: coupons.truncated === true });
   } catch (err: any) {
     const status = Number(err?.statusCode);
     if (status === 401) {
@@ -373,6 +385,7 @@ export async function handleListCoupons(
       // carries "Staff authentication required.", so the normal path is unchanged.
       res.status(401).json({
         coupons: [],
+        truncated: false,
         error: (err as any)?.message || "Staff authentication required.",
         code: (err as any)?.code ?? "COUPON_FORBIDDEN",
       });
@@ -383,6 +396,7 @@ export async function handleListCoupons(
     // coupon-unavailable code across the module, still on 503.
     res.status(503).json({
       coupons: [],
+      truncated: false,
       error: "Coupons are temporarily unavailable — please try again.",
       code: "COUPON_USAGE_UNAVAILABLE",
     });

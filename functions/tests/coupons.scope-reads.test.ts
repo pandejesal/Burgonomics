@@ -405,3 +405,41 @@ describe("coupon available route — storeId resolves to branch", () => {
     expect(codes).toEqual(["A_AND_B", "GLOBAL_ALL", "ONLY_A"]);
   });
 });
+
+// W11-R6-F3: `truncated` rides on the array, and JSON.stringify drops
+// non-index array properties. The routes must put it in the body explicitly, or
+// a capped scan reads as a complete list on both client surfaces.
+describe("coupon list routes state truncation explicitly in the JSON body", () => {
+  function seedBulkCoupons(count: number): void {
+    for (let i = 0; i < count; i += 1) {
+      const code = `BULK_${String(i).padStart(3, "0")}`;
+      store.set(`coupons/${code}`, couponDoc(code, "all"));
+    }
+  }
+
+  it("GET /coupons/available: false for an ordinary page, true when the cap cuts the scan", async () => {
+    const ordinary = fakeResponse();
+    await handleListAvailableCoupons({ user: { uid: "cust_1" }, query: {} } as any, ordinary.res);
+    expect(ordinary.read().body.truncated).toBe(false);
+
+    seedBulkCoupons(201);
+    const capped = fakeResponse();
+    await handleListAvailableCoupons({ user: { uid: "cust_1" }, query: {} } as any, capped.res);
+    const body = capped.read().body;
+    expect(body.coupons).toHaveLength(200);
+    expect(body.truncated).toBe(true);
+  });
+
+  it("GET /coupons/list: false for an ordinary page, true when the cap cuts the scan", async () => {
+    const ordinary = fakeResponse();
+    await handleListCoupons({ user: { ...BRAND } } as any, ordinary.res);
+    expect(ordinary.read().body.truncated).toBe(false);
+
+    seedBulkCoupons(201);
+    const capped = fakeResponse();
+    await handleListCoupons({ user: { ...BRAND } } as any, capped.res);
+    const body = capped.read().body;
+    expect(body.coupons).toHaveLength(200);
+    expect(body.truncated).toBe(true);
+  });
+});

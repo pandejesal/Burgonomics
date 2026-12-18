@@ -34,7 +34,9 @@ import { COUPON_RESERVATION_TTL_MS } from "../payments/lifetimes";
  *   totalCap         max redemptions overall (null = unlimited)
  *   branchScope      "all" or a list of branch ids
  *   customerScope    a single uid when the coupon was issued to one customer
- *   active           the kill switch staff flip in the Partner app
+ *   active           the kill switch staff flip in the Partner app. Only an
+ *                    explicit `true` is usable; an absent field is INACTIVE
+ *                    (fail-closed, same disposition as the offers scan)
  *
  * Redemption is ATOMIC and IDEMPOTENT. A slot is held the moment a payment
  * intent becomes payable (`reserveCouponInTx`, inside the same transaction that
@@ -82,6 +84,11 @@ export type CouponDiscountType = "percent" | "flat";
 
 export interface Coupon {
   code: string;
+  /**
+   * The kill switch. Only an explicit stored `true` is active: a legacy
+   * document without the field reads INACTIVE (fail-closed), matching the
+   * `active == true` offers query and `evaluateCoupon`'s refusal.
+   */
   active: boolean;
   discountType: CouponDiscountType;
   /** Percent points (percent coupon) or rupees (flat coupon). */
@@ -310,7 +317,13 @@ export function normalizeCoupon(code: string, raw: any): Coupon | null {
 
   return {
     code: normalizedCode,
-    active: raw.active !== false,
+    // Fail-closed kill switch: only an EXPLICIT `active: true` is usable. A
+    // legacy document with the field absent used to read as ACTIVE here while
+    // the `active == true` offers query skipped it — the same document was
+    // listed nowhere yet quotable. Absent is now INACTIVE everywhere: the
+    // offers scan, `evaluateCoupon` (quote/reserve) and the staff list (which
+    // still shows the row, marked inactive).
+    active: raw.active === true,
     discountType,
     value,
     maxDiscount: positiveIntOrNull(raw.maxDiscount),
