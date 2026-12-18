@@ -46,6 +46,7 @@
  */
 import { FieldPath, FieldValue, getFirestore } from "firebase-admin/firestore";
 import * as fs from "fs";
+import { isDeepStrictEqual } from "util";
 
 export const SETTLEMENT_FIELDS = [
   "settlementEffectiveAtMs",
@@ -170,6 +171,24 @@ function snapshot(order: any): Record<string, unknown> {
   return out;
 }
 
+/** Absent and null are the same stored state for these scalar fields. */
+function sameValue(a: unknown, b: unknown): boolean {
+  return isDeepStrictEqual(a === undefined ? null : a, b === undefined ? null : b);
+}
+
+/**
+ * Runs `fn` in a Firestore transaction when the handle has one. Production
+ * always does; the shim keeps simple in-memory doubles usable, at the cost of
+ * the fresh-read fence (documented, not silently pretended).
+ */
+function runInTransaction<T>(db: any, fn: (tx: any) => Promise<T>): Promise<T> {
+  if (db && typeof db.runTransaction === "function") return db.runTransaction(fn);
+  return fn({
+    get: (ref: any) => ref.get(),
+    set: (ref: any, data: any, opts?: any) => ref.set(data, opts),
+  });
+}
+
 export interface BackfillReceiptEntry {
   id: string;
   before: Record<string, unknown>;
@@ -195,19 +214,39 @@ export async function runBackfill(db: any, receiptPath?: string): Promise<Backfi
     if (!docs.length) break;
     for (const doc of docs) {
       result.scanned += 1;
-      const beforeSnap = doc.ref ? await doc.ref.get() : null;
-      const current = (beforeSnap && beforeSnap.exists ? beforeSnap.data?.() : doc.data?.()) || {};
-      const plan = planSettlementPatch(current);
-      if (plan.skip) {
-        if (plan.skip === "cancelled_razorpay_refund_reconcile") result.excluded.push(doc.path || `orders/${doc.id}`);
+      const ref = doc.ref || db.collection("orders").doc(doc.id);
+      // Read the document FRESH inside the transaction and plan from that read
+      // (W12-R6-F4): a settlement write that lands between the page snapshot
+      // and our write is seen by the plan, and Firestore's transaction retry
+      // covers a write racing the transaction itself. A plain read-then-set
+      // could clobber a concurrent settlement stamp.
+      const outcome = await runInTransaction(db, async (tx: any) => {
+        const freshSnap = await tx.get(ref);
+        // A row deleted since the page read must stay deleted: a merge-set on
+        // the absent ref would silently recreate it.
+        if (!freshSnap || !freshSnap.exists) return { skip: "deleted_midflight" };
+        const fresh = freshSnap.data?.() || {};
+        const plan = planSettlementPatch(fresh);
+        if (plan.skip) return { skip: plan.skip };
+        const before = snapshot(fresh);
+        const after: Record<string, unknown> = { ...before };
+        for (const [field, value] of Object.entries(plan.patch)) after[field] = value;
+        await tx.set(ref, plan.patch, { merge: true });
+        return {
+          before,
+          after,
+          unresolved: plan.patch.settlementCaptureUnresolved === true,
+        };
+      });
+      if (outcome.skip) {
+        if (outcome.skip === "cancelled_razorpay_refund_reconcile") {
+          result.excluded.push(doc.path || `orders/${doc.id}`);
+        }
         continue;
       }
-      const before = snapshot(current);
-      await doc.ref.set(plan.patch, { merge: true });
-      const afterDoc = await doc.ref.get();
-      result.receipt.push({ id: doc.id, before, after: snapshot(afterDoc.data?.()) });
+      result.receipt.push({ id: doc.id, before: outcome.before!, after: outcome.after! });
       result.written += 1;
-      if (plan.patch.settlementCaptureUnresolved === true) result.unresolved += 1;
+      if (outcome.unresolved) result.unresolved += 1;
     }
     cursor = docs[docs.length - 1];
   }
@@ -215,15 +254,41 @@ export async function runBackfill(db: any, receiptPath?: string): Promise<Backfi
   return result;
 }
 
-/** Removes ONLY the settlement fields this backfill wrote, on those documents. */
+/**
+ * Restores exactly what the receipt recorded (W12-R6-F4): a field that existed
+ * before gets its value back, a field that was absent is deleted again. Each
+ * document is re-read in a transaction and restored only while every field
+ * this run changed still holds the value it wrote - a later settlement write is
+ * never clobbered, and a deleted order is never recreated.
+ */
 export async function rollbackBackfill(db: any, receipt: BackfillReceiptEntry[]): Promise<number> {
-  const del = FieldValue.delete();
   let reverted = 0;
   for (const entry of receipt) {
-    const patch: Patch = {};
-    for (const f of SETTLEMENT_FIELDS) patch[f] = del;
-    await db.collection("orders").doc(entry.id).set(patch, { merge: true });
-    reverted += 1;
+    const restored = await runInTransaction(db, async (tx: any) => {
+      const ref = db.collection("orders").doc(entry.id);
+      const snap = await tx.get(ref);
+      if (!snap || !snap.exists) return false; // a deleted order stays deleted
+      const fresh = snap.data?.() || {};
+      const patch: Patch = {};
+      // Fields this run actually changed (before != after).
+      const changed = SETTLEMENT_FIELDS.filter(
+        (field) => !sameValue(entry.before?.[field] ?? null, entry.after?.[field] ?? null)
+      );
+      // If ANY of them moved since the run, the document belongs to a later
+      // writer: restore nothing (a partial restore could leave a mixed state).
+      for (const field of changed) {
+        if (!sameValue(fresh[field], entry.after?.[field] ?? null)) return false;
+      }
+      for (const field of changed) {
+        const before = entry.before?.[field] ?? null;
+        if (sameValue(fresh[field], before)) continue;
+        patch[field] = before === null ? FieldValue.delete() : before;
+      }
+      if (!Object.keys(patch).length) return false;
+      await tx.set(ref, patch, { merge: true });
+      return true;
+    });
+    if (restored) reverted += 1;
   }
   return reverted;
 }

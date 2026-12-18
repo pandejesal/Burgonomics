@@ -1,9 +1,12 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
 /** Staging backfill plan: no guessed months, receipts, rollback, safe exclusions. */
-const { savedDocs, mockDb, deleteSentinel } = vi.hoisted(() => {
+const { savedDocs, mockDb, deleteSentinel, txState } = vi.hoisted(() => {
   const savedDocs: Record<string, any> = {};
   const deleteSentinel = "FIELD_DELETED";
+  // Lets a test commit a concurrent settlement write between the page read and
+  // the backfill transaction's fresh read.
+  const txState: { beforeTx?: () => void } = {};
   const FieldValue = {
     serverTimestamp: () => "TS",
     increment: (n: number) => ({ __inc: n }),
@@ -49,10 +52,12 @@ const { savedDocs, mockDb, deleteSentinel } = vi.hoisted(() => {
   });
   const mockDb: any = {
     collection: (col: string) => ({ ...query(col), doc: (id: string) => docRef(col, id) }),
-    runTransaction: async (fn: any) =>
-      fn({ get: (r: any) => r.get(), set: (r: any, d: any, o?: any) => r.set(d, o) }),
+    runTransaction: async (fn: any) => {
+      txState.beforeTx?.();
+      return fn({ get: (r: any) => r.get(), set: (r: any, d: any, o?: any) => r.set(d, o) });
+    },
   };
-  return { savedDocs, mockDb, deleteSentinel, FieldValue };
+  return { savedDocs, mockDb, deleteSentinel, FieldValue, txState };
 });
 
 vi.mock("firebase-admin", () => {
@@ -91,6 +96,7 @@ vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appChec
 
 beforeEach(() => {
   for (const k of Object.keys(savedDocs)) delete savedDocs[k];
+  txState.beforeTx = undefined;
 });
 
 async function mod() {
@@ -197,6 +203,103 @@ describe("settlementEffectiveAt backfill", () => {
     expect(savedDocs["orders/b"].settlementCaptureState).toBeUndefined();
     expect(savedDocs["orders/b"].settlementEffectiveAtMs).toBeUndefined();
     expect(savedDocs["orders/b"].payment.capturedAmountPaise).toBe(50000);
+  });
+
+  it("rollback restores pre-existing settlement values and deletes only what was absent", async () => {
+    const m = await mod();
+    savedDocs["orders/d"] = {
+      paymentChannel: "razorpay",
+      payment: { capturedAmountPaise: 50000 },
+      settlementCaptureState: "legacy_confirmed",
+    };
+    const result = await m.runBackfill(mockDb);
+    expect(result.written).toBe(1);
+    expect(savedDocs["orders/d"].settlementCaptureState).toBe("unknown");
+    expect(savedDocs["orders/d"].settlementCaptureUnresolved).toBe(true);
+
+    await m.rollbackBackfill(mockDb, result.receipt);
+
+    expect(savedDocs["orders/d"].settlementCaptureState).toBe("legacy_confirmed");
+    expect("settlementEffectiveAtMs" in savedDocs["orders/d"]).toBe(false);
+    expect("settlementCaptureUnresolved" in savedDocs["orders/d"]).toBe(false);
+  });
+
+  it("a concurrent settlement write between the page read and the transaction is not clobbered", async () => {
+    const m = await mod();
+    savedDocs["orders/e"] = {
+      paymentChannel: "cash",
+      createdAt: "2026-11-20T10:00:00.000Z",
+    };
+    txState.beforeTx = () => {
+      savedDocs["orders/e"] = {
+        ...savedDocs["orders/e"],
+        settlementEffectiveAtMs: 1_760_000_000_000,
+        settlementCaptureState: "confirmed",
+        settlementCaptureUnresolved: false,
+      };
+    };
+
+    const result = await m.runBackfill(mockDb);
+
+    expect(result.written).toBe(0);
+    expect(result.receipt).toHaveLength(0);
+    expect(savedDocs["orders/e"].settlementEffectiveAtMs).toBe(1_760_000_000_000);
+    expect(savedDocs["orders/e"].settlementCaptureState).toBe("confirmed");
+    expect(savedDocs["orders/e"].settlementCaptureUnresolved).toBe(false);
+  });
+
+  it("rollback leaves a document a later settlement write touched", async () => {
+    const m = await mod();
+    savedDocs["orders/f"] = {
+      paymentChannel: "cash",
+      createdAt: "2026-11-20T10:00:00.000Z",
+    };
+    const result = await m.runBackfill(mockDb);
+    expect(result.written).toBe(1);
+
+    savedDocs["orders/f"] = {
+      ...savedDocs["orders/f"],
+      settlementEffectiveAtMs: 1_760_000_111_000,
+      settlementCaptureState: "confirmed",
+      settlementCaptureUnresolved: false,
+    };
+
+    const reverted = await m.rollbackBackfill(mockDb, result.receipt);
+
+    expect(reverted).toBe(0);
+    expect(savedDocs["orders/f"].settlementEffectiveAtMs).toBe(1_760_000_111_000);
+    expect(savedDocs["orders/f"].settlementCaptureState).toBe("confirmed");
+  });
+
+  it("a row deleted between the page read and the transaction is not recreated", async () => {
+    const m = await mod();
+    savedDocs["orders/h"] = {
+      paymentChannel: "cash",
+      createdAt: "2026-11-20T10:00:00.000Z",
+    };
+    txState.beforeTx = () => {
+      delete savedDocs["orders/h"];
+    };
+
+    const result = await m.runBackfill(mockDb);
+
+    expect(result.written).toBe(0);
+    expect(savedDocs["orders/h"]).toBeUndefined();
+  });
+
+  it("rollback never recreates a deleted order", async () => {
+    const m = await mod();
+    savedDocs["orders/g"] = {
+      paymentChannel: "cash",
+      createdAt: "2026-11-20T10:00:00.000Z",
+    };
+    const result = await m.runBackfill(mockDb);
+    delete savedDocs["orders/g"];
+
+    const reverted = await m.rollbackBackfill(mockDb, result.receipt);
+
+    expect(reverted).toBe(0);
+    expect(savedDocs["orders/g"]).toBeUndefined();
   });
 
   it("cancelled razorpay rows are excluded because refund reconcile can act on them", async () => {

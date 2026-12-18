@@ -25,6 +25,8 @@ import * as path from "path";
  */
 vi.mock("firebase-admin/firestore", () => ({
   FieldPath: { documentId: () => "__name__" },
+  // The rollback deletes fields that were absent before the apply.
+  FieldValue: { delete: () => "__FIELD_DELETE__" },
   getFirestore: () => ({}),
 }));
 
@@ -68,6 +70,16 @@ function makeFakeDb(initial: Array<[string, any]>, options: FakeOptions = {}) {
   const writes: Array<{ path: string; data: any }> = [];
   let txCount = 0;
 
+  // FieldValue.delete() arrives as a sentinel: remove the key, like Firestore.
+  const applyPatch = (target: any, data: any) => {
+    const base = { ...(target || {}) };
+    for (const [k, v] of Object.entries(data || {})) {
+      if (v === "__FIELD_DELETE__") delete base[k];
+      else base[k] = v;
+    }
+    return base;
+  };
+
   const docRef = (collection: string, id: string) => {
     const docPath = `${collection}/${id}`;
     return {
@@ -79,7 +91,7 @@ function makeFakeDb(initial: Array<[string, any]>, options: FakeOptions = {}) {
       }),
       set: async (data: any) => {
         writes.push({ path: docPath, data });
-        docs.set(docPath, { ...(docs.get(docPath) || {}), ...data });
+        docs.set(docPath, applyPatch(docs.get(docPath), data));
       },
     };
   };
@@ -110,7 +122,7 @@ function makeFakeDb(initial: Array<[string, any]>, options: FakeOptions = {}) {
         get: async (ref: any) => ref.get(),
         set: (ref: any, data: any) => {
           writes.push({ path: ref.path, data });
-          docs.set(ref.path, { ...(docs.get(ref.path) || {}), ...data });
+          docs.set(ref.path, applyPatch(docs.get(ref.path), data));
         },
       };
       return fn(tx);
@@ -384,9 +396,11 @@ describe("retireRefundedCaptureOps backfill — transactional run + journal roll
     expect(docs.get("orders/ord_1").captureStall).toBeNull();
     expect(docs.get("orders/ord_2").captureStall).toMatchObject({ failedAttempts: 3 });
 
-    // Rollback restores the applied entry AND the ambiguous pending one.
+    // Rollback restores the applied entry; the pending one is checked against
+    // the live docs (its transaction never committed, so there is nothing to
+    // undo) instead of being blindly re-applied.
     const reverted = await rollbackBackfill(db, journal.receipt);
-    expect(reverted).toBe(2);
+    expect(reverted).toBe(1);
     expect(docs.get("orders/ord_1").captureStall).toMatchObject({ failedAttempts: 2 });
     expect(docs.get("unmatched_payments/ump_gate_pay_1").status).toBe("needs_review");
   });
@@ -420,6 +434,100 @@ describe("retireRefundedCaptureOps backfill — transactional run + journal roll
     expect(writes.map((w) => w.path)).toEqual(["unmatched_payments/ump_gate_pay_1"]);
     expect(docs.get("orders/ord_1").captureStall).toEqual(newerStall);
     expect(docs.get("unmatched_payments/ump_gate_pay_1").status).toBe("needs_review");
+  });
+
+  it("a newer captureStall written after the apply survives rollback", async () => {
+    const { db, docs } = makeFakeDb([
+      ["orders/ord_1", refundedOrder()],
+      ["unmatched_payments/ump_gate_pay_1", openCase()],
+    ]);
+    const applied = await runBackfill(db, { apply: true, receiptPath: tempReceiptPath() });
+
+    const newerStall = { paymentId: "pay_1", failedAttempts: 9, firstFailureAtMs: 50 };
+    docs.set("orders/ord_1", { ...docs.get("orders/ord_1"), captureStall: newerStall });
+
+    // Only the untouched case half is restored.
+    const reverted = await rollbackBackfill(db, applied.receipt);
+    expect(reverted).toBe(1);
+    expect(docs.get("orders/ord_1").captureStall).toEqual(newerStall);
+    expect(docs.get("unmatched_payments/ump_gate_pay_1").status).toBe("needs_review");
+  });
+
+  it("a case a human settled after the apply survives rollback", async () => {
+    const { db, docs } = makeFakeDb([
+      ["orders/ord_1", refundedOrder()],
+      ["unmatched_payments/ump_gate_pay_1", openCase()],
+    ]);
+    const applied = await runBackfill(db, { apply: true, receiptPath: tempReceiptPath() });
+
+    docs.set("unmatched_payments/ump_gate_pay_1", {
+      ...docs.get("unmatched_payments/ump_gate_pay_1"),
+      status: "resolved",
+      staffAction: "refunded_by_staff",
+    });
+
+    // The staff verdict is not ours: only the order half is restored.
+    const reverted = await rollbackBackfill(db, applied.receipt);
+    expect(reverted).toBe(1);
+    expect(docs.get("unmatched_payments/ump_gate_pay_1").status).toBe("resolved");
+    expect(docs.get("unmatched_payments/ump_gate_pay_1").staffAction).toBe("refunded_by_staff");
+    expect(docs.get("orders/ord_1").captureStall).toMatchObject({ failedAttempts: 2 });
+  });
+
+  it("a case deleted after the apply is not recreated by rollback", async () => {
+    const { db, docs } = makeFakeDb([
+      ["orders/ord_1", refundedOrder()],
+      ["unmatched_payments/ump_gate_pay_1", openCase()],
+    ]);
+    const applied = await runBackfill(db, { apply: true, receiptPath: tempReceiptPath() });
+
+    docs.delete("unmatched_payments/ump_gate_pay_1");
+
+    const reverted = await rollbackBackfill(db, applied.receipt);
+    expect(reverted).toBe(1);
+    expect(docs.has("unmatched_payments/ump_gate_pay_1")).toBe(false);
+    expect(docs.get("orders/ord_1").captureStall).toMatchObject({ failedAttempts: 2 });
+  });
+
+  it("a legacy receipt (no status or after values) still rolls an untouched pair back", async () => {
+    const beforeStall = { paymentId: "pay_1", failedAttempts: 2, firstFailureAtMs: 1 };
+    const beforeCase = {
+      status: "needs_review",
+      refundedExternallyAtMs: null,
+      staffAction: null,
+      alertDelivery: { state: "pending", attempts: 1 },
+    };
+    const { db, docs } = makeFakeDb([
+      ["orders/ord_1", refundedOrder({ captureStall: null })],
+      [
+        "unmatched_payments/ump_gate_pay_1",
+        openCase({
+          status: "refunded_externally",
+          staffAction: "refund_already_issued_do_not_confirm",
+          refundedExternallyAtMs: 123,
+          alertDelivery: { state: "superseded", lastError: "refunded_externally", attempts: 1 },
+        }),
+      ],
+    ]);
+
+    const reverted = await rollbackBackfill(db, [
+      {
+        orderId: "ord_1",
+        paymentId: "pay_1",
+        caseId: "ump_gate_pay_1",
+        orderBefore: { captureStall: beforeStall },
+        caseBefore: beforeCase,
+      },
+    ]);
+
+    expect(reverted).toBe(1);
+    expect(docs.get("orders/ord_1").captureStall).toEqual(beforeStall);
+    const caseDoc = docs.get("unmatched_payments/ump_gate_pay_1");
+    expect(caseDoc.status).toBe("needs_review");
+    expect(caseDoc.alertDelivery).toEqual({ state: "pending", attempts: 1 });
+    // Fields that were absent before are deleted, not written as null.
+    expect("refundedExternallyAtMs" in caseDoc).toBe(false);
+    expect("staffAction" in caseDoc).toBe(false);
   });
 
   it("resolves the mode from flags before env and defaults to plan", () => {

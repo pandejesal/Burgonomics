@@ -33,9 +33,11 @@
  * and REQUIRES a receipt path. The receipt is a JOURNAL (W11-R6-F2): it is
  * rewritten before each transaction (entry `pending`) and again after it
  * (`applied`/`skipped`), so a crash mid-apply still leaves every committed (or
- * ambiguous) entry on disk. Rollback restores ONLY the fields this tool
- * changed, from the values saved in the receipt, for every entry the run did
- * not itself mark `skipped`.
+ * ambiguous) entry on disk. Rollback (W12-R6-F2) re-reads each entry's
+ * documents in a transaction and restores ONLY the fields this tool changed,
+ * from the values saved in the receipt, and only while they still equal what
+ * the apply wrote: a newer stall, a staff verdict, a delivered alert or a
+ * deleted case is left alone.
  *
  *   STAGING_BACKFILL_CONFIRM=yes BACKFIRE_PROJECT=burgonomics-7faa8 \
  *     BACKFILL_MODE=plan \
@@ -50,7 +52,7 @@
  *     BACKFILL_MODE=rollback BACKFILL_ROLLBACK=./capture-ops-receipt.json \
  *     npm --prefix functions run backfill:capture-ops
  */
-import { FieldPath, getFirestore } from "firebase-admin/firestore";
+import { FieldPath, FieldValue, getFirestore } from "firebase-admin/firestore";
 import * as fs from "fs";
 import { isDeepStrictEqual } from "util";
 
@@ -204,6 +206,14 @@ export interface CaptureOpsReceiptEntry {
    */
   orderWritten?: boolean;
   caseWritten?: boolean;
+  /**
+   * The EXACT values the transaction wrote (W12-R6-F2). Rollback restores a
+   * half only while the live document still equals these values, so a newer
+   * stall, a staff verdict or a delivered alert written after the apply is
+   * never overwritten. Absent on pending/legacy entries.
+   */
+  orderAfter?: Record<string, unknown>;
+  caseAfter?: Record<string, unknown>;
 }
 
 export interface CaptureOpsResult {
@@ -289,6 +299,9 @@ interface TxOutcome {
   skip?: string;
   orderWritten: boolean;
   caseWritten: boolean;
+  /** The patches actually written, journalled for the conditional rollback. */
+  orderPatch?: Patch;
+  casePatch?: Patch;
 }
 
 /** One transaction per order: both reads first, then both writes (or none). */
@@ -310,9 +323,14 @@ async function applyPendingEntryTx(db: any, pending: CaptureOpsReceiptEntry): Pr
     }
     const orderWritten = Object.keys(decision.orderPatch).length > 0;
     const caseWritten = !!caseRef && Object.keys(decision.casePatch).length > 0;
-    if (orderWritten) tx.set(orderRef, decision.orderPatch, { merge: true });
-    if (caseWritten) tx.set(caseRef, decision.casePatch, { merge: true });
-    return { orderWritten, caseWritten };
+    if (orderWritten) await tx.set(orderRef, decision.orderPatch, { merge: true });
+    if (caseWritten) await tx.set(caseRef, decision.casePatch, { merge: true });
+    return {
+      orderWritten,
+      caseWritten,
+      ...(orderWritten ? { orderPatch: decision.orderPatch } : {}),
+      ...(caseWritten ? { casePatch: decision.casePatch } : {}),
+    };
   });
 }
 
@@ -480,6 +498,10 @@ export async function runBackfill(
         entry.status = "applied";
         entry.orderWritten = outcome.orderWritten;
         entry.caseWritten = outcome.caseWritten;
+        // Journal WHAT was written, so rollback can prove the live docs still
+        // hold this run's values before restoring anything (W12-R6-F2).
+        if (outcome.orderPatch) entry.orderAfter = outcome.orderPatch;
+        if (outcome.casePatch) entry.caseAfter = outcome.casePatch;
         // Counted ONLY when the transaction actually wrote them.
         if (outcome.orderWritten) result.ordersWritten += 1;
         if (outcome.caseWritten) result.casesWritten += 1;
@@ -493,32 +515,109 @@ export async function runBackfill(
   return result;
 }
 
-/** Restores ONLY the fields this tool changed, from the receipt. */
+/**
+ * Conditional rollback (W12-R6-F2). A plain merge-set of the BEFORE values
+ * clobbers whatever happened after the apply: a newer `captureStall`, a staff
+ * verdict, a delivered alert, or a case that was deleted. Every entry is
+ * re-read inside a transaction and a half is restored ONLY while the live
+ * document still holds exactly what this run wrote. Anything else is left
+ * alone; an absent order/case is never recreated.
+ */
+function rollbackOrderPatch(
+  entry: CaptureOpsReceiptEntry,
+  freshOrder: Record<string, any> | null
+): Patch | null {
+  if (entry.orderWritten === false) return null;
+  if (!entry.orderBefore || !("captureStall" in entry.orderBefore)) return null;
+  if (!freshOrder) return null;
+  // Applied entries journal the exact written value; pending/legacy entries
+  // can only have written `null` (the plan only clears a non-null stall).
+  const expectedAfter =
+    entry.orderAfter && "captureStall" in entry.orderAfter ? entry.orderAfter.captureStall : null;
+  if (!sameValue(freshOrder.captureStall, expectedAfter)) return null;
+  const before = entry.orderBefore.captureStall;
+  if (sameValue(freshOrder.captureStall, before)) return null;
+  return { captureStall: before === null ? FieldValue.delete() : before };
+}
+
+function rollbackCasePatch(
+  entry: CaptureOpsReceiptEntry,
+  freshCase: Record<string, any> | null
+): Patch | null {
+  if (entry.caseWritten === false) return null;
+  if (!entry.caseId || !entry.caseBefore) return null;
+  // A deleted case stays deleted: a merge-set would silently recreate it.
+  if (!freshCase) return null;
+  const patch: Patch = {};
+
+  if (entry.caseAfter) {
+    for (const field of CASE_TOUCHED_FIELDS) {
+      if (!(field in entry.caseAfter)) continue;
+      // Any moved field means the case is no longer ours: restore nothing.
+      if (!sameValue(freshCase[field], entry.caseAfter[field])) return null;
+    }
+    for (const field of CASE_TOUCHED_FIELDS) {
+      if (!(field in entry.caseAfter)) continue;
+      const before = field in entry.caseBefore ? entry.caseBefore[field] : null;
+      if (sameValue(freshCase[field], before)) continue;
+      patch[field] = before === null ? FieldValue.delete() : before;
+    }
+    return Object.keys(patch).length ? patch : null;
+  }
+
+  // Legacy / pending receipt (no journalled after values): only restore a case
+  // that still looks exactly like the write this tool makes.
+  if (freshCase.status !== "refunded_externally") return null;
+  if (freshCase.staffAction !== "refund_already_issued_do_not_confirm") return null;
+  for (const field of CASE_TOUCHED_FIELDS) {
+    if (!(field in entry.caseBefore)) continue;
+    if (field === "alertDelivery") {
+      // A delivered alert was preserved by the apply and must never be
+      // re-armed; only our superseded marker is ours to undo.
+      const delivery = deliveryOf(freshCase);
+      if (delivery.state !== "superseded" || delivery.lastError !== "refunded_externally") {
+        continue;
+      }
+    }
+    const before = entry.caseBefore[field];
+    if (sameValue(freshCase[field], before)) continue;
+    patch[field] = before === null ? FieldValue.delete() : before;
+  }
+  return Object.keys(patch).length ? patch : null;
+}
+
+async function rollbackEntry(db: any, entry: CaptureOpsReceiptEntry): Promise<boolean> {
+  const orderRef = db.collection(ORDER_COLLECTION).doc(entry.orderId);
+  const caseRef = entry.caseId ? db.collection(CASE_COLLECTION).doc(entry.caseId) : null;
+  const run = async (tx: any): Promise<boolean> => {
+    // Firestore requires EVERY read before the first write.
+    const orderSnap = await tx.get(orderRef);
+    const caseSnap = caseRef ? await tx.get(caseRef) : null;
+    const freshOrder = orderSnap?.exists ? orderSnap.data() || {} : null;
+    const freshCase = caseSnap?.exists ? caseSnap.data() || {} : null;
+    const orderPatch = rollbackOrderPatch(entry, freshOrder);
+    const casePatch = rollbackCasePatch(entry, freshCase);
+    if (orderPatch) await tx.set(orderRef, orderPatch, { merge: true });
+    if (casePatch && caseRef) await tx.set(caseRef, casePatch, { merge: true });
+    return !!orderPatch || !!casePatch;
+  };
+  if (db && typeof db.runTransaction === "function") return db.runTransaction(run);
+  return run({
+    get: (ref: any) => ref.get(),
+    set: (ref: any, data: any, opts?: any) => ref.set(data, opts),
+  });
+}
+
+/** Restores ONLY the fields this tool changed, and only while they are still its own. */
 export async function rollbackBackfill(db: any, receipt: CaptureOpsReceiptEntry[]): Promise<number> {
   let reverted = 0;
   for (const entry of receipt) {
     // `skipped` is the only status the run itself proved wrote nothing.
-    // `pending` IS restored: a crash between commit and the status update
-    // leaves it pending although the write may have landed (W11-R6-F2).
+    // `pending` IS considered: a crash between commit and the status update
+    // leaves it pending although the write may have landed (W11-R6-F2) - the
+    // live after-value check decides, not the status.
     if (entry.status === "skipped") continue;
-    // A half the transaction did not write is not ours to restore. Absent
-    // (pending / legacy receipt) means unknown, so restore it.
-    if (entry.orderWritten !== false && entry.orderBefore && "captureStall" in entry.orderBefore) {
-      await db
-        .collection(ORDER_COLLECTION)
-        .doc(entry.orderId)
-        .set({ captureStall: entry.orderBefore.captureStall }, { merge: true });
-    }
-    if (entry.caseWritten !== false && entry.caseId && entry.caseBefore) {
-      const patch: Patch = {};
-      for (const field of CASE_TOUCHED_FIELDS) {
-        if (field in entry.caseBefore) patch[field] = entry.caseBefore[field];
-      }
-      if (Object.keys(patch).length) {
-        await db.collection(CASE_COLLECTION).doc(entry.caseId).set(patch, { merge: true });
-      }
-    }
-    reverted += 1;
+    if (await rollbackEntry(db, entry)) reverted += 1;
   }
   return reverted;
 }

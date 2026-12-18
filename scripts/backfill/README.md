@@ -169,7 +169,8 @@ then:
 STAGING_BACKFILL_CONFIRM=yes BACKFIRE_PROJECT=burgonomics-7faa8 \
   BACKFILL_MODE=plan npm --prefix functions run backfill:capture-ops
 
-# Reviewed apply (writes the receipt - the rollback source - after the run).
+# Reviewed apply (the receipt - the rollback source - is a JOURNAL written
+# BEFORE each transaction and updated after it; every write is on disk).
 STAGING_BACKFILL_CONFIRM=yes BACKFIRE_PROJECT=burgonomics-7faa8 \
   BACKFILL_MODE=apply BACKFILL_RECEIPT_PATH=./capture-ops-receipt.json \
   npm --prefix functions run backfill:capture-ops -- --apply

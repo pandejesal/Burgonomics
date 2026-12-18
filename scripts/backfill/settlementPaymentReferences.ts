@@ -224,6 +224,99 @@ function sameClaim(existing: any, planned: PlannedClaim): boolean {
   );
 }
 
+/** The claim document exactly as `markSettlementPaid` writes it. */
+function claimPayload(claim: PlannedClaim): Record<string, unknown> {
+  return {
+    referenceKey: claim.referenceKey,
+    branchId: claim.branchId,
+    monthKey: claim.monthKey,
+    // The ledger row predates the claim and never stored the statement id;
+    // the branch-month names the same money, and a replay fills the rest.
+    statementId: "",
+    paidAtMs: claim.paidAtMs,
+    settledNetPaise: claim.settledNetPaise,
+    recordedBy: claim.recordedBy,
+    source: "backfill:settlementPaymentReferences",
+    createdAt: new Date(),
+  };
+}
+
+/** Report-only entry for a reference a live payment already owns. */
+function conflictForClaim(claim: PlannedClaim, existing: any): ReferenceConflict {
+  const branchId = String(existing?.branchId || "");
+  const monthKey = String(existing?.monthKey || "");
+  return {
+    referenceKey: claim.referenceKey,
+    reason: "an existing claim names a different branch-month or date",
+    owners: [
+      {
+        ledgerId: `${branchId}_${monthKey}`,
+        branchId,
+        monthKey,
+        paidAtMs: Number(existing?.paidAtMs) || 0,
+      },
+    ],
+  };
+}
+
+/** gRPC ALREADY_EXISTS (6), however the SDK surfaces it. */
+function isAlreadyExists(err: any): boolean {
+  const code = err?.code;
+  if (code === 6 || code === "6" || code === "already-exists" || code === "ALREADY_EXISTS") {
+    return true;
+  }
+  return /ALREADY_EXISTS|already exists/i.test(String(err?.message || ""));
+}
+
+type ClaimWriteOutcome =
+  | { status: "written" }
+  | { status: "alreadyClaimed" }
+  | { status: "conflict"; existing: any };
+
+/**
+ * Creates the claim WITHOUT ever overwriting one (W12-R6-F1). A plain
+ * read-then-set races the live `markSettlementPaid` transaction: it could create
+ * the claim between our get and our set, and the set would move the money to
+ * the backfill's tuple. Inside a transaction the fresh read is locked and
+ * `create` refuses an existing document; a final ALREADY_EXISTS (a commit race
+ * the SDK could not retry) is mapped to a conflict that keeps the existing
+ * tuple. Replay of the SAME tuple is an `alreadyClaimed` no-op.
+ */
+async function writeClaimOnce(db: any, ref: any, claim: PlannedClaim): Promise<ClaimWriteOutcome> {
+  const payload = claimPayload(claim);
+  const classify = (existing: any): ClaimWriteOutcome =>
+    existing && sameClaim(existing, claim)
+      ? { status: "alreadyClaimed" }
+      : { status: "conflict", existing };
+
+  if (db && typeof db.runTransaction === "function") {
+    try {
+      return await db.runTransaction(async (tx: any) => {
+        const snap = await tx.get(ref);
+        if (snap?.exists) return classify(snap.data?.());
+        if (typeof tx.create === "function") await tx.create(ref, payload);
+        // Within a transaction the read above is locked, so a set is still
+        // exclusive; create is preferred because it is enforced server-side.
+        else await tx.set(ref, payload);
+        return { status: "written" as const };
+      });
+    } catch (err) {
+      if (!isAlreadyExists(err)) throw err;
+      const snap = await ref.get();
+      return classify(snap?.exists ? snap.data?.() : null);
+    }
+  }
+
+  try {
+    await ref.create(payload);
+    return { status: "written" };
+  } catch (err) {
+    if (!isAlreadyExists(err)) throw err;
+    const snap = await ref.get();
+    return classify(snap?.exists ? snap.data?.() : null);
+  }
+}
+
 /** Reads the ledgers page by page (keyset on the document id), then plans. */
 export async function runBackfill(
   db: any,
@@ -264,52 +357,33 @@ export async function runBackfill(
 
   for (const claim of plan.claims) {
     const ref = db.collection(CLAIM_COLLECTION).doc(claim.docId);
-    const existingSnap = await ref.get();
-    if (existingSnap?.exists) {
-      if (sameClaim(existingSnap.data?.(), claim)) {
-        result.alreadyClaimed += 1;
-      } else {
-        // Somebody (a live payment) already owns this reference in a different
-        // branch-month. Never overwrite a claim: that would move the money.
-        result.conflicts.push({
-          referenceKey: claim.referenceKey,
-          reason: "an existing claim names a different branch-month or date",
-          owners: [
-            {
-              ledgerId: `${String(existingSnap.data?.()?.branchId || "")}_${String(
-                existingSnap.data?.()?.monthKey || ""
-              )}`,
-              branchId: String(existingSnap.data?.()?.branchId || ""),
-              monthKey: String(existingSnap.data?.()?.monthKey || ""),
-              paidAtMs: Number(existingSnap.data?.()?.paidAtMs) || 0,
-            },
-          ],
-        });
+    if (!apply) {
+      // Plan is read-only: report what an apply would find, write nothing.
+      const existingSnap = await ref.get();
+      if (existingSnap?.exists) {
+        if (sameClaim(existingSnap.data?.(), claim)) result.alreadyClaimed += 1;
+        else result.conflicts.push(conflictForClaim(claim, existingSnap.data?.()));
       }
       continue;
     }
-    if (!apply) continue;
-    await ref.set({
-      referenceKey: claim.referenceKey,
-      branchId: claim.branchId,
-      monthKey: claim.monthKey,
-      // The ledger row predates the claim and never stored the statement id;
-      // the branch-month names the same money, and a replay fills the rest.
-      statementId: "",
-      paidAtMs: claim.paidAtMs,
-      settledNetPaise: claim.settledNetPaise,
-      recordedBy: claim.recordedBy,
-      source: "backfill:settlementPaymentReferences",
-      createdAt: new Date(),
-    });
-    result.written += 1;
-    result.receipt.push({
-      referenceKey: claim.referenceKey,
-      docId: claim.docId,
-      branchId: claim.branchId,
-      monthKey: claim.monthKey,
-      paidAtMs: claim.paidAtMs,
-    });
+
+    const outcome = await writeClaimOnce(db, ref, claim);
+    if (outcome.status === "written") {
+      result.written += 1;
+      result.receipt.push({
+        referenceKey: claim.referenceKey,
+        docId: claim.docId,
+        branchId: claim.branchId,
+        monthKey: claim.monthKey,
+        paidAtMs: claim.paidAtMs,
+      });
+    } else if (outcome.status === "alreadyClaimed") {
+      result.alreadyClaimed += 1;
+    } else {
+      // Somebody (a live payment) already owns this reference in a different
+      // branch-month. Never overwrite a claim: that would move the money.
+      result.conflicts.push(conflictForClaim(claim, outcome.existing));
+    }
   }
 
   if (receiptPath) fs.writeFileSync(receiptPath, JSON.stringify(result, null, 2));
