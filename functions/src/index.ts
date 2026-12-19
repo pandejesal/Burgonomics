@@ -4993,7 +4993,14 @@ export const onAuthUserDeletedCleanup = functionsV1
   .region(REGION)
   .auth.user()
   .onDelete(async (deletedUser) => {
-    const ok = await onUserDeletedCleanup(deletedUser.uid);
+    // F1 (W22-R5): the erasure identity is the AUTH record's, never the
+    // client-writable users/{uid} profile. A phone number on an Auth record is
+    // phone-auth verified; an email is only trusted when Auth marked it
+    // verified (an unverified signup email is attacker-chosen too).
+    const ok = await onUserDeletedCleanup(deletedUser.uid, {
+      email: deletedUser.emailVerified === true ? deletedUser.email ?? null : null,
+      phone: deletedUser.phoneNumber ?? null,
+    });
     if (!ok) {
       throw new Error(
         `[Auth Cleanup] User deletion cleanup incomplete for ${deletedUser.uid}; ledger marked incomplete for the reconciliation sweep`

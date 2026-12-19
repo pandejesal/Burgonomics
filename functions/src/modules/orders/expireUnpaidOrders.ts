@@ -878,6 +878,10 @@ async function processExpirableDoc(
       orderId,
       status: "cancelled",
       cancellationReason: "payment_not_completed",
+      // F2 (W22-R5): the server-owned proof money eligibility reads. The
+      // free-text reason above is not proof by itself - a customer or staff
+      // caller can type the same string.
+      cancellationOrigin: "expiry_sweep",
       timelineEvent: { title: "Cancelled — payment not completed", actor: "system" },
       // Re-reads inside the cancel transaction: a capture that lands after
       // the gateway check flips the guard and the cancel is refused, and

@@ -222,6 +222,9 @@ describe("expireAbandonedUnpaidOrders", () => {
       terminal: true,
     });
     expect(savedDocs["orders/ord_stale"].cancellationReason).toBe("payment_not_completed");
+    // F2 (W22-R5): the server-owned origin marker money eligibility reads.
+    // It is written only by this sweep, never from a request body.
+    expect(savedDocs["orders/ord_stale"].cancellationOrigin).toBe("expiry_sweep");
     expect(stats.cancelled).toBe(1);
   });
 

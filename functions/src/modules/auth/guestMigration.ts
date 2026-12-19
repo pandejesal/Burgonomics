@@ -510,6 +510,13 @@ export async function migrateGuestAccount(
       ref,
       data: {
         customerId: permanentUid,
+        // F3 (W22-R5): keep BOTH ownership aliases on the permanent account.
+        // Rewriting only `customerId` left `userId` on the anonymous source uid,
+        // so the order had a disagreeing alias: the customer app queried
+        // `userId == uid` and never listed it, while ownership resolvers that
+        // prefer `userId` hid it from its real owner. The original uid stays in
+        // `originalCustomerId` for provenance/reconciliation.
+        userId: permanentUid,
         ...(guestSessionId ? { originalGuestSessionId: guestSessionId } : {}),
         ...(anonymousUid ? { originalCustomerId: anonymousUid } : {}),
         migratedAt: FieldValue.serverTimestamp(),
@@ -585,12 +592,14 @@ export async function migrateGuestAccount(
 
   // 5. UPDATE PERMANENT USER PROFILE (phone and email = verified only)
   //
-  // F3 (W21-R5): users/{uid}.email is consumed by account erasure as a KNOWN
-  // identity email (it matches admin_audit_logs.actorEmail), so a
-  // caller-asserted body email must never land here. The route already
-  // forwards only the ID-token email; this second check keeps every other
-  // caller honest: persist the email only when it matches the verified
-  // caller email. Otherwise drop it (safe default) - nothing is written.
+  // F3 (W21-R5): a caller-asserted body email must never land on the profile.
+  // The route already forwards only the ID-token email; this second check keeps
+  // every other caller honest: persist the email only when it matches the
+  // verified caller email. Otherwise drop it (safe default) - nothing is
+  // written. F1 (W22-R5) later removed the profile from erasure identity
+  // entirely (erasure matches on the Auth record, not users/{uid}.email), so
+  // this field is display data only - the check stays because the profile must
+  // still never carry an unverified address.
   const callerEmail = typeof caller?.email === "string" ? caller.email.trim() : "";
   const claimedEmail = typeof email === "string" ? email.trim() : "";
   const verifiedEmail =

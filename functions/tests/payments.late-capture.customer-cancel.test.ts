@@ -938,6 +938,9 @@ describe("a capture after a CUSTOMER cancel is refunded, not kept", () => {
   it("keeps the EXPIRY path unchanged", async () => {
     savedDocs["orders/ord_expiry"] = CANCELLED("ord_expiry", {
       cancellationReason: "payment_not_completed",
+      // Server-owned marker the unpaid-expiry sweep writes in its cancel
+      // transaction. The free-text reason alone is not proof (F2, W22-R5).
+      cancellationOrigin: "expiry_sweep",
       petpoojaCancelRequestedBy: "system",
     });
     try {
@@ -998,5 +1001,61 @@ describe("planLateCaptureRefund — the capability boundary", () => {
     expect(kitchenTicketAccepted({ kotPushedAt: "TS" })).toBe(true);
     expect(kitchenTicketAccepted({ petpoojaStatus: "pending_retry" })).toBe(true);
     expect(kitchenTicketAccepted({ cancelledFromStatus: "CONFIRMED" })).toBe(false);
+  });
+
+  // F2 (W22-R5): `cancellationReason` is free text written from the customer
+  // cancel body and the staff bump body. It must never buy the expiry refund.
+  it("a forged payment_not_completed reason is not an expiry cancellation", () => {
+    // Staff bump: the reason rides the body verbatim and the server canceller
+    // marker is a staff identity.
+    expect(
+      planLateCaptureRefund(
+        CANCELLED("ord_forged_staff", {
+          cancellationReason: "payment_not_completed",
+          petpoojaCancelRequestedBy: "staff@burgonomics.in",
+        })
+      )
+    ).toEqual({ eligible: false, reason: "not_an_expiry_cancellation" });
+
+    // A caller-supplied label impersonating the customer marker buys nothing:
+    // no server-recorded cancelledFromStatus means acceptance is unproven.
+    expect(
+      planLateCaptureRefund(
+        CANCELLED("ord_forged_customer", {
+          cancellationReason: "payment_not_completed",
+          petpoojaCancelRequestedBy: "customer:cust_1",
+        })
+      )
+    ).toEqual({ eligible: false, reason: "kitchen_acceptance_unproven" });
+
+    // Cancelled from PREPARING: the kitchen already had the ticket.
+    expect(
+      planLateCaptureRefund(
+        customerCancelledBeforeAcceptance("ord_forged_preparing", {
+          cancellationReason: "payment_not_completed",
+          cancelledFromStatus: "PREPARING",
+        })
+      )
+    ).toEqual({ eligible: false, reason: "kitchen_ticket_accepted" });
+  });
+
+  it("only the server-owned sweep marker authorizes the expiry refund", () => {
+    expect(
+      planLateCaptureRefund(
+        CANCELLED("ord_sweep_marker", {
+          cancellationReason: "payment_not_completed",
+          cancellationOrigin: "expiry_sweep",
+        })
+      )
+    ).toEqual({ eligible: true, kind: "expiry" });
+    // The marker never overrides the kitchen-acceptance capability boundary.
+    expect(
+      planLateCaptureRefund(
+        CANCELLED("ord_sweep_marker_pos", {
+          cancellationOrigin: "expiry_sweep",
+          petpoojaOrderId: "POS-1",
+        })
+      )
+    ).toEqual({ eligible: false, reason: "kitchen_ticket_accepted" });
   });
 });

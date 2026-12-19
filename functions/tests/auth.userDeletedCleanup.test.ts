@@ -199,7 +199,7 @@ describe("onUserDeletedCleanup PII erasure (SEC-02)", () => {
   beforeEach(seed);
 
   it("erases the customers profile and its subcollections but retains orders", async () => {
-    await expect(onUserDeletedCleanup("u1")).resolves.toBe(true);
+    await expect(onUserDeletedCleanup("u1", { email: "a@example.com", phone: "+919800000001" })).resolves.toBe(true);
     expect(store.has("customers/u1")).toBe(false);
     expect(store.has("customers/u1/addresses/a1")).toBe(false);
     expect(store.has("customers/u1/deviceTokens/tok_1")).toBe(false);
@@ -208,7 +208,7 @@ describe("onUserDeletedCleanup PII erasure (SEC-02)", () => {
   });
 
   it("strips the retained user profile and its address/notification data", async () => {
-    await onUserDeletedCleanup("u1");
+    await onUserDeletedCleanup("u1", { email: "a@example.com", phone: "+919800000001" });
     const user = store.get("users/u1");
     expect(user.isDeleted).toBe(true);
     expect(user.phone).toBeUndefined();
@@ -220,20 +220,20 @@ describe("onUserDeletedCleanup PII erasure (SEC-02)", () => {
   });
 
   it("detaches only the deleted user's device tokens", async () => {
-    await onUserDeletedCleanup("u1");
+    await onUserDeletedCleanup("u1", { email: "a@example.com", phone: "+919800000001" });
     expect(store.has("device_tokens/tok_1")).toBe(false);
     expect(store.has("device_tokens/tok_2")).toBe(true);
   });
 
   it("is idempotent", async () => {
-    await expect(onUserDeletedCleanup("u1")).resolves.toBe(true);
-    await expect(onUserDeletedCleanup("u1")).resolves.toBe(true);
+    await expect(onUserDeletedCleanup("u1", { email: "a@example.com", phone: "+919800000001" })).resolves.toBe(true);
+    await expect(onUserDeletedCleanup("u1", { email: "a@example.com", phone: "+919800000001" })).resolves.toBe(true);
   });
 
   it("logs a partial failure and still runs the remaining deletes", async () => {
     control.failRecursivePath = "customers/u1";
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    await expect(onUserDeletedCleanup("u1")).resolves.toBe(false);
+    await expect(onUserDeletedCleanup("u1", { email: "a@example.com", phone: "+919800000001" })).resolves.toBe(false);
     // The failed customer tree is the only thing left behind...
     expect(store.has("customers/u1")).toBe(true);
     // ...while the other erasures still happened.
@@ -252,7 +252,7 @@ describe("onUserDeletedCleanup PII erasure (SEC-02)", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation((...a: unknown[]) => {
       warns.push(a.map(String).join(" "));
     });
-    await expect(onUserDeletedCleanup("u1")).resolves.toBe(false);
+    await expect(onUserDeletedCleanup("u1", { email: "a@example.com", phone: "+919800000001" })).resolves.toBe(false);
     expect(warns.length).toBeGreaterThan(0);
     expect(warns.every((w) => !w.includes("tok_1"))).toBe(true);
     expect(warns.some((w) => w.includes("device token"))).toBe(true);

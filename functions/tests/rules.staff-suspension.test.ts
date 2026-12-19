@@ -16,20 +16,25 @@ import { resolve } from "node:path";
  * flag the rules then ignored.
  */
 
-const source = readFileSync(resolve(__dirname, "../../firestore.rules"), "utf8");
+const source = readFileSync(
+  resolve(__dirname, "../../firestore.rules"),
+  "utf8",
+);
 
 describe("F06 — suspension is an authorization input, and is server-owned", () => {
   it("defines a single activation predicate reading users/{uid}.active", () => {
     expect(source).toContain("function staffProfile()");
     expect(source).toContain("function staffActive()");
     expect(source).toContain("documents/users/$(request.auth.uid)");
-    expect(source).toMatch(/get\('active', false\)|data\.get\('active', false\)/);
+    expect(source).toMatch(
+      /get\('active', false\)|data\.get\('active', false\)/,
+    );
   });
 
   it("hasRole is registry-only, so a stale token claim cannot survive a demotion", () => {
     const hasRole = source.slice(
       source.indexOf("function hasRole"),
-      source.indexOf("function isAdmin")
+      source.indexOf("function isAdmin"),
     );
     // The admins/{uid} registry is the sole role authority. The token-claim
     // fallback was removed: rules cannot see refresh-token revocation, so
@@ -37,34 +42,49 @@ describe("F06 — suspension is an authorization input, and is server-owned", ()
     // alive until their ID token expired.
     expect(hasRole).toContain("getAdminDoc().data.role in roles");
     expect(hasRole).not.toContain("request.auth.token.role");
-    expect((hasRole.match(/staffActive\(\)/g) ?? []).length).toBeGreaterThanOrEqual(1);
+    expect(
+      (hasRole.match(/staffActive\(\)/g) ?? []).length,
+    ).toBeGreaterThanOrEqual(1);
     // `staffActive()` is the LAST conjunct: a caller whose role test already
     // fails performs no extra document read.
     expect(hasRole).toMatch(
-      /exists\([^;]*getAdminDoc\(\)\.data\.role in roles[^;]*staffActive\(\)\s*\)\s*;/s
+      /exists\([^;]*getAdminDoc\(\)\.data\.role in roles[^;]*staffActive\(\)\s*\)\s*;/s,
     );
   });
 
   it("orders: privileged writes are gated, the customer arm is not", () => {
     const orders = source.slice(
       source.indexOf("match /orders/{orderId}"),
-      source.indexOf("match /branches/{branchId}")
+      source.indexOf("match /branches/{branchId}"),
     );
     // Gate reaches orders through isBrandOwner()/isBranchOwner()/hasRole().
     expect(orders).toContain("isBrandOwner()");
     expect(orders).toContain("isBranchOwner()");
     // The customer arm stays claim-free (no staff-profile prerequisite). Slice
     // from its own comment so the preceding ownsBranch() arm is excluded.
-    const customerArm = orders.slice(orders.indexOf("// F24: customers may NOT write"));
-    expect(customerArm).toContain("request.auth.uid");
+    const customerArm = orders.slice(
+      orders.indexOf("// F24: customers may NOT write"),
+    );
+    expect(customerArm).toContain("orderBelongsToCaller(resource.data)");
     expect(customerArm).not.toContain("staffActive()");
     expect(customerArm).not.toContain("hasRole(");
+    // The canonical ownership helper is the only place the caller uid enters
+    // the customer arm (W22-R5-F3); a disagreeing userId alias never grants it.
+    const ownershipHelper = source.slice(
+      source.indexOf("function orderBelongsToCaller"),
+      source.indexOf(
+        "allow read: if (isAuthenticated()",
+        source.indexOf("function orderBelongsToCaller"),
+      ),
+    );
+    expect(ownershipHelper).toContain("request.auth.uid");
+    expect(ownershipHelper).toContain("data.keys().hasAny(['customerId'])");
   });
 
   it("users/{uid}.active is server-owned for every client path", () => {
     const users = source.slice(
       source.indexOf("match /users/{userId}"),
-      source.indexOf("// SALES: ORDERS")
+      source.indexOf("// SALES: ORDERS"),
     );
     // No client allow-arm may carry `active` in an allowlist.
     expect(users).not.toMatch(/allow[^;]*hasOnly\([^)]*active[^)]*\)/);
@@ -72,7 +92,9 @@ describe("F06 — suspension is an authorization input, and is server-owned", ()
     const activeDenials = users.match(/'active'/g) ?? [];
     expect(activeDenials.length).toBeGreaterThanOrEqual(2);
     // The brand update arm names the suspension fields in its hasAny diff guard.
-    const brandArm = users.slice(users.indexOf("allow update: if (isBrandOwner()"));
+    const brandArm = users.slice(
+      users.indexOf("allow update: if (isBrandOwner()"),
+    );
     expect(brandArm).toContain("suspendedAt");
     expect(brandArm).toContain("suspendedBy");
   });
@@ -81,7 +103,7 @@ describe("F06 — suspension is an authorization input, and is server-owned", ()
     // `match /customers/{customerId}` and self-profile reads stay on isUser().
     const customers = source.slice(
       source.indexOf("match /customers/{customerId}"),
-      source.indexOf("match /users/{userId}")
+      source.indexOf("match /users/{userId}"),
     );
     expect(customers).toContain("isUser(customerId)");
     expect(customers).not.toContain("staffActive()");

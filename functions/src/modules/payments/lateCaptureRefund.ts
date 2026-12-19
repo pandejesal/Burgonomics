@@ -1,7 +1,7 @@
 import { db } from "../../core/firebase";
 import { captureErrorSnapshot } from "../../core/errors";
 import { hasRecordedPosAcceptance } from "../petpooja/orderPush";
-import { COMPLETED_STATUS_CODES } from "../orders/orderStatus";
+import { COMPLETED_STATUS_CODES, EXPIRY_SWEEP_CANCELLATION_ORIGIN, CANCELLATION_ORIGIN_FIELD } from "../orders/orderStatus";
 import { autoRefund } from "./razorpay.service";
 import { buildTerminalCaptureParkPayload } from "./reconciliation";
 
@@ -26,7 +26,10 @@ import { buildTerminalCaptureParkPayload } from "./reconciliation";
  *    payment channel, or a KOT. The order stays CANCELLED; the money comes back.
  *
  * WHEN is money returned automatically (the capability rule)?
- *  - the expiry sweep cancelled an unpaid order (`payment_not_completed`), or
+ *  - the expiry sweep cancelled an unpaid order and stamped its server-owned
+ *    `cancellationOrigin: "expiry_sweep"` marker in the same transaction (the
+ *    free-text `payment_not_completed` reason alone is NOT proof: any canceller
+ *    can type it), or
  *  - the CUSTOMER cancelled an order before the kitchen ever accepted a ticket.
  *    "Before acceptance" is proven from the order, never assumed: the cancel
  *    records the status it cancelled FROM (`cancelledFromStatus`, written by
@@ -56,6 +59,14 @@ import { buildTerminalCaptureParkPayload } from "./reconciliation";
  * parked `needs_review` and a HIGH snapshot pages a human.
  */
 
+/**
+ * The legacy text the expiry sweep writes as `cancellationReason`.
+ *
+ * Kept for the writers/tests that name it, but NEVER used as eligibility proof:
+ * it is free text any customer or staff caller can type (F2, W22-R5). The
+ * sweep's authority is the server-owned `cancellationOrigin` marker written in
+ * the same cancel transaction.
+ */
 export const EXPIRY_CANCELLATION_REASON = "payment_not_completed";
 
 /**
@@ -213,15 +224,17 @@ export function planLateCaptureRefund(order: any): LateCaptureEligibility {
     // Not a cancelled order: the normal confirm path owns this capture.
     return { eligible: false, reason: "order_not_expired" };
   }
-  const reason = typeof order?.cancellationReason === "string" ? order.cancellationReason : "";
-  // CAPABILITY FIRST, REASON SECOND. No reason string may authorize a refund on
-  // an order whose ticket the kitchen may hold — including a forged
+  // CAPABILITY FIRST, ORIGIN SECOND. No marker or reason string may authorize a
+  // refund on an order whose ticket the kitchen may hold - including a forged
   // `payment_not_completed` on an order that was already cooking.
   if (kitchenTicketAccepted(order)) {
     return { eligible: false, reason: "kitchen_ticket_accepted" };
   }
-  if (reason === EXPIRY_CANCELLATION_REASON) {
-    // The expiry sweep only cancels orders it proved unpaid; no ticket exists.
+  // F2 (W22-R5): the expiry lane is proven ONLY by the server-owned marker the
+  // sweep writes inside its cancel transaction. `cancellationReason` is free
+  // text (customerCancel and the staff bump body both accept it), so reading it
+  // here let any canceller claim the expiry auto-refund.
+  if (order?.[CANCELLATION_ORIGIN_FIELD] === EXPIRY_SWEEP_CANCELLATION_ORIGIN) {
     return { eligible: true, kind: "expiry" };
   }
   if (!isCustomerInitiatedCancellation(order)) {

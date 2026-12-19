@@ -357,10 +357,14 @@ describe("Auth Module — Guest Account Migration, Order Relink & Loyalty Fraud 
       expect(migrationResult.welcomeBonusAwarded).toBe(false);
       expect(migrationResult.bonusCoins).toBe(0);
 
-      // Verify orders were updated to permanentUid
+      // Verify orders were updated to permanentUid on BOTH ownership aliases
+      // (F3, W22-R5): a stale `userId` alias would hide the order from its
+      // owner's history and from ownership resolvers that prefer it.
       expect(savedDocs["orders/ord_guest_1"].customerId).toBe(permanentUid);
+      expect(savedDocs["orders/ord_guest_1"].userId).toBe(permanentUid);
       expect(savedDocs["orders/ord_guest_1"].originalGuestSessionId).toBe(guestSessionId);
       expect(savedDocs["orders/ord_guest_2"].customerId).toBe(permanentUid);
+      expect(savedDocs["orders/ord_guest_2"].userId).toBe(permanentUid);
 
       // Verify cart was moved and old guest cart purged
       expect(savedDocs[`carts/${permanentUid}`]).toBeDefined();
@@ -439,6 +443,8 @@ describe("Auth Module — Guest Account Migration, Order Relink & Loyalty Fraud 
       );
       expect(retry.success).toBe(true);
       expect(retry.migratedOrdersCount).toBe(1);
+      expect(savedDocs["orders/ord_batchfail_1"].customerId).toBe(permanentUid);
+      expect(savedDocs["orders/ord_batchfail_1"].userId).toBe(permanentUid);
       expect(retry.welcomeBonusAwarded).toBe(false);
       expect(retry.bonusCoins).toBe(0);
       expect(savedDocs[`customers/${permanentUid}`]).toBeUndefined();

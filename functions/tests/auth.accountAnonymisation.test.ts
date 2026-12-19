@@ -399,7 +399,9 @@ describe("chained from the account-deletion trigger, with audit", () => {
   beforeEach(seed);
 
   it("onUserDeletedCleanup erases the profile and anonymises the retained orders", async () => {
-    await expect(onUserDeletedCleanup(UID)).resolves.toBe(true);
+    await expect(
+      onUserDeletedCleanup(UID, { email: "a@example.com", phone: "+919800000001" })
+    ).resolves.toBe(true);
     expect(store.has("customers/u_sec11")).toBe(false);
     expect(store.has("device_tokens/tok_1")).toBe(false);
     expect(store.get("users/u_sec11").isDeleted).toBe(true);
@@ -432,6 +434,78 @@ describe("chained from the account-deletion trigger, with audit", () => {
     expect(counts.orders).toBe(2);
     expect(store.get("orders/ord_cash").customerPhone).toBeUndefined();
     warn.mockRestore();
+  });
+});
+
+describe("erasure identity comes from Auth, never the client-writable profile (F1)", () => {
+  beforeEach(seed);
+
+  const VICTIM_AUDIT = "admin_audit_logs/aud_victim";
+  const VICTIM_COIN = "coin_transactions/coin_victim";
+  const REAL_AUDIT = "admin_audit_logs/aud_real";
+  const REAL_COIN = "coin_transactions/coin_real";
+
+  function seedForgedProfile(): void {
+    // Attacker-controlled profile fields carrying the victim's identity.
+    store.set(`users/${UID}`, {
+      ...store.get(`users/${UID}`),
+      email: "victim@example.com",
+      phone: "+919999999999",
+    });
+    store.set(VICTIM_AUDIT, {
+      actorEmail: "victim@example.com",
+      action: "staff_role_change",
+      metadata: { email: "victim@example.com" },
+    });
+    store.set(VICTIM_COIN, { phone: "+919999999999", delta: 10 });
+    // Rows genuinely written by the deleted account's Auth identity.
+    store.set(REAL_AUDIT, {
+      actorEmail: "a@example.com",
+      action: "some_action",
+      metadata: { actorEmail: "a@example.com" },
+    });
+    store.set(REAL_COIN, { phone: "+919800000001", delta: 5 });
+  }
+
+  it("a forged profile email/phone cannot redact the victim's audit or coin rows", async () => {
+    seedForgedProfile();
+    const counts = await anonymiseAndAuditDeletedUser(UID, {
+      identifiers: { email: "a@example.com", phone: "+919800000001" },
+    });
+
+    // The victim's rows are untouched: no marker, no redaction. A marked row
+    // would be skipped by the victim's own later erasure.
+    expect(store.get(VICTIM_AUDIT)).toMatchObject({
+      actorEmail: "victim@example.com",
+      metadata: { email: "victim@example.com" },
+    });
+    expect(store.get(VICTIM_AUDIT).piiAnonymisedAt).toBeUndefined();
+    expect(store.get(VICTIM_COIN).phone).toBe("+919999999999");
+    expect(store.get(VICTIM_COIN).piiAnonymisedAt).toBeUndefined();
+
+    // The deleted account's OWN rows are still matched and erased.
+    expect(store.get(REAL_AUDIT).piiAnonymisedAt).toBe("MOCK_SERVER_TS");
+    expect(store.get(REAL_AUDIT).metadata.actorEmail).toBe(REDACTED_TEXT);
+    expect(store.get(REAL_COIN).phone).toBeUndefined();
+    expect(store.get(REAL_COIN).piiAnonymisedAt).toBe("MOCK_SERVER_TS");
+    expect(counts.auditLogs).toBe(1);
+    expect(counts.coinTransactions).toBe(1);
+  });
+
+  it("readDeletedAccountContext returns the Auth identity only, never the profile's", async () => {
+    const { readDeletedAccountContext } = await import(
+      "../src/modules/auth/accountAnonymisation"
+    );
+    store.set(`users/${UID}`, { email: "victim@example.com", phone: "+919999999999" });
+    const fromAuth = await readDeletedAccountContext(UID, {
+      email: "A@Example.com",
+      phone: "+91 98000 00001",
+    });
+    expect(fromAuth.identifiers).toEqual({ email: "a@example.com", phone: "+919800000001" });
+    // No Auth record (the reconciliation sweep): empty, fail-closed - the
+    // profile is client-writable and proves nothing.
+    const noAuth = await readDeletedAccountContext(UID);
+    expect(noAuth.identifiers).toEqual({ email: null, phone: null });
   });
 });
 

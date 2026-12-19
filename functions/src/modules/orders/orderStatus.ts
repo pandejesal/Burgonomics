@@ -78,6 +78,19 @@ const ALIAS_TO_CANONICAL: Record<string, string> = {
   ready_for_pickup: "ready",
 };
 
+/**
+ * Server-owned cancellation origin written by the unpaid-expiry sweep.
+ *
+ * F2 (W22-R5): `cancellationReason` is free text a customer (customerCancel) or
+ * staff (bumpStatus body) can type, so money eligibility must NEVER read it as
+ * proof of a sweep. The sweep stamps this marker in the same cancel
+ * transaction; `planLateCaptureRefund` authorizes the expiry auto-refund only on
+ * this marker. The field is server-owned in firestore.rules and is never
+ * accepted from a request body.
+ */
+export const EXPIRY_SWEEP_CANCELLATION_ORIGIN = "expiry_sweep";
+export const CANCELLATION_ORIGIN_FIELD = "cancellationOrigin";
+
 interface DeliveryStatusMeta {
   code: string;
   label: string;
@@ -192,6 +205,14 @@ export interface BumpOrderStatusParams {
   /** Staff name for the cancellation audit trail (provider cancel record). */
   staffName?: string;
   /**
+   * Server-owned origin of a CANCELLATION. ONLY an internal server path may set
+   * it (the unpaid-expiry sweep); no HTTP body is ever forwarded into it.
+   * Money eligibility reads this marker instead of the free-text
+   * `cancellationReason`, which any customer or staff caller can type
+   * (F2, W22-R5).
+   */
+  cancellationOrigin?: "expiry_sweep";
+  /**
    * Expiry-worker guard: inside the cancel transaction, refuse unless the order
    * is STILL the abandoned unpaid online order that was screened. A capture
    * that lands in the same moment writes the payment marker first, this check
@@ -290,11 +311,17 @@ function assertRiderForOutForDelivery(fresh: any, fulfillment: string, canonical
 
 export async function bumpOrderStatus(params: BumpOrderStatusParams) {
   const { orderId, status, cancellationReason, timelineEvent, caller } = params;
-  const staffNameForCancel = () =>
-    (typeof params.staffName === "string" && params.staffName.trim()) ||
-    (typeof caller?.email === "string" && caller.email) ||
-    (typeof caller?.uid === "string" && caller.uid) ||
-    "Branch Staff";
+  const staffNameForCancel = () => {
+    const candidate =
+      (typeof params.staffName === "string" && params.staffName.trim()) ||
+      (typeof caller?.email === "string" && caller.email) ||
+      (typeof caller?.uid === "string" && caller.uid) ||
+      "Branch Staff";
+    // A caller-supplied label must never impersonate the server's customer
+    // marker (`customer:<uid>`): late-capture eligibility and the POS cancel
+    // reason class both read it as proof of who cancelled (F2, W22-R5).
+    return /^customer:/i.test(candidate) ? "Branch Staff" : candidate;
+  };
   const canonical = ALIAS_TO_CANONICAL[status] ?? status;
   const meta = PARTNER_TO_DELIVERY[canonical];
   if (!meta) {
@@ -342,6 +369,12 @@ export async function bumpOrderStatus(params: BumpOrderStatusParams) {
   // cancellationReason ride any bump).
   if (canonical === "cancelled" && cancellationReason) {
     payload.cancellationReason = cancellationReason;
+  }
+  // F2 (W22-R5): the server-owned expiry marker. Only the internal sweep sets
+  // `cancellationOrigin`; it is not in any request schema, so a forged free-text
+  // reason cannot mint it. Money eligibility keys on this, never on the reason.
+  if (canonical === "cancelled" && params.cancellationOrigin === EXPIRY_SWEEP_CANCELLATION_ORIGIN) {
+    payload[CANCELLATION_ORIGIN_FIELD] = EXPIRY_SWEEP_CANCELLATION_ORIGIN;
   }
   if (timelineEvent) {
     payload.timeline = FieldValue.arrayUnion({

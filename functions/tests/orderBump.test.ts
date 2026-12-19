@@ -149,6 +149,37 @@ describe("bumpOrderStatus (server-side KDS bump)", () => {
     expect(savedDocs["orders/ord_1"].status.terminal).toBe(true);
   });
 
+  // F2 (W22-R5): the expiry marker is server-owned. A staff/HTTP cancel never
+  // mints it (the reason text is caller-typed), and a caller-supplied staff
+  // label cannot impersonate the server's `customer:<uid>` marker.
+  it("writes the expiry origin marker only for the internal sweep", async () => {
+    const cashLane = {
+      paymentChannel: "cash",
+      paymentMethod: "cod",
+      paymentStatus: "CASH_PENDING",
+      payment: { method: "cod", status: "CASH_PENDING" },
+    };
+    savedDocs["orders/ord_staff_cancel"] = { branchId: "b1", status: { code: "PLACED" }, ...cashLane };
+    await bumpOrderStatus({
+      orderId: "ord_staff_cancel",
+      status: "cancelled",
+      cancellationReason: "payment_not_completed",
+      staffName: "customer:spoofed",
+      caller: ownBranchCaller,
+    });
+    expect(savedDocs["orders/ord_staff_cancel"].cancellationOrigin).toBeUndefined();
+    expect(savedDocs["orders/ord_staff_cancel"].petpoojaCancelRequestedBy).toBe("Branch Staff");
+
+    savedDocs["orders/ord_sweep_cancel"] = { branchId: "b1", status: { code: "PLACED" }, ...cashLane };
+    await bumpOrderStatus({
+      orderId: "ord_sweep_cancel",
+      status: "cancelled",
+      cancellationReason: "payment_not_completed",
+      cancellationOrigin: "expiry_sweep",
+    });
+    expect(savedDocs["orders/ord_sweep_cancel"].cancellationOrigin).toBe("expiry_sweep");
+  });
+
   it("restores redeemed coins when an order moves to CANCELLED (PAY-03)", async () => {
     savedDocs["orders/ord_1"] = {
       branchId: "b1",

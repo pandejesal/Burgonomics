@@ -1703,6 +1703,7 @@ describe("COUPON — commit only a capture that will be fulfilled", () => {
       paymentStatus: "pending",
       status: { code: "CANCELLED", label: "Cancelled", kind: "cancelled", terminal: true },
       cancellationReason: "payment_not_completed",
+      cancellationOrigin: "expiry_sweep",
       cancelledFromStatus: "PLACED",
     });
     seedIntent(`intent_${doneId}`, {
@@ -1807,6 +1808,7 @@ describe("COUPON — commit only a capture that will be fulfilled", () => {
       // The expiry sweep's own reason: proof no kitchen ticket exists, so the
       // shared late-capture rule may refund automatically.
       cancellationReason: "payment_not_completed",
+      cancellationOrigin: "expiry_sweep",
       cancelledFromStatus: "PLACED",
     });
     seedIntent(`intent_${orderId}`, {
@@ -1844,6 +1846,7 @@ describe("COUPON — commit only a capture that will be fulfilled", () => {
       paymentStatus: "pending",
       status: { code: "CANCELLED", label: "Cancelled", kind: "cancelled", terminal: true },
       cancellationReason: "payment_not_completed",
+      cancellationOrigin: "expiry_sweep",
       cancelledFromStatus: "PLACED",
     });
     seedIntent(`intent_${orderId}`, {
@@ -1891,6 +1894,7 @@ describe("COUPON — commit only a capture that will be fulfilled", () => {
       paymentStatus: "pending",
       status: "CANCELLED",
       cancellationReason: "payment_not_completed",
+      cancellationOrigin: "expiry_sweep",
       cancelledFromStatus: "PLACED",
     });
     seedIntent(`intent_${orderId}`, {
@@ -1922,6 +1926,7 @@ describe("COUPON — commit only a capture that will be fulfilled", () => {
       paymentStatus: "pending",
       status: { code: "CANCELLED", label: "Cancelled", kind: "cancelled", terminal: true },
       cancellationReason: "payment_not_completed",
+      cancellationOrigin: "expiry_sweep",
       cancelledFromStatus: "PLACED",
     });
     seedIntent(`intent_${orderId}`, {

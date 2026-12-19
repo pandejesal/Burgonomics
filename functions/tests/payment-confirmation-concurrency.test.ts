@@ -52,7 +52,8 @@ const { mockDb, docs, writeLog, commitStats, control } = vi.hoisted(() => {
   };
   const applyWrite = (path: string, data: any, merge?: boolean) => {
     const existing = docs.get(path);
-    const next = merge && existing ? { ...existing.data, ...data } : { ...data };
+    const next =
+      merge && existing ? { ...existing.data, ...data } : { ...data };
     docs.set(path, { data: next, version: (existing?.version ?? 0) + 1 });
     writeLog.push({ path, data: next, merge: !!merge });
   };
@@ -62,7 +63,10 @@ const { mockDb, docs, writeLog, commitStats, control } = vi.hoisted(() => {
   let commitTail: Promise<unknown> = Promise.resolve();
   const enqueueCommit = <T>(task: () => T): Promise<T> => {
     const run = commitTail.then(task, task);
-    commitTail = run.then(() => undefined, () => undefined);
+    commitTail = run.then(
+      () => undefined,
+      () => undefined,
+    );
     return run;
   };
 
@@ -79,12 +83,15 @@ const { mockDb, docs, writeLog, commitStats, control } = vi.hoisted(() => {
           },
           set: (ref: any, data: any, opts?: any) =>
             void writes.push({ path: ref.path, data, merge: !!opts?.merge }),
-          update: (ref: any, data: any) => void writes.push({ path: ref.path, data, merge: true }),
+          update: (ref: any, data: any) =>
+            void writes.push({ path: ref.path, data, merge: true }),
         };
 
         const result = await fn(tx);
         const conflicted = (): boolean =>
-          [...readVersions.entries()].some(([path, v]) => versionOf(path) !== v);
+          [...readVersions.entries()].some(
+            ([path, v]) => versionOf(path) !== v,
+          );
 
         // Read-only transaction: still version-checked, nothing to commit.
         if (writes.length === 0) {
@@ -114,7 +121,9 @@ const { mockDb, docs, writeLog, commitStats, control } = vi.hoisted(() => {
         if (!outcome.conflicted) return outcome.result;
         commitStats.retries += 1;
       }
-      const err: any = new Error("SIMULATED_TRANSACTION_CONTENTION: retries exhausted");
+      const err: any = new Error(
+        "SIMULATED_TRANSACTION_CONTENTION: retries exhausted",
+      );
       err.code = "ABORTED";
       throw err;
     };
@@ -128,9 +137,14 @@ const { mockDb, docs, writeLog, commitStats, control } = vi.hoisted(() => {
       path,
       get: async () => {
         const data = dataOf(path);
-        return { exists: data !== undefined, data: () => data, ref: docRef(colName, docId) };
+        return {
+          exists: data !== undefined,
+          data: () => data,
+          ref: docRef(colName, docId),
+        };
       },
-      set: async (data: any, opts?: any) => applyWrite(path, data, !!opts?.merge),
+      set: async (data: any, opts?: any) =>
+        applyWrite(path, data, !!opts?.merge),
       create: async (data: any) => {
         if (docs.has(path)) {
           const err: any = new Error("ALREADY_EXISTS: Document already exists");
@@ -157,7 +171,9 @@ const { mockDb, docs, writeLog, commitStats, control } = vi.hoisted(() => {
       get: async () => {
         const found = [...docs.entries()]
           .filter(([path]) => path.startsWith(`${colName}/`))
-          .filter(([, rec]) => filters.every((f) => getByPath(rec.data, f.field) === f.value))
+          .filter(([, rec]) =>
+            filters.every((f) => getByPath(rec.data, f.field) === f.value),
+          )
           .map(([path, rec]) => {
             const [col, id] = path.split("/");
             return { id, ref: docRef(col, id), data: () => rec.data };
@@ -165,7 +181,10 @@ const { mockDb, docs, writeLog, commitStats, control } = vi.hoisted(() => {
         return { empty: found.length === 0, size: found.length, docs: found };
       },
       doc: (docId?: string) =>
-        docRef(colName, docId || `auto_${Math.random().toString(36).slice(2, 8)}`),
+        docRef(
+          colName,
+          docId || `auto_${Math.random().toString(36).slice(2, 8)}`,
+        ),
     };
     return q;
   };
@@ -178,7 +197,8 @@ const { mockDb, docs, writeLog, commitStats, control } = vi.hoisted(() => {
     writeLog,
     commitStats,
     control: {
-      seed: (path: string, data: any, merge = false) => applyWrite(path, data, merge),
+      seed: (path: string, data: any, merge = false) =>
+        applyWrite(path, data, merge),
       injectCompetingCommit: (fn: () => void) => {
         pendingCompetingWrite = fn;
       },
@@ -227,11 +247,20 @@ async function __adminModules() {
   return moduleMocks(await import("firebase-admin"));
 }
 vi.mock("firebase-admin/app", async () => (await __adminModules()).app);
-vi.mock("firebase-admin/firestore", async () => (await __adminModules()).firestore);
+vi.mock(
+  "firebase-admin/firestore",
+  async () => (await __adminModules()).firestore,
+);
 vi.mock("firebase-admin/auth", async () => (await __adminModules()).auth);
-vi.mock("firebase-admin/messaging", async () => (await __adminModules()).messaging);
+vi.mock(
+  "firebase-admin/messaging",
+  async () => (await __adminModules()).messaging,
+);
 vi.mock("firebase-admin/storage", async () => (await __adminModules()).storage);
-vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appCheck);
+vi.mock(
+  "firebase-admin/app-check",
+  async () => (await __adminModules()).appCheck,
+);
 
 import { verifyPayment } from "../src/modules/payments/razorpay.service";
 import { config } from "../src/config/env";
@@ -239,7 +268,9 @@ import { config } from "../src/config/env";
 /** Confirmation audit docs are `aud_<ts>_<payid>`; webhook claim docs are `aud_evt_*`. */
 const confirmAudits = () =>
   [...docs.keys()].filter(
-    (k) => k.startsWith("payment_audits/aud_") && !k.startsWith("payment_audits/aud_evt_")
+    (k) =>
+      k.startsWith("payment_audits/aud_") &&
+      !k.startsWith("payment_audits/aud_evt_"),
   );
 /**
  * R29 — count of confirmation-audit WRITES (events), not distinct doc ids.
@@ -250,9 +281,12 @@ const confirmAudits = () =>
  */
 const confirmAuditWrites = () =>
   writeLog.filter(
-    (e) => e.path.startsWith("payment_audits/aud_") && !e.path.startsWith("payment_audits/aud_evt_")
+    (e) =>
+      e.path.startsWith("payment_audits/aud_") &&
+      !e.path.startsWith("payment_audits/aud_evt_"),
   );
-const keysWithPrefix = (prefix: string) => [...docs.keys()].filter((k) => k.startsWith(prefix));
+const keysWithPrefix = (prefix: string) =>
+  [...docs.keys()].filter((k) => k.startsWith(prefix));
 
 /**
  * R29 — deterministic audit-id clock.
@@ -359,17 +393,28 @@ describe("payment confirmation concurrency (verify path)", () => {
       transferredOrder({
         paymentStatus: "completed",
         "payment.status": "completed",
-        status: { code: "CONFIRMED", label: "Order confirmed", kind: "upcoming", terminal: false },
+        status: {
+          code: "CONFIRMED",
+          label: "Order confirmed",
+          kind: "upcoming",
+          terminal: false,
+        },
         deliveryOtpHash: "ORIGINAL_HASH",
-      })
+      }),
     );
 
-    const first = await verifyPayment(validParams("order_repeat_1", "pay_repeat_1"));
-    const second = await verifyPayment(validParams("order_repeat_1", "pay_repeat_1"));
+    const first = await verifyPayment(
+      validParams("order_repeat_1", "pay_repeat_1"),
+    );
+    const second = await verifyPayment(
+      validParams("order_repeat_1", "pay_repeat_1"),
+    );
 
     expect(first.success).toBe(true);
     expect(second.success).toBe(true);
-    expect(docs.get("orders/order_repeat_1")!.data.deliveryOtpHash).toBe("ORIGINAL_HASH");
+    expect(docs.get("orders/order_repeat_1")!.data.deliveryOtpHash).toBe(
+      "ORIGINAL_HASH",
+    );
     // No fresh audit: the repeat performed no confirmation work.
     expect(confirmAudits()).toHaveLength(0);
   });
@@ -379,12 +424,19 @@ describe("payment confirmation concurrency (verify path)", () => {
       "orders/order_later_1",
       transferredOrder({
         paymentStatus: "pending",
-        status: { code: "PREPARING", label: "Preparing", kind: "in_progress", terminal: false },
+        status: {
+          code: "PREPARING",
+          label: "Preparing",
+          kind: "in_progress",
+          terminal: false,
+        },
         deliveryOtpHash: "LATER_HASH",
-      })
+      }),
     );
 
-    const res: any = await verifyPayment(validParams("order_later_1", "pay_later_1"));
+    const res: any = await verifyPayment(
+      validParams("order_later_1", "pay_later_1"),
+    );
 
     const order = docs.get("orders/order_later_1")!.data;
     expect(order.status).toMatchObject({ code: "PREPARING" });
@@ -402,12 +454,19 @@ describe("payment confirmation concurrency (verify path)", () => {
       "orders/order_term_1",
       transferredOrder({
         paymentStatus: "pending",
-        status: { code: "DELIVERED", label: "Delivered", kind: "completed", terminal: true },
+        status: {
+          code: "DELIVERED",
+          label: "Delivered",
+          kind: "completed",
+          terminal: true,
+        },
         deliveryOtpHash: "TERM_HASH",
-      })
+      }),
     );
 
-    const res: any = await verifyPayment(validParams("order_term_1", "pay_term_1"));
+    const res: any = await verifyPayment(
+      validParams("order_term_1", "pay_term_1"),
+    );
 
     const order = docs.get("orders/order_term_1")!.data;
     expect(order.status).toMatchObject({ code: "DELIVERED", terminal: true });
@@ -420,7 +479,10 @@ describe("payment confirmation concurrency (verify path)", () => {
   it("first confirmation generates an OTP hash, records ONE priced audit, and debits no coins", async () => {
     control.seed(
       "orders/order_first_1",
-      transferredOrder({ paymentStatus: "pending", pricing: { grandTotal: 250, split: { branchTransferPaise: 9000 } } })
+      transferredOrder({
+        paymentStatus: "pending",
+        pricing: { grandTotal: 250, split: { branchTransferPaise: 9000 } },
+      }),
     );
     // R29: freeze the audit-id clock so the EXPECTED audit document id is
     // exact and independent of wall time (no dynamic collision). The write
@@ -428,7 +490,9 @@ describe("payment confirmation concurrency (verify path)", () => {
     const auditTs = Date.now();
     freezeClock(auditTs);
 
-    const res: any = await verifyPayment(validParams("order_first_1", "pay_first_1"));
+    const res: any = await verifyPayment(
+      validParams("order_first_1", "pay_first_1"),
+    );
 
     expect(res.success).toBe(true);
     const order = docs.get("orders/order_first_1")!.data;
@@ -443,7 +507,7 @@ describe("payment confirmation concurrency (verify path)", () => {
     const expectedAudit = `payment_audits/aud_${auditTs}_pay_first_`;
     expect(
       confirmAuditWrites(),
-      "exactly ONE confirmation audit was written (a second write cannot hide behind a collided doc id)"
+      "exactly ONE confirmation audit was written (a second write cannot hide behind a collided doc id)",
     ).toHaveLength(1);
     expect(confirmAudits()).toEqual([expectedAudit]);
     // Amount binding preserved: the audit carries the server-priced total in paise.
@@ -461,19 +525,30 @@ describe("payment confirmation concurrency (verify path)", () => {
       transferredOrder({
         paymentStatus: "completed",
         "payment.status": "completed",
-        status: { code: "CONFIRMED", label: "Order confirmed", kind: "upcoming", terminal: false },
-      })
+        status: {
+          code: "CONFIRMED",
+          label: "Order confirmed",
+          kind: "upcoming",
+          terminal: false,
+        },
+      }),
     );
 
-    const first: any = await verifyPayment(validParams("order_backfill_1", "pay_backfill_1"));
+    const first: any = await verifyPayment(
+      validParams("order_backfill_1", "pay_backfill_1"),
+    );
     expect(first.success).toBe(true);
     expect(first.deliveryOtp).toMatch(/^\d{4}$/);
     const hash = docs.get("orders/order_backfill_1")!.data.deliveryOtpHash;
     expect(hash).toBeDefined();
 
-    const second: any = await verifyPayment(validParams("order_backfill_1", "pay_backfill_1"));
+    const second: any = await verifyPayment(
+      validParams("order_backfill_1", "pay_backfill_1"),
+    );
     expect(second.deliveryOtp).toBeUndefined();
-    expect(docs.get("orders/order_backfill_1")!.data.deliveryOtpHash).toBe(hash);
+    expect(docs.get("orders/order_backfill_1")!.data.deliveryOtpHash).toBe(
+      hash,
+    );
     // The heal performs no confirmation write → no confirmation audit.
     expect(confirmAudits()).toHaveLength(0);
   });
@@ -511,8 +586,14 @@ describe("payment confirmation concurrency (verify path)", () => {
         couponIntentId: `intent_${orderId}`,
         couponCode: code,
         cancellationReason: "payment_not_completed",
-        status: { code: "CANCELLED", label: "Cancelled", kind: "cancelled", terminal: true },
-      })
+        cancellationOrigin: "expiry_sweep",
+        status: {
+          code: "CANCELLED",
+          label: "Cancelled",
+          kind: "cancelled",
+          terminal: true,
+        },
+      }),
     );
     control.seed(`coupon_redemptions/${slotId}`, {
       code,
@@ -541,9 +622,11 @@ describe("payment confirmation concurrency (verify path)", () => {
       reservations: { [slotId]: { expiresAtMs, held: true } },
     });
 
-    const err: any = await verifyPayment(validParams(orderId, "pay_coupon_term")).then(
+    const err: any = await verifyPayment(
+      validParams(orderId, "pay_coupon_term"),
+    ).then(
       (x) => x,
-      (e) => e
+      (e) => e,
     );
     expect(err?.code).toBe("ORDER_TERMINAL");
 
@@ -556,13 +639,15 @@ describe("payment confirmation concurrency (verify path)", () => {
     const redemption = docs.get(`coupon_redemptions/${slotId}`)!.data;
     expect(
       redemption.status,
-      "a refunded capture must not leave the coupon slot reserved (cap would over-count)"
+      "a refunded capture must not leave the coupon slot reserved (cap would over-count)",
     ).not.toBe("reserved");
     // Released, not burned: the customer paid nothing and gets the coupon back.
     expect(redemption.status).toBe("released");
     expect(redemption.releaseReason).toBe("capture_refunded_terminal");
     expect(redemption.version).toBe(2);
-    expect(docs.get(`coupon_gateway_bindings/${gatewayOrderId}`)!.data.version).toBe(2);
+    expect(
+      docs.get(`coupon_gateway_bindings/${gatewayOrderId}`)!.data.version,
+    ).toBe(2);
     expect(docs.get(`coupon_stats/${code}`)!.data.committed).toBe(0);
     expect(docs.get(`coupon_obligations/${slotId}`)!.data).toMatchObject({
       status: "released",
@@ -580,15 +665,21 @@ describe("payment confirmation concurrency (verify path)", () => {
       transferredOrder({
         paymentStatus: "pending",
         cancellationReason: "payment_not_completed",
-        status: { code: "CANCELLED", label: "Cancelled", kind: "cancelled", terminal: true },
-      })
+        cancellationOrigin: "expiry_sweep",
+        status: {
+          code: "CANCELLED",
+          label: "Cancelled",
+          kind: "cancelled",
+          terminal: true,
+        },
+      }),
     );
 
     const err: any = await verifyPayment(
-      validParams("order_expiry_capture_1", "pay_expiry_capture_1")
+      validParams("order_expiry_capture_1", "pay_expiry_capture_1"),
     ).then(
       (x) => x,
-      (e) => e
+      (e) => e,
     );
     expect(err?.code).toBe("ORDER_TERMINAL");
 
@@ -600,7 +691,9 @@ describe("payment confirmation concurrency (verify path)", () => {
     expect(order.refundedTotalPaise).toBeGreaterThan(0);
     expect(order.status).toMatchObject({ code: "CANCELLED", terminal: true });
 
-    const park = docs.get("unmatched_payments/ump_term_pay_expiry_capture_1")!.data;
+    const park = docs.get(
+      "unmatched_payments/ump_term_pay_expiry_capture_1",
+    )!.data;
     expect(park).toMatchObject({
       status: "auto_refunded",
       // The SHARED helper's own reason, not a generic re-label: it names the
@@ -611,9 +704,9 @@ describe("payment confirmation concurrency (verify path)", () => {
     // The refund ran through the SHARED accounting (one refund audit), and no
     // confirmation audit was written for a cancelled order.
     expect(keysWithPrefix("payment_audits/aud_rfnd_")).toHaveLength(1);
-    expect(confirmAudits().filter((k) => !k.startsWith("payment_audits/aud_rfnd_"))).toHaveLength(
-      0
-    );
+    expect(
+      confirmAudits().filter((k) => !k.startsWith("payment_audits/aud_rfnd_")),
+    ).toHaveLength(0);
   });
 
   it("reports non-success for a cancelled order and parks the captured payment", async () => {
@@ -625,13 +718,20 @@ describe("payment confirmation concurrency (verify path)", () => {
       "orders/order_cancel_1",
       transferredOrder({
         paymentStatus: "pending",
-        status: { code: "CANCELLED", label: "Cancelled", kind: "cancelled", terminal: true },
-      })
+        status: {
+          code: "CANCELLED",
+          label: "Cancelled",
+          kind: "cancelled",
+          terminal: true,
+        },
+      }),
     );
 
-    const err: any = await verifyPayment(validParams("order_cancel_1", "pay_cancel_1")).then(
+    const err: any = await verifyPayment(
+      validParams("order_cancel_1", "pay_cancel_1"),
+    ).then(
       (x) => x,
-      (e) => e
+      (e) => e,
     );
     expect(err?.code).toBe("ORDER_TERMINAL");
     expect(err?.statusCode).toBe(409);
@@ -640,7 +740,9 @@ describe("payment confirmation concurrency (verify path)", () => {
     // B5: the payer's own money moved against a cancelled order, so the order
     // doc — their one readable surface — must carry the reconciliation marker.
     // Without it only support could ever know the money was taken.
-    expect(docs.get("orders/order_cancel_1")!.data.reconciliation).toMatchObject({
+    expect(
+      docs.get("orders/order_cancel_1")!.data.reconciliation,
+    ).toMatchObject({
       state: "payment_review",
       reason: "capture_on_cancelled_order",
       razorpayPaymentId: "pay_cancel_1",
@@ -658,11 +760,7 @@ describe("payment confirmation concurrency (verify path)", () => {
    * that nothing on the retired payout lane is touched on this path.
    */
   it.each([
-    [
-      "CANCELLED",
-      "late_capture_refund_not_authorized",
-      "Cancelled",
-    ],
+    ["CANCELLED", "late_capture_refund_not_authorized", "Cancelled"],
     ["REFUNDED", "capture_on_refunded_order", "Refunded"],
   ] as const)(
     "R29 terminal capture: %s + captured payment + UNRESOLVED legacy split is parked and refused",
@@ -684,17 +782,30 @@ describe("payment confirmation concurrency (verify path)", () => {
         routeTransferRetryCount: 0,
         pricing: {
           grandTotal: 250,
-          split: { branchTransferPaise: 9000, brandRoyaltyPaise: 1600, totalAmountPaise: 25000 },
+          split: {
+            branchTransferPaise: 9000,
+            brandRoyaltyPaise: 1600,
+            totalAmountPaise: 25000,
+          },
         },
-        status: { code, label, kind: code === "CANCELLED" ? "cancelled" : "completed", terminal: true },
+        status: {
+          code,
+          label,
+          kind: code === "CANCELLED" ? "cancelled" : "completed",
+          terminal: true,
+        },
       });
       // Linked payout account: a live split could have acted on this order, so
       // the fixture proves the terminal refusal leaves the lane alone.
-      control.seed("branches/branch_test_1", { razorpayAccountId: "acc_test_1" });
+      control.seed("branches/branch_test_1", {
+        razorpayAccountId: "acc_test_1",
+      });
 
-      const outcome: any = await verifyPayment(validParams(orderId, paymentId)).then(
+      const outcome: any = await verifyPayment(
+        validParams(orderId, paymentId),
+      ).then(
         (x) => x,
-        (e) => e
+        (e) => e,
       );
 
       const ORDERING_DEFECT =
@@ -706,12 +817,18 @@ describe("payment confirmation concurrency (verify path)", () => {
       // favour of finishVerifiedPayment's later, non-throwing terminal result
       // would produce no park and no statusCode at all.
       const park = docs.get(`unmatched_payments/ump_term_${paymentId}`);
-      expect(park, `R29 ORDERING DEFECT: the ${code} capture was not parked by the pre-split terminal guard`).toBeDefined();
+      expect(
+        park,
+        `R29 ORDERING DEFECT: the ${code} capture was not parked by the pre-split terminal guard`,
+      ).toBeDefined();
       // 409 ORDER_TERMINAL is thrown ONLY by the terminal block.
-      expect(outcome?.code, `R29 ORDERING DEFECT: expected a structured ORDER_TERMINAL refusal for ${orderId}`).toBe("ORDER_TERMINAL");
+      expect(
+        outcome?.code,
+        `R29 ORDERING DEFECT: expected a structured ORDER_TERMINAL refusal for ${orderId}`,
+      ).toBe("ORDER_TERMINAL");
       expect(
         outcome?.statusCode,
-        "R29 ORDERING DEFECT: 409 comes only from the terminal throw — a non-409 result means the terminal guard was skipped in favour of a later, non-throwing path"
+        "R29 ORDERING DEFECT: 409 comes only from the terminal throw — a non-409 result means the terminal guard was skipped in favour of a later, non-throwing path",
       ).toBe(409);
 
       // THE money assertion: nothing on the retired payout lane may have moved.
@@ -719,10 +836,15 @@ describe("payment confirmation concurrency (verify path)", () => {
       expect(order.routeTransferStatus, ORDERING_DEFECT).toBe("pending_retry");
       expect(order.routeTransferClaimedAt, ORDERING_DEFECT).toBeUndefined();
       expect(order["payment.routeTransfer"], ORDERING_DEFECT).toBeUndefined();
-      expect(order.routeTransferError, ORDERING_DEFECT).toBe("Route transfer failed");
+      expect(order.routeTransferError, ORDERING_DEFECT).toBe(
+        "Route transfer failed",
+      );
 
       // Terminal state itself untouched, no confirmation work of any kind.
-      expect(order.status, ORDERING_DEFECT).toMatchObject({ code, terminal: true });
+      expect(order.status, ORDERING_DEFECT).toMatchObject({
+        code,
+        terminal: true,
+      });
       expect(order.paymentStatus, ORDERING_DEFECT).toBe("pending");
       expect(park!.data).toMatchObject({
         reason: parkReason,
@@ -741,7 +863,10 @@ describe("payment confirmation concurrency (verify path)", () => {
         // ... and the money must be VISIBLE in the staff Refunds console, one
         // deterministic row, queued through the shared obligation transaction.
         const refundRow = docs.get(`refunds/refund_cancel_${orderId}`);
-        expect(refundRow, "R29: a cancelled capture must be queued for staff approval").toBeDefined();
+        expect(
+          refundRow,
+          "R29: a cancelled capture must be queued for staff approval",
+        ).toBeDefined();
         expect(refundRow!.data).toMatchObject({
           orderId,
           paymentId,
@@ -753,18 +878,27 @@ describe("payment confirmation concurrency (verify path)", () => {
           amountUnknown: true,
           gatewayStatus: "awaiting_amount_reconciliation",
         });
-        expect(keysWithPrefix("refunds/").filter((k) => k !== `refunds/refund_cancel_${orderId}`)).toHaveLength(0);
+        expect(
+          keysWithPrefix("refunds/").filter(
+            (k) => k !== `refunds/refund_cancel_${orderId}`,
+          ),
+        ).toHaveLength(0);
       } else {
         // A REFUNDED order is not a cancellation: the shared late-capture path
         // never runs, so nothing is queued and the confirmation-suppression
         // reason stays exact.
         expect(park!.data.reason).toBe("capture_on_refunded_order");
-        expect(keysWithPrefix(`refunds/refund_cancel_${orderId}`)).toHaveLength(0);
+        expect(keysWithPrefix(`refunds/refund_cancel_${orderId}`)).toHaveLength(
+          0,
+        );
       }
       expect(confirmAuditWrites(), ORDERING_DEFECT).toHaveLength(0);
       expect(confirmAudits(), ORDERING_DEFECT).toHaveLength(0);
-      expect(keysWithPrefix("coin_transactions/"), ORDERING_DEFECT).toHaveLength(0);
-    }
+      expect(
+        keysWithPrefix("coin_transactions/"),
+        ORDERING_DEFECT,
+      ).toHaveLength(0);
+    },
   );
 
   /**
@@ -790,8 +924,13 @@ describe("payment confirmation concurrency (verify path)", () => {
       `orders/${orderId}`,
       transferredOrder({
         paymentStatus: "pending",
-        status: { code: "PLACED", label: "Placed", kind: "upcoming", terminal: false },
-      })
+        status: {
+          code: "PLACED",
+          label: "Placed",
+          kind: "upcoming",
+          terminal: false,
+        },
+      }),
     );
     control.injectCompetingCommit(() => {
       // The expiry sweep / customer cancel lands mid-verify.
@@ -800,9 +939,15 @@ describe("payment confirmation concurrency (verify path)", () => {
         {
           paymentStatus: "pending",
           cancellationReason: "payment_not_completed",
-          status: { code: "CANCELLED", label: "Cancelled", kind: "cancelled", terminal: true },
+          cancellationOrigin: "expiry_sweep",
+          status: {
+            code: "CANCELLED",
+            label: "Cancelled",
+            kind: "cancelled",
+            terminal: true,
+          },
         },
-        true
+        true,
       );
     });
 
@@ -816,7 +961,10 @@ describe("payment confirmation concurrency (verify path)", () => {
     expect(order.status).toMatchObject({ code: "CANCELLED", terminal: true });
     expect(order.paymentStatus).not.toBe("completed");
     const park = docs.get(`unmatched_payments/ump_term_${paymentId}`);
-    expect(park, "late capture on the raced cancel must be parked").toBeDefined();
+    expect(
+      park,
+      "late capture on the raced cancel must be parked",
+    ).toBeDefined();
     expect(park!.data).toMatchObject({
       orderId,
       razorpayPaymentId: paymentId,
@@ -832,18 +980,23 @@ describe("payment confirmation concurrency (verify path)", () => {
       razorpayPaymentId: paymentId,
     });
     // Never confirmed: no confirmation audit was written.
-    expect(confirmAudits().filter((k) => !k.startsWith("payment_audits/aud_rfnd_"))).toHaveLength(0);
+    expect(
+      confirmAudits().filter((k) => !k.startsWith("payment_audits/aud_rfnd_")),
+    ).toHaveLength(0);
   });
 
   it("fails closed on an invalid signature (no order write, no audit)", async () => {
-    control.seed("orders/order_sig_1", transferredOrder({ paymentStatus: "pending" }));
+    control.seed(
+      "orders/order_sig_1",
+      transferredOrder({ paymentStatus: "pending" }),
+    );
 
     const err: any = await verifyPayment({
       ...validParams("order_sig_1", "pay_sig_1"),
       razorpaySignature: "force_fail",
     }).then(
       (x) => x,
-      (e) => e
+      (e) => e,
     );
     expect(err?.code).toBe("INVALID_SIGNATURE");
     expect(err?.statusCode).toBe(401);
@@ -854,16 +1007,16 @@ describe("payment confirmation concurrency (verify path)", () => {
   it("gates the order/OTP payload on caller ownership", async () => {
     control.seed(
       "orders/order_owner_1",
-      transferredOrder({ paymentStatus: "pending", customerId: "cust_owner" })
+      transferredOrder({ paymentStatus: "pending", customerId: "cust_owner" }),
     );
     control.seed(
       "orders/order_intruder_1",
-      transferredOrder({ paymentStatus: "pending", customerId: "cust_owner" })
+      transferredOrder({ paymentStatus: "pending", customerId: "cust_owner" }),
     );
 
     const owner: any = await verifyPayment(
       validParams("order_owner_1", "pay_owner_1"),
-      { uid: "cust_owner" }
+      { uid: "cust_owner" },
     );
     expect(owner.ok).toBe(true);
     expect(owner.order).toBeDefined();
@@ -871,19 +1024,24 @@ describe("payment confirmation concurrency (verify path)", () => {
 
     const intruder: any = await verifyPayment(
       validParams("order_intruder_1", "pay_intruder_1"),
-      { uid: "someone_else" }
+      { uid: "someone_else" },
     );
     expect(intruder.ok).toBe(true);
     expect(intruder.order).toBeUndefined();
     expect(intruder.deliveryOtp).toBeUndefined();
     // The server still confirmed the paid order; only the response was redacted.
-    expect(docs.get("orders/order_intruder_1")!.data.paymentStatus).toBe("completed");
+    expect(docs.get("orders/order_intruder_1")!.data.paymentStatus).toBe(
+      "completed",
+    );
   });
 
   it("serializes concurrent verify + verify: one confirmation audit, one OTP, stable hash", async () => {
     control.seed(
       "orders/order_race_vv",
-      transferredOrder({ paymentStatus: "pending", pricing: { grandTotal: 100, split: { branchTransferPaise: 9000 } } })
+      transferredOrder({
+        paymentStatus: "pending",
+        pricing: { grandTotal: 100, split: { branchTransferPaise: 9000 } },
+      }),
     );
 
     const settled = await Promise.allSettled([
@@ -895,8 +1053,12 @@ describe("payment confirmation concurrency (verify path)", () => {
     // the pending sibling is refused with a retryable 202/503 — never a
     // second confirmation. The client re-verifies with the same key and
     // converges on the already-confirmed order.
-    const fulfilled = settled.filter((s) => s.status === "fulfilled") as PromiseFulfilledResult<any>[];
-    const rejected = settled.filter((s) => s.status === "rejected") as PromiseRejectedResult[];
+    const fulfilled = settled.filter(
+      (s) => s.status === "fulfilled",
+    ) as PromiseFulfilledResult<any>[];
+    const rejected = settled.filter(
+      (s) => s.status === "rejected",
+    ) as PromiseRejectedResult[];
     expect(fulfilled).toHaveLength(1);
     expect(rejected).toHaveLength(1);
     const [winner] = fulfilled.map((s) => s.value);
@@ -911,15 +1073,18 @@ describe("payment confirmation concurrency (verify path)", () => {
     // by two same-millisecond confirmations.
     expect(
       confirmAuditWrites(),
-      "exactly ONE confirmation audit write across the two racing verifies (a duplicate cannot hide behind an id collision)"
+      "exactly ONE confirmation audit write across the two racing verifies (a duplicate cannot hide behind an id collision)",
     ).toHaveLength(1);
     expect(confirmAudits()).toHaveLength(1);
     const auditKey = confirmAudits()[0];
     const auditParts = /^payment_audits\/aud_(\d+)_pay_race_v$/.exec(auditKey);
-    expect(auditParts, `unexpected confirmation audit id: ${auditKey}`).not.toBeNull();
+    expect(
+      auditParts,
+      `unexpected confirmation audit id: ${auditKey}`,
+    ).not.toBeNull();
     expect(
       nowIssued.has(Number(auditParts![1])),
-      "audit id must be stamped by the deterministic clock — a wall-clock id reopens the same-millisecond collision window"
+      "audit id must be stamped by the deterministic clock — a wall-clock id reopens the same-millisecond collision window",
     ).toBe(true);
     expect([winner].filter((r) => !!r.deliveryOtp)).toHaveLength(1);
     const hash = order.deliveryOtpHash;
@@ -928,7 +1093,9 @@ describe("payment confirmation concurrency (verify path)", () => {
     expect(keysWithPrefix("coin_transactions/")).toHaveLength(0);
 
     // A follow-up verify neither regenerates the hash nor adds an audit.
-    const third: any = await verifyPayment(validParams("order_race_vv", "pay_race_vv"));
+    const third: any = await verifyPayment(
+      validParams("order_race_vv", "pay_race_vv"),
+    );
     expect(third.deliveryOtp).toBeUndefined();
     expect(docs.get("orders/order_race_vv")!.data.deliveryOtpHash).toBe(hash);
     expect(confirmAudits()).toHaveLength(1);
@@ -938,7 +1105,10 @@ describe("payment confirmation concurrency (verify path)", () => {
   it("deterministic contention: a competing writer between read and commit forces a retry against the changed snapshot", async () => {
     control.seed(
       "orders/order_det_1",
-      transferredOrder({ paymentStatus: "pending", pricing: { grandTotal: 100, split: { branchTransferPaise: 9000 } } })
+      transferredOrder({
+        paymentStatus: "pending",
+        pricing: { grandTotal: 100, split: { branchTransferPaise: 9000 } },
+      }),
     );
 
     // Competing writer commits CONFIRMED + a hash AFTER our transaction reads but
@@ -950,14 +1120,21 @@ describe("payment confirmation concurrency (verify path)", () => {
           paymentStatus: "completed",
           "payment.status": "completed",
           "payment.razorpayPaymentId": "pay_det_1",
-          status: { code: "CONFIRMED", label: "Order confirmed", kind: "upcoming", terminal: false },
+          status: {
+            code: "CONFIRMED",
+            label: "Order confirmed",
+            kind: "upcoming",
+            terminal: false,
+          },
           deliveryOtpHash: "COMPETITOR_HASH",
         },
-        true
-      )
+        true,
+      ),
     );
 
-    const res: any = await verifyPayment(validParams("order_det_1", "pay_det_1"));
+    const res: any = await verifyPayment(
+      validParams("order_det_1", "pay_det_1"),
+    );
 
     // The injection fired: one contention, one retry (real abort → re-invoke).
     expect(commitStats.contentions).toBe(1);

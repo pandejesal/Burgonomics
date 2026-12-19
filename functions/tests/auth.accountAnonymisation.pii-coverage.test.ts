@@ -319,7 +319,7 @@ describe("account erasure covers ratings, coins, audit logs and order cancellati
   beforeEach(seed);
 
   it("redacts the rating comment but keeps the score, ids and order linkage", async () => {
-    await expect(onUserDeletedCleanup(UID)).resolves.toBe(true);
+    await expect(onUserDeletedCleanup(UID, IDENTIFIERS)).resolves.toBe(true);
     const rating = store.get("order_ratings/r1");
     expect(rating.comment).toBe(REDACTED);
     expect(rating.uid).toBe(UID);
@@ -348,7 +348,7 @@ describe("account erasure covers ratings, coins, audit logs and order cancellati
   });
 
   it("keeps the audit actor email and event, redacts metadata PII, never touches its own receipt", async () => {
-    await onUserDeletedCleanup(UID);
+    await onUserDeletedCleanup(UID, IDENTIFIERS);
     const audit = store.get("admin_audit_logs/audit_1");
     // Owner decision 2026-12-09: the row-level actor identity is retained for
     // accountability; it is NOT personal data this erasure removes.
@@ -466,9 +466,9 @@ describe("account erasure covers ratings, coins, audit logs and order cancellati
     expect(store.get("coin_transactions/tx_phone_only").phone).toBe("+919800000777");
   });
 
-  it("does not wedge retries when the first profile read fails", async () => {
+  it("does not wedge retries when the first identity read fails", async () => {
     store.set("coin_transactions/tx_phone_only", {
-      phone: "+919800000001", // the customer profile's phone (fallback source)
+      phone: "+919800000001",
       delta: 10,
       type: "welcome_bonus",
       createdAt: "MOCK_SERVER_TS",
@@ -482,19 +482,16 @@ describe("account erasure covers ratings, coins, audit logs and order cancellati
     });
 
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    control.failUserGet = true;
-    control.failCustomerGet = true;
+    // First run has NO trusted identity (the Auth record is gone and nothing
+    // was captured on the ledger yet): it must refuse to strip the profile and
+    // report incomplete so a retry can still find the phone/email-only rows.
     const first = await onUserDeletedCleanup(UID);
     expect(first).toBe(false);
     expect(store.get(`${ANONYMISATION_LEDGER}/${UID}`).complete).toBe(false);
-    // The first run could not read ANY identity copy, so it refused to strip
-    // the profile: the retry can still read the original email/phone, persist
-    // them on the ledger, and finish the erasure instead of looping forever.
     expect(store.get(`users/${UID}`).email).toBe("ada@example.com");
 
-    control.failUserGet = false;
-    control.failCustomerGet = false;
-    await expect(onUserDeletedCleanup(UID)).resolves.toBe(true);
+    // The retry carries the Auth identity the onDelete event delivered.
+    await expect(onUserDeletedCleanup(UID, IDENTIFIERS)).resolves.toBe(true);
     expect(store.get("coin_transactions/tx_phone_only").phone).toBeUndefined();
     // The audit row is matched and scrubbed, but its actor email is retained.
     expect(store.get("admin_audit_logs/audit_email_only").actorEmail).toBe("ada@example.com");
@@ -508,14 +505,14 @@ describe("account erasure covers ratings, coins, audit logs and order cancellati
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     control.ledgerSetFailuresRemaining = 1;
 
-    await expect(onUserDeletedCleanup(UID)).resolves.toBe(false);
+    await expect(onUserDeletedCleanup(UID, IDENTIFIERS)).resolves.toBe(false);
     // The persist failed, so the profile must NOT be stripped: it is the only
     // remaining copy of the email/phone the phone/email-only sweeps need.
     expect(store.get(`users/${UID}`).email).toBe("ada@example.com");
     expect(store.get(`users/${UID}`).phone).toBe("+919800000001");
 
     // The fake fails exactly once; the retry persists, strips and completes.
-    await expect(onUserDeletedCleanup(UID)).resolves.toBe(true);
+    await expect(onUserDeletedCleanup(UID, IDENTIFIERS)).resolves.toBe(true);
     expect(store.get(`users/${UID}`).email).toBeUndefined();
     expect(store.get(`${ANONYMISATION_LEDGER}/${UID}`).complete).toBe(true);
     expect(store.get(`${ANONYMISATION_LEDGER}/${UID}`).identifiers).toBeUndefined();

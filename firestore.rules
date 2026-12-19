@@ -400,6 +400,10 @@ service cloud.firestore {
         'payment.razorpayOrderId', 'payment.cashCollectedPaise',
         'cashCompletedAtMs', 'cashCollectedAt',
         'refundObligation', 'cancelledFromStatus',
+        // F2 (W22-R5): the server-owned expiry marker money eligibility reads.
+        // Free-text `cancellationReason` is caller-typed; this field is only
+        // written by the unpaid-expiry sweep inside its cancel transaction.
+        'cancellationOrigin',
         // Counter-UPI return total is not stored today; named so a future
         // server write cannot silently become client-writable.
         'counterUpiReturnedTotalPaise',
@@ -602,11 +606,20 @@ service cloud.firestore {
     }
 
     match /orders/{orderId} {
+      // F3 (W22-R5): ONE canonical ownership rule, mirroring
+      // functions `orderOwnership.ts`: `customerId` is the owner and `userId`
+      // is a LEGACY fallback only while `customerId` is ABSENT. A document
+      // whose aliases disagree (customerId:A, userId:B) belongs to A, never
+      // to B - the old OR let either account read it.
+      function orderBelongsToCaller(data) {
+        return data.get('customerId', null) == request.auth.uid
+          || (!data.keys().hasAny(['customerId']) && data.get('userId', null) == request.auth.uid);
+      }
+
       allow read: if isAuthenticated() && (
         hasRole(['support']) ||
         regionalOrderRead(resource.data.branchId) ||
-        resource.data.customerId == request.auth.uid ||
-        resource.data.userId == request.auth.uid ||
+        orderBelongsToCaller(resource.data) ||
         ownsBranch(resource.data.branchId)
       );
 
@@ -645,8 +658,10 @@ service cloud.firestore {
         // cancellation obligations (durable rider-cancel intent + idempotent
         // Grill-Coins restore) that only POST /orders/customerCancel performs.
         // The whatsapp opt-in toggle below is the only customer order write.
+        // F3 (W22-R5): the same canonical ownership rule - a disagreeing
+        // `userId` alias never grants a write.
         isAuthenticated() &&
-        (resource.data.customerId == request.auth.uid || resource.data.userId == request.auth.uid) &&
+        orderBelongsToCaller(resource.data) &&
         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['whatsappOptIn', 'updatedAt']) &&
         request.resource.data.whatsappOptIn is bool
       );

@@ -6,6 +6,7 @@ import {
   anonymiseAndAuditDeletedUser,
   persistErasureIdentifiers,
   readDeletedAccountContext,
+  type AnonymisationIdentifiers,
 } from "./accountAnonymisation";
 import { deleteEvidenceForUser, type EvidenceErasureResult } from "./evidenceStorage";
 
@@ -192,12 +193,19 @@ async function deleteDeviceTokensForUser(uid: string): Promise<boolean> {
  * scrub is idempotent and audited (`accountAnonymisation.ts`); it runs LAST so
  * a failure there cannot stop the profile erasure that precedes it.
  */
-export async function onUserDeletedCleanup(uid: string): Promise<boolean> {
+export async function onUserDeletedCleanup(
+  uid: string,
+  authIdentity: AnonymisationIdentifiers = {}
+): Promise<boolean> {
   if (!uid) return false;
 
   // Capture the identity copies BEFORE the batch below sanitises users/{uid}.
-  // They let the ledger/audit sweeps find phone/email-only historical rows.
-  const account = await readDeletedAccountContext(uid);
+  // F1 (W22-R5): the Auth record's identity is passed in by the onDelete
+  // trigger; users/{uid}.email/phone are client-writable display data and are
+  // never read as identity. A retried run (or the reconciliation sweep, where
+  // the Auth user is already gone) falls back to the ledger copy an earlier
+  // run persisted before it sanitised the profile.
+  const account = await readDeletedAccountContext(uid, authIdentity);
   // A retried run often has no PII left on the profile: prefer what an earlier
   // run persisted on the ledger before it sanitised the profile.
   const identifiers = account.identifiers.email || account.identifiers.phone

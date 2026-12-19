@@ -1,5 +1,6 @@
 import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
+import { normalizePhone } from "../../core/dropContact";
 import { writeAuditLog } from "../audit/auditLog";
 import { deleteEvidenceForUser } from "./evidenceStorage";
 
@@ -61,6 +62,13 @@ import { deleteEvidenceForUser } from "./evidenceStorage";
  * What is KEPT (tax / accounting): ids, branch, store, order type, items and
  * their prices, every totals/pricing map, cash due, payment status, POS state,
  * settlement stamps, and all timestamps.
+ *
+ * The IDENTITY used to match retained rows (audit `actorEmail`, the legacy coin
+ * `phone` key) comes from the Firebase Auth record or from the server-written
+ * erasure ledger copy captured earlier. `users/{uid}.email`/`phone` are
+ * client-writable display fields and are deliberately NOT used as erasure
+ * identity (F1, W22-R5): a throwaway account could otherwise set a victim's
+ * email/phone and have the victim's rows redacted and marked as erased.
  *
  * The scrub is IDEMPOTENT (every patch writes the same final values, and a
  * marked order/ticket is only re-patched when a legacy copy of the PII still
@@ -718,12 +726,16 @@ export function auditLogAnonymisationPatch(
   if (!uid || !isPlainObject(log) || log.piiAnonymisedAt != null) return {};
   if (log.action === ERASURE_RECEIPT_ACTION) return {};
   // A non-null actorEmail alone is NOT proof this row belongs to the deleted
-  // account: another staff member's email must never be erased.
-  const knownEmail = typeof identifiers.email === "string" ? identifiers.email.trim() : "";
+  // account: another staff member's email must never be erased. The identity
+  // comes from the Auth record (or its ledger copy), never the profile.
+  const knownEmail =
+    typeof identifiers.email === "string" ? identifiers.email.trim().toLowerCase() : "";
+  const actorEmail =
+    typeof log.actorEmail === "string" ? log.actorEmail.trim().toLowerCase() : "";
   const belongsToDeleted =
     log.actorUid === uid ||
     log.targetId === uid ||
-    (!!knownEmail && log.actorEmail === knownEmail);
+    (!!knownEmail && actorEmail === knownEmail);
   if (!belongsToDeleted) return {};
 
   const patch: Record<string, any> = {
@@ -783,12 +795,67 @@ function readIdentity(data: unknown): AnonymisationIdentifiers {
 }
 
 /**
- * Reads the identity copies BEFORE the delete trigger sanitises `users/{uid}`.
- * Each read is guarded separately: a transient failure on ONE document must not
- * hide the others (the customer profile is the fallback when the user read
- * fails), because losing these copies wedges every later retry.
+ * Normalises an identity captured from the Firebase Auth record (F1, W22-R5).
+ *
+ * The Auth record is the ONLY trusted identity source for an erasure match.
+ * `users/{uid}.email`/`phone` (and `customers/{uid}`) are CLIENT-writable
+ * display data: firestore.rules lets the owner edit their own profile, so a
+ * throwaway account could set a victim's email/phone, be deleted, and make
+ * this job redact the VICTIM's audit/coin rows and mark them
+ * `piiAnonymisedAt` so the victim's own later erasure skips them.
+ *
+ * The phone is normalised to the E.164 form the ledger writers store;
+ * `identityPhoneVariants` covers the legacy spellings of the same number.
  */
-export async function readDeletedAccountContext(uid: string): Promise<DeletedAccountContext> {
+export function normaliseAuthIdentity(
+  identity: AnonymisationIdentifiers = {}
+): AnonymisationIdentifiers {
+  const email = typeof identity.email === "string" ? identity.email.trim().toLowerCase() : "";
+  const rawPhone = typeof identity.phone === "string" ? identity.phone.trim() : "";
+  const phone = rawPhone ? normalizePhone(rawPhone) ?? rawPhone.replace(/[^\d+]/g, "") : "";
+  return {
+    email: email || null,
+    phone: phone || null,
+  };
+}
+
+/**
+ * Every spelling a historical writer may have stored for one phone number:
+ * the normalised E.164 value, bare digits, and the Indian national number.
+ * The ledger query must try each, because an exact-equality Firestore query
+ * cannot normalise stored values itself.
+ */
+export function identityPhoneVariants(phone: string | null | undefined): string[] {
+  const normalised = normaliseAuthIdentity({ phone }).phone ?? "";
+  if (!normalised) return [];
+  const digits = normalised.replace(/\D/g, "");
+  const variants = new Set<string>([normalised]);
+  if (digits) variants.add(digits);
+  if (digits.length === 12 && digits.startsWith("91")) variants.add(digits.slice(2));
+  return [...variants];
+}
+
+/** Email spellings to query: stored actor emails may differ only by case. */
+export function identityEmailVariants(email: string | null | undefined): string[] {
+  const trimmed = typeof email === "string" ? email.trim() : "";
+  if (!trimmed) return [];
+  return [...new Set([trimmed, trimmed.toLowerCase()])];
+}
+
+/**
+ * Reads the identity copies for a deleted account.
+ *
+ * F1 (W22-R5): identity comes from the Auth record (`authIdentity`, supplied by
+ * the `auth.user().onDelete` trigger) or from the server-written erasure
+ * ledger captured by an earlier run. The `users/{uid}` document is read ONLY
+ * for the server-owned `isDeleted` marker (and `customers/{uid}` is not read at
+ * all): their email/phone fields are client-writable and must never decide
+ * which retained rows belong to the deleted person.
+ */
+export async function readDeletedAccountContext(
+  uid: string,
+  authIdentity: AnonymisationIdentifiers = {}
+): Promise<DeletedAccountContext> {
   const result: DeletedAccountContext = {
     identifiers: {},
     ledgerIdentifiers: {},
@@ -797,27 +864,17 @@ export async function readDeletedAccountContext(uid: string): Promise<DeletedAcc
   };
   if (!uid) return result;
 
+  // The Auth record is the trusted identity. A caller without it (the
+  // reconciliation sweep, where the Auth user is already gone) gets nothing
+  // here and must rely on the ledger copy below - never on the profile.
+  result.identifiers = normaliseAuthIdentity(authIdentity);
+
   try {
     const snap: any = await db.collection("users").doc(uid).get();
     const data = typeof snap?.data === "function" ? snap.data() : null;
-    result.identifiers = readIdentity(data);
     result.isDeleted = isPlainObject(data) && data.isDeleted === true;
   } catch (err: any) {
-    console.warn(`[AccountDeletion] could not read user identifiers for ${uid}:`, err?.message || err);
-  }
-
-  if (!hasIdentifier(result.identifiers)) {
-    try {
-      const customer: any = await db.collection("customers").doc(uid).get();
-      const data = typeof customer?.data === "function" ? customer.data() : null;
-      const fallback = readIdentity(data);
-      result.identifiers = {
-        email: result.identifiers.email || fallback.email,
-        phone: result.identifiers.phone || fallback.phone,
-      };
-    } catch (err: any) {
-      console.warn(`[AccountDeletion] could not read customer identifiers for ${uid}:`, err?.message || err);
-    }
+    console.warn(`[AccountDeletion] could not read user profile state for ${uid}:`, err?.message || err);
   }
 
   try {
@@ -1285,8 +1342,11 @@ export async function anonymiseDeletedUserPii(
   }
 
   // ---- coin ledger: actor/contact PII out, accounting figures in ----
-  const knownPhone = typeof identifiers.phone === "string" ? identifiers.phone.trim() : "";
-  const knownEmail = typeof identifiers.email === "string" ? identifiers.email.trim() : "";
+  // F1 (W22-R5): the identity is Auth-derived (or its ledger copy); the
+  // profile's client-writable phone/email never reaches this match.
+  const identity = normaliseAuthIdentity(identifiers);
+  const knownPhone = typeof identity.phone === "string" ? identity.phone : "";
+  const knownEmail = typeof identity.email === "string" ? identity.email : "";
   // A CAPTURED identifier proves the identity read succeeded; a missing one
   // then means the account genuinely never had it (an email-only customer has
   // no phone, so no phone-keyed welcome-bonus row can exist for them). Only an
@@ -1303,8 +1363,8 @@ export async function anonymiseDeletedUserPii(
     () => db.collection("coin_transactions").where("customerId", "==", uid),
     () => db.collection("coin_transactions").where("actorUid", "==", uid),
   ];
-  if (knownPhone) {
-    coinQueries.push(() => db.collection("coin_transactions").where("phone", "==", knownPhone));
+  for (const phoneVariant of identityPhoneVariants(knownPhone)) {
+    coinQueries.push(() => db.collection("coin_transactions").where("phone", "==", phoneVariant));
   }
   for (const build of coinQueries) {
     await scan("coin_transactions", build, async (doc) => {
@@ -1321,13 +1381,13 @@ export async function anonymiseDeletedUserPii(
     () => db.collection("admin_audit_logs").where("actorUid", "==", uid),
     () => db.collection("admin_audit_logs").where("targetId", "==", uid),
   ];
-  if (knownEmail) {
-    auditQueries.push(() => db.collection("admin_audit_logs").where("actorEmail", "==", knownEmail));
+  for (const emailVariant of identityEmailVariants(knownEmail)) {
+    auditQueries.push(() => db.collection("admin_audit_logs").where("actorEmail", "==", emailVariant));
   }
   for (const build of auditQueries) {
     await scan("admin_audit_logs", build, async (doc) => {
       const data = typeof doc.data === "function" ? doc.data() : null;
-      await apply(doc, auditLogAnonymisationPatch(data, uid, identifiers), "auditLogs");
+      await apply(doc, auditLogAnonymisationPatch(data, uid, identity), "auditLogs");
     });
   }
 

@@ -485,7 +485,7 @@ describe("email-only account erasure", () => {
     });
 
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const ok = await onUserDeletedCleanup(UID);
+    const ok = await onUserDeletedCleanup(UID, { email: "ada@example.com" });
     warn.mockRestore();
 
     expect(ok).toBe(true);
