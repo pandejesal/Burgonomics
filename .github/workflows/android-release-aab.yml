@@ -9,7 +9,7 @@
 # RELEASE_STORE_PASSWORD, RELEASE_KEY_PASSWORD, RELEASE_KEY_ALIAS or the
 # RELEASE_CERT_SHA256 pin is absent, undecodable or not a 64-hex digest — there is
 # no unsigned/debug fallback and no ephemeral throwaway keystore (the D1 failure
-# in STORE_SUBMISSION_GUIDE.md §410).
+# in STORE_SUBMISSION_GUIDE.md §10.1).
 #
 # The decoded keystore is exposed to Gradle exactly as both apps' build.gradle
 # expect: RELEASE_STORE_FILE (absolute path) + RELEASE_STORE_PASSWORD +

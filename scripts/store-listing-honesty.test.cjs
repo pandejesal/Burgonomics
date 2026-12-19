@@ -635,7 +635,8 @@ test("REGRESSION: the stale owner-info shape is rejected", () => {
  * W5-R7-F4: a release folder without a tracked README leaves the SHA-256 of the
  * uploaded binary undocumented. Every `release-builds/<date>/` folder must name
  * each binary it holds with a SHA-256, and the partner upload must be the
- * current `code3` build from 2026-12-17 (code2 is superseded).
+ * current `code3` artifact from partner 25ff201, rebuilt 2026-12-19
+ * (historical folder label 2026-12-17; code2 is superseded).
  */
 test("every dated release-builds folder documents each artifact with a SHA-256", () => {
   const base = path.join(ROOT, "client-handover", "release-builds");
@@ -672,7 +673,7 @@ test("every dated release-builds folder documents each artifact with a SHA-256",
   assert.match(
     latest,
     /burgonomics-partner-ANDROID-PRODUCTION-v1\.0\.1-code3\.aab/,
-    "the 2026-12-17 README must document the code3 AAB",
+    "the current release README (historical 2026-12-17 folder) must document the code3 AAB",
   );
   assert.match(
     latest,
@@ -681,7 +682,7 @@ test("every dated release-builds folder documents each artifact with a SHA-256",
   );
 });
 
-test("the checklist's partner upload points at code3 / 2026-12-17", () => {
+test("the checklist's partner upload points at the code3 AAB (historical 2026-12-17 folder)", () => {
   const checklist = read(CHECKLIST);
   assert.match(
     checklist,
@@ -891,17 +892,72 @@ test("client-handover and the submission guide never print a Cloud Run host or a
 });
 
 /**
- * W13-R7-F14: `1072XXXXXXXXXX` IS the mask, so a doc that prints it may not
- * also call it "not printed" — say it is not rendered on customer pages.
+ * W13-R7-F14 (extended by W19-R7-F03 to the submission checklist):
+ * `1072XXXXXXXXXX` IS the mask, so a doc that prints it may not also call it
+ * "not printed" — say it is not rendered on customer pages.
  */
+const FSSAI_MASK_DOCS = [GUIDE, path.join("references", "changelog.md"), OWNER_INFO, CHECKLIST];
+
+function fssaiMaskProblems(name, text) {
+  const problems = [];
+  text.split(/\r?\n/).forEach((line, index) => {
+    if (!/1072X{6,}/i.test(line)) return;
+    if (/not printed/i.test(line)) {
+      problems.push(`${name}:${index + 1} prints the mask while calling it 'not printed'`);
+    } else if (!/mask/i.test(line)) {
+      problems.push(`${name}:${index + 1} must describe 1072XXXXXXXXXX as a mask`);
+    }
+  });
+  return problems;
+}
+
 test("the masked FSSAI constant is never described as 'not printed' while printed", () => {
-  for (const doc of [GUIDE, path.join("references", "changelog.md"), OWNER_INFO]) {
-    read(doc).split(/\r?\n/).forEach((line, index) => {
-      if (!/1072X{6,}/i.test(line)) return;
-      assert.ok(!/not printed/i.test(line), `${doc}:${index + 1} prints the mask while calling it 'not printed'`);
-      assert.match(line, /mask/i, `${doc}:${index + 1} must describe 1072XXXXXXXXXX as a mask`);
-    });
+  const problems = FSSAI_MASK_DOCS.flatMap((doc) => fssaiMaskProblems(doc, read(doc)));
+  assert.deepEqual(problems, [], problems.join("\n"));
+  assert.equal(
+    fssaiMaskProblems("fixture.md", "the masked 1072XXXXXXXXXX constant is not printed").length,
+    1,
+    "a line that prints the mask while calling it 'not printed' must be rejected",
+  );
+});
+
+/**
+ * W19-R7-F04/F05: numeric `§` citations into STORE_SUBMISSION_GUIDE.md must
+ * resolve to a real heading. The workflow and the release-secret gate used to
+ * cite line-ish numbers that pointed at nothing; the D1 finding is §10.1 and
+ * the release-secret contract is §5 Step 1.
+ */
+function guideSectionNumbers(text) {
+  const numbers = new Set();
+  for (const line of text.split(/\r?\n/)) {
+    const heading = /^#{1,4}\s+(.+)$/.exec(line);
+    if (!heading) continue;
+    const number = /^\D*?(\d+(?:\.\d+)*)(?:\.|\s|$)/.exec(heading[1])?.[1];
+    if (number) numbers.add(number);
   }
+  return numbers;
+}
+
+test("numeric STORE_SUBMISSION_GUIDE.md citations resolve to real headings", () => {
+  const headings = guideSectionNumbers(read(GUIDE));
+  assert.ok(headings.has("5"), "expected the native release section §5");
+  assert.ok(headings.has("10.1"), "expected the Phase 4 D1 finding §10.1");
+  const files = [
+    ".github/workflows/android-release-aab.yml",
+    "scripts/release/check-release-secrets.mjs",
+    "scripts/store-privacy-parity.test.cjs",
+    "scripts/store-listing-honesty.test.cjs",
+    "KEYS_REQUEST_FOR_BURGONOMICS.txt",
+  ];
+  const problems = [];
+  for (const file of files) {
+    for (const match of read(file).matchAll(/STORE_SUBMISSION_GUIDE\.md\s*§\s*(\d+(?:\.\d+)*)/g)) {
+      if (!headings.has(match[1])) {
+        problems.push(`${file}: STORE_SUBMISSION_GUIDE.md §${match[1]} does not resolve to a heading`);
+      }
+    }
+  }
+  assert.deepEqual(problems, [], problems.join("\n"));
 });
 
 /**
@@ -1029,27 +1085,48 @@ test("client-handover never dates the current partner artifacts 17 December 2026
 });
 
 /**
- * W18-R4-04: FINAL_WHATSAPP_MESSAGE.md said "Status as of 2026-12-18" while its
- * paste block said the partner build was rebuilt 19 December 2026. A status
- * date may never predate the artifact it describes.
+ * W18-R4-04 / W19-R7-F02: FINAL_WHATSAPP_MESSAGE.md said "Status as of
+ * 2026-12-18" while its paste block said the partner build was rebuilt
+ * 19 December 2026, and STORE_SUBMISSION_CHECKLIST.md said "last reviewed
+ * 2026-12-17" above an artifact rebuilt 2026-12-19. A status/review date may
+ * never predate the artifact it describes.
  */
+const STATUS_DATE = /(?:Status as of|last reviewed)\s+(\d{4}-\d{2}-\d{2})/i;
+const REBUILD_DATE = /rebuilt (?:(\d{1,2}) December (\d{4})|(\d{4})-(\d{2})-(\d{2}))/;
+
+function rebuildDateOf(text) {
+  const match = REBUILD_DATE.exec(text);
+  if (!match) return null;
+  if (match[1]) return `${match[2]}-12-${match[1].padStart(2, "0")}`;
+  return `${match[3]}-${match[4]}-${match[5]}`;
+}
+
 function statusBeforeRebuildProblems(text) {
-  const status = /Status as of (\d{4}-\d{2}-\d{2})/.exec(text)?.[1];
-  const rebuilt = /rebuilt (\d{1,2}) December (\d{4})/.exec(text);
-  if (!status || !rebuilt) return [];
-  const rebuildDate = `${rebuilt[2]}-12-${rebuilt[1].padStart(2, "0")}`;
+  const status = STATUS_DATE.exec(text)?.[1];
+  const rebuildDate = rebuildDateOf(text);
+  if (!status || !rebuildDate) return [];
   if (status >= rebuildDate) return [];
   return [`status date ${status} predates the ${rebuildDate} rebuild`];
 }
 
-test("client-handover never dates the partner status before its rebuild", () => {
+test("client-handover never dates a status/review page before its rebuild", () => {
+  for (const doc of [path.join("client-handover", "FINAL_WHATSAPP_MESSAGE.md"), CHECKLIST]) {
+    const text = read(doc);
+    assert.match(text, STATUS_DATE, `${doc}: the status/review date must stay stated`);
+    assert.match(text, REBUILD_DATE, `${doc}: the rebuild date must stay stated`);
+    assert.deepEqual(statusBeforeRebuildProblems(text), [], `${doc}: ${statusBeforeRebuildProblems(text).join("\n")}`);
+  }
   const message = read(path.join("client-handover", "FINAL_WHATSAPP_MESSAGE.md"));
-  assert.match(message, /Status as of \d{4}-\d{2}-\d{2}/, "the status date must stay stated");
-  assert.match(message, /rebuilt \d{1,2} December \d{4}/, "the rebuild date must stay stated");
-  assert.deepEqual(statusBeforeRebuildProblems(message), []);
   assert.equal(
     statusBeforeRebuildProblems(message.replace(/Status as of \d{4}-\d{2}-\d{2}/, "Status as of 2026-12-18")).length,
     1,
     "a status date earlier than the rebuild must be rejected",
+  );
+  // Regression fixture: the checklist dated 2026-12-17 against the 2026-12-19 rebuild.
+  const staleChecklist = read(CHECKLIST).replace(/(last reviewed)\s+\d{4}-\d{2}-\d{2}/i, "$1 2026-12-17");
+  assert.equal(
+    statusBeforeRebuildProblems(staleChecklist).length,
+    1,
+    "a checklist review date earlier than the rebuild must be rejected",
   );
 });

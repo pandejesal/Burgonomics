@@ -2,7 +2,7 @@
 
 **Target**: Google Play Store & Apple App Store Launch  
 **Live Firebase Backend**: `https://asia-south1-burgonomics-prod.cloudfunctions.net/api` (`asia-south1`, project `burgonomics-prod`)  
-**Artifacts reviewed**: partner `code3` locally signed production build **rebuilt 2026-12-19** from `25ff201` (historical folder label `2026-12-17`); checklist last reviewed 2026-12-17
+**Artifacts reviewed**: partner `code3` locally signed production build **rebuilt 2026-12-19** from `25ff201` (historical folder label `2026-12-17`); checklist last reviewed 2026-12-19
 
 ---
 
@@ -57,7 +57,7 @@ operational note in §0.3.
 
 - [ ] **C2. FSSAI licence number for each outlet.** One real 14-digit licence number per live outlet, not
       per brand. The app's `fssaiLicense` constant still holds the masked `1072XXXXXXXXXX` value (the
-      masked constant is not printed — the Terms page omits the row until supplied), so the release gate
+      mask is not rendered on customer pages; the Terms page omits the row until supplied), so the release gate
       still blocks. Done when every live outlet's real FSSAI number is recorded per outlet, printed on
       that outlet's menu/checkout legal surface, and the masked constant is gone. Owner: Owner /
       Burgonomics team (`src/core/constants/app.ts` — `fssaiLicense`).

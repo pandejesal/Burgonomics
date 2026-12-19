@@ -1,6 +1,6 @@
 // Signed-Android release gate. FAIL LOUD (exit 1) when any existing keystore
 // secret is absent. Secret names are the long-standing ones both app repos'
-// gradle configs read (STORE_SUBMISSION_GUIDE.md §295): RELEASE_KEYSTORE_BASE64,
+// gradle configs read (STORE_SUBMISSION_GUIDE.md §5 Step 1): RELEASE_KEYSTORE_BASE64,
 // RELEASE_STORE_PASSWORD, RELEASE_KEY_PASSWORD, RELEASE_KEY_ALIAS, plus
 // RELEASE_CERT_SHA256 — the upload-certificate pin both `bundleRelease` and
 // `scripts/verify-release-cert.sh` verify against. The pin is gated HERE as well
