@@ -485,6 +485,71 @@ describe("menu sync — triplet product payload", () => {
     expect(tripletOf("1001")).toEqual({ inStock: false, isAvailable: false, available: false });
   });
 
+  it("a concurrent add-on 86 flip survives the guarded merge (version fence preserves customizations)", async () => {
+    seedAddonProduct("5001", "93021");
+    const path = productPath("5001");
+    const baseRunTransaction = mockDb.runTransaction.getMockImplementation();
+    // The add-on toggle COMMITS between the pre-run snapshot and this merge
+    // flush: it flips `customizations[].options[].isAvailable` and bumps
+    // `stockVersion` precisely to fence the merge (item86ingSync
+    // flipAddonAvailability). The guarded write must preserve the whole
+    // stock-owned surface, not just the availability triplet.
+    //
+    // Transaction order in this sync: 1) the menu-sync lease, 2) the guarded
+    // product merge below. The flip therefore runs inside the 2nd call,
+    // before the merge callback reads its fresh snapshot.
+    mockDb.runTransaction
+      .mockImplementationOnce(async (fn: any) => baseRunTransaction(fn))
+      .mockImplementationOnce(async (fn: any) => {
+        const flipped = await handlePetpoojaStockWebhook(
+          { restID: REST, type: "addon", inStock: false, itemID: ["93021"] },
+          { authenticated: true },
+        );
+        expect(flipped.outcome).toBe("applied");
+        return baseRunTransaction(fn);
+      });
+
+    await syncPetpoojaMenu(BRANCH, undefined, {
+      success: "1",
+      categories: [],
+      addongroups: [
+        {
+          addongroupid: "17259",
+          addongroup_name: "Soft Drinks",
+          addongroupitems: [
+            { addonitemid: "93021", addonitem_name: "Coke", addonitem_price: "10", active: "1" },
+            { addonitemid: "other_addon", addonitem_name: "Fries", addonitem_price: "20", active: "1" },
+          ],
+        },
+      ],
+      items: [
+        {
+          itemid: "5001",
+          itemname: "Item 5001",
+          price: 100,
+          itemcategoryid: "cat_1",
+          // "2" (Do Not Track) forces the pre-run catalogue snapshot, so the
+          // merge goes through the guarded transaction (that snapshot is what
+          // the version fence compares against).
+          in_stock: "2",
+          itemallowaddon: "1",
+          addon: [
+            {
+              addon_group_id: "17259",
+              addon_item_selection_min: "0",
+              addon_item_selection_max: "2",
+            },
+          ],
+        },
+      ],
+    });
+
+    // The add-on flip is newer than the merge's snapshot: its option stays
+    // 86'd and its stock fence is not regressed by the feed's copy.
+    expect(addonOptions("5001").find((o: any) => o.id === "93021")?.isAvailable).toBe(false);
+    expect(savedDocs[path].stockVersion).toBe(3);
+  });
+
   it("`2` (Do Not Track) keeps the EFFECTIVE state: a sibling-only staff 86 stays dark", async () => {
     seedProduct("1001", { inStock: true, isAvailable: false, available: true });
     seedProduct("1002", { inStock: true, isAvailable: true, available: true });

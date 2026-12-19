@@ -1279,15 +1279,24 @@ async function syncPetpoojaMenuInternal(
           (pending.snapshotInStock !== fresh.inStock ||
             pending.snapshotIsAvailable !== fresh.isAvailable ||
             pending.snapshotAvailable !== fresh.available);
-        if (
-          fresh &&
-          (Number(fresh.stockVersion || 0) !== pending.snapshotVersion ||
-            stockMovedWithoutVersion)
-        ) {
+        const stockVersionMoved =
+          !!fresh && Number(fresh.stockVersion || 0) !== pending.snapshotVersion;
+        if (fresh && (stockVersionMoved || stockMovedWithoutVersion)) {
           const payload = { ...pending.payload };
           delete payload.inStock;
           delete payload.isAvailable;
           delete payload.available;
+          // F1 (W16-R6): the add-on 86 lane flips
+          // `customizations[].options[].isAvailable` and bumps `stockVersion`
+          // precisely to fence this merge
+          // (item86ingSync.flipAddonAvailability). Writing the feed's
+          // customizations here would put the pre-flip option availability
+          // back, undoing the flip the version bump just proved newer. So a
+          // MOVED VERSION preserves the whole stock-owned surface, not just
+          // the triplet; the next feed sync (no concurrent flip) rewrites the
+          // menu structure. A sibling-only client 86 never touches
+          // customizations, so that (version-less) case still merges them.
+          if (stockVersionMoved) delete payload.customizations;
           tx.set(pending.ref, payload, { merge: true });
           return { preserved: true, freshInStock: effectiveStockValue(fresh) };
         }

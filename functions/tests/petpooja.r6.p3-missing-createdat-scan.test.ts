@@ -155,6 +155,54 @@ beforeEach(() => {
   vi.mocked(dispatchFCM).mockResolvedValue(true as never);
 });
 
+describe("W16-R6-F2 — mirror-only POS status rows are not invisible", () => {
+  it("retries a row whose only spelling is petpoojaSyncStatus (with createdAt) exactly once", async () => {
+    // `petpoojaStatus` is canonical but legacy/partial rows carry only the
+    // mirror. The ordered scan reads only the canonical field, so this row is
+    // reachable just through the mirror sweep.
+    savedDocs["orders/ord_mirror_only"] = {
+      id: "ord_mirror_only",
+      paymentChannel: "cash",
+      branchId: "branch_legacy",
+      status: "pending",
+      petpoojaSyncStatus: "pending_retry",
+      petpoojaRetryCount: 0,
+      petpoojaNextRetryAtMs: Date.now() - MINUTE,
+      createdAt: 2_000,
+    };
+
+    const tick = await retryPendingPetpoojaOrdersWorker();
+
+    expect(vi.mocked(pushOrderToPetpooja).mock.calls.map((c) => c[0])).toEqual([
+      "ord_mirror_only",
+    ]);
+    expect(tick.retriedCount).toBe(1);
+    // The claim repairs the canonical spelling and keeps the mirror in step.
+    expect(savedDocs["orders/ord_mirror_only"].petpoojaStatus).toBe("processing");
+    expect(savedDocs["orders/ord_mirror_only"].petpoojaSyncStatus).toBe("processing");
+  });
+
+  it("processes a row carrying BOTH spellings exactly once", async () => {
+    savedDocs["orders/ord_both_spellings"] = {
+      id: "ord_both_spellings",
+      paymentChannel: "cash",
+      branchId: "branch_legacy",
+      status: "pending",
+      petpoojaStatus: "pending_retry",
+      petpoojaSyncStatus: "pending_retry",
+      petpoojaRetryCount: 0,
+      petpoojaNextRetryAtMs: Date.now() - MINUTE,
+      // No createdAt: the canonical sweep and the mirror sweep both return it.
+    };
+
+    const tick = await retryPendingPetpoojaOrdersWorker();
+
+    expect(vi.mocked(pushOrderToPetpooja)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(pushOrderToPetpooja).mock.calls[0][0]).toBe("ord_both_spellings");
+    expect(tick.retriedCount).toBe(1);
+  });
+});
+
 describe("W1-R6-F5 — KOT retry worker reaches a pending_retry row without createdAt", () => {
   it("claims and pushes a timestamp-less pending_retry order (ordered scan omits it)", async () => {
     // Firestore would never return this row from orderBy("createdAt").

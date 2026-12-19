@@ -31,7 +31,9 @@ const state = vi.hoisted(() => {
       let status = "";
       const query: any = {
         where: (field: string, _op: string, value: any) => {
-          if (field === "petpoojaStatus") status = String(value);
+          if (field === "petpoojaStatus" || field === "petpoojaSyncStatus") {
+            status = String(value);
+          }
           return query;
         },
         orderBy: () => query,
@@ -119,8 +121,9 @@ describe("POS pending alerts — index-fault visibility", () => {
     expect(result).toEqual({ alerts2m: 0, escalations5m: 1 });
     expect(vi.mocked(dispatchFCM)).toHaveBeenCalled();
     // Every status was attempted — the fault never escaped the loop. (Each
-    // healthy status reads twice: newest-first page + missing-`createdAt` sweep,
-    // so the set of scanned statuses is what proves coverage.)
+    // healthy status reads three times: newest-first page + missing-`createdAt`
+    // sweep + mirror-status sweep, so the set of scanned statuses is what
+    // proves coverage.)
     expect(new Set(state.scanned)).toEqual(new Set(STATUSES));
     expect(state.scanned[0]).toBe("pending_retry");
 

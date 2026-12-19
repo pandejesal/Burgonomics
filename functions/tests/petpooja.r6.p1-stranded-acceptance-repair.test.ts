@@ -331,6 +331,41 @@ describe("W2-R6-F1 - acceptance dedupe is self-healing (no stranded processing r
     expect(doc.kotSyncFailed).toBe(true);
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  it("repairs an exhausted row whose POS acceptance was already recorded instead of leaving it pending_retry", async () => {
+    // W16-R6-F3: retry budget spent AND a recorded POS acceptance (the id) on a
+    // row still spelled pending_retry. The dead-letter pass used to answer a
+    // bare "skipped" for it: no lane would ever write the acceptance, and the
+    // row sat in pending_retry forever (or paged nobody).
+    const claimedAt = Date.now() - 30 * MINUTE;
+    seedAcceptedOrder("ord_exhausted_accepted", {
+      petpoojaStatus: "pending_retry",
+      petpoojaSyncStatus: "pending_retry",
+      petpoojaRetryCount: 99,
+      petpoojaNextRetryAtMs: Date.now() - MINUTE,
+      petpoojaOrderId: "pp_exhausted_1",
+      petpoojaClaimedAt: claimedAt,
+      petpoojaPushClaimedAt: claimedAt,
+    });
+
+    const tick = await retryPendingPetpoojaOrdersWorker();
+    expect(tick.retriedCount).toBe(0);
+    expect(tick.failedCount).toBe(0);
+
+    const doc = savedDocs["orders/ord_exhausted_accepted"];
+    // Canonical acceptance state recorded, stale claims released.
+    expect(doc.petpoojaStatus).toBe("synced");
+    expect(doc.petpoojaSyncStatus).toBe("synced");
+    expect(doc.petpoojaClaimedAt).toBeNull();
+    expect(doc.petpoojaPushClaimedAt).toBeNull();
+    expect(doc.petpoojaNextRetryAtMs).toBeNull();
+    expect(doc.petpoojaAcceptanceRepairedAt).toBe("MOCK_TIMESTAMP");
+    // Not dead-lettered: no kotSyncFailed flag and no manual-entry alert.
+    expect(doc.kotSyncFailed).toBeUndefined();
+    expect(vi.mocked(dispatchFCM).mock.calls).toHaveLength(0);
+    expect(errorSnapshots).toHaveLength(0);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
 });
 
 describe("W3-R6-F1 - the acceptance repair consults BOTH status spellings", () => {

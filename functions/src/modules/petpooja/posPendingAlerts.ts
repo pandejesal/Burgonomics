@@ -130,6 +130,25 @@ function isDeadLetteredKot(order: any): boolean {
   );
 }
 
+/**
+ * W16-R6-F2: the POS status this row effectively carries.
+ *
+ * `petpoojaStatus` is the canonical spelling and `petpoojaSyncStatus` its
+ * mirror, but legacy/partial rows carry only ONE of them. Every status gate in
+ * this lane (alert candidacy, stage eligibility, expiry, dispatch) used to read
+ * the canonical field alone, so a mirror-only row was invisible even after the
+ * scan learned to return it. A non-empty canonical status always wins (a stale
+ * mirror must never re-open a settled row); the mirror is the fallback.
+ */
+function effectivePosStatus(order: any): string {
+  const canonical =
+    typeof order?.petpoojaStatus === "string" ? order.petpoojaStatus.trim() : "";
+  if (canonical) return canonical;
+  return typeof order?.petpoojaSyncStatus === "string"
+    ? order.petpoojaSyncStatus.trim()
+    : "";
+}
+
 /** When the order dead-lettered (scheduler stamps `kotSyncFailedAt`). */
 function deadLetterAtMs(order: any): number {
   return (
@@ -141,6 +160,12 @@ function deadLetterAtMs(order: any): number {
 }
 
 type AlertStatus = (typeof ALERT_STATUSES)[number];
+
+/**
+ * The two spellings of the POS status a row may carry (`petpoojaStatus` is
+ * canonical, `petpoojaSyncStatus` its mirror; legacy rows may have only one).
+ */
+type PosStatusField = "petpoojaStatus" | "petpoojaSyncStatus";
 
 function timestampMs(value: any): number {
   if (typeof value === "number" && Number.isFinite(value)) return value;
@@ -314,9 +339,10 @@ function deadLetterEscalationComplete(order: any): boolean {
  * POS ids), so the copy must name the mapping fault, not the connection.
  */
 function pendingReasonFor(order: any): string {
-  return order?.petpoojaStatus === "blocked_configuration"
+  const status = effectivePosStatus(order);
+  return status === "blocked_configuration"
     ? "POS sync is blocked by configuration (unverified Petpooja ids) — fix the outlet/item mapping; this is not a connection fault"
-    : order?.petpoojaStatus === "reconciliation_required" ||
+    : status === "reconciliation_required" ||
         order?.petpoojaAmbiguousProcessing === true
       ? "the POS reply was ambiguous — the KOT may or may not have printed. Check the POS and confirm it"
       : order?.petpoojaAcceptedNoId === true
@@ -396,7 +422,7 @@ const MISSING_CREATED_AT_SCAN_LIMIT = 100;
 const ALERT_SCAN_CURSOR_COLLECTION = "scheduler_locks";
 const ALERT_SCAN_CURSOR_PREFIX = "pos-pending-alert-missing-createdAt-";
 
-async function readAlertSweepCursor(status: AlertStatus): Promise<string> {
+async function readAlertSweepCursor(cursorKey: string): Promise<string> {
   try {
     if (!db || typeof (db as any).collection !== "function") return "";
     const collection = db.collection(ALERT_SCAN_CURSOR_COLLECTION) as any;
@@ -404,7 +430,7 @@ async function readAlertSweepCursor(status: AlertStatus): Promise<string> {
     // capability gap, not a failure — the sweep still reads one page per tick.
     if (typeof collection?.doc !== "function") return "";
     const snap = await collection
-      .doc(`${ALERT_SCAN_CURSOR_PREFIX}${status}`)
+      .doc(`${ALERT_SCAN_CURSOR_PREFIX}${cursorKey}`)
       .get();
     const value = snap?.exists ? (snap.data() || {})?.cursorId : "";
     return typeof value === "string" && value.length > 0 ? value : "";
@@ -413,17 +439,17 @@ async function readAlertSweepCursor(status: AlertStatus): Promise<string> {
   }
 }
 
-async function writeAlertSweepCursor(status: AlertStatus, cursorId: string): Promise<void> {
+async function writeAlertSweepCursor(cursorKey: string, cursorId: string): Promise<void> {
   try {
     if (!db || typeof (db as any).collection !== "function") return;
     const collection = db.collection(ALERT_SCAN_CURSOR_COLLECTION) as any;
     if (typeof collection?.doc !== "function") return;
     await collection
-      .doc(`${ALERT_SCAN_CURSOR_PREFIX}${status}`)
+      .doc(`${ALERT_SCAN_CURSOR_PREFIX}${cursorKey}`)
       .set({ cursorId: cursorId || "", updatedAt: Date.now() }, { merge: true });
   } catch (err: any) {
     logger.warn(
-      `[POS Pending Alerts] ${status} missing-createdAt cursor write failed (non-blocking):`,
+      `[POS Pending Alerts] ${cursorKey} missing-createdAt cursor write failed (non-blocking):`,
       err?.message || err
     );
   }
@@ -455,10 +481,17 @@ interface MissingCreatedAtSweep {
 
 async function scanStatusWithoutCreatedAt(
   status: AlertStatus,
-  seen: Set<string>
+  seen: Set<string>,
+  field: PosStatusField = "petpoojaStatus"
 ): Promise<MissingCreatedAtSweep> {
-  const cursorId = await readAlertSweepCursor(status);
-  let query: any = db.collection("orders").where("petpoojaStatus", "==", status);
+  // W16-R6-F2: one sweep per STATUS SPELLING, each with its own persisted
+  // keyset cursor. `petpoojaStatus` is canonical, `petpoojaSyncStatus` its
+  // mirror; legacy/partial rows may carry only the mirror, and the newest-first
+  // scan above only ever reads the canonical field. The caller's shared
+  // `seen` set merges the two sweeps by doc id.
+  const cursorKey = field === "petpoojaStatus" ? status : `${status}_mirror`;
+  const cursorId = await readAlertSweepCursor(cursorKey);
+  let query: any = db.collection("orders").where(field, "==", status);
   if (typeof query.orderBy === "function") {
     query = query.orderBy("__name__", "asc");
   }
@@ -469,7 +502,7 @@ async function scanStatusWithoutCreatedAt(
   const snap = await query.get();
   const pageDocs = (snap?.docs || []) as any[];
   if (pageDocs.length === 0) {
-    if (canPage && cursorId) await writeAlertSweepCursor(status, "");
+    if (canPage && cursorId) await writeAlertSweepCursor(cursorKey, "");
     return { docs: [], commitCursor: async () => undefined };
   }
   const out: any[] = [];
@@ -477,7 +510,16 @@ async function scanStatusWithoutCreatedAt(
     if (seen.has(doc?.id)) continue;
     const data = typeof doc?.data === "function" ? doc.data() : undefined;
     if (!data) continue;
-    if (data.createdAt !== null && data.createdAt !== undefined) continue; // ordered scan's row
+    // Timestamped rows are the newest-first scan's work for the CANONICAL
+    // field. The mirror has no ordered scan (no composite index), so its
+    // timestamped rows must be collected here or they stay unreachable.
+    if (
+      field === "petpoojaStatus" &&
+      data.createdAt !== null &&
+      data.createdAt !== undefined
+    ) {
+      continue;
+    }
     seen.add(doc.id);
     out.push(doc);
   }
@@ -492,13 +534,13 @@ async function scanStatusWithoutCreatedAt(
     docs: out,
     commitCursor: async (lastDispatchedId: string | null) => {
       if (lastDispatchedId === null) {
-        await writeAlertSweepCursor(status, tailId);
+        await writeAlertSweepCursor(cursorKey, tailId);
         return;
       }
       // Nothing was dispatched: leave the cursor where it is so this page (and
       // its alerts) is re-read next tick instead of being skipped.
       if (!lastDispatchedId) return;
-      await writeAlertSweepCursor(status, lastDispatchedId);
+      await writeAlertSweepCursor(cursorKey, lastDispatchedId);
     },
   };
 }
@@ -543,8 +585,9 @@ function isAlertCandidate(order: any): boolean {
   // A closed order owes no ticket: never a candidate, never counted expired.
   if (isCancelledOrTerminalOrder(order)) return false;
   // The `failed` scan is dead-letter-only: a failed status without the
-  // `kotSyncFailed` marker never alerts here.
-  if (order.petpoojaStatus === "failed" && !isDeadLetteredKot(order)) return false;
+  // `kotSyncFailed` marker never alerts here. Read the EFFECTIVE status so a
+  // mirror-only legacy row is judged the same as a canonical one.
+  if (effectivePosStatus(order) === "failed" && !isDeadLetteredKot(order)) return false;
   if (!hasPosObligation(order)) return false;
   const branchId = typeof order.branchId === "string" ? order.branchId.trim() : "";
   if (!branchId) return false;
@@ -620,7 +663,7 @@ function isExpiredUnalerted(order: any, now: number): boolean {
     const at = deadLetterAtMs(order);
     return at > 0 && now - at > POS_PENDING_ALERT_MAX_AGE_MS;
   }
-  if (order.petpoojaStatus === "failed") return false;
+  if (effectivePosStatus(order) === "failed") return false;
   const paidAt = paidAtMs(order);
   return paidAt > 0 && now - paidAt > POS_PENDING_ALERT_MAX_AGE_MS;
 }
@@ -665,8 +708,8 @@ function stageStillOwed(order: any, stage: AlertStage, now: number): boolean {
   if (stage === "dead_letter_escalation") {
     return isDeadLetteredKot(order) && needsStage(order, "5m", now);
   }
-  if (order.petpoojaStatus === "failed") return false;
-  if (!(ALERT_STATUSES as readonly string[]).includes(order.petpoojaStatus)) return false;
+  if (effectivePosStatus(order) === "failed") return false;
+  if (!(ALERT_STATUSES as readonly string[]).includes(effectivePosStatus(order))) return false;
   return needsStage(order, stage, now);
 }
 
@@ -989,7 +1032,7 @@ export async function posPendingAlertsWorker(opts?: {
         }
         return;
       }
-      if (order.petpoojaStatus === "failed") return;
+      if (effectivePosStatus(order) === "failed") return;
 
       const paidAt = paidAtMs(order);
       if (!paidAt) return;
@@ -1167,6 +1210,45 @@ export async function posPendingAlertsWorker(opts?: {
   // starve the tail of every queue; dispatch-as-you-scan means the newest
   // work alerts even when later pages/statuses never get read this tick.
   let deadlineHit = false;
+
+  /**
+   * Dispatch one bounded sweep page and commit its cursor AFTER dispatch
+   * (W3-R6-F2): only what this tick actually dispatched may end up behind the
+   * persisted cursor.
+   */
+  const dispatchSweepPage = async (
+    status: AlertStatus,
+    sweep: MissingCreatedAtSweep
+  ): Promise<void> => {
+    const untimed = sweep.docs;
+    let lastDispatchedId = "";
+    if (untimed.length > 0) {
+      for (const doc of untimed) {
+        const data = typeof doc?.data === "function" ? doc.data() : undefined;
+        if (!data || !isAlertCandidate(data)) continue;
+        if (isExpiredUnalerted(data, tickNow)) {
+          const list = expiredByStatus.get(status) ?? [];
+          list.push(doc.id);
+          expiredByStatus.set(status, list);
+        }
+      }
+      for (let i = 0; i < untimed.length; i += DISPATCH_CHUNK_SIZE) {
+        if (pastDeadline()) {
+          deadlineHit = true;
+          break;
+        }
+        const chunk = untimed.slice(i, i + DISPATCH_CHUNK_SIZE);
+        await Promise.allSettled(chunk.map((doc: any) => processCandidate(doc)));
+        const last = chunk[chunk.length - 1];
+        if (typeof last?.id === "string" && last.id) lastDispatchedId = last.id;
+      }
+    }
+    // A deadline break persists only the last DISPATCHED id, so the
+    // undispatched tail of this page is re-read next tick instead of
+    // waiting for the cursor to wrap around the whole lane.
+    await sweep.commitCursor(deadlineHit ? lastDispatchedId : null);
+  };
+
   for (const status of ALERT_STATUSES) {
     if (deadlineHit || pastDeadline()) {
       deadlineHit = true;
@@ -1228,35 +1310,21 @@ export async function posPendingAlertsWorker(opts?: {
       // Same candidacy bookkeeping, same dispatch path, one bounded page.
       if (!deadlineHit && !pastDeadline()) {
         const sweep = await scanStatusWithoutCreatedAt(status, seen);
-        const untimed = sweep.docs;
-        // CURSOR AFTER DISPATCH (W3-R6-F2): only what this tick actually
-        // dispatched may end up behind the persisted cursor.
-        let lastDispatchedId = "";
-        if (untimed.length > 0) {
-          for (const doc of untimed) {
-            const data = typeof doc?.data === "function" ? doc.data() : undefined;
-            if (!data || !isAlertCandidate(data)) continue;
-            if (isExpiredUnalerted(data, tickNow)) {
-              const list = expiredByStatus.get(status) ?? [];
-              list.push(doc.id);
-              expiredByStatus.set(status, list);
-            }
-          }
-          for (let i = 0; i < untimed.length; i += DISPATCH_CHUNK_SIZE) {
-            if (pastDeadline()) {
-              deadlineHit = true;
-              break;
-            }
-            const chunk = untimed.slice(i, i + DISPATCH_CHUNK_SIZE);
-            await Promise.allSettled(chunk.map((doc: any) => processCandidate(doc)));
-            const last = chunk[chunk.length - 1];
-            if (typeof last?.id === "string" && last.id) lastDispatchedId = last.id;
-          }
-        }
-        // A deadline break persists only the last DISPATCHED id, so the
-        // undispatched tail of this page is re-read next tick instead of
-        // waiting for the cursor to wrap around the whole lane.
-        await sweep.commitCursor(deadlineHit ? lastDispatchedId : null);
+        await dispatchSweepPage(status, sweep);
+      }
+
+      // W16-R6-F2: ONE mirror page per status, `where(petpoojaSyncStatus ==
+      // status)` with no ordered field (no composite index needed). Legacy or
+      // partially-written rows may carry the POS status on the mirror alone;
+      // the shared `seen` set merges them with the canonical scans by doc id,
+      // so a row carrying both spellings is dispatched exactly once.
+      if (!deadlineHit && !pastDeadline()) {
+        const mirrorSweep = await scanStatusWithoutCreatedAt(
+          status,
+          seen,
+          "petpoojaSyncStatus"
+        );
+        await dispatchSweepPage(status, mirrorSweep);
       }
     } catch (err: any) {
       // A code-9 FAILED_PRECONDITION is a permanent deployment fault (missing

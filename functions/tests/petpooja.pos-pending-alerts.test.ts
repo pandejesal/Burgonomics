@@ -245,4 +245,38 @@ describe("paid-but-POS-pending alerts", () => {
     expect(dispatchFCM).toHaveBeenCalledTimes(2);
     expect(savedDocs["orders/retry_alert"].posPendingAlert2mAt).toBeTypeOf("number");
   });
+
+  // W16-R6-F2: `petpoojaStatus` is canonical and `petpoojaSyncStatus` its
+  // mirror, but legacy/partial rows may carry only ONE of them. The scans used
+  // to read the canonical field alone, so a mirror-only paid-but-POS-pending
+  // order never paged staff.
+  it("alerts a mirror-only row whose POS status lives on petpoojaSyncStatus alone", async () => {
+    addOrder("mirror_only", {
+      petpoojaStatus: undefined,
+      petpoojaSyncStatus: "pending_retry",
+      payment: { status: "completed", verifiedAt: Date.now() - 2.5 * MINUTE },
+    });
+
+    await expect(posPendingAlertsWorker()).resolves.toEqual({ alerts2m: 1, escalations5m: 0 });
+    expect(dispatchFCM).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(dispatchFCM).mock.calls[0][0]).toMatchObject({
+      topic: "branch_b1_orders",
+      data: { type: "pos_pending_alert", stage: "2m", orderId: "mirror_only", branchId: "b1" },
+    });
+    expect(savedDocs["orders/mirror_only"].posPendingAlert2mAt).toBeTypeOf("number");
+  });
+
+  it("dispatches a row carrying BOTH spellings exactly once", async () => {
+    addOrder("both_spellings", {
+      petpoojaStatus: "pending_retry",
+      petpoojaSyncStatus: "pending_retry",
+      payment: { status: "completed", verifiedAt: Date.now() - 2.5 * MINUTE },
+    });
+
+    await expect(posPendingAlertsWorker()).resolves.toEqual({ alerts2m: 1, escalations5m: 0 });
+    expect(dispatchFCM).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(dispatchFCM).mock.calls[0][0]).toMatchObject({
+      data: { orderId: "both_spellings", stage: "2m" },
+    });
+  });
 });

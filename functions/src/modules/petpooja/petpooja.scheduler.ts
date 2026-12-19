@@ -90,13 +90,24 @@ const MISSING_CREATED_AT_SCAN_LIMIT = 100;
 const RETRY_SCAN_CURSOR_COLLECTION = "scheduler_locks";
 const RETRY_SCAN_CURSOR_PREFIX = "petpooja-retry-missing-createdAt-";
 
-async function readRetrySweepCursor(): Promise<string> {
+/**
+ * A persisted keyset cursor per scanned STATUS FIELD: the canonical
+ * `petpoojaStatus` lane and its `petpoojaSyncStatus` mirror walk independently
+ * (their doc-id cursors must never skip each other's rows).
+ */
+type PosStatusField = "petpoojaStatus" | "petpoojaSyncStatus";
+
+function retrySweepCursorKey(field: PosStatusField): string {
+  return field === "petpoojaStatus" ? "pending_retry" : "pending_retry_mirror";
+}
+
+async function readRetrySweepCursor(field: PosStatusField): Promise<string> {
   try {
     if (!db || typeof (db as any).collection !== "function") return "";
     const collection = db.collection(RETRY_SCAN_CURSOR_COLLECTION) as any;
     if (typeof collection?.doc !== "function") return "";
     const snap = await collection
-      .doc(`${RETRY_SCAN_CURSOR_PREFIX}pending_retry`)
+      .doc(`${RETRY_SCAN_CURSOR_PREFIX}${retrySweepCursorKey(field)}`)
       .get();
     const value = snap?.exists ? (snap.data() || {})?.cursorId : "";
     return typeof value === "string" && value.length > 0 ? value : "";
@@ -105,13 +116,13 @@ async function readRetrySweepCursor(): Promise<string> {
   }
 }
 
-async function writeRetrySweepCursor(cursorId: string): Promise<void> {
+async function writeRetrySweepCursor(field: PosStatusField, cursorId: string): Promise<void> {
   try {
     if (!db || typeof (db as any).collection !== "function") return;
     const collection = db.collection(RETRY_SCAN_CURSOR_COLLECTION) as any;
     if (typeof collection?.doc !== "function") return;
     await collection
-      .doc(`${RETRY_SCAN_CURSOR_PREFIX}pending_retry`)
+      .doc(`${RETRY_SCAN_CURSOR_PREFIX}${retrySweepCursorKey(field)}`)
       .set({ cursorId: cursorId || "", updatedAt: Date.now() }, { merge: true });
   } catch (err: any) {
     logger.warn(
@@ -139,16 +150,22 @@ async function writeRetrySweepCursor(cursorId: string): Promise<void> {
 async function scanPendingRetryDocsWithoutCreatedAt(
   pastDeadline: () => boolean,
   seen: Set<string>,
-  collect: (doc: any) => "collected" | "dropped" | "skipped"
+  collect: (doc: any) => "collected" | "dropped" | "skipped",
+  field: PosStatusField = "petpoojaStatus"
 ): Promise<{ collected: number; withTimestamp: number; overflowed: number }> {
   let collected = 0;
   let withTimestamp = 0;
   let overflowed = 0;
   if (pastDeadline()) return { collected, withTimestamp, overflowed };
-  const cursorId = await readRetrySweepCursor();
+  const cursorId = await readRetrySweepCursor(field);
+  // W16-R6-F2: `petpoojaStatus` is the canonical spelling and
+  // `petpoojaSyncStatus` its mirror, but legacy/partial rows may carry only
+  // ONE of them. This sweep is the only lane that can reach rows the ordered
+  // scan cannot return, so it walks BOTH spellings (one bounded page each,
+  // separate cursors) and the shared `seen` set merges them by doc id.
   let query: any = db
     .collection("orders")
-    .where("petpoojaStatus", "==", "pending_retry");
+    .where(field, "==", "pending_retry");
   if (typeof query?.orderBy === "function") {
     query = query.orderBy("__name__", "asc");
   }
@@ -159,7 +176,7 @@ async function scanPendingRetryDocsWithoutCreatedAt(
   const snap = await query.get();
   const pageDocs = (snap?.docs || []) as any[];
   if (pageDocs.length === 0) {
-    if (canPage && cursorId) await writeRetrySweepCursor("");
+    if (canPage && cursorId) await writeRetrySweepCursor(field, "");
     return { collected, withTimestamp, overflowed };
   }
   // Last row the cursor may safely move PAST: everything up to and including it
@@ -173,9 +190,14 @@ async function scanPendingRetryDocsWithoutCreatedAt(
       continue;
     }
     const data = (typeof doc.data === "function" ? doc.data() : undefined) || {};
-    // A timestamped row is the ordered scan's job — it is in the page only
-    // because both scans read the same lane.
-    if (data.createdAt !== null && data.createdAt !== undefined) {
+    // A timestamped row is the ordered scan's job for the CANONICAL field.
+    // The mirror field has no ordered scan (no composite index), so its
+    // timestamped rows are collected here instead of being walked past.
+    if (
+      field === "petpoojaStatus" &&
+      data.createdAt !== null &&
+      data.createdAt !== undefined
+    ) {
       withTimestamp++;
       if (typeof doc?.id === "string" && doc.id) lastAcceptedId = doc.id;
       continue;
@@ -199,7 +221,7 @@ async function scanPendingRetryDocsWithoutCreatedAt(
       pageFullyConsumed && pageDocs.length < MISSING_CREATED_AT_SCAN_LIMIT
         ? ""
         : lastAcceptedId;
-    await writeRetrySweepCursor(nextCursor);
+    await writeRetrySweepCursor(field, nextCursor);
   }
   if (stoppedAtCap) {
     logger.info(
@@ -670,6 +692,35 @@ export async function retryPendingPetpoojaOrdersWorker(opts?: {
     }
   }
 
+  // W16-R6-F2: ONE bounded mirror page, `where(petpoojaSyncStatus ==
+  // "pending_retry")` with no ordered field, so it needs no composite index.
+  // `petpoojaStatus` is canonical but legacy/partial rows carry only the
+  // mirror; the shared `seen` set merges them by doc id, so a row carrying both
+  // spellings is classified exactly once. Isolated like the canonical sweep:
+  // a fault in one spelling must not stop the other (or the ordered scan).
+  try {
+    const mirrorSweep = await scanPendingRetryDocsWithoutCreatedAt(
+      pastDeadline,
+      seenScanDocIds,
+      collectPendingRetryCandidate,
+      "petpoojaSyncStatus"
+    );
+    if (mirrorSweep.collected > 0) {
+      logger.info(
+        `[Petpooja Retry Worker] mirror-status sweep collected ${mirrorSweep.collected} row(s) through the petpoojaSyncStatus spelling (mirror-only rows, or timestamped rows the canonical ordered scan cannot return)`
+      );
+    }
+  } catch (mirrorErr: any) {
+    logger.warn(
+      "[Petpooja Retry Worker] mirror-status sweep failed (canonical scans continue):",
+      mirrorErr?.message || mirrorErr
+    );
+    if (isPermanentScanError(mirrorErr) && !permanentScanFaultReported) {
+      permanentScanFaultReported = true;
+      await captureScanFaultSnapshot("pending_retry", mirrorErr);
+    }
+  }
+
   try {
     let cursor: any = null;
     for (let page = 0; page < MAX_SCAN_PAGES; page++) {
@@ -755,7 +806,20 @@ export async function retryPendingPetpoojaOrdersWorker(opts?: {
         const now = nowFn();
         for (const { doc, freshSnap } of readEntries) {
           const data = (freshSnap.exists ? freshSnap.data() : undefined) as any;
-          if (!data || data.petpoojaStatus !== "pending_retry") continue;
+          if (!data) continue;
+          // W16-R6-F2: `petpoojaStatus` is canonical and `petpoojaSyncStatus`
+          // its mirror; legacy/partial rows may carry only the mirror. A
+          // NON-EMPTY canonical status always decides (a settled spelling is
+          // never re-claimed from a stale mirror) — the mirror is read only
+          // when the canonical field is absent.
+          const canonicalPosStatus =
+            typeof data.petpoojaStatus === "string" ? data.petpoojaStatus.trim() : "";
+          const mirrorPosStatus =
+            typeof data.petpoojaSyncStatus === "string" ? data.petpoojaSyncStatus.trim() : "";
+          const pendingViaCanonical = canonicalPosStatus === "pending_retry";
+          const pendingViaMirrorOnly =
+            canonicalPosStatus === "" && mirrorPosStatus === "pending_retry";
+          if (!pendingViaCanonical && !pendingViaMirrorOnly) continue;
 
           // W2-R6-F1 — SELF-HEALING ACCEPTANCE DEDUPE. An acceptance marker on a
           // row still in `pending_retry` is proof the POS already holds the KOT
@@ -822,6 +886,10 @@ export async function retryPendingPetpoojaOrdersWorker(opts?: {
             doc.ref,
             {
               petpoojaStatus: "processing",
+              // A mirror-only row is repaired to the canonical spelling by
+              // this very claim; keep the mirror in step so the mirror sweep
+              // does not re-collect the row while the claim is live.
+              ...(pendingViaMirrorOnly ? { petpoojaSyncStatus: "processing" } : {}),
               petpoojaClaimedAt: now,
             },
             { merge: true }
@@ -1104,21 +1172,51 @@ export async function retryPendingPetpoojaOrdersWorker(opts?: {
         // in-flight worker may have synced this order meanwhile, and a plain
         // `failed` merge over `synced` (plus its "enter manually" branch
         // alert) would mint a duplicate kitchen ticket.
-        let deadLetterOutcome: "wrote" | "skipped" | "retired" | "quarantined" = "skipped";
+        let deadLetterOutcome: "wrote" | "repaired" | "skipped" | "retired" | "quarantined" =
+          "skipped";
         if (db && typeof (db as any).runTransaction === "function") {
           try {
             deadLetterOutcome = await (db as any).runTransaction(async (tx: any) => {
               const fresh = await tx.get(doc.ref);
               const freshData = (fresh.exists ? fresh.data() : undefined) as any;
+              if (!freshData) return "skipped" as const;
+              // W16-R6-F2: a legacy/partial row may spell the retry lane on
+              // `petpoojaSyncStatus` alone. A non-empty canonical status still
+              // decides; the mirror is consulted only when it is absent.
+              const canonicalPosStatus =
+                typeof freshData.petpoojaStatus === "string"
+                  ? freshData.petpoojaStatus.trim()
+                  : "";
+              const mirrorPosStatus =
+                typeof freshData.petpoojaSyncStatus === "string"
+                  ? freshData.petpoojaSyncStatus.trim()
+                  : "";
+              const stillQueued =
+                canonicalPosStatus === "pending_retry" ||
+                (canonicalPosStatus === "" && mirrorPosStatus === "pending_retry");
               // A vanished doc must never be resurrected as `failed`, and a
               // row that left pending_retry (e.g. a live claim flipped it to
               // `processing` after the scan, before its push claim exists for
               // the push-claim classifier to see) must not be dead-lettered mid-attempt.
-              if (!freshData || freshData.petpoojaStatus !== "pending_retry") {
+              if (!stillQueued) {
                 return "skipped" as const;
               }
               // Recorded acceptance is a fact about the POS: preserve it exactly.
               if (hasRecordedPosAcceptance(freshData)) {
+                // W16-R6-F3: an exhausted row whose POS acceptance was already
+                // recorded but whose status stayed `pending_retry` belongs to NO
+                // lane: the push dedupe answers "already pushed" without writing
+                // the canonical state, and this pass used to answer a bare skip.
+                // Repair it exactly like the claim/crash lanes
+                // (strandedAcceptanceRepairPatch): record the canonical
+                // acceptance status, release the stale claims, no POST, no
+                // manual-entry alert. A deliberate park or settled row returns
+                // null from the patch and is still skipped untouched.
+                const acceptanceRepair = strandedAcceptanceRepairPatch(freshData);
+                if (acceptanceRepair) {
+                  tx.set(doc.ref, acceptanceRepair, { merge: true });
+                  return "repaired" as const;
+                }
                 return "skipped" as const;
               }
               // Astra F2/F3: a prior SEND claim decides what may be written.
@@ -1194,7 +1292,12 @@ export async function retryPendingPetpoojaOrdersWorker(opts?: {
           );
           continue;
         }
-        // A retired terminal row and a skipped-accepted row owe no alert.
+        if (deadLetterOutcome === "repaired") {
+          logger.info(
+            `[Petpooja Retry Worker] order ${doc.id} was exhausted but already accepted by the POS — recorded the canonical acceptance status and released the claims (no POST, no manual-entry alert)`
+          );
+        }
+        // A retired terminal row, a repaired acceptance and a skipped row owe no alert.
         if (deadLetterOutcome !== "wrote") continue;
         // A POS callback can still land in the gap between the dead-letter
         // transaction committing and the staff alert below, recording
