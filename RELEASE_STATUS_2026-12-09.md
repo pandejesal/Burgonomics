@@ -34,7 +34,7 @@ Labels: **[VERIFIED]** = checked with a live/read-only action today. **[DOCUMENT
 
 **Ours (no brand input):** seed first admin; deploy production functions/rules/indexes after preflights; rebuild signed AAB + APK from current heads with production config; re-run web E2E at current head; regenerate legal HTML once facts arrive; fix stale docs/webhook URLs; publish AASA with real TEAM_ID once Apple ID is supplied; enable Petpooja bridge in staging and re-test KOT; TTL/backups/data migrations.
 
-**Brand (the WhatsApp list):** Razorpay live + Route IDs; Petpooja keys/restIDs/item IDs; Apple signing + TestFlight; Play Console + signing key; Borzo + Shadowfax tokens/contracts; FSSAI per outlet. Plus: grievance officer name/phone, confirmation the support mailboxes are monitored, official support WhatsApp number, and a real test phone number for store review.
+**Brand (the WhatsApp list):** Razorpay live keys/KYC; Petpooja keys/restIDs/item IDs; Apple signing + TestFlight; Play Console + signing key; Borzo + Shadowfax tokens/contracts; FSSAI per outlet. Plus: grievance officer name/phone, confirmation the support mailboxes are monitored, official support WhatsApp number, and a real test phone number for store review.
 
 ## 5. Rule for future answers
 

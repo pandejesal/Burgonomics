@@ -6,18 +6,22 @@
 
 ## 1. FCM Subscription Topics
 
+Current server-published allowlist (`functions/src/modules/notifications/topics.ts`):
+
 | Topic | Target Audience | Trigger Event |
 |---|---|---|
-| `order_{orderId}` | Customer | Order status change (`accepted`, `preparing`, `ready`, `out_for_delivery`, `delivered`) |
-| `branch_{branchId}` | Branch Staff & Manager | New incoming order, Borzo/Shadowfax courier updates (Porter is retired; its updates only if re-armed), new support ticket |
-| `brand` | Brand Owners | Daily executive sales summary, brand-wide escalation |
-| `chat_{pairId}` | 1:1 DM Participants | New direct message between Branch Owner and Brand Owner |
-| `upcoming_{branchId}` | Prospective Customers | Grand opening notifications for new franchise branches |
+| `branch_<id>_orders` | Branch Staff & Manager | New incoming order, Borzo/Shadowfax courier updates, cancellation/rebook alerts for that outlet |
+| `branch_<id>_tickets` | Branch Staff & Manager | New support ticket or escalation for that outlet |
+| `regional_managers` | Regional Managers | Regional fan-out for multi-branch oversight |
+| `superadmins` | Brand Admins | Brand-wide escalation / admin fan-out |
+| `tickets_escalated` | Brand / Support / Regional | Cross-branch ticket escalation |
+
+Customer order-status and chat notifications are not topics: they are sent as direct multicast to the signed-in user's registered device tokens (`users/{uid}.fcmTokens` index, ownership re-checked against `device_tokens/{token}.userId` at send time). Historical topic names (`order_{orderId}`, `branch_{branchId}`, `brand`, `chat_{pairId}`, `upcoming_{branchId}`, `support_ticket_{ticketId}`) are no longer published and are rejected by the allowlist.
 
 ---
 
 ## 2. Partner POS Loud Audio Alarms
-- When a new order arrives on `branch_{branchId}`, the Partner POS web & native app triggers a continuous looping high-urgency audio alarm (`new_order_chime.mp3`) until acknowledged by kitchen staff.
+- When a new order arrives on `branch_<id>_orders`, the Partner POS web & native app triggers a continuous looping high-urgency audio alarm (`new_order.wav`) until acknowledged by kitchen staff. Android references the raw resource without its extension (`res/raw/new_order`); ticket topics use the default notification sound.
 - Prevents missed orders during high-velocity lunch and dinner peak rushes.
 
 ---

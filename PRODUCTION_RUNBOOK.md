@@ -344,7 +344,7 @@ they never mint mock orders/riders.
 7. **Watch**: Functions logs, `petpooja_sync_logs`, `petpooja_webhook_logs`,
    Partner Admin → Petpooja dashboard (outbox depth must be 0).
 
-Rollback: set flag back to `false`, redeploy clients (mocks resume instantly).
+Rollback: set `VITE_PETPOOJA_ENABLED=false` in both apps, rebuild and redeploy hosting. The partner gateway refuses the Petpooja POS surface unless the flag is `true`; the apps fail closed. There are no runtime customer mocks in production, so mocks do not "resume" on rollback.
 
 ### Pre-deploy: verify composite indexes
 

@@ -35,7 +35,7 @@ The application serves three distinct fulfillment modes:
 - **No Item-Level Modifier Customization**: All burgers, sides, and beverages are pre-configured. Combos and special promotional bundles originate directly from **Petpooja POS** or are created via the **Burgonomics Partner app** (Branch Owner = branch-specific; Brand Owner/Support/Dev = brand-wide). Clicking "ADD +" immediately adds the item with 1-tap speed.
 - **Single Source of Truth**: Single Firestore database (`orders`, `branches`, `products`, `users`, `support_tickets`, `coupons`).
 - **Petpooja POS Bridge**: Hourly menu sync, authoritative MRP at checkout, order push upon verified payment.
-- **FCM Push Notifications**: Order lifecycle topic subscriptions (`order_{orderId}`, `branch_{branchId}`).
+- **FCM Push Notifications**: Customer order updates go to the signed-in user's registered device tokens (multicast); staff POS alerts use the server-published branch topics `branch_<id>_orders` / `branch_<id>_tickets` (see `push_notifications.md`).
 - **Strict 60-30-10 Rule**: 60% canvas background, 30% Forest Green surfaces/brand headers, 10% Vibrant Orange accent CTAs. Zero raw hex or un-tokenized Tailwind color classes.
 
 ---
@@ -71,7 +71,7 @@ The application serves three distinct fulfillment modes:
   --ring: #C2410C;               /* Focus ring (4.64–5.18:1 non-text on light) */
 
   --success: #16A34A;            /* 100% Pure Veg badge / status */
-  --warning: #F59E0B;            /* Price lock timer / warnings */
+  --warning: #F59E0B;            /* Warnings (no price-lock timer UI) */
   --error: #DC2626;              /* Critical errors / cancellations */
 }
 
@@ -251,8 +251,7 @@ Focus visibility is un-gated: `*:focus-visible` renders a 2px outline + 2px offs
 ### 3.4 🛍️ Screen 3: Full Cart Screen (`src/routes/cart.tsx`)
 
 - **Fulfillment Banner**: Shows current mode (`🛵 Delivering to: Home (32, Silver Oak...)` / `🛍️ Takeaway from: Prahlad Nagar`) with a `"Change"` action link.
-- **10-Minute Price Lock Timer Banner**:
-  - Live amber countdown badge (`⏳ Price locked for 08:45`).
+- **Price Lock**: no price-lock pill or countdown is displayed (owner trim; see `_config/design_system.md`). The underlying 10-minute price lock, totals and checkout protections still apply.
 - **Cart Line Items Card**:
   - Product thumbnail, veg badge, item name, unit price.
   - Inline `[-] [Qty] [+]` stepper.
@@ -263,7 +262,7 @@ Focus visibility is un-gated: `*:focus-visible` renders a 2px outline + 2px offs
 - **Complete Value Transparency Bill Breakdown**:
   - Item Total
   - 5% GST (CGST 2.5% + SGST 2.5%)
-  - Restaurant Packaging Charge (₹5)
+  - Restaurant Packaging Charge (server branch config; the documented default is ₹15 when Petpooja sends no value)
   - Delivery Fee (server courier quote; `FREE` at a gross food subtotal of Rs.300 or more; ₹0 for Takeaway/Dine-In)
   - Discounts / Promo applied
   - **Grand Total Payable**
@@ -290,9 +289,10 @@ Clean, structured, single-page accordion/card checkout flow:
 |    - [ BURG50 ] [ Apply ]                                   |
 +-------------------------------------------------------------+
 | 4. Bill Summary                                             |
-|    - Item Total: ₹380 | GST (5%): ₹19 | Packing: ₹5        |
-|    - Delivery Fee: FREE | Coupon Discount: -₹50             |
-|    - To Pay: ₹354                                           |
+|    - Item Total: ₹380 | Coupon Discount: -₹50               |
+|    - GST (5%): ₹16.50 on ₹330 food + ₹0.75 on ₹15 packing    |
+|    - Packing: ₹15 | Delivery Fee: FREE                       |
+|    - To Pay: ₹362.25                                         |
 +-------------------------------------------------------------+
 | 5. Payment Method Selector                                  |
 |    - 🟢 Razorpay (UPI: GPay/PhonePe/Paytm, Cards, Netbank)  |

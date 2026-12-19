@@ -42,13 +42,18 @@ normalized, and `configure-ios-firebase.mjs` passes for both apps. A Mac/CI
 runner with the signing certificate/profile and `APPLE_TEAM_ID` is still
 required to archive and upload.
 
-Cloud macOS setup (2026-12-17): the app repos contain manual `ios-distribution.yml`
-(signed archive/TestFlight) and credential-free `ios-unsigned-ipa.yml` lanes on
-GitHub Actions `macos-26`. Production `MOBILE_PRODUCTION_ENV`,
-`GOOGLE_SERVICE_INFO_PLIST_BASE64`, `GOOGLE_SERVICES_JSON_BASE64` and
-`RELEASE_CERT_SHA256` secrets were populated for both app repos, and the unsigned
-cloud-macOS workflow succeeded for both apps (built from the then-current GitHub
-main; latest local changes still need pushing). Signed iOS builds still require Apple Developer Program
+Cloud macOS setup (2026-12-17; `MOBILE_PRODUCTION_ENV` placement corrected
+2026-12-19): the app repos contain manual `ios-distribution.yml` (signed
+archive/TestFlight) and credential-free `ios-unsigned-ipa.yml` lanes on GitHub
+Actions `macos-26`. Secret placement is per repo and per root environment: the
+partner repo holds no `MOBILE_PRODUCTION_ENV` secret (its `ci.yml` says so),
+while the signed root Android lane `.github/workflows/android-release-aab.yml`
+supplies `MOBILE_PRODUCTION_ENV` from the root `android-release-customer` /
+`android-release-partner` GitHub environments. `GOOGLE_SERVICE_INFO_PLIST_BASE64`,
+`GOOGLE_SERVICES_JSON_BASE64` and `RELEASE_CERT_SHA256` secrets were populated
+for both app repos, and the unsigned cloud-macOS workflow succeeded for both
+apps (built from the then-current GitHub main; latest local changes still need
+pushing). Signed iOS builds still require Apple Developer Program
 secrets (`APPLE_TEAM_ID`, `ASC_API_KEY_BASE64`, `ASC_KEY_ID`, `ASC_ISSUER_ID`,
 `IOS_CERTIFICATE_BASE64`, `IOS_CERTIFICATE_PASSWORD`, `IOS_PROFILE_BASE64`) and
 pushing the latest local app code to GitHub.

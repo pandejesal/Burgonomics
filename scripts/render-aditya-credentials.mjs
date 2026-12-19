@@ -13,14 +13,17 @@
  *     reproduced at all.
  *
  * Usage: node scripts/render-aditya-credentials.mjs
- *   in : C:\Users\DELL\Desktop\Burgonomics-comms\CREDENTIALS-NEEDED.md
- *   out: C:\Users\DELL\Desktop\Burgonomics-comms\ADITYA-CREDENTIALS-LIST.html
+ *   in : <BURGONOMICS_COMMS_DIR>/CREDENTIALS-NEEDED.md
+ *   out: <BURGONOMICS_COMMS_DIR>/ADITYA-CREDENTIALS-LIST.html
+ * BURGONOMICS_COMMS_DIR defaults to the sibling ../Burgonomics-comms checkout.
  */
 
 import { readFileSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
 
-const IN = 'C:\\Users\\DELL\\Desktop\\Burgonomics-comms\\CREDENTIALS-NEEDED.md';
-const OUT = 'C:\\Users\\DELL\\Desktop\\Burgonomics-comms\\ADITYA-CREDENTIALS-LIST.html';
+const COMMS_DIR = process.env.BURGONOMICS_COMMS_DIR || path.resolve(process.cwd(), '..', 'Burgonomics-comms');
+const IN = path.join(COMMS_DIR, 'CREDENTIALS-NEEDED.md');
+const OUT = path.join(COMMS_DIR, 'ADITYA-CREDENTIALS-LIST.html');
 
 const escape = (s) =>
   String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');

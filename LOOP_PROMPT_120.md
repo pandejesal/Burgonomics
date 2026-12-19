@@ -24,7 +24,7 @@ backend `functions/`).
 Launch 2 `opencode run` sessions (workdir = repo root), each instructed to
 fan out with its own parallel subagents and return a compact area map:
 - Session E1: `functions/` + `firestore.rules` — routes, services, schedulers,
-  rules coverage, vendor integrations (Razorpay/Route, Petpooja, Porter).
+  rules coverage, vendor integrations (Razorpay, Petpooja, FCM, dispatch).
 - Session E2: both app `src/` trees — routes, money CTAs, queries/limits,
   native dirs (`android/`, `ios/`), mocks/demos, hardcoded content.
 - Both: list top risk files as `file:line + one-line why`. Read-only.
@@ -49,7 +49,7 @@ fan out with its own parallel subagents and return a compact area map:
    recovery, loading/error states, a11y labels, dead buttons/links.
 4. Edge cases + errors — null/empty/offline/permission-denied paths, double
    submits, stale data, silent failures. Fix loud or dismiss w/ evidence.
-5. Third-party integrations — Razorpay/Route, Petpooja, Porter, FCM: key
+5. Third-party integrations — Razorpay (Route retired 2026-11-30), Petpooja, Borzo/Shadowfax (Porter retired 2026-10-22), FCM: key
    presence, error paths, mock-vs-live flags, webhook handling.
 6. API key problems — no hardcoded secrets; fail-closed env (missing key =
    deny/degrade loud, never silent mock).
@@ -95,7 +95,7 @@ Example:
 ### Step 9 — handoff (LAST thing every iteration)
 Append to `HANDOFF_LOOP_120.md`: loop N record (Fixed with file:line /
 Queued / Dismissed / Gates with exact results / commits+pushes). Update the
-checkbox list. Commit + push the handoff to origin/master.
+checkbox list. Commit + push the handoff to origin/main.
 
 ### Per-iteration report
 Loop N, what each phase found/did (concise), gates, handoff commit. If loop

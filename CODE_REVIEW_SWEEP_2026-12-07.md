@@ -144,8 +144,11 @@ provider-event timestamp; classify cancel causes before rebooking.
   identity. Use revocation-checked verification for money/identity routes.
 - **Stale token branch scope** (`middleware.ts:260-290`,
   `claimsManager.ts:218-275`): after registry demotion/reassignment, branch
-  scope is still read from token `branchIds` and legacy `admins.branchId`;
-  revocation failures are swallowed. Use registry scope everywhere.
+  scope was then read from token `branchIds` and legacy `admins.branchId` (now superseded);
+  the registry (`admins/{uid}.branchIds`, legacy singular `branchId` on that
+  same row) is the sole scope authority in middleware and rules, and the
+  ID-token `branchIds` claim is never consulted for scope. Revocation failures
+  were swallowed; use registry scope everywhere.
 - **App Check is monitor-only and partial** (`middleware.ts:410-440`,
   `index.ts:881-946`): `APP_CHECK_ENFORCEMENT` defaults false; sensitive routes
   are not enrolled. Keep webhooks excluded; flip enforcement after client

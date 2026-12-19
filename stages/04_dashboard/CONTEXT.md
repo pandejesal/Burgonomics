@@ -25,7 +25,7 @@
      Borzo/Shadowfax/in-house, and the old "Book Porter Rider" action is retired with
      Porter).
    - **Kitchen Staff**: Fullscreen live KOT prep cards with state advance buttons.
-3. Integrate live order counter badges, looping loud audio alarms (`new_order_chime.mp3`), and ticket inactivity indicators.
+3. Integrate live order counter badges, looping loud audio alarms (`new_order.wav` on `branch_<id>_orders`), and ticket inactivity indicators.
 4. Style strictly according to 60-30-10 Dark Mode tokens (`#0A0A0A` canvas, `#1A1A1A` cards, `#0E4825` green, `#4ADE80` WCAG AAA text).
 
 ---

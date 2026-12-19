@@ -30,7 +30,7 @@
      `branches.petpooja` credential map (`appKey`, `appSecret`, `accessToken`, `restId`)
      is not a current build instruction: production runs `BRANCH_SECRETS_STRICT=true`,
      which suppresses that read. Backfill with `npm run backfill:branch-secrets`.
-3. Implement Customer App "Notify Me" flow for upcoming branches (subscribing to `upcoming_{branchId}`).
+3. Implement Customer App "Notify Me" flow for upcoming branches through the in-app notification center; never subscribe to `upcoming_{branchId}` (not an allowed FCM topic).
 4. Build **Franchise Leads Pipeline** in Partner POS for Brand Owners to review customer franchise inquiries.
 
 ---
@@ -70,4 +70,4 @@ npm run build:staging --prefix burgonomics-partner
 npm run check:budget --prefix burgonomics-partner
 ```
 - Assert that only `brand_owner` can create or modify branches and royalty percentages.
-- Verify FCM topic naming format `upcoming_{branchId}`.
+- Verify any FCM topic the flow uses is in the server allowlist (`branch_<id>_orders`, `branch_<id>_tickets`, `regional_managers`, `superadmins`, `tickets_escalated`); `upcoming_*` is not an allowed topic.

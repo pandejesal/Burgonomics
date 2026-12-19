@@ -5,6 +5,9 @@
   // Keep the legacy ladder disabled here to avoid its historical worker-model
   // restrictions. The obsolete project-local account adapter is archived.
   // Keep this project-local configuration out of production release bundles.
+  // Machine-specific dev-tool paths use OpenCode {env:VAR} substitution
+  // (APPDATA / LOCALAPPDATA / TEMP) or repo-relative paths, never a hardcoded
+  // user profile, so the file stays portable across developer machines.
   "plugins": ["-chatgpt-fallback"],
   // User-requested development MCPs. Same names override inherited disabled
   // registrations for this project only; unrelated global MCPs are unchanged.
@@ -25,7 +28,7 @@
         "type": "local",
         "command": [
           "node",
-          "C:/Users/DELL/AppData/Roaming/npm/node_modules/firebase-tools/lib/bin/firebase.js",
+          "{env:APPDATA}/npm/node_modules/firebase-tools/lib/bin/firebase.js",
           "mcp",
           "--only",
           "core,firestore,crashlytics"
@@ -37,10 +40,10 @@
         "type": "local",
         "command": [
           "node",
-          "C:/Users/DELL/AppData/Local/BurgonomicsDevTools/shadcn-4.23.0/node_modules/shadcn/dist/index.js",
+          "{env:LOCALAPPDATA}/BurgonomicsDevTools/shadcn-4.23.0/node_modules/shadcn/dist/index.js",
           "mcp",
           "--cwd",
-          "C:/Users/DELL/Desktop/Burgonomics/burgonomics-foundation-core"
+          "burgonomics-foundation-core"
         ],
         "disabled": false,
         "timeout": { "startup": 120000, "catalog": 60000 }
@@ -48,7 +51,7 @@
       "vera": {
         "type": "local",
         "command": [
-          "C:/Users/DELL/AppData/Roaming/vera/bin/2.2.0/x86_64-pc-windows-msvc/vera.exe",
+          "{env:APPDATA}/vera/bin/2.2.0/x86_64-pc-windows-msvc/vera.exe",
           "mcp"
         ],
         "disabled": false
@@ -57,10 +60,10 @@
         "type": "local",
         "command": [
           "node",
-          "C:/Users/DELL/AppData/Local/BurgonomicsDevTools/playwright-mcp-0.0.83/node_modules/@playwright/mcp/cli.js",
+          "{env:LOCALAPPDATA}/BurgonomicsDevTools/playwright-mcp-0.0.83/node_modules/@playwright/mcp/cli.js",
           "--browser", "msedge",
           "--isolated", "--headless", "--no-webmcp",
-          "--output-dir", "C:/Users/DELL/AppData/Local/Temp/opencode/burgonomics-playwright-mcp"
+          "--output-dir", "{env:TEMP}/opencode/burgonomics-playwright-mcp"
         ],
         "disabled": false,
         "timeout": { "startup": 120000, "catalog": 60000 }
@@ -76,7 +79,7 @@
         "type": "local",
         "command": [
           "node",
-          "C:/Users/DELL/AppData/Local/BurgonomicsDevTools/mobile-mcp-1.0.14/node_modules/@mobilenext/mobile-mcp/lib/index.js",
+          "{env:LOCALAPPDATA}/BurgonomicsDevTools/mobile-mcp-1.0.14/node_modules/@mobilenext/mobile-mcp/lib/index.js",
           "--stdio"
         ],
         "environment": { "MOBILEMCP_DISABLE_TELEMETRY": "1" },
@@ -88,8 +91,8 @@
       // 2026-10-28; global OpenCode config and the other servers are unchanged.
       "rea": {
         "type": "local",
-        "command": ["node", "C:/Users/DELL/Desktop/Burgonomics/rea/scripts/rea.mjs", "mcp"],
-        "environment": { "REA_ADB_PATH": "C:/Users/DELL/AppData/Local/Android/Sdk/platform-tools/adb.exe" },
+        "command": ["node", "rea/scripts/rea.mjs", "mcp"],
+        "environment": { "REA_ADB_PATH": "{env:LOCALAPPDATA}/Android/Sdk/platform-tools/adb.exe" },
         "disabled": false,
         "timeout": { "startup": 120000, "catalog": 60000 }
       },

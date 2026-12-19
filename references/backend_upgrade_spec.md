@@ -53,7 +53,7 @@ flowchart TD
     end
 
     %% Client Interactions
-    CA -->|Native Razorpay SDK / Phone Auth| F_RP
+    CA -->|Hosted Razorpay Checkout (web layer) / Phone Auth| F_RP
     CA -->|Submit Issue / Raise Ticket| F_TICKETS
     CA -->|Live Order Tracking & Menu Stream| DB
     PA -->|Dispatch via Borzo / Shadowfax / in-house rider| F_DISP
@@ -75,7 +75,7 @@ flowchart TD
     F_DISP -->|Update Dispatch Status & Rider Tracking| COL_ORDERS
     F_PR -->|Update Porter Rider Tracking (retired provider; historical/opt-in orders)| COL_ORDERS
     F_TICKETS -->|Manage Ticket State & Audit Trail| COL_TICKETS
-    CRON_PP -->|Update Menu Items & Modifiers| COL_BRANCHES
+    CRON_PP -->|Update Menu Items & Modifiers| COL_PRODUCTS
 ```
 
 ---
@@ -85,12 +85,12 @@ flowchart TD
 | Dimension | Decision | Detailed Rationale & Mechanism |
 | :--- | :--- | :--- |
 | **Backend Runtime** | **Firebase Cloud Functions v2 (Blaze, `asia-south1`)** | Native Firestore triggers, Cloud Scheduler, zero cross-cloud latency to Indian gateways (Petpooja, Borzo/Shadowfax dispatch, Razorpay). Decommissions Netlify Functions. |
-| **Client Target** | **Mobile Native Only (iOS & Android via Capacitor)** | Pure App Store & Play Store native builds with native `@capacitor/push-notifications`, `@capacitor/geolocation`, and native Razorpay SDK. |
+| **Client Target** | **Mobile Native Only (iOS & Android via Capacitor)** | Pure App Store & Play Store native builds with native `@capacitor/push-notifications`, `@capacitor/geolocation`, and hosted Razorpay Checkout in the web layer (no native Razorpay SDK or `capacitor-razorpay` dependency). |
 | **Project Structure** | **Root `/functions` Package** | Unified TypeScript backend codebase serving both Customer and Partner apps against a single Firestore database. |
 | **Franchise Commission** | **5% + GST brand commission (monthly statement)** | Owner decision 2026-11-30, confirmed 2026-12-06: all outlets are franchise-owned and all online money is collected centrally by Panchtatva Foods. The brand retains 5% of the pre-GST net food value plus 18% GST on that commission, and keeps the customer-paid courier fee; the remainder is the net payable to the franchise in the month-end statement. Counter cash stays at the outlet and is informational only. The flat monthly fee was retired 2026-11-30; Razorpay Route per-order transfers are retired — payouts are manual, recorded in `settlement_payments`, and require the franchise's bank details. See §3.1. |
 | **Ticketing System** | **Customer Ticket Raiser + 3-Tier Escalator** | Customer raises ticket (auto-assigned to Branch Manager). Branch Manager resolves with full/partial refunds or coupons, or manually escalates to **Brand Owner**, **Support Team**, or **Developer Team**. 60-minute inactivity re-ping alert for branches. |
 | **Dev Diagnostics** | **Error Snapshots + Dev Console** | Dev Team tickets automatically capture failed API payloads, Razorpay IDs, provider dispatch status, and Petpooja response codes with optional Slack/Discord webhook alerts for P0 bugs. |
-| **Petpooja POS** | **Event Push + Instant 86ing Webhook + Auto-Refund** | Pushes orders on payment confirmation with exponential backoff retries (1m, 5m, 30m). Item out-of-stock webhooks instantly disable items. Kitchen item rejection post-checkout triggers auto-refund of differential amount. |
+| **Petpooja POS** | **Event Push + Instant 86ing Webhook + Staff-Approved Refund Requests** | Pushes orders on payment confirmation with exponential backoff retries (1m, 5m, 30m). Item out-of-stock webhooks instantly disable items. Kitchen item rejection/cancellation post-checkout never auto-refunds: it parks a `PENDING` refund request (`refunds/refund_pos_cancel_<orderId>`) and sets `payment.refundStatus: PENDING_APPROVAL` for staff approval (recorded 2026-09-23 decision; `order_flow.md` §3). |
 | **Delivery Dispatch** | **Borzo / Shadowfax multi-provider router + restaurant in-house riders** | Customer pays the best live Borzo/Shadowfax quote at checkout (parallel quote fan-out, cheapest serviceable wins — see `delivery_routing.md`). Staff dispatch from the Partner dispatch panel; if no provider is serviceable or staff prefers it, the restaurant assigns its **own rider** via `POST /orders/manualDispatch` (`deliveryStatus: dispatched`, `dispatchType: "manual_branch_terminal"`) — that is a restaurant-driven delivery, never customer pickup. **Porter is retired: quotes, paid booking and rebooking only exist when the operator explicitly sets `PORTER_ENABLED="true"`; there is no history-only mode.** Rider-cancellation alerts carry a 1-click rebook / restaurant in-house delivery path; fare drift is staff-confirmed per the router. |
 | **Payments** | **Razorpay Dual Verification + COD + Auto-Refunds** | Server-created Razorpay orders, HMAC signature verification, idempotent webhooks (`order.paid`), full & partial refund support, and native COD handling. |
 | **Push Notifications** | **FCM + Firestore Notifications + Loud POS Audio** | High-priority native push notifications, in-app notification center, and looping audio alarm on Partner POS for new orders. |
@@ -115,8 +115,8 @@ those collections the brand retains:
   (`cashCourierFeePaise`); pending cash orders are noted and recovered when the
   month is regenerated after completion.
 - **a separate 5% + 18% GST commission on completed cash AND counter-UPI
-  walk-in sales** (owner decision 2026-12-06; commercial policy confirmation
-  pending Aditya Dave), summed over the month and settled in the same statement
+  walk-in sales** (owner decision 2026-12-06; confirmed by Aditya Dave
+  2026-12-07), summed over the month and settled in the same statement
   as its own line (`cashCommission*`); if it exceeds the online payable the
   branch owes the balance;
 - **the 2.36% Razorpay gateway fee** (2% + 18% GST) on online **net after
@@ -260,19 +260,20 @@ refund. Razorpay Route transfer/reversal calls are not part of the live path
 
 2. **Instant Stock Out (86ing) Webhook (`petpoojaStockWebhook`)**:
    - Petpooja calls `POST /petpoojaStockWebhook` when kitchen turns off an item/modifier.
-   - Instantly updates `branches/{branchId}/menu/{itemId}.inStock = false` and disables add-on modifiers.
+   - Instantly updates the `products/{productId}` documents (`branchId` + `restId` scoped, joined by `petpoojaItemId`) to `inStock = false` and disables add-on modifiers.
    - Customer App receives instant Firestore `onSnapshot` update, disabling the "Add to Cart" button in real-time.
 
 3. **Order Push & Outage Tolerance (`pushOrderToPetpooja`)**:
-   - Pushes KOT to Petpooja `push_order` API upon payment confirmation.
+   - Pushes KOT to the Petpooja Save Order API (`POST …/V1/save_order`, nested `orderinfo`; see `references/petpooja_save_order_api.md`) upon payment confirmation.
    - If Petpooja API returns an error or times out:
      - Sets `orders/{orderId}.petpoojaStatus = "pending_retry"`.
      - Cloud Scheduler retry worker retries at 1m, 5m, 30m.
      - Partner POS displays an urgent "Retry Petpooja Push" button for manual submission.
 
-4. **Kitchen Item Rejection & Partial Auto-Refund**:
-   - If the kitchen marks an item unavailable after order placement, Petpooja sends an item rejection webhook.
-   - Backend automatically calculates the rejected item price + 5% GST, executes partial refund via Razorpay, updates `orders/{id}.items`, and triggers an FCM notification to the customer.
+4. **Kitchen Item Rejection & Staff-Approved Refund Request**:
+   - If the kitchen marks an item unavailable (or cancels an order) after order placement, Petpooja sends a rejection/cancel webhook.
+   - The backend never auto-refunds. It parks a `PENDING` refund request (`refunds/refund_pos_cancel_<orderId>`, `gatewayStatus: awaiting_approval`) and sets `payment.refundStatus: PENDING_APPROVAL`; staff review the rejected item and approve any partial or full refund through the authorised refund service (captured-state, cumulative and idempotency guards apply). The customer is notified via FCM.
+   - Recorded product decision 2026-09-23: there is no human-less refund (`order_flow.md` §3, `item86ingSync.ts`).
 
 ---
 
@@ -342,41 +343,62 @@ refund. Razorpay Route transfer/reversal calls are not part of the live path
 ## 4. Environment Variables & Secret Configuration
 
 ```bash
+# ILLUSTRATIVE ONLY - never deploy this block as-is.
+# Source of truth: functions/.env.example (every key with its fail-closed notes).
+# Production boot REFUSES to start with any mock flag on, an empty required
+# secret, or a DEV/sandbox vendor host: the gateway URLs below are dev/staging
+# defaults only, and every endpoint must be a full clean https URL.
+
 # Firebase Cloud Functions (asia-south1)
 FIREBASE_PROJECT_ID=burgonomics-prod
 FIREBASE_REGION=asia-south1
+BURGONOMICS_ENV=dev   # REQUIRED, no default: dev | staging | production
 
 # Razorpay (Production / Sandbox)
 RAZORPAY_KEY_ID=rzp_live_xxxxxxxx
 RAZORPAY_KEY_SECRET=xxxxxxxxxxxxxxxxxxxxxxxx
 RAZORPAY_WEBHOOK_SECRET=whsec_xxxxxxxxxxxx
+OTP_HMAC_SECRET=xxxxxxxxxxxxxxxxxxxxxxxx
 
-# Petpooja POS
+# Petpooja POS - outbound credentials + inbound static-bearer trust
 PETPOOJA_ENABLED=true
 PETPOOJA_APP_KEY=xxxxxxxx
 PETPOOJA_APP_SECRET=xxxxxxxx
 PETPOOJA_ACCESS_TOKEN=xxxxxxxx
-PETPOOJA_MENU_URL=https://qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com/V1
-PETPOOJA_ORDER_URL=https://47pfzh5sf2.execute-api.ap-southeast-1.amazonaws.com/V1
+# Inbound callbacks are unsigned bearer calls (no HMAC). The per-outlet map is
+# EXCLUSIVE once configured.
+PETPOOJA_WEBHOOK_SECRET=xxxxxxxx
+# PETPOOJA_WEBHOOK_TOKENS={"<restID>":"<per-outlet token>"}
+# Full endpoint URLs - production must use the live merchant-issued hosts.
+PETPOOJA_MENU_URL=https://qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com/V1/mapped_restaurant_menus
+PETPOOJA_ORDER_URL=https://47pfzh5sf2.execute-api.ap-southeast-1.amazonaws.com/V1/save_order
+PETPOOJA_CANCEL_URL=https://qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com/V1/update_order_status
 
-# Dispatch Delivery Providers (Porter is RETIRED)
-# Porter stays dormant unless an operator explicitly re-arms it with
-# PORTER_ENABLED="true"; that re-arms FULL dispatch (new quotes, paid booking,
-# rebooking) - there is no history-only mode.
+# Dispatch Delivery Providers (Porter is RETIRED; Borzo/Shadowfax or in-house rider)
 PORTER_ENABLED=false
 PORTER_API_KEY=prt_live_xxxxxxxx
 PORTER_CUSTOMER_ID=cust_xxxxxxxx
 PORTER_WEBHOOK_SECRET=prt_whsec_xxxxxxxx
-PORTER_BASE_URL=https://api.porter.in
+BORZO_ENABLED=true
+BORZO_API_KEY=xxxxxxxx
+BORZO_CUSTOMER_ID=xxxxxxxx
+BORZO_WEBHOOK_SECRET=xxxxxxxx
+SHADOWFAX_ENABLED=true
+SHADOWFAX_API_KEY=xxxxxxxx
+SHADOWFAX_CLIENT_CODE=xxxxxxxx
+SHADOWFAX_WEBHOOK_SECRET=xxxxxxxx
+SHADOWFAX_CONTRACT_VERIFIED=false   # human-set only after the vendor contract is confirmed
 
 # Developer Alerting Webhooks
 SLACK_DEV_WEBHOOK_URL=https://hooks.slack.com/services/xxx/yyy/zzz
 DISCORD_DEV_WEBHOOK_URL=https://discord.com/api/webhooks/xxx/yyy
 
-# Feature Flags & Dev Sandbox Mode
+# Sandbox mocks - exact "true" only; production refuses to boot with any on.
 MOCK_PAYMENT_GATEWAY=false
 MOCK_PORTER_DISPATCH=false
 MOCK_PETPOOJA_POS=false
+MOCK_BORZO_DISPATCH=false
+MOCK_SHADOWFAX_DISPATCH=false
 ```
 
 ---
@@ -410,7 +432,7 @@ MOCK_PETPOOJA_POS=false
 - [x] Implement Cloud Scheduler hourly `syncPetpoojaMenu` and on-demand sync endpoint.
 - [x] Implement `petpoojaStockWebhook` for instant 86ing (Out-of-Stock) item synchronization.
 - [x] Implement `pushOrderToPetpooja` upon payment confirmation with retry queue (1m, 5m, 30m).
-- [x] Implement `petpoojaWebhook` for real-time kitchen state transitions (`accepted`, `food_ready`, `cancelled`) and partial auto-refunds.
+- [x] Implement `petpoojaWebhook` for real-time kitchen state transitions (`accepted`, `food_ready`, `cancelled`) and the staff-approved refund request park (no auto-refund).
 
 ### Stage 5: Delivery Logistics & Partner 'Book Rider' Panel (historical record)
 
@@ -426,7 +448,7 @@ MOCK_PETPOOJA_POS=false
 ### Stage 6: Push Notifications & Capacitor Mobile Hardening
 - [x] Implement `dispatchFCM` Cloud Function targeting the current topic allowlist (`branch_<id>_orders`, `branch_<id>_tickets`, `regional_managers`, `superadmins`, `tickets_escalated`).
 - [x] Configure `@capacitor/push-notifications` with native sound channels on Android (`new_order.wav`) and APNS on iOS.
-- [x] Set up `@capacitor/geolocation` and native Razorpay checkout in mobile builds.
+- [x] Set up `@capacitor/geolocation` and hosted Razorpay Checkout in the mobile web layer (no native Razorpay SDK).
 
 ### Stage 7: Security Verification & Final Smoke Gate
 - [x] Run each package's own gate (there is no root `tsconfig.json` and no root build): `npm test --prefix shared`, `npm test --prefix functions` then `npm run build --prefix functions`, and the app gates documented in each app repo (`AGENTS.md` / CI).

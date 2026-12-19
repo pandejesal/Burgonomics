@@ -87,7 +87,7 @@ source is installed or accepted**. Current candidate/gate evidence is in the
 | **Text** | `--text-primary` | `#16281D` | High-contrast charcoal text (**14.21:1** on canvas) |
 | | `--text-secondary` | `#586B60` | Muted sage secondary text (**5.10–5.70:1**) |
 | **Feedback** | `--success` | `#16A34A` | 100% Pure Veg badge / status |
-| | `--warning` | `#F59E0B` | Price lock countdown / alerts |
+| | `--warning` | `#F59E0B` | Warnings / alerts (no price-lock countdown UI) |
 | | `--error` | `#DC2626` | Error states / cancellations |
 
 ### Dark Mode (`.dark`)

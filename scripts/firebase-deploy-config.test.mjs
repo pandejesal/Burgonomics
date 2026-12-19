@@ -773,6 +773,9 @@ const RETIRED_CAPABILITY_DOCS = [
   // Porter as a live courier/processor after its 2026-10-22 retirement. The
   // guide is paste-ready operator copy, so retired names must stay labelled.
   "STORE_SUBMISSION_GUIDE.md",
+  // W15-R7-F16: the release-status brand ask still listed "Route IDs" as an
+  // input months after Route was retired (2026-11-30).
+  "RELEASE_STATUS_2026-12-09.md",
 ];
 const RETIREMENT_NOTE = /\b(retired|retirement|decommission\w*|no longer|legacy|historical|not part of|replaced by|sunset)\b/i;
 
@@ -2433,7 +2436,14 @@ test("REGRESSION: a production build variant in a stage gate fails", () => {
  * and scope authority, a missing row denies unless ALLOW_LEGACY_CLAIM_ADMIN
  * (bootstrap only) is set.
  */
-const RBAC_API_DOCS = ["references/rbac.md", "references/firebase_security.md", "functions/README.md"];
+const RBAC_API_DOCS = [
+  "references/rbac.md",
+  "references/firebase_security.md",
+  "functions/README.md",
+  // W15-R7-F05: the known-issues register still said Express requireRole was
+  // claim-first after the registry-only middleware shipped.
+  "references/known_issues.md",
+];
 
 function claimFirstRbacProblems(name, text) {
   const problems = [];
@@ -2525,7 +2535,14 @@ test("the backend spec names only current Petpooja, commission, FCM, Node and ga
  * docs must say so (and link functions/ASSUMPTIONS.md), never claim the rail
  * is absent.
  */
-const PAYOUT_DOCS = ["PRODUCTION_RUNBOOK.md", "references/backend_upgrade_spec.md", "PRODUCTION_LAUNCH_INPUTS.md"];
+const PAYOUT_DOCS = [
+  "PRODUCTION_RUNBOOK.md",
+  "references/backend_upgrade_spec.md",
+  "PRODUCTION_LAUNCH_INPUTS.md",
+  // W15-R7-F10: the architecture overview called settlement_payments moneyless
+  // without the default/optional-worker qualifier.
+  "_config/architecture_overview.md",
+];
 const PAYOUT_ABSOLUTE = /no (?:automatic )?payout rail|no money moves automatically|there is no payout rail|does not move money|move no money/i;
 const PAYOUT_QUALIFIER = /\bdefault\b|\bdisabled\b|\bunless\b|when enabled|behind/i;
 
@@ -2678,5 +2695,622 @@ test("the root AGENTS partner gate lists the native node tests and Python guards
   assert.match(agents, /python3 -m unittest discover -s scripts -p "test_\*\.py"/);
   assert.match(agents, /npm run build:staging --prefix burgonomics-partner/);
   assert.match(agents, /npm run check:budget --prefix burgonomics-partner/);
+});
+
+// --- Wave 15 root document truth ---------------------------------------------
+//
+// Guards for W15-R7 F01-F21 and W15-R4-07 (root part). Each one pins a fact the
+// docs stated wrongly, so the next edit fails the root suite instead of
+// re-introducing the stale claim.
+
+/** Live operator markdown: shipped root/docs/references (archive excluded), stage contracts, backend entrypoints and _config. */
+function wave15LiveDocs(root) {
+  const files = shippedMarkdown(root).filter((rel) => !rel.startsWith("_archive/"));
+  files.push(...stageContextDocs(root));
+  for (const rel of ["functions/README.md", "functions/AGENTS.md"]) {
+    if (existsSync(path.join(root, rel))) files.push(rel);
+  }
+  const configDir = path.join(root, "_config");
+  if (existsSync(configDir)) {
+    for (const entry of readdirSync(configDir, { withFileTypes: true })) {
+      if (entry.isFile() && entry.name.endsWith(".md")) files.push(`_config/${entry.name}`);
+    }
+  }
+  return [...new Set(files)].sort();
+}
+
+/** Problems for a line rule: fail when `pattern` matches and `exoneration` does not. */
+function lineRuleProblems(name, text, pattern, exoneration, message) {
+  const problems = [];
+  text.split(/\r?\n/).forEach((line, index) => {
+    if (!pattern.test(line)) return;
+    if (exoneration && exoneration.test(line)) return;
+    problems.push(`${name}:${index + 1} ${message}: ${line.trim().slice(0, 160)}`);
+  });
+  return problems;
+}
+
+/** Runs a detector over every live operator doc and returns the flattened problems. */
+function liveDocProblems(detector) {
+  return wave15LiveDocs(ROOT).flatMap((rel) =>
+    detector(rel, readFileSync(path.join(ROOT, rel), "utf8")),
+  );
+}
+
+/**
+ * W15-R7-F01: a kitchen rejection/cancel parks a PENDING refund request for
+ * staff approval - it never auto-refunds (recorded 2026-09-23 decision;
+ * order_flow.md §3).
+ */
+const AUTO_KOT_REFUND = /auto[- ]?refund|automatically\s+(?:[\w ]{0,60})?refunds?|refund[^\n]{0,40}automatically/i;
+const KOT_REFUND_CONTEXT = /\bkitchen\b|\bKOT\b|item rejection|rejected item|petpooja/i;
+const REFUND_PARKED_NOTE =
+  /\b(?:not|never|no longer|parks?|parked|pending|PENDING_APPROVAL|staff[- ]approv\w*|manual(?:ly)?|decision)\b/i;
+
+function autoKotRefundProblems(name, text) {
+  const problems = [];
+  text.split(/\r?\n/).forEach((line, index) => {
+    if (!AUTO_KOT_REFUND.test(line) || !KOT_REFUND_CONTEXT.test(line)) return;
+    if (REFUND_PARKED_NOTE.test(line)) return;
+    problems.push(`${name}:${index + 1} claims an automatic refund: ${line.trim().slice(0, 160)}`);
+  });
+  return problems;
+}
+
+test("no doc claims an automatic KOT-rejection refund", () => {
+  // references/changelog.md is a historical record: its entries describe what
+  // shipped at the time, not current behaviour.
+  const problems = wave15LiveDocs(ROOT)
+    .filter((rel) => rel !== "references/changelog.md")
+    .flatMap((rel) => autoKotRefundProblems(rel, readFileSync(path.join(ROOT, rel), "utf8")));
+  assert.deepEqual(problems, [], problems.join("\n"));
+  const spec = readFileSync(path.join(ROOT, BACKEND_SPEC_DOC), "utf8");
+  assert.match(spec, /never auto-refunds/i, "the backend spec must say KOT rejection never auto-refunds");
+  assert.match(spec, /PENDING_APPROVAL/, "the backend spec must name the staff-approval marker");
+});
+
+/**
+ * W15-R7-F02: branch scope in rules is registry-only. The ID-token
+ * `branchIds` claim is never consulted for scope (firestore.rules ownsBranch,
+ * middleware requireRole overwrites the caller scope from admins/{uid}).
+ */
+const TOKEN_BRANCH_SCOPE =
+  /request\.auth\.token[^\n]{0,100}branchIds|token\s+`branchIds`|`branchIds`[^\n]{0,50}token|branchIds[^\n]{0,40}(?:from|in)\s+the\s+(?:ID\s+)?token/i;
+const TOKEN_SCOPE_DENIAL =
+  /\b(?:never|not|no longer|isn't|stale|ignored|removed|superseded)\b|grants nothing|cannot/i;
+
+test("no doc says the token branchIds claim grants branch scope", () => {
+  const problems = liveDocProblems((rel, text) =>
+    lineRuleProblems(
+      rel,
+      text,
+      TOKEN_BRANCH_SCOPE,
+      TOKEN_SCOPE_DENIAL,
+      "presents the ID-token branchIds claim as branch scope",
+    ),
+  );
+  assert.deepEqual(problems, [], problems.join("\n"));
+  assert.match(
+    readFileSync(path.join(ROOT, "references/rbac.md"), "utf8"),
+    /ID-token `branchIds` claim is NEVER consulted/,
+  );
+  assert.match(
+    readFileSync(path.join(ROOT, "references/firebase_security.md"), "utf8"),
+    /never the ID-token `branchIds` claim/,
+  );
+});
+
+/**
+ * W15-R7-F03: the FCM allowlist is branch_<id>_orders, branch_<id>_tickets,
+ * regional_managers, superadmins and tickets_escalated; the kitchen alarm is
+ * new_order.wav. Older topic names may survive only as labelled history.
+ */
+const STALE_FCM_TOKENS = [
+  [/`order_\{orderId\}`|`order_\{id\}`/, "order_{orderId} topic"],
+  [/`branch_\{branchId\}`|`branch_\{id\}`/, "branch_{branchId} topic"],
+  [/`chat_\{pairId\}`/, "chat_{pairId} topic"],
+  [/`upcoming_\{branchId\}`|`upcoming_\*`/, "upcoming_{branchId} topic"],
+  [/`support_ticket_\{ticketId\}`/, "support_ticket_{ticketId} topic"],
+  [/`brand`\s*(?:topic|\|)/, "brand topic"],
+  [/new_order_chime\.mp3/, "new_order_chime.mp3 alarm"],
+];
+const FCM_TOKEN_RETIREMENT = /\b(?:no longer|historical|retired|superseded|not published|rejected|not an allowed|never)\b/i;
+
+function staleFcmTokenProblems(name, text) {
+  const problems = [];
+  text.split(/\r?\n/).forEach((line, index) => {
+    for (const [pattern, label] of STALE_FCM_TOKENS) {
+      if (!pattern.test(line) || FCM_TOKEN_RETIREMENT.test(line)) continue;
+      problems.push(`${name}:${index + 1} advertises the retired ${label}: ${line.trim().slice(0, 160)}`);
+    }
+  });
+  return problems;
+}
+
+test("no doc advertises a retired FCM topic or the old chime file", () => {
+  const problems = liveDocProblems(staleFcmTokenProblems);
+  assert.deepEqual(problems, [], problems.join("\n"));
+  assert.ok(
+    !/new_order_chime\.mp3/.test(readFileSync(path.join(ROOT, "references/push_notifications.md"), "utf8")),
+    "push_notifications.md still names the old chime file",
+  );
+});
+
+/**
+ * W15-R7-F04: Shadowfax's static shared header authenticates only when a human
+ * has set SHADOWFAX_CONTRACT_VERIFIED=true; HMAC over the raw body is primary.
+ */
+function shadowfaxAuthProblems(name, text) {
+  const problems = [];
+  text.split(/\r?\n/).forEach((line, index) => {
+    if (!/x-shadowfax-signature/i.test(line)) return;
+    if (!/static|shared secret/i.test(line)) return;
+    if (/SHADOWFAX_CONTRACT_VERIFIED/.test(line)) return;
+    problems.push(`${name}:${index + 1} static Shadowfax secret without the contract flag: ${line.trim().slice(0, 160)}`);
+  });
+  return problems;
+}
+
+test("Shadowfax static-header auth is documented behind SHADOWFAX_CONTRACT_VERIFIED", () => {
+  const problems = liveDocProblems(shadowfaxAuthProblems);
+  assert.deepEqual(problems, [], problems.join("\n"));
+  const routing = readFileSync(path.join(ROOT, "references/delivery_routing.md"), "utf8");
+  assert.match(routing, /HMAC-SHA256 (?:raw body|over the raw body)/i, "the primary HMAC check must be documented");
+});
+
+/**
+ * W15-R7-F06: the cash/counter commission policy was confirmed by Aditya Dave
+ * on 2026-12-07 - no doc may still say it is pending.
+ */
+const PENDING_ADITYA = /pending\s+Aditya|Aditya[^\n]{0,30}pending/i;
+
+test("no doc still says the commercial policy is pending Aditya Dave", () => {
+  const problems = liveDocProblems((rel, text) =>
+    lineRuleProblems(rel, text, PENDING_ADITYA, null, "claims the confirmed policy is pending"),
+  );
+  assert.deepEqual(problems, [], problems.join("\n"));
+  assert.match(
+    readFileSync(path.join(ROOT, BACKEND_SPEC_DOC), "utf8"),
+    /confirmed by Aditya Dave\s+2026-12-07/i,
+    "the backend spec must record the 2026-12-07 confirmation",
+  );
+});
+
+/**
+ * W15-R7-F07: the menu lives in `products/{productId}` (branchId + restId
+ * scoped); there is no `branches/{branchId}/menu` collection and no
+ * `push_order` API - the vendor route is Save Order (`/save_order`).
+ */
+const LEGACY_MENU_PATH = /branches\/\{[^}]+\}\/menu|branches\/<[^>]+>\/menu/;
+const LEGACY_PUSH_ORDER = /\bpush_order\b/;
+const LEGACY_SURFACE_MARKER = /\b(?:legacy|historical|superseded|retired|deprecated|no longer|not a current)\b/i;
+
+test("no doc describes the legacy branch menu path or push_order API as current", () => {
+  const problems = [];
+  for (const rel of wave15LiveDocs(ROOT)) {
+    const lines = readFileSync(path.join(ROOT, rel), "utf8").split(/\r?\n/);
+    lines.forEach((line, index) => {
+      const legacy = LEGACY_MENU_PATH.test(line) ? "branches/{branchId}/menu" : LEGACY_PUSH_ORDER.test(line) ? "push_order" : null;
+      if (!legacy || LEGACY_SURFACE_MARKER.test(line)) return;
+      problems.push(`${rel}:${index + 1} presents the legacy ${legacy} surface as current: ${line.trim().slice(0, 160)}`);
+    });
+  }
+  assert.deepEqual(problems, [], problems.join("\n"));
+  const spec = readFileSync(path.join(ROOT, BACKEND_SPEC_DOC), "utf8");
+  assert.match(spec, /products\/\{productId\}/);
+  assert.match(spec, /\/V1\/save_order|save_order/);
+});
+
+/** W15-R7-F08: the env block is illustrative, fail-closed and complete about mocks/endpoints. */
+function envBlockProblems(text) {
+  const start = text.indexOf("## 4. Environment Variables");
+  const blockStart = start === -1 ? -1 : text.indexOf("```bash", start);
+  const blockEnd = blockStart === -1 ? -1 : text.indexOf("```", blockStart + 7);
+  if (blockStart === -1 || blockEnd === -1) return ["§4 env block missing"];
+  const block = text.slice(blockStart, blockEnd);
+  const problems = [];
+  if (!/ILLUSTRATIVE ONLY/.test(block)) problems.push("the env block is not marked illustrative");
+  if (!/functions\/\.env\.example/.test(block)) problems.push("the env block does not point at functions/.env.example");
+  if (!/REFUSES to start/i.test(block)) problems.push("the env block has no production-refusal note");
+  for (const token of [
+    "PETPOOJA_CANCEL_URL",
+    "PETPOOJA_WEBHOOK_SECRET",
+    "PETPOOJA_WEBHOOK_TOKENS",
+    "MOCK_BORZO_DISPATCH",
+    "MOCK_SHADOWFAX_DISPATCH",
+    "SHADOWFAX_CONTRACT_VERIFIED",
+  ]) {
+    if (!block.includes(token)) problems.push(`the env block omits ${token}`);
+  }
+  for (const line of block.split(/\r?\n/)) {
+    if (!/PETPOOJA_(?:MENU|ORDER|CANCEL)_URL=/.test(line)) continue;
+    if (!/https:\/\/[^\s]+\/V1\/(?:mapped_restaurant_menus|save_order|update_order_status)/.test(line)) {
+      problems.push(`a Petpooja endpoint is not a full URL: ${line.trim().slice(0, 140)}`);
+    }
+  }
+  return problems;
+}
+
+test("the backend spec env block is illustrative, fail-closed and complete", () => {
+  const problems = envBlockProblems(readFileSync(path.join(ROOT, BACKEND_SPEC_DOC), "utf8"));
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+test("REGRESSION: a deployable-looking minimal env block fails", () => {
+  const stale = [
+    "## 4. Environment Variables",
+    "```bash",
+    "PETPOOJA_MENU_URL=https://qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com/V1",
+    "PETPOOJA_ORDER_URL=https://47pfzh5sf2.execute-api.ap-southeast-1.amazonaws.com/V1",
+    "MOCK_PORTER_DISPATCH=false",
+    "```",
+  ].join("\n");
+  const problems = envBlockProblems(stale);
+  assert.ok(problems.some((p) => /illustrative/.test(p)), problems.join("\n"));
+  assert.ok(problems.some((p) => /PETPOOJA_CANCEL_URL/.test(p)), problems.join("\n"));
+  assert.ok(problems.some((p) => /MOCK_BORZO_DISPATCH/.test(p)), problems.join("\n"));
+  assert.ok(problems.some((p) => /not a full URL/.test(p)), problems.join("\n"));
+});
+
+/** W15-R7-F09: payments run through hosted Razorpay Checkout in the web layer; no native SDK. */
+const NATIVE_RAZORPAY_SDK = /native\s+Razorpay(?:\s+SDK|\s+checkout)?|Razorpay\s+native\s+SDK/i;
+const NATIVE_RAZORPAY_DENIAL = /\b(?:not|no|never|without)\b|hosted/i;
+
+test("no doc asserts a native Razorpay SDK dependency", () => {
+  const problems = liveDocProblems((rel, text) =>
+    lineRuleProblems(rel, text, NATIVE_RAZORPAY_SDK, NATIVE_RAZORPAY_DENIAL, "asserts a native Razorpay SDK"),
+  );
+  assert.deepEqual(problems, [], problems.join("\n"));
+  const spec = readFileSync(path.join(ROOT, BACKEND_SPEC_DOC), "utf8");
+  assert.match(spec, /hosted Razorpay Checkout/i);
+});
+
+/**
+ * W15-R7-F11: the owner trim removed the Cart price-lock pill/countdown
+ * (design_system.md). A spec must not prescribe one again.
+ */
+const PRICE_LOCK_UI = /price[- ]lock[^\n]{0,60}(?:pill|countdown|timer|badge)|(?:pill|countdown|timer|badge)[^\n]{0,60}price[- ]lock/i;
+const PRICE_LOCK_UI_DENIAL = /\b(?:no|not|never|remove[ds]?|superseded|retired)\b/i;
+
+test("no design doc prescribes a Cart price-lock pill or countdown", () => {
+  const problems = [];
+  for (const rel of ["references/ui_ux_spec.md", "_config/design_system.md"]) {
+    problems.push(
+      ...lineRuleProblems(
+        rel,
+        readFileSync(path.join(ROOT, rel), "utf8"),
+        PRICE_LOCK_UI,
+        PRICE_LOCK_UI_DENIAL,
+        "prescribes a price-lock pill/countdown",
+      ),
+    );
+  }
+  assert.deepEqual(problems, [], problems.join("\n"));
+  assert.match(
+    readFileSync(path.join(ROOT, "_config/design_system.md"), "utf8"),
+    /Cart has no price-lock pill\/countdown/,
+  );
+});
+
+/**
+ * W15-R7-F12: the checkout bill example must add up under the exclusive-GST
+ * engine: 5% on the discounted net food, 5% on packaging, delivery untaxed.
+ */
+function billExampleProblems(text) {
+  const blockStart = text.indexOf("### 3.5");
+  const blockEnd = text.indexOf("### 3.6", blockStart);
+  if (blockStart === -1 || blockEnd === -1) return ["the checkout bill example is missing"];
+  const block = text.slice(blockStart, blockEnd);
+  const patterns = {
+    itemTotal: /Item Total:\s*₹([\d.]+)/,
+    coupon: /Coupon Discount:\s*-₹([\d.]+)/,
+    packing: /Packing:\s*₹([\d.]+)/,
+    gstFood: /GST \(5%\):\s*₹([\d.]+)\s+on\s+₹([\d.]+)\s+food/,
+    gstPack: /₹([\d.]+)\s+on\s+₹([\d.]+)\s+packing/,
+    toPay: /To Pay:\s*₹([\d.]+)/,
+  };
+  const matches = Object.fromEntries(
+    Object.entries(patterns).map(([key, pattern]) => [key, pattern.exec(block)]),
+  );
+  const problems = Object.entries(matches)
+    .filter(([, match]) => !match)
+    .map(([key]) => `the bill example has no ${key}`);
+  if (problems.length) return problems;
+
+  const round2 = (value) => Math.round(value * 100) / 100;
+  const itemTotal = Number(matches.itemTotal[1]);
+  const coupon = Number(matches.coupon[1]);
+  const packing = Number(matches.packing[1]);
+  const gstFood = Number(matches.gstFood[1]);
+  const gstFoodBase = Number(matches.gstFood[2]);
+  const gstPack = Number(matches.gstPack[1]);
+  const gstPackBase = Number(matches.gstPack[2]);
+  const toPay = Number(matches.toPay[1]);
+  const netFood = round2(itemTotal - coupon);
+  if (gstFoodBase !== netFood) problems.push(`GST food base ${gstFoodBase} is not the discounted net food ${netFood}`);
+  if (round2(gstFood) !== round2(netFood * 0.05)) problems.push(`food GST ${gstFood} is not 5% of ${netFood}`);
+  if (gstPackBase !== packing) problems.push(`packaging GST base ${gstPackBase} is not the packing fee ${packing}`);
+  if (round2(gstPack) !== round2(packing * 0.05)) problems.push(`packaging GST ${gstPack} is not 5% of ${packing}`);
+  const expected = round2(netFood + packing + gstFood + gstPack);
+  if (round2(toPay) !== expected) problems.push(`To Pay ${toPay} is not ${expected} (net food + packing + GST)`);
+  if (itemTotal >= 300 && !/Delivery Fee:\s*FREE/.test(block)) problems.push("delivery must be FREE at a ₹300+ food subtotal");
+  return problems;
+}
+
+test("the checkout bill example adds up under the exclusive-GST engine", () => {
+  const problems = billExampleProblems(readFileSync(path.join(ROOT, "references/ui_ux_spec.md"), "utf8"));
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+test("REGRESSION: the old GST-on-undiscounted bill example fails the arithmetic guard", () => {
+  const stale = [
+    "### 3.5 Checkout",
+    "| Item Total: ₹380 | GST (5%): ₹19 | Packing: ₹5 |",
+    "| Delivery Fee: FREE | Coupon Discount: -₹50 |",
+    "| To Pay: ₹354 |",
+    "### 3.6 Tracking",
+  ].join("\n");
+  const problems = billExampleProblems(stale);
+  assert.ok(problems.length > 0, "the wrong bill must not pass");
+});
+
+/** W15-R7-F13: the branch-create residual is resolved by the current rules. */
+test("the accepted branch-create residual is marked resolved against the current gate", () => {
+  const text = readFileSync(path.join(ROOT, "references/accepted-residuals.md"), "utf8");
+  const start = text.indexOf("## 6.");
+  const section = text.slice(start, text.indexOf("## 7.", start));
+  assert.ok(start !== -1 && section.length > 0, "residual §6 missing");
+  assert.match(section, /RESOLVED 2026-12-19/);
+  assert.match(section, /storeStatusMarkerAbsentOnCreate\(\)/);
+  assert.match(section, /branchGateFieldsAbsentOnCreate\(\)/);
+  assert.doesNotMatch(section, /Branch create is not gated/i, "the stale not-gated claim is back");
+});
+
+/** W15-R7-F14: every workflow runs Node 22 (functions/package.json engines). */
+function workflowFiles(root) {
+  const found = [];
+  const walk = (rel) => {
+    const full = path.join(root, rel);
+    if (!existsSync(full)) return;
+    for (const entry of readdirSync(full, { withFileTypes: true })) {
+      const child = path.posix.join(rel, entry.name);
+      if (entry.isDirectory()) walk(child);
+      else if (/\.ya?ml$/.test(entry.name)) found.push(child);
+    }
+  };
+  walk(".github/workflows");
+  walk("functions/.github/workflows");
+  return found;
+}
+
+test("no workflow pins Node 20: functions requires Node 22", () => {
+  const files = workflowFiles(ROOT);
+  assert.ok(files.length >= 8, `expected the workflow set, found ${files.length}`);
+  for (const required of ["functions/.github/workflows/ci.yml", ".github/workflows/android-release-aab.yml"]) {
+    assert.ok(files.includes(required), `${required} must be in the scanned set`);
+  }
+  const problems = [];
+  for (const rel of files) {
+    readFileSync(path.join(ROOT, rel), "utf8")
+      .split(/\r?\n/)
+      .forEach((line, index) => {
+        const match = /node-version:\s*["']?(\d+)/.exec(line);
+        if (match && Number(match[1]) < 22) problems.push(`${rel}:${index + 1} pins Node ${match[1]}`);
+      });
+  }
+  assert.deepEqual(problems, [], problems.join("\n"));
+  const pkg = JSON.parse(readFileSync(path.join(ROOT, "functions/package.json"), "utf8"));
+  assert.equal(String(pkg.engines.node), "22");
+});
+
+/** W15-R7-F15/F16: main is the only long-lived branch; Route and Porter are retired. */
+test("the loop prompt pushes main and never pursues retired Route/Porter", () => {
+  const rel = "LOOP_PROMPT_120.md";
+  const text = readFileSync(path.join(ROOT, rel), "utf8");
+  assert.doesNotMatch(text, /origin\/master/);
+  const problems = text.split(/\r?\n/).flatMap((line, index) => {
+    if (!/\bRoute\b|\bPorter\b/.test(line)) return [];
+    if (/\b(?:retired|retirement|historical|superseded)\b/i.test(line)) return [];
+    return [`${rel}:${index + 1} sends the loop after a retired integration: ${line.trim().slice(0, 140)}`];
+  });
+  assert.deepEqual(problems, [], problems.join("\n"));
+
+  const status = readFileSync(path.join(ROOT, "RELEASE_STATUS_2026-12-09.md"), "utf8");
+  assert.doesNotMatch(status, /Route\s+IDs?/i, "the brand ask still requests Route IDs");
+});
+
+/**
+ * W15-R7-F17: PETPOOJA_SANDBOX_MAPPING_CODE is dead config read by no code; it
+ * is never the restID source (branch_secrets is canonical).
+ */
+const MAPPING_CODE_AS_RESTID =
+  /restID[^\n]{0,80}PETPOOJA_SANDBOX_MAPPING_CODE|PETPOOJA_SANDBOX_MAPPING_CODE[^\n]{0,80}restID/i;
+const MAPPING_CODE_DENIAL = /\b(?:not|never|dead config|no code|isn't)\b/i;
+
+test("no doc presents the dead Petpooja mapping code as the restID source", () => {
+  const problems = liveDocProblems((rel, text) =>
+    lineRuleProblems(
+      rel,
+      text,
+      MAPPING_CODE_AS_RESTID,
+      MAPPING_CODE_DENIAL,
+      "presents the dead mapping code as restID",
+    ),
+  );
+  assert.deepEqual(problems, [], problems.join("\n"));
+  assert.match(
+    readFileSync(path.join(ROOT, "STORE_SUBMISSION_GUIDE.md"), "utf8"),
+    /PETPOOJA_SANDBOX_MAPPING_CODE` is dead config/,
+  );
+});
+
+/**
+ * W15-R7-F18: 137.23.58.8 / 103.250.137.67 are old egress addresses; the
+ * current production egress is the static 34.180.60.7.
+ */
+const OLD_EGRESS_IPS = ["137.23.58.8", "103.250.137.67"];
+const EGRESS_HISTORICAL_NOTE = /\b(?:old|historical|superseded|obsolete|previous|then-reserved|at the time|do not send)\b/i;
+
+test("old egress IPs are labelled historical and the current egress is named", () => {
+  const problems = [];
+  for (const rel of wave15LiveDocs(ROOT)) {
+    readFileSync(path.join(ROOT, rel), "utf8")
+      .split(/\r?\n/)
+      .forEach((line, index) => {
+        if (!OLD_EGRESS_IPS.some((ip) => line.includes(ip))) return;
+        if (EGRESS_HISTORICAL_NOTE.test(line)) return;
+        problems.push(`${rel}:${index + 1} prints an old egress IP as current: ${line.trim().slice(0, 160)}`);
+      });
+  }
+  assert.deepEqual(problems, [], problems.join("\n"));
+  assert.match(
+    readFileSync(path.join(ROOT, "references/petpooja_save_order_api.md"), "utf8"),
+    /34\.180\.60\.7/,
+    "the probe table must name the current production egress",
+  );
+});
+
+/** W15-R7-F19: tracked config and tooling files carry no absolute developer-machine path. */
+const ABSOLUTE_PATH_CONFIG_FILES = [
+  "opencode.jsonc",
+  "scripts/render-aditya-credentials.mjs",
+  "developer-resources/provider-toolkit-20261029/repositories.json",
+];
+
+test("tracked config and tooling files carry no absolute developer-machine paths", () => {
+  for (const rel of ABSOLUTE_PATH_CONFIG_FILES) {
+    assert.equal(existsSync(path.join(ROOT, rel)), true, `${rel} missing`);
+    readFileSync(path.join(ROOT, rel), "utf8")
+      .split(/\r?\n/)
+      .forEach((line, index) => {
+        assert.doesNotMatch(
+          line,
+          ABSOLUTE_USER_PATH,
+          `${rel}:${index + 1} absolute developer path: ${line.trim().slice(0, 140)}`,
+        );
+      });
+  }
+  const opencode = readFileSync(path.join(ROOT, "opencode.jsonc"), "utf8");
+  assert.match(opencode, /\{env:APPDATA\}/, "opencode.jsonc must resolve tool paths from the environment");
+  assert.match(opencode, /\{env:LOCALAPPDATA\}/, "opencode.jsonc must resolve local tool paths from the environment");
+  const renderer = readFileSync(path.join(ROOT, "scripts/render-aditya-credentials.mjs"), "utf8");
+  assert.match(renderer, /BURGONOMICS_COMMS_DIR/, "the renderer must accept an env-driven comms directory");
+  const repositories = JSON.parse(
+    readFileSync(path.join(ROOT, "developer-resources/provider-toolkit-20261029/repositories.json"), "utf8"),
+  );
+  for (const repo of repositories) {
+    assert.doesNotMatch(repo.path, /^[A-Za-z]:[\\/]/, `repositories.json path must be relative: ${repo.path}`);
+    assert.match(repo.path, /^repos\//, `repositories.json path must be toolkit-relative: ${repo.path}`);
+  }
+});
+
+/** W15-R7-F20: production has no runtime customer mocks to "resume" on rollback. */
+const MOCK_RESUME_CLAIM = /mocks?\s+(?:resume|return|come back)|resume[s]?\s+instantly|mock mode resumes/i;
+
+test("no doc claims production mocks resume on rollback", () => {
+  const problems = liveDocProblems((rel, text) =>
+    lineRuleProblems(rel, text, MOCK_RESUME_CLAIM, /\bdo not\b|\bno\b|\bnever\b/i, "claims mocks resume"),
+  );
+  assert.deepEqual(problems, [], problems.join("\n"));
+  const runbook = readFileSync(path.join(ROOT, "PRODUCTION_RUNBOOK.md"), "utf8");
+  assert.match(runbook, /VITE_PETPOOJA_ENABLED=false/);
+  assert.match(runbook, /fail closed/i);
+  assert.match(runbook, /mocks do not "resume"/i);
+});
+
+/** W15-R7-F21: vendor threads use role aliases, never a named person's mailbox. */
+const VENDOR_EMAIL_DOMAINS = ["petpooja.com", "borzodelivery.com", "shadowfax.in", "razorpay.com", "porter.in"];
+const GENERIC_VENDOR_MAILBOX =
+  /^(?:support|api\.in|hello|website\.queries|api|info|sales|contact|onboarding|integration|developers?|help)$/i;
+
+function personalVendorEmailProblems(name, text) {
+  const problems = [];
+  const pattern = new RegExp(
+    `[A-Za-z0-9._%+-]+@(?:${VENDOR_EMAIL_DOMAINS.map((domain) => domain.replace(/\./g, "\\.")).join("|")})`,
+    "gi",
+  );
+  for (const match of text.matchAll(pattern)) {
+    const [address] = match;
+    const [local, domain] = address.split("@");
+    if (GENERIC_VENDOR_MAILBOX.test(local)) continue;
+    problems.push(`${name}: a personal vendor mailbox at ${domain} (use a role alias)`);
+  }
+  return problems;
+}
+
+test("vendor mail threads use role aliases, not personal mailboxes", () => {
+  const problems = liveDocProblems(personalVendorEmailProblems);
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+test("REGRESSION: a named vendor mailbox fails, a generic company mailbox passes", () => {
+  assert.equal(personalVendorEmailProblems("fixture.md", "shivam.tiwari1@petpooja.com").length, 1);
+  assert.deepEqual(personalVendorEmailProblems("fixture.md", "support@petpooja.com, api.in@borzodelivery.com, hello@shadowfax.in"), []);
+});
+
+/**
+ * W15-R4-07: MOBILE_PRODUCTION_ENV is a root-repo environment secret supplied
+ * by android-release-aab.yml, not a partner-repo secret.
+ */
+test("the 2026-12-16 release record states MOBILE_PRODUCTION_ENV placement correctly", () => {
+  const text = readFileSync(path.join(ROOT, "client-handover/release-builds/2026-12-16/README.md"), "utf8");
+  assert.match(text, /partner repo holds no `MOBILE_PRODUCTION_ENV`/);
+  assert.match(text, /android-release-aab\.yml/);
+  assert.match(text, /android-release-(?:customer|partner)/);
+  assert.match(text, /corrected\s+2026-12-19/);
+  assert.doesNotMatch(
+    text,
+    /Production `MOBILE_PRODUCTION_ENV`[^\n]*populated for both app repos/,
+    "the stale both-repos claim is back",
+  );
+});
+
+/** Non-vacuity proof for the Wave 15 line detectors: each stale shape fails, its fix passes. */
+test("REGRESSION: the Wave 15 detectors reject their stale lines", () => {
+  // F01
+  assert.equal(
+    autoKotRefundProblems("fixture.md", "Kitchen item rejection triggers auto-refund of the differential amount.").length,
+    1,
+  );
+  assert.deepEqual(
+    autoKotRefundProblems("fixture.md", "Kitchen item rejection never auto-refunds; it parks a PENDING request for staff approval."),
+    [],
+  );
+  // F02
+  assert.equal(
+    lineRuleProblems("fixture.md", "Branch scope comes from the token `branchIds` array.", TOKEN_BRANCH_SCOPE, TOKEN_SCOPE_DENIAL, "token scope").length,
+    1,
+  );
+  assert.deepEqual(
+    lineRuleProblems("fixture.md", "The ID-token `branchIds` claim is never consulted.", TOKEN_BRANCH_SCOPE, TOKEN_SCOPE_DENIAL, "token scope"),
+    [],
+  );
+  // F03
+  assert.equal(staleFcmTokenProblems("fixture.md", "Subscribe to `order_{orderId}` for updates.").length, 1);
+  assert.deepEqual(staleFcmTokenProblems("fixture.md", "Historical topic names (`order_{orderId}`, `chat_{pairId}`) are no longer published."), []);
+  // F04
+  assert.equal(shadowfaxAuthProblems("fixture.md", "| webhook | static shared secret in `x-shadowfax-signature` |").length, 1);
+  assert.deepEqual(
+    shadowfaxAuthProblems("fixture.md", "| webhook | static shared secret in `x-shadowfax-signature` only when `SHADOWFAX_CONTRACT_VERIFIED=true` |"),
+    [],
+  );
+  // F09
+  assert.equal(
+    lineRuleProblems("fixture.md", "Payments use the native Razorpay SDK.", NATIVE_RAZORPAY_SDK, NATIVE_RAZORPAY_DENIAL, "native SDK").length,
+    1,
+  );
+  assert.deepEqual(
+    lineRuleProblems("fixture.md", "Payments use hosted Razorpay Checkout (no native Razorpay SDK).", NATIVE_RAZORPAY_SDK, NATIVE_RAZORPAY_DENIAL, "native SDK"),
+    [],
+  );
+  // F11
+  assert.equal(
+    lineRuleProblems("fixture.md", "- Live amber countdown badge for the price-lock timer.", PRICE_LOCK_UI, PRICE_LOCK_UI_DENIAL, "price lock").length,
+    1,
+  );
+  assert.deepEqual(
+    lineRuleProblems("fixture.md", "- Price Lock: no price-lock pill or countdown is displayed.", PRICE_LOCK_UI, PRICE_LOCK_UI_DENIAL, "price lock"),
+    [],
+  );
 });
 

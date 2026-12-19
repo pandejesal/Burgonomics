@@ -32,7 +32,7 @@
 - **Per-branch credential integrity (P3/P4)**: this rules tightening composes with the Petpooja per-branch credential model. **Canonical binding: `branch_secrets/{branchId}.petpoojaStoreId`** (brand-only collection; `branches/{id}.petpooja.restId` is legacy, is stripped from `branches`, and is only a labelled legacy fallback). P4 is per-branch webhook resolution. Because the SDK ignores rules, server-side credential reads are unaffected; the rules change only stops a branch client from mutating another branch's (or its own) credentials.
 
 ## 3. RBAC Role Source (Registry-Only in Rules)
-- **Rules: registry doc is the sole authority.** Every role grant resolves through `hasRole()` → `exists(admins/{uid}) && getAdminDoc().data.role in roles && staffActive()`. No rules check admits on `request.auth.token.role` — a stale claim grants nothing, so demotion/suspension denies immediately. (`ownsBranch` still reads the token `branchIds` array, but that is SCOPE for still-active staff, reachable only through registry-backed `hasRole()` — never a role grant.)
+- **Rules: registry doc is the sole authority.** Every role grant resolves through `hasRole()` → `exists(admins/{uid}) && getAdminDoc().data.role in roles && staffActive()`. No rules check admits on `request.auth.token.role` — a stale claim grants nothing, so demotion/suspension denies immediately. Branch scope is registry-only too: `ownsBranch()` reads `admins/{uid}.branchIds` (and the legacy singular `branchId` on that same row) and never the ID-token `branchIds` claim, so a stale token cannot widen or preserve scope after a reassignment.
 - **API: registry-first too.** Express `requireRole` reads `admins/{uid}` first; the token claim admits only under the documented one-time `ALLOW_LEGACY_CLAIM_ADMIN` bootstrap, and every arm passes `isAccountActive` after `verifyIdToken(token, true)` (`checkRevoked: true`).
 - `admins/{uid}` writes remain `isBrandOwner()` only.
 - **Staging caveat:** 4 legacy `admins`-doc holders on `burgonomics-7faa8` would be denied under registry-only rules; run `scripts/audit-staff-rule-access.mjs --project <id>` before deploying rules.
@@ -44,7 +44,7 @@
 
 ## 5. Device Tokens
 - **`device_tokens` block (F-TOKEN, implemented)**: the vestigial top-level `device_tokens/{token}` rules are fully denied (`allow read: if false; allow create, update, delete: if false;`) and server-owned via `registerToken`/`unregisterToken`.
-- **Intended model** (document only, no code change required unless per-device pushes are built): personal FCM tokens live at `users/{uid}/tokens/{deviceId}` with `allow create, update: if isUser(uid)` (owner's own device only) and `allow read: if isUser(uid) || isAdmin()`. Topic-based branch alerts (`branch_{id}`) remain server-dispatched and need no token store.
+- **Intended model** (document only, no code change required unless per-device pushes are built): personal FCM tokens live at `users/{uid}/tokens/{deviceId}` with `allow create, update: if isUser(uid)` (owner's own device only) and `allow read: if isUser(uid) || isAdmin()`. Topic-based branch alerts (`branch_<id>_orders` / `branch_<id>_tickets`) remain server-dispatched and need no token store.
 
 ---
 

@@ -15,8 +15,7 @@ Borzo confirmations). Values are deliberately **not reproduced** here.
 
 ### Petpooja — active thread, ball partly in our court
 Thread: `Fwd: Burgonomics [135148] Petpooja Online Ordering API Sandbox`
-(Shivam Tiwari `shivam.tiwari1@petpooja.com`, Ajay Solanki, Jatan Vala, Malvi Vaghela;
-sandbox outlet 5439 Burgonomics DEMO, mapping code `31z58ciw0h`).
+(Petpooja account manager `<petpooja account manager>`, onboarding team; sandbox outlet 5439 Burgonomics DEMO, mapping code `31z58ciw0h`).
 
 - Sandbox: 5 order scenarios were submitted, corrected twice (payload structure,
   totals incl. tax, GST liability, add-on/variation/group IDs). Ajay confirmed the
@@ -79,7 +78,7 @@ Drafts folder shows **5 drafts**, all created this session:
 
 | # | To | Subject | Purpose / open inputs for reviewer |
 |---|---|---|---|
-| 1 | malvi.vaghela@petpooja.com (Cc Ajay, Shivam, Jatan) | Re: Burgonomics [135148] … production setup: static IP 34.180.60.7 | Acknowledges 2 Dec answers (Bearer/all outlets, no callback IDs, sandbox approved); supplies the now-verified static IP for whitelisting; restates planned production endpoints; flags numeric outlet IDs still pending owner. **Before sending: confirm owner agrees to share the IP now; numeric IDs follow separately.** |
+| 1 | <petpooja onboarding team> (Cc <petpooja account manager>) | Re: Burgonomics [135148] … production setup: static IP 34.180.60.7 | Acknowledges 2 Dec answers (Bearer/all outlets, no callback IDs, sandbox approved); supplies the now-verified static IP for whitelisting; restates planned production endpoints; flags numeric outlet IDs still pending owner. **Before sending: confirm owner agrees to share the IP now; numeric IDs follow separately.** |
 | 2 | api.in@borzodelivery.com | Fourth follow-up: Production API access for Burgonomics | 4th chase after 1/7/26 Nov silence: production enablement on company cabinet, Callback Secret Key + callback types, Rajkot/Ayodhya coverage, prepaid billing, secure credential channel. |
 | 3 | hello@shadowfax.in (Cc website.queries@shadowfax.in) | Re: #VJSF-1005282 — business details for Hyperlocal onboarding | Supplies the details their ticket asked for (Panchtatva Foods, Ahmedabad 380015, city list, prepaid/no-cash model); asks for onboarding contact, staging token + client_code process, callback auth contract, IP-whitelist handling for GCP, rate card. **Verify `hello@` address before sending (thread shows display name "hello").** |
 | 4 | support@razorpay.com | Burgonomics … live KYC and production readiness | Asks for live-activation checklist/timeline, webhook event set, confirmation of the 2.36% blended-rate record, RazorpayX prerequisites. **Drop any Route linked-account ask before sending: Route is retired (2026-11-30). Verify address/dashboard route before sending; KYC itself is a company action.** |

@@ -19,7 +19,7 @@
    - Host 1:1 communication between Branch Managers and Brand Owners (Yash and Nehh).
    - Maximum 2 chat rooms per branch (`${branchId}_Yash` and `${branchId}_Nehh`).
    - Listen to `chats/{pairId}/messages` via Firestore `onSnapshot`.
-   - Dispatch background FCM push to `chat_{pairId}` topic on message send via `functions/src/modules/notifications/fcm.service.ts`.
+   - Dispatch background FCM push to the recipient's registered device tokens on message send via `functions/src/modules/notifications/fcm.service.ts` (no chat topic is published).
    - Support optional reference chips for linking specific `orderId` or `ticketId`.
    - Lean invariant: Zero typing indicators, zero presence tracking, zero read receipts.
 2. **Settings & Preferences**:

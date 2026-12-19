@@ -68,15 +68,17 @@ deferred, and the owner / next step. Nothing here is a secret; no tokens.
 - **Next step / owner:** Ops — correct the divergent row manually; add a
   dedicated parked-row metric/alert.
 
-## 6. Branch create is not gated on `active` flag
+## 6. Branch create gating on the `active` flag (RESOLVED 2026-12-19)
 
-- **Severity:** Process gap
-- **Impact:** Branch create is not gated — a brand client can create an outlet
-  already `active:true`.
-- **Why deferred:** Documented in the rule comment; needs an onboarding
-  decision (who may activate an outlet, and when).
-- **Next step / owner:** Product / brand ops — decide the onboarding flow,
-  then gate the rule.
+- **Status:** RESOLVED 2026-12-19. The original finding is kept for history.
+- **Original severity:** Process gap
+- **Original impact:** Branch create was not gated — a brand client could create
+  an outlet already `active:true`.
+- **Current rule:** `firestore.rules` branch create requires `isBrandOwner()`
+  plus `storeStatusMarkerAbsentOnCreate()` and `branchGateFieldsAbsentOnCreate()`
+  (and the secret-key denylist), so a new outlet cannot be born open/active;
+  activation goes through `POST /stores/setOperatingStatus`.
+- **Next step / owner:** None open. Re-scope only if the onboarding flow changes.
 
 ## 7. Customer app has no self-serve refund request
 

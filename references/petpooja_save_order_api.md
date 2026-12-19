@@ -190,7 +190,7 @@ authenticated successfully — no auth rejection at any point).
 | Probe | Result |
 |---|---|
 | `GET https://developerapi.petpooja.com/` (pre-whitelist) | HTTP 403 — IP-restricted dashboard |
-| `GET https://developerapi.petpooja.com/` (post-whitelist, from reserved IP `137.23.58.8`) | HTTP 200 |
+| `GET https://developerapi.petpooja.com/` (post-whitelist, from the then-reserved IP `137.23.58.8`; historical — current production egress is the static `34.180.60.7`) | HTTP 200 |
 | `POST developerapi.petpooja.com/V1/save_order` (+ 20 other path guesses) | **HTTP 404** — no API route exists on the dashboard host |
 | `POST 47pfzh5sf2…/V1/save_order` — **complete flat body per the official PDF** (all required fields incl. customer `name` + `address`) | `{"success":"0","message":"Invalid order relay payload "}` |
 | `POST 47pfzh5sf2…/V1/save_order` — flat + `udid`/`device_type` | `{"success":"0","message":"Invalid order relay payload "}` |
