@@ -1,5 +1,14 @@
 # Burgonomics — single source of truth: release status (2026-12-09)
 
+> **Dated snapshot (2026-12-09) — superseded where it conflicts with current evidence.**
+> Current truth: both iOS privacy manifests exist (Customer 11 / Partner 8 declared types),
+> zero `[TO BE SUPPLIED]` marks remain on the published legal pages, production has 1 test
+> phone number configured (2026-12-17), the mailbox item is operational (temporary
+> `support@burgonomics.com`, owner decision 2026-12-16), and a named Grievance
+> Officer/phone is NOT required (owner decision 2026-12-10). See
+> `client-handover/STORE_SUBMISSION_CHECKLIST.md` §0 and `STORE_SUBMISSION_GUIDE.md` §2/§4.
+> Lines below carrying `[superseded ...]` state the older asks; per-outlet FSSAI remains open.
+
 Labels: **[VERIFIED]** = checked with a live/read-only action today. **[DOCUMENTED]** = stated in repo docs, not re-verified today. **[UNVERIFIED]** = claimed somewhere but no test behind it.
 
 ## 1. What was actually tested (all on staging / emulator / TEST mode)
@@ -15,7 +24,7 @@ Labels: **[VERIFIED]** = checked with a live/read-only action today. **[DOCUMENT
 ## 2. Hard blockers for any store submission
 
 1. **[VERIFIED 2026-12-09; SUPERSEDED 2026-12-18]** Production backend was not fully deployed at that date. `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/health` → 404 platform HTML. Staging `/api/health` → 200. `burgonomics.web.app/api/health` returns SPA HTML with 200 — a false pass. **Current:** the old Petpooja-only `api` is deployed on production; the full API is not (`PRODUCTION_LAUNCH_INPUTS.md`, 2026-12-18).
-2. **[VERIFIED] Legal pages are not publishable.** Five `[TO BE SUPPLIED]` marks + banner live on `burgonomics.web.app/legal/{privacy,terms,grievance}` (grievance officer name/phone, per-outlet FSSAI). Store submission must wait.
+2. **[VERIFIED 2026-12-09; superseded 2026-12-18] Legal pages are not publishable.** Five `[TO BE SUPPLIED]` marks + banner live on `burgonomics.web.app/legal/{privacy,terms,grievance}` (grievance officer name/phone, per-outlet FSSAI). Store submission must wait. **[superseded 2026-12-18: the five marks were removed; per-outlet FSSAI remains the one open release-blocking owner item, and a named Grievance Officer/phone is NOT required (owner decision 2026-12-10) — see `client-handover/STORE_SUBMISSION_CHECKLIST.md` §0.]**
 3. **[VERIFIED] No signed iOS distribution build exists.** 0 runs of `ios-distribution.yml` in either repo. Available IPAs are unsigned, staging-configured, free-signed 7-day test builds with no push.
 4. **[VERIFIED] Universal links are broken.** AASA is a 37-byte placeholder or missing/SPA HTML across the declared hosts; `partner.burgonomics.com` does not resolve from this host.
 5. **[DOCUMENTED 2026-12-09; re-verify live]** Production admin counts are dated snapshots that conflict (0 `admins` rows on 2026-12-04; 1 brand owner seeded per 2026-12-08) — run a read-only check before seeding. `requireRole` needs a real `admins/{uid}` before functions/rules deploy. **[DOCUMENTED] 0 of 1568 prod products have `petpoojaItemId`**, so no KOT line can be emitted in production until mapped.
@@ -34,7 +43,7 @@ Labels: **[VERIFIED]** = checked with a live/read-only action today. **[DOCUMENT
 
 **Ours (no brand input):** seed first admin; deploy production functions/rules/indexes after preflights; rebuild signed AAB + APK from current heads with production config; re-run web E2E at current head; regenerate legal HTML once facts arrive; fix stale docs/webhook URLs; publish AASA with real TEAM_ID once Apple ID is supplied; enable Petpooja bridge in staging and re-test KOT; TTL/backups/data migrations.
 
-**Brand (the WhatsApp list):** Razorpay live keys/KYC; Petpooja keys/restIDs/item IDs; Apple signing + TestFlight; Play Console + signing key; Borzo + Shadowfax tokens/contracts; FSSAI per outlet. Plus: grievance officer name/phone, confirmation the support mailboxes are monitored, official support WhatsApp number, and a real test phone number for store review.
+**Brand (the WhatsApp list):** Razorpay live keys/KYC; Petpooja keys/restIDs/item IDs; Apple signing + TestFlight; Play Console + signing key; Borzo + Shadowfax tokens/contracts; FSSAI per outlet. Plus: grievance officer name/phone **[superseded 2026-12-18: NOT required, owner decision 2026-12-10]**, confirmation the support mailboxes are monitored **[operational via support@burgonomics.com, owner decision 2026-12-16]**, official support WhatsApp number, and a real test phone number for store review **[1 production test number configured 2026-12-17; physical-device app UI OTP sign-in still unverified]**.
 
 ## 5. Rule for future answers
 

@@ -10,7 +10,7 @@
 BURGONOMICS — FINAL iOS + ANDROID BUILD REQUIREMENTS
 
 Status: the partner (POS/KDS) production Android build is ready — version 1.0.1,
-versionCode 3, built 17 December 2026. The customer app's production Android
+versionCode 3, rebuilt 19 December 2026 from the final fix head. The customer app's production Android
 build is NOT ready yet: it needs the live Razorpay publishable key and your
 per-outlet FSSAI licence numbers before we can produce and upload a production
 customer build. The customer build we can show you today is a staging test

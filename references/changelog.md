@@ -93,7 +93,9 @@
   the FSSAI fact is closed.
 - **Store guide/privacy parity:** Partner-app Google Play Data Safety and Apple Privacy tables
   added separately from the Customer tables, grounded in
-  `burgonomics-partner/ios/App/App/PrivacyInfo.xcprivacy` (9 declared types, no analytics/ads/Photos),
+  `burgonomics-partner/ios/App/App/PrivacyInfo.xcprivacy` (9 declared types at the time;
+  the Partner manifest dropped Precise Location on 2026-12-17 -> 8, see
+  `STORE_SUBMISSION_GUIDE.md` §4; no analytics/ads/Photos),
   plus a root parity test.
 - **Legal URLs / release lanes:** actual shipping paths recorded
   (`https://burgonomics-7faa8.web.app/legal/<slug>`; production base pending `deploy-hosting` with

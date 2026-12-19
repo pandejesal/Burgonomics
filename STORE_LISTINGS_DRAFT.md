@@ -260,8 +260,9 @@ cannot drift.
   contact, order value).
 - **Data encrypted in transit?** Yes (HTTPS only).
 - **Deletion:** in-app **Profile → Settings → Delete account**, plus the email
-  route on the grievance page. Order invoices are retained 8 years per GST law,
-  then anonymised — say so, exactly as the privacy page does.
+  route on the grievance page. Order invoices are retained for 8 years under our
+  own retention policy (GST law requires at least 6 years from the due date for
+  the annual return), then anonymised — say so, exactly as the privacy page does.
 - **Location:** optional, only while using the app, for nearest-outlet and
   drop-off. The Android manifest declares coarse and fine location; the iOS
   Info.plist declares When-In-Use only (no Always) and the privacy manifest

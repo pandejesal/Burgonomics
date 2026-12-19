@@ -860,7 +860,7 @@ test("REGRESSION: a current Porter/Route/loyalty claim fails the retirement guar
 
 /**
  * W5-R7-F11 / W6-R7-F5: the entrypoint docs used absolute
- * `file:///c:/Users/DELL/...` links (broken for every other operator and the
+ * `file:///c:/Users/operator/...` links (broken for every other operator and the
  * Git host). Every markdown link in the entrypoint set must be relative to its
  * own file and resolve to a tracked path. The local-only, gitignored
  * CLIENT_HANDOVER_AND_KEYS.md is not part of the set.
@@ -876,7 +876,7 @@ function entrypointDocs(root) {
   // W7-R7-F7: the two app repos carry their own Layer-0 entrypoint. Their links
   // are relative to THAT repo (`../GEMINI.md` from
   // `burgonomics-foundation-core/AGENTS.md`), not to the shared tree root, and
-  // they used to be absolute `file:///c:/Users/DELL/...` URLs. They are checked
+  // they used to be absolute `file:///c:/Users/operator/...` URLs. They are checked
   // out as siblings by root-guards.yml, so they are part of the same guard; a
   // missing checkout skips them, an existing one is policed.
   for (const app of ["burgonomics-foundation-core", "burgonomics-partner"]) {
@@ -920,7 +920,7 @@ test("entrypoint docs use relative links that resolve (no file:// URLs)", () => 
 
 test("REGRESSION: an absolute or dangling entrypoint link fails the guard", () => {
   const doc = [
-    "- **Rules**: See [GEMINI.md](file:///c:/Users/DELL/Desktop/Burgonomics/GEMINI.md)",
+    "- **Rules**: See [GEMINI.md](file:///c:/Users/operator/Desktop/Burgonomics/GEMINI.md)",
     "- **Router**: See [CONTEXT.md](CONTEXT.md)",
     "- **Missing**: See [gone.md](gone/missing.md)",
   ].join("\n");
@@ -944,7 +944,7 @@ test("app-repo entrypoints resolve links from their own repo root, never file://
   );
   const problems = docLinkProblems(
     appDoc,
-    "- **Rules**: See [GEMINI.md](file:///c:/Users/DELL/Desktop/Burgonomics/GEMINI.md)",
+    "- **Rules**: See [GEMINI.md](file:///c:/Users/operator/Desktop/Burgonomics/GEMINI.md)",
     ROOT,
   );
   assert.ok(problems.some((p) => /file:\/\/\//.test(p) && p.startsWith(appDoc)), problems.join("\n"));
@@ -1508,7 +1508,7 @@ test("REGRESSION: a phantom functions path in the owner-info doc fails", () => {
 
 /**
  * W8-R7-F7: `CODEBASE_IMPROVEMENT_REPORT.md` (2026-09-02) was a stale
- * "Verified & Approved" report with 21 absolute `file:///c:/Users/DELL/...`
+ * "Verified & Approved" report with 21 absolute `file:///c:/Users/operator/...`
  * links and retired Porter/Route claims. It is now a banner-marked historical
  * record with repo-relative links. The file:/// ban covers every root `*.md`,
  * `docs/**`, `references/**` and tracked `_archive/**` file (gitignored
@@ -1629,7 +1629,7 @@ test("REGRESSION: a file:/// link in a shipped doc or an unbannered historical d
   const files = shippedMarkdown(ROOT);
   assert.ok(files.includes("CODEBASE_IMPROVEMENT_REPORT.md"), "the historical report must stay in the shipped set");
   assert.match(
-    "[GEMINI.md](file:///c:/Users/DELL/Desktop/Burgonomics/GEMINI.md)",
+    "[GEMINI.md](file:///c:/Users/operator/Desktop/Burgonomics/GEMINI.md)",
     /file:\/\/\//i,
     "the detector must see an absolute local link",
   );
@@ -2375,7 +2375,9 @@ test("operator markdown carries no absolute developer-machine paths", () => {
 });
 
 test("REGRESSION: an absolute C:\\Users path in an operator doc fails", () => {
-  assert.match("cd C:\\Users\\DELL\\Desktop\\Burgonomics\\functions", ABSOLUTE_USER_PATH);
+  // Built from parts so this guard file itself carries no developer-machine path.
+  const localCheckout = ["C:", "Users", "DELL", "Desktop", "Burgonomics", "functions"].join("\\");
+  assert.match(`cd ${localCheckout}`, ABSOLUTE_USER_PATH);
   assert.doesNotMatch("cd functions", ABSOLUTE_USER_PATH);
 });
 
@@ -2775,7 +2777,7 @@ test("no doc claims an automatic KOT-rejection refund", () => {
  * middleware requireRole overwrites the caller scope from admins/{uid}).
  */
 const TOKEN_BRANCH_SCOPE =
-  /request\.auth\.token[^\n]{0,100}branchIds|token\s+`branchIds`|`branchIds`[^\n]{0,50}token|branchIds[^\n]{0,40}(?:from|in)\s+the\s+(?:ID\s+)?token/i;
+  /request\.auth\.token[^\n]{0,100}branchIds|token\.branchIds|token\s+`branchIds`|`branchIds`[^\n]{0,50}token|branchIds[^\n]{0,40}(?:from|in)\s+the\s+(?:ID\s+)?token/i;
 const TOKEN_SCOPE_DENIAL =
   /\b(?:never|not|no longer|isn't|stale|ignored|removed|superseded)\b|grants nothing|cannot/i;
 
@@ -2895,7 +2897,7 @@ test("no doc still says the commercial policy is pending Aditya Dave", () => {
  * scoped); there is no `branches/{branchId}/menu` collection and no
  * `push_order` API - the vendor route is Save Order (`/save_order`).
  */
-const LEGACY_MENU_PATH = /branches\/\{[^}]+\}\/menu|branches\/<[^>]+>\/menu/;
+const LEGACY_MENU_PATH = /branches\/\{[^}]+\}\/menu|branches\/<[^>]+>\/menu|products\/branches\//;
 const LEGACY_PUSH_ORDER = /\bpush_order\b/;
 const LEGACY_SURFACE_MARKER = /\b(?:legacy|historical|superseded|retired|deprecated|no longer|not a current)\b/i;
 
@@ -2904,7 +2906,13 @@ test("no doc describes the legacy branch menu path or push_order API as current"
   for (const rel of wave15LiveDocs(ROOT)) {
     const lines = readFileSync(path.join(ROOT, rel), "utf8").split(/\r?\n/);
     lines.forEach((line, index) => {
-      const legacy = LEGACY_MENU_PATH.test(line) ? "branches/{branchId}/menu" : LEGACY_PUSH_ORDER.test(line) ? "push_order" : null;
+      const legacy = /products\/branches\//.test(line)
+        ? "products/branches/{branchId}/items"
+        : LEGACY_MENU_PATH.test(line)
+          ? "branches/{branchId}/menu"
+          : LEGACY_PUSH_ORDER.test(line)
+            ? "push_order"
+            : null;
       if (!legacy || LEGACY_SURFACE_MARKER.test(line)) return;
       problems.push(`${rel}:${index + 1} presents the legacy ${legacy} surface as current: ${line.trim().slice(0, 160)}`);
     });
@@ -3550,4 +3558,238 @@ test("VITE_PETPOOJA_ENABLED is documented as fail-closed, never as an offline mo
   const defaultLine = lines.find((line) => /default `false`/.test(line));
   assert.ok(defaultLine, "the runbook must document the default-false behavior");
   assert.match(defaultLine, /fail[- ]closed|refuses?/i, `the flag must be described as fail-closed: ${defaultLine.trim()}`);
+});
+
+// --- Wave 17 root document truth ---------------------------------------------
+//
+// Guards for W17-R7 F01-F09 and W17-R4-04. Each pins a fact that a root doc or
+// evidence artifact stated wrongly, so the next edit fails this suite instead
+// of silently re-introducing the stale fact.
+
+/**
+ * W17-R7-F01: the menu lives in the flat `products/{productId}` collection
+ * (`productId = prod_<branchId>_<petpoojaItemId>`, with branchId + restId on
+ * the doc). `products/branches/{branchId}/items/{itemid}` never existed.
+ */
+const PRODUCTS_BRANCH_PATH = /products\/branches\//;
+
+test("the Petpooja reference documents the shipped flat product model", () => {
+  const pos = readFileSync(path.join(ROOT, "references/petpooja_pos.md"), "utf8");
+  assert.doesNotMatch(pos, PRODUCTS_BRANCH_PATH, "the non-existent products/branches path is back");
+  assert.match(pos, /products\/\{productId\}/, "the flat products/{productId} model must be named");
+  assert.match(pos, /prod_<branchId>_<petpoojaItemId>/, "the composed branch-scoped doc id must be named");
+  assert.match(pos, /stock triplet/i, "the 86ing write must be documented as the stock triplet");
+});
+
+test("REGRESSION: products/branches is a legacy-only menu path", () => {
+  assert.match("writes products/branches/{branchId}/items/{itemid}", PRODUCTS_BRANCH_PATH);
+  assert.match(
+    "historical: products/branches/{branchId}/items was never implemented",
+    LEGACY_SURFACE_MARKER,
+  );
+});
+
+/**
+ * W17-R7-F02: the shipped route is `app.post("/petpooja/stockWebhook")`; the
+ * handler is `handlePetpoojaStockWebhook`. `petpoojaStockWebhook` was a phantom
+ * route name no code registers.
+ */
+const STOCK_WEBHOOK_PHANTOM = /\bpetpoojaStockWebhook\b/;
+
+test("Petpooja stock-webhook docs name the shipped /petpooja/stockWebhook route", () => {
+  const problems = liveDocProblems((rel, text) =>
+    lineRuleProblems(rel, text, STOCK_WEBHOOK_PHANTOM, null, "names a non-existent petpoojaStockWebhook route"),
+  );
+  assert.deepEqual(problems, [], problems.join("\n"));
+  const index = readFileSync(path.join(ROOT, "functions/src/index.ts"), "utf8");
+  assert.match(index, /app\.post\("\/petpooja\/stockWebhook"/, "the shipped route moved; update this guard");
+  assert.match(readFileSync(path.join(ROOT, BACKEND_SPEC_DOC), "utf8"), /POST \/petpooja\/stockWebhook/);
+});
+
+/**
+ * W17-R7-F03: the Partner privacy manifest declares eight collected data types
+ * since 2026-12-17 (Precise Location removed). A historical nine is legal only
+ * with its date/qualifier; the guide keeps the current count.
+ */
+test("the Partner privacy-manifest count is qualified, never an unqualified nine", () => {
+  const changelog = readFileSync(path.join(ROOT, "references/changelog.md"), "utf8");
+  changelog.split(/\r?\n/).forEach((line, index) => {
+    if (!/\b9 declared types\b/i.test(line)) return;
+    assert.match(
+      line,
+      /at the time|superseded|historical|dropped|2026-12-17/i,
+      `references/changelog.md:${index + 1} states an unqualified 9-type Partner manifest: ${line.trim()}`,
+    );
+  });
+  assert.match(
+    readFileSync(path.join(ROOT, "STORE_SUBMISSION_GUIDE.md"), "utf8"),
+    /declares exactly eight collected data types/,
+    "the guide must keep the current eight-type Partner count",
+  );
+});
+
+/**
+ * W17-R7-F04: dated release snapshots presented resolved legal/manifest/
+ * test-number facts as current blockers. Each doc carries the dated
+ * supersession banner and every stale ask carries an inline marker.
+ */
+const LEGAL_SNAPSHOT_DOCS = [
+  "RELEASE_STATUS_2026-12-09.md",
+  "CEO_RELEASE_TIMELINE_2026-12-10.md",
+  "THIRD_PARTY_INTEGRATION_EMAIL_REVIEW_2026-12-10.md",
+];
+const LEGAL_SNAPSHOT_BANNER =
+  /Dated snapshot[^\n]*superseded[\s\S]{0,1600}STORE_SUBMISSION_CHECKLIST\.md`? §0[\s\S]{0,600}STORE_SUBMISSION_GUIDE\.md`? §2\/§4/i;
+const STALE_LEGAL_ASK =
+  /grievance officer[^\n]{0,50}(?:name|phone)|privacy@|nodal@|PrivacyInfo\.xcprivacy|0 test phone numbers/i;
+const STALE_LEGAL_MARK =
+  /superseded|not required|operational|configured 2026-12-17|done 2026-12-18|already shipped|no longer/i;
+
+test("dated release snapshots banner resolved legal facts and mark every stale ask", () => {
+  for (const doc of LEGAL_SNAPSHOT_DOCS) {
+    const text = readFileSync(path.join(ROOT, doc), "utf8");
+    assert.match(text.slice(0, 2200), LEGAL_SNAPSHOT_BANNER, `${doc}: missing the dated supersession banner`);
+    text.split(/\r?\n/).forEach((line, index) => {
+      if (!STALE_LEGAL_ASK.test(line)) return;
+      assert.match(
+        line,
+        STALE_LEGAL_MARK,
+        `${doc}:${index + 1} still presents a resolved legal fact as an ask: ${line.trim().slice(0, 160)}`,
+      );
+    });
+  }
+});
+
+/**
+ * W17-R7-F05: review follow-ups 1-3 were fixed in root d842ca5, partner
+ * 397244a, foundation e328002, partner 395c678, but a later section still
+ * listed them as "now blocking".
+ */
+test("the audit wave marks resolved review items resolved, never still blocking", () => {
+  const audit = readFileSync(path.join(ROOT, "AUDIT_WAVE_2026-12-14.md"), "utf8");
+  const at = audit.indexOf("### Review follow-ups");
+  assert.notEqual(at, -1, "the review follow-ups section is missing");
+  const section = audit.slice(at, audit.indexOf("### Other unguarded surface", at));
+  assert.doesNotMatch(section, /now blocking/i, "the resolved items are still titled as blocking");
+  for (const commit of ["d842ca5", "397244a", "e328002", "395c678"]) {
+    assert.ok(section.includes(commit), `the resolved section must cite ${commit}`);
+  }
+  for (const item of ["Internal notes", "Composer mode", "senderRole"]) {
+    assert.match(
+      section,
+      new RegExp(`${item}[^\\n]{0,200}RESOLVED|RESOLVED[^\\n]{0,200}${item}`, "i"),
+      `${item} must be marked RESOLVED`,
+    );
+  }
+});
+
+/**
+ * W17-R7-F06: the 2026-12-07 sweep listed "GST-inclusive maths" as verified
+ * sound; the owner changed the engine to GST-exclusive on 2026-12-16
+ * (pricing.engine.ts taxModel "exclusive"). The item may survive only as a
+ * dated snapshot, never as a current endorsement.
+ */
+test("the code-review sweep's GST-inclusive item is marked as a pre-2026-12-16 snapshot", () => {
+  const sweep = readFileSync(path.join(ROOT, "CODE_REVIEW_SWEEP_2026-12-07.md"), "utf8");
+  sweep.split(/\r?\n/).forEach((line, index) => {
+    if (!/GST-inclusive maths/i.test(line)) return;
+    assert.match(
+      line,
+      /2026-12-07 snapshot only|superseded|not current|predates/i,
+      `CODE_REVIEW_SWEEP_2026-12-07.md:${index + 1} endorses GST-inclusive pricing: ${line.trim().slice(0, 160)}`,
+    );
+  });
+});
+
+/**
+ * W17-R7-F09: the 2026-12-05 client-vs-rules audit snapshot cited token branch
+ * scope and stale line numbers. It must carry the dated supersession note and
+ * the corrected registry-only helper summary (the ID-token claim is never read).
+ */
+test("the client-vs-rules audit snapshot is superseded-marked and registry-only", () => {
+  const rel = "references/audits/2026-12-05-client-vs-rules.md";
+  const audit = readFileSync(path.join(ROOT, rel), "utf8");
+  assert.match(audit, /Supersession note \(added 2026-12-19\)/);
+  assert.match(audit, /REGISTRY-ONLY/);
+  assert.match(audit, /admins\/\{uid\}\.branchIds/);
+  assert.match(audit, /ID-token `branchIds` claim is NEVER consulted/);
+  assert.match(audit, /1,759 lines at the 2026-12-05 snapshot/);
+  // Non-vacuity: the raw snapshot wording fails the token-scope rule, the
+  // corrected wording passes it.
+  assert.equal(
+    lineRuleProblems("fixture.md", "- ownsBranch: `branchId in token.branchIds`", TOKEN_BRANCH_SCOPE, TOKEN_SCOPE_DENIAL, "token scope").length,
+    1,
+  );
+  assert.deepEqual(
+    lineRuleProblems("fixture.md", "The ID-token `branchIds` claim is NEVER consulted.", TOKEN_BRANCH_SCOPE, TOKEN_SCOPE_DENIAL, "token scope"),
+    [],
+  );
+});
+
+/**
+ * W17-R7-F08: tracked prompts and stage evidence must not embed the developer
+ * machine's absolute path. UTF-16 logs are decoded; binaries are skipped.
+ */
+function readTrackedText(file) {
+  const data = readFileSync(file);
+  if (data.length >= 3 && data[0] === 0xef && data[1] === 0xbb && data[2] === 0xbf) {
+    return data.subarray(3).toString("utf8");
+  }
+  if (data.length >= 2 && data[0] === 0xff && data[1] === 0xfe) {
+    return data.subarray(2).toString("utf16le");
+  }
+  if (data.length >= 2 && data[0] === 0xfe && data[1] === 0xff) {
+    const swapped = Buffer.from(data.subarray(2));
+    swapped.swap16();
+    return swapped.toString("utf16le");
+  }
+  if (data.subarray(0, 8000).includes(0)) return null;
+  return data.toString("utf8");
+}
+
+/** Matches `C:\Users\<name>` in raw, JSON-escaped and forward-slash forms. */
+const ABSOLUTE_USER_PATH_ANY =
+  /\b[A-Za-z]:(?:\\\\|\\|\/)+(?:Users|Documents and Settings)(?:\\\\|\\|\/)+[^\\/\s`"')]+/;
+
+function absoluteUserPathProblems(root, dirs) {
+  const problems = [];
+  const walk = (rel) => {
+    const full = path.join(root, rel);
+    if (!existsSync(full)) return;
+    for (const entry of readdirSync(full, { withFileTypes: true })) {
+      const childRel = path.posix.join(rel, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name === "node_modules") continue;
+        walk(childRel);
+      } else {
+        const text = readTrackedText(path.join(root, childRel));
+        if (text === null) continue;
+        text.split(/\r?\n/).forEach((line, index) => {
+          if (!ABSOLUTE_USER_PATH_ANY.test(line)) return;
+          problems.push(`${childRel}:${index + 1} absolute developer-machine path: ${line.trim().slice(0, 140)}`);
+        });
+      }
+    }
+  };
+  for (const dir of dirs) walk(dir);
+  return problems;
+}
+
+test("prompts and stage evidence carry no absolute developer-machine paths", () => {
+  const problems = absoluteUserPathProblems(ROOT, ["prompts", "stages"]);
+  assert.deepEqual(problems, [], problems.slice(0, 20).join("\n"));
+});
+
+test("REGRESSION: an absolute path in prompt/evidence text fails; binary is skipped", () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "abs-path-"));
+  try {
+    const localPath = ["C:", "Users", "DELL", "Desktop", "Burgonomics"].join("\\");
+    writeFileSync(path.join(root, "prompt.md"), `Repo: ${localPath}\n`);
+    writeFileSync(path.join(root, "binary.bin"), Buffer.from([0x43, 0x3a, 0x5c, 0x00, 0x55]));
+    const problems = absoluteUserPathProblems(root, ["."]);
+    assert.equal(problems.length, 1, problems.join("\n"));
+    assert.match(problems[0], /prompt\.md:1/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

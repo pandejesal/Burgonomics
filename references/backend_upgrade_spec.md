@@ -258,8 +258,8 @@ refund. Razorpay Route transfer/reversal calls are not part of the live path
    - Maps categories, items, variant attributes, and add-on groups.
    - Updates the `products` collection with `petpoojaItemId`, `inStock`, `mrpPrice`, `lastPetpoojaSync`.
 
-2. **Instant Stock Out (86ing) Webhook (`petpoojaStockWebhook`)**:
-   - Petpooja calls `POST /petpoojaStockWebhook` when kitchen turns off an item/modifier.
+2. **Instant Stock Out (86ing) Webhook (`/petpooja/stockWebhook`)**:
+   - Petpooja calls `POST /petpooja/stockWebhook` when kitchen turns off an item/modifier.
    - Instantly updates the `products/{productId}` documents (`branchId` + `restId` scoped, joined by `petpoojaItemId`) to `inStock = false` and disables add-on modifiers.
    - Customer App receives instant Firestore `onSnapshot` update, disabling the "Add to Cart" button in real-time.
 
@@ -430,7 +430,7 @@ MOCK_SHADOWFAX_DISPATCH=false
 
 ### Stage 4: Petpooja POS Integration & Stock Hardening
 - [x] Implement Cloud Scheduler hourly `syncPetpoojaMenu` and on-demand sync endpoint.
-- [x] Implement `petpoojaStockWebhook` for instant 86ing (Out-of-Stock) item synchronization.
+- [x] Implement `/petpooja/stockWebhook` for instant 86ing (Out-of-Stock) item synchronization.
 - [x] Implement `pushOrderToPetpooja` upon payment confirmation with retry queue (1m, 5m, 30m).
 - [x] Implement `petpoojaWebhook` for real-time kitchen state transitions (`accepted`, `food_ready`, `cancelled`) and the staff-approved refund request park (no auto-refund).
 

@@ -214,7 +214,7 @@ provider-event timestamp; classify cancel causes before rebooking.
 - Razorpay HMAC over raw body, event-id idempotency, amount/currency/order
   binding, captured-payment claim, late-capture and refund caps.
 - Server-authoritative pricing: catalog prices, coupon authority, delivery
-  quote binding, GST-inclusive maths, single month-total rounding.
+  quote binding, GST-inclusive maths **[2026-12-07 snapshot only; superseded by the owner's 2026-12-16 GST model change to exclusive (`pricing.engine.ts`, taxModel `exclusive`) — never current pricing]**, single month-total rounding.
 - Firestore default deny; server-only order creation and money/status fields;
   `branch_secrets`/`admin_stores_private`; storage owner-only raster evidence
   with no overwrite/delete.

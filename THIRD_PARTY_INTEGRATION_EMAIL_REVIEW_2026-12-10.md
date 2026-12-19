@@ -1,5 +1,14 @@
 # Third-party integrations — mail review, drafts & finishable work (2026-12-10)
 
+> **Dated snapshot (2026-12-10) — superseded where it conflicts with current evidence.**
+> Current truth: both iOS privacy manifests exist (Customer 11 / Partner 8 declared types),
+> zero `[TO BE SUPPLIED]` marks remain on the published legal pages, production has 1 test
+> phone number configured (2026-12-17), the mailbox item is operational (temporary
+> `support@burgonomics.com`, owner decision 2026-12-16), and a named Grievance
+> Officer/phone is NOT required (owner decision 2026-12-10). See
+> `client-handover/STORE_SUBMISSION_CHECKLIST.md` §0 and `STORE_SUBMISSION_GUIDE.md` §2/§4.
+> Lines below carrying `[superseded ...]` state the older asks.
+
 Reference session: openCode `ses_dda52fb68ffe8q5bA4Z4vU1f7z` "Triple-verify release 20261128"
 (brief: `prompts/TRIPLE-VERIFY-RELEASE-20261128.md`). That session was verification-only
 (staging, no deploys, no secrets read). Its open code fixes are the current uncommitted
@@ -126,8 +135,10 @@ six functions files + changelog line on a `fix/…` branch per repo git policy).
    status is captured.
 5. **Porter:** CEO re-arm decision first (draft #5 stays unsent otherwise).
 6. **Apple/Google:** Developer Program + Play Console enrollments (web/KYC, owner);
-   no email thread exists. Legal facts (FSSAI per outlet, Grievance Officer
-   name/phone, monitored mailboxes) still block store submission
+   no email thread exists. The only legal fact still blocking store submission is
+   the per-outlet FSSAI licence **[superseded 2026-12-18: Grievance Officer name/phone
+   NOT required (owner decision 2026-12-10); mailbox item operational via
+   support@burgonomics.com (owner decision 2026-12-16)]**
    (`RELEASE_STATUS_2026-12-09.md` §2, `CEO_RELEASE_TIMELINE_2026-12-10.md` §4A).
 7. **[Dated 2026-12-10 snapshot; superseded 2026-12-18]** Production deploy of functions/rules/hosting (health was 404 on prod at that date, verified in release docs) before any production webhook registration. Current: the old Petpooja-only `api` is deployed; the full API is not (`PRODUCTION_LAUNCH_INPUTS.md`).
 

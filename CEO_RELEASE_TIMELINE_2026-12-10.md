@@ -1,6 +1,15 @@
 # Burgonomics — App Launch Timeline & Remaining Work
 ### For CEO meeting — 10 Dec 2026 (plain-language status, verified today)
 
+> **Dated snapshot (2026-12-10) — superseded where it conflicts with current evidence.**
+> Current truth: both iOS privacy manifests exist (Customer 11 / Partner 8 declared types),
+> zero `[TO BE SUPPLIED]` marks remain on the published legal pages, production has 1 test
+> phone number configured (2026-12-17), the mailbox item is operational (temporary
+> `support@burgonomics.com`, owner decision 2026-12-16), and a named Grievance
+> Officer/phone is NOT required (owner decision 2026-12-10). See
+> `client-handover/STORE_SUBMISSION_CHECKLIST.md` §0 and `STORE_SUBMISSION_GUIDE.md` §2/§4.
+> Lines below carrying `[superseded ...]` state the older asks.
+
 > How to read this: **[Verified today]** = I ran it / checked live today.
 > **[Documented]** = in repo release docs, not re-checked today.
 > Nothing below claims a store/vendor date that is not in our control.
@@ -46,11 +55,11 @@ on catalog-type collections).
    contract verification); Porter is retired/dormant in code unless deliberately re-armed.
 5. iPhone app cannot be submitted yet: no Apple Developer signing/TestFlight build exists;
    available IPAs are unsigned/free-signed (7-day) staging builds. No `GoogleService-Info.plist`
-   on disk for either app (CI must inject it), and no Apple `PrivacyInfo.xcprivacy` file in either app.
+   on disk for either app (CI must inject it), and no Apple `PrivacyInfo.xcprivacy` file in either app **[superseded 2026-12-18: both privacy manifests exist now (Customer 11 / Partner 8 declared types); the signing/TestFlight gap remains]**.
 6. Legal pages are blocked: live pages still show `[TO BE SUPPLIED]` (verified today on
    privacy/terms/grievance; refund policy is clean).
 7. Apple Universal Links (AASA) is a 37-byte placeholder (verified today); Android assetlinks is live.
-8. Reviewer/demo access for store review is not set up in production (0 test phone numbers in prod;
+8. Reviewer/demo access for store review is not set up in production (0 test phone numbers in prod **[superseded 2026-12-18: production has 1 test phone number configured 2026-12-17; physical-device app UI sign-in remains unverified]**;
    partner reviewer account existence unverified in docs).
 9. Existing release binaries are stale (Nov builds, pre-date early-Dec fixes). Final AAB/IPA
    must be rebuilt from current heads after production config is set.
@@ -76,10 +85,9 @@ A6. Shadowfax (decision needed): account-manager token + client_code + custom ca
     and a human contract check. Until verified, code deliberately keeps it OFF — do not promise
     Shadowfax at launch unless CEO wants to fund/chase this onboarding. Porter: only if CEO
     re-decides to use it (currently retired in code/specs).
-A7. Legal facts (3 missing + 1 to confirm, generated list in LEGAL-FACTS-NEEDED.md):
-    (i) FSSAI licence number PER live outlet; (ii) Grievance Officer full name (a person, not a title);
-    (iii) Grievance Officer monitored phone; (iv) confirm privacy@ / nodal@ / support@ mailboxes
-    exist and are monitored (send test email). Also confirm printed identity (PANCHTATVA FOODS
+A7. Legal facts **[superseded 2026-12-18: only per-outlet FSSAI remains open; see inline notes and `client-handover/STORE_SUBMISSION_CHECKLIST.md` §0]** (3 missing + 1 to confirm, generated list in LEGAL-FACTS-NEEDED.md):
+    (i) FSSAI licence number PER live outlet; (ii) Grievance Officer full name (a person, not a title) **[NOT required — owner decision 2026-12-10]**;
+    (iii) Grievance Officer monitored phone **[NOT required]**; (iv) mailboxes **[superseded 2026-12-18: privacy@ / nodal@ do not exist; the mailbox item is operational via the monitored support@burgonomics.com (owner decision 2026-12-16)]**. Also confirm printed identity (PANCHTATVA FOODS
     partnership; GSTIN 24ABHFP6677N1ZG; Ahmedabad address) against certificates — docs say GST REG-06 sourced.
 A8. People/ops confirmations: official support WhatsApp number (app currently uses a deck number
     +91 63576 80401 — confirm); one real test phone for live OTP SMS test + store-reviewer phone/code
@@ -103,7 +111,7 @@ B5. Register all webhooks in vendor dashboards with the PRODUCTION URLs (docs li
     URLs in old checklists — use cloudfunctions.net/api/... forms from PRODUCTION_LAUNCH_INPUTS.md).
 B6. App Check: register reCAPTCHA v3 key in Firebase console (CLI cannot create it), run in
     monitor mode ~1 week, then enforce.
-B7. Fix small code/store items found in audit: add PrivacyInfo.xcprivacy (both apps); partner
+B7. Fix small code/store items found in audit: add PrivacyInfo.xcprivacy (both apps) **[done 2026-12-18: both manifests exist (Customer 11 / Partner 8 types)]**; partner
     in-app account deletion UI (currently email-only instruction); version.properties bump process
     is in place (both at 1.0.0/1) — bump for each store upload; partner Settings shows stale
     'v2.4.0' text vs 1.0.0 — cosmetic fix; KDS quick-86 lacks duration/reason (Menu page has it);
@@ -152,7 +160,7 @@ B15. Customer features that are honest stubs/gaps (tell CEO plainly; none is fak
 
 ### C. Store submission (Apple/Google control the clock after we submit)
 C1. Play: create both listings, privacy/data-safety forms (copy prepared in STORE_SUBMISSION_GUIDE),
-    reviewer access (customer phone test number; partner branch_owner login — existence to verify),
+    reviewer access (customer phone test number **[1 production test number configured 2026-12-17; app UI OTP sign-in on a physical device still unverified]**; partner branch_owner login — existence to verify),
     upload AAB, closed testing if required, production rollout. Review time is Google's, not ours.
 C2. Apple: App Store Connect listing, privacy labels (confirm with account holder), TestFlight
     build processing, then Submit for Review. Review time is Apple's, not ours.
@@ -188,7 +196,7 @@ delivery at launch, or iPhone push on day 1 — until the named owner confirms e
 ## 6. Questions to ask in the meeting (leave with names + dates)
 1. Who owns Razorpay KYC this week? Petpooja account manager call — when?
 2. Apple Developer org account: who is enrolling, D-U-N-S in hand?
-3. Grievance Officer name + phone? FSSAI per outlet list? Mailboxes created/monitored?
+3. Grievance Officer name + phone? FSSAI per outlet list? Mailboxes created/monitored? **[superseded 2026-12-18: Grievance Officer name/phone NOT required (owner decision 2026-12-10); mailbox item operational via support@burgonomics.com; FSSAI per outlet still open]**
 4. Launch scope: Option 1, 2, or 3 above? Which outlets first?
 5. Delivery at launch: Borzo production yes/no? Shadowfax chase yes/no? In-house riders staffed?
 6. Confirm support WhatsApp/helpline numbers and reviewer test phone.

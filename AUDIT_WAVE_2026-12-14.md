@@ -203,18 +203,11 @@ branch-secret mapping.
 - Vendor ops notes: future menu updates must be triggered from the Petpooja admin portal for platform “Burgonomics”; new outlet onboarding goes to `integration@petpooja.com` with platform name + Petpooja outlet ID in the subject, coordinate API charges with Mahima Sali.
 - `functions:api` redeployed and live probes verified after the stock change (health 200, non-Petpooja 503, store-status 200, unauth 401, prod token accepted).
 
-### Review follow-ups that are now blocking
+### Review follow-ups from the wave (items 1-3 RESOLVED 2026-12-14)
 
-1. **Internal notes are UI-hidden, not customer-unreadable.** They are still
-   stored on the owner-readable `support_tickets` document
-   (`firestore.rules:1465-1471`). Move staff-only text to a staff-only
-   subcollection and keep only a text-free marker on the parent timeline.
-2. **Composer mode is sticky after send.** After an internal note, the next
-   message stays `internal` unless the operator re-clicks the tab. Reset to
-   `customer` on success and pin it with a test.
-3. **`senderRole` still falls back to the request body** when a verified caller
-   has no role (`tickets.service.ts:653-654`). Low impact today, but derive it
-   from the caller and never trust the body.
+1. **RESOLVED** (root `d842ca5`, partner `397244a`, foundation `e328002`, partner `395c678`) **Internal notes were UI-hidden, not customer-unreadable.** Staff-only text now lives in a staff-only subcollection with only a text-free marker on the parent timeline (see the fix log above).
+2. **RESOLVED** (same commits) **Composer mode was sticky after send.** The composer resets to `customer` on success and is pinned by a test.
+3. **RESOLVED** (same commits) **`senderRole` fell back to the request body** when a verified caller had no role. It is now derived from the caller and the body is never trusted.
 
 ### Other unguarded surface found
 

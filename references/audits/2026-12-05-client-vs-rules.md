@@ -1,8 +1,15 @@
 # Client-vs-Firestore Rules Audit (`AUDIT-CLIENT-RULES.md`)
 
 **Worktree:** `.swarm-worktrees/w-agy-audit2` (workspace-relative worktree)
-**Canonical Rules:** `firestore.rules` (1,759 lines; mirrors in `../../burgonomics-foundation-core/firestore.rules` and `../../burgonomics-partner/firestore.rules` verified byte-identical)  
+**Canonical Rules:** `firestore.rules` (1,759 lines at the 2026-12-05 snapshot; the current file is longer, so every line number below is stale — cite helper names, not line numbers; mirrors in `../../burgonomics-foundation-core/firestore.rules` and `../../burgonomics-partner/firestore.rules` verified byte-identical at the snapshot)
 **Client Sources Audited:** `../../burgonomics-foundation-core/src` (`core`) and `../../burgonomics-partner/src` (`partner`), non-test `.ts`/`.tsx` files
+
+> **Supersession note (added 2026-12-19).** This is a dated 2026-12-05 audit snapshot. Scope is now
+> REGISTRY-ONLY: `ownsBranch(branchId)`, `ownsBranchAsOwner(branchId)` and `regionalOrderRead(branchId)`
+> read `admins/{uid}.branchIds` (plus the legacy singular `admins/{uid}.branchId` on that same registry
+> row) and NEVER the ID-token `branchIds` claim — a token minted before a reassignment carries stale
+> scope for up to ~1h. The §1 helper summary below is corrected accordingly; findings are kept
+> verbatim as audit evidence.
 
 > **Settlement note (added 2026-12-06).** Findings below about `branch_monthly_fees`
 > describe the rules/client code as audited (legacy fee ledger), not the current
@@ -31,7 +38,7 @@ Helper roles in `firestore.rules`:
 - `isAdmin()` / `isBrandOwner()` (`firestore.rules:50-52, 81-83, 92-94`): `admins/{uid}.role in ['brand_owner', 'developer'] && staffActive()`.
 - `isStaff()` (`54-56, 88-90`): `['brand_owner', 'developer', 'support', 'regional_manager', 'branch_owner', 'branch_staff']` + `staffActive()`.
 - `isBranchOwner()` (`96-98`): `['branch_owner', 'branch_staff']` + `staffActive()`.
-- `ownsBranch(branchId)` (`105-112`): `isBrandOwner() || (isBranchOwner() && (admins.branchId == branchId || branchId in token.branchIds))`.
+- `ownsBranch(branchId)` **[corrected 2026-12-19; the 2026-12-05 snapshot read the ID token]**: `isBrandOwner() || (isBranchOwner() && registry scope)` where registry scope is `admins/{uid}.branchIds` or the legacy singular `admins/{uid}.branchId`. The ID-token `branchIds` claim is NEVER consulted (a stale token cannot grant scope).
 - `regionalOrderRead(branchId)` (`609-617`): `admins.role == 'regional_manager' && branchId in admins.branchIds && staffActive()`.
 
 | # | Collection / Subcollection | Rule Lines | Client Read | Client Write (`create` / `update` / `delete`) | Masks / `hasOnly` / Scope | Classification |

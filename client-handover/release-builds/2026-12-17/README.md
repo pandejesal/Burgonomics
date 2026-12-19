@@ -1,7 +1,14 @@
-# Android signed artifacts — 17 December 2026
+# Android signed artifacts — rebuilt 19 December 2026
 
 Partner production rebuild (versionCode `3`) from partner HEAD `774cb04` with the
-production web/native config. Signed with the repository release keystore; the
+production web/native config, rebuilt on **19 December 2026**. The folder label
+`2026-12-17` is historical: this folder is reused across waves and versionCode `3`
+has been rebuilt repeatedly, so the folder date is not the build date — the
+SHA-256 hashes below identify the binaries. Partner `774cb04` was committed on
+2026-12-19 (root provenance `fbc705f`, 2026-12-19), so a 17 December build date
+would predate its own source commit.
+
+Signed with the repository release keystore; the
 APK signing certificate SHA-256 matches the `assetlinks.json` fingerprint
 (`25:C9:63:BC:E4:6F:15:A4:0B:2D:D6:34:88:6F:83:25:BA:D4:34:32:8F:8C:CC:A7:83:68:73:62:8E:C3:CF:D7`).
 

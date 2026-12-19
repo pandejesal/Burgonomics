@@ -960,3 +960,71 @@ test("retired commercial facts are never presented as current", () => {
   );
 });
 
+/**
+ * W17-R7-F07: the listing said invoices are kept "8 years per GST law". The
+ * shipped legal copy says 8 years is OUR retention policy and GST law requires
+ * at least 6 years (72 months) from the due date for the annual return.
+ */
+test("the invoice-retention line states our policy and the GST minimum, never 'per GST law'", () => {
+  const listings = read(LISTINGS);
+  const at = listings.indexOf("Order invoices are retained");
+  assert.notEqual(at, -1, "the invoice-retention sentence is missing");
+  const sentence = listings.slice(at, at + 400).replace(/\s+/g, " ");
+  assert.doesNotMatch(sentence, /8 years per GST law|per GST law/i, "the 8-year period is presented as the statutory one");
+  assert.match(sentence, /own retention policy/i, "the 8-year period must be attributed to our own policy");
+  assert.match(sentence, /at least 6 years/i, "the GST statutory minimum must be stated");
+  assert.match(sentence, /anonymised/i, "the anonymisation step must stay");
+});
+
+/**
+ * W17-R4-04: the current partner artifacts were rebuilt on 19 December 2026
+ * from partner 774cb04 (committed 2026-12-19). The `2026-12-17/` folder label
+ * is historical (versionCode 3 was rebuilt repeatedly; SHA-256 is identity).
+ */
+const STALE_BUILD_DATE =
+  /(?:\bbuilt|\brebuilt|\bdated|artifacts? reviewed)[^\n]{0,80}\b17 December 2026\b|2026-12-17[^\n]{0,40}\bsigned local build\b/i;
+const FOLDER_LABEL_NOTE = /folder|historical|label/i;
+
+test("client-handover never dates the current partner artifacts 17 December 2026", () => {
+  const readme = read(path.join("client-handover", "release-builds", "2026-12-17", "README.md"));
+  assert.match(readme, /rebuilt 19 December 2026/i, "the current build date must be 19 December 2026");
+  assert.match(readme, /774cb04/, "the source commit must stay pinned");
+  assert.match(
+    readme,
+    /folder label[\s\S]{0,160}historical|historical[\s\S]{0,160}folder label/i,
+    "the folder-label history must be explained",
+  );
+  for (const hash of [
+    "bb00bb39977e6e5c5b318da1339dd59e5d6f53e792bdda7e4c7ac7e247fb5e34",
+    "93cbdeec4951a2a017b5c213223f43cc1b70f59d8610560f7667e13b5fc6a6d0",
+  ]) {
+    assert.ok(readme.includes(hash), `the README must keep the pinned SHA-256 ${hash}`);
+  }
+  assert.match(readme, /27,960,381 bytes/);
+  assert.match(readme, /28,408,019 bytes/);
+
+  const files = [];
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const child = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(child);
+      else if (entry.name.endsWith(".md")) files.push(child);
+    }
+  };
+  walk(path.join(ROOT, "client-handover"));
+  assert.ok(files.length >= 5, "expected the client-handover markdown set");
+  const problems = [];
+  for (const file of files) {
+    fs.readFileSync(file, "utf8")
+      .split(/\r?\n/)
+      .forEach((line, index) => {
+        if (!STALE_BUILD_DATE.test(line)) return;
+        if (FOLDER_LABEL_NOTE.test(line)) return;
+        problems.push(
+          `${path.relative(ROOT, file)}:${index + 1} dates the current artifacts before their source commit: ${line.trim().slice(0, 160)}`,
+        );
+      });
+  }
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
