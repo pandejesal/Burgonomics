@@ -1,8 +1,7 @@
-To: Ajay Solanki <ajay.solanki@petpooja.com>; Shivam Tiwari <shivam.tiwari1@petpooja.com>;
-    Jatan Vala <jatan.vala@petpooja.com>; Malvi Vaghela <malvi.vaghela@petpooja.com>
+To: Petpooja onboarding <support@petpooja.com>
 Subject: Re: Burgonomics [135148] — Sandbox test cases resubmitted with corrected totals
 
-Hi Ajay, Shivam,
+Hi team,
 
 Thank you for the 28 October corrections. All three are now applied in the
 payload builder:

@@ -978,7 +978,7 @@ test("the invoice-retention line states our policy and the GST minimum, never 'p
 
 /**
  * W17-R4-04: the current partner artifacts were rebuilt on 19 December 2026
- * from partner 774cb04 (committed 2026-12-19). The `2026-12-17/` folder label
+ * from partner fd5744e (committed 2026-12-19). The `2026-12-17/` folder label
  * is historical (versionCode 3 was rebuilt repeatedly; SHA-256 is identity).
  */
 const STALE_BUILD_DATE =
@@ -1028,3 +1028,28 @@ test("client-handover never dates the current partner artifacts 17 December 2026
   assert.deepEqual(problems, [], problems.join("\n"));
 });
 
+/**
+ * W18-R4-04: FINAL_WHATSAPP_MESSAGE.md said "Status as of 2026-12-18" while its
+ * paste block said the partner build was rebuilt 19 December 2026. A status
+ * date may never predate the artifact it describes.
+ */
+function statusBeforeRebuildProblems(text) {
+  const status = /Status as of (\d{4}-\d{2}-\d{2})/.exec(text)?.[1];
+  const rebuilt = /rebuilt (\d{1,2}) December (\d{4})/.exec(text);
+  if (!status || !rebuilt) return [];
+  const rebuildDate = `${rebuilt[2]}-12-${rebuilt[1].padStart(2, "0")}`;
+  if (status >= rebuildDate) return [];
+  return [`status date ${status} predates the ${rebuildDate} rebuild`];
+}
+
+test("client-handover never dates the partner status before its rebuild", () => {
+  const message = read(path.join("client-handover", "FINAL_WHATSAPP_MESSAGE.md"));
+  assert.match(message, /Status as of \d{4}-\d{2}-\d{2}/, "the status date must stay stated");
+  assert.match(message, /rebuilt \d{1,2} December \d{4}/, "the rebuild date must stay stated");
+  assert.deepEqual(statusBeforeRebuildProblems(message), []);
+  assert.equal(
+    statusBeforeRebuildProblems(message.replace(/Status as of \d{4}-\d{2}-\d{2}/, "Status as of 2026-12-18")).length,
+    1,
+    "a status date earlier than the rebuild must be rejected",
+  );
+});

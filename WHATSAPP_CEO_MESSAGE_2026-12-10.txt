@@ -1,3 +1,5 @@
+SUPERSEDED (2026-12-18) — do not send. This 2026-12-10 draft predates later owner decisions and the production API deploy; stale asks are marked [superseded] inline. Current state: PRODUCTION_HANDOFF.md and PRODUCTION_LAUNCH_INPUTS.md.
+
 Hi, sharing the Burgonomics launch status before our meeting — plain summary below, full detail attached in the report file.
 
 WHAT'S READY
@@ -6,12 +8,12 @@ WHAT'S READY
 • No fake/demo shortcuts in the production build: test-mode tricks are locked out of release builds.
 
 WHAT'S NOT LIVE YET (honest gap)
-• Production server is not deployed yet (staging works, production doesn't — verified today).
+• Production server is not deployed yet (staging works, production doesn't — verified today). [superseded 2026-12-18: the production API is deployed (Petpooja-only scope); the full API is not.]
 • Live payments need Razorpay live KYC (company documents). Only test payments proven so far.
 • Kitchen printing (Petpooja) needs live outlet codes + item codes from our Petpooja account, then a real outlet test.
 • Delivery partners: Borzo is test-ready (needs production activation), Shadowfax needs a contract/token (currently kept OFF on purpose), Porter is currently retired.
 • iPhone app needs Apple Developer account + signing (TestFlight) — not done yet. Android is closer (signing ready, needs final rebuild).
-• Legal pages need 3 company facts: FSSAI number per outlet, Grievance Officer name + phone, and confirmation that support mailboxes are monitored.
+• Legal pages need 3 company facts: FSSAI number per outlet, Grievance Officer name + phone, and confirmation that support mailboxes are monitored. [superseded: a named Grievance Officer/phone is not required (owner decision 2026-12-10); support@burgonomics.com is the temporary monitored mailbox (owner decision 2026-12-16). FSSAI per outlet is still needed.]
 
 TIMELINE — realistic view
 • Engineering finishing work after company inputs arrive: about 1 week (deploy production, map Petpooja codes, rebuild apps, test on a real phone, submit listings).
@@ -22,7 +24,7 @@ FOR THE CEO MEETING — decisions needed from you
 1. Launch scope: full (payments+POS+delivery live) OR software-first OR closed pilot for 1–2 outlets?
 2. Who owns Razorpay KYC this week? Who calls Petpooja account manager?
 3. Apple Developer enrollment — who is handling it (needs D-U-N-S)?
-4. Grievance Officer name/phone + FSSAI per outlet + confirm support@ / privacy@ mailboxes work.
+4. Grievance Officer name/phone + FSSAI per outlet + confirm support@ / privacy@ mailboxes work. [superseded: officer/phone not required (2026-12-10); only support@burgonomics.com exists (2026-12-16) — no privacy@ mailbox. FSSAI per outlet is still needed.]
 5. Confirm official support helpline/WhatsApp number and a test phone number for OTP/store review.
 6. Delivery at launch: Borzo production yes/no? Shadowfax chase yes/no?
 

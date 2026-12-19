@@ -104,9 +104,14 @@ Akshar Chowk: ___ | Motera: ___ | other outlets: ___
   `.env` only) + per-store `petpoojaRestId` + `VITE_PETPOOJA_ENABLED=true`.
   `.env.example`
   Done: ___
-- [ ] **E4. Push/FCM** — VAPID public key + enable flag (in scope?).
+- [ ] **E4. Push/FCM** — native push (APNs/FCM) is driven by the platform and
+  device registration, not by an env switch: `VITE_FCM_ENABLED` is legacy and
+  read by NO code (setting it cannot enable push). Web push (browser
+  notifications) is the only consumer of a VAPID key
+  (`VITE_PUSH_VAPID_PUBLIC_KEY` customer / `VITE_FCM_VAPID_KEY` partner) and is
+  optional; supply the key only if web push is in scope.
   `.env.example`
-  Done: ___
+  VAPID key / web-push decision: ___
 - [ ] **E5. reCAPTCHA / App Check** — site key (web), Play Integrity / App Attest
   (native).
   `.env.example`

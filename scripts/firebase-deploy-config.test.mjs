@@ -9,7 +9,7 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -3308,6 +3308,59 @@ test("REGRESSION: a named vendor mailbox fails, a generic company mailbox passes
 });
 
 /**
+ * W18-R7-F04: stage evidence is not exempt from the role-alias rule. The
+ * Petpooja round-3 reply listed four named vendor mailboxes in its To: header,
+ * so the tracked stage text evidence is scanned with the same detector.
+ */
+const STAGE_TEXT_EVIDENCE = /\.(?:md|txt|json|jsonl|html|eml)$/i;
+const STAGE_EVIDENCE_MAX_BYTES = 5 * 1024 * 1024;
+
+test("stage evidence carries no named vendor personal mailbox", () => {
+  const problems = [];
+  let scanned = 0;
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      if (!STAGE_TEXT_EVIDENCE.test(entry.name) || statSync(full).size > STAGE_EVIDENCE_MAX_BYTES) continue;
+      scanned += 1;
+      problems.push(
+        ...personalVendorEmailProblems(
+          path.relative(ROOT, full).replace(/\\/g, "/"),
+          readFileSync(full, "utf8"),
+        ),
+      );
+    }
+  };
+  walk(path.join(ROOT, "stages"));
+  assert.ok(scanned >= 300, `expected the stage text evidence set, scanned ${scanned}`);
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+/**
+ * W18-R4-08: `VITE_FCM_ENABLED` is read by no src code (the partner
+ * `.env.example` marks it LEGACY / NO CODE); only `VITE_PUSH_ENABLED` is a real
+ * customer kill-switch. An owner doc must never ask for the dead switch.
+ */
+test("owner docs never ask for the no-code VITE_FCM_ENABLED push switch", () => {
+  for (const doc of ["client-handover/OWNER_INFO_NEEDED.md", "STORE_SUBMISSION_GUIDE.md"]) {
+    const text = readFileSync(path.join(ROOT, doc), "utf8");
+    assert.doesNotMatch(text, /enable flag \(in scope\?\)/i, `${doc}: the no-code enable-flag ask is back`);
+    text.split(/\r?\n/).forEach((line, index) => {
+      if (!/VITE_FCM_ENABLED/.test(line)) return;
+      assert.match(
+        line,
+        /legacy|no code|read by NO code|cannot enable/i,
+        `${doc}:${index + 1} presents VITE_FCM_ENABLED as a working switch: ${line.trim().slice(0, 160)}`,
+      );
+    });
+  }
+});
+
+/**
  * W15-R4-07 / W16-R7-F03: MOBILE_PRODUCTION_ENV placement is one fact stated
  * the same way everywhere: the root Android signed lane reads it from the root
  * android-release-* environments, the partner repo stores no such secret, and
@@ -3681,6 +3734,45 @@ test("the audit wave marks resolved review items resolved, never still blocking"
       `${item} must be marked RESOLVED`,
     );
   }
+});
+
+/**
+ * W18-R7-F02: the "Other unguarded surface" note still said the support route
+ * was "Not fixed yet" although the fix log records the cached-order auth gate
+ * as shipped (foundation 8f130a6) and support.tsx gates on the authenticated
+ * selectors.
+ */
+test("the audit wave names the shipped support auth fix instead of 'Not fixed yet'", () => {
+  const audit = readFileSync(path.join(ROOT, "AUDIT_WAVE_2026-12-14.md"), "utf8");
+  assert.doesNotMatch(audit, /Not fixed yet/i, "a resolved item is still marked 'Not fixed yet'");
+  const at = audit.indexOf("### Other unguarded surface");
+  assert.notEqual(at, -1, "the other-unguarded-surface section is missing");
+  const section = audit.slice(at);
+  assert.match(
+    section,
+    /8f130a6[\s\S]{0,240}support\.tsx|support\.tsx[\s\S]{0,240}8f130a6/i,
+    "the support item must cite foundation 8f130a6",
+  );
+});
+
+/**
+ * W18-R7-F03: the 2026-12-10 WhatsApp CEO draft is paste-ready. Its stale asks
+ * are resolved: a named Grievance Officer/phone is not required (owner decision
+ * 2026-12-10), support@burgonomics.com is the temporary monitored mailbox
+ * (2026-12-16), and the production API is deployed (2026-12-18).
+ */
+test("the 10 Dec WhatsApp CEO draft opens superseded and marks every stale ask", () => {
+  const rel = "WHATSAPP_CEO_MESSAGE_2026-12-10.txt";
+  const text = readFileSync(path.join(ROOT, rel), "utf8");
+  assert.match(text.slice(0, 200), /^SUPERSEDED \(2026-12-18\)/, `${rel}: missing the supersession header`);
+  text.split(/\r?\n/).forEach((line, index) => {
+    if (!/Grievance Officer|support@|privacy@|Production server is not deployed/i.test(line)) return;
+    assert.match(
+      line,
+      /superseded/i,
+      `${rel}:${index + 1} presents a superseded ask as current: ${line.trim().slice(0, 160)}`,
+    );
+  });
 });
 
 /**

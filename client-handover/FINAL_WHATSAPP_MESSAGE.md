@@ -1,7 +1,7 @@
 # Burgonomics — FINAL WhatsApp message (ready to paste)
 
 > Paste the block below into the Burgonomics group. Client-facing only.
-> Status as of 2026-12-18. The partner production build is ready; the customer
+> Status as of 2026-12-19. The partner production build is ready; the customer
 > production build is still blocked on the live Razorpay publishable key and the
 > per-outlet FSSAI licences, so no production customer artifact exists yet.
 

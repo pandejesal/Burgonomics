@@ -497,7 +497,7 @@ only to `burgonomics-prod`.
   | `VITE_FCM_VAPID_KEY` (partner `.env`) | web-push only — Android device FCM does **not** need it |
 
 ### 8.2 Client integration flags (both apps' `.env`, gitignored)
-- Partner: `VITE_PETPOOJA_ENABLED=true`, `VITE_FCM_ENABLED=true` (were `false`); `VITE_FCM_VAPID_KEY` intentionally left empty (§8.1).
+- Partner: `VITE_PETPOOJA_ENABLED=true`, `VITE_FCM_ENABLED=true` (were `false`; `VITE_FCM_ENABLED` is legacy and read by NO code — it does not enable push); `VITE_FCM_VAPID_KEY` intentionally left empty (§8.1).
 - Customer: file had **no** flag entries — added `VITE_PETPOOJA_ENABLED=true` + `VITE_PUSH_ENABLED=true` (customer has no FCM flag; sole push gate is `VITE_PUSH_ENABLED`, `core/config/env.ts:86`).
 - Flag flips are **build-time**: gates below prove the flag-gated chunks compile & emit (Petpooja admin pages, push/firebase chunks).
 

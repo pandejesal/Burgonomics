@@ -211,6 +211,7 @@ branch-secret mapping.
 
 ### Other unguarded surface found
 
-- `burgonomics-foundation-core/src/routes/support.tsx` reads the orders store
-  with no `ProtectedRoute`, so the ticket form can list a previous session's
-  cached orders. Not fixed yet.
+- **RESOLVED 2026-12-14** (foundation `8f130a6`; see the fix log row
+  "Support route cached-order auth gate") `burgonomics-foundation-core/src/routes/support.tsx`
+  now gates the support route on `selectIsAuthenticated`, so the ticket form can
+  no longer list a previous session's cached orders.
