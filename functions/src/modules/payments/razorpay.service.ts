@@ -22,6 +22,7 @@ import {
   clearPaymentVerificationInFlight,
 } from "../orders/paymentGate";
 import { COMPLETED_STATUS_CODES } from "../orders/orderStatus";
+import { isOrderOwnedByCanonicalUid } from "../orders/orderOwnership";
 import { calculateOrderPricing, assertCatalogLinesSellable, CalculateOrderPricingInput } from "./pricing.engine";
 // Coupon redemption is atomic with the order: reserved in the pricing-stamp
 // transaction below, committed when the payment is confirmed, released on
@@ -2230,11 +2231,13 @@ export interface VerifyPaymentParams {
  *    -> internal orderId -> server-priced amount. Without an intent, a
  *    missing order doc is still a 404 ghost refusal (never resurrected).
  *  - the response payload (order object, delivery OTP, transfer receipt) is
- *    returned ONLY to the order's owner: the authenticated caller whose uid
- *    matches the order's customerId/userId, or an unauthenticated guest whose
- *    matching intent carries no registered customer. Everyone else gets
- *    `{ ok: true }` with no order data. `caller === undefined` means a
- *    trusted internal call (scheduler/tests — same convention as StaffCaller).
+ *    returned ONLY to the order's owner: the authenticated caller the
+ *    canonical ownership resolver (orderOwnership.ts) names as owner
+ *    (`customerId`, with `userId` a legacy fallback only while `customerId`
+ *    is absent), or an unauthenticated guest whose matching intent carries no
+ *    registered customer. Everyone else gets `{ ok: true }` with no order
+ *    data. `caller === undefined` means a trusted internal call
+ *    (scheduler/tests — same convention as StaffCaller).
  */
 export async function verifyPayment(
   params: VerifyPaymentParams,
@@ -2831,9 +2834,16 @@ export async function verifyPayment(
   if (caller === undefined) {
     owned = true;
   } else if (caller?.uid) {
-    owned =
-      (orderData as any).customerId === caller.uid ||
-      (orderData as any).userId === caller.uid;
+    // W23-R5-F1: ONE canonical ownership rule, shared with firestore.rules
+    // (`orderBelongsToCaller`) and the other customer surfaces via
+    // orderOwnership.ts. `customerId` owns the order; `userId` is a legacy
+    // fallback ONLY while `customerId` is absent. The old OR of aliases let
+    // the stale `userId` of {customerId:A, userId:B} read A's pricing and
+    // delivery OTP after a valid signature. The canonical account still reads
+    // its own order when a stale alias disagrees, and a stamped guest
+    // migration ({originalCustomerId === userId}) changes nothing for the
+    // permanent owner; the anonymous source alias is never an owner.
+    owned = isOrderOwnedByCanonicalUid(orderData, caller.uid);
   } else {
     // Unauthenticated guest: only a matching guest intent (same internal
     // order, no registered customer on it) proves this verify belongs to

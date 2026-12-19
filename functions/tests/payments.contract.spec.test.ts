@@ -333,6 +333,91 @@ describe("PAYMENTS_CONTRACT_SPEC server regressions (findings 1-3)", () => {
       expect(res).toEqual({ ok: true });
     });
 
+    // W23-R5-F1: ownership is the canonical resolver (orderOwnership.ts /
+    // firestore.rules orderBelongsToCaller), not an OR over the two aliases.
+    const seedDisagreeingOrder = () => {
+      // customerId=A is canonical; userId=B is a STALE alias.
+      savedDocs["orders/ord_own"] = {
+        id: "ord_own",
+        branchId: "branch_c1",
+        customerId: "cust_owner",
+        userId: "cust_stale_alias",
+        orderType: "delivery",
+        pricing: { grandTotal: 100, split: { branchTransferPaise: 9000 } },
+      };
+    };
+
+    it("refuses the STALE userId alias of a disagreeing order (W23-R5-F1)", async () => {
+      seedDisagreeingOrder();
+      seedIntentFor("alias", "ord_own");
+      const res = await verifyPayment(body("alias"), { uid: "cust_stale_alias" });
+      // Same contract as any non-owner: verified, but no order summary, no
+      // pricing and no delivery OTP.
+      expect(res).toEqual({ ok: true });
+    });
+
+    it("keeps the CANONICAL customerId owner of a disagreeing order (W23-R5-F1)", async () => {
+      seedDisagreeingOrder();
+      seedIntentFor("canonical", "ord_own");
+      const res = await verifyPayment(body("canonical"), { uid: "cust_owner" });
+      expect(res.ok).toBe(true);
+      expect((res as any).order).toMatchObject({ id: "ord_own", customerId: "cust_owner" });
+      expect((res as any).deliveryOtp).toMatch(/^\d{4}$/);
+    });
+
+    it("keeps a legacy userId-only order owned (customerId absent)", async () => {
+      // The resolver's documented fallback: userId owns ONLY while customerId
+      // is absent.
+      savedDocs["orders/ord_own"] = {
+        id: "ord_own",
+        branchId: "branch_c1",
+        userId: "cust_legacy",
+        orderType: "delivery",
+        pricing: { grandTotal: 100, split: { branchTransferPaise: 9000 } },
+      };
+      seedIntentFor("legacy", "ord_own");
+      const res = await verifyPayment(body("legacy"), { uid: "cust_legacy" });
+      expect(res.ok).toBe(true);
+      expect((res as any).order?.id).toBe("ord_own");
+      expect((res as any).deliveryOtp).toMatch(/^\d{4}$/);
+    });
+
+    it("keeps the guest-migration stamp paired with the PERMANENT owner (W23-R5-F1)", async () => {
+      // guestMigration rewrites customerId to the permanent uid, leaves userId
+      // on the anonymous source uid and stamps that uid in originalCustomerId.
+      savedDocs["orders/ord_own"] = {
+        id: "ord_own",
+        branchId: "branch_c1",
+        customerId: "cust_permanent",
+        userId: "cust_anon_source",
+        originalCustomerId: "cust_anon_source",
+        orderType: "delivery",
+        pricing: { grandTotal: 100, split: { branchTransferPaise: 9000 } },
+      };
+      seedIntentFor("migrated", "ord_own");
+      const res = await verifyPayment(body("migrated"), { uid: "cust_permanent" });
+      expect(res.ok).toBe(true);
+      expect((res as any).order?.id).toBe("ord_own");
+      expect((res as any).deliveryOtp).toMatch(/^\d{4}$/);
+    });
+
+    it("the stamped anonymous SOURCE alias of a migrated order is not an owner (W23-R5-F1)", async () => {
+      // The stamp proves the pairing is legitimate; it never promotes the
+      // anonymous source to owner (same policy as rating/cancel W7-R5-F6).
+      savedDocs["orders/ord_own"] = {
+        id: "ord_own",
+        branchId: "branch_c1",
+        customerId: "cust_permanent",
+        userId: "cust_anon_source",
+        originalCustomerId: "cust_anon_source",
+        orderType: "delivery",
+        pricing: { grandTotal: 100, split: { branchTransferPaise: 9000 } },
+      };
+      seedIntentFor("anon_alias", "ord_own");
+      const res = await verifyPayment(body("anon_alias"), { uid: "cust_anon_source" });
+      expect(res).toEqual({ ok: true });
+    });
+
     it("unauthenticated guest gets only { ok: true } for a registered customer's order", async () => {
       seedOrder("ord_own", "cust_owner");
       seedIntentFor("guest", "ord_own");
