@@ -514,3 +514,98 @@ describe("no-transaction stores fail closed", () => {
     expect(savedDocs["orders/ord_notx_exhausted"].kotSyncFailed).toBeUndefined();
   });
 });
+
+/**
+ * W17-R6-01 (P3): the terminal-retirement recheck used to read
+ * `petpoojaStatus` ONLY, while the mirror sweep feeds it rows that may carry
+ * `petpoojaSyncStatus` alone. Such a row was collected every tick and skipped
+ * forever inside the transaction (never retired, never paged, and its 100-row
+ * cap could starve genuine retirements). The recheck now uses the same
+ * canonical-non-empty-wins-else-mirror rule as the claim/dead-letter lanes.
+ */
+describe("terminal retirement recheck uses the effective status spelling", () => {
+  it("retires a mirror-only terminal row to not_applicable and leaves nothing for the next tick", async () => {
+    savedDocs["orders/ord_mirror_terminal_retire"] = {
+      id: "ord_mirror_terminal_retire",
+      branchId: "branch_scheduler_fu",
+      status: "cancelled",
+      // ONLY the mirror spelling: no petpoojaStatus, no createdAt, no
+      // recorded acceptance. Reachable solely through the mirror sweep.
+      petpoojaSyncStatus: "pending_retry",
+      petpoojaRetryCount: 0,
+      petpoojaClaimedAt: fakeNow - 30 * MINUTE,
+    };
+
+    const tick = await frozenTick();
+
+    expect(vi.mocked(pushOrderToPetpooja)).not.toHaveBeenCalled();
+    expect(vi.mocked(dispatchFCM)).not.toHaveBeenCalled();
+    const doc = savedDocs["orders/ord_mirror_terminal_retire"];
+    expect(doc.petpoojaStatus).toBe("not_applicable");
+    expect(doc.petpoojaSyncStatus).toBe("not_applicable");
+    expect(doc.petpoojaClaimedAt).toBeNull();
+    expect(doc.petpoojaPushClaimedAt).toBeNull();
+    expect(doc.petpoojaNextRetryAtMs).toBeNull();
+    expect(doc.kotSyncFailed).toBeUndefined();
+    expect(tick).toEqual({ retriedCount: 0, failedCount: 0 });
+
+    // Next tick: the row left both spellings, so no lane collects it again.
+    const afterFirstTick = savedDocs["orders/ord_mirror_terminal_retire"];
+    const txCallsAfterFirst = hooks.txCalls;
+    await frozenTick();
+    expect(hooks.txCalls).toBe(txCallsAfterFirst);
+    expect(savedDocs["orders/ord_mirror_terminal_retire"]).toBe(afterFirstTick);
+  });
+
+  it("still skips retirement when the canonical status moved off pending_retry", async () => {
+    seedDue("ord_terminal_canonical_moved", {
+      status: "cancelled",
+      petpoojaStatus: "pending_retry",
+      petpoojaSyncStatus: "pending_retry",
+      petpoojaRetryCount: 0,
+    });
+    // A racer settles the canonical spelling between the scan and the
+    // retirement transaction; the stale mirror still says pending_retry.
+    hooks.mutateBeforeTxCall.set(1, (docs) => {
+      docs["orders/ord_terminal_canonical_moved"].petpoojaStatus = "synced";
+    });
+
+    await frozenTick();
+
+    expect(vi.mocked(pushOrderToPetpooja)).not.toHaveBeenCalled();
+    expect(vi.mocked(dispatchFCM)).not.toHaveBeenCalled();
+    const doc = savedDocs["orders/ord_terminal_canonical_moved"];
+    // Non-empty canonical wins: no retirement, no rewrite of either field.
+    expect(doc.petpoojaStatus).toBe("synced");
+    expect(doc.petpoojaSyncStatus).toBe("pending_retry");
+    expect(doc.lastPetpoojaError).toBeUndefined();
+    expect(doc.petpoojaClaimedAt).toBeUndefined();
+  });
+
+  it("leaves a mirror-only terminal row with recorded acceptance untouched", async () => {
+    const claimedAt = fakeNow - 5 * MINUTE;
+    savedDocs["orders/ord_mirror_terminal_accepted"] = {
+      id: "ord_mirror_terminal_accepted",
+      branchId: "branch_scheduler_fu",
+      status: "cancelled",
+      petpoojaSyncStatus: "pending_retry",
+      petpoojaOrderId: "pp_already_at_pos",
+      petpoojaClaimedAt: claimedAt,
+      petpoojaPushClaimedAt: claimedAt,
+    };
+
+    await frozenTick();
+
+    expect(vi.mocked(pushOrderToPetpooja)).not.toHaveBeenCalled();
+    expect(vi.mocked(dispatchFCM)).not.toHaveBeenCalled();
+    // Collected by the mirror sweep but excluded from retirement by the
+    // acceptance guard: no transaction ran, nothing was rewritten.
+    expect(hooks.txCalls).toBe(0);
+    const doc = savedDocs["orders/ord_mirror_terminal_accepted"];
+    expect(doc.petpoojaStatus).toBeUndefined();
+    expect(doc.petpoojaSyncStatus).toBe("pending_retry");
+    expect(doc.petpoojaOrderId).toBe("pp_already_at_pos");
+    expect(doc.petpoojaClaimedAt).toBe(claimedAt);
+    expect(doc.petpoojaPushClaimedAt).toBe(claimedAt);
+  });
+});

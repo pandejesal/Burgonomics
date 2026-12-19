@@ -51,6 +51,32 @@ function isPermanentScanError(err: any): boolean {
   return /FAILED_PRECONDITION|PERMISSION_DENIED|requires an index/i.test(message);
 }
 
+/**
+ * W16-R6-F2 / W17-R6-01: resolve the retry lane from BOTH status spellings.
+ *
+ * `petpoojaStatus` is canonical and `petpoojaSyncStatus` its mirror; legacy or
+ * partially-written rows may carry only the mirror. A NON-EMPTY canonical
+ * status always decides (a settled spelling is never re-read from a stale
+ * mirror) and the mirror is consulted only when the canonical field is
+ * absent/empty. Shared by the claim, terminal-retirement and dead-letter lanes
+ * so no lane can disagree with another about whether a row is still queued.
+ */
+function resolvePendingRetrySpelling(data: any): {
+  pendingViaMirrorOnly: boolean;
+  stillQueued: boolean;
+} {
+  const canonical =
+    typeof data?.petpoojaStatus === "string" ? data.petpoojaStatus.trim() : "";
+  const mirror =
+    typeof data?.petpoojaSyncStatus === "string" ? data.petpoojaSyncStatus.trim() : "";
+  const pendingViaCanonical = canonical === "pending_retry";
+  const pendingViaMirrorOnly = canonical === "" && mirror === "pending_retry";
+  return {
+    pendingViaMirrorOnly,
+    stillQueued: pendingViaCanonical || pendingViaMirrorOnly,
+  };
+}
+
 /** Deduped snapshot for a permanent scan fault (deterministic id per lane). */
 async function captureScanFaultSnapshot(lane: string, err: any): Promise<void> {
   try {
@@ -808,18 +834,13 @@ export async function retryPendingPetpoojaOrdersWorker(opts?: {
           const data = (freshSnap.exists ? freshSnap.data() : undefined) as any;
           if (!data) continue;
           // W16-R6-F2: `petpoojaStatus` is canonical and `petpoojaSyncStatus`
-          // its mirror; legacy/partial rows may carry only the mirror. A
+          // its mirror; legacy/partial rows may carry only the mirror. The
+          // shared resolver applies the one effective-status rule: a
           // NON-EMPTY canonical status always decides (a settled spelling is
-          // never re-claimed from a stale mirror) — the mirror is read only
+          // never re-claimed from a stale mirror) and the mirror is read only
           // when the canonical field is absent.
-          const canonicalPosStatus =
-            typeof data.petpoojaStatus === "string" ? data.petpoojaStatus.trim() : "";
-          const mirrorPosStatus =
-            typeof data.petpoojaSyncStatus === "string" ? data.petpoojaSyncStatus.trim() : "";
-          const pendingViaCanonical = canonicalPosStatus === "pending_retry";
-          const pendingViaMirrorOnly =
-            canonicalPosStatus === "" && mirrorPosStatus === "pending_retry";
-          if (!pendingViaCanonical && !pendingViaMirrorOnly) continue;
+          const { pendingViaMirrorOnly, stillQueued } = resolvePendingRetrySpelling(data);
+          if (!stillQueued) continue;
 
           // W2-R6-F1 — SELF-HEALING ACCEPTANCE DEDUPE. An acceptance marker on a
           // row still in `pending_retry` is proof the POS already holds the KOT
@@ -942,7 +963,17 @@ export async function retryPendingPetpoojaOrdersWorker(opts?: {
           const outcome = await (db as any).runTransaction(async (tx: any) => {
             const fresh = await tx.get(doc.ref);
             const freshData = (fresh.exists ? fresh.data() : undefined) as any;
-            if (!freshData || freshData.petpoojaStatus !== "pending_retry") return "skipped";
+            if (!freshData) return "skipped";
+            // W17-R6-01: the retirement lane must judge "still queued" with
+            // the SAME effective-status rule as the claim and dead-letter
+            // lanes. This check used to read `petpoojaStatus` only, so a
+            // mirror-only terminal row (legacy/partial: `petpoojaSyncStatus:
+            // "pending_retry"`, canonical absent) was collected by the mirror
+            // sweep every tick and then skipped here forever: it could never
+            // retire, the terminal lane never pages, and its 100-row cap could
+            // starve genuine retirements. A NON-EMPTY canonical status still
+            // decides; the mirror is consulted only when it is absent.
+            if (!resolvePendingRetrySpelling(freshData).stillQueued) return "skipped";
             // Recorded acceptance outranks retirement: preserve it exactly.
             if (hasRecordedPosAcceptance(freshData)) return "skipped";
             if (!isCancelledOrTerminal(freshData)) return "skipped";
@@ -1181,24 +1212,15 @@ export async function retryPendingPetpoojaOrdersWorker(opts?: {
               const freshData = (fresh.exists ? fresh.data() : undefined) as any;
               if (!freshData) return "skipped" as const;
               // W16-R6-F2: a legacy/partial row may spell the retry lane on
-              // `petpoojaSyncStatus` alone. A non-empty canonical status still
+              // `petpoojaSyncStatus` alone. The shared resolver keeps this
+              // lane on the same effective-status rule as the claim and
+              // terminal-retirement lanes: a non-empty canonical status still
               // decides; the mirror is consulted only when it is absent.
-              const canonicalPosStatus =
-                typeof freshData.petpoojaStatus === "string"
-                  ? freshData.petpoojaStatus.trim()
-                  : "";
-              const mirrorPosStatus =
-                typeof freshData.petpoojaSyncStatus === "string"
-                  ? freshData.petpoojaSyncStatus.trim()
-                  : "";
-              const stillQueued =
-                canonicalPosStatus === "pending_retry" ||
-                (canonicalPosStatus === "" && mirrorPosStatus === "pending_retry");
               // A vanished doc must never be resurrected as `failed`, and a
               // row that left pending_retry (e.g. a live claim flipped it to
               // `processing` after the scan, before its push claim exists for
               // the push-claim classifier to see) must not be dead-lettered mid-attempt.
-              if (!stillQueued) {
+              if (!resolvePendingRetrySpelling(freshData).stillQueued) {
                 return "skipped" as const;
               }
               // Recorded acceptance is a fact about the POS: preserve it exactly.
