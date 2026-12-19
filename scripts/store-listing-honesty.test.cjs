@@ -988,20 +988,20 @@ const FOLDER_LABEL_NOTE = /folder|historical|label/i;
 test("client-handover never dates the current partner artifacts 17 December 2026", () => {
   const readme = read(path.join("client-handover", "release-builds", "2026-12-17", "README.md"));
   assert.match(readme, /rebuilt 19 December 2026/i, "the current build date must be 19 December 2026");
-  assert.match(readme, /774cb04/, "the source commit must stay pinned");
+  assert.match(readme, /fd5744e/, "the source commit must stay pinned");
   assert.match(
     readme,
     /folder label[\s\S]{0,160}historical|historical[\s\S]{0,160}folder label/i,
     "the folder-label history must be explained",
   );
   for (const hash of [
-    "bb00bb39977e6e5c5b318da1339dd59e5d6f53e792bdda7e4c7ac7e247fb5e34",
-    "93cbdeec4951a2a017b5c213223f43cc1b70f59d8610560f7667e13b5fc6a6d0",
+    "85a5653d8ddec08e2a21516d029caeb7475462db2fc2e86338e4c06971aea3ce",
+    "05055ffd8dd8b93bebb396ddcbbed126493e8cf498c80d30fe35ebe4f8241199",
   ]) {
     assert.ok(readme.includes(hash), `the README must keep the pinned SHA-256 ${hash}`);
   }
-  assert.match(readme, /27,960,381 bytes/);
-  assert.match(readme, /28,408,019 bytes/);
+  assert.match(readme, /27,960,933 bytes/);
+  assert.match(readme, /28,408,547 bytes/);
 
   const files = [];
   const walk = (dir) => {
