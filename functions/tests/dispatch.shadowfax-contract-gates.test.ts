@@ -355,6 +355,70 @@ describe("shadowfax empty-credential refusal (pre-wire)", () => {
   });
 });
 
+describe("shadowfax tracking url sanitisation (W20-R6-01)", () => {
+  /**
+   * `booked.trackingUrl` is persisted verbatim into the customer-visible
+   * `riderTrackingUrl` and `delivery.trackingUrl` (dispatch.router.ts). The
+   * adapter used to pass through whatever the provider body carried, so a
+   * malformed/echoed `javascript:` or `http:` link reached the order. Only a
+   * trimmed absolute https URL with a host may bind (Borzo parity).
+   */
+  async function bookWithTrack(fields: Record<string, unknown>) {
+    config.shadowfax.apiKey = "test_sfx_token";
+    fetchHandler = () =>
+      okJson(
+        { message: "Order placed", data: { sfx_order_id: 21030620, ...fields } },
+        201
+      );
+    return shadowfaxAdapter.book({
+      ...ctx(),
+      orderId: "ord_sfx_track",
+      quote: undefined as any,
+    });
+  }
+
+  it("drops javascript:, http:, relative, unparseable and whitespace-only urls", async () => {
+    for (const unsafe of [
+      "javascript:alert(1)",
+      "http://shadowfax.in/x",
+      "   ",
+      "not a url",
+      "//shadowfax.in/track/1",
+      "/track/1",
+    ]) {
+      const booked = await bookWithTrack({ track_url: unsafe });
+      expect(booked.kind).toBe("booked");
+      expect(booked.trackingUrl).toBe("");
+    }
+  });
+
+  it("keeps a trimmed absolute https url with a host", async () => {
+    const booked = await bookWithTrack({
+      track_url: "  https://shadowfax.in/track/1  ",
+    });
+    expect(booked.trackingUrl).toBe("https://shadowfax.in/track/1");
+  });
+
+  it("reads the documented fallback fields, sanitised the same way", async () => {
+    expect((await bookWithTrack({ track: "https://shadowfax.in/track/2" })).trackingUrl).toBe(
+      "https://shadowfax.in/track/2"
+    );
+    expect(
+      (await bookWithTrack({ tracking_url: "https://shadowfax.in/track/3" })).trackingUrl
+    ).toBe("https://shadowfax.in/track/3");
+    expect((await bookWithTrack({ track: "javascript:alert(2)" })).trackingUrl).toBe("");
+  });
+
+  it("an unsafe first field never shadows a usable later one", async () => {
+    const booked = await bookWithTrack({
+      track_url: "javascript:alert(1)",
+      track: "http://shadowfax.in/x",
+      tracking_url: "https://shadowfax.in/track/4",
+    });
+    expect(booked.trackingUrl).toBe("https://shadowfax.in/track/4");
+  });
+});
+
 describe("shadowfax base-url guard (pre-wire)", () => {
   /**
    * SHADOWFAX_BASE_URL got no pre-wire guard: a truthy-but-garbage env value

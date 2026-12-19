@@ -519,6 +519,91 @@ describe("dispatchBook (§3 lifecycle)", () => {
     expect(doc.dispatchAttempts).toHaveLength(2);
   });
 
+  it("never persists a provider-supplied unsafe tracking url (W20-R6-01)", async () => {
+    // Shadowfax live, create-order echoes a javascript: track_url. The adapter
+    // sanitises it to "", so neither the top-level riderTrackingUrl nor the
+    // delivery mirror may carry it into the customer-visible order.
+    config.borzo.enabled = false;
+    config.porter.enabled = false;
+    config.mock.shadowfaxDispatch = false;
+    config.shadowfax.apiKey = "test_sfx_token";
+    config.shadowfax.clientCode = "test_sfx_client";
+    config.shadowfax.baseUrl = "https://hlbackend.staging.shadowfax.in";
+    fetchHandler = (url) => {
+      if (url.includes("/order-serviceability/")) {
+        return okJson({ serviceable: true, pickup_eta: 10, drop_eta: 35, delivery_cost: 42 });
+      }
+      if (url.includes("/api/v2/orders/")) {
+        return okJson(
+          {
+            message: "Order placed",
+            data: { sfx_order_id: 21030621, track_url: "javascript:alert(1)" },
+          },
+          201
+        );
+      }
+      return okJson({ message: "not found" }, 404);
+    };
+    seedOrder("ord_sfx_unsafe_track", {
+      store: { name: "Burgonomics CG Road", phone: "+91 98250 12345", city: "Ahmedabad" },
+      deliveryAddress: {
+        full: "102, Shivalik Highstreet, Vastrapur",
+        city: "Ahmedabad",
+        lat: DROP.lat,
+        lng: DROP.lng,
+      },
+    });
+
+    const res = await dispatchBook({ orderId: "ord_sfx_unsafe_track" });
+    expect(res.provider).toBe("shadowfax");
+
+    const doc = docOf("ord_sfx_unsafe_track");
+    expect(doc.riderTrackingUrl).toBeNull();
+    expect(doc.delivery.trackingUrl).toBeNull();
+  });
+
+  it("persists a valid https tracking url from Shadowfax in both fields", async () => {
+    config.borzo.enabled = false;
+    config.porter.enabled = false;
+    config.mock.shadowfaxDispatch = false;
+    config.shadowfax.apiKey = "test_sfx_token";
+    config.shadowfax.clientCode = "test_sfx_client";
+    config.shadowfax.baseUrl = "https://hlbackend.staging.shadowfax.in";
+    fetchHandler = (url) => {
+      if (url.includes("/order-serviceability/")) {
+        return okJson({ serviceable: true, pickup_eta: 10, drop_eta: 35, delivery_cost: 42 });
+      }
+      if (url.includes("/api/v2/orders/")) {
+        return okJson(
+          {
+            message: "Order placed",
+            data: {
+              sfx_order_id: 21030622,
+              track_url: " https://shadowfax.in/track/9 ",
+            },
+          },
+          201
+        );
+      }
+      return okJson({ message: "not found" }, 404);
+    };
+    seedOrder("ord_sfx_safe_track", {
+      store: { name: "Burgonomics CG Road", phone: "+91 98250 12345", city: "Ahmedabad" },
+      deliveryAddress: {
+        full: "102, Shivalik Highstreet, Vastrapur",
+        city: "Ahmedabad",
+        lat: DROP.lat,
+        lng: DROP.lng,
+      },
+    });
+
+    await dispatchBook({ orderId: "ord_sfx_safe_track" });
+
+    const doc = docOf("ord_sfx_safe_track");
+    expect(doc.riderTrackingUrl).toBe("https://shadowfax.in/track/9");
+    expect(doc.delivery.trackingUrl).toBe("https://shadowfax.in/track/9");
+  });
+
   it("routes an unkeyed-Porter-only field to the manual lane (DR8, no status flip)", async () => {
     config.borzo.enabled = false;
     config.shadowfax.enabled = false;

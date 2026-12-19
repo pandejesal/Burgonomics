@@ -4291,8 +4291,23 @@ export async function handlePetpoojaWebhookDetailed(
     // at the POS, so a later CREDENTIALED callback that supplies the POS id can
     // only add traceability — it can never drop a genuinely un-pushed order from
     // the retry queue, because no retry exists for this state.
+    // W20-R6-02: `petpoojaStatus` is canonical and `petpoojaSyncStatus` its
+    // mirror, but legacy/partial rows carry only ONE spelling. Reading the
+    // canonical field alone hid a mirror-only accepted_unconfirmed row, so a
+    // later credentialed callback could not attach the POS id it proved. A
+    // NON-EMPTY canonical status still wins (a stale mirror must not re-open a
+    // settled row) - the same rule as posPendingAlerts' effectivePosStatus and
+    // the orderPush/orderCancel gates.
+    const canonicalPosStatus =
+      typeof freshOrderData.petpoojaStatus === "string"
+        ? freshOrderData.petpoojaStatus.trim()
+        : "";
+    const mirrorPosStatus =
+      typeof freshOrderData.petpoojaSyncStatus === "string"
+        ? freshOrderData.petpoojaSyncStatus.trim()
+        : "";
     const acceptedUnconfirmed =
-      freshOrderData.petpoojaStatus === "accepted_unconfirmed";
+      (canonicalPosStatus || mirrorPosStatus) === "accepted_unconfirmed";
     // Only an id the lookup PROVED may be stamped. An explicit field is a claim:
     // it is accepted only when it already equals this order's stored POS id, or
     // when the order is accepted_unconfirmed and the id arrives on an

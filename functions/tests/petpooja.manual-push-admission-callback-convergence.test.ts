@@ -479,6 +479,54 @@ describe("B — callback-proved acceptance converges the ambiguity (#29)", () =>
     expect(doc.petpoojaResolvedGeneration).toBe(3);
   });
 
+  it("mirror-only accepted_unconfirmed: a credentialed callback still binds its explicit POS id (W20-R6-02)", async () => {
+    // A legacy/partial row may carry the acceptance on `petpoojaSyncStatus`
+    // alone. Reading only the canonical field made it look never-accepted, so
+    // the explicit POS id the callback proved was refused.
+    baseOrder("ord_cb_mirror_only", {
+      paymentChannel: "razorpay",
+      paymentMethod: "online",
+      paymentStatus: "completed",
+      payment: { method: "online", status: "completed" },
+      status: { code: "CONFIRMED", label: "Order confirmed", kind: "upcoming", terminal: false },
+      // Canonical spelling deliberately absent.
+      petpoojaSyncStatus: "accepted_unconfirmed",
+      petpoojaAcceptedNoId: true,
+    });
+
+    await handlePetpoojaWebhook(
+      { restID: REST_ID, orderID: "ord_cb_mirror_only", petpooja_order_id: "pp_mirror_1", status: 2 },
+      { authenticated: true }
+    );
+
+    const doc = savedDocs["orders/ord_cb_mirror_only"];
+    expect(doc.petpoojaOrderId).toBe("pp_mirror_1");
+    expect(doc.petpoojaStatus).toBe("synced");
+    expect(doc.petpoojaSyncStatus).toBe("synced");
+  });
+
+  it("canonical processing row with a stale accepted_unconfirmed mirror does NOT bind the POS id (W20-R6-02)", async () => {
+    // The canonical spelling wins: a stale mirror must not re-open a row whose
+    // real status is `processing`, so the explicit id is only a claim here.
+    baseOrder("ord_cb_stale_mirror", {
+      paymentChannel: "razorpay",
+      paymentMethod: "online",
+      paymentStatus: "completed",
+      payment: { method: "online", status: "completed" },
+      status: { code: "CONFIRMED", label: "Order confirmed", kind: "upcoming", terminal: false },
+      petpoojaStatus: "processing",
+      petpoojaSyncStatus: "accepted_unconfirmed",
+      petpoojaAcceptedNoId: true,
+    });
+
+    await handlePetpoojaWebhook(
+      { restID: REST_ID, orderID: "ord_cb_stale_mirror", petpooja_order_id: "pp_stale_1", status: 2 },
+      { authenticated: true }
+    );
+
+    expect(savedDocs["orders/ord_cb_stale_mirror"].petpoojaOrderId).toBeUndefined();
+  });
+
   it("same-POS-id park (parkAcceptedUnrecorded shape) converges on a trusted callback proving the stored id", async () => {
     // parkAcceptedUnrecorded wrote the POS id itself plus the park flags when
     // the acceptance write failed. A callback proving that SAME id must
