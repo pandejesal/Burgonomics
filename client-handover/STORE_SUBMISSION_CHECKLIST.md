@@ -133,7 +133,7 @@ launch.
 
 All required binaries, store graphics, and screenshots are organized (the
 current signed partner build is a locally signed production build from partner
-HEAD `4f6c050` (not a CI lane output; versionCode 3), dated **2026-12-17**; the 2026-12-16
+HEAD `ac652d1` (not a CI lane output; versionCode 3), dated **2026-12-17**; the 2026-12-16
 customer artifact is staging-only, and older `.aab`/`.apk` files are
 superseded and must not be uploaded):
 
@@ -168,7 +168,7 @@ client-handover/
 > the production Customer AAB through `.github/workflows/android-release-aab.yml`
 > (`customer-release-aab` artifact) after the live Razorpay key exists, then
 > upload that artifact. Partner's 2026-12-17 `code3` artifact (locally built from
-> HEAD `4f6c050`; not a CI lane version bump) is already a production build and
+> HEAD `ac652d1`; not a CI lane version bump) is already a production build and
 > supersedes the 2026-12-16 `code2` build.
 
 ---
