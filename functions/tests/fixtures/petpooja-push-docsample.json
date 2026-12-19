@@ -1,6 +1,6 @@
 {
   "fixture": "Petpooja published Push Menu sample (vendor API doc), trimmed to the fields this repo consumes. NOT real restaurant data; outlet identifiers and menu content are the vendor's own example values.",
-  "source": "C:/Users/DELL/Desktop/PETPOOJA API Docs.txt, Push Menu sample (lines ~824-1340)",
+  "source": "Petpooja published API documentation (Push Menu sample, doc lines ~824-1340)",
   "payload": {
     "success": "1",
     "restaurants": [

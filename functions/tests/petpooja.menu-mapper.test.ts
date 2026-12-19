@@ -121,7 +121,12 @@ const fixture = JSON.parse(
 
 const BRANCH = "branch_m";
 const realFixture = JSON.parse(readFileSync(resolve(__dirname, "fixtures/petpooja-push-real-20261101.json"), "utf8"));
-const realEvidence = "C:/Users/DELL/Desktop/staging-review-20261030/06-provider-evidence/petpooja-console/menu-push-payload.json";
+const realEvidence =
+  process.env.BURGONOMICS_PETPOOJA_MENU_PAYLOAD ??
+  resolve(
+    __dirname,
+    "../../../staging-review-20261030/06-provider-evidence/petpooja-console/menu-push-payload.json"
+  );
 const product = (itemid: string) => savedDocs[`products/prod_${BRANCH}_${itemid}`];
 const logs = () =>
   Object.keys(savedDocs)
