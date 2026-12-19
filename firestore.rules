@@ -5,9 +5,11 @@
 // Burgonomics workspace; the copies in burgonomics-foundation-core/firestore.rules
 // (emulator target of the rules suite, scripts/test-rules.mjs) and
 // burgonomics-partner/firestore.rules (reference mirror only — the partner app
-// has no firebase.json deploy target) are byte-identical MIRRORS, verified by
-// scripts/firestore-rules-drift.mjs. NEVER edit a mirror: change the root copy,
-// re-sync both mirrors, and re-run the rules suite (core: node scripts/test-rules.mjs).
+// has no firebase.json deploy target) are MIRRORS kept identical to this copy
+// after line-ending normalisation; scripts/firestore-rules-drift.mjs verifies
+// them and reports any raw byte difference. NEVER edit a mirror: change the
+// root copy, re-sync both mirrors, and re-run the rules suite
+// (core: node scripts/test-rules.mjs).
 rules_version = '2';
 
 service cloud.firestore {
