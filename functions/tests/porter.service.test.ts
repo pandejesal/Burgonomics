@@ -1300,3 +1300,157 @@ describe("Porter Logistics Service", () => {
     });
   });
 });
+
+/**
+ * W22-R6-01 (P3): Porter was the last lane persisting a provider-supplied
+ * tracking URL verbatim. The create-order response wrote `data.tracking_url`
+ * straight into `dispatchResult.trackingUrl` (→ `riderTrackingUrl` /
+ * `delivery.trackingUrl`), and the DRIVER_ALLOCATED webhook took the first
+ * NON-EMPTY candidate without validating it. Every other writer (Borzo /
+ * Shadowfax book adapters, dispatch webhook) goes through
+ * `sanitizeTrackingUrl`; these cases pin the same rule here:
+ *   - javascript: / http: / whitespace-only are never persisted,
+ *   - a padded https URL is persisted trimmed,
+ *   - the webhook takes the first VALID candidate (an unsafe first field does
+ *     not shadow a usable later one).
+ */
+describe("Porter tracking links are sanitized like every other writer (W22-R6-01)", () => {
+  const okJson = (body: any) =>
+    ({
+      ok: true,
+      status: 200,
+      json: async () => body,
+      text: async () => JSON.stringify(body),
+    }) as any;
+
+  const bookingOrder = (id: string) => ({
+    id,
+    branchId: "branch_ahmedabad_1",
+    store: { name: "Burgonomics CG Road", phone: "+91 98250 12345" },
+    orderType: "delivery",
+    customerPhone: "+91 99999 88888",
+    customerName: "Aarav Shah",
+    paymentChannel: "razorpay",
+    branchCoordinates: { lat: 23.0131, lng: 72.5085 },
+    deliveryAddress: {
+      full: "102, Shivalik Highstreet, Vastrapur",
+      lat: 23.0338,
+      lng: 72.5262,
+    },
+  });
+
+  describe("create-order response", () => {
+    let prevLiveMock = false;
+    let prevApiKey = "";
+    let originalFetch: any;
+
+    beforeEach(() => {
+      prevLiveMock = config.mock.porterDispatch;
+      prevApiKey = config.porter.apiKey;
+      config.mock.porterDispatch = false; // exercise the LIVE create-order branch
+      config.porter.apiKey = "test_porter_key_vitest_only";
+      originalFetch = globalThis.fetch;
+    });
+
+    afterEach(() => {
+      config.mock.porterDispatch = prevLiveMock;
+      config.porter.apiKey = prevApiKey;
+      globalThis.fetch = originalFetch;
+    });
+
+    it("drops javascript:, http: and blank tracking URLs instead of persisting them", async () => {
+      const unsafe = ["javascript:alert(1)", "http://insecure.example/track", "   "];
+      for (const [i, tracking] of unsafe.entries()) {
+        const orderId = `order_track_bad_${i}`;
+        savedDocs[`orders/${orderId}`] = bookingOrder(orderId);
+        globalThis.fetch = vi.fn(async () =>
+          okJson({ order_id: `PRTR-TRACK-BAD-${i}`, tracking_url: tracking })
+        ) as any;
+
+        await bookPorterRider(orderId, "Store Manager");
+
+        const doc = savedDocs[`orders/${orderId}`];
+        // The unsafe link reaches neither customer-visible field. An absent
+        // link is cleared ("" / null), never left as the raw provider value.
+        expect(doc.riderTrackingUrl || "").toBe("");
+        expect(doc.delivery?.trackingUrl ?? null).toBeNull();
+        expect(doc.riderTrackingUrl).not.toBe(tracking);
+      }
+    });
+
+    it("persists a padded https URL trimmed in both fields", async () => {
+      savedDocs["orders/order_track_ok"] = bookingOrder("order_track_ok");
+      globalThis.fetch = vi.fn(async () =>
+        okJson({
+          order_id: "PRTR-TRACK-OK-1",
+          tracking_url: " https://tracking.porter.in/track/OK-1 ",
+        })
+      ) as any;
+
+      await bookPorterRider("order_track_ok", "Store Manager");
+
+      const doc = savedDocs["orders/order_track_ok"];
+      expect(doc.riderTrackingUrl).toBe("https://tracking.porter.in/track/OK-1");
+      expect(doc.delivery?.trackingUrl).toBe("https://tracking.porter.in/track/OK-1");
+    });
+  });
+
+  describe("DRIVER_ALLOCATED webhook", () => {
+    async function allocate(
+      orderId: string,
+      porterOrderId: string,
+      tracking: Record<string, any>
+    ): Promise<any> {
+      savedDocs[`orders/${orderId}`] = {
+        ...bookingOrder(orderId),
+        status: "ready",
+        porterOrderId,
+        dispatchProvider: "porter",
+        deliveryStatus: "dispatched",
+      };
+      const payload = {
+        event: "DRIVER_ALLOCATED",
+        order_id: porterOrderId,
+        request_id: `REQ-${orderId}`,
+        driver_details: {
+          name: "Rider One",
+          phone: "+91 90000 00000",
+          vehicle_number: "GJ-01-XX-0001",
+        },
+        ...tracking,
+      };
+      const raw = JSON.stringify(payload);
+      await handlePorterWebhook(raw, porterSig(raw), payload);
+      return savedDocs[`orders/${orderId}`];
+    }
+
+    it("drops javascript:/http:/whitespace-only links instead of persisting them", async () => {
+      const unsafe = ["javascript:alert(1)", "http://insecure.example/track", "   "];
+      for (const [i, tracking] of unsafe.entries()) {
+        const doc = await allocate(`ord_wh_track_bad_${i}`, `PRTR-WH-TRACK-BAD-${i}`, {
+          tracking_url: tracking,
+        });
+        expect(doc.riderTrackingUrl).toBeUndefined();
+        expect(doc.delivery?.trackingUrl).toBeUndefined();
+      }
+    });
+
+    it("persists a padded https link trimmed in both fields", async () => {
+      const doc = await allocate("ord_wh_track_ok", "PRTR-WH-TRACK-OK-1", {
+        tracking_url: " https://tracking.porter.in/track/OK-1 ",
+      });
+      expect(doc.riderTrackingUrl).toBe("https://tracking.porter.in/track/OK-1");
+      expect(doc.delivery?.trackingUrl).toBe("https://tracking.porter.in/track/OK-1");
+    });
+
+    it("takes the first VALID candidate: an unsafe first field never shadows a usable later one", async () => {
+      const doc = await allocate("ord_wh_track_first_valid", "PRTR-WH-TRACK-FV-1", {
+        tracking_url: "javascript:alert(1)",
+        tracking_link: " https://tracking.porter.in/track/2 ",
+        track_url: "https://other.example/track/3",
+      });
+      expect(doc.riderTrackingUrl).toBe("https://tracking.porter.in/track/2");
+      expect(doc.delivery?.trackingUrl).toBe("https://tracking.porter.in/track/2");
+    });
+  });
+});

@@ -20,6 +20,7 @@ import { captureErrorSnapshot } from "../../core/errors";
 import { assertOrderBranchAccess, type StaffCaller } from "../../core/middleware";
 import { assertOnlineOrderPaid } from "../orders/paymentGate";
 import { isCourierCashDelivery } from "../dispatch/providers/cashCollection";
+import { sanitizeTrackingUrl } from "../dispatch/providers/shared";
 import { mintCashDeliveryOtp } from "../orders/deliveryOtp";
 import { applyProviderDeliveredCashSettlementInTx } from "../orders/settlements/providerDeliveredCash";
 import { logCashCompletionAfterStatement } from "../settlements/cashCompletion";
@@ -1045,7 +1046,11 @@ export async function bookPorterRider(
         riderName: data.driver_details?.name || data.driver?.name || "",
         riderPhone: data.driver_details?.phone || data.driver?.phone || "",
         riderVehicleNumber: data.driver_details?.vehicle_number || data.driver?.vehicle_number || "",
-        trackingUrl: data.tracking_url || "",
+        // W22-R6-01: the tracking link is provider input and the router writes
+        // it verbatim into the customer-visible fields. ONE sanitizer rule for
+        // every writer (borzo/shadowfax book adapters + dispatch webhook):
+        // a trimmed absolute https URL with a hostname, else "".
+        trackingUrl: sanitizeTrackingUrl(data.tracking_url),
         status: "dispatched",
         geoSource: dispatchGeoSource,
       };
@@ -1783,11 +1788,14 @@ export async function handlePorterWebhook(
         payload.driver_vehicle_number,
         payload.rider_vehicle_number
       );
-      const trackingUrl = firstNonEmpty(
-        payload.tracking_url,
-        payload.tracking_link,
-        payload.track_url
-      );
+      // W22-R6-01: sanitize EACH candidate and take the first VALID one, so an
+      // unsafe first field never shadows a usable later one (the same
+      // first-valid-wins rule as the dispatch webhook). The value is persisted
+      // verbatim into riderTrackingUrl / delivery.trackingUrl below.
+      const trackingUrl =
+        [payload.tracking_url, payload.tracking_link, payload.track_url]
+          .map(sanitizeTrackingUrl)
+          .find((candidate) => candidate) || undefined;
       // Only fields actually present are written — an `undefined` Firestore
       // value rejects the whole write (the webhook would 500-loop forever).
       if (riderName) updateData.riderName = riderName;

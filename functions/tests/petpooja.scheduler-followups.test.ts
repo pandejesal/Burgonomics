@@ -609,3 +609,162 @@ describe("terminal retirement recheck uses the effective status spelling", () =>
     expect(doc.petpoojaPushClaimedAt).toBe(claimedAt);
   });
 });
+
+/**
+ * W22-R6-02 (P3): the crash lane could not see OR return mirror-only
+ * `processing` rows. Its scan read `petpoojaStatus == "processing"` only, and
+ * its transactional recheck read `freshData.petpoojaStatus` only, so a row
+ * carrying `petpoojaSyncStatus: "processing"` alone (canonical empty, stale or
+ * absent scheduler claim, no unresolved send claim) was returned by neither
+ * this lane nor the pending_retry lane: stuck forever. The lane now pages the
+ * mirror spelling once (deduped by doc id with the canonical page) and judges
+ * the EFFECTIVE status in the recheck (non-empty canonical wins, mirror decides
+ * only when canonical is empty), the same rule as `resolvePendingRetrySpelling`
+ * and posPendingAlerts' `effectivePosStatus`.
+ */
+describe("crash lane reaches mirror-only processing rows (W22-R6-02)", () => {
+  it("returns a mirror-only stale row with no send claim to pending_retry without a POST or budget burn", async () => {
+    savedDocs["orders/ord_mirror_crash_never_sent"] = {
+      id: "ord_mirror_crash_never_sent",
+      branchId: "branch_scheduler_fu",
+      status: "pending",
+      // ONLY the mirror spelling: no petpoojaStatus, no createdAt. Reachable
+      // solely through the crash lane's new mirror page. Deliberately
+      // unadmitted (no server payment marker), so the same tick's retry claim
+      // recheck refuses to push it: the return itself is what is observed.
+      petpoojaSyncStatus: "processing",
+      petpoojaClaimedAt: fakeNow - CLAIM_TTL_MS - MINUTE,
+      petpoojaRetryCount: 2,
+      petpoojaNextRetryAtMs: null,
+    };
+
+    const tick = await frozenTick();
+
+    expect(vi.mocked(pushOrderToPetpooja)).not.toHaveBeenCalled();
+    expect(tick.failedCount).toBe(0);
+    const doc = savedDocs["orders/ord_mirror_crash_never_sent"];
+    expect(doc.petpoojaStatus).toBe("pending_retry");
+    expect(doc.petpoojaSyncStatus).toBe("pending_retry");
+    expect(doc.petpoojaRetryCount).toBe(2); // no budget burned by the return
+    expect(doc.petpoojaClaimedAt).toBeNull();
+    expect(doc.petpoojaPushClaimedAt).toBeNull();
+    expect(doc.kotSyncFailed).toBeUndefined();
+  });
+
+  it("parks a mirror-only stale row with an unresolved send claim for reconciliation (no re-POST)", async () => {
+    savedDocs["orders/ord_mirror_crash_sent"] = {
+      id: "ord_mirror_crash_sent",
+      branchId: "branch_scheduler_fu",
+      status: "pending",
+      petpoojaSyncStatus: "processing",
+      petpoojaClaimedAt: fakeNow - CLAIM_TTL_MS - MINUTE,
+      petpoojaPushClaimedAt: fakeNow - CLAIM_TTL_MS - MINUTE,
+      petpoojaRetryCount: 1,
+    };
+
+    const tick = await frozenTick();
+
+    expect(vi.mocked(pushOrderToPetpooja)).not.toHaveBeenCalled();
+    expect(tick.failedCount).toBe(1);
+    const doc = savedDocs["orders/ord_mirror_crash_sent"];
+    expect(doc.petpoojaStatus).toBe("reconciliation_required");
+    expect(doc.petpoojaSyncStatus).toBe("reconciliation_required");
+    expect(doc.kotSyncFailed).toBe(true);
+    expect(doc.petpoojaAmbiguousProcessing).toBe(true);
+    expect(doc.petpoojaPushClaimedAt).toBeNull();
+    expect(doc.petpoojaClaimedAt).toBeNull();
+  });
+
+  it("records the canonical acceptance status for a mirror-only row with a recorded acceptance (no POST)", async () => {
+    savedDocs["orders/ord_mirror_crash_accepted"] = {
+      id: "ord_mirror_crash_accepted",
+      branchId: "branch_scheduler_fu",
+      status: "pending",
+      petpoojaSyncStatus: "processing",
+      petpoojaOrderId: "pp_accepted_1",
+      petpoojaClaimedAt: fakeNow - CLAIM_TTL_MS - MINUTE,
+      petpoojaRetryCount: 1,
+    };
+
+    const tick = await frozenTick();
+
+    expect(vi.mocked(pushOrderToPetpooja)).not.toHaveBeenCalled();
+    expect(tick.failedCount).toBe(0);
+    const doc = savedDocs["orders/ord_mirror_crash_accepted"];
+    expect(doc.petpoojaStatus).toBe("synced");
+    expect(doc.petpoojaSyncStatus).toBe("synced");
+    expect(doc.petpoojaClaimedAt).toBeNull();
+    expect(doc.petpoojaPushClaimedAt).toBeNull();
+  });
+
+  it("processes a row carrying BOTH spellings exactly once", async () => {
+    savedDocs["orders/ord_crash_both_spellings"] = {
+      id: "ord_crash_both_spellings",
+      branchId: "branch_scheduler_fu",
+      status: "pending",
+      petpoojaStatus: "processing",
+      petpoojaSyncStatus: "processing",
+      petpoojaClaimedAt: fakeNow - CLAIM_TTL_MS - MINUTE,
+      petpoojaPushClaimedAt: fakeNow - CLAIM_TTL_MS - MINUTE,
+      petpoojaRetryCount: 1,
+    };
+
+    const tick = await frozenTick();
+
+    expect(vi.mocked(pushOrderToPetpooja)).not.toHaveBeenCalled();
+    expect(tick.failedCount).toBe(1);
+    // ONE crash recheck: the shared seen set merged the doc returned by both
+    // pages. Without the dedupe this would be two transactions.
+    expect(hooks.txCalls).toBe(1);
+    expect(savedDocs["orders/ord_crash_both_spellings"].petpoojaStatus).toBe(
+      "reconciliation_required"
+    );
+  });
+
+  it("leaves a mirror-only row whose send claim is still live completely untouched", async () => {
+    const livePushClaim = {
+      seconds: Math.floor((fakeNow - MINUTE) / 1000),
+      nanoseconds: 0,
+    };
+    const staleSchedulerClaim = fakeNow - CLAIM_TTL_MS - MINUTE;
+    savedDocs["orders/ord_mirror_crash_busy"] = {
+      id: "ord_mirror_crash_busy",
+      branchId: "branch_scheduler_fu",
+      status: "pending",
+      petpoojaSyncStatus: "processing",
+      petpoojaClaimedAt: staleSchedulerClaim,
+      petpoojaPushClaimedAt: livePushClaim,
+      petpoojaRetryCount: 1,
+    };
+
+    await frozenTick();
+
+    expect(vi.mocked(pushOrderToPetpooja)).not.toHaveBeenCalled();
+    const doc = savedDocs["orders/ord_mirror_crash_busy"];
+    // A live sender owns it: neither spelling nor either claim is rewritten.
+    expect(doc.petpoojaStatus).toBeUndefined();
+    expect(doc.petpoojaSyncStatus).toBe("processing");
+    expect(doc.petpoojaPushClaimedAt).toEqual(livePushClaim);
+    expect(doc.petpoojaClaimedAt).toBe(staleSchedulerClaim);
+  });
+
+  it("lets a non-empty canonical status win over a stale mirror 'processing' (no write)", async () => {
+    savedDocs["orders/ord_mirror_crash_canonical_wins"] = {
+      id: "ord_mirror_crash_canonical_wins",
+      branchId: "branch_scheduler_fu",
+      status: "pending",
+      petpoojaStatus: "reconciliation_required",
+      petpoojaSyncStatus: "processing",
+      petpoojaClaimedAt: fakeNow - CLAIM_TTL_MS - MINUTE,
+    };
+
+    await frozenTick();
+
+    expect(vi.mocked(pushOrderToPetpooja)).not.toHaveBeenCalled();
+    // The mirror page returned it, but the effective status is the canonical
+    // one: the recheck skips without rewriting either spelling.
+    const doc = savedDocs["orders/ord_mirror_crash_canonical_wins"];
+    expect(doc.petpoojaStatus).toBe("reconciliation_required");
+    expect(doc.petpoojaSyncStatus).toBe("processing");
+  });
+});

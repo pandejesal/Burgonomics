@@ -77,6 +77,27 @@ function resolvePendingRetrySpelling(data: any): {
   };
 }
 
+/**
+ * W22-R6-02: effective `processing` status across BOTH spellings, with the
+ * same rule as `resolvePendingRetrySpelling` (and posPendingAlerts'
+ * `effectivePosStatus`): a NON-EMPTY canonical `petpoojaStatus` always decides,
+ * and the `petpoojaSyncStatus` mirror is consulted only when it is absent/empty.
+ *
+ * The crash recheck used to read `petpoojaStatus` only. The crash scan now also
+ * pages the mirror spelling, so a mirror-only `processing` row (canonical
+ * empty) reached the transaction and was skipped there forever: no lane takes
+ * `processing`, and the mirror row was returned by neither the canonical crash
+ * scan nor the retry scan. Judging the effective status lets the recheck act on
+ * exactly the rows the scans can return.
+ */
+function isProcessingEffective(data: any): boolean {
+  const canonical =
+    typeof data?.petpoojaStatus === "string" ? data.petpoojaStatus.trim() : "";
+  const mirror =
+    typeof data?.petpoojaSyncStatus === "string" ? data.petpoojaSyncStatus.trim() : "";
+  return canonical !== "" ? canonical === "processing" : mirror === "processing";
+}
+
 /** Deduped snapshot for a permanent scan fault (deterministic id per lane). */
 async function captureScanFaultSnapshot(lane: string, err: any): Promise<void> {
   try {
@@ -401,13 +422,52 @@ export async function retryPendingPetpoojaOrdersWorker(opts?: {
   // Terminal rows follow the same classify split (retire when never sent,
   // park when a send is unresolved) exactly like the claim/dead-letter lanes.
   try {
+    // W22-R6-02: ONE bounded mirror page of the same lane. `petpoojaStatus`
+    // is canonical, but legacy/partial rows carry only `petpoojaSyncStatus`:
+    // a mirror-only `processing` row is returned by NEITHER this crash scan
+    // nor the pending_retry scan, so it stays stuck forever (the alert lane
+    // pages it, but no lane self-heals it). Equality-only, no ordered field,
+    // so it needs no new composite index. The shared `seen` set merges rows
+    // carrying both spellings by doc id, so each row is handled exactly once.
+    const processingDocs: any[] = [];
+    const seenProcessingDocIds = new Set<string>();
+    const addProcessingDocs = (docs: any[] | undefined) => {
+      for (const doc of docs || []) {
+        const id = typeof doc?.id === "string" ? doc.id : "";
+        if (id) {
+          if (seenProcessingDocIds.has(id)) continue;
+          seenProcessingDocIds.add(id);
+        }
+        processingDocs.push(doc);
+      }
+    };
+
     const processingSnap = await db
       .collection("orders")
       .where("petpoojaStatus", "==", "processing")
       .limit(50)
       .get();
+    addProcessingDocs(processingSnap.docs);
 
-    const processingDocs = processingSnap.docs || [];
+    // Isolated like the pending_retry mirror sweep: a fault in the mirror
+    // spelling must not stop the canonical crash lane.
+    try {
+      const mirrorProcessingSnap = await db
+        .collection("orders")
+        .where("petpoojaSyncStatus", "==", "processing")
+        .limit(50)
+        .get();
+      addProcessingDocs(mirrorProcessingSnap.docs);
+    } catch (mirrorScanErr: any) {
+      logger.warn(
+        "[Petpooja Retry Worker] mirror processing scan failed (canonical crash lane continues):",
+        mirrorScanErr?.message || mirrorScanErr
+      );
+      if (isPermanentScanError(mirrorScanErr)) {
+        await captureScanFaultSnapshot("crash", mirrorScanErr);
+      }
+    }
+
     for (const procDoc of processingDocs) {
       if (pastDeadline()) {
         logger.warn(
@@ -456,8 +516,11 @@ export async function retryPendingPetpoojaOrdersWorker(opts?: {
               return "skipped";
             }
 
-            // If the status has moved away from processing
-            if (freshData.petpoojaStatus !== "processing") {
+            // If the status has moved away from processing. W22-R6-02: judged
+            // with the effective spelling (non-empty canonical wins; the mirror
+            // decides only when the canonical field is empty), matching the
+            // claim/dead-letter/retirement lanes.
+            if (!isProcessingEffective(freshData)) {
               return "skipped";
             }
 
