@@ -1,3 +1,4 @@
+> **Historical — superseded (2026-12); current truth: README.md, CONTEXT.md, PRODUCTION_RUNBOOK.md.**
 # WORKLOG — store-submission operation (coordinator session)
 
 Last updated: 2026-10-17 ~18:30. This file tracks the coordinator's lane.

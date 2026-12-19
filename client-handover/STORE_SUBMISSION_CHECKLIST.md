@@ -227,8 +227,12 @@ Register these URLs in your third-party developer consoles to receive live updat
      - Phone: `<from Play Console review notes only>`
      - OTP: `<fixed code from Play Console review notes only>`
      - Instructions: "Enter the phone number above and tap Continue, then the fixed code above; no SMS is
-       sent. This build uses our rehearsal environment, so outlet and menu data may be limited. Payments run
-       in the provider's test mode and no money moves."
+       sent. Use this note ONLY for the staging rehearsal build: it uses our rehearsal environment, so outlet
+       and menu data may be limited. Payments run in the provider's test mode and no money moves. Do NOT use
+       this note for a production build."
+     - Instructions for the production build: "Enter the phone number above and tap Continue, then the fixed
+       code above; no SMS is sent. This build is connected to our production environment; payments use the
+       live gateway."
    - **Data Safety**: Consult Section 4 of `STORE_SUBMISSION_GUIDE.md` (Location, Name, Phone, Address, Purchase history collected for order fulfillment).
 4. Under **Main Store Listing**:
    - **Short description**: `Order pure-veg burgers from your nearest Burgonomics branch.`

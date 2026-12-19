@@ -1,3 +1,4 @@
+> **Historical — superseded (2026-12); current truth: README.md, CONTEXT.md, PRODUCTION_RUNBOOK.md.**
 # UI Sweep State — ban list + iteration log
 
 ## Ban list

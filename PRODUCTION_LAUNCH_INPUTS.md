@@ -348,13 +348,17 @@ firebase deploy --config firebase.json --project burgonomics-prod --only storage
 ### Live webhook URLs to register (go live only after the Functions deploy)
 
 Production currently serves the old Petpooja-only `api`; the full API routes
-are in the coordinated rollout above. Register/confirm these after the deploy:
+are in the coordinated rollout above. Register/confirm these after the deploy
+(this list matches `client-handover/STORE_SUBMISSION_CHECKLIST.md` §2):
 
 - Razorpay: `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/payments/webhook`
 - Petpooja order: `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/petpooja/webhook`
 - Petpooja stock: `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/petpooja/stockWebhook`
+- Petpooja menu sync: `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/petpooja/menu-sync`
 - Borzo: `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/dispatch/webhooks/borzo`
+  (contract-gated: register only after the Borzo contract is confirmed)
 - Shadowfax: `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/dispatch/webhooks/shadowfax`
+  (contract-gated: requires `SHADOWFAX_CONTRACT_VERIFIED` and vendor confirmation first)
 
 ## Blocking: frontend production build
 

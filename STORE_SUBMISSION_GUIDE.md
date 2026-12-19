@@ -83,9 +83,13 @@ number or fixed code in this repository or docs.
 **Reviewer note to paste (fill the two blanks from the review notes — never store them in the repo):**
 > "Enter phone number `<from store review notes only>` and tap Continue. When the code screen appears, enter
 > `<fixed code from store review notes only>`. No SMS is sent to this number; the code is fixed for review.
-> This build is connected to our rehearsal environment, so outlet and menu data may be limited. You can
-> browse the menu, build a cart and reach checkout; payments run in the payment provider's test mode and no
-> money moves."
+> Use this note ONLY for the staging rehearsal build: it is connected to our rehearsal environment, so outlet
+> and menu data may be limited. You can browse the menu, build a cart and reach checkout; payments run in the
+> payment provider's test mode and no money moves. Do NOT use this note for a production build."
+>
+> "Production build variant: 'Enter phone number `<from store review notes only>` and tap Continue, then enter
+> `<fixed code from store review notes only>`. No SMS is sent. This build is connected to our production
+> environment; outlet and menu data are live and payments use the live gateway.'"
 
 Do **not** claim a pre-selected sandbox address, a demo branch called "Ahmedabad Central", or an instant
 sandbox payment: none of those exist in the app.

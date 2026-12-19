@@ -1,3 +1,4 @@
+> **Historical — superseded (2026-12); current truth: README.md, CONTEXT.md, PRODUCTION_RUNBOOK.md.**
 # HANDOFF_LOOP_120 — started 2026-09-11
 ## Progress (check each completed loop)
 - [x] 1 (2026-09-11 — workers-down, home-mock queued, tsc green)

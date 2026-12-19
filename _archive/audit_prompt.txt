@@ -1,4 +1,4 @@
-Audit both apps in C:\Users\DELL\Desktop\Burgonomics:
+Audit both apps in the Burgonomics workspace root:
 1. burgonomics-foundation-core - main app (React/Capacitor, Firebase, Android/iOS)
 2. burgonomics-partner - partner app (React/Capacitor, Firebase, Android/iOS)
 

@@ -1,3 +1,4 @@
+> **Historical — superseded (2026-12); current truth: README.md, CONTEXT.md, PRODUCTION_RUNBOOK.md.**
 # BURGONOMICS — 120-Loop Autonomous Improvement Prompt (/loop-ready)
 
 > Paste the RUN block into a Hermes `/loop` set to 120 iterations. The user is

@@ -38,6 +38,7 @@ const CODE = {
   deployStaging: stripComments(readWorkflow("deploy-staging.yml")),
   functionsCi: stripComments(readWorkflow("functions-ci.yml")),
   harnessGate: stripComments(readWorkflow("customer-emulator-harness-gate.yml")),
+  rootGuards: stripComments(readWorkflow("root-guards.yml")),
 };
 
 /** One YAML list item (a workflow step) per block, at 6-space indentation. */
@@ -96,6 +97,30 @@ test("REGRESSION: a repository checkout without persist-credentials: false is re
       `${fixture}\n          persist-credentials: false`,
     ),
     [],
+  );
+});
+
+/**
+ * W21-R4-01: `partner-repo-guards.test.mjs`'s root↔partner hosting-CSP check
+ * skips unless ../firebase.json exists, and the partner repo's CI checks out
+ * only the partner repo. Root CI already checks both repos out, so it must run
+ * the guard there; otherwise the guard never executes in any CI.
+ */
+test("root guard suites run the partner↔root hosting CSP guard in the monorepo checkout", () => {
+  const step = stepNamed(CODE.rootGuards, "Partner↔root hosting CSP guard");
+  assert.ok(step, "root-guards.yml must run the partner hosting CSP guard");
+  assert.match(
+    step,
+    /run:\s*node --test --test-name-pattern "root partner hosting CSP" burgonomics-partner\/scripts\/partner-repo-guards\.test\.mjs/,
+    "the step must run the cross-repo CSP test from the partner guard file",
+  );
+  assert.ok(
+    repositoryCheckouts(CODE.rootGuards).some(
+      (block) =>
+        /repository:\s*pandejesal\/Burgonomics-Partner/.test(block) &&
+        /path:\s*burgonomics-partner/.test(block),
+    ),
+    "the partner checkout must stay in the job that runs the cross-repo guard",
   );
 });
 

@@ -1151,3 +1151,171 @@ test("the checklist qualifies the production host as Petpooja-only and gates the
     `${CHECKLIST}: the non-Petpooja webhooks must be gated on the full rollout`,
   );
 });
+
+/**
+ * W21-R7-F01: references/petpooja_pos.md:46/:62 (and P4 at :20) still said the
+ * menu fetch and stock webhook use a branch's stored appKey/accessToken, while
+ * §1 (server env vars, no per-branch credential storage) and §5 (inbound
+ * bearer token via verifyPetpoojaAuth) say otherwise. Credentials are server
+ * env vars; inbound callbacks are authenticated by the vendor bearer token.
+ */
+function branchCredentialProblems(text) {
+  const problems = [];
+  text.split(/\r?\n/).forEach((line, index) => {
+    if (!/\b(?:branch|outlet|per-branch)\b/i.test(line)) return;
+    if (!/\b(?:stored|storage)\b/i.test(line)) return;
+    if (!/\b(?:appKeys?|app_key|accessTokens?|access_token|credentials?)\b/i.test(line)) return;
+    if (/\b(?:never|not|no|superseded|historical|legacy)\b/i.test(line)) return;
+    problems.push(
+      `references/petpooja_pos.md:${index + 1} attributes credentials to branch storage: ${line.trim().slice(0, 160)}`,
+    );
+  });
+  return problems;
+}
+
+test("the Petpooja reference never says branch-stored credentials authenticate or sync", () => {
+  const doc = read("references/petpooja_pos.md");
+  assert.deepEqual(branchCredentialProblems(doc), [], branchCredentialProblems(doc).join("\n"));
+  // Positive control: the current truth stays stated.
+  assert.match(doc, /server env/i, "the server-env credential source must stay stated");
+  assert.match(doc, /PETPOOJA_WEBHOOK_TOKENS/);
+  assert.match(doc, /PETPOOJA_WEBHOOK_SECRET/);
+  // The old shape fails; a retirement note keeps a historical mention legal.
+  assert.equal(
+    branchCredentialProblems("Fetches the menu using that branch's stored credentials (appKey/accessToken).").length,
+    1,
+  );
+  assert.equal(
+    branchCredentialProblems("Superseded: branch-stored appKey/accessToken was never implemented.").length,
+    0,
+  );
+});
+
+/**
+ * W21-R7-F03: PRODUCTION_LAUNCH_INPUTS.md listed five live webhook URLs while
+ * the submission checklist registers six (the Petpooja menu-sync endpoint was
+ * missing), and it asked for Borzo/Shadowfax registration unconditionally even
+ * though both are contract-gated. The two lists are one contract now.
+ */
+test("the launch-inputs webhook list matches the submission checklist and keeps dispatch contract-gated", () => {
+  const launch = read("PRODUCTION_LAUNCH_INPUTS.md");
+  const section = launch.split("### Live webhook URLs to register")[1]?.split(/\n## /)[0] ?? "";
+  assert.ok(section.trim().length > 0, "the live webhook section is missing");
+  const checklist = read(CHECKLIST);
+  const table = checklist.split("## 🌐 2. Webhook URLs to Register in Partner Portals")[1]?.split(/\n## /)[0] ?? "";
+  const urls = (text) =>
+    new Set(
+      [...text.matchAll(/https:\/\/asia-south1-burgonomics-prod\.cloudfunctions\.net\/api\/[A-Za-z0-9/_-]+/g)].map(
+        (match) => match[0],
+      ),
+    );
+  const launchUrls = urls(section);
+  const checklistUrls = urls(table);
+  assert.ok(checklistUrls.size >= 6, `expected the six checklist webhook URLs, found ${checklistUrls.size}`);
+  assert.deepEqual([...launchUrls].sort(), [...checklistUrls].sort());
+
+  const contextFor = (label) => {
+    const lines = section.split(/\r?\n/);
+    const at = lines.findIndex((line) => line.includes(label));
+    return at === -1 ? "" : lines.slice(at, at + 2).join("\n");
+  };
+  assert.match(contextFor("menu-sync"), /petpooja\/menu-sync/, "the menu-sync webhook must be listed");
+  assert.match(contextFor("Borzo"), /contract/i, "Borzo must stay contract-gated");
+  assert.match(contextFor("Shadowfax"), /SHADOWFAX_CONTRACT_VERIFIED/, "Shadowfax must require the contract flag");
+});
+
+/**
+ * W21-R7-F04: the customer reviewer note said the build is connected to the
+ * rehearsal environment with test-mode payments and "no money moves" without
+ * saying that is only true of the staging rehearsal build. The production
+ * build submitted to a store uses the live Razorpay gateway, so an
+ * unconditional note misdescribes it.
+ */
+const REVIEWER_NOTE_DOCS = [GUIDE, "RELEASE_AND_INTEGRATION_GUIDE.md", CHECKLIST];
+
+function reviewerNoteProblems(name, text) {
+  const problems = [];
+  // Blockquote markers sit between wrapped words; drop them before matching.
+  const readable = text.replace(/^\s*>\s?/gm, "");
+  const occurrences = [...readable.matchAll(/no money moves/gi)];
+  if (occurrences.length === 0) problems.push(`${name}: the test-mode disclaimer is missing`);
+  for (const match of occurrences) {
+    const context = readable.slice(Math.max(0, match.index - 500), match.index + 250).replace(/\s+/g, " ");
+    if (!/staging rehearsal build/i.test(context)) {
+      problems.push(`${name}: a "no money moves" note does not name the staging rehearsal build`);
+    }
+    if (!/do NOT use (?:this note|it)[\s\S]{0,25}?for a production build/i.test(context)) {
+      problems.push(`${name}: a "no money moves" note does not warn against the production build`);
+    }
+  }
+  const flat = readable.replace(/\s+/g, " ");
+  if (!/connected to our production environment/i.test(flat)) {
+    problems.push(`${name}: the production-build variant is missing`);
+  }
+  if (!/live gateway/i.test(flat)) problems.push(`${name}: the live-gateway payment variant is missing`);
+  return problems;
+}
+
+test("reviewer notes separate the staging rehearsal build from the production build", () => {
+  for (const doc of REVIEWER_NOTE_DOCS) {
+    const text = read(doc);
+    assert.deepEqual(reviewerNoteProblems(doc, text), [], reviewerNoteProblems(doc, text).join("\n"));
+  }
+  // Negative fixture: the old unconditional note is rejected.
+  const stale = read(GUIDE).replace(/staging rehearsal build/gi, "build");
+  assert.ok(reviewerNoteProblems("fixture.md", stale).length > 0, "an unconditional note must fail");
+});
+
+/**
+ * W21-R4-03: the partner release README records the signing-certificate
+ * fingerprint in colon and 64-hex form, but nothing pinned its value: a
+ * rebuild signed with another key could update the README and stay green.
+ */
+const PARTNER_SIGNING_CERT_SHA256 =
+  "25C963BCE46F15A40B2DD634886F8325BAD434328F8CCCA7836873628EC3CFD7";
+const normalizeFingerprint = (value) => String(value).replace(/[^0-9a-f]/gi, "").toUpperCase();
+
+function certFingerprintProblems(text, expected = PARTNER_SIGNING_CERT_SHA256) {
+  const problems = [];
+  const colon = [...text.matchAll(/(?:[0-9A-F]{2}:){31}[0-9A-F]{2}/gi)].map((match) =>
+    normalizeFingerprint(match[0]),
+  );
+  const hex = [...text.replace(/\r?\n/g, " ").matchAll(/Signing certificate SHA-256:\s*`?([0-9A-F]{64})`?/gi)].map(
+    (match) => normalizeFingerprint(match[1]),
+  );
+  if (colon.length === 0) problems.push("no colon-form certificate fingerprint");
+  if (hex.length === 0) problems.push("no 64-hex signing-certificate fingerprint");
+  for (const value of [...colon, ...hex]) {
+    if (value !== expected) {
+      problems.push(`certificate fingerprint ${value.slice(0, 8)}… does not match the pinned release certificate`);
+    }
+  }
+  return problems;
+}
+
+test("the partner release certificate fingerprint is pinned in the release README", () => {
+  const readme = read(path.join("client-handover", "release-builds", "2026-12-17", "README.md"));
+  assert.deepEqual(certFingerprintProblems(readme), []);
+
+  const assetlinksRel = path.join("burgonomics-partner", "public", ".well-known", "assetlinks.json");
+  if (fs.existsSync(path.join(ROOT, assetlinksRel))) {
+    const fingerprints = JSON.parse(read(assetlinksRel))
+      .flatMap((entry) => entry.target?.sha256_cert_fingerprints ?? [])
+      .map(normalizeFingerprint);
+    assert.ok(
+      fingerprints.includes(PARTNER_SIGNING_CERT_SHA256),
+      "the shipped assetlinks.json must carry the release certificate",
+    );
+  }
+
+  // Negative fixtures: one mutated hex digit in either form must fail.
+  const mutatedHex = readme.replace(
+    "25C963BCE46F15A40B2DD634886F8325BAD434328F8CCCA7836873628EC3CFD7",
+    "25C963BCE46F15A40B2DD634886F8325BAD434328F8CCCA7836873628EC3CFD6",
+  );
+  assert.notEqual(mutatedHex, readme, "the fixture must mutate the 64-hex fingerprint");
+  assert.ok(certFingerprintProblems(mutatedHex).length > 0, "a mutated 64-hex fingerprint must fail");
+  const mutatedColon = readme.replace("25:C9:63:BC", "25:C9:63:BD");
+  assert.notEqual(mutatedColon, readme, "the fixture must mutate the colon-form fingerprint");
+  assert.ok(certFingerprintProblems(mutatedColon).length > 0, "a mutated colon fingerprint must fail");
+});

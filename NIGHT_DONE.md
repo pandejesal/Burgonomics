@@ -1,3 +1,4 @@
+> **Historical — superseded (2026-12); current truth: README.md, CONTEXT.md, PRODUCTION_RUNBOOK.md.**
 # NIGHT_DONE — 2026-10-17 night shift
 
 Status: **night closed.** Verified state, what shipped, and the one thing that is

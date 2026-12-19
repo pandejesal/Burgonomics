@@ -1,3 +1,4 @@
+> **Historical — superseded (2026-12); current truth: README.md, CONTEXT.md, PRODUCTION_RUNBOOK.md.**
 # HANDOFF_100 — Burgonomics continuous edge-case loop
 
 Started 2026-09-10. Sustained audit-and-fix loop over the Burgonomics monorepo

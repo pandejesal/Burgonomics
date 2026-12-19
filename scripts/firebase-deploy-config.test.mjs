@@ -347,6 +347,75 @@ test("customer index.html connect-src origins are a subset of the hosting CSP", 
   }
 });
 
+/**
+ * W21-R4-01: on the Partner web deployment the effective policy is the
+ * INTERSECTION of the root firebase.json partner hosting header and the partner
+ * app's index.html meta CSP. The partner repo guards that contract itself, but
+ * its cross-repo branch skips unless ../firebase.json exists, and root CI never
+ * ran it. This root-side check reads the partner checkout when present, so a
+ * header edit (or a meta origin added without the header) turns `npm test` red.
+ */
+const PARTNER_RECAPTCHA_META_ORIGINS = Object.freeze({
+  "script-src": ["https://www.google.com", "https://www.gstatic.com"],
+  "frame-src": ["https://www.google.com"],
+  "connect-src": ["https://www.google.com", "https://*.gstatic.com"],
+});
+
+/** CSP of the partner app shell's single meta tag (attribute order-insensitive). */
+function partnerMetaCsp(html) {
+  const tags = [...html.matchAll(/<meta\b((?:[^>"']|"[^"]*"|'[^']*')*)>/gi)].map((match) => match[1]);
+  const policies = tags
+    .map((attrs) => ({ attrs, httpEquiv: /http-equiv\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1] }))
+    .filter((entry) => entry.httpEquiv?.toLowerCase() === "content-security-policy");
+  assert.equal(policies.length, 1, "partner index.html must ship exactly one CSP meta tag");
+  const content = /content\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(policies[0].attrs);
+  const policy = content?.[1] ?? content?.[2];
+  assert.ok(policy, "partner CSP meta tag must carry a content attribute");
+  return policy;
+}
+
+/** Problems where the root partner hosting header lacks a reCAPTCHA origin the partner meta sponsors. */
+function partnerRecaptchaHeaderProblems(headerCsp, metaCsp) {
+  const problems = [];
+  for (const [directive, origins] of Object.entries(PARTNER_RECAPTCHA_META_ORIGINS)) {
+    const metaSources = cspDirective(metaCsp, directive);
+    for (const origin of origins) {
+      if (!metaSources.includes(origin)) {
+        problems.push(`partner meta ${directive} no longer sponsors ${origin}; update this guard deliberately`);
+      }
+    }
+  }
+  const headerConnect = cspDirective(headerCsp, "connect-src");
+  for (const origin of PARTNER_RECAPTCHA_META_ORIGINS["connect-src"]) {
+    if (!headerConnect.includes(origin)) {
+      problems.push(`root partner hosting connect-src lacks ${origin}; the deployed policy is header ∩ meta`);
+    }
+  }
+  return problems;
+}
+
+test("the root partner hosting CSP allows every reCAPTCHA origin the partner meta sponsors", (t) => {
+  const partnerIndex = path.join(ROOT, "burgonomics-partner/index.html");
+  if (!existsSync(partnerIndex)) {
+    t.skip("partner checkout missing; the root header cannot be compared");
+    return;
+  }
+  const { parsed } = readConfig(ROOT, "firebase.json");
+  const header = hostingCsp(hostingByTarget(parsed).get("burgonomics-partner"));
+  const meta = partnerMetaCsp(readFileSync(partnerIndex, "utf8"));
+  assert.deepEqual(partnerRecaptchaHeaderProblems(header, meta), []);
+
+  // Negative fixtures: either side dropping an origin must fail.
+  assert.ok(
+    partnerRecaptchaHeaderProblems(header.replace("https://*.gstatic.com", ""), meta).length > 0,
+    "dropping https://*.gstatic.com from the root header must be detected",
+  );
+  assert.ok(
+    partnerRecaptchaHeaderProblems(header, meta.replace("https://www.google.com", "")).length > 0,
+    "dropping an origin from the partner meta must be detected",
+  );
+});
+
 test("the assets immutable rule follows the catch-all so it is not dead config", () => {
   for (const name of ["firebase.json", "firebase.staging.json"]) {
     const { parsed } = readConfig(ROOT, name);
@@ -2271,6 +2340,28 @@ test("every path token in the AGENTS.md directory tree exists", () => {
 });
 
 /**
+ * W21-R7-F02: the AGENTS.md tree called shared/ "Shared Zod schemas", but the
+ * package depends on nothing (no Zod) and ships plain TS types plus geo/date/
+ * crypto utilities and pricing constants. Keep the description and the package
+ * in step.
+ */
+test("the AGENTS.md shared/ entry matches the dependency-free shared package", () => {
+  const pkg = JSON.parse(readFileSync(path.join(ROOT, "shared/package.json"), "utf8"));
+  assert.deepEqual(
+    pkg.dependencies ?? {},
+    {},
+    "shared must stay dependency-free (no Zod); update AGENTS.md deliberately if that changes",
+  );
+  const line = readFileSync(path.join(ROOT, "AGENTS.md"), "utf8")
+    .split(/\r?\n/)
+    .find((entry) => /├── shared\//.test(entry));
+  assert.ok(line, "AGENTS.md §1 shared/ entry is missing");
+  const comment = line.split("#")[1] ?? "";
+  assert.match(comment, /no Zod contracts/i, "the shared/ entry must not claim Zod schemas");
+  assert.match(comment, /not yet imported at runtime/i, "the shared/ entry must state it is not imported at runtime");
+});
+
+/**
  * W9-R7-F3: `AGENTS.md` §3 named three backend services that do not exist
  * (`orderPush.service.ts`, `petpooja.service.ts`, `item86ingSync.service.ts`) —
  * the real files live under `functions/src/modules/petpooja/`. A named path is a
@@ -2380,6 +2471,31 @@ test("REGRESSION: an absolute C:\\Users path in an operator doc fails", () => {
   const localCheckout = ["C:", "Users", "DELL", "Desktop", "Burgonomics", "functions"].join("\\");
   assert.match(`cd ${localCheckout}`, ABSOLUTE_USER_PATH);
   assert.doesNotMatch("cd functions", ABSOLUTE_USER_PATH);
+});
+
+/**
+ * W21-R7-F06: `_archive/audit_prompt.txt` is shipped but is not markdown, so
+ * the operator-doc path guard above never read it and it kept an absolute
+ * `C:\Users\...` checkout path. Every archived text prompt is scanned now.
+ */
+test("archive text files carry no absolute developer-machine paths", () => {
+  const textFiles = [];
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const child = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(child);
+      else if (entry.name.endsWith(".txt")) textFiles.push(child);
+    }
+  };
+  walk(path.join(ROOT, "_archive"));
+  const problems = textFiles.flatMap((file) =>
+    readFileSync(file, "utf8")
+      .split(/\r?\n/)
+      .map((line, index) => ({ line, index }))
+      .filter(({ line }) => ABSOLUTE_USER_PATH.test(line))
+      .map(({ index }) => `${path.relative(ROOT, file)}:${index + 1} absolute developer path`),
+  );
+  assert.deepEqual(problems, [], problems.join("\n"));
 });
 
 /**

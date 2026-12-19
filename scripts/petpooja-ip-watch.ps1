@@ -93,18 +93,17 @@ function Get-SandboxStatus {
 function New-WhitelistRequest {
     param([string]$Ip, [int]$Status)
     @(
-        "Hi Shivam,"
+        "Hello Petpooja team,"
         ""
-        "Our latest public IP for whitelisting: $Ip"
+        "Please whitelist our static production egress IP: 34.180.60.7"
         ""
-        "Sandbox portal $ProbeUrl currently returns HTTP $Status from this address."
-        "Please whitelist the IP above (or confirm CIDR support for 103.250.137.0/24 and 43.242.116.0/24 so we stop sending updates)."
+        "This development machine's current public IP is $Ip (the sandbox portal $ProbeUrl returns HTTP $Status from it); please whitelist that address too for sandbox testing."
         ""
-        "Account: burgonomicsind@gmail.com  |  Mapping Code (restID): 31z58ciw0h"
-        "Webhook: https://api-jgxunirgwq-el.a.run.app/petpooja/webhook"
+        "Our production webhook base: https://asia-south1-burgonomics-prod.cloudfunctions.net/api/petpooja/"
         ""
-        "Thanks & Regards,",
-        "Jesal Pande"
+        "Thanks & Regards,"
+        "Burgonomics Support"
+        "support@burgonomics.com"
     ) -join "`r`n"
 }
 

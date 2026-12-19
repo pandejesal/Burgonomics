@@ -216,8 +216,13 @@ followed.
 - **Number and fixed code**: in the secure store, never here.
 - **Reviewer Note**:
   > "Enter the phone number provided in App Review Information and tap Continue, then enter the fixed code
-  > provided there. This build uses our rehearsal environment, so outlet and menu data may be limited.
-  > Payments run in the provider's test mode and no money moves."
+  > provided there. Use this note ONLY for the staging rehearsal build: it uses our rehearsal environment,
+  > so outlet and menu data may be limited. Payments run in the provider's test mode and no money moves.
+  > Do NOT use this note for a production build."
+  >
+  > "Production build variant: 'Enter the phone number in App Review Information and tap Continue, then enter
+  > the fixed code provided there. This build is connected to our production environment; payments use the
+  > live gateway.'"
 
 ### Partner POS App Reviewer Login
 - **Login Method**: Email & Password, role `branch_owner`.

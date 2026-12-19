@@ -1,3 +1,4 @@
+> **Historical — superseded (2026-12); current truth: README.md, CONTEXT.md, PRODUCTION_RUNBOOK.md.**
 # UI/UX Screenshot Sweep Campaign — Hermes-driven, opencode-executed
 
 ## 0. Constants (Hermes: edit these, nothing else)
