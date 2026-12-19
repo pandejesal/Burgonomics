@@ -4,6 +4,7 @@ import { serviceError } from "../../core/errors";
 import { applyCancelSideEffects } from "./cancelSideEffects";
 import { ensureCancelledPaidRefundObligation } from "./cancelRefundObligation";
 import { COMPLETED_STATUS_CODES } from "./orderStatus";
+import { isOrderOwnedByCanonicalUid } from "./orderOwnership";
 import { posCancelIntentPatch } from "../petpooja/orderCancel";
 
 /**
@@ -189,8 +190,11 @@ export async function cancelOrderAsCustomer(
     }
     const fresh = (live.data() || {}) as any;
 
-    // 1. Ownership on the FRESH doc (the pre-read may be stale).
-    const owned = fresh.customerId === uid || fresh.userId === uid;
+    // 1. Ownership on the FRESH doc (the pre-read may be stale). The canonical
+    // resolver is the one ownership rule: `customerId` owns, `userId` is only a
+    // legacy fallback when `customerId` is absent, and a disagreeing alias is
+    // never ownership (the OR this replaced let a stale alias act).
+    const owned = isOrderOwnedByCanonicalUid(fresh, uid);
     if (!owned) {
       throw serviceError(
         "ORDER_NOT_OWNED",

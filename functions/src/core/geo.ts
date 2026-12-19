@@ -32,8 +32,17 @@ export function calculateHaversineDistanceKm(
       Math.cos((lat2 * Math.PI) / 180) *
       Math.sin(dLon / 2) *
       Math.sin(dLon / 2);
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  // Floating-point error can push `a` just past 1 for near-antipodal pairs
+  // (observed a=1.0000000000000002), where sqrt(1 - a) is NaN and every later
+  // radius comparison is false - a fail-OPEN "serviced". Clamp to the
+  // mathematical domain [0, 1] before the square roots.
+  const clampedA = Math.min(1, Math.max(0, a));
+  const c = 2 * Math.atan2(Math.sqrt(clampedA), Math.sqrt(1 - clampedA));
   const rawDist = R * c;
+  // Non-finite coordinates (NaN/Infinity) still produce no measurement: never
+  // coerce that into a small number. Callers that gate on a radius treat a
+  // non-finite distance as unserviceable.
+  if (!Number.isFinite(rawDist)) return Number.NaN;
   // Clamp at ZERO: identical coordinates are 0 km. Any minimum BILLABLE
   // distance belongs to the fare function, not to measured geography.
   return Math.max(0, Math.round(rawDist * 10) / 10);
@@ -76,6 +85,17 @@ export function checkBranchDeliveryServiceability(
 } {
   const distanceKm = calculateHaversineDistanceKm(branchLat, branchLng, dropLat, dropLng);
   const maxRadius = servicedRadiusKm > 0 ? servicedRadiusKm : 8.0;
+
+  // Fail CLOSED on an unmeasurable distance: `NaN > maxRadius` is false, so
+  // the old guard reported a NaN measurement as serviced.
+  if (!Number.isFinite(distanceKm)) {
+    return {
+      isServiced: false,
+      distanceKm: Infinity,
+      servicedRadiusKm: maxRadius,
+      reason: "unmeasurable distance",
+    };
+  }
 
   if (distanceKm > maxRadius) {
     return {

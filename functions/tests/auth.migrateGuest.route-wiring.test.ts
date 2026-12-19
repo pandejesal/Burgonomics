@@ -150,6 +150,37 @@ describe("/auth/migrateGuest route wiring (M4)", () => {
     expect(payload).not.toHaveProperty("caller");
   });
 
+  // W21-R5-F3: users/{uid}.email is a KNOWN identity email for account
+  // erasure, so only the verified ID-token email may ever reach the service.
+  it("drops a body email that does not match the verified token email", async () => {
+    const res = await postMigrateGuest({
+      permanentUid: "body_uid",
+      email: "someone-else@example.com",
+    });
+    expect(res.status).toBe(200);
+    const [payload] = migrateGuestAccount.mock.calls[0];
+    expect(payload.email).toBeUndefined();
+  });
+
+  it("forwards the verified token email when the body matches it (case-insensitive)", async () => {
+    await postMigrateGuest({ permanentUid: "body_uid", email: "Verified@Example.com" });
+    const [payload] = migrateGuestAccount.mock.calls[0];
+    expect(payload.email).toBe(VERIFIED_USER.email);
+  });
+
+  it("forwards the verified token email when the body omits it", async () => {
+    await postMigrateGuest({ permanentUid: "body_uid" });
+    const [payload] = migrateGuestAccount.mock.calls[0];
+    expect(payload.email).toBe(VERIFIED_USER.email);
+  });
+
+  it("drops even a matching email when the token marks it unverified", async () => {
+    verifyIdToken.mockResolvedValue({ ...VERIFIED_USER, email_verified: false });
+    await postMigrateGuest({ permanentUid: "body_uid", email: VERIFIED_USER.email });
+    const [payload] = migrateGuestAccount.mock.calls[0];
+    expect(payload.email).toBeUndefined();
+  });
+
   it("fails closed at 401 when the ID token cannot be verified", async () => {
     // NOT `mockRejectedValueOnce`: the token is verified twice by design — once
     // early, to key the rate-limit bucket on the uid (see

@@ -176,6 +176,31 @@ describe("POST /support/feedback order ownership", () => {
     expect(feedbackWrites()).toHaveLength(0);
   });
 
+  // W21-R5-F2: the same canonical ownership rule as customerCancel.
+  it("a stale disagreeing alias is not ownership: the canonical customerId may file", async () => {
+    h.docs.set("orders/ord_conflict", { customerId: "u_owner", userId: "u_other" });
+    const res = await post({ rating: 5, orderId: "ord_conflict" });
+    expect(res.status).toBe(201);
+    expect(feedbackWrites()[0].data.orderId).toBe("ord_conflict");
+  });
+
+  it("the disagreeing alias cannot file feedback on the canonical owner's order", async () => {
+    h.docs.set("orders/ord_conflict", { customerId: "u_owner", userId: "u_other" });
+    const res = await post({ rating: 1, orderId: "ord_conflict" }, "other-token");
+    expect(res.status).toBe(403);
+    expect(feedbackWrites()).toHaveLength(0);
+  });
+
+  it("the guest-migration stamp keeps the canonical owner's access", async () => {
+    h.docs.set("orders/ord_migrated", {
+      customerId: "u_owner",
+      userId: "u_anon_source",
+      originalCustomerId: "u_anon_source",
+    });
+    const res = await post({ rating: 4, orderId: "ord_migrated" });
+    expect(res.status).toBe(201);
+  });
+
   it("still records feedback with orderId null when none is supplied", async () => {
     const res = await post({ rating: 3, comment: "fine" });
     expect(res.status).toBe(201);

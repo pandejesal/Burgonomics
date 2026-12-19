@@ -125,8 +125,10 @@ describe("POST /support/feedback route wiring", () => {
   it("verifies the caller owns orderId before writing it", () => {
     const route = routeSlice();
     expect(route).toMatch(/db\.collection\("orders"\)\.doc\(requestedOrderId\)\.get\(\)/);
-    expect(route).toMatch(/order\.customerId === customerId/);
-    expect(route).toMatch(/order\.userId === customerId/);
+    // W21-R5-F2: ownership is the canonical resolver, never an OR over the
+    // aliases - a stale/disagreeing `userId` alias must not own the order.
+    expect(route).toMatch(/isOrderOwnedByCanonicalUid\(order, customerId\)/);
+    expect(route).not.toMatch(/order\.customerId === customerId \|\|/);
     expect(route).toMatch(/FEEDBACK_ORDER_FORBIDDEN/);
   });
 });

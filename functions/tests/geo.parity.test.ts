@@ -51,4 +51,51 @@ describe("geo parity: Functions bundle vs @burgonomics/shared", () => {
       functionsServiceability(DELHI.lat, DELHI.lng, target.lat, target.lng, 0),
     ).toEqual(sharedServiceability(DELHI.lat, DELHI.lng, target.lat, target.lng, 0));
   });
+
+  // W21-R5-F1: this exact pair makes the Haversine intermediate `a` compute to
+  // 1.0000000000000002. sqrt(1 - a) was NaN, `NaN > radius` is false, and the
+  // drop was reported SERVICED with distanceKm: NaN. Both copies must clamp
+  // the domain and fail closed on an unmeasurable distance.
+  const ANTIPODAL_PICKUP = { lat: -80.6092780584182, lng: 178.3932683453561 };
+  const ANTIPODAL_DROP = { lat: 80.60927815285609, lng: -1.6067321209400234 };
+
+  it.each([
+    ["functions", functionsDistance],
+    ["shared", sharedDistance],
+  ])("%s: near-antipodal pair measures a finite distance", (_name, distance) => {
+    const km = distance(
+      ANTIPODAL_PICKUP.lat,
+      ANTIPODAL_PICKUP.lng,
+      ANTIPODAL_DROP.lat,
+      ANTIPODAL_DROP.lng,
+    );
+    expect(Number.isFinite(km)).toBe(true);
+    expect(km).toBeGreaterThan(20_000);
+    expect(km).toBeLessThanOrEqual(20_015.1);
+  });
+
+  it.each([
+    ["functions", functionsServiceability],
+    ["shared", sharedServiceability],
+  ])("%s: near-antipodal pair is NOT serviceable", (_name, serviceability) => {
+    const result = serviceability(
+      ANTIPODAL_PICKUP.lat,
+      ANTIPODAL_PICKUP.lng,
+      ANTIPODAL_DROP.lat,
+      ANTIPODAL_DROP.lng,
+      8,
+    );
+    expect(result.isServiced).toBe(false);
+    expect(Number.isFinite(result.distanceKm)).toBe(true);
+  });
+
+  it.each([
+    ["functions", functionsServiceability],
+    ["shared", sharedServiceability],
+  ])("%s: non-finite coordinates fail closed as unserviceable", (_name, serviceability) => {
+    const result = serviceability(Number.NaN, 0, 0, 0, 8);
+    expect(result.isServiced).toBe(false);
+    expect(result.distanceKm).toBe(Infinity);
+    expect(result.reason).toBe("unmeasurable distance");
+  });
 });

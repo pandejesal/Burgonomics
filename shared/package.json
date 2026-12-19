@@ -8,7 +8,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/pricing-parity.test.mjs tests/dateUtils.test.mjs tests/cryptoUtils.test.mjs"
+    "test": "node --test tests/pricing-parity.test.mjs tests/dateUtils.test.mjs tests/cryptoUtils.test.mjs tests/geo.utils.test.mjs"
   },
   "dependencies": {},
   "devDependencies": {

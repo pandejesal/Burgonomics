@@ -35,6 +35,8 @@ export interface MigrationCaller {
   uid?: string;
   phone_number?: string;
   email?: string;
+  /** ID-token email verification flag; `false` means the email is unproven. */
+  email_verified?: boolean;
 }
 
 export interface MigrationOptions {
@@ -581,10 +583,26 @@ export async function migrateGuestAccount(
   // existing caller sees the truth.
 
 
-  // 5. UPDATE PERMANENT USER PROFILE (phone = verified only)
+  // 5. UPDATE PERMANENT USER PROFILE (phone and email = verified only)
+  //
+  // F3 (W21-R5): users/{uid}.email is consumed by account erasure as a KNOWN
+  // identity email (it matches admin_audit_logs.actorEmail), so a
+  // caller-asserted body email must never land here. The route already
+  // forwards only the ID-token email; this second check keeps every other
+  // caller honest: persist the email only when it matches the verified
+  // caller email. Otherwise drop it (safe default) - nothing is written.
+  const callerEmail = typeof caller?.email === "string" ? caller.email.trim() : "";
+  const claimedEmail = typeof email === "string" ? email.trim() : "";
+  const verifiedEmail =
+    callerEmail &&
+    caller?.email_verified !== false &&
+    claimedEmail &&
+    claimedEmail.toLowerCase() === callerEmail.toLowerCase()
+      ? callerEmail
+      : "";
   const userUpdates: Record<string, any> = {
     ...(verifiedPhone ? { phone: verifiedPhone } : {}),
-    ...(email ? { email } : {}),
+    ...(verifiedEmail ? { email: verifiedEmail } : {}),
     ...(name ? { name } : {}),
     addresses: dedupedAddresses,
     updatedAt: FieldValue.serverTimestamp(),

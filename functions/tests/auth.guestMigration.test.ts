@@ -687,4 +687,70 @@ describe("Auth Module — Guest Account Migration, Order Relink & Loyalty Fraud 
       expect(savedDocs["users/usr_unverified_ph_1"].phone).toBeUndefined();
     });
   });
+
+  describe("5. F3 (W21-R5): only a verified caller email is persisted", () => {
+    const permanentUid = "usr_email_identity_1";
+
+    it("drops a body email that does not match the verified caller email", async () => {
+      // users/{uid}.email is a KNOWN identity email for account erasure:
+      // persisting a caller-asserted address would let it steer redaction onto
+      // another account's audit rows.
+      await migrateGuestAccount(
+        { permanentUid, email: "victim@example.com" },
+        { uid: permanentUid, email: "caller@example.com" }
+      );
+      expect(savedDocs[`users/${permanentUid}`].email).toBeUndefined();
+    });
+
+    it("persists the verified caller email when the body matches (case-insensitive)", async () => {
+      await migrateGuestAccount(
+        { permanentUid, email: "Caller@Example.com" },
+        { uid: permanentUid, email: "caller@example.com" }
+      );
+      expect(savedDocs[`users/${permanentUid}`].email).toBe("caller@example.com");
+    });
+
+    it("drops the email when the caller has no verified email", async () => {
+      await migrateGuestAccount({ permanentUid, email: "victim@example.com" }, { uid: permanentUid });
+      expect(savedDocs[`users/${permanentUid}`].email).toBeUndefined();
+    });
+
+    it("drops even a matching email when the token marks it unverified", async () => {
+      await migrateGuestAccount(
+        { permanentUid, email: "caller@example.com" },
+        { uid: permanentUid, email: "caller@example.com", email_verified: false }
+      );
+      expect(savedDocs[`users/${permanentUid}`].email).toBeUndefined();
+    });
+
+    it("a forged profile email never becomes the erasure known-email identity", async () => {
+      const { readDeletedAccountContext, auditLogAnonymisationPatch } = await import(
+        "../src/modules/auth/accountAnonymisation"
+      );
+      const victimEmail = "victim@example.com";
+      savedDocs["admin_audit_logs/audit_victim"] = {
+        action: "staff.action",
+        actorUid: "usr_victim",
+        actorEmail: victimEmail,
+        metadata: { actorEmail: victimEmail },
+      };
+
+      await migrateGuestAccount(
+        { permanentUid, email: victimEmail },
+        { uid: permanentUid, email: "attacker@example.com" }
+      );
+
+      const context = await readDeletedAccountContext(permanentUid);
+      expect(context.identifiers.email).toBeNull();
+      // With no known email for the deleted account, another user's audit row
+      // is not "about" it and stays untouched.
+      expect(
+        auditLogAnonymisationPatch(
+          savedDocs["admin_audit_logs/audit_victim"],
+          permanentUid,
+          context.identifiers
+        )
+      ).toEqual({});
+    });
+  });
 });

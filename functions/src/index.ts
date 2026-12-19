@@ -172,6 +172,7 @@ import {
 } from "./modules/dispatch/shadowfax.reconcile";
 import { bumpOrderStatus } from "./modules/orders/orderStatus";
 import { cancelOrderAsCustomer } from "./modules/orders/customerCancel";
+import { isOrderOwnedByCanonicalUid } from "./modules/orders/orderOwnership";
 import {
   createOrderRating,
   isAnonymousAuthUser,
@@ -3416,9 +3417,11 @@ app.post(
       if (requestedOrderId) {
         const orderSnap = await db.collection("orders").doc(requestedOrderId).get();
         const order = orderSnap?.exists ? orderSnap.data() : null;
-        const owns =
-          !!order &&
-          (order.customerId === customerId || order.userId === customerId);
+        // Canonical ownership (same rule as customerCancel): `customerId` owns,
+        // `userId` is only the legacy fallback when `customerId` is absent. The
+        // OR this replaced let a stale/disagreeing alias file feedback on an
+        // order that was not its own.
+        const owns = !!order && isOrderOwnedByCanonicalUid(order, customerId);
         if (!owns) {
           // Same answer for "no such order" and "someone else's order": the
           // caller learns nothing about which ids exist.
@@ -4109,12 +4112,27 @@ app.post(
         res.status(400).json({ error: "Missing authenticated customer UID" });
         return;
       }
+      // F3 (W21-R5): users/{uid}.email is a KNOWN identity email for account
+      // erasure (audit actorEmail matching), so a caller-asserted body email
+      // must never be persisted. Only the ID-token email may be written, and
+      // only when it is verified and the body does not contradict it; a
+      // mismatched or unverified email is dropped (safe default).
+      const tokenEmail =
+        typeof (req.user as any)?.email === "string" ? (req.user as any).email.trim() : "";
+      const bodyEmail = typeof req.body.email === "string" ? req.body.email.trim() : "";
+      const verifiedTokenEmail =
+        tokenEmail && (req.user as any)?.email_verified !== false ? tokenEmail : "";
+      const profileEmail =
+        verifiedTokenEmail &&
+        (!bodyEmail || bodyEmail.toLowerCase() === verifiedTokenEmail.toLowerCase())
+          ? verifiedTokenEmail
+          : undefined;
       const result = await migrateGuestAccount(
         {
           ...req.body,
           permanentUid,
           phone: req.body.phone || (req.user as any)?.phone_number,
-          email: req.body.email || (req.user as any)?.email,
+          email: profileEmail,
         },
         // M4: the second argument is the ID-token-verified caller. Without it
         // the service's caller/target bind and the OTP-verified-phone

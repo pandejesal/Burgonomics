@@ -153,6 +153,45 @@ describe("F24 customerCancel — transactional ownership and cancellable state",
     expect(res.alreadyCancelled).toBe(false);
   });
 
+  // W21-R5-F2: ownership is the canonical resolver, not an OR over the aliases.
+  it("a disagreeing alias is NOT ownership: the canonical customerId cancels", async () => {
+    savedDocs["orders/ord_1"] = OWNED({ customerId: "cust_a", userId: "cust_b" });
+    const res = await cancelOrderAsCustomer({ orderId: "ord_1", uid: "cust_a" });
+    expect(res.alreadyCancelled).toBe(false);
+    expect(savedDocs["orders/ord_1"].status.code).toBe("CANCELLED");
+  });
+
+  it("a disagreeing alias cannot cancel someone else's order", async () => {
+    savedDocs["orders/ord_1"] = OWNED({ customerId: "cust_a", userId: "cust_b" });
+    await expect(cancelOrderAsCustomer({ orderId: "ord_1", uid: "cust_b" })).rejects.toMatchObject({
+      statusCode: 403,
+    });
+    expect(savedDocs["orders/ord_1"].status.code).toBe("PLACED");
+    expect(effects.calls).toHaveLength(0);
+  });
+
+  it("the guest-migration stamp keeps the canonical owner in control", async () => {
+    // guestMigration rewrites customerId to the permanent uid, leaves userId on
+    // the anonymous source uid and stamps that uid in originalCustomerId.
+    savedDocs["orders/ord_1"] = OWNED({
+      customerId: "cust_permanent",
+      userId: "cust_anon",
+      originalCustomerId: "cust_anon",
+    });
+    const res = await cancelOrderAsCustomer({ orderId: "ord_1", uid: "cust_permanent" });
+    expect(res.alreadyCancelled).toBe(false);
+
+    // The anonymous source is the alias, not an owner: it stays refused.
+    savedDocs["orders/ord_2"] = OWNED({
+      customerId: "cust_permanent",
+      userId: "cust_anon",
+      originalCustomerId: "cust_anon",
+    });
+    await expect(
+      cancelOrderAsCustomer({ orderId: "ord_2", uid: "cust_anon" })
+    ).rejects.toMatchObject({ statusCode: 403 });
+  });
+
   it("409s a terminal order (no second write, no side effects)", async () => {
     savedDocs["orders/ord_1"] = OWNED({
       status: { code: "DELIVERED", kind: "completed", terminal: true },
