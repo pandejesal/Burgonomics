@@ -20,10 +20,16 @@ export class SecureRandomUnavailableError extends Error {
 /**
  * Generates a cryptographically secure random alphanumeric string of the specified length.
  *
+ * Uses rejection sampling so every character is uniformly distributed: a raw
+ * `word % charset.length` would be biased because 2**32 is not a multiple of the
+ * 62-character charset (the first `2**32 % 62` = 4 characters would each have
+ * one extra preimage).
+ *
  * @throws {SecureRandomUnavailableError} when `crypto.getRandomValues` is unavailable.
  */
 export function generateSecureId(length = 12): string {
   const charset = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+  const charsetLength = charset.length;
   const cryptoObj =
     typeof globalThis !== "undefined" ? globalThis.crypto : undefined;
 
@@ -31,11 +37,20 @@ export function generateSecureId(length = 12): string {
     throw new SecureRandomUnavailableError();
   }
 
-  const randomArray = new Uint32Array(length);
-  cryptoObj.getRandomValues(randomArray);
+  // Largest multiple of the charset inside the 32-bit range. Words at or above
+  // it belong to the biased tail and are discarded and redrawn; every accepted
+  // residue then has exactly Math.floor(2**32 / 62) preimages.
+  const rejectionLimit =
+    Math.floor(0x100000000 / charsetLength) * charsetLength;
   let result = "";
-  for (let i = 0; i < length; i++) {
-    result += charset[randomArray[i] % charset.length];
+  while (result.length < length) {
+    const randomArray = new Uint32Array(length - result.length);
+    cryptoObj.getRandomValues(randomArray);
+    for (let i = 0; i < randomArray.length; i++) {
+      const word = randomArray[i];
+      if (word >= rejectionLimit) continue;
+      result += charset[word % charsetLength];
+    }
   }
   return result;
 }
