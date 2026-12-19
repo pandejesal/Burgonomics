@@ -1933,6 +1933,87 @@ test("REGRESSION: an unbannered archive record fails the banner guard", () => {
   );
 });
 
+/**
+ * W25-R7-F01: 17 references/verification/*.md were dispatched companion
+ * templates whose "Pending — to be filled" line and unchecked acceptance boxes
+ * read like a completed verification record. An incomplete record must say so
+ * (dated banner, not a verdict) instead of looking finished.
+ */
+const INCOMPLETE_RECORD_BANNER =
+  /Historical\s*\/\s*incomplete record[^\n]*\b20\d\d-\d\d-\d\d\b[\s\S]{0,400}?not a verification verdict/i;
+const PENDING_TEMPLATE = /Pending\s*[—–-]\s*to be filled|to be filled by the coder/i;
+
+function verificationRecordProblems(name, text) {
+  const problems = [];
+  if (PENDING_TEMPLATE.test(text)) {
+    problems.push(`${name}: still carries the 'Pending — to be filled' template line`);
+  }
+  if (/^- \[ \]/m.test(text) && !INCOMPLETE_RECORD_BANNER.test(text.slice(0, 2000))) {
+    problems.push(`${name}: has unchecked acceptance boxes but no dated historical/incomplete banner`);
+  }
+  return problems;
+}
+
+test("verification records are either complete or banner-marked incomplete", () => {
+  const dir = path.join(ROOT, "references", "verification");
+  const files = readdirSync(dir).filter((entry) => entry.endsWith(".md"));
+  assert.ok(files.length >= 17, `expected the verification records, found ${files.length}`);
+  const problems = files.flatMap((entry) =>
+    verificationRecordProblems(`references/verification/${entry}`, readFileSync(path.join(dir, entry), "utf8")),
+  );
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+test("REGRESSION: an unbannered incomplete verification record fails", () => {
+  const template = "# Task 9.9 - verification record\n\nPending — to be filled by the coder on dispatch.\n\n- [ ] Acceptance.\n";
+  assert.equal(verificationRecordProblems("fixture.md", template).length, 2);
+  assert.deepEqual(
+    verificationRecordProblems(
+      "fixture.md",
+      [
+        "# Task 9.9",
+        "",
+        "> **Historical / incomplete record (reviewed 2026-12-20) — evidence was never",
+        "> filled; not a verification verdict.**",
+        "",
+        "Not recorded.",
+        "",
+        "- [ ] Acceptance.",
+        "",
+      ].join("\n"),
+    ),
+    [],
+  );
+});
+
+/**
+ * W25-R7-F02: stage output summaries presented obsolete artifacts, branches,
+ * SHAs and PASS claims as current ("Current Posture", "Full ecosystem pipeline
+ * complete"). Every summary now carries a dated historical banner, and the
+ * current-status phrasing is banned outright.
+ */
+const STAGE_HISTORICAL_BANNER =
+  /Historical record[^\n]*\b20\d\d-\d\d-\d\d\b[\s\S]{0,600}?not current verification/i;
+
+test("stage output summaries are banner-marked historical", () => {
+  const stages = readdirSync(path.join(ROOT, "stages"), { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => `stages/${entry.name}/output/stage_summary.md`)
+    .filter((rel) => existsSync(path.join(ROOT, rel)));
+  assert.ok(stages.length >= 13, `expected every stage summary, found ${stages.length}`);
+  const problems = [];
+  for (const rel of stages) {
+    const text = readFileSync(path.join(ROOT, rel), "utf8");
+    if (!STAGE_HISTORICAL_BANNER.test(text.slice(0, 1500))) {
+      problems.push(`${rel}: missing the dated historical banner`);
+    }
+    for (const phrase of ["## Current Posture", "Full ecosystem pipeline complete"]) {
+      if (text.includes(phrase)) problems.push(`${rel}: still states '${phrase}' as current`);
+    }
+  }
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
 test("historical root docs are banner-marked as superseded", () => {
   for (const [rel, banner] of Object.entries(HISTORICAL_DOCS)) {
     const text = readFileSync(path.join(ROOT, rel), "utf8");
@@ -2009,7 +2090,26 @@ test("REGRESSION: an undated '1017 passed' line fails the stage test-count guard
  * W8-R7-F9: the root `.gitignore` ignored `test-results/` but not the generated
  * HTML report or the browser cache, so a Playwright run left committable build
  * output in the tree. The patterns are pinned so they cannot be dropped again.
+ *
+ * W25-R4-F05: an ignore rule does not untrack a file committed before it -
+ * `test-results/.last-run.json` stayed in the index. The guard now asks git,
+ * fail-closed on a git error, and the injected fixture below proves the check
+ * is not vacuous.
  */
+function trackedFiles(root, pathspec) {
+  const result = spawnSync("git", ["ls-files", "--", pathspec], { cwd: root, encoding: "utf8" });
+  if (result.error || result.status !== 0) {
+    throw new Error(
+      `git ls-files ${pathspec} failed (fail closed): ${result.error?.message ?? result.stderr}`,
+    );
+  }
+  return result.stdout.split(/\r?\n/).filter(Boolean);
+}
+
+function trackedGeneratedOutputProblems(name, tracked) {
+  return tracked.map((rel) => `${name}: generated output is tracked: ${rel} (run: git rm --cached ${rel})`);
+}
+
 test("generated Playwright output stays out of the tracked tree", () => {
   const ignored = readFileSync(path.join(ROOT, ".gitignore"), "utf8")
     .split(/\r?\n/)
@@ -2017,6 +2117,53 @@ test("generated Playwright output stays out of the tracked tree", () => {
   for (const pattern of ["playwright-report/", "playwright/.cache/"]) {
     assert.ok(ignored.includes(pattern), `.gitignore must ignore ${pattern}`);
   }
+
+  // Negative fixture: a tracked generated path must be reported with its
+  // removal command, and an empty list must stay clean.
+  assert.deepEqual(trackedGeneratedOutputProblems("test-results", ["test-results/.last-run.json"]), [
+    "test-results: generated output is tracked: test-results/.last-run.json (run: git rm --cached test-results/.last-run.json)",
+  ]);
+  assert.deepEqual(trackedGeneratedOutputProblems("test-results", []), []);
+
+  const tracked = trackedFiles(ROOT, "test-results");
+  const problems = trackedGeneratedOutputProblems("test-results", tracked);
+  assert.deepEqual(problems, [], `${problems.join("\n")}\nRemove the tracked output from the index.`);
+});
+
+/**
+ * W25-R4-F07: the README quick start installed the partner app with a bare
+ * `npm install --prefix burgonomics-partner`, contradicting the partner
+ * dependency policy (`npm ci --ignore-scripts`; install scripts never run).
+ */
+function partnerInstallProblems(name, text) {
+  const problems = [];
+  text.split(/\r?\n/).forEach((line, index) => {
+    if (!/\bnpm\s+(?:install|ci)\b/.test(line)) return;
+    if (!/burgonomics-partner/.test(line)) return;
+    if (/--ignore-scripts/.test(line)) return;
+    problems.push(`${name}:${index + 1} installs burgonomics-partner without --ignore-scripts: ${line.trim()}`);
+  });
+  return problems;
+}
+
+test("root docs never install the partner app without --ignore-scripts", () => {
+  const docs = readdirSync(ROOT, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".md"))
+    .map((entry) => entry.name);
+  const problems = docs.flatMap((rel) =>
+    partnerInstallProblems(rel, readFileSync(path.join(ROOT, rel), "utf8")),
+  );
+  assert.deepEqual(problems, [], problems.join("\n"));
+  assert.match(
+    readFileSync(path.join(ROOT, "README.md"), "utf8"),
+    /npm ci --ignore-scripts --prefix burgonomics-partner/,
+    "the quick start must keep the partner install script-free",
+  );
+});
+
+test("REGRESSION: a bare partner install line fails the guard", () => {
+  assert.equal(partnerInstallProblems("README.md", "npm install --prefix burgonomics-partner").length, 1);
+  assert.equal(partnerInstallProblems("README.md", "npm ci --ignore-scripts --prefix burgonomics-partner").length, 0);
 });
 
 /**
@@ -4345,7 +4492,7 @@ test("dated release snapshots banner resolved legal facts and mark every stale a
 
 /**
  * W24-R7-F01: the production hosting base is reachable (HTTP 200 observed
- * 2026-12-19) but the LIVE legal pages still serve the pre-2026-12-19 bundle as
+ * 2026-12-20) but the LIVE legal pages still serve the pre-2026-12-19 bundle as
  * of 2026-12-20 (stale privacy@/nodal@/DPO/[TO BE SUPPLIED] copy; the
  * delete-account route answers with the SPA shell). A doc may state the base /
  * reachability fact; presenting the legal CONTENT as verified live is a claim
@@ -4376,7 +4523,7 @@ test("live legal content is never presented as verified before the redeploy", ()
   assert.equal(
     legalLiveOverclaimProblems(
       "fixture.md",
-      "Production base https://burgonomics.web.app (legal index verified live 2026-12-19).",
+      "Production base https://burgonomics.web.app (legal index verified live 2026-12-20).",
     ).length,
     1,
     "the unqualified legal-index-verified claim must be rejected",
@@ -4384,7 +4531,7 @@ test("live legal content is never presented as verified before the redeploy", ()
   assert.deepEqual(
     legalLiveOverclaimProblems(
       "fixture.md",
-      "The base is reachable (HTTP 200, 2026-12-19); the legal pages are not verified live and need a redeploy pending APPLE_TEAM_ID.",
+      "The base is reachable (HTTP 200, 2026-12-20); the legal pages are not verified live and need a redeploy pending APPLE_TEAM_ID.",
     ),
     [],
     "reachability plus an explicit redeploy qualifier is allowed",

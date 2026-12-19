@@ -72,6 +72,37 @@ const AASA = "/.well-known/apple-app-site-association";
 const ASSETLINKS = "/.well-known/assetlinks.json";
 
 /**
+ * W25-R4-F03: the Universal Link paths the shipped generator writes
+ * (`scripts/generate-aasa.mjs` in both app repos), keyed by app-id suffix. A
+ * correct appID with `paths: ["*"]` would make the app claim every URL, and a
+ * missing path silently breaks that flow - both must fail the audit.
+ */
+export const AASA_EXPECTED_PATHS = {
+  ".com.burgonomics": ["/orders/*", "/menu/*", "/profile/*"],
+  ".com.burgonomics.partner": ["/orders/*", "/tickets/*"],
+};
+
+/** Every app id on an AASA detail (legacy `appID` or current `appIDs`). */
+function detailAppIds(detail) {
+  const ids = [];
+  if (Array.isArray(detail?.appIDs)) ids.push(...detail.appIDs);
+  if (typeof detail?.appID === "string") ids.push(detail.appID);
+  return ids;
+}
+
+/** Every path on an AASA detail (`paths` or the component form). */
+function detailPaths(detail) {
+  const paths = [];
+  if (Array.isArray(detail?.paths)) paths.push(...detail.paths.map(String));
+  if (Array.isArray(detail?.components)) {
+    for (const component of detail.components) {
+      if (component && typeof component["/"] === "string") paths.push(component["/"]);
+    }
+  }
+  return paths;
+}
+
+/**
  * Inclusive-GST wording. The owner's 2026-12-16 decision made GST exclusive
  * (menu prices are pre-GST; 5% = CGST 2.5% + SGST 2.5% is added at checkout on
  * food and packaging, never on delivery), so any of these on a live page is a
@@ -96,15 +127,42 @@ function headerValue(headers, name) {
   return key === undefined ? undefined : headers[key];
 }
 
-/** Directive -> token list, e.g. script-src -> ["'self'", "https://…"]. */
+/**
+ * Directive -> token list, e.g. script-src -> ["'self'", "https://…"].
+ *
+ * W25-R4-F01: the FIRST occurrence wins. A browser ignores every later
+ * occurrence of a directive, so the previous Map.set (last wins) audited a
+ * policy the browser never enforces: `script-src 'self'; script-src
+ * 'unsafe-inline'` is actually governed by the strict first value, and the
+ * reverse order is actually weak.
+ */
 export function cspDirectives(csp) {
   const directives = new Map();
   for (const part of String(csp ?? "").split(";")) {
     const tokens = part.trim().split(/\s+/).filter(Boolean);
     if (tokens.length === 0) continue;
-    directives.set(tokens[0].toLowerCase(), tokens.slice(1));
+    const name = tokens[0].toLowerCase();
+    if (!directives.has(name)) directives.set(name, tokens.slice(1));
   }
   return directives;
+}
+
+/**
+ * Directive names that occur more than once. Browsers ignore every occurrence
+ * after the first, so a duplicate is ambiguous for a human reader and a defect
+ * for the lane even when the first policy is the strict one.
+ */
+export function duplicateCspDirectives(csp) {
+  const seen = new Set();
+  const duplicates = [];
+  for (const part of String(csp ?? "").split(";")) {
+    const tokens = part.trim().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) continue;
+    const name = tokens[0].toLowerCase();
+    if (seen.has(name)) duplicates.push(name);
+    else seen.add(name);
+  }
+  return duplicates;
 }
 
 function parseJson(body) {
@@ -131,6 +189,31 @@ function ogUrl(html) {
 
 function normaliseBase(baseUrl) {
   return String(baseUrl).replace(/\/+$/, "");
+}
+
+/**
+ * W25-R4-F02: the canonical/og:url check used `startsWith(base)`, so
+ * `https://burgonomics.web.app.evil.example/` passed - the real host is only a
+ * string prefix of the lookalike. Parse both URLs and compare origins exactly,
+ * keeping the base-path requirement. Unparseable values fail closed.
+ */
+export function urlSiteProblem(candidate, base) {
+  let url;
+  let baseUrl;
+  try {
+    url = new URL(candidate);
+    baseUrl = new URL(base);
+  } catch {
+    return `is not a parseable URL: ${candidate}`;
+  }
+  if (url.origin !== baseUrl.origin) {
+    return `points at ${candidate}, expected origin ${baseUrl.origin}`;
+  }
+  const basePath = baseUrl.pathname.replace(/\/+$/, "");
+  if (basePath && url.pathname !== basePath && !url.pathname.startsWith(`${basePath}/`)) {
+    return `points at ${candidate}, outside the expected path ${basePath}`;
+  }
+  return undefined;
 }
 
 /**
@@ -169,6 +252,13 @@ function auditCsp(site, path, problems) {
     return;
   }
   const directives = cspDirectives(csp);
+  // W25-R4-F01: a repeated directive is reported regardless of which copy is
+  // stronger - the browser only honours the first and the rest are dead text.
+  for (const directive of duplicateCspDirectives(csp)) {
+    problems.push(
+      `${site.baseUrl}${path}: CSP repeats the ${directive} directive (browsers ignore every occurrence after the first)`,
+    );
+  }
   const scriptSrc = directives.get("script-src") ?? directives.get("default-src") ?? [];
   for (const token of ["'unsafe-inline'", "'unsafe-eval'"]) {
     if (scriptSrc.includes(token)) {
@@ -195,6 +285,17 @@ function auditAssociation(site, path, { packageName, appIdSuffix }, problems) {
   if (page.error) {
     problems.push(`${site.baseUrl}${path}: unreachable (${page.error})`);
     return;
+  }
+  // W25-R4-F03: Apple and Google fetch the association files directly; a
+  // redirect (even to the same content elsewhere) makes verification fail, and
+  // the old audit threw the final URL away. fetchPage now records it.
+  const expectedUrl = `${normaliseBase(site.baseUrl)}${path}`;
+  const finalUrl = page.finalUrl ?? page.url;
+  if (page.redirected || (finalUrl && normaliseBase(finalUrl) !== expectedUrl)) {
+    problems.push(
+      `${site.baseUrl}${path}: ${page.redirected ? "redirected" : "served from"} ${finalUrl ?? "(unknown URL)"}; ` +
+        "association files must be served directly with no redirect",
+    );
   }
   if (page.status !== 200) {
     problems.push(`${site.baseUrl}${path}: HTTP ${page.status}, expected 200`);
@@ -226,16 +327,36 @@ function auditAssociation(site, path, { packageName, appIdSuffix }, problems) {
     }
     // Apple's current format is `appIDs: [...]`; the shipped generator writes
     // the legacy single `appID: "TEAMID.bundle"`. Accept both, never skip.
-    const appIDs = details.flatMap((detail) => {
-      const ids = [];
-      if (Array.isArray(detail?.appIDs)) ids.push(...detail.appIDs);
-      if (typeof detail?.appID === "string") ids.push(detail.appID);
-      return ids;
-    });
+    const appIDs = details.flatMap((detail) => detailAppIds(detail));
     if (appIDs.length === 0) {
       problems.push(`${site.baseUrl}${path}: no appIDs in applinks.details`);
-    } else if (!appIDs.some((appID) => String(appID).endsWith(appIdSuffix))) {
+      return;
+    }
+    if (!appIDs.some((appID) => String(appID).endsWith(appIdSuffix))) {
       problems.push(`${site.baseUrl}${path}: no appID ends with ${appIdSuffix}`);
+      return;
+    }
+    // W25-R4-F03: a right appID with `paths: ["*"]` (or missing /tickets/*)
+    // still claims links the app cannot route. Pin the generator's exact path
+    // set per app id.
+    const expectedPaths = AASA_EXPECTED_PATHS[appIdSuffix] ?? [];
+    const matchingDetails = details.filter((detail) =>
+      detailAppIds(detail).some((appID) => String(appID).endsWith(appIdSuffix)),
+    );
+    const configuredPaths = [...new Set(matchingDetails.flatMap(detailPaths))];
+    const missingPaths = expectedPaths.filter((candidate) => !configuredPaths.includes(candidate));
+    const unexpectedPaths = configuredPaths.filter((candidate) => !expectedPaths.includes(candidate));
+    if (missingPaths.length > 0) {
+      problems.push(
+        `${site.baseUrl}${path}: AASA paths missing ${missingPaths.join(", ")} ` +
+          `(configured: ${configuredPaths.join(", ") || "(none)"})`,
+      );
+    }
+    if (unexpectedPaths.length > 0) {
+      problems.push(
+        `${site.baseUrl}${path}: AASA paths not expected ${unexpectedPaths.join(", ")} ` +
+          `(expected: ${expectedPaths.join(", ")})`,
+      );
     }
     return;
   }
@@ -250,6 +371,21 @@ function auditAssociation(site, path, { packageName, appIdSuffix }, problems) {
   if (!entry) {
     problems.push(`${site.baseUrl}${path}: no target for package ${packageName}`);
     return;
+  }
+  // W25-R4-F03: a package name alone is not a verified Android App Link
+  // statement - the target namespace and the handle_all_urls relation must be
+  // right too, or Google never verifies the domain.
+  if (entry.target.namespace !== "android_app") {
+    problems.push(
+      `${site.baseUrl}${path}: target.namespace is ${entry.target.namespace ?? "(missing)"}, expected android_app`,
+    );
+  }
+  const relations = Array.isArray(entry.relation) ? entry.relation : [];
+  if (!relations.includes("delegate_permission/common.handle_all_urls")) {
+    problems.push(
+      `${site.baseUrl}${path}: relation does not include delegate_permission/common.handle_all_urls ` +
+        `(got: ${relations.join(", ") || "(none)"})`,
+    );
   }
   const fingerprints = Array.isArray(entry.target.sha256_cert_fingerprints)
     ? entry.target.sha256_cert_fingerprints
@@ -309,17 +445,23 @@ function auditCustomer(site, problems) {
     const og = ogUrl(home.body);
     if (!canonical) {
       problems.push(`${site.baseUrl}/: no canonical link`);
-    } else if (unattachedDomainCheck && /burgonomics\.com(?:[/:?#]|$)/i.test(canonical) && !canonical.startsWith(base)) {
-      problems.push(`${site.baseUrl}/: canonical still points at the unattached burgonomics.com`);
-    } else if (!canonical.startsWith(base)) {
-      problems.push(`${site.baseUrl}/: canonical points at ${canonical}, expected ${base}`);
+    } else {
+      const problem = urlSiteProblem(canonical, base);
+      if (unattachedDomainCheck && /burgonomics\.com(?:[/:?#]|$)/i.test(canonical) && problem) {
+        problems.push(`${site.baseUrl}/: canonical still points at the unattached burgonomics.com`);
+      } else if (problem) {
+        problems.push(`${site.baseUrl}/: canonical ${problem}`);
+      }
     }
     if (!og) {
       problems.push(`${site.baseUrl}/: no og:url`);
-    } else if (unattachedDomainCheck && /burgonomics\.com(?:[/:?#]|$)/i.test(og) && !og.startsWith(base)) {
-      problems.push(`${site.baseUrl}/: og:url still points at the unattached burgonomics.com`);
-    } else if (!og.startsWith(base)) {
-      problems.push(`${site.baseUrl}/: og:url points at ${og}, expected ${base}`);
+    } else {
+      const problem = urlSiteProblem(og, base);
+      if (unattachedDomainCheck && /burgonomics\.com(?:[/:?#]|$)/i.test(og) && problem) {
+        problems.push(`${site.baseUrl}/: og:url still points at the unattached burgonomics.com`);
+      } else if (problem) {
+        problems.push(`${site.baseUrl}/: og:url ${problem}`);
+      }
     }
   }
 
@@ -388,12 +530,16 @@ export async function fetchPage(url, { attempts = 1, delayMs = 0, fetchImpl = gl
       const body = await response.text();
       const headers = {};
       for (const [key, value] of response.headers) headers[key.toLowerCase()] = value;
+      // W25-R4-F03: keep the final URL. `redirect: "follow"` hides a redirect,
+      // but Apple/Google require the association files to answer directly.
+      const finalUrl = typeof response.url === "string" && response.url ? response.url : url;
+      const redirected = Boolean(response.redirected) || finalUrl !== url;
       // Retry any failure status: right after a deploy the CDN can still 404 a
       // freshly uploaded route. A real failure exhausts the bounded attempts.
       if (response.status >= 400 && attempt < attempts) {
         lastError = new Error(`HTTP ${response.status}`);
       } else {
-        return { status: response.status, headers, body };
+        return { status: response.status, headers, body, finalUrl, redirected };
       }
     } catch (error) {
       lastError = error;

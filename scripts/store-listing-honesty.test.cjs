@@ -370,8 +370,8 @@ test("every remaining claim is marked as verified or as needing a human", () => 
   ]) {
     assert.match(listings, pattern, `listings missing human-supplied marker: ${pattern}`);
   }
-  // The production hosting base is resolved (verified live 2026-12-19), so it
-  // is stated as a fact instead of a [NEEDS] marker.
+  // The production hosting base is resolved (HTTP 200 re-verified 2026-12-20),
+  // so it is stated as a fact instead of a [NEEDS] marker.
   assert.ok(
     !/\[NEEDS: [^\]]*production hosting base/i.test(listings),
     "the production hosting base is resolved; the stale [NEEDS] marker must be gone",
@@ -537,7 +537,7 @@ test("the guide documents the shipped legal paths, Play deletion gap and native-
     assert.ok(guide.includes(required), `${GUIDE}: missing required reconciliation text: ${required}`);
   }
   // The production hosting base is evidence-backed (HTTP 200 observed
-  // 2026-12-19); no root submission doc may still carry the old [NEEDS] marker
+  // 2026-12-20); no root submission doc may still carry the old [NEEDS] marker
   // or claim it is unconfirmed. W24-R7-F03: markdown wraps a sentence at ~80
   // columns, so the pending-base check reads the flattened paragraph, not lines.
   for (const [name, text] of [

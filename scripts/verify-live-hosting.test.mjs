@@ -20,8 +20,10 @@ import {
   auditLiveHosting,
   collectSnapshot,
   cspDirectives,
+  duplicateCspDirectives,
   fetchPage,
   main,
+  urlSiteProblem,
 } from "./verify-live-hosting.mjs";
 
 /** The CSP firebase.json ships for burgonomics-app (no unsafe-inline/eval). */
@@ -78,14 +80,23 @@ const SPA_SHELL_HTML = [
   "</body></html>",
 ].join("");
 
-const aasaBody = (appId) =>
+/**
+ * The Universal Link paths the shipped generators write for each app id
+ * (`scripts/generate-aasa.mjs` in both app repos).
+ */
+const AASA_PATHS = {
+  customer: ["/orders/*", "/menu/*", "/profile/*"],
+  partner: ["/orders/*", "/tickets/*"],
+};
+
+const aasaBody = (appId, paths = AASA_PATHS.customer) =>
   JSON.stringify({
     applinks: {
       apps: [],
       details: [
         {
           appID: appId,
-          paths: ["/legal/*"],
+          paths,
         },
       ],
     },
@@ -103,8 +114,8 @@ const assetlinksBody = (packageName) =>
     },
   ]);
 
-function page(body, { status = 200, headers = {} } = {}) {
-  return { status, headers, body };
+function page(body, { status = 200, headers = {}, ...rest } = {}) {
+  return { status, headers, body, ...rest };
 }
 
 function goodCustomerSite(overrides = {}) {
@@ -133,7 +144,7 @@ function goodPartnerSite(overrides = {}) {
       headers: { "content-security-policy": PARTNER_CSP },
     }),
     "/terms": page("<p>Partner Terms/EULA</p>"),
-    "/.well-known/apple-app-site-association": page(aasaBody("ABCDE12345.com.burgonomics.partner"), {
+    "/.well-known/apple-app-site-association": page(aasaBody("ABCDE12345.com.burgonomics.partner", AASA_PATHS.partner), {
       headers: { "content-type": "application/json" },
     }),
     "/.well-known/assetlinks.json": page(assetlinksBody("com.burgonomics.partner"), {
@@ -460,8 +471,8 @@ test("main exits 0 on a fixed live snapshot and 1 on a stale one (fail closed)",
           headers,
           text: async () =>
             url.startsWith(DEFAULT_CUSTOMER_BASE)
-              ? aasaBody("ABCDE12345.com.burgonomics")
-              : aasaBody("ABCDE12345.com.burgonomics.partner"),
+              ? aasaBody("ABCDE12345.com.burgonomics", AASA_PATHS.customer)
+              : aasaBody("ABCDE12345.com.burgonomics.partner", AASA_PATHS.partner),
         };
       }
       if (url.endsWith(".well-known/assetlinks.json")) {
@@ -497,4 +508,139 @@ test("main exits 0 on a fixed live snapshot and 1 on a stale one (fail closed)",
   assert.equal(staleCode, 1);
   assert.match(stale.text(), /LIVE HOSTING FAILED/);
   assert.match(stale.text(), /HTTP 404/);
+});
+
+// --- W25-R4-F01: duplicated CSP directives ---------------------------------
+
+test("REGRESSION cspDirectives keeps the FIRST occurrence and duplicateCspDirectives reports repeats", () => {
+  const duplicated = "script-src 'self'; script-src 'unsafe-inline'";
+  assert.deepEqual(cspDirectives(duplicated).get("script-src"), ["'self'"], "the first occurrence is what a browser enforces");
+  assert.deepEqual(duplicateCspDirectives(duplicated), ["script-src"]);
+  assert.deepEqual(duplicateCspDirectives(CUSTOMER_CSP), [], "a single occurrence is not a duplicate");
+});
+
+test("REGRESSION a duplicated CSP directive fails the live audit whichever copy is stronger", () => {
+  const base = "default-src 'self'; frame-ancestors 'self'; object-src 'none'";
+  const weakFirst = goodSnapshot();
+  weakFirst.customer.pages["/"] = page(HOME_HTML, {
+    headers: { "content-security-policy": `script-src 'unsafe-inline'; script-src 'self'; ${base}` },
+  });
+  const weakProblems = auditLiveHosting(weakFirst);
+  assert.ok(weakProblems.some((p) => /repeats the script-src directive/.test(p)), weakProblems.join("\n"));
+  assert.ok(
+    weakProblems.some((p) => /script-src still allows 'unsafe-inline'/.test(p)),
+    `weak-first must be audited as weak:\n${weakProblems.join("\n")}`,
+  );
+
+  const strongFirst = goodSnapshot();
+  strongFirst.customer.pages["/"] = page(HOME_HTML, {
+    headers: { "content-security-policy": `script-src 'self'; script-src 'unsafe-inline'; ${base}` },
+  });
+  const strongProblems = auditLiveHosting(strongFirst);
+  assert.ok(strongProblems.some((p) => /repeats the script-src directive/.test(p)), strongProblems.join("\n"));
+  assert.ok(
+    !strongProblems.some((p) => /script-src still allows 'unsafe-inline'/.test(p)),
+    `the ignored second occurrence must not be audited as effective:\n${strongProblems.join("\n")}`,
+  );
+
+  // The shipped single-directive CSP stays clean.
+  assert.deepEqual(auditLiveHosting(goodSnapshot()), []);
+});
+
+// --- W25-R4-F02: canonical/og origin comparison ----------------------------
+
+test("REGRESSION a canonical/og lookalike host fails the origin comparison", () => {
+  const lookalike = `${DEFAULT_CUSTOMER_BASE}.evil.example/`;
+  const snapshot = goodSnapshot();
+  snapshot.customer.pages["/"] = page(
+    `<link rel="canonical" href="${lookalike}" /><meta property="og:url" content="${lookalike}" />`,
+    { headers: { "content-security-policy": CUSTOMER_CSP } },
+  );
+  const problems = auditLiveHosting(snapshot);
+  assert.ok(problems.some((p) => /canonical points at .*evil\.example/.test(p)), problems.join("\n"));
+  assert.ok(problems.some((p) => /og:url points at .*evil\.example/.test(p)), problems.join("\n"));
+
+  // Fail closed on an unparseable value, keep the expected path for real URLs.
+  assert.equal(urlSiteProblem("not a url", DEFAULT_CUSTOMER_BASE), "is not a parseable URL: not a url");
+  assert.equal(urlSiteProblem(`${DEFAULT_CUSTOMER_BASE}/legal/privacy`, DEFAULT_CUSTOMER_BASE), undefined);
+  assert.ok(urlSiteProblem("https://example.invalid/", DEFAULT_CUSTOMER_BASE)?.includes("expected origin"));
+  // The shipped snapshot still passes.
+  assert.deepEqual(auditLiveHosting(goodSnapshot()), []);
+});
+
+// --- W25-R4-F03: association files -----------------------------------------
+
+test("REGRESSION a redirected association file fails the live audit", async () => {
+  const snapshot = goodSnapshot();
+  snapshot.customer.pages["/.well-known/apple-app-site-association"] = page(
+    aasaBody("ABCDE12345.com.burgonomics"),
+    {
+      headers: { "content-type": "application/json" },
+      finalUrl: `${DEFAULT_CUSTOMER_BASE}/index.html`,
+      redirected: true,
+    },
+  );
+  const problems = auditLiveHosting(snapshot);
+  assert.ok(
+    problems.some((p) => /redirected .*association files must be served directly/.test(p)),
+    problems.join("\n"),
+  );
+
+  // fetchPage records the final URL and the redirect flag.
+  const fetched = await fetchPage(`${DEFAULT_CUSTOMER_BASE}/.well-known/apple-app-site-association`, {
+    fetchImpl: async () => ({
+      status: 200,
+      headers: new Headers(),
+      redirected: true,
+      url: `${DEFAULT_CUSTOMER_BASE}/index.html`,
+      text: async () => "{}",
+    }),
+  });
+  assert.equal(fetched.redirected, true);
+  assert.equal(fetched.finalUrl, `${DEFAULT_CUSTOMER_BASE}/index.html`);
+});
+
+test("REGRESSION an AASA wildcard or a missing Universal Link path fails", () => {
+  const association = "/.well-known/apple-app-site-association";
+  const json = { headers: { "content-type": "application/json" } };
+
+  const wildcard = goodSnapshot();
+  wildcard.customer.pages[association] = page(aasaBody("ABCDE12345.com.burgonomics", ["*"]), json);
+  let problems = auditLiveHosting(wildcard);
+  assert.ok(problems.some((p) => /AASA paths missing \/orders\/\*/.test(p)), problems.join("\n"));
+  assert.ok(problems.some((p) => /AASA paths not expected \*/.test(p)), problems.join("\n"));
+
+  const missingTickets = goodSnapshot();
+  missingTickets.partner.pages[association] = page(
+    aasaBody("ABCDE12345.com.burgonomics.partner", ["/orders/*"]),
+    json,
+  );
+  problems = auditLiveHosting(missingTickets);
+  assert.ok(problems.some((p) => /AASA paths missing \/tickets\/\*/.test(p)), problems.join("\n"));
+
+  // The shipped path set passes for both apps.
+  assert.deepEqual(auditLiveHosting(goodSnapshot()), []);
+});
+
+test("REGRESSION assetlinks without android_app namespace or handle_all_urls relation fails", () => {
+  const snapshot = goodSnapshot();
+  snapshot.partner.pages["/.well-known/assetlinks.json"] = page(
+    JSON.stringify([
+      {
+        relation: ["delegate_permission/common.get_login_creds"],
+        target: {
+          namespace: "web",
+          package_name: "com.burgonomics.partner",
+          sha256_cert_fingerprints: [CERT_FINGERPRINT],
+        },
+      },
+    ]),
+    { headers: { "content-type": "application/json" } },
+  );
+  const problems = auditLiveHosting(snapshot);
+  assert.ok(problems.some((p) => /target\.namespace is web, expected android_app/.test(p)), problems.join("\n"));
+  assert.ok(
+    problems.some((p) => /relation does not include delegate_permission\/common\.handle_all_urls/.test(p)),
+    problems.join("\n"),
+  );
 });

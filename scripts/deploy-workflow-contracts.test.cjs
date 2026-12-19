@@ -426,7 +426,14 @@ function runBodies(text) {
     const match = /^(\s*)run:\s*(.*)$/.exec(lines[i]);
     if (!match) continue;
     const indent = match[1].length;
-    if (match[2].trim() !== "" && match[2].trim() !== "|" && match[2].trim() !== ">") {
+    const inline = match[2].trim();
+    // W25-R4-F04: YAML block scalar indicators are `|`/`>` with an optional
+    // chomping indicator (`+`/`-`) and explicit indentation digit, in either
+    // order, plus an optional trailing comment. The old exact-match on "|"/">"
+    // treated `run: >-` (used by the deploy lanes) as a one-liner, so its body
+    // was never scanned.
+    const blockScalar = /^[|>][+-]?\d*(?:\s+#.*)?$/.test(inline);
+    if (inline !== "" && !blockScalar) {
       bodies.push({ line: i + 1, text: match[2] });
       continue;
     }
@@ -503,6 +510,24 @@ test("REGRESSION: the old interpolated confirm_project shape is rejected", () =>
   ].join("\n");
   const noAllowlistProblems = confirmGateProblems("deploy-production.yml", noAllowlist, "burgonomics-prod", noAllowlist);
   assert.ok(noAllowlistProblems.some((p) => /does not pin the allowlisted target/.test(p)), noAllowlistProblems.join("\n"));
+});
+
+test("REGRESSION: a run block with a chomping indicator is scanned as a script body", () => {
+  const workflow = [
+    "      - name: Gate",
+    "        run: |-",
+    '          echo "${{ inputs.confirm_project }}"',
+    "      - name: Folded with comment",
+    "        run: >- # folded block",
+    "          echo done",
+    "      - name: One-liner",
+    "        run: echo plain",
+  ].join("\n");
+  const bodies = runBodies(workflow);
+  assert.equal(bodies.length, 3, JSON.stringify(bodies));
+  assert.match(bodies[0].text, /\$\{\{\s*inputs\.confirm_project\s*\}\}/);
+  assert.match(bodies[1].text, /echo done/);
+  assert.equal(bodies[2].text, "echo plain");
 });
 
 // --- W5-R2-F1 / F3 ---------------------------------------------------------

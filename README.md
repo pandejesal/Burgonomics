@@ -123,7 +123,7 @@ npm install --prefix functions
 npm install --prefix burgonomics-foundation-core
 
 # Partner POS App
-npm install --prefix burgonomics-partner
+npm ci --ignore-scripts --prefix burgonomics-partner
 ```
 
 ### 2. Run Local Development Servers
