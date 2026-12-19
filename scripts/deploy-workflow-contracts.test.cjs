@@ -114,6 +114,36 @@ const CROSS_REPO_PARTNER_GUARD_NAMES = [
   "SERVER keys name real backend settings",
 ];
 
+const PARTNER_GUARD_FILE = path.join(ROOT, "burgonomics-partner", "scripts", "partner-repo-guards.test.mjs");
+
+/**
+ * Titles declared by the partner guard file's top-level `test('...')` calls,
+ * including the multiline `test(\n  '...'` shape. `node --test` filters these
+ * titles with the workflow's `--test-name-pattern` regex, so a renamed title
+ * silently runs fewer tests (or none) while the workflow string still looks
+ * complete.
+ */
+function partnerGuardTestTitles(text) {
+  return [...text.matchAll(/^\s*test\(\s*(?:\r?\n\s*)?(['"`])((?:\\.|(?!\1)[\s\S])*?)\1/gm)].map(
+    (match) => match[2],
+  );
+}
+
+/** Names from CROSS_REPO_PARTNER_GUARD_NAMES that no partner test title matches. */
+function unmatchedCrossRepoGuardNames(titles) {
+  // Each name is one alternation arm of the workflow pattern, so test it on its
+  // own: a title matching a different arm must not mask a renamed one.
+  return CROSS_REPO_PARTNER_GUARD_NAMES.filter((name) => {
+    let matcher;
+    try {
+      matcher = new RegExp(name);
+    } catch {
+      return true;
+    }
+    return !titles.some((title) => matcher.test(title));
+  });
+}
+
 test("root guard suites run the partner↔root hosting CSP + SERVER env guards in the monorepo checkout", () => {
   const step = stepNamed(CODE.rootGuards, "Partner↔root hosting CSP");
   assert.ok(step, "root-guards.yml must run the partner cross-repo guards");
@@ -128,6 +158,27 @@ test("root guard suites run the partner↔root hosting CSP + SERVER env guards i
     assert.ok(pattern.includes(name), `the name pattern must run the "${name}" guard, not just the first: ${pattern}`);
   }
   assert.ok(pattern.split("|").length >= CROSS_REPO_PARTNER_GUARD_NAMES.length, `expected an alternation: ${pattern}`);
+  // W24-R4-F01: the pattern is only a string until it is matched against the
+  // partner file's real test titles. When the partner checkout is present, every
+  // entry must match at least one title (and exactly the three cross-repo tests),
+  // so a rename cannot silently reduce the lane to zero tests while this test
+  // still checks the workflow string. A standalone root clone has no partner
+  // checkout: the workflow-side checks above still apply.
+  if (fs.existsSync(PARTNER_GUARD_FILE)) {
+    const titles = partnerGuardTestTitles(fs.readFileSync(PARTNER_GUARD_FILE, "utf8"));
+    assert.ok(
+      titles.length >= CROSS_REPO_PARTNER_GUARD_NAMES.length,
+      `expected the partner guard test titles, found ${titles.length}`,
+    );
+    const unmatched = unmatchedCrossRepoGuardNames(titles);
+    assert.deepEqual(unmatched, [], `the workflow pattern matches no partner test title for: ${unmatched.join(", ")}`);
+    const matched = titles.filter((title) => new RegExp(pattern).test(title));
+    assert.equal(
+      matched.length,
+      CROSS_REPO_PARTNER_GUARD_NAMES.length,
+      `the workflow pattern must match exactly the ${CROSS_REPO_PARTNER_GUARD_NAMES.length} cross-repo guards; matched: ${matched.join(" | ")}`,
+    );
+  }
   // REGRESSION: the old first-test-only pattern would leave the meta-only CSP
   // (and the SERVER .env cross-check) unrun.
   assert.ok(!"root partner hosting CSP".includes("meta-only CSP"));
@@ -138,6 +189,22 @@ test("root guard suites run the partner↔root hosting CSP + SERVER env guards i
         /path:\s*burgonomics-partner/.test(block),
     ),
     "the partner checkout must stay in the job that runs the cross-repo guard",
+  );
+});
+
+test("REGRESSION: a renamed partner guard title leaves its workflow pattern entry matching nothing", () => {
+  const titles = [
+    "the root partner hosting CSP header allows every reCAPTCHA origin the partner meta sponsors",
+    "the reviewed meta-only CSP difference is exactly the pinned set",
+    "partner .env.example SERVER keys name real backend settings",
+  ];
+  const pattern = CROSS_REPO_PARTNER_GUARD_NAMES.join("|");
+  assert.deepEqual(unmatchedCrossRepoGuardNames(titles), []);
+  const renamed = titles.map((title) => title.replace("meta-only CSP", "meta CSP"));
+  assert.deepEqual(
+    unmatchedCrossRepoGuardNames(renamed),
+    ["meta-only CSP"],
+    "renaming the meta-only CSP test must be detected, not silently unrun",
   );
 });
 

@@ -48,11 +48,32 @@ function cspDirective(csp, directive) {
   return match ? match[1].trim().split(/\s+/) : [];
 }
 
-function hostingCsp(site) {
-  const rule = (site.headers ?? []).find((entry) =>
-    (entry.headers ?? []).some((header) => String(header.key).toLowerCase() === "content-security-policy"),
+/**
+ * Every CSP header a hosting site ships, with the rule that carries it.
+ * Firebase applies every matching header rule, so this can legitimately be
+ * longer than one even though "a site has one policy" is the reviewed shape.
+ */
+function hostingCspHeaders(site) {
+  return (site?.headers ?? []).flatMap((rule) =>
+    (rule.headers ?? [])
+      .filter((header) => String(header.key).toLowerCase() === "content-security-policy")
+      .map((header) => ({ source: rule.source, value: header.value })),
   );
-  return rule?.headers.find((header) => String(header.key).toLowerCase() === "content-security-policy")?.value;
+}
+
+/**
+ * The site's single CSP value. Two CSP headers are two enforced policies (the
+ * browser intersects them), never "first wins": fail closed instead of
+ * auditing only the first one.
+ */
+function hostingCsp(site) {
+  const headers = hostingCspHeaders(site);
+  if (headers.length > 1) {
+    throw new Error(
+      `${site?.target ?? "site"}: ${headers.length} CSP headers are enforced (${headers.map((entry) => entry.source).join(", ")})`,
+    );
+  }
+  return headers[0]?.value;
 }
 
 /** Pure auditor — used for the real files and for mutated fixtures. */
@@ -173,6 +194,25 @@ function auditDeployConfigs(root) {
         problems.push(
           `${name}: hosting[${site.target}] /assets/** rule precedes "**" — the immutable cache would be overridden`,
         );
+      }
+
+      // W24-R4-F02: every matching header rule is enforced, so two CSP headers
+      // are two intersecting policies (auditing only the first hides the
+      // second), and a repeated directive inside one policy is first-wins in
+      // the browser (auditing the last hides the effective one).
+      const cspHeaders = hostingCspHeaders(site);
+      if (cspHeaders.length > 1) {
+        problems.push(
+          `${name}: hosting[${site.target}] ships ${cspHeaders.length} CSP headers (${cspHeaders.map((entry) => entry.source).join(", ")}) — every matching rule is enforced, so the policies intersect`,
+        );
+      }
+      for (const { source, value } of cspHeaders) {
+        const duplicates = duplicateCspDirectives(value);
+        if (duplicates.length) {
+          problems.push(
+            `${name}: hosting[${site.target}] CSP (${source}) repeats ${duplicates.join(", ")}; a browser keeps only the first occurrence`,
+          );
+        }
       }
     }
   }
@@ -445,21 +485,40 @@ const PARTNER_HOSTING_CSP = Object.freeze({
   "base-uri": ["'self'"],
 });
 
-/** Directive -> source tokens for a whole CSP string. */
+/** Directive -> source tokens for a whole CSP string, keeping the FIRST occurrence (browser semantics). */
 function cspDirectives(csp) {
   const map = new Map();
   for (const part of String(csp ?? "").split(";")) {
     const [directive, ...tokens] = part.trim().split(/\s+/).filter(Boolean);
     if (!directive) continue;
-    map.set(directive.toLowerCase(), tokens);
+    const key = directive.toLowerCase();
+    // A browser ignores a repeated directive after the first one; `Map.set`
+    // would keep the last and audit a policy the browser never applies.
+    if (!map.has(key)) map.set(key, tokens);
   }
   return map;
+}
+
+/** Directives repeated inside one policy, in order of their second occurrence. */
+function duplicateCspDirectives(csp) {
+  const seen = new Set();
+  const duplicates = [];
+  for (const part of String(csp ?? "").split(";")) {
+    const directive = part.trim().split(/\s+/).filter(Boolean)[0]?.toLowerCase();
+    if (!directive) continue;
+    if (seen.has(directive)) duplicates.push(directive);
+    seen.add(directive);
+  }
+  return duplicates;
 }
 
 /** Exact-map problems: a missing directive/source or an unreviewed addition. */
 function partnerHostingCspProblems(csp, reviewed = PARTNER_HOSTING_CSP) {
   const actual = cspDirectives(csp);
   const problems = [];
+  for (const directive of duplicateCspDirectives(csp)) {
+    problems.push(`partner hosting CSP repeats ${directive}; a browser keeps only the first occurrence`);
+  }
   for (const [directive, sources] of Object.entries(reviewed)) {
     const seen = actual.get(directive);
     if (!seen) {
@@ -508,10 +567,61 @@ test("the root partner hosting CSP is exactly the reviewed directive→source ma
     partnerHostingCspProblems(extraDirective).join("\n"),
   );
 
+  // W24-R4-F02: a repeated directive is first-wins in the browser. The weak
+  // first copy must be the one audited (and the repetition itself reported),
+  // never the reviewed second copy.
+  const duplicated = header.replace("connect-src", "connect-src https://evil.example; connect-src");
+  assert.ok(
+    partnerHostingCspProblems(duplicated).some((p) => /repeats connect-src/.test(p)),
+    partnerHostingCspProblems(duplicated).join("\n"),
+  );
+  assert.ok(
+    partnerHostingCspProblems(duplicated).some((p) => /connect-src gained unreviewed source https:\/\/evil\.example/.test(p)),
+    partnerHostingCspProblems(duplicated).join("\n"),
+  );
+  assert.ok(
+    partnerHostingCspProblems(duplicated).some((p) => /connect-src lost reviewed source 'self'/.test(p)),
+    partnerHostingCspProblems(duplicated).join("\n"),
+  );
+
   // The staging partner header is the same reviewed policy (the deploy-config
   // parity audit also requires prod/staging header equality).
   const staging = readConfig(ROOT, "firebase.staging.json").parsed;
   assert.deepEqual(partnerHostingCspProblems(hostingCsp(hostingByTarget(staging).get("burgonomics-partner"))), []);
+});
+
+test("cspDirectives keeps the first occurrence of a repeated directive, like a browser", () => {
+  const csp = "connect-src https://evil.example; connect-src https://reviewed.example";
+  assert.deepEqual(cspDirectives(csp).get("connect-src"), ["https://evil.example"]);
+  assert.deepEqual(duplicateCspDirectives(csp), ["connect-src"]);
+  assert.deepEqual(duplicateCspDirectives("connect-src https://a.example; img-src https://b.example"), []);
+});
+
+test("REGRESSION: a second CSP header on a hosting site is rejected, not silently ignored", () => {
+  const fixture = makeFixture((root) => {
+    for (const name of ["firebase.json", "firebase.staging.json"]) {
+      const { parsed } = readConfig(root, name);
+      const site = parsed.hosting.find((entry) => entry.target === "burgonomics-app");
+      const rule = site.headers.find((entry) => entry.source === "/index.html");
+      rule.headers.push({ key: "Content-Security-Policy", value: "default-src 'self'" });
+      writeConfig(root, name, parsed);
+    }
+  });
+  try {
+    const { problems } = auditDeployConfigs(fixture.root);
+    assert.ok(
+      problems.some((p) => /hosting\[burgonomics-app\] ships 2 CSP headers/.test(p)),
+      problems.join("\n"),
+    );
+    const { parsed } = readConfig(fixture.root, "firebase.json");
+    assert.throws(
+      () => hostingCsp(hostingByTarget(parsed).get("burgonomics-app")),
+      /2 CSP headers are enforced/,
+      "the single-value accessor must fail closed instead of auditing the first header",
+    );
+  } finally {
+    fixture.cleanup();
+  }
 });
 
 test("the assets immutable rule follows the catch-all so it is not dead config", () => {
@@ -3071,6 +3181,28 @@ function lineRuleProblems(name, text, pattern, exoneration, message) {
   return problems;
 }
 
+/**
+ * Blank-line-separated blocks (a markdown paragraph or bullet) with the line
+ * they start at and their text flattened to one line. Prose wraps, so a rule
+ * that is stated across two lines must be judged per block, not per line.
+ */
+function textBlocks(text) {
+  const blocks = [];
+  let current = [];
+  let start = 0;
+  text.split(/\r?\n/).forEach((line, index) => {
+    if (line.trim() === "") {
+      if (current.length) blocks.push({ start, text: current.join(" ") });
+      current = [];
+      return;
+    }
+    if (!current.length) start = index;
+    current.push(line.trim());
+  });
+  if (current.length) blocks.push({ start, text: current.join(" ") });
+  return blocks;
+}
+
 /** Runs a detector over every live operator doc and returns the flattened problems. */
 function liveDocProblems(detector) {
   return wave15LiveDocs(ROOT).flatMap((rel) =>
@@ -3193,11 +3325,15 @@ function shadowfaxAuthProblems(name, text) {
     if (SHADOWFAX_CONTRACT_BARE_TRUE.test(line) && !SHADOWFAX_CONTRACT_CONDITIONAL.test(line)) {
       problems.push(`${name}:${index + 1} sets SHADOWFAX_CONTRACT_VERIFIED=true without a contract condition: ${line.trim().slice(0, 160)}`);
     }
-    if (!/x-shadowfax-signature/i.test(line)) return;
-    if (!/static|shared secret/i.test(line)) return;
-    if (/SHADOWFAX_CONTRACT_VERIFIED/.test(line)) return;
-    problems.push(`${name}:${index + 1} static Shadowfax secret without the contract flag: ${line.trim().slice(0, 160)}`);
   });
+  // W24-R7-F05: the gate sentence wraps in the keys request, so judge the
+  // whole paragraph: a static header named anywhere in it needs the flag.
+  for (const block of textBlocks(text)) {
+    if (!/x-shadowfax-signature/i.test(block.text)) continue;
+    if (!/static|shared secret/i.test(block.text)) continue;
+    if (/SHADOWFAX_CONTRACT_VERIFIED/.test(block.text)) continue;
+    problems.push(`${name}:${block.start + 1} static Shadowfax secret without the contract flag: ${block.text.slice(0, 160)}`);
+  }
   return problems;
 }
 
@@ -3567,30 +3703,55 @@ test("the loop prompt pushes main and never pursues retired Route/Porter", () =>
 });
 
 /**
- * W15-R7-F17 + W23-R7-F04: PETPOOJA_SANDBOX_MAPPING_CODE is dead config read by
- * no code; the DEMO outlet's linked binding (branch_secrets.petpoojaStoreId =
- * `31z58ciw0h`, its real menu-sharing code, echoed as restID by the sandbox
- * save-order API) is the restID source. No doc may present the dead env var /
- * generic "mapping code" config as the restID source without saying so.
+ * W15-R7-F17 + W23-R7-F04 + W24-R7-F04: PETPOOJA_SANDBOX_MAPPING_CODE is dead
+ * config in the Functions runtime (no functions/src code reads it, but the
+ * standalone dev probe scripts under scripts/ still accept it as a manual
+ * override); the DEMO outlet's linked binding
+ * (branch_secrets.petpoojaStoreId = `31z58ciw0h`, its real menu-sharing code,
+ * echoed as restID by the sandbox save-order API) is the restID source. No doc
+ * may present the dead env var / generic "mapping code" config as the restID
+ * source without saying so, and a "dead config" claim must say where it is
+ * dead instead of the false blanket "read by no code".
  */
 const MAPPING_CODE_AS_RESTID =
   /restID[^\n]{0,160}(?:PETPOOJA_SANDBOX_MAPPING_CODE|mapping code)|(?:PETPOOJA_SANDBOX_MAPPING_CODE|mapping code)[^\n]{0,160}restID/i;
-const MAPPING_CODE_DENIAL = /\b(?:not|never|dead config|no code|isn't)\b/i;
+const MAPPING_CODE_DENIAL =
+  /\b(?:not|never|isn't)\b|dead\s+config|dead\s+in\s+the\s+Functions\s+runtime|no\s+functions\/src\s+code|manual\s+override/i;
+const MAPPING_CODE_DEAD_CLAIM =
+  /PETPOOJA_SANDBOX_MAPPING_CODE`?[^.]{0,80}dead config|dead config[^.]{0,80}PETPOOJA_SANDBOX_MAPPING_CODE/i;
+const MAPPING_CODE_RUNTIME_QUALIFIER = /Functions runtime|functions\/src/i;
+const MAPPING_CODE_PROBE_QUALIFIER = /scripts\/|dev probe|manual override/i;
+
+/** A "dead config" claim must scope it to the Functions runtime and note the dev probes. */
+function mappingCodeQualificationProblems(name, text) {
+  const problems = [];
+  for (const block of textBlocks(text)) {
+    if (!MAPPING_CODE_DEAD_CLAIM.test(block.text)) continue;
+    if (!MAPPING_CODE_RUNTIME_QUALIFIER.test(block.text)) {
+      problems.push(`${name}:${block.start + 1} calls the mapping code dead config without scoping it to the Functions runtime`);
+    }
+    if (!MAPPING_CODE_PROBE_QUALIFIER.test(block.text)) {
+      problems.push(`${name}:${block.start + 1} omits that standalone dev probe scripts may still read the mapping code`);
+    }
+  }
+  return problems;
+}
 
 test("no doc presents the dead Petpooja mapping code as the restID source", () => {
-  const problems = liveDocProblems((rel, text) =>
-    lineRuleProblems(
+  const problems = liveDocProblems((rel, text) => [
+    ...lineRuleProblems(
       rel,
       text,
       MAPPING_CODE_AS_RESTID,
       MAPPING_CODE_DENIAL,
       "presents the dead mapping code as restID",
     ),
-  );
+    ...mappingCodeQualificationProblems(rel, text),
+  ]);
   assert.deepEqual(problems, [], problems.join("\n"));
   assert.match(
     readFileSync(path.join(ROOT, "STORE_SUBMISSION_GUIDE.md"), "utf8"),
-    /PETPOOJA_SANDBOX_MAPPING_CODE` is dead config/,
+    /PETPOOJA_SANDBOX_MAPPING_CODE` is dead config in the Functions runtime/,
   );
 });
 
@@ -3605,6 +3766,23 @@ test("REGRESSION: pairing a restID with the mapping code is rejected unless deni
 
   // The env-var form is covered in either order.
   assert.match("PETPOOJA_SANDBOX_MAPPING_CODE supplies the restID", MAPPING_CODE_AS_RESTID);
+});
+
+test("REGRESSION: a blanket 'read by no code' mapping-code claim is rejected", () => {
+  const blanket = "PETPOOJA_SANDBOX_MAPPING_CODE is dead config read by no code, never the source";
+  assert.equal(
+    mappingCodeQualificationProblems("fixture.md", blanket).length,
+    2,
+    "the unqualified claim must fail both the runtime scope and the dev-probe note",
+  );
+  const qualified =
+    "PETPOOJA_SANDBOX_MAPPING_CODE is dead config in the Functions runtime (no functions/src code reads it); " +
+    "standalone dev probe scripts under scripts/ may still accept it as a manual override";
+  assert.deepEqual(mappingCodeQualificationProblems("fixture.md", qualified), []);
+  // Pairing it with a restID without a denial still fails, qualified or not.
+  const paired = "restID comes from PETPOOJA_SANDBOX_MAPPING_CODE for each outlet";
+  assert.match(paired, MAPPING_CODE_AS_RESTID);
+  assert.doesNotMatch(paired, MAPPING_CODE_DENIAL);
 });
 
 /**
@@ -3735,6 +3913,23 @@ test("client-handover docs are held to the live-doc truth guards", () => {
   assert.equal(
     shadowfaxAuthProblems("client-handover/fixture.md", "| webhook | static shared secret in `x-shadowfax-signature` |").length,
     1,
+  );
+  // W24-R7-F05: the same sentence wrapped across lines must still fail, and the
+  // gate sentence makes it pass.
+  assert.equal(
+    shadowfaxAuthProblems(
+      "client-handover/fixture.md",
+      "The static shared secret arrives in\n`x-shadowfax-signature`.",
+    ).length,
+    1,
+    "a wrapped static-header mention must not escape the guard",
+  );
+  assert.deepEqual(
+    shadowfaxAuthProblems(
+      "client-handover/fixture.md",
+      "The static shared secret arrives in\n`x-shadowfax-signature` (accepted only when `SHADOWFAX_CONTRACT_VERIFIED=true`).",
+    ),
+    [],
   );
 });
 
@@ -4121,11 +4316,15 @@ const LEGAL_SNAPSHOT_DOCS = [
   "RELEASE_STATUS_2026-12-09.md",
   "CEO_RELEASE_TIMELINE_2026-12-10.md",
   "THIRD_PARTY_INTEGRATION_EMAIL_REVIEW_2026-12-10.md",
+  // W24-R7-F06: the 2026-12-14 audit snapshot still listed "grievance mailboxes"
+  // as an open legal input after the 2026-12-16 owner decision routed it to the
+  // monitored support@ address.
+  "AUDIT_WAVE_2026-12-14.md",
 ];
 const LEGAL_SNAPSHOT_BANNER =
   /Dated snapshot[^\n]*superseded[\s\S]{0,1600}STORE_SUBMISSION_CHECKLIST\.md`? §0[\s\S]{0,600}STORE_SUBMISSION_GUIDE\.md`? §2\/§4/i;
 const STALE_LEGAL_ASK =
-  /grievance officer[^\n]{0,50}(?:name|phone)|privacy@|nodal@|PrivacyInfo\.xcprivacy|0 test phone numbers/i;
+  /grievance officer[^\n]{0,50}(?:name|phone)|grievance mailboxes?|privacy@|nodal@|PrivacyInfo\.xcprivacy|0 test phone numbers/i;
 const STALE_LEGAL_MARK =
   /superseded|not required|operational|configured 2026-12-17|done 2026-12-18|already shipped|no longer/i;
 
@@ -4142,6 +4341,54 @@ test("dated release snapshots banner resolved legal facts and mark every stale a
       );
     });
   }
+});
+
+/**
+ * W24-R7-F01: the production hosting base is reachable (HTTP 200 observed
+ * 2026-12-19) but the LIVE legal pages still serve the pre-2026-12-19 bundle as
+ * of 2026-12-20 (stale privacy@/nodal@/DPO/[TO BE SUPPLIED] copy; the
+ * delete-account route answers with the SPA shell). A doc may state the base /
+ * reachability fact; presenting the legal CONTENT as verified live is a claim
+ * only a redeploy can earn.
+ */
+const LEGAL_LIVE_OVERCLAIM =
+  /legal (?:index|pages?)[^.;]{0,100}\b(?:verified|confirmed)\s+(?:live|on|at|20\d{2}-\d{2}-\d{2})|legal (?:index|pages?)\s+(?:is|are)\s+(?:live|verified|publishable)|(?:verified|confirmed)\s+(?:live\s+)?[^.;]{0,60}legal (?:index|pages?)/i;
+const LEGAL_LIVE_QUALIFIER =
+  /\b(?:stale|redeploy(?:ed|ment)?|not verified|unverified|pending|blocker|blocked|old build|pre-2026-12-19|superseded|historical|dated)\b|not publishable/i;
+
+function legalLiveOverclaimProblems(name, text) {
+  const problems = [];
+  for (const block of textBlocks(text)) {
+    for (const sentence of block.text.split(/(?<=[.!?])\s+/)) {
+      if (!LEGAL_LIVE_OVERCLAIM.test(sentence)) continue;
+      if (LEGAL_LIVE_QUALIFIER.test(sentence)) continue;
+      problems.push(
+        `${name}:${block.start + 1} presents the live legal content as verified: ${sentence.trim().slice(0, 160)}`,
+      );
+    }
+  }
+  return problems;
+}
+
+test("live legal content is never presented as verified before the redeploy", () => {
+  const problems = liveDocProblems(legalLiveOverclaimProblems);
+  assert.deepEqual(problems, [], problems.join("\n"));
+  assert.equal(
+    legalLiveOverclaimProblems(
+      "fixture.md",
+      "Production base https://burgonomics.web.app (legal index verified live 2026-12-19).",
+    ).length,
+    1,
+    "the unqualified legal-index-verified claim must be rejected",
+  );
+  assert.deepEqual(
+    legalLiveOverclaimProblems(
+      "fixture.md",
+      "The base is reachable (HTTP 200, 2026-12-19); the legal pages are not verified live and need a redeploy pending APPLE_TEAM_ID.",
+    ),
+    [],
+    "reachability plus an explicit redeploy qualifier is allowed",
+  );
 });
 
 /**

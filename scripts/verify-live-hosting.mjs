@@ -34,6 +34,7 @@ export const DEFAULT_PARTNER_BASE = "https://burgonomics-partner-prod.web.app";
 /** Routes Apple/Google reviewers and customers actually open. */
 export const CUSTOMER_ROUTES = [
   "/",
+  "/legal/",
   "/legal/terms",
   "/legal/privacy",
   "/legal/grievance",
@@ -41,6 +42,31 @@ export const CUSTOMER_ROUTES = [
   "/legal/delete-account",
 ];
 export const PARTNER_ROUTES = ["/", "/terms"];
+
+/** Customer routes that must be the static legal HTML, never the SPA catch-all. */
+export const STATIC_LEGAL_ROUTES = CUSTOMER_ROUTES.filter((path) => path.startsWith("/legal"));
+
+/** The Firebase Hosting SPA fallback (app shell), which answers every unknown path with 200. */
+const APP_SHELL_MOUNT = /<div\s+id=["']app["']\s*>\s*<\/div>/i;
+const APP_SHELL_SCRIPT = /<script\b[^>]*\btype=["']module["']/i;
+const APP_SHELL_TITLE = /<title>\s*BURGONOMICS\s*[—–-]\s*The House of DAMN GOOD BURGERS/i;
+
+/**
+ * True when a body is the app shell rather than a rendered static page. The
+ * SPA catch-all returns HTTP 200 for every legal path, so a status-only audit
+ * accepted an empty shell (W24-R7-F02).
+ */
+export function looksLikeAppShell(html) {
+  const body = String(html ?? "");
+  return APP_SHELL_MOUNT.test(body) || APP_SHELL_SCRIPT.test(body) || APP_SHELL_TITLE.test(body);
+}
+
+/** Required copy on the Play account-deletion page (static HTML, not the shell). */
+export const DELETE_ACCOUNT_MARKERS = [
+  { pattern: /Delete your account/i, label: '"Delete your account"' },
+  { pattern: /Option 1\b/i, label: '"Option 1" (in-app deletion)' },
+  { pattern: /support@burgonomics\.com/i, label: "the support@burgonomics.com contact" },
+];
 
 const AASA = "/.well-known/apple-app-site-association";
 const ASSETLINKS = "/.well-known/assetlinks.json";
@@ -238,11 +264,42 @@ function auditAssociation(site, path, { packageName, appIdSuffix }, problems) {
   }
 }
 
+/**
+ * A static legal page: not the SPA shell, a real `<h1>`, and the
+ * route-specific copy. Status/unreachable pages are reported by
+ * statusProblems; this audits only a 200 body.
+ */
+function auditStaticLegalPage(site, path, problems) {
+  const page = site.pages?.[path];
+  if (!page || page.error || page.status !== 200) return;
+  const body = String(page.body ?? "");
+  if (looksLikeAppShell(body)) {
+    problems.push(`${site.baseUrl}${path}: served the SPA app shell, not the static legal page`);
+    return;
+  }
+  if (!/<h1\b[^>]*>[\s\S]*?<\/h1>/i.test(body)) {
+    problems.push(`${site.baseUrl}${path}: no <h1> heading (not a rendered legal page)`);
+  }
+  if (path === "/legal/delete-account") {
+    for (const { pattern, label } of DELETE_ACCOUNT_MARKERS) {
+      if (!pattern.test(body)) problems.push(`${site.baseUrl}${path}: missing ${label}`);
+    }
+  }
+  if (path === "/legal/" && !/support@burgonomics\.com/i.test(body)) {
+    problems.push(`${site.baseUrl}${path}: missing the support@burgonomics.com contact`);
+  }
+}
+
 function auditCustomer(site, problems) {
   for (const path of CUSTOMER_ROUTES) problems.push(...statusProblems(site, path));
   auditCsp(site, "/", problems);
   auditAssociation(site, AASA, { appIdSuffix: ".com.burgonomics" }, problems);
   auditAssociation(site, ASSETLINKS, { packageName: "com.burgonomics" }, problems);
+
+  // W24-R7-F02: a legal route must be the static legal page, not the SPA shell
+  // (which answers every path with 200), and the account-deletion page must
+  // carry Play's required deletion instructions.
+  for (const path of STATIC_LEGAL_ROUTES) auditStaticLegalPage(site, path, problems);
 
   const base = normaliseBase(site.baseUrl);
   const unattachedDomainCheck = !isBurgonomicsComHost(base);

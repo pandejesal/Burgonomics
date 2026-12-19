@@ -44,13 +44,39 @@ const HOME_HTML = [
 ].join("");
 
 const TERMS_HTML =
-  "<!doctype html><html><body><p>All prices are in Indian Rupees and exclude GST. " +
+  "<!doctype html><html><body><h1>Terms of Use</h1><p>All prices are in Indian Rupees and exclude GST. " +
   "GST at 5% (CGST 2.5% + SGST 2.5%) is added at checkout, including on the packaging fee, " +
   "and is shown in the bill breakup before you pay.</p></body></html>";
 
 const PRIVACY_HTML =
-  "<!doctype html><html><body><p>Privacy, grievance and nodal requests: " +
+  "<!doctype html><html><body><h1>Privacy Policy</h1><p>Privacy, grievance and nodal requests: " +
   "<a href=\"mailto:support@burgonomics.com\">support@burgonomics.com</a>.</p></body></html>";
+
+const LEGAL_INDEX_HTML =
+  '<!doctype html><html><body><h1>Legal documents</h1>' +
+  '<p>Support, privacy &amp; grievance: support@burgonomics.com</p>' +
+  '<nav><a href="/legal/privacy">Privacy Policy</a></nav></body></html>';
+
+const DELETE_ACCOUNT_HTML = [
+  "<!doctype html><html><head><title>Delete your account — Burgonomics</title></head><body>",
+  "<h1>Delete your account</h1>",
+  "<h2>Option 1 — Delete your account in the app (fastest)</h2>",
+  "<h2>Option 2 — Request deletion by email</h2>",
+  '<p>Email <a href="mailto:support@burgonomics.com">support@burgonomics.com</a>.</p>',
+  "</body></html>",
+].join("");
+
+const legalPage = (heading) =>
+  `<!doctype html><html><body><h1>${heading}</h1><p>Contact support@burgonomics.com.</p></body></html>`;
+
+/** The Firebase Hosting SPA fallback: HTTP 200 with no legal copy. */
+const SPA_SHELL_HTML = [
+  "<!doctype html><html><head>",
+  "<title>BURGONOMICS — The House of DAMN GOOD BURGERS</title>",
+  "</head><body><div id=\"app\"></div>",
+  '<script type="module" src="/assets/index-BkJpxcw_.js"></script>',
+  "</body></html>",
+].join("");
 
 const aasaBody = (appId) =>
   JSON.stringify({
@@ -84,11 +110,12 @@ function page(body, { status = 200, headers = {} } = {}) {
 function goodCustomerSite(overrides = {}) {
   const pages = {
     "/": page(HOME_HTML, { headers: { "content-security-policy": CUSTOMER_CSP } }),
+    "/legal/": page(LEGAL_INDEX_HTML),
     "/legal/terms": page(TERMS_HTML),
     "/legal/privacy": page(PRIVACY_HTML),
-    "/legal/grievance": page("<p>Grievance redressal</p>"),
-    "/legal/refund-policy": page("<p>Refund and cancellation policy</p>"),
-    "/legal/delete-account": page("<p>Account deletion steps</p>"),
+    "/legal/grievance": page(legalPage("Grievance Redressal")),
+    "/legal/refund-policy": page(legalPage("Refund &amp; Cancellation Policy")),
+    "/legal/delete-account": page(DELETE_ACCOUNT_HTML),
     "/.well-known/apple-app-site-association": page(aasaBody("ABCDE12345.com.burgonomics"), {
       headers: { "content-type": "application/json" },
     }),
@@ -123,11 +150,64 @@ test("the fixed live sites pass every check", () => {
   assert.deepEqual(auditLiveHosting(goodSnapshot()), []);
 });
 
-test("customer routes cover the four legal pages, delete-account and home", () => {
-  for (const path of ["/", "/legal/terms", "/legal/privacy", "/legal/grievance", "/legal/refund-policy", "/legal/delete-account"]) {
+test("customer routes cover the legal index, the four legal pages, delete-account and home", () => {
+  for (const path of ["/", "/legal/", "/legal/terms", "/legal/privacy", "/legal/grievance", "/legal/refund-policy", "/legal/delete-account"]) {
     assert.ok(CUSTOMER_ROUTES.includes(path), `missing customer route ${path}`);
   }
   assert.deepEqual(PARTNER_ROUTES, ["/", "/terms"]);
+});
+
+test("REGRESSION — an SPA shell served at a legal route fails (HTTP 200 is not content)", () => {
+  const snapshot = goodSnapshot();
+  snapshot.customer.pages["/legal/delete-account"] = page(SPA_SHELL_HTML);
+  const problems = auditLiveHosting(snapshot);
+  assert.ok(
+    problems.some((p) => p.includes("/legal/delete-account") && /SPA app shell/.test(p)),
+    problems.join("\n"),
+  );
+
+  // A 200 page with no shell markers but no heading is not a legal page either.
+  snapshot.customer.pages["/legal/delete-account"] = page("<p>Delete your account</p>");
+  assert.ok(
+    auditLiveHosting(snapshot).some((p) => p.includes("/legal/delete-account") && /no <h1>/.test(p)),
+    "a page without an h1 must be rejected",
+  );
+});
+
+test("REGRESSION — a delete-account page without the deletion steps fails", () => {
+  const snapshot = goodSnapshot();
+  snapshot.customer.pages["/legal/delete-account"] = page(
+    "<!doctype html><html><body><h1>Account</h1><p>Contact us.</p></body></html>",
+  );
+  const problems = auditLiveHosting(snapshot);
+  for (const fragment of ['"Delete your account"', '"Option 1"', "support@burgonomics.com"]) {
+    assert.ok(problems.some((p) => p.includes(fragment)), `missing problem for ${fragment}:\n${problems.join("\n")}`);
+  }
+});
+
+test("REGRESSION — the pre-2026-12-19 live legal bundle fails every content check", () => {
+  // Observed live on 2026-12-20: stale privacy copy (privacy@/nodal@/DPO/
+  // [TO BE SUPPLIED]/"No international transfer"), a stale legal index footer,
+  // and an SPA shell at /legal/delete-account.
+  const snapshot = goodSnapshot();
+  snapshot.customer.pages["/legal/privacy"] = page(
+    "<h1>Privacy Policy</h1><p>Grievance email privacy@burgonomics.com · nodal@burgonomics.com</p>" +
+      "<p>[TO BE SUPPLIED: Grievance Officer] Data Protection Officer. No international transfer.</p>",
+  );
+  snapshot.customer.pages["/legal/"] = page(
+    "<h1>Legal documents</h1><p>Support: support@burgonomics.com · Grievance: privacy@burgonomics.com · Nodal: nodal@burgonomics.com</p>",
+  );
+  snapshot.customer.pages["/legal/delete-account"] = page(SPA_SHELL_HTML);
+  const problems = auditLiveHosting(snapshot);
+  for (const fragment of [
+    "privacy@burgonomics.com",
+    "nodal@burgonomics.com",
+    "Data Protection Officer",
+    "TO BE SUPPLIED",
+    "SPA app shell",
+  ]) {
+    assert.ok(problems.some((p) => p.includes(fragment)), `missing problem for ${fragment}:\n${problems.join("\n")}`);
+  }
 });
 
 test("REGRESSION — GST-inclusive Terms copy fails the live check", () => {
@@ -363,11 +443,12 @@ test("main exits 0 on a fixed live snapshot and 1 on a stale one (fail closed)",
     fetchImpl: async (url) => {
       const mapped = new Map([
         [`${DEFAULT_CUSTOMER_BASE}/`, HOME_HTML],
+        [`${DEFAULT_CUSTOMER_BASE}/legal/`, LEGAL_INDEX_HTML],
         [`${DEFAULT_CUSTOMER_BASE}/legal/terms`, TERMS_HTML],
         [`${DEFAULT_CUSTOMER_BASE}/legal/privacy`, PRIVACY_HTML],
-        [`${DEFAULT_CUSTOMER_BASE}/legal/grievance`, "<p>grievance</p>"],
-        [`${DEFAULT_CUSTOMER_BASE}/legal/refund-policy`, "<p>refund</p>"],
-        [`${DEFAULT_CUSTOMER_BASE}/legal/delete-account`, "<p>delete</p>"],
+        [`${DEFAULT_CUSTOMER_BASE}/legal/grievance`, legalPage("Grievance Redressal")],
+        [`${DEFAULT_CUSTOMER_BASE}/legal/refund-policy`, legalPage("Refund &amp; Cancellation Policy")],
+        [`${DEFAULT_CUSTOMER_BASE}/legal/delete-account`, DELETE_ACCOUNT_HTML],
         [`${DEFAULT_PARTNER_BASE}/`, "<p>partner</p>"],
         [`${DEFAULT_PARTNER_BASE}/terms`, "<p>terms</p>"],
       ]);

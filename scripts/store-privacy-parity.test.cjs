@@ -252,3 +252,35 @@ test("Play Data Safety location rows are optional and agree with the listing dra
     "the listing draft must say an address can be typed without location",
   );
 });
+
+/**
+ * W24-R7-F08: the Partner listing points at the Partner app's own public
+ * /privacy, /terms and /support routes on its production host. The Customer
+ * legal pages describe the customer relationship; they are not a substitute for
+ * the Partner policy or terms.
+ */
+test("the Partner store URLs use the Partner host, never the Customer legal pages", () => {
+  const guide = read(GUIDE);
+  const partnerHost = "https://burgonomics-partner-prod.web.app";
+  for (const route of ["/privacy", "/terms", "/support"]) {
+    assert.ok(guide.includes(`${partnerHost}${route}`), `${GUIDE}: missing Partner URL ${partnerHost}${route}`);
+  }
+  const rows = guide
+    .split(/\r?\n/)
+    .filter((line) => /^\|\s*\*\*(?:Support URL|Privacy Policy URL|Terms of Service URL|Refund & Cancellation URL)\*\*/.test(line));
+  assert.equal(rows.length, 4, `${GUIDE}: expected the four store URL rows, found ${rows.length}`);
+  for (const row of rows) {
+    const partnerCell = row.split("|").map((cell) => cell.trim())[3] ?? "";
+    assert.doesNotMatch(partnerCell, /burgonomics\.web\.app/, `${GUIDE}: Partner row points at the Customer host: ${row}`);
+  }
+  assert.match(
+    guide,
+    /Partner policy[^\n]*staff\/operator/i,
+    `${GUIDE}: the Partner policy must be stated as covering staff/operator data`,
+  );
+  assert.match(
+    guide,
+    /Customer[\s\S]{0,20}policy and Terms are separate documents/i,
+    `${GUIDE}: the Customer/Partner policy split must be stated`,
+  );
+});
