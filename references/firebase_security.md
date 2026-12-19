@@ -1,6 +1,6 @@
 # BURGONOMICS — Firebase Firestore Security & Trust Boundary (Layer 3 Constraint)
 
-> **Reference Specification**: Firestore security-rules trust boundary for the Burgonomics customer + partner apps — server-only writes for payment/credential/split keys, an authoritative RBAC role source for sensitive writes, server-side coupon validation, and a defined home for FCM device tokens. Focuses on rules-layer integrity gaps (firestore.rules) and how they interact with the server-authoritative payment/refund flows (razorpay_payments.md RZ1–RZ4) and Petpooja per-branch credentials (petpooja_pos.md P1–P5).
+> **Reference Specification**: Firestore security-rules trust boundary for the Burgonomics customer + partner apps — server-only writes for payment/credential/split keys, an authoritative RBAC role source for sensitive writes, server-side coupon validation, and a defined home for FCM device tokens. Focuses on rules-layer integrity gaps (firestore.rules) and how they interact with the server-authoritative payment/refund flows (razorpay_payments.md RZ1–RZ4) and the Petpooja outlet binding with inbound bearer-token auth (petpooja_pos.md P1–P5).
 >
 > **Superseded framing (2026-11-30, confirmed 2026-12-06):** `razorpayAccountId`
 > and the Route payout language in F-PAY below are historical. Per-order Route
@@ -29,7 +29,7 @@
 
 ## 2. Branch Credential & Payout Boundary
 - **Brand-only credential keys (F-PAY, implemented)**: the POS/payment/bank identifiers now live on brand-only `branch_secrets/{branchId}` (server-written through the Admin SDK). On `branches`, client create/update of `razorpayAccountId`, `petpooja*`, `restIDs` and the bank fields is refused for every role, and `servicedRadiusKm`/commercial terms remain brand-only for branch roles; `branch_owner`/`branch_staff` keep non-credential operational fields (timing, config, availability).
-- **Per-branch credential integrity (P3/P4)**: this rules tightening composes with the Petpooja per-branch credential model. **Canonical binding: `branch_secrets/{branchId}.petpoojaStoreId`** (brand-only collection; `branches/{id}.petpooja.restId` is legacy, is stripped from `branches`, and is only a labelled legacy fallback). P4 is per-branch webhook resolution. Because the SDK ignores rules, server-side credential reads are unaffected; the rules change only stops a branch client from mutating another branch's (or its own) credentials.
+- **Branch outlet-binding integrity (P3/P4)**: this rules tightening protects the Petpooja outlet binding. **Canonical binding: `branch_secrets/{branchId}`** holds the Petpooja outlet ids (`petpoojaStoreId` + `petpoojaRestId`) on a brand-only collection (`branches/{id}.petpooja.restId` is legacy, is stripped from `branches`, and is only a labelled legacy fallback). The Petpooja app key, app secret and access token are server environment variables, not branch data. Inbound callbacks authenticate with the vendor bearer token via `verifyPetpoojaAuth` and are attributed by `restID`; no credential is resolved per branch. Because the SDK ignores rules, server-side reads are unaffected; the rules change only stops a branch client from mutating another branch's (or its own) outlet binding.
 
 ## 3. RBAC Role Source (Registry-Only in Rules)
 - **Rules: registry doc is the sole authority.** Every role grant resolves through `hasRole()` → `exists(admins/{uid}) && getAdminDoc().data.role in roles && staffActive()`. No rules check admits on `request.auth.token.role` — a stale claim grants nothing, so demotion/suspension denies immediately. Branch scope is registry-only too: `ownsBranch()` reads `admins/{uid}.branchIds` (and the legacy singular `branchId` on that same row) and never the ID-token `branchIds` claim, so a stale token cannot widen or preserve scope after a reassignment.
@@ -50,4 +50,4 @@
 
 ## 6. Open / Watchlist Mapping
 - `references/known_issues.md` R19–R22 track the concrete rules gaps behind F-PAY, F-RBAC, F-COUPON, F-TOKEN.
-- Composes with `razorpay_payments.md` (RZ2 webhook authority stays tamper-proof at the rules layer) and `petpooja_pos.md` (P3/P4 per-branch credentials protected from client mutation).
+- Composes with `razorpay_payments.md` (RZ2 webhook authority stays tamper-proof at the rules layer) and `petpooja_pos.md` (P3/P4 outlet binding protected from client mutation; inbound callbacks authenticate by vendor bearer token and attribute by `restID`).

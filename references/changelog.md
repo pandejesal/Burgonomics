@@ -22,7 +22,7 @@
 ## [Unreleased] — 2026-11-30 (5% + GST commission and free delivery at Rs.300)
 
 ### Added
-- **Brand commission**: 5% of the pre-GST net food value (`netFood / 1.05`) plus 18% GST on the commission, stored per order as `brandCommissionPaise` / `brandCommissionGstPaise`; the branch share is net of the customer-paid courier fee and the commission.
+- **Brand commission** (GST-inclusive legacy formula; superseded 2026-12-16 by the exclusive model): 5% of the pre-GST net food value (`netFood / 1.05`) plus 18% GST on the commission, stored per order as `brandCommissionPaise` / `brandCommissionGstPaise`; the branch share is net of the customer-paid courier fee and the commission.
 - **Free delivery at Rs.300**: when the gross food subtotal is at least Rs.300 the customer pays Rs.0 delivery and the brand absorbs the server courier quote (`deliverySubsidyPaise`). Below Rs.300 the customer pays the quote and the brand keeps it.
 - **Settlement lines**: monthly statements and CSV now carry the courier, 5% commission, commission GST and free-delivery subsidy; the branch screen labels the line as the brand commission.
 - **Checkout parity**: the customer pricing engine and the checkout fees request use the same gross Rs.300 threshold, so the cart total and the server charge agree.
@@ -31,6 +31,10 @@
 ### Changed
 - The old flat Rs.2,000 monthly platform fee is no longer applied to statements; the 5% + GST commission replaces it.
 - Razorpay notes and the store copy now describe the net branch share and free delivery at Rs.300.
+
+### Changed (2026-12-16 — GST-exclusive pricing model)
+- **Menu prices are ex-GST.** Catalog prices exclude GST; checkout adds 5% GST on the discounted food + packaging subtotal, and delivery is untaxed. Orders store `taxModel: 'exclusive'`.
+- **Commission input is already ex-GST.** The brand commission now reads the ex-GST food value directly; the GST-inclusive `netFood / 1.05` formula above is legacy.
 
 ### Changed (2026-12-17 — reviewer OTP config, cloud macOS and guarded rollout)
 - **Production reviewer test phone configured and API-sign-in verified.** Through

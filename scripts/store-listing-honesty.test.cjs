@@ -1159,34 +1159,46 @@ test("the checklist qualifies the production host as Petpooja-only and gates the
  * bearer token via verifyPetpoojaAuth) say otherwise. Credentials are server
  * env vars; inbound callbacks are authenticated by the vendor bearer token.
  */
-function branchCredentialProblems(text) {
+function branchCredentialProblems(name, text) {
   const problems = [];
   text.split(/\r?\n/).forEach((line, index) => {
     if (!/\b(?:branch|outlet|per-branch)\b/i.test(line)) return;
     if (!/\b(?:stored|storage)\b/i.test(line)) return;
     if (!/\b(?:appKeys?|app_key|accessTokens?|access_token|credentials?)\b/i.test(line)) return;
     if (/\b(?:never|not|no|superseded|historical|legacy)\b/i.test(line)) return;
-    problems.push(
-      `references/petpooja_pos.md:${index + 1} attributes credentials to branch storage: ${line.trim().slice(0, 160)}`,
-    );
+    problems.push(`${name}:${index + 1} attributes credentials to branch storage: ${line.trim().slice(0, 160)}`);
   });
   return problems;
 }
 
-test("the Petpooja reference never says branch-stored credentials authenticate or sync", () => {
+// W22-R7-F03: firebase_security.md §2 described the per-branch credential model
+// too; the Petpooja app key/secret/access token are server env vars and inbound
+// callbacks use the vendor bearer token, so the guard covers both references.
+const BRANCH_CREDENTIAL_DOCS = ["references/petpooja_pos.md", "references/firebase_security.md"];
+
+test("the Petpooja references never say branch-stored credentials authenticate or sync", () => {
+  for (const rel of BRANCH_CREDENTIAL_DOCS) {
+    const doc = read(rel);
+    assert.deepEqual(branchCredentialProblems(rel, doc), [], branchCredentialProblems(rel, doc).join("\n"));
+  }
   const doc = read("references/petpooja_pos.md");
-  assert.deepEqual(branchCredentialProblems(doc), [], branchCredentialProblems(doc).join("\n"));
   // Positive control: the current truth stays stated.
   assert.match(doc, /server env/i, "the server-env credential source must stay stated");
   assert.match(doc, /PETPOOJA_WEBHOOK_TOKENS/);
   assert.match(doc, /PETPOOJA_WEBHOOK_SECRET/);
   // The old shape fails; a retirement note keeps a historical mention legal.
   assert.equal(
-    branchCredentialProblems("Fetches the menu using that branch's stored credentials (appKey/accessToken).").length,
+    branchCredentialProblems(
+      "references/firebase_security.md",
+      "Fetches the menu using that branch's stored credentials (appKey/accessToken).",
+    ).length,
     1,
   );
   assert.equal(
-    branchCredentialProblems("Superseded: branch-stored appKey/accessToken was never implemented.").length,
+    branchCredentialProblems(
+      "references/firebase_security.md",
+      "Superseded: branch-stored appKey/accessToken was never implemented.",
+    ).length,
     0,
   );
 });

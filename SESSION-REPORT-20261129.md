@@ -311,7 +311,7 @@ gross food subtotal is at least Rs.300, and the brand absorbs the courier quote.
 
 - New `brandCommission.ts` (5% + 18% GST) and `taxRates.ts` (GST 5%, commission
   5%, commission GST 18%, threshold 30,000 paise).
-- `pricing.engine.ts`: commission on `netFood / 1.05`; branch share = total -
+- `pricing.engine.ts`: commission on `netFood / 1.05` (GST-inclusive legacy formula; superseded 2026-12-16 by the exclusive model); branch share = total -
   customer-paid courier - commission; free delivery at gross food â‰¥ Rs.300;
   `deliverySubsidyPaise` records the brand's courier cost; the customer pays
   Rs.0 delivery.
@@ -446,8 +446,8 @@ in code was fixed and tested.
 - **Partner dev surfaces** (partner blocker + should-fix): the Petpooja Test Lab
   button/modal and admin notification fixture rows are DEV-only; a production
   build contains 0 `Petpooja Test Lab` hits. `PorterDispatchCard.allowInHouse`
-  defaults closed and a test proves the card without the prop shows no in-house
-  controls.
+  (a legacy component name; Porter dispatch itself is retired) defaults closed
+  and a test proves the card without the prop shows no in-house controls.
 - **Dependency audit**: the attempted `@grpc/grpc-js` override was reverted
   because the customer dependency policy forbids overrides outside Firestore's
   own `~1.9.0` range. The remaining advisories are transitive `grpc-js` paths in
@@ -567,9 +567,10 @@ ran. The signed APKs and `_tools/device-install.ps1` are ready for when the phon
 12. **Dependency audit** - the high `@grpc/grpc-js` finding is not in the shipped bundles; the backend
     moderate `uuid` finding is unreachable. Both are recorded, not force-fixed.
 13. **Payout rail** - the 5% + GST brand commission and the customer-paid courier fee are computed in the
-    monthly statement, but "Mark as paid" still records a reference and moves no money. Automatic per-order
-    Razorpay Route transfers are retired and need Route activation plus a linked account/KYC per branch. If
-    the owner wants instant branch payouts rather than the monthly statement, that is the next build.
+    monthly statement, but "Mark as paid" still records a reference and moves no money. Per-order Razorpay
+    Route transfers, linked accounts and royalty splits are retired (owner decision 2026-11-30); payout is
+    the month-end manual statement, or the RazorpayX payout worker only when the owner explicitly enables it
+    (`RAZORPAYX_PAYOUTS_ENABLED` / `RAZORPAYX_PAYOUT_SCHEDULER_ENABLED`, both default `false`).
 14. **Production deployment (dated snapshot 2026-11-30; superseded 2026-12-18)** - at that date production had no Functions, Hosting or data and only 33/45 indexes (do not quote index counts; `firestore.indexes.json` + `scripts/verify-firestore-indexes.mjs` are authoritative). Current: the old Petpooja-only `api` is deployed; the full API is not.
     `.firebaserc` now carries the `production` alias and the hosting targets, but the deploy itself is an
     owner action after the live credentials and production data are ready.

@@ -1,3 +1,5 @@
+> **Historical — superseded (2026-12); current truth: README.md, CONTEXT.md, PRODUCTION_RUNBOOK.md.**
+
 # Audit Loop Report — started 2026-09-10
 ## Progress
 - [x] 1 swallowed-errors

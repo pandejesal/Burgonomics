@@ -769,14 +769,14 @@
       "mode": "fetch",
       "protocol": "c",
       "host": null,
-      "repositoryPath": "\\Users\\DELL\\.no-mistakes\\repos\\61ccc4ad073a.git"
+      "repositoryPath": "<local>/.no-mistakes/repos/61ccc4ad073a.git"
     },
     {
       "remote": "no-mistakes",
       "mode": "push",
       "protocol": "c",
       "host": null,
-      "repositoryPath": "\\Users\\DELL\\.no-mistakes\\repos\\61ccc4ad073a.git"
+      "repositoryPath": "<local>/.no-mistakes/repos/61ccc4ad073a.git"
     },
     {
       "remote": "origin",

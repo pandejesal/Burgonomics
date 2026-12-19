@@ -846,6 +846,9 @@ const RETIRED_CAPABILITY_DOCS = [
   // W15-R7-F16: the release-status brand ask still listed "Route IDs" as an
   // input months after Route was retired (2026-11-30).
   "RELEASE_STATUS_2026-12-09.md",
+  // W22-R7-F01: the session report still said per-order Route transfers "need
+  // Route activation plus a linked account/KYC per branch" after the retirement.
+  "SESSION-REPORT-20261129.md",
 ];
 const RETIREMENT_NOTE = /\b(retired|retirement|decommission\w*|no longer|legacy|historical|not part of|replaced by|sunset)\b/i;
 
@@ -867,6 +870,24 @@ test("factory config names retired capabilities only as retired", () => {
   const problems = RETIRED_CAPABILITY_DOCS.flatMap((doc) =>
     retiredCapabilityProblems(doc, readFileSync(path.join(ROOT, doc), "utf8")),
   );
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+/**
+ * W22-R7-F04: the GST-inclusive commission formula (`netFood / 1.05`) was
+ * superseded on 2026-12-16 by the GST-exclusive pricing model. An unlabelled
+ * /1.05 reads as the current formula, so every mention must carry a legacy
+ * label ("GST-inclusive", "legacy", "superseded" or "historical").
+ */
+test("every /1.05 commission mention in the changelog is labelled legacy", () => {
+  const problems = [];
+  readFileSync(path.join(ROOT, "references", "changelog.md"), "utf8")
+    .split(/\r?\n/)
+    .forEach((line, index) => {
+      if (!/1\.05/.test(line)) return;
+      if (/\b(?:legacy|superseded|historical|GST-inclusive)\b/i.test(line)) return;
+      problems.push(`references/changelog.md:${index + 1} unlabelled /1.05 formula: ${line.trim().slice(0, 140)}`);
+    });
   assert.deepEqual(problems, [], problems.join("\n"));
 });
 
@@ -1587,6 +1608,9 @@ test("REGRESSION: a phantom functions path in the owner-info doc fails", () => {
  */
 const HISTORICAL_DOCS = {
   "CODEBASE_IMPROVEMENT_REPORT.md": /Historical\s*[—-]\s*superseded/i,
+  // W22-R7-F02: the loop record still quoted single inbound-secret and
+  // origin-master examples; it is history and now says so in its first line.
+  "AUDIT_LOOP_REPORT.md": /Historical\s*[—-]\s*superseded \(2026-12\); current truth: README\.md, CONTEXT\.md, PRODUCTION_RUNBOOK\.md/i,
 };
 const ARCHIVE_BANNER = /Historical\s*[—-]\s*superseded/i;
 const ARCHIVE_BANNER_POINTERS = ["references/known_issues.md", "references/accepted-residuals.md"];
@@ -2496,6 +2520,68 @@ test("archive text files carry no absolute developer-machine paths", () => {
       .map(({ index }) => `${path.relative(ROOT, file)}:${index + 1} absolute developer path`),
   );
   assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+/**
+ * W22-R7-F05: `stages/**` records are shipped text, and a git-remote inventory
+ * embedded a user-home path (`...\Users\<name>\...`) with no drive letter, so
+ * the ABSOLUTE_USER_PATH scan above never read it (it only walks markdown and
+ * the archived `.txt` prompts, and requires a drive). Any `.../Users/<name>`
+ * segment in a tracked stage record is a developer-machine path; normalize it
+ * to `<local>/...` or a repo-relative path.
+ */
+const USER_HOME_PATH = /[\\/]{1,2}Users[\\/]{1,2}[^\\/\s"'`]+/;
+
+const STAGE_TEXT_EXTENSIONS = [
+  ".json",
+  ".jsonl",
+  ".txt",
+  ".md",
+  ".log",
+  ".err",
+  ".env",
+  ".rules",
+  ".yml",
+  ".yaml",
+  ".csv",
+];
+
+function stageTextFiles(root) {
+  const found = [];
+  const walk = (dir) => {
+    const full = path.join(root, dir);
+    if (!existsSync(full)) return;
+    for (const entry of readdirSync(full, { withFileTypes: true })) {
+      const rel = path.posix.join(dir, entry.name);
+      if (entry.isDirectory()) walk(rel);
+      else if (STAGE_TEXT_EXTENSIONS.some((ext) => entry.name.endsWith(ext))) found.push(rel);
+    }
+  };
+  walk("stages");
+  return found.sort();
+}
+
+test("stage text records carry no developer-machine user-home paths", () => {
+  const files = stageTextFiles(ROOT);
+  assert.ok(files.length >= 100, `expected the stage text set, found ${files.length}`);
+  const problems = [];
+  for (const rel of files) {
+    readFileSync(path.join(ROOT, rel), "utf8")
+      .split(/\r?\n/)
+      .forEach((line, index) => {
+        if (USER_HOME_PATH.test(line)) {
+          problems.push(`${rel}:${index + 1} developer-machine user path: ${line.trim().slice(0, 140)}`);
+        }
+      });
+  }
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+test("REGRESSION: an embedded user-home path in a stage record fails", () => {
+  // Built from parts so this guard file itself carries no developer-machine path.
+  const stale = ["", "Users", "DELL", ".no-mistakes", "repos", "61ccc4ad073a.git"].join("\\");
+  assert.match(`"repositoryPath": "${stale}"`, USER_HOME_PATH);
+  assert.doesNotMatch('"repositoryPath": "<local>/.no-mistakes/repos/61ccc4ad073a.git"', USER_HOME_PATH);
 });
 
 /**
