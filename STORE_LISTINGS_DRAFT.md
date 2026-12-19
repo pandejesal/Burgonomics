@@ -213,7 +213,7 @@ policy and Terms are separate documents, not a substitute. The Partner routes ar
 
 Hosting base: production is `https://burgonomics.web.app` (project
 `burgonomics-prod`, target `burgonomics-app`, site `burgonomics`; the base is
-reachable, HTTP 200 observed 2026-12-19), so the full production URLs are e.g.
+reachable, HTTP 200 observed 2026-12-20), so the full production URLs are e.g.
 `https://burgonomics.web.app/legal/privacy`. The live legal CONTENT is not
 verified: as of 2026-12-20 the pages still serve the pre-2026-12-19 stale build
 and `/legal/delete-account` returns the SPA shell; a redeploy is pending
@@ -329,7 +329,7 @@ upload; `NSPhotoLibraryUsageDescription` is deliberately absent.
    `RELEASE_CERT_SHA256`), verify signatures, record artifact SHA-256.
 3. **Deploy hosting** for the Customer app so the `/legal/*` URLs resolve on the
    environment the store form points at. The production base URL is
-   `https://burgonomics.web.app` (reachable, HTTP 200 observed 2026-12-19; project
+   `https://burgonomics.web.app` (reachable, HTTP 200 observed 2026-12-20; project
    `burgonomics-prod`, target `burgonomics-app`, site `burgonomics`), but the live
    legal content is still the pre-2026-12-19 stale build as of 2026-12-20
    (`privacy@`/`nodal@`/Data Protection Officer/`[TO BE SUPPLIED]` copy;
@@ -359,7 +359,7 @@ upload; `NSPhotoLibraryUsageDescription` is deliberately absent.
 ## 9. Open items only a human can close
 
 - [ ] The one release-blocking legal fact in `LEGAL-FACTS-NEEDED.md` (see §4): real per-outlet FSSAI licence number(s). Operational note: keep the temporary `support@burgonomics.com` legal contact monitored, and create dedicated privacy/nodal mailboxes later.
-- [x] Production hosting base URL for the legal pages: `https://burgonomics.web.app` (base reachable, HTTP 200 observed 2026-12-19; project `burgonomics-prod`, target `burgonomics-app`, site `burgonomics`). Staging remains `https://burgonomics-7faa8.web.app/legal/<slug>`; `burgonomics.com` is unattached and the brand-domain choice is the owner's.
+- [x] Production hosting base URL for the legal pages: `https://burgonomics.web.app` (base reachable, HTTP 200 observed 2026-12-20; project `burgonomics-prod`, target `burgonomics-app`, site `burgonomics`). Staging remains `https://burgonomics-7faa8.web.app/legal/<slug>`; `burgonomics.com` is unattached and the brand-domain choice is the owner's.
 - [ ] Legal CONTENT on that base: as of 2026-12-20 the live pages still serve the pre-2026-12-19 stale build and `/legal/delete-account` returns the SPA shell. Redeploy pending owner-supplied `APPLE_TEAM_ID` and live Customer Razorpay key/deploy credentials; do not treat the legal URLs as verified until then.
 - [ ] Play account-deletion web URL — `/legal/delete-account` page shipped in source; after the legal-content redeploy, confirm `https://burgonomics.web.app/legal/delete-account` serves the static deletion page (not the SPA shell) and enter it on both Play forms.
 - [ ] Partner app Terms/EULA — shipped inside the Partner app at `/terms` (owner decision 2026-12-16), publicly `https://burgonomics-partner-prod.web.app/terms`; internal consistency review completed 2026-12-17, independent lawyer review recommended, and confirm the store field accepts that URL. Do not invent text or reuse Customer terms.

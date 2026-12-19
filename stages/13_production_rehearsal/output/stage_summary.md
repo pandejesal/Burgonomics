@@ -1,6 +1,11 @@
 # Stage 13 Production Readiness Summary
 
-## Current Posture
+> **Historical record (reviewed 2026-12-20) — superseded, not current verification.**
+> Retained rather than overwritten: artifact names, branch/SHA references, status
+> and PASS claims below may name files that no longer exist. Current truth:
+> [README.md](../../../README.md) and [CONTEXT.md](../../../CONTEXT.md).
+
+## Historical posture (rehearsal 2026-10-23)
 - **Stage Status**: Stage 13 Local Preparation complete. Entrance to Staging Execution and Production Cutover is **BLOCKED** pending human credentials & live portal setup.
 - **Active Branch**: `production-readiness-20261023` at `4029dee`.
 - **Customer Branch**: `fix/device-startup-20261023` at `123f607`.

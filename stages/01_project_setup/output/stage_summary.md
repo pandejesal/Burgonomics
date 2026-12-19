@@ -1,6 +1,11 @@
-# Stage 01: Project Setup — Verification Summary
+# Stage 01: Project Setup - Verification Summary
 
-## Current checkpoint — finish iteration 1 (2026-10-27)
+> **Historical record (reviewed 2026-12-20) — superseded, not current verification.**
+> Retained rather than overwritten: artifact names, branch/SHA references, status
+> and PASS claims below may name files that no longer exist. Current truth:
+> [README.md](../../../README.md) and [CONTEXT.md](../../../CONTEXT.md).
+
+## Historical checkpoint - finish iteration 1 (2026-10-27)
 
 The foundation PASS entries and older dispatch rows below are historical, not the current finish verdict. The user authorized all isolated code work including Petpooja and requested delegation to two existing sessions.
 

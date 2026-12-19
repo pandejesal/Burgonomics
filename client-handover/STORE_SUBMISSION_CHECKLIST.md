@@ -23,7 +23,7 @@ hosting** (not `burgonomics.com`, which is out of scope for this wave and remain
 
 The static files live at `burgonomics-foundation-core/public/legal/<slug>/index.html`.
 Production hosting base: `https://burgonomics.web.app` (project `burgonomics-prod`, target
-`burgonomics-app` → site `burgonomics`; base reachable, HTTP 200 observed 2026-12-19) → e.g.
+`burgonomics-app` → site `burgonomics`; base reachable, HTTP 200 observed 2026-12-20) → e.g.
 `https://burgonomics.web.app/legal/privacy`. **The live legal content is NOT verified:** as of
 2026-12-20 the production pages still serve the pre-2026-12-19 stale build and
 `/legal/delete-account` returns the SPA shell; a redeploy is pending owner-supplied
@@ -110,7 +110,7 @@ operational note in §0.3.
       field can point at the Partner app route (or a public web URL if the store requires one). Do not
       paste Customer terms.
 - [ ] **AASA `TEAM_ID` publication.** The production hosting base is known: `https://burgonomics.web.app`
-      (reachable, HTTP 200 observed 2026-12-19; the legal CONTENT is stale as of 2026-12-20 and awaits a
+      (reachable, HTTP 200 observed 2026-12-20; the legal CONTENT is stale as of 2026-12-20 and awaits a
       redeploy). The remaining piece is the production AASA `TEAM_ID`: `deploy-hosting` must run with the
       production `APPLE_TEAM_ID`, `FIREBASE_SERVICE_ACCOUNT`, `MOBILE_PRODUCTION_ENV` and
       `GOOGLE_SERVICES_JSON_BASE64` secrets, and the live `/legal/*` URLs must serve the static legal
@@ -223,7 +223,7 @@ Register these URLs in your third-party developer consoles to receive live updat
    - **App or game**: `App`
    - **Free or paid**: `Free`
 3. Under **App Content**:
-   - **Privacy Policy**: `https://burgonomics.web.app/legal/privacy` (production base reachable 2026-12-19;
+   - **Privacy Policy**: `https://burgonomics.web.app/legal/privacy` (production base reachable, HTTP 200 observed 2026-12-20;
      live legal content still stale as of 2026-12-20, redeploy pending owner `APPLE_TEAM_ID` + live Customer
      Razorpay key/deploy credentials; the staging twin `https://burgonomics-7faa8.web.app/legal/privacy` is
      rehearsal only). See §0; never `burgonomics.com`.

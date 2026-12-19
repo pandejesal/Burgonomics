@@ -1,4 +1,9 @@
-# Stage 06: Customers CRM — Verification Summary
+# Stage 06: Customers CRM - Verification Summary
+
+> **Historical record (reviewed 2026-12-20) — superseded, not current verification.**
+> Retained rather than overwritten: artifact names, branch/SHA references, status
+> and PASS claims below may name files that no longer exist. Current truth:
+> [README.md](../../../README.md) and [CONTEXT.md](../../../CONTEXT.md).
 
 - **Status**: Completed / Active
 - **Artifacts**:

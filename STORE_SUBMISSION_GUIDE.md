@@ -28,7 +28,7 @@
 `burgonomics-foundation-core/public/legal/<slug>/index.html` and publishes it at `/legal/<slug>` on its
 own Firebase Hosting target. The production hosting base is `https://burgonomics.web.app` (project
 `burgonomics-prod`, hosting target `burgonomics-app` → site `burgonomics`; base reachable, HTTP 200
-observed 2026-12-19), e.g. `https://burgonomics.web.app/legal/privacy`. **However, the live legal
+observed 2026-12-20), e.g. `https://burgonomics.web.app/legal/privacy`. **However, the live legal
 CONTENT is not verified: as of 2026-12-20 the production legal pages still serve the pre-2026-12-19
 stale build (`privacy@`/`nodal@`/Data Protection Officer/`[TO BE SUPPLIED]` copy; `/legal/delete-account`
 returns the SPA shell)** and must be redeployed before any legal URL is treated as live. The redeploy is
@@ -447,13 +447,13 @@ only to `burgonomics-prod`.
   store field accepts that URL.
 - [ ] **Play account-deletion web URL — page shipped in source; live production URL pending legal-content redeploy.** `/legal/delete-account`
   is generated for Customer and Partner staff accounts. The production base is
-  `https://burgonomics.web.app` (reachable, HTTP 200 observed 2026-12-19), so the URL to enter on both Play Data Safety
+  `https://burgonomics.web.app` (reachable, HTTP 200 observed 2026-12-20), so the URL to enter on both Play Data Safety
   forms is `https://burgonomics.web.app/legal/delete-account` **only once that exact page serves the static deletion page (not the SPA shell) after the legal-content redeploy**
   (staging twin: `https://burgonomics-7faa8.web.app/legal/delete-account`). The redeploy is blocked on owner-supplied
   `APPLE_TEAM_ID` and live Customer Razorpay key/deploy credentials.
 - [ ] **Production hosting base / legal-content redeploy** — the base is
   `https://burgonomics.web.app` (project `burgonomics-prod`, target `burgonomics-app`, site
-  `burgonomics`; reachable, HTTP 200 observed 2026-12-19), e.g.
+  `burgonomics`; reachable, HTTP 200 observed 2026-12-20), e.g.
   `https://burgonomics.web.app/legal/privacy`. The live legal content is still the pre-2026-12-19
   stale build as of 2026-12-20 and is **not verified**; redeploy is pending the owner's real
   `APPLE_TEAM_ID` and live Customer Razorpay key/deploy credentials. Staging stays
@@ -563,7 +563,7 @@ only to `burgonomics-prod`.
 > apps actually need (privacy, terms, refund/cancellation, grievance) now ship **as static HTML inside the
 > Customer app** and are published at `/legal/<slug>` on its own hosting target — staging twin
 > `https://burgonomics-7faa8.web.app/legal/<slug>`, production base `https://burgonomics.web.app`
-> (verified live 2026-12-19). See §1's URL table and
+> (base reachable, HTTP 200 re-verified 2026-12-20; the legal content is still stale). See §1's URL table and
 > `client-handover/STORE_SUBMISSION_CHECKLIST.md` §0. Read this section as history only; do not re-run its
 > custom-domain attach plan.
 
@@ -592,7 +592,7 @@ only to `burgonomics-prod`.
 | Existing app sites (`burgonomics-7faa8`, `burgonomics-partner`) | ✅ unchanged |
 
 ### 9.4 Remaining for user (Phase 3 close-out) — superseded
-1. **Do not attach `burgonomics.com` for this wave** — the domain is out of scope and unattached; this old close-out step is obsolete. The legal docs ship on the Customer app's own hosting at `/legal/<slug>` (production base `https://burgonomics.web.app/legal/<slug>`, reachable with HTTP 200 observed 2026-12-19 but the legal content is stale as of 2026-12-20 and awaits a redeploy; staging `https://burgonomics-7faa8.web.app/legal/<slug>`). Whether the brand custom domain should also serve them remains an owner decision.
+1. **Do not attach `burgonomics.com` for this wave** — the domain is out of scope and unattached; this old close-out step is obsolete. The legal docs ship on the Customer app's own hosting at `/legal/<slug>` (production base `https://burgonomics.web.app/legal/<slug>`, reachable with HTTP 200 observed 2026-12-20 but the legal content is stale as of 2026-12-20 and awaits a redeploy; staging `https://burgonomics-7faa8.web.app/legal/<slug>`). Whether the brand custom domain should also serve them remains an owner decision.
 
 ### 9.5 Carried forward
 - **Phase 2 E2E save_order proof**: still blocked on Petpooja trio (user: "coming later"); direct-POST probe → emulator chain → live deploy sequence ready per §8.6.

@@ -1,4 +1,9 @@
-# Stage 08: Menu & POS Catalog — Verification Summary
+# Stage 08: Menu & POS Catalog - Verification Summary
+
+> **Historical record (reviewed 2026-12-20) — superseded, not current verification.**
+> Retained rather than overwritten: artifact names, branch/SHA references, status
+> and PASS claims below may name files that no longer exist. Current truth:
+> [README.md](../../../README.md) and [CONTEXT.md](../../../CONTEXT.md).
 
 > Historical record below, retained rather than overwritten. Its artifact names,
 > Netlify description, status and PASS claims are not current verification; read
