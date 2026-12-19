@@ -209,11 +209,11 @@ Follow this strict sequential order. Do not skip steps.
 
 Commands must be executed from clean working trees or isolated worktrees.
 
-### Root & Functions (`functions/`)
+### Functions (`functions/`) — the root has no tsconfig or build
 ```bash
-npx tsc --noEmit
-npx vitest run
-npm run build
+npm run typecheck --prefix functions
+npm test --prefix functions
+npm run build --prefix functions
 ```
 - Full Gate at `b6c9269` (docs-only `91fd901` follows; numbers hold): 81 files passed, 1 skipped (82 files); 969 passed, 2 skipped (971 tests); tsc 0; build exit 0.
 - Focused suites:

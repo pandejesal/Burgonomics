@@ -97,7 +97,8 @@ Schedulers: hourly menu sync, 5-min KOT + cancel retries, 1-min pending-order al
 
 Server keys come from the **`functions/.env` dotenv file** (NOT `firebase functions:config`,
 NOT Secret Manager bindings — the code reads plain `process.env`; anything else never
-reaches runtime and production silently runs mocked). Copy `.env.example`, fill, redeploy:
+reaches runtime, and a production process then refuses to boot through
+`assertProductionKeys` instead of running mocked). Copy `.env.example`, fill, redeploy:
 
 ```bash
 # Firebase Cloud Functions (asia-south1, production project burgonomics-prod)

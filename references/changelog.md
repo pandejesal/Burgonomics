@@ -50,10 +50,14 @@
   lawyer review remains recommended but is not a store gate.
 - **Cloud macOS iOS lanes prepared.** GitHub Actions app repos retain the manual
   `ios-distribution.yml` (signed archive/TestFlight) and credential-free
-  `ios-unsigned-ipa.yml` lanes on `macos-26`. Production `MOBILE_PRODUCTION_ENV`,
-  `GOOGLE_SERVICE_INFO_PLIST_BASE64`, `GOOGLE_SERVICES_JSON_BASE64` and
-  `RELEASE_CERT_SHA256` were populated for both app repos on 2026-12-17, and both
-  unsigned cloud-macOS IPA builds succeeded. Signed IPA/archive still requires
+  `ios-unsigned-ipa.yml` lanes on `macos-26`. `GOOGLE_SERVICE_INFO_PLIST_BASE64`,
+  `GOOGLE_SERVICES_JSON_BASE64` and `RELEASE_CERT_SHA256` were populated for both
+  app repos on 2026-12-17, and both unsigned cloud-macOS IPA builds succeeded.
+  `MOBILE_PRODUCTION_ENV` placement: the root Android signed lane
+  (`.github/workflows/android-release-aab.yml`) uses the root
+  `android-release-customer` / `android-release-partner` environments; the
+  partner repo itself stores no such secret; the iOS lanes depend on their own
+  repo/environment secrets. Signed IPA/archive still requires
   Apple Developer Program signing secrets and a push of the latest local app code.
 - **Guarded production rollout added.** `scripts/release/production-rollout.mjs`
   (`--check` / `--confirm burgonomics-prod`) fails closed on missing live Razorpay

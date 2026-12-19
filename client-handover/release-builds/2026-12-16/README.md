@@ -45,11 +45,11 @@ required to archive and upload.
 Cloud macOS setup (2026-12-17; `MOBILE_PRODUCTION_ENV` placement corrected
 2026-12-19): the app repos contain manual `ios-distribution.yml` (signed
 archive/TestFlight) and credential-free `ios-unsigned-ipa.yml` lanes on GitHub
-Actions `macos-26`. Secret placement is per repo and per root environment: the
-partner repo holds no `MOBILE_PRODUCTION_ENV` secret (its `ci.yml` says so),
-while the signed root Android lane `.github/workflows/android-release-aab.yml`
-supplies `MOBILE_PRODUCTION_ENV` from the root `android-release-customer` /
-`android-release-partner` GitHub environments. `GOOGLE_SERVICE_INFO_PLIST_BASE64`,
+Actions `macos-26`. `MOBILE_PRODUCTION_ENV` placement: the root Android signed lane
+(`.github/workflows/android-release-aab.yml`) uses the root `android-release-customer` /
+`android-release-partner` environments; the partner repo itself stores no such secret;
+the iOS lanes depend on their own repo/environment secrets.
+`GOOGLE_SERVICE_INFO_PLIST_BASE64`,
 `GOOGLE_SERVICES_JSON_BASE64` and `RELEASE_CERT_SHA256` secrets were populated
 for both app repos, and the unsigned cloud-macOS workflow succeeded for both
 apps (built from the then-current GitHub main; latest local changes still need

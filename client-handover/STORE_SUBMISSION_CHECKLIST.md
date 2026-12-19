@@ -276,10 +276,13 @@ GitHub's hosted `macos-26` runner, so these steps work from Windows or Linux in 
 
 > **Cloud macOS status (2026-12-17):** the app repos have the manual `ios-distribution.yml`
 > (signed archive/TestFlight) and credential-free `ios-unsigned-ipa.yml` (AltStore/Sideloadly) lanes on
-> `macos-26`. Production `MOBILE_PRODUCTION_ENV`, `GOOGLE_SERVICE_INFO_PLIST_BASE64`,
+> `macos-26`. `GOOGLE_SERVICE_INFO_PLIST_BASE64`,
 > `GOOGLE_SERVICES_JSON_BASE64` and `RELEASE_CERT_SHA256` were populated in both app repos on
 > 2026-12-17, and both cloud-macOS unsigned IPA builds succeeded (from the then-current GitHub main;
-> latest local changes still need pushing). **Still missing:
+> latest local changes still need pushing). `MOBILE_PRODUCTION_ENV` placement: the root Android signed lane
+> (`.github/workflows/android-release-aab.yml`) uses the root `android-release-customer` /
+> `android-release-partner` environments; the partner repo itself stores no such secret; the iOS lanes
+> depend on their own repo/environment secrets. **Still missing:
 > Apple Developer Program signing material** (`APPLE_TEAM_ID`, `ASC_API_KEY_BASE64`, `ASC_KEY_ID`,
 > `ASC_ISSUER_ID`, `IOS_CERTIFICATE_BASE64`, `IOS_CERTIFICATE_PASSWORD`, `IOS_PROFILE_BASE64`) and the
 > latest local app changes must be pushed to the app repos before a signed IPA can be produced; the
@@ -296,7 +299,8 @@ variables → Actions**:
   - `APPLE_TEAM_ID` — Apple Developer team identifier.
   - `IOS_CERTIFICATE_BASE64`, `IOS_CERTIFICATE_PASSWORD`, `IOS_PROFILE_BASE64` — distribution signing
     certificate and provisioning profile.
-  - `MOBILE_PRODUCTION_ENV`, `GOOGLE_SERVICE_INFO_PLIST_BASE64` — production app configuration.
+  - `MOBILE_PRODUCTION_ENV`, `GOOGLE_SERVICE_INFO_PLIST_BASE64` — production app configuration; the iOS
+    lane reads them from this repo's `ios-distribution` environment.
 - [ ] On the repository's **Settings → Environments → `ios-distribution`**, configure required reviewers
   manually. The workflow sets `environment: ios-distribution`, but GitHub environment protection rules
   are a repository setting and **cannot be verified from in-repo state**; the workflow only emits a

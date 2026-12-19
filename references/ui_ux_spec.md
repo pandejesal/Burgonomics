@@ -143,7 +143,7 @@ Focus visibility is un-gated: `*:focus-visible` renders a 2px outline + 2px offs
 |                                                                         |
 |  [ Home Screen ] ───► [ Menu & Combos ] ───► [ Cart Screen ]            |
 |        │                     │                       │                  |
-|        ├─ Mode Switcher      └─ 1-Tap Quick Add      └─ Price Lock      |
+|        ├─ Mode Switcher      └─ 1-Tap Quick Add                        |
 |        ├─ Hero Banners       (Sticky Cart Bar)       (Notes / Offers)   |
 |        ├─ 3-Col Explore                              │                  |
 |        ├─ Bestseller Rail                            ▼                  |
@@ -298,7 +298,7 @@ Clean, structured, single-page accordion/card checkout flow:
 |    - 🟢 Razorpay (UPI: GPay/PhonePe/Paytm, Cards, Netbank)  |
 |    - ⚪ Pay at Counter (takeaway / dine-in only)             |
 +-------------------------------------------------------------+
-| [ PAY ₹354 SECURELY / PLACE ORDER ]  (Sticky Bottom Button) |
+| [ PAY ₹362.25 SECURELY / PLACE ORDER ]  (Sticky Bottom Button) |
 +-------------------------------------------------------------+
 ```
 

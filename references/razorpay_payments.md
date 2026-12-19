@@ -10,7 +10,10 @@
 > (RZ1–RZ4), §1 (order creation / split fields) and §2–§3 (confirmation and
 > Route splits) below are dated records of the retired split design and are
 > **superseded** by `backend_upgrade_spec.md` §3.1; refund handling (§4) remains
-> live. Where an old clause is kept as evidence, it is labelled historical.
+> live, except its transfer-reversal bullets, which are legacy/no-op now that
+> per-order Route transfers are retired (the code sends `reverse_all` only when
+> a transfer exists to reverse). Where an old clause is kept as evidence, it is
+> labelled historical.
 
 ---
 
@@ -26,7 +29,7 @@
 ---
 
 ## 1. Order Creation & Amount Authority (historical split fields — superseded by §3.1)
-- **Server-side pricing**: `createPaymentOrder` calls `calculateOrderPricing` to derive authoritative `grandTotal` (GST, catalog validation, coupons, loyalty cap). The historical split was recorded as `branchTransferPaise` / `brandRoyaltyPaise`; the live split carries `brandCommissionPaise` / `brandCommissionGstPaise` (0 code hits for `brandRoyaltyPaise`), with the remainder payable to the franchise through the month-end statement. `amountPaise = round(grandTotal * 100)`.
+- **Server-side pricing**: `createPaymentOrder` calls `calculateOrderPricing` to derive authoritative `grandTotal` (GST, catalog validation, coupons). The historical split was recorded as `branchTransferPaise` / `brandRoyaltyPaise`; the live split carries `brandCommissionPaise` / `brandCommissionGstPaise` (0 code hits for `brandRoyaltyPaise`), with the remainder payable to the franchise through the month-end statement. `amountPaise = round(grandTotal * 100)`.
 - **Notes contract (RZ1, historical)**: the Razorpay order `notes` had to include `orderId` (our Firestore order id) in addition to `branchId`, `customerId`, `orderType`, `brandRoyaltyPaise`, `branchTransferPaise`, so the webhook could resolve the order. The `orderId`/`branchId` correlation remains live; the split key names are superseded.
 - Receipt id is a random `rcpt_...`; for audit reversibility we rely on the recorded `razorpayOrderId`/`razorpayPaymentId`, not the receipt.
 
@@ -53,8 +56,8 @@
     - **Stale Lease & Identity Reconciliation**: Stale lease (>10m) allows takeover by the SAME `refundRequestId` reusing the same gateway key and asserting immutable payload (including reason). A stale lease with an unresolved or DIFFERENT identity refuses takeover with 409 `REFUND_RECONCILIATION_REQUIRED` (fail-closed, no blind POST). Stale worker finalization preserves another owner's active lease.
     - **Fail-Closed Legacy Ambiguity**: If an explicit new ID has the same amount as an existing UNKEYED legacy completed receipt in `refundLedger`, it fails closed with 409 `REFUND_RECONCILIATION_REQUIRED` (no blind payout). Distinct new keyed intents of equal amount proceed legitimately.
     - **Durable Ticket Identity Hashing**: Internal ticket autoRefund derives `tkt_${hash(ticketId, action)}`, avoiding punctuation or long prefix collisions without arbitrary caller overrides.
-- **`reverse_all: 1`** (RZ3): valid here because each order transfers to a single linked branch account; the transfer reverses proportionally to the refund. Explicit transfer-reversal API (`/v1/transfers/:id/reversals`) is only needed if a future order transfers to multiple linked accounts.
-- **Main-account share (RZ3)**: `reverse_all` recovers the linked-account transfer; the **brand-royalty/main-account** portion of a partial item refund is deducted from our balance and must be recorded in the refund audit (note the refund amount + which split portions it reverses).
+- **Legacy/no-op (Route retired 2026-11-30) — `reverse_all: 1`** (RZ3): this applied only while each order transferred to a single linked branch account; the current code sends `reverse_all` only when a transfer actually exists to reverse (`razorpay.service.ts`), so with no transfer the key is omitted and this bullet is a no-op. Explicit transfer-reversal API (`/v1/transfers/:id/reversals`) is only needed if a future order transfers to multiple linked accounts.
+- **Legacy/no-op (Route retired 2026-11-30) — Main-account share (RZ3)**: when a transfer existed, `reverse_all` recovered the linked-account transfer; the **brand-royalty/main-account** portion of a partial item refund is deducted from our balance and must be recorded in the refund audit (note the refund amount + which split portions it reverses).
 
 ## 5. Audit & Compliance
 - Every capture claims a `payment_audits` row keyed by **event id** (`aud_evt_<eventId>`), not a timestamp — event-scoped ids are what make a redelivered delivery dedupe instead of reprocessing (verified 2026-10-19). Every refund writes `aud_rfnd_<timestamp>_<refundId>` and safely stores `refundRequestId`.

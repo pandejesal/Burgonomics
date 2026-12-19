@@ -293,7 +293,9 @@ SHADOWFAX_API_KEY=xxxxxxxxxxxxxxxx
 SHADOWFAX_CLIENT_CODE=xxxxxxxxxxxxxxxx
 SHADOWFAX_WEBHOOK_SECRET=xxxxxxxxxxxxxxxx
 SHADOWFAX_BASE_URL=https://api.shadowfax.in
-SHADOWFAX_CONTRACT_VERIFIED=true
+# Keep false until the vendor contract is confirmed; only a human sets true,
+# and true additionally enables live traffic + the static-header auth path.
+SHADOWFAX_CONTRACT_VERIFIED=false
 
 # Porter is retired (2026-10-22); keep false.
 PORTER_ENABLED=false

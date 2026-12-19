@@ -254,13 +254,14 @@ Short addendum; sections above and below are unchanged. More context is in
 > The v2 backend reads plain `process.env` via dotenv (`functions/src/config/env.ts`).
 > `firebase functions:config` is dead on this runtime and unbound Secret Manager
 > secrets are unread — keys set through either mechanism NEVER reach the code and
-> production silently runs in mock mode. Copy `functions/.env.example` → `functions/.env`.
+> production refuses to boot (fail-closed through `assertProductionKeys`; a mock
+> engages only on an explicit `MOCK_*="true"`). Copy `functions/.env.example` → `functions/.env`.
 >
 > **Deploying from a checkout that lacks `functions/.env` reproduces this
-> silently.** `.env` is gitignored, so a fresh clone, a CI runner or a
+> failure.** `.env` is gitignored, so a fresh clone, a CI runner or a
 > `git worktree` has NO env file: the deploy packages 0 variables and the
-> functions either fall back to mock mode or — per `assertProductionKeys` —
-> refuse to boot. If you deploy from anywhere other than this working tree,
+> functions refuse to boot in production through `assertProductionKeys`
+> (staging/production never fall back to mock mode). If you deploy from anywhere other than this working tree,
 > copy `functions/.env` across FIRST and prove it landed; `firebase deploy`
 > prints `Loaded environment variables from functions\.env` when it did.
 > **Do not "fix" this by removing `.env*` / `**/.env*` from `functions.ignore`
@@ -297,7 +298,7 @@ they never mint mock orders/riders.
 
 | Variable | Meaning |
 |---|---|
-| `VITE_PETPOOJA_ENABLED=true` | use live Petpooja gateway (default `false` = offline mock) |
+| `VITE_PETPOOJA_ENABLED=true` | use live Petpooja gateway; default `false` = the Petpooja admin surface runs in standby and the gateway refuses to start on use (fail-closed, no fallback gateway) |
 | `VITE_PETPOOJA_PROXY_URL` | override Functions base (default derived from project id) |
 | `VITE_API_BASE_URL` | Customer app's canonical API base (production: the `burgonomics-prod` `/api` URL) |
 | `VITE_FUNCTIONS_API_URL` | override Functions base (Partner `partnerFunctionsApi.ts`; Customer functions helper) |

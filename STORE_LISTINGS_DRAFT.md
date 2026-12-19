@@ -19,7 +19,7 @@ a refund fight after launch.
 | **Delivery prepaid online; cash at the counter (walk-in/takeaway)** | Delivery is prepaid only. Cash may be named only as payment at the counter for takeaway or dine-in. Nothing about wallets, EMI, Pay-Later, or "save a card". |
 | **Offers (coupons) yes** | Coupons/offers may be named. |
 | **Loyalty no — hide coins, tiers and points everywhere** | **No** "Grill Coins", no points, no tiers, no rewards, no "earn on every order" anywhere in either listing. The draft's coin line is deleted, not softened. |
-| Franchise money: flat ₹2,000/branch/month | Internal commercial term. **Never** in a store listing, and no per-order split or Razorpay Route is promised. |
+| Franchise money: flat ₹2,000/branch/month (**retired 2026-11-30**) | Internal commercial term (historical). **Never** in a store listing; the current model is 5% commission + month-end statement, and no per-order split or Razorpay Route is promised. |
 | `burgonomics.com` **out of scope** | No listing field points at `burgonomics.com`. Legal URLs use the Customer app's own hosting (§4). |
 | Petpooja owns open/closed while an outlet is linked | No claim that the app is the source of truth for a store's opening state. |
 | Unproven: courier coverage, live rider GPS, real-time stock, POS in production | Not claimed. See §7 for the exact list of removed claims. |

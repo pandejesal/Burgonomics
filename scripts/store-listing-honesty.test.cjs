@@ -91,6 +91,9 @@ const REFERENCE_CLAIM_DOCS = [
   // W13-R7-F08: the schema reference still described Grill Coins/loyalty fields
   // as live; the owner retired loyalty on 2026-11-20.
   "references/firestore_schema.md",
+  // W16-R7-F14: the payments reference still named a "loyalty cap" in the
+  // pricing list; loyalty was retired 2026-11-20.
+  "references/razorpay_payments.md",
 ];
 const CLAIM_RETIREMENT_NOTE =
   /\b(retired|retirement|decommission\w*|no longer|legacy|historical|not part of|replaced by|sunset)\b/i;
@@ -899,5 +902,61 @@ test("the masked FSSAI constant is never described as 'not printed' while printe
       assert.match(line, /mask/i, `${doc}:${index + 1} must describe 1072XXXXXXXXXX as a mask`);
     });
   }
+});
+
+/**
+ * W16-R7-F13/F14: per-order Route transfers and the flat monthly franchise fee
+ * are retired (2026-11-30), and loyalty was retired 2026-11-20. Reversal
+ * bullets survive only as refund-identity evidence with a legacy/no-op marker,
+ * and retired commercial terms must never read as current.
+ */
+const ROUTE_RETIREMENT = /\b(?:legacy|no-op|retired|retirement|historical|superseded)\b/i;
+
+test("transfer-reversal bullets are marked legacy/no-op now that Route is retired", () => {
+  const doc = read("references/razorpay_payments.md");
+  const start = doc.indexOf("## 4. Refunds & Transfer Reversal");
+  const end = doc.indexOf("## 5.", start);
+  assert.ok(start !== -1 && end !== -1, "the refunds section is missing");
+  doc
+    .slice(start, end)
+    .split(/\r?\n/)
+    .forEach((line, index) => {
+      if (/^#/.test(line)) return;
+      if (!/reverse_all|transfer[- ]reversal|reversals?/i.test(line)) return;
+      assert.match(line, ROUTE_RETIREMENT, `§4 line ${index + 1} presents a transfer reversal as live: ${line.trim().slice(0, 160)}`);
+    });
+  assert.match(doc, /only when a transfer (?:actually )?exists/i);
+  const banner = doc.slice(0, doc.indexOf("---"));
+  assert.match(banner, /transfer-reversal[^\n]{0,140}(?:legacy|no-op|retired)/i, "the banner must cover the reversal bullets");
+});
+
+const RETIRED_COMMERCIAL_FACTS = [
+  [/\bloyalty\s+cap\b/i, "loyalty cap"],
+  [/flat\s+₹?2,000|₹2,000\s*\/?\s*branch\s*\/?\s*month/i, "flat ₹2,000/branch/month franchise fee"],
+];
+const COMMERCIAL_RETIREMENT =
+  /\b(?:retired|retirement|no longer|legacy|historical|superseded|replaced by)\b/i;
+
+function retiredCommercialProblems(name, text) {
+  const problems = [];
+  text.split(/\r?\n/).forEach((line, index) => {
+    for (const [pattern, label] of RETIRED_COMMERCIAL_FACTS) {
+      if (!pattern.test(line) || COMMERCIAL_RETIREMENT.test(line)) continue;
+      problems.push(`${name}:${index + 1} presents the retired ${label} as current: ${line.trim().slice(0, 160)}`);
+    }
+  });
+  return problems;
+}
+
+test("retired commercial facts are never presented as current", () => {
+  const problems = ["references/razorpay_payments.md", "STORE_LISTINGS_DRAFT.md"].flatMap((doc) =>
+    retiredCommercialProblems(doc, read(doc)),
+  );
+  assert.deepEqual(problems, [], problems.join("\n"));
+  assert.equal(retiredCommercialProblems("fixture.md", "Franchise money: flat ₹2,000/branch/month").length, 1);
+  assert.deepEqual(
+    retiredCommercialProblems("fixture.md", "Franchise money: flat ₹2,000/branch/month (retired 2026-11-30)"),
+    [],
+  );
 });
 

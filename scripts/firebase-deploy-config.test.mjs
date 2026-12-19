@@ -2743,7 +2743,7 @@ function liveDocProblems(detector) {
  * order_flow.md §3).
  */
 const AUTO_KOT_REFUND = /auto[- ]?refund|automatically\s+(?:[\w ]{0,60})?refunds?|refund[^\n]{0,40}automatically/i;
-const KOT_REFUND_CONTEXT = /\bkitchen\b|\bKOT\b|item rejection|rejected item|petpooja/i;
+const KOT_REFUND_CONTEXT = /\bkitchen\b|\bKOT\b|item rejection|rejected item|petpooja|86ed|86ing|post-checkout|cooking/i;
 const REFUND_PARKED_NOTE =
   /\b(?:not|never|no longer|parks?|parked|pending|PENDING_APPROVAL|staff[- ]approv\w*|manual(?:ly)?|decision)\b/i;
 
@@ -2837,12 +2837,21 @@ test("no doc advertises a retired FCM topic or the old chime file", () => {
 });
 
 /**
- * W15-R7-F04: Shadowfax's static shared header authenticates only when a human
- * has set SHADOWFAX_CONTRACT_VERIFIED=true; HMAC over the raw body is primary.
+ * W15-R7-F04 / W16-R7-F01: Shadowfax's static shared header authenticates only
+ * when a human has set SHADOWFAX_CONTRACT_VERIFIED=true; HMAC over the raw body
+ * is primary. A live doc must never hand out a bare `=true` assignment (that
+ * enables unverified live traffic and the weaker static-header path) - only
+ * conditional prose ("only when ... =true") may name the flag.
  */
+const SHADOWFAX_CONTRACT_BARE_TRUE = /^\s*(?:-\s*)?`?SHADOWFAX_CONTRACT_VERIFIED`?\s*=\s*true\b/i;
+const SHADOWFAX_CONTRACT_CONDITIONAL = /\b(?:only when|when|after|once|until|if|never|not|no|must stay|stays?|remains?|keep|do not)\b/i;
+
 function shadowfaxAuthProblems(name, text) {
   const problems = [];
   text.split(/\r?\n/).forEach((line, index) => {
+    if (SHADOWFAX_CONTRACT_BARE_TRUE.test(line) && !SHADOWFAX_CONTRACT_CONDITIONAL.test(line)) {
+      problems.push(`${name}:${index + 1} sets SHADOWFAX_CONTRACT_VERIFIED=true without a contract condition: ${line.trim().slice(0, 160)}`);
+    }
     if (!/x-shadowfax-signature/i.test(line)) return;
     if (!/static|shared secret/i.test(line)) return;
     if (/SHADOWFAX_CONTRACT_VERIFIED/.test(line)) return;
@@ -2856,6 +2865,11 @@ test("Shadowfax static-header auth is documented behind SHADOWFAX_CONTRACT_VERIF
   assert.deepEqual(problems, [], problems.join("\n"));
   const routing = readFileSync(path.join(ROOT, "references/delivery_routing.md"), "utf8");
   assert.match(routing, /HMAC-SHA256 (?:raw body|over the raw body)/i, "the primary HMAC check must be documented");
+  assert.match(
+    readFileSync(path.join(ROOT, "RELEASE_AND_INTEGRATION_GUIDE.md"), "utf8"),
+    /^SHADOWFAX_CONTRACT_VERIFIED=false$/m,
+    "the production env template must keep the contract flag false",
+  );
 });
 
 /**
@@ -2993,6 +3007,37 @@ test("no design doc prescribes a Cart price-lock pill or countdown", () => {
 });
 
 /**
+ * W16-R7-F08: the app-flow diagram listed "Price Lock" in the Cart column even
+ * though the visible pill/countdown was trimmed. Only a background price
+ * protection may be named there.
+ */
+function appFlowPriceLockProblems(text) {
+  const start = text.indexOf("APP FLOW");
+  if (start === -1) return ["the app-flow diagram is missing"];
+  const block = text.slice(start, text.indexOf("```", start));
+  const problems = [];
+  block.split(/\r?\n/).forEach((line, index) => {
+    if (!/Price Lock/i.test(line)) return;
+    if (/\b(?:background|not visible|non-visible|no pill|protection only)\b/i.test(line)) return;
+    problems.push(`app-flow diagram line ${index + 1} still lists a visible Price Lock: ${line.trim().slice(0, 140)}`);
+  });
+  return problems;
+}
+
+test("the app-flow diagram names no visible Cart price lock", () => {
+  const problems = appFlowPriceLockProblems(readFileSync(path.join(ROOT, "references/ui_ux_spec.md"), "utf8"));
+  assert.deepEqual(problems, [], problems.join("\n"));
+  assert.equal(
+    appFlowPriceLockProblems(["APP FLOW", "|  [ Cart Screen ]  └─ Price Lock  |", "```"].join("\n")).length,
+    1,
+  );
+  assert.deepEqual(
+    appFlowPriceLockProblems(["APP FLOW", "|  [ Cart Screen ]  └─ Background price protection (no pill)  |", "```"].join("\n")),
+    [],
+  );
+});
+
+/**
  * W15-R7-F12: the checkout bill example must add up under the exclusive-GST
  * engine: 5% on the discounted net food, 5% on packaging, delivery untaxed.
  */
@@ -3008,6 +3053,7 @@ function billExampleProblems(text) {
     gstFood: /GST \(5%\):\s*₹([\d.]+)\s+on\s+₹([\d.]+)\s+food/,
     gstPack: /₹([\d.]+)\s+on\s+₹([\d.]+)\s+packing/,
     toPay: /To Pay:\s*₹([\d.]+)/,
+    stickyCta: /PAY\s*₹([\d.]+)/,
   };
   const matches = Object.fromEntries(
     Object.entries(patterns).map(([key, pattern]) => [key, pattern.exec(block)]),
@@ -3026,6 +3072,7 @@ function billExampleProblems(text) {
   const gstPack = Number(matches.gstPack[1]);
   const gstPackBase = Number(matches.gstPack[2]);
   const toPay = Number(matches.toPay[1]);
+  const stickyCta = Number(matches.stickyCta[1]);
   const netFood = round2(itemTotal - coupon);
   if (gstFoodBase !== netFood) problems.push(`GST food base ${gstFoodBase} is not the discounted net food ${netFood}`);
   if (round2(gstFood) !== round2(netFood * 0.05)) problems.push(`food GST ${gstFood} is not 5% of ${netFood}`);
@@ -3033,6 +3080,7 @@ function billExampleProblems(text) {
   if (round2(gstPack) !== round2(packing * 0.05)) problems.push(`packaging GST ${gstPack} is not 5% of ${packing}`);
   const expected = round2(netFood + packing + gstFood + gstPack);
   if (round2(toPay) !== expected) problems.push(`To Pay ${toPay} is not ${expected} (net food + packing + GST)`);
+  if (round2(stickyCta) !== round2(toPay)) problems.push(`the sticky CTA asks ₹${stickyCta} but To Pay is ₹${toPay}`);
   if (itemTotal >= 300 && !/Delivery Fee:\s*FREE/.test(block)) problems.push("delivery must be FREE at a ₹300+ food subtotal");
   return problems;
 }
@@ -3045,13 +3093,16 @@ test("the checkout bill example adds up under the exclusive-GST engine", () => {
 test("REGRESSION: the old GST-on-undiscounted bill example fails the arithmetic guard", () => {
   const stale = [
     "### 3.5 Checkout",
-    "| Item Total: ₹380 | GST (5%): ₹19 | Packing: ₹5 |",
-    "| Delivery Fee: FREE | Coupon Discount: -₹50 |",
+    "| Item Total: ₹380 | Coupon Discount: -₹50 |",
+    "| GST (5%): ₹19 on ₹380 food | ₹0.25 on ₹5 packing |",
+    "| Packing: ₹5 | Delivery Fee: FREE |",
     "| To Pay: ₹354 |",
+    "| [ PAY ₹350 SECURELY / PLACE ORDER ] |",
     "### 3.6 Tracking",
   ].join("\n");
   const problems = billExampleProblems(stale);
   assert.ok(problems.length > 0, "the wrong bill must not pass");
+  assert.ok(problems.some((problem) => /sticky CTA/.test(problem)), `the CTA mismatch must be reported: ${problems.join("\n")}`);
 });
 
 /** W15-R7-F13: the branch-create residual is resolved by the current rules. */
@@ -3249,20 +3300,32 @@ test("REGRESSION: a named vendor mailbox fails, a generic company mailbox passes
 });
 
 /**
- * W15-R4-07: MOBILE_PRODUCTION_ENV is a root-repo environment secret supplied
- * by android-release-aab.yml, not a partner-repo secret.
+ * W15-R4-07 / W16-R7-F03: MOBILE_PRODUCTION_ENV placement is one fact stated
+ * the same way everywhere: the root Android signed lane reads it from the root
+ * android-release-* environments, the partner repo stores no such secret, and
+ * the iOS lanes depend on their own repo/environment secrets.
  */
-test("the 2026-12-16 release record states MOBILE_PRODUCTION_ENV placement correctly", () => {
-  const text = readFileSync(path.join(ROOT, "client-handover/release-builds/2026-12-16/README.md"), "utf8");
-  assert.match(text, /partner repo holds no `MOBILE_PRODUCTION_ENV`/);
-  assert.match(text, /android-release-aab\.yml/);
-  assert.match(text, /android-release-(?:customer|partner)/);
-  assert.match(text, /corrected\s+2026-12-19/);
-  assert.doesNotMatch(
-    text,
-    /Production `MOBILE_PRODUCTION_ENV`[^\n]*populated for both app repos/,
-    "the stale both-repos claim is back",
-  );
+const MOBILE_ENV_PLACEMENT_DOCS = [
+  "STORE_SUBMISSION_GUIDE.md",
+  "client-handover/STORE_SUBMISSION_CHECKLIST.md",
+  "references/changelog.md",
+  "client-handover/release-builds/2026-12-16/README.md",
+];
+const MOBILE_ENV_PLACEMENT_SENTENCE =
+  "`MOBILE_PRODUCTION_ENV` placement: the root Android signed lane (`.github/workflows/android-release-aab.yml`) uses the root `android-release-customer` / `android-release-partner` environments; the partner repo itself stores no such secret; the iOS lanes depend on their own repo/environment secrets.";
+
+test("every release doc states MOBILE_PRODUCTION_ENV placement the same way", () => {
+  for (const rel of MOBILE_ENV_PLACEMENT_DOCS) {
+    const flat = readFileSync(path.join(ROOT, rel), "utf8").replace(/^\s*>\s?/gm, "").replace(/\s+/g, " ");
+    assert.ok(flat.includes(MOBILE_ENV_PLACEMENT_SENTENCE), `${rel}: canonical MOBILE_PRODUCTION_ENV placement sentence missing`);
+    assert.doesNotMatch(
+      flat,
+      /MOBILE_PRODUCTION_ENV[^.]{0,80}populated (?:for|in) both app repos/i,
+      `${rel}: the stale both-repos claim is back`,
+    );
+  }
+  const record = readFileSync(path.join(ROOT, "client-handover/release-builds/2026-12-16/README.md"), "utf8");
+  assert.match(record, /corrected\s+2026-12-19/);
 });
 
 /** Non-vacuity proof for the Wave 15 line detectors: each stale shape fails, its fix passes. */
@@ -3275,6 +3338,15 @@ test("REGRESSION: the Wave 15 detectors reject their stale lines", () => {
   assert.deepEqual(
     autoKotRefundProblems("fixture.md", "Kitchen item rejection never auto-refunds; it parks a PENDING request for staff approval."),
     [],
+  );
+  // F02 (W16-R7-F02): 86ing during cooking is the same parked-refund path.
+  assert.equal(
+    autoKotRefundProblems("fixture.md", "If an item is 86ed during cooking, a partial refund is automatically triggered via Razorpay.").length,
+    1,
+  );
+  assert.equal(
+    autoKotRefundProblems("fixture.md", "A post-checkout 86ing never auto-refunds; it parks a PENDING refund request for staff approval.").length,
+    0,
   );
   // F02
   assert.equal(
@@ -3294,6 +3366,9 @@ test("REGRESSION: the Wave 15 detectors reject their stale lines", () => {
     shadowfaxAuthProblems("fixture.md", "| webhook | static shared secret in `x-shadowfax-signature` only when `SHADOWFAX_CONTRACT_VERIFIED=true` |"),
     [],
   );
+  // F01 (W16-R7-F01): a bare =true assignment is never a documented default.
+  assert.equal(shadowfaxAuthProblems("fixture.md", "SHADOWFAX_CONTRACT_VERIFIED=true").length, 1);
+  assert.deepEqual(shadowfaxAuthProblems("fixture.md", "SHADOWFAX_CONTRACT_VERIFIED=false"), []);
   // F09
   assert.equal(
     lineRuleProblems("fixture.md", "Payments use the native Razorpay SDK.", NATIVE_RAZORPAY_SDK, NATIVE_RAZORPAY_DENIAL, "native SDK").length,
@@ -3314,3 +3389,165 @@ test("REGRESSION: the Wave 15 detectors reject their stale lines", () => {
   );
 });
 
+// --- Wave 16 root document truth ---------------------------------------------
+//
+// Guards for W16-R7 F01-F14 (root-owned docs and tooling). Each pins a fact the
+// docs stated wrongly so the next edit fails the root suite instead of
+// re-introducing the stale claim.
+
+/** W16-R7-F05: rules/claims/pricing citations use helper names, not line numbers. */
+test("rules citations use helper names and isStaff keeps five allow call sites", () => {
+  const rbac = readFileSync(path.join(ROOT, "references/rbac.md"), "utf8");
+  assert.doesNotMatch(rbac, /\bL\d+\b/, "rbac.md cites line numbers again; cite helper names instead");
+  const security = readFileSync(path.join(ROOT, "references/firebase_security.md"), "utf8");
+  assert.doesNotMatch(security, /pricing\.engine\.ts:\d+/, "firebase_security.md cites a pricing.engine line number again");
+  assert.doesNotMatch(security, /\bL\d+\b/, "firebase_security.md cites rules line numbers again");
+  const rules = readFileSync(path.join(ROOT, "firestore.rules"), "utf8");
+  const staffAllows = rules
+    .split(/\r?\n/)
+    .filter((line) => /^\s*allow\b/.test(line) && line.includes("isStaff()"));
+  assert.equal(staffAllows.length, 5, "isStaff() must keep exactly five allow call sites");
+});
+
+/**
+ * W16-R7-F12: a cited users/{uid}/<sub> path must resolve in firestore_schema.md
+ * or firestore.rules. The shipped token home is users/{uid}.fcmTokens.
+ */
+function danglingUserSubcollectionProblems(name, text, schemaText, rulesText) {
+  const problems = [];
+  for (const match of text.matchAll(/users\/\{uid\}\/([A-Za-z0-9_]+)/g)) {
+    const lineStart = text.lastIndexOf("\n", match.index) + 1;
+    const lineEnd = text.indexOf("\n", match.index);
+    const line = text.slice(lineStart, lineEnd === -1 ? undefined : lineEnd);
+    if (/\b(?:not|no|never|proposed)\b/i.test(line)) continue;
+    const sub = match[1];
+    const inSchema = schemaText.includes(`users/{uid}/${sub}`);
+    const inRules = new RegExp(`match\\s*/users/\\{userId\\}/${sub}\\b`).test(rulesText);
+    if (!inSchema && !inRules) problems.push(`${name}: cites unresolved users/{uid}/${sub}`);
+  }
+  return problems;
+}
+
+test("user-subcollection paths cited in security docs resolve", () => {
+  const security = readFileSync(path.join(ROOT, "references/firebase_security.md"), "utf8");
+  const schema = readFileSync(path.join(ROOT, "references/firestore_schema.md"), "utf8");
+  const rules = readFileSync(path.join(ROOT, "firestore.rules"), "utf8");
+  const problems = danglingUserSubcollectionProblems("references/firebase_security.md", security, schema, rules);
+  assert.deepEqual(problems, [], problems.join("\n"));
+  assert.match(schema, /device_tokens/, "firestore_schema.md must still document device_tokens");
+  assert.match(security, /users\/\{uid\}\.fcmTokens/, "the shipped token home must be named");
+  assert.equal(
+    danglingUserSubcollectionProblems("fixture.md", "stays users/{uid}/tokens/{deviceId} gated isUser(uid)", schema, rules).length,
+    1,
+  );
+  assert.deepEqual(
+    danglingUserSubcollectionProblems("fixture.md", "users/{uid}/tokens is NOT a shipped path", schema, rules),
+    [],
+  );
+});
+
+/** W16-R7-F09/F10: resolved defects and superseded hosts are never presented as current. */
+test("the submission guide marks the Glassdoors defect resolved and the Petpooja order host current", () => {
+  const guide = readFileSync(path.join(ROOT, "STORE_SUBMISSION_GUIDE.md"), "utf8");
+  guide.split(/\r?\n/).forEach((line, index) => {
+    if (!/Glassdoors/.test(line)) return;
+    if (!/\b(?:open|defect|must be cleaned|before (?:they|it) ship)\b/i.test(line)) return;
+    assert.match(
+      line,
+      /\b(?:RESOLVED|closed|fixed)\b/i,
+      `${index + 1}: the Glassdoors defect is presented as open: ${line.trim().slice(0, 160)}`,
+    );
+  });
+  guide.split(/\r?\n/).forEach((line, index) => {
+    if (!/PETPOOJA_ORDER_URL\s*=/.test(line)) return;
+    if (!/developerapi\.petpooja\.com/.test(line)) return;
+    assert.match(
+      line,
+      /\b(?:historical|then|at the time|superseded)\b/i,
+      `${index + 1}: the old Petpooja order host is presented as current: ${line.trim().slice(0, 160)}`,
+    );
+    assert.match(line, /47pfzh5sf2\.execute-api/, `${index + 1}: the current default host must be named`);
+  });
+});
+
+/**
+ * W16-R7-F11: the handoff's reproduce commands are package-scoped. The root has
+ * no tsconfig and no build, so a bare root `npx tsc` / `npx vitest` / build is
+ * never a valid command block.
+ */
+function handoffCommandProblems(text) {
+  const problems = [];
+  const sectionStart = text.indexOf("## 8.");
+  const sectionEnd = text.indexOf("## 9.", sectionStart);
+  if (sectionStart === -1 || sectionEnd === -1) return ["§8 command section missing"];
+  const section = text.slice(sectionStart, sectionEnd);
+  const headings = [...section.matchAll(/^### ([^\n]+)$/gm)];
+  const blocks = [];
+  headings.forEach((heading, index) => {
+    const bodyStart = heading.index + heading[0].length;
+    const bodyEnd = index + 1 < headings.length ? headings[index + 1].index : section.length;
+    const body = section.slice(bodyStart, bodyEnd);
+    const block = /```bash\r?\n([\s\S]*?)```/.exec(body);
+    if (block) blocks.push([heading[1], block[1]]);
+  });
+  if (blocks.length < 3) problems.push(`expected the §8 command blocks, found ${blocks.length}`);
+  for (const [heading, body] of blocks) {
+    const packages = ["functions", "burgonomics-foundation-core", "burgonomics-partner"].filter((pkg) => heading.includes(pkg));
+    for (const raw of body.split(/\r?\n/)) {
+      const command = raw.trim();
+      if (!command || command.startsWith("#")) continue;
+      const scoped = /--prefix\s+\S+|^cd\s+\S+/.test(command);
+      if (!scoped && packages.length !== 1) problems.push(`[${heading}] command is not package-scoped: ${command}`);
+    }
+  }
+  return problems;
+}
+
+test("every reproduce command block in the handoff is package-scoped", () => {
+  const text = readFileSync(path.join(ROOT, "PRODUCTION_HANDOFF.md"), "utf8");
+  const problems = handoffCommandProblems(text);
+  assert.deepEqual(problems, [], problems.join("\n"));
+  const section = text.slice(text.indexOf("## 8."), text.indexOf("## 9."));
+  const functionsBlock = /### Functions \(`functions\/`\)[^\n]*\r?\n```bash\r?\n([\s\S]*?)```/.exec(section);
+  assert.ok(functionsBlock, "the functions command block is missing");
+  for (const raw of functionsBlock[1].split(/\r?\n/)) {
+    const command = raw.trim();
+    if (!command || command.startsWith("#")) continue;
+    assert.match(command, /--prefix functions/, `the functions block command is not scoped: ${command}`);
+  }
+});
+
+/**
+ * W16-R7-F06/F07: production never "silently runs mocked" (mocks engage only on
+ * an explicit MOCK_*="true" and assertProductionKeys refuses to boot), and
+ * VITE_PETPOOJA_ENABLED=false is a fail-closed refusal, not an offline mock.
+ */
+const SILENT_MOCK_CLAIM =
+  /silently\s+(?:runs?|running|falls?\s+back)[^\n]{0,60}\bmocks?\b|\bmock(?:ed|s)?\b[^\n]{0,40}silently/i;
+const MOCK_CLAIM_DENIAL = /\b(?:never|no|not|refuses?|fail[- ]closed)\b/i;
+
+test("no doc claims production silently falls back to mock mode", () => {
+  const problems = liveDocProblems((rel, text) =>
+    lineRuleProblems(rel, text, SILENT_MOCK_CLAIM, MOCK_CLAIM_DENIAL, "claims a silent mock fallback"),
+  );
+  assert.deepEqual(problems, [], problems.join("\n"));
+  for (const rel of ["functions/README.md", "PRODUCTION_RUNBOOK.md"]) {
+    assert.match(
+      readFileSync(path.join(ROOT, rel), "utf8"),
+      /refuses? to boot|fail[- ]closed/i,
+      `${rel}: the missing-config behavior must be a fail-closed boot refusal`,
+    );
+  }
+});
+
+test("VITE_PETPOOJA_ENABLED is documented as fail-closed, never as an offline mock", () => {
+  const runbook = readFileSync(path.join(ROOT, "PRODUCTION_RUNBOOK.md"), "utf8");
+  const lines = runbook.split(/\r?\n/).filter((line) => /VITE_PETPOOJA_ENABLED/.test(line));
+  assert.ok(lines.length >= 1, "the runbook must document VITE_PETPOOJA_ENABLED");
+  for (const line of lines) {
+    assert.doesNotMatch(line, /\bmock\b/i, `mock wording for VITE_PETPOOJA_ENABLED: ${line.trim()}`);
+  }
+  const defaultLine = lines.find((line) => /default `false`/.test(line));
+  assert.ok(defaultLine, "the runbook must document the default-false behavior");
+  assert.match(defaultLine, /fail[- ]closed|refuses?/i, `the flag must be described as fail-closed: ${defaultLine.trim()}`);
+});

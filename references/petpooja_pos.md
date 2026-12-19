@@ -61,7 +61,7 @@ shape below is kept as historical design only:
 ## 4. Instant 86ing & Post-Order Rejections
 - **Stock Webhook (`petpoojaStockWebhook`)**: Authenticated per-branch via the calling branch's stored `appKey`/`accessToken`, attributed by `restID`, and unknown `restID`s rejected (P4).
 - When Petpooja marks an ingredient or item out-of-stock, the Cloud Function updates the **branch-scoped** product (`products/branches/{branchId}/items/{itemid}`) `.available = false` instantly (P4) — never a shared/global product, so one branch's 86 cannot affect another branch.
-- **Post-Checkout Auto-Refund**: If an item is 86ed during cooking, the branch manager can adjust the order, automatically triggering a partial refund via Razorpay.
+- **Post-Checkout 86ing / Rejection**: If an item is 86ed during cooking (or an order is cancelled after checkout), the backend never auto-refunds. It parks a `PENDING` refund request (`refunds/refund_pos_cancel_<orderId>`, `gatewayStatus: awaiting_approval`) and sets `payment.refundStatus: PENDING_APPROVAL`; staff review the rejected item and approve any partial or full refund through the authorised refund service (captured-state, cumulative and idempotency guards apply). Recorded product decision 2026-09-23: there is no human-less refund (`order_flow.md` §3, `backend_upgrade_spec.md` §3.3, `item86ingSync.ts`).
 
 ## 5. Callback Trust Boundary and Remaining Exposure
 
