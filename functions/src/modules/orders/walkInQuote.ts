@@ -12,6 +12,7 @@ import type {
 } from "../payments/pricing.engine";
 import {
   assertWalkInScope,
+  mergeWalkInItems,
   priceWalkInLines,
   walkInBranchConfig,
   walkInLineFor,
@@ -81,18 +82,23 @@ export async function quoteWalkIn(
     }
     const branch = branchSnap.data() ?? {};
 
+    // Same merge + 1–99 cap as the create transaction (mergeWalkInItems): a
+    // cart the booking would refuse is refused here with the same typed error,
+    // and a cart the till previews is exactly the cart the booking prices.
+    const mergedItems = mergeWalkInItems(input.items);
+
     const products = new Map<string, SnapshotProduct>();
     const lines: PricingLineItem[] = [];
     // Batched, deduped preview read — one round trip for the whole basket. This
     // is a read-only preview, so there is no transaction to keep it inside; the
     // create path re-reads under transaction before it writes.
-    const productIds = dedupeDocIds(input.items.map((item) => item.productId));
+    const productIds = dedupeDocIds(mergedItems.map((item) => item.productId));
     const productSnapshots = await getAllDocs(
       db,
       productIds.map((productId) => db.collection("products").doc(productId))
     );
     const productsById = snapshotsById(productIds, productSnapshots);
-    for (const item of input.items) {
+    for (const item of mergedItems) {
       const snapshot = productsById.get(item.productId);
       const { snapshot: product, line } = walkInLineFor(
         snapshot?.data(),

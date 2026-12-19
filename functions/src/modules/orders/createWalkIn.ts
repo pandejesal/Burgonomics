@@ -5,6 +5,7 @@ import type { PricingBreakdown, PricingLineItem, SnapshotProduct } from "../paym
 import { receiptEvidenceStamp } from "../payments/receiptEvidence";
 import {
   assertWalkInScope,
+  mergeWalkInItems,
   priceWalkInLines,
   walkInBranchConfig,
   walkInLineFor,
@@ -202,31 +203,12 @@ export async function createWalkIn(actorUid: string, raw: unknown): Promise<Walk
           "Branch configuration is unavailable."
         );
       }
-      // Identical lines (same product + same notes) are ONE kitchen line: the
-      // till's cart is keyed by product, so a split line is a client bug, not a
-      // second item. Merging also closes the split-line bypass of the schema's
-      // and pricing engine's 1–99 quantity cap (60 + 60 otherwise prices as two
-      // legal lines of 60). The identity hash above stays on the RAW request,
-      // so a replay of a pre-merge split-line body still matches its receipt.
-      const mergedItems: Array<{ productId: string; quantity: number; notes?: string }> = [];
-      const mergedIndexByKey = new Map<string, number>();
-      for (const item of input.items) {
-        const key = `${item.productId}\0${item.notes ?? ""}`;
-        const existingIndex = mergedIndexByKey.get(key);
-        if (existingIndex === undefined) {
-          mergedIndexByKey.set(key, mergedItems.length);
-          mergedItems.push({ ...item });
-        } else {
-          mergedItems[existingIndex].quantity += item.quantity;
-        }
-      }
-      if (mergedItems.some((item) => item.quantity > 99)) {
-        throw new WalkInError(
-          400,
-          "INVALID_INPUT",
-          "Quantity for a single item must be between 1 and 99."
-        );
-      }
+      // Identical lines (same product + same notes) are ONE kitchen line, and
+      // the 1–99 cap applies to the MERGED quantity: both rules live in
+      // mergeWalkInItems so the quote refuses exactly the carts this create
+      // refuses. The identity hash above stays on the RAW request, so a replay
+      // of a pre-merge split-line body still matches its receipt.
+      const mergedItems = mergeWalkInItems(input.items);
       const products = new Map<string, SnapshotProduct>();
       const lines: PricingLineItem[] = [];
       // Batched, deduped read: the till's basket is priced from one round trip.

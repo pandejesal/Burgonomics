@@ -190,6 +190,7 @@ import { retryPendingPetpoojaOrdersWorker } from "../src/modules/petpooja/petpoo
 import { pushOrderToPetpooja } from "../src/modules/petpooja/orderPush";
 import { dispatchFCM } from "../src/modules/notifications/fcm.service";
 import { captureErrorSnapshot } from "../src/core/errors";
+import { warn } from "firebase-functions/logger";
 import { PETPOOJA_MAX_RETRY_ATTEMPTS } from "../src/modules/petpooja/retryBackoff";
 
 const MINUTE = 60_000;
@@ -231,6 +232,7 @@ beforeEach(() => {
   vi.mocked(pushOrderToPetpooja).mockResolvedValue(true as never);
   vi.mocked(dispatchFCM).mockClear();
   vi.mocked(captureErrorSnapshot).mockClear();
+  vi.mocked(warn).mockClear();
 });
 
 describe("crash lane — never-sent rows return, send-claimed rows park", () => {
@@ -322,6 +324,32 @@ describe("crash lane — never-sent rows return, send-claimed rows park", () => 
     expect(savedDocs["orders/ord_crash_future_claim"].petpoojaStatus).toBe(
       "reconciliation_required"
     );
+  });
+
+  it("logs a bounded warning when the park alert write fails (park + failedCount still stand)", async () => {
+    seedDue("ord_park_alert_fail", {
+      petpoojaStatus: "processing",
+      petpoojaClaimedAt: fakeNow - CLAIM_TTL_MS - MINUTE,
+      petpoojaPushClaimedAt: fakeNow - CLAIM_TTL_MS - MINUTE,
+      petpoojaRetryCount: 1,
+    });
+    vi.mocked(captureErrorSnapshot).mockRejectedValueOnce(new Error("alert writer down"));
+
+    const tick = await frozenTick();
+
+    // The alert is best-effort; the park and its failure count are not undone.
+    expect(tick.failedCount).toBe(1);
+    expect(savedDocs["orders/ord_park_alert_fail"].petpoojaStatus).toBe(
+      "reconciliation_required"
+    );
+    const warnCalls = vi.mocked(warn).mock.calls;
+    expect(
+      warnCalls.some(
+        (call) =>
+          String(call[0]).includes("park alert failed (non-blocking)") &&
+          String(call[1]).includes("alert writer down")
+      )
+    ).toBe(true);
   });
 });
 

@@ -500,7 +500,14 @@ export async function retryPendingPetpoojaOrdersWorker(opts?: {
             message: `Stale processing claim detected for order ${procDoc.id} — ambiguous POST outcome parked for manual reconciliation without re-push`,
             orderId: procDoc.id,
           });
-        } catch {}
+        } catch (alertErr: any) {
+          // The park and the failedCount above already landed: a failed alert
+          // write is reported, never silently dropped, and never undoes them.
+          logger.warn(
+            "[Petpooja Retry Worker] park alert failed (non-blocking):",
+            alertErr?.message || alertErr
+          );
+        }
       } else if (parkResult === "returned") {
         logger.info(
           `[Petpooja Retry Worker] order ${procDoc.id} had a stale scheduler claim but no send claim — returned to pending_retry (never sent, no budget burned)`

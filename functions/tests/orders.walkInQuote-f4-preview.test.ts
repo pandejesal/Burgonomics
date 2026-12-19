@@ -193,3 +193,57 @@ describe("counter bill preview vs booking (F4)", () => {
     ).rejects.toMatchObject({ statusCode: 422, code: "ORDER_TYPE_UNSUPPORTED" });
   });
 });
+
+describe("split-line merge + 1–99 cap shared by quote and create (W15-R5-F1)", () => {
+  const split = (quantities: number[]) => ({
+    ...cart,
+    items: quantities.map((quantity) => ({ productId: "p1", quantity })),
+  });
+  const bindSplit = (quantities: number[], requestId: string, expectedTotalPaise: number) => ({
+    ...split(quantities),
+    requestId,
+    tender: "cash" as const,
+    expectedTotalPaise,
+  });
+
+  it("refuses 60+60 with the same typed 400 the booking throws, and returns no totals", async () => {
+    const quoteError: any = await quoteWalkIn("staff", split([60, 60])).catch((error) => error);
+    expect(quoteError).toMatchObject({ statusCode: 400, code: "INVALID_INPUT" });
+    expect(quoteError.totals).toBeUndefined();
+
+    const createError: any = await createWalkIn(
+      "staff",
+      bindSplit([60, 60], "request-merge-overflow", 0)
+    ).catch((error) => error);
+    expect(createError).toMatchObject({ statusCode: 400, code: "INVALID_INPUT" });
+    expect(createError.totals).toBeUndefined();
+    expect(orders()).toHaveLength(0);
+  });
+
+  it("prices 60+39 as one 99-unit line and books exactly the quoted total", async () => {
+    const quote = await quoteWalkIn("staff", split([60, 39]));
+    // One merged line of 99 units at ₹100 → ₹9,900 food subtotal.
+    expect(quote.totals.foodSubtotal).toBe(9900);
+    const receipt = await createWalkIn(
+      "staff",
+      bindSplit([60, 39], "request-merge-99", quote.totals.split.totalAmountPaise)
+    );
+    expect(receipt.replayed).toBe(false);
+    expect(receipt.totals).toEqual(quote.totals);
+    // The booked order carries ONE kitchen line, not the till's split pair.
+    expect(state.docs[`orders/${receipt.orderId}`].items).toHaveLength(1);
+    expect(state.docs[`orders/${receipt.orderId}`].items[0].quantity).toBe(99);
+  });
+
+  it("keeps different notes on separate kitchen lines (never merges them)", async () => {
+    const quote = await quoteWalkIn("staff", {
+      ...cart,
+      items: [
+        { productId: "p1", quantity: 60, notes: "no onion" },
+        { productId: "p1", quantity: 60, notes: "extra cheese" },
+      ],
+    });
+    // Two distinct lines of 60 stay legal and price 120 units.
+    expect(quote.totals.foodSubtotal).toBe(12000);
+  });
+});

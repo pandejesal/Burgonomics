@@ -118,6 +118,48 @@ export function walkInLineFor(
   return { snapshot, line };
 }
 
+/** One till cart line as the counter schema accepts it. */
+export interface WalkInCartItem {
+  productId: string;
+  quantity: number;
+  notes?: string;
+}
+
+/**
+ * The ONE cart normalisation for counter orders: identical (productId, notes)
+ * lines are merged into a single kitchen line, and the 1–99 cap is enforced on
+ * the MERGED quantity.
+ *
+ * The till's cart is keyed by product, so a split line is a client bug, not a
+ * second item. Merging also closes the split-line bypass of the schema's and
+ * pricing engine's 1–99 cap (60 + 60 otherwise prices as two legal lines of
+ * 60). Both the quote and the create transaction call this, so a cart the till
+ * previews is exactly the cart the booking prices, and a cart the booking
+ * refuses is refused by the preview with the same typed error.
+ */
+export function mergeWalkInItems(items: readonly WalkInCartItem[]): WalkInCartItem[] {
+  const merged: WalkInCartItem[] = [];
+  const mergedIndexByKey = new Map<string, number>();
+  for (const item of items) {
+    const key = `${item.productId}\0${item.notes ?? ""}`;
+    const existingIndex = mergedIndexByKey.get(key);
+    if (existingIndex === undefined) {
+      mergedIndexByKey.set(key, merged.length);
+      merged.push({ ...item });
+    } else {
+      merged[existingIndex].quantity += item.quantity;
+    }
+  }
+  if (merged.some((item) => item.quantity > 99)) {
+    throw new WalkInError(
+      400,
+      "INVALID_INPUT",
+      "Quantity for a single item must be between 1 and 99."
+    );
+  }
+  return merged;
+}
+
 /** The complete counter bill: lines + totals from the shared pricing engine. */
 export function priceWalkInLines(input: {
   lines: PricingLineItem[];
