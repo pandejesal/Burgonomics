@@ -20,10 +20,15 @@ const h = vi.hoisted(() => {
   const control = {
     snapshots: [] as any[],
     snapshotOptions: [] as any[],
+    /** Injected write failure: the `call`-th `set` on `path` throws. */
+    failSet: null as null | { path: string; call: number },
+    setCalls: new Map<string, number>(),
     reset() {
       docs.clear();
       this.snapshots = [];
       this.snapshotOptions = [];
+      this.failSet = null;
+      this.setCalls.clear();
     },
   };
 
@@ -38,7 +43,14 @@ const h = vi.hoisted(() => {
       id,
       path,
       get: async () => ({ exists: docs.has(path), id, ref: self, data: () => clone(docs.get(path)) }),
-      set: async (data: any, options?: { merge?: boolean }) => apply(path, data, options?.merge),
+      set: async (data: any, options?: { merge?: boolean }) => {
+        const call = (control.setCalls.get(path) ?? 0) + 1;
+        control.setCalls.set(path, call);
+        if (control.failSet && control.failSet.path === path && control.failSet.call === call) {
+          throw new Error(`injected write failure for ${path} (set #${call})`);
+        }
+        apply(path, data, options?.merge);
+      },
       update: async (data: any) => apply(path, data, true),
     };
     return self;
@@ -226,10 +238,11 @@ describe("awaiting_capture sweep pages the parked lane", () => {
   it("reports the page bound instead of pretending the lane was drained", async () => {
     const total = AWAITING_CAPTURE_SCAN_LIMIT * 11; // more than the per-tick page bound
     for (let i = 1; i <= total; i += 1) park(`ord_many_${String(i).padStart(4, "0")}`);
-    __setAwaitingCaptureFetchForTests(async (paymentId: string) => ({
-      id: paymentId,
-      status: "authorized",
-    }));
+    const fetched: string[] = [];
+    __setAwaitingCaptureFetchForTests(async (paymentId: string) => {
+      fetched.push(paymentId);
+      return { id: paymentId, status: "authorized" };
+    });
 
     const stats = await sweepAwaitingCaptureOrders();
 
@@ -244,6 +257,83 @@ describe("awaiting_capture sweep pages the parked lane", () => {
       h.control.snapshotOptions.some(
         (options) => options?.snapshotId === "err_awaiting_capture_page_cap"
       )
+    ).toBe(true);
+    // Forward progress: a healthy capped tick persists the end of its window,
+    // and the next tick resumes exactly there instead of re-scanning it.
+    expect(h.docs.get("scheduler_locks/awaiting-capture-cursor").cursorId).toBe("ord_many_0500");
+    fetched.length = 0;
+    const next = await sweepAwaitingCaptureOrders();
+    expect(next.pageCapped ?? false).toBe(false);
+    expect(fetched[0]).toBe("pay_ord_many_0501");
+    expect(fetched).toHaveLength(50);
+    // The drained lane resets the cursor to the head for the tick after.
+    expect(h.docs.get("scheduler_locks/awaiting-capture-cursor").cursorId).toBe("");
+  });
+
+  it("persists the cursor only up to the last order it fully processed (W25-R6-01)", async () => {
+    for (let i = 1; i <= 60; i += 1) park(`ord_c_${String(i).padStart(3, "0")}`);
+    const fetched: string[] = [];
+    __setAwaitingCaptureFetchForTests(async (paymentId: string) => {
+      fetched.push(paymentId);
+      return { id: paymentId, status: "authorized" };
+    });
+    // The 3rd order's first write throws: its processing fails.
+    h.control.failSet = { path: "orders/ord_c_003", call: 1 };
+
+    const first = await sweepAwaitingCaptureOrders();
+
+    expect(first.failed).toBe(1);
+    // Orders 1-2 were fully processed, order 3 was not: the cursor stops
+    // BEFORE it. The old code persisted the end of the scan (and a short page
+    // reset it to the head), so an unprocessed order could sit behind it.
+    expect(h.docs.get("scheduler_locks/awaiting-capture-cursor").cursorId).toBe("ord_c_002");
+
+    h.control.failSet = null;
+    fetched.length = 0;
+    const second = await sweepAwaitingCaptureOrders();
+
+    expect(second.failed).toBe(0);
+    // The next tick RESUMES at the unprocessed order, not after it.
+    expect(fetched[0]).toBe("pay_ord_c_003");
+    expect(fetched).not.toContain("pay_ord_c_001");
+    expect(fetched).not.toContain("pay_ord_c_002");
+  });
+
+  it("keeps the cursor where the tick started when the first order fails", async () => {
+    h.docs.set("scheduler_locks/awaiting-capture-cursor", { cursorId: "ord_c_000" });
+    for (let i = 1; i <= 60; i += 1) park(`ord_c_${String(i).padStart(3, "0")}`);
+    __setAwaitingCaptureFetchForTests(async (paymentId: string) => ({
+      id: paymentId,
+      status: "authorized",
+    }));
+    h.control.failSet = { path: "orders/ord_c_001", call: 1 };
+
+    const stats = await sweepAwaitingCaptureOrders();
+
+    expect(stats.failed).toBe(1);
+    // Nothing before the failed order was processed, so the pre-read cursor is
+    // kept verbatim (the short page must not reset it to the head).
+    expect(h.docs.get("scheduler_locks/awaiting-capture-cursor").cursorId).toBe("ord_c_000");
+  });
+
+  it("does not count a delivered page as a sweep failure when its marker write fails", async () => {
+    park("ord_marker_001");
+    __setAwaitingCaptureFetchForTests(async (paymentId: string) => ({
+      id: paymentId,
+      status: "captured",
+    }));
+    // 1st set on the order = the checked-at stamp, 2nd = the suppression marker.
+    h.control.failSet = { path: "orders/ord_marker_001", call: 2 };
+
+    const stats = await sweepAwaitingCaptureOrders();
+
+    expect(stats.capturedNeedsReconcile).toBe(1);
+    // The page was delivered; a lost marker only means it may page again next
+    // tick, never that the order was unprocessed.
+    expect(stats.failed).toBe(0);
+    expect(h.docs.get("orders/ord_marker_001").awaitingCaptureCapturedAlertedAt).toBeUndefined();
+    expect(
+      h.control.snapshots.some((s) => String(s.message).includes("ord_marker_001"))
     ).toBe(true);
   });
 });

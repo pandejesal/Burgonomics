@@ -44,6 +44,9 @@ const { mockDb, docs, control } = vi.hoisted(() => {
     snapshots: [] as any[],
     snapshotOptions: [] as any[],
     refundPosts: [] as Array<{ paymentId: string; body: any; key: string }>,
+    /** Injected write failure: the `call`-th `set` on `path` throws. */
+    failSetOnCall: null as null | { path: string; call: number },
+    setCalls: new Map<string, number>(),
   };
 
   const isPlain = (v: any) => !!v && typeof v === "object" && !Array.isArray(v);
@@ -83,7 +86,14 @@ const { mockDb, docs, control } = vi.hoisted(() => {
         const captured = exists ? clone(docs.get(path)) : undefined;
         return { exists, data: () => clone(captured), ref: docRef(col, id) };
       },
-      set: async (data: any, opts?: any) => applyWrite(path, data, !!opts?.merge),
+      set: async (data: any, opts?: any) => {
+        const call = (control.setCalls.get(path) ?? 0) + 1;
+        control.setCalls.set(path, call);
+        if (control.failSetOnCall && control.failSetOnCall.path === path && control.failSetOnCall.call === call) {
+          throw new Error(`injected write failure for ${path} (set #${call})`);
+        }
+        applyWrite(path, data, !!opts?.merge);
+      },
       create: async (data: any) => {
         if (docs.has(path)) {
           const err: any = new Error("ALREADY_EXISTS: Document already exists");
@@ -270,6 +280,8 @@ beforeEach(() => {
   control.snapshots = [];
   control.snapshotOptions = [];
   control.refundPosts = [];
+  control.failSetOnCall = null;
+  control.setCalls.clear();
   prevMock = config.mock.paymentGateway;
   config.mock.paymentGateway = false;
   __setRefundPostForTests(null);
@@ -461,6 +473,28 @@ describe("C11 awaiting_capture snapshots are deduplicated (W24-R6-01)", () => {
     // Still due next tick, and a successful send stamps exactly once.
     await mod.sweepAwaitingCaptureOrders(now + 60_000);
     expect(orderOf("ord_aw_captured_fail").awaitingCaptureCapturedAlertedAt).toBe(now + 60_000);
+  });
+
+  it("does not count a delivered page as a sweep failure when its marker write fails", async () => {
+    seedAwaitingCapture("ord_aw_marker", "pay_aw_marker");
+    const mod = await loadSweepModule();
+    mod.__setAwaitingCaptureFetchForTests(async (paymentId: string) => ({
+      id: paymentId,
+      status: "captured",
+    }));
+    // 1st set on the order = the checked-at stamp, 2nd = the suppression marker.
+    control.failSetOnCall = { path: "orders/ord_aw_marker", call: 2 };
+
+    const stats = await mod.sweepAwaitingCaptureOrders();
+
+    expect(stats.capturedNeedsReconcile).toBe(1);
+    // The page WAS delivered; losing the marker only means it may page again
+    // next tick, never that this order was left unprocessed.
+    expect(stats.failed).toBe(0);
+    expect(orderOf("ord_aw_marker").awaitingCaptureCapturedAlertedAt).toBeUndefined();
+    expect(
+      control.snapshots.some((s) => String(s.message).includes("ord_aw_marker"))
+    ).toBe(true);
   });
 
   it("keeps alerting for a DIFFERENT captured order in the same tick", async () => {

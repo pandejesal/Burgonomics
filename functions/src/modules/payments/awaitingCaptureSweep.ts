@@ -49,7 +49,9 @@ export const AWAITING_CAPTURE_SCAN_LIMIT = 50;
  */
 export const AWAITING_CAPTURE_MAX_SCAN_PAGES = 10;
 /** Scheduler-owned cursor, not a source of truth: a lost value only means
- * "start from the head next tick" (every action here is idempotent). */
+ * "start from the head next tick" (every action here is idempotent). It is
+ * persisted only AFTER the orders before it were processed, so it can never
+ * skip an order a failed or interrupted tick left behind (W25-R6-01). */
 const AWAITING_CAPTURE_CURSOR_DOC = "awaiting-capture-cursor";
 
 /** Re-alert an unresolved authorization hold at most this often. */
@@ -97,7 +99,17 @@ async function alertOncePerInterval(params: {
     );
     return;
   }
-  await db.collection("orders").doc(orderId).set({ [markerField]: nowMs }, { merge: true });
+  try {
+    await db.collection("orders").doc(orderId).set({ [markerField]: nowMs }, { merge: true });
+  } catch (err: any) {
+    // The page WAS delivered, so this is not a sweep failure: a lost marker only
+    // means the condition may be paged again next tick. Never bubble it to the
+    // per-order catch, which would report the order as unprocessed.
+    console.warn(
+      `[Awaiting Capture] alert marker for ${orderId} could not be persisted (page was sent):`,
+      err?.message || err
+    );
+  }
 }
 
 export interface AwaitingCaptureSweepStats {
@@ -222,6 +234,9 @@ export async function sweepAwaitingCaptureOrders(
   // starved every parked hold past the 50th document.
   const docs: any[] = [];
   let cursorId = await readAwaitingCaptureCursor();
+  // W25-R6-01: where this tick started. If the very first order cannot be
+  // processed, the cursor must remain exactly here.
+  const cursorAtStart = cursorId;
   let pagesRead = 0;
   let stoppedAtCap = false;
 
@@ -264,9 +279,6 @@ export async function sweepAwaitingCaptureOrders(
     if (isLastPage) break;
   }
 
-  await writeAwaitingCaptureCursor(cursorId);
-  stats.scanned = docs.length;
-
   if (stoppedAtCap) {
     stats.pageCapped = true;
     // Observable, not silent: more holds are parked than this tick could read.
@@ -274,15 +286,41 @@ export async function sweepAwaitingCaptureOrders(
       {
         source: "payments",
         severity: "medium",
-        message: `awaiting_capture scan stopped at the ${AWAITING_CAPTURE_MAX_SCAN_PAGES}-page cap after ${stats.scanned} orders — the lane was not fully scanned this tick`,
+        message: `awaiting_capture scan stopped at the ${AWAITING_CAPTURE_MAX_SCAN_PAGES}-page cap after ${docs.length} orders — the lane was not fully scanned this tick`,
       },
       { snapshotId: "err_awaiting_capture_page_cap" }
     ).catch(() => undefined);
   }
 
+  // W25-R6-01: the cursor is a RESUME POINT, so it is persisted only AFTER the
+  // orders before it were processed. Persisting it right after the read (the
+  // old behaviour) skipped every order left behind by a tick that died
+  // mid-processing or failed a per-order write: the next tick resumed after
+  // them and only wrapped back once the lane drained.
+  //
+  // Rules:
+  //   • no failed order → persist where the scan ended (a short page still
+  //     resets to the head, the bounded wrap-around as before), so a healthy
+  //     tick advances at least one page and the anti-starvation guarantee the
+  //     cursor exists for is preserved;
+  //   • a failed order → persist the id immediately BEFORE the first failed
+  //     order, so the next tick starts at that order again; if the first order
+  //     failed, the cursor stays exactly where this tick started;
+  //   • orders after a failure are still processed this tick (and re-read next
+  //     tick), so one bad order never starves the rest of the lane;
+  //   • a tick killed mid-processing never reaches the final write, so the
+  //     cursor keeps its previous value and nothing behind it is skipped.
+  let resumePoint = cursorAtStart;
+  let cursorBlocked = false;
+  let attempted = 0;
+
   for (const doc of docs) {
     const orderId = typeof doc?.id === "string" ? doc.id : "";
     if (!orderId) continue;
+    attempted += 1;
+    // Provisional: this order is the resume point unless its processing fails.
+    const resumePointBefore = resumePoint;
+    if (!cursorBlocked) resumePoint = orderId;
     try {
       const order = (typeof doc.data === "function" ? doc.data() : doc) || {};
       const paymentId = awaitingCapturePaymentIdOf(order);
@@ -555,6 +593,13 @@ export async function sweepAwaitingCaptureOrders(
       ).catch(() => undefined);
     } catch (err: any) {
       stats.failed += 1;
+      if (!cursorBlocked) {
+        cursorBlocked = true;
+        resumePoint = resumePointBefore;
+        // Persist the resume point BEFORE the diagnostics below: one of them
+        // throwing must not lose the fact that this order was not completed.
+        await writeAwaitingCaptureCursor(resumePoint);
+      }
       console.warn(
         `[Awaiting Capture] order ${orderId} could not be processed — retried next tick:`,
         err?.message || err
@@ -571,6 +616,14 @@ export async function sweepAwaitingCaptureOrders(
       ).catch(() => undefined);
     }
   }
+
+  // No failed order: persist where the scan ended (drained lane → head). With a
+  // failed order the resume point was already persisted above and must not be
+  // overwritten by the end-of-scan position.
+  if (!cursorBlocked) await writeAwaitingCaptureCursor(cursorId);
+
+  // Count what was actually attempted, not merely read.
+  stats.scanned = attempted;
 
   return stats;
 }

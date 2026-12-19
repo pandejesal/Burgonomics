@@ -986,7 +986,10 @@ export async function calculateOrderPricing(
 
   // 1. Authoritative Item Price Resolution — ONE batched catalog read
   // (db.getAll) instead of N sequential gets; degrades to sequential on
-  // Firestore shims without getAll, and to client prices on read failure.
+  // Firestore shims without getAll. A read failure never degrades to a client
+  // price: a per-line read failure refuses the basket with a retryable 503,
+  // and a missing (or unpriced) catalog doc is refused 409
+  // ITEM_PRICE_UNVERIFIED by the snapshot seam below.
   const catalogPrices = new Map<string, number>();
   // Availability is captured from the SAME snapshot as the price. Until now the
   // cart was the ONLY availability gate and it is client-side: a line added
@@ -1008,7 +1011,8 @@ export async function calculateOrderPricing(
   let pricingDegraded = false;
   const wantedIds = [...new Set(input.items.map((i) => i.productId || i.id).filter(Boolean))];
   // True only when reads themselves threw (outage) — distinct from docs that
-  // merely lack a price field (data shape, keeps per-item fallback).
+  // merely lack a price field (data shape: the snapshot seam refuses that line
+  // as ITEM_PRICE_UNVERIFIED, never a client price).
   let catalogReadFailed = false;
   if (wantedIds.length > 0 && db && typeof db.collection === "function") {
     try {
@@ -1054,7 +1058,8 @@ export async function calculateOrderPricing(
           } catch {
             catalogReadFailed = true;
             catalogReadErrors.add(id as string);
-            // Fallback to validated client price for this item
+            // Recorded as an outage for this line; the basket is refused below
+            // (retryable 503) — the client's price is never charged.
           }
         }
       }
