@@ -6,7 +6,7 @@ writes, no secrets or real token/user identifiers.
 
 Base: root `086b60d5afe492391d222873f259e6ddc7d760ad` (Porter retirement; out of
 scope) on top of review-start base `5e1777cb…`. Frozen candidate dir:
-`C:\Users\DELL\AppData\Local\Temp\opencode\lane07-unreg-freeze\` (+ `manifest.json`).
+`%USERPROFILE%\AppData\Local\Temp\opencode\lane07-unreg-freeze\` (+ `manifest.json`).
 
 ## Frozen bytes (immutable copies)
 

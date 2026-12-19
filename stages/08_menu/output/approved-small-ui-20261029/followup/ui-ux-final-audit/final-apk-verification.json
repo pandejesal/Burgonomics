@@ -10,7 +10,7 @@
     "debuggable": true,
     "signatureVerified": true
   },
-  "stagedApk": "C:\\Users\\DELL\\Desktop\\Burgonomics\\stages\\08_menu\\output\\approved-small-ui-20261029\\followup\\ui-ux-final-audit\\burgonomics-final-ui-debug.apk",
+  "stagedApk": "stages\\08_menu\\output\\approved-small-ui-20261029\\followup\\ui-ux-final-audit\\burgonomics-final-ui-debug.apk",
   "stagedSha256": "33615bd9e26797f4ddde61fa6f91c9bec5efcacf4047de445976301d5453a576",
   "bundledWebFilesCompared": 179,
   "sourceCommit": "d65c36c68120e44f8a9846c300cb7b623190f23e",

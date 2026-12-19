@@ -2,7 +2,7 @@
   - ESM syntax in a file loaded as CommonJS (vitest.config.ts:1:1). Use a `.mjs` extension or set `"type": "module"` in the closest package.json
 Set `VITE_CONFIG_NATIVE_IGNORE_WARNING=true` to suppress this warning.[39m
 
- RUN  v5.0.1 C:/Users/DELL/Desktop/Burgonomics/stages/08_menu/output/integration-acceptance-20261029/firebase-qa/temp-rules-suite
+ RUN  v5.0.1 stages/08_menu/output/integration-acceptance-20261029/firebase-qa/temp-rules-suite
 
 stderr | ticket-resolution-lease.rules.test.ts > Firestore Security Rules — ticket audit state (lease + terminal lock) stays server-owned > 10. [LEASE-MASK-CONTRACT] the workflow mask is exactly the client-advance set
 [2026-10-29T09:35:35.122Z]  @firebase/firestore: Firestore (12.19.0): GrpcConnection RPC 'Write' stream 0x4882038a error. Code: 7 Message: 7 PERMISSION_DENIED: 

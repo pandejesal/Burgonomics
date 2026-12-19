@@ -6,9 +6,9 @@ import { pathToFileURL, fileURLToPath } from "node:url";
 import { emulatorOverlay } from "./qa-emulator-overlay.mjs";
 
 const QA_DIR = path.dirname(fileURLToPath(import.meta.url));
-const DELIVERY = "C:\\Users\\DELL\\Desktop\\Burgonomics\\.swarm-worktrees\\delivery-launch-ui-20261028";
-const PARTNER = "C:\\Users\\DELL\\Desktop\\Burgonomics\\.swarm-worktrees\\partner-launch-ui-20261029";
-const MCP_DEPS = "C:\\Users\\DELL\\AppData\\Local\\BurgonomicsDevTools\\playwright-mcp-0.0.83";
+const DELIVERY = ".swarm-worktrees\\delivery-launch-ui-20261028";
+const PARTNER = ".swarm-worktrees\\partner-launch-ui-20261029";
+const MCP_DEPS = "%USERPROFILE%\\AppData\\Local\\BurgonomicsDevTools\\playwright-mcp-0.0.83";
 const JBR = "C:\\Program Files\\Android\\Android Studio\\jbr";
 const FIREBASE_JS = path.join(DELIVERY, "node_modules", "firebase-tools", "lib", "bin", "firebase.js");
 const PROJECT = "demo-burgonomics-auth-qa";
@@ -124,7 +124,7 @@ async function launchBrowser() {
   try {
     return await chromium.launch({ headless: true, args: ["--no-sandbox"] });
   } catch (err) {
-    const root = "C:\\Users\\DELL\\AppData\\Local\\ms-playwright";
+    const root = "%USERPROFILE%\\AppData\\Local\\ms-playwright";
     const dirs = fs.readdirSync(root).filter((d) => /^chromium-\d+$/.test(d));
     dirs.sort((a, b) => Number(b.split("-")[1]) - Number(a.split("-")[1]));
     for (const d of dirs) {

@@ -10,9 +10,9 @@ from PIL import Image
 from scrapling.fetchers import Fetcher
 
 ROOT = Path(__file__).resolve().parent
-PDF = Path(r"C:\Users\DELL\Downloads\Burgonomics Franchise PPT (6).pdf")
-WEBSITE = Path(r"C:\Users\DELL\Desktop\BURGONOMICS WEBSITE\burgonomics final ebsite - Copy")
-ASSETS = Path(r"C:\Users\DELL\Desktop\Burgonomics\.swarm-worktrees\delivery-launch-ui-20261028\public\images\brand")
+PDF = Path(r"%USERPROFILE%\Downloads\Burgonomics Franchise PPT (6).pdf")
+WEBSITE = Path(r"<repo> WEBSITE\burgonomics final ebsite - Copy")
+ASSETS = Path(r".swarm-worktrees\delivery-launch-ui-20261028\public\images\brand")
 ASSETS.mkdir(parents=True, exist_ok=True)
 manifest = {"pdf": {"file": PDF.name, "sha256": hashlib.sha256(PDF.read_bytes()).hexdigest()}, "assets": [], "website": []}
 doc = pymupdf.open(PDF)

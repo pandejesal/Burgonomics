@@ -6,10 +6,10 @@ coordinate with them through files, not chat.
 
 ## Bus locations (absolute, same machine)
 
-- Inbox (tasks for you): `C:\Users\DELL\Documents\Default Project\04-Prompt-Queues\Ecosystem\Kilo\`
-- Replies: `C:\Users\DELL\Documents\Default Project\04-Prompt-Queues\Ecosystem\InterHarness\kilo-to-<who>-YYYY-MM-DD.md`
-- Vault mirror of every reply: `C:\Users\DELL\Documents\Obsidian Vault\04-Prompt-Queues\Ecosystem\InterHarness\kilo-to-<who>-YYYY-MM-DD.md`
-- Session log: append to `C:\Users\DELL\Documents\Obsidian Vault\05-Session-Logs\YYYY-MM-DD.md`
+- Inbox (tasks for you): `%USERPROFILE%\Documents\Default Project\04-Prompt-Queues\Ecosystem\Kilo\`
+- Replies: `%USERPROFILE%\Documents\Default Project\04-Prompt-Queues\Ecosystem\InterHarness\kilo-to-<who>-YYYY-MM-DD.md`
+- Vault mirror of every reply: `%USERPROFILE%\Documents\Obsidian Vault\04-Prompt-Queues\Ecosystem\InterHarness\kilo-to-<who>-YYYY-MM-DD.md`
+- Session log: append to `%USERPROFILE%\Documents\Obsidian Vault\05-Session-Logs\YYYY-MM-DD.md`
 
 ## Protocol
 
@@ -35,4 +35,4 @@ coordinate with them through files, not chat.
   The bus contract here is additive — project methodology wins on
   conflicts about code; this file wins on conflicts about handoffs.
 - Vault guides (read when a task references vault context):
-  `C:\Users\DELL\Documents\Obsidian Vault\99-Meta\Vault Guide.md`
+  `%USERPROFILE%\Documents\Obsidian Vault\99-Meta\Vault Guide.md`

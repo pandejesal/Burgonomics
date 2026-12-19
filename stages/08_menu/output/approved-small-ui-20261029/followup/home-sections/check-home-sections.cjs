@@ -1,6 +1,6 @@
 // Real app + read-only public outlet catalog. No Home rail fixtures, phone data,
 // auth, provider actions, Add/quantity actions or Firestore writes.
-const { chromium } = require(String.raw`C:\Users\DELL\AppData\Local\BurgonomicsDevTools\playwright-mcp-0.0.83\node_modules\playwright`);
+const { chromium } = require(String.raw`%USERPROFILE%\AppData\Local\BurgonomicsDevTools\playwright-mcp-0.0.83\node_modules\playwright`);
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const base = 'http://127.0.0.1:48176';

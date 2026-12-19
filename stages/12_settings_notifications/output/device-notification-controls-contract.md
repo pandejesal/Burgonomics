@@ -204,4 +204,4 @@ NEW `functions/src/modules/tickets/supportNotifications.ts`: reply, escalation, 
 ---
 
 ## 16. Readback
-`C:\Users\DELL\Desktop\Burgonomics\.swarm-worktrees\polish-plan-20261025\stages\12_settings_notifications\output\device-notification-controls-contract.md` — FINAL_DRAFT_NEEDS_INDEPENDENT_REVIEW_REV4. Docs only; no code, tests, or commits.
+`.swarm-worktrees\polish-plan-20261025\stages\12_settings_notifications\output\device-notification-controls-contract.md` — FINAL_DRAFT_NEEDS_INDEPENDENT_REVIEW_REV4. Docs only; no code, tests, or commits.

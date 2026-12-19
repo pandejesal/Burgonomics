@@ -10,7 +10,7 @@ from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 HERE = Path(__file__).resolve().parent
-TEMP = Path(r"C:\Users\DELL\AppData\Local\Temp\opencode")
+TEMP = Path(r"%USERPROFILE%\AppData\Local\Temp\opencode")
 INPUTS = [
     ("Shadowfax official rider booking API", "Shadowfax - Official Rider Booking API Docs.txt",
      "3f82aaf144514c43ebae337f8494e196994b35aa9fba859728f4ece02819c760", "vendor-document"),
@@ -86,7 +86,7 @@ def main():
         raise RuntimeError("Approved temporary directory is unavailable")
     data = []
     for label, name, expected, kind in INPUTS:
-        path = Path(r"C:\Users\DELL\Desktop") / name
+        path = Path(r"%USERPROFILE%\Desktop") / name
         if not path.is_file():
             raise RuntimeError("Missing source: " + name)
         raw = path.read_bytes()

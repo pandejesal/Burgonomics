@@ -3,9 +3,9 @@
 #
 # B6-S1 hygiene: worktree-relative defaults (no hardcoded machine paths).
 # Original absolute locations kept as fallback examples below.
-#   Old $baseRaw: c:\Users\DELL\Desktop\Burgonomics\ULTRA FINAL MENU PICS\ULTRA FINAL MENU PICS
-#   Old $targets: c:\Users\DELL\Desktop\Burgonomics\burgonomics-foundation-core\public\images\menu
-#                 c:\Users\DELL\Desktop\Burgonomics\burgonomics-partner\public\images\menu
+#   Old $baseRaw: ULTRA FINAL MENU PICS\ULTRA FINAL MENU PICS
+#   Old $targets: burgonomics-foundation-core\public\images\menu
+#                 burgonomics-partner\public\images\menu
 param(
     [string]$BaseRaw = (Join-Path (Split-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) -Parent) 'ULTRA FINAL MENU PICS\ULTRA FINAL MENU PICS'),
     [string[]]$Targets = @(

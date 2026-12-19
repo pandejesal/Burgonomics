@@ -4,10 +4,10 @@ Authoritative inputs used (local, verified):
 - Sanitised intake: `…\Temp\opencode\petpooja-email-contract-20261029\SOURCE-NOTES.md`.
   Vendor reply lines 276–278: `total` includes `tax_total`; example 350 + 17.50 = 367.50;
   COD `collect_cash` equals the order total; GST liability is the restaurant.
-- `C:\Users\DELL\Desktop\PETPOOJA API Docs.txt`: wire names `collect_cash` (line 5381),
+- `%USERPROFILE%\Desktop\PETPOOJA API Docs.txt`: wire names `collect_cash` (line 5381),
   item `gst_liability` (5391), `dc_gst_details` / `pc_gst_details` with `gst_liable`
   (5341–5361), `Tax.restaurant_liable_amt` (5500–5532), `tax_inclusive` boolean (5744).
-- `C:\Users\DELL\Downloads\API Guide for Placing Orders on Petpooja POS.pdf`
+- `%USERPROFILE%\Downloads\API Guide for Placing Orders on Petpooja POS.pdf`
   SHA-256 `b6a59c830185f33e93ab0c405a727ca2bc7dc23d3426ab50ac2fe873f776f247` (9 pages).
   p.5: price 250 / final_price 250 / quantity 2. p.6: final_price =
   “Item Price - Item level discount if any”.

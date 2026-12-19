@@ -30,7 +30,7 @@ Expanded official schema: `official-api-expanded-20261028.md` beside this report
 Raw public page, SSR response, parsed state and all ten extracted example sections
 are preserved in:
 
-`C:\Users\DELL\AppData\Local\Temp\opencode\petpooja-docs-20261028`
+`%USERPROFILE%\AppData\Local\Temp\opencode\petpooja-docs-20261028`
 
 The SSR source linked by the page was:
 `https://jsapi.apiary.io/apis/onlineorderingapisv210/ssr/68ef7e4dd63150f067a43496/0.38.0/Apiary.renderApiaryUI`.

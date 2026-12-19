@@ -1,6 +1,6 @@
 # Copy this prompt into the fresh session
 
-Work in `C:\Users\DELL\Desktop\Burgonomics`. You have no prior chat context. Start by verifying and reading:
+Work in `<repo>`. You have no prior chat context. Start by verifying and reading:
 
 `stages/08_menu/output/launch-handoff-20261028/README.md`
 

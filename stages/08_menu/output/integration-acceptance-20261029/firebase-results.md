@@ -1,6 +1,6 @@
 # Firebase Rules Acceptance Results â€” backend-email-contract-20261029
 Run date: 2026-10-29. Runner: GLM reviewer subagent, isolated rules harness only.
-Live-run: REAL locally cached Firestore emulator (jar `C:\Users\DELL\.cache\firebase\emulators\cloud-firestore-emulator-v1.22.0.jar`,
+Live-run: REAL locally cached Firestore emulator (jar `%USERPROFILE%\.cache\firebase\emulators\cloud-firestore-emulator-v1.22.0.jar`,
 JAVA = Android Studio JBR, node v24.18.0), loopback 127.0.0.1:8166, synthetic project `demo-firebase-qa-20261029`
 (money gate/probe) and `burgonomics-test-rules` (byte-copied 4 existing rules files). NO live Firebase,
 NO credentials, NO FCM, NO SMS, NO storage creation, NO production write, NO deployed-rules fetch.

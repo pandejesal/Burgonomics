@@ -1,7 +1,7 @@
 {
   "preparedAt": "2026-10-28T14:04:19+05:30",
   "command": "python -B stages/08_menu/output/launch-plan-20261028/phase-a/device-review-20261028/prepare-images.py",
-  "rawCaptureRoot": "C:\\Users\\DELL\\AppData\\Local\\Temp\\opencode\\burgonomics-ui-observations-20261028-3kntut4p",
+  "rawCaptureRoot": "%USERPROFILE%\\AppData\\Local\\Temp\\opencode\\burgonomics-ui-observations-20261028-3kntut4p",
   "images": [
     {
       "file": "delivery-home.png",

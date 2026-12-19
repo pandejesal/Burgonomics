@@ -7,7 +7,7 @@ from urllib.request import urlopen
 
 from fontTools.ttLib import TTFont
 
-ROOT = Path(r"C:\Users\DELL\Desktop\Burgonomics\.swarm-worktrees\delivery-launch-ui-20261028")
+ROOT = Path(r".swarm-worktrees\delivery-launch-ui-20261028")
 BASE = "https://raw.githubusercontent.com/google/fonts/main/ofl/montserrat/"
 FONT_URL = BASE + "Montserrat%5Bwght%5D.ttf"
 LICENSE_URL = BASE + "OFL.txt"

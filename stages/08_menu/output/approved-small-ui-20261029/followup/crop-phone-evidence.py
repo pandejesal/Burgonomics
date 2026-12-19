@@ -10,7 +10,7 @@ parser.add_argument("--name", required=True)
 parser.add_argument("--mask-outlet", action="store_true")
 parser.add_argument("--bottom", type=int, default=2280)
 args = parser.parse_args()
-raw_root = Path(r"C:\Users\DELL\AppData\Local\Temp\opencode\delivery-native-20261029")
+raw_root = Path(r"%USERPROFILE%\AppData\Local\Temp\opencode\delivery-native-20261029")
 if args.raw.resolve().parent != raw_root.resolve() or not args.raw.name.startswith("followup-"):
     raise SystemExit("Refusing an unowned raw path")
 if Path(args.name).name != args.name or not args.name.endswith(".png"):

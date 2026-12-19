@@ -4,13 +4,13 @@
   "documents": [
     {
       "label": "Shadowfax official rider booking API",
-      "source": "C:\\Users\\DELL\\Desktop\\Shadowfax - Official Rider Booking API Docs.txt",
+      "source": "%USERPROFILE%\\Desktop\\Shadowfax - Official Rider Booking API Docs.txt",
       "kind": "vendor-document",
       "bytes": 37208,
       "sha256": "3f82aaf144514c43ebae337f8494e196994b35aa9fba859728f4ece02819c760",
       "encoding": "utf-8-sig",
       "lines": 2091,
-      "redactedView": "C:\\Users\\DELL\\AppData\\Local\\Temp\\opencode\\shadowfax-review-20261028-uw0c9vwe\\shadowfax---official-rider-booking-api-docs.redacted.txt",
+      "redactedView": "%USERPROFILE%\\AppData\\Local\\Temp\\opencode\\shadowfax-review-20261028-uw0c9vwe\\shadowfax---official-rider-booking-api-docs.redacted.txt",
       "redactedViewSHA256": "589c65d203e03f0dd44d2640bdb4539daa39194c3882130247f6687947085078",
       "conservativeRedactions": 87,
       "urls": [
@@ -910,13 +910,13 @@
     },
     {
       "label": "Shadowfax integration gap analysis",
-      "source": "C:\\Users\\DELL\\Desktop\\Shadowfax - Integration Gap Analysis.md",
+      "source": "%USERPROFILE%\\Desktop\\Shadowfax - Integration Gap Analysis.md",
       "kind": "supplied-analysis",
       "bytes": 4242,
       "sha256": "8089057361f112a920082fbe76082098ccc543d6ccc01f387a89a20f37457dcd",
       "encoding": "utf-8-sig",
       "lines": 89,
-      "redactedView": "C:\\Users\\DELL\\AppData\\Local\\Temp\\opencode\\shadowfax-review-20261028-uw0c9vwe\\shadowfax---integration-gap-analysis.redacted.txt",
+      "redactedView": "%USERPROFILE%\\AppData\\Local\\Temp\\opencode\\shadowfax-review-20261028-uw0c9vwe\\shadowfax---integration-gap-analysis.redacted.txt",
       "redactedViewSHA256": "bdf7df9a6e1b465c83510c1a24d369bc24aef4a3a5229638d07f416ed6c21a35",
       "conservativeRedactions": 7,
       "urls": [

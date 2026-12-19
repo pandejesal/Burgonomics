@@ -1,6 +1,6 @@
 // Read-only live directory, fresh guest browser, explicitly simulated public-area
 // position. Never touches phone GPS, auth, orders, payments or persisted user data.
-const { chromium } = require(String.raw`C:\Users\DELL\AppData\Local\BurgonomicsDevTools\playwright-mcp-0.0.83\node_modules\playwright`);
+const { chromium } = require(String.raw`%USERPROFILE%\AppData\Local\BurgonomicsDevTools\playwright-mcp-0.0.83\node_modules\playwright`);
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const base = 'http://127.0.0.1:48176';

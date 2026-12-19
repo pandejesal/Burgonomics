@@ -1,7 +1,7 @@
 # Burgonomics Run 2026-10-20b — Contract
 
 You are one of 12 NEW, INDEPENDENT TOP-LEVEL sessions working in
-`C:/Users/DELL/Desktop/Burgonomics`. Main orchestrator (GPT-6.1 Sol,
+`<repo>`. Main orchestrator (GPT-6.1 Sol,
 `ses_ec0542be0ffemk4j2yKN0lXQnI`) coordinates and reviews; you execute your field.
 You are not a continuation of any earlier session. Earlier sessions may still be
 finishing atomic steps; treat their uncommitted work as foreign.
@@ -86,7 +86,7 @@ Windows PowerShell 5.1: no `&&`, no POSIX tools; use `;` and explicit workdirs.
 ## MCP and Nexus
 Context7 and code-review MCP are connected. Use Context7 for current SDK/library
 documentation (Firebase, Razorpay, Capacitor, TanStack, etc.). Use code-review with
-forward-slash paths (`C:/Users/DELL/Desktop/Burgonomics`) and a real base branch;
+forward-slash paths (`<repo>`) and a real base branch;
 it may skip very large files, so review those directly. code-review is read-only:
 never let it push, comment, or open PRs.
 Nexus agents/tools (`delegate`, `spawn`, `roles_*`) may be used for review or focused

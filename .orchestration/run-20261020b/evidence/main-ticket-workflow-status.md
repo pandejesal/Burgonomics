@@ -38,7 +38,7 @@ in each working rules copy. Each real index was empty after the filtered commit.
 
 API assistant records: 35/35 DeepSeek and 32/32 GLM, zero model mismatches.
 Review covered the frozen v2 files, not dirty working copies. Snapshot directory:
-`C:/Users/DELL/AppData/Local/Temp/opencode/main-ticket-workflow-v2/`.
+`%USERPROFILE%/AppData/Local/Temp/opencode/main-ticket-workflow-v2/`.
 
 ## Gates and negative controls
 

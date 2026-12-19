@@ -38,14 +38,14 @@ catalogue reads only. No order, payment, OTP, POS or rider action.
 - `upcoming-light-final-390.png`
 - `announcements-narrow-320.png`
 
-All under `C:\Users\DELL\AppData\Local\Temp\opencode\delivery-ui-qa-20261029\`.
+All under `%USERPROFILE%\AppData\Local\Temp\opencode\delivery-ui-qa-20261029\`.
 
 ## Native APK — ready, not installed
 
 The updated UI (awards + upcoming stores) was built into a debug APK but **not
 installed**, because the owner disconnected the phone and no local emulator exists.
 
-- Path: `C:\Users\DELL\AppData\Local\Temp\opencode\delivery-native-20261029\candidate-49b8c10953e1c814\app-debug.apk`
+- Path: `%USERPROFILE%\AppData\Local\Temp\opencode\delivery-native-20261029\candidate-49b8c10953e1c814\app-debug.apk`
 - SHA-256: `49b8c10953e1c8141df21bb551902d028d2bd020150bbc6f74c28255ce2c4cc5`
 - Size: 25,082,921 bytes
 - Preflight: compatible with the installed debug signer; 176 bundled web files

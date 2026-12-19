@@ -11,7 +11,7 @@
     "debuggable": true,
     "signatureVerified": true
   },
-  "stagedApk": "C:\\Users\\DELL\\Desktop\\Burgonomics\\stages\\08_menu\\output\\approved-small-ui-20261029\\followup\\ui-ux-final-audit\\burgonomics-testmode-debug.apk",
+  "stagedApk": "stages\\08_menu\\output\\approved-small-ui-20261029\\followup\\ui-ux-final-audit\\burgonomics-testmode-debug.apk",
   "stagedSha256": "760a170ede644150086d89ab40e070bf3b7c7a486cf10ceffb5551f26e36eef3",
   "bundledWebFilesCompared": 179,
   "razorpayTestKeyEmbedded": true,

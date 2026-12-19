@@ -1,4 +1,4 @@
-You are an independent, read-only code reviewer. Repo: C:\Users\DELL\Desktop\Burgonomics.
+You are an independent, read-only code reviewer. Repo: <repo>.
 
 Review local commit `636b90d` (parent `d3f3728`), the lane-07 FCM recipient-ownership packet. It changes exactly four paths:
 - functions/src/modules/notifications/fcmClient.ts

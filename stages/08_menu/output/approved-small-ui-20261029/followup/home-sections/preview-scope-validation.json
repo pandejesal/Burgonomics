@@ -87,7 +87,7 @@
   ],
   "unexpectedMenuChanges": [],
   "menuBaseline": "previous bounded UI source; only explicitly named owner-authorised grid or Home-catalog paths permitted",
-  "currentSourceManifest": "C:\\Users\\DELL\\Desktop\\Burgonomics\\stages\\08_menu\\output\\integration-acceptance-20261029\\delivery-source-home-sections-pre.json",
+  "currentSourceManifest": "stages\\08_menu\\output\\integration-acceptance-20261029\\delivery-source-home-sections-pre.json",
   "physicalDeviceAcceptance": false,
   "providerAcceptance": false
 }

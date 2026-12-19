@@ -12,7 +12,7 @@ typecheck exit=0
 node.exe : [33m(!) Your Vite config uses features that are unsupported by `configLoader: 'native'`, which is planned 
 to become the default in a future major version of Vite:
 At line:1 char:1
-+ & "C:\Program Files\nodejs/node.exe" "C:\Users\DELL\AppData\Roaming\n ...
++ & "C:\Program Files\nodejs/node.exe" "%USERPROFILE%\AppData\Roaming\n ...
 + ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
     + CategoryInfo          : NotSpecified: ([33m(!) Your V...ersion of Vite::String) [], RemoteException
     + FullyQualifiedErrorId : NativeCommandError
@@ -21,7 +21,7 @@ At line:1 char:1
 in the closest package.json
 Set `VITE_CONFIG_NATIVE_IGNORE_WARNING=true` to suppress this warning.[39m
 
- RUN  v5.0.1 C:/Users/DELL/AppData/Local/Temp/opencode/lane07-fcm-gate3/functions
+ RUN  v5.0.1 %USERPROFILE%/AppData/Local/Temp/opencode/lane07-fcm-gate3/functions
 
 
  Test Files  78 passed | 1 skipped (79)

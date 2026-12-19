@@ -5,7 +5,7 @@
   "repositories": [
     {
       "group": "G-ROOT",
-      "path": "C:\\Users\\DELL\\Desktop\\Burgonomics",
+      "path": "<repo>",
       "head": "31e82c3c415757064e3b33010ade4d2b0d8ebd6f",
       "branch": "ui-sweep",
       "stagedCount": 0,
@@ -2247,28 +2247,28 @@
       ],
       "worktrees": [
         {
-          "worktree": "C:/Users/DELL/Desktop/Burgonomics",
+          "worktree": "<repo>",
           "HEAD": "31e82c3c415757064e3b33010ade4d2b0d8ebd6f",
           "branch": "refs/heads/ui-sweep",
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/.local/share/opencode/worktree/22e72c/c-users-dell-desktop-burgonomics",
+          "worktree": "%USERPROFILE%/.local/share/opencode/worktree/22e72c/c-users-dell-desktop-burgonomics",
           "HEAD": "f3c71d9a73d33e9fe58a673640bd5f1c7bc3b834",
           "detached": true,
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/AppData/Local/Temp/opencode/closeout-20261022/gate-lane-04",
+          "worktree": "%USERPROFILE%/AppData/Local/Temp/opencode/closeout-20261022/gate-lane-04",
           "HEAD": "d5f8c0dee2c8f23ec4ebc5c199d461a6087fca1d",
           "detached": true,
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/AppData/Local/Temp/opencode/fresh-team-ses_ea88ea7ceffe7ud794JdT3Isry/borzo-bundle-wt",
+          "worktree": "%USERPROFILE%/AppData/Local/Temp/opencode/fresh-team-ses_ea88ea7ceffe7ud794JdT3Isry/borzo-bundle-wt",
           "HEAD": "4be553be89ecf150d15119ed4ade516ab620f289",
           "detached": true,
           "prunable": "gitdir file points to non-existent location",
@@ -2276,7 +2276,7 @@
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/AppData/Local/Temp/opencode/fresh-team-ses_ea88ea8cfffehXG1shNJAKVRRH/lane7-bundle-wt",
+          "worktree": "%USERPROFILE%/AppData/Local/Temp/opencode/fresh-team-ses_ea88ea8cfffehXG1shNJAKVRRH/lane7-bundle-wt",
           "HEAD": "72592b80079ca245cb0094a7366b284da194579b",
           "detached": true,
           "prunable": "gitdir file points to non-existent location",
@@ -2284,63 +2284,63 @@
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/AppData/Local/Temp/opencode/lane04-teardown-gate",
+          "worktree": "%USERPROFILE%/AppData/Local/Temp/opencode/lane04-teardown-gate",
           "HEAD": "636b90d79f3f653690abee21e0ad4ab268969b1a",
           "detached": true,
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/AppData/Local/Temp/opencode/lane04-teardown-red",
+          "worktree": "%USERPROFILE%/AppData/Local/Temp/opencode/lane04-teardown-red",
           "HEAD": "636b90d79f3f653690abee21e0ad4ab268969b1a",
           "detached": true,
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/AppData/Local/Temp/opencode/lane07-fcm-gate",
+          "worktree": "%USERPROFILE%/AppData/Local/Temp/opencode/lane07-fcm-gate",
           "HEAD": "4b6e4f620fe26c589ecf7c31bc85905df4aaab6f",
           "detached": true,
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/AppData/Local/Temp/opencode/lane07-fcm-gate2",
+          "worktree": "%USERPROFILE%/AppData/Local/Temp/opencode/lane07-fcm-gate2",
           "HEAD": "d3f37285aa4e22abd1b1856268625b97d29386a1",
           "detached": true,
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/AppData/Local/Temp/opencode/lane07-fcm-gate3",
+          "worktree": "%USERPROFILE%/AppData/Local/Temp/opencode/lane07-fcm-gate3",
           "HEAD": "d3f37285aa4e22abd1b1856268625b97d29386a1",
           "detached": true,
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/AppData/Local/Temp/opencode/lane07-fcm-green",
+          "worktree": "%USERPROFILE%/AppData/Local/Temp/opencode/lane07-fcm-green",
           "HEAD": "4b6e4f620fe26c589ecf7c31bc85905df4aaab6f",
           "detached": true,
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/AppData/Local/Temp/opencode/lane07-fcm-red",
+          "worktree": "%USERPROFILE%/AppData/Local/Temp/opencode/lane07-fcm-red",
           "HEAD": "4b6e4f620fe26c589ecf7c31bc85905df4aaab6f",
           "detached": true,
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/AppData/Local/Temp/opencode/lane07-unreg-gate",
+          "worktree": "%USERPROFILE%/AppData/Local/Temp/opencode/lane07-unreg-gate",
           "HEAD": "086b60d5afe492391d222873f259e6ddc7d760ad",
           "detached": true,
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/AppData/Local/Temp/opencode/lane09-ses_ea5c87a64ffecPa7h3J8Zxpw6h/borzo-wt",
+          "worktree": "%USERPROFILE%/AppData/Local/Temp/opencode/lane09-ses_ea5c87a64ffecPa7h3J8Zxpw6h/borzo-wt",
           "HEAD": "70a09bed93ba2ab32dbdf6f53024771b36064d69",
           "detached": true,
           "prunable": "gitdir file points to non-existent location",
@@ -2348,14 +2348,14 @@
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/AppData/Local/Temp/opencode/lane11-root-gate",
+          "worktree": "%USERPROFILE%/AppData/Local/Temp/opencode/lane11-root-gate",
           "HEAD": "81e20d169dc4aba5ab581aea3830a49b1928f385",
           "detached": true,
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/AppData/Local/Temp/opencode/lane6-firebase-ses_ea88ea9ddffeKkwV3ktVXc9b2u/bundle-gate",
+          "worktree": "%USERPROFILE%/AppData/Local/Temp/opencode/lane6-firebase-ses_ea88ea9ddffeKkwV3ktVXc9b2u/bundle-gate",
           "HEAD": "1b1fcf992c9882678580fc3bbe30f3c299ac4787",
           "detached": true,
           "prunable": "gitdir file points to non-existent location",
@@ -2363,84 +2363,84 @@
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/AppData/Local/Temp/opencode/main-green-control-d3f3728",
+          "worktree": "%USERPROFILE%/AppData/Local/Temp/opencode/main-green-control-d3f3728",
           "HEAD": "d3f37285aa4e22abd1b1856268625b97d29386a1",
           "detached": true,
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/AppData/Local/Temp/opencode/main-red-control-086b60d",
+          "worktree": "%USERPROFILE%/AppData/Local/Temp/opencode/main-red-control-086b60d",
           "HEAD": "086b60d5afe492391d222873f259e6ddc7d760ad",
           "detached": true,
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/AppData/Local/Temp/opencode/porter-retired-final-v5",
+          "worktree": "%USERPROFILE%/AppData/Local/Temp/opencode/porter-retired-final-v5",
           "HEAD": "5e1777cb0e48cca59712f7536300158dad167243",
           "detached": true,
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/AppData/Local/Temp/opencode/porter-retired-iso",
+          "worktree": "%USERPROFILE%/AppData/Local/Temp/opencode/porter-retired-iso",
           "HEAD": "5e1777cb0e48cca59712f7536300158dad167243",
           "detached": true,
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/AppData/Local/Temp/opencode/porter-retired-red-v5",
+          "worktree": "%USERPROFILE%/AppData/Local/Temp/opencode/porter-retired-red-v5",
           "HEAD": "5e1777cb0e48cca59712f7536300158dad167243",
           "detached": true,
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/Desktop/Burgonomics/.swarm-worktrees/chatgpt-autoquota-20261027",
+          "worktree": ".swarm-worktrees/chatgpt-autoquota-20261027",
           "HEAD": "31e82c3c415757064e3b33010ade4d2b0d8ebd6f",
           "detached": true,
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/Desktop/Burgonomics/.swarm-worktrees/petpooja-vendor-contract-20261028",
+          "worktree": ".swarm-worktrees/petpooja-vendor-contract-20261028",
           "HEAD": "c26effe867c662f2008445ee6dae73d176c77bb8",
           "detached": true,
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/Desktop/Burgonomics/.swarm-worktrees/polish-backend-20261025",
+          "worktree": ".swarm-worktrees/polish-backend-20261025",
           "HEAD": "c26effe867c662f2008445ee6dae73d176c77bb8",
           "branch": "refs/heads/polish/backend-20261025",
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/Desktop/Burgonomics/.swarm-worktrees/polish-plan-20261025",
+          "worktree": ".swarm-worktrees/polish-plan-20261025",
           "HEAD": "f0830b8e1008d843a02cb16bbbccafe57f5a72b8",
           "branch": "refs/heads/polish/plan-20261025",
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/Desktop/Burgonomics/.swarm-worktrees/polish-release-ci-20261027",
+          "worktree": ".swarm-worktrees/polish-release-ci-20261027",
           "HEAD": "cd0662e8eac0c786fd7ce32ed0e9996ab10f02d3",
           "branch": "refs/heads/polish/release-ci-20261027",
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/Desktop/Burgonomics/.swarm-worktrees/production-readiness-20261023",
+          "worktree": ".swarm-worktrees/production-readiness-20261023",
           "HEAD": "25233a9154b551f1206f4cc5c689ba7d1b3c6b9d",
           "branch": "refs/heads/production-readiness-20261023",
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/Desktop/Burgonomics/.swarm-worktrees/stress-fixes-20261024",
+          "worktree": ".swarm-worktrees/stress-fixes-20261024",
           "HEAD": "ac6cea289d51142f6647103bf48b46474e4a5bd5",
           "branch": "refs/heads/stress-fixes-20261024-final",
           "owner": "unresolved; branch/path name is not ownership evidence",
@@ -2451,7 +2451,7 @@
     },
     {
       "group": "G-DELIVERY",
-      "path": "C:\\Users\\DELL\\Desktop\\Burgonomics\\burgonomics-foundation-core",
+      "path": "burgonomics-foundation-core",
       "head": "7affdf698576110a64e008a492f2d8380abe2d58",
       "branch": "ui-sweep",
       "stagedCount": 0,
@@ -2587,28 +2587,28 @@
       ],
       "worktrees": [
         {
-          "worktree": "C:/Users/DELL/Desktop/Burgonomics/burgonomics-foundation-core",
+          "worktree": "burgonomics-foundation-core",
           "HEAD": "7affdf698576110a64e008a492f2d8380abe2d58",
           "branch": "refs/heads/ui-sweep",
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/AppData/Local/Temp/opencode/lane01-addr-closeout/gate-2f47cef",
+          "worktree": "%USERPROFILE%/AppData/Local/Temp/opencode/lane01-addr-closeout/gate-2f47cef",
           "HEAD": "2f47cef1dd9d9b7696898c3c502051df22b7dc2f",
           "detached": true,
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/AppData/Local/Temp/opencode/lane01-addr-closeout/pristine-2f47cef",
+          "worktree": "%USERPROFILE%/AppData/Local/Temp/opencode/lane01-addr-closeout/pristine-2f47cef",
           "HEAD": "2f47cef1dd9d9b7696898c3c502051df22b7dc2f",
           "detached": true,
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/AppData/Local/Temp/opencode/lane01-ses_ea5c8a548ffex6hMqeB90XmuF0/cust-gate-355ba9f",
+          "worktree": "%USERPROFILE%/AppData/Local/Temp/opencode/lane01-ses_ea5c8a548ffex6hMqeB90XmuF0/cust-gate-355ba9f",
           "HEAD": "355ba9fcbcc4d2f16ce2ee12e92580ad998efaf6",
           "detached": true,
           "prunable": "gitdir file points to non-existent location",
@@ -2616,7 +2616,7 @@
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/AppData/Local/Temp/opencode/lane01-ses_ea5c8a548ffex6hMqeB90XmuF0/cust-head-29fd0e6",
+          "worktree": "%USERPROFILE%/AppData/Local/Temp/opencode/lane01-ses_ea5c8a548ffex6hMqeB90XmuF0/cust-head-29fd0e6",
           "HEAD": "29fd0e6c4aaf50349c49b0f85ad5fce69aae4b77",
           "detached": true,
           "prunable": "gitdir file points to non-existent location",
@@ -2624,7 +2624,7 @@
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/AppData/Local/Temp/opencode/lane01-ses_ea5c8a548ffex6hMqeB90XmuF0/cust-pristine-355ba9f",
+          "worktree": "%USERPROFILE%/AppData/Local/Temp/opencode/lane01-ses_ea5c8a548ffex6hMqeB90XmuF0/cust-pristine-355ba9f",
           "HEAD": "355ba9fcbcc4d2f16ce2ee12e92580ad998efaf6",
           "detached": true,
           "prunable": "gitdir file points to non-existent location",
@@ -2632,42 +2632,42 @@
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/AppData/Local/Temp/opencode/lane03-gate-ea1bc3f",
+          "worktree": "%USERPROFILE%/AppData/Local/Temp/opencode/lane03-gate-ea1bc3f",
           "HEAD": "ea1bc3f14990f2a484c0480043d786f3e632c4c7",
           "detached": true,
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/AppData/Local/Temp/opencode/lane03-red-ea1bc3f",
+          "worktree": "%USERPROFILE%/AppData/Local/Temp/opencode/lane03-red-ea1bc3f",
           "HEAD": "ea1bc3f14990f2a484c0480043d786f3e632c4c7",
           "detached": true,
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/AppData/Local/Temp/opencode/lane07-gate3",
+          "worktree": "%USERPROFILE%/AppData/Local/Temp/opencode/lane07-gate3",
           "HEAD": "9c5ecc103441742385f042a36015705e9b04777a",
           "detached": true,
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/AppData/Local/Temp/opencode/lane07-gate5",
+          "worktree": "%USERPROFILE%/AppData/Local/Temp/opencode/lane07-gate5",
           "HEAD": "2aa9809cdf707eb6cba66c4dc70642530462eeb4",
           "detached": true,
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/AppData/Local/Temp/opencode/lane08-gate2",
+          "worktree": "%USERPROFILE%/AppData/Local/Temp/opencode/lane08-gate2",
           "HEAD": "6e25a0cb6a3ae5883e860ea89fa758c17342664b",
           "detached": true,
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/AppData/Local/Temp/opencode/lane11-wt-customer",
+          "worktree": "%USERPROFILE%/AppData/Local/Temp/opencode/lane11-wt-customer",
           "HEAD": "29fd0e6c4aaf50349c49b0f85ad5fce69aae4b77",
           "detached": true,
           "prunable": "gitdir file points to non-existent location",
@@ -2675,98 +2675,98 @@
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/AppData/Local/Temp/opencode/main-ticket-A-8123bbc",
+          "worktree": "%USERPROFILE%/AppData/Local/Temp/opencode/main-ticket-A-8123bbc",
           "HEAD": "8123bbc411176dea3d8bf79bc38520f93a17ac1b",
           "detached": true,
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/AppData/Local/Temp/opencode/main-ticket-red-base-2aa9809",
+          "worktree": "%USERPROFILE%/AppData/Local/Temp/opencode/main-ticket-red-base-2aa9809",
           "HEAD": "2aa9809cdf707eb6cba66c4dc70642530462eeb4",
           "detached": true,
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/Desktop/Burgonomics/.swarm-worktrees/core-port-20261024",
+          "worktree": ".swarm-worktrees/core-port-20261024",
           "HEAD": "038dff83b866b9c0905a51776196415fb90d47aa",
           "branch": "refs/heads/stress-fixes-20261024",
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/Desktop/Burgonomics/.swarm-worktrees/customer-mobile-20261023",
+          "worktree": ".swarm-worktrees/customer-mobile-20261023",
           "HEAD": "123f6075d662df202f2acb0d08fb2fb69c65521a",
           "branch": "refs/heads/fix/device-startup-20261023",
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/Desktop/Burgonomics/.swarm-worktrees/demo-customer-20261027",
+          "worktree": ".swarm-worktrees/demo-customer-20261027",
           "HEAD": "038dff83b866b9c0905a51776196415fb90d47aa",
           "branch": "refs/heads/demo/customer-20261027",
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/Desktop/Burgonomics/.swarm-worktrees/polish-checkout-20261025",
+          "worktree": ".swarm-worktrees/polish-checkout-20261025",
           "HEAD": "038dff83b866b9c0905a51776196415fb90d47aa",
           "branch": "refs/heads/polish/checkout-20261025",
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/Desktop/Burgonomics/.swarm-worktrees/polish-core-20261025",
+          "worktree": ".swarm-worktrees/polish-core-20261025",
           "HEAD": "af66c966cc015ab2ee21b19f769d40445522d221",
           "branch": "refs/heads/polish/core-20261025",
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/Desktop/Burgonomics/.swarm-worktrees/polish-customer-ci-20261027",
+          "worktree": ".swarm-worktrees/polish-customer-ci-20261027",
           "HEAD": "fb7db84155d03d1c88f1eeb52e4dff4f1024e80d",
           "branch": "refs/heads/polish/customer-ci-20261027",
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/Desktop/Burgonomics/.swarm-worktrees/polish-customer-p1-20261025",
+          "worktree": ".swarm-worktrees/polish-customer-p1-20261025",
           "HEAD": "038dff83b866b9c0905a51776196415fb90d47aa",
           "branch": "refs/heads/polish/customer-p1-20261025",
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/Desktop/Burgonomics/.swarm-worktrees/rules-verify-20261025",
+          "worktree": ".swarm-worktrees/rules-verify-20261025",
           "HEAD": "97329ed0948febf8f39af6c05d382fbacdba41a5",
           "branch": "refs/heads/rules/verify-20261025",
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/Desktop/Burgonomics/.swarm-worktrees/wt-t-blackbox-core",
+          "worktree": ".swarm-worktrees/wt-t-blackbox-core",
           "HEAD": "5f58d64e2ad68225872b55c97b1853f9cf220c7a",
           "detached": true,
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/Desktop/Burgonomics/.swarm-worktrees/wt-t-devcompat-core",
+          "worktree": ".swarm-worktrees/wt-t-devcompat-core",
           "HEAD": "5f58d64e2ad68225872b55c97b1853f9cf220c7a",
           "detached": true,
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/Desktop/Burgonomics/.swarm-worktrees/wt-t-ios-core",
+          "worktree": ".swarm-worktrees/wt-t-ios-core",
           "HEAD": "5f58d64e2ad68225872b55c97b1853f9cf220c7a",
           "detached": true,
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/Desktop/Burgonomics/.swarm-worktrees/wt-t-whitebox-core",
+          "worktree": ".swarm-worktrees/wt-t-whitebox-core",
           "HEAD": "5f58d64e2ad68225872b55c97b1853f9cf220c7a",
           "detached": true,
           "owner": "unresolved; branch/path name is not ownership evidence",
@@ -2777,7 +2777,7 @@
     },
     {
       "group": "G-PARTNER",
-      "path": "C:\\Users\\DELL\\Desktop\\Burgonomics\\burgonomics-partner",
+      "path": "burgonomics-partner",
       "head": "7374d3e183f7272b91c19749fc192eaddee9e3ae",
       "branch": "ui-sweep",
       "stagedCount": 0,
@@ -2949,28 +2949,28 @@
       ],
       "worktrees": [
         {
-          "worktree": "C:/Users/DELL/Desktop/Burgonomics/burgonomics-partner",
+          "worktree": "burgonomics-partner",
           "HEAD": "7374d3e183f7272b91c19749fc192eaddee9e3ae",
           "branch": "refs/heads/ui-sweep",
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/AppData/Local/Temp/opencode/closeout-20261022/gate-lane-02",
+          "worktree": "%USERPROFILE%/AppData/Local/Temp/opencode/closeout-20261022/gate-lane-02",
           "HEAD": "6f81fbafa4ba907d8c6cd770a6f332ebd6222af2",
           "detached": true,
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/AppData/Local/Temp/opencode/closeout-20261022/gate-lane-06",
+          "worktree": "%USERPROFILE%/AppData/Local/Temp/opencode/closeout-20261022/gate-lane-06",
           "HEAD": "6f81fbafa4ba907d8c6cd770a6f332ebd6222af2",
           "detached": true,
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/AppData/Local/Temp/opencode/lane10-ses_ea88ea59cffeZ0leoobZO3A1JH/partner-wt",
+          "worktree": "%USERPROFILE%/AppData/Local/Temp/opencode/lane10-ses_ea88ea59cffeZ0leoobZO3A1JH/partner-wt",
           "HEAD": "09fe39b33a7fd735028a3476ba0744de02ab54bf",
           "detached": true,
           "prunable": "gitdir file points to non-existent location",
@@ -2978,7 +2978,7 @@
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/AppData/Local/Temp/opencode/lane11-wt-partner",
+          "worktree": "%USERPROFILE%/AppData/Local/Temp/opencode/lane11-wt-partner",
           "HEAD": "09fe39b33a7fd735028a3476ba0744de02ab54bf",
           "detached": true,
           "prunable": "gitdir file points to non-existent location",
@@ -2986,7 +2986,7 @@
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/AppData/Local/Temp/opencode/lane11-wt-partner2",
+          "worktree": "%USERPROFILE%/AppData/Local/Temp/opencode/lane11-wt-partner2",
           "HEAD": "643eb09ab39e5cc4191fb5f8203c136124955039",
           "detached": true,
           "prunable": "gitdir file points to non-existent location",
@@ -2994,63 +2994,63 @@
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/AppData/Local/Temp/opencode/main-ticket-partner-050a4de",
+          "worktree": "%USERPROFILE%/AppData/Local/Temp/opencode/main-ticket-partner-050a4de",
           "HEAD": "050a4de3cf355b7ec455b59c38884bf7bac0d4d3",
           "detached": true,
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/Desktop/Burgonomics/.swarm-worktrees/partner-port-20261024",
+          "worktree": ".swarm-worktrees/partner-port-20261024",
           "HEAD": "0fa8d1b26233f517178cfbe44dbf9e3eb74e2836",
           "branch": "refs/heads/stress-fixes-20261024",
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/Desktop/Burgonomics/.swarm-worktrees/partner-rehearsal-20261023",
+          "worktree": ".swarm-worktrees/partner-rehearsal-20261023",
           "HEAD": "52d4b25d278f87c55ee041d453f4314d1add7d1d",
           "branch": "refs/heads/fix/device-startup-20261023",
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/Desktop/Burgonomics/.swarm-worktrees/polish-partner-20261025",
+          "worktree": ".swarm-worktrees/polish-partner-20261025",
           "HEAD": "0fa8d1b26233f517178cfbe44dbf9e3eb74e2836",
           "branch": "refs/heads/polish/partner-20261025",
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/Desktop/Burgonomics/.swarm-worktrees/polish-partner-data-20261025",
+          "worktree": ".swarm-worktrees/polish-partner-data-20261025",
           "HEAD": "167f1602381ecf62345f264f056b380f41489df3",
           "branch": "refs/heads/polish/partner-data-20261025",
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/Desktop/Burgonomics/.swarm-worktrees/wt-t-blackbox-partner",
+          "worktree": ".swarm-worktrees/wt-t-blackbox-partner",
           "HEAD": "fed5e87d3c36a0b5766c6c916baf180f7f043662",
           "detached": true,
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/Desktop/Burgonomics/.swarm-worktrees/wt-t-devcompat-partner",
+          "worktree": ".swarm-worktrees/wt-t-devcompat-partner",
           "HEAD": "fed5e87d3c36a0b5766c6c916baf180f7f043662",
           "detached": true,
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/Desktop/Burgonomics/.swarm-worktrees/wt-t-ios-partner",
+          "worktree": ".swarm-worktrees/wt-t-ios-partner",
           "HEAD": "fed5e87d3c36a0b5766c6c916baf180f7f043662",
           "detached": true,
           "owner": "unresolved; branch/path name is not ownership evidence",
           "selectedForRelease": false
         },
         {
-          "worktree": "C:/Users/DELL/Desktop/Burgonomics/.swarm-worktrees/wt-t-whitebox-partner",
+          "worktree": ".swarm-worktrees/wt-t-whitebox-partner",
           "HEAD": "fed5e87d3c36a0b5766c6c916baf180f7f043662",
           "detached": true,
           "locked": "initializing",
@@ -3890,7 +3890,7 @@
     }
   ],
   "petpoojaCandidate": {
-    "path": "C:\\Users\\DELL\\Desktop\\Burgonomics\\.swarm-worktrees\\petpooja-vendor-contract-20261028",
+    "path": ".swarm-worktrees\\petpooja-vendor-contract-20261028",
     "ownerSession": "ses_e94d6379dffePDVml2TD7LGSxA",
     "selectedForRelease": false,
     "base": "c26effe867c662f2008445ee6dae73d176c77bb8",

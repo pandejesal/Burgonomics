@@ -1,4 +1,4 @@
-You are an independent, read-only reviewer. Repo: C:\Users\DELL\Desktop\Burgonomics.
+You are an independent, read-only reviewer. Repo: <repo>.
 
 Review local commit `2b3824d` (parent `81e20d1`), the lane-11 release-infrastructure packet. It changes exactly seven root paths:
 - scripts/validate-mobile-hosting.cjs

@@ -19,7 +19,7 @@ Original **3 November 2026 tested RC/submission-readiness / 8 November public-la
 
 ## Where all the data lives
 
-Workspace: `C:/Users/DELL/Desktop/Burgonomics`.
+Workspace: `<repo>`.
 
 1. Original requirements/evidence: `stages/08_menu/output/launch-handoff-20261028/README.md`; decisions D01–D30 in `01-APPROVED-DECISIONS.md`. Keep this handoff intact.
 2. Detailed 12-file plan: `stages/08_menu/output/launch-plan-20261028/README.md`, with `01-DECISIONS-AND-OWNERSHIP.md`, `02-CURRENT-EVIDENCE.md`, `03-DELIVERY-DESIGN.md`, `04-PARTNER-DESIGN.md`, `05-BACKEND-SECURITY.md`, `06-RELEASE-INFRASTRUCTURE.md`, `07-REELO-FEASIBILITY.md`, `08-SCHEDULE.md`, `09-ACCEPTANCE-MATRIX.md`, `10-SOURCE-FINGERPRINTS.md`, `11-VALIDATION-AND-NEXT-APPROVAL.md`.
@@ -87,7 +87,7 @@ Thus the receiving session's earlier “the code looks fine; almost certainly ke
 
 Session `ses_e94d6379dffePDVml2TD7LGSxA` made an isolated, uncommitted Petpooja candidate in `.swarm-worktrees/petpooja-vendor-contract-20261028`: odd-paise GST allocation fix (13.95 previously serialized as 13.94), positive-GST/missing-item-tax guard and vendor-attachment shape tests. At capture, seven file hashes matched its manifest; saved final gates recorded typecheck/build 0 and 1,345 passed / 2 skipped. These are different checkouts/test sets, not conflicting totals.
 
-Its unsent draft was at `C:/Users/DELL/Desktop/PETPOOJA_REPLY_DRAFT_20261028.md`. At the earlier inspection it reported no merge/deploy/sandbox resubmission/email send and admitted official current vendor docs were not fully cross-checked. It subsequently received “Read it” / “Continue” and was observed active again. **Do not treat that older doc-review limitation or candidate fingerprint as its final current status.** Reserve its files to that session and obtain fresh evidence before handover. This Phase A task did not resume or modify it.
+Its unsent draft was at `%USERPROFILE%/Desktop/PETPOOJA_REPLY_DRAFT_20261028.md`. At the earlier inspection it reported no merge/deploy/sandbox resubmission/email send and admitted official current vendor docs were not fully cross-checked. It subsequently received “Read it” / “Continue” and was observed active again. **Do not treat that older doc-review limitation or candidate fingerprint as its final current status.** Reserve its files to that session and obtain fresh evidence before handover. This Phase A task did not resume or modify it.
 
 All five earlier planning-worker attempts failed; their exact failures/IDs are in document 02. A later NVIDIA MiniMax attempt in the receiving session did execute tools and then hit a context-length HTTP 400, so generic earlier failures are not proof that the whole NIM route is unavailable. No route is independent-review success merely because it appears in the catalog.
 

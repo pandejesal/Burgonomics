@@ -37,7 +37,7 @@
         "opencode/deepseek-v4.1-flash-free"
       ],
       "assistantRows": 22,
-      "report": "C:\\Users\\DELL\\Desktop\\Burgonomics\\.orchestration\\run-20261023-free\\fcm-recipient-ownership.report.md",
+      "report": ".orchestration\\run-20261023-free\\fcm-recipient-ownership.report.md",
       "finishedAt": "2026-10-23T00:33:50.650Z",
       "acceptance": {
         "commit": "636b90d",
@@ -137,7 +137,7 @@
       "retryNote": "Concurrent 3-worker retry hit 429. Switched to one heavy free worker at a time with a 4-minute cooldown retry.",
       "currentModel": "opencode/deepseek-v4.1-flash-free#default",
       "messageID": "msg_166ba579c0017ZLJS2izzgmUiY",
-      "report": "C:\\Users\\DELL\\Desktop\\Burgonomics\\.orchestration\\run-20261023-free\\dispatch-teardown-binding.report.md",
+      "report": ".orchestration\\run-20261023-free\\dispatch-teardown-binding.report.md",
       "finishedAt": "2026-10-23T03:07:51.491Z",
       "acceptance": {
         "commit": "20c4600",
@@ -169,7 +169,7 @@
         "opencode/deepseek-v4.1-flash-free"
       ],
       "assistantRows": 49,
-      "report": "C:\\Users\\DELL\\Desktop\\Burgonomics\\.orchestration\\run-20261023-free\\release-infra-closeout.report.md",
+      "report": ".orchestration\\run-20261023-free\\release-infra-closeout.report.md",
       "recoveries": 1,
       "finishedAt": "2026-10-23T04:16:13.188Z",
       "acceptance": {
@@ -378,7 +378,7 @@
       "retryNote": "Concurrent 3-worker retry hit 429. Switched to one heavy free worker at a time with a 4-minute cooldown retry.",
       "currentModel": "opencode/deepseek-v4.1-flash-free#default",
       "messageID": "msg_166ce66e1001SeDjfgIPRmoGgE",
-      "report": "C:\\Users\\DELL\\Desktop\\Burgonomics\\.orchestration\\run-20261023-free\\customer-address-server-truth.report.md",
+      "report": ".orchestration\\run-20261023-free\\customer-address-server-truth.report.md",
       "finishedAt": "2026-10-23T03:29:42.058Z"
     },
     "customer-menu-a11y-closeout": {
@@ -401,7 +401,7 @@
       "actualModels": [
         "opencode/deepseek-v4.1-flash-free"
       ],
-      "report": "C:\\Users\\DELL\\Desktop\\Burgonomics\\.orchestration\\run-20261023-free\\customer-menu-a11y-closeout.report.md",
+      "report": ".orchestration\\run-20261023-free\\customer-menu-a11y-closeout.report.md",
       "finishedAt": "2026-10-23T04:58:33.103Z",
       "acceptance": {
         "commit": "7affdf6",
@@ -498,7 +498,7 @@
       },
       "currentModel": "opencode/deepseek-v4.1-flash-free#default",
       "messageID": "msg_166d436e70016wlcFqDV0U4Gde",
-      "report": "C:\\Users\\DELL\\Desktop\\Burgonomics\\.orchestration\\run-20261023-free\\restaurant-dispatch-choice.report.md",
+      "report": ".orchestration\\run-20261023-free\\restaurant-dispatch-choice.report.md",
       "finishedAt": "2026-10-23T03:35:58.278Z"
     },
     "qa-reconciled-commits": {

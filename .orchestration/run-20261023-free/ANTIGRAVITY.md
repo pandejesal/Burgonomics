@@ -20,7 +20,7 @@ These are now part of the scheduler's free pool after DeepSeek's cooldown retry,
 
 ## Antigravity CLI (secondary read-only reviewer)
 
-`agy` 1.4.5 is installed at `C:\Users\DELL\AppData\Local\agy\bin\agy.exe` and authenticated.
+`agy` 1.4.5 is installed at `%USERPROFILE%\AppData\Local\agy\bin\agy.exe` and authenticated.
 Read-only review command:
 
 ```powershell

@@ -7,7 +7,7 @@ import fs from "node:fs/promises";
 import { createHash } from "node:crypto";
 
 const output = path.dirname(fileURLToPath(import.meta.url));
-const candidate = String.raw`C:\Users\DELL\Desktop\Burgonomics\.swarm-worktrees\delivery-launch-ui-20261028`;
+const candidate = String.raw`.swarm-worktrees\delivery-launch-ui-20261028`;
 const publicRoot = path.join(candidate, "public");
 const sources = {
   "brand/logo.png": "burgonomics-logo.png",

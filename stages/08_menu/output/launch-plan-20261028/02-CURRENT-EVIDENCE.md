@@ -6,7 +6,7 @@ Observed 28 October 2026, beginning approximately 08:04 IST (`+05:30`); source/m
 
 | Independent repository | Current HEAD / branch | Dirty evidence |
 |---|---|---|
-| `C:\Users\DELL\Desktop\Burgonomics` | `31e82c3c415757064e3b33010ade4d2b0d8ebd6f` / `ui-sweep` | 99 modified tracked paths; extensive untracked files including the handoff, tooling and earlier workers' evidence |
+| `<repo>` | `31e82c3c415757064e3b33010ade4d2b0d8ebd6f` / `ui-sweep` | 99 modified tracked paths; extensive untracked files including the handoff, tooling and earlier workers' evidence |
 | `...\burgonomics-foundation-core` | `7affdf698576110a64e008a492f2d8380abe2d58` / `ui-sweep` | 9 modified tracked paths, 12 untracked files at census |
 | `...\burgonomics-partner` | `7374d3e183f7272b91c19749fc192eaddee9e3ae` / `ui-sweep` | 11 modified tracked paths, 16 untracked files at census |
 

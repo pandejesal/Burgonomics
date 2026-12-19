@@ -64,10 +64,10 @@ can read from the repo.
 
 | Repo | Path | Mainline | Head when this run starts |
 |---|---|---|---|
-| Monorepo (backend + scripts + rules) | `C:\Users\DELL\Desktop\Burgonomics` | `master` | `2bd56d0` + tooling `c78ba9e` |
-| Customer app | `...\burgonomics-foundation-core` | `main` | `5912fb3` |
-| Partner app | `...\burgonomics-partner` | `feat/partner-device-smoke` (repo default) | `75a2f32` |
-| Release-candidate worktrees | `.swarm-worktrees\rc-c11-20261128\{customer,partner,backend}` | `rc/c11-20261128` | same three commits |
+| Monorepo (backend + scripts + rules) | `.` (this repository) | `main` | `2bd56d0` + tooling `c78ba9e` (historical snapshot) |
+| Customer app | `../burgonomics-foundation-core` (sibling checkout) | `main` | `5912fb3` (historical snapshot) |
+| Partner app | `../burgonomics-partner` (sibling checkout) | repo default at the time: `feat/partner-device-smoke` | `75a2f32` (historical snapshot) |
+| Release-candidate worktrees | `.swarm-worktrees/rc-c11-20261128/{customer,partner,backend}` | `rc/c11-20261128` | same three commits |
 
 All four remotes are `github.com/pandejesal/*`. Fetch first and confirm the heads match the table;
 if they do not, record the drift and work from what is actually there.

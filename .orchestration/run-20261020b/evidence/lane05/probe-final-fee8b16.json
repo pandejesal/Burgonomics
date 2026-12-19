@@ -1,7 +1,7 @@
 {
   "summary": {
-    "repo": "C:\\Users\\DELL\\AppData\\Local\\Temp\\lane05-capture2",
-    "doc": "C:\\Users\\DELL\\AppData\\Local\\Temp\\lane05-capture2\\references\\delivery_routing.md",
+    "repo": "%USERPROFILE%\\AppData\\Local\\Temp\\lane05-capture2",
+    "doc": "%USERPROFILE%\\AppData\\Local\\Temp\\lane05-capture2\\references\\delivery_routing.md",
     "porterAdapterReferencesTag": false,
     "codeDrifts": true,
     "docDeclaresDeviation": true,

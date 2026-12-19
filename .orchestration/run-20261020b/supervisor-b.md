@@ -294,7 +294,7 @@ Context: run-wide outage since ~04:40Z. Main 09:08Z confirmed zero commits in 7h
 reset), fresh single-turn test per model both returned FreeUsageLimitError. This wake
 is a RECOVERY NOTIFICATION (both models reportedly returned OK on real native turns),
 not a delivery success. Read per instruction:
-C:/Users/DELL/AppData/Local/Temp/opencode/run2-recovery-monitor-status.json ->
+%USERPROFILE%/AppData/Local/Temp/opencode/run2-recovery-monitor-status.json ->
 checkedAt 11:36:03Z, running 0, idle 12, latestQuotaErrors 5,
 recoveryWaveDelivered:false, limits modelRequests 0/48 until 23:05Z; controller
 "running" (not proof of worker productivity). Watcher remains OFF; no config/budget

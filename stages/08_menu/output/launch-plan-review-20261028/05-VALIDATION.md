@@ -4,7 +4,7 @@ This review validates **planning documents and preserved input/artifact identity
 
 ## Reproducible local command
 
-From `C:\Users\DELL\Desktop\Burgonomics`, run the owned artifact checker without bytecode generation:
+From `<repo>`, run the owned artifact checker without bytecode generation:
 
 ```powershell
 python -B stages/08_menu/output/launch-plan-review-20261028/validate-review.py

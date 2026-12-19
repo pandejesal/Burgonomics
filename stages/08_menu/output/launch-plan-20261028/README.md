@@ -2,7 +2,7 @@
 
 **28 October 2026 · PROPOSED PLAN · limited Phase A authorised; implementation and submission not authorised**
 
-Output directory: `C:\Users\DELL\Desktop\Burgonomics\stages\08_menu\output\launch-plan-20261028`.
+Output directory: `stages\08_menu\output\launch-plan-20261028`.
 
 Both apps remain in scope for **Google Play and Apple App Store**. Requirements D01–D30 in the [approved handoff](../launch-handoff-20261028/01-APPROVED-DECISIONS.md) are retained; layouts, technical changes, staffing and release actions below are proposals, not approvals.
 

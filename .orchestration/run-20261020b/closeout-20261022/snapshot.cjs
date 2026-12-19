@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createApi } = require('../controller/controller.cjs');
 const registry = JSON.parse(fs.readFileSync(
-  'C:/Users/DELL/AppData/Local/Temp/opencode/fresh-run-2-20261020.json', 'utf8',
+  '%USERPROFILE%/AppData/Local/Temp/opencode/fresh-run-2-20261020.json', 'utf8',
 ));
 const queue = JSON.parse(fs.readFileSync(path.join(__dirname, '../controller/queue.json'), 'utf8'));
 const state = JSON.parse(fs.readFileSync(path.join(__dirname, '../controller/state.json'), 'utf8'));

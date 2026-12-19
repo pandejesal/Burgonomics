@@ -2,7 +2,7 @@
 
 **PROPOSED DESIGN — NOT IMPLEMENTED OR VISUALLY APPROVED.** The text wireframes below are planning aids, not screenshot deliverables. A1 must supply labelled visual comps for team approval before app changes.
 
-Repository: `C:\Users\DELL\Desktop\Burgonomics\burgonomics-foundation-core` (independent Git repo). Baseline fingerprint group: **G-DELIVERY** in [10](10-SOURCE-FINGERPRINTS.md); fingerprint any additional owned tests/bootstrap files before editing. Every package inherits [01's execution/recovery contract](01-DECISIONS-AND-OWNERSHIP.md). No new-source build/artifact exists.
+Repository: `burgonomics-foundation-core` (independent Git repo). Baseline fingerprint group: **G-DELIVERY** in [10](10-SOURCE-FINGERPRINTS.md); fingerprint any additional owned tests/bootstrap files before editing. Every package inherits [01's execution/recovery contract](01-DECISIONS-AND-OWNERSHIP.md). No new-source build/artifact exists.
 
 ## Brief, journeys and layout
 

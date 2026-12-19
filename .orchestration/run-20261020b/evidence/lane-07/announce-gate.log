@@ -8,7 +8,7 @@
 [32m[1m+  firestore:[22m[39m Firestore Emulator UI websocket is running on 9150.
 [36m[1mi [22m[39m Running script: [1mnpx vitest run tests/rules --reporter=verbose --hookTimeout=120000 --fileParallelism=false[22m
 
- RUN  v5.0.1 C:/Users/DELL/AppData/Local/Temp/opencode/lane07-gate3
+ RUN  v5.0.1 %USERPROFILE%/AppData/Local/Temp/opencode/lane07-gate3
 
  Γ£ô tests/rules/firestore.rules.test.ts > Firestore Security Rules ΓÇö CRM Hierarchy & RBAC > 1. [ANON-DENY] Anonymous request to read orders is DENIED 4943ms
  Γ£ô tests/rules/firestore.rules.test.ts > Firestore Security Rules ΓÇö CRM Hierarchy & RBAC > 2. [ANON-DENY] Anonymous request to read customer profile is DENIED 1115ms
@@ -16,7 +16,7 @@
 node.exe : stderr | tests/rules/firestore.rules.test.ts > Firestore Security Rules ΓÇö CRM Hierarchy & RBAC > 4. 
 [ANON-DENY] Anonymous request to write payment audit is DENIED
 At line:1 char:1
-+ & "C:\Program Files\nodejs/node.exe" "C:\Users\DELL\AppData\Roaming\n ...
++ & "C:\Program Files\nodejs/node.exe" "%USERPROFILE%\AppData\Roaming\n ...
 + ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
     + CategoryInfo          : NotSpecified: (stderr | tests/...audit is DENIED:String) [], RemoteException
     + FullyQualifiedErrorId : NativeCommandError

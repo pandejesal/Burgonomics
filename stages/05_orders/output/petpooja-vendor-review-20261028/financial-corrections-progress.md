@@ -91,7 +91,7 @@ restarting either. No revised order has been submitted, no menu push pressed,
 and no email sent.
 
 Configuration evidence is under
-`C:\Users\DELL\AppData\Local\Temp\opencode\petpooja-docs-20261028`.
+`%USERPROFILE%\AppData\Local\Temp\opencode\petpooja-docs-20261028`.
 Do not repeat the successful saves below:
 
 - 30674, Paneer Achari Tikka, INR310: add-ons enabled, real group 17259

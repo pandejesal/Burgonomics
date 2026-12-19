@@ -20,7 +20,7 @@ from playwright.sync_api import sync_playwright
 
 HERE = Path(__file__).resolve().parent
 SHOTS = HERE / "screenshots"
-TEMP = Path(r"C:\Users\DELL\AppData\Local\Temp\opencode")
+TEMP = Path(r"%USERPROFILE%\AppData\Local\Temp\opencode")
 JOBS = [
     ("D01", "home", "light", 390, 1, ""),
     ("D02", "home", "dark", 390, 1, ""),

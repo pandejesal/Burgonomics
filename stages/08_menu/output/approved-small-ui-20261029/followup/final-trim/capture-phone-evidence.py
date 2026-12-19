@@ -37,7 +37,7 @@ if args.region[1] < 120 or args.region[3] > 2280:
 destination = Path(__file__).resolve().parent / args.name
 if destination.exists():
     parser.error("Refusing to overwrite existing evidence")
-adb = Path(r"C:\Users\DELL\AppData\Local\Android\Sdk\platform-tools\adb.exe")
+adb = Path(r"%USERPROFILE%\AppData\Local\Android\Sdk\platform-tools\adb.exe")
 
 
 def run(*arguments):

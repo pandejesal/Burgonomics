@@ -4,7 +4,7 @@ import importlib.util
 import json
 from pathlib import Path
 
-TOOL = Path(r"C:\Users\DELL\AppData\Local\Temp\opencode\delivery-native-20261029\verify-update.py")
+TOOL = Path(r"%USERPROFILE%\AppData\Local\Temp\opencode\delivery-native-20261029\verify-update.py")
 spec = importlib.util.spec_from_file_location("qa_compatibility", TOOL)
 qa = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(qa)

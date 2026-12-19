@@ -1,5 +1,5 @@
 // Isolated persistence diagnosis: does a normal in-app reload retain the store?
-const { chromium } = require(String.raw`C:\Users\DELL\AppData\Local\BurgonomicsDevTools\playwright-mcp-0.0.83\node_modules\playwright`);
+const { chromium } = require(String.raw`%USERPROFILE%\AppData\Local\BurgonomicsDevTools\playwright-mcp-0.0.83\node_modules\playwright`);
 const base = 'http://127.0.0.1:48176';
 (async () => {
   const browser = await chromium.launch({ headless: true, executablePath: String.raw`C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe` });

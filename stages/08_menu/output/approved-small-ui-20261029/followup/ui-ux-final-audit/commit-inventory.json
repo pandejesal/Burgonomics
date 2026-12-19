@@ -1,7 +1,7 @@
 {
   "scope": "User approved review and commit of all changes in this Delivery worktree only; split UI/catalog from existing auth/order/payment/rules hardening; no other repositories or worktrees",
-  "worktree": "C:/Users/DELL/Desktop/Burgonomics/.swarm-worktrees/delivery-launch-ui-20261028",
-  "gitCommonDirectory": "C:/Users/DELL/Desktop/Burgonomics/burgonomics-foundation-core/.git",
+  "worktree": ".swarm-worktrees/delivery-launch-ui-20261028",
+  "gitCommonDirectory": "burgonomics-foundation-core/.git",
   "branch": "launch/delivery-ui-20261028",
   "head": "7affdf698576110a64e008a492f2d8380abe2d58",
   "dirtyPathCount": 189,

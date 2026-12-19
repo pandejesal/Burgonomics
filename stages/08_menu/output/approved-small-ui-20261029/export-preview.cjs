@@ -2,10 +2,10 @@
 // Preview fixtures live here only, never in src or the production bundle.
 const fs = require("node:fs/promises");
 const path = require("node:path");
-const { chromium } = require(String.raw`C:\Users\DELL\AppData\Local\BurgonomicsDevTools\playwright-mcp-0.0.83\node_modules\playwright`);
+const { chromium } = require(String.raw`%USERPROFILE%\AppData\Local\BurgonomicsDevTools\playwright-mcp-0.0.83\node_modules\playwright`);
 
 const output = __dirname;
-const app = String.raw`C:\Users\DELL\Desktop\Burgonomics\.swarm-worktrees\delivery-launch-ui-20261028`;
+const app = String.raw`.swarm-worktrees\delivery-launch-ui-20261028`;
 const publicRoot = path.join(app, "public");
 const base = "http://127.0.0.1:48176";
 const report = { source: app, mode: "actual UI / read-only store Home and Menu / isolated sample Cart / inert HTML export", pageErrors: [], blockedWrites: [], samples: [] };

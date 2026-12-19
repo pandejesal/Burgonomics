@@ -28,7 +28,7 @@ const {
   isLoopbackHost,
 } = require('./controller.cjs');
 
-const ROOT = 'C:/Users/DELL/Desktop/Burgonomics';
+const ROOT = '<repo>';
 const OWNER = 'ses_ea5c88140ffeqstoAT9sWrRWFE';
 const QA = 'ses_ea5c87413ffeBOyHpHeVPuHIoW';
 const MAIN = 'ses_ec0542be0ffemk4j2yKN0lXQnI';

@@ -19,7 +19,7 @@ Local real-Firestore-emulator + native-TLS-recorder replay of the exact current 
 | `functions/src/modules/dispatch/providers/borzo.adapter.ts` | 29535 | `472490fe64fc3cb9e0de214ff39c2fa7ce0d68515830acf201ce8941766b255c` |
 | `functions/src/modules/dispatch/providers/shadowfax.adapter.ts` | 28526 | `96cf79151715eecd9d9f2d198a2c69e3dd8c6c8a53ec9a983230a26774b37fcd` |
 
-- Worktree: `C:\Users\DELL\Desktop\Burgonomics\.swarm-worktrees\backend-email-contract-20261029`
+- Worktree: `.swarm-worktrees\backend-email-contract-20261029`
 - HEAD: `31e82c3c415757064e3b33010ade4d2b0d8ebd6f` (dirty staged + unstaged)
 - Snapshot label: `dispatch-current-01`; manifest SHA256: `07b49dc931b7ae15e97b31f40edaf0d5a7e7908b33ea8ea0169c6c124913b88b`
 - Frozen closure: 20 files (5 entries + imported core/config/providers/notifications closure), all hashed in `snapshots/dispatch-current-01/manifest.json`.

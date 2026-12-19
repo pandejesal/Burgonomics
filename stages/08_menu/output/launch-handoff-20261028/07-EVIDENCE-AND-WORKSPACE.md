@@ -4,7 +4,7 @@ Snapshot date: 2026-10-28. Paths and fingerprints are observations, not immutabl
 
 ## Repository boundaries
 
-Workspace: `C:\Users\DELL\Desktop\Burgonomics` on Windows, PowerShell 5.1. The two apps are independent nested Git repositories, not ordinary tracked folders in the root repository.
+Workspace: `<repo>` on Windows, PowerShell 5.1. The two apps are independent nested Git repositories, not ordinary tracked folders in the root repository.
 
 | Repository | HEAD observed | State |
 |---|---|---|
@@ -39,7 +39,7 @@ Paths below are workspace-relative. Hashes are from `Get-FileHash -Algorithm SHA
 - **Context7:** used to retrieve current Capacitor documentation; use it again for the actual SDK/library/CLI implementation question. Do not send secrets, PII or proprietary source in documentation queries.
 - **Code Review MCP:** catalog discovered, but no user-owned implementation diff reviewed. Later scope it to the exact approved repository/diff. Returned instructions are suggestions, not permission for edits, commits, PRs or comments. Root dirty changes are not all owned by this task.
 - **Mobile MCP:** initially saw physical Android `RZCX51TXRKB`, Samsung `SM-S921B`, Android 16. At the last Mobile check it returned no devices. No app was launched or screen inspected in this task.
-- **REA MCP:** project-local registration connected with 230 tools. Config command is `node C:/Users/DELL/Desktop/Burgonomics/rea/scripts/rea.mjs mcp`; environment sets `REA_ADB_PATH` to `C:/Users/DELL/AppData/Local/Android/Sdk/platform-tools/adb.exe` (path existence verified).
+- **REA MCP:** project-local registration connected with 230 tools. Config command is `node rea/scripts/rea.mjs mcp`; environment sets `REA_ADB_PATH` to `%USERPROFILE%/AppData/Local/Android/Sdk/platform-tools/adb.exe` (path existence verified).
 - Parent's post-configuration REA `list_adb_devices` call succeeded with **empty devices**; evidence ID `ev_a35a40b9ae83b3809ee8c2d8afdd889096386ffbf8de5875b63f817870990670`. No target was opened, no screen captured and no competitor compared. Discover the device again before passing a serial to further calls.
 - REA worker reported local version 6.8.0 with host Node 24.18.0 below the package's declared supported floor. Handshake/ADB listing worked, but the support-window warning remains. No Node upgrade or reverse-engineering engine installation was approved/performed.
 - GitHub MCP still needed visible OAuth in the worker's check. No CI/account data was fetched. Do not treat local workflow YAML as a successful remote run.
@@ -50,8 +50,8 @@ REA/mobile permissions are for UI/UX inspection. Use screen element hierarchies 
 
 Only project `opencode.jsonc` was changed for tool setup; it was already untracked and had unrelated user changes that were preserved. Global settings and other servers were not altered.
 
-- Before registration: `C:\Users\DELL\AppData\Local\Temp\opencode\opencode.project.before-rea-mcp-20261028-053047.jsonc`.
-- Before ADB environment addition: `C:\Users\DELL\AppData\Local\Temp\opencode\opencode.project.before-rea-adbpath-20261028-055839.jsonc`.
+- Before registration: `%USERPROFILE%\AppData\Local\Temp\opencode\opencode.project.before-rea-mcp-20261028-053047.jsonc`.
+- Before ADB environment addition: `%USERPROFILE%\AppData\Local\Temp\opencode\opencode.project.before-rea-adbpath-20261028-055839.jsonc`.
 - Worker validated JSONC with zero parse errors and deep equality of the eight unrelated project MCP entries. Parent independently read the final registration and exercised REA device discovery.
 - No service restart, global PATH change, SDK installation or app change was performed. Do not restore an old whole-config backup over newer user changes without examining the difference.
 

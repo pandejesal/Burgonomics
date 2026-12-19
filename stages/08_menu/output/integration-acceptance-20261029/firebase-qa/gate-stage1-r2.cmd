@@ -1,3 +1,3 @@
 @echo off
-cd /d "C:\Users\DELL\Desktop\Burgonomics\stages\08_menu\output\integration-acceptance-20261029\firebase-qa" && node .\rules-money-ownership.emulator.test.mjs "C:\Users\DELL\Desktop\Burgonomics\.swarm-worktrees\backend-email-contract-20261029\firestore.rules" gate "C:\Users\DELL\Desktop\Burgonomics\stages\08_menu\output\integration-acceptance-20261029\firebase-qa\logs\gate-stage1-r2.json" stage1-gate-r2
+cd /d "stages\08_menu\output\integration-acceptance-20261029\firebase-qa" && node .\rules-money-ownership.emulator.test.mjs ".swarm-worktrees\backend-email-contract-20261029\firestore.rules" gate "stages\08_menu\output\integration-acceptance-20261029\firebase-qa\logs\gate-stage1-r2.json" stage1-gate-r2
 

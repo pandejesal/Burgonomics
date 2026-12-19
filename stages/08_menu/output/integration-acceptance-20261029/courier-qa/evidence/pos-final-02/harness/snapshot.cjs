@@ -6,11 +6,11 @@ const crypto = require('node:crypto');
 const { createRequire } = require('node:module');
 const { spawnSync } = require('node:child_process');
 const BASE = __dirname;
-const DEPENDENCY_PACKAGE = 'C:\\Users\\DELL\\Desktop\\Burgonomics\\.swarm-worktrees\\backend-email-contract-20261029\\functions\\package.json';
+const DEPENDENCY_PACKAGE = '.swarm-worktrees\\backend-email-contract-20261029\\functions\\package.json';
 const ts = createRequire(DEPENDENCY_PACKAGE)('typescript');
 const knownCandidates = {
-  pos: { root: 'C:\\Users\\DELL\\Desktop\\Burgonomics\\.swarm-worktrees\\backend-email-contract-20261029', entries: ['functions/src/modules/petpooja/orderPush.ts', 'functions/src/modules/petpooja/petpooja.scheduler.ts'], auxiliary: ['functions/tests/petpooja.ambiguous-send.test.ts'] },
-  dispatch: { root: 'C:\\Users\\DELL\\Desktop\\Burgonomics\\.swarm-worktrees\\backend-email-contract-20261029', entries: ['functions/src/modules/dispatch/dispatch.router.ts', 'functions/src/modules/dispatch/types.ts', 'functions/src/modules/dispatch/providers/shared.ts', 'functions/src/modules/dispatch/providers/borzo.adapter.ts', 'functions/src/modules/dispatch/providers/shadowfax.adapter.ts'] },
+  pos: { root: '.swarm-worktrees\\backend-email-contract-20261029', entries: ['functions/src/modules/petpooja/orderPush.ts', 'functions/src/modules/petpooja/petpooja.scheduler.ts'], auxiliary: ['functions/tests/petpooja.ambiguous-send.test.ts'] },
+  dispatch: { root: '.swarm-worktrees\\backend-email-contract-20261029', entries: ['functions/src/modules/dispatch/dispatch.router.ts', 'functions/src/modules/dispatch/types.ts', 'functions/src/modules/dispatch/providers/shared.ts', 'functions/src/modules/dispatch/providers/borzo.adapter.ts', 'functions/src/modules/dispatch/providers/shadowfax.adapter.ts'] },
 };
 const candidateIndex = process.argv.indexOf('--candidate');
 const selected = candidateIndex < 0 ? 'all' : process.argv[candidateIndex + 1];

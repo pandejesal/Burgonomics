@@ -1,6 +1,6 @@
 // Actual app UI, isolated guest contexts. Synthetic location is a public store's
 // coordinates, never phone GPS. No provider/auth/Firestore writes are permitted.
-const { chromium } = require(String.raw`C:\Users\DELL\AppData\Local\BurgonomicsDevTools\playwright-mcp-0.0.83\node_modules\playwright`);
+const { chromium } = require(String.raw`%USERPROFILE%\AppData\Local\BurgonomicsDevTools\playwright-mcp-0.0.83\node_modules\playwright`);
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const output = path.resolve(__dirname, process.argv[2] || '.');

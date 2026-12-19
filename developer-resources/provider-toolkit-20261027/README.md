@@ -48,7 +48,7 @@ and `mobile`. Crashlytics extends Firebase; it is not a ninth registration.
 Unrelated global servers and model/plugin/permission settings were not changed.
 The original project config is backed up under:
 
-`C:\Users\DELL\AppData\Local\Temp\opencode\burgonomics-dev-toolkit-20261027\opencode.project.before-mcp.jsonc`
+`%USERPROFILE%\AppData\Local\Temp\opencode\burgonomics-dev-toolkit-20261027\opencode.project.before-mcp.jsonc`
 
 The later five-server config was separately backed up before adding the four
 capabilities as `opencode.project.before-four-extras.jsonc` in the same directory.
@@ -63,25 +63,25 @@ capabilities as `opencode.project.before-four-extras.jsonc` in the same director
   Crashlytics tools are advertised; SDK integration and actual crash reports
   were not tested. Creating/deleting notes or updating issues needs approval.
 - **shadcn:** pinned 4.23.0, installed separately at
-  `C:\Users\DELL\AppData\Local\BurgonomicsDevTools\shadcn-4.23.0`.
+  `%USERPROFILE%\AppData\Local\BurgonomicsDevTools\shadcn-4.23.0`.
   Its read-only registry context uses the customer's existing `components.json`.
   No UI component, app dependency, CSS or framework config was installed/changed.
 - **Vera:** existing index/connection retained. Its overview warns the index is
   stale; newly downloaded reference repositories are not automatically indexed.
   Do not interpret a search miss as proof that code does not exist.
 - **Playwright:** official Microsoft `@playwright/mcp` 0.0.83, installed under
-  `C:\Users\DELL\AppData\Local\BurgonomicsDevTools\playwright-mcp-0.0.83`.
+  `%USERPROFILE%\AppData\Local\BurgonomicsDevTools\playwright-mcp-0.0.83`.
   Uses existing Edge, headless and isolated in-memory browser state, not a signed-in
   personal profile. Page-provided WebMCP tools are disabled. Blank-page smoke test
   passed and the page was closed; no application workflow was exercised. Artifacts
-  default to `C:\Users\DELL\AppData\Local\Temp\opencode\burgonomics-playwright-mcp`.
+  default to `%USERPROFILE%\AppData\Local\Temp\opencode\burgonomics-playwright-mcp`.
   Local/staging use is a workflow restriction, not an enforced network sandbox.
 - **GitHub:** official remote `https://api.githubcopilot.com/mcp/readonly`, with
   toolsets `repos,issues,pull_requests,actions`. Configured, **awaiting OAuth**.
   Open `/mcps`, select `github`, and sign in visibly. No token is stored in config,
   no repository/CI data was fetched, and no write tools were requested.
 - **Mobile:** community `@mobilenext/mobile-mcp` 1.0.14, installed under
-  `C:\Users\DELL\AppData\Local\BurgonomicsDevTools\mobile-mcp-1.0.14`.
+  `%USERPROFILE%\AppData\Local\BurgonomicsDevTools\mobile-mcp-1.0.14`.
   Stdio only; anonymous telemetry disabled. Read-only device discovery succeeded;
   no screenshot, app install/launch, tap, input or other device operation ran.
   Local Android SDK/ADB exists; iOS simulator workflows require macOS/Xcode.
@@ -101,7 +101,7 @@ back. No manual account-switch command, token export or private usage API is use
 The old `chatgpt-fallback` model-switching plugin stays disabled.
 
 The auto-discovered adapter is `.opencode/plugins/chatgpt-autoquota.js`; runtime
-1.0.1 lives under `C:\Users\DELL\AppData\Local\BurgonomicsDevTools`.
+1.0.1 lives under `%USERPROFILE%\AppData\Local\BurgonomicsDevTools`.
 Implementation, tests and build live in `.swarm-worktrees/chatgpt-autoquota-20261027`.
 The adapter is an installed development artifact, not part of either app bundle.
 

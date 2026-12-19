@@ -18,10 +18,10 @@ Date: 2026-10-21 (IST) · Host: Windows, PowerShell 5.1
 Isolated detached worktrees from the **committed** HEAD, plus only the lane-11 file:
 
 ```
-git worktree add --detach C:\Users\DELL\AppData\Local\Temp\opencode\lane11-wt-partner2 HEAD   # partner 643eb09 (re-gated after HEAD advanced from 09fe39b)
-git worktree add --detach C:\Users\DELL\AppData\Local\Temp\opencode\lane11-wt-customer HEAD   # customer 29fd0e6
+git worktree add --detach %USERPROFILE%\AppData\Local\Temp\opencode\lane11-wt-partner2 HEAD   # partner 643eb09 (re-gated after HEAD advanced from 09fe39b)
+git worktree add --detach %USERPROFILE%\AppData\Local\Temp\opencode\lane11-wt-customer HEAD   # customer 29fd0e6
 # generated/ignored build inputs, never source:
-mklink /J <wt>\node_modules <repo>\node_modules
+mklink /J <wt>\node_modules node_modules
 copy android/local.properties, android/capacitor-cordova-android-plugins\
 # key.properties deliberately ABSENT in both worktrees (simulates missing store secrets)
 ```
@@ -69,12 +69,12 @@ Env: `RELEASE_STORE_FILE=%USERPROFILE%\.android\debug.keystore`, alias `androidd
 passwords `android` (the public AOSP debug defaults; nothing written to disk, nothing committed).
 ```
 Release artifacts must not be signed with the public Android debug key
-(C:\Users\DELL\.android\debug.keystore, alias androiddebugkey).
+(%USERPROFILE%\.android\debug.keystore, alias androiddebugkey).
 ```
 
 ### B2b. same debug store, alias that does not exist → refused
 ```
-Release key alias 'burgonomics' is not present in C:\Users\DELL\.android\debug.keystore.
+Release key alias 'burgonomics' is not present in %USERPROFILE%\.android\debug.keystore.
 ```
 This is the shape a "copy the debug keystore to release.keystore" attempt hits first; the
 certificate-subject check is the backstop if the same alias is reused.

@@ -1,6 +1,6 @@
 ﻿param([Parameter(Mandatory=$true)][string]$CmdFile, [Parameter(Mandatory=$true)][string]$StageLabel)
 $ErrorActionPreference = 'Stop'
-$qa   = 'C:\Users\DELL\Desktop\Burgonomics\stages\08_menu\output\integration-acceptance-20261029\firebase-qa'
+$qa   = 'stages\08_menu\output\integration-acceptance-20261029\firebase-qa'
 $java = 'C:\Program Files\Android\Android Studio\jbr\bin\java.exe'
 $jar  = "$env:USERPROFILE\.cache\firebase\emulators\cloud-firestore-emulator-v1.22.0.jar"
 $emuData = "$env:LOCALAPPDATA\Temp\opencode\firebase-qa-emu-$StageLabel"

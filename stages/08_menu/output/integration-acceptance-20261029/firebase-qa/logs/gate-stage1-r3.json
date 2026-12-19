@@ -1,6 +1,6 @@
 {
   "outLabel": "stage1-gate-r3",
-  "rulesFile": "C:\\Users\\DELL\\Desktop\\Burgonomics\\.swarm-worktrees\\backend-email-contract-20261029\\firestore.rules",
+  "rulesFile": ".swarm-worktrees\\backend-email-contract-20261029\\firestore.rules",
   "mode": "gate",
   "host": "127.0.0.1",
   "port": 8166,

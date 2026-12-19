@@ -13,8 +13,8 @@ const BASE = __dirname;
 const PROJECT = 'demo-burgonomics-qa-20261028';
 const JAVA = 'C:\\Program Files\\Android\\Android Studio\\jbr\\bin\\java.exe';
 const KEYTOOL = 'C:\\Program Files\\Android\\Android Studio\\jbr\\bin\\keytool.exe';
-const JAR = 'C:\\Users\\DELL\\.cache\\firebase\\emulators\\cloud-firestore-emulator-v1.22.0.jar';
-const PACKAGE = 'C:\\Users\\DELL\\Desktop\\Burgonomics\\.swarm-worktrees\\backend-email-contract-20261029\\functions\\package.json';
+const JAR = '%USERPROFILE%\\.cache\\firebase\\emulators\\cloud-firestore-emulator-v1.22.0.jar';
+const PACKAGE = '.swarm-worktrees\\backend-email-contract-20261029\\functions\\package.json';
 const PASSPHRASE = 'LOCAL_QA_SYNTHETIC_NOT_A_MERCHANT_SECRET';
 
 function safeLabel(s) {

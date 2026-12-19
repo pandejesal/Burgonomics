@@ -6,7 +6,7 @@
   "startedAt": "2026-10-29T09:46:52.451Z",
   "command": [
     "C:\\Program Files\\nodejs\\node.exe",
-    "C:\\Users\\DELL\\Desktop\\Burgonomics\\stages\\08_menu\\output\\integration-acceptance-20261029\\courier-qa\\run-tests.cjs",
+    "stages\\08_menu\\output\\integration-acceptance-20261029\\courier-qa\\run-tests.cjs",
     "--snapshot",
     "pos-current-01",
     "--scope",
@@ -192,7 +192,7 @@
       "error": {
         "name": "AssertionError",
         "message": "Expected values to be strictly equal:\n\ntrue !== false\n",
-        "stack": "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n\ntrue !== false\n\n    at C:\\Users\\DELL\\Desktop\\Burgonomics\\stages\\08_menu\\output\\integration-acceptance-20261029\\courier-qa\\run-tests.cjs:366:12\n    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)\n    at async C:\\Users\\DELL\\Desktop\\Burgonomics\\stages\\08_menu\\output\\integration-acceptance-20261029\\courier-qa\\run-tests.cjs:188:18\n    at async check (C:\\Users\\DELL\\Desktop\\Burgonomics\\stages\\08_menu\\output\\integration-acceptance-20261029\\courier-qa\\run-tests.cjs:86:24)\n    at async applicationCases (C:\\Users\\DELL\\Desktop\\Burgonomics\\stages\\08_menu\\output\\integration-acceptance-20261029\\courier-qa\\run-tests.cjs:351:3)\n    at async main (C:\\Users\\DELL\\Desktop\\Burgonomics\\stages\\08_menu\\output\\integration-acceptance-20261029\\courier-qa\\run-tests.cjs:144:27)"
+        "stack": "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n\ntrue !== false\n\n    at stages\\08_menu\\output\\integration-acceptance-20261029\\courier-qa\\run-tests.cjs:366:12\n    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)\n    at async stages\\08_menu\\output\\integration-acceptance-20261029\\courier-qa\\run-tests.cjs:188:18\n    at async check (stages\\08_menu\\output\\integration-acceptance-20261029\\courier-qa\\run-tests.cjs:86:24)\n    at async applicationCases (stages\\08_menu\\output\\integration-acceptance-20261029\\courier-qa\\run-tests.cjs:351:3)\n    at async main (stages\\08_menu\\output\\integration-acceptance-20261029\\courier-qa\\run-tests.cjs:144:27)"
       }
     },
     {

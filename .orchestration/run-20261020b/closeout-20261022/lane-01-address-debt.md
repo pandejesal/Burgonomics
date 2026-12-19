@@ -49,7 +49,7 @@
 | `src/features/profile/components/AddressFormModal.a11y.test.tsx` | `ee4a87d6fde7e40e58cf185a7264012cb9a13ad6` | `75d97da9b5d7e9213950a0b813351ac6ef11084b31bdd5476f0ed65b0d4062aa` |
 
 Immutable copies + `manifest.tsv`:
-`C:\Users\DELL\AppData\Local\Temp\opencode\lane01-addr-debt\frozen\`.
+`%USERPROFILE%\AppData\Local\Temp\opencode\lane01-addr-debt\frozen\`.
 
 ## RED → GREEN
 

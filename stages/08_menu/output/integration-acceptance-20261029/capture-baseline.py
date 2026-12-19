@@ -5,7 +5,7 @@ import hashlib
 import json
 import subprocess
 
-ROOT = Path(r"C:\Users\DELL\Desktop\Burgonomics")
+ROOT = Path(r"<repo>")
 OUT = Path(__file__).resolve().parent
 TREES = {
     "backend": ROOT / ".swarm-worktrees/backend-email-contract-20261029",

@@ -6,7 +6,7 @@
   "startedAt": "2026-10-29T09:47:43.413Z",
   "command": [
     "C:\\Program Files\\nodejs\\node.exe",
-    "C:\\Users\\DELL\\Desktop\\Burgonomics\\stages\\08_menu\\output\\integration-acceptance-20261029\\courier-qa\\run-tests.cjs",
+    "stages\\08_menu\\output\\integration-acceptance-20261029\\courier-qa\\run-tests.cjs",
     "--snapshot",
     "pos-current-01",
     "--scope",

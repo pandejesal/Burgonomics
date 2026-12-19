@@ -8,7 +8,7 @@ Delivery QA server `127.0.0.1:48178`, Partner `127.0.0.1:48179`. No app source f
 
 ## Commands
 ```
-cd C:\Users\DELL\Desktop\Burgonomics\stages\08_menu\output\integration-acceptance-20261029\auth-browser-qa
+cd stages\08_menu\output\integration-acceptance-20261029\auth-browser-qa
 node run-auth-browser.mjs                     # r1: 9 PASS / 1 FAIL
 $env:DELIVERY_ONLY="1"; node run-auth-browser.mjs   # r2: 5 PASS / 1 FAIL (delivery diagnostics only)
 ```

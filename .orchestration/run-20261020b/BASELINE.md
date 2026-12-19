@@ -6,9 +6,9 @@ current proof. The retiring prior team may still land an atomic commit.
 ## Repos
 | Repo | Path | HEAD at pack creation | Dirty entries |
 |---|---|---|---|
-| Root (Functions/config) | `C:/Users/DELL/Desktop/Burgonomics` | `4be553b` | 34 |
-| Customer app | `C:/Users/DELL/Desktop/Burgonomics/burgonomics-foundation-core` | `c946aa1` | 57 |
-| Partner app | `C:/Users/DELL/Desktop/Burgonomics/burgonomics-partner` | `09fe39b` | 26 |
+| Root (Functions/config) | `<repo>` | `4be553b` | 34 |
+| Customer app | `burgonomics-foundation-core` | `c946aa1` | 57 |
+| Partner app | `burgonomics-partner` | `09fe39b` | 26 |
 
 Dirty and untracked files include work from earlier teams. They are FOREIGN until
 claimed. Never reset, checkout, clean, stash, or reformat them.

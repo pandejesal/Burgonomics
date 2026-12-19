@@ -1,7 +1,7 @@
 === RED control: pristine ea1bc3f + only the 6 bundle test files (no production changes) ===
 command: npx vitest run --no-file-parallelism <6 bundle test files>
 
- RUN  v5.0.1 C:/Users/DELL/AppData/Local/Temp/opencode/lane03-red-ea1bc3f
+ RUN  v5.0.1 %USERPROFILE%/AppData/Local/Temp/opencode/lane03-red-ea1bc3f
 
  G¥» src/features/menu/components/MenuProductCard.test.tsx (17 tests | 9 failed) 1119ms
    G¥» B04: MenuProductCard touch floors, roles and reflow tokens (9)

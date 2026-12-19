@@ -1,7 +1,7 @@
 === lane-03 isolated gate @ ea1bc3f + 15-path overlay ===
 command: npx vitest run --no-file-parallelism <6 bundle test files> src/features/menu
 
- RUN  v5.0.1 C:/Users/DELL/AppData/Local/Temp/opencode/lane03-gate-ea1bc3f
+ RUN  v5.0.1 %USERPROFILE%/AppData/Local/Temp/opencode/lane03-gate-ea1bc3f
 
 
  Test Files  12 passed (12)

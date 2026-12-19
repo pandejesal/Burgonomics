@@ -1,4 +1,4 @@
-You are an independent, read-only code reviewer. Repo: C:\Users\DELL\Desktop\Burgonomics.
+You are an independent, read-only code reviewer. Repo: <repo>.
 
 Review local commit `20c4600` (parent `636b90d`), the lane-04 dispatch teardown packet. It claims:
 - teardown atomically retires the active provider binding into bounded `dispatchReleasedBindings` history and nulls the live provider fields;

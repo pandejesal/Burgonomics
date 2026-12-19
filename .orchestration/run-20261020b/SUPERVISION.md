@@ -33,7 +33,7 @@ Read CONTRACT.md and the latest coordination decisions before the first pass.
   `.orchestration/run-20261020b/supervisor-a.md`.
 - Supervisor B (requested GLM; either permitted free model): lanes 07-12. Report only in
   `.orchestration/run-20261020b/supervisor-b.md`.
-- Registry: `C:/Users/DELL/AppData/Local/Temp/opencode/fresh-run-2-20261020.json`.
+- Registry: `%USERPROFILE%/AppData/Local/Temp/opencode/fresh-run-2-20261020.json`.
 
 Use actual current worker state, model, latest error/checkpoint, review verdicts,
 committed SHAs and gate artifacts. Timestamp reports in ISO UTC. Never treat a

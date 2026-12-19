@@ -78,7 +78,7 @@ async (page) => {
           };
         }, { fontPercent }));
         await target.screenshot({
-          path: `C:/Users/DELL/Desktop/Burgonomics/stages/08_menu/output/martinoz-reference-20261029/text-resize-r3-${fontPercent}-${width}.png`,
+          path: `stages/08_menu/output/martinoz-reference-20261029/text-resize-r3-${fontPercent}-${width}.png`,
         });
       }
     } finally {

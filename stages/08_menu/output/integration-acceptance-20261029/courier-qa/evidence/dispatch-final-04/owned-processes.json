@@ -12,10 +12,10 @@
   },
   "javaCommand": [
     "C:\\Program Files\\Android\\Android Studio\\jbr\\bin\\java.exe",
-    "-Djava.io.tmpdir=C:\\Users\\DELL\\Desktop\\Burgonomics\\stages\\08_menu\\output\\integration-acceptance-20261029\\courier-qa\\runtime",
-    "-Duser.home=C:\\Users\\DELL\\Desktop\\Burgonomics\\stages\\08_menu\\output\\integration-acceptance-20261029\\courier-qa\\runtime",
+    "-Djava.io.tmpdir=stages\\08_menu\\output\\integration-acceptance-20261029\\courier-qa\\runtime",
+    "-Duser.home=stages\\08_menu\\output\\integration-acceptance-20261029\\courier-qa\\runtime",
     "-jar",
-    "C:\\Users\\DELL\\.cache\\firebase\\emulators\\cloud-firestore-emulator-v1.22.0.jar",
+    "%USERPROFILE%\\.cache\\firebase\\emulators\\cloud-firestore-emulator-v1.22.0.jar",
     "--host",
     "127.0.0.1",
     "--port",

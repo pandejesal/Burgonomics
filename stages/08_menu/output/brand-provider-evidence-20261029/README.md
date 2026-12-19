@@ -8,7 +8,7 @@ brand/content evidence from app tests and from merchant/provider acceptance.
 - Owner-supplied `Burgonomics Franchise PPT (6).pdf`, 21 image-based slides,
   SHA-256 `5cc429e1465fbe9b9a2cc41c4e2a8c2735f8ff53a3403b4b0ce8c397448cf528`.
 - Owner-designated website source, read-only:
-  `C:\Users\DELL\Desktop\BURGONOMICS WEBSITE\burgonomics final ebsite - Copy`.
+  `<repo> WEBSITE\burgonomics final ebsite - Copy`.
 - Public `https://burgonomics.com/` and its Locations page, checked separately
   from the local snapshot. Website announcements do not establish orderability.
 - Existing approved provider contracts and the exact isolated backend candidate,

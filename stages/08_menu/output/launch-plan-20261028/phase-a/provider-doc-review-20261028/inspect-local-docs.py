@@ -10,13 +10,13 @@ from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 HERE = Path(__file__).resolve().parent
-TEMP = Path(r"C:\Users\DELL\AppData\Local\Temp\opencode")
+TEMP = Path(r"%USERPROFILE%\AppData\Local\Temp\opencode")
 INPUTS = [
-    ("Petpooja", Path(r"C:\Users\DELL\Desktop\PETPOOJA API Docs.txt"), "ff6abc5801ed836eb45f2d7f35f4a7dd5bd6fd4407ebb0f6430001f5216e20ea"),
-    ("Borzo", Path(r"C:\Users\DELL\Desktop\Borzo API Docs.txt"), "c74fbe21023c80932a80c0b9d67a6b8049ad77eaf4d491c670219cf37a8bbd78"),
+    ("Petpooja", Path(r"%USERPROFILE%\Desktop\PETPOOJA API Docs.txt"), "ff6abc5801ed836eb45f2d7f35f4a7dd5bd6fd4407ebb0f6430001f5216e20ea"),
+    ("Borzo", Path(r"%USERPROFILE%\Desktop\Borzo API Docs.txt"), "c74fbe21023c80932a80c0b9d67a6b8049ad77eaf4d491c670219cf37a8bbd78"),
 ]
 EXCLUDED_INPUTS = [{
-    "provider": "Shadowfax", "source": r"C:\Users\DELL\Desktop\ShadowFax API Docs.txt",
+    "provider": "Shadowfax", "source": r"%USERPROFILE%\Desktop\ShadowFax API Docs.txt",
     "status": "Rejected by user: wrong documentation; correct replacement pending",
     "usedForContract": False, "contentReadByThisHelper": False,
     "scope": "Earlier size/hash inventory is not approval; do not read, copy, summarize or implement this document",

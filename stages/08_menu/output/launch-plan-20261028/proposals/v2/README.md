@@ -6,6 +6,12 @@ The missing-state expansion contains **38 states in both themes: 76 state images
 
 ## Start here
 
+> **Local-path note (added 2026-12-19).** `ALL-IMAGES.pdf` is a rendered binary artifact; its
+> embedded hyperlink annotations still point at the build machine's absolute checkout
+> (`file:///…` URIs). They are historical/local metadata, not instructions and not a supported
+> location. The Markdown/HTML sources beside it are the reviewable record; use repo-relative
+> paths from this repository.
+
 - [Team-review index: every board and full-resolution image](REVIEW-r1.md)
 - [Single internal-review ZIP](burgonomics-proposed-v2-r1.zip) — generated only after the artifact checks succeed; contains the current images, index, disconnected preview and six local assets, not repository/account metadata
 - [Coverage and exact feedback checklist](COVERAGE.md)

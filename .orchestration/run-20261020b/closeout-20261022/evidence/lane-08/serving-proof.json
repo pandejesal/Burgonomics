@@ -1,5 +1,5 @@
 {
-  "source": "runtime opencode session DB, read-only (file:C:/Users/DELL/.local/share/opencode/opencode.db?mode=ro, table session_message)",
+  "source": "runtime opencode session DB, read-only (file:%USERPROFILE%/.local/share/opencode/opencode.db?mode=ro, table session_message)",
   "captured_at_utc": "2026-10-22T01:47:00Z",
   "note": "Pins/manifest declarations are not proof; these are the persisted assistant rows actually written by each child.",
   "children": [

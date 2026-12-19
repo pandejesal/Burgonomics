@@ -1,7 +1,7 @@
 {
   "checkedAt": "2026-10-28T11:10:12+05:30",
   "command": "python -B stages/08_menu/output/launch-plan-review-20261028/validate-review.py",
-  "cwd": "C:\\Users\\DELL\\Desktop\\Burgonomics",
+  "cwd": "<repo>",
   "scope": "planning/source/artifact identity only; not application tests/builds/security/native/provider/store acceptance",
   "markdownFiles": 30,
   "localLinks": 117,

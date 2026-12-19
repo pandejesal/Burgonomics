@@ -5,7 +5,7 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const ROOT = "C:/Users/DELL/Desktop/Burgonomics";
+const ROOT = "<repo>";
 const OUT = path.join(ROOT, ".orchestration/run-20261020b/closeout-20261022");
 
 const scope = {

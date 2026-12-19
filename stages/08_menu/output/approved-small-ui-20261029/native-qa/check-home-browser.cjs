@@ -1,5 +1,5 @@
 // Bounded pre-native regression, not physical-phone or integration acceptance.
-const { chromium } = require(String.raw`C:\Users\DELL\AppData\Local\BurgonomicsDevTools\playwright-mcp-0.0.83\node_modules\playwright`);
+const { chromium } = require(String.raw`%USERPROFILE%\AppData\Local\BurgonomicsDevTools\playwright-mcp-0.0.83\node_modules\playwright`);
 const fs = require("node:fs/promises");
 const path = require("node:path");
 (async () => {

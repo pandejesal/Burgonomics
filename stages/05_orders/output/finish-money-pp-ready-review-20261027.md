@@ -35,4 +35,4 @@ Money files touched: `functions/src/modules/payments/{webhookHandler.ts,razorpay
 - The 1 skipped test file / 2 skipped tests are pre-existing skips (not mine) — untouched.
 - One pre-existing red surfaced in isolation (`petpooja.kot-ambiguity.stress.test.ts` K2 dead-letter FCM spy: fcmClient's test-env early return skipped `messaging.send`) — fixed by exercising the real send seam in that test only (env-scoped NODE_ENV/VITEST clear, restored in finally); source fcmClient untouched. Full suite re-verified green afterwards.
 - `resolveTrustedProductSnapshots` failures during snapshot reads park the order honestly (BLOCKED_CONFIGURATION); no synthetic catalogue invention.
-- All logs preserved under `C:\Users\DELL\AppData\Local\Temp\opencode\polish-current\finish-money-implementation\` (incl. both phase logs of the earlier PP work: `petpooja-3way\full-vitest-run1/run2.txt`).
+- All logs preserved under `%USERPROFILE%\AppData\Local\Temp\opencode\polish-current\finish-money-implementation\` (incl. both phase logs of the earlier PP work: `petpooja-3way\full-vitest-run1/run2.txt`).

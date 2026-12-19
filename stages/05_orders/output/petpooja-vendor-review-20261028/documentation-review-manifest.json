@@ -11,32 +11,32 @@
   },
   "sources": [
     {
-      "path": "C:\\Users\\DELL\\Downloads\\API Guide for Placing Orders on Petpooja POS.pdf",
+      "path": "%USERPROFILE%\\Downloads\\API Guide for Placing Orders on Petpooja POS.pdf",
       "sha256": "b6a59c830185f33e93ab0c405a727ca2bc7dc23d3426ab50ac2fe873f776f247",
       "bytes": 282351
     },
     {
-      "path": "C:\\Users\\DELL\\Downloads\\Petpooja Sandbox Guide for Integration Testing.pdf",
+      "path": "%USERPROFILE%\\Downloads\\Petpooja Sandbox Guide for Integration Testing.pdf",
       "sha256": "df1380f47ec6f9cf49f5c657c074a2491a68ce71c0571e09eeec1733500a6858",
       "bytes": 289942
     },
     {
-      "path": "C:\\Users\\DELL\\Downloads\\commented payload.txt",
+      "path": "%USERPROFILE%\\Downloads\\commented payload.txt",
       "sha256": "4af49d4f6f4313bf71234579aaa0b41b9364a58946ea03597062e28c621144e2",
       "bytes": 9379
     },
     {
-      "path": "C:\\Users\\DELL\\AppData\\Local\\Temp\\opencode\\petpooja-docs-20261028\\apiary-live.html",
+      "path": "%USERPROFILE%\\AppData\\Local\\Temp\\opencode\\petpooja-docs-20261028\\apiary-live.html",
       "sha256": "86c430f6e02611dbcd02d819ba9072e151e2ca30383854a5cb531db2e281ac0a",
       "bytes": 5724
     },
     {
-      "path": "C:\\Users\\DELL\\AppData\\Local\\Temp\\opencode\\petpooja-docs-20261028\\apiary-ssr.js",
+      "path": "%USERPROFILE%\\AppData\\Local\\Temp\\opencode\\petpooja-docs-20261028\\apiary-ssr.js",
       "sha256": "6d125c86fad74f67bd669f7ebc9074992021f8adfdd8d263c7a7c70fc1e23905",
       "bytes": 958532
     },
     {
-      "path": "C:\\Users\\DELL\\AppData\\Local\\Temp\\opencode\\petpooja-docs-20261028\\apiary-state.json",
+      "path": "%USERPROFILE%\\AppData\\Local\\Temp\\opencode\\petpooja-docs-20261028\\apiary-state.json",
       "sha256": "5fe709ca9f979c02b666ca426ca619b193ef27a3dd900ce1f6f5418df00adf69",
       "bytes": 4513148
     }
@@ -121,12 +121,12 @@
     }
   ],
   "originalDesktopDraft": {
-    "path": "C:\\Users\\DELL\\Desktop\\PETPOOJA_REPLY_DRAFT_20261028.md",
+    "path": "%USERPROFILE%\\Desktop\\PETPOOJA_REPLY_DRAFT_20261028.md",
     "sha256": "ef06b0bb54b5f14771997239b94f6b9e9fadcfa2f5869cccf1f112baa7ee6f48",
     "preserved": true
   },
   "revisedDesktopDraft": {
-    "path": "C:\\Users\\DELL\\Desktop\\PETPOOJA_REPLY_DRAFT_20261028_DOC_REVIEWED.md",
+    "path": "%USERPROFILE%\\Desktop\\PETPOOJA_REPLY_DRAFT_20261028_DOC_REVIEWED.md",
     "sha256": "0e4990e0669abc1791744e9cce0b685a3fbbc128cbfb13de1b202d36ce9b8229",
     "sent": false
   },

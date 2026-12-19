@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 
 
-ROOT = Path(r"C:\Users\DELL\Desktop\Burgonomics")
+ROOT = Path(r"<repo>")
 OUTPUT = Path(__file__).resolve().parent
 TREES = {
     "delivery": ROOT / ".swarm-worktrees/delivery-launch-ui-20261028",

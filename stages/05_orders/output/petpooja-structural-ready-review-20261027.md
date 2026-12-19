@@ -157,7 +157,7 @@ Full functions gate (this workstream owns the slot):
   file (`config.mock.paymentGateway = false; razorpay.keyId ...` assertion, another
   owner's uncommitted work, not my files) — non-deterministic, NOT asserted as green on run 1.
 - Run 2 (immediately after, full): **1303 passed / 0 failed / 2 skipped, exit 0**
-  (raw log: `C:\Users\DELL\AppData\Local\Temp\opencode\petpooja-3way\full-vitest-run2.txt`).
+  (raw log: `%USERPROFILE%\AppData\Local\Temp\opencode\petpooja-3way\full-vitest-run2.txt`).
 
 Compiles/builds: `npx --no-install tsc --noEmit` exit 0; `npm run build` exit 0.
 History baseline (1283 pass) invalidated by all lanes' changes as instructed; no reuse.

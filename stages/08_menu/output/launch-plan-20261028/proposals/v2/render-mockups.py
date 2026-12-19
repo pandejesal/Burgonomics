@@ -21,7 +21,7 @@ from PIL import Image, ImageChops, ImageDraw, ImageFont
 from playwright.sync_api import sync_playwright
 
 HERE = Path(__file__).resolve().parent
-TEMP = Path(r"C:\Users\DELL\AppData\Local\Temp\opencode")
+TEMP = Path(r"%USERPROFILE%\AppData\Local\Temp\opencode")
 SOURCES = ["preview.html", "catalog.js", "mockups.css", "mockups.js", "render-mockups.py", "prepare-inputs.py",
            "DESIGN.md", "COVERAGE.md", "brand-spec.md", "asset-manifest.json", "input-snapshot.json"]
 EXTRAS = [

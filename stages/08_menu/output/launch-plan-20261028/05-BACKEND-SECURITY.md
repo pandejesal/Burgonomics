@@ -1,6 +1,6 @@
 # 05 — Backend/security repair and provider acceptance
 
-**Proposed repair plan, not security clearance.** No rule was authored, exploit executed, provider called or test suite run here. Root repository: `C:\Users\DELL\Desktop\Burgonomics`; `functions` is a package in it, not a fourth independent Git repository. Baseline **G-ROOT**, and relevant app groups for client integration. [01's contract](01-DECISIONS-AND-OWNERSHIP.md) applies to every package; commands are in [09](09-ACCEPTANCE-MATRIX.md).
+**Proposed repair plan, not security clearance.** No rule was authored, exploit executed, provider called or test suite run here. Root repository: `<repo>`; `functions` is a package in it, not a fourth independent Git repository. Baseline **G-ROOT**, and relevant app groups for client integration. [01's contract](01-DECISIONS-AND-OWNERSHIP.md) applies to every package; commands are in [09](09-ACCEPTANCE-MATRIX.md).
 
 ## Priority and scope of proof
 

@@ -62,7 +62,7 @@ Public availability cannot be guaranteed: store review/account eligibility and p
 
 ## Petpooja email evidence supplied in this session
 
-Source: `C:\Users\DELL\Desktop\ALL PETPOOJA EMAILS.txt`, 282 lines, reviewed through a credential/contact-redacted view. The plain-text export contains login credentials; none are reproduced here. Attachments are mentioned but their contents are not embedded in this file. Sender identity and delivery have not been independently authenticated.
+Source: `%USERPROFILE%\Desktop\ALL PETPOOJA EMAILS.txt`, 282 lines, reviewed through a credential/contact-redacted view. The plain-text export contains login credentials; none are reproduced here. Attachments are mentioned but their contents are not embedded in this file. Sender identity and delivery have not been independently authenticated.
 
 - **5 October:** Petpooja supplies staging portal access and the outlet mapping code; requires five scenarios (items, add-ons, variations, discount, add-on plus variation, each with tax), vendor review, then production details. Sandbox whitelisting is confirmed in the later 13 October response; that is dated evidence, not current connectivity.
 - **24 October:** our outbound message reports five successful relays and claims callback readiness. These are our claims, not Petpooja's approval.

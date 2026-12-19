@@ -20,7 +20,7 @@ and the requested automatic quota threshold policy has no verified telemetry.
 | Mobile MCP 1.0.14 | Connected, 33 tools; discovery returned one local Android device, without operating it |
 
 All five original servers remain connected. The final status query used explicit
-`location[directory]=C:\Users\DELL\Desktop\Burgonomics` and showed seven connected,
+`location[directory]=<repo>` and showed seven connected,
 one awaiting authentication. GitHub sign-in must run in the visible `/mcps` UI;
 no hidden background OAuth flow was started. Crashlytics SDK/report integration,
 application E2E workflows and device UI actions are not proved by connectivity.
@@ -28,7 +28,7 @@ application E2E workflows and device UI actions are not proved by connectivity.
 ## Local verification
 
 ```text
-node --test C:\Users\DELL\AppData\Local\Temp\opencode\burgonomics-dev-toolkit-20261027\verify-toolkit.test.cjs
+node --test %USERPROFILE%\AppData\Local\Temp\opencode\burgonomics-dev-toolkit-20261027\verify-toolkit.test.cjs
 10 passed / 0 failed / 0 skipped; exit 0
 ```
 
@@ -46,7 +46,7 @@ No app TypeScript/Vitest/build gate was claimed for this config/reference-only
 extension. No code was committed, pushed, deployed or merged.
 
 Backup immediately before this extension:
-`C:\Users\DELL\AppData\Local\Temp\opencode\burgonomics-dev-toolkit-20261027\opencode.project.before-four-extras.jsonc`
+`%USERPROFILE%\AppData\Local\Temp\opencode\burgonomics-dev-toolkit-20261027\opencode.project.before-four-extras.jsonc`
 
 SHA-256: `1847349236E147D70B866609DFF1D19A5AC8EE6FD17A370444E93C0D14061323`.
 The earlier backup and all previously downloaded repositories/docs were preserved.

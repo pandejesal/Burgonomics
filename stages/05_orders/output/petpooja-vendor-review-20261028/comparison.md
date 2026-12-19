@@ -9,9 +9,9 @@
 
 ## Scope and evidence
 
-- Input attachment: `C:\Users\DELL\Downloads\commented payload.txt`, SHA-256
+- Input attachment: `%USERPROFILE%\Downloads\commented payload.txt`, SHA-256
   `4af49d4f6f4313bf71234579aaa0b41b9364a58946ea03597062e28c621144e2`.
-- Context: user-provided `C:\Users\DELL\Desktop\PETPOOJA NEW EMAIL.txt`; Petpooja's
+- Context: user-provided `%USERPROFILE%\Desktop\PETPOOJA NEW EMAIL.txt`; Petpooja's
   reply identifies structural issues and requests the same five sandbox cases again.
 - Owned candidate: `.swarm-worktrees/petpooja-vendor-contract-20261028`, based on
   the clean approved backend `c26effe`. The dirty root checkout and the original

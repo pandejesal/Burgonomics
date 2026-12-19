@@ -22,8 +22,8 @@
     "debuggable": true,
     "signatureVerified": true
   },
-  "candidatePath": "C:\\Users\\DELL\\Desktop\\Burgonomics\\.swarm-worktrees\\delivery-launch-ui-20261028\\android\\app\\build\\outputs\\apk\\debug\\app-debug.apk",
-  "mobileWebDir": "C:\\Users\\DELL\\Desktop\\Burgonomics\\.swarm-worktrees\\delivery-launch-ui-20261028\\dist\\mobile",
+  "candidatePath": ".swarm-worktrees\\delivery-launch-ui-20261028\\android\\app\\build\\outputs\\apk\\debug\\app-debug.apk",
+  "mobileWebDir": ".swarm-worktrees\\delivery-launch-ui-20261028\\dist\\mobile",
   "bundledWebFilesCompared": 179,
   "hostedAssociationFilesNotBundled": [
     ".well-known/apple-app-site-association",
@@ -57,7 +57,7 @@
     "QA overlay prevents native Firebase initialization; it is not a release configuration."
   ],
   "verifiedAt": "2026-10-29T23:27:50.321869+00:00",
-  "stagedApk": "C:\\Users\\DELL\\Desktop\\Burgonomics\\stages\\08_menu\\output\\approved-small-ui-20261029\\followup\\final-trim\\burgonomics-delivery-final-trim-debug.apk",
+  "stagedApk": "stages\\08_menu\\output\\approved-small-ui-20261029\\followup\\final-trim\\burgonomics-delivery-final-trim-debug.apk",
   "stagedSha256": "78fcda40841eb6ddb778af05f910a0aeeb065e31e0529a51f77333c9b1b9ae66",
   "compiledRemovedCopyAbsent": {
     "Prices locked for this order": true,
@@ -69,7 +69,7 @@
     "Resume branch rotation": true
   },
   "compiledJsFilesChecked": 73,
-  "sourceManifest": "C:\\Users\\DELL\\Desktop\\Burgonomics\\stages\\08_menu\\output\\integration-acceptance-20261029\\delivery-source-final-trim-post-build.json",
+  "sourceManifest": "stages\\08_menu\\output\\integration-acceptance-20261029\\delivery-source-final-trim-post-build.json",
   "sourceManifestSha256": "13d673da01975b26a30fc0c3a5a954c3f1f61ffe5f18758fe4879463befd89dd",
   "capturedInputs": 627,
   "sourceUnchanged": true,

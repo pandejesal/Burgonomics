@@ -41,7 +41,7 @@ have documented startup/catalog timeout allowances. Final connections succeeded.
 Executed:
 
 ```text
-node --test C:\Users\DELL\AppData\Local\Temp\opencode\burgonomics-dev-toolkit-20261027\verify-toolkit.test.cjs
+node --test %USERPROFILE%\AppData\Local\Temp\opencode\burgonomics-dev-toolkit-20261027\verify-toolkit.test.cjs
 7 passed / 0 failed / 0 skipped; exit 0
 ```
 

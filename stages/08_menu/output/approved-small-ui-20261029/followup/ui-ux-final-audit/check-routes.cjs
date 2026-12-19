@@ -1,6 +1,6 @@
 // Bounded Delivery UI audit: real app, read-only public store data, isolated
 // guest browser state. No auth, payment, provider writes or phone interaction.
-const { chromium } = require(String.raw`C:\Users\DELL\AppData\Local\BurgonomicsDevTools\playwright-mcp-0.0.83\node_modules\playwright`);
+const { chromium } = require(String.raw`%USERPROFILE%\AppData\Local\BurgonomicsDevTools\playwright-mcp-0.0.83\node_modules\playwright`);
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const base = 'http://127.0.0.1:48176';

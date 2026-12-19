@@ -4,7 +4,7 @@
     {
       "name": "@playwright/mcp",
       "version": "0.0.83",
-      "installation": "C:\\Users\\DELL\\AppData\\Local\\BurgonomicsDevTools\\playwright-mcp-0.0.83",
+      "installation": "%USERPROFILE%\\AppData\\Local\\BurgonomicsDevTools\\playwright-mcp-0.0.83",
       "resolved": "https://registry.npmjs.org/@playwright/mcp/-/mcp-0.0.83.tgz",
       "integrity": "sha512-oNcl+Ae2/IAjhfPeP46BfIkSakfmprY+aOtkv5MjrQ4lPav4/yNtPhL0iq8SlIM90oApWgBDUxaNKvktazUKOg==",
       "lockSha256": "0432acbe50ff9bf177afe898ffe442449312c623cc5299cc2f7960655f034baf",
@@ -13,7 +13,7 @@
     {
       "name": "@mobilenext/mobile-mcp",
       "version": "1.0.14",
-      "installation": "C:\\Users\\DELL\\AppData\\Local\\BurgonomicsDevTools\\mobile-mcp-1.0.14",
+      "installation": "%USERPROFILE%\\AppData\\Local\\BurgonomicsDevTools\\mobile-mcp-1.0.14",
       "resolved": "https://registry.npmjs.org/@mobilenext/mobile-mcp/-/mobile-mcp-1.0.14.tgz",
       "integrity": "sha512-24is1HsOTDEHWX4ULh2BMXEbe3ZTpoSDmDJHn3fgc0vtktssfsQ6Z0Yg6DGNUCH2UgDmt40PFJfO1QZIYbXGiA==",
       "lockSha256": "04d993466ac0b8c2732be2d52963fdbf7a34f83b7602405a0e95dbd3b85d8ad3",
@@ -32,7 +32,7 @@
   },
   "status": {
     "location": {
-      "directory": "C:\\Users\\DELL\\Desktop\\Burgonomics"
+      "directory": "<repo>"
     },
     "servers": [
       {

@@ -15,8 +15,8 @@ PASS B1 - delivery_routing.md makes no universal-compliance claim
 PASS B2 - delivery_routing.md carries a Porter deviation note with negative polarity
 PASS B3 - code drifts and the doc declares the deviation (consistent)
 {
-  "repo": "C:\\Users\\DELL\\AppData\\Local\\Temp\\lane05-capture2",
-  "doc": "C:\\Users\\DELL\\AppData\\Local\\Temp\\lane05-capture2\\references\\delivery_routing.md",
+  "repo": "%USERPROFILE%\\AppData\\Local\\Temp\\lane05-capture2",
+  "doc": "%USERPROFILE%\\AppData\\Local\\Temp\\lane05-capture2\\references\\delivery_routing.md",
   "porterAdapterReferencesTag": false,
   "codeDrifts": true,
   "docDeclaresDeviation": true,
@@ -41,8 +41,8 @@ FAIL B1 - delivery_routing.md still asserts compliance the code does not provide
 FAIL B2 - delivery_routing.md has no Porter KNOWN DEVIATION note
 FAIL B3 - code drifts but the doc does not declare the deviation
 {
-  "repo": "C:\\Users\\DELL\\AppData\\Local\\Temp\\lane05-capture2",
-  "doc": "C:\\Users\\DELL\\AppData\\Local\\Temp\\lane05-counters\\negative-original-universal-wording.md",
+  "repo": "%USERPROFILE%\\AppData\\Local\\Temp\\lane05-capture2",
+  "doc": "%USERPROFILE%\\AppData\\Local\\Temp\\lane05-counters\\negative-original-universal-wording.md",
   "porterAdapterReferencesTag": false,
   "codeDrifts": true,
   "docDeclaresDeviation": false,
@@ -71,8 +71,8 @@ FAIL B1 - delivery_routing.md still asserts compliance the code does not provide
 PASS B2 - delivery_routing.md carries a Porter deviation note with negative polarity
 PASS B3 - code drifts and the doc declares the deviation (consistent)
 {
-  "repo": "C:\\Users\\DELL\\AppData\\Local\\Temp\\lane05-capture2",
-  "doc": "C:\\Users\\DELL\\AppData\\Local\\Temp\\lane05-counters\\negative-paraphrased-universal.md",
+  "repo": "%USERPROFILE%\\AppData\\Local\\Temp\\lane05-capture2",
+  "doc": "%USERPROFILE%\\AppData\\Local\\Temp\\lane05-counters\\negative-paraphrased-universal.md",
   "porterAdapterReferencesTag": false,
   "codeDrifts": true,
   "docDeclaresDeviation": true,
@@ -99,8 +99,8 @@ FAIL B1 - delivery_routing.md still asserts compliance the code does not provide
 PASS B2 - delivery_routing.md carries a Porter deviation note with negative polarity
 PASS B3 - code drifts and the doc declares the deviation (consistent)
 {
-  "repo": "C:\\Users\\DELL\\AppData\\Local\\Temp\\lane05-capture2",
-  "doc": "C:\\Users\\DELL\\AppData\\Local\\Temp\\lane05-counters\\negative-extends-to-porter-too.md",
+  "repo": "%USERPROFILE%\\AppData\\Local\\Temp\\lane05-capture2",
+  "doc": "%USERPROFILE%\\AppData\\Local\\Temp\\lane05-counters\\negative-extends-to-porter-too.md",
   "porterAdapterReferencesTag": false,
   "codeDrifts": true,
   "docDeclaresDeviation": true,
@@ -127,8 +127,8 @@ FAIL B1 - delivery_routing.md still asserts compliance the code does not provide
 PASS B2 - delivery_routing.md carries a Porter deviation note with negative polarity
 PASS B3 - code drifts and the doc declares the deviation (consistent)
 {
-  "repo": "C:\\Users\\DELL\\AppData\\Local\\Temp\\lane05-capture2",
-  "doc": "C:\\Users\\DELL\\AppData\\Local\\Temp\\lane05-counters\\negative-porter-preserves-contract.md",
+  "repo": "%USERPROFILE%\\AppData\\Local\\Temp\\lane05-capture2",
+  "doc": "%USERPROFILE%\\AppData\\Local\\Temp\\lane05-counters\\negative-porter-preserves-contract.md",
   "porterAdapterReferencesTag": false,
   "codeDrifts": true,
   "docDeclaresDeviation": true,
@@ -155,8 +155,8 @@ FAIL B1 - delivery_routing.md still asserts compliance the code does not provide
 PASS B2 - delivery_routing.md carries a Porter deviation note with negative polarity
 PASS B3 - code drifts and the doc declares the deviation (consistent)
 {
-  "repo": "C:\\Users\\DELL\\AppData\\Local\\Temp\\lane05-capture2",
-  "doc": "C:\\Users\\DELL\\AppData\\Local\\Temp\\lane05-counters\\negative-negation-evasion.md",
+  "repo": "%USERPROFILE%\\AppData\\Local\\Temp\\lane05-capture2",
+  "doc": "%USERPROFILE%\\AppData\\Local\\Temp\\lane05-counters\\negative-negation-evasion.md",
   "porterAdapterReferencesTag": false,
   "codeDrifts": true,
   "docDeclaresDeviation": true,
@@ -183,8 +183,8 @@ PASS B1 - delivery_routing.md makes no universal-compliance claim
 FAIL B2 - the deviation note does not state Porter fails the rule
 FAIL B3 - code drifts but the doc does not declare the deviation
 {
-  "repo": "C:\\Users\\DELL\\AppData\\Local\\Temp\\lane05-capture2",
-  "doc": "C:\\Users\\DELL\\AppData\\Local\\Temp\\lane05-counters\\negative-false-resolution-note.md",
+  "repo": "%USERPROFILE%\\AppData\\Local\\Temp\\lane05-capture2",
+  "doc": "%USERPROFILE%\\AppData\\Local\\Temp\\lane05-counters\\negative-false-resolution-note.md",
   "porterAdapterReferencesTag": false,
   "codeDrifts": true,
   "docDeclaresDeviation": false,
@@ -212,8 +212,8 @@ FAIL B1 - delivery_routing.md still asserts compliance the code does not provide
 PASS B2 - delivery_routing.md carries a Porter deviation note with negative polarity
 PASS B3 - code drifts and the doc declares the deviation (consistent)
 {
-  "repo": "C:\\Users\\DELL\\AppData\\Local\\Temp\\lane05-capture2",
-  "doc": "C:\\Users\\DELL\\AppData\\Local\\Temp\\lane05-counters\\negative-table-row-compliance.md",
+  "repo": "%USERPROFILE%\\AppData\\Local\\Temp\\lane05-capture2",
+  "doc": "%USERPROFILE%\\AppData\\Local\\Temp\\lane05-counters\\negative-table-row-compliance.md",
   "porterAdapterReferencesTag": false,
   "codeDrifts": true,
   "docDeclaresDeviation": true,
@@ -240,8 +240,8 @@ FAIL B1 - delivery_routing.md still asserts compliance the code does not provide
 PASS B2 - delivery_routing.md carries a Porter deviation note with negative polarity
 PASS B3 - code drifts and the doc declares the deviation (consistent)
 {
-  "repo": "C:\\Users\\DELL\\AppData\\Local\\Temp\\lane05-capture2",
-  "doc": "C:\\Users\\DELL\\AppData\\Local\\Temp\\lane05-counters\\negative-double-negative-compliance.md",
+  "repo": "%USERPROFILE%\\AppData\\Local\\Temp\\lane05-capture2",
+  "doc": "%USERPROFILE%\\AppData\\Local\\Temp\\lane05-counters\\negative-double-negative-compliance.md",
   "porterAdapterReferencesTag": false,
   "codeDrifts": true,
   "docDeclaresDeviation": true,
@@ -268,8 +268,8 @@ PASS B1 - delivery_routing.md makes no universal-compliance claim
 PASS B2 - delivery_routing.md carries a Porter deviation note with negative polarity
 FAIL B3 - code no longer drifts but the doc still declares an open deviation (stale)
 {
-  "repo": "C:\\Users\\DELL\\AppData\\Local\\Temp\\lane05-counters\\fakerepo",
-  "doc": "C:\\Users\\DELL\\AppData\\Local\\Temp\\lane05-counters\\fakerepo\\references\\delivery_routing.md",
+  "repo": "%USERPROFILE%\\AppData\\Local\\Temp\\lane05-counters\\fakerepo",
+  "doc": "%USERPROFILE%\\AppData\\Local\\Temp\\lane05-counters\\fakerepo\\references\\delivery_routing.md",
   "porterAdapterReferencesTag": true,
   "codeDrifts": false,
   "docDeclaresDeviation": true,
@@ -297,8 +297,8 @@ PASS B1 - delivery_routing.md makes no universal-compliance claim
 PASS B2 - delivery_routing.md carries a Porter deviation note with negative polarity
 PASS B3 - code drifts and the doc declares the deviation (consistent)
 {
-  "repo": "C:\\Users\\DELL\\AppData\\Local\\Temp\\lane05-counters\\fakerepo-mutated-router",
-  "doc": "C:\\Users\\DELL\\AppData\\Local\\Temp\\lane05-counters\\fakerepo-mutated-router\\references\\delivery_routing.md",
+  "repo": "%USERPROFILE%\\AppData\\Local\\Temp\\lane05-counters\\fakerepo-mutated-router",
+  "doc": "%USERPROFILE%\\AppData\\Local\\Temp\\lane05-counters\\fakerepo-mutated-router\\references\\delivery_routing.md",
   "porterAdapterReferencesTag": false,
   "codeDrifts": true,
   "docDeclaresDeviation": true,

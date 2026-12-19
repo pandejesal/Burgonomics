@@ -1,6 +1,6 @@
 # 04 — Partner: focused operational polish
 
-**PROPOSED DESIGN / IMPLEMENTATION CONTRACT.** No Partner redesign or operational acceptance is approved by this packet. Repository: `C:\Users\DELL\Desktop\Burgonomics\burgonomics-partner`, fingerprint **G-PARTNER**. Common worktree/owner/gate/recovery rules are in [01](01-DECISIONS-AND-OWNERSHIP.md). Changed tests and additional source must join the manifest before execution; no new-source release artifacts exist.
+**PROPOSED DESIGN / IMPLEMENTATION CONTRACT.** No Partner redesign or operational acceptance is approved by this packet. Repository: `burgonomics-partner`, fingerprint **G-PARTNER**. Common worktree/owner/gate/recovery rules are in [01](01-DECISIONS-AND-OWNERSHIP.md). Changed tests and additional source must join the manifest before execution; no new-source release artifacts exist.
 
 ## Design direction and key paths
 

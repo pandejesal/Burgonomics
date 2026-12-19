@@ -14,7 +14,7 @@ usage endpoint, speculative quota estimate or replay of an in-flight call.
 ## Verification
 
 Isolated source/worktree:
-`C:\Users\DELL\Desktop\Burgonomics\.swarm-worktrees\chatgpt-autoquota-20261027`.
+`.swarm-worktrees\chatgpt-autoquota-20261027`.
 
 ```text
 npx tsc --noEmit                                      exit 0
@@ -31,7 +31,7 @@ Synthetic below-threshold tests call the supported credential activation adapter
 No real account was intentionally exhausted to force a threshold crossing.
 
 Runtime 1.0.1:
-`C:\Users\DELL\AppData\Local\BurgonomicsDevTools\chatgpt-autoquota-1.0.1`.
+`%USERPROFILE%\AppData\Local\BurgonomicsDevTools\chatgpt-autoquota-1.0.1`.
 Type-only SDK dependency is pinned to installed OpenCode 2.1.2; compiled runtime
 has no npm imports. Existing app dependencies/source and all eight MCP server
 definitions are unchanged. The old model-fallback plugin stays disabled.
@@ -91,7 +91,7 @@ https://opencode.ai/v2/docs/plugins, plus the installed 2.1.2 SDK declarations.
 - No app deployment, payment/POS/delivery action, GitHub write, commit or push.
 
 Backup before the account plugin:
-`C:\Users\DELL\AppData\Local\Temp\opencode\chatgpt-autoquota-20261027\opencode.project.before-autoquota.jsonc`.
+`%USERPROFILE%\AppData\Local\Temp\opencode\chatgpt-autoquota-20261027\opencode.project.before-autoquota.jsonc`.
 Disabling/removing the single project adapter stops this automation; it does not
 log out accounts, change models, or remove the MCP setup.
 

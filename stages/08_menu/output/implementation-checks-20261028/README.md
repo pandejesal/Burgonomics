@@ -11,7 +11,7 @@ approval for a compatible debug app update is recorded below.
 ### Owner brand content and providers — later intake
 
 - The owner supplied `Burgonomics Franchise PPT (6).pdf` and designated
-  `C:\Users\DELL\Desktop\BURGONOMICS WEBSITE\burgonomics final ebsite - Copy`.
+  `<repo> WEBSITE\burgonomics final ebsite - Copy`.
   Evidence, extracted assets and transcription are in
   [brand-provider-evidence-20261029](brand-provider-evidence-20261029/README.md).
 - **Awards & Recognition** now ships **three** owner-supplied awards instead of an
@@ -335,7 +335,7 @@ approval for a compatible debug app update is recorded below.
 - Home showed four shortcuts. Tapping disabled Wraps kept Home open with
   “Not listed for this store”; tapping Burgers opened
   `/menu?category=big-bang-burgers` with actual products. The category-only crop is
-  `C:\Users\DELL\AppData\Local\Temp\opencode\delivery-four-home-20261029-crop.png`.
+  `%USERPROFILE%\AppData\Local\Temp\opencode\delivery-four-home-20261029-crop.png`.
   These are browser checks, **not updated-native-app acceptance**.
 - The user selected **“Update app (Recommended)”**: build a debug APK, verify
   signing compatibility, and apply only a data-preserving update. No uninstall,
@@ -350,7 +350,7 @@ approval for a compatible debug app update is recorded below.
   v2 signature with one Android Debug signer. Certificate SHA-256:
   `8f3f90a62057409a48d7fc2a750798ec2e209b889ab377ba692204c94a069a48`.
   The pulled APK, signature verification and package metadata are under
-  `C:\Users\DELL\AppData\Local\Temp\opencode\delivery-native-20261029\installed-before\`.
+  `%USERPROFILE%\AppData\Local\Temp\opencode\delivery-native-20261029\installed-before\`.
   This was the installed-side observation before the candidate was built.
   The subsequent candidate comparison is recorded below; no installation has run.
 
@@ -363,7 +363,7 @@ approval for a compatible debug app update is recorded below.
   `3d6e217310ac20576f2710719cc11e6f50bc9831f07bd05fd8ee669b0fd2286e`
   (24,559,894 bytes). Parent re-hashed it and copied it without overwriting an
   existing artifact to
-  `C:\Users\DELL\AppData\Local\Temp\opencode\delivery-native-20261029\candidate-3d6e217310ac2057\app-debug.apk`.
+  `%USERPROFILE%\AppData\Local\Temp\opencode\delivery-native-20261029\candidate-3d6e217310ac2057\app-debug.apk`.
 - Parent independently reran SDK 36 `apksigner` and `aapt` through the read-only
   `verify-update.py` preflight: both installed and candidate signatures verify;
   their complete one-signer certificate sets match. Package and version match
@@ -472,7 +472,7 @@ approval for a compatible debug app update is recorded below.
   corrections there. The old candidates and old emulator snapshots stay frozen;
   changed code needs fresh gates and independent review. **Implementation is in
   progress, not yet accepted or deployed.** Sanitised contract extract:
-  `C:\Users\DELL\AppData\Local\Temp\opencode\petpooja-email-contract-20261029\SOURCE-NOTES.md`.
+  `%USERPROFILE%\AppData\Local\Temp\opencode\petpooja-email-contract-20261029\SOURCE-NOTES.md`.
 
 ### Continuous Menu: source-only contract review
 
@@ -660,7 +660,7 @@ before deployment; no such mechanism was invented here.
 
 The source researcher inspected shipped CSS from `https://burgonomics.com` and
 reported visual review of all 21 raster PDF slides. Full temporary research:
-`C:\Users\DELL\AppData\Local\Temp\opencode\burgonomics-brand-reference.md`.
+`%USERPROFILE%\AppData\Local\Temp\opencode\burgonomics-brand-reference.md`.
 
 - Website primary green: `#0E4825`, with related green variants; PDF grounds also
   include `#034A18` and `#0D4825`. These are distinct sampled values, not identical
@@ -687,12 +687,12 @@ reported visual review of all 21 raster PDF slides. Full temporary research:
 ## Local evidence locations and next gate
 
 Privacy-cropped Martino'z reference:
-`C:\Users\DELL\AppData\Local\Temp\opencode\martinoz-20261028-category-reference-crop.png`.
+`%USERPROFILE%\AppData\Local\Temp\opencode\martinoz-20261028-category-reference-crop.png`.
 The transient full-screen capture created for this crop was removed; no personal
 address/status-bar image is included in this packet.
 
 Independent dispatch audit bundle (pre-repair snapshot, with fingerprints):
-`C:\Users\DELL\AppData\Local\Temp\opencode\dispatch-readonly-audit-20261028\`.
+`%USERPROFILE%\AppData\Local\Temp\opencode\dispatch-readonly-audit-20261028\`.
 
 Next: finish bounded repairs, inspect exact diffs, run current-source
 typecheck/unit/build gates and adversarial integration checks, then repeat

@@ -1,6 +1,6 @@
 // Actual Menu DOM; isolated guest browser only. The filled-Cart case is an
 // explicitly local fixture made from a real catalogue item, never a phone order.
-const { chromium } = require(String.raw`C:\Users\DELL\AppData\Local\BurgonomicsDevTools\playwright-mcp-0.0.83\node_modules\playwright`);
+const { chromium } = require(String.raw`%USERPROFILE%\AppData\Local\BurgonomicsDevTools\playwright-mcp-0.0.83\node_modules\playwright`);
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const base = 'http://127.0.0.1:48176';

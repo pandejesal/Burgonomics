@@ -9,7 +9,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 HERE = Path(__file__).resolve().parent
-RAW = Path(r"C:\Users\DELL\AppData\Local\Temp\opencode\burgonomics-ui-observations-20261028-3kntut4p")
+RAW = Path(r"%USERPROFILE%\AppData\Local\Temp\opencode\burgonomics-ui-observations-20261028-3kntut4p")
 CASES = [
     ("delivery-home", "Burgonomics Delivery / Home", "com.burgonomics", "b0ffd4e5da2a6468afa4c4e33ab9b59a0b2722633a46e204a0924f6b9fd9b791", "ev_a2ccd1fca0e0675cd735bae92dab108b5714d12c49d4653c21d4577f49d17791", (0, 285, 1080, 2280)),
     ("delivery-banner-after", "Delivery / outside-banner control, after scroll", "com.burgonomics", "a4a819ee6013185883072e04e8abe5510bc6984b15a4e52c15f84bd3ec76fa25", "ev_e7c0ad36896fbebf131d4fc1f40ac57c8af5e7414cbdae36a9c1365fc2406989", (0, 105, 1080, 2280)),

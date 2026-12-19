@@ -1,7 +1,7 @@
 # Backend gate log — email/paise/unit-`final_price` patch
 
 Date: 2026-10-29
-Worktree: `C:\Users\DELL\Desktop\Burgonomics\.swarm-worktrees\backend-email-contract-20261029`
+Worktree: `.swarm-worktrees\backend-email-contract-20261029`
 HEAD: `31e82c3c415757064e3b33010ade4d2b0d8ebd6f` (unchanged; no commit, push or deploy)
 Operator: opencode-go / deepseek-v4.1-flash (no model/account/config switch)
 Scope: bounded backend contract patch only. No UI, Partner, dispatch, scheduler, payments

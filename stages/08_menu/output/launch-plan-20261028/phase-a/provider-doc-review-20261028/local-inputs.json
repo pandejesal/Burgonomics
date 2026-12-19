@@ -4,12 +4,12 @@
   "documents": [
     {
       "provider": "Petpooja",
-      "source": "C:\\Users\\DELL\\Desktop\\PETPOOJA API Docs.txt",
+      "source": "%USERPROFILE%\\Desktop\\PETPOOJA API Docs.txt",
       "bytes": 254679,
       "sha256": "ff6abc5801ed836eb45f2d7f35f4a7dd5bd6fd4407ebb0f6430001f5216e20ea",
       "encoding": "utf-8-sig",
       "lines": 9950,
-      "redactedView": "C:\\Users\\DELL\\AppData\\Local\\Temp\\opencode\\provider-doc-review-20261028-xn7osssy\\petpooja.redacted.txt",
+      "redactedView": "%USERPROFILE%\\AppData\\Local\\Temp\\opencode\\provider-doc-review-20261028-xn7osssy\\petpooja.redacted.txt",
       "redactedViewSHA256": "e34122a585511bf9c354285301ec071343adab0261fe9c33703e7cf44a544911",
       "conservativeRedactions": 283,
       "urls": [
@@ -685,12 +685,12 @@
     },
     {
       "provider": "Borzo",
-      "source": "C:\\Users\\DELL\\Desktop\\Borzo API Docs.txt",
+      "source": "%USERPROFILE%\\Desktop\\Borzo API Docs.txt",
       "bytes": 223039,
       "sha256": "c74fbe21023c80932a80c0b9d67a6b8049ad77eaf4d491c670219cf37a8bbd78",
       "encoding": "utf-8-sig",
       "lines": 7246,
-      "redactedView": "C:\\Users\\DELL\\AppData\\Local\\Temp\\opencode\\provider-doc-review-20261028-xn7osssy\\borzo.redacted.txt",
+      "redactedView": "%USERPROFILE%\\AppData\\Local\\Temp\\opencode\\provider-doc-review-20261028-xn7osssy\\borzo.redacted.txt",
       "redactedViewSHA256": "f91b0f057bb1239cc69de92f4b64142436079b43a86384810f40b29539973e13",
       "conservativeRedactions": 536,
       "urls": [
@@ -1580,7 +1580,7 @@
   "excludedDocuments": [
     {
       "provider": "Shadowfax",
-      "source": "C:\\Users\\DELL\\Desktop\\ShadowFax API Docs.txt",
+      "source": "%USERPROFILE%\\Desktop\\ShadowFax API Docs.txt",
       "status": "Rejected by user: wrong documentation; correct replacement pending",
       "usedForContract": false,
       "contentReadByThisHelper": false,

@@ -21,7 +21,7 @@ Root commit `086b60d5afe492391d222873f259e6ddc7d760ad` on parent `5e1777c`, exac
 `functions/tests/porter.service.test.ts`, `references/delivery_routing.md`.
 
 Frozen manifest with per-file Git blobs and SHA256:
-`C:/Users/DELL/AppData/Local/Temp/opencode/main-porter-retired-v5/manifest.json`
+`%USERPROFILE%/AppData/Local/Temp/opencode/main-porter-retired-v5/manifest.json`
 (reference blob `49ecbdaccf04261214e413b381064eab3d76d33c`).
 
 Business decision under test: **Porter is cancelled.** Live dispatch is Borzo or

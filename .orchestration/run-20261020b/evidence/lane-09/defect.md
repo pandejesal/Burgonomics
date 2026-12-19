@@ -1,7 +1,7 @@
 # Lane 09 — Borzo book-time ambiguity + contact phone (evidence)
 
 Session: ses_ea5c87a64ffecPa7h3J8Zxpw6h · model opencode/deepseek-v4.1-flash-free · parentID=null
-Repo: root `C:/Users/DELL/Desktop/Burgonomics` · base HEAD at start: `4be553b`
+Repo: root `<repo>` · base HEAD at start: `4be553b`
 Owned paths (claimed on fresh-run-2-ownership): borzo.adapter.ts, dispatch.borzo-duplicate-book.test.ts (adopted untracked), dispatch.borzo-contact-phone.test.ts (new), this evidence dir.
 
 ## Provenance / adoption

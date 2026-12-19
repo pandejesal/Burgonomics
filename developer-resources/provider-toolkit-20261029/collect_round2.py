@@ -13,7 +13,7 @@ import time
 
 from scrapling.fetchers import DynamicFetcher, Fetcher
 
-ROOT = Path(r"C:\Users\DELL\Desktop\Burgonomics\developer-resources\provider-toolkit-20261029")
+ROOT = Path(r"developer-resources\provider-toolkit-20261029")
 MIN_CHARS = 400
 MANIFEST = ROOT / "documentation-manifest.json"
 

@@ -40,7 +40,7 @@ real routing flag syntax.
 | 2 | `where.exe no-mistakes` | no output | **1** |
 | 3 | `Get-Command nm / no_mistakes / nomistakes` | all not found | — |
 | 4 | `PATH` entries matching `mistake` | **0 matches** | — |
-| 5 | `npm root -g` → list `*mistake*` dirs | `C:\Users\DELL\AppData\Roaming\npm\node_modules`, no match | — |
+| 5 | `npm root -g` → list `*mistake*` dirs | `%USERPROFILE%\AppData\Roaming\npm\node_modules`, no match | — |
 | 6 | Probes: `%APPDATA%\npm\no-mistakes{,.cmd}`, `%USERPROFILE%\.bun\bin\no-mistakes{.exe,}`, `%LOCALAPPDATA%\pnpm\no-mistakes.cmd`, `%USERPROFILE%\AppData\Local\Yarn\bin\no-mistakes.cmd`, `%USERPROFILE%\go\bin\no-mistakes.exe`, `%LOCALAPPDATA%\Programs\no-mistakes\no-mistakes.exe`, `%USERPROFILE%\scoop\shims\no-mistakes.exe`, `C:\ProgramData\chocolatey\bin\no-mistakes.exe`, `%LOCALAPPDATA%\Microsoft\WinGet\Links\no-mistakes.exe`, `C:\Program Files\no-mistakes\no-mistakes.exe`, `%USERPROFILE%\.local\bin\no-mistakes.exe` | **all False** | — |
 | 7 | Depth-2 recursive search of `%USERPROFILE%\go\bin` and `%LOCALAPPDATA%\Programs` with `-Filter no-mistakes*` | **no hits** | — |
 
@@ -68,7 +68,7 @@ identically and cannot produce flag documentation. No flag names or syntax were 
 
 ## 3. Toolchain-drift evidence (read-only, non-secret)
 
-`C:\Users\DELL\.no-mistakes\` exists and contains: `eval/`, `evidence/`, `logs/`, `repos/`, `run-inputs/`,
+`%USERPROFILE%\.no-mistakes\` exists and contains: `eval/`, `evidence/`, `logs/`, `repos/`, `run-inputs/`,
 `servers/`, `worktrees/`, plus `config.yaml`, `daemon.lock`, `daemon.pid`, `socket`, `state.sqlite`,
 `state.sqlite-shm`, `state.sqlite-wal`, `update-check.json`.
 
@@ -91,7 +91,7 @@ live checkouts. Nothing was stopped or cleaned — out of scope and not ours to 
 
 ## 4. Repository readiness — measured, per project
 
-All three planned targets exist under `C:\Users\DELL\Desktop\Burgonomics\.swarm-worktrees` and are real
+All three planned targets exist under `.swarm-worktrees` and are real
 git working trees on non-default feature branches.
 
 | Project dir | Branch | HEAD | Uncommitted (porcelain lines) | `package.json` | `.no-mistakes` | `no-mistakes.json` |
@@ -208,7 +208,7 @@ Five readonly shell calls on 2026-10-26: (1) binary discovery + doc-absence + wo
 Call 4 exited 1 from a local PowerShell integer-cast bug inside the probe script; no repository or tool state
 was modified.
 
-Sanitized command log: `C:\Users\DELL\AppData\Local\Temp\opencode\polish-current\no-mistakes-preflight\command-log-20261026.txt`
+Sanitized command log: `%USERPROFILE%\AppData\Local\Temp\opencode\polish-current\no-mistakes-preflight\command-log-20261026.txt`
 
 No credentials, env files, `config.yaml`, or `state.sqlite` were read; no redaction was required.
 
@@ -225,7 +225,7 @@ The §1–§3 "not installed" conclusion is corrected: the binary was **present 
 
 | Earlier statement | Measured correction |
 | --- | --- |
-| Binary absent everywhere | Present at `C:\Users\DELL\AppData\Local\Temp\opencode\tools\no-mistakes\bin100\no-mistakes.exe`; simply not on `PATH` |
+| Binary absent everywhere | Present at `%USERPROFILE%\AppData\Local\Temp\opencode\tools\no-mistakes\bin100\no-mistakes.exe`; simply not on `PATH` |
 | Version unknown | **v1.100.1** (`c80c10f`), built 2026-10-23T13:29:08Z, release flagged **prerelease** |
 | Daemon "orphaned" | **Live daemon** for this repo — `doctor`/`status` both report running; PID 16672 alive since 2026-10-24 22:55 |
 | `worktrees/` artifacts stale | Confirmed stale/unused; unrelated to the three polish branches |
@@ -338,7 +338,7 @@ block; no daemon restart and no `init` required. **PH4 remains PLANNED — NOT S
 Approval for the global no-mistakes worker binding was exercised. **Outcome: `CONFIGURED_READY_FOR_PHASE4_PREFLIGHT`.
 Writes performed: NONE** — the approved binding already existed and was preserved.
 
-**Scoped state of `C:\Users\DELL\.no-mistakes\config.yaml`** (12,145 bytes, mtime 2026-10-24 22:55:28, unchanged
+**Scoped state of `%USERPROFILE%\.no-mistakes\config.yaml`** (12,145 bytes, mtime 2026-10-24 22:55:28, unchanged
 before and after; ACL unchanged: SYSTEM/Administrators/DELL FullControl):
 
 | Scoped key | Value | Action |
