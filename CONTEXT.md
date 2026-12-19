@@ -56,5 +56,5 @@ Identify your current goal and open the designated Stage Contract:
 - [demo_presentation_script.md](references/demo_presentation_script.md) — Executive presentation & slide-by-slide demo walkthrough.
 - [changelog.md](references/changelog.md) — Version history, SemVer releases, and sprint logs.
 - [known_issues.md](references/known_issues.md) — Resolved defects, active roadmap, and operational status.
-- [RELEASE_AND_INTEGRATION_GUIDE.md](RELEASE_AND_INTEGRATION_GUIDE.md) — Master guide for the Petpooja and Borzo/Shadowfax live gateways and store publication (Porter/Route are retired).
+- [RELEASE_AND_INTEGRATION_GUIDE.md](RELEASE_AND_INTEGRATION_GUIDE.md) — Master guide for the Petpooja and dispatch adapter setup (Borzo proven on test host; Shadowfax contract-gated and out of the fan-out until SHADOWFAX_CONTRACT_VERIFIED=true; Porter/Route are retired) and store publication.
 

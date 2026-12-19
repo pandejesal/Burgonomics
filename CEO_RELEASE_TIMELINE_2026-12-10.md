@@ -48,8 +48,7 @@ on catalog-type collections).
 
 1. **[Superseded 2026-12-18]** Production backend was not fully deployed on 2026-12-10 (health 404 verified that day). Staging is live. Current: the old Petpooja-only `api` is deployed on production; the full API is not (`PRODUCTION_LAUNCH_INPUTS.md`).
 2. No live money: Razorpay live keys/KYC absent (prod env file has them empty); only TEST proven.
-3. Kitchen POS (Petpooja) not proven live: no live token/outlet IDs in prod; prod catalogue has
-   0/1568 products with a Petpooja item ID, so no KOT line can be emitted in production until mapped.
+3. Kitchen POS (Petpooja) — **[superseded 2026-12-18]** Dated snapshot 2026-12-10: no live token/outlet IDs in prod; prod catalogue had 0/1568 products with a Petpooja item ID, so no KOT line could be emitted in production until mapped. Current: the HL Road branch-secret mapping landed 2026-12-14; 47/1,568 products are POS-mapped with `petpoojaItemId` and `restId: 135148` (`PETPOOJA_SCOUT_WAVE_2026-12-15`), with 56 legacy `rest_navrangpura` products unmapped; vendor-portal webhook registration and remaining production keys stay open.
 4. Delivery partners not production-on: Borzo test-proven only (needs production enablement +
    callback secret/registration); Shadowfax code is contract-gated off (needs token/client_code/
    contract verification); Porter is retired/dormant in code unless deliberately re-armed.

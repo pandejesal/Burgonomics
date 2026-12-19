@@ -12,10 +12,14 @@
  *   - The "Tomorrow?" framing and the owner-only "not possible" section are not
  *     reproduced at all.
  *
- * Usage: node scripts/render-aditya-credentials.mjs
+ * Usage: node scripts/render-aditya-credentials.mjs [--date YYYY-MM-DD]
  *   in : <BURGONOMICS_COMMS_DIR>/CREDENTIALS-NEEDED.md
  *   out: <BURGONOMICS_COMMS_DIR>/ADITYA-CREDENTIALS-LIST.html
  * BURGONOMICS_COMMS_DIR defaults to the sibling ../Burgonomics-comms checkout.
+ *
+ * The "prepared" date is data, never a constant: --date wins, otherwise the
+ * first labelled (or first plain) date in the source checklist is used. With
+ * neither, the date is omitted rather than invented.
  */
 
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -25,10 +29,64 @@ const COMMS_DIR = process.env.BURGONOMICS_COMMS_DIR || path.resolve(process.cwd(
 const IN = path.join(COMMS_DIR, 'CREDENTIALS-NEEDED.md');
 const OUT = path.join(COMMS_DIR, 'ADITYA-CREDENTIALS-LIST.html');
 
+const MONTHS = [
+  'January', 'February', 'March', 'April', 'May', 'June',
+  'July', 'August', 'September', 'October', 'November', 'December',
+];
+
 const escape = (s) =>
   String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
-const lines = readFileSync(IN, 'utf8').replace(/^\uFEFF/, '').split(/\r?\n/);
+function argvValue(name) {
+  const argv = process.argv.slice(2);
+  for (let index = 0; index < argv.length; index += 1) {
+    if (argv[index] === `--${name}`) return argv[index + 1] ?? '';
+    if (argv[index].startsWith(`--${name}=`)) return argv[index].slice(name.length + 3);
+  }
+  return null;
+}
+
+/** Normalise YYYY-MM-DD or "D Month YYYY" to { year, month, day }, else null. */
+function parseDate(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return null;
+  const iso = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
+  if (iso) {
+    const month = Number(iso[2]);
+    const day = Number(iso[3]);
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) return { year: Number(iso[1]), month, day };
+    return null;
+  }
+  const words = /^(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})$/.exec(text);
+  if (!words) return null;
+  const month = MONTHS.findIndex((name) => name.toLowerCase() === words[2].toLowerCase()) + 1;
+  if (!month) return null;
+  return { year: Number(words[3]), month, day: Number(words[1]) };
+}
+
+const displayDate = (date) => `${date.day} ${MONTHS[date.month - 1]} ${date.year}`;
+
+/** First labelled date in the checklist, else its first ISO/worded date. */
+function dateFromChecklist(text) {
+  const labelled =
+    /(?:prepared|updated|last updated|as of|date)\s*[:\-]?\s*(\d{4}-\d{2}-\d{2}|\d{1,2}\s+[A-Za-z]+\s+\d{4})/i.exec(text);
+  if (labelled) return parseDate(labelled[1]);
+  const iso = /\b(20\d{2}-\d{2}-\d{2})\b/.exec(text);
+  if (iso) return parseDate(iso[1]);
+  const words = /\b(\d{1,2}\s+[A-Za-z]+\s+20\d{2})\b/.exec(text);
+  return words ? parseDate(words[1]) : null;
+}
+
+const sourceText = readFileSync(IN, 'utf8').replace(/^\uFEFF/, '');
+const requestedDate = argvValue('date');
+const preparedDate = requestedDate !== null ? parseDate(requestedDate) : dateFromChecklist(sourceText);
+if (requestedDate !== null && !preparedDate) {
+  console.error(`--date is not a recognised date: ${requestedDate || '(empty)'} (use YYYY-MM-DD or "D Month YYYY")`);
+  process.exit(1);
+}
+const preparedLabel = preparedDate ? `prepared ${displayDate(preparedDate)} · ` : '';
+
+const lines = sourceText.split(/\r?\n/);
 
 const sections = [];
 let section = null;
@@ -153,7 +211,7 @@ const html = `<!doctype html>
 <body>
 <main>
   <h1>What we need from you for the Play Store and App Store launch</h1>
-  <p class="sub">Burgonomics · prepared 28 November 2026 · ${items.length} items</p>
+  <p class="sub">Burgonomics · ${preparedLabel}${items.length} items</p>
 
   <div class="rule">
     <strong>How to send a secret.</strong> Keys, tokens and passwords should never go through

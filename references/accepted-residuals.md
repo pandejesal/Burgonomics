@@ -219,16 +219,23 @@ deferred, and the owner / next step. Nothing here is a secret; no tokens.
 - **Next step / owner:** Backend — run the verify script before every deploy
   that changes a Firestore query.
 
-## 17. Production catalogue POS mapping gap (Open 2026-12-04)
+## 17. Production catalogue POS mapping gap (Open 2026-12-04; updated 2026-12-18)
 
-- **Status:** Open 2026-12-04.
-- **Impact:** Production catalogue has 0/1568 products with a POS identity
-  (no `petpoojaItemId`, no legacy `prod_` doc id), so order push cannot emit
-  a KOT line until vendor item ids are mapped.
-- **Why deferred:** Needs the numeric Petpooja item ids, which only the owner
-  can supply.
-- **Next step / owner:** Owner — supply the numeric Petpooja item ids;
-  backend — mapping/backfill.
+- **Status:** Partly addressed 2026-12-15: HL Road is linked and 47 of 1,568
+  products carry a POS identity; 56 legacy products remain unmapped.
+- **Current (2026-12-15):** HL Road is linked (branch-secret mapping recorded
+  2026-12-14) and 47 `products/prod_hl-road_*` documents carry `petpoojaItemId`
+  with `restId: 135148`. 56 older `hl-road` products still carry
+  `restId: rest_navrangpura` and no POS identity, so order push cannot emit a
+  KOT line for them until they are reviewed and mapped. Vendor-portal webhook
+  registration and the remaining production keys are separately open.
+- **Dated snapshot 2026-12-04:** production catalogue had 0/1568 products with
+  a POS identity (no `petpoojaItemId`, no legacy `prod_` doc id), so order push
+  could not emit a KOT line at all.
+- **Why deferred:** Needs the numeric Petpooja item ids for the unmapped items,
+  which only the owner can supply.
+- **Next step / owner:** Owner — supply the numeric Petpooja item ids for the
+  56 legacy products; backend — review/mapping and backfill.
 
 ## 18. DR posture — 7-day PITR/backups only (Open 2026-12-04)
 

@@ -51,7 +51,7 @@ Burgonomics is architected as two dedicated applications backed by a single auth
                                        │        `asia-south1`        │
                                        │ ─────────────────────────── │
                                        │ • Single Source of Truth    │
-                                       │ • RBAC Claims (8 Roles)     │
+                                       │ • Registry RBAC (8 Roles)   │
                                        │ • DPDP Act 2023 Compliant   │
                                        └─────────────────────────────┘
 ```
@@ -77,11 +77,13 @@ Burgonomics is architected as two dedicated applications backed by a single auth
 > workstation (`_secrets/`) by design; this repository never links to it and no
 > credential lives in a tracked file.
 
-Access control is RBAC on custom claims, and there are exactly **8 canonical roles**:
+Access control is RBAC on the `admins/{uid}` registry (the sole role and scope
+authority for Firestore rules and Express), and there are exactly **8 canonical roles**:
 `brand_owner`, `developer`, `support`, `regional_manager`, `branch_owner`,
-`branch_staff`, `driver`, `customer`. The canonical list lives in `references/rbac.md`
-and in `firestore.rules` (`brandRoles()` / `staffRoles()`); legacy names are aliases,
-never stored roles.
+`branch_staff`, `driver`, `customer`. The same role strings are assigned as custom
+claims, but claims are never consulted for Firestore or Express authorization. The
+canonical list lives in `references/rbac.md` and in `firestore.rules`
+(`brandRoles()` / `staffRoles()`); legacy names are aliases, never stored roles.
 
 ---
 

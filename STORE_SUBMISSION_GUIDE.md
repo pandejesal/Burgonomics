@@ -200,7 +200,7 @@ sandbox payment: none of those exist in the app.
 
 | Data Type | Collected? | Shared? | Purpose | Ephemeral / Optional? |
 |---|---|---|---|---|
-| **Approximate Location** | Yes | Yes (courier: Borzo/Shadowfax) | Delivery address detection & nearest branch routing | Required |
+| **Approximate Location** | Yes | Yes (courier: Borzo/Shadowfax) | Delivery address detection & nearest branch routing | Optional (user can enter a manual address; the permission is never required) |
 | **Precise Location** | Yes | Yes (courier: Borzo/Shadowfax) | Pinpoint doorstep delivery drop-off | Optional (User can enter manual address) |
 | **Name** | Yes | Yes (Petpooja POS + couriers, in order payload only) | Account profile & order receipts | Required |
 | **Email** | Yes | No | Account profile (customer) | Optional |
@@ -222,6 +222,9 @@ sandbox payment: none of those exist in the app.
   after `deploy-hosting` and enter it in the Google Play Console account-deletion web request URL field;
   do not use the staging URL in a production form.
 - **Third-party processors (privacy-page parity)**: Google/Firebase, Razorpay, Petpooja, Borzo, Shadowfax.
+- **Location permission is optional for both location rows**: the Android manifest declares coarse and
+  fine location and the iOS Info.plist declares When-In-Use only, but typing an address works without
+  any grant, so neither row is Required.
 
 ### Google Play Data Safety Form Responses — Partner app (`com.burgonomics.partner`)
 

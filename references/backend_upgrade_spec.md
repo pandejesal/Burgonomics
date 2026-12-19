@@ -1,6 +1,6 @@
 # BURGONOMICS BACKEND UPGRADE — MASTER SPECIFICATION (Layer 3 Reference)
 
-> **Architecture Target:** Firebase Cloud Functions v2 (Blaze in `asia-south1`), Cloud Firestore, Petpooja POS, Multi-Provider Dispatch (Borzo / Shadowfax live; Porter **retired**, opt-in via `PORTER_ENABLED="true"`; restaurant in-house riders via `/orders/manualDispatch`), central Razorpay collections with 5% + GST brand commission in monthly franchise statements (Razorpay Route retired 2026-11-30; see §3.1), Support Ticket Escalator, FCM, and Capacitor Native iOS/Android Apps.
+> **Architecture Target:** Firebase Cloud Functions v2 (Blaze in `asia-south1`), Cloud Firestore, Petpooja POS, Multi-Provider Dispatch (Borzo/Shadowfax **adapters** — Borzo proven on its test host with production enablement pending; Shadowfax is contract-gated and stays out of the fan-out until `SHADOWFAX_CONTRACT_VERIFIED=true` with a live payload per its status contract captured and a production webhook secret; Porter **retired**, opt-in via `PORTER_ENABLED="true"`; restaurant in-house riders via `/orders/manualDispatch`), central Razorpay collections with 5% + GST brand commission in monthly franchise statements (Razorpay Route retired 2026-11-30; see §3.1), Support Ticket Escalator, FCM, and Capacitor Native iOS/Android Apps.
 > **Source of Truth:** Interpretable Context Methodology (ICM) — Authoritative Execution Plan.
 
 ---
@@ -11,7 +11,7 @@
 flowchart TD
     subgraph Clients["Native Mobile Clients (Capacitor iOS & Android)"]
         CA["Customer App (burgonomics-foundation-core)\n- Order Placement & Live Tracking\n- Ticket Raiser & Issue Reporting\n- Phone Auth & Address Management"]
-        PA["Partner POS & Admin App (burgonomics-partner)\n- Live Orders & KOT Stream\n- Dispatch Panel (Borzo / Shadowfax / in-house rider)\n- Support Ticket Resolution & Escalator\n- Dev Diagnostics Console"]
+        PA["Partner POS & Admin App (burgonomics-partner)\n- Live Orders & KOT Stream\n- Dispatch Panel (Borzo / Shadowfax adapters / in-house rider)\n- Support Ticket Resolution & Escalator\n- Dev Diagnostics Console"]
     end
 
     subgraph FirebaseCloud["Firebase Platform (Blaze Plan - asia-south1 Mumbai)"]
@@ -91,7 +91,7 @@ flowchart TD
 | **Ticketing System** | **Customer Ticket Raiser + 3-Tier Escalator** | Customer raises ticket (auto-assigned to Branch Manager). Branch Manager resolves with full/partial refunds or coupons, or manually escalates to **Brand Owner**, **Support Team**, or **Developer Team**. 60-minute inactivity re-ping alert for branches. |
 | **Dev Diagnostics** | **Error Snapshots + Dev Console** | Dev Team tickets automatically capture failed API payloads, Razorpay IDs, provider dispatch status, and Petpooja response codes with optional Slack/Discord webhook alerts for P0 bugs. |
 | **Petpooja POS** | **Event Push + Instant 86ing Webhook + Staff-Approved Refund Requests** | Pushes orders on payment confirmation with exponential backoff retries (1m, 5m, 30m). Item out-of-stock webhooks instantly disable items. Kitchen item rejection/cancellation post-checkout never auto-refunds: it parks a `PENDING` refund request (`refunds/refund_pos_cancel_<orderId>`) and sets `payment.refundStatus: PENDING_APPROVAL` for staff approval (recorded 2026-09-23 decision; `order_flow.md` §3). |
-| **Delivery Dispatch** | **Borzo / Shadowfax multi-provider router + restaurant in-house riders** | Customer pays the best live Borzo/Shadowfax quote at checkout (parallel quote fan-out, cheapest serviceable wins — see `delivery_routing.md`). Staff dispatch from the Partner dispatch panel; if no provider is serviceable or staff prefers it, the restaurant assigns its **own rider** via `POST /orders/manualDispatch` (`deliveryStatus: dispatched`, `dispatchType: "manual_branch_terminal"`) — that is a restaurant-driven delivery, never customer pickup. **Porter is retired: quotes, paid booking and rebooking only exist when the operator explicitly sets `PORTER_ENABLED="true"`; there is no history-only mode.** Rider-cancellation alerts carry a 1-click rebook / restaurant in-house delivery path; fare drift is staff-confirmed per the router. |
+| **Delivery Dispatch** | **Borzo / Shadowfax multi-provider router + restaurant in-house riders** | Customer pays the best serviceable Borzo/Shadowfax quote at checkout (parallel quote fan-out, cheapest serviceable wins — see `delivery_routing.md`; Borzo is proven on its test host, and Shadowfax stays out of the fan-out until `SHADOWFAX_CONTRACT_VERIFIED=true` with a production webhook secret). Staff dispatch from the Partner dispatch panel; if no provider is serviceable or staff prefers it, the restaurant assigns its **own rider** via `POST /orders/manualDispatch` (`deliveryStatus: dispatched`, `dispatchType: "manual_branch_terminal"`) — that is a restaurant-driven delivery, never customer pickup. **Porter is retired: quotes, paid booking and rebooking only exist when the operator explicitly sets `PORTER_ENABLED="true"`; there is no history-only mode.** Rider-cancellation alerts carry a 1-click rebook / restaurant in-house delivery path; fare drift is staff-confirmed per the router. |
 | **Payments** | **Razorpay Dual Verification + COD + Auto-Refunds** | Server-created Razorpay orders, HMAC signature verification, idempotent webhooks (`order.paid`), full & partial refund support, and native COD handling. |
 | **Push Notifications** | **FCM + Firestore Notifications + Loud POS Audio** | High-priority native push notifications, in-app notification center, and looping audio alarm on Partner POS for new orders. |
 | **Auth & RBAC** | **Firebase Phone OTP (Customer) + Custom Claims (Partner)** | Secure SMS OTP for buyers; canonical app-user claim roles `brand_owner`, `developer`, `support`, `regional_manager`, `branch_owner`, `branch_staff`, `driver`, `customer` for POS & strict Firestore security rules. Older assign-time spellings (`branch_manager`, `cashier`, `kitchen_staff`, `superadmin`, `support_agent`) are normalized to those roles at claim-assignment time, never stored as claims. |
@@ -299,7 +299,7 @@ refund. Razorpay Route transfer/reversal calls are not part of the live path
    - Displays:
      - Delivery Address, Distance, Customer Phone
      - Food Ready Status
-     - Best live provider quote (Borzo / Shadowfax; e.g. ₹52)
+     - Best serviceable provider quote (Borzo / Shadowfax adapters; e.g. ₹52)
      - **[ 🛵 Book Provider Rider ]** Action Button (Borzo / Shadowfax)
      - **[ 👤 Assign In-House Rider ]** Action Button - the restaurant's own rider, never customer pickup
    - Porter instructions/button appear only if the operator has explicitly re-armed Porter.

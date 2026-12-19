@@ -4,6 +4,11 @@ Hi Burgonomics team,
 
 To test the app end-to-end and launch to production, please provide the items below. I have split it into **what only you can get (needs business KYC / outlet contract)** vs **what I will handle myself**.
 
+> **Do not paste secret values into this document, email or WhatsApp.** It lists
+> credential *names* only. Send each secret through a password-manager share (or
+> enter it directly in the provider's own console/dashboard) and reply with
+> non-secret status only.
+
 > **Status (2026-12-18): open-asks list.** The checkmarks and "obtained" notes in the acquisition table date from **2 Oct 2026** and are historical; re-verify them before relying on them. Test-mode credentials are not production evidence.
 >
 > **Targets:** production project `burgonomics-prod` (customer hosting `burgonomics.web.app`, partner hosting `burgonomics-partner-prod.web.app`); staging rehearsal twin `burgonomics-7faa8`. Region `asia-south1`.
@@ -29,7 +34,7 @@ To test the app end-to-end and launch to production, please provide the items be
 
 ## 1. Razorpay — LIVE keys need company KYC (test keys historical)
 
-You need a Razorpay business account. Please share the LIVE credentials:
+You need a Razorpay business account. Please provide the LIVE credentials through a password-manager share or directly in the Razorpay dashboard (never in email or WhatsApp):
 
 - [x] `RAZORPAY_KEY_ID` / `RAZORPAY_KEY_SECRET` — TEST: obtained 2 Oct (self-serve, no KYC) — historical
 - [ ] `RAZORPAY_KEY_ID` — LIVE: `rzp_live_...`
@@ -53,7 +58,7 @@ Please ask for one TEST outlet + all LIVE outlets:
 - [ ] `PETPOOJA_APP_SECRET` — TEST + LIVE
 - [ ] `PETPOOJA_ACCESS_TOKEN` — TEST + LIVE
 - [ ] `PETPOOJA_WEBHOOK_SECRET` (inbound callback bearer token; or a per-outlet token map)
-- [ ] `restID` for each outlet — e.g. Test: `Ahmedabad Central`, plus all live stores
+- [ ] `restID` for each outlet — e.g. Test: the Petpooja sandbox outlet `5439 Burgonomics DEMO` (mapping code `31z58ciw0h`), plus all live stores
 
 What to ask Petpooja for:
 1. Sandbox outlet credentials for testing + live credentials per outlet.
@@ -122,7 +127,8 @@ Built against the public **Hyperlocal Marketplace** doc
 - [ ] `SHADOWFAX_WEBHOOK_SECRET` — shared secret for our callback endpoint.
       Shadowfax callbacks have **no native HMAC**, so please ask the team to
       configure a **custom callback header** (e.g. `x-shadowfax-signature:
-      <shared-secret>`) with this exact value; we verify it fail-closed
+      <shared-secret>`) with this exact value; we verify it fail-closed. Share
+      the value through a password-manager share, never in email or chat.
 - [ ] Webhook URL registered with the Shadowfax team (production; the
       `…-7faa8` host is the staging twin for rehearsal only):
   - `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/dispatch/webhooks/shadowfax`
@@ -172,10 +178,11 @@ What to ask Shadowfax for:
 
 ## Where to send
 
-Reply to this email with:
-1. Razorpay LIVE table (§1) — test half already done
-2. Petpooja Test + Live table (§2)
-3. Borzo production decision (§4) + Shadowfax table (§5)
+**Do not paste secret values in this email thread or on WhatsApp.** Reply with non-secret status only (which item is ready); send each secret value via a password-manager share or the provider console:
+
+1. Razorpay LIVE table (§1) status
+2. Petpooja Test + Live table (§2) status
+3. Borzo production decision (§4) + Shadowfax table (§5) status
 4. Store account owner email + GSTIN/FSSAI
 
 Razorpay test + Borzo test credentials are already in hand. Remaining:

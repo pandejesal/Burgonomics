@@ -1130,3 +1130,24 @@ test("client-handover never dates a status/review page before its rebuild", () =
     "a checklist review date earlier than the rebuild must be rejected",
   );
 });
+
+/**
+ * W20-R7-F05: the production host is not a full live API. Only the Petpooja-only
+ * `api` is deployed (2026-12-18), so the checklist must qualify the host and the
+ * webhook table instead of presenting every webhook as registerable now.
+ */
+test("the checklist qualifies the production host as Petpooja-only and gates the other webhooks", () => {
+  const checklist = read(CHECKLIST);
+  assert.ok(
+    !/\*\*Live Firebase Backend\*\*/.test(checklist),
+    `${CHECKLIST}: calls the production host a live backend`,
+  );
+  assert.match(checklist, /Petpooja-only `api`/, `${CHECKLIST}: the Petpooja-only deploy state must be named`);
+  assert.match(checklist, /as of 2026-12-18/, `${CHECKLIST}: the dated deploy state must stay`);
+  const webhookSection = checklist.split("## 🌐 2. Webhook URLs to Register in Partner Portals")[1] ?? "";
+  assert.match(
+    webhookSection,
+    /after the full API rollout/i,
+    `${CHECKLIST}: the non-Petpooja webhooks must be gated on the full rollout`,
+  );
+});

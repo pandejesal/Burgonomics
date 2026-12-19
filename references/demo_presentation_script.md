@@ -48,7 +48,7 @@
 ### Slide 4 — Technical Architecture
 **Talk:** "Clean monorepo structure, single Firestore database, Firebase Functions v2 in `asia-south1`."
 - Dual mobile apps: Customer (`burgonomics-foundation-core`) and Partner POS (`burgonomics-partner`)
-- Direct integration bridges: Petpooja POS (hourly sync & instant 86ing), multi-provider dispatch (Borzo / Shadowfax live; restaurant in-house riders via `POST /orders/manualDispatch` [`deliveryStatus: "dispatched"`, `dispatchType: "manual_branch_terminal"`, not customer pickup]; Porter retired behind `PORTER_ENABLED="true"` with no history-only mode), central Razorpay collections with 5% + GST commission and month-end franchise statements (Route splits retired 2026-11-30).
+- Direct integration bridges: Petpooja POS (hourly sync & instant 86ing), multi-provider dispatch (Borzo/Shadowfax adapters — Borzo proven on its test host with production enablement pending; Shadowfax is contract-gated and stays out of the fan-out until `SHADOWFAX_CONTRACT_VERIFIED=true` with a live payload per its status contract captured and a production webhook secret; restaurant in-house riders via `POST /orders/manualDispatch` [`deliveryStatus: "dispatched"`, `dispatchType: "manual_branch_terminal"`, not customer pickup]; Porter retired behind `PORTER_ENABLED="true"` with no history-only mode), central Razorpay collections with 5% + GST commission and month-end franchise statements (Route splits retired 2026-11-30).
 
 ---
 

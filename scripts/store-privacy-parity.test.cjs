@@ -221,3 +221,34 @@ test("the guide keeps Customer and Partner Play Data Safety forms separate and h
     `${GUIDE}: stale claim that the Play deletion web page does not exist`,
   );
 });
+
+/**
+ * W20-R7-F06: the Customer Play Data Safety location rows must agree with each
+ * other and with STORE_LISTINGS_DRAFT.md §5. Approximate Location said
+ * "Required" while Precise Location said "Optional" and the listing draft says
+ * location is optional (typing an address works without the permission).
+ */
+test("Play Data Safety location rows are optional and agree with the listing draft", () => {
+  const guide = read(GUIDE);
+  const customerForm = sectionFromHeading(
+    guide,
+    "### Google Play Data Safety Form Responses — Customer app (`com.burgonomics`)",
+  ).split("### Google Play Data Safety Form Responses — Partner app")[0];
+  const rows = customerForm.split(/\r?\n/).filter((line) => line.startsWith("|"));
+  for (const dataType of ["Approximate Location", "Precise Location"]) {
+    const row = rows.find((line) => line.includes(`**${dataType}**`));
+    assert.ok(row, `${GUIDE}: Customer Play form missing the ${dataType} row`);
+    const cells = row.split("|").map((cell) => cell.trim()).filter(Boolean);
+    const optionalCell = cells[cells.length - 1];
+    assert.match(optionalCell, /optional/i, `${GUIDE}: ${dataType} must be Optional: ${row}`);
+    assert.doesNotMatch(optionalCell, /^required\b/i, `${GUIDE}: ${dataType} is still marked Required: ${row}`);
+  }
+
+  const listings = read("STORE_LISTINGS_DRAFT.md");
+  assert.match(listings, /\*\*Location:\*\*\s+optional/i, "the listing draft must say location is optional");
+  assert.match(
+    listings,
+    /Typing an address works without it/i,
+    "the listing draft must say an address can be typed without location",
+  );
+});

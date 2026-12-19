@@ -5,7 +5,8 @@
 # functions/.github/workflows/ci.yml is inert in this monorepo (GitHub never
 # picks up a nested workflow directory).
 # This root workflow is the discoverable replacement. The nested legacy file is
-# left in place untouched.
+# left in place as INERT LEGACY (GitHub never runs it; it carries a banner at
+# its top saying so).
 #
 # Scope: install, typecheck-via-build, and hermetic unit tests for the
 # functions package only. No deploys, no live secrets, no provider wire tests.

@@ -1,3 +1,5 @@
+# INERT LEGACY — not executed; functions CI is root .github/workflows/functions-ci.yml
+# GitHub Actions only discovers workflows under the repository-root .github/workflows/.
 name: CI
 
 on:

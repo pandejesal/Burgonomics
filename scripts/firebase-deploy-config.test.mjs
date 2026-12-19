@@ -9,6 +9,7 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -2875,6 +2876,55 @@ test("Shadowfax static-header auth is documented behind SHADOWFAX_CONTRACT_VERIF
 });
 
 /**
+ * W20-R7-F01: dispatch docs presented Borzo/Shadowfax as "live" partners while
+ * Borzo has only been proven on its TEST host and Shadowfax refuses traffic
+ * until a human sets SHADOWFAX_CONTRACT_VERIFIED=true plus a production webhook
+ * secret. Any line naming a provider and "live" must carry that qualification.
+ */
+const DISPATCH_LIVE_DOCS = [
+  "references/ui_ux_spec.md",
+  "references/backend_upgrade_spec.md",
+  "references/demo_presentation_script.md",
+  "references/delivery_routing.md",
+  "STORE_LISTINGS_DRAFT.md",
+];
+const DISPATCH_LIVE_CLAIM =
+  /\b(?:Borzo|Shadowfax)\b[^\n]{0,100}\blive\b|\blive\b[^\n]{0,100}\b(?:Borzo|Shadowfax)\b/i;
+const DISPATCH_LIVE_QUALIFIER =
+  /\b(?:test[-\s]?host|disabled|contract|SHADOWFAX_CONTRACT_VERIFIED|not live|no live|never|unconfirmed|pending|adapters?|probe|retired|historical|superseded|conditional|only when|captured|webhook secret)\b/i;
+
+function dispatchLiveClaimProblems(name, text) {
+  const problems = [];
+  text.split(/\r?\n/).forEach((line, index) => {
+    if (!DISPATCH_LIVE_CLAIM.test(line)) return;
+    if (DISPATCH_LIVE_QUALIFIER.test(line)) return;
+    problems.push(
+      `${name}:${index + 1} presents Borzo/Shadowfax as live without the adapter qualification: ${line.trim().slice(0, 160)}`,
+    );
+  });
+  return problems;
+}
+
+test("Borzo/Shadowfax are never presented as unconditionally live dispatch partners", () => {
+  const problems = DISPATCH_LIVE_DOCS.flatMap((doc) =>
+    dispatchLiveClaimProblems(doc, readFileSync(path.join(ROOT, doc), "utf8")),
+  );
+  assert.deepEqual(problems, [], problems.join("\n"));
+  assert.equal(
+    dispatchLiveClaimProblems("fixture.md", "Live dispatch partners are Borzo and Shadowfax.").length,
+    1,
+    "an unqualified live-partner claim must be rejected",
+  );
+  assert.deepEqual(
+    dispatchLiveClaimProblems(
+      "fixture.md",
+      "The dispatch adapters are Borzo (test host) and Shadowfax (disabled until SHADOWFAX_CONTRACT_VERIFIED=true).",
+    ),
+    [],
+  );
+});
+
+/**
  * W15-R7-F06: the cash/counter commission policy was confirmed by Aditya Dave
  * on 2026-12-07 - no doc may still say it is pending.
  */
@@ -3883,5 +3933,149 @@ test("REGRESSION: an absolute path in prompt/evidence text fails; binary is skip
     assert.match(problems[0], /prompt\.md:1/);
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// --- Wave 20 root document truth ---------------------------------------------
+//
+// Guards for W20-R7 F01-F09 (root-owned docs and tooling). Each pins a fact the
+// docs stated wrongly so the next edit fails the root suite instead of
+// re-introducing the stale claim.
+
+/**
+ * W20-R7-F03: the Petpooja production state moved - HL Road is linked and 47 of
+ * 1,568 products are POS-mapped (2026-12-15). The old 2026-12-04 snapshot
+ * ("0/1568", no live branch mapping, credentials TODO) may survive only behind
+ * a dated marker.
+ */
+const PETPOOJA_STATUS_DOCS = [
+  "references/accepted-residuals.md",
+  "PRODUCTION_HANDOFF.md",
+  "references/known_issues.md",
+];
+const PETPOOJA_OLD_CLAIM =
+  /0\s*\/\s*1568|No live branch ID mapping|No production merchant keys|Set in `functions\/\.env` and toggle/i;
+const PETPOOJA_SNAPSHOT_MARKER = /\b(?:dated snapshot|snapshot|superseded|historical)\b|2026-12-04/i;
+
+test("Petpooja production status registers state the linked outlet and mapped products", () => {
+  for (const doc of PETPOOJA_STATUS_DOCS) {
+    const text = readFileSync(path.join(ROOT, doc), "utf8");
+    assert.match(text, /47\s*(?:\/|of)\s*1,?568/, `${doc}: the 47/1,568 mapping count is missing`);
+    assert.match(text, /135148/, `${doc}: the linked outlet restId 135148 is missing`);
+    assert.match(text, /rest_navrangpura/, `${doc}: the 56 legacy unmapped products are missing`);
+    text.split(/\r?\n/).forEach((line, index) => {
+      if (!PETPOOJA_OLD_CLAIM.test(line)) return;
+      assert.match(
+        line,
+        PETPOOJA_SNAPSHOT_MARKER,
+        `${doc}:${index + 1} stale Petpooja status without a dated-snapshot marker: ${line.trim().slice(0, 160)}`,
+      );
+    });
+  }
+});
+
+/**
+ * W20-R7-F04: the only real sandbox outlet is 5439 Burgonomics DEMO; the app has
+ * no "Ahmedabad Central" branch. The keys request must not name it (the store
+ * guide keeps the warning against claiming it).
+ */
+test("the keys request names the real sandbox outlet, never 'Ahmedabad Central'", () => {
+  const keys = readFileSync(path.join(ROOT, "KEYS_REQUEST_FOR_BURGONOMICS.md"), "utf8");
+  assert.doesNotMatch(
+    keys,
+    /Ahmedabad Central/,
+    "KEYS_REQUEST_FOR_BURGONOMICS.md still names the non-existent demo branch",
+  );
+  assert.match(keys, /Burgonomics DEMO/, "the real Petpooja sandbox outlet must be named");
+  const guide = readFileSync(path.join(ROOT, "STORE_SUBMISSION_GUIDE.md"), "utf8");
+  assert.match(guide, /demo branch called "Ahmedabad Central"/, "the guide's warning against claiming it must stay");
+});
+
+/**
+ * W20-R7-F02: secret asks go through a password manager or the provider console,
+ * never WhatsApp/email. A line that instructs a reply/paste/share of secrets
+ * must also name the secure channel (or forbid the insecure one).
+ */
+const SECRET_HANDOVER_DOCS = ["KEYS_REQUEST_FOR_BURGONOMICS.md", "client-handover/FINAL_WHATSAPP_MESSAGE.md"];
+const SECRET_SEND_INSTRUCTION =
+  /\b(?:reply|send|share|paste|email|whatsapp|forward)\b[^\n]{0,100}\b(?:secrets?|credentials?|tokens?|api[- ]?keys?|private key|password)\b/i;
+const SECURE_CHANNEL =
+  /\b(?:do not|never|not|no)\b|password[-\s]?manager|secure store|provider(?:'s)? (?:own )?console|dashboard/i;
+
+test("secret handover docs route values through a password manager, never WhatsApp/email", () => {
+  for (const doc of SECRET_HANDOVER_DOCS) {
+    const text = readFileSync(path.join(ROOT, doc), "utf8");
+    assert.match(text, /password[-\s]?manager share/i, `${doc}: the password-manager channel must be named`);
+    text.split(/\r?\n/).forEach((line, index) => {
+      if (!SECRET_SEND_INSTRUCTION.test(line)) return;
+      assert.match(
+        line,
+        SECURE_CHANNEL,
+        `${doc}:${index + 1} invites sending a secret without the secure channel: ${line.trim().slice(0, 160)}`,
+      );
+    });
+  }
+});
+
+/**
+ * W20-R7-F07: functions/.github/workflows/ci.yml is never executed (GitHub only
+ * discovers root workflows); it must carry the INERT LEGACY banner and point at
+ * the real lane.
+ */
+test("the nested functions CI workflow is marked INERT LEGACY", () => {
+  const nested = readFileSync(path.join(ROOT, "functions/.github/workflows/ci.yml"), "utf8");
+  const head = nested.split(/\r?\n/).slice(0, 3).join("\n");
+  assert.match(head, /INERT LEGACY/, "the nested workflow must open with the INERT LEGACY banner");
+  assert.match(head, /\.github\/workflows\/functions-ci\.yml/, "the banner must point at the real functions CI lane");
+  assert.ok(
+    existsSync(path.join(ROOT, ".github/workflows/functions-ci.yml")),
+    "the real functions CI workflow must exist at the root",
+  );
+});
+
+/**
+ * W20-R7-F09: the credentials renderer hardcoded "prepared 28 November 2026".
+ * The date must come from --date or the source checklist, and the rendered
+ * subtitle must change when the source date changes.
+ */
+test("the credentials renderer derives its date and never hardcodes one", () => {
+  const script = path.join(ROOT, "scripts/render-aditya-credentials.mjs");
+  assert.doesNotMatch(
+    readFileSync(script, "utf8"),
+    /28 November 2026/,
+    "the renderer still carries a constant date",
+  );
+  const dir = mkdtempSync(path.join(os.tmpdir(), "credentials-render-"));
+  try {
+    const source = path.join(dir, "CREDENTIALS-NEEDED.md");
+    const out = path.join(dir, "ADITYA-CREDENTIALS-LIST.html");
+    const checklist = (date) =>
+      `# Credentials needed\n\nLast updated: ${date}\n\n## Payments\n\n### 1. Razorpay live keys\n- **What it is:** Live key id and secret\n- **Why we need it:** Production payments\n- **Status:** Needed\n`;
+    writeFileSync(source, checklist("2026-11-28"));
+    const run = (...args) =>
+      spawnSync(process.execPath, [script, ...args], {
+        env: { ...process.env, BURGONOMICS_COMMS_DIR: dir },
+        encoding: "utf8",
+      });
+    let result = run();
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(readFileSync(out, "utf8"), /prepared 28 November 2026/);
+
+    // The source date is the input: changing it changes the subtitle.
+    writeFileSync(source, checklist("2026-12-05"));
+    result = run();
+    assert.equal(result.status, 0, result.stderr);
+    const rerendered = readFileSync(out, "utf8");
+    assert.match(rerendered, /prepared 5 December 2026/);
+    assert.doesNotMatch(rerendered, /28 November 2026/);
+
+    // --date overrides the source; an unparseable value fails closed.
+    result = run("--date", "2027-01-02");
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(readFileSync(out, "utf8"), /prepared 2 January 2027/);
+    result = run("--date", "not-a-date");
+    assert.notEqual(result.status, 0, "an unparseable --date must fail");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

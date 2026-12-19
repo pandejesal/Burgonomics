@@ -1,7 +1,7 @@
 # BURGONOMICS — Store Submission & Launch Checklist
 
 **Target**: Google Play Store & Apple App Store Launch  
-**Live Firebase Backend**: `https://asia-south1-burgonomics-prod.cloudfunctions.net/api` (`asia-south1`, project `burgonomics-prod`)  
+**Firebase Backend (production host)**: `https://asia-south1-burgonomics-prod.cloudfunctions.net/api` (`asia-south1`, project `burgonomics-prod`) — as of 2026-12-18 only the **Petpooja-only `api`** is deployed there; the full API is not. Register non-Petpooja webhooks only after the full rollout.
 **Artifacts reviewed**: partner `code3` locally signed production build **rebuilt 2026-12-19** from `7afe4ba` (historical folder label `2026-12-17`); checklist last reviewed 2026-12-19
 
 ---
@@ -187,6 +187,11 @@ Register these URLs in your third-party developer consoles to receive live updat
 | **Razorpay** | Webhook URL | `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/payments/webhook` | `payment.captured`, `payment.failed`, `refund.processed`, `transfer.processed` |
 | **Borzo Logistics** | Webhook Callback URL | `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/dispatch/webhooks/borzo` | Delivery updates — **contract-gated**: do not register until the Borzo contract is confirmed |
 | **Shadowfax** | Webhook Callback URL | `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/dispatch/webhooks/shadowfax` | Rider telemetry — **contract-gated**: requires `SHADOWFAX_CONTRACT_VERIFIED` and vendor confirmation first |
+
+> **Deployment state (2026-12-18):** only the **Petpooja-only `api`** is deployed on
+> `burgonomics-prod`, so only the three Petpooja rows can be registered now.
+> Register the Razorpay, Borzo and Shadowfax webhooks after the full API rollout,
+> and only once their contracts are confirmed (see the contract-gated notes above).
 
 > These are the canonical Cloud Functions URLs for the live project
 > `burgonomics-prod` (region `asia-south1`). The real `run.app` / Cloud Run host
