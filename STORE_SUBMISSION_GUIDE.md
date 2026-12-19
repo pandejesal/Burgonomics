@@ -14,21 +14,19 @@
 | **Primary Category** | Food & Drink (Food Delivery) | Business (Operations / POS) |
 | **Content Rating** | 4+ (Apple) / Everyone (Google Play) | 4+ (Apple) / Everyone (Google Play) |
 | **Default Language** | English (en-US / en-IN) | English (en-US / en-IN) |
-| **Support URL** | `[NEEDS: production hosting base]/legal/grievance` | `[NEEDS: production hosting base]/legal/grievance` |
-| **Privacy Policy URL** | `[NEEDS: production hosting base]/legal/privacy` | `[NEEDS: production hosting base]/legal/privacy` |
-| **Terms of Service URL** | `[NEEDS: production hosting base]/legal/terms` | `[NEEDS: public URL for Partner Terms/EULA — in-app /terms drafted; legal review recommended]` (confirm the store field's URL requirement; do not paste Customer terms or invent text) |
-| **Refund & Cancellation URL** | `[NEEDS: production hosting base]/legal/refund-policy` | `[NEEDS: production hosting base]/legal/refund-policy` |
+| **Support URL** | `https://burgonomics.web.app/legal/grievance` | `https://burgonomics.web.app/legal/grievance` |
+| **Privacy Policy URL** | `https://burgonomics.web.app/legal/privacy` | `https://burgonomics.web.app/legal/privacy` |
+| **Terms of Service URL** | `https://burgonomics.web.app/legal/terms` | `[NEEDS: public URL for Partner Terms/EULA — in-app /terms drafted; legal review recommended]` (confirm the store field's URL requirement; do not paste Customer terms or invent text) |
+| **Refund & Cancellation URL** | `https://burgonomics.web.app/legal/refund-policy` | `https://burgonomics.web.app/legal/refund-policy` |
 
 **Actual shipping paths today:** the Customer app ships static legal HTML at
 `burgonomics-foundation-core/public/legal/<slug>/index.html` and publishes it at `/legal/<slug>` on its
-own Firebase Hosting target. The staging host is live as
-`https://burgonomics-7faa8.web.app/legal/<slug>` (e.g. `https://burgonomics-7faa8.web.app/legal/privacy`,
-`/legal/terms`, `/legal/refund-policy`, `/legal/grievance`, and index `/legal/`). Production
-(`burgonomics-prod`) will use the same `/legal/<slug>` paths once the manual `deploy-hosting.yml` lane
-deploys hosting with a real `TEAM_ID` (from the production `APPLE_TEAM_ID` secret); **the production
-hosting base is not confirmed yet**, so the store-form cells above keep `[NEEDS: production hosting base]`
-until the operator confirms the prod URLs and fills the base in. Never paste the staging `web.app` host
-into a production store form.
+own Firebase Hosting target. The production hosting base is `https://burgonomics.web.app` (project
+`burgonomics-prod`, hosting target `burgonomics-app` → site `burgonomics`; the legal index returned HTTP
+200 when verified 2026-12-19), e.g. `https://burgonomics.web.app/legal/privacy`. The staging twin stays
+`https://burgonomics-7faa8.web.app/legal/<slug>` for rehearsal only: never paste the staging
+`burgonomics-7faa8.web.app` host into a production store form. AASA `TEAM_ID` publication is a separate
+deploy item and still needs the production `APPLE_TEAM_ID` secret.
 
 > **`burgonomics.com` remains out of scope and unattached.** It is not the legal-docs host for this wave
 > (`burgonomics.com` is not attached to Firebase; its old site is a separate unattached marketing MPA), so
@@ -437,13 +435,16 @@ only to `burgonomics-prod`.
   recommended.** Do not invent terms text or reuse Customer terms without owner decision, and confirm a
   public URL if the store field requires one.
 - [ ] **Play account-deletion web URL — page shipped; enter live production URL.** `/legal/delete-account`
-  is generated for Customer and Partner staff accounts (staging:
-  `https://burgonomics-7faa8.web.app/legal/delete-account`). Confirm the production URL after
-  `deploy-hosting` and enter it on both Play Data Safety forms.
-- [ ] **Production hosting base / legal URLs** — staging ships at
-  `https://burgonomics-7faa8.web.app/legal/<slug>`; production base is unconfirmed until `deploy-hosting`
-  runs with a real `APPLE_TEAM_ID` and prod hosting secrets. Keep `[NEEDS: production hosting base]` until
-  confirmed.
+  is generated for Customer and Partner staff accounts. The production base is
+  `https://burgonomics.web.app` (verified 2026-12-19), so the URL to enter on both Play Data Safety
+  forms is `https://burgonomics.web.app/legal/delete-account` once that exact page returns HTTP 200
+  (staging twin: `https://burgonomics-7faa8.web.app/legal/delete-account`).
+- [x] **Production hosting base / legal URLs** — production base is
+  `https://burgonomics.web.app` (project `burgonomics-prod`, target `burgonomics-app`, site
+  `burgonomics`; legal index verified live 2026-12-19), e.g.
+  `https://burgonomics.web.app/legal/privacy`. Staging stays
+  `https://burgonomics-7faa8.web.app/legal/<slug>` for rehearsal only. AASA `TEAM_ID` publication
+  remains a separate deploy item.
 - [x] Store App Icons (512x512 RGBA for Play, 1024x1024 source artwork) and Feature Graphics (1024x500) generated.
 - [ ] **Data Safety / Privacy labels confirmed separately per app.** Customer and Partner tables in §4 are
   separate; account holder confirmations still pending.
@@ -516,7 +517,7 @@ only to `burgonomics-prod`.
 - FCM + App Check (Play Integrity) now have real server-side app records for the new IDs.
 
 ### 8.4 SME findings shaping the E2E proof
-- **`PETPOOJA_SANDBOX_MAPPING_CODE` is dead config** — read by no code. The canonical outlet binding is Firestore `branch_secrets/{branchId}.petpoojaStoreId` (the KOT/cancel outlet address; fail-closed 503 if unset) together with `branch_secrets/{branchId}.petpoojaRestId` (the branch rest code), with the same restID mirrored at `stores/{storeId}.petpoojaRestId` for the Delivery-menu join (`products.restId`). `branches/{id}.petpoojaStoreId` is the LEGACY staff-readable field and is not read under `BRANCH_SECRETS_STRICT=true` (production) — backfill it away, never trust it as a link. Payload `restID` is filled at `functions/src/modules/petpooja/orderPush.ts` (customer order push + partner POS converge here).
+- **`PETPOOJA_SANDBOX_MAPPING_CODE` is dead config** — read by no code. `31z58ciw0h` is the DEMO outlet's (restaurant 5439) real menu-sharing code, used as its `restID` through the linked `branch_secrets` binding (the sandbox save-order echo returns the same `restID`). The canonical outlet binding is Firestore `branch_secrets/{branchId}.petpoojaStoreId` (the KOT/cancel outlet address and outbound `restID`; fail-closed 503 if unset) together with `branch_secrets/{branchId}.petpoojaRestId` (the branch rest-code mirror), with the same value mirrored at `stores/{storeId}.petpoojaRestId` for the Delivery-menu join (`products.restId`). `branches/{id}.petpoojaStoreId` is the LEGACY staff-readable field and is not read under `BRANCH_SECRETS_STRICT=true` (production) — backfill it away, never trust it as a link. Payload `restID` is filled at `functions/src/modules/petpooja/orderPush.ts` (customer order push + partner POS converge here).
 - Customer order flow while Petpooja flag off: order **persists**, `petpoojaStatus:"Failed"` (`ordersService.ts:242-251`) — not an order-loss bug.
 - No script anywhere hits the real sandbox; shortest proof = direct POST (`references/petpooja_save_order_api.md:119-125`).
 - Local run: `firebase emulators:start` — functions 5001 / firestore 8085 / auth 9099 / UI 4000; `functions/.env` loads at runtime; no host gating on Petpooja client; App Check monitor mode (`APP_CHECK_ENFORCEMENT=false`) so curl/device calls aren't blocked.
@@ -546,9 +547,9 @@ only to `burgonomics-prod`.
 > historical and are **not** the URLs to put in a store form. `burgonomics.com` remains out of scope for
 > this wave and is not attached to Firebase; its legal paths are not the docs host. The legal pages the
 > apps actually need (privacy, terms, refund/cancellation, grievance) now ship **as static HTML inside the
-> Customer app** and are published at `/legal/<slug>` on its own hosting target — staging today at
-> `https://burgonomics-7faa8.web.app/legal/<slug>`, with the production base pending until the
-> `deploy-hosting` lane deploys `burgonomics-prod` (operator fills the prod base). See §1's URL table and
+> Customer app** and are published at `/legal/<slug>` on its own hosting target — staging twin
+> `https://burgonomics-7faa8.web.app/legal/<slug>`, production base `https://burgonomics.web.app`
+> (verified live 2026-12-19). See §1's URL table and
 > `client-handover/STORE_SUBMISSION_CHECKLIST.md` §0. Read this section as history only; do not re-run its
 > custom-domain attach plan.
 
@@ -577,7 +578,7 @@ only to `burgonomics-prod`.
 | Existing app sites (`burgonomics-7faa8`, `burgonomics-partner`) | ✅ unchanged |
 
 ### 9.4 Remaining for user (Phase 3 close-out) — superseded
-1. **Do not attach `burgonomics.com` for this wave** — the domain is out of scope and unattached; this old close-out step is obsolete. The legal docs ship on the Customer app's own hosting at `/legal/<slug>` (staging `https://burgonomics-7faa8.web.app/legal/<slug>`; production base pending the `deploy-hosting` lane).
+1. **Do not attach `burgonomics.com` for this wave** — the domain is out of scope and unattached; this old close-out step is obsolete. The legal docs ship on the Customer app's own hosting at `/legal/<slug>` (production `https://burgonomics.web.app/legal/<slug>`, verified live 2026-12-19; staging `https://burgonomics-7faa8.web.app/legal/<slug>`). Whether the brand custom domain should also serve them remains an owner decision.
 
 ### 9.5 Carried forward
 - **Phase 2 E2E save_order proof**: still blocked on Petpooja trio (user: "coming later"); direct-POST probe → emulator chain → live deploy sequence ready per §8.6.
@@ -627,4 +628,4 @@ only to `burgonomics-prod`.
 - ✅ **Core `Android Build (Capacitor)` = SUCCESS** (run `37866985230`, 3m46s): fixed signing job decoded `RELEASE_KEYSTORE_BASE64`, sed-guard passed, AAB+APK artifacts uploaded (249/249 MB). **Downloaded CI AAB → keytool signer SHA256 `15:3F:30:0D...` = exact Phase 1 core release-keystore cert** → full secret→runner→signed-AAB chain proven.
 - Pre-existing reds (identical on `main` since Sep 20 — NOT mine, listed for orchestrator): core `CI` job (web typecheck, Firestore-rules suite, android-debug), core `iOS Build` (Xcode 15.4 vs Capacitor 8 SPM — documented in 10.1). Partner run `37866942131`: gitleaks ✅; web ❌ = **TS errors in `src/admin/*` on the remote base** (sibling domain — local ui-sweep likely has newer fixes); android-debug ❌ = `./gradlew: Permission denied` (exec bit lost in repo); iOS-sim ❌ = job runs `cap sync` without a web build. My new jobs already guard all three (chmod + build-before-sync) and correctly **SKIP on push** (dispatch-only) — they cannot run until the workflow files land on default branches (`workflow_dispatch` requires default-branch presence).
 - 🟠 **Size defect (relay)**: AAB = 249 MB uncompressed 260 MB — dominated by `base/assets/public/images/menu/*.jpg` (single photos up to **14 MB**; menu images ≈ 210 MB total). Risks Play's base-AAB upload cap (~200 MB initial) and blows past Apple's 200 MB cellular threshold. Fix = squash menu JPGs (target <500 KB each → AAB ≈ 20-30 MB). Web assets = sibling/orchestrator content lane — reported, not edited.
-- **Historical (2026-10-09) Petpooja E2E prep (from the two PDFs)**: public IP to whitelist = **103.250.137.67** (laptop egress; dashboard + sandbox API IP-locked). ⚠️ Historical: that laptop IP was for sandbox dashboard access at the time, and the production server's static egress is **34.180.60.7** (Cloud NAT; whitelist that for live calls, see `client-handover/PETPOOJA_WHITELIST_EMAIL.md`). Tokens trio = sandbox dashboard **Configuration** tab (email-sent dashboard login = the creds already in `functions/.env`). `restID` is NOT the sandbox mapping code: `PETPOOJA_SANDBOX_MAPPING_CODE` is dead config read by no code (§8.4); the canonical outlet binding is `branch_secrets/{branchId}.petpoojaStoreId`. **Sandbox save_order endpoint differs**: `https://qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com/V1/save_order` (guide) vs our current default `PETPOOJA_ORDER_URL=https://47pfzh5sf2.execute-api.ap-southeast-1.amazonaws.com/V1/save_order` (`functions/src/config/env.ts`; this 2026-10-09 log recorded `developerapi.petpooja.com/V1/save_order` at the time) — probe both in §8.6 step 1. ⚠️ Open question for Petpooja: are API calls IP-locked too (only laptop whitelisted)? Live calls egress from **GCP Cloud Functions**, not this laptop — need GCP egress whitelisted (or Cloud NAT static IP) before live E2E passes.
+- **Historical (2026-10-09) Petpooja E2E prep (from the two PDFs)**: public IP to whitelist = **103.250.137.67** (laptop egress; dashboard + sandbox API IP-locked). ⚠️ Historical: that laptop IP was for sandbox dashboard access at the time, and the production server's static egress is **34.180.60.7** (Cloud NAT; whitelist that for live calls, see `client-handover/PETPOOJA_WHITELIST_EMAIL.md`). Tokens trio = sandbox dashboard **Configuration** tab (email-sent dashboard login = the creds already in `functions/.env`). `restID` comes from the linked outlet binding `branch_secrets/{branchId}.petpoojaStoreId` (the DEMO outlet's is its real menu-sharing code `31z58ciw0h`, echoed as `restID` by the sandbox save-order API), not the dead `PETPOOJA_SANDBOX_MAPPING_CODE` config (§8.4). **Sandbox save_order endpoint differs**: `https://qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com/V1/save_order` (guide) vs our current default `PETPOOJA_ORDER_URL=https://47pfzh5sf2.execute-api.ap-southeast-1.amazonaws.com/V1/save_order` (`functions/src/config/env.ts`; this 2026-10-09 log recorded `developerapi.petpooja.com/V1/save_order` at the time) — probe both in §8.6 step 1. ⚠️ Open question for Petpooja: are API calls IP-locked too (only laptop whitelisted)? Live calls egress from **GCP Cloud Functions**, not this laptop — need GCP egress whitelisted (or Cloud NAT static IP) before live E2E passes.

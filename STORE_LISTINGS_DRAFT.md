@@ -206,13 +206,14 @@ shells.
 | Grievance / support contact page | `/legal/grievance` |
 | Index of all four | `/legal/` |
 
-Hosting base today — **staging only** (`burgonomics-7faa8`, target
-`burgonomics-app`, site `burgonomics-7faa8.web.app`), so the full staging URLs are
-e.g. `https://burgonomics-7faa8.web.app/legal/privacy`.
-
-`[NEEDS: the production hosting base URL once `burgonomics-prod` hosting is
-deployed]` — fill this in before typing a URL into either console. Do **not**
-paste a `web.app` staging URL into a production store form.
+Hosting base: production is `https://burgonomics.web.app` (project
+`burgonomics-prod`, target `burgonomics-app`, site `burgonomics`; legal index
+verified live 2026-12-19), so the full production URLs are e.g.
+`https://burgonomics.web.app/legal/privacy`. The staging twin
+`https://burgonomics-7faa8.web.app` is for rehearsal only. Do **not** paste the
+staging `burgonomics-7faa8.web.app` URL into a production store form.
+`burgonomics.com` is not attached; whether the brand custom domain should also
+serve these pages is a separate owner decision.
 
 In-app, the same four documents are at `/privacy`, `/terms`, `/refund-policy`
 and `/grievance`, linked from the sign-in screen (terms + privacy) and from
@@ -342,8 +343,8 @@ upload; `NSPhotoLibraryUsageDescription` is deliberately absent.
 ## 9. Open items only a human can close
 
 - [ ] The one release-blocking legal fact in `LEGAL-FACTS-NEEDED.md` (see §4): real per-outlet FSSAI licence number(s). Operational note: keep the temporary `support@burgonomics.com` legal contact monitored, and create dedicated privacy/nodal mailboxes later.
-- [ ] Production hosting base URL for the legal pages (staging is `https://burgonomics-7faa8.web.app/legal/<slug>`; prod pending `deploy-hosting` with real `APPLE_TEAM_ID`).
-- [ ] Play account-deletion web URL — `/legal/delete-account` page shipped; confirm the live production URL after `deploy-hosting` and enter it on both Play forms.
+- [x] Production hosting base URL for the legal pages: `https://burgonomics.web.app` (verified live 2026-12-19; project `burgonomics-prod`, target `burgonomics-app`, site `burgonomics`). Staging remains `https://burgonomics-7faa8.web.app/legal/<slug>`; `burgonomics.com` is unattached and the brand-domain choice is the owner's.
+- [ ] Play account-deletion web URL — `/legal/delete-account` page shipped; confirm `https://burgonomics.web.app/legal/delete-account` returns HTTP 200 and enter it on both Play forms.
 - [ ] Partner app Terms/EULA — shipped inside the Partner app at `/terms` (owner decision 2026-12-16); internal consistency review completed 2026-12-17, independent lawyer review recommended, and confirm a public URL if the store field requires one. Do not invent text or reuse Customer terms.
 - [ ] Reviewer access for the Customer app: production test phone number configured 2026-12-17 and API-level sign-in verified; test number + fixed code in store review notes only; app UI OTP sign-in still NOT verified on physical Android and iOS.
 - [ ] Reviewer account for the Partner app (demo branch, fake data; existence/sign-in still unverified).

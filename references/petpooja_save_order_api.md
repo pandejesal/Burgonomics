@@ -810,8 +810,9 @@ dry-run first. Pre-change snapshot:
 `scripts/petpooja-demo-linkage-applied.json`.
 
 - **`branches/demo`** — `petpoojaStoreId: "31z58ciw0h"` (the outlet's real menu
-  sharing code, restaurant 5439), `petpoojaRestId` mirrored, `active: true`,
-  Ahmedabad coordinates, `isDemoOutlet: true`.
+  sharing code for restaurant 5439, used as its `restID`; the sandbox save-order
+  echo returns the same `restID`), `petpoojaRestId` mirrored,
+  `active: true`, Ahmedabad coordinates, `isDemoOutlet: true`.
 - **`stores/demo`** — `petpoojaRestId: "31z58ciw0h"`, `partnerBranchId: "demo"`,
   plus `hours`, `supports.{delivery,takeaway,dineIn} === true`, `pricing` and
   finite lat/lng. Each of those is required for `mapStoreDoc` to render the store
@@ -819,6 +820,16 @@ dry-run first. Pre-change snapshot:
 - **`storeBranchRegistry.ts`** — the registry's first (and only) `verified: true`
   link, `demo → demo`. Every other outlet stays unmapped.
 - **14 branches** — `petpoojaStoreId: "str_001"…"str_016"` → `null`.
+
+> Note: `31z58ciw0h` is the DEMO outlet's real menu-sharing code and is the
+> `restID` this integration sends for restaurant 5439 through the
+> `branch_secrets/demo.petpoojaStoreId` binding (the sandbox save-order echo
+> returns the same `restID`). `PETPOOJA_SANDBOX_MAPPING_CODE` is dead config
+> read by no code and is never the source. The `petpoojaRestId` fields above
+> mirror that menu-sharing value for the Delivery-menu join (`products.restId`).
+> Live outlets' restIDs must be obtained from Petpooja and stored in
+> `branch_secrets/{branchId}.petpoojaStoreId` (see
+> `KEYS_REQUEST_FOR_BURGONOMICS.md`).
 
 **What was deliberately NOT cleared, and why the cleanup plan was wrong about
 it.** `stores/*.petpoojaRestId` (`rest_<slug>` on all 16) *looks* like the same

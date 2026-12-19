@@ -22,22 +22,19 @@ hosting** (not `burgonomics.com`, which is out of scope for this wave and remain
 | `/legal/` | index of the four | — |
 
 The static files live at `burgonomics-foundation-core/public/legal/<slug>/index.html`.
-Hosting base today — staging (`burgonomics-7faa8`, target `burgonomics-app`):
-`https://burgonomics-7faa8.web.app/legal/<slug>` → e.g.
-`https://burgonomics-7faa8.web.app/legal/privacy`.
-Production (`burgonomics-prod`) uses the same `/legal/<slug>` paths once the `deploy-hosting` workflow
-deploys the production hosting target with a real `TEAM_ID` (from `APPLE_TEAM_ID`). **The production
-hosting base is not confirmed yet**, so store forms keep `[NEEDS: production hosting base]` until the
-release worker confirms the live prod URL and fills it in; never paste the staging `web.app` URL into a
-production store form.
+Production hosting base: `https://burgonomics.web.app` (project `burgonomics-prod`, target
+`burgonomics-app` → site `burgonomics`; legal index verified live 2026-12-19) → e.g.
+`https://burgonomics.web.app/legal/privacy`. The staging twin stays
+`https://burgonomics-7faa8.web.app/legal/<slug>` for rehearsal only; never paste the staging
+`burgonomics-7faa8.web.app` URL into a production store form. AASA `TEAM_ID` publication is a
+separate deploy item that still needs the production `APPLE_TEAM_ID` secret.
 
-**Play account-deletion web URL — page shipped; live production URL pending deployment.** Google Play
-requires a web URL where users can request account deletion. The static publisher now generates
-`public/legal/delete-account/index.html` (Customer in-app steps + email channel, and Burgonomics Partner
-staff-account steps) and the legal index links to it. Staging serves it at
-`https://burgonomics-7faa8.web.app/legal/delete-account`; the production URL
-(`[NEEDS: production hosting base]/legal/delete-account`) must be confirmed live with HTTP 200 after
-`deploy-hosting`, then entered in both Play Console forms. Never paste the staging `web.app` URL into a
+**Play account-deletion web URL.** Google Play requires a web URL where users can request
+account deletion. The static publisher generates `public/legal/delete-account/index.html`
+(Customer in-app steps + email channel, and Burgonomics Partner staff-account steps) and the
+legal index links to it. Enter `https://burgonomics.web.app/legal/delete-account` in both Play
+Console forms once that exact page returns HTTP 200 (staging twin:
+`https://burgonomics-7faa8.web.app/legal/delete-account`). Never paste the staging URL into a
 production store form.
 
 ### 0.1 Missing facts — 0 open
@@ -106,10 +103,11 @@ operational note in §0.3.
       substitute and no partner terms are invented here. Remaining work: confirm the store form's terms
       field can point at the Partner app route (or a public web URL if the store requires one). Do not
       paste Customer terms.
-- [ ] **Production hosting base and AASA `TEAM_ID`.** Production hosting is not confirmed yet; store legal
-      URL fields keep `[NEEDS: production hosting base]` until `deploy-hosting` runs with the production
-      `APPLE_TEAM_ID`, `FIREBASE_SERVICE_ACCOUNT`, `MOBILE_PRODUCTION_ENV` and
-      `GOOGLE_SERVICES_JSON_BASE64` secrets and the live `/legal/*` URLs return HTTP 200.
+- [ ] **AASA `TEAM_ID` publication.** The production hosting base is confirmed: `https://burgonomics.web.app`
+      (verified live 2026-12-19), so store legal URL fields use it now. The remaining piece is the
+      production AASA `TEAM_ID`: `deploy-hosting` must run with the production `APPLE_TEAM_ID`,
+      `FIREBASE_SERVICE_ACCOUNT`, `MOBILE_PRODUCTION_ENV` and `GOOGLE_SERVICES_JSON_BASE64` secrets, and
+      the live `/legal/*` URLs must return HTTP 200.
 
 ### 0.5 How to check the state, and what "done" looks like
 
@@ -218,9 +216,9 @@ Register these URLs in your third-party developer consoles to receive live updat
    - **App or game**: `App`
    - **Free or paid**: `Free`
 3. Under **App Content**:
-   - **Privacy Policy**: `[NEEDS: production hosting base]/legal/privacy` — staging ships today at
-     `https://burgonomics-7faa8.web.app/legal/privacy`; fill in the confirmed production base before
-     submitting. See §0; never `burgonomics.com`.
+   - **Privacy Policy**: `https://burgonomics.web.app/legal/privacy` (production base verified 2026-12-19;
+     staging twin `https://burgonomics-7faa8.web.app/legal/privacy` is rehearsal only). See §0; never
+     `burgonomics.com`.
    - **App Access / Reviewer Credentials**: Select "All or some functionality is restricted" and add the
      credentials **only in the Play Console review notes** (never in this file, repository, docs or chat).
      The reviewer phone test number and app UI OTP sign-in are not yet verified — see §0.4:
@@ -255,9 +253,9 @@ Register these URLs in your third-party developer consoles to receive live updat
    - **Default language**: `English (India)`
    - **Category**: `Business`
 2. Under **App Content**:
-   - **Privacy Policy**: `[NEEDS: production hosting base]/legal/privacy` — staging ships today at
-     `https://burgonomics-7faa8.web.app/legal/privacy`; fill in the confirmed production base before
-     submitting. See §0; never `burgonomics.com`.
+   - **Privacy Policy**: `https://burgonomics.web.app/legal/privacy` (production base verified 2026-12-19;
+     staging twin `https://burgonomics-7faa8.web.app/legal/privacy` is rehearsal only). See §0; never
+     `burgonomics.com`.
    - **Terms/EULA (Partner app)**: being drafted/shipped inside the Partner app at `/terms` (owner
      decision 2026-12-16); legal review is recommended. Confirm a public URL for the store field if
      Play requires one — do not paste the Customer `/legal/terms` or invent terms text (see §0.4).

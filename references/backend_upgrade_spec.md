@@ -141,6 +141,7 @@ franchise's bank details are required for the manual payout; see
 #### 1. Split calculation
 
 ```ts
+// LEGACY: loyalty was retired 2026-11-20; loyaltyDiscount is 0 for new orders.
 const netFoodPaise = Math.round((foodSubtotal - discount - loyaltyDiscount) * 100);
 const commission = brandCommissionForPreGstNetFood(netFoodPaise); // 5% of pre-GST netFood + 18% GST
 const customerCourierPaise = Math.round(customerDeliveryFee * 100); // 0 when free
@@ -205,6 +206,8 @@ refund. Razorpay Route transfer/reversal calls are not part of the live path
     };
     timeline: TicketEvent[];
     resolution?: {
+      // LEGACY/refused: "loyalty_credit" survives only for historical tickets;
+      // tickets.service.ts refuses it (refuseRetiredLoyalty) since loyalty was retired 2026-11-20.
       action: "full_refund" | "partial_refund" | "discount_coupon" | "loyalty_credit" | "explanation";
       amount?: number;
       couponCode?: string;

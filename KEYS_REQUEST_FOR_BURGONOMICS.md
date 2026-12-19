@@ -58,7 +58,7 @@ Please ask for one TEST outlet + all LIVE outlets:
 - [ ] `PETPOOJA_APP_SECRET` — TEST + LIVE
 - [ ] `PETPOOJA_ACCESS_TOKEN` — TEST + LIVE
 - [ ] `PETPOOJA_WEBHOOK_SECRET` (inbound callback bearer token; or a per-outlet token map)
-- [ ] `restID` for each outlet — e.g. Test: the Petpooja sandbox outlet `5439 Burgonomics DEMO` (mapping code `31z58ciw0h`), plus all live stores
+- [ ] `restID` for each outlet (the outlet's Petpooja restaurant/menu-sharing code, stored in `branch_secrets/{branchId}.petpoojaStoreId` and sent as `restID`; ask Petpooja for live stores) — confirmed for Test: sandbox outlet `5439 Burgonomics DEMO` = `31z58ciw0h` (echoed as `restID` by the sandbox save-order API). `PETPOOJA_SANDBOX_MAPPING_CODE` is dead config read by no code, never the source. Note: `31z58ciw0h` is this DEMO outlet's real menu-sharing code, not a placeholder.
 
 What to ask Petpooja for:
 1. Sandbox outlet credentials for testing + live credentials per outlet.
@@ -157,7 +157,7 @@ What to ask Shadowfax for:
 ## 7. Business / Legal — Required before Live payments
 
 - [ ] GSTIN + FSSAI license + current-account details
-- [ ] Live legal pages on the production hosting base (base still pending confirmation): `/legal/privacy`, `/legal/terms`, `/legal/refund-policy`, `/legal/grievance`, `/legal/delete-account` (whether the brand custom domain should also serve them is a separate owner decision). The in-app `/support` route is a support screen, not a legal page.
+- [ ] Live legal pages on the production hosting base `https://burgonomics.web.app` (verified 2026-12-19): `/legal/privacy`, `/legal/terms`, `/legal/refund-policy`, `/legal/grievance`, `/legal/delete-account` (whether the brand custom domain should also serve them is a separate owner decision; `burgonomics.com` is not attached). The in-app `/support` route is a support screen, not a legal page.
 - [ ] Support contact stays `support@burgonomics.com` (owner-set)
 - [ ] Confirm the owner-approved branch settlement terms per branch (5% of pre-GST net food + 18% GST on the commission, month-end statement) before any payout
 

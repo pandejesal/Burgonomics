@@ -339,7 +339,7 @@ Approval for the global no-mistakes worker binding was exercised. **Outcome: `CO
 Writes performed: NONE** — the approved binding already existed and was preserved.
 
 **Scoped state of `%USERPROFILE%\.no-mistakes\config.yaml`** (12,145 bytes, mtime 2026-10-24 22:55:28, unchanged
-before and after; ACL unchanged: SYSTEM/Administrators/DELL FullControl):
+before and after; ACL unchanged: SYSTEM/Administrators/<local-user> FullControl):
 
 | Scoped key | Value | Action |
 | --- | --- | --- |
