@@ -4,8 +4,8 @@
  * Customer-facing tracking links originate from order docs, and staff can
  * store arbitrary riderTrackingUrl values via manual rider assignment. An
  * unguarded href turns any compromised/mistyped entry into a phishing link
- * behind a trusted "Porter Live Radar" label. Only porter.in tracking URLs
- * ever render as links.
+ * behind a trusted tracking label. Only the courier hosts our live adapters
+ * actually return may render as links, and only over https.
  *
  * Staff/operator-supplied links (campaign deep links, promo images, courier
  * tracking URLs) render in apps and push payloads. Unchecked they become
@@ -31,20 +31,39 @@ export function isSafeImageUrl(url: string): boolean {
 }
 
 /**
- * Courier tracking links: https porter.in (or configured Porter base) only.
- * Customer-facing tracking links originate from order docs, and staff can
- * store arbitrary riderTrackingUrl values via manual rider assignment. An
- * unguarded href turns any compromised/mistyped entry into a phishing link
- * behind a trusted "Porter Live Radar" label. Only porter.in tracking URLs
- * ever render as links.
+ * Courier hosts whose tracking pages may be linked, mirroring the two apps:
+ * - Borzo: `borzo.adapter.ts` reads `tracking_url` (links live on borzo.in /
+ *   borzodelivery.com);
+ * - Shadowfax: `shadowfax.adapter.ts` reads `track_url`/`tracking_url`
+ *   (shadowfax.in);
+ * - Porter: legacy bookings already stored in Firestore (porter.in).
+ */
+const TRACKING_HOSTS: readonly string[] = [
+  "porter.in",
+  "borzo.in",
+  "borzodelivery.com",
+  "shadowfax.in",
+];
+
+/** Exact host or a subdomain of it — never a look-alike like notporter.in. */
+function hostMatches(host: string, allowedHost: string): boolean {
+  return host === allowedHost || host.endsWith(`.${allowedHost}`);
+}
+
+/**
+ * Courier tracking links: https on an allowlisted courier host only.
+ * `porterBaseHost` is the legacy override for deployments that front Porter on
+ * another host; it gets the same exact-or-subdomain match.
  */
 export function isSafeTrackingUrl(url: string, porterBaseHost?: string): boolean {
   const v = url.trim();
   if (!/^https:\/\/[^\s"'<>]+$/.test(v)) return false;
   try {
-    const host = new URL(v).hostname.toLowerCase();
-    if (host === "porter.in" || host.endsWith(".porter.in")) return true;
-    if (porterBaseHost && host === porterBaseHost.toLowerCase()) return true;
+    const parsed = new URL(v);
+    if (parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase();
+    if (TRACKING_HOSTS.some((allowed) => hostMatches(host, allowed))) return true;
+    if (porterBaseHost && hostMatches(host, porterBaseHost.toLowerCase())) return true;
     return false;
   } catch {
     return false;
