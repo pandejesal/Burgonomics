@@ -1,8 +1,10 @@
 # Third-party integrations — mail review, drafts & finishable work (2026-12-10)
 
 > **Dated snapshot (2026-12-10) — superseded where it conflicts with current evidence.**
-> Current truth: both iOS privacy manifests exist (Customer 11 / Partner 8 declared types),
-> zero `[TO BE SUPPLIED]` marks remain on the published legal pages, production has 1 test
+> Current truth: both iOS privacy manifests exist (Customer 11 / Partner 8 declared types);
+> the committed legal source carries zero `[TO BE SUPPLIED]` marks, but the LIVE legal pages
+> still serve the pre-2026-12-19 stale build as of 2026-12-20 (a redeploy is pending owner
+> `APPLE_TEAM_ID` + live Razorpay key/deploy credentials); production has 1 test
 > phone number configured (2026-12-17), the mailbox item is operational (temporary
 > `support@burgonomics.com`, owner decision 2026-12-16), and a named Grievance
 > Officer/phone is NOT required (owner decision 2026-12-10). See

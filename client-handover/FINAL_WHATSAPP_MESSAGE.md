@@ -1,7 +1,7 @@
 # Burgonomics — FINAL WhatsApp message (ready to paste)
 
 > Paste the block below into the Burgonomics group. Client-facing only.
-> Status as of 2026-12-19. The partner production build is ready; the customer
+> Status as of 2026-12-20. The partner production build is ready; the customer
 > production build is still blocked on the live Razorpay publishable key and the
 > per-outlet FSSAI licences, so no production customer artifact exists yet.
 
@@ -10,7 +10,7 @@
 BURGONOMICS — FINAL iOS + ANDROID BUILD REQUIREMENTS
 
 Status: the partner (POS/KDS) production Android build is ready — version 1.0.1,
-versionCode 3, rebuilt 19 December 2026 from the final fix head. The customer app's production Android
+versionCode 3, rebuilt 20 December 2026 from the final fix head. The customer app's production Android
 build is NOT ready yet: it needs the live Razorpay publishable key and your
 per-outlet FSSAI licence numbers before we can produce and upload a production
 customer build. The customer build we can show you today is a staging test

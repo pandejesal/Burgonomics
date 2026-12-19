@@ -4,7 +4,7 @@
 > This page records the 29 November 2026 emulator test run only. The current
 > partner production artifact is
 > `client-handover/release-builds/2026-12-17/burgonomics-partner-ANDROID-PRODUCTION-v1.0.1-code3.aab`
-> (and its `.apk`), **rebuilt 19 December 2026** (the `2026-12-17/` folder label
+> (and its `.apk`), **rebuilt 20 December 2026** (the `2026-12-17/` folder label
 > is historical; versionCode 3 is reused and the SHA-256 identifies the binary).
 > There is still **no production
 > customer build**: the newest customer artifact is the 2026-12-16
@@ -38,7 +38,7 @@ Do NOT send the files named `burgonomics-*-release.apk` (15 Nov build) — they 
 ## Historical message that was sent with the 29 Nov APK
 
 > Kept for the record only. Do not resend: today's partner build is the
-> `code3` production artifact (rebuilt 2026-12-19; `2026-12-17/` folder label
+> `code3` production artifact (rebuilt 2026-12-20; `2026-12-17/` folder label
 > historical), and the customer app has no
 > production build yet (only the 2026-12-16 staging test build, which must not
 > be uploaded).

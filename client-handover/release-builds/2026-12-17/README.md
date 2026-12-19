@@ -1,11 +1,11 @@
-# Android signed artifacts — rebuilt 19 December 2026
+# Android signed artifacts — rebuilt 20 December 2026
 
-Partner production rebuild (versionCode `3`) from partner HEAD `3955077` with the
-production web/native config, rebuilt on **19 December 2026**. The folder label
+Partner production rebuild (versionCode `3`) from partner HEAD `1e1f0bb` with the
+production web/native config, rebuilt on **20 December 2026**. The folder label
 `2026-12-17` is historical: this folder is reused across waves and versionCode `3`
 has been rebuilt repeatedly, so the folder date is not the build date — the
-SHA-256 hashes below identify the binaries. Partner `3955077` was committed on
-2026-12-19, so a 17 December build date
+SHA-256 hashes below identify the binaries. Partner `1e1f0bb` was committed on
+2026-12-20, so a 17 December build date
 would predate its own source commit.
 
 Signed with the repository release keystore; the
@@ -15,16 +15,16 @@ APK signing certificate SHA-256 matches the `assetlinks.json` fingerprint
 ## Partner app — production build
 
 - `burgonomics-partner-ANDROID-PRODUCTION-v1.0.1-code3.aab`
-  - SHA-256: `fbf3c41ce34506c39c4cb26857ec474583f839684b165d870b0c82d48577c239`
-  - Size: 27,962,366 bytes
+  - SHA-256: `b7fb90a62668017b7bcebd610d86c3203dfc3c4efbd92aa7c0bdf8ee2071a6e3`
+  - Size: 27,963,036 bytes
 - `burgonomics-partner-ANDROID-PRODUCTION-v1.0.1-code3.apk`
-  - SHA-256: `f99c7461fb3f137f03f60cc585cd8375f6e0777df39b108b9502dadddc5c8d99`
-  - Size: 28,409,987 bytes
+  - SHA-256: `b59659d483eac4a49eb7f895191e27d9e9281f2a27539d4d85e28c7ef0d4a90e`
+  - Size: 28,410,655 bytes
 - Version: `1.0.1` (versionCode `3`), application ID `com.burgonomics.partner`.
 - Web/JS config: production (`VITE_APP_ENV=production`,
   `VITE_FIREBASE_PROJECT_ID=burgonomics-prod`).
 - Native Firebase config: production `google-services.json` (`burgonomics-prod`).
-- Source/provenance: partner HEAD `3955077` on a clean checkout, built **locally**
+- Source/provenance: partner HEAD `1e1f0bb` on a clean checkout, built **locally**
   (not through the CI `android-release-aab.yml` lane) with the repository release
   keystore and the production env via `gradle bundleRelease` / `assembleRelease`.
   The committed `version.properties` was `VERSION_CODE=3`, so the artifacts are

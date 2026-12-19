@@ -484,6 +484,39 @@ test("the checklist names the reviewer phone/OTP blocker and keeps credentials i
   );
 });
 
+/**
+ * W24-R7-F03: the base URL is resolved, but markdown wraps a sentence at ~80
+ * columns, so a line-bounded regex missed "production base is pending until
+ * `deploy-hosting` runs ...". Flatten first, then look for a pending-base claim.
+ */
+function pendingProductionBaseProblems(name, text) {
+  const flat = text.replace(/\s+/g, " ");
+  const problems = [];
+  const patterns = [
+    /production (?:hosting )?base is (?:not confirmed|unconfirmed|pending)/i,
+    /prod(?:uction)?[^.]{0,60}pending `?deploy-hosting/i,
+  ];
+  for (const [index, pattern] of patterns.entries()) {
+    if (pattern.test(flat)) problems.push(`${name}: still claims the production hosting base is pending (pattern ${index + 1})`);
+  }
+  return problems;
+}
+
+test("REGRESSION: a wrapped pending-base claim is rejected", () => {
+  const wrapped = "production base is\npending until `deploy-hosting` runs with a real TEAM_ID";
+  const problems = pendingProductionBaseProblems("fixture.md", wrapped);
+  assert.ok(problems.length > 0, "the wrapped claim must be detected");
+  assert.ok(problems.every((problem) => problem.includes("pending")), problems.join("\n"));
+  assert.deepEqual(
+    pendingProductionBaseProblems(
+      "fixture.md",
+      "base https://burgonomics.web.app is reachable; legal content stale, redeploy pending APPLE_TEAM_ID.",
+    ),
+    [],
+    "a reachable-base + pending-redeploy statement is allowed",
+  );
+});
+
 test("the guide documents the shipped legal paths, Play deletion gap and native-lane facts", () => {
   const guide = read(GUIDE);
   for (const required of [
@@ -503,9 +536,10 @@ test("the guide documents the shipped legal paths, Play deletion gap and native-
   ]) {
     assert.ok(guide.includes(required), `${GUIDE}: missing required reconciliation text: ${required}`);
   }
-  // The production hosting base is evidence-backed (legal index live 2026-12-19);
-  // no root submission doc may still carry the old [NEEDS] marker or claim it
-  // is unconfirmed.
+  // The production hosting base is evidence-backed (HTTP 200 observed
+  // 2026-12-19); no root submission doc may still carry the old [NEEDS] marker
+  // or claim it is unconfirmed. W24-R7-F03: markdown wraps a sentence at ~80
+  // columns, so the pending-base check reads the flattened paragraph, not lines.
   for (const [name, text] of [
     [GUIDE, guide],
     [CHECKLIST, read(CHECKLIST)],
@@ -515,14 +549,35 @@ test("the guide documents the shipped legal paths, Play deletion gap and native-
       !/\[NEEDS: [^\]]*production hosting base/i.test(text),
       `${name}: the production hosting base is resolved; the stale [NEEDS] marker must be gone`,
     );
-    assert.ok(
-      !/production hosting base is not confirmed|production base is unconfirmed|prod(?:uction)?[^\n]{0,40}pending `?deploy-hosting/i.test(text),
+    assert.deepEqual(
+      pendingProductionBaseProblems(name, text),
+      [],
       `${name}: still claims the production hosting base is pending`,
     );
   }
   assert.ok(
     !/burgonomics\.com\/privacy\|.*= 404/.test(guide),
     `${GUIDE}: old burgonomics.com 404 claim must be gone`,
+  );
+});
+
+test("the listings' hosting step separates the reachable base from the pending legal-content redeploy", () => {
+  const listings = read(LISTINGS);
+  const at = listings.indexOf("## 8. Submission sequence");
+  const step3 = listings.slice(
+    listings.indexOf("3. **Deploy hosting**", at),
+    listings.indexOf("4. **Capture screenshots**", at),
+  );
+  assert.ok(step3.length > 0, `${LISTINGS}: §8 step 3 is missing`);
+  const flat = step3.replace(/\s+/g, " ");
+  assert.match(flat, /https:\/\/burgonomics\.web\.app/, "the step must name the reachable production base");
+  assert.match(flat, /stale|redeploy/i, "the step must state that the legal content is stale and needs a redeploy");
+  assert.match(flat, /APPLE_TEAM_ID/, "the step must name the owner APPLE_TEAM_ID blocker");
+  assert.match(flat, /Razorpay key|deploy credentials/i, "the step must name the live Razorpay key/deploy blocker");
+  assert.doesNotMatch(
+    flat,
+    /production base is (?:not confirmed|unconfirmed|pending)|pending until `?deploy-hosting/i,
+    "the step must not contradict §9 by calling the production base pending",
   );
 });
 
@@ -714,7 +769,7 @@ function supersededBannerProblems(folder, readme, allFolders) {
  * W5-R7-F4: a release folder without a tracked README leaves the SHA-256 of the
  * uploaded binary undocumented. Every `release-builds/<date>/` folder must name
  * each binary it holds with a SHA-256, and the partner upload must be the
- * current `code3` artifact from partner 3955077, rebuilt 2026-12-19
+ * current `code3` artifact from partner 1e1f0bb, rebuilt 2026-12-20
  * (historical folder label 2026-12-17; code2 is superseded).
  */
 test("every dated release-builds folder documents each artifact with a SHA-256", () => {
@@ -883,6 +938,25 @@ test("stale production-deploy claims are superseded-marked and the handoff state
   assert.match(handoff, /Firebase Deploy & Rules \(current state, 2026-12-18\)/);
   assert.match(handoff, /Petpooja-only `api` is deployed/);
   assert.match(handoff, /the full API is NOT deployed/);
+});
+
+/**
+ * W24-R7-F07: §9 prohibited any production deploy, hosting change and
+ * `git push` unconditionally while §4 recorded the Petpooja-only api, the
+ * rules/indexes and the hosting base as already live. The section must state
+ * the current state and scope the remaining prohibition to what is not done.
+ */
+test("the handoff's prohibited-actions section is scoped to what is not yet live", () => {
+  const handoff = read("PRODUCTION_HANDOFF.md");
+  const at = handoff.indexOf('## 9. Prohibited Actions');
+  assert.notEqual(at, -1, "PRODUCTION_HANDOFF.md §9 is missing");
+  const section = handoff.slice(at);
+  assert.doesNotMatch(section, /DO NOT\*{0,2}\s+push local commits upstream/i, "the blanket push prohibition is stale");
+  assert.match(section, /Already live[^\n]*2026-12-18\/19/i, "the section must open with the dated current state");
+  assert.match(section, /Petpooja-only `api`/, "the deployed api must be named");
+  assert.match(section, /legal CONTENT[\s\S]{0,120}stale|stale[\s\S]{0,120}legal CONTENT/i, "the stale legal content must be stated");
+  assert.match(section, /redeploy/i, "the pending legal-content redeploy must be named");
+  assert.doesNotMatch(section, /Under no circumstances[\s\S]{0,200}deploy Cloud Functions, Firestore rules, or hosting/i, "the unconditional deploy ban is back");
 });
 
 /**
@@ -1140,8 +1214,8 @@ test("the invoice-retention line states our policy and the GST minimum, never 'p
 });
 
 /**
- * W17-R4-04: the current partner artifacts were rebuilt on 19 December 2026
- * from partner 3955077 (committed 2026-12-19). The `2026-12-17/` folder label
+ * W17-R4-04: the current partner artifacts were rebuilt on 20 December 2026
+ * from partner 1e1f0bb (committed 2026-12-20). The `2026-12-17/` folder label
  * is historical (versionCode 3 was rebuilt repeatedly; SHA-256 is identity).
  */
 const STALE_BUILD_DATE =
@@ -1150,21 +1224,21 @@ const FOLDER_LABEL_NOTE = /folder|historical|label/i;
 
 test("client-handover never dates the current partner artifacts 17 December 2026", () => {
   const readme = read(path.join("client-handover", "release-builds", "2026-12-17", "README.md"));
-  assert.match(readme, /rebuilt 19 December 2026/i, "the current build date must be 19 December 2026");
-  assert.match(readme, /3955077/, "the source commit must stay pinned");
+  assert.match(readme, /rebuilt 20 December 2026/i, "the current build date must be 20 December 2026");
+  assert.match(readme, /1e1f0bb/, "the source commit must stay pinned");
   assert.match(
     readme,
     /folder label[\s\S]{0,160}historical|historical[\s\S]{0,160}folder label/i,
     "the folder-label history must be explained",
   );
   for (const hash of [
-    "fbf3c41ce34506c39c4cb26857ec474583f839684b165d870b0c82d48577c239",
-    "f99c7461fb3f137f03f60cc585cd8375f6e0777df39b108b9502dadddc5c8d99",
+    "b7fb90a62668017b7bcebd610d86c3203dfc3c4efbd92aa7c0bdf8ee2071a6e3",
+    "b59659d483eac4a49eb7f895191e27d9e9281f2a27539d4d85e28c7ef0d4a90e",
   ]) {
     assert.ok(readme.includes(hash), `the README must keep the pinned SHA-256 ${hash}`);
   }
-  assert.match(readme, /27,962,366 bytes/);
-  assert.match(readme, /28,409,987 bytes/);
+  assert.match(readme, /27,963,036 bytes/);
+  assert.match(readme, /28,410,655 bytes/);
 
   const files = [];
   const walk = (dir) => {
@@ -1195,7 +1269,7 @@ test("client-handover never dates the current partner artifacts 17 December 2026
  * W18-R4-04 / W19-R7-F02: FINAL_WHATSAPP_MESSAGE.md said "Status as of
  * 2026-12-18" while its paste block said the partner build was rebuilt
  * 19 December 2026, and STORE_SUBMISSION_CHECKLIST.md said "last reviewed
- * 2026-12-17" above an artifact rebuilt 2026-12-19. A status/review date may
+ * 2026-12-17" above an artifact rebuilt 2026-12-20. A status/review date may
  * never predate the artifact it describes.
  */
 const STATUS_DATE = /(?:Status as of|last reviewed)\s+(\d{4}-\d{2}-\d{2})/i;
@@ -1229,7 +1303,7 @@ test("client-handover never dates a status/review page before its rebuild", () =
     1,
     "a status date earlier than the rebuild must be rejected",
   );
-  // Regression fixture: the checklist dated 2026-12-17 against the 2026-12-19 rebuild.
+  // Regression fixture: the checklist dated 2026-12-17 against the 2026-12-20 rebuild.
   const staleChecklist = read(CHECKLIST).replace(/(last reviewed)\s+\d{4}-\d{2}-\d{2}/i, "$1 2026-12-17");
   assert.equal(
     statusBeforeRebuildProblems(staleChecklist).length,
@@ -1437,4 +1511,44 @@ test("the partner release certificate fingerprint is pinned in the release READM
   const mutatedColon = readme.replace("25:C9:63:BC", "25:C9:63:BD");
   assert.notEqual(mutatedColon, readme, "the fixture must mutate the colon-form fingerprint");
   assert.ok(certFingerprintProblems(mutatedColon).length > 0, "a mutated colon fingerprint must fail");
+});
+
+/**
+ * W24-R7-F08: the Partner app owns its own public /privacy, /terms and /support
+ * routes on https://burgonomics-partner-prod.web.app. The submission table used
+ * to point the Partner rows at the Customer legal pages, which describe the
+ * customer relationship, not staff/operator data.
+ */
+const PARTNER_HOST = "https://burgonomics-partner-prod.web.app";
+
+test("the Partner store fields point at the Partner host, never the Customer legal pages", () => {
+  const guide = read(GUIDE);
+  const rows = guide
+    .split(/\r?\n/)
+    .filter((line) => /^\|\s*\*\*(?:Support URL|Privacy Policy URL|Terms of Service URL|Refund & Cancellation URL)\*\*/.test(line));
+  assert.equal(rows.length, 4, `expected the four URL rows, found ${rows.length}`);
+  for (const row of rows) {
+    const cells = row.split("|").map((cell) => cell.trim());
+    const label = cells[1];
+    const partnerCell = cells[3] ?? "";
+    assert.ok(partnerCell.includes(PARTNER_HOST), `${label}: Partner cell must use ${PARTNER_HOST}: ${partnerCell}`);
+    assert.ok(
+      !/burgonomics\.web\.app/.test(partnerCell),
+      `${label}: Partner cell points at a Customer URL: ${partnerCell}`,
+    );
+  }
+
+  const listings = read(LISTINGS);
+  for (const route of ["/privacy", "/terms", "/support"]) {
+    assert.ok(listings.includes(`${PARTNER_HOST}${route}`), `${LISTINGS}: missing Partner URL ${PARTNER_HOST}${route}`);
+  }
+
+  // The Partner app really owns those routes (read-only check when checked out).
+  const appTsx = path.join(ROOT, "burgonomics-partner", "src", "App.tsx");
+  if (fs.existsSync(appTsx)) {
+    const app = fs.readFileSync(appTsx, "utf8");
+    for (const route of ["/privacy", "/terms", "/support"]) {
+      assert.ok(app.includes(`path="${route}"`), `partner App.tsx no longer routes ${route}; update the store URLs`);
+    }
+  }
 });

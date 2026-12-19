@@ -1,5 +1,5 @@
 > [!WARNING]
-> **SUPERSEDED** by `client-handover/release-builds/2026-12-17/README.md` (partner code3, rebuilt 2026-12-19). Do NOT upload the code2 partner AAB/APK from this folder; this folder is the historical record only.
+> **SUPERSEDED** by `client-handover/release-builds/2026-12-17/README.md` (partner code3, rebuilt 2026-12-20). Do NOT upload the code2 partner AAB/APK from this folder; this folder is the historical record only.
 
 # Android signed artifacts — 16 December 2026
 

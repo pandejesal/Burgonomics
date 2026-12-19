@@ -164,9 +164,10 @@ Internal operations app. The listing may describe what the console does; it may
   `firebase-analytics` dependency was removed 2026-11-30; no Photos). Fill the
   Partner-app forms from the separate Partner tables in `STORE_SUBMISSION_GUIDE.md` §4 —
   not from the Customer-app rows.
-- **Terms/EULA — being drafted/shipped inside the Partner app at `/terms`** (owner decision
-  2026-12-16). Legal review is recommended before submission. Do not paste Customer `/legal/terms` or
-  invent terms text; `[NEEDS: Partner Terms/EULA legal review and public URL if the store field requires one]`.
+- **Terms/EULA — shipped in the Partner app at `/terms`** (owner decision
+  2026-12-16), publicly `https://burgonomics-partner-prod.web.app/terms`. Legal review is recommended
+  before submission. Do not paste Customer `/legal/terms` or
+  invent terms text; `[NEEDS: Partner Terms/EULA legal review; confirm the store field accepts the Partner /terms URL]`.
 
 ---
 
@@ -198,22 +199,29 @@ The four documents ship as static HTML inside the Customer app bundle
 they work on both hosting targets and at the same path inside the iOS/Android
 shells.
 
-| Store field | URL |
-|---|---|
-| Privacy policy URL (both apps) | `/legal/privacy` |
-| Terms of use / EULA | `/legal/terms` |
-| Refund & cancellation policy | `/legal/refund-policy` |
-| Grievance / support contact page | `/legal/grievance` |
-| Index of all four | `/legal/` |
+| Store field | Customer app | Partner app |
+|---|---|---|
+| Privacy policy URL | `/legal/privacy` | `https://burgonomics-partner-prod.web.app/privacy` |
+| Terms of use / EULA | `/legal/terms` | `https://burgonomics-partner-prod.web.app/terms` |
+| Refund & cancellation policy | `/legal/refund-policy` | `https://burgonomics-partner-prod.web.app/support` (no dedicated Partner refund route; support handles refund/account requests) |
+| Grievance / support contact page | `/legal/grievance` | `https://burgonomics-partner-prod.web.app/support` |
+| Index of the Customer legal pages | `/legal/` | — |
+
+The Partner policy covers staff/operator accounts and the customer order data operators can see; the Customer
+policy and Terms are separate documents, not a substitute. The Partner routes are served by the Partner app on
+`https://burgonomics-partner-prod.web.app` (verified reachable 2026-12-20).
 
 Hosting base: production is `https://burgonomics.web.app` (project
-`burgonomics-prod`, target `burgonomics-app`, site `burgonomics`; legal index
-verified live 2026-12-19), so the full production URLs are e.g.
-`https://burgonomics.web.app/legal/privacy`. The staging twin
-`https://burgonomics-7faa8.web.app` is for rehearsal only. Do **not** paste the
-staging `burgonomics-7faa8.web.app` URL into a production store form.
-`burgonomics.com` is not attached; whether the brand custom domain should also
-serve these pages is a separate owner decision.
+`burgonomics-prod`, target `burgonomics-app`, site `burgonomics`; the base is
+reachable, HTTP 200 observed 2026-12-19), so the full production URLs are e.g.
+`https://burgonomics.web.app/legal/privacy`. The live legal CONTENT is not
+verified: as of 2026-12-20 the pages still serve the pre-2026-12-19 stale build
+and `/legal/delete-account` returns the SPA shell; a redeploy is pending
+owner-supplied `APPLE_TEAM_ID` and live Customer Razorpay key/deploy
+credentials. The staging twin `https://burgonomics-7faa8.web.app` is for
+rehearsal only. Do **not** paste the staging `burgonomics-7faa8.web.app` URL
+into a production store form. `burgonomics.com` is not attached; whether the
+brand custom domain should also serve these pages is a separate owner decision.
 
 In-app, the same four documents are at `/privacy`, `/terms`, `/refund-policy`
 and `/grievance`, linked from the sign-in screen (terms + privacy) and from
@@ -234,13 +242,13 @@ cannot drift.
 > unverified.** Apple and Google both read the privacy URL, and Indian law reads
 > the grievance page.
 >
-> **Play account-deletion web page shipped; live production URL pending deploy:**
+> **Play account-deletion web page shipped in source; live production URL pending legal-content redeploy:**
 > `/legal/delete-account` is generated for Customer and Partner staff accounts
-> (staging: `https://burgonomics-7faa8.web.app/legal/delete-account`); confirm the
-> production URL returns 200 after `deploy-hosting` and enter it on both Play
-> forms. **Partner Terms/EULA is being drafted/shipped inside the Partner app at
-> `/terms` (owner decision 2026-12-16); legal review is recommended, and a public
-> URL may still be required for the store field.**
+> (staging: `https://burgonomics-7faa8.web.app/legal/delete-account`); after the redeploy, confirm the
+> production URL serves the static page (not the SPA shell) and enter it on both Play
+> forms. **Partner Terms/EULA ships inside the Partner app at `/terms` (owner decision
+> 2026-12-16), publicly at `https://burgonomics-partner-prod.web.app/terms`; legal review is
+> recommended, and confirm the store field accepts that URL.**
 
 ---
 
@@ -320,13 +328,20 @@ upload; `NSPhotoLibraryUsageDescription` is deliberately absent.
    dispatch inputs via `bump-release-version.mjs`; Android lanes also pin and verify
    `RELEASE_CERT_SHA256`), verify signatures, record artifact SHA-256.
 3. **Deploy hosting** for the Customer app so the `/legal/*` URLs resolve on the
-   environment the store form points at: staging is
-   `https://burgonomics-7faa8.web.app/legal/<slug>`; production base is pending until
-   `deploy-hosting` runs with a real `TEAM_ID` (from `APPLE_TEAM_ID`), then fill the
-   prod base in the form. Fetch each of the legal URLs plus `/legal/delete-account`
-   and confirm HTTP 200 **and** that the page body contains no `[TO BE SUPPLIED:`;
-   then enter the live production `/legal/delete-account` URL in both Play
-   account-deletion web request URL fields.
+   environment the store form points at. The production base URL is
+   `https://burgonomics.web.app` (reachable, HTTP 200 observed 2026-12-19; project
+   `burgonomics-prod`, target `burgonomics-app`, site `burgonomics`), but the live
+   legal content is still the pre-2026-12-19 stale build as of 2026-12-20
+   (`privacy@`/`nodal@`/Data Protection Officer/`[TO BE SUPPLIED]` copy;
+   `/legal/delete-account` serves the SPA shell) and must be redeployed before the
+   store legal URLs are treated as live. The redeploy is blocked on owner-supplied
+   `APPLE_TEAM_ID` and the live Customer Razorpay key/deploy credentials. Staging
+   remains `https://burgonomics-7faa8.web.app/legal/<slug>` for rehearsal only.
+   After that redeploy, fetch each legal URL plus `/legal/` and
+   `/legal/delete-account` and confirm HTTP 200 **and** that the body is the static
+   legal page (not the SPA shell) with no `[TO BE SUPPLIED:`; then enter the live
+   production `/legal/delete-account` URL in both Play account-deletion web request
+   URL fields.
 4. **Capture screenshots** per §1.1/§2, with no loyalty screen and no fabricated
    numbers.
 5. **Fill the console forms** using §1/§2/§5/§6 and the separate Customer/Partner
@@ -334,18 +349,20 @@ upload; `NSPhotoLibraryUsageDescription` is deliberately absent.
    both apps; the Customer test number + fixed code live only in store review notes.
    Production has 1 test number configured and API-level sign-in verified (2026-12-17),
    but app UI OTP on physical Android/iOS remains NOT verified (blocker). Partner Terms/EULA is
-   shipped in the Partner app at `/terms` (owner decision 2026-12-16); internal consistency review
-   completed 2026-12-17, independent lawyer review recommended, and confirm a public URL if the
-   store field requires one.
+   shipped in the Partner app at `/terms` (owner decision 2026-12-16), publicly
+   `https://burgonomics-partner-prod.web.app/terms`; internal consistency review
+   completed 2026-12-17, independent lawyer review recommended, and confirm the store field
+   accepts that URL.
 6. **Internal/closed testing first**, then production. Do not describe test-mode
    payments as live charging.
 
 ## 9. Open items only a human can close
 
 - [ ] The one release-blocking legal fact in `LEGAL-FACTS-NEEDED.md` (see §4): real per-outlet FSSAI licence number(s). Operational note: keep the temporary `support@burgonomics.com` legal contact monitored, and create dedicated privacy/nodal mailboxes later.
-- [x] Production hosting base URL for the legal pages: `https://burgonomics.web.app` (verified live 2026-12-19; project `burgonomics-prod`, target `burgonomics-app`, site `burgonomics`). Staging remains `https://burgonomics-7faa8.web.app/legal/<slug>`; `burgonomics.com` is unattached and the brand-domain choice is the owner's.
-- [ ] Play account-deletion web URL — `/legal/delete-account` page shipped; confirm `https://burgonomics.web.app/legal/delete-account` returns HTTP 200 and enter it on both Play forms.
-- [ ] Partner app Terms/EULA — shipped inside the Partner app at `/terms` (owner decision 2026-12-16); internal consistency review completed 2026-12-17, independent lawyer review recommended, and confirm a public URL if the store field requires one. Do not invent text or reuse Customer terms.
+- [x] Production hosting base URL for the legal pages: `https://burgonomics.web.app` (base reachable, HTTP 200 observed 2026-12-19; project `burgonomics-prod`, target `burgonomics-app`, site `burgonomics`). Staging remains `https://burgonomics-7faa8.web.app/legal/<slug>`; `burgonomics.com` is unattached and the brand-domain choice is the owner's.
+- [ ] Legal CONTENT on that base: as of 2026-12-20 the live pages still serve the pre-2026-12-19 stale build and `/legal/delete-account` returns the SPA shell. Redeploy pending owner-supplied `APPLE_TEAM_ID` and live Customer Razorpay key/deploy credentials; do not treat the legal URLs as verified until then.
+- [ ] Play account-deletion web URL — `/legal/delete-account` page shipped in source; after the legal-content redeploy, confirm `https://burgonomics.web.app/legal/delete-account` serves the static deletion page (not the SPA shell) and enter it on both Play forms.
+- [ ] Partner app Terms/EULA — shipped inside the Partner app at `/terms` (owner decision 2026-12-16), publicly `https://burgonomics-partner-prod.web.app/terms`; internal consistency review completed 2026-12-17, independent lawyer review recommended, and confirm the store field accepts that URL. Do not invent text or reuse Customer terms.
 - [ ] Reviewer access for the Customer app: production test phone number configured 2026-12-17 and API-level sign-in verified; test number + fixed code in store review notes only; app UI OTP sign-in still NOT verified on physical Android and iOS.
 - [ ] Reviewer account for the Partner app (demo branch, fake data; existence/sign-in still unverified).
 - [ ] App icon 512 (Play) / 1024 (App Store), feature graphic 1024×500.

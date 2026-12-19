@@ -1,5 +1,15 @@
 # Burgonomics audit wave — interim report (2026-12-14)
 
+> **Dated snapshot (2026-12-14) — superseded where it conflicts with current evidence.**
+> Current truth: the review follow-ups below are resolved, the mailbox item is operational
+> (temporary `support@burgonomics.com`, owner decision 2026-12-16; dedicated mailboxes are a
+> follow-up), and a named Grievance Officer/phone is NOT required (owner decision 2026-12-10).
+> The LIVE legal pages still serve the pre-2026-12-19 stale build as of 2026-12-20 (redeploy
+> pending owner `APPLE_TEAM_ID` + live Razorpay key/deploy credentials), so no legal content is
+> claimed verified here. See `client-handover/STORE_SUBMISSION_CHECKLIST.md` §0 and
+> `STORE_SUBMISSION_GUIDE.md` §2/§4. Lines below carrying a dated inline note state the older
+> finding.
+
 **Method:** 96 read-only scouts. 24 locations × 4 independent passes, alternating
 `opencode-go/muse-ember-1.1-free` and `opencode-go/subq-savant-1.4-free`.
 Every pass was read-only. No production or HL Road data was written.
@@ -56,7 +66,7 @@ findings are collapsed below and ranked by real-world impact.
 | 34 | Consent banner is device-global and cannot be withdrawn | `ConsentBanner.tsx:12-38`; `consentService.ts:37,63-66` |
 | 35 | Analytics/ads toggles are dead settings | `profile.settings.tsx:253-264`; no consumer |
 | 36 | FSSAI row silently omitted from Terms | `app.ts:27`; `legalContent.ts:162,402` |
-| 37 | Grievance mailboxes/SLA unverified | `legalContent.ts:95-105,311-318` |
+| 37 | Grievance mailboxes/SLA unverified (superseded 2026-12-16: temporary monitored `support@burgonomics.com`; dedicated mailboxes are a follow-up) | `legalContent.ts:95-105,311-318` |
 | 38 | Partner branches query renders "No branches" on failure | `useBranches.ts:322,335-341`; `BranchesPage.tsx:46-54` |
 | 39 | Partner admin analytics can render ₹0 on a scope failure | `useAnalytics.ts:208-247`; `AnalyticsPage.tsx` |
 | 40 | Partner payment detail is fixture-only in production | `AdminPaymentDetailsPage.tsx:23,47,152-170` |
@@ -192,7 +202,7 @@ branch-secret mapping.
 - Payout/settlement scale: payout claim unbounded history read, settlement prior-version reads, capture-recovery backlog paging.
 - Dispatch recovery: Shadowfax poller resurrection race, Borzo missed-callback lane, Porter manual-lane walk break.
 - Consent scoping/withdrawal and counter-UPI walk-in proof are owner decisions.
-- Legal/business inputs: FSSAI per outlet, grievance mailboxes, GST/ECO/TCS.
+- Legal/business inputs: FSSAI per outlet, grievance mailboxes (superseded 2026-12-16: the temporary monitored `support@burgonomics.com` covers privacy/grievance/nodal; dedicated mailboxes are a follow-up), GST/ECO/TCS.
 - Remaining test-integrity conversions from the audit (source-text pins, skipped suites).
 
 ### Petpooja live status (2026-12-15)

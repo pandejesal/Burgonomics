@@ -2,7 +2,7 @@
 
 **Target**: Google Play Store & Apple App Store Launch  
 **Firebase Backend (production host)**: `https://asia-south1-burgonomics-prod.cloudfunctions.net/api` (`asia-south1`, project `burgonomics-prod`) — as of 2026-12-18 only the **Petpooja-only `api`** is deployed there; the full API is not. Register non-Petpooja webhooks only after the full rollout.
-**Artifacts reviewed**: partner `code3` locally signed production build **rebuilt 2026-12-19** from `3955077` (historical folder label `2026-12-17`); checklist last reviewed 2026-12-19
+**Artifacts reviewed**: partner `code3` locally signed production build **rebuilt 2026-12-20** from `1e1f0bb` (historical folder label `2026-12-17`); checklist last reviewed 2026-12-20
 
 ---
 
@@ -23,8 +23,11 @@ hosting** (not `burgonomics.com`, which is out of scope for this wave and remain
 
 The static files live at `burgonomics-foundation-core/public/legal/<slug>/index.html`.
 Production hosting base: `https://burgonomics.web.app` (project `burgonomics-prod`, target
-`burgonomics-app` → site `burgonomics`; legal index verified live 2026-12-19) → e.g.
-`https://burgonomics.web.app/legal/privacy`. The staging twin stays
+`burgonomics-app` → site `burgonomics`; base reachable, HTTP 200 observed 2026-12-19) → e.g.
+`https://burgonomics.web.app/legal/privacy`. **The live legal content is NOT verified:** as of
+2026-12-20 the production pages still serve the pre-2026-12-19 stale build and
+`/legal/delete-account` returns the SPA shell; a redeploy is pending owner-supplied
+`APPLE_TEAM_ID` and live Customer Razorpay key/deploy credentials. The staging twin stays
 `https://burgonomics-7faa8.web.app/legal/<slug>` for rehearsal only; never paste the staging
 `burgonomics-7faa8.web.app` URL into a production store form. AASA `TEAM_ID` publication is a
 separate deploy item that still needs the production `APPLE_TEAM_ID` secret.
@@ -33,14 +36,17 @@ separate deploy item that still needs the production `APPLE_TEAM_ID` secret.
 account deletion. The static publisher generates `public/legal/delete-account/index.html`
 (Customer in-app steps + email channel, and Burgonomics Partner staff-account steps) and the
 legal index links to it. Enter `https://burgonomics.web.app/legal/delete-account` in both Play
-Console forms once that exact page returns HTTP 200 (staging twin:
+Console forms only once that exact page serves the static deletion page (not the SPA shell)
+after the legal-content redeploy (staging twin:
 `https://burgonomics-7faa8.web.app/legal/delete-account`). Never paste the staging URL into a
 production store form.
 
 ### 0.1 Missing facts — 0 open
 
 The generated `burgonomics-foundation-core/LEGAL-FACTS-NEEDED.md` states **status today: 0 facts missing,
-2 facts unverified (1 release-blocking)**. No page currently renders a `[TO BE SUPPLIED: …]` mark.
+2 facts unverified (1 release-blocking)**. The committed source renders no `[TO BE SUPPLIED: …]` mark, but
+the LIVE legal pages still serve the pre-2026-12-19 stale build as of 2026-12-20 (those marks included) and
+must be redeployed before they are verified.
 The old F1-F4 list (FSSAI-as-page-mark, Grievance Officer name, Grievance Officer phone, CIN) is
 superseded by §0.2-§0.3. The two unverified facts are C1 (the temporary support mailbox monitoring
 note, non-blocking) and C2 (the per-outlet FSSAI licence, the one release blocker).
@@ -103,11 +109,12 @@ operational note in §0.3.
       substitute and no partner terms are invented here. Remaining work: confirm the store form's terms
       field can point at the Partner app route (or a public web URL if the store requires one). Do not
       paste Customer terms.
-- [ ] **AASA `TEAM_ID` publication.** The production hosting base is confirmed: `https://burgonomics.web.app`
-      (verified live 2026-12-19), so store legal URL fields use it now. The remaining piece is the
-      production AASA `TEAM_ID`: `deploy-hosting` must run with the production `APPLE_TEAM_ID`,
-      `FIREBASE_SERVICE_ACCOUNT`, `MOBILE_PRODUCTION_ENV` and `GOOGLE_SERVICES_JSON_BASE64` secrets, and
-      the live `/legal/*` URLs must return HTTP 200.
+- [ ] **AASA `TEAM_ID` publication.** The production hosting base is known: `https://burgonomics.web.app`
+      (reachable, HTTP 200 observed 2026-12-19; the legal CONTENT is stale as of 2026-12-20 and awaits a
+      redeploy). The remaining piece is the production AASA `TEAM_ID`: `deploy-hosting` must run with the
+      production `APPLE_TEAM_ID`, `FIREBASE_SERVICE_ACCOUNT`, `MOBILE_PRODUCTION_ENV` and
+      `GOOGLE_SERVICES_JSON_BASE64` secrets, and the live `/legal/*` URLs must serve the static legal
+      pages (not the SPA shell) with no stale legal facts.
 
 ### 0.5 How to check the state, and what "done" looks like
 
@@ -131,7 +138,7 @@ launch.
 
 All required binaries, store graphics, and screenshots are organized (the
 current signed partner build is a locally signed production build from partner
-HEAD `3955077` (not a CI lane output; versionCode 3), **rebuilt 2026-12-19** from
+HEAD `1e1f0bb` (not a CI lane output; versionCode 3), **rebuilt 2026-12-20** from
 that source (the `2026-12-17/` folder label is historical); the 2026-12-16
 customer artifact is staging-only, and older `.aab`/`.apk` files are
 superseded and must not be uploaded):
@@ -139,7 +146,7 @@ superseded and must not be uploaded):
 ```
 client-handover/
 ├── release-builds/
-│   ├── 2026-12-17/                                             (current signed partner local build, rebuilt 2026-12-19; folder label historical)
+│   ├── 2026-12-17/                                             (current signed partner local build, rebuilt 2026-12-20; folder label historical)
 │   │   ├── burgonomics-partner-ANDROID-PRODUCTION-v1.0.1-code3.aab  -> Partner Play upload (production config)
 │   │   ├── burgonomics-partner-ANDROID-PRODUCTION-v1.0.1-code3.apk  -> internal POS device testing
 │   │   └── README.md                                            (SHA-256 + config of each artifact)
@@ -167,7 +174,7 @@ client-handover/
 > the production Customer AAB through `.github/workflows/android-release-aab.yml`
 > (`customer-release-aab` artifact) after the live Razorpay key exists, then
 > upload that artifact. Partner's `code3` artifact (locally built from
-> HEAD `3955077`, rebuilt 2026-12-19; the `2026-12-17/` folder label is
+> HEAD `1e1f0bb`, rebuilt 2026-12-20; the `2026-12-17/` folder label is
 > historical; not a CI lane version bump) is already a production build and
 > supersedes the 2026-12-16 `code2` build.
 
@@ -216,9 +223,10 @@ Register these URLs in your third-party developer consoles to receive live updat
    - **App or game**: `App`
    - **Free or paid**: `Free`
 3. Under **App Content**:
-   - **Privacy Policy**: `https://burgonomics.web.app/legal/privacy` (production base verified 2026-12-19;
-     staging twin `https://burgonomics-7faa8.web.app/legal/privacy` is rehearsal only). See §0; never
-     `burgonomics.com`.
+   - **Privacy Policy**: `https://burgonomics.web.app/legal/privacy` (production base reachable 2026-12-19;
+     live legal content still stale as of 2026-12-20, redeploy pending owner `APPLE_TEAM_ID` + live Customer
+     Razorpay key/deploy credentials; the staging twin `https://burgonomics-7faa8.web.app/legal/privacy` is
+     rehearsal only). See §0; never `burgonomics.com`.
    - **App Access / Reviewer Credentials**: Select "All or some functionality is restricted" and add the
      credentials **only in the Play Console review notes** (never in this file, repository, docs or chat).
      The reviewer phone test number and app UI OTP sign-in are not yet verified — see §0.4:
@@ -253,12 +261,13 @@ Register these URLs in your third-party developer consoles to receive live updat
    - **Default language**: `English (India)`
    - **Category**: `Business`
 2. Under **App Content**:
-   - **Privacy Policy**: `https://burgonomics.web.app/legal/privacy` (production base verified 2026-12-19;
-     staging twin `https://burgonomics-7faa8.web.app/legal/privacy` is rehearsal only). See §0; never
-     `burgonomics.com`.
-   - **Terms/EULA (Partner app)**: being drafted/shipped inside the Partner app at `/terms` (owner
-     decision 2026-12-16); legal review is recommended. Confirm a public URL for the store field if
-     Play requires one — do not paste the Customer `/legal/terms` or invent terms text (see §0.4).
+   - **Privacy Policy**: `https://burgonomics-partner-prod.web.app/privacy` (the Partner app's own policy for
+     staff/operator accounts and order data visible to operators; the base is reachable 2026-12-20). The
+     Customer policy `https://burgonomics.web.app/legal/privacy` is separate and its live content is stale as of
+     2026-12-20 pending a redeploy. See §0; never `burgonomics.com`.
+   - **Terms/EULA (Partner app)**: shipped inside the Partner app at `/terms` (owner decision 2026-12-16),
+     publicly `https://burgonomics-partner-prod.web.app/terms`; legal review is recommended. Confirm the
+     store field accepts that URL — do not paste the Customer `/legal/terms` or invent terms text (see §0.4).
    - **App Access / Reviewer Credentials**:
      - Email: `<from Play Console review notes only>`
      - Password: `<from Play Console review notes only>`
@@ -387,9 +396,10 @@ Each artifact contains the single exported IPA from `build/ipa/*.ipa` and is ret
    - Add Reviewer Credentials **only in App Review Information / review notes** (customer phone number +
      fixed code, partner email + password). Nothing is written in this repository. The customer test
      number and app UI OTP sign-in are not yet verified — see §0.4.
-   - For the Partner app, the Terms/EULA copy is being shipped in the Partner app at `/terms` (owner
-     decision 2026-12-16; legal review recommended). Do not paste the Customer terms or invent terms
-     text; confirm a public URL if the store field requires one (see §0.4).
+   - For the Partner app, the Terms/EULA copy is shipped in the Partner app at `/terms` (owner
+     decision 2026-12-16; legal review recommended), publicly
+     `https://burgonomics-partner-prod.web.app/terms`. Do not paste the Customer terms or invent terms
+     text; confirm the store field accepts that URL (see §0.4).
    - Manage TestFlight testers and tester access in App Store Connect.
    - Submit for Review manually when the legal items and §0.4 gates are closed and the processed TestFlight
      build is ready. The GitHub Actions workflow does not perform review submission.

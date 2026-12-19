@@ -14,19 +14,28 @@
 | **Primary Category** | Food & Drink (Food Delivery) | Business (Operations / POS) |
 | **Content Rating** | 4+ (Apple) / Everyone (Google Play) | 4+ (Apple) / Everyone (Google Play) |
 | **Default Language** | English (en-US / en-IN) | English (en-US / en-IN) |
-| **Support URL** | `https://burgonomics.web.app/legal/grievance` | `https://burgonomics.web.app/legal/grievance` |
-| **Privacy Policy URL** | `https://burgonomics.web.app/legal/privacy` | `https://burgonomics.web.app/legal/privacy` |
-| **Terms of Service URL** | `https://burgonomics.web.app/legal/terms` | `[NEEDS: public URL for Partner Terms/EULA — in-app /terms drafted; legal review recommended]` (confirm the store field's URL requirement; do not paste Customer terms or invent text) |
-| **Refund & Cancellation URL** | `https://burgonomics.web.app/legal/refund-policy` | `https://burgonomics.web.app/legal/refund-policy` |
+| **Support URL** | `https://burgonomics.web.app/legal/grievance` | `https://burgonomics-partner-prod.web.app/support` (Partner support page) |
+| **Privacy Policy URL** | `https://burgonomics.web.app/legal/privacy` | `https://burgonomics-partner-prod.web.app/privacy` (Partner staff/operator policy) |
+| **Terms of Service URL** | `https://burgonomics.web.app/legal/terms` | `https://burgonomics-partner-prod.web.app/terms` (Partner Terms/EULA; legal review recommended) |
+| **Refund & Cancellation URL** | `https://burgonomics.web.app/legal/refund-policy` | `https://burgonomics-partner-prod.web.app/support` (the Partner app has no dedicated refund route; support handles refund/account requests) |
+
+> The Partner policy covers staff/operator accounts and customer order data visible to operators; the Customer
+> policy and Terms are separate documents and are not a substitute for the Partner ones. The Partner
+> routes (`/privacy`, `/terms`, `/support`) are served by the Partner app on
+> `https://burgonomics-partner-prod.web.app` (verified reachable 2026-12-20).
 
 **Actual shipping paths today:** the Customer app ships static legal HTML at
 `burgonomics-foundation-core/public/legal/<slug>/index.html` and publishes it at `/legal/<slug>` on its
 own Firebase Hosting target. The production hosting base is `https://burgonomics.web.app` (project
-`burgonomics-prod`, hosting target `burgonomics-app` → site `burgonomics`; the legal index returned HTTP
-200 when verified 2026-12-19), e.g. `https://burgonomics.web.app/legal/privacy`. The staging twin stays
-`https://burgonomics-7faa8.web.app/legal/<slug>` for rehearsal only: never paste the staging
-`burgonomics-7faa8.web.app` host into a production store form. AASA `TEAM_ID` publication is a separate
-deploy item and still needs the production `APPLE_TEAM_ID` secret.
+`burgonomics-prod`, hosting target `burgonomics-app` → site `burgonomics`; base reachable, HTTP 200
+observed 2026-12-19), e.g. `https://burgonomics.web.app/legal/privacy`. **However, the live legal
+CONTENT is not verified: as of 2026-12-20 the production legal pages still serve the pre-2026-12-19
+stale build (`privacy@`/`nodal@`/Data Protection Officer/`[TO BE SUPPLIED]` copy; `/legal/delete-account`
+returns the SPA shell)** and must be redeployed before any legal URL is treated as live. The redeploy is
+blocked on owner-supplied real `APPLE_TEAM_ID` and the live Customer Razorpay key/deploy credentials.
+The staging twin stays `https://burgonomics-7faa8.web.app/legal/<slug>` for rehearsal only: never paste
+the staging `burgonomics-7faa8.web.app` host into a production store form. AASA `TEAM_ID` publication
+is a separate deploy item and still needs the production `APPLE_TEAM_ID` secret.
 
 > **`burgonomics.com` remains out of scope and unattached.** It is not the legal-docs host for this wave
 > (`burgonomics.com` is not attached to Firebase; its old site is a separate unattached marketing MPA), so
@@ -184,10 +193,11 @@ sandbox payment: none of those exist in the app.
   regional, support and brand-owner scopes see different screens.
   ```
 
-- **Terms/EULA (Partner app) — being drafted/shipped in the Partner app `/terms` route** (owner
-  decision 2026-12-16). Legal review is recommended before submission. Do not paste the Customer
-  `/legal/terms` as Partner terms or invent terms text; confirm a public URL if the store's terms field
-  requires one, and keep the field honest until that URL is live.
+- **Terms/EULA (Partner app) — shipped in the Partner app `/terms` route** (owner
+  decision 2026-12-16), publicly `https://burgonomics-partner-prod.web.app/terms`. Legal review is
+  recommended before submission. Do not paste the Customer
+  `/legal/terms` as Partner terms or invent terms text; confirm the store's terms field
+  accepts that URL.
 
 ---
 
@@ -260,8 +270,8 @@ advertising identifiers.
 - **Account Deletion (Partner)**: in-app **Settings → Danger zone → Delete my account…** re-authenticates
   with the account password and calls the server deletion endpoint. The public
   `/legal/delete-account` page includes the Burgonomics Partner staff-account deletion steps and email
-  channel; enter the live production URL (verified after `deploy-hosting`) in the Partner Play Console
-  account-deletion web request URL field.
+  channel; enter the live production URL after the legal-content redeploy (not yet verified) in the
+  Partner Play Console account-deletion web request URL field.
 - **Third-party processors**: Google/Firebase, Razorpay (payment references/refunds), and the
   POS/courier only as part of order processing. No advertising, analytics or tracking processors.
 
@@ -430,19 +440,23 @@ only to `burgonomics-prod`.
   API-level sign-in does not verify the app UI, and physical Android + iOS UI OTP verification is still
   missing. Test number + fixed code live only in the App Store Connect / Play review notes — never in
   this repo. See §2 and checklist §0.4.
-- [ ] **Partner app Terms/EULA — drafted and shipped in the Partner app `/terms` route (owner
-  decision 2026-12-16); internal consistency review completed 2026-12-17, independent lawyer review
-  recommended.** Do not invent terms text or reuse Customer terms without owner decision, and confirm a
-  public URL if the store field requires one.
-- [ ] **Play account-deletion web URL — page shipped; enter live production URL.** `/legal/delete-account`
+- [ ] **Partner app Terms/EULA — shipped in the Partner app `/terms` route (owner
+  decision 2026-12-16), publicly `https://burgonomics-partner-prod.web.app/terms`; internal consistency
+  review completed 2026-12-17, independent lawyer review
+  recommended.** Do not invent terms text or reuse Customer terms without owner decision, and confirm the
+  store field accepts that URL.
+- [ ] **Play account-deletion web URL — page shipped in source; live production URL pending legal-content redeploy.** `/legal/delete-account`
   is generated for Customer and Partner staff accounts. The production base is
-  `https://burgonomics.web.app` (verified 2026-12-19), so the URL to enter on both Play Data Safety
-  forms is `https://burgonomics.web.app/legal/delete-account` once that exact page returns HTTP 200
-  (staging twin: `https://burgonomics-7faa8.web.app/legal/delete-account`).
-- [x] **Production hosting base / legal URLs** — production base is
+  `https://burgonomics.web.app` (reachable, HTTP 200 observed 2026-12-19), so the URL to enter on both Play Data Safety
+  forms is `https://burgonomics.web.app/legal/delete-account` **only once that exact page serves the static deletion page (not the SPA shell) after the legal-content redeploy**
+  (staging twin: `https://burgonomics-7faa8.web.app/legal/delete-account`). The redeploy is blocked on owner-supplied
+  `APPLE_TEAM_ID` and live Customer Razorpay key/deploy credentials.
+- [ ] **Production hosting base / legal-content redeploy** — the base is
   `https://burgonomics.web.app` (project `burgonomics-prod`, target `burgonomics-app`, site
-  `burgonomics`; legal index verified live 2026-12-19), e.g.
-  `https://burgonomics.web.app/legal/privacy`. Staging stays
+  `burgonomics`; reachable, HTTP 200 observed 2026-12-19), e.g.
+  `https://burgonomics.web.app/legal/privacy`. The live legal content is still the pre-2026-12-19
+  stale build as of 2026-12-20 and is **not verified**; redeploy is pending the owner's real
+  `APPLE_TEAM_ID` and live Customer Razorpay key/deploy credentials. Staging stays
   `https://burgonomics-7faa8.web.app/legal/<slug>` for rehearsal only. AASA `TEAM_ID` publication
   remains a separate deploy item.
 - [x] Store App Icons (512x512 RGBA for Play, 1024x1024 source artwork) and Feature Graphics (1024x500) generated.
@@ -517,7 +531,7 @@ only to `burgonomics-prod`.
 - FCM + App Check (Play Integrity) now have real server-side app records for the new IDs.
 
 ### 8.4 SME findings shaping the E2E proof
-- **`PETPOOJA_SANDBOX_MAPPING_CODE` is dead config** — read by no code. `31z58ciw0h` is the DEMO outlet's (restaurant 5439) real menu-sharing code, used as its `restID` through the linked `branch_secrets` binding (the sandbox save-order echo returns the same `restID`). The canonical outlet binding is Firestore `branch_secrets/{branchId}.petpoojaStoreId` (the KOT/cancel outlet address and outbound `restID`; fail-closed 503 if unset) together with `branch_secrets/{branchId}.petpoojaRestId` (the branch rest-code mirror), with the same value mirrored at `stores/{storeId}.petpoojaRestId` for the Delivery-menu join (`products.restId`). `branches/{id}.petpoojaStoreId` is the LEGACY staff-readable field and is not read under `BRANCH_SECRETS_STRICT=true` (production) — backfill it away, never trust it as a link. Payload `restID` is filled at `functions/src/modules/petpooja/orderPush.ts` (customer order push + partner POS converge here).
+- **`PETPOOJA_SANDBOX_MAPPING_CODE` is dead config in the Functions runtime** — no `functions/src` code reads it (the standalone dev probe scripts under `scripts/` may still accept it as a manual override). `31z58ciw0h` is the DEMO outlet's (restaurant 5439) real menu-sharing code, used as its `restID` through the linked `branch_secrets` binding (the sandbox save-order echo returns the same `restID`). The canonical outlet binding is Firestore `branch_secrets/{branchId}.petpoojaStoreId` (the KOT/cancel outlet address and outbound `restID`; fail-closed 503 if unset) together with `branch_secrets/{branchId}.petpoojaRestId` (the branch rest-code mirror), with the same value mirrored at `stores/{storeId}.petpoojaRestId` for the Delivery-menu join (`products.restId`). `branches/{id}.petpoojaStoreId` is the LEGACY staff-readable field and is not read under `BRANCH_SECRETS_STRICT=true` (production) — backfill it away, never trust it as a link. Payload `restID` is filled at `functions/src/modules/petpooja/orderPush.ts` (customer order push + partner POS converge here).
 - Customer order flow while Petpooja flag off: order **persists**, `petpoojaStatus:"Failed"` (`ordersService.ts:242-251`) — not an order-loss bug.
 - No script anywhere hits the real sandbox; shortest proof = direct POST (`references/petpooja_save_order_api.md:119-125`).
 - Local run: `firebase emulators:start` — functions 5001 / firestore 8085 / auth 9099 / UI 4000; `functions/.env` loads at runtime; no host gating on Petpooja client; App Check monitor mode (`APP_CHECK_ENFORCEMENT=false`) so curl/device calls aren't blocked.
@@ -578,11 +592,11 @@ only to `burgonomics-prod`.
 | Existing app sites (`burgonomics-7faa8`, `burgonomics-partner`) | ✅ unchanged |
 
 ### 9.4 Remaining for user (Phase 3 close-out) — superseded
-1. **Do not attach `burgonomics.com` for this wave** — the domain is out of scope and unattached; this old close-out step is obsolete. The legal docs ship on the Customer app's own hosting at `/legal/<slug>` (production `https://burgonomics.web.app/legal/<slug>`, verified live 2026-12-19; staging `https://burgonomics-7faa8.web.app/legal/<slug>`). Whether the brand custom domain should also serve them remains an owner decision.
+1. **Do not attach `burgonomics.com` for this wave** — the domain is out of scope and unattached; this old close-out step is obsolete. The legal docs ship on the Customer app's own hosting at `/legal/<slug>` (production base `https://burgonomics.web.app/legal/<slug>`, reachable with HTTP 200 observed 2026-12-19 but the legal content is stale as of 2026-12-20 and awaits a redeploy; staging `https://burgonomics-7faa8.web.app/legal/<slug>`). Whether the brand custom domain should also serve them remains an owner decision.
 
 ### 9.5 Carried forward
 - **Phase 2 E2E save_order proof**: still blocked on Petpooja trio (user: "coming later"); direct-POST probe → emulator chain → live deploy sequence ready per §8.6.
-- Partner-app Data Safety and Apple Privacy forms (own listing) to fill at submission using the separate Partner tables in §4; Partner Terms/EULA is being drafted/shipped in the Partner app `/terms` route (owner decision 2026-12-16), with legal review recommended and a public URL to confirm if the store field requires one.
+- Partner-app Data Safety and Apple Privacy forms (own listing) to fill at submission using the separate Partner tables in §4; Partner Terms/EULA ships in the Partner app `/terms` route (owner decision 2026-12-16), publicly `https://burgonomics-partner-prod.web.app/terms`, with legal review recommended.
 - ~~Open orchestrator defect (re-flagged): `Glassdoors Studio` in customer `privacy.tsx`/`terms.tsx` + address prefix~~ **RESOLVED 2026-12-19 (verified)**: customer `src/` has zero `Glassdoors` matches, and `privacy.tsx`/`terms.tsx` render `legalContent` (`src/features/legal/content/legalContent.ts`) — no cleanup remains before the customer app build ships.
 
 ## 🚀 10. Phase 4 Execution Log — Release Build Automation (2026-10-09)

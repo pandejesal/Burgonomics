@@ -58,7 +58,7 @@ Please ask for one TEST outlet + all LIVE outlets:
 - [ ] `PETPOOJA_APP_SECRET` — TEST + LIVE
 - [ ] `PETPOOJA_ACCESS_TOKEN` — TEST + LIVE
 - [ ] `PETPOOJA_WEBHOOK_SECRET` (inbound callback bearer token; or a per-outlet token map)
-- [ ] `restID` for each outlet (the outlet's Petpooja restaurant/menu-sharing code, stored in `branch_secrets/{branchId}.petpoojaStoreId` and sent as `restID`; ask Petpooja for live stores) — confirmed for Test: sandbox outlet `5439 Burgonomics DEMO` = `31z58ciw0h` (echoed as `restID` by the sandbox save-order API). `PETPOOJA_SANDBOX_MAPPING_CODE` is dead config read by no code, never the source. Note: `31z58ciw0h` is this DEMO outlet's real menu-sharing code, not a placeholder.
+- [ ] `restID` for each outlet (the outlet's Petpooja restaurant/menu-sharing code, stored in `branch_secrets/{branchId}.petpoojaStoreId` and sent as `restID`; ask Petpooja for live stores) — confirmed for Test: sandbox outlet `5439 Burgonomics DEMO` = `31z58ciw0h` (echoed as `restID` by the sandbox save-order API). `PETPOOJA_SANDBOX_MAPPING_CODE` is dead config in the Functions runtime (no `functions/src` code reads it; the standalone dev probe scripts under `scripts/` may still accept it as a manual override), never the restID source. Note: `31z58ciw0h` is this DEMO outlet's real menu-sharing code, not a placeholder.
 
 What to ask Petpooja for:
 1. Sandbox outlet credentials for testing + live credentials per outlet.
@@ -127,8 +127,12 @@ Built against the public **Hyperlocal Marketplace** doc
 - [ ] `SHADOWFAX_WEBHOOK_SECRET` — shared secret for our callback endpoint.
       Shadowfax callbacks have **no native HMAC**, so please ask the team to
       configure a **custom callback header** (e.g. `x-shadowfax-signature:
-      <shared-secret>`) with this exact value; we verify it fail-closed. Share
-      the value through a password-manager share, never in email or chat.
+      <shared-secret>`) with this exact value; we verify it fail-closed. The
+      static `x-shadowfax-signature` value is accepted only when `SHADOWFAX_CONTRACT_VERIFIED=true`
+      and the production webhook secret is configured; otherwise the header is
+      ignored and the webhook denies (401). HMAC-SHA256 over the raw body is the
+      primary check. Share the value through a password-manager share, never in
+      email or chat.
 - [ ] Webhook URL registered with the Shadowfax team (production; the
       `…-7faa8` host is the staging twin for rehearsal only):
   - `https://asia-south1-burgonomics-prod.cloudfunctions.net/api/dispatch/webhooks/shadowfax`
@@ -157,7 +161,7 @@ What to ask Shadowfax for:
 ## 7. Business / Legal — Required before Live payments
 
 - [ ] GSTIN + FSSAI license + current-account details
-- [ ] Live legal pages on the production hosting base `https://burgonomics.web.app` (verified 2026-12-19): `/legal/privacy`, `/legal/terms`, `/legal/refund-policy`, `/legal/grievance`, `/legal/delete-account` (whether the brand custom domain should also serve them is a separate owner decision; `burgonomics.com` is not attached). The in-app `/support` route is a support screen, not a legal page.
+- [ ] Live legal pages on the production hosting base `https://burgonomics.web.app`: the base is reachable (HTTP 200 observed 2026-12-19), but as of 2026-12-20 the live legal pages still serve the pre-2026-12-19 stale build (`privacy@`/`nodal@`/Data Protection Officer/`[TO BE SUPPLIED]` copy; `/legal/delete-account` returns the SPA shell), so **no legal page is verified live yet**. A redeploy needs the owner's real `APPLE_TEAM_ID` and the live Customer Razorpay key/deploy credentials. Paths to verify after redeploy: `/legal/`, `/legal/privacy`, `/legal/terms`, `/legal/refund-policy`, `/legal/grievance`, `/legal/delete-account` (whether the brand custom domain should also serve them is a separate owner decision; `burgonomics.com` is not attached). The in-app `/support` route is a support screen, not a legal page.
 - [ ] Support contact stays `support@burgonomics.com` (owner-set)
 - [ ] Confirm the owner-approved branch settlement terms per branch (5% of pre-GST net food + 18% GST on the commission, month-end statement) before any payout
 

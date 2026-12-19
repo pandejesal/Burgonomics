@@ -824,8 +824,10 @@ dry-run first. Pre-change snapshot:
 > Note: `31z58ciw0h` is the DEMO outlet's real menu-sharing code and is the
 > `restID` this integration sends for restaurant 5439 through the
 > `branch_secrets/demo.petpoojaStoreId` binding (the sandbox save-order echo
-> returns the same `restID`). `PETPOOJA_SANDBOX_MAPPING_CODE` is dead config
-> read by no code and is never the source. The `petpoojaRestId` fields above
+> returns the same `restID`). `PETPOOJA_SANDBOX_MAPPING_CODE` is dead config in
+> the Functions runtime (no `functions/src` code reads it; the standalone dev
+> probe scripts under `scripts/` may still accept it as a manual override) and is
+> never the source. The `petpoojaRestId` fields above
 > mirror that menu-sharing value for the Delivery-menu join (`products.restId`).
 > Live outlets' restIDs must be obtained from Petpooja and stored in
 > `branch_secrets/{branchId}.petpoojaStoreId` (see
