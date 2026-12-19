@@ -71,14 +71,17 @@ jobs:
       - name: Root guard suites (npm test)
         run: npm test
 
-      # W21-R4-01: the root↔partner hosting-CSP guard lives in the partner repo
-      # but skips itself unless ../firebase.json exists. This job IS the monorepo
-      # checkout (root + partner sibling above), so run that test here: otherwise
-      # it only ever runs in a local monorepo and a partner header edit ships green.
-      # Scoped by name so the partner repo's own inventory pins stay its CI's job;
-      # scripts/firebase-deploy-config.test.mjs asserts the same contract root-side.
-      - name: Partner↔root hosting CSP guard (monorepo checkout, never skipped)
-        run: node --test --test-name-pattern "root partner hosting CSP" burgonomics-partner/scripts/partner-repo-guards.test.mjs
+      # W21-R4-01 + W23-R4-01: the root↔partner hosting-CSP guards live in the
+      # partner repo but skip themselves unless ../firebase.json exists. This job
+      # IS the monorepo checkout (root + partner sibling above), so run BOTH
+      # cross-repo CSP tests here (the reCAPTCHA subset and the full reviewed
+      # meta-only difference), plus the .env SERVER-key cross-check against
+      # functions/src: otherwise they only ever run in a local monorepo and a
+      # partner header edit or a dead env key ships green. Scoped by name so the
+      # partner repo's own inventory pins stay its CI's job;
+      # scripts/firebase-deploy-config.test.mjs asserts the same CSP contract root-side.
+      - name: Partner↔root hosting CSP + SERVER env guards (monorepo checkout, never skipped)
+        run: node --test --test-name-pattern "hosting CSP|meta-only CSP|SERVER keys name real backend settings" burgonomics-partner/scripts/partner-repo-guards.test.mjs
 
       - name: Shared pricing parity (@burgonomics/shared)
         run: npm test --prefix shared

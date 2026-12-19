@@ -94,6 +94,9 @@ const REFERENCE_CLAIM_DOCS = [
   // W16-R7-F14: the payments reference still named a "loyalty cap" in the
   // pricing list; loyalty was retired 2026-11-20.
   "references/razorpay_payments.md",
+  // W23-R7-F03: the backend spec documented a loyalty ticket action and an
+  // unlabelled `loyaltyDiscount`; both are legacy/refused.
+  "references/backend_upgrade_spec.md",
 ];
 const CLAIM_RETIREMENT_NOTE =
   /\b(retired|retirement|decommission\w*|no longer|legacy|historical|not part of|replaced by|sunset)\b/i;
@@ -133,6 +136,38 @@ test("REGRESSION: a current loyalty claim in a reference spec is rejected", () =
       "references/fixture.md",
       "> Retirement note: Grill Coins loyalty is retired; coupons only.",
     ),
+    [],
+  );
+});
+
+/**
+ * W23-R7-F03: backend_upgrade_spec.md documented a ticket action
+ * `loyalty_credit` (tickets.service.ts refuses it via refuseRetiredLoyalty)
+ * and subtracted an unlabelled `loyaltyDiscount` from netFoodPaise, while the
+ * schema marks that field LEGACY and the spec labels loyalty retired elsewhere.
+ * A loyalty token in the spec must sit on - or within two lines below - a
+ * retirement/legacy note.
+ */
+function loyaltyTokenProblems(name, text) {
+  const problems = [];
+  let linesSinceNote = Infinity;
+  text.split(/\r?\n/).forEach((line, index) => {
+    if (CLAIM_RETIREMENT_NOTE.test(line)) linesSinceNote = 0;
+    else linesSinceNote += 1;
+    if (!/loyalty/i.test(line)) return;
+    if (CLAIM_RETIREMENT_NOTE.test(line) || linesSinceNote <= 2) return;
+    problems.push(`${name}:${index + 1} names loyalty without a retirement/legacy note: ${line.trim().slice(0, 140)}`);
+  });
+  return problems;
+}
+
+test("the backend spec labels every loyalty token as legacy/refused", () => {
+  const rel = "references/backend_upgrade_spec.md";
+  assert.deepEqual(loyaltyTokenProblems(rel, read(rel)), []);
+  // Negative fixture: an unlabelled token is rejected; the annotated shape passes.
+  assert.equal(loyaltyTokenProblems("fixture.md", "const netFoodPaise = foodSubtotal - loyaltyDiscount;").length, 1);
+  assert.deepEqual(
+    loyaltyTokenProblems("fixture.md", "// LEGACY: loyalty retired 2026-11-20\nconst x = loyaltyDiscount;"),
     [],
   );
 });
@@ -329,13 +364,22 @@ test("every remaining claim is marked as verified or as needing a human", () => 
   assert.ok(needs >= 8, "the listings must mark every fact a human still has to supply");
   for (const pattern of [
     /\[NEEDS: [^\]]*verified test number/i,
-    /\[NEEDS: [^\]]*production hosting base/i,
     /\[NEEDS: [^\]]*Partner Terms\/EULA[^\]]*legal review/i,
     /\[NEEDS: [^\]]*branch-manager account/i,
     /\[NEEDS: [^\]]*whoever holds the Apple account/i,
   ]) {
     assert.match(listings, pattern, `listings missing human-supplied marker: ${pattern}`);
   }
+  // The production hosting base is resolved (verified live 2026-12-19), so it
+  // is stated as a fact instead of a [NEEDS] marker.
+  assert.ok(
+    !/\[NEEDS: [^\]]*production hosting base/i.test(listings),
+    "the production hosting base is resolved; the stale [NEEDS] marker must be gone",
+  );
+  assert.ok(
+    listings.includes("https://burgonomics.web.app"),
+    "the listings must state the production hosting base https://burgonomics.web.app",
+  );
   assert.ok(
     !/\[NEEDS: [^\]]*\b(CIN|Grievance Officer)\b/i.test(listings),
     "resolved CIN / named Grievance Officer must not be marked as a human-supplied blocker",
@@ -444,7 +488,7 @@ test("the guide documents the shipped legal paths, Play deletion gap and native-
   const guide = read(GUIDE);
   for (const required of [
     "https://burgonomics-7faa8.web.app/legal/",
-    "[NEEDS: production hosting base]/legal/privacy",
+    "https://burgonomics.web.app/legal/privacy",
     "out of scope",
     "/legal/delete-account",
     "Account Deletion Mechanism (Customer)",
@@ -458,6 +502,23 @@ test("the guide documents the shipped legal paths, Play deletion gap and native-
     "Partner Terms/EULA",
   ]) {
     assert.ok(guide.includes(required), `${GUIDE}: missing required reconciliation text: ${required}`);
+  }
+  // The production hosting base is evidence-backed (legal index live 2026-12-19);
+  // no root submission doc may still carry the old [NEEDS] marker or claim it
+  // is unconfirmed.
+  for (const [name, text] of [
+    [GUIDE, guide],
+    [CHECKLIST, read(CHECKLIST)],
+    [LISTINGS, read(LISTINGS)],
+  ]) {
+    assert.ok(
+      !/\[NEEDS: [^\]]*production hosting base/i.test(text),
+      `${name}: the production hosting base is resolved; the stale [NEEDS] marker must be gone`,
+    );
+    assert.ok(
+      !/production hosting base is not confirmed|production base is unconfirmed|prod(?:uction)?[^\n]{0,40}pending `?deploy-hosting/i.test(text),
+      `${name}: still claims the production hosting base is pending`,
+    );
   }
   assert.ok(
     !/burgonomics\.com\/privacy\|.*= 404/.test(guide),
@@ -632,6 +693,24 @@ test("REGRESSION: the stale owner-info shape is rejected", () => {
 });
 
 /**
+ * W23-R7-F07: once a newer dated release folder exists, an older folder's
+ * README is a historical record. It must open with a SUPERSEDED marker that
+ * points at the newer folder, or a human can still upload the older code2 AAB.
+ */
+function supersededBannerProblems(folder, readme, allFolders) {
+  const newer = allFolders.filter((name) => name > folder).sort();
+  if (newer.length === 0) return [];
+  const head = readme.slice(0, 2000);
+  if (!/\bsuperseded\b/i.test(head)) {
+    return [`${folder}/README.md has no superseded banner although ${newer.join(", ")} is newer`];
+  }
+  if (!newer.some((name) => head.includes(`${name}/README.md`))) {
+    return [`${folder}/README.md's superseded banner points at no newer release folder`];
+  }
+  return [];
+}
+
+/**
  * W5-R7-F4: a release folder without a tracked README leaves the SHA-256 of the
  * uploaded binary undocumented. Every `release-builds/<date>/` folder must name
  * each binary it holds with a SHA-256, and the partner upload must be the
@@ -651,6 +730,11 @@ test("every dated release-builds folder documents each artifact with a SHA-256",
     const readmePath = path.join(dir, "README.md");
     assert.ok(fs.existsSync(readmePath), `${folder}: README.md missing (hashes must be tracked)`);
     const readme = fs.readFileSync(readmePath, "utf8");
+    assert.deepEqual(
+      supersededBannerProblems(folder, readme, folders),
+      [],
+      `${folder}/README.md must carry a superseded banner pointing at the newer folder`,
+    );
 
     // The binaries are gitignored build output, so CI only has the README. The
     // artifact list is the filenames the README documents; every one needs a
@@ -679,6 +763,29 @@ test("every dated release-builds folder documents each artifact with a SHA-256",
     latest,
     /SHA-256:\s*`[0-9a-f]{64}`/i,
     "the code3 AAB SHA-256 must be recorded",
+  );
+});
+
+test("REGRESSION: an older release README without a superseded banner fails", () => {
+  const folders = ["2026-12-16", "2026-12-17"];
+  assert.equal(
+    supersededBannerProblems("2026-12-16", "# Android signed artifacts\n", folders).length,
+    1,
+    "an unmarked older folder must fail while a newer one exists",
+  );
+  assert.deepEqual(
+    supersededBannerProblems(
+      "2026-12-16",
+      "> SUPERSEDED by `client-handover/release-builds/2026-12-17/README.md`\n",
+      folders,
+    ),
+    [],
+    "a banner pointing at the newer folder passes",
+  );
+  assert.deepEqual(
+    supersededBannerProblems("2026-12-17", "# current artifacts\n", folders),
+    [],
+    "the newest folder needs no banner",
   );
 });
 

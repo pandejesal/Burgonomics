@@ -416,6 +416,104 @@ test("the root partner hosting CSP allows every reCAPTCHA origin the partner met
   );
 });
 
+/**
+ * W23-R4-01: the partner guard's cross-repo test pins the complete meta-only
+ * difference, but the root header was only checked for the reCAPTCHA subset
+ * above. A header-only addition (a source the meta never names) or the removal
+ * of a reviewed source could therefore ship green. This map is the reviewed
+ * production header, directive by directive: changing it is a deliberate edit
+ * to this guard, never a side effect.
+ */
+const PARTNER_HOSTING_CSP = Object.freeze({
+  "default-src": ["'self'"],
+  "script-src": ["'self'", "https://www.google.com", "https://www.gstatic.com"],
+  "style-src": ["'self'", "'unsafe-inline'"],
+  "img-src": ["'self'", "data:", "https:"],
+  "font-src": ["'self'", "data:"],
+  "connect-src": [
+    "'self'",
+    "https://*.googleapis.com",
+    "https://*.gstatic.com",
+    "https://*.firebaseio.com",
+    "wss://*.firebaseio.com",
+    "https://*.cloudfunctions.net",
+    "https://www.google.com",
+  ],
+  "frame-src": ["'self'", "https://www.google.com"],
+  "frame-ancestors": ["'self'"],
+  "object-src": ["'none'"],
+  "base-uri": ["'self'"],
+});
+
+/** Directive -> source tokens for a whole CSP string. */
+function cspDirectives(csp) {
+  const map = new Map();
+  for (const part of String(csp ?? "").split(";")) {
+    const [directive, ...tokens] = part.trim().split(/\s+/).filter(Boolean);
+    if (!directive) continue;
+    map.set(directive.toLowerCase(), tokens);
+  }
+  return map;
+}
+
+/** Exact-map problems: a missing directive/source or an unreviewed addition. */
+function partnerHostingCspProblems(csp, reviewed = PARTNER_HOSTING_CSP) {
+  const actual = cspDirectives(csp);
+  const problems = [];
+  for (const [directive, sources] of Object.entries(reviewed)) {
+    const seen = actual.get(directive);
+    if (!seen) {
+      problems.push(`partner hosting CSP is missing ${directive}`);
+      continue;
+    }
+    for (const source of sources) {
+      if (!seen.includes(source)) problems.push(`partner hosting CSP ${directive} lost reviewed source ${source}`);
+    }
+    for (const source of seen) {
+      if (!sources.includes(source)) problems.push(`partner hosting CSP ${directive} gained unreviewed source ${source}`);
+    }
+  }
+  for (const directive of actual.keys()) {
+    if (!(directive in reviewed)) problems.push(`partner hosting CSP gained unreviewed directive ${directive}`);
+  }
+  return problems;
+}
+
+test("the root partner hosting CSP is exactly the reviewed directive→source map", () => {
+  const { parsed } = readConfig(ROOT, "firebase.json");
+  const header = hostingCsp(hostingByTarget(parsed).get("burgonomics-partner"));
+  assert.ok(header, "the partner hosting target must set a CSP header");
+  assert.deepEqual(partnerHostingCspProblems(header), []);
+
+  // Negative fixtures: a header-only addition (never in the partner meta), a
+  // removed reviewed source, a dropped directive and an added directive.
+  const added = header.replace("connect-src", "connect-src https://evil.example");
+  assert.ok(
+    partnerHostingCspProblems(added).some((p) => /connect-src gained unreviewed source https:\/\/evil\.example/.test(p)),
+    partnerHostingCspProblems(added).join("\n"),
+  );
+  const removed = header.replace("https://*.gstatic.com", "");
+  assert.ok(
+    partnerHostingCspProblems(removed).some((p) => /connect-src lost reviewed source https:\/\/\*\.gstatic\.com/.test(p)),
+    partnerHostingCspProblems(removed).join("\n"),
+  );
+  const droppedDirective = header.replace("frame-ancestors 'self'; ", "");
+  assert.ok(
+    partnerHostingCspProblems(droppedDirective).some((p) => /missing frame-ancestors/.test(p)),
+    partnerHostingCspProblems(droppedDirective).join("\n"),
+  );
+  const extraDirective = `${header}; report-uri https://evil.example`;
+  assert.ok(
+    partnerHostingCspProblems(extraDirective).some((p) => /gained unreviewed directive report-uri/.test(p)),
+    partnerHostingCspProblems(extraDirective).join("\n"),
+  );
+
+  // The staging partner header is the same reviewed policy (the deploy-config
+  // parity audit also requires prod/staging header equality).
+  const staging = readConfig(ROOT, "firebase.staging.json").parsed;
+  assert.deepEqual(partnerHostingCspProblems(hostingCsp(hostingByTarget(staging).get("burgonomics-partner"))), []);
+});
+
 test("the assets immutable rule follows the catch-all so it is not dead config", () => {
   for (const name of ["firebase.json", "firebase.staging.json"]) {
     const { parsed } = readConfig(ROOT, name);
@@ -1651,6 +1749,28 @@ function shippedMarkdown(root) {
   return [...files].sort();
 }
 
+/**
+ * W23-R7-F01: client-handover/** is the operator-facing handover set, but it
+ * was outside the live-doc truth guards (only the markdown link/deploy scans
+ * walked it). It is scanned like the other shipped docs: no personal vendor
+ * mailbox, no absolute developer path, no retired FCM topic or Shadowfax auth
+ * claim presented as current.
+ */
+function clientHandoverMarkdown(root) {
+  const found = [];
+  const walk = (rel) => {
+    const full = path.join(root, rel);
+    if (!existsSync(full)) return;
+    for (const entry of readdirSync(full, { withFileTypes: true })) {
+      const childRel = path.posix.join(rel, entry.name);
+      if (entry.isDirectory()) walk(childRel);
+      else if (entry.name.endsWith(".md") && !LOCAL_ONLY_DOCS.has(entry.name)) found.push(childRel);
+    }
+  };
+  walk("client-handover");
+  return found.sort();
+}
+
 /** The tracked `_archive/**\/*.md` records (gitignored subtrees excluded). */
 function archivedMarkdown(root) {
   const found = [];
@@ -2461,6 +2581,7 @@ test("REGRESSION: a phantom packages/ entry in the AGENTS.md tree fails", () => 
 function operatorMarkdown(root) {
   const files = shippedMarkdown(root);
   files.push(...stageContextDocs(root));
+  files.push(...clientHandoverMarkdown(root));
   for (const rel of ["functions/README.md", "functions/AGENTS.md"]) {
     if (existsSync(path.join(root, rel))) files.push(rel);
   }
@@ -2468,7 +2589,7 @@ function operatorMarkdown(root) {
 }
 
 /**
- * W14-R7-F09: absolute developer-machine paths (`C:\Users\DELL\...`) in a
+ * W14-R7-F09: absolute developer-machine paths (`C:\Users\<name>\...`) in a
  * shipped doc are broken for every other operator and leak the build machine's
  * layout. Repo-relative paths are the only accepted form.
  */
@@ -2492,7 +2613,7 @@ test("operator markdown carries no absolute developer-machine paths", () => {
 
 test("REGRESSION: an absolute C:\\Users path in an operator doc fails", () => {
   // Built from parts so this guard file itself carries no developer-machine path.
-  const localCheckout = ["C:", "Users", "DELL", "Desktop", "Burgonomics", "functions"].join("\\");
+  const localCheckout = ["C:", "Users", "operator", "Desktop", "Burgonomics", "functions"].join("\\");
   assert.match(`cd ${localCheckout}`, ABSOLUTE_USER_PATH);
   assert.doesNotMatch("cd functions", ABSOLUTE_USER_PATH);
 });
@@ -2532,6 +2653,14 @@ test("archive text files carry no absolute developer-machine paths", () => {
  */
 const USER_HOME_PATH = /[\\/]{1,2}Users[\\/]{1,2}[^\\/\s"'`]+/;
 
+/**
+ * W23-R7-F05: an ACL dump (`SYSTEM/Administrators/<name> FullControl`) names
+ * the local machine account even without a drive letter or a Users segment.
+ * Normalize a real account to a placeholder such as `<local-user>`; the
+ * placeholder does not match (the segment must start alphanumeric).
+ */
+const ACL_NAMED_LOCAL_ACCOUNT = /\bAdministrators[\\/]([A-Za-z0-9][A-Za-z0-9._-]*)/;
+
 const STAGE_TEXT_EXTENSIONS = [
   ".json",
   ".jsonl",
@@ -2561,7 +2690,7 @@ function stageTextFiles(root) {
   return found.sort();
 }
 
-test("stage text records carry no developer-machine user-home paths", () => {
+test("stage text records carry no developer-machine user-home paths or named ACL accounts", () => {
   const files = stageTextFiles(ROOT);
   assert.ok(files.length >= 100, `expected the stage text set, found ${files.length}`);
   const problems = [];
@@ -2572,16 +2701,22 @@ test("stage text records carry no developer-machine user-home paths", () => {
         if (USER_HOME_PATH.test(line)) {
           problems.push(`${rel}:${index + 1} developer-machine user path: ${line.trim().slice(0, 140)}`);
         }
+        if (ACL_NAMED_LOCAL_ACCOUNT.test(line)) {
+          problems.push(`${rel}:${index + 1} ACL names a local machine account: ${line.trim().slice(0, 140)}`);
+        }
       });
   }
   assert.deepEqual(problems, [], problems.join("\n"));
 });
 
-test("REGRESSION: an embedded user-home path in a stage record fails", () => {
+test("REGRESSION: an embedded user-home path or a named ACL account in a stage record fails", () => {
   // Built from parts so this guard file itself carries no developer-machine path.
-  const stale = ["", "Users", "DELL", ".no-mistakes", "repos", "61ccc4ad073a.git"].join("\\");
+  const stale = ["", "Users", "operator", ".no-mistakes", "repos", "61ccc4ad073a.git"].join("\\");
   assert.match(`"repositoryPath": "${stale}"`, USER_HOME_PATH);
   assert.doesNotMatch('"repositoryPath": "<local>/.no-mistakes/repos/61ccc4ad073a.git"', USER_HOME_PATH);
+  const acl = ["ACL unchanged: SYSTEM", "Administrators", "operator FullControl"].join("/");
+  assert.match(acl, ACL_NAMED_LOCAL_ACCOUNT);
+  assert.doesNotMatch("ACL unchanged: SYSTEM/Administrators/<local-user> FullControl", ACL_NAMED_LOCAL_ACCOUNT);
 });
 
 /**
@@ -2912,6 +3047,7 @@ test("the root AGENTS partner gate lists the native node tests and Python guards
 function wave15LiveDocs(root) {
   const files = shippedMarkdown(root).filter((rel) => !rel.startsWith("_archive/"));
   files.push(...stageContextDocs(root));
+  files.push(...clientHandoverMarkdown(root));
   for (const rel of ["functions/README.md", "functions/AGENTS.md"]) {
     if (existsSync(path.join(root, rel))) files.push(rel);
   }
@@ -3431,11 +3567,14 @@ test("the loop prompt pushes main and never pursues retired Route/Porter", () =>
 });
 
 /**
- * W15-R7-F17: PETPOOJA_SANDBOX_MAPPING_CODE is dead config read by no code; it
- * is never the restID source (branch_secrets is canonical).
+ * W15-R7-F17 + W23-R7-F04: PETPOOJA_SANDBOX_MAPPING_CODE is dead config read by
+ * no code; the DEMO outlet's linked binding (branch_secrets.petpoojaStoreId =
+ * `31z58ciw0h`, its real menu-sharing code, echoed as restID by the sandbox
+ * save-order API) is the restID source. No doc may present the dead env var /
+ * generic "mapping code" config as the restID source without saying so.
  */
 const MAPPING_CODE_AS_RESTID =
-  /restID[^\n]{0,80}PETPOOJA_SANDBOX_MAPPING_CODE|PETPOOJA_SANDBOX_MAPPING_CODE[^\n]{0,80}restID/i;
+  /restID[^\n]{0,160}(?:PETPOOJA_SANDBOX_MAPPING_CODE|mapping code)|(?:PETPOOJA_SANDBOX_MAPPING_CODE|mapping code)[^\n]{0,160}restID/i;
 const MAPPING_CODE_DENIAL = /\b(?:not|never|dead config|no code|isn't)\b/i;
 
 test("no doc presents the dead Petpooja mapping code as the restID source", () => {
@@ -3453,6 +3592,19 @@ test("no doc presents the dead Petpooja mapping code as the restID source", () =
     readFileSync(path.join(ROOT, "STORE_SUBMISSION_GUIDE.md"), "utf8"),
     /PETPOOJA_SANDBOX_MAPPING_CODE` is dead config/,
   );
+});
+
+test("REGRESSION: pairing a restID with the mapping code is rejected unless denied", () => {
+  const paired = "restID for each outlet (mapping code `31z58ciw0h`)";
+  assert.match(paired, MAPPING_CODE_AS_RESTID);
+  assert.doesNotMatch(paired, MAPPING_CODE_DENIAL);
+
+  const denied = "restID is NOT the mapping code; PETPOOJA_SANDBOX_MAPPING_CODE is dead config";
+  assert.match(denied, MAPPING_CODE_AS_RESTID);
+  assert.match(denied, MAPPING_CODE_DENIAL);
+
+  // The env-var form is covered in either order.
+  assert.match("PETPOOJA_SANDBOX_MAPPING_CODE supplies the restID", MAPPING_CODE_AS_RESTID);
 });
 
 /**
@@ -3557,6 +3709,33 @@ test("vendor mail threads use role aliases, not personal mailboxes", () => {
 test("REGRESSION: a named vendor mailbox fails, a generic company mailbox passes", () => {
   assert.equal(personalVendorEmailProblems("fixture.md", "shivam.tiwari1@petpooja.com").length, 1);
   assert.deepEqual(personalVendorEmailProblems("fixture.md", "support@petpooja.com, api.in@borzodelivery.com, hello@shadowfax.in"), []);
+});
+
+/**
+ * W23-R7-F01: client-handover/** used to be excluded from the live-doc guards
+ * (`wave15LiveDocs`, `operatorMarkdown`), so a handover note could carry a
+ * personal vendor mailbox, an absolute developer path, a retired FCM topic or
+ * an unqualified Shadowfax auth claim and stay green. It is in both sets now;
+ * the negative fixtures below prove each detector still fires there.
+ */
+test("client-handover docs are held to the live-doc truth guards", () => {
+  const handover = wave15LiveDocs(ROOT).filter((rel) => rel.startsWith("client-handover/"));
+  assert.ok(handover.length >= 5, `expected client-handover markdown in the live-doc set, found ${handover.length}`);
+  assert.ok(
+    operatorMarkdown(ROOT).some((rel) => rel.startsWith("client-handover/")),
+    "the absolute-developer-path guard must read client-handover too",
+  );
+
+  assert.equal(
+    personalVendorEmailProblems("client-handover/fixture.md", "write to shivam.tiwari1@petpooja.com").length,
+    1,
+  );
+  assert.match(`repo at ${["C:", "Users", "someone", "x"].join("\\")}`, ABSOLUTE_USER_PATH);
+  assert.equal(staleFcmTokenProblems("client-handover/fixture.md", "subscribe to `order_{orderId}`").length, 1);
+  assert.equal(
+    shadowfaxAuthProblems("client-handover/fixture.md", "| webhook | static shared secret in `x-shadowfax-signature` |").length,
+    1,
+  );
 });
 
 /**
@@ -4127,7 +4306,7 @@ test("prompts and stage evidence carry no absolute developer-machine paths", () 
 test("REGRESSION: an absolute path in prompt/evidence text fails; binary is skipped", () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "abs-path-"));
   try {
-    const localPath = ["C:", "Users", "DELL", "Desktop", "Burgonomics"].join("\\");
+    const localPath = ["C:", "Users", "operator", "Desktop", "Burgonomics"].join("\\");
     writeFileSync(path.join(root, "prompt.md"), `Repo: ${localPath}\n`);
     writeFileSync(path.join(root, "binary.bin"), Buffer.from([0x43, 0x3a, 0x5c, 0x00, 0x55]));
     const problems = absoluteUserPathProblems(root, ["."]);

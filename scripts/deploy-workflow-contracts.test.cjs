@@ -101,19 +101,36 @@ test("REGRESSION: a repository checkout without persist-credentials: false is re
 });
 
 /**
- * W21-R4-01: `partner-repo-guards.test.mjs`'s root↔partner hosting-CSP check
- * skips unless ../firebase.json exists, and the partner repo's CI checks out
- * only the partner repo. Root CI already checks both repos out, so it must run
- * the guard there; otherwise the guard never executes in any CI.
+ * W21-R4-01 + W23-R4-01: `partner-repo-guards.test.mjs`'s cross-repo checks
+ * (BOTH hosting-CSP tests, and the SERVER .env-key cross-check against
+ * functions/src) skip unless ../firebase.json / ../functions exist, and the
+ * partner repo's CI checks out only the partner repo. Root CI already checks
+ * both repos out, so it must run all three there; the pattern must name every
+ * cross-repo test, not just the first one.
  */
-test("root guard suites run the partner↔root hosting CSP guard in the monorepo checkout", () => {
-  const step = stepNamed(CODE.rootGuards, "Partner↔root hosting CSP guard");
-  assert.ok(step, "root-guards.yml must run the partner hosting CSP guard");
+const CROSS_REPO_PARTNER_GUARD_NAMES = [
+  "hosting CSP",
+  "meta-only CSP",
+  "SERVER keys name real backend settings",
+];
+
+test("root guard suites run the partner↔root hosting CSP + SERVER env guards in the monorepo checkout", () => {
+  const step = stepNamed(CODE.rootGuards, "Partner↔root hosting CSP");
+  assert.ok(step, "root-guards.yml must run the partner cross-repo guards");
+  const command = /run:\s*(node --test[^\n]+)/.exec(step)?.[1] ?? "";
   assert.match(
-    step,
-    /run:\s*node --test --test-name-pattern "root partner hosting CSP" burgonomics-partner\/scripts\/partner-repo-guards\.test\.mjs/,
-    "the step must run the cross-repo CSP test from the partner guard file",
+    command,
+    /^node --test --test-name-pattern "[^"]+" burgonomics-partner\/scripts\/partner-repo-guards\.test\.mjs$/,
+    "the step must run the partner guard file with a name pattern",
   );
+  const pattern = /--test-name-pattern "([^"]+)"/.exec(command)?.[1] ?? "";
+  for (const name of CROSS_REPO_PARTNER_GUARD_NAMES) {
+    assert.ok(pattern.includes(name), `the name pattern must run the "${name}" guard, not just the first: ${pattern}`);
+  }
+  assert.ok(pattern.split("|").length >= CROSS_REPO_PARTNER_GUARD_NAMES.length, `expected an alternation: ${pattern}`);
+  // REGRESSION: the old first-test-only pattern would leave the meta-only CSP
+  // (and the SERVER .env cross-check) unrun.
+  assert.ok(!"root partner hosting CSP".includes("meta-only CSP"));
   assert.ok(
     repositoryCheckouts(CODE.rootGuards).some(
       (block) =>

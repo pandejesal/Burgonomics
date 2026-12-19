@@ -110,3 +110,21 @@ test("the cert pin is required and must be a 64-hex SHA-256", () => {
     [],
   );
 });
+
+/**
+ * W23-R7-F02: `normaliseCertPin("zz") === ""`, so the old `if (certPin && …)`
+ * check skipped a pin the operator DID supply: REQUIRED saw the raw value as
+ * present, the digest check saw "no pin", and verify-release-cert.sh rejected
+ * it only after the 60-minute build. A non-empty raw pin must always normalise
+ * to 64 hex chars, whatever stripping separators leaves.
+ */
+test("REGRESSION: a non-empty pin that normalises to nothing is rejected, not skipped", () => {
+  for (const bad of ["zz", "::::", "!!!"]) {
+    const problems = validateReleaseSecrets({ ...BASE_ENV, RELEASE_CERT_SHA256: bad });
+    assert.ok(
+      problems.some((p) => /RELEASE_CERT_SHA256 is not a 64-hex SHA-256 pin/.test(p)),
+      `${JSON.stringify(bad)} must be rejected: ${problems.join("\n")}`,
+    );
+    assert.ok(!problems.some((p) => p.includes(bad)), "the pin value must never be printed");
+  }
+});

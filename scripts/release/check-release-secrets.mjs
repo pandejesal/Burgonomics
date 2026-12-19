@@ -63,8 +63,11 @@ export function validateReleaseSecrets(env = process.env) {
       );
     }
   }
-  const certPin = normaliseCertPin(env.RELEASE_CERT_SHA256);
-  if (certPin && !CERT_SHA256_HEX.test(certPin)) {
+  // A non-empty raw pin that normalises to "" (`zz`, `::::`) is NOT "no pin":
+  // the operator supplied a value, and it can never match the certificate.
+  const rawCertPin = String(env.RELEASE_CERT_SHA256 ?? "").trim();
+  const certPin = normaliseCertPin(rawCertPin);
+  if (rawCertPin && !CERT_SHA256_HEX.test(certPin)) {
     problems.push(
       `RELEASE_CERT_SHA256 is not a 64-hex SHA-256 pin (${certPin.length} hex chars after stripping separators) — it can never match the upload certificate, so verify-release-cert.sh would fail after the build`,
     );
