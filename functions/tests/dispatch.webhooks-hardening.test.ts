@@ -481,3 +481,68 @@ describe("dispatch webhook hardening (findings 3, 8, 10, 16)", () => {
     expect(keysWithPrefix("unmatched_dispatch_events/")).toHaveLength(2);
   });
 });
+
+describe("dispatch webhook tracking link is sanitized like the book adapters (W21-R6-03)", () => {
+  async function allocate(opts: {
+    orderId: string;
+    providerOrderId: string;
+    tracking: Record<string, any>;
+  }): Promise<any> {
+    seedOrder(opts.orderId, {
+      deliveryStatus: "dispatched",
+      dispatchProvider: "borzo",
+      dispatchOrderId: opts.providerOrderId,
+    });
+    savedDocs[`dispatch_order_map/${opts.providerOrderId}`] = {
+      orderId: opts.orderId,
+      provider: "borzo",
+    };
+    const payload = {
+      event: "COURIER_ASSIGNED",
+      order_id: opts.providerOrderId,
+      courier: { name: "Amit", phone: "918880000001" },
+      ...opts.tracking,
+      timestamp: Date.now(),
+    };
+    const raw = JSON.stringify(payload);
+    await handleDispatchWebhook("borzo", raw, borzoSig(raw), payload);
+    return docOf(opts.orderId);
+  }
+
+  it("drops javascript:/http:/blank tracking links instead of persisting them", async () => {
+    const unsafe = ["javascript:alert(1)", "http://insecure.example/track", "   "];
+    for (const [i, tracking] of unsafe.entries()) {
+      const doc = await allocate({
+        orderId: `ord_track_bad_${i}`,
+        providerOrderId: `BZ-TRACK-BAD-${i}`,
+        tracking: { tracking_url: tracking },
+      });
+      expect(doc.riderTrackingUrl).toBeUndefined();
+      expect(doc.delivery?.trackingUrl).toBeUndefined();
+    }
+  });
+
+  it("persists a trimmed https link in both fields", async () => {
+    const doc = await allocate({
+      orderId: "ord_track_ok",
+      providerOrderId: "BZ-TRACK-OK-1",
+      tracking: { tracking_url: " https://shadowfax.in/track/1 " },
+    });
+    expect(doc.riderTrackingUrl).toBe("https://shadowfax.in/track/1");
+    expect(doc.delivery?.trackingUrl).toBe("https://shadowfax.in/track/1");
+  });
+
+  it("takes the first VALID candidate: an unsafe first field never shadows a usable later one", async () => {
+    const doc = await allocate({
+      orderId: "ord_track_first_valid",
+      providerOrderId: "BZ-TRACK-FV-1",
+      tracking: {
+        tracking_url: "javascript:alert(1)",
+        tracking_link: " https://shadowfax.in/track/2 ",
+        track_url: "https://other.example/track/3",
+      },
+    });
+    expect(doc.riderTrackingUrl).toBe("https://shadowfax.in/track/2");
+    expect(doc.delivery?.trackingUrl).toBe("https://shadowfax.in/track/2");
+  });
+});

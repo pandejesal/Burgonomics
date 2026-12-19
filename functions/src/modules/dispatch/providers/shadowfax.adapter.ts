@@ -28,6 +28,7 @@ import {
   pickFiniteNumber,
   pickupAddressBlock,
   pickupContact,
+  sanitizeTrackingUrl,
   unparseable,
 } from "./shared";
 
@@ -383,30 +384,6 @@ function resolveDropCity(order: Record<string, any>, dropCity: string | undefine
   const candidates = [dropCity, order.deliveryAddress?.city, order.address?.city];
   const found = candidates.find((c) => typeof c === "string" && c.trim());
   return found ? String(found).trim().slice(0, 80) : "";
-}
-
-/**
- * Tracking link from a create-order response: only a trimmed absolute https
- * URL may be bound and persisted (the router writes `booked.trackingUrl`
- * verbatim into the customer-visible `riderTrackingUrl` and
- * `delivery.trackingUrl`). A whitespace-only, `javascript:` or `http:` value
- * from a malformed/provider-echo body is dropped to "" (no tracking shown)
- * instead of persisted.
- *
- * Deliberate mirror of `borzoTrackingUrl` (borzo.adapter.ts): the two adapters
- * are separate provider units and no shared helper exists yet, so the exact
- * rule is duplicated rather than one adapter importing from the other.
- */
-function shadowfaxTrackingUrl(raw: unknown): string {
-  if (typeof raw !== "string") return "";
-  const trimmed = raw.trim();
-  if (!trimmed) return "";
-  try {
-    const u = new URL(trimmed);
-    return u.protocol === "https:" && u.hostname ? trimmed : "";
-  } catch {
-    return "";
-  }
 }
 
 /** Exposed for contract tests; the serviceability call uses exactly this. */
@@ -800,15 +777,15 @@ export const shadowfaxAdapter: ProviderAdapter = {
       riderPhone: rider.contact_number || rider.phone || payload?.rider_contact || "",
       riderVehicleNumber:
         rider.vehicle_number || payload?.rider_vehicle || "",
-      // Sanitised per candidate, first VALID one wins (Borzo parity): an
-      // unsafe first field must not shadow a usable later one.
+      // Sanitised per candidate, first VALID one wins: an unsafe first field
+      // must not shadow a usable later one (same rule as the webhook patch).
       trackingUrl:
         [
           payload?.track_url,
           payload?.track,
           payload?.tracking_url,
         ]
-          .map(shadowfaxTrackingUrl)
+          .map(sanitizeTrackingUrl)
           .find((url: string) => url !== "") || "",
       source: "shadowfax_api_live",
       geoSource: "live_gps",

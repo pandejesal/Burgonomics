@@ -322,12 +322,16 @@ export async function sweepAwaitingCaptureOrders(
         const shouldAlert =
           !order?.awaitingCaptureAlertedAt ||
           nowMs - alreadyAlertedAt >= AWAITING_CAPTURE_ALERT_INTERVAL_MS;
+        // The suppression stamp is NOT written here (W21-R6-02). It used to be
+        // stamped in this unconditional set BEFORE the alert was even attempted,
+        // so one failed alert write silenced the hold for the full 6h interval
+        // while the authorization stayed live. Same anti-pattern the settlement
+        // capture-recovery helper documents: send first, stamp only on success.
         await db.collection("orders").doc(orderId).set(
           {
             awaitingCaptureCheckedAt: nowMs,
             awaitingCaptureGatewayStatus: state.gatewayStatus,
             awaitingCaptureChecks: FieldValue.increment(1),
-            ...(shouldAlert ? { awaitingCaptureAlertedAt: nowMs } : {}),
             updatedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
@@ -344,15 +348,36 @@ export async function sweepAwaitingCaptureOrders(
           { merge: true }
         );
         if (shouldAlert) {
-          await captureErrorSnapshot({
-            source: "payments",
-            severity: "high",
-            message:
-              `Order ${orderId} is still AUTHORIZED but uncaptured at the gateway (${paymentId}) — ` +
-              "the customer's money is on hold and the order cannot confirm or expire; capture or void it",
-            orderId,
-            razorpayPaymentId: paymentId,
-          }).catch(() => undefined);
+          let delivered = false;
+          try {
+            await captureErrorSnapshot(
+              {
+                source: "payments",
+                severity: "high",
+                message:
+                  `Order ${orderId} is still AUTHORIZED but uncaptured at the gateway (${paymentId}) — ` +
+                  "the customer's money is on hold and the order cannot confirm or expire; capture or void it",
+                orderId,
+                razorpayPaymentId: paymentId,
+              },
+              // Delivery proof: a resolved promise is not an acknowledged page.
+              // Without this a transport failure still looked like "alerted".
+              { requireAlertDelivery: true, snapshotId: `err_awaiting_capture_hold_${orderId}` }
+            );
+            delivered = true;
+          } catch (err: any) {
+            console.warn(
+              `[Awaiting Capture] alert for ${orderId} was not delivered — it stays due next tick:`,
+              err?.message || err
+            );
+          }
+          if (delivered) {
+            // Only a delivered alert starts the 6h suppression window.
+            await db
+              .collection("orders")
+              .doc(orderId)
+              .set({ awaitingCaptureAlertedAt: nowMs }, { merge: true });
+          }
         }
         continue;
       }

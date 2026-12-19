@@ -974,7 +974,11 @@ async function deliverManualCancelAlert(params: {
     }
 
     const { captureErrorSnapshot } = await import("../../core/errors");
-    const dashboard =
+    // ONE label for every place a human is told where to cancel: the snapshot
+    // and the pushed body must not disagree (W21-R6-01: the body had no
+    // shadowfax arm and told a Shadowfax operator to look in the Borzo
+    // dashboard).
+    const providerDashboardLabel =
       provider === "porter"
         ? "Porter enterprise"
         : provider === "shadowfax"
@@ -983,7 +987,7 @@ async function deliverManualCancelAlert(params: {
     const message =
       `Order ${orderId} was cancelled with a live ${provider} booking ${providerOrderId} that ` +
       `cannot be cancelled from here — a rider may still be driving to it. Cancel it in the ` +
-      `${dashboard} dashboard, then confirm ` +
+      `${providerDashboardLabel} dashboard, then confirm ` +
       `(POST /dispatch/cancel/confirm).`;
     await captureErrorSnapshot({
       source: "dispatch",
@@ -1018,7 +1022,7 @@ async function deliverManualCancelAlert(params: {
     const delivered = await dispatchFCM({
       topic: `branch_${branchId}_orders`,
       title: "Cancel this booking — order already cancelled",
-      body: `Order #${orderId.substring(0, 6)} is cancelled but ${provider} booking ${providerOrderId} is still live. Cancel it in the ${provider === "porter" ? "Porter" : "Borzo"} dashboard now — a rider may be on the way.`,
+      body: `Order #${orderId.substring(0, 6)} is cancelled but ${provider} booking ${providerOrderId} is still live. Cancel it in the ${providerDashboardLabel} dashboard now — a rider may be on the way.`,
       data: {
         type: "dispatch_cancel_manual_required",
         orderId,

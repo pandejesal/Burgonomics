@@ -12,6 +12,7 @@ import {
 } from "./dispatch.cancelPending";
 import { applyProviderDeliveredCashSettlementInTx } from "../orders/settlements/providerDeliveredCash";
 import { logCashCompletionAfterStatement } from "../settlements/cashCompletion";
+import { sanitizeTrackingUrl } from "./providers/shared";
 
 /**
  * Borzo / Shadowfax webhook intake (DR10).
@@ -725,13 +726,22 @@ function computeWebhookEventPatch(
         payload?.driver_vehicle_number,
         payload?.rider_vehicle_number
       );
-      const trackingUrl = nonEmpty(
-        payload?.tracking_url,
-        payload?.tracking_link,
-        payload?.track_url,
-        payload?.track,
-        payload?.delivery?.tracking_url
-      );
+      // Only a trimmed absolute https URL may reach the customer-visible
+      // `riderTrackingUrl` / `delivery.trackingUrl` (W21-R6-03). Same rule the
+      // book adapters apply to their create-order response: sanitize EVERY
+      // candidate and keep the first VALID one, so an unsafe first field cannot
+      // shadow a usable later one, and a `javascript:`/`http:`/blank callback
+      // value is dropped instead of persisted.
+      const trackingUrl =
+        [
+          payload?.tracking_url,
+          payload?.tracking_link,
+          payload?.track_url,
+          payload?.track,
+          payload?.delivery?.tracking_url,
+        ]
+          .map(sanitizeTrackingUrl)
+          .find((url: string) => url !== "") || undefined;
       if (riderName) updateData.riderName = riderName;
       if (riderPhone) updateData.riderPhone = riderPhone;
       if (riderVehicle) updateData.riderVehicleNumber = riderVehicle;

@@ -211,6 +211,7 @@ import {
   isAbandonedUnpaidOnlineOrder,
   isUnsafeToExpire,
 } from "../src/modules/orders/paymentGate";
+import { captureErrorSnapshot } from "../src/core/errors";
 import { config } from "../src/config/env";
 
 /**
@@ -348,6 +349,41 @@ describe("C11 awaiting_capture sweep resolves the parked hold", () => {
     ).toBe(true);
     // The check is stamped so a hold that never resolves is visible over time.
     expect(typeof order.awaitingCaptureCheckedAt).toBe("number");
+  });
+
+  it("does not start the 6h suppression window when the alert send fails; stamps once on success", async () => {
+    seedAwaitingCapture("ord_aw_alert", "pay_aw_alert");
+    const mod = await loadSweepModule();
+    expect(typeof mod?.__setAwaitingCaptureFetchForTests).toBe("function");
+    mod.__setAwaitingCaptureFetchForTests(async (paymentId: string) => ({
+      id: paymentId,
+      order_id: "rzp_aw_alert",
+      amount: 25000,
+      currency: "INR",
+      status: "authorized",
+    }));
+
+    const snapshotMock = vi.mocked(captureErrorSnapshot);
+    const now = Date.now();
+
+    // W21-R6-02: the failed alert used to be stamped BEFORE the send, which
+    // silenced re-alerting for 6h while the hold stayed live.
+    snapshotMock.mockRejectedValueOnce(new Error("alert channel down"));
+    const first = await mod.sweepAwaitingCaptureOrders(now);
+    expect(first.stillAuthorized).toBe(1);
+    expect(orderOf("ord_aw_alert").awaitingCaptureAlertedAt).toBeUndefined();
+
+    // Next tick (well inside 6h) is still due: the successful send stamps.
+    await mod.sweepAwaitingCaptureOrders(now + 60_000);
+    expect(orderOf("ord_aw_alert").awaitingCaptureAlertedAt).toBe(now + 60_000);
+
+    // And now the window suppresses: no third send, the stamp is not rewritten.
+    const callsAfterSuccess = snapshotMock.mock.calls.length;
+    await mod.sweepAwaitingCaptureOrders(now + 120_000);
+    expect(snapshotMock.mock.calls.length).toBe(callsAfterSuccess);
+    expect(orderOf("ord_aw_alert").awaitingCaptureAlertedAt).toBe(now + 60_000);
+    // The block itself never weakened: money is still reserved.
+    expect(isUnsafeToExpire(orderOf("ord_aw_alert"))).toBe(true);
   });
 
   it("an unreadable gateway is an unknown: nothing is written and the block stays", async () => {

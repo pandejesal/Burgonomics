@@ -31,6 +31,7 @@ import {
   pickFiniteNumber,
   pickupAddressBlock,
   pickupContact,
+  sanitizeTrackingUrl,
   unparseable,
   type ProviderHttpResponse,
 } from "./shared";
@@ -125,25 +126,6 @@ function borzoHeaders(): Record<string, string> {
     // trailing whitespace must not reach the wire verbatim as a 401.
     "X-DV-Auth-Token": (config.borzo.apiKey || "").trim(),
   };
-}
-
-/**
- * Tracking link from a create-order response: only a trimmed absolute https
- * URL may be bound and persisted (the router writes `booked.trackingUrl`
- * verbatim into the customer-visible order). A whitespace-only,
- * javascript: or http: value from a malformed/provider-echo body is dropped
- * to "" (no tracking shown) instead of persisted.
- */
-function borzoTrackingUrl(raw: unknown): string {
-  if (typeof raw !== "string") return "";
-  const trimmed = raw.trim();
-  if (!trimmed) return "";
-  try {
-    const u = new URL(trimmed);
-    return u.protocol === "https:" && u.hostname ? trimmed : "";
-  } catch {
-    return "";
-  }
 }
 
 /**
@@ -729,14 +711,14 @@ export const borzoAdapter: ProviderAdapter = {
     }
 
     // Tracking link arrives on the destination point (drop point is last).
-    // Only a trimmed absolute https URL binds (see borzoTrackingUrl).
+    // Only a trimmed absolute https URL binds (see sanitizeTrackingUrl).
     const points = Array.isArray(order.points) ? order.points : [];
     const trackingUrl =
       [...points]
         .reverse()
-        .map((p: any) => borzoTrackingUrl(p?.tracking_url))
+        .map((p: any) => sanitizeTrackingUrl(p?.tracking_url))
         .find((u: string) => u !== "") ||
-      borzoTrackingUrl(res.data?.tracking_url);
+      sanitizeTrackingUrl(res.data?.tracking_url);
 
     const courier = order.courier || res.data?.courier || order.performer || res.data?.performer || {};
     // Real identity only. Borzo's create-order response commonly carries no

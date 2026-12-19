@@ -152,6 +152,8 @@ describe("A8-3 manual cancel alert is delivered, not just recorded", () => {
       providerOrderId: "BRZ-1",
     });
     expect(String(state.fcmCalls[0].title)).toMatch(/cancel/i);
+    // The pushed copy names the provider's own dashboard (W21-R6-01).
+    expect(String(state.fcmCalls[0].body)).toContain("Borzo dashboard");
     // PII boundary: the alert copy carries no rider name or phone.
     expect(String(state.fcmCalls[0].body)).not.toContain("Kiran");
     // Durable alert trail for ops too.
@@ -176,6 +178,44 @@ describe("A8-3 manual cancel alert is delivered, not just recorded", () => {
 
     expect(state.fcmCalls).toHaveLength(1);
     expect(state.fcmCalls[0].data).toMatchObject({ provider: "porter", providerOrderId: "POR-77" });
+    // Porter's dashboard label is its own (never Borzo's).
+    expect(String(state.fcmCalls[0].body)).toMatch(/Porter .*dashboard/);
+  });
+
+  it("names the Shadowfax dashboard in the pushed body when the booking id is non-numeric", async () => {
+    // The ambiguous-id path (dead-lettered) still alerts staff; before W21-R6-01
+    // its body had no shadowfax arm and told them to cancel in the Borzo
+    // dashboard.
+    seed("ord_shadowfax_alert", {
+      dispatchProvider: "shadowfax",
+      dispatchOrderId: "SFX-NOT-NUMERIC",
+      shadowfaxOrderId: "SFX-NOT-NUMERIC",
+    });
+
+    const outcome = await recordAndAttemptProviderCancel({
+      orderId: "ord_shadowfax_alert",
+      provider: "shadowfax",
+      providerOrderId: "SFX-NOT-NUMERIC",
+      reason: "order_cancelled",
+      requestedBy: "staff:ops",
+    });
+
+    expect(outcome.state).toBe("dead_lettered");
+    expect(state.fcmCalls).toHaveLength(1);
+    expect(state.fcmCalls[0].data).toMatchObject({
+      provider: "shadowfax",
+      providerOrderId: "SFX-NOT-NUMERIC",
+    });
+    expect(String(state.fcmCalls[0].body)).toContain("Shadowfax dashboard");
+    expect(String(state.fcmCalls[0].body)).not.toContain("Borzo dashboard");
+    // The snapshot names the same dashboard as the push (one computed label).
+    expect(state.snapshots.some((s: any) => String(s?.message).includes("Shadowfax dashboard"))).toBe(
+      true
+    );
+    expect(savedDocs["orders/ord_shadowfax_alert"].dispatchCancelAlert).toMatchObject({
+      code: "DISPATCH_CANCEL_DEAD_LETTERED",
+      alerted: true,
+    });
   });
 
   it("dedupes: a retried cancel for the SAME booking does not alert the branch twice", async () => {

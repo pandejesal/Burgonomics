@@ -333,6 +333,32 @@ export function unparseable(provider: ProviderId, what: string): ProviderDispatc
   );
 }
 
+/**
+ * Tracking link from a provider payload: only a TRIMMED absolute https URL
+ * with a hostname may be bound and persisted (the router writes it verbatim
+ * into the customer-visible `riderTrackingUrl` and `delivery.trackingUrl`). A
+ * whitespace-only, `javascript:` or `http:` value from a malformed/provider-echo
+ * body is dropped to "" (no tracking shown) instead of persisted.
+ *
+ * ONE rule for every writer (W21-R6-03): the Borzo/Shadowfax book adapters AND
+ * the dispatch webhook patch. The webhook used to write its raw candidate
+ * verbatim, so an unsafe link the adapters would have refused could still reach
+ * the customer through a callback. Callers collecting several candidates must
+ * sanitize each and take the first VALID one (an unsafe first field must not
+ * shadow a usable later one).
+ */
+export function sanitizeTrackingUrl(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  try {
+    const u = new URL(trimmed);
+    return u.protocol === "https:" && u.hostname ? trimmed : "";
+  } catch {
+    return "";
+  }
+}
+
 function contactLine(name: string | undefined, phone: string | undefined): string {
   return [name || "", phone || ""].filter(Boolean).join(" · ");
 }
