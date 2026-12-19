@@ -67,6 +67,39 @@ export function __setAwaitingCaptureFetchForTests(
   awaitingCaptureFetchOverride = fn;
 }
 
+/**
+ * W24-R6-01: sends ONE high-severity page for an order and records the
+ * suppression stamp ONLY after a transport acknowledged the send
+ * (`requireAlertDelivery`), so a failed alert stays due next tick instead of
+ * silencing the condition for the whole interval. The deterministic snapshot id
+ * makes every retry overwrite one `dev_error_snapshots` row instead of adding a
+ * new random-id row per tick.
+ */
+async function alertOncePerInterval(params: {
+  orderId: string;
+  order: any;
+  markerField: string;
+  snapshotId: string;
+  snapshot: Parameters<typeof captureErrorSnapshot>[0];
+  nowMs: number;
+}): Promise<void> {
+  const { orderId, order, markerField, snapshotId, snapshot, nowMs } = params;
+  const prior = order?.[markerField];
+  if (typeof prior === "number" && nowMs - prior < AWAITING_CAPTURE_ALERT_INTERVAL_MS) {
+    return;
+  }
+  try {
+    await captureErrorSnapshot(snapshot, { requireAlertDelivery: true, snapshotId });
+  } catch (err: any) {
+    console.warn(
+      `[Awaiting Capture] alert for ${orderId} was not delivered — it stays due next tick:`,
+      err?.message || err
+    );
+    return;
+  }
+  await db.collection("orders").doc(orderId).set({ [markerField]: nowMs }, { merge: true });
+}
+
 export interface AwaitingCaptureSweepStats {
   scanned: number;
   resolved: number;
@@ -204,13 +237,18 @@ export async function sweepAwaitingCaptureOrders(
     } catch (err: any) {
       // Fail closed: a page that cannot be read writes nothing for THIS tick.
       // The cursor is left where it was, so the next tick resumes there.
-      await captureErrorSnapshot({
-        source: "payments",
-        severity: "high",
-        message:
-          "awaiting_capture sweep could not scan orders — no order was resolved this tick (authorization holds stay parked)",
-        errorStack: err?.stack,
-      }).catch(() => undefined);
+      await captureErrorSnapshot(
+        {
+          source: "payments",
+          severity: "high",
+          message:
+            "awaiting_capture sweep could not scan orders — no order was resolved this tick (authorization holds stay parked)",
+          errorStack: err?.stack,
+        },
+        // One stable row per failure mode: a broken datastore must not add a
+        // random-id snapshot every tick.
+        { snapshotId: "err_awaiting_capture_scan_failed" }
+      ).catch(() => undefined);
       break;
     }
 
@@ -232,11 +270,14 @@ export async function sweepAwaitingCaptureOrders(
   if (stoppedAtCap) {
     stats.pageCapped = true;
     // Observable, not silent: more holds are parked than this tick could read.
-    await captureErrorSnapshot({
-      source: "payments",
-      severity: "medium",
-      message: `awaiting_capture scan stopped at the ${AWAITING_CAPTURE_MAX_SCAN_PAGES}-page cap after ${stats.scanned} orders — the lane was not fully scanned this tick`,
-    }).catch(() => undefined);
+    await captureErrorSnapshot(
+      {
+        source: "payments",
+        severity: "medium",
+        message: `awaiting_capture scan stopped at the ${AWAITING_CAPTURE_MAX_SCAN_PAGES}-page cap after ${stats.scanned} orders — the lane was not fully scanned this tick`,
+      },
+      { snapshotId: "err_awaiting_capture_page_cap" }
+    ).catch(() => undefined);
   }
 
   for (const doc of docs) {
@@ -259,14 +300,23 @@ export async function sweepAwaitingCaptureOrders(
           },
           { merge: true }
         );
-        await captureErrorSnapshot({
-          source: "payments",
-          severity: "high",
-          message:
-            `Order ${orderId} is parked in awaiting_capture with no recorded payment id — ` +
-            "cannot ask the gateway for its truth; manual review required",
+        // Same suppression contract as the gateway branches: one page per
+        // interval, stamped only after an acknowledged delivery.
+        await alertOncePerInterval({
           orderId,
-        }).catch(() => undefined);
+          order,
+          markerField: "awaitingCaptureMissingPaymentAlertedAt",
+          snapshotId: `err_awaiting_capture_no_payment_${orderId}`,
+          nowMs,
+          snapshot: {
+            source: "payments",
+            severity: "high",
+            message:
+              `Order ${orderId} is parked in awaiting_capture with no recorded payment id — ` +
+              "cannot ask the gateway for its truth; manual review required",
+            orderId,
+          },
+        });
         continue;
       }
 
@@ -279,15 +329,20 @@ export async function sweepAwaitingCaptureOrders(
             : await getRazorpayClient().payments.fetch(paymentId);
       } catch (err: any) {
         stats.unknown += 1;
-        await captureErrorSnapshot({
-          source: "payments",
-          severity: "medium",
-          message:
-            `awaiting_capture order ${orderId}: gateway read failed for ${paymentId} — ` +
-            `left blocked and retried next tick (${err?.message || String(err)})`,
-          orderId,
-          razorpayPaymentId: paymentId,
-        }).catch(() => undefined);
+        await captureErrorSnapshot(
+          {
+            source: "payments",
+            severity: "medium",
+            message:
+              `awaiting_capture order ${orderId}: gateway read failed for ${paymentId} — ` +
+              `left blocked and retried next tick (${err?.message || String(err)})`,
+            orderId,
+            razorpayPaymentId: paymentId,
+          },
+          // Deterministic id: a retried tick overwrites this row instead of
+          // growing dev_error_snapshots by one random-id row per tick.
+          { snapshotId: `err_awaiting_capture_gateway_read_${orderId}` }
+        ).catch(() => undefined);
         continue;
       }
 
@@ -301,15 +356,18 @@ export async function sweepAwaitingCaptureOrders(
 
       if (state.kind === "unknown") {
         stats.unknown += 1;
-        await captureErrorSnapshot({
-          source: "payments",
-          severity: "medium",
-          message:
-            `awaiting_capture order ${orderId}: ${state.detail} for ${paymentId} — ` +
-            "left blocked and retried next tick",
-          orderId,
-          razorpayPaymentId: paymentId,
-        }).catch(() => undefined);
+        await captureErrorSnapshot(
+          {
+            source: "payments",
+            severity: "medium",
+            message:
+              `awaiting_capture order ${orderId}: ${state.detail} for ${paymentId} — ` +
+              "left blocked and retried next tick",
+            orderId,
+            razorpayPaymentId: paymentId,
+          },
+          { snapshotId: `err_awaiting_capture_gateway_unknown_${orderId}` }
+        ).catch(() => undefined);
         continue;
       }
 
@@ -403,15 +461,26 @@ export async function sweepAwaitingCaptureOrders(
           },
           { merge: true }
         );
-        await captureErrorSnapshot({
-          source: "payments",
-          severity: "high",
-          message:
-            `Order ${orderId} was parked awaiting_capture but the gateway reports ${state.gatewayStatus} ` +
-            `for ${paymentId} — money moved; confirm or refund deliberately (needs a human)`,
+        // Money moved: this is a HIGH page, but it must not re-page every tick
+        // (W24-R6-01). Same delivered-then-stamped suppression as the
+        // still_authorized branch above: the random snapshot id per tick both
+        // spammed Slack/Discord and grew dev_error_snapshots by a row per tick.
+        await alertOncePerInterval({
           orderId,
-          razorpayPaymentId: paymentId,
-        }).catch(() => undefined);
+          order,
+          markerField: "awaitingCaptureCapturedAlertedAt",
+          snapshotId: `err_awaiting_capture_captured_${orderId}`,
+          nowMs,
+          snapshot: {
+            source: "payments",
+            severity: "high",
+            message:
+              `Order ${orderId} was parked awaiting_capture but the gateway reports ${state.gatewayStatus} ` +
+              `for ${paymentId} — money moved; confirm or refund deliberately (needs a human)`,
+            orderId,
+            razorpayPaymentId: paymentId,
+          },
+        });
         continue;
       }
 
@@ -472,28 +541,34 @@ export async function sweepAwaitingCaptureOrders(
         },
         { merge: true }
       );
-      await captureErrorSnapshot({
-        source: "payments",
-        severity: "medium",
-        message:
-          `awaiting_capture order ${orderId}: gateway reports ${state.gatewayStatus} for ${paymentId} — ` +
-          "no money is held; marker released so the unpaid-order sweep can cancel it",
-        orderId,
-        razorpayPaymentId: paymentId,
-      }).catch(() => undefined);
+      await captureErrorSnapshot(
+        {
+          source: "payments",
+          severity: "medium",
+          message:
+            `awaiting_capture order ${orderId}: gateway reports ${state.gatewayStatus} for ${paymentId} — ` +
+            "no money is held; marker released so the unpaid-order sweep can cancel it",
+          orderId,
+          razorpayPaymentId: paymentId,
+        },
+        { snapshotId: `err_awaiting_capture_hold_gone_${orderId}` }
+      ).catch(() => undefined);
     } catch (err: any) {
       stats.failed += 1;
       console.warn(
         `[Awaiting Capture] order ${orderId} could not be processed — retried next tick:`,
         err?.message || err
       );
-      await captureErrorSnapshot({
-        source: "payments",
-        severity: "medium",
-        message: `awaiting_capture sweep failed for order ${orderId}; it will be retried next tick`,
-        orderId,
-        errorStack: err?.stack,
-      }).catch(() => undefined);
+      await captureErrorSnapshot(
+        {
+          source: "payments",
+          severity: "medium",
+          message: `awaiting_capture sweep failed for order ${orderId}; it will be retried next tick`,
+          orderId,
+          errorStack: err?.stack,
+        },
+        { snapshotId: `err_awaiting_capture_order_failed_${orderId}` }
+      ).catch(() => undefined);
     }
   }
 

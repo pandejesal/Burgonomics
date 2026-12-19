@@ -17,7 +17,15 @@ import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
  */
 const h = vi.hoisted(() => {
   const docs = new Map<string, any>();
-  const control = { snapshots: [] as any[], reset() { docs.clear(); this.snapshots = []; } };
+  const control = {
+    snapshots: [] as any[],
+    snapshotOptions: [] as any[],
+    reset() {
+      docs.clear();
+      this.snapshots = [];
+      this.snapshotOptions = [];
+    },
+  };
 
   const clone = (value: any) => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)));
   const apply = (path: string, data: any, merge?: boolean) => {
@@ -125,8 +133,9 @@ vi.mock("../src/core/errors", async (importOriginal) => {
   const actual: any = await importOriginal();
   return {
     ...actual,
-    captureErrorSnapshot: vi.fn(async (snapshot: any) => {
+    captureErrorSnapshot: vi.fn(async (snapshot: any, options?: any) => {
       h.control.snapshots.push(snapshot);
+      h.control.snapshotOptions.push(options);
       return "snap";
     }),
   };
@@ -228,6 +237,13 @@ describe("awaiting_capture sweep pages the parked lane", () => {
     expect(stats.scanned).toBeLessThanOrEqual(AWAITING_CAPTURE_SCAN_LIMIT * 10);
     expect(
       h.control.snapshots.some((s) => /page cap|not fully scanned/i.test(String(s.message)))
+    ).toBe(true);
+    // Deterministic row id: a lane that stays over the cap must not add a new
+    // random-id snapshot every tick (W24-R6-01).
+    expect(
+      h.control.snapshotOptions.some(
+        (options) => options?.snapshotId === "err_awaiting_capture_page_cap"
+      )
     ).toBe(true);
   });
 });

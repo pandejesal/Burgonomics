@@ -42,6 +42,7 @@ const { mockDb, docs, control } = vi.hoisted(() => {
   const docs = new Map<string, any>();
   const control = {
     snapshots: [] as any[],
+    snapshotOptions: [] as any[],
     refundPosts: [] as Array<{ paymentId: string; body: any; key: string }>,
   };
 
@@ -195,8 +196,9 @@ vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appChec
 
 vi.mock("../src/core/errors", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../src/core/errors")>()),
-  captureErrorSnapshot: vi.fn(async (snapshot: any) => {
+  captureErrorSnapshot: vi.fn(async (snapshot: any, options?: any) => {
     control.snapshots.push(snapshot);
+    control.snapshotOptions.push(options);
     return "mock_snapshot";
   }),
 }));
@@ -266,6 +268,7 @@ let prevMock = true;
 beforeEach(() => {
   docs.clear();
   control.snapshots = [];
+  control.snapshotOptions = [];
   control.refundPosts = [];
   prevMock = config.mock.paymentGateway;
   config.mock.paymentGateway = false;
@@ -405,6 +408,97 @@ describe("C11 awaiting_capture sweep resolves the parked hold", () => {
     expect(
       control.snapshots.some((s) => s.severity === "medium" && String(s.message).includes("ord_aw_unknown"))
     ).toBe(true);
+  });
+});
+
+describe("C11 awaiting_capture snapshots are deduplicated (W24-R6-01)", () => {
+  const callsFor = (snapshotId: string) =>
+    control.snapshotOptions.filter((options) => options?.snapshotId === snapshotId);
+
+  it("pages a captured order once per interval under ONE deterministic snapshot id", async () => {
+    seedAwaitingCapture("ord_aw_captured", "pay_aw_captured");
+    const mod = await loadSweepModule();
+    mod.__setAwaitingCaptureFetchForTests(async (paymentId: string) => ({
+      id: paymentId,
+      status: "captured",
+    }));
+    const now = Date.now();
+    const snapshotId = "err_awaiting_capture_captured_ord_aw_captured";
+
+    const first = await mod.sweepAwaitingCaptureOrders(now);
+    expect(first.capturedNeedsReconcile).toBe(1);
+    expect(callsFor(snapshotId)).toHaveLength(1);
+    // Delivery proof is required: the suppression stamp may only follow an
+    // acknowledged page.
+    expect(callsFor(snapshotId)[0]).toMatchObject({ requireAlertDelivery: true });
+    expect(orderOf("ord_aw_captured").awaitingCaptureCapturedAlertedAt).toBe(now);
+    // Money moved: the order is deliberately left parked for a human.
+    expect(orderOf("ord_aw_captured").paymentStatus).toBe("awaiting_capture");
+
+    // Next tick, same still-parked order: no second page, no marker rewrite.
+    await mod.sweepAwaitingCaptureOrders(now + 60_000);
+    expect(callsFor(snapshotId)).toHaveLength(1);
+    expect(orderOf("ord_aw_captured").awaitingCaptureCapturedAlertedAt).toBe(now);
+
+    // Only once the interval has elapsed is the page due again.
+    await mod.sweepAwaitingCaptureOrders(now + mod.AWAITING_CAPTURE_ALERT_INTERVAL_MS);
+    expect(callsFor(snapshotId)).toHaveLength(2);
+  });
+
+  it("does not start captured suppression when the alert transport fails", async () => {
+    seedAwaitingCapture("ord_aw_captured_fail", "pay_aw_captured_fail");
+    const mod = await loadSweepModule();
+    mod.__setAwaitingCaptureFetchForTests(async (paymentId: string) => ({
+      id: paymentId,
+      status: "captured",
+    }));
+    const now = Date.now();
+
+    vi.mocked(captureErrorSnapshot).mockRejectedValueOnce(new Error("alert channel down"));
+    await mod.sweepAwaitingCaptureOrders(now);
+    expect(orderOf("ord_aw_captured_fail").awaitingCaptureCapturedAlertedAt).toBeUndefined();
+
+    // Still due next tick, and a successful send stamps exactly once.
+    await mod.sweepAwaitingCaptureOrders(now + 60_000);
+    expect(orderOf("ord_aw_captured_fail").awaitingCaptureCapturedAlertedAt).toBe(now + 60_000);
+  });
+
+  it("keeps alerting for a DIFFERENT captured order in the same tick", async () => {
+    seedAwaitingCapture("ord_aw_captured_a", "pay_aw_captured_a");
+    seedAwaitingCapture("ord_aw_captured_b", "pay_aw_captured_b");
+    const mod = await loadSweepModule();
+    mod.__setAwaitingCaptureFetchForTests(async (paymentId: string) => ({
+      id: paymentId,
+      status: "captured",
+    }));
+
+    await mod.sweepAwaitingCaptureOrders(Date.now());
+
+    expect(callsFor("err_awaiting_capture_captured_ord_aw_captured_a")).toHaveLength(1);
+    expect(callsFor("err_awaiting_capture_captured_ord_aw_captured_b")).toHaveLength(1);
+    expect(orderOf("ord_aw_captured_a").awaitingCaptureCapturedAlertedAt).toBeTypeOf("number");
+    expect(orderOf("ord_aw_captured_b").awaitingCaptureCapturedAlertedAt).toBeTypeOf("number");
+  });
+
+  it("uses deterministic ids for gateway-read, unknown-status and hold-gone snapshots", async () => {
+    seedAwaitingCapture("ord_aw_read_fail", "pay_aw_read_fail");
+    seedAwaitingCapture("ord_aw_status_unknown", "pay_aw_status_unknown");
+    seedAwaitingCapture("ord_aw_gone_2", "pay_aw_gone_2");
+    const mod = await loadSweepModule();
+    mod.__setAwaitingCaptureFetchForTests(async (paymentId: string) => {
+      if (paymentId === "pay_aw_read_fail") throw new Error("gateway timeout");
+      if (paymentId === "pay_aw_status_unknown") return { id: paymentId, status: "pending" };
+      return { id: paymentId, status: "failed" };
+    });
+    const now = Date.now();
+
+    await mod.sweepAwaitingCaptureOrders(now);
+    // The two unresolved orders are re-scanned; the hold-gone one is released.
+    await mod.sweepAwaitingCaptureOrders(now + 60_000);
+
+    expect(callsFor("err_awaiting_capture_gateway_read_ord_aw_read_fail")).toHaveLength(2);
+    expect(callsFor("err_awaiting_capture_gateway_unknown_ord_aw_status_unknown")).toHaveLength(2);
+    expect(callsFor("err_awaiting_capture_hold_gone_ord_aw_gone_2")).toHaveLength(1);
   });
 });
 
