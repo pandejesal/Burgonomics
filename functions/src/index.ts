@@ -3205,7 +3205,6 @@ app.post(
         reference: req.body.reference,
         paidOn: req.body.paidOn,
         note: req.body.note,
-        additionalPayment: req.body.additionalPayment,
         settledNetPaise: req.body.settledNetPaise,
         caller: await settlementCaller(req.user),
       });

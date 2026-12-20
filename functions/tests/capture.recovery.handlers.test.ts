@@ -189,13 +189,13 @@ const resolve = (extra = {}, token: string | null = 'brand_owner') => post('reso
   orderId: ORDER, razorpayPaymentId: PAY, capturedAtMs: OLD, reason: 'Checked dashboard', ...extra,
 }, token);
 const retry = () => post('retryCaptureRegeneration', { orderId: ORDER });
-const pay = (version: number) => post('markPaid', { statementId: statement(M, version).split('/')[1], reference: 'settlement-adj-2026', paidOn: '2026-11-14', additionalPayment: true });
+const pay = (version: number) => post('markPaid', { statementId: statement(M, version).split('/')[1], reference: 'settlement-adj-2026', paidOn: '2026-11-14' });
 
 describe('cycle 11 settlement HTTP handlers', () => {
   const generate = () => post('generate', { branchId: 'br', monthKey: M });
   const close = () => post('resolveNotCaptured', { orderId: ORDER, razorpayPaymentId: PAY, reason: 'Verified with provider' });
-  const payment = (statementId: string, reference: string, settledNetPaise: number, additionalPayment = false) =>
-    post('markPaid', { statementId, reference, paidOn: '2026-11-14', settledNetPaise, additionalPayment });
+  const payment = (statementId: string, reference: string, settledNetPaise: number) =>
+    post('markPaid', { statementId, reference, paidOn: '2026-11-14', settledNetPaise });
 
   it('keeps counter food money informational but commissions completed cash AND branch-UPI sales', async () => {
     store.docs.set('branches/br', { name: 'Kitchen', active: true, monthlyFee: 2500, settlementFee: 3500, createdAt: OLD - 5000 });
@@ -217,16 +217,43 @@ describe('cycle 11 settlement HTTP handlers', () => {
     seedOrder({ settlementEffectiveAtMs: OLD, settlementCaptureState: 'confirmed_manual', settlementCaptureUnresolved: false });
     const s1 = await (await generate()).json();
     expect(s1.netPayablePaise).toBe(19324);
-    const first = await payment(s1.id, 'UTR1', 10000, true);
+    const first = await payment(s1.id, 'UTR1', 10000);
     expect(await first.json()).toMatchObject({ statement: { paidStatus: 'unpaid', outstandingPaise: 9324, payments: [{ settledNetPaise: 10000 }] } });
-    expect((await payment(s1.id, 'wrong-sign', -10000, true)).status).toBe(400);
-    expect((await payment(s1.id, 'over', 9325, true)).status).toBe(400);
-    expect((await payment(s1.id, 'UTR2', 5000, true)).status).toBe(200);
+    expect((await payment(s1.id, 'wrong-sign', -10000)).status).toBe(400);
+    expect((await payment(s1.id, 'over', 9325)).status).toBe(400);
+    expect((await payment(s1.id, 'UTR2', 5000)).status).toBe(200);
     const s2 = await (await generate()).json();
     expect(s2).toMatchObject({ paidStatus: 'unpaid', outstandingPaise: 4324, paymentReference: 'UTR1' });
-    expect((await payment(s2.id, 'UTR3', 4324, true)).status).toBe(200);
+    expect((await payment(s2.id, 'UTR3', 4324)).status).toBe(200);
     expect(store.docs.get(statement(M, 2))).toMatchObject({ paidStatus: 'paid', outstandingPaise: 0, paymentReference: 'UTR1' });
     expect(await (await payment(s2.id, 'UTR4', -1)).json()).toMatchObject({ code: 'SETTLEMENT_ALREADY_PAID' });
+  });
+
+  it('a legacy additionalPayment flag can never authorize a top-up (no over-settlement)', async () => {
+    seedOrder({ settlementEffectiveAtMs: OLD, settlementCaptureState: 'confirmed_manual', settlementCaptureUnresolved: false });
+    const s1 = await (await generate()).json();
+    const full = await post('markPaid', { statementId: s1.id, reference: 'LEGACY-FULL', paidOn: '2026-11-14', additionalPayment: true });
+    expect(full.status).toBe(200);
+    const ledgerAfterFull = { ...store.docs.get(ledgerPath) };
+    const claimsAfterFull = [...store.docs.keys()].filter(k => k.startsWith('settlement_payment_references/'));
+    expect(claimsAfterFull).toContain('settlement_payment_references/LEGACY-FULL');
+
+    // The same document, fully paid: the removed flag cannot turn the audited
+    // ALREADY_PAID refusal into a second payment.
+    const again = await post('markPaid', { statementId: s1.id, reference: 'LEGACY-TOPUP', paidOn: '2026-11-15', additionalPayment: true });
+    expect(await again.json()).toMatchObject({ code: 'SETTLEMENT_ALREADY_PAID' });
+
+    // A regenerated version that is already fully covered: ZERO_DELTA, not a
+    // top-up. The legacy key is stripped by the request schema.
+    const s2 = await (await generate()).json();
+    expect(s2.outstandingPaise).toBe(0);
+    const topUp = await post('markPaid', { statementId: s2.id, reference: 'LEGACY-TOPUP', paidOn: '2026-11-15', additionalPayment: true });
+    expect(await topUp.json()).toMatchObject({ code: 'SETTLEMENT_ZERO_DELTA' });
+
+    // Neither refusal added a payment row, moved the ledger or claimed a reference.
+    expect(store.docs.get(ledgerPath)).toEqual(ledgerAfterFull);
+    expect([...store.docs.keys()].filter(k => k.startsWith('settlement_payment_references/'))).toEqual(claimsAfterFull);
+    expect(store.docs.get(statement(M, 1)).payments).toHaveLength(1);
   });
 
   it.each(['captured', 'refunded', 'authorized', 'failed', 'created'])('closes only provider-confirmed noncaptures (%s)', async status => {

@@ -1151,13 +1151,6 @@ export interface MarkSettlementPaidInput {
   paidOn: string;
   note?: string;
   /**
-   * N1 (staging 2026-11-21): an already-paid statement refuses a second payment
-   * unless the caller states that this IS an additional payment (a split payout
-   * or a top-up). Two UTRs on one statement is a real accounting event, so it is
-   * allowed — but only when asked for, never by a double tap.
-   */
-  additionalPayment?: boolean;
-  /**
    * M6: the signed net this payment settles. Defaults to the statement's net
    * payable, which is what "mark as paid" has always meant. Override only for a
    * true part-payment so a regeneration exposes exactly the unpaid delta.
@@ -1500,13 +1493,22 @@ export async function markSettlementPaid(
         );
       }
       const residual = current.netPayablePaise - ledgerNet;
+      // A statement can never be over-settled: `residual` is the signed
+      // difference between this version's net payable and the FRESH ledger
+      // total, so a payment is accepted only while it is nonzero and is capped
+      // at it. Split / partial payouts are not an exception: each earlier
+      // payment lowers the residual and a further payment is accepted only
+      // while money is still outstanding. Once the residual is zero there is
+      // nothing left to record, ever — there is no "additional payment"
+      // override, because a top-up beyond the statement's net would restate it.
+      //
       // Two distinct "nothing left" cases:
       //  - this same document was already settled (its build-time
       //    priorSettledNetPaise is the ledger total BEFORE that payment, so it
       //    differs from the fresh ledger) → the audited ALREADY_PAID refusal;
       //  - a regenerated version was already fully covered at build time
       //    (priorSettledNetPaise === ledgerNet) → ZERO_DELTA, nothing to add.
-      if (residual === 0 && current.paidStatus === "paid" && current.priorSettledNetPaise !== ledgerNet && !input.additionalPayment) {
+      if (residual === 0 && current.paidStatus === "paid" && current.priorSettledNetPaise !== ledgerNet) {
         throw new SettlementError("SETTLEMENT_ALREADY_PAID", "This version has already been paid", 409);
       }
       if (residual === 0) {
@@ -1546,9 +1548,10 @@ export async function markSettlementPaid(
       // the reference is claimed by exactly this branch-month or by none, so no
       // other branch/month can ever accept the same bank reference.
       tx.set(claimRef, claimRecordFor(record, current, String(caller.uid), referenceKey));
-      // The FIRST payment is the one that settles the statement; any further row
-      // is additional history. Overwriting `paymentReference`/`paidAtMs` on a top
-      // up would silently restate when the statement was settled.
+      // The FIRST payment is the one that settles the statement; any later row
+      // is further history for a split payout. Overwriting
+      // `paymentReference`/`paidAtMs` on a later payment would silently restate
+      // when the statement was settled.
       const settledAtMs = ledgerPayments[0]?.paidAtMs ?? paidAtMs;
       const settledReference = ledgerPayments[0]?.reference ?? reference;
       const paid = {

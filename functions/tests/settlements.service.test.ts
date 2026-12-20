@@ -164,6 +164,8 @@ vi.mock("firebase-admin/storage", async () => (await __adminModules()).storage);
 vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appCheck);
 
 import {
+  SETTLEMENT_PAYMENT_REFERENCES,
+  SETTLEMENT_PAYMENTS,
   SETTLEMENT_STATEMENTS,
   SETTLEMENT_VERSIONS,
   classifySettlementPendingCorrections,
@@ -511,7 +513,8 @@ describe("markSettlementPaid", () => {
     // Staging 2026-11-21, Test 10 note N1: pressing "mark as paid" twice
     // appended a second payments[] row with a different UTR, so one statement
     // ended up claiming two bank payments. A second payment is a different
-    // accounting event; it must be asked for explicitly (next test).
+    // accounting event and is accepted only while a NEW residual exists (next
+    // test); a fully paid statement refuses it with no override.
     const statement = await makeStatement();
     const first = await markSettlementPaid({
       statementId: statement.id, reference: "R1", paidOn: "2026-12-03", caller: OWNER, now: DEC_10TH,
@@ -522,9 +525,9 @@ describe("markSettlementPaid", () => {
         statementId: statement.id, reference: "R2", paidOn: "2026-12-05", caller: BRAND_MGR, now: DEC_10TH,
       })
     ).rejects.toMatchObject({ code: "SETTLEMENT_ALREADY_PAID", statusCode: 409 });
-    // Cycle 11 (A4 §5): the specific refusal now exists and fires when the
-    // version is fully paid and the caller did not ask for an additional
-    // payment. It is still a 409 that writes nothing.
+    // Cycle 11 (A4 §5): the specific refusal fires when the version is fully
+    // paid. A statement can never be over-settled, so there is no flag that
+    // turns this into a top-up. It is still a 409 that writes nothing.
     // The refusal must not write: no second row, no second mark-paid audit row.
     expect(savedDocs[`branch_settlements/${statement.id}`].payments).toHaveLength(1);
     const markAudits = Object.entries(savedDocs).filter(
@@ -533,6 +536,116 @@ describe("markSettlementPaid", () => {
         (data as any)?.action === "settlement_marked_paid"
     );
     expect(markAudits).toHaveLength(1);
+  });
+
+  it("R5: a legacy additionalPayment flag cannot authorize a second payment", async () => {
+    const statement = await makeStatement();
+    await markSettlementPaid({
+      statementId: statement.id, reference: "R1", paidOn: "2026-12-03", caller: OWNER, now: DEC_10TH,
+    });
+    const ledgerBefore = { ...savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_2026-11`] };
+    const claimsBefore = Object.keys(savedDocs).filter((p) => p.startsWith(`${SETTLEMENT_PAYMENT_REFERENCES}/`));
+
+    await expect(
+      markSettlementPaid({
+        statementId: statement.id,
+        reference: "R2",
+        paidOn: "2026-12-05",
+        caller: BRAND_MGR,
+        now: DEC_10TH,
+        // A pre-fix client / stale bundle still sends the removed flag.
+        additionalPayment: true,
+      } as any)
+    ).rejects.toMatchObject({ code: "SETTLEMENT_ALREADY_PAID", statusCode: 409 });
+
+    // No second payment row, no ledger movement and no reference claim.
+    expect(savedDocs[`branch_settlements/${statement.id}`].payments).toHaveLength(1);
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_2026-11`]).toEqual(ledgerBefore);
+    expect(Object.keys(savedDocs).filter((p) => p.startsWith(`${SETTLEMENT_PAYMENT_REFERENCES}/`))).toEqual(claimsBefore);
+  });
+
+  it("R5: a legacy additionalPayment flag cannot top up a regenerated fully-covered version", async () => {
+    const statement = await makeStatement();
+    await markSettlementPaid({
+      statementId: statement.id, reference: "R1", paidOn: "2026-12-03", caller: OWNER, now: DEC_10TH,
+    });
+    const revised = await generateSettlementStatement({
+      branchId: BRANCH, monthKey: "2026-11", caller: OWNER, source: "on_demand", now: DEC_10TH,
+    });
+    expect(revised!.outstandingPaise).toBe(0);
+    const ledgerBefore = { ...savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_2026-11`] };
+
+    await expect(
+      markSettlementPaid({
+        statementId: revised!.id,
+        reference: "R2",
+        paidOn: "2026-12-05",
+        caller: OWNER,
+        now: DEC_10TH,
+        additionalPayment: true,
+      } as any)
+    ).rejects.toMatchObject({ code: "SETTLEMENT_ZERO_DELTA", statusCode: 409 });
+
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_2026-11`]).toEqual(ledgerBefore);
+    expect(savedDocs[`branch_settlements/${revised!.id}`].payments).toHaveLength(1);
+  });
+
+  it("R5: split payouts keep recording until the residual is zero and keep the first reference", async () => {
+    const statement = await makeStatement();
+    const half = Math.floor(statement.netPayablePaise / 2);
+    const rest = statement.netPayablePaise - half;
+    expect(half).toBeGreaterThan(0);
+    expect(rest).toBeGreaterThan(0);
+
+    const first = await markSettlementPaid({
+      statementId: statement.id, reference: "SPLIT-A", paidOn: "2026-12-03",
+      settledNetPaise: half, caller: OWNER, now: DEC_10TH,
+    });
+    expect(first.statement.paidStatus).toBe("unpaid");
+    expect(first.statement.paymentReference).toBe("SPLIT-A");
+    expect(first.statement.outstandingPaise).toBe(rest);
+
+    const second = await markSettlementPaid({
+      statementId: statement.id, reference: "SPLIT-B", paidOn: "2026-12-04",
+      settledNetPaise: rest, caller: BRAND_MGR, now: DEC_10TH,
+    });
+    expect(second.statement.paidStatus).toBe("paid");
+    expect(second.statement.outstandingPaise).toBe(0);
+    expect(second.statement.paymentReference).toBe("SPLIT-A");
+    expect(second.statement.payments.map((p) => p.reference)).toEqual(["SPLIT-A", "SPLIT-B"]);
+
+    // Only now that the residual is zero is a third payment refused.
+    await expect(
+      markSettlementPaid({
+        statementId: statement.id, reference: "SPLIT-C", paidOn: "2026-12-05", caller: OWNER, now: DEC_10TH,
+      })
+    ).rejects.toMatchObject({ code: "SETTLEMENT_ALREADY_PAID" });
+  });
+
+  it("R5: the same normalized reference and date can never be recorded twice", async () => {
+    const statement = await makeStatement();
+    const half = Math.floor(statement.netPayablePaise / 2);
+    await markSettlementPaid({
+      statementId: statement.id, reference: "UTR-DUP", paidOn: "2026-12-03",
+      settledNetPaise: half, caller: OWNER, now: DEC_10TH,
+    });
+
+    // Retyped case/padding on the same date is the SAME payment: a replay.
+    const replay = await markSettlementPaid({
+      statementId: statement.id, reference: "  utr-dup ", paidOn: "2026-12-03",
+      settledNetPaise: half, caller: BRAND_MGR, now: DEC_10TH,
+    });
+    expect(replay.reused).toBe(true);
+    expect(replay.statement.payments).toHaveLength(1);
+
+    // A different amount for the same reference+date is a conflict, not a row.
+    await expect(
+      markSettlementPaid({
+        statementId: statement.id, reference: "UTR-DUP", paidOn: "2026-12-03",
+        settledNetPaise: half - 1, caller: OWNER, now: DEC_10TH,
+      })
+    ).rejects.toMatchObject({ code: "SETTLEMENT_REFERENCE_CONFLICT" });
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_2026-11`].payments).toHaveLength(1);
   });
 
   it("N1: a distinct payment is recorded only against a NEW delta", async () => {

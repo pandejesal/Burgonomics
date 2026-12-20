@@ -873,9 +873,12 @@ export const settlementCsvSchema = z.object({
 // the bank UTR / cheque number / cash voucher, and the date is the day the
 // money left the brand's account.
 //
-// N1 (staging 2026-11-21): a statement that is already paid refuses a second
-// payment unless the caller sets `additionalPayment: true`. Without that flag a
-// double tap recorded a second UTR against the same statement.
+// A statement can never be over-settled: a second payment is accepted only
+// while the signed residual (net payable minus the fresh ledger total) is
+// nonzero, and the service refuses any amount beyond it. Split / partial
+// payouts work through that residual, not through a flag. A legacy client
+// still sending `additionalPayment` has it stripped here and it authorizes
+// nothing.
 //
 // The signed amount is BOUNDED but not non-negative: `netPayablePaise` is a
 // signed balance (settlementMath.ts `branchOwes`), so a collect-back month
@@ -889,7 +892,6 @@ export const settlementMarkPaidSchema = z.object({
   reference: nonEmptyString.max(120),
   paidOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   note: z.string().max(500).optional(),
-  additionalPayment: z.boolean().optional(),
   settledNetPaise: settlementPaise.optional(),
 });
 
