@@ -132,7 +132,12 @@ interface UserProfile {
   // NOTE: addresses live in the `users/{uid}/addresses` SUBCOLLECTION
   // (see addressService.ts) — not an inline array. Guest-migration address
   // merges target the users-doc `addresses` field only during migration.
-  fcmToken?: string;
+  fcmTokens?: string[];                // Push fan-out list. REMOVAL-ONLY for every client role (arrayRemove on the caller's own doc); only the Admin SDK registerToken/unregisterToken seams add tokens, proving device ownership against device_tokens/{token}. See firestore.rules users/{uid} and references/push_notifications.md.
+  active?: boolean;                    // SERVER-OWNED staff-suspension flag; staffActive() requires true for every staff rules arm (missing = denied). Written only by POST /auth/suspendStaff.
+  suspendedAt?: Timestamp;             // Server-owned; stamped on suspension, deleted on reactivation.
+  suspendedBy?: string;                // Server-owned; suspending actor's uid, deleted on reactivation.
+  isDeleted?: boolean;                 // Server-owned account-deletion marker (Auth trigger / anonymisation); rules deny client writes.
+  deletedAt?: Timestamp;               // Server-owned; stamped with isDeleted.
   createdAt: Timestamp;
   updatedAt: Timestamp;
 }

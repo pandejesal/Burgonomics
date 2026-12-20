@@ -253,7 +253,7 @@ advertising identifiers.
 | **User ID / account identifiers** | Yes | No (Firebase processors) | Staff authentication, RBAC roles & audit attribution | Persistent while account exists |
 | **Phone number** | Yes (customer order contact shown to staff) | Yes (as part of order processing/POS or courier only where needed) | Customer order contact / hand-over support | Staff do not register a customer profile; this is order data |
 | **Physical address** | Yes (customer delivery address shown to staff) | Yes (courier/POS only as part of order fulfilment) | Delivery operations and dispatch | Order/delivery fulfilment |
-| **Precise / approximate location** | Yes (customer drop-off coordinates shown to staff for delivery) | Yes (courier dispatch as part of order fulfilment) | Delivery dispatch and rider hand-off | No independent customer tracking |
+| **Precise / approximate location** | No (the app has no location API; customer drop-off coordinates are backend order data already covered by the Physical address and Purchase history rows) | No | — | No device location is read or tracked |
 | **Purchase / order history** | Yes (customer order history, items, payment references) | No (processors: Firebase backend; payment references from Razorpay) | Kitchen tickets, order operations, refunds and support | Order operations data |
 | **Customer support messages** | Yes | No (processors: Firebase backend) | Support/ticket queue and escalation | Ticket content |
 | **Device / app identifiers** | Yes | No | FCM push notification routing (KDS/new-order alerts) + Firebase App Check (Play Integrity) | Persistent while signed in (NOT ephemeral); no advertising ID |

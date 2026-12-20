@@ -1225,7 +1225,7 @@ test("design docs state the shipped customer typography roles", () => {
   }
   assert.match(cssBlock("type-brand-heading"), /font-weight:\s*400/, "the wordmark is a single 400-weight face");
 
-  for (const doc of ["_config/design_system.md", "references/ui_ux_spec.md"]) {
+  for (const doc of ["_config/design_system.md", "references/ui_ux_spec.md", "stages/08_menu/CONTEXT.md"]) {
     const text = readFileSync(path.join(ROOT, doc), "utf8");
     assert.deepEqual(monstroSolidClaimProblems(doc, text), [], monstroSolidClaimProblems(doc, text).join("\n"));
     assert.deepEqual(fontVariableMappingProblems(doc, text), [], fontVariableMappingProblems(doc, text).join("\n"));
@@ -1243,6 +1243,21 @@ test("design docs state the shipped customer typography roles", () => {
     fontVariableMappingProblems("fixture.md", "Heading face: Montserrat (`--font-display`); UI face: Inter (`--font-sans`)."),
     [],
   );
+
+  // Regression fixture for stages/08_menu/CONTEXT.md: its superseded role line
+  // ("MonstroSolid brand/headings ... regular Montserrat content") must fail,
+  // while the shipped role line passes.
+  const staleContextRoles =
+    "MonstroSolid brand/headings, bold Montserrat subheads, regular Montserrat content.";
+  assert.equal(monstroSolidClaimProblems("stages/08_menu/CONTEXT.md", staleContextRoles).length, 1);
+  assert.equal(
+    fontVariableMappingProblems("stages/08_menu/CONTEXT.md", "Content face: Montserrat (`--font-sans`).").length,
+    1,
+  );
+  const shippedContextRoles =
+    "MonstroSolid is the BURGONOMICS wordmark only; Montserrat 700 carries every heading (`--font-display`); Inter carries body content (`--font-sans`).";
+  assert.deepEqual(monstroSolidClaimProblems("stages/08_menu/CONTEXT.md", shippedContextRoles), []);
+  assert.deepEqual(fontVariableMappingProblems("stages/08_menu/CONTEXT.md", shippedContextRoles), []);
 });
 
 /**

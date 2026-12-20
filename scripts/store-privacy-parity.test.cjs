@@ -284,3 +284,95 @@ test("the Partner store URLs use the Partner host, never the Customer legal page
     `${GUIDE}: the Customer/Partner policy split must be stated`,
   );
 });
+
+/**
+ * W31-R4: the Partner Play Data Safety table answered "Yes" for
+ * Precise/approximate location while the same guide's Partner Apple section
+ * (and the shipped native config) say the app has no location API: the Android
+ * manifest strips COARSE/FINE location with tools:node="remove", Info.plist
+ * declares no NSLocation key, package.json has no geolocation plugin, and
+ * PrivacyInfo.xcprivacy removed PreciseLocation. Customer drop-off coordinates
+ * are backend order data already covered by the Address/Purchase-history rows.
+ */
+const PARTNER_PLAY_HEADING =
+  "### Google Play Data Safety Form Responses — Partner app (`com.burgonomics.partner`)";
+const PARTNER_APPLE_HEADING =
+  "### Apple App Privacy Nutrition Labels — Partner app (`com.burgonomics.partner`)";
+const PARTNER_ANDROID_MANIFEST = path.join(
+  "burgonomics-partner",
+  "android",
+  "app",
+  "src",
+  "main",
+  "AndroidManifest.xml",
+);
+
+function partnerLocationProblems(guideText, manifestText) {
+  const problems = [];
+  const play = sectionFromHeading(guideText, PARTNER_PLAY_HEADING);
+  const row = play
+    .split(/\r?\n/)
+    .find((line) => line.startsWith("|") && line.includes("**Precise / approximate location**"));
+  if (!row) {
+    problems.push(`${GUIDE}: Partner Play form is missing the location row`);
+  } else {
+    const answer = row.split("|").map((cell) => cell.trim()).filter(Boolean)[1] ?? "";
+    if (!/^No\b/i.test(answer)) {
+      problems.push(`${GUIDE}: Partner Play location must be No (no location API): ${row.trim()}`);
+    }
+  }
+
+  const permissionTags = [
+    ...manifestText.matchAll(/<uses-permission[^>]*ACCESS_(?:COARSE|FINE)_LOCATION[^>]*>/g),
+  ].map((match) => match[0]);
+  if (permissionTags.length !== 2) {
+    problems.push(
+      `${PARTNER_ANDROID_MANIFEST}: both COARSE and FINE location permissions must stay explicitly stripped, found ${permissionTags.length}`,
+    );
+  }
+  for (const tag of permissionTags) {
+    if (!/tools:node="remove"/.test(tag)) {
+      problems.push(`${PARTNER_ANDROID_MANIFEST}: location permission is not stripped: ${tag.trim()}`);
+    }
+  }
+
+  const apple = sectionFromHeading(guideText, PARTNER_APPLE_HEADING);
+  if (!/no location API/i.test(apple)) {
+    problems.push(`${GUIDE}: Partner Apple section must state there is no location API`);
+  }
+  if (!/NSPrivacyCollectedDataTypePhysicalAddress/.test(apple)) {
+    problems.push(`${GUIDE}: Partner Apple section must keep Physical Address covering order coordinates`);
+  }
+  return problems;
+}
+
+test("the Partner Play location answer matches the stripped manifest and Partner Apple section", () => {
+  const guide = read(GUIDE);
+  const manifest = read(PARTNER_ANDROID_MANIFEST);
+  assert.deepEqual(partnerLocationProblems(guide, manifest), []);
+
+  // Non-vacuity: a Yes answer, an unstripped permission and a manifest with no
+  // location strip each fail; the shipped text passes.
+  const yesGuide = guide.replace(
+    /(\| \*\*Precise \/ approximate location\*\* \| )No\b/,
+    "$1Yes",
+  );
+  assert.notEqual(yesGuide, guide, "fixture must flip the Partner location answer");
+  assert.ok(
+    partnerLocationProblems(yesGuide, manifest).some((problem) => /must be No/.test(problem)),
+    "a Yes Partner location answer must be rejected",
+  );
+  const unstrippedManifest = manifest
+    .split(/\r?\n/)
+    .map((line) => (line.includes("ACCESS_FINE_LOCATION") ? line.replace(' tools:node="remove"', "") : line))
+    .join("\n");
+  assert.notEqual(unstrippedManifest, manifest, "fixture must unstrip a location permission");
+  assert.ok(
+    partnerLocationProblems(guide, unstrippedManifest).some((problem) => /not stripped/.test(problem)),
+    "an active location permission must be rejected",
+  );
+  assert.ok(
+    partnerLocationProblems(guide, "").some((problem) => /must stay explicitly stripped/.test(problem)),
+    "a manifest with no location strip must be rejected",
+  );
+});

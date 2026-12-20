@@ -257,7 +257,7 @@
   - Upgraded courier dispatch payload with structured nested address and contact details schemas.
   - Implemented `normalizePorterEvent` reconciling Porter standard events (`ASSIGNED`, `IN_TRANSIT`, `DELIVERED`, `CANCELLED`, `ARRIVED_AT_PICKUP`).
   - Added 10-minute quote fee lock TTL (`validForSeconds: 600`, `expiresAt`) in backend and partner app.
-  - Centralized Haversine distance and Porter 2W rate card logic in `functions/src/core/utils/geo.utils.ts`.
+  - Centralized Haversine distance and Porter 2W rate card logic in `functions/src/core/geo.ts` (the `functions/src/core/utils/geo.utils.ts` path recorded by this entry no longer exists).
 - **Customer App Payments**:
   - Implemented production `RazorpayAdapter` in `burgonomics-foundation-core/src/features/payments/adapters/razorpayAdapter.ts` (the `src/core/integrations/razorpay` path recorded by this entry no longer exists) delegating to `paymentsService` with simulation and live test support.
 - **Testing & Verification**:

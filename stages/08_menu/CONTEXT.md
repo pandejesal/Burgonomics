@@ -88,7 +88,7 @@ treated as evidence that these requirements already ship.
 Awards & Recognition then Upcoming Stores close Home. Each hides when it has no
 owner-approved entry; an announced store never becomes orderable. Awards use the
 owner's franchise deck as a visual field (deep green, ceremony photography, one
-MonstroSolid display heading, gold rule) with white body copy at ≥ 8:1, while the
+Montserrat display heading, gold rule) with white body copy at ≥ 8:1, while the
 app canvas stays white/black. Upcoming Stores stays on the normal canvas. Petpooja
 item images come from `item_image_url`; an empty vendor value falls back to curated
 local photography rather than an invented URL. Evidence and transcription:
@@ -195,8 +195,10 @@ browser/unit checks alone are not phone acceptance or design approval.
 Keep the **old Menu design and continuous catalogue**; the two-column proposal
 is not approved. Upcoming Branches becomes a horizontal rotating strip with
 pause/manual controls, reduced-motion support and no ordering/store-selection
-actions. The latest font roles supersede section 5's Inter-only requirement:
-MonstroSolid brand/headings, bold Montserrat subheads, regular Montserrat content.
+actions. The shipped font roles supersede section 5's Inter-only requirement:
+MonstroSolid is the BURGONOMICS wordmark only (`.type-brand-heading` /
+`.brand-wordmark`); Montserrat 700 carries every heading role; Inter carries
+body content, labels, buttons and prices.
 See the updated [_config/design_system.md](../../_config/design_system.md).
 
 Continue only the existing isolated Delivery candidate and preserve unrelated
