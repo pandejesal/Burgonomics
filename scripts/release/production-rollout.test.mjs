@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { auditEnvSwapState, auditProductionRollout, parseEnvText } from "./production-rollout.mjs";
+import { auditEnvSwapState, auditProductionRollout, parseEnvText, requireAdc } from "./production-rollout.mjs";
 
 function write(file, content) {
   mkdirSync(path.dirname(file), { recursive: true });
@@ -411,6 +411,68 @@ test("an enabled stock push with a live https URL passes; a sandbox or http URL 
     assert.ok(
       auditProductionRollout(root).problems.some((p) => p.includes("PETPOOJA_STOCK_URL") && p.includes("https")),
     );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+/**
+ * R4-3: an explicit GOOGLE_APPLICATION_CREDENTIALS is authoritative. The old
+ * check fell through to the default gcloud ADC when the named file was missing,
+ * so the rollout could run as a different account than the operator configured.
+ */
+test("an explicit GOOGLE_APPLICATION_CREDENTIALS that is missing fails instead of falling back", () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "burgonomics-adc-"));
+  try {
+    const missing = path.join(root, "missing-adc.json");
+    // A default ADC exists for this fixture home: the explicit path must still win.
+    const home = path.join(root, "home");
+    mkdirSync(path.join(home, ".config", "gcloud"), { recursive: true });
+    writeFileSync(path.join(home, ".config", "gcloud", "application_default_credentials.json"), "{}");
+    const problems = [];
+    requireAdc(problems, {
+      GOOGLE_APPLICATION_CREDENTIALS: missing,
+      USERPROFILE: home,
+      APPDATA: path.join(root, "appdata"),
+    });
+    assert.equal(problems.length, 1, problems.join("\n"));
+    assert.match(problems[0], /GOOGLE_APPLICATION_CREDENTIALS/);
+    assert.ok(problems[0].includes(missing), "the problem must name the configured path");
+    assert.match(problems[0], /default gcloud ADC is not used/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("an explicit readable GOOGLE_APPLICATION_CREDENTIALS passes; unset falls back to default ADC", () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "burgonomics-adc-"));
+  try {
+    const explicit = path.join(root, "adc.json");
+    writeFileSync(explicit, "{}");
+    let problems = [];
+    requireAdc(problems, {
+      GOOGLE_APPLICATION_CREDENTIALS: explicit,
+      USERPROFILE: path.join(root, "nowhere"),
+      APPDATA: path.join(root, "nowhere-appdata"),
+    });
+    assert.deepEqual(problems, []);
+
+    // Unset: no well-known ADC anywhere -> the existing missing-ADC problem.
+    problems = [];
+    requireAdc(problems, {
+      USERPROFILE: path.join(root, "nowhere"),
+      APPDATA: path.join(root, "nowhere-appdata"),
+    });
+    assert.equal(problems.length, 1);
+    assert.match(problems[0], /Application Default Credentials are missing/);
+
+    // Unset with the default gcloud ADC present -> passes.
+    const home = path.join(root, "home");
+    mkdirSync(path.join(home, ".config", "gcloud"), { recursive: true });
+    writeFileSync(path.join(home, ".config", "gcloud", "application_default_credentials.json"), "{}");
+    problems = [];
+    requireAdc(problems, { USERPROFILE: home, APPDATA: path.join(root, "nowhere-appdata") });
+    assert.deepEqual(problems, []);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

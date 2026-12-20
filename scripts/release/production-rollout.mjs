@@ -37,7 +37,7 @@
  * duration of the firebase command and restores the previous file in finally.
  * It never deploys hosting or sends vendor email.
  */
-import { copyFileSync, existsSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { accessSync, constants as fsConstants, copyFileSync, existsSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
@@ -421,12 +421,35 @@ function run(command, args, options = {}) {
   }
 }
 
-function requireAdc(problems) {
-  const adc = process.env.GOOGLE_APPLICATION_CREDENTIALS;
-  if (adc && existsSync(adc)) return;
-  const home = process.env.USERPROFILE || process.env.HOME || "";
+/**
+ * ADC presence check. An explicitly configured GOOGLE_APPLICATION_CREDENTIALS
+ * is authoritative: when it points at a missing, non-file or unreadable path we
+ * report that exact path and stop. Silently falling back to the default gcloud
+ * ADC could deploy as a different account than the operator intended. Only an
+ * unset (or empty) variable consults the well-known ADC paths. The file is
+ * never read into this process, so no credential content can reach a log.
+ * `env` is injectable for tests.
+ */
+export function requireAdc(problems, env = process.env) {
+  const explicit = env.GOOGLE_APPLICATION_CREDENTIALS?.trim();
+  if (explicit) {
+    let usable = false;
+    try {
+      usable = statSync(explicit).isFile();
+      if (usable) accessSync(explicit, fsConstants.R_OK);
+    } catch {
+      usable = false;
+    }
+    if (!usable) {
+      problems.push(
+        `GOOGLE_APPLICATION_CREDENTIALS points at ${explicit}, which is missing, not a file, or unreadable; fix or unset it (the default gcloud ADC is not used while it is set)`,
+      );
+    }
+    return;
+  }
+  const home = env.USERPROFILE || env.HOME || "";
   const defaultAdc = path.join(home, ".config", "gcloud", "application_default_credentials.json");
-  const winAdc = path.join(process.env.APPDATA || "", "gcloud", "application_default_credentials.json");
+  const winAdc = path.join(env.APPDATA || "", "gcloud", "application_default_credentials.json");
   if (!existsSync(defaultAdc) && !existsSync(winAdc)) {
     problems.push("Application Default Credentials are missing; run gcloud auth application-default login before the live rollout");
   }
