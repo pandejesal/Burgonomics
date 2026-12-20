@@ -1191,14 +1191,22 @@ export function istDateKey(ms: number): string {
  * W34-R5-F3: Firestore also reserves every id matching `__.*__` for its own
  * use, and a perfectly ordinary operator reference such as `__NEFT__` encodes
  * to itself. Writing it would fail the whole payment transaction with a 500
- * that no retry can record, so the same `ref` prefix used for `.`/`..` is
- * applied to that shape too.
+ * that no retry can record, so the reserved shape gets a prefix.
+ *
+ * Alias fix (R5-P3-2): a plain `ref` prefix aliased `__NEFT__` onto
+ * `ref__NEFT__`, which is exactly what the ordinary reference `ref__NEFT__`
+ * already encodes to — two different references shared one claim id and broke
+ * one-reference-one-claim identity. Firestore-reserved shapes now get `ref%2E`
+ * instead; `.`/`..` keep their historical `ref.`/`ref..` ids. No ordinary
+ * `encodeURIComponent` output can contain a literal `%2E` (text containing
+ * `%2E` encodes to `%252E`), so the prefixed namespace cannot collide with any
+ * encoded reference.
  */
 export function settlementReferenceClaimId(referenceKey: string): string {
   const encoded = encodeURIComponent(referenceKey);
-  return encoded === "." || encoded === ".." || /^__.*__$/.test(encoded)
-    ? `ref${encoded}`
-    : encoded;
+  if (encoded === "." || encoded === "..") return `ref${encoded}`;
+  if (/^__.*__$/.test(encoded)) return `ref%2E${encoded}`;
+  return encoded;
 }
 
 /**

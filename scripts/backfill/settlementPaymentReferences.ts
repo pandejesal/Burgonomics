@@ -63,14 +63,17 @@ export function normaliseReference(value: unknown): string {
 
 /**
  * Local copy of `settlementReferenceClaimId` (same document id, same guard):
- * `.`/`..` are reserved path ids and Firestore reserves `__.*__` for itself,
- * so both shapes get the `ref` prefix.
+ * `.`/`..` are reserved path ids and Firestore reserves `__.*__` for itself.
+ * Path ids get the `ref` prefix; Firestore-reserved shapes get `ref%2E` so a
+ * reference such as `__NEFT__` cannot alias the ordinary `ref__NEFT__`
+ * reference. `encodeURIComponent` never emits a literal `%2E` (text `%2E`
+ * becomes `%252E`), so the prefixed ids are collision-free.
  */
 export function claimDocId(referenceKey: string): string {
   const encoded = encodeURIComponent(referenceKey);
-  return encoded === "." || encoded === ".." || /^__.*__$/.test(encoded)
-    ? `ref${encoded}`
-    : encoded;
+  if (encoded === "." || encoded === "..") return `ref${encoded}`;
+  if (/^__.*__$/.test(encoded)) return `ref%2E${encoded}`;
+  return encoded;
 }
 
 export interface LedgerDocLike {

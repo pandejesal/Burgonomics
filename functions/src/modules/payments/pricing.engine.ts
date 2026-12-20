@@ -134,7 +134,7 @@ export interface PricingBreakdown {
   /** True when pricing used a default input (no branchId → default packaging).
    *  Catalog read failures refuse with 503; they never degrade to a client price. */
   pricingDegraded: boolean;
-  /** True when the customer paid Rs.0 delivery because net food ≥ the threshold. */
+  /** True when the customer paid Rs.0 delivery because the pre-discount menu subtotal ≥ the threshold. */
   freeDeliveryApplied: boolean;
   /** The threshold used, in paise (Rs.300 by default). */
   freeDeliveryThresholdPaise: number;

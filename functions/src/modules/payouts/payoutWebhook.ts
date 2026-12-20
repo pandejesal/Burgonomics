@@ -35,6 +35,9 @@ const HANDLED_PAYOUT_EVENTS = new Set([
 
 const CLAIM_TTL_MS = 10 * 60 * 1000;
 
+const claimedStampMs = (value: any): number =>
+  typeof value === "number" && Number.isFinite(value) ? value : 0;
+
 async function locatePayoutRecord(
   firestore: any,
   entity: RazorpayXPayoutEntity
@@ -156,10 +159,33 @@ export async function handleRazorpayXPayoutWebhook(
       if (data?.completedAt) {
         claim = "done";
       } else {
-        const claimedMs = typeof data?.claimedAt === "number" ? data.claimedAt : 0;
+        const claimedMs = claimedStampMs(data?.claimedAt);
+        // Expired lease takeover is a COMPARE-AND-SWAP: the old read-then-set
+        // let two concurrent redeliveries both observe the same dead claim and
+        // both take it over, processing the signed event twice (duplicate HIGH
+        // alerts / audit writers). Mirror the payments webhook: re-read inside
+        // a transaction and only re-stamp when the lease is still the exact
+        // stale stamp observed above; the loser sees the winner's fresh stamp
+        // and answers "inflight" (500, Razorpay retries).
         if (Date.now() - claimedMs >= CLAIM_TTL_MS) {
-          await auditDocRef.set({ claimedAt: Date.now() }, { merge: true });
-          claim = "takeover";
+          if (typeof (firestore as any)?.runTransaction !== "function") {
+            throw new Error("claim takeover requires a transaction-capable datastore");
+          }
+          claim = await firestore.runTransaction(async (tx: any) => {
+            const curSnap = await tx.get(auditDocRef);
+            const cur = (curSnap?.exists ? curSnap.data() : undefined) as any;
+            if (cur?.completedAt) return "done" as const;
+            const curClaimedMs = claimedStampMs(cur?.claimedAt);
+            if (
+              curClaimedMs !== claimedMs ||
+              Date.now() - curClaimedMs < CLAIM_TTL_MS
+            ) {
+              return "inflight" as const;
+            }
+            const nowMs = Date.now();
+            tx.set(auditDocRef, { claimedAt: nowMs }, { merge: true });
+            return "takeover" as const;
+          });
         } else {
           claim = "inflight";
         }
@@ -248,9 +274,16 @@ export async function handleRazorpayXPayoutWebhook(
     const entityStatus =
       typeof entity.status === "string" ? entity.status.trim().toLowerCase() : "";
     const isProcessedEvent = event === "payout.processed" || entityStatus === "processed";
+    // A TERMINAL record (processed/reversed) never credits the ledger again:
+    // a later event without an amount can only be carrying the missing bank
+    // UTR, so the amount gate is skipped and the UTR is claimed/persisted by
+    // the terminal settle path. A present-but-different amount still parks
+    // (including on terminal records), and a missing amount for a NON-terminal
+    // record on a processed event remains fail-closed.
+    const recordTerminal = record.status === "processed" || record.status === "reversed";
     const amountMismatch =
       gatewayAmountPaise === null
-        ? isProcessedEvent
+        ? isProcessedEvent && !recordTerminal
         : gatewayAmountPaise !== record.amountPaise;
     if (amountMismatch) {
       if (gatewayAmountPaise !== null) {

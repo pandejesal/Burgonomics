@@ -336,6 +336,35 @@ function makeMockRes() {
   return res;
 }
 
+function signPayoutWebhook(body: string): string {
+  return createHmac("sha256", config.razorpayX.webhookSecret).update(body).digest("hex");
+}
+
+async function deliverPayoutWebhook(
+  eventId: string,
+  event: string,
+  entity: Record<string, any>
+) {
+  const body = JSON.stringify({
+    id: eventId,
+    event,
+    payload: { payout: { entity } },
+  });
+  const res = makeMockRes();
+  await handleRazorpayXPayoutWebhook(
+    {
+      headers: {
+        "x-razorpay-signature": signPayoutWebhook(body),
+        "x-razorpay-event-id": eventId,
+      },
+      rawBody: Buffer.from(body),
+      body: JSON.parse(body),
+    } as any,
+    res
+  );
+  return res;
+}
+
 /** Injects a racing write at the start of each Firestore transaction in `fn`. */
 async function withTxHook<T>(hook: () => void, fn: () => Promise<T>): Promise<T> {
   const original = mockDb.runTransaction;
@@ -1106,6 +1135,329 @@ describe("RazorpayX franchise payouts", () => {
         p.startsWith("dev_error_snapshots/ops_settlement_reference_conflict_")
       )
     ).toHaveLength(0);
+  });
+
+  it("W35-R5-F1: takes over an expired payout webhook claim after the TTL", async () => {
+    enablePayoutsConfig();
+    const stmtId = seedStatement({ netPayablePaise: 90000, outstandingPaise: 90000 });
+    seedBankSecrets({ fundAccountId: "fa_1", razorpayxContactId: "cont_1" });
+    const { transport } = createFakeTransport();
+    const initiated = await initiateSettlementPayout({
+      statementId: stmtId,
+      caller: OWNER,
+      transport,
+    });
+    const payoutRecordId = initiated.payout.id;
+    const gwPayoutId = initiated.payout.razorpayPayoutId!;
+    const eventId = "evt_takeover_expired";
+    const auditPath = `payment_audits/aud_payout_evt_${eventId}`;
+    const staleClaimedAt = Date.now() - 20 * 60 * 1000;
+    savedDocs[auditPath] = {
+      eventId,
+      event: "payout.processed",
+      claimedAt: staleClaimedAt,
+      completedAt: null,
+    };
+
+    const res = await deliverPayoutWebhook(eventId, "payout.processed", {
+      id: gwPayoutId,
+      amount: 90000,
+      status: "processed",
+      utr: "UTR_TAKEOVER_OK",
+      reference_id: payoutRecordId,
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toMatchObject({
+      status: "ok",
+      payoutRecordId,
+      payoutStatus: "processed",
+    });
+    expect(savedDocs[auditPath].completedAt).toBe("MOCK_TIMESTAMP");
+    expect(savedDocs[auditPath].claimedAt).toBeGreaterThan(staleClaimedAt);
+    expect(savedDocs[auditPath].claimedAt).toBeGreaterThan(Date.now() - 60_000);
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${payoutRecordId}`].status).toBe("processed");
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_${MONTH}`].settledNetPaise).toBe(90000);
+  });
+
+  it("W35-R5-F1: an expired-claim takeover loser gets 500, never processes twice, and fails closed without transactions", async () => {
+    enablePayoutsConfig();
+    const stmtId = seedStatement({ netPayablePaise: 90000, outstandingPaise: 90000 });
+    seedBankSecrets({ fundAccountId: "fa_1", razorpayxContactId: "cont_1" });
+    const { transport } = createFakeTransport();
+    const initiated = await initiateSettlementPayout({
+      statementId: stmtId,
+      caller: OWNER,
+      transport,
+    });
+    const payoutRecordId = initiated.payout.id;
+    const gwPayoutId = initiated.payout.razorpayPayoutId!;
+    const staleClaimedAt = Date.now() - 20 * 60 * 1000;
+    const eventId = "evt_takeover_race";
+    const auditPath = `payment_audits/aud_payout_evt_${eventId}`;
+    savedDocs[auditPath] = {
+      eventId,
+      event: "payout.processed",
+      claimedAt: staleClaimedAt,
+      completedAt: null,
+    };
+    const entity = {
+      id: gwPayoutId,
+      amount: 90000,
+      status: "processed",
+      utr: "UTR_TAKEOVER_RACE",
+      reference_id: payoutRecordId,
+    };
+
+    let winnerClaimedAt = 0;
+    await withTxHook(
+      () => {
+        // A concurrent redelivery won the takeover between our outside read
+        // and our transaction: the fresh claim is what the tx re-read sees.
+        winnerClaimedAt = Date.now();
+        savedDocs[auditPath].claimedAt = winnerClaimedAt;
+      },
+      async () => {
+        const res = await deliverPayoutWebhook(eventId, "payout.processed", entity);
+        expect(res.statusCode).toBe(500);
+        expect(res.body).toMatchObject({
+          error: "Event is being processed — retry shortly",
+        });
+      }
+    );
+
+    expect(winnerClaimedAt).toBeGreaterThan(staleClaimedAt);
+    expect(savedDocs[auditPath].claimedAt).toBe(winnerClaimedAt);
+    expect(savedDocs[auditPath].completedAt).toBeNull();
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${payoutRecordId}`].status).toBe("processing");
+    expect(
+      Number(savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_${MONTH}`]?.settledNetPaise) || 0
+    ).toBe(0);
+    expect(savedDocs[`${SETTLEMENT_STATEMENTS}/${stmtId}`].paidStatus).toBe("unpaid");
+
+    // Without transaction support the takeover cannot be compare-and-set:
+    // fail closed (500 idempotency unavailable) instead of read-then-set.
+    savedDocs[auditPath] = {
+      eventId,
+      event: "payout.processed",
+      claimedAt: staleClaimedAt,
+      completedAt: null,
+    };
+    const originalRunTransaction = mockDb.runTransaction;
+    mockDb.runTransaction = undefined;
+    try {
+      const res = await deliverPayoutWebhook(eventId, "payout.processed", entity);
+      expect(res.statusCode).toBe(500);
+      expect(res.body).toMatchObject({ error: "Idempotency check unavailable" });
+    } finally {
+      mockDb.runTransaction = originalRunTransaction;
+    }
+    expect(savedDocs[auditPath].claimedAt).toBe(staleClaimedAt);
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${payoutRecordId}`].status).toBe("processing");
+    expect(
+      Number(savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_${MONTH}`]?.settledNetPaise) || 0
+    ).toBe(0);
+  });
+
+  it("W35-R5-F1: a completed payout webhook claim still answers already_processed", async () => {
+    enablePayoutsConfig();
+    const stmtId = seedStatement({ netPayablePaise: 90000, outstandingPaise: 90000 });
+    seedBankSecrets({ fundAccountId: "fa_1", razorpayxContactId: "cont_1" });
+    const { transport } = createFakeTransport();
+    const initiated = await initiateSettlementPayout({
+      statementId: stmtId,
+      caller: OWNER,
+      transport,
+    });
+    const payoutRecordId = initiated.payout.id;
+    const eventId = "evt_completed_claim";
+    const auditPath = `payment_audits/aud_payout_evt_${eventId}`;
+    savedDocs[auditPath] = {
+      eventId,
+      event: "payout.processed",
+      claimedAt: Date.now() - 60_000,
+      completedAt: 12345,
+    };
+
+    const res = await deliverPayoutWebhook(eventId, "payout.processed", {
+      id: initiated.payout.razorpayPayoutId,
+      amount: 90000,
+      status: "processed",
+      utr: "UTR_SHOULD_NOT_PROCESS",
+      reference_id: payoutRecordId,
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toEqual({ status: "already_processed" });
+    expect(savedDocs[auditPath].completedAt).toBe(12345);
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${payoutRecordId}`].status).toBe("processing");
+    expect(
+      Number(savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_${MONTH}`]?.settledNetPaise) || 0
+    ).toBe(0);
+    expect(savedDocs[`${SETTLEMENT_PAYMENT_REFERENCES}/UTR_SHOULD_NOT_PROCESS`]).toBeUndefined();
+  });
+
+  it("W35-R5-F2: claims a late UTR with no amount on a terminal payout without re-crediting; mismatch still parks", async () => {
+    enablePayoutsConfig();
+    const stmtId = seedStatement({ netPayablePaise: 90000, outstandingPaise: 90000 });
+    seedBankSecrets({ fundAccountId: "fa_1", razorpayxContactId: "cont_1" });
+    const { transport } = createFakeTransport();
+    const initiated = await initiateSettlementPayout({
+      statementId: stmtId,
+      caller: OWNER,
+      transport,
+    });
+    const payoutRecordId = initiated.payout.id;
+    const gwPayoutId = initiated.payout.razorpayPayoutId!;
+
+    const settled = await deliverPayoutWebhook("evt_noamt_0", "payout.processed", {
+      id: gwPayoutId,
+      amount: 90000,
+      status: "processed",
+      utr: null,
+      reference_id: payoutRecordId,
+    });
+    expect(settled.statusCode).toBe(200);
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${payoutRecordId}`].utr).toBeNull();
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_${MONTH}`].payments).toHaveLength(1);
+
+    const late = await deliverPayoutWebhook("evt_noamt_1", "payout.updated", {
+      id: gwPayoutId,
+      status: "processed",
+      utr: "UTR_LATE_NO_AMOUNT",
+      reference_id: payoutRecordId,
+    });
+    expect(late.statusCode).toBe(200);
+    expect(late.body).toMatchObject({ status: "ok", payoutStatus: "processed" });
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${payoutRecordId}`].utr).toBe(
+      "UTR_LATE_NO_AMOUNT"
+    );
+    expect(savedDocs[`${SETTLEMENT_PAYMENT_REFERENCES}/UTR_LATE_NO_AMOUNT`]).toMatchObject({
+      referenceKey: "UTR_LATE_NO_AMOUNT",
+      branchId: BRANCH,
+      monthKey: MONTH,
+      payoutId: payoutRecordId,
+    });
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_${MONTH}`].payments).toHaveLength(1);
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_${MONTH}`].settledNetPaise).toBe(90000);
+    expect(savedDocs["unmatched_payments/ump_payout_evt_noamt_1"]).toBeUndefined();
+
+    // Present-but-different amount on the same terminal shape still parks.
+    const stmt2 = seedStatement({
+      id: `${BRANCH}_2026-10_v001`,
+      monthKey: "2026-10",
+      netPayablePaise: 90000,
+      outstandingPaise: 90000,
+    });
+    const initiated2 = await initiateSettlementPayout({
+      statementId: stmt2,
+      caller: OWNER,
+      transport,
+    });
+    const settled2 = await deliverPayoutWebhook("evt_badamt_0", "payout.processed", {
+      id: initiated2.payout.razorpayPayoutId,
+      amount: 90000,
+      status: "processed",
+      utr: null,
+      reference_id: initiated2.payout.id,
+    });
+    expect(settled2.statusCode).toBe(200);
+    const badAmount = await deliverPayoutWebhook("evt_badamt_1", "payout.updated", {
+      id: initiated2.payout.razorpayPayoutId,
+      amount: 90001,
+      status: "processed",
+      utr: "UTR_BAD_AMOUNT",
+      reference_id: initiated2.payout.id,
+    });
+    expect(badAmount.statusCode).toBe(200);
+    expect(badAmount.body).toMatchObject({ status: "parked_amount_mismatch" });
+    expect(savedDocs["unmatched_payments/ump_payout_evt_badamt_1"]).toMatchObject({
+      reason: "payout_amount_mismatch",
+      gatewayAmountPaise: 90001,
+      expectedAmountPaise: 90000,
+    });
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${initiated2.payout.id}`].utr).toBeNull();
+    expect(savedDocs[`${SETTLEMENT_PAYMENT_REFERENCES}/UTR_BAD_AMOUNT`]).toBeUndefined();
+
+    // Missing amount on a NON-terminal record for a processed event still parks.
+    const stmt3 = seedStatement({
+      id: `${BRANCH}_2026-09_v001`,
+      monthKey: "2026-09",
+      netPayablePaise: 90000,
+      outstandingPaise: 90000,
+    });
+    const initiated3 = await initiateSettlementPayout({
+      statementId: stmt3,
+      caller: OWNER,
+      transport,
+    });
+    const nonTerminal = await deliverPayoutWebhook("evt_nonterm_noamt", "payout.updated", {
+      id: initiated3.payout.razorpayPayoutId,
+      status: "processed",
+      utr: "UTR_NONTERMINAL",
+      reference_id: initiated3.payout.id,
+    });
+    expect(nonTerminal.statusCode).toBe(200);
+    expect(nonTerminal.body).toMatchObject({ status: "parked_amount_mismatch" });
+    expect(savedDocs["unmatched_payments/ump_payout_evt_nonterm_noamt"]).toMatchObject({
+      reason: "payout_amount_mismatch",
+      gatewayAmountPaise: null,
+    });
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${initiated3.payout.id}`].status).toBe("processing");
+    expect(savedDocs[`${SETTLEMENT_PAYMENT_REFERENCES}/UTR_NONTERMINAL`]).toBeUndefined();
+  });
+
+  it("W35-R5-F2: claims a late UTR with no amount on a REVERSED terminal payout without crediting", async () => {
+    enablePayoutsConfig();
+    const stmtId = seedStatement({
+      id: `${BRANCH}_2026-08_v001`,
+      monthKey: "2026-08",
+      netPayablePaise: 90000,
+      outstandingPaise: 90000,
+    });
+    seedBankSecrets({ fundAccountId: "fa_1", razorpayxContactId: "cont_1" });
+    const { transport } = createFakeTransport();
+    const initiated = await initiateSettlementPayout({
+      statementId: stmtId,
+      caller: OWNER,
+      transport,
+    });
+    const payoutRecordId = initiated.payout.id;
+    const gwPayoutId = initiated.payout.razorpayPayoutId!;
+
+    const reversed = await deliverPayoutWebhook("evt_rev_noamt_0", "payout.reversed", {
+      id: gwPayoutId,
+      amount: 90000,
+      status: "reversed",
+      utr: null,
+      reference_id: payoutRecordId,
+    });
+    expect(reversed.statusCode).toBe(200);
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${payoutRecordId}`].status).toBe("reversed");
+
+    const late = await deliverPayoutWebhook("evt_rev_noamt_1", "payout.updated", {
+      id: gwPayoutId,
+      status: "processed",
+      utr: "UTR_REVERSED_LATE_NO_AMOUNT",
+      reference_id: payoutRecordId,
+    });
+    expect(late.statusCode).toBe(200);
+    expect(late.body).toMatchObject({ status: "ok", payoutStatus: "reversed" });
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${payoutRecordId}`].utr).toBe(
+      "UTR_REVERSED_LATE_NO_AMOUNT"
+    );
+    expect(
+      savedDocs[`${SETTLEMENT_PAYMENT_REFERENCES}/UTR_REVERSED_LATE_NO_AMOUNT`]
+    ).toMatchObject({
+      referenceKey: "UTR_REVERSED_LATE_NO_AMOUNT",
+      branchId: BRANCH,
+      monthKey: "2026-08",
+      payoutId: payoutRecordId,
+    });
+    const ledger = savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_2026-08`];
+    expect(Number(ledger.settledNetPaise) || 0).toBe(0);
+    expect(ledger.payments ?? []).toHaveLength(0);
+    expect(savedDocs["unmatched_payments/ump_payout_evt_rev_noamt_1"]).toBeUndefined();
   });
 
   it("keeps scheduled worker disabled by default and executes when explicitly enabled", async () => {
