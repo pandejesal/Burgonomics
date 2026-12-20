@@ -287,7 +287,7 @@ function checkJsonMimeHeader(report, target, headers) {
   }
 }
 
-function checkAasa(report, target, publishDir, bundleIds, allowUnresolvedTeamId) {
+function checkAasa(report, target, publishDir, iosIdentity, allowUnresolvedTeamId) {
   const aasaPath = path.join(publishDir, ".well-known", "apple-app-site-association");
   if (!fs.existsSync(aasaPath)) return;
   let aasa;
@@ -338,10 +338,28 @@ function checkAasa(report, target, publishDir, bundleIds, allowUnresolvedTeamId)
     report.pass(target, "aasa-teamid-resolved", `${appIds.length} app id(s) fully qualified`);
   }
 
-  if (!bundleIds || bundleIds.length === 0) {
-    report.skipped(target, "aasa-bundleid", "PRODUCT_BUNDLE_IDENTIFIER not found in project.pbxproj");
+  // A missing platform directory is a legitimate SKIP. An existing iOS
+  // project whose pbxproj is missing/unreadable or has no
+  // PRODUCT_BUNDLE_IDENTIFIER used to SKIP too, i.e. an AASA authorizing a
+  // completely different app passed with exit 0. That must FAIL closed.
+  if (iosIdentity.status === "absent") {
+    report.skipped(
+      target,
+      "aasa-bundleid",
+      `no iOS project directory at ${iosIdentity.source} (platform absent from this checkout)`,
+    );
     return;
   }
+  if (iosIdentity.status !== "ok") {
+    report.fail(
+      target,
+      "aasa-bundleid",
+      `the iOS project directory exists but ${describeIdentityProblem(iosIdentity)}. ` +
+        `The AASA bundle id cannot be verified against this app, so this is release-blocking.`,
+    );
+    return;
+  }
+  const bundleIds = iosIdentity.ids;
   const expected = bundleIds.map((bundleId) => `.${bundleId}`).join(" or ");
   // Coverage, one-directional check is not enough: a project may ship several
   // bundle ids (app + NotificationService/extension), and an AASA that lists
@@ -388,7 +406,18 @@ function checkAasa(report, target, publishDir, bundleIds, allowUnresolvedTeamId)
   }
 }
 
-function checkAssetLinks(report, target, publishDir, applicationId) {
+/**
+ * Normalise a certificate fingerprint to canonical uppercase hex, or return
+ * undefined when it is not a 32-byte SHA-256 digest. Android accepts the
+ * colon-separated byte form and a plain 64-hex string; anything else is not a
+ * fingerprint Google can match, so it must never count as one.
+ */
+function normalizeSha256Fingerprint(value) {
+  const normalized = String(value ?? "").replace(/:/g, "").toUpperCase();
+  return /^[0-9A-F]{64}$/.test(normalized) ? normalized : undefined;
+}
+
+function checkAssetLinks(report, target, publishDir, androidIdentity) {
   const linksPath = path.join(publishDir, ".well-known", "assetlinks.json");
   if (!fs.existsSync(linksPath)) return;
   let links;
@@ -399,31 +428,76 @@ function checkAssetLinks(report, target, publishDir, applicationId) {
     report.fail(target, "assetlinks-parses", `not valid JSON: ${err.message}`);
     return;
   }
-  const entries = Array.isArray(links) ? links : [links];
-  const packages = entries
-    .map((e) => e?.target?.namespace === "android_app" ? e?.target?.package_name : null)
-    .filter(Boolean);
-  if (packages.length === 0) {
-    report.fail(target, "assetlinks-package", "no android_app target.package_name entry");
+  const entries = (Array.isArray(links) ? links : [links]).filter(
+    (entry) => entry && typeof entry === "object" && entry.target && typeof entry.target === "object",
+  );
+  const statements = entries.filter(
+    (entry) => typeof entry.target.package_name === "string" && entry.target.package_name.length > 0,
+  );
+  if (statements.length === 0) {
+    report.fail(target, "assetlinks-package", "no target.package_name entry");
     return;
   }
-  if (!applicationId) {
-    report.skipped(target, "assetlinks-package", "applicationId not found in android/app/build.gradle");
+  // A missing platform directory is a legitimate SKIP. An existing one whose
+  // identity file is missing/unreadable used to SKIP too, i.e. a broken native
+  // project passed the gate with exit 0; that must FAIL closed instead.
+  if (androidIdentity.status === "absent") {
+    report.skipped(
+      target,
+      "assetlinks-package",
+      `no Android project directory at ${androidIdentity.source} (platform absent from this checkout)`,
+    );
     return;
   }
-  // Both apps share the hosting origins, so a correct assetlinks.json lists
-  // BOTH packages (customer + partner). What matters for this site's app is
-  // that its own applicationId is present: App Links verification fails when
-  // the calling app has no matching statement, not when a sibling app the site
-  // also authorizes has one.
-  if (!packages.includes(applicationId)) {
+  if (androidIdentity.status !== "ok") {
     report.fail(
       target,
       "assetlinks-package",
-      `${packages.join(", ")} does not include android applicationId ${applicationId} — App Links will not verify.`,
+      `the Android project directory exists but ${describeIdentityProblem(androidIdentity)}. ` +
+        `The assetlinks package cannot be verified against this app, so this is release-blocking.`,
     );
+    return;
+  }
+
+  const applicationId = androidIdentity.applicationId;
+  // Both apps share the hosting origins, so a correct assetlinks.json lists
+  // BOTH packages (customer + partner). Nothing else may appear, and every
+  // allowed package that IS listed must be a complete App Links statement.
+  const allowedPackages = new Set([applicationId, ...SHARED_HOST_APP_BUNDLE_IDS]);
+  const problems = [];
+  for (const entry of statements) {
+    const pkg = entry.target.package_name;
+    if (!allowedPackages.has(pkg)) {
+      problems.push(`${pkg} is not a shipped app package (allowed: ${[...allowedPackages].join(", ")})`);
+      continue;
+    }
+    if (entry.target.namespace !== "android_app") {
+      problems.push(`${pkg}: target.namespace is ${entry.target.namespace ?? "(missing)"}, expected android_app`);
+    }
+    const relations = Array.isArray(entry.relation) ? entry.relation : [];
+    if (!relations.includes("delegate_permission/common.handle_all_urls")) {
+      problems.push(`${pkg}: relation does not include delegate_permission/common.handle_all_urls`);
+    }
+    const fingerprints = Array.isArray(entry.target.sha256_cert_fingerprints)
+      ? entry.target.sha256_cert_fingerprints
+      : [];
+    if (!fingerprints.some((fingerprint) => normalizeSha256Fingerprint(fingerprint))) {
+      problems.push(`${pkg}: no well-formed 32-byte SHA-256 certificate fingerprint`);
+    }
+    for (const fingerprint of fingerprints) {
+      if (!normalizeSha256Fingerprint(fingerprint)) {
+        problems.push(`${pkg}: malformed certificate fingerprint ${String(fingerprint).slice(0, 24)}`);
+      }
+    }
+  }
+  if (!statements.some((entry) => entry.target.package_name === applicationId)) {
+    problems.push(`no statement for this app's android applicationId ${applicationId} — App Links will not verify.`);
+  }
+  if (problems.length > 0) {
+    report.fail(target, "assetlinks-package", [...new Set(problems)].join("; "));
   } else {
-    report.pass(target, "assetlinks-package", `package_name list includes ${applicationId}`);
+    const listed = [...new Set(statements.map((entry) => entry.target.package_name))];
+    report.pass(target, "assetlinks-package", `complete App Links statement(s) for ${listed.join(", ")}`);
   }
 }
 
@@ -444,30 +518,75 @@ function appRootFor(repoRoot, declaredPublic) {
   return fs.existsSync(candidate) && fs.statSync(candidate).isDirectory() ? candidate : repoRoot;
 }
 
-function readBundleIds(appRoot) {
+function isDirectory(candidate) {
   try {
-    const src = fs.readFileSync(path.join(appRoot, "ios", "App", "App.xcodeproj", "project.pbxproj"), "utf8");
-    const ids = [...src.matchAll(/PRODUCT_BUNDLE_IDENTIFIER\s*=\s*([^;]+);/g)].map((m) =>
-      m[1].trim().replace(/^"|"$/g, ""),
-    );
-    // Return EVERY distinct id, not just the singleton case. A project with a
-    // Debug-suffix target or an extension target has several ids; returning null
-    // there used to downgrade the AASA check to SKIP, i.e. it silently stopped
-    // checking exactly the projects that need it most.
-    return [...new Set(ids)].filter(Boolean);
+    return fs.statSync(candidate).isDirectory();
   } catch {
-    return [];
+    return false;
   }
 }
 
-function readApplicationId(appRoot) {
+/** Human-readable reason for a non-ok identity descriptor (never a bare SKIP). */
+function describeIdentityProblem(identity) {
+  const reason =
+    identity.status === "missing"
+      ? "is missing"
+      : identity.status === "unreadable"
+        ? `is unreadable (${identity.reason})`
+        : identity.status === "no-identifier"
+          ? identity.identifier === "bundle"
+            ? "contains no PRODUCT_BUNDLE_IDENTIFIER"
+            : "contains no applicationId"
+          : `is in an unexpected state (${identity.status})`;
+  return `${identity.source} ${reason}`;
+}
+
+/**
+ * Native identities are descriptors, not bare values: "absent" (the platform
+ * directory is not part of this checkout) is the ONLY case that may SKIP.
+ * "missing" / "unreadable" / "no-identifier" mean the project exists but cannot
+ * be verified, which must FAIL instead of silently passing the release gate.
+ */
+function readBundleIds(appRoot) {
+  const iosRoot = path.join(appRoot, "ios");
+  if (!isDirectory(iosRoot)) return { status: "absent", ids: [], source: iosRoot };
+  const pbxproj = path.join(iosRoot, "App", "App.xcodeproj", "project.pbxproj");
+  if (!fs.existsSync(pbxproj)) return { status: "missing", ids: [], source: pbxproj };
+  let src;
   try {
-    const src = fs.readFileSync(path.join(appRoot, "android", "app", "build.gradle"), "utf8");
-    const m = src.match(/applicationId\s+["']([^"']+)["']/);
-    return m ? m[1] : null;
-  } catch {
-    return null;
+    src = fs.readFileSync(pbxproj, "utf8");
+  } catch (err) {
+    return { status: "unreadable", ids: [], source: pbxproj, reason: err.message };
   }
+  // Return EVERY distinct id, not just the singleton case. A project with a
+  // Debug-suffix target or an extension target has several ids; returning null
+  // there used to downgrade the AASA check to SKIP, i.e. it silently stopped
+  // checking exactly the projects that need it most.
+  const ids = [
+    ...new Set(
+      [...src.matchAll(/PRODUCT_BUNDLE_IDENTIFIER\s*=\s*([^;]+);/g)]
+        .map((match) => match[1].trim().replace(/^"|"$/g, ""))
+        .filter(Boolean),
+    ),
+  ];
+  if (ids.length === 0) return { status: "no-identifier", identifier: "bundle", ids: [], source: pbxproj };
+  return { status: "ok", ids, source: pbxproj };
+}
+
+function readApplicationId(appRoot) {
+  const androidRoot = path.join(appRoot, "android");
+  if (!isDirectory(androidRoot)) return { status: "absent", applicationId: null, source: androidRoot };
+  const gradle = path.join(androidRoot, "app", "build.gradle");
+  if (!fs.existsSync(gradle)) return { status: "missing", applicationId: null, source: gradle };
+  let src;
+  try {
+    src = fs.readFileSync(gradle, "utf8");
+  } catch (err) {
+    return { status: "unreadable", applicationId: null, source: gradle, reason: err.message };
+  }
+  const match = src.match(/applicationId\s+["']([^"']+)["']/);
+  if (!match) return { status: "no-identifier", identifier: "application", applicationId: null, source: gradle };
+  return { status: "ok", applicationId: match[1], source: gradle };
 }
 
 /* ------------------------------------------------------------------ *

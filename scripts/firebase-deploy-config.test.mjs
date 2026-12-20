@@ -4921,3 +4921,72 @@ test("the credentials renderer derives its date and never hardcodes one", () => 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// --- Wave 27 R4#1: stale push blocker in the live docs -----------------------
+
+/**
+ * W27-R4-01: `PRODUCTION_HANDOFF.md` and `STORE_SUBMISSION_GUIDE.md` still
+ * listed "pushing the latest app changes" as an open iOS release blocker after
+ * both app repos reached clean pushed HEADs (2026-12-20). A live doc that tells
+ * the owner to push again hides the real blockers (Apple Developer signing
+ * secrets, `IOS_DISTRIBUTION_ENABLED=true`) in a list of things already done.
+ * Dated records keep the wording as evidence.
+ */
+const APP_PUSH_BLOCKER =
+  /push(?:ing)?\s+(?:of\s+)?(?:the\s+)?latest\s+(?:local\s+)?app\s+(?:changes|code)/i;
+const APP_PUSH_BLOCKER_HISTORICAL = /\b(?:historical|superseded)\b|2026-12-17/i;
+/** Records where a push instruction is dated evidence of the state then, not an instruction now. */
+const APP_PUSH_BLOCKER_RECORD_FILES = new Set(["references/changelog.md"]);
+
+function stalePushBlockerProblems(name, text) {
+  const problems = [];
+  const isRecord =
+    APP_PUSH_BLOCKER_RECORD_FILES.has(name) ||
+    /\bSUPERSEDED\b/i.test(text.slice(0, 1200));
+  text.split(/\r?\n/).forEach((line, index) => {
+    if (!APP_PUSH_BLOCKER.test(line)) return;
+    if (isRecord || APP_PUSH_BLOCKER_HISTORICAL.test(line)) return;
+    problems.push(
+      `${name}:${index + 1} still lists pushing the latest app changes as an open blocker: ${line.trim().slice(0, 160)}`,
+    );
+  });
+  return problems;
+}
+
+test("live docs never list pushing the latest app changes as an open release blocker", () => {
+  const docs = [...new Set([...shippedMarkdown(ROOT), ...clientHandoverMarkdown(ROOT)])];
+  const problems = docs.flatMap((doc) =>
+    stalePushBlockerProblems(doc, readFileSync(path.join(ROOT, doc), "utf8")),
+  );
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+test("REGRESSION: an unmarked push blocker in a live doc fails the guard", () => {
+  const stale =
+    "It is BLOCKED on the owner's Apple Developer signing secrets, " +
+    "`IOS_DISTRIBUTION_ENABLED=true`, and pushing the latest app changes to the app repos.";
+  assert.equal(stalePushBlockerProblems("PRODUCTION_HANDOFF.md", stale).length, 1);
+
+  // The dated changelog and a superseded release README keep their wording.
+  assert.deepEqual(
+    stalePushBlockerProblems(
+      "references/changelog.md",
+      "Signed IPA/archive still requires Apple Developer Program signing secrets and a push of the latest local app code.",
+    ),
+    [],
+  );
+  assert.deepEqual(
+    stalePushBlockerProblems(
+      "client-handover/release-builds/2026-12-16/README.md",
+      "> **SUPERSEDED** by `client-handover/release-builds/2026-12-17/README.md`\npushing the latest local app code to GitHub.",
+    ),
+    [],
+  );
+  assert.deepEqual(
+    stalePushBlockerProblems(
+      "PRODUCTION_HANDOFF.md",
+      "Historical (2026-12-17): pushing the latest app changes was still required.",
+    ),
+    [],
+  );
+});

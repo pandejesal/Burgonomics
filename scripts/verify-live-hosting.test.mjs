@@ -24,6 +24,7 @@ import {
   duplicateCspDirectives,
   fetchPage,
   main,
+  normalizeSha256Fingerprint,
   urlSiteProblem,
 } from "./verify-live-hosting.mjs";
 
@@ -34,9 +35,12 @@ const CUSTOMER_CSP =
 const PARTNER_CSP =
   "default-src 'self'; script-src 'self' https://www.google.com https://www.gstatic.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self' https://*.googleapis.com https://*.gstatic.com https://*.firebaseio.com wss://*.firebaseio.com https://*.cloudfunctions.net https://www.google.com; frame-src 'self' https://www.google.com; frame-ancestors 'self'; object-src 'none'; base-uri 'self'";
 
-/** 25C963BC… — the release certificate fingerprint registered in assetlinks. */
+/** 25C963BC… — the partner release certificate fingerprint registered in assetlinks. */
 const CERT_FINGERPRINT =
   "25:C9:63:BC:E4:6F:15:A4:0B:2D:D6:34:88:6F:83:25:BA:D4:34:32:8F:8C:CC:A7:83:68:73:62:8E:C3:CF:D7";
+/** 153F300D… — the customer release certificate fingerprint registered in assetlinks. */
+const CUSTOMER_CERT_FINGERPRINT =
+  "15:3F:30:0D:12:CB:D6:8C:A2:2C:D6:C7:1C:32:41:41:C6:47:A2:4B:47:0C:BD:6C:3E:54:C3:FD:A6:E5:CD:54";
 
 const HOME_HTML = [
   "<!doctype html><html><head>",
@@ -103,17 +107,40 @@ const aasaBody = (appId, paths = AASA_PATHS.customer) =>
     },
   });
 
-const assetlinksBody = (packageName) =>
+const assetlinksBody = (packageName, fingerprint = CERT_FINGERPRINT) =>
   JSON.stringify([
     {
       relation: ["delegate_permission/common.handle_all_urls"],
       target: {
         namespace: "android_app",
         package_name: packageName,
-        sha256_cert_fingerprints: [CERT_FINGERPRINT],
+        sha256_cert_fingerprints: [fingerprint],
       },
     },
   ]);
+
+/**
+ * What both hosting sites actually serve: a statement for BOTH shipped apps
+ * (customer + partner), each with its release-certificate fingerprint.
+ */
+const SHIPPED_ASSETLINKS = JSON.stringify([
+  {
+    relation: ["delegate_permission/common.handle_all_urls"],
+    target: {
+      namespace: "android_app",
+      package_name: "com.burgonomics",
+      sha256_cert_fingerprints: [CUSTOMER_CERT_FINGERPRINT],
+    },
+  },
+  {
+    relation: ["delegate_permission/common.handle_all_urls"],
+    target: {
+      namespace: "android_app",
+      package_name: "com.burgonomics.partner",
+      sha256_cert_fingerprints: [CERT_FINGERPRINT],
+    },
+  },
+]);
 
 function page(body, { status = 200, headers = {}, ...rest } = {}) {
   return { status, headers, body, ...rest };
@@ -131,7 +158,7 @@ function goodCustomerSite(overrides = {}) {
     "/.well-known/apple-app-site-association": page(aasaBody("ABCDE12345.com.burgonomics"), {
       headers: { "content-type": "application/json" },
     }),
-    "/.well-known/assetlinks.json": page(assetlinksBody("com.burgonomics"), {
+    "/.well-known/assetlinks.json": page(SHIPPED_ASSETLINKS, {
       headers: { "content-type": "application/json" },
     }),
     ...overrides,
@@ -150,7 +177,7 @@ function goodPartnerSite(overrides = {}) {
     "/.well-known/apple-app-site-association": page(aasaBody("ABCDE12345.com.burgonomics.partner", AASA_PATHS.partner), {
       headers: { "content-type": "application/json" },
     }),
-    "/.well-known/assetlinks.json": page(assetlinksBody("com.burgonomics.partner"), {
+    "/.well-known/assetlinks.json": page(SHIPPED_ASSETLINKS, {
       headers: { "content-type": "application/json" },
     }),
     ...overrides,
@@ -670,4 +697,71 @@ test("REGRESSION assetlinks without android_app namespace or handle_all_urls rel
     problems.some((p) => /relation does not include delegate_permission\/common\.handle_all_urls/.test(p)),
     problems.join("\n"),
   );
+});
+
+// --- Wave 27 R4#3: every assetlinks statement is allowlisted and complete ---
+
+const liveStatement = (
+  packageName,
+  {
+    namespace = "android_app",
+    relation = ["delegate_permission/common.handle_all_urls"],
+    fingerprints = [CERT_FINGERPRINT],
+  } = {},
+) => ({
+  relation,
+  target: { namespace, package_name: packageName, sha256_cert_fingerprints: fingerprints },
+});
+
+const assetlinksPage = (entries) =>
+  page(JSON.stringify(entries), { headers: { "content-type": "application/json" } });
+
+test("the live snapshot builder serves both assetlinks packages with valid fingerprints", () => {
+  const entries = JSON.parse(SHIPPED_ASSETLINKS);
+  assert.deepEqual(
+    entries.map((entry) => entry.target.package_name).sort(),
+    ["com.burgonomics", "com.burgonomics.partner"],
+  );
+  for (const entry of entries) {
+    assert.ok(
+      entry.target.sha256_cert_fingerprints.every((fingerprint) => normalizeSha256Fingerprint(fingerprint)),
+      `${entry.target.package_name}: invalid fingerprint`,
+    );
+  }
+  assert.equal(normalizeSha256Fingerprint(CERT_FINGERPRINT.replaceAll(":", "")), CERT_FINGERPRINT.replaceAll(":", ""));
+  assert.equal(normalizeSha256Fingerprint("AA:BB"), undefined);
+  assert.deepEqual(auditLiveHosting(goodSnapshot()), []);
+});
+
+test("REGRESSION: a stray assetlinks package fails even when both shipped packages are valid", () => {
+  const snapshot = goodSnapshot();
+  snapshot.customer.pages["/.well-known/assetlinks.json"] = assetlinksPage([
+    ...JSON.parse(SHIPPED_ASSETLINKS),
+    liveStatement("com.evil.example"),
+  ]);
+  const problems = auditLiveHosting(snapshot);
+  assert.ok(
+    problems.some((p) => /stray assetlinks package com\.evil\.example/.test(p)),
+    problems.join("\n"),
+  );
+});
+
+test("REGRESSION: an allowed package with an empty or malformed fingerprint fails", () => {
+  for (const fingerprints of [[], ["AA:BB"], ["zz".repeat(32)]]) {
+    const snapshot = goodSnapshot();
+    snapshot.customer.pages["/.well-known/assetlinks.json"] = assetlinksPage([
+      liveStatement("com.burgonomics", { fingerprints }),
+    ]);
+    const problems = auditLiveHosting(snapshot);
+    assert.ok(
+      problems.some((p) => /no well-formed 32-byte SHA-256 certificate fingerprint/.test(p)),
+      `${JSON.stringify(fingerprints)}\n${problems.join("\n")}`,
+    );
+  }
+  // A plain 64-hex fingerprint is accepted, like the colon form.
+  const snapshot = goodSnapshot();
+  snapshot.customer.pages["/.well-known/assetlinks.json"] = assetlinksPage([
+    liveStatement("com.burgonomics", { fingerprints: [CUSTOMER_CERT_FINGERPRINT.replaceAll(":", "")] }),
+  ]);
+  assert.deepEqual(auditLiveHosting(snapshot), []);
 });

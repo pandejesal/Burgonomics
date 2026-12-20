@@ -23,10 +23,19 @@ const AASA_GOOD = {
   webcredentials: { apps: ["ABCDE12345.com.burgonomics"] },
 };
 const AASA_TEAMID = JSON.parse(JSON.stringify(AASA_GOOD).replaceAll("ABCDE12345", "TEAMID"));
+/** Real 32-byte certificate fingerprints (the shipped assetlinks values). */
+const CUSTOMER_CERT_FINGERPRINT =
+  "15:3F:30:0D:12:CB:D6:8C:A2:2C:D6:C7:1C:32:41:41:C6:47:A2:4B:47:0C:BD:6C:3E:54:C3:FD:A6:E5:CD:54";
+const PARTNER_CERT_FINGERPRINT =
+  "25:C9:63:BC:E4:6F:15:A4:0B:2D:D6:34:88:6F:83:25:BA:D4:34:32:8F:8C:CC:A7:83:68:73:62:8E:C3:CF:D7";
 const ASSETLINKS = [
   {
     relation: ["delegate_permission/common.handle_all_urls"],
-    target: { namespace: "android_app", package_name: "com.burgonomics", sha256_cert_fingerprints: ["AA:BB"] },
+    target: {
+      namespace: "android_app",
+      package_name: "com.burgonomics",
+      sha256_cert_fingerprints: [CUSTOMER_CERT_FINGERPRINT],
+    },
   },
 ];
 
@@ -39,7 +48,7 @@ const PARTNER_ASSETLINKS = [
     target: {
       namespace: "android_app",
       package_name: "com.burgonomics.partner",
-      sha256_cert_fingerprints: ["BB:CC"],
+      sha256_cert_fingerprints: [PARTNER_CERT_FINGERPRINT],
     },
   },
 ];
@@ -87,6 +96,10 @@ function makeFixture({
   omitWellKnown = null,
   pbxproj = 'PRODUCT_BUNDLE_IDENTIFIER = com.burgonomics;\nCURRENT_PROJECT_VERSION = 1;\nPRODUCT_BUNDLE_IDENTIFIER = com.burgonomics;\n',
   applicationId = "com.burgonomics",
+  // "present" (default), "absent" (no platform dir at all), "missing-file"
+  // (platform dir exists, identity file does not) or "no-identifier".
+  ios = "present",
+  android = "present",
 } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "r18-hosting-"));
   const pub = path.join(root, publishDir);
@@ -112,18 +125,26 @@ function makeFixture({
   // The owning app root follows the publish dir, exactly like the real repo
   // (`burgonomics-foundation-core/dist/mobile` -> `burgonomics-foundation-core`).
   const appRoot = publishDir.split(/[\\/]/)[0] || "burgonomics-foundation-core";
-  const iosDir = path.join(root, appRoot, "ios", "App", "App.xcodeproj");
-  fs.mkdirSync(iosDir, { recursive: true });
-  fs.writeFileSync(
-    path.join(iosDir, "project.pbxproj"),
-    pbxproj,
-  );
-  const androidDir = path.join(root, appRoot, "android", "app");
-  fs.mkdirSync(androidDir, { recursive: true });
-  fs.writeFileSync(
-    path.join(androidDir, "build.gradle"),
-    `namespace = "${applicationId}"\napplicationId "${applicationId}"\n`,
-  );
+  if (ios !== "absent") {
+    const iosDir = path.join(root, appRoot, "ios", "App", "App.xcodeproj");
+    fs.mkdirSync(iosDir, { recursive: true });
+    if (ios === "present") fs.writeFileSync(path.join(iosDir, "project.pbxproj"), pbxproj);
+    else if (ios === "no-identifier")
+      fs.writeFileSync(path.join(iosDir, "project.pbxproj"), "CURRENT_PROJECT_VERSION = 1;\n");
+    // "missing-file": the project directory exists but project.pbxproj does not.
+  }
+  if (android !== "absent") {
+    const androidDir = path.join(root, appRoot, "android", "app");
+    fs.mkdirSync(androidDir, { recursive: true });
+    if (android === "present")
+      fs.writeFileSync(
+        path.join(androidDir, "build.gradle"),
+        `namespace = "${applicationId}"\napplicationId "${applicationId}"\n`,
+      );
+    else if (android === "no-identifier")
+      fs.writeFileSync(path.join(androidDir, "build.gradle"), 'namespace = "com.burgonomics"\n');
+    // "missing-file": the android/app directory exists but build.gradle does not.
+  }
 
   return { root, cleanup: () => fs.rmSync(root, { recursive: true, force: true }) };
 }
@@ -276,7 +297,7 @@ test("assetlinks package_name that does not match applicationId FAILs", () => {
     assetlinks: [
       {
         relation: ["delegate_permission/common.handle_all_urls"],
-        target: { namespace: "android_app", package_name: "com.someoneelse", sha256_cert_fingerprints: ["AA"] },
+        target: { namespace: "android_app", package_name: "com.someoneelse", sha256_cert_fingerprints: [CUSTOMER_CERT_FINGERPRINT] },
       },
     ],
   });
@@ -294,11 +315,11 @@ test("assetlinks listing both apps (customer + partner) PASSes for each site", (
     assetlinks: [
       {
         relation: ["delegate_permission/common.handle_all_urls"],
-        target: { namespace: "android_app", package_name: "com.burgonomics", sha256_cert_fingerprints: ["AA"] },
+        target: { namespace: "android_app", package_name: "com.burgonomics", sha256_cert_fingerprints: [CUSTOMER_CERT_FINGERPRINT] },
       },
       {
         relation: ["delegate_permission/common.handle_all_urls"],
-        target: { namespace: "android_app", package_name: "com.burgonomics.partner", sha256_cert_fingerprints: ["BB"] },
+        target: { namespace: "android_app", package_name: "com.burgonomics.partner", sha256_cert_fingerprints: [PARTNER_CERT_FINGERPRINT] },
       },
     ],
   });
@@ -634,6 +655,126 @@ test("extension ids do not have to be listed in the AASA (no false positive)", (
   try {
     const findings = validate({ repoRoot: fx.root });
     assert.deepEqual(levels(findings, "aasa-bundleid"), ["PASS"], render(findings));
+  } finally {
+    fx.cleanup();
+  }
+});
+
+/* ------------------------------------------------------------------ *
+ * Wave 27 R4#2: an existing native project without a readable
+ * identity file must FAIL, never SKIP to exit 0.
+ * ------------------------------------------------------------------ */
+
+test("REGRESSION: an existing iOS project without a readable bundle id FAILs instead of SKIPping", () => {
+  for (const mode of ["missing-file", "no-identifier"]) {
+    const fx = makeFixture({ ios: mode });
+    try {
+      const findings = validate({ repoRoot: fx.root });
+      const hit = findings.filter((f) => f.check === "aasa-bundleid");
+      assert.deepEqual(hit.map((f) => f.level), ["FAIL"], `${mode}\n${render(findings)}`);
+      assert.match(hit[0].detail, /project\.pbxproj/, hit[0].detail);
+      assert.match(hit[0].detail, /ios/, hit[0].detail);
+    } finally {
+      fx.cleanup();
+    }
+  }
+});
+
+test("REGRESSION: an existing Android project without a readable applicationId FAILs instead of SKIPping", () => {
+  for (const mode of ["missing-file", "no-identifier"]) {
+    const fx = makeFixture({ android: mode });
+    try {
+      const findings = validate({ repoRoot: fx.root });
+      const hit = findings.filter((f) => f.check === "assetlinks-package");
+      assert.deepEqual(hit.map((f) => f.level), ["FAIL"], `${mode}\n${render(findings)}`);
+      assert.match(hit[0].detail, /build\.gradle/, hit[0].detail);
+      assert.match(hit[0].detail, /android/, hit[0].detail);
+    } finally {
+      fx.cleanup();
+    }
+  }
+});
+
+test("an absent iOS/Android platform directory is the only identity SKIP", () => {
+  const fx = makeFixture({ ios: "absent", android: "absent" });
+  try {
+    const findings = validate({ repoRoot: fx.root });
+    assert.deepEqual(levels(findings, "aasa-bundleid"), ["SKIP"], render(findings));
+    assert.deepEqual(levels(findings, "assetlinks-package"), ["SKIP"], render(findings));
+    assert.match(findings.find((f) => f.check === "aasa-bundleid").detail, /platform absent/);
+    assert.match(findings.find((f) => f.check === "assetlinks-package").detail, /platform absent/);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+/* ------------------------------------------------------------------ *
+ * Wave 27 R4#3: assetlinks statements are allowlisted and complete.
+ * ------------------------------------------------------------------ */
+
+const statement = (packageName, { namespace = "android_app", relation = ["delegate_permission/common.handle_all_urls"], fingerprints = [CUSTOMER_CERT_FINGERPRINT] } = {}) => ({
+  relation,
+  target: { namespace, package_name: packageName, sha256_cert_fingerprints: fingerprints },
+});
+
+test("REGRESSION: a stray assetlinks package FAILs even when both shipped packages are valid", () => {
+  const fx = makeFixture({
+    assetlinks: [statement("com.burgonomics"), statement("com.burgonomics.partner", { fingerprints: [PARTNER_CERT_FINGERPRINT] }), statement("com.evil.example")],
+  });
+  try {
+    const findings = validate({ repoRoot: fx.root });
+    const hit = findings.filter((f) => f.check === "assetlinks-package");
+    assert.deepEqual(hit.map((f) => f.level), ["FAIL"], render(findings));
+    assert.match(hit[0].detail, /com\.evil\.example is not a shipped app package/);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("REGRESSION: an allowed package with an empty or malformed fingerprint FAILs", () => {
+  for (const fingerprints of [[], ["AA:BB"], ["zz".repeat(32)]]) {
+    const fx = makeFixture({ assetlinks: [statement("com.burgonomics", { fingerprints })] });
+    try {
+      const findings = validate({ repoRoot: fx.root });
+      const hit = findings.filter((f) => f.check === "assetlinks-package");
+      assert.deepEqual(hit.map((f) => f.level), ["FAIL"], `${JSON.stringify(fingerprints)}\n${render(findings)}`);
+      assert.match(hit[0].detail, /SHA-256 certificate fingerprint/);
+    } finally {
+      fx.cleanup();
+    }
+  }
+});
+
+test("REGRESSION: a non-android_app namespace or a missing handle_all_urls relation FAILs", () => {
+  for (const options of [
+    { namespace: "web" },
+    { relation: ["delegate_permission/common.get_login_creds"] },
+    { relation: [] },
+  ]) {
+    const fx = makeFixture({ assetlinks: [statement("com.burgonomics", options)] });
+    try {
+      const findings = validate({ repoRoot: fx.root });
+      const hit = findings.filter((f) => f.check === "assetlinks-package");
+      assert.deepEqual(hit.map((f) => f.level), ["FAIL"], `${JSON.stringify(options)}\n${render(findings)}`);
+    } finally {
+      fx.cleanup();
+    }
+  }
+});
+
+test("a healthy both-packages assetlinks PASSes, including plain 64-hex fingerprints", () => {
+  const fx = makeFixture({
+    assetlinks: [
+      statement("com.burgonomics", { fingerprints: [CUSTOMER_CERT_FINGERPRINT] }),
+      statement("com.burgonomics.partner", {
+        fingerprints: [PARTNER_CERT_FINGERPRINT.replaceAll(":", "")],
+      }),
+    ],
+  });
+  try {
+    const findings = validate({ repoRoot: fx.root });
+    assert.deepEqual(findings.filter((f) => f.level === "FAIL"), [], render(findings));
+    assert.deepEqual(levels(findings, "assetlinks-package"), ["PASS"], render(findings));
   } finally {
     fx.cleanup();
   }

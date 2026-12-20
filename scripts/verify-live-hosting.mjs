@@ -95,6 +95,24 @@ function detailAppIds(detail) {
   return ids;
 }
 
+/**
+ * Package names of the apps that intentionally share the Firebase Hosting
+ * origins, mirroring SHARED_HOST_APP_BUNDLE_IDS in
+ * scripts/validate-mobile-hosting.cjs. An assetlinks statement for any other
+ * package is stray and fails closed.
+ */
+export const SHARED_HOST_APP_PACKAGE_NAMES = ["com.burgonomics", "com.burgonomics.partner"];
+
+/**
+ * Canonical uppercase hex for a 32-byte SHA-256 certificate fingerprint.
+ * Android accepts the colon-separated byte form and a plain 64-hex string;
+ * anything else is not a fingerprint Google can match, so it returns undefined.
+ */
+export function normalizeSha256Fingerprint(value) {
+  const normalized = String(value ?? "").replace(/:/g, "").toUpperCase();
+  return /^[0-9A-F]{64}$/.test(normalized) ? normalized : undefined;
+}
+
 /** Every path on an AASA detail (`paths` or the component form). */
 function detailPaths(detail) {
   const paths = [];
@@ -372,36 +390,61 @@ function auditAssociation(site, path, { packageName, appIdSuffix }, problems) {
     problems.push(`${site.baseUrl}${path}: empty assetlinks array`);
     return;
   }
-  const entry = entries.find((candidate) => candidate?.target?.package_name === packageName);
-  if (!entry) {
+  const statements = entries.filter(
+    (candidate) =>
+      candidate &&
+      typeof candidate === "object" &&
+      candidate.target &&
+      typeof candidate.target.package_name === "string" &&
+      candidate.target.package_name,
+  );
+  if (statements.length === 0) {
     problems.push(`${site.baseUrl}${path}: no target for package ${packageName}`);
     return;
   }
-  // W25-R4-F03: a package name alone is not a verified Android App Link
-  // statement - the target namespace and the handle_all_urls relation must be
-  // right too, or Google never verifies the domain.
-  if (entry.target.namespace !== "android_app") {
-    problems.push(
-      `${site.baseUrl}${path}: target.namespace is ${entry.target.namespace ?? "(missing)"}, expected android_app`,
-    );
-  }
-  const relations = Array.isArray(entry.relation) ? entry.relation : [];
-  if (!relations.includes("delegate_permission/common.handle_all_urls")) {
-    problems.push(
-      `${site.baseUrl}${path}: relation does not include delegate_permission/common.handle_all_urls ` +
-        `(got: ${relations.join(", ") || "(none)"})`,
-    );
-  }
-  const fingerprints = Array.isArray(entry.target.sha256_cert_fingerprints)
-    ? entry.target.sha256_cert_fingerprints
-    : [];
-  if (fingerprints.length === 0) {
-    problems.push(`${site.baseUrl}${path}: no sha256_cert_fingerprints for ${packageName}`);
-  }
-  for (const fingerprint of fingerprints) {
-    if (!/^([0-9A-F]{2}:){31}[0-9A-F]{2}$/i.test(String(fingerprint))) {
-      problems.push(`${site.baseUrl}${path}: malformed certificate fingerprint ${String(fingerprint).slice(0, 24)}…`);
+  // Both apps share the hosting origins, so the shipped file lists BOTH
+  // packages. Nothing outside that set may appear, and every package that does
+  // appear must be a complete App Links statement: a package name alone is not a
+  // verified statement - the namespace, the handle_all_urls relation and at
+  // least one well-formed 32-byte certificate fingerprint must all be right, or
+  // Google never verifies the domain.
+  const allowedPackages = new Set([packageName, ...SHARED_HOST_APP_PACKAGE_NAMES]);
+  for (const entry of statements) {
+    const pkg = entry.target.package_name;
+    if (!allowedPackages.has(pkg)) {
+      problems.push(
+        `${site.baseUrl}${path}: stray assetlinks package ${pkg} (allowed: ${[...allowedPackages].join(", ")})`,
+      );
+      continue;
     }
+    if (entry.target.namespace !== "android_app") {
+      problems.push(
+        `${site.baseUrl}${path}: target.namespace is ${entry.target.namespace ?? "(missing)"}, expected android_app (${pkg})`,
+      );
+    }
+    const relations = Array.isArray(entry.relation) ? entry.relation : [];
+    if (!relations.includes("delegate_permission/common.handle_all_urls")) {
+      problems.push(
+        `${site.baseUrl}${path}: relation does not include delegate_permission/common.handle_all_urls ` +
+          `for ${pkg} (got: ${relations.join(", ") || "(none)"})`,
+      );
+    }
+    const fingerprints = Array.isArray(entry.target.sha256_cert_fingerprints)
+      ? entry.target.sha256_cert_fingerprints
+      : [];
+    if (!fingerprints.some((fingerprint) => normalizeSha256Fingerprint(fingerprint))) {
+      problems.push(`${site.baseUrl}${path}: no well-formed 32-byte SHA-256 certificate fingerprint for ${pkg}`);
+    }
+    for (const fingerprint of fingerprints) {
+      if (!normalizeSha256Fingerprint(fingerprint)) {
+        problems.push(
+          `${site.baseUrl}${path}: malformed certificate fingerprint for ${pkg} ${String(fingerprint).slice(0, 24)}…`,
+        );
+      }
+    }
+  }
+  if (!statements.some((entry) => entry.target.package_name === packageName)) {
+    problems.push(`${site.baseUrl}${path}: no target for package ${packageName}`);
   }
 }
 
