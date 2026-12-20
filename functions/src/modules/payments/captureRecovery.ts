@@ -195,14 +195,24 @@ async function readScanPage(state: string, _nowMs: number): Promise<ScannedPage 
 const PENDING_FOLLOWUP_LANE = "pending_followups";
 
 /**
- * Reads ONE keyset page of pending alert cases (same shape as `readScanPage`).
+ * Reads ONE keyset page of unfinished alert cases (same shape as `readScanPage`).
  *
  * Same contract as `readScanPage`, for the `unmatched_payments` follow-up lane:
- * `where(alertDelivery.state == pending).orderBy(documentId()).startAfter(id)`.
- * Without paging, the first `CAPTURE_RECOVERY_SCAN_LIMIT` pending rows were
+ * `where(alertDelivery.state in [pending, sending]).orderBy(documentId()).startAfter(id)`.
+ * Without paging, the first `CAPTURE_RECOVERY_SCAN_LIMIT` unfinished rows were
  * re-read every tick, so a page full of permanently pending cases (backing off,
  * or a broken channel) starved every later follow-up forever. Keyset paging
  * advances past them; a short page resets the cursor for the next tick.
+ *
+ * W28-R6 (P3): `sending` is part of the lane because a crash/kill between the
+ * claim (`state: "sending"` + lease) and the delivery record leaves the
+ * follow-up stranded in `sending` for ever: the order already left every
+ * recovery lane and nothing else ever re-reads it. The follow-up loop skips a
+ * `sending` row whose lease is still LIVE (a sender may be in flight) and hands
+ * an expired/missing lease to `deliverRecoveredConfirmedAlert`, whose claim
+ * already treats an expired lease as reclaimable; a transport failure there
+ * requeues `pending` exactly as before.
+ *
  * Returns null on a read failure (permanent faults are alarmed once per lane,
  * transient ones are log-only); the caller skips this tick.
  */
@@ -211,7 +221,7 @@ async function readPendingFollowUpPage(): Promise<ScannedPage | null> {
   try {
     let query = db
       .collection("unmatched_payments")
-      .where("alertDelivery.state", "==", "pending")
+      .where("alertDelivery.state", "in", ["pending", "sending"])
       .orderBy(FieldPath.documentId());
 
     if (lastId) query = query.startAfter(lastId);
@@ -2235,6 +2245,10 @@ export async function recoverStuckCaptureFulfilments(
       const delivery = deliveryOf(caseData);
       if (delivery.alertKind !== "recovered_confirmed" && delivery.alertKind !== "recovered_compensated") continue;
       if (caseData.status !== "needs_review") continue;
+      // A LIVE `sending` lease means another sender may be in flight RIGHT NOW:
+      // never send a duplicate. An expired/missing lease is a crashed claim and
+      // is handed to `deliverRecoveredConfirmedAlert`, which reclaims it.
+      if (delivery.state === "sending" && Number(delivery.leaseUntilMs) > nowMs) continue;
       if (Number(delivery.nextAttemptAtMs) > nowMs) {
         stats.escalationPending += 1;
         continue;

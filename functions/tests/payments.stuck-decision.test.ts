@@ -102,12 +102,19 @@ const { mockDb, docs, writeLog, control, snapshots, readCalls } = vi.hoisted(() 
       : path.split(".").reduce((o, k) => (o == null ? undefined : o[k]), obj);
 
   const collectionMock = (colName: string) => {
-    const filters: Array<{ field: string; value: any }> = [];
+    const filters: Array<{ field: string; op: string; value: any }> = [];
     let limitN: number | null = null;
     let afterId: string | null = null;
+    const matchesFilter = (d: any, f: { field: string; op: string; value: any }) => {
+      const actual = getByPath(d, f.field);
+      // Firestore `in` is a disjunction of equality filters; everything else the
+      // recovery code uses is plain equality.
+      if (f.op === "in") return Array.isArray(f.value) && f.value.includes(actual);
+      return actual === f.value;
+    };
     const q: any = {
-      where: (field: string, _op: string, value: any) => {
-        filters.push({ field, value });
+      where: (field: string, op: string, value: any) => {
+        filters.push({ field, op, value });
         return q;
       },
       orderBy: (field: any) => {
@@ -126,7 +133,7 @@ const { mockDb, docs, writeLog, control, snapshots, readCalls } = vi.hoisted(() 
       get: async () => {
         const all = [...docs.entries()]
           .filter(([p]) => p.startsWith(`${colName}/`))
-          .filter(([, d]) => filters.every((f) => getByPath(d, f.field) === f.value))
+          .filter(([, d]) => filters.every((f) => matchesFilter(d, f)))
           .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
           .map(([p, d]) => {
             const id = p.slice(colName.length + 1);
@@ -280,6 +287,7 @@ import {
 import {
   recoverStuckCaptureFulfilments,
   CAPTURE_STALL_ESCALATE_AFTER_MS,
+  alertRetryDelayMs,
 } from "../src/modules/payments/captureRecovery";
 import { CAPTURE_RECOVERY_AFTER_MS } from "../src/modules/payments/captureFulfillment";
 import { config } from "../src/config/env";
@@ -1390,5 +1398,121 @@ describe("a FAILED guard read never becomes an absent document", () => {
     expect(stats.skipped).toBe(1);
     expect(orderOf("ord_readcase").status.code).not.toBe("CONFIRMED");
     expect(snapshotById("err_capture_guard_unreadable_ord_readcase")).toBeUndefined();
+  });
+});
+
+// ===========================================================================
+// W28-R6 (P3) — a follow-up stranded in `sending` must never be lost.
+//
+// The claim (`state: "sending"` + lease) and the delivery record are two
+// separate writes. A crash in between left the case in `sending` for ever: the
+// order already left every recovery lane and the follow-up scan only asked for
+// `pending`. The scan now includes `sending`, skips a LIVE lease (no duplicate
+// send) and reclaims an expired one through the same checked claim.
+// ===========================================================================
+describe("a stranded `sending` follow-up is recovered, never lost", () => {
+  function seedStrandedFollowUp(paymentId: string, delivery: Record<string, any>) {
+    docs.set(`unmatched_payments/ump_gate_${paymentId}`, {
+      orderId: `ord_${paymentId}`,
+      razorpayPaymentId: paymentId,
+      status: "needs_review",
+      reason: "capture_decision_stuck",
+      staffAction: "confirm_or_refund_manually",
+      recovered: { atMs: Date.now() - 60_000, outcome: "confirmed" },
+      alertDelivery: {
+        attempts: 1,
+        nextAttemptAtMs: 0,
+        lastError: null,
+        ...delivery,
+      },
+    });
+  }
+
+  it("a crash after the claim (expired lease, no result) sends exactly ONE follow-up and records it delivered", async () => {
+    seedStrandedFollowUp("pay_stranded", {
+      state: "sending",
+      alertKind: "recovered_confirmed",
+      leaseUntilMs: Date.now() - 60_000,
+    });
+    const alerts = await installRealAlerts("ok");
+    try {
+      const stats = await recoverStuckCaptureFulfilments();
+
+      expect(alerts.sends).toHaveLength(1);
+      expect(alerts.sends[0].text).toContain("RECOVERED AUTOMATICALLY");
+      expect(alerts.sends[0].text.toLowerCase()).toContain("do not refund");
+      const staffCase = caseOf("pay_stranded");
+      expect(staffCase.alertDelivery.state).toBe("delivered");
+      expect(staffCase.alertDelivery.alertKind).toBe("recovered_confirmed");
+      expect(staffCase.alertDelivery.leaseUntilMs).toBe(0);
+      expect(stats.escalated).toBe(1);
+    } finally {
+      alerts.restore();
+    }
+  });
+
+  it("a `sending` follow-up with a LIVE lease is skipped: zero duplicate sends", async () => {
+    seedStrandedFollowUp("pay_live", {
+      state: "sending",
+      alertKind: "recovered_confirmed",
+      leaseUntilMs: Date.now() + 300_000,
+    });
+    const alerts = await installRealAlerts("ok");
+    try {
+      const stats = await recoverStuckCaptureFulfilments();
+
+      expect(alerts.sends).toHaveLength(0);
+      expect(stats.escalated).toBe(0);
+      // Untouched: the in-flight sender owns the record.
+      expect(caseOf("pay_live").alertDelivery).toMatchObject({
+        state: "sending",
+        attempts: 1,
+      });
+    } finally {
+      alerts.restore();
+    }
+  });
+
+  it("a failed re-send of a stranded follow-up is requeued pending and retried to delivery", async () => {
+    seedStrandedFollowUp("pay_retry", {
+      state: "sending",
+      alertKind: "recovered_confirmed",
+      leaseUntilMs: Date.now() - 60_000,
+    });
+    const alerts = await installRealAlerts("ok");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        throw new Error("transport down");
+      })
+    );
+    try {
+      const stats = await recoverStuckCaptureFulfilments();
+
+      const requeued = caseOf("pay_retry");
+      expect(requeued.alertDelivery.state).toBe("pending");
+      expect(requeued.alertDelivery.attempts).toBe(2);
+      expect(requeued.alertDelivery.lastError).toContain("slack_transport");
+      expect(requeued.alertDelivery.leaseUntilMs).toBe(0);
+      expect(requeued.alertDelivery.nextAttemptAtMs).toBeGreaterThan(Date.now());
+      expect(stats.escalationPending).toBe(1);
+      expect(alerts.sends).toHaveLength(0);
+
+      // The channel comes back: the backoff expires and the retry lands.
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (_url: any, options: any) => {
+          alerts.sends.push({ text: JSON.parse(options.body).text });
+          return { ok: true, status: 200 };
+        })
+      );
+      vi.advanceTimersByTime(alertRetryDelayMs(2) + 1);
+      await recoverStuckCaptureFulfilments();
+
+      expect(alerts.sends).toHaveLength(1);
+      expect(caseOf("pay_retry").alertDelivery.state).toBe("delivered");
+    } finally {
+      alerts.restore();
+    }
   });
 });
