@@ -2516,6 +2516,80 @@ test("REGRESSION: a zero-cross-contamination guarantee in the spec fails", () =>
   assert.match(stale, CROSS_CONTAMINATION_BAN);
 });
 
+// --- shipped item-modifier flow (W28-R7-F4) ---------------------------------
+
+/**
+ * W28-R7-F4: the architecture overview and the UI/UX spec still said the
+ * Customer app has "No Item Modifiers"/"No Item-Level Modifier
+ * Customization", while the app ships `ProductCustomizerModal` +
+ * `ModifierGroupSelector`, wired at `menu.index.tsx`, `search.tsx` and the
+ * product route. The shipped flow is one-tap add, with the customizer opening
+ * only when the product declares modifier groups. A historical remark may keep
+ * the old wording only when it is labelled as such.
+ */
+const ITEM_MODIFIER_CLAIM = /no\s+item(?:[-\s]+level)?\s+modifiers?\b/i;
+const ITEM_MODIFIER_HISTORICAL =
+  /\b(?:historical|older|legacy|retired|superseded|stale|obsolete|no longer|not current|used to)\b/i;
+
+function itemModifierClaimProblems(name, text) {
+  const problems = [];
+  text.split(/\r?\n/).forEach((line, index) => {
+    if (!ITEM_MODIFIER_CLAIM.test(line)) return;
+    if (ITEM_MODIFIER_HISTORICAL.test(line)) return;
+    problems.push(`${name}:${index + 1} claims the app has no item-level modifiers: ${line.trim().slice(0, 140)}`);
+  });
+  return problems;
+}
+
+/**
+ * Live architecture/reference docs. Stage contracts are dated build records and
+ * client-handover copy is policed by its own honesty guard, so neither is
+ * scanned here.
+ */
+function modifierFlowDocs(root) {
+  const files = shippedMarkdown(root).filter((rel) => !rel.startsWith("_archive/"));
+  for (const rel of ["functions/README.md", "functions/AGENTS.md"]) {
+    if (existsSync(path.join(root, rel))) files.push(rel);
+  }
+  const configDir = path.join(root, "_config");
+  if (existsSync(configDir)) {
+    for (const entry of readdirSync(configDir, { withFileTypes: true })) {
+      if (entry.isFile() && entry.name.endsWith(".md")) files.push(`_config/${entry.name}`);
+    }
+  }
+  return [...new Set(files)].sort();
+}
+
+test("live docs describe the shipped modifier flow, never 'no item modifiers'", () => {
+  const docs = modifierFlowDocs(ROOT);
+  assert.ok(docs.includes("_config/architecture_overview.md"), "the architecture overview must be scanned");
+  assert.ok(docs.includes("references/ui_ux_spec.md"), "the UI/UX spec must be scanned");
+  const problems = docs.flatMap((rel) =>
+    itemModifierClaimProblems(rel, readFileSync(path.join(ROOT, rel), "utf8")),
+  );
+  assert.deepEqual(problems, [], problems.join("\n"));
+
+  const spec = readFileSync(path.join(ROOT, "references/ui_ux_spec.md"), "utf8");
+  assert.match(spec, /ProductCustomizerModal/, "the spec must name the shipped customizer");
+  assert.match(spec, /modifier groups/i, "the spec must state the product-declared modifier groups");
+});
+
+test("REGRESSION: an unqualified 'no item modifiers' claim fails; a historical note does not", () => {
+  assert.equal(itemModifierClaimProblems("fixture.md", "- 1-Tap Quick Add (No Item Modifiers)").length, 1);
+  assert.equal(
+    itemModifierClaimProblems("fixture.md", "- **No Item-Level Modifier Customization**: every item is pre-configured.")
+      .length,
+    1,
+  );
+  assert.deepEqual(
+    itemModifierClaimProblems(
+      "fixture.md",
+      "> Historical (older spec): 'no item-level modifiers' — the shipped app opens the customizer for declared groups.",
+    ),
+    [],
+  );
+});
+
 // --- stage contracts name retired capabilities as retired (W7-R7-F4) --------
 
 /**

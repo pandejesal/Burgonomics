@@ -1,6 +1,6 @@
 # Stage 08: Menu Management, Combos & Petpooja Catalog Sync
 
-> **Layer 2 Stage Contract**: Category hierarchies, pre-made items & combos (no item modifiers), Petpooja menu ingestion, branch-level and brand-wide combo creation, and instant 86ing.
+> **Layer 2 Stage Contract**: Category hierarchies, pre-made items & combos (customizer opens only for product-declared modifier groups), Petpooja menu ingestion, branch-level and brand-wide combo creation, and instant 86ing.
 
 > Read the approved launch overlay in section 5 before executing this historical
 > contract. Backend paths below may predate the current `modules/petpooja/`

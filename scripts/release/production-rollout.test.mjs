@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { auditEnvSwapState, auditProductionRollout, parseEnvText } from "./production-rollout.mjs";
@@ -31,12 +31,14 @@ function makeValidFixture() {
     path.join(root, "functions/.env.burgonomics-prod"),
     [
       "BURGONOMICS_ENV=production",
+      "BRANCH_SECRETS_STRICT=true",
       "PETPOOJA_ONLY=false",
       "RAZORPAY_KEY_ID=rzp_live_TestKey123456",
       "RAZORPAY_KEY_SECRET=live-secret-value",
       "RAZORPAY_WEBHOOK_SECRET=live-webhook-secret",
       "OTP_HMAC_SECRET=0123456789abcdef0123456789abcdef",
       "PETPOOJA_ENABLED=true",
+      "PETPOOJA_STOCK_PUSH_ENABLED=false",
       "PETPOOJA_APP_KEY=app-key",
       "PETPOOJA_APP_SECRET=app-secret",
       "PETPOOJA_ACCESS_TOKEN=access-token",
@@ -319,6 +321,96 @@ test("a clean checkout has no env-swap problems", () => {
     const result = auditEnvSwapState(root);
     assert.deepEqual(result.problems, []);
     assert.equal(result.ok, true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function rewriteServerEnv(root, mutate) {
+  const envPath = path.join(root, "functions/.env.burgonomics-prod");
+  writeFileSync(envPath, mutate(readFileSync(envPath, "utf8")));
+}
+
+test("REGRESSION: BRANCH_SECRETS_STRICT must be true/1 in production (runtimeGuard refuses the boot)", () => {
+  // runtimeGuard.ts:24-34 reads the trimmed/lowercased flag and accepts
+  // true|1; production without it throws before any request is served.
+  for (const value of [null, "false", "0", "yes"]) {
+    const root = makeValidFixture();
+    try {
+      rewriteServerEnv(root, (text) => {
+        const kept = text
+          .split("\n")
+          .filter((line) => !line.startsWith("BRANCH_SECRETS_STRICT="));
+        if (value !== null) kept.push(`BRANCH_SECRETS_STRICT=${value}`);
+        return kept.join("\n");
+      });
+      const result = auditProductionRollout(root);
+      assert.equal(result.ok, false, `${value} must fail the preflight`);
+      assert.ok(
+        result.problems.some((p) => p.includes("BRANCH_SECRETS_STRICT")),
+        `${value}: ${result.problems.join("\n")}`,
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  // The numeric spelling is accepted by runtimeGuard too.
+  const root = makeValidFixture();
+  try {
+    rewriteServerEnv(root, (text) => text.replace("BRANCH_SECRETS_STRICT=true", "BRANCH_SECRETS_STRICT=1"));
+    const result = auditProductionRollout(root);
+    assert.deepEqual(result.problems, []);
+    assert.equal(result.ok, true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("REGRESSION: an enabled stock push without PETPOOJA_STOCK_URL fails the preflight", () => {
+  // env.ts:917-931 refuses the boot when the outbound stock push is enabled and
+  // the stock URL is unset.
+  const root = makeValidFixture();
+  try {
+    rewriteServerEnv(root, (text) => text.replace("PETPOOJA_STOCK_PUSH_ENABLED=false", "PETPOOJA_STOCK_PUSH_ENABLED=true"));
+    const result = auditProductionRollout(root);
+    assert.equal(result.ok, false);
+    assert.ok(
+      result.problems.some((p) => p.includes("PETPOOJA_STOCK_URL")),
+      result.problems.join("\n"),
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("an enabled stock push with a live https URL passes; a sandbox or http URL fails", () => {
+  const root = makeValidFixture();
+  try {
+    rewriteServerEnv(root, (text) =>
+      `${text.replace("PETPOOJA_STOCK_PUSH_ENABLED=false", "PETPOOJA_STOCK_PUSH_ENABLED=true")}\nPETPOOJA_STOCK_URL=https://pponlineordercb.petpooja.com/update_item_stock\n`,
+    );
+    assert.deepEqual(auditProductionRollout(root).problems, []);
+
+    rewriteServerEnv(root, (text) =>
+      text.replace(
+        "PETPOOJA_STOCK_URL=https://pponlineordercb.petpooja.com/update_item_stock",
+        "PETPOOJA_STOCK_URL=https://qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com/V1/update_item_stock",
+      ),
+    );
+    assert.ok(
+      auditProductionRollout(root).problems.some((p) => p.includes("PETPOOJA_STOCK_URL") && p.includes("staging/sandbox")),
+    );
+
+    rewriteServerEnv(root, (text) =>
+      text.replace(
+        "PETPOOJA_STOCK_URL=https://qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com/V1/update_item_stock",
+        "PETPOOJA_STOCK_URL=http://pponlineordercb.petpooja.com/update_item_stock",
+      ),
+    );
+    assert.ok(
+      auditProductionRollout(root).problems.some((p) => p.includes("PETPOOJA_STOCK_URL") && p.includes("https")),
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

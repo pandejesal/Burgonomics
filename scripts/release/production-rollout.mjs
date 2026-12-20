@@ -112,6 +112,19 @@ function checkServerEnv(problems, env) {
     problems.push("functions/.env.burgonomics-prod OTP_HMAC_SECRET is missing or too short");
   }
 
+  // Boot-fatal runtime contract (functions/src/config/runtimeGuard.ts): in
+  // production a process without BRANCH_SECRETS_STRICT refuses to boot, because
+  // a Petpooja outlet must never be bound from the legacy, formerly
+  // staff-writable branches.petpoojaStoreId document. The CI deploy workflow
+  // writes the flag unconditionally; a hand-built profile must carry it too.
+  // runtimeGuard accepts the trimmed/lowercased spellings true|1.
+  const branchSecretsStrict = (env.BRANCH_SECRETS_STRICT ?? "").trim().toLowerCase();
+  if (branchSecretsStrict !== "true" && branchSecretsStrict !== "1") {
+    problems.push(
+      "functions/.env.burgonomics-prod BRANCH_SECRETS_STRICT must be true (or 1) in production; runtimeGuard refuses to boot otherwise. Run the branch-secrets backfill, confirm zero planned, then set it",
+    );
+  }
+
   if ((env.PETPOOJA_ENABLED ?? "").trim().toLowerCase() !== "true") {
     problems.push("functions/.env.burgonomics-prod PETPOOJA_ENABLED must be true for the live bridge");
   }
@@ -132,6 +145,36 @@ function checkServerEnv(problems, env) {
     }
     if (host.includes("execute-api") || host.includes("amazonaws.com")) {
       problems.push(`functions/.env.burgonomics-prod ${name} still points at a staging/sandbox host`);
+    }
+  }
+
+  // functions/src/config/env.ts requires PETPOOJA_STOCK_URL only when the
+  // outbound stock push is explicitly enabled; by default the push is
+  // vendor-managed and an empty URL is a valid configuration. Match that
+  // contract: an enabled push must carry a live https URL under the same
+  // dev-host checks as the other Petpooja endpoints, or the deployed function
+  // refuses its boot instead of failing per toggle.
+  const stockPush = (env.PETPOOJA_STOCK_PUSH_ENABLED ?? "").trim().toLowerCase();
+  if (stockPush === "true" || stockPush === "1") {
+    const stockUrl = (env.PETPOOJA_STOCK_URL ?? "").trim();
+    if (!stockUrl) {
+      problems.push(
+        "functions/.env.burgonomics-prod PETPOOJA_STOCK_PUSH_ENABLED is enabled but PETPOOJA_STOCK_URL is missing",
+      );
+    } else {
+      let stockHost = "";
+      try {
+        const url = new URL(stockUrl);
+        stockHost = url.hostname;
+        if (url.protocol !== "https:") {
+          problems.push("functions/.env.burgonomics-prod PETPOOJA_STOCK_URL must use https");
+        }
+      } catch {
+        problems.push("functions/.env.burgonomics-prod PETPOOJA_STOCK_URL must be a valid live URL");
+      }
+      if (stockHost.includes("execute-api") || stockHost.includes("amazonaws.com")) {
+        problems.push("functions/.env.burgonomics-prod PETPOOJA_STOCK_URL still points at a staging/sandbox host");
+      }
     }
   }
 }

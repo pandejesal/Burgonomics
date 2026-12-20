@@ -10,7 +10,7 @@
 ```mermaid
 flowchart TD
     subgraph Clients["Native Mobile Clients (Capacitor iOS & Android)"]
-        CA["Customer App (burgonomics-foundation-core)\n- La Pino'z 3-Way Fulfillment (Delivery, Takeaway, Dine-In)\n- 1-Tap Quick Add (No Item Modifiers)\n- Floating Mini-Cart & Single-Page Checkout\n- Live Animated Order Tracker & Ticket Raiser"]
+        CA["Customer App (burgonomics-foundation-core)\n- La Pino'z 3-Way Fulfillment (Delivery, Takeaway, Dine-In)\n- 1-Tap Quick Add (Customizer Opens Only for Declared Modifier Groups)\n- Floating Mini-Cart & Single-Page Checkout\n- Live Animated Order Tracker & Ticket Raiser"]
         PA["Partner POS & Admin App (burgonomics-partner)\n- Live KOT Stream & Outlet Operations\n- Rider Dispatch Screen (Borzo / Shadowfax / in-house)\n- Branch-Specific Combo/Offer Creator\n- 3-Tier Ticket Escalator (Brand / Support / Dev)"]
     end
 

@@ -222,7 +222,7 @@ npm run build --prefix functions
   - FCM recipient ownership: `npx vitest run tests/fcm.recipient-ownership.test.ts tests/tickets.notify.test.ts` (35 passed).
   - Teardown binding: `npx vitest run tests/dispatch.teardown-binding.test.ts` (7 passed; red: 6 failed / 1 passed).
   - Petpooja reference truth: `npx vitest run tests/petpooja.evidence-truth.test.ts` (7 passed).
-  - Mobile hosting preflight: `node scripts/validate-mobile-hosting.test.cjs` (22/22 passed).
+  - Mobile hosting preflight: `node scripts/validate-mobile-hosting.test.cjs` (the suite is the authority on its count; it grows each wave).
 
 ### Customer App (`burgonomics-foundation-core/`)
 ```bash

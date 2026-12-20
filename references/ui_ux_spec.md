@@ -32,7 +32,7 @@ The application serves three distinct fulfillment modes:
 3. **🍽️ Dine-In**: Frictionless in-store ordering with zero table selection complexity, routing orders directly to the store POS/KOT with an in-store order token.
 
 ### 🔒 Core Architectural & Backend Principles
-- **No Item-Level Modifier Customization**: All burgers, sides, and beverages are pre-configured. Combos and special promotional bundles originate directly from **Petpooja POS** or are created via the **Burgonomics Partner app** (Branch Owner = branch-specific; Brand Owner/Support/Dev = brand-wide). Clicking "ADD +" immediately adds the item with 1-tap speed.
+- **Modifier Customization Is Product-Declared**: Pre-configured burgers, sides and beverages add in one tap ("ADD +"). When a product declares modifier groups, that tap opens the product customizer (`ProductCustomizerModal` + `ModifierGroupSelector`) instead of adding silently. Combos and special promotional bundles originate directly from **Petpooja POS** or are created via the **Burgonomics Partner app** (Branch Owner = branch-specific; Brand Owner/Support/Dev = brand-wide).
 - **Single Source of Truth**: Single Firestore database (`orders`, `branches`, `products`, `users`, `support_tickets`, `coupons`).
 - **Petpooja POS Bridge**: Hourly menu sync, authoritative MRP at checkout, order push upon verified payment.
 - **FCM Push Notifications**: Customer order updates go to the signed-in user's registered device tokens (multicast); staff POS alerts use the server-published branch topics `branch_<id>_orders` / `branch_<id>_tickets` (see `push_notifications.md`).
@@ -233,7 +233,7 @@ Focus visibility is un-gated: `*:focus-visible` renders a 2px outline + 2px offs
   - Address entry must expose a persistent Save action outside scrolling fields, with safe-area padding. Viewport-fixed address controls and dialogs must be portaled outside transformed route-transition ancestors; submission must still target the correct form and retain delivery-pin validation.
 - **Product Card Layout (`MenuProductCard.tsx`)**:
   - Clean two-column card: Left side contains Veg badge, product title, item description, and price; Right side contains rounded food photo (`110px x 110px`) with `"ADD +"` button overlapping the bottom of the image.
-  - Direct 1-tap add (No complex customization sheet; items are pre-configured Petpooja products and partner-created combos).
+  - Direct 1-tap add; the customizer opens only when the product declares modifier groups (items without groups are pre-configured Petpooja products and partner-created combos).
 
 ---
 
