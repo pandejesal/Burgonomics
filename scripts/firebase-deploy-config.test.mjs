@@ -1158,6 +1158,94 @@ test("REGRESSION: a current Porter/Route/loyalty claim fails the retirement guar
 });
 
 /**
+ * W30-R7-2: the shipped customer typography is the styles.css role mapping:
+ * `--font-sans: Inter` (body/labels/buttons/prices), `--font-display: Montserrat`
+ * (every heading, weight 700) and `--font-brand: MonstroSolid` (the wordmark
+ * only, `.type-brand-heading`/`.brand-wordmark`). The design docs still said
+ * MonstroSolid carried headings and Montserrat was the UI face.
+ */
+function monstroSolidClaimProblems(name, text) {
+  const problems = [];
+  text.split(/\r?\n/).forEach((line, index) => {
+    if (!/MonstroSolid/i.test(line)) return;
+    // Naming the wordmark (or its classes) is the only honest use; preserving
+    // the MonstroSolid font asset is a licence statement, not a role claim.
+    if (/\bwordmark\b|\bbrand mark\b|type-brand-heading|brand-wordmark|MonstroSolid\s+(?:font\s+)?assets?/i.test(line)) return;
+    problems.push(`${name}:${index + 1} assigns MonstroSolid beyond the wordmark: ${line.trim().slice(0, 160)}`);
+  });
+  return problems;
+}
+
+function fontVariableMappingProblems(name, text) {
+  const problems = [];
+  text.split(/\r?\n/).forEach((line, index) => {
+    // Judge each semicolon-separated clause: a correct mapping in the previous
+    // clause must not hide (or trip) the next one.
+    for (const clause of line.split(";")) {
+      const wrongDisplay = /--font-display[^\n]{0,40}MonstroSolid|MonstroSolid[^\n]{0,40}--font-display/i.test(clause);
+      const wrongSans = /--font-sans[^\n]{0,40}Montserrat|Montserrat[^\n]{0,40}--font-sans/i.test(clause);
+      if (!wrongDisplay && !wrongSans) continue;
+      problems.push(`${name}:${index + 1} maps a font variable to the wrong face: ${clause.trim().slice(0, 160)}`);
+    }
+  });
+  return problems;
+}
+
+test("design docs state the shipped customer typography roles", () => {
+  const styles = readFileSync(path.join(ROOT, "burgonomics-foundation-core/src/styles.css"), "utf8");
+  // The docs must describe the mapping the stylesheet actually ships.
+  assert.match(styles, /--font-sans:\s*"Inter"/);
+  assert.match(styles, /--font-display:\s*"Montserrat"/);
+  assert.match(styles, /--font-brand:\s*"MonstroSolid"/);
+  const brandUsers = [...styles.matchAll(/^\.type-[\w-]+[^{]*\{[^}]*var\(--font-brand\)/gm)].map(
+    (match) => match[0].split("{")[0].trim(),
+  );
+  assert.deepEqual(brandUsers, [".type-brand-heading"], "only the wordmark class may use --font-brand");
+
+  // The role split itself: every heading role is Montserrat 700; body, labels,
+  // buttons, captions and prices are Inter.
+  const cssBlock = (cls) => new RegExp(`\\.${cls}\\s*\\{[^}]*\\}`, "s").exec(styles)?.[0] ?? "";
+  for (const cls of [
+    "type-hero",
+    "type-display",
+    "type-display-large",
+    "type-display-medium",
+    "type-headline-large",
+    "type-headline-medium",
+    "type-title-large",
+    "type-title",
+    "type-title-medium",
+    "type-subheading",
+  ]) {
+    assert.match(cssBlock(cls), /font-family:\s*var\(--font-display\)/, `.${cls} must use Montserrat`);
+    assert.match(cssBlock(cls), /font-weight:\s*700/, `.${cls} must be weight 700`);
+  }
+  for (const cls of ["type-body-large", "type-body", "type-label-large", "type-caption", "type-button", "type-price"]) {
+    assert.match(cssBlock(cls), /font-family:\s*var\(--font-sans\)/, `.${cls} must use Inter`);
+  }
+  assert.match(cssBlock("type-brand-heading"), /font-weight:\s*400/, "the wordmark is a single 400-weight face");
+
+  for (const doc of ["_config/design_system.md", "references/ui_ux_spec.md"]) {
+    const text = readFileSync(path.join(ROOT, doc), "utf8");
+    assert.deepEqual(monstroSolidClaimProblems(doc, text), [], monstroSolidClaimProblems(doc, text).join("\n"));
+    assert.deepEqual(fontVariableMappingProblems(doc, text), [], fontVariableMappingProblems(doc, text).join("\n"));
+    assert.match(text, /Montserrat/, `${doc} must name Montserrat for heading roles`);
+    assert.match(text, /\b700\b/, `${doc} must state the 700 heading weight`);
+    assert.match(text, /Inter/, `${doc} must name Inter for body/UI text`);
+  }
+
+  // Non-vacuity: the stale claims fail, the shipped mapping passes.
+  assert.equal(monstroSolidClaimProblems("fixture.md", "MonstroSolid for brand/page/section headings.").length, 1);
+  assert.deepEqual(monstroSolidClaimProblems("fixture.md", "MonstroSolid is the BURGONOMICS wordmark only."), []);
+  assert.equal(fontVariableMappingProblems("fixture.md", "Display face: MonstroSolid (`--font-display`).").length, 1);
+  assert.equal(fontVariableMappingProblems("fixture.md", "UI face: Montserrat (`--font-sans`).").length, 1);
+  assert.deepEqual(
+    fontVariableMappingProblems("fixture.md", "Heading face: Montserrat (`--font-display`); UI face: Inter (`--font-sans`)."),
+    [],
+  );
+});
+
+/**
  * W5-R7-F11 / W6-R7-F5: the entrypoint docs used absolute
  * `file:///c:/Users/operator/...` links (broken for every other operator and the
  * Git host). Every markdown link in the entrypoint set must be relative to its
@@ -1823,6 +1911,29 @@ test("every repo path the owner-info doc names resolves on disk", () => {
   assert.doesNotMatch(text, /functions\/src\/modules\/pricing\//, "the phantom pricing directory is back");
 });
 
+/**
+ * W30-R7-3: B2 asked the owner to fill in `GET /v1/support/channels`, a route
+ * that never existed (the customer channels are built locally from APP
+ * constants; supportService documents the /v1/support/* calls as DEAD). Any
+ * mention of that route must say it does not exist.
+ */
+test("the owner-info doc asks for the real support values, not a phantom route", () => {
+  const text = readFileSync(path.join(ROOT, OWNER_INFO_DOC), "utf8");
+  text.split(/\r?\n/).forEach((line, index) => {
+    if (!/v1\/support\/channels/.test(line)) return;
+    assert.match(
+      line,
+      /\b(?:no|not|never|dead|does not exist|never existed)\b/i,
+      `${OWNER_INFO_DOC}:${index + 1} presents the phantom channels route as live: ${line.trim().slice(0, 160)}`,
+    );
+  });
+  assert.match(
+    text,
+    /src\/features\/support\/data\/channels\.ts/,
+    "the owner ask must name the real local channel source",
+  );
+});
+
 test("REGRESSION: a phantom functions path in the owner-info doc fails", () => {
   const stale = "`functions/src/scripts/seed.ts`, `functions/src/modules/pricing/`, `src/routes/about.tsx`";
   const problems = ownerInfoPathProblems(stale, ROOT);
@@ -1832,6 +1943,62 @@ test("REGRESSION: a phantom functions path in the owner-info doc fails", () => {
     ownerInfoPathProblems("`src/routes/about.tsx`", ROOT).length,
     0,
     "an app-relative path must resolve against the customer app",
+  );
+});
+
+/**
+ * W30-R7-6: the resolved-issues register cited two paths that never existed
+ * (`burgonomics-foundation-core/src/core/integrations/razorpay` and
+ * `functions/src/core/utils/geo.utils.ts`). The Razorpay adapter ships at
+ * `src/features/payments/adapters/razorpayAdapter.ts` and the serviceability
+ * check lives in `functions/src/core/geo.ts`. Every backticked file token in the
+ * register must resolve; tokens carrying a date stamp are deploy artifacts of a
+ * dated record, not current paths.
+ */
+const KNOWN_ISSUES_DOC = "references/known_issues.md";
+const KNOWN_ISSUES_PATH = /`([^`\s]*\/[^`\s]*\.(?:ts|tsx|mjs|cjs|js|md|json|example))`/g;
+const DATED_ARTIFACT = /\d{8}/;
+
+function knownIssuesPathProblems(text, root) {
+  const problems = [];
+  for (const match of text.matchAll(KNOWN_ISSUES_PATH)) {
+    const token = match[1].replace(/[#:].*$/, "");
+    if (DATED_ARTIFACT.test(token)) continue;
+    const candidates = [
+      token,
+      `burgonomics-foundation-core/${token}`,
+      `functions/${token}`,
+      `burgonomics-partner/${token}`,
+    ];
+    if (!candidates.some((candidate) => existsSync(path.join(root, candidate)))) {
+      problems.push(`${KNOWN_ISSUES_DOC}: names ${token}, which does not exist`);
+    }
+  }
+  return problems;
+}
+
+test("every repo path the known-issues register names resolves on disk", () => {
+  const text = readFileSync(path.join(ROOT, KNOWN_ISSUES_DOC), "utf8");
+  const problems = knownIssuesPathProblems(text, ROOT);
+  assert.deepEqual(problems, [], problems.join("\n"));
+  assert.match(
+    text,
+    /burgonomics-foundation-core\/src\/features\/payments\/adapters\/razorpayAdapter\.ts/,
+    "the register must name the shipped Razorpay adapter",
+  );
+  assert.match(text, /functions\/src\/core\/geo\.ts/, "the register must name the shipped geo helper");
+  assert.doesNotMatch(text, /src\/core\/integrations\/razorpay/, "the phantom payments directory is back");
+  assert.doesNotMatch(text, /functions\/src\/core\/utils\/geo\.utils\.ts/, "the phantom geo path is back");
+});
+
+test("REGRESSION: a phantom path in the known-issues register fails", () => {
+  assert.deepEqual(knownIssuesPathProblems("see `functions/src/core/geo.ts`", ROOT), []);
+  const problems = knownIssuesPathProblems("see `functions/src/core/utils/geo.utils.ts`", ROOT);
+  assert.equal(problems.length, 1, problems.join("\n"));
+  // A dated deploy artifact is a historical record, not a current path.
+  assert.deepEqual(
+    knownIssuesPathProblems("rollback: `staging-deploy-r3/execute-r3-P0-20261118T233304305Z/ROLLBACK.json`", ROOT),
+    [],
   );
 });
 
@@ -2519,24 +2686,34 @@ test("REGRESSION: a zero-cross-contamination guarantee in the spec fails", () =>
 // --- shipped item-modifier flow (W28-R7-F4) ---------------------------------
 
 /**
- * W28-R7-F4: the architecture overview and the UI/UX spec still said the
- * Customer app has "No Item Modifiers"/"No Item-Level Modifier
+ * W28-R7-F4 + W30-R7-5: the architecture overview and the UI/UX spec still said
+ * the Customer app has "No Item Modifiers"/"No Item-Level Modifier
  * Customization", while the app ships `ProductCustomizerModal` +
  * `ModifierGroupSelector`, wired at `menu.index.tsx`, `search.tsx` and the
  * product route. The shipped flow is one-tap add, with the customizer opening
  * only when the product declares modifier groups. A historical remark may keep
  * the old wording only when it is labelled as such.
+ *
+ * W30-R7-5 also bans the "no modifier wizard/builder/modal" shape. The one
+ * exception is a claim explicitly scoped to PRE-CONFIGURED items: those really
+ * do add in one tap, because the customizer opens only for declared groups.
+ * The blanket "no modifiers" shape is never excused by that scoping.
  */
-const ITEM_MODIFIER_CLAIM = /no\s+item(?:[-\s]+level)?\s+modifiers?\b/i;
+const ITEM_MODIFIER_NOUN_CLAIM = /no\s+item(?:[-\s]+level)?\s+modifiers?\b/i;
+const ITEM_MODIFIER_UI_CLAIM = /no\s+modifier\s+(?:wizard|builder|modal)\b/i;
+const ITEM_MODIFIER_PRECONFIGURED_SCOPE = /\bpre-configured\b|\bpreconfigured\b/i;
 const ITEM_MODIFIER_HISTORICAL =
   /\b(?:historical|older|legacy|retired|superseded|stale|obsolete|no longer|not current|used to)\b/i;
 
 function itemModifierClaimProblems(name, text) {
   const problems = [];
   text.split(/\r?\n/).forEach((line, index) => {
-    if (!ITEM_MODIFIER_CLAIM.test(line)) return;
+    const nounClaim = ITEM_MODIFIER_NOUN_CLAIM.test(line);
+    const uiClaim = ITEM_MODIFIER_UI_CLAIM.test(line);
+    if (!nounClaim && !uiClaim) return;
     if (ITEM_MODIFIER_HISTORICAL.test(line)) return;
-    problems.push(`${name}:${index + 1} claims the app has no item-level modifiers: ${line.trim().slice(0, 140)}`);
+    if (!nounClaim && uiClaim && ITEM_MODIFIER_PRECONFIGURED_SCOPE.test(line)) return;
+    problems.push(`${name}:${index + 1} claims the app has no modifiers/customizer: ${line.trim().slice(0, 140)}`);
   });
   return problems;
 }
@@ -2585,6 +2762,27 @@ test("REGRESSION: an unqualified 'no item modifiers' claim fails; a historical n
     itemModifierClaimProblems(
       "fixture.md",
       "> Historical (older spec): 'no item-level modifiers' — the shipped app opens the customizer for declared groups.",
+    ),
+    [],
+  );
+});
+
+test("REGRESSION: a blanket 'no modifier wizard/builder/modal' claim fails; a pre-configured scope does not", () => {
+  assert.equal(itemModifierClaimProblems("fixture.md", "- No modifier wizard — 1 tap adds to cart immediately.").length, 1);
+  assert.equal(itemModifierClaimProblems("fixture.md", "- No modifier builder.").length, 1);
+  assert.equal(itemModifierClaimProblems("fixture.md", "- No modifier modal: the add is silent.").length, 1);
+  // Scoped to pre-configured items, the no-builder statement is the shipped truth.
+  assert.deepEqual(
+    itemModifierClaimProblems("fixture.md", "- Pre-configured items add in one tap (no modifier builder)."),
+    [],
+  );
+  // Scoping never excuses the blanket "no item modifiers" shape.
+  assert.equal(itemModifierClaimProblems("fixture.md", "- No Item Modifiers: every item is pre-configured.").length, 1);
+  // The honest customizer description is clean.
+  assert.deepEqual(
+    itemModifierClaimProblems(
+      "fixture.md",
+      "- One tap adds by default; the customizer opens only when the product declares modifier groups.",
     ),
     [],
   );
@@ -3225,6 +3423,57 @@ test("REGRESSION: claim-first RBAC wording fails while webhook claim-first idemp
 });
 
 /**
+ * W30-R7-1: the shipped `admins/{uid}` rule is `allow read: if isUser(uid) ||
+ * isBrandOwner(); allow write: if false;` (firestore.rules). `isBrandOwner()` is
+ * a READ authority; role/suspension changes are server-only through
+ * POST /auth/assignRole, /auth/revokeRole and /auth/suspendStaff (Admin SDK).
+ * A doc line that pairs the registry's writes with isBrandOwner re-grants a
+ * client lane on paper.
+ */
+const ADMIN_REGISTRY = /admins\/\{uid\}/;
+const ADMIN_WRITE_WORD = /\bwrit(?:e|es|ing|able)\b/i;
+const ADMIN_WRITE_DENIAL =
+  /allow write:\s*if false|writes?[^.]{0,60}(?:denied|server-only|refused)|client writes?[^.]{0,40}(?:denied|refused|server-only)/i;
+
+function adminRegistryWriteProblems(name, text) {
+  const problems = [];
+  text.split(/\r?\n/).forEach((line, index) => {
+    if (!ADMIN_REGISTRY.test(line) || !ADMIN_WRITE_WORD.test(line) || !/isBrandOwner/.test(line)) return;
+    if (ADMIN_WRITE_DENIAL.test(line)) return;
+    problems.push(
+      `${name}:${index + 1} pairs admins/{uid} writes with isBrandOwner (a read authority): ${line.trim().slice(0, 160)}`,
+    );
+  });
+  return problems;
+}
+
+test("admins/{uid} docs keep isBrandOwner read-only and client writes denied", () => {
+  const security = readFileSync(path.join(ROOT, "references/firebase_security.md"), "utf8");
+  const problems = adminRegistryWriteProblems("references/firebase_security.md", security);
+  assert.deepEqual(problems, [], problems.join("\n"));
+  assert.match(security, /allow read: if isUser\(uid\) \|\| isBrandOwner\(\)/);
+  assert.match(security, /allow write: if false/);
+  assert.match(security, /\/auth\/assignRole/);
+
+  // Non-vacuity: both pre-fix sentences fail; the shipped shape passes.
+  assert.equal(
+    adminRegistryWriteProblems("fixture.md", "- `admins/{uid}` writes remain `isBrandOwner()` only.").length,
+    1,
+  );
+  assert.equal(
+    adminRegistryWriteProblems("fixture.md", "and no client path can write `admins/{uid}` — only `isBrandOwner()`.").length,
+    1,
+  );
+  assert.deepEqual(
+    adminRegistryWriteProblems(
+      "fixture.md",
+      "- `admins/{uid}`: read is self/brand (`isUser(uid) || isBrandOwner()`); client writes are DENIED (`allow write: if false`).",
+    ),
+    [],
+  );
+});
+
+/**
  * W14-R7-F04: backend_upgrade_spec.md still documented the retired Petpooja
  * `GET /get_menu` + `branches/{id}/menu` shape, a `capacitor-razorpay`
  * dependency, old FCM topics, Node.js 20 and a root-wide `npx tsc --noEmit`.
@@ -3528,6 +3777,47 @@ test("no doc claims an automatic KOT-rejection refund", () => {
   const spec = readFileSync(path.join(ROOT, BACKEND_SPEC_DOC), "utf8");
   assert.match(spec, /never auto-refunds/i, "the backend spec must say KOT rejection never auto-refunds");
   assert.match(spec, /PENDING_APPROVAL/, "the backend spec must name the staff-approval marker");
+});
+
+/**
+ * W30-R7-4: delivery cash is refused by policy (owner 2026-11-26):
+ * `assertCashOnDeliveryAllowed` refuses every delivery order with 409
+ * COURIER_COD_DISABLED, so cash is a counter lane for takeaway/dine-in only.
+ * order_flow.md still said cash settles "at counter or doorstep".
+ */
+const DOORSTEP_CASH_CLAIM =
+  /\bcash on delivery\b|\b(?:cash|COD|settle[ds]?|settlement|pay(?:ment)?)\b[^\n.]{0,80}\b(?:doorstep|door[- ]step)\b|\b(?:doorstep|door[- ]step)\b[^\n.]{0,80}\b(?:cash|COD|settle[ds]?|settlement|pay(?:ment)?)\b/i;
+const DELIVERY_CASH_DENIAL =
+  /\b(?:refus\w*|disabled|denied|not (?:available|allowed|accepted|offered)|online[- ]only|counter[- ]only|prepaid|no cash|409|COURIER_COD_DISABLED|zero|0)\b/i;
+
+/** Prose wraps, so judge the whole paragraph/bullet block, not one line. */
+function doorstepCashProblems(name, text) {
+  const problems = [];
+  for (const block of textBlocks(text)) {
+    if (!DOORSTEP_CASH_CLAIM.test(block.text)) continue;
+    if (DELIVERY_CASH_DENIAL.test(block.text)) continue;
+    problems.push(`${name}:${block.start + 1} offers doorstep/delivery cash: ${block.text.slice(0, 160)}`);
+  }
+  return problems;
+}
+
+test("no current doc offers cash at the doorstep or for delivery", () => {
+  const problems = wave15LiveDocs(ROOT).flatMap((rel) =>
+    doorstepCashProblems(rel, readFileSync(path.join(ROOT, rel), "utf8")),
+  );
+  assert.deepEqual(problems, [], problems.join("\n"));
+  assert.match(
+    readFileSync(path.join(ROOT, "references/order_flow.md"), "utf8"),
+    /COURIER_COD_DISABLED/,
+    "order_flow.md must state the enforced delivery-cash refusal",
+  );
+
+  // Non-vacuity: the old wording fails, the denial form passes.
+  assert.equal(doorstepCashProblems("fixture.md", "- settled at counter or doorstep.").length, 1);
+  assert.deepEqual(
+    doorstepCashProblems("fixture.md", "- Delivery cash at the doorstep is refused with 409 COURIER_COD_DISABLED."),
+    [],
+  );
 });
 
 /**

@@ -49,9 +49,14 @@ Akshar Chowk: ___ | Motera: ___ | other outlets: ___
   (acknowledge 24 hours, resolve 15 days). Operational note, not a store gate.
   `src/core/constants/app.ts` (`grievanceEmail`, `nodalEmail`)
   Confirmed by / date: ___
-- [ ] **B2. Support channels** for `GET /v1/support/channels`: call number,
-  email, WhatsApp URL, chat/form availability.
-  `src/features/support/services/supportService.ts`
+- [ ] **B2. Support channel values** shown by the app. There is NO
+  `GET /v1/support/channels` endpoint (it never existed; the old
+  `src/features/support/services/supportService.ts` call was a dead path).
+  Channels are built locally from `APP` constants. Confirm the support email,
+  the WhatsApp URL (today labelled franchise enquiries, NOT order support),
+  the privacy/grievance email and availability in
+  `src/features/support/data/channels.ts` + `src/core/constants/app.ts`, and
+  whether a call number should exist at all.
   Values: ___
 - [ ] **B3. FAQs + ticket categories** (today the fallback is an honest "No FAQs").
   `src/features/support/services/supportService.ts`

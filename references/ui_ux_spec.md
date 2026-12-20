@@ -11,10 +11,13 @@
 > replace conflicting historical examples below: white/light and black/dark,
 > self-hosted Inter, green primary with sparse orange, one System/Light/Dark
 > preference, four image-flipping Home shortcuts, continuous full Menu, empty-Cart
-> reorder and one order-level Cart cooking note. Inter remains the interface face;
-> the owner's MonstroSolid display face may appear on **one ceremonial heading**
-> (Home Awards & Recognition) at 28px+, never on body, prices, buttons or
-> instructions. Green may be used as a section **field** (awards panel) with white
+> reorder and one order-level Cart cooking note. Typography roles are the shipped
+> ones: **Inter** (`--font-sans`) for body, labels, buttons, prices and metadata;
+> **Montserrat 700** (`--font-display`) for every heading role;
+> **MonstroSolid** (`--font-brand`) for the BURGONOMICS wordmark only
+> (`.type-brand-heading` / `.brand-wordmark`), never for headings, body, prices,
+> buttons or instructions.
+> Green may be used as a section **field** (awards panel) with white
 > text at ≥ 8:1, while the app canvas stays white/black. Preserve legitimate current
 > customization/ordering flows; do not remove them merely because an older
 > example says “no modifiers”. Historical “production release” wording and token
@@ -111,27 +114,32 @@ Focus visibility is un-gated: `*:focus-visible` renders a 2px outline + 2px offs
 
 ### 2.2 Typography Hierarchy
 
-> Source of truth: `burgonomics-foundation-core/src/styles.css` `.type-*` utilities (verified 2026-10-14). Display face: MonstroSolid (`--font-display`); UI face: Montserrat (`--font-sans`).
+> Source of truth: `burgonomics-foundation-core/src/styles.css` `.type-*` utilities. Heading roles use **Montserrat 700** (`--font-display`); body, labels, buttons, prices and metadata use **Inter** (`--font-sans`); **MonstroSolid** (`--font-brand`) is the BURGONOMICS wordmark only (`.type-brand-heading` / `.brand-wordmark`).
 
 | Class | Font Family | Size | Weight | Line Height | Usage |
 |---|---|---|---|---|---|
-| `.type-hero` | MonstroSolid | 36px | 800 | 1.2 | Hero promo titles |
-| `.type-display` | MonstroSolid | 28px | 800 | 1.25 | Major page headlines |
-| `.type-display-large` | MonstroSolid | 28px | 800 | 1.25 | Large page headlines |
-| `.type-display-medium` | MonstroSolid | 22px | 700 | 1.3 | Medium page headlines |
-| `.type-headline-large` | MonstroSolid | 24px | 700 | 1.3 | Section headers |
-| `.type-headline-medium` | MonstroSolid | 20px | 700 | 1.35 | Card group headers |
-| `.type-title-large` | Montserrat | 18px | 700 | 1.4 | Product & combo card titles |
-| `.type-title` | Montserrat | 17px | 700 | 1.4 | Card titles |
-| `.type-title-medium` | Montserrat | 16px | 600 | 1.4 | Category tab labels |
-| `.type-body-large` | Montserrat | 17px | 600 | 1.45 | Lead text / descriptions |
-| `.type-body` | Montserrat | 15px | 500 | 1.45 | Body text & card subtitles |
-| `.type-body-medium` | Montserrat | 15px | 500 | 1.45 | Body text (medium) |
-| `.type-body-sm` | Montserrat | 15px | 400 | 1.45 | Secondary body text |
-| `.type-label-large` | Montserrat | 14px | 600 | 1.4 | Buttons & action pills |
-| `.type-label-medium` | Montserrat | 13px | 500 | 1.4 | Small labels |
-| `.type-caption` | Montserrat | 13px | 400 | 1.45 | ETA, badges, footnotes |
-| `.type-caption-sm` | Montserrat | 13px | 400 | 1.45 | Compact footnotes |
+| `.type-hero` | Montserrat | 40px | 700 | 1.1 | Hero promo titles |
+| `.type-display` | Montserrat | 28px | 700 | 1.2 | Major page headlines |
+| `.type-display-large` | Montserrat | 32px | 700 | 1.15 | Large page headlines |
+| `.type-display-medium` | Montserrat | 24px | 700 | 1.3 | Medium page headlines |
+| `.type-headline-large` | Montserrat | 22px | 700 | 1.35 | Section headers |
+| `.type-headline-medium` | Montserrat | 20px | 700 | 1.4 | Card group headers |
+| `.type-title-large` | Montserrat | 18px | 700 | 1.45 | Product & combo card titles |
+| `.type-title` | Montserrat | 17px | 700 | 1.45 | Card titles |
+| `.type-title-medium` | Montserrat | 16px | 700 | 1.5 | Category tab labels |
+| `.type-subheading` | Montserrat | inherit | 700 | inherit | Bold subheads |
+| `.type-body-large` | Inter | 17px | 400 | 1.6 | Lead text / descriptions |
+| `.type-body` | Inter | 16px | 400 | 1.6 | Body text & card subtitles |
+| `.type-body-medium` | Inter | 16px | 400 | 1.6 | Body text (medium) |
+| `.type-body-sm` | Inter | 16px | 400 | 1.55 | Secondary body text |
+| `.type-label-large` | Inter | 14px | 700 | 1.45 | Buttons & action pills |
+| `.type-label-medium` | Inter | 14px | 700 | 1.45 | Small labels |
+| `.type-caption` | Inter | 14px | 400 | 1.5 | ETA, badges, footnotes |
+| `.type-caption-sm` | Inter | 14px | 400 | 1.5 | Compact footnotes |
+| `.type-button` | Inter | 16px | 700 | 1.25 | Primary buttons |
+| `.type-button-sm` | Inter | 14px | 700 | 1.3 | Small buttons |
+| `.type-price` | Inter | inherit | 400 | inherit | Prices (tabular figures) |
+| `.type-brand-heading` | MonstroSolid | inherit | 400 | inherit | The BURGONOMICS wordmark only |
 
 ---
 

@@ -32,7 +32,7 @@
 | Porter webhook event names | Implemented `normalizePorterEvent` reconciling `ASSIGNED`, `IN_TRANSIT`, `DELIVERED`, `CANCELLED` | Integrations / Porter |
 | Porter quote staleness TTL | Added 10-minute fee lock metadata (`validForSeconds: 600`, `expiresAt`) across backend and partner app | Integrations / Porter |
 | Sequential branch menu sync timeout | Parallelized branch menu sync in `petpooja.scheduler.ts` with chunked `Promise.allSettled` | Integrations / Scalability |
-| Razorpay client adapter stub | Implemented production `RazorpayAdapter` in `burgonomics-foundation-core/src/core/integrations/razorpay` | Customer App / Payments |
+| Razorpay client adapter stub | Implemented production `RazorpayAdapter` in `burgonomics-foundation-core/src/features/payments/adapters/razorpayAdapter.ts` | Customer App / Payments |
 | Missing E2E integration test suite | Added comprehensive `e2e.flow.test.ts` covering price → Razorpay Route → Petpooja KOT → Porter delivery | Quality / Testing |
 | Pricing asymmetry (client vs server) | Authoritative server `pricing.engine.ts` with 5% GST and catalog price validation · **loyalty cap retired 2026-11-20** (the programme is gone; no earn/redeem cap exists to enforce) | Backend / Functions |
 | Missing endpoint authentication | Enforced `requireAuth` Bearer token verification with `checkRevoked: true` on all routes | Security / Cloud Functions |
@@ -63,7 +63,7 @@
 | Razorpay Order Creation Notes orderId (R15) | Added `orderId` to Razorpay `notes` payload in `createPaymentOrder` enabling instant server webhook correlation on `payment.captured` | Payments / Razorpay |
 | Firestore Rules Payment & Pricing Tamper Guard (R19) | Hardened `orders` update rule preventing client writes to `paymentStatus`, `payment`, `refundStatus`, and `routeTransferStatus` | Security / Firestore Rules |
 | Firestore Rules Branch Secret Tamper Guard (R20) | Hardened `branches` update rule restricting `razorpayAccountId`, `petpooja`, and `servicedRadiusKm` strictly to `isBrandOwner()` | Security / Firestore Rules |
-| Branch Delivery Serviceability Pre-check (R8/R9) | Added `checkBranchDeliveryServiceability` and delivery radius evaluations in `functions/src/core/utils/geo.utils.ts` and test suite | Logistics / Geofencing |
+| Branch Delivery Serviceability Pre-check (R8/R9) | Added `checkBranchDeliveryServiceability` and delivery radius evaluations in `functions/src/core/geo.ts` and test suite | Logistics / Geofencing |
 | Porter Fare Quote Fail-Closed Architecture (R6) | Refactored `getDeliveryQuote` to strictly evaluate live quote responses with structured TTL metadata (`validForSeconds: 600`) | Logistics / Porter |
 | Razorpay Authoritative Webhook & Route Dedup (R16) | Guarded `attemptRouteTransfer` with idempotent state verification preventing duplicate transfers on re-opened browser sessions | Payments / Razorpay |
 | Auto-Refund Captured Pre-Check & Idempotency (R17/R18) | Verified captured payment pre-condition and structured caller-distinct refund idempotency keys (`refund_{orderId}_{context}`) | Payments / Razorpay |

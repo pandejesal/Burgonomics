@@ -9,12 +9,14 @@ The [approved decisions](../stages/08_menu/output/launch-handoff-20261028/01-APP
 supersede conflicting legacy examples below for this release:
 
 - Pure white `#FFFFFF` light canvas; pure black `#000000` dark canvas.
-- **Latest Delivery typography (29 Oct, supersedes Inter-only):** self-hosted
-  **MonstroSolid** for brand/page/section headings, **Montserrat 700** for
-  subheads and **Montserrat 400** for content. Controls remain Montserrat, not
-  display lettering. Preserve the original Inter/font licence and MonstroSolid
-  assets; ship Montserrat with its unchanged SIL OFL. This is a scoped Delivery
-  update, not permission to edit the separately owned Partner rebuild.
+- **Shipped typography roles (verified against `burgonomics-foundation-core/src/styles.css`):**
+  self-hosted **Inter** (`--font-sans`) carries body copy, labels, buttons, prices and
+  metadata; **Montserrat** (`--font-display`) carries every heading role at weight **700**;
+  **MonstroSolid** (`--font-brand`) is reserved for the actual BURGONOMICS wordmark
+  (`.type-brand-heading` / `.brand-wordmark`, weight 400, never synthetically bolded).
+  Preserve the original Inter/font licence and MonstroSolid assets; ship Montserrat with
+  its unchanged SIL OFL. This is a scoped Delivery update, not permission to edit the
+  separately owned Partner rebuild.
 - Green primary actions and navigation, sparse accessible orange highlights.
   Do not turn every call to action orange to satisfy an old percentage rule.
 - One persisted **System / Light / Dark** authority per app; fresh state follows
@@ -127,7 +129,7 @@ source is installed or accepted**. Current candidate/gate evidence is in the
    - 3-column cards with circular food imagery (`64px`), 2px green ring, bold category name, and item count.
 3. **1-Tap Bestseller & Product Cards (`BestSellerCard.tsx`)**:
    - High-res food photo, pure veg dot badge, title, price, and outlined Forest Green `"ADD +"` pill button.
-   - No modifier wizard — 1 tap adds to cart immediately.
+   - One-tap add by default; when a product declares modifier groups, the tap opens the product customizer (`ProductCustomizerModal` + `ModifierGroupSelector`) instead of adding silently.
 4. **Floating Mini-Cart Bar (`FloatingCartBar.tsx`)**:
    - Slides up above the 4 bottom tabs whenever `cart.itemCount > 0`.
 5. **Single-Page Structured Checkout (`src/routes/checkout.tsx`)**:
