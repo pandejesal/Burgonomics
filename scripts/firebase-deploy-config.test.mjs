@@ -5064,3 +5064,150 @@ test("REGRESSION: an unmarked push blocker in a live doc fails the guard", () =>
     [],
   );
 });
+
+// --- Wave 29 R4 P3#1: native plugin ownership in the deployment doc ----------
+
+/**
+ * W29-R4-P3-1: `_config/deployment_strategy.md` lists native Capacitor plugins
+ * under a section covering BOTH apps, and attributed `@capacitor/geolocation`
+ * ("delivery address verification") to the pair. The Partner app ships no
+ * geolocation plugin: `burgonomics-partner/package.json` has no
+ * `@capacitor/geolocation`, its iOS Info.plist has no NSLocation usage
+ * description and its Android manifest strips ACCESS_COARSE/FINE_LOCATION.
+ * A plugin only one app depends on must name that app, and geolocation must
+ * never be attributed to Partner (a negation beside the name is a denial).
+ */
+const DEPLOYMENT_STRATEGY_DOC = "_config/deployment_strategy.md";
+const PLUGIN_OWNER_PACKAGES = {
+  customer: "burgonomics-foundation-core/package.json",
+  partner: "burgonomics-partner/package.json",
+};
+const PLUGIN_SECTION = /### Native Permissions & Plugins\r?\n([\s\S]*?)(?=\r?\n---|\r?\n## |$)/;
+const APP_MENTION = {
+  customer: /customer|burgonomics-foundation-core/i,
+  partner: /partner|burgonomics-partner/i,
+};
+const GEO_NEGATION = /\b(?:no|not|never|without|absent|strips?|removed?|lacks?)\b/i;
+
+/** Capacitor plugin names a package.json declares, or null when it is not checked out. */
+function declaredCapacitorPlugins(root, rel) {
+  const file = path.join(root, rel);
+  if (!existsSync(file)) return null;
+  const pkg = JSON.parse(readFileSync(file, "utf8"));
+  return new Set(
+    Object.keys({ ...pkg.dependencies, ...pkg.devDependencies }).filter((name) => name.startsWith("@capacitor/")),
+  );
+}
+
+function nativePluginOwnershipProblems(text, pluginsByApp) {
+  const problems = [];
+  const section = PLUGIN_SECTION.exec(text)?.[1] ?? "";
+  if (!section) return [`${DEPLOYMENT_STRATEGY_DOC}: no 'Native Permissions & Plugins' section`];
+
+  const bullets = section.split(/\r?\n/).filter((line) => /^-\s+`@capacitor\//.test(line));
+  if (bullets.length === 0) problems.push(`${DEPLOYMENT_STRATEGY_DOC}: the native plugin list is empty`);
+
+  for (const line of bullets) {
+    const plugin = /`(@capacitor\/[^`]+)`/.exec(line)?.[1];
+    if (!plugin) continue;
+    const owners = Object.entries(pluginsByApp)
+      .filter(([, plugins]) => plugins?.has(plugin))
+      .map(([app]) => app);
+    const named = Object.keys(APP_MENTION).filter((app) => APP_MENTION[app].test(line));
+    // A bullet with no app name speaks for the whole section (both apps).
+    if (owners.length === 1) {
+      const [owner] = owners;
+      if (named.length !== 1 || named[0] !== owner) {
+        problems.push(
+          `${DEPLOYMENT_STRATEGY_DOC}: ${plugin} is shipped by the ${owner} app only, but its bullet does not scope it to that app: ${line.trim().slice(0, 160)}`,
+        );
+      }
+    }
+    for (const app of named) {
+      if (owners.length > 0 && !owners.includes(app)) {
+        problems.push(
+          `${DEPLOYMENT_STRATEGY_DOC}: ${plugin} is attributed to the ${app} app, which does not depend on it: ${line.trim().slice(0, 160)}`,
+        );
+      }
+    }
+  }
+
+  // The W29 finding itself: a line may name Partner next to geolocation only
+  // to deny it (no plugin, no usage description, stripped permissions).
+  text.split(/\r?\n/).forEach((line, index) => {
+    if (!/geolocation|GPS/i.test(line)) return;
+    if (!APP_MENTION.partner.test(line)) return;
+    if (GEO_NEGATION.test(line)) return;
+    problems.push(
+      `${DEPLOYMENT_STRATEGY_DOC}:${index + 1} attributes geolocation to the Partner app: ${line.trim().slice(0, 160)}`,
+    );
+  });
+  return problems;
+}
+
+test("deployment_strategy.md scopes each native plugin to the app that ships it", () => {
+  const text = readFileSync(path.join(ROOT, DEPLOYMENT_STRATEGY_DOC), "utf8");
+  const pluginsByApp = Object.fromEntries(
+    Object.entries(PLUGIN_OWNER_PACKAGES).map(([app, rel]) => [app, declaredCapacitorPlugins(ROOT, rel)]),
+  );
+  const problems = nativePluginOwnershipProblems(text, pluginsByApp);
+  assert.deepEqual(problems, [], problems.join("\n"));
+
+  // The geolocation split is why this guard exists: pin both sides when the
+  // checkouts are present so a package change forces a deliberate doc edit.
+  if (pluginsByApp.customer) {
+    assert.equal(
+      pluginsByApp.customer.has("@capacitor/geolocation"),
+      true,
+      "customer app lost @capacitor/geolocation; update the doc guard deliberately",
+    );
+  }
+  if (pluginsByApp.partner) {
+    assert.equal(
+      pluginsByApp.partner.has("@capacitor/geolocation"),
+      false,
+      "partner app gained @capacitor/geolocation; update the doc guard deliberately",
+    );
+  }
+});
+
+test("REGRESSION: an unscoped or Partner-attributed geolocation bullet fails", () => {
+  const plugins = { customer: new Set(["@capacitor/geolocation"]), partner: new Set() };
+
+  const unscoped = [
+    "### Native Permissions & Plugins",
+    "- `@capacitor/geolocation`: Accurate GPS coordinates for delivery address verification.",
+  ].join("\n");
+  const unscopedProblems = nativePluginOwnershipProblems(unscoped, plugins);
+  assert.ok(
+    unscopedProblems.some((p) => /shipped by the customer app only/.test(p)),
+    unscopedProblems.join("\n"),
+  );
+
+  const attributed = [
+    "### Native Permissions & Plugins",
+    "- `@capacitor/geolocation`: Partner delivery address verification.",
+  ].join("\n");
+  const attributedProblems = nativePluginOwnershipProblems(attributed, plugins);
+  assert.ok(
+    attributedProblems.some((p) => /attributed to the partner app/.test(p)),
+    attributedProblems.join("\n"),
+  );
+  assert.ok(
+    attributedProblems.some((p) => /attributes geolocation to the Partner app/.test(p)),
+    attributedProblems.join("\n"),
+  );
+
+  // A negation beside Partner is a denial, not an attribution.
+  assert.deepEqual(
+    nativePluginOwnershipProblems(
+      [
+        "### Native Permissions & Plugins",
+        "- `@capacitor/push-notifications`: FCM native push token registration (both apps).",
+        "Partner has no geolocation plugin; GPS is Customer-only.",
+      ].join("\n"),
+      plugins,
+    ),
+    [],
+  );
+});

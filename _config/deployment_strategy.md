@@ -22,9 +22,10 @@ npx cap sync
 ```
 
 ### Native Permissions & Plugins
-- `@capacitor/push-notifications`: FCM native push token registration.
-- `@capacitor/geolocation`: Accurate GPS coordinates for delivery address verification.
-- `@capacitor/haptics`: Tactile feedback on button presses and cart additions.
+Both apps use Capacitor, but they do not ship the same plugin set; each bullet names the app(s) that depend on it:
+- `@capacitor/push-notifications`: FCM native push token registration (both apps).
+- `@capacitor/geolocation`: Accurate GPS coordinates for delivery address verification (Customer app only, `burgonomics-foundation-core`).
+- `@capacitor/haptics`: Tactile feedback (both apps): button presses and cart additions in the Customer app; kitchen-order urgency and notification feedback in the Partner app.
 - Support-ticket photo evidence uses a plain web `<input type="file" accept="image/*" multiple>`
   in the customer ticket form (max 3 images), uploaded to Storage under
   `support-evidence/{uid}/{ticketRef}/{file}` — the only path `storage.rules`
