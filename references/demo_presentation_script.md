@@ -8,7 +8,7 @@
 
 - [ ] Phone connected, debug USB on
 - [ ] App launched, on `Home` screen
-- [ ] Demo user logged in (seeded `demo_user_001`)
+- [ ] Demo user logged in (any available demo account; no seeded `demo_user_001` ships in this repo)
 - [ ] Active store: `Burgonomics Mansi Circle` (or current GPS nearest)
 - [ ] Dark/Light toggle tested (Settings → Theme)
 

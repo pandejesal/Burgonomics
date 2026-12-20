@@ -252,7 +252,11 @@ cannot drift.
 
 ---
 
-## 5. Google Play — Data safety answers
+## 5. Google Play — Data safety answers (Customer app)
+
+> **Customer app (`com.burgonomics`) only.** The Partner app
+> (`com.burgonomics.partner`) is a separate Play form: use
+> `STORE_SUBMISSION_GUIDE.md` §4 Partner tables, never these answers.
 
 - **Collects personal data?** Yes. Phone number (OTP sign-in), name, email
   address (if given), delivery addresses, order/purchase history, payment
@@ -272,12 +276,20 @@ cannot drift.
   route on the grievance page. Order invoices are retained for 8 years under our
   own retention policy (GST law requires at least 6 years from the due date for
   the annual return), then anonymised — say so, exactly as the privacy page does.
-- **Location:** optional, only while using the app, for nearest-outlet and
-  drop-off. The Android manifest declares coarse and fine location; the iOS
-  Info.plist declares When-In-Use only (no Always) and the privacy manifest
-  declares Precise Location. Typing an address works without it.
+- **Location (Customer app only):** optional, only while using the app, for
+  nearest-outlet and drop-off. The Customer Android manifest declares coarse
+  and fine location; the Customer iOS Info.plist declares When-In-Use only (no
+  Always) and its privacy manifest declares Precise Location. The Partner app
+  has no location permission or API (Android permissions are stripped, no
+  NSLocation key), and a customer's drop-off coordinates are backend order data
+  already covered by the address/purchase-history rows of the Partner form.
+  Typing an address works without it.
 
-## 6. Apple — App Privacy labels
+## 6. Apple — App privacy labels (Customer app)
+
+> **Customer app (`com.burgonomics`) only.** The Partner app's App Privacy
+> answers live in `STORE_SUBMISSION_GUIDE.md` §4 Partner tables; its manifest
+> declares no location type.
 
 Ground truth: `burgonomics-foundation-core/ios/App/App/PrivacyInfo.xcprivacy`.
 `NSPrivacyTracking` is false and `NSPrivacyTrackingDomains` is empty. The

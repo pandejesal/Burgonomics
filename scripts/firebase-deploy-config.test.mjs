@@ -42,6 +42,37 @@ function ruleIndex(site, source) {
   return (site.headers ?? []).findIndex((rule) => rule.source === source);
 }
 
+/** Value of the first header named `key` inside a header rule, or undefined. */
+function headerValue(rule, key) {
+  const lowered = String(key).toLowerCase();
+  return (rule?.headers ?? []).find((header) => String(header.key).toLowerCase() === lowered)?.value;
+}
+
+/**
+ * R4-1: the SPA shell must always be revalidated. `/index.html` alone is not
+ * enough: `/` and every extensionless route match the catch-all, which falls
+ * back to the Hosting default max-age=3600 without a Cache-Control there. The
+ * content-hashed /assets/** rule must stay AFTER the catch-all so it wins.
+ */
+function hostingShellCacheProblems(name, site) {
+  const problems = [];
+  const catchAll = ruleIndex(site, "**");
+  const assets = ruleIndex(site, "/assets/**");
+  const catchAllCache = headerValue((site.headers ?? [])[catchAll], "Cache-Control");
+  if (!catchAllCache || !/\bno-cache\b/i.test(catchAllCache)) {
+    problems.push(
+      `${name}: hosting[${site.target}] "**" rule must carry Cache-Control no-cache (got ${catchAllCache ?? "none"})`,
+    );
+  }
+  const assetsCache = headerValue((site.headers ?? [])[assets], "Cache-Control");
+  if (!assetsCache || !/\bimmutable\b/i.test(assetsCache)) {
+    problems.push(
+      `${name}: hosting[${site.target}] /assets/** rule must carry the immutable Cache-Control (got ${assetsCache ?? "none"})`,
+    );
+  }
+  return problems;
+}
+
 /** Directive tokens from a CSP string, e.g. connect-src -> [...]. */
 function cspDirective(csp, directive) {
   const match = new RegExp(`(?:^|;)\\s*${directive}\\s+([^;]+)`, "i").exec(String(csp ?? ""));
@@ -195,6 +226,7 @@ function auditDeployConfigs(root) {
           `${name}: hosting[${site.target}] /assets/** rule precedes "**" — the immutable cache would be overridden`,
         );
       }
+      problems.push(...hostingShellCacheProblems(name, site));
 
       // W24-R4-F02: every matching header rule is enforced, so two CSP headers
       // are two intersecting policies (auditing only the first hides the
@@ -637,6 +669,44 @@ test("the assets immutable rule follows the catch-all so it is not dead config",
         `${name}: hosting[${site.target}] /assets/** must come AFTER "**" (last match wins)`,
       );
     }
+  }
+});
+
+test("every hosting target revalidates its SPA shell and keeps /assets/** immutable", () => {
+  for (const name of ["firebase.json", "firebase.staging.json"]) {
+    const { parsed } = readConfig(ROOT, name);
+    for (const site of parsed.hosting ?? []) {
+      assert.deepEqual(hostingShellCacheProblems(name, site), [], hostingShellCacheProblems(name, site).join("\n"));
+      assert.ok(
+        ruleIndex(site, "/assets/**") > ruleIndex(site, "**"),
+        `${name}: hosting[${site.target}] the immutable assets rule must follow the catch-all`,
+      );
+    }
+  }
+});
+
+test("REGRESSION: dropping the partner catch-all no-cache fails the shell-cache guard", () => {
+  const fixture = makeFixture((root) => {
+    for (const name of ["firebase.json", "firebase.staging.json"]) {
+      const { parsed } = readConfig(root, name);
+      const site = parsed.hosting.find((entry) => entry.target === "burgonomics-partner");
+      const rule = site.headers.find((entry) => entry.source === "**");
+      rule.headers = rule.headers.filter((header) => header.key !== "Cache-Control");
+      writeConfig(root, name, parsed);
+    }
+  });
+  try {
+    const { problems } = auditDeployConfigs(fixture.root);
+    for (const name of ["production", "staging"]) {
+      assert.ok(
+        problems.some((p) =>
+          new RegExp(`${name}: hosting\\[burgonomics-partner\\] "\\*\\*" rule must carry Cache-Control no-cache`).test(p),
+        ),
+        problems.join("\n"),
+      );
+    }
+  } finally {
+    fixture.cleanup();
   }
 });
 
@@ -1129,6 +1199,25 @@ test("the demo script quotes the shipped --accent token, not the retired orange 
       assert.fail(`Slide 5 presents #CC5200 without its ring/gradient role: ${line.trim()}`);
     }
   }
+});
+
+/**
+ * R7-2: the demo script told the presenter to sign in as the "seeded
+ * demo_user_001", but no seed script or user by that name ships in this repo.
+ * A phantom fixture is worse than none: the presenter hunts for an account
+ * that cannot exist. The line may name it only as absent.
+ */
+test("the demo script never claims a seeded demo user that does not ship", () => {
+  const script = readFileSync(path.join(ROOT, "references", "demo_presentation_script.md"), "utf8");
+  script.split(/\r?\n/).forEach((line, index) => {
+    if (!/demo_user_001/.test(line)) return;
+    assert.match(
+      line,
+      /\b(?:no|not|never)\b/i,
+      `references/demo_presentation_script.md:${index + 1} claims a seeded demo_user_001 that does not ship: ${line.trim()}`,
+    );
+  });
+  assert.match(script, /any available demo account/i, "the script must tell the presenter what to use instead");
 });
 
 test("REGRESSION: a deck still teaching #FF6600 as the accent fails the token guard", () => {
@@ -5312,19 +5401,21 @@ test("the credentials renderer derives its date and never hardcodes one", () => 
  * Dated records keep the wording as evidence.
  */
 const APP_PUSH_BLOCKER =
-  /push(?:ing)?\s+(?:of\s+)?(?:the\s+)?latest\s+(?:local\s+)?app\s+(?:changes|code)/i;
+  /push(?:ing)?\s+(?:of\s+)?(?:the\s+)?latest\s+(?:local\s+)?app\s+(?:changes|code)|latest\s+(?:local\s+)?app\s+(?:changes|code)[^\n]{0,40}\bpush/i;
 const APP_PUSH_BLOCKER_HISTORICAL = /\b(?:historical|superseded)\b|2026-12-17/i;
 /** Records where a push instruction is dated evidence of the state then, not an instruction now. */
 const APP_PUSH_BLOCKER_RECORD_FILES = new Set(["references/changelog.md"]);
 
 function stalePushBlockerProblems(name, text) {
   const problems = [];
-  const isRecord =
-    APP_PUSH_BLOCKER_RECORD_FILES.has(name) ||
-    /\bSUPERSEDED\b/i.test(text.slice(0, 1200));
+  // The changelog is a dated log: its push lines are evidence of the state then.
+  const isDatedLog = APP_PUSH_BLOCKER_RECORD_FILES.has(name);
   text.split(/\r?\n/).forEach((line, index) => {
     if (!APP_PUSH_BLOCKER.test(line)) return;
-    if (isRecord || APP_PUSH_BLOCKER_HISTORICAL.test(line)) return;
+    // A SUPERSEDED banner no longer exempts the whole document: the 2026-12-16
+    // build README kept a present-tense push instruction under its banner after
+    // both app repos were clean and pushed. The line itself must be historical.
+    if (isDatedLog || APP_PUSH_BLOCKER_HISTORICAL.test(line)) return;
     problems.push(
       `${name}:${index + 1} still lists pushing the latest app changes as an open blocker: ${line.trim().slice(0, 160)}`,
     );
@@ -5346,7 +5437,7 @@ test("REGRESSION: an unmarked push blocker in a live doc fails the guard", () =>
     "`IOS_DISTRIBUTION_ENABLED=true`, and pushing the latest app changes to the app repos.";
   assert.equal(stalePushBlockerProblems("PRODUCTION_HANDOFF.md", stale).length, 1);
 
-  // The dated changelog and a superseded release README keep their wording.
+  // The dated changelog keeps its wording as evidence.
   assert.deepEqual(
     stalePushBlockerProblems(
       "references/changelog.md",
@@ -5354,12 +5445,39 @@ test("REGRESSION: an unmarked push blocker in a live doc fails the guard", () =>
     ),
     [],
   );
-  assert.deepEqual(
+  // A SUPERSEDED banner alone no longer exempts a present-tense instruction...
+  assert.equal(
     stalePushBlockerProblems(
       "client-handover/release-builds/2026-12-16/README.md",
       "> **SUPERSEDED** by `client-handover/release-builds/2026-12-17/README.md`\npushing the latest local app code to GitHub.",
+    ).length,
+    1,
+    "a bare push instruction under a superseded banner must still fail",
+  );
+  // ...but the same note marked historical, or the reversed word order, is
+  // still caught by the detector and accepted only with that marker.
+  assert.equal(
+    stalePushBlockerProblems("README.md", "the latest local app changes still needed pushing").length,
+    1,
+    "the reversed word order must be detected",
+  );
+  assert.deepEqual(
+    stalePushBlockerProblems(
+      "client-handover/release-builds/2026-12-16/README.md",
+      "> **SUPERSEDED** by `client-handover/release-builds/2026-12-17/README.md`\nHistorical: pushing the latest local app code was still required on 2026-12-17.",
     ),
     [],
+  );
+  // The real 2026-12-16 README states the pushed-HEAD truth instead.
+  const releaseReadme = readFileSync(
+    path.join(ROOT, "client-handover/release-builds/2026-12-16/README.md"),
+    "utf8",
+  );
+  assert.match(releaseReadme, /both app repos are at clean, pushed HEADs/i);
+  assert.deepEqual(
+    stalePushBlockerProblems("client-handover/release-builds/2026-12-16/README.md", releaseReadme),
+    [],
+    "the 2026-12-16 README must not regress to an open push blocker",
   );
   assert.deepEqual(
     stalePushBlockerProblems(

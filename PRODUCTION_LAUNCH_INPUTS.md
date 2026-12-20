@@ -47,9 +47,13 @@ credentials — no secret values belong here.
 - **Staging mocks:** staging bans mocks by default. `ALLOW_STAGING_MOCKS=true`
   is an explicit opt-in on a non-`burgonomics-prod` project only; it is refused
   on production and never weakens a production boot.
-- **Partner release build:** a production-mode `npm run build` requires a real
-  `VITE_FIREBASE_PROJECT_ID` or a real HTTPS `VITE_FUNCTIONS_API_URL` (and a
-  real `VITE_API_BASE` if set); placeholders fail closed in
+- **Partner release build:** a production-mode `npm run build` requires
+  `VITE_FIREBASE_PROJECT_ID=burgonomics-prod` (the allowlisted production id;
+  no override, staging refused). `VITE_API_BASE` is required and must be the
+  HTTPS production Cloud Functions base
+  (`https://asia-south1-burgonomics-prod.cloudfunctions.net`);
+  `VITE_FUNCTIONS_API_URL` and `VITE_PETPOOJA_PROXY_URL` are optional, but when
+  set each must use that same exact production host. Placeholders fail closed in
   `burgonomics-partner/scripts/release-config.ts`. CI uses `--mode staging`.
   Do not weaken the guard to make a build pass.
 - **Customer release build:** a release bundle fails at boot on a blank,

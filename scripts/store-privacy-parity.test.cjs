@@ -245,12 +245,97 @@ test("Play Data Safety location rows are optional and agree with the listing dra
   }
 
   const listings = read("STORE_LISTINGS_DRAFT.md");
-  assert.match(listings, /\*\*Location:\*\*\s+optional/i, "the listing draft must say location is optional");
+  assert.match(
+    listings,
+    /\*\*Location \(Customer app only\):\*\*\s+optional/i,
+    "the listing draft must scope location to the Customer app and say it is optional",
+  );
+  assert.match(
+    listings.replace(/\s+/g, " "),
+    /Partner app has no location permission or API/i,
+    "the listing draft must state the Partner app has no location API",
+  );
   assert.match(
     listings,
     /Typing an address works without it/i,
     "the listing draft must say an address can be typed without location",
   );
+});
+
+/**
+ * R4-4: STORE_LISTINGS_DRAFT.md §5/§6 are the CUSTOMER app's forms. The
+ * location bullet asserted the Customer manifest/Info.plist facts as shared
+ * while the Partner app strips location entirely (manifest permissions
+ * removed, no NSLocation key, no API), so a reviewer could paste them onto the
+ * Partner form too. Both sections must name the Customer app and route the
+ * Partner answers to STORE_SUBMISSION_GUIDE.md §4.
+ */
+const LISTINGS_DOC = "STORE_LISTINGS_DRAFT.md";
+const LISTINGS_PLAY_HEADING = "## 5. Google Play — Data safety answers (Customer app)";
+const LISTINGS_APPLE_HEADING = "## 6. Apple — App privacy labels (Customer app)";
+
+/** Slice a section up to the next `---`, without asserting (fixtures stay callable). */
+function sectionOrEmpty(markdown, heading) {
+  const at = markdown.indexOf(heading);
+  if (at === -1) return "";
+  const after = markdown.slice(at + heading.length);
+  const rule = after.search(/\n---(?:\r?\n|$)/);
+  return heading + (rule === -1 ? after : after.slice(0, rule));
+}
+
+function listingDraftScopeProblems(text) {
+  const problems = [];
+  const play = sectionOrEmpty(text, LISTINGS_PLAY_HEADING);
+  const apple = sectionOrEmpty(text, LISTINGS_APPLE_HEADING);
+  if (!play) problems.push(`${LISTINGS_DOC}: §5 must be headed as the Customer app's Play form`);
+  if (!apple) problems.push(`${LISTINGS_DOC}: §6 must be headed as the Customer app's Apple labels`);
+  for (const [label, section] of [
+    ["§5", play],
+    ["§6", apple],
+  ]) {
+    if (!section) continue;
+    if (!/STORE_SUBMISSION_GUIDE\.md`?\s*§4/.test(section) || !/Partner/i.test(section)) {
+      problems.push(`${LISTINGS_DOC}: ${label} must route Partner answers to STORE_SUBMISSION_GUIDE.md §4`);
+    }
+  }
+  const flatPlay = play.replace(/\s+/g, " ");
+  if (play && !/\*\*Location \(Customer app[^)]*\):\*\*/.test(flatPlay)) {
+    problems.push(`${LISTINGS_DOC}: the §5 location bullet must be scoped to the Customer app`);
+  }
+  if (play && !/Partner app has no location permission or API/i.test(flatPlay)) {
+    problems.push(`${LISTINGS_DOC}: the §5 location bullet must state the Partner app has no location API`);
+  }
+  if (play && /Android manifest declares coarse and fine location; the iOS Info\.plist/i.test(flatPlay)) {
+    problems.push(`${LISTINGS_DOC}: the §5 location bullet asserts the Customer manifest facts as shared`);
+  }
+  return problems;
+}
+
+test("the listing draft's Play/Apple sections are app-scoped with Partner pointers", () => {
+  const listings = read(LISTINGS_DOC);
+  assert.deepEqual(listingDraftScopeProblems(listings), [], listingDraftScopeProblems(listings).join("\n"));
+
+  // Negative fixture 1: an unscoped heading must fail.
+  const unscopedHeading = listings.replace(
+    LISTINGS_PLAY_HEADING,
+    "## 5. Google Play — Data safety answers",
+  );
+  assert.notEqual(unscopedHeading, listings, "the fixture must drop the Customer scope from §5");
+  assert.ok(
+    listingDraftScopeProblems(unscopedHeading).some((p) => /§5 must be headed/.test(p)),
+    "an unscoped §5 heading must be rejected",
+  );
+
+  // Negative fixture 2: restoring the shared location claim (heading intact)
+  // must fail on the app qualification, not just on the heading.
+  const sharedLocation = listings.replace(
+    /\*\*Location \(Customer app only\):\*\*[\s\S]*?Typing an address works without it\./,
+    "**Location:** optional, only while using the app. The Android manifest declares coarse and fine location; the iOS Info.plist declares When-In-Use only. Typing an address works without it.",
+  );
+  assert.notEqual(sharedLocation, listings, "the fixture must restore the shared location claim");
+  const problems = listingDraftScopeProblems(sharedLocation);
+  assert.ok(problems.some((p) => /location bullet must be scoped/.test(p)), problems.join("\n"));
+  assert.ok(problems.some((p) => /manifest facts as shared/.test(p)), problems.join("\n"));
 });
 
 /**

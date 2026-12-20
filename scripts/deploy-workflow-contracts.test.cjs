@@ -591,3 +591,65 @@ test("REGRESSION: a ui-sweep push filter is rejected", () => {
   const branches = [...pushBlock.matchAll(/^\s*-\s*([A-Za-z0-9._/-]+)\s*$/gm)].map((m) => m[1]);
   assert.deepEqual(branches, ["main", "ui-sweep"]);
 });
+
+// --- R4-2: the operator docs state the real partner release-build rule ------
+
+/**
+ * `burgonomics-partner/scripts/release-config.ts` requires the production
+ * project id (exactly `burgonomics-prod`, no override, staging refused),
+ * requires `VITE_API_BASE` on the exact production Cloud Functions host, and
+ * treats `VITE_FUNCTIONS_API_URL`/`VITE_PETPOOJA_PROXY_URL` as optional-but-
+ * pinned. The runbook and launch-inputs docs still described the old
+ * either/or rule (`VITE_FIREBASE_PROJECT_ID` OR `VITE_FUNCTIONS_API_URL`, and
+ * `VITE_API_BASE` only "if set"), which reads as permission to build without
+ * the API base the app cannot boot without.
+ */
+const PARTNER_BUILD_RULE_DOCS = ["PRODUCTION_RUNBOOK.md", "PRODUCTION_LAUNCH_INPUTS.md"];
+const PARTNER_BUILD_RULE_STALE = [
+  [/VITE_FIREBASE_PROJECT_ID`?[^.]{0,60}\bor\b[^.]{0,60}VITE_FUNCTIONS_API_URL/i, "project id presented as an either/or with the functions URL"],
+  [/VITE_API_BASE`?\s+if set/i, "VITE_API_BASE presented as optional"],
+];
+
+function partnerBuildRuleProblems(name, text) {
+  const flat = text.replace(/\s+/g, " ");
+  const problems = [];
+  for (const [pattern, label] of PARTNER_BUILD_RULE_STALE) {
+    if (pattern.test(flat)) problems.push(`${name}: stale partner build rule (${label})`);
+  }
+  if (!/VITE_FIREBASE_PROJECT_ID/.test(flat) || !/burgonomics-prod/.test(flat)) {
+    problems.push(`${name}: the partner build rule must pin VITE_FIREBASE_PROJECT_ID to burgonomics-prod`);
+  }
+  if (!/asia-south1-burgonomics-prod\.cloudfunctions\.net/.test(flat)) {
+    problems.push(`${name}: the partner build rule must name the production Cloud Functions host`);
+  }
+  if (!/VITE_API_BASE`?\s+is required/i.test(flat)) {
+    problems.push(`${name}: the partner build rule must state VITE_API_BASE is required`);
+  }
+  if (!/VITE_FUNCTIONS_API_URL`?[^.]{0,80}(?:optional|when set)/i.test(flat)) {
+    problems.push(`${name}: the partner build rule must state VITE_FUNCTIONS_API_URL is optional but pinned when set`);
+  }
+  return problems;
+}
+
+test("operator docs state the real partner release-build rule, never the either/or form", () => {
+  for (const doc of PARTNER_BUILD_RULE_DOCS) {
+    const text = fs.readFileSync(path.join(ROOT, doc), "utf8");
+    assert.deepEqual(partnerBuildRuleProblems(doc, text), [], partnerBuildRuleProblems(doc, text).join("\n"));
+  }
+});
+
+test("REGRESSION: the old either/or partner build rule fails the doc guard", () => {
+  const stale =
+    "A production-mode `npm run build` requires a real `VITE_FIREBASE_PROJECT_ID` " +
+    "or a real HTTPS `VITE_FUNCTIONS_API_URL` (and a real `VITE_API_BASE` if set).";
+  const problems = partnerBuildRuleProblems("fixture.md", stale);
+  assert.ok(problems.some((p) => /either\/or/.test(p)), problems.join("\n"));
+  assert.ok(problems.some((p) => /VITE_API_BASE presented as optional/.test(p)), problems.join("\n"));
+
+  const correct =
+    "A production-mode `npm run build` requires `VITE_FIREBASE_PROJECT_ID=burgonomics-prod` " +
+    "(no override). `VITE_API_BASE` is required and must be " +
+    "`https://asia-south1-burgonomics-prod.cloudfunctions.net`; " +
+    "`VITE_FUNCTIONS_API_URL` is optional, but when set must use that host.";
+  assert.deepEqual(partnerBuildRuleProblems("fixture.md", correct), []);
+});

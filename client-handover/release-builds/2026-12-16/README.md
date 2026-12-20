@@ -55,8 +55,11 @@ the iOS lanes depend on their own repo/environment secrets.
 `GOOGLE_SERVICE_INFO_PLIST_BASE64`,
 `GOOGLE_SERVICES_JSON_BASE64` and `RELEASE_CERT_SHA256` secrets were populated
 for both app repos, and the unsigned cloud-macOS workflow succeeded for both
-apps (built from the then-current GitHub main; latest local changes still need
-pushing). Signed iOS builds still require Apple Developer Program
+apps (built from the then-current GitHub main). The 2026-12-17 note that the
+latest local app changes still needed pushing is historical: as of 2026-12-20
+both app repos are at clean, pushed HEADs and no app-code push is outstanding.
+Signed iOS builds still require Apple Developer Program
 secrets (`APPLE_TEAM_ID`, `ASC_API_KEY_BASE64`, `ASC_KEY_ID`, `ASC_ISSUER_ID`,
 `IOS_CERTIFICATE_BASE64`, `IOS_CERTIFICATE_PASSWORD`, `IOS_PROFILE_BASE64`) and
-pushing the latest local app code to GitHub.
+`IOS_DISTRIBUTION_ENABLED=true` on the repository; those gate the signed
+`ios-distribution` lane, not a push.
