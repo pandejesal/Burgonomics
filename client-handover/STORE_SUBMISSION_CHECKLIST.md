@@ -2,7 +2,7 @@
 
 **Target**: Google Play Store & Apple App Store Launch  
 **Firebase Backend (production host)**: `https://asia-south1-burgonomics-prod.cloudfunctions.net/api` (`asia-south1`, project `burgonomics-prod`) — as of 2026-12-18 only the **Petpooja-only `api`** is deployed there; the full API is not. Register non-Petpooja webhooks only after the full rollout.
-**Artifacts reviewed**: partner `code3` locally signed production build **rebuilt 2026-12-20** from `781ebe5` (historical folder label `2026-12-17`); checklist last reviewed 2026-12-20
+**Artifacts reviewed**: partner `code3` locally signed production build **rebuilt 2026-12-20** from `56983fb` (historical folder label `2026-12-17`); checklist last reviewed 2026-12-20
 
 ---
 
@@ -138,7 +138,7 @@ launch.
 
 All required binaries, store graphics, and screenshots are organized (the
 current signed partner build is a locally signed production build from partner
-HEAD `781ebe5` (not a CI lane output; versionCode 3), **rebuilt 2026-12-20** from
+HEAD `56983fb` (not a CI lane output; versionCode 3), **rebuilt 2026-12-20** from
 that source (the `2026-12-17/` folder label is historical); the 2026-12-16
 customer artifact is staging-only, and older `.aab`/`.apk` files are
 superseded and must not be uploaded):
@@ -174,7 +174,7 @@ client-handover/
 > the production Customer AAB through `.github/workflows/android-release-aab.yml`
 > (`customer-release-aab` artifact) after the live Razorpay key exists, then
 > upload that artifact. Partner's `code3` artifact (locally built from
-> HEAD `781ebe5`, rebuilt 2026-12-20; the `2026-12-17/` folder label is
+> HEAD `56983fb`, rebuilt 2026-12-20; the `2026-12-17/` folder label is
 > historical; not a CI lane version bump) is already a production build and
 > supersedes the 2026-12-16 `code2` build.
 
@@ -297,14 +297,14 @@ GitHub's hosted `macos-26` runner, so these steps work from Windows or Linux in 
 > `macos-26`. `GOOGLE_SERVICE_INFO_PLIST_BASE64`,
 > `GOOGLE_SERVICES_JSON_BASE64` and `RELEASE_CERT_SHA256` were populated in both app repos on
 > 2026-12-17, and both cloud-macOS unsigned IPA builds succeeded (from the then-current GitHub main;
-> latest local changes still need pushing). `MOBILE_PRODUCTION_ENV` placement: the root Android signed lane
+> the latest local changes were still unpushed as of that date). `MOBILE_PRODUCTION_ENV` placement: the root Android signed lane
 > (`.github/workflows/android-release-aab.yml`) uses the root `android-release-customer` /
 > `android-release-partner` environments; the partner repo itself stores no such secret; the iOS lanes
 > depend on their own repo/environment secrets. **Still missing:
 > Apple Developer Program signing material** (`APPLE_TEAM_ID`, `ASC_API_KEY_BASE64`, `ASC_KEY_ID`,
-> `ASC_ISSUER_ID`, `IOS_CERTIFICATE_BASE64`, `IOS_CERTIFICATE_PASSWORD`, `IOS_PROFILE_BASE64`) and the
-> latest local app changes must be pushed to the app repos before a signed IPA can be produced; the
-> signed lane fails closed without them.
+> `ASC_ISSUER_ID`, `IOS_CERTIFICATE_BASE64`, `IOS_CERTIFICATE_PASSWORD`, `IOS_PROFILE_BASE64`): the
+> signed lane fails closed without it. The 2026-12-17 note that the latest local app changes still
+> had to be pushed is historical — both app repos are now at clean pushed HEADs.
 
 ### Step 4.1: Owner configuration (once per app repository)
 
