@@ -131,6 +131,17 @@ export interface PayoutRecord {
   probeCount?: number;
   staleClaimDetectedAtMs?: number | null;
   /**
+   * W36-F36-F1: explicit evidence of whether this payout's settlement added a
+   * ledger credit. `false` means the settle was a same-ledger duplicate and
+   * deliberately skipped `settledNetPaise`/`payments`; a later `payout.reversed`
+   * must then NOT subtract a credit that never existed.
+   */
+  ledgerCreditApplied?: boolean;
+  /** W36-F36-F1: why the settle skipped the ledger credit (e.g. duplicate_payment_reference). */
+  creditSkippedReason?: string | null;
+  /** W36-F36-F1: a reversal left the ledger untouched because the settle never credited it. */
+  reversedWithoutLedgerCredit?: boolean;
+  /**
    * W33-R5-F1: set on the in-memory result when this settlement credited the
    * ledger with a bank reference already claimed by ANOTHER branch-month.
    * Persisted on the payout document too, and mirrored on the ledger as a
@@ -154,6 +165,16 @@ export interface PayoutReferenceConflict {
   claimedStatementId: string;
   claimedPaidAtMs: number | null;
   detectedAtMs: number;
+  /**
+   * W36-F36-F1: when a same-ledger duplicate ALSO collides with an estate-wide
+   * claim owned by another branch-month, the local ledger owner stays in the
+   * primary `claimed*` fields and the foreign owner is carried here so neither
+   * is hidden from the marker, conflict row or alert.
+   */
+  foreignClaimedBranchId?: string;
+  foreignClaimedMonthKey?: string;
+  foreignClaimedStatementId?: string;
+  foreignClaimedPaidAtMs?: number | null;
 }
 
 export interface ManualRecoveryMarker {
@@ -179,6 +200,93 @@ export interface ManualRecoveryMarker {
   referenceKey?: string;
   /** W34-R6-F3: the reference as recorded, for operator-facing notes. */
   reference?: string;
+  /** W36-F36-F1: foreign estate-wide owner when a local duplicate also exists. */
+  foreignClaimedBranchId?: string;
+  foreignClaimedMonthKey?: string;
+  foreignClaimedStatementId?: string;
+  foreignClaimedPaidAtMs?: number | null;
+}
+
+type ReferenceConflictForeignFields = Pick<
+  PayoutReferenceConflict,
+  | "foreignClaimedBranchId"
+  | "foreignClaimedMonthKey"
+  | "foreignClaimedStatementId"
+  | "foreignClaimedPaidAtMs"
+>;
+
+/** W36-F36-F1: conditionally spreadable foreign-owner fields for marker/row/alert. */
+function referenceConflictForeignFields(
+  conflict: PayoutReferenceConflict | null | undefined
+): Partial<ReferenceConflictForeignFields> {
+  if (!conflict || !conflict.foreignClaimedBranchId) return {};
+  return {
+    foreignClaimedBranchId: conflict.foreignClaimedBranchId,
+    foreignClaimedMonthKey: conflict.foreignClaimedMonthKey ?? "",
+    foreignClaimedStatementId: conflict.foreignClaimedStatementId ?? "",
+    foreignClaimedPaidAtMs: conflict.foreignClaimedPaidAtMs ?? null,
+  };
+}
+
+function hasForeignClaim(conflict: PayoutReferenceConflict | null | undefined): boolean {
+  return !!conflict?.foreignClaimedBranchId;
+}
+
+/**
+ * W36-F36-F1: builds the merged `duplicate_payment_reference` marker while
+ * preserving any pre-existing recovery debt / previousReason / foreign-owner
+ * evidence. Used by both the settle duplicate path and the late-UTR path.
+ */
+function buildDuplicateReferenceMarker(params: {
+  existingLedgerMarker: Partial<ManualRecoveryMarker> | null;
+  existing: PayoutRecord;
+  referenceConflict: PayoutReferenceConflict;
+  now: number;
+  outstandingPaise: number;
+  note: string;
+}): ManualRecoveryMarker {
+  const { existingLedgerMarker, existing, referenceConflict, now, outstandingPaise, note } = params;
+  const prior = existingLedgerMarker || {};
+  const previousReason =
+    prior.previousReason ??
+    (prior.reason && prior.reason !== "duplicate_payment_reference"
+      ? String(prior.reason)
+      : undefined);
+  return {
+    ...prior,
+    statementId: existing.statementId,
+    branchId: existing.branchId,
+    monthKey: existing.monthKey,
+    outstandingPaise,
+    amountOwedByBranchPaise: prior.amountOwedByBranchPaise ?? 0,
+    surfacedAtMs: now,
+    reason: "duplicate_payment_reference",
+    payoutId: existing.id,
+    detectedAtMs: now,
+    conflictingAmountPaise: existing.amountPaise,
+    claimedBranchId: referenceConflict.claimedBranchId,
+    claimedMonthKey: referenceConflict.claimedMonthKey,
+    referenceKey: referenceConflict.referenceKey,
+    reference: referenceConflict.reference,
+    ...(previousReason ? { previousReason } : {}),
+    ...referenceConflictForeignFields(referenceConflict),
+    note,
+  };
+}
+
+/** W36-F36-F1: never clobber another payout's active lock while reversing. */
+function activePayoutReversalFields(
+  ledgerData: any,
+  payoutId: string
+): Record<string, unknown> {
+  const activeId = ledgerData?.activePayoutId;
+  if (activeId === payoutId) {
+    return { activePayoutId: null, activePayoutStatus: "reversed" };
+  }
+  if (activeId === null || activeId === undefined) {
+    return { activePayoutStatus: "reversed" };
+  }
+  return {};
 }
 
 export class PayoutError extends Error {
@@ -1292,13 +1400,28 @@ async function recordLateUtrInTx(params: {
 }): Promise<{ record: PayoutRecord; referenceConflictDetected: boolean }> {
   const { tx, firestore, payoutRef, existing, incomingUtr, now } = params;
   const referenceKey = normalisePaymentReference(incomingUtr);
+  const branchMonthKey = `${existing.branchId}_${existing.monthKey}`;
   const claimRef = firestore
     .collection(SETTLEMENT_PAYMENT_REFERENCES)
     .doc(settlementReferenceClaimId(referenceKey));
-  const claimSnap = await tx.get(claimRef);
+  const ledgerRef = firestore.collection(SETTLEMENT_PAYMENTS).doc(branchMonthKey);
+  const stmtRef = firestore.collection(SETTLEMENT_STATEMENTS).doc(existing.statementId);
+  // ALL READS FIRST: the claim, the branch-month ledger and the statement are
+  // needed to detect a same-ledger duplicate before any write below.
+  const [claimSnap, ledgerSnap, stmtSnap] = await Promise.all([
+    tx.get(claimRef),
+    tx.get(ledgerRef),
+    tx.get(stmtRef),
+  ]);
   const claim = claimSnap?.exists ? (claimSnap.data() as any) : null;
+  const ledgerData = ledgerSnap?.exists ? ledgerSnap.data() : null;
+  const stmtData = stmtSnap?.exists ? stmtSnap.data() : null;
+  const ledgerPayments: SettlementPaymentRecord[] = Array.isArray(ledgerData?.payments)
+    ? ledgerData.payments
+    : [];
+  const ledgerNet = Number(ledgerData?.settledNetPaise) || 0;
   const claimOwnedHere = claimNamesBranchMonth(claim, existing.branchId, existing.monthKey);
-  const referenceConflict: PayoutReferenceConflict | null =
+  const foreignReferenceConflict: PayoutReferenceConflict | null =
     claim && !claimOwnedHere
       ? {
           referenceKey,
@@ -1313,24 +1436,60 @@ async function recordLateUtrInTx(params: {
         }
       : null;
 
-  // The hold's reads (still before any write in this transaction).
-  let ledgerRef: any = null;
-  let ledgerData: any = null;
-  let nextOutstandingPaise = 0;
-  if (referenceConflict) {
-    ledgerRef = firestore
-      .collection(SETTLEMENT_PAYMENTS)
-      .doc(`${existing.branchId}_${existing.monthKey}`);
-    const [ledgerSnap, stmtSnap] = await Promise.all([
-      tx.get(ledgerRef),
-      tx.get(firestore.collection(SETTLEMENT_STATEMENTS).doc(existing.statementId)),
-    ]);
-    ledgerData = ledgerSnap?.exists ? ledgerSnap.data() : null;
-    const stmtData = stmtSnap?.exists ? stmtSnap.data() : null;
-    nextOutstandingPaise = stmtData
-      ? Number(stmtData.netPayablePaise) - (Number(ledgerData?.settledNetPaise) || 0)
-      : 0;
+  // R5-P2: the late bank UTR may ALREADY exist as a manual ledger row in this
+  // same branch-month. The late path never credits again, but it must still
+  // surface the duplicate and hold the branch-month exactly like a duplicate
+  // settle. Exclude this payout's own original settlement row (reference =
+  // gateway payout id / payout id recorded by `razorpayx-payout`).
+  const ownSettleReferenceKeys = new Set<string>();
+  for (const raw of [existing.razorpayPayoutId, existing.id]) {
+    const key = normalisePaymentReference(raw);
+    if (key) ownSettleReferenceKeys.add(key);
   }
+  const duplicateLedgerPayment =
+    referenceKey.length > 0
+      ? ledgerPayments.find((p) => {
+          if (normalisePaymentReference(p.reference) !== referenceKey) return false;
+          const recordedBy = String(p.recordedBy || "");
+          if (ownSettleReferenceKeys.has(referenceKey) && (recordedBy === "razorpayx-payout" || !recordedBy)) {
+            return false;
+          }
+          return true;
+        }) || null
+      : null;
+  const duplicateConflict: PayoutReferenceConflict | null = duplicateLedgerPayment
+    ? {
+        referenceKey,
+        reference: incomingUtr,
+        claimedBranchId: existing.branchId,
+        claimedMonthKey: existing.monthKey,
+        claimedStatementId: existing.statementId,
+        claimedPaidAtMs:
+          typeof duplicateLedgerPayment.paidAtMs === "number" &&
+          Number.isFinite(duplicateLedgerPayment.paidAtMs)
+            ? duplicateLedgerPayment.paidAtMs
+            : null,
+        detectedAtMs: now,
+        ...(foreignReferenceConflict
+          ? {
+              foreignClaimedBranchId: foreignReferenceConflict.claimedBranchId,
+              foreignClaimedMonthKey: foreignReferenceConflict.claimedMonthKey,
+              foreignClaimedStatementId: foreignReferenceConflict.claimedStatementId,
+              foreignClaimedPaidAtMs: foreignReferenceConflict.claimedPaidAtMs,
+            }
+          : {}),
+      }
+    : null;
+  const referenceConflict = duplicateConflict ?? foreignReferenceConflict;
+  const sameBranchMonthConflict =
+    !!referenceConflict &&
+    referenceConflict.claimedBranchId === existing.branchId &&
+    referenceConflict.claimedMonthKey === existing.monthKey;
+
+  // The hold's reads are already done above; every write follows below.
+  const nextOutstandingPaise = stmtData
+    ? Number(stmtData.netPayablePaise) - ledgerNet
+    : 0;
 
   const latePayment: SettlementPaymentRecord = {
     paidAtMs: Number.isFinite(Number(existing.settledAtMs))
@@ -1355,25 +1514,58 @@ async function recordLateUtrInTx(params: {
     { merge: true }
   );
   // The claim commits with the UTR write: absent -> this branch-month claims
-  // the bank reference; owned here -> nothing to do; foreign -> never touched.
+  // the bank reference (from the existing manual row when it is a duplicate);
+  // owned here -> nothing to do; foreign -> never touched.
   if (!claim) {
-    tx.set(
-      claimRef,
-      claimRecordFor(
-        latePayment,
-        {
-          statementId: existing.statementId,
-          branchId: existing.branchId,
-          monthKey: existing.monthKey,
-        },
-        `razorpayx-payout:${existing.id}`,
-        referenceKey,
-        { payoutId: existing.id, source: "razorpayx_payout_late_utr" }
-      )
-    );
+    if (duplicateLedgerPayment && duplicateConflict) {
+      const claimPayment = {
+        ...duplicateLedgerPayment,
+        paidAtMs:
+          duplicateConflict.claimedPaidAtMs ??
+          (Number.isFinite(Number(duplicateLedgerPayment.paidAtMs))
+            ? Number(duplicateLedgerPayment.paidAtMs)
+            : now),
+      };
+      const claimRecordedBy =
+        duplicateLedgerPayment.recordedBy
+          ? String(duplicateLedgerPayment.recordedBy)
+          : `razorpayx-payout:${existing.id}`;
+      tx.set(
+        claimRef,
+        claimRecordFor(
+          claimPayment,
+          {
+            statementId: existing.statementId,
+            branchId: existing.branchId,
+            monthKey: existing.monthKey,
+          },
+          claimRecordedBy,
+          referenceKey,
+          {
+            payoutId: existing.id,
+            source: "razorpayx_payout_late_utr_duplicate_reference",
+          }
+        )
+      );
+    } else {
+      tx.set(
+        claimRef,
+        claimRecordFor(
+          latePayment,
+          {
+            statementId: existing.statementId,
+            branchId: existing.branchId,
+            monthKey: existing.monthKey,
+          },
+          `razorpayx-payout:${existing.id}`,
+          referenceKey,
+          { payoutId: existing.id, source: "razorpayx_payout_late_utr" }
+        )
+      );
+    }
   }
 
-  if (referenceConflict && ledgerRef) {
+  if (referenceConflict) {
     const existingMarkerRaw = ledgerData?.manualRecoveryRequired;
     const existingLedgerMarker: Partial<ManualRecoveryMarker> | null =
       existingMarkerRaw &&
@@ -1381,27 +1573,20 @@ async function recordLateUtrInTx(params: {
       !Array.isArray(existingMarkerRaw)
         ? (existingMarkerRaw as Partial<ManualRecoveryMarker>)
         : null;
-    const marker: ManualRecoveryMarker = {
-      ...(existingLedgerMarker || {}),
-      statementId: existing.statementId,
-      branchId: existing.branchId,
-      monthKey: existing.monthKey,
+    const foreignSuffix = hasForeignClaim(referenceConflict)
+      ? ` It is also claimed by ${referenceConflict.foreignClaimedBranchId} / ${referenceConflict.foreignClaimedMonthKey} (statement ${referenceConflict.foreignClaimedStatementId || "unknown"}).`
+      : "";
+    const note = sameBranchMonthConflict
+      ? `Late bank UTR ${incomingUtr} for payout ${existing.id} is already recorded in the same branch-month ledger ${existing.branchId} / ${existing.monthKey} (statement ${referenceConflict.claimedStatementId || existing.statementId || "unknown"}).${foreignSuffix} The payout was already settled at the gateway; reconcile the duplicate ledger entry before paying further.`
+      : `Late bank UTR ${incomingUtr} for payout ${existing.id} is already claimed by ${referenceConflict.claimedBranchId} / ${referenceConflict.claimedMonthKey} (statement ${referenceConflict.claimedStatementId || "unknown"}).${foreignSuffix} ${existing.branchId} / ${existing.monthKey} was already credited for this payout; reconcile before paying further.`;
+    const marker = buildDuplicateReferenceMarker({
+      existingLedgerMarker,
+      existing,
+      referenceConflict,
+      now,
       outstandingPaise: nextOutstandingPaise,
-      amountOwedByBranchPaise: existingLedgerMarker?.amountOwedByBranchPaise ?? 0,
-      surfacedAtMs: now,
-      reason: "duplicate_payment_reference",
-      payoutId: existing.id,
-      detectedAtMs: now,
-      conflictingAmountPaise: existing.amountPaise,
-      claimedBranchId: referenceConflict.claimedBranchId,
-      claimedMonthKey: referenceConflict.claimedMonthKey,
-      referenceKey,
-      reference: incomingUtr,
-      ...(existingLedgerMarker?.reason
-        ? { previousReason: String(existingLedgerMarker.reason) }
-        : {}),
-      note: `Late bank UTR ${incomingUtr} for payout ${existing.id} is already claimed by ${referenceConflict.claimedBranchId} / ${referenceConflict.claimedMonthKey}. ${existing.branchId} / ${existing.monthKey} was already credited for this payout; reconcile before paying further.`,
-    };
+      note,
+    });
     tx.set(
       ledgerRef,
       {
@@ -1435,6 +1620,7 @@ async function recordLateUtrInTx(params: {
         receivedAt: FieldValue.serverTimestamp(),
         status: "needs_review",
         reason: "settlement_reference_conflict",
+        ...referenceConflictForeignFields(referenceConflict),
       },
       { merge: true }
     );
@@ -1655,11 +1841,20 @@ export async function settlePayoutRecord(params: {
               ? duplicateLedgerPayment.paidAtMs
               : null,
           detectedAtMs: now,
+          ...(foreignReferenceConflict
+            ? {
+                foreignClaimedBranchId: foreignReferenceConflict.claimedBranchId,
+                foreignClaimedMonthKey: foreignReferenceConflict.claimedMonthKey,
+                foreignClaimedStatementId: foreignReferenceConflict.claimedStatementId,
+                foreignClaimedPaidAtMs: foreignReferenceConflict.claimedPaidAtMs,
+              }
+            : {}),
         }
       : null;
     // Same-ledger duplicate takes precedence: it is the conflict that forbids
     // the credit. A foreign-claim-only conflict keeps its existing behaviour
-    // (credit stands, hold written).
+    // (credit stands, hold written). When BOTH exist, the foreign owner is
+    // carried on the local duplicate's `foreignClaimed*` fields (R5-P3).
     const referenceConflict = duplicateConflict ?? foreignReferenceConflict;
     const skipCredit = !!duplicateConflict;
     const sameBranchMonthConflict =
@@ -1703,6 +1898,10 @@ export async function settlePayoutRecord(params: {
       failureReason: null,
       settledAtMs: now,
       updatedAtMs: now,
+      // W36-F36-F1: durable evidence of whether this settle credited the
+      // ledger, so a later reversal never subtracts a skipped duplicate credit.
+      ledgerCreditApplied: !skipCredit,
+      creditSkippedReason: skipCredit ? "duplicate_payment_reference" : null,
       ...(referenceConflict ? { referenceConflict } : {}),
     };
 
@@ -1717,6 +1916,8 @@ export async function settlePayoutRecord(params: {
         settledAtMs: now,
         updatedAtMs: now,
         updatedAt: FieldValue.serverTimestamp(),
+        ledgerCreditApplied: !skipCredit,
+        creditSkippedReason: skipCredit ? "duplicate_payment_reference" : null,
         // Durable on the payout record too: a later reader of this payout can
         // see the reference was double-claimed without walking the ledger.
         ...(referenceConflict
@@ -1750,33 +1951,21 @@ export async function settlePayoutRecord(params: {
               payoutBlocked: true,
               payoutBlockedReason: "duplicate_payment_reference",
               payoutBlockedAtMs: now,
-              manualRecoveryRequired: {
-                ...(existingLedgerMarker || {}),
-                statementId: existing.statementId,
-                branchId: existing.branchId,
-                monthKey: existing.monthKey,
+              manualRecoveryRequired: buildDuplicateReferenceMarker({
+                existingLedgerMarker,
+                existing,
+                referenceConflict,
+                now,
                 outstandingPaise: nextOutstandingPaise,
-                // W34-R5-F4: a pre-existing recovery marker (e.g. the branch
-                // owes money on a negative outstanding) must keep its amount.
-                // Hardcoding 0 silently forgave that recovery debt.
-                amountOwedByBranchPaise:
-                  existingLedgerMarker?.amountOwedByBranchPaise ?? 0,
-                surfacedAtMs: now,
-                reason: "duplicate_payment_reference",
-                payoutId: existing.id,
-                detectedAtMs: now,
-                conflictingAmountPaise: existing.amountPaise,
-                claimedBranchId: referenceConflict.claimedBranchId,
-                claimedMonthKey: referenceConflict.claimedMonthKey,
-                referenceKey: referenceConflict.referenceKey,
-                reference: referenceConflict.reference,
-                ...(existingLedgerMarker?.reason
-                  ? { previousReason: String(existingLedgerMarker.reason) }
-                  : {}),
-                note: sameBranchMonthConflict
-                  ? `Bank reference ${reference} is already recorded in ${existing.branchId} / ${existing.monthKey} (statement ${referenceConflict.claimedStatementId || existing.statementId || "unknown"}). This payout was NOT credited again; reconcile the duplicate ledger entry before paying further.`
-                  : `Bank reference ${reference} is already claimed by ${referenceConflict.claimedBranchId} / ${referenceConflict.claimedMonthKey} (statement ${referenceConflict.claimedStatementId || "unknown"}). This payout credited ${existing.branchId} / ${existing.monthKey} for the same transfer; reconcile before paying further.`,
-              },
+                note: (() => {
+                  const foreignSuffix = hasForeignClaim(referenceConflict)
+                    ? ` The bank reference is also claimed by ${referenceConflict.foreignClaimedBranchId} / ${referenceConflict.foreignClaimedMonthKey} (statement ${referenceConflict.foreignClaimedStatementId || "unknown"}).`
+                    : "";
+                  return sameBranchMonthConflict
+                    ? `Bank reference ${reference} is already recorded in ${existing.branchId} / ${existing.monthKey} (statement ${referenceConflict.claimedStatementId || existing.statementId || "unknown"}).${foreignSuffix} This payout was NOT credited again; reconcile the duplicate ledger entry before paying further.`
+                    : `Bank reference ${reference} is already claimed by ${referenceConflict.claimedBranchId} / ${referenceConflict.claimedMonthKey} (statement ${referenceConflict.claimedStatementId || "unknown"}). This payout credited ${existing.branchId} / ${existing.monthKey} for the same transfer; reconcile before paying further.`;
+                })(),
+              }),
             }
           : {}),
         updatedAt: FieldValue.serverTimestamp(),
@@ -1849,6 +2038,7 @@ export async function settlePayoutRecord(params: {
           receivedAt: FieldValue.serverTimestamp(),
           status: "needs_review",
           reason: "settlement_reference_conflict",
+          ...referenceConflictForeignFields(referenceConflict),
         },
         { merge: true }
       );
@@ -1909,14 +2099,20 @@ export async function settlePayoutRecord(params: {
     const sameBranchMonth =
       conflict.claimedBranchId === settledPayout.record.branchId &&
       conflict.claimedMonthKey === settledPayout.record.monthKey;
+    const foreignOwner = hasForeignClaim(conflict)
+      ? `${conflict.foreignClaimedBranchId} / ${conflict.foreignClaimedMonthKey} (statement ${conflict.foreignClaimedStatementId || "unknown"})`
+      : "";
+    const conflictMessage = sameBranchMonth
+      ? hasForeignClaim(conflict)
+        ? `Settlement reference conflict: RazorpayX payout ${settledPayout.record.id} for ${settledPayout.record.branchId} ${settledPayout.record.monthKey} used bank reference ${conflict.reference}, already recorded in the same branch-month ledger (statement ${conflict.claimedStatementId || "unknown"}) AND also claimed by ${foreignOwner}. The payout was NOT credited again; payouts for this branch-month are blocked until both owners are reconciled.`
+        : `Settlement reference conflict: RazorpayX payout ${settledPayout.record.id} for ${settledPayout.record.branchId} ${settledPayout.record.monthKey} used bank reference ${conflict.reference}, already recorded in the same branch-month ledger (statement ${conflict.claimedStatementId || "unknown"}). The payout was NOT credited again; payouts for this branch-month are blocked until reconciled.`
+      : `Settlement reference conflict: RazorpayX payout ${settledPayout.record.id} for ${settledPayout.record.branchId} ${settledPayout.record.monthKey} used bank reference ${conflict.reference}, already claimed by ${conflict.claimedBranchId} / ${conflict.claimedMonthKey}. Two branch-months count the same transfer; payouts for this branch-month are blocked until reconciled.`;
     await captureOpsFailure({
       snapshotId: opsFailureSnapshotId(
         "settlement_reference_conflict",
         `${conflict.referenceKey}_${settledPayout.record.id}`
       ),
-      message: sameBranchMonth
-        ? `Settlement reference conflict: RazorpayX payout ${settledPayout.record.id} for ${settledPayout.record.branchId} ${settledPayout.record.monthKey} used bank reference ${conflict.reference}, already recorded in the same branch-month ledger (statement ${conflict.claimedStatementId || "unknown"}). The payout was NOT credited again; payouts for this branch-month are blocked until reconciled.`
-        : `Settlement reference conflict: RazorpayX payout ${settledPayout.record.id} for ${settledPayout.record.branchId} ${settledPayout.record.monthKey} used bank reference ${conflict.reference}, already claimed by ${conflict.claimedBranchId} / ${conflict.claimedMonthKey}. Two branch-months count the same transfer; payouts for this branch-month are blocked until reconciled.`,
+      message: conflictMessage,
       context: {
         payoutId: settledPayout.record.id,
         branchId: settledPayout.record.branchId,
@@ -1927,6 +2123,7 @@ export async function settlePayoutRecord(params: {
         claimedStatementId: conflict.claimedStatementId,
         claimedPaidAtMs: conflict.claimedPaidAtMs,
         sameBranchMonth,
+        ...referenceConflictForeignFields(conflict),
       },
       severity: "high",
     });
@@ -2043,136 +2240,380 @@ export async function reversePayoutRecord(params: {
   const now = params.now ?? Date.now();
   const payoutRef = firestore.collection(SETTLEMENT_PAYMENTS).doc(params.payoutRecordId);
 
-  const reversed = await (firestore as any).runTransaction(async (tx: any) => {
-    const payoutSnap = await tx.get(payoutRef);
-    if (!payoutSnap?.exists) {
-      throw new PayoutError("PAYOUT_NOT_FOUND", `Payout ${params.payoutRecordId} not found`, 404);
-    }
-    const existing = payoutSnap.data() as PayoutRecord;
-    if (existing.status === "reversed") {
-      return { record: existing, wasSettled: false };
-    }
+  type UncreditedReversalContext = {
+    referenceKey: string;
+    conflictDocId: string;
+    claimedBranchId: string;
+    claimedMonthKey: string;
+    claimedStatementId: string;
+    claimedPaidAtMs: number | null;
+    foreignClaimedBranchId?: string;
+    foreignClaimedMonthKey?: string;
+    foreignClaimedStatementId?: string;
+    foreignClaimedPaidAtMs?: number | null;
+  };
+  type ReversePayoutOutcome = {
+    record: PayoutRecord;
+    wasSettled: boolean;
+    reversedUncredited: boolean;
+    uncreditedReversal?: UncreditedReversalContext;
+  };
 
-    const branchMonthKey = `${existing.branchId}_${existing.monthKey}`;
-    const ledgerRef = firestore.collection(SETTLEMENT_PAYMENTS).doc(branchMonthKey);
-    const stmtRef = firestore.collection(SETTLEMENT_STATEMENTS).doc(existing.statementId);
-    const [ledgerSnap, stmtSnap] = await Promise.all([tx.get(ledgerRef), tx.get(stmtRef)]);
-    const ledgerData = (ledgerSnap?.exists ? ledgerSnap.data() : null) as any;
-    // Keep the CURRENT statement in step with the ledger when this payout's
-    // statement was superseded: without this its stored outstandingPaise
-    // stays at the pre-reversal value (e.g. 0 after a full settle), which
-    // blocks re-payout of the restored residual as "nothing outstanding".
-    const currentStmt = await readCurrentStatementInTx({
-      firestore,
-      tx,
-      branchMonthKey,
-      recordStatementId: existing.statementId,
-    });
+  const reversed = await (firestore as any).runTransaction(
+    async (tx: any): Promise<ReversePayoutOutcome> => {
+      const payoutSnap = await tx.get(payoutRef);
+      if (!payoutSnap?.exists) {
+        throw new PayoutError("PAYOUT_NOT_FOUND", `Payout ${params.payoutRecordId} not found`, 404);
+      }
+      const existing = payoutSnap.data() as PayoutRecord;
+      if (existing.status === "reversed") {
+        return { record: existing, wasSettled: false, reversedUncredited: false };
+      }
 
-    const resolvedGatewayId = params.razorpayPayoutId ?? existing.razorpayPayoutId ?? existing.id;
-    const reason = (params.failureReason || "RazorpayX payout reversed").slice(0, 400);
-    const wasSettled = existing.status === "processed";
+      const branchMonthKey = `${existing.branchId}_${existing.monthKey}`;
+      const ledgerRef = firestore.collection(SETTLEMENT_PAYMENTS).doc(branchMonthKey);
+      const stmtRef = firestore.collection(SETTLEMENT_STATEMENTS).doc(existing.statementId);
+      const [ledgerSnap, stmtSnap] = await Promise.all([tx.get(ledgerRef), tx.get(stmtRef)]);
+      const ledgerData = (ledgerSnap?.exists ? ledgerSnap.data() : null) as any;
+      // Keep the CURRENT statement in step with the ledger when this payout's
+      // statement was superseded: without this its stored outstandingPaise
+      // stays at the pre-reversal value (e.g. 0 after a full settle), which
+      // blocks re-payout of the restored residual as "nothing outstanding".
+      const currentStmt = await readCurrentStatementInTx({
+        firestore,
+        tx,
+        branchMonthKey,
+        recordStatementId: existing.statementId,
+      });
 
-    const updated: PayoutRecord = {
-      ...existing,
-      status: "reversed",
-      razorpayPayoutId: resolvedGatewayId,
-      gatewayStatus: "reversed",
-      failureReason: reason,
-      reversedAtMs: now,
-      updatedAtMs: now,
-    };
+      const resolvedGatewayId = params.razorpayPayoutId ?? existing.razorpayPayoutId ?? existing.id;
+      const reason = (params.failureReason || "RazorpayX payout reversed").slice(0, 400);
+      const existingConflict = existing.referenceConflict ?? null;
+      const sameBranchLegacyConflict =
+        !!existingConflict &&
+        existingConflict.claimedBranchId === existing.branchId &&
+        existingConflict.claimedMonthKey === existing.monthKey;
+      // R5-P1: a duplicate-reference settle persisted the payout as processed
+      // WITHOUT crediting the ledger. Reversing that payout must never subtract
+      // a credit that was never made. Legacy records (missing the flag) with a
+      // same-branch conflict fail closed into the uncredited path.
+      const isProcessed = existing.status === "processed";
+      const creditWasSkipped =
+        isProcessed &&
+        (existing.ledgerCreditApplied === false ||
+          existing.creditSkippedReason === "duplicate_payment_reference" ||
+          (typeof existing.ledgerCreditApplied !== "boolean" && sameBranchLegacyConflict));
+      const wasSettled = isProcessed && !creditWasSkipped;
+      const reversedUncredited = isProcessed && creditWasSkipped;
 
-    tx.set(
-      payoutRef,
-      {
+      const updated: PayoutRecord = {
+        ...existing,
         status: "reversed",
         razorpayPayoutId: resolvedGatewayId,
         gatewayStatus: "reversed",
         failureReason: reason,
         reversedAtMs: now,
         updatedAtMs: now,
-        updatedAt: FieldValue.serverTimestamp(),
-      },
-      { merge: true }
-    );
-
-    if (wasSettled) {
-      const ledgerNet = Number(ledgerData?.settledNetPaise) || 0;
-      const ledgerPayments: SettlementPaymentRecord[] = Array.isArray(ledgerData?.payments)
-        ? ledgerData.payments
-        : [];
-      const reversalEntry: SettlementPaymentRecord = {
-        paidAtMs: now,
-        reference: `REV:${resolvedGatewayId}`,
-        recordedBy: "razorpayx-payout-reversal",
-        recordedByEmail: null,
-        note: `Reversal of RazorpayX payout ${resolvedGatewayId}: ${reason}`,
-        settledNetPaise: -existing.amountPaise,
       };
-      const nextLedgerNet = ledgerNet - existing.amountPaise;
-      const nextLedgerPayments = [...ledgerPayments, reversalEntry];
+
+      if (reversedUncredited) {
+        // ALL remaining reads BEFORE any write: the deterministic conflict row
+        // is annotated (and restored to needs_review) with the reversal.
+        const existingMarkerRaw = ledgerData?.manualRecoveryRequired;
+        const existingMarker: Partial<ManualRecoveryMarker> | null =
+          existingMarkerRaw &&
+          typeof existingMarkerRaw === "object" &&
+          !Array.isArray(existingMarkerRaw)
+            ? (existingMarkerRaw as Partial<ManualRecoveryMarker>)
+            : null;
+        const rawReferenceKey =
+          existingConflict?.referenceKey ||
+          existingMarker?.referenceKey ||
+          normalisePaymentReference(existing.utr || resolvedGatewayId || existing.id);
+        const referenceKey =
+          normalisePaymentReference(rawReferenceKey) || normalisePaymentReference(existing.id);
+        const referenceDisplay =
+          existingConflict?.reference ||
+          existingMarker?.reference ||
+          existing.utr ||
+          resolvedGatewayId ||
+          existing.id;
+        const claimedBranchId =
+          existingConflict?.claimedBranchId ||
+          existingMarker?.claimedBranchId ||
+          existing.branchId;
+        const claimedMonthKey =
+          existingConflict?.claimedMonthKey ||
+          existingMarker?.claimedMonthKey ||
+          existing.monthKey;
+        const claimedStatementId = existingConflict?.claimedStatementId || existing.statementId;
+        const claimedPaidAtMs = existingConflict ? existingConflict.claimedPaidAtMs : null;
+        const foreignFields = hasForeignClaim(existingConflict)
+          ? referenceConflictForeignFields(existingConflict)
+          : existingMarker?.foreignClaimedBranchId
+            ? {
+                foreignClaimedBranchId: existingMarker.foreignClaimedBranchId,
+                foreignClaimedMonthKey: existingMarker.foreignClaimedMonthKey ?? "",
+                foreignClaimedStatementId: existingMarker.foreignClaimedStatementId ?? "",
+                foreignClaimedPaidAtMs: existingMarker.foreignClaimedPaidAtMs ?? null,
+              }
+            : {};
+        const conflictDocId = settlementReferenceConflictDocId(referenceKey, existing.id);
+        const conflictRef = firestore.collection("unmatched_payments").doc(conflictDocId);
+        const conflictSnap = await tx.get(conflictRef);
+        const existingConflictRow = conflictSnap?.exists ? conflictSnap.data() : null;
+
+        const ledgerNet = Number(ledgerData?.settledNetPaise) || 0;
+        const markerStatement: SettlementStatement | undefined = stmtSnap?.exists
+          ? (stmtSnap.data() as SettlementStatement)
+          : ((currentStmt?.data as SettlementStatement | undefined) ?? undefined);
+        const outstandingPaise = markerStatement
+          ? Number(markerStatement.netPayablePaise) - ledgerNet
+          : (existingMarker?.outstandingPaise ?? 0);
+        const prior = existingMarker || {};
+        const previousReason =
+          prior.previousReason ??
+          (prior.reason && prior.reason !== "duplicate_payment_reference"
+            ? String(prior.reason)
+            : undefined);
+        const foreignNote = hasForeignClaim(existingConflict)
+          ? ` The same reference is also claimed by ${existingConflict?.foreignClaimedBranchId} / ${existingConflict?.foreignClaimedMonthKey} (statement ${existingConflict?.foreignClaimedStatementId || "unknown"}).`
+          : "";
+        const marker: ManualRecoveryMarker = {
+          ...prior,
+          statementId: existing.statementId,
+          branchId: existing.branchId,
+          monthKey: existing.monthKey,
+          outstandingPaise,
+          amountOwedByBranchPaise: prior.amountOwedByBranchPaise ?? 0,
+          surfacedAtMs: now,
+          reason: "duplicate_payment_reference",
+          payoutId: existing.id,
+          detectedAtMs: now,
+          conflictingAmountPaise: existing.amountPaise,
+          claimedBranchId,
+          claimedMonthKey,
+          referenceKey,
+          reference: referenceDisplay,
+          ...(previousReason ? { previousReason } : {}),
+          ...foreignFields,
+          note: `RazorpayX payout ${existing.id} was reversed after a duplicate-reference settle; no ledger credit was applied or reversed, and statement balances are unchanged. Manual recovery hold remains for bank reference ${referenceDisplay}${
+            claimedBranchId === existing.branchId && claimedMonthKey === existing.monthKey
+              ? ` (already recorded in ${existing.branchId} / ${existing.monthKey})`
+              : ` (claimed by ${claimedBranchId} / ${claimedMonthKey})`
+          }.${foreignNote} Reconcile before paying further.`,
+        };
+
+        const uncreditedUpdated: PayoutRecord = {
+          ...updated,
+          ledgerCreditApplied: false,
+          creditSkippedReason:
+            existing.creditSkippedReason || "duplicate_payment_reference",
+          reversedWithoutLedgerCredit: true,
+          ...(existingConflict ? { referenceConflict: existingConflict } : {}),
+        };
+
+        const reversalConflictPayload: Record<string, any> = {
+          status: "needs_review",
+          payoutReversed: true,
+          payoutReversedAtMs: now,
+          payoutRecordId: existing.id,
+          referenceKey,
+          ...foreignFields,
+          ...(existingConflictRow
+            ? {}
+            : {
+                eventId: null,
+                event: "payout:reversed_uncredited",
+                razorpayPayoutId: resolvedGatewayId,
+                branchId: existing.branchId,
+                monthKey: existing.monthKey,
+                statementId: existing.statementId,
+                reference: referenceDisplay,
+                claimedBranchId,
+                claimedMonthKey,
+                claimedStatementId,
+                claimedPaidAtMs,
+                creditedAmountPaise: existing.amountPaise,
+                receivedAt: FieldValue.serverTimestamp(),
+                reason: "settlement_reference_conflict",
+              }),
+        };
+
+        // WRITES. No ledger credit/statement mutation: only the reversal
+        // markers, the hold (preserving any existing recovery debt/reason)
+        // and the annotated conflict row.
+        tx.set(
+          payoutRef,
+          {
+            status: "reversed",
+            razorpayPayoutId: resolvedGatewayId,
+            gatewayStatus: "reversed",
+            failureReason: reason,
+            reversedAtMs: now,
+            updatedAtMs: now,
+            updatedAt: FieldValue.serverTimestamp(),
+            ledgerCreditApplied: false,
+            creditSkippedReason: uncreditedUpdated.creditSkippedReason,
+            reversedWithoutLedgerCredit: true,
+            ...(existingConflict ? { referenceConflict: existingConflict } : {}),
+          },
+          { merge: true }
+        );
+        tx.set(
+          ledgerRef,
+          {
+            payoutBlocked: true,
+            payoutBlockedReason: "duplicate_payment_reference",
+            payoutBlockedAtMs:
+              typeof ledgerData?.payoutBlockedAtMs === "number" &&
+              Number.isFinite(ledgerData.payoutBlockedAtMs)
+                ? ledgerData.payoutBlockedAtMs
+                : now,
+            manualRecoveryRequired: marker,
+            ...activePayoutReversalFields(ledgerData, existing.id),
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+        tx.set(conflictRef, reversalConflictPayload, { merge: true });
+
+        return {
+          record: uncreditedUpdated,
+          wasSettled: false,
+          reversedUncredited: true,
+          uncreditedReversal: {
+            referenceKey,
+            conflictDocId,
+            claimedBranchId,
+            claimedMonthKey,
+            claimedStatementId,
+            claimedPaidAtMs,
+            ...foreignFields,
+          },
+        };
+      }
 
       tx.set(
-        ledgerRef,
+        payoutRef,
         {
-          settledNetPaise: nextLedgerNet,
-          payments: nextLedgerPayments,
-          ...(ledgerData?.activePayoutId === existing.id
-            ? { activePayoutId: null, activePayoutStatus: "reversed" }
-            : { activePayoutStatus: "reversed" }),
+          status: "reversed",
+          razorpayPayoutId: resolvedGatewayId,
+          gatewayStatus: "reversed",
+          failureReason: reason,
+          reversedAtMs: now,
+          updatedAtMs: now,
           updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
 
-      if (stmtSnap?.exists) {
-        const stmt = stmtSnap.data() as SettlementStatement;
-        const stmtPayments = Array.isArray(stmt.payments) ? [...stmt.payments] : [];
-        const nextOutstanding = stmt.netPayablePaise - nextLedgerNet;
+      if (wasSettled) {
+        const ledgerNet = Number(ledgerData?.settledNetPaise) || 0;
+        const ledgerPayments: SettlementPaymentRecord[] = Array.isArray(ledgerData?.payments)
+          ? ledgerData.payments
+          : [];
+        const reversalEntry: SettlementPaymentRecord = {
+          paidAtMs: now,
+          reference: `REV:${resolvedGatewayId}`,
+          recordedBy: "razorpayx-payout-reversal",
+          recordedByEmail: null,
+          note: `Reversal of RazorpayX payout ${resolvedGatewayId}: ${reason}`,
+          settledNetPaise: -existing.amountPaise,
+        };
+        const nextLedgerNet = ledgerNet - existing.amountPaise;
+        const nextLedgerPayments = [...ledgerPayments, reversalEntry];
+
         tx.set(
-          stmtRef,
+          ledgerRef,
           {
-            paidStatus: nextOutstanding === 0 ? "paid" : "unpaid",
-            payments: [...stmtPayments, reversalEntry],
-            outstandingPaise: nextOutstanding,
-            paidUpdatedAt: FieldValue.serverTimestamp(),
+            settledNetPaise: nextLedgerNet,
+            payments: nextLedgerPayments,
+            ...activePayoutReversalFields(ledgerData, existing.id),
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+
+        if (stmtSnap?.exists) {
+          const stmt = stmtSnap.data() as SettlementStatement;
+          const stmtPayments = Array.isArray(stmt.payments) ? [...stmt.payments] : [];
+          const nextOutstanding = stmt.netPayablePaise - nextLedgerNet;
+          tx.set(
+            stmtRef,
+            {
+              paidStatus: nextOutstanding === 0 ? "paid" : "unpaid",
+              payments: [...stmtPayments, reversalEntry],
+              outstandingPaise: nextOutstanding,
+              paidUpdatedAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true }
+          );
+        }
+
+        if (currentStmt) {
+          const curStmt = currentStmt.data as SettlementStatement;
+          const curPayments = Array.isArray(curStmt.payments) ? [...curStmt.payments] : [];
+          const curOutstanding = curStmt.netPayablePaise - nextLedgerNet;
+          tx.set(
+            currentStmt.ref,
+            {
+              paidStatus: curOutstanding === 0 ? "paid" : "unpaid",
+              payments: [...curPayments, reversalEntry],
+              outstandingPaise: curOutstanding,
+              paidUpdatedAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true }
+          );
+        }
+      } else if (!ledgerData || ledgerData.activePayoutId === existing.id) {
+        tx.set(
+          ledgerRef,
+          {
+            activePayoutId: null,
+            activePayoutStatus: "reversed",
+            updatedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
       }
 
-      if (currentStmt) {
-        const curStmt = currentStmt.data as SettlementStatement;
-        const curPayments = Array.isArray(curStmt.payments) ? [...curStmt.payments] : [];
-        const curOutstanding = curStmt.netPayablePaise - nextLedgerNet;
-        tx.set(
-          currentStmt.ref,
-          {
-            paidStatus: curOutstanding === 0 ? "paid" : "unpaid",
-            payments: [...curPayments, reversalEntry],
-            outstandingPaise: curOutstanding,
-            paidUpdatedAt: FieldValue.serverTimestamp(),
-          },
-          { merge: true }
-        );
-      }
-    } else if (!ledgerData || ledgerData.activePayoutId === existing.id) {
-      tx.set(
-        ledgerRef,
-        {
-          activePayoutId: null,
-          activePayoutStatus: "reversed",
-          updatedAt: FieldValue.serverTimestamp(),
-        },
-        { merge: true }
-      );
+      return { record: updated, wasSettled, reversedUncredited: false };
     }
+  );
 
-    return { record: updated, wasSettled };
-  });
-
-  if (reversed.wasSettled) {
+  if (reversed.reversedUncredited) {
+    // Exactly ONE deterministic HIGH alert on the first transition to reversed;
+    // a replay returns early inside the transaction with no flags.
+    const detail = reversed.uncreditedReversal;
+    await captureOpsFailure({
+      snapshotId: opsFailureSnapshotId(
+        "settlement_reversal_of_uncredited_payout",
+        reversed.record.id
+      ),
+      message: `RazorpayX payout ${reversed.record.id} (${reversed.record.razorpayPayoutId || "unknown"}) was reversed after a duplicate-reference settle for ${reversed.record.branchId} ${reversed.record.monthKey}; no ledger credit existed to reverse and statement balances are unchanged. The manual recovery hold remains for bank reference ${detail?.referenceKey || "unknown"}; reconcile before paying further.`,
+      context: {
+        payoutId: reversed.record.id,
+        branchId: reversed.record.branchId,
+        monthKey: reversed.record.monthKey,
+        referenceKey: detail?.referenceKey ?? null,
+        conflictDocId: detail?.conflictDocId ?? null,
+        claimedBranchId: detail?.claimedBranchId ?? null,
+        claimedMonthKey: detail?.claimedMonthKey ?? null,
+        claimedStatementId: detail?.claimedStatementId ?? null,
+        claimedPaidAtMs: detail?.claimedPaidAtMs ?? null,
+        ...(detail?.foreignClaimedBranchId
+          ? {
+              foreignClaimedBranchId: detail.foreignClaimedBranchId,
+              foreignClaimedMonthKey: detail.foreignClaimedMonthKey,
+              foreignClaimedStatementId: detail.foreignClaimedStatementId,
+              foreignClaimedPaidAtMs: detail.foreignClaimedPaidAtMs,
+            }
+          : {}),
+      },
+      severity: "high",
+    });
+  } else if (reversed.wasSettled) {
     await captureErrorSnapshot({
       source: "payments",
       severity: "high",

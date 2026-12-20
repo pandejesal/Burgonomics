@@ -1773,27 +1773,51 @@ export async function resolveSettlementReferenceConflict(
         409
       );
     }
-    const reference = String(payout.utr || payout.razorpayPayoutId || payout.id || "");
-    const referenceKey = normalisePaymentReference(reference);
-    if (!referenceKey) {
+    // R5-P3: a late UTR can replace the reference a hold was keyed on (settle
+    // with no UTR keyed the duplicate hold on the gateway payout id; later
+    // payout.updated fills in the real bank UTR). Collect every normalised
+    // reference the payout legitimately carries and resolve against the one
+    // the marker actually names instead of only `utr || razorpayPayoutId`.
+    const candidateKeys: string[] = [];
+    const seenKeys = new Set<string>();
+    for (const raw of [payout.utr, payout.razorpayPayoutId, payout.id, payoutId]) {
+      const key = normalisePaymentReference(raw);
+      if (key && !seenKeys.has(key)) {
+        seenKeys.add(key);
+        candidateKeys.push(key);
+      }
+    }
+    if (candidateKeys.length === 0) {
       throw new SettlementError(
         "SETTLEMENT_PAYOUT_CORRUPT",
         `Payout ${payoutId} has no bank reference to resolve`,
         409
       );
     }
-    const conflictDocId = settlementReferenceConflictDocId(referenceKey, payoutId);
     const ledgerRef = db
       .collection(SETTLEMENT_PAYMENTS)
       .doc(`${branchId}_${monthKey}`);
-    const conflictRef = db.collection("unmatched_payments").doc(conflictDocId);
-    // ALL READS FIRST.
-    const [ledgerSnap, conflictSnap]: any[] = await Promise.all([
-      tx.get(ledgerRef),
-      tx.get(conflictRef),
-    ]);
+    const conflictRefsByKey = new Map<string, any>();
+    for (const key of candidateKeys) {
+      conflictRefsByKey.set(
+        key,
+        db
+          .collection("unmatched_payments")
+          .doc(settlementReferenceConflictDocId(key, payoutId))
+      );
+    }
+    // ALL READS FIRST: ledger + every candidate conflict row.
+    const ledgerSnap: any = await tx.get(ledgerRef);
+    const conflictSnapsByKey = new Map<string, any>();
+    for (const key of candidateKeys) {
+      conflictSnapsByKey.set(key, await tx.get(conflictRefsByKey.get(key)));
+    }
     const ledger = ledgerSnap?.exists ? (ledgerSnap.data() as any) : null;
-    const conflictRow = conflictSnap?.exists ? (conflictSnap.data() as any) : null;
+    const conflictRowByKey = new Map<string, any>();
+    for (const key of candidateKeys) {
+      const snap = conflictSnapsByKey.get(key);
+      conflictRowByKey.set(key, snap?.exists ? snap.data() : null);
+    }
     const marker =
       ledger?.manualRecoveryRequired &&
       typeof ledger.manualRecoveryRequired === "object" &&
@@ -1802,22 +1826,27 @@ export async function resolveSettlementReferenceConflict(
         : null;
 
     if (ledger?.payoutBlocked !== true) {
-      // Idempotent replay: this exact conflict row was already resolved.
-      if (
-        String(conflictRow?.status || "") === "resolved" &&
-        String(conflictRow?.resolvedPayoutId || "") === payoutId &&
-        String(conflictRow?.referenceKey || "") === referenceKey
-      ) {
-        return {
-          resolved: false,
-          alreadyResolved: true,
-          payoutId,
-          branchId,
-          monthKey,
-          referenceKey,
-          conflictDocId,
-          marker: null as Record<string, any> | null,
-        };
+      // Idempotent replay: this payout's conflict row was already resolved,
+      // under ANY of its legitimate reference keys (e.g. the gateway id key
+      // the hold was originally opened on before the late UTR arrived).
+      for (const key of candidateKeys) {
+        const conflictRow = conflictRowByKey.get(key);
+        if (
+          String(conflictRow?.status || "") === "resolved" &&
+          String(conflictRow?.resolvedPayoutId || "") === payoutId &&
+          String(conflictRow?.referenceKey || "") === key
+        ) {
+          return {
+            resolved: false,
+            alreadyResolved: true,
+            payoutId,
+            branchId,
+            monthKey,
+            referenceKey: key,
+            conflictDocId: settlementReferenceConflictDocId(key, payoutId),
+            marker: null as Record<string, any> | null,
+          };
+        }
       }
       throw new SettlementError(
         "SETTLEMENT_REFERENCE_CONFLICT_STALE",
@@ -1845,17 +1874,30 @@ export async function resolveSettlementReferenceConflict(
       );
     }
     const markerReferenceKey = String(marker?.referenceKey || "");
-    if (markerReferenceKey && markerReferenceKey !== referenceKey) {
+    if (!markerReferenceKey || !candidateKeys.includes(markerReferenceKey)) {
       throw new SettlementError(
         "SETTLEMENT_REFERENCE_CONFLICT_STALE",
-        `The hold on ${branchId} / ${monthKey} names reference ${markerReferenceKey}, not ${referenceKey}; refresh before resolving`,
+        `The hold on ${branchId} / ${monthKey} names reference ${
+          markerReferenceKey || "none"
+        }, which does not match payout ${payoutId}'s references (${candidateKeys.join(", ")}); refresh before resolving`,
         409
       );
     }
-    if (!conflictRow || String(conflictRow.referenceKey || "") !== referenceKey) {
+    // Resolve under the marker's actual key so audit/resolution name what the
+    // hold was opened against.
+    const referenceKey = markerReferenceKey;
+    const conflictDocId = settlementReferenceConflictDocId(referenceKey, payoutId);
+    const conflictRef = conflictRefsByKey.get(referenceKey);
+    const conflictRow = conflictRowByKey.get(referenceKey);
+    const conflictRowPayoutId = String(conflictRow?.payoutRecordId || conflictRow?.payoutId || "");
+    if (
+      !conflictRow ||
+      String(conflictRow.referenceKey || "") !== referenceKey ||
+      conflictRowPayoutId !== payoutId
+    ) {
       throw new SettlementError(
         "SETTLEMENT_REFERENCE_CONFLICT_STALE",
-        `The parked conflict row for ${referenceKey} / ${payoutId} is missing or names another reference; refusing to resolve`,
+        `The parked conflict row for ${referenceKey} / ${payoutId} is missing or names another reference or payout; refusing to resolve`,
         409
       );
     }
