@@ -2,7 +2,7 @@
   "purpose": "Isolated, sanitized records for the customer-app E2E (A08 C14/C09). Nothing here touches a real outlet, a real customer, or the shared catalogue: the products are CLONES placed under a NEW test-only restId whose outlet (petpoojaStoreId) is deliberately null, so no KOT can ever reach a kitchen that is not ours to ring.",
   "schemaVerifiedAgainst": [
     "burgonomics-foundation-core/src/features/menu/services/menuService.ts:213 - the customer menu reads products with where(\"restId\", \"==\", restId)",
-    "burgonomics-foundation-core/src/features/menu/services/menuService.ts:191-196 - resolveRestId(storeId) = stores/{storeId}.petpoojaRestId (falls back to the raw storeId when absent)",
+    "burgonomics-foundation-core/src/features/menu/services/menuService.ts:364-406 - resolveVerifiedMenuScope(storeId) tries outletConfigService.getMenuScope(storeId) first (the outlet-config HTTP endpoint is the source of truth, cached per store); only on failure does readLegacyStoreRestId (336-347) read stores/{storeId}.petpoojaRestId as an UNCACHED transitional fallback. It never falls back to the raw store id: unresolved returns MENU_SCOPE_UNRESOLVED and callers fail closed.",
     "burgonomics-foundation-core/src/features/stores/services/storesService.ts:88-99 - the directory reads the `stores` collection, falling back to `admin_stores`",
     "burgonomics-foundation-core/src/features/stores/services/storesService.ts:94 - FAIL CLOSED: a store doc without finite lat/lng is DROPPED, not rendered",
     "burgonomics-foundation-core/src/features/stores/services/storesService.ts:60-64 - fulfillment modes are deny-by-default; `supports` must grant each mode explicitly",
@@ -17,7 +17,7 @@
   },
   "restIdIsTheMenuKey": {
     "testRestId": "e2e_rest_<runId>",
-    "rule": "Products are listed by `restId`, NOT by branch. Both the store doc's petpoojaRestId AND every cloned product's restId MUST be set to this one run-scoped value.",
+    "rule": "Products are listed by `restId`, NOT by branch. The outlet-config endpoint is tried first; this isolated test store has no outlet-config linkage, so its legacy store doc petpoojaRestId (the uncached fallback) AND every cloned product's restId MUST be set to this one run-scoped value.",
     "whyItMatters": "The store's restId is the ONLY thing that makes a cloned product appear in that store's menu, and it is the ONLY thing that keeps a clone OUT of a real outlet's menu. get docs with the wrong key are simply invisible."
   },
   "store": {

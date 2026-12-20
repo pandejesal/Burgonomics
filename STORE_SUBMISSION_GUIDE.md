@@ -226,7 +226,7 @@ sandbox payment: none of those exist in the app.
 
 - **Crash Logs / Analytics**: **NOT collected** — neither app ships Crashlytics, an analytics SDK, or any analytics event logging. Verified in both `package.json` files and both `android/app/build.gradle` files; the partner app's `firebase-analytics` dependency was removed 2026-11-30. Do not declare on either form.
 - **Partner release APK permissions (2026-11-30)**: `INTERNET`, `ACCESS_NETWORK_STATE`, `VIBRATE`, `POST_NOTIFICATIONS`, `C2DM.RECEIVE` and the app's own dynamic-receiver permission only. `AD_ID`, `ACCESS_ADSERVICES_*` and `BIND_GET_INSTALL_REFERRER_SERVICE` are absent (stripped in `burgonomics-partner/android/app/src/main/AndroidManifest.xml`). There is no advertising or install-attribution collection to declare.
-- **Data Encryption in Transit**: Yes (HTTPS / TLS 1.3 enforced).
+- **Data Encryption in Transit**: Yes (HTTPS / TLS).
 - **Account Deletion Mechanism (Customer)**: In-app **Profile → Settings → Delete Account** exists. A
   public web deletion page now ships at `/legal/delete-account` (generated into
   `public/legal/delete-account/index.html` by `render-legal-html.ts`, linked from `/legal/`); staging URL

@@ -835,13 +835,20 @@ dry-run first. Pre-change snapshot:
 
 **What was deliberately NOT cleared, and why the cleanup plan was wrong about
 it.** `stores/*.petpoojaRestId` (`rest_<slug>` on all 16) *looks* like the same
-class of placeholder but is load-bearing:
-`burgonomics-foundation-core/src/features/menu/services/menuService.ts` resolves
-a store's product scope from it (`resolveRestId`, falling back to the store id
-only when empty) and then queries `products.where("restId", "==", …)`. The seeded
-products carry the matching value (`hl-road | rest_navrangpura`, 56 docs each).
-Nulling it would have fallen back to `str_001` and **emptied all 16 delivery
-menus** — a self-inflicted outage dressed up as cleanup. `branches/*.petpoojaRestId`
+class of placeholder but is still the legacy transitional menu join:
+`burgonomics-foundation-core/src/features/menu/services/menuService.ts`
+`resolveVerifiedMenuScope(storeId)` first calls
+`outletConfigService.getMenuScope(storeId)` — the outlet-config HTTP endpoint is
+the source of truth and a successful answer is cached per store. Only if that
+fails does it try `readLegacyStoreRestId(storeId)`, reading
+`stores/{storeId}.petpoojaRestId` as an **uncached** transitional fallback; it
+NEVER falls back to the raw store id. If neither resolves it returns
+`MENU_SCOPE_UNRESOLVED` and callers fail closed with an empty menu. Products are
+then queried with `products.where("restId", "==", …)` and the seeded products
+carry the matching value (`hl-road | rest_navrangpura`, 56 docs each). Do not
+blank the legacy field while it is still the fallback; keep the restID mirrored
+on `stores/{storeId}.petpoojaRestId` and verify outlet-config linkage plus test
+every store's menu before and after such a change. `branches/*.petpoojaRestId`
 (`rest_<slug>` on all 25) is genuinely read by nothing — grepped across
 `functions/`, `burgonomics-partner/` and `burgonomics-foundation-core/` — so it is
 left alone rather than churned.

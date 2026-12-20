@@ -428,20 +428,27 @@ Delivery menu for the store is empty.
    branch's rest code). Production runs with `BRANCH_SECRETS_STRICT=true`,
    which suppresses the legacy `branches.petpoojaStoreId` read entirely: a
    binding written only on the staff-readable `branches` doc is invisible to
-   every outbound POS path. Also write the SAME restID to
-   `stores/{storeId}.petpoojaRestId` (the Delivery-menu join key — see the
-   warning below).
+   every outbound POS path. Also keep the restID mirrored on
+   `stores/{storeId}.petpoojaRestId` (the legacy transitional Delivery-menu
+   fallback — see the warning below), and verify the outlet-config linkage plus
+   test every store's menu before and after.
 2. Set Firestore `stores/{storeId}.partnerBranchId = "{branchId}"`.
 
 > **Do NOT "clean up" old `rest_*` / `str_*` values without reading this.**
 > `stores/{id}.petpoojaRestId` looks like a placeholder when it holds
-> `rest_<slug>`, but it is the **join key the Delivery menu resolves on**:
-> `burgonomics-foundation-core` `menuService.resolveRestId` reads it, falls back
-> to the store id only when it is EMPTY, then queries
-> `products.where("restId", "==", …)` — and the seeded products carry the
-> matching value. Blanking it falls back to the store id, matches nothing, and
-> **empties that store's menu in the customer app**. Test every store's menu
-> before and after such a change.
+> `rest_<slug>`, but the Delivery menu resolves its product scope through
+> `burgonomics-foundation-core` `menuService.resolveVerifiedMenuScope(storeId)`:
+> it first calls `outletConfigService.getMenuScope(storeId)` — the outlet-config
+> HTTP endpoint is the source of truth and a successful answer is cached per
+> store. Only if that fails does it try `readLegacyStoreRestId(storeId)`, reading
+> `stores/{storeId}.petpoojaRestId` as an **uncached** transitional fallback; it
+> NEVER falls back to the raw store id. If neither resolves it returns
+> `MENU_SCOPE_UNRESOLVED` and callers fail closed with an empty menu. Products
+> are queried with `where("restId", "==", restId)` and the seeded products carry
+> the matching value. Do not blank the legacy field while it is still the
+> fallback, keep the restID mirrored on `stores/{storeId}.petpoojaRestId`, and
+> verify outlet-config linkage plus test every store's menu before and after
+> such a change.
 > `branches/{id}.petpoojaStoreId` is the opposite case: it is the LEGACY
 > binding field on a staff-readable document. Under
 > `BRANCH_SECRETS_STRICT=true` (production) it is not read at all — the

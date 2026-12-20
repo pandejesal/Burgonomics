@@ -24,7 +24,7 @@
     "created stores/demo"
   ],
   "notTouched": {
-    "stores/*.petpoojaRestId": "load-bearing: menuService resolves the store's product scope from it",
+    "stores/*.petpoojaRestId": "2026-10-17 snapshot note: legacy UNCACHED transitional fallback for menuService.resolveVerifiedMenuScope; the outlet-config endpoint is authoritative now (never falls back to the raw store id)",
     "branches/*.petpoojaRestId": "read by nothing"
   }
 }

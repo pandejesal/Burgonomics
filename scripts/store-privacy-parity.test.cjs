@@ -431,6 +431,44 @@ function partnerLocationProblems(guideText, manifestText) {
   return problems;
 }
 
+/**
+ * W35-R7-P3-6: the Customer Play Data Safety row promised "HTTPS / TLS 1.3
+ * enforced" with no evidence that TLS 1.3 is enforced (Firebase Hosting
+ * terminates TLS and nothing in this repo pins a TLS version), while the
+ * Partner row says only "HTTPS / TLS". Both rows must make the same honest
+ * claim.
+ */
+function transitEncryptionProblems(guideText) {
+  const problems = [];
+  if (/TLS\s*1\.3/i.test(guideText)) {
+    problems.push(`${GUIDE}: claims TLS 1.3 enforcement with no evidence; state HTTPS / TLS only`);
+  }
+  const rows = guideText
+    .split(/\r?\n/)
+    .filter((line) => /^- \*\*Data Encryption in Transit\*\*:/.test(line));
+  if (rows.length < 2) {
+    problems.push(`${GUIDE}: expected both Customer and Partner Data Encryption in Transit rows`);
+  }
+  for (const row of rows) {
+    if (!/^- \*\*Data Encryption in Transit\*\*: Yes \(HTTPS \/ TLS\)\.$/.test(row.trim())) {
+      problems.push(`${GUIDE}: Data Encryption in Transit row must read "Yes (HTTPS / TLS).": ${row.trim()}`);
+    }
+  }
+  return problems;
+}
+
+test("Data Encryption in Transit claims HTTPS/TLS only, never an unproven TLS 1.3 enforcement", () => {
+  const guide = read(GUIDE);
+  assert.deepEqual(transitEncryptionProblems(guide), []);
+
+  // Negative fixture: the old TLS 1.3 claim must be rejected.
+  const stale = guide.replace("Yes (HTTPS / TLS).", "Yes (HTTPS / TLS 1.3 enforced).");
+  assert.notEqual(stale, guide, "fixture must restore the TLS 1.3 claim");
+  const problems = transitEncryptionProblems(stale);
+  assert.ok(problems.some((problem) => /TLS 1\.3/.test(problem)), problems.join("\n"));
+  assert.ok(problems.some((problem) => /must read "Yes \(HTTPS \/ TLS\)\."/.test(problem)), problems.join("\n"));
+});
+
 test("the Partner Play location answer matches the stripped manifest and Partner Apple section", () => {
   const guide = read(GUIDE);
   const manifest = read(PARTNER_ANDROID_MANIFEST);

@@ -6026,3 +6026,465 @@ test("REGRESSION: the incomplete seed-admin command is rejected; complete and en
     "SEED_ADMIN_EMAIL=<owner email> SEED_ADMIN_PHONE=<E.164 phone> npm --prefix functions run backfill:seed-admin -- --uid <uid> --outlets ./outlets.json";
   assert.deepEqual(seedAdminCommandProblems("PRODUCTION_LAUNCH_INPUTS.md", envFallback).problems, []);
 });
+
+// --- Wave 35 root doc/tooling truth (R4 P2 / R7 P3-1..P3-4) -----------------
+
+/**
+ * W35-R4-1: `menuService.resolveVerifiedMenuScope(storeId)` resolves the
+ * Delivery menu scope through the outlet-config endpoint first
+ * (`outletConfigService.getMenuScope`, cached per store) and only on failure
+ * through the legacy `stores/{storeId}.petpoojaRestId` field as an UNCACHED
+ * transitional fallback. It never falls back to the raw store id; an unresolved
+ * store returns `MENU_SCOPE_UNRESOLVED` and callers fail closed. The retired
+ * `resolveRestId` helper and store-id fallback docs must not return.
+ */
+function menuScopeBlocks(text) {
+  const blocks = [];
+  let current = [];
+  let start = 0;
+  const flush = () => {
+    if (current.length) {
+      blocks.push({ start, text: current.join(" ").replace(/\s+/g, " ") });
+    }
+    current = [];
+  };
+  text.split(/\r?\n/).forEach((line, index) => {
+    if (line.trim() === "") {
+      flush();
+      return;
+    }
+    // Blockquote paragraphs are contiguous `>` lines; strip the marker so a
+    // wrapped sentence is judged as one text run.
+    const clean = line.replace(/^\s{0,3}>\s?/, "").trim();
+    if (!current.length) start = index;
+    current.push(clean);
+  });
+  flush();
+  return blocks;
+}
+
+function staleMenuScopeProblems(name, text) {
+  const problems = [];
+  for (const block of menuScopeBlocks(text)) {
+    if (/\bresolveRestId\b/.test(block.text)) {
+      problems.push(`${name}:${block.start + 1} names the retired resolveRestId helper: ${block.text.slice(0, 160)}`);
+    }
+    for (const match of block.text.matchAll(/\bfall(?:s|ing)?\s+back\s+to\s+the\s+(?:raw\s+)?store\s?id\b/gi)) {
+      const prefix = block.text.slice(0, match.index);
+      if (/\b(?:never|not|no\s+longer|does\s+not|doesn't|must\s+not|cannot)\b[^.;]*$/i.test(prefix)) continue;
+      problems.push(
+        `${name}:${block.start + 1} claims the menu scope falls back to the raw store id: ${block.text.slice(0, 160)}`,
+      );
+    }
+  }
+  return problems;
+}
+
+test("shipped root/reference docs describe the current verified menu scope, never resolveRestId/store-id fallback", () => {
+  const docs = shippedMarkdown(ROOT).filter((rel) => !rel.includes("/") || rel.startsWith("references/"));
+  for (const required of ["PRODUCTION_RUNBOOK.md", "references/petpooja_save_order_api.md"]) {
+    assert.ok(docs.includes(required), `${required} must be in the scanned menu-scope doc set`);
+  }
+  const problems = docs.flatMap((rel) =>
+    staleMenuScopeProblems(rel, readFileSync(path.join(ROOT, rel), "utf8")),
+  );
+  assert.deepEqual(problems, [], problems.join("\n"));
+
+  // Current truth must be stated where operators and implementers read it.
+  for (const rel of ["PRODUCTION_RUNBOOK.md", "references/petpooja_save_order_api.md"]) {
+    const text = readFileSync(path.join(ROOT, rel), "utf8");
+    for (const token of [
+      "resolveVerifiedMenuScope",
+      "getMenuScope",
+      "readLegacyStoreRestId",
+      "MENU_SCOPE_UNRESOLVED",
+    ]) {
+      assert.ok(text.includes(token), `${rel} must name ${token}`);
+    }
+  }
+});
+
+test("REGRESSION: stale resolveRestId/store-id fallback wording fails; the corrected wording passes", () => {
+  const staleRunbook = [
+    "> `burgonomics-foundation-core` `menuService.resolveRestId` reads it, falls back",
+    "> to the store id only when it is EMPTY, then queries",
+    "> `products.where(\"restId\", \"==\", …)`",
+  ].join("\n");
+  const staleProblems = staleMenuScopeProblems("PRODUCTION_RUNBOOK.md", staleRunbook);
+  assert.equal(staleProblems.length, 2, staleProblems.join("\n"));
+  assert.ok(staleProblems.some((p) => /resolveRestId/.test(p)), staleProblems.join("\n"));
+  assert.ok(staleProblems.some((p) => /falls back to the raw store id/.test(p)), staleProblems.join("\n"));
+
+  const staleApi =
+    "resolves a store's product scope from it (`resolveRestId`, falling back to the store id only when empty)";
+  assert.equal(staleMenuScopeProblems("references/petpooja_save_order_api.md", staleApi).length, 2);
+
+  const rawStoreId = "resolveVerifiedMenuScope falls back to the raw storeId when absent";
+  assert.equal(staleMenuScopeProblems("fixture.md", rawStoreId).length, 1);
+
+  const corrected = [
+    "`menuService.resolveVerifiedMenuScope(storeId)` first calls",
+    "`outletConfigService.getMenuScope(storeId)` — the outlet-config HTTP endpoint is",
+    "the source of truth (cached per store). Only if that fails does it try",
+    "`readLegacyStoreRestId(storeId)`, reading `stores/{storeId}.petpoojaRestId` as an",
+    "**uncached** transitional fallback; it NEVER falls back to the raw store id.",
+    "If neither resolves it returns `MENU_SCOPE_UNRESOLVED` and callers fail closed.",
+  ].join("\n");
+  assert.deepEqual(staleMenuScopeProblems("fixture.md", corrected), []);
+});
+
+/** Order status vocabulary emitted by functions/src/modules/orders/orderStatus.ts. */
+const ORDER_STATUS_SOURCE = "functions/src/modules/orders/orderStatus.ts";
+
+function orderStatusVocabulary(root) {
+  const source = readFileSync(path.join(root, ORDER_STATUS_SOURCE), "utf8");
+  const codes = new Set([...source.matchAll(/\bcode:\s*"([A-Z][A-Z0-9_]*)"/g)].map((match) => match[1]));
+  const meta = /interface DeliveryStatusMeta \{([\s\S]*?)\n\}/.exec(source)?.[1] ?? "";
+  const kindDecl = /kind:\s*([^;]+);/.exec(meta)?.[1] ?? "";
+  const kinds = new Set([...kindDecl.matchAll(/"([a-z_]+)"/g)].map((match) => match[1]));
+  return { codes, kinds };
+}
+
+/** The persisted `status: { ... }` object inside the Order interface, plus its leading doc comment. */
+function orderStatusSchemaBlock(schemaText) {
+  const lines = schemaText.split(/\r?\n/);
+  const start = lines.findIndex((line) => /^ {2}status:\s*\{/.test(line));
+  if (start === -1) return null;
+  let blockStart = start;
+  while (blockStart > 0 && /^ {2}\/\//.test(lines[blockStart - 1])) blockStart -= 1;
+  const end = lines.findIndex((line, index) => index > start && /^ {2}\};/.test(line));
+  if (end === -1) return null;
+  return lines.slice(blockStart, end + 1).join("\n");
+}
+
+const RETIRED_ORDER_STATUS_UNION =
+  /status:\s*'pending'\s*\|\s*'accepted'\s*\|\s*'preparing'\s*\|\s*'ready'\s*\|\s*'out_for_delivery'\s*\|\s*'delivered'\s*\|\s*'cancelled'/;
+
+function orderStatusSchemaProblems(schemaText, vocabulary) {
+  const problems = [];
+  if (RETIRED_ORDER_STATUS_UNION.test(schemaText)) {
+    problems.push("Order.status still documents the retired lowercase string union");
+  }
+  const block = orderStatusSchemaBlock(schemaText);
+  if (!block) return [...problems, "orders.status persisted object block is missing"];
+  const codeDecl = /code:[\s\S]*?;/.exec(block)?.[0] ?? "";
+  const documentedCodes = new Set(
+    [...codeDecl.matchAll(/['"]([A-Z][A-Z0-9_]*)['"]/g)].map((match) => match[1]),
+  );
+  for (const code of vocabulary.codes) {
+    if (!documentedCodes.has(code)) problems.push(`Order.status.code is missing ${code}`);
+  }
+  for (const code of documentedCodes) {
+    if (!vocabulary.codes.has(code)) problems.push(`Order.status.code documents unknown ${code}`);
+  }
+  const kindDecl = /kind:\s*([^;]+);/.exec(block)?.[1] ?? "";
+  const documentedKinds = new Set([...kindDecl.matchAll(/['"]([a-z_]+)['"]/g)].map((match) => match[1]));
+  for (const kind of vocabulary.kinds) {
+    if (!documentedKinds.has(kind)) problems.push(`Order.status.kind is missing ${kind}`);
+  }
+  for (const kind of documentedKinds) {
+    if (!vocabulary.kinds.has(kind)) problems.push(`Order.status.kind documents unknown ${kind}`);
+  }
+  if (!/PARTNER_TO_DELIVERY/.test(block)) {
+    problems.push("Order.status must explain the PARTNER_TO_DELIVERY partner-input mapping");
+  }
+  if (!/bare[- ]string/i.test(block)) {
+    problems.push("Order.status must note legacy bare-string status values are tolerated");
+  }
+  return problems;
+}
+
+test("Order.status documents the persisted DeliveryStatusMeta vocabulary from orderStatus.ts", () => {
+  const schema = readFileSync(path.join(ROOT, "references/firestore_schema.md"), "utf8");
+  const vocabulary = orderStatusVocabulary(ROOT);
+  assert.equal(
+    vocabulary.codes.size,
+    10,
+    `expected 10 emitted status codes, found ${[...vocabulary.codes].join(", ")}`,
+  );
+  for (const code of [
+    "PLACED",
+    "CONFIRMED",
+    "PREPARING",
+    "READY_FOR_PICKUP",
+    "OUT_FOR_DELIVERY",
+    "DELIVERED",
+    "CANCELLED",
+    "READY_TO_SERVE",
+    "COMPLETED",
+    "PICKED_UP",
+  ]) {
+    assert.ok(vocabulary.codes.has(code), `orderStatus.ts must still emit ${code}`);
+  }
+  assert.deepEqual(
+    [...vocabulary.kinds].sort(),
+    ["cancelled", "completed", "failed", "in_progress", "unknown", "upcoming"],
+  );
+  assert.deepEqual(orderStatusSchemaProblems(schema, vocabulary), []);
+});
+
+test("REGRESSION: the retired lowercase Order.status union and missing/unknown codes fail", () => {
+  const schema = readFileSync(path.join(ROOT, "references/firestore_schema.md"), "utf8");
+  const vocabulary = orderStatusVocabulary(ROOT);
+
+  const stale = schema.replace(
+    /  status: \{[\s\S]*?\n  \};/,
+    "  status: 'pending' | 'accepted' | 'preparing' | 'ready' | 'out_for_delivery' | 'delivered' | 'cancelled';",
+  );
+  assert.notEqual(stale, schema, "fixture must restore the retired lowercase union");
+  const staleProblems = orderStatusSchemaProblems(stale, vocabulary);
+  assert.ok(staleProblems.some((p) => /retired lowercase string union/.test(p)), staleProblems.join("\n"));
+  assert.ok(staleProblems.some((p) => /persisted object block is missing/.test(p)), staleProblems.join("\n"));
+
+  const missingCode = schema.replace("\n      | 'PICKED_UP'", "");
+  assert.notEqual(missingCode, schema, "fixture must drop PICKED_UP");
+  assert.ok(
+    orderStatusSchemaProblems(missingCode, vocabulary).some((p) => /missing PICKED_UP/.test(p)),
+    orderStatusSchemaProblems(missingCode, vocabulary).join("\n"),
+  );
+
+  const unknownCode = schema.replace("| 'PICKED_UP'", "| 'PICKED_UP' | 'SHIPPED'");
+  assert.notEqual(unknownCode, schema, "fixture must add an unknown code");
+  assert.ok(
+    orderStatusSchemaProblems(unknownCode, vocabulary).some((p) => /unknown SHIPPED/.test(p)),
+    orderStatusSchemaProblems(unknownCode, vocabulary).join("\n"),
+  );
+});
+
+/** All TypeScript source text under functions/src (read-only corpus for literal pins). */
+function functionsSourceCorpus(root) {
+  const dir = path.join(root, "functions", "src");
+  const files = [];
+  const walk = (absolute) => {
+    for (const entry of readdirSync(absolute, { withFileTypes: true })) {
+      const full = path.join(absolute, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.name.endsWith(".ts")) files.push(full);
+    }
+  };
+  walk(dir);
+  return files.map((file) => readFileSync(file, "utf8")).join("\n");
+}
+
+function paymentAuditSection(schemaText) {
+  const heading = "### `payment_audits/{auditId}`";
+  const start = schemaText.indexOf(heading);
+  if (start === -1) return null;
+  const after = schemaText.slice(start + heading.length);
+  const next = after.search(/\n### /);
+  return heading + (next === -1 ? after : after.slice(0, next));
+}
+
+const PAYMENT_AUDIT_ACTIONS = [
+  "payment_captured",
+  "refund_processed",
+  "coupon_released_after_gateway_refusal",
+];
+const PAYMENT_AUDIT_RETIRED = [
+  "payment_verified",
+  "refund_initiated",
+  "dispute_logged",
+  "gstAmount",
+  "brandRoyaltyPaise",
+];
+const PAYMENT_AUDIT_DOC_PREFIXES = ["aud_evt_", "aud_payout_evt_", "aud_rfnd_", "aud_mint_"];
+
+function paymentAuditDocProblems(schemaText, functionsSource) {
+  const problems = [];
+  const section = paymentAuditSection(schemaText);
+  if (!section) return ["payment_audits schema section is missing"];
+  for (const literal of PAYMENT_AUDIT_RETIRED) {
+    if (new RegExp(`\\b${literal}\\b`).test(section)) {
+      problems.push(`payment_audits still documents retired literal ${literal}`);
+    }
+  }
+  const actions = new Set(
+    [...section.matchAll(/\baction:\s*['"]([a-z0-9_]+)['"]/g)].map((match) => match[1]),
+  );
+  for (const action of PAYMENT_AUDIT_ACTIONS) {
+    if (!actions.has(action)) problems.push(`payment_audits is missing documented action ${action}`);
+  }
+  for (const action of actions) {
+    if (!functionsSource.includes(`"${action}"`) && !functionsSource.includes(`'${action}'`)) {
+      problems.push(`payment_audits action ${action} does not exist in functions/src`);
+    }
+  }
+  for (const prefix of PAYMENT_AUDIT_DOC_PREFIXES) {
+    if (!section.includes(prefix)) problems.push(`payment_audits is missing doc-id prefix ${prefix}`);
+    if (!functionsSource.includes(prefix)) {
+      problems.push(`payment_audits doc-id prefix ${prefix} does not exist in functions/src`);
+    }
+  }
+  return problems;
+}
+
+test("payment_audits documents the real heterogeneous writers and action literals in functions/src", () => {
+  const schema = readFileSync(path.join(ROOT, "references/firestore_schema.md"), "utf8");
+  const source = functionsSourceCorpus(ROOT);
+  assert.deepEqual(paymentAuditDocProblems(schema, source), []);
+  for (const prefix of PAYMENT_AUDIT_DOC_PREFIXES) {
+    assert.ok(source.includes(prefix), `functions/src must still write ${prefix} rows`);
+  }
+  for (const action of PAYMENT_AUDIT_ACTIONS) {
+    assert.ok(source.includes(`"${action}"`), `functions/src must still write action ${action}`);
+  }
+});
+
+test("REGRESSION: retired payment_audits fields/actions and phantom actions fail", () => {
+  const schema = readFileSync(path.join(ROOT, "references/firestore_schema.md"), "utf8");
+  const source = functionsSourceCorpus(ROOT);
+
+  const retiredBlock = [
+    "### `payment_audits/{auditId}`",
+    "```typescript",
+    "interface PaymentAudit {",
+    "  event: 'payment_verified' | 'refund_initiated' | 'dispute_logged';",
+    "  gstAmount: number;",
+    "  brandRoyaltyPaise: number;",
+    "}",
+    "```",
+  ].join("\n");
+  const staleSchema = schema.replace(paymentAuditSection(schema), retiredBlock);
+  assert.notEqual(staleSchema, schema, "fixture must restore the retired interface");
+  const staleProblems = paymentAuditDocProblems(staleSchema, source);
+  for (const literal of PAYMENT_AUDIT_RETIRED) {
+    assert.ok(
+      staleProblems.some((p) => p.includes(`retired literal ${literal}`)),
+      `${literal}: ${staleProblems.join("\n")}`,
+    );
+  }
+  assert.ok(
+    staleProblems.some((p) => /missing documented action payment_captured/.test(p)),
+    staleProblems.join("\n"),
+  );
+
+  const phantomAction = schema.replace("action: 'refund_processed'", "action: 'refund_magic'");
+  assert.notEqual(phantomAction, schema, "fixture must rename a documented action");
+  assert.ok(
+    paymentAuditDocProblems(phantomAction, source).some((p) =>
+      /action refund_magic does not exist in functions\/src/.test(p),
+    ),
+    paymentAuditDocProblems(phantomAction, source).join("\n"),
+  );
+});
+
+function productsSchemaBlock(schemaText) {
+  const heading = "### `products/{productId}`";
+  const start = schemaText.indexOf(heading);
+  if (start === -1) return null;
+  const after = schemaText.slice(start + heading.length);
+  const next = after.search(/\n### /);
+  return heading + (next === -1 ? after : after.slice(0, next));
+}
+
+const PRODUCT_REQUIRED_FIELDS = ["branchId", "restId", "inStock", "isAvailable", "available"];
+
+function productsSchemaProblems(schemaText) {
+  const problems = [];
+  const block = productsSchemaBlock(schemaText);
+  if (!block) return ["products schema block is missing"];
+  for (const field of PRODUCT_REQUIRED_FIELDS) {
+    if (!new RegExp(`^ {2}${field}\\??:`, "m").test(block)) {
+      problems.push(`products schema is missing field ${field}`);
+    }
+  }
+  if (!/prod_<branchId>_<petpoojaItemId>/.test(block)) {
+    problems.push("products schema must document the Petpooja-synced doc id prod_<branchId>_<petpoojaItemId>");
+  }
+  if (!/stock triplet/i.test(block)) {
+    problems.push("products schema must document the inStock/isAvailable/available stock triplet");
+  }
+  return problems;
+}
+
+test("products schema documents branch/menu join keys and the stock triplet", () => {
+  const schema = readFileSync(path.join(ROOT, "references/firestore_schema.md"), "utf8");
+  assert.deepEqual(productsSchemaProblems(schema), []);
+  const block = productsSchemaBlock(schema);
+  assert.match(block, /inStock[\s\S]{0,200}isAvailable[\s\S]{0,200}available|isAvailable[\s\S]{0,200}inStock/i);
+});
+
+test("REGRESSION: a products schema without branchId/restId/stock triplet fails", () => {
+  const schema = readFileSync(path.join(ROOT, "references/firestore_schema.md"), "utf8");
+  const stale = schema.replace(
+    productsSchemaBlock(schema),
+    [
+      "### `products/{productId}`",
+      "```typescript",
+      "interface Product {",
+      "  id: string;",
+      "  name: string;",
+      "  price: number;",
+      "  available: boolean;",
+      "}",
+      "```",
+    ].join("\n"),
+  );
+  assert.notEqual(stale, schema, "fixture must drop the new product fields");
+  const problems = productsSchemaProblems(stale);
+  for (const field of ["branchId", "restId", "inStock", "isAvailable"]) {
+    assert.ok(problems.some((p) => p.includes(`missing field ${field}`)), `${field}: ${problems.join("\n")}`);
+  }
+  assert.ok(problems.some((p) => /prod_<branchId>_<petpoojaItemId>/.test(p)), problems.join("\n"));
+  assert.ok(problems.some((p) => /stock triplet/.test(p)), problems.join("\n"));
+});
+
+function residualSection(text, startHeading, nextHeading) {
+  const start = text.indexOf(startHeading);
+  if (start === -1) return null;
+  const end = text.indexOf(nextHeading, start);
+  return end === -1 ? text.slice(start) : text.slice(start, end);
+}
+
+function residualTtlProblems(text) {
+  const problems = [];
+  if (/no\s+TTL\s+policies/i.test(text)) {
+    problems.push(
+      "accepted-residuals.md claims 'no TTL policies' although TTL is enabled on rate_limits and petpooja_webhook_replays",
+    );
+  }
+  const section11 = residualSection(text, "## 11.", "## 12.");
+  if (!section11 || !/TTL[\s\S]{0,120}Enabled/i.test(section11)) {
+    problems.push("§11 no longer records TTL enabled on rate_limits; re-check §18");
+  }
+  const section18 = residualSection(text, "## 18.", "## 19.");
+  if (!section18) return [...problems, "§18 DR posture section is missing"];
+  if (!/rate_limits/.test(section18)) problems.push("§18 must state TTL is enabled on rate_limits");
+  if (!/petpooja_webhook_replays/.test(section18)) {
+    problems.push("§18 must state TTL is enabled on petpooja_webhook_replays");
+  }
+  if (!/no\s+TTL\s+on\s+(?:the\s+)?audit\/snapshot\/quote/i.test(section18)) {
+    problems.push("§18 must state there is no TTL on the audit/snapshot/quote collections");
+  }
+  return problems;
+}
+
+test("accepted-residuals §18 narrows TTL to rate_limits and petpooja_webhook_replays", () => {
+  const text = readFileSync(path.join(ROOT, "references/accepted-residuals.md"), "utf8");
+  assert.deepEqual(residualTtlProblems(text), []);
+  const section18 = residualSection(text, "## 18.", "## 19.");
+  assert.match(section18, /rate_limits/);
+  assert.match(section18, /petpooja_webhook_replays/);
+  assert.doesNotMatch(text, /no\s+TTL\s+policies/i);
+
+  // Negative fixture: the old blanket claim while §11 stays enabled fails.
+  const stale = text.replace(
+    /Firestore TTL is enabled only[\s\S]*?audit\/snapshot\/quote collections\./,
+    "no TTL policies",
+  );
+  assert.notEqual(stale, text, "fixture must restore the blanket no-TTL claim");
+  const staleProblems = residualTtlProblems(stale);
+  assert.ok(staleProblems.some((p) => /no TTL policies/.test(p)), staleProblems.join("\n"));
+  assert.ok(
+    staleProblems.some((p) => /must state TTL is enabled on rate_limits/.test(p)),
+    staleProblems.join("\n"),
+  );
+
+  // A §18 that drops rate_limits fails even without the blanket sentence.
+  const missingRateLimits = text.replace("`rate_limits`", "`unrelated_collection`");
+  assert.notEqual(missingRateLimits, text, "fixture must drop rate_limits from §18");
+  assert.ok(
+    residualTtlProblems(missingRateLimits).some((p) => /rate_limits/.test(p)),
+    residualTtlProblems(missingRateLimits).join("\n"),
+  );
+});

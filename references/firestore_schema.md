@@ -100,6 +100,9 @@ interface Branch {
 
 ### `products/{productId}`
 ```typescript
+// Doc id: Petpooja-synced items are branch-namespaced as
+// `prod_<branchId>_<petpoojaItemId>` (references/petpooja_pos.md P4); older
+// seeded/legacy product documents keep their existing ids.
 interface Product {
   id: string;
   name: string;                         // "Signature Smash Burger"
@@ -109,7 +112,11 @@ interface Product {
   imageUrl: string;
   veg: boolean;                         // true (100% Pure Veg)
   bestseller: boolean;
-  available: boolean;                   // Instant 86ing toggle via Petpooja webhook
+  available: boolean;                   // 86ing availability flag — stock triplet member (see below)
+  inStock: boolean;                     // Stock triplet: POS/staff 86ing writes inStock, isAvailable and available together (stockTripletPatch)
+  isAvailable: boolean;                 // Stock triplet sibling; readers treat an item as available only when none of the triplet is false
+  branchId: string;                     // Owning branch (branch-scoped doc prod_<branchId>_<petpoojaItemId>)
+  restId: string;                       // Menu scope join key — customer menu queries products where("restId", "==", restId)
   petpoojaItemId?: string;
   branchSpecificId?: string;            // Present if combo created by branch manager for single branch
   createdAt: Timestamp;
@@ -225,7 +232,30 @@ interface Order {
     royaltyRetained?: number;           // Amount kept in Brand Master Account
     branchTransferred?: number;         // Net amount routed to Branch Linked Account
   };
-  status: 'pending' | 'accepted' | 'preparing' | 'ready' | 'out_for_delivery' | 'delivered' | 'cancelled';
+  // Persisted order-status object (DeliveryStatusMeta in
+  // functions/src/modules/orders/orderStatus.ts) written by bumpOrderStatus and
+  // the capture/webhook lanes. Partner API input keys (pending, accepted,
+  // preparing, ready, out_for_delivery, delivered, cancelled; legacy aliases
+  // placed and ready_for_pickup) map through PARTNER_TO_DELIVERY /
+  // resolveStatusMeta, and dine-in/takeaway get fulfillment-specific codes.
+  // Old documents may still carry a legacy bare-string status; readers tolerate
+  // and normalize it like a code.
+  status: {
+    code:
+      | 'PLACED'
+      | 'CONFIRMED'
+      | 'PREPARING'
+      | 'READY_FOR_PICKUP'
+      | 'OUT_FOR_DELIVERY'
+      | 'DELIVERED'
+      | 'CANCELLED'
+      | 'READY_TO_SERVE'
+      | 'COMPLETED'
+      | 'PICKED_UP';
+    label: string;                      // e.g. "Order placed", "Ready to serve"
+    kind: 'upcoming' | 'in_progress' | 'completed' | 'cancelled' | 'failed' | 'unknown';
+    terminal: boolean;                  // true for DELIVERED / COMPLETED / PICKED_UP / CANCELLED
+  };
   petpooja?: {
     petpoojaOrderId?: string;
     status: 'pending' | 'pushed' | 'accepted' | 'rejected' | 'failed';
@@ -345,20 +375,72 @@ Internal staff notes live in the subcollection
 carries a text-free `visibility: "internal"` marker for them.
 
 ### `payment_audits/{auditId}`
+
+Heterogeneous, append-only audit collection (brand-readable in `firestore.rules`).
+There is no single `PaymentAudit` interface: the document id prefix encodes the
+writer, and `action` (or `event` on webhook claims) identifies the row. Never
+store raw customer/operator free text here — refund reasons and gateway error
+messages are kept as a length plus a SHA-256 digest only.
+
 ```typescript
-interface PaymentAudit {
-  id: string;
+// (a) Razorpay payment-webhook idempotency claim — payments/webhookHandler.ts
+//     doc id: aud_evt_<eventId> (sanitized; oversize/unsafe ids hash to aud_evt_h_<digest>)
+interface PaymentWebhookClaimAudit {
+  eventId: string;
+  event: string;                        // Razorpay event type
+  claimedAt: number;                    // epoch ms lease stamp
+  completedAt: Timestamp | null;        // null until the event finishes
+}
+
+// (a2) RazorpayX payout-webhook idempotency claim — payouts/payoutWebhook.ts
+//      doc id: aud_payout_evt_<eventId>
+interface PayoutWebhookClaimAudit extends PaymentWebhookClaimAudit {
+  ignored?: boolean;                    // unhandled payout event acknowledged without side effects
+  payoutRecordId?: string;              // payout record matched and updated
+  razorpayPayoutId?: string;
+  payoutStatus?: string;                // status applied to the payout record (e.g. processed, reversed, failed)
+}
+
+// (b) Capture audit — payments/razorpay.service.ts finishVerifiedPayment
+//     doc id: aud_<epochMs>_<razorpayPaymentId first 10 chars>
+interface PaymentCapturedAudit {
   orderId: string;
-  razorpayOrderId: string;
+  razorpayOrderId: string | null;
   razorpayPaymentId: string;
-  event: 'payment_verified' | 'refund_initiated' | 'dispute_logged';
-  foodSubtotal: number;
-  gstAmount: number;
-  brandRoyaltyPaise: number;
-  branchTransferPaise: number;
-  status: 'success' | 'failed';
-  ipAddress?: string;
-  timestamp: Timestamp;
+  status: 'success';
+  action: 'payment_captured';
+  amountPaise: number | null;
+  transferResult: unknown;
+  createdAt: Timestamp;
+}
+
+// (c) Refund audit — payments/razorpay.service.ts autoRefund
+//     doc id: aud_rfnd_<epochMs>_<refundId>
+interface RefundProcessedAudit {
+  orderId: string;
+  razorpayPaymentId: string;
+  refundId: string;
+  amountRupees: number | null;
+  action: 'refund_processed';
+  reasonRedacted: true;                 // raw reason stays on payment_refund_requests/{prfnd_*}, client-denied
+  reasonLength: number;
+  reasonHash: string | null;            // sha256(reason), first 32 hex chars
+  refundRequestId: string | null;
+  createdAt: Timestamp;
+}
+
+// (d) Failed-mint coupon-release audit — payments/razorpay.service.ts compensateDefinitiveCouponMintFailure
+//     doc id: aud_mint_<orderId>_<sha256(idempotencyKey) first 24 hex chars>
+interface CouponReleasedAfterGatewayRefusalAudit {
+  orderId: string;
+  action: 'coupon_released_after_gateway_refusal';
+  gatewayStatus: string;
+  paymentIntentHash: string;
+  errorMessageHash: string;             // sha256(errorMessage), first 32 hex chars
+  errorMessageLength: number;
+  fenceCleared: boolean;
+  reason: 'gateway_mint_refused';
+  createdAt: Timestamp;
 }
 ```
 

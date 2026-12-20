@@ -241,7 +241,9 @@ deferred, and the owner / next step. Nothing here is a secret; no tokens.
 
 - **Status:** Open 2026-12-04.
 - **Impact:** Both projects keep 7-day PITR/daily backups only, with no
-  exports to Cloud Storage and no TTL policies; spend budgets are unverified
+  exports to Cloud Storage. Firestore TTL is enabled only on `rate_limits`
+  (§11) and `petpooja_webhook_replays`; there is no TTL on the
+  audit/snapshot/quote collections. Spend budgets are unverified
   (billing budgets API disabled/403).
 - **Why deferred:** Needs owner console action (budget, export bucket) plus a
   retention decision.

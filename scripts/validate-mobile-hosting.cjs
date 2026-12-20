@@ -259,29 +259,59 @@ function checkWellKnownNotIgnored(report, target, ignore, publishDir) {
   }
 }
 
+/**
+ * Effective Content-Type for a hosted path, following Firebase Hosting's
+ * last-matching-rule-wins semantics: rules are applied in order, and inside a
+ * rule its headers are applied in order, so the LAST matching Content-Type
+ * header is the one the client receives. `null` when no covering rule sets one.
+ */
+function effectiveContentType(headers, hostingFile) {
+  let effective = null;
+  for (const rule of headers || []) {
+    const source = rule?.source ?? rule?.glob;
+    if (typeof source !== "string") continue;
+    let covers = false;
+    try {
+      covers = matches(hostingPath(source), hostingPath(hostingFile));
+    } catch {
+      covers = false;
+    }
+    if (!covers) continue;
+    for (const header of rule.headers || []) {
+      if (String(header?.key ?? "").toLowerCase() !== "content-type") continue;
+      effective = String(header?.value ?? "");
+    }
+  }
+  return effective;
+}
+
+/** True only for the JSON media type, case-insensitively, allowing parameters. */
+function isJsonContentType(value) {
+  if (typeof value !== "string") return false;
+  const mediaType = value.split(";")[0].trim().toLowerCase();
+  return mediaType === "application/json";
+}
+
 function checkJsonMimeHeader(report, target, headers) {
   for (const file of WELL_KNOWN_FILES) {
-    const covering = (headers || []).filter((rule) => {
-      const source = rule?.source ?? rule?.glob;
-      if (typeof source !== "string") return false;
-      try {
-        return matches(hostingPath(source), hostingPath(file.hosting));
-      } catch {
-        return false;
-      }
-    });
-    const setsJson = covering.some((rule) =>
-      (rule.headers || []).some((h) => String(h.key).toLowerCase() === "content-type" && /application\/json/i.test(h.value)),
-    );
-    if (setsJson) {
-      report.pass(target, "json-content-type", `${file.hosting} -> application/json`);
-    } else {
+    const effective = effectiveContentType(headers, file.hosting);
+    if (isJsonContentType(effective)) {
+      report.pass(target, "json-content-type", `${file.hosting} -> ${effective}`);
+    } else if (effective === null) {
       report.fail(
         target,
         "json-content-type",
         `no header rule sets Content-Type: application/json for ${file.hosting}. ` +
           `The AASA filename has no extension, so the catch-all "X-Content-Type-Options: nosniff" ` +
           `would apply to a non-JSON response type and iOS rejects it.`,
+      );
+    } else {
+      report.fail(
+        target,
+        "json-content-type",
+        `the effective Content-Type for ${file.hosting} is "${effective}", not application/json ` +
+          `(Firebase applies matching header rules in order and the LAST matching header wins). ` +
+          `The AASA filename has no extension, so a non-JSON response type is rejected by iOS.`,
       );
     }
   }

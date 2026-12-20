@@ -625,6 +625,68 @@ test("REGRESSION: a WRONG Content-Type (not just a missing one) FAILs", () => {
     fx.cleanup();
   }
 });
+
+test("REGRESSION: a later covering text/plain rule overrides an earlier JSON rule (last match wins)", () => {
+  // Firebase applies matching header rules in order and the LAST match wins.
+  // A JSON rule shadowed by a later catch-all text/plain is the config the
+  // client actually receives, so it must FAIL for both association files.
+  const headers = [
+    ...JSON_HEADER,
+    { source: "**", headers: [{ key: "Content-Type", value: "text/plain" }] },
+  ];
+  const fx = makeFixture({ headers });
+  try {
+    const findings = validate({ repoRoot: fx.root });
+    const fails = findings.filter((f) => f.check === "json-content-type" && f.level === "FAIL");
+    assert.equal(fails.length, 2, render(findings));
+    for (const finding of fails) {
+      assert.match(finding.detail, /LAST matching header wins/, finding.detail);
+      assert.match(finding.detail, /text\/plain/, finding.detail);
+    }
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("REGRESSION: text/plain shadowed by a later JSON rule PASSes (parameters allowed)", () => {
+  const headers = [
+    { source: "**", headers: [{ key: "Content-Type", value: "text/plain" }] },
+    {
+      source: "/.well-known/apple-app-site-association",
+      headers: [{ key: "Content-Type", value: "Application/JSON" }],
+    },
+    {
+      source: "/.well-known/assetlinks.json",
+      headers: [{ key: "Content-Type", value: "application/json; charset=utf-8" }],
+    },
+  ];
+  const fx = makeFixture({ headers });
+  try {
+    const findings = validate({ repoRoot: fx.root });
+    assert.equal(
+      findings.filter((f) => f.check === "json-content-type" && f.level === "FAIL").length,
+      0,
+      render(findings),
+    );
+    const passes = findings.filter((f) => f.check === "json-content-type" && f.level === "PASS");
+    assert.equal(passes.length, 2, render(findings));
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("the shipped firebase.json and firebase.staging.json keep application/json as the effective Content-Type", () => {
+  const root = path.resolve(__dirname, "..");
+  const findings = validate({ repoRoot: root });
+  const jsonFindings = findings.filter((f) => f.check === "json-content-type");
+  assert.equal(jsonFindings.length, 8, render(findings));
+  const bad = jsonFindings.filter((f) => f.level !== "PASS");
+  assert.deepEqual(
+    bad.map((f) => `${f.site}: ${f.detail}`),
+    [],
+    render(findings),
+  );
+});
 test("REGRESSION: an AASA that authorizes only an extension target FAILs", () => {
   // App + NotificationService extension: an AASA listing only the extension id
   // authorizes no app, so the primary bundle must be covered explicitly.
