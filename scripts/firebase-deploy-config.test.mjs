@@ -5738,3 +5738,291 @@ test("REGRESSION: an unscoped or Partner-attributed geolocation bullet fails", (
     [],
   );
 });
+
+// --- W34-R7-1: the Petpooja client flag flips only after vendor proof --------
+
+/**
+ * W34-R7-1: PRODUCTION_RUNBOOK.md step 5 said "Flip clients:
+ * `VITE_PETPOOJA_ENABLED=true` in both apps" unconditionally, while
+ * PRODUCTION_LAUNCH_INPUTS.md documents `VITE_PETPOOJA_ENABLED=false` until the
+ * vendor endpoint persists orders. An operator following the runbook would
+ * enable the live gateway before `save_order` was proven to persist orders.
+ * Every `=true` instruction must carry its condition, and the launch inputs must
+ * keep the fail-closed `=false` default.
+ */
+const PETPOOJA_FLAG_TRUE = /VITE_PETPOOJA_ENABLED[`*_]*\s*=\s*[`*_]*true/i;
+const PETPOOJA_FLAG_FALSE = /VITE_PETPOOJA_ENABLED[`*_]*\s*=\s*[`*_]*false/i;
+const PETPOOJA_FLIP_CONDITION =
+  /\b(?:only\s+(?:after|when|once)|until|not\s+before|conditional(?:ly)?|after\s+(?:the\s+)?(?:vendor|petpooja)|once\s+(?:the\s+)?(?:vendor|petpooja))\b/i;
+
+function petpoojaFlagProblems(name, text) {
+  const problems = [];
+  text.split(/\r?\n/).forEach((line, index) => {
+    if (!PETPOOJA_FLAG_TRUE.test(line)) return;
+    if (PETPOOJA_FLIP_CONDITION.test(line)) return;
+    problems.push(
+      `${name}:${index + 1} flips VITE_PETPOOJA_ENABLED=true unconditionally: ${line.trim().slice(0, 160)}`,
+    );
+  });
+  return problems;
+}
+
+test("the Petpooja client flag is documented as conditional in the runbook and launch inputs", () => {
+  const runbook = readFileSync(path.join(ROOT, "PRODUCTION_RUNBOOK.md"), "utf8");
+  const launchInputs = readFileSync(path.join(ROOT, "PRODUCTION_LAUNCH_INPUTS.md"), "utf8");
+  assert.deepEqual(petpoojaFlagProblems("PRODUCTION_RUNBOOK.md", runbook), []);
+  assert.deepEqual(petpoojaFlagProblems("PRODUCTION_LAUNCH_INPUTS.md", launchInputs), []);
+
+  // Non-vacuity: the runbook really carries the (conditional) flip, the launch
+  // inputs really carry the fail-closed default with its "until" rule, and the
+  // runbook cross-references both the owner item and the rollback.
+  assert.match(runbook, PETPOOJA_FLAG_TRUE, "the runbook must keep the flip instruction");
+  assert.match(runbook, PETPOOJA_FLIP_CONDITION, "the runbook flip must state its condition");
+  assert.match(launchInputs, PETPOOJA_FLAG_FALSE);
+  assert.match(launchInputs, /VITE_PETPOOJA_ENABLED=false[^\n]*until/i);
+  assert.match(runbook, /PRODUCTION_LAUNCH_INPUTS\.md/, "the runbook must cross-reference the owner item");
+  assert.match(runbook, /Rollback/, "the runbook must cross-reference its rollback line");
+});
+
+test("REGRESSION: an unconditional VITE_PETPOOJA_ENABLED=true line fails", () => {
+  const stale = "5. **Flip clients**: `VITE_PETPOOJA_ENABLED=true` in both apps → rebuild → deploy hosting:";
+  const problems = petpoojaFlagProblems("PRODUCTION_RUNBOOK.md", stale);
+  assert.equal(problems.length, 1, problems.join("\n"));
+  assert.match(problems[0], /unconditionally/);
+  assert.deepEqual(
+    petpoojaFlagProblems(
+      "PRODUCTION_RUNBOOK.md",
+      "5. **Flip clients (conditional)**: set `VITE_PETPOOJA_ENABLED=true` ONLY after Petpooja confirms `save_order` persists orders; until then keep `VITE_PETPOOJA_ENABLED=false`.",
+    ),
+    [],
+  );
+});
+
+// --- W34-R7-2: orders.pricing documents the shipped PricingBreakdown ---------
+
+/**
+ * W34-R7-2: references/firestore_schema.md still showed the pre-2026-12-16
+ * pricing shape (subtotal/taxGst/packingCharge/couponDiscount/totalPayable),
+ * called delivery a caller quote with "no server threshold" and said the grand
+ * total was whole-rupee server-rounded. pricing.engine.ts now returns the
+ * exclusive-GST PricingBreakdown (paise-exact, server courier quote, Rs.300
+ * free-delivery threshold) and razorpay.service.ts stamps it verbatim.
+ */
+const PRICING_ENGINE = "functions/src/modules/payments/pricing.engine.ts";
+const OBSOLETE_PRICING_FIELDS = ["subtotal", "taxGst", "packingCharge", "couponDiscount", "totalPayable"];
+const OBSOLETE_PRICING_WORDING = [
+  [/no\s+server\s+threshold/i, "claims delivery has no server threshold"],
+  [/whole[\s-]?rupee|whole\s*₹/i, "claims whole-rupee totals"],
+  [/server[-\s]rounded/i, "claims server-rounded totals"],
+];
+const REQUIRED_PRICING_FIELDS = [
+  "taxModel",
+  "foodSubtotal",
+  "packagingFee",
+  "deliveryFee",
+  "gst",
+  "discount",
+  "grandTotal",
+  "freeDeliveryApplied",
+  "freeDeliveryThresholdPaise",
+  "split",
+];
+
+/** Field declarations at one exact indentation level. */
+function blockFields(lines, indent) {
+  const pattern = new RegExp(`^ {${indent}}([A-Za-z_][A-Za-z0-9_]*)\\??:`);
+  return lines.map((line) => pattern.exec(line)?.[1]).filter(Boolean);
+}
+
+/** Fields of a `key: { ... };` sub-block at `indent`, or []. */
+function nestedBlockFields(lines, key, indent) {
+  const start = lines.findIndex((line) => new RegExp(`^ {${indent}}${key}:\\s*\\{`).test(line));
+  if (start === -1) return [];
+  const end = lines.findIndex((line, index) => index > start && new RegExp(`^ {${indent}}\\};`).test(line));
+  return blockFields(lines.slice(start, end === -1 ? lines.length : end), indent + 2);
+}
+
+/** The `pricing: { ... }` block of the Order interface, or null. */
+function pricingSchemaBlock(schemaText) {
+  const lines = schemaText.split(/\r?\n/);
+  const start = lines.findIndex((line) => /^\s{2}pricing:\s*\{/.test(line));
+  if (start === -1) return null;
+  const end = lines.findIndex((line, index) => index > start && /^\s{2}\};/.test(line));
+  if (end === -1) return null;
+  return lines.slice(start, end + 1);
+}
+
+/** Top-level and split keys of the PricingBreakdown interface in pricing.engine.ts. */
+function pricingBreakdownKeys(root) {
+  const source = readFileSync(path.join(root, PRICING_ENGINE), "utf8");
+  const body = /export interface PricingBreakdown \{([\s\S]*?)\n\}/.exec(source)?.[1];
+  assert.ok(body, "pricing.engine.ts must declare PricingBreakdown");
+  const lines = body.split(/\r?\n/);
+  return { top: blockFields(lines, 2), split: nestedBlockFields(lines, "split", 2) };
+}
+
+function pricingSchemaProblems(schemaText, breakdown) {
+  const problems = [];
+  const lines = pricingSchemaBlock(schemaText);
+  if (!lines) return ["orders.pricing block is missing"];
+  const fields = blockFields(lines, 4);
+  if (fields.length === 0) problems.push("orders.pricing declares no fields");
+  for (const field of fields) {
+    if (!breakdown.top.includes(field)) problems.push(`orders.pricing.${field} is not a PricingBreakdown key`);
+  }
+  for (const field of breakdown.top) {
+    if (!fields.includes(field)) problems.push(`PricingBreakdown.${field} is not documented in orders.pricing`);
+  }
+  for (const field of OBSOLETE_PRICING_FIELDS) {
+    if (fields.includes(field)) problems.push(`orders.pricing.${field} is an obsolete pre-exclusive-GST field`);
+  }
+  for (const field of REQUIRED_PRICING_FIELDS) {
+    if (!fields.includes(field)) problems.push(`orders.pricing is missing ${field}`);
+  }
+  const splitFields = nestedBlockFields(lines, "split", 4);
+  for (const field of splitFields) {
+    if (!breakdown.split.includes(field)) problems.push(`orders.pricing.split.${field} is not a PricingBreakdown split key`);
+  }
+  for (const field of breakdown.split) {
+    if (!splitFields.includes(field)) problems.push(`PricingBreakdown.split.${field} is not documented`);
+  }
+  const flat = lines.join("\n");
+  for (const [pattern, message] of OBSOLETE_PRICING_WORDING) {
+    if (pattern.test(flat)) problems.push(`orders.pricing ${message}`);
+  }
+  for (const [pattern, message] of [
+    [/exclusive/i, "does not state the exclusive-GST model"],
+    [/paise/i, "does not state paise-exact amounts"],
+    [/30[_,]?000|Rs\.?\s*300/i, "does not state the Rs.300 free-delivery threshold"],
+    [/server[-\s]?side|server courier quote/i, "does not state the server-side quote/threshold"],
+    [/taxModel/, "does not document the taxModel stamp"],
+  ]) {
+    if (!pattern.test(flat)) problems.push(`orders.pricing ${message}`);
+  }
+  return problems;
+}
+
+test("orders.pricing documents exactly the PricingBreakdown fields", () => {
+  const schema = readFileSync(path.join(ROOT, "references/firestore_schema.md"), "utf8");
+  const breakdown = pricingBreakdownKeys(ROOT);
+  assert.ok(breakdown.top.length >= 15, `expected the PricingBreakdown keys, found ${breakdown.top.length}`);
+  assert.ok(breakdown.split.length >= 7, `expected the split keys, found ${breakdown.split.length}`);
+  const problems = pricingSchemaProblems(schema, breakdown);
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+test("REGRESSION: the obsolete pricing block fails, the shipped one passes", () => {
+  const breakdown = pricingBreakdownKeys(ROOT);
+  const stale = [
+    "interface Order {",
+    "  pricing: {",
+    "    // delivery = caller quote, ₹0 takeaway/dinein (no server threshold) ·",
+    "    // grand total rounded to whole ₹.",
+    "    subtotal: number;",
+    "    taxGst: number;                     // 5% GST",
+    "    packingCharge: number;              // server default ₹15.00 flat",
+    "    deliveryFee: number;",
+    "    couponDiscount: number;",
+    "    loyaltyDiscount: number;",
+    "    totalPayable: number;               // whole rupees (server-rounded)",
+    "  };",
+    "}",
+  ].join("\n");
+  const problems = pricingSchemaProblems(stale, breakdown);
+  for (const field of OBSOLETE_PRICING_FIELDS) {
+    assert.ok(problems.some((p) => p.includes(`orders.pricing.${field}`)), `${field}: ${problems.join("\n")}`);
+  }
+  assert.ok(problems.some((p) => /no server threshold/.test(p)), problems.join("\n"));
+  assert.ok(problems.some((p) => /whole-rupee/.test(p)), problems.join("\n"));
+  assert.ok(problems.some((p) => /server-rounded/.test(p)), problems.join("\n"));
+
+  // A field that is only a substring of a real key is still obsolete: the
+  // parser matches whole declared names, so foodSubtotal never reads as subtotal.
+  assert.ok(breakdown.top.includes("foodSubtotal"));
+  assert.ok(!breakdown.top.includes("subtotal"));
+});
+
+// --- W34-R7-3: documented seed-admin commands carry the required flags --------
+
+/**
+ * W34-R7-3: PRODUCTION_LAUNCH_INPUTS.md documented the seedFirstAdmin plan as
+ * `... --uid <uid> --outlets <outlets.json> --project burgonomics-prod`, but
+ * resolveSeedAdminOptions refuses without --email and --phone (or
+ * SEED_ADMIN_EMAIL/SEED_ADMIN_PHONE). The documented command could never run.
+ * Every root-doc seed-admin command must carry both flags (or state the env
+ * fallback on the same command).
+ */
+const SEED_ADMIN_COMMAND = /backfill:seed-admin/;
+const SEED_ADMIN_ENV_FALLBACK = [/SEED_ADMIN_EMAIL/, /SEED_ADMIN_PHONE/];
+
+function seedAdminCommandProblems(name, text) {
+  const problems = [];
+  const lines = text.split(/\r?\n/);
+  let found = 0;
+  lines.forEach((line, index) => {
+    if (!SEED_ADMIN_COMMAND.test(line)) return;
+    found += 1;
+    // Join backslash continuations, like the deploy-command guard.
+    let statement = line;
+    let next = index;
+    while (/\\\s*$/.test(statement) && next + 1 < lines.length) {
+      next += 1;
+      statement += ` ${lines[next].trim()}`;
+    }
+    const missing = ["--email", "--phone"].filter(
+      (flag) => !new RegExp(`(?:^|\\s)${flag}\\b`).test(statement),
+    );
+    const envFallback = SEED_ADMIN_ENV_FALLBACK.every((pattern) => pattern.test(statement));
+    if (missing.length && !envFallback) {
+      problems.push(
+        `${name}:${index + 1} seed-admin command lacks ${missing.join(" and ")} (or the SEED_ADMIN_EMAIL/SEED_ADMIN_PHONE fallback)`,
+      );
+    }
+  });
+  return { problems, found };
+}
+
+test("every documented seed-admin command passes --email and --phone (or the env fallback)", () => {
+  const docs = readdirSync(ROOT, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".md") && !LOCAL_ONLY_DOCS.has(entry.name))
+    .map((entry) => entry.name);
+  const results = docs.map((doc) => ({
+    doc,
+    ...seedAdminCommandProblems(doc, readFileSync(path.join(ROOT, doc), "utf8")),
+  }));
+  const problems = results.flatMap((result) => result.problems);
+  assert.deepEqual(problems, [], problems.join("\n"));
+  assert.ok(
+    results.some((result) => result.found > 0),
+    "expected at least one documented seed-admin command (the guard must not pass vacuously)",
+  );
+  // The launch-inputs plan command is the one this guard exists for.
+  assert.match(
+    readFileSync(path.join(ROOT, "PRODUCTION_LAUNCH_INPUTS.md"), "utf8"),
+    /backfill:seed-admin[^\n]*--email[^\n]*--phone/,
+  );
+});
+
+test("REGRESSION: the incomplete seed-admin command is rejected; complete and env-fallback forms pass", () => {
+  const stale =
+    "(`npm --prefix functions run backfill:seed-admin -- --uid <uid> --outlets <outlets.json> --project burgonomics-prod`)";
+  const { problems, found } = seedAdminCommandProblems("PRODUCTION_LAUNCH_INPUTS.md", stale);
+  assert.equal(found, 1);
+  assert.equal(problems.length, 1, problems.join("\n"));
+  assert.match(problems[0], /lacks --email and --phone/);
+
+  const complete =
+    'npm --prefix functions run backfill:seed-admin -- --uid <uid> --email "<owner email>" --phone "<E.164 phone>" --outlets ./outlets.json --project burgonomics-prod';
+  assert.deepEqual(seedAdminCommandProblems("PRODUCTION_LAUNCH_INPUTS.md", complete).problems, []);
+
+  const multiline = [
+    "npm --prefix functions run backfill:seed-admin -- \\",
+    '  --uid "<uid>" --email "<owner email>" \\',
+    '  --phone "<E.164 phone>" --outlets ./outlets.json',
+  ].join("\n");
+  assert.deepEqual(seedAdminCommandProblems("PRODUCTION_LAUNCH_INPUTS.md", multiline).problems, []);
+
+  const envFallback =
+    "SEED_ADMIN_EMAIL=<owner email> SEED_ADMIN_PHONE=<E.164 phone> npm --prefix functions run backfill:seed-admin -- --uid <uid> --outlets ./outlets.json";
+  assert.deepEqual(seedAdminCommandProblems("PRODUCTION_LAUNCH_INPUTS.md", envFallback).problems, []);
+});

@@ -173,6 +173,18 @@ Month-end flow:
    `RAZORPAYX_PAYOUT_SCHEDULER_ENABLED` and configures the RazorpayX secrets
    (`functions/ASSUMPTIONS.md`).
 
+The estate-wide `settlement_payment_references/{referenceKey}` claim prevents
+one bank UTR from crediting two branch-months across manual mark-paid and
+RazorpayX payout settlement. A detected duplicate-reference conflict blocks the
+ledger (`payoutBlocked` / `manualRecoveryRequired`), writes a deterministic
+`unmatched_payments` row and raises one HIGH ops alert; manual mark-paid and new
+payouts refuse until a `brand_owner`/`developer` resolves it with
+`POST /settlements/resolveReferenceConflict` (`{ payoutId, reason, confirm: true }`,
+authenticated + App Check), which marks the row resolved, clears the block only
+when the marker still names that payout, and writes an `admin_audit_logs` entry
+(`settlement_reference_conflict_resolved`). A stale marker is refused; a second
+resolve is a no-op.
+
 The full calculation and supersession notes are in
 `references/backend_upgrade_spec.md` §3.1 and `functions/ASSUMPTIONS.md`.
 
@@ -308,7 +320,7 @@ they never mint mock orders/riders.
 
 | Variable | Meaning |
 |---|---|
-| `VITE_PETPOOJA_ENABLED=true` | use live Petpooja gateway; default `false` = the Petpooja admin surface runs in standby and the gateway refuses to start on use (fail-closed, no fallback gateway) |
+| `VITE_PETPOOJA_ENABLED` | `true` ONLY after Petpooja confirms `save_order` persists orders (`PRODUCTION_LAUNCH_INPUTS.md` owner item 4); default `false` until then = the Petpooja admin surface runs in standby and the gateway refuses to start on use (fail-closed, no fallback gateway) |
 | `VITE_PETPOOJA_PROXY_URL` | override Functions base (default derived from project id) |
 | `VITE_API_BASE_URL` | Customer app's canonical API base (production: the `burgonomics-prod` `/api` URL) |
 | `VITE_FUNCTIONS_API_URL` | override Functions base (Partner `partnerFunctionsApi.ts`; Customer functions helper) |
@@ -339,7 +351,12 @@ they never mint mock orders/riders.
 4. **Verify backend**: `GET …/api/health` → assert the FIELD, not the exact body:
    `curl -s …/api/health | jq -e '.status == "healthy"'`
    (the handler returns `{status, timestamp, service}` — exact-match checks false-fail).
-5. **Flip clients**: `VITE_PETPOOJA_ENABLED=true` in both apps → rebuild → deploy hosting:
+5. **Flip clients (conditional)**: set `VITE_PETPOOJA_ENABLED=true` in both apps
+   ONLY after Petpooja confirms `save_order` persists orders (the vendor
+   confirmation tracked in `PRODUCTION_LAUNCH_INPUTS.md` → "Still
+   owner-supplied" item 4); until then keep `VITE_PETPOOJA_ENABLED=false` (see
+   `PRODUCTION_LAUNCH_INPUTS.md` → "Blocking: frontend production build").
+   Then rebuild → deploy hosting:
    ```bash
    firebase deploy --config firebase.json --project burgonomics-prod \
      --only hosting:burgonomics-app,hosting:burgonomics-partner
@@ -355,7 +372,7 @@ they never mint mock orders/riders.
 7. **Watch**: Functions logs, `petpooja_sync_logs`, `petpooja_webhook_logs`,
    Partner Admin → Petpooja dashboard (outbox depth must be 0).
 
-Rollback: set `VITE_PETPOOJA_ENABLED=false` in both apps, rebuild and redeploy hosting. The partner gateway refuses the Petpooja POS surface unless the flag is `true`; the apps fail closed. There are no runtime customer mocks in production, so mocks do not "resume" on rollback.
+Rollback (reverse of step 5): set `VITE_PETPOOJA_ENABLED=false` in both apps, rebuild and redeploy hosting. The partner gateway refuses the Petpooja POS surface unless the flag is `true`; the apps fail closed. There are no runtime customer mocks in production, so mocks do not "resume" on rollback.
 
 ### Pre-deploy: verify composite indexes
 

@@ -181,19 +181,41 @@ interface Order {
   }>;
   specialNotes?: string;
   pricing: {
-    // AUTHORITY: functions/src/modules/payments/pricing.engine.ts recomputes
-    // every rupee server-side at checkout (client previews are estimates).
-    // Schedule: 5% GST on net · packaging = branch config else ₹15 flat
-    // (client engine previews ₹5/item — converges at charge time) ·
-    // delivery = caller quote, ₹0 takeaway/dinein (no server threshold) ·
-    // loyalty ≤20% subtotal is RETIRED (legacy orders only) · grand total rounded to whole ₹.
-    subtotal: number;
-    taxGst: number;                     // 5% GST
-    packingCharge: number;              // server default ₹15.00 flat
-    deliveryFee: number;                // ₹0 if takeaway/dinein; else the dispatch quote (Borzo / Shadowfax router quote; historical orders may carry a Porter quote)
-    couponDiscount: number;
-    loyaltyDiscount: number;            // LEGACY: retired 2026-11-20 Grill Coins discount (capped at 20% then); kept for historical orders
-    totalPayable: number;               // whole rupees (server-rounded)
+    // AUTHORITY: functions/src/modules/payments/pricing.engine.ts computes every
+    // rupee server-side at checkout (the client preview is an estimate), and
+    // razorpay.service.ts stamps this PricingBreakdown verbatim onto the order.
+    // Model (owner decision 2026-12-16): menu prices EXCLUDE GST; 5% GST is added
+    // at checkout on the discounted net food and on the packaging fee; delivery
+    // stays untaxed. Every leg is summed in paise, so the total is paise-exact
+    // (no rounding to the rupee). Rows persisted before the taxModel stamp are
+    // historical GST-inclusive orders with older field names; settlements detect
+    // them by the missing stamp.
+    taxModel: 'exclusive';              // server stamp; absent on legacy GST-inclusive rows
+    taxInclusive: false;                // always false under the exclusive model
+    foodSubtotal: number;               // pre-GST catalog subtotal, before discounts
+    packagingFee: number;               // pre-GST branch packaging, else the server default
+    deliveryFee: number;                // ₹0 takeaway/dinein; else the SERVER courier quote, ₹0 when free delivery applies
+    gst: number;                        // foodGst + packagingGst, paise-exact
+    foodGst: number;                    // 5% on the pre-GST net food
+    packagingGst: number;               // 5% on packagingFee
+    cgst: number;                       // half of gst, paise-split: cgst + sgst === gst exactly
+    sgst: number;
+    lineSnapshots: PricingLineSnapshot[]; // per-line pre-GST price evidence
+    discount: number;                   // coupon discount
+    loyaltyDiscount: number;            // LEGACY: retired 2026-11-20 Grill Coins discount; 0 on new orders
+    grandTotal: number;                 // paise-exact total (exactly the sum of its legs)
+    pricingDegraded: boolean;           // true only when a default input was used; catalog failures refuse (503), never degrade
+    freeDeliveryApplied: boolean;       // true when the pre-discount subtotal ≥ the threshold
+    freeDeliveryThresholdPaise: number; // Rs.300 = 30_000 (FREE_DELIVERY_THRESHOLD_PAISE, taxRates.ts), enforced server-side
+    split: {
+      courierFeePaise: number;          // courier fee the customer paid (the brand keeps it)
+      courierCostPaise: number;         // the actual courier quote; brand cost when delivery is free
+      deliverySubsidyPaise: number;     // the part of courierCostPaise the brand absorbs
+      brandCommissionPaise: number;     // 5% of the pre-GST net food
+      brandCommissionGstPaise: number;  // 18% GST on the commission
+      branchTransferPaise: number;      // branch earnings after courier fee and commission
+      totalAmountPaise: number;         // charged total in paise (reconciles the split)
+    };
   };
   payment: {
     method: 'razorpay' | 'cash';

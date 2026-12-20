@@ -518,9 +518,10 @@ only to `burgonomics-prod`.
   | `PORTER_API_KEY` (+ `PORTER_CUSTOMER_ID`, `PORTER_WEBHOOK_SECRET`) | dispatch degrade |
   | `VITE_FCM_VAPID_KEY` (partner `.env`) | web-push only — Android device FCM does **not** need it |
 
-### 8.2 Client integration flags (both apps' `.env`, gitignored)
-- Partner: `VITE_PETPOOJA_ENABLED=true`, `VITE_FCM_ENABLED=true` (were `false`; `VITE_FCM_ENABLED` is legacy and read by NO code — it does not enable push); `VITE_FCM_VAPID_KEY` intentionally left empty (§8.1).
-- Customer: file had **no** flag entries — added `VITE_PETPOOJA_ENABLED=true` + `VITE_PUSH_ENABLED=true` (customer has no FCM flag; sole push gate is `VITE_PUSH_ENABLED`, `core/config/env.ts:86`).
+### 8.2 Client integration flags (both apps' `.env`, gitignored) — historical Phase 2 log
+- Historical Phase-2 state: Partner `VITE_PETPOOJA_ENABLED=true`, `VITE_FCM_ENABLED=true` (were `false`; `VITE_FCM_ENABLED` is legacy and read by NO code — it does not enable push); `VITE_FCM_VAPID_KEY` intentionally left empty (§8.1).
+- Historical Phase-2 state: Customer file had **no** flag entries — added `VITE_PETPOOJA_ENABLED=true` + `VITE_PUSH_ENABLED=true` (customer has no FCM flag; sole push gate is `VITE_PUSH_ENABLED`, `core/config/env.ts:86`).
+- Current production rule: keep `VITE_PETPOOJA_ENABLED=false` until Petpooja confirms `save_order` persists orders (see `PRODUCTION_LAUNCH_INPUTS.md` owner item 4 and `PRODUCTION_RUNBOOK.md` go-live step 5); flip to `true` only after that confirmation.
 - Flag flips are **build-time**: gates below prove the flag-gated chunks compile & emit (Petpooja admin pages, push/firebase chunks).
 
 ### 8.3 Firebase Android registration (server-side) ✅

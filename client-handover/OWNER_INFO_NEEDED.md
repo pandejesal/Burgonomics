@@ -106,7 +106,9 @@ Akshar Chowk: ___ | Motera: ___ | other outlets: ___
   `.env.example`
   Done: ___
 - [ ] **E3. Petpooja merchant keys** — app key/secret/access token (server
-  `.env` only) + per-store `petpoojaRestId` + `VITE_PETPOOJA_ENABLED=true`.
+  `.env` only) + per-store `petpoojaRestId`; set `VITE_PETPOOJA_ENABLED=true`
+  only after Petpooja confirms `save_order` persists orders (keep `false`
+  until then; see `PRODUCTION_LAUNCH_INPUTS.md` owner item 4).
   `.env.example`
   Done: ___
 - [ ] **E4. Push/FCM** — native push (APNs/FCM) is driven by the platform and

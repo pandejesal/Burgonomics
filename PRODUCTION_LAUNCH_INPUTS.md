@@ -25,7 +25,7 @@ credentials — no secret values belong here.
   Admin row counts are dated, conflicting snapshots (0 `admins` rows on
   2026-12-04; 1 brand owner seeded per 2026-12-08) and cannot be read from this
   repo. Run a read-only check before seeding: the `seedFirstAdmin` plan
-  (`npm --prefix functions run backfill:seed-admin -- --uid <uid> --outlets <outlets.json> --project burgonomics-prod`)
+  (`npm --prefix functions run backfill:seed-admin -- --uid <uid> --email "<owner email>" --phone "<E.164 phone>" --outlets <outlets.json> --project burgonomics-prod`)
   prints the existing admin count with zero writes, or
   `node scripts/audit-staff-rule-access.mjs --project burgonomics-prod`.
   If no brand-owner row exists, seed `admins/{uid}` + `users/{uid}` (`active: true`)
@@ -382,6 +382,8 @@ variables each app reads — they are not interchangeable:
 - `VITE_RAZORPAY_KEY_ID=rzp_live_...` (publishable; Customer only — required live)
 - `VITE_MAPS_API_KEY=...` (Google Maps; address picker)
 - `VITE_PETPOOJA_ENABLED=false` until the vendor endpoint persists orders
+  (`save_order`; see owner item 4 below). The runbook flips it to `true` only
+  after that vendor confirmation.
 
 **Customer only** — `burgonomics-foundation-core` reads these
 (`src/core/config/env.ts`; `VITE_API_URL` is a legacy alias, leave it unset):
