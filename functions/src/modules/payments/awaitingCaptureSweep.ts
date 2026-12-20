@@ -48,6 +48,16 @@ export const AWAITING_CAPTURE_SCAN_LIMIT = 50;
  * id and stops on a short page or this hard page bound.
  */
 export const AWAITING_CAPTURE_MAX_SCAN_PAGES = 10;
+/**
+ * W26-R6 (P3-3): the scheduled tick is hard-killed at its 300s timeout, and a
+ * kill never reaches the cursor write at the end of this sweep. A tick that
+ * scanned a large parked lane therefore repeated the same prefix for ever and
+ * the orders behind it never left the lane. The sweep stops ITSELF on this
+ * budget (the schedule timeout minus a margin for the final writes) and
+ * persists its resume point as if the page had ended there. Overridable in
+ * tests through `AwaitingCaptureSweepOptions`.
+ */
+export const AWAITING_CAPTURE_TIME_BUDGET_MS = 240_000;
 /** Scheduler-owned cursor, not a source of truth: a lost value only means
  * "start from the head next tick" (every action here is idempotent). It is
  * persisted only AFTER the orders before it were processed, so it can never
@@ -121,6 +131,15 @@ export interface AwaitingCaptureSweepStats {
   failed: number;
   /** True when the scan stopped at the per-tick page bound with more to read. */
   pageCapped?: boolean;
+  /** True when the sweep stopped itself at its time budget (see below). */
+  deadlineHit?: boolean;
+}
+
+export interface AwaitingCaptureSweepOptions {
+  /** Injectable clock for the per-tick time budget (tests advance it). */
+  clock?: () => number;
+  /** Overrides `AWAITING_CAPTURE_TIME_BUDGET_MS` (tests use a tiny budget). */
+  budgetMs?: number;
 }
 
 type GatewayHoldState =
@@ -219,7 +238,8 @@ async function readAwaitingCapturePage(cursorId: string): Promise<any[]> {
  * decision. Never throws for one bad order.
  */
 export async function sweepAwaitingCaptureOrders(
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  options: AwaitingCaptureSweepOptions = {}
 ): Promise<AwaitingCaptureSweepStats> {
   const stats: AwaitingCaptureSweepStats = {
     scanned: 0,
@@ -230,6 +250,19 @@ export async function sweepAwaitingCaptureOrders(
     failed: 0,
   };
 
+  // Per-tick time budget (W26-R6 P3-3): the scheduler kills this function at
+  // its timeout, which would lose the cursor write at the end of the sweep and
+  // repeat the same prefix next tick. Stop BEFORE that, persist the resume
+  // point, and let the next tick continue. The clock and budget are injectable
+  // so a test can prove the early stop without waiting.
+  const clock = options.clock ?? (() => Date.now());
+  const budgetMs =
+    typeof options.budgetMs === "number" && Number.isFinite(options.budgetMs)
+      ? Math.max(0, options.budgetMs)
+      : AWAITING_CAPTURE_TIME_BUDGET_MS;
+  const deadlineAtMs = clock() + budgetMs;
+  const deadlinePassed = () => clock() >= deadlineAtMs;
+
   // Keyset paging (see AWAITING_CAPTURE_MAX_SCAN_PAGES): a single fixed page
   // starved every parked hold past the 50th document.
   const docs: any[] = [];
@@ -239,10 +272,15 @@ export async function sweepAwaitingCaptureOrders(
   const cursorAtStart = cursorId;
   let pagesRead = 0;
   let stoppedAtCap = false;
+  let stoppedForDeadline = false;
 
   for (;;) {
     if (pagesRead >= AWAITING_CAPTURE_MAX_SCAN_PAGES) {
       stoppedAtCap = true;
+      break;
+    }
+    if (deadlinePassed()) {
+      stoppedForDeadline = true;
       break;
     }
 
@@ -315,6 +353,13 @@ export async function sweepAwaitingCaptureOrders(
   let attempted = 0;
 
   for (const doc of docs) {
+    // Never START an order the tick cannot finish: a kill mid-order would lose
+    // the cursor write and repeat it next tick (W26-R6 P3-3). The cursor then
+    // resumes after the last FULLY processed order.
+    if (deadlinePassed()) {
+      stoppedForDeadline = true;
+      break;
+    }
     const orderId = typeof doc?.id === "string" ? doc.id : "";
     if (!orderId) continue;
     attempted += 1;
@@ -468,11 +513,23 @@ export async function sweepAwaitingCaptureOrders(
             );
           }
           if (delivered) {
-            // Only a delivered alert starts the 6h suppression window.
-            await db
-              .collection("orders")
-              .doc(orderId)
-              .set({ awaitingCaptureAlertedAt: nowMs }, { merge: true });
+            // Only a delivered alert starts the 6h suppression window. A lost
+            // marker is NOT a sweep failure (the page WAS delivered): it only
+            // means the hold may be paged again next tick. Same rule as
+            // `alertOncePerInterval`'s marker write (W26-R6 P3-1): never bubble
+            // into the per-order catch, which would report the order as
+            // unprocessed and block the cursor.
+            try {
+              await db
+                .collection("orders")
+                .doc(orderId)
+                .set({ awaitingCaptureAlertedAt: nowMs }, { merge: true });
+            } catch (err: any) {
+              console.warn(
+                `[Awaiting Capture] alert marker for ${orderId} could not be persisted (page was sent):`,
+                err?.message || err
+              );
+            }
           }
         }
         continue;
@@ -524,7 +581,12 @@ export async function sweepAwaitingCaptureOrders(
 
       // HOLD GONE: release the marker so the ordinary expiry sweep can act.
       // Transactional and conditional on the SAME parked state, so a capture
-      // that lands between the read above and this write always wins.
+      // that lands between the read above and this write always wins. The park
+      // case is resolved in the SAME transaction (W26-R6 P3-2): a failed case
+      // write used to leave a released order with an open `needs_review` case
+      // that nothing would ever retry. Now it aborts the release, so the order
+      // stays in this lane and both are redone next tick.
+      const parkRef = db.collection("unmatched_payments").doc(`ump_awaiting_${orderId}`);
       const released = await db.runTransaction(async (tx: any) => {
         const freshSnap = await tx.get(doc.ref);
         const fresh = (freshSnap && freshSnap.exists ? freshSnap.data() : null) as any;
@@ -562,23 +624,24 @@ export async function sweepAwaitingCaptureOrders(
           },
           { merge: true }
         );
+        // Atomic with the release: either both commit or neither does.
+        tx.set(
+          parkRef,
+          {
+            orderId,
+            razorpayPaymentId: paymentId,
+            status: "resolved",
+            resolution: "hold_gone",
+            gatewayStatus: state.gatewayStatus,
+            resolvedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
         return true;
       });
 
       if (!released) continue;
       stats.resolved += 1;
-      // The park doc is closed with the release, so nobody keeps chasing it.
-      await db.collection("unmatched_payments").doc(`ump_awaiting_${orderId}`).set(
-        {
-          orderId,
-          razorpayPaymentId: paymentId,
-          status: "resolved",
-          resolution: "hold_gone",
-          gatewayStatus: state.gatewayStatus,
-          resolvedAt: FieldValue.serverTimestamp(),
-        },
-        { merge: true }
-      );
       await captureErrorSnapshot(
         {
           source: "payments",
@@ -617,10 +680,32 @@ export async function sweepAwaitingCaptureOrders(
     }
   }
 
-  // No failed order: persist where the scan ended (drained lane → head). With a
-  // failed order the resume point was already persisted above and must not be
-  // overwritten by the end-of-scan position.
-  if (!cursorBlocked) await writeAwaitingCaptureCursor(cursorId);
+  // A tick that stopped at the deadline persists its resume point exactly like
+  // a tick that finished the page: after the last FULLY processed order (a
+  // failed order already persisted its own resume point above and is not
+  // overwritten).
+  //
+  // Otherwise, with no failed order, persist where the scan ended (drained lane
+  // → head).
+  if (stoppedForDeadline) {
+    stats.deadlineHit = true;
+    if (!cursorBlocked) await writeAwaitingCaptureCursor(resumePoint);
+    await captureErrorSnapshot(
+      {
+        source: "payments",
+        severity: "medium",
+        message:
+          `awaiting_capture sweep stopped at its ${Math.round(budgetMs / 1000)}s time budget ` +
+          `after ${attempted} orders — cursor persisted at "${resumePoint || "(head)"}"; ` +
+          "the rest of the lane continues next tick",
+      },
+      // Deterministic id: a lane that consistently outruns the budget must not
+      // add a random-id snapshot every tick.
+      { snapshotId: "err_awaiting_capture_deadline" }
+    ).catch(() => undefined);
+  } else if (!cursorBlocked) {
+    await writeAwaitingCaptureCursor(cursorId);
+  }
 
   // Count what was actually attempted, not merely read.
   stats.scanned = attempted;

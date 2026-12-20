@@ -40,6 +40,8 @@ const { mockDb, docs, writeLog, control, snapshots } = vi.hoisted(() => {
     crashBeforeRefundPost: false,
     /** Runs before a product read (a real interleave point for racing). */
     onProductRead: null as null | (() => void | Promise<void>),
+    /** Injected transaction READ failure on a document path. */
+    failTxGetPath: null as string | null,
   };
 
   const applyWrite = (path: string, data: any, merge?: boolean) => {
@@ -158,6 +160,9 @@ const { mockDb, docs, writeLog, control, snapshots } = vi.hoisted(() => {
         const writes: Array<{ path: string; data: any; merge?: boolean }> = [];
         const tx = {
           get: async (ref: any) => {
+            if (control.failTxGetPath && ref.path === control.failTxGetPath) {
+              throw new Error(`injected transaction read failure for ${ref.path}`);
+            }
             reads.set(ref.path, JSON.stringify(docs.get(ref.path) ?? null));
             const data = docs.get(ref.path);
             return {
@@ -369,6 +374,7 @@ beforeEach(() => {
   control.refundIdOverride = null;
   control.crashBeforeRefundPost = false;
   control.onProductRead = null;
+  control.failTxGetPath = null;
   control.gateway = {};
 
   config.mock.paymentGateway = false;
@@ -1120,6 +1126,53 @@ describe("REVIEW: owed compensation, pagination and the attempt budget", () => {
     );
     expect(second.refunded).toBe(0);
     expect(second.retried).toBe(0);
+  });
+});
+
+// ===========================================================================
+// W26-R6 P3-4: the scan cursor is persisted AFTER the page is processed, so a
+// row that throws is re-read on the next tick instead of waiting behind the
+// cursor for a full lane wrap (a constantly-full lane never wraps).
+// ===========================================================================
+describe("W26-R6 P3-4: a throwing row stays in front of the scan cursor", () => {
+  const seedOwedRow = (orderId: string, paymentId: string) => {
+    seedPaidOrder(orderId, `rzp_${orderId}`, paymentId, {
+      captureFulfillment: {
+        state: "refund_failed",
+        paymentId,
+        atMs: Date.now() - CAPTURE_RECOVERY_AFTER_MS - 60_000,
+        attempts: 1,
+        detail: "p1",
+      },
+      captureFulfillmentState: "refund_failed",
+    });
+  };
+
+  it("persists the cursor only up to the last fully processed row", async () => {
+    const total = 60;
+    for (let i = 0; i < total; i += 1) {
+      const suffix = String(i).padStart(3, "0");
+      seedOwedRow(`ord_cur_${suffix}`, `pay_cur_${suffix}`);
+    }
+    // Row 3 (index 2) throws inside its claim transaction.
+    control.failTxGetPath = "orders/ord_cur_002";
+
+    const first = await recoverStuckCaptureFulfilments();
+
+    expect(first.failed).toBe(1);
+    // Never past the failed row: it is re-read next tick even though the lane
+    // stays full of rows that sort after it.
+    expect(docs.get("scheduler_locks/capture-recovery-cursors").refund_failed).toBe(
+      "ord_cur_001"
+    );
+
+    control.failTxGetPath = null;
+    control.refundPosts.length = 0;
+    await recoverStuckCaptureFulfilments();
+
+    // The first row the next tick actually refunds at the provider boundary is
+    // the one that failed.
+    expect(control.refundPosts[0].paymentId).toBe("pay_cur_002");
   });
 });
 

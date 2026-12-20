@@ -5096,7 +5096,12 @@ export const sweepAwaitingCaptureOrdersJob = onSchedule(
     region: REGION,
     schedule: "*/15 * * * *",
     timeZone: "Asia/Kolkata",
-    // Up to 50 orders × one gateway read each.
+    // W26-R6 P3-3: the sweep pages up to 500 parked orders per tick (10 pages ×
+    // 50) and paces itself with its own 240s time budget: it stops before this
+    // 300s timeout and persists its cursor at the last fully processed order,
+    // so a slow gateway read can never kill the tick before the cursor write
+    // and repeat the same prefix next tick. The 300s timeout stays as the hard
+    // backstop (the 60s margin covers the final writes).
     timeoutSeconds: 300,
   },
   async () => {

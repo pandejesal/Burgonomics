@@ -128,13 +128,28 @@ async function reportScanFault(args: {
 }
 
 /**
- * Reads ONE keyset page for a lane, and persists the new cursor.
+ * ONE keyset page of a lane, returned WITHOUT persisting the cursor.
+ *
+ * W26-R6 P3-4: the cursor used to be written right after the read, before any
+ * row was processed. A row that throws then stays in-lane but sits BEHIND the
+ * cursor for a full lane wrap (and a constantly-full lane never wraps), so it
+ * was effectively starved. The caller now persists the cursor after processing
+ * through `persistScanCursorAfterProcessing`.
+ */
+interface ScannedPage {
+  lane: string;
+  docs: any[];
+  /** The cursor this page was read with (kept when the FIRST row fails). */
+  startedAfter: string;
+  isLastPage: boolean;
+}
+
+/**
+ * Reads ONE keyset page for a lane.
  *
  * The cursor is the last document ID seen (a STRING), paged with
  * `.orderBy(documentId()).startAfter(lastId).limit(50)`. That is stable while
  * rows leave the lane (which they do every tick), unlike a positional offset.
- * A short page means the end was reached, so the cursor RESETS for the next
- * tick — bounded wrap-around, never an unbounded walk.
  *
  * A legacy NUMERIC cursor (written by the previous offset implementation) is
  * RESET, never coerced into a document id: coercing it would page from a bogus
@@ -143,7 +158,7 @@ async function reportScanFault(args: {
  * Returns null when the lane could not be read (a permanent fault is alarmed
  * once per lane, a transient one is log-only); the caller skips only that lane.
  */
-async function readScanPage(state: string, _nowMs: number): Promise<any[] | null> {
+async function readScanPage(state: string, _nowMs: number): Promise<ScannedPage | null> {
   const lastId = await readScanCursor(state);
   try {
     let query = db
@@ -156,13 +171,12 @@ async function readScanPage(state: string, _nowMs: number): Promise<any[] | null
     const page = await query.limit(CAPTURE_RECOVERY_SCAN_LIMIT).get();
     const found = Array.isArray(page?.docs) ? page.docs : [];
 
-    const isLastPage = found.length < CAPTURE_RECOVERY_SCAN_LIMIT;
-    const nextId = isLastPage
-      ? ""
-      : String(found[found.length - 1]?.id ?? "");
-    await writeScanCursor(state, nextId);
-
-    return found;
+    return {
+      lane: state,
+      docs: found,
+      startedAfter: lastId,
+      isLastPage: found.length < CAPTURE_RECOVERY_SCAN_LIMIT,
+    };
   } catch (err: any) {
     // NO silent fallback to the first page: that would re-scan the same head
     // forever and hide the starvation this paging exists to prevent. Alarm and
@@ -181,7 +195,7 @@ async function readScanPage(state: string, _nowMs: number): Promise<any[] | null
 const PENDING_FOLLOWUP_LANE = "pending_followups";
 
 /**
- * Reads ONE keyset page of pending alert cases, and persists the new cursor.
+ * Reads ONE keyset page of pending alert cases (same shape as `readScanPage`).
  *
  * Same contract as `readScanPage`, for the `unmatched_payments` follow-up lane:
  * `where(alertDelivery.state == pending).orderBy(documentId()).startAfter(id)`.
@@ -192,7 +206,7 @@ const PENDING_FOLLOWUP_LANE = "pending_followups";
  * Returns null on a read failure (permanent faults are alarmed once per lane,
  * transient ones are log-only); the caller skips this tick.
  */
-async function readPendingFollowUpPage(): Promise<any[] | null> {
+async function readPendingFollowUpPage(): Promise<ScannedPage | null> {
   const lastId = await readScanCursor(PENDING_FOLLOWUP_LANE);
   try {
     let query = db
@@ -205,13 +219,12 @@ async function readPendingFollowUpPage(): Promise<any[] | null> {
     const page = await query.limit(CAPTURE_RECOVERY_SCAN_LIMIT).get();
     const found = Array.isArray(page?.docs) ? page.docs : [];
 
-    const isLastPage = found.length < CAPTURE_RECOVERY_SCAN_LIMIT;
-    const nextId = isLastPage
-      ? ""
-      : String(found[found.length - 1]?.id ?? "");
-    await writeScanCursor(PENDING_FOLLOWUP_LANE, nextId);
-
-    return found;
+    return {
+      lane: PENDING_FOLLOWUP_LANE,
+      docs: found,
+      startedAfter: lastId,
+      isLastPage: found.length < CAPTURE_RECOVERY_SCAN_LIMIT,
+    };
   } catch (err: any) {
     await reportScanFault({
       lane: PENDING_FOLLOWUP_LANE,
@@ -220,6 +233,34 @@ async function readPendingFollowUpPage(): Promise<any[] | null> {
     });
     return null;
   }
+}
+
+/**
+ * Persists a lane's cursor AFTER its page was processed (W26-R6 P3-4).
+ *
+ * The cursor only ever advances to the last FULLY processed document id: when
+ * a row failed, it stops immediately BEFORE it (or keeps the previous value
+ * when the first row failed), so the next tick re-reads the failed row even
+ * while the lane stays constantly full. A fully processed page keeps the old
+ * wrap-around behaviour: advance past a full page, reset to the head on a short
+ * one (the bounded anti-starvation guarantee the cursor exists for).
+ */
+async function persistScanCursorAfterProcessing(
+  page: ScannedPage,
+  failedIds: ReadonlySet<string>
+): Promise<void> {
+  let nextId = page.startedAfter;
+  let blocked = false;
+  for (const doc of page.docs) {
+    const id = String(doc?.id ?? "");
+    if (failedIds.has(id)) {
+      blocked = true;
+      break;
+    }
+    nextId = id;
+  }
+  if (!blocked && page.isLastPage) nextId = "";
+  await writeScanCursor(page.lane, nextId);
 }
 
 /**
@@ -2135,13 +2176,16 @@ export async function recoverStuckCaptureFulfilments(
   // `checking` and `fulfillable` — an owed refund must never wait behind
   // confirmation work.
   const docs: any[] = [];
+  // Every lane page read this tick, persisted AFTER processing (W26-R6 P3-4).
+  const scanPages: ScannedPage[] = [];
   for (const state of ["refund_failed", "refund_pending", "refund_exhausted", "checking"] as const) {
-    const found = await readScanPage(state, nowMs);
-    if (found === null) continue; // lane failed; already alarmed
+    const page = await readScanPage(state, nowMs);
+    if (page === null) continue; // lane failed; already alarmed
+    scanPages.push(page);
     if (state === "checking") {
       // `checking`/`fulfillable` are CONFIRMATION candidates: only a genuinely
       // stalled decision is ours, so fresh work is not even collected.
-      for (const doc of found) {
+      for (const doc of page.docs) {
         const data = ((typeof doc?.data === "function" ? doc.data() : doc) || {}) as any;
         const atMs = Number(data?.captureFulfillment?.atMs);
         if (Number.isFinite(atMs) && atMs > 0 && nowMs - atMs < CAPTURE_RECOVERY_AFTER_MS) {
@@ -2150,7 +2194,7 @@ export async function recoverStuckCaptureFulfilments(
         docs.push(doc);
       }
     } else {
-      docs.push(...found);
+      docs.push(...page.docs);
     }
   }
 
@@ -2159,7 +2203,8 @@ export async function recoverStuckCaptureFulfilments(
   // cannot starve the refund lanes.
   const fulfillablePage = await readScanPage("fulfillable", nowMs);
   if (fulfillablePage) {
-    for (const doc of fulfillablePage) {
+    scanPages.push(fulfillablePage);
+    for (const doc of fulfillablePage.docs) {
       const data = ((typeof doc?.data === "function" ? doc.data() : doc) || {}) as any;
       const atMs = Number(data?.captureFulfillment?.atMs);
       if (Number.isFinite(atMs) && atMs > 0 && nowMs - atMs < CAPTURE_RECOVERY_AFTER_MS) {
@@ -2174,12 +2219,17 @@ export async function recoverStuckCaptureFulfilments(
   // refund" follow-up may still be undelivered. Those cases are retried here, by
   // case id, so a transient channel failure cannot silently lose the one message
   // that stops staff refunding a fulfilled order.
+  let followUpPage: ScannedPage | null = null;
+  const followUpFailedIds = new Set<string>();
+  let followUpIndex = 0;
   try {
     // Cursor-paged like every other lane (see `readPendingFollowUpPage`): an
     // unordered `.limit()` re-read the same first page every tick, so
     // permanently pending rows starved all later follow-up alerts.
-    const pendingDocs = await readPendingFollowUpPage();
-    for (const caseDoc of pendingDocs ?? []) {
+    followUpPage = await readPendingFollowUpPage();
+    const pendingDocs = followUpPage?.docs ?? [];
+    for (; followUpIndex < pendingDocs.length; followUpIndex += 1) {
+      const caseDoc = pendingDocs[followUpIndex];
       const caseData = ((typeof caseDoc?.data === "function" ? caseDoc.data() : caseDoc) ||
         {}) as any;
       const delivery = deliveryOf(caseData);
@@ -2198,13 +2248,23 @@ export async function recoverStuckCaptureFulfilments(
       else if (result === "pending") stats.escalationPending += 1;
     }
   } catch (err: any) {
+    // The row that threw is re-read next tick: its id is recorded as failed
+    // and the cursor stops immediately before it.
+    const failedDoc = followUpPage?.docs?.[followUpIndex];
+    if (failedDoc) followUpFailedIds.add(String(failedDoc.id ?? ""));
     console.warn(
       "[Capture Recovery] pending follow-up scan failed — retried next tick:",
       err?.message || err
     );
   }
+  if (followUpPage) {
+    await persistScanCursorAfterProcessing(followUpPage, followUpFailedIds);
+  }
 
   const seen = new Set<string>();
+  // Order ids whose processing did not complete (a throw, or a guard read that
+  // failed): their lane cursor must stop before them (W26-R6 P3-4).
+  const failedOrderIds = new Set<string>();
   stats.scanned = docs.length;
 
   for (const doc of docs) {
@@ -2402,6 +2462,7 @@ export async function recoverStuckCaptureFulfilments(
               err,
             });
             stats.failed += 1;
+            failedOrderIds.add(orderId);
             continue;
           }
           const recorded = after?.exists ? gateOf(after.data() as any) : null;
@@ -2604,6 +2665,7 @@ export async function recoverStuckCaptureFulfilments(
             err,
           });
           stats.failed += 1;
+          failedOrderIds.add(orderId);
           continue;
         }
         const caseData = escalatedCase?.exists
@@ -2725,6 +2787,7 @@ export async function recoverStuckCaptureFulfilments(
       stats.skipped += 1;
     } catch (err: any) {
       stats.failed += 1;
+      failedOrderIds.add(orderId);
       console.warn(
         `[Capture Recovery] failed to recover order ${orderId} — retried next tick:`,
         err?.message || err,
@@ -2773,6 +2836,15 @@ export async function recoverStuckCaptureFulfilments(
         errorStack: err?.stack,
       }).catch(() => undefined);
     }
+  }
+
+  // Persist every lane's cursor only AFTER its page was processed (W26-R6
+  // P3-4): a failed row stops its lane's cursor immediately before it, so the
+  // next tick re-reads it even while the lane stays constantly full. A tick
+  // killed earlier never reaches this write, so the previous cursor stands and
+  // nothing behind it is skipped.
+  for (const page of scanPages) {
+    await persistScanCursorAfterProcessing(page, failedOrderIds);
   }
 
   return stats;

@@ -22,12 +22,15 @@ const h = vi.hoisted(() => {
     snapshotOptions: [] as any[],
     /** Injected write failure: the `call`-th `set` on `path` throws. */
     failSet: null as null | { path: string; call: number },
+    /** Injected TRANSACTION write failure on `path` (aborts the whole tx). */
+    failTxSet: null as null | { path: string },
     setCalls: new Map<string, number>(),
     reset() {
       docs.clear();
       this.snapshots = [];
       this.snapshotOptions = [];
       this.failSet = null;
+      this.failTxSet = null;
       this.setCalls.clear();
     },
   };
@@ -100,8 +103,12 @@ const h = vi.hoisted(() => {
       const pending: Array<() => void> = [];
       const result = await callback({
         get: async (reference: any) => reference.get(),
-        set: (reference: any, data: any, options?: { merge?: boolean }) =>
-          pending.push(() => apply(reference.path, data, options?.merge)),
+        set: (reference: any, data: any, options?: { merge?: boolean }) => {
+          if (control.failTxSet && control.failTxSet.path === reference.path) {
+            throw new Error(`injected transaction write failure for ${reference.path}`);
+          }
+          pending.push(() => apply(reference.path, data, options?.merge));
+        },
         update: (reference: any, data: any) => pending.push(() => apply(reference.path, data, true)),
       });
       for (const write of pending) write();
@@ -335,5 +342,118 @@ describe("awaiting_capture sweep pages the parked lane", () => {
     expect(
       h.control.snapshots.some((s) => String(s.message).includes("ord_marker_001"))
     ).toBe(true);
+  });
+
+  it("does not count a delivered hold page as a sweep failure when its marker write fails (W26-R6 P3-1)", async () => {
+    // A cursor BEFORE the order makes "not blocked" observable: a blocked
+    // tick would keep it, a healthy tick persists the end of its scan.
+    h.docs.set("scheduler_locks/awaiting-capture-cursor", { cursorId: "ord_a_000" });
+    park("ord_a_100");
+    __setAwaitingCaptureFetchForTests(async (paymentId: string) => ({
+      id: paymentId,
+      status: "authorized",
+    }));
+    // 1st set on the order = the checked-at stamp, 2nd = the suppression marker.
+    h.control.failSet = { path: "orders/ord_a_100", call: 2 };
+    const holdPages = () =>
+      h.control.snapshotOptions.filter(
+        (options) => options?.snapshotId === "err_awaiting_capture_hold_ord_a_100"
+      ).length;
+
+    const stats = await sweepAwaitingCaptureOrders();
+
+    expect(stats.stillAuthorized).toBe(1);
+    // The page WAS delivered: losing its marker is not an unprocessed order.
+    expect(stats.failed).toBe(0);
+    expect(h.docs.get("orders/ord_a_100").awaitingCaptureAlertedAt).toBeUndefined();
+    // The cursor advanced past the order (drained lane -> head reset) instead
+    // of being blocked at the pre-tick value.
+    expect(h.docs.get("scheduler_locks/awaiting-capture-cursor").cursorId).toBe("");
+    expect(holdPages()).toBe(1);
+
+    // The marker is absent, so the next tick may page the live hold again.
+    await sweepAwaitingCaptureOrders();
+    expect(holdPages()).toBe(2);
+  });
+
+  it("resolves the park case in the release transaction, so a failed case write keeps the order retryable (W26-R6 P3-2)", async () => {
+    park("ord_park_tx");
+    __setAwaitingCaptureFetchForTests(async (paymentId: string) => ({
+      id: paymentId,
+      status: "authorized",
+    }));
+    const first = await sweepAwaitingCaptureOrders();
+    expect(first.stillAuthorized).toBe(1);
+    expect(h.docs.get("unmatched_payments/ump_awaiting_ord_park_tx")?.status).toBe(
+      "needs_review"
+    );
+
+    // The hold is gone, but the park-case write cannot commit.
+    __setAwaitingCaptureFetchForTests(async (paymentId: string) => ({
+      id: paymentId,
+      status: "failed",
+    }));
+    h.control.failTxSet = { path: "unmatched_payments/ump_awaiting_ord_park_tx" };
+    const second = await sweepAwaitingCaptureOrders();
+
+    expect(second.failed).toBe(1);
+    expect(second.resolved).toBe(0);
+    // The release aborted WITH the case write: the order is still in the lane,
+    // so the next tick retries both. Never a released order with an open case.
+    expect(h.docs.get("orders/ord_park_tx").paymentStatus).toBe("awaiting_capture");
+    expect(h.docs.get("unmatched_payments/ump_awaiting_ord_park_tx").status).toBe(
+      "needs_review"
+    );
+
+    h.control.failTxSet = null;
+    const third = await sweepAwaitingCaptureOrders();
+
+    expect(third.resolved).toBe(1);
+    expect(h.docs.get("orders/ord_park_tx").paymentStatus).toBe("failed");
+    expect(h.docs.get("unmatched_payments/ump_awaiting_ord_park_tx").status).toBe("resolved");
+  });
+
+  it("stops at its time budget and resumes from the last fully processed order (W26-R6 P3-3)", async () => {
+    for (let i = 1; i <= 500; i += 1) park(`ord_slow_${String(i).padStart(4, "0")}`);
+    let fakeNow = 0;
+    const clock = () => fakeNow;
+
+    __setAwaitingCaptureFetchForTests(async (paymentId: string) => {
+      fakeNow += 1_000; // each gateway read costs 1s of the budget
+      return { id: paymentId, status: "authorized" };
+    });
+
+    const first = await sweepAwaitingCaptureOrders(Date.now(), { clock, budgetMs: 5_000 });
+
+    expect(first.deadlineHit).toBe(true);
+    expect(first.stillAuthorized).toBe(5);
+    // The cursor resumes AFTER the last FULLY processed order, so the orders
+    // this tick did not reach are read by the next one (never skipped) and the
+    // tick cannot be killed by the schedule timeout before persisting it.
+    expect(h.docs.get("scheduler_locks/awaiting-capture-cursor").cursorId).toBe(
+      "ord_slow_0005"
+    );
+    expect(
+      h.control.snapshotOptions.some(
+        (options) => options?.snapshotId === "err_awaiting_capture_deadline"
+      )
+    ).toBe(true);
+
+    fakeNow = 0;
+    const fetched: string[] = [];
+    __setAwaitingCaptureFetchForTests(async (paymentId: string) => {
+      fetched.push(paymentId);
+      fakeNow += 1_000;
+      return { id: paymentId, status: "authorized" };
+    });
+    const second = await sweepAwaitingCaptureOrders(Date.now(), { clock, budgetMs: 5_000 });
+
+    // The next tick starts exactly after the persisted resume point: the tail
+    // keeps moving instead of the same prefix being re-read for ever.
+    expect(fetched[0]).toBe("pay_ord_slow_0006");
+    expect(second.deadlineHit).toBe(true);
+    expect(h.docs.get("scheduler_locks/awaiting-capture-cursor").cursorId).toBe(
+      "ord_slow_0010"
+    );
   });
 });
