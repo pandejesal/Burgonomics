@@ -415,3 +415,40 @@ test("an enabled stock push with a live https URL passes; a sandbox or http URL 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("REGRESSION: only the exact 'true' enables the stock push, matching env.ts", () => {
+  // env.ts:260 is `process.env.PETPOOJA_STOCK_PUSH_ENABLED === "true"` with no
+  // trim or case folding. "1"/"TRUE" leave the push disabled at runtime, so the
+  // preflight must NOT demand PETPOOJA_STOCK_URL for them (the same fixture has
+  // no stock URL at all). This is deliberately stricter than
+  // BRANCH_SECRETS_STRICT, where runtimeGuard really accepts true|1.
+  for (const value of ["1", "TRUE", "True"]) {
+    const root = makeValidFixture();
+    try {
+      rewriteServerEnv(root, (text) =>
+        text.replace("PETPOOJA_STOCK_PUSH_ENABLED=false", `PETPOOJA_STOCK_PUSH_ENABLED=${value}`),
+      );
+      const result = auditProductionRollout(root);
+      assert.deepEqual(result.problems, [], `${value} must behave as disabled: ${result.problems.join("\n")}`);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  // The exact lowercase value is the only enabled spelling and still requires
+  // the URL, exactly like the runtime boot check.
+  const root = makeValidFixture();
+  try {
+    rewriteServerEnv(root, (text) =>
+      text.replace("PETPOOJA_STOCK_PUSH_ENABLED=false", "PETPOOJA_STOCK_PUSH_ENABLED=true"),
+    );
+    const result = auditProductionRollout(root);
+    assert.equal(result.ok, false);
+    assert.ok(
+      result.problems.some((p) => p.includes("PETPOOJA_STOCK_URL")),
+      result.problems.join("\n"),
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

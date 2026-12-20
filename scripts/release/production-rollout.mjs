@@ -148,14 +148,17 @@ function checkServerEnv(problems, env) {
     }
   }
 
-  // functions/src/config/env.ts requires PETPOOJA_STOCK_URL only when the
-  // outbound stock push is explicitly enabled; by default the push is
-  // vendor-managed and an empty URL is a valid configuration. Match that
-  // contract: an enabled push must carry a live https URL under the same
-  // dev-host checks as the other Petpooja endpoints, or the deployed function
-  // refuses its boot instead of failing per toggle.
-  const stockPush = (env.PETPOOJA_STOCK_PUSH_ENABLED ?? "").trim().toLowerCase();
-  if (stockPush === "true" || stockPush === "1") {
+  // functions/src/config/env.ts enables the outbound stock push only on the
+  // EXACT string "true" (`process.env.PETPOOJA_STOCK_PUSH_ENABLED === "true"`,
+  // no trim and no case folding): "1"/"TRUE" leave the push DISABLED at
+  // runtime, so the preflight must not demand a URL for them either. Unlike
+  // BRANCH_SECRETS_STRICT above, runtimeGuard does not accept 1 here.
+  // By default the push is vendor-managed and an empty PETPOOJA_STOCK_URL is a
+  // valid configuration. An enabled push must carry a live https URL under the
+  // same dev-host checks as the other Petpooja endpoints, or the deployed
+  // function refuses its boot instead of failing per toggle.
+  const stockPush = env.PETPOOJA_STOCK_PUSH_ENABLED ?? "";
+  if (stockPush === "true") {
     const stockUrl = (env.PETPOOJA_STOCK_URL ?? "").trim();
     if (!stockUrl) {
       problems.push(
