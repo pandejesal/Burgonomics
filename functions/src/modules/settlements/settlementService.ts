@@ -1199,13 +1199,20 @@ export function settlementReferenceClaimId(referenceKey: string): string {
  * the message. `settledNetPaise` is kept so an amount mismatch can still be
  * proven from the claim alone when its ledger row is missing.
  */
-function claimRecordFor(
+export function claimRecordFor(
   payment: { reference?: string; paidAtMs: number; settledNetPaise?: number },
   scope: { id?: string; statementId?: string; branchId: string; monthKey: string },
   recordedBy: string,
-  referenceKey: string
+  referenceKey: string,
+  /**
+   * W33-R5-F1: extra provenance for a non-manual writer (e.g. `payoutId` for
+   * a RazorpayX settlement). Spread FIRST so it can never shadow the canonical
+   * owner fields below.
+   */
+  extras?: Record<string, unknown>
 ): Record<string, any> {
   return {
+    ...(extras || {}),
     referenceKey,
     reference: String(payment.reference || ""),
     branchId: scope.branchId,
@@ -1216,6 +1223,23 @@ function claimRecordFor(
     recordedBy,
     createdAt: FieldValue.serverTimestamp(),
   };
+}
+
+/**
+ * W33-R5-F1: true when an existing claim names exactly this branch-month.
+ * Shared by the manual rail and the RazorpayX settlement so both read the
+ * claim's owner the same way.
+ */
+export function claimNamesBranchMonth(
+  claim: { branchId?: unknown; monthKey?: unknown } | null | undefined,
+  branchId: string,
+  monthKey: string
+): boolean {
+  return (
+    !!claim &&
+    String(claim.branchId || "") === String(branchId) &&
+    String(claim.monthKey || "") === String(monthKey)
+  );
 }
 
 /** `YYYY-MM-DD` in Asia/Kolkata → epoch ms at 00:00 IST, or NaN. */
@@ -1404,21 +1428,49 @@ export async function markSettlementPaid(
         if (input.settledNetPaise !== undefined && input.settledNetPaise !== already.settledNetPaise) {
           throw new SettlementError("SETTLEMENT_REFERENCE_CONFLICT", "This reference and date were recorded with a different amount", 409);
         }
+        // W33-R5-F1: the ledger row proves the reference was used HERE, but
+        // the estate-wide claim is the authority on WHO owns it. A claim that
+        // names another branch/month/date means this ledger row is a second
+        // credit of one bank transfer: reporting it as a harmless replay would
+        // hide the double payment for ever. Refuse (writing nothing) and name
+        // the recorded owner so a human can reconcile.
+        if (claim) {
+          const claimedBranchId = String(claim.branchId || "");
+          const claimedMonthKey = String(claim.monthKey || "");
+          const claimedPaidAtMs = Number(claim.paidAtMs);
+          if (
+            claimedBranchId !== current.branchId ||
+            claimedMonthKey !== current.monthKey ||
+            claimedPaidAtMs !== paidAtMs
+          ) {
+            throw new SettlementError(
+              "SETTLEMENT_REFERENCE_CONFLICT",
+              `Bank reference ${reference} is already claimed by ${
+                claimedBranchId || "an unknown branch"
+              } / ${claimedMonthKey || "an unknown month"} on ${istDateKey(
+                claimedPaidAtMs
+              )} (statement ${String(
+                claim.statementId || "unknown"
+              )}); this branch-month's ledger row cannot be replayed against another owner. Reconcile the ledger before recording anything.`,
+              409
+            );
+          }
+          // Exact same owner: a true replay. The claim is never rewritten.
+          return { statement: current, reused: true };
+        }
         // W9-R5-F2: a payment recorded before this claim collection existed has
         // its ledger row but no global claim. Backfill it here — same
         // transaction, same idempotence — so the reference is instantly
         // estate-wide protected instead of depending on the offline script.
-        if (!claim) {
-          tx.set(
-            claimRef,
-            claimRecordFor(
-              already,
-              current,
-              String(already.recordedBy || caller.uid),
-              referenceKey
-            )
-          );
-        }
+        tx.set(
+          claimRef,
+          claimRecordFor(
+            already,
+            current,
+            String(already.recordedBy || caller.uid),
+            referenceKey
+          )
+        );
         return { statement: current, reused: true };
       }
       // W8-R5-F2: ONE bank UTR is ONE payment. Keying the replay on

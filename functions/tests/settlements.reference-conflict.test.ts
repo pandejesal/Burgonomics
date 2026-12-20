@@ -162,9 +162,11 @@ vi.mock("firebase-admin/app-check", async () => (await __adminModules()).appChec
 
 import {
   generateSettlementStatement,
+  istDateToMs,
   markSettlementPaid,
   normalisePaymentReference,
 } from "../src/modules/settlements/settlementService";
+import { settlePayoutRecord } from "../src/modules/payouts/payoutService";
 import { settlementMonthBounds } from "../src/modules/settlements/settlementMath";
 
 const BRANCH = "br_surat";
@@ -564,5 +566,363 @@ describe("W9-R5-F2: one UTR settles exactly one branch-month in the estate", () 
         now: DEC_10TH,
       })
     ).rejects.toMatchObject({ code: "SETTLEMENT_REFERENCE_CONFLICT" });
+  });
+});
+
+/**
+ * W33-R5-F1: the estate-wide claim must also be honoured by the RazorpayX
+ * settlement path. It appended the payout UTR to the branch-month ledger
+ * without reading or writing `settlement_payment_references`, so one UTR could
+ * credit two branch-months (payout then manual, or manual then payout).
+ *
+ * The payout ALWAYS settles (the gateway money moved), never moves an existing
+ * claim, and parks a durable conflict + hold marker for a human instead.
+ */
+describe("W33-R5-F1: a RazorpayX payout UTR is claimed estate-wide", () => {
+  const BRANCH_2 = "br_navsari";
+  const PAYOUT_NOW = Date.UTC(2026, 11, 6, 4, 30);
+  const SETTLE_DATE = "2026-12-06";
+
+  function seedBranchMonth(branchId: string, month: { startMs: number }, orderId: string) {
+    savedDocs[`branches/${branchId}`] = {
+      name: `Burgonomics - ${branchId}`,
+      active: true,
+      createdAt: { toMillis: () => month.startMs - 120 * 24 * 3600 * 1000 },
+    };
+    savedDocs[`orders/${orderId}`] = {
+      id: orderId,
+      branchId,
+      createdAt: { toMillis: () => month.startMs + 1000 },
+      settlementEffectiveAtMs: month.startMs + 1000,
+      paymentChannel: "razorpay",
+      payment: { capturedAmountPaise: 500000 },
+      refundedTotalPaise: 0,
+      settlementProcessedRefunds: {},
+      status: { code: "DELIVERED" },
+    };
+  }
+
+  async function statementFor(
+    branchId: string,
+    monthKey: string,
+    month: { startMs: number },
+    orderId: string
+  ) {
+    seedBranchMonth(branchId, month, orderId);
+    const statement = await generateSettlementStatement({
+      branchId,
+      monthKey,
+      caller: OWNER,
+      source: "on_demand",
+      now: DEC_10TH,
+    });
+    expect(statement).not.toBeNull();
+    return statement!;
+  }
+
+  function seedPayout(statement: any, payoutId: string) {
+    savedDocs[`settlement_payments/${statement.branchId}_${statement.monthKey}`] = {
+      branchId: statement.branchId,
+      monthKey: statement.monthKey,
+      settledNetPaise: 0,
+      payments: [],
+      activePayoutId: payoutId,
+      activePayoutStatus: "processing",
+      payoutIds: [payoutId],
+    };
+    savedDocs[`settlement_payments/${payoutId}`] = {
+      recordType: "payout",
+      id: payoutId,
+      branchId: statement.branchId,
+      branchName: statement.branchName,
+      monthKey: statement.monthKey,
+      statementId: statement.id,
+      statementVersion: statement.version,
+      amountPaise: statement.netPayablePaise,
+      currency: "INR",
+      mode: "IMPS",
+      purpose: "payout",
+      idempotencyKey: `pyx_${payoutId}`,
+      attemptNumber: 1,
+      status: "processing",
+      razorpayPayoutId: "pout_gw_1",
+      utr: null,
+      failureReason: null,
+      beneficiary: {},
+      sourceAccountNumberLast4: "6905",
+      initiatedBy: OWNER.uid,
+      initiatedByEmail: OWNER.email,
+      claimedAtMs: PAYOUT_NOW - 60_000,
+      updatedAtMs: PAYOUT_NOW - 60_000,
+    };
+  }
+
+  const claimPath = (referenceKey: string) =>
+    `settlement_payment_references/${encodeURIComponent(referenceKey)}`;
+  const ledgerPath = (branchId: string, monthKey = "2026-11") =>
+    `settlement_payments/${branchId}_${monthKey}`;
+
+  it("claims a settled payout UTR, and a manual entry on another branch-month is a 409 that writes nothing", async () => {
+    const a = await statementFor(BRANCH, "2026-11", NOV, "o_pay_a");
+    const b = await statementFor(BRANCH_2, "2026-11", NOV, "o_pay_b");
+    seedPayout(a, "payout_w33_1");
+
+    const settled = await settlePayoutRecord({
+      payoutRecordId: "payout_w33_1",
+      razorpayPayoutId: "pout_gw_1",
+      utr: " utr-w33-shared ",
+      now: PAYOUT_NOW,
+    });
+    expect(settled.status).toBe("processed");
+    expect(settled.referenceConflict).toBeUndefined();
+    // The claim names the branch-month the payout credited (normalised key,
+    // original reference text, payout provenance).
+    expect(savedDocs[claimPath("UTR-W33-SHARED")]).toMatchObject({
+      referenceKey: "UTR-W33-SHARED",
+      reference: "utr-w33-shared",
+      branchId: BRANCH,
+      monthKey: "2026-11",
+      statementId: a.id,
+      paidAtMs: PAYOUT_NOW,
+      settledNetPaise: a.netPayablePaise,
+      payoutId: "payout_w33_1",
+    });
+
+    const err = await markSettlementPaid({
+      statementId: b.id,
+      reference: "UTR-W33-SHARED",
+      paidOn: SETTLE_DATE,
+      caller: OWNER,
+      now: DEC_10TH,
+    }).catch((e) => e);
+    expect(err).toMatchObject({ code: "SETTLEMENT_REFERENCE_CONFLICT", statusCode: 409 });
+    expect(String(err.message)).toContain(`${BRANCH} / 2026-11`);
+    // Nothing was written against the second branch-month.
+    expect(savedDocs[ledgerPath(BRANCH_2)]).toBeUndefined();
+    expect(savedDocs[`branch_settlements/${b.id}`].payments).toEqual([]);
+    // ...and the claim still names the payout's branch-month.
+    expect(savedDocs[claimPath("UTR-W33-SHARED")].branchId).toBe(BRANCH);
+  });
+
+  it("manual claim first: the payout settles exactly once, records a durable conflict and never moves the claim", async () => {
+    const a = await statementFor(BRANCH, "2026-11", NOV, "o_conf_a");
+    const b = await statementFor(BRANCH_2, "2026-11", NOV, "o_conf_b");
+
+    await markSettlementPaid({
+      statementId: b.id,
+      reference: "UTR-W33-MANUAL",
+      paidOn: SETTLE_DATE,
+      caller: OWNER,
+      now: DEC_10TH,
+    });
+    const manualClaim = { ...savedDocs[claimPath("UTR-W33-MANUAL")] };
+    expect(manualClaim.branchId).toBe(BRANCH_2);
+
+    seedPayout(a, "payout_w33_conflict");
+    const settled = await settlePayoutRecord({
+      payoutRecordId: "payout_w33_conflict",
+      razorpayPayoutId: "pout_gw_conflict",
+      utr: "UTR-W33-MANUAL",
+      now: PAYOUT_NOW,
+    });
+
+    // The payout is never refused or rolled back: the money already moved.
+    expect(settled.status).toBe("processed");
+    expect(settled.referenceConflict).toMatchObject({
+      claimedBranchId: BRANCH_2,
+      claimedMonthKey: "2026-11",
+    });
+    expect(savedDocs[ledgerPath(BRANCH)].settledNetPaise).toBe(a.netPayablePaise);
+    expect(savedDocs[ledgerPath(BRANCH)].payments).toHaveLength(1);
+    // The existing claim keeps its owner: never overwritten.
+    expect(savedDocs[claimPath("UTR-W33-MANUAL")]).toEqual(manualClaim);
+    // Durable hold markers on the credited ledger.
+    expect(savedDocs[ledgerPath(BRANCH)]).toMatchObject({
+      payoutBlocked: true,
+      payoutBlockedReason: "duplicate_payment_reference",
+    });
+    expect(savedDocs[ledgerPath(BRANCH)].manualRecoveryRequired).toMatchObject({
+      reason: "duplicate_payment_reference",
+      payoutId: "payout_w33_conflict",
+      claimedBranchId: BRANCH_2,
+    });
+    // ...a durable conflict row...
+    const conflictRows = Object.entries(savedDocs).filter(
+      ([path, data]) =>
+        path.startsWith("unmatched_payments/") &&
+        (data as any)?.reason === "settlement_reference_conflict"
+    );
+    expect(conflictRows).toHaveLength(1);
+    expect(conflictRows[0][1]).toMatchObject({
+      payoutRecordId: "payout_w33_conflict",
+      branchId: BRANCH,
+      claimedBranchId: BRANCH_2,
+    });
+    // ...and exactly one HIGH alert document.
+    const alertPaths = () =>
+      Object.keys(savedDocs).filter((path) =>
+        path.startsWith("dev_error_snapshots/ops_settlement_reference_conflict_")
+      );
+    expect(alertPaths()).toHaveLength(1);
+
+    // Replay: no second ledger row, no second conflict row, no second alert.
+    const replay = await settlePayoutRecord({
+      payoutRecordId: "payout_w33_conflict",
+      razorpayPayoutId: "pout_gw_conflict",
+      utr: "UTR-W33-MANUAL",
+      now: PAYOUT_NOW + 5000,
+    });
+    expect(replay.status).toBe("processed");
+    expect(savedDocs[ledgerPath(BRANCH)].payments).toHaveLength(1);
+    expect(savedDocs[ledgerPath(BRANCH)].settledNetPaise).toBe(a.netPayablePaise);
+    expect(alertPaths()).toHaveLength(1);
+    expect(
+      Object.entries(savedDocs).filter(
+        ([path, data]) =>
+          path.startsWith("unmatched_payments/") &&
+          (data as any)?.reason === "settlement_reference_conflict"
+      )
+    ).toHaveLength(1);
+    // The manual branch-month's own exact replay still works.
+    const manualReplay = await markSettlementPaid({
+      statementId: b.id,
+      reference: "UTR-W33-MANUAL",
+      paidOn: SETTLE_DATE,
+      caller: OWNER,
+      now: DEC_10TH,
+    });
+    expect(manualReplay.reused).toBe(true);
+    expect(savedDocs[claimPath("UTR-W33-MANUAL")]).toEqual(manualClaim);
+  });
+
+  it("same branch-month payout settle + replay leaves one ledger row and one claim", async () => {
+    const a = await statementFor(BRANCH, "2026-11", NOV, "o_same_a");
+    seedPayout(a, "payout_w33_same");
+
+    await settlePayoutRecord({
+      payoutRecordId: "payout_w33_same",
+      razorpayPayoutId: "pout_gw_same",
+      utr: "UTR-W33-SAME",
+      now: PAYOUT_NOW,
+    });
+    const claim = { ...savedDocs[claimPath("UTR-W33-SAME")] };
+
+    const replay = await settlePayoutRecord({
+      payoutRecordId: "payout_w33_same",
+      razorpayPayoutId: "pout_gw_same",
+      utr: "UTR-W33-SAME",
+      now: PAYOUT_NOW + 1000,
+    });
+
+    expect(replay.status).toBe("processed");
+    expect(savedDocs[claimPath("UTR-W33-SAME")]).toEqual(claim);
+    expect(savedDocs[ledgerPath(BRANCH)].payments).toHaveLength(1);
+    expect(savedDocs[ledgerPath(BRANCH)].payoutBlocked).toBeUndefined();
+  });
+});
+
+/**
+ * W33-R5-F1 (P3): the replay branch of `markSettlementPaid` returned
+ * `{reused:true}` whenever the ledger row matched, even when the estate-wide
+ * claim named a DIFFERENT branch-month/date. The tuple check further down was
+ * unreachable. A replay must now verify the claim's owner (and write nothing on
+ * a mismatch); a same-owner replay stays a no-op that never rewrites the claim.
+ */
+describe("W33-R5-F1: a replay is only a reuse when the claim names the same owner", () => {
+  const BRANCH_2 = "br_navsari";
+  const REFERENCE = "UTR-W33-P3";
+  const claimPath = (referenceKey: string) =>
+    `settlement_payment_references/${encodeURIComponent(referenceKey)}`;
+
+  function seedBranchMonth(branchId: string, month: { startMs: number }, orderId: string) {
+    savedDocs[`branches/${branchId}`] = {
+      name: `Burgonomics - ${branchId}`,
+      active: true,
+      createdAt: { toMillis: () => month.startMs - 120 * 24 * 3600 * 1000 },
+    };
+    savedDocs[`orders/${orderId}`] = {
+      id: orderId,
+      branchId,
+      createdAt: { toMillis: () => month.startMs + 1000 },
+      settlementEffectiveAtMs: month.startMs + 1000,
+      paymentChannel: "razorpay",
+      payment: { capturedAmountPaise: 500000 },
+      refundedTotalPaise: 0,
+      settlementProcessedRefunds: {},
+      status: { code: "DELIVERED" },
+    };
+  }
+
+  it("refuses a pre-seeded ledger row whose claim names another branch-month, then reuses the exact owner", async () => {
+    seedBranchMonth(BRANCH_2, NOV, "o_p3_b");
+    const b = await generateSettlementStatement({
+      branchId: BRANCH_2,
+      monthKey: "2026-11",
+      caller: OWNER,
+      source: "on_demand",
+      now: DEC_10TH,
+    });
+    expect(b).not.toBeNull();
+
+    const paidAtMs = istDateToMs("2026-12-04");
+    savedDocs[`settlement_payments/${BRANCH_2}_2026-11`] = {
+      branchId: BRANCH_2,
+      monthKey: "2026-11",
+      settledNetPaise: 50000,
+      payments: [
+        {
+          paidAtMs,
+          reference: REFERENCE,
+          recordedBy: "u_old",
+          recordedByEmail: null,
+          note: null,
+          settledNetPaise: 50000,
+        },
+      ],
+    };
+    savedDocs[claimPath(REFERENCE)] = {
+      referenceKey: REFERENCE,
+      reference: REFERENCE,
+      branchId: BRANCH, // foreign owner
+      monthKey: "2026-11",
+      statementId: "br_surat_2026-11_v001",
+      paidAtMs,
+      settledNetPaise: 50000,
+      recordedBy: "u_old",
+    };
+
+    const ledgerBefore = JSON.stringify(savedDocs[`settlement_payments/${BRANCH_2}_2026-11`]);
+    const err = await markSettlementPaid({
+      statementId: b!.id,
+      reference: REFERENCE,
+      paidOn: "2026-12-04",
+      caller: OWNER,
+      now: DEC_10TH,
+    }).catch((e) => e);
+
+    expect(err).toMatchObject({ code: "SETTLEMENT_REFERENCE_CONFLICT", statusCode: 409 });
+    expect(String(err.message)).toContain(`${BRANCH} / 2026-11`);
+    // Nothing was written: ledger, statement and claim are untouched.
+    expect(JSON.stringify(savedDocs[`settlement_payments/${BRANCH_2}_2026-11`])).toBe(ledgerBefore);
+    expect(savedDocs[`branch_settlements/${b!.id}`].payments).toEqual([]);
+    expect(savedDocs[claimPath(REFERENCE)].branchId).toBe(BRANCH);
+
+    // Same branch/month/date claim: a true replay, claim never rewritten.
+    savedDocs[claimPath(REFERENCE)] = {
+      ...savedDocs[claimPath(REFERENCE)],
+      branchId: BRANCH_2,
+      statementId: b!.id,
+      recordedBy: "u_same",
+    };
+    const sameClaim = { ...savedDocs[claimPath(REFERENCE)] };
+    const replay = await markSettlementPaid({
+      statementId: b!.id,
+      reference: REFERENCE,
+      paidOn: "2026-12-04",
+      caller: OWNER,
+      now: DEC_10TH,
+    });
+    expect(replay.reused).toBe(true);
+    expect(savedDocs[claimPath(REFERENCE)]).toEqual(sameClaim);
   });
 });

@@ -4638,9 +4638,9 @@ export const sweepStaleDispatchClaimsJob = onSchedule(
   }
 );
 
-// Franchise settlement statement job (owner decision 2026-11-20): on the 1st of
-// every month at 00:20 IST, settle the PREVIOUS Asia/Kolkata calendar month for
-// every branch. 00:20 (not 00:00) leaves the last orders of the closing month
+// Franchise settlement statement job (owner decision 2026-11-20): every day at
+// 00:20 IST (the first pass on the 1st; later days are idempotent retries),
+// settle the PREVIOUS Asia/Kolkata calendar month for every branch. 00:20 (not 00:00) leaves the last orders of the closing month
 // time to land and the webhook lane to finish writing captures. The run is
 // idempotent — a branch that already has a statement for the month is skipped,
 // so a Cloud Scheduler retry can never spawn a spurious version.

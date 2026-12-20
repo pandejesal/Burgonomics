@@ -18,13 +18,19 @@ import {
 import {
   assertBrand,
   CAPTURE_REGENERATION,
+  claimNamesBranchMonth,
+  claimRecordFor,
+  normalisePaymentReference,
   SETTLEMENT_AUDIT,
+  SETTLEMENT_PAYMENT_REFERENCES,
   SETTLEMENT_PAYMENTS,
   SETTLEMENT_STATEMENTS,
   SETTLEMENT_VERSIONS,
+  settlementReferenceClaimId,
   SettlementError,
 } from "../settlements/settlementService";
 import { adminAuditLogExpiresAt } from "../audit/auditLog";
+import { captureOpsFailure, opsFailureSnapshotId } from "../ops/opsAlerts";
 import {
   computeBankFingerprint,
   ensureBranchFundAccount,
@@ -123,6 +129,30 @@ export interface PayoutRecord {
   lastProbedAtMs?: number | null;
   probeCount?: number;
   staleClaimDetectedAtMs?: number | null;
+  /**
+   * W33-R5-F1: set on the in-memory result when this settlement credited the
+   * ledger with a bank reference already claimed by ANOTHER branch-month.
+   * Persisted on the payout document too, and mirrored on the ledger as a
+   * `payoutBlocked` / `manualRecoveryRequired` marker.
+   */
+  referenceConflict?: PayoutReferenceConflict | null;
+}
+
+/**
+ * W33-R5-F1: a RazorpayX payout settled with a bank reference (UTR, else the
+ * gateway payout id) that an earlier payment already claimed in a DIFFERENT
+ * branch-month. The gateway money moved for this branch, but two ledgers now
+ * count the same transfer. The claim is never moved and the settle is never
+ * refused (the money already left): a human reconciles.
+ */
+export interface PayoutReferenceConflict {
+  referenceKey: string;
+  reference: string;
+  claimedBranchId: string;
+  claimedMonthKey: string;
+  claimedStatementId: string;
+  claimedPaidAtMs: number | null;
+  detectedAtMs: number;
 }
 
 export interface ManualRecoveryMarker {
@@ -132,10 +162,18 @@ export interface ManualRecoveryMarker {
   outstandingPaise: number;
   amountOwedByBranchPaise: number;
   surfacedAtMs: number;
-  reason: "negative_outstanding" | "stale_payout_claim";
+  reason: "negative_outstanding" | "stale_payout_claim" | "duplicate_payment_reference";
   payoutId?: string;
   detectedAtMs?: number;
   note?: string;
+  /** W33-R5-F1: amount credited by the payout whose reference was already claimed elsewhere. */
+  conflictingAmountPaise?: number;
+  /** W33-R5-F1: the branch-month that already owns the bank reference. */
+  claimedBranchId?: string;
+  /** W33-R5-F1: the month that already owns the bank reference. */
+  claimedMonthKey?: string;
+  /** W33-R5-F1: reason of the marker this conflict superseded on the ledger, if any. */
+  previousReason?: string;
 }
 
 export class PayoutError extends Error {
@@ -1248,14 +1286,14 @@ export async function settlePayoutRecord(params: {
   const now = params.now ?? Date.now();
   const payoutRef = firestore.collection(SETTLEMENT_PAYMENTS).doc(params.payoutRecordId);
 
-  return await (firestore as any).runTransaction(async (tx: any) => {
+  const settledPayout = await (firestore as any).runTransaction(async (tx: any) => {
     const payoutSnap = await tx.get(payoutRef);
     if (!payoutSnap?.exists) {
       throw new PayoutError("PAYOUT_NOT_FOUND", `Payout ${params.payoutRecordId} not found`, 404);
     }
     const existing = payoutSnap.data() as PayoutRecord;
     if (existing.status === "processed" || existing.status === "reversed") {
-      return existing;
+      return { record: existing, referenceConflictDetected: false };
     }
     // A late `processed` for a payout we already failed must not credit the
     // ledger: the failure was a proven terminal gateway state. The only failure
@@ -1266,7 +1304,7 @@ export async function settlePayoutRecord(params: {
         "PAYOUT_STALE_CLAIM_NO_GATEWAY_PAYOUT"
       );
       if (!releasedClaim) {
-        return existing;
+        return { record: existing, referenceConflictDetected: false };
       }
     }
 
@@ -1344,16 +1382,47 @@ export async function settlePayoutRecord(params: {
           { merge: true }
         );
         return {
-          ...existing,
-          lateSettleBlockedAtMs: now,
-          lateSettleReason: reason,
-        } as PayoutRecord;
+          record: {
+            ...existing,
+            lateSettleBlockedAtMs: now,
+            lateSettleReason: reason,
+          } as PayoutRecord,
+          referenceConflictDetected: false,
+        };
       }
     }
 
     const resolvedGatewayId = params.razorpayPayoutId ?? existing.razorpayPayoutId ?? existing.id;
     const utr = typeof params.utr === "string" && params.utr.trim() ? params.utr.trim() : null;
     const reference = utr || resolvedGatewayId;
+    // W33-R5-F1: the estate-wide claim for this bank reference, read in the
+    // SAME transaction as the ledger credit it protects (all reads precede
+    // every write below). A payout moves real money, so a foreign claim never
+    // blocks the settle and is NEVER overwritten: the claim records whose
+    // branch-month the bank transfer belongs to, and moving it would silently
+    // steal that owner's payment. It is surfaced as a durable conflict for
+    // manual reconciliation instead.
+    const referenceKey = normalisePaymentReference(reference);
+    const claimRef = firestore
+      .collection(SETTLEMENT_PAYMENT_REFERENCES)
+      .doc(settlementReferenceClaimId(referenceKey));
+    const claimSnap = await tx.get(claimRef);
+    const claim = claimSnap?.exists ? (claimSnap.data() as any) : null;
+    const claimOwnedHere = claimNamesBranchMonth(claim, existing.branchId, existing.monthKey);
+    const referenceConflict: PayoutReferenceConflict | null =
+      claim && !claimOwnedHere
+        ? {
+            referenceKey,
+            reference,
+            claimedBranchId: String(claim.branchId || ""),
+            claimedMonthKey: String(claim.monthKey || ""),
+            claimedStatementId: String(claim.statementId || ""),
+            claimedPaidAtMs: Number.isFinite(Number(claim.paidAtMs))
+              ? Number(claim.paidAtMs)
+              : null,
+            detectedAtMs: now,
+          }
+        : null;
 
     const paymentEntry: SettlementPaymentRecord = {
       paidAtMs: now,
@@ -1366,6 +1435,21 @@ export async function settlePayoutRecord(params: {
 
     const nextLedgerNet = ledgerNet + existing.amountPaise;
     const nextLedgerPayments = [...ledgerPayments, paymentEntry];
+    // Outstanding after this credit, for the manual-recovery marker. The
+    // payout's own statement is authoritative; a superseded one still names
+    // the branch-month, so its current version is the fallback.
+    const markerStatement: SettlementStatement | undefined = stmtSnap?.exists
+      ? (stmtSnap.data() as SettlementStatement)
+      : ((currentStmt?.data as SettlementStatement | undefined) ?? undefined);
+    const nextOutstandingPaise = markerStatement
+      ? Number(markerStatement.netPayablePaise) - nextLedgerNet
+      : 0;
+    const existingLedgerMarker =
+      ledgerData?.manualRecoveryRequired &&
+      typeof ledgerData.manualRecoveryRequired === "object" &&
+      !Array.isArray(ledgerData.manualRecoveryRequired)
+        ? (ledgerData.manualRecoveryRequired as Partial<ManualRecoveryMarker>)
+        : null;
 
     const updatedPayout: PayoutRecord = {
       ...existing,
@@ -1376,6 +1460,7 @@ export async function settlePayoutRecord(params: {
       failureReason: null,
       settledAtMs: now,
       updatedAtMs: now,
+      ...(referenceConflict ? { referenceConflict } : {}),
     };
 
     tx.set(
@@ -1389,6 +1474,11 @@ export async function settlePayoutRecord(params: {
         settledAtMs: now,
         updatedAtMs: now,
         updatedAt: FieldValue.serverTimestamp(),
+        // Durable on the payout record too: a later reader of this payout can
+        // see the reference was double-claimed without walking the ledger.
+        ...(referenceConflict
+          ? { referenceConflict, referenceConflictAtMs: now }
+          : {}),
       },
       { merge: true }
     );
@@ -1404,10 +1494,92 @@ export async function settlePayoutRecord(params: {
           ? { activePayoutId: null, activePayoutStatus: "processed" }
           : {}),
         lastSettledPayoutId: existing.id,
+        // W33-R5-F1: the same UTR credited a second branch-month. The money
+        // moved, so the credit stands, but every further payout AND manual
+        // mark-paid for this branch-month is held until a human reconciles.
+        ...(referenceConflict
+          ? {
+              payoutBlocked: true,
+              payoutBlockedReason: "duplicate_payment_reference",
+              payoutBlockedAtMs: now,
+              manualRecoveryRequired: {
+                ...(existingLedgerMarker || {}),
+                statementId: existing.statementId,
+                branchId: existing.branchId,
+                monthKey: existing.monthKey,
+                outstandingPaise: nextOutstandingPaise,
+                amountOwedByBranchPaise: 0,
+                surfacedAtMs: now,
+                reason: "duplicate_payment_reference",
+                payoutId: existing.id,
+                detectedAtMs: now,
+                conflictingAmountPaise: existing.amountPaise,
+                claimedBranchId: referenceConflict.claimedBranchId,
+                claimedMonthKey: referenceConflict.claimedMonthKey,
+                ...(existingLedgerMarker?.reason
+                  ? { previousReason: String(existingLedgerMarker.reason) }
+                  : {}),
+                note: `Bank reference ${reference} is already claimed by ${referenceConflict.claimedBranchId} / ${referenceConflict.claimedMonthKey} (statement ${referenceConflict.claimedStatementId || "unknown"}). This payout credited ${existing.branchId} / ${existing.monthKey} for the same transfer; reconcile before paying further.`,
+              },
+            }
+          : {}),
         updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
+
+    // The claim commits WITH the ledger credit: absent -> this branch-month
+    // claims the reference; owned here -> nothing to do; owned elsewhere ->
+    // never touched (the conflict marker above names the owner).
+    if (!claim) {
+      tx.set(
+        claimRef,
+        claimRecordFor(
+          paymentEntry,
+          {
+            statementId: existing.statementId,
+            branchId: existing.branchId,
+            monthKey: existing.monthKey,
+          },
+          `razorpayx-payout:${existing.id}`,
+          referenceKey,
+          { payoutId: existing.id, source: "razorpayx_payout" }
+        )
+      );
+    }
+
+    if (referenceConflict) {
+      // Deterministic id: a retried settle can never mint a second conflict
+      // row, and the merge keeps the first detection's fields.
+      const conflictDocId = `ump_payout_ref_${crypto
+        .createHash("sha256")
+        .update(`${referenceKey}:${existing.id}`)
+        .digest("hex")
+        .slice(0, 24)}`;
+      tx.set(
+        firestore.collection("unmatched_payments").doc(conflictDocId),
+        {
+          eventId: null,
+          event: "payout:settle",
+          payoutRecordId: existing.id,
+          razorpayPayoutId: resolvedGatewayId,
+          branchId: existing.branchId,
+          monthKey: existing.monthKey,
+          statementId: existing.statementId,
+          reference,
+          referenceKey,
+          claimedBranchId: referenceConflict.claimedBranchId,
+          claimedMonthKey: referenceConflict.claimedMonthKey,
+          claimedStatementId: referenceConflict.claimedStatementId,
+          claimedPaidAtMs: referenceConflict.claimedPaidAtMs,
+          creditedAmountPaise: existing.amountPaise,
+          receivedAt: FieldValue.serverTimestamp(),
+          status: "needs_review",
+          reason: "settlement_reference_conflict",
+        },
+        { merge: true }
+      );
+    }
 
     if (stmtSnap?.exists) {
       const stmt = stmtSnap.data() as SettlementStatement;
@@ -1449,8 +1621,36 @@ export async function settlePayoutRecord(params: {
       );
     }
 
-    return updatedPayout;
+    return { record: updatedPayout, referenceConflictDetected: !!referenceConflict };
   });
+
+  // HIGH alert AFTER the commit: the ledger conflict row and markers are
+  // already durable even if the alert transport fails, and a transaction retry
+  // can never page twice (deterministic snapshot id). Only a settle that
+  // actually detected the conflict alerts: a replay returns early inside the
+  // transaction and never reaches this branch.
+  if (settledPayout.referenceConflictDetected && settledPayout.record.referenceConflict) {
+    const conflict = settledPayout.record.referenceConflict;
+    await captureOpsFailure({
+      snapshotId: opsFailureSnapshotId(
+        "settlement_reference_conflict",
+        `${conflict.referenceKey}_${settledPayout.record.id}`
+      ),
+      message: `Settlement reference conflict: RazorpayX payout ${settledPayout.record.id} for ${settledPayout.record.branchId} ${settledPayout.record.monthKey} used bank reference ${conflict.reference}, already claimed by ${conflict.claimedBranchId} / ${conflict.claimedMonthKey}. Two branch-months count the same transfer; payouts for this branch-month are blocked until reconciled.`,
+      context: {
+        payoutId: settledPayout.record.id,
+        branchId: settledPayout.record.branchId,
+        monthKey: settledPayout.record.monthKey,
+        referenceKey: conflict.referenceKey,
+        claimedBranchId: conflict.claimedBranchId,
+        claimedMonthKey: conflict.claimedMonthKey,
+        claimedStatementId: conflict.claimedStatementId,
+        claimedPaidAtMs: conflict.claimedPaidAtMs,
+      },
+      severity: "high",
+    });
+  }
+  return settledPayout.record;
 }
 
 /**
