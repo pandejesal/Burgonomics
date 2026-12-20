@@ -2,7 +2,7 @@
 
 **Target**: Google Play Store & Apple App Store Launch  
 **Firebase Backend (production host)**: `https://asia-south1-burgonomics-prod.cloudfunctions.net/api` (`asia-south1`, project `burgonomics-prod`) — as of 2026-12-18 only the **Petpooja-only `api`** is deployed there; the full API is not. Register non-Petpooja webhooks only after the full rollout.
-**Artifacts reviewed**: partner `code3` locally signed production build **rebuilt 2026-12-20** from `b5dcd17` (historical folder label `2026-12-17`); checklist last reviewed 2026-12-20
+**Artifacts reviewed**: partner `code3` locally signed production build **rebuilt 2026-12-20** from `83dee8e` (historical folder label `2026-12-17`); checklist last reviewed 2026-12-20
 
 ---
 
@@ -138,7 +138,7 @@ launch.
 
 All required **binaries** are organized (the
 current signed partner build is a locally signed production build from partner
-HEAD `b5dcd17` (not a CI lane output; versionCode 3), **rebuilt 2026-12-20** from
+HEAD `83dee8e` (not a CI lane output; versionCode 3), **rebuilt 2026-12-20** from
 that source (the `2026-12-17/` folder label is historical); the 2026-12-16
 customer artifact is staging-only, and older `.aab`/`.apk` files are
 superseded and must not be uploaded). **Store graphics and screenshots are NOT
@@ -179,7 +179,7 @@ client-handover/
 > the production Customer AAB through `.github/workflows/android-release-aab.yml`
 > (`customer-release-aab` artifact) after the live Razorpay key exists, then
 > upload that artifact. Partner's `code3` artifact (locally built from
-> HEAD `b5dcd17`, rebuilt 2026-12-20; the `2026-12-17/` folder label is
+> HEAD `83dee8e`, rebuilt 2026-12-20; the `2026-12-17/` folder label is
 > historical; not a CI lane version bump) is already a production build and
 > supersedes the 2026-12-16 `code2` build.
 
