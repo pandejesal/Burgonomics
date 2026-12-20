@@ -10,6 +10,7 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 
 import {
   CUSTOMER_ROUTES,
@@ -144,6 +145,8 @@ function goodPartnerSite(overrides = {}) {
       headers: { "content-security-policy": PARTNER_CSP },
     }),
     "/terms": page("<p>Partner Terms/EULA</p>"),
+    "/privacy": page("<h1>Partner Privacy Policy</h1><p>Staff/operator accounts.</p>"),
+    "/support": page("<h1>Partner Support</h1><p>Refunds, account requests.</p>"),
     "/.well-known/apple-app-site-association": page(aasaBody("ABCDE12345.com.burgonomics.partner", AASA_PATHS.partner), {
       headers: { "content-type": "application/json" },
     }),
@@ -165,7 +168,31 @@ test("customer routes cover the legal index, the four legal pages, delete-accoun
   for (const path of ["/", "/legal/", "/legal/terms", "/legal/privacy", "/legal/grievance", "/legal/refund-policy", "/legal/delete-account"]) {
     assert.ok(CUSTOMER_ROUTES.includes(path), `missing customer route ${path}`);
   }
-  assert.deepEqual(PARTNER_ROUTES, ["/", "/terms"]);
+  assert.deepEqual(PARTNER_ROUTES, ["/", "/terms", "/privacy", "/support"]);
+});
+
+test("REGRESSION: PARTNER_ROUTES covers every partner URL named in the store docs", () => {
+  const named = new Set();
+  for (const rel of ["STORE_SUBMISSION_GUIDE.md", "client-handover/STORE_SUBMISSION_CHECKLIST.md"]) {
+    const text = readFileSync(new URL(`../${rel}`, import.meta.url), "utf8");
+    for (const match of text.matchAll(/https:\/\/burgonomics-partner-prod\.web\.app(\/[A-Za-z0-9/_?=&.-]*)?/g)) {
+      const route = (match[1] ?? "/").replace(/[?#].*$/, "").replace(/\/+$/, "") || "/";
+      named.add(route);
+    }
+  }
+  assert.ok(named.size >= 3, `expected the partner store URLs, found: ${[...named].join(", ")}`);
+  const missing = [...named].filter((route) => !PARTNER_ROUTES.includes(route));
+  assert.deepEqual(missing, [], `PARTNER_ROUTES must cover the store-facing partner URLs: ${missing.join(", ")}`);
+});
+
+test("REGRESSION: a 404 on the partner /privacy route fails the live check", () => {
+  const snapshot = goodSnapshot();
+  snapshot.partner.pages["/privacy"] = page("Not Found", { status: 404 });
+  const problems = auditLiveHosting(snapshot);
+  assert.ok(
+    problems.some((p) => p.includes(`${DEFAULT_PARTNER_BASE}/privacy`) && /HTTP 404/.test(p)),
+    problems.join("\n"),
+  );
 });
 
 test("REGRESSION — an SPA shell served at a legal route fails (HTTP 200 is not content)", () => {

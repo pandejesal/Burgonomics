@@ -1758,6 +1758,37 @@ test("REGRESSION: an affirmative Release Ready status line fails the status guar
 });
 
 /**
+ * W26-R7-P3-1: the README doc table said the Client Handover Pack carried the
+ * signed release-build hashes, but `OWNER_INFO_NEEDED.md` is owner facts only -
+ * the hashes live in `client-handover/release-builds/2026-12-17/README.md`.
+ * Each claim must point at the one file that can satisfy it.
+ */
+test("README points owner facts and release-build hashes at their real files", () => {
+  const readme = readFileSync(path.join(ROOT, "README.md"), "utf8");
+  const row = (label) => readme.split(/\r?\n/).find((line) => line.includes(`**${label}**`)) ?? "";
+  const ownerRow = row("Client Handover Pack");
+  assert.match(ownerRow, /\(client-handover\/OWNER_INFO_NEEDED\.md\)/, ownerRow);
+  assert.doesNotMatch(ownerRow, /hash/i, "the owner-facts row must not promise release-build hashes");
+  const buildsRow = row("Signed Release Builds");
+  assert.match(
+    buildsRow,
+    /\(client-handover\/release-builds\/2026-12-17\/README\.md\)/,
+    buildsRow,
+  );
+  for (const rel of [
+    "client-handover/OWNER_INFO_NEEDED.md",
+    "client-handover/release-builds/2026-12-17/README.md",
+  ]) {
+    assert.ok(existsSync(path.join(ROOT, rel)), `${rel} must exist`);
+  }
+  assert.match(
+    readFileSync(path.join(ROOT, "client-handover/release-builds/2026-12-17/README.md"), "utf8"),
+    /SHA-256/,
+    "the release-builds README must remain the tracked hash record",
+  );
+});
+
+/**
  * W10-R7-F6: `client-handover/OWNER_INFO_NEEDED.md` pointed operators at
  * `functions/src/scripts/seed.ts` and `functions/src/modules/pricing/`, neither
  * of which exists (seeds live in `scripts/backfill/`, pricing in
@@ -1943,6 +1974,18 @@ const INCOMPLETE_RECORD_BANNER =
   /Historical\s*\/\s*incomplete record[^\n]*\b20\d\d-\d\d-\d\d\b[\s\S]{0,400}?not a verification verdict/i;
 const PENDING_TEMPLATE = /Pending\s*[—–-]\s*to be filled|to be filled by the coder/i;
 
+/**
+ * W26-R7-P3-2: records written before the Glassdoors → Burgonomics rename still
+ * show `GLASSDOORS.*` / `com.glassdoorsstudio.burgonomics` as the app identity.
+ * A complete-looking record with stale identities reads as current unless it
+ * carries a dated historical banner. Only identity forms are matched: a bare old
+ * process name in dated evidence (references/verification/8.1.md) is an
+ * observation, not an identity claim.
+ */
+const PRE_RENAME_IDENTITY =
+  /\bGLASSDOORS\.\w|CFBundleURLName\s*[=:]\s*["']?com\.glassdoorsstudio\.burgonomics/i;
+const PRE_RENAME_BANNER = /pre-rename record[^\n]*\b20\d\d-\d\d-\d\d\b[\s\S]{0,600}?not current/i;
+
 function verificationRecordProblems(name, text) {
   const problems = [];
   if (PENDING_TEMPLATE.test(text)) {
@@ -1950,6 +1993,9 @@ function verificationRecordProblems(name, text) {
   }
   if (/^- \[ \]/m.test(text) && !INCOMPLETE_RECORD_BANNER.test(text.slice(0, 2000))) {
     problems.push(`${name}: has unchecked acceptance boxes but no dated historical/incomplete banner`);
+  }
+  if (PRE_RENAME_IDENTITY.test(text) && !PRE_RENAME_BANNER.test(text.slice(0, 2000))) {
+    problems.push(`${name}: presents the pre-rename GLASSDOORS identity without a dated historical banner`);
   }
   return problems;
 }
@@ -1982,6 +2028,27 @@ test("REGRESSION: an unbannered incomplete verification record fails", () => {
         "",
       ].join("\n"),
     ),
+    [],
+  );
+});
+
+test("REGRESSION: a complete but stale pre-rename verification record needs a historical banner", () => {
+  const stale =
+    "# Task 8.1 - iOS parity verification record\n\nEvery gap fixed and verified.\n\n" +
+    'AASA appIDs: ["GLASSDOORS.com.glassdoorsstudio.burgonomics"]\n';
+  const problems = verificationRecordProblems("fixtures/8.1-ios.md", stale);
+  assert.equal(problems.length, 1, problems.join("\n"));
+  assert.match(problems[0], /pre-rename/);
+
+  const bannered =
+    "> **Historical / pre-rename record (reviewed 2026-12-20).** The GLASSDOORS identity below\n" +
+    "> is the old one, not current; current ids are com.burgonomics / com.burgonomics.partner.\n\n" +
+    'AASA appIDs: ["GLASSDOORS.com.glassdoorsstudio.burgonomics"]\n';
+  assert.deepEqual(verificationRecordProblems("fixtures/8.1-ios.md", bannered), []);
+
+  // A current complete record still passes with no banner.
+  assert.deepEqual(
+    verificationRecordProblems("fixtures/current.md", "# Task 9.9\n\nVerified: bundle id com.burgonomics.\n"),
     [],
   );
 });

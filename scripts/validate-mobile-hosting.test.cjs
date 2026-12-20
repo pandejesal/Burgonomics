@@ -30,6 +30,40 @@ const ASSETLINKS = [
   },
 ];
 
+/** The partner app layout: same shared hosting origins, its own bundle/application id. */
+const PARTNER_PUBLISH_DIR = "burgonomics-partner/dist/mobile";
+const PARTNER_PBXPROJ = "PRODUCT_BUNDLE_IDENTIFIER = com.burgonomics.partner;\nCURRENT_PROJECT_VERSION = 1;\n";
+const PARTNER_ASSETLINKS = [
+  {
+    relation: ["delegate_permission/common.handle_all_urls"],
+    target: {
+      namespace: "android_app",
+      package_name: "com.burgonomics.partner",
+      sha256_cert_fingerprints: ["BB:CC"],
+    },
+  },
+];
+
+/**
+ * What both apps actually generate: one AASA shared by every hosting origin,
+ * authorizing BOTH app ids (customer `com.burgonomics`, partner
+ * `com.burgonomics.partner`).
+ */
+const SHARED_AASA = {
+  applinks: {
+    apps: [],
+    details: [
+      {
+        appIDs: ["ABCDE12345.com.burgonomics", "ABCDE12345.com.burgonomics.partner"],
+        components: [{ "/": "/orders/*" }],
+      },
+    ],
+  },
+  webcredentials: {
+    apps: ["ABCDE12345.com.burgonomics", "ABCDE12345.com.burgonomics.partner"],
+  },
+};
+
 const GOOD_IGNORE = ["firebase.json", "**/node_modules/**", "**/.DS_Store", "**/*.log"];
 const JSON_HEADER = [
   { source: "**", headers: [{ key: "X-Content-Type-Options", value: "nosniff" }] },
@@ -44,7 +78,16 @@ const JSON_HEADER = [
 ];
 
 /** Build a throwaway repo root shaped like the real one (customer app layout). */
-function makeFixture({ ignore = GOOD_IGNORE, headers = JSON_HEADER, publishDir = "burgonomics-foundation-core/dist/mobile", aasa = AASA_GOOD, assetlinks = ASSETLINKS, omitWellKnown = null, pbxproj = 'PRODUCT_BUNDLE_IDENTIFIER = com.burgonomics;\nCURRENT_PROJECT_VERSION = 1;\nPRODUCT_BUNDLE_IDENTIFIER = com.burgonomics;\n' } = {}) {
+function makeFixture({
+  ignore = GOOD_IGNORE,
+  headers = JSON_HEADER,
+  publishDir = "burgonomics-foundation-core/dist/mobile",
+  aasa = AASA_GOOD,
+  assetlinks = ASSETLINKS,
+  omitWellKnown = null,
+  pbxproj = 'PRODUCT_BUNDLE_IDENTIFIER = com.burgonomics;\nCURRENT_PROJECT_VERSION = 1;\nPRODUCT_BUNDLE_IDENTIFIER = com.burgonomics;\n',
+  applicationId = "com.burgonomics",
+} = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "r18-hosting-"));
   const pub = path.join(root, publishDir);
   fs.mkdirSync(path.join(pub, "assets"), { recursive: true });
@@ -66,15 +109,21 @@ function makeFixture({ ignore = GOOD_IGNORE, headers = JSON_HEADER, publishDir =
     ),
   );
 
-  const iosDir = path.join(root, "burgonomics-foundation-core", "ios", "App", "App.xcodeproj");
+  // The owning app root follows the publish dir, exactly like the real repo
+  // (`burgonomics-foundation-core/dist/mobile` -> `burgonomics-foundation-core`).
+  const appRoot = publishDir.split(/[\\/]/)[0] || "burgonomics-foundation-core";
+  const iosDir = path.join(root, appRoot, "ios", "App", "App.xcodeproj");
   fs.mkdirSync(iosDir, { recursive: true });
   fs.writeFileSync(
     path.join(iosDir, "project.pbxproj"),
     pbxproj,
   );
-  const androidDir = path.join(root, "burgonomics-foundation-core", "android", "app");
+  const androidDir = path.join(root, appRoot, "android", "app");
   fs.mkdirSync(androidDir, { recursive: true });
-  fs.writeFileSync(path.join(androidDir, "build.gradle"), 'namespace = "com.burgonomics"\napplicationId "com.burgonomics"\n');
+  fs.writeFileSync(
+    path.join(androidDir, "build.gradle"),
+    `namespace = "${applicationId}"\napplicationId "${applicationId}"\n`,
+  );
 
   return { root, cleanup: () => fs.rmSync(root, { recursive: true, force: true }) };
 }
@@ -274,6 +323,95 @@ test("legacy AASA shape (details[].appID + paths[]) is accepted, not reported em
     assert.deepEqual(levels(findings, "aasa-appids"), ["PASS"], render(findings));
     assert.deepEqual(levels(findings, "aasa-bundleid"), ["PASS"], render(findings));
     assert.deepEqual(levels(findings, "assetlinks-package"), [], render(findings));
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("shared AASA listing BOTH apps PASSes on the partner site (W26-R4 P1)", () => {
+  // Both apps publish the same AASA on the shared hosting origins. Before the
+  // fix every appID was compared only against the owning app's pbxproj ids, so
+  // the customer entry failed endsWith('.com.burgonomics.partner') and the gate
+  // could never pass once APPLE_TEAM_ID exists.
+  const fx = makeFixture({
+    publishDir: PARTNER_PUBLISH_DIR,
+    pbxproj: PARTNER_PBXPROJ,
+    applicationId: "com.burgonomics.partner",
+    assetlinks: PARTNER_ASSETLINKS,
+    aasa: SHARED_AASA,
+  });
+  try {
+    const findings = validate({ repoRoot: fx.root });
+    assert.deepEqual(findings.filter((f) => f.level === "FAIL"), [], render(findings));
+    assert.ok(findings.some((f) => f.check === "aasa-bundleid" && f.level === "PASS"), render(findings));
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("shared AASA listing BOTH apps PASSes on the customer site too (W26-R4 P1)", () => {
+  const fx = makeFixture({ aasa: SHARED_AASA });
+  try {
+    const findings = validate({ repoRoot: fx.root });
+    assert.deepEqual(findings.filter((f) => f.level === "FAIL"), [], render(findings));
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("shared AASA with ONLY the sibling app id FAILs: the owning app stays uncovered (W26-R4 P1)", () => {
+  const fx = makeFixture({
+    publishDir: PARTNER_PUBLISH_DIR,
+    pbxproj: PARTNER_PBXPROJ,
+    applicationId: "com.burgonomics.partner",
+    assetlinks: PARTNER_ASSETLINKS,
+    aasa: {
+      applinks: { apps: [], details: [{ appIDs: ["ABCDE12345.com.burgonomics"] }] },
+      webcredentials: { apps: [] },
+    },
+  });
+  try {
+    const findings = validate({ repoRoot: fx.root });
+    assert.deepEqual(levels(findings, "aasa-bundleid"), ["FAIL"], render(findings));
+    assert.match(
+      findings.find((f) => f.check === "aasa-bundleid").detail,
+      /primary app bundle id com\.burgonomics\.partner/,
+    );
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("an unknown stray app id FAILs even when the owning app is covered (W26-R4 P1)", () => {
+  const fx = makeFixture({
+    aasa: {
+      applinks: {
+        apps: [],
+        details: [{ appIDs: ["ABCDE12345.com.burgonomics", "ABCDE12345.com.someoneelse"] }],
+      },
+      webcredentials: { apps: [] },
+    },
+  });
+  try {
+    const findings = validate({ repoRoot: fx.root });
+    assert.deepEqual(levels(findings, "aasa-bundleid"), ["FAIL"], render(findings));
+    assert.match(findings.find((f) => f.check === "aasa-bundleid").detail, /com\.someoneelse/);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("a malformed app id without a TeamID prefix FAILs closed (W26-R4 P1)", () => {
+  const fx = makeFixture({
+    aasa: {
+      applinks: { apps: [], details: [{ appIDs: ["com.burgonomics"] }] },
+      webcredentials: { apps: [] },
+    },
+  });
+  try {
+    const findings = validate({ repoRoot: fx.root });
+    assert.deepEqual(levels(findings, "aasa-bundleid"), ["FAIL"], render(findings));
+    assert.match(findings.find((f) => f.check === "aasa-bundleid").detail, /not a well-formed/);
   } finally {
     fx.cleanup();
   }

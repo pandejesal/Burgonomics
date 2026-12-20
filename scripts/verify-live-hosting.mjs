@@ -41,7 +41,12 @@ export const CUSTOMER_ROUTES = [
   "/legal/refund-policy",
   "/legal/delete-account",
 ];
-export const PARTNER_ROUTES = ["/", "/terms"];
+/**
+ * Store-facing Partner routes. /privacy and /support are the Privacy Policy and
+ * Support URLs the store docs name, so they must be fetched and checked too -
+ * a 404 there breaks the store listing just as a 404 on /terms would.
+ */
+export const PARTNER_ROUTES = ["/", "/terms", "/privacy", "/support"];
 
 /** Customer routes that must be the static legal HTML, never the SPA catch-all. */
 export const STATIC_LEGAL_ROUTES = CUSTOMER_ROUTES.filter((path) => path.startsWith("/legal"));

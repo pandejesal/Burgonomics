@@ -74,6 +74,16 @@ const WELL_KNOWN_FILES = [
 
 const TEAMID_PLACEHOLDER = "TEAMID";
 
+/**
+ * Bundle ids of the apps that intentionally share the Firebase Hosting origins.
+ * Both app repos generate the same AASA (`scripts/generate-aasa.mjs`) and it
+ * authorizes BOTH apps, so a sibling id is legitimate on either site. Anything
+ * outside this set is a stray id and fails closed. The owning app's own base
+ * bundle id must still be covered: a sibling-only AASA authorizes the other app
+ * and leaves this one's universal links dead.
+ */
+const SHARED_HOST_APP_BUNDLE_IDS = ["com.burgonomics", "com.burgonomics.partner"];
+
 /** Dot-blanket patterns that swallow a `.well-known/` directory on some tools. */
 const BLANKET_DOTFILE_PATTERN = /(^|\/)\.\*+(\/|\*|$)/;
 
@@ -332,20 +342,35 @@ function checkAasa(report, target, publishDir, bundleIds, allowUnresolvedTeamId)
     report.skipped(target, "aasa-bundleid", "PRODUCT_BUNDLE_IDENTIFIER not found in project.pbxproj");
     return;
   }
-  const mismatched = appIds.filter((id) => !bundleIds.some((bundleId) => id.endsWith(`.${bundleId}`)));
   const expected = bundleIds.map((bundleId) => `.${bundleId}`).join(" or ");
   // Coverage, one-directional check is not enough: a project may ship several
   // bundle ids (app + NotificationService/extension), and an AASA that lists
   // ONLY an extension id authorizes no app at all. The base app id is the
   // shortest one, since extension ids extend it.
   const primaryBundleId = [...bundleIds].sort((a, b) => a.length - b.length)[0];
-  const primaryCovered = appIds.some((id) => id.endsWith(`.${primaryBundleId}`));
-  if (mismatched.length > 0) {
+  const knownBundleIds = new Set([...bundleIds, ...SHARED_HOST_APP_BUNDLE_IDS]);
+  const parsed = [...new Set(appIds)].map((raw) => {
+    const id = String(raw);
+    const dot = id.indexOf(".");
+    const team = dot === -1 ? "" : id.slice(0, dot);
+    const bundleId = dot === -1 ? "" : id.slice(dot + 1);
+    const teamOk = team === TEAMID_PLACEHOLDER || /^[A-Za-z0-9]{10}$/.test(team);
+    return { id, bundleId, wellFormed: teamOk && bundleId.length > 0 };
+  });
+  const malformed = parsed.filter((entry) => !entry.wellFormed);
+  const unknown = parsed.filter((entry) => entry.wellFormed && !knownBundleIds.has(entry.bundleId));
+  const siblings = parsed.filter(
+    (entry) => entry.wellFormed && !bundleIds.includes(entry.bundleId),
+  );
+  const primaryCovered = parsed.some((entry) => entry.wellFormed && entry.bundleId === primaryBundleId);
+  if (malformed.length > 0 || unknown.length > 0) {
     report.fail(
       target,
       "aasa-bundleid",
-      `${mismatched.join(", ")} does not end with any shipped bundle id (${expected}) — ` +
-        `iOS matches the AASA appID against the signed bundle id, so universal links stay dead.`,
+      `${[...malformed, ...unknown].map((entry) => entry.id).join(", ")} is not a well-formed ` +
+        `<TeamID>.<bundle id> for a shipped app (expected ${expected}, or the shared-host sibling ` +
+        `${SHARED_HOST_APP_BUNDLE_IDS.join(" / ")}) — iOS matches the AASA appID against the signed ` +
+        `bundle id, so universal links stay dead.`,
     );
   } else if (!primaryCovered) {
     report.fail(
@@ -355,7 +380,11 @@ function checkAasa(report, target, publishDir, bundleIds, allowUnresolvedTeamId)
         `Only an extension/auxiliary target is authorized, so the app's own universal links stay dead.`,
     );
   } else {
-    report.pass(target, "aasa-bundleid", `all app ids end with ${expected}`);
+    const siblingNote =
+      siblings.length > 0
+        ? ` (shared-host sibling also authorized: ${[...new Set(siblings.map((entry) => entry.bundleId))].join(", ")})`
+        : "";
+    report.pass(target, "aasa-bundleid", `all app ids end with ${expected}${siblingNote}`);
   }
 }
 

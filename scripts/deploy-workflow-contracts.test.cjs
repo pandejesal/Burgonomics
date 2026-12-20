@@ -432,7 +432,7 @@ function runBodies(text) {
     // order, plus an optional trailing comment. The old exact-match on "|"/">"
     // treated `run: >-` (used by the deploy lanes) as a one-liner, so its body
     // was never scanned.
-    const blockScalar = /^[|>][+-]?\d*(?:\s+#.*)?$/.test(inline);
+    const blockScalar = /^[|>](?:[+-]\d?|\d[+-]?)(?:\s+#.*)?$/.test(inline);
     if (inline !== "" && !blockScalar) {
       bodies.push({ line: i + 1, text: match[2] });
       continue;
@@ -528,6 +528,24 @@ test("REGRESSION: a run block with a chomping indicator is scanned as a script b
   assert.match(bodies[0].text, /\$\{\{\s*inputs\.confirm_project\s*\}\}/);
   assert.match(bodies[1].text, /echo done/);
   assert.equal(bodies[2].text, "echo plain");
+});
+
+test("REGRESSION: a run block with an explicit indentation indicator (|2-) is scanned too", () => {
+  // W26-R4 P3: the block-scalar regex only accepted the `|-2` order, so `|2-`
+  // (indent digit first, then chomping) was treated as a one-liner and its body
+  // was never scanned for interpolated inputs.
+  const workflow = [
+    "      - name: Gate",
+    "        run: |2-",
+    '          echo "${{ inputs.confirm_project }}"',
+    "      - name: Folded with explicit indent and comment",
+    "        run: >2- # either order is valid YAML",
+    "          echo done",
+  ].join("\n");
+  const bodies = runBodies(workflow);
+  assert.equal(bodies.length, 2, JSON.stringify(bodies));
+  assert.match(bodies[0].text, /\$\{\{\s*inputs\.confirm_project\s*\}\}/);
+  assert.match(bodies[1].text, /echo done/);
 });
 
 // --- W5-R2-F1 / F3 ---------------------------------------------------------

@@ -65,7 +65,8 @@ Burgonomics is architected as two dedicated applications backed by a single auth
 | **Release, Integration & Store Guide** | Authoritative guide for Petpooja delivery operations, App Store/Play Store publication, and production deployment. | [RELEASE_AND_INTEGRATION_GUIDE.md](RELEASE_AND_INTEGRATION_GUIDE.md) |
 | **Production Runbook** | Deployment lanes, outlet linking, and post-deploy smoke commands. | [PRODUCTION_RUNBOOK.md](PRODUCTION_RUNBOOK.md) |
 | **Production Handoff** | Go-live checklist, secret locations, and owner-owned launch inputs. | [PRODUCTION_HANDOFF.md](PRODUCTION_HANDOFF.md) |
-| **Client Handover Pack** | Owner facts still to supply plus the signed release-build hashes. | [client-handover/OWNER_INFO_NEEDED.md](client-handover/OWNER_INFO_NEEDED.md) |
+| **Client Handover Pack** | Owner facts still to supply (legal, credentials, store inputs). | [client-handover/OWNER_INFO_NEEDED.md](client-handover/OWNER_INFO_NEEDED.md) |
+| **Signed Release Builds** | Signed release-build artifacts and their SHA-256 hashes. | [client-handover/release-builds/2026-12-17/README.md](client-handover/release-builds/2026-12-17/README.md) |
 | **Store Submission Guide** | Apple App Store & Google Play metadata, reviewer test credentials, and Xcode/Gradle build instructions. | [STORE_SUBMISSION_GUIDE.md](STORE_SUBMISSION_GUIDE.md) |
 | **ICM Task Router (Layer 1)** | Workspace stage matrix and Layer 3 specifications index. | [CONTEXT.md](CONTEXT.md) |
 | **Global Agent Rules (Layer 0)** | Strict 60-30-10 design system tokens and workspace protocols. | [GEMINI.md](GEMINI.md) |
