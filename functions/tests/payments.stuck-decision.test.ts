@@ -1516,3 +1516,101 @@ describe("a stranded `sending` follow-up is recovered, never lost", () => {
     }
   });
 });
+
+// ===========================================================================
+// W31-R6 (P3) — the follow-up claim must re-check the backoff on the FRESH
+// record, exactly like the stuck-decision retry does.
+//
+// The outer read decides from a snapshot. A concurrent sweep can claim the same
+// follow-up, fail at the transport and write `pending` with
+// `nextAttemptAtMs = now + alertRetryDelayMs(n)` before our claim transaction
+// runs. The claim re-reads the case but used to re-check only
+// status/kind/delivered/lease, so it claimed on top of that attempt: the
+// counter jumped past the concurrent writer, a DUPLICATE high-severity alert
+// went out immediately, and the concurrent attempt's completion write was
+// discarded on the attempts mismatch.
+// ===========================================================================
+describe("the follow-up claim re-checks the backoff on the fresh record", () => {
+  it("a concurrent failed attempt's backoff write blocks the claim: no duplicate send, no attempt bump", async () => {
+    const paymentId = "pay_followup_race";
+    const casePath = `unmatched_payments/ump_gate_${paymentId}`;
+    const concurrentAttempts = 3;
+    const backoffMs = alertRetryDelayMs(concurrentAttempts);
+    docs.set(casePath, {
+      orderId: "ord_followup_race",
+      razorpayPaymentId: paymentId,
+      status: "needs_review",
+      reason: "capture_decision_stuck",
+      staffAction: "confirm_or_refund_manually",
+      recovered: { atMs: Date.now() - 60_000, outcome: "confirmed" },
+      alertDelivery: {
+        state: "pending",
+        alertKind: "recovered_confirmed",
+        attempts: concurrentAttempts - 1,
+        nextAttemptAtMs: 0,
+        leaseUntilMs: 0,
+        lastError: "slack_transport",
+      },
+    });
+    const alerts = await installRealAlerts("ok");
+    // The concurrent sweep's failed attempt lands AFTER the outer read and
+    // BEFORE the claim transaction reads the case, so only the claim's own
+    // fresh-record re-check can see it.
+    let injected = false;
+    const originalTx = mockDb.runTransaction.bind(mockDb);
+    const spy = vi.spyOn(mockDb, "runTransaction").mockImplementation((fn: any) =>
+      originalTx(async (tx: any) => {
+        const get = tx.get.bind(tx);
+        tx.get = async (ref: any) => {
+          if (!injected && String(ref.path) === casePath) {
+            injected = true;
+            docs.set(casePath, {
+              ...docs.get(casePath),
+              alertDelivery: {
+                ...docs.get(casePath).alertDelivery,
+                state: "pending",
+                attempts: concurrentAttempts,
+                leaseUntilMs: 0,
+                nextAttemptAtMs: Date.now() + backoffMs,
+                lastError: "slack_transport",
+              },
+            });
+          }
+          return get(ref);
+        };
+        return fn(tx);
+      })
+    );
+    try {
+      const stats = await recoverStuckCaptureFulfilments();
+      expect(injected).toBe(true);
+
+      // Skipped: zero transport calls, and the concurrent attempt's record is
+      // untouched (no attempt bump, no `sending` lease, no delivered marker).
+      expect(alerts.sends).toHaveLength(0);
+      expect(stats.escalated).toBe(0);
+      expect(caseOf(paymentId).alertDelivery).toMatchObject({
+        state: "pending",
+        attempts: concurrentAttempts,
+        leaseUntilMs: 0,
+        lastError: "slack_transport",
+      });
+      expect(caseOf(paymentId).alertDelivery.deliveredAtMs).toBeUndefined();
+      expect(writeLog.filter((w) => w.path === casePath)).toHaveLength(0);
+
+      // Replay once the backoff elapsed: the claim succeeds and sends ONCE.
+      vi.advanceTimersByTime(backoffMs + 1);
+      const replay = await recoverStuckCaptureFulfilments();
+      expect(alerts.sends).toHaveLength(1);
+      expect(alerts.sends[0].text).toContain("RECOVERED AUTOMATICALLY");
+      expect(replay.escalated).toBe(1);
+      expect(caseOf(paymentId).alertDelivery).toMatchObject({
+        state: "delivered",
+        attempts: concurrentAttempts + 1,
+      });
+    } finally {
+      spy.mockRestore();
+      alerts.restore();
+    }
+  });
+});

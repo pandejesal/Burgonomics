@@ -1345,6 +1345,14 @@ async function deliverRecoveredConfirmedAlert(args: {
       ) {
         return 0;
       }
+      // Re-check the backoff on the FRESH record (same fence as
+      // `retryStuckDecisionAlert`): a concurrent attempt may have claimed,
+      // failed at the transport and written `pending` with a future
+      // `nextAttemptAtMs` between the outer read and this claim. Claiming
+      // anyway would bump the counter past that attempt, send a DUPLICATE
+      // high-severity alert immediately, and discard the concurrent attempt's
+      // completion write on the attempts mismatch.
+      if (Number(currentDelivery.nextAttemptAtMs) > args.nowMs) return 0;
       const attempts = Math.floor(Number(currentDelivery.attempts) || 0) + 1;
       tx.set(
         caseRef,
