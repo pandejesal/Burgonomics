@@ -228,7 +228,11 @@ npm run build --prefix functions
 ```bash
 npx tsc --noEmit
 npm test
-npm run build
+# A production build is fail-closed and needs live release env; the CI compile gate is staging.
+npm run build -- --mode staging
+# Mobile artifact + boot budget (the pairing the Android CI job runs).
+npm run build:mobile:staging
+npm run test:budget:mobile
 ```
 - Full Gate at `7affdf6`: 104 files, 820 passed; tsc 0; build exit 0.
 - Focused suites:

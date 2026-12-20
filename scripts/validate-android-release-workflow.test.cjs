@@ -34,6 +34,55 @@ test("root AAB lane uses unified JDK 21 (never 17)", () => {
   assert.ok(!yml.includes('java-version: "17"'), "stale JDK 17 must not return");
 });
 
+/**
+ * R4-1: the AAB lane used `sed -i '/org\.gradle\.java\.home/d'` to delete a
+ * committed JDK pin. A neutralizer hides a pin that reappears and silently
+ * changes the toolchain; the app repos fail closed instead. The root lane must
+ * grep the file, name it, and exit 1, and the sed must never come back.
+ */
+const JDK_PIN = /org\\?\.gradle\\?\.java\\?\.home/;
+
+function jdkPinCheckProblems(text) {
+  const problems = [];
+  text.split(/\r?\n/).forEach((line, index) => {
+    if (/^\s*#/.test(line)) return;
+    if (/\bsed\s+-i\b/.test(line) && JDK_PIN.test(line)) {
+      problems.push(
+        `line ${index + 1}: sed -i neutralises the JDK pin instead of failing on it: ${line.trim().slice(0, 160)}`,
+      );
+    }
+  });
+  const stepAt = text.indexOf("Ensure no Windows-only org.gradle.java.home pin");
+  if (stepAt === -1) {
+    problems.push("the fail-closed org.gradle.java.home check step is missing");
+    return problems;
+  }
+  const nextStepAt = text.indexOf("- name:", stepAt);
+  const block = text.slice(stepAt, nextStepAt === -1 ? stepAt + 900 : nextStepAt);
+  if (!/grep -n[^\n]*org\\\.gradle\\\.java\\\.home/.test(block)) {
+    problems.push("the check must grep -n gradle.properties for org.gradle.java.home");
+  }
+  if (!/\bexit 1\b/.test(block)) problems.push("a present JDK pin must exit 1");
+  if (!/gradle\.properties/.test(block)) problems.push("the check must name gradle.properties");
+  return problems;
+}
+
+test("root AAB lane fails closed on a Windows-only org.gradle.java.home pin", () => {
+  const yml = read(".github/workflows/android-release-aab.yml");
+  const problems = jdkPinCheckProblems(yml);
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+test("REGRESSION: the old sed neutralizer for the JDK pin is rejected", () => {
+  const fixture = [
+    "      - name: Remove Windows-only JAVA_HOME pin if present",
+    "        run: sed -i '/org\\.gradle\\.java\\.home/d' \"${{ matrix.path }}/android/gradle.properties\"",
+  ].join("\n");
+  const problems = jdkPinCheckProblems(fixture);
+  assert.ok(problems.some((p) => /sed -i neutralises/.test(p)), problems.join("\n"));
+  assert.ok(problems.some((p) => /check step is missing/.test(p)), problems.join("\n"));
+});
+
 test("root AAB lane bumps version deterministically and fails on duplicates before signing", () => {
   const yml = read(".github/workflows/android-release-aab.yml");
   const bump = yml.indexOf("node scripts/bump-release-version.mjs android");

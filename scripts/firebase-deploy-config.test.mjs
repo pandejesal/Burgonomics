@@ -2106,6 +2106,40 @@ test("REGRESSION: a phantom path in the known-issues register fails", () => {
   );
 });
 
+/**
+ * R7-4: the known-issues register said X-Frame-Options DENY while firebase.json
+ * and firebase.staging.json ship SAMEORIGIN (with CSP frame-ancestors 'self').
+ * The register row must match the shipped header, not a remembered stricter one.
+ */
+function headerValues(config, key) {
+  const values = [];
+  const walk = (node) => {
+    if (Array.isArray(node)) {
+      node.forEach(walk);
+    } else if (node && typeof node === "object") {
+      if (node.key === key && typeof node.value === "string") values.push(node.value);
+      Object.values(node).forEach(walk);
+    }
+  };
+  walk(config);
+  return values;
+}
+
+test("the known-issues security-header row matches the shipped X-Frame-Options", () => {
+  for (const config of ["firebase.json", "firebase.staging.json"]) {
+    const values = headerValues(JSON.parse(readFileSync(path.join(ROOT, config), "utf8")), "X-Frame-Options");
+    assert.ok(values.length >= 1, `${config}: no X-Frame-Options header`);
+    for (const value of values) {
+      assert.equal(value, "SAMEORIGIN", `${config}: X-Frame-Options is ${value}, not SAMEORIGIN`);
+    }
+  }
+  const register = readFileSync(path.join(ROOT, KNOWN_ISSUES_DOC), "utf8");
+  const row = register.split(/\r?\n/).find((line) => line.includes("X-Frame-Options"));
+  assert.ok(row, "known_issues.md must keep the security-headers row");
+  assert.match(row, /X-Frame-Options SAMEORIGIN/);
+  assert.doesNotMatch(row, /X-Frame-Options DENY/);
+});
+
 
 /**
  * W8-R7-F7: `CODEBASE_IMPROVEMENT_REPORT.md` (2026-09-02) was a stale
@@ -3483,6 +3517,9 @@ const RBAC_API_DOCS = [
   // W15-R7-F05: the known-issues register still said Express requireRole was
   // claim-first after the registry-only middleware shipped.
   "references/known_issues.md",
+  // R7-3: the scaling spec taught claim-driven branch scope; it is held to the
+  // same registry-first wording as the other RBAC docs.
+  "references/scaling_architecture.md",
 ];
 
 function claimFirstRbacProblems(name, text) {
@@ -3701,16 +3738,31 @@ test("the image-storage reference matches the deployed storage rules", () => {
  * vitest` commands, which cannot run at the root (no root tsconfig or build).
  * Every command must be pinned with `--prefix` and use the staging+budget mode.
  */
-const PINNED_BUILD_DOCS = ["_config/deployment_strategy.md", "references/ui_ux_spec.md"];
+const ROOT_COMMAND_BUILD_DOCS = ["_config/deployment_strategy.md", "references/ui_ux_spec.md"];
+// R7-2: PRODUCTION_HANDOFF.md's reproduce block is per-app, but a bare
+// `npm run build` there is still the fail-closed production build.
+const PINNED_BUILD_DOCS = [...ROOT_COMMAND_BUILD_DOCS, "PRODUCTION_HANDOFF.md"];
+/** Headings whose command blocks run inside that package's checkout. */
+const PACKAGE_SCOPED_HEADING = /`(?:functions|burgonomics-foundation-core|burgonomics-partner)\/`/;
 
 function unpinnedBuildProblems(name, text) {
   const problems = [];
+  // The npx rule targets ROOT commands (there is no root tsconfig or vitest
+  // config). A section headed with a package path runs inside that package, so
+  // `npx tsc` / `npx vitest` there is a real, scoped command. Headings inside a
+  // fenced block are shell comments, not sections.
+  let packageScoped = false;
+  let inFence = false;
   text.split(/\r?\n/).forEach((line, index) => {
     const at = `${name}:${index + 1}`;
-    if (/npx (?:tsc|vitest)\b/.test(line)) {
+    if (/^\s*`{3,}/.test(line)) inFence = !inFence;
+    const heading = inFence ? null : /^#{1,6}\s+(.*)$/.exec(line);
+    if (heading) packageScoped = PACKAGE_SCOPED_HEADING.test(heading[1]);
+    if (!packageScoped && /npx (?:tsc|vitest)\b/.test(line)) {
       problems.push(`${at} unpinned root tsc/vitest command: ${line.trim().slice(0, 140)}`);
     }
-    if (/npm run build(?!:)(?:\s|$)/.test(line) && !/--prefix/.test(line)) {
+    // A staging build is not the production build this guard bans.
+    if (/npm run build(?!:)(?:\s|$)/.test(line) && !/--prefix/.test(line) && !/--mode\s+staging\b/.test(line)) {
       problems.push(`${at} unpinned production build: ${line.trim().slice(0, 140)}`);
     }
     if (/npm run build:mobile(?!:staging)/.test(line) && !/--prefix/.test(line)) {
@@ -3724,6 +3776,9 @@ test("build-command docs pin a package prefix and the staging+budget mode", () =
   for (const doc of PINNED_BUILD_DOCS) {
     const text = readFileSync(path.join(ROOT, doc), "utf8");
     assert.deepEqual(unpinnedBuildProblems(doc, text), [], unpinnedBuildProblems(doc, text).join("\n"));
+  }
+  for (const doc of ROOT_COMMAND_BUILD_DOCS) {
+    const text = readFileSync(path.join(ROOT, doc), "utf8");
     assert.match(text, /build:staging --prefix burgonomics-partner/);
     assert.match(text, /build:mobile:staging --prefix burgonomics-foundation-core/);
   }
@@ -3732,6 +3787,35 @@ test("build-command docs pin a package prefix and the staging+budget mode", () =
 test("REGRESSION: a bare root build command fails the pinned-command guard", () => {
   const problems = unpinnedBuildProblems("fixture.md", ["npx tsc --noEmit", "npm run build", "npm run build:mobile"].join("\n"));
   assert.equal(problems.length, 3, problems.join("\n"));
+  // Staging and package-scoped commands are the valid forms, not failures.
+  assert.deepEqual(
+    unpinnedBuildProblems(
+      "fixture.md",
+      ["### Customer App (`burgonomics-foundation-core/`)", "npx tsc --noEmit", "npm run build -- --mode staging", "npm run build:mobile:staging"].join("\n"),
+    ),
+    [],
+  );
+});
+
+test("the handoff customer reproduce block uses the staging gate, never a bare production build", () => {
+  const text = readFileSync(path.join(ROOT, "PRODUCTION_HANDOFF.md"), "utf8");
+  const start = text.indexOf("### Customer App");
+  const block = text.slice(start, text.indexOf("### Partner App", start));
+  assert.ok(start !== -1 && block.length > 0, "the customer reproduce section is missing");
+  for (const command of [
+    "npm run build -- --mode staging",
+    "npm run build:mobile:staging",
+    "npm run test:budget:mobile",
+  ]) {
+    assert.ok(block.includes(command), `the customer block must run ${command}`);
+  }
+  assert.ok(!/^\s*npm run build\s*$/m.test(block), "a bare production build cannot run (fail-closed)");
+  assert.deepEqual(unpinnedBuildProblems("PRODUCTION_HANDOFF.md", block), []);
+  assert.equal(
+    unpinnedBuildProblems("PRODUCTION_HANDOFF.md", "### Customer App (`burgonomics-foundation-core/`)\nnpm run build").length,
+    1,
+    "the old bare production build must fail the guard",
+  );
 });
 
 /**
@@ -5402,7 +5486,12 @@ test("the credentials renderer derives its date and never hardcodes one", () => 
  */
 const APP_PUSH_BLOCKER =
   /push(?:ing)?\s+(?:of\s+)?(?:the\s+)?latest\s+(?:local\s+)?app\s+(?:changes|code)|latest\s+(?:local\s+)?app\s+(?:changes|code)[^\n]{0,40}\bpush/i;
-const APP_PUSH_BLOCKER_HISTORICAL = /\b(?:historical|superseded)\b|2026-12-17/i;
+const APP_PUSH_BLOCKER_HISTORICAL = /\b(?:historical|superseded)\b/i;
+// A bare date is not a marker: "Push the latest app code before 2026-12-17" is a
+// present-tense instruction. A dated line is history only when it also reads in
+// the past tense (was/were/had been) next to the date.
+const APP_PUSH_BLOCKER_DATED_PAST =
+  /\b2026-12-17\b[^\n]{0,80}\b(?:was|were|had been)\b|\b(?:was|were|had been)\b[^\n]{0,80}\b2026-12-17\b/i;
 /** Records where a push instruction is dated evidence of the state then, not an instruction now. */
 const APP_PUSH_BLOCKER_RECORD_FILES = new Set(["references/changelog.md"]);
 
@@ -5415,7 +5504,7 @@ function stalePushBlockerProblems(name, text) {
     // A SUPERSEDED banner no longer exempts the whole document: the 2026-12-16
     // build README kept a present-tense push instruction under its banner after
     // both app repos were clean and pushed. The line itself must be historical.
-    if (isDatedLog || APP_PUSH_BLOCKER_HISTORICAL.test(line)) return;
+    if (isDatedLog || APP_PUSH_BLOCKER_HISTORICAL.test(line) || APP_PUSH_BLOCKER_DATED_PAST.test(line)) return;
     problems.push(
       `${name}:${index + 1} still lists pushing the latest app changes as an open blocker: ${line.trim().slice(0, 160)}`,
     );
@@ -5436,6 +5525,21 @@ test("REGRESSION: an unmarked push blocker in a live doc fails the guard", () =>
     "It is BLOCKED on the owner's Apple Developer signing secrets, " +
     "`IOS_DISTRIBUTION_ENABLED=true`, and pushing the latest app changes to the app repos.";
   assert.equal(stalePushBlockerProblems("PRODUCTION_HANDOFF.md", stale).length, 1);
+
+  // A bare date is not a historical marker: this is still an instruction.
+  assert.equal(
+    stalePushBlockerProblems("PRODUCTION_HANDOFF.md", "Push the latest app code before 2026-12-17.").length,
+    1,
+    "a bare date next to a present-tense instruction must not exempt it",
+  );
+  // Past tense beside the date is a dated record.
+  assert.deepEqual(
+    stalePushBlockerProblems(
+      "PRODUCTION_HANDOFF.md",
+      "On 2026-12-17 the latest app code was still waiting to be pushed.",
+    ),
+    [],
+  );
 
   // The dated changelog keeps its wording as evidence.
   assert.deepEqual(

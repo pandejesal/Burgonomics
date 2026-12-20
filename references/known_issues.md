@@ -44,7 +44,7 @@
 | DPDP Act PII exposure in error logs | Customer IDs, phone numbers, and addresses masked in webhooks & error snapshots | Privacy / DPDP Act |
 | Public `.env` in partner repo | Added `.env` and `.env.*` to `burgonomics-partner/.gitignore` | Security / Repo |
 | Leaked production sourcemaps | Set `build.sourcemap: false` in `burgonomics-partner/vite.config.ts` | Security / Build |
-| Missing security headers | Configured HSTS, CSP, X-Frame-Options DENY, and nosniff in `firebase.json` | Security / Hosting |
+| Missing security headers | Configured HSTS, CSP (`frame-ancestors 'self'`), X-Frame-Options SAMEORIGIN, and nosniff in `firebase.json` and `firebase.staging.json` | Security / Hosting |
 | Cloud Function concurrency runaway | Configured `maxInstances: 20`, `timeoutSeconds: 60`, `concurrency: 80` in v2 entrypoints | Infrastructure |
 | Firestore `admin_stores` public read | Restricted write access via custom claims in `firestore.rules` | Security |
 | Menu chip overflow defect | Added `overflow-hidden` + `rounded-full` to motion container in `CategoryTabs.tsx` | Customer App UI |

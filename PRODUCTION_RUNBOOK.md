@@ -87,7 +87,7 @@ live state with the `gcloud` command below before assuming). **One is PAUSED:**
 
 | Job | Schedule (Asia/Kolkata) | State | Why |
 |---|---|---|---|
-| `monthlyBranchSettlements` | `20 0 1 * *` (1st, 00:20) | **PAUSED**, never attempted | Generates per-branch money statements. Intentionally not run on staging: staging orders and payments are test data, so a statement there is noise that reads like a real one. |
+| `monthlyBranchSettlements` | `20 0 * * *` (daily, 00:20) | **PAUSED**, never attempted | Generates per-branch money statements as a daily idempotent retry for the previous month: the first successful pass writes `settlement_runs/{monthKey}.completed`, so later days are no-ops. Intentionally not run on staging: staging orders and payments are test data, so a statement there is noise that reads like a real one. |
 
 Nothing else is paused. A paused job never fires, so a missing statement is
 scheduler state before it is a code bug — confirm it before blaming the function:
@@ -97,9 +97,12 @@ gcloud scheduler jobs list --project burgonomics-7faa8 --location asia-south1 \
   --format="table(name.basename(), schedule, state)"
 ```
 
-**Do not assume production scheduler state from a deploy.** A partial deploy (the
-Petpooja-only `api` profile) may already have created a subset of the jobs, so read
-the live list before reporting counts or states:
+**Do not assume production scheduler state from a deploy.** The schedule in the
+table is the source (`functions/src/index.ts`); a project's deployed job keeps the
+schedule it was last created with until the next functions deploy reconciles it, so
+a changed cron can lag. A partial deploy (the Petpooja-only `api` profile) may
+already have created a subset of the jobs, so read the live list before reporting
+counts or states:
 
 ```bash
 gcloud scheduler jobs list --project burgonomics-prod --location asia-south1 \
@@ -152,7 +155,9 @@ and `RAZORPAYX_PAYOUT_SCHEDULER_ENABLED`, both default `false` and fail-closed
 Month-end flow:
 
 1. **Generate statements** — `POST /settlements/generate` (or the
-   `monthlyBranchSettlements` scheduler on the 1st, 00:20 Asia/Kolkata), using
+   `monthlyBranchSettlements` scheduler, which runs daily at 00:20 Asia/Kolkata as
+   an idempotent retry for the previous month: the first successful pass writes
+   `settlement_runs/{monthKey}.completed` and later days are no-ops), using
    `POST /settlements/list` and `/settlements/csv` to review them.
 2. **Review unpaid** — work only statements that are complete and not yet paid;
    incomplete scans and unmatched captures must be resolved first.

@@ -216,11 +216,25 @@ jobs:
         env:
           RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
 
-      # Legacy app gradle.properties may hardcode a Windows JAVA_HOME; on the
-      # ubuntu runner that path does not exist. Delete the line if present
-      # (no-op when already clean). setup-java provides JAVA_HOME.
-      - name: Remove Windows-only JAVA_HOME pin if present
-        run: sed -i '/org\.gradle\.java\.home/d' "${{ matrix.path }}/android/gradle.properties"
+      # A dev-box gradle.properties may pin org.gradle.java.home to a Windows JDK
+      # path that does not exist on the ubuntu runner. Never delete the pin
+      # silently: a sed neutralizer hides a pin that reappears and the build then
+      # uses a path the runner cannot resolve. Fail closed naming the file and
+      # line instead; setup-java above provides JAVA_HOME.
+      - name: Ensure no Windows-only org.gradle.java.home pin
+        run: |
+          set -euo pipefail
+          gradle_properties="${{ matrix.path }}/android/gradle.properties"
+          if [ ! -f "$gradle_properties" ]; then
+            echo "::error file=${gradle_properties}::gradle.properties is missing from the app checkout"
+            exit 1
+          fi
+          pinned="$(grep -n '^org\.gradle\.java\.home[[:space:]]*=' "$gradle_properties" || true)"
+          if [ -n "$pinned" ]; then
+            echo "::error file=${gradle_properties}::org.gradle.java.home is pinned at line ${pinned%%:*}; remove it so the build uses the runner JDK"
+            exit 1
+          fi
+          echo "no org.gradle.java.home pin in ${gradle_properties}"
 
       # --ignore-scripts on every app install: both app repos enforce no
       # lifecycle scripts in their own CI, so a dependency postinstall must not
