@@ -770,7 +770,7 @@ function supersededBannerProblems(folder, readme, allFolders) {
  * W5-R7-F4: a release folder without a tracked README leaves the SHA-256 of the
  * uploaded binary undocumented. Every `release-builds/<date>/` folder must name
  * each binary it holds with a SHA-256, and the partner upload must be the
- * current `code3` artifact from partner 665a0f9, rebuilt 2026-12-20
+ * current `code3` artifact from partner 526730c, rebuilt 2026-12-20
  * (historical folder label 2026-12-17; code2 is superseded).
  */
 test("every dated release-builds folder documents each artifact with a SHA-256", () => {
@@ -1216,7 +1216,7 @@ test("the invoice-retention line states our policy and the GST minimum, never 'p
 
 /**
  * W17-R4-04: the current partner artifacts were rebuilt on 20 December 2026
- * from partner 665a0f9 (committed 2026-12-20). The `2026-12-17/` folder label
+ * from partner 526730c (committed 2026-12-20). The `2026-12-17/` folder label
  * is historical (versionCode 3 was rebuilt repeatedly; SHA-256 is identity).
  */
 const STALE_BUILD_DATE =
@@ -1226,20 +1226,20 @@ const FOLDER_LABEL_NOTE = /folder|historical|label/i;
 test("client-handover never dates the current partner artifacts 17 December 2026", () => {
   const readme = read(path.join("client-handover", "release-builds", "2026-12-17", "README.md"));
   assert.match(readme, /rebuilt 20 December 2026/i, "the current build date must be 20 December 2026");
-  assert.match(readme, /665a0f9/, "the source commit must stay pinned");
+  assert.match(readme, /526730c/, "the source commit must stay pinned");
   assert.match(
     readme,
     /folder label[\s\S]{0,160}historical|historical[\s\S]{0,160}folder label/i,
     "the folder-label history must be explained",
   );
   for (const hash of [
-    "a610886bff4689b5fe2b394bbba464702b0e2413a13c0e650af27fe3b76314f3",
-    "c571ff51584f90d0ff3839538ca7b793ecd11dd8554b793a8299f8a05ab13ab8",
+    "0402779a9e6fa8ed4e87f62e3f4a3dc14815c80e31d91e7e1df5b62623e9b822",
+    "0736f36de7964622de47fc7445d5739d13d3b7061056f667f44559bcafd4ba81",
   ]) {
     assert.ok(readme.includes(hash), `the README must keep the pinned SHA-256 ${hash}`);
   }
-  assert.match(readme, /27,963,940 bytes/);
-  assert.match(readme, /28,411,571 bytes/);
+  assert.match(readme, /27,964,038 bytes/);
+  assert.match(readme, /28,411,683 bytes/);
 
   const files = [];
   const walk = (dir) => {
