@@ -1,10 +1,10 @@
 # Android signed artifacts — rebuilt 20 December 2026
 
-Partner production rebuild (versionCode `3`) from partner HEAD `d5005a8` with the
+Partner production rebuild (versionCode `3`) from partner HEAD `7311d9c` with the
 production web/native config, rebuilt on **20 December 2026**. The folder label
 `2026-12-17` is historical: this folder is reused across waves and versionCode `3`
 has been rebuilt repeatedly, so the folder date is not the build date — the
-SHA-256 hashes below identify the binaries. Partner `d5005a8` was committed on
+SHA-256 hashes below identify the binaries. Partner `7311d9c` was committed on
 2026-12-20, so a 17 December build date
 would predate its own source commit.
 
@@ -15,16 +15,16 @@ APK signing certificate SHA-256 matches the `assetlinks.json` fingerprint
 ## Partner app — production build
 
 - `burgonomics-partner-ANDROID-PRODUCTION-v1.0.1-code3.aab`
-  - SHA-256: `6abadfbc6688137c61f872b48fc217e8ddc25e597551ad6ebeb46a5be01afff2`
-  - Size: 27,963,841 bytes
+  - SHA-256: `224db80bf4593392aecfe01e4c9a77e8ee601e8e0243d081b2afbbcbb5ce1852`
+  - Size: 27,963,772 bytes
 - `burgonomics-partner-ANDROID-PRODUCTION-v1.0.1-code3.apk`
-  - SHA-256: `f77a3b90c534152200e73de8b786bdc7d2e4b15f41b42b1f088776f19b43402e`
-  - Size: 28,411,415 bytes
+  - SHA-256: `d5c8a9e81136ba6b5c0382fc48a57db02690707fbff6f956d4f264763b6c1cc8`
+  - Size: 28,411,391 bytes
 - Version: `1.0.1` (versionCode `3`), application ID `com.burgonomics.partner`.
 - Web/JS config: production (`VITE_APP_ENV=production`,
   `VITE_FIREBASE_PROJECT_ID=burgonomics-prod`).
 - Native Firebase config: production `google-services.json` (`burgonomics-prod`).
-- Source/provenance: partner HEAD `d5005a8` on a clean checkout, built **locally**
+- Source/provenance: partner HEAD `7311d9c` on a clean checkout, built **locally**
   (not through the CI `android-release-aab.yml` lane) with the repository release
   keystore and the production env via `gradle bundleRelease` / `assembleRelease`.
   The committed `version.properties` was `VERSION_CODE=3`, so the artifacts are
