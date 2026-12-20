@@ -459,7 +459,7 @@ only to `burgonomics-prod`.
   `APPLE_TEAM_ID` and live Customer Razorpay key/deploy credentials. Staging stays
   `https://burgonomics-7faa8.web.app/legal/<slug>` for rehearsal only. AASA `TEAM_ID` publication
   remains a separate deploy item.
-- [x] Store App Icons (512x512 RGBA for Play, 1024x1024 source artwork) and Feature Graphics (1024x500) generated.
+- [ ] **[NEEDS: owner-approved real Burgonomics brand icons (512x512 RGBA for Play, 1024x1024 source artwork) + feature graphics (1024x500)]** The PNGs currently in `client-handover/store-assets/` are generic placeholders (the Customer and Partner 512/1024 icons are byte-identical), not upload-ready.
 - [ ] **Data Safety / Privacy labels confirmed separately per app.** Customer and Partner tables in §4 are
   separate; account holder confirmations still pending.
 - [x] GitHub Actions iOS distribution workflow configured and statically validated (signed IPA + optional TestFlight); the simulator lane is credential-free. Note: `ios-distribution` environment required reviewers are a manual GitHub setting not verifiable in-repo; Android signed lanes pin and verify `RELEASE_CERT_SHA256`.

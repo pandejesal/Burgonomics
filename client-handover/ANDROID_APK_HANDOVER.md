@@ -32,7 +32,7 @@ Do NOT send the files named `burgonomics-*-release.apk` (15 Nov build) — they 
 - Customer: installs, boots, location prompt works; with location set to Ahmedabad the store list loads (DEMO, Navrangpura, Nehrunagar); selecting a store loads banners and menu categories with images. No crash/FATAL in logcat.
 - Partner: installs, boots to the Operator Authentication login screen (RBAC V2.4). No crash/FATAL in logcat.
 - Both `apksigner verify` pass, signed by `CN=Burgonomics, O=Burgonomics, L=Ahmedabad, ST=Gujarat, C=IN`.
-- Screenshots: `client-handover/screens/apk-test-*.png`.
+- Screenshots: `client-handover/screens/apk-test-*.png` (local-only, not tracked in git; unverified old captures — see `client-handover/screens/README.md`).
 - Not tested: OTP login, checkout/payment, order placement, KOT — these need live credentials.
 
 ## Historical message that was sent with the 29 Nov APK

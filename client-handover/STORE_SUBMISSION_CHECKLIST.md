@@ -136,16 +136,17 @@ launch.
 
 ## 📁 1. Release Files Directory (`client-handover/`)
 
-All required binaries, store graphics, and screenshots are organized (the
+All required **binaries** are organized (the
 current signed partner build is a locally signed production build from partner
 HEAD `d5005a8` (not a CI lane output; versionCode 3), **rebuilt 2026-12-20** from
 that source (the `2026-12-17/` folder label is historical); the 2026-12-16
 customer artifact is staging-only, and older `.aab`/`.apk` files are
-superseded and must not be uploaded):
+superseded and must not be uploaded). **Store graphics and screenshots are NOT
+upload-ready** — see the `[NEEDS: ...]` notes in the tree:
 
 ```
 client-handover/
-├── release-builds/
+├── release-builds/       (binaries are local-only; not in the git clone)
 │   ├── 2026-12-17/                                             (current signed partner local build, rebuilt 2026-12-20; folder label historical)
 │   │   ├── burgonomics-partner-ANDROID-PRODUCTION-v1.0.1-code3.aab  -> Partner Play upload (production config)
 │   │   ├── burgonomics-partner-ANDROID-PRODUCTION-v1.0.1-code3.apk  -> internal POS device testing
@@ -157,14 +158,18 @@ client-handover/
 │   │   ├── burgonomics-partner-ANDROID-PRODUCTION-v1.0.1-code2.apk  -> superseded by code3
 │   │   └── README.md                                            (SHA-256 + config of each artifact)
 │   └── (older files here are superseded; keep for history only)
-├── store-assets/
-│   ├── customer-icon-512x512.png         -> Google Play App Icon (Customer, 512x512 32-bit PNG)
-│   ├── partner-icon-512x512.png          -> Google Play App Icon (Partner, 512x512 32-bit PNG)
-│   ├── customer-feature-graphic-1024x500.png -> Google Play Feature Graphic (Customer)
-│   └── partner-feature-graphic-1024x500.png  -> Google Play Feature Graphic (Partner)
-└── screens/
-    ├── 01-customer-app-new/               -> 29 high-res phone screenshots (Customer App)
-    └── 02-partner-app-new/                -> 22 high-res phone screenshots (Partner App)
+├── store-assets/                                              (PLACEHOLDER art only)
+│   ├── customer-icon-512x512.png         -> placeholder, NOT an upload-ready Play icon
+│   ├── partner-icon-512x512.png          -> placeholder (byte-identical to the customer icon)
+│   ├── customer-feature-graphic-1024x500.png -> placeholder
+│   └── partner-feature-graphic-1024x500.png  -> placeholder
+│                                        [NEEDS: owner-approved real Burgonomics brand icons
+│                                        + feature graphics before any store upload]
+└── screens/                                                   (local-only; not in the git clone)
+    ├── 01-customer-app-new/             -> [NEEDS: authenticated re-capture] old guest/login
+    │                                       captures; unverified, one shows the retired loyalty chip
+    └── 02-partner-app-new/              -> [NEEDS: authenticated re-capture] old captures; several
+                                            are identical login screens
 ```
 
 > **Customer production AAB: [NEEDS: lane build].** The 2026-12-16 customer
@@ -243,9 +248,9 @@ Register these URLs in your third-party developer consoles to receive live updat
 4. Under **Main Store Listing**:
    - **Short description**: `Order pure-veg burgers from your nearest Burgonomics branch.`
    - **Full description**: Paste full description from Section 3.A of `STORE_SUBMISSION_GUIDE.md`.
-   - **App Icon**: Upload `client-handover/store-assets/customer-icon-512x512.png` (Play requires 512x512 32-bit; the 1024 file stays as the source artwork).
-   - **Feature Graphic**: Upload `client-handover/store-assets/customer-feature-graphic-1024x500.png`.
-   - **Phone Screenshots**: Upload screenshots from `client-handover/screens/01-customer-app-new/` (Upload at least 4: `02-home.png`, `05-menu.png`, `08-cart.png`, `14-order-tracking.png`).
+   - **App Icon**: `[NEEDS: owner-approved real Burgonomics brand icon (512x512 32-bit PNG for Play, 1024x1024 source)]` The current `client-handover/store-assets/customer-icon-512x512.png` is a generic placeholder (byte-identical to the Partner icon) and is NOT upload-ready.
+   - **Feature Graphic**: `[NEEDS: owner-approved real Burgonomics brand feature graphic 1024x500]` The current `client-handover/store-assets/customer-feature-graphic-1024x500.png` is a placeholder, not upload-ready.
+   - **Phone Screenshots**: `[NEEDS: authenticated re-capture of the current build (owner/test credentials)]` The existing local PNGs under `client-handover/screens/01-customer-app-new/` are unverified guest/login captures from the 2026-09 sessions (one shows the retired loyalty chip) and must NOT be uploaded. Re-capture after sign-in, then pick at least 4 verified screens.
 5. Under **Releases**:
    - Create release in **Production** (or Closed Testing).
    - Upload the **production** Customer AAB from the signed release lane
@@ -276,9 +281,9 @@ Register these URLs in your third-party developer consoles to receive live updat
 3. Under **Main Store Listing**:
    - **Short description**: `Order console for Burgonomics branches: kitchen tickets, dispatch, refunds.`
    - **Full description**: Paste full description from Section 3.B of `STORE_SUBMISSION_GUIDE.md`.
-   - **App Icon**: Upload `client-handover/store-assets/partner-icon-512x512.png` (Play requires 512x512 32-bit; the 1024 file stays as the source artwork).
-   - **Feature Graphic**: Upload `client-handover/store-assets/partner-feature-graphic-1024x500.png`.
-   - **Phone Screenshots**: Upload screenshots from `client-handover/screens/02-partner-app-new/` (e.g. `02-dashboard.png`, `03-orders.png`, `05-delivery-queue.png`, `06-kds.png`).
+   - **App Icon**: `[NEEDS: owner-approved real Burgonomics brand icon (512x512 32-bit PNG for Play, 1024x1024 source)]` The current `client-handover/store-assets/partner-icon-512x512.png` is a generic placeholder (byte-identical to the Customer icon) and is NOT upload-ready.
+   - **Feature Graphic**: `[NEEDS: owner-approved real Burgonomics brand feature graphic 1024x500]` The current `client-handover/store-assets/partner-feature-graphic-1024x500.png` is a placeholder, not upload-ready.
+   - **Phone Screenshots**: `[NEEDS: authenticated re-capture of the current build (owner/test credentials)]` The existing local PNGs under `client-handover/screens/02-partner-app-new/` are unverified 2026-09 captures (several are identical login screens) and must NOT be uploaded. Re-capture after sign-in, then pick verified screens.
 4. Under **Releases**:
    - Upload `client-handover/release-builds/2026-12-17/burgonomics-partner-ANDROID-PRODUCTION-v1.0.1-code3.aab`
      (production build, signed, versionCode 3; SHA-256 in that folder's `README.md`).

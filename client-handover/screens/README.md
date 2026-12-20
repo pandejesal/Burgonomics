@@ -1,5 +1,33 @@
 # Burgonomics — Client Screen Handover (Mobile 390x844, PNG)
 
+> [!WARNING]
+> **UNVERIFIED / STALE for store upload (audited 2026-12-20). Do not upload these PNGs to Google Play or the App Store.**
+>
+> Every file in this folder comes from the 2026-09-25/26 capture sessions (the
+> partner re-shots of 2026-09-30/10-01 are documented below) of an older build,
+> taken without a signed-in user: the Customer app ran in a guest session (no
+> login) and the Partner app ran behind a temporary local `?demo=1` auth bypass
+> (fully reverted afterwards). The captures were never re-verified against the
+> current apps, and several are not even the screen their filename claims:
+>
+> - `02-partner-app-new/02-dashboard.png`, `03-orders.png`, `05-delivery-queue.png`,
+>   `06-kds.png`, `12-menu.png`, `15-analytics.png` are byte-identical
+>   **Operator Authentication login screens**, not those pages.
+> - `01-customer-app-new/14-order-tracking.png` is the phone **login** screen.
+> - `01-customer-app-new/02-home.png` shows the **retired "0 pts" loyalty chip**
+>   (loyalty was retired 2026-11-20).
+> - Many other Customer captures are login gates, demo-id "not found" states or
+>   empty states (see the per-screen notes below).
+>
+> **Before any store upload:** re-capture the *current* production/staging builds
+> with an authenticated sign-in using the owner/test credentials (kept outside
+> this repo, in the store review notes only), re-verify every PNG against the
+> live screen, and update the table below. Until then the whole set is
+> unverified.
+>
+> This folder is **local-only in git**: only this README is tracked. The PNGs and
+> the `capture-*-report.json` files are not part of the clone.
+
 Captured: 2026-09-25/26 (auto-capture, guest session, no login)
 Method: real phone-viewport screenshots (390x844, exactly what a user sees).
 Privacy-consent popup auto-dismissed; KDS audio prompt dismissed.
@@ -74,7 +102,9 @@ hiding in Header.tsx / BranchSwitcher.tsx / PetpoojaStatusBadge.tsx).
 Layout verified by DOM probe at 320-1280px: zero overlap, full label at
 >=390px, ellipsis below that. Re-run: `node scripts/fix-partner-shots.mjs`.
 
-## Verification (each PNG eyes-checked, 2026-09-26)
+## Verification (historical, 2026-09-26) — NOT store-upload verification
+> Superseded by the 2026-12-20 audit banner at the top: the notes below describe
+> the old guest/demo capture, not the current builds.
 - Customer 29/29 correct: real boot, viewport shots, privacy dismissed,
   store-selected Home/Menu, settled empty + not-found states, honest
   login-gate redirects for protected routes.
@@ -93,7 +123,10 @@ Layout verified by DOM probe at 320-1280px: zero overlap, full label at
   `burgonomics-partner/src/admin/pages/AdminStoresPage.tsx`, tsc clean).
   This fix stays in the codebase — it protects real admins too.
 
-## Verification (every PNG eyeballed, 2026-09-26)
+## Verification (historical, 2026-09-26) — NOT store-upload verification (second pass)
+> Also superseded by the 2026-12-20 audit banner. "29/29 correct" and "22/22
+> correct" below meant "matches the old app in a guest/demo session", not
+> "upload-ready".
 Customer 29/29 correct. Partner 22/22 correct. Known honest states, not errors:
 - Login-gated customer screens show login; menu/home show Petpooja
   "awaiting sync" (POS not synced); demo-id routes show not-found states;
@@ -104,6 +137,8 @@ Customer 29/29 correct. Partner 22/22 correct. Known honest states, not errors:
   clean production rebuilds of both apps' dist folders).
 
 ## Regenerate
+> Re-run only after signing in with the test credentials: the scripts as run on
+> 2026-09-25/26 captured guest/login states and a demo-bypass partner build.
 - Customer: `node scripts/capture-customer-screens.mjs`
 - Partner: `node scripts/capture-partner-screens.mjs` (needs temp bypass build)
 - Targeted fixes: `node scripts/fix-customer-shots.mjs`, `node scripts/fix-partner-shots.mjs`
@@ -114,5 +149,6 @@ Customer 29/29 correct. Partner 22/22 correct. Known honest states, not errors:
 - Run logs: `capture-customer-report.json`, `capture-partner-report.json`
 
 ## How to send to client
+> For review of the old capture only. **Never** submit these images to a store.
 1. Zip: right-click `screens` → Send to → Compressed folder → `Burgonomics-Screens-Mobile-PNG.zip`
 2. Share the ZIP + this README (email / Drive / WhatsApp)

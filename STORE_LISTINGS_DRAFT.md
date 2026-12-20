@@ -84,10 +84,10 @@ a refund fight after launch.
   | "5% GST added at checkout" | Pricing config + the terms page; 5% is **exclusive** (owner decision 2026-12-16) — CGST 2.5% + SGST 2.5% are added on food and packaging only, never on the delivery fee. The old "prices include GST" wording was wrong and must not return. |
 
 - **Category:** Food & Drink. **Tags:** Food & Drink, Shopping.
-- **Graphics:** `[NEEDS: app icon 512×512, feature graphic 1024×500, ≥4 phone screenshots]`
-  Screenshot set to capture (must contain no fake numbers, no loyalty screen, no
-  invented ETA): home → menu → item detail → cart → checkout (payment sheet,
-  test-mode note removed) → order status → profile.
+- **Graphics:** placeholder PNGs exist in `client-handover/store-assets/` but are **not upload-ready** (the Customer and Partner icons are byte-identical generic art). `[NEEDS: owner-approved real Burgonomics brand app icon 512×512 + feature graphic 1024×500, and ≥4 authenticated phone screenshots of the current build]`
+  Screenshot set to capture after signing in (must contain no fake numbers, no
+  loyalty screen, no invented ETA): home → menu → item detail → cart → checkout
+  (payment sheet, test-mode note removed) → order status → profile.
   **Do not** capture an offers screenshot unless a real coupon is active in the
   capture environment.
 - **Content rating:** no user-generated content, no user-to-user chat, no
@@ -365,8 +365,8 @@ upload; `NSPhotoLibraryUsageDescription` is deliberately absent.
 - [ ] Partner app Terms/EULA — shipped inside the Partner app at `/terms` (owner decision 2026-12-16), publicly `https://burgonomics-partner-prod.web.app/terms`; internal consistency review completed 2026-12-17, independent lawyer review recommended, and confirm the store field accepts that URL. Do not invent text or reuse Customer terms.
 - [ ] Reviewer access for the Customer app: production test phone number configured 2026-12-17 and API-level sign-in verified; test number + fixed code in store review notes only; app UI OTP sign-in still NOT verified on physical Android and iOS.
 - [ ] Reviewer account for the Partner app (demo branch, fake data; existence/sign-in still unverified).
-- [ ] App icon 512 (Play) / 1024 (App Store), feature graphic 1024×500.
-- [ ] Screenshot sets for both apps at current required sizes.
+- [ ] `[NEEDS: owner-approved real Burgonomics brand art]` App icon 512 (Play) / 1024 (App Store), feature graphic 1024×500. The current `client-handover/store-assets/` PNGs are placeholders, not upload-ready.
+- [ ] `[NEEDS: authenticated re-capture]` Screenshot sets for both apps at current required sizes. The current `client-handover/screens/` PNGs are unverified guest/login captures from the 2026-09 capture sessions (see that folder's README).
 - [ ] Apple Team ID for the AASA association file (use `deploy-hosting` with production `APPLE_TEAM_ID`; pre-existing blocker, unchanged).
 - [ ] `ios/App/App/GoogleService-Info.plist` for both apps (gitignored; `configure-ios-firebase.mjs` fails closed without it or `GOOGLE_SERVICE_INFO_PLIST_BASE64`).
 - [ ] Confirmation of the separate Customer and Partner App Privacy / Data safety answers in §5/§6 and `STORE_SUBMISSION_GUIDE.md` §4.

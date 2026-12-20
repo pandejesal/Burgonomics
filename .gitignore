@@ -46,8 +46,11 @@ ULTRA FINAL MENU PICS/
 _archive/netlify-legacy/
 _archive/screenshots/
 
-# Local release evidence/screens and pilot dumps (never committed)
-client-handover/screens/
+# Local release evidence/screens and pilot dumps (local-only; not in the clone).
+# Screenshot PNGs and capture reports stay on the owner's machine; only the
+# screens README is tracked.
+client-handover/screens/*
+!client-handover/screens/README.md
 ios-ipa/
 scripts/pilot-20261128/
 functions/tmp-*.mjs
@@ -71,7 +74,8 @@ audit-results/
 rea/
 developer-resources/**/repos/
 
-# Release binaries and generated bundles (built locally, not source)
+# Release binaries and generated bundles (built locally; never tracked).
+# The dated READMEs under client-handover/release-builds stay tracked with hashes.
 *.apk
 *.aab
 *.ipa

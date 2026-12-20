@@ -30,6 +30,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
+const { execFileSync } = require("node:child_process");
 
 const ROOT = process.env.BURG_STORE_DOC_ROOT || path.join(__dirname, "..");
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), "utf8");
@@ -1551,4 +1552,216 @@ test("the Partner store fields point at the Partner host, never the Customer leg
       assert.ok(app.includes(`path="${route}"`), `partner App.tsx no longer routes ${route}; update the store URLs`);
     }
   }
+});
+
+/**
+ * W28-R7-F1: the screenshot set named for upload is not upload evidence. The
+ * six partner "page" PNGs are byte-identical Operator Authentication login
+ * screens, the customer order-tracking shot is a login screen and home still
+ * shows the retired loyalty chip; all were captured guest/demo on 2026-09-25/26.
+ * Real re-capture needs authenticated production credentials (owner-blocked),
+ * so the docs must say unverified and a guard must stop them from drifting back
+ * to "upload these".
+ */
+const SCREENS_README = path.join("client-handover", "screens", "README.md");
+const SCREENSHOT_RECAPTURE_MARKER = /\[NEEDS:[^\]]*(?:authenticated|re-?capture)/i;
+const SCREENSHOT_READY_CLAIM =
+  /\bupload-ready\b|\bready (?:to|for) upload\b|\b\d+\s+high-res\b|\b(?:is|are|all)\s+verified\b/i;
+
+/** A negated readiness phrase ("NOT upload-ready") is honest, not a claim. */
+function stripNegatedReadiness(line) {
+  return line.replace(/\b(?:not|never|no longer)\s+(?:yet\s+)?(?:upload-ready|ready (?:to|for) upload|verified)\b/gi, "");
+}
+
+function screenshotReadinessProblems(name, text) {
+  const problems = [];
+  const lines = text.split(/\r?\n/);
+  lines.forEach((line, index) => {
+    if (!/screenshot/i.test(line)) return;
+    const context = lines.slice(index, index + 3).join("\n");
+    if (/^\s*[-*]\s*\[x\]/i.test(line)) {
+      problems.push(`${name}:${index + 1} ticks a screenshot item as done while the set is unverified: ${line.trim().slice(0, 140)}`);
+    }
+    if (SCREENSHOT_READY_CLAIM.test(stripNegatedReadiness(line))) {
+      problems.push(`${name}:${index + 1} claims screenshots are ready/verified: ${line.trim().slice(0, 140)}`);
+    }
+    if (
+      /client-handover[\\/]screens[\\/]/i.test(line) &&
+      !SCREENSHOT_RECAPTURE_MARKER.test(context)
+    ) {
+      problems.push(`${name}:${index + 1} names store screenshots for upload without a re-capture marker: ${line.trim().slice(0, 140)}`);
+    }
+  });
+  return problems;
+}
+
+test("screenshots are never presented as upload-ready while the screens README marks them unverified", () => {
+  const screensReadme = read(SCREENS_README);
+  // Positive control: the audit banner stays, and says why (dated, authenticated).
+  assert.match(screensReadme, /\bUNVERIFIED\b/i, "the screens README must mark the captures unverified");
+  assert.match(screensReadme, /\bSTALE\b/i, "the screens README must mark the captures stale for upload");
+  assert.match(screensReadme, /2026-12-20/, "the audit banner must stay dated");
+  assert.match(screensReadme, /authenticated/i, "the banner must require an authenticated re-capture");
+  assert.match(screensReadme, /local-only|not part of the clone/i, "the README must say the screenshots are local-only");
+
+  const problems = [
+    [GUIDE, read(GUIDE)],
+    [LISTINGS, read(LISTINGS)],
+    [CHECKLIST, read(CHECKLIST)],
+  ].flatMap(([name, text]) => screenshotReadinessProblems(name, text));
+  assert.deepEqual(problems, [], problems.join("\n"));
+
+  // The recapture requirement is stated, not implied.
+  assert.match(read(CHECKLIST), SCREENSHOT_RECAPTURE_MARKER, `${CHECKLIST}: no authenticated re-capture marker`);
+
+  // Negative fixture: the old "upload these high-res shots" shape is rejected.
+  const stale =
+    "- **Phone Screenshots**: Upload screenshots from `client-handover/screens/01-customer-app-new/` (29 high-res).";
+  assert.ok(
+    screenshotReadinessProblems("fixture.md", stale).length >= 2,
+    "an unmarked upload instruction with a high-res claim must fail",
+  );
+  assert.deepEqual(
+    screenshotReadinessProblems(
+      "fixture.md",
+      "- **Phone Screenshots**: `[NEEDS: authenticated re-capture]` Do NOT upload the old PNGs.",
+    ),
+    [],
+    "a marked re-capture note passes",
+  );
+});
+
+/**
+ * W28-R7-F2: the store art in client-handover/store-assets is generic
+ * placeholder art (the Customer and Partner 512/1024 icons are byte-identical),
+ * yet the guide ticked icons/feature graphics as generated. Real brand art is
+ * an owner decision; until it exists the docs must say placeholder + needs-real.
+ */
+const BRAND_ART_NEEDS =
+  /\[NEEDS:[^\]]*(?:owner-approved|brand)[^\]]*(?:icons?|feature graphics?)/i;
+
+function iconReadinessProblems(guideText, listingsText) {
+  const problems = [];
+  guideText.split(/\r?\n/).forEach((line, index) => {
+    if (!/(?:app )?icons?|feature graphics?/i.test(line)) return;
+    if (/^\s*[-*]\s*\[x\]/i.test(line)) {
+      problems.push(
+        `STORE_SUBMISSION_GUIDE.md:${index + 1} ticks icons/feature graphics as done while the art is a placeholder: ${line.trim().slice(0, 140)}`,
+      );
+    }
+  });
+  if (!BRAND_ART_NEEDS.test(guideText.replace(/\s+/g, " "))) {
+    problems.push("STORE_SUBMISSION_GUIDE.md does not mark real brand icons/feature graphics as needed");
+  }
+  const listingsFlat = listingsText.replace(/\s+/g, " ");
+  if (!/placeholder/i.test(listingsFlat)) {
+    problems.push("STORE_LISTINGS_DRAFT.md does not say the current store art is a placeholder");
+  }
+  if (!BRAND_ART_NEEDS.test(listingsFlat)) {
+    problems.push("STORE_LISTINGS_DRAFT.md does not carry the same brand-art [NEEDS] status");
+  }
+  return problems;
+}
+
+test("store icons and feature graphics are marked placeholder + needs-real, never ticked as generated", () => {
+  const guide = read(GUIDE);
+  const listings = read(LISTINGS);
+  assert.deepEqual(iconReadinessProblems(guide, listings), [], iconReadinessProblems(guide, listings).join("\n"));
+
+  // The placeholder files are kept (never deleted by the guard) and are
+  // byte-identical between apps, which is what makes them placeholders.
+  const assets = path.join(ROOT, "client-handover", "store-assets");
+  for (const name of [
+    "customer-icon-512x512.png",
+    "partner-icon-512x512.png",
+    "customer-feature-graphic-1024x500.png",
+    "partner-feature-graphic-1024x500.png",
+  ]) {
+    assert.ok(fs.existsSync(path.join(assets, name)), `placeholder asset ${name} must stay in place`);
+  }
+
+  // Negative fixture: the old ticked line is rejected.
+  const staleGuide =
+    "- [x] Store App Icons (512x512 RGBA for Play, 1024x1024 source artwork) and Feature Graphics (1024x500) generated.";
+  assert.ok(iconReadinessProblems(staleGuide, listings).length > 0, "a ticked icon/feature-graphic item must fail");
+});
+
+/**
+ * W28-R7-F3: screenshots, capture reports and release binaries are local
+ * evidence, never source. They were tracked once; the policy is now that they
+ * stay out of git (the READMEs remain tracked). This check is fail-closed: if
+ * `git ls-files` cannot run, the test fails instead of assuming a clean tree.
+ * The fixtures exercise the classifier without git, and nothing here requires
+ * the untracked local files to exist on disk.
+ */
+const LOCAL_ONLY_TRACKED_PATTERNS = [
+  [/^client-handover\/screens\/.+\.(?:png|jpe?g)$/i, "screenshot image"],
+  [/^client-handover\/screens\/capture-[^/]+\.json$/i, "capture report JSON"],
+  [/^client-handover\/release-builds\/(?:.+\/)?[^/]+\.(?:apk|aab)$/i, "release binary"],
+];
+
+function trackedLocalOnlyProblems(files) {
+  const problems = [];
+  for (const file of files) {
+    const normalized = file.replace(/\\/g, "/");
+    for (const [pattern, label] of LOCAL_ONLY_TRACKED_PATTERNS) {
+      if (pattern.test(normalized)) problems.push(`${normalized} is a tracked ${label}; it must stay local-only`);
+    }
+  }
+  return problems;
+}
+
+function gitTrackedFiles() {
+  try {
+    const output = execFileSync("git", ["ls-files", "-z"], {
+      cwd: ROOT,
+      encoding: "utf8",
+      maxBuffer: 64 * 1024 * 1024,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    return output.split("\0").filter(Boolean);
+  } catch (error) {
+    // Fail closed: no git means no proof that binaries/screenshots stay out.
+    assert.fail(`git ls-files failed in ${ROOT}; cannot prove local-only assets are untracked: ${error.message}`);
+  }
+}
+
+test("screenshots, capture reports and release binaries are local-only in git", () => {
+  const tracked = gitTrackedFiles();
+  assert.ok(
+    tracked.map((file) => file.replace(/\\/g, "/")).includes("client-handover/screens/README.md"),
+    "the screens README must stay tracked",
+  );
+  assert.ok(
+    tracked.some((file) => /^client-handover\/release-builds\/.+\/README\.md$/.test(file.replace(/\\/g, "/"))),
+    "the dated release-builds READMEs must stay tracked",
+  );
+  const problems = trackedLocalOnlyProblems(tracked);
+  assert.deepEqual(problems, [], problems.join("\n"));
+
+  // The ignore policy stays coherent: screens ignored except the README.
+  const ignore = read(".gitignore");
+  assert.match(ignore, /^client-handover\/screens\/\*$/m, ".gitignore must ignore the screenshots");
+  assert.match(
+    ignore,
+    /^!client-handover\/screens\/README\.md$/m,
+    ".gitignore must re-include the screens README",
+  );
+
+  // Docs say the assets are local-only, not part of a clone.
+  assert.match(read(SCREENS_README), /local-only|not part of the clone/i);
+  assert.match(read(CHECKLIST), /local-only/i);
+
+  // Regression fixtures (no git, no files on disk): each tracked asset fails.
+  assert.equal(trackedLocalOnlyProblems(["client-handover/screens/01-customer-app-new/02-home.png"]).length, 1);
+  assert.equal(trackedLocalOnlyProblems(["client-handover/screens/capture-customer-report.json"]).length, 1);
+  assert.equal(trackedLocalOnlyProblems(["client-handover/release-builds/2026-12-17/burgonomics-partner-ANDROID-PRODUCTION-v1.0.1-code3.aab"]).length, 1);
+  // READMEs are allowed to stay tracked.
+  assert.deepEqual(
+    trackedLocalOnlyProblems([
+      "client-handover/screens/README.md",
+      "client-handover/release-builds/2026-12-17/README.md",
+    ]),
+    [],
+  );
 });
