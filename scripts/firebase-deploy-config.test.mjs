@@ -6194,6 +6194,24 @@ function orderStatusSchemaProblems(schemaText, vocabulary) {
   return problems;
 }
 
+/** §1 of order_flow.md must name the fulfillment forks and defer to the schema. */
+function orderFlowVocabularyProblems(text) {
+  const start = text.indexOf("## 1.");
+  const end = start === -1 ? -1 : text.indexOf("\n## 2.", start);
+  const section = start === -1 ? "" : text.slice(start, end === -1 ? undefined : end);
+  if (!section) return ["references/order_flow.md §1 state machine is missing"];
+  const problems = [];
+  if (!/references\/firestore_schema\.md/.test(section)) {
+    problems.push("references/order_flow.md §1 must point at references/firestore_schema.md for the full Order.status vocabulary");
+  }
+  for (const code of ["PICKED_UP", "COMPLETED"]) {
+    if (!section.includes(code)) {
+      problems.push(`references/order_flow.md §1 omits the persisted ${code} status literal`);
+    }
+  }
+  return problems;
+}
+
 test("Order.status documents the persisted DeliveryStatusMeta vocabulary from orderStatus.ts", () => {
   const schema = readFileSync(path.join(ROOT, "references/firestore_schema.md"), "utf8");
   const vocabulary = orderStatusVocabulary(ROOT);
@@ -6221,6 +6239,21 @@ test("Order.status documents the persisted DeliveryStatusMeta vocabulary from or
     ["cancelled", "completed", "failed", "in_progress", "unknown", "upcoming"],
   );
   assert.deepEqual(orderStatusSchemaProblems(schema, vocabulary), []);
+
+  // R7 item 6: order_flow.md's "written literals" paragraph omitted the
+  // takeaway PICKED_UP and dine-in COMPLETED forks orderStatus.ts persists.
+  const orderFlow = readFileSync(path.join(ROOT, "references/order_flow.md"), "utf8");
+  assert.deepEqual(orderFlowVocabularyProblems(orderFlow), []);
+  const staleOrderFlow = [
+    "## 1. Order State Machine",
+    "These are the written literals from orderStatus.ts (PLACED/CONFIRMED/PREPARING/",
+    "READY_FOR_PICKUP/OUT_FOR_DELIVERY/DELIVERED/CANCELLED, plus the dine-in READY_TO_SERVE fork).",
+    "## 2. Next",
+  ].join("\n");
+  assert.ok(
+    orderFlowVocabularyProblems(staleOrderFlow).length >= 2,
+    "the old omission of PICKED_UP/COMPLETED and the schema pointer must fail",
+  );
 });
 
 test("REGRESSION: the retired lowercase Order.status union and missing/unknown codes fail", () => {
@@ -6486,5 +6519,376 @@ test("accepted-residuals §18 narrows TTL to rate_limits and petpooja_webhook_re
   assert.ok(
     residualTtlProblems(missingRateLimits).some((p) => /rate_limits/.test(p)),
     residualTtlProblems(missingRateLimits).join("\n"),
+  );
+});
+
+// --- Wave 36 R4: TTL posture in PRODUCTION_LAUNCH_INPUTS.md -----------------
+
+/**
+ * R4-P3-1: PRODUCTION_LAUNCH_INPUTS.md repeated accepted-residuals' retired
+ * blanket "no TTL policies anywhere" line while §11/§18 and firestore_schema
+ * record TTL enabled on rate_limits and petpooja_webhook_replays. The DR
+ * snapshot must state the narrowed truth: TTL only on those two collections,
+ * none on the audit/snapshot/quote collections.
+ */
+function launchInputsTtlProblems(text) {
+  const problems = [];
+  if (/no\s+TTL\s+policies/i.test(text)) {
+    problems.push(
+      "PRODUCTION_LAUNCH_INPUTS.md claims 'no TTL policies' although TTL is enabled on rate_limits and petpooja_webhook_replays",
+    );
+  }
+  if (
+    !/TTL\s+is\s+enabled\s+only\s+on[\s\S]{0,160}?rate_limits[\s\S]{0,80}?petpooja_webhook_replays/i.test(text)
+  ) {
+    problems.push(
+      "PRODUCTION_LAUNCH_INPUTS.md must state Firestore TTL is enabled only on rate_limits and petpooja_webhook_replays",
+    );
+  }
+  if (!/no\s+TTL\s+on\s+(?:the\s+)?audit\/snapshot\/quote/i.test(text)) {
+    problems.push(
+      "PRODUCTION_LAUNCH_INPUTS.md must state there is no TTL on the audit/snapshot/quote collections",
+    );
+  }
+  return problems;
+}
+
+test("PRODUCTION_LAUNCH_INPUTS.md narrows TTL to rate_limits and petpooja_webhook_replays, never blanket no-TTL", () => {
+  const text = readFileSync(path.join(ROOT, "PRODUCTION_LAUNCH_INPUTS.md"), "utf8");
+  assert.deepEqual(launchInputsTtlProblems(text), []);
+  assert.match(text, /Firestore TTL is enabled only on `rate_limits` and `petpooja_webhook_replays`/);
+  assert.match(text, /no TTL on the audit\/snapshot\/quote collections/);
+
+  // Negative fixture: the old blanket line must fail every check.
+  const stale = text.replace(
+    /No export jobs to Cloud Storage; Firestore TTL is enabled only on[\s\S]*?audit\/snapshot\/quote collections\./,
+    "No export jobs to Cloud Storage, no TTL policies anywhere.",
+  );
+  assert.notEqual(stale, text, "fixture must restore the old blanket no-TTL line");
+  const staleProblems = launchInputsTtlProblems(stale);
+  assert.ok(staleProblems.some((p) => /no TTL policies/.test(p)), staleProblems.join("\n"));
+  assert.ok(staleProblems.some((p) => /rate_limits/.test(p)), staleProblems.join("\n"));
+  assert.ok(staleProblems.some((p) => /audit\/snapshot\/quote/.test(p)), staleProblems.join("\n"));
+});
+
+// --- Wave 36 R4: backend_upgrade_spec status transitions use shipped meta ---
+
+/**
+ * R4-P3-2: backend_upgrade_spec.md documented `status.kind =
+ * "out_for_delivery"` / `"delivered"` for provider webhooks, values outside
+ * DeliveryStatusMeta. STARTED_DELIVERY writes status.code = "OUT_FOR_DELIVERY"
+ * with kind "in_progress"; DELIVERED writes status.code = "DELIVERED" with
+ * kind "completed" and terminal: true (orderStatus.ts / dispatch.webhooks.ts).
+ */
+function backendSpecStatusProblems(name, text, vocabulary) {
+  const problems = [];
+  let kindAssignments = 0;
+  let codeAssignments = 0;
+  const lines = text.split(/\r?\n/);
+  lines.forEach((line, index) => {
+    for (const match of line.matchAll(/status\.kind\s*=\s*["']([a-z_]+)["']/g)) {
+      kindAssignments += 1;
+      if (!vocabulary.kinds.has(match[1])) {
+        problems.push(
+          `${name}:${index + 1} status.kind = "${match[1]}" is outside the shipped DeliveryStatusMeta kind union`,
+        );
+      }
+    }
+    for (const match of line.matchAll(/status\.code\s*=\s*["']([A-Z][A-Z0-9_]*)["']/g)) {
+      codeAssignments += 1;
+      if (!vocabulary.codes.has(match[1])) {
+        problems.push(
+          `${name}:${index + 1} status.code = "${match[1]}" is outside the shipped Order.status code vocabulary`,
+        );
+      }
+    }
+  });
+  if (kindAssignments === 0 || codeAssignments === 0) {
+    problems.push(
+      `${name}: provider webhook status transitions must document status.code/status.kind assignments (vacuous guard)`,
+    );
+  }
+  const startedLine = lines.find((line) => /`?STARTED_DELIVERY`?/.test(line) && /status\./.test(line));
+  if (
+    !startedLine ||
+    !/status\.code\s*=\s*["']OUT_FOR_DELIVERY["']/.test(startedLine) ||
+    !/status\.kind\s*=\s*["']in_progress["']/.test(startedLine)
+  ) {
+    problems.push(
+      `${name}: STARTED_DELIVERY must set status.code = "OUT_FOR_DELIVERY" with status.kind = "in_progress"`,
+    );
+  }
+  const deliveredLine = lines.find((line) => /`?DELIVERED`?\s*(?:→|->)/.test(line) && /status\./.test(line));
+  if (
+    !deliveredLine ||
+    !/status\.code\s*=\s*["']DELIVERED["']/.test(deliveredLine) ||
+    !/status\.kind\s*=\s*["']completed["']/.test(deliveredLine) ||
+    !/terminal\s*[:=]\s*true/.test(deliveredLine)
+  ) {
+    problems.push(
+      `${name}: DELIVERED must set status.code = "DELIVERED" with status.kind = "completed" and terminal: true`,
+    );
+  }
+  return problems;
+}
+
+test("backend_upgrade_spec provider webhook transitions use shipped Order.status code/kind values", () => {
+  const name = "references/backend_upgrade_spec.md";
+  const text = readFileSync(path.join(ROOT, name), "utf8");
+  const vocabulary = orderStatusVocabulary(ROOT);
+  assert.deepEqual(backendSpecStatusProblems(name, text, vocabulary), []);
+
+  const stale = text
+    .replace(
+      '`STARTED_DELIVERY` → Sets `status.code = "OUT_FOR_DELIVERY"` with `status.kind = "in_progress"`.',
+      '`STARTED_DELIVERY` → Sets `status.kind = "out_for_delivery"`.',
+    )
+    .replace(
+      '`DELIVERED` → Sets `status.code = "DELIVERED"` with `status.kind = "completed"` and `terminal: true`.',
+      '`DELIVERED` → Sets `status.kind = "delivered"`.',
+    );
+  assert.notEqual(stale, text, "fixture must restore the old invalid status.kind lines");
+  const staleProblems = backendSpecStatusProblems(name, stale, vocabulary);
+  assert.ok(staleProblems.some((p) => /out_for_delivery/.test(p)), staleProblems.join("\n"));
+  assert.ok(staleProblems.some((p) => /"delivered"/.test(p)), staleProblems.join("\n"));
+  assert.ok(staleProblems.some((p) => /STARTED_DELIVERY must set/.test(p)), staleProblems.join("\n"));
+});
+
+// --- Wave 36 R7: Order.dispatchStatus documents the full DispatchStatus union -
+
+const DISPATCH_TYPES_SOURCE = "functions/src/modules/dispatch/types.ts";
+
+function dispatchStatusMembers(root) {
+  const source = readFileSync(path.join(root, DISPATCH_TYPES_SOURCE), "utf8");
+  const decl = /export\s+type\s+DispatchStatus\s*=([\s\S]*?);/.exec(source)?.[1] ?? "";
+  const cleaned = decl.replace(/\/\/[^\n]*/g, "");
+  return new Set([...cleaned.matchAll(/["']([a-z_]+)["']/g)].map((match) => match[1]));
+}
+
+function dispatchStatusSchemaProblems(schemaText, members) {
+  const line = schemaText.split(/\r?\n/).find((entry) => /^\s*dispatchStatus\?\s*:/.test(entry));
+  if (!line) return ["Order.dispatchStatus schema line is missing"];
+  const problems = [];
+  const unionText = line.replace(/\/\/.*$/, "");
+  const documented = new Set([...unionText.matchAll(/["']([a-z_]+)["']/g)].map((match) => match[1]));
+  for (const member of members) {
+    if (!documented.has(member)) problems.push(`Order.dispatchStatus is missing ${member}`);
+  }
+  for (const member of documented) {
+    if (!members.has(member)) problems.push(`Order.dispatchStatus documents unknown ${member}`);
+  }
+  if (documented.size === 0) problems.push("Order.dispatchStatus documents no union members (vacuous guard)");
+  return problems;
+}
+
+test("Order.dispatchStatus documents the exact seven-member DispatchStatus union from dispatch/types.ts", () => {
+  const schema = readFileSync(path.join(ROOT, "references/firestore_schema.md"), "utf8");
+  const members = dispatchStatusMembers(ROOT);
+  assert.deepEqual(
+    [...members].sort(),
+    [
+      "cancelled_by_store",
+      "dispatch_failed",
+      "dispatch_pending",
+      "dispatched",
+      "manual_pending",
+      "needs_reconciliation",
+      "needs_review",
+    ],
+  );
+  assert.deepEqual(dispatchStatusSchemaProblems(schema, members), []);
+
+  // Negative fixture: a newly documented member missing must fail.
+  const missing = schema.replace(" | 'needs_reconciliation' | 'needs_review';", " | 'needs_review';");
+  assert.notEqual(missing, schema, "fixture must drop needs_reconciliation from the dispatchStatus union");
+  const missingProblems = dispatchStatusSchemaProblems(missing, members);
+  assert.ok(
+    missingProblems.some((p) => /missing needs_reconciliation/.test(p)),
+    missingProblems.join("\n"),
+  );
+
+  // Negative fixture: a member not in dispatch/types.ts must fail.
+  const extra = schema.replace(
+    "'needs_reconciliation' | 'needs_review';",
+    "'needs_reconciliation' | 'needs_review' | 'rider_cancelled';",
+  );
+  assert.notEqual(extra, schema, "fixture must add an unknown dispatchStatus member");
+  assert.ok(
+    dispatchStatusSchemaProblems(extra, members).some((p) => /unknown rider_cancelled/.test(p)),
+    dispatchStatusSchemaProblems(extra, members).join("\n"),
+  );
+});
+
+// --- Wave 36 R4: R18 dated historical banner and resolved partner assetlinks -
+
+const R18_DOC = "R18-ios-release-preparation.md";
+const R18_BANNER = />\s*\*\*Historical record \(2026-10-23; reconciled 2026-12-20\):\*\*/i;
+const R18_PARTNER_MISSING_CLAIMS = [
+  /Partner site publishes no/i,
+  /partner publish dir has no[\s\S]{0,80}?assetlinks\.json/i,
+  /\bpartner\b[^\n]{0,80}\bhas no\b[^\n]{0,80}\bassetlinks\.json/i,
+  /\bpartner Android App Links cannot verify\b/i,
+];
+
+function r18HistoricalProblems(text) {
+  const problems = [];
+  const head = text.slice(0, 1200);
+  if (!R18_BANNER.test(head)) {
+    problems.push(
+      `${R18_DOC}: must open with the dated historical/reconciled banner 'Historical record (2026-10-23; reconciled 2026-12-20)'`,
+    );
+  }
+  if (!/PRODUCTION_RUNBOOK\.md/.test(head) || !/STORE_SUBMISSION_GUIDE\.md/.test(head)) {
+    problems.push(`${R18_DOC}: banner must name PRODUCTION_RUNBOOK.md and STORE_SUBMISSION_GUIDE.md as current truth`);
+  }
+  if (!/assetlinks\.json/i.test(head) || !/\bnow\b|\bships?\b/i.test(head)) {
+    problems.push(`${R18_DOC}: banner must state that partner assetlinks.json now ships`);
+  }
+  for (const pattern of R18_PARTNER_MISSING_CLAIMS) {
+    const match = pattern.exec(text);
+    if (match) {
+      problems.push(
+        `${R18_DOC}: present-tense claim that the partner lacks assetlinks.json: "${match[0].slice(0, 100)}"`,
+      );
+    }
+  }
+  return problems;
+}
+
+test("R18 is banner-marked historical and no longer claims the partner lacks assetlinks.json", () => {
+  const text = readFileSync(path.join(ROOT, R18_DOC), "utf8");
+  assert.deepEqual(r18HistoricalProblems(text), []);
+
+  const finding7 = text.split(/\r?\n/).find((line) => /^\|\s*7\s*\|/.test(line)) ?? "";
+  assert.match(finding7, /RESOLVED/, "finding 7 must be marked RESOLVED");
+  assert.match(finding7, /assetlinks\.json/, "finding 7 must name the shipped partner assetlinks.json");
+  assert.doesNotMatch(finding7, /publishes no|Reported only/i, "finding 7 must not keep the old no-assetlinks verdict");
+
+  const item5 = text.indexOf("5. **Partner `assetlinks.json`**");
+  assert.notEqual(item5, -1, "§5 item 5 (partner assetlinks) must remain present and marked resolved");
+  const item5End = text.indexOf("\n## ", item5);
+  const item5Text = text.slice(item5, item5End === -1 ? undefined : item5End);
+  assert.match(item5Text, /RESOLVED/i, "§5 item 5 must be marked RESOLVED");
+  assert.match(item5Text, /assetlinks\.json/, "§5 item 5 must name the shipped partner assetlinks.json");
+  assert.doesNotMatch(item5Text, /\bhas no\b|cannot verify/i, "§5 item 5 must not keep the old partner-missing claim");
+
+  // Negative fixture: the old unbannered claims fail both banner and claim checks.
+  const stale = [
+    "# R18 — iOS Release Preparation (credential-free source repairs)",
+    "",
+    "| 7 | Partner site publishes no `assetlinks.json` | **PROVEN defect, out of ownership** | Reported only, not touched |",
+    "",
+    "5. **Partner `assetlinks.json`** — the partner publish dir has no",
+    "   `assetlinks.json` at all, so partner Android App Links cannot verify. Out of",
+    "   this lane's ownership; recorded as finding 7.",
+  ].join("\n");
+  const staleProblems = r18HistoricalProblems(stale);
+  assert.ok(
+    staleProblems.some((p) => /dated historical\/reconciled banner/.test(p)),
+    staleProblems.join("\n"),
+  );
+  assert.ok(
+    staleProblems.some((p) => /present-tense claim/.test(p)),
+    staleProblems.join("\n"),
+  );
+});
+
+// --- Wave 36 R4: root docs use cap:sync:android for the Partner release path -
+
+/**
+ * R4-P3-4: Partner's Android release procedure must run
+ * `npm run cap:sync:android` (rebuilds the mobile bundle and runs the Android
+ * preflight before syncing), never bare `npx cap sync android`.
+ * Customer blocks may use the equivalent pair or their own
+ * `npm run cap:sync:android`; prose warnings are allowed.
+ */
+function partnerBareCapSyncProblems(name, text) {
+  const problems = [];
+  const lines = text.split(/\r?\n/);
+  let inFence = false;
+  let fenceApp = null;
+  lines.forEach((line, index) => {
+    if (/^\s{0,3}(?:`{3,}|~{3,})/.test(line)) {
+      inFence = !inFence;
+      fenceApp = null;
+      return;
+    }
+    if (inFence) {
+      const mentionsCustomer = /\b(?:Customer(?: App)?|burgonomics-foundation-core)\b/i.test(line);
+      const mentionsPartner = /\b(?:Partner(?: POS)? App|burgonomics-partner)\b/i.test(line);
+      if (mentionsCustomer && !mentionsPartner) fenceApp = "customer";
+      if (mentionsPartner && !mentionsCustomer) fenceApp = "partner";
+      if (/\bnpx\s+cap\s+sync\s+android\b/.test(line) && fenceApp === "partner") {
+        problems.push(
+          `${name}:${index + 1} Partner release instruction runs bare npx cap sync android; use npm run cap:sync:android (rebuilds mobile + Android preflight)`,
+        );
+      }
+      return;
+    }
+    if (
+      /\bnpx\s+cap\s+sync\s+android\b/.test(line) &&
+      /\bPartner\b/i.test(line) &&
+      !/\b(?:never|do not|don't|must not|should not|avoid|instead of|warning|not)\b/i.test(line)
+    ) {
+      problems.push(
+        `${name}:${index + 1} prose instructs a bare npx cap sync android for the Partner: ${line.trim().slice(0, 160)}`,
+      );
+    }
+  });
+  return problems;
+}
+
+test("shipped root docs never instruct a bare npx cap sync android for the Partner release path", () => {
+  const docs = shippedMarkdown(ROOT).filter((rel) => !rel.includes("/"));
+  for (const required of ["RELEASE_AND_INTEGRATION_GUIDE.md", "STORE_SUBMISSION_GUIDE.md"]) {
+    assert.ok(docs.includes(required), `${required} must be in the scanned root-doc set`);
+  }
+  const problems = docs.flatMap((rel) =>
+    partnerBareCapSyncProblems(rel, readFileSync(path.join(ROOT, rel), "utf8")),
+  );
+  assert.deepEqual(problems, [], problems.join("\n"));
+
+  for (const rel of ["RELEASE_AND_INTEGRATION_GUIDE.md", "STORE_SUBMISSION_GUIDE.md"]) {
+    const text = readFileSync(path.join(ROOT, rel), "utf8");
+    const partnerAt = text.indexOf("cd ../../burgonomics-partner");
+    assert.notEqual(partnerAt, -1, `${rel}: Partner Android release block is missing`);
+    const block = text.slice(partnerAt, partnerAt + 260);
+    assert.match(block, /^cd \.\.\/\.\.\/burgonomics-partner\s*\nnpm run cap:sync:android\b/, rel);
+    assert.match(
+      block,
+      /npm run cap:sync:android[\s\S]{0,80}?\bcd android\b[\s\S]{0,40}?\.\/gradlew bundleRelease/,
+      `${rel}: Partner block must run cap:sync:android, cd android, ./gradlew bundleRelease in order`,
+    );
+    assert.doesNotMatch(
+      block,
+      /\bnpx\s+cap\s+sync\s+android\b/,
+      `${rel}: Partner block must not run bare cap sync android`,
+    );
+  }
+
+  // Negative fixture: the old build:mobile + bare cap sync android procedure fails.
+  const stale = [
+    "```powershell",
+    "# 2. Partner POS App (.aab)",
+    "cd ../../burgonomics-partner",
+    "npm run build:mobile",
+    "npx cap sync android",
+    "cd android",
+    "./gradlew bundleRelease",
+    "```",
+  ].join("\n");
+  const staleProblems = partnerBareCapSyncProblems("fixture.md", stale);
+  assert.ok(
+    staleProblems.some((p) => /bare npx cap sync android/.test(p)),
+    staleProblems.join("\n"),
+  );
+
+  // Prose warning is legal.
+  assert.deepEqual(
+    partnerBareCapSyncProblems(
+      "fixture.md",
+      "Never run `npx cap sync android` directly for the Partner; use `npm run cap:sync:android` instead.",
+    ),
+    [],
   );
 });

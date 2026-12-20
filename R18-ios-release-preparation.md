@@ -1,5 +1,14 @@
 # R18 — iOS Release Preparation (credential-free source repairs)
 
+> **Historical record (2026-10-23; reconciled 2026-12-20):** this is a dated
+> repair log of the 2026-10-23 lane, not current verification or a current
+> release procedure. Current truth: `PRODUCTION_RUNBOOK.md` and
+> `STORE_SUBMISSION_GUIDE.md`. Partner Android App Links now ship:
+> `burgonomics-partner/public/.well-known/assetlinks.json` exists and pins the
+> partner release certificate fingerprint (enforced by the partner repo guards
+> and the root release-cert/hosting guards), so finding 7 and §5 item 5 below are
+> **RESOLVED**; the original 2026-10-23 text is retained as history.
+
 **Scope:** root `firebase.json` hosting `ignore`/`headers`; NEW
 `scripts/validate-mobile-hosting.cjs` (+ NEW hermetic test); customer
 `burgonomics-foundation-core/scripts/patch-ios-spm.js`,
@@ -19,7 +28,7 @@ network, no build, no package install, no commit, no push.**
 | 4 | `patch-ios-spm.js` step 10 rewrote `AppDelegate.swift`, dropping `lastURL` | **PROVEN regression** | Removed; canonical `ApplicationDelegateProxy` delegation restored |
 | 5 | `patch-ios-spm.js` downgrades `capacitor-swift-pm` 8.5.2 → 8.5.0 | **Unsafe downgrade, but removal is BLOCKED** | Documented in-script + here. Retained, not deleted |
 | 6 | `mac-build.sh` never ran the patch step, so `cap sync` left an unresolvable SPM graph | **PROVEN misalignment** | Patch step inserted after `cap sync ios` |
-| 7 | Partner site publishes no `assetlinks.json` | **PROVEN defect, out of ownership** | Reported only, not touched |
+| 7 | Partner site published no `assetlinks.json` (2026-10-23) | **RESOLVED (reconciled 2026-12-20)** | `burgonomics-partner/public/.well-known/assetlinks.json` now ships and pins the partner release certificate fingerprint; enforced by partner/root guards |
 
 **Still BLOCKED:** unsigned iOS builds, and the whole iOS runtime
 (compile / archive / device). Nothing in this lane produced an `.ipa`, and
@@ -390,9 +399,12 @@ host (timestamps `2026-10-13 19:23`), not by this lane.
    without release signing, so a debug build will not verify).
 4. **Mac + package resolution** — the SPM pin in finding 4b can only be
    re-validated on a Mac with Xcode. It must not be changed blind.
-5. **Partner `assetlinks.json`** — the partner publish dir has no
-   `assetlinks.json` at all, so partner Android App Links cannot verify. Out of
-   this lane's ownership; recorded as finding 7.
+5. **Partner `assetlinks.json`** — RESOLVED (2026-10-23 record; reconciled
+   2026-12-20). The partner publish dir now ships
+   `burgonomics-partner/public/.well-known/assetlinks.json`, pinned to the
+   partner release certificate fingerprint (enforced by the partner repo guards
+   and root release-cert/hosting guards), so partner Android App Links verify.
+   Finding 7 is resolved.
 
 ## Files changed
 

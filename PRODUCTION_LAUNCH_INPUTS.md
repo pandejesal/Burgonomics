@@ -172,7 +172,7 @@ on the evening of 2026-12-04.
 - Both projects: PITR enabled (7-day retention), daily backup schedule (7-day
   retention, 7 READY snapshots each), delete protection enabled, single
   region `asia-south1`.
-- No export jobs to Cloud Storage, no TTL policies anywhere.
+- No export jobs to Cloud Storage; Firestore TTL is enabled only on `rate_limits` and `petpooja_webhook_replays` (accepted-residuals §11/§18), with no TTL on the audit/snapshot/quote collections.
 - Unbounded-growth evidence in staging: `dev_error_snapshots` 3106 (oldest
   2026-10-15), `admin_audit_logs` 1964, `petpooja_sync_logs` 1515,
   `delivery_fee_quotes` 441, notifications subcollections 274.

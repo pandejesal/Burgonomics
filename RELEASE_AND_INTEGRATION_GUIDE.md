@@ -181,15 +181,13 @@ chmod +x mac-build.sh
 ```powershell
 # 1. Customer App (.aab) - run from the workspace root
 cd burgonomics-foundation-core
-npm run build:mobile
-npx cap sync android
+npm run cap:sync:android
 cd android
 ./gradlew bundleRelease
 
 # 2. Partner POS App (.aab)
 cd ../../burgonomics-partner
-npm run build:mobile
-npx cap sync android
+npm run cap:sync:android
 cd android
 ./gradlew bundleRelease
 ```

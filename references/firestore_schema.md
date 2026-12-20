@@ -275,7 +275,7 @@ interface Order {
   // Multi-Provider Delivery Dispatch (Borzo / Shadowfax / restaurant in-house rider)
   dispatchProvider?: 'borzo' | 'shadowfax' | 'porter'; // 'porter' only if re-armed via PORTER_ENABLED="true"
   dispatchOrderId?: string;                            // Provider order id (porterOrderId kept as legacy alias)
-  dispatchStatus?: 'dispatch_pending' | 'dispatched' | 'dispatch_failed' | 'manual_pending' | 'cancelled_by_store'; // exact DispatchStatus union (dispatch/types.ts)
+  dispatchStatus?: 'dispatch_pending' | 'dispatched' | 'dispatch_failed' | 'manual_pending' | 'cancelled_by_store' | 'needs_reconciliation' | 'needs_review'; // exact DispatchStatus union (dispatch/types.ts)
   dispatchType?: string;                               // "manual_branch_terminal" when staff assigns restaurant in-house rider via POST /orders/manualDispatch (never customer pickup)
   deliveryStatus?: 'dispatched' | 'in_transit' | 'delivered' | 'rider_cancelled' | 'needs_review' | 'dispatch_failed'; // free-form in Firestore; historical rows may carry 'quoted' or 'cancelled'
   riderName?: string;

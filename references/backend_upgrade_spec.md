@@ -312,8 +312,8 @@ refund. Razorpay Route transfer/reversal calls are not part of the live path
    - Event updates:
      - `DRIVER_ALLOCATED` → Stores driver name, phone, vehicle number, and live tracking URL.
      - `ARRIVED_AT_PICKUP` → Alerts Partner POS with audio chime ("Rider has arrived at store").
-     - `STARTED_DELIVERY` → Sets `status.kind = "out_for_delivery"`.
-     - `DELIVERED` → Sets `status.kind = "delivered"`.
+     - `STARTED_DELIVERY` → Sets `status.code = "OUT_FOR_DELIVERY"` with `status.kind = "in_progress"`.
+     - `DELIVERED` → Sets `status.code = "DELIVERED"` with `status.kind = "completed"` and `terminal: true`.
 
 4. **Rider Cancellation & No-Show Resilience**:
    - If a provider sends `RIDER_CANCELLED` / `NO_RIDERS_FOUND` (or no provider is serviceable):

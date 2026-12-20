@@ -27,11 +27,12 @@
   [DELIVERED] (terminal)
 
 Takeaway collection reuses [READY_FOR_PICKUP]; the tracking screen shows the real
-order reference. [CANCELLED] is terminal. These are the written literals from
+order reference. [CANCELLED] is terminal. These are the persisted literals from
 `functions/src/modules/orders/orderStatus.ts` (PLACED/CONFIRMED/PREPARING/
 READY_FOR_PICKUP/OUT_FOR_DELIVERY/DELIVERED/CANCELLED, plus the dine-in
-READY_TO_SERVE fork); partner keys such as `accepted`/`ready` are internal inputs,
-not customer-facing state codes.
+READY_TO_SERVE/COMPLETED forks and the takeaway PICKED_UP fork; see
+`references/firestore_schema.md` for the full Order.status vocabulary); partner
+keys such as `accepted`/`ready` are internal inputs, not customer-facing state codes.
 ```
 
 ---

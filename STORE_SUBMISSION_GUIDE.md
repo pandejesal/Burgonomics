@@ -371,8 +371,7 @@ Local equivalent (for diagnosis only; production-signed artifacts should come fr
 ```bash
 # 1. Build Customer App
 cd burgonomics-foundation-core
-npm run build:mobile
-npx cap sync android
+npm run cap:sync:android
 
 # Open in Android Studio or compile via CLI:
 cd android
@@ -380,8 +379,7 @@ cd android
 
 # 2. Build Partner App
 cd ../../burgonomics-partner
-npm run build:mobile
-npx cap sync android
+npm run cap:sync:android
 
 cd android
 ./gradlew bundleRelease
