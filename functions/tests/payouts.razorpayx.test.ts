@@ -185,10 +185,19 @@ import {
   getPayoutStatus,
   payoutErrorResponse,
   runScheduledPayoutsWorker,
+  settlePayoutRecord,
   PayoutError,
 } from "../src/modules/payouts/payoutService";
 import { handleRazorpayXPayoutWebhook } from "../src/modules/payouts/payoutWebhook";
-import { markSettlementPaid, SETTLEMENT_PAYMENTS, SETTLEMENT_STATEMENTS, SETTLEMENT_VERSIONS } from "../src/modules/settlements/settlementService";
+import {
+  markSettlementPaid,
+  resolveSettlementReferenceConflict,
+  settlementReferenceConflictDocId,
+  SETTLEMENT_PAYMENT_REFERENCES,
+  SETTLEMENT_PAYMENTS,
+  SETTLEMENT_STATEMENTS,
+  SETTLEMENT_VERSIONS,
+} from "../src/modules/settlements/settlementService";
 import { settlementMonthBounds } from "../src/modules/settlements/settlementMath";
 
 const OWNER = { uid: "u_owner", role: "brand_owner", email: "owner@burgonomics.in" };
@@ -1007,6 +1016,98 @@ describe("RazorpayX franchise payouts", () => {
     expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_${MONTH}`].activePayoutId).toBeNull();
   });
 
+  it("W34-R5-F1: accepts payout.updated and claims the late UTR on a terminal replay", async () => {
+    enablePayoutsConfig();
+    const stmtId = seedStatement({ netPayablePaise: 90000, outstandingPaise: 90000 });
+    seedBankSecrets({ fundAccountId: "fa_1", razorpayxContactId: "cont_1" });
+    const { transport } = createFakeTransport();
+
+    const initiated = await initiateSettlementPayout({
+      statementId: stmtId,
+      caller: OWNER,
+      transport,
+    });
+    const payoutRecordId = initiated.payout.id;
+    const gwPayoutId = initiated.payout.razorpayPayoutId!;
+
+    const sign = (body: string, secret: string) =>
+      createHmac("sha256", secret).update(body).digest("hex");
+    const deliver = async (eventId: string, event: string, entity: Record<string, any>) => {
+      const body = JSON.stringify({
+        id: eventId,
+        event,
+        payload: { payout: { entity } },
+      });
+      const res = makeMockRes();
+      await handleRazorpayXPayoutWebhook(
+        {
+          headers: {
+            "x-razorpay-signature": sign(body, config.razorpayX.webhookSecret),
+            "x-razorpay-event-id": eventId,
+          },
+          rawBody: Buffer.from(body),
+          body: JSON.parse(body),
+        } as any,
+        res
+      );
+      return res;
+    };
+
+    // The settling event carries no UTR: the gateway payout id is claimed.
+    const settled = await deliver("evt_late_0", "payout.processed", {
+      id: gwPayoutId,
+      amount: 90000,
+      status: "processed",
+      utr: null,
+      reference_id: payoutRecordId,
+    });
+    expect(settled.statusCode).toBe(200);
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${payoutRecordId}`].status).toBe("processed");
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${payoutRecordId}`].utr).toBeNull();
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_${MONTH}`].payments).toHaveLength(1);
+
+    // payout.updated is now a HANDLED event, and its entity carries the real UTR.
+    const late = await deliver("evt_late_1", "payout.updated", {
+      id: gwPayoutId,
+      amount: 90000,
+      status: "processed",
+      utr: "UTR_WEBHOOK_LATE",
+      reference_id: payoutRecordId,
+    });
+    expect(late.statusCode).toBe(200);
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${payoutRecordId}`].utr).toBe("UTR_WEBHOOK_LATE");
+    expect(savedDocs[`${SETTLEMENT_PAYMENT_REFERENCES}/UTR_WEBHOOK_LATE`]).toMatchObject({
+      referenceKey: "UTR_WEBHOOK_LATE",
+      branchId: BRANCH,
+      monthKey: MONTH,
+      payoutId: payoutRecordId,
+    });
+    // Still exactly one ledger credit, and no conflict was raised.
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_${MONTH}`].payments).toHaveLength(1);
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_${MONTH}`].payoutBlocked).toBeUndefined();
+    expect(
+      Object.keys(savedDocs).filter((p) =>
+        p.startsWith("dev_error_snapshots/ops_settlement_reference_conflict_")
+      )
+    ).toHaveLength(0);
+
+    // Another late delivery (new event id, same UTR) is an early no-op.
+    const replay = await deliver("evt_late_2", "payout.updated", {
+      id: gwPayoutId,
+      amount: 90000,
+      status: "processed",
+      utr: "UTR_WEBHOOK_LATE",
+      reference_id: payoutRecordId,
+    });
+    expect(replay.statusCode).toBe(200);
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_${MONTH}`].payments).toHaveLength(1);
+    expect(
+      Object.keys(savedDocs).filter((p) =>
+        p.startsWith("dev_error_snapshots/ops_settlement_reference_conflict_")
+      )
+    ).toHaveLength(0);
+  });
+
   it("keeps scheduled worker disabled by default and executes when explicitly enabled", async () => {
     enablePayoutsConfig({ schedulerEnabled: false });
     seedStatement({ netPayablePaise: 50000, outstandingPaise: 50000 });
@@ -1061,6 +1162,40 @@ describe("RazorpayX franchise payouts", () => {
     expect(indexSrc).toContain('"/settlements/payout/releaseStaleClaim"');
     expect(indexSrc).toContain('"/payouts/webhook"');
     expect(indexSrc).toContain("export const monthlyBranchPayouts = onSchedule(");
+
+    // W34-R6-F3: the resolver is wired with the same brand-only guards as its
+    // settlement siblings, is App Check enrolled, and is validated.
+    expect(indexSrc).toContain('"/settlements/resolveReferenceConflict"');
+    const resolveAt = indexSrc.indexOf('app.post(\n  "/settlements/resolveReferenceConflict"');
+    expect(resolveAt).toBeGreaterThan(-1);
+    const resolveBlock = indexSrc.slice(resolveAt, resolveAt + 700);
+    expect(resolveBlock).toContain("requireAuth");
+    expect(resolveBlock).toContain('requireRole(["brand_owner", "developer"])');
+    expect(resolveBlock).toContain("validateBody(settlementResolveReferenceConflictSchema)");
+    const appCheckStart = indexSrc.indexOf("app.use(\n  [");
+    const appCheckEnd = indexSrc.indexOf("],\n  requireAppCheck", appCheckStart);
+    expect(indexSrc.slice(appCheckStart, appCheckEnd)).toContain(
+      '"/settlements/resolveReferenceConflict"'
+    );
+  });
+
+  it("validates the resolver body: confirm must be true, reason and payoutId required", async () => {
+    const { settlementResolveReferenceConflictSchema } = await import("../src/core/validation");
+    const valid = { payoutId: "payout_1", reason: "reconciled", confirm: true };
+    expect(settlementResolveReferenceConflictSchema.safeParse(valid).success).toBe(true);
+    expect(
+      settlementResolveReferenceConflictSchema.safeParse({ ...valid, confirm: false }).success
+    ).toBe(false);
+    expect(
+      settlementResolveReferenceConflictSchema.safeParse({ payoutId: "payout_1", reason: "reconciled" })
+        .success
+    ).toBe(false);
+    expect(
+      settlementResolveReferenceConflictSchema.safeParse({ ...valid, reason: "" }).success
+    ).toBe(false);
+    expect(
+      settlementResolveReferenceConflictSchema.safeParse({ ...valid, payoutId: "" }).success
+    ).toBe(false);
   });
 
   it("re-checks refunds and corrections inside the claim transaction before writing any payout", async () => {
@@ -1489,5 +1624,263 @@ describe("RazorpayX franchise payouts", () => {
     const ledger = savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_${MONTH}`];
     expect(ledger.activePayoutId).toBeNull();
     expect(ledger.manualRecoveryRequired).toBeUndefined();
+  });
+
+  // -------------------------------------------------------------------
+  // W34-R6-F3: brand-only resolver for a duplicate-payment-reference hold
+  // -------------------------------------------------------------------
+  async function seedDuplicateReferenceHold(): Promise<{ stmtId: string; payoutId: string }> {
+    enablePayoutsConfig();
+    const stmtId = seedStatement({ netPayablePaise: 150000, outstandingPaise: 150000 });
+    seedBankSecrets({ fundAccountId: "fa_1", razorpayxContactId: "cont_1" });
+    const payoutId = "payout_resolve_1";
+    savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_${MONTH}`] = {
+      branchId: BRANCH,
+      monthKey: MONTH,
+      settledNetPaise: 0,
+      payments: [],
+      activePayoutId: payoutId,
+      activePayoutStatus: "processing",
+      payoutIds: [payoutId],
+    };
+    savedDocs[`${SETTLEMENT_PAYMENTS}/${payoutId}`] = {
+      recordType: "payout",
+      id: payoutId,
+      branchId: BRANCH,
+      branchName: "Burgonomics - Surat",
+      monthKey: MONTH,
+      statementId: stmtId,
+      statementVersion: 1,
+      amountPaise: 100000,
+      currency: "INR",
+      mode: "IMPS",
+      purpose: "payout",
+      idempotencyKey: "pyx_resolve_1",
+      attemptNumber: 1,
+      status: "processing",
+      razorpayPayoutId: "pout_resolve_1",
+      utr: null,
+      failureReason: null,
+      beneficiary: { fundAccountId: "fa_1" },
+      sourceAccountNumberLast4: "6905",
+      initiatedBy: OWNER.uid,
+      initiatedByEmail: OWNER.email,
+      claimedAtMs: 1000,
+      updatedAtMs: 1000,
+    };
+    // Somebody else already owns the UTR this payout will report.
+    savedDocs[`${SETTLEMENT_PAYMENT_REFERENCES}/UTR-RESOLVE`] = {
+      referenceKey: "UTR-RESOLVE",
+      reference: "UTR-RESOLVE",
+      branchId: "br_navsari",
+      monthKey: MONTH,
+      statementId: "br_navsari_2026-11_v001",
+      paidAtMs: 1234,
+      settledNetPaise: 50000,
+      recordedBy: "u_other",
+    };
+    // Drives the REAL conflict path: blocked ledger, marker, parked row, alert.
+    await settlePayoutRecord({
+      payoutRecordId: payoutId,
+      razorpayPayoutId: "pout_resolve_1",
+      utr: "UTR-RESOLVE",
+      now: 5000,
+    });
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_${MONTH}`].payoutBlocked).toBe(true);
+    return { stmtId, payoutId };
+  }
+
+  it("resolves a duplicate-reference hold, audits it once, and unblocks mark-paid", async () => {
+    const { stmtId, payoutId } = await seedDuplicateReferenceHold();
+    const DEC_10 = Date.UTC(2026, 11, 10);
+
+    // While blocked, a manual payment is refused.
+    await expect(
+      markSettlementPaid({
+        statementId: stmtId,
+        reference: "UTR-MANUAL-AFTER",
+        paidOn: "2026-12-10",
+        caller: OWNER,
+        now: DEC_10,
+      })
+    ).rejects.toMatchObject({ code: "SETTLEMENT_PAYOUT_REVIEW_REQUIRED", statusCode: 409 });
+
+    const reason = "Bank statement confirms one transfer; Navsari statement regenerated";
+    const resolved = await resolveSettlementReferenceConflict({
+      payoutId,
+      reason,
+      confirm: true,
+      caller: OWNER,
+      now: 6000,
+    });
+    expect(resolved).toMatchObject({
+      resolved: true,
+      alreadyResolved: false,
+      payoutId,
+      branchId: BRANCH,
+      monthKey: MONTH,
+      referenceKey: "UTR-RESOLVE",
+      conflictDocId: settlementReferenceConflictDocId("UTR-RESOLVE", payoutId),
+    });
+
+    const ledger = savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_${MONTH}`];
+    expect(ledger.payoutBlocked).toBeUndefined();
+    expect(ledger.payoutBlockedReason).toBeUndefined();
+    expect(ledger.manualRecoveryRequired).toBeUndefined();
+    expect(savedDocs[`unmatched_payments/${resolved.conflictDocId}`]).toMatchObject({
+      status: "resolved",
+      resolvedPayoutId: payoutId,
+      resolvedByUid: OWNER.uid,
+      resolutionReason: reason,
+    });
+
+    const audits = () =>
+      Object.entries(savedDocs).filter(
+        ([path, data]) =>
+          path.startsWith("admin_audit_logs/") &&
+          (data as any)?.action === "settlement_reference_conflict_resolved"
+      );
+    expect(audits()).toHaveLength(1);
+    expect((audits()[0][1] as any).metadata).toMatchObject({
+      payoutId,
+      referenceKey: "UTR-RESOLVE",
+    });
+
+    // The manual rail works again for the branch-month.
+    const paid = await markSettlementPaid({
+      statementId: stmtId,
+      reference: "UTR-MANUAL-AFTER",
+      paidOn: "2026-12-10",
+      caller: OWNER,
+      now: DEC_10,
+    });
+    expect(paid.reused).toBe(false);
+
+    // Second resolve is an idempotent no-op: no second audit row.
+    const second = await resolveSettlementReferenceConflict({
+      payoutId,
+      reason,
+      confirm: true,
+      caller: OWNER,
+      now: 7000,
+    });
+    expect(second).toMatchObject({ resolved: false, alreadyResolved: true });
+    expect(audits()).toHaveLength(1);
+
+    // A NEW duplicate conflict blocks the branch-month again.
+    savedDocs[`${SETTLEMENT_PAYMENT_REFERENCES}/UTR-RESOLVE-2`] = {
+      referenceKey: "UTR-RESOLVE-2",
+      branchId: "br_navsari",
+      monthKey: MONTH,
+      statementId: "br_navsari_2026-11_v001",
+      paidAtMs: 2222,
+      settledNetPaise: 1000,
+      recordedBy: "u_other",
+    };
+    savedDocs[`${SETTLEMENT_PAYMENTS}/payout_resolve_2`] = {
+      ...savedDocs[`${SETTLEMENT_PAYMENTS}/${payoutId}`],
+      id: "payout_resolve_2",
+      amountPaise: 1000,
+      status: "processing",
+      razorpayPayoutId: "pout_resolve_2",
+      utr: null,
+      referenceConflict: undefined,
+    };
+    await settlePayoutRecord({
+      payoutRecordId: "payout_resolve_2",
+      razorpayPayoutId: "pout_resolve_2",
+      utr: "UTR-RESOLVE-2",
+      now: 8000,
+    });
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_${MONTH}`]).toMatchObject({
+      payoutBlocked: true,
+      payoutBlockedReason: "duplicate_payment_reference",
+    });
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_${MONTH}`].manualRecoveryRequired).toMatchObject({
+      payoutId: "payout_resolve_2",
+    });
+  });
+
+  it("refuses a stale marker (another payout) and a non-brand caller", async () => {
+    const { payoutId } = await seedDuplicateReferenceHold();
+    // A second payout record in the same branch-month: the hold names the first.
+    savedDocs[`${SETTLEMENT_PAYMENTS}/payout_resolve_other`] = {
+      ...savedDocs[`${SETTLEMENT_PAYMENTS}/${payoutId}`],
+      id: "payout_resolve_other",
+    };
+
+    // Unknown payout / missing confirm / empty reason are typed refusals.
+    await expect(
+      resolveSettlementReferenceConflict({
+        payoutId: "payout_does_not_exist",
+        reason: "unknown",
+        confirm: true,
+        caller: OWNER,
+        now: 6000,
+      })
+    ).rejects.toMatchObject({ code: "SETTLEMENT_PAYOUT_NOT_FOUND", statusCode: 404 });
+    await expect(
+      resolveSettlementReferenceConflict({
+        payoutId,
+        reason: "not confirmed",
+        confirm: false,
+        caller: OWNER,
+        now: 6000,
+      })
+    ).rejects.toMatchObject({ code: "SETTLEMENT_RESOLVE_CONFIRM_REQUIRED", statusCode: 400 });
+    await expect(
+      resolveSettlementReferenceConflict({
+        payoutId,
+        reason: "   ",
+        confirm: true,
+        caller: OWNER,
+        now: 6000,
+      })
+    ).rejects.toMatchObject({ code: "SETTLEMENT_RESOLVE_REASON_REQUIRED", statusCode: 400 });
+
+    await expect(
+      resolveSettlementReferenceConflict({
+        payoutId: "payout_resolve_other",
+        reason: "trying to clear the wrong hold",
+        confirm: true,
+        caller: OWNER,
+        now: 6000,
+      })
+    ).rejects.toMatchObject({ code: "SETTLEMENT_REFERENCE_CONFLICT_STALE", statusCode: 409 });
+    // Refused means untouched: the hold still names the real payout.
+    expect(savedDocs[`${SETTLEMENT_PAYMENTS}/${BRANCH}_${MONTH}`].manualRecoveryRequired).toMatchObject({
+      payoutId,
+      reason: "duplicate_payment_reference",
+    });
+
+    await expect(
+      resolveSettlementReferenceConflict({
+        payoutId,
+        reason: "branch owner may not clear a money hold",
+        confirm: true,
+        caller: BRANCH_OWNER,
+        now: 6000,
+      })
+    ).rejects.toMatchObject({ code: "SETTLEMENT_FORBIDDEN", statusCode: 403 });
+  });
+
+  it("refuses a payout while the duplicate hold is open, and proceeds after resolve", async () => {
+    const { stmtId, payoutId } = await seedDuplicateReferenceHold();
+    const { transport } = createFakeTransport();
+
+    await expect(
+      initiateSettlementPayout({ statementId: stmtId, caller: OWNER, transport })
+    ).rejects.toMatchObject({ code: "PAYOUT_REVIEW_REQUIRED", statusCode: 409 });
+
+    await resolveSettlementReferenceConflict({
+      payoutId,
+      reason: "reconciled with the Navsari ledger",
+      confirm: true,
+      caller: OWNER,
+      now: 6000,
+    });
+
+    const initiated = await initiateSettlementPayout({ statementId: stmtId, caller: OWNER, transport });
+    expect(initiated.payout.status).toBe("processing");
   });
 });

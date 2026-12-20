@@ -1,3 +1,4 @@
+import * as crypto from "node:crypto";
 import { FieldPath, FieldValue } from "firebase-admin/firestore";
 import { db } from "../../core/firebase";
 import { captureErrorSnapshot } from "../../core/errors";
@@ -1186,10 +1187,35 @@ export function istDateKey(ms: number): string {
  * different document — or fail — instead of claiming the reference. Percent
  * encoding keeps the key deterministic and collision-free, and the `.`/`..`
  * guard covers the two reserved ids.
+ *
+ * W34-R5-F3: Firestore also reserves every id matching `__.*__` for its own
+ * use, and a perfectly ordinary operator reference such as `__NEFT__` encodes
+ * to itself. Writing it would fail the whole payment transaction with a 500
+ * that no retry can record, so the same `ref` prefix used for `.`/`..` is
+ * applied to that shape too.
  */
 export function settlementReferenceClaimId(referenceKey: string): string {
   const encoded = encodeURIComponent(referenceKey);
-  return encoded === "." || encoded === ".." ? `ref${encoded}` : encoded;
+  return encoded === "." || encoded === ".." || /^__.*__$/.test(encoded)
+    ? `ref${encoded}`
+    : encoded;
+}
+
+/**
+ * W33-R5-F1 / W34-R6-F3: the deterministic `unmatched_payments` row id for a
+ * bank reference that a payout credited twice. Shared by the writer
+ * (`payoutService`) and the admin resolver so both address the same row.
+ */
+export function settlementReferenceConflictDocId(
+  referenceKey: string,
+  payoutId: string
+): string {
+  const digest = crypto
+    .createHash("sha256")
+    .update(`${normalisePaymentReference(referenceKey)}:${payoutId}`)
+    .digest("hex")
+    .slice(0, 24);
+  return `ump_payout_ref_${digest}`;
 }
 
 /**
@@ -1644,6 +1670,261 @@ export async function markSettlementPaid(
     });
   }
   return result;
+}
+
+export interface ResolveReferenceConflictInput {
+  /** The payout record whose bank reference was already claimed elsewhere. */
+  payoutId: string;
+  /** Why the brand considers the duplicate reconciled (kept in the audit row). */
+  reason: string;
+  /** Explicit acknowledgement; must be exactly `true`. */
+  confirm: unknown;
+  caller: CallerShape | null | undefined;
+  now?: number;
+}
+
+export interface ResolveReferenceConflictResult {
+  /** True when THIS call cleared the hold (false on an idempotent replay). */
+  resolved: boolean;
+  /** True when the same hold had already been resolved by an earlier call. */
+  alreadyResolved: boolean;
+  payoutId: string;
+  branchId: string;
+  monthKey: string;
+  referenceKey: string;
+  conflictDocId: string;
+}
+
+/**
+ * W34-R6-F3: brand-only, audited release of a `duplicate_payment_reference`
+ * hold written when a payout credited a branch-month with a bank reference that
+ * another branch-month already owned. The money moved, so the credit stands;
+ * the hold only stops further payouts/manual mark-paid until a human has
+ * reconciled the two ledgers.
+ *
+ * The transaction is compare-and-clear: it reads the ledger fresh and only
+ * clears the marker while it still names THIS payout and reference. A marker
+ * that names another payout (a newer conflict superseded this one) is refused
+ * instead of being wiped, so resolving an old row can never silence a live
+ * duplicate. The conflict row is marked resolved in the same transaction, and
+ * the audit row is written after the commit.
+ */
+export async function resolveSettlementReferenceConflict(
+  input: ResolveReferenceConflictInput
+): Promise<ResolveReferenceConflictResult> {
+  assertBrand(input.caller, "resolve a settlement reference conflict");
+  const caller = input.caller!;
+  const now = typeof input.now === "number" && Number.isFinite(input.now) ? input.now : Date.now();
+  const payoutId = String(input.payoutId || "").trim();
+  if (!payoutId) {
+    throw new SettlementError(
+      "SETTLEMENT_RESOLVE_PAYOUT_REQUIRED",
+      "payoutId is required to resolve a reference conflict",
+      400
+    );
+  }
+  if (input.confirm !== true) {
+    throw new SettlementError(
+      "SETTLEMENT_RESOLVE_CONFIRM_REQUIRED",
+      "Resolving a reference conflict requires confirm: true after reconciling the two ledgers",
+      400
+    );
+  }
+  const reason = String(input.reason || "").trim();
+  if (!reason) {
+    throw new SettlementError(
+      "SETTLEMENT_RESOLVE_REASON_REQUIRED",
+      "A reason is required to resolve a reference conflict",
+      400
+    );
+  }
+  if (reason.length > 500) {
+    throw new SettlementError(
+      "SETTLEMENT_RESOLVE_REASON_REQUIRED",
+      "The resolution reason is too long (max 500 characters)",
+      400
+    );
+  }
+
+  const payoutRef = db.collection(SETTLEMENT_PAYMENTS).doc(payoutId);
+  const outcome = await (db as any).runTransaction(async (tx: any) => {
+    const payoutSnap: any = await tx.get(payoutRef);
+    if (!payoutSnap?.exists) {
+      throw new SettlementError("SETTLEMENT_PAYOUT_NOT_FOUND", `No payout ${payoutId}`, 404);
+    }
+    const payout = payoutSnap.data() as any;
+    if (payout?.recordType !== "payout") {
+      throw new SettlementError("SETTLEMENT_PAYOUT_NOT_FOUND", `No payout ${payoutId}`, 404);
+    }
+    const branchId = String(payout.branchId || "");
+    const monthKey = String(payout.monthKey || "");
+    if (!branchId || !monthKey) {
+      throw new SettlementError(
+        "SETTLEMENT_PAYOUT_CORRUPT",
+        `Payout ${payoutId} does not name a branch-month; refusing to resolve`,
+        409
+      );
+    }
+    const reference = String(payout.utr || payout.razorpayPayoutId || payout.id || "");
+    const referenceKey = normalisePaymentReference(reference);
+    if (!referenceKey) {
+      throw new SettlementError(
+        "SETTLEMENT_PAYOUT_CORRUPT",
+        `Payout ${payoutId} has no bank reference to resolve`,
+        409
+      );
+    }
+    const conflictDocId = settlementReferenceConflictDocId(referenceKey, payoutId);
+    const ledgerRef = db
+      .collection(SETTLEMENT_PAYMENTS)
+      .doc(`${branchId}_${monthKey}`);
+    const conflictRef = db.collection("unmatched_payments").doc(conflictDocId);
+    // ALL READS FIRST.
+    const [ledgerSnap, conflictSnap]: any[] = await Promise.all([
+      tx.get(ledgerRef),
+      tx.get(conflictRef),
+    ]);
+    const ledger = ledgerSnap?.exists ? (ledgerSnap.data() as any) : null;
+    const conflictRow = conflictSnap?.exists ? (conflictSnap.data() as any) : null;
+    const marker =
+      ledger?.manualRecoveryRequired &&
+      typeof ledger.manualRecoveryRequired === "object" &&
+      !Array.isArray(ledger.manualRecoveryRequired)
+        ? (ledger.manualRecoveryRequired as Record<string, any>)
+        : null;
+
+    if (ledger?.payoutBlocked !== true) {
+      // Idempotent replay: this exact conflict row was already resolved.
+      if (
+        String(conflictRow?.status || "") === "resolved" &&
+        String(conflictRow?.resolvedPayoutId || "") === payoutId &&
+        String(conflictRow?.referenceKey || "") === referenceKey
+      ) {
+        return {
+          resolved: false,
+          alreadyResolved: true,
+          payoutId,
+          branchId,
+          monthKey,
+          referenceKey,
+          conflictDocId,
+          marker: null as Record<string, any> | null,
+        };
+      }
+      throw new SettlementError(
+        "SETTLEMENT_REFERENCE_CONFLICT_STALE",
+        `No open reference-conflict hold names payout ${payoutId}; refusing to resolve a stale marker`,
+        409
+      );
+    }
+    if (String(ledger?.payoutBlockedReason || "") !== "duplicate_payment_reference") {
+      throw new SettlementError(
+        "SETTLEMENT_REFERENCE_CONFLICT_STALE",
+        `The hold on ${branchId} / ${monthKey} is for ${String(
+          ledger?.payoutBlockedReason || "an unnamed reason"
+        )}, not a duplicate payment reference`,
+        409
+      );
+    }
+    const markerPayoutId = String(marker?.payoutId || "");
+    if (String(marker?.reason || "") !== "duplicate_payment_reference" || markerPayoutId !== payoutId) {
+      throw new SettlementError(
+        "SETTLEMENT_REFERENCE_CONFLICT_STALE",
+        `The hold on ${branchId} / ${monthKey} names ${
+          markerPayoutId || "no payout"
+        } (${String(marker?.reason || "no reason")}), not payout ${payoutId}; refresh before resolving`,
+        409
+      );
+    }
+    const markerReferenceKey = String(marker?.referenceKey || "");
+    if (markerReferenceKey && markerReferenceKey !== referenceKey) {
+      throw new SettlementError(
+        "SETTLEMENT_REFERENCE_CONFLICT_STALE",
+        `The hold on ${branchId} / ${monthKey} names reference ${markerReferenceKey}, not ${referenceKey}; refresh before resolving`,
+        409
+      );
+    }
+    if (!conflictRow || String(conflictRow.referenceKey || "") !== referenceKey) {
+      throw new SettlementError(
+        "SETTLEMENT_REFERENCE_CONFLICT_STALE",
+        `The parked conflict row for ${referenceKey} / ${payoutId} is missing or names another reference; refusing to resolve`,
+        409
+      );
+    }
+    if (String(conflictRow.status || "") === "resolved") {
+      throw new SettlementError(
+        "SETTLEMENT_REFERENCE_CONFLICT_STALE",
+        `The conflict row for ${referenceKey} / ${payoutId} is already resolved but the ledger hold remains; reconcile manually`,
+        409
+      );
+    }
+
+    // ALL WRITES AFTER ALL READS.
+    tx.set(
+      conflictRef,
+      {
+        status: "resolved",
+        resolvedAtMs: now,
+        resolvedAt: FieldValue.serverTimestamp(),
+        resolvedByUid: String(caller.uid),
+        resolvedByEmail: caller.email ? String(caller.email) : null,
+        resolutionReason: reason,
+        resolvedPayoutId: payoutId,
+        referenceKey,
+        branchId,
+        monthKey,
+      },
+      { merge: true }
+    );
+    tx.set(
+      ledgerRef,
+      {
+        payoutBlocked: FieldValue.delete(),
+        payoutBlockedReason: FieldValue.delete(),
+        payoutBlockedAtMs: FieldValue.delete(),
+        manualRecoveryRequired: FieldValue.delete(),
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+    return {
+      resolved: true,
+      alreadyResolved: false,
+      payoutId,
+      branchId,
+      monthKey,
+      referenceKey,
+      conflictDocId,
+      marker,
+    };
+  });
+
+  if (outcome.resolved) {
+    await writeSettlementAudit(
+      caller,
+      "settlement_reference_conflict_resolved",
+      String(outcome.marker?.statementId || `${outcome.branchId}_${outcome.monthKey}`),
+      {
+        payoutId: outcome.payoutId,
+        branchId: outcome.branchId,
+        monthKey: outcome.monthKey,
+        referenceKey: outcome.referenceKey,
+        conflictDocId: outcome.conflictDocId,
+        reason,
+        previousMarker: outcome.marker,
+      }
+    );
+  }
+
+  return {
+    resolved: outcome.resolved,
+    alreadyResolved: outcome.alreadyResolved,
+    payoutId: outcome.payoutId,
+    branchId: outcome.branchId,
+    monthKey: outcome.monthKey,
+    referenceKey: outcome.referenceKey,
+    conflictDocId: outcome.conflictDocId,
+  };
 }
 
 export interface ExportSettlementsInput {

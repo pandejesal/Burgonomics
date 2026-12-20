@@ -165,6 +165,7 @@ import {
   istDateToMs,
   markSettlementPaid,
   normalisePaymentReference,
+  settlementReferenceClaimId,
 } from "../src/modules/settlements/settlementService";
 import { settlePayoutRecord } from "../src/modules/payouts/payoutService";
 import { settlementMonthBounds } from "../src/modules/settlements/settlementMath";
@@ -215,6 +216,21 @@ const ledgerPath = (statement: any) =>
 beforeEach(() => {
   for (const key of Object.keys(savedDocs)) delete savedDocs[key];
   queries.length = 0;
+});
+
+describe("settlementReferenceClaimId: every reference stays an addressable document id", () => {
+  it("prefixes only path-reserved or Firestore-reserved shapes", () => {
+    // Unchanged behaviour: slashes are percent-encoded, `.`/`..` prefixed.
+    expect(settlementReferenceClaimId("NEFT/AXIS/123")).toBe("NEFT%2FAXIS%2F123");
+    expect(settlementReferenceClaimId(".")).toBe("ref.");
+    expect(settlementReferenceClaimId("..")).toBe("ref..");
+    // W34-R5-F3: Firestore reserves __.*__ for itself.
+    expect(settlementReferenceClaimId("__NEFT__")).toBe("ref__NEFT__");
+    expect(settlementReferenceClaimId("__name__")).toBe("ref__name__");
+    // A single-sided underscore is not reserved: keep it verbatim.
+    expect(settlementReferenceClaimId("__NOT_RESERVED")).toBe("__NOT_RESERVED");
+    expect(settlementReferenceClaimId("UTR-123")).toBe("UTR-123");
+  });
 });
 
 describe("W8-R5-F2: one UTR is one payment regardless of the date typed", () => {
@@ -567,6 +583,88 @@ describe("W9-R5-F2: one UTR settles exactly one branch-month in the estate", () 
       })
     ).rejects.toMatchObject({ code: "SETTLEMENT_REFERENCE_CONFLICT" });
   });
+
+  it("W34-R5-F3: keeps a Firestore-reserved '__NEFT__' reference addressable by prefixing the claim id", async () => {
+    const statement = await statementFor(BRANCH, "2026-11", NOV, "o_reserved");
+
+    const paid = await markSettlementPaid({
+      statementId: statement.id,
+      reference: "__NEFT__",
+      paidOn: "2026-12-05",
+      caller: OWNER,
+      now: DEC_10TH,
+    });
+
+    expect(paid.reused).toBe(false);
+    // The payment is recorded...
+    expect(savedDocs[ledgerPath(statement)].payments).toHaveLength(1);
+    // ...and its claim lives at the prefixed id, never at the reserved one.
+    expect(savedDocs["settlement_payment_references/ref__NEFT__"]).toMatchObject({
+      referenceKey: "__NEFT__",
+      branchId: BRANCH,
+      monthKey: "2026-11",
+    });
+    expect(savedDocs["settlement_payment_references/__NEFT__"]).toBeUndefined();
+
+    // The same reference on another branch-month is still refused (the claim
+    // is addressable, so the guard actually works for this shape).
+    const other = await statementFor(BRANCH_2, "2026-11", NOV, "o_reserved_2");
+    await expect(
+      markSettlementPaid({
+        statementId: other.id,
+        reference: "__NEFT__",
+        paidOn: "2026-12-05",
+        caller: OWNER,
+        now: DEC_10TH,
+      })
+    ).rejects.toMatchObject({ code: "SETTLEMENT_REFERENCE_CONFLICT" });
+  });
+
+  it("W34-R5-F3: backfills the missing claim inline for a legacy ledger row (replay is reused)", async () => {
+    const statement = await statementFor(BRANCH, "2026-11", NOV, "o_inline_backfill");
+    const paidAtMs = istDateToMs("2026-12-03");
+    // A payment recorded before the claim collection existed: ledger row, no claim.
+    savedDocs[ledgerPath(statement)] = {
+      branchId: BRANCH,
+      monthKey: "2026-11",
+      settledNetPaise: 50000,
+      payments: [
+        {
+          paidAtMs,
+          reference: "UTR-LEGACY-INLINE",
+          recordedBy: "u_old",
+          recordedByEmail: null,
+          note: null,
+          settledNetPaise: 50000,
+        },
+      ],
+    };
+    const ledgerBefore = JSON.stringify(savedDocs[ledgerPath(statement)]);
+    expect(savedDocs[claimPath("UTR-LEGACY-INLINE")]).toBeUndefined();
+
+    const replay = await markSettlementPaid({
+      statementId: statement.id,
+      // Retyped case/padding: normalisation is what makes it the same payment.
+      reference: " utr-legacy-inline ",
+      paidOn: "2026-12-03",
+      caller: OWNER,
+      now: DEC_10TH,
+    });
+
+    expect(replay.reused).toBe(true);
+    // The ledger is untouched (no second credit)...
+    expect(JSON.stringify(savedDocs[ledgerPath(statement)])).toBe(ledgerBefore);
+    // ...but the claim now exists, naming the ORIGINAL row's date and amount.
+    // (Removing the inline backfill makes this assertion fail: no claim is written.)
+    expect(savedDocs[claimPath("UTR-LEGACY-INLINE")]).toMatchObject({
+      referenceKey: "UTR-LEGACY-INLINE",
+      branchId: BRANCH,
+      monthKey: "2026-11",
+      paidAtMs,
+      settledNetPaise: 50000,
+      recordedBy: "u_old",
+    });
+  });
 });
 
 /**
@@ -818,6 +916,174 @@ describe("W33-R5-F1: a RazorpayX payout UTR is claimed estate-wide", () => {
     expect(savedDocs[claimPath("UTR-W33-SAME")]).toEqual(claim);
     expect(savedDocs[ledgerPath(BRANCH)].payments).toHaveLength(1);
     expect(savedDocs[ledgerPath(BRANCH)].payoutBlocked).toBeUndefined();
+  });
+
+  const opsAlertPaths = () =>
+    Object.keys(savedDocs).filter((path) =>
+      path.startsWith("dev_error_snapshots/ops_settlement_reference_conflict_")
+    );
+  const conflictRows = () =>
+    Object.entries(savedDocs).filter(
+      ([path, data]) =>
+        path.startsWith("unmatched_payments/") &&
+        (data as any)?.reason === "settlement_reference_conflict"
+    );
+
+  it("W34-R5-F1: a late UTR claims the bank reference without a second ledger credit", async () => {
+    const a = await statementFor(BRANCH, "2026-11", NOV, "o_late_utr");
+    seedPayout(a, "payout_late_utr");
+
+    await settlePayoutRecord({
+      payoutRecordId: "payout_late_utr",
+      razorpayPayoutId: "pout_late_1",
+      utr: null,
+      now: PAYOUT_NOW,
+    });
+    // The settling event had no UTR: the gateway id is claimed instead.
+    expect(savedDocs[claimPath("POUT_LATE_1")]).toMatchObject({
+      branchId: BRANCH,
+      monthKey: "2026-11",
+      payoutId: "payout_late_utr",
+    });
+    expect(savedDocs[ledgerPath(BRANCH)].payments).toHaveLength(1);
+
+    const late = await settlePayoutRecord({
+      payoutRecordId: "payout_late_utr",
+      razorpayPayoutId: "pout_late_1",
+      utr: "UTR-LATE",
+      now: PAYOUT_NOW + 1000,
+    });
+
+    expect(late.status).toBe("processed");
+    expect(late.utr).toBe("UTR-LATE");
+    // The bank reference is now claimed by the branch-month that got the money.
+    expect(savedDocs[claimPath("UTR-LATE")]).toMatchObject({
+      referenceKey: "UTR-LATE",
+      branchId: BRANCH,
+      monthKey: "2026-11",
+      statementId: a.id,
+      payoutId: "payout_late_utr",
+      source: "razorpayx_payout_late_utr",
+    });
+    // ...and the ledger still has exactly ONE credit row.
+    expect(savedDocs[ledgerPath(BRANCH)].payments).toHaveLength(1);
+    expect(savedDocs[ledgerPath(BRANCH)].settledNetPaise).toBe(a.netPayablePaise);
+    expect(savedDocs[`settlement_payments/payout_late_utr`].utr).toBe("UTR-LATE");
+    // No conflict -> no page.
+    expect(opsAlertPaths()).toHaveLength(0);
+
+    // Replay: the stored UTR makes it an early no-op.
+    await settlePayoutRecord({
+      payoutRecordId: "payout_late_utr",
+      razorpayPayoutId: "pout_late_1",
+      utr: "UTR-LATE",
+      now: PAYOUT_NOW + 2000,
+    });
+    expect(savedDocs[ledgerPath(BRANCH)].payments).toHaveLength(1);
+    expect(opsAlertPaths()).toHaveLength(0);
+    expect(conflictRows()).toHaveLength(0);
+  });
+
+  it("W34-R5-F1: a late UTR claimed elsewhere blocks the ledger, keeps the claim and pages once", async () => {
+    const a = await statementFor(BRANCH, "2026-11", NOV, "o_late_foreign_a");
+    const b = await statementFor(BRANCH_2, "2026-11", NOV, "o_late_foreign_b");
+    const foreignClaim = {
+      referenceKey: "UTR-LATE-FOREIGN",
+      reference: "UTR-LATE-FOREIGN",
+      branchId: BRANCH_2,
+      monthKey: "2026-11",
+      statementId: b.id,
+      paidAtMs: DEC_10TH,
+      settledNetPaise: 12345,
+      recordedBy: "u_other",
+    };
+    savedDocs[claimPath("UTR-LATE-FOREIGN")] = { ...foreignClaim };
+    seedPayout(a, "payout_late_foreign");
+
+    await settlePayoutRecord({
+      payoutRecordId: "payout_late_foreign",
+      razorpayPayoutId: "pout_late_f",
+      utr: null,
+      now: PAYOUT_NOW,
+    });
+    const late = await settlePayoutRecord({
+      payoutRecordId: "payout_late_foreign",
+      razorpayPayoutId: "pout_late_f",
+      utr: "UTR-LATE-FOREIGN",
+      now: PAYOUT_NOW + 1000,
+    });
+
+    // The money already moved: the payout is never refused...
+    expect(late.status).toBe("processed");
+    expect(late.referenceConflict).toMatchObject({ claimedBranchId: BRANCH_2 });
+    // ...the foreign claim is never moved...
+    expect(savedDocs[claimPath("UTR-LATE-FOREIGN")]).toEqual(foreignClaim);
+    // ...the UTR is persisted for audit...
+    expect(savedDocs[`settlement_payments/payout_late_foreign`].utr).toBe("UTR-LATE-FOREIGN");
+    // ...and the branch-month is held for manual reconciliation.
+    expect(savedDocs[ledgerPath(BRANCH)]).toMatchObject({
+      payoutBlocked: true,
+      payoutBlockedReason: "duplicate_payment_reference",
+    });
+    expect(savedDocs[ledgerPath(BRANCH)].manualRecoveryRequired).toMatchObject({
+      reason: "duplicate_payment_reference",
+      payoutId: "payout_late_foreign",
+      claimedBranchId: BRANCH_2,
+    });
+    expect(conflictRows()).toHaveLength(1);
+    expect(opsAlertPaths()).toHaveLength(1);
+
+    // Replay: no second conflict row, no second alert, no second ledger row.
+    await settlePayoutRecord({
+      payoutRecordId: "payout_late_foreign",
+      razorpayPayoutId: "pout_late_f",
+      utr: "UTR-LATE-FOREIGN",
+      now: PAYOUT_NOW + 2000,
+    });
+    expect(conflictRows()).toHaveLength(1);
+    expect(opsAlertPaths()).toHaveLength(1);
+    expect(savedDocs[ledgerPath(BRANCH)].payments).toHaveLength(1);
+  });
+
+  it("W34-R5-F4: a duplicate-reference hold preserves a pre-existing recovery amount", async () => {
+    const a = await statementFor(BRANCH, "2026-11", NOV, "o_marker");
+    const b = await statementFor(BRANCH_2, "2026-11", NOV, "o_marker_b");
+    savedDocs[claimPath("UTR-MARKER")] = {
+      referenceKey: "UTR-MARKER",
+      branchId: BRANCH_2,
+      monthKey: "2026-11",
+      statementId: b.id,
+      paidAtMs: DEC_10TH,
+    };
+    seedPayout(a, "payout_marker");
+    savedDocs[ledgerPath(BRANCH)].manualRecoveryRequired = {
+      statementId: a.id,
+      branchId: BRANCH,
+      monthKey: "2026-11",
+      outstandingPaise: -45000,
+      amountOwedByBranchPaise: 45000,
+      surfacedAtMs: PAYOUT_NOW - 5000,
+      reason: "negative_outstanding",
+    };
+
+    await settlePayoutRecord({
+      payoutRecordId: "payout_marker",
+      razorpayPayoutId: "pout_marker",
+      utr: "UTR-MARKER",
+      now: PAYOUT_NOW,
+    });
+
+    const marker = savedDocs[ledgerPath(BRANCH)].manualRecoveryRequired;
+    expect(marker).toMatchObject({
+      reason: "duplicate_payment_reference",
+      previousReason: "negative_outstanding",
+      // The recovery debt is NOT forgiven by the merge.
+      amountOwedByBranchPaise: 45000,
+      payoutId: "payout_marker",
+      claimedBranchId: BRANCH_2,
+      referenceKey: "UTR-MARKER",
+    });
+    expect(savedDocs[ledgerPath(BRANCH)].payoutBlocked).toBe(true);
   });
 });
 

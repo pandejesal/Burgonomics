@@ -126,11 +126,21 @@ export function getOtpHmacSecret(): string {
  * doc ids containing `/` (or empty ids) throw or path-escape at write time —
  * a crafted `notes.orderId` / `request_id` would 500-retry-storm or fork
  * orphan docs. Callers reject (never coerce) on false.
+ *
+ * W34-R5-F3: Firestore also reserves the `__.*__` shape for its own document
+ * ids, and a webhook-supplied value such as `__NEFT__` passes the character
+ * class while still failing the write. Refuse it here, where the caller can
+ * park/handle it, instead of letting it become a 500 inside a transaction.
  */
 const SAFE_DOC_ID = /^[A-Za-z0-9_-]{1,128}$/;
+const RESERVED_DOC_ID = /^__.*__$/;
 
 export function isSafeDocId(value: unknown): value is string {
-  return typeof value === "string" && SAFE_DOC_ID.test(value);
+  return (
+    typeof value === "string" &&
+    SAFE_DOC_ID.test(value) &&
+    !RESERVED_DOC_ID.test(value)
+  );
 }
 
 

@@ -323,6 +323,7 @@ import {
   settlementCsvSchema,
   settlementMarkPaidSchema,
   settlementPayoutSchema,
+  settlementResolveReferenceConflictSchema,
 } from "./core/validation";
 
 // ---------------------------------------------------------------------------
@@ -1111,6 +1112,7 @@ app.use(
     "/settlements/list",
     "/settlements/csv",
     "/settlements/markPaid",
+    "/settlements/resolveReferenceConflict",
     // Capture-resolution siblings: same brand-only partner client, same money
     // surface. Enrolling them together prevents a future enforcement flip from
     // leaving a settlement correction unprotected.
@@ -3206,6 +3208,29 @@ app.post(
         paidOn: req.body.paidOn,
         note: req.body.note,
         settledNetPaise: req.body.settledNetPaise,
+        caller: await settlementCaller(req.user),
+      });
+      res.status(200).json(result);
+    } catch (err: any) {
+      const { status, body } = settlementErrorResponse(err);
+      res.status(status).json(body);
+    }
+  }
+);
+
+app.post(
+  "/settlements/resolveReferenceConflict",
+  requireAuth,
+  requireRole(["brand_owner", "developer"]),
+  validateBody(settlementResolveReferenceConflictSchema),
+  async (req: AuthenticatedRequest, res) => {
+    const { resolveSettlementReferenceConflict } = await loadSettlements();
+    const { settlementCaller, settlementErrorResponse } = await loadSettlementRoutes();
+    try {
+      const result = await resolveSettlementReferenceConflict({
+        payoutId: req.body.payoutId,
+        reason: req.body.reason,
+        confirm: req.body.confirm,
         caller: await settlementCaller(req.user),
       });
       res.status(200).json(result);

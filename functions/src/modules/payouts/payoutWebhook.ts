@@ -18,7 +18,11 @@ import type { RazorpayXPayoutEntity } from "./payoutClient";
  * Uses its OWN webhook secret (`config.razorpayX.webhookSecret`), strictly
  * separate from the payments webhook secret (`config.razorpay.webhookSecret`),
  * verified via timing-safe HMAC-SHA256. Handles `payout.processed`,
- * `payout.failed`, `payout.rejected`, and `payout.reversed`.
+ * `payout.failed`, `payout.rejected`, `payout.reversed`, and `payout.updated`.
+ *
+ * `payout.updated` carries no terminal authority of its own (the entity status
+ * is used), but it is the event that most often carries the REAL bank UTR
+ * after the settling event lacked it. Dropping it left that UTR unclaimed.
  */
 
 const HANDLED_PAYOUT_EVENTS = new Set([
@@ -26,6 +30,7 @@ const HANDLED_PAYOUT_EVENTS = new Set([
   "payout.failed",
   "payout.rejected",
   "payout.reversed",
+  "payout.updated",
 ]);
 
 const CLAIM_TTL_MS = 10 * 60 * 1000;
@@ -288,12 +293,17 @@ export async function handleRazorpayXPayoutWebhook(
       return;
     }
 
+    // Only a signed TERMINAL event outranks the entity snapshot. `payout.updated`
+    // is deliberately absent: it must not turn an entity that still says
+    // `processed` into a failure.
     const statusFromEvent =
       event === "payout.processed"
         ? "processed"
         : event === "payout.reversed"
           ? "reversed"
-          : "failed";
+          : event === "payout.failed" || event === "payout.rejected"
+            ? "failed"
+            : undefined;
 
     // A signed terminal event outranks a stale non-terminal entity snapshot;
     // otherwise `payout.failed` with entity.status=queued would re-lock the

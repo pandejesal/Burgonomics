@@ -899,6 +899,16 @@ export const settlementPayoutSchema = z.object({
   statementId: nonEmptyString.max(200),
 });
 
+// W34-R6-F3: brand-only release of a duplicate-payment-reference hold. The
+// service re-proves every field (and the marker's identity) inside its
+// transaction; this schema only rejects a shapeless body. `confirm` must be
+// literally true: a missing/false flag is a refusal, never an implicit yes.
+export const settlementResolveReferenceConflictSchema = z.object({
+  payoutId: nonEmptyString.max(200),
+  reason: z.string().trim().min(3).max(500),
+  confirm: z.literal(true),
+});
+
 // Franchise lead intake: customerId MUST equal the caller UID (rules bind it
 // too) — kills victim-id stamping at both layers (M14 follow-up).
 export const franchiseLeadSchema = z.object({

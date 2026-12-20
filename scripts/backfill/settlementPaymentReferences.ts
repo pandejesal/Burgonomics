@@ -61,10 +61,16 @@ export function normaliseReference(value: unknown): string {
     .toUpperCase();
 }
 
-/** Local copy of `settlementReferenceClaimId` (same document id, same guard). */
+/**
+ * Local copy of `settlementReferenceClaimId` (same document id, same guard):
+ * `.`/`..` are reserved path ids and Firestore reserves `__.*__` for itself,
+ * so both shapes get the `ref` prefix.
+ */
 export function claimDocId(referenceKey: string): string {
   const encoded = encodeURIComponent(referenceKey);
-  return encoded === "." || encoded === ".." ? `ref${encoded}` : encoded;
+  return encoded === "." || encoded === ".." || /^__.*__$/.test(encoded)
+    ? `ref${encoded}`
+    : encoded;
 }
 
 export interface LedgerDocLike {
