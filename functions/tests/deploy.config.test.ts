@@ -157,10 +157,23 @@ describe("hosting fonts + app-shell cache (OPS-J)", () => {
     // immutable (W2-R7-F5).
     expect(cacheRules).toEqual([
       ["/index.html", "no-cache"],
+      ["**", "no-cache"],
       ["/assets/**", "public, max-age=31536000, immutable"],
       ["/.well-known/apple-app-site-association", "public, max-age=300"],
       ["/.well-known/assetlinks.json", "public, max-age=300"],
     ]);
+    for (const route of ["/", "/index.html", "/orders/ord_1/track", "/admin/orders"]) {
+      expect(effectiveHeader("burgonomics-partner", route, "Cache-Control"), route).toBe(
+        "no-cache"
+      );
+    }
+    expect(
+      effectiveHeader(
+        "burgonomics-partner",
+        "/assets/index-a1b2c3.js",
+        "Cache-Control"
+      )
+    ).toBe("public, max-age=31536000, immutable");
     const partnerHeaderSources = (partner.headers || []).map((r: any) => r.source);
     const assetsIndex = partnerHeaderSources.lastIndexOf("/assets/**");
     const catchAllIndex = partnerHeaderSources.indexOf("**");
