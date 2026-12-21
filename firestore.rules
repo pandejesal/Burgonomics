@@ -1023,12 +1023,14 @@ service cloud.firestore {
     // absent key from erroring, and a smuggled map (`name: { staff: [...] }`)
     // still fails the type check.
     function adminStorePublicText(key) {
-      return request.resource.data.get(key, null) is string
+      // Default to the valid type so absent fields short-circuit in one check;
+      // explicit null is still allowed by the second arm.
+      return request.resource.data.get(key, '') is string
         || request.resource.data.get(key, null) == null;
     }
 
     function adminStorePublicNumber(key) {
-      return request.resource.data.get(key, null) is number
+      return request.resource.data.get(key, 0) is number
         || request.resource.data.get(key, null) == null;
     }
 
@@ -1062,19 +1064,17 @@ service cloud.firestore {
               'gstRate', 'packingChargePerItem', 'deliveryFeeFlat',
               'freeDeliveryThreshold', 'minOrderAmount'
             ])
-            && request.resource.data.pricing.get('gstRate', 0) is number
+            // Comparisons enforce numeric type too (non-numbers fail), so
+            // use the comparison itself as the type check to stay under the
+            // 1,000-expression Firestore rules evaluation cap.
             && request.resource.data.pricing.get('gstRate', 0) >= 0
             && request.resource.data.pricing.get('gstRate', 0) <= 100
-            && request.resource.data.pricing.get('packingChargePerItem', 0) is number
             && request.resource.data.pricing.get('packingChargePerItem', 0) >= 0
             && request.resource.data.pricing.get('packingChargePerItem', 0) <= 100000
-            && request.resource.data.pricing.get('deliveryFeeFlat', 0) is number
             && request.resource.data.pricing.get('deliveryFeeFlat', 0) >= 0
             && request.resource.data.pricing.get('deliveryFeeFlat', 0) <= 100000
-            && request.resource.data.pricing.get('freeDeliveryThreshold', 0) is number
             && request.resource.data.pricing.get('freeDeliveryThreshold', 0) >= 0
             && request.resource.data.pricing.get('freeDeliveryThreshold', 0) <= 100000
-            && request.resource.data.pricing.get('minOrderAmount', 0) is number
             && request.resource.data.pricing.get('minOrderAmount', 0) >= 0
             && request.resource.data.pricing.get('minOrderAmount', 0) <= 100000);
     }
@@ -1105,10 +1105,9 @@ service cloud.firestore {
         && adminStorePublicNumber('etaMinutes')
         && adminStorePublicNumber('pickupEtaMinutes')
         && adminStorePublicNumber('minPrepMinutes')
-        && adminStorePublicNumber('deliveryFee')
         && (request.resource.data.get('deliveryFee', null) == null
-            || (request.resource.data.deliveryFee >= 0
-                && request.resource.data.deliveryFee <= 100000))
+            || (request.resource.data.get('deliveryFee', null) >= 0
+                && request.resource.data.get('deliveryFee', null) <= 100000))
         && adminStorePublicNumber('deliveryRadiusKm')
         && adminStorePublicNumber('distanceKm')
         && adminStorePublicBool('isOpen')
