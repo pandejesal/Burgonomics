@@ -107,6 +107,110 @@ test("root AAB lane passes RELEASE_CERT_SHA256 to Gradle and verifies before upl
 });
 
 /**
+ * A matrix-scoped release gate must be scoped to its app (a step without the
+ * `if:` runs for BOTH apps against the wrong checkout), run inside that app's
+ * checkout, and sit between the build that produced the artifact and the
+ * signing task that consumes it.
+ */
+function releaseGateProblems(text, { needle, app, after, before }) {
+  const problems = [];
+  const at = text.indexOf(needle);
+  if (at === -1) return [`missing release-gate command: ${needle}`];
+  const start = text.lastIndexOf("- name:", at);
+  const next = text.indexOf("- name:", at);
+  const block = text.slice(start, next === -1 ? text.length : next);
+  if (!block.includes(`if: \${{ matrix.app == '${app}' }}`)) {
+    problems.push(`${needle} must be scoped to matrix.app == '${app}'`);
+  }
+  if (!block.includes("working-directory: ${{ matrix.path }}")) {
+    problems.push(`${needle} must run in the app checkout (working-directory: matrix.path)`);
+  }
+  const afterAt = text.indexOf(after);
+  if (afterAt === -1 || afterAt > at) problems.push(`${needle} must run after ${after}`);
+  const beforeAt = text.indexOf(before);
+  if (beforeAt === -1 || beforeAt < at) problems.push(`${needle} must run before ${before}`);
+  return problems;
+}
+
+test("root AAB lane gates the customer mobile boot budget after build, before signing", () => {
+  const yml = read(".github/workflows/android-release-aab.yml");
+  const problems = releaseGateProblems(yml, {
+    needle: "npm run test:budget:mobile",
+    app: "customer",
+    after: "npm run cap:sync:android",
+    before: "./gradlew bundleRelease",
+  });
+  assert.deepEqual(problems, [], problems.join("\n"));
+
+  // The command must be a real package script that measures the mobile dist
+  // the build just wrote, not a guessed name.
+  const pkgPath = path.join(ROOT, "burgonomics-foundation-core", "package.json");
+  if (fs.existsSync(pkgPath)) {
+    const scripts = JSON.parse(fs.readFileSync(pkgPath, "utf8")).scripts ?? {};
+    assert.match(
+      scripts["test:budget:mobile"] ?? "",
+      /check-boot-budget\.mjs --dist=dist\/mobile/,
+      "test:budget:mobile must measure dist/mobile",
+    );
+  }
+});
+
+test("root AAB lane keeps the partner boot-budget gate", () => {
+  const yml = read(".github/workflows/android-release-aab.yml");
+  const problems = releaseGateProblems(yml, {
+    needle: "npm run check:budget",
+    app: "partner",
+    after: "npm run cap:sync:android",
+    before: "./gradlew bundleRelease",
+  });
+  assert.deepEqual(problems, [], problems.join("\n"));
+});
+
+/**
+ * The customer repo's android lane compares the committed App Links
+ * fingerprints with the certificate it signs with before decoding the
+ * keystore; the root lane signs the same app and had no such check.
+ */
+test("root AAB lane verifies customer App Links fingerprints before signing", () => {
+  const yml = read(".github/workflows/android-release-aab.yml");
+  const needle = "node scripts/generate-assetlinks.mjs --check --require-release-cert";
+  const problems = releaseGateProblems(yml, {
+    needle,
+    app: "customer",
+    after: "node scripts/release/check-release-secrets.mjs",
+    before: "Decode release keystore",
+  });
+  assert.deepEqual(problems, [], problems.join("\n"));
+
+  const at = yml.indexOf(needle);
+  const block = yml.slice(yml.lastIndexOf("- name:", at), yml.indexOf("- name:", at));
+  for (const secret of ["RELEASE_CERT_SHA256", "PLAY_APP_SIGNING_CERT_SHA256"]) {
+    assert.ok(
+      block.includes(`${secret}: \${{ secrets.${secret} }}`),
+      `the App Links check must receive ${secret}`,
+    );
+  }
+});
+
+test("REGRESSION: an unscoped release gate is rejected", () => {
+  const fixture = [
+    "      - name: Release gate -- customer mobile boot budget",
+    "        run: npm run test:budget:mobile",
+    "        working-directory: ${{ matrix.path }}",
+    "",
+  ].join("\n");
+  const problems = releaseGateProblems(fixture, {
+    needle: "npm run test:budget:mobile",
+    app: "customer",
+    after: "npm run cap:sync:android",
+    before: "./gradlew bundleRelease",
+  });
+  assert.ok(problems.some((p) => /scoped to matrix\.app/.test(p)), problems.join("\n"));
+  assert.ok(problems.some((p) => /must run after/.test(p)), problems.join("\n"));
+  assert.ok(problems.some((p) => /must run before/.test(p)), problems.join("\n"));
+});
+
+/**
  * W7-R7-F5: `check-release-secrets.mjs` required the keystore + passwords + alias
  * but not RELEASE_CERT_SHA256, so a missing pin was discovered only after the
  * 60-minute signed build. The gate owns it now, and the step must actually

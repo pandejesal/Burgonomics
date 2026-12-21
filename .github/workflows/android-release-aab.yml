@@ -205,6 +205,24 @@ jobs:
           RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
           RELEASE_CERT_SHA256: ${{ secrets.RELEASE_CERT_SHA256 }}
 
+      # App Links pre-signing check (customer), mirroring
+      # burgonomics-foundation-core/.github/workflows/android-build.yml: the
+      # committed public/.well-known/assetlinks.json is what Android verifies
+      # before opening a burgonomics.web.app link in the app. Nothing in THIS
+      # lane compared its fingerprint with the certificate the lane signs with,
+      # so a rotation that updated one side only shipped a release whose App
+      # Links silently never verified. --require-release-cert fails closed when
+      # RELEASE_CERT_SHA256 is absent (the gate above already proved it present);
+      # PLAY_APP_SIGNING_CERT_SHA256, when configured, takes precedence because
+      # Play re-signs the installed app. Runs before the keystore is decoded.
+      - name: Verify customer App Links fingerprints (pre-signing)
+        if: ${{ matrix.app == 'customer' }}
+        working-directory: ${{ matrix.path }}
+        env:
+          RELEASE_CERT_SHA256: ${{ secrets.RELEASE_CERT_SHA256 }}
+          PLAY_APP_SIGNING_CERT_SHA256: ${{ secrets.PLAY_APP_SIGNING_CERT_SHA256 }}
+        run: node scripts/generate-assetlinks.mjs --check --require-release-cert
+
       - name: Decode release keystore
         run: |
           set -euo pipefail
@@ -296,6 +314,16 @@ jobs:
       - name: Release gate -- partner boot budget
         if: ${{ matrix.app == 'partner' }}
         run: npm run check:budget
+        working-directory: ${{ matrix.path }}
+
+      # Release gate (customer): same idea over dist/mobile, the artifact
+      # cap:sync:android just built (test:budget:mobile = check-boot-budget
+      # --dist=dist/mobile). The customer repo's own android lane runs this
+      # before signing; this lane signs from a fresh checkout too, so it must
+      # not ship an over-budget bundle.
+      - name: Release gate -- customer mobile boot budget
+        if: ${{ matrix.app == 'customer' }}
+        run: npm run test:budget:mobile
         working-directory: ${{ matrix.path }}
 
       - name: bundleRelease (signed with the decoded release keystore)
